@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const KRAKEN: &str = env!("CARGO_BIN_EXE_kraken");
 
@@ -62,6 +62,14 @@ impl Editor {
         // Writing keeps the right to run it.
         fs::write(&new, program).expect("writes the program");
         fs::rename(new, self.folder.join("kraken")).expect("replaces kraken");
+    }
+
+    /// Waits until the server tries a new program. The texts for it are in a file then.
+    fn wait_for_trial(&self) {
+        let files = || fs::read_dir(&self.folder).expect("is a folder").flatten();
+        while !files().any(|file| file.file_name().to_string_lossy().starts_with("kraken-lsp-")) {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn send(&mut self, text: &str) {
@@ -144,10 +152,46 @@ fn a_broken_program_changes_nothing() {
 fn a_program_that_cannot_go_on_needs_a_restart() {
     let mut editor = Editor::new("restart");
     editor.open("fn unsaved() {}");
-    editor.install(b"#!/bin/sh\n[ \"$1\" = --version ]\n");
+    editor.install(b"#!/bin/sh\n[ \"$1\" = --version ] && echo 'kraken 0.0.9'\n");
     let shown = editor.wait_for("Restart the language server or the editor");
     assert!(shown.contains("window/showMessage") && shown.contains("\"type\":2"), "{shown}");
     let answer = editor.hover(10);
     assert!(answer.contains("fn unsaved()"), "{answer}");
+    editor.close();
+}
+
+/// It hangs for ten minutes, but the server doesn't: not with the next program, and not at the end.
+#[test]
+fn a_program_that_hangs_stops_nothing() {
+    let mut editor = Editor::new("hangs");
+    editor.open("fn unsaved() {}");
+    let program = fs::read(KRAKEN).expect("reads kraken");
+    editor.install(b"#!/bin/sh\nexec sleep 600\n");
+    editor.wait_for_trial();
+    editor.install(&program);
+    let shown = editor.messages.iter().find(|text| text.contains("window/")).expect("the server runs");
+    assert!(shown.contains("The language server goes on"), "{shown}");
+    let answer = editor.hover(10);
+    assert!(answer.contains("fn unsaved()"), "{answer}");
+    editor.install(b"#!/bin/sh\nexec sleep 600\n");
+    editor.wait_for_trial();
+    editor.close();
+}
+
+/// Some editors ask something every second.
+#[test]
+fn an_editor_that_is_never_quiet_gets_the_new_program() {
+    let mut editor = Editor::new("never_quiet");
+    editor.open("fn unsaved() {}");
+    editor.install(&fs::read(KRAKEN).expect("reads kraken"));
+    let start = Instant::now();
+    for id in 10.. {
+        editor.send(&hover(id));
+        thread::sleep(Duration::from_millis(500));
+        if editor.messages.try_iter().any(|text| text.contains("The language server goes on")) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "still the old program");
+    }
     editor.close();
 }

@@ -3,26 +3,28 @@
 //! An editor starts the server once and keeps it for days. Without this, it shows the mistakes of the old compiler until
 //! somebody restarts it.
 //!
-//! 1. While there is nothing else to do, the server looks every few seconds if its program file is another one.
+//! 1. Every few seconds, when it has nothing else to do, the server looks if its program file is another one.
 //! 2. Then it starts the new program beside itself with `lsp --try`, and gives it everything that the editor sent: the
 //!    texts of the open files too, because they can be newer than on the disk. If that works, and the new program would
 //!    have told the editor the same about itself, the change is safe.
 //! 3. The new program takes the place of the old one in the same process, with `lsp --continue`. The connection to the
 //!    editor stays open, so no editor has to know about this. If it isn't safe, the server goes on as it is and says so.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use std::{env, mem, process};
 
-/// How long the server waits for a message before it looks at its program file.
+/// How long the server waits after a look at its program file before the next one.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// The same while the new program is being tried.
 const LOOK_SOON: Duration = Duration::from_millis(100);
@@ -67,6 +69,13 @@ fn wait_for(file: &File) {
             return;
         }
     }
+}
+
+/// True if reading gives something at once.
+fn has_more(file: &File) -> bool {
+    let mut wanted = PollFd { fd: file.as_raw_fd(), events: POLLIN, revents: 0 };
+    // SAFETY: as above.
+    unsafe { poll(&raw mut wanted, 1, 0) > 0 && wanted.revents & POLLIN != 0 }
 }
 
 /// What the editor sent, but what isn't a whole message yet. Whoever has this can be sure that nobody else reads.
@@ -157,8 +166,10 @@ struct Handover(PathBuf);
 impl Handover {
     /// `state` is one line, and `unread` is what comes after it.
     fn new(state: &str, unread: &[u8]) -> io::Result<Handover> {
-        let mut number = 0;
+        static NEXT: AtomicU32 = AtomicU32::new(0);
         loop {
+            // Never the same name twice, so removing one file can't hit a later one.
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = env::temp_dir().join(format!("kraken-lsp-{}-{number}", process::id()));
             match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
                 Ok(mut file) => {
@@ -168,7 +179,8 @@ impl Handover {
                     file.write_all(unread)?;
                     return Ok(handover);
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && number < 100 => number += 1,
+                // An earlier server with the same number was killed.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && number < 10_000 => {}
                 Err(e) => return Err(e),
             }
         }
@@ -211,6 +223,20 @@ impl Stamp {
     }
 }
 
+/// The path that this program was started with. That can be a link, and a package manager changes only the link. `file` is
+/// the program itself: on Linux, nothing else tells where it is, and there it is never the link.
+fn started_as(name: Option<&OsStr>, folders: Option<&OsStr>, file: PathBuf) -> PathBuf {
+    let Some(name) = name.map(Path::new) else { return file };
+    let mut paths: Vec<PathBuf> = match name.components().count() {
+        1 if name.is_relative() => env::split_paths(folders.unwrap_or_default()).map(|folder| folder.join(name)).collect(),
+        _ => vec![name.to_path_buf()],
+    };
+    // Whoever starts a program can give it any name, so only a path to this file counts.
+    let this = Stamp::of(&file);
+    paths.retain(|path| this.is_some() && Stamp::of(path) == this);
+    paths.first().and_then(|path| std::path::absolute(path).ok()).unwrap_or(file)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trial {
     /// The new program can go on.
@@ -235,41 +261,64 @@ pub enum News {
 pub struct Updates {
     program: PathBuf,
     running: Option<Stamp>,
+    looked: Instant,
     /// The file at the last look. While it is still being copied, it is another one at each look.
     seen: Option<Stamp>,
     /// The file that was tried last, and what came out.
     tried: Option<(Stamp, Trial)>,
-    trying: Option<(Stamp, JoinHandle<Trial>)>,
+    trying: Option<Trying>,
+}
+
+/// A new program that is being tried in a thread of its own.
+struct Trying {
+    stamp: Stamp,
+    /// Ends the trial soon, whatever the new program does.
+    stop: Arc<AtomicBool>,
+    trial: Option<JoinHandle<Trial>>,
+}
+
+impl Drop for Trying {
+    /// Nothing stays behind: neither the new program nor the file with the texts.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        _ = self.trial.take().map(JoinHandle::join);
+    }
 }
 
 impl Updates {
     pub fn new() -> Updates {
         // On Linux, this path is only right as long as the file is there, so nobody can ask later.
-        Updates::of(env::current_exe().unwrap_or_default())
+        let file = env::current_exe().unwrap_or_default();
+        Updates::of(started_as(env::args_os().next().as_deref(), env::var_os("PATH").as_deref(), file))
     }
 
     fn of(program: PathBuf) -> Updates {
         let running = Stamp::of(&program);
-        Updates { program, running, seen: running, tried: None, trying: None }
+        Updates { program, running, looked: Instant::now(), seen: running, tried: None, trying: None }
     }
 
-    /// How long to wait for a message before the next look.
+    /// How long to wait for a message before the next look. Messages that come before don't make it longer, because some
+    /// editors ask something every second.
     pub fn wait(&self) -> Duration {
-        if self.trying.is_some() { LOOK_SOON } else { LOOK_EVERY }
+        let every = if self.trying.is_some() { LOOK_SOON } else { LOOK_EVERY };
+        every.saturating_sub(self.looked.elapsed())
     }
 
     /// Looks if there is another program. `state` is what it would get, or None if it can't go on now.
     pub fn look(&mut self, state: impl FnOnce() -> Option<String>) -> News {
-        if let Some((stamp, trial)) = self.trying.take_if(|(_, trial)| trial.is_finished()) {
-            let found = trial.join().unwrap_or(Trial::Broken);
-            self.tried = Some((stamp, found));
+        self.looked = Instant::now();
+        let now = Stamp::of(&self.program);
+        // What comes out about a file that isn't there any more is of no use to anybody.
+        self.trying.take_if(|trying| Some(trying.stamp) != now);
+        if let Some(mut trying) = self.trying.take_if(|trying| trying.trial.as_ref().is_none_or(JoinHandle::is_finished)) {
+            let found = trying.trial.take().and_then(|trial| trial.join().ok()).unwrap_or(Trial::Broken);
+            self.tried = Some((trying.stamp, found));
             match found {
                 Trial::Works => {}
                 Trial::NeedsRestart => return News::Tell(RESTART.to_string()),
                 Trial::Broken => return self.is_broken(),
             }
         }
-        let now = Stamp::of(&self.program);
         let is_new = mem::replace(&mut self.seen, now) == now && now != self.running;
         let Some(now) = now.filter(|_| is_new && self.trying.is_none()) else {
             return News::Nothing;
@@ -287,7 +336,10 @@ impl Updates {
                     return self.needs_restart(now);
                 };
                 let program = self.program.clone();
-                self.trying = Some((now, thread::spawn(move || try_out(&program, &handover))));
+                let stop = Arc::new(AtomicBool::new(false));
+                let stopped = Arc::clone(&stop);
+                let trial = thread::spawn(move || try_out(&program, &handover, &stopped));
+                self.trying = Some(Trying { stamp: now, stop, trial: Some(trial) });
                 News::Nothing
             }
         }
@@ -315,28 +367,42 @@ impl Updates {
         if !is_idle() {
             return News::Nothing;
         }
-        if let Ok(handover) = Handover::new(state, &unread) {
-            _ = Command::new(&self.program).args(["lsp", CONTINUE]).arg(&handover.0).exec();
+        let Some((stamp, Trial::Works)) = self.tried else {
+            return News::Nothing;
+        };
+        let Ok(handover) = Handover::new(state, &unread) else {
+            return self.needs_restart(stamp);
+        };
+        // Everything up to here takes a while with large texts, and only the file that was tried is known to work. There
+        // is nothing to do between this and the start of the new program.
+        if Stamp::of(&self.program) != Some(stamp) {
+            return News::Nothing;
         }
+        _ = Command::new(&self.program).args(["lsp", CONTINUE]).arg(&handover.0).exec();
         // Still here, although the new program was fine a moment ago.
-        self.tried.map_or(News::Nothing, |(stamp, _)| self.needs_restart(stamp))
+        self.needs_restart(stamp)
     }
 }
 
 /// Starts the new program beside this one, and lets it read what it would get.
-fn try_out(program: &Path, handover: &Handover) -> Trial {
-    let said = answer(Command::new(program).args(["lsp", TRY]).arg(&handover.0));
+fn try_out(program: &Path, handover: &Handover, stop: &AtomicBool) -> Trial {
+    let said = answer(Command::new(program).args(["lsp", TRY]).arg(&handover.0), stop);
     match said.as_deref().map(str::trim) {
         Some(CAN_CONTINUE) => Trial::Works,
         Some(NEEDS_RESTART) => Trial::NeedsRestart,
-        // An older version doesn't know `--try`.
-        _ if answer(Command::new(program).arg("--version")).is_some() => Trial::NeedsRestart,
-        _ => Trial::Broken,
+        // An older version doesn't know `--try`. An empty file and other programs can say yes to everything.
+        _ => match answer(Command::new(program).arg("--version"), stop) {
+            Some(version) if version.starts_with("kraken ") => Trial::NeedsRestart,
+            _ => Trial::Broken,
+        },
     }
 }
 
-/// What a program prints. None if it can't run, takes too long, or ends with an error.
-fn answer(command: &mut Command) -> Option<String> {
+/// The first words that a program prints. None if it can't run, takes too long, or ends with an error.
+fn answer(command: &mut Command, stop: &AtomicBool) -> Option<String> {
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
     let command = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = command.spawn().ok()?;
     let start = Instant::now();
@@ -344,7 +410,7 @@ fn answer(command: &mut Command) -> Option<String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < TRY_FOR => thread::sleep(Duration::from_millis(20)),
+            Ok(None) if start.elapsed() < TRY_FOR && !stop.load(Ordering::Relaxed) => thread::sleep(Duration::from_millis(20)),
             _ => {
                 _ = child.kill();
                 _ = child.wait();
@@ -352,9 +418,12 @@ fn answer(command: &mut Command) -> Option<String> {
             }
         }
     };
-    let mut said = String::new();
-    child.stdout.take()?.read_to_string(&mut said).ok()?;
-    status.success().then_some(said)
+    // It has ended, so everything that it printed is there. Another program that it started can still have the pipe, and
+    // nobody should wait for that one.
+    let mut pipe = File::from(OwnedFd::from(child.stdout.take()?));
+    let mut said = [0; 200];
+    let count = if has_more(&pipe) { pipe.read(&mut said).ok()? } else { 0 };
+    status.success().then(|| String::from_utf8_lossy(&said[..count]).into_owned())
 }
 
 #[cfg(test)]
@@ -413,48 +482,169 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// What the server does after each installation. A script stands for the new program.
-    #[test]
-    fn news() {
-        let folder = env::temp_dir().join(format!("kraken_news_{}", process::id()));
-        fs::create_dir_all(&folder).expect("creates the folder");
-        let program = folder.join("kraken");
-        let install = |text: &str| {
-            let new = folder.join("kraken.new");
+    /// A folder with a `kraken` in it.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let folder = env::temp_dir().join(format!("kraken_{name}_{}", process::id()));
+            fs::create_dir_all(&folder).expect("creates the folder");
+            let folder = Folder(folder);
+            folder.install("first");
+            folder
+        }
+
+        fn program(&self) -> PathBuf {
+            self.0.join("kraken")
+        }
+
+        /// A script stands for a new program.
+        fn install(&self, text: &str) {
+            let new = self.0.join("kraken.new");
             let mut file = OpenOptions::new().write(true).create_new(true).mode(0o755).open(&new).expect("a new file");
             file.write_all(text.as_bytes()).expect("writes the file");
             drop(file);
-            fs::rename(new, &program).expect("replaces the program");
-        };
-        let state = || Some("{}".to_string());
-        install("first");
-        let mut updates = Updates::of(program.clone());
+            fs::rename(new, self.program()).expect("replaces the program");
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn state() -> Option<String> {
+        Some("{}".to_string())
+    }
+
+    fn end_of_trial(updates: &Updates) {
+        while !updates.trying.as_ref().expect("a trial").trial.as_ref().expect("a thread").is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// What the server does after each installation.
+    #[test]
+    fn news() {
+        let folder = Folder::new("news");
+        let mut updates = Updates::of(folder.program());
         assert_eq!(updates.look(|| panic!("nothing is new")), News::Nothing);
         for (text, want) in [
             ("#!/bin/sh\necho 'can continue'", News::Ready),
             ("#!/bin/sh\necho 'needs a restart'", News::Tell(RESTART.to_string())),
             // An older version: only `--version` works.
-            ("#!/bin/sh\n[ \"$1\" = --version ]", News::Tell(RESTART.to_string())),
+            ("#!/bin/sh\n[ \"$1\" = --version ] && echo 'kraken 0.0.9'", News::Tell(RESTART.to_string())),
+            // Not kraken at all, although it never says no.
+            ("", updates.is_broken()),
+            ("#!/bin/sh\nexit 0", updates.is_broken()),
+            ("#!/bin/sh\necho 'tool 3.1'", updates.is_broken()),
+            // Something that it started doesn't end, and still has its pipe.
+            ("#!/bin/sh\nsleep 5 &\necho 'can continue'", News::Ready),
             ("#!/bin/sh\nexit 1", updates.is_broken()),
             ("half a file", updates.is_broken()),
         ] {
-            install(text);
+            folder.install(text);
             // It could still be written.
             assert_eq!(updates.look(|| panic!("too early")), News::Nothing, "{text}");
             // Maybe the editor isn't ready yet.
             assert_eq!(updates.look(|| None), News::Nothing, "{text}");
             assert_eq!(updates.look(state), News::Nothing, "{text}");
-            assert_eq!(updates.wait(), LOOK_SOON);
-            while !updates.trying.as_ref().expect("a trial").1.is_finished() {
-                thread::sleep(Duration::from_millis(5));
-            }
+            assert!(updates.wait() <= LOOK_SOON);
+            end_of_trial(&updates);
             assert_eq!(updates.look(state), want, "{text}");
             // Nobody has to read the same warning twice.
             let again = if want == News::Ready { News::Ready } else { News::Nothing };
             assert_eq!(updates.look(|| panic!("tried already")), again, "{text}");
         }
-        fs::remove_dir_all(&folder).expect("removes the folder");
+        fs::remove_file(folder.program()).expect("removes the program");
         assert_eq!(updates.look(state), News::Nothing);
         assert_eq!(updates.look(state), News::Nothing);
+    }
+
+    /// Only the file that was tried may take the place of this program, also if another one comes at the last moment. If
+    /// this goes wrong, the test ends with 7, because the second script runs instead of it.
+    #[test]
+    fn another_program_after_the_trial() {
+        let folder = Folder::new("after_the_trial");
+        let mut updates = Updates::of(folder.program());
+        folder.install("#!/bin/sh\necho 'can continue'");
+        assert_eq!([updates.look(state), updates.look(state)], [News::Nothing, News::Nothing]);
+        end_of_trial(&updates);
+        assert_eq!(updates.look(state), News::Ready);
+        folder.install("#!/bin/sh\n[ \"$1\" = lsp ] && exit 7\necho 'kraken 0.0.9'");
+        let unread = Unread::default();
+        assert_eq!(updates.go_on("{}", &unread, || true), News::Nothing);
+        // That one is tried now.
+        assert_eq!([updates.look(state), updates.look(state)], [News::Nothing, News::Nothing]);
+        end_of_trial(&updates);
+        assert_eq!(updates.look(state), News::Tell(RESTART.to_string()));
+        assert_eq!(updates.go_on("{}", &unread, || true), News::Nothing);
+    }
+
+    /// A program that hangs is stopped as soon as there is another one, and nobody hears about it.
+    #[test]
+    fn another_program_during_the_trial() {
+        let folder = Folder::new("during_the_trial");
+        let mut updates = Updates::of(folder.program());
+        folder.install("#!/bin/sh\nexec sleep 600");
+        assert_eq!([updates.look(state), updates.look(state)], [News::Nothing, News::Nothing]);
+        assert!(updates.trying.is_some());
+        folder.install("#!/bin/sh\necho 'can continue'");
+        let start = Instant::now();
+        assert_eq!(updates.look(state), News::Nothing);
+        assert!(updates.trying.is_none());
+        assert_eq!(updates.look(state), News::Nothing);
+        end_of_trial(&updates);
+        assert_eq!(updates.look(state), News::Ready);
+        assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
+    }
+
+    /// Messages between two looks don't move the next one.
+    #[test]
+    fn the_wait_gets_shorter() {
+        let folder = Folder::new("wait");
+        let mut updates = Updates::of(folder.program());
+        thread::sleep(Duration::from_millis(30));
+        assert!(updates.wait() <= LOOK_EVERY - Duration::from_millis(30));
+        updates.looked -= LOOK_EVERY * 2;
+        assert_eq!(updates.wait(), Duration::ZERO);
+        updates.look(state);
+        assert!(updates.wait() > Duration::ZERO);
+    }
+
+    /// On Linux, only the name in the command says that the program was started with a link.
+    #[test]
+    fn a_link_to_the_program() {
+        let folder = Folder::new("link");
+        let (file, link) = (folder.program(), folder.0.join("bin"));
+        fs::create_dir(&link).expect("creates the folder");
+        let link = link.join("kraken");
+        std::os::unix::fs::symlink(&file, &link).expect("creates the link");
+        let bin = link.parent().expect("a folder").as_os_str();
+        let started = |name: &str, folders: &OsStr| started_as(Some(OsStr::new(name)), Some(folders), file.clone());
+        let written = link.to_str().expect("text");
+        assert_eq!(started(written, OsStr::new("")), link);
+        assert_eq!(started("kraken", bin), link);
+        let both = env::join_paths([Path::new("/nowhere"), Path::new(bin)]).expect("two folders");
+        assert_eq!(started("kraken", &both), link);
+        // The name can be anything, and then the file counts.
+        for name in ["", "kraken2", "/bin/sh", "kraken/", "./kraken"] {
+            assert_eq!(started(name, bin), file, "{name}");
+        }
+        assert_eq!(started_as(None, Some(bin), file.clone()), file);
+
+        // The link shows to another version now. The file from before can be gone.
+        let mut updates = Updates::of(link.clone());
+        let second = folder.0.join("second");
+        fs::write(&second, "#!/bin/sh\necho 'can continue'").expect("writes the file");
+        fs::set_permissions(&second, fs::metadata(&file).expect("is there").permissions()).expect("can run");
+        fs::remove_file(&link).expect("removes the link");
+        assert_eq!(updates.look(state), News::Nothing);
+        std::os::unix::fs::symlink(&second, &link).expect("creates the link");
+        fs::remove_file(&file).expect("removes the first one");
+        assert_eq!([updates.look(state), updates.look(state)], [News::Nothing, News::Nothing]);
+        end_of_trial(&updates);
+        assert_eq!(updates.look(state), News::Ready);
     }
 }
