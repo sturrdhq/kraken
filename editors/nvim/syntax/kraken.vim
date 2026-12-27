@@ -19,12 +19,21 @@ syntax match krakenInclude /\<from\ze\s*"/
 syntax match krakenSelf /\%(\.\.\|\.\@1<!\)\@2<=\<self\>/
 syntax match krakenKeyword /\<const\ze\s\+\h\w*\s*\%(:\|==\@!\)/
 syntax match krakenKeyword /^\s*\zs\<test\ze\s*"/
+syntax match krakenKeyword /^\s*\zs\<extern\ze\s*"/
+" In a block of C. `for union in rows` has a variable with this name.
+syntax match krakenStructure /\<union\ze\s\+\%(\%(as\|in\|else\)\>\)\@!\h\w*\s*\%([{};]\|\/[/*]\|$\)/
 syntax match krakenStructure /\%(^\s*\%(pub\s\+\)\?\)\@<=\<trait\ze\s\+\h\w*\s*\%([[{]\|$\)/
 syntax match krakenStructure /^\s*\zs\<impl\ze\s\+\h[^:=(]*\<for\>/
 syntax match krakenUserType /\<[A-Z]\w*\>/
-syntax match krakenConstantName /\%(\<\%(struct\|enum\|trait\)\s\+\)\@<!\<[A-Z][A-Z_][A-Z0-9_]*\>\%(\s*(\)\@!/
+syntax match krakenUserType /\%(\<\%(struct\|union\|enum\)\s\+\)\@<=\h\w*/
+syntax match krakenConstantName /\%(\<\%(struct\|union\|enum\|trait\)\s\+\)\@<!\<[A-Z][A-Z_][A-Z0-9_]*\>\%(\s*(\)\@!/
 syntax match krakenConstantName /\%(\<const\s\+\)\@<=\h\w*\ze\s*\%(:\|==\@!\)/
 syntax match krakenFunction /\<[a-z_]\w*\ze\%(\[\%([^][()]\|\[\%([^][()]\|\[[^][()]*\]\)*\]\)*\]\)\?\s*(/
+syntax match krakenFunction /\%(\<fn\s\+\)\@<=\h\w*/
+" C can use words of the language as names: `event.in` and `wide(in: 1)`. A keyword comes before a match that starts
+" at the same place, so these start one character earlier.
+syntax match krakenName /[0-9A-Za-z_)\]]\@1<=\.\%(as\|else\|enum\|fail\|fails\|fn\|for\|if\|import\|in\|let\|mut\|pub\|struct\|try\|when\|while\|break\|continue\|false\|none\|return\|true\)\>/
+syntax match krakenName /[(,[:space:]]\%(as\|else\|enum\|fail\|fails\|fn\|for\|if\|import\|in\|let\|mut\|pub\|struct\|try\|when\|while\)\ze\s*:/
 syntax match krakenNumber /\<\d[0-9_]*\(\.\d[0-9_]*\)\?\([eE][+-]\?\d[0-9_]*\)\?\(_\?[iuf]\w*\)\?\>/
 syntax match krakenNumber /\<0[xbo][0-9A-Za-z_]*\>/
 syntax match krakenEscape /\\\([nrt0\\"']\|u{\x\{1,6}}\)/ contained
