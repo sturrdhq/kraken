@@ -1,6 +1,7 @@
 //! `kraken.toml`: finds the project that a command is run in, and reads its settings.
 
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::{env, iter};
 
@@ -10,12 +11,14 @@ use crate::c_code;
 use crate::diagnostics::{Failure, suggest_similar, to_json, why_unreadable};
 use crate::json::Json;
 use crate::lint::{Severity, Style};
-use crate::modules::{LoadedFile, Project};
+use crate::modules::{LoadedFile, Project, wrong_name};
 use crate::scaffold;
 use crate::span::{Diagnostic, SourceFile, Span};
 
 pub const FILE: &str = "kraken.toml";
 const DEFAULT_ENTRY: &str = "src/main.kr";
+/// The folder with the code of a library.
+pub const SOURCES: &str = "src";
 /// How the names of C++ files end, and of files with C++ and Objective-C in them.
 const CPP: &[&str] = &["cpp", "cc", "cxx", "C", "mm", "M"];
 
@@ -25,10 +28,27 @@ pub struct Manifest {
     /// The folder that it is in. Empty for the current folder.
     pub root: PathBuf,
     pub name: String,
-    /// The file with `fn main`.
-    pub entry: PathBuf,
+    pub version: String,
+    /// The oldest Kraken that it works with, such as `0.4`. A library always says this.
+    pub kraken: Option<String>,
+    /// The folder that imports start from.
+    pub top: PathBuf,
+    /// The file with `fn main`. A library has none.
+    pub entry: Option<PathBuf>,
     pub overflow: Option<OverflowMode>,
     pub c: c_code::Settings,
+    /// Its libraries, in the order of their names.
+    pub dependencies: Vec<Dependency>,
+}
+
+/// A library in `[dependencies]`.
+#[derive(Debug, Clone)]
+pub struct Dependency {
+    /// The word for it in `import`.
+    pub name: String,
+    pub folder: PathBuf,
+    /// Where it is in the `kraken.toml`.
+    pub span: Span,
 }
 
 /// The folder of the project that the current folder is in, such as `..`. Empty for the current folder.
@@ -50,7 +70,7 @@ pub fn root_of(file: &Path) -> Option<PathBuf> {
 /// Why a project can't be used.
 #[derive(Debug)]
 pub enum Problem {
-    /// Mistakes in a `kraken.toml`, which is the only file of this `Project`.
+    /// Mistakes in a `kraken.toml`, or in a file of a library. It is the only file of this `Project`.
     InManifest(Box<Project>, Vec<Diagnostic>),
     /// Something without a place in the text.
     Other {
@@ -73,6 +93,22 @@ impl Problem {
         }
     }
 
+    /// Whether the project was written for a newer Kraken. Nothing else about it counts then.
+    pub fn is_newer_kraken(&self) -> bool {
+        matches!(self, Problem::InManifest(_, mistakes) if mistakes.iter().any(|mistake| mistake.code == Some(TOO_NEW)))
+    }
+
+    /// The first message, with the file and the line.
+    pub fn message(&self) -> String {
+        match self {
+            Problem::InManifest(project, mistakes) => match mistakes.first() {
+                Some(first) => format!("{}: {}", project.place(first.span.start), first.message),
+                None => String::new(),
+            },
+            Problem::Other { message, .. } => message.clone(),
+        }
+    }
+
     pub fn to_json(&self) -> Vec<Json> {
         match self {
             Problem::InManifest(project, mistakes) => {
@@ -92,9 +128,18 @@ fn failure(code: &'static str, file: &str, message: &str, help: &Option<String>)
 
 /// Reads the `kraken.toml` in the folder that `find_root` found.
 pub fn load(root: PathBuf) -> Result<Manifest, Problem> {
+    load_as(root, None)
+}
+
+/// Reads the `kraken.toml` of a library that another one names. `word` is what it is called there.
+pub fn load_library(root: PathBuf, word: &str) -> Result<Manifest, Problem> {
+    load_as(root, Some(word))
+}
+
+fn load_as(root: PathBuf, library: Option<&str>) -> Result<Manifest, Problem> {
     let path = root.join(FILE).display().to_string();
     match fs::read_to_string(&path) {
-        Ok(text) => read(root, &text),
+        Ok(text) => read(root, &text, library),
         Err(err) => Err(Problem::Other {
             code: "unreadable-file",
             message: format!("could not read `{path}`: {}", why_unreadable(&err)),
@@ -104,9 +149,8 @@ pub fn load(root: PathBuf) -> Result<Manifest, Problem> {
     }
 }
 
-/// Mistakes in the `kraken.toml` in this folder.
-fn in_manifest(root: PathBuf, text: &str, mistakes: Vec<Diagnostic>) -> Problem {
-    let path = root.join(FILE);
+/// Mistakes in one file, to show them like the ones in a program.
+pub fn in_file(root: PathBuf, path: PathBuf, text: &str, mistakes: Vec<Diagnostic>) -> Problem {
     let file = LoadedFile {
         source: SourceFile::new(path.display().to_string(), text),
         path,
@@ -124,7 +168,7 @@ fn in_manifest(root: PathBuf, text: &str, mistakes: Vec<Diagnostic>) -> Problem 
     let project = Project {
         top: root,
         files: vec![file],
-        modules: Vec::new(),
+        ..Project::default()
     };
     Problem::InManifest(Box::new(project), mistakes)
 }
@@ -133,29 +177,44 @@ fn in_manifest(root: PathBuf, text: &str, mistakes: Vec<Diagnostic>) -> Problem 
 pub fn only_on_a_mac(root: PathBuf, mut parts: Vec<Diagnostic>) -> Problem {
     parts.sort_by_key(|part| part.span.start);
     let text = fs::read_to_string(root.join(FILE)).unwrap_or_default();
-    in_manifest(root, &text, parts)
+    let path = root.join(FILE);
+    in_file(root, path, &text, parts)
 }
 
-fn read(root: PathBuf, text: &str) -> Result<Manifest, Problem> {
-    let shown = root.join(FILE).display().to_string();
-    let mut mistakes = Vec::new();
-    let toml = parse(text);
-    let settings = match &toml {
-        Ok(toml) => {
-            let mut reader = Reader { toml, mistakes };
-            let settings = reader.settings(&root);
-            mistakes = reader.mistakes;
-            mistakes.sort_by_key(|mistake| mistake.span.start);
-            settings
-        }
-        Err(mistake) => {
-            mistakes.push(Diagnostic::clone(mistake));
-            None
-        }
-    };
+fn read(root: PathBuf, text: &str, library: Option<&str>) -> Result<Manifest, Problem> {
+    let path = root.join(FILE);
+    let shown = path.display().to_string();
+    let (toml, mistake) = parse(text);
+    // A file for a newer Kraken can have anything else that this one doesn't know.
+    if let Some(mistake) = too_new(text, &toml, library) {
+        return Err(in_file(root, path, text, vec![mistake]));
+    }
+    let is_library = library.is_some() || is_library(&root, &toml);
+    let mut mistakes = Vec::from_iter(mistake.map(|mistake| *mistake));
+    let mut settings = None;
+    if mistakes.is_empty() {
+        let mut reader = Reader { toml: &toml, mistakes, is_library };
+        settings = reader.settings(&root);
+        mistakes = reader.mistakes;
+        mistakes.sort_by_key(|mistake| mistake.span.start);
+    }
     let Some(settings) = settings.filter(|_| mistakes.is_empty()) else {
-        return Err(in_manifest(root, text, mistakes));
+        return Err(in_file(root, path, text, mistakes));
     };
+    let manifest = |top: PathBuf, entry| Manifest {
+        name: settings.name.to_string(),
+        version: settings.version.to_string(),
+        kraken: settings.kraken.map(str::to_string),
+        overflow: settings.overflow,
+        c: settings.c,
+        dependencies: settings.dependencies,
+        top,
+        entry,
+        root: root.clone(),
+    };
+    if is_library {
+        return Ok(manifest(root.join(SOURCES), None));
+    }
 
     // One that is written in the manifest was checked together with the rest.
     let entry = path_of(&root, settings.entry.unwrap_or(DEFAULT_ENTRY));
@@ -163,16 +222,14 @@ fn read(root: PathBuf, text: &str) -> Result<Manifest, Problem> {
     let (message, help) = if entry.is_dir() {
         (is_a_folder(&entry), None)
     } else if !entry.is_file() {
-        let help = format!("create `{path}`, or set `entry` in `[package]` inside `{FILE}`");
+        let mut help = format!("create `{path}`, or set `entry` in `[package]` inside `{FILE}`");
+        if settings.entry.is_none() && has_code(&root.join(SOURCES)) {
+            help += &format!(". For a library, add `kraken = \"{}\"` there", this_middle());
+        }
         (format!("cannot find default entry file `{path}`"), Some(help))
     } else {
-        return Ok(Manifest {
-            name: settings.name.to_string(),
-            overflow: settings.overflow,
-            c: settings.c,
-            entry,
-            root,
-        });
+        let top = entry.parent().unwrap_or(Path::new("")).to_path_buf();
+        return Ok(manifest(top, Some(entry)));
     };
     Err(Problem::Other {
         code: "entry-file",
@@ -182,11 +239,138 @@ fn read(root: PathBuf, text: &str) -> Result<Manifest, Problem> {
     })
 }
 
+/// A project without a file for `fn main` is a library, if it has other files in `src` and says which Kraken it needs.
+fn is_library(root: &Path, toml: &[Table]) -> bool {
+    let has = |key: &str| {
+        toml[0].get("package").is_some_and(|package| match package.value {
+            Value::Table(i) | Value::Inline(i) => toml[i].get(key).is_some(),
+            _ => false,
+        })
+    };
+    has("kraken") && !has("entry") && !root.join(DEFAULT_ENTRY).exists() && has_code(&root.join(SOURCES))
+}
+
+/// This version without the last number, as in `kraken = "0.4"`.
+fn this_middle() -> &'static str {
+    THIS_KRAKEN.rsplit_once('.').map_or(THIS_KRAKEN, |(middle, _)| middle)
+}
+
+/// Whether there is a `.kr` file in this folder, or in one below it.
+fn has_code(folder: &Path) -> bool {
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => folders.push(entry.path()),
+            _ if name.ends_with(".kr") => return true,
+            _ => {}
+        }
+    }
+    folders.iter().any(|folder| has_code(folder))
+}
+
+/// The version of this compiler, such as `0.4.0`.
+pub const THIS_KRAKEN: &str = env!("CARGO_PKG_VERSION");
+
+/// The numbers in `0.4` or `0.4.1`.
+fn kraken_numbers(version: &str) -> Option<[u32; 3]> {
+    let parts: Vec<&str> = version.split('.').collect();
+    let is_number = |part: &&str| {
+        (1..=9).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()) && (*part == "0" || !part.starts_with('0'))
+    };
+    if !(2..=3).contains(&parts.len()) || !parts.iter().all(is_number) {
+        return None;
+    }
+    let number = |i: usize| parts.get(i).map_or(0, |part| part.parse().expect("at most 9 digits"));
+    Some([number(0), number(1), number(2)])
+}
+
+/// Whether something was written for a Kraken with a smaller number in the middle, or in front.
+pub fn is_older(kraken: &str) -> bool {
+    let this = kraken_numbers(THIS_KRAKEN).expect("a version with three numbers");
+    kraken_numbers(kraken).is_some_and(|written_for| written_for[..2] < this[..2])
+}
+
+/// The mistake of a `kraken.toml` that needs a newer Kraken than this one.
+const TOO_NEW: &str = "needs-newer-kraken";
+
+fn too_new(text: &str, toml: &[Table], library: Option<&str>) -> Option<Diagnostic> {
+    let (needed, span) = needed_kraken(text, toml)?;
+    if kraken_numbers(&needed)? <= kraken_numbers(THIS_KRAKEN)? {
+        return None;
+    }
+    let who = library.map_or("this project".to_string(), |word| format!("the library `{word}`"));
+    let message = format!("{who} needs Kraken {needed}, and this is Kraken {THIS_KRAKEN}");
+    Some(Diagnostic::error(message, span).with_code(TOO_NEW).with_help("install a newer Kraken"))
+}
+
+/// What `kraken` in `[package]` says. After a mistake in the file, this looks for the line in the rest of it.
+fn needed_kraken(text: &str, toml: &[Table]) -> Option<(String, Span)> {
+    let package = toml[0].get("package");
+    if let Some(Value::Table(i) | Value::Inline(i)) = package.map(|package| &package.value)
+        && let Some(Entry { value: Value::Str(needed), span, .. }) = toml[*i].get("kraken")
+    {
+        return Some((needed.clone(), *span));
+    }
+    let mut at = 0;
+    let mut is_package = false;
+    for line in text.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        if line.trim_start().starts_with('[') {
+            is_package = line.trim().starts_with("[package]");
+        }
+        let Some(value) = line.trim_start().strip_prefix("kraken").and_then(|rest| rest.trim_start().strip_prefix('=')) else {
+            continue;
+        };
+        let mut parts = value.split(['"', '\'']);
+        if let (true, Some(before), Some(needed), Some(_)) = (is_package, parts.next(), parts.next(), parts.next())
+            && before.trim().is_empty()
+        {
+            let start = start + (line.len() - value.len()) + before.len();
+            return Some((needed.to_string(), Span::new(start, start + needed.len() + 2)));
+        }
+    }
+    None
+}
+
 /// The path of a file in the project, without the `.` parts that `entry` can have.
 fn path_of(root: &Path, entry: &str) -> PathBuf {
     let parts = Path::new(entry).components().filter(|part| *part != Component::CurDir);
     root.join(parts.collect::<PathBuf>())
 }
+
+/// Leaves out every `..` with the folder in front of it, so that one folder has one path: `/a/c` for `/a/b/../c`. This is
+/// only done if it leads to the same folder, because `b` can be a link.
+fn short(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => _ = out.pop(),
+            _ => out.push(part),
+        }
+    }
+    let id = |path: &Path| fs::metadata(path.join(".")).ok().map(|about| (about.dev(), about.ino()));
+    if id(&out) == id(path) { out } else { path.to_path_buf() }
+}
+
+/// What is wrong with this word for a library, and what to write instead.
+fn wrong_word(word: &str) -> Option<(String, Option<String>)> {
+    if word == "std" || word == "main" {
+        return Some((format!("a library can't be called `{word}`"), None));
+    }
+    if word.len() > MAX_WORD {
+        return Some((format!("the name of a library can have at most {MAX_WORD} letters"), None));
+    }
+    wrong_name(word).map(|(why, help)| (why, help.map(str::to_string)))
+}
+
+/// The longest word for a library. It is a part of many names in the program.
+const MAX_WORD: usize = 64;
 
 fn is_a_folder(entry: &Path) -> String {
     format!("entry path `{}` is a folder, not a file", entry.display())
@@ -194,15 +378,19 @@ fn is_a_folder(entry: &Path) -> String {
 
 struct Settings<'a> {
     name: &'a str,
+    version: &'a str,
+    kraken: Option<&'a str>,
     entry: Option<&'a str>,
     overflow: Option<OverflowMode>,
     c: c_code::Settings,
+    dependencies: Vec<Dependency>,
 }
 
 /// Looks for the settings in the tables, and collects everything that is wrong with them.
 struct Reader<'a> {
     toml: &'a [Table],
     mistakes: Vec<Diagnostic>,
+    is_library: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -220,9 +408,13 @@ impl<'a> Reader<'a> {
         self.check_top();
         let package = self.table("package");
         let build = self.table("build");
-        let dependencies = self.table("dependencies");
-        if let Some(first) = dependencies.and_then(|table| table.entries.first()) {
-            self.wrong("no-dependencies", "dependencies are not supported yet", first.key);
+        let dependencies = self.table("dependencies").map(|table| self.dependencies(root, table)).unwrap_or_default();
+        if self.is_library {
+            for (table, why) in [(build, "a library can't have `[build]`, because the program decides this"), (self.table("c"), "a library can't use C yet")] {
+                if let Some(table) = table {
+                    self.wrong("library-setting", why, table.key);
+                }
+            }
         }
 
         let mut overflow = None;
@@ -239,13 +431,14 @@ impl<'a> Reader<'a> {
         let c = self.table("c").map(|c| self.c_settings(root, c)).unwrap_or_default();
 
         let package = package?;
-        self.check_keys(package, "package", &["name", "version", "edition", "entry"]);
+        self.check_keys(package, "package", &["name", "version", "edition", "kraken", "entry"]);
         for required in ["name", "version"] {
             if package.get(required).is_none() {
                 self.wrong("missing-key", format!("missing `{required}` in `[package]`"), package.key);
             }
         }
-        if let Some((version, span)) = self.string(package, "version")
+        let version = self.string(package, "version");
+        if let Some((version, span)) = version
             && let Err((message, help)) = check_version(version)
         {
             let mistake = Diagnostic::error(message, span).with_code("invalid-version");
@@ -256,20 +449,101 @@ impl<'a> Reader<'a> {
         {
             self.wrong("unsupported-edition", format!("unsupported edition `{edition}` (expected `2026`)"), span);
         }
+        let kraken = self.string(package, "kraken");
+        let this = this_middle();
+        if let Some((_, span)) = kraken.filter(|(kraken, _)| kraken_numbers(kraken).is_none()) {
+            let mistake = Diagnostic::error("`kraken` must be a version such as `0.4`", span).with_code("wrong-value");
+            self.mistakes.push(mistake.with_help(format!("write `\"{this}\"` for this Kraken")));
+        } else if self.is_library && package.get("kraken").is_none() {
+            let mistake = Diagnostic::error("missing `kraken` in `[package]`", package.key).with_code("missing-key");
+            let help = format!("a library says which Kraken it needs: add `kraken = \"{this}\"`");
+            self.mistakes.push(mistake.with_help(help));
+        }
         let entry = self.string(package, "entry");
         if let Some((entry, span)) = entry {
-            self.check_entry(root, entry, span);
+            match self.is_library {
+                true => self.wrong("library-setting", "a library can't have an `entry`, because it is not a program", span),
+                false => self.check_entry(root, entry, span),
+            }
         }
         let (name, span) = self.string(package, "name")?;
         if let Err(err) = scaffold::check_name(name, "package") {
             self.wrong("invalid-name", err, span);
         }
+        if self.is_library {
+            self.check_own_name(root, name, &dependencies);
+        }
         Some(Settings {
             name,
+            version: version?.0,
+            kraken: kraken.map(|(kraken, _)| kraken),
+            dependencies,
             entry: entry.map(|(entry, _)| entry),
             overflow,
             c,
         })
+    }
+
+    /// The libraries in `[dependencies]`.
+    fn dependencies(&mut self, root: &Path, table: &'a Table) -> Vec<Dependency> {
+        let mut found = Vec::new();
+        for entry in &table.entries {
+            let name = &entry.name;
+            if let Some((why, help)) = wrong_word(name) {
+                let mistake = Diagnostic::error(why, entry.key).with_code("library-name");
+                self.mistakes.push(mistake.with_some_help(help));
+                continue;
+            }
+            let (Value::Table(i) | Value::Inline(i)) = entry.value else {
+                let mistake = Diagnostic::error(format!("`{name}` has to say where the library is"), entry.span);
+                let help = format!("write `{name} = {{ path = \"../{name}\" }}`");
+                self.mistakes.push(mistake.with_code("wrong-value").with_help(help));
+                continue;
+            };
+            let library = &self.toml[i];
+            if let Some(git) = library.get("git") {
+                self.wrong("no-dependencies", "libraries from git are not supported yet", git.key);
+                continue;
+            }
+            self.check_keys(library, &format!("dependencies.{name}"), &["path"]);
+            if library.get("path").is_none() {
+                self.wrong("missing-key", format!("missing `path` in `{name}`"), entry.key);
+            }
+            let Some((path, span)) = self.string(library, "path") else { continue };
+            let folder = short(&path_of(root, path));
+            let shown = folder.display();
+            let is_own = |own: &Path| folder.join(".").canonicalize().is_ok_and(|to| own.canonicalize().is_ok_and(|own| to.starts_with(own)));
+            let own = if root.as_os_str().is_empty() { Path::new(".") } else { root };
+            let why = if path.is_empty() || Path::new(path).is_absolute() {
+                format!("`path` must start at the folder of this `{FILE}`, such as `../{name}`")
+            } else if !folder.join(".").is_dir() {
+                format!("the folder `{shown}` does not exist")
+            } else if !folder.join(FILE).is_file() {
+                format!("the folder `{shown}` has no `{FILE}`, so it is not a library")
+            } else if is_own(&own.join(SOURCES)) {
+                format!("the library `{name}` can't be inside of `{SOURCES}`")
+            } else {
+                found.push(Dependency { name: name.clone(), folder, span: entry.key });
+                continue;
+            };
+            self.wrong("library-path", why, span);
+        }
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        found
+    }
+
+    /// Inside of a library, its name leads to the files directly in `src`. So nothing else can have that name.
+    fn check_own_name(&mut self, root: &Path, name: &str, dependencies: &[Dependency]) {
+        if let Some(same) = dependencies.iter().find(|other| other.name.eq_ignore_ascii_case(name)) {
+            self.wrong("library-name", format!("`{}` is the name of this library itself", same.name), same.span);
+        }
+        let folders = fs::read_dir(root.join(SOURCES)).into_iter().flatten().flatten();
+        let mut names = folders.filter(|entry| entry.path().is_dir()).map(|entry| entry.file_name());
+        if let Some(folder) = names.find(|folder| folder.eq_ignore_ascii_case(name)) {
+            let message = format!("the folder `{SOURCES}/{}` has the name of the library itself", folder.display());
+            let mistake = Diagnostic::error(message, self.table("package").map_or(Span::new(0, 0), |package| package.key));
+            self.mistakes.push(mistake.with_code("library-name").with_help("give the folder another name"));
+        }
     }
 
     /// What `[c]` says about the C code in a program.
@@ -541,16 +815,16 @@ struct Key {
     span: Span,
 }
 
-/// Returns all tables. The first one is the file itself.
-fn parse(text: &str) -> Parsed<Vec<Table>> {
+/// Returns all tables. The first one is the file itself. After a mistake, they are the ones in front of it.
+fn parse(text: &str) -> (Vec<Table>, Option<Box<Diagnostic>>) {
     let mut parser = Parser {
         text,
         at: 0,
         tables: Vec::new(),
     };
     parser.start_table(Made::Header, 0, Span::new(0, 0));
-    parser.file()?;
-    Ok(parser.tables)
+    let mistake = parser.file().err();
+    (parser.tables, mistake)
 }
 
 struct Parser<'a> {
@@ -1216,7 +1490,7 @@ mod tests {
 
     /// Every mistake in a manifest: the message, the marked text between `>` and `<`, and the help.
     fn mistakes(text: &str) -> String {
-        let Err(Problem::InManifest(_, mistakes)) = read(PathBuf::from("/no-such-folder"), text) else {
+        let Err(Problem::InManifest(_, mistakes)) = read(PathBuf::from("/no-such-folder"), text, None) else {
             return "no mistakes".to_string();
         };
         let line = |mistake: &Diagnostic| {
@@ -1285,8 +1559,8 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
             ("[biuld]", "unknown table `[biuld]` >[biuld]< (did you mean `[build]`?)"),
             ("[tool.x]", "unknown table `[tool]` >[tool.x]<"),
             ("[[tool]]", "unknown table `[tool]` >[[tool]]<"),
-            ("[dependencies]\nhttp = '1'\njson = '1'", "dependencies are not supported yet >http<"),
-            ("[dependencies.http]", "dependencies are not supported yet >[dependencies.http]<"),
+            ("[dependencies]\nhttp = '1'", "`http` has to say where the library is >'1'< (write `http = { path = \"../http\" }`)"),
+            ("[dependencies.http]", "missing `path` in `http` >[dependencies.http]<"),
             ("[c]\nlink = 'z'", "`link` must be a list of strings, such as `[\"a\", \"b\"]` >'z'<"),
             ("[c]\nlink = ['z', 1]", "`link` can only have strings >1<"),
             ("[c]\nlink = ['-lz']", "`link` needs only the name of a library >'-lz'< (write a name such as `\"sqlite3\"`)"),
@@ -1456,7 +1730,7 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
     #[test]
     fn how_a_mistake_looks() {
         let text = "[build]\noverflow = \"wrap\"\n[build]\n";
-        let Err(problem) = read(PathBuf::from(".."), text) else {
+        let Err(problem) = read(PathBuf::from(".."), text, None) else {
             panic!("this is a mistake");
         };
         assert_eq!(
@@ -1501,7 +1775,8 @@ r = '''
 [[l]]
 k = 'last'
 "#;
-        let all = parse(text).unwrap_or_else(|mistake| panic!("{mistake:?}"));
+        let (all, mistake) = parse(text);
+        assert!(mistake.is_none(), "{mistake:?}");
         let find = |path: &str| {
             path.split('/').fold(Value::Table(0), |value, name| match value {
                 Value::Table(i) | Value::Tables(i) | Value::Inline(i) => {

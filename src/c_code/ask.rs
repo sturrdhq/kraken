@@ -1,8 +1,8 @@
 //! Asks clang for what only a C header knows: the values of its constants.
 //!
 //! clang compiles a file with one variable for each question. Its value is the answer, and is read from the object
-//! file, so nothing has to run. This happens in every build. The cache only knows the files that clang read last time,
-//! and not a new header in a folder that comes before them. With an old answer, a program would have wrong numbers.
+//! file, so nothing has to run. This happens in every build, because the answers aren't in the cache yet. With an old
+//! answer, a program would have wrong numbers.
 
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
