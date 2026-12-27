@@ -84,6 +84,37 @@ fn list_functions_work_in_tasks_and_start_tasks() {
     must_be_refused(include_str!("programs/task_lists_refused.txt"), 9);
 }
 
+/// A forgotten `try` or `else` in a closure is one error, the same one as anywhere else. A closure has no `fails` that could
+/// be added, also in a function that isn't `main`.
+#[test]
+fn an_unhandled_error_in_a_closure_has_one_message() {
+    let uses = [
+        "print(sync.spawn(|| check(1)).wait())",
+        "sync.spawn(|| check(1))",
+        "print(sync.spawn(|| { return check(1) }).wait())",
+        "print(sync.spawn[bool](|| check(1)).wait())",
+        "print(sync.spawn_os(|| check(1)).wait())",
+        "print(sync.catch_panic(|| check(1)) else false)",
+        "print(xs.map(|x| check(x)))",
+        "for x in xs.map(|x| check(x)) { print(x) }",
+        "print(xs.filter(|x| check(x)))",
+        "print(xs.find(|x| check(x)) else 0)",
+        "print(xs.count(|x| check(x)))",
+        "xs.retain(|x| check(x))",
+        "xs.sort_by(|a, b| check(a - b))",
+        "print(sync.spawn(|| xs.filter(|x| check(x))).wait())",
+    ];
+    for one in uses {
+        let code = format!(
+            "import \"std/sync\"\n\nfn check(x: int) -> bool fails str {{\n    if x > 5 {{ fail str(\"too big\") }}\n    \
+             return x > 1\n}}\n\nfn work() {{\n    let mut xs = [1, 2]\n    {one}\n    xs = []\n}}\n\nfn main() {{ work() }}\n"
+        );
+        let found = text(&Source::new("unhandled", &code).kraken(&["check"]).stderr);
+        let said: Vec<&str> = found.lines().map(str::trim).filter(|l| l.starts_with("error: ") || l.starts_with("= ")).collect();
+        assert_eq!(said, ["error: unhandled error from `check`", "= help: handle the error with `else err { ... }`"], "{one}: {found}");
+    }
+}
+
 fn must_run(file: &str, at_least: usize) {
     let all = programs(file);
     assert!(all.len() > at_least);

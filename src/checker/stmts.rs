@@ -359,6 +359,13 @@ impl<'a> FnChecker<'a> {
         if info.diverges {
             return;
         }
+        // An error that a closure doesn't handle is one mistake. After that, it goes on with the value.
+        if self.in_closure()
+            && let Type::Fallible { ok, .. } = &info.ty
+        {
+            self.reject_unhandled_fallible(&info.ty, expr);
+            info.ty = (**ok).clone();
+        }
         // In the last line, a `return` without a value says that the closure gives nothing.
         let is_statement = self.closures.last().is_some_and(|c| c.result == Some(span) && c.gives == Some(Type::Void));
         if self.gives_nothing_yet() && (info.ty == Type::Void || is_statement) {
