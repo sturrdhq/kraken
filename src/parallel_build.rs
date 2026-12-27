@@ -698,7 +698,7 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         }
     }
 
-    // The static functions that a function needs, in the order of their file, so each is there before it is
+    // The static functions that a function needs, in the order of their file, so nearly each is there before it is
     // called. Nothing if they are too large together, or need anything else that only their own file has.
     let statics_of = |first: &CFn<'a>| -> Option<Vec<&'a str>> {
         let mut names: Vec<&'a str> = Vec::new();
@@ -761,12 +761,18 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
                     continue;
                 }
                 room -= size;
-                for name in needed {
-                    let needed = statics[&(function.file, *name)];
+                for (i, name) in needed.iter().enumerate() {
+                    let copy = statics[&(function.file, *name)];
                     if has.insert(*name, function.file).is_none() {
-                        out.push_str(needed.text);
+                        // Two versions of functions with closures can call each other, so one is called before it is there.
+                        for later in needed[i + 1..].iter().filter(|later| generated_names(copy.text).any(|name| name == **later)) {
+                            let head = statics[&(function.file, *later)].text.split(" {\n").next().unwrap_or("");
+                            out.push_str(head);
+                            out.push_str(";\n");
+                        }
+                        out.push_str(copy.text);
                     }
-                    calls.extend(calls_of(needed));
+                    calls.extend(calls_of(copy));
                 }
                 out.push_str("extern inline __attribute__((gnu_inline)) ");
                 out.push_str(function.text);
@@ -2630,6 +2636,23 @@ fn main() {
         assert_eq!(files[0], first);
         assert!(files[1].contains("extern inline __attribute__((gnu_inline)) int kr_fn_few(int v0) {"), "{}", files[1]);
         assert!(!files[1].contains("int kr_fn_many(int v0) {"), "{}", files[1]);
+    }
+
+    #[test]
+    fn copies_that_call_each_other_are_declared_first() {
+        let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+        let header = "#define KR_UNUSED __attribute__((unused))\nextern int kr_fn_owner(int v0);\nextern int kr_fn_caller(int v0);\n";
+        let version = |name: &str, other: &str| {
+            format!("KR_UNUSED static int kr_fn_{name}(int v0) {{\n    return v0 > 0 ? kr_fn_{other}(v0 - 1) : 0;\n}}\n")
+        };
+        let declared = "KR_UNUSED static int kr_fn_even(int v0);\nKR_UNUSED static int kr_fn_odd(int v0);\n";
+        let owner = "int kr_fn_owner(int v0) {\n    return kr_fn_even(v0);\n}\n";
+        let first = [start, declared, &version("odd", "even"), &version("even", "odd"), owner].concat();
+        let caller = format!("{start}int kr_fn_caller(int v0) {{\n    return kr_fn_owner(v0);\n}}\n");
+        let files = with_copies_to_inline(header, &[&first, &caller]);
+        let copy = files[1].strip_prefix(start.trim_end()).unwrap().trim_start();
+        let even = "KR_UNUSED static int kr_fn_even(int v0);\n";
+        assert!(copy.starts_with(&[even, &version("odd", "even"), &version("even", "odd"), "extern inline"].concat()), "{copy}");
     }
 
     #[test]
