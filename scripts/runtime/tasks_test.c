@@ -16,6 +16,7 @@
  *   tasks_test running     the program ends while tasks run
  *   tasks_test turns       tasks that take turns do not keep the watcher busy
  *   tasks_test quiet       nothing runs while all tasks wait
+ *   tasks_test order       tasks that have begun go on before new ones start, but nobody waits forever
  *   tasks_test reuse       a new task gets the stack of one that has just been woken up
  *   tasks_test race        a mistake that ThreadSanitizer has to find
  *   tasks_test leak        a mistake that LeakSanitizer has to find
@@ -1245,6 +1246,124 @@ static void reuse(void) {
     }
 }
 
+/* ---- Order ---- */
+
+static void one_worker(void) {
+    kr_tasks_lock();
+    kr_tasks.processors = 1;
+    kr_tasks_allow();
+    kr_sys_unlock(&kr_tasks.lock);
+}
+
+static atomic_int fresh_started;
+
+static void is_fresh(void* args) {
+    (void)args;
+    atomic_fetch_add(&fresh_started, 1);
+    for (volatile int i = 0; i < 2000; i++) {}
+    atomic_fetch_add(&ended, 1);
+}
+
+#define HANDOVERS 200
+static KrChannel* there;
+static KrChannel* back;
+static atomic_int started_before; /* how many new ones came before the two had ended */
+
+/* These two only ever wait for each other. */
+static void hands_over(void* args) {
+    (void)args;
+    for (int i = 0, go = 1; go; i++) {
+        go = i < HANDOVERS || atomic_load(&fresh_started) == 0;
+        CHECK(kr_channel_send(there, &go, -1) == KR_CHANNEL_OK, "send");
+        if (go) CHECK(kr_channel_take(back, &go, -1) == KR_CHANNEL_OK, "take");
+    }
+    atomic_store(&started_before, atomic_load(&fresh_started));
+    atomic_fetch_add(&ended, 1);
+}
+
+static void hands_back(void* args) {
+    (void)args;
+    for (int go = 1; go;) {
+        CHECK(kr_channel_take(there, &go, -1) == KR_CHANNEL_OK, "take");
+        if (go) CHECK(kr_channel_send(back, &go, -1) == KR_CHANNEL_OK, "send");
+    }
+    atomic_fetch_add(&ended, 1);
+}
+
+/* With one worker, nothing else runs before this has made all of them. */
+static void makes_all(void* args) {
+    int n;
+    memcpy(&n, args, sizeof(n));
+    size_t before = memory_now();
+    /* These two begin first, and then go on before the others. */
+    kr_spawn(hands_over, NULL, 0);
+    kr_spawn(hands_back, NULL, 0);
+    for (int i = 0; i < n; i++) kr_spawn(is_fresh, NULL, 0);
+    size_t after = memory_now();
+    CHECK(SLOW || after < before || (after - before) / (size_t)n < 1000, "a new task needs no stack");
+    atomic_fetch_add(&ended, 1);
+}
+
+static void yields_until_fresh(void* args) {
+    (void)args;
+    while (atomic_load(&fresh_started) == 0) kr_task_yield();
+    atomic_fetch_add(&ended, 1);
+}
+
+static atomic_int least_yields;
+
+static void yields_to_fresh(void* args) {
+    (void)args;
+    int yields = 0;
+    kr_spawn(is_fresh, NULL, 0);
+    for (; atomic_load(&fresh_started) == 0; yields++) kr_task_yield();
+    if (yields < atomic_load(&least_yields)) atomic_store(&least_yields, yields);
+    atomic_fetch_add(&ended, 1);
+}
+
+static void order(void) {
+    const int n = 5000;
+    there = kr_channel_new(1, sizeof(int));
+    back = kr_channel_new(1, sizeof(int));
+    one_worker();
+    /* If the computer is busy, the watcher would add a worker in the middle of this, and then the numbers
+     * say nothing. */
+    atomic_store(&kr_tasks.look_helps, false);
+    int least = n;
+    int most = 0;
+    for (int round = 0; round < 5; round++) {
+        atomic_store(&fresh_started, 0);
+        kr_spawn(makes_all, &n, sizeof(n));
+        all_end(n + 3);
+        if (atomic_load(&started_before) < least) least = atomic_load(&started_before);
+        if (atomic_load(&started_before) > most) most = atomic_load(&started_before);
+    }
+    if (getenv("SHOW") != NULL) printf("%d to %d new ones began before\n", least, most);
+    CHECK(least < n / 4 && most > HANDOVERS, "those that have begun and the new ones take turns");
+
+    /* A task that yields lets a new one go first. */
+    atomic_store(&least_yields, n);
+    for (int round = 0; round < 20; round++) {
+        atomic_store(&fresh_started, 0);
+        kr_spawn(yields_to_fresh, NULL, 0);
+        all_end(2);
+    }
+    CHECK(atomic_load(&least_yields) <= 1, "one yield is enough");
+
+    /* But if they always have something to do, the new one still gets its turn. */
+    for (int round = 0; round < 20; round++) {
+        atomic_store(&fresh_started, 0);
+        kr_spawn(hands_over, NULL, 0);
+        kr_spawn(hands_back, NULL, 0);
+        kr_spawn(yields_until_fresh, NULL, 0);
+        kr_time_sleep_ms(1);
+        kr_spawn(is_fresh, NULL, 0);
+        all_end(4);
+    }
+    kr_channel_free(there);
+    kr_channel_free(back);
+}
+
 /* ---- Mistakes ---- */
 
 static int raced;
@@ -1351,6 +1470,8 @@ int main(int argc, char** argv) {
         turns();
     } else if (strcmp(mode, "quiet") == 0) {
         quiet();
+    } else if (strcmp(mode, "order") == 0) {
+        order();
     } else if (strcmp(mode, "reuse") == 0) {
         reuse();
     } else if (strcmp(mode, "race") == 0) {
