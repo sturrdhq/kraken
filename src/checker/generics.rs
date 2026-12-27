@@ -1270,7 +1270,7 @@ impl<'p> ProgramChecker<'p> {
         }
         self.registry.written_from.insert(key.clone(), template.to_string());
         if let Some(made) = Made::of(template).filter(|_| !self.alone) {
-            self.make_body(made, &mut decl, &mut env);
+            self.make_body(made, &all, &mut decl, &mut env);
             self.registry.made.insert(key.clone());
         }
         let mut r = Substitute(&env);
@@ -1311,12 +1311,16 @@ impl<'p> ProgramChecker<'p> {
         self.waiting.insert(key, version);
     }
 
-    /// Writes the body of a function of the library that is different for each type.
-    fn make_body(&mut self, made: Made, decl: &mut FnDecl, env: &mut HashMap<String, Type>) {
-        let ty = env.values().next().expect("it has one type parameter").clone();
-        self.write_out_json_types(&ty, made.way());
+    /// Writes the body of a function of the library that is different for each type. `args` are what stands for its type
+    /// parameters.
+    fn make_body(&mut self, made: Made, args: &[Type], decl: &mut FnDecl, env: &mut HashMap<String, Type>) {
+        let (ty, variant) = match args {
+            [ty, Type::Array(_, number)] => (ty, Some(*number)),
+            _ => (&args[0], None),
+        };
+        self.write_out_json_types(ty, made.way());
         let start = MADE_CODE + self.made_code;
-        let Some((mut body, types, len)) = json::body(&self.registry, made, &ty, start) else {
+        let Some((mut body, types, len)) = json::body(&self.registry, made, ty, variant, start) else {
             return;
         };
         self.made_code += len;

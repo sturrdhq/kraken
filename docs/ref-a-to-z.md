@@ -704,6 +704,8 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`str`](ref-text.md#str-and-str) | A literal such as "hi" is a &str. |
 | [`str.from_utf8`](ref-text.md#strfrom_utf8) | New text from bytes, or none if they aren't valid UTF-8. |
 | [`stringify`](std-json.md#stringify) | `std/json` · Writes a value as JSON: a struct, a list, a map, text, a number, or a `Json`. |
+| [`.strip_prefix`](ref-text.md#strip_prefix) | The rest after text, or none if it doesn't begin with text. |
+| [`.strip_suffix`](ref-text.md#strip_suffix) | The part before text, or none if it doesn't end with text. |
 | [`struct`](ref-structs.md) | `struct`. |
 | [`.swap`](ref-lists.md#swap) | Swaps two items. |
 | [`symlink`](std-fs.md#symlink) | `std/fs` · Creates a symbolic link at `path` pointing to `target` (`target` does not need to exist). |
