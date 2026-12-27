@@ -160,7 +160,7 @@ fn build_native_with_stats(
         Some(root) => root.to_path_buf(),
         None => cache::folder()?,
     };
-    compile_sharded(&sharded, &module.sources, out_bin, release, werror, c_parts, cpu, &cache_root)
+    compile_sharded(&sharded, &module.sources, out_bin, Mode { release, werror }, c_parts, cpu, &cache_root)
 }
 
 /// Says if generated C has the header for TLS, so the program needs [`cached_tls_library`].
@@ -733,12 +733,19 @@ fn cached_pieces(object: &Path, c: &str) -> Option<Pieces> {
     Some(pieces)
 }
 
+/// How the C code is compiled.
+#[derive(Clone, Copy)]
+struct Mode {
+    release: bool,
+    /// A warning of clang is an error.
+    werror: bool,
+}
+
 fn compile_sharded(
     sharded: &codegen_c::ShardedC,
     sources: &[(SourceFile, usize)],
     out_bin: &Path,
-    release: bool,
-    werror: bool,
+    Mode { release, werror }: Mode,
     c_parts: &CParts,
     cpu: &Cpu,
     cache_root: &Path,
@@ -2483,7 +2490,8 @@ fn main() {
             sharded.uses_tls = true;
             sharded.helpers_shard.push_str(call);
             let large = dir.join(format!("large_{release}"));
-            compile_sharded(&sharded, &module.sources, &large, release, true, &CParts::default(), &Cpu::default(), &root).unwrap();
+            let mode = Mode { release, werror: true };
+            compile_sharded(&sharded, &module.sources, &large, mode, &CParts::default(), &Cpu::default(), &root).unwrap();
             assert_eq!(run(&large), "AWS-LC 5.19.0 1\n72\n");
         }
         let _ = fs::remove_dir_all(&dir);
