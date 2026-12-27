@@ -361,7 +361,6 @@ struct Store { views: [&[int]], nums: [int] }
 
 struct Pair { views: &mut [&[int]], nums: &mut [int] }
 
-
 // The caller gives the pair away, so it knows that `nums` can end up in `views`.
 fn keep(p: Pair) { p.views.push(p.nums) }
 
