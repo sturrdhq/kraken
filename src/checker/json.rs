@@ -120,7 +120,7 @@ fn members<'r>(registry: &'r TypeRegistry, name: &str) -> Vec<Member<'r>> {
         let one = said.and_then(|said| said.fields.get(field));
         let leave_out = match one {
             Some(one) if one.omit_empty && can_be_empty(ty) => LeaveOut::IfEmpty,
-            Some(one) if one.omit_none && matches!(ty, Type::Optional(_)) => LeaveOut::IfNone,
+            Some(one) if one.omit_none && can_be_none(ty) => LeaveOut::IfNone,
             _ => LeaveOut::Never,
         };
         let name = one.and_then(|one| one.name.as_deref()).unwrap_or(field);
@@ -135,6 +135,15 @@ fn can_be_empty(ty: &Type) -> bool {
         Type::Str | Type::StrView | Type::List(_) | Type::Map(..) | Type::Optional(_) => true,
         Type::Ref { inner, .. } => can_be_empty(inner),
         _ => is_json(ty),
+    }
+}
+
+/// True for an optional, and for a pointer to one.
+fn can_be_none(ty: &Type) -> bool {
+    match ty {
+        Type::Optional(_) => true,
+        Type::Ref { inner, .. } => can_be_none(inner),
+        _ => false,
     }
 }
 
@@ -893,11 +902,11 @@ impl<'r> Code<'r> {
                 self.line("let mut is_first = true");
             }
             for member in &fields {
-                self.write_if(member, |me| {
+                self.write_if(member, |me, ty, place| {
                     me.line(if me.is_pretty { "out.push_str(is_first ? first : line)" } else { "if !is_first { out.push(',') }" });
                     me.far("line");
                     me.line("is_first = false");
-                    me.write_member(member);
+                    me.write_member(member.name, ty, place);
                 });
             }
             if !fields.is_empty() && self.is_pretty {
@@ -910,13 +919,13 @@ impl<'r> Code<'r> {
         for (i, member) in fields.iter().enumerate() {
             if member.leave_out == LeaveOut::Never {
                 self.between(if i > certain { "line" } else { "first" });
-                self.write_member(member);
+                self.write_member(member.name, member.ty, &format!("value.{}", member.field));
                 continue;
             }
             // One that is always there comes later, so there can be a comma after this one.
-            self.write_if(member, |me| {
+            self.write_if(member, |me, ty, place| {
                 me.between(if i > certain { "line" } else { "first" });
-                me.write_member(member);
+                me.write_member(member.name, ty, place);
                 if i < certain {
                     me.add(",");
                 }
@@ -926,35 +935,38 @@ impl<'r> Code<'r> {
         self.add("}");
     }
 
-    /// The name and the value of a field. For an optional that can be left out, `write_if` has named the value `there`.
-    fn write_member(&mut self, member: &Member) {
-        self.add(&format!("\"{}\"{}", escaped(member.name), if self.is_pretty { ": " } else { ":" }));
-        let place = format!("value.{}", member.field);
-        match (member.leave_out, member.ty) {
-            (LeaveOut::IfNone | LeaveOut::IfEmpty, Type::Optional(inner)) => self.write(inner, "(*there)", 1),
-            _ => self.write(member.ty, &place, 1),
-        }
+    /// The name of a field, and its value at `place`.
+    fn write_member(&mut self, name: &str, ty: &Type, place: &str) {
+        self.add(&format!("\"{}\"{}", escaped(name), if self.is_pretty { ": " } else { ":" }));
+        self.write(ty, place, 1);
     }
 
-    /// Writes with `f` if the field isn't left out.
-    fn write_if(&mut self, member: &Member, f: impl FnOnce(&mut Self)) {
+    /// Writes with `f` if the field isn't left out. `f` gets the type and the place of the value, which is what is inside
+    /// of an optional.
+    fn write_if(&mut self, member: &Member, f: impl FnOnce(&mut Self, &Type, &str)) {
         self.flush();
         let mut place = format!("value.{}", member.field);
         let mut ty = member.ty;
         let mut open = 0;
-        if let Type::Optional(inner) = ty {
-            self.line(&format!("if let there = &{place} {{"));
-            (place, ty, open) = ("(*there)".to_string(), &**inner, 1);
+        // A pointer to an optional can be `none` too.
+        loop {
+            match ty {
+                Type::Ref { inner, .. } => (place, ty) = (format!("(*{place})"), &**inner),
+                Type::Optional(inner) => {
+                    let name = self.new_name();
+                    self.line(&format!("if let {name} = &{place} {{"));
+                    (place, ty) = (format!("(*{name})"), &**inner);
+                    open += 1;
+                }
+                _ => break,
+            }
         }
         if member.leave_out == LeaveOut::IfEmpty && can_be_empty(ty) {
-            while let Type::Ref { inner, .. } = ty {
-                (place, ty) = (format!("(*{place})"), &**inner);
-            }
             let is_empty = if is_json(ty) { format!("is_blank(&{place})") } else { format!("{place}.is_empty()") };
             self.line(&format!("if !{is_empty} {{"));
             open += 1;
         }
-        f(self);
+        f(self, ty, &place);
         self.flush();
         self.line(&"}\n".repeat(open));
     }

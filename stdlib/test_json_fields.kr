@@ -171,6 +171,51 @@ impl Codable for Views {
     }
 }
 
+/// Also a pointer to an optional, and an optional pointer to one.
+struct Far {
+    a: &(str?)
+    b: &([int]?)
+    c: (&(str?))?
+    d: &(int?)
+    e: (&(int?))?
+    f: &(&(str?))
+    g: &((&str)?)
+}
+
+impl Codable for Far {
+    fn fields() -> [&str: [Field]] {
+        return [
+            "a": [Field.OmitEmpty],
+            "b": [Field.OmitEmpty],
+            "c": [Field.OmitEmpty],
+            "d": [Field.OmitNone],
+            "e": [Field.OmitNone],
+            "f": [Field.OmitNone],
+            "g": [Field.OmitEmpty],
+        ]
+    }
+}
+
+fn far_values() {
+    let texts: [str?] = [none, str(""), str("t")]
+    let lists: [[int]?] = [none, [], [1, 2]]
+    let numbers: [int?] = [none, 0, 5]
+    let views: [&str?] = [none, "", "v"]
+    for i in 0..3 {
+        let text = &texts[i]
+        let number = &numbers[i]
+        show_far(&Far(a: text, b: &lists[i], c: text, d: number, e: number, f: &text, g: &views[i]))
+        show_far(&Far(a: text, b: &lists[2], c: none, d: number, e: none, f: &text, g: &views[i]))
+    }
+}
+
+fn show_far(value: &Far) {
+    let text = json.stringify(value)
+    print(text)
+    let any: Json = json.parse(&json.pretty(value)) else { return }
+    if json.stringify(&any) != text { print("pretty:", json.pretty(value)) }
+}
+
 fn empty_values() {
     for text in ["null", "\"\"", "[]", "{}", "0", "false", "\"x\"", "[null]", "{\"\":0}"] {
         let a: Json = json.parse(text) else { return }
@@ -343,6 +388,7 @@ fn main() {
     each_flag()
     commas()
     empty_values()
+    far_values()
     names()
     types()
     messages()
@@ -422,6 +468,12 @@ fn main() {
 //> {"T":""}
 //> {}
 //> {"s":"s","l":[7],"m":{"k":1},"o":"o","T":"t"}
+//> {}
+//> {"b":[1,2]}
+//> {"d":0,"e":0,"f":""}
+//> {"b":[1,2],"d":0,"f":""}
+//> {"a":"t","b":[1,2],"c":"t","d":5,"e":5,"f":"t","g":"v"}
+//> {"a":"t","b":[1,2],"d":5,"f":"t","g":"v"}
 //> {"b":1,"a":2,"":"o"}
 //> Swapped(a: 2, b: 1, other: "o")
 //> {"user-id":1,"é":2,"😀 {x} }}":3,"\\":4,"\"":5,"\t\u0001":6,"userId":7,"user_id":8,"a b":9,"j":10}

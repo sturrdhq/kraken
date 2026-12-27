@@ -14553,7 +14553,8 @@ fn main() {
                 let Some(item_name) = public_name(item) else {
                     continue;
                 };
-                if !matches!(item, Item::Const(_)) && !matches!(item, Item::Enum(_)) {
+                // Nobody can call the others.
+                if !matches!(item, Item::Const(_) | Item::Enum(_) | Item::Trait(_)) {
                     add("", &format!("{name}."), item_name);
                 }
                 let given = match item {

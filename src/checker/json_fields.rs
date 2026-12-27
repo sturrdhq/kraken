@@ -170,7 +170,7 @@ impl<'p> ProgramChecker<'p> {
             let is_twice = flags[..i].iter().any(|other| other.name == flag.name);
             let why = match flag.name {
                 _ if is_twice => format!("`{name}` has it already"),
-                "OmitNone" if !matches!(field.ty.kind, TypeKind::Optional(_)) && !is_param(&field.ty, params) => format!("`{name}` is never `none`"),
+                "OmitNone" if !can_be_none(&field.ty, params) => format!("`{name}` is never `none`"),
                 "OmitNone" if has("Omit") => format!("`{name}` is never written, because of `Omit`"),
                 "OmitNone" if has("OmitEmpty") => "`OmitEmpty` leaves out `none` too".to_string(),
                 "OmitEmpty" if !can_be_empty(&field.ty, params) => format!("`{name}` is never empty"),
@@ -224,6 +224,15 @@ fn can_be_empty(ty: &TypeExpr, params: &[Ident]) -> bool {
         TypeKind::Ref { inner, .. } => can_be_empty(inner, params),
         TypeKind::Named(name) => name == "str" || name == super::json::JSON || is_param(ty, params),
         _ => false,
+    }
+}
+
+/// The same for `none` and `json::can_be_none`.
+fn can_be_none(ty: &TypeExpr, params: &[Ident]) -> bool {
+    match &ty.kind {
+        TypeKind::Optional(_) => true,
+        TypeKind::Ref { inner, .. } => can_be_none(inner, params),
+        _ => is_param(ty, params),
     }
 }
 
