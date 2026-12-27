@@ -98,12 +98,26 @@ impl Versions {
                     found |= self.gives.insert(f.name.clone(), first.clone()).is_none();
                 }
                 for inst in f.blocks.iter().flat_map(|block| &block.insts) {
-                    let IrInst::MakeClosure { function, captured, .. } = inst else { continue };
+                    // What a closure uses is behind a pointer, and what it took is the value itself.
+                    let (function, given): (_, Vec<_>) = match inst {
+                        IrInst::MakeClosure { function, captured, .. } => {
+                            (function, captured.iter().map(|pointer| pointed_at(f, *pointer)).collect())
+                        }
+                        IrInst::KeepClosure { function, taken, .. } => {
+                            (function, taken.iter().copied().map(Some).collect())
+                        }
+                        _ => continue,
+                    };
                     let Some(inside) = self.first.get(function) else { continue };
-                    for (id, pointer) in inside.captured().iter().zip(captured) {
-                        if let Some(name) = pointed_at(f, *pointer).and_then(|local| known.get(&local)) {
+                    for (id, local) in inside.captured().iter().zip(given) {
+                        if let Some(name) = local.and_then(|local| known.get(&local)) {
                             let known = outside.entry(function.clone()).or_default();
-                            found |= known.insert(*id, name.clone()).is_none();
+                            let before = known.insert(*id, name.clone());
+                            debug_assert!(
+                                before.as_ref().is_none_or(|old| old == name),
+                                "a closure is made in one place"
+                            );
+                            found |= before.is_none();
                         }
                     }
                 }

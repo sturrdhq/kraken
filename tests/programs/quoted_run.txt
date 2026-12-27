@@ -302,6 +302,147 @@ fn main() {
 //> one
 //>   two
 //>  0 77
+=== a view where a str is needed
+const CITY = "Lagos"
+
+struct User { name: str, nick: str?, tags: [str] }
+
+struct Pair[A, B] { a: A, b: B }
+
+enum Shape {
+    Named(str)
+    Box(w: int, label: str?)
+}
+
+fn greet(name: str) -> str { return f"hi {name}" }
+
+fn maybe(name: str?) -> str { return name else "nobody" }
+
+fn title(user: &User) -> str {
+    if user.tags.is_empty() { return CITY }
+    return &user.tags[0]
+}
+
+fn risky(line: &str) -> int fails str {
+    if line.contains(" ") { fail line.trim() }
+    return 1
+}
+
+fn reason(line: &str) -> str {
+    risky(line) else e { return e }
+    return "none"
+}
+
+fn id[T](x: T) -> T { return x }
+
+fn first[T](a: T, _b: T) -> T { return a }
+
+fn main() {
+    let line = str("Ada Bo")
+    let view: &str = &line
+    let mut user = User(name: view, nick: line[..3], tags: [view, "x"])
+    for word in line.split(" ") { user.tags.push(word) }
+    print(user.name, user.nick, user.tags)
+    user.name = CITY
+    user.nick = view
+    user.tags[1] = line[4..]
+    print(user.name, user.nick, user.tags, title(&user))
+    print(greet(view), greet(name: &user.name), maybe(view), greet(CITY), user.name)
+    let named = Shape.Named(view)
+    let sized = Shape.Box(w: 2, label: CITY)
+    print(named, sized)
+    let mut copies: [str] = []
+    for name in &user.tags { copies.push(name) }
+    for name in &mut user.tags { copies.push(name) }
+    for name in &["v", "w"] { copies.push(name) }
+    print(copies, reason(" a "))
+    let mut ages: [str: int] = [view: 1]
+    ages[line[..3]] = 2
+    let cities: [str: str] = ["Ada": CITY]
+    print(ages[view], ages["Ada"], cities)
+    let pair: Pair[str, int] = Pair(a: view, b: 1)
+    let same: str = id(first(view, "z"))
+    let one: str = first("b", view)
+    let two: [str] = [first(view, view), first("c", "d")]
+    let old = replace(&mut user.name, view)
+    print(pair.a, same, old, user.name, one, two)
+}
+//> Ada Bo "Ada" ["Ada Bo", "x", "Ada", "Bo"]
+//> Lagos "Ada Bo" ["Ada Bo", "Bo", "Ada", "Bo"] Ada Bo
+//> hi Ada Bo hi Lagos Ada Bo hi Lagos Lagos
+//> Named("Ada Bo") Box(2, "Lagos")
+//> ["Ada Bo", "Bo", "Ada", "Bo", "Ada Bo", "Bo", "Ada", "Bo", "v", "w"] a
+//> 1 2 {"Ada": "Lagos"}
+//> Ada Bo Ada Bo Lagos Ada Bo b ["Ada Bo", "c"]
+
+=== a text that is made of itself
+struct User { name: str, nick: str?, tags: [str] }
+
+fn cut(text: &mut str) { *text = text[1..] }
+
+fn main() {
+    let mut name = str("a name that is long enough for the heap")
+    name = name[2..]
+    name = name.trim()
+    cut(&mut name)
+    let mut user = User(name: name, nick: none, tags: [str("the first tag, which is quite long")])
+    user.name = user.name[1..]
+    user.nick = user.name[..5]
+    user.nick = (&user.nick else "none")[1..]
+    for _ in 0..20 { user.tags.push(&user.tags[0]) }
+    user.tags[0] = &user.tags[20]
+    user.tags[1] = user.tags[1][4..]
+    user.tags.insert(0, &user.tags[1])
+    print(user.name, user.nick, user.tags.len(), user.tags[0], user.tags[1])
+    let mut cities = ["key": str("a value that is long enough")]
+    cities["key"] = cities["key"][2..]
+    cities["other"] = &cities["key"]
+    print(cities.len(), cities["key"], cities["other"])
+}
+//> me that is long enough for the heap "e th" 22 first tag, which is quite long the first tag, which is quite long
+//> 2 value that is long enough value that is long enough
+
+=== views in branches
+fn made(n: int) -> str { return f"m{n}" }
+
+fn word(line: &str) -> &str { return line.trim() }
+
+fn main() {
+    let view: &str = "v"
+    for n in 0..3 {
+        let a: str = n == 0 ? view : "x"
+        let b: str = if n == 0 {
+            let text = made(n)
+            text[1..]
+        } else if n == 1 {
+            view
+        } else {
+            word(" w ")
+        }
+        let c: str? = n == 0 ? view : none
+        let d = n == 0 ? made(n) : view
+        let e = n == 0 ? view : made(n)
+        let f = n == 0 ? "x" : (n == 1 ? made(n) : view)
+        let g = when n {
+            0 { "x" }
+            1 { view }
+            _ { made(n) }
+        }
+        let h = [n == 0 ? view : "x", made(n), word(" w ")]
+        let i = ["k": view, "l": made(n)]
+        let mut j = n == 0 ? view : made(n)
+        j.push('+')
+        print(a, b, c, d, e, f, g, h, i["k"], j)
+    }
+    let own = made(1)
+    let all_views = own == "m1" ? view : "x"
+    print(all_views == view, own == (own == view ? view : word("m1")), view != own)
+}
+//> v 0 "v" m0 v x x ["v", "m0", "w"] v v+
+//> x v none v m1 m1 v ["x", "m1", "w"] v m1+
+//> x w none v m2 v m2 ["x", "m2", "w"] v m2+
+//> true true true
+
 === a pointer to a view
 fn first(line: &str) -> &str {
     return *(line.split(" ").get(0) else "none")
@@ -331,3 +472,151 @@ fn main() {
 //> b false a
 //> none true y
 //> c b nothing unknown 36
+
+=== in closures
+struct User { name: str, tags: [str] }
+
+fn conv(xs: &[str], f: &mut fn(&str) -> str) -> [str] {
+    let mut out: [str] = []
+    for x in xs { out.push(f(x)) }
+    return out
+}
+
+fn give(f: &mut fn(str, int)) {
+    for i in 0..3 { f(f"a text that is long enough for the heap {i}", i) }
+}
+
+fn pick(f: &fn() -> str) -> str { return f() }
+
+fn twice(f: &fn(str) -> str, text: &str) -> str { return f(f(text)) }
+
+fn count(xs: &[str], f: &mut fn(&str) -> str? fails str) -> int fails str {
+    let mut n = 0
+    for x in xs { if (try f(x)).is_some() { n += 1 } }
+    return n
+}
+
+fn first(xs: &[str]) -> &str {
+    // The closure gives a `str`, although this function gives a `&str`.
+    let all = conv(xs, |x| { return x })
+    print(all.len())
+    return &xs[0]
+}
+
+fn main() {
+    let xs = [str("one text that is long enough"), str("two, which is long enough too")]
+    let word: &str = "outside"
+    let mut own = str("own text that is long enough for the heap")
+    print(conv(&xs, |x| x))
+    print(conv(&xs, |x| x.starts_with("one") ? word : "short"))
+    print(conv(&xs, |x| if x.starts_with("two") { x } else { &own }))
+    // The variable outside changes in the same call that copies it.
+    print(conv(&xs, |x| {
+        own = x
+        return &own
+    }))
+    print(conv(&xs, |_| {
+        own = own[1..]
+        own[2..]
+    }))
+    let mut user = User(
+        name: "a name that is long enough",
+        tags: ["a tag that is long enough for the heap"],
+    )
+    give(|text, i| {
+        user.tags.push(&user.tags[0])
+        user.tags[0] = text[i as usize..]
+        if i == 1 { user.name = &text }
+        if i == 2 { user.tags.push(text) }
+    })
+    print(user.name, user.tags)
+    print(pick(|| &user.name), pick(|| user.name[2..6]), pick(|| pick(|| word)))
+    print(
+        twice(|t| t[1..], word),
+        twice(
+            |t| {
+                let u: &str = t.trim()
+                u
+            },
+            "  y ",
+        ),
+    )
+    let mut last: str? = none
+    let found = count(&xs, |x| {
+        let before = last.is_some()
+        last = x
+        if x.len() == 0 { fail "empty" }
+        return before ? x : none
+    }) else 9
+    print(found, last, first(&xs))
+}
+//> ["one text that is long enough", "two, which is long enough too"]
+//> ["outside", "short"]
+//> ["own text that is long enough for the heap", "two, which is long enough too"]
+//> ["one text that is long enough", "two, which is long enough too"]
+//> [", which is long enough too", " which is long enough too"]
+//> a text that is long enough for the heap 1 ["text that is long enough for the heap 2", "a tag that is long enough for the heap", "a text that is long enough for the heap 0", " text that is long enough for the heap 1", "a text that is long enough for the heap 2"]
+//> a text that is long enough for the heap 1 text outside
+//> tside y
+//> 2
+//> 1 "two, which is long enough too" one text that is long enough
+
+=== in list functions and tasks
+import "std/sync"
+
+struct User { name: str, tags: [str] }
+
+fn conv(users: &[User], word: &str) -> [str] {
+    return users.map(|u| u.tags.len() > 1 ? &u.name : word)
+}
+
+fn give(name: &str) -> User { return User(name: name, tags: [name, name[2..]]) }
+
+fn main() {
+    let mut names = [
+        str("one long enough for the heap"),
+        str("two long enough for the heap"),
+        str("three"),
+    ]
+    let word: &str = "outside"
+    let own = str("own text that is long enough for the heap")
+    let same: [str] = names.map(|n| n)
+    let parts: [str] = names.map(|n| n[1..])
+    let picked: [str] = names.map(|n| n.len() > 5 ? n : word)
+    let branch: [str] = names.map(|n| if n.len() > 5 { n } else { &own })
+    let early: [str] = names.map(|n| {
+        if n == "three" { return word }
+        return n
+    })
+    let users = names.map(|n| give(n))
+    let made = names.map(|n| User(name: n, tags: []))
+    let trimmed: [str] = names.filter(|n| n.len() > 5).map(|n| n.trim())
+    let one: str = names.find(|n| n.starts_with("two")) else word
+    let caught: str = sync.catch_panic(|| own[4..]) else word
+    let told: str = sync.catch_panic(|| if own.len() > 5 { &own } else { word }) else "x"
+    // The list closes, and what came from it stays.
+    names.retain(|n| n != own)
+    names.sort_by(|a, b| a.len() < b.len())
+    names = ["new"]
+    print(same, parts)
+    print(picked, branch, early)
+    print(users.map(|u| &u.name), users.map(|u| u.tags.len()), made.len(), trimmed)
+    print(one, caught, told, conv(&users, word))
+    let fixed: str = sync.spawn(|| "fixed").wait()
+    let moved = own.copy()
+    let from_task: sync.Task[str] = sync.spawn(|| moved[4..])
+    let again = own.copy()
+    let count = 3
+    let half = sync.spawn_os[str](|| count > 2 ? &again : "x").wait()
+    let user = give(&own)
+    let name = sync.spawn[str](|| {
+        if user.tags.len() > 5 { return "many" }
+        return &user.name
+    })
+    print(fixed, from_task.wait(), half, name.wait(), names)
+}
+//> ["one long enough for the heap", "two long enough for the heap", "three"] ["ne long enough for the heap", "wo long enough for the heap", "hree"]
+//> ["one long enough for the heap", "two long enough for the heap", "outside"] ["one long enough for the heap", "two long enough for the heap", "own text that is long enough for the heap"] ["one long enough for the heap", "two long enough for the heap", "outside"]
+//> ["one long enough for the heap", "two long enough for the heap", "three"] [2, 2, 2] 3 ["one long enough for the heap", "two long enough for the heap"]
+//> two long enough for the heap text that is long enough for the heap own text that is long enough for the heap ["one long enough for the heap", "two long enough for the heap", "three"]
+//> fixed text that is long enough for the heap own text that is long enough for the heap own text that is long enough for the heap ["new"]

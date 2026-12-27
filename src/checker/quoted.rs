@@ -1,12 +1,11 @@
-//! A text in quotes as a `str`: `User(name: "Ada")`, `return "none"`, `names.push("Ada")`.
+//! A `&str` where a `str` is needed: `User(name: "Ada")`, `return line.trim()`, `names.push(word)`.
 //!
-//! `"Ada"` is a `&str` into the program. Where a `str` is needed, it is `str("Ada")`, a text of its own. This only counts
-//! for a text that is written right there, so a copy of a text always shows in the code: a variable with a `&str` still
-//! needs `str(..)`. Where the type isn't known, as in `let x = "Ada"`, and where the text is only read, as in
-//! `name == "Ada"`, it stays a `&str`.
+//! There, `"Ada"` is `str("Ada")` and `word` is `str(word)`: a text of its own. Where the type isn't known, as in
+//! `let x = "Ada"`, and where the text is only read, as in `name == "Ada"`, it stays a `&str`.
 //!
-//! The checker decides that for each text, and writes down the ones that aren't a `&str` in `Findings::expr_types`. The
-//! IR reads it there, so the two always agree.
+//! The checker decides that for each text. It writes down the texts in quotes that aren't a `&str` in
+//! `Findings::expr_types`, and every other expression whose text is copied in `Findings::text_copies`. The IR reads it
+//! there, so the two always agree.
 
 use super::*;
 
@@ -20,41 +19,27 @@ fn quoted_type(expected: Option<&Type>) -> Type {
     }
 }
 
-/// The texts in quotes that can be the value of an expression. For `yes ? "a" : name`, that is `"a"`, and there are
-/// others.
+/// The expressions that can be the value of an expression: `"a"` and `name` for `yes ? "a" : name`.
 #[derive(Default)]
-pub(super) struct Quoted {
-    places: Vec<Span>,
+pub(super) struct Values {
+    /// The texts in quotes.
+    quoted: Vec<Span>,
+    others: Vec<Span>,
     /// The `? :`, `if` and `when` around them.
     branches: Vec<Span>,
-    others: bool,
 }
 
-impl Quoted {
-    /// Those of one value.
-    pub(super) fn of(expr: &Expr) -> Self {
+impl Values {
+    /// Those of one or more values.
+    pub(super) fn of<'e>(values: impl IntoIterator<Item = &'e Expr>) -> Self {
         let mut found = Self::default();
-        found.add(expr);
+        values.into_iter().for_each(|value| found.add(value));
         found
-    }
-
-    /// Those of the value of a block.
-    pub(super) fn of_block(block: &Block) -> Self {
-        let mut found = Self::default();
-        found.add_block(block);
-        found
-    }
-
-    /// Adds a value after the ones so far. Once there is something else, no text in quotes among them becomes a `str`.
-    pub(super) fn add_next(&mut self, expr: &Expr) {
-        if !self.others {
-            self.add(expr);
-        }
     }
 
     fn add(&mut self, expr: &Expr) {
         match &expr.kind {
-            ExprKind::Literal(Literal::Str(_)) => self.places.push(expr.span),
+            ExprKind::Literal(Literal::Str(_)) => self.quoted.push(expr.span),
             ExprKind::Ternary { then_expr, else_expr, .. } => {
                 self.branches.push(expr.span);
                 self.add(then_expr);
@@ -74,31 +59,56 @@ impl Quoted {
                 arms.iter().for_each(|arm| self.add_block(&arm.body));
             }
             ExprKind::Block(block) => self.add_block(block),
-            _ => self.others = true,
+            _ => self.others.push(expr.span),
         }
     }
 
     /// A block that ends in `return` has no value.
-    pub(super) fn add_block(&mut self, block: &Block) {
-        if let Some(StmtKind::Expr { expr, has_semi: false }) = block.stmts.last().map(|stmt| &stmt.kind) {
+    fn add_block(&mut self, block: &Block) {
+        if let Some(expr) = value_of(block) {
             self.add(expr);
         }
     }
 }
 
-/// The type to expect of `next`, after values that are a `ty` so far. If those are only texts in quotes, and there are more
-/// in `next`, that is none: whether they all are a `str` isn't clear yet, as in `yes ? "a" : (no ? name : "b")`.
-pub(super) fn known_so_far<'t>(ty: &'t Type, before: &Quoted, next: impl FnOnce() -> Quoted) -> Option<&'t Type> {
-    let is_open = *ty == Type::StrView && !before.others && !before.places.is_empty() && !next().places.is_empty();
-    Some(ty).filter(|_| !is_open)
+/// The last expression of a block, if the block gives its value.
+pub(super) fn value_of(block: &Block) -> Option<&Expr> {
+    match &block.stmts.last()?.kind {
+        StmtKind::Expr { expr, has_semi: false } => Some(expr),
+        _ => None,
+    }
 }
 
-/// The type to expect of a value that is only read, as in `name == "Ada"`. A text in quotes is read where it is in the
-/// program there, so it isn't told that the other side is a `str`.
-pub(super) fn only_read<'t>(expr: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
-    expected.filter(|_| {
-        quoted_type(expected) == Type::StrView || Quoted::of(expr).places.is_empty()
-    })
+/// Whether the value of `expr` is one of several expressions in it, or a text in quotes. These can be a `&str` or a `str`,
+/// whichever is needed.
+fn is_open(expr: &Expr) -> bool {
+    use ExprKind::*;
+    matches!(expr.kind, Literal(self::Literal::Str(_)) | Ternary { .. } | If { .. } | When { .. } | Block(_))
+}
+
+/// The type to expect of `next`, after values that are a `ty` so far. For a `&str` that is none if `next` has branches:
+/// if one of them is a `str`, they all are, as in `yes ? "a" : (no ? name : "b")`.
+pub(super) fn known_so_far<'t>(ty: &'t Type, next: Option<&Expr>) -> Option<&'t Type> {
+    Some(ty).filter(|ty| **ty != Type::StrView || !next.is_some_and(is_open))
+}
+
+/// The type to expect of a value that is only read.
+fn only_read<'t>(expr: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
+    expected.filter(|_| quoted_type(expected) == Type::StrView || !is_open(expr))
+}
+
+/// Whether a value of the type `ty` points to a text: a `&str`, also behind more pointers, and a `&mut str`.
+fn points_to_text(ty: &Type) -> bool {
+    match ty {
+        Type::StrView => true,
+        Type::Ref { .. } => ty.behind_pointers().is_text(),
+        _ => false,
+    }
+}
+
+/// Whether an `actual` becomes a `str` of its own where `wanted` is needed.
+pub(super) fn becomes_str(wanted: &Type, actual: &Type) -> bool {
+    *wanted.in_sum() == Type::Str && points_to_text(actual)
 }
 
 /// Whether `expr` is a text in quotes, or a list or map with nothing else in it.
@@ -134,14 +144,50 @@ impl<'a> FnChecker<'a> {
         ExprInfo::primitive(ty)
     }
 
-    /// Makes the texts in quotes from `before` a `str` if the value after them is one, as in `known ? "none" : name` and
-    /// `["none", name]`. `ty` is their type so far. Another `&str` among them doesn't become a `str`, so then they all
-    /// stay as they are.
-    pub(super) fn follow_str(&mut self, ty: &mut Type, next: &Type, before: &Quoted) {
-        if *ty == Type::StrView && *next.in_sum() == Type::Str && !before.others {
-            let places = before.places.iter().chain(&before.branches);
-            self.findings.expr_types.extend(places.map(|place| (*place, Type::Str)));
-            *ty = Type::Str;
+    /// Checks a value that is only read, as on both sides of `name == "Ada"`. `expected` is the type of the other side, so
+    /// no text becomes a `str` here because of it.
+    pub(super) fn check_read(&mut self, expr: &'a Expr, expected: Option<&Type>) -> ExprInfo {
+        self.only_reads = true;
+        self.check_expr(expr, only_read(expr, expected))
+    }
+
+    /// The same for `expr` in `&expr`.
+    pub(super) fn check_read_place(&mut self, expr: &'a Expr, expected: &Type) -> ExprInfo {
+        self.check_expr_full(expr, only_read(expr, Some(expected)), true, true)
+    }
+
+    /// Makes the text in `info`, the value of `expr`, a `str` of its own if that is `expected`.
+    pub(super) fn copy_text_if_needed(&mut self, info: &mut ExprInfo, expected: Option<&Type>, expr: &Expr) {
+        if !points_to_text(&info.ty) || is_open(expr) {
+            return;
+        }
+        if expected.is_some_and(|wanted| becomes_str(wanted, &info.ty)) {
+            self.findings.text_copies.insert(expr.span);
+            *info = ExprInfo { diverges: info.diverges, ..ExprInfo::primitive(Type::Str) };
+        } else {
+            // It can have been checked with another type before, to find out which version of a function to call.
+            self.findings.text_copies.remove(&expr.span);
+        }
+    }
+
+    /// Makes the values from `before` a `str` if the one after them is a `str`, as in `known ? "none" : name` and
+    /// `["none", name]`. `ty` is their type so far. True if they did.
+    pub(super) fn follow_str(&mut self, ty: &mut Type, next: &Type, before: impl FnOnce() -> Values) -> bool {
+        if *ty != Type::StrView || *next.in_sum() != Type::Str {
+            return false;
+        }
+        let Values { quoted, others, branches } = before();
+        let places = quoted.into_iter().chain(branches);
+        self.findings.expr_types.extend(places.map(|place| (place, Type::Str)));
+        self.findings.text_copies.extend(others);
+        *ty = Type::Str;
+        true
+    }
+
+    /// The same for a value: a `str` of its own doesn't point to anything.
+    pub(super) fn follow_as_str(&mut self, info: &mut ExprInfo, next: &Type, before: impl FnOnce() -> Values) {
+        if self.follow_str(&mut info.ty, next, before) {
+            *info = ExprInfo { diverges: info.diverges, ..ExprInfo::primitive(Type::Str) };
         }
     }
 }
