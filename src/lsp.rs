@@ -3047,6 +3047,8 @@ impl Doc {
             format!("`auto fn {}` runs by itself", symbol.name)
         } else if symbol.is_equals() {
             "`==` uses it".to_string()
+        } else if symbol.is_for_json {
+            "JSON calls it".to_string()
         } else {
             let calls_it =
                 |next: Option<SymbolId>| next == Some(id) || (next.is_none() && symbol.is_next());
@@ -9890,6 +9892,39 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         ] {
             assert!(!has(src), "{src}");
         }
+    }
+
+    /// `encode` and `decode` aren't in the trait, because each type has other ones. JSON still calls them.
+    #[test]
+    fn the_functions_for_json_keep_their_names() {
+        let program = |own: &str, in_impl: &str| {
+            format!(
+                "import {{ Encodable }} from \"std/json\"\nstruct S {{\n    n: int\n{own}}}\nimpl Encodable for S {{\n{in_impl}}}\nfn main() {{ print(S(n: 1).n) }}\n"
+            )
+        };
+        let encode = "    fn |encode(&self) -> int { return self.n }\n";
+        for src in [program("", encode), program(encode, "")] {
+            let reply = ask(&src, "rename", vec![("newName", "stop".into())]);
+            let reason = "`encode` has to keep this name, because JSON calls it";
+            assert_eq!(reply.get("error").get("message").as_str(), Some(reason), "{src}");
+            let (server, ..) = open(&src);
+            let lints: Vec<&str> = server.docs[URI].analysis.lints.iter().map(|l| l.message.as_str()).collect();
+            assert_eq!(lints, [""; 0], "{src}");
+        }
+        // JSON calls these three without their names in the program.
+        let src = "import { Codable, Field, ListOf } from \"std/json\"\nstruct Each {\n    n: int\n    fn next(&mut self) -> int? { return self.n }\n}\nstruct S {\n    n: int\n    fn new() -> S { return S(n: 0) }\n    fn is_empty(&self) -> bool { return self.n == 0 }\n}\nimpl Codable for S {\n    fn encode(&self) -> ListOf[Each] { return ListOf(Each(n: self.n)) }\n    fn decode(all: [int]) -> S { return S(n: all.len() as int) }\n}\nstruct T { s: S }\nimpl Codable for T {\n    fn fields() -> [&str: [Field]] { return [\"s\": [Field.OmitEmpty]] }\n}\nfn main() { print(T(s: S(n: 1)).s.n) }\n";
+        let never = |src: &str| {
+            let (server, ..) = open(&format!("{src}|"));
+            let lints = server.docs[URI].analysis.lints.iter().map(|l| l.message.clone());
+            lints.filter(|text| text.ends_with("is never called")).collect::<Vec<_>>()
+        };
+        assert_eq!(never(src), [""; 0]);
+        assert_eq!(never(&src.replace("[Field.OmitEmpty]", "[]")), ["`new` is never called", "`is_empty` is never called"]);
+        let list = src.replace("ListOf[Each]", "[int]").replace("ListOf(Each(n: self.n))", "[Each(n: 1).n]");
+        assert_eq!(never(&list), ["`next` is never called"]);
+        // Without the `impl`, it's a function as every other.
+        let src = program(encode, "").replace("impl Encodable for S {\n}\n", "");
+        assert!(ask(&src, "rename", vec![("newName", "stop".into())]).get("error").is_null());
     }
 
     /// Only `close` can run by itself. A normal function called `close` can get any name.

@@ -143,9 +143,31 @@ pub struct Member {
 /// ```
 ///
 /// The fields that aren't in the list are read and written as usual.
+///
+/// A type that is something else in JSON has `encode` and `decode` instead of `fields`:
+///
+/// ```
+/// impl Codable for Date {
+///     fn encode(&self) -> str { return f"{self.year}-{self.month:02}-{self.day:02}" }
+///
+///     fn decode(text: &str) -> Date fails str {
+///         return parse_date(text) else { fail f"expected a date such as 2026-12-26, found `{text}`" }
+///     }
+/// }
+/// ```
+///
+/// `encode` can give anything that has JSON: a text, a number, a list, another struct, a `Json`. `decode` takes the
+/// same type, or a `&str` for a text. Without `fails str`, it can't go wrong. For a type with many values, see `ListOf`
+/// and `Items`.
 pub trait Codable {
     fn fields() -> [&str: [Field]]
 }
+
+/// One half of `Codable`: a type that is written with its own `encode`, and that is never read.
+pub trait Encodable {}
+
+/// The other half: a type that is read with its own `decode`, and that is never written.
+pub trait Decodable {}
 
 /// What is different about a field in JSON.
 pub enum Field {
@@ -155,6 +177,7 @@ pub enum Field {
     Omit
     /// Not written if it is `none`.
     OmitNone
-    /// Not written if it is `none`, or an empty text, list or map. If it is missing in the text, it is read as empty.
+    /// Not written if it is `none`, or an empty text, list or map. If it is missing in the text, it is read as empty. It is
+    /// also for a struct with `fn new()` and `fn is_empty(&self) -> bool`, such as a `Set`.
     OmitEmpty
 }

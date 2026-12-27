@@ -22,6 +22,7 @@ mod exprs;
 mod generics;
 mod json;
 mod json_fields;
+mod json_own;
 mod library;
 mod limits;
 mod lists;
@@ -41,11 +42,12 @@ pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
 pub(crate) use generics::replace_self;
-pub(crate) use json::is_codable;
+pub(crate) use json::{has_halves, is_codable};
+pub(crate) use json_own::functions_of as json_functions_of;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
 use temporary::CHANGED_TEMPORARY;
 pub(crate) use traits::is_name_of;
-pub use uses::{block_reads, reads};
+pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of,

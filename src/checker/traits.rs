@@ -253,11 +253,14 @@ impl<'p> ProgramChecker<'p> {
         let mut functions = HashMap::new();
         for f in &i.functions {
             let name = crate::names::without_impl(&f.name.name);
-            if let Some(of) = t.functions.iter().find(|of| of.name.name == name) {
+            let of = t.functions.iter().find(|of| of.name.name == name);
+            if of.is_some() || json_own::functions_of(of_trait).contains(&name) {
                 let has_self = |ty: &Option<TypeExpr>| ty.as_ref().is_some_and(TypeExpr::mentions_self);
-                if !of.return_from.is_empty() && has_self(&of.return_type)
-                    || !of.error_from.is_empty() && has_self(&of.error_type)
-                {
+                let repeats_from = |of: &FnDecl| {
+                    !of.return_from.is_empty() && has_self(&of.return_type)
+                        || !of.error_from.is_empty() && has_self(&of.error_type)
+                };
+                if of.is_some_and(repeats_from) {
                     self.traits.repeated_from.insert(f.span);
                 }
                 functions.entry(name.to_string()).or_insert_with(|| f.name.name.clone());
@@ -269,8 +272,11 @@ impl<'p> ProgramChecker<'p> {
                 self.report(or_similar(found, name, known, "declared here"));
             }
         }
+        // JSON has two ways to write an `impl`, and only one of them is in the trait.
+        let own_json = self.own_json_in(i, &owner, &mut functions);
+        let asked = if own_json.is_some() { &[][..] } else { &t.functions };
         let mut missing: Vec<&FnDecl> = Vec::new();
-        for f in &t.functions {
+        for f in asked {
             let name = &f.name.name;
             if functions.contains_key(name) {
                 continue;
@@ -301,10 +307,14 @@ impl<'p> ProgramChecker<'p> {
                     found = found.with_label(*own, "this one is private to its module");
                 }
             }
+            if !json_own::functions_of(of_trait).is_empty() {
+                found = found.with_note("a type that is something else in JSON, such as a text, has `encode` and `decode` instead");
+            }
             let first = signature_text(missing[0]);
             self.report(found.with_help(format!("write `{first} {{ ... }}` in it")));
         }
-        let wrong: HashSet<String> = missing.iter().map(|f| f.name.name.clone()).collect();
+        let mut wrong: HashSet<String> = missing.iter().map(|f| f.name.name.clone()).collect();
+        wrong.extend(own_json.into_iter().flatten().map(str::to_string));
         functions.extend(wrong.iter().map(|name| (name.clone(), name.clone())));
         // `collect_limits` reports the ones that aren't a trait.
         let limit = |(param, written): &(usize, TypeExpr)| {
@@ -393,7 +403,7 @@ impl<'p> ProgramChecker<'p> {
     }
 
     /// The function that the type itself has under this name, if the module of the `impl` can use it.
-    fn own_function(&self, owner: &str, name: &str, i: &ImplDecl) -> Option<Span> {
+    pub(super) fn own_function(&self, owner: &str, name: &str, i: &ImplDecl) -> Option<Span> {
         let key = format!("{owner}.{name}");
         let is_private = self.registry.private.contains_key(&format!("{key}()"));
         if is_private && module_of(owner) != i.module {
