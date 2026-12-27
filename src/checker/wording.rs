@@ -663,6 +663,9 @@ impl<'a> FnChecker<'a> {
             let text = value.and_then(Expr::text_before_dot).unwrap_or_default();
             return Some(format!("the text can be missing, so it isn't copied by itself: use `{text}.copy()`"));
         }
+        if c_types::is_kept_by_c(expected, &actual.ty, matches!(wanted, Wanted::Here)) {
+            return Some("only a pointer that C gave can be here, because C could use it for longer than the value lives".into());
+        }
         if let Some(help) = self.c_conversion(expected, &actual.ty) {
             return Some(help);
         }

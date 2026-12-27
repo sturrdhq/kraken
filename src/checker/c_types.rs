@@ -29,6 +29,14 @@ fn fits_c(wanted: &Type, given: &Type) -> bool {
     (*mutable || !changes) && (is_item || **inner == *wanted)
 }
 
+/// Whether `given` is a value of Kraken, or a pointer to one, where a pointer stays: in a field or a variable (`stays`),
+/// or in a parameter of a Kraken function. Only a call to C can take these, because its pointer is gone after it.
+pub(super) fn is_kept_by_c(wanted: &Type, given: &Type, stays: bool) -> bool {
+    let Some((changes, _)) = c_pointer(wanted) else { return false };
+    let is_text = given.is_text() || matches!(given, Type::Ref { inner, .. } if **inner == Type::Str);
+    fits_c(wanted, given) || stays && (is_text || fits_c(wanted, &Type::make_ref(changes, given.clone())))
+}
+
 /// The type of a C pointer. `inner` is what is behind it.
 pub(super) fn pointer_type(
     registry: &TypeRegistry,

@@ -1,44 +1,68 @@
 error: missing field `y` in `point` constructor
- --> main.kr:9:13
-  |
-4 |     struct point { x: f32, y: f32 }
-  |                            - defined here
+  --> main.kr:11:13
+   |
+ 4 |     struct point { x: f32, y: f32 }
+   |                            - defined here
 ...
-9 |     let p = point(x: 1.0)
-  |             ^^^^^^^^^^^^^
+11 |     let p = point(x: 1.0)
+   |             ^^^^^^^^^^^^^
 
 error: `point` has no field `z`
-  --> main.kr:10:35
+  --> main.kr:12:35
    |
-10 |     let q = point(x: 1.0, y: 2.0, z: 3.0)
+12 |     let q = point(x: 1.0, y: 2.0, z: 3.0)
    |                                   ^^^^^^
 
 error: `point` has no field `z`
-  --> main.kr:11:13
+  --> main.kr:13:13
    |
-11 |     print(p.z, q.x + 1)
+13 |     print(p.z, q.x + 1)
    |             ^
 
 error: cannot apply `+` to `f32` and `i64`
-  --> main.kr:11:16
+  --> main.kr:13:16
    |
-11 |     print(p.z, q.x + 1)
+13 |     print(p.z, q.x + 1)
    |                ^^^^^^^
    = help: convert one side explicitly with `as`
 
 error: cannot assign to `p` because it is not mutable
-  --> main.kr:12:5
+  --> main.kr:14:5
    |
- 9 |     let p = point(x: 1.0)
+11 |     let p = point(x: 1.0)
    |         - declared without `mut`
 ...
-12 |     p.x = 2.0
+14 |     p.x = 2.0
    |     ^^^
 
-error: this closure can't take `n` along
-  --> main.kr:14:38
+error: type mismatch: expected `*u8?`, found `&str`
+  --> main.kr:15:28
    |
-14 |     let _t = sync.spawn(|| n.value + n.copy().value)
+15 |     let mut n = node(name: "one", value: 1, next: none)
+   |                            ^^^^^
+   = help: only a pointer that C gave can be here, because C could use it for longer than the value lives
+
+error: type mismatch: expected `*mut node?`, found `&mut node`
+  --> main.kr:16:14
+   |
+16 |     n.next = &mut n
+   |              ^^^^^^
+   = help: only a pointer that C gave can be here, because C could use it for longer than the value lives
+
+error: type mismatch: expected `*i32`, found `&i32`
+  --> main.kr:17:10
+   |
+ 8 | fn keep(_p: *i32) {}
+   |         -------- parameter takes `*i32`
+...
+17 |     keep(&n.value)
+   |          ^^^^^^^^ expected `*i32`, found `&i32`
+   = help: only a pointer that C gave can be here, because C could use it for longer than the value lives
+
+error: this closure can't take `n` along
+  --> main.kr:18:38
+   |
+18 |     let _t = sync.spawn(|| n.value + n.copy().value)
    |                         --           ^ this `node` has a C pointer in it
    |                         |
    |                         can run after this function has ended
