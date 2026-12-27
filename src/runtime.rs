@@ -42,6 +42,7 @@ typedef unsigned __int128 kr_u128;
 #if defined(__GNUC__) || defined(__clang__)
 #define KR_UNUSED __attribute__((unused))
 #define KR_NOINLINE __attribute__((noinline))
+#define KR_INLINE static inline __attribute__((always_inline))
 #define KR_COLD __attribute__((cold))
 #define KR_HIDDEN __attribute__((visibility("hidden")))
 /* A function that never crashes, or only in a way that ends the whole program. */
@@ -51,6 +52,7 @@ typedef unsigned __int128 kr_u128;
 #else
 #define KR_UNUSED
 #define KR_NOINLINE
+#define KR_INLINE static inline
 #define KR_COLD
 #define KR_HIDDEN
 #define KR_CALM
@@ -1406,10 +1408,52 @@ KR_UNUSED static inline void kr_str_drop(KrStr* s) {
     s->cap = 0;
 }
 
-KR_UNUSED static inline bool kr_strview_eq(KrStrView a, KrStrView b) {
+/* Whether two places have the same `n` bytes, for an `n` from 1 to 32 that the compiler knows, as the length of a text that
+ * is written in the program. `clang` can compare a `memcmp` with 0 without a call too, but at `-O3` it often puts a step in
+ * between, and then it doesn't see any more that only this matters. Two loads can have some bytes in common.
+ *
+ * `KR_FIXED` asks for that. A function that does has to be `KR_INLINE`, because in a large program `clang` would keep one
+ * copy for all callers, which doesn't know the length. */
+#if defined(__OPTIMIZE__)
+#define KR_FIXED(n) (__builtin_constant_p(n) && (n) > 0 && (n) <= 32)
+#else
+#define KR_FIXED(n) 0
+#endif
+
+KR_UNUSED KR_INLINE uint64_t kr_differ_8(const uint8_t* a, const uint8_t* b, size_t at) {
+    uint64_t x, y;
+    memcpy(&x, a + at, 8);
+    memcpy(&y, b + at, 8);
+    return x ^ y;
+}
+
+KR_UNUSED KR_INLINE uint32_t kr_differ_4(const uint8_t* a, const uint8_t* b, size_t at) {
+    uint32_t x, y;
+    memcpy(&x, a + at, 4);
+    memcpy(&y, b + at, 4);
+    return x ^ y;
+}
+
+KR_UNUSED KR_INLINE bool kr_same_fixed(const uint8_t* a, const uint8_t* b, size_t n) {
+    if (n > 16) {
+        uint64_t first = kr_differ_8(a, b, 0) | kr_differ_8(a, b, 8);
+        return (first | kr_differ_8(a, b, n - 16) | kr_differ_8(a, b, n - 8)) == 0;
+    }
+    if (n >= 8) return (kr_differ_8(a, b, 0) | kr_differ_8(a, b, n - 8)) == 0;
+    if (n >= 4) return (kr_differ_4(a, b, 0) | kr_differ_4(a, b, n - 4)) == 0;
+    return ((a[0] ^ b[0]) | (a[n / 2] ^ b[n / 2]) | (a[n - 1] ^ b[n - 1])) == 0;
+}
+
+KR_UNUSED static inline bool kr_strview_same(KrStrView a, KrStrView b) {
     if (a.len != b.len) return false;
     if (a.len == 0 || a.ptr == b.ptr) return true;
     return memcmp(a.ptr, b.ptr, a.len) == 0;
+}
+
+KR_UNUSED KR_INLINE bool kr_strview_eq(KrStrView a, KrStrView b) {
+    if (KR_FIXED(b.len)) return a.len == b.len && kr_same_fixed(a.ptr, b.ptr, b.len);
+    if (KR_FIXED(a.len)) return a.len == b.len && kr_same_fixed(a.ptr, b.ptr, a.len);
+    return kr_strview_same(a, b);
 }
 
 KR_UNUSED static inline int kr_strview_cmp(KrStrView a, KrStrView b) {
