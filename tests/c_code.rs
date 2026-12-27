@@ -146,8 +146,11 @@ fn a_change_in_c_is_seen() {
 #[test]
 fn mistakes_of_the_linker_name_the_file_of_the_project() {
     let project = Project::new(&[
-        ("kraken.toml", "[package]\nname = \"n\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"c/one.c\", \"c/sub/two.c\"]\ninclude = [\"c\"]\n"),
+        ("kraken.toml", "[package]\nname = \"n\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"o.c\", \"two.c\", \"c/one.c\", \"c/sub/two.c\"]\ninclude = [\"c\"]\n"),
         ("c/n.h", "int one(void);\nint two(void);\n"),
+        // Their names are also in the ones of the files with a mistake.
+        ("o.c", "int three(void) { return 3; }\n"),
+        ("two.c", "int four(void) { return 4; }\n"),
         ("src/main.kr", "extern \"C\" from \"n.h\" {\n    fn one() -> i32\n    fn two() -> i32\n}\nfn main() { print(one() + two()) }\n"),
     ]);
     let (one, two) = ("int one(void) { return 1; }\n", "int two(void) { return 2; }\n");

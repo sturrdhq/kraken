@@ -77,8 +77,7 @@ pub fn build_native(
 ) -> Result<(), Failure> {
     build_native_with_stats(module, registry, out_bin, release, check_overflow, test_mode, werror, c_parts, cpu, None)
         .map(|_| ())
-        .map_err(|message| c_parts.with_file_names(&message))
-        .map_err(|message| c_parts.explain(&message).unwrap_or_else(|| explain(message)))
+        .map_err(|message| c_parts.explain(&message).unwrap_or_else(|| explain(c_parts.with_file_names(&message))))
 }
 
 /// What the system, clang and the linker say on a full disk.

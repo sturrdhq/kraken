@@ -463,11 +463,17 @@ impl CParts {
         }
     }
 
+    /// Each C file of the project, after the object that was made of it.
+    fn sources(&self) -> impl Iterator<Item = (&PathBuf, &PathBuf)> {
+        // They are the last objects.
+        let first = self.objects.len().saturating_sub(self.settings.sources.len());
+        self.objects[first..].iter().zip(&self.settings.sources)
+    }
+
     /// What the linker says, with `mac/window.m` in place of the name that it has in the cache.
     pub fn with_file_names(&self, message: &str) -> String {
         let mut message = message.to_string();
-        // The files of the project are the last ones.
-        for (object, source) in self.objects.iter().rev().zip(self.settings.sources.iter().rev()) {
+        for (object, source) in self.sources() {
             let (Some(folder), Some(name)) = (object.parent(), object.file_name()) else {
                 continue;
             };
@@ -481,11 +487,12 @@ impl CParts {
     }
 
     /// The error for a linker that didn't find something of C, or found a second `main` in it. Nothing if it is about
-    /// something else. The message is one of `with_file_names`.
+    /// something else.
     pub fn explain(&self, message: &str) -> Option<Failure> {
         if let Some(failure) = self.explain_main(message) {
             return Some(failure);
         }
+        let message = &self.with_file_names(message);
         let has = |forms: &[String]| forms.iter().any(|form| message.contains(form));
         let is_missing = |name: &str| {
             has(&[format!("library '{name}' not found"), format!("cannot find -l{name}:"), format!("not found for -l{name}")])
@@ -532,8 +539,13 @@ impl CParts {
         if !about_main.iter().any(|line| line.contains("duplicate symbol") || line.contains("multiple definition")) {
             return None;
         }
-        let names = self.settings.sources.iter().map(|source| source.display().to_string());
-        let names: Vec<String> = names.filter(|name| about_main.iter().any(|line| line.contains(name))).map(|name| format!("`{name}`")).collect();
+        // The name of an object is in no other one, but `n.c` is also in `main.c`.
+        let is_named = |object: &Path| {
+            let name = object.file_name().unwrap_or_default().to_string_lossy();
+            about_main.iter().any(|line| line.contains(&*name))
+        };
+        let names = self.sources().filter(|(object, _)| is_named(object));
+        let names: Vec<String> = names.map(|(_, source)| format!("`{}`", source.display())).collect();
         let (last, others) = names.split_last()?;
         let (files, have) = if others.is_empty() { (last.clone(), "has") } else { (format!("{} and {last}", others.join(", ")), "have") };
         let message = format!("{files} {have} a `main` too, but the program starts in the one of Kraken");
