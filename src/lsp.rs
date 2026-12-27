@@ -8172,6 +8172,7 @@ fn main() {
             include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/quoted_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
@@ -9233,6 +9234,7 @@ fn main() {
             include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/quoted_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
@@ -9249,6 +9251,7 @@ fn main() {
             include_str!("../tests/programs/lists_refused.txt"),
             include_str!("../tests/programs/bytes_refused.txt"),
             include_str!("../tests/programs/text_refused.txt"),
+            include_str!("../tests/programs/quoted_refused.txt"),
             include_str!("../tests/programs/fields_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ];

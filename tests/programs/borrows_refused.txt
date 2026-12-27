@@ -137,7 +137,7 @@ fn main() {
     c.m.remove("a")
     print(v)
 }
-//> type mismatch: expected `str`, found `&str`
+//> cannot remove from `c.m` while it is borrowed
 
 === from_other_types__map_get_returns_key
 struct C {

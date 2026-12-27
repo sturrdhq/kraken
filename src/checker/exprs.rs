@@ -3,10 +3,15 @@ use super::*;
 
 /// The type to expect of a second branch: the one that is wanted, or the type of the first branch. A
 /// type such as the one of `none` says less than the other one.
-fn first_known<'t>(wanted: Option<&'t Type>, first: &'t Type) -> Option<&'t Type> {
+fn first_known<'t>(
+    wanted: Option<&'t Type>,
+    first: &'t Type,
+    before: &Quoted,
+    next: impl FnOnce() -> Quoted,
+) -> Option<&'t Type> {
     match wanted {
-        Some(wanted) if !is_known(wanted) && is_known(first) => Some(first),
-        None if !first.is_error() && !first.is_never() => Some(first),
+        Some(wanted) if !is_known(wanted) && is_known(first) => known_so_far(first, before, next),
+        None if !first.is_error() && !first.is_never() => known_so_far(first, before, next),
         _ => wanted,
     }
 }
@@ -79,6 +84,8 @@ impl<'a> FnChecker<'a> {
         let path_goes_on = std::mem::take(&mut self.path_goes_on);
         let mut info = match &expr.kind {
             ExprKind::Format(parts) => self.check_format(parts, expected, expr.span),
+
+            ExprKind::Literal(Literal::Str(_)) => self.check_quoted(expected, expr.span),
 
             ExprKind::Literal(lit) => self.check_literal(lit, false, expected, expr.span),
 
@@ -185,12 +192,14 @@ impl<'a> FnChecker<'a> {
                 let after_then = self.snapshot_vars();
 
                 self.restore_vars(snap);
-                let e_expected = first_known(expected, &t.ty);
+                let before = Quoted::of(then_expr);
+                let e_expected = first_known(expected, &t.ty, &before, || Quoted::of(else_expr));
                 self.skip_spans.push(then_expr.span);
                 let mut e = self.check_expr(else_expr, e_expected);
                 self.skip_spans.pop();
                 self.skip_spans.pop();
                 self.reject_unhandled_fallible(&e.ty, else_expr);
+                self.follow_str(&mut t.ty, &e.ty, &before);
                 self.consume_value(&e, else_expr.span);
                 e.place = None;
                 let after_else = self.snapshot_vars();
@@ -455,9 +464,16 @@ impl<'a> FnChecker<'a> {
         let mut borrows = Vec::new();
         let lock_start = self.held();
 
+        let mut before = Quoted::default();
+
         for el in elems {
-            let mut info = self.check_expr(el, inferred_elem.as_ref());
+            let wanted = exp_elem.or(inferred_elem.as_ref().and_then(|et| known_so_far(et, &before, || Quoted::of(el))));
+            let mut info = self.check_expr(el, wanted);
             self.needs_value(&mut info, el);
+            if let Some(et) = inferred_elem.as_mut().filter(|_| exp_elem.is_none()) {
+                self.follow_str(et, &info.ty, &before);
+            }
+            before.add_next(el);
             if let Some(et) = &inferred_elem {
                 self.check_assignable_type(et, &mut info, el.span);
             } else if info.ty.is_error() {
@@ -617,9 +633,15 @@ impl<'a> FnChecker<'a> {
         let mut borrows = Vec::new();
         let lock_start = self.held();
 
+        let (mut keys, mut values) = (Quoted::default(), Quoted::default());
+
         for (k, v) in entries {
-            let mut ki = self.check_expr(k, k_ty.as_ref());
+            let mut ki = self.check_expr(k, exp_k.or(k_ty.as_ref().and_then(|kt| known_so_far(kt, &keys, || Quoted::of(k)))));
             self.needs_value(&mut ki, k);
+            if let Some(kt) = k_ty.as_mut().filter(|_| exp_k.is_none()) {
+                self.follow_str(kt, &ki.ty, &keys);
+            }
+            keys.add_next(k);
             if let Some(kt) = &k_ty {
                 self.check_assignable_type(kt, &mut ki, k.span);
             } else if !ki.ty.is_error() && !open {
@@ -632,8 +654,12 @@ impl<'a> FnChecker<'a> {
             self.consume_value(&ki, k.span);
             self.hold_argument(&ki);
 
-            let mut vi = self.check_expr(v, v_ty.as_ref());
+            let mut vi = self.check_expr(v, exp_v.or(v_ty.as_ref().and_then(|vt| known_so_far(vt, &values, || Quoted::of(v)))));
             self.needs_value(&mut vi, v);
+            if let Some(vt) = v_ty.as_mut().filter(|_| exp_v.is_none()) {
+                self.follow_str(vt, &vi.ty, &values);
+            }
+            values.add_next(v);
             if let Some(vt) = &v_ty {
                 self.check_assignable_type(vt, &mut vi, v.span);
             } else if vi.ty.is_error() {
@@ -774,7 +800,7 @@ impl<'a> FnChecker<'a> {
                 let mutable = op == UnaryOp::RefMut;
                 let mut info = match pointee_expected(inner, expected) {
                     Some(ty) => {
-                        let mut info = self.check_expr_full(inner, Some(ty), true, true);
+                        let mut info = self.check_expr_full(inner, only_read(inner, Some(ty)), true, true);
                         if matches!(&info.ty, Type::Optional(t) if **t == Type::Unknown)
                             && matches!(ty, Type::Optional(_))
                         {
@@ -924,7 +950,7 @@ impl<'a> FnChecker<'a> {
                 | BinaryOp::Shr
         );
         let left_expected = if is_arith_or_bit {
-            expected.map(Type::in_sum)
+            only_read(left, expected.map(Type::in_sum))
         } else if matches!(op, BinaryOp::And | BinaryOp::Or) {
             Some(&Type::Bool)
         } else {
@@ -947,8 +973,8 @@ impl<'a> FnChecker<'a> {
             let l = self.check_expr(left, left_expected);
             let right_expected = match op {
                 BinaryOp::And | BinaryOp::Or => Some(&Type::Bool),
-                _ if !l.ty.is_error() && l.ty != Type::Unknown => Some(&l.ty),
-                _ => left_expected,
+                _ if !l.ty.is_error() && l.ty != Type::Unknown => only_read(right, Some(&l.ty)),
+                _ => only_read(right, left_expected),
             };
             let lock_start = self.held();
             if matches!(
@@ -1116,7 +1142,7 @@ impl<'a> FnChecker<'a> {
         let base_len = snap.len();
         // Condition is finished and sibling `else` branch cannot run while in `then_branch`.
         self.skip_spans.push(span);
-        let (then_info, then_div) = match kept {
+        let (mut then_info, then_div) = match kept {
             None => self.check_block(then_branch, expected, expect_value),
             Some(kept) => {
                 let temps = self.open_temps.clone();
@@ -1135,13 +1161,19 @@ impl<'a> FnChecker<'a> {
         }
         self.restore_vars(snap);
         self.close_temps(open);
+        let before = if expect_value { Quoted::of_block(then_branch) } else { Quoted::default() };
+        let of_else = || match else_branch {
+            Some(ElseBranch::If(nested)) => Quoted::of(nested),
+            Some(ElseBranch::Block(block)) => Quoted::of_block(block),
+            None => Quoted::default(),
+        };
+        let branch_exp = if expect_value && !then_div {
+            first_known(expected, &then_info.ty, &before, of_else)
+        } else {
+            expected
+        };
         let (else_info, else_div) = match else_branch {
             Some(ElseBranch::Block(b)) => {
-                let branch_exp = if expect_value && !then_div {
-                    first_known(expected, &then_info.ty)
-                } else {
-                    expected
-                };
                 self.skip_spans.push(span);
                 let res = self.check_block(b, branch_exp, expect_value);
                 self.skip_spans.pop();
@@ -1152,7 +1184,7 @@ impl<'a> FnChecker<'a> {
                 // condition visible while checking `nested.cond`.
                 self.skip_spans.push(cond.span);
                 self.skip_spans.push(then_branch.span);
-                let info = self.check_expr_with_mode(nested, expected, expect_value);
+                let info = self.check_expr_with_mode(nested, branch_exp, expect_value);
                 self.skip_spans.pop();
                 self.skip_spans.pop();
                 let div = info.diverges;
@@ -1175,6 +1207,7 @@ impl<'a> FnChecker<'a> {
         if !expect_value {
             return ExprInfo::void();
         }
+        self.follow_str(&mut then_info.ty, &else_info.ty, &before);
         self.merge_branch_expr_infos(then_info, else_info, expected, span)
             .leave_branch(base_len)
     }
@@ -1329,6 +1362,7 @@ impl<'a> FnChecker<'a> {
         let snap = self.snapshot_vars();
         let mut arm_states: Vec<(Vec<VarInfo>, bool)> = Vec::new();
         let mut merged_info: Option<ExprInfo> = None;
+        let mut before = Quoted::default();
 
         for (arm, left) in arms.iter().zip(&leaves) {
             self.restore_vars(snap.clone());
@@ -1358,11 +1392,7 @@ impl<'a> FnChecker<'a> {
                         lit,
                         span: pspan,
                     } => {
-                        let pat_target = match &scr_info.ty {
-                            Type::Optional(inner) => inner.as_ref(),
-                            Type::Ref { inner, .. } => inner.as_ref(),
-                            other => other,
-                        };
+                        let pat_target = scr_info.ty.compared_in_when();
                         let value = literal_value(*neg, lit);
                         if let Some(first) = literals.get(&value) {
                             let message = format!("duplicate `when` arm for `{value}`");
@@ -1381,9 +1411,7 @@ impl<'a> FnChecker<'a> {
                         } else {
                             let lit_info = self.check_literal(lit, *neg, Some(pat_target), *pspan);
                             // A `when` only compares a text, so a `str` needs no `&` here.
-                            let is_text = lit_info.ty == Type::StrView
-                                && *pat_target == Type::Str
-                                && !matches!(scr_info.ty, Type::Optional(_));
+                            let is_text = lit_info.ty == Type::StrView && *pat_target == Type::Str;
                             if !lit_info.ty.is_error() && lit_info.ty != *pat_target && !is_text {
                                 let message = format!(
                                     "pattern type `{}` does not match `when` scrutinee `{}`",
@@ -1605,7 +1633,7 @@ impl<'a> FnChecker<'a> {
                 }
             }
 
-            let arm_exp = expected.or(merged_info.as_ref().map(|m| &m.ty));
+            let arm_exp = expected.or(merged_info.as_ref().and_then(|m| known_so_far(&m.ty, &before, || Quoted::of_block(&arm.body))));
             self.skip_spans.push(span);
             let (arm_info, arm_div) = self.check_block(&arm.body, arm_exp, expect_value);
             // The names in the pattern are in a scope around the block, and go away with it. A new value that
@@ -1628,12 +1656,17 @@ impl<'a> FnChecker<'a> {
             if expect_value && !arm_div {
                 merged_info = Some(match merged_info {
                     None => arm_info,
-                    Some(prev) => self.merge_branch_expr_infos(prev, arm_info, expected, arm.span),
+                    Some(mut prev) => {
+                        self.follow_str(&mut prev.ty, &arm_info.ty, &before);
+                        self.merge_branch_expr_infos(prev, arm_info, expected, arm.span)
+                    }
                 });
+                before.add_block(&arm.body);
             }
         }
 
         // Exhaustiveness check.
+        let covers_optional = covered_bools == (true, true) && literals.contains_key("none");
         if let Some(ename) = &enum_name
             && !has_wildcard
             && let Some(edef) = self.registry.enums.get(ename)
@@ -1665,13 +1698,13 @@ impl<'a> FnChecker<'a> {
                 }
                 self.report(found);
             }
-        } else if scr_info.ty == Type::Bool && !has_wildcard && !(covered_bools.0 && covered_bools.1)
+        } else if *scr_info.ty.behind_pointers() == Type::Bool && !has_wildcard && !(covered_bools.0 && covered_bools.1)
         {
             let found = Diagnostic::error("`when` on `bool` does not cover both `true` and `false`", span)
                 .with_code("missing-cases")
                 .with_help("add the missing branch, or add a `_` arm");
             self.report(found);
-        } else if enum_name.is_none() && scr_info.ty != Type::Bool && !has_wildcard {
+        } else if enum_name.is_none() && *scr_info.ty.behind_pointers() != Type::Bool && !has_wildcard && !covers_optional {
             let found = Diagnostic::error(format!("`when` on `{}` is not exhaustive", scr_info.ty), span)
                 .with_code("missing-cases")
                 .with_help("add a `_` arm to match the rest");

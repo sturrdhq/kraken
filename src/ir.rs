@@ -124,6 +124,8 @@ pub enum IrConst {
     Char(char),
     Bool(bool),
     StrView(String),
+    /// A pointer to a `&str` that is a constant of the program.
+    StrViewPlace(String),
     NumericMin(Type),
     NumericMax(Type),
     FloatInf(FloatType),
@@ -4225,6 +4227,18 @@ impl<'a> FnLowerer<'a> {
     ) -> Option<LocalId> {
         match &expr.kind {
             ExprKind::Format(parts) => Some(self.lower_format(parts, expected)),
+            ExprKind::Literal(lit @ Literal::Str(text)) => match self.type_of_quoted(expr) {
+                None => Some(self.lower_literal(lit, false, expected)),
+                Some(Type::Str) => {
+                    let view = self.lower_literal(lit, false, None);
+                    Some(self.lower_own_text(view))
+                }
+                Some(ty) => {
+                    let dst = self.new_local("_quoted", ty);
+                    self.emit(IrInst::Const { dst, value: IrConst::StrViewPlace(text.clone()) });
+                    Some(dst)
+                }
+            },
             ExprKind::Literal(lit) => Some(self.lower_literal(lit, false, expected)),
 
             ExprKind::Ident(name) => {
@@ -4522,6 +4536,20 @@ impl<'a> FnLowerer<'a> {
         view
     }
 
+    /// The type that the checker found for the text in quotes `expr`, if it isn't a `&str`: a `str` in `return "none"`,
+    /// or a `&&str`.
+    fn type_of_quoted(&self, expr: &Expr) -> Option<Type> {
+        self.registry.expr_types.get(&self.key)?.get(&expr.span).cloned()
+    }
+
+    /// A `str` of its own with the text of `view`, for `str(view)` and for `"none"` where a `str` is needed.
+    fn lower_own_text(&mut self, view: LocalId) -> LocalId {
+        let dst = self.new_local("_str", Type::Str);
+        self.emit(IrInst::StrFromView { dst, view });
+        self.register_temp(dst);
+        dst
+    }
+
     fn lower_literal(&mut self, lit: &Literal, neg: bool, expected: Option<&Type>) -> LocalId {
         let unwrapped = match expected {
             Some(Type::Optional(inner)) => Some(inner.as_ref()),
@@ -4655,6 +4683,7 @@ impl<'a> FnLowerer<'a> {
             return None;
         }
         match &expr.kind {
+            ExprKind::Literal(Literal::Str(_)) if self.type_of_quoted(expr).is_some() => None,
             ExprKind::Literal(lit) => self.eval_scalar_literal(lit, false, expected),
             ExprKind::Unary {
                 op: UnaryOp::Neg,
@@ -5196,7 +5225,7 @@ impl<'a> FnLowerer<'a> {
             }
             let l = self.lower_expr(left, left_exp)?;
             let lty = self.locals[l].ty.clone();
-            let r = self.lower_expr(right, Some(&lty))?;
+            let r = self.lower_expr(right, like_the_left(&lty, right))?;
             (l, r)
         };
         Some(self.lower_binary_op(l, op, r, operator_between(left, right)))
@@ -5210,7 +5239,7 @@ impl<'a> FnLowerer<'a> {
             (Type::Ref { inner, .. }, true) => (**inner).clone(),
             (ty, _) => ty.clone(),
         };
-        let (r, r_pointer) = self.lower_compared(right, Some(&ty))?;
+        let (r, r_pointer) = self.lower_compared(right, like_the_left(&ty, right))?;
         let (l, ty) = match &self.locals[r].ty {
             // `none == x` only gets its type from the right side.
             Type::Ref { inner, .. } if r_pointer && has_unknown_ty(&ty) => {
@@ -5431,12 +5460,11 @@ impl<'a> FnLowerer<'a> {
         } else {
             self.lower_expr(scrutinee, None)?
         };
-        let mut scr_id = self.behind_optional_pointer(scr_id);
-        // A text is compared through a `&str`, whether it is a `str` or a `&mut str`.
-        scr_id = match &self.locals[scr_id].ty {
-            Type::Str => self.view_of_text(scr_id),
-            _ if *self.locals[scr_id].ty.behind_pointers() == Type::Str => self.coerce_if_needed(scr_id, &Type::StrView),
-            _ => scr_id,
+        let scr_id = self.behind_optional_pointer(scr_id);
+        let has_values = || arms.iter().flat_map(WhenArm::patterns).any(|p| matches!(p, Pattern::Literal { lit, .. } if *lit != Literal::None));
+        let scr_id = match self.locals[scr_id].ty.clone() {
+            Type::Optional(inner) if has_values() => self.optional_to_compare(scr_id, *inner),
+            _ => self.value_to_compare(scr_id),
         };
         let scr_ty = self.locals[scr_id].ty.clone();
         let merge_bb = self.new_block();
@@ -5723,6 +5751,52 @@ impl<'a> FnLowerer<'a> {
         id
     }
 
+    /// What the arms of a `when` are compared with: a text as a `&str`, and otherwise the number, `bool` or `char`
+    /// itself, however many pointers lead to it.
+    fn value_to_compare(&mut self, mut id: LocalId) -> LocalId {
+        match self.locals[id].ty.behind_pointers() {
+            Type::Str if self.locals[id].ty == Type::Str => return self.view_of_text(id),
+            Type::Str => return self.coerce_if_needed(id, &Type::StrView),
+            ty if is_const_scalar_elem_ty(ty) => {}
+            _ => return id,
+        }
+        while let Type::Ref { inner, .. } = self.locals[id].ty.clone() {
+            let dst = self.new_local("_when_load", *inner);
+            self.emit(IrInst::LoadPlace { dst, place: IrPlace::Deref(id) });
+            id = dst;
+        }
+        id
+    }
+
+    /// The same for an optional: a `&str?` for a `str?`, and an `int?` for a `&int?`.
+    fn optional_to_compare(&mut self, opt: LocalId, inner: Type) -> LocalId {
+        let compared = match inner.behind_pointers() {
+            Type::Str => Type::StrView,
+            ty if is_const_scalar_elem_ty(ty) => ty.clone(),
+            _ => return opt,
+        };
+        if compared == inner {
+            return opt;
+        }
+        let (opt_ty, new_ty) = (Type::Optional(Box::new(inner.clone())), Type::Optional(Box::new(compared)));
+        let dst = self.new_local("_when_opt", new_ty.clone());
+        let (some_bb, none_bb, done_bb) = (self.new_block(), self.new_block(), self.new_block());
+        let is_some = self.new_local("_is_some", Type::Bool);
+        self.emit(IrInst::IsSome { dst: is_some, opt, opt_ty: opt_ty.clone() });
+        self.terminate(IrTerm::Branch { cond: is_some, then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(some_bb);
+        let value = self.new_local("_when_value", inner);
+        self.emit(IrInst::UnwrapSome { dst: value, opt, opt_ty });
+        let value = self.value_to_compare(value);
+        self.emit(IrInst::MakeSome { dst, val: value, opt_ty: new_ty.clone() });
+        self.terminate(IrTerm::Jump(done_bb));
+        self.switch_to(none_bb);
+        self.emit(IrInst::MakeNone { dst, opt_ty: new_ty });
+        self.terminate(IrTerm::Jump(done_bb));
+        self.switch_to(done_bb);
+        dst
+    }
+
     /// Copies one field of a variant into the variable that a `when` arm has for it.
     fn lower_bound_field(&mut self, f: &BoundField, scrutinee: LocalId, enum_name: &str, is_ref: bool, is_mut_ref: bool) {
         let is_view = f.is_borrowed && self.locals[f.local].ty == Type::StrView && f.ty == Type::Str;
@@ -5873,10 +5947,7 @@ impl<'a> FnLowerer<'a> {
             } else {
                 v
             };
-            let dst = self.new_local("_str", Type::Str);
-            self.emit(IrInst::StrFromView { dst, view });
-            self.register_temp(dst);
-            return Some(dst);
+            return Some(self.lower_own_text(view));
         }
 
         // Built-in `read_file(path)`
@@ -8486,6 +8557,14 @@ fn can_copy(from: &Type, to: &Type) -> bool {
     }
 }
 
+/// The type to expect on the right side of an operator, with `left` on the left side. A `str` can be compared with a
+/// `&str`, so in `name == (short ? "A" : "Ada")` the branches can have another type. The checker wrote that one down.
+fn like_the_left<'t>(left: &'t Type, right: &Expr) -> Option<&'t Type> {
+    let is_text = matches!(left, Type::Str | Type::StrView);
+    let has_branches = matches!(right.kind, ExprKind::Ternary { .. } | ExprKind::If { .. } | ExprKind::When { .. });
+    Some(left).filter(|_| !(is_text && has_branches))
+}
+
 fn is_const_scalar_elem_ty(ty: &Type) -> bool {
     matches!(
         ty,
@@ -9940,7 +10019,7 @@ fn maybe_text() -> str? { return str(\"b\") }
                 }
             }
         }
-        assert_eq!(accepted, 677);
+        assert_eq!(accepted, 709);
     }
 
     /// `none` gives the same type whether it comes first or last.

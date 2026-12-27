@@ -1,0 +1,333 @@
+=== a value for a str
+struct User { name: str, nick: str?, tags: [str] }
+
+enum Shape {
+    Named(str)
+    Sized(w: int, label: str?)
+}
+
+fn show(name: str, tags: [str]) -> str { return f"{name}{tags.len()}" }
+
+fn pick(n: int) -> str {
+    if n == 1 { return "one" }
+    return n == 2 ? "two" : "many"
+}
+
+fn maybe(n: int) -> str? {
+    if n > 1 { return none }
+    return "yes"
+}
+
+fn main() {
+    let mut user = User(name: "Ada", nick: "A", tags: ["x", "y"])
+    print(user.name, user.nick, user.tags)
+    user.name = "Bo"
+    user.nick = "B"
+    user.tags[0] = "z"
+    user.tags.push("w")
+    user.tags.insert(0, "first")
+    print(user.name, user.nick, user.tags)
+    print(show("a", ["b", "c"]), show(name: "d", tags: []))
+    print(pick(1), pick(2), pick(3), maybe(1), maybe(2))
+    let named = Shape.Named("n")
+    let sized = Shape.Sized(w: 2, label: "l")
+    print(named, sized)
+    let mut text: str = "abc"
+    text.push('d')
+    let p = &mut text
+    *p = "new"
+    p.push('!')
+    print(text)
+}
+//> Ada "A" ["x", "y"]
+//> Bo "B" ["first", "z", "y", "w"]
+//> a2 d0
+//> one two many "yes" none
+//> Named("n") Sized(2, "l")
+//> new!
+
+=== lists, arrays and maps
+fn main() {
+    let names: [str] = ["a", "b"]
+    let fixed: [str; 2] = ["c", "d"]
+    let deep: [[str]] = [["e"], [], ["f", "g"]]
+    let some: [str?] = ["h", none]
+    print(names, fixed, deep, some)
+    let mut ages: [str: int] = ["i": 1]
+    ages["j"] = 2
+    ages["i"] += 5
+    print(ages["i"], ages["j"], ages.len(), ages.contains("k"))
+    let mut words: [str: str] = [:]
+    words["l"] = "m"
+    print(words)
+}
+//> ["a", "b"] ["c", "d"] [["e"], [], ["f", "g"]] ["h", none]
+//> 6 2 2 false
+//> {"l": "m"}
+
+=== else, fail and try
+struct Wrong { why: str, at: int }
+
+fn small(n: int) -> str fails str {
+    if n > 9 { fail "too big" }
+    return "small"
+}
+
+fn twice(n: int) -> str fails str { return try small(n * 2) }
+
+fn other(n: int) -> int fails Wrong {
+    if n > 9 { fail Wrong(why: "no", at: n) }
+    return n
+}
+
+fn main() {
+    let nothing: str? = none
+    let some: str? = "some"
+    print(small(1) else "none", small(10) else "none", twice(5) else "none")
+    print(nothing else "nothing", some else "nothing")
+    for n in [4, 6] {
+        let text = twice(n) else e {
+            print(e)
+            continue
+        }
+        print(text)
+    }
+    let n = other(10) else e {
+        print(e.why, e.at)
+        return
+    }
+    print(n)
+}
+//> small none none
+//> nothing some
+//> small
+//> too big
+//> no 10
+
+=== every branch
+fn main() {
+    let name = str("Ada")
+    let nick: str? = "A"
+    for n in 0..3 {
+        let a: str = n == 0 ? "x" : "y"
+        let b = n == 0 ? "none" : name.copy()
+        let c = n == 0 ? name.copy() : "none"
+        let d = n == 0 ? "p" : (n == 1 ? "q" : name.copy())
+        let e = if n == 0 { "zero" } else if n == 1 { "one" } else { name.copy() }
+        let f = when n {
+            0 { "nil" }
+            1 { "one" }
+            _ { name.copy() }
+        }
+        let g = when n {
+            0 { name.copy() }
+            1 { "one" }
+            _ { "more" }
+        }
+        let h = n == 0 ? "first" : nick.copy()
+        let i = if n == 2 { continue } else { "left" }
+        let mut j = n == 0 ? "grows" : f"{n}".copy()
+        j.push('+')
+        print(a, b, c, d, e, f, g, h, i, j)
+    }
+}
+//> x none Ada p zero nil Ada "first" left grows+
+//> y Ada none q one one one "A" left 1+
+
+=== branches in branches
+fn main() {
+    let name = str("Ada")
+    let maybe: str? = "M"
+    for n in 0..3 {
+        let a = if n == 0 { name.copy() } else if n == 1 { "x" } else { "y" }
+        let b = n == 0 ? "x" : (n == 1 ? name.copy() : "y")
+        let c = n == 0 ? "x" : (n == 1 ? "y" : (n == 2 ? name.copy() : "z"))
+        let d = if n == 0 { "x" } else if n == 1 { name.copy() } else if n == 5 { "y" } else { "z" }
+        let e = when n {
+            0 { "x" }
+            1 { n == 1 ? name.copy() : "y" }
+            _ { if n == 7 { "z" } else { "w" } }
+        }
+        let f = [n == 0 ? "x" : "y", n == 1 ? name.copy() : "z", "w"]
+        let g = ["k": "x", "l": n == 1 ? name.copy() : "y"]
+        let h = n == 0 ? "x" : (n == 1 ? maybe.copy() : "y")
+        let mut i = if n == 0 { name.copy() } else if n == 1 { "x" } else { "y" }
+        i.push('+')
+        print(a, b, c, d, e, f, g["l"], h, i)
+    }
+    // Only texts in quotes stay a `&str`, and so does a `&str` with them.
+    let view: &str = "v"
+    let j: &str = name == "Ada" ? "x" : (name == "Bo" ? "y" : "z")
+    let k: &str = name == "Bo" ? "x" : (name == "Ada" ? view : "z")
+    print(j, k)
+}
+//> Ada x x x x ["x", "z", "w"] y "x" Ada+
+//> x Ada y Ada Ada ["y", "Ada", "w"] Ada "M" x+
+//> y y Ada z w ["y", "z", "w"] y "y" y+
+//> x v
+
+=== the items before a str
+fn main() {
+    let name = str("Ada")
+    let early = ["a", "b", name.copy()]
+    let late = [name.copy(), "c"]
+    let branches = [early.len() > 2 ? "d" : "e", name.copy()]
+    let ages = ["f": "g", "h": name.copy()]
+    let keys = ["i": 1, name.copy(): 2]
+    print(early, late, branches, ages["f"], ages["h"], keys["i"], keys["Ada"])
+}
+//> ["a", "b", "Ada"] ["Ada", "c"] ["d", "Ada"] g Ada 1 2
+
+=== a type that is known
+struct Pair[A, B] { a: A, b: B }
+
+struct Stack[T] {
+    items: [T]
+
+    fn new() -> Stack[T] { return Stack(items: []) }
+
+    fn put(&mut self from item, item: T) { self.items.push(item) }
+}
+
+fn same[T](x: T) -> T { return x }
+
+fn both[T](a: T, b: T) -> [T] { return [a, b] }
+
+fn main() {
+    let pair: Pair[str, int] = Pair(a: "a", b: 1)
+    let other: Pair[[str], str?] = Pair(["b"], "c")
+    print(pair, other)
+    let mut stack: Stack[str] = Stack.new()
+    stack.put("d")
+    let full: Stack[str] = Stack(items: ["e", "f"])
+    print(stack.items, full.items)
+    let mut own = same[str]("g")
+    own.push('!')
+    let mut more: str = same("h")
+    more.push('?')
+    print(own, more, both(own.copy(), "i"))
+}
+//> Pair(a: "a", b: 1) Pair(a: ["b"], b: "c")
+//> ["d"] ["e", "f"]
+//> g! h? ["g!", "i"]
+
+=== it stays a view where nothing needs a str
+const NAME = "const"
+
+fn same[T](x: T) -> T { return x }
+
+fn view(x: &str) -> &str { return x }
+
+fn main() {
+    let a = "a"
+    let b: &str = a
+    let list = ["b", a, NAME]
+    let view_list: &[&str] = &list
+    let map = ["c": a]
+    let of_map: &str = map["c"]
+    let same_view: &str = same("d")
+    let branch: &str = a == "a" ? "e" : a
+    let maybe: &str? = "f"
+    print(b, view_list, of_map, same_view, branch, maybe else "g", view("h"))
+    let own = str("i")
+    print(
+        own == "i",
+        "i" == own,
+        own < "j",
+        own != (a == "a" ? "i" : "j"),
+        [own.copy()].contains("i"),
+    )
+    print([str("k")] == ["k"], [str("k")] == ["l"])
+    let first = own ==
+        when a.len() {
+            1 { "i" }
+            _ { "j" }
+        }
+    let second = a == (own == "i" ? own.copy() : str("a"))
+    print(
+        first,
+        second,
+        (own == "i" ? "a" : "b") == a,
+        own == (if a == "a" { own.copy() } else { "k" }),
+    )
+}
+//> a ["b", "a", "const"] a d e f h
+//> true true true false true
+//> true false
+//> true false true true
+
+=== a trait and a method
+trait Named {
+    fn called(&self, by: str) -> str
+}
+
+struct Cat { name: str }
+
+impl Named for Cat {
+    fn called(&self, by: str) -> str {
+        if by == "" { return "nobody" }
+        return f"{by} calls {self.name}"
+    }
+}
+
+fn call[T: Named](x: &T) -> str { return x.called("Bo") }
+
+fn main() {
+    let cat = Cat(name: "Tom")
+    let f: fn(str) -> int = length
+    print(cat.called(""), cat.called("Ada"), call(&cat), f("four"))
+}
+
+fn length(s: str) -> int { return s.len() as int }
+//> nobody Ada calls Tom Bo calls Tom 4
+
+=== every kind of text
+struct Page { title: str, body: str }
+
+fn main() {
+    let page = Page(
+        title: "a \"quoted\" title\t\u{1F600}",
+        body: """
+            one
+              two
+
+            """,
+    )
+    let empty: str = ""
+    let long: str = "a text that is much longer than the others, so that it can't be kept in place"
+    print(page.title)
+    print(page.body, empty.len(), long.len())
+}
+//> a "quoted" title	😀
+//> one
+//>   two
+//>  0 77
+=== a pointer to a view
+fn first(line: &str) -> &str {
+    return *(line.split(" ").get(0) else "none")
+}
+
+fn at(words: &[&str], i: int) -> &&str from words { return words.get(i) else "nothing" }
+
+fn main() {
+    let words = ["a", "b"]
+    let mut far = at(&words, 9)
+    for i in 0..3 {
+        let word = words.get(i) else "none"
+        let other = i == 1 ? words.get(0) else "x" : "y"
+        print(word, *word == "none", other)
+        if i == 1 { far = at(&words, 1) }
+    }
+    let ages: [str: &str] = ["Ada": "36"]
+    print(
+        first("c d"),
+        far,
+        at(&words, 5),
+        ages.get("Bo") else "unknown",
+        ages.get("Ada") else "unknown",
+    )
+}
+//> a false y
+//> b false a
+//> none true y
+//> c b nothing unknown 36
