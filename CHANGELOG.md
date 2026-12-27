@@ -9,6 +9,7 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
 - **Libraries in a folder**: `colors = { path = "../colors" }` under `[dependencies]` in `kraken.toml`, then `import "colors"` and `import "colors/names"`. A library is a folder with a `kraken.toml` and code in `src`, but no `main.kr`. It says which Kraken it needs with `kraken = "0.3"` in `[package]`, and can need other libraries. Two libraries with the same name behind other ones don't get in each other's way. For now, a library can't use C, and a link in its `src` is an error. `kraken check`, `test`, `lint` and `fmt` work in its own folder.
+- **Libraries from git**: `colors = { git = "github.com/ada/colors", version = "1.4.0" }` under `[dependencies]`, then `kraken add`. It downloads the tag `v1.4.0` and writes `kraken.lock` with the commit and a checksum of the files. Keep that file in git: every later build, on every computer, gets exactly the same code or stops. If several libraries need the same one, everybody gets the highest version that one of them asks for, and never a newer one. 1.x and 2.x can be in the same program. A build only downloads what this computer doesn't have yet, and nothing of a library runs while it is downloaded or built. `kraken doctor` shows where the files are.
 - **`kraken = "0.3"`** in `[package]` also works in a program: an older Kraken then stops with a message that says which one is needed.
 
 ## 0.3.0

@@ -480,7 +480,13 @@ fn repositories_that_are_no_library() {
     computer.git(address, "commit --quiet -m sub");
     computer.git(address, "tag --force v1.4.0");
     refused("`src/sub` is another repository (a submodule)");
-    for name in ["..", ".git", "."] {
+    // A Mac can't have both of the last ones next to each other, so only git can make them.
+    for (name, message) in [
+        ("..", "it has a file with the name `src/.."),
+        (".git", "it has a file with the name `src/.git"),
+        (".", "it has a file with the name `src/."),
+        ("C.kr", "can't have both `C.kr` and `c.kr` in `src`"),
+    ] {
         let make = format!(
             "blob={blob}; top=$(printf '100644 blob %s\\tx.kr\\n' $blob | git mktree); in=$(printf '100644 blob %s\\tc.kr\\n040000 tree %s\\t{name}\\n' $blob $top | git mktree); \
              toml=$(git rev-parse v1.4.0:kraken.toml); all=$(printf '100644 blob %s\\tkraken.toml\\n040000 tree %s\\tsrc\\n' $toml $in | git mktree); \
@@ -490,7 +496,7 @@ fn repositories_that_are_no_library() {
         let path = format!("{}:{}", real_git().parent().expect("a folder").display(), env::var("PATH").expect("a path"));
         let made = sh.env("PATH", path).args(["-c", &make]).output().expect("starts sh");
         assert!(made.status.success(), "{}", text(&made.stderr));
-        refused(&format!("it has a file with the name `src/{name}"));
+        refused(message);
     }
 }
 
@@ -593,6 +599,11 @@ fn servers_that_are_no_help() {
     thread::sleep(Duration::from_millis(3500));
     assert!(!computer.0.join("still-there").exists() && !computer.0.join("terminal").exists());
     assert_eq!(computer.lock(), "");
+    // Nothing that was left behind is in the way of the next try.
+    computer.write("bin/git", &script);
+    computer.kraken("add").is("added github.com/ada/colors 1.4.0\n");
+    fs::remove_file(computer.0.join("shop/kraken.lock")).expect("is there");
+    computer.forget_downloads();
 
     // Without git, the message says what is missing.
     let without = |command: &mut Command| {
@@ -720,6 +731,17 @@ fn several_builds_at_once() {
     assert_eq!(computer.lock(), lock);
 }
 
+/// A library that needs hundreds of others stops before they are downloaded.
+#[test]
+fn too_many_libraries() {
+    let computer = shop();
+    let needs: String = (0..501).map(|i| format!("l{i} = {{ git = \"example.com/x/l{i}\", version = \"1.0.0\" }}\n")).collect();
+    computer.publish("github.com/ada/colors", "1.4.0", &needs, &[("src/c.kr", "pub fn red() -> int { return 1 }\n")]);
+    computer.kraken("add").says(&["this program needs more than 500 versions of libraries"]);
+    assert!(computer.calls() < 20);
+    assert_eq!(computer.lock(), "");
+}
+
 /// Libraries that need each other, and addresses that only differ in capitals or `ssh://`.
 #[test]
 fn circles_and_spellings() {
@@ -815,6 +837,10 @@ fn in_the_editor() {
     assert!(said.out.contains("libraries: 1 from git, 1 MB in "), "{}", said.out);
 
     computer.forget_downloads();
+    let wrong = "import \"colors\"\n\nfn main() {print(colors.red())}\n";
+    computer.write("shop/src/main.kr", wrong);
+    assert_eq!((computer.kraken("fmt").code, computer.kraken("doctor").code), (Some(0), Some(0)));
+    assert_eq!((computer.read("shop/src/main.kr"), computer.calls()), (MAIN.to_string(), 0));
     let said = editor(&computer, &[opened(&main, MAIN)]);
     assert!(said.contains("github.com/ada/colors 1.4.0 is not on this computer yet. `kraken build` downloads it"), "{said}");
     assert_eq!(computer.calls(), 0);
