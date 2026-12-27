@@ -13,6 +13,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - `sync.spawn(f)` and `sync.spawn_os(f)` give a task, and `task.wait()` gives the result of `f`: `let n = sync.spawn(count).wait()`. If `f` can fail, so does `wait`: `try task.wait()`. `sync.wait_each(tasks)` waits for a whole list and gives all results in order. The type is `sync.Task[int]`, `sync.Task[int fails str]` or, for a function without a result, `sync.Task[void]`. Programs that don't wait are the same machine code as before.
 - A task can run a closure: `sync.spawn(|| count(&text))`. It owns what it uses, so `text` moves into the task, and numbers are copied. `spawn1`, `spawn2` and `spawn3` still work.
 - `sync.catch_panic(|| ..)` takes a closure as well: `let answer = sync.catch_panic(|| answer_to(&request)) else { return }`. It can use what is around it, but not change it.
+- `update` and `with_lock` of a `Mutex` take a closure, too, and it can use, change and give away what is around it: `users.update(|all| all.push(user))`. `update_with` and `with_lock_with` still work, but are hardly needed any more.
 - **Changed, can break programs: `&fn(..)` now means a closure.** A pointer to a variable that holds a function is written `&(fn(..))`, and `&mut (fn(..))` to put another function in there. Before: `fn swap(f: &mut fn(int) -> int) { *f = half }`. Now: `fn swap(f: &mut (fn(int) -> int)) { *f = half }`. For the old form, the compiler says what to write.
 
 ### Repaired

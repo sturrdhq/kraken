@@ -1,0 +1,202 @@
+=== changes_and_reads_what_is_outside
+import "std/sync"
+
+fn add(n: &mut int) { *n += 1 }
+
+fn change(m: &sync.Mutex[int], f: &mut fn(&mut int)) { m.update(f) }
+
+fn main() {
+    let m = sync.mutex(1)
+    let step = 5
+    let mut seen: [int] = []
+    m.update(|n| *n += step)
+    m.update(|n| seen.push(*n))
+    m.update_with(3, |n, by| *n = *n * by + step)
+    let twice = |n: &mut int| *n *= 2
+    m.update(twice)
+    m.update(add)
+    change(&m, |n| {
+        *n += 1
+        seen.push(*n)
+    })
+    print(m.with_lock(|n| *n + step), m.with_lock_with(10, |n, by| *n * by), seen)
+}
+//> 53 480 [6, 48]
+
+=== gives_a_text
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    m.update(|v| v.push(user))
+    m.update(|v| {
+        v.push(str("Bo"))
+        print(v.len())
+    })
+    print(m.with_lock(|v| v.join(",")))
+}
+//> 2
+//> Ada,Bo
+
+=== gives_in_one_branch
+import "std/sync"
+
+struct Loud {
+    name: str
+
+    pub auto fn close(self) { print(f"close {self.name}") }
+}
+
+fn main() {
+    let list: [Loud] = []
+    let m = sync.mutex(list)
+    for i in 0..3 {
+        let one = Loud(name: f"n{i}")
+        m.update(|v| { if i % 2 == 0 { v.push(one) } else { print("not") } })
+        print(f"after {i}")
+    }
+    print(m.with_lock(|v| v.len()))
+}
+//> after 0
+//> not
+//> close n1
+//> after 1
+//> after 2
+//> 2
+//> close n0
+//> close n2
+
+=== a_field_and_the_rest
+import "std/sync"
+
+struct User { name: str, mail: str, age: int }
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let mut user = User(name: "Ada", mail: "a@b", age: 3)
+    m.update(|v| {
+        v.push(user.name)
+        user.age += 1
+    })
+    print(user.mail, user.age)
+    print(m.with_lock(|v| (*v).copy()))
+}
+//> a@b 4
+//> ["Ada"]
+
+=== with_a_value_and_a_result
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    let n = m.with_lock_with(str("Bo"), |v, other| {
+        v.push(other)
+        v.push(user)
+        v.len()
+    })
+    print(n)
+    let own = str("x")
+    let back = m.with_lock(|v| if v.len() > 9 { str("y") } else { own })
+    print(back)
+}
+//> 2
+//> x
+
+=== one_lock_in_another
+import "std/sync"
+
+fn main() {
+    let a: [str] = []
+    let b: [str] = []
+    let m = sync.mutex(a)
+    let n = sync.mutex(b)
+    let user = str("Ada")
+    let mut seen = 0
+    m.update(|v| {
+        v.push(str("first"))
+        n.update(|w| {
+            w.push(user)
+            seen += 1
+        })
+    })
+    print(seen, n.with_lock(|w| w.len()))
+}
+//> 1 1
+
+=== in_a_task_and_after_a_crash
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let text = str("from a task")
+    let own = m.clone_handle()
+    sync.spawn(|| own.update(|v| v.push(text))).wait()
+    print(m.with_lock(|v| v.join(",")))
+    let more = str("caught")
+    let ok = sync.catch_panic(|| {
+        m.update(|v| v.push(more))
+        1
+    })
+    print(ok.is_some(), m.with_lock(|v| v.len()))
+}
+//> from a task
+//> true 2
+
+=== gets_a_new_value_inside
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let mut user = str("Ada")
+    m.update(|v| {
+        v.push(user)
+        user = str("Bo")
+        v.push(user)
+    })
+    print(m.with_lock(|v| v.join(",")))
+}
+//> Ada,Bo
+
+=== returns_early
+import "std/sync"
+
+fn put(m: &sync.Mutex[[str]], text: str, most: usize) -> bool {
+    return m.with_lock(|v| {
+        if v.len() >= most { return false }
+        v.push(text)
+        return true
+    })
+}
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    print(put(&m, "a", 1), put(&m, "b", 1))
+}
+//> true false
+
+=== a_file_and_a_map
+import "std/sync"
+
+struct State { users: [str: [int]], count: int }
+
+fn main() {
+    let m = sync.mutex(State(users: [:], count: 0))
+    for i in 0..4 {
+        let key = f"k{i % 2}"
+        let numbers = [i, i + 1]
+        m.update(|s| {
+            s.users[key] = numbers
+            s.count += 1
+        })
+    }
+    print(m.with_lock(|s| s.count + s.users.len() as int))
+}
+//> 6

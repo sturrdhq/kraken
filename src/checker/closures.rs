@@ -7,7 +7,7 @@
 
 use super::borrows::place_name;
 use super::generics::is_known;
-use super::taken::{is_related, Runs};
+use super::taken::{Runs, is_related};
 use super::*;
 use crate::types::SigPlaces;
 
@@ -230,7 +230,8 @@ impl<'a> FnChecker<'a> {
             refilled.into_iter().for_each(|id| self.refill(id));
             let ty = Type::make_ref(can_change, Type::Fn(Box::new(f)));
             let taken = self.take_what_goes_away(closure, span, head, ty, around);
-            return taken.map_or_else(ExprInfo::error, |(value, gives)| ExprInfo { gives: Some(Box::new(gives)), ..value });
+            return taken
+                .map_or_else(ExprInfo::error, |(value, gives)| ExprInfo { gives: Some(Box::new(gives)), ..value });
         }
         let Around { mut used, named, leads_to, .. } = around;
         // Whatever is only named still has to stay as it is.

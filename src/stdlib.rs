@@ -1225,7 +1225,7 @@ pub struct Mutex[T] {
         while true {}
     }
 
-    /// Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks.
+    /// Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks: `users.update(|all| all.push(user))`.
     pub fn update(&self, f: &mut fn(&mut T)) {
         f(self.enter())
         self.leave()
@@ -1237,7 +1237,8 @@ pub struct Mutex[T] {
         self.leave()
     }
 
-    /// Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result.
+    /// Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result:
+    /// `users.with_lock(|all| all.len())`. The result can't point into the value.
     pub fn with_lock[R](&self, f: &mut fn(&mut T) -> R) -> R from f, self {
         let result = f(self.enter())
         self.leave()

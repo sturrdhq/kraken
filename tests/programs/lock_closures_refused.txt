@@ -1,0 +1,461 @@
+=== a_pointer_into_a_variable
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([str("a")])
+    let first = str("x")
+    let mut outside: &str = &first
+    m.update(|v| outside = &v[0])
+    print(outside)
+}
+//> cannot assign a shorter-lived borrow into `outside`
+//> store owned data in `outside` instead of borrows
+
+=== a_pointer_into_a_list_mut
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([str("a")])
+    let mut all: [&mut [str]] = []
+    m.update(|v| all.push(v))
+    print(all.len())
+}
+//> cannot push a shorter-lived borrow into `all`
+//> store owned data in `all` instead of borrows
+
+=== given_back
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([str("a")])
+    let first = m.with_lock(|v| &v[0])
+    print(first)
+}
+//> cannot return `&str` from a mutex lock
+//> return owned data without borrows instead
+
+=== given_back_in_a_struct
+import "std/sync"
+
+struct Part { text: &str }
+
+fn main() {
+    let m = sync.mutex([str("a")])
+    let part = m.with_lock(|v| Part(text: &v[0]))
+    print(part.text)
+}
+//> cannot return `Part` from a mutex lock
+//> return owned data without borrows instead
+
+=== given_back_the_whole
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([1])
+    let v = m.with_lock(|v| v)
+    v.push(1)
+}
+//> cannot return `&mut [i64]` from a mutex lock
+//> return owned data without borrows instead
+
+=== behind_a_second_mut
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([str("a")])
+    let mut all: [&str] = []
+    m.update_with(&mut all, |v, out| out.push(&v[0]))
+    print(all.len())
+}
+//> this closure can't store a pointer to `v` in its parameter
+//> store a copy, or do it in a loop instead of a closure
+
+=== through_a_struct_outside
+import "std/sync"
+
+struct Seen { last: &str }
+
+fn main() {
+    let m = sync.mutex([str("a")])
+    let mut seen = Seen(last: "")
+    m.update(|v| { for t in v { seen.last = t } })
+    print(seen.last)
+}
+//> cannot assign a shorter-lived borrow into `seen`
+//> store owned data in `seen` instead of borrows
+
+=== through_another_function
+import "std/sync"
+
+fn add(all: &mut [&str] from t, t: &str) { all.push(t) }
+
+fn main() {
+    let m = sync.mutex([str("a")])
+    let mut all: [&str] = []
+    m.update(|v| add(&mut all, &v[0]))
+    print(all.len())
+}
+//> `add` may store a shorter-lived borrow into `all`
+//> store owned data in `all` instead of borrows
+
+=== into_a_task
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([str("a")])
+    m.update(|v| { sync.spawn(|| print(v.len())) })
+}
+//> this closure can't take `v` along
+//> make a copy first: `let own = v.copy()`
+
+=== into_another_lock
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([str("a")])
+    let other = sync.mutex([str("b")])
+    let seen: [&str] = []
+    let keeps = sync.mutex(seen)
+    m.update(|v| keeps.update(|k| k.push(&v[0])))
+}
+//> this closure can't store a pointer to `v` in its parameter
+//> store a copy, or do it in a loop instead of a closure
+
+=== one_lock_in_the_other
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([str("a")])
+    let mut all: [&str] = []
+    let other = sync.mutex([str("b")])
+    m.update(|v| other.update(|w| all.push(&v[0])))
+    print(all.len())
+}
+//> cannot push a shorter-lived borrow into `all`
+//> store owned data in `all` instead of borrows
+
+=== bytes
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex(str("a b"))
+    let empty = str("")
+    let mut b = empty.bytes()
+    m.update(|v| b = v.bytes())
+    print(b.len())
+}
+//> cannot assign a shorter-lived borrow into `b`
+//> store owned data in `b` instead of borrows
+
+=== used_afterwards
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    m.update(|v| v.push(user))
+    print(user)
+}
+//> `user` was already moved
+//> give the closure a copy, made before it: `let own = user.copy()`
+
+=== used_afterwards_given_in_a_branch
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    m.update(|v| { if v.len() > 3 { v.push(user) } })
+    print(user)
+}
+//> `user` was already moved
+//> give the closure a copy, made before it: `let own = user.copy()`
+
+=== given_twice_inside
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    m.update(|v| {
+        v.push(user)
+        v.push(user)
+    })
+}
+//> `user` was already moved
+//> borrow it with `&user`, or copy it with `user.copy()`
+
+=== given_in_a_loop_outside
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    for i in 0..3 { m.update(|v| v.push(user)) }
+}
+//> `user` may have already been moved
+//> give the closure a copy, made before it: `let own = user.copy()`
+
+=== given_in_a_loop_inside
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    m.update(|v| { for i in 0..3 { v.push(user) } })
+}
+//> `user` may have already been moved
+//> borrow it with `&user`, or copy it with `user.copy()`
+
+=== a_pointer_to_it_goes_out_in_the_other_branch
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    let other = str("o")
+    let mut seen: &str = &other
+    m.update(|v| { if v.len() > 3 { v.push(user) } else { seen = &user } })
+    print(seen)
+}
+//> cannot move `user` while it is borrowed
+//> finish using `seen` before moving `user`
+
+=== a_pointer_to_it_goes_into_a_list
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    let mut seen: [&str] = []
+    m.update(|v| { if v.len() > 3 { v.push(user) } else { seen.push(&user) } })
+    print(seen.len(), seen)
+}
+//> cannot move `user` while it is borrowed
+//> finish using `seen` before moving `user`
+
+=== borrowed_before
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    let first = &user
+    m.update(|v| v.push(user))
+    print(first)
+}
+//> cannot move `user` while it is borrowed
+//> finish using `first` before moving `user`
+
+=== an_argument_points_at_it
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    m.update_with(&user, |v, u| {
+        v.push(user)
+        print(u)
+    })
+}
+//> cannot move `user` while it is borrowed
+
+=== the_mutex_itself
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let n = sync.mutex(1)
+    let mut keeps: [sync.Mutex[[str]]] = []
+    m.update(|v| keeps.push(m))
+}
+//> cannot move `m` while it is borrowed
+
+=== in_a_closure_that_runs_often
+import "std/sync"
+
+fn each(f: &mut fn(int)) { for i in 0..3 { f(i) } }
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    each(|i| m.update(|v| v.push(user)))
+}
+//> this closure can't give `user` away
+//> use a pointer to it, or a `.copy()`
+
+=== a_closure_that_runs_often_inside
+import "std/sync"
+
+fn each(f: &mut fn(int)) { for i in 0..3 { f(i) } }
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    m.update(|v| each(|i| v.push(user)))
+}
+//> this closure can't give `user` away
+//> use a pointer to it, or a `.copy()`
+
+=== a_kept_closure
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    let f = || m.update(|v| v.push(user))
+    f()
+    f()
+}
+//> this closure can't give `user` away
+//> use a pointer to it, or a `.copy()`
+
+=== behind_a_pointer
+import "std/sync"
+
+struct User { name: str }
+
+fn put(m: &sync.Mutex[[str]], user: &User) { m.update(|v| v.push(user.name)) }
+
+fn main() {}
+//> cannot move `str` through a pointer
+//> borrow it through the pointer, or copy it with `.copy()`
+
+=== an_own_function_like_update
+import "std/sync"
+
+fn update(m: &sync.Mutex[[str]], f: &mut fn(&mut [str])) {
+    m.update(f)
+    m.update(f)
+}
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    update(&m, |v| v.push(user))
+}
+//> this closure can't give `user` away
+//> use a pointer to it, or a `.copy()`
+
+=== an_own_struct_called_mutex
+struct Mutex[T] {
+    value: T
+
+    fn update(&mut self, f: &mut fn(&mut T)) {
+        f(&mut self.value)
+        f(&mut self.value)
+    }
+}
+
+fn main() {
+    let list: [str] = []
+    let mut m = Mutex(value: list)
+    let user = str("Ada")
+    m.update(|v| v.push(user))
+}
+//> this closure can't give `user` away
+//> use a pointer to it, or a `.copy()`
+
+=== was_gone_before
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let mut user = str("Ada")
+    m.update(|v| v.push(user))
+    m.update(|v| {
+        user = str("x")
+        v.push(user)
+    })
+}
+//> `user` was already moved
+//> give `user` a new value before the closure
+
+=== a_part_of_a_text
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex(str("a b"))
+    let mut first: &str = ""
+    m.update(|v| first = v[0..1])
+    print(first)
+}
+//> cannot assign a shorter-lived borrow into `first`
+//> store owned data in `first` instead of borrows
+
+=== a_map_value
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([str("a"): str("b")])
+    let mut first: &str = ""
+    m.update(|v| { for k, x in v { first = x } })
+    print(first)
+}
+//> cannot assign a shorter-lived borrow into `first`
+//> store owned data in `first` instead of borrows
+
+=== an_optional_outside
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([str("b")])
+    let mut first: &str? = none
+    m.update(|v| first = &v[0])
+    print(first)
+}
+//> cannot assign a shorter-lived borrow into `first`
+//> store owned data in `first` instead of borrows
+
+=== a_loop_variable_outside
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([str("a")])
+    let mut longest: &str = ""
+    m.update(|v| { for t in v { if t.len() > longest.len() { longest = t } } })
+    print(longest)
+}
+//> cannot assign a shorter-lived borrow into `longest`
+//> store owned data in `longest` instead of borrows
+
+=== result_is_a_closure
+import "std/sync"
+
+fn main() {
+    let m = sync.mutex([1])
+    let f = m.with_lock(|v| || v.len())
+    print(f())
+}
+//> this closure can't take `v` along
+//> make a copy first: `let own = v.copy()`
+
+=== nested_the_outer_value_into_the_inner
+import "std/sync"
+
+struct Keep { all: [&str] }
+
+fn main() {
+    let m = sync.mutex([str("a")])
+    let n = sync.mutex(0)
+    let mut keep = Keep(all: [])
+    m.update(|v| n.update(|k| keep.all.push(&v[0])))
+    print(keep.all.len())
+}
+//> cannot push a shorter-lived borrow into `keep`
+//> store owned data in `keep` instead of borrows

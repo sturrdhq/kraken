@@ -810,12 +810,13 @@ fn main() {
 
   There is no word like `move`, and no list of the variables.
 - **Borrows.** A closure points at the variables that it uses, for as long as the call takes, as if they were arguments: `&x` for what it only reads, `&mut x` for what it changes. So `each(&xs, |x| xs.push(x))` is refused. After the call, they are free again. Only the field that is used is borrowed, not the whole struct.
-- **Everything outside has to be there when the closure is made.** A closure can't give a variable from outside away, because it can run more than once. It can't fill one that was given away before, either.
+- **Everything outside has to be there when the closure is made.** A closure can't give a variable from outside away, because it can run more than once. It can't fill one that was given away before, either. A closure in a lock can (see below).
 - **What it gives** can point at the variables outside, and these stay borrowed for as long as the result is used. It can't point at the closure's own variables. What the parameters point at can only be put outside if the signature says so.
 - **A function with a name fits, too:** `sum(&xs, double)`. So does a `&f` of a variable that holds a function. `&fn` fits where a `&mut fn` is needed, but not the other way round. A pointer to a variable that holds a function is written with parentheses: `&(fn(int) -> int)`, or `&mut (fn(int) -> int)` to put another function in there.
 - **Errors.** `try` and `fail` work if the type says so: `f: &fn(&str) -> int fails str`.
 - **Closures in closures** work. What the inner one changes, the outer one changes as well, so it needs a `&mut fn`, too.
 - **Passing it on.** A function can give its `f` to another function. It can't be put into a field or a list: that takes a `fn(..)` without the `&`.
+- **In a lock.** `update`, `update_with`, `with_lock` and `with_lock_with` of a `Mutex` take a `&mut fn(&mut T)`, and run it exactly once. So a closure that is written right into the call can also give away what is outside: `m.update(|users| users.push(user))`. `user` moves into the closure, and is gone after the call, also if the closure only gives it away in one of its branches. Nothing that points into the locked value can get out, because another task can change that value after the lock: not as the result, and not in a variable outside.
 
 **What it costs.** Nothing is copied, and no memory is requested. A closure is a small struct on the stack with one pointer for each variable that it uses. The compiler writes a version of the called function for each closure that it gets, so the calls in there are direct and often disappear. This stops if the versions of one function get too large, or are nested more than four deep. Then the closure is called through a pointer.
 
