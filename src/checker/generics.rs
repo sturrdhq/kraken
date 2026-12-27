@@ -2207,8 +2207,11 @@ impl<'a> FnChecker<'a> {
                 self.fit(result, inside_optional(result, expected), params, found);
             }
         }
-        for (written, arg) in args {
-            if params.iter().any(|p| !found.contains_key(p)) {
+        // What one closure gives can be what the next one takes.
+        let mut before = usize::MAX;
+        while before != found.len() && params.iter().any(|p| !found.contains_key(p)) {
+            before = found.len();
+            for (written, arg) in args {
                 match &arg.kind {
                     ExprKind::Closure(closure) => self.solve_with_closure(params, found, written, arg, closure),
                     _ => self.solve_with_function(params, found, written, arg),
@@ -2226,8 +2229,14 @@ impl<'a> FnChecker<'a> {
         arg: &'a Expr,
         closure: &Closure,
     ) {
-        let TypeKind::Ref { mutable, inner } = &written.kind else { return };
-        let TypeKind::Fn(wanted) = &inner.kind else { return };
+        let (mutable, wanted) = match &written.kind {
+            TypeKind::Ref { mutable, inner } if matches!(&inner.kind, TypeKind::Fn(f) if f.is_closure) => (*mutable, inner),
+            _ => {
+                self.closure_types.insert(arg.span, None);
+                return;
+            }
+        };
+        let TypeKind::Fn(wanted) = &wanted.kind else { return };
         for (param, wanted) in closure.params.iter().zip(&wanted.params) {
             if let Some(ty) = &param.ty {
                 let ty = self.resolve_value_type(ty);
@@ -2239,7 +2248,9 @@ impl<'a> FnChecker<'a> {
         let result = wanted.return_type.as_ref().map_or(Type::Void, |_| Type::Unknown);
         let error = wanted.error_type.as_ref().map(|ty| self.filled_in(ty, found).unwrap_or(Type::Unknown));
         let f = FnType::from_written(wanted, known, result, error);
-        let (ty, _) = self.type_if(arg, Some(&Type::make_ref(*mutable, Type::Fn(Box::new(f)))));
+        let expected = Type::make_ref(mutable, Type::Fn(Box::new(f)));
+        let (ty, _) = self.type_if(arg, Some(&expected));
+        self.closure_types.insert(arg.span, Some(expected));
         self.fit(written, &ty, params, found);
     }
 
@@ -2434,16 +2445,19 @@ impl<'a> FnChecker<'a> {
     /// Checks a value where nothing says which type it should have, because of a mistake elsewhere.
     /// That it's missing for a `none` or `[]` in it isn't reported. True if another mistake was.
     pub(super) fn check_alone(&mut self, value: &'a Expr) -> bool {
+        let reported = self.diagnostics.len();
         // Without the types of its parameters, there is nothing to say about a closure.
         if matches!(value.kind, ExprKind::Closure(_)) {
-            return false;
+            let Some(expected) = self.closure_types.get(&value.span).cloned() else {
+                return false;
+            };
+            return self.check_expr(value, expected.as_ref()).ty.is_error() || self.diagnostics.len() > reported;
         }
         let outer = std::mem::replace(&mut self.in_open_call, true);
-        let before = self.diagnostics.len();
         let mut info = self.check_expr(value, None);
         self.needs_value(&mut info, value);
         let wrong = info.ty.is_error();
-        let found = self.take_errors_after(before);
+        let found = self.take_errors_after(reported);
         let known = |d: &Diagnostic| d.code != Some("cannot-infer") && !d.message.contains("found `_?`");
         let all_known = found.iter().all(known);
         self.diagnostics.extend(found.into_iter().filter(known));

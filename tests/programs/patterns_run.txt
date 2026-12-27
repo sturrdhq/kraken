@@ -710,7 +710,11 @@ fn f(o: bool?) -> int {
 
 fn main() {
     let yes = true
-    print(f(true), f(false), f(none), when &yes { false { "no" } true { "yes" } })
+    let answer = when &yes {
+        false { "no" }
+        true { "yes" }
+    }
+    print(f(true), f(false), f(none), answer)
 }
 //> 1 3 2 yes
 === texts in a list

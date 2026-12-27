@@ -1,0 +1,434 @@
+// Programs that use closures in a wrong way, each with its only error after `//>`.
+
+=== it_changes_something_for_a_function_that_only_reads
+fn call(f: &fn()) { f() }
+
+fn main() {
+    let mut n = 1
+    call(|| n += 1)
+    print(n)
+}
+//> this closure can't change `n`
+
+=== it_calls_a_method_that_changes_something
+fn call(f: &fn()) { f() }
+
+fn main() {
+    let mut l = [1]
+    call(|| l.push(2))
+    print(l)
+}
+//> this closure can't change `l`
+
+=== an_inner_closure_changes_something_for_an_outer_one_that_only_reads
+fn call(f: &fn()) { f() }
+
+fn change(f: &mut fn()) { f() }
+
+fn main() {
+    let mut n = 1
+    call(|| change(|| n += 1))
+    print(n)
+}
+//> this closure can't change `n`
+
+=== it_takes_the_pointer_itself
+fn give(f: &fn() -> int) -> int { return f() }
+
+fn one(n: &mut int) -> int { return *n }
+
+fn use(n: &mut int) -> int { return give(|| one(n)) }
+
+fn main() {
+    let mut n = 1
+    print(use(&mut n))
+}
+//> this closure can't change `n`
+
+=== it_gives_something_away
+fn call(f: &mut fn()) { f() }
+
+fn gone(_s: str) {}
+
+fn main() {
+    let s = str("a")
+    call(|| gone(s))
+}
+//> this closure can't give `s` away
+
+=== it_gives_a_field_away
+struct T { a: str }
+
+fn call(f: &mut fn()) { f() }
+
+fn gone(_s: str) {}
+
+fn main() {
+    let t = T(a: str("a"))
+    call(|| gone(t.a))
+}
+//> this closure can't give `t.a` away
+
+=== it_uses_something_that_was_given_away
+fn call(f: &fn()) { f() }
+
+fn gone(_s: str) {}
+
+fn main() {
+    let s = str("a")
+    gone(s)
+    call(|| print(s))
+}
+//> `s` was already moved
+
+=== it_gives_a_new_value_to_something_that_was_given_away
+fn call(f: &mut fn()) { f() }
+
+fn gone(_s: str) {}
+
+fn main() {
+    let mut s = str("a")
+    gone(s)
+    call(|| s = str("new"))
+    print(s)
+}
+//> `s` was already moved
+
+=== it_gives_a_new_value_to_a_field_that_was_given_away
+struct T { a: str, b: str }
+
+fn call(f: &mut fn()) { f() }
+
+fn gone(_s: str) {}
+
+fn main() {
+    let mut t = T(a: str("a"), b: str("b"))
+    gone(t.b)
+    call(|| t.b = str("new"))
+    print(t.b)
+}
+//> `t.b` was already moved
+
+=== an_inner_closure_gives_a_new_value_behind_an_if
+fn call(f: &mut fn()) { f() }
+
+fn gone(_s: str) {}
+
+fn main() {
+    let mut s = str("a")
+    let mut n = 1
+    gone(s)
+    call(
+        || call(|| {
+            n += 1
+            if n > 5 { s = str("new") }
+        }),
+    )
+    print(n)
+}
+//> `s` was already moved
+
+=== it_gives_a_new_value_inside_of_a_field_that_was_given_away
+struct In { c: str }
+
+struct T { a: str, b: In }
+
+fn call(f: &mut fn()) { f() }
+
+fn gone(_i: In) {}
+
+fn main() {
+    let mut t = T(a: str("a"), b: In(c: str("b")))
+    gone(t.b)
+    call(|| t.b.c = str("new"))
+    print(t.a)
+}
+//> `t.b` was already moved
+
+=== it_gives_a_new_value_to_the_whole_when_a_part_was_given_away
+struct T { a: str, b: str }
+
+fn call(f: &mut fn()) { f() }
+
+fn gone(_s: str) {}
+
+fn main() {
+    let mut t = T(a: str("a"), b: str("b"))
+    gone(t.b)
+    call(|| t = T(a: str("c"), b: str("d")))
+    print(t.a)
+}
+//> `t.b` was already moved
+
+=== it_changes_something_that_is_borrowed
+fn call(f: &mut fn()) { f() }
+
+fn main() {
+    let mut l = [1, 2]
+    let first = &l[0]
+    call(|| l.push(3))
+    print(first)
+}
+//> cannot push into `l` while it is borrowed
+
+=== two_closures_change_the_same
+fn both(f: &mut fn(), g: &mut fn()) {
+    f()
+    g()
+}
+
+fn main() {
+    let mut n = 1
+    both(|| n += 1, || n += 2)
+    print(n)
+}
+//> cannot mutate `n` while it is mutably borrowed
+
+=== one_reads_what_the_other_changes
+fn both(f: &mut fn(), g: &fn()) {
+    f()
+    g()
+}
+
+fn main() {
+    let mut n = 1
+    both(|| n += 1, || print(n))
+}
+//> cannot use `n` while it is mutably borrowed
+
+=== an_argument_borrows_what_it_changes
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn main() {
+    let mut l = [1, 2]
+    each(&l, |x| l.push(x))
+    print(l)
+}
+//> cannot push into `l` while it is borrowed
+
+=== a_pointer_from_a_parameter_is_kept_outside
+fn each(xs: &[str], f: &mut fn(&str)) { for x in xs { f(x) } }
+
+fn main() {
+    let mut kept: [&str] = []
+    each(&[str("a")], |x| kept.push(x))
+    print(kept)
+}
+//> cannot push a shorter-lived borrow into `kept`
+
+=== a_pointer_to_its_own_variable_is_kept_outside
+fn call(f: &mut fn()) { f() }
+
+fn main() {
+    let mut kept: [&str] = []
+    call(|| {
+        let s = str("a")
+        kept.push(&s)
+    })
+    print(kept)
+}
+//> cannot push a shorter-lived borrow into `kept`
+
+=== it_gives_a_pointer_to_its_own_variable
+fn give(f: &fn() -> &str) -> &str { return f() }
+
+fn main() {
+    print(give(|| {
+        let s = str("a")
+        return &s
+    }))
+}
+//> cannot return a borrow of local variable `s`
+
+=== what_it_gives_ends_too_early
+fn give(f: &fn() -> &str) -> &str { return f() }
+
+fn main() {
+    let mut r = ""
+    {
+        let s = str("abc")
+        r = give(|| &s)
+    }
+    print(r)
+}
+//> cannot assign a shorter-lived borrow into `r`
+
+=== what_it_gives_is_still_used
+fn give(f: &fn() -> &int) -> &int { return f() }
+
+fn main() {
+    let mut x = 1
+    let r = give(|| &x)
+    x = 2
+    print(r)
+}
+//> cannot reassign `x` while it is borrowed
+
+=== the_same_mut_pointer_twice
+fn give(f: &mut fn() -> &mut int) -> &mut int { return f() }
+
+fn main() {
+    let mut x = 1
+    let a = give(|| &mut x)
+    let b = give(|| &mut x)
+    *a = 3
+    *b = 4
+}
+//> cannot mutably borrow `x` while it is mutably borrowed
+
+=== the_function_gives_the_closure_back
+fn keep(f: &fn()) -> &fn() from f { return f }
+
+fn main() {
+    let s = str("abc")
+    let g = keep(|| print(s))
+    g()
+}
+//> a closure can't be kept in a variable yet
+
+=== the_function_keeps_the_closure_in_a_list
+struct H { f: &fn() -> int }
+
+fn put(l: &mut [H] from f, f: &fn() -> int) { l.push(H(f: f)) }
+
+fn main() {
+    let mut l: [H] = []
+    let n = 5
+    put(&mut l, || n)
+    for h in &l { print((h.f)()) }
+}
+//> `put` may store a shorter-lived borrow into `l`
+
+=== a_closure_in_a_variable
+fn main() {
+    let double = |x: int| x * 2
+    print(double(2))
+}
+//> a closure can only be an argument of a function that takes a `&fn(..)`
+
+=== a_closure_for_a_function_that_keeps_it
+fn keep(f: fn(int) -> int) -> int { return f(1) }
+
+fn main() { print(keep(|x| x + 1)) }
+//> only a function with a name can go here
+
+=== a_closure_where_a_number_is_needed
+fn one(n: int) -> int { return n }
+
+fn main() { print(one(|| 1)) }
+//> expected `i64`, found a closure
+
+=== a_generic_function_that_takes_anything
+fn id[T](x: T) -> T { return x }
+
+fn main() { print(id(|| 1)()) }
+//> a closure can only be an argument of a function that takes a `&fn(..)`
+
+=== too_many_parameters
+fn apply(f: &fn(int) -> int) -> int { return f(1) }
+
+fn main() { print(apply(|a, b| a + b)) }
+//> this closure has 2 parameters, but it gets 1
+
+=== too_few_parameters
+fn apply(f: &fn(int, int) -> int) -> int { return f(1, 2) }
+
+fn main() { print(apply(|a| a)) }
+//> this closure has 1 parameter, but it gets 2
+
+=== a_written_type_that_does_not_match
+fn apply(f: &fn(int) -> int) -> int { return f(1) }
+
+fn main() { print(apply(|a: str| 1)) }
+//> this parameter is a `i64`, not a `str`
+
+=== it_gives_another_type
+fn apply(f: &fn(int) -> int) -> int { return f(1) }
+
+fn main() { print(apply(|_| "a")) }
+//> type mismatch: expected `i64`, found `&str`
+
+=== it_gives_nothing
+fn apply(f: &fn(int) -> int) -> int { return f(1) }
+
+fn main() { print(apply(|a| { print(a) })) }
+//> `print` does not return a value
+
+=== it_gives_something_on_one_way_only
+fn apply(f: &fn(int) -> int) -> int { return f(1) }
+
+fn main() { print(apply(|a| { if a > 2 { return 1 } })) }
+//> this closure has to give a `i64`
+
+=== break_in_a_closure
+fn call(f: &fn()) { f() }
+
+fn main() {
+    for i in 0..3 {
+        call(|| {
+            print(i)
+            break
+        })
+    }
+}
+//> `break` can't leave a closure
+
+=== continue_in_a_closure
+fn call(f: &fn()) { f() }
+
+fn main() { for i in 0..3 { call(|| { if i == 1 { continue } }) } }
+//> `continue` can't leave a closure
+
+=== try_in_a_closure
+fn call(f: &fn(int) -> int) -> int { return f(1) }
+
+fn load(n: int) -> int fails str { return n }
+
+fn sum() -> int fails str { return call(|n| try load(n)) }
+
+fn main() { print(sum() else 0) }
+//> cannot use `try` in this closure, because the function that calls it doesn't expect an error
+
+=== fail_in_a_closure
+fn call(f: &fn()) { f() }
+
+fn sum() -> int fails str {
+    call(|| { fail str("no") })
+    return 1
+}
+
+fn main() { print(sum() else 0) }
+//> cannot use `fail` in this closure, because the function that calls it doesn't expect an error
+
+=== branches_of_two_types
+fn give[T](f: &fn() -> T) -> T { return f() }
+
+fn main() {
+    let xs = [1]
+    print(give(|| xs.len() == 1 ? "a" : xs.len()))
+}
+//> branch types do not match: `&str` vs `usize`
+
+=== a_mistake_in_a_generic_call
+fn give[T](f: &fn(int) -> T) -> T { return f(1) }
+
+fn main() { print(give(|x| x + y)) }
+//> cannot find variable `y`
+
+=== a_block_that_gives_nothing_to_a_generic_function
+fn give[T](f: &fn() -> T) -> T { return f() }
+
+fn main() { print(give(|| { let _ = 1 })) }
+//> this closure has to give a value
+
+=== a_pointer_to_a_part_that_is_a_pointer_already
+fn conv[T, R](x: T, f: &fn(&T) -> R) -> R from f { return f(&x) }
+
+fn main() { print(conv(str("abc"), |w| &w[..2])) }
+//> this part is already a `&str`
+
+=== a_parameter_without_a_type
+fn give[A, T](f: &fn(A) -> T) -> int { return 1 }
+
+fn main() { print(give(|x| x)) }
+//> cannot infer type parameter `A` for `give`

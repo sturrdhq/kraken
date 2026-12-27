@@ -2779,7 +2779,7 @@ impl TypeRegistry {
     }
 
     /// True if a value of type `ty` can hold a pointer to a closure, or lead to one.
-    fn holds_closure(&self, ty: &Type) -> bool {
+    pub fn holds_closure(&self, ty: &Type) -> bool {
         let mut pointees = HashSet::new();
         self.pointees(ty, &mut pointees, &mut HashSet::new());
         pointees.iter().any(|t| matches!(t, Type::Fn(f) if f.is_closure))

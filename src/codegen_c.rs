@@ -517,6 +517,8 @@ struct CGenerator<'a> {
     all_checks: Vec<(String, Vec<Span>)>,
     structs_by_name: HashMap<String, &'a IrStruct>,
     enums_by_name: HashMap<String, &'a IrEnum>,
+    /// If the C code goes into several files, the functions that only one of them uses.
+    in_one_file: HashSet<String>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
@@ -680,6 +682,7 @@ impl<'a> CGenerator<'a> {
             all_checks: Vec::new(),
             structs_by_name,
             enums_by_name,
+            in_one_file: HashSet::new(),
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
             gaps: RefCell::default(),
@@ -795,6 +798,33 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// The same for `f`. One that is only used in its own file is dropped if the C compiler merges all calls of it.
+    fn linkage_of<'l>(&self, f: &IrFunction, other: &'l str) -> &'l str {
+        if self.in_one_file.contains(&f.name) { "KR_UNUSED static " } else { other }
+    }
+
+    /// The functions that only the functions in the same group use. See `IrFunction::with_next`.
+    fn used_in_one_file(&self) -> HashSet<String> {
+        let mut group_of = HashMap::new();
+        let mut group = 0;
+        for f in self.all_functions() {
+            group_of.insert(&f.name[..], group);
+            group += usize::from(!f.with_next);
+        }
+        let mut own: HashSet<String> = self.all_functions().filter(|f| f.with_next).map(|f| f.name.clone()).collect();
+        if own.is_empty() {
+            return own;
+        }
+        for f in self.all_functions() {
+            for name in crate::closure_versions::names_in(f) {
+                if group_of.get(name) != group_of.get(&f.name[..]) {
+                    own.remove(name);
+                }
+            }
+        }
+        own
+    }
+
     fn generate_sharded(
         &mut self,
         num_shards: usize,
@@ -803,6 +833,7 @@ impl<'a> CGenerator<'a> {
     ) -> ShardedC {
         self.collect_types();
         self.shown_types = self.find_shown_types();
+        self.in_one_file = self.used_in_one_file();
 
         let uses_os = self.uses_std_os();
         let uses_clock_mod = self.uses_std_clock();
@@ -928,34 +959,45 @@ impl<'a> CGenerator<'a> {
         // 4. Partition user functions into deterministic contiguous shards.
         // Separate a large `main()` into its own shard so it never creates a tail straggler
         // and editing a helper function never forces `main()` to recompile.
-        let mut big_main: Option<&IrFunction> = None;
-        let mut rest_fns: Vec<&IrFunction> = Vec::with_capacity(non_radix_fns.len());
+        let mut big_main: Option<Vec<&IrFunction>> = None;
+        let mut groups: Vec<Vec<&IrFunction>> = Vec::with_capacity(non_radix_fns.len());
+        let mut group = Vec::new();
         for f in non_radix_fns {
+            group.push(f);
+            if f.with_next {
+                continue;
+            }
+            let group = std::mem::take(&mut group);
             if !self.test_mode && f.name == "main" {
                 let inst_count: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
                 if inst_count >= 400 {
-                    big_main = Some(f);
+                    big_main = Some(group);
                     continue;
                 }
             }
-            rest_fns.push(f);
+            groups.push(group);
         }
+        groups.extend(Some(group).filter(|group| !group.is_empty()));
 
+        let count: usize = groups.iter().map(Vec::len).sum();
         let target_shards = num_shards.max(1);
-        let actual_shards = target_shards.min(rest_fns.len().max(1));
-        let chunk_size = rest_fns.len().div_ceil(actual_shards).max(1);
-        let mut user_shards = Vec::with_capacity(actual_shards + usize::from(big_main.is_some()));
-
-        if let Some(main_f) = big_main {
-            self.out
-                .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
-            self.emit_fn(main_f);
-            user_shards.push(std::mem::take(&mut self.out));
+        let actual_shards = target_shards.min(count.max(1));
+        let chunk_size = count.div_ceil(actual_shards).max(1);
+        let mut chunks: Vec<Vec<&IrFunction>> = big_main.into_iter().collect();
+        let first = chunks.len();
+        for group in groups {
+            match chunks[first..].last_mut().filter(|chunk| chunk.len() < chunk_size) {
+                Some(chunk) => chunk.extend(group),
+                None => chunks.push(group),
+            }
         }
-
-        for chunk in rest_fns.chunks(chunk_size) {
+        let mut user_shards = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
             self.out
                 .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
+            for f in chunk.iter().filter(|f| self.in_one_file.contains(&f.name)) {
+                writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
+            }
             for f in chunk {
                 self.emit_fn(f);
             }
@@ -6043,7 +6085,7 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{ret_ct} {}({plist})", self.linkage(), c_fn_name(&f.name))
+        format!("{}{ret_ct} {}({plist})", self.linkage_of(f, self.linkage()), c_fn_name(&f.name))
     }
 
     /// The closure itself, as the first parameter of its code.
@@ -6063,7 +6105,7 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{ret_ct} {}({plist})", self.decl_linkage(), c_fn_name(&f.name))
+        format!("{}{ret_ct} {}({plist})", self.linkage_of(f, self.decl_linkage()), c_fn_name(&f.name))
     }
 
     /// The functions in C that this program calls. Each is a small one that calls the real one, see `c_code`.
@@ -6086,7 +6128,9 @@ impl<'a> CGenerator<'a> {
         self.emit_c_fn_decls();
         self.out.push_str("/* Forward function declarations */\n");
         for f in self.all_functions() {
-            writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
+            if !self.in_one_file.contains(&f.name) {
+                writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
+            }
             if !self.module.sources.is_empty() {
                 writeln!(self.out, "extern const KrAt kr_at_{}[] KR_HIDDEN;", c_fn_name(&f.name)).unwrap();
             }
@@ -6704,8 +6748,8 @@ impl<'a> CGenerator<'a> {
         for id in outside.iter().filter(|id| live_locals[**id]) {
             let ct = self.c_type(&f.locals[*id].ty);
             writeln!(self.out, "    {ct}* const c{id} = ((KrOutside_{cname} const*)closure)->c{id};").unwrap();
-            writeln!(self.out, "#define v{id} (*c{id})").unwrap();
         }
+        let start = self.out.len();
 
         // Declare live non-folded locals, packing non-pointer locals of the same C type up to 12 per line.
         let mut by_type_order: Vec<String> = Vec::new();
@@ -6890,8 +6934,9 @@ impl<'a> CGenerator<'a> {
             }
         }
 
-        for id in outside.iter().filter(|id| live_locals[**id]) {
-            writeln!(self.out, "#undef v{id}").unwrap();
+        if !outside.is_empty() {
+            let body = self.out.split_off(start);
+            with_outside(&body, outside, &mut self.out);
         }
         writeln!(self.out, "}}\n").unwrap();
 
@@ -8369,9 +8414,13 @@ impl<'a> CGenerator<'a> {
                     _ => None,
                 };
                 let value = |a: &LocalId| if is_c { self.c_argument(*a) } else { self.val_expr(*a) };
-                let parts: Vec<String> = args.iter().map(value).collect();
+                let mut parts: Vec<String> = args.iter().map(value).collect();
                 let callee = match callee {
                     IrCallee::Function(name) => c_fn_name(name),
+                    IrCallee::Closure { function, closure } => {
+                        parts.insert(0, format!("v{closure}"));
+                        c_fn_name(function)
+                    }
                     IrCallee::Value(f) => format!("v{f}"),
                     IrCallee::Text(_) => unreachable!("written out above"),
                 };
@@ -13012,7 +13061,7 @@ fn classify_inst_for_hoist(
             if let Some(d) = dst {
                 disq!(*d);
             }
-            if let IrCallee::Value(v) = callee {
+            if let IrCallee::Value(v) | IrCallee::Closure { closure: v, .. } = callee {
                 disq!(*v);
             }
             for a in args {
@@ -13095,6 +13144,40 @@ fn count_fn_defs(f: &IrFunction) -> Vec<usize> {
         }
     }
     defs
+}
+
+/// Writes `body` to `out`, with `(*c5)` for each variable `v5` in `outside`. Such a variable of a closure lives in the
+/// function around it, and `c5` points at it. A field can be called `v5`, too, and stays.
+fn with_outside(body: &str, outside: &[LocalId], out: &mut String) {
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = body.as_bytes();
+    let (mut i, mut done) = (0, 0);
+    while i < bytes.len() {
+        let start = i;
+        i += 1;
+        match bytes[start] {
+            quote @ (b'"' | b'\'') => {
+                while i < bytes.len() && bytes[i] != quote {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b if is_word(b) => {
+                while i < bytes.len() && is_word(bytes[i]) {
+                    i += 1;
+                }
+                let id = body[start..i].strip_prefix('v').and_then(|id| id.parse::<LocalId>().ok());
+                let is_field = matches!(bytes[..start], [.., b'.'] | [.., b'-', b'>']);
+                if let Some(id) = id.filter(|id| !is_field && outside.contains(id)) {
+                    out.push_str(&body[done..start]);
+                    write!(out, "(*c{id})").unwrap();
+                    done = i;
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&body[done..]);
 }
 
 pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
@@ -14464,7 +14547,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             }
         }
         IrInst::Call { callee, args, .. } => {
-            if let IrCallee::Value(v) = callee {
+            if let IrCallee::Value(v) | IrCallee::Closure { closure: v, .. } = callee {
                 on_read(*v);
             }
             for a in args {
@@ -14592,7 +14675,7 @@ fn consumer_supports_fold(f: &IrFunction, bb: &IrBlock, use_idx: usize, target: 
         }
         IrInst::Call { callee, args, .. } => {
             !matches!(callee, IrCallee::Text(_))
-                && !matches!(callee, IrCallee::Value(fv) if *fv == target)
+                && !matches!(callee, IrCallee::Value(fv) | IrCallee::Closure { closure: fv, .. } if *fv == target)
                 && args.contains(&target)
         }
         _ => false,
@@ -14893,7 +14976,8 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
 
     /// The C code for this program must be right. This doesn't make a program from it, so it is fast.
     pub(crate) fn must_compile(prog: &Program, reg: &TypeRegistry) {
-        let module = ir::lower(prog, reg);
+        let mut module = ir::lower(prog, reg);
+        crate::closure_versions::write_out(&mut module);
         ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
         let c_src = emit_c(&module, reg);
         let mut clang = Command::new("clang")
@@ -14916,9 +15000,22 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     }
 
     fn build_and_run_checked(prog: &Program, reg: &TypeRegistry, cwd: Option<&Path>) -> std::process::Output {
-        let module = ir::lower(prog, reg);
-        ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
-        let c_src = emit_c(&module, reg);
+        let mut module = ir::lower(prog, reg);
+        let out = build_and_run_module(&module, reg, cwd);
+        // The same program, where each function has a version for the closures that it gets.
+        if module.functions.iter().any(|f| f.closure.is_some()) {
+            crate::closure_versions::write_out(&mut module);
+            let versions = build_and_run_module(&module, reg, cwd);
+            let shown = |out: &std::process::Output| String::from_utf8_lossy(&out.stdout).into_owned();
+            assert_eq!(shown(&out), shown(&versions), "the versions for closures do something else");
+            assert_eq!(out.status, versions.status);
+        }
+        out
+    }
+
+    fn build_and_run_module(module: &IrModule, reg: &TypeRegistry, cwd: Option<&Path>) -> std::process::Output {
+        ir::verify(module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
+        let c_src = emit_c(module, reg);
 
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let bin = std::env::temp_dir().join(format!(
@@ -14966,6 +15063,11 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     #[test]
     fn functions_run() {
         run_programs(include_str!("../tests/programs/functions_run.txt"), 15);
+    }
+
+    #[test]
+    fn closures_run() {
+        run_programs(include_str!("../tests/programs/closures_run.txt"), 15);
     }
 
     #[test]

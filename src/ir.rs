@@ -89,6 +89,9 @@ pub struct IrFunction {
     pub loop_regions: Vec<IrLoopRegion>,
     /// Set if this is the body of a closure.
     pub closure: Option<IrClosure>,
+    /// True if it belongs to the function after it: a closure, or a version of a function for a closure. The C compiler
+    /// can only merge them if they are in the same file.
+    pub with_next: bool,
     /// Set if this starts a task that runs another function with the same parameters.
     pub starts: Option<IrStart>,
 }
@@ -303,8 +306,10 @@ const SHOWN: &str = "std/traits::shown";
 pub enum IrCallee {
     /// A declared function, by its full name.
     Function(String),
-    /// A function value.
+    /// A function value, or a closure.
     Value(LocalId),
+    /// The closure in this local, where it is known which function that is.
+    Closure { function: String, closure: LocalId },
     /// A function of text that is written in C.
     Text(TextOp),
 }
@@ -1348,7 +1353,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         }
                     }
                     IrInst::Call { dst, args, callee } => {
-                        if let IrCallee::Value(f) = callee {
+                        if let IrCallee::Value(f) | IrCallee::Closure { closure: f, .. } = callee {
                             check_local(*f, "callee", &mut errors);
                         }
                         if let Some(d) = dst {
@@ -1773,6 +1778,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             let callee = match callee {
                 IrCallee::Function(name) => name.clone(),
                 IrCallee::Value(f) => format!("%{f}"),
+                IrCallee::Closure { function, closure } => format!("%{closure} `{function}`"),
                 IrCallee::Text(op) => op.sig().name,
             };
             match dst {
@@ -2175,6 +2181,7 @@ impl<'a> FnLowerer<'a> {
             locals: self.locals,
             blocks: self.blocks,
             loop_regions: self.loop_regions,
+            with_next: self.closure.is_some(),
             closure: self.closure,
             starts: None,
         };

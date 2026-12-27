@@ -8047,6 +8047,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
@@ -8233,10 +8234,11 @@ fn main() {
         }
         let mut real: HashMap<(String, String), usize> = HashMap::new();
         let mut compiled = HashSet::new();
+        // There is one for each version of a generic function.
+        let mut here: HashMap<String, usize> = HashMap::new();
         for f in ir::lower(&program, &registry).functions {
-            // There is one for each version of a generic function.
-            let mut here: HashMap<String, usize> = HashMap::new();
-            let caller = as_written(&f.name);
+            // The calls in a closure are calls of the function around it, which comes right after its closures.
+            let caller = as_written(f.name.rsplit(" in ").next().unwrap_or_default());
             let copied = second_copies(&f);
             let blocks = f.blocks.iter().filter(|b| !copied.contains(&b.id));
             for inst in blocks.flat_map(|block| &block.insts) {
@@ -8254,8 +8256,11 @@ fn main() {
                         .or_default() += 1;
                 }
             }
+            if f.with_next {
+                continue;
+            }
             compiled.insert(caller.clone());
-            for (callee, count) in here {
+            for (callee, count) in here.drain() {
                 let most = real.entry((caller.clone(), callee)).or_default();
                 *most = count.max(*most);
             }
@@ -8774,6 +8779,7 @@ fn main() {
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
@@ -9186,6 +9192,7 @@ fn main() {
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];
         let all = files.into_iter().flat_map(programs);

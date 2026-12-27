@@ -1082,7 +1082,7 @@ impl<'a> FnChecker<'a> {
 
     /// Reports that `name` moved away, but only once for each place. In a loop, one round can know that it did, and the
     /// next one only that it may have.
-    fn report_moved(&mut self, name: &str, found: Diagnostic) {
+    pub(super) fn report_moved(&mut self, name: &str, found: Diagnostic) {
         let ways = [format!("`{name}` was already moved"), format!("`{name}` may have already been moved")];
         if !ways.iter().any(|way| *way != found.message && self.same_error(way, found.span).is_some()) {
             self.report(found);
@@ -1115,15 +1115,20 @@ impl<'a> FnChecker<'a> {
         if self.registry.result_of_task(ty).is_some() {
             return found.with_help("a task gives its result once: keep it in a variable");
         }
-        // Inside of the closure, its own rules count.
+        let help = self.help_after_closure(name, ty, moved_at, span);
+        found.with_help(help.unwrap_or_else(|| format!("borrow it with `&{name}`{copy}")))
+    }
+
+    /// What helps if a closure took `name` at `moved_at`, and `span` outside of the closure uses it.
+    fn help_after_closure(&self, name: &str, ty: &Type, moved_at: Span, span: Span) -> Option<String> {
         let is_in = |closure: &Span, at: Span| closure.start <= at.start && at.end <= closure.end;
-        if self.findings.taken.keys().any(|closure| is_in(closure, moved_at) && !is_in(closure, span)) {
-            return found.with_help(match self.registry.can_explicit_copy(ty) {
+        let mut closures = self.findings.taken.keys();
+        closures.any(|closure| is_in(closure, moved_at) && !is_in(closure, span)).then(|| {
+            match self.registry.can_explicit_copy(ty) {
                 true => format!("give the closure a copy, made before it: `let own = {name}.copy()`"),
                 false => "the closure owns it now: use it in there, or give it back as the result".to_string(),
-            });
-        }
-        found.with_help(format!("borrow it with `&{name}`{copy}"))
+            }
+        })
     }
 
     /// The type of the field at `path` in the variable `root`.
@@ -1168,8 +1173,9 @@ impl<'a> FnChecker<'a> {
         let found = Diagnostic::error(format!("cannot use `{whole}` because `{moved}` {was} moved out of it"), span)
             .with_code("use-partially-moved")
             .with_primary_label("used here")
-            .with_label(moved_at, format!("`{moved}` {label}"))
-            .with_help(format!("borrow `{moved}` with `&`{copy}"));
+            .with_label(moved_at, format!("`{moved}` {label}"));
+        let help = self.help_after_closure(&moved, &ty, moved_at, span);
+        let found = found.with_help(help.unwrap_or_else(|| format!("borrow `{moved}` with `&`{copy}")));
         self.report(found);
     }
 
@@ -1438,7 +1444,7 @@ pub(super) struct ActiveLock {
 }
 
 /// `p.a.b` for the variable `p` and the fields `a` and `b`.
-fn place_name(root: &str, fields: &[String]) -> String {
+pub(super) fn place_name(root: &str, fields: &[String]) -> String {
     [&[root.to_string()], fields].concat().join(".")
 }
 

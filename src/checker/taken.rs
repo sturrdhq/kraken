@@ -89,7 +89,7 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
         let mut is_right = true;
-        let is_fixed_text = |ty: &Type| std::ptr::eq(ty, &f.return_type) && *ty == Type::StrView && !around.gives_pointer;
+        let is_fixed_text = |ty: &Type| std::ptr::eq(ty, &f.return_type) && *ty == Type::StrView && !around.leads_to.is_pointer();
         for ty in f.types().filter(|ty| **ty != Type::Void && !is_fixed_text(ty)) {
             if let Some(found) = self.cannot_give(ty, closure, at) {
                 self.report(found);
@@ -312,6 +312,9 @@ impl<'a> FnChecker<'a> {
         Some(found.with_help(match (ty, self.own_texts_help(ty)) {
             (Type::StrView, _) => format!("make a text of its own first: `let {} = str({name})`", last_name(name)),
             (_, Some(help)) => help,
+            (Type::Ref { inner, .. }, _) if self.registry.can_explicit_copy(inner) => {
+                format!("make a copy first: `let own = {name}.copy()`")
+            }
             _ if what == POINTS => "let it use a value without pointers, such as a copy".to_string(),
             _ => "let it use a value without C pointers".to_string(),
         }))
