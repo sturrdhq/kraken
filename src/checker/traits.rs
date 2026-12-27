@@ -7,10 +7,11 @@
 use super::decls::resolve_type_with_registry;
 use super::generics::{Template, TemplateOrigin, rename_type_params, type_params_of, type_to_expr, wrong_count};
 use super::limits::{has_mistake, lacks_trait};
+use super::own_names::Used;
 use super::wording::built_in_methods;
 use super::*;
 use crate::names::{IN_MODULE, module_of, name_functions, name_in_trait, without_impls};
-use crate::types::{CODABLE, HasTrait, ImplDef, Limit, TraitDef, TraitFn, version_name};
+use crate::types::{CODABLE, DEBUG, HasTrait, ImplDef, Limit, STRING, TraitDef, TraitFn, version_name};
 use std::sync::Arc;
 
 /// What a limit is, for something else after the `:`.
@@ -225,6 +226,14 @@ impl<'p> ProgramChecker<'p> {
             return;
         };
         let of_trait = &t.name.name;
+        if of_trait == DEBUG && is_builtin_type(&owner) {
+            let found = Diagnostic::error(format!("`{owner}` already has the trait `Debug`"), i.head())
+                .with_code("built-in-impl")
+                .with_help("only a struct or an enum can say itself how its values are shown");
+            self.report(found);
+            self.traits.lost.extend(names);
+            return;
+        }
         if let Some(first) = self.registry.impl_of(&owner, of_trait) {
             let first = first.span;
             let message = format!("there are two `impl {of_trait} for {owner}`");
@@ -716,7 +725,9 @@ impl<'a> FnChecker<'a> {
         if let Some(found) = self.of_limit(owner, name) {
             return found;
         }
-        if built_in_methods(ty).any(|method| method == name.name) {
+        // A struct or an enum can have its own `string`, and it can have one from a trait.
+        let is_own = name.name == STRING && TypeRegistry::named(ty).is_some();
+        if !is_own && built_in_methods(ty).any(|method| method == name.name) {
             return Ok(None);
         }
         self.of_impls(owner, name)
@@ -889,6 +900,13 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         };
         let (ty, _) = self.type_of(&first.value);
+        if self.has_string_of_language(of_trait, &ty) {
+            self.findings.shown.insert(span);
+            self.use_strings(&ty, span);
+            // A `&str` is a pointer to a `str` here, and a value of its own behind another pointer.
+            let value = if ty == Type::StrView { &Type::Str } else { ty.behind_pointers() };
+            return self.check_user_fn_call(&FnSig::string_of(value), None, args, span);
+        }
         let Some((owner, stored)) = self.owner_with_trait(&ty, of_trait, name, first.span) else {
             self.check_args(args);
             return ExprInfo::error();
@@ -933,6 +951,12 @@ impl<'a> FnChecker<'a> {
             self.report(Diagnostic::error(message, member.span).with_code("cannot-infer").with_help(help));
             return ExprInfo::error();
         };
+        if self.has_string_of_language(of_trait, first) {
+            let message = format!("`{}` has no function of its own for this", first.behind_pointers());
+            let help = "write a function that gives `f\"{x}\"` and use that one";
+            self.report(Diagnostic::error(message, member.span).with_code("no-such-member").with_help(help));
+            return ExprInfo::error();
+        }
         let Some((owner, stored)) = self.owner_with_trait(first, of_trait, name, member.span) else {
             return ExprInfo::error();
         };
@@ -940,6 +964,59 @@ impl<'a> FnChecker<'a> {
         self.findings.names.insert(member.span, stored.clone());
         let stored = Ident::new(stored, member.span);
         self.check_member_value(&owner, &stored, None, expected).unwrap_or_else(ExprInfo::error)
+    }
+
+    /// True if the trait is `Debug` and the type has it without an `impl`.
+    fn has_string_of_language(&self, of_trait: &str, ty: &Type) -> bool {
+        let value = ty.behind_pointers();
+        let has_impl =
+            || TypeRegistry::owner_name(value).is_some_and(|owner| self.registry.impl_of(owner, DEBUG).is_some());
+        of_trait == DEBUG && self.registry.has_trait(value, DEBUG, self.limits) == HasTrait::Yes && !has_impl()
+    }
+
+    /// Checks `value.string()` for a type that has no such function itself. It means the same as `f"{value}"`. None if
+    /// the type has one.
+    pub(super) fn check_string(
+        &mut self,
+        object: &Expr,
+        recv: &ExprInfo,
+        args: &'a [CallArg],
+        span: Span,
+        name: &Ident,
+    ) -> Option<ExprInfo> {
+        let registry = self.registry;
+        let owner = TypeRegistry::named(&recv.ty);
+        // Only the actual type tells what this is for a `T` without a limit.
+        if recv.ty.points_at_optional()
+            || matches!(recv.ty, Type::Optional(_))
+            || owner.is_some_and(|o| self.is_open_param(o))
+        {
+            return None;
+        }
+        let is_limited = owner.is_some_and(|owner| registry.stand_ins.contains(owner));
+        let by_limit = registry.by_limit.get(&name.span).is_some_and(|of_trait| of_trait == DEBUG);
+        let has_own = owner.is_some_and(|owner| self.method_template(owner, STRING).is_some())
+            || registry.method(&recv.ty, STRING).is_some();
+        if has_own && !by_limit {
+            return None;
+        }
+        if let Some(owner) = owner.filter(|_| is_limited) {
+            // Then this is the one of `Debug` in every version.
+            self.findings.by_limit.insert(name.span, (owner.to_string(), DEBUG.to_string()));
+        }
+        if !args.is_empty() {
+            self.mistake("argument-form", "`.string()` takes no arguments", span);
+            self.check_args(args);
+        }
+        if let Some(place) = &recv.place {
+            self.check_place_not_locked(place, false, "use", object.span);
+        }
+        if let Some(owner) = TypeRegistry::owner_name(&recv.ty) {
+            self.note_use(owner, name, Used::Text);
+        }
+        self.findings.shown.insert(span);
+        self.use_strings(&recv.ty, span);
+        Some(ExprInfo::primitive(Type::Str))
     }
 
     /// The function `member` of a trait, if it takes `self`. Reports anything else.
@@ -985,9 +1062,10 @@ impl<'a> FnChecker<'a> {
 
     /// Notes which function of the type `owner` a use of `name` means: the one that `by_trait` found, or an own one.
     pub(super) fn use_function(&mut self, owner: &str, name: &Ident, by_trait: &Option<ByTrait>) {
-        match by_trait {
-            Some(found) => self.use_by_trait(owner, found),
-            None => self.note_own_name(owner, name),
+        let stored = by_trait.as_ref().map_or(&name.name, |found| &found.name.name);
+        self.note_use(owner, name, Used::Function(stored));
+        if let Some(found) = by_trait {
+            self.use_by_trait(owner, found);
         }
     }
 
