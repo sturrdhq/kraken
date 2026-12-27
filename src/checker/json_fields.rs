@@ -3,11 +3,11 @@
 //! The compiler reads the list while it compiles, and `json` writes the code for the type from it. So the program
 //! never looks into a list, and a field costs what it costs without one.
 
+use super::calls::built_in_owner;
 use super::*;
 use crate::names::module_of;
-use crate::types::{JsonField, JsonFields};
+use crate::types::{CODABLE, JsonField, JsonFields};
 
-const CODABLE: &str = "std/json::Codable";
 const FIELD: &str = "std/json::Field";
 const FIELDS: &str = "fields";
 
@@ -30,8 +30,8 @@ impl<'p> ProgramChecker<'p> {
                 continue;
             };
             // Without this, the `impl` has a mistake that is reported already.
-            let is_noted = |def: &crate::types::ImplDef| def.of_trait == CODABLE && def.span == i.head();
-            let Some(def) = self.registry.impls.values().flatten().find(|def| is_noted(def)) else {
+            let stored_as = built_in_owner(owner).unwrap_or(owner);
+            let Some(def) = self.registry.impl_of(stored_as, CODABLE).filter(|def| def.span == i.head()) else {
                 continue;
             };
             let stored = def.functions.get(FIELDS).cloned();

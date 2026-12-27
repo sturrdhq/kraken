@@ -23,6 +23,7 @@ mod generics;
 mod json;
 mod json_fields;
 mod library;
+mod limits;
 mod lists;
 mod stmts;
 mod temporary;
@@ -38,8 +39,10 @@ use decls::wrong_map_key;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
+pub(crate) use json::is_codable;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
 use temporary::CHANGED_TEMPORARY;
+pub(crate) use traits::is_name_of;
 pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
@@ -806,6 +809,8 @@ struct FnChecker<'a> {
     /// What each type parameter stands for in this version.
     env: &'a HashMap<String, Type>,
     kind: BodyKind,
+    /// The limits of the type parameters in this function.
+    limits: &'a [crate::types::Limit],
     findings: Findings,
     /// Generic code this function uses that isn't written out yet. If there is any, the function is
     /// checked again afterwards.
@@ -878,6 +883,7 @@ impl<'a> FnChecker<'a> {
             templates,
             env,
             kind,
+            limits: registry.written_from.get(&decl.key()).map_or(&[], |template| registry.limits_in(template)),
             findings: Findings::default(),
             needs: Vec::new(),
             probed: HashMap::new(),
@@ -962,8 +968,9 @@ impl<'a> FnChecker<'a> {
         checker
     }
 
-    fn error(&mut self, msg: impl Into<String>, span: Span) {
-        self.report(Diagnostic::error(msg, span));
+    /// An error with a code. In generic code, only the code tells whether it is one for every type.
+    fn mistake(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
+        self.report(Diagnostic::error(msg, span).with_code(code));
     }
 
     fn report(&mut self, diagnostic: Diagnostic) {

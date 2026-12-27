@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::*;
-use crate::checker::{bracket_types, fits_several_types};
+use crate::checker::{bracket_types, fits_several_types, is_name_of};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LoadedFile, Project};
 use crate::span::Span;
@@ -1349,6 +1349,8 @@ pub struct Symbol {
     /// The functions of traits that this one stands for. A function that is written in the type itself can
     /// stand for one of each trait.
     pub stands_for: Vec<SymbolId>,
+    /// The traits that a type parameter must have.
+    pub limits: Vec<SymbolId>,
     /// For an imported name.
     pub origin: Option<Origin>,
     /// Every use after the declaration.
@@ -1405,6 +1407,8 @@ pub struct Probe {
     /// True for a part of a new value that no variable keeps, as in `names().pop()`. It is gone after the
     /// statement, so a change only makes sense if it also gives something back.
     pub is_new: bool,
+    /// The traits that its type has because of a limit, if that is a type parameter.
+    pub limits: Vec<SymbolId>,
 }
 
 impl Probe {
@@ -1647,14 +1651,14 @@ impl Analysis {
     }
 
     /// Every function that has to have the same name as this one: it can be the one of a trait, and then
-    /// there is one for each type with that trait. This one comes first.
+    /// there is one for each type with that trait. This one comes first. The same for a parameter.
     pub fn same_function(&self, id: SymbolId) -> Vec<SymbolId> {
         let mut found = vec![id];
         let mut next = 0;
         while let Some(&id) = found.get(next) {
             next += 1;
             let symbol = &self.symbols[id];
-            if symbol.kind != Kind::Method {
+            if !matches!(symbol.kind, Kind::Method | Kind::Param) {
                 continue;
             }
             let others = self.symbols.iter().enumerate();
@@ -2336,6 +2340,7 @@ impl Walker {
             is_auto: false,
             of_trait: None,
             stands_for: Vec::new(),
+            limits: Vec::new(),
             origin: None,
             uses: Vec::new(),
             visible,
@@ -2385,6 +2390,12 @@ impl Walker {
     }
 
     fn method_of(&self, ty: &Ty, name: &str) -> Option<SymbolId> {
+        if let Some(param) = self.type_param_of(ty.target()) {
+            let limits = self.symbols[param].limits.iter();
+            return limits
+                .copied()
+                .find_map(|of_trait| self.member_function(of_trait, name));
+        }
         method_of(&self.symbols, &self.types, &self.built_in, ty, name)
     }
 
@@ -2673,15 +2684,15 @@ impl Walker {
             }
             return;
         }
-        let (params, full) = match item {
-            Item::Struct(s) => (&s.type_params, s.span),
-            Item::Enum(e) => (&e.type_params, e.span),
-            Item::Fn(f) => (&f.type_params, f.span),
+        let (params, limits, full) = match item {
+            Item::Struct(s) => (&s.type_params, &s.type_limits, s.span),
+            Item::Enum(e) => (&e.type_params, &e.type_limits, e.span),
+            Item::Fn(f) => (&f.type_params, &f.type_limits, f.span),
             Item::Trait(_) | Item::Impl(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {
                 unreachable!()
             }
         };
-        self.declare_type_params(params, full, id);
+        self.declare_type_params(params, limits, full, id);
         self.declare_members(item, id);
         let shown = self.symbols[id].shown.clone();
         if let Item::Fn(f) = item {
@@ -2700,7 +2711,7 @@ impl Walker {
     fn declare_function(&mut self, f: &FnDecl, parent: SymbolId, owner: &str) -> SymbolId {
         let ty = self.fn_result(f);
         let id = self.declare_member(&f.name, Kind::Method, f.span, ty, parent);
-        self.declare_type_params(&f.type_params, f.span, id);
+        self.declare_type_params(&f.type_params, &f.type_limits, f.span, id);
         self.describe_fn(id, f, &format!("{owner}.{}", f.name.name));
         id
     }
@@ -2715,9 +2726,10 @@ impl Walker {
         let own = parent.map_or(Vec::new(), |id| self.symbols[id].type_params.clone());
         let own = own.iter().map(|name| Ty::named(name));
         let types: Types = names(&decl.type_params).into_iter().zip(own).collect();
-        for param in &decl.type_params {
+        for (i, param) in decl.type_params.iter().enumerate() {
             let id = self.add(param, Kind::TypeParam, param.span, Ty::named(&param.name));
             self.symbols[id].parent = parent;
+            self.symbols[id].limits = self.traits_of(i, &decl.type_limits);
             self.symbols[id].visible = decl.span;
             // It has to be there, because the type has it.
             self.symbols[id].reads = 1;
@@ -2729,7 +2741,7 @@ impl Walker {
             let result = self.fn_result(f);
             let id = self.add(&f.name, Kind::Method, f.span, result);
             self.check_case(id, false);
-            self.declare_type_params(&f.type_params, f.span, id);
+            self.declare_type_params(&f.type_params, &f.type_limits, f.span, id);
             self.describe_fn(id, f, &format!("{owner}.{}", f.name.name));
             if let Some(parent) = parent {
                 self.symbols[id].parent = Some(parent);
@@ -2751,21 +2763,32 @@ impl Walker {
                 .iter_mut()
                 .for_each(|(_, ty, _)| *ty = ty.fill(&types));
         }
-        // A function that the type has itself counts too.
+        // A function that the type has itself counts too, if the `impl` doesn't have one.
         for wanted in of_trait.map_or(Vec::new(), |id| self.symbols[id].children.clone()) {
             let name = &self.symbols[wanted].name;
-            let is_it = |&&id: &&SymbolId| {
+            let is_it = |&id: &SymbolId, of: Option<SymbolId>| {
                 let s = &self.symbols[id];
-                s.name == *name
-                    && s.kind == Kind::Method
-                    && (s.of_trait.is_none() || s.of_trait == of_trait)
+                s.name == *name && s.kind == Kind::Method && s.of_trait == of
             };
             let all = match parent {
                 Some(parent) => Some(&self.symbols[parent].children),
                 None => built_in_name(&ty).and_then(|name| self.built_in.get(name)),
             };
-            if let Some(id) = all.and_then(|all| all.iter().find(is_it).copied()) {
+            let find = |of| all.and_then(|all| all.iter().find(|id| is_it(id, of)).copied());
+            if let Some(id) = find(of_trait).or_else(|| find(None)) {
                 self.symbols[id].stands_for.push(wanted);
+                self.connect_params(id, wanted);
+            }
+        }
+    }
+
+    /// Connects the parameters of a function with the ones of the trait's function that it stands for. They have
+    /// the same names, because a call through the trait can use those.
+    fn connect_params(&mut self, function: SymbolId, wanted: SymbolId) {
+        let of = |id| self.params_of.get(&id).cloned().unwrap_or_default();
+        for (param, wanted) in of(function).into_iter().zip(of(wanted)) {
+            if is_name_of(&self.symbols[wanted].name, &self.symbols[param].name) {
+                self.symbols[param].stands_for.push(wanted);
             }
         }
     }
@@ -3011,14 +3034,36 @@ impl Walker {
         items.get("catch_panic_only").copied().unwrap_or(id)
     }
 
-    fn declare_type_params(&mut self, params: &[Ident], full: Span, parent: SymbolId) {
+    fn declare_type_params(
+        &mut self,
+        params: &[Ident],
+        limits: &TypeLimits,
+        full: Span,
+        parent: SymbolId,
+    ) {
         self.symbols[parent].type_params = names(params);
-        for param in params {
+        for (i, param) in params.iter().enumerate() {
             let ty = Ty::named(&param.name);
             let id = self.add(param, Kind::TypeParam, param.span, ty);
             self.symbols[id].parent = Some(parent);
             self.symbols[id].visible = full;
+            self.symbols[id].limits = self.traits_of(i, limits);
             self.check_case(id, true);
+        }
+    }
+
+    /// The traits in the limits of the type parameter at this place.
+    fn traits_of(&self, param: usize, limits: &TypeLimits) -> Vec<SymbolId> {
+        let own = limits.iter().filter(|(of, _)| *of == param);
+        own.filter_map(|(_, limit)| self.item_of_type(limit))
+            .filter(|&id| self.symbols[id].kind == Kind::Trait)
+            .collect()
+    }
+
+    /// Uses the names of the traits in the limits.
+    fn use_limits(&mut self, limits: &TypeLimits) {
+        for (_, limit) in limits {
+            self.use_name(limit, true);
         }
     }
 
@@ -3081,7 +3126,14 @@ impl Walker {
 
     /// True for a `T`, which can be any type.
     fn is_type_param(&self, ty: &Ty) -> bool {
-        matches!(ty, Ty::Named(name) if self.type_param(name).is_some())
+        self.type_param_of(ty).is_some()
+    }
+
+    fn type_param_of(&self, ty: &Ty) -> Option<SymbolId> {
+        match ty {
+            Ty::Named(name) => self.type_param(name),
+            _ => None,
+        }
     }
 
     fn type_param(&self, name: &str) -> Option<SymbolId> {
@@ -3193,9 +3245,9 @@ impl Walker {
     }
 
     fn item(&mut self, item: &Item) {
-        let (span, params) = match item {
-            Item::Struct(s) => (s.span, &s.type_params),
-            Item::Enum(e) => (e.span, &e.type_params),
+        let (span, params, limits) = match item {
+            Item::Struct(s) => (s.span, &s.type_params, &s.type_limits),
+            Item::Enum(e) => (e.span, &e.type_params, &e.type_limits),
             // A function adds its own.
             Item::Fn(f) => return self.function(f),
             Item::Const(c) => {
@@ -3233,9 +3285,10 @@ impl Walker {
             Item::Impl(i) => {
                 self.use_name(&i.of_trait, true);
                 self.use_name(&i.ty, false);
-                (i.span, &i.type_params)
+                (i.span, &i.type_params, &i.type_limits)
             }
         };
+        self.use_limits(limits);
         self.with_type_params(span, params, |walker| walker.parts(item));
     }
 
@@ -3331,6 +3384,7 @@ impl Walker {
     }
 
     fn function(&mut self, f: &FnDecl) {
+        self.use_limits(&f.type_limits);
         self.with_type_params(f.span, &f.type_params, |walker| walker.body(f));
     }
 
@@ -4189,7 +4243,10 @@ impl Walker {
                 let mut functions = self.params_of.iter();
                 let function = functions.find(|(_, params)| params.contains(&param));
                 function.is_some_and(|(id, _)| {
-                    !self.symbols[*id].is_pub && !self.passed_on.contains(id)
+                    let function = &self.symbols[*id];
+                    // A function of a trait can be called through it anywhere.
+                    let is_only_here = !function.is_pub && function.stands_for.is_empty();
+                    is_only_here && !self.passed_on.contains(id)
                 })
             };
             let given = slice.param.filter(|&param| is_known(param));
@@ -5073,6 +5130,9 @@ impl Walker {
             probe.pass(&on);
             place = object;
         }
+        if let Some(param) = self.type_param_of(ty.target()) {
+            probe.limits = self.symbols[param].limits.clone();
+        }
         self.probe = Some(Probe { ty, ..probe });
     }
 
@@ -5090,6 +5150,15 @@ impl Walker {
     fn field_of(&mut self, ty: Ty, object: &Expr, field: &Ident, given: Option<Vec<Ty>>) -> Ty {
         if field.name == PROBE {
             self.probe_value(object, ty);
+            return Ty::Unknown;
+        }
+        // `Shape.area` as a value. The function type that is expected decides whose `area` it is.
+        if let Some(id) = self.item_named(object)
+            && self.symbols[id].kind == Kind::Trait
+        {
+            if let Some(wanted) = self.member_function(id, &field.name) {
+                self.use_symbol(wanted, field.span);
+            }
             return Ty::Unknown;
         }
         if let Ty::Module(name) = &ty {
@@ -5510,9 +5579,20 @@ impl Walker {
             None => built_in_name(&owner).and_then(|name| self.built_in.get(name)),
         };
         let mut all = all.into_iter().flatten().copied();
-        let Some(id) = all.find(|&id| stands_for_it(&self.symbols[id])) else {
+        let of_impl = all.find(|&id| stands_for_it(&self.symbols[id]));
+        // In generic code, only the limit says that there is one.
+        let has_limit = || {
+            let param = self.type_param_of(&owner)?;
+            self.symbols[param]
+                .limits
+                .contains(&of_trait)
+                .then_some(wanted)
+        };
+        let Some(id) = of_impl.or_else(has_limit) else {
+            self.name_args(wanted, &args[1..]);
             return Ty::Unknown;
         };
+        self.name_args(id, &args[1..]);
         self.called.push((id, name.span));
         self.result_of(id, name.span, &owner, None, &args[1..], values.to_vec())
     }
@@ -5613,7 +5693,7 @@ impl Walker {
     /// The parameter at this place of a function, if it has this name.
     fn param_called(&self, function: SymbolId, i: usize, name: &Ident) -> Option<SymbolId> {
         let id = *self.params_of.get(&function)?.get(i)?;
-        (self.symbols[id].name == name.name).then_some(id)
+        is_name_of(&name.name, &self.symbols[id].name).then_some(id)
     }
 
     fn check_count(&mut self, id: SymbolId, args: &[CallArg], span: Span) {
@@ -6309,8 +6389,12 @@ impl Walker {
                     "{remove}call it `_{}` if that's on purpose",
                     s.name
                 ));
+                // A call can still say `by: 3` when the parameter is called `_by`.
+                let is_inside = |at: &Span| {
+                    s.kind != Kind::Param || s.visible.start <= at.start && at.end <= s.visible.end
+                };
                 let edits = std::iter::once(s.span)
-                    .chain(s.uses.iter().copied())
+                    .chain(s.uses.iter().copied().filter(is_inside))
                     .map(|at| (Span::new(at.start, at.start), "_".to_string()))
                     .collect();
                 self.fix(format!("Rename to `_{}`", s.name), false, edits);
@@ -6596,14 +6680,15 @@ fn fn_header(
         (&f.error_type, &f.error_from),
         to_type,
     );
-    let mut type_params = names(&f.type_params);
-    for (i, ty) in &f.type_defaults {
-        type_params[*i] += &format!(" = {}", to_type(ty));
-    }
+    let defaults = f
+        .type_defaults
+        .iter()
+        .map(|(i, ty)| (*i, to_type(ty).to_string()));
+    let defaults: Vec<(usize, String)> = defaults.collect();
     let header = format!(
         "{}fn {name}{}({}){}",
         if f.is_auto { "auto " } else { "" },
-        in_brackets(&type_params),
+        fmt_type_params(&f.type_params, &f.type_limits, &defaults),
         params.join(", "),
         results_text(&results, &Types::new()),
     );
@@ -7454,6 +7539,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
+            include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
@@ -7696,6 +7782,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
+            include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
@@ -7815,12 +7902,23 @@ fn main() {
             None => s.name.clone(),
         };
         let mut ours: HashMap<(String, String), HashSet<Span>> = HashMap::new();
+        // The ones that a limit allows. The editor shows the function in the trait, and each version calls another one.
+        let mut by_limit: HashMap<(String, String), String> = HashMap::new();
         for &(callee, span) in &analysis.called {
             let is_around = |s: &&Symbol| {
                 s.is_function() && s.full.start <= span.start && span.end <= s.full.end
             };
             let caller = symbols.iter().find(is_around).expect("a caller");
             let pair = (full_name(caller), full_name(&symbols[callee]));
+            if symbols[callee]
+                .parent
+                .is_some_and(|parent| symbols[parent].kind == Kind::Trait)
+            {
+                by_limit.insert(
+                    (pair.0.clone(), symbols[callee].name.clone()),
+                    pair.1.clone(),
+                );
+            }
             ours.entry(pair).or_default().insert(span);
         }
         let mut real: HashMap<(String, String), usize> = HashMap::new();
@@ -7828,6 +7926,7 @@ fn main() {
         for f in ir::lower(&program, &registry).functions {
             // There is one for each version of a generic function.
             let mut here: HashMap<String, usize> = HashMap::new();
+            let caller = as_written(&f.name);
             let copied = second_copies(&f);
             let blocks = f.blocks.iter().filter(|b| !copied.contains(&b.id));
             for inst in blocks.flat_map(|block| &block.insts) {
@@ -7836,10 +7935,15 @@ fn main() {
                     ..
                 } = inst
                 {
-                    *here.entry(as_written(name)).or_default() += 1;
+                    let callee = as_written(name);
+                    let last = callee.rsplit('.').next().unwrap_or_default().to_string();
+                    let of_trait = by_limit.get(&(caller.clone(), last)).cloned();
+                    let is_ours = ours.contains_key(&(caller.clone(), callee.clone()));
+                    *here
+                        .entry(of_trait.filter(|_| !is_ours).unwrap_or(callee))
+                        .or_default() += 1;
                 }
             }
-            let caller = as_written(&f.name);
             compiled.insert(caller.clone());
             for (callee, count) in here {
                 let most = real.entry((caller.clone(), callee)).or_default();
@@ -8361,6 +8465,7 @@ fn main() {
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
+            include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
@@ -8749,6 +8854,7 @@ fn main() {
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
+            include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),

@@ -1285,3 +1285,58 @@ const trait = impl
   (constant
     (identifier)
     (identifier)))
+
+================================================================================
+Limits of type parameters
+================================================================================
+
+fn both[A: Shape, B: Name + geo.Size, C](a: &A) {}
+
+impl Shape for Pair[T: Shape] {}
+
+struct Bag[T: Shape] { all: [T] }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (type_parameters
+      (identifier)
+      (named_type
+        (identifier))
+      (identifier)
+      (named_type
+        (identifier))
+      (named_type
+        (identifier)
+        (identifier))
+      (identifier))
+    (parameters
+      (parameter
+        (identifier)
+        (reference_type
+          (named_type
+            (identifier)))))
+    (block))
+  (impl
+    (named_type
+      (identifier))
+    (named_type
+      (identifier)
+      (type_arguments
+        (named_type
+          (identifier))
+        (named_type
+          (identifier)))))
+  (struct
+    (identifier)
+    (type_parameters
+      (identifier)
+      (named_type
+        (identifier)))
+    (field
+      (identifier)
+      (list_type
+        (named_type
+          (identifier))))))

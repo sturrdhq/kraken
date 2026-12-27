@@ -444,13 +444,46 @@ fn main() {
 - **An `impl` always stands outside of the type**, in any file. The type can be from another module or built in: a struct, an enum, a number, `bool`, `char` or `str`. For a generic type it is for all versions: `impl Shape for Pair[T]`, and not for `Pair[int]` alone. Lists, maps, optionals and pointers can't have one.
 - **Only one for each pair.** Two `impl Shape for Circle` are an error, wherever they are in the program. `int` and `i64` are the same type, and so are `float` and `f64`.
 - **What the type already has counts.** If `Circle` has a function `area` with the same signature, `impl Shape for Circle {}` is enough. Writing `area` again in the `impl` is an error then.
+- **The parameters have the names from the trait,** because a call can use them: `shape.grow(by: 3)`. If the `impl` calls it `m`, or has two of them the other way round, that is an error at the `impl`. A parameter that nothing uses can be called `_by`, and the call still says `by: 3`. This is so for every function.
 - **The signature has to be the same:** `&self`, `&mut self` or `self`, the types, `fails`, and what a result can point into. An `impl` can borrow or store less than the trait says, but not more, because whoever calls it only sees the trait: with `fn put(&mut self, x: &str)` in the trait, no `impl` can keep `x`. If one should, the trait says so with `fn put(&mut self from x, x: &str)`.
 - **The trait has to be in the file of the call**, declared in the module or imported. Otherwise the error says which import is missing. So a new `impl` somewhere else never changes what a call means. Importing its whole module is enough too: after `import "shapes"`, the functions of all traits in it can be called. If that module gets another trait later, a call can become ambiguous, which is an error, but it never means another function without one.
 - **An `impl` sees what its own module sees.** It can't use the private fields of a type from another module. Its functions are as public as the trait, so they are written without `pub`.
 - **If two traits give a type the same function**, `value.area()` is an error. `Shape.area(&value)` says which one is meant. This also works if the type has another function with that name: a function that is written in the type itself always comes first, and so does everything that the language gives to its own types: methods such as `len` on a `str`, constants such as `int.max`, and `char.from`. `Way.Near(3)` is always the variant `Near`, and `way.Near()` is the function of the trait.
 - `trait` and `impl` are only words of the language where a declaration can start. Everywhere else, they are ordinary names.
 
-Left for later: limits such as `[T: Shape]`, `Self` as a type, functions with code in the trait, type parameters on a trait, and traits for `==`, `print` and loops.
+#### Limits (`[T: Shape]`)
+
+A limit says which trait a type parameter must have, and then generic code can use its functions:
+
+```kraken
+fn total[T: Shape](shapes: &[T]) -> float {
+    let mut sum = 0.0
+    for shape in shapes { sum += shape.area() }
+    return sum
+}
+
+struct Sorted[T: Shape + Named] { items: [T] }
+
+impl Shape for Pair[T: Shape] {
+    fn area(&self) -> float { return self.a.area() + self.b.area() }
+
+    fn grow(&mut self, by: float) { self.a.grow(by) }
+}
+```
+
+- **A limit costs nothing at run time.** Each version of `total` calls the function of its type directly, as without a limit.
+- **The error is at the call.** `total(&["a"])` says that `&str` doesn't have the trait `Shape`, and points to the limit. Nobody has to read the code of `total`.
+- **With a limit, `T` has the functions of its traits and nothing else.** A field, `+` or a function that no trait has is an error in the generic code itself, also if nobody calls it. What works for every type still works: moving, borrowing, storing, `==`, `.copy()` and printing. Such a `T` can't be the key of a map yet, because no trait says that.
+- **The limit goes along into functions without one.** `fn plus[U](u: U) -> U { return u + u }` can be called with a number. In `fn f[T: Shape](x: T) -> T`, the call `plus(x)` is an error, because `Shape` has no `+`. `area_of(x)` is right if `area_of` only uses `area`. So a `T: Shape` can go into a `Deque` and through `sort_by`, but not into a `Set` or through `sort`.
+- **`T: Codable`** is for every type that JSON can read and write, also without an `impl`. Only with this limit can `json.stringify` and `json.parse` be used for a `T` that has limits.
+- **Without a limit nothing changes.** `fn larger[T](a: T, b: T) -> T` can use anything, and each type that it is called with has to have it.
+- **The function always comes from the trait.** If `T` has the limit `Shape`, then `x.area()` is the one from `impl Shape`, even if the type has another function `area`, and `x.len()` is the one from the trait for a `str` too.
+- **Several traits** go with a `+`. If two of them have the same function, `Shape.area(x)` says which one is meant.
+- **As a function value,** `T.area` or `Circle.area` is the one of that type. `Shape.area` works too, where the type of the function is known: with `f: fn(&Circle) -> float`, `apply(Shape.area)` means the one of `Circle`. So both functions can be written if a type has its own `area` as well.
+- **A pointer doesn't have the traits of its value.** `total(&[&circle])` is an error, because its `T` would be `&Circle`.
+- **`impl Shape for Pair[T: Shape]`** gives the trait only to a `Pair` of types that have it. A `Pair[str]` can still be used for everything else.
+
+Left for later: `Self` as a type, functions with code in the trait, type parameters on a trait, and traits for `==`, `print` and loops.
 
 ### Where a Borrow Comes From (`from`)
 When a function returns a borrow, the caller has to know what it points into, so that those values stay locked and alive. Kraken assumes the safest answer unless the signature says more:
@@ -576,7 +609,7 @@ fn main() {
 - **Defaults.** A function can say what a type parameter is if nothing else decides it: `fn parse[T = Json](text: &str) -> T fails ParseError`. A default can't use another type parameter, and a struct or an enum has none.
 - **Methods** can use the type's own `T`, and can add type parameters of their own: `fn with[U](self, u: U) -> Pair[T, U] from self, u`.
 - **Names.** A type parameter can't have the name of a type, or repeat one from the type around it.
-- **What `T` can do.** There are no constraints to write. The body can use anything on a `T`, such as `<`, `+` or `T.max`, and each type that is used has to support it. If one doesn't, the error points at that line and says which type and which call led there.
+- **What `T` can do.** Without a limit such as `[T: Shape]` (see Traits), the body can use anything on a `T`, such as `<`, `+` or `T.max`, and each type that is used has to support it. If one doesn't, the error points at that line and says which type and which call led there.
 - **Unused code is checked too.** Mistakes that are wrong for every type show up even if nobody calls the function.
 
 **`from` in generic code.** `T` could be a borrow, such as `&str`. So a function that stores or returns a `T` needs the same `from` as one that stores or returns a `&str`. For types that hold no borrow, the `from` has no effect: pushing an `int` doesn't lock anything.
@@ -1399,5 +1432,5 @@ These features are agreed on and scheduled in implementation order:
 - Done: methods to search, split, change, build and read text, and `char.from` (Section 3).
 - Done: between text and bytes without a loop: `bytes`, `str.from_utf8`, `extend` and `index_of` (Section 3).
 - Done: `insert`, `remove`, `append`, `truncate`, `clear` and `reverse` for lists, `next_key` for maps (Section 3), `replace` (Section 5.1), `.copy()` on a `T` in generic code (Section 5.6), and moving a field out of a struct that you own (Section 5.1).
-- Done: `trait` and `impl` (Section 4). Left for later: limits on type parameters, and traits for `print`, `==` and loops.
+- Done: `trait`, `impl` and limits on type parameters (Section 4). Left for later: traits for `print`, `==`, the keys of maps and loops.
 - Done: text over several lines, several values in one `when` arm, `else` and `when` on a pointer to an optional (Section 3), `fn main() fails str` (Section 4), and keeping a part of every item of a loop (Section 6).

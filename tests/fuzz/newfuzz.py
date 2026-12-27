@@ -360,7 +360,11 @@ def programs(c):
     # What is read through a pointer into the new value can't be kept for longer than the pointer, although the text would still be there.
     sure = c['when'] in ('step', 'end', 'maker', 'gone') or not c['pointer'] and c['core'] != 'Edit'
     # An `else` on a field gives a pointer into the value, so the value needs a name.
-    sure = sure and not re.search(r'\.v\)* else ', program(c, 'beside', 0))
+    text = program(c, 'beside', 0); sure = sure and not re.search(r'\.v\)* else ', text)
+    # The last statement can use its value twice. If that value is a variable that moves, the second use is wrong.
+    sure = sure and not re.search(r'\(if let n = 1; n > 0 \{ (x\d+) \}.*\(if let n = 1; n > 0 \{ \1 \}|\(if let q = (x\d+); .*\(if let q = \2; ', text)
+    # `if let x = value.v` gives a pointer, and a `when` doesn't look through two pointers, as in `when &x`.
+    sure = sure and not re.search(r'if let x\d+ = .*\.v \{(.|\n)*when &', text)
     # With the change at the end, or with a value that owns its text and has a name, the program can be right. Then it only has to run
     # without a problem.
     return lambda i: program(c, 'wrong', i), [(k, lambda i, k=k: program(c, k, i), sure, fits) for k in ('beside', 'before')], c['when'] not in ('end', 'gone')
