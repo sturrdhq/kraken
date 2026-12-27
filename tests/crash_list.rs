@@ -702,3 +702,76 @@ fn a_folder_can_have_a_comma_in_its_name() {
         assert_eq!(err, wanted, "{mode}");
     }
 }
+
+/// A function written in C has no place of its own, so the message has the one of the call. In release, the C compiler
+/// would turn the last call of a function into a jump, and then the place would be in the function around it.
+#[test]
+fn a_crash_in_c_code_has_its_place_as_the_last_call_too() {
+    let program = r#"import "std/sync"
+
+fn pick(xs: &[int], i: int) -> int { return xs[@index@i] }
+fn bad() -> int { return @pick@pick(&[1], 7) }
+fn in_function(n: int) -> int {
+    let task = sync.spawn(bad)
+    return task.@function@wait()
+}
+fn ask(f: &fn(sync.Task[int]) -> int) -> int { return @f@f(sync.spawn(bad)) + 1 }
+fn in_closure(n: int) -> int { return @ask@ask(|task| task.@closure@wait()) + n }
+fn in_task() -> int {
+    let task = sync.spawn(bad)
+    return task.@task@wait()
+}
+fn every(n: int) -> bool { return @every@sync.wait_all(n) }
+fn wait_for_all() { @all@every(5) }
+fn limit(n: usize) { @limit@sync.set_task_limit(n) }
+
+fn main() {
+    print(@one@sync.catch_panic(in_function, 1))
+    print(@two@sync.catch_panic(in_closure, 1))
+    sync.spawn(in_task)
+    print(sync.wait_all(10000))
+    sync.spawn(wait_for_all)
+    print(sync.wait_all(10000))
+    print(@three@sync.catch_panic(limit, 0))
+    more()
+}
+"#;
+    let bad = "kraken panic: list index out of bounds: index 7, len 1
+  --> @index@
+     in pick
+     called by bad at @pick@
+kraken panic: the task that this waits for has crashed
+";
+    let wanted = [
+        bad,
+        "  --> @function@
+     in in_function
+     called by main at @one@
+",
+        bad,
+        "  --> @closure@
+     in closure 1 in in_closure
+     called by ask for closure 1 in in_closure at @f@
+     called by in_closure at @ask@
+     called by main at @two@
+",
+        bad,
+        "  --> @task@
+     in in_task
+kraken panic: a task cannot wait until every task has ended
+  --> @every@
+     in every
+     called by wait_for_all at @all@
+kraken panic: the limit has to allow at least one task
+  --> @limit@
+     in limit
+     called by main at @three@
+",
+    ]
+    .concat();
+    check(&format!("{program}fn more() {{}}\n"), &wanted);
+    // Such a program is split into several files in C.
+    let many: String = (0..70).map(|i| format!("fn more_{i}(n: int) -> int {{ return [n, {i}][n] }}\n")).collect();
+    let calls: String = (0..70).map(|i| format!("    print(more_{i}(1))\n")).collect();
+    check(&format!("{program}{many}fn more() {{\n{calls}}}\n"), &wanted);
+}

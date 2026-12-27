@@ -56,7 +56,8 @@ fn template_of<'a>(registry: &'a TypeRegistry, name: &'a str) -> &'a str {
     registry.written_from.get(name).map_or(name, String::as_str)
 }
 
-fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
+/// Whether a function is in a module of the standard library that is written in C.
+pub fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
     let module = module_of(template_of(registry, name)).strip_prefix("std/");
     module.is_some_and(|module| IN_C.contains(&module))
 }
