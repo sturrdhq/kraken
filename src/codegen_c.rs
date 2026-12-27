@@ -10924,6 +10924,8 @@ const LINES_NEXT: &str = "KR_UNUSED static inline bool kr_lines_next(KrStrView s
 ";
 
 /// Counts the parts of a text or finds one of them, for `text.split(..).len()`, `text.lines()[0]` and so on.
+/// `clang -O3` can work for more than 20 minutes on a function with a few calls of these for fixed texts, if it is allowed to
+/// put their loops into it. So it isn't.
 fn parts_helper(of_lines: bool, counts: bool) -> String {
     let (kind, separator, next) = match of_lines {
         true => ("lines", "", "kr_lines_next(s, &pos, &part)"),
@@ -10932,11 +10934,11 @@ fn parts_helper(of_lines: bool, counts: bool) -> String {
     let start = "    size_t pos = 0, n = 0;\n    KrStrView part = {NULL, 0};\n";
     if counts {
         return format!(
-            "KR_UNUSED static size_t kr_{kind}_len(KrStrView s{separator}) {{\n{start}    while ({next}) n++;\n    return n;\n}}\n"
+            "KR_UNUSED KR_NOINLINE static size_t kr_{kind}_len(KrStrView s{separator}) {{\n{start}    while ({next}) n++;\n    return n;\n}}\n"
         );
     }
     format!(
-        "KR_UNUSED static KrStrView kr_{kind}_at(KrStrView s{separator}, size_t index, const KrAt* at) {{\n{start}\
+        "KR_UNUSED KR_NOINLINE static KrStrView kr_{kind}_at(KrStrView s{separator}, size_t index, const KrAt* at) {{\n{start}\
          \x20   while ({next}) if (n++ == index) return part;\n    kr_panic_oob(index, n, at);\n}}\n"
     )
 }
@@ -13972,6 +13974,10 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     /// The parts of a text need no list for their number, for one of them, or for a single loop.
     #[test]
     fn parts_of_a_text_without_a_list() {
+        // With their loops in many places, `clang -O3` can take longer than anybody waits.
+        for (of_lines, counts) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(parts_helper(of_lines, counts).contains(" KR_NOINLINE "));
+        }
         let lists = |body: &str| {
             let src = format!("fn f(text: &str, by: &str, c: bool) {{\n{body}\n}}\nfn main() {{ f(\"a,b\", \",\", true) }}");
             let prog = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");

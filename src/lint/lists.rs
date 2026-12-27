@@ -2,7 +2,7 @@
 
 use super::repair::{Node, in_block, root_of};
 use super::{Fix, Lint, Severity};
-use crate::analysis::{Analysis, Kind, METHODS, On, SymbolId};
+use crate::analysis::{Analysis, Kind, METHODS, On, SymbolId, Ty};
 use crate::ast::{BinaryOp, Block, Expr, ExprKind, FormatPart, Ident, Item, Program, StmtKind, UnaryOp};
 use crate::span::Span;
 
@@ -14,6 +14,8 @@ struct Loop<'a> {
     borrow: Option<Span>,
     /// The variable with the pattern, and the name of the function.
     regex: Span,
+    /// Whether that variable is the pattern itself, and not a value that has it in a field.
+    is_whole: bool,
     called: Span,
     other: &'static str,
 }
@@ -41,7 +43,8 @@ pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
             _ => root_of(arg).is_some(),
         };
         let Some((regex, _)) = root_of(object).filter(|_| args.iter().all(|arg| is_kept(&arg.value))) else { return };
-        let found = Loop { binding, body, borrow, regex, called: field.span, other };
+        let is_whole = object.span == regex;
+        let found = Loop { binding, body, borrow, regex, is_whole, called: field.span, other };
         lints.extend(found.lint(analysis));
     };
     for item in &program.items {
@@ -103,7 +106,10 @@ impl Loop<'_> {
         let regex = symbols.iter().find(|s| s.file == 0 && s.kind.is_local() && s.uses.contains(&self.regex))?;
         let is_inside = |at: &Span| self.body.span.start <= at.start && at.end <= self.body.span.end;
         let can_change = matches!(regex.kind, Kind::Let { mutable: true }) || regex.uses.iter().any(is_inside);
-        (others.peek().is_none() && !can_change).then(|| (Vec::new(), true))
+        // `r` in `let r = &re` is a pointer, and then the loop can still change `re`. That isn't looked up here.
+        let is_owner = self.is_whole && matches!(regex.ty, Ty::Named(_));
+        let safe = regex.kind == Kind::Param || is_owner;
+        (others.peek().is_none() && !can_change).then(|| (Vec::new(), safe))
     }
 }
 
@@ -153,6 +159,8 @@ struct Own {
 
     fn split(&self, _: &str) -> [int] { return [self.n] }
 }
+
+struct Two { re: &Regex, n: int }
 
 pub fn go(text: &str, re: &Regex, last: Regex) {
     let mut out: [&str] = []
@@ -222,6 +230,16 @@ pub fn go(text: &str, re: &Regex, last: Regex) {
         ];
         for code in safe {
             check(code, Some((&code.replace("split", "parts"), true)));
+        }
+        // The pattern can have an owner that the loop changes, so somebody has to look at these.
+        let maybe = [
+            "let r = &new\n    for p in r.split(text) { print(p) }",
+            "let two = Two(re: &new, n: 1)\n    for p in two.re.split(text) { print(p) }",
+            "let o: &Regex? = &new\n    if let r = o { for p in r.split(text) { print(p) } }",
+            "for r in [&new, re] { for p in r.split(text) { print(p) } }",
+        ];
+        for code in maybe {
+            check(code, Some((&code.replace("split", "parts"), false)));
         }
         // These can need the list: a part stays longer than the pattern can, or the pattern changes.
         let needed = [
