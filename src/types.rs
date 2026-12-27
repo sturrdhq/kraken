@@ -2591,7 +2591,7 @@ impl TypeRegistry {
     /// The name that the type `owner` has the function under that shows its values, if it has an `impl Debug`.
     pub fn own_string(&self, owner: &str) -> Option<&str> {
         let i = self.impl_of(owner, DEBUG)?;
-        let fits = matches!(self.fits_impl(owner, i, &[]), HasTrait::Yes);
+        let fits = !matches!(self.fits_impl(owner, i, &[]), HasTrait::No { .. });
         i.functions.get("string").filter(|_| fits).map(String::as_str)
     }
 

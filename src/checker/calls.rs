@@ -181,7 +181,7 @@ impl<'a> FnChecker<'a> {
                 let mut info = self.check_expr(&arg.value, None);
                 self.needs_value(&mut info, &arg.value);
                 self.reject_open_none(&info.ty, arg.span, NONE_NEEDS_TYPE);
-                self.use_strings(&info.ty, arg.span);
+                self.show(&arg.value, &info.ty);
                 self.lock_read_value(&info, true, arg.span);
             }
             self.unlock_to(lock_start);
@@ -437,6 +437,23 @@ impl<'a> FnChecker<'a> {
         entries.into_iter().for_each(|entry| self.lock(entry, in_call));
     }
 
+    /// Notes that the program shows `value`, which has the type `ty`. A function that shows `self` would call itself.
+    fn show(&mut self, value: &Expr, ty: &Type) {
+        let mut inner = value;
+        while let ExprKind::Unary { op: UnaryOp::Deref | UnaryOp::Ref | UnaryOp::RefMut, expr } = &inner.kind {
+            inner = expr;
+        }
+        let shows = self.fn_name.split_once('.').filter(|(owner, name)| self.registry.own_string(owner) == Some(name));
+        if shows.is_some() && matches!(&inner.kind, ExprKind::Ident(name) if name == "self") {
+            let found = Diagnostic::error("`string` shows `self`, so it calls itself forever", value.span)
+                .with_code("endless-string")
+                .with_help("show the fields: `{self.x}`");
+            self.report(found);
+            return;
+        }
+        self.use_strings(ty, value.span);
+    }
+
     /// Checks `f"{name} is {age}"`. Its values are only read. The result is a new `str`, or a pointer
     /// to it where a `&str` is wanted: `log(f"...")` is short for `log(&f"...")`.
     pub(super) fn check_format(&mut self, parts: &'a [FormatPart], expected: Option<&Type>, all: Span) -> ExprInfo {
@@ -483,7 +500,7 @@ impl<'a> FnChecker<'a> {
                     }
                 }
             }
-            self.use_strings(&info.ty, value.span);
+            self.show(value, &info.ty);
             self.lock_read_value(&info, false, value.span);
         }
         self.unlock_to(lock_start);
