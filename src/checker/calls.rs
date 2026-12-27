@@ -1280,7 +1280,9 @@ impl<'a> FnChecker<'a> {
         }
         let targets = self.reachable_mut_targets(&infos[param]);
         self.can_be_moved_in(&targets);
-        self.share_borrows_between(&sig.name, &sig.params[param].1, &infos[param], &targets, spans[param]);
+        if !self.has_only_own_pointers(&sig.params[param].1, &infos[param], &targets) {
+            self.share_borrows_between(&sig.name, &sig.params[param].1, &infos[param], &targets, spans[param]);
+        }
 
         let limits = targets.iter().map(|t| self.write_limit(t.target));
         let max_depth = limits.fold(infos[param].write_depth, usize::min);
@@ -1467,6 +1469,15 @@ impl<'a> FnChecker<'a> {
             *pointers = self.reachable_mut_targets(&ExprInfo { borrowed_vars, ..info.clone() });
         }
         by_field
+    }
+
+    /// True if the argument is a pointer to a variable, and a call finds no pointers there but the ones in this variable. It
+    /// can only move them to other fields, and `can_be_moved_in` has done that.
+    fn has_only_own_pointers(&self, param_ty: &Type, info: &ExprInfo, targets: &[BorrowEntry]) -> bool {
+        let mut with_pointers = targets.iter().filter(|to| !to.flat);
+        let (Some(to), None) = (with_pointers.next(), with_pointers.next()) else { return false };
+        let is_variable = self.is_known_pointer(param_ty, info) && self.stand_in_param(to.target).is_none() && !to.through;
+        is_variable && self.content_of(to).iter().all(|b| self.content_of(b).is_empty())
     }
 
     /// Which borrows of `movable` a call can store in data of the types `holders`. `came_in` is the type that the pointer to
