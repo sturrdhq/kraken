@@ -517,6 +517,8 @@ struct CGenerator<'a> {
     all_checks: Vec<(String, Vec<Span>)>,
     structs_by_name: HashMap<String, &'a IrStruct>,
     enums_by_name: HashMap<String, &'a IrEnum>,
+    /// If the C code goes into several files, the functions that only one of them uses.
+    in_one_file: HashSet<String>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
@@ -680,6 +682,7 @@ impl<'a> CGenerator<'a> {
             all_checks: Vec::new(),
             structs_by_name,
             enums_by_name,
+            in_one_file: HashSet::new(),
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
             gaps: RefCell::default(),
@@ -795,6 +798,33 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// The same for `f`. One that is only used in its own file is dropped if the C compiler merges all calls of it.
+    fn linkage_of<'l>(&self, f: &IrFunction, other: &'l str) -> &'l str {
+        if self.in_one_file.contains(&f.name) { "KR_UNUSED static " } else { other }
+    }
+
+    /// The functions that only the functions in the same group use. See `IrFunction::with_next`.
+    fn used_in_one_file(&self) -> HashSet<String> {
+        let mut group_of = HashMap::new();
+        let mut group = 0;
+        for f in self.all_functions() {
+            group_of.insert(&f.name[..], group);
+            group += usize::from(!f.with_next);
+        }
+        let mut own: HashSet<String> = self.all_functions().filter(|f| f.with_next).map(|f| f.name.clone()).collect();
+        if own.is_empty() {
+            return own;
+        }
+        for f in self.all_functions() {
+            for name in crate::closure_versions::names_in(f) {
+                if group_of.get(name) != group_of.get(&f.name[..]) {
+                    own.remove(name);
+                }
+            }
+        }
+        own
+    }
+
     fn generate_sharded(
         &mut self,
         num_shards: usize,
@@ -803,6 +833,7 @@ impl<'a> CGenerator<'a> {
     ) -> ShardedC {
         self.collect_types();
         self.shown_types = self.find_shown_types();
+        self.in_one_file = self.used_in_one_file();
 
         let uses_os = self.uses_std_os();
         let uses_clock_mod = self.uses_std_clock();
@@ -928,34 +959,45 @@ impl<'a> CGenerator<'a> {
         // 4. Partition user functions into deterministic contiguous shards.
         // Separate a large `main()` into its own shard so it never creates a tail straggler
         // and editing a helper function never forces `main()` to recompile.
-        let mut big_main: Option<&IrFunction> = None;
-        let mut rest_fns: Vec<&IrFunction> = Vec::with_capacity(non_radix_fns.len());
+        let mut big_main: Option<Vec<&IrFunction>> = None;
+        let mut groups: Vec<Vec<&IrFunction>> = Vec::with_capacity(non_radix_fns.len());
+        let mut group = Vec::new();
         for f in non_radix_fns {
+            group.push(f);
+            if f.with_next {
+                continue;
+            }
+            let group = std::mem::take(&mut group);
             if !self.test_mode && f.name == "main" {
                 let inst_count: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
                 if inst_count >= 400 {
-                    big_main = Some(f);
+                    big_main = Some(group);
                     continue;
                 }
             }
-            rest_fns.push(f);
+            groups.push(group);
         }
+        groups.extend(Some(group).filter(|group| !group.is_empty()));
 
+        let count: usize = groups.iter().map(Vec::len).sum();
         let target_shards = num_shards.max(1);
-        let actual_shards = target_shards.min(rest_fns.len().max(1));
-        let chunk_size = rest_fns.len().div_ceil(actual_shards).max(1);
-        let mut user_shards = Vec::with_capacity(actual_shards + usize::from(big_main.is_some()));
-
-        if let Some(main_f) = big_main {
-            self.out
-                .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
-            self.emit_fn(main_f);
-            user_shards.push(std::mem::take(&mut self.out));
+        let actual_shards = target_shards.min(count.max(1));
+        let chunk_size = count.div_ceil(actual_shards).max(1);
+        let mut chunks: Vec<Vec<&IrFunction>> = big_main.into_iter().collect();
+        let first = chunks.len();
+        for group in groups {
+            match chunks[first..].last_mut().filter(|chunk| chunk.len() < chunk_size) {
+                Some(chunk) => chunk.extend(group),
+                None => chunks.push(group),
+            }
         }
-
-        for chunk in rest_fns.chunks(chunk_size) {
+        let mut user_shards = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
             self.out
                 .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
+            for f in chunk.iter().filter(|f| self.in_one_file.contains(&f.name)) {
+                writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
+            }
             for f in chunk {
                 self.emit_fn(f);
             }
@@ -6036,7 +6078,7 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{ret_ct} {}({plist})", self.linkage(), c_fn_name(&f.name))
+        format!("{}{ret_ct} {}({plist})", self.linkage_of(f, self.linkage()), c_fn_name(&f.name))
     }
 
     /// The closure itself, as the first parameter of its code.
@@ -6056,7 +6098,7 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{ret_ct} {}({plist})", self.decl_linkage(), c_fn_name(&f.name))
+        format!("{}{ret_ct} {}({plist})", self.linkage_of(f, self.decl_linkage()), c_fn_name(&f.name))
     }
 
     /// The functions in C that this program calls. Each is a small one that calls the real one, see `c_code`.
@@ -6079,7 +6121,9 @@ impl<'a> CGenerator<'a> {
         self.emit_c_fn_decls();
         self.out.push_str("/* Forward function declarations */\n");
         for f in self.all_functions() {
-            writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
+            if !self.in_one_file.contains(&f.name) {
+                writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
+            }
             if !self.module.sources.is_empty() {
                 writeln!(self.out, "extern const KrAt kr_at_{}[] KR_HIDDEN;", c_fn_name(&f.name)).unwrap();
             }
@@ -8362,9 +8406,13 @@ impl<'a> CGenerator<'a> {
                     _ => None,
                 };
                 let value = |a: &LocalId| if is_c { self.c_argument(*a) } else { self.val_expr(*a) };
-                let parts: Vec<String> = args.iter().map(value).collect();
+                let mut parts: Vec<String> = args.iter().map(value).collect();
                 let callee = match callee {
                     IrCallee::Function(name) => c_fn_name(name),
+                    IrCallee::Closure { function, closure } => {
+                        parts.insert(0, format!("v{closure}"));
+                        c_fn_name(function)
+                    }
                     IrCallee::Value(f) => format!("v{f}"),
                     IrCallee::Text(_) => unreachable!("written out above"),
                 };
@@ -12875,7 +12923,7 @@ fn classify_inst_for_hoist(
             if let Some(d) = dst {
                 disq!(*d);
             }
-            if let IrCallee::Value(v) = callee {
+            if let IrCallee::Value(v) | IrCallee::Closure { closure: v, .. } = callee {
                 disq!(*v);
             }
             for a in args {
@@ -14327,7 +14375,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             }
         }
         IrInst::Call { callee, args, .. } => {
-            if let IrCallee::Value(v) = callee {
+            if let IrCallee::Value(v) | IrCallee::Closure { closure: v, .. } = callee {
                 on_read(*v);
             }
             for a in args {
@@ -14455,7 +14503,7 @@ fn consumer_supports_fold(f: &IrFunction, bb: &IrBlock, use_idx: usize, target: 
         }
         IrInst::Call { callee, args, .. } => {
             !matches!(callee, IrCallee::Text(_))
-                && !matches!(callee, IrCallee::Value(fv) if *fv == target)
+                && !matches!(callee, IrCallee::Value(fv) | IrCallee::Closure { closure: fv, .. } if *fv == target)
                 && args.contains(&target)
         }
         _ => false,
