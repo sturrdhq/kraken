@@ -10,7 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
-- The borrow checker missed one form, and such a program could read freed memory: a function could take a struct with two pointers out of a list or another place, and store one of them behind the other as a view, as in `p.views.push(p.nums)`. Now such a function is refused, because its caller can't see that. If the caller gives the struct away (`p: Pair` instead of `pairs: &mut [Pair]`), it's allowed as before.
+- A wrong program with pointers in a struct is refused now.
 
 ## 0.2.1
 
