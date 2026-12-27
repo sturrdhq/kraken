@@ -124,3 +124,57 @@ bool stays_with(void (*f)(void *), void *data) {
     f(data);
     return pthread_equal(before, pthread_self());
 }
+
+static struct { int (*f)(void *, int); void *data; void (*done)(void *); } now;
+void no_event(void) {
+    void *data = now.data;
+    void (*done)(void *) = now.done;
+    memset(&now, 0, sizeof(now));
+    if (done) done(data);
+}
+void on_event(int (*f)(void *, int), void *data, void (*done)(void *)) {
+    no_event();
+    now.f = f, now.data = data, now.done = done;
+}
+int event(int n) { return now.f ? now.f(now.data, n) : -1; }
+int parts_set(void) { return (now.f != NULL) + (now.data != NULL) + (now.done != NULL); }
+
+static struct { void (*f)(void *); void *data; void (*done)(void *); } next;
+void later(void (*f)(void *), void *data, void (*done)(void *)) { next.f = f, next.data = data, next.done = done; }
+bool run_later(void) {
+    if (!next.f) return false;
+    next.f(next.data);
+    next.done(next.data);
+    next.f = NULL;
+    return true;
+}
+
+bool stays_until_freed(void (*f)(void *), void *data, void (*done)(void *)) {
+    pthread_t before = pthread_self();
+    f(data);
+    done(data);
+    return pthread_equal(before, pthread_self());
+}
+
+struct shared { void (*f)(void *); void *data; void (*done)(void *); int left; pthread_mutex_t lock; };
+static void *run_shared(void *of) {
+    struct shared *all = of;
+    for (int i = 0; i < 50; i++) all->f(all->data);
+    pthread_mutex_lock(&all->lock);
+    bool is_last = --all->left == 0;
+    pthread_mutex_unlock(&all->lock);
+    if (is_last) all->done(all->data);
+    return NULL;
+}
+void threads_keep(void (*done)(void *), int count, void (*f)(void *), void *data) {
+    pthread_t threads[16];
+    struct shared all = {f, data, done, count, PTHREAD_MUTEX_INITIALIZER};
+    for (int i = 0; i < count; i++) pthread_create(&threads[i], NULL, run_shared, &all);
+    for (int i = 0; i < count; i++) pthread_join(threads[i], NULL);
+}
+
+static struct { int (*f)(int, void *); void *data; } ever;
+void always(int (*f)(int, void *), void *data) { ever.f = f, ever.data = data; }
+int call_always(int n) { return ever.f(n, ever.data); }
+
+int maybe(int (*f)(int)) { return f ? f(20) : -1; }

@@ -10380,7 +10380,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         };
         // The function value that C has kept. One without variables of its own isn't needed for the call.
         let has_value = !matches!(callee, IrCallee::Function(_));
-        let kept = f.params.iter().find(|(_, _, ty)| has_value && ty.as_fn().is_some());
+        let kept = f.params.iter().find(|(_, _, ty)| has_value && matches!(ty, Type::Fn(_)));
         let shown = match callee.function() {
             Some(name) => calls::shown_name(name, |test| self.module.tests.get(test).map(|test| &test.name[..])),
             None => "a closure".to_string(),
@@ -10478,7 +10478,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
                 (call, own, end)
             }
             None => {
-                let unused = f.params.iter().find(|(_, _, ty)| ty.as_fn().is_some());
+                let unused = f.params.iter().find(|(_, _, ty)| matches!(ty, Type::Fn(_)));
                 let unused = unused.map_or(String::new(), |(id, _, _)| format!("    (void)v{id};\n"));
                 (format!("{put}{call};"), unused, String::new())
             }

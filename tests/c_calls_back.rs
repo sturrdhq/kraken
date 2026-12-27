@@ -16,6 +16,8 @@ const PROGRAM: &str = include_str!("c_calls_back/src/main.kr");
 const OTHER: &str = include_str!("c_calls_back/src/other.kr");
 const PROGRAM_OUT: &str = include_str!("c_calls_back/main.txt");
 const CLOSURES: &str = include_str!("c_calls_back/src/data.kr");
+const KEPT: &str = include_str!("c_calls_back/src/kept.kr");
+const KEPT_OUT: &str = include_str!("c_calls_back/kept.txt");
 const CLOSURES_OUT: &str = include_str!("c_calls_back/data.txt");
 const WRONG: &str = include_str!("c_calls_back/src/wrong.kr");
 const WRONG_OUT: &str = include_str!("c_calls_back/wrong.txt");
@@ -44,6 +46,7 @@ extern "C" from "calls.h" {
     fn once_more(depth: i32) -> i32
     fn repeats(f.data, times: i32, f: &mut fn(i32, f.data) -> i32) -> i32
     fn stays_with(f: &mut fn(f.data), f.data) -> bool
+    fn stays_until_freed(f: fn(f.data), f.data, f.free) -> bool
 }
 "#;
 
@@ -110,6 +113,15 @@ fn c_can_call_closures_that_use_something() {
     let project = Project::new(CLOSURES);
     for mode in ["--debug", "--release"] {
         assert_eq!(project.kraken(&["run", mode]), (Some(0), CLOSURES_OUT.to_string(), String::new()), "{mode}");
+    }
+}
+
+/// C owns what it keeps, until it calls the function that frees it.
+#[test]
+fn c_can_keep_closures_and_free_them() {
+    let project = Project::new(KEPT);
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.kraken(&["run", mode]), (Some(0), KEPT_OUT.to_string(), String::new()), "{mode}");
     }
 }
 
@@ -274,6 +286,7 @@ fn a_declaration_is_compared_again_after_each_change() {
 fn wrong_functions_for_c_are_refused() {
     must_be_refused(include_str!("programs/c_calls_back_refused.txt"), 13);
     must_be_refused(include_str!("programs/c_calls_closures_refused.txt"), 15);
+    must_be_refused(include_str!("programs/c_calls_kept_refused.txt"), 15);
 }
 
 /// C could hold a lock, or be in the middle of a list. So nothing after the call of C runs any more.
@@ -590,6 +603,13 @@ void kr_g_____c0_K_Kcall__often(void* f, int32_t n) { call_often((plain)f, n); }
 void kr_g_____c0_K_Kon__threads(void* f, int32_t n) { on_threads((plain)f, n); }
 bool kr_g_____c0_K_Kstays__on__thread(void* f) { return stays_on_thread((plain)f); }
 int32_t kr_g_____c0_K_Krepeats(void* data, int32_t n, void* f) { return repeats(data, n, (int (*)(int, const void*))f); }
+typedef void with_data(void*);
+void kr_g_____c0_K_Kon__event(void* f, void* data, void* done) { on_event((int (*)(void*, int))f, data, (with_data*)done); }
+int32_t kr_g_____c0_K_Kevent(int32_t n) { return event(n); }
+void kr_g_____c0_K_Kno__event(void) { no_event(); }
+void kr_g_____c0_K_Kthreads__keep(void* done, int32_t n, void* f, void* data) {
+    threads_keep((with_data*)done, n, (with_data*)f, data);
+}
 ";
     let at = |file: &str| project.0.join(file);
     fs::write(at("main.c"), made + small).expect("the C code");
@@ -635,15 +655,19 @@ fn main() {
             let mut all = [Waits(n: i)]
             return behind_a_pointer(&mut all)
         }))
+        tasks.push(sync.spawn(|| {
+            let waits = Waits(n: i)
+            return stays_until_freed(|| { if waits.get() != i { print("never here") } })
+        }))
     }
-    let mut moved = [0, 0]
+    let mut moved = [0, 0, 0]
     for i, stayed in sync.wait_each(tasks) {
-        if !stayed { moved[i % 2] += 1 }
+        if !stayed { moved[i % 3] += 1 }
     }
     print(moved)
 }
 "#;
-    must_print(main, "[0, 0]\n");
+    must_print(main, "[0, 0, 0]\n");
 }
 
 /// A task that waits in a function which C called keeps its thread. So it starts another worker for the others. Here, there is
@@ -692,6 +716,34 @@ fn main() {
 #[test]
 fn threads_of_c_and_tasks_work_together() {
     let main = "
+extern \"C\" from \"calls.h\" {
+    fn on_event(f: (fn(f.data, i32) -> i32)?, f.data, f.free)
+    fn event(n: i32) -> i32
+    fn no_event()
+    fn threads_keep(f.free, count: i32, f: fn(f.data), f.data)
+}
+
+/// C frees each closure after its last call, on any thread, or while it runs.
+fn keeps() -> int {
+    let names = [str(\"a text that is long enough for a block of memory\"), str(\"b\")]
+    let count = sync.mutex(0)
+    let counts = count.clone_handle()
+    threads_keep(4, || {
+        let long = f\"{names[0]} and {names[1]}\"
+        counts.update(|n| { *n += long.len() as int })
+    })
+    return count.with_lock(|n| *n)
+}
+
+fn frees_itself() -> i32 {
+    let name = str(\"another text that is long enough for a block\")
+    on_event(|n| {
+        no_event()
+        return n + name.len() as i32
+    })
+    return event(1) + event(1)
+}
+
 fn works() {
     let mut all: [str] = []
     for i in 0..200 { all.push(f\"text {i} is long enough for a block\") }
@@ -720,9 +772,11 @@ fn adds(texts: &[str]) -> int {
 
 fn main() {
     call_often(works, 3)
+    if frees_itself() != 44 || keeps() != 4 * 50 * 54 { print(frees_itself(), keeps()) }
     let mut tasks: [sync.Task[int]] = []
     for _ in 0..20 {
         tasks.push(sync.spawn(|| {
+            keeps()
             call_now(works)
             call_often(works, 2)
             on_threads(works, 2)

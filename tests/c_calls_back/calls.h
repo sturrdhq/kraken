@@ -49,3 +49,20 @@ int again(int (*f)(int depth, void *data), void *data);
 int once_more(int depth);
 // Whether it is still the same thread after `f`.
 _Bool stays_with(void (*f)(void *data), void *data);
+
+// Functions that C keeps with their data. `done` frees the data when C doesn't need it any more: once there is another
+// function, or after `run_later`, or after the last thread.
+void on_event(int (*f)(void *data, int n), void *data, void (*done)(void *data));
+int event(int n);
+void no_event(void);
+int parts_set(void);
+void later(void (*f)(void *data), void *data, void (*done)(void *data));
+bool run_later(void);
+// Calls it and frees it at once. Whether C is still on the same thread then.
+bool stays_until_freed(void (*f)(void *data), void *data, void (*done)(void *data));
+void threads_keep(void (*done)(void *data), int count, void (*f)(void *data), void *data);
+// This one is never freed.
+void always(int (*f)(int n, void *data), void *data);
+int call_always(int n);
+// A function can be missing.
+int maybe(int (*f)(int n));

@@ -151,3 +151,50 @@ error: "calls.h" doesn't say which parameters `takes_macro` has
    = note: one of them is a function that C calls, so its type has to be compared
    = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
 
+error: `on_event` is different in "calls.h"
+  --> src/main.kr:24:23
+   |
+24 |     fn on_event(f: fn(i32, f.data) -> i32, f.free, f.data)
+   |                       ^^^  ------          ------  ------ C has `void (*)(void *)`
+   |                       |    |               |
+   |                       |    |               C has `void *`
+   |                       |    C gives `int`
+   |                       C gives `void *`
+   = note: in C: `void on_event(int (*)(void *, int), void *, void (*)(void *))`
+   = help: write `fn on_event(f: fn(f.data, i32) -> i32, f.data, f.free)`
+
+error: `later` is different in "calls.h"
+  --> src/main.kr:25:8
+   |
+25 |     fn later(f: fn(f.data), f.data)
+   |        ^^^^^ C has 3 parameters
+   = note: in C: `void later(void (*)(void *), void *, void (*)(void *))`
+   = help: write `fn later(f: fn(f.data), f.data, f.free)`
+
+error: `threads_keep` is different in "calls.h"
+  --> src/main.kr:26:28
+   |
+26 |     fn threads_keep(count: i32, f.free, f: fn(f.data, i32), f.data)
+   |                            ^^^  ------     --------------- C has `void (*)(void *)`
+   |                            |    |
+   |                            |    C has `int`
+   |                            C has `void (*)(void *)`
+   = note: in C: `void threads_keep(void (*)(void *), int, void (*)(void *), void *)`
+   = help: write `fn threads_keep(f.free, count: i32, f: fn(f.data), f.data)`
+
+error: `always` is different in "calls.h"
+  --> src/main.kr:27:8
+   |
+27 |     fn always(f: fn(i32, f.data) -> i32, f.data, f.free)
+   |        ^^^^^^ C has 2 parameters
+   = note: in C: `void always(int (*)(int, void *), void *)`
+   = help: write `fn always(f: fn(i32, f.data) -> i32, f.data)`
+
+error: `maybe` is different in "calls.h"
+  --> src/main.kr:28:21
+   |
+28 |     fn maybe(f: (fn(u8) -> i32)?) -> i32
+   |                     ^^ C gives `int`
+   = note: in C: `int maybe(int (*)(int))`
+   = help: write `fn maybe(f: (fn(i32) -> i32)?) -> i32`
+
