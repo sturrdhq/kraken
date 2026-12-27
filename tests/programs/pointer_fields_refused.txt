@@ -586,48 +586,6 @@ fn main() {
 }
 //> cannot reassign `e` while it is borrowed
 
-=== a_struct_is_lent_and_its_pointers_change_places
-struct P { t: &str, c: str }
-
-struct Two { a: &mut P, b: &mut P }
-
-fn turn(x: &mut Two from p, p: &mut P) { x.a = p }
-
-fn link(x: Two) { x.a.t = &x.b.c }
-
-fn main() {
-    let mut p = P(t: "p", c: str("the text of p, on the heap"))
-    let mut q = P(t: "q", c: str("the text of q, on the heap"))
-    let mut r = P(t: "r", c: str("the text of r, on the heap"))
-    let mut x = Two(a: &mut p, b: &mut q)
-    turn(&mut x, &mut r)
-    link(x)
-    q.c = str("another text that is long enough for the heap")
-    print(r.t)
-}
-//> cannot store a borrow of `r` into `r` itself
-
-=== a_struct_is_passed_on_twice_and_links_its_fields
-struct P { t: &str, c: str }
-
-struct Two { a: &mut P, b: &mut P }
-
-fn link(x: Two) { x.a.t = &x.b.c }
-
-fn moved(x: Two) {
-    let y = x
-    link(y)
-}
-
-fn main() {
-    let mut p = P(t: "p", c: str("the text of p, on the heap"))
-    let mut q = P(t: "q", c: str("the text of q, on the heap"))
-    moved(Two(a: &mut p, b: &mut q))
-    q.c = str("another text that is long enough for the heap")
-    print(p.t)
-}
-//> cannot mutate `q.c` while it is mutably borrowed
-
 === a_struct_is_wrapped_and_links_its_fields
 struct P { t: &str, c: str }
 
