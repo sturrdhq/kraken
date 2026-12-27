@@ -1,4 +1,5 @@
 === an_impl_that_keeps_more
+--- main.kr
 trait Read {
     fn read(t: &str) -> Self
 }
@@ -19,6 +20,7 @@ fn main() {}
 //> main.kr:14:25 `read` doesn't fit the trait `Read`: its result can point into `t`, but the trait doesn't say that
 
 === kept_text_goes_away
+--- main.kr
 trait Read {
     fn read(t: &str) -> Self from t
 }
@@ -36,6 +38,7 @@ fn main() {}
 //> main.kr:9:18 cannot push a shorter-lived borrow into `out`
 
 === code_uses_a_field
+--- main.kr
 trait Shape {
     fn area(&self) -> int
 
@@ -56,6 +59,7 @@ fn main() {}
 //> main.kr:6:40 `Self` has no field `n`
 
 === code_uses_another_function
+--- main.kr
 trait Shape {
     fn area(&self) -> int
 
@@ -76,6 +80,7 @@ fn main() {}
 //> main.kr:6:40 `&Self` has no method `volume`
 
 === code_adds
+--- main.kr
 trait Shape {
     fn area(&self) -> int
 
@@ -96,6 +101,7 @@ fn main() {}
 //> main.kr:6:44 cannot apply `+` to `Self` and `Self`
 
 === code_moves_twice
+--- main.kr
 trait Shape {
     fn area(&self) -> int
 
@@ -119,6 +125,7 @@ fn main() {}
 //> main.kr:8:27 `self` was already moved
 
 === code_returns_another_type
+--- main.kr
 trait Shape {
     fn area(&self) -> int
 
@@ -139,6 +146,7 @@ fn main() {}
 //> main.kr:6:31 type mismatch: expected `Self`, found `i64`
 
 === code_changes_through_a_view
+--- main.kr
 trait Shape {
     fn area(&self) -> int
 
@@ -163,6 +171,7 @@ fn main() {}
 //> main.kr:8:21 cannot call `.up()` through a read-only `&` borrow
 
 === code_makes_a_self
+--- main.kr
 trait Shape {
     fn area(&self) -> int
 
@@ -183,6 +192,7 @@ fn main() {}
 //> main.kr:6:31 a `Self` can't be made here
 
 === wrong_impl_of_one_with_code
+--- main.kr
 trait Shape {
     fn area(&self) -> int
 
@@ -205,6 +215,7 @@ fn main() {}
 //> main.kr:16:24 `twice` doesn't fit the trait `Shape`: it gives `str`, but the trait says `i64`
 
 === another_self
+--- main.kr
 trait Shape {
     fn area(&self) -> int
 
@@ -225,6 +236,7 @@ fn main() {}
 //> main.kr:15:49 type mismatch: expected `T`, found `U`
 
 === self_outside
+--- main.kr
 trait Shape {
     fn area(&self) -> int
 
@@ -245,6 +257,7 @@ fn main() {}
 //> main.kr:15:11 `Self` only stands for a type in a trait or an `impl`
 
 === missing_one_without_code
+--- main.kr
 trait Shape {
     fn area(&self) -> int
 
@@ -259,6 +272,7 @@ fn main() {}
 //> main.kr:9:1 `area` of the trait `Shape` is missing in this `impl`
 
 === called_without_the_trait
+--- main.kr
 trait A {
     fn go(&self) -> int { return 1 }
 }
@@ -269,6 +283,7 @@ fn main() { print(Sq(n: 1).go()) }
 //> main.kr:7:28 `Sq` has no method `go`
 
 === kept_returned
+--- main.kr
 trait Read {
     fn read(t: &str) -> Self from t
 
@@ -299,6 +314,7 @@ fn main() {}
 //> main.kr:24:12 cannot return a borrow of local variable `line`
 
 === kept_in_an_optional
+--- main.kr
 trait Read {
     fn read(t: &str) -> Self from t
 
@@ -333,6 +349,7 @@ fn main() {}
 //> main.kr:25:16 cannot assign a shorter-lived borrow into `last`
 
 === kept_while_changed
+--- main.kr
 trait Read {
     fn read(t: &str) -> Self from t
 
@@ -364,6 +381,7 @@ fn main() {}
 //> main.kr:24:5 cannot mutably borrow `line` while it is borrowed
 
 === a_function_of_codable
+--- main.kr
 import "std/json"
 import Codable from "std/json"
 
@@ -380,6 +398,7 @@ fn main() {
 //> main.kr:6:34 `fields` can't be called on a `T`
 
 === a_body_that_calls_one_without_a_limit
+--- main.kr
 trait Shape {
     fn area(&self) -> int
 
@@ -404,6 +423,7 @@ fn main() {}
 //> main.kr:8:49 `plus` uses `+`, which `Shape` doesn't have
 
 === changed_while_a_limited_type_keeps_it
+--- main.kr
 trait Text {
     fn text(&self) -> &str
 
