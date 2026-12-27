@@ -964,7 +964,7 @@ fn add_update_and_remove() {
     // One more line for the library behind it raises that one.
     computer.kraken("add github.com/ada/names@1.1.0").is("changed github.com/ada/names from 1.0.0 to 1.1.0\n`import \"names\"` leads to it\n");
     computer.kraken("run").is("1.1.0\n");
-    computer.kraken("remove names").is("changed github.com/ada/names from 1.1.0 to 1.0.0\n");
+    computer.kraken("remove names").is("removed names\nchanged github.com/ada/names from 1.1.0 to 1.0.0\n");
     // Another line of versions is another library, but only if somebody asks for it.
     computer.kraken("add github.com/ada/colors --as=colors").says(&["this library is there already: `paint` is github.com/ada/colors 1.2.0"]);
     computer.kraken("add github.com/ada/colors@2.0.0 --as=colors").is("added github.com/ada/colors 2.0.0\n`import \"colors\"` leads to it\n");
@@ -1145,14 +1145,14 @@ fn add_a_folder() {
     computer.write("libs/dash/src/d.kr", "");
     computer.kraken("add ../libs/dash").is("`import \"my_dash\"` leads to it\n");
     assert_eq!(computer.read("shop/kraken.toml"), format!("{expected}my_dash = {{ path = \"../libs/dash\" }}\n"));
-    computer.kraken("remove my_dash").is("");
+    computer.kraken("remove my_dash").is("removed my_dash\n");
     let full = computer.0.join("libs/paint").display().to_string();
     computer.kraken(&format!("add {full}")).says(&["`paint` is there already"]);
     computer.kraken("run").is("2\n");
     assert!(!computer.0.join("shop/kraken.lock").exists());
     computer.kraken("update").is("every library has its newest version\n");
     computer.kraken("update paint").says(&["`paint` is a folder, so there are no other versions"]);
-    computer.kraken("remove paint paint").is("");
+    computer.kraken("remove paint paint").is("removed paint\n");
     assert_eq!((computer.read("shop/kraken.toml"), computer.calls()), (toml, 0));
     let mut command = computer.command(env!("CARGO_BIN_EXE_kraken"), "libs");
     Said::of(command.args(["add", "./paint"]).output().expect("starts kraken")).says(&["error: no `kraken.toml` was found in this folder"]);
