@@ -379,7 +379,7 @@ fn main() {
 
 - **The same closure written twice** is two closures. Then C doesn't find the first one.
 - **The name of a function** has another address than a variable with this function in it. Use the same one of the two for both calls.
-- **It is only closed** if C frees it as often as it got it. Here, C has no `.free`, so the memory of the closure stays until the program ends. That is fine for a few closures, but not for new ones all the time.
+- **It is only closed** if C frees it as often as it got it, and the variable is gone too. Here, C has no `.free`, so the memory of the closure stays until the program ends. That is fine for a few closures, but not for new ones all the time.
 
 ## What C can give to it
 
@@ -432,4 +432,4 @@ A function for `signal` or `sigaction` is an error, because almost nothing is al
 ## Not there yet
 
 - A function in a [struct of C](ref-c-structs.md), and one that C gives back. Write a small C function for it.
-- A `?` after a function with a `&`. Leave out the `&`: `(fn(i32))?`.
+- A `?` after a function with a `&`. Leave out the `&`: `(fn(i32))?`. But with `.data` and no `.free`, each call then keeps its closure for good, because Kraken can't know when C is done with it. So only do that for a few calls, or write a small C function.
