@@ -304,7 +304,11 @@ impl<'a> Reader<'a> {
         let mut paths = |key: &str, is_folder: bool| {
             let mut found = Vec::new();
             for (written, span) in self.strings(table, key) {
-                let path = path_of(root, written);
+                let mut path = path_of(root, written);
+                // The folder of the project itself.
+                if path.as_os_str().is_empty() && !written.is_empty() {
+                    path = PathBuf::from(".");
+                }
                 let shown = path.display();
                 if written.is_empty() || is_folder && !path.is_dir() {
                     self.wrong("wrong-value", format!("the folder `{shown}` in `{key}` does not exist"), span);

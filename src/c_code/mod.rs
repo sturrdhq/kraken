@@ -405,7 +405,7 @@ impl CParts {
         let has = |forms: &[&str]| forms.iter().any(|form| message.contains(form));
         let is_undefined = has(&["Undefined symbols for architecture", "undefined reference to ", "undefined symbol: "]);
         // The functions of Kraken itself.
-        let is_own = has(&["\"_kr_", "`kr_", "undefined symbol: kr_"]);
+        let is_own = has(&["\"_kr_", "undefined reference to `kr_", "undefined symbol: kr_"]);
         if !is_undefined || is_own || self.settings.sources.is_empty() {
             return None;
         }

@@ -141,6 +141,16 @@ fn a_change_in_c_is_seen() {
     assert!(error.contains("C has `float`") && error.contains("write `fn half(x: f32) -> f64`"), "{error}");
 }
 
+#[test]
+fn a_header_can_be_in_the_folder_of_the_project() {
+    let project = Project::with_library("extern \"C\" from \"top.h\" {\n    fn six() -> i32\n}\nfn main() { print(six()) }\n");
+    project.write("top.h", "static inline int six(void) { return 6; }\n");
+    for folder in [".", "./", "c/../"] {
+        project.write("kraken.toml", &MANIFEST.replace("include = [\"c\"]", &format!("include = [\"c\", \"{folder}\"]\nfolders = [\"{folder}\"]")));
+        assert_eq!(project.run(&["run"]), "6\n", "{folder}");
+    }
+}
+
 /// The files that a build made for C, from the names in the cache.
 fn objects(project: &Project) -> Vec<String> {
     let files = fs::read_dir(project.0.join("cache/kraken")).expect("the cache");
