@@ -936,7 +936,8 @@ impl<'a> FnChecker<'a> {
                         b.mutable = false;
                     }
                 }
-            } else {
+            } else if !(self.registry.is_c_value(&info.ty) && self.registry.c_functions.contains(&sig.name)) {
+                // C gets a copy of a struct, as in every call in C, so that one stays here.
                 self.consume_value(&info, arg.value.span);
             }
 

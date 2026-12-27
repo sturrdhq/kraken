@@ -1706,8 +1706,23 @@ impl<'a> CGenerator<'a> {
             view if is_view(view) => format!("kr_c_items(({value}).data)"),
             Type::Ref { inner, .. } if matches!(**inner, Type::List(_)) => format!("kr_c_items(({value})->data)"),
             Type::Ref { .. } | Type::Fn(_) => format!("(void*)({value})"),
+            // An array has a place in memory for any value.
+            _ if self.goes_in_pointer(ty) => match value == format!("v{id}") {
+                true => format!("&{value}"),
+                false => format!("({}[1]){{{value}}}", self.c_type(ty)),
+            },
             _ => value,
         }
+    }
+
+    /// Whether the small function in C gets a pointer to a value of this type.
+    fn goes_in_pointer(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Struct(name) if self.registry.needs_pointer_in_c(name))
+    }
+
+    /// Whether the small function in C gets a pointer to the place for this result.
+    fn comes_in_pointer(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Struct(name) if self.registry.needs_pointer_from_c(name))
     }
 
     /// The type of `v{id}`.
@@ -6785,9 +6800,18 @@ impl<'a> CGenerator<'a> {
         for sig in names.into_iter().filter_map(|name| self.registry.functions.get(name)) {
             // The small function knows the real type of a function pointer.
             let c_type = |ty: &Type| if ty.as_fn().is_some() { "void*".to_string() } else { self.c_type(ty) };
-            let types: Vec<String> = sig.params.iter().map(|(_, ty, _)| c_type(ty)).collect();
+            // C is done with these pointers when it returns.
+            let mut types: Vec<String> = Vec::new();
+            let mut result = self.c_type(&sig.return_type);
+            if self.comes_in_pointer(&sig.return_type) {
+                types.push(format!("{result}* __attribute__((noescape))"));
+                result = "void".to_string();
+            }
+            types.extend(sig.params.iter().map(|(_, ty, _)| match self.goes_in_pointer(ty) {
+                true => format!("{} const* __attribute__((noescape))", c_type(ty)),
+                false => c_type(ty),
+            }));
             let types = if types.is_empty() { "void".to_string() } else { types.join(", ") };
-            let result = self.c_type(&sig.return_type);
             // A function that C calls can crash, and the list then names who called C.
             let calls_back = sig.params.iter().any(|(_, ty, _)| ty.as_fn().is_some());
             let keeps_caller = if calls_back { "KR_KEEPS_CALLER " } else { "" };
@@ -9305,7 +9329,11 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    {}{name}({items}->data, {len}, v{closure});", self.call_at(*at)).unwrap();
             }
             IrInst::Call { dst, callee, args, at } => {
-                let is_c = matches!(callee, IrCallee::Function(name) if self.registry.c_functions.contains(name));
+                let in_c = match callee {
+                    IrCallee::Function(name) if self.registry.c_functions.contains(name) => self.registry.functions.get(name),
+                    _ => None,
+                };
+                let is_c = in_c.is_some();
                 let closure = match callee {
                     IrCallee::Value(value) => Some(*value).filter(|id| self.local_type(*id).as_closure().is_some()),
                     _ => None,
@@ -9349,6 +9377,17 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    {call}").unwrap();
                     return;
                 }
+                // The result of this one goes to a place in memory, also if nothing uses it.
+                let place = in_c.map(|sig| &sig.return_type).filter(|ty| self.comes_in_pointer(ty));
+                if let Some(ty) = place {
+                    let ty = self.c_type(ty);
+                    match dst {
+                        Some(d) if self.declared_later.contains(d) => writeln!(self.out, "    KR_UNUSED {ty} v{d};").unwrap(),
+                        _ => {}
+                    }
+                    parts.insert(0, dst.map_or(format!("({ty}[1]){{0}}"), |d| format!("&v{d}")));
+                }
+                let dst = dst.filter(|_| place.is_none());
                 let call = format!("{}{callee}({})", self.call_at(*at), parts.join(", "));
                 let held = is_c && args.iter().any(|arg| self.waits_during_call(f, *arg));
                 let number = self.calls.borrow().len();
@@ -9356,8 +9395,8 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    KrHeld held{number} = kr_c_hold();").unwrap();
                 }
                 match dst {
-                    Some(d) if self.declared_later.contains(d) => {
-                        writeln!(self.out, "    KR_UNUSED {} v{d} = {call};", self.local_c_type(f, *d)).unwrap();
+                    Some(d) if self.declared_later.contains(&d) => {
+                        writeln!(self.out, "    KR_UNUSED {} v{d} = {call};", self.local_c_type(f, d)).unwrap();
                     }
                     Some(d) => writeln!(self.out, "    v{d} = {call};").unwrap(),
                     None => writeln!(self.out, "    {call};").unwrap(),

@@ -1,0 +1,171 @@
+import "std/c"
+import "std/sync"
+
+extern "C" from "values.h" {
+    struct vec2 { x: f32, y: f32 }
+    struct rect { x: f64, y: f64, w: f64, h: f64 }
+    struct three { c: i64, b: i64, a: i64 }
+    struct large { all: [u8; 100], last: i32 }
+    struct color { a: u8, b: u8, c: u8 }
+    struct dot { at: vec2, of: color }
+    struct empty_bits { x: f32 }
+    struct wide { a: i32, b: i32 }
+    struct fixed { a: i32, b: i32 }
+    struct answer { yes: bool }
+    struct hidden { x: f32, .. }
+    struct many { name: *u8?, .. }
+    union number { f: f32, d: f64 }
+    struct tagged { kind: i32, value: number }
+    struct div_t { quot: i32, rem: i32 }
+
+    fn add(a: vec2, b: vec2) -> vec2
+    fn grow(r: rect, by: f64) -> rect
+    fn turn(t: three) -> three
+    fn fill(l: large, by: i32) -> large
+    fn mix(part: i32, a: color, b: color) -> color
+    fn move(d: dot, by: vec2) -> dot
+    fn half(v: empty_bits) -> empty_bits
+    fn flip(v: wide) -> wide
+    fn next(v: fixed) -> fixed
+    fn other(v: answer) -> answer
+    fn odd_answer() -> answer
+    fn hide(x: f32) -> hidden
+    fn secret(h: hidden) -> i32
+    fn name_it(name: *u8) -> many
+    fn last(v: many) -> i32
+    fn twice(n: number) -> number
+    fn tag(t: tagged, by: f64) -> tagged
+    fn all(
+        a: i32,
+        b: i32,
+        c: i32,
+        d: i32,
+        e: i32,
+        f: i32,
+        g: i32,
+        h: vec2,
+        i: vec2,
+        j: vec2,
+        k: vec2,
+        l: color,
+        m: rect,
+        n: hidden,
+        o: three,
+        p: i32,
+    ) -> f64
+    fn LENGTH(v: vec2) -> f32
+    fn div(a: i32, b: i32) -> div_t
+}
+
+struct Ball {
+    at: vec2
+    speed: vec2
+}
+
+fn moved(ball: &Ball) -> Ball {
+    return Ball(at: add(ball.at, ball.speed), speed: ball.speed.copy())
+}
+
+fn known() {
+    let a = vec2(x: 1.0, y: 2.0)
+    print(add(add(a, a), vec2(x: 10.0, y: 20.0)), a, LENGTH(a))
+    print(grow(rect(x: 1.0, y: 2.0, w: 3.0, h: 4.0), 0.5).w)
+    print(turn(three(a: 1, b: 2, c: 3)), div(17, 5))
+    print(mix(1, color(a: 1, b: 2, c: 3), color(a: 4, b: 5, c: 6)))
+    print(move(dot(at: a.copy(), of: color(a: 1, b: 2, c: 3)), a))
+    let mut ball = Ball(at: a.copy(), speed: vec2(x: 0.5, y: 0.25))
+    for _ in 0..4 { ball = moved(&ball) }
+    print(ball.at)
+    print(next(fixed(a: 1, b: 2)), other(answer(yes: false)), odd_answer(), odd_answer().yes as int)
+    let task = sync.spawn(|| turn(three(a: 4, b: 5, c: 6)))
+    print(task.wait())
+}
+
+/// These go through memory, because the place of the value depends on something that the program doesn't know, or it is large.
+fn unknown() {
+    let mut l = large(all: [1; 100], last: 5)
+    for i in 0..3 { l = fill(l, i as i32) }
+    print(l.all[0], l.all[99], l.last)
+    print(half(empty_bits(x: 3.0)), flip(wide(a: 1, b: 2)))
+    let h = hide(2.5)
+    print(h, secret(h), secret(hidden(x: 1.0, ..)))
+    hide(1.0)
+    print([secret(hide(1.0)), secret(hidden(..))])
+    let name = c.text("some") else { return }
+    print(last(name_it(&name)), last(many(..)))
+    print(twice(number(d: 1.25)).d, tag(tagged(kind: 1, value: number(d: 0.5)), 2.0).value.d)
+    let some: hidden? = hide(4.0)
+    if let h = some { print(h.x, secret(h)) }
+    let v = vec2(x: 1.0, y: 2.0)
+    print(all(
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        v,
+        v,
+        v,
+        v,
+        color(a: 1, b: 2, c: 3),
+        rect(x: 1.0, y: 2.0, w: 3.0, h: 4.0),
+        hide(1.5),
+        three(a: 10, b: 20, c: 30),
+        100,
+    ))
+}
+
+struct Named {
+    at: vec2
+    name: str
+}
+
+fn first(p: &vec2, all: &[vec2]) -> vec2 { return add(*p, all[1]) }
+
+fn grown(l: &mut large) { *l = fill(*l, 1) }
+
+fn apply(f: &fn(vec2) -> vec2, v: vec2) -> vec2 { return f(v) }
+
+fn secrets(all: &[hidden]) -> i32 {
+    let mut n: i32 = 0
+    for h in all { n += secret(*h) }
+    return n
+}
+
+/// C gets a copy, so the value stays here, also behind a pointer and in a list.
+fn copied() {
+    let all = [vec2(x: 1.0, y: 2.0), vec2(x: 3.0, y: 4.0)]
+    print(first(&all[0], &all), add(all[0], all[1]))
+    let mut sum = vec2(x: 0.0, y: 0.0)
+    for v in &all { sum = add(sum, *v) }
+    for v in all.copy() { sum = add(sum, *v) }
+    print(sum)
+    let mut l = large(all: [1; 100], last: 5)
+    grown(&mut l)
+    grown(&mut l)
+    print(l.last, l.all[99])
+    let mut ls = [l.copy(), l.copy()]
+    ls[1] = fill(ls[1], 10)
+    print(ls[0].last, ls[1].last)
+    let by = vec2(x: 0.5, y: 0.5)
+    print(apply(|v| add(v, by), all[0].copy()), by)
+    let mut m: [str: vec2] = [:]
+    m["a"] = by.copy()
+    m["a"] = add(m["a"], by)
+    print(m, secrets(&[hide(1.0), hide(2.0)]))
+    let ball = Named(at: by, name: "ball")
+    print(add(ball.at, ball.at), ball)
+    let t = three(a: 1, b: 2, c: 3)
+    print(turn(t), t)
+    let some: vec2? = all[0].copy()
+    if let v = &some { print(add(*v, *v)) }
+    print(add(some else vec2(x: 9.0, y: 9.0), vec2(x: 1.0, y: 1.0)))
+}
+
+fn main() {
+    known()
+    unknown()
+    copied()
+}

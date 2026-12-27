@@ -1,0 +1,44 @@
+error: `color` is a struct of C, so only a pointer to it can be used
+ --> refused_values.kr:4:26
+  |
+4 |     fn mix(part: i32, a: color, b: *color) -> color
+  |                          ^^^^^
+  = note: with fields in the `extern` block it is also a value, such as `struct color { .. }`
+  = help: write `*mut color`, or `*color` if C only reads it
+
+error: `color` is a struct of C, so only a pointer to it can be used
+ --> refused_values.kr:4:47
+  |
+4 |     fn mix(part: i32, a: color, b: *color) -> color
+  |                                               ^^^^^
+  = note: with fields in the `extern` block it is also a value, such as `struct color { .. }`
+  = help: write `*mut color`, or `*color` if C only reads it
+
+error: C doesn't know the type `pair`
+ --> refused_values.kr:5:19
+  |
+5 |     fn call(f: fn(pair))
+  |                   ^^^^
+  = help: a function that C calls can't take or give the struct itself yet, only a pointer such as `*pair`
+
+error: C doesn't know the type `&pair`
+ --> refused_values.kr:6:17
+  |
+6 |     fn count(a: &pair, b: [pair; 2]) -> pair?
+  |                 ^^^^^
+  = help: write `*pair`, which takes a `&pair`
+
+error: C doesn't know the type `[pair; 2]`
+ --> refused_values.kr:6:27
+  |
+6 |     fn count(a: &pair, b: [pair; 2]) -> pair?
+  |                           ^^^^^^^^^
+  = help: write `*pair`, which takes a `&[pair; 2]`
+
+error: C doesn't know the type `pair?`
+ --> refused_values.kr:6:41
+  |
+6 |     fn count(a: &pair, b: [pair; 2]) -> pair?
+  |                                         ^^^^^
+  = help: only a pointer can be `none` in C
+

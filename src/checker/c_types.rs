@@ -88,6 +88,7 @@ pub(super) fn only_c_reads(ty: &Type, span: Span) -> Diagnostic {
 pub(super) fn struct_without_pointer(name: &str, span: Span) -> Diagnostic {
     Diagnostic::error(format!("`{name}` is a struct of C, so only a pointer to it can be used"), span)
         .with_code("c-struct-value")
+        .with_note(format!("with fields in the `extern` block it is also a value, such as `struct {name} {{ .. }}`"))
         .with_help(format!("write `*mut {name}`, or `*{name}` if C only reads it"))
 }
 
@@ -119,7 +120,7 @@ impl ProgramChecker<'_> {
         let written = f.params.iter().map(|param| &param.ty).chain(&f.return_type);
         let types = sig.params.iter().map(|(_, ty, _)| ty).chain(f.return_type.is_some().then_some(&sig.return_type));
         for (i, (written, ty)) in written.zip(types).enumerate() {
-            let is_known = ty.is_error() || is_plain(ty) || c_pointer(ty).is_some();
+            let is_known = ty.is_error() || is_plain(ty) || c_pointer(ty).is_some() || self.registry.is_c_value(ty);
             if is_known || i < sig.params.len() && self.check_c_calls_back(&f.name, written, ty) {
                 continue;
             }
@@ -147,7 +148,7 @@ pub(super) fn c_help(registry: &TypeRegistry, ty: &Type) -> String {
         Type::Void => "leave out the `->`".to_string(),
         Type::Fn(_) => "C can't give a function to Kraken yet".to_string(),
         Type::Struct(name) if registry.is_c_value(ty) => {
-            format!("a function of C can't take or give the struct itself here yet, only a pointer such as `*{name}`")
+            format!("a function that C calls can't take or give the struct itself yet, only a pointer such as `*{name}`")
         }
         Type::Struct(_) | Type::Enum(_) => {
             "declare the struct in the `extern` block, and use a pointer to it".to_string()

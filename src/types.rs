@@ -1394,6 +1394,9 @@ pub struct TypeRegistry {
     pub counted: HashSet<FnType>,
 }
 
+/// The largest struct of C that can be in registers when it goes to a function: four `f64` on ARM.
+const MOST_IN_REGISTERS: usize = 32;
+
 /// Where a struct of C has its fields, as clang says it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CLayout {
@@ -3392,7 +3395,6 @@ impl TypeRegistry {
         self.is_auto_copy(ty) && !self.pointer_sites.contains(&site)
     }
 
-    /// Whether a value of this type has a pointer of C in it, also behind a `&`.
     /// The structs of C that a union has as a field, or in one.
     pub fn structs_in_unions(&self) -> HashSet<String> {
         let mut found = HashSet::new();
@@ -3407,6 +3409,39 @@ impl TypeRegistry {
             Type::Struct(name) if !found.insert(name.clone()) => {}
             part => self.add_c_structs(part, found),
         });
+    }
+
+    /// Whether the small function in C gets a pointer to the struct `name`, because by itself it could be in another place
+    /// than where C looks for it. That place depends on every field: two `f32` go in registers of their own.
+    pub fn needs_pointer_in_c(&self, name: &str) -> bool {
+        self.c_layouts[name].size > MOST_IN_REGISTERS || !self.is_all_known(name)
+    }
+
+    /// The same for a result. A large one is always in the memory that the one who calls has for it.
+    pub fn needs_pointer_from_c(&self, name: &str) -> bool {
+        self.c_layouts[name].size <= MOST_IN_REGISTERS && !self.is_all_known(name)
+    }
+
+    /// Whether a struct of C has only what its fields in Kraken say, so that both have the same type for clang.
+    fn is_all_known(&self, name: &str) -> bool {
+        let layout = &self.c_layouts[name];
+        let mut order: Vec<_> = self.structs[name].fields.iter().zip(&layout.fields).collect();
+        order.sort_by_key(|(_, place)| place.at);
+        let (mut end, mut align) = (0usize, 1);
+        let has_no_gap = order.into_iter().all(|((_, ty, _), place)| {
+            let is_next = place.at == end.next_multiple_of(place.align);
+            (end, align) = (place.at + place.size, align.max(place.align));
+            let mut item = ty;
+            while let Type::Array(inner, _) = item {
+                item = inner;
+            }
+            is_next && !matches!(item, Type::Struct(inner) if !self.is_all_known(inner))
+        });
+        !layout.is_union
+            && !layout.has_more
+            && has_no_gap
+            && layout.align == align
+            && layout.size == end.next_multiple_of(align)
     }
 
     pub fn is_c_union(&self, name: &str) -> bool {
@@ -3426,6 +3461,7 @@ impl TypeRegistry {
         self.c_layouts.get(name).is_some_and(|c| c.is_union || c.has_more)
     }
 
+    /// Whether a value of this type has a pointer of C in it, also behind a `&`.
     pub fn holds_c_pointer(&self, ty: &Type) -> bool {
         let mut unknown = None;
         self.finds_c_pointer(ty, &mut HashSet::new(), &mut unknown) || unknown.is_some()

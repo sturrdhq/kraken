@@ -20,6 +20,10 @@ const STRUCTS_OUT: &str = include_str!("c_structs/structs.txt");
 const UNIONS_HEADER: &str = include_str!("c_structs/unions.h");
 const UNIONS: &str = include_str!("c_structs/unions.kr");
 const UNIONS_OUT: &str = include_str!("c_structs/unions.txt");
+const VALUES_HEADER: &str = include_str!("c_structs/values.h");
+/// Structs as arguments and results of C functions.
+const VALUES: &str = include_str!("c_structs/values.kr");
+const VALUES_OUT: &str = include_str!("c_structs/values.txt");
 
 /// A new folder with programs, which is removed at the end.
 struct Folder(PathBuf);
@@ -258,6 +262,8 @@ fn wrong_structs_say_what_c_has() {
         ("unions.h", UNIONS_HEADER, refused!("wrong_unions")),
         ("unions.h", UNIONS_HEADER, refused!("refused_unions")),
         ("unions.h", UNIONS_HEADER, refused!("refused_pointers")),
+        ("values.h", VALUES_HEADER, refused!("wrong_values")),
+        ("values.h", VALUES_HEADER, refused!("refused_values")),
     ] {
         let folder = Folder::new(&[(name, header), ("main.kr", program)]);
         assert_eq!(folder.error(&["build", "main.kr"]), want);

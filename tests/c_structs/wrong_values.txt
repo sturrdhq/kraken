@@ -1,0 +1,96 @@
+error: `div` is different in "values.h"
+ --> wrong_values.kr:4:31
+  |
+4 |     fn div(a: i32, b: i32) -> i32
+  |                               ^^^ C gives `div_t`
+  = note: in C: `div_t div(int, int)`
+  = help: write `fn div(a: i32, b: i32) -> div_t`, and add `struct div_t { .. }` to the block
+
+error: `abs` is different in "values.h"
+ --> wrong_values.kr:5:23
+  |
+5 |     fn abs(a: i32) -> vec2
+  |                       ^^^^ C gives `int`
+  = note: in C: `int abs(int)`
+  = help: write `fn abs(a: i32) -> i32`
+
+error: `free` is different in "values.h"
+ --> wrong_values.kr:6:16
+  |
+6 |     fn free(p: vec2)
+  |                ^^^^ C has `void *`
+  = note: in C: `void free(void *)`
+  = help: write `fn free(p: *mut u8)`
+
+error: `add` is different in "values.h"
+ --> wrong_values.kr:7:8
+  |
+7 |     fn add(a: f32) -> f32
+  |        ^^^ C has 2 parameters
+  = note: in C: `vec2 add(vec2, vec2)`
+  = help: write `fn add(a: vec2, p2: vec2) -> vec2`
+
+error: `take` is different in "values.h"
+ --> wrong_values.kr:8:16
+  |
+8 |     fn take(o: i32, n: i32)
+  |                ^^^ C has `struct only`
+  = note: in C: `void take(struct only, int)`
+  = help: write `fn take(o: only, n: i32)`, and add `struct only { .. }` to the block
+
+error: `point` is different in "values.h"
+ --> wrong_values.kr:9:17
+  |
+9 |     fn point(p: pair) -> pair
+  |                 ^^^^ C has `pair *`
+  = note: in C: `pair *point(pair *)`
+  = help: write `fn point(p: *mut pair) -> *mut pair`
+
+error: `swap` is different in "values.h"
+  --> wrong_values.kr:10:26
+   |
+10 |     fn swap(p: *pair, q: *pair) -> *pair
+   |                          ^^^^^ C has `pair`
+   = note: in C: `pair swap(const pair *, pair)`
+   = help: write `fn swap(p: *pair, q: pair) -> pair`
+
+error: `twice` is different in "values.h"
+  --> wrong_values.kr:11:17
+   |
+11 |     fn twice(n: *u8) -> f64
+   |                 ^^^ C has `number`
+   = note: in C: `number twice(number)`
+   = help: write `fn twice(n: number) -> number`, and add `struct number { .. }` to the block
+
+error: `count` is different in "values.h"
+  --> wrong_values.kr:12:17
+   |
+12 |     fn count(a: pair, b: vec2) -> i32
+   |                 ^^^^ C has `vec2`
+   = note: in C: `int count(vec2, pair)`
+   = help: write `fn count(a: vec2, b: pair) -> i32`
+
+error: `open_it` is different in "values.h"
+  --> wrong_values.kr:13:21
+   |
+13 |     fn open_it() -> pair
+   |                     ^^^^ C gives `handle`
+   = note: in C: `handle open_it()`
+   = help: write `fn open_it() -> *mut pair`
+
+error: `wide_number` is different in "values.h"
+  --> wrong_values.kr:14:25
+   |
+14 |     fn wide_number() -> pair
+   |                         ^^^^ C gives `long double`
+   = note: in C: `long double wide_number()`
+   = note: Kraken can't use it yet, because of the type `long double`
+   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `LENGTH` is different in "values.h"
+  --> wrong_values.kr:15:8
+   |
+15 |     fn LENGTH(v: pair) -> f32
+   |        ^^^^^^
+   = note: clang: no member named 'x' in 'struct pair'
+

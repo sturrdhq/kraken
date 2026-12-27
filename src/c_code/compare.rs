@@ -69,6 +69,8 @@ pub struct OneStruct<'a> {
     /// Where C has them. Empty until clang has said it.
     pub layout: Option<&'a CLayout>,
     pub header: &'a Ident,
+    /// Whether the small functions get a pointer to it, as an argument and for a result.
+    by_pointer: [bool; 2],
 }
 
 struct Function<'a> {
@@ -168,7 +170,12 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
                     let full_name = c_name(at, &decl.name.name);
                     let layout = registry.c_layouts.get(&full_name);
                     let fields = layout.and(registry.structs.get(&full_name)).map_or(&[][..], |s| &s.fields);
-                    found.structs.push(OneStruct { decl, full_name, fields, layout, header: &block.header });
+                    let is_there = layout.is_some_and(|layout| layout.size > 0);
+                    let by_pointer = match is_there {
+                        true => [registry.needs_pointer_in_c(&full_name), registry.needs_pointer_from_c(&full_name)],
+                        false => [false; 2],
+                    };
+                    found.structs.push(OneStruct { decl, full_name, fields, layout, header: &block.header, by_pointer });
                 }
                 Item::Fn(decl) => {
                     let name = c_name(at, &decl.name.name);
@@ -273,9 +280,15 @@ impl CFile<'_> {
             }
         }
         for (i, f) in self.functions.iter().enumerate() {
-            f.add_to(&mut lines, i, guesses);
+            f.add_to(&mut lines, i, self, guesses);
         }
         lines
+    }
+
+    /// The struct of this file that a value of type `ty` is, and its number.
+    fn struct_of(&self, ty: &Type) -> Option<(usize, &OneStruct<'_>)> {
+        let Type::Struct(name) = ty else { return None };
+        self.structs.iter().enumerate().find(|(_, s)| s.full_name == *name)
     }
 
     /// Gives every struct a name of ours. An error there means that C doesn't know it.
@@ -405,8 +418,7 @@ impl CFile<'_> {
             let found = Diagnostic::error(format!("the C header \"{}\" wasn't found", header.name), header.span);
             return found.with_code("c-header").with_help(help);
         }
-        let shown: Vec<String> = self.headers.iter().map(|header| format!("\"{}\"", header.name)).collect();
-        let shown = shown.join(" or ");
+        let shown = self.shown_headers();
         let (message, help) = if error.is_in_objective_c() {
             let help = "move it from the header to the `.m` file that needs it, or put it between `#ifdef __OBJC__` and `#endif`";
             (format!("there is Objective-C in {shown}, and Kraken can only use C"), help)
@@ -469,23 +481,37 @@ impl CFile<'_> {
 
 impl Function<'_> {
     /// Adds the small C function that the program calls instead of this one.
-    fn add_to(&self, lines: &mut Lines, i: usize, guesses: &Guesses) {
+    fn add_to(&self, lines: &mut Lines, i: usize, file: &CFile, guesses: &Guesses) {
         // With the parentheses, C takes the function and not a macro with the same name.
         let name = match guesses.macros.contains(&i) {
             true => self.decl.name.name.clone(),
             false => format!("({})", self.decl.name.name),
         };
-        let plain = |ty: &Type| {
-            if ty.is_c_pointer() || ty.as_fn().is_some() { "void *".to_string() } else { guesses.c_type(ty, 0) }
+        let plain = |ty: &Type| match file.struct_of(ty) {
+            Some((i, _)) => format!("kr_struct_{i}"),
+            _ if ty.is_c_pointer() || ty.as_fn().is_some() => "void *".to_string(),
+            _ => guesses.c_type(ty, 0),
         };
-        let params: Vec<String> =
-            self.sig.params.iter().enumerate().map(|(i, (_, ty, _))| format!("{} a{i}", plain(ty))).collect();
+        let in_pointer = |ty: &Type, is_result| {
+            file.struct_of(ty).is_some_and(|(_, s)| s.by_pointer[usize::from(is_result)])
+        };
+        let param = |(k, (_, ty, _)): (usize, &(_, Type, _))| match in_pointer(ty, false) {
+            true => format!("const {} *a{k}", plain(ty)),
+            false => format!("{} a{k}", plain(ty)),
+        };
+        let params: Vec<String> = self.sig.params.iter().enumerate().map(param).collect();
         let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
         // One that nothing calls is only compared, so its library isn't needed.
         let linkage = if self.is_used { "__attribute__((visibility(\"hidden\")))" } else { "__attribute__((unused)) static" };
         let has_result = self.sig.return_type != Type::Void;
         let result = if has_result { plain(&self.sig.return_type) } else { "void".to_string() };
-        lines.add(None, &format!("{linkage} {result} {}({params}) {{", c_fn_name(&self.sig.name)));
+        let small = c_fn_name(&self.sig.name);
+        let place = in_pointer(&self.sig.return_type, true);
+        lines.add(None, &match place {
+            true if self.sig.params.is_empty() => format!("{linkage} void {small}({result} *to) {{"),
+            true => format!("{linkage} void {small}({result} *to, {params}) {{"),
+            false => format!("{linkage} {result} {small}({params}) {{"),
+        });
 
         let choice = |place: Place| guesses.choices.get(&place).copied().unwrap_or_default();
         let args: Vec<String> = self
@@ -495,11 +521,17 @@ impl Function<'_> {
             .enumerate()
             .map(|(k, (_, ty, _))| match &self.callbacks[k] {
                 Some(_) => Callback::argument(k, guesses.called.get(&(i, k))),
+                // C has no `(type)value` for a struct.
+                None if in_pointer(ty, false) => format!("(*a{k})"),
+                None if file.struct_of(ty).is_some() => format!("a{k}"),
                 None => format!("({})a{k}", guesses.c_type(ty, choice(Place::Param(i, k)))),
             })
             .collect();
         if has_result {
-            let ty = guesses.c_type(&self.sig.return_type, choice(Place::Result(i)));
+            let ty = match file.struct_of(&self.sig.return_type) {
+                Some(_) => result.clone(),
+                None => guesses.c_type(&self.sig.return_type, choice(Place::Result(i))),
+            };
             lines.add(Some(Place::Result(i)), &format!("{ty} r ="));
         } else {
             let call = format!("{name}({})", args.join(", "));
@@ -512,7 +544,14 @@ impl Function<'_> {
             lines.add(Some(Place::Param(i, k)), &format!("{arg}{comma}"));
         }
         lines.add(Some(Place::Function(i)), ");");
-        lines.add(None, &if has_result { format!("return ({result})r; }}") } else { "}".to_string() });
+        let end = match file.struct_of(&self.sig.return_type) {
+            // A struct with a `const` field can't be on the left of a `=`.
+            Some(_) if place => "__builtin_memcpy(to, &r, sizeof(r)); }".to_string(),
+            Some(_) => "return r; }".to_string(),
+            None if has_result => format!("return ({result})r; }}"),
+            None => "}".to_string(),
+        };
+        lines.add(None, &end);
         for (k, callback) in self.callbacks.iter().enumerate() {
             match (callback, guesses.called.get(&(i, k))) {
                 (Some(callback), Some(c)) => callback.add_checks(lines, i, k, c, guesses),
@@ -642,10 +681,16 @@ impl Function<'_> {
         // Only some systems write these into their headers.
         let line = [" _Nonnull", " _Nullable"].iter().fold(line, |line, word| line.replace(word, ""));
         found = found.with_note(format!("in C: `{line}`"));
-        match self.in_kraken(i, errors, &written, &plain, guesses) {
-            Ok((line, structs)) => {
-                let is_new = |name: &&String| !file.structs.iter().any(|s| s.decl.name.name == **name);
-                let new: Vec<String> = structs.iter().filter(is_new).map(|name| format!("`struct {name}`")).collect();
+        match self.in_kraken(i, errors, &written, &plain, file, guesses) {
+            Ok((line, structs, values)) => {
+                let is_new = |name: &&String| {
+                    !file.structs.iter().any(|s| s.decl.name.name == **name) && !values.iter().any(|(own, _)| own == *name)
+                };
+                let mut new: Vec<String> = structs.iter().filter(is_new).map(|name| format!("`struct {name}`")).collect();
+                // One without fields can be there already, for a pointer.
+                let is_value = |name: &str| file.structs.iter().any(|s| s.decl.name.name == name && s.layout.is_some());
+                let more = values.iter().filter(|(name, _)| !is_value(name));
+                new.extend(more.map(|(name, word)| format!("`{word} {name} {{ .. }}`")));
                 let and = if new.is_empty() { String::new() } else { format!(", and add {} to the block", new.join(" and ")) };
                 found.with_help(format!("write `{line}`{and}"))
             }
@@ -655,29 +700,46 @@ impl Function<'_> {
         }
     }
 
-    /// How this function has to be declared, with the names of the structs in it. Or the C type that has no form
-    /// in Kraken.
+    /// How this function has to be declared, with the names of the structs behind pointers in it, and of the ones without
+    /// a pointer, with `struct` or `union`. Or the C type that has no form in Kraken.
     fn in_kraken(
         &self,
         i: usize,
         errors: &[&CError],
         written: &CSignature,
         plain: &CSignature,
+        file: &CFile,
         guesses: &Guesses,
-    ) -> Result<(String, Vec<String>), String> {
+    ) -> Result<(String, Vec<String>, Vec<(String, &'static str)>), String> {
         let has_count = errors.iter().any(|error| error.message.starts_with("too "));
         let mut structs = Vec::new();
+        let mut values: Vec<(String, &str)> = Vec::new();
+        // After an argument that can't be turned into the other type, clang doesn't compare the rest.
+        let stop = errors.iter().find_map(|error| match error.place {
+            Some(Place::Param(_, k)) if error.message.contains("incompatible type '") => Some(k),
+            _ => None,
+        });
         let in_kraken =
-            |place: Place, written: &str, plain: &str, was: Option<&TypeExpr>, structs: &mut Vec<String>| {
+            |place: Place, written: &str, plain: &str, was: Option<&TypeExpr>, structs: &mut Vec<String>, values: &mut Vec<(String, &str)>| {
                 let is_here = |error: &&&CError| match error.place {
                     Some(Place::Function(_) | Place::NoResult(_)) => place == Place::Result(i),
                     at => at == Some(place),
                 };
                 let error = errors.iter().find(is_here);
-                if let (false, None, Some(was)) = (has_count, error, was) {
+                let is_compared = !matches!((stop, place), (Some(last), Place::Param(_, k)) if k > last)
+                    && !(stop.is_some() && place == Place::Result(i));
+                if let (false, true, None, Some(was)) = (has_count, is_compared, error, was) {
                     return Ok(fmt_type(was));
                 }
-                let is_struct = error.is_some_and(|error| error.message.contains("incompatible type '"));
+                let is_known = file.structs.iter().any(|s| s.layout.is_some() && s.decl.name.name == written)
+                    || values.iter().any(|(own, _)| own == written);
+                let is_struct = is_known || error.is_some_and(|error| error.message.contains("incompatible type '"));
+                if let Some((name, word)) = struct_itself(written, plain, is_struct) {
+                    if !values.iter().any(|(own, _)| *own == name) {
+                        values.push((name.clone(), word));
+                    }
+                    return Ok(name);
+                }
                 let ty = match CSignature::behind_pointer(plain) {
                     Some(c) => callbacks::in_kraken(&c, was, |_| true, structs),
                     None => kraken_type(written, plain, is_struct, structs),
@@ -698,7 +760,7 @@ impl Function<'_> {
                 callbacks::in_kraken(c, own.map(|param| &param.ty), is_wrong, &mut structs)
                     .ok_or_else(|| plain.clone())?
             } else {
-                in_kraken(Place::Param(i, k), written, plain, own.map(|param| &param.ty), &mut structs)?
+                in_kraken(Place::Param(i, k), written, plain, own.map(|param| &param.ty), &mut structs, &mut values)?
             };
             let name = own.map_or_else(|| format!("p{}", k + 1), |param| param.name.name.clone());
             write!(line, "{}{name}: {ty}", if k > 0 { ", " } else { "" }).unwrap();
@@ -706,10 +768,10 @@ impl Function<'_> {
         line.push(')');
         if plain.result != "void" {
             let was = self.decl.return_type.as_ref();
-            write!(line, " -> {}", in_kraken(Place::Result(i), &written.result, &plain.result, was, &mut structs)?)
+            write!(line, " -> {}", in_kraken(Place::Result(i), &written.result, &plain.result, was, &mut structs, &mut values)?)
                 .unwrap();
         }
-        Ok((line, structs))
+        Ok((line, structs, values))
     }
 }
 
@@ -973,6 +1035,25 @@ impl CType {
         let name: Vec<&str> = first.split_whitespace().filter(|word| !is_extra(word)).collect();
         Some(CType { name: name.join(" "), is_const: is_const(first), pointers: parts.map(is_const).collect() })
     }
+}
+
+/// The words that the types of numbers in C are made of.
+const NUMBERS: [&str; 13] = [
+    "void", "char", "short", "int", "long", "signed", "unsigned", "float", "double", "_Bool", "bool", "__int128", "_Float16",
+];
+
+/// The name of a struct that isn't behind a pointer, and the word in front of it. `is_struct` is the same as below.
+fn struct_itself(written: &str, plain: &str, is_struct: bool) -> Option<(String, &'static str)> {
+    let (written, plain) = (CType::read(written)?, CType::read(plain)?);
+    let of_word = |word: &'static str| Some((plain.name.strip_prefix(word)?.trim_start(), word));
+    let (short, word) = match of_word("struct ").or_else(|| of_word("union ")) {
+        Some((short, word)) => (short, word.trim_end()),
+        None if is_struct => (&plain.name[..], "struct"),
+        None => return None,
+    };
+    let is_number = short.split(' ').any(|part| NUMBERS.contains(&part));
+    let name = if is_name(&written.name) { &written.name[..] } else { short };
+    (!is_number && plain.pointers.is_empty() && is_name(name)).then(|| (name.to_string(), word))
 }
 
 /// What a C type is in Kraken, if there is something for it. `plain` is the same type without other names, such as
