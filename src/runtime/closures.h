@@ -69,4 +69,8 @@ KR_UNUSED static inline void kr_kept_drop(uintptr_t f) {
 #endif
     kept->close(kept);
 }
+
+/* For C code that owns a function value until the end of a block, also if a crash ends it. */
+KR_UNUSED static inline void kr_kept_end(uintptr_t* f) { kr_kept_drop(*f); }
+#define KR_OWN_CLOSURE(f) __attribute__((cleanup(kr_kept_end))) KR_UNUSED uintptr_t owned_closure = (uintptr_t)(f)
 #endif /* KRAKEN_CLOSURES_H */

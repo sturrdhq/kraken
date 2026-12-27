@@ -804,6 +804,36 @@ impl<'a> CGenerator<'a> {
         self.c_type(&Type::Fn(Box::new(FnType { is_closure: true, ..(**f).clone() })))
     }
 
+    /// C code that calls the function value `f` of the type `ty`. If the type can be a closure with variables of its own,
+    /// that is found out first. The result goes to `to`, which is `v5 = ` or nothing.
+    fn call_of_value(&self, ty: &Type, f: &str, args: &[String], to: &str) -> String {
+        let plain = format!("{to}{f}({});", args.join(", "));
+        if !self.is_counted(ty) {
+            return plain;
+        }
+        let code = self.closure_type(ty);
+        let args: String = args.iter().map(|arg| format!(", {arg}")).collect();
+        format!(
+            "if (kr_is_kept((uintptr_t){f})) {{\n\
+             \x20       {code} const* closure = ({code} const*)kr_kept_closure((uintptr_t){f});\n\
+             \x20       {to}closure->code(closure{args});\n\
+             \x20   }} else {plain}"
+        )
+    }
+
+    /// The same call, with its result in the new variable `_res` of the C type `ret_ct`.
+    fn result_of_value(&self, ty: &Type, f: &str, args: &[String], ret_ct: &str) -> String {
+        match self.is_counted(ty) {
+            true => format!("{ret_ct} _res;\n    {}", self.call_of_value(ty, f, args, "_res = ")),
+            false => self.call_of_value(ty, f, args, &format!("{ret_ct} _res = ")),
+        }
+    }
+
+    /// C code for a block that owns the function value `f` of the type `ty`: it is closed at the end, also after a crash.
+    fn own_value(&self, ty: &Type, f: &str) -> String {
+        if self.is_counted(ty) { format!("    KR_OWN_CLOSURE({f});\n") } else { String::new() }
+    }
+
     /// Writes the struct with the variables of each closure that is kept, and the function that closes them.
     fn emit_kept_closures(&mut self, with_bodies: bool) {
         for f in self.all_functions() {
@@ -8522,20 +8552,10 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    {{ {ty}_code code = v{value}->code; {to}code(v{value}{parts}); }}").unwrap();
                     return;
                 }
-                // A value of this type is a function, or a closure with variables of its own.
                 if let Some(value) = kept {
-                    let code = self.closure_type(self.local_type(value));
-                    let of_closure: String = parts.iter().map(|part| format!(", {part}")).collect();
                     let to = dst.map_or(String::new(), |d| format!("v{d} = "));
-                    writeln!(
-                        self.out,
-                        "    if (kr_is_kept((uintptr_t)v{value})) {{\n\
-                         \x20       {code} const* closure = ({code} const*)kr_kept_closure((uintptr_t)v{value});\n\
-                         \x20       {to}closure->code(closure{of_closure});\n\
-                         \x20   }} else {to}v{value}({});",
-                        parts.join(", ")
-                    )
-                    .unwrap();
+                    let call = self.call_of_value(self.local_type(value), &format!("v{value}"), &parts, &to);
+                    writeln!(self.out, "    {call}").unwrap();
                     return;
                 }
                 let call = format!("{callee}({})", parts.join(", "));
@@ -9430,17 +9450,23 @@ impl<'a> CGenerator<'a> {
         };
         let reason_ct = self.c_type(handler_fn.params.last().expect("the handler of `park` gets a reason"));
 
-        let (mut field, mut arg, mut value) = (String::new(), "", String::new());
-        // Nothing will start, so the connection and the value still belong to this function.
+        let (mut field, mut value) = (String::new(), String::new());
+        let mut args = vec!["_a.stream".to_string()];
+        // Nothing will start, so the connection, the value and the handler still belong to this function.
         let mut drops = self.emit_drop_call(stream_ty, &format!("&v{stream}")).unwrap_or_default();
+        if let Some(drop) = self.emit_drop_call(handler_ty, &format!("&v{handler}")) {
+            drops = format!("{drops};\n        {drop}");
+        }
         if let Some((state, _, ty)) = state {
             field = format!("    {} state;\n", self.c_type(ty));
-            arg = "_a.state, ";
+            args.push("_a.state".to_string());
             value = format!(", v{state}");
             if let Some(drop) = self.emit_drop_call(ty, &format!("&v{state}")) {
                 drops = format!("{drops};\n        {drop}");
             }
         }
+        args.push("_reason".to_string());
+        let call = self.call_of_value(handler_ty, "_a.handler", &args, "");
         let to_write = if writing { "_to_write" } else { "" };
         let (closed, start, keep) = if tls {
             // The handle in the arguments is still an owner, also when somebody has closed the connection.
@@ -9463,7 +9489,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
     memcpy(&_a, _raw, sizeof(_a));
     {reason_ct} _reason;
     _reason.tag = _a.why == 0 ? 0 : _a.why == ETIMEDOUT ? 1 : _a.why == KR_ERR_STOPPED ? 2 : 3;
-{keep}    _a.handler(_a.stream, {arg}_reason);
+{keep}{own}    {call}
 }}
 {sig} {{
     _KrParkArgs_{cname} _a = {{ 0, v{handler}, v{stream}{value} }};
@@ -9477,6 +9503,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
     return _res;
 }}
 ",
+            own = self.own_value(handler_ty, "_a.handler"),
             handler_ct = self.c_type(handler_ty),
             stream_ct = self.c_type(stream_ty),
             sig = self.fn_sig_string(f),
@@ -9602,9 +9629,10 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
                 "KR_UNUSED static void {tramp_fn}(void* _raw) {{\n\
                  \x20   {args_struct} _a;\n\
                  \x20   memcpy(&_a, _raw, sizeof(_a));\n\
-                 \x20   _a.fn({});\n\
+                 {}\x20   {}\n\
                  }}",
-                call_args.join(", ")
+                self.own_value(&f.params[0].2, "_a.fn"),
+                self.call_of_value(&f.params[0].2, "_a.fn", &call_args, ""),
             )
             .unwrap();
 
@@ -9629,6 +9657,12 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             let kr_spawn = if template == "std/sync::spawn" { "kr_spawn" } else { "kr_spawn_os" };
             let fn_ct = self.c_type(&f.params[0].2);
             let result = if elem_ty == Type::Void { "" } else { "a.join->result = " };
+            let call = self.call_of_value(&f.params[0].2, "a.fn", &[], result);
+            let run = match self.own_value(&f.params[0].2, "a.fn") {
+                // The closure is gone before anybody can have the result.
+                own if !own.is_empty() => format!("{{\n{own}    {call}\n    }}"),
+                _ => call,
+            };
             let drop_result = self.emit_drop_call(&elem_ty, "&a.join->result").map(|d| format!("        {d};\n"));
             writeln!(
                 self.out,
@@ -9637,7 +9671,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     _KrSpawnArgs_{cname} a;
     memcpy(&a, _raw, sizeof(a));
     __attribute__((cleanup(kr_join_crash))) KrJoinTask here = {{ &a.join->join, sizeof(*a.join) }};
-    {result}a.fn();
+    {run}
     here.join = NULL;
     if (kr_join_end(&a.join->join, KR_JOIN_DONE)) {{
 {}        kr_free(a.join, sizeof(*a.join));
@@ -9680,13 +9714,15 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 "typedef struct {{ {fn_ct} fn; {value_ct} value; }} _KrCatch_{cname};
 KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
-    _c->fn(_c->value);
+    {}
 }}
 {} {{
-    _KrCatch_{cname} _c = {{ v{}, v{} }};
+{}    _KrCatch_{cname} _c = {{ v{}, v{} }};
     return !kr_crash_catch(_kr_catch_{cname}, &_c);
 }}\n",
+                self.call_of_value(&f.params[0].2, "_c->fn", &["_c->value".to_string()], ""),
                 self.fn_sig_string(f),
+                self.own_value(&f.params[0].2, &format!("v{}", p(0))),
                 p(0),
                 p(1),
             )
@@ -9718,16 +9754,18 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 "typedef struct {{ {fn_ct} fn; {value_ct} value; {result_ct} result; }} _KrCatch_{cname};
 KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
-    _c->result = _c->fn(_c->value);
+    {}
 }}
 {} {{
-    _KrCatch_{cname} _c;
+{}    _KrCatch_{cname} _c;
     _c.fn = v{};
     _c.value = v{};
 {result_here}    if (kr_crash_catch(_kr_catch_{cname}, &_c)) {none}
     {some}
 }}\n",
+                self.call_of_value(&f.params[0].2, "_c->fn", &["_c->value".to_string()], "_c->result = "),
                 self.fn_sig_string(f),
+                self.own_value(&f.params[0].2, &format!("v{}", p(0))),
                 p(0),
                 p(1),
             )
@@ -11121,12 +11159,13 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_fatal(\"used a closed mutex\");
+{1}    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
-    v{1}(&_b->val);
+    {2}
     kr_mutex_unlock(_b->lock);",
                     p(0),
-                    p(1)
+                    self.own_value(&f.params[1].2, &format!("v{}", p(1))),
+                    self.call_of_value(&f.params[1].2, &format!("v{}", p(1)), &["&_b->val".to_string()], ""),
                 )
             }
             "std/sync::Mutex.update_with" => {
@@ -11135,13 +11174,18 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_fatal(\"used a closed mutex\");
+{1}    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
-    v{2}(&_b->val, v{1});
+    {2}
     kr_mutex_unlock(_b->lock);",
                     p(0),
-                    p(1),
-                    p(2)
+                    self.own_value(&f.params[2].2, &format!("v{}", p(2))),
+                    self.call_of_value(
+                        &f.params[2].2,
+                        &format!("v{}", p(2)),
+                        &["&_b->val".to_string(), format!("v{}", p(1))],
+                        "",
+                    ),
                 )
             }
             "std/sync::Mutex.with_lock" => {
@@ -11150,13 +11194,14 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_fatal(\"used a closed mutex\");
+{1}    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
-    {ret_ct} _res = v{1}(&_b->val);
+    {2}
     kr_mutex_unlock(_b->lock);
     return _res;",
                     p(0),
-                    p(1)
+                    self.own_value(&f.params[1].2, &format!("v{}", p(1))),
+                    self.result_of_value(&f.params[1].2, &format!("v{}", p(1)), &["&_b->val".to_string()], &ret_ct),
                 )
             }
             "std/sync::Mutex.with_lock_with" => {
@@ -11165,14 +11210,19 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_fatal(\"used a closed mutex\");
+{1}    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
-    {ret_ct} _res = v{2}(&_b->val, v{1});
+    {2}
     kr_mutex_unlock(_b->lock);
     return _res;",
                     p(0),
-                    p(1),
-                    p(2)
+                    self.own_value(&f.params[2].2, &format!("v{}", p(2))),
+                    self.result_of_value(
+                        &f.params[2].2,
+                        &format!("v{}", p(2)),
+                        &["&_b->val".to_string(), format!("v{}", p(1))],
+                        &ret_ct,
+                    ),
                 )
             }
             "std/sync::Mutex.set" => {

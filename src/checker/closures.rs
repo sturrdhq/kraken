@@ -115,7 +115,7 @@ impl<'a> FnChecker<'a> {
         let mut refused = None;
         for closure in self.closures.iter_mut().filter(|c| root < c.first_var) {
             if changes && !closure.can_change {
-                refused = Some(closure.head);
+                refused = Some((closure.head, closure.owns.is_some()));
             }
             let same = |(old, _, _): &&mut (PlaceInfo, bool, Span)| {
                 old.root == place.root && old.fields == place.fields && old.deep == place.deep && old.kind == place.kind
@@ -137,7 +137,14 @@ impl<'a> FnChecker<'a> {
                 None => closure.used.push((place.clone(), changes, span)),
             }
         }
-        if let Some(head) = refused {
+        if let Some((head, true)) = refused {
+            let name = &self.vars[root].name;
+            let found = Diagnostic::error(format!("this closure can't change `{name}`"), span)
+                .with_code("closure-changes")
+                .with_label(head, "can be copied, and all copies share what it uses from outside")
+                .with_help(format!("a `Mutex` can be changed by all of them: `let {name} = sync.mutex(..)`"));
+            self.report(found);
+        } else if let Some((head, false)) = refused {
             let name = &self.vars[root].name;
             // `when camera` takes the `&mut` itself.
             let is_pointer = place.fields.is_empty() && matches!(self.vars[root].ty, Type::Ref { mutable: true, .. });
@@ -173,22 +180,23 @@ impl<'a> FnChecker<'a> {
         if closure.owns == Some(Runs::Once) {
             return false;
         }
+        let shares = closure.owns.is_some();
         let copy = self.registry.can_explicit_copy(ty).then(|| "use a pointer to it, or a `.copy()`".to_string());
         let name = place.fields.iter().filter(|f| *f != HOP).fold(self.vars[root].name.clone(), |name, f| format!("{name}.{f}"));
         let found = Diagnostic::error(format!("this closure can't give `{name}` away"), span)
             .with_code("closure-moves")
-            .with_label(closure.head, "can run more than once")
+            .with_label(closure.head, if shares { "can run more than once, and all its copies share this" } else { "can run more than once" })
             .with_some_help(copy);
         self.report(found);
         true
     }
 
     pub(super) fn check_closure(&mut self, closure: &'a Closure, expected: Option<&Type>, span: Span) -> ExprInfo {
-        let head = head_of(closure, span);
-        let Some((can_change, wanted)) = expected.map(Type::in_sum).and_then(Type::as_closure) else {
-            self.report(self.nobody_takes_it(expected, head));
-            return ExprInfo::error();
+        let expected = expected.map(Type::in_sum);
+        let Some((can_change, wanted)) = expected.and_then(Type::as_closure) else {
+            return self.check_kept_closure(closure, expected, span);
         };
+        let head = head_of(closure, span);
         let wanted = wanted.clone();
         if !self.check_closure_params(closure, &wanted, head) {
             return ExprInfo::error();
@@ -602,18 +610,6 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// The error for a closure where none can be.
-    fn nobody_takes_it(&self, expected: Option<&Type>, span: Span) -> Diagnostic {
-        let found = |message: &str| Diagnostic::error(message, span).with_code("closure-place");
-        match expected.map(Type::in_sum) {
-            Some(ty @ Type::Fn(_)) => found("only a function with a name can go here")
-                .with_note(format!("a `{ty}` can be kept, and a closure can't be kept yet"))
-                .with_help(format!("take a `&{ty}` if it is only used during the call")),
-            Some(ty) if !ty.is_error() && *ty != Type::Unknown => found(&format!("expected `{ty}`, found a closure")),
-            _ => found("a closure can only be an argument of a function that takes a `&fn(..)`")
-                .with_help("put it right into the call that uses it, or write a function with a name"),
-        }
-    }
 }
 
 /// The `|x|` of a closure at `span`.
@@ -631,10 +627,9 @@ pub(super) fn is_in(expr: &Expr) -> bool {
 
 /// The error for a value at `span` that points at a closure and is kept in a variable.
 pub(super) fn kept(span: Span) -> Diagnostic {
-    Diagnostic::error("a closure can't be kept in a variable yet", span)
+    Diagnostic::error("this points at a closure that is gone at the end of the statement", span)
         .with_code("closure-place")
-        .with_note("it is gone at the end of this statement".to_string())
-        .with_help("put it right into the call that uses it, or write a function with a name")
+        .with_help("give the closure a name first: `let check = |x: int| x > 0`")
 }
 
 /// The error for `*f`, where `f` is a closure.

@@ -4326,7 +4326,10 @@ impl<'a> FnLowerer<'a> {
                 }
             }
 
-            ExprKind::Closure(closure) => self.lower_closure(closure, expected?.in_sum()),
+            ExprKind::Closure(closure) => match expected.map(Type::in_sum).filter(|ty| ty.as_closure().is_some()) {
+                Some(ty) => self.lower_closure(closure, ty),
+                None => self.lower_kept_closure(closure, expr.span),
+            },
 
             ExprKind::List(elems) => self.lower_list_literal(elems, expected),
             ExprKind::ArrayRepeat { value, len } => self.lower_array_repeat(value, len.checked(), expected),
@@ -6286,20 +6289,27 @@ impl<'a> FnLowerer<'a> {
     fn lower_closure(&mut self, closure: &Closure, ty: &Type) -> Option<LocalId> {
         let (_, f) = ty.as_closure()?;
         let mut inside = self.new_closure(f);
-        let mut names: Vec<&str> = Vec::new();
-        in_block(&closure.body, &mut |node| match node {
-            Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) if !names.contains(&&**name) => names.push(name),
+        let mut names: Vec<String> = Vec::new();
+        let mut add = |node: Node<'_>| match node {
+            Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) if !names.contains(name) => names.push(name.clone()),
             _ => {}
+        };
+        in_block(&closure.body, &mut |node| {
+            // What a closure in it takes along has other names in there.
+            if let Node::Expr(Expr { kind: ExprKind::Closure(inner), .. }) = node {
+                inner.taken.iter().for_each(|taken| in_expr(&taken.place, &mut add));
+            }
+            add(node);
         });
         let mut captured = Vec::new();
         for name in names {
             // The variables that it declares itself can have the same name. Then this one just stays unused.
-            let Some((id, _)) = self.lookup_var(name) else { continue };
-            if closure.params.iter().any(|p| p.name.name == *name) {
+            let Some((id, _)) = self.lookup_var(&name) else { continue };
+            if closure.params.iter().any(|p| p.name.name == name) {
                 continue;
             }
-            let local = inside.new_local(name, self.locals[id].ty.clone());
-            inside.scopes[0].vars.insert(name.to_string(), (local, None));
+            let local = inside.new_local(&name, self.locals[id].ty.clone());
+            inside.scopes[0].vars.insert(name, (local, None));
             inside.closure.as_mut()?.captured.push(local);
             captured.push(id);
         }
@@ -6312,6 +6322,52 @@ impl<'a> FnLowerer<'a> {
         }
         inside.lower_closure_body(&closure.body);
         Some(self.make_closure(inside, &captured, ty.clone()))
+    }
+
+    /// Lowers a closure that is kept, which is a function value: `fn(int) -> int`. If it takes nothing along, its body is an
+    /// ordinary function. If it does, the value is the address of a new block with what it takes, which all copies share.
+    fn lower_kept_closure(&mut self, closure: &Closure, at: Span) -> Option<LocalId> {
+        let known = self.registry.expr_types.get(&self.key)?;
+        let f = known.get(&at)?.as_fn()?.clone();
+        let mut inside = self.new_closure(&f);
+        if closure.taken.is_empty() {
+            inside.closure = None;
+        }
+        let mut taken = Vec::new();
+        for Taken { name, place } in &closure.taken {
+            let ty = self.place_type(place)?;
+            let value = self.lower_expr_move(place, None)?;
+            // It stays a value of this function until the block is there, because the next ones can still crash.
+            taken.push(self.coerce_if_needed(value, &ty));
+            let local = inside.new_local(name, ty);
+            inside.scopes[0].vars.insert(name.clone(), (local, None));
+            let own = inside.closure.as_mut()?;
+            own.captured.push(local);
+            own.owns = true;
+        }
+        for (param, ty) in closure.params.iter().zip(&f.params) {
+            let name = &param.name.name;
+            let id = inside.new_local(name, ty.clone());
+            inside.params.push((id, name.clone(), ty.clone()));
+            let flag = inside.closes_param(name, id);
+            inside.scopes[0].vars.insert(name.clone(), (id, flag));
+        }
+        inside.lower_closure_body(&closure.body);
+        let function = inside.name.clone();
+        self.closures.append(&mut inside.closures);
+        self.closures.push(inside.finish());
+
+        let dst = self.new_local("_closure", Type::Fn(Box::new(f)));
+        if taken.is_empty() {
+            self.emit(IrInst::Const { dst, value: IrConst::Function(function) });
+            return Some(dst);
+        }
+        for &value in &taken {
+            self.consume_temp(value);
+        }
+        self.emit(IrInst::KeepClosure { dst, function, taken });
+        self.register_temp(dst);
+        Some(dst)
     }
 
     /// The value at the end of the body is what the closure gives.
