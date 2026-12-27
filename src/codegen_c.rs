@@ -14633,6 +14633,57 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     }
 
     #[test]
+    fn text_in_quotes_as_a_str_runs() {
+        run_programs(include_str!("../tests/programs/quoted_run.txt"), 8);
+    }
+
+    /// `"a"` where a `str` is needed is the same program as `str("a")`, so it costs the same.
+    #[test]
+    fn text_in_quotes_is_the_same_as_with_str() {
+        let src = r#"
+struct User { name: str, nick: str?, tags: [str] }
+
+enum Shape { Named(str) }
+
+fn show(name: str) -> str fails str {
+    if name == "x" { fail ~"x"~ }
+    return ~"shown"~
+}
+
+fn maybe(n: int) -> str? { return n > 1 ? none : ~"yes"~ }
+
+fn main() {
+    let mut user = User(name: ~"Ada"~, nick: ~"A"~, tags: [~"b"~, ~"c"~])
+    user.tags.push(~"d"~)
+    user.name = ~"Bo"~
+    user.nick = ~"e"~
+    let shape = Shape.Named(~"f"~)
+    let mut ages: [str: str] = [~"g"~: ~"h"~]
+    ages[~"i"~] = ~"j"~
+    let text: str = ~"k"~
+    let shown = show(~"x"~) else ~"l"~
+    let first = user.tags.len() > 5 ? ~"m"~ : text.copy()
+    let last = if user.tags.len() > 5 { text.copy() } else { ~"n"~ }
+    let one = when user.tags.len() {
+        0 { ~"o"~ }
+        1 { ~"p"~ }
+        _ { text.copy() }
+    }
+    let items = [~"q"~, text.copy(), user.tags.len() > 5 ? ~"r"~ : ~"s"~]
+    print(user, shape, ages, text, shown, first, last, one, items, maybe(1))
+}
+"#;
+        let c_code = |start: &str, end: &str| {
+            // The code has the places of the program, for messages, so both texts are as long.
+            let src = src.replace("~\"", start).replace("\"~", end);
+            let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+            let registry = checker::check(&program).unwrap_or_else(|e| panic!("{e:?}"));
+            emit_c(&ir::lower(&program, &registry), &registry)
+        };
+        assert_eq!(c_code("str(\"", "\")"), c_code("    \"", "\" "));
+    }
+
+    #[test]
     fn pointers_to_optionals_run() {
         run_programs(include_str!("../tests/programs/optional_run.txt"), 12);
     }

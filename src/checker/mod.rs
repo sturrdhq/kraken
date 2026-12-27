@@ -48,6 +48,7 @@ pub(crate) use json_own::functions_of as json_functions_of;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
 use quoted::{Quoted, only_read, quoted_fits};
 use temporary::CHANGED_TEMPORARY;
+pub(crate) use quoted::has_only_quoted;
 pub(crate) use traits::is_name_of;
 pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};

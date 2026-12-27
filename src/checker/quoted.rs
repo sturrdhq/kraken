@@ -20,6 +20,8 @@ pub(super) fn wants_str(expected: Option<&Type>) -> bool {
 #[derive(Default)]
 pub(super) struct Quoted {
     places: Vec<Span>,
+    /// The `? :`, `if` and `when` around them.
+    branches: Vec<Span>,
     others: bool,
 }
 
@@ -28,10 +30,12 @@ impl Quoted {
         match &expr.kind {
             ExprKind::Literal(Literal::Str(_)) => self.places.push(expr.span),
             ExprKind::Ternary { then_expr, else_expr, .. } => {
+                self.branches.push(expr.span);
                 self.add(then_expr);
                 self.add(else_expr);
             }
             ExprKind::If { then_branch, else_branch, .. } => {
+                self.branches.push(expr.span);
                 self.add_block(then_branch);
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => self.add(nested),
@@ -39,7 +43,10 @@ impl Quoted {
                     None => {}
                 }
             }
-            ExprKind::When { arms, .. } => arms.iter().for_each(|arm| self.add_block(&arm.body)),
+            ExprKind::When { arms, .. } => {
+                self.branches.push(expr.span);
+                arms.iter().for_each(|arm| self.add_block(&arm.body));
+            }
             ExprKind::Block(block) => self.add_block(block),
             _ => self.others = true,
         }
@@ -53,8 +60,8 @@ impl Quoted {
     }
 }
 
-/// The type to expect of a value that is only read, as in `name == "Ada"` and `name + "!"`. A text in quotes is read
-/// where it is in the program there, so it isn't told that the other side is a `str`.
+/// The type to expect of a value that is only read, as in `name == "Ada"`. A text in quotes is read where it is in the
+/// program there, so it isn't told that the other side is a `str`.
 pub(super) fn only_read<'t>(expr: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
     expected.filter(|_| {
         let mut found = Quoted::default();
@@ -65,7 +72,17 @@ pub(super) fn only_read<'t>(expr: &Expr, expected: Option<&'t Type>) -> Option<&
     })
 }
 
-/// Whether texts in quotes in `expr` decide nothing about a type, because `wanted` has a `str` or `&str` there.
+/// Whether `expr` is a text in quotes, or a list or map with nothing else in it.
+pub(crate) fn has_only_quoted(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Str(_)) => true,
+        ExprKind::List(items) => items.iter().all(has_only_quoted),
+        ExprKind::Map(entries) => entries.iter().all(|(k, v)| has_only_quoted(k) && has_only_quoted(v)),
+        _ => false,
+    }
+}
+
+/// Whether `expr` can be a `wanted` if each text in quotes in it becomes a `str` where that needs one.
 pub(super) fn quoted_fits(expr: &Expr, wanted: &Type) -> bool {
     match (&expr.kind, wanted.in_sum()) {
         (ExprKind::Literal(Literal::Str(_)), ty) => matches!(ty, Type::Str | Type::StrView),
@@ -97,7 +114,8 @@ impl<'a> FnChecker<'a> {
         let mut found = Quoted::default();
         before(&mut found);
         if !found.others {
-            self.findings.expr_types.extend(found.places.into_iter().map(|place| (place, Type::Str)));
+            let places = found.places.into_iter().chain(found.branches);
+            self.findings.expr_types.extend(places.map(|place| (place, Type::Str)));
             *ty = Type::Str;
         }
     }

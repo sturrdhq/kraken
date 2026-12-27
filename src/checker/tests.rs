@@ -166,6 +166,17 @@ fn parts_that_run_sometimes_or_later_are_checked() {
 }
 
 #[test]
+fn only_a_text_in_quotes_becomes_a_str() {
+    let all = programs(include_str!("../../tests/programs/quoted_refused.txt"));
+    assert!(all.len() > 10);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
+#[test]
 fn if_with_a_variable_is_checked() {
     let all = programs(include_str!("../../tests/programs/if_let_refused.txt"));
     assert!(all.len() > 14);

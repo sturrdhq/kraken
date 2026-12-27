@@ -4916,7 +4916,7 @@ impl<'a> FnLowerer<'a> {
             }
             let l = self.lower_expr(left, left_exp)?;
             let lty = self.locals[l].ty.clone();
-            let r = self.lower_expr(right, Some(&lty))?;
+            let r = self.lower_expr(right, like_the_left(&lty, right))?;
             (l, r)
         };
         Some(self.lower_binary_op(l, op, r, operator_between(left, right)))
@@ -4930,7 +4930,7 @@ impl<'a> FnLowerer<'a> {
             (Type::Ref { inner, .. }, true) => (**inner).clone(),
             (ty, _) => ty.clone(),
         };
-        let (r, r_pointer) = self.lower_compared(right, Some(&ty))?;
+        let (r, r_pointer) = self.lower_compared(right, like_the_left(&ty, right))?;
         let (l, ty) = match &self.locals[r].ty {
             // `none == x` only gets its type from the right side.
             Type::Ref { inner, .. } if r_pointer && has_unknown_ty(&ty) => {
@@ -8131,6 +8131,14 @@ fn can_copy(from: &Type, to: &Type) -> bool {
         (Type::Fn(from), Type::Fn(to)) => from.types().eq(to.types()),
         _ => from == to,
     }
+}
+
+/// The type to expect on the right side of an operator, with `left` on the left side. A `str` can be compared with a
+/// `&str`, so in `name == (short ? "A" : "Ada")` the branches can have another type. The checker wrote that one down.
+fn like_the_left<'t>(left: &'t Type, right: &Expr) -> Option<&'t Type> {
+    let is_text = matches!(left, Type::Str | Type::StrView);
+    let has_branches = matches!(right.kind, ExprKind::Ternary { .. } | ExprKind::If { .. } | ExprKind::When { .. });
+    Some(left).filter(|_| !(is_text && has_branches))
 }
 
 fn is_const_scalar_elem_ty(ty: &Type) -> bool {
