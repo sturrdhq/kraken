@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::*;
-use crate::checker::{bracket_types, fits_several_types, is_name_of, json_functions_of};
+use crate::checker::{bracket_types, fits_several_types, has_only_quoted, is_name_of, json_functions_of};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::span::Span;
@@ -1016,6 +1016,13 @@ impl Ty {
             Ty::AnyFloat => Some(Ty::named("float")),
             _ => None,
         })
+    }
+
+    /// Whether this is the type of a text in quotes that becomes a `str`, because the value after it is one:
+    /// `known ? "none" : name`. Another `&str` in that place is an error.
+    fn is_quoted_before(&self, next: &Ty) -> bool {
+        let own = Ty::named("str");
+        *self == Ty::view() && (*next == own || *next == Ty::opt(own))
     }
 
     /// True once every part of a type is known. An empty list `[]` isn't.
@@ -2091,6 +2098,8 @@ struct Arg {
     actual: Ty,
     /// True for a literal, which fits several types.
     literal: bool,
+    /// True for a text in quotes, or a list or map of them. Each one is a `str` where that is needed.
+    quoted: bool,
     /// True if a literal decided a type parameter inside it, as in `id(1)`.
     guess: bool,
     /// For the name of a generic function: its type parameters, and its type with those in it.
@@ -2251,10 +2260,11 @@ impl GenericCall {
         let filled = self.inside_optional(expected);
         self.value().fit(filled, &self.params, &mut other);
         let other = self.solve(&other, None);
-        let args_fit = self
-            .args
-            .iter()
-            .all(|a| a.literal || self.fill(&a.written, &other.0).accepts(&a.actual));
+        let args_fit = self.args.iter().all(|a| {
+            let wanted = self.fill(&a.written, &other.0);
+            let is_own = || wanted.accepts(&a.actual.map(&|ty| (*ty == Ty::view()).then(|| Ty::named("str"))));
+            a.literal || wanted.accepts(&a.actual) || a.quoted && is_own()
+        });
         if args_fit && is_complete(&other.0) && fits(&other.0) {
             other
         } else {
@@ -4661,7 +4671,8 @@ impl Walker {
                     types.push(ty);
                 }
                 // The first item decides.
-                let ty = types.into_iter().next().unwrap_or(Ty::Unknown);
+                let own = types.iter().position(|ty| types[0].is_quoted_before(ty)).unwrap_or(0);
+                let ty = types.into_iter().nth(own).unwrap_or(Ty::Unknown);
                 Ty::List(Box::new(ty))
             }
             ExprKind::ArrayRepeat { value, len } => {
@@ -4674,7 +4685,13 @@ impl Walker {
                 for (key, value) in entries {
                     let (k, v) = first.clone().unwrap_or((Ty::Void, Ty::Void));
                     let found = (self.expr_like(key, &k), self.expr_like(value, &v));
-                    first.get_or_insert(found);
+                    let (k, v) = first.get_or_insert_with(|| found.clone());
+                    if k.is_quoted_before(&found.0) {
+                        *k = found.0;
+                    }
+                    if v.is_quoted_before(&found.1) {
+                        *v = found.1;
+                    }
                 }
                 let (key, value) = first.unwrap_or((Ty::Unknown, Ty::Unknown));
                 Ty::Map(Box::new(key), Box::new(value))
@@ -4719,6 +4736,9 @@ impl Walker {
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => {
                         let b = self.expr_in(nested, is_value);
+                        if is_value && a.decides() {
+                            self.expect(nested, &a);
+                        }
                         either(a, b)
                     }
                     Some(ElseBranch::Block(block)) => {
@@ -6744,6 +6764,7 @@ fn arguments(
         written,
         actual,
         literal: fits_several_types(&value.value),
+        quoted: has_only_quoted(&value.value),
         guess,
         function: None,
     })
@@ -7013,6 +7034,7 @@ fn either(a: Ty, b: Ty) -> Ty {
         (Ty::None, ty @ (Ty::None | Ty::Opt(_))) | (ty @ Ty::Opt(_), Ty::None) => ty,
         (Ty::None, ty) | (ty, Ty::None) => Ty::opt(ty),
         (a, b) if b == Ty::opt(a.settled()) => b,
+        (a, b) if a.is_quoted_before(&b) => b,
         (Ty::AnyInt | Ty::AnyFloat, b @ (Ty::Named(_) | Ty::Opt(_))) => b,
         // Inside the second branch, a literal took the type of the first.
         (a, Ty::Opt(_)) if !matches!(a, Ty::Opt(_)) => Ty::opt(a),
@@ -7827,10 +7849,12 @@ pub(crate) mod tests {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/moved_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/quoted_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
@@ -8071,10 +8095,12 @@ pub(crate) mod tests {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/moved_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/quoted_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
@@ -8788,10 +8814,12 @@ fn main() {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/moved_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/quoted_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/order_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
@@ -8906,7 +8934,7 @@ fn main() {
                 }
             }
         }
-        assert_eq!(checked, 756);
+        assert_eq!(checked, 788);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",
@@ -8974,7 +9002,7 @@ fn main() {
                 }
             }
         }
-        assert_eq!(checked, 893);
+        assert_eq!(checked, 1170);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",
@@ -9181,10 +9209,12 @@ fn main() {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/moved_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/quoted_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),

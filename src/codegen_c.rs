@@ -7507,6 +7507,12 @@ impl<'a> CGenerator<'a> {
 
     fn emit_inst(&mut self, f: &IrFunction, inst: &IrInst) {
         match inst {
+            IrInst::Const { dst, value: IrConst::StrViewPlace(text) } => {
+                let id = self.list_const_counter;
+                self.list_const_counter += 1;
+                let view = self.emit_static_const_elem(&IrConst::StrView(text.clone()));
+                writeln!(self.out, "    {{\n        static const KrStrView _kr_quoted_{id} = {view};\n        v{dst} = &_kr_quoted_{id};\n    }}").unwrap();
+            }
             IrInst::Const { dst, value } => {
                 let expr =
                     if self.map_loops.contains(dst) { "(KrMapLoop){ 0, 0 }".to_string() } else { self.emit_const(value) };
@@ -8708,6 +8714,7 @@ impl<'a> CGenerator<'a> {
                 format!("kr_strview_lit(\"{escaped}\", {}u)", s.len())
             }
             IrConst::Function(name) => c_fn_name(name),
+            IrConst::StrViewPlace(_) => unreachable!("`emit_inst` writes the text first"),
             IrConst::NumericMin(ty) => match ty {
                 Type::Int(IntType::I8) => "INT8_MIN".into(),
                 Type::Int(IntType::I16) => "INT16_MIN".into(),
@@ -14840,7 +14847,7 @@ fn analyze_fn_folding(
             }
             let candidate: Option<(LocalId, Vec<LocalId>)> = match inst {
                 IrInst::Const { dst, value }
-                    if !matches!(value, IrConst::StrView(_))
+                    if !matches!(value, IrConst::StrView(_) | IrConst::StrViewPlace(_))
                         && is_foldable_scalar(&f.locals[*dst].ty) =>
                 {
                     Some((*dst, Vec::new()))
@@ -15084,6 +15091,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     #[test]
     fn values_moved_out_run() {
         run_programs(include_str!("../tests/programs/taken_run.txt"), 11);
+        run_programs(include_str!("../tests/programs/moved_run.txt"), 4);
     }
 
     /// Pointers into separate parts of one value can be used together if nothing is stored in itself.
@@ -15095,6 +15103,57 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     #[test]
     fn text_methods_run() {
         run_programs(include_str!("../tests/programs/text_run.txt"), 10);
+    }
+
+    #[test]
+    fn text_in_quotes_as_a_str_runs() {
+        run_programs(include_str!("../tests/programs/quoted_run.txt"), 8);
+    }
+
+    /// `"a"` where a `str` is needed is the same program as `str("a")`, so it costs the same.
+    #[test]
+    fn text_in_quotes_is_the_same_as_with_str() {
+        let src = r#"
+struct User { name: str, nick: str?, tags: [str] }
+
+enum Shape { Named(str) }
+
+fn show(name: str) -> str fails str {
+    if name == "x" { fail ~"x"~ }
+    return ~"shown"~
+}
+
+fn maybe(n: int) -> str? { return n > 1 ? none : ~"yes"~ }
+
+fn main() {
+    let mut user = User(name: ~"Ada"~, nick: ~"A"~, tags: [~"b"~, ~"c"~])
+    user.tags.push(~"d"~)
+    user.name = ~"Bo"~
+    user.nick = ~"e"~
+    let shape = Shape.Named(~"f"~)
+    let mut ages: [str: str] = [~"g"~: ~"h"~]
+    ages[~"i"~] = ~"j"~
+    let text: str = ~"k"~
+    let shown = show(~"x"~) else ~"l"~
+    let first = user.tags.len() > 5 ? ~"m"~ : text.copy()
+    let last = if user.tags.len() > 5 { text.copy() } else { ~"n"~ }
+    let one = when user.tags.len() {
+        0 { ~"o"~ }
+        1 { ~"p"~ }
+        _ { text.copy() }
+    }
+    let items = [~"q"~, text.copy(), user.tags.len() > 5 ? ~"r"~ : ~"s"~]
+    print(user, shape, ages, text, shown, first, last, one, items, maybe(1))
+}
+"#;
+        let c_code = |start: &str, end: &str| {
+            // The code has the places of the program, for messages, so both texts are as long.
+            let src = src.replace("~\"", start).replace("\"~", end);
+            let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+            let registry = checker::check(&program).unwrap_or_else(|e| panic!("{e:?}"));
+            emit_c(&ir::lower(&program, &registry), &registry)
+        };
+        assert_eq!(c_code("str(\"", "\")"), c_code("    \"", "\" "));
     }
 
     #[test]

@@ -17,6 +17,15 @@ What comes with the next version. Each branch adds its line here, and the headin
 - `try` turns an error into the one of the function. With `fails str`, it takes a `&str` and every error with an `impl Debug`: `fn load(text: &str) -> [int] fails str { return try json.parse(text) }`. For an own error type, write the way once: `impl From[json.ParseError] for AppError { fn from(error: json.ParseError) -> Self { return AppError.Json(error) } }`.
 - Functions that can fail need fewer instructions while nothing fails.
 
+## 0.2.3
+
+- A text in quotes works wherever a `str` is needed: `User(name: "Ada")`, `names.push("Bo")`, `return "none"`. `str("Ada")` still works.
+- `when` works with a `str?`, a `&int`, a `bool?` and other optionals and pointers of texts, numbers, chars and bools.
+
+### Repaired
+
+- One more kind of wrong program with pointers in a struct is refused now.
+
 ## 0.2.2
 
 ### New
