@@ -5,14 +5,19 @@
 //! needs `str(..)`. Where the type isn't known, as in `let x = "Ada"`, and where the text is only read, as in
 //! `name == "Ada"`, it stays a `&str`.
 //!
-//! The checker decides that for each text, and writes down the ones that become a `str` in `Findings::expr_types`. The
+//! The checker decides that for each text, and writes down the ones that aren't a `&str` in `Findings::expr_types`. The
 //! IR reads it there, so the two always agree.
 
 use super::*;
 
-/// Whether a text in quotes has to be a `str` to fit the type that is expected of it.
-pub(super) fn wants_str(expected: Option<&Type>) -> bool {
-    expected.is_some_and(|ty| *ty.in_sum() == Type::Str)
+/// The type of a text in quotes where `expected` is needed: a `&str`, unless that has to be a `str`, or a pointer to a
+/// `&str` as in `line.split(" ").get(0) else "none"`. The text is in the program, so such a pointer is always good.
+fn quoted_type(expected: Option<&Type>) -> Type {
+    match expected.map(Type::in_sum) {
+        Some(Type::Str) => Type::Str,
+        Some(Type::Ref { mutable: false, inner }) if **inner == Type::StrView => Type::make_ref(false, Type::StrView),
+        _ => Type::StrView,
+    }
 }
 
 /// The texts in quotes that can be the value of an expression. For `yes ? "a" : name`, that is `"a"`, and there are
@@ -65,7 +70,7 @@ impl Quoted {
 pub(super) fn only_read<'t>(expr: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
     expected.filter(|_| {
         let mut found = Quoted::default();
-        if wants_str(expected) {
+        if quoted_type(expected) != Type::StrView {
             found.add(expr);
         }
         found.places.is_empty()
@@ -95,13 +100,14 @@ pub(super) fn quoted_fits(expr: &Expr, wanted: &Type) -> bool {
 impl<'a> FnChecker<'a> {
     /// The type of a text in quotes.
     pub(super) fn check_quoted(&mut self, expected: Option<&Type>, span: Span) -> ExprInfo {
-        if !wants_str(expected) {
+        let ty = quoted_type(expected);
+        if ty == Type::StrView {
             // It can have been checked with another type before, to find out which version of a function to call.
             self.findings.expr_types.remove(&span);
-            return ExprInfo::primitive(Type::StrView);
+        } else {
+            self.findings.expr_types.insert(span, ty.clone());
         }
-        self.findings.expr_types.insert(span, Type::Str);
-        ExprInfo::primitive(Type::Str)
+        ExprInfo::primitive(ty)
     }
 
     /// Makes the texts in quotes from `before` a `str` if the value after them is one, as in `known ? "none" : name` and

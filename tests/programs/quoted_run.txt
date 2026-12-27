@@ -270,3 +270,23 @@ fn main() {
 //> one
 //>   two
 //>  0 77
+=== a pointer to a view
+fn first(line: &str) -> &str {
+    let word = line.split(" ").get(0) else "none"
+    return *word
+}
+
+fn at(words: &[&str], i: int) -> &&str from words { return words.get(i) else "nothing" }
+
+fn main() {
+    let words = ["a", "b"]
+    let mut far = at(&words, 9)
+    for i in 0..3 {
+        let word = words.get(i) else "none"
+        let other = i == 1 ? words.get(0) else "x" : "y"
+        print(word, *word == "none", other)
+        if i == 1 { far = at(&words, 1) }
+    }
+    let ages: [str: &str] = ["Ada": "36"]
+    print(first("c d"), far, at(&words, 5), ages.get("Bo") else "unknown", ages.get("Ada") else "unknown")
+}

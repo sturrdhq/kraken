@@ -263,6 +263,7 @@ fn main() {
 - **Without a type, it stays a `&str`:** `let x = "a"`, `["a", "b"]`, and `id("a")` in `fn id[T](x: T)`. So to change a text later, write `let mut out = str("")` or `let mut out: str = ""`.
 - **The other branch or item can decide too.** `known ? "none" : name` is a `str` if `name` is one, and so is `["none", name]` a `[str]`.
 - **Where the text is only read, nothing is copied:** `name == "Ada"`, `ages["Ada"]`, `names.contains("Ada")` and `when &name { "Ada" { .. } }` use the text where it is in the program. Only `names == ["Ada"]` makes the list first.
+- **A `&&str` works too, and copies nothing:** `line.split(" ").get(0) else "none"`. The text lasts as long as the program.
 - `str("Ada")` still works everywhere, and gives the same program.
 
 ### Text Over Several Lines (`"""`)

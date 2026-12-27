@@ -7212,6 +7212,12 @@ impl<'a> CGenerator<'a> {
 
     fn emit_inst(&mut self, f: &IrFunction, inst: &IrInst) {
         match inst {
+            IrInst::Const { dst, value: IrConst::StrViewPlace(text) } => {
+                let id = self.list_const_counter;
+                self.list_const_counter += 1;
+                let view = self.emit_static_const_elem(&IrConst::StrView(text.clone()));
+                writeln!(self.out, "    {{\n        static const KrStrView _kr_quoted_{id} = {view};\n        v{dst} = &_kr_quoted_{id};\n    }}").unwrap();
+            }
             IrInst::Const { dst, value } => {
                 let expr =
                     if self.map_loops.contains(dst) { "(KrMapLoop){ 0, 0 }".to_string() } else { self.emit_const(value) };
@@ -8389,6 +8395,7 @@ impl<'a> CGenerator<'a> {
                 format!("kr_strview_lit(\"{escaped}\", {}u)", s.len())
             }
             IrConst::Function(name) => c_fn_name(name),
+            IrConst::StrViewPlace(_) => unreachable!("`emit_inst` writes the text first"),
             IrConst::NumericMin(ty) => match ty {
                 Type::Int(IntType::I8) => "INT8_MIN".into(),
                 Type::Int(IntType::I16) => "INT16_MIN".into(),
@@ -14375,7 +14382,7 @@ fn analyze_fn_folding(
             }
             let candidate: Option<(LocalId, Vec<LocalId>)> = match inst {
                 IrInst::Const { dst, value }
-                    if !matches!(value, IrConst::StrView(_))
+                    if !matches!(value, IrConst::StrView(_) | IrConst::StrViewPlace(_))
                         && is_foldable_scalar(&f.locals[*dst].ty) =>
                 {
                     Some((*dst, Vec::new()))

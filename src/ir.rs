@@ -111,6 +111,8 @@ pub enum IrConst {
     Char(char),
     Bool(bool),
     StrView(String),
+    /// A pointer to a `&str` that is a constant of the program.
+    StrViewPlace(String),
     NumericMin(Type),
     NumericMax(Type),
     FloatInf(FloatType),
@@ -3941,10 +3943,18 @@ impl<'a> FnLowerer<'a> {
     ) -> Option<LocalId> {
         match &expr.kind {
             ExprKind::Format(parts) => Some(self.lower_format(parts, expected)),
-            ExprKind::Literal(text @ Literal::Str(_)) if self.is_quoted_str(expr) => {
-                let view = self.lower_literal(text, false, None);
-                Some(self.lower_own_text(view))
-            }
+            ExprKind::Literal(lit @ Literal::Str(text)) => match self.type_of_quoted(expr) {
+                None => Some(self.lower_literal(lit, false, expected)),
+                Some(Type::Str) => {
+                    let view = self.lower_literal(lit, false, None);
+                    Some(self.lower_own_text(view))
+                }
+                Some(ty) => {
+                    let dst = self.new_local("_quoted", ty);
+                    self.emit(IrInst::Const { dst, value: IrConst::StrViewPlace(text.clone()) });
+                    Some(dst)
+                }
+            },
             ExprKind::Literal(lit) => Some(self.lower_literal(lit, false, expected)),
 
             ExprKind::Ident(name) => {
@@ -4228,9 +4238,10 @@ impl<'a> FnLowerer<'a> {
         view
     }
 
-    /// Whether the checker found that the text in quotes `expr` has to be a `str`: `return "none"`.
-    fn is_quoted_str(&self, expr: &Expr) -> bool {
-        self.registry.expr_types.get(&self.key).is_some_and(|types| types.get(&expr.span) == Some(&Type::Str))
+    /// The type that the checker found for the text in quotes `expr`, if it isn't a `&str`: a `str` in `return "none"`,
+    /// or a `&&str`.
+    fn type_of_quoted(&self, expr: &Expr) -> Option<Type> {
+        self.registry.expr_types.get(&self.key)?.get(&expr.span).cloned()
     }
 
     /// A `str` of its own with the text of `view`, for `str(view)` and for `"none"` where a `str` is needed.
@@ -4374,7 +4385,7 @@ impl<'a> FnLowerer<'a> {
             return None;
         }
         match &expr.kind {
-            ExprKind::Literal(Literal::Str(_)) if self.is_quoted_str(expr) => None,
+            ExprKind::Literal(Literal::Str(_)) if self.type_of_quoted(expr).is_some() => None,
             ExprKind::Literal(lit) => self.eval_scalar_literal(lit, false, expected),
             ExprKind::Unary {
                 op: UnaryOp::Neg,

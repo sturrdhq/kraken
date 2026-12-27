@@ -1676,9 +1676,10 @@ fn main() {
 }
 "#,
     );
-    // Inserting with `m["c"] = 3` still requires owned `str`.
+    // Inserting needs a `str`, and only a text in quotes becomes one by itself.
+    check_ok("fn main() { let mut m: [str: int] = [:]; m[\"c\"] = 3 }");
     check_any_err(
-        "fn main() { let mut m: [str: int] = [:]; m[\"c\"] = 3 }",
+        "fn main() { let mut m: [str: int] = [:]; let k = \"c\"; m[k] = 3 }",
         "map_str_insert_requires_owned",
     );
     // Removing with a `&str` borrowed from the same map must still be rejected while locked.
