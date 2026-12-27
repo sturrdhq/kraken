@@ -2744,7 +2744,7 @@ impl<'a> CGenerator<'a> {
         }
         let after = if layout.has_more { end } else { end.next_multiple_of(layout.align) };
         if after < layout.size {
-            writeln!(self.out, "    uint8_t gap[{}];", layout.size - end).unwrap();
+            writeln!(self.out, "    {align}uint8_t gap[{}];", layout.size - end).unwrap();
         }
     }
 

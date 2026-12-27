@@ -10,6 +10,7 @@ extern "C" from "unions.h" {
     union number { f: f64, i: i64, bytes: [u8; 8], many: [i64; 1], on: bool, .. }
     struct partly { b: u32, a: u8, last: u8, .. }
     struct with_union { value: number, kind: i32, .. }
+    struct common { .. }
     fn poll(e: *mut event, round: i32) -> bool
     fn sum(p: *partly) -> u32
     fn hide(p: *mut partly)
@@ -63,7 +64,7 @@ fn parts() {
     let maybe: partly? = list[1].copy()
     let there = maybe else { return }
     print(sum(&copied), sum(&list[0]), sum(&there), there)
-    print(partly(..).b, with_union(..).kind)
+    print(partly(..).b, with_union(..).kind, common(..))
 }
 
 fn set(to: &mut i64, value: i64) { *to = value }

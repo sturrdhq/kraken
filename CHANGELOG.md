@@ -11,6 +11,8 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **Objective-C files** (`.m`) can be in a project on a Mac: `sources = ["mac/window.m"]` in `[c]` inside `kraken.toml`. They are built with ARC, and the frameworks that they import are linked by themselves. If a `.c` file or an `extern "C"` block uses a framework, name it: `frameworks = ["CoreGraphics"]`. On Linux, building such a project is an error that says so.
 - `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
 - **Structs of C with fields**: `struct SDL_FRect { x: f32, y: f32, w: f32, h: f32 }` in an `extern "C"` block. A program can make them, use their fields and pass them to C with `&r` and `&mut r`. The places of the fields come from the header, so nothing is copied, and a wrong field is an error that says what C has.
+- **Only the fields that a program needs**: `struct SDL_KeyboardEvent { key: u32, repeat: bool, .. }`. With `..`, C has more fields, and they are zero in a new value: `SDL_KeyboardEvent(key: 1, ..)`.
+- **Unions of C**: `union SDL_Event { type: u32, key: SDL_KeyboardEvent, .. }`. `SDL_Event(..)` makes one that is all zero, and `event.key.repeat` reads it as C does.
 - **Constants of C**: an `extern "C"` block can declare them, also macros and the values of an `enum`: `const SDL_INIT_VIDEO: u32`. The value comes from the header in every build, so nobody has to copy it. If the type doesn't fit, the message says which one does.
 - **Constants as arms of a `when`**: `when key { KEY_LEFT { left() } KEY_RIGHT { right() } _ {} }`, with constants of Kraken and of C. A name that isn't a constant is an error, and never a new variable.
 

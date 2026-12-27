@@ -281,6 +281,9 @@ impl OneStruct<'_> {
 
     /// Whether C has fields that aren't here.
     fn missing(&self, i: usize, texts: &Texts) -> Option<Diagnostic> {
+        if self.known().has_more {
+            return None;
+        }
         let name = &self.decl.name;
         let start = |message: String| Diagnostic::error(message, name.span).with_code("c-declaration");
         let is_here = |name: &str| self.fields.iter().any(|(own, ..)| own == name);

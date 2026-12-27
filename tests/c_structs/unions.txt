@@ -5,7 +5,7 @@ text typed 2
 true 5
 8
 17 17 17 partly(b: 0, a: 1, last: 7, ..)
-0 0
+0 0 common(..)
 4607182418800017408 63 false
 true true
 2 144680345676153346

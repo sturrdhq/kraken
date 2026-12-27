@@ -2104,6 +2104,7 @@ impl Analysis {
             _ => format!("{word}{}: {}", s.name, s.ty),
         };
         match s.kind {
+            Kind::Struct if self.symbols[id].is_union => format!("union {}", self.full_name(id)),
             Kind::Struct => format!("{public}struct {}", self.full_name(id)),
             Kind::Enum => format!("{public}enum {}", self.full_name(id)),
             Kind::Trait => format!("{public}trait {}", self.full_name(id)),

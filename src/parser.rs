@@ -825,6 +825,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_c_fields(&mut self, fields: &mut Vec<Field>, c: &mut CStruct) -> Result<(), ()> {
+        let mut is_said = false;
         self.skip_separators();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
             // C can use words such as `pub` and `fn` as names.
@@ -833,9 +834,9 @@ impl<'a> Parser<'a> {
                 let help = "leave it out, because this file can use all fields anyway";
                 self.error_with_help("a field of a C struct can't be `pub`", public, help);
             }
-            if let Some(more) = c.more {
+            if let Some(more) = c.more.filter(|_| !is_said) {
                 self.error("`..` comes after the last field", more);
-                return Err(());
+                is_said = true;
             }
             match self.peek_kind() {
                 TokenKind::DotDot => c.more = Some(self.bump().span),
@@ -3714,7 +3715,7 @@ fn build() -> [int] {
 extern "D" from "x.h" {}
 extern fn b()
 extern "C" from "x.h" {
-    struct S { n: i32, .. }
+    struct S { .., n: i32 }
     struct Empty {}
     struct Own {
         n: i32
@@ -3723,7 +3724,7 @@ extern "C" from "x.h" {
         pub fn: i32
         pub other: i32
     }
-    union U { a: i32, b: f32 }
+    union U {}
 }
 extern "C" from "x.h" {
     fn c() { return }
@@ -3761,12 +3762,11 @@ error: `extern` needs the language "C"
   |        ^^
   = help: write `extern "C" from "stdio.h" { ... }`
 
-error: `..` can't be used here yet
- --> main.kr:7:24
+error: `..` comes after the last field
+ --> main.kr:7:16
   |
-7 |     struct S { n: i32, .. }
-  |                        ^^
-  = help: write only `struct S`, and read its fields with a small C function
+7 |     struct S { .., n: i32 }
+  |                ^^
 
 error: a struct of C needs a field between `{` and `}`
  --> main.kr:8:5
@@ -3796,12 +3796,12 @@ error: a field of a C struct can't be `pub`
    |         ^^^
    = help: leave it out, because this file can use all fields anyway
 
-error: a `union` can't be declared here yet
+error: a union of C needs a field between `{` and `}`
   --> main.kr:16:5
    |
-16 |     union U { a: i32, b: f32 }
-   |     ^^^^^
-   = help: write only `struct U`, and read its fields with a small C function
+16 |     union U {}
+   |     ^^^^^^^^^^
+   = help: write only `union U` if the program doesn't need its fields
 
 error: a function of C has no body here
   --> main.kr:19:12
