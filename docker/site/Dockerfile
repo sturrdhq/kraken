@@ -35,6 +35,7 @@ ENV KRAKEN_HOST=0.0.0.0 \
     KRAKEN_DB_PATH=/var/lib/kraken-site.db \
     KRAKEN_BIN=/usr/local/bin/kraken \
     KRAKEN_DOWNLOAD_DIR=/app/download \
+    KRAKEN_VISITOR_HEADER=x-forwarded-for \
     KRAKEN_SANDBOX=/usr/local/bin/sandbox
 EXPOSE 8080
 # It has to start as root, because only root can give each playground job a user of its own.

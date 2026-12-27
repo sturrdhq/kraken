@@ -25,6 +25,9 @@ pub struct Config {
     pub kraken_bin: str
     pub sandbox_bin: str
     pub download_dir: str
+    // The header in which a proxy in front of the server says who the visitor is, such as `x-forwarded-for`. Only
+    // set it if that proxy replaces what visitors send themselves in this header.
+    pub visitor_header: str
     pub github: str
     pub show_help: bool
 
@@ -38,6 +41,7 @@ pub struct Config {
             kraken_bin: str(DEFAULT_KRAKEN_BIN),
             sandbox_bin: str(""),
             download_dir: str(""),
+            visitor_header: str(""),
             github: str(DEFAULT_GITHUB),
             show_help: false,
         )
@@ -45,7 +49,7 @@ pub struct Config {
 
     /// Loads configuration from environment variables (`KRAKEN_HOST`, `KRAKEN_PORT` / `PORT`,
     /// `KRAKEN_SITE_DIR`, `KRAKEN_DOCS_DIR`, `KRAKEN_DB_PATH`, `KRAKEN_BIN`, `KRAKEN_SANDBOX`, `KRAKEN_DOWNLOAD_DIR`,
-    /// `KRAKEN_GITHUB`) and applies any CLI flag overrides.
+    /// `KRAKEN_VISITOR_HEADER`, `KRAKEN_GITHUB`) and applies any CLI flag overrides.
     pub fn load(args: &[str]) -> Config fails str {
         let mut cfg = Config.defaults()
 
@@ -97,6 +101,9 @@ pub struct Config {
 
         let download_dir = os.env("KRAKEN_DOWNLOAD_DIR")
         if download_dir.is_some() { cfg.download_dir = download_dir else str("") }
+
+        let visitor_header = os.env("KRAKEN_VISITOR_HEADER")
+        if visitor_header.is_some() { cfg.visitor_header = visitor_header else str("") }
 
         let github = os.env("KRAKEN_GITHUB")
         if github.is_some() {
@@ -153,7 +160,7 @@ pub struct Config {
 }
 
 pub fn usage() -> &str {
-    return "usage: kraken-site [--host ADDR] [--port PORT] [--site-dir DIR] [--docs-dir DIR] [--db PATH] [--kraken-bin PATH] [--sandbox PATH] [--download-dir DIR] [--github URL]\n\nEnvironment variables:\n  KRAKEN_HOST      bind address (default: 127.0.0.1)\n  KRAKEN_PORT/PORT listen port (default: 8080)\n  KRAKEN_SITE_DIR  static site directory (default: site)\n  KRAKEN_DOCS_DIR  markdown docs directory (default: docs)\n  KRAKEN_DB_PATH   SQLite database path (default: kraken-site.db)\n  KRAKEN_BIN       kraken compiler path (default: kraken)\n  KRAKEN_SANDBOX   optional Linux sandbox binary path\n  KRAKEN_DOWNLOAD_DIR  folder with install.sh and the archives (default: none)\n  KRAKEN_GITHUB    repository URL for {{github}} links"
+    return "usage: kraken-site [--host ADDR] [--port PORT] [--site-dir DIR] [--docs-dir DIR] [--db PATH] [--kraken-bin PATH] [--sandbox PATH] [--download-dir DIR] [--github URL]\n\nEnvironment variables:\n  KRAKEN_HOST      bind address (default: 127.0.0.1)\n  KRAKEN_PORT/PORT listen port (default: 8080)\n  KRAKEN_SITE_DIR  static site directory (default: site)\n  KRAKEN_DOCS_DIR  markdown docs directory (default: docs)\n  KRAKEN_DB_PATH   SQLite database path (default: kraken-site.db)\n  KRAKEN_BIN       kraken compiler path (default: kraken)\n  KRAKEN_SANDBOX   optional Linux sandbox binary path\n  KRAKEN_DOWNLOAD_DIR  folder with install.sh and the archives (default: none)\n  KRAKEN_VISITOR_HEADER  header of a trusted proxy with the address of the visitor (default: none)\n  KRAKEN_GITHUB    repository URL for {{github}} links"
 }
 
 fn env_first(primary: &str, fallback: &str) -> str? {

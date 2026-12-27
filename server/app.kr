@@ -1,5 +1,5 @@
 import { Config } from "config"
-import { MOST_SHARES, Store } from "db"
+import { MOST_FOR_ONE, MOST_SHARES, Store } from "db"
 import { Downloads } from "downloads"
 import { Runner } from "runner"
 import "std/clock"
@@ -35,11 +35,24 @@ struct App {
     website: Website[AppState]
     downloads: Downloads
     state: AppState
+    visitor_header: str
 
     /// Answers one request. The website has its own routes, and its own pages for errors.
     fn answer(&self, request: &Request) -> Response {
         let download = self.downloads.answer(request)
-        return download else self.website.handle(&self.state, request, &request.peer_ip)
+        return download else self.website.handle(&self.state, request, self.visitor(request))
+    }
+
+    /// Who sent the request, for the limits of each visitor. Without a proxy, that is the other end of the
+    /// connection. Behind one, it is what the proxy says. If that isn't exactly one address, all such requests
+    /// count as one visitor.
+    fn visitor(&self, request: &Request) -> &str from request {
+        if self.visitor_header.is_empty() { return &request.peer_ip }
+        let said = request.headers.all(&self.visitor_header)
+        if said.len() != 1 || said[0].is_empty() || said[0].contains(",") {
+            return &request.peer_ip
+        }
+        return said[0]
     }
 }
 
@@ -64,7 +77,12 @@ pub struct Server {
         return Server(
             host: config.host.copy(),
             port: config.port,
-            app: App(website: website, downloads: downloads, state: state),
+            app: App(
+                website: website,
+                downloads: downloads,
+                state: state,
+                visitor_header: config.visitor_header.to_lower(),
+            ),
             indexed_sections: indexed,
         )
     }
@@ -91,6 +109,8 @@ pub struct Server {
 fn server_config() -> ServerConfig {
     let mut config = ServerConfig.standard()
     config.read_timeout_ms = 15000
+    // A program has at most 64 KiB, and in JSON each of its bytes can take up to six.
+    config.limits.body = 458752
     // `write_timeout_ms` stays at 60 s, because a download can take long over a slow connection.
     config.max_requests_per_conn = 100
     // The container has 1 GB, and two programs of visitors can take most of it. The downloads don't count here,
@@ -128,23 +148,26 @@ fn hook_read_file(state: &AppState, rel_path: &str) -> [u8]? {
     return read_safe_file(&state.site_root, &state.docs_root, rel_path)
 }
 
-fn hook_run(state: &AppState, program: &Program, _visitor: &str) -> Ran fails Trouble {
-    return try state.runner.run_program(program)
+fn hook_run(state: &AppState, program: &Program, visitor: &str) -> Ran fails Trouble {
+    return try state.runner.run_program(program, visitor)
 }
 
-fn hook_format(state: &AppState, program: &Program, _visitor: &str) -> Formatted fails Trouble {
-    return try state.runner.format_program(program)
+fn hook_format(state: &AppState, program: &Program, visitor: &str) -> Formatted fails Trouble {
+    return try state.runner.format_program(program, visitor)
 }
 
 fn hook_search(state: &AppState, words: &str, _visitor: &str) -> [Found] fails Trouble {
     return state.store.search_docs(words) else _ { fail Trouble.Broken }
 }
 
-fn hook_save(state: &AppState, snippet: &Snippet, _visitor: &str) -> str fails Trouble {
+fn hook_save(state: &AppState, snippet: &Snippet, visitor: &str) -> str fails Trouble {
     let now_sec = current_time_sec(state)
-    let full = state.store.is_full(now_sec) else _ { fail Trouble.Broken }
-    if full { fail Trouble.Busy }
-    return state.store.save_share(snippet, now_sec) else _ { fail Trouble.Broken }
+    let saved = state.store.save_share(snippet, visitor, now_sec) else _ { fail Trouble.Broken }
+    return when saved {
+        Id(id) { id }
+        Full { fail Trouble.Busy }
+        TooMany { fail Trouble.TooMany }
+    }
 }
 
 fn hook_load(state: &AppState, id: &str) -> Snippet? fails Trouble {
@@ -382,8 +405,8 @@ test "a full store answers 503, and has room again later" {
         program: Program(file: str("a.kr"), code: str("fn main() {}\n")),
         expires: 1700000100,
     )
-    for _ in 0..MOST_SHARES {
-        srv.app.state.store.save_share(&snippet, 1700000000) else err {
+    for i in 0..MOST_SHARES {
+        srv.app.state.store.save_share(&snippet, &f"{i}", 1700000000) else err {
             assert(false, &err)
             return
         }
@@ -392,6 +415,44 @@ test "a full store answers 503, and has room again later" {
     assert(post_json(&srv, "/api/share", text).status == Status.ServiceUnavailable)
     srv.app.state.clock_override = 1700000100
     assert(post_json(&srv, "/api/share", text).status == Status.Created)
+}
+
+test "only the header of the proxy says who the visitor is" {
+    let mut srv = make_test_server() else { return }
+    let mut request = request_for(Method.Get, "/")
+    request.peer_ip = str("172.18.0.1")
+    add_header(&mut request, "x-forwarded-for", "1.2.3.4")
+    add_header(&mut request, "x-real-ip", "6.6.6.6")
+    assert(srv.app.visitor(&request) == "172.18.0.1")
+
+    srv.app.visitor_header = str("x-forwarded-for")
+    assert(srv.app.visitor(&request) == "1.2.3.4")
+    add_header(&mut request, "x-forwarded-for", "6.6.6.6, 1.2.3.4")
+    assert(srv.app.visitor(&request) == "172.18.0.1")
+    assert(srv.app.visitor(&request_for(Method.Get, "/")) == &request_for(Method.Get, "/").peer_ip)
+}
+
+test "a visitor with too many shared programs gets 429, and odd requests get 400" {
+    let mut srv = make_test_server() else { return }
+    srv.app.visitor_header = str("x-forwarded-for")
+    let share = "{\"file\":\"a.kr\",\"code\":\"fn main() {}\\n\",\"other\":[[0],{}]}"
+    for i in 0..MOST_FOR_ONE + 1 {
+        let mut request = request_for(Method.Post, "/api/share")
+        add_header(&mut request, "content-type", "application/json")
+        add_header(&mut request, "x-forwarded-for", "1.2.3.4")
+        request.body = to_bytes(share)
+        let status = srv.app.answer(&request).status
+        assert(status == (i < MOST_FOR_ONE ? Status.Created : Status.TooManyRequests))
+    }
+    assert(post_json(&srv, "/api/share", share).status == Status.Created)
+    for bad in [
+        "{\"file\":\"a.kr\",\"code\":\"a\\u0000b\"}",
+        "{\"file\":\"a.kr\"}",
+        "{\"file\":\"a.kr\",\"code\":1}",
+        "[]",
+    ] {
+        assert(post_json(&srv, "/api/share", bad).status == Status.BadRequest, bad)
+    }
 }
 
 test "playground run and fmt APIs execute real kraken compiler" {

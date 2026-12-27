@@ -24,6 +24,8 @@ const say = {
   holds: () => 'This link holds the whole program in the URL, so it does not expire.',
   holdsByHand: () => 'Copy the link above. It holds the whole program and does not expire.',
   failed: 'Could not reach the playground server to create a temporary link.',
+  many: 'You have too many temporary links at the moment. New ones work when an older one expires.',
+  full: 'There is no room for more temporary links at the moment. Try again later.',
   big: 'This program is too large to share (limit is 64 KB or 5,000 lines).',
   loaded: end => `Shared snippet loaded. This link works until ${end}.`,
   gone: 'This shared snippet has expired or does not exist. Temporary links are deleted automatically once they expire.',
@@ -252,7 +254,8 @@ const store = async () => {
     }),
     signal: AbortSignal.timeout?.(15000),
   }).catch(() => null)
-  if (answer?.status === 429 || answer?.status === 503) throw say.busy
+  if (answer?.status === 429) throw say.many
+  if (answer?.status === 503) throw say.full
   if (answer?.status === 413) throw say.big
   const saved = answer?.ok ? await answer.json().catch(() => null) : null
   if (!isId(saved?.id) || !Number.isFinite(saved.expires)) throw say.failed

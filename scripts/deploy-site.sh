@@ -25,6 +25,15 @@ case ${1:-} in
         ;;
 esac
 
+# Everybody can look up later what is online, and nothing goes there that nobody has reviewed.
+changed=$(git status --porcelain -- Cargo.toml Cargo.lock src stdlib server site docs docker scripts ':!*__pycache__*')
+if [ -n "$changed" ]; then
+    echo "error: commit this first:" >&2
+    echo "$changed" >&2
+    exit 1
+fi
+echo "commit $(git rev-parse --short HEAD)"
+
 python3 -B scripts/build-docs.py --check
 if [ $stage = probe ]; then
     scripts/build-downloads.sh linux-x64

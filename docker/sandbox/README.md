@@ -98,8 +98,9 @@ resource limits. If one of them is missing, the sandbox does not run the job.
 
 ## Results on the real Pier server
 
-`scripts/pier-probe.sh --deploy` ran these tests there once, on 24 December 2026,
-and the project was deleted afterwards.
+On 27 December 2026, all 104 tests passed there, with the task system of `d9cdaff0`. The
+numbers below are from 24 December 2026, when `scripts/pier-probe.sh --deploy` ran the first
+42 tests there.
 
 - The server has an x86-64 processor and Linux 6.8.
 - Landlock is on, at version 4. That version cannot limit signals, so only the
@@ -133,5 +134,5 @@ through in one form:
   again and outlive a sandbox that was killed, or use memory that no limit counts.
 
 All threads of a job share its limits for memory and CPU time, and a job has the lowest
-priority, so many threads don't take the processor from the server. Each task has 8 MB of
-address space for its stack, so a program can have about 40 tasks at once.
+priority, so many threads don't take the processor from the server. On the real server, a
+program could have 1,444 waiting tasks at once before its memory was full.
