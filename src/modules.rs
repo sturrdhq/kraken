@@ -116,7 +116,8 @@ impl Project {
             let Library { name, version, uses: Some(uses), .. } = &self.libraries[library] else { continue };
             for kind in list.kinds().into_iter().filter(|kind| !uses.contains(kind)) {
                 let Some(found) = list.reaches.iter().find(|found| found.kind == kind) else { continue };
-                let place = Span::new(found.places[0], found.places[0]);
+                let place = found.places.first().copied().unwrap_or_default();
+                let place = Span::new(place, place);
                 let message = format!("`kraken.lock` doesn't say that `{name}` {version} can reach {}", kind.shown());
                 let help = "run `kraken add`, which asks before it changes that";
                 errors.push(Diagnostic::error(message, place).with_code("library-reach").with_help(help));

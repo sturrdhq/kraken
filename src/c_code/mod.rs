@@ -52,6 +52,9 @@ pub struct Settings {
     pub frameworks: Vec<String>,
     /// The error for each part that only a Mac can build.
     pub only_on_a_mac: Vec<Diagnostic>,
+    /// Every entry that brings C code into the program, and where it is, for `kraken reach`: `the library sqlite3` and
+    /// `kraken.toml:7:9`.
+    pub entries: Vec<(String, String)>,
 }
 
 /// For every Objective-C file. With modules, clang writes into the object file which frameworks it uses, and the

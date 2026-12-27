@@ -201,7 +201,8 @@ pub fn needs(root: PathBuf, text: &str, word: &str) -> Result<(Option<Version>, 
     let path = root.join(FILE);
     let (toml, mistake) = parse(text);
     let mistake = mistake.map(|mistake| too_new(text, &toml, Kind::FromGit(word)).unwrap_or(*mistake));
-    let mut reader = Reader { toml: &toml, mistakes: Vec::from_iter(mistake), kind: Kind::FromGit(word), is_library: true };
+    let file = SourceFile::new(path.display().to_string(), text);
+    let mut reader = Reader { toml: &toml, file: &file, mistakes: Vec::from_iter(mistake), kind: Kind::FromGit(word), is_library: true };
     let version = reader.table("package").and_then(|package| reader.string(package, "version")).and_then(|(text, _)| Version::parse(text));
     let needs = reader.table("dependencies").map(|table| reader.dependencies(&root, table)).unwrap_or_default();
     if reader.mistakes.is_empty() { Ok((version, needs)) } else { Err(in_file(root, path, text, reader.mistakes)) }
@@ -261,10 +262,11 @@ fn read(root: PathBuf, text: &str, kind: Kind) -> Result<Manifest, Problem> {
         return Err(in_file(root, path, text, vec![mistake]));
     }
     let is_library = kind != Kind::Project || is_library(&root, &toml);
+    let file = SourceFile::new(shown.clone(), text);
     let mut mistakes = Vec::from_iter(mistake.map(|mistake| *mistake));
     let mut settings = None;
     if mistakes.is_empty() {
-        let mut reader = Reader { toml: &toml, mistakes, kind, is_library };
+        let mut reader = Reader { toml: &toml, file: &file, mistakes, kind, is_library };
         settings = reader.settings(&root);
         mistakes = reader.mistakes;
         mistakes.sort_by_key(|mistake| mistake.span.start);
@@ -487,6 +489,7 @@ struct Settings<'a> {
 /// Looks for the settings in the tables, and collects everything that is wrong with them.
 struct Reader<'a> {
     toml: &'a [Table],
+    file: &'a SourceFile,
     mistakes: Vec<Diagnostic>,
     kind: Kind<'a>,
     /// Also for a project that is a library itself.
@@ -678,6 +681,7 @@ impl<'a> Reader<'a> {
     /// What `[c]` says about the C code in a program.
     fn c_settings(&mut self, root: &Path, table: &'a Table) -> c_code::Settings {
         self.check_keys(table, "c", &["link", "sources", "include", "folders", "frameworks"]);
+        let mut entries = Vec::new();
         let mut link = Vec::new();
         for (name, span) in self.strings(table, "link") {
             let short = name.strip_prefix("lib").unwrap_or(name).split('.').next().unwrap_or(name);
@@ -687,6 +691,7 @@ impl<'a> Reader<'a> {
                 self.mistakes.push(mistake.with_help(help.unwrap_or("write a name such as `\"sqlite3\"`".to_string())));
             }
             link.push(name.to_string());
+            entries.push((format!("the library {name}"), self.file.place(span.start)));
         }
         let on_a_mac = |message: String, span: Span| {
             Diagnostic::error(message, span).with_code("only-on-a-mac").with_help("`kraken check` works on every computer")
@@ -704,6 +709,7 @@ impl<'a> Reader<'a> {
             }
             only_on_a_mac.push(on_a_mac(format!("the framework `{name}` is a part of macOS, so this can only be built on a Mac"), span));
             frameworks.push(name.to_string());
+            entries.push((format!("the framework {name}"), self.file.place(span.start)));
         }
         let mut paths = |key: &str, is_folder: bool| {
             let mut found = Vec::new();
@@ -726,12 +732,15 @@ impl<'a> Reader<'a> {
                 } else if !is_folder && c_code::is_objective_c(&path) {
                     only_on_a_mac.push(on_a_mac(format!("`{shown}` is Objective-C, which can only be built on a Mac"), span));
                 }
+                if !is_folder {
+                    entries.push((shown.to_string(), self.file.place(span.start)));
+                }
                 found.push(path);
             }
             found
         };
         let [sources, include, folders] = [("sources", false), ("include", true), ("folders", true)].map(|(key, is_folder)| paths(key, is_folder));
-        c_code::Settings { link, sources, include, folders, frameworks, only_on_a_mac }
+        c_code::Settings { link, sources, include, folders, frameworks, only_on_a_mac, entries }
     }
 
     fn check_entry(&mut self, root: &Path, entry: &str, span: Span) {
