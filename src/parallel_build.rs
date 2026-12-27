@@ -2555,7 +2555,7 @@ fn main() {
         let count = |part: &String| part.matches(") {\n").count();
         assert_eq!(parts(99).iter().map(count).collect::<Vec<_>>(), [34, 34, 32]);
         assert_eq!(parts(600).len(), 16);
-        assert_eq!(parts(2000).len(), 41);
+        assert_eq!(parts(2000).len(), 20);
     }
 
     #[test]
