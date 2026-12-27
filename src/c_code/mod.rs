@@ -6,13 +6,15 @@
 
 mod compare;
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{env, fs, process, thread};
+use std::{env, fs, iter, process, thread};
 
 use crate::codegen_c::clang_version_string;
 use crate::diagnostics::{Failure, to_json};
@@ -194,7 +196,7 @@ fn build_source(source: &Path, settings: &Settings, release: bool) -> Result<Pat
     let language = if is_objective_c(source) { OBJECTIVE_C } else { &[] };
     flags.extend(level.iter().chain(apart).chain(language).map(|flag| flag.to_string()));
     let shown = source.display().to_string();
-    let object = Object::new(&flags, &shown)?;
+    let object = Object::new(&flags, &shown, source.parent())?;
     if let Some(path) = object.find() {
         return Ok(path);
     }
@@ -224,24 +226,53 @@ pub fn try_objective_c(folder: &Path) -> Result<(), String> {
 /// How long before clang started a file must have changed last. Some systems only write down every other second.
 const SETTLED: Duration = Duration::from_secs(2);
 
+/// The variables with more folders for clang to look in, separated by `:`.
+const MORE_FOLDERS: &[&str] = &["CPATH", "C_INCLUDE_PATH", "OBJC_INCLUDE_PATH"];
+
+/// Other variables that change what clang makes of a file.
+const FOR_CLANG: &[&str] = &["SDKROOT", "MACOSX_DEPLOYMENT_TARGET"];
+
+/// Where clang looks before `/usr/include`, and where libraries that somebody has built by hand are installed.
+const BEFORE_SYSTEM: &str = "/usr/local/include";
+
+/// In a list, the start of a line with a header that clang didn't read, but that has the name of one that it read.
+const SAME_NAME: &str = "same-name";
+
 /// Where the cache keeps a compiled C file, and a list of all files that clang read for it, each with its size and
-/// time, because a header can change as well.
+/// times, because a header can change as well. Another header with the same name is in the list too: if a new one
+/// appears, clang may find that one first.
+///
+/// One change isn't seen: `__has_include("x.h")` in C, if `x.h` appears later. Clang doesn't say what it looked for.
 struct Object {
     /// How the names of both files start.
     start: PathBuf,
+    /// Where clang looks before the folders of the system: the one of the file itself, the ones in `include`, and the
+    /// ones that it knows without Kraken.
+    folders: Vec<String>,
 }
 
 impl Object {
     /// `what` is everything that decides what is in it, apart from the flags and the files that clang reads.
-    fn new(flags: &[String], what: &str) -> Result<Object, String> {
+    /// `folder` is the one of a file in the project.
+    fn new(flags: &[String], what: &str, folder: Option<&Path>) -> Result<Object, String> {
         let mut key = Sha256::new();
         let here = env::current_dir().unwrap_or_default();
-        let parts = [clang_version_string()?, &here.to_string_lossy(), what];
-        for part in parts.into_iter().chain(flags.iter().map(String::as_str)) {
+        // The number is for the form of the list.
+        let parts = ["2", clang_version_string()?, &here.to_string_lossy(), what];
+        let variables: Vec<String> = MORE_FOLDERS.iter().chain(FOR_CLANG).map(|name| {
+            format!("{name}={}", env::var_os(name).unwrap_or_default().to_string_lossy())
+        }).collect();
+        for part in parts.into_iter().chain(flags.iter().chain(&variables).map(String::as_str)) {
             key.update(part.as_bytes());
             key.update(b"\0");
         }
-        Ok(Object { start: cache::folder()?.join(format!("c-{}", key.hex_digest())) })
+        let mut folders: Vec<String> = flags.iter().filter_map(|flag| flag.strip_prefix("-I")).map(as_clang_writes).collect();
+        let more = MORE_FOLDERS.iter().filter_map(env::var_os).collect::<Vec<_>>();
+        let more = more.iter().flat_map(env::split_paths);
+        let more = folder.map(Path::to_path_buf).into_iter().chain(more);
+        folders.extend(more.map(|folder| as_clang_writes(&folder.display().to_string())));
+        folders.push(BEFORE_SYSTEM.to_string());
+        Ok(Object { start: cache::folder()?.join(format!("c-{}", key.hex_digest())), folders })
     }
 
     fn list(&self) -> PathBuf {
@@ -258,10 +289,54 @@ impl Object {
 
     /// The object of an earlier build, if no file has changed since.
     fn find(&self) -> Option<PathBuf> {
-        let is_same = |line: &str| line.split_once(' ').is_some_and(|(about, file)| About::new(file).is_some_and(|now| now.text() == about));
         let list = fs::read_to_string(self.list()).ok()?;
         let object = self.made_from(&list);
-        (cache::has(&self.list()) && cache::has(&object) && list.lines().all(is_same)).then_some(object)
+        if !cache::has(&self.list()) || !cache::has(&object) {
+            return None;
+        }
+        let (mut files, mut known) = (Vec::new(), HashSet::new());
+        for line in list.lines() {
+            match line.split_once(' ')? {
+                (SAME_NAME, file) => _ = known.insert(file),
+                (about, file) if About::new(file)?.text == about => files.push(file),
+                _ => return None,
+            }
+        }
+        self.same_names(&files).iter().all(|file| known.contains(file.as_str())).then_some(object)
+    }
+
+    /// The headers that have the name of one of these files, in the folders where clang could find them for it:
+    /// `a/x/y.h` for `b/x/y.h`.
+    fn same_names(&self, files: &[&str]) -> BTreeSet<String> {
+        // Such as `x/y.h`. Nothing for a header of the system.
+        let in_project = |file: &str| {
+            let names = self.folders.iter().filter_map(|folder| match folder.as_str() {
+                "." => (!file.starts_with('/')).then_some(file),
+                folder => file.strip_prefix(folder)?.strip_prefix('/'),
+            });
+            names.max_by_key(|name| name.len()).map(str::len).map(|len| file.len() - len)
+        };
+        // For `#include "y.h"`, clang looks in the folder of the file with this line first.
+        let mut folders: BTreeSet<&str> = self.folders.iter().map(String::as_str).collect();
+        folders.extend(files.iter().filter(|file| in_project(file).is_some()).filter_map(|file| Some(file.rsplit_once('/')?.0)));
+        let mut inside: HashMap<String, Vec<&str>> = HashMap::from([("..".to_string(), folders.iter().copied().collect())]);
+        for folder in &folders {
+            let names = fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.file_name());
+            // On many disks, `Num.h` and `num.h` are the same file.
+            let names = names.filter_map(|name| Some(name.into_string().ok()?.to_lowercase()));
+            names.for_each(|name| inside.entry(name).or_default().push(folder));
+        }
+        let mut found = BTreeSet::new();
+        for file in files {
+            let name = in_project(file).map_or_else(|| name_in_system(file), |start| file[start..].into());
+            // What is written in C can be any end of it.
+            for end in iter::successors(Some(&*name), |end| Some(end.split_once('/')?.1)) {
+                let first = end.split('/').next().unwrap_or(end).to_lowercase();
+                let others = inside.get(&first).into_iter().flatten().map(|folder| format!("{folder}/{end}"));
+                found.extend(others.filter(|other| other != file && Path::new(other).is_file()));
+            }
+        }
+        found
     }
 
     /// Compiles it. The inner error is what clang says about mistakes.
@@ -311,28 +386,52 @@ impl Object {
     fn list_of(&self, files: &[String], started: SystemTime) -> Option<String> {
         // The files with the small functions are in the cache folder too, and only there while clang reads them.
         let files = files.iter().filter(|file| Path::new(file).parent() != self.start.parent());
-        let line = |file: &String| {
-            let about = About::new(file)?;
-            (about.changed + SETTLED < started).then(|| format!("{} {file}\n", about.text()))
-        };
-        files.map(line).collect()
+        let files: Vec<&str> = files.map(String::as_str).collect();
+        let about = |file: &str| About::new(file).filter(|about| about.changed + SETTLED < started);
+        let read = files.iter().map(|file| Some(format!("{} {file}\n", about(file)?.text)));
+        // A new one may have appeared after clang looked for it.
+        let others = self.same_names(&files).into_iter().map(|file| about(&file).map(|_| format!("{SAME_NAME} {file}\n")));
+        read.chain(others).collect()
     }
+}
+
+/// A folder as it is in the names of the files that clang has read: without `./` at the start. An empty one is the
+/// current folder, which is `.` here and nothing in those names.
+fn as_clang_writes(mut folder: &str) -> String {
+    while let Some(rest) = folder.strip_prefix("./") {
+        folder = rest.trim_start_matches('/');
+    }
+    if folder.is_empty() { ".".to_string() } else { folder.trim_end_matches('/').to_string() }
+}
+
+/// How a header of the system is written in C: `sys/types.h` for `/usr/include/sys/types.h`, and `Metal/Metal.h` for
+/// `/Library/Frameworks/Metal.framework/Headers/Metal.h`.
+fn name_in_system(file: &str) -> Cow<'_, str> {
+    if let Some((framework, inside)) = file.rsplit_once(".framework/")
+        && let Some((_, name)) = inside.split_once("Headers/")
+    {
+        return format!("{}/{name}", framework.rsplit('/').next().unwrap_or(framework)).into();
+    }
+    file.rsplit_once("/include/").map_or(file, |(_, name)| name).into()
 }
 
 /// What shows that a file has changed.
 struct About {
-    size: u64,
+    /// Its size, the time of its content, the time of the last change of any kind, and its number on the disk. A
+    /// program can set the time of the content back, but not the other one.
+    text: String,
+    /// The later one of both times.
     changed: SystemTime,
 }
 
 impl About {
     fn new(file: &str) -> Option<About> {
         let about = fs::metadata(file).ok()?;
-        Some(About { size: about.len(), changed: about.modified().ok()? })
-    }
-
-    fn text(&self) -> String {
-        format!("{}:{}", self.size, self.changed.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos())
+        let since = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let content = about.modified().ok()?;
+        let any = UNIX_EPOCH + Duration::new(about.ctime().try_into().unwrap_or(0), about.ctime_nsec().try_into().unwrap_or(0));
+        let text = format!("{}:{}:{}:{}", about.len(), since(content), since(any), about.ino());
+        Some(About { text, changed: content.max(any) })
     }
 }
 
@@ -364,8 +463,36 @@ impl CParts {
         }
     }
 
-    /// The error for a linker that didn't find something of C. Nothing if it is about something else.
+    /// Each C file of the project, after the object that was made of it.
+    fn sources(&self) -> impl Iterator<Item = (&PathBuf, &PathBuf)> {
+        // They are the last objects.
+        let first = self.objects.len().saturating_sub(self.settings.sources.len());
+        self.objects[first..].iter().zip(&self.settings.sources)
+    }
+
+    /// What the linker says, with `mac/window.m` in place of the name that it has in the cache.
+    pub fn with_file_names(&self, message: &str) -> String {
+        let mut message = message.to_string();
+        for (object, source) in self.sources() {
+            let (Some(folder), Some(name)) = (object.parent(), object.file_name()) else {
+                continue;
+            };
+            let (folder, name) = (folder.display(), name.to_string_lossy());
+            // On macOS, the linker writes the real path of a folder such as `/var/folders`.
+            for written in [format!("/private{folder}/{name}"), format!("{folder}/{name}"), name.to_string()] {
+                message = message.replace(&written, &source.display().to_string());
+            }
+        }
+        message
+    }
+
+    /// The error for a linker that didn't find something of C, or found a second `main` in it. Nothing if it is about
+    /// something else.
     pub fn explain(&self, message: &str) -> Option<Failure> {
+        if let Some(failure) = self.explain_main(message) {
+            return Some(failure);
+        }
+        let message = &self.with_file_names(message);
         let has = |forms: &[String]| forms.iter().any(|form| message.contains(form));
         let is_missing = |name: &str| {
             has(&[format!("library '{name}' not found"), format!("cannot find -l{name}:"), format!("not found for -l{name}")])
@@ -381,7 +508,7 @@ impl CParts {
             return Some(Failure::new("c-link", format!("the framework `{name}` wasn't found")).with_help(help));
         }
         let is_undefined = |name: &str| {
-            has(&[format!("\"_{name}\", referenced"), format!("`{name}'"), format!("undefined symbol: {name}\n")])
+            has(&[format!("\"_{name}\", referenced"), format!("undefined reference to `{name}'"), format!("undefined symbol: {name}\n")])
         };
         let missing: Vec<&(String, String)> = self.functions.iter().filter(|(name, _)| is_undefined(name)).collect();
         let Some((_, header)) = missing.first() else {
@@ -397,6 +524,32 @@ impl CParts {
             Some(name) => format!("add its framework to `kraken.toml`: `frameworks = [\"{name}\"]` in `[c]`"),
             None => "add its library to `link`, or its C file to `sources`, in `[c]` inside `kraken.toml`".to_string(),
         };
+        Some(Failure::new("c-link", message).with_help(help))
+    }
+
+    /// The error for C files that have a `main` as well, as in each project of Xcode.
+    fn explain_main(&self, message: &str) -> Option<Failure> {
+        let mut is_after = false;
+        let about_main = message.lines().filter(|line| {
+            let is_start = line.contains("duplicate symbol '_main'") || line.trim_end().ends_with("duplicate symbol: main");
+            is_after = is_start || is_after && line.starts_with([' ', '>']);
+            is_after || line.contains("in function `main'") || line.contains("multiple definition of `main'")
+        });
+        let about_main: Vec<&str> = about_main.collect();
+        if !about_main.iter().any(|line| line.contains("duplicate symbol") || line.contains("multiple definition")) {
+            return None;
+        }
+        // The name of an object is in no other one, but `n.c` is also in `main.c`.
+        let is_named = |object: &Path| {
+            let name = object.file_name().unwrap_or_default().to_string_lossy();
+            about_main.iter().any(|line| line.contains(&*name))
+        };
+        let names = self.sources().filter(|(object, _)| is_named(object));
+        let names: Vec<String> = names.map(|(_, source)| format!("`{}`", source.display())).collect();
+        let (last, others) = names.split_last()?;
+        let (files, have) = if others.is_empty() { (last.clone(), "has") } else { (format!("{} and {last}", others.join(", ")), "have") };
+        let message = format!("{files} {have} a `main` too, but the program starts in the one of Kraken");
+        let help = "give it another name, or take the file out of `sources` in `[c]` inside `kraken.toml`";
         Some(Failure::new("c-link", message).with_help(help))
     }
 
@@ -457,6 +610,33 @@ impl Drop for Temporary {
 mod tests {
     use super::*;
 
+    /// The words of lld, which is the linker of some systems.
+    #[test]
+    fn only_a_second_main_is_one() {
+        let sources = ["c/a.c", "c/b.c", "c/m.c"].map(PathBuf::from).to_vec();
+        let objects = ["/k/c-1.o", "/k/c-2.o", "/k/c-3.o"].map(PathBuf::from).to_vec();
+        let parts = CParts { objects, settings: Settings { sources, ..Settings::default() }, ..CParts::default() };
+        let twice = |name: &str, files: [&str; 2]| {
+            let [a, b] = files.map(|file| format!(">>> defined at x.c\n>>>            {file}:({name})\n"));
+            format!("ld.lld: error: duplicate symbol: {name}\n{a}{b}\n")
+        };
+        let menu = twice("main_menu", ["/k/c-1.o", "/k/c-2.o"]);
+        assert!(parts.explain_main(&menu).is_none());
+        let both = menu + &twice("main", ["/k/c-3.o", "/tmp/program.o"]);
+        let failure = parts.explain_main(&both).expect("a second main");
+        assert_eq!(failure.message, "`c/m.c` has a `main` too, but the program starts in the one of Kraken");
+    }
+
+    #[test]
+    fn folders_as_clang_writes_them() {
+        for (folder, want) in [
+            ("src", "src"), ("./src/", "src"), (".//src", "src"), ("././a/../b", "a/../b"), ("/usr/include//", "/usr/include"),
+            ("", "."), (".", "."), ("./", "."), ("..", ".."), ("./..", ".."), (".hidden", ".hidden"),
+        ] {
+            assert_eq!(as_clang_writes(folder), want, "{folder}");
+        }
+    }
+
     #[test]
     fn a_rule_for_make_gives_the_files() {
         let rule = "tmp_c_1.o: /tmp/a.c \\\n  my\\ folder/b.h /usr/include/zlib.h \\\n  x$$y.h\n";
@@ -466,7 +646,7 @@ mod tests {
 
     #[test]
     fn a_file_that_changes_during_a_build_is_not_in_a_list() {
-        let object = Object { start: PathBuf::from("/cache/c-1") };
+        let object = Object { start: PathBuf::from("/cache/c-1"), folders: Vec::new() };
         let file = env::temp_dir().join(format!("kraken_c_list_{}.h", process::id()));
         fs::write(&file, "int f(void);\n").unwrap();
         let name = file.to_str().unwrap().to_string();
