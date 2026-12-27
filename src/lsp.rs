@@ -13464,6 +13464,11 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
             let found = hover(&format!("{}{more}", generic(body)));
             assert!(found.ends_with(want), "{body}: {found}");
         }
+        let default = "fn read[T = [int]](n: T?) -> T { return n else read(none) }\nfn main() {\n    BODY\n}\n";
+        let shown = |body: &str| hover(&default.replace("BODY", body));
+        assert!(shown("let |a = read(none)").contains("let a: [int]"));
+        assert!(shown("let a = re|ad(none)").contains("fn read[T = [int]](n: T?) -> T"));
+        assert!(shown("let a: str = re|ad(none)").ends_with("`T` is `str`."));
         // Inside the type itself, "`A` is `A`" says nothing, but "`A` is `B`" does.
         let again = hover(&GENERIC.replace("self.flip()", "self.fl|ip()"));
         assert!(again.ends_with("-> Pair[B, A]\n```"), "{again}");

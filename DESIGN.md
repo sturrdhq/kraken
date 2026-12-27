@@ -301,6 +301,7 @@ log(f"listening on {port}")               // for a parameter that is a `&str`
 - **Numbers, `bool`, `char` and text** can be shown, and pointers to them, exactly as `print` writes them. Anything else is an error: `` cannot put `User` in formatted text ``. An optional needs its `else` first: `{port else 80}`.
 - **The values are only read,** from left to right, so `name` still has its value afterwards. As in `print`, a later value can't change an earlier one: `f"{s} {change(&mut s)}"` is refused.
 - **As an argument for a `&str`,** `log(f"...")` is short for `log(&f"...")`. The text is freed at the end of the statement, so a function can't return it as a `&str`, and `let s: &str = f"..."` is an error. Write `let s = f"..."`.
+- **Behind a text that is there already,** use `out.push_str(f"{name},")`. That writes the values right into `out` and makes no text in between.
 - Plain `"..."` stays plain: braces mean nothing in it.
 
 ### Optionals (`T?` and `none`)
@@ -571,6 +572,7 @@ fn main() {
 ```
 
 - **Working out the types.** Kraken uses the arguments first, then the type the result is expected to have, then literals: `Stack(items: [1, 2])`, `let s: Stack[str] = Stack.new()`. When none of these decide it, write the type: `Stack[int].new()`, `make[int]()`, `box.with[str](x)`, `Tree[int].Empty`. The expected type also counts for a call before `try` or `else`: `let xs: [int] = load(path) else { return }`.
+- **Defaults.** A function can say what a type parameter is if nothing else decides it: `fn parse[T = Json](text: &str) -> T fails ParseError`. A default can't use another type parameter, and a struct or an enum has none.
 - **Methods** can use the type's own `T`, and can add type parameters of their own: `fn with[U](self, u: U) -> Pair[T, U] from self, u`.
 - **Names.** A type parameter can't have the name of a type, or repeat one from the type around it.
 - **What `T` can do.** There are no constraints to write. The body can use anything on a `T`, such as `<`, `+` or `T.max`, and each type that is used has to support it. If one doesn't, the error points at that line and says which type and which call led there.
@@ -685,6 +687,38 @@ kraken panic: list index out of bounds: index 5, len 2
 - **The exit code** isn't 0 if there was any panic, also if the program went on to its end.
 - **It costs almost nothing.** A check has only the address of its place, and only a check that fails uses it. In a program that starts tasks, the code that closes everything after a panic is beside the normal code and only runs then.
 - Where the mistake is expected, use a form that gives `none` instead: `xs.get(i)`, `m.get(key)`, `s.slice(a, b)`, `xs.slice(a, b)` or `a.checked_add(b)`.
+
+### JSON (`std/json`)
+
+`json.parse` reads text into the type that is expected, and `json.stringify` writes a value. A struct needs no code for it:
+
+```kraken
+import "std/json"
+
+struct Team { name: str, users: [User] }
+
+struct User { user_id: int, name: str, role: str? }
+
+fn main() {
+    let text = "{\"name\": \"Core\", \"users\": [{\"user_id\": 7, \"name\": \"Ada\"}]}"
+    let team: Team = json.parse(text) else err {
+        print(err.to_text())
+        return
+    }
+    print(team.users[0].role else "guest")
+    print(json.stringify(&team))
+}
+```
+
+- **Which types.** Structs, lists, maps, arrays, optionals, text, `char`, `bool`, every number and `Json`, in any combination. The key of a map is a `str` or a whole number. A type that has no JSON is an error when compiling, and the error names the field: functions, `Mutex`, C pointers, `T??`, and for now other enums, `BTreeMap`, `Set` and `Deque`. A `&str` or another pointer can be written, but not read.
+- **Without a type**, as in `let value = json.parse(text) else { return }`, the result is a `Json`, which can hold everything.
+- **`none` for any mistake.** In a function that gives a `User?`, that is `return json.parse(text) else { return none }`. A plain `else` never comes after an optional of a call that can fail, so the type here is `User`, and `null` is a mistake too. After `try` or `else err`, the type is `User?`, and `null` gives `none`. That is also so for a `Json?`; it used to be a `Json` with `null` in it.
+- **Reading is strict.** Names have to be the same to the letter. A field that is missing is an error, unless its type is a `T?`. Then it is `none`, and so is `null`. The same name twice is an error, also in a map. Members that the struct doesn't have are skipped, but they have to be right JSON too. `7.0` is a whole number, and `7.5` isn't. A number that doesn't fit in the type is an error.
+- **A mistake** gives a `ParseError` with the place: `users[3].age: expected a number, found "x" (line 1, column 84)`. What a stranger wrote is cut after 40 characters, and control characters are shown as `\u000a`.
+- **Writing** puts the fields in the order of the struct. An empty optional is `null`, and so are `nan` and infinite numbers. The members of a map can come in another order in each run. Sorting them would cost two to three times the work. A `BTreeMap` will be the way to a fixed order, as soon as it has JSON. `json.pretty` writes the same over several lines.
+- **Private fields.** JSON shows and sets every field. So it only works where the program could also write `User(..)` itself, or in a generic function that is called from there.
+- **Levels.** Text can have at most 128 arrays and objects inside each other. A struct that contains itself can be written up to 5,000 levels deep; more is a panic.
+- **What it costs.** The compiler writes a function for each type that is read or written, so nothing about the type has to be found out while the program runs. Types that never become JSON add nothing.
 
 ### Channels (`std/sync`)
 

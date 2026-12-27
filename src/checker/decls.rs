@@ -1,5 +1,6 @@
 use super::consts::Consts;
 use super::generics::{Origin, Template, Templates, Version, type_params_of, wrong_count};
+use super::json::PrivateInJson;
 use super::library::{Calls, InVersion};
 use super::traits::Traits;
 use super::*;
@@ -62,6 +63,10 @@ pub(super) struct ProgramChecker<'p> {
     /// whose item does.
     pub(super) settled_sites: HashSet<Span>,
     pub(super) open_sites: HashSet<Span>,
+    /// What `Findings::private_in_json` has for each version.
+    pub(super) private_in_json: Vec<(String, PrivateInJson)>,
+    /// How much code the compiler has made itself, in bytes.
+    pub(super) made_code: usize,
 }
 
 impl<'p> ProgramChecker<'p> {
@@ -383,6 +388,7 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         self.check_type_params(&f.type_params, owner_params);
+        self.check_type_defaults(f, owner_params);
         if !self.is_generic(f) {
             self.record_signature(f);
         } else if key == "main" {

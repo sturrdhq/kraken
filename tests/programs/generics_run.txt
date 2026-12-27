@@ -1466,3 +1466,83 @@ fn main() {
 //> 0
 //> no box: below 0
 //> end: stop
+
+=== defaults_of_type_parameters
+struct Node { n: int }
+
+// The default only counts if nothing else says what `T` is.
+fn read[T = Node](text: &str, value: T?) -> T fails str { return value else { fail str(text) } }
+
+fn list[T = str]() -> [T] { return [] }
+
+fn second[A, B = [Node]](a: A) -> B? { return none }
+
+fn pass[T](value: T?) -> T fails str { return try read("inner", value) }
+
+fn node() -> Node fails str { return try read("no node", none) }
+
+fn sum(numbers: [u8]) -> int { return numbers.len() as int }
+
+fn main() {
+    let a = read("a", Node(n: 1)) else { return }
+    let b = read("b", 5) else { return }
+    let c: bool = read("c", none) else true
+    let d = read[char]("d", 'd') else { return }
+    print(a, b, c, d, pass("e") else { return })
+    let mut texts = list()
+    texts.push(str("x"))
+    let mut numbers: [int] = list()
+    numbers.push(3)
+    print(texts, numbers, sum(list()))
+    let mut nodes = second(1) else [Node(n: 7)]
+    nodes.push(Node(n: 8))
+    print(nodes, second[int, str](1) else str("none"))
+    let last = node() else err {
+        print(err)
+        return
+    }
+    print(last)
+}
+//> Node(n: 1) 5 true d e
+//> ["x"] [3] 0
+//> [Node(n: 7), Node(n: 8)] none
+//> no node
+
+=== an_optional_before_a_plain_else
+struct Box[T] {
+    item: T
+
+    fn read(text: &str) -> Box[T] fails str { return Box(item: try own(text)) }
+
+    fn other[U](&self, text: &str) -> U? { return own(text) else { return none } }
+}
+
+fn read[T](text: &str, made: T) -> T fails str {
+    if text == "" { fail str("empty") }
+    return made
+}
+
+fn own[T = int](text: &str) -> T fails str { fail f"nothing in {text}" }
+
+fn given(text: &str) -> int? { return read(text, 7) else { return none } }
+
+fn typed(text: &str) -> str? { return own(text) else { return none } }
+
+fn boxed(text: &str) -> Box[str]? { return Box.read(text) else { return none } }
+
+struct Both { a: int?, b: str? }
+
+fn main() {
+    print(given("x"), given(""), typed("x"), boxed("x") == none, Box(item: 1).other[u8]("x"))
+    let a: float? = read("", 1.5) else 2.5
+    let b = Both(a: read("x", 1) else 2, b: read("x", str("b")) else { return })
+    print(a, b)
+    let c: str? = own("c") else err {
+        print(err)
+        return
+    }
+    print(c)
+}
+//> 7 none none true none
+//> 2.5 Both(a: 1, b: "b")
+//> nothing in c

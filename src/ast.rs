@@ -161,6 +161,7 @@ impl TestDecl {
             is_auto: false,
             name: Ident::new(Self::fn_key(index), self.name.span),
             type_params: Vec::new(),
+            type_defaults: Vec::new(),
             owner: None,
             has_self: false,
             params: Vec::new(),
@@ -240,6 +241,9 @@ pub struct FnDecl {
     pub name: Ident,
     /// The `T` in `fn first[T](...)`. A method can also use the ones of its type.
     pub type_params: Vec<Ident>,
+    /// The `Json` in `fn parse[T = Json](...)`, with the place of its parameter in `type_params`. It counts if
+    /// nothing else decides the type.
+    pub type_defaults: Vec<(usize, TypeExpr)>,
     /// The struct or enum this function is written inside, if any.
     pub owner: Option<String>,
     /// True if the first parameter is `self`, `&self` or `&mut self`.

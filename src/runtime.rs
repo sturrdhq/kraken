@@ -1840,18 +1840,95 @@ KR_MIN_MAX(kr_max_f64, double, uint64_t, &, fmax)
 #define KR_FMT_MOST 64u
 #define KR_FMT_SPEC_MOST 360u
 
+/* The 8 digits of a number, one in each byte, with the first digit in the lowest one. */
+KR_UNUSED static inline uint64_t kr_eight_digits(uint32_t number) {
+    uint64_t v = (uint64_t)(number % 10000u) << 32 | number / 10000u;
+    uint64_t hundreds = ((v * 10486u) >> 20) & UINT64_C(0x0000007f0000007f);
+    v = (v - 100u * hundreds) << 16 | hundreds;
+    uint64_t tens = ((v * 103u) >> 10) & UINT64_C(0x000f000f000f000f);
+    return (v - 10u * tens) << 8 | tens;
+}
+
+typedef uint64_t KrTwoLongs __attribute__((vector_size(16)));
+typedef uint32_t KrFourWords __attribute__((vector_size(16)));
+typedef uint16_t KrEightHalves __attribute__((vector_size(16)));
+
+/* Two numbers below 10^8 as 16 digits, each from 0 to 9. */
+KR_UNUSED static inline KrTwoLongs kr_sixteen_digits(uint32_t upper, uint32_t lower) {
+    /* Each step splits all parts in two. The upper half of a part is first in the text, so it goes to the lower bits. */
+    const uint64_t split = (UINT64_C(10000) << 32) - 1u;
+    KrTwoLongs all = {((uint64_t)upper << 32) - upper / 10000u * split, ((uint64_t)lower << 32) - lower / 10000u * split};
+    KrFourWords words = (KrFourWords)all;
+    words = (words << 16) - ((words * 10486u) >> 20) * ((100u << 16) - 1u);
+    KrEightHalves halves = (KrEightHalves)words;
+    halves = (halves << 8) - ((halves * 103u) >> 10) * ((10u << 8) - 1u);
+    return (KrTwoLongs)halves;
+}
+
+KR_UNUSED static inline void kr_fmt_eight_digits(uint32_t number, uint8_t* out) {
+    uint64_t text = kr_eight_digits(number) | UINT64_C(0x3030303030303030);
+    memcpy(out, &text, 8);
+}
+
+/* `number` is below 10^16. */
+KR_UNUSED static inline void kr_fmt_sixteen_digits(uint64_t number, uint8_t* out) {
+    KrTwoLongs text = kr_sixteen_digits((uint32_t)(number / 100000000u), (uint32_t)(number % 100000000u));
+    text |= UINT64_C(0x3030303030303030);
+    memcpy(out, &text, 16);
+}
+
+/* Up to 8 digits, without zeros at the start. It always writes 8 bytes. */
+KR_UNUSED static inline size_t kr_fmt_short(uint32_t v, uint8_t* out) {
+    if (v < 10u) {
+        out[0] = (uint8_t)('0' + v);
+        return 1;
+    }
+    uint64_t digits = kr_eight_digits(v);
+    size_t zeros = (size_t)__builtin_ctzll(digits) / 8u;
+    digits = (digits | UINT64_C(0x3030303030303030)) >> 8u * zeros;
+    memcpy(out, &digits, 8);
+    return 8u - zeros;
+}
+
+/* `out` needs room for 24 bytes. */
+KR_UNUSED static size_t kr_fmt_u64(uint64_t v, uint8_t* out) {
+    if (v < 100000000u) return kr_fmt_short((uint32_t)v, out);
+    if (v < UINT64_C(10000000000000000)) {
+        size_t n = kr_fmt_short((uint32_t)(v / 100000000u), out);
+        kr_fmt_eight_digits((uint32_t)(v % 100000000u), out + n);
+        return n + 8u;
+    }
+    size_t n = kr_fmt_short((uint32_t)(v / UINT64_C(10000000000000000)), out);
+    kr_fmt_sixteen_digits(v % UINT64_C(10000000000000000), out + n);
+    return n + 16u;
+}
+
+KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) {
+    if (v >= 0) return kr_fmt_u64((uint64_t)v, out);
+    out[0] = '-';
+    return 1u + kr_fmt_u64(0u - (uint64_t)v, out + 1);
+}
+
+/* v / 10^16. That is v / 2^16 / 5^16, and the second part is a multiplication by 2^165 / 5^16, rounded up. The compiler
+ * would call a function that takes much longer. */
+KR_UNUSED static inline kr_u128 kr_without_sixteen_digits(kr_u128 v) {
+    const uint64_t high = UINT64_C(0xe69594bec44de15b);
+    const uint64_t low = UINT64_C(0x4c2ebe687989a9b4);
+    v >>= 16;
+    uint64_t a = (uint64_t)(v >> 64);
+    uint64_t b = (uint64_t)v;
+    kr_u128 upper = (kr_u128)a * low;
+    kr_u128 lower = (kr_u128)b * high;
+    kr_u128 middle = (((kr_u128)b * low) >> 64) + (uint64_t)upper + (uint64_t)lower;
+    return ((kr_u128)a * high + (upper >> 64) + (lower >> 64) + (middle >> 64)) >> 37;
+}
+
 KR_UNUSED static size_t kr_fmt_u128(kr_u128 v, uint8_t* out) {
-    uint8_t digits[40];
-    size_t at = sizeof(digits);
-    /* Dividing 64 bits is much faster than dividing 128. */
-    for (; v > UINT64_MAX; v /= 10) digits[--at] = (uint8_t)('0' + (int)(v % 10));
-    uint64_t rest = (uint64_t)v;
-    do {
-        digits[--at] = (uint8_t)('0' + rest % 10u);
-        rest /= 10u;
-    } while (rest > 0);
-    memcpy(out, digits + at, sizeof(digits) - at);
-    return sizeof(digits) - at;
+    if (v <= UINT64_MAX) return kr_fmt_u64((uint64_t)v, out);
+    kr_u128 upper = kr_without_sixteen_digits(v);
+    size_t n = kr_fmt_u128(upper, out);
+    kr_fmt_sixteen_digits((uint64_t)v - (uint64_t)upper * UINT64_C(10000000000000000), out + n);
+    return n + 16u;
 }
 
 KR_UNUSED static size_t kr_fmt_i128(kr_i128 v, uint8_t* out) {
@@ -1861,7 +1938,7 @@ KR_UNUSED static size_t kr_fmt_i128(kr_i128 v, uint8_t* out) {
 }
 
 KR_UNUSED static size_t kr_fmt_u128_zpad(kr_u128 v, size_t width, uint8_t* out) {
-    uint8_t digits[40];
+    uint8_t digits[KR_FMT_MOST];
     size_t dlen = kr_fmt_u128(v, digits);
     size_t pad = width > dlen ? width - dlen : 0u;
     if (pad > 0) memset(out, '0', pad);
@@ -1898,14 +1975,6 @@ KR_UNUSED static size_t kr_fmt_i128_hex(kr_i128 v, bool upper, size_t width, uin
     return 1u + kr_fmt_u128_hex(-(kr_u128)v, upper, inner, out + 1);
 }
 
-KR_UNUSED static inline size_t kr_fmt_u64(uint64_t v, uint8_t* out) {
-    return kr_fmt_u128(v, out);
-}
-
-KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) {
-    return kr_fmt_i128(v, out);
-}
-
 KR_UNUSED static inline size_t kr_fmt_text(const char* text, uint8_t* out) {
     size_t len = strlen(text);
     memcpy(out, text, len);
@@ -1924,7 +1993,9 @@ KR_UNUSED static size_t kr_fmt_float_prec(double v, int prec, uint8_t* out) {
 }
 
 KR_UNUSED static inline size_t kr_fmt_bool(bool b, uint8_t* out) {
-    return kr_fmt_text(b ? "true" : "false", out);
+    memcpy(out, b ? "true" : "fals", 4);
+    out[4] = 'e';
+    return b ? 4u : 5u;
 }
 
 /* Writes one character as UTF-8 and returns how many bytes it took, 1 to 4. */

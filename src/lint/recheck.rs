@@ -625,6 +625,7 @@ fn without_bodies(project: &Project, kept: &HashSet<Place>, gone: &HashSet<Place
                     is_auto: f.is_auto,
                     name: f.name.clone(),
                     type_params: f.type_params.clone(),
+                    type_defaults: f.type_defaults.clone(),
                     owner: f.owner.clone(),
                     has_self: f.has_self,
                     params: f.params.clone(),
