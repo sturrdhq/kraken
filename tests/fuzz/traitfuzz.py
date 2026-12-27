@@ -159,8 +159,9 @@ def functions(t, made=False):
 class Version:
     """The text with some functions in traits. `at` finds the place in the first text for a place in this one. With `shared`, each trait and
     `impl` stands next to its function or type, and only functions before that place come together in a trait. splitfuzz.py uses that.
-    `limits` is the share of functions that are also called through a generic function."""
-    def __init__(self, t, r, methods=False, share=1.0, wrong=False, shared=None, limits=0, lost=False):
+    `limits` is the share of functions that are also called through a generic function. Those in `bad` have a `from` that can't be true. They
+    get no body in the trait, because a call of such a function has errors of its own."""
+    def __init__(self, t, r, methods=False, share=1.0, wrong=False, shared=None, limits=0, lost=False, bad=()):
         self.t, self.r, self.methods, self.out, self.src, self.exact, self.size = t, r, methods, [], [], [], 0; self.starts = []
         self.new = not methods and not wrong and not lost and shared is None   # these versions also have what came with step 2b of the traits
         fs, self.ends = functions(t, r if self.new else None); fs = [f for f in fs if r.random() < share and not (methods and (f.owner or f.type in PLAIN)) and (methods or not f.of_field)]
@@ -176,7 +177,7 @@ class Version:
                 k = self.moved[f.name][1:]
                 if k in self.signs: continue
                 share = 1 if sum(self.moved[g.name][2] == k[1] for g in group) > 1 else .6; self.signs[k] = [f.with_self(x, share, r) for x in f.rest], f.with_self(f.after, share, r)
-                if r.random() < .3: self.given[k] = r.choice(['given', 'given', 'own'])
+                if r.random() < .3 and not any(g.name in bad for g in group if self.moved[g.name][2] == k[1]): self.given[k] = r.choice(['given', 'given', 'own'])
         # A `&str` is a type of its own and not a pointer to a `str`, so it doesn't fit in a `&T`.
         self.limited = {self.moved[f.name][1:]: f for f in fs if r.random() < limits and f.type != 'str'} if limits and not methods else {}
         self.lost = [] if lost else None; self.never = False; self.extra = []; types = {}; self.own = set(); self.wrapped = set(); more = limits and not methods and not wrong and not lost and shared is None
@@ -488,7 +489,8 @@ def one(K, D, seed, source, methods):
         got = without_gap(v, got); a = {(l, plain(re.sub(rf'\b{v.me[l]}\b', 'self', m) if l in v.me else m, v.names)) for l, _, m in want}; b = {(v.at(l, c), plain(m, v.names)): l for l, c, m in got}; n['versions'] += 1; n['moved'] += len(v.moved); n['together'] += v.many; n['limited'] += len(v.limited); n['wrapped'] += len(v.wrapped); n['own'] += len(v.own)
         if a == set(b): os.remove(g); return
         l, m = min(a ^ set(b)); seen.append((source, m)); bad.append(f'{seed} ANOTHER ANSWER for {of[l]}, line {l} of {f}.kr' + (f' and line {b[l, m]}' if (l, m) in b else '') + f' of {g}: only the {"second" if (l, m) in b else "first"} has "{m}"')
-    for k in range(VERSIONS): compare(Version(t, r, methods, [1, .5, .8][k % 3], limits=[0, .7, 1][k % 3]), f'{f}_{k}.kr', first)
+    no_source = {of[l] for l, _, m in first if ' cannot hold a borrow from ' in m}
+    for k in range(VERSIONS): compare(Version(t, r, methods, [1, .5, .8][k % 3], limits=[0, .7, 1][k % 3], bad=no_source), f'{f}_{k}.kr', first)
     good = [i for i in programs if i not in refused]
     while good:   # one error can hide another
         t2, _ = base(source, r, good, programs); again, wrong = answer(K, f + '_run.kr', t2, ())
