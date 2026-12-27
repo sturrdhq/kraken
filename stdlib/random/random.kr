@@ -130,17 +130,17 @@ fn to_bool(bits: u64) -> bool { return bits >> 63 == 1 }
 /// 2^64 can't be divided evenly by most counts. So a few of the bits are left out, and then every result has exactly
 /// the same chance. Daniel Lemire found this way. It needs the slow `%` only if the bits are close to those.
 fn below[S: Source](source: &mut S, count: u64) -> u64 {
-    let mut product = source.next() as u128 * count as u128
-    if product as u64 < count {
+    let mut bits = source.next()
+    if bits.wrapping_mul(count) < count {
         let left_out = 0u64.wrapping_sub(count) % count
-        while product as u64 < left_out { product = source.next() as u128 * count as u128 }
+        while bits.wrapping_mul(count) < left_out { bits = source.next() }
     }
-    return upper(product, count)
+    return upper(bits, count)
 }
 
-/// The upper half of `product`, which is some number of 64 bits times `count`. So it is always below `count`. The
-/// compiler writes this function itself, to promise that to clang, which then leaves out the check in `swap`.
-fn upper(product: u128, count: u64) -> u64 { return (product >> 64) as u64 }
+/// The upper half of `bits * count`. It is always below `count`, because `bits` is below 2^64. The compiler writes this
+/// function itself, to promise that to clang, which then leaves out the check in `swap`.
+fn upper(bits: u64, count: u64) -> u64 { return (bits as u128 * count as u128 >> 64) as u64 }
 
 fn pick_from[S: Source, T](source: &mut S, items: &[T]) -> &T? from items {
     if items.is_empty() { return none }

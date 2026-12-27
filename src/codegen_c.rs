@@ -10715,13 +10715,17 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             ),
 
             RANDOM_STEP => "    return kr_random_step();".to_string(),
+            // `bits` is below 2^64, so `bits * count` is below 2^64 * `count`, and the upper half of that is below `count`.
+            // Only if `count` is 0, both are 0. So the promise is true for all numbers. clang doesn't find that out itself,
+            // and with it, `items.swap(i, below(.., i + 1))` needs no check. A debug build has no promise and all checks.
             RANDOM_UPPER => format!(
-                "\
-    uint64_t upper = (uint64_t)(v{} >> 64);
-    __builtin_assume(upper < v{});
+                "    uint64_t upper = (uint64_t)((kr_u128)v{bits} * v{count} >> 64);
+#if defined(__OPTIMIZE__)
+    __builtin_assume(upper < v{count} || v{count} == 0);
+#endif
     return upper;",
-                p(0),
-                p(1)
+                bits = p(0),
+                count = p(1)
             ),
 
             // ---- std/clock ----
@@ -12219,7 +12223,8 @@ fn escape(name: &str) -> String {
 
 /// The function of the library that `kr_random_step` stands for.
 const RANDOM_STEP: &str = "std/random::step";
-/// The function of the library that promises clang that its result is below `count`.
+/// The function of the library that promises clang that its result is below `count`. Only `below` in `std/random` calls it,
+/// and programs can't.
 const RANDOM_UPPER: &str = "std/random::upper";
 
 /// The function of `runtime/text.h` that a function of the library stands for.
@@ -16468,6 +16473,9 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         let with_tasks = c_of(&["random", "sync"], "print(random.int(1, 6))\n sync.yield_now()");
         assert!(with_tasks.contains("return kr_random_step();") && with_tasks.contains("#define KR_RANDOM_TASKS 1"));
         assert!(KRAKEN_RANDOM_H.contains("KrRandomState* state = kr_random_place(kr_random_moved);"));
+        // Without `-O`, there is no promise, and `swap` keeps its check.
+        let promise = "#if defined(__OPTIMIZE__)\n    __builtin_assume(upper < v1 || v1 == 0);\n#endif\n";
+        assert_eq!((alone.matches(promise).count(), alone.matches("__builtin_assume(upper").count()), (1, 1));
     }
 
     /// An own `string` of a type gives back all memory that it takes, also after a crash. So does an error that a `try`
