@@ -55,6 +55,9 @@ const ABOUT_BORROWS: &[&str] = &[
 const ABOUT_COPIES: &[&str] =
     &["move-out-of-container", "move-through-pointer", "use-after-conditional-move", "use-after-move"];
 
+/// How deep the types of a version can be nested if it is still checked with the limits of the functions that lead to it.
+const MAX_NESTING_WITHIN: usize = 8;
+
 /// The code for storing a borrow for too long in a type that is only known by its limits.
 pub(super) const STORE_BY_LIMIT: &str = "store-by-limit";
 
@@ -275,20 +278,20 @@ impl<'p> ProgramChecker<'p> {
         let certain = self.diagnostics.iter().filter(|d| is_certain(d, stand_ins));
         let reported: Vec<Span> = certain.chain(&self.by_limits).map(|d| d.span).collect();
         // By the limits, because each function has the same stand-in for a `T`.
-        let mut known: HashMap<String, HashMap<String, Body>> = HashMap::new();
+        let mut known: HashMap<String, Known> = HashMap::new();
         for (template, called) in all {
             let limited = self.limited_in(&template);
             self.registry.limit(limited);
             let text = |limit: &Limit| format!("{}: {:?}", limit.name, limit.of_trait);
             let mut limits: Vec<String> = self.registry.limits_in(&template).iter().map(text).collect();
             limits.sort();
-            let bodies = known.entry(limits.join(", ")).or_default();
+            let known = known.entry(limits.join(", ")).or_default();
             for (at, key) in called {
                 if self.over_limit.is_some() {
                     break;
                 }
                 self.within = Some(template.clone());
-                let found = self.misfit(&key, bodies, &reported, &mut Vec::new(), &mut HashSet::new());
+                let found = self.misfit(&key, known, &reported);
                 self.within = None;
                 if let Some(found) = found {
                     let error = self.beyond_limits(&template, &key, &found, at);
@@ -300,40 +303,46 @@ impl<'p> ProgramChecker<'p> {
         (self.in_types, self.in_versions, self.over_limit) = kept;
     }
 
-    /// The first mistake in the version `key`, or in what it calls, that is one because of the limits around it. `path`
-    /// has the functions on the way there.
-    fn misfit(
-        &mut self,
-        key: &str,
-        bodies: &mut HashMap<String, Body>,
-        reported: &[Span],
-        path: &mut Vec<String>,
-        seen: &mut HashSet<String>,
-    ) -> Option<Diagnostic> {
-        let template = self.registry.written_from.get(key)?.clone();
-        // A function that calls itself with a longer type each time has no end.
-        if path.contains(&template) || !seen.insert(key.to_string()) {
-            return None;
+    /// The first mistake in the version `start`, or in what it calls, that is one because of the limits around it.
+    fn misfit(&mut self, start: &str, known: &mut Known, reported: &[Span]) -> Option<Diagnostic> {
+        let mut seen = HashSet::new();
+        // The versions on the way, and how many of the ones that each calls were looked at.
+        let mut path: Vec<(String, usize)> = Vec::new();
+        let mut next = Some(start.to_string());
+        loop {
+            if let Some(key) = next.take()
+                && !known.right.contains(&key)
+                && !seen.contains(&key)
+            {
+                if !known.bodies.contains_key(&key) {
+                    let body = self.check_within(&key, reported);
+                    known.bodies.insert(key.clone(), body);
+                }
+                let has_one = known.bodies[&key].found.is_some().then_some(&key);
+                if let Some(wrong) = known.wrong.get(&key).or(has_one).cloned() {
+                    let on_the_way = path.into_iter().map(|(key, _)| key).chain([key]);
+                    known.wrong.extend(on_the_way.map(|key| (key, wrong.clone())));
+                    return known.bodies[&wrong].found.clone();
+                }
+                seen.insert(key.clone());
+                path.push((key, 0));
+            }
+            let Some((key, looked_at)) = path.last_mut() else { break };
+            next = known.bodies[key.as_str()].called.get(*looked_at).cloned();
+            *looked_at += 1;
+            if next.is_none() {
+                path.pop();
+            }
         }
-        if !bodies.contains_key(key) {
-            let body = self.check_within(key, &template, reported);
-            bodies.insert(key.to_string(), body);
-        }
-        let Body { found, called } = &bodies[key];
-        if found.is_some() {
-            return found.clone();
-        }
-        let called = called.clone();
-        path.push(template);
-        let found = called.iter().find_map(|key| self.misfit(key, bodies, reported, path, seen));
-        path.pop();
-        found
+        known.right.extend(seen);
+        None
     }
 
     /// Checks the body of the version `key` with the limits of the function that it is called in.
-    fn check_within(&mut self, key: &str, template: &str, reported: &[Span]) -> Body {
-        let Some(v) = self.waiting.remove(key) else { return Body::default() };
+    fn check_within(&mut self, key: &str, reported: &[Span]) -> Body {
+        let Some(template) = self.registry.written_from.get(key) else { return Body::default() };
         let own = self.registry.limits_in(template);
+        let Some(v) = self.waiting.remove(key) else { return Body::default() };
         let is_open = |param: &str| !own.iter().any(|limit| limit.name == param);
         let limited = |name: &str| self.registry.limited.contains(name);
         let gets_one = v.env.iter().any(|(param, ty)| is_open(param) && self.registry.mentions_one_of(ty, &limited));
@@ -341,7 +350,9 @@ impl<'p> ProgramChecker<'p> {
         let code = v.decl.span;
         let is_wrong = reported.iter().any(|at| code.start <= at.start && at.end <= code.end);
         let mut body = Body::default();
-        if gets_one && !is_wrong {
+        // A function that calls itself with a longer type each time has no end.
+        let is_deep = v.env.values().any(|ty| self.registry.nesting(ty) > MAX_NESTING_WITHIN);
+        if gets_one && !is_wrong && !is_deep {
             let before = self.diagnostics.len();
             self.check_function(&v.decl, &v.env);
             let of_types = |name: &&String| {
@@ -448,6 +459,17 @@ impl<'p> ProgramChecker<'p> {
             }
         }
     }
+}
+
+/// What is known about the versions that functions with the same limits lead to. It doesn't depend on the function that
+/// asks first.
+#[derive(Default)]
+struct Known {
+    bodies: HashMap<String, Body>,
+    /// The versions without a mistake, in themselves and in everything that they lead to.
+    right: HashSet<String>,
+    /// The versions that lead to one with a mistake, and which one that is.
+    wrong: HashMap<String, String>,
 }
 
 /// What the check of a body with the limits around it says.
