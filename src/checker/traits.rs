@@ -26,8 +26,8 @@ pub(super) struct Traits<'p> {
     /// The functions with a mistake after a `from`, as `Circle.name` and `Shape.name`. What they borrow from isn't
     /// known then.
     pub(super) wrong_from: HashSet<String>,
-    /// The functions of an `impl` whose trait has a `from` for them. They can repeat it, also if the type can't hold a
-    /// borrow: `fn read(text: &str) -> Self from text` for `int`.
+    /// The functions of an `impl` whose trait has a `from` for a result with a `Self`. They can repeat it, also if the
+    /// type can't hold a borrow: `fn read(text: &str) -> Self from text` for `int`.
     pub(super) repeated_from: HashSet<Span>,
 }
 
@@ -253,7 +253,10 @@ impl<'p> ProgramChecker<'p> {
         for f in &i.functions {
             let name = crate::names::without_impl(&f.name.name);
             if let Some(of) = t.functions.iter().find(|of| of.name.name == name) {
-                if !of.return_from.is_empty() || !of.error_from.is_empty() {
+                let has_self = |ty: &Option<TypeExpr>| ty.as_ref().is_some_and(TypeExpr::mentions_self);
+                if !of.return_from.is_empty() && has_self(&of.return_type)
+                    || !of.error_from.is_empty() && has_self(&of.error_type)
+                {
                     self.traits.repeated_from.insert(f.span);
                 }
                 functions.entry(name.to_string()).or_insert_with(|| f.name.name.clone());

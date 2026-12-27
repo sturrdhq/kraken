@@ -2224,6 +2224,8 @@ struct Walker {
     cannot_move: HashSet<SymbolId>,
     /// The parameters of each function, without `self`.
     params_of: HashMap<SymbolId, Vec<SymbolId>>,
+    /// The functions that have a body. In a trait, not all of them do.
+    with_body: HashSet<SymbolId>,
     /// Every parameter, by its file and where its name starts.
     params_at: HashMap<(usize, usize), SymbolId>,
     /// The type parameters that can be used here, innermost last.
@@ -2769,8 +2771,25 @@ impl Walker {
                 Some(parent) => Some(&self.symbols[parent].children),
                 None => built_in_name(&ty).and_then(|name| self.built_in.get(name)),
             };
-            if let Some(id) = all.and_then(|all| all.iter().find(is_it).copied()) {
+            let found = all.and_then(|all| all.iter().find(is_it).copied());
+            let is_given = self.with_body.contains(&wanted);
+            // The function that the type has itself can be a different one. Then the trait uses its own.
+            let found = found.filter(|&id| {
+                !is_given
+                    || self.symbols[id].of_trait.is_some()
+                    || self.is_same_kind(id, wanted, &ty.fill(&types))
+            });
+            if let Some(id) = found {
                 self.symbols[id].stands_for.push(wanted);
+            } else if is_given {
+                match (parent, built_in_name(&ty)) {
+                    (Some(parent), _) => self.symbols[parent].children.push(wanted),
+                    (None, Some(name)) => {
+                        let all = self.built_in.entry(name.to_string()).or_default();
+                        all.push(wanted);
+                    }
+                    (None, None) => {}
+                }
             }
         }
     }
@@ -3113,7 +3132,7 @@ impl Walker {
 
     fn type_param_of(&self, ty: &Ty) -> Option<SymbolId> {
         match ty {
-            Ty::Named(name) => self.type_param(name),
+            Ty::Named(name) | Ty::TypeName(name, _) => self.type_param(name),
             _ => None,
         }
     }
@@ -3146,6 +3165,9 @@ impl Walker {
             declared.push(param_id);
         }
         self.block_ends.pop();
+        if f.has_body() {
+            self.with_body.insert(id);
+        }
         declared.drain(..usize::from(f.has_self).min(declared.len()));
         self.params_of.insert(id, declared);
         let params = params
@@ -4746,7 +4768,11 @@ impl Walker {
         }
         if let Some(id) = self.type_param(name) {
             self.use_symbol(id, span);
-            return Ty::Unknown;
+            // Without a limit, nobody knows what `T.make()` is.
+            return match self.symbols[id].limits.is_empty() {
+                true => Ty::Unknown,
+                false => Ty::TypeName(name.to_string(), Vec::new()),
+            };
         }
         if name != PROBE && !BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name) {
             self.unknown_name(name, span);
@@ -5004,7 +5030,44 @@ impl Walker {
             params.extend(self.symbols[parent].type_params.iter().cloned());
         }
         known.extend(params.iter().cloned().zip(given.into_iter().flatten()));
+        if symbol
+            .parent
+            .is_some_and(|id| self.symbols[id].kind == Kind::Trait)
+        {
+            known.insert(SELF.to_string(), self.type_called(owner));
+        }
         (params, known)
+    }
+
+    /// The type of a value, also if only its name is there: `Stack[T]` for the `Stack` in `Stack.new()`.
+    fn type_called(&self, ty: &Ty) -> Ty {
+        let Ty::TypeName(name, args) = ty.target() else {
+            return ty.target().clone();
+        };
+        let params = self
+            .types
+            .get(name)
+            .map(|&id| &self.symbols[id].type_params);
+        match params.filter(|params| !params.is_empty()) {
+            Some(params) if args.is_empty() => {
+                Ty::Generic(name.clone(), params.iter().map(|p| Ty::named(p)).collect())
+            }
+            Some(_) => Ty::Generic(name.clone(), args.clone()),
+            None => Ty::named(name),
+        }
+    }
+
+    /// Whether the function `id` of the type `owner` has the types that the one in a trait asks for.
+    fn is_same_kind(&self, id: SymbolId, in_trait: SymbolId, owner: &Ty) -> bool {
+        let (own, wanted) = (&self.symbols[id], &self.symbols[in_trait]);
+        let types = Types::from([(SELF.to_string(), owner.clone())]);
+        let mut params = own.params.iter().zip(&wanted.params);
+        own.receiver == wanted.receiver
+            && own.params.len() == wanted.params.len()
+            && own.type_params.len() == wanted.type_params.len()
+            && (!own.type_params.is_empty()
+                || own.ty == wanted.ty.fill(&types)
+                    && params.all(|((_, own), (_, wanted))| *own == wanted.fill(&types)))
     }
 
     /// The type of a call to a function or variant with these arguments.
@@ -5498,13 +5561,16 @@ impl Walker {
             self.change(root, expr, "add to");
         }
         let owner = owner.0.target().clone();
-        let stands_for_it = |s: &Symbol| s.name == name.name && s.stands_for.contains(&wanted);
+        let stands_for_it = |id: SymbolId| {
+            let s = &self.symbols[id];
+            id == wanted || s.name == name.name && s.stands_for.contains(&wanted)
+        };
         let all = match owner.parts().and_then(|(owner, _)| self.types.get(owner)) {
             Some(&parent) => Some(&self.symbols[parent].children),
             None => built_in_name(&owner).and_then(|name| self.built_in.get(name)),
         };
         let mut all = all.into_iter().flatten().copied();
-        let of_impl = all.find(|&id| stands_for_it(&self.symbols[id]));
+        let of_impl = all.find(|&id| stands_for_it(id));
         // In generic code, only the limit says that there is one.
         let has_limit = || {
             let param = self.type_param_of(&owner)?;
@@ -7114,7 +7180,10 @@ pub(crate) mod tests {
                 crate::names::name_functions(i);
             }
         }
-        let functions: Vec<&FnDecl> = named.items.iter().flat_map(Item::functions).collect();
+        let mut functions: Vec<&FnDecl> = named.items.iter().flat_map(Item::functions).collect();
+        // What a trait gives to a type has its code in the trait.
+        let in_traits: Vec<FnDecl> = named.items.iter().flat_map(given_in).collect();
+        functions.extend(&in_traits);
         // The compiler has no name for a pointer into a map. `loop_variables_match_the_compiler` looks
         // at those.
         let in_maps = names_in_map_loops(src);
@@ -7125,12 +7194,27 @@ pub(crate) mod tests {
         for lowered in &module.functions {
             let (name, args) = split_name(&lowered.name);
             let full_name = |f: &&&FnDecl| match &f.owner {
+                Some(owner) if owner == SELF => name.ends_with(&format!(".{}", f.name.name)),
                 Some(owner) => format!("{owner}.{}", f.name.name) == name,
                 None => f.name.name == name,
             };
             let f = functions.iter().find(full_name).expect(&lowered.name);
             let params = type_params_around(&analysis, f, f.owner.clone());
-            let types: Types = params.map(|p| p.name.clone()).zip(args).collect();
+            let mut names: Vec<String> = params.map(|p| p.name.clone()).collect();
+            let mut args = args;
+            if f.owner.as_deref() == Some(SELF) {
+                // `Self` is one of its type parameters, and the brackets of `Pair[int]` belong to the type.
+                names.retain(|name| name != SELF);
+                let of_type = args.len() - names.len();
+                let owner = name.split('.').next().unwrap_or_default().to_string();
+                let of_type: Vec<Ty> = args.drain(..of_type).collect();
+                names.push(SELF.to_string());
+                args.push(match of_type.is_empty() {
+                    true => Ty::named(&owner),
+                    false => Ty::Generic(owner, of_type),
+                });
+            }
+            let types: Types = names.into_iter().zip(args).collect();
             let mut seen: HashMap<&str, usize> = HashMap::new();
             for s in &analysis.symbols {
                 let inside = f.span.start <= s.span.start && s.span.end <= f.span.end;
@@ -7154,6 +7238,21 @@ pub(crate) mod tests {
             }
         }
         Some(out)
+    }
+
+    /// The functions with a body in a trait, called as every type has them, with `Self` in front.
+    fn given_in(item: &Item) -> Vec<FnDecl> {
+        let Item::Trait(t) = item else {
+            return Vec::new();
+        };
+        let with_body = t.functions.iter().filter(|f| f.has_body());
+        let named = with_body.map(|f| {
+            let mut f = f.clone();
+            f.name.name = crate::names::name_in_trait(&t.name.name, &f.name.name);
+            f.owner = Some(SELF.to_string());
+            f
+        });
+        named.collect()
     }
 
     /// The type parameters of a function, and those of the type or the `impl` around it.
@@ -7775,6 +7874,37 @@ pub(crate) mod tests {
         let full_name = |s: &Symbol| match s.parent {
             Some(parent) => format!("{}.{}", symbols[parent].name, s.name),
             None => s.name.clone(),
+        };
+        // The code of what a trait gives to its types is only in the trait: `Shape.twice` for `Circle.Shape@::twice`.
+        let mut given: Vec<(String, String)> = Vec::new();
+        for item in &program.items {
+            let Item::Trait(t) = item else { continue };
+            let names = given_in(item).into_iter().map(|f| f.name.name);
+            given.extend(names.map(|name| {
+                let shown = format!("{}.{}", t.name.name, crate::names::without_impl(&name));
+                (format!(".{name}"), shown)
+            }));
+        }
+        let written: HashSet<String> = {
+            let mut named = program.clone();
+            for item in &mut named.items {
+                if let Item::Impl(i) = item {
+                    crate::names::name_functions(i);
+                }
+            }
+            let impls = named
+                .items
+                .iter()
+                .filter(|item| matches!(item, Item::Impl(_)));
+            impls.flat_map(Item::functions).map(FnDecl::key).collect()
+        };
+        let as_written = |full: &str| {
+            let name = split_name(full).0;
+            let of_trait = given.iter().find(|(end, _)| name.ends_with(end));
+            match of_trait.filter(|_| !written.contains(&name)) {
+                Some((_, shown)) => shown.clone(),
+                None => as_written(full),
+            }
         };
         let mut ours: HashMap<(String, String), HashSet<Span>> = HashMap::new();
         // The ones that a limit allows. The editor shows the function in the trait, and each version calls another one.

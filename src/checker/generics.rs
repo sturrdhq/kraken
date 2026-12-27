@@ -11,7 +11,8 @@ use super::*;
 use super::library::{InVersion, number};
 use super::stmts::is_assignable;
 use super::traits::type_named;
-use crate::names::is_std;
+use super::*;
+use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
 use crate::types::{ImplDef, NOTHING, version_name};
 use std::collections::BTreeSet;
 
@@ -1464,7 +1465,7 @@ impl<'p> ProgramChecker<'p> {
             self.in_versions
                 .extend(self.in_types.remove(name).unwrap_or_default());
         }
-        let versions: Vec<Item> = functions.drain(ordinary..).map(Item::Fn).collect();
+        let (mut given, versions) = given_by_traits(program, functions.drain(ordinary..));
         let mut functions: HashMap<String, FnDecl> = functions.into_iter().map(|f| (f.key(), f)).collect();
         let (mut found, in_versions) = (std::mem::take(&mut self.diagnostics), std::mem::take(&mut self.in_versions));
         let calls = std::mem::take(&mut self.calls);
@@ -1484,6 +1485,8 @@ impl<'p> ProgramChecker<'p> {
                 Item::Fn(_) | Item::Impl(_) => {
                     let own = item.functions().iter().filter_map(|f| functions.remove(&f.key()));
                     items.extend(own.map(Item::Fn));
+                    let of_trait = start_of_given(&item).and_then(|start| given.remove(&start));
+                    items.extend(of_trait.into_iter().flatten().map(Item::Fn));
                     continue;
                 }
                 Item::Const(_) => {
@@ -1511,7 +1514,7 @@ impl<'p> ProgramChecker<'p> {
         }
         let written_out = std::mem::take(&mut self.written_out).into_iter();
         items.extend(written_out.filter(|item| type_name(item).is_some_and(|n| used_types.contains(n))));
-        items.extend(versions);
+        items.extend(versions.into_iter().map(Item::Fn));
         self.registry.expanded = Some(Program {
             imports: Vec::new(),
             items,
@@ -1566,7 +1569,9 @@ impl<'p> ProgramChecker<'p> {
         self.diagnostics.append(&mut with_borrow.in_impls);
         let missing_from = with_borrow.diagnostics.into_iter().filter(lacks_from);
         let certain = plain.diagnostics.into_iter().filter(|d| is_certain(d, stand_ins));
-        for d in missing_from.chain(with_borrow.by_limits).chain(certain).chain(plain.by_limits) {
+        let stored = with_borrow.by_limits.into_iter().filter(|d| !plain.by_limits.contains(d));
+        let stored: Vec<Diagnostic> = stored.collect();
+        for d in missing_from.chain(stored).chain(certain).chain(plain.by_limits) {
             if d.span != Span::default() && !self.diagnostics.contains(&d) {
                 self.diagnostics.push(d);
             }
@@ -1721,6 +1726,34 @@ fn types_note(env: &HashMap<String, Type>) -> String {
     let mut types: Vec<String> = env.iter().map(show).collect();
     types.sort();
     types.join(", ")
+}
+
+/// What the names of all functions start with that a trait gives to a type because of this `impl`.
+fn start_of_given(item: &Item) -> Option<String> {
+    let Item::Impl(i) = item else { return None };
+    Some(format!("{}.{}", owner_of_impl(i)?, name_in_trait(i.trait_name()?, "")))
+}
+
+/// Takes the functions that a trait gives to a type out of all `versions`. They go next to the `impl`: a large program is
+/// compiled in several parts, and a function can only be copied into another one if both are in the same part. The ones
+/// of generic types stay where they are.
+fn given_by_traits(
+    program: &Program,
+    versions: impl Iterator<Item = FnDecl>,
+) -> (HashMap<String, Vec<FnDecl>>, Vec<FnDecl>) {
+    let mut given: HashMap<String, Vec<FnDecl>> =
+        program.items.iter().filter_map(start_of_given).map(|start| (start, Vec::new())).collect();
+    let mut others = Vec::new();
+    for f in versions {
+        let key = f.key();
+        // `Circle.shapes/Shape@shapes::` of `Circle.shapes/Shape@shapes::twice`
+        let start = key.find(IN_MODULE).and_then(|at| key[at..].find("::").map(|len| &key[..at + len + 2]));
+        match start.and_then(|start| given.get_mut(start)) {
+            Some(all) => all.push(f),
+            None => others.push(f),
+        }
+    }
+    (given, others)
 }
 
 /// True for the mistakes that only the strictest type shows: a missing `from`.

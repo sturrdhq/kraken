@@ -4503,6 +4503,14 @@ impl Doc {
                 }
                 return items;
             }
+            if !value.limits.is_empty() {
+                // `T.make()`, which every type with the trait has.
+                let functions = value
+                    .limits
+                    .iter()
+                    .flat_map(|&id| self.analysis.methods(id));
+                return self.methods_of(functions, None, snippets);
+            }
             let constants = constants(name).into_iter();
             let constants = constants.map(|(constant, doc)| item(constant, 21, name, &doc));
             let functions = methods_on(ty).map(|m| built_in_item(m, 3, snippets));
@@ -6515,6 +6523,8 @@ fn main() {
             ("Record", "Line"),
             ("day", "date"),
             ("is_before", "comes_first"),
+            ("parse", "read"),
+            ("copies", "twins"),
         ] {
             let want = RECORDS.replace(name, new);
             for (at, _) in RECORDS.match_indices(name) {

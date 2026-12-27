@@ -316,36 +316,6 @@ impl Dup for A { fn copy(&self) -> int { return 1 } }
 fn main() { print(A(x: 1).copy()) }
 //> main.kr:1:16 a trait can't have a function named `copy`
 
-=== self_type
---- main.kr
-trait Make {
-    fn make() -> Self
-}
-
-fn main() {}
-//> main.kr:2:18 `Self` can't be used as a type yet
-
-=== body
---- main.kr
-trait Make {
-    fn make(&self) -> int { return 1 }
-}
-
-fn main() {}
-//> main.kr:2:27 a function in a trait can't have a body yet
-
-=== type_params_fn
---- main.kr
-trait Map1 { fn map1[T](&self, x: T) -> T }
-
-struct A { x: int }
-
-impl Map1 for A { fn map1[X](&self, x: X) -> X { return x } }
-
-fn main() { print(A(x: 1).map1(5), A(x: 1).map1("t")) }
-//> main.kr:1:22 a function in a trait can't have type parameters yet
-//> main.kr:5:57 `map1` can return a borrow from `x`
-
 === pub_in_impl
 --- main.kr
 trait Shape {
