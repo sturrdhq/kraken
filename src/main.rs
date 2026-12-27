@@ -479,15 +479,17 @@ fn open_project(command: &str, format: ErrorFormat) -> Manifest {
 /// `kraken add example.com/ada/colors`, or only `kraken add` after a change in `kraken.toml`. `kraken remove colors`.
 /// `kraken update colors`, or only `kraken update` to see what is new.
 fn run_change(command: &str, args: &[String]) {
-    let (mut names, mut word, mut kinds) = (Vec::new(), None, None);
+    let (mut names, mut word, mut kinds) = (Vec::new(), None, Vec::new());
     let mut typed = format!("kraken {command}");
     let mut left = args.iter();
     while let Some(arg) = left.next() {
         let (option, value) = arg.split_once('=').map_or((arg.as_str(), None), |(option, value)| (option, Some(value.to_string())));
         let mut value = || value.clone().or_else(|| left.next().cloned()).unwrap_or_else(|| usage(command));
         match option {
-            "--allow" if kinds.is_none() => kinds = Some(kinds_in(&value())),
-            "--as" if word.is_none() && command == "add" => {
+            "--allow" => kinds.extend(kinds_in(&value())),
+            // One library has one name.
+            "--as" if word.is_some() => usage(command),
+            "--as" if command == "add" => {
                 let value = value();
                 typed += &format!(" --as {value}");
                 word = Some(value);
@@ -505,12 +507,12 @@ fn run_change(command: &str, args: &[String]) {
         "add" => names.len() > 1 || names.is_empty() && word.is_some(),
         "remove" => names.is_empty(),
         // This only shows something.
-        _ => names.is_empty() && kinds.is_some(),
+        _ => names.is_empty() && !kinds.is_empty(),
     };
     if is_wrong {
         usage(command);
     }
-    let allowed = releases::Allowed { kinds: kinds.unwrap_or_default(), command: typed };
+    let allowed = releases::Allowed { kinds, command: typed };
     let project = open_project(command, ErrorFormat::Human);
     print_changes(match (command, &names[..]) {
         ("add", [library, ..]) => dependencies::add(&project, library, word.as_deref(), &allowed),

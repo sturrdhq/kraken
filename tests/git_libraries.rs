@@ -1217,12 +1217,12 @@ fn what_libraries_can_reach() {
         ("update colors --allow", "usage: kraken update"),
         ("update --allow net", "usage: kraken update"),
         ("update colors --as x", "unknown option `--as`"),
-        ("update colors --allow net --allow files", "unknown option `--allow`"),
+        ("add github.com/ada/names --as a --as b", "usage: kraken add"),
     ] {
         computer.kraken(args).says(&[message]);
         assert_eq!(both(&computer), before, "{args}");
     }
-    let done = computer.kraken("update colors --allow net,files");
+    let done = computer.kraken("update colors --allow net --allow=files");
     let start = "changed github.com/ada/colors from 1.0.0 to 1.1.0, which can reach files (names, in src/c.kr:2:36) and the network (std/net, in src/web/w.kr:3:";
     done.has(&[start, "\nchanged github.com/ada/names from 1.0.0 to 1.1.0, which can reach files (std/fs, in "]);
     let lock = computer.lock();
