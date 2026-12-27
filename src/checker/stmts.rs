@@ -167,7 +167,10 @@ impl<'a> FnChecker<'a> {
                 let annotated = ty.as_ref().map(|t| self.resolve_value_type(t));
                 let of_let = value.let_else_block().map(|block| (block.span, self.temp_count));
                 let around = std::mem::replace(&mut self.let_else, of_let);
+                let of_closure = matches!(value.kind, ExprKind::Closure(_)).then(|| name.name.clone());
+                let around_closure = std::mem::replace(&mut self.named_closure, of_closure);
                 let mut val_info = self.check_expr(value, annotated.as_ref());
+                self.named_closure = around_closure;
                 self.let_else = around;
                 self.needs_value(&mut val_info, value);
 

@@ -447,7 +447,7 @@ impl<'a> FnChecker<'a> {
             }
         }
         let own = own(ty);
-        (!self.registry.contains_borrow(&own)).then(|| format!("make it a `{own}`: a text of its own is `str(\"..\")`"))
+        (own != *ty && !self.registry.contains_borrow(&own)).then(|| format!("make it a `{own}`: a text of its own is `str(\"..\")`"))
     }
 }
 

@@ -343,6 +343,9 @@ impl<'a> FnChecker<'a> {
             return found;
         }
         let found = Diagnostic::error(format!("cannot find function `{name}`"), span).with_code("unknown-function");
+        if self.named_closure.as_deref() == Some(name) {
+            return found.with_help("a closure can't call itself: write a function with a name for that");
+        }
         let ordinary = self.registry.functions.iter().map(|(key, sig)| (key.as_str(), sig.places.name));
         let generic = self.templates.functions.iter().map(|(key, t)| (key.as_str(), t.decl.name.span));
         let is_plain = |(key, _): &Known| *key != "main" && !key.contains(['.', '[', '#']);

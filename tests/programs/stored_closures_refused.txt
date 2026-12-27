@@ -5,7 +5,8 @@ fn main() {
     let show = || title.len()
     print(show(), title)
 }
-//> use of moved value `title`
+//> `title` was already moved
+//> give the closure a copy, made before it: `let own = title.copy()`
 
 === changes_a_number
 fn main() {
@@ -122,7 +123,7 @@ fn main() { print(show("abcd")()) }
 //> make a text of its own first: `let title = str(title)`
 
 === gives_what_it_owns
-fn make(name: str) -> (fn() -> &str) { return || name.slice(0, 1) }
+fn make(name: str) -> (fn() -> &str) { return || &name }
 fn main() {
     let f = make(str("Ada"))
     print(f())
@@ -152,14 +153,15 @@ fn main() {
     let f = |n: int| n == 0 ? 0 : f(n - 1)
     print(f(3))
 }
-//> unknown function `f`
+//> cannot find function `f`
+//> a closure can't call itself: write a function with a name for that
 
 === not_a_function
 fn main() {
     let n: int = |x: int| x
     print(n)
 }
-//> expected `int`, found a closure
+//> expected `i64`, found a closure
 
 === other_parameters
 fn main() {
@@ -167,7 +169,7 @@ fn main() {
     print(f(1))
 }
 //> this closure has 2 parameters, but it gets 1
-//> it has to fit `fn(int) -> int`
+//> it has to fit `fn(i64) -> i64`
 
 === other_result
 fn main() {
@@ -175,7 +177,7 @@ fn main() {
     let f: fn(int) -> int = |x| word.len() > 0
     print(f(1))
 }
-//> cannot return `bool` from a function that returns `int`
+//> type mismatch: expected `i64`, found `bool`
 
 === moved_in_a_loop
 fn main() {
@@ -184,7 +186,8 @@ fn main() {
     for i in 0..2 { all.push(|| word.len()) }
     print(all.len())
 }
-//> `word` moved in a previous loop iteration
+//> `word` may have already been moved
+//> give the closure a copy, made before it: `let own = word.copy()`
 
 === two_take_one
 fn main() {
@@ -193,7 +196,8 @@ fn main() {
     let g = || word.len()
     print(f(), g())
 }
-//> use of moved value `word`
+//> `word` was already moved
+//> give the closure a copy, made before it: `let own = word.copy()`
 
 === other_functions_in_one_list
 fn main() {
@@ -202,7 +206,7 @@ fn main() {
     print(all.len())
 }
 //> this closure has 2 parameters, but it gets 1
-//> it has to fit `fn(int) -> int`
+//> it has to fit `fn(i64) -> i64`
 
 === stores_what_it_owns
 struct Holder { text: &str }

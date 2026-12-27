@@ -788,7 +788,7 @@ impl<'a> CGenerator<'a> {
             return;
         }
         if has_tasks {
-            self.out.push_str("#define KR_KEPT_TASKS 1\n");
+            self.out.push_str("#define KR_CLOSURE_TASKS 1\n");
         }
         self.out.push_str(KRAKEN_CLOSURES_H);
     }
@@ -814,8 +814,8 @@ impl<'a> CGenerator<'a> {
         let code = self.closure_type(ty);
         let args: String = args.iter().map(|arg| format!(", {arg}")).collect();
         format!(
-            "if (kr_is_kept((uintptr_t){f})) {{\n\
-             \x20       {code} const* closure = ({code} const*)kr_kept_closure((uintptr_t){f});\n\
+            "if (kr_is_closure((uintptr_t){f})) {{\n\
+             \x20       {code} const* closure = ({code} const*)kr_closure_of((uintptr_t){f});\n\
              \x20       {to}closure->code(closure{args});\n\
              \x20   }} else {plain}"
         )
@@ -844,10 +844,10 @@ impl<'a> CGenerator<'a> {
                 let fields: String = closure.captured.iter().map(of_field).collect();
                 let head = self.closure_type(&Type::Fn(Box::new(closure.ty.clone())));
                 writeln!(self.out, "typedef struct {{ {head} head;{fields} }} KrOutside_{name};").unwrap();
-                writeln!(self.out, "{}void kr_close_{name}(KrKept* kept);", self.decl_linkage()).unwrap();
+                writeln!(self.out, "{}void kr_close_{name}(KrClosureBlock* kept);", self.decl_linkage()).unwrap();
                 continue;
             }
-            writeln!(self.out, "{}void kr_close_{name}(KrKept* kept) {{", self.linkage()).unwrap();
+            writeln!(self.out, "{}void kr_close_{name}(KrClosureBlock* kept) {{", self.linkage()).unwrap();
             let drops: Vec<String> = closure
                 .captured
                 .iter()
@@ -859,7 +859,7 @@ impl<'a> CGenerator<'a> {
             for drop in drops {
                 writeln!(self.out, "    {drop};").unwrap();
             }
-            writeln!(self.out, "    kr_free(kept, sizeof(KrKept) + sizeof(KrOutside_{name}));\n}}").unwrap();
+            writeln!(self.out, "    kr_free(kept, sizeof(KrClosureBlock) + sizeof(KrOutside_{name}));\n}}").unwrap();
         }
     }
 
@@ -5641,7 +5641,7 @@ impl<'a> CGenerator<'a> {
         let link = self.linkage();
         writeln!(self.out, "{link}void kr_drop_{m}({ct}* v) {{").unwrap();
         match ty {
-            Type::Fn(_) => writeln!(self.out, "    kr_kept_drop((uintptr_t)*v);").unwrap(),
+            Type::Fn(_) => writeln!(self.out, "    kr_closure_drop((uintptr_t)*v);").unwrap(),
             Type::List(elem) => {
                 let ect = self.c_type(elem);
                 writeln!(self.out, "    if (v->data != NULL) {{").unwrap();
@@ -5813,7 +5813,7 @@ impl<'a> CGenerator<'a> {
         let link = self.linkage();
         writeln!(self.out, "{link}{ct} kr_clone_{m}({ct} v) {{").unwrap();
         match ty {
-            Type::Fn(_) => writeln!(self.out, "    return ({ct})kr_kept_copy((uintptr_t)v);").unwrap(),
+            Type::Fn(_) => writeln!(self.out, "    return ({ct})kr_closure_copy((uintptr_t)v);").unwrap(),
             Type::List(elem) => {
                 let em = self.mangle(elem);
                 let ect = self.c_type(elem);
@@ -8508,14 +8508,14 @@ impl<'a> CGenerator<'a> {
             IrInst::KeepClosure { dst, function, taken } => {
                 let name = c_fn_name(function);
                 let to = self.c_type(self.local_type(*dst));
-                writeln!(self.out, "    {{ KrKept* kept = kr_kept_new(sizeof(KrKept) + sizeof(KrOutside_{name}), kr_close_{name});").unwrap();
+                writeln!(self.out, "    {{ KrClosureBlock* kept = kr_closure_new(sizeof(KrClosureBlock) + sizeof(KrOutside_{name}), kr_close_{name});").unwrap();
                 writeln!(self.out, "    KrOutside_{name}* closure = (KrOutside_{name}*)(kept + 1);").unwrap();
                 writeln!(self.out, "    closure->head.code = {name};").unwrap();
                 let made = self.module.functions.iter().find(|f| f.name == *function).unwrap();
                 for (inside, value) in made.captured().iter().zip(taken) {
                     writeln!(self.out, "    closure->c{inside} = {};", self.val_expr(*value)).unwrap();
                 }
-                writeln!(self.out, "    v{dst} = ({to})((uintptr_t)kept | KR_KEPT); }}").unwrap();
+                writeln!(self.out, "    v{dst} = ({to})((uintptr_t)kept | KR_CLOSURE_BIT); }}").unwrap();
             }
             IrInst::NullFail { function, at } => {
                 let message = format!("the C function `{function}` gave null, but its type has no `?`");

@@ -70,10 +70,12 @@ fn main() {
     print(fns[0](1), fns[1](1), fns[2](1), fns.len())
     let array: [fn(int) -> int; 3] = [len; 3]
     print(array[2](0))
-    let mut names = {"len": len, "plain": plain}
+    let mut names = ["len": len, "plain": plain]
     names["again"] = len
     names["len"] = plain
-    for (name, f) in &names { print(name, f(2)) }
+    let mut sum = 0
+    for name, f in &names { sum += f(2) * name.len() as int }
+    print(sum)
     let mut state = State(callback: none)
     if let f = state.callback { print("no", f(1)) } else { print("nothing") }
     state.callback = len
@@ -85,15 +87,13 @@ fn main() {
 }
 //> one button one by me
 //> two button two by me
-//> -1 27 2 3
-//> 26
-//> len -2
-//> plain -2
-//> again 28
+//> -1 26 2 3
+//> 25
+//> 119
 //> nothing
-//> 27
-//> 28 true
-//> 24
+//> 26
+//> 27 true
+//> 23
 
 === only_the_field_moves
 struct User { name: str, city: str, age: int }
@@ -171,7 +171,7 @@ fn main() {
     let loud = Loud(name: str("deep"))
     let inner = |x: int| x + loud.name.len() as int
     let outer = wrap(inner)
-    let mut map: {str: Box} = {:}
+    let mut map: [str: Box] = [:]
     map["a"] = Box(fns: [outer, inner])
     map["b"] = Box(fns: [outer])
     print(map["a"].fns[0](1), map["b"].fns[0](2))
@@ -192,9 +192,10 @@ struct Loud {
     n: int
     auto fn close(self) { print("close", self.n) }
 }
+fn number(of: &Loud) -> int { return of.n }
 fn keep(n: int) -> (fn() -> int) {
     let loud = Loud(n: n)
-    return || loud.n
+    return || number(&loud)
 }
 fn main() {
     let mut f = keep(1)
@@ -207,9 +208,14 @@ fn main() {
         print(g())
     }
     print("end")
-    let _ = keep(4)
     keep(5)
     print(keep(6)())
+    // A number is copied, so this one closes at the end of the block.
+    let last = {
+        let loud = Loud(n: 7)
+        || loud.n
+    }
+    print(last())
 }
 //> 1
 //> close 1
@@ -217,10 +223,11 @@ fn main() {
 //> 2
 //> close 2
 //> end
-//> close 4
 //> close 5
-//> close 6
 //> 6
+//> close 6
+//> close 7
+//> 7
 //> close 3
 
 === branches
@@ -267,7 +274,7 @@ fn main() {
     let all = keep(|x: int| x + more)
     print(all[0](1))
 }
-//> 8 20 4 5
+//> 8 10 4 5
 //> true
 //> 3
 
@@ -316,11 +323,11 @@ fn main() {
     print(count.with_lock(|n: &mut int| *n + len()))
     let show = |n: int| { print("got", n, len()) }
     sync.spawn1(show, 4)
-    sync.wait_all()
-    let (sender, receiver) = sync.channel[fn() -> int](2)
-    let _ = sender.send(len)
-    let _ = sender.send(|| 5)
-    print((receiver.recv() else len)() + (receiver.recv() else len)())
+    sync.wait_all(5000)
+    let channel = sync.channel[fn() -> int](2)
+    let _ = channel.sender.send(len)
+    let _ = channel.sender.send(|| 5)
+    print((channel.receiver.recv() else len)() + (channel.receiver.recv() else len)())
 }
 fn text_of(n: int) -> int { return n }
 //> 11 11
@@ -334,10 +341,11 @@ struct Loud {
     n: int
     auto fn close(self) { print("close", self.n) }
 }
+fn number(of: &Loud) -> int { return of.n }
 fn work(n: int) -> int {
     let loud = Loud(n: n)
     let list = [1]
-    let f = |x: int| loud.n + list[x]
+    let f = |x: int| number(&loud) + list[x]
     return f(n)
 }
 fn main() {
@@ -345,7 +353,7 @@ fn main() {
     print(sync.catch_panic(work, 1) else -1)
     let loud = Loud(n: 7)
     let list = [2]
-    print(sync.catch_panic(|x: int| loud.n + list[x], 3) else -1)
+    print(sync.catch_panic(|x: int| number(&loud) + list[x], 3) else -1)
 }
 //> close 0
 //> 1

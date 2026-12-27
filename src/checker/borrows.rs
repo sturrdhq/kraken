@@ -1123,7 +1123,9 @@ impl<'a> FnChecker<'a> {
     fn help_after_closure(&self, name: &str, ty: &Type, moved_at: Span, span: Span) -> Option<String> {
         let is_in = |closure: &Span, at: Span| closure.start <= at.start && at.end <= closure.end;
         let mut closures = self.findings.taken.keys();
-        closures.any(|closure| is_in(closure, moved_at) && !is_in(closure, span)).then(|| {
+        // In a loop, the closure itself is the later use.
+        let is_later = |closure: &Span| moved_at == span || !is_in(closure, span);
+        closures.any(|closure| is_in(closure, moved_at) && is_later(closure)).then(|| {
             match self.registry.can_explicit_copy(ty) {
                 true => format!("give the closure a copy, made before it: `let own = {name}.copy()`"),
                 false => "the closure owns it now: use it in there, or give it back as the result".to_string(),

@@ -2237,8 +2237,10 @@ impl<'a> FnChecker<'a> {
     ) {
         // `borrowed` says if the closure is only used during the call, and if it may change something then.
         let (borrowed, wanted) = match &written.kind {
-            TypeKind::Ref { mutable, inner } if matches!(&inner.kind, TypeKind::Fn(f) if f.is_closure) => (Some(*mutable), inner),
-            TypeKind::Optional(inner) if matches!(inner.kind, TypeKind::Fn(_)) => (None, inner),
+            TypeKind::Ref { mutable, inner } if matches!(&inner.kind, TypeKind::Fn(f) if f.is_closure) => {
+                (Some(*mutable), &**inner)
+            }
+            TypeKind::Optional(inner) if matches!(inner.kind, TypeKind::Fn(_)) => (None, &**inner),
             TypeKind::Fn(_) => (None, written),
             _ => {
                 if closure.params.iter().all(|param| param.ty.is_some()) {

@@ -6329,7 +6329,7 @@ impl<'a> FnLowerer<'a> {
     fn lower_kept_closure(&mut self, closure: &Closure, at: Span) -> Option<LocalId> {
         let known = self.registry.expr_types.get(&self.key)?;
         let f = known.get(&at)?.as_fn()?.clone();
-        let mut inside = self.new_closure(&f);
+        let mut inside = self.new_closure(&FnType { is_closure: true, ..f.clone() });
         if closure.taken.is_empty() {
             inside.closure = None;
         }
