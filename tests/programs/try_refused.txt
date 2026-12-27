@@ -175,3 +175,37 @@ fn main() {
 //> main.kr:14:72 `try` error type `E` does not match `limited`'s `fails str`
 //> main.kr:16:69 `try` error type `Own` does not match `into`'s `fails E`
 //> main.kr:19:62 `try` error type `i64` does not match `open`'s `fails str`
+
+=== the_function_of_a_from_has_another_name
+--- main.kr
+import "std/json"
+
+struct Failed[T] { text: str, last: T? }
+
+struct Odd { n: int }
+
+impl From[json.ParseError] for Failed[T] {
+    fn form(error: json.ParseError) -> Self { return Failed(text: f"json: {error}", last: none) }
+}
+
+impl From[Odd] for Failed[T] {
+    fn from(error: Odd) -> Self { return Failed(text: f"odd: {error.n}", last: none) }
+}
+
+fn even(n: int) -> int fails Odd {
+    if n % 2 == 1 { fail Odd(n: n) }
+    return n
+}
+
+// It needs both, and only one of them is there.
+fn load[T](text: &str, n: int) -> T fails Failed[T] {
+    let _ = try even(n)
+    return try json.parse(text)
+}
+
+fn main() {
+    let found: [int] = load("[1]", 2) else []
+    print(found)
+}
+//> main.kr:8:8 the trait `From[std/json.ParseError]` has no function `form`
+//> main.kr:7:1 `from` of the trait `From[std/json.ParseError]` is missing in this `impl`

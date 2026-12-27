@@ -332,7 +332,7 @@ impl<'p> ProgramChecker<'p> {
             if !json_own::functions_of(of_trait).is_empty() {
                 found = found.with_note("a type that is something else in JSON, such as a text, has `encode` and `decode` instead");
             }
-            let first = signature_text(missing[0]);
+            let first = crate::names::as_written(&signature_text(missing[0]), &i.module);
             self.report(found.with_help(format!("write `{first} {{ ... }}` in it")));
         }
         let mut wrong: HashSet<String> = missing.iter().map(|f| f.name.name.clone()).collect();

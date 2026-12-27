@@ -2909,8 +2909,13 @@ impl<'a> FnChecker<'a> {
         if self.registry.functions.contains_key(&key) {
             self.findings.by_itself.insert(key);
         } else if !self.registry.refused.contains(&key) {
+            let template = format!("{template}.{name}");
+            // It isn't there if the `impl` lacks it. That is an error of its own.
+            if !self.templates.functions.contains_key(&template) {
+                return;
+            }
             self.needs.push(Need::Function {
-                template: format!("{template}.{name}"),
+                template,
                 owner: Some(owner.to_string()),
                 args: Vec::new(),
                 origin: Origin::mention(span),

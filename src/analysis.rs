@@ -2855,9 +2855,11 @@ impl Walker {
         }
         let ty = self.ty(&decl.ty);
         let owner = ty.fill(&types).to_string();
+        let mut written = Vec::new();
         for f in &decl.functions {
             let result = self.fn_result(f);
             let id = self.add(&f.name, Kind::Method, f.span, result);
+            written.push(id);
             self.check_case(id, false);
             self.declare_type_params(&f.type_params, &f.type_limits, f.span, id);
             self.describe_fn(id, f, &format!("{owner}.{}", f.name.name));
@@ -2888,12 +2890,14 @@ impl Walker {
                 let s = &self.symbols[id];
                 s.name == *name && s.kind == Kind::Method && s.of_trait == of
             };
+            // A type can have more than one `impl From`, so the functions of this one come first.
+            let here = written.iter().find(|&&id| self.symbols[id].name == *name).copied();
             let all = match parent {
                 Some(parent) => Some(&self.symbols[parent].children),
                 None => built_in_name(&ty).and_then(|name| self.built_in.get(name)),
             };
             let find = |of| all.and_then(|all| all.iter().find(|id| is_it(id, of)).copied());
-            let found = find(of_trait).or_else(|| find(None));
+            let found = here.or_else(|| find(of_trait)).or_else(|| find(None));
             let is_given = self.with_body.contains(&wanted);
             // The function that the type has itself can be a different one. Then the trait uses its own.
             let found = found.filter(|&id| {
