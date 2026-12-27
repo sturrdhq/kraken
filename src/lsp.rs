@@ -6146,7 +6146,10 @@ pub(crate) mod tests {
     fn completion_after_a_dot() {
         let main = |body: &str| format!("{TYPES}fn main(u: &User, us: [User]) {{\n{body}\n}}\n");
         assert_eq!(labels(&main("u.|")), ["name", "age", "copy", "string"]);
-        assert_eq!(labels(&main("u.na|\nprint(1)")), ["name", "age", "copy", "string"]);
+        assert_eq!(
+            labels(&main("u.na|\nprint(1)")),
+            ["name", "age", "copy", "string"]
+        );
         assert_eq!(labels(&main("let s = Shape.|")), ["Circle", "Dot"]);
         assert!(labels(&main("for x in &us { print(x.|) }")).contains(&"age".to_string()));
         assert!(labels(&main("us.|")).contains(&"push".to_string()));
@@ -6301,7 +6304,11 @@ fn return_it() {}
             assert_eq!(labels(&src), ["name", "age", "copy", "string"], "{line}");
             // The end of the file can be missing too.
             let end = src.find(line).expect("the line") + line.len();
-            assert_eq!(labels(&src[..end]), ["name", "age", "copy", "string"], "{line}");
+            assert_eq!(
+                labels(&src[..end]),
+                ["name", "age", "copy", "string"],
+                "{line}"
+            );
         }
     }
 
@@ -6357,8 +6364,16 @@ fn return_it() {}
             "if let a = us.get(1) { print(1) } else if let u = us.get(0) { u.| }",
             "let a = if let u = us.get(0) { u.| } else { 1 }",
         ] {
-            let line = if line.contains('|') { line.to_string() } else { format!("{line}|") };
-            assert_eq!(labels(&program(&line)), ["name", "age", "copy", "string"], "{line}");
+            let line = if line.contains('|') {
+                line.to_string()
+            } else {
+                format!("{line}|")
+            };
+            assert_eq!(
+                labels(&program(&line)),
+                ["name", "age", "copy", "string"],
+                "{line}"
+            );
         }
         for (line, is_there) in [
             ("if let user = us.get(0) { u| }", true),
@@ -8646,7 +8661,11 @@ fn main() {
             "f(xs[n..2], xs[us[0].|.., xs[n..], fixed",
             "xs[(us[0]).|.. // the start",
         ] {
-            assert_eq!(labels(&main(line)), ["name", "tags", "copy", "string"], "{line}");
+            assert_eq!(
+                labels(&main(line)),
+                ["name", "tags", "copy", "string"],
+                "{line}"
+            );
         }
         for line in ["xs[..|]", "xs[1..|]", "xs[|..]", "xs[n..|"] {
             assert!(labels(&main(line)).contains(&"n".to_string()), "{line}");
@@ -8753,7 +8772,11 @@ fn main() {
             let on = |ty: &str| labels(&format!("{DOWN}fn f(x: {ty}) {{\n    x.|\n}}\n"));
             // An optional has no text of its own.
             let string: &[&str] = if ty.contains('?') { &[] } else { &["string"] };
-            assert_eq!(on(&format!("&{ty}")), [shared, &["copy"], string].concat(), "{ty}");
+            assert_eq!(
+                on(&format!("&{ty}")),
+                [shared, &["copy"], string].concat(),
+                "{ty}"
+            );
             assert_eq!(on(&format!("&mut {ty}")), [all, string].concat(), "{ty}");
             assert_eq!(on(ty), [all, &["copy"], string].concat(), "{ty}");
         }
@@ -8781,7 +8804,10 @@ fn main() {
             ("Bag", "x.side", &["turn", "look"]),
         ] {
             let found = labels(&format!("{BAG}\nfn f(x: {ty}) {{\n    {value}.|\n}}\n"));
-            let found: Vec<String> = found.into_iter().filter(|l| l != "copy" && l != "string").collect();
+            let found: Vec<String> = found
+                .into_iter()
+                .filter(|l| l != "copy" && l != "string")
+                .collect();
             assert_eq!(found, want, "{value} with x: {ty}");
         }
         // The compiler says what can be moved out of what.
@@ -8846,7 +8872,10 @@ fn main() {
             ("&[[int]]", "x[0]"),
         ] {
             let found = labels(&format!("fn f(x: {ty}) {{\n    {value}.|\n}}\n"));
-            let found: Vec<String> = found.into_iter().filter(|l| l != "copy" && l != "string").collect();
+            let found: Vec<String> = found
+                .into_iter()
+                .filter(|l| l != "copy" && l != "string")
+                .collect();
             assert_eq!(found, shared, "{value} with x: {ty}");
         }
         // They work through a pointer too.
@@ -11729,8 +11758,6 @@ fn main() {
         let allowed = [
             "cannot redefine built-in function",
             "is `pub`, but it has a C pointer in it",
-            // Only the library can use these.
-            "is private to \"std/traits\"",
         ];
         let is_error = |p: &Json| {
             let message = p.get("message").as_str().unwrap_or_default();
@@ -15245,8 +15272,7 @@ fn main() {
                 .flat_map(|part| part.join().expect("no panic"))
                 .collect()
         });
-        // The module of the language's traits has no functions for programs.
-        assert_eq!(found.iter().filter(|(all, _)| *all == 0).count(), 1, "{found:?}");
+        assert!(found.iter().all(|(all, _)| *all > 0), "{found:?}");
         let all: usize = found.iter().map(|f| f.0).sum();
         let commented: usize = found.iter().map(|f| f.1).sum();
         assert!(all > 250 && commented > 150, "{all} {commented}");

@@ -93,7 +93,7 @@ fn main() {
 import { show } from "std/traits"
 
 fn main() { show("a") }
-//> main.kr:1:10 function `show` is private to "std/traits"
+//> main.kr:1:10 `show` can only be used in the standard library
 
 === an_own_string_that_is_something_else
 --- main.kr

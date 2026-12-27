@@ -2045,7 +2045,9 @@ impl<'a> FnLowerer<'a> {
         let (parts, made) = match &expr.kind {
             ExprKind::Format(parts) => (self.lower_format_parts(parts), None),
             // Everything was added already.
-            ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::Ident(name) if name == SHOWN) => (vec![], None),
+            ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::Ident(name) if name == SHOWN) => {
+                (vec![], None)
+            }
             _ => {
                 let Some(value) = self.lower_expr_move(expr, Some(&Type::Str)) else { return };
                 let value = self.coerce_if_needed(value, &Type::Str);

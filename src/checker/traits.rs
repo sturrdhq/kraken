@@ -956,17 +956,28 @@ impl<'a> FnChecker<'a> {
     /// True if the trait is `Debug` and the type has it without an `impl`.
     fn has_string_of_language(&self, of_trait: &str, ty: &Type) -> bool {
         let value = ty.behind_pointers();
-        let has_impl = || TypeRegistry::owner_name(value).is_some_and(|owner| self.registry.impl_of(owner, DEBUG).is_some());
+        let has_impl =
+            || TypeRegistry::owner_name(value).is_some_and(|owner| self.registry.impl_of(owner, DEBUG).is_some());
         of_trait == DEBUG && self.registry.has_trait(value, DEBUG, self.limits) == HasTrait::Yes && !has_impl()
     }
 
     /// Checks `value.string()` for a type that has no such function itself. It means the same as `f"{value}"`. None if
     /// the type has one.
-    pub(super) fn check_string(&mut self, object: &Expr, recv: &ExprInfo, args: &'a [CallArg], span: Span, name: Span) -> Option<ExprInfo> {
+    pub(super) fn check_string(
+        &mut self,
+        object: &Expr,
+        recv: &ExprInfo,
+        args: &'a [CallArg],
+        span: Span,
+        name: Span,
+    ) -> Option<ExprInfo> {
         let registry = self.registry;
         let owner = TypeRegistry::named(&recv.ty);
         // Only the actual type tells what this is for a `T` without a limit.
-        if recv.ty.points_at_optional() || matches!(recv.ty, Type::Optional(_)) || owner.is_some_and(|o| self.is_open_param(o)) {
+        if recv.ty.points_at_optional()
+            || matches!(recv.ty, Type::Optional(_))
+            || owner.is_some_and(|o| self.is_open_param(o))
+        {
             return None;
         }
         let is_limited = owner.is_some_and(|owner| registry.stand_ins.contains(owner));

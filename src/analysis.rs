@@ -2618,7 +2618,12 @@ impl Walker {
     /// How the open file writes the name of an item.
     fn shown(&self, id: SymbolId) -> String {
         let Symbol { name, module, .. } = &self.symbols[id];
-        if *module == 0 || self.paths.get(*module).is_some_and(|path| path == LANGUAGE_MODULE) {
+        if *module == 0
+            || self
+                .paths
+                .get(*module)
+                .is_some_and(|path| path == LANGUAGE_MODULE)
+        {
             return name.clone();
         }
         // The open file is declared first, so its imports come before every other symbol.

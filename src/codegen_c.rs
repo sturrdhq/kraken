@@ -19,9 +19,8 @@ use crate::c_code::CParts;
 use crate::cache;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
-    BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst,
-    IrEnum, IrFormatPart, IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm, IrVariant,
-    LocalId, Printed, SHOW,
+    BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
+    IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm, IrVariant, LocalId, Printed, SHOW,
 };
 use crate::kept_branches::kept_branches;
 use crate::parallel_build;
@@ -31,7 +30,8 @@ use crate::runtime::{
 };
 use crate::span::Span;
 use crate::types::{
-    is_nullable_pointer, is_shown_in_steps, is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry,
+    ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry, is_nullable_pointer, is_shown_in_steps,
+    is_view,
 };
 
 /// How a value of a type lies in memory.
@@ -8635,8 +8635,11 @@ impl<'a> CGenerator<'a> {
                 IrFormatPart::Value(id, ty, spec) => {
                     let value = value_behind(*id, ty);
                     let Some((writer, most)) = Self::format_writer(&value, behind_refs(ty), *spec) else { continue };
-                    writeln!(self.out, "    {{ uint8_t t[{most}]; size_t n = {writer}t); kr_text_add(to, (KrStrView){{t, n}}); }}")
-                        .unwrap();
+                    writeln!(
+                        self.out,
+                        "    {{ uint8_t t[{most}]; size_t n = {writer}t); kr_text_add(to, (KrStrView){{t, n}}); }}"
+                    )
+                    .unwrap();
                 }
             }
         }
@@ -8649,7 +8652,9 @@ impl<'a> CGenerator<'a> {
         let mut waiting: Vec<&Type> = Vec::new();
         for inst in self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
             match inst {
-                IrInst::AddFormat { parts, .. } => waiting.extend(parts.iter().filter_map(IrFormatPart::value).map(|(_, ty)| ty)),
+                IrInst::AddFormat { parts, .. } => {
+                    waiting.extend(parts.iter().filter_map(IrFormatPart::value).map(|(_, ty)| ty))
+                }
                 _ => {}
             }
         }
@@ -8701,10 +8706,12 @@ impl<'a> CGenerator<'a> {
             let is_there = |name: &str| self.module.functions.iter().any(|f| f.name == name);
             let second = format!("{key}{SHOW}");
             if is_there(&second) {
-                writeln!(self.out, "    kr_show_room(to, prints);\n    {}(v, to, prints);", c_fn_name(&second)).unwrap();
+                writeln!(self.out, "    kr_show_room(to, prints);\n    {}(v, to, prints);", c_fn_name(&second))
+                    .unwrap();
             } else if is_there(&key) {
                 writeln!(self.out, "    KrStr text = {}(v);", c_fn_name(&key)).unwrap();
-                writeln!(self.out, "    kr_show_str(to, kr_str_as_view(&text), prints);\n    kr_str_drop(&text);").unwrap();
+                writeln!(self.out, "    kr_show_str(to, kr_str_as_view(&text), prints);\n    kr_str_drop(&text);")
+                    .unwrap();
             } else {
                 // The program never shows a value of this type, so the function was never written out.
                 writeln!(self.out, "    (void)v; (void)to; (void)prints; kr_fatal(\"`{key}` is missing\");").unwrap();

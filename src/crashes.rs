@@ -7,7 +7,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
-use crate::ir::{BlockId, DropPart, IrCallee, IrConst, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrTerm, LocalId};
+use crate::ir::{
+    BlockId, DropPart, IrCallee, IrConst, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrTerm, LocalId,
+};
 use crate::names::module_of;
 use crate::types::{ListOp, Type, TypeRegistry};
 

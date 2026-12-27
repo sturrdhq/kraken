@@ -11,6 +11,7 @@
 //! accident. The checker reports it.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::ast::*;
@@ -18,6 +19,7 @@ use crate::checker::{BUILTIN_ASSERT, is_builtin_function, is_builtin_type};
 use crate::diagnostics::suggest_similar;
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::span::{Diagnostic, Span};
+use crate::stdlib;
 use crate::types::{FloatType, IntType, REPLACE};
 
 /// Stands in the place of a name that was reported here. The checker says nothing more about it.
@@ -514,9 +516,15 @@ impl Names<'_> {
         let text = &name.name;
         match self.items[module].get(text) {
             // The library has functions that only it can use, such as `show`.
-            Some(found) if found.is_pub || path == LANGUAGE_MODULE && self.is_in_std() => {
-                return Some((self.full(module, text), *found));
+            Some(found) if path == LANGUAGE_MODULE && found.kind == ItemKind::Fn && !self.is_in_std() => {
+                let message = format!("`{text}` can only be used in the standard library");
+                self.errors.push(
+                    Diagnostic::error(message, name.span)
+                        .with_code("only-in-std")
+                        .with_help("a `string` can give back any text, such as `return f\"{self.x}\"`"),
+                );
             }
+            Some(found) if found.is_pub => return Some((self.full(module, text), *found)),
             Some(found) => {
                 let kind = found.kind.name();
                 let keyword = match found.kind {
@@ -548,8 +556,16 @@ impl Names<'_> {
         None
     }
 
+    /// True if this is a file of the standard library, also if somebody opened that file itself. It has no name of a
+    /// module then. A program with a `main` is never one.
     fn is_in_std(&self) -> bool {
-        self.project.modules[self.module].path.starts_with("std/")
+        let is_copy = || {
+            let file = &self.project.files[0].path;
+            let name = |path: &Path| path.file_name().and_then(|name| name.to_str()).map(String::from);
+            let (Some(own), Some(folder)) = (name(file), file.parent().and_then(name)) else { return false };
+            stdlib::has_module(&folder) && stdlib::files(&folder).any(|(known, _)| known == own)
+        };
+        self.project.modules[self.module].path.starts_with("std/") || self.module == 0 && !self.items[0].contains_key("main") && is_copy()
     }
 
     // --- names ---

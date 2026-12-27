@@ -18,9 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cache;
 use crate::c_code::CParts;
-use crate::codegen_c::{
-    self, SHOW_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name,
-};
+use crate::codegen_c::{self, SHOW_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name};
 use crate::diagnostics::{Failure, why};
 use crate::ir::IrModule;
 use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
@@ -2013,7 +2011,11 @@ mod tests {
         let has: HashSet<&str> = generated_names(KR_SHARED_RUNTIME_H).chain(generated_names(KR_TASKS_SHARD_PREAMBLE)).collect();
         // Only other functions of the runtime call these, although `kr_fmt_{write}` could be one of them.
         let inner = [
-            "kr_fmt_decimal", "kr_fmt_special", "kr_fmt_short", "kr_fmt_eight_digits", "kr_fmt_sixteen_digits",
+            "kr_fmt_decimal",
+            "kr_fmt_special",
+            "kr_fmt_short",
+            "kr_fmt_eight_digits",
+            "kr_fmt_sixteen_digits",
             "kr_show_escape",
         ];
         let names: HashSet<&str> = writers.iter().flat_map(|text| generated_names(text)).collect();

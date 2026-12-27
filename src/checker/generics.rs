@@ -665,10 +665,13 @@ impl Rewrite for Findings {
             ExprKind::Call { callee, args } if self.shown.contains(&span) => {
                 // `value.string()` or `Debug.string(&value)`
                 let value = args.pop().map(|arg| arg.value).or_else(|| match &mut callee.kind {
-                    ExprKind::Field { object, .. } => Some(std::mem::replace(&mut **object, Expr { kind: ExprKind::Literal(Literal::None), span })),
+                    ExprKind::Field { object, .. } => {
+                        Some(std::mem::replace(&mut **object, Expr { kind: ExprKind::Literal(Literal::None), span }))
+                    }
                     _ => None,
                 });
-                expr.kind = ExprKind::Format(value.into_iter().map(|expr| FormatPart::Value { expr, spec: None }).collect());
+                expr.kind =
+                    ExprKind::Format(value.into_iter().map(|expr| FormatPart::Value { expr, spec: None }).collect());
             }
             _ => {}
         }
