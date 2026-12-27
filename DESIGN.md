@@ -309,7 +309,7 @@ let json = f"{{\"port\": {port}}}"        // `{{` and `}}` are the braces themse
 log(f"listening on {port}")               // for a parameter that is a `&str`
 ```
 
-- **Any expression** can go between the braces, on the same line: `{user.name}`, `{total(&xs)}`, `{try read()}`. A ternary needs parentheses, because of its `:`: `{(n == 1 ? "file" : "files")}`.
+- **Any expression** can go between the braces, on the same line: `{user.name}`, `{total(&xs)}`, `{try read()}`. A ternary too: `{n == 1 ? "file" : "files"}`.
 - **Every value can be shown,** and a pointer to it, exactly as `print` writes it: `User(name: "Ada", age: 36)`, `[1, 2]`. Texts and characters have quotes when they are inside of something else. A type can have a text of its own (Section "An own text for a type"). Only an optional is an error, because it needs its `else` first: `{port else 80}`.
 - **The values are only read,** from left to right, so `name` still has its value afterwards. As in `print`, a later value can't change an earlier one: `f"{s} {change(&mut s)}"` is refused.
 - **As an argument for a `&str`,** `log(f"...")` is short for `log(&f"...")`. The text is freed at the end of the statement, so a function can't return it as a `&str`, and `let s: &str = f"..."` is an error. Write `let s = f"..."`.
@@ -825,7 +825,7 @@ fn main() {
 }
 ```
 
-- **Which types.** Structs, lists, maps, arrays, optionals, text, `char`, `bool`, every number and `Json`, in any combination, and `Set`, `Deque` and `BTreeMap` from `std/collections`. The key of a map is a `str` or a whole number. A type that has no JSON is an error when compiling, and the error names the field: functions, `Mutex`, C pointers, `T??`, and for now an enum without its own `encode` and `decode`. A `&str` or another pointer can be written, but not read.
+- **Which types.** Structs, enums, lists, maps, arrays, optionals, text, `char`, `bool`, every number and `Json`, in any combination, and `Set`, `Deque` and `BTreeMap` from `std/collections`. The key of a map is a `str` or a whole number. A type that has no JSON is an error when compiling, and the error names the field: functions, `Mutex`, C pointers and `T??`. A `&str` or another pointer can be written, but not read.
 - **Without a type**, as in `let value = json.parse(text) else { return }`, the result is a `Json`, which can hold everything.
 - **`none` for any mistake.** In a function that gives a `User?`, that is `return json.parse(text) else { return none }`. A plain `else` never comes after an optional of a call that can fail, so the type here is `User`, and `null` is a mistake too. After `try` or `else err`, the type is `User?`, and `null` gives `none`. That is also so for a `Json?`; it used to be a `Json` with `null` in it.
 - **Reading is strict.** Names have to be the same to the letter. A field that is missing is an error, unless its type is a `T?`. Then it is `none`, and so is `null`. The same name twice is an error, also in a map. Members that the struct doesn't have are skipped, but they have to be right JSON too. `7.0` is a whole number, and `7.5` isn't. A number that doesn't fit in the type is an error.
@@ -834,6 +834,40 @@ fn main() {
 - **Private fields.** JSON shows and sets every field. So it only works where the program could also write `User(..)` itself, or in a generic function that is called from there. A private field that `fields()` names is open to every module (see below).
 - **Levels.** Text can have at most 128 arrays and objects inside each other. A struct that contains itself can be written up to 5,000 levels deep; more is a panic.
 - **What it costs.** The compiler writes a function for each type that is read or written, so nothing about the type has to be found out while the program runs. Types that never become JSON add nothing.
+
+**Enums.** If none of the variants has values, the enum is a text. As soon as one has values, every variant is an object with `type`:
+
+```kraken
+import "std/json"
+
+enum Light { Red, Green }
+
+enum Shape {
+    Circle(r: float)
+    Num(int)
+    Pair(int, str)
+    Empty
+}
+
+fn main() {
+    let all = [Shape.Circle(r: 1.5), Shape.Num(5), Shape.Pair(1, str("a")), Shape.Empty]
+    print(json.stringify(&all), json.stringify(&Light.Red))
+}
+```
+
+| In the program | In JSON |
+|---|---|
+| `Light.Red` | `"Red"` |
+| `Shape.Circle(r: 1.5)` | `{"type":"Circle","r":1.5}` |
+| `Shape.Num(5)` | `{"type":"Num","value":5}` |
+| `Shape.Pair(1, str("a"))` | `{"type":"Pair","value":[1,"a"]}` |
+| `Shape.Empty` | `{"type":"Empty"}` |
+
+- **Reading takes both forms for every enum.** `"Red"` is the same as `{"type":"Red"}`. So a program can still read what it stored before a variant got its first value.
+- **`type` can stand anywhere** in the object. `stringify` writes it first, and then it is read in one go. Anywhere else, reading looks for it first, which takes about half as long again.
+- **Everything else is as in a struct**: a missing value is only right for a `T?`, other members are skipped, and the same name twice is an error. So is a name that no variant has: `shapes[2].type: expected `Circle`, `Num`, `Pair` or `Empty`, found "Line"`.
+- **Another name for a variant** goes into `fields()`, as for a struct (see below): `"Circle": [Field.Name("circle")]`. A variant can't have the other flags, and the values inside of one always have their own names.
+- **A value called `type`** can't be in a variant, because that name is taken. The error comes when the program is compiled. For any other form, such as `kind` instead of `type`, an enum can have its own `encode` and `decode`.
 
 **Other names, and fields that aren't always written.** An `impl Codable` says what is different, and only for the fields that need it:
 
@@ -1037,8 +1071,8 @@ pub struct User {
 - A `pub` item can't show a private type in its parameters, result, `fails`, `pub` fields or variants.
 - Generic code follows the rules of the module it is written in. If a library function reads `x.name` and `T` is your `User`, then `name` has to be `pub`.
 
-Two limits, until a `kraken.toml` can say which folder is the top folder:
-- In a library without a `main.kr` above it, every file you check is in the top folder, so it doesn't see the other files in its folder.
+**The top folder** is the nearest one above with a `main.kr`, or the folder of `entry` in the nearest `kraken.toml`. Two limits:
+- In a library with neither of them, every file you check is in the top folder, so it doesn't see the other files in its folder.
 - A file with its own `fn main` is always a program by itself, with its own folder as the top folder. In an imported module, `main` is an ordinary private function.
 
 ---
@@ -1309,7 +1343,7 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 3. **Copy propagation**: A struct or container supports `.copy()` if all of its fields do. Exclusive `&mut T` and types that close themselves cannot be `.copy()`-ed. In generic code, `x.copy()` on a `T` gives a `T`: for `&str` that is the same `&str`, with everything it borrows.
 4. **Every version is checked**: `Stack[&str]` gets the full borrow, move and copy checks with `&str` in place of `T`, exactly as if it was written by hand. A `from` that can't apply to a type is left out for that version.
 5. **The generic code is also checked by itself**, even if nobody uses it. `T` is replaced by a stand-in type that can be copied, once holding a borrow and once not. The first is the strictest case for `from`, so a missing `from` is reported before a caller runs into it. The second finds moves and borrows that are wrong for every type. A `from` that no type could need is refused here.
-6. **No endless versions**: A function or type that would need a new version of itself forever, such as `fn grow[T](x: T) { grow([x]) }`, is an error. The limits are 48 types inside each other and 2,000 versions of one declaration.
+6. **No endless versions**: A function or type that would need a new version of itself forever, such as `fn grow[T](x: T) { grow([x]) }`, is an error. The limits are 48 types inside each other, and 2,000 bytes for the name of one version, such as `Stack[Pair[i64, str]]`. A program that does have an end can still be too large: 3,000 generic types that each have a field of the next one, or 200 MB of code for all versions together.
 
 ---
 
@@ -1532,8 +1566,15 @@ fn main() {
       |                  crash guards for tasks, fast size-class runtime allocator
       |                  --> clang -O3 --> Native binary
       |
-      +--> (Future v0.2: direct LLVM / Cranelift backend from Middle IR)
+      +--> (Later: direct LLVM / Cranelift backend from Middle IR)
 ```
+
+### Version Numbers
+
+`kraken --version` prints `kraken 0.2.0 (d9cdaff0, 2026-12-27)`: the version in `Cargo.toml`, the last commit that changed the compiler, and the day of that commit. `kraken doctor`, the log of the language server and its `serverInfo` show the same. `CHANGELOG.md` says when the number goes up.
+- **Which commit.** The last one on this branch that changed `src`, `stdlib`, `build.rs` or the files of cargo. With changes that are in no commit, it is `(d9cdaff0 with changes, 2026-12-27)`. `cargo build` doesn't compile again only because of a new commit, so a compiler that was built just before its commit keeps the words `with changes`.
+- **Without git**, in a copy without its git folder, and as a part of another project, it is only `kraken 0.2.0`.
+- **What it costs.** A small macro in `src/version` asks git, and cargo runs a macro only when it compiles the compiler anyway: about 0.1 seconds each time. With a build script, one of two things would be wrong: it runs only for some changes and shows an old commit, or it runs after each edit and all of `tests/` is compiled again too. Rust leaves the commit out of its own builds while somebody works on the compiler, for the same reason.
 
 ### Concrete Performance Levers
 1. **Native code via `clang -O3`**: Full LLVM optimizer pipeline (inlining, DCE, register allocation, SIMD auto-vectorization). A program that never starts a task has no code for cleaning up after a panic, because the panic ends it.
@@ -1583,7 +1624,7 @@ These features are agreed on and scheduled in implementation order:
 - Left for later: `kraken.toml`, the standard library as `import "std/..."`, `import *`, and passing an import on to other modules.
 
 ### 9.6 Step 6 (In Progress): Formatted Text, Function Values, Automatic Closing
-- Done: `f"{name} is {age}"` (Section 3). Left for later: widths and digits, as in `{x:.2}`.
+- Done: `f"{name} is {age}"` (Section 3), also with digits as in `{x:.2}`, with zeros in front as in `{n:05}`, and in hexadecimal as in `{n:x}`. Left for later: a width with spaces.
 - Done: functions as values, such as `fn(&str) -> bool` (Section 4). Left for later: functions without a name.
 - Done: `auto fn close(self)` (Section 5.1). Left for later: closing in a fixed order inside types that contain themselves.
 - Done: loops over maps, text and your own iterators (Section 6), your own `equals` (Section 4), `str` compared with `&str`, optional methods through pointers, and `while true` as the end of a function.

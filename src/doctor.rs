@@ -11,7 +11,7 @@ use crate::cpu::Cpu;
 use crate::diagnostics::ColorMode;
 use crate::lint::Style;
 use crate::modules::{self, Unsaved};
-use crate::{codegen_c, ir, stdlib};
+use crate::{VERSION, codegen_c, ir, stdlib};
 
 /// The program that is compiled and run, and what it prints.
 const PROGRAM: &str = "fn main() {
@@ -37,7 +37,7 @@ pub fn run() -> i32 {
         style: ColorMode::Auto.style(io::stdout().is_terminal()),
         problems: 0,
     };
-    report.ok(&format!("kraken {}", env!("CARGO_PKG_VERSION")));
+    report.ok(&format!("kraken {VERSION}"));
 
     let clang = clang_version();
     match &clang {

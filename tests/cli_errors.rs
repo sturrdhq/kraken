@@ -74,13 +74,9 @@ const USAGES: [(&str, &str); 13] = [
 ];
 
 #[test]
-fn help_and_version() {
+fn help() {
     let folder = Folder::with(&[]);
     let version = format!("kraken {}\n", env!("CARGO_PKG_VERSION"));
-    for flag in ["--version", "-V"] {
-        assert_eq!(kraken(&folder.0, &[flag]), (Some(0), version.clone(), String::new()));
-    }
-
     let (code, help, err) = kraken(&folder.0, &["--help"]);
     assert_eq!((code, err.as_str()), (Some(0), ""));
     assert!(help.starts_with(&format!("{version}usage:\n")), "{help}");

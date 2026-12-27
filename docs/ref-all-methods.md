@@ -16,6 +16,8 @@ Text, lists, maps, optionals and numbers have these methods without an import.
 | [`.ends_with`](ref-text.md#ends_with) | Whether it ends with text. |
 | [`.find`](ref-text.md#find) | The position where text first starts, or none. |
 | [`.trim`](ref-text.md#trim) | The text without white space at both ends. |
+| [`.strip_prefix`](ref-text.md#strip_prefix) | The rest after text, or none if it doesn't begin with text. |
+| [`.strip_suffix`](ref-text.md#strip_suffix) | The part before text, or none if it doesn't end with text. |
 | [`.split`](ref-text.md#split) | The parts between each separator. |
 | [`.lines`](ref-text.md#lines) | The lines, without their line ends. |
 | [`.replace`](ref-text.md#replace) | New text with every from replaced by to. |
