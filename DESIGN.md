@@ -761,8 +761,8 @@ fn main() {
 ```
 
 - **The type.** `fn(int, &str) -> bool fails str`. The parameters can have names, which don't change the type. `?`, `fails` and `from` belong to the nearest function type, so an optional function is `(fn(int) -> int)?`.
-- **What can be a value:** a function, `shapes.area` from another module, `User.new`, and a method. `User.is_empty` is a `fn(&User) -> bool`. A generic function needs its types: `first[int]`, or just `first` where the expected type decides. Built-in functions, enum variants and `main` can only be called. A function value can't bring variables along: that is what [closures](#closures-x--x--n) are for.
-- **It holds no data.** It is copied like a number and holds no borrow. Functions can't be compared with `==`. `print` and formatted text show `<fn>`.
+- **What can be a value:** a function, `shapes.area` from another module, `User.new`, and a method. `User.is_empty` is a `fn(&User) -> bool`. A generic function needs its types: `first[int]`, or just `first` where the expected type decides. Built-in functions, enum variants and `main` can only be called. One that brings variables along is a [closure](#closures-that-are-kept).
+- **It is copied like a number** and holds no borrow. Functions can't be compared with `==`. `print` and formatted text show `<fn>`.
 - **Calling.** Every expression that gives a function can be called: `f(2)`, `handlers[i](&req)`, `route.handler(&req)`, `pick("x")(2)`. The arguments have no names. The function is read before the arguments. An optional one has to be unwrapped first.
 - **Names.** If a type has a method and a field with the same name, `r.name(...)` calls the method and `let f = r.name` reads the field. A variable hides a function with the same name, also in a call.
 
@@ -806,7 +806,7 @@ fn main() {
 | --- | --- |
 | `f: &fn(int) -> bool` | A closure that is used during the call. It can only read the variables around it. |
 | `f: &mut fn(int)` | The same, and it can change them. |
-| `f: fn(int) -> bool` | A function with a name that is kept. Closures can't be kept yet. |
+| `f: fn(int) -> bool` | A function value that can be kept: a function with a name, or a closure that owns what it uses (next part). |
 
   There is no word like `move`, and no list of the variables.
 - **Borrows.** A closure points at the variables that it uses, for as long as the call takes, as if they were arguments: `&x` for what it only reads, `&mut x` for what it changes. So `each(&xs, |x| xs.push(x))` is refused. After the call, they are free again. Only the field that is used is borrowed, not the whole struct.
@@ -815,9 +815,41 @@ fn main() {
 - **A function with a name fits, too:** `sum(&xs, double)`. So does a `&f` of a variable that holds a function. `&fn` fits where a `&mut fn` is needed, but not the other way round. A pointer to a variable that holds a function is written with parentheses: `&(fn(int) -> int)`, or `&mut (fn(int) -> int)` to put another function in there.
 - **Errors.** `try` and `fail` work if the type says so: `f: &fn(&str) -> int fails str`.
 - **Closures in closures** work. What the inner one changes, the outer one changes as well, so it needs a `&mut fn`, too.
-- **Passing it on.** A function can give its `f` to another function. A closure can't be put into a variable, a field or a list yet.
+- **Passing it on.** A function can give its `f` to another function. It can't be put into a field or a list: that takes a `fn(..)` without the `&`.
 
 **What it costs.** Nothing is copied, and no memory is requested. A closure is a small struct on the stack with one pointer for each variable that it uses. The compiler writes a version of the called function for each closure that it gets, so the calls in there are direct and often disappear. This stops if the versions of one function get too large, or are nested more than four deep. Then the closure is called through a pointer.
+
+### Closures that are kept
+Where a `fn(int) -> int` is wanted, without a `&`, a closure is a function value like any other. It can be in a variable, a field, a list or a map, be given back by a function, and go to another task.
+
+```kraken
+struct Button { name: str, pressed: fn(&str) -> str }
+
+fn adder(n: int) -> (fn(int) -> int) { return |x| x + n }
+
+fn main() {
+    let add = adder(3)
+    let twice = |x: int| x * 2
+    print(add(1), twice(4))                          // 4 8
+
+    let title = f"Notes {1}"
+    let button = Button(name: "save", pressed: |by| f"{title}, saved by {by}")
+    print(button.pressed("Ada"))                     // Notes 1, saved by Ada
+}
+```
+
+- **It owns what it uses.** `title` moves into the closure, as into a function that takes a `str`. Using it afterwards is an error that shows both lines. If only `user.name` is used, only that field moves. The whole value moves if its type has a `close`. Numbers, `bool`, functions and texts of the program are copied.
+- **It can't take a pointer along,** because it can be there longer than what the pointer points at. `str(text)` or a `.copy()` before the closure makes a value of its own. C pointers can't go in either: a function value can go to another task. This is the same rule as for `sync.shared(x)`.
+- **It can only read what it owns,** because all copies of the closure share that. A closure that counts takes a `Mutex`: `let count = sync.mutex(0)`. It can't give anything away, and its result can't point into what it owns.
+- **Types.** They come from the place that the closure goes into. In `let twice = |x: int| x * 2` nothing says them, so the parameters need theirs. The result never does.
+- **It can't call itself.** That takes a function with a name.
+- **It closes what it owns** when the last copy is gone. If it owns a `Shared` or a `Mutex` that it is in itself, that never happens, as with an `Arc` in Rust.
+
+**What it costs.** A closure without variables is an ordinary function. One with variables is a block of memory with a counter, its code and the variables, and the function value is the address of that block. A copy adds one to the counter. The counter only has to work for several tasks at once if the program starts some.
+
+A `fn(int) -> int` always has 8 bytes. The compiler sees the whole program, so it knows which function types a closure with variables goes into. Values of these types say in their top bit whether they are a function or a closure: a call looks at that bit first, which is one instruction. No address of a program has this bit, because x86-64 and arm64 keep the upper half of all addresses for the kernel. All other function types are plain addresses, and cost nothing more.
+
+While a closure runs, something else could take it out of its place: `app.handler(&mut app)` can put another function into `app.handler`. Where an argument makes that possible, the call is an owner of its own, so the closure is there until it ends.
 
 ### Errors (`fails`, `fail`, `else`, `try`)
 Functions that can fail declare `fails ErrorType`. Success paths use plain `return` (no `Ok(...)` wrapper). Error paths use `fail`.
@@ -1725,7 +1757,7 @@ These features are agreed on and scheduled in implementation order:
 
 ### 9.6 Step 6 (In Progress): Formatted Text, Function Values, Automatic Closing
 - Done: `f"{name} is {age}"` (Section 3), also with digits as in `{x:.2}`, with zeros in front as in `{n:05}`, and in hexadecimal as in `{n:x}`. Left for later: a width with spaces.
-- Done: functions as values, such as `fn(&str) -> bool`, and closures that are used during a call (Section 4). Left for later: closures that are kept.
+- Done: functions as values, such as `fn(&str) -> bool`, and closures (Section 4). Left for later: closures that are kept and point at something, with `from`.
 - Done: `auto fn close(self)` (Section 5.1). Left for later: closing in a fixed order inside types that contain themselves.
 - Done: loops over maps, text and your own iterators (Section 6), your own `equals` (Section 4), `str` compared with `&str`, optional methods through pointers, and `while true` as the end of a function.
 - Done: values moved out of a `&mut` parameter don't lock it (Section 4), and a method can get a view that `self` only points at, such as `self.step(self.text[0..1])`.

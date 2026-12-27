@@ -38,6 +38,7 @@ fn main() {
 
 === takes_a_borrowed_text
 fn starts(with: &str) -> (fn(&str) -> bool) { return |text| text.starts_with(with) }
+
 fn main() { print(starts("a")("abc")) }
 //> this closure can't take `with` along
 //> make a text of its own first: `let with = str(with)`
@@ -54,17 +55,21 @@ fn main() {
 
 === takes_a_struct_with_a_pointer
 struct Part { text: &str }
+
 fn all(name: &str) -> (fn() -> usize) {
     let part = Part(text: name)
     return || part.text.len()
 }
+
 fn main() { print(all("a")()) }
 //> this closure can't take `part.text` along
 //> make a text of its own first: `let text = str(part.text)`
 
 === takes_what_is_behind_a_pointer
 struct User { name: str }
+
 fn greet(user: &User) -> (fn() -> str) { return || f"Hi {user.name}" }
+
 fn main() { print(greet(&User(name: str("Ada")))()) }
 //> this closure can't take `user.name` along
 //> make a copy first: `let name = user.name.copy()`
@@ -73,8 +78,11 @@ fn main() { print(greet(&User(name: str("Ada")))()) }
 extern "C" from "stdlib.h" {
     fn malloc(n: usize) -> *mut u8
 }
+
 struct Memory { p: *mut u8 }
+
 fn use(m: &Memory) -> int { return 1 }
+
 fn main() {
     let m = Memory(p: malloc(4))
     let f = || use(&m)
@@ -89,6 +97,7 @@ fn show(name: &str) -> (fn() -> usize) {
     if name.len() > 3 { title = name }
     return || title.len()
 }
+
 fn main() { print(show("abcd")()) }
 //> this closure can't take `title` along
 //> make a text of its own first: `let title = str(title)`
@@ -98,6 +107,7 @@ fn show(name: &str) -> (fn() -> usize) {
     let title = name.len() > 3 ? name : "Notes"
     return || title.len()
 }
+
 fn main() { print(show("abcd")()) }
 //> this closure can't take `title` along
 //> make a text of its own first: `let title = str(title)`
@@ -108,22 +118,26 @@ fn show(names: &[str]) -> (fn() -> usize) {
     for name in names { title = name }
     return || title.len()
 }
+
 fn main() { print(show(&[str("abcd")])()) }
 //> this closure can't take `title` along
 //> make a text of its own first: `let title = str(title)`
 
 === text_from_a_function
 fn first(a: &str, b: &str) -> &str from a { return a }
+
 fn show(name: &str) -> (fn() -> usize) {
     let title = first(name, "b")
     return || title.len()
 }
+
 fn main() { print(show("abcd")()) }
 //> this closure can't take `title` along
 //> make a text of its own first: `let title = str(title)`
 
 === gives_what_it_owns
 fn make(name: str) -> (fn() -> &str) { return || &name }
+
 fn main() {
     let f = make(str("Ada"))
     print(f())
@@ -210,6 +224,7 @@ fn main() {
 
 === stores_what_it_owns
 struct Holder { text: &str }
+
 fn main() {
     let word = str("a")
     let put = |h: &mut Holder| { h.text = &word }
