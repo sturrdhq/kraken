@@ -5135,7 +5135,13 @@ impl<'a> FnLowerer<'a> {
         } else {
             self.lower_expr(scrutinee, None)?
         };
-        let scr_id = self.behind_optional_pointer(scr_id);
+        let mut scr_id = self.behind_optional_pointer(scr_id);
+        // A text is compared through a `&str`, whether it is a `str` or a `&mut str`.
+        scr_id = match &self.locals[scr_id].ty {
+            Type::Str => self.view_of_text(scr_id),
+            _ if *self.locals[scr_id].ty.behind_pointers() == Type::Str => self.coerce_if_needed(scr_id, &Type::StrView),
+            _ => scr_id,
+        };
         let scr_ty = self.locals[scr_id].ty.clone();
         let merge_bb = self.new_block();
 

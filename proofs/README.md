@@ -584,7 +584,8 @@ programs was enough to find it.
 
 Three rules for arms that leave the value in its variable were switched off in a copy of the compiler at `3b8abe0`: an arm that takes
 something out counts as one that doesn't, the variable never holds a pointer afterwards, and only the first case of an arm such as
-`E3 | E2(_, _)` counts for that. 40 programs were enough for each. The third one was found by 7 of them, the other two by one or two.
+`E3 | E2(_, _)` counts for that. Of 120 programs, 7 found the first one, 35 the second and 5 the third. The correct compiler had none.
+40 programs find each of them most of the time, but not always: the third one was missed once in three such runs.
 
 The five rules for the order inside a statement were switched off in a copy of the compiler at `222d4f4`, one at a time. Each time,
 100 programs were enough to find the mistake, with at least one `fault`.

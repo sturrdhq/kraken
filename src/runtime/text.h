@@ -281,14 +281,24 @@ KR_UNUSED static inline bool kr_text_contains(KrStrView s, KrStrView needle) {
     return kr_text_find(s, needle, 0) != KR_NOT_FOUND;
 }
 
-KR_UNUSED static inline bool kr_text_starts_with(KrStrView s, KrStrView start) {
+KR_UNUSED static inline bool kr_text_starts(KrStrView s, KrStrView start) {
     if (start.len == 0) return true;
     return start.len <= s.len && memcmp(s.ptr, start.ptr, start.len) == 0;
 }
 
-KR_UNUSED static inline bool kr_text_ends_with(KrStrView s, KrStrView end) {
+KR_UNUSED static inline bool kr_text_ends(KrStrView s, KrStrView end) {
     if (end.len == 0) return true;
     return end.len <= s.len && memcmp(s.ptr + (s.len - end.len), end.ptr, end.len) == 0;
+}
+
+KR_UNUSED KR_INLINE bool kr_text_starts_with(KrStrView s, KrStrView start) {
+    if (KR_FIXED(start.len)) return start.len <= s.len && kr_same_fixed(s.ptr, start.ptr, start.len);
+    return kr_text_starts(s, start);
+}
+
+KR_UNUSED KR_INLINE bool kr_text_ends_with(KrStrView s, KrStrView end) {
+    if (KR_FIXED(end.len)) return end.len <= s.len && kr_same_fixed(s.ptr + (s.len - end.len), end.ptr, end.len);
+    return kr_text_ends(s, end);
 }
 
 /* Goes through the parts between separators:
