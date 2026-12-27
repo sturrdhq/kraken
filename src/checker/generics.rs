@@ -15,6 +15,7 @@ use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
 use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
+use super::taken::TakenAlong;
 use super::traits::type_named;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
 use crate::token::IntSuffix;
@@ -185,6 +186,8 @@ pub(super) struct Findings {
     pub(super) own_names: Vec<OwnName>,
     /// JSON for types with private fields, in a version whose own module can't see them.
     pub(super) private_in_json: Vec<PrivateInJson>,
+    /// What moves into each closure that owns what it uses, by where the closure is.
+    pub(super) taken: HashMap<Span, TakenAlong>,
 }
 
 // =============================================================================
@@ -263,7 +266,7 @@ pub(super) fn walk_block(block: &mut Block, r: &mut impl Rewrite) {
     r.block(&mut block.stmts);
 }
 
-fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
+pub(super) fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
     match &mut expr.kind {
         ExprKind::Literal(_) | ExprKind::Ident(_) => {}
         ExprKind::Format(parts) => {
@@ -344,6 +347,7 @@ fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
         ExprKind::Block(block) => walk_block(block, r),
         ExprKind::Closure(closure) => {
             closure.params.iter_mut().filter_map(|p| p.ty.as_mut()).for_each(|ty| walk_type(ty, r));
+            closure.taken.iter_mut().for_each(|taken| walk_expr(&mut taken.place, r));
             if r.goes_into_loops() {
                 walk_block(&mut closure.body, r);
             }
@@ -731,7 +735,24 @@ impl Rewrite for Findings {
                 expr.kind =
                     ExprKind::Format(value.into_iter().map(|expr| FormatPart::Value { expr, spec: None }).collect());
             }
+            ExprKind::Closure(closure) => {
+                if let Some(along) = self.taken.get(&span) {
+                    walk_block(&mut closure.body, &mut NamesInside(&along.names));
+                    closure.taken.clone_from(&along.taken);
+                }
+            }
             _ => {}
+        }
+    }
+}
+
+/// Writes the names that places outside have in the body of a closure that owns them.
+struct NamesInside<'a>(&'a HashMap<Span, String>);
+
+impl Rewrite for NamesInside<'_> {
+    fn expr(&mut self, expr: &mut Expr) {
+        if let Some(name) = self.0.get(&expr.span) {
+            expr.kind = ExprKind::Ident(name.clone());
         }
     }
 }
@@ -904,7 +925,7 @@ fn cannot_send_c(ty: &Type, span: Span) -> Diagnostic {
 }
 
 /// The errors for the types whose values can't go to another task.
-fn wrong_to_send(registry: &TypeRegistry, types: &[Type], span: Span) -> Vec<Diagnostic> {
+pub(super) fn wrong_to_send(registry: &TypeRegistry, types: &[Type], span: Span) -> Vec<Diagnostic> {
     let known = types.iter().filter(|ty| !ty.is_error() && !registry.mentions_stand_in(ty));
     known
         .filter_map(|ty| match ty {
@@ -1455,7 +1476,10 @@ impl<'p> ProgramChecker<'p> {
         ) {
             return;
         }
-        let args: Vec<Type> = args.iter().flat_map(Type::results).cloned().collect();
+        // A task only gives a `&str` that is written in the program: a function without parameters has no other one, and
+        // what a closure gives is checked where it is.
+        let is_fixed_text = |ty: &&Type| template == TASK && **ty == Type::StrView;
+        let args: Vec<Type> = args.iter().flat_map(Type::results).filter(|ty| !is_fixed_text(ty)).cloned().collect();
         let found = wrong_to_send(&self.registry, &args, origin);
         found.into_iter().for_each(|d| self.report(d));
     }
@@ -2132,6 +2156,13 @@ impl<'a> FnChecker<'a> {
         if let Some(known) = self.probed.get(&expr.span) {
             return known.clone();
         }
+        let result = self.try_out(|me| me.check_expr(expr, expected).ty);
+        self.probed.insert(expr.span, result.clone());
+        result
+    }
+
+    /// Does `check` without any effect on the function, apart from what it gives. That can be a guess.
+    pub(super) fn try_out<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> (T, bool) {
         let vars = self.vars.clone();
         let settled = self.settled_loops.clone();
         let reported = self.diagnostics.len();
@@ -2143,8 +2174,8 @@ impl<'a> FnChecker<'a> {
             .map(|f| (f.break_states.len(), f.continue_states.len()))
             .collect();
         let guessed = std::mem::take(&mut self.guessed);
-        let ty = self.check_expr(expr, expected).ty;
-        let result = (ty, std::mem::replace(&mut self.guessed, guessed));
+        let found = check(self);
+        let result = (found, std::mem::replace(&mut self.guessed, guessed));
         self.vars = vars;
         self.settled_loops = settled;
         self.take_errors_after(reported);
@@ -2154,7 +2185,6 @@ impl<'a> FnChecker<'a> {
             frame.break_states.truncate(breaks);
             frame.continue_states.truncate(continues);
         }
-        self.probed.insert(expr.span, result.clone());
         result
     }
 
@@ -2529,7 +2559,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Like `written_type`, and with `is_result` also for what a function gives.
-    fn written_result(&mut self, ty: &TypeExpr, is_result: bool) -> Type {
+    pub(super) fn written_result(&mut self, ty: &TypeExpr, is_result: bool) -> Type {
         match &ty.kind {
             TypeKind::Fails { ok, err } if is_result => Type::Fallible {
                 ok: Box::new(self.written_result(ok, true)),
@@ -2566,7 +2596,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The full name of one version of a generic type, if it is written out. Asks for it if not.
-    fn type_version(&mut self, template: &str, args: Vec<Type>, span: Span) -> Option<String> {
+    pub(super) fn type_version(&mut self, template: &str, args: Vec<Type>, span: Span) -> Option<String> {
         let name = version_name(template, &args);
         if self.registry.is_type_name(&name) {
             return Some(name);

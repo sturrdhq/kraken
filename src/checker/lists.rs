@@ -115,7 +115,7 @@ impl<'a> FnChecker<'a> {
         let copied = self.copies_item(&item, name.hidden(0));
         let by_pointer = Type::make_ref(false, item.clone());
         // A function with a name can also take a pointer to an item that is copied.
-        let gets = match copied && !self.takes(f, &by_pointer) {
+        let gets = match copied && !self.takes_first(f, &by_pointer) {
             true => item.clone(),
             false => by_pointer,
         };
@@ -130,7 +130,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Whether `f` is a function, not written here, that takes a `ty` first.
-    fn takes(&mut self, f: &'a Expr, ty: &Type) -> bool {
+    fn takes_first(&mut self, f: &'a Expr, ty: &Type) -> bool {
         let is_closure = matches!(f.kind, ExprKind::Closure(_));
         !is_closure && self.type_of(f).0.as_fn().is_some_and(|f| f.params.first() == Some(ty))
     }

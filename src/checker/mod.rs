@@ -31,6 +31,7 @@ mod lists;
 mod own_names;
 mod quoted;
 mod stmts;
+mod taken;
 mod temporary;
 mod traits;
 mod uses;

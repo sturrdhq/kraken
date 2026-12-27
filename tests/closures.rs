@@ -9,12 +9,17 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Runs `kraken` with `args` on a file with `source`.
 fn kraken(args: &[&str], source: &str) -> Output {
+    kraken_with(args, source, &[])
+}
+
+/// The same, and the program gets `given`.
+fn kraken_with(args: &[&str], source: &str, given: &[&str]) -> Output {
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir: PathBuf = env::temp_dir().join(format!("kraken_closures_{}_{id}", process::id()));
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join("main.kr");
     fs::write(&file, source).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_kraken")).args(args).arg(&file).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kraken")).args(args).arg(&file).args(given).output().unwrap();
     let _ = fs::remove_dir_all(&dir);
     out
 }
@@ -266,5 +271,74 @@ fn main() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(stdout(&out), want, "{mode}: {err}");
         assert_eq!(err.matches("in check\n").count(), 10, "{mode}: {err}");
+    }
+}
+
+/// The list of a crash says which closure and which task it was, whichever of them is inside of the other. The items of the
+/// list close, and the program goes on after `catch_panic`.
+#[test]
+fn a_crash_with_a_list_function_and_a_task() {
+    let source = r#"
+import "std/os"
+import "std/sync"
+
+struct Item {
+    n: int
+
+    auto fn close(self) { print("closed", self.n) }
+}
+
+fn part(x: int) -> int {
+    let l = [1, 2, 3]
+    return l[x]
+}
+
+fn chain_in_task(xs: [int]) { print(sync.spawn(|| xs.map(|x| part(x))).wait()) }
+
+fn task_in_chain(xs: [int]) { print(sync.wait_each(xs.map(|x| sync.spawn(|| part(x))))) }
+
+fn sort_in_task(xs: [int]) {
+    let task = sync.spawn(|| {
+        let mut own = xs
+        own.sort_by(|a, b| part(a) < part(b))
+        own
+    })
+    print(task.wait())
+}
+
+fn retain_in_catch(xs: [int]) {
+    let kept = sync.catch_panic(|| {
+        let mut items = xs.map(|x| Item(n: x))
+        items.retain(|i| part(i.n) > 2)
+        items.len()
+    })
+    print(kept.is_none())
+}
+
+fn main() {
+    let xs = [1, 7]
+    when os.args()[1] {
+        "1" { chain_in_task(xs) }
+        "2" { task_in_chain(xs) }
+        "3" { sort_in_task(xs) }
+        _ { retain_in_catch(xs) }
+    }
+}
+"#;
+    let cases = [
+        ("1", "", "closure 1 in task 1 in chain_in_task\n     called by task 1 in chain_in_task"),
+        ("2", "", "task 1 in closure 1 in task_in_chain"),
+        ("3", "", "closure 1 in task 1 in sort_in_task\n     called by task 1 in sort_in_task"),
+        ("4", "closed 1\nclosed 7\ntrue\n", "closure 2 in closure 1 in retain_in_catch\n     called by closure 1 in retain_in_catch"),
+    ];
+    for mode in ["--debug", "--release"] {
+        for (which, printed, way) in cases {
+            let out = kraken_with(&["run", mode], source, &["--", which]);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stdout(&out), printed, "{mode} {which}: {error}");
+            let calls: Vec<&str> = error.lines().map(|line| line.split(" at main.kr").next().unwrap()).collect();
+            let want = format!("     in part\n     called by {way}");
+            assert!(calls.join("\n").contains(&want), "{mode} {which}: {error}");
+        }
     }
 }

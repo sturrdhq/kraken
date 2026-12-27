@@ -1,0 +1,253 @@
+// Programs with `sync.catch_panic(|| ..)`, each with what it prints after `//>`.
+=== gives_away_and_looks
+import "std/sync"
+
+struct File {
+    n: int
+
+    auto fn close(self) { print("close", self.n) }
+}
+
+struct User { name: str, file: File, tag: str, age: int }
+
+fn open(n: int) -> File { return File(n: n) }
+
+fn eat(file: File, i: int) -> int {
+    let items = [1, 2]
+    print("eat", file.n)
+    return items[i]
+}
+
+fn first(words: &[str]) -> &str { return &words[0] }
+
+fn numbers() {
+    let file = open(1)
+    let text = str("text")
+    let n = 5
+    // It reads what is outside, and gives one thing away.
+    print(sync.catch_panic(|| {
+        print(text, n)
+        eat(file, n)
+    }))
+    print(text, n)
+}
+
+fn left_early() {
+    let n = 5
+    let file = open(2)
+    print(sync.catch_panic(|| {
+        if n == 5 { return 7 }
+        eat(file, 1)
+    }))
+    print("left")
+}
+
+fn pointers() {
+    let words = [str("x"), str("y")]
+    print(sync.catch_panic(|| first(&words)))
+    print(sync.catch_panic(|| &words[4]) == none)
+    print(sync.catch_panic(|| words[1].len() as int) else -1, words)
+}
+
+fn nothing() {
+    let zero = 0
+    print(sync.catch_panic(|| print("fine")), sync.catch_panic(|| print(1 / zero)))
+}
+
+fn parts() {
+    let user = User(name: str("Ada"), file: open(3), tag: str("tag"), age: 36)
+    let got = sync.catch_panic(|| {
+        let mut name = user.name
+        name.push_str(&user.tag)
+        if user.age > 30 { name.push('!') }
+        name
+    })
+    print(got, user.tag, user.file.n, user.age)
+}
+
+fn makes_and_loses() {
+    let list = [open(4), open(5)]
+    let got = sync.catch_panic(|| {
+        let own = open(6)
+        let all = list
+        let i = all.len()
+        print(all[i].n)
+        own
+    })
+    print(got == none)
+}
+
+fn inside() {
+    let file = open(7)
+    let text = str("inner")
+    let got = sync.catch_panic(|| {
+        let inner = sync.catch_panic(|| { eat(file, 9) }) else -1
+        let task = sync.spawn(|| text)
+        task.wait().len() as int + inner
+    })
+    print(got)
+}
+
+fn in_a_task() {
+    let file = open(8)
+    let task = sync.spawn(|| {
+        let n = sync.catch_panic(|| eat(file, 3)) else -5
+        print("goes on")
+        n
+    })
+    print(task.wait())
+}
+
+fn many[T](make: fn(int) -> T, count: int) -> int {
+    let mut bad = 0
+    for i in 0..count {
+        let item = make(i)
+        sync.catch_panic(|| {
+            let items = [1, 2]
+            let own = item
+            print(items[i])
+        })
+        let fine = sync.catch_panic(|| i / (i - 1)) else {
+            bad += 1
+            continue
+        }
+    }
+    return bad
+}
+
+fn apply(f: &fn(int) -> int, n: int) -> int { return sync.catch_panic(|| f(n) + 1) else -1 }
+
+fn main() {
+    numbers()
+    left_early()
+    pointers()
+    nothing()
+    parts()
+    makes_and_loses()
+    inside()
+    in_a_task()
+    print(many(open, 3))
+    let items = [10, 20]
+    print(apply(|i| items[i], 1), apply(|i| items[i], 2))
+    let maybe: int? = 4
+    print(sync.catch_panic(|| maybe) else none)
+}
+//> text 5
+//> eat 1
+//> close 1
+//> none
+//> text 5
+//> close 2
+//> 7
+//> left
+//> "x"
+//> true
+//> 1 ["x", "y"]
+//> fine
+//> true false
+//> "Adatag!" tag 3 36
+//> close 3
+//> close 4
+//> close 5
+//> close 6
+//> true
+//> eat 7
+//> close 7
+//> 4
+//> eat 8
+//> close 8
+//> goes on
+//> -5
+//> 1
+//> close 0
+//> 2
+//> close 1
+//> close 2
+//> 1
+//> 21 -1
+//> 4
+
+=== results
+import "std/sync"
+
+enum Shape { circle(f64), square(str), none_at_all }
+
+struct Big { a: int, b: str, c: [str], d: f64 }
+
+struct Unit {}
+
+fn show(t: str?) { print(t) }
+
+fn main() {
+    let i = 3
+    let words = [str("a"), str("b")]
+    let c = sync.catch_panic(|| Shape.square(words[1].copy()))
+    if c != none { print("shape") }
+    let b = sync.catch_panic(|| Big(a: i, b: words[0].copy(), c: words.copy(), d: 1.5)) else {
+        return
+    }
+    print(b.a, b.b, b.c, b.d)
+    print(sync.catch_panic(|| true), sync.catch_panic(|| 'x'), sync.catch_panic(|| 1.5))
+    print(sync.catch_panic(|| words[i].copy()))
+    show(sync.catch_panic(|| f"{i} and {words}"))
+    print(sync.catch_panic(|| [i, i + 1]))
+    let f = sync.catch_panic(|| show) else { return }
+    f(str("called"))
+    let deep: str? = none
+    print(sync.catch_panic(|| deep.copy()) == none)
+    let mut total = 0
+    for k in 0..5 {
+        total += sync.catch_panic(|| {
+            if k == 2 { return 100 }
+            10 / (k - 3)
+        }) else 1000
+        if k == 4 { break }
+    }
+    print(total)
+    sync.catch_panic(|| {
+        sync.catch_panic(|| {
+            let z = 0
+            print(1 / z)
+        })
+        print("outer goes on")
+    })
+}
+//> shape
+//> 3 a ["a", "b"] 1.5
+//> true 'x' 1.5
+//> none
+//> "3 and [\"a\", \"b\"]"
+//> [3, 4]
+//> "called"
+//> false
+//> 1102
+//> outer goes on
+
+=== one_in_another
+import "std/sync"
+
+fn first_or(list: &[int], other: int) -> int {
+    return sync.catch_panic(|| {
+        let i = list.len() as int - 1
+        list[i]
+    }) else other
+}
+
+// A closure in a closure, and both use what is around the outer one.
+fn sum(rows: &[[int]], at: int) -> int {
+    let mut total = 0
+    for row in rows {
+        total += sync.catch_panic(|| {
+            let more = sync.catch_panic(|| row[at]) else -100
+            more + row[0]
+        }) else -1000
+    }
+    return total
+}
+
+fn main() {
+    print(first_or(&[3, 4], 9), first_or(&[], 9))
+    print(sum(&[[1, 2], [3], []], 1))
+}
+//> 4 9
+//> -1094

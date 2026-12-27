@@ -93,6 +93,26 @@ pub struct IrFunction {
     /// True if it belongs to the function after it: a closure, or a version of a function for a closure. The C compiler
     /// can only merge them if they are in the same file.
     pub with_next: bool,
+    /// Set if this runs another function in a way that only C code can.
+    pub starts: Option<IrStart>,
+}
+
+/// What a function does that runs the closure of `sync.spawn(|| ..)` or `sync.catch_panic(|| ..)`. In its body is only the
+/// call, with its own parameters. If it gives a task, the result of the call goes there.
+#[derive(Debug, Clone)]
+pub struct IrStart {
+    /// What the call gives. It closes right away, if nobody gets the task.
+    pub result: Type,
+    pub way: IrWay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrWay {
+    Task,
+    /// A task with a thread of its own.
+    Thread,
+    /// Right here, and the program goes on after a panic. The first parameter is the closure.
+    Caught,
 }
 
 /// What the function of a closure gets besides its parameters.
@@ -2027,6 +2047,8 @@ struct FnLowerer<'a> {
     /// The functions of the closures in this function, and how many there are directly in it.
     closures: Vec<IrFunction>,
     closure_count: usize,
+    task_count: usize,
+    catch_count: usize,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -2103,6 +2125,8 @@ impl<'a> FnLowerer<'a> {
             closure: None,
             closures: Vec::new(),
             closure_count: 0,
+            task_count: 0,
+            catch_count: 0,
         };
 
         let entry = lowerer.new_block();
@@ -2233,6 +2257,7 @@ impl<'a> FnLowerer<'a> {
             loop_regions: self.loop_regions,
             with_next: self.closure.is_some(),
             closure: self.closure,
+            starts: None,
         };
         reassociate_loop_carried_minmax(&mut f);
         f
@@ -5951,6 +5976,17 @@ impl<'a> FnLowerer<'a> {
             return self.lower_call_of(IrCallee::Value(value), &sig, None, args, callee.span);
         }
 
+        if let [CallArg { value: Expr { kind: ExprKind::Closure(closure), span: at }, .. }] = args
+            && matches!(&callee.kind, ExprKind::Ident(name) if name == "std/sync::spawn" || name == "std/sync::spawn_os")
+        {
+            return self.lower_spawned_closure(callee, closure, *at);
+        }
+        if let [CallArg { value: Expr { kind: ExprKind::Closure(closure), span: at }, .. }] = args
+            && matches!(&callee.kind, ExprKind::Ident(name) if name == "std/sync::catch_panic")
+        {
+            return self.lower_caught_closure(callee, closure, *at);
+        }
+
         // 1. Enum variant constructor `Shape.Circle(3.0)`
         if let ExprKind::Field { object, field } = &callee.kind
             && let ExprKind::Ident(ename) = &object.kind
@@ -6300,25 +6336,32 @@ impl<'a> FnLowerer<'a> {
     fn lower_closure(&mut self, closure: &Closure, ty: &Type) -> Option<LocalId> {
         let (_, f) = ty.as_closure()?;
         let mut inside = self.new_closure(f, "");
-        let mut names: Vec<&str> = Vec::new();
-        in_block(&closure.body, &mut |node| match node {
-            Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) if !names.contains(&&**name) => names.push(name),
+        let mut names: Vec<String> = Vec::new();
+        let mut add = |node: Node<'_>| match node {
+            Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) if !names.contains(name) => names.push(name.clone()),
             _ => {}
+        };
+        in_block(&closure.body, &mut |node| {
+            // What a closure in it takes along has other names in there.
+            if let Node::Expr(Expr { kind: ExprKind::Closure(inner), .. }) = node {
+                inner.taken.iter().for_each(|taken| in_expr(&taken.place, &mut add));
+            }
+            add(node);
         });
         let mut captured = Vec::new();
         for name in names {
             // The variables that it declares itself can have the same name. Then this one just stays unused.
-            let Some((id, _)) = self.lookup_var(name) else { continue };
-            if closure.params.iter().any(|p| p.name.name == *name) {
+            let Some((id, _)) = self.lookup_var(&name) else { continue };
+            if closure.params.iter().any(|p| p.name.name == name) || closure.taken.iter().any(|taken| taken.name == name) {
                 continue;
             }
-            let local = inside.new_local(name, self.locals[id].ty.clone());
-            inside.scopes[0].vars.insert(name.to_string(), (local, None));
+            let local = inside.new_local(&name, self.locals[id].ty.clone());
+            inside.scopes[0].vars.insert(name, (local, None));
             inside.closure.as_mut()?.captured.push(local);
             captured.push(id);
         }
-        for (param, ty) in closure.params.iter().zip(&f.params) {
-            let name = &param.name.name;
+        let names = closure.params.iter().map(|p| &p.name.name).chain(closure.taken.iter().map(|taken| &taken.name));
+        for (name, ty) in names.zip(&f.params) {
             let id = inside.new_local(name, ty.clone());
             inside.params.push((id, name.clone(), ty.clone()));
             let flag = inside.closes_param(name, id);
@@ -6338,6 +6381,89 @@ impl<'a> FnLowerer<'a> {
             last.kind = StmtKind::Return(Some(expr.clone()));
         }
         self.lower_body(&body);
+    }
+
+    /// Lowers `sync.catch_panic(|| ..)`. What the closure gives away goes to it as parameters, so that it closes there, also
+    /// after a crash. Everything else is behind a pointer.
+    fn lower_caught_closure(&mut self, callee: &Expr, closure: &Closure, at: Span) -> Option<LocalId> {
+        let known = self.registry.expr_types.get(&self.key)?;
+        let (_, f) = known.get(&at)?.as_closure()?;
+        let (mut f, caught) = (f.clone(), known.get(&callee.span)?.clone());
+        for taken in &closure.taken {
+            f.params.push(self.place_type(&taken.place)?);
+            f.param_from.push(Vec::new());
+        }
+        let result = f.return_type.clone();
+        let ty = Type::make_ref(false, Type::Fn(Box::new(f)));
+        let value = self.lower_closure(closure, &ty)?;
+
+        self.catch_count += 1;
+        let name = format!("catch {} in {}", self.catch_count, self.name);
+        let mut start = Self::empty(self.registry, self.key.clone(), name.clone(), &caught, &None);
+        let (_, f) = ty.as_closure()?;
+        for (i, ty) in std::iter::once(&ty).chain(&f.params).enumerate() {
+            let id = start.new_local(format!("_{i}"), ty.clone());
+            start.params.push((id, format!("_{i}"), ty.clone()));
+        }
+        let mut args: Vec<LocalId> = start.params.iter().map(|(id, _, _)| *id).collect();
+        let dst = (result != Type::Void).then(|| start.new_local("_result", result.clone()));
+        start.emit(IrInst::Call { dst, callee: IrCallee::Value(args.remove(0)), args, at: Span::default() });
+        start.terminate(IrTerm::Unreachable);
+        let mut start = start.finish();
+        start.starts = Some(IrStart { result, way: IrWay::Caught });
+
+        let types = start.params.iter().map(|(_, _, ty)| ty.clone()).collect();
+        let sig = FnType { params: types, return_type: caught, error_type: None, is_closure: false, ..f.clone() }.to_sig("");
+        self.closures.push(start);
+        let given: Vec<CallArg> = closure
+            .taken
+            .iter()
+            .map(|taken| CallArg { name: None, value: taken.place.clone(), span: taken.place.span })
+            .collect();
+        self.lower_call_of(IrCallee::Function(name), &sig, Some(value), &given, callee.span)
+    }
+
+    /// Lowers `sync.spawn(|| ..)`. The body becomes a function that gets what the closure took as its parameters. So that
+    /// closes like the parameters of any function, and also after a crash.
+    fn lower_spawned_closure(&mut self, callee: &Expr, closure: &Closure, at: Span) -> Option<LocalId> {
+        let known = self.registry.expr_types.get(&self.key)?;
+        let (f, task) = (known.get(&at)?.as_fn()?.clone(), known.get(&callee.span)?.clone());
+        let ExprKind::Ident(spawn) = &callee.kind else { return None };
+        let way = if spawn.ends_with("spawn_os") { IrWay::Thread } else { IrWay::Task };
+        self.task_count += 1;
+        let name = format!("task {} in {}", self.task_count, self.name);
+        let mut inside = Self::empty(self.registry, self.key.clone(), name.clone(), &f.return_type, &f.error_type);
+        let mut start = Self::empty(self.registry, self.key.clone(), format!("start of {name}"), &task, &None);
+        let mut given = Vec::new();
+        for taken in &closure.taken {
+            let ty = self.place_type(&taken.place)?;
+            for lowerer in [&mut inside, &mut start] {
+                let id = lowerer.new_local(&taken.name, ty.clone());
+                lowerer.params.push((id, taken.name.clone(), ty.clone()));
+            }
+            let id = inside.params.last().unwrap().0;
+            let flag = inside.closes_param(&taken.name, id);
+            inside.scopes[0].vars.insert(taken.name.clone(), (id, flag));
+            given.push(CallArg { name: None, value: taken.place.clone(), span: taken.place.span });
+        }
+        inside.lower_closure_body(&closure.body);
+
+        // The code of this one is written out by hand. What it calls is only for those who look at all calls.
+        let args = start.params.iter().map(|(id, _, _)| *id).collect();
+        let result = inside.fn_result_type();
+        let dst = (result != Type::Void).then(|| start.new_local("_result", result.clone()));
+        start.emit(IrInst::Call { dst, callee: IrCallee::Function(name.clone()), args, at: Span::default() });
+        start.terminate(IrTerm::Unreachable);
+        let mut start = start.finish();
+        start.starts = Some(IrStart { result, way });
+
+        let types = start.params.iter().map(|(_, _, ty)| ty.clone()).collect();
+        let sig = FnType { params: types, return_type: task, error_type: None, ..f }.to_sig("");
+        let started = IrCallee::Function(start.name.clone());
+        self.closures.append(&mut inside.closures);
+        self.closures.push(inside.finish());
+        self.closures.push(start);
+        self.lower_call_of(started, &sig, None, &given, callee.span)
     }
 
     /// Makes a closure that only calls `function`, which is a function value or a pointer to one.

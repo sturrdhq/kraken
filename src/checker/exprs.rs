@@ -2373,7 +2373,8 @@ impl<'a> FnChecker<'a> {
         self.keep_temp(&mut info);
         let Type::Fallible { ok, err } = info.ty else {
             let message = format!("`try` can only be used on a `fails` expression, found `{}`", info.ty);
-            self.report(Diagnostic::error(message, span).with_code("wrong-try"));
+            let help = self.wait_first(&info.ty, Some(inner), "");
+            self.report(Diagnostic::error(message, span).with_code("wrong-try").with_some_help(help));
             return ExprInfo::error();
         };
         let Some(fn_err) = self.error_type.clone() else {
@@ -2806,7 +2807,8 @@ impl<'a> FnChecker<'a> {
                         format!("`else` requires an optional (`T?`) or `fails` expression, found `{other}`"),
                         span,
                     )
-                    .with_code("wrong-else"),
+                    .with_code("wrong-else")
+                    .with_some_help(self.wait_first(&other, Some(inner), " else ...")),
                     Unwrap::If(_) if other == Type::Void => self.gives_nothing(inner),
                     Unwrap::If(_) if other.is_never() => {
                         Diagnostic::error("this never gives a value", inner.span).with_code("condition-type")

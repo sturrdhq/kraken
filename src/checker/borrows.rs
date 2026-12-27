@@ -1131,7 +1131,21 @@ impl<'a> FnChecker<'a> {
         if self.registry.result_of_task(ty).is_some() {
             return found.with_help("a task gives its result once: keep it in a variable");
         }
-        found.with_help(format!("borrow it with `&{name}`{copy}"))
+        let help = self.help_after_closure(name, ty, moved_at, span);
+        found.with_help(help.unwrap_or_else(|| format!("borrow it with `&{name}`{copy}")))
+    }
+
+    /// What helps if a closure took `name` at `moved_at`, and `span` outside of the closure uses it.
+    fn help_after_closure(&self, name: &str, ty: &Type, moved_at: Span, span: Span) -> Option<String> {
+        let (moved_at, span) = (moved_at.shown(), span.shown());
+        let is_in = |closure: &Span, at: Span| closure.start <= at.start && at.end <= closure.end;
+        let mut closures = self.findings.taken.keys();
+        closures.any(|closure| is_in(closure, moved_at) && !is_in(closure, span)).then(|| {
+            match self.registry.can_explicit_copy(ty) {
+                true => format!("give the closure a copy, made before it: `let own = {name}.copy()`"),
+                false => "the closure owns it now: use it in there, or give it back as the result".to_string(),
+            }
+        })
     }
 
     /// The type of the field at `path` in the variable `root`.
@@ -1176,8 +1190,9 @@ impl<'a> FnChecker<'a> {
         let found = Diagnostic::error(format!("cannot use `{whole}` because `{moved}` {was} moved out of it"), span)
             .with_code("use-partially-moved")
             .with_primary_label("used here")
-            .with_label(moved_at, format!("`{moved}` {label}"))
-            .with_help(format!("borrow `{moved}` with `&`{copy}"));
+            .with_label(moved_at, format!("`{moved}` {label}"));
+        let help = self.help_after_closure(&moved, &ty, moved_at, span);
+        let found = found.with_help(help.unwrap_or_else(|| format!("borrow `{moved}` with `&`{copy}")));
         self.report(found);
     }
 

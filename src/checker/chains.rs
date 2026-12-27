@@ -19,7 +19,7 @@
 //! function, a `for` loop or `.len()` behind it, a chain needs no list at all.
 
 use super::borrows::STILL_USED;
-use super::generics::{Rewrite, is_known, type_to_expr, walk_block};
+use super::generics::{Rewrite, is_known, type_to_expr, walk_block, walk_expr};
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,7 +293,7 @@ impl<'a> FnChecker<'a> {
         let types: Vec<Type> = items.iter().map(|item| item.ty.clone()).collect();
         let head = closures::head_of(closure, callee.span);
         let wanted = FnType::of_closure(types, expected.cloned().unwrap_or(Type::Unknown));
-        if !self.fits_params(closure, &wanted, head) {
+        if !self.check_closure_params(closure, &wanted, head) {
             return ExprInfo::error();
         }
         let uses = args.first().and_then(|arg| arg.name.as_ref()).and_then(|name| self.lookup_var(&name.name));
@@ -433,6 +433,9 @@ impl Chain {
         let first = &self.steps[0].call;
         let place = self.list.span.hidden(0);
         let mut over = self.list;
+        // The same list a second time, for its length.
+        let mut list_again = over.clone();
+        walk_expr(&mut list_again, &mut Again);
         if first.pointers > 1 || first.by_mut {
             for _ in 0..first.pointers {
                 over = new.unary(UnaryOp::Deref, over);
@@ -447,8 +450,9 @@ impl Chain {
             if first.room == Room::OfValue {
                 before.push(new.let_(false, &list, None, over));
                 over = new.ident(&list);
+                list_again = new.ident(&list);
             }
-            length = Some(new.method(over.clone(), "len", Vec::new()));
+            length = Some(new.method(list_again, "len", Vec::new()));
         }
 
         // What there is before the first item.
@@ -597,6 +601,17 @@ impl Rewrite for BeforeContinue<'_> {
     /// The `continue` of a loop or a closure in there belongs to that one.
     fn goes_into_loops(&self) -> bool {
         false
+    }
+}
+
+/// Gives a copy of an expression places of its own. Messages still show the ones where it is written.
+struct Again;
+
+impl Rewrite for Again {
+    fn expr(&mut self, expr: &mut Expr) {
+        if !expr.span.is_hidden() {
+            expr.span = expr.span.hidden(1);
+        }
     }
 }
 

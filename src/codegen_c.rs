@@ -23,7 +23,7 @@ use crate::cpu::Cpu;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
-    IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm, IrVariant, LocalId, Printed, SHOW,
+    IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrWay, IrTerm, IrVariant, LocalId, Printed, SHOW,
 };
 use crate::kept_branches::kept_branches;
 use crate::parallel_build;
@@ -858,7 +858,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn uses_std_sync(&self) -> bool {
-        self.uses_std_module("std/sync::")
+        self.uses_std_module("std/sync::") || self.module.functions.iter().any(|f| f.starts.is_some())
     }
 
     fn linkage(&self) -> &'static str {
@@ -887,7 +887,8 @@ impl<'a> CGenerator<'a> {
         let mut group_of = HashMap::new();
         let mut group = 0;
         for f in self.all_functions() {
-            group_of.insert(&f.name[..], group);
+            // A function that only C code can write goes into the file with the runtime.
+            group_of.insert(&f.name[..], if f.starts.is_some() { usize::MAX } else { group });
             group += usize::from(!f.with_next);
         }
         let mut own: HashSet<String> = self.all_functions().filter(|f| f.with_next).map(|f| f.name.clone()).collect();
@@ -7371,8 +7372,7 @@ impl<'a> CGenerator<'a> {
         self.addr_taken.clear();
         self.const_ints.clear();
 
-        let test = f.name.strip_prefix("test#").and_then(|number| self.module.tests.get(number.parse::<usize>().ok()?));
-        let name = test.map_or_else(|| calls::shown_name(&f.name), |test| format!("test \"{}\"", test.name));
+        let name = calls::shown_name(&f.name, |test| self.module.tests.get(test).map(|test| &test.name[..]));
         let mut checks: Vec<(Span, usize)> = self.checks.take().into_iter().collect();
         self.callers.push(Caller { c_name: cname.clone(), name, calls: self.calls.take(), uses: HashSet::new() });
         if !checks.is_empty() {
@@ -9838,6 +9838,129 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         self.registry.written_from.get(&f.name).map_or(f.name.as_str(), String::as_str)
     }
 
+    /// Writes a function that does `call` and gives its result, or `none` if there was a panic in it. Without a result, it
+    /// gives `false` for that. `fields` are the parameters that `call` finds in `_c`.
+    fn emit_catch(&mut self, f: &IrFunction, fields: &[(String, LocalId)], call: &str) {
+        let (cname, sig, ret_ty) = (c_fn_name(&f.name), self.fn_sig_string(f), Self::fn_ret_type(f));
+        let ret_ct = self.c_type(&ret_ty);
+        let types: Vec<String> = fields.iter().map(|(name, id)| format!("{} {name};", self.c_type(&f.locals[*id].ty))).collect();
+        let types = types.join(" ");
+        let Type::Optional(result) = &ret_ty else {
+            let values: Vec<String> = fields.iter().map(|(_, id)| format!("v{id}")).collect();
+            writeln!(
+                self.out,
+                "typedef struct {{ {types} }} _KrCatch_{cname};
+KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
+    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+    {call};
+}}
+{sig} {{
+    _KrCatch_{cname} _c = {{ {} }};
+    return !kr_crash_catch(_kr_catch_{cname}, &_c);
+}}\n",
+                values.join(", "),
+            )
+            .unwrap();
+            return;
+        };
+        let result_ct = self.c_type(result);
+        let none;
+        let (none, some) = if is_nullable_pointer(&ret_ty) {
+            ("return NULL;", "return _c.result;".to_string())
+        } else if self.is_opt_boxed(&ret_ty) {
+            let some = format!(
+                "{result_ct}* _box = ({result_ct}*)kr_xmalloc(sizeof({result_ct}));
+    *_box = _c.result;
+    return _box;"
+            );
+            ("return NULL;", some)
+        } else {
+            none = format!("{{ {} return _res; }}", self.put_none(&ret_ty, "_res"));
+            (none.as_str(), format!("{}\n    return _res;", self.put_some(&ret_ty, "_res", "_c.result")))
+        };
+        let result_here = match none.contains("_res") {
+            true => format!("    {ret_ct} _res;\n    memset(&_res, 0, sizeof(_res));\n"),
+            false => String::new(),
+        };
+        let values: String = fields.iter().map(|(name, id)| format!("    _c.{name} = v{id};\n")).collect();
+        writeln!(
+            self.out,
+            "typedef struct {{ {types} {result_ct} result; }} _KrCatch_{cname};
+KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
+    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+    _c->result = {call};
+}}
+{sig} {{
+    _KrCatch_{cname} _c;
+{values}{result_here}    if (kr_crash_catch(_kr_catch_{cname}, &_c)) {none}
+    {some}
+}}\n",
+        )
+        .unwrap();
+    }
+
+    /// Writes the function of `sync.catch_panic(|| ..)`. It gets the closure, and then what goes to it.
+    fn emit_caught_closure(&mut self, f: &IrFunction) {
+        let fields: Vec<(String, LocalId)> = f.params.iter().enumerate().map(|(i, (id, _, _))| (format!("a{i}"), *id)).collect();
+        self.emit_catch(f, &fields, &call_in_start(f, "_c->"));
+    }
+
+    /// Writes a function that starts a task with its parameters. They wait in a struct until the task runs. If it gives a
+    /// task, the result goes into a block that the task and whoever waits for it share.
+    fn emit_start(&mut self, f: &IrFunction, start: &IrStart) {
+        let cname = c_fn_name(&f.name);
+        let kr_spawn = if start.way == IrWay::Thread { "kr_spawn_os" } else { "kr_spawn" };
+        let mut fields: Vec<String> =
+            f.params.iter().enumerate().map(|(i, (_, _, ty))| format!("{} a{i};", self.c_type(ty))).collect();
+        let call = call_in_start(f, "a.");
+        let mut values: Vec<String> = f.params.iter().map(|(id, _, _)| format!("v{id}")).collect();
+        let ty = &start.result;
+        let mut runs = match self.emit_drop_call(ty, "&unused") {
+            Some(drop) => format!("    {} unused = {call};\n    {drop};\n", self.c_type(ty)),
+            None => format!("    {call};\n"),
+        };
+        let mut gives = String::new();
+        if f.return_type != Type::Void {
+            let block = format!("KrTaskOf_{}", self.mangle(ty));
+            fields.insert(0, format!("{block}* join;"));
+            values.insert(0, format!("({block}*)kr_join_new(sizeof({block}))"));
+            let put = if *ty == Type::Void { "" } else { "a.join->result = " };
+            let drop_result = self.emit_drop_call(ty, "&a.join->result").map(|d| format!("        {d};\n"));
+            runs = format!(
+                "    __attribute__((cleanup(kr_join_crash))) KrJoinTask here = {{ &a.join->join, sizeof(*a.join) }};
+    {put}{call};
+    here.join = NULL;
+    if (kr_join_end(&a.join->join, KR_JOIN_DONE)) {{
+{}        kr_free(a.join, sizeof(*a.join));
+    }}
+",
+                drop_result.unwrap_or_default()
+            );
+            gives = format!("    return ({}){{ .f_raw = (size_t)(uintptr_t)a.join }};\n", self.c_type(&f.return_type));
+        }
+        let sig = self.fn_sig_string(f);
+        if fields.is_empty() {
+            let run = format!("KR_UNUSED static void _kr_run_{cname}(void* _raw) {{\n    (void)_raw;\n{runs}}}");
+            writeln!(self.out, "{run}\n{sig} {{\n    {kr_spawn}(_kr_run_{cname}, NULL, 0);\n}}\n").unwrap();
+            return;
+        }
+        writeln!(
+            self.out,
+            "typedef struct {{ {} }} _KrStart_{cname};
+KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
+    _KrStart_{cname} a;
+    memcpy(&a, _raw, sizeof(a));
+{runs}}}
+{sig} {{
+    _KrStart_{cname} a = {{ {} }};
+    {kr_spawn}(_kr_run_{cname}, &a, sizeof(a));
+{gives}}}\n",
+            fields.join(" "),
+            values.join(", "),
+        )
+        .unwrap();
+    }
+
     /// Whether each part of the program could have this function of the library.
     fn needs_no_system_header(&self, f: &IrFunction) -> bool {
         ["std/collections::", "std/json::"].iter().any(|module| self.template_of(f).starts_with(module))
@@ -9849,6 +9972,13 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         let ret_ty = Self::fn_ret_type(f);
         let ret_ct = self.c_type(&ret_ty);
         let p = |idx: usize| f.params[idx].0;
+        if let Some(start) = &f.starts {
+            match start.way {
+                IrWay::Caught => self.emit_caught_closure(f),
+                IrWay::Task | IrWay::Thread => self.emit_start(f, start),
+            }
+            return true;
+        }
         let template = self.template_of(f);
 
         if let Some(call) = in_text_h(template) {
@@ -9969,66 +10099,9 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
         }
 
         // The function gets its value, and leaves its result, in a struct.
-        if template == "std/sync::catch_panic_only" {
-            let cname = c_fn_name(&f.name);
-            let (fn_ct, value_ct) = (self.c_type(&f.params[0].2), self.c_type(&f.params[1].2));
-            writeln!(
-                self.out,
-                "typedef struct {{ {fn_ct} fn; {value_ct} value; }} _KrCatch_{cname};
-KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
-    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
-    _c->fn(_c->value);
-}}
-{} {{
-    _KrCatch_{cname} _c = {{ v{}, v{} }};
-    return !kr_crash_catch(_kr_catch_{cname}, &_c);
-}}\n",
-                self.fn_sig_string(f),
-                p(0),
-                p(1),
-            )
-            .unwrap();
-            return true;
-        }
-        if template == "std/sync::catch_panic" {
-            let Type::Optional(result) = &ret_ty else { unreachable!() };
-            let cname = c_fn_name(&f.name);
-            let (fn_ct, value_ct) = (self.c_type(&f.params[0].2), self.c_type(&f.params[1].2));
-            let result_ct = self.c_type(result);
-            let none;
-            let (none, some) = if is_nullable_pointer(&ret_ty) {
-                ("return NULL;", "return _c.result;".to_string())
-            } else if self.is_opt_boxed(&ret_ty) {
-                let some = format!(
-                    "{result_ct}* _box = ({result_ct}*)kr_xmalloc(sizeof({result_ct}));
-    *_box = _c.result;
-    return _box;"
-                );
-                ("return NULL;", some)
-            } else {
-                none = format!("{{ {} return _res; }}", self.put_none(&ret_ty, "_res"));
-                (none.as_str(), format!("{}\n    return _res;", self.put_some(&ret_ty, "_res", "_c.result")))
-            };
-            let result_here = if none.contains("_res") { format!("    {ret_ct} _res;\n    memset(&_res, 0, sizeof(_res));\n") } else { String::new() };
-            writeln!(
-                self.out,
-                "typedef struct {{ {fn_ct} fn; {value_ct} value; {result_ct} result; }} _KrCatch_{cname};
-KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
-    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
-    _c->result = _c->fn(_c->value);
-}}
-{} {{
-    _KrCatch_{cname} _c;
-    _c.fn = v{};
-    _c.value = v{};
-{result_here}    if (kr_crash_catch(_kr_catch_{cname}, &_c)) {none}
-    {some}
-}}\n",
-                self.fn_sig_string(f),
-                p(0),
-                p(1),
-            )
-            .unwrap();
+        if template == "std/sync::catch_panic_only" || template == "std/sync::catch_panic" {
+            let fields = [("fn", p(0)), ("value", p(1))].map(|(name, id)| (name.to_string(), id));
+            self.emit_catch(f, &fields, "_c->fn(_c->value)");
             return true;
         }
 
@@ -12279,6 +12352,18 @@ KR_UNUSED static void kr_show_quoted_char(KrStr* to, uint32_t c) {
     kr_text_add_char(to, '\'');
 }
 "#;
+
+/// The call in a function with `starts`, in C. Its parameters are in `from` as `a0`, `a1` and so on.
+fn call_in_start(f: &IrFunction, from: &str) -> String {
+    let given: Vec<String> = (0..f.params.len()).map(|i| format!("{from}a{i}")).collect();
+    let mut insts = f.blocks.iter().flat_map(|block| &block.insts);
+    let called = insts.find_map(|inst| match inst {
+        IrInst::Call { callee: IrCallee::Function(name) | IrCallee::Closure { function: name, .. }, .. } => Some(c_fn_name(name)),
+        IrInst::Call { callee: IrCallee::Value(_), .. } => Some(format!("{from}a0->code")),
+        _ => None,
+    });
+    format!("{}({})", called.expect("a function with `starts` calls something"), given.join(", "))
+}
 
 /// Reads the character that starts at `*pos`, and moves `*pos` to the byte after it. Text is always
 /// valid UTF-8. Even so, this never reads past the end of it.
