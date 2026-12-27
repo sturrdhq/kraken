@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::c_code::CParts;
 use crate::cache;
+use crate::clang::clang;
 use crate::calls::{self, Caller, Known, Pieces, Table};
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
@@ -203,7 +204,7 @@ fn fnv1a_128_update(h: &mut u128, bytes: &[u8]) {
 pub(crate) fn clang_version_string() -> Result<&'static str, String> {
     static VERSION: OnceLock<Result<String, String>> = OnceLock::new();
     let res = VERSION.get_or_init(|| {
-        let out = Command::new("clang")
+        let out = clang()
             .arg("--version")
             .output()
             .map_err(|e| format!("failed to invoke `clang --version`: {e}"))?;
@@ -265,7 +266,7 @@ pub(crate) fn cached_sqlite_object(
         )
     })?;
 
-    let mut cmd = Command::new("clang");
+    let mut cmd = clang();
     cmd.args(crate::runtime::sqlite::FLAGS);
     if !release {
         cmd.arg("-g");
@@ -368,7 +369,7 @@ pub fn compile_c(
     }
     let mut files = Cleanup(vec![c_path.clone()]);
 
-    let mut cmd = Command::new("clang");
+    let mut cmd = clang();
     cmd.args(c_flags(werror));
     if release {
         cmd.args(parallel_build::FAST);
@@ -394,7 +395,7 @@ pub fn compile_c(
             cmd.args(calls::DESCRIBE);
         }
         run_clang(cmd.args([parallel_build::SHOWS_CALLS, "-c"]).arg(&c_path).arg("-o").arg(&object))?;
-        cmd = Command::new("clang");
+        cmd = clang();
         if let Some(pieces) = Pieces::read(&object, c_source) {
             let file = temporary("calls");
             files.0.push(file.clone());

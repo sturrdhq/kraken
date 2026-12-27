@@ -855,11 +855,11 @@ int alone(int x) { return x + 1; }
     /// clang can make one call out of both here, because the program ends there anyway. For macOS on ARM it does.
     #[test]
     fn calls_that_are_put_together_name_every_function() {
-        let code = "_Noreturn extern void kr_panic_it(const int*);
+        let code = "_Noreturn extern void kr_panic_it(const int*, int, int, int, int);
 extern int kr_ask(int);
 extern const int places[];
-static inline int left(int x) { int y = kr_ask(x); if (y > 7) kr_panic_it(&places[0]); return y; }
-static inline int right(int x) { int y = kr_ask(x); if (y > 7) kr_panic_it(&places[1]); return y; }
+static inline int left(int x) { int y = kr_ask(x); if (y > 7) kr_panic_it(&places[0], 10, 20, 30, 40); return y; }
+static inline int right(int x) { int y = kr_ask(x); if (y > 7) kr_panic_it(&places[9], 10, 20, 30, 40); return y; }
 int both(int x) { return left(x) + right(x + 1); }
 ";
         for system in SYSTEMS {

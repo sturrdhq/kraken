@@ -104,6 +104,12 @@ static uint32_t kr_calls_next(const KrCallList* l, uint32_t* at) {
     return 0;
 }
 
+/* The same for a place: the number says how far it is before `from`. */
+static uint32_t kr_calls_back(const KrCallList* l, uint32_t* at, uint32_t from) {
+    uint32_t far = kr_calls_next(l, at);
+    return far > 0 && far < from ? from - far : 0;
+}
+
 static uint32_t kr_calls_u32(const KrCallList* l, uint64_t at) {
     uint32_t n = 0;
     if (at + sizeof(n) <= l->size) memcpy(&n, l->table + at, sizeof(n));
@@ -116,7 +122,7 @@ static void kr_calls_from_table(KrCallList* l, uint32_t at) {
 
 static void kr_calls_place(KrCallList* l, const KrCall* c) {
     uint32_t at = c->name;
-    kr_calls_from_table(l, kr_calls_next(l, &at));
+    kr_calls_from_table(l, kr_calls_back(l, &at, at));
     kr_calls_byte(l, ':');
     kr_calls_number(l, c->line);
     kr_calls_byte(l, ':');
@@ -198,28 +204,27 @@ static uint32_t kr_calls_name_of_check(const KrCallList* l) {
 static void kr_calls_chain(KrCallList* l, uint32_t call) {
     while (call > 0) {
         uint32_t next = call;
-        KrCall c = {.name = kr_calls_next(l, &next)};
+        KrCall c = {.name = kr_calls_back(l, &next, call)};
         c.line = kr_calls_next(l, &next);
         c.col = kr_calls_next(l, &next);
-        next = kr_calls_next(l, &next);
         kr_calls_add(l, c);
         /* The one that comes next was written before. So this ends, also if the table is wrong. */
-        call = next < call ? next : 0;
+        call = kr_calls_back(l, &next, call);
     }
 }
 
 /* clang has put equal calls from several functions together, and `call` is what they have in common. The others are at
- * `at`. The check that failed says which one it is. */
-static void kr_calls_unclear(KrCallList* l, uint32_t call, uint32_t at) {
+ * `at`, in the pieces from `pieces` on. The check that failed says which one it is. */
+static void kr_calls_unclear(KrCallList* l, uint32_t call, uint32_t at, uint32_t pieces) {
     uint32_t name = l->now.times == 0 ? kr_calls_name_of_check(l) : 0, peek = call;
-    if (name == 0 || kr_calls_next(l, &peek) == name) {
+    if (name == 0 || kr_calls_back(l, &peek, call) == name) {
         kr_calls_chain(l, call);
         return;
     }
     for (uint32_t left = kr_calls_next(l, &at); left > 0 && at < l->size; left--) {
-        uint32_t one = kr_calls_next(l, &at);
+        uint32_t one = kr_calls_back(l, &at, pieces);
         peek = one;
-        if (kr_calls_next(l, &peek) == name) {
+        if (kr_calls_back(l, &peek, one) == name) {
             kr_calls_chain(l, one);
             return;
         }
@@ -228,6 +233,13 @@ static void kr_calls_unclear(KrCallList* l, uint32_t call, uint32_t at) {
     kr_calls_add(l, (KrCall){.name = 0});
     kr_calls_chain(l, call);
 }
+
+/* The table counts in instructions, or in bytes if those can start anywhere. */
+#if defined(__aarch64__)
+#define KR_CALLS_STEP 4u
+#else
+#define KR_CALLS_STEP 1u
+#endif
 
 /* What `kr_calls_at` says about code that isn't in the table, and about a function that has called something already. */
 #define KR_UNKNOWN UINT32_MAX
@@ -242,30 +254,39 @@ static uint32_t kr_calls_at(KrCallList* l, uintptr_t pc, bool is_after_call) {
     if (i >= count) return KR_UNKNOWN;
     uint64_t entry = KR_CALLS_HEAD + 8u * (uint64_t)i;
     uint64_t far = (uint64_t)(from - (int32_t)kr_calls_u32(l, entry));
-    uint32_t at = kr_calls_u32(l, entry + 4u);
-    uint32_t size = kr_calls_next(l, &at), name = kr_calls_next(l, &at);
-    bool is_exact = kr_calls_next(l, &at) == 1u;
+    uint32_t pieces = kr_calls_u32(l, entry + 4u), at = pieces;
+    uint64_t size = (uint64_t)kr_calls_next(l, &at) * KR_CALLS_STEP;
+    uint32_t name = kr_calls_back(l, &at, pieces);
+    uint32_t first = kr_calls_next(l, &at); /* 0, or 1 more than the end of the first call */
     if (far >= size) return KR_UNKNOWN;
-    uint32_t offset = (uint32_t)far, end = 0, call = 0;
-    bool has_called = false;
-    for (uint32_t more; (more = kr_calls_next(l, &at)) > 0; has_called = true) {
-        call = kr_calls_next(l, &at);
+    /* A piece ends after its last byte. */
+    uint32_t offset = (uint32_t)(far / KR_CALLS_STEP), end = 0, call = 0, last = pieces;
+    bool is_unclear = false, has_passed = false;
+    for (uint32_t more; (more = kr_calls_next(l, &at)) > 0; has_passed = true) {
+        uint32_t what = kr_calls_next(l, &at);
+        is_unclear = what & 1u;
+        /* How far this call is from the one before, and in which direction. */
+        uint32_t move = what / 4u;
+        call = what < 2u ? 0 : what & 2u ? last + move : last - move;
+        if (call > 0) last = call;
         end += more;
         if (end > offset) break;
-        if (call & 1u) {
-            for (uint32_t left = kr_calls_next(l, &at); left > 0 && at < l->size; left--) (void)kr_calls_next(l, &at);
+        for (uint32_t left = is_unclear ? kr_calls_next(l, &at) : 0; left > 0 && at < l->size; left--) {
+            (void)kr_calls_next(l, &at);
         }
         call = 0;
+        is_unclear = false;
     }
     /* If no call ends here, this is where the stack was full. */
-    if (is_exact && !(is_after_call && end == offset + 1u)) {
+    if (first > 0 && !(is_after_call && end == offset + 1u)) {
         if (name > 0) kr_calls_add(l, (KrCall){.name = name});
-    } else if (call & 1u) {
-        kr_calls_unclear(l, call / 2u, at);
+    } else if (is_unclear) {
+        kr_calls_unclear(l, call, at, pieces);
     } else {
-        kr_calls_chain(l, call / 2u);
+        kr_calls_chain(l, call);
     }
-    return has_called ? KR_HAS_CALLED : offset;
+    bool has_called = first > 0 ? first > 1u && offset + 1u >= first : has_passed;
+    return has_called ? KR_HAS_CALLED : (uint32_t)far;
 }
 
 static bool kr_calls_begin(KrCallList* l, const void* at) {

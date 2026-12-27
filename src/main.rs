@@ -4,6 +4,7 @@ mod c_code;
 mod cache;
 mod calls;
 mod checker;
+mod clang;
 mod codegen_c;
 mod crashes;
 mod diagnostics;

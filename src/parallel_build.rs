@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cache;
+use crate::clang::clang;
 use crate::calls::{self, Known, Pieces, Table};
 use crate::c_code::CParts;
 use crate::codegen_c::{
@@ -434,7 +435,7 @@ fn compile_c_to_cached_obj(
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_obj = cache_dir.join(format!("tmp_{label}_{pid}_{seq}.o"));
 
-    let mut cmd = Command::new("clang");
+    let mut cmd = clang();
     cmd.args(flags);
     if let Some(inc) = include_dir {
         cmd.arg("-I").arg(inc);
@@ -537,7 +538,7 @@ fn ensure_cached_pch(
     let seq = PCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_pch = pch_dir.join(format!("tmp_pch_{pid}_{seq}.pch"));
 
-    let mut cmd = Command::new("clang");
+    let mut cmd = clang();
     cmd.args(shard_flags)
         .arg("-x")
         .arg("c-header")
@@ -1042,7 +1043,7 @@ fn compile_sharded(
     }
 
     // Final link step: invoke clang once over all cached/compiled `.o` files.
-    let mut link = Command::new("clang");
+    let mut link = clang();
     let pieces: Vec<Pieces> =
         shard_obj_paths.iter().zip(&shard_sources).filter_map(|(object, (_, c))| cached_pieces(object, c)).collect();
     let known = Known { callers: &sharded.callers, sources };
