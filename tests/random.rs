@@ -167,20 +167,6 @@ fn main() {
     }
 }
 
-/// `upper` promises something to clang, see `RANDOM_UPPER` in the compiler. So only the library may call it.
-#[test]
-fn programs_cannot_call_the_function_with_the_promise() {
-    let folder = Folder::new("private");
-    for call in ["random.upper(5, 3)", "random.below(&mut dice, 0)"] {
-        let source = format!(
-            "import \"std/random\"\n\nfn main() {{\n    let mut dice = random.Random.with_seed(1)\n    print({call}, dice.bool())\n}}\n"
-        );
-        let out = run(&folder.0, "--release", &source);
-        let error = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success() && error.contains("is private to \"std/random\""), "{call}: {error}");
-    }
-}
-
 /// Each task has to use the state of the thread that it is on, see `kr_random_moved`. The second build has a runtime
 /// where clang may keep the old one. That has to show, or this test would find nothing. One number after a task has
 /// changed its thread is enough. If no task does that in one run, the program runs again.

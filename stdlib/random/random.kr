@@ -46,7 +46,9 @@ pub struct Random {
 
     /// Puts the items of a list in a random order.
     pub fn shuffle[T](&mut self, items: &mut [T]) {
-        for i in 1..items.len() { items.swap(i, below(self, i as u64 + 1) as usize) }
+        for i in 1..items.len() {
+            items.swap(i, inside(below(self, i as u64 + 1) as usize, items.len()))
+        }
     }
 
     /// Gives a list back in a random order: `let cards = dice.shuffled([1, 2, 3])`.
@@ -124,23 +126,23 @@ fn to_float(bits: u64) -> float { return (bits >> 11) as float * (1.0 / 90071992
 
 fn to_bool(bits: u64) -> bool { return bits >> 63 == 1 }
 
-/// A number from 0 up to `count`, without `count`, which is at least 1.
+/// A number from 0 up to `count`, without `count`.
 ///
 /// The upper half of `bits * count` is the result. That alone would give some results more often than others, because
 /// 2^64 can't be divided evenly by most counts. So a few of the bits are left out, and then every result has exactly
 /// the same chance. Daniel Lemire found this way. It needs the slow `%` only if the bits are close to those.
 fn below[S: Source](source: &mut S, count: u64) -> u64 {
-    let mut bits = source.next()
-    if bits.wrapping_mul(count) < count {
+    let mut product = source.next() as u128 * count as u128
+    if product as u64 < count {
         let left_out = 0u64.wrapping_sub(count) % count
-        while bits.wrapping_mul(count) < left_out { bits = source.next() }
+        while product as u64 < left_out { product = source.next() as u128 * count as u128 }
     }
-    return upper(bits, count)
+    return (product >> 64) as u64
 }
 
-/// The upper half of `bits * count`. It is always below `count`, because `bits` is below 2^64. The compiler writes this
-/// function itself, to promise that to clang, which then leaves out the check in `swap`.
-fn upper(bits: u64, count: u64) -> u64 { return (bits as u128 * count as u128 >> 64) as u64 }
+/// Gives `place` back, which is always below `len`. The compiler writes this function itself: in a release build, a larger
+/// one would end the program. That check is smaller than the panic of `swap`, so `shuffle` is as fast in large programs.
+fn inside(place: usize, len: usize) -> usize { return place }
 
 fn pick_from[S: Source, T](source: &mut S, items: &[T]) -> &T? from items {
     if items.is_empty() { return none }
