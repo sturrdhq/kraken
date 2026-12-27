@@ -5,9 +5,11 @@ pub struct ParseError {
     pub line: int
     pub column: int
 
-    pub fn to_text(&self) -> str {
-        return f"line {self.line}, column {self.column}: {self.message}"
-    }
+    pub fn to_text(&self) -> str { return self.string() }
+}
+
+impl Debug for ParseError {
+    fn string(&self) -> str { return f"line {self.line}, column {self.column}: {self.message}" }
 }
 
 /// What is between two values in a row.

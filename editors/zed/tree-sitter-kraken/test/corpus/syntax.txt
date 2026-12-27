@@ -1419,3 +1419,54 @@ trait Shape {
       (optional_type
         (named_type
           (identifier))))))
+
+================================================================================
+A trait with a type parameter
+================================================================================
+
+pub trait From[X] {
+    fn from(error: X) -> Self
+}
+
+impl From[json.ParseError] for AppError {
+    fn from(error: json.ParseError) -> Self { return error }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (trait
+    (identifier)
+    (type_parameters
+      (identifier))
+    (function
+      (identifier)
+      (parameters
+        (parameter
+          (identifier)
+          (named_type
+            (identifier))))
+      (named_type
+        (identifier))))
+  (impl
+    (named_type
+      (identifier)
+      (type_arguments
+        (named_type
+          (identifier)
+          (identifier))))
+    (named_type
+      (identifier))
+    (function
+      (identifier)
+      (parameters
+        (parameter
+          (identifier)
+          (named_type
+            (identifier)
+            (identifier))))
+      (named_type
+        (identifier))
+      (block
+        (return
+          (identifier))))))
