@@ -15207,6 +15207,11 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     }
 
     #[test]
+    fn list_functions_run() {
+        run_programs(include_str!("../tests/programs/list_functions_run.txt"), 10);
+    }
+
+    #[test]
     fn closures_run() {
         run_programs(include_str!("../tests/programs/closures_run.txt"), 15);
     }

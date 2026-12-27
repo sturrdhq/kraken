@@ -9,6 +9,7 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
 - **Closures**: functions without a name that can use the variables around them. `sum(&xs, |x| x * k)` works for a function with a parameter `f: &fn(int) -> int`, and with `f: &mut fn(int)` the closure can also change variables. They can't be kept in a variable, a field or a list yet.
+- **Lists**: `users.filter(|u| u.age > 17)`, and `map`, `find`, `any`, `all` and `count`. `filter` and `find` point into the list, and numbers are copied. A chain such as `users.filter(..).map(..)` makes one list, and none with a `for` loop or `.len()` after it.
 - **Changed, can break programs: `&fn(..)` now means a closure.** A pointer to a variable that holds a function is written `&(fn(..))`, and `&mut (fn(..))` to put another function in there. Before: `fn swap(f: &mut fn(int) -> int) { *f = half }`. Now: `fn swap(f: &mut (fn(int) -> int)) { *f = half }`. For the old form, the compiler says what to write.
 
 ## 0.2.3

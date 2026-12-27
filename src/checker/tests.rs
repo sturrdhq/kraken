@@ -99,6 +99,17 @@ fn closures_are_checked() {
     }
 }
 
+#[test]
+fn list_functions_are_checked() {
+    let all = programs(include_str!("../../tests/programs/list_functions_refused.txt"));
+    assert!(all.len() > 25);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
 /// Nothing says that `f` stores something in its first parameter, so no form of a closure can do that. Without braces, the
 /// body once had the same place as its only statement, and the checker took one for the other.
 #[test]
@@ -412,6 +423,7 @@ fn bytes_follow_the_rules_of_text() {
         include_str!("../../tests/programs/borrows_refused.txt"),
         include_str!("../../tests/programs/closing_refused.txt"),
         include_str!("../../tests/programs/closures_refused.txt"),
+        include_str!("../../tests/programs/list_functions_refused.txt"),
         include_str!("../../tests/programs/fields_refused.txt"),
         include_str!("../../tests/programs/functions_refused.txt"),
         include_str!("../../tests/programs/generics_refused.txt"),
