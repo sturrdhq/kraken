@@ -1420,10 +1420,6 @@ impl<'a> FnChecker<'a> {
         targets: &[BorrowEntry],
         span: Span,
     ) {
-        // TEMPORARY, until Pair 1 has repaired it: see json-step3/reborrow.kr. Must not go to main.
-        if self.registry.made.contains(&self.fn_name) {
-            return;
-        }
         let own = self.argument_data(param_ty, &[], info);
         let mut movable = self.data_behind(param_ty, &own);
         // A function can't store a pointer to its parameter's own data in that parameter. So data
