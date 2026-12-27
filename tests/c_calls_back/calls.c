@@ -107,3 +107,9 @@ int again(int (*f)(int, void *), void *data) {
     return result;
 }
 int once_more(int depth) { return running && depth < 3 ? running(depth + 1, data_of_running) : depth; }
+
+bool stays_with(void (*f)(void *), void *data) {
+    pthread_t before = pthread_self();
+    f(data);
+    return pthread_equal(before, pthread_self());
+}

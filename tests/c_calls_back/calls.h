@@ -40,3 +40,5 @@ void sorts(int *items, size_t count, int (*compare)(const int *a, const int *b, 
 // `once_more` calls the function that `again` has, while that still runs.
 int again(int (*f)(int depth, void *data), void *data);
 int once_more(int depth);
+// Whether it is still the same thread after `f`.
+_Bool stays_with(void (*f)(void *data), void *data);

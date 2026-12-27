@@ -2969,6 +2969,20 @@ impl TypeRegistry {
         pointees.iter().any(|t| matches!(t, Type::Fn(f) if f.is_closure))
     }
 
+    /// True if a value of type `ty` can own a kept closure with variables of its own. What closing that runs isn't known
+    /// from the type.
+    pub fn owns_kept_closure(&self, ty: &Type) -> bool {
+        !self.counted.is_empty() && self.owns_kept_inside(ty, &mut HashSet::new())
+    }
+
+    fn owns_kept_inside(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        let mut found = matches!(ty, Type::Fn(f) if self.is_counted(f));
+        self.for_each_part(ty, visited, &mut |part, visited| {
+            found = found || !matches!(part, Type::Ref { .. }) && self.owns_kept_inside(part, visited);
+        });
+        found
+    }
+
     /// Calls `visit` on the types directly inside `ty`, entering each named type once.
     /// Pointers have no parts here.
     ///

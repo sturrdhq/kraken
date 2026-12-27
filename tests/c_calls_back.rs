@@ -42,6 +42,7 @@ extern "C" from "calls.h" {
     fn again(f: &mut fn(i32, f.data) -> i32, f.data) -> i32
     fn once_more(depth: i32) -> i32
     fn repeats(f.data, times: i32, f: &mut fn(i32, f.data) -> i32) -> i32
+    fn stays_with(f: &mut fn(f.data), f.data) -> bool
 }
 "#;
 
@@ -533,6 +534,49 @@ int32_t kr_g_____c0_K_Krepeats(void* data, int32_t n, void* f) { return repeats(
     let ran = Command::new(at("main")).env("ASAN_OPTIONS", "detect_leaks=0").output().expect("the program");
     let wrong = text(&ran.stderr);
     assert!(ran.status.success() && wrong.is_empty() && text(&ran.stdout) == "done\n", "{flags:?}: {wrong}");
+}
+
+/// Closing a value can wait as well. A type doesn't say what a kept closure owns, or what is behind a pointer.
+#[test]
+fn a_task_stays_on_its_thread_while_something_closes() {
+    let main = r#"
+struct Waits {
+    n: int
+
+    fn get(&self) -> int { return self.n }
+
+    auto fn close(self) { sync.sleep_ms(1) }
+}
+
+fn keep(n: int) -> fn(int) -> int {
+    let waits = Waits(n: n)
+    return |x| x + waits.get()
+}
+
+fn kept(all: &mut [fn(int) -> int]) -> bool { return stays_with(|| { all.pop() }) }
+
+fn behind_a_pointer(all: &mut [Waits]) -> bool { return stays_with(|| all.clear()) }
+
+fn main() {
+    let mut tasks: [sync.Task[bool]] = []
+    for i in 0..300 {
+        tasks.push(sync.spawn(|| {
+            let mut all = [keep(i)]
+            return kept(&mut all)
+        }))
+        tasks.push(sync.spawn(|| {
+            let mut all = [Waits(n: i)]
+            return behind_a_pointer(&mut all)
+        }))
+    }
+    let mut moved = [0, 0]
+    for i, stayed in sync.wait_each(tasks) {
+        if !stayed { moved[i % 2] += 1 }
+    }
+    print(moved)
+}
+"#;
+    must_print(main, "[0, 0]\n");
 }
 
 /// A task that waits in a function which C called keeps its thread. So it starts another worker for the others. Here, there is
