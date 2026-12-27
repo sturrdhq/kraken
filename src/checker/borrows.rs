@@ -164,7 +164,8 @@ impl<'a> FnChecker<'a> {
     }
 
     /// True if each lock in the borrows of a value of type `held` comes with a borrow of data that isn't locked only. After a
-    /// mistake that was reported, there can be data behind a lock that came there later than the value was taken out.
+    /// mistake that was reported, there can be data behind a lock that came there later than the value was taken out. And if
+    /// the function needs a version of a generic one that isn't there yet, some types are unknown and it is checked again.
     pub(super) fn has_data_behind_locks(&self, held: &Type, borrows: &[BorrowEntry]) -> bool {
         let aims = self.registry.direct_pointees(held);
         let leads_on = |lock: &BorrowEntry| {
@@ -185,7 +186,8 @@ impl<'a> FnChecker<'a> {
             is_direct && var.holds_borrows.iter().any(|e| e.points_at_target() && is_there(e))
         };
         let knows_data = borrows.iter().any(BorrowEntry::points_at_target);
-        knows_data || !self.diagnostics.is_empty() || !borrows.iter().any(leads_on)
+        let is_final = self.diagnostics.is_empty() && self.needs.is_empty();
+        knows_data || !is_final || !borrows.iter().any(leads_on)
     }
 
     /// How long the variable, or the new value, lives that `b` points at.

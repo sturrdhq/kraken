@@ -930,3 +930,32 @@ fn main() {
     print(all.len())
 }
 //> 0
+
+=== two parts of a value from a pool, and one is kept in the other
+import { Pool } from "std/collections"
+
+struct Book { name: str, seen: [&[int]] }
+
+struct Both { seen: &mut [&[int]], data: &mut [int] }
+
+fn both(book: &mut Book, data: &mut [int]) -> Both from book.seen, data {
+    return Both(seen: &mut book.seen, data: data)
+}
+
+fn add(seen: &mut [&[int]] from data, data: &mut [int]) {
+    data.push(9)
+    seen.push(&*data)
+}
+
+fn main() {
+    let mut data = [4, 5, 6]
+    let mut books: Pool[Book] = Pool.new()
+    let id = books.insert(Book(name: str("one"), seen: []))
+    let book = books.get_mut(&id) else { return }
+    if true {
+        let parts = both(book, &mut data)
+        add(parts.seen, parts.data)
+    }
+    print(book.name, book.seen)
+}
+//> one [[4, 5, 6, 9]]
