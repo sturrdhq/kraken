@@ -127,6 +127,8 @@ KR_UNUSED static inline size_t kr_split_X(ITEM_X* v, size_t n, ITEM_X* scratch, 
     ITEM_X* from_end = scratch + n;
     size_t left = 0;
     for (size_t i = 0, end = middle;; end = n) {
+        /* clang does not unroll this by itself, and it makes the sorting of numbers a tenth faster. */
+        #pragma clang loop unroll_count(4)
         for (; i < end; i++) {
             bool is_left = and_equal ? !BEFORE_X(of, v + i) : BEFORE_X(v + i, of);
             from_end--;

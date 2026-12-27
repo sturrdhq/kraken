@@ -105,7 +105,8 @@ fn a_program_in_several_c_files() {
     for i in 0..80 {
         source += &format!(
             "\nfn part{i}(k: int) -> int {{\n    let mut n = {i}\n    change(|x| n += sum(&[x, k], |y| y * {i} + x))\n    \
-             return n + sum(&[k], double)\n}}\n"
+             let mut xs = [k, {i}, 2]\n    xs.sort_by(|a, b| b < a)\n    xs.retain(|x| x != k)\n    \
+             return n + sum(&[k], double) + xs.map(|x| x + 1).filter(|x| x > 3).len() as int\n}}\n"
         );
         main += &format!("    all += part{i}({})\n", i % 5);
     }
@@ -115,6 +116,7 @@ fn a_program_in_several_c_files() {
     for i in 0..80_i64 {
         let k = i % 5;
         want += i + 2 * k + (0..3).map(|x| (x * i + x) + (k * i + x)).sum::<i64>();
+        want += [i, 2].iter().filter(|x| **x != k && **x > 2).count() as i64;
     }
     for args in [&["run"][..], &["run", "--release"]] {
         let out = kraken(args, &source);
@@ -137,9 +139,16 @@ test "with a variable from outside" {
 }
 
 test "a wrong one" { assert(sum(&[1, 2], |x| x) == 4) }
+
+test "lists" {
+    let mut xs = [3, 1, 2]
+    xs.sort_by(|a, b| a < b)
+    xs.retain(|x| x > 1)
+    assert(xs == [2, 3] && xs.any(|x| x == 3))
+}
 "#;
     let out = kraken(&["test"], source);
-    assert!(stdout(&out).contains("1 passed, 1 failed"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("2 passed, 1 failed"), "{}", stdout(&out));
 }
 
 /// The list of functions after a crash goes through closures, in debug and in release. Here, only the places count.
@@ -168,5 +177,94 @@ fn main() {
         let places: Vec<&str> = err.lines().filter_map(|line| line.split_once("main.kr:").map(|(_, at)| at)).collect();
         assert_eq!(places, ["6:48", "11:27", "2:15", "11:18", "5:54", "10:5"], "{mode}: {err}");
         assert!(err.contains("index 3, len 3") && err.contains("called by main at "), "{mode}: {err}");
+    }
+}
+
+/// If the closure of `map`, `retain` or `sort_by` crashes, each item closes once: the new ones that are done, and all
+/// that were in the list.
+#[test]
+fn a_crash_in_the_closure_of_a_list_function() {
+    let source = r#"
+import "std/sync"
+
+struct Note {
+    id: int
+    text: str
+
+    auto fn close(self) { print("closed", self.id) }
+}
+
+fn note(id: int) -> Note { return Note(id: id, text: f"a text that is long enough for the heap {id}") }
+
+fn notes(n: int) -> [Note] {
+    let mut out: [Note] = []
+    for i in 0..n { out.push(note((i * 7 + 3) % n)) }
+    return out
+}
+
+fn check(id: int, bad: int) -> bool {
+    let ok = [1, 2]
+    return ok[id == bad ? 2 : 0] == 1
+}
+
+fn mapping(bad: int) -> int {
+    let from = [0, 1, 2, 3]
+    let made = from.map(|x| {
+        check(x, bad)
+        note(x)
+    })
+    return made.len() as int
+}
+
+fn keeping(bad: int) -> int {
+    let mut all = notes(5)
+    let mut asked = 0
+    all.retain(|n| {
+        asked += 1
+        check(asked, bad) && n.id % 2 == 0
+    })
+    return all.len() as int
+}
+
+fn sorting(bad: int) -> int {
+    let mut all = notes(5)
+    let mut asked = 0
+    all.sort_by(|a, b| {
+        asked += 1
+        check(asked, bad) && a.id < b.id
+    })
+    return all[0].id
+}
+
+fn sorting_many(bad: int) -> int {
+    let mut all: [str] = []
+    for i in 0..300 { all.push(f"a text that is long enough for the heap {i * 7919 % 300}") }
+    let mut asked = 0
+    all.sort_by(|a, b| {
+        asked += 1
+        check(asked, bad) && a < b
+    })
+    return all.len() as int
+}
+
+fn main() {
+    for f in [mapping, keeping, sorting] { print("crash", sync.catch_panic(f, 3).is_none()) }
+    for bad in [1, 2, 40, 299, 300, 700, 1500] { print(sync.catch_panic(sorting_many, bad).is_none()) }
+    print(sorting_many(1000000))
+}
+"#;
+    let mut want = String::new();
+    // Three new items are done, then: 3 goes at once and the others with the list, and nothing is sorted yet.
+    for closed in [&[0, 1, 2][..], &[3, 0, 2, 4, 1], &[0, 2, 3, 4, 1]] {
+        want += &closed.iter().map(|id| format!("closed {id}\n")).collect::<String>();
+        want += "crash true\n";
+    }
+    want += &"true\n".repeat(7);
+    want += "300\n";
+    for mode in ["--debug", "--release"] {
+        let out = kraken(&["run", mode], source);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stdout(&out), want, "{mode}: {err}");
+        assert_eq!(err.matches("in check\n").count(), 10, "{mode}: {err}");
     }
 }
