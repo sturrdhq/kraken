@@ -1095,7 +1095,7 @@ impl<'a> Printer<'a> {
             let what = if f.has_self && i == 0 {
                 p.self_param()
             } else {
-                let name = p.name_colon();
+                let name = if param.ty.is_c_part() { Doc::Nil } else { p.name_colon() };
                 concat(vec![name, p.type_expr(&param.ty)])
             };
             concat(vec![what, p.sources(&param.from)])
@@ -1190,6 +1190,7 @@ impl<'a> Printer<'a> {
             TypeKind::Qualified { item, .. } => {
                 concat(vec![self.tok(), self.tok(), self.type_expr(item)])
             }
+            TypeKind::CPart { .. } => concat(vec![self.tok(), self.tok(), self.tok()]),
             TypeKind::List(inner) => concat(vec![self.tok(), self.type_expr(inner), self.tok()]),
             TypeKind::Array { elem, len } => self.item_and_length(|p| p.type_expr(elem), len),
             TypeKind::Map(key, value) => concat(vec![

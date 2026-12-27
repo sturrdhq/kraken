@@ -20,9 +20,17 @@ pub struct Callback {
 }
 
 impl Callback {
-    pub fn new(ty: &Type) -> Option<Callback> {
+    pub fn new(ty: &Type, written: &TypeExpr) -> Option<Callback> {
         let FnType { params, return_type, .. } = ty.as_fn()?;
-        Some(Callback { params: params.iter().map(as_pointer).collect(), result: return_type.clone() })
+        let mut params: Vec<Type> = params.iter().map(as_pointer).collect();
+        let (_, written) = written_parts(written)?;
+        for (ty, written) in params.iter_mut().zip(&written.params) {
+            // C can also give the `void *` back as a `const void *`.
+            if let (true, Type::CPtr { mutable, .. }) = (written.ty.is_c_part(), ty) {
+                *mutable = false;
+            }
+        }
+        Some(Callback { params, result: return_type.clone() })
     }
 
     /// Which argument the small function gives to C for parameter `k`.

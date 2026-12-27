@@ -953,6 +953,14 @@ pub struct FnType {
 }
 
 impl FnType {
+    /// The type of a closure whose `data` is the parameter `data` in C.
+    pub fn without_data(&self, data: usize) -> Self {
+        let mut own = self.clone();
+        own.params.remove(data);
+        own.param_from.remove(data);
+        own
+    }
+
     /// The type of a closure whose result can point at anything.
     pub fn of_closure(params: Vec<Type>, return_type: Type) -> Self {
         Self {
@@ -1327,9 +1335,22 @@ pub struct TypeRegistry {
     pub c_structs: HashSet<String>,
     /// The functions that are written in C.
     pub c_functions: HashSet<String>,
+    /// What each parameter of a C function is, if one of them is a `clicked.data`.
+    pub c_params: HashMap<String, Vec<CParam>>,
     /// The types of function values that can be a closure with variables of its own. Such a value has a counter, see
     /// `is_counted`. Each type is here without its `from`.
     pub counted: HashSet<FnType>,
+}
+
+/// A parameter of a C function with a `clicked.data`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CParam {
+    /// The call gives it.
+    Given,
+    /// A function that the call gives, and that gets its `data` as the parameter with this number.
+    Function { data: usize },
+    /// The `data` of the parameter with this number. The call leaves it out.
+    Data { of: usize },
 }
 
 /// `trait Shape { ... }`.
@@ -1573,6 +1594,14 @@ impl Closing {
 }
 
 impl TypeRegistry {
+    /// The parameters of a C function that a call gives, each with its number in C.
+    pub fn given_to_c(&self, sig: &FnSig) -> Vec<(usize, CParam)> {
+        match self.c_params.get(&sig.name) {
+            Some(all) => all.iter().copied().enumerate().filter(|(_, p)| !matches!(p, CParam::Data { .. })).collect(),
+            None => (0..sig.params.len()).map(|i| (i, CParam::Given)).collect(),
+        }
+    }
+
     /// Computes inline-cycle SCCs (for automatic recursive boxing) and owned-cycle SCCs
     /// (for stack-safe iterative drop/copy/eq). Must be called once all struct/enum fields are resolved.
     pub fn analyze_recursive_types(&mut self) {

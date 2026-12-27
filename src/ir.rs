@@ -6,7 +6,7 @@ use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, stmts_
 use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
-use crate::types::{
+use crate::types::{CParam, 
     ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, SigPlaces, TEXT_OF, TextOp, Type,
     TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected, pointee_expected,
     version_name,
@@ -1038,6 +1038,13 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
     }
 }
 
+const FOR_C: &str = " for C";
+
+/// Whether this is the name of a function that only C calls.
+pub fn is_way_from_c(name: &str) -> bool {
+    name.ends_with(FOR_C) || name.contains(&format!("{FOR_C} with "))
+}
+
 /// Puts each function that C calls instead of another one right before that one, so that the C compiler can make one out of
 /// both. The same function can go to C in several places, and always has the same address.
 fn with_ways_from_c(functions: Vec<IrFunction>) -> Vec<IrFunction> {
@@ -1055,13 +1062,25 @@ fn with_ways_from_c(functions: Vec<IrFunction>) -> Vec<IrFunction> {
     }
     let mut all = Vec::with_capacity(ways.len() + others.len());
     for f in others {
-        if let Some(mut way) = ways.remove(&format!("{} for C", f.name)) {
+        if let Some(mut way) = ways.remove(&format!("{}{FOR_C}", f.name)) {
             way.with_next = true;
             all.push(way);
         }
         all.push(f);
     }
+    // These call whatever closure they get.
+    let mut others: Vec<IrFunction> = ways.into_values().collect();
+    others.sort_by(|a, b| a.name.cmp(&b.name));
+    all.extend(others);
     all
+}
+
+/// The names of the parameters of a closure, or numbers for anything else.
+fn param_names(function: &Expr, count: usize) -> Vec<String> {
+    match &function.kind {
+        ExprKind::Closure(closure) => closure.params.iter().map(|param| param.name.name.clone()).collect(),
+        _ => (1..=count).map(|number| format!("parameter {number}")).collect(),
+    }
 }
 
 /// Keeps the second version of a `string` only if something shows a value of that type.
@@ -6457,17 +6476,31 @@ impl<'a> FnLowerer<'a> {
         // A `&T` for a `*T` stays a `&T` here, and becomes a C pointer in the call.
         let known = self.registry.expr_types.get(&self.key);
         let given = |arg: &CallArg| known.and_then(|types| types.get(&arg.value.span)).filter(|ty| matches!(ty, Type::Ref { .. }));
-        let types: Vec<&Type> = args.iter().zip(&sig.params).map(|(arg, (_, ty, _))| given(arg).unwrap_or(ty)).collect();
-        let mut values = Vec::with_capacity(args.len());
-        for ((arg, ty), (_, wanted, _)) in args.iter().zip(types).zip(&sig.params) {
-            if let Some(f) = wanted.as_fn() {
-                values.push(self.lower_function_for_c(&arg.value, f)?);
-                continue;
-            }
-            let value = self.lower_expr(&arg.value, Some(ty))?;
-            values.push(self.coerce_if_needed(value, ty));
+        let given_to_c = self.registry.given_to_c(sig);
+        let declared = given_to_c.iter().map(|(i, _)| &sig.params[*i].1);
+        let types: Vec<&Type> = args.iter().zip(declared).map(|(arg, ty)| given(arg).unwrap_or(ty)).collect();
+        // In the order of C. A `clicked.data` is the closure that is given for `clicked`.
+        let mut values: Vec<Option<LocalId>> = vec![None; sig.params.len()];
+        let mut data: HashMap<usize, LocalId> = HashMap::new();
+        for ((arg, ty), (i, kind)) in args.iter().zip(types).zip(&given_to_c) {
+            let wanted = &sig.params[*i].1;
+            values[*i] = Some(if let CParam::Function { data: at } = kind {
+                let (way, closure) = self.lower_closure_for_c(&arg.value, wanted, *at)?;
+                data.insert(*i, closure);
+                way
+            } else if let Some(f) = wanted.as_fn() {
+                self.lower_function_for_c(&arg.value, f)?
+            } else {
+                let value = self.lower_expr(&arg.value, Some(ty))?;
+                self.coerce_if_needed(value, ty)
+            });
         }
-        let args = values;
+        for (i, kind) in self.registry.c_params.get(&sig.name).into_iter().flatten().enumerate() {
+            if let CParam::Data { of } = kind {
+                values[i] = data.get(of).copied();
+            }
+        }
+        let args = values.into_iter().collect::<Option<Vec<LocalId>>>()?;
         let callee = IrCallee::Function(sig.name.clone());
         let pointer = match &sig.return_type {
             Type::Void => {
@@ -6505,28 +6538,71 @@ impl<'a> FnLowerer<'a> {
         let Some(IrInst::Const { value: IrConst::Function(called), .. }) = made else {
             unreachable!("the checker only lets functions through that are written by their name");
         };
-        let way = format!("{called} for C");
+        let way = format!("{called}{FOR_C}");
         let called = std::mem::replace(called, way.clone());
 
         let Type::Fn(own) = self.locals[value].ty.clone() else { return None };
-        let mut start = Self::empty(self.registry, self.key.clone(), way, &own.return_type, &None);
-        let names: Vec<&str> = match (&function.kind, self.registry.functions.get(&called)) {
-            (ExprKind::Closure(closure), _) => closure.params.iter().map(|param| &param.name.name[..]).collect(),
-            (_, Some(sig)) => sig.params.iter().map(|(name, _, _)| &name[..]).collect(),
-            _ => Vec::new(),
+        let names = match (&function.kind, self.registry.functions.get(&called)) {
+            (_, Some(sig)) => sig.params.iter().map(|(name, _, _)| name.clone()).collect(),
+            _ => param_names(function, own.params.len()),
         };
-        for (name, ty) in names.into_iter().zip(&own.params) {
-            let id = start.new_local(name, ty.clone());
-            start.params.push((id, name.to_string(), ty.clone()));
-        }
-        let args = start.params.iter().map(|(id, _, _)| *id).collect();
-        let dst = (own.return_type != Type::Void).then(|| start.new_local("_result", own.return_type.clone()));
-        start.emit(IrInst::Call { dst, callee: IrCallee::Function(called), args, at: Span::default() });
-        start.terminate(IrTerm::Return(dst));
-        let mut start = start.finish();
-        start.starts = Some(IrStart { result: own.return_type.clone(), way: IrWay::FromC { is_kept: !f.is_closure } });
-        self.closures.push(start);
+        let params = names.into_iter().zip(own.params.iter().cloned()).collect();
+        self.add_way_from_c(way, params, &own.return_type, !f.is_closure, |_| IrCallee::Function(called));
         Some(value)
+    }
+
+    /// Lowers a closure for C, which gets the address of a function and the closure itself. C gives the closure back to that
+    /// function as the parameter `data`, and there it is called.
+    fn lower_closure_for_c(&mut self, function: &Expr, wanted: &Type, data: usize) -> Option<(LocalId, LocalId)> {
+        let (mutable, f) = wanted.as_closure()?;
+        let own = f.without_data(data);
+        let ty = Type::make_ref(mutable, Type::Fn(Box::new(own.clone())));
+        let closure = self.lower_expr(function, Some(&ty))?;
+        let closure = self.coerce_if_needed(closure, &ty);
+        // Which code it runs is known if it is made right here.
+        let made = match self.blocks[self.cur_bb].insts.last() {
+            Some(IrInst::MakeClosure { dst, function, .. }) if *dst == closure => Some(function.clone()),
+            _ => None,
+        };
+        let way = match &made {
+            Some(function) => format!("{function}{FOR_C}"),
+            None => format!("{ty}{FOR_C} with {data}"),
+        };
+        let names = param_names(function, own.params.len());
+        let mut params: Vec<(String, Type)> = names.into_iter().zip(own.params.iter().cloned()).collect();
+        params.insert(data, ("data".to_string(), ty));
+        self.add_way_from_c(way.clone(), params, &own.return_type, false, |params| {
+            let closure = params.remove(data);
+            made.map_or(IrCallee::Value(closure), |function| IrCallee::Closure { function, closure })
+        });
+        let address = Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() }));
+        let dst = self.new_local("_fn", address);
+        self.emit(IrInst::Const { dst, value: IrConst::Function(way) });
+        Some((dst, closure))
+    }
+
+    /// Adds the function `name` that C calls. `callee` tells what it calls, and takes that out of the parameters if it is one.
+    fn add_way_from_c(
+        &mut self,
+        name: String,
+        params: Vec<(String, Type)>,
+        result: &Type,
+        is_kept: bool,
+        callee: impl FnOnce(&mut Vec<LocalId>) -> IrCallee,
+    ) {
+        let mut way = Self::empty(self.registry, self.key.clone(), name, result, &None);
+        for (name, ty) in params {
+            let id = way.new_local(&name, ty.clone());
+            way.params.push((id, name, ty));
+        }
+        let mut args = way.params.iter().map(|(id, _, _)| *id).collect();
+        let callee = callee(&mut args);
+        let dst = (*result != Type::Void).then(|| way.new_local("_result", result.clone()));
+        way.emit(IrInst::Call { dst, callee, args, at: Span::default() });
+        way.terminate(IrTerm::Return(dst));
+        let mut way = way.finish();
+        way.starts = Some(IrStart { result: result.clone(), way: IrWay::FromC { is_kept } });
+        self.closures.push(way);
     }
 
     /// Lowers the name of a function where a value goes.
@@ -10646,7 +10722,7 @@ fn resolve_type_for_ir(
                 Type::Enum(full)
             }
         }
-        TypeKind::Qualified { .. } => Type::Error,
+        TypeKind::Qualified { .. } | TypeKind::CPart { .. } => Type::Error,
         TypeKind::List(inner) => Type::List(Box::new(resolve_type_for_ir(registry, inner, _diags))),
         TypeKind::Array { elem, len } => Type::Array(
             Box::new(resolve_type_for_ir(registry, elem, _diags)),

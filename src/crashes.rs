@@ -101,8 +101,22 @@ pub fn called_by_c_that_wait<'m>(module: &'m IrModule, registry: &TypeRegistry) 
     called.filter(|f| can_wait(module, registry, f)).map(|f| (&f.name[..], f.is_kept_by_c())).collect()
 }
 
+/// The functions that C calls with a closure that can change something, and that can get C to call the same closure again
+/// before it is done.
+pub fn called_again_by_c<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashSet<&'m str> {
+    let can_change = |f: &&IrFunction| f.params.iter().any(|(_, _, ty)| ty.as_closure().is_some_and(|(mutable, _)| mutable));
+    let called = module.functions.iter().filter(|f| f.is_called_by_c()).filter(can_change);
+    let in_c = |name: &str| registry.c_functions.contains(name);
+    called.filter(|f| reaches(module, registry, f, in_c)).map(|f| &f.name[..]).collect()
+}
+
 /// Whether a task can wait while `f` runs: for a lock, a message, another task. It only has to be right if it says no.
 fn can_wait(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> bool {
+    reaches(module, registry, f, |name| is_in_c(registry, name))
+}
+
+/// Whether `f` can call a function that `in_c` finds, itself or through others. If it isn't known what it calls, it can.
+fn reaches(module: &IrModule, registry: &TypeRegistry, f: &IrFunction, in_c: impl Fn(&str) -> bool) -> bool {
     let functions: HashMap<&str, &IrFunction> = module.functions.iter().map(|f| (&f.name[..], f)).collect();
     let mut seen: HashSet<String> = HashSet::new();
     let mut open = vec![f];
@@ -128,7 +142,7 @@ fn can_wait(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> bool 
             );
         }
         for name in called {
-            if is_in_c(registry, &name) {
+            if in_c(&name) {
                 return true;
             }
             if let Some(f) = functions.get(&name[..]).filter(|_| seen.insert(name.clone())) {

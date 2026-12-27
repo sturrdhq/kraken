@@ -89,6 +89,7 @@ impl ProgramChecker<'_> {
         let Some(sig) = self.registry.functions.get(&f.key()).cloned() else {
             return;
         };
+        self.check_c_parts(f);
         let written = f.params.iter().map(|param| &param.ty).chain(&f.return_type);
         let types = sig.params.iter().map(|(_, ty, _)| ty).chain(f.return_type.is_some().then_some(&sig.return_type));
         for (i, (written, ty)) in written.zip(types).enumerate() {
@@ -130,11 +131,11 @@ impl<'a> FnChecker<'a> {
     /// The signature of a C function for this call. A `&T` fits a `*T`, so where that is given, it is the
     /// type of the parameter. Then the borrow rules see an ordinary call.
     pub(super) fn c_call(&mut self, sig: &FnSig, args: &'a [CallArg]) -> FnSig {
-        let mut sig = sig.clone();
+        let mut sig = self.without_c_parts(sig);
+        if sig.params.len() != args.len() {
+            return sig;
+        }
         for (arg, (_, wanted, _)) in args.iter().zip(&mut sig.params) {
-            if let Some(function) = Self::wanted_by_c(wanted) {
-                *wanted = function;
-            }
             let Some((_, item)) = c_pointer(wanted) else {
                 continue;
             };

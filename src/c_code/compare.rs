@@ -113,7 +113,8 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
                     let name = c_name(at, &decl.name.name);
                     let is_used = used.contains(name.as_str());
                     let sig = registry.functions.get(&name)?;
-                    let callbacks = sig.params.iter().map(|(_, ty, _)| Callback::new(ty)).collect();
+                    let params = sig.params.iter().zip(&decl.params);
+                    let callbacks = params.map(|((_, ty, _), written)| Callback::new(ty, &written.ty)).collect();
                     found.functions.push(Function { decl, sig, header: &block.header, is_used, callbacks });
                 }
                 _ => {}
@@ -569,7 +570,9 @@ impl Function<'_> {
                 in_kraken(Place::Param(i, k), written, plain, own.map(|param| &param.ty), &mut structs)?
             };
             let name = own.map_or_else(|| format!("p{}", k + 1), |param| param.name.name.clone());
-            write!(line, "{}{name}: {ty}", if k > 0 { ", " } else { "" }).unwrap();
+            line += if k > 0 { ", " } else { "" };
+            // `clicked.data` has no type of its own.
+            line += &if ty == name { ty } else { format!("{name}: {ty}") };
         }
         line.push(')');
         if plain.result != "void" {

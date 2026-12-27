@@ -359,7 +359,7 @@ impl<'a> FnChecker<'a> {
             return self.check_user_fn_call(&sig, None, args, span);
         }
         if let Some(mut sig) = self.registry.functions.get(fname).cloned() {
-            if self.registry.c_functions.contains(fname) && sig.params.len() == args.len() {
+            if self.registry.c_functions.contains(fname) {
                 if self.closure_uses_outside(&sig, args) {
                     return ExprInfo::error();
                 }

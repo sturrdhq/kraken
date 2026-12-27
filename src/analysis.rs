@@ -951,7 +951,7 @@ impl Ty {
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
             // It has no parts and no methods, so its name is enough.
-            TypeKind::CPtr { .. } | TypeKind::Fails { .. } => Ty::Named(fmt_type(ty)),
+            TypeKind::CPtr { .. } | TypeKind::Fails { .. } | TypeKind::CPart { .. } => Ty::Named(fmt_type(ty)),
             TypeKind::Optional(inner) => Ty::Opt(Box::new(Ty::from_expr(inner))),
             TypeKind::Fn(f) => {
                 let param = |p: &FnTypeParam| {
@@ -3856,6 +3856,12 @@ impl Walker {
 
     fn type_expr(&mut self, ty: &TypeExpr) {
         match &ty.kind {
+            // Its parameter can come after it. Another name is a mistake that the checker reports.
+            TypeKind::CPart { of, .. } => {
+                if let Some(id) = self.lookup(&of.name).filter(|id| self.symbols[*id].kind == Kind::Param) {
+                    self.use_symbol(id, of.span);
+                }
+            }
             TypeKind::Named(name) => {
                 if let Some(id) = self.type_param(name) {
                     self.use_symbol(id, ty.span);

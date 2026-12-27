@@ -996,6 +996,7 @@ impl Names<'_> {
                 }
                 return;
             }
+            TypeKind::CPart { .. } => return,
             TypeKind::CPtr { .. } => {
                 if !self.is_bundled {
                     self.errors.push(
@@ -1070,6 +1071,7 @@ impl Names<'_> {
     fn type_expr(&mut self, ty: &mut TypeExpr) {
         match &mut ty.kind {
             TypeKind::Named(name) => *name = self.name(name, ty.span, Place::Type),
+            TypeKind::CPart { .. } => {}
             TypeKind::Generic { name, args } => {
                 name.name = self.name(&name.name, name.span, Place::Type);
                 args.iter_mut().for_each(|a| self.type_expr(a));
