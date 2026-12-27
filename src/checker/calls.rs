@@ -675,6 +675,10 @@ impl<'a> FnChecker<'a> {
         let arg_spans: Vec<Span> = (0..sig.params.len()).map(arg_span).collect();
 
         let mut object_root = None;
+        // The fields of one value never lead to the same data if something can change it. So `x.a.add(x.b)` can't go wrong.
+        let object = receiver.as_ref().and_then(|(object, _)| field_path(object));
+        let is_apart = |arg: &CallArg| object.as_ref().zip(field_path(&arg.value)).is_some_and(|(a, b)| are_apart(a, &b));
+        let apart: Vec<bool> = args.iter().map(is_apart).collect();
         if let Some((object, recv)) = receiver {
             object_root = recv.place.as_ref().and_then(|place| place.root);
             arg_infos.push(self.check_receiver(sig, object, recv));
@@ -693,7 +697,11 @@ impl<'a> FnChecker<'a> {
                     n.span,
                 );
             }
+            let errors = self.diagnostics.len();
             let mut info = self.check_expr(&arg.value, Some(pty));
+            if can_edit && self.diagnostics.len() > errors {
+                self.or_take_the_value(sig, arg_infos.len(), &arg.value);
+            }
             self.needs_value(&mut info, &arg.value);
             self.check_type_for(pty, &mut info, &arg.value, Wanted::Param { name: pname, span: *pspan, can_edit });
 
@@ -778,7 +786,7 @@ impl<'a> FnChecker<'a> {
         self.unlock_to(lock_start);
         // A method that takes its object holds it like any other argument.
         if self_count == 1 && matches!(sig.params[0].1, Type::Ref { .. } | Type::StrView) {
-            self.check_receiver_conflicts(sig, &arg_infos, &arg_spans);
+            self.check_receiver_conflicts(sig, &arg_infos, &arg_spans, &apart);
             let moving: Vec<&[BorrowEntry]> = arg_infos.iter().map(|arg| &arg.borrowed_vars[..]).collect();
             self.check_no_new_pointer(object_root, &arg_infos[0].borrowed_vars, &moving, false, all_args(args));
         }
@@ -967,8 +975,9 @@ impl<'a> FnChecker<'a> {
 
     /// The object was only locked for reading while the arguments were worked out. Once the method
     /// runs, no argument may still borrow something that `self` can change.
-    pub(super) fn check_receiver_conflicts(&mut self, sig: &FnSig, infos: &[ExprInfo], spans: &[Span]) {
-        for (j, info) in infos.iter().enumerate().skip(1) {
+    /// `apart` says which arguments are in another field than the object.
+    fn check_receiver_conflicts(&mut self, sig: &FnSig, infos: &[ExprInfo], spans: &[Span], apart: &[bool]) {
+        for (j, info) in infos.iter().enumerate().skip(1).filter(|(j, _)| !apart[j - 1]) {
             let clash = infos[0].borrowed_vars.iter().find_map(|a| {
                 let clashes = |b: &BorrowEntry| {
                     b.hits(a.target, &a.fields)
@@ -2790,4 +2799,35 @@ impl<'a> FnChecker<'a> {
 /// Where the arguments of a call are written.
 pub(super) fn all_args(args: &[CallArg]) -> Span {
     args.iter().map(|a| a.span).reduce(Span::merge).unwrap_or_default()
+}
+
+/// The variable and the fields that lead to `expr`, up to the first item: `[x, a, b]` for `x.a.b[0].c` or
+/// `&mut *x.a.b`. `None` if it doesn't begin with a variable.
+fn field_path(mut expr: &Expr) -> Option<Vec<&str>> {
+    let mut path = Vec::new();
+    loop {
+        expr = match &expr.kind {
+            ExprKind::Ident(name) => {
+                path.push(&name[..]);
+                path.reverse();
+                return Some(path);
+            }
+            ExprKind::Field { object, field } => {
+                path.push(&field.name[..]);
+                object
+            }
+            ExprKind::Index { object, .. } => {
+                path.clear();
+                object
+            }
+            ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut | UnaryOp::Deref, expr } => expr,
+            _ => return None,
+        }
+    }
+}
+
+/// True if the paths go through two fields of one value.
+fn are_apart(a: &[&str], b: &[&str]) -> bool {
+    let same = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    same > 0 && same < a.len().min(b.len())
 }

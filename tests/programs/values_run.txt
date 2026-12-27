@@ -1145,8 +1145,8 @@ fn main() {
 //> show a long
 //> close a long name for the heap, second
 //> a long name for the heap, second
-//> close a long name for the heap, third
 //> show first
+//> close a long name for the heap, third
 
 === kept_pointer__store_in_a_field_behind_it
 struct Doc { text: &mut str }

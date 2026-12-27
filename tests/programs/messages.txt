@@ -1916,3 +1916,147 @@ fn main() {
 //> 14 |     print(c.recv(), all.jobs.recv_timeout(5))
 //>    |                              ^^^^^^^^^^^^
 //>    = help: a channel has two ends now: `all.jobs.receiver.recv_timeout(...)`
+
+=== changing a new value
+struct Dice {
+    seed: int
+    list: [int]
+
+    fn roll(&mut self) -> int { return self.seed }
+}
+
+fn dice() -> Dice { return Dice(seed: 1, list: [1]) }
+
+fn use_it(d: &mut Dice) -> int { return d.roll() }
+
+fn grow(numbers: &mut [int]) { numbers.push(1) }
+
+fn first(numbers: &mut [int]) -> &mut int { return &mut numbers[0] }
+
+fn add[T](items: &mut [T]) { print(items.len()) }
+
+fn maybe() -> int? { return 1 }
+
+fn main() {
+    print(use_it(&mut dice()))
+    grow(&mut [1, 2, 3])
+    grow(&mut dice().list)
+    print(*first(&mut [1, 2]))
+    add(&mut [1])
+    let d = &mut dice()
+    print(d.seed)
+    let m = &mut maybe() else { return }
+    print(*m)
+    dice().list[0] = 5
+    dice().seed += 1
+    let mut xs = [1, 2]
+    xs[..1] = [3]
+    grow(&mut xs[..1])
+}
+//> error: cannot take `&mut` of a temporary value
+//>   --> main.kr:21:18
+//>    |
+//> 21 |     print(use_it(&mut dice()))
+//>    |                  ^^^^^^^^^^^
+//>    = help: write `let mut value = dice()` first, and then `&mut value`, or let `use_it` take the value itself: `d: Dice`
+//>
+//> error: cannot take `&mut` of a temporary value
+//>   --> main.kr:22:10
+//>    |
+//> 22 |     grow(&mut [1, 2, 3])
+//>    |          ^^^^^^^^^^^^^^
+//>    = help: write `let mut list = [1, 2, 3]` first, and then `&mut list`, or let `grow` take the value itself: `numbers: [i64]`
+//>
+//> error: cannot take `&mut` of a temporary value
+//>   --> main.kr:23:10
+//>    |
+//> 23 |     grow(&mut dice().list)
+//>    |          ^^^^^^^^^^^^^^^^
+//>    = help: write `let mut value = dice()` first, and then `&mut value.list`, or let `grow` take the value itself: `numbers: [i64]`
+//>
+//> error: cannot take `&mut` of a temporary value
+//>   --> main.kr:24:18
+//>    |
+//> 24 |     print(*first(&mut [1, 2]))
+//>    |                  ^^^^^^^^^^^
+//>    = help: write `let mut list = [1, 2]` first, and then `&mut list`
+//>
+//> error: cannot take `&mut` of a temporary value
+//>   --> main.kr:25:9
+//>    |
+//> 25 |     add(&mut [1])
+//>    |         ^^^^^^^^
+//>    = help: write `let mut list = [1]` first, and then `&mut list`
+//>
+//> error: cannot take `&mut` of a temporary value
+//>   --> main.kr:26:13
+//>    |
+//> 26 |     let d = &mut dice()
+//>    |             ^^^^^^^^^^^
+//>    = help: write `let mut value = dice()` first, and then `&mut value`
+//>
+//> error: cannot take `&mut` of a temporary value
+//>   --> main.kr:28:13
+//>    |
+//> 28 |     let m = &mut maybe() else { return }
+//>    |             ^^^^^^^^^^^^
+//>    = help: write `let mut value = maybe()` first, and then `&mut value`
+//>
+//> error: cannot assign to a temporary value
+//>   --> main.kr:30:5
+//>    |
+//> 30 |     dice().list[0] = 5
+//>    |     ^^^^^^^^^^^^^^
+//>    = help: write `let mut value = dice()` first, and then assign to `value.list[0]`
+//>
+//> error: cannot assign to a temporary value
+//>   --> main.kr:31:5
+//>    |
+//> 31 |     dice().seed += 1
+//>    |     ^^^^^^^^^^^
+//>    = help: write `let mut value = dice()` first, and then assign to `value.seed`
+//>
+//> error: cannot assign to a temporary value
+//>   --> main.kr:33:5
+//>    |
+//> 33 |     xs[..1] = [3]
+//>    |     ^^^^^^^
+//>
+//> error: this part is a `&[i64]`, so it can only be read
+//>   --> main.kr:34:10
+//>    |
+//> 34 |     grow(&mut xs[..1])
+//>    |          ^^^^^^^^^^^^
+//>    = help: change the items through the list itself
+
+=== changing a new text
+fn name(t: &mut str) { t.push('x') }
+
+fn word(t: &mut &str) { *t = "b" }
+
+fn main() {
+    name(&mut "abc")
+    let text = str(" b ")
+    name(&mut text.trim())
+    word(&mut "abc")
+}
+//> error: cannot take `&mut` of a temporary value
+//>  --> main.kr:6:10
+//>   |
+//> 6 |     name(&mut "abc")
+//>   |          ^^^^^^^^^^
+//>   = help: write `let mut text = str("abc")` first, and then `&mut text`, or let `name` take the value itself: `t: str`
+//>
+//> error: cannot take `&mut` of a temporary value
+//>  --> main.kr:8:10
+//>   |
+//> 8 |     name(&mut text.trim())
+//>   |          ^^^^^^^^^^^^^^^^
+//>   = help: write `let mut value = str(text.trim())` first, and then `&mut value`, or let `name` take the value itself: `t: str`
+//>
+//> error: cannot take `&mut` of a temporary value
+//>  --> main.kr:9:10
+//>   |
+//> 9 |     word(&mut "abc")
+//>   |          ^^^^^^^^^^
+//>   = help: write `let mut value = "abc"` first, and then `&mut value`, or let `word` take the value itself: `t: &str`
