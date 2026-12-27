@@ -1914,6 +1914,8 @@ static void crowd_begins_later(bool one, bool show) {
     CHECK(end <= 150000, "if they end at once, nobody waits");
 #endif
     if (one) {
+        /* On a busy computer, the worker can seem to be stuck. Then a second one would take tasks from it. */
+        bool helps = crowd_no_help();
         int small = 0;
         for (int round = 0; round < rounds && small < 1500; round++) {
             int n = crowd_that_yields_to((Yielder){ends_at_once, 5000, 10});
@@ -1925,10 +1927,11 @@ static void crowd_begins_later(bool one, bool show) {
             CHECK(kr_tasks_wait(60000), "all of them end");
             if (news_before > ten) ten = news_before;
         }
-        /* These do not depend on how busy the computer is: a new one calculates for at least 5 or 100 us. */
+        /* These do not depend on how busy it is: a new one calculates for at least 5 or 100 us. */
         int brief = crowd_that_yields_to((Yielder){calculates_little, 4000, 5});
         int large = crowd_that_yields_to((Yielder){calculates_and_ends, 100, 5});
         int late = crowd_yields_late();
+        atomic_store(&kr_tasks.look_helps, helps);
         /* By chance, that can also happen in one of 40 rounds without such a rule. */
         int help = 0;
         for (int round = 0; round < 12 && help < 3; round++) help += crowd_helps_in_turn() >= 5;
@@ -1949,7 +1952,7 @@ static void crowd_begins_later(bool one, bool show) {
         crowd_of_all_kinds();
         crowd_woken_from_outside();
         /* A worker that seems to be stuck gets help after some ms. Here it has to do this on its own. */
-        bool helps = crowd_no_help();
+        helps = crowd_no_help();
         int waits = 0;
         for (int round = 0; round < rounds; round++) {
             int more;
