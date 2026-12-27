@@ -283,7 +283,7 @@ impl<'a> FnChecker<'a> {
     /// `value.field`, where the type of the value has no such field.
     pub(super) fn no_field(&self, ty: &Type, field: &Ident) -> Diagnostic {
         if let Type::CPtr { .. } = ty {
-            return c_types::only_c_reads(ty, field.span);
+            return c_types::only_c_reads(self.registry, ty, field.span);
         }
         let name = &field.name;
         let found =

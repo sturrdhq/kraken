@@ -10895,6 +10895,16 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 p(1)
             ),
 
+            // With a `const T*`, clang would expect a place where a `T` can be. In a packed struct it can be anywhere.
+            "std/c::read" => format!(
+                "\
+    const void* _from = v{};
+    {ret_ct} _value;
+    memcpy(&_value, _from, sizeof(_value));
+    return _value;",
+                p(0)
+            ),
+
             // ---- std/clock ----
             "std/clock::now_ms" => "    return kr_time_now_ms();".to_string(),
             "std/clock::monotonic_ns" => "    return kr_time_timer_ns();".to_string(),

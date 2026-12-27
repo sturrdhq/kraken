@@ -1356,9 +1356,9 @@ An `extern "C"` block declares functions, structs and constants of C. Around the
   - Kraken code can't make a pointer out of a number. If a field with a pointer is in the same place as another field, only C can change that other one, and `&mut` of it isn't possible either. Reading always works.
 - **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call. For a `&str`, use `c.text`, because C text ends with a zero byte.
 - **Null:** if C gives null for a type without a `?`, that is a panic.
-- **Kraken can't read through a C pointer.** `std/c` copies: `c.read_text(p) -> str?` for text that ends with a zero byte, `c.read_bytes(p, len) -> [u8]`, and `c.text(s) -> [u8]?` for the way to C. Two C pointers are equal if they lead to the same place.
+- **Kraken can't read through a C pointer.** `std/c` copies: `c.read_text(p) -> str?` for text that ends with a zero byte, `c.read_bytes(p, len) -> [u8]`, `c.read(p) -> T` for a number or a struct with fields, and `c.text(s) -> [u8]?` for the way to C. `c.read(e).kind` costs what `e->kind` costs in C: clang only reads the fields that are used. Two C pointers are equal if they lead to the same place.
 - **A value with a C pointer in it stays in its task**, because many C libraries don't allow anything else.
-- **What Kraken can't check:** that the C code itself is right, that a pointer in a union is the field that C has filled, that a pointer still leads to something, that `read_text` and `read_bytes` don't read too far, and that C doesn't keep a pointer to a Kraken value after the call.
+- **What Kraken can't check:** that the C code itself is right, that a pointer in a union is the field that C has filled, that a pointer still leads to something, that `read`, `read_text` and `read_bytes` don't read too far, and that C doesn't keep a pointer to a Kraken value after the call.
 
 The libraries and C files come from `kraken.toml`:
 

@@ -78,10 +78,18 @@ pub(super) fn pointer_type(
 }
 
 /// `*p` or `p.field`, where `p` is a C pointer.
-pub(super) fn only_c_reads(ty: &Type, span: Span) -> Diagnostic {
-    Diagnostic::error(format!("only C can read what `{ty}` points to"), span)
-        .with_code("c-pointer-read")
-        .with_help("pass it to a C function that gives the value")
+pub(super) fn only_c_reads(registry: &TypeRegistry, ty: &Type, span: Span) -> Diagnostic {
+    let (message, help) = match ty {
+        Type::CPtr { inner, .. } if matches!(**inner, Type::Struct(_)) && !registry.is_c_value(inner) => (
+            format!("only C can read what `{ty}` points to"),
+            format!("write the fields that you need in the `extern` block, such as `struct {inner} {{ .. }}`, or pass it to a C function"),
+        ),
+        _ => (
+            format!("`{ty}` is a pointer of C, so the value has to be copied first"),
+            "write `c.read(..)` around the pointer, with `import \"std/c\"`".to_string(),
+        ),
+    };
+    Diagnostic::error(message, span).with_code("c-pointer-read").with_help(help)
 }
 
 /// The mistake of using a struct of C by itself.

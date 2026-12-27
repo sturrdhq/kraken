@@ -2223,7 +2223,13 @@ impl<'a> FnChecker<'a> {
                 }
             }
             (TypeKind::Ref { inner, .. }, Type::Ref { inner: t, .. }) => self.fit(inner, t, params, found),
-            (TypeKind::CPtr { inner, .. }, Type::CPtr { inner: t, .. }) => self.fit(inner, t, params, found),
+            // A `&` and a `?` don't fit there, and the message about that is better with the type.
+            (TypeKind::CPtr { inner, .. }, Type::CPtr { inner: t, .. } | Type::Ref { inner: t, .. }) => {
+                self.fit(inner, t, params, found);
+            }
+            (TypeKind::CPtr { .. }, Type::Optional(t)) if matches!(**t, Type::CPtr { .. }) => {
+                self.fit(written, t, params, found);
+            }
             (TypeKind::Ref { inner, .. }, Type::StrView) => self.fit(inner, &Type::Str, params, found),
             (TypeKind::Ref { inner, .. }, t) => self.fit(inner, t, params, found),
             (TypeKind::Optional(inner), Type::Optional(t)) => self.fit(inner, t, params, found),
@@ -3034,6 +3040,14 @@ impl<'a> FnChecker<'a> {
             | "std/tls::TlsStream.park_writing_with" => {
                 let found = wrong_to_send(self.registry, args, call);
                 found.into_iter().for_each(|d| self.report(d));
+            }
+            "std/c::read" => {
+                if let Some(ty @ Type::CPtr { .. }) = args.first() {
+                    let found = Diagnostic::error(format!("C could have null in place of this `{ty}`"), call)
+                        .with_code("c-type")
+                        .with_help(format!("write `*({ty}?)` where the pointer comes from, and null is `none`"));
+                    self.report(found);
+                }
             }
             // After a crash, the caller goes on, and it must not see something that is half changed.
             "std/sync::catch_panic" | CATCH_PANIC_ONLY => {

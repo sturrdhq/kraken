@@ -16,6 +16,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
 - **Structs of C with fields**: `struct SDL_FRect { x: f32, y: f32, w: f32, h: f32 }` in an `extern "C"` block. A program can make them, use their fields and pass them to C with `&r` and `&mut r`. The places of the fields come from the header, so nothing is copied, and a wrong field is an error that says what C has.
 - **C functions that take or give a struct itself**: `fn div(a: i32, b: i32) -> div_t`, and `DrawCircleV(ball.at, 10.0, red)`. C gets a copy, so `ball.at` stays where it is.
+- **`c.read(p)`** in `std/c` copies what a pointer of C points to: `c.read(localtime(&now)).tm_hour`.
 - **Only the fields that a program needs**: `struct SDL_KeyboardEvent { key: u32, repeat: bool, .. }`. With `..`, C has more fields, and they are zero in a new value: `SDL_KeyboardEvent(key: 1, ..)`.
 - **Unions of C**: `union SDL_Event { type: u32, key: SDL_KeyboardEvent, .. }`. `SDL_Event(..)` makes one that is all zero, and `event.key.repeat` reads it as C does.
 - **Constants of C**: an `extern "C"` block can declare them, also macros and the values of an `enum`: `const SDL_INIT_VIDEO: u32`. The value comes from the header in every build, so nobody has to copy it. If the type doesn't fit, the message says which one does.

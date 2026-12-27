@@ -24,6 +24,9 @@ const VALUES_HEADER: &str = include_str!("c_structs/values.h");
 /// Structs as arguments and results of C functions.
 const VALUES: &str = include_str!("c_structs/values.kr");
 const VALUES_OUT: &str = include_str!("c_structs/values.txt");
+const READ_HEADER: &str = include_str!("c_structs/read.h");
+const READ: &str = include_str!("c_structs/read.kr");
+const READ_OUT: &str = include_str!("c_structs/read.txt");
 
 /// A new folder with programs, which is removed at the end.
 struct Folder(PathBuf);
@@ -259,6 +262,15 @@ fn structs_go_to_c_and_back_by_themselves() {
     assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
 }
 
+#[test]
+fn values_behind_pointers_of_c_can_be_copied() {
+    let folder = Folder::new(&[("read.h", READ_HEADER), ("main.kr", READ)]);
+    for mode in ["--debug", "--release"] {
+        assert_eq!(folder.run(&["run", mode, "main.kr"]), READ_OUT, "{mode}");
+    }
+    assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
+}
+
 /// Each struct that isn't as in the header is named, with all of its wrong fields.
 #[test]
 fn wrong_structs_say_what_c_has() {
@@ -278,6 +290,7 @@ fn wrong_structs_say_what_c_has() {
         ("values.h", VALUES_HEADER, refused!("wrong_values")),
         ("values.h", VALUES_HEADER, refused!("refused_values")),
         ("values.h", VALUES_HEADER, refused!("refused_copies")),
+        ("read.h", READ_HEADER, refused!("refused_read")),
     ] {
         let folder = Folder::new(&[(name, header), ("main.kr", program)]);
         assert_eq!(folder.error(&["build", "main.kr"]), want);
