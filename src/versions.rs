@@ -86,6 +86,12 @@ pub struct Address {
     pub ssh_user: Option<String>,
 }
 
+impl PartialEq for Address {
+    fn eq(&self, other: &Address) -> bool {
+        self.url() == other.url()
+    }
+}
+
 /// The longest address.
 const MAX_ADDRESS: usize = 200;
 
