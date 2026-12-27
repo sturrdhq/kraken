@@ -1052,3 +1052,33 @@ fn second[T: Shape](x: &T) { two(x, &1, &1, 2) }
 
 fn main() {}
 //> main.kr:19:30 `two` uses `size`, which `Shape` doesn't have
+
+=== a_circle_without_an_end_from_both_sides
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+struct Box1[V] { v: V }
+
+fn a[U](x: &U, n: int) {
+    if n == 0 { return }
+    b(&Box1(v: x), n - 1)
+}
+
+// `f` starts at the other function of this circle, and `g` starts here.
+fn b[U](x: &U, n: int) {
+    if n == 0 { return }
+    a(x, n - 1)
+    last(&Box1(v: x))
+}
+
+fn last[U](x: &U) { print(x.size()) }
+
+fn f[T: Shape](x: &T) { a(x, 3) }
+
+fn g[T: Shape](x: &T) { b(x, 3) }
+
+fn main() {}
+//> main.kr:21:25 `a` uses `size`, which `Shape` doesn't have
+//> main.kr:23:25 `b` uses `size`, which `Shape` doesn't have
