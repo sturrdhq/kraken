@@ -166,6 +166,10 @@ Doctor found 1 problem.
 fn doctor_on_a_computer_with_everything() {
     let version = said(Command::new("clang").arg("--version")).out;
     let version = version.lines().next().expect("clang has a version");
+    let objective_c = match cfg!(target_os = "macos") {
+        true => "  ok  Objective-C: compiled and ran a `.m` file\n",
+        false => "",
+    };
     let said = doctor(None);
     assert_eq!(
         without_count(&said.out),
@@ -175,7 +179,7 @@ fn doctor_on_a_computer_with_everything() {
   ok  stdlib: N bundled modules
   ok  cache: empty
   ok  smoke test: compiled and ran a test program
-
+{objective_c}
 All checks passed. Ready to build and run Kraken programs.
 ",
             shown_version()
