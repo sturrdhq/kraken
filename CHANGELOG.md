@@ -8,6 +8,9 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- A text in quotes works wherever a `str` is needed: `User(name: "Ada")`, `names.push("Bo")`, `return "none"`. `str("Ada")` still works.
+- `when` works with a `str?`, a `&int`, a `bool?` and other optionals and pointers of texts, numbers, chars and bools.
+
 ## 0.2.0
 
 Everything since 24 December 2026, the first day of today's language in git. Before that, there was only 0.1.0.

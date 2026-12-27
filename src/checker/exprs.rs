@@ -3,10 +3,15 @@ use super::*;
 
 /// The type to expect of a second branch: the one that is wanted, or the type of the first branch. A
 /// type such as the one of `none` says less than the other one.
-fn first_known<'t>(wanted: Option<&'t Type>, first: &'t Type) -> Option<&'t Type> {
+fn first_known<'t>(
+    wanted: Option<&'t Type>,
+    first: &'t Type,
+    before: &Quoted,
+    next: impl FnOnce() -> Quoted,
+) -> Option<&'t Type> {
     match wanted {
-        Some(wanted) if !is_known(wanted) && is_known(first) => Some(first),
-        None if !first.is_error() && !first.is_never() => Some(first),
+        Some(wanted) if !is_known(wanted) && is_known(first) => known_so_far(first, before, next),
+        None if !first.is_error() && !first.is_never() => known_so_far(first, before, next),
         _ => wanted,
     }
 }
@@ -187,13 +192,14 @@ impl<'a> FnChecker<'a> {
                 let after_then = self.snapshot_vars();
 
                 self.restore_vars(snap);
-                let e_expected = first_known(expected, &t.ty);
+                let before = Quoted::of(then_expr);
+                let e_expected = first_known(expected, &t.ty, &before, || Quoted::of(else_expr));
                 self.skip_spans.push(then_expr.span);
                 let mut e = self.check_expr(else_expr, e_expected);
                 self.skip_spans.pop();
                 self.skip_spans.pop();
                 self.reject_unhandled_fallible(&e.ty, else_expr);
-                self.follow_str(&mut t.ty, &e.ty, |found| found.add(then_expr));
+                self.follow_str(&mut t.ty, &e.ty, &before);
                 self.consume_value(&e, else_expr.span);
                 e.place = None;
                 let after_else = self.snapshot_vars();
@@ -458,12 +464,16 @@ impl<'a> FnChecker<'a> {
         let mut borrows = Vec::new();
         let lock_start = self.held();
 
-        for (i, el) in elems.iter().enumerate() {
-            let mut info = self.check_expr(el, inferred_elem.as_ref());
+        let mut before = Quoted::default();
+
+        for el in elems {
+            let wanted = exp_elem.or(inferred_elem.as_ref().and_then(|et| known_so_far(et, &before, || Quoted::of(el))));
+            let mut info = self.check_expr(el, wanted);
             self.needs_value(&mut info, el);
             if let Some(et) = inferred_elem.as_mut().filter(|_| exp_elem.is_none()) {
-                self.follow_str(et, &info.ty, |found| elems[..i].iter().for_each(|el| found.add(el)));
+                self.follow_str(et, &info.ty, &before);
             }
+            before.add_next(el);
             if let Some(et) = &inferred_elem {
                 self.check_assignable_type(et, &mut info, el.span);
             } else if info.ty.is_error() {
@@ -623,12 +633,15 @@ impl<'a> FnChecker<'a> {
         let mut borrows = Vec::new();
         let lock_start = self.held();
 
-        for (i, (k, v)) in entries.iter().enumerate() {
-            let mut ki = self.check_expr(k, k_ty.as_ref());
+        let (mut keys, mut values) = (Quoted::default(), Quoted::default());
+
+        for (k, v) in entries {
+            let mut ki = self.check_expr(k, exp_k.or(k_ty.as_ref().and_then(|kt| known_so_far(kt, &keys, || Quoted::of(k)))));
             self.needs_value(&mut ki, k);
             if let Some(kt) = k_ty.as_mut().filter(|_| exp_k.is_none()) {
-                self.follow_str(kt, &ki.ty, |found| entries[..i].iter().for_each(|(k, _)| found.add(k)));
+                self.follow_str(kt, &ki.ty, &keys);
             }
+            keys.add_next(k);
             if let Some(kt) = &k_ty {
                 self.check_assignable_type(kt, &mut ki, k.span);
             } else if !ki.ty.is_error() && !open {
@@ -641,11 +654,12 @@ impl<'a> FnChecker<'a> {
             self.consume_value(&ki, k.span);
             self.hold_argument(&ki);
 
-            let mut vi = self.check_expr(v, v_ty.as_ref());
+            let mut vi = self.check_expr(v, exp_v.or(v_ty.as_ref().and_then(|vt| known_so_far(vt, &values, || Quoted::of(v)))));
             self.needs_value(&mut vi, v);
             if let Some(vt) = v_ty.as_mut().filter(|_| exp_v.is_none()) {
-                self.follow_str(vt, &vi.ty, |found| entries[..i].iter().for_each(|(_, v)| found.add(v)));
+                self.follow_str(vt, &vi.ty, &values);
             }
+            values.add_next(v);
             if let Some(vt) = &v_ty {
                 self.check_assignable_type(vt, &mut vi, v.span);
             } else if vi.ty.is_error() {
@@ -1147,13 +1161,19 @@ impl<'a> FnChecker<'a> {
         }
         self.restore_vars(snap);
         self.close_temps(open);
+        let before = if expect_value { Quoted::of_block(then_branch) } else { Quoted::default() };
+        let of_else = || match else_branch {
+            Some(ElseBranch::If(nested)) => Quoted::of(nested),
+            Some(ElseBranch::Block(block)) => Quoted::of_block(block),
+            None => Quoted::default(),
+        };
+        let branch_exp = if expect_value && !then_div {
+            first_known(expected, &then_info.ty, &before, of_else)
+        } else {
+            expected
+        };
         let (else_info, else_div) = match else_branch {
             Some(ElseBranch::Block(b)) => {
-                let branch_exp = if expect_value && !then_div {
-                    first_known(expected, &then_info.ty)
-                } else {
-                    expected
-                };
                 self.skip_spans.push(span);
                 let res = self.check_block(b, branch_exp, expect_value);
                 self.skip_spans.pop();
@@ -1164,7 +1184,7 @@ impl<'a> FnChecker<'a> {
                 // condition visible while checking `nested.cond`.
                 self.skip_spans.push(cond.span);
                 self.skip_spans.push(then_branch.span);
-                let info = self.check_expr_with_mode(nested, expected, expect_value);
+                let info = self.check_expr_with_mode(nested, branch_exp, expect_value);
                 self.skip_spans.pop();
                 self.skip_spans.pop();
                 let div = info.diverges;
@@ -1187,7 +1207,7 @@ impl<'a> FnChecker<'a> {
         if !expect_value {
             return ExprInfo::void();
         }
-        self.follow_str(&mut then_info.ty, &else_info.ty, |found| found.add_block(then_branch));
+        self.follow_str(&mut then_info.ty, &else_info.ty, &before);
         self.merge_branch_expr_infos(then_info, else_info, expected, span)
             .leave_branch(base_len)
     }
@@ -1342,8 +1362,9 @@ impl<'a> FnChecker<'a> {
         let snap = self.snapshot_vars();
         let mut arm_states: Vec<(Vec<VarInfo>, bool)> = Vec::new();
         let mut merged_info: Option<ExprInfo> = None;
+        let mut before = Quoted::default();
 
-        for (i, (arm, left)) in arms.iter().zip(&leaves).enumerate() {
+        for (arm, left) in arms.iter().zip(&leaves) {
             self.restore_vars(snap.clone());
             self.push_scope();
             let first_var = self.vars.len();
@@ -1612,7 +1633,7 @@ impl<'a> FnChecker<'a> {
                 }
             }
 
-            let arm_exp = expected.or(merged_info.as_ref().map(|m| &m.ty));
+            let arm_exp = expected.or(merged_info.as_ref().and_then(|m| known_so_far(&m.ty, &before, || Quoted::of_block(&arm.body))));
             self.skip_spans.push(span);
             let (arm_info, arm_div) = self.check_block(&arm.body, arm_exp, expect_value);
             // The names in the pattern are in a scope around the block, and go away with it. A new value that
@@ -1636,11 +1657,11 @@ impl<'a> FnChecker<'a> {
                 merged_info = Some(match merged_info {
                     None => arm_info,
                     Some(mut prev) => {
-                        let before = |found: &mut Quoted| arms[..i].iter().for_each(|arm| found.add_block(&arm.body));
-                        self.follow_str(&mut prev.ty, &arm_info.ty, before);
+                        self.follow_str(&mut prev.ty, &arm_info.ty, &before);
                         self.merge_branch_expr_infos(prev, arm_info, expected, arm.span)
                     }
                 });
+                before.add_block(&arm.body);
             }
         }
 
