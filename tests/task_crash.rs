@@ -371,6 +371,71 @@ fn a_crash_in_a_function_with_many_values_closes_them_all() {
     check_with("--release", "sync.spawn1", 0, &values("let mut", "    more_#.push_str(\"!\")\n"));
 }
 
+/// Such a function gives a value back, loses a part of one, and has a loop with many values of its own.
+#[test]
+fn many_values_close_in_order_however_the_function_ends() {
+    let many = |kind: &str| (0..40).map(|i| format!("let {kind}{i} = note(\"{kind}{i}\")\n")).collect::<String>();
+    let src = format!(
+        r#"{START}
+fn many(which: usize, given: Note) -> Note {{
+    {}
+    let pair = Pair(left: note("left"), right: note("right"))
+    eat(pair.left)
+    if which == 0 {{ return a3 }}
+    if which == 1 {{ return given }}
+    for i in 0..2 {{
+        {}
+        if which == 2 && i == 1 {{ print(item(9)) }}
+    }}
+    return late(which)
+}}
+
+fn product(n: int) -> int {{
+    {}
+    return n * 9223372036854775807
+}}
+
+fn work(which: usize) {{
+    let got = many(which, note("given"))
+    print("got", got.name)
+}}
+
+fn times(n: usize) {{ print("got", product(n as int)) }}
+
+fn main() {{
+    for which in 0..4 {{
+        sync.catch_panic(work, which)
+        print("--")
+    }}
+    sync.catch_panic(times, 3)
+}}
+"#,
+        many("a"),
+        many("b"),
+        many("c"),
+    );
+    let closed = |kind: &str| (0..40).rev().map(|i| format!("closed {kind}{i}\n")).collect::<String>();
+    let start = "ate left\nclosed left\n";
+    let end = format!("closed right\n{}", closed("a"));
+    let wanted = |result: &str| {
+        [
+            format!("{start}{}closed given\ngot a3\nclosed a3\n", end.replace("closed a3\n", "")),
+            format!("{start}{end}got given\nclosed given\n"),
+            // The crash is in the second round.
+            format!("{start}{0}{0}{end}closed given\n", closed("b")),
+            format!("{start}{0}{0}{end}closed given\n", closed("b")),
+            format!("{}{result}", closed("c")),
+        ]
+        .join("--\n")
+    };
+    for (mode, crashes, result) in [("--debug", 3, ""), ("--release", 2, "got 9223372036854775805\n")] {
+        let (code, out, err) = TempDir::new("order").run(&src, mode);
+        assert_eq!(code, Some(1), "{mode}\n{out}{err}");
+        assert_eq!(err.matches("kraken panic: ").count(), crashes, "{mode}\n{err}");
+        assert_eq!(out, wanted(result), "{mode}");
+    }
+}
+
 #[test]
 fn a_crash_closes_what_a_thread_owns() {
     check_all("--release", "sync.spawn_os1", 0);
