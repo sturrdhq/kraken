@@ -7,7 +7,7 @@ use super::library::{Calls, InVersion, Number, number};
 use super::limits::shown_name;
 use super::*;
 use crate::names::is_std;
-use crate::types::ImplDef;
+use crate::types::{DEBUG, ImplDef, STRING};
 use std::collections::VecDeque;
 
 /// The place where a version uses a function of the type itself, although an `impl` gives the type another one with the
@@ -81,7 +81,10 @@ impl ProgramChecker<'_> {
                 || is_built_in_member(owner, name)
         };
         let has_two = |owner: &str, i: &ImplDef| i.functions.iter().any(|(name, of)| of != name && is_own(owner, name));
-        registry.impls.iter().any(|(owner, all)| all.iter().any(|i| has_two(owner, i)))
+        // Every type has the `string` of `Debug` too, also without an `impl`.
+        let mut known = registry.functions.keys().chain(self.templates.functions.keys());
+        !registry.limits.is_empty() && known.any(|key| key.ends_with(".string"))
+            || registry.impls.iter().any(|(owner, all)| all.iter().any(|i| has_two(owner, i)))
     }
 
     /// Reports the calls that bring a type with two functions of one name into a function that uses its own one, although
@@ -135,18 +138,24 @@ impl FnChecker<'_> {
     /// Notes that `name` means a function of the type `owner` itself, if an `impl` gives the type another one.
     pub(super) fn note_own_name(&mut self, owner: &str, name: &Ident) {
         let registry = self.registry;
-        if registry.impls.is_empty() || self.kind != BodyKind::Version || registry.by_limit.contains_key(&name.span) {
+        let has_limits = !registry.impls.is_empty() || !registry.limits.is_empty();
+        if !has_limits || self.kind != BodyKind::Version || registry.by_limit.contains_key(&name.span) {
             return;
         }
-        let Some(all) = registry.impls.get(registry.declared_name(owner)) else { return };
         let other = |i: &&ImplDef| i.functions.get(&name.name).is_some_and(|stored| *stored != name.name);
-        let Some(i) = all.with_function(&name.name).find(other) else { return };
+        let all = registry.impls.get(registry.declared_name(owner)).into_iter();
+        let of_trait = match all.flat_map(|all| all.with_function(&name.name)).find(other) {
+            Some(i) => i.of_trait.clone(),
+            // Without an `impl`, a type has the `string` of `Debug` from the language.
+            None if name.name == STRING && registry.impl_of(owner, DEBUG).is_none() => DEBUG.to_string(),
+            None => return,
+        };
         let is_it = |ty: &Type| TypeRegistry::owner_name(ty) == Some(owner);
         self.findings.own_names.push(OwnName {
             at: name.span,
             name: name.name.clone(),
             owner: owner.to_string(),
-            of_trait: i.of_trait.clone(),
+            of_trait,
             param: self.env.iter().filter(|(_, ty)| is_it(ty)).map(|(param, _)| param.clone()).min(),
         });
     }
