@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::c_code::CParts;
-use crate::cache;
+use crate::cache::{self, Needed};
 use crate::cpu::Cpu;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
@@ -303,6 +303,7 @@ pub(crate) fn cached_sqlite_object(
             ));
         }
     }
+    cache::wrote(&obj_path);
     Ok(obj_path)
 }
 
@@ -334,6 +335,24 @@ pub fn compile_c(
     c_parts: &CParts,
     cpu: &Cpu,
 ) -> Result<(), String> {
+    let has_library = ["SQLITE", "TLS", "COMPRESS"].iter().any(|name| c_source.contains(&format!("#define KR_STD_{name}\n")));
+    if !has_library && c_parts.is_empty() {
+        return compile_c_once(c_source, out_bin, release, werror, c_parts, cpu, &Needed::default());
+    }
+    let root = cache::folder()?;
+    let _tidying = cache::tidy(&root);
+    cache::again_if_gone(&root, |needed| compile_c_once(c_source, out_bin, release, werror, c_parts, cpu, needed))
+}
+
+fn compile_c_once(
+    c_source: &str,
+    out_bin: &Path,
+    release: bool,
+    werror: bool,
+    c_parts: &CParts,
+    cpu: &Cpu,
+    needed: &Needed,
+) -> Result<(), String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let uses_sqlite = c_source.contains("#define KR_STD_SQLITE\n");
     let sqlite_obj = if uses_sqlite {
@@ -351,6 +370,7 @@ pub fn compile_c(
     } else {
         None
     };
+    [&sqlite_obj, &tls_library, &compress_obj].into_iter().flatten().for_each(|path| needed.add(path));
 
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()

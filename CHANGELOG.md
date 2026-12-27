@@ -8,6 +8,9 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- The folder with compiled parts, `~/.cache/kraken`, stays at about 1 GB. Before, it could grow to many times that. What no build has used for 5 days goes, then the oldest files. `kraken doctor` shows its size and where it is.
+- If the disk is full, a build says so.
+
 ## 0.2.4
 
 ### New
