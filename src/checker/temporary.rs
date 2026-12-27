@@ -162,6 +162,7 @@ impl<'a> FnChecker<'a> {
             ExprKind::ElseValue { expr: first, fallback: second } => {
                 self.is_changed(first, new) || self.is_changed(second, new)
             }
+            ExprKind::List(items) => items.iter().any(|item| self.is_changed(item, new)),
             _ => false,
         }
     }
@@ -183,7 +184,7 @@ impl<'a> FnChecker<'a> {
 
 impl Expr {
     /// How a short expression is written, with the `(place, name)` replaced by that name, and with `..` for what is
-    /// in a block or in formatted text. `None` for one that is too long to repeat it.
+    /// in a block or in long formatted text. `None` for one that is too long to repeat it.
     fn text_with(&self, new: Option<(Span, &str)>) -> Option<String> {
         if let Some((_, name)) = new.filter(|(span, _)| *span == self.span) {
             return Some(name.to_string());
@@ -215,7 +216,17 @@ impl Expr {
                 });
                 format!("{}({})", object(callee)?, args.collect::<Option<Vec<_>>>()?.join(", "))
             }
-            ExprKind::Format(_) => "f\"..\"".to_string(),
+            ExprKind::Format(parts) => {
+                let parts = parts.iter().map(|part| match part {
+                    FormatPart::Text(text) => plain_text(text).map(str::to_string),
+                    FormatPart::Value { expr, spec } => {
+                        let spec = spec.as_ref().map(|(spec, _)| spec.to_string()).unwrap_or_default();
+                        Some(format!("{{{}{spec}}}", expr.text_with(new)?))
+                    }
+                });
+                let text = parts.collect::<Option<String>>().filter(|text| text.chars().count() <= 40);
+                format!("f\"{}\"", text.as_deref().unwrap_or(".."))
+            }
             ExprKind::List(items) => format!("[{}]", all(items)?.join(", ")),
             ExprKind::Unary { op: UnaryOp::Ref, expr } => format!("&{}", place(expr)?),
             ExprKind::Try(expr) => format!("try {}", object(expr)?),

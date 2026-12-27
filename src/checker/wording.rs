@@ -1,6 +1,7 @@
 //! What the errors say that are found in more than one place, and what somebody probably meant with a
 //! name that doesn't exist.
 
+use super::json::{self, Way, is_json};
 use super::*;
 use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
@@ -281,6 +282,10 @@ impl<'a> FnChecker<'a> {
             || owner.is_some_and(|owner| self.known_methods(owner, true).iter().any(|(method, _)| method == name));
         if is_method {
             return found.with_help(format!("`{name}` is a method; call it with `.{name}()`"));
+        }
+        if is_json(ty) {
+            let help = format!("use `.get(\"{name}\")`, or read the text into a struct: `let value: User = ");
+            return found.with_help(help + "json.parse(text) ...`");
         }
         let fields = owner.map(|owner| self.known_fields(owner)).unwrap_or_default();
         or_similar(found, name, fields, "defined here")
@@ -568,6 +573,10 @@ impl<'a> FnChecker<'a> {
         }
         if expected.is_numeric() && actual.ty.is_numeric() {
             return Some(format!("convert explicitly with `as {expected}`"));
+        }
+        if is_json(&actual.ty) && json::problem(self.registry, expected, Way::Read, self.limits).is_none() {
+            let help = "say the type where the text is read, and it becomes that: `let value: ";
+            return Some(format!("{help}{expected} = json.parse(text) ...`"));
         }
         if matches!(wanted, Wanted::Return(_)) {
             // A pointer to a local variable can't be returned.

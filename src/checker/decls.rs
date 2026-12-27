@@ -1,5 +1,6 @@
 use super::consts::Consts;
 use super::generics::{Origin, Template, Templates, Version, type_params_of, wrong_count};
+use super::json::PrivateInJson;
 use super::library::{Calls, InVersion};
 use super::limits::EarlyType;
 use super::traits::Traits;
@@ -60,6 +61,11 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) by_limits: Vec<Diagnostic>,
     /// The generic declaration that is written out or checked now. Its limits count there.
     pub(super) current: String,
+    /// The function whose limits count in the body that is checked now, if that belongs to another function (see
+    /// `check_what_is_called`).
+    pub(super) within: Option<String>,
+    /// The versions that a function with limits calls, each with the place of the call.
+    pub(super) called: Vec<(Span, String)>,
     /// True once every `impl` is declared. Until then, `early_types` has the types whose limits have to be checked.
     pub(super) impls_known: bool,
     pub(super) early_types: Vec<EarlyType>,
@@ -70,6 +76,10 @@ pub(super) struct ProgramChecker<'p> {
     /// whose item does.
     pub(super) settled_sites: HashSet<Span>,
     pub(super) open_sites: HashSet<Span>,
+    /// What `Findings::private_in_json` has for each version.
+    pub(super) private_in_json: Vec<(String, PrivateInJson)>,
+    /// How much code the compiler has made itself, in bytes.
+    pub(super) made_code: usize,
 }
 
 impl<'p> ProgramChecker<'p> {
@@ -105,6 +115,7 @@ impl<'p> ProgramChecker<'p> {
             }
         }
         self.check_impls();
+        self.read_json_fields(program);
         self.registry.analyze_recursive_types();
         self.check_recursive_value_types(&program.items);
         self.check_top_level_array_sizes(&program.items);
@@ -393,6 +404,7 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         self.check_type_params(&f.type_params, owner_params);
+        self.check_type_defaults(f, owner_params);
         if !self.is_generic(f) {
             self.record_signature(f);
         } else if key == "main" {

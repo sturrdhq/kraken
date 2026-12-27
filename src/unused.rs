@@ -2,12 +2,14 @@
 //!
 //! A module of the standard library comes as a whole, also if a program only needs one function of it. Everything that
 //! gets into the C code takes time to compile, and some modules need a whole library in C, such as SQLite.
+//!
+//! The same goes for `fields()` of an `impl Codable`. The compiler has read it already, and a program seldom calls it.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{IrCallee, IrConst, IrFunction, IrInst, IrModule};
 use crate::names::is_std;
-use crate::types::Type;
+use crate::types::{Type, TypeRegistry};
 
 /// Finds what is used, beginning with the code of the program itself.
 struct Search<'a> {
@@ -97,8 +99,17 @@ impl<'a> Search<'a> {
     }
 }
 
+/// True for the `fields()` that the compiler reads.
+fn is_for_json(name: &str, registry: &TypeRegistry) -> bool {
+    let mut all = registry.json_fields.iter();
+    all.any(|(owner, fields)| {
+        let of = name.strip_suffix(&fields.function[..]).and_then(|name| name.strip_suffix('.'));
+        of.is_some_and(|of| registry.declared_name(of) == owner)
+    })
+}
+
 /// Removes every function and type of the standard library that the program can't reach.
-pub fn remove_unused_std(module: &mut IrModule) {
+pub fn remove_unused_std(module: &mut IrModule, registry: &TypeRegistry) {
     let structs = module.structs.iter().map(|s| (&s.name[..], s.fields.iter().map(|(_, ty)| ty).collect()));
     let enums = module.enums.iter().map(|e| {
         let fields = e.variants.iter().flat_map(|variant| &variant.fields);
@@ -110,7 +121,7 @@ pub fn remove_unused_std(module: &mut IrModule) {
         used: HashSet::new(),
         open: Vec::new(),
     };
-    for name in module.functions.iter().map(|f| &f.name).filter(|name| !is_std(name)) {
+    for name in module.functions.iter().map(|f| &f.name).filter(|name| !is_std(name) && !is_for_json(name, registry)) {
         search.function(name);
     }
     for name in module.structs.iter().map(|s| &s.name).chain(module.enums.iter().map(|e| &e.name)) {

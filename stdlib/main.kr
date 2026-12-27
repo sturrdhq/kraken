@@ -18,7 +18,7 @@ import {
     to_bytes,
     to_text,
 } from "http"
-import { Json, parse } from "json"
+import { Json, parse } from "std/json"
 import render from "markdown"
 import "path"
 import Regex from "regex"

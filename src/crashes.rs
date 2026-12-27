@@ -242,6 +242,7 @@ impl<'a> Crashes<'a> {
             | IrInst::IntMath { .. }
             | IrInst::Print { .. }
             | IrInst::Format { .. }
+            | IrInst::AddFormat { .. }
             | IrInst::Drop { .. }
             | IrInst::DropParts { .. } => false,
         }

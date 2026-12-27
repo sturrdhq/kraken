@@ -962,7 +962,7 @@ impl<'a> Printer<'a> {
         }
         match i.type_params.is_empty() {
             true => docs.push(self.type_expr(i.ty.behind_module())),
-            false => docs.extend([self.tok(), self.type_params(&i.type_params, &i.type_limits)]),
+            false => docs.extend([self.tok(), self.type_params(&i.type_params, &i.type_limits, &[])]),
         }
         docs.push(text(" "));
         docs.push(self.fields_in_braces(0, &i.functions, |_, _| Doc::Nil));
@@ -975,7 +975,7 @@ impl<'a> Printer<'a> {
             self.tok(),
             text(" "),
             self.tok(),
-            self.type_params(&s.type_params, &s.type_limits),
+            self.type_params(&s.type_params, &s.type_limits, &[]),
             text(" "),
         ]);
         let body = self.fields_in_braces(s.fields.len(), &s.methods, |p, i| {
@@ -992,7 +992,7 @@ impl<'a> Printer<'a> {
             self.tok(),
             text(" "),
             self.tok(),
-            self.type_params(&e.type_params, &e.type_limits),
+            self.type_params(&e.type_params, &e.type_limits, &[]),
             text(" "),
         ]);
         let body = self.fields_in_braces(e.variants.len(), &e.methods, |p, i| {
@@ -1078,7 +1078,7 @@ impl<'a> Printer<'a> {
         docs.push(self.tok());
         docs.push(text(" "));
         docs.push(self.tok());
-        docs.push(self.type_params(&f.type_params, &f.type_limits));
+        docs.push(self.type_params(&f.type_params, &f.type_limits, &f.type_defaults));
         docs.push(self.delimited(f.params.len(), false, false, |p, i| {
             let param = &f.params[i];
             let what = if f.has_self && i == 0 {
@@ -1105,8 +1105,8 @@ impl<'a> Printer<'a> {
         concat(docs)
     }
 
-    /// Prints `[T, U: Shape + Debug]`, or nothing.
-    fn type_params(&mut self, params: &[Ident], limits: &TypeLimits) -> Doc {
+    /// Prints `[T, U: Shape + Debug = Circle]`, or nothing.
+    fn type_params(&mut self, params: &[Ident], limits: &TypeLimits, defaults: &[(usize, TypeExpr)]) -> Doc {
         if params.is_empty() {
             return Doc::Nil;
         }
@@ -1115,6 +1115,9 @@ impl<'a> Printer<'a> {
             for (nr, (_, limit)) in limits.iter().filter(|(param, _)| *param == i).enumerate() {
                 // `:` or `+`
                 docs.extend([text(if nr == 0 { "" } else { " " }), p.tok(), text(" "), p.type_expr(limit)]);
+            }
+            if let Some((_, ty)) = defaults.iter().find(|(of, _)| *of == i) {
+                docs.extend([text(" "), p.tok(), text(" "), p.type_expr(ty)]);
             }
             concat(docs)
         })
@@ -2419,6 +2422,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
+            include_str!("../tests/programs/pointer_fields_run.txt"),
         ];
         let mut all: Vec<String> = files
             .into_iter()

@@ -137,6 +137,10 @@ KR_UNUSED KR_NOINLINE static bool kr_can_have(size_t bytes) {
     return can;
 }
 
+/* So many items fit into a list after the first `push`. Most lists stay short, so this is as little as in Rust. But the
+ * smallest block has 16 bytes, and small items fill it. */
+KR_UNUSED static inline size_t kr_first_room(size_t item) { return item < 4u ? 16u / item : item <= 1024u ? 4u : 1u; }
+
 /* The new size of a list or a text with `len` of `cap` items that needs room for `more`. If it had room before, it gets at
  * least twice as much, so that many small calls aren't slow. */
 KR_UNUSED KR_NOINLINE static size_t kr_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at) {
@@ -842,11 +846,14 @@ extern kern_return_t mach_vm_remap(
  * without a copy. A few freed ones are kept for the next large block, because
  * new pages from the system take longer than a copy into old ones.
  *
- * One case is slower than with `realloc`: a finished block of 4 to 8 MB that
- * grows once. It has to be copied. For 6 MB that takes 0.35 instead of 0.15 ms. */
-#define KR_LARGE ((size_t)(8 * 1024 * 1024))
-#define KR_KEPT 4
+ * Each list that grows to this size leaves its last block of `malloc` behind,
+ * half as large as this, and nothing may ever ask for that size again. So with
+ * 512 KB, 100 lists of 480 KB needed 84 MB instead of 57. */
+#define KR_LARGE ((size_t)(64 * 1024))
 #define KR_KEPT_BYTES ((size_t)(128 * 1024 * 1024))
+#define KR_KEPT 256u /* All of them are looked at while other threads wait. */
+/* Only a few of these are kept, so that a program that rests doesn't hold much. */
+#define KR_HUGE ((size_t)(8 * 1024 * 1024))
 
 typedef struct KrLarge {
     uint8_t* ptr;
@@ -854,8 +861,40 @@ typedef struct KrLarge {
 } KrLarge;
 
 static pthread_mutex_t kr_kept_lock = PTHREAD_MUTEX_INITIALIZER;
-static KrLarge kr_kept[KR_KEPT];
-static size_t kr_kept_bytes;
+static KrLarge kr_kept[KR_KEPT]; /* The first `kr_kept_count` are in use. */
+static size_t kr_kept_count;
+/* The same in short, so that the processor can compare several at once: the lowest 32 bits of the page number where each one
+ * starts and ends, and its size in units of 16 KB with the index in the lowest 8 bits. */
+static uint32_t kr_kept_start[KR_KEPT];
+static uint32_t kr_kept_end[KR_KEPT];
+static uint32_t kr_kept_size[KR_KEPT];
+/* For each size below 3 MB, in units of 16 KB, the block of this size that was freed last, or NULL. A program often needs
+ * the same sizes again and again, for example a buffer for each request. Here they are found without a search. */
+#define KR_LAST 192u
+static uint8_t* kr_last[KR_LAST];
+static uint64_t kr_last_used[KR_LAST / 64u]; /* one bit for each size */
+/* What was left when a block of `kr_last` was cut, for the last few cuts. When the first part is freed, the two become one
+ * again. Without this, many sizes in turn would cut all blocks into smaller and smaller ones. */
+#define KR_RESTS 8u /* The loops over them stay loops: written out eight times, they make every program larger. */
+static KrLarge kr_rest[KR_RESTS];
+static size_t kr_rest_next;
+static size_t kr_kept_bytes; /* in all three */
+
+/* The lock is only held for a moment. A thread that sleeps until then loses far more time, so it tries again first. */
+KR_NOINLINE static void kr_kept_wait(void) {
+    for (size_t i = 0; i < 40u; i++) {
+        if (pthread_mutex_trylock(&kr_kept_lock) == 0) return;
+#pragma clang loop unroll(disable)
+        for (size_t k = 0; k < 8u; k++) {
+#if defined(__aarch64__)
+            __asm__ volatile("isb");
+#else
+            __asm__ volatile("pause");
+#endif
+        }
+    }
+    kr_lock(&kr_kept_lock);
+}
 
 /* 16 KB is a multiple of the page size on every Mac. */
 static size_t kr_whole_pages(size_t size) {
@@ -870,9 +909,267 @@ static uint8_t* kr_map(void* place, size_t size) {
     return (uint8_t*)p;
 }
 
-static void* kr_large_resize(KrLarge b, size_t size) {
+static uint32_t kr_page(const uint8_t* p) { return (uint32_t)((uintptr_t)p >> 12); }
+
+KR_NOINLINE static void kr_kept_put(size_t i, KrLarge b) {
+    kr_kept[i] = b;
+    kr_kept_start[i] = kr_page(b.ptr);
+    kr_kept_end[i] = kr_page(b.ptr + b.size);
+    kr_kept_size[i] = (uint32_t)(b.size >> 14 << 8 | i);
+}
+
+/* Where `page` is in the array, or `KR_KEPT`. It has no early end, because then the compiler can't compare several at once. */
+KR_NOINLINE static size_t kr_kept_find(const uint32_t* pages, uint32_t page) {
+    uint32_t found = 0;
+#pragma clang loop interleave_count(2)
+    for (uint32_t i = 0; i < (uint32_t)kr_kept_count; i++) {
+        uint32_t here = pages[i] == page ? i + 1u : 0;
+        found = here > found ? here : found;
+    }
+    return found == 0 ? KR_KEPT : found - 1u;
+}
+
+typedef struct KrKeptFit {
+    uint32_t best; /* The smallest that has at least `units`, or `UINT32_MAX`. */
+    uint32_t most; /* The largest. If there are none, 0. */
+} KrKeptFit;
+
+/* Both as in `kr_kept_size`. */
+KR_NOINLINE static KrKeptFit kr_kept_fit(uint32_t units) {
+    KrKeptFit f = {UINT32_MAX, 0};
+#pragma clang loop interleave_count(2)
+    for (uint32_t i = 0; i < (uint32_t)kr_kept_count; i++) {
+        uint32_t k = kr_kept_size[i];
+        uint32_t fits = k >= units << 8 ? k : UINT32_MAX;
+        f.best = fits < f.best ? fits : f.best;
+        f.most = k > f.most ? k : f.most;
+    }
+    return f;
+}
+
+/* Takes `size` bytes of a kept block, or all if it has less. The caller holds the lock. */
+KR_NOINLINE static KrLarge kr_large_cut(size_t i, size_t size) {
+    KrLarge k = kr_kept[i];
+    KrLarge b = {k.ptr, k.size < size ? k.size : size};
+    if (b.size < k.size) {
+        kr_kept_put(i, (KrLarge){k.ptr + b.size, k.size - b.size});
+    } else {
+        kr_kept_count--;
+        if (i < kr_kept_count) kr_kept_put(i, kr_kept[kr_kept_count]);
+        kr_kept[kr_kept_count].ptr = NULL;
+    }
+    return b;
+}
+
+/* Gives a block a place among the others. Kept blocks that lie side by side become one. If all places are taken, the
+ * smallest block loses its place, and the caller has to give it back to the system. Otherwise the pointer is NULL. The
+ * caller holds the lock. */
+KR_NOINLINE static KrLarge kr_large_settle(KrLarge b) {
+    KrLarge away = {NULL, 0};
+    /* Two addresses can have the same 32 bits. */
+    size_t before = kr_kept_find(kr_kept_end, kr_page(b.ptr));
+    if (before < KR_KEPT && kr_kept[before].ptr + kr_kept[before].size == b.ptr) {
+        KrLarge k = kr_large_cut(before, SIZE_MAX);
+        b = (KrLarge){k.ptr, k.size + b.size};
+    }
+    size_t behind = kr_kept_find(kr_kept_start, kr_page(b.ptr + b.size));
+    if (behind < KR_KEPT && kr_kept[behind].ptr == b.ptr + b.size) b.size += kr_large_cut(behind, SIZE_MAX).size;
+    if (kr_kept_count == KR_KEPT) {
+        uint32_t least = kr_kept_fit(0).best;
+        away = b;
+        if (kr_kept[least & 255u].size < b.size) away = kr_large_cut(least & 255u, SIZE_MAX);
+        kr_kept_bytes -= away.size;
+        if (away.ptr == b.ptr) return away;
+    }
+    kr_kept_put(kr_kept_count++, b);
+    return away;
+}
+
+/* The smallest size in `kr_last` that is not below `units`, or 0. */
+KR_NOINLINE static size_t kr_last_find(size_t units) {
+    if (units >= KR_LAST) return 0;
+    size_t i = units / 64u;
+    uint64_t used = kr_last_used[i] & UINT64_MAX << units % 64u;
+    while (used == 0) {
+        if (++i == KR_LAST / 64u) return 0;
+        used = kr_last_used[i];
+    }
+    return i * 64u + (size_t)__builtin_ctzll(used);
+}
+
+static uint8_t* kr_last_out(size_t units) {
+    uint8_t* p = kr_last[units];
+    kr_last[units] = NULL;
+    kr_last_used[units / 64u] &= ~((uint64_t)1 << units % 64u);
+    return p;
+}
+
+/* As with `kr_large_settle`, the caller has to give back what it returns. */
+static KrLarge kr_last_put(KrLarge b) {
+    size_t units = b.size >> 14;
+    if (units >= KR_LAST) return kr_large_settle(b);
+    KrLarge old = {kr_last[units], b.size};
+    kr_last[units] = b.ptr;
+    kr_last_used[units / 64u] |= (uint64_t)1 << units % 64u;
+    return old.ptr != NULL ? kr_large_settle(old) : old;
+}
+
+/* Keeps the rest of a block that was cut. The caller has to give back what it returns. */
+static KrLarge kr_rest_put(KrLarge rest) {
+    KrLarge* place = &kr_rest[kr_rest_next++ % KR_RESTS];
+    KrLarge old = *place;
+    *place = rest;
+    return old.ptr != NULL ? kr_large_settle(old) : old;
+}
+
+/* Takes `size` bytes of a rest, or all if it has less. */
+static size_t kr_rest_cut(KrLarge* rest, size_t size) {
+    if (size > rest->size) size = rest->size;
+    rest->size -= size;
+    rest->ptr = rest->size > 0 ? rest->ptr + size : NULL;
+    return size;
+}
+
+/* The rest that begins at `end`, or NULL. */
+static KrLarge* kr_rest_find(const uint8_t* end) {
+#pragma clang loop unroll(disable)
+    for (size_t i = 0; i < KR_RESTS; i++) {
+        if (kr_rest[i].ptr == end) return &kr_rest[i];
+    }
+    return NULL;
+}
+
+/* Moves all blocks in `kr_last` and `kr_rest` to the others. Returns whether there were any. */
+KR_NOINLINE static bool kr_large_settle_all(void) {
+    bool any = false;
+    size_t i = 0;
+#pragma clang loop unroll(disable)
+    while (true) {
+        KrLarge b;
+        if (i < KR_RESTS) {
+            b = kr_rest[i];
+            kr_rest[i++] = (KrLarge){NULL, 0};
+            if (b.ptr == NULL) continue;
+        } else {
+            size_t units = kr_last_find(0);
+            if (units == 0) return any;
+            b = (KrLarge){kr_last_out(units), units << 14};
+        }
+        any = true;
+        KrLarge away = kr_large_settle(b);
+        if (away.ptr != NULL) munmap(away.ptr, away.size);
+    }
+}
+
+/* Gives the smallest blocks back to the system, until they had `size` bytes together. Blocks of that size stay, so it can
+ * fail. The caller holds the lock. */
+KR_NOINLINE static bool kr_large_make_room(size_t size) {
+    kr_large_settle_all();
+    for (size_t gone = 0; gone < size;) {
+        size_t i = kr_kept_fit(0).best & 255u;
+        if (kr_kept_count == 0 || kr_kept[i].size >= size) return false;
+        KrLarge away = kr_large_cut(i, SIZE_MAX);
+        gone += away.size;
+        kr_kept_bytes -= away.size;
+        munmap(away.ptr, away.size);
+    }
+    return true;
+}
+
+/* Keeps the block for the next large one, or gives it back to the system. */
+static void kr_large_keep(KrLarge b) {
+    KrLarge away = b;
+    kr_kept_wait();
+    if ((b.size < KR_HUGE || kr_kept_bytes <= 3u * b.size || kr_large_make_room(b.size)) &&
+        b.size <= KR_KEPT_BYTES - kr_kept_bytes) {
+        kr_kept_bytes += b.size;
+        KrLarge* rest = kr_rest_find(b.ptr + b.size);
+        if (rest != NULL) b.size += kr_rest_cut(rest, SIZE_MAX);
+        away = kr_last_put(b);
+    }
+    kr_unlock(&kr_kept_lock);
+    if (away.ptr != NULL) munmap(away.ptr, away.size);
+}
+
+/* Takes `size` bytes of the smallest kept block that has them. If there is none, it takes the largest that has at least
+ * `least`. If there is none either, the pointer is NULL. */
+static KrLarge kr_large_take(size_t size, size_t least) {
+    KrLarge b = {NULL, 0};
+    KrLarge away = {NULL, 0};
+    size_t units = size >> 14;
+    kr_kept_wait();
+    do {
+        size_t last = kr_last_find(units);
+        if (last == units) {
+            b = (KrLarge){kr_last_out(last), size};
+            break;
+        }
+        KrKeptFit f = kr_kept_fit(size > KR_KEPT_BYTES ? UINT32_MAX >> 8 : (uint32_t)units);
+        size_t best = last > 0 && last < f.best >> 8 ? last : f.best >> 8;
+        KrLarge* rest = NULL;
+#pragma clang loop unroll(disable)
+        for (size_t i = 0; i < KR_RESTS; i++) {
+            size_t has = kr_rest[i].size >> 14;
+            if (has < units || has >= best) continue;
+            rest = &kr_rest[i];
+            best = has;
+        }
+        if (rest != NULL) {
+            b.ptr = rest->ptr;
+            b.size = kr_rest_cut(rest, size);
+        } else if (last > 0 && last == best) {
+            b = (KrLarge){kr_last_out(last), size};
+            away = kr_rest_put((KrLarge){b.ptr + size, (last << 14) - size});
+        } else if (f.best != UINT32_MAX) {
+            b = kr_large_cut(f.best & 255u, size);
+        } else if (kr_large_settle_all()) {
+            continue; /* Together with others, they can be large enough. */
+        } else if (kr_kept_count > 0 && kr_kept[f.most & 255u].size >= least) {
+            b = kr_large_cut(f.most & 255u, size);
+        }
+        break;
+    } while (true);
+    kr_kept_bytes -= b.size;
+    kr_unlock(&kr_kept_lock);
+    if (away.ptr != NULL) munmap(away.ptr, away.size);
+    return b;
+}
+
+/* Takes up to `most` bytes that begin at `end`, if at least `least` of them are kept. */
+static size_t kr_large_behind(const uint8_t* end, size_t least, size_t most) {
+    size_t got = 0;
+    kr_kept_wait();
+    KrLarge* rest = kr_rest_find(end);
+    if (rest != NULL && rest->size >= least) got = kr_rest_cut(rest, most);
+    while (got == 0) {
+        size_t i = kr_kept_find(kr_kept_start, kr_page(end));
+        if (i < KR_KEPT && kr_kept[i].ptr == end && kr_kept[i].size >= least) got = kr_large_cut(i, most).size;
+        if (got == 0 && !kr_large_settle_all()) break;
+    }
+    kr_kept_bytes -= got;
+    kr_unlock(&kr_kept_lock);
+    return got;
+}
+
+/* A block that grows takes the kept pages behind it, or moves to a larger kept block. Only then it gets new pages:
+ * otherwise, lists that grow in several tasks would take new ones again and again, while others wait. */
+static void* kr_large_resize(KrLarge b, size_t size, bool zeros) {
     if (size < b.size) munmap(b.ptr + size, b.size - size);
     if (size <= b.size) return b.ptr;
+    size_t behind = kr_large_behind(b.ptr + b.size, size - b.size, size - b.size);
+    if (behind == 0) {
+        KrLarge other = kr_large_take(size, size);
+        if (other.ptr != NULL) {
+            memcpy(other.ptr, b.ptr, b.size);
+            if (zeros) memset(other.ptr + b.size, 0, size - b.size);
+            kr_large_keep(b);
+            return other.ptr;
+        }
+        behind = kr_large_behind(b.ptr + b.size, 1, size - b.size);
+    }
+    if (zeros && behind > 0) memset(b.ptr + b.size, 0, behind);
+    b.size += behind;
+    if (size == b.size) return b.ptr;
     uint8_t* more = kr_map(b.ptr + b.size, size - b.size);
     if (more == b.ptr + b.size) return b.ptr;
     munmap(more, size - b.size);
@@ -896,47 +1193,21 @@ typedef enum KrLargeUse {
     KR_LARGE_ZEROS, /* It keeps its size, and all bytes have to be 0. */
 } KrLargeUse;
 
-/* Takes the smallest kept block that is large enough. If there is none, one that grows takes the largest, because
- * it soon needs the pages. One that keeps its size only takes one that is at most a quarter too small: when a map
- * doubles its table, the smaller blocks have to stay for the small tables of the next map. */
+/* If no kept block is large enough, one that grows takes the largest, because it soon needs the pages. One that keeps
+ * its size only takes one that is at most a quarter too small: when a map doubles its table, the smaller blocks have to
+ * stay for the small tables of the next map. */
 KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
     size_t size = kr_whole_pages(bytes);
-    KrLarge* best = NULL;
-    KrLarge b = {NULL, 0};
-    kr_lock(&kr_kept_lock);
-    for (size_t i = 0; i < KR_KEPT; i++) {
-        KrLarge* k = &kr_kept[i];
-        if (k->ptr == NULL) continue;
-        if (use != KR_LARGE_GROWS && k->size < size - size / 4u) continue;
-        if (best == NULL || (best->size < size ? k->size > best->size
-                                               : k->size >= size && k->size < best->size)) {
-            best = k;
-        }
-    }
-    if (best != NULL) {
-        b = *best;
-        best->ptr = NULL;
-        kr_kept_bytes -= b.size;
-    }
-    kr_unlock(&kr_kept_lock);
+    KrLarge b = kr_large_take(size, use == KR_LARGE_GROWS ? 0 : size - size / 4u);
     if (b.ptr == NULL) return kr_map(NULL, size);
     /* New pages are all zero already. */
-    if (use == KR_LARGE_ZEROS) memset(b.ptr, 0, b.size < size ? b.size : size);
-    return kr_large_resize(b, size);
+    if (use == KR_LARGE_ZEROS) memset(b.ptr, 0, b.size);
+    return kr_large_resize(b, size, use == KR_LARGE_ZEROS);
 }
 
 KR_UNUSED KR_NOINLINE static void kr_large_free(void* ptr, size_t bytes) {
     KrLarge b = {(uint8_t*)ptr, kr_whole_pages(bytes)};
-    kr_lock(&kr_kept_lock);
-    for (size_t i = 0; i < KR_KEPT && b.size <= KR_KEPT_BYTES - kr_kept_bytes; i++) {
-        if (kr_kept[i].ptr != NULL) continue;
-        kr_kept[i] = b;
-        kr_kept_bytes += b.size;
-        b.ptr = NULL;
-        break;
-    }
-    kr_unlock(&kr_kept_lock);
-    if (b.ptr != NULL) munmap(b.ptr, b.size);
+    kr_large_keep(b);
 }
 #endif
 
@@ -1015,7 +1286,7 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
 #if defined(__APPLE__)
     if (old_size >= KR_LARGE && new_size >= KR_LARGE) {
         KrLarge b = {(uint8_t*)ptr, kr_whole_pages(old_size)};
-        return kr_large_resize(b, kr_whole_pages(new_size));
+        return kr_large_resize(b, kr_whole_pages(new_size), false);
     }
     if (old_size >= KR_LARGE || new_size >= KR_LARGE) same_kind = false;
 #endif
@@ -1758,18 +2029,95 @@ KR_MIN_MAX(kr_max_f64, double, uint64_t, &, fmax)
 #define KR_FMT_MOST 64u
 #define KR_FMT_SPEC_MOST 360u
 
+/* The 8 digits of a number, one in each byte, with the first digit in the lowest one. */
+KR_UNUSED static inline uint64_t kr_eight_digits(uint32_t number) {
+    uint64_t v = (uint64_t)(number % 10000u) << 32 | number / 10000u;
+    uint64_t hundreds = ((v * 10486u) >> 20) & UINT64_C(0x0000007f0000007f);
+    v = (v - 100u * hundreds) << 16 | hundreds;
+    uint64_t tens = ((v * 103u) >> 10) & UINT64_C(0x000f000f000f000f);
+    return (v - 10u * tens) << 8 | tens;
+}
+
+typedef uint64_t KrTwoLongs __attribute__((vector_size(16)));
+typedef uint32_t KrFourWords __attribute__((vector_size(16)));
+typedef uint16_t KrEightHalves __attribute__((vector_size(16)));
+
+/* Two numbers below 10^8 as 16 digits, each from 0 to 9. */
+KR_UNUSED static inline KrTwoLongs kr_sixteen_digits(uint32_t upper, uint32_t lower) {
+    /* Each step splits all parts in two. The upper half of a part is first in the text, so it goes to the lower bits. */
+    const uint64_t split = (UINT64_C(10000) << 32) - 1u;
+    KrTwoLongs all = {((uint64_t)upper << 32) - upper / 10000u * split, ((uint64_t)lower << 32) - lower / 10000u * split};
+    KrFourWords words = (KrFourWords)all;
+    words = (words << 16) - ((words * 10486u) >> 20) * ((100u << 16) - 1u);
+    KrEightHalves halves = (KrEightHalves)words;
+    halves = (halves << 8) - ((halves * 103u) >> 10) * ((10u << 8) - 1u);
+    return (KrTwoLongs)halves;
+}
+
+KR_UNUSED static inline void kr_fmt_eight_digits(uint32_t number, uint8_t* out) {
+    uint64_t text = kr_eight_digits(number) | UINT64_C(0x3030303030303030);
+    memcpy(out, &text, 8);
+}
+
+/* `number` is below 10^16. */
+KR_UNUSED static inline void kr_fmt_sixteen_digits(uint64_t number, uint8_t* out) {
+    KrTwoLongs text = kr_sixteen_digits((uint32_t)(number / 100000000u), (uint32_t)(number % 100000000u));
+    text |= UINT64_C(0x3030303030303030);
+    memcpy(out, &text, 16);
+}
+
+/* Up to 8 digits, without zeros at the start. It always writes 8 bytes. */
+KR_UNUSED static inline size_t kr_fmt_short(uint32_t v, uint8_t* out) {
+    if (v < 10u) {
+        out[0] = (uint8_t)('0' + v);
+        return 1;
+    }
+    uint64_t digits = kr_eight_digits(v);
+    size_t zeros = (size_t)__builtin_ctzll(digits) / 8u;
+    digits = (digits | UINT64_C(0x3030303030303030)) >> 8u * zeros;
+    memcpy(out, &digits, 8);
+    return 8u - zeros;
+}
+
+/* `out` needs room for 24 bytes. */
+KR_UNUSED static size_t kr_fmt_u64(uint64_t v, uint8_t* out) {
+    if (v < 100000000u) return kr_fmt_short((uint32_t)v, out);
+    if (v < UINT64_C(10000000000000000)) {
+        size_t n = kr_fmt_short((uint32_t)(v / 100000000u), out);
+        kr_fmt_eight_digits((uint32_t)(v % 100000000u), out + n);
+        return n + 8u;
+    }
+    size_t n = kr_fmt_short((uint32_t)(v / UINT64_C(10000000000000000)), out);
+    kr_fmt_sixteen_digits(v % UINT64_C(10000000000000000), out + n);
+    return n + 16u;
+}
+
+KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) {
+    if (v >= 0) return kr_fmt_u64((uint64_t)v, out);
+    out[0] = '-';
+    return 1u + kr_fmt_u64(0u - (uint64_t)v, out + 1);
+}
+
+/* v / 10^16. That is v / 2^16 / 5^16, and the second part is a multiplication by 2^165 / 5^16, rounded up. The compiler
+ * would call a function that takes much longer. */
+KR_UNUSED static inline kr_u128 kr_without_sixteen_digits(kr_u128 v) {
+    const uint64_t high = UINT64_C(0xe69594bec44de15b);
+    const uint64_t low = UINT64_C(0x4c2ebe687989a9b4);
+    v >>= 16;
+    uint64_t a = (uint64_t)(v >> 64);
+    uint64_t b = (uint64_t)v;
+    kr_u128 upper = (kr_u128)a * low;
+    kr_u128 lower = (kr_u128)b * high;
+    kr_u128 middle = (((kr_u128)b * low) >> 64) + (uint64_t)upper + (uint64_t)lower;
+    return ((kr_u128)a * high + (upper >> 64) + (lower >> 64) + (middle >> 64)) >> 37;
+}
+
 KR_UNUSED static size_t kr_fmt_u128(kr_u128 v, uint8_t* out) {
-    uint8_t digits[40];
-    size_t at = sizeof(digits);
-    /* Dividing 64 bits is much faster than dividing 128. */
-    for (; v > UINT64_MAX; v /= 10) digits[--at] = (uint8_t)('0' + (int)(v % 10));
-    uint64_t rest = (uint64_t)v;
-    do {
-        digits[--at] = (uint8_t)('0' + rest % 10u);
-        rest /= 10u;
-    } while (rest > 0);
-    memcpy(out, digits + at, sizeof(digits) - at);
-    return sizeof(digits) - at;
+    if (v <= UINT64_MAX) return kr_fmt_u64((uint64_t)v, out);
+    kr_u128 upper = kr_without_sixteen_digits(v);
+    size_t n = kr_fmt_u128(upper, out);
+    kr_fmt_sixteen_digits((uint64_t)v - (uint64_t)upper * UINT64_C(10000000000000000), out + n);
+    return n + 16u;
 }
 
 KR_UNUSED static size_t kr_fmt_i128(kr_i128 v, uint8_t* out) {
@@ -1779,7 +2127,7 @@ KR_UNUSED static size_t kr_fmt_i128(kr_i128 v, uint8_t* out) {
 }
 
 KR_UNUSED static size_t kr_fmt_u128_zpad(kr_u128 v, size_t width, uint8_t* out) {
-    uint8_t digits[40];
+    uint8_t digits[KR_FMT_MOST];
     size_t dlen = kr_fmt_u128(v, digits);
     size_t pad = width > dlen ? width - dlen : 0u;
     if (pad > 0) memset(out, '0', pad);
@@ -1816,14 +2164,6 @@ KR_UNUSED static size_t kr_fmt_i128_hex(kr_i128 v, bool upper, size_t width, uin
     return 1u + kr_fmt_u128_hex(-(kr_u128)v, upper, inner, out + 1);
 }
 
-KR_UNUSED static inline size_t kr_fmt_u64(uint64_t v, uint8_t* out) {
-    return kr_fmt_u128(v, out);
-}
-
-KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) {
-    return kr_fmt_i128(v, out);
-}
-
 KR_UNUSED static inline size_t kr_fmt_text(const char* text, uint8_t* out) {
     size_t len = strlen(text);
     memcpy(out, text, len);
@@ -1842,7 +2182,9 @@ KR_UNUSED static size_t kr_fmt_float_prec(double v, int prec, uint8_t* out) {
 }
 
 KR_UNUSED static inline size_t kr_fmt_bool(bool b, uint8_t* out) {
-    return kr_fmt_text(b ? "true" : "false", out);
+    memcpy(out, b ? "true" : "fals", 4);
+    out[4] = 'e';
+    return b ? 4u : 5u;
 }
 
 /* Writes one character as UTF-8 and returns how many bytes it took, 1 to 4. */
@@ -2390,7 +2732,7 @@ fn main() {
                     std::thread::scope(|s| {
                         let tests = [
                             "order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
-                            "large", "large-again", "large-zeros",
+                            "large", "large-last", "large-sizes", "large-direct", "large-once", "large-turn", "large-behind", "large-again", "large-zeros",
                         ];
                         for test in tests {
                             s.spawn(move || run(bin, &[test]));

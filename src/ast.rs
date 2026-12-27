@@ -163,6 +163,7 @@ impl TestDecl {
             name: Ident::new(Self::fn_key(index), self.name.span),
             type_params: Vec::new(),
             type_limits: Vec::new(),
+            type_defaults: Vec::new(),
             owner: None,
             has_self: false,
             params: Vec::new(),
@@ -248,6 +249,9 @@ pub struct FnDecl {
     pub type_params: Vec<Ident>,
     /// The `Shape` in `fn total[T: Shape](...)`.
     pub type_limits: TypeLimits,
+    /// The `Json` in `fn parse[T = Json](...)`, with the place of its parameter in `type_params`. It counts if
+    /// nothing else decides the type.
+    pub type_defaults: Vec<(usize, TypeExpr)>,
     /// The struct or enum this function is written inside, if any.
     pub owner: Option<String>,
     /// True if the first parameter is `self`, `&self` or `&mut self`.
@@ -662,16 +666,21 @@ impl Expr {
 
     /// How a short expression without calls is written, for a message that repeats it.
     pub fn short_text(&self) -> Option<String> {
-        let is_plain = |text: &str| text.len() <= 40 && !text.contains(|c: char| c.is_control() || "\\\"{}`".contains(c));
         match &self.kind {
             ExprKind::Ident(name) => Some(name.clone()),
             ExprKind::Field { object, field } => Some(format!("{}.{}", object.short_text()?, field.name)),
             ExprKind::Index { object, index } => Some(format!("{}[{}]", object.short_text()?, index.short_text()?)),
             ExprKind::Literal(Literal::Int { value, suffix: None }) => Some(value.to_string()),
-            ExprKind::Literal(Literal::Str(text)) if is_plain(text) => Some(format!("\"{text}\"")),
+            ExprKind::Literal(Literal::Str(text)) => plain_text(text).map(|text| format!("\"{text}\"")),
             _ => None,
         }
     }
+}
+
+/// A short text that looks the same in quotes, also in formatted text.
+pub fn plain_text(text: &str) -> Option<&str> {
+    let is_special = |c: char| c.is_control() || "\\\"{}`".contains(c);
+    (text.len() <= 40 && !text.contains(is_special)).then_some(text)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1130,7 +1139,7 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
     pad(out, indent);
     match item {
         Item::Struct(s) => {
-            let types = fmt_type_params(&s.type_params, &s.type_limits);
+            let types = fmt_type_params(&s.type_params, &s.type_limits, &[]);
             writeln!(out, "{}Struct {}{types}", fmt_pub(s.is_pub), s.name.name).unwrap();
             for f in &s.fields {
                 pad(out, indent + 1);
@@ -1139,7 +1148,7 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
             fmt_methods(out, &s.methods, indent + 1);
         }
         Item::Enum(e) => {
-            let types = fmt_type_params(&e.type_params, &e.type_limits);
+            let types = fmt_type_params(&e.type_params, &e.type_limits, &[]);
             writeln!(out, "{}Enum {}{types}", fmt_pub(e.is_pub), e.name.name).unwrap();
             for v in &e.variants {
                 pad(out, indent + 1);
@@ -1204,8 +1213,8 @@ fn fmt_methods(out: &mut String, methods: &[FnDecl], indent: usize) {
     }
 }
 
-/// `[K: Shape + Debug, V]`, or nothing.
-pub fn fmt_type_params(params: &[Ident], limits: &TypeLimits) -> String {
+/// `[T, U: Shape + Debug = Circle]`, or nothing.
+pub fn fmt_type_params(params: &[Ident], limits: &TypeLimits, defaults: &[(usize, String)]) -> String {
     if params.is_empty() {
         return String::new();
     }
@@ -1213,7 +1222,9 @@ pub fn fmt_type_params(params: &[Ident], limits: &TypeLimits) -> String {
         let own = limits.iter().filter(|(param, _)| *param == i);
         let own: Vec<String> = own.map(|(_, ty)| fmt_type(ty)).collect();
         let sign = if own.is_empty() { "" } else { ": " };
-        format!("{}{sign}{}", p.name, own.join(" + "))
+        let default = defaults.iter().find(|(of, _)| *of == i);
+        let default = default.map_or(String::new(), |(_, ty)| format!(" = {ty}"));
+        format!("{}{sign}{}{default}", p.name, own.join(" + "))
     };
     let all: Vec<String> = params.iter().enumerate().map(with_limits).collect();
     format!("[{}]", all.join(", "))
@@ -1271,7 +1282,8 @@ fn fmt_fn(out: &mut String, f: &FnDecl, indent: usize) {
         .collect();
     let results = fmt_results(&f.return_type, &f.return_from, &f.error_type, &f.error_from);
     let auto = if f.is_auto { "Auto " } else { "" };
-    let types = fmt_type_params(&f.type_params, &f.type_limits);
+    let defaults: Vec<(usize, String)> = f.type_defaults.iter().map(|(i, ty)| (*i, fmt_type(ty))).collect();
+    let types = fmt_type_params(&f.type_params, &f.type_limits, &defaults);
     let params = params.join(", ");
     writeln!(out, "{}{auto}Fn {}{types}({params}){results}", fmt_pub(f.is_pub), f.name.name).unwrap();
     fmt_block(out, &f.body, indent + 1);

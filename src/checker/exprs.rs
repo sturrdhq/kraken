@@ -51,19 +51,20 @@ impl<'a> FnChecker<'a> {
         self.check_expr_full(expr, None, true, true)
     }
 
-    /// Checks the value before `try` or `else`. If it is a generic call, that can need the type that is `expected`
-    /// after them to work out its own types. For anything else, it would be the wrong type.
-    fn check_before_else(&mut self, inner: &'a Expr, expected: Option<&Type>, as_place: bool) -> ExprInfo {
+    /// Checks the value before `else`, or before `try`, which has no `way`. If it is a generic call, that can need the
+    /// type that is `expected` after them to work out its own types. For anything else, it would be the wrong type.
+    fn check_before_else(&mut self, inner: &'a Expr, expected: Option<&Type>, way: Option<Unwrap>) -> ExprInfo {
         let around = self.call_before_else;
         let expected = expected.filter(|_| matches!(inner.kind, ExprKind::Call { .. } | ExprKind::Try(_)));
         if let ExprKind::Call { callee, .. } = &inner.kind {
             let callee = bracket_types(callee).map_or(&**callee, |(callee, _)| callee);
-            self.call_before_else = Some(match &callee.kind {
+            let name = match &callee.kind {
                 ExprKind::Field { field, .. } => field.span,
                 _ => callee.span,
-            });
+            };
+            self.call_before_else = Some((name, matches!(way, Some(Unwrap::Else { has_name: false }))));
         }
-        let info = self.check_expr_full(inner, expected, true, as_place);
+        let info = self.check_expr_full(inner, expected, true, way.is_some());
         self.call_before_else = around;
         info
     }
@@ -1496,6 +1497,7 @@ impl<'a> FnChecker<'a> {
                                                                         came_in: None,
                                                                         in_new: 0,
                                                                         new_value: None,
+                                                                        held_in: None,
                                                                         mutable: true,
                                                                         span: b.span,
                                                                     },
@@ -1930,6 +1932,20 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         };
 
+        // The pointers of a value itself: only those that can lie in this field.
+        if matches!(&obj.ty, Type::Struct(own) if *own == sname) && place.as_ref().is_none_or(|p| !p.through_ref) {
+            let path = std::slice::from_ref(&field.name);
+            obj.borrowed_vars.retain(|b| match b.path_in(&obj.ty) {
+                // Only the type says something. What a `b: &int` holds can't point at a `[&int]`.
+                [] => b.leads_to_new() || self.borrow_or_lock(fty, b).is_some(),
+                held_in => paths_overlap(held_in, path),
+            });
+            for b in &mut obj.borrowed_vars {
+                let rest = b.path_in(&obj.ty).get(1..).unwrap_or_default().to_vec();
+                b.held_in = HeldIn::new(fty, rest);
+            }
+        }
+
         let closer = self.registry.closes_itself(&sname).then(|| sname.clone());
         let field_place = match place {
             Some(mut p) => {
@@ -2296,7 +2312,7 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn check_try_expr(&mut self, inner: &'a Expr, expected: Option<&Type>, span: Span) -> ExprInfo {
-        let mut info = self.check_before_else(inner, expected, false);
+        let mut info = self.check_before_else(inner, expected, None);
         if info.ty.is_error() {
             return ExprInfo::error();
         }
@@ -2556,7 +2572,7 @@ impl<'a> FnChecker<'a> {
             }
         }
 
-        let mut info = self.check_before_else(inner, expected, true);
+        let mut info = self.check_before_else(inner, expected, Some(way));
         if info.ty.is_error() {
             return (ExprInfo::error(), None, false);
         }
