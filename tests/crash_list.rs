@@ -500,9 +500,19 @@ fn main() {
   --> @index@
      in change
      called by add at @change@
+     called by closure 1 of add in job
+     called by std/sync.Mutex[i64].with_lock[i64] for closure 1 of add in job
      called by job at @lock@
 ";
-    check(program, wanted);
+    let folder = Folder::new();
+    let (program, wanted) = with_places(program, wanted);
+    folder.write("main.kr", &program);
+    for mode in MODES {
+        let err = folder.run(mode, "main.kr");
+        // The line in the library doesn't matter here.
+        let lines = err.lines().map(|line| line.split(" at std/sync/").next().unwrap_or(line));
+        assert_eq!(lines.map(|line| format!("{line}\n")).collect::<String>(), wanted, "{mode}");
+    }
 }
 
 /// Many tasks crash on several threads. The lines of a message stay together.

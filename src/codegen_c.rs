@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::c_code::CParts;
-use crate::cache;
+use crate::cache::{self, Needed};
 use crate::calls::{self, Caller, Known, Pieces, Table, functions_in, only_used};
 use crate::clang::clang;
 use crate::cpu::Cpu;
@@ -26,7 +26,7 @@ use crate::ir::{
     IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrWay, IrTerm, IrVariant, LocalId, Printed, SHOW,
 };
 use crate::kept_branches::kept_branches;
-use crate::parallel_build;
+use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
@@ -164,20 +164,19 @@ pub(crate) struct ShardedC {
 }
 
 /// Emits a shared header (`kr_shared.h`), a globals/helpers shard, an optional stdlib/main shard,
-/// and `num_shards` user-function shards for parallel compilation.
+/// and user-function shards for parallel compilation.
 pub(crate) fn emit_c_sharded(
     module: &IrModule,
     registry: &TypeRegistry,
     check_overflow: bool,
     test_mode: bool,
-    num_shards: usize,
     runtime_header_prefix: &str,
     tasks_shard_preamble: &str,
 ) -> ShardedC {
     let slots = OnceCell::new();
     let mut cg = CGenerator::new(module, registry, &slots, check_overflow, test_mode);
     cg.sharded = true;
-    cg.generate_sharded(num_shards, runtime_header_prefix, tasks_shard_preamble)
+    cg.generate_sharded(runtime_header_prefix, tasks_shard_preamble)
 }
 
 pub(crate) fn is_std_runtime_fn_name(name: &str) -> bool {
@@ -232,6 +231,7 @@ pub(crate) fn clang_version_string() -> Result<&'static str, String> {
 pub(crate) fn cached_sqlite_object(
     release: bool,
     extra_flags: &[&str],
+    needed: &Needed,
 ) -> Result<PathBuf, String> {
     static SQLITE_TMP_COUNT: AtomicUsize = AtomicUsize::new(0);
     let extra_flags = [if release { parallel_build::APART } else { &[] }, extra_flags].concat();
@@ -267,6 +267,7 @@ pub(crate) fn cached_sqlite_object(
     let tmp_obj = cache_dir.join(format!("sqlite3_tmp_{pid}_{seq}.o"));
 
     fs::write(&src_path, crate::runtime::sqlite::SOURCE).map_err(|e| {
+        needed.add_if_gone(&src_path);
         format!(
             "failed to write temporary SQLite source `{}`: {e}",
             src_path.display()
@@ -284,6 +285,7 @@ pub(crate) fn cached_sqlite_object(
         .arg("-o")
         .arg(&tmp_obj);
     let out = cmd.output();
+    needed.add_if_gone(&src_path);
     let _ = fs::remove_file(&src_path);
 
     let out = out.map_err(|e| {
@@ -297,6 +299,7 @@ pub(crate) fn cached_sqlite_object(
     }
 
     if let Err(err) = fs::rename(&tmp_obj, &obj_path) {
+        needed.add_if_gone(&tmp_obj);
         let _ = fs::remove_file(&tmp_obj);
         if !obj_path.is_file() {
             return Err(format!(
@@ -305,6 +308,7 @@ pub(crate) fn cached_sqlite_object(
             ));
         }
     }
+    cache::wrote(&obj_path);
     Ok(obj_path)
 }
 
@@ -338,23 +342,49 @@ pub fn compile_c(
     cpu: &Cpu,
     known: Option<Known>,
 ) -> Result<(), String> {
+    let mode = Mode { release, werror, cpu };
+    let once = |needed: &Needed| compile_c_once(c_source, out_bin, mode, c_parts, known, needed);
+    let has_library = ["SQLITE", "TLS", "COMPRESS"].iter().any(|name| c_source.contains(&format!("#define KR_STD_{name}\n")));
+    let needs_cache = has_library || !c_parts.is_empty();
+    if !needs_cache && known.is_none() {
+        return once(&Needed::default());
+    }
+    let root = match cache::folder() {
+        // Then only the list of a crash is missing.
+        Err(_) if !needs_cache => return once(&Needed::default()),
+        root => root?,
+    };
+    // Somebody who only builds small programs from now on still has the files of a large one.
+    let _tidying = cache::tidy(&root);
+    cache::again_if_gone(&root, once)
+}
+
+fn compile_c_once(
+    c_source: &str,
+    out_bin: &Path,
+    Mode { release, werror, cpu }: Mode,
+    c_parts: &CParts,
+    known: Option<Known>,
+    needed: &Needed,
+) -> Result<(), String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let uses_sqlite = c_source.contains("#define KR_STD_SQLITE\n");
     let sqlite_obj = if uses_sqlite {
-        Some(cached_sqlite_object(release, &[])?)
+        Some(cached_sqlite_object(release, &[], needed)?)
     } else {
         None
     };
     let tls_library = if parallel_build::uses_tls(c_source) {
-        Some(parallel_build::cached_tls_library(&cache::folder()?)?)
+        Some(parallel_build::cached_tls_library(&cache::folder()?, needed)?)
     } else {
         None
     };
     let compress_obj = if parallel_build::uses_compress(c_source) {
-        Some(parallel_build::cached_compress_object(&cache::folder()?)?)
+        Some(parallel_build::cached_compress_object(&cache::folder()?, needed)?)
     } else {
         None
     };
+    [&sqlite_obj, &tls_library, &compress_obj].into_iter().flatten().for_each(|path| needed.add(path));
 
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
@@ -396,7 +426,12 @@ pub fn compile_c(
     let pieces;
     let mut table = None;
     // Without a cache folder, the program still works.
-    let calls_object = known.and_then(|_| parallel_build::cached_calls_object(&cache::folder().ok()?, c_source.contains(CLEANS_UP)).ok());
+    let calls_object = known.and_then(|_| cache::folder().ok());
+    let calls_object = match calls_object.map(|root| parallel_build::cached_calls_object(&root, c_source.contains(CLEANS_UP), needed)) {
+        // Somebody has just emptied the folder, so the next run can make it.
+        Some(Err(problem)) if needed.is_one_gone() => return Err(problem),
+        made => made.and_then(Result::ok),
+    };
     if let (Some(known), Some(calls_object)) = (known, &calls_object) {
         // What the table needs is only in the object file.
         let object = temporary("o");
@@ -478,6 +513,13 @@ enum ValueDefKey {
     Optional(Type),
     Fallible(Type, Type),
     MapEntry(Type, Type),
+}
+
+/// Whether clang gets the hint that the code of `f` belongs into its callers. Without it, a closure that is called at several
+/// places often stays a call, and what it changes outside then has to be in memory each time. rustc gives every closure this
+/// hint. Here a long one doesn't get it: it would be there once for each call, and the call is only a small part of its time.
+fn is_short_closure(f: &IrFunction) -> bool {
+    f.closure.is_some() && f.blocks.iter().map(|block| block.insts.len()).sum::<usize>() <= 100
 }
 
 /// The locals that say where a loop over a map is. `next_key` also has a `MapNext`, but its position is a number that
@@ -1018,7 +1060,6 @@ impl<'a> CGenerator<'a> {
 
     fn generate_sharded(
         &mut self,
-        num_shards: usize,
         runtime_header_prefix: &str,
         tasks_shard_preamble: &str,
     ) -> ShardedC {
@@ -1179,23 +1220,21 @@ impl<'a> CGenerator<'a> {
         }
         groups.extend(Some(group).filter(|group| !group.is_empty()));
 
+        // Clang compiles a part again when anything in it changes, so small ones make the next build shorter, and large
+        // ones the first. The number of functions decides, because their size would move all parts after a change. A
+        // function counts once with all its closures, so one more closure doesn't move them either.
         let count: usize = groups.iter().map(Vec::len).sum();
-        let target_shards = num_shards.max(1);
-        let actual_shards = target_shards.min(count.max(1));
-        let chunk_size = count.div_ceil(actual_shards).max(1);
+        let parts = (count / 32).clamp(2, 16).max(count / 96);
         let mut chunks: Vec<Vec<&IrFunction>> = big_main.into_iter().collect();
-        let first = chunks.len();
-        for group in groups {
-            match chunks[first..].last_mut().filter(|chunk| chunk.len() < chunk_size) {
-                Some(chunk) => chunk.extend(group),
-                None => chunks.push(group),
-            }
-        }
+        chunks.extend(groups.chunks(groups.len().div_ceil(parts).max(1)).map(|groups| groups.concat()));
         let mut user_shards = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             self.out
                 .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
-            for f in chunk.iter().filter(|f| self.in_one_file.contains(&f.name)) {
+            // What only this part needs isn't in the header, or a change of a closure would be one for all parts.
+            for f in chunk.iter().filter(|f| self.in_one_file.contains(&f.name)).copied().collect::<Vec<_>>() {
+                self.emit_closure_struct(f);
+                self.emit_places_decl(f);
                 writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
             }
             for f in chunk {
@@ -1831,13 +1870,27 @@ impl<'a> CGenerator<'a> {
         }
         // A closure is a struct that starts with its code. After that come pointers to the variables outside.
         for f in self.all_functions() {
-            let Some(closure) = f.closure.as_ref().filter(|closure| !closure.owns) else { continue };
-            let captured: String =
-                closure.captured.iter().map(|id| format!(" {}* c{id};", self.c_type(&f.locals[*id].ty))).collect();
-            let head = self.c_type(&Type::Fn(Box::new(closure.ty.clone())));
-            writeln!(self.out, "typedef struct {{ {head} head;{captured} }} KrOutside_{};", c_fn_name(&f.name)).unwrap();
+            if !self.in_one_file.contains(&f.name) {
+                self.emit_closure_struct(f);
+            }
         }
         self.out.push('\n');
+    }
+
+    /// Writes the struct for a closure that points to what it uses. `emit_kept_closures` writes the one for a kept closure.
+    fn emit_closure_struct(&mut self, f: &IrFunction) {
+        let Some(closure) = f.closure.as_ref().filter(|closure| !closure.owns) else { return };
+        let captured: String =
+            closure.captured.iter().map(|id| format!(" {}* c{id};", self.c_type(&f.locals[*id].ty))).collect();
+        let head = self.c_type(&Type::Fn(Box::new(closure.ty.clone())));
+        writeln!(self.out, "typedef struct {{ {head} head;{captured} }} KrOutside_{};", c_fn_name(&f.name)).unwrap();
+    }
+
+    /// Declares the places of the checks in `f`, which are in a file of their own.
+    fn emit_places_decl(&mut self, f: &IrFunction) {
+        if !self.module.sources.is_empty() {
+            writeln!(self.out, "extern const KrAt kr_at_{}[] KR_HIDDEN;", c_fn_name(&f.name)).unwrap();
+        }
     }
 
     fn emit_container_headers(&mut self) {
@@ -6591,7 +6644,9 @@ impl<'a> CGenerator<'a> {
             params.join(", ")
         };
         let linkage = self.linkage_of(f, self.linkage());
-        format!("{}{}{linkage}{ret_ct} {}({plist})", self.never_inline(&f.name), self.keeps_caller(f), c_fn_name(&f.name))
+        let hint = if is_short_closure(f) { "inline " } else { "" };
+        let (never_inline, keeps_caller) = (self.never_inline(&f.name), self.keeps_caller(f));
+        format!("{never_inline}{keeps_caller}{linkage}{hint}{ret_ct} {}({plist})", c_fn_name(&f.name))
     }
 
     /// The closure itself, as the first parameter of its code.
@@ -6637,9 +6692,7 @@ impl<'a> CGenerator<'a> {
         for f in self.all_functions() {
             if !self.in_one_file.contains(&f.name) {
                 writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
-            }
-            if !self.module.sources.is_empty() {
-                writeln!(self.out, "extern const KrAt kr_at_{}[] KR_HIDDEN;", c_fn_name(&f.name)).unwrap();
+                self.emit_places_decl(f);
             }
         }
         self.out.push('\n');
@@ -15837,6 +15890,24 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         run_programs(include_str!("../tests/programs/closures_run.txt"), 15);
     }
 
+    /// With the hint, clang also takes a closure that is called at several places into its callers. A long one would be there
+    /// once for each call, and only make the program larger.
+    #[test]
+    fn only_short_closures_have_a_hint_for_clang() {
+        for (lines, has_hint) in [(1, true), (60, false)] {
+            let body = "        sum = (sum ^ x) + x * 3\n".repeat(lines);
+            let src = format!(
+                "fn twice(n: int, f: &mut fn(int)) {{\n    f(n)\n    f(n + 1)\n}}\n\nfn main() {{\n    let mut sum = 0\n    \
+                 twice(3, |x| {{\n{body}    }})\n    print(sum)\n}}\n"
+            );
+            let prog = parser::parse(&lexer::lex(&src).unwrap()).unwrap();
+            let reg = checker::check(&prog).unwrap();
+            let c = emit_c(&ir::lower(&prog, &reg), &reg);
+            let head = c.lines().find(|line| line.contains("kr_g_closure_S1_Sin_Smain(") && line.ends_with(" {"));
+            assert_eq!(head.expect("the closure").contains("static inline "), has_hint, "{lines} lines: {head:?}");
+        }
+    }
+
     #[test]
     fn closing_run() {
         run_programs(include_str!("../tests/programs/closing_run.txt"), 30);
@@ -18911,14 +18982,14 @@ fn main() {
         let c_path = std::env::temp_dir().join(format!("kraken_netsql_{}_{id}.c", std::process::id()));
         fs::write(&c_path, &c_src).unwrap();
 
-        let fast_obj = cached_sqlite_object(true, &[]).expect("cached sqlite fast obj");
+        let fast_obj = cached_sqlite_object(true, &[], &Needed::default()).expect("cached sqlite fast obj");
         let asan_flags = &[
             "-O1",
             "-g",
             "-fsanitize=address,undefined",
             "-fno-sanitize-recover=undefined",
         ];
-        let asan_obj = cached_sqlite_object(false, asan_flags).expect("cached sqlite asan obj");
+        let asan_obj = cached_sqlite_object(false, asan_flags, &Needed::default()).expect("cached sqlite asan obj");
 
         let modes: &[(&str, &[&str], &Path)] = &[
             (

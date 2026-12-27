@@ -893,3 +893,89 @@ fn a_finished_library_is_not_made_again() {
         assert_eq!(made.filter(is_sqlite).count(), 0, "{name}");
     }
 }
+
+/// Somebody who only builds small programs now can still have the files of a large one.
+#[test]
+fn a_build_of_a_small_program_cleans_the_cache() {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::time::{Duration, SystemTime};
+
+    let dir = TempDir::new("small");
+    let parts = dir.tmp_dir().join("kraken/shards");
+    fs::DirBuilder::new().mode(0o700).recursive(true).create(&parts).unwrap();
+    for (name, days) in [("shard-old.o", 6), ("shard-new.o", 1)] {
+        let file = fs::File::create(parts.join(name)).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(days * 24 * 3600)).unwrap();
+    }
+    fs::write(dir.path().join("main.kr"), "fn main() { print(1) }\n").unwrap();
+    let mut build = Command::new(kraken_bin());
+    build.current_dir(dir.path()).env("XDG_CACHE_HOME", dir.tmp_dir()).args(["build", "main.kr", "-o", "program"]);
+    let out = build.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let left: Vec<_> = fs::read_dir(&parts).unwrap().map(|file| file.unwrap().file_name()).collect();
+    assert_eq!(left, ["shard-new.o"]);
+}
+
+/// A person can empty the cache folder at any time. The build then starts again and doesn't fail.
+#[test]
+fn the_folder_is_emptied_while_a_library_is_compiled() {
+    let many: String = (0..70).map(|i| format!("fn step_{i}(a: int) -> int {{ return a * {i} }}\n")).collect();
+    let calls: String = (0..70).map(|i| format!("    sum = sum + step_{i}(1)\n")).collect();
+    let sqlite = ("sqlite3_src_", "import \"std/sqlite\"\n", "    print(sqlite.fts5_quote(\"hi\"))\n");
+    let compress = ("tmp_libdeflate_", "import \"std/compress\"\n", "    print(compress.gzip(&[]).len() > 0)\n");
+    // The code for the list of a crash, which every program has.
+    let list = ("tmp_calls_", "", "    print(true)\n");
+    let clang = Command::new("sh").args(["-c", "command -v clang"]).output().unwrap();
+    let clang = String::from_utf8(clang.stdout).unwrap();
+    let clang = clang.trim();
+
+    let test = &|(source, import, call): (&str, &str, &str), is_large: bool, is_before: bool| {
+        let name = format!("{source} large: {is_large} before: {is_before}");
+        let dir = TempDir::new("emptied");
+        let path = |name: &str| dir.path().join(name);
+        let (functions, sum) = if is_large { (many.as_str(), calls.as_str()) } else { ("", "") };
+        let src = format!("{import}\n{functions}\nfn main() {{\n    let mut sum = 0\n{sum}{call}    sum = sum + 1\n}}\n");
+        fs::write(path("main.kr"), src).unwrap();
+        // The first time, it empties the folder before it compiles the library, or after that. Then the source is still
+        // there, as if it were the last one to go. Without `-O0`, SQLite takes long.
+        let what = if is_before { "" } else { "! -name '*.c'" };
+        let folder = path("tmp/kraken");
+        let empty = format!("[ -e emptied ] || {{ echo > emptied; find {} -mindepth 1 {what} -delete; }}", folder.display());
+        let (before, after) = if is_before { (empty.as_str(), ":") } else { (":", empty.as_str()) };
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *{source}*) {before}; {clang} \"$@\" -O0 || exit 1; {after}; exit 0;; esac\nexec {clang} \"$@\"\n"
+        );
+        fs::create_dir(path("bin")).unwrap();
+        fs::write(path("bin/clang"), script).unwrap();
+        fs::set_permissions(path("bin/clang"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // Linux refuses to start a file while another test is just starting a program and still has it open.
+        for _ in 0..50 {
+            if !Command::new(path("bin/clang")).arg("--version").output().is_err_and(|e| e.raw_os_error() == Some(26)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let out = Command::new(kraken_bin())
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:{}", path("bin").display(), env::var("PATH").unwrap()))
+            .env("XDG_CACHE_HOME", dir.tmp_dir())
+            .args(["build", "main.kr", "-o", "program"])
+            .output()
+            .unwrap();
+        assert!(path("emptied").exists(), "{name}: the folder was not emptied");
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        let has_list = fs::read(path("program")).unwrap().windows(10).any(|text| text == b"called by ");
+        assert!(has_list, "{name}: a crash has no list of functions");
+        let shown = run_bin(&path("program"), &[]);
+        assert!(["\"hi\"\n", "true\n"].contains(&shown.as_str()), "{name}: {shown}");
+    };
+    std::thread::scope(|s| {
+        for library in [sqlite, compress, list] {
+            s.spawn(move || {
+                for (is_large, is_before) in [(false, false), (false, true), (true, false), (true, true)] {
+                    test(library, is_large, is_before);
+                }
+            });
+        }
+    });
+}

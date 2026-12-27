@@ -267,6 +267,7 @@ impl Object {
             clean_up();
             not_written(&self.start, &err)
         })?;
+        cache::wrote(&path);
         Ok(Ok(path))
     }
 

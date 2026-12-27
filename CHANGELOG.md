@@ -18,10 +18,13 @@ What comes with the next version. Each branch adds its line here, and the headin
 - A struct with several pointers can be passed on: a function can lend it, put it into another struct and give it away, also if it has a `&mut` next to other pointers. `get_or_insert` and `replace` take one too. Before, many safe programs got `cannot store a borrow of x into x itself`.
 - A `&str` works wherever a `str` is needed: `User(name: word)`, `names.push(word)`, `return line[1..]`. It is copied there, as with `str(word)`, which still works.
 - `kraken lint` says where a text is copied for nothing: if the function only reads it, or if nothing uses the text afterwards. `--fix` repairs both.
+- The folder with compiled parts, `~/.cache/kraken`, stays at about 1 GB. Before, it could grow to many times that. What no build has used for 5 days goes, then the oldest files. `kraken doctor` shows its size and where it is.
+- If the disk is full, a build says so.
 
 ### Faster
 
 - A `Mutex` that nobody else is using at the moment costs a third less on ARM (Apple computers and ARM servers), as much as in Rust.
+- Programs with 60 and more functions can run faster: a loop over a `Deque` takes a third of the time there, the same as in a small program. A second build of a large program after a small change takes much less time.
 - In a program with tasks, functions with many values that have to be closed compile much faster and are smaller. In a test program with 100 texts in one function, `clang` needs 0.9 seconds instead of 6.6, and the program has 81 KB of code instead of 344. In another one, it is 0.95 seconds instead of 3.2.
 
 ### Repaired

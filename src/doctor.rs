@@ -11,7 +11,7 @@ use crate::cpu::Cpu;
 use crate::diagnostics::ColorMode;
 use crate::lint::Style;
 use crate::modules::{self, Unsaved};
-use crate::{VERSION, codegen_c, ir, stdlib};
+use crate::{VERSION, cache, codegen_c, ir, stdlib};
 
 /// The program that is compiled and run, and what it prints.
 const PROGRAM: &str = "fn main() {
@@ -49,6 +49,15 @@ pub fn run() -> i32 {
         0 => report.fail("stdlib: no bundled modules found"),
         1 => report.ok("stdlib: 1 bundled module"),
         n => report.ok(&format!("stdlib: {n} bundled modules")),
+    }
+
+    match cache::folder_if_there() {
+        None => report.ok("cache: empty"),
+        Some(Ok(root)) => report.ok(&format!("cache: {} MB in {}", cache::size(&root).div_ceil(1_000_000), root.display())),
+        Some(Err(problem)) => {
+            report.fail(&format!("cache: {problem}"));
+            say(&cache::help(&problem).map_or(String::new(), |help| format!("\nFor the cache, {help}.")));
+        }
     }
 
     // This one takes a moment, so the results above are already on the screen.
