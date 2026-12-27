@@ -9,6 +9,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
 - C code is compiled again if a header appears that clang finds before the old one, such as in an earlier folder of `include` or next to the Kraken file, and if a header changes without another size or time. Before, the program kept the old code, and a declaration that had become wrong gave no error.
+- **Objective-C files** (`.m`) can be in a project on a Mac: `sources = ["mac/window.m"]` in `[c]` inside `kraken.toml`. They are built with ARC, and the frameworks that they import are linked by themselves. If a `.c` file or an `extern "C"` block uses a framework, name it: `frameworks = ["CoreGraphics"]`. On Linux, building such a project is an error that says so.
+- `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
 
 ## 0.3.0
 
