@@ -912,8 +912,11 @@ fn the_folder_is_emptied_while_a_library_is_compiled() {
         let (functions, sum) = if is_large { (many.as_str(), calls.as_str()) } else { ("", "") };
         let src = format!("{import}\n{functions}\nfn main() {{\n    let mut sum = 0\n{sum}{call}    sum = sum + 1\n}}\n");
         fs::write(path("main.kr"), src).unwrap();
-        // The first time, it empties the folder before or after it compiles the library. Without `-O0`, SQLite takes long.
-        let empty = format!("[ -e emptied ] || {{ echo > emptied; rm -rf {}/*; }}", path("tmp/kraken").display());
+        // The first time, it empties the folder before it compiles the library, or after that. Then the source is still
+        // there, as if it were the last one to go. Without `-O0`, SQLite takes long.
+        let what = if is_before { "" } else { "! -name '*.c'" };
+        let folder = path("tmp/kraken");
+        let empty = format!("[ -e emptied ] || {{ echo > emptied; find {} -mindepth 1 {what} -delete; }}", folder.display());
         let (before, after) = if is_before { (empty.as_str(), ":") } else { (":", empty.as_str()) };
         let script = format!(
             "#!/bin/sh\ncase \"$*\" in *{source}*) {before}; {clang} \"$@\" -O0 || exit 1; {after}; exit 0;; esac\nexec {clang} \"$@\"\n"
@@ -921,6 +924,13 @@ fn the_folder_is_emptied_while_a_library_is_compiled() {
         fs::create_dir(path("bin")).unwrap();
         fs::write(path("bin/clang"), script).unwrap();
         fs::set_permissions(path("bin/clang"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // Linux refuses to start a file while another test is just starting a program and still has it open.
+        for _ in 0..50 {
+            if !Command::new(path("bin/clang")).arg("--version").output().is_err_and(|e| e.raw_os_error() == Some(26)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let out = Command::new(kraken_bin())
             .current_dir(dir.path())
             .env("PATH", format!("{}:{}", path("bin").display(), env::var("PATH").unwrap()))
