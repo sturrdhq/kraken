@@ -1,4 +1,4 @@
 items that C reads: 666 234 2233 60912 40608
-items that C changes: 155667 123 234 20 31 42 
+items that C changes: 155667 123 234 20,31,42,
 in a function: 112102 [2, 2, 3]
 structs: 6060809 [pair(a: 9, b: 0), pair(a: 10, b: 0)]

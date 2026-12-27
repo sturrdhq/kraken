@@ -155,7 +155,7 @@ fn shown() -> str {
     let mut t = "".copy()
     for i in 0..3 {
         l[0] += 1
-        t.push_str(f"{seen}{i} ")
+        t.push_str(f"{seen}{i},")
     }
     return t
 }
