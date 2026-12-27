@@ -27,7 +27,7 @@ pub(super) struct InVersion {
 
 /// Stands for the name of a version. There can be very many, and long ones. Two versions with the same number
 /// would only add a call to an error.
-type Number = u64;
+pub(super) type Number = u64;
 
 pub(super) fn number(version: &str) -> Number {
     let mut hasher = DefaultHasher::new();
@@ -69,6 +69,15 @@ impl Calls {
             let into_library = calls.iter().filter(|(_, version)| is_std(version));
             self.by_generic.extend(into_library.map(|(span, version)| (number(version), *span)));
         }
+    }
+
+    /// For each version, the ones that call it.
+    pub(super) fn callers(&self) -> HashMap<Number, Vec<Number>> {
+        let mut found: HashMap<Number, Vec<Number>> = HashMap::new();
+        for (version, caller) in &self.inside {
+            found.entry(*version).or_default().push(*caller);
+        }
+        found
     }
 
     /// Every call of the user that leads to `version`, in the order of the text. All lists have to be sorted.
@@ -208,7 +217,12 @@ impl ProgramChecker<'_> {
         };
         let called: HashSet<Number> = calls.by_user.iter().chain(&calls.by_generic).filter_map(called).collect();
         let versions = self.registry.written_from.iter().filter(|(version, _)| called.contains(&number(version)));
-        let templates: Vec<&String> = versions.map(|(_, template)| template).collect();
+        let templates: Vec<&str> = versions.map(|(_, template)| template.as_str()).collect();
+        self.without_an_order(&templates)
+    }
+
+    /// The same for calls of these functions.
+    pub(super) fn without_an_order(&self, templates: &[&str]) -> String {
         let with_order = templates.iter().map(|template| format!("{template}_by"));
         if let Some(first) = with_order.filter(|name| self.templates.functions.contains_key(name)).min() {
             return format!("`{}` takes a function that says which of two comes first", short(&first));

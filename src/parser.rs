@@ -955,11 +955,10 @@ impl<'a> Parser<'a> {
         }
         let mut functions = Vec::new();
         let end = self.parse_only_functions("a trait", &mut functions, |parser| {
-            let f = parser.parse_signature(Some((SELF, &[])), None, None)?;
+            let mut f = parser.parse_signature(Some((SELF, &[])), None, None)?;
             if matches!(parser.peek_kind(), TokenKind::LBrace) {
-                let help = "write only its signature here, and the code in each `impl`";
-                parser.error_with_help("a function in a trait can't have a body yet", parser.peek().span, help);
-                parser.parse_block()?;
+                f.body = parser.parse_block()?;
+                f.span = f.span.merge(f.body.span);
             }
             Ok(f)
         })?;
@@ -1003,11 +1002,24 @@ impl<'a> Parser<'a> {
         }
         let owner = ty.item_name().unwrap_or_default().to_string();
         let mut functions = Vec::new();
+        let start = self.pos;
         let end = self.parse_only_functions("an `impl`", &mut functions, |parser| {
             parser.parse_fn(Some((&owner, &type_params)), None, None)
         })?;
         let span = word.merge(end);
-        let mut found = ImplDecl { of_trait, ty, type_params, type_limits, functions, module: String::new(), span };
+        let is_self = |token: &Token| matches!(&token.kind, TokenKind::Ident(name) if name == SELF);
+        let has_self_type = self.tokens[start..self.pos].iter().any(is_self);
+        let module = String::new();
+        let mut found = ImplDecl {
+            of_trait,
+            ty,
+            type_params,
+            type_limits,
+            functions,
+            has_self_type,
+            module,
+            span,
+        };
         found.set_self_type();
         Ok(found)
     }

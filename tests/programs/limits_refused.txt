@@ -993,6 +993,214 @@ fn main() {}
 //> main.kr:22:19 type mismatch: expected `&[T]`, found `[T]`
 //> main.kr:26:43 type mismatch: expected `&i64`, found `i64`
 
+=== around_a_limit_by_close
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n }
+}
+
+struct Adds[U] {
+    u: U
+
+    auto fn close(self) { let _ = self.u + self.u }
+}
+
+struct Holds[U] { all: [Adds[U]] }
+
+struct Says[U] {
+    u: U
+
+    auto fn close(self) { print("closed", self.u.area()) }
+}
+
+fn made[T: Shape](x: T) { let _g = Adds(u: x) }
+
+fn in_a_list[T: Shape](x: T) { let _g = [Adds(u: x)] }
+
+fn in_a_struct[T: Shape](x: T) { let _g = Holds(all: [Adds(u: x)]) }
+
+fn given[T: Shape](_x: Holds[T]) {}
+
+fn only_a_pointer[T: Shape](x: &Holds[T]) -> usize { return x.all.len() }
+
+fn by_another[U](x: U) { let _g = Adds(u: x) }
+
+fn through_it[T: Shape](x: T) { by_another(x) }
+
+fn right[T: Shape](x: T) { let _g = Says(u: x) }
+
+fn main() { right(Sq(n: 1)) }
+//> main.kr:25:36 `Adds.close` uses `+`, which `Shape` doesn't have
+//> main.kr:27:42 `Adds.close` uses `+`, which `Shape` doesn't have
+//> main.kr:29:55 `Adds.close` uses `+`, which `Shape` doesn't have
+//> main.kr:31:20 `Adds.close` uses `+`, which `Shape` doesn't have
+//> main.kr:33:61 `Adds.close` uses `+`, which `Shape` doesn't have
+//> main.kr:37:33 `by_another` uses `+`, which `Shape` doesn't have
+
+=== around_a_limit_by_an_impl
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+trait Sized {
+    fn size(&self) -> int
+}
+
+struct Two[U] { a: U }
+
+impl Shape for Two[U] {
+    fn area(&self) -> int { return self.a.size() }
+}
+
+struct Fine[U] { a: U }
+
+impl Shape for Fine[U: Shape] {
+    fn area(&self) -> int { return self.a.area() }
+}
+
+struct Bare[U] { a: U }
+
+impl Shape for Bare[U] {
+    fn area(&self) -> int { return 1 }
+}
+
+struct Frame[V: Shape] { v: V }
+
+fn total[V: Shape](v: &V) -> int { return v.area() }
+
+fn by_a_limit[T: Shape](x: T) -> int { return total(&Two(a: x)) }
+
+fn deeper[T: Shape](x: T) -> int { return total(&Fine(a: Two(a: x))) }
+
+fn in_a_type[T: Shape](x: T) { let _f = Frame(v: Two(a: x)) }
+
+fn right[T: Shape](x: T, y: T) -> int { return total(&Fine(a: x)) + total(&Bare(a: y)) }
+
+fn also_right[T: Shape + Sized](x: T) -> int { return total(&Two(a: x)) }
+
+fn main() {}
+//> main.kr:31:47 `Two.area` uses `size`, which `Shape` doesn't have
+//> main.kr:33:43 `Two.area` uses `size`, which `Shape` doesn't have
+//> main.kr:35:41 `Two.area` uses `size`, which `Shape` doesn't have
+
+=== defaults_without_the_trait
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+impl Shape for int {
+    fn area(&self) -> int { return *self }
+}
+
+struct Two[U] { a: U }
+
+impl Shape for Two[U: Shape] {
+    fn area(&self) -> int { return 1 }
+}
+
+fn wrong[T: Shape = str]() {}
+
+fn inside[A, T: Shape = Two[bool]](_a: A) {}
+
+fn right[T: Shape = int](all: [T]) -> usize { return all.len() }
+
+fn also_right[T: Shape = Two[int]]() {}
+
+struct Box1[X] {
+    x: X
+
+    fn wrong[T: Shape = str](&self) {}
+}
+
+fn main() {
+    wrong()
+    inside(1)
+    print(right([]))
+    also_right()
+    Box1(x: 1).wrong()
+}
+//> main.kr:15:21 `str` doesn't have the trait `Shape`
+//> main.kr:17:25 `Two[bool]` doesn't have the trait `Shape`
+//> main.kr:26:25 `str` doesn't have the trait `Shape`
+
+=== a_trait_that_uses_no_name
+--- main.kr
+trait Shape {
+    fn grow(&self, _by: int) -> int
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn grow(&self, by: int) -> int { return self.n + by }
+}
+
+fn main() {}
+//> main.kr:8:20 `grow` doesn't fit the trait `Shape`: the trait calls this parameter `_by`
+
+=== its_own_function_in_a_helper
+--- main.kr
+trait Loud {
+    fn name(&self) -> str
+
+    fn by_helper(&self) { show_any(self) }
+
+    fn by_two(&self) { middle(self) }
+}
+
+struct Dog {
+    n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Loud for Dog {
+    fn name(&self) -> str { return str("dog") }
+}
+
+fn show_any[T](x: &T) { print(x.name()) }
+
+fn middle[T](x: &T) { show_any(x) }
+
+fn outer[T: Loud](x: &T) { inner(x) }
+
+fn inner[T: Loud](x: &T) { middle(x) }
+
+fn size[N](x: &N) -> int { return x.size() }
+
+trait Sized {
+    fn size(&self) -> int
+}
+
+struct Box1[V] {
+    v: V
+
+    fn size(&self) -> str { return str("own") }
+}
+
+impl Sized for Box1[V] {
+    fn size(&self) -> int { return 1 }
+}
+
+fn sized[T: Sized](x: &T) -> int { return size(x) }
+
+fn main() {
+    let d = Dog(n: 7)
+    d.by_helper()
+    outer(&d)
+    print(sized(&Box1(v: 1)))
+}
+//> main.kr:48:5 `show_any` uses the own `name` of `Dog`, not the one of `Loud`
+//> main.kr:49:11 `size` uses the own `size` of `Box1[i64]`, not the one of `Sized`
+
 === functions_without_an_end
 --- main.kr
 trait Shape {
@@ -1053,6 +1261,147 @@ fn second[T: Shape](x: &T) { two(x, &1, &1, 2) }
 fn main() {}
 //> main.kr:19:30 `two` uses `size`, which `Shape` doesn't have
 
+=== its_own_function_through_a_list
+--- main.kr
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Dog {
+    n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog {
+    fn name(&self) -> str { return str("dog") }
+}
+
+struct Box1[V] {
+    v: V
+
+    fn name(&self) -> int { return 5 }
+
+    fn both(&self) { show_any(&self.v) }
+}
+
+impl Named for Box1[V: Named] {
+    fn name(&self) -> str {
+        show_any(&self.v)
+        return str("box")
+    }
+}
+
+fn show_any[T](x: &T) { print(x.name()) }
+
+fn in_a_list[T: Named](x: T) {
+    let all = [x]
+    for one in &all { show_any(one) }
+}
+
+fn in_a_box[T: Named](x: T) { Box1(v: x).both() }
+
+fn boxed[T: Named](x: T) { show_any(&Box1(v: x)) }
+
+fn plain[T: Named](x: &T) { print(x.name()) }
+
+fn main() { in_a_list(Dog(n: 1)) }
+//> main.kr:43:13 `show_any` uses the own `name` of `Dog`, not the one of `Named`
+
+=== its_own_function_through_a_method
+--- main.kr
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Dog {
+    n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog {
+    fn name(&self) -> str { return str("dog") }
+}
+
+struct Box1[V] {
+    v: V
+
+    fn name(&self) -> int { return 5 }
+
+    fn both(&self) { show_any(&self.v) }
+}
+
+impl Named for Box1[V: Named] {
+    fn name(&self) -> str {
+        show_any(&self.v)
+        return str("box")
+    }
+}
+
+fn show_any[T](x: &T) { print(x.name()) }
+
+fn in_a_list[T: Named](x: T) {
+    let all = [x]
+    for one in &all { show_any(one) }
+}
+
+fn in_a_box[T: Named](x: T) { Box1(v: x).both() }
+
+fn boxed[T: Named](x: T) { show_any(&Box1(v: x)) }
+
+fn plain[T: Named](x: &T) { print(x.name()) }
+
+fn main() { in_a_box(Dog(n: 1)) }
+//> main.kr:43:13 `show_any` uses the own `name` of `Dog`, not the one of `Named`
+
+=== its_own_function_through_an_impl
+--- main.kr
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Dog {
+    n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog {
+    fn name(&self) -> str { return str("dog") }
+}
+
+struct Box1[V] {
+    v: V
+
+    fn name(&self) -> int { return 5 }
+
+    fn both(&self) { show_any(&self.v) }
+}
+
+impl Named for Box1[V: Named] {
+    fn name(&self) -> str {
+        show_any(&self.v)
+        return str("box")
+    }
+}
+
+fn show_any[T](x: &T) { print(x.name()) }
+
+fn in_a_list[T: Named](x: T) {
+    let all = [x]
+    for one in &all { show_any(one) }
+}
+
+fn in_a_box[T: Named](x: T) { Box1(v: x).both() }
+
+fn boxed[T: Named](x: T) { show_any(&Box1(v: x)) }
+
+fn plain[T: Named](x: &T) { print(x.name()) }
+
+fn main() { plain(&Box1(v: Dog(n: 1))) }
+//> main.kr:43:13 `show_any` uses the own `name` of `Dog`, not the one of `Named`
+
 === a_circle_without_an_end_from_both_sides
 --- main.kr
 trait Shape {
@@ -1082,3 +1431,75 @@ fn g[T: Shape](x: &T) { b(x, 3) }
 fn main() {}
 //> main.kr:21:25 `a` uses `size`, which `Shape` doesn't have
 //> main.kr:23:25 `b` uses `size`, which `Shape` doesn't have
+
+=== an_own_function_in_a_close
+--- main.kr
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Dog {
+    n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog {
+    fn name(&self) -> str { return str("dog") }
+}
+
+struct Cat {
+    fn name(&self) -> int { return 9 }
+}
+
+impl Named for Cat {
+    fn name(&self) -> str { return str("cat") }
+}
+
+struct Log[U] {
+    u: U
+
+    // This runs by itself, so no call leads to it.
+    auto fn close(self) { print("closes", self.u.name()) }
+}
+
+struct Pair[U] {
+    logs: [Log[U]]
+}
+
+fn work[T: Named](x: T) { let _log = Log(u: x) }
+
+fn in_a_field[T: Named](x: T) { through(x) }
+
+fn through[U](u: U) { let _pair = Pair(logs: [Log(u: u)]) }
+
+fn main() {
+    work(Dog(n: 7))
+    in_a_field(Cat())
+}
+//> main.kr:41:5 `Log.close` uses the own `name` of `Dog`, not the one of `Named`
+//> main.kr:42:5 `Log.close` uses the own `name` of `Cat`, not the one of `Named`
+
+=== an_impl_function_that_uses_more_than_the_trait_says
+--- main.kr
+trait Sized {
+    fn size(&self) -> int
+}
+
+trait Pack {
+    fn with[X: Sized](&self, x: &X) -> int
+}
+
+struct Bag { n: int }
+
+impl Sized for Bag {
+    fn size(&self) -> int { return self.n }
+}
+
+impl Pack for Bag {
+    fn with[Y](&self, x: &Y) -> int { return x.n + x.size() }
+}
+
+fn main() { print(Bag(n: 1).with(&Bag(n: 2)), Bag(n: 1).with(&3)) }
+//> main.kr:16:48 `Y` has no field `n`
+//> main.kr:19:57 `i64` doesn't have the trait `Sized`

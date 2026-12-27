@@ -22,7 +22,8 @@ use crate::analysis::{
 };
 use crate::ast::{
     ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident,
-    Import, ImportKind, Item, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind, TypeLimits,
+    Import, ImportKind, Item, Program, SELF, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
+    TypeLimits,
 };
 use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
 use crate::json::Json;
@@ -3071,6 +3072,14 @@ impl Doc {
         if self.is_self(pos) {
             return refuse("`self` always has this name".to_string());
         }
+        let is_self_type = |t: &Token| matches!(&t.kind, TokenKind::Ident(name) if name == SELF);
+        let mut here = self
+            .tokens
+            .iter()
+            .filter(|t| t.span.start <= pos && pos <= t.span.end);
+        if here.any(is_self_type) {
+            return refuse("`Self` always has this name".to_string());
+        }
         if let Some(broken) = self.broken_file() {
             return refuse(format!(
                 "fix the syntax errors{broken} first, so every use can be found"
@@ -3094,7 +3103,7 @@ impl Doc {
             || name == "void"
             || BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name);
         let is_import = old.origin.is_some();
-        if matches!(name, "self" | "_")
+        if matches!(name, "self" | "_" | SELF)
             || (built_in && (is_type || is_import || matches!(old.kind, Kind::Fn | Kind::Const)))
             || (matches!(old.kind, Kind::Method | Kind::Field) && name == "copy")
             || (old.kind == Kind::Method && name == "equals")
@@ -3125,7 +3134,10 @@ impl Doc {
                 old.name
             ));
         }
-        let places = self.places(pos, false);
+        // A `Self` stays, whatever the type is called.
+        let is_self = |at: &Span| self.text_at(at.start).at(*at) == SELF;
+        let mut places = self.places(pos, false);
+        places.retain(|at| !is_self(at));
         let mut edits: Vec<(Span, String)> =
             places.iter().map(|&at| (at, name.to_string())).collect();
         if old.kind == Kind::Param {
@@ -3505,7 +3517,10 @@ impl Doc {
         let mut docs = vec![self.doc_comment(symbol)];
         if symbol.kind == Kind::TypeParam {
             let owner = symbol.parent.map_or("", |p| &self.analysis.symbols[p].name);
-            docs = vec![format!("A type parameter of `{owner}`.")];
+            docs = vec![match symbol.name.as_str() {
+                SELF => "The type that an `impl` is for.".to_string(),
+                _ => format!("A type parameter of `{owner}`."),
+            }];
         }
         docs.extend(self.types_of_call(pos));
         docs.retain(|d| !d.is_empty());
@@ -4712,6 +4727,14 @@ impl Doc {
                 }
                 return items;
             }
+            if !value.limits.is_empty() {
+                // `T.make()`, which every type with the trait has.
+                let functions = value
+                    .limits
+                    .iter()
+                    .flat_map(|&id| self.analysis.methods(id));
+                return self.methods_of(functions, None, snippets);
+            }
             let constants = constants(name).into_iter();
             let constants = constants.map(|(constant, doc)| item(constant, 21, name, &doc));
             let functions = methods_on(ty).map(|m| built_in_item(m, 3, snippets));
@@ -5168,9 +5191,9 @@ impl Doc {
                 // This can be a type or a function, so the editor goes by how it is written.
                 Kind::Import => continue,
             };
-            // The `http` in `"net/http"` is part of a text.
+            // The `http` in `"net/http"` is part of a text. And `Self` is written nowhere before its uses.
             let is_text = s.kind == Kind::Module && !s.has_alias();
-            let declared = Some(&s.span).filter(|_| !is_text);
+            let declared = Some(&s.span).filter(|_| !is_text && s.name != SELF);
             let spans = declared.into_iter().chain(&s.uses);
             let spans = spans.filter(|&&span| self.is_here(span));
             marks.extend(spans.map(|&span| (self.name_inside(span, &s.name), kind, modifiers)));
@@ -5829,8 +5852,9 @@ fn function_around(program: &Program, at: Span) -> Option<(Span, Span)> {
     let functions = |item: &Item| match item {
         Item::Test(test) => vec![(test.span, test.body.span)],
         _ => {
-            let functions = item.functions().iter();
-            functions.map(|f| (f.span, f.body.span)).collect()
+            let functions = item.written_functions().iter();
+            let with_body = functions.filter(|f| f.has_body() || !matches!(item, Item::Trait(_)));
+            with_body.map(|f| (f.span, f.body.span)).collect()
         }
     };
     let mut all = program.items.iter().flat_map(functions);
@@ -6643,6 +6667,112 @@ fn total[T: Shape + Named, U](x: &T, y: &U, all: &mut [T]) -> int {
         assert!(text.contains("trait Shape"), "{text}");
         let text = hover(&LIMITED.replace("n = x.area", "n = x.ar|ea"));
         assert!(text.contains("area(&self) -> int"), "{text}");
+    }
+
+    /// A trait with `Self`, a function without `self` and one with a body. There is no mistake in it.
+    const RECORDS: &str = "\
+trait Record {
+    fn parse(line: &str) -> Self
+    fn day(&self) -> int
+    fn is_before(&self, other: &Self) -> bool { return self.day() < other.day() }
+    fn copies(line: &str) -> [Self] { return [Self.parse(line), Self.parse(line)] }
+}
+struct Entry {
+    at: int
+    fn round(&self) -> int { return self.at }
+}
+impl Record for Entry {
+    fn parse(line: &str) -> Self { return Self(at: line.len() as int) }
+    fn day(&self) -> int { return self.at }
+}
+fn main() {
+    let a = Entry.parse(\"ab\")
+    print(a.is_before(&a), Entry.copies(\"x\").len(), a.round())
+}
+";
+
+    #[test]
+    fn the_editor_knows_what_self_is() {
+        let found = labels(&RECORDS.replace("self.day() <", "self.| <"));
+        for (name, wanted) in [
+            ("day", true),
+            ("is_before", true),
+            ("at", false),
+            ("round", false),
+        ] {
+            assert_eq!(
+                found.contains(&name.to_string()),
+                wanted,
+                "{name}: {found:?}"
+            );
+        }
+        let found = labels(&RECORDS.replace("[Self.parse(line),", "[Self.|,"));
+        assert!(found.contains(&"parse".to_string()), "{found:?}");
+        assert!(!found.contains(&"day".to_string()), "{found:?}");
+        let found = labels(&RECORDS.replace("return Self(at: line.len() as int)", "return Self.|"));
+        assert!(found.contains(&"parse".to_string()), "{found:?}");
+        let found = labels(&RECORDS.replace("a.round()", "a.|"));
+        for name in ["day", "is_before", "round", "at"] {
+            assert!(found.contains(&name.to_string()), "{name}: {found:?}");
+        }
+        assert!(!found.contains(&"copies".to_string()), "{found:?}");
+
+        let defined = |marked: &str| {
+            let reply = ask(marked, "definition", Vec::new());
+            let start = reply.get("result").get("range").get("start").clone();
+            start.get("line").as_usize()
+        };
+        // In an `impl` it leads to the type, and in a trait to the trait.
+        assert_eq!(
+            defined(&RECORDS.replace("return Self(at", "return Se|lf(at")),
+            Some(6)
+        );
+        assert_eq!(
+            defined(&RECORDS.replace("&Self) -> bool", "&Se|lf) -> bool")),
+            Some(0)
+        );
+        let is_before = RECORDS.replace("a.is_before", "a.is_be|fore");
+        assert_eq!(defined(&is_before), Some(3));
+        let text = hover(&is_before);
+        assert!(
+            text.contains("is_before(&self, other: &Self) -> bool"),
+            "{text}"
+        );
+        let text = hover(&RECORDS.replacen("&Self) -> bool", "&Se|lf) -> bool", 1));
+        assert!(text.contains("The type that an `impl` is for."), "{text}");
+    }
+
+    #[test]
+    fn self_stays_when_a_type_gets_another_name() {
+        for (name, new) in [
+            ("Entry", "Item"),
+            ("Record", "Line"),
+            ("day", "date"),
+            ("is_before", "comes_first"),
+            ("parse", "read"),
+            ("copies", "twins"),
+        ] {
+            let want = RECORDS.replace(name, new);
+            for (at, _) in RECORDS.match_indices(name) {
+                let marked = format!("{}|{}", &RECORDS[..at], &RECORDS[at..]);
+                let reply = ask(&marked, "rename", vec![("newName", new.into())]);
+                let changes = reply.get("result").get("changes").get(URI).clone();
+                assert_eq!(edited(&marked, &changes), want, "{marked}");
+            }
+        }
+        for marked in [
+            RECORDS.replace("return Self(", "return Se|lf("),
+            RECORDS.replace("&Self)", "&Se|lf)"),
+        ] {
+            let reply = ask(&marked, "rename", vec![("newName", "Other".into())]);
+            let text = reply
+                .get("error")
+                .get("message")
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            assert_eq!(text, "`Self` always has this name");
+        }
     }
 
     #[test]

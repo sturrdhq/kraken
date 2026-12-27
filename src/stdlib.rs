@@ -6,7 +6,7 @@ mod pure {
     include!(concat!(env!("OUT_DIR"), "/stdlib_files.rs"));
 }
 
-const STD_OS_KR: &str = r#"/// Command-line arguments, environment variables, working directory, machine info, standard input, stderr, random bytes, and process exit.
+static STD_OS_KR: &str = r#"/// Command-line arguments, environment variables, working directory, machine info, standard input, stderr, random bytes, and process exit.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// Returns the command-line arguments passed to this program, starting with the program name.
@@ -109,7 +109,7 @@ pub fn random_bytes(len: usize) -> [u8] {
 pub fn exit(code: int) {}
 "#;
 
-const STD_C_KR: &str = r#"/// Texts and bytes for functions that are written in C, which `extern "C"` declares.
+static STD_C_KR: &str = r#"/// Texts and bytes for functions that are written in C, which `extern "C"` declares.
 
 /// Returns `s` with the zero byte after it that ends every text in C. Pass it to a `*u8` with `&`.
 /// Returns `none` if `s` has a zero byte in it, because the text would end there for C.
@@ -132,7 +132,7 @@ pub fn read_bytes(p: *u8, len: usize) -> [u8] {
 }
 "#;
 
-const STD_CLOCK_KR: &str = r#"/// Wall clock, monotonic timer, sleeping, and dates as text.
+static STD_CLOCK_KR: &str = r#"/// Wall clock, monotonic timer, sleeping, and dates as text.
 // The implementations of the functions with a placeholder as their body live in the Kraken runtime.
 
 /// Returns the current wall-clock time as milliseconds since the Unix epoch (1970-01-01T00:00:00Z).
@@ -298,7 +298,7 @@ fn two_digits(all: &[u8], at: usize) -> int {
 }
 "#;
 
-const STD_FS_KR: &str = r#"/// Files and directories on disk.
+static STD_FS_KR: &str = r#"/// Files and directories on disk.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// The kind of entry at a filesystem path.
@@ -464,7 +464,7 @@ pub fn remove_all(path: &str) fails str {}
 pub fn rename(from: &str, to: &str) fails str {}
 "#;
 
-const STD_EXEC_KR: &str = r#"/// Running child processes without a shell.
+static STD_EXEC_KR: &str = r#"/// Running child processes without a shell.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// The captured result of running a child process.
@@ -499,7 +499,7 @@ pub fn run_with_input(
 }
 "#;
 
-const STD_NET_KR: &str = r#"/// TCP, UDP, and Unix domain socket networking, idle connection parking, and graceful shutdown signals.
+static STD_NET_KR: &str = r#"/// TCP, UDP, and Unix domain socket networking, idle connection parking, and graceful shutdown signals.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// A listening TCP socket. Closed automatically when it goes out of scope.
@@ -782,7 +782,7 @@ pub fn stopping() -> bool {
 }
 "#;
 
-const STD_SQLITE_KR: &str = r#"/// Embedded SQLite 3 database with WAL mode, prepared statements, transactions, and FTS5 search.
+static STD_SQLITE_KR: &str = r#"/// Embedded SQLite 3 database with WAL mode, prepared statements, transactions, and FTS5 search.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// An open SQLite database connection. Closed automatically when it goes out of scope.
@@ -909,7 +909,7 @@ pub fn fts5_quote(query: &str) -> str {
 }
 "#;
 
-const STD_SYNC_KR: &str = r#"/// Lightweight M:N tasks, OS threads, channels, mutexes, and shared immutable data.
+static STD_SYNC_KR: &str = r#"/// Lightweight M:N tasks, OS threads, channels, mutexes, and shared immutable data.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// Runs `f` in a new lightweight M:N task on the worker pool.
@@ -1177,7 +1177,7 @@ pub fn shared[T](val: T) -> Shared[T] {
 }
 "#;
 
-const STD_MATH_KR: &str = r#"/// Trigonometry, exponentials, logarithms, and floating-point math constants.
+static STD_MATH_KR: &str = r#"/// Trigonometry, exponentials, logarithms, and floating-point math constants.
 // Functions backed by C11 `<math.h>` have placeholder bodies below; pure helpers run directly.
 
 /// Archimedes' constant (pi).
@@ -1317,7 +1317,7 @@ pub fn signum(x: float) -> float {
 }
 "#;
 
-const STD_TLS_KR: &str = r#"/// Encrypted TCP connections using TLS 1.2 and 1.3.
+static STD_TLS_KR: &str = r#"/// Encrypted TCP connections using TLS 1.2 and 1.3.
 /// Clients always verify the server certificate against the system trust store or a custom `Trust` list;
 /// certificate verification cannot be disabled.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
@@ -1533,7 +1533,7 @@ pub struct TlsStream {
 }
 "#;
 
-const STD_COMPRESS_KR: &str = r#"/// Whole-buffer compression and decompression for gzip (RFC 1952), zlib (RFC 1950),
+static STD_COMPRESS_KR: &str = r#"/// Whole-buffer compression and decompression for gzip (RFC 1952), zlib (RFC 1950),
 /// and raw deflate (RFC 1951).
 ///
 /// Works on complete buffers in memory (not streams). Decompression always requires an explicit
@@ -1610,7 +1610,7 @@ pub fn inflate(data: &[u8], max_bytes: usize) -> [u8] fails str {
 }
 "#;
 
-const STD_ENCODING_KR: &str = r#"/// Bytes as text: hexadecimal digits and base64.
+static STD_ENCODING_KR: &str = r#"/// Bytes as text: hexadecimal digits and base64.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// Returns two hexadecimal digits for each byte, with small letters.
@@ -1652,7 +1652,7 @@ pub fn decode_base64_url(text: &str) -> [u8]? {
 }
 "#;
 
-const STD_HASH_KR: &str = r#"/// SHA-256 and HMAC-SHA256. They use the processor's own instructions for SHA-256, if it has them.
+static STD_HASH_KR: &str = r#"/// SHA-256 and HMAC-SHA256. They use the processor's own instructions for SHA-256, if it has them.
 // The implementations of the functions with a placeholder as their body live in the Kraken runtime.
 
 /// Returns the SHA-256 hash of the bytes. The same bytes always have the same hash, and nobody can find
@@ -1724,7 +1724,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 "#;
 
-const RUNTIME_FILES: &[(&str, &str, &str)] = &[
+static RUNTIME_FILES: &[(&str, &str, &str)] = &[
     ("c", "c.kr", STD_C_KR),
     ("clock", "clock.kr", STD_CLOCK_KR),
     ("compress", "compress.kr", STD_COMPRESS_KR),

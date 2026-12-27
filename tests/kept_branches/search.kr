@@ -1,0 +1,30 @@
+import "std/os"
+
+// A binary search, where the branch must NOT be kept. search <items> <lookups> <step: 0 by chance, else always this much further>
+fn find(all: &[int], x: int) -> int {
+    let mut low = 0
+    let mut high = all.len() as int
+    while low < high {
+        let mid = low + (high - low) / 2
+        if all[mid] < x { low = mid + 1 } else { high = mid }
+    }
+    return low
+}
+
+fn main() {
+    let a = os.args()
+    let n = a[1].parse_int() else 0
+    let lookups = a[2].parse_int() else 0
+    let step = a[3].parse_int() else 0
+    let mut all: [int] = []
+    for i in 0..n { all.push(i * 3) }
+    let mut sum = 0
+    let mut seed = 12345
+    let mut x = 0
+    for i in 0..lookups {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        x = if step == 0 { (seed / 256) % (n * 3) } else { (x + step) % (n * 3) }
+        sum += find(&all, x)
+    }
+    print(sum)
+}
