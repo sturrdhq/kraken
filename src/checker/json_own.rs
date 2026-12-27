@@ -7,6 +7,7 @@ use super::calls::built_in_owner;
 use super::generics::{Rewrite, walk_type};
 use super::json::{self, JSON, Way};
 use super::*;
+use crate::ast::fmt_type;
 use crate::names::module_of;
 use crate::types::{CODABLE, DECODABLE, ENCODABLE, OwnForm, OwnHalf};
 
@@ -35,6 +36,9 @@ struct Found<'p> {
     f: &'p FnDecl,
     way: Way,
 }
+
+/// The structs and enums of the program, by their names.
+type Types<'p> = HashMap<&'p str, Declared<'p>>;
 
 impl<'p> ProgramChecker<'p> {
     /// Adds `encode` and `decode` to the functions of an `impl`, if the type itself has them, and reports a missing one.
@@ -82,6 +86,11 @@ impl<'p> ProgramChecker<'p> {
 
     /// Notes every `encode` and `decode`, and reports what can't be right.
     pub(super) fn read_own_json(&mut self, program: &'p Program) {
+        let is_about_json = |item: &Item| matches!(item, Item::Impl(i) if i.trait_name().is_some_and(|of| !functions_of(of).is_empty()));
+        if !program.items.iter().any(is_about_json) {
+            return;
+        }
+        let types = declared(program);
         let mut all: Vec<Found<'p>> = Vec::new();
         for item in &program.items {
             let Item::Impl(i) = item else { continue };
@@ -102,10 +111,12 @@ impl<'p> ProgramChecker<'p> {
                     self.report(found);
                     break;
                 }
-                let own = declared(program, owner).and_then(|of| of.function(stored));
-                let f = i.functions.iter().find(|f| f.name.name == *stored).or(own);
+                let in_impl = i.functions.iter().find(|f| f.name.name == *stored);
+                let of_type = types.get(owner).and_then(|of| Some((of, of.function(stored)?))).filter(|_| in_impl.is_none());
+                let f = in_impl.or(of_type.map(|(_, f)| f));
                 let way = if name == ENCODE { Way::Write } else { Way::Read };
-                let form = f.filter(|_| !def.wrong.contains(name)).and_then(|f| self.form_of(program, i, f, way));
+                let params = of_type.map_or(&i.type_params[..], |(of, _)| of.params);
+                let form = f.filter(|_| !def.wrong.contains(name)).and_then(|f| self.form_of(&types, i, f, way, params));
                 let half = OwnHalf {
                     at: i.head(),
                     module: if f.is_some_and(|f| f.name.name == name) { module_of(owner).to_string() } else { i.module.clone() },
@@ -124,7 +135,7 @@ impl<'p> ProgramChecker<'p> {
         for found in &all {
             self.compare_halves(found);
         }
-        self.find_circles(&all);
+        self.find_circles(&types, &all);
         for found in &all {
             self.check_form(found);
         }
@@ -133,7 +144,7 @@ impl<'p> ProgramChecker<'p> {
     /// False if something else says already how the type is written or read, which is reported.
     fn note_half(&mut self, owner: &str, half: OwnHalf, way: Way) -> bool {
         let known = self.registry.own_json.entry(owner.to_string()).or_default();
-        let place = if way == Way::Write { &mut known.encode } else { &mut known.decode };
+        let place = known.half_mut(way);
         let first = place.as_ref().map(|other| other.at);
         let fields = self.registry.json_fields.get(owner).map(|fields| fields.at);
         let first = first.or(fields.filter(|at| *at != half.at));
@@ -152,24 +163,34 @@ impl<'p> ProgramChecker<'p> {
 
     /// What `encode` gives or `decode` takes. None after a mistake in the signature, which is reported here or where the
     /// types in it are looked up.
-    fn form_of(&mut self, program: &'p Program, i: &ImplDecl, f: &FnDecl, way: Way) -> Option<OwnForm> {
-        let owner = short(i.type_name()?);
+    ///
+    /// `params` are the types in the brackets as they are called around `f`. The type itself can have other names for them
+    /// than the `impl`, and only those of the `impl` are noted.
+    fn form_of(&mut self, types: &Types, i: &ImplDecl, f: &FnDecl, way: Way, params: &[Ident]) -> Option<OwnForm> {
+        let in_impl = |ty: &TypeExpr| {
+            let mut ty = ty.clone();
+            walk_type(&mut ty, &mut Rename(params, &i.type_params));
+            ty
+        };
+        let params: Vec<&str> = params.iter().map(|param| param.name.as_str()).collect();
+        let types_in_it = if params.is_empty() { String::new() } else { format!("[{}]", params.join(", ")) };
+        let owner = format!("{}{types_in_it}", short(i.type_name()?));
         let (wrong, help) = match way {
             Way::Write => (wrong_encode(f), "write it like this: `fn encode(&self) -> str { ... }`".to_string()),
             Way::Read => {
                 let help = format!("write it like this: `fn decode(text: &str) -> {owner} fails str {{ ... }}`");
-                (wrong_decode(f, i), help)
+                (wrong_decode(f, i, in_impl), help)
             }
         };
         if let Some((message, at)) = wrong {
-            let found = Diagnostic::error(message.replace("TYPE", owner), at).with_code("impl-signature").with_help(help);
+            let found = Diagnostic::error(message.replace("TYPE", &owner), at).with_code("impl-signature").with_help(help);
             self.report(found);
             return None;
         }
-        let ty = match way {
+        let ty = &in_impl(match way {
             Way::Write => f.return_type.as_ref()?,
             Way::Read => &f.params[0].ty,
-        };
+        });
         let TypeKind::Generic { name, args } = &ty.kind else {
             return Some(OwnForm::Value(ty.clone()));
         };
@@ -179,7 +200,7 @@ impl<'p> ProgramChecker<'p> {
                 Some(OwnForm::Members { key: key.clone(), value: value.clone(), is_map: false })
             }
             (Way::Write, LIST_OF | OBJECT_OF, [values]) => {
-                let form = looped(program, values, name.name == OBJECT_OF);
+                let form = looped(types, values, name.name == OBJECT_OF);
                 if form.is_none() {
                     let (what, needs) = match name.name == LIST_OF {
                         true => ("list", "a list, a map, or a type with `fn next(&mut self) -> T?`"),
@@ -233,57 +254,45 @@ impl<'p> ProgramChecker<'p> {
     /// The signature of `encode` or `decode` for the type `owner`, which may be generic.
     fn function_called(&self, name: &str, owner: &str) -> Option<FnSig> {
         let own = self.registry.own_json.get(owner)?;
-        let half = if name == ENCODE { &own.encode } else { &own.decode };
-        let key = format!("{owner}.{}", half.as_ref()?.function);
+        let half = own.half(if name == ENCODE { Way::Write } else { Way::Read });
+        let key = format!("{owner}.{}", half?.function);
         self.registry.functions.get(&key).cloned()
     }
 
-    /// Reports the types that are encoded as themselves without an end: `encode` of A gives a B, and `encode` of B an A.
-    fn find_circles(&mut self, all: &[Found]) {
-        let mut known: HashSet<(Way, &str)> = HashSet::new();
+    /// Reports the types whose JSON has no end, because a value of the type is always inside of it again: `encode` of A
+    /// gives a B, and `encode` of B an A.
+    fn find_circles(&mut self, types: &Types<'p>, all: &[Found]) {
+        let mut ended = HashSet::new();
         for found in all {
-            let mut way_there = vec![found.owner.to_string()];
-            while let Some(next) = self.encoded_as(way_there.last().expect("the first one"), found.way) {
-                if let Some(start) = way_there.iter().position(|name| *name == next) {
-                    let circle = &way_there[start..];
-                    if start > 0 || circle.iter().any(|name| known.contains(&(found.way, name))) {
-                        break;
-                    }
-                    let does = if found.way == Way::Write { "written as" } else { "read from" };
-                    let rest: String = circle[1..].iter().map(|other| format!("`{other}`, which is {does} ")).collect();
-                    let message = format!("`{}` is {does} {rest}`{0}` again", found.owner);
-                    let at = match found.way {
-                        Way::Write => found.f.return_type.as_ref().map_or(found.f.name.span, |ty| ty.span),
-                        Way::Read => found.f.params[0].ty.span,
-                    };
-                    let wrong = Diagnostic::error(message, at)
-                        .with_code("own-json")
-                        .with_note("JSON needs a type at the end that is a text, a number, a list or a struct with fields");
-                    self.report(wrong);
-                    known.insert((found.way, found.owner));
-                    break;
+            let Found { owner, f, way, .. } = *found;
+            let circle = [false, true].into_iter().find_map(|is_whole| {
+                let registry = &self.registry;
+                let mut search = Circle { registry, types, owner, way, is_whole, steps: Vec::new(), seen: HashSet::new(), has_other: false };
+                let is_found = search.goes_back_from(&found.i.ty, &ended);
+                if !is_found && !search.has_other {
+                    ended.extend(search.seen.into_iter().map(|ty| (way, is_whole, ty)));
                 }
-                way_there.push(next);
+                is_found.then_some(search.steps)
+            });
+            let Some(steps) = circle else { continue };
+            let does = if way == Way::Write { "written as" } else { "read from" };
+            let mut message = format!("`{owner}` is {does} ");
+            for step in &steps[1..] {
+                message += &match step.field {
+                    None => format!("`{}`, which is {does} ", step.ty),
+                    Some(field) => format!("`{}`, whose field `{field}` is ", step.ty),
+                };
             }
+            let at = match way {
+                Way::Write => f.return_type.as_ref().map_or(f.name.span, |ty| ty.span),
+                Way::Read => f.params[0].ty.span,
+            };
+            let wrong = Diagnostic::error(format!("{message}`{owner}` again"), at)
+                .with_code("own-json")
+                .with_note("JSON needs a type at the end that is a text, a number, a list or a struct with fields");
+            self.report(wrong);
+            self.forget_form(owner, way);
         }
-        // Nothing may follow a circle later.
-        for (way, owner) in known {
-            let own = self.registry.own_json.get_mut(owner).expect("it is in the circle");
-            let half = if way == Way::Write { &mut own.encode } else { &mut own.decode };
-            half.as_mut().expect("it is in the circle").form = None;
-        }
-    }
-
-    /// The type that `owner` is written as, if that type can have an `encode` too.
-    fn encoded_as(&self, owner: &str, way: Way) -> Option<String> {
-        let own = self.registry.own_json.get(owner)?;
-        let half = if way == Way::Write { &own.encode } else { &own.decode };
-        let Some(OwnForm::Value(ty)) = &half.as_ref()?.form else { return None };
-        let mut ty = ty;
-        while let TypeKind::Ref { inner, .. } | TypeKind::Optional(inner) = &ty.kind {
-            ty = inner;
-        }
-        ty.item_name().filter(|name| self.registry.own_json.contains_key(*name)).map(str::to_string)
     }
 
     /// Reports a type inside that JSON has nothing for. For a generic type, only the actual types tell, so that is
@@ -294,8 +303,8 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         let ty = self.type_called(owner);
-        let half = |own: &'_ crate::types::OwnJson| if way == Way::Write { own.encode.clone() } else { own.decode.clone() };
-        let Some(half) = self.registry.own_json.get(owner).and_then(half).filter(|half| half.form.is_some()) else { return };
+        let half = self.registry.own_json.get(owner).and_then(|own| own.half(way)).cloned();
+        let Some(half) = half.filter(|half| half.form.is_some()) else { return };
         let place = match way {
             Way::Write => f.return_type.as_ref().map_or(f.name.span, |ty| ty.span),
             Way::Read => f.params[0].ty.span,
@@ -323,9 +332,13 @@ impl<'p> ProgramChecker<'p> {
         let Some(wrong) = wrong else { return };
         self.report(wrong);
         debug_assert_eq!(half.at, i.head());
-        let own = self.registry.own_json.get_mut(owner).expect("it was found above");
-        let half = if way == Way::Write { &mut own.encode } else { &mut own.decode };
-        half.as_mut().expect("it was found above").form = None;
+        self.forget_form(owner, way);
+    }
+
+    /// Nothing may follow the type of a half with a mistake later.
+    fn forget_form(&mut self, owner: &str, way: Way) {
+        let own = self.registry.own_json.get_mut(owner).expect("it was noted before");
+        own.half_mut(way).as_mut().expect("it was noted before").form = None;
     }
 
     fn type_called(&self, name: &str) -> Type {
@@ -352,7 +365,7 @@ fn wrong_encode(f: &FnDecl) -> Option<(&'static str, Span)> {
     f.return_type.is_none().then_some(("`encode` has to give the value that is written", f.name.span))
 }
 
-fn wrong_decode(f: &FnDecl, i: &ImplDecl) -> Option<(&'static str, Span)> {
+fn wrong_decode(f: &FnDecl, i: &ImplDecl, in_impl: impl Fn(&TypeExpr) -> TypeExpr) -> Option<(&'static str, Span)> {
     let param = match (f.has_self, f.params.as_slice()) {
         (true, params) => return Some(("`decode` makes a new `TYPE`, so it takes no `self`", params[0].span)),
         (false, [param]) => param,
@@ -369,7 +382,8 @@ fn wrong_decode(f: &FnDecl, i: &ImplDecl) -> Option<(&'static str, Span)> {
     let Some(result) = &f.return_type else {
         return Some(("`decode` has to give the type `TYPE`", f.name.span));
     };
-    if !is_same_type(result, &i.ty) {
+    // A `Self` that is left stands where it can't, which is reported there.
+    if !result.mentions_self() && !is_same_type(&in_impl(result), &i.ty) {
         return Some(("`decode` has to give the type `TYPE`", result.span));
     }
     let error = f.error_type.as_ref()?;
@@ -385,7 +399,7 @@ fn is_text(ty: &TypeExpr) -> bool {
     behind_pointers(ty).item_name() == Some("str")
 }
 
-fn behind_pointers(ty: &TypeExpr) -> &TypeExpr {
+pub(super) fn behind_pointers(ty: &TypeExpr) -> &TypeExpr {
     match &ty.kind {
         TypeKind::Ref { inner, .. } => behind_pointers(inner),
         _ => ty,
@@ -469,16 +483,30 @@ impl<'p> Declared<'p> {
     }
 }
 
-fn declared<'p>(program: &'p Program, name: &str) -> Option<Declared<'p>> {
-    program.items.iter().find_map(|item| match item {
-        Item::Struct(s) if s.name.name == name => {
-            Some(Declared { params: &s.type_params, functions: &s.methods, fields: &s.fields })
+fn declared<'p>(program: &'p Program) -> Types<'p> {
+    let one = |item: &'p Item| match item {
+        Item::Struct(s) => {
+            Some((s.name.name.as_str(), Declared { params: &s.type_params, functions: &s.methods, fields: &s.fields }))
         }
-        Item::Enum(e) if e.name.name == name => {
-            Some(Declared { params: &e.type_params, functions: &e.methods, fields: &[] })
+        Item::Enum(e) => {
+            Some((e.name.name.as_str(), Declared { params: &e.type_params, functions: &e.methods, fields: &[] }))
         }
         _ => None,
-    })
+    };
+    program.items.iter().filter_map(one).collect()
+}
+
+/// Writes the second names for type parameters in place of the first ones.
+struct Rename<'p>(&'p [Ident], &'p [Ident]);
+
+impl Rewrite for Rename<'_> {
+    fn type_expr(&mut self, ty: &mut TypeExpr) {
+        if let TypeKind::Named(name) = &mut ty.kind
+            && let Some((_, other)) = self.0.iter().zip(self.1).find(|(own, _)| own.name == *name)
+        {
+            name.clone_from(&other.name);
+        }
+    }
 }
 
 /// Writes other types in place of the type parameters.
@@ -494,8 +522,95 @@ impl Rewrite for Replace<'_> {
     }
 }
 
+/// Goes from a type with its own JSON to the types in it, until the first one comes again.
+///
+/// A generic type starts with its own `T`, and then every type with its name is the same circle again: `G[T]` that is read
+/// from `G[[T]]` has no end either. So this finds every circle, also those that need a certain type for `T`: at the smallest
+/// type in such a circle, nothing depends on what its `T` stands for.
+struct Circle<'a, 'p> {
+    registry: &'a TypeRegistry,
+    types: &'a Types<'p>,
+    owner: &'a str,
+    way: Way,
+    /// True for the types that are always somewhere in the value: in an array, and in a field that can't be missing. False
+    /// for the ones that are the whole value, also if it can be `none`: a `null` for `none` would be a `null` for the type.
+    is_whole: bool,
+    /// The way to the type that is looked at.
+    steps: Vec<Step<'p>>,
+    seen: HashSet<String>,
+    /// There is a circle that the first type isn't in. It is found from there.
+    has_other: bool,
+}
+
+/// One type on the way, and the field that the next one is in.
+struct Step<'p> {
+    ty: String,
+    field: Option<&'p str>,
+}
+
+/// So many types, and so long names, are only there if they get longer without an end. That is found from another type.
+const MOST_SEEN: usize = 2000;
+
+impl<'p> Circle<'_, 'p> {
+    fn goes_back(&mut self, ty: &TypeExpr, ended: &HashSet<(Way, bool, String)>) -> bool {
+        match &ty.kind {
+            TypeKind::Ref { inner, .. } | TypeKind::Qualified { item: inner, .. } => self.goes_back(inner, ended),
+            TypeKind::Optional(inner) => !self.is_whole && self.goes_back(inner, ended),
+            TypeKind::Array { elem, len } => self.is_whole && len.get() != Some(0) && self.goes_back(elem, ended),
+            TypeKind::Named(name) | TypeKind::Generic { name: Ident { name, .. }, .. } => {
+                name == self.owner || self.goes_back_from(ty, ended)
+            }
+            _ => false,
+        }
+    }
+
+    /// The same from what is in the type `ty`.
+    fn goes_back_from(&mut self, ty: &TypeExpr, ended: &HashSet<(Way, bool, String)>) -> bool {
+        let Some(name) = ty.item_name() else { return false };
+        let (own, declared) = (self.registry.own_json.get(name), self.types.get(name));
+        if own.is_none() && (!self.is_whole || declared.is_none_or(|of| of.fields.is_empty())) {
+            return false;
+        }
+        let known = (self.way, self.is_whole, fmt_type(ty));
+        if ended.contains(&known) {
+            return false;
+        }
+        let (.., text) = known;
+        let is_endless = text.len() > MOST_SEEN || self.seen.len() > MOST_SEEN;
+        if is_endless || !self.seen.insert(text.clone()) {
+            self.has_other |= is_endless || self.steps.iter().any(|step| step.ty == text);
+            return false;
+        }
+        self.steps.push(Step { ty: text, field: None });
+        if let Some(own) = own {
+            if let Some(OwnHalf { params, form: Some(OwnForm::Value(form)), .. }) = own.half(self.way) {
+                let types = params.iter().map(String::as_str).zip(ty.behind_module().parts());
+                let mut form = form.clone();
+                walk_type(&mut form, &mut Replace(types.collect()));
+                if self.goes_back(&form, ended) {
+                    return true;
+                }
+            }
+        } else if let Some(of) = declared {
+            let said = self.registry.json_fields.get(name);
+            for field in of.fields {
+                let is_left_out = said.and_then(|said| said.fields.get(&field.name.name));
+                if is_left_out.is_some_and(|one| one.omit_empty || one.omit && self.way == Way::Write) {
+                    continue;
+                }
+                self.steps.last_mut().expect("it was just added").field = Some(&field.name.name);
+                if self.goes_back(&of.for_types_of(ty, &field.ty), ended) {
+                    return true;
+                }
+            }
+        }
+        self.steps.pop();
+        false
+    }
+}
+
 /// What a loop over a value of the type `values` gives. None if that is no loop, or if an object needs something else.
-fn looped(program: &Program, values: &TypeExpr, is_object: bool) -> Option<OwnForm> {
+fn looped(types: &Types, values: &TypeExpr, is_object: bool) -> Option<OwnForm> {
     let of = behind_pointers(values);
     // A loop over one of these gives pointers.
     let pointer = |ty: &TypeExpr| TypeExpr {
@@ -507,7 +622,7 @@ fn looped(program: &Program, values: &TypeExpr, is_object: bool) -> Option<OwnFo
         TypeKind::Map(key, _) if !is_object => Some(OwnForm::Items(pointer(key))),
         TypeKind::Map(key, value) => Some(OwnForm::Members { key: pointer(key), value: pointer(value), is_map: true }),
         _ => {
-            let own = declared(program, of.item_name()?)?;
+            let own = types.get(of.item_name()?)?;
             let next = own.function("next").filter(|f| f.has_self && f.params.len() == 1)?;
             let TypeKind::Optional(item) = &next.return_type.as_ref()?.kind else { return None };
             let item = own.for_types_of(of, item);
@@ -515,7 +630,7 @@ fn looped(program: &Program, values: &TypeExpr, is_object: bool) -> Option<OwnFo
                 return Some(OwnForm::Items(item));
             }
             let of = behind_pointers(&item);
-            let entry = declared(program, of.item_name()?)?;
+            let entry = types.get(of.item_name()?)?;
             let field = |name: &str| {
                 let field = entry.fields.iter().find(|field| field.name.name == name)?;
                 Some(entry.for_types_of(of, &field.ty))

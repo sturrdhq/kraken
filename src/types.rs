@@ -1154,9 +1154,9 @@ pub struct TypeRegistry {
     pub json_fields: HashMap<String, JsonFields>,
     /// The types with their own `encode` or `decode`, by the name that they are declared with.
     pub own_json: HashMap<String, OwnJson>,
-    /// The structs with a `new()` and an `is_empty()`, by the name that they are declared with. `OmitEmpty` can be used for
-    /// them. Empty in a program without an `impl Codable`.
-    pub can_be_empty: HashSet<String>,
+    /// The structs with a `new()` and an `is_empty()`, by the name that they are declared with, and whether every module can
+    /// call the two. `OmitEmpty` can be used for them. Empty in a program without an `impl Codable`.
+    pub can_be_empty: HashMap<String, bool>,
     /// Where the name of each struct, enum and trait is declared, also of generic ones.
     pub type_places: HashMap<String, Span>,
     /// The structs with an `auto fn close(self)`, by the name they are declared with.
@@ -1300,6 +1300,8 @@ pub struct JsonFields {
     pub at: Span,
     /// The name of the function in the program, without the type.
     pub function: String,
+    /// The module of the function.
+    pub module: String,
     /// Only the fields that are in the list.
     pub fields: HashMap<String, JsonField>,
 }
@@ -1347,6 +1349,15 @@ pub enum OwnForm {
     Items(TypeExpr),
     /// An object whose members do. A loop over a map gives the key and the value, any other loop a struct with both.
     Members { key: TypeExpr, value: TypeExpr, is_map: bool },
+}
+
+impl OwnForm {
+    pub fn types(&self) -> Vec<&TypeExpr> {
+        match self {
+            Self::Value(ty) | Self::Items(ty) => vec![ty],
+            Self::Members { key, value, .. } => vec![key, value],
+        }
+    }
 }
 
 /// See `TypeRegistry::compared`.

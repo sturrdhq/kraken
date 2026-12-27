@@ -19,7 +19,7 @@ use crate::parser;
 use crate::span::{Diagnostic, Span};
 use crate::token::TokenKind;
 use crate::types::{
-    CODABLE, DECODABLE, ENCODABLE, FloatType, HasTrait, IntType, Limit, OwnForm, OwnHalf, Type, TypeRegistry,
+    CODABLE, DECODABLE, ENCODABLE, FloatType, HasTrait, IntType, Limit, OwnForm, OwnHalf, OwnJson, Type, TypeRegistry,
 };
 
 pub(super) const JSON: &str = "std/json::Json";
@@ -107,6 +107,16 @@ impl Way {
     }
 }
 
+impl OwnJson {
+    pub(super) fn half(&self, way: Way) -> Option<&OwnHalf> {
+        if way == Way::Write { self.encode.as_ref() } else { self.decode.as_ref() }
+    }
+
+    pub(super) fn half_mut(&mut self, way: Way) -> &mut Option<OwnHalf> {
+        if way == Way::Write { &mut self.encode } else { &mut self.decode }
+    }
+}
+
 /// A field of a struct, and what `fields()` says about it.
 struct Member<'r> {
     field: &'r str,
@@ -116,6 +126,8 @@ struct Member<'r> {
     name: &'r str,
     is_omitted: bool,
     leave_out: LeaveOut,
+    /// The module of `fields()`.
+    module: &'r str,
 }
 
 /// When a field isn't written.
@@ -136,28 +148,34 @@ impl Member<'_> {
 /// The fields of the struct `name`, in their order.
 fn members<'r>(registry: &'r TypeRegistry, name: &str) -> Vec<Member<'r>> {
     let said = registry.json_fields.get(registry.declared_name(name));
+    let module = said.map_or("", |said| said.module.as_str());
     let fields = registry.structs.get(name).into_iter().flat_map(|def| &def.fields);
     let member = |(field, ty, at): &'r (String, Type, Span)| {
         let one = said.and_then(|said| said.fields.get(field));
         let leave_out = match one {
-            Some(one) if one.omit_empty && can_be_empty(registry, ty) => LeaveOut::IfEmpty,
+            Some(one) if one.omit_empty && can_be_empty(registry, ty, module) => LeaveOut::IfEmpty,
             Some(one) if one.omit_none && can_be_none(ty) => LeaveOut::IfNone,
             _ => LeaveOut::Never,
         };
         let name = one.and_then(|one| one.name.as_deref()).unwrap_or(field);
-        Member { field, ty, at: *at, name, is_omitted: one.is_some_and(|one| one.omit), leave_out }
+        Member { field, ty, at: *at, name, is_omitted: one.is_some_and(|one| one.omit), leave_out, module }
     };
     fields.map(member).collect()
 }
 
-/// True for the types where `OmitEmpty` leaves out some values.
-fn can_be_empty(registry: &TypeRegistry, ty: &Type) -> bool {
+/// True for the types where `OmitEmpty` leaves out some values. `module` is the one that says `OmitEmpty`.
+fn can_be_empty(registry: &TypeRegistry, ty: &Type, module: &str) -> bool {
     match ty {
         Type::Str | Type::StrView | Type::List(_) | Type::Map(..) | Type::Optional(_) => true,
-        Type::Ref { inner, .. } => can_be_empty(registry, inner),
-        Type::Struct(name) => registry.can_be_empty.contains(registry.declared_name(name)),
+        Type::Ref { inner, .. } => can_be_empty(registry, inner, module),
+        Type::Struct(name) => has_empty(registry, registry.declared_name(name), module),
         _ => is_json(ty),
     }
+}
+
+/// True for a struct with a `new` and an `is_empty` that `module` can call.
+pub(super) fn has_empty(registry: &TypeRegistry, name: &str, module: &str) -> bool {
+    registry.can_be_empty.get(name).is_some_and(|is_public| *is_public || module_of(name) == module)
 }
 
 /// True for an optional, and for a pointer to one.
@@ -197,8 +215,7 @@ enum Own<'r> {
 /// None for a type that is read and written field by field.
 fn own<'r>(registry: &'r TypeRegistry, name: &str, way: Way) -> Option<Own<'r>> {
     let own = registry.own_json.get(registry.declared_name(name))?;
-    let half = if way == Way::Write { &own.encode } else { &own.decode };
-    let Some(half) = half else { return Some(Own::OnlyOther) };
+    let Some(half) = own.half(way) else { return Some(Own::OnlyOther) };
     let Some(form) = &half.form else { return Some(Own::Wrong) };
     let known = |ty: &TypeExpr| resolve_type_with_registry(registry, &for_version(registry, name, half, ty), false, &mut Vec::new());
     let shape = match form {
@@ -226,13 +243,10 @@ pub(super) fn unknown_types(registry: &TypeRegistry, ty: &Type, way: Way) -> Vec
     if registry.own_json.is_empty() {
         return unknown;
     }
-    each_type(registry, ty, way, &mut |name, _| {
+    each_type(registry, ty, way, &mut |name| {
         if let Some(Own::By(half, shape)) = own(registry, name, way) {
-            let written = match half.form.as_ref().expect("it has a shape") {
-                OwnForm::Value(ty) | OwnForm::Items(ty) => vec![ty],
-                OwnForm::Members { key, value, .. } => vec![key, value],
-            };
-            let all = written.into_iter().zip(shape.types()).filter(|(_, ty)| ty.is_error());
+            let written = half.form.iter().flat_map(OwnForm::types);
+            let all = written.zip(shape.types()).filter(|(_, ty)| ty.is_error());
             unknown.extend(all.map(|(written, _)| for_version(registry, name, half, written)));
         }
     });
@@ -498,59 +512,120 @@ impl PrivateInJson {
 /// names, and an own `encode` or `decode` those of its module in whatever it gives or takes.
 pub(super) fn private_fields(registry: &TypeRegistry, ty: &Type, way: Way) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = Vec::new();
-    each_type(registry, ty, way, &mut |name, opened| {
+    let mut can_open = false;
+    each_type(registry, ty, way, &mut |name| {
         let declared = registry.declared_name(name);
-        if registry.own_json.contains_key(declared) || opened.contains(&module_of(declared)) {
+        if registry.own_json.contains_key(declared) {
+            can_open = true;
             return;
         }
         let said = registry.json_fields.get(declared);
         let fields = registry.structs.get(name).into_iter().flat_map(|def| &def.fields);
         let fields = fields.filter(|(field, _, _)| said.is_none_or(|said| !said.fields.contains_key(field)));
         let mut private = fields.filter(|(field, _, _)| registry.private.contains_key(&format!("{declared}.{field}")));
-        if let Some((field, _, _)) = private.next() && found.iter().all(|(other, _)| other != name) {
+        if let Some((field, _, _)) = private.next() {
             found.push((name.to_string(), field.clone()));
         }
     });
+    if can_open && !found.is_empty() {
+        let ways = ways_to_types(registry, ty, way);
+        found.retain(|(name, _)| !is_opened(&ways, name, module_of(registry.declared_name(name))));
+    }
     found
 }
 
-/// Calls `f` for each struct and enum in `ty` that is read or written, also inside of another one. `f` also gets the
-/// modules of the `encode` and `decode` that lead there.
-fn each_type<'r>(registry: &'r TypeRegistry, ty: &Type, way: Way, f: &mut impl FnMut(&str, &[&'r str])) {
-    let mut seen = HashSet::new();
-    let mut waiting = vec![(ty.clone(), Vec::new())];
-    while let Some((ty, opened)) = waiting.pop() {
-        match ty {
-            Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) | Type::Ref { inner, .. } => {
-                waiting.push((*inner, opened));
-            }
-            Type::Map(_, value) => waiting.push((*value, opened)),
-            Type::Struct(name) | Type::Enum(name) if name != JSON && seen.insert((name.clone(), opened.clone())) => {
-                f(&name, &opened);
-                let (inside, opened) = inside(registry, &name, way, opened);
-                // The last one is looked at first.
-                waiting.extend(inside.into_iter().rev().map(|ty| (ty, opened.clone())));
-            }
-            _ => {}
+/// How a type comes into the JSON of another one.
+struct WayTo<'r> {
+    /// The other one. None for the type of the whole value.
+    from: Option<String>,
+    /// The module of the `encode` or `decode` of the other one, if it has its own.
+    module: Option<&'r str>,
+    /// True if it stands for a `T` there, so the module doesn't name it itself.
+    is_param: bool,
+}
+
+/// Every way to each struct and enum in the JSON of `ty`.
+fn ways_to_types<'r>(registry: &'r TypeRegistry, ty: &Type, way: Way) -> HashMap<String, Vec<WayTo<'r>>> {
+    let mut ways: HashMap<String, Vec<WayTo>> = HashMap::new();
+    let mut add = |ty: &Type, to: WayTo<'r>| {
+        if let Some(name) = name_in(ty) {
+            ways.entry(name.to_string()).or_default().push(to);
         }
+    };
+    add(ty, WayTo { from: None, module: None, is_param: false });
+    each_type(registry, ty, way, &mut |name| {
+        let half = registry.own_json.get(registry.declared_name(name)).and_then(|own| own.half(way));
+        let module = half.map(|half| half.module.as_str());
+        for ty in inside(registry, name, way) {
+            add(&ty, WayTo { from: Some(name.to_string()), module, is_param: false });
+        }
+        let args = registry.instances.get(name).map(|(_, args)| args.as_slice()).unwrap_or_default();
+        for (param, ty) in half.iter().flat_map(|half| &half.params).zip(args) {
+            if half.iter().flat_map(|half| &half.form).flat_map(OwnForm::types).any(|ty| ty.mentions(param)) {
+                add(ty, WayTo { from: Some(name.to_string()), module, is_param: true });
+            }
+        }
+    });
+    ways
+}
+
+/// True if every way to the type `name` goes through an `encode` or `decode` of its module that names the next type
+/// itself. Nothing else has to be named by `module`: two modules can't import each other, so no other module that it uses
+/// can name its types.
+fn is_opened(ways: &HashMap<String, Vec<WayTo>>, name: &str, module: &str) -> bool {
+    let mut seen = HashSet::from([name]);
+    let mut waiting = vec![name];
+    while let Some(name) = waiting.pop() {
+        for way in ways.get(name).into_iter().flatten() {
+            let is_ours = way.module == Some(module);
+            // For another module, the type that stands for its `T` is among the ones that it gives.
+            if is_ours != way.is_param {
+                continue;
+            }
+            let Some(from) = &way.from else { return false };
+            if seen.insert(from) {
+                waiting.push(from);
+            }
+        }
+    }
+    true
+}
+
+/// The struct or enum in a type that is read or written. A list, a map, an optional and a pointer have at most one.
+fn name_in(ty: &Type) -> Option<&str> {
+    match ty {
+        Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) | Type::Ref { inner, .. } | Type::Map(_, inner) => {
+            name_in(inner)
+        }
+        Type::Struct(name) | Type::Enum(name) if name != JSON => Some(name),
+        _ => None,
     }
 }
 
-/// The types directly in the JSON of the type `name`, and the modules that are opened there.
-fn inside<'r>(registry: &'r TypeRegistry, name: &str, way: Way, mut opened: Vec<&'r str>) -> (Vec<Type>, Vec<&'r str>) {
-    match own(registry, name, way) {
-        Some(Own::By(half, shape)) => {
-            if !opened.contains(&half.module.as_str()) {
-                opened.push(&half.module);
-                opened.sort_unstable();
-            }
-            (shape.types().into_iter().cloned().collect(), opened)
+/// Calls `f` for each struct and enum in `ty` that is read or written, also inside of another one.
+fn each_type(registry: &TypeRegistry, ty: &Type, way: Way, f: &mut impl FnMut(&str)) {
+    let mut seen = HashSet::new();
+    let mut waiting: Vec<String> = name_in(ty).map(str::to_string).into_iter().collect();
+    while let Some(name) = waiting.pop() {
+        if seen.contains(&name) {
+            continue;
         }
-        Some(Own::OnlyOther | Own::Wrong) => (Vec::new(), opened),
+        f(&name);
+        // The last one is looked at first.
+        waiting.extend(inside(registry, &name, way).iter().rev().filter_map(name_in).map(str::to_string));
+        seen.insert(name);
+    }
+}
+
+/// The types directly in the JSON of the type `name`.
+fn inside(registry: &TypeRegistry, name: &str, way: Way) -> Vec<Type> {
+    match own(registry, name, way) {
+        Some(Own::By(_, shape)) => shape.types().into_iter().cloned().collect(),
+        Some(Own::OnlyOther | Own::Wrong) => Vec::new(),
         None => {
             let all = members(registry, name);
             let all = all.iter().filter(|member| way == Way::Read || !member.is_omitted);
-            (all.map(|member| member.ty.clone()).collect(), opened)
+            all.map(|member| member.ty.clone()).collect()
         }
     }
 }
@@ -558,8 +633,8 @@ fn inside<'r>(registry: &'r TypeRegistry, name: &str, way: Way, mut opened: Vec<
 /// True if a value of the type `name` can have others of the same type inside.
 fn contains_itself(registry: &TypeRegistry, name: &str) -> bool {
     let mut found = false;
-    for ty in inside(registry, name, Way::Write, Vec::new()).0 {
-        each_type(registry, &ty, Way::Write, &mut |inner, _| found |= inner == name);
+    for ty in inside(registry, name, Way::Write) {
+        each_type(registry, &ty, Way::Write, &mut |inner| found |= inner == name);
     }
     found
 }
@@ -567,14 +642,21 @@ fn contains_itself(registry: &TypeRegistry, name: &str) -> bool {
 /// True if there can be any number of levels in a value of the type `ty`.
 fn has_no_end(registry: &TypeRegistry, ty: &Type) -> bool {
     let mut found = false;
-    each_type(registry, ty, Way::Write, &mut |name, _| found |= contains_itself(registry, name));
+    each_type(registry, ty, Way::Write, &mut |name| found |= contains_itself(registry, name));
+    found
+}
+
+/// True if an `impl` has a mistake that says how a type in `ty` is read or written.
+fn has_mistake(registry: &TypeRegistry, ty: &Type, way: Way) -> bool {
+    let mut found = false;
+    each_type(registry, ty, way, &mut |name| found |= matches!(own(registry, name, way), Some(Own::Wrong)));
     found
 }
 
 /// True if a value of the type `ty` can have a field with `Omit` in it. A message never shows what is in such a field.
 fn has_omitted(registry: &TypeRegistry, ty: &Type) -> bool {
     let mut found = false;
-    each_type(registry, ty, Way::Read, &mut |name, _| {
+    each_type(registry, ty, Way::Read, &mut |name| {
         let is_own = own(registry, name, Way::Read).is_some();
         found |= !is_own && members(registry, name).iter().any(|member| member.is_omitted);
     });
@@ -585,7 +667,7 @@ fn has_omitted(registry: &TypeRegistry, ty: &Type) -> bool {
 fn has_decode(registry: &TypeRegistry, ty: &Type) -> bool {
     let refuses = |name: &str| matches!(own(registry, name, Way::Read), Some(Own::By(half, _)) if half.can_fail);
     let mut found = false;
-    each_type(registry, ty, Way::Read, &mut |name, _| {
+    each_type(registry, ty, Way::Read, &mut |name| {
         found |= refuses(name);
         if let Some(Own::By(_, Shape::Members { key: Type::Struct(key) | Type::Enum(key), .. })) = own(registry, name, Way::Read) {
             found |= refuses(&key);
@@ -604,6 +686,9 @@ pub(super) fn body(
 ) -> Option<(Block, HashMap<String, Type>, usize)> {
     // A type that is only a name can have no JSON by itself, and that is fine.
     if made != Made::ReadName && problem(registry, ty, made.way(), &[]).is_some() {
+        return None;
+    }
+    if has_mistake(registry, ty, made.way()) {
         return None;
     }
     let is_pretty = made == Made::WritePretty;
@@ -1366,7 +1451,7 @@ impl<'r> Code<'r> {
                 _ => break,
             }
         }
-        if member.leave_out == LeaveOut::IfEmpty && can_be_empty(self.registry, ty) {
+        if member.leave_out == LeaveOut::IfEmpty && can_be_empty(self.registry, ty, member.module) {
             let is_empty = if is_json(ty) { format!("is_blank(&{place})") } else { format!("{place}.is_empty()") };
             self.line(&format!("if !{is_empty} {{"));
             open += 1;

@@ -539,7 +539,12 @@ impl TypeExpr {
 
     /// True if there is a `Self` in it.
     pub fn mentions_self(&self) -> bool {
-        matches!(&self.kind, TypeKind::Named(name) if name == SELF) || self.parts().iter().any(|p| p.mentions_self())
+        self.mentions(SELF)
+    }
+
+    /// True if the name `param` stands somewhere in it.
+    pub fn mentions(&self, param: &str) -> bool {
+        matches!(&self.kind, TypeKind::Named(name) if name == param) || self.parts().iter().any(|p| p.mentions(param))
     }
 
     /// True if there is a `Self` in it that isn't behind a pointer.

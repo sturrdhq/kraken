@@ -465,6 +465,42 @@ fn limits() {
     print(both(&Level(n: 1)), halves(&[Level(n: 2)]), halves(&Few(all: [str("a")])))
 }
 
+// Trees through a generic type.
+
+struct Page[T] { all: [T] }
+
+impl Codable for Page[T] {
+    fn encode(&self) -> &[T] { return &self.all }
+
+    fn decode(all: [T]) -> Page[T] { return Page(all: all) }
+}
+
+struct Branch { name: str, kids: Page[Branch] }
+
+struct Leaves { kids: Page[Leaves] }
+
+impl Codable for Leaves {
+    fn encode(&self) -> &Page[Leaves] { return &self.kids }
+
+    fn decode(kids: Page[Leaves]) -> Leaves { return Leaves(kids: kids) }
+}
+
+struct Same[T] { v: T }
+
+impl Codable for Same[T] {
+    fn encode(&self) -> &T { return &self.v }
+
+    fn decode(v: T) -> Same[T] { return Same(v: v) }
+}
+
+struct Woods { trees: [Woods] }
+
+impl Codable for Woods {
+    fn encode(&self) -> Same[&[Woods]] { return Same(v: &self.trees) }
+
+    fn decode(trees: Same[[Woods]]) -> Woods { return Woods(trees: trees.v) }
+}
+
 // `Self`, and traits whose functions have a body.
 
 trait Shown {
@@ -610,6 +646,11 @@ fn main() {
     closing()
     print("---- limits ----")
     limits()
+    print("---- trees ----")
+    go[Leaves]("[[],[[]]]")
+    go[Woods]("[[],[[],[]]]")
+    go[Leaves]("[[],[7]]")
+    go[Branch]("{\"name\":\"a\",\"kids\":[{\"name\":\"b\",\"kids\":[]}]}")
     print("---- selves ----")
     selves()
 }
@@ -750,6 +791,11 @@ fn main() {
 //> ---- limits ----
 //> Port(number: 80) [["x",null]]
 //> 1 [2] ["a"]
+//> ---- trees ----
+//> [[],[[]]]
+//> [[],[[],[]]]
+//> ! [1][0]: expected a list, found 7 (line 1, column 6)
+//> {"name":"a","kids":[{"name":"b","kids":[]}]}
 //> ---- selves ----
 //> {"date":"2026-12","last":null,"tree":[[],[[]]],"few":["2025-01"],"tags":["<x>"],"set":[7],"level":2}
 //> <"2026-12"> 2026-122026-12 (1 values) <x>

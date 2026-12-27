@@ -9894,7 +9894,6 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         }
     }
 
-    /// Only `close` can run by itself. A normal function called `close` can get any name.
     /// `encode` and `decode` aren't in the trait, because each type has other ones. JSON still calls them.
     #[test]
     fn the_functions_for_json_keep_their_names() {
@@ -9928,6 +9927,7 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         assert!(ask(&src, "rename", vec![("newName", "stop".into())]).get("error").is_null());
     }
 
+    /// Only `close` can run by itself. A normal function called `close` can get any name.
     #[test]
     fn renaming_the_function_that_closes() {
         let asked = |src: &str, method: &str| {

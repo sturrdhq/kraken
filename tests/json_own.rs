@@ -153,6 +153,44 @@ fn circles() {
     );
 }
 
+/// The circle can go through a generic type, through an array, and through a field that is always there.
+#[test]
+fn circles_through_other_types() {
+    let only = "struct Only[T] { v: T }\nimpl Codable for Only[T] {\n    fn encode(&self) -> &T { return &self.v }\n    fn decode(v: T) -> Only[T] { return Only(v: v) }\n}\n";
+    let read = |from: &str| format!("impl Decodable for Date {{\n    fn decode(it: {from}) -> Date {{ return Date(y: 1) }}\n}}");
+    let row = "struct Row[T] { n: int, last: T }\n";
+    for (from, want) in [
+        ("Only[Date]", "`Only[Date]`, which is read from `Date` again"),
+        ("Only[Only[Date?]]", "`Only[Only[Date?]]`, which is read from `Only[Date?]`, which is read from `Date` again"),
+        ("[Date; 2]", "`Date` again"),
+        ("[Only[Date]; 1]", "`Only[Date]`, which is read from `Date` again"),
+        ("Row[Date]", "`Row[Date]`, whose field `last` is `Date` again"),
+        ("Row[Only[[Date; 3]]]", "`Row[Only[[Date; 3]]]`, whose field `last` is `Only[[Date; 3]]`, which is read from `Date` again"),
+    ] {
+        assert_eq!(errors(&format!("{only}{row}{}", read(from))), [format!("`Date` is read from {want}")]);
+    }
+    // These have an end.
+    for from in ["[Date]", "[Date?; 2]", "Row[Date?]", "Row[[Date]]", "Only[[Date]]", "[str: Date]", "Only[Only[int]]"] {
+        assert_eq!(errors(&format!("{only}{row}{}", read(from))), [""; 0], "{from}");
+    }
+    let omit = |flag: &str| {
+        format!("{row}impl Codable for Row[T] {{\n    fn fields() -> [&str: [Field]] {{ return [\"last\": [Field.{flag}]] }}\n}}\n")
+    };
+    let written = "impl Encodable for Date {\n    fn encode(&self) -> Row[Date] { return Row(n: 1, last: Date(y: 1)) }\n}";
+    assert_eq!(errors(&format!("{}{written}", omit("Omit"))), [""; 0]);
+    assert_eq!(
+        errors(&format!("{}{}", omit("Omit"), read("Row[Date]"))),
+        ["`Date` is read from `Row[Date]`, whose field `last` is `Date` again"]
+    );
+    // Each one is another type here, and that never ends either.
+    let grows = "struct More[T] { v: [T] }\nimpl Decodable for More[T] {\n    fn decode(v: More[[T]]) -> More[T] { return More(v: []) }\n}\n";
+    let main = "\nfn main() { let d: Date = json.parse(\"1\") else { return } }";
+    assert_eq!(errors(&format!("{grows}{}{main}", read("More[int]"))), ["`More` is read from `More` again"]);
+    // The circle needs an `int` for the `T`, and it is in every version.
+    let certain = "struct Some[T] { v: [T] }\nimpl Decodable for Some[T] {\n    fn decode(v: Only[Some[int]]) -> Some[T] { return Some(v: []) }\n}\n";
+    assert_eq!(errors(&format!("{only}{certain}")), ["`Some` is read from `Only[Some[int]]`, which is read from `Some` again"]);
+}
+
 /// Another trait can have an `encode` too, also one with a body. JSON never takes that one.
 #[test]
 fn an_encode_of_another_trait() {
@@ -287,6 +325,138 @@ impl Encodable for Mine {
 fn main() { print(json.stringify(&Mine(h: shop.Hidden.new()))) }
 ";
     assert_eq!(program(foreign).errors(), ["`shop.Hidden` can't be written as JSON here | `cents` is private"]);
+}
+
+/// It opens only the types that its module names itself, not the one that stands for its `T`.
+#[test]
+fn private_fields_behind_a_type_parameter() {
+    let vault = "import { Encodable } from \"std/json\"
+pub struct Secret {
+    key: int
+    pub fn new() -> Secret { return Secret(key: 7) }
+}
+pub struct Holder[T] { pub v: T }
+impl Encodable for Holder[T] { fn encode(&self) -> &T { return &self.v } }
+pub struct Around[T] { pub v: Holder[T] }
+impl Encodable for Around[T] { fn encode(&self) -> &Holder[T] { return &self.v } }
+struct Pack[T] { name: str, v: T }
+pub struct Named[T] { pub v: [T] }
+impl Encodable for Named[T] { fn encode(&self) -> Pack[&[T]] { return Pack(name: str(\"n\"), v: &self.v) } }
+pub struct Count[T] { pub all: [T] }
+impl Encodable for Count[T] { fn encode(&self) -> usize { return self.all.len() } }
+pub struct Safe { pub inside: Holder[Secret] }
+impl Encodable for Safe { fn encode(&self) -> &Holder[Secret] { return &self.inside } }
+";
+    let program = |value: &str| {
+        let main = format!("import \"std/json\"\nimport {{ Holder, Around, Named, Count, Safe, Secret }} from \"vault\"\nfn main() {{ print(json.stringify(&{value})) }}\n");
+        Folder::new(&[("main.kr", &main), ("vault/vault.kr", vault)])
+    };
+    for (value, want) in [
+        ("Holder(v: 5)", "5"),
+        ("Safe(inside: Holder(v: Secret.new()))", "{\"key\":7}"),
+        ("Holder(v: Safe(inside: Holder(v: Secret.new())))", "{\"key\":7}"),
+        ("Named(v: [1])", "{\"name\":\"n\",\"v\":[1]}"),
+        ("Count(all: [Secret.new()])", "1"),
+    ] {
+        assert_eq!(program(value).output("--debug"), (format!("{want}\n"), String::new()), "{value}");
+    }
+    let refused = "`vault.Secret` can't be written as JSON here | `key` is private";
+    for value in [
+        "Holder(v: Secret.new())",
+        "[Holder(v: [Secret.new()])]",
+        "Around(v: Holder(v: Secret.new()))",
+        "Named(v: [Secret.new()])",
+    ] {
+        assert_eq!(program(value).errors(), [refused], "{value}");
+    }
+}
+
+/// `OmitEmpty` only calls the functions of a type that its module can call.
+#[test]
+fn empty_structs_of_another_module() {
+    let program = |new: &str, is_empty: &str, code: &str| {
+        let main = format!("{IMPORTS}import \"shop\"\n{code}");
+        let shop = format!(
+            "pub struct Bag {{\n    pub n: int\n    {new}fn new() -> Bag {{ return Bag(n: 0) }}\n    {is_empty}fn is_empty(&self) -> bool {{ return self.n == 0 }}\n}}\n"
+        );
+        Folder::new(&[("main.kr", &main), ("shop/shop.kr", &shop)])
+    };
+    let fields = "{ fn fields() -> [&str: [Field]] { return [\"d\": [Field.OmitEmpty]] } }";
+    let show = "fn main() { print(json.stringify(&Row(d: shop.Bag(n: 0)))) }\n";
+    let direct = format!("struct Row {{ d: shop.Bag }}\nimpl Codable for Row {fields}\n{show}");
+    let by_param = format!("struct Row[T] {{ d: T }}\nimpl Codable for Row[T] {fields}\n{show}");
+    for code in [&direct, &by_param] {
+        assert_eq!(program("pub ", "pub ", code).output("--debug"), ("{}\n".to_string(), String::new()));
+    }
+    for (new, is_empty) in [("", ""), ("pub ", ""), ("", "pub ")] {
+        assert_eq!(
+            program(new, is_empty, &direct).errors(),
+            ["this `OmitEmpty` does nothing | the field is here | this module can't call `new` and `is_empty` of the type | help: write `pub` before `new` and `is_empty` of `Bag`"]
+        );
+        // `T` can also be a type that is never empty.
+        assert_eq!(program(new, is_empty, &by_param).output("--debug"), ("{\"d\":{\"n\":0}}\n".to_string(), String::new()));
+    }
+}
+
+/// The type can have other names for the types in its brackets than the `impl`, and the functions stand in the type.
+#[test]
+fn other_names_in_the_brackets() {
+    let two = |functions: &str, header: &str| format!("struct Two[A, B] {{\n    a: A\n    b: B\n{functions}}}\n{header} {{}}\n");
+    let encode = "    fn encode(&self) -> &A { return &self.a }\n";
+    let main = "fn main() { print(json.stringify(&Two(a: 1, b: \"x\")), json.stringify(&Two(a: \"x\", b: 1))) }\n";
+    for names in ["A, B", "X, Y", "B, A", "B, C"] {
+        let program = format!("{IMPORTS}{}{main}", two(encode, &format!("impl Encodable for Two[{names}]")));
+        let folder = Folder::new(&[("main.kr", &program)]);
+        assert_eq!(folder.output("--debug"), ("1 \"x\"\n".to_string(), String::new()), "{names}");
+    }
+    let both = "    fn encode(&self) -> Row[&A, &B] { return Row(x: &self.a, y: &self.b) }\n    fn decode(r: Row[A, B]) -> Two[A, B] { return Two(a: r.x, b: r.y) }\n";
+    let row = "struct Row[B, A] { x: B, y: A }\n";
+    let main = "fn main() {\n    let t: Two[int, str] = json.parse(\"{\\\"x\\\":1,\\\"y\\\":\\\"b\\\"}\") else err { print(err.to_text()); return }\n    print(json.stringify(&t))\n}\n";
+    let program = format!("{IMPORTS}{row}{}{main}", two(both, "impl Codable for Two[B, X]"));
+    let folder = Folder::new(&[("main.kr", &program)]);
+    assert_eq!(folder.output("--debug"), ("{\"x\":1,\"y\":\"b\"}\n".to_string(), String::new()));
+
+    let swapped = "    fn decode(a: A) -> Two[B, A] { return Two(a: a, b: a) }\n";
+    assert_eq!(
+        errors(&two(swapped, "impl Decodable for Two[X, Y]")),
+        ["`decode` has to give the type `Two[A, B]` | help: write it like this: `fn decode(text: &str) -> Two[A, B] fails str { ... }`"]
+    );
+}
+
+/// The code that is written for a type with a mistake in its `impl` says nothing more.
+#[test]
+fn one_mistake_is_one_error() {
+    let main = "fn main() {\n    let k: Keep = json.parse(\"[1]\") else { return }\n    print(json.stringify(&k))\n}";
+    let keep = "struct Keep { items: Items[int] }\nimpl Codable for Keep {\n    fn encode(&self) -> [int] { return [] }\n    fn decode(items: Items[int]) -> Keep { return Keep(items: items) }\n}\n";
+    assert_eq!(
+        errors(&format!("{keep}{main}")),
+        ["`decode` can't make a `Keep`, because it has a pointer in it | help: use `str` and values without a `&` in it, or `impl Encodable` if it is only written"]
+    );
+}
+
+/// With each type of a chain in its own module, every type is still looked at once.
+#[test]
+fn a_long_chain_of_modules() {
+    const COUNT: usize = 30;
+    let mut files = vec![(
+        "main.kr".to_string(),
+        "import \"std/json\"\nimport \"m0\"\nfn main() {\n    let t: m0.T0 = json.parse(\"{\\\"n\\\":1,\\\"next\\\":[],\\\"last\\\":[]}\") else { return }\n    print(json.stringify(&t))\n}\n".to_string(),
+    )];
+    for i in 0..COUNT {
+        let other = |by: usize| (i + by < COUNT).then(|| format!("m{0}.T{0}", i + by));
+        let (next, last) = (other(1).unwrap_or("int".into()), other(2).unwrap_or("int".into()));
+        let import = |by: usize| if i + by < COUNT { format!("import \"m{}\"\n", i + by) } else { String::new() };
+        files.push((
+            format!("m{i}/m{i}.kr"),
+            format!(
+                "import {{ Codable }} from \"std/json\"\n{}{}pub struct T{i} {{ n: int, next: [{next}], last: [{last}] }}\nstruct S{i} {{ n: int, next: [{next}], last: [{last}] }}\nimpl Codable for T{i} {{\n    fn encode(&self) -> S{i} {{ return S{i}(n: self.n, next: [], last: []) }}\n    fn decode(s: S{i}) -> T{i} {{ return T{i}(n: s.n, next: s.next, last: s.last) }}\n}}\n",
+                import(1),
+                import(2),
+            ),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
+    assert_eq!(Folder::new(&files).errors(), [""; 0]);
 }
 
 /// The JSON for `std/collections` is there in every program that uses both modules, whoever imports them first.
