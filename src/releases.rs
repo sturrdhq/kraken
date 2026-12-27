@@ -74,6 +74,10 @@ pub fn locked(project: &Manifest, asked: &[Asked]) -> Result<Found, (String, Pro
             let Some(locked) = by_release.get(release) else {
                 return Err((word, stop(format!("`{shown}` doesn't have {} {}", release.0, release.1))));
             };
+            // Nobody is asked for a library except the places in a `kraken.toml`.
+            if !addresses.all.contains(&locked.address) {
+                return Err((word, stop(format!("`{shown}` has another address for {}", release.0))));
+            }
             wanted.push((word, *locked));
         }
         if files.len() + new.len() > MAX_VERSIONS {
@@ -438,7 +442,11 @@ fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
         let starts = ["LICENSE", "COPYING", "NOTICE"].iter().any(|start| entry.path.starts_with(start));
         is_plain && starts && matches!(entry.kind, Kind::File(_))
     };
-    let mut wanted: Vec<&Entry> = std::iter::once(toml).chain(top.iter().filter(is_license)).collect();
+    let licenses: Vec<&Entry> = top.iter().filter(is_license).collect();
+    if let Some(why) = libraries::wrong_names(licenses.iter().map(|entry| entry.path.clone()).collect()) {
+        return is_wrong(why);
+    }
+    let mut wanted: Vec<&Entry> = std::iter::once(toml).chain(licenses).collect();
     wanted.extend(code.iter().filter_map(|path| below.iter().find(|entry| entry.path[start.len()..] == **path)));
     let length = |entry: &&Entry| if let Kind::File(length) = entry.kind { length } else { 0 };
     if wanted.iter().map(length).sum::<u64>() > MAX_BYTES {

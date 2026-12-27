@@ -331,7 +331,7 @@ fn is_no_library(library: &str) -> String {
 }
 
 /// Looks for names in one folder that aren't the same on every system.
-fn wrong_names(mut names: Vec<String>) -> Option<String> {
+pub fn wrong_names(mut names: Vec<String>) -> Option<String> {
     let is_plain = |name: &&String| name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
     if let Some(name) = names.iter().find(|name| !is_plain(name)) {
         let name = name.escape_debug();

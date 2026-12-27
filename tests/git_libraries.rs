@@ -27,6 +27,7 @@ const GIT: &str = r#"#!/bin/sh
 top='TOP'
 echo "$*" >> "$top/calls"
 [ "$GIT_ALLOW_PROTOCOL" = https:ssh ] || { echo "fatal: other protocols are possible" >&2; exit 99; }
+[ "$LC_ALL" = C ] || { echo "fatal: in another language" >&2; exit 99; }
 [ -z "$GIT_DIR$GIT_INDEX_FILE$GIT_WORK_TREE" ] || { echo "fatal: this is the repository of the user" >&2; exit 99; }
 for last; do
   case "$last" in
@@ -102,6 +103,14 @@ impl Computer {
         let output = git.args(args.split_whitespace()).output().expect("starts git");
         assert!(output.status.success(), "git {args}: {}", text(&output.stderr));
         text(&output.stdout).trim().to_string()
+    }
+
+    /// Runs a script in a repository of a server, with the real git.
+    fn sh(&self, repository: &str, script: &str) {
+        let path = format!("{}:{}", real_git().parent().expect("a folder").display(), env::var("PATH").expect("a path"));
+        let mut sh = self.command("sh", &format!("servers/{repository}"));
+        let made = sh.env("PATH", path).args(["-c", script]).output().expect("starts sh");
+        assert!(made.status.success(), "{}", text(&made.stderr));
     }
 
     /// Makes a version of a library with these files, and a tag for it. `kraken.toml` can be left out.
@@ -481,6 +490,13 @@ fn repositories_that_are_no_library() {
     computer.git(address, "tag --force v1.4.0");
     refused("`src/sub` is another repository (a submodule)");
     // A Mac can't have both of the last ones next to each other, so only git can make them.
+    let both = "blob=$(git rev-parse v1.4.0:src/c.kr); toml=$(git rev-parse v1.4.0:kraken.toml); src=$(git rev-parse v1.4.0:src); \
+        all=$(printf '100644 blob %s\\tLICENSE.MD\\n100644 blob %s\\tLICENSE.md\\n100644 blob %s\\tkraken.toml\\n040000 tree %s\\tsrc\\n' $blob $blob $toml $src | git mktree); \
+        git -c user.name=a -c user.email=a@b.c tag --force v1.4.0 $(git -c user.name=a -c user.email=a@b.c commit-tree -m x $all)";
+    computer.publish(address, "1.4.0", "", &[code]);
+    computer.sh(address, both);
+    refused("a library can't have both `LICENSE.MD` and `LICENSE.md`");
+    computer.publish(address, "1.4.0", "", &[code]);
     for (name, message) in [
         ("..", "it has a file with the name `src/.."),
         (".git", "it has a file with the name `src/.git"),
@@ -492,10 +508,7 @@ fn repositories_that_are_no_library() {
              toml=$(git rev-parse v1.4.0:kraken.toml); all=$(printf '100644 blob %s\\tkraken.toml\\n040000 tree %s\\tsrc\\n' $toml $in | git mktree); \
              git -c user.name=a -c user.email=a@b.c tag --force v1.4.0 $(git -c user.name=a -c user.email=a@b.c commit-tree -m x $all)"
         );
-        let mut sh = computer.command("sh", &format!("servers/{address}"));
-        let path = format!("{}:{}", real_git().parent().expect("a folder").display(), env::var("PATH").expect("a path"));
-        let made = sh.env("PATH", path).args(["-c", &make]).output().expect("starts sh");
-        assert!(made.status.success(), "{}", text(&made.stderr));
+        computer.sh(address, &make);
         refused(message);
     }
 }
@@ -643,9 +656,7 @@ fn large_repositories() {
         for level in 1 2 3 4 5 6 7 8; do tree=$(i=0; while [ $i -lt 10 ]; do printf '040000 tree %s\\tf%s\\n' $tree $i; i=$((i+1)); done | git mktree); done; \
         toml=$(git rev-parse v1.4.0:kraken.toml); all=$(printf '100644 blob %s\\tkraken.toml\\n040000 tree %s\\tsrc\\n' $toml $tree | git mktree); \
         git tag --force v1.4.0 $(git -c user.name=a -c user.email=a@b.c commit-tree -m x $all)";
-    let path = format!("{}:{}", real_git().parent().expect("a folder").display(), env::var("PATH").expect("a path"));
-    let made = computer.command("sh", &format!("servers/{address}")).env("PATH", path).args(["-c", make]).output().expect("starts sh");
-    assert!(made.status.success(), "{}", text(&made.stderr));
+    computer.sh(address, make);
     let start = Instant::now();
     computer.kraken("add").says(&["is too large"]);
     assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
@@ -676,6 +687,12 @@ fn a_lock_that_does_not_fit() {
         computer.kraken("run").says(&[message]);
         assert_eq!(computer.lock(), text, "a build never writes it");
     }
+    // The place in a lock isn't asked if no `kraken.toml` names it.
+    computer.forget_downloads();
+    let _ = computer.calls();
+    computer.write("shop/kraken.lock", &lock.replace("github.com/ada", "ssh://eve@github.com/ada"));
+    computer.kraken("run").says(&["`kraken.lock` has another address for github.com/ada/colors"]);
+    assert_eq!(computer.calls(), 0);
     // Windows line ends work, and a lock that was deleted comes back the same.
     computer.write("shop/kraken.lock", &lock.replace('\n', "\r\n"));
     computer.kraken("run").is("14\n");

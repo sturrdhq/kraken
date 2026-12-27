@@ -202,6 +202,8 @@ fn command(folder: &Path) -> Command {
         git.env_remove(name);
     }
     git.env("GIT_ALLOW_PROTOCOL", "https:ssh").env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0");
+    // `said_by_git` looks for English words.
+    git.env("LC_ALL", "C");
     for setting in ["core.hooksPath=/dev/null", "gc.auto=0", "maintenance.auto=false", "fetch.unpackLimit=1", "fetch.writeCommitGraph=false"] {
         git.args(["-c", setting]);
     }
