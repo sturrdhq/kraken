@@ -6463,7 +6463,9 @@ impl Walker {
                 continue;
             }
             // In a trait, a parameter is there for the `impl`s, which have to use the same name.
-            if s.kind == Kind::Param && s.parent.is_some_and(|id| self.with_body.contains(&id)) {
+            let is_trait = |id: SymbolId| self.symbols[id].kind == Kind::Trait;
+            let is_in_trait = |id: SymbolId| self.symbols[id].parent.is_some_and(is_trait);
+            if s.kind == Kind::Param && s.parent.is_some_and(is_in_trait) {
                 continue;
             }
             // It can be there to stay open until the end of the block, as in `let guard = m.lock()`.
@@ -7410,7 +7412,12 @@ pub(crate) mod tests {
             let own = split_name(&f.key());
             let owner = f.owner.as_ref().map(|o| split_name(o).0);
             let around = type_params_around(&analysis, f, owner);
-            let around: Types = around.map(|p| p.name.clone()).zip(own.1).collect();
+            let mut around: Types = around.map(|p| p.name.clone()).zip(own.1).collect();
+            let is_generic = !around.is_empty();
+            // In a trait, the editor shows `Self` for the type of the `impl`.
+            if let Some(owner) = &f.owner {
+                around.insert("Self".to_string(), read(owner));
+            }
             // Names are easiest to find in the debug text: `"first[i64]"`, then where it starts.
             let text = format!("{:?}", f.body);
             for part in text.split('"').collect::<Vec<_>>().windows(2) {
@@ -7433,7 +7440,7 @@ pub(crate) mod tests {
                 let used = |s: &&Symbol| s.uses.iter().any(|u| u.start == start);
                 let Some(symbol) = analysis.symbols.iter().find(used) else {
                     // A method of a `T`, so each version calls something else.
-                    assert!(!around.is_empty(), "{name} at {start}");
+                    assert!(is_generic, "{name} at {start}");
                     continue;
                 };
                 if !analysis.filled.contains_key(&start) {
