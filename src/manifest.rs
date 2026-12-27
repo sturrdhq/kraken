@@ -14,6 +14,9 @@ use crate::lint::{Severity, Style};
 use crate::modules::{LoadedFile, Project, wrong_name};
 use crate::scaffold;
 use crate::span::{Diagnostic, SourceFile, Span};
+use crate::versions::{Address, Version};
+
+pub mod edit;
 
 pub const FILE: &str = "kraken.toml";
 const DEFAULT_ENTRY: &str = "src/main.kr";
@@ -41,14 +44,56 @@ pub struct Manifest {
     pub dependencies: Vec<Dependency>,
 }
 
+impl Manifest {
+    /// What a library is called in `import`, if nobody gives it another name.
+    pub fn word(&self) -> String {
+        word_of(&self.name)
+    }
+
+    /// The word for the project itself, if this is for a file that uses it as a library.
+    pub fn own_word(&self) -> Option<String> {
+        let is_used = self.entry.as_ref().is_some_and(|entry| entry.as_os_str().is_empty());
+        is_used.then(|| self.word())
+    }
+
+    /// The project for a file that is in the folder of a library, but not in `src`, such as `examples/show.kr`. It uses the
+    /// library as every program does, by its name. For all other files, it is this project itself.
+    pub fn for_file(mut self, is_in_library: bool) -> Manifest {
+        if self.entry.is_some() || is_in_library {
+            return self;
+        }
+        self.dependencies.push(Dependency { name: self.word(), from: From::Folder(self.root.clone()), span: Span::new(0, 0) });
+        self.entry = Some(PathBuf::new());
+        self
+    }
+}
+
 /// A library in `[dependencies]`.
 #[derive(Debug, Clone)]
 pub struct Dependency {
     /// The word for it in `import`.
     pub name: String,
-    pub folder: PathBuf,
+    pub from: From,
     /// Where it is in the `kraken.toml`.
     pub span: Span,
+}
+
+/// Where a library comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum From {
+    Folder(PathBuf),
+    /// At least this version.
+    Git(Address, Version),
+}
+
+/// Whose `kraken.toml` it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind<'a> {
+    Project,
+    /// A library in a folder, with the word for it.
+    Library(&'a str),
+    /// One from git. The folder of its author isn't on this computer.
+    FromGit(&'a str),
 }
 
 /// The folder of the project that the current folder is in, such as `..`. Empty for the current folder.
@@ -83,6 +128,16 @@ pub enum Problem {
 }
 
 impl Problem {
+    /// The first mistake in a text that is not in the file, so nobody can look at its place. None if it isn't even TOML.
+    pub fn without_a_place(self, file: &Path) -> Option<Problem> {
+        let mistake = match self {
+            Problem::InManifest(_, mistakes) => mistakes.into_iter().next()?,
+            other => return Some(other),
+        };
+        let code = mistake.code.filter(|code| !matches!(*code, "invalid-toml" | "duplicate-key"))?;
+        Some(Problem::Other { code, file: file.display().to_string(), message: mistake.message, help: mistake.help })
+    }
+
     /// The same form as for mistakes in a program.
     pub fn render(&self, style: &Style) -> String {
         match self {
@@ -128,18 +183,41 @@ fn failure(code: &'static str, file: &str, message: &str, help: &Option<String>)
 
 /// Reads the `kraken.toml` in the folder that `find_root` found.
 pub fn load(root: PathBuf) -> Result<Manifest, Problem> {
-    load_as(root, None)
+    load_as(root, Kind::Project)
+}
+
+/// Reads a text that is not in the `kraken.toml` of this folder yet.
+pub fn load_text(root: PathBuf, text: &str) -> Result<Manifest, Problem> {
+    read(root, text, Kind::Project)
 }
 
 /// Reads the `kraken.toml` of a library that another one names. `word` is what it is called there.
 pub fn load_library(root: PathBuf, word: &str) -> Result<Manifest, Problem> {
-    load_as(root, Some(word))
+    load_as(root, Kind::Library(word))
 }
 
-fn load_as(root: PathBuf, library: Option<&str>) -> Result<Manifest, Problem> {
+/// The same for a library from git, with the text of its `kraken.toml`.
+pub fn read_from_git(root: PathBuf, text: &str, word: &str) -> Result<Manifest, Problem> {
+    read(root, text, Kind::FromGit(word))
+}
+
+/// What a version of a library from git needs itself, and which version it says that it is. Nothing else counts as long
+/// as it isn't part of the program, so it can also be one for a newer Kraken.
+pub fn needs(root: PathBuf, text: &str, word: &str) -> Result<(Option<Version>, Vec<Dependency>), Problem> {
+    let path = root.join(FILE);
+    let (toml, mistake) = parse(text);
+    let mistake = mistake.map(|mistake| too_new(text, &toml, Kind::FromGit(word)).unwrap_or(*mistake));
+    let file = SourceFile::new(path.display().to_string(), text);
+    let mut reader = Reader { toml: &toml, file: &file, mistakes: Vec::from_iter(mistake), kind: Kind::FromGit(word), is_library: true };
+    let version = reader.table("package").and_then(|package| reader.string(package, "version")).and_then(|(text, _)| Version::parse(text));
+    let needs = reader.table("dependencies").map(|table| reader.dependencies(&root, table)).unwrap_or_default();
+    if reader.mistakes.is_empty() { Ok((version, needs)) } else { Err(in_file(root, path, text, reader.mistakes)) }
+}
+
+fn load_as(root: PathBuf, kind: Kind) -> Result<Manifest, Problem> {
     let path = root.join(FILE).display().to_string();
     match fs::read_to_string(&path) {
-        Ok(text) => read(root, &text, library),
+        Ok(text) => read(root, &text, kind),
         Err(err) => Err(Problem::Other {
             code: "unreadable-file",
             message: format!("could not read `{path}`: {}", why_unreadable(&err)),
@@ -181,19 +259,20 @@ pub fn only_on_a_mac(root: PathBuf, mut parts: Vec<Diagnostic>) -> Problem {
     in_file(root, path, &text, parts)
 }
 
-fn read(root: PathBuf, text: &str, library: Option<&str>) -> Result<Manifest, Problem> {
+fn read(root: PathBuf, text: &str, kind: Kind) -> Result<Manifest, Problem> {
     let path = root.join(FILE);
     let shown = path.display().to_string();
     let (toml, mistake) = parse(text);
     // A file for a newer Kraken can have anything else that this one doesn't know.
-    if let Some(mistake) = too_new(text, &toml, library) {
+    if let Some(mistake) = too_new(text, &toml, kind) {
         return Err(in_file(root, path, text, vec![mistake]));
     }
-    let is_library = library.is_some() || is_library(&root, &toml);
+    let is_library = kind != Kind::Project || is_library(&root, &toml);
+    let file = SourceFile::new(shown.clone(), text);
     let mut mistakes = Vec::from_iter(mistake.map(|mistake| *mistake));
     let mut settings = None;
     if mistakes.is_empty() {
-        let mut reader = Reader { toml: &toml, mistakes, is_library };
+        let mut reader = Reader { toml: &toml, file: &file, mistakes, kind, is_library };
         settings = reader.settings(&root);
         mistakes = reader.mistakes;
         mistakes.sort_by_key(|mistake| mistake.span.start);
@@ -221,6 +300,13 @@ fn read(root: PathBuf, text: &str, library: Option<&str>) -> Result<Manifest, Pr
     let path = entry.display();
     let (message, help) = if entry.is_dir() {
         (is_a_folder(&entry), None)
+    } else if !entry.is_file() && settings.entry.is_none() && settings.kraken.is_some() {
+        // A program can have this line too, so nobody knows what it will be. The first file decides that.
+        let word = word_of(settings.name);
+        let word = if wrong_word(&word).is_some() { possible_word(&word) } else { word };
+        let first = path_of(&root, &format!("{SOURCES}/{word}.kr"));
+        let help = format!("for a library, create a file such as `{}`. For a program, create `{path}`", first.display());
+        (format!("there is no code in `{}` yet", root.join(SOURCES).display()), Some(help))
     } else if !entry.is_file() {
         let mut help = format!("create `{path}`, or set `entry` in `[package]` inside `{FILE}`");
         if settings.entry.is_none() && has_code(&root.join(SOURCES)) {
@@ -248,6 +334,14 @@ fn is_library(root: &Path, toml: &[Table]) -> bool {
         })
     };
     has("kraken") && !has("entry") && !root.join(DEFAULT_ENTRY).exists() && has_code(&root.join(SOURCES))
+}
+
+/// Whether this text names libraries, in any way that TOML has for it. It can have mistakes.
+pub fn has_libraries(text: &str) -> bool {
+    let (toml, mistake) = parse(text);
+    // After a mistake in the TOML itself, the rest wasn't read.
+    let is_named = |line: &str| line.trim_start_matches(|c: char| c == '[' || c.is_whitespace()).starts_with("dependencies");
+    toml[0].get("dependencies").is_some() || mistake.is_some() && text.lines().any(is_named)
 }
 
 /// This version without the last number, as in `kraken = "0.4"`.
@@ -298,12 +392,15 @@ pub fn is_older(kraken: &str) -> bool {
 /// The mistake of a `kraken.toml` that needs a newer Kraken than this one.
 const TOO_NEW: &str = "needs-newer-kraken";
 
-fn too_new(text: &str, toml: &[Table], library: Option<&str>) -> Option<Diagnostic> {
+fn too_new(text: &str, toml: &[Table], kind: Kind) -> Option<Diagnostic> {
     let (needed, span) = needed_kraken(text, toml)?;
     if kraken_numbers(&needed)? <= kraken_numbers(THIS_KRAKEN)? {
         return None;
     }
-    let who = library.map_or("this project".to_string(), |word| format!("the library `{word}`"));
+    let who = match kind {
+        Kind::Project => "this project".to_string(),
+        Kind::Library(word) | Kind::FromGit(word) => format!("the library `{word}`"),
+    };
     let message = format!("{who} needs Kraken {needed}, and this is Kraken {THIS_KRAKEN}");
     Some(Diagnostic::error(message, span).with_code(TOO_NEW).with_help("install a newer Kraken"))
 }
@@ -339,9 +436,14 @@ fn needed_kraken(text: &str, toml: &[Table]) -> Option<(String, Span)> {
 }
 
 /// The path of a file in the project, without the `.` parts that `entry` can have.
-fn path_of(root: &Path, entry: &str) -> PathBuf {
+pub fn path_of(root: &Path, entry: &str) -> PathBuf {
     let parts = Path::new(entry).components().filter(|part| *part != Component::CurDir);
     root.join(parts.collect::<PathBuf>())
+}
+
+/// The same folder, but the current one is `.` and not empty.
+pub fn here(folder: &Path) -> &Path {
+    if folder.as_os_str().is_empty() { Path::new(".") } else { folder }
 }
 
 /// Leaves out every `..` with the folder in front of it, so that one folder has one path: `/a/c` for `/a/b/../c`. This is
@@ -358,8 +460,13 @@ fn short(path: &Path) -> PathBuf {
     if id(&out) == id(path) { out } else { path.to_path_buf() }
 }
 
+/// The name of a library can have a `-`, as `my-colors`. In a program, that would be a minus, so there it is `my_colors`.
+pub fn word_of(name: &str) -> String {
+    name.replace('-', "_")
+}
+
 /// What is wrong with this word for a library, and what to write instead.
-fn wrong_word(word: &str) -> Option<(String, Option<String>)> {
+pub fn wrong_word(word: &str) -> Option<(String, Option<String>)> {
     if word == "std" || word == "main" {
         return Some((format!("a library can't be called `{word}`"), None));
     }
@@ -367,6 +474,12 @@ fn wrong_word(word: &str) -> Option<(String, Option<String>)> {
         return Some((format!("the name of a library can have at most {MAX_WORD} letters"), None));
     }
     wrong_name(word).map(|(why, help)| (why, help.map(str::to_string)))
+}
+
+/// A word close to this one that a library can have.
+pub fn possible_word(word: &str) -> String {
+    let plain: String = word.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(MAX_WORD / 2).collect();
+    if plain != word && wrong_word(&plain).is_none() { plain } else { format!("my_{plain}") }
 }
 
 /// The longest word for a library. It is a part of many names in the program.
@@ -389,7 +502,10 @@ struct Settings<'a> {
 /// Looks for the settings in the tables, and collects everything that is wrong with them.
 struct Reader<'a> {
     toml: &'a [Table],
+    file: &'a SourceFile,
     mistakes: Vec<Diagnostic>,
+    kind: Kind<'a>,
+    /// Also for a project that is a library itself.
     is_library: bool,
 }
 
@@ -471,7 +587,7 @@ impl<'a> Reader<'a> {
             self.wrong("invalid-name", err, span);
         }
         if self.is_library {
-            self.check_own_name(root, name, &dependencies);
+            self.check_own_name(root, &word_of(name), &dependencies);
         }
         Some(Settings {
             name,
@@ -501,20 +617,22 @@ impl<'a> Reader<'a> {
                 continue;
             };
             let library = &self.toml[i];
-            if let Some(git) = library.get("git") {
-                self.wrong("no-dependencies", "libraries from git are not supported yet", git.key);
+            if library.get("git").is_some() || library.get("version").is_some() {
+                found.extend(self.git_library(library, entry));
                 continue;
             }
-            self.check_keys(library, &format!("dependencies.{name}"), &["path"]);
+            self.check_keys(library, &format!("dependencies.{name}"), &["path", "git", "version"]);
             if library.get("path").is_none() {
-                self.wrong("missing-key", format!("missing `path` in `{name}`"), entry.key);
+                self.wrong("missing-key", format!("missing `git` or `path` in `{name}`"), entry.key);
             }
             let Some((path, span)) = self.string(library, "path") else { continue };
             let folder = short(&path_of(root, path));
             let shown = folder.display();
             let is_own = |own: &Path| folder.join(".").canonicalize().is_ok_and(|to| own.canonicalize().is_ok_and(|own| to.starts_with(own)));
             let own = if root.as_os_str().is_empty() { Path::new(".") } else { root };
-            let why = if path.is_empty() || Path::new(path).is_absolute() {
+            let why = if matches!(self.kind, Kind::FromGit(_)) {
+                "a library from git can't need a folder, because that is only on the computer of its author".to_string()
+            } else if path.is_empty() || Path::new(path).is_absolute() {
                 format!("`path` must start at the folder of this `{FILE}`, such as `../{name}`")
             } else if !folder.join(".").is_dir() {
                 format!("the folder `{shown}` does not exist")
@@ -523,13 +641,40 @@ impl<'a> Reader<'a> {
             } else if is_own(&own.join(SOURCES)) {
                 format!("the library `{name}` can't be inside of `{SOURCES}`")
             } else {
-                found.push(Dependency { name: name.clone(), folder, span: entry.key });
+                found.push(Dependency { name: name.clone(), from: From::Folder(folder), span: entry.key });
                 continue;
             };
             self.wrong("library-path", why, span);
         }
         found.sort_by(|a, b| a.name.cmp(&b.name));
         found
+    }
+
+    /// `{ git = "example.com/ada/colors", version = "1.4.0" }`.
+    fn git_library(&mut self, library: &'a Table, entry: &Entry) -> Option<Dependency> {
+        let name = &entry.name;
+        self.check_keys(library, &format!("dependencies.{name}"), &["git", "version", "path"]);
+        if let Some(path) = library.get("path") {
+            self.wrong("wrong-value", format!("`{name}` can have `path` or `git`, but not both"), path.key);
+            return None;
+        }
+        for (key, example) in [("git", "example.com/ada/colors"), ("version", "1.4.0")] {
+            if library.get(key).is_none() {
+                let mistake = Diagnostic::error(format!("missing `{key}` in `{name}`"), entry.key).with_code("missing-key");
+                self.mistakes.push(mistake.with_help(format!("add `{key} = \"{example}\"`")));
+            }
+        }
+        let address = self.string(library, "git").map(|(text, span)| (Address::parse(text), span));
+        let version = self.string(library, "version").map(|(text, span)| (Version::parse(text), text, span));
+        if let Some((Err(why), span)) = &address {
+            self.wrong("library-address", why.clone(), *span);
+        }
+        if let Some((None, text, span)) = &version {
+            let mistake = Diagnostic::error(format!("`{text}` is not a version"), *span).with_code("invalid-version");
+            self.mistakes.push(mistake.with_help("a version has three numbers, such as `1.4.0`"));
+        }
+        let from = From::Git(address?.0.ok()?, version?.0?);
+        Some(Dependency { name: name.clone(), from, span: entry.key })
     }
 
     /// Inside of a library, its name leads to the files directly in `src`. So nothing else can have that name.
@@ -549,6 +694,7 @@ impl<'a> Reader<'a> {
     /// What `[c]` says about the C code in a program.
     fn c_settings(&mut self, root: &Path, table: &'a Table) -> c_code::Settings {
         self.check_keys(table, "c", &["link", "sources", "include", "folders", "frameworks"]);
+        let mut entries = Vec::new();
         let mut link = Vec::new();
         for (name, span) in self.strings(table, "link") {
             let short = name.strip_prefix("lib").unwrap_or(name).split('.').next().unwrap_or(name);
@@ -558,6 +704,7 @@ impl<'a> Reader<'a> {
                 self.mistakes.push(mistake.with_help(help.unwrap_or("write a name such as `\"sqlite3\"`".to_string())));
             }
             link.push(name.to_string());
+            entries.push((format!("the library {name}"), self.file.place(span.start)));
         }
         let on_a_mac = |message: String, span: Span| {
             Diagnostic::error(message, span).with_code("only-on-a-mac").with_help("`kraken check` works on every computer")
@@ -575,6 +722,7 @@ impl<'a> Reader<'a> {
             }
             only_on_a_mac.push(on_a_mac(format!("the framework `{name}` is a part of macOS, so this can only be built on a Mac"), span));
             frameworks.push(name.to_string());
+            entries.push((format!("the framework {name}"), self.file.place(span.start)));
         }
         let mut paths = |key: &str, is_folder: bool| {
             let mut found = Vec::new();
@@ -597,12 +745,15 @@ impl<'a> Reader<'a> {
                 } else if !is_folder && c_code::is_objective_c(&path) {
                     only_on_a_mac.push(on_a_mac(format!("`{shown}` is Objective-C, which can only be built on a Mac"), span));
                 }
+                if !is_folder {
+                    entries.push((shown.to_string(), self.file.place(span.start)));
+                }
                 found.push(path);
             }
             found
         };
         let [sources, include, folders] = [("sources", false), ("include", true), ("folders", true)].map(|(key, is_folder)| paths(key, is_folder));
-        c_code::Settings { link, sources, include, folders, frameworks, only_on_a_mac }
+        c_code::Settings { link, sources, include, folders, frameworks, only_on_a_mac, entries }
     }
 
     fn check_entry(&mut self, root: &Path, entry: &str, span: Span) {
@@ -1490,7 +1641,7 @@ mod tests {
 
     /// Every mistake in a manifest: the message, the marked text between `>` and `<`, and the help.
     fn mistakes(text: &str) -> String {
-        let Err(Problem::InManifest(_, mistakes)) = read(PathBuf::from("/no-such-folder"), text, None) else {
+        let Err(Problem::InManifest(_, mistakes)) = read(PathBuf::from("/no-such-folder"), text, Kind::Project) else {
             return "no mistakes".to_string();
         };
         let line = |mistake: &Diagnostic| {
@@ -1560,7 +1711,7 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
             ("[tool.x]", "unknown table `[tool]` >[tool.x]<"),
             ("[[tool]]", "unknown table `[tool]` >[[tool]]<"),
             ("[dependencies]\nhttp = '1'", "`http` has to say where the library is >'1'< (write `http = { path = \"../http\" }`)"),
-            ("[dependencies.http]", "missing `path` in `http` >[dependencies.http]<"),
+            ("[dependencies.http]", "missing `git` or `path` in `http` >[dependencies.http]<"),
             ("[c]\nlink = 'z'", "`link` must be a list of strings, such as `[\"a\", \"b\"]` >'z'<"),
             ("[c]\nlink = ['z', 1]", "`link` can only have strings >1<"),
             ("[c]\nlink = ['-lz']", "`link` needs only the name of a library >'-lz'< (write a name such as `\"sqlite3\"`)"),
@@ -1583,6 +1734,16 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
             ),
         ] {
             assert_eq!(mistakes(&format!("{PACKAGE}{more}")), expected, "{more}");
+        }
+    }
+
+    #[test]
+    fn whether_it_names_libraries() {
+        for text in ["[dependencies]", " [ dependencies ]\n", "dependencies.a.path = '../a'", "'dependencies' = {}", "[dependencies.a]", "x = \n[ dependencies]"] {
+            assert!(has_libraries(text), "{text}");
+        }
+        for text in ["", "[package]\nname = 'dependencies'", "x = \n[c]", "[c.dependencies]"] {
+            assert!(!has_libraries(text), "{text}");
         }
     }
 
@@ -1730,7 +1891,7 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
     #[test]
     fn how_a_mistake_looks() {
         let text = "[build]\noverflow = \"wrap\"\n[build]\n";
-        let Err(problem) = read(PathBuf::from(".."), text, None) else {
+        let Err(problem) = read(PathBuf::from(".."), text, Kind::Project) else {
             panic!("this is a mistake");
         };
         assert_eq!(

@@ -101,7 +101,7 @@ error: field `value` of `secret.Boxed` is private
 
 If a struct has a private field, other modules can't make one with `Boxed(...)`. They need a function for it, such as `Boxed.make`.
 
-All details: [Modules](ref-modules.md). For the name, version and C files of a program, see [Project File](tool-project.md).
+All details: [Modules](ref-modules.md). To share code between several programs, make a [library](libraries.md). For the name, version and C files of a program, see [Project File](tool-project.md).
 
 ## Next
 

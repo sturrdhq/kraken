@@ -113,6 +113,11 @@ fn libraries_work() {
 }
 
 #[test]
+fn what_libraries_reach() {
+    check(include_str!("libraries/reach.txt"), 4);
+}
+
+#[test]
 fn wrong_libraries_are_refused() {
     check(include_str!("libraries/refused.txt"), 30);
 }
@@ -149,6 +154,10 @@ fn lint_with_a_wrong_library() {
     let folder = Folder::new();
     folder.write("shop/kraken.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\n[dependencies]\ncolors = { path = \"../colors\" }\n");
     lint_finds_the_library(&folder);
+    for dependencies in ["[ dependencies ]\ncolors.path = \"../colors\"\n", "[ dependencies . colors ]\npath = \"../colors\"\n"] {
+        folder.write("shop/kraken.toml", &format!("[package]\nname = \"shop\"\nversion = \"0.1.0\"\n{dependencies}"));
+        lint_finds_the_library(&folder);
+    }
     // The folder is there now, but it is no library.
     folder.write("colors/src/c.kr", "");
     lint_finds_the_library(&folder);

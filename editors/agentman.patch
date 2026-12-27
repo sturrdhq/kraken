@@ -28,7 +28,7 @@ new file mode 100644
 index 00000000..bec16685
 --- /dev/null
 +++ b/desktop/editor-web/src/grammars/kraken.ts
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,389 @@
 +// Copied from editors/vscode/syntaxes/kraken.tmLanguage.json in Kraken's repository.
 +import type { LanguageRegistration } from '@shikijs/core'
 +
@@ -41,6 +41,9 @@ index 00000000..bec16685
 +    },
 +    {
 +      "include": "#strings"
++    },
++    {
++      "include": "#names"
 +    },
 +    {
 +      "include": "#declarations"
@@ -213,6 +216,18 @@ index 00000000..bec16685
 +        }
 +      ]
 +    },
++    "names": {
++      "patterns": [
++        {
++          "name": "variable.other.property.kraken",
++          "match": "\\b(?:as|else|enum|fail|fails|fn|for|if|import|in|let|mut|pub|struct|try|when|while)(?=\\s*:)"
++        },
++        {
++          "name": "variable.other.property.kraken",
++          "match": "(?<=[\\w)\\]]\\.)(?:as|break|continue|else|enum|fail|fails|false|fn|for|if|import|in|let|mut|none|pub|return|struct|true|try|when|while)\\b"
++        }
++      ]
++    },
 +    "declarations": {
 +      "patterns": [
 +        {
@@ -234,6 +249,25 @@ index 00000000..bec16685
 +            },
 +            "2": {
 +              "name": "entity.name.type.kraken"
++            }
++          }
++        },
++        {
++          "match": "\\b(union)\\s+(?!(?:as|in|else)\\b)([A-Za-z_]\\w*)(?=\\s*(?:[{};]|/[/*]|$))",
++          "captures": {
++            "1": {
++              "name": "storage.type.kraken"
++            },
++            "2": {
++              "name": "entity.name.type.kraken"
++            }
++          }
++        },
++        {
++          "match": "^\\s*(extern)(?=\\s*\")",
++          "captures": {
++            "1": {
++              "name": "storage.type.kraken"
 +            }
 +          }
 +        },

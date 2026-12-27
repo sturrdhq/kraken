@@ -6,14 +6,15 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, ListOp, MAX_ARRAY_BYTES,
-    REPLACE, StructDef, TextOp, Type, TypeRegistry, VariantDef, has_unknown_ty, is_view, item_expected,
-    pointee_expected,
+    CLayout, Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, ListOp, MAX_ARRAY_BYTES,
+    REPLACE, StructDef, TextOp, Type, TypeRegistry, UnionChange, UnionStep, VariantDef, has_unknown_ty, is_view,
+    item_expected, pointee_expected,
 };
 
 mod answers;
 mod borrows;
 mod c_calls_back;
+mod c_structs;
 mod c_types;
 mod closing;
 mod closures;
@@ -440,6 +441,14 @@ struct PlaceInfo {
     /// A struct with its own `close` that this place is a part of, if there is one. Nothing can be
     /// moved out of it, because `close` gets all of it.
     closer: Option<String>,
+    /// Only there if this place is in a union of C. It is one pointer, because every place is copied often.
+    unions: Option<Box<InUnions>>,
+}
+
+/// The unions of C that a place is in, and the way to it from each of them.
+#[derive(Debug, Clone, Default)]
+struct InUnions {
+    ways: Vec<(String, Vec<UnionStep>)>,
 }
 
 impl PlaceInfo {
@@ -448,6 +457,13 @@ impl PlaceInfo {
         match &self.behind {
             Some((path, deep)) => (path, *deep),
             None => (&self.fields, self.deep),
+        }
+    }
+
+    /// The same step from each union around this place.
+    fn step_in_unions(&mut self, step: impl Fn() -> UnionStep) {
+        if let Some(unions) = &mut self.unions {
+            unions.ways.iter_mut().for_each(|(_, path)| path.push(step()));
         }
     }
 

@@ -1,0 +1,22 @@
+rect(w: 3, h: 4, at: point(x: 1, y: 2)) 12 12
+rect(w: 4.5, h: 5.5, at: point(x: 11, y: 0.5)) true false
+true false 18446744073709551615 1 -1 -5 99 -9
+[107, 114, 97, 107, 101, 110, 0, 0] [[0, 1, 2], [3, 4, 5]] [point(x: 0, y: 0), point(x: 7, y: 0)] rect(w: 3, h: 4, at: point(x: 0, y: 0))
+first none true
+5 set false true true
+102 304 5678
+Player(box: rect(w: 3, h: 3, at: point(x: 0, y: 0)), lives: 3) 22 true 2
+{"a": rect(w: 4, h: 4, at: point(x: 0, y: 0))} 16
+9
+25 0
+nothing
+Two(a: rect(w: 1, h: 1, at: point(x: 0, y: 0)), b: rect(w: 2, h: 2, at: point(x: 0, y: 0)))
+36
+505
+101
+true true true false true 2
+true 1 t true
+true true 20
+{true: 2}
+7200
+false true 1
