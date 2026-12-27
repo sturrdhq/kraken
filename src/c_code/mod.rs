@@ -109,12 +109,13 @@ impl From<String> for Problem {
     }
 }
 
-/// Builds the C parts of a program, or finds them in the cache. For a program without `extern "C"`, there are none.
+/// Builds the C parts of a program, or finds them in the cache. Without `extern "C"`, these are only the files that
+/// `kraken.toml` names, because they can also do something by themselves.
 pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, release: bool) -> Result<CParts, Problem> {
-    if registry.c_functions.is_empty() && registry.c_structs.is_empty() {
+    let settings = settings_of(project)?;
+    if settings.sources.is_empty() && registry.c_functions.is_empty() && registry.c_structs.is_empty() {
         return Ok(CParts::default());
     }
-    let settings = settings_of(project)?;
     let used = functions_used(module, registry);
     let files = compare::files(project, registry, &used);
     let functions = files.iter().flat_map(compare::CFile::functions_used).collect();

@@ -114,6 +114,19 @@ fn every_kind_of_c_function_can_be_called() {
     }
 }
 
+/// A C file can do something by itself, and a mistake in it is one in any case.
+#[test]
+fn c_files_are_built_without_an_extern_block() {
+    let project = Project::with_library("fn main() { print(\"from Kraken\") }\n");
+    let starts = "#include <stdio.h>\n__attribute__((constructor)) static void starts(void) { puts(\"from C\"); fflush(stdout); }\n";
+    project.write("c/store.c", starts);
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.run(&["run", mode]), "from C\nfrom Kraken\n", "{mode}");
+    }
+    project.write("c/store.c", "nonsense\n");
+    assert!(project.build_error(&[]).contains("could not build the C file `c/store.c`"));
+}
+
 /// C has other rules than Kraken for the byte of a `bool`.
 #[test]
 fn a_bool_from_c_is_true_or_false() {
