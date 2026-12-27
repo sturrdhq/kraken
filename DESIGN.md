@@ -1215,6 +1215,19 @@ fn main() {
 - **`recv`** waits for a value, `try_recv` doesn't, and `recv_timeout` waits for some time. All three give a `T?`. After a `none`, `has_ended()` says whether more can come. Once it is `true`, it stays `true`.
 - A value in a channel can't have a pointer to something else, as for every value that goes to another task.
 
+### Who loses something when the web server is full (`std/http`)
+
+Answers that visitors read too slowly wait in memory, up to `max_waiting_bytes` for all together. If a new one needs room, somebody who has shown no progress loses theirs, and their connection ends. If nobody can lose something, the new one gets a `503`.
+
+The server can't see for sure who reads. The system reports only in steps of up to 1 to 2 MB what somebody has read, so an honest slow download can look silent for many seconds. The rule therefore looks at sizes. What waits is in 16 groups, each for sizes up to twice as large as the one before. For a new answer:
+
+1. After 2 seconds without progress, somebody in the same group can lose something, or in a group that needs at least as much memory as that one with the new answer. The group that needs the most is first.
+2. If there is nobody like that, somebody in any other group can, but only after 10 seconds.
+
+So those who fill the memory with many answers of one size can't push out a single slow download with their next one, and silent visitors don't keep others out while somebody reads in the largest group.
+
+**What this can't prevent.** Somebody who wants to cut off slow downloads can still do that. They fill the memory with several sizes, so that each group needs less than the download, and come again before 2 seconds are over. The same happens if they fill it in one size, and anybody else asks for an answer of another size. In a test with a limit of 20 MB, about 150 connections in 8 seconds were enough. What `Response.shared_file` sends doesn't count for the limit and can't be lost like this, so it is the right way for large downloads.
+
 ### Modules (`import` and `pub`)
 
 A program can be split over files and folders. Each part is a module, and nothing in it is visible outside until it is marked `pub`.

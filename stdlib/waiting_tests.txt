@@ -41,18 +41,19 @@ test "a slow download stays when the others have been silent, and they lose some
     }
 }
 
-test "a slow download stays while others come again and again" {
+test "a slow download stays for 10 seconds while others come again and again" {
     let mut waiting = full(0)
     // Each of them leaves after 1.9 seconds, and another one comes.
-    for round in 1..100 {
-        let now_ms = round * 1900
+    for now_ms in [1900, 3800, 5700, 7600, 9500] {
         for place in SIZES + 1..SIZES + 50 {
             forget(&mut waiting, place)
             assert(comes(&mut waiting, 241_000, now_ms, now_ms).dropped.len() == 0)
         }
-        assert(comes(&mut waiting, 241_000, now_ms + 1899, now_ms + 1899).place == 0)
-        assert(waiting.entries[SIZES].size == 8_000_000)
+        assert(comes(&mut waiting, 241_000, now_ms + 499, now_ms + 499).place == 0)
     }
+    assert(waiting.entries[SIZES].size == 8_000_000)
+    assert(comes(&mut waiting, 241_000, 10000, 10000).dropped.len() == 1)
+    assert(waiting.entries[SIZES].size == 0)
 }
 
 test "somebody who needs the most alone loses their place after 2 seconds" {
@@ -61,5 +62,40 @@ test "somebody who needs the most alone loses their place after 2 seconds" {
     for _ in 0..30 { assert(comes(&mut waiting, 241_000, 0, 0).place != 0) }
     assert(comes(&mut waiting, 1_000_000, 1999, 1999).place == 0)
     assert(comes(&mut waiting, 1_000_000, 2000, 2000).place != 0)
+    assert(waiting.entries[SIZES].size == 0)
+}
+
+test "silent ones in smaller groups don't keep others out while somebody reads in the largest group" {
+    let mut waiting = Waiting.new(20_000_000)
+    assert(comes(&mut waiting, 9_500_000, 1999, 1999).place == SIZES)
+    // Each of these groups needs about 3 MB.
+    for _ in 0..12 { assert(comes(&mut waiting, 230_000, 0, 1999).place != 0) }
+    for _ in 0..4 { assert(comes(&mut waiting, 900_000, 0, 1999).place != 0) }
+    assert(comes(&mut waiting, 3_600_000, 0, 1999).place != 0)
+    assert(comes(&mut waiting, 1_000_000, 1999, 1999).place == 0)
+    let entered = comes(&mut waiting, 1_000_000, 2000, 2000)
+    assert(entered.place != 0)
+    // One of the same size went, because its group needs the most now.
+    assert(entered.dropped.len() == 1)
+    assert(waiting.entries[SIZES].size == 9_500_000)
+    assert(waiting.entries[SIZES + 13].size == 0)
+}
+
+test "a group that needs less than the one of the new load loses something only after 10 seconds" {
+    let mut waiting = Waiting.new(20_000_000)
+    for _ in 0..2 { assert(comes(&mut waiting, 6_000_000, 60000, 60000).place != 0) }
+    for _ in 0..30 { assert(comes(&mut waiting, 240_000, 50001, 60000).place != 0) }
+    // With the new one, those of 6 MB would need 18 MB, and the small ones need 7.2 MB.
+    assert(comes(&mut waiting, 6_000_000, 60000, 60000).place == 0)
+    // One of 1 MB would need less than the small ones.
+    assert(comes(&mut waiting, 1_000_000, 60000, 60000).dropped.len() == 1)
+    assert(comes(&mut waiting, 6_000_000, 60001, 60001).dropped.len() == 25)
+}
+
+/// Not good, but no rule here can tell them apart: a slow download can look as silent as somebody who reads nothing.
+test "a slow download is lost if others fill the memory in one size, and somebody asks for another size" {
+    let mut waiting = full(1000)
+    assert(comes(&mut waiting, 1_000_000, 1999, 1999).place == 0)
+    assert(comes(&mut waiting, 1_000_000, 2000, 2000).dropped.len() == 1)
     assert(waiting.entries[SIZES].size == 0)
 }
