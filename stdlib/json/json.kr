@@ -157,7 +157,8 @@ pub struct Member {
 /// ```
 ///
 /// `encode` can give anything that has JSON: a text, a number, a list, another struct, a `Json`. `decode` takes the
-/// same type, or a `&str` for a text. For a type with many values, see `ListOf` and `Items`.
+/// same type, or a `&str` for a text. Without `fails str`, it can't go wrong. For a type with many values, see `ListOf`
+/// and `Items`.
 pub trait Codable {
     fn fields() -> [&str: [Field]]
 }
@@ -176,6 +177,7 @@ pub enum Field {
     Omit
     /// Not written if it is `none`.
     OmitNone
-    /// Not written if it is `none`, or an empty text, list or map. If it is missing in the text, it is read as empty.
+    /// Not written if it is `none`, or an empty text, list or map. If it is missing in the text, it is read as empty. It is
+    /// also for a struct with `fn new()` and `fn is_empty(&self) -> bool`, such as a `Set`.
     OmitEmpty
 }
