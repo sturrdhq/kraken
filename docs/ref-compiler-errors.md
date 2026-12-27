@@ -2707,7 +2707,7 @@ error: `catch_panic` can't take a function that can fail
   = help: call it in another function that handles the failure, and catch the panics of that one
 ```
 
-**Fix:** Write a function around it that handles the error.
+**Fix:** Handle the error in a closure: `sync.catch_panic(|| load(1) else 0)`.
 
 ## Modules
 

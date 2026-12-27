@@ -26,7 +26,7 @@ When `main` ends, the program ends, also if tasks still run. [`wait_all`](std-sy
 
 A task is light. By default, 16,384 can be alive at once, and another `spawn` waits until one of them ends. [`set_task_limit`](std-sync.md#set_task_limit) changes the number.
 
-`spawn1`, `spawn2` and `spawn3` do the same with a function and its values: `sync.spawn1(greet, "Ada")`.
+`spawn1`, `spawn2` and `spawn3` do the same with a function and its values: `sync.spawn1(greet, "Ada")`. But they give no task to wait for, so they are for functions without a result.
 
 ## Get a result
 

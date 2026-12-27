@@ -95,6 +95,8 @@ fn main() {
 
 If you still need the value outside, give the task a `.copy()` or a [`Shared`](#shared-1).
 
+Only `spawn` and `spawn_os` give a task to wait for. `spawn1`, `spawn2` and `spawn3` don't.
+
 ## Change a value from several tasks
 
 ```kraken

@@ -141,7 +141,9 @@ Checks the version, `clang` and the library, and builds and runs a small program
 
 ## The cache
 
-Parts of a program that are already compiled are in `~/.cache/kraken`, so the next build is faster. The folder stays at about 1 GB: what no build has used for 5 days is deleted, and then the oldest files. You can delete it at any time.
+Parts of a program that are already compiled are in `~/.cache/kraken`, so the next build is faster. The folder stays at about 1 GB: what no build has used for 5 days is deleted, and then the oldest files. Files from the last hour stay, so many large builds in a row can go over it for a while. You can delete the folder at any time.
+
+If `XDG_CACHE_HOME` is set, the folder is `$XDG_CACHE_HOME/kraken`.
 
 ## kraken lsp
 

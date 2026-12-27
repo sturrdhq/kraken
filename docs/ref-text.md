@@ -56,7 +56,7 @@ fn main() {
 - **Only text.** Lists, maps and structs need a `.copy()`, because theirs can be large. So does a `&str?` for a `str?`.
 - **Without a type, text in quotes is a `&str`:** `let x = "a"` and `["a", "b"]`. For text that changes later, write `let mut out = str("")` or `let mut out: str = ""`. For a list, `let names: [str] = ["Ada", "Grace"]`.
 - **Nothing is copied if the text is only read,** as in `name == "Ada"` and `ages["Ada"]`.
-- `str(word)` does the same, and works everywhere. The [linter](tool-lint.md#needless-copy) says where a copy isn't needed.
+- `str(word)` does the same, and works everywhere. If a copy that is made by itself isn't needed, the [linter](tool-lint.md#needless-copy) says so.
 
 ## Literals
 
