@@ -11,6 +11,8 @@ pub struct Program {
     pub items: Vec<Item>,
     /// Every length in the items that is made of constants, for the checker.
     pub lengths: Vec<Arc<ConstLen>>,
+    /// Where each file starts, for a program that is put together from all its files.
+    pub file_starts: Vec<usize>,
 }
 
 /// `import "net/http" as web`, `import Client from "http"` or
@@ -194,7 +196,8 @@ pub struct ConstDecl {
     pub is_pub: bool,
     pub name: Ident,
     pub ty: Option<TypeExpr>,
-    pub value: Expr,
+    /// Nothing for a constant of C: only its header knows the value.
+    pub value: Option<Expr>,
     pub span: Span,
 }
 
@@ -210,8 +213,19 @@ pub struct StructDecl {
     /// Functions written inside the declaration, after the fields.
     pub methods: Vec<FnDecl>,
     pub span: Span,
-    /// `struct sqlite3` inside `extern "C"`: only C knows what is in it.
-    pub is_c: bool,
+    /// Set for a struct inside `extern "C"`.
+    pub c: Option<CStruct>,
+}
+
+/// What only a struct of C has.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CStruct {
+    /// It is written with `{ .. }`. Without that, only C knows what is in it.
+    pub has_fields: bool,
+    /// `union`: all fields are in the same place.
+    pub is_union: bool,
+    /// The `..` at the end: C has more fields than these.
+    pub more: Option<Span>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1050,6 +1064,8 @@ pub enum Pattern {
         qualifier: Option<Ident>,
         name: Ident,
         bindings: Vec<Ident>,
+        /// The full name of a constant with this name, if that isn't just `name`. See `Pattern::constant`.
+        constant: Option<String>,
         span: Span,
     },
 }
@@ -1058,6 +1074,15 @@ impl Pattern {
     pub fn span(&self) -> Span {
         match self {
             Pattern::Wildcard(span) | Pattern::Literal { span, .. } | Pattern::Variant { span, .. } => *span,
+        }
+    }
+
+    /// The full name of the constant that this is, unless the `when` is about an enum. There may be no such constant.
+    pub fn constant(&self) -> Option<&str> {
+        match self {
+            Pattern::Variant { constant: Some(name), .. } => Some(name),
+            Pattern::Variant { qualifier: None, name, bindings, .. } if bindings.is_empty() => Some(&name.name),
+            _ => None,
         }
     }
 }
@@ -1328,7 +1353,9 @@ fn fmt_const(out: &mut String, c: &ConstDecl, indent: usize) {
         None => String::new(),
     };
     writeln!(out, "{}Const {}{ty}", fmt_pub(c.is_pub), c.name.name).unwrap();
-    fmt_expr(out, &c.value, indent + 1);
+    if let Some(value) = &c.value {
+        fmt_expr(out, value, indent + 1);
+    }
 }
 
 fn fmt_pub(is_pub: bool) -> &'static str {
