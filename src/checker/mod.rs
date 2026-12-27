@@ -821,6 +821,9 @@ struct FnChecker<'a> {
     params: Vec<closures::Params>,
     /// The closures around what is being checked, the innermost one last.
     closures: Vec<closures::Around>,
+    /// What a closure has to fit in a call of a generic function, as far as that is known. None if the function doesn't
+    /// take a closure there.
+    closure_types: HashMap<Span, Option<Type>>,
     /// Where the `*f` of a `&*f` or `&mut *f` is that is being checked, and whether it is a `&mut`.
     lends_closure: Option<(bool, Span)>,
     /// The state each loop settled on when it was last checked, by where its body starts.
@@ -922,6 +925,7 @@ impl<'a> FnChecker<'a> {
             new_values: 0,
             params: vec![closures::Params { first: 0, count: decl.params.len() }],
             closures: Vec::new(),
+            closure_types: HashMap::new(),
             lends_closure: None,
         };
 
