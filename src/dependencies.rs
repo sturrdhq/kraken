@@ -117,9 +117,17 @@ pub fn remove(project: &Manifest, words: &[String], allowed: &Allowed) -> Result
     for word in words {
         find(project, word)?;
     }
-    let wanted: Vec<Dependency> = project.dependencies.iter().filter(|one| !words.contains(&one.name)).cloned().collect();
+    let (gone, wanted): (Vec<_>, Vec<_>) = project.dependencies.iter().cloned().partition(|one| words.contains(&one.name));
     let edit = |text: &str| words.iter().try_fold(text.to_string(), |text, word| edit::remove(&text, word));
-    change(project, &wanted, edit, "remove the line by hand, and then run `kraken add`", &Known::new(), allowed)
+    let mut said = change(project, &wanted, edit, "remove the line by hand, and then run `kraken add`", &Known::new(), allowed)?;
+    // A folder isn't in the lock, and a library that another one still needs stays there.
+    let is_said = |one: &Dependency| match &one.from {
+        From::Git(address, _) => said.iter().any(|line| line.starts_with(&format!("removed {} ", address.key()))),
+        From::Folder(_) => false,
+    };
+    let more: Vec<String> = gone.iter().filter(|one| !is_said(one)).map(|one| format!("removed {}", one.name)).collect();
+    said.splice(0..0, more);
+    Ok(said)
 }
 
 /// Raises libraries to the newest version of their line, such as 1.x.
