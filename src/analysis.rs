@@ -3417,7 +3417,12 @@ impl Walker {
             Item::Test(t) => return self.test_body(t),
             Item::Extern(block) => return block.items.iter().for_each(|item| self.item(item)),
             Item::Trait(t) => {
-                let params: Vec<Ident> = t.type_params.iter().cloned().chain([self_param(t)]).collect();
+                let params: Vec<Ident> = t
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .chain([self_param(t)])
+                    .collect();
                 self.with_type_params(t.span, &params, |walker| {
                     t.functions.iter().for_each(|f| walker.function_of_trait(f));
                 });

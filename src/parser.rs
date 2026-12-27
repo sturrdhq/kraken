@@ -963,7 +963,14 @@ impl<'a> Parser<'a> {
             Ok(f)
         })?;
         let span = public.unwrap_or(word).merge(end);
-        Ok(TraitDecl { is_pub: public.is_some(), name, type_params, functions, seen_in: None, span })
+        Ok(TraitDecl {
+            is_pub: public.is_some(),
+            name,
+            type_params,
+            functions,
+            seen_in: None,
+            span,
+        })
     }
 
     /// Parses `impl Shape for Circle { ... }`.

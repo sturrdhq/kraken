@@ -2382,7 +2382,9 @@ impl<'a> FnChecker<'a> {
         let by_hand = "handle the error here with `else err { ... }`";
         let written = |ty: &Type| crate::names::as_written(&ty.to_string(), crate::names::module_of(&self.fn_name));
         match (from, to) {
-            (Type::Str, Type::StrView) => "write `fails str`: a `&str` would point into a text that is gone".to_string(),
+            (Type::Str, Type::StrView) => {
+                "write `fails str`: a `&str` would point into a text that is gone".to_string()
+            }
             (Type::Optional(_), Type::Str) => by_hand.to_string(),
             (Type::Struct(_) | Type::Enum(_), Type::Str) if !is_param(from) => {
                 let from = written(from);

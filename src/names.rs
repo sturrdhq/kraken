@@ -91,7 +91,8 @@ fn open_traits(program: &mut Program, opened: BTreeMap<String, TypeExpr>) {
         let mut t = from.clone();
         t.name.name = name;
         for param in std::mem::take(&mut t.type_params) {
-            let types = t.functions.iter_mut().flat_map(|f| f.params.iter_mut().map(|p| &mut p.ty).chain(&mut f.return_type));
+            let types =
+                t.functions.iter_mut().flat_map(|f| f.params.iter_mut().map(|p| &mut p.ty).chain(&mut f.return_type));
             types.for_each(|written| written.replace(&param.name, &ty));
         }
         Item::Trait(t)

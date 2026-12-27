@@ -127,10 +127,15 @@ mod tests {
 
     /// Local 0 is asked for, 1 is the condition, 2 and 3 are other values.
     fn found(blocks: Vec<(Vec<IrInst>, IrTerm)>) -> bool {
+        let f = function(blocks);
+        let all = f.blocks.iter().map(|block| block.id).collect();
+        written_before_read(&f, &all, &HashSet::from([0])).contains(&0)
+    }
+
+    fn function(blocks: Vec<(Vec<IrInst>, IrTerm)>) -> IrFunction {
         let blocks: Vec<IrBlock> =
             blocks.into_iter().enumerate().map(|(id, (insts, term))| IrBlock { id, insts, term }).collect();
-        let all = blocks.iter().map(|block| block.id).collect();
-        let f = IrFunction {
+        IrFunction {
             name: "f".to_string(),
             params: Vec::new(),
             return_type: Type::Void,
@@ -138,8 +143,7 @@ mod tests {
             locals: Vec::new(),
             blocks,
             loop_regions: Vec::new(),
-        };
-        written_before_read(&f, &all, &HashSet::from([0])).contains(&0)
+        }
     }
 
     fn write() -> IrInst {
@@ -193,6 +197,26 @@ mod tests {
             (vec![write(), read(), write_field()], IrTerm::Jump(1)),
             (vec![], IrTerm::Return(None)),
         ]));
+    }
+
+    #[test]
+    fn a_value_for_the_way_out_is_declared_there() {
+        let is_later = |blocks| declared_later(&function(blocks), &HashSet::from([0, 1, 2, 3])).contains(&0);
+        let call = || IrInst::Call { dst: Some(0), callee: IrCallee::Function("g".to_string()), args: Vec::new() };
+        let fail = || IrInst::MakeErr { dst: 0, err: 2, res_ty: Type::Void };
+        let leave = || IrTerm::Return(Some(0));
+        assert!(is_later(vec![(vec![call(), read()], IrTerm::Return(None))]));
+        assert!(is_later(vec![(vec![], split(1, 2)), (vec![fail()], leave()), (vec![], IrTerm::Return(None))]));
+        assert!(is_later(vec![(vec![call(), borrow(), write_field()], leave())]));
+        // The function goes on after it, maybe in a loop.
+        assert!(!is_later(vec![(vec![call(), read()], IrTerm::Jump(1)), (vec![], IrTerm::Return(None))]));
+        // Another block or something before it needs the value too.
+        assert!(!is_later(vec![(vec![read()], split(1, 2)), (vec![call()], leave()), (vec![], IrTerm::Return(None))]));
+        assert!(!is_later(vec![(vec![read(), call()], leave())]));
+        assert!(!is_later(vec![(vec![], split(1, 2)), (vec![call()], leave()), (vec![], leave())]));
+        // It is written twice.
+        assert!(!is_later(vec![(vec![call(), read(), call()], leave())]));
+        assert!(!is_later(vec![(vec![], split(1, 2)), (vec![call()], leave()), (vec![fail()], leave())]));
     }
 
     #[test]

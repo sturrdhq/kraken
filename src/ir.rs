@@ -7,8 +7,9 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TEXT_OF, TextOp, Type, TypeRegistry,
-    has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected, pointee_expected, version_name,
+    ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TEXT_OF, TextOp, Type,
+    TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected, pointee_expected,
+    version_name,
 };
 
 pub type LocalId = usize;
@@ -4338,11 +4339,7 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     let fn_res_ty = self.fn_result_type();
                     let out_err = self.new_local("_prop_err", fn_res_ty.clone());
-                    self.emit(IrInst::MakeErr {
-                        dst: out_err,
-                        err: err_val,
-                        res_ty: fn_res_ty,
-                    });
+                    self.emit(IrInst::MakeErr { dst: out_err, err: err_val, res_ty: fn_res_ty });
                     self.emit_cleanups_down_to(0);
                     self.terminate(IrTerm::Return(Some(out_err)));
                 }
