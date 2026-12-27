@@ -202,6 +202,142 @@ fn a_test_and_another_file_have_their_names() {
     }
 }
 
+/// A closure in a test has the name of the test, wherever that is in its own name.
+#[test]
+fn closures_in_a_test_have_its_name() {
+    let folder = Folder::new();
+    let program = r#"import "std/sync"
+fn pick(xs: &[int], i: int) -> int { return xs[@index@i] }
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { @f@f(x) } }
+fn main() {}
+test "one" {}
+test "a::b, test#0" {
+    let xs = [5]
+    @catch@sync.catch_panic(|| @caught@pick(&xs, 1))
+    let task = sync.spawn(|| @task@pick(&[1, 2], 2))
+    print(sync.wait_all(10000))
+    @each@each(&xs, |x| { print(@inner@pick(&xs, x)) })
+}
+"#;
+    let wanted = r#"index 1, len 1
+  --> @index@
+     in pick
+     called by closure 1 in test "a::b, test#0" at @caught@
+     called by test "a::b, test#0" at @catch@
+index 2, len 2
+  --> @index@
+     in pick
+     called by task 1 in test "a::b, test#0" at @task@
+index 5, len 1
+  --> @index@
+     in pick
+     called by closure 2 in test "a::b, test#0" at @inner@
+     called by each for closure 2 in test "a::b, test#0" at @f@
+     called by test "a::b, test#0" at @each@
+"#;
+    let (program, wanted) = with_places(program, wanted);
+    folder.write("main.kr", &program);
+    for mode in MODES {
+        let (out, err) = folder.kraken(&folder.0.join("cache"), &["test", mode, "main.kr"]);
+        let lines = |text: &str| text.lines().map(|line| line.trim().to_string()).collect::<Vec<_>>().join("\n");
+        let shown = lines(&(out + &err)).replace("kraken panic: list index out of bounds: ", "");
+        assert!(shown.contains(&lines(&wanted)), "{mode}: {shown}");
+    }
+}
+
+/// The body of a closure is a function too. What starts the task or catches the crash is not in the list.
+#[test]
+fn closures_of_tasks_and_of_catch_panic_are_in_the_list() {
+    let program = r#"import "std/sync"
+
+struct Note {
+    items: [int],
+    pub auto fn close(self) { print(self.items[@close@7]) }
+}
+
+fn pick(xs: &[int], i: int) -> int { return xs[@index@i * 2] }
+fn half(xs: &[int], n: int) -> int {
+    let got = @pick@pick(xs, n)
+    return got / 2
+}
+fn may(xs: &[int], n: int) -> int fails str {
+    if n > 100 { fail "too large" }
+    return @half@half(xs, n) + 1
+}
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { @f@f(x) } }
+
+fn main() {
+    let xs = [1, 2, 3]
+    let n = 4
+    let first = xs.copy()
+    sync.spawn(|| @task@half(&first, n) + 1)
+    print(sync.wait_all(10000))
+    let second = xs.copy()
+    sync.spawn_os(|| {
+        let more = @thread@half(&second, n + 1)
+        print(more)
+    })
+    print(sync.wait_all(10000))
+    let third = xs.copy()
+    let failing = sync.spawn(|| try @fails@may(&third, n + 2))
+    print(sync.wait_all(10000))
+    print(@caught@sync.catch_panic(|| @in_caught@half(&xs, n + 3)).is_some())
+    let gone = xs.copy()
+    print(@given@sync.catch_panic(|| {
+        let mine = gone
+        @in_given@half(&mine, n + 4)
+    }).is_some())
+    print(@nested@sync.catch_panic(|| {
+        @each@each(&xs, |x| {
+            print(@in_each@half(&xs, x + 8))
+        })
+    }))
+    print(@waits@sync.catch_panic(|| {
+        let mine = [1, 2]
+        sync.spawn(|| @waited@half(&mine, 10)).@wait@wait()
+    }).is_some())
+    // A crash in a `close` that runs by itself ends the program.
+    let note = Note(items: [n])
+    sync.spawn(|| {
+        let mine = note
+        print(mine.items[0])
+    })
+    print(sync.wait_all(10000))
+}
+"#;
+    let from_half = |index: usize, len: usize| {
+        let place = "  --> @index@\n     in pick\n     called by half at @pick@\n";
+        format!("kraken panic: list index out of bounds: index {index}, len {len}\n{place}")
+    };
+    let wanted = [
+        from_half(8, 3) + "     called by task 1 in main at @task@\n",
+        from_half(10, 3) + "     called by task 2 in main at @thread@\n",
+        from_half(12, 3) + "     called by may at @half@\n     called by task 3 in main at @fails@\n",
+        from_half(14, 3) + "     called by closure 1 in main at @in_caught@\n     called by main at @caught@\n",
+        from_half(16, 3) + "     called by closure 2 in main at @in_given@\n     called by main at @given@\n",
+        from_half(18, 3)
+            + "     called by closure 1 in closure 3 in main at @in_each@
+     called by each for closure 1 in closure 3 in main at @f@
+     called by closure 3 in main at @each@
+     called by main at @nested@
+",
+        from_half(20, 2)
+            + "     called by task 1 in closure 4 in main at @waited@
+kraken panic: the task that this waits for has crashed
+  --> @wait@
+     in closure 4 in main
+     called by main at @waits@
+",
+        "kraken panic: list index out of bounds: index 7, len 1
+  --> @close@
+     in Note.close
+     called by task 4 in main
+"
+        .to_string(),
+    ];
+    check(program, &wanted.concat());
+}
+
 /// 200 calls of two functions that call each other. In the middle, they are only counted.
 #[test]
 fn a_long_list_is_cut_in_the_middle() {

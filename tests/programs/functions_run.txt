@@ -266,7 +266,7 @@ fn change(r: &mut R) -> int {
     return 0
 }
 
-fn change_it(f: &mut fn(int) -> int) -> int {
+fn change_it(f: &mut (fn(int) -> int)) -> int {
     *f = two
     return 0
 }

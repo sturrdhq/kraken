@@ -289,7 +289,7 @@ fn nothing_here_with[S](_state: &S, _request: &Request) -> Response {
     return Response.error(Status.NotFound)
 }
 
-fn answer_with_function(handler: &fn(&Request) -> Response, request: &mut Request) -> Response {
+fn answer_with_function(handler: &(fn(&Request) -> Response), request: &mut Request) -> Response {
     return handler(request)
 }
 

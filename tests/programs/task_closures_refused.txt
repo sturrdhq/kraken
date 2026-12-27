@@ -1,0 +1,993 @@
+// Programs with a wrong `sync.spawn(|| ..)`, each with the first error and its help after `//>`.
+=== behind_text
+import "std/sync"
+struct Item { name: str, id: int }
+fn main() {
+    let items = [Item(name: str("a"), id: 1)]
+    for item in items {
+        sync.spawn(|| { print(item.name, item.id) })
+    }
+}
+//> this closure can't take `item.name` along
+//> make a copy first: `let name = item.name.copy()`
+
+=== borrow
+import "std/sync"
+fn show(text: &str) {
+    sync.spawn(|| { print(text) })
+}
+fn main() {
+    show("a")
+    let list = [1, 2]
+    let p = &list
+    sync.spawn(|| { print(p.len()) })
+}
+//> this closure can't take `text` along
+//> make a text of its own first: `let text = str(text)`
+
+=== borrowed_before
+import "std/sync"
+fn main() {
+    let text = str("abc")
+    let p = &text
+    let t = sync.spawn(|| text.len())
+    print(p)
+    print(t.wait())
+}
+//> cannot move `text` while it is borrowed
+//> finish using `p` before moving `text`
+
+=== changed_borrowed
+import "std/sync"
+fn main() {
+    let mut n = 1
+    let p = &mut n
+    let t = sync.spawn(|| n + 1)
+    *p = 5
+    print(t.wait())
+}
+//> cannot use `n` while it is mutably borrowed
+//> finish using `p` before using `n`
+
+=== count_copy
+import "std/sync"
+fn main() {
+    let mut n = 0
+    let t = sync.spawn(|| { n += 1 })
+    t.wait()
+    print(n)
+}
+//> this closure can't change `n`, because it has a copy of it
+//> give the new value back as the result of the closure
+
+=== empty_list
+import "std/sync"
+fn main() {
+    let t = sync.spawn(|| [])
+    print(t.wait())
+}
+//> nothing says what type this closure gives
+//> give the value a type first: `let items: [int] = []`
+
+=== gives_away_twice
+import "std/sync"
+fn eat(text: str) {}
+fn main() {
+    let text = str("abc")
+    sync.spawn(|| {
+        eat(text)
+        eat(text)
+    })
+}
+//> `text` was already moved
+//> borrow it with `&text`, or copy it with `text.copy()`
+
+=== gives_borrow
+import "std/sync"
+fn main() {
+    let text = str("abc")
+    let t = sync.spawn(|| text.slice(0, 1))
+    print(t.wait())
+    let u = sync.spawn(|| "a")
+    print(u.wait())
+}
+//> a task can't give a `&str?`
+//> make it a `str?`: a text of its own is `str("..")`
+
+=== in_each
+import "std/sync"
+fn twice(f: &fn()) { f(); f() }
+fn main() {
+    let text = str("abc")
+    twice(|| { sync.spawn(|| { print(text) }) })
+}
+//> this closure can't give `text` away
+//> use a pointer to it, or a `.copy()`
+
+=== in_loop
+import "std/sync"
+fn main() {
+    let text = str("a")
+    for i in 0..3 {
+        sync.spawn(|| { print(text, i) })
+    }
+}
+//> `text` may have already been moved
+//> borrow it with `&text`, or copy it with `text.copy()`
+
+=== later_use
+import "std/sync"
+fn main() {
+    let text = str("a")
+    let t = sync.spawn(|| text.len())
+    print(text)
+    print(t.wait())
+}
+//> `text` was already moved
+//> give the closure a copy, made before it: `let own = text.copy()`
+
+=== lost_error
+import "std/sync"
+fn save() fails str { fail str("no") }
+fn main() {
+    sync.spawn(|| try save())
+}
+//> nobody would see the error of this task
+//> keep the task and write `try task.wait()`, or handle the error inside of the task
+
+=== moved_part
+import "std/sync"
+struct User { name: str, tag: str }
+fn eat(user: User) {}
+fn main() {
+    let user = User(name: str("a"), tag: str("b"))
+    let t = sync.spawn(|| user.name.len())
+    print(user.tag)
+    eat(user)
+    print(t.wait())
+}
+//> cannot use `user` because `user.name` was moved out of it
+//> give the closure a copy, made before it: `let own = user.name.copy()`
+
+=== not_mut
+import "std/sync"
+fn main() {
+    let list = [1]
+    let t = sync.spawn(|| { list.push(2); list })
+    print(t.wait())
+}
+//> cannot call `.push()` on `list` because it is not mutable
+
+=== params
+import "std/sync"
+fn main() {
+    let t = sync.spawn(|x: int| x + 1)
+    print(t.wait())
+}
+//> the closure of a task has no parameters
+//> write `|| ..`: it can use the variables around it
+
+=== two_types
+import "std/sync"
+fn main() {
+    let a = true
+    let t = sync.spawn(|| {
+        if a { return 1 }
+        return "b"
+    })
+    print(t.wait())
+}
+//> type mismatch: expected `i64`, found `&str`
+
+=== unhandled
+import "std/sync"
+fn save() fails str { fail str("no") }
+fn main() {
+    sync.spawn(|| save())
+}
+//> unhandled error from `save`
+//> handle the error with `else err { ... }`
+
+=== part_changed
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let mut u = user()
+    let t = sync.spawn(|| { u.age += 1 })
+    t.wait()
+    print(u.age)
+}
+//> this closure can't change `u.age`, because it has a copy of it
+//> give the new value back as the result of the closure
+
+=== view
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let s = str("a")
+    let v = View(text: &s, n: 1)
+    let t = sync.spawn(|| v.text.len())
+    print(t.wait())
+}
+//> this closure can't take `v.text` along
+//> make a text of its own first: `let text = str(v.text)`
+
+=== view_whole
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let s = str("a")
+    let v = View(text: &s, n: 1)
+    sync.spawn(|| { print(v) })
+}
+//> this closure can't take `v` along
+//> let it use a value without pointers, such as a copy
+
+=== assign_later
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let mut s = str("a")
+    sync.spawn(|| { s = str("b") })
+    print(s)
+}
+//> `s` was already moved
+//> give the closure a copy, made before it: `let own = s.copy()`
+
+=== assign_moved
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let mut s = str("a")
+    eat(s)
+    sync.spawn(|| { s = str("b") })
+}
+//> `s` was already moved
+//> borrow it with `&s`, or copy it with `s.copy()`
+
+=== part_gone
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let u = user()
+    eat(u.name)
+    sync.spawn(|| { eat_user(u) })
+}
+//> cannot use `u` because `u.name` was moved out of it
+//> borrow `u.name` with `&`, or copy it with `.copy()` instead
+
+=== closer_field
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let f = File(path: str("a"), id: 1)
+    sync.spawn(|| { eat(f.path) })
+}
+//> cannot move a field out of `File` because it has `auto fn close(self)`
+//> borrow it with `&`, copy it with `.copy()`, or use `replace(...)`
+
+=== closer_field_later
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let f = File(path: str("a"), id: 1)
+    sync.spawn(|| { print(f.path) })
+    print(f.id)
+}
+//> `f` was already moved
+//> the closure owns it now: use it in there, or give it back as the result
+
+=== two_tasks
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let s = str("a")
+    let a = sync.spawn(|| s.len())
+    let b = sync.spawn(|| s.len())
+    print(a.wait() + b.wait())
+}
+//> `s` was already moved
+//> give the closure a copy, made before it: `let own = s.copy()`
+
+=== break_out
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    while true {
+        sync.spawn(|| { break })
+    }
+}
+//> `break` can't leave a closure
+//> `return` ends one call of the closure
+
+=== if_moved
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let s = str("a")
+    if s.len() == 1 { sync.spawn(|| { print(s) }) }
+    print(s)
+}
+//> `s` may have already been moved
+//> give the closure a copy, made before it: `let own = s.copy()`
+
+=== self_field
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+struct Shop {
+    name: str
+    fn go(&self) { sync.spawn(|| { print(self.name) }) }
+}
+fn main() { Shop(name: str("a")).go() }
+//> this closure can't take `self.name` along
+//> make a copy first: `let name = self.name.copy()`
+
+=== self_whole
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+struct Shop {
+    name: str
+    fn show(&self) { print(self.name) }
+    fn go(&self) { sync.spawn(|| self.show()) }
+}
+fn main() { Shop(name: str("a")).go() }
+//> this closure can't take `self` along
+//> make a copy first: `let own = self.copy()`
+
+=== outer_pointer
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let list = [str("a")]
+    let mut out: [&str] = []
+    sync.spawn(|| { out.push(&list[0]) })
+}
+//> this closure can't take `out` along
+//> make it a `[str]`: a text of its own is `str("..")`
+
+=== inner_uses_moved
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let s = str("a")
+    let t = sync.spawn(|| {
+        let i = sync.spawn(|| s.len())
+        print(s)
+        i.wait()
+    })
+    print(t.wait())
+}
+//> `s` was already moved
+//> give the closure a copy, made before it: `let own = s.copy()`
+
+=== inner_and_outer
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let s = str("a")
+    let t = sync.spawn(|| sync.spawn(|| s.len()).wait())
+    print(s)
+    print(t.wait())
+}
+//> `s` was already moved
+//> give the closure a copy, made before it: `let own = s.copy()`
+
+=== copy_in_inner
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let mut n = 1
+    let t = sync.spawn(|| {
+        sync.spawn(|| { n += 1 }).wait()
+        n
+    })
+    print(t.wait())
+}
+//> this closure can't change `n`, because it has a copy of it
+//> give the new value back as the result of the closure
+
+=== fixed_param
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn go(s: &str) -> sync.Task[usize] {
+    let x = s
+    return sync.spawn(|| x.len())
+}
+fn main() { print(go("a").wait()) }
+//> this closure can't take `x` along
+//> make a text of its own first: `let x = str(x)`
+
+=== fixed_maybe
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn go(s: &str, b: bool) -> sync.Task[usize] {
+    let mut x = "a"
+    if b { x = s }
+    return sync.spawn(|| x.len())
+}
+fn main() { print(go("a", true).wait()) }
+//> this closure can't take `x` along
+//> make a text of its own first: `let x = str(x)`
+
+=== fixed_field_not
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let own = str("abc")
+    let mut v = View(text: "abc", n: 1)
+    v.text = &own
+    print(sync.spawn(|| v.text.len()).wait())
+}
+//> this closure can't take `v.text` along
+//> make a text of its own first: `let text = str(v.text)`
+
+=== fixed_list
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn main() {
+    let own = str("abc")
+    let list = ["a", &own]
+    let x = list[0]
+    print(sync.spawn(|| x.len()).wait())
+}
+//> this closure can't take `x` along
+//> make a text of its own first: `let x = str(x)`
+
+=== param_list
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn go(list: &[str]) {
+    for x in list { sync.spawn(|| { print(x) }) }
+}
+fn main() { go(&[str("a")]) }
+//> this closure can't take `x` along
+//> make a text of its own first: `let x = str(x)`
+
+=== mut_ref
+import "std/sync"
+struct User { name: str, tag: str, age: int }
+struct File {
+    path: str
+    id: int
+    auto fn close(self) {}
+}
+struct View { text: &str, n: int }
+fn eat(s: str) {}
+fn eat_user(u: User) {}
+fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+fn go(n: &mut int) { sync.spawn(|| { *n = 1 }) }
+fn main() {
+    let mut n = 1
+    go(&mut n)
+}
+//> this closure can't take `*n` along
+//> make a copy first: `let own = n.copy()`
+
+=== branches_give_other_types
+import "std/sync"
+fn main() {
+    let k = 1
+    sync.spawn(|| {
+        if k == 1 { sync.spawn(|| 1) } else { sync.catch_panic(|| print(k)) }
+    }).wait()
+}
+//> branch types do not match: `std/sync.Task[i64]` vs `bool`
+//> if the closure gives nothing, write `return` after this
+
+=== a_return_with_and_without_a_value
+import "std/sync"
+fn main() {
+    let k = 1
+    let t = sync.spawn(|| { if k == 0 { return }; return 5 })
+}
+//> missing return value: expected `i64`
+
+=== two_types_for_one_result
+import "std/sync"
+
+fn main() {
+    sync.spawn[int, int](|| 1).wait()
+}
+//> `std/sync.spawn` takes 1 type argument, found 2
+
+=== the_first_error_cannot_hold_the_second
+import "std/sync"
+
+struct Io { code: int }
+
+impl Debug for Io {
+    fn string(&self) -> str { return f"code {self.code}" }
+}
+
+fn a(k: int) -> int fails str {
+    if k == 0 { fail str("a failed") }
+    return k
+}
+
+fn b(k: int) -> int fails Io {
+    if k == 1 { fail Io(code: k) }
+    return k
+}
+
+fn load(k: int) -> int fails str { return try sync.spawn(|| (try b(k)) + (try a(k))).wait() }
+
+fn main() {
+    for k in 0..3 { print(load(k) else e { print(e); continue }) }
+}
+//> `try` error type `str` does not match this closure's `fails Io`
+//> write `impl From[str] for Io { fn from(error: str) -> Self { ... } }`
+
+=== a_fail_after_another_error
+import "std/sync"
+
+struct Io { code: int }
+
+impl Debug for Io {
+    fn string(&self) -> str { return f"code {self.code}" }
+}
+
+fn a(k: int) -> int fails str {
+    if k == 0 { fail str("a failed") }
+    return k
+}
+
+fn b(k: int) -> int fails Io {
+    if k == 1 { fail Io(code: k) }
+    return k
+}
+
+fn load(k: int) -> int fails str {
+    return try sync.spawn(|| {
+        let n = try b(k)
+        if n == 0 { fail str("zero") }
+        return n
+    }).wait()
+}
+
+fn main() {
+    for k in 0..3 { print(load(k) else e { print(e); continue }) }
+}
+//> type mismatch: expected `Io`, found `str`
+
+=== an_error_that_points_at_a_parameter
+import "std/sync"
+
+struct Page { name: &str }
+
+fn fixed(k: int) -> int fails &str {
+    if k > 0 { fail "a fixed text" }
+    return k
+}
+
+fn plain() -> int fails &str { fail "plain" }
+
+fn part(s: &str) -> int fails &str { fail s }
+
+fn name(p: &Page) -> int fails &str from p.name { fail p.name }
+
+fn load(s: &str) -> int fails &str { return try sync.spawn(|| try part(s)).wait() }
+
+fn main() {}
+//> this closure can't take `s` along
+//> make a text of its own first: `let s = str(s)`
+
+=== an_error_that_points_at_what_the_task_owns
+import "std/sync"
+
+struct Page { name: &str }
+
+fn fixed(k: int) -> int fails &str {
+    if k > 0 { fail "a fixed text" }
+    return k
+}
+
+fn plain() -> int fails &str { fail "plain" }
+
+fn part(s: &str) -> int fails &str { fail s }
+
+fn name(p: &Page) -> int fails &str from p.name { fail p.name }
+
+fn main() {
+    let s = str("a")
+    sync.spawn(|| try part(&s)).wait() else e { print(e); return }
+}
+//> a task can't give a `&str`
+//> give a text of its own: `str(..)`
+
+=== an_error_with_a_pointer_in_a_struct
+import "std/sync"
+
+struct Page { name: &str }
+
+fn fixed(k: int) -> int fails &str {
+    if k > 0 { fail "a fixed text" }
+    return k
+}
+
+fn plain() -> int fails &str { fail "plain" }
+
+fn part(s: &str) -> int fails &str { fail s }
+
+fn name(p: &Page) -> int fails &str from p.name { fail p.name }
+
+fn main() {
+    let s = str("a")
+    let p = Page(name: &s)
+    sync.spawn(|| try name(&p)).wait() else e { print(e); return }
+}
+//> this closure can't take `p` along
+//> let it use a value without pointers, such as a copy
+
+=== an_error_that_points_at_a_local
+import "std/sync"
+
+struct Page { name: &str }
+
+fn fixed(k: int) -> int fails &str {
+    if k > 0 { fail "a fixed text" }
+    return k
+}
+
+fn plain() -> int fails &str { fail "plain" }
+
+fn part(s: &str) -> int fails &str { fail s }
+
+fn name(p: &Page) -> int fails &str from p.name { fail p.name }
+
+fn main() {
+    let t = sync.spawn(|| {
+        let s = str("a")
+        try part(&s)
+    })
+    t.wait() else e { print(e); return }
+}
+//> cannot propagate error with `try` because it may borrow a local variable
+//> handle the error here with `else err { ... }` instead
+
+=== a_fixed_text_or_a_parameter
+import "std/sync"
+
+struct Page { name: &str }
+
+fn fixed(k: int) -> int fails &str {
+    if k > 0 { fail "a fixed text" }
+    return k
+}
+
+fn plain() -> int fails &str { fail "plain" }
+
+fn part(s: &str) -> int fails &str { fail s }
+
+fn name(p: &Page) -> int fails &str from p.name { fail p.name }
+
+fn load(s: &str, k: int) -> &str { return sync.spawn(|| k > 0 ? "fixed" : s).wait() }
+
+fn main() {}
+//> this closure can't take `s` along
+//> make a text of its own first: `let s = str(s)`
+
+=== try_on_a_task
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn load() -> int fails str { return try sync.spawn(parse) }
+
+fn main() {}
+//> `try` can only be used on a `fails` expression, found `std/sync.Task[i64 fails str]`
+//> wait for the task: `try sync.spawn(parse).wait()`
+
+=== try_on_a_task_that_cannot_fail
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn load() -> int fails str { return try sync.spawn(number) }
+
+fn main() {}
+//> `try` can only be used on a `fails` expression, found `std/sync.Task[i64]`
+//> wait for the task: `sync.spawn(number).wait()`
+
+=== try_on_a_closure_of_a_task
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn load(k: int) -> int fails str { return try sync.spawn(|| k + try parse()) }
+
+fn main() {}
+//> `try` can only be used on a `fails` expression, found `std/sync.Task[i64 fails str]`
+//> wait for the task: `try task.wait()`
+
+=== else_on_a_task
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn load() -> int { return sync.spawn(parse) else 0 }
+
+fn main() {}
+//> `else` requires an optional (`T?`) or `fails` expression, found `std/sync.Task[i64 fails str]`
+//> wait for the task: `sync.spawn(parse).wait() else ...`
+
+=== a_task_for_its_result
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn load() -> int { return sync.spawn(number) }
+
+fn main() {}
+//> type mismatch: expected `i64`, found `std/sync.Task[i64]`
+//> wait for the task: `sync.spawn(number).wait()`
+
+=== a_task_in_a_variable_for_its_result
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn twice(n: int) -> int { return n * 2 }
+
+fn load() -> int fails str {
+    let t = sync.spawn(parse)
+    return twice(t)
+}
+
+fn main() {}
+//> type mismatch: expected `i64`, found `std/sync.Task[i64 fails str]`
+//> wait for the task: `try t.wait()`
+
+=== a_task_for_another_type
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn load() -> str { return sync.spawn(number) }
+
+fn main() {}
+//> type mismatch: expected `str`, found `std/sync.Task[i64]`
+
+=== a_return_does_not_end_the_loop_around_it
+import "std/sync"
+
+fn eat_all(_s: [str]) {}
+
+fn main() {
+    let words = [str("a"), str("b")]
+    for w in words {
+        sync
+            .spawn(|| {
+                eat_all(words)
+                return
+            })
+            .wait()
+        print(w)
+    }
+}
+//> cannot move `words` while it is borrowed

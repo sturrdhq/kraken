@@ -433,6 +433,14 @@ impl<'a> FnChecker<'a> {
 
     /// The error for `try` or `fail` in a function that can't fail. `err` is the type of the error.
     pub(super) fn cannot_fail_here(&self, word: &str, err: &Type, span: Span) -> Diagnostic {
+        if self.in_closure() {
+            let message = format!("cannot use `{word}` in this closure, because the function that calls it doesn't expect an error");
+            let help = match word {
+                "try" => "handle the error with `else err { ... }`, or use a loop instead of the closure",
+                _ => "use a loop instead of the closure",
+            };
+            return Diagnostic::error(message, span).with_help(help);
+        }
         let name = &self.short_name;
         let message = match self.is_test() {
             true => format!("cannot use `{word}` inside a test block"),
@@ -456,9 +464,20 @@ impl<'a> FnChecker<'a> {
         if self.kind == BodyKind::Alone { "in-generic-function" } else { code }
     }
 
+    /// How messages name the function or the closure that is checked.
+    pub(super) fn this_function(&self) -> String {
+        match self.in_closure() {
+            true => self.short_name.clone(),
+            false => format!("`{}`", self.short_name),
+        }
+    }
+
     /// The error for `return value` in a function that returns nothing.
     pub(super) fn returns_nothing(&self, span: Span) -> Diagnostic {
-        let what = if self.is_test() { "a test".to_string() } else { format!("`{}`", self.short_name) };
+        let what = match self.is_test() && !self.in_closure() {
+            true => "a test".to_string(),
+            false => self.this_function(),
+        };
         let header = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.name);
         Diagnostic::error(format!("{what} returns nothing, so `return` cannot take a value"), span)
             .with_code(self.code_here("return-in-void"))
@@ -509,7 +528,7 @@ impl<'a> FnChecker<'a> {
             Some(own) if own == err => {
                 "use `try ...` to pass the error to the caller, or `else err { ... }` to handle it here".to_string()
             }
-            None if self.fn_name != "main" && !self.is_test() => {
+            None if self.fn_name != "main" && !self.is_test() && !self.in_closure() => {
                 format!("{handle}, or add `fails {err}` to `{}` and use `try`", self.short_name)
             }
             _ => handle.to_string(),
@@ -569,6 +588,18 @@ impl<'a> FnChecker<'a> {
         found.with_some_help(help)
     }
 
+    /// The help where a task stands in the place of what it gives. `after` comes behind it if it can fail, and a `try` in
+    /// front of it if that is empty.
+    pub(super) fn wait_first(&self, task: &Type, value: Option<&Expr>, after: &str) -> Option<String> {
+        let fails = matches!(self.registry.result_of_task(task)?, Type::Fallible { .. });
+        let text = value.and_then(Expr::text_before_dot).unwrap_or_else(|| "task".to_string());
+        let (before, after) = match fails {
+            true => (if after.is_empty() { "try " } else { "" }, after),
+            false => ("", ""),
+        };
+        Some(format!("wait for the task: `{before}{text}.wait(){after}`"))
+    }
+
     /// The same as `form_since_change`, for a value that had the right type before the change.
     fn type_since_change(&self, expected: &Type, actual: &Type, value: Option<&Expr>) -> Option<String> {
         let declared = |ty| TypeRegistry::named(ty).map(|name| self.registry.declared_name(name));
@@ -607,6 +638,10 @@ impl<'a> FnChecker<'a> {
 
     /// How to turn a value into one of the type that is expected, if there is a short way.
     fn conversion(&self, expected: &Type, actual: &ExprInfo, value: Option<&Expr>, wanted: Wanted) -> Option<String> {
+        let gives = self.registry.result_of_task(&actual.ty);
+        if gives.is_some_and(|ty| matches!(ty, Type::Fallible { ok, .. } if **ok == *expected) || ty == expected) {
+            return self.wait_first(&actual.ty, value, "");
+        }
         if *expected == Type::Str && actual.ty == Type::StrView {
             let Wanted::Param { name, can_edit, .. } = wanted else {
                 return Some("pass an owned string with `str(...)`".to_string());
