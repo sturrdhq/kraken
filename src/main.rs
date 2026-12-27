@@ -13,6 +13,7 @@ mod json;
 mod lexer;
 mod lint;
 mod lsp;
+mod lsp_update;
 mod manifest;
 mod modules;
 mod names;
@@ -167,7 +168,7 @@ fn run_command() {
         "test" => test_runner::run(&with_project_folder(args)),
         "fmt" => run_fmt(args),
         "lint" => run_lint(args),
-        "lsp" => process::exit(lsp::run()),
+        "lsp" => process::exit(lsp::run(args)),
         "doctor" => {
             if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
                 stop(unknown_option(command, option));

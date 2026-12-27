@@ -449,6 +449,12 @@ language has two branches with the same statements. So the proof already covers 
 `p` is a `&(T?)` or a `&mut (T?)`: in the small language, all of these look at the optional through the pointer. In `../tests/fuzz`,
 `whenfuzz.py` and `optfuzz.py` test only these two, with more types, and run the programs with memory checks.
 
+An arm of `when v` that takes nothing out, such as `E1(_)` or `E3`, leaves the value in `v`, and the arm can use `v` again. The same
+goes for the block in `let x = v else { .. }`. In the small language, `when` always takes `v` apart. So `compare.py` looks at `v`
+through a pointer first, and only the arms that take something out have a `when v` in them, with a `stop` in the branches for the other
+cases. If the cases of an arm have no pointer in them, `v` holds none there, although its type has some: the compiler lets go of
+everything that `v` borrowed. For that, the small program takes `v` apart and stores the same value in it again.
+
 A choice can have different kinds of pointers in its branches: in `let w: &[int] = c ? p : v`, `p` can be a `&mut [int]` and `v` a
 `&[int]`. In the small language, the branch with the `&mut` ends with a new `&` to the same place, so the proof needs no rule for
 this. A compiler older than `4c60734` refuses such a choice, and then `compare.py` leaves it out. Mostly, both branches point to
@@ -504,6 +510,8 @@ checker is stricter than the compiler. The known causes:
 
 - Two parameters can store from each other: `fn f(a: &mut A from b, b: &mut B from a)`,
   also through a third one. This is more common with function values, because a type can say it even if the function doesn't.
+- A function goes into a type that lets it store more in a parameter than it does: `f(a: &mut [&[int]], b: &[int])` in a type with
+  `a: &mut [&[int]] from b`. The proven checker assumes that all of it could be in `a` from the start.
 - An argument can lead to one of several structs, and the function it is passed to may store in it. The
   proven checker assumes that the function could store parts of one struct in the other.
 - A function stores something behind a pointer in a struct: `*p.a = x`, with `p: &mut W from q, x`. Because of
@@ -572,6 +580,10 @@ programs with tasks were. The correct compiler had none in either.
 When channels got two ends, 239 random programs with tasks were compared on a compiler at `d1f1485`. 236 were accepted, and
 the other three have one of the causes above. With the rule for `Channel`, `Sender` and `Receiver` switched off, one of 30
 programs was enough to find it.
+
+Three rules for arms that leave the value in its variable were switched off in a copy of the compiler at `3b8abe0`: an arm that takes
+something out counts as one that doesn't, the variable never holds a pointer afterwards, and only the first case of an arm such as
+`E3 | E2(_, _)` counts for that. 40 programs were enough for each. The third one was found by 7 of them, the other two by one or two.
 
 The five rules for the order inside a statement were switched off in a copy of the compiler at `222d4f4`, one at a time. Each time,
 100 programs were enough to find the mistake, with at least one `fault`.
