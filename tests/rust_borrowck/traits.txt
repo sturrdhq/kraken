@@ -83,6 +83,29 @@ fn main() { print(A().from(&2)); B().from(8) }
 //> true
 //> 8
 
+=== own/result.rs
+# Not one of Rust's tests: they have no `&` against `&mut` in a result. Rust gives E0053 for both.
+trait Reads { fn read(&self, xs: &mut [int]) -> &int from xs }
+trait Gives { fn give(&self, xs: &mut [int]) -> &mut int from xs }
+struct A {}
+
+impl Reads for A {
+    fn read(&self, xs: &mut [int]) -> &mut int from xs { return &mut xs[0] }        //! E0053 `read` doesn't fit the trait `Reads`: it gives `&mut i64`, but the trait says `&i64`
+    fn read(&self, xs: &mut [int]) -> &int from xs { return &xs[0] }                //+
+}
+
+impl Gives for A {
+    fn give(&self, xs: &mut [int]) -> &int from xs { return &xs[0] }                //! E0053 `give` doesn't fit the trait `Gives`: it gives `&i64`, but the trait says `&mut i64`
+    fn give(&self, xs: &mut [int]) -> &mut int from xs { return &mut xs[0] }        //+
+}
+
+fn main() {
+    let mut xs = [1, 2]
+    *A().give(&mut xs) += 6
+    print(A().read(&mut xs))
+}
+//> 7
+
 === error-codes/E0185.rs
 # Kraken has functions in a trait without `self` in a later step, so the trait has the `&self` here and the `impl` has none.
 trait Foo { fn foo(&self) }
