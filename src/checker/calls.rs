@@ -640,7 +640,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         let is_enum = self.registry.enums.contains_key(name);
-        let by_trait = match self.by_trait(name, member) {
+        let by_trait = match self.which_from(name, member, args).map_or_else(|| self.by_trait(name, member), Ok) {
             Ok(found) => found,
             Err(problem) => {
                 problem.into_iter().for_each(|found| self.report(*found));

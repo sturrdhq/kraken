@@ -7,6 +7,7 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -100,18 +101,30 @@ def extract_expected_errors(code: str, next_output_block: str | None) -> list[st
     return expected
 
 
+class TooSlow(Exception):
+    """A command didn't end in time. That says nothing about the program if the computer is busy."""
+
+
+seconds = 20    # for each command. Programs that need longer run again at the end, alone and with more time.
+
+
 def run_cmd(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    p = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
     try:
-        return subprocess.run(
-            cmd,
-            cwd=cwd,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=20,
-        )
+        out, err = p.communicate(timeout=seconds)
     except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(cmd, 124, "", "it didn't end after 20 seconds")
+        os.killpg(p.pid, signal.SIGKILL)    # also what the command has started
+        p.communicate()
+        raise TooSlow(f"it didn't end after {seconds} seconds") from None
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
 
 def verify_stdout(actual: str, expected_lines: list[str]) -> str | None:
@@ -322,6 +335,26 @@ def resolve_kraken(explicit: str | None, repo_root: Path) -> str:
     sys.exit("error: kraken binary not found on PATH, in ~/.cargo/bin/kraken, or in target/")
 
 
+def check_all(blocks: list[Block], jobs: int, kraken_bin: str, repo_root: Path) -> list[tuple[str, str | None]]:
+    global seconds
+
+    def check(block: Block) -> tuple[str, str | None]:
+        try:
+            return check_block(block, kraken_bin, repo_root)
+        except TooSlow as e:
+            return ("slow", str(e))
+
+    with ThreadPoolExecutor(jobs) as pool:
+        results = list(pool.map(check, blocks))
+    slow = [i for i, (mode, _) in enumerate(results) if mode == "slow"]
+    if slow:
+        print(f"{len(slow)} took longer than {seconds} seconds and run again, one after the other.", file=sys.stderr)
+        seconds = 90
+        for i in slow:
+            results[i] = check(blocks[i])
+    return results
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify all Kraken code snippets in docs/.")
     parser.add_argument("--kraken", help="Path to kraken compiler binary")
@@ -351,15 +384,13 @@ def main() -> int:
     total = 0
 
     blocks = [block for md_path in md_files for block in parse_blocks(md_path)]
-    with ThreadPoolExecutor(args.jobs) as pool:
-        results = pool.map(lambda block: check_block(block, kraken_bin, repo_root), blocks)
-        for block, (mode, err) in zip(blocks, results):
-            total += 1
-            counts[mode] = counts.get(mode, 0) + 1
-            path = block.path
-            rel = path.relative_to(repo_root) if path.is_relative_to(repo_root) else path
-            if err:
-                failures.append(f"FAIL {rel}:{block.line} [{mode}]\n{err}")
+    for block, (mode, err) in zip(blocks, check_all(blocks, args.jobs, kraken_bin, repo_root)):
+        total += 1
+        counts[mode] = counts.get(mode, 0) + 1
+        path = block.path
+        rel = path.relative_to(repo_root) if path.is_relative_to(repo_root) else path
+        if err:
+            failures.append(f"FAIL {rel}:{block.line} [{mode}]\n{err}")
 
     if not args.paths:
         failures.extend(check_links_and_summary(repo_root / "docs", repo_root))

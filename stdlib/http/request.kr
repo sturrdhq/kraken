@@ -99,12 +99,16 @@ pub struct RequestError {
     pub status: Status
     pub message: str
 
-    pub fn to_text(&self) -> str {
-        return f"{self.status.code()} {self.status.reason()}: {self.message}"
-    }
+    pub fn to_text(&self) -> str { return self.string() }
 
     /// Returns a response with the status, for the connection. It doesn't have the message in it.
     pub fn answer(&self) -> [u8] { return Response.error(self.status.copy()).write(false, false) }
+}
+
+impl Debug for RequestError {
+    fn string(&self) -> str {
+        return f"{self.status.code()} {self.status.reason()}: {self.message}"
+    }
 }
 
 fn refused(status: Status, message: &str) -> RequestError {

@@ -15,10 +15,10 @@ fn pick(names: &[str], wanted: &str) -> &str from names {
 }
 
 fn main() {
-    let names = [str("Ada"), str("Alan")]
+    let names: [str] = ["Ada", "Alan"]
     let mut wanted = str("Alan")
     let found = pick(&names, &wanted)
-    wanted = str("someone else")      // fine, because `found` points into `names`
+    wanted = "someone else"      // fine, because `found` points into `names`
     print(found, wanted)
 }
 //> Alan someone else
