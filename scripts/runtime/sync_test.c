@@ -1778,28 +1778,65 @@ static void starts_and_wakes(void* args) {
     kr_channel_close(h.to);
 }
 
+/* Only counts its turns after the pair has begun. */
 static void yields_and_stops(void* args) {
     (void)args;
-    for (int i = 0; i < 200; i++) kr_task_yield();
+    for (int turns = 0; turns < 200;) {
+        kr_task_yield();
+        if (atomic_load(&news_begun) > 0) turns++;
+    }
+    news_before = atomic_load(&news_begun);
     atomic_store(&hogs_stop, true);
 }
 
 /* There are always tasks of all three kinds. Those that yield have their turn too. */
 static void crowd_of_all_kinds(void) {
     KrChannel* c[2];
+    bool helps = crowd_no_help();
     atomic_store(&hogs_stop, false);
+    atomic_store(&news_begun, 0);
+    kr_spawn(yields_and_stops, NULL, 0);
     for (int i = 0; i < 2; i++) c[i] = kr_channel_new(2, sizeof(int));
     for (int i = 0; i < 2; i++) {
         PairHalf h = {c[i], c[1 - i], 5000, i == 0};
         kr_spawn(starts_and_wakes, &h, sizeof(h));
     }
-    kr_spawn(yields_and_stops, NULL, 0);
-    kr_time_sleep_ms(1);
     CHECK(kr_tasks_wait(60000), "all of them end");
-    int begun = atomic_load(&news_begun);
-    if (getenv("SHOW") != NULL) printf("%d new ones began while one yielded 200 times beside a pair\n", begun);
-    CHECK(begun < 5000, "new tasks and woken ones do not hold up those that yield");
+    atomic_store(&kr_tasks.look_helps, helps);
+    int begun = news_before;
+    if (getenv("SHOW") != NULL) printf("%d new ones ended while one yielded 200 times beside a pair\n", begun);
+    CHECK(begun <= 300, "new tasks and woken ones do not hold up those that yield");
     for (int i = 0; i < 2; i++) channel_free(c[i]);
+}
+
+/* Before it ends, it starts the next one. So its worker always has a new one of its own. */
+static void starts_the_next(void* args) {
+    (void)args;
+    if (atomic_fetch_add(&news_begun, 1) < 200000 && !atomic_load(&hogs_stop)) kr_spawn(starts_the_next, NULL, 0);
+}
+
+static void begins_from_outside(void* args) {
+    (void)args;
+    news_before = atomic_load(&news_begun);
+    atomic_store(&hogs_stop, true);
+}
+
+/* One worker, which always has new ones of its own. One that a thread starts begins too, because each eighth new one
+ * is from the shared list. */
+static void crowd_new_from_outside(void) {
+    bool helps = crowd_no_help();
+    atomic_store(&hogs_stop, false);
+    atomic_store(&news_begun, 0);
+    kr_spawn(starts_the_next, NULL, 0);
+    while (atomic_load(&news_begun) == 0) kr_time_sleep_ms(0);
+    kr_spawn(begins_from_outside, NULL, 0);
+    /* If the system stops this thread before the next line, it only counts fewer. */
+    int from = atomic_load(&news_begun);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    atomic_store(&kr_tasks.look_helps, helps);
+    int others = news_before - from;
+    if (getenv("SHOW") != NULL) printf("%d other new ones before the one from outside\n", others);
+    CHECK(others <= 50, "a new task from a thread begins, although a worker always has new ones of its own");
 }
 
 static KrChannel* outside_to;
@@ -1948,8 +1985,8 @@ static void crowd_begins_later(bool one, bool show) {
         CHECK(late <= 6, "also if they were quick before");
         CHECK(help >= 3, "a worker with new ones helps another one with those in turn");
         CHECK(large >= 5, "after a yield, a new one goes first");
-        atomic_store(&news_begun, 0);
         crowd_of_all_kinds();
+        crowd_new_from_outside();
         crowd_woken_from_outside();
         /* A worker that seems to be stuck gets help after some ms. Here it has to do this on its own. */
         helps = crowd_no_help();
