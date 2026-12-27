@@ -61,7 +61,7 @@ fn main() {
     h.text = str("another text")
     print(h.list[0])
 }
-//> cannot store a borrow of `p` into `p` itself
+//> cannot store a borrow of `h` into `h` itself
 
 === made_in_place
 struct F { list: &mut [&str], item: &str }
@@ -493,7 +493,7 @@ fn main() {
     let mut s = str("some text on the heap")
     go(A(list: &mut l, text: &mut s))
 }
-//> cannot store a borrow of `a` into `a` itself
+//> cannot mutably borrow `a.text` while it is borrowed
 
 === own_parts_by_value
 struct F { list: &mut [&str], item: &str }
@@ -513,7 +513,7 @@ fn main() {
     let mut s = str("some text on the heap")
     go(A(list: &mut l, text: &mut s))
 }
-//> cannot store a borrow of `a` into `a` itself
+//> cannot mutably borrow `a.text` while it is borrowed
 
 === pass_a_parameter_on
 struct F { list: &mut [&str], item: &str }
@@ -1134,7 +1134,7 @@ fn main() {
     let mut h = H(n: 0, r: &mut s)
     go(&mut h)
 }
-//> `mix` may store a borrow of `h` in `h`, which outlives `h`
+//> cannot mutably borrow `h.r` while it is borrowed
 
 === view_and_number_in_a_list
 struct H { n: int, r: &mut str }
@@ -1292,7 +1292,7 @@ fn main() {
     h.b.t.push_str(" that grows to be a lot longer than before")
     print(out[0])
 }
-//> cannot mutably borrow `h.b` while it is borrowed
+//> cannot use `h.b` while it is mutably borrowed
 
 === view_from_one_of_two_arguments
 struct K { t: str, n: int }
@@ -1693,7 +1693,7 @@ fn main() {
     if h.list.len() > 0 { print(h.list[0]) }
     if out.len() > 0 { print(out[0]) }
 }
-//> cannot store a borrow of `p` into `p` itself
+//> cannot store a borrow of `h` into `h` itself
 
 === closes_into_an_item_of_a_list
 struct Both {

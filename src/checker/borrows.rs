@@ -153,18 +153,20 @@ impl<'a> FnChecker<'a> {
         b.new_value.as_ref().map_or(&self.vars[b.target].ty, |new| &new.ty)
     }
 
-    /// The type of what `b` is about: the variable or the new value, or for a lock on a field, that field. The data behind
-    /// such a lock is only reached through the field.
-    pub(super) fn ty_at_lock(&self, b: &BorrowEntry) -> Type {
-        let whole = self.ty_of_target(b);
-        if b.is_way_to_other_data()
-            && let [ty] = &self.registry.types_at(whole, &b.fields)[..]
-            && !b.fields.is_empty()
-            && *ty != Type::Unknown
-        {
-            return ty.clone();
+    /// The type of the field that `b` locks, if it is a lock on a known field. The data behind it is only reached through
+    /// that field.
+    pub(super) fn locked_field(&self, b: &BorrowEntry) -> Option<Type> {
+        if b.fields.is_empty() || !b.is_way_to_other_data() {
+            return None;
         }
-        whole.clone()
+        let ty = self.registry.types_at(self.ty_of_target(b), &b.fields).pop()?;
+        (!matches!(ty, Type::Unknown | Type::Error)).then_some(ty)
+    }
+
+    /// True if each lock in the borrows of a value comes with a borrow of data that isn't locked only.
+    pub(super) fn has_data_behind_locks(&self, borrows: &[BorrowEntry]) -> bool {
+        let leads_on = |lock: &BorrowEntry| self.vars[lock.target].holds_borrows.iter().any(BorrowEntry::points_at_target);
+        borrows.iter().any(BorrowEntry::points_at_target) || !borrows.iter().any(leads_on)
     }
 
     /// How long the variable, or the new value, lives that `b` points at.
@@ -202,15 +204,15 @@ impl<'a> FnChecker<'a> {
             Some(_) if hops(&b.fields) >= MAX_HOPS => vec![Type::Unknown],
             Some(param) => self.registry.types_at(self.param_ty(param), &b.fields),
             None => {
-                let whole = self.ty_at_lock(b);
-                if b.is_way_to_other_data() && !b.fields.is_empty() && whole != *self.ty_of_target(b) {
-                    return vec![whole];
+                if let Some(field) = self.locked_field(b) {
+                    return vec![field];
                 }
-                let mut found = self.registry.types_at(&whole, &b.fields);
+                let whole = self.ty_of_target(b);
+                let mut found = self.registry.types_at(whole, &b.fields);
                 if matches!(whole, Type::Ref { .. } | Type::StrView)
                     || found.contains(&Type::Unknown)
                 {
-                    found.push(whole);
+                    found.push(whole.clone());
                 }
                 found
             }
@@ -248,8 +250,8 @@ impl<'a> FnChecker<'a> {
             return types.iter().any(|t| self.points_into(holder, t));
         }
         // `b` can also stand for the data behind this variable, if it is a pointer.
-        let whole = self.ty_at_lock(b);
-        let mut ty = &whole;
+        let field = self.locked_field(b);
+        let mut ty = field.as_ref().unwrap_or_else(|| self.ty_of_target(b));
         loop {
             if self.points_into(holder, ty) {
                 return true;

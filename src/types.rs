@@ -2144,27 +2144,31 @@ impl TypeRegistry {
         found
     }
 
-    /// The path to each field that keeps pointers in a `ty`. In anything but a struct, pointers can't be told apart, and the
-    /// path stops there.
-    pub fn pointer_places(&self, ty: &Type) -> Vec<Vec<String>> {
+    /// The path to each field that keeps pointers in a `ty`, and the type of that field. Only the fields of structs can be
+    /// told apart, so anything else counts as one.
+    pub fn pointer_places(&self, ty: &Type) -> Vec<(Vec<String>, Type)> {
         let mut found = Vec::new();
         self.pointer_places_in(ty, &mut Vec::new(), &mut found);
         found
     }
 
-    fn pointer_places_in(&self, ty: &Type, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    fn pointer_places_in(&self, ty: &Type, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, Type)>) {
         if !self.contains_borrow(ty) {
             return;
         }
-        let Some(def) = (if let Type::Struct(name) = ty { self.structs.get(name) } else { None }) else {
-            out.push(path.clone());
-            return;
-        };
-        // A recursive type can only contain itself inside a list or an optional.
-        for (name, field, _) in &def.fields {
-            path.push(name.clone());
-            self.pointer_places_in(field, path, out);
-            path.pop();
+        let known = out.len();
+        if let Type::Struct(name) = ty
+            && let Some(def) = self.structs.get(name)
+        {
+            // A recursive type can only contain itself inside a list or an optional.
+            for (name, field, _) in &def.fields {
+                path.push(name.clone());
+                self.pointer_places_in(field, path, out);
+                path.pop();
+            }
+        }
+        if out.len() == known {
+            out.push((path.clone(), ty.clone()));
         }
     }
 
