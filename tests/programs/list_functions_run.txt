@@ -576,3 +576,82 @@ fn some_of(x: int) -> int? { return x }
 //> red
 //> [3, 1]
 //> ["two", "one"] 3
+
+=== items_of_every_kind
+enum Shape { Dot, Line(int) }
+
+struct Nothing {}
+
+fn length(s: &Shape) -> int {
+    when s {
+        Dot { return 0 }
+        Line(n) { return n }
+    }
+}
+
+fn main() {
+    let mut rows = [[3, 1], [2], [9, 8, 7], []]
+    let mut firsts: [int] = []
+    rows.sort_by(|a, b| a.len() > b.len())
+    rows.retain(|row| {
+        let mut sorted = row.copy()
+        sorted.sort_by(|a, b| a < b)
+        firsts.push(sorted.len() > 0 ? sorted[0] : 0)
+        firsts.sort_by(|a, b| b < a)
+        row.len() != 1
+    })
+    print(rows, firsts)
+    let mut parts = rows.filter(|row| row.len() > 0)
+    parts.sort_by(|a, b| a[0] < b[0])
+    parts.retain(|part| part[0] > 3)
+    print(parts)
+    let lines = [Shape.Line(1), Shape.Dot, Shape.Line(8), Shape.Line(3)]
+    let mut some = lines.filter(|s| length(s) != 1)
+    some.sort_by(|a, b| length(b) < length(a))
+    some.retain(|s| length(s) > 0)
+    print(some)
+    let mut pairs: [[int; 2]] = [[2, 1], [1, 5], [1, 2]]
+    pairs.sort_by(|a, b| a[0] < b[0])
+    pairs.retain(|p| p[1] != 1)
+    print(pairs)
+    let mut maps = [["a": 2], ["a": 1], [:]]
+    maps.retain(|m| m.contains("a"))
+    maps.sort_by(|a, b| a["a"] < b["a"])
+    print(maps)
+    let mut shapes = [Shape.Line(4), Shape.Dot, Shape.Line(2)]
+    shapes.sort_by(|a, b| length(a) < length(b))
+    shapes.retain(|s| length(s) != 2)
+    print(shapes)
+    let mut maybe = [str("b"), str("a")].map(|t| t == "a" ? none : some_text(t))
+    maybe.sort_by(|a, b| a.is_none() && b.is_some())
+    print(maybe)
+    let mut functions = [length, twice]
+    functions.retain(|f| f(&Shape.Line(3)) == 6)
+    print(functions.len())
+    let mut nothing: [Nothing] = []
+    for _ in 0..50 { nothing.push(Nothing()) }
+    let mut asked = 0
+    nothing.sort_by(|_a, _b| false)
+    nothing.retain(|_n| {
+        asked += 1
+        asked % 2 == 0
+    })
+    print(nothing.len(), asked)
+    let mut floats = [2.5, 1.0, -3.0]
+    floats.sort_by(|a, b| a < b)
+    print(floats)
+}
+
+fn twice(s: &Shape) -> int { return length(s) * 2 }
+
+fn some_text(t: &str) -> str? { return str(t) }
+//> [[9, 8, 7], [3, 1], []] [7, 2, 1, 0]
+//> [[9, 8, 7]]
+//> [Line(8), Line(3)]
+//> [[1, 5], [1, 2]]
+//> [{"a": 1}, {"a": 2}]
+//> [Dot, Line(4)]
+//> [none, "b"]
+//> 1
+//> 25 50
+//> [-3, 1, 2.5]

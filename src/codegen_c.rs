@@ -6590,23 +6590,24 @@ impl<'a> CGenerator<'a> {
             let (_, takes) = ty.as_closure().expect("a closure");
             let item_at = |at: &str| match &takes.params[0] {
                 Type::StrView if *item == Type::Str => format!("kr_str_as_view({at})"),
-                Type::Ref { .. } if takes.params[0] != *item => format!("({at})"),
+                Type::Ref { .. } if takes.params[0] != *item => self.ref_to(item, &format!("*({at})")),
                 _ => format!("*({at})"),
             };
+            let (a, b) = (item_at("a"), item_at("b"));
             let code = function.as_ref().map_or("f->code".to_string(), |name| c_fn_name(name));
             let end = format!("{}_{closure}", self.checks_of);
             let (ct, head) = (self.c_type(item), self.c_type(ty.behind_pointers()));
-            write!(self.out, "#define ITEM_{end} {ct}\n#define CLOSURE_{end} {head} const*\n").unwrap();
+            write!(self.out, "typedef {ct} ITEM_{end};\ntypedef {head} const* CLOSURE_{end};\n").unwrap();
             let template = match op {
                 ItemsOp::Retain => {
                     let close = self.emit_drop_call(item, "(a)");
                     let (closes, close) = (close.is_some(), close.unwrap_or("((void)(a))".to_string()));
-                    writeln!(self.out, "#define KEEP_{end}(a) {code}(f, {})", item_at("a")).unwrap();
+                    writeln!(self.out, "#define KEEP_{end}(a) {code}(f, {a})").unwrap();
                     writeln!(self.out, "#define CLOSES_{end} {closes}\n#define CLOSE_{end}(a) {close}").unwrap();
                     include_str!("c_code/retain.h")
                 }
                 ItemsOp::SortBy => {
-                    writeln!(self.out, "#define BEFORE_{end}(a, b) {code}(f, {}, {})", item_at("a"), item_at("b")).unwrap();
+                    writeln!(self.out, "#define BEFORE_{end}(a, b) {code}(f, {a}, {b})").unwrap();
                     include_str!("c_code/sort_by.h")
                 }
             };
