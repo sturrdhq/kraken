@@ -2252,7 +2252,7 @@ impl Doc {
         // In a type such as `http.Client`, the first name can only be a module. In a pattern such as
         // `Status.Ok`, it can only be an enum.
         let (is_module, is_enum) = match lint.rule {
-            "unknown-name" | "unknown-type" | "unknown-trait" => (false, false),
+            "unknown-name" | "unknown-type" | "unknown-trait" | "unknown-constant" => (false, false),
             "unknown-module" => (true, false),
             "unknown-enum" => (false, true),
             _ => return ways,
@@ -2283,9 +2283,14 @@ impl Doc {
         let is_type = is_dotted || lint.rule == "unknown-type";
         // `impl Shape for`, or `Shape.area(&circle)`
         let is_trait = lint.rule == "unknown-trait";
+        // The arm of a `when` over a number
+        let is_constant = lint.rule == "unknown-constant";
         let has = |programs: &[&Program], name: &str, is_type: bool| {
             let mut items = programs.iter().flat_map(|program| &program.items);
             items.any(|item| {
+                if is_constant {
+                    return matches!(item, Item::Const(c) if c.is_pub && c.name.name == name);
+                }
                 if let Item::Trait(t) = item {
                     let can_be_it = is_trait || is_dotted && !is_enum;
                     return can_be_it && t.is_pub && t.name.name == name;
