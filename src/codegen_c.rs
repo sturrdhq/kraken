@@ -1650,12 +1650,19 @@ impl<'a> CGenerator<'a> {
             let Some((template, args)) = self.registry.instances.get(&s.name) else {
                 continue;
             };
-            if template != "std/sync::Mutex" {
-                continue;
-            }
             let Some(elem_ty) = args.first() else {
                 continue;
             };
+            if template == "std/sync::Task" {
+                let m = self.mangle(elem_ty);
+                let result = if *elem_ty == Type::Void { String::new() } else { format!(" {} result;", self.c_type(elem_ty)) };
+                writeln!(self.out, "typedef struct KrTaskOf_{m} {{ KrJoin join;{result} }} KrTaskOf_{m};").unwrap();
+                emitted.insert(format!("task {m}"));
+                continue;
+            }
+            if template != "std/sync::Mutex" {
+                continue;
+            }
             let m = self.mangle(elem_ty);
             if !emitted.insert(m.clone()) {
                 continue;
@@ -9272,11 +9279,11 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         // Spawn helpers need a file-scope args struct and trampoline emitted right before the function.
         if matches!(
             template,
-            "std/sync::spawn"
+            "std/sync::spawn_only"
                 | "std/sync::spawn1"
                 | "std/sync::spawn2"
                 | "std/sync::spawn3"
-                | "std/sync::spawn_os"
+                | "std/sync::spawn_os_only"
                 | "std/sync::spawn_os1"
                 | "std/sync::spawn_os2"
                 | "std/sync::spawn_os3"
@@ -9318,6 +9325,40 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                  }}\n",
                 self.fn_sig_string(f),
                 init_vals.join(", ")
+            )
+            .unwrap();
+            return true;
+        }
+
+        // The result goes into a block that the task and whoever waits for it share.
+        if matches!(template, "std/sync::spawn" | "std/sync::spawn_os") {
+            let elem_ty = self.sync_owner_elem_type(f, true).expect("the result of a task");
+            let (cname, m) = (c_fn_name(&f.name), self.mangle(&elem_ty));
+            let kr_spawn = if template == "std/sync::spawn" { "kr_spawn" } else { "kr_spawn_os" };
+            let fn_ct = self.c_type(&f.params[0].2);
+            let result = if elem_ty == Type::Void { "" } else { "a.join->result = " };
+            let drop_result = self.emit_drop_call(&elem_ty, "&a.join->result").map(|d| format!("        {d};\n"));
+            writeln!(
+                self.out,
+                "typedef struct _KrSpawnArgs_{cname} {{ KrTaskOf_{m}* join; {fn_ct} fn; }} _KrSpawnArgs_{cname};
+KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
+    _KrSpawnArgs_{cname} a;
+    memcpy(&a, _raw, sizeof(a));
+    __attribute__((cleanup(kr_join_crash))) KrJoinTask here = {{ &a.join->join, sizeof(*a.join) }};
+    {result}a.fn();
+    here.join = NULL;
+    if (kr_join_end(&a.join->join, KR_JOIN_DONE)) {{
+{}        kr_free(a.join, sizeof(*a.join));
+    }}
+}}
+{} {{
+    _KrSpawnArgs_{cname} a = {{ (KrTaskOf_{m}*)kr_join_new(sizeof(KrTaskOf_{m})), v{} }};
+    {kr_spawn}(_kr_spawn_tramp_{cname}, &a, sizeof(a));
+    return ({ret_ct}){{ .f_raw = (size_t)(uintptr_t)a.join }};
+}}\n",
+                drop_result.unwrap_or_default(),
+                self.fn_sig_string(f),
+                p(0),
             )
             .unwrap();
             return true;
@@ -10904,6 +10945,41 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
 {drop_val}        kr_mutex_drop(&_b->lock);
         kr_shared_free(_b, sizeof(KrMBox_{m}));
     }}",
+                    p(0)
+                )
+            }
+
+            "std/sync::Task.wait" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Task[T].wait elem type");
+                let m = self.mangle(&elem_ty);
+                let (declare, take, give) = match &elem_ty {
+                    Type::Void => (String::new(), "", ""),
+                    ty => (format!("    {} _res;\n", self.c_type(ty)), "    if (_done) _res = _t->result;\n", "\n    return _res;"),
+                };
+                format!(
+                    "\
+    KrTaskOf_{m}* _t = (KrTaskOf_{m}*)(uintptr_t)v{}.f_raw;
+{declare}    bool _done = kr_join_wait(&_t->join);
+{take}    kr_free(_t, sizeof(*_t));
+    if (!_done) kr_panic(\"the task that this waits for has crashed\");{give}",
+                    p(0)
+                )
+            }
+            "std/sync::Task.close" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Task[T].close elem type");
+                let m = self.mangle(&elem_ty);
+                let drop_result = self
+                    .emit_drop_call(&elem_ty, "&_t->result")
+                    .map(|d| format!("    if (_before == KR_JOIN_DONE) {d};\n"))
+                    .unwrap_or_default();
+                format!(
+                    "\
+    KrTaskOf_{m}* _t = (KrTaskOf_{m}*)(uintptr_t)v{0}.f_raw;
+    v{0}.f_raw = 0;
+    if (_t == NULL) return;
+    uintptr_t _before = kr_join_leave(&_t->join);
+    if (_before == KR_JOIN_RUNS) return;
+{drop_result}    kr_free(_t, sizeof(*_t));",
                     p(0)
                 )
             }

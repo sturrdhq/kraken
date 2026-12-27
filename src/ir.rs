@@ -9740,6 +9740,10 @@ fn resolve_type_for_ir(
         TypeKind::Optional(inner) => {
             Type::Optional(Box::new(resolve_type_for_ir(registry, inner, _diags)))
         }
+        TypeKind::Fails { ok, err } => Type::Fallible {
+            ok: Box::new(resolve_type_for_ir(registry, ok, _diags)),
+            err: Box::new(resolve_type_for_ir(registry, err, _diags)),
+        },
         TypeKind::Fn(f) => {
             let mut part = |ty: &TypeExpr| resolve_type_for_ir(registry, ty, _diags);
             let params = f.params.iter().map(|p| part(&p.ty)).collect();

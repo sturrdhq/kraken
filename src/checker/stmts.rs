@@ -313,8 +313,11 @@ impl<'a> FnChecker<'a> {
             }
 
             StmtKind::Expr { expr, .. } => {
+                let around = self.statement.replace(expr.span);
                 let info = self.check_expr_with_mode(expr, None, false);
+                self.statement = around;
                 self.reject_unhandled_fallible(&info.ty, expr);
+                self.reject_lost_task(&info.ty, expr.span);
                 let gives_optional = match &self.return_type {
                     Type::Fallible { ok, .. } => matches!(**ok, Type::Optional(_)),
                     ty => matches!(ty, Type::Optional(_)),
@@ -1138,6 +1141,17 @@ impl<'a> FnChecker<'a> {
     pub(super) fn reject_unhandled_fallible(&mut self, ty: &Type, expr: &Expr) {
         if let Type::Fallible { err, .. } = ty {
             let found = self.unhandled_error(ty, err, expr);
+            self.report(found);
+        }
+    }
+
+    /// Reports a task that can fail, if nobody can ever see its error.
+    fn reject_lost_task(&mut self, ty: &Type, span: Span) {
+        if let Some(Type::Fallible { err, .. }) = self.registry.result_of_task(ty) {
+            let found = Diagnostic::error("nobody would see the error of this task", span)
+                .with_code("lost-task-error")
+                .with_note(format!("the task can fail with `{err}`, and only `wait()` gives that to somebody"))
+                .with_help("keep the task and write `try task.wait()`, or handle the error inside of the task");
             self.report(found);
         }
     }

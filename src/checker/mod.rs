@@ -787,6 +787,8 @@ struct FnChecker<'a> {
     /// The name in the call that is being checked, if it stands right before `try` or `else`. True for an `else` without
     /// a name for the error.
     call_before_else: Option<(Span, bool)>,
+    /// The expression that is a statement of its own right now, so nothing uses its value.
+    statement: Option<Span>,
     /// What is closing right now, for error messages.
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
@@ -882,6 +884,7 @@ impl<'a> FnChecker<'a> {
             pinned: Vec::new(),
             path_goes_on: false,
             call_before_else: None,
+            statement: None,
             closing_now: None,
             remaining_scopes: Vec::new(),
             body: None,

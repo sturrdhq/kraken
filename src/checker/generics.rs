@@ -15,7 +15,7 @@ use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
 use super::traits::type_named;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
-use crate::types::{ImplDef, NOTHING, version_name};
+use crate::types::{ImplDef, NOTHING, TASK, version_name};
 use std::collections::BTreeSet;
 
 /// How deep the types of one version can nest, and how long its name can get. Generics that would expand
@@ -200,7 +200,7 @@ pub(super) fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
         | TypeKind::Ref { inner, .. }
         | TypeKind::CPtr { inner, .. }
         | TypeKind::Optional(inner) => walk_type(inner, r),
-        TypeKind::Map(k, v) => {
+        TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => {
             walk_type(k, r);
             walk_type(v, r);
         }
@@ -332,6 +332,18 @@ impl Rewrite for Substitute<'_> {
         {
             *ty = type_to_expr(actual, ty.span);
         }
+        // With `int fails str` for the `R` in `fn() -> R`, that is `fn() -> int fails str`.
+        if let TypeKind::Fn(f) = &mut ty.kind {
+            split_result(&mut f.return_type, &mut f.error_type);
+        }
+    }
+}
+
+/// Makes a result that says how it fails into the two results of a function.
+fn split_result(gives: &mut Option<TypeExpr>, fails: &mut Option<TypeExpr>) {
+    if let Some(TypeExpr { kind: TypeKind::Fails { ok, err }, .. }) = gives {
+        let (ok, err) = ((**ok).clone(), (**err).clone());
+        (*gives, *fails) = (Some(ok), Some(err));
     }
 }
 
@@ -702,6 +714,7 @@ pub(super) fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
             inner: inner(&Type::Str),
         },
         Type::Fn(f) => TypeKind::Fn(Box::new(fn_type_to_expr(f, span))),
+        Type::Fallible { ok, err } => TypeKind::Fails { ok: inner(ok), err: inner(err) },
         other => TypeKind::Named(other.to_string()),
     };
     TypeExpr { kind, span }
@@ -902,7 +915,7 @@ fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
         | TypeKind::Ref { inner: t, .. }
         | TypeKind::CPtr { inner: t, .. }
         | TypeKind::Optional(t) => mentions(t, params),
-        TypeKind::Map(k, v) => mentions(k, params) || mentions(v, params),
+        TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => mentions(k, params) || mentions(v, params),
         TypeKind::Fn(f) => f.types().any(|t| mentions(t, params)),
     }
 }
@@ -920,6 +933,15 @@ pub(super) fn is_known(ty: &Type) -> bool {
             f.params.iter().chain(has_result.then_some(&f.return_type)).chain(&f.error_type).all(is_known)
         }
         _ => true,
+    }
+}
+
+/// Like `is_known`, for what a function gives: that can also be nothing, or fail.
+fn is_known_result(ty: &Type) -> bool {
+    match ty {
+        Type::Void => true,
+        Type::Fallible { ok, err } => is_known_result(ok) && is_known(err),
+        ty => is_known(ty),
     }
 }
 
@@ -1062,7 +1084,7 @@ impl<'p> ProgramChecker<'p> {
             | TypeKind::Ref { inner: t, .. }
             | TypeKind::CPtr { inner: t, .. }
             | TypeKind::Optional(t) => self.write_out_types_in(t),
-            TypeKind::Map(k, v) => {
+            TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => {
                 self.write_out_types_in(k);
                 self.write_out_types_in(v);
             }
@@ -1076,11 +1098,12 @@ impl<'p> ProgramChecker<'p> {
                     return;
                 }
                 let mut ignored = Vec::new();
+                let is_result = name.name == TASK;
                 let args: Vec<Type> = args
                     .iter()
-                    .map(|a| resolve_type_with_registry(&self.registry, a, false, &mut ignored))
+                    .map(|a| resolve_type_with_registry(&self.registry, a, is_result, &mut ignored))
                     .collect();
-                if args.iter().all(is_known) {
+                if args.iter().all(if is_result { is_known_result } else { is_known }) {
                     self.check_limits_of_type(&name.name, &args, ty.span);
                     self.write_out_type(&name.name, args, ty.span);
                 }
@@ -1280,6 +1303,7 @@ impl<'p> ProgramChecker<'p> {
         for ty in decl.return_type.iter_mut().chain(&mut decl.error_type) {
             walk_type(ty, &mut r);
         }
+        split_result(&mut decl.return_type, &mut decl.error_type);
         walk_block(&mut decl.body, &mut r);
 
         let origin = self.origin.unwrap_or(origin);
@@ -1370,9 +1394,11 @@ impl<'p> ProgramChecker<'p> {
                 | "std/sync::Receiver"
                 | "std/sync::Mutex"
                 | "std/sync::Shared"
+                | TASK
         ) {
             return;
         }
+        let args: Vec<Type> = args.iter().flat_map(Type::results).cloned().collect();
         let found = wrong_to_send(&self.registry, &args, origin);
         found.into_iter().for_each(|d| self.report(d));
     }
@@ -2079,7 +2105,8 @@ impl<'a> FnChecker<'a> {
             (TypeKind::List(inner) | TypeKind::Array { elem: inner, .. }, Type::List(t) | Type::Array(t, _)) => {
                 self.fit(inner, t, params, found);
             }
-            (TypeKind::Map(k, v), Type::Map(kt, vt)) => {
+            (TypeKind::Map(k, v), Type::Map(kt, vt))
+            | (TypeKind::Fails { ok: k, err: v }, Type::Fallible { ok: kt, err: vt }) => {
                 self.fit(k, kt, params, found);
                 self.fit(v, vt, params, found);
             }
@@ -2261,6 +2288,7 @@ impl<'a> FnChecker<'a> {
             TypeKind::Ref { mutable, inner } => Type::make_ref(*mutable, *part(inner)?),
             TypeKind::CPtr { mutable, inner } => Type::CPtr { mutable: *mutable, inner: part(inner)? },
             TypeKind::Map(k, v) => Type::Map(part(k)?, part(v)?),
+            TypeKind::Fails { ok, err } => Type::Fallible { ok: part(ok)?, err: part(err)? },
             TypeKind::Fn(f) => {
                 let params: Option<Vec<Type>> = f.params.iter().map(|p| self.filled_in(&p.ty, found)).collect();
                 let result = |ty: &Option<TypeExpr>| match ty {
@@ -2367,6 +2395,18 @@ impl<'a> FnChecker<'a> {
         self.resolve_value_type(ty)
     }
 
+    /// Like `written_type`, and with `is_result` also for what a function gives.
+    fn written_result(&mut self, ty: &TypeExpr, is_result: bool) -> Type {
+        match &ty.kind {
+            TypeKind::Fails { ok, err } if is_result => Type::Fallible {
+                ok: Box::new(self.written_result(ok, true)),
+                err: Box::new(self.written_type(err)),
+            },
+            TypeKind::Named(name) if is_result && name == "void" => Type::Void,
+            _ => self.written_type(ty),
+        }
+    }
+
     fn need_types_in(&mut self, ty: &TypeExpr) {
         match &ty.kind {
             TypeKind::Named(_) | TypeKind::Qualified { .. } => {}
@@ -2375,15 +2415,16 @@ impl<'a> FnChecker<'a> {
             | TypeKind::Ref { inner: t, .. }
             | TypeKind::CPtr { inner: t, .. }
             | TypeKind::Optional(t) => self.need_types_in(t),
-            TypeKind::Map(k, v) => {
+            TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => {
                 self.need_types_in(k);
                 self.need_types_in(v);
             }
             TypeKind::Fn(f) => f.types().for_each(|t| self.need_types_in(t)),
             TypeKind::Generic { name, args } => {
                 if self.registry.generic_types.get(&name.name).map(Vec::len) == Some(args.len()) {
-                    let args: Vec<Type> = args.iter().map(|a| self.written_type(a)).collect();
-                    if args.iter().all(is_known) {
+                    let is_result = name.name == TASK;
+                    let args: Vec<Type> = args.iter().map(|a| self.written_result(a, is_result)).collect();
+                    if args.iter().all(if is_result { is_known_result } else { is_known }) {
                         self.type_version(&name.name, args, ty.span);
                     }
                 }
@@ -2696,6 +2737,12 @@ impl<'a> FnChecker<'a> {
             self.fit(&written, inside_optional(&written, expected), params, &mut found);
         }
         found
+    }
+
+    /// The signature of `sync.spawn`, or of another function of the library that takes a function and only depends on
+    /// what that one gives.
+    pub(super) fn version_for_result(&mut self, template: &str, result: Type, name: &Ident) -> Option<FnSig> {
+        self.version_sig(template, None, vec![result], name, Origin::call(name.span))
     }
 
     /// The signature of one version of a generic function, if it is written out. Asks for it if not.

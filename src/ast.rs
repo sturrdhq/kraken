@@ -374,6 +374,11 @@ pub enum TypeKind {
         inner: Box<TypeExpr>,
     },
     Optional(Box<TypeExpr>),
+    /// `int fails str`, what a function gives that can fail. Only the type of a task has it: `sync.Task[int fails str]`.
+    Fails {
+        ok: Box<TypeExpr>,
+        err: Box<TypeExpr>,
+    },
     Fn(Box<FnTypeExpr>),
 }
 
@@ -512,7 +517,7 @@ impl TypeExpr {
             | TypeKind::Ref { inner, .. }
             | TypeKind::CPtr { inner, .. }
             | TypeKind::Optional(inner) => vec![&**inner],
-            TypeKind::Map(k, v) => vec![&**k, &**v],
+            TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => vec![&**k, &**v],
             TypeKind::Fn(f) => f.types().collect(),
         }
     }
@@ -529,7 +534,7 @@ impl TypeExpr {
             | TypeKind::Ref { inner, .. }
             | TypeKind::CPtr { inner, .. }
             | TypeKind::Optional(inner) => inner.replace_self(new),
-            TypeKind::Map(k, v) => {
+            TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => {
                 k.replace_self(new);
                 v.replace_self(new);
             }
@@ -1130,6 +1135,7 @@ pub fn fmt_type(ty: &TypeExpr) -> String {
         TypeKind::List(inner) => format!("[{}]", fmt_type(inner)),
         TypeKind::Array { elem, len } => format!("[{}; {len}]", fmt_type(elem)),
         TypeKind::Map(k, v) => format!("[{}: {}]", fmt_type(k), fmt_type(v)),
+        TypeKind::Fails { ok, err } => format!("{} fails {}", fmt_type(ok), fmt_type(err)),
         TypeKind::Ref { mutable, inner } => {
             let prefix = if *mutable { "&mut " } else { "&" };
             match inner.kind {

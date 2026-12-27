@@ -1227,6 +1227,9 @@ impl<'a> Printer<'a> {
                 concat(docs)
             }
             TypeKind::Optional(inner) => concat(vec![self.type_expr(inner), self.tok()]),
+            TypeKind::Fails { ok, err } => {
+                concat(vec![self.type_expr(ok), text(" "), self.tok(), text(" "), self.type_expr(err)])
+            }
             TypeKind::Fn(f) => {
                 let word = self.tok();
                 let params = self.delimited(f.params.len(), true, false, |p, i| {

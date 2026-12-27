@@ -882,7 +882,7 @@ impl Ty {
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
             // It has no parts and no methods, so its name is enough.
-            TypeKind::CPtr { .. } => Ty::Named(fmt_type(ty)),
+            TypeKind::CPtr { .. } | TypeKind::Fails { .. } => Ty::Named(fmt_type(ty)),
             TypeKind::Optional(inner) => Ty::Opt(Box::new(Ty::from_expr(inner))),
             TypeKind::Fn(f) => {
                 let param = |p: &FnTypeParam| {
@@ -3718,7 +3718,7 @@ impl Walker {
             | TypeKind::Ref { inner, .. } => {
                 self.type_expr(inner);
             }
-            TypeKind::Map(key, value) => {
+            TypeKind::Map(key, value) | TypeKind::Fails { ok: key, err: value } => {
                 self.type_expr(key);
                 self.type_expr(value);
             }

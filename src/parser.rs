@@ -1393,7 +1393,13 @@ impl<'a> Parser<'a> {
         let mut limits = self.impl_limits.take();
         let mut args = Vec::new();
         loop {
-            args.push(self.parse_type()?);
+            let mut arg = self.parse_type()?;
+            if self.eat(&TokenKind::Fails) {
+                let err = self.parse_type()?;
+                let span = arg.span.merge(err.span);
+                arg = TypeExpr { kind: TypeKind::Fails { ok: Box::new(arg), err: Box::new(err) }, span };
+            }
+            args.push(arg);
             if let Some(limits) = &mut limits {
                 self.parse_limits(args.len() - 1, limits)?;
             }
@@ -1407,7 +1413,7 @@ impl<'a> Parser<'a> {
     }
 
     /// True when the brackets at the `[` ahead can only hold types, because no index has a comma, a
-    /// `?` with nothing after it, a `&&` with no value before it, a `fn` or a `*mut`: `Pair[int, str]`,
+    /// `?` with nothing after it, a `&&` with no value before it, a `fn`, a `fails` or a `*mut`: `Pair[int, str]`,
     /// `Stack[int?]`.
     fn at_type_args(&self) -> bool {
         let mut depth = 0usize;
@@ -1435,7 +1441,7 @@ impl<'a> Parser<'a> {
             if matches!(before, TokenKind::Question) && ends_type
                 || matches!(kind, TokenKind::AmpAmp) && starts_type
                 || matches!(kind, TokenKind::Comma) && depth == 1
-                || matches!(kind, TokenKind::Fn)
+                || matches!(kind, TokenKind::Fn | TokenKind::Fails)
                 || matches!((before, kind), (TokenKind::Star, TokenKind::Mut))
             {
                 return true;

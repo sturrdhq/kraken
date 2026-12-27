@@ -270,6 +270,32 @@ impl<'a> FnChecker<'a> {
                 }
             }
             let name = Ident::new(fname, callee.span);
+            if let ("std/sync::spawn" | "std/sync::spawn_os", None, [function]) = (fname, &types, args)
+                && let Type::Fn(f) = self.type_of(&function.value).0
+                && f.params.is_empty()
+            {
+                return self.check_spawn(&f, args, span, &name);
+            }
+            if let ("std/sync::wait_each", None, [tasks]) = (fname, &types, args)
+                && let Type::List(task) = self.type_of(&tasks.value).0
+                && let Some(gives) = self.registry.result_of_task(&task).map(|gives| (gives.results().count(), gives))
+            {
+                let form = match gives {
+                    (0, _) => "_only",
+                    (1, Type::Fallible { .. }) => "_only_or_fail",
+                    (_, Type::Fallible { .. }) => "_or_fail",
+                    _ => "",
+                };
+                let name = Ident::new(format!("{fname}{form}"), callee.span);
+                let sig = match form {
+                    "_only" => Some(self.hidden_form(&name.name, name.span)),
+                    _ => self.function_version(&name.name, None, None, false, args, expected, &name),
+                };
+                return match sig {
+                    Some(sig) => self.check_user_fn_call(&sig, None, args, span),
+                    None => ExprInfo::error(),
+                };
+            }
             let sig = self.function_version(fname, None, types.as_deref(), false, args, expected, &name);
             let Some(sig) = sig else {
                 return ExprInfo::error();
@@ -291,6 +317,35 @@ impl<'a> FnChecker<'a> {
         self.report(found);
         self.check_args(args);
         ExprInfo::error()
+    }
+
+    /// Checks `sync.spawn(f)` and `sync.spawn_os(f)`. Its result is a task with the result of `f`. As a statement, nobody
+    /// can wait for it, so if `f` gives nothing, there is no need for a place to put a result.
+    fn check_spawn(&mut self, f: &FnType, args: &'a [CallArg], span: Span, name: &Ident) -> ExprInfo {
+        let result = match &f.error_type {
+            Some(err) => Type::Fallible { ok: Box::new(f.return_type.clone()), err: Box::new(err.clone()) },
+            None => f.return_type.clone(),
+        };
+        let sig = if result == Type::Void && self.statement == Some(span) {
+            Some(self.hidden_form(&format!("{}_only", name.name), name.span))
+        } else {
+            let sig = self.version_for_result(&name.name, result, name);
+            if sig.is_none() {
+                self.check_args(args);
+            }
+            sig
+        };
+        match sig {
+            Some(sig) => self.check_user_fn_call(&sig, None, args, span),
+            None => ExprInfo::error(),
+        }
+    }
+
+    /// Calls the function `key` of the library instead of the one that is written at `call`.
+    fn hidden_form(&mut self, key: &str, call: Span) -> FnSig {
+        self.findings.calls.insert(call, key.to_string());
+        self.findings.names.insert(call, key.to_string());
+        self.registry.functions[key].clone()
     }
 
     /// Whether a function that is given as a value has a result, and whether it can fail.
