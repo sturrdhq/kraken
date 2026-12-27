@@ -3898,6 +3898,7 @@ impl Walker {
             Ty::Ref { mutable, inner } => (*mutable, &**inner),
             other => (false, other),
         };
+        let has_number = value.is_some() && !matches!(inside, Ty::Map(..) | Ty::Range(_) | Ty::Unknown);
         let (item, value_ty) = match inside {
             Ty::Range(item) => ((**item).clone(), Ty::Unknown),
             Ty::List(item) | Ty::Array(item, _) => {
@@ -3910,6 +3911,8 @@ impl Walker {
             Ty::Named(name) if name == "str" => (Ty::named("char"), Ty::Unknown),
             _ => (self.own_item(inside, iter), Ty::Unknown),
         };
+        // The first of two names is a number, except for a map.
+        let (item, value_ty) = if has_number { (Ty::named("usize"), item) } else { (item, value_ty) };
         // While the loop reads a list, the list has to stay the same.
         let mut source = iter;
         loop {
