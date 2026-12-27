@@ -85,7 +85,7 @@ fn part_at<'a>(registry: &'a TypeRegistry, of: &Part<'a>, step: &UnionStep) -> O
             Some(Part { path, at: of.at + place.at, size: place.size, ty: &registry.structs[name].fields[k].1 })
         }
         (Type::Array(item, len), UnionStep::Item(Some(i))) if *i < *len as u128 => {
-            let size = of.size / *len as usize;
+            let size = of.size / *len;
             Some(Part { path, at: of.at + *i as usize * size, size, ty: item })
         }
         _ => None,
