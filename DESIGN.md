@@ -1631,7 +1631,7 @@ fn main() {
       +--> (Later: direct LLVM / Cranelift backend from Middle IR)
 ```
 
-**The list of functions in a panic** comes from `clang` itself. It writes notes for debuggers into the object files (DWARF), also in release, and they change nothing in the machine code. The functions that end a program with a panic are marked with `nomerge`, or `clang` would make one call out of several, and nobody could say in which function it was. That is the only thing that makes a program different: up to 0.6 % more code, and no more instructions while nothing panics. `src/objects.rs` reads from them where each call ends, and through which functions `clang` has put into each other. `src/calls.rs` turns that into a small table in the program, and `src/runtime/calls.c` reads it after a crash. The notes themselves don't go into the program.
+**The list of functions in a panic** comes from `clang` itself. It writes notes for debuggers into the object files (DWARF), also in release, and they change nothing in the machine code. The functions that end a program with a panic are marked with `nomerge`, or `clang` would make one call out of several, and nobody could say in which function it was. That makes the code of most programs less than 0.3 % larger, and 0.6 % in a very large one. They run no more instructions while nothing panics. `src/objects.rs` reads from them where each call ends, and through which functions `clang` has put into each other. `src/calls.rs` turns that into a small table in the program, and `src/runtime/calls.c` reads it after a crash. The notes themselves don't go into the program.
 
 ### Version Numbers
 
