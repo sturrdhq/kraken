@@ -791,6 +791,11 @@ impl<'r> Code<'r> {
             self.line(&format!("{name} = {value}\n}}"));
             return name;
         }
+        if let Type::Struct(name) | Type::Enum(name) = ty
+            && let Some(Own::By(half, Shape::Value(of))) = own(self.registry, name, Way::Read)
+        {
+            return self.read_own_value(ty, half, &of, depth);
+        }
         let (call, cast) = match ty {
             Type::Bool => ("parser.truth()".to_string(), None),
             Type::Str => ("parser.written()".to_string(), None),
@@ -843,27 +848,46 @@ impl<'r> Code<'r> {
         self.line(&format!("return {value}"));
     }
 
+    /// Reads a type whose `decode` takes a value of the type `of`. This stands where the value is used, so a number that
+    /// has a type of its own costs no more than the number.
+    fn read_own_value(&mut self, ty: &Type, half: &OwnHalf, of: &Type, depth: usize) -> String {
+        let fail = self.fail;
+        let (start, name) = (self.new_name(), self.new_name());
+        if half.can_fail {
+            self.line(&format!("parser.next_byte()\nlet {start} = parser.at"));
+        }
+        let value = if *of == Type::StrView {
+            let text = self.new_name();
+            self.line(&format!("let {text} = parser.part() else {{ {fail} }}"));
+            text
+        } else {
+            self.read(of, depth)
+        };
+        let call = format!("{}.{}({value})", self.ty(ty), self.own(half));
+        self.line(&match half.can_fail {
+            true => format!("let {name} = {call} else err {{\nparser.refuse({start}, err)\n{fail}\n}}"),
+            false => format!("let {name} = {call}"),
+        });
+        name
+    }
+
     /// The whole body that reads a type with its own `decode`.
     fn read_own(&mut self, ty: &Type, half: &OwnHalf, shape: &Shape) {
         if half.can_fail {
             self.line("parser.next_byte()\nlet start = parser.at");
         }
-        let mut skip = None;
-        let value = match shape {
-            Shape::Value(Type::StrView) => {
-                self.line("let text = parser.part() else { return none }");
-                "text".to_string()
+        let (skip, value) = match shape {
+            Shape::Value(of) => {
+                let value = self.read_own_value(ty, half, of, 0);
+                return self.line(&format!("return {value}"));
             }
-            Shape::Value(ty) => self.read(ty, 0),
             Shape::Items(_) => {
-                skip = Some("skip_items");
                 self.line("if !parser.open(91u8, level, \"a list\") { return none }\nlet mut state = 0u8");
-                "Items(parser: &mut *parser, level: level + 1, state: &mut state)".to_string()
+                ("skip_items", "Items(parser: &mut *parser, level: level + 1, state: &mut state)")
             }
             Shape::Members { .. } => {
-                skip = Some("skip_members");
                 self.line("if !parser.open(123u8, level, \"an object\") { return none }\nlet mut state = 0u8");
-                "Members(parser: &mut *parser, level: level + 1, state: &mut state, name_at: 0)".to_string()
+                ("skip_members", "Members(parser: &mut *parser, level: level + 1, state: &mut state, name_at: 0)")
             }
         };
         let call = format!("{}.{}({value})", self.ty(ty), self.own(half));
@@ -871,12 +895,9 @@ impl<'r> Code<'r> {
             true => format!("let made = {call} else err {{\nparser.refuse(start, err)\nreturn none\n}}"),
             false => format!("let made = {call}"),
         });
-        if let Some(skip) = skip {
-            // The loop in `decode` ends after a mistake, and `decode` can end before the loop does.
-            self.line("if parser.err_code != 0u8 { return none }");
-            self.line(&format!("if state != 2u8 && !{skip}(parser, state, level + 1) {{ return none }}"));
-        }
-        self.line("return made");
+        // The loop in `decode` ends after a mistake, and `decode` can end before the loop does.
+        self.line("if parser.err_code != 0u8 { return none }");
+        self.line(&format!("if state != 2u8 && !{skip}(parser, state, level + 1) {{ return none }}\nreturn made"));
     }
 
     /// Makes a key from the text `name`. None if `problem` finds that this type can't be one.
@@ -1151,22 +1172,28 @@ impl<'r> Code<'r> {
         }
     }
 
+    /// Writes the value at `place`, whose `encode` gives a value of the type `ty`.
+    fn write_own_value(&mut self, half: &OwnHalf, ty: &Type, place: &str, depth: usize) {
+        let (own, name) = (self.own(half), self.new_name());
+        self.line(&format!("let {name} = {place}.{own}()"));
+        self.write(ty, &name, depth);
+    }
+
     /// The whole body that writes a type with its own `encode`.
     fn write_own(&mut self, name: &str, half: &OwnHalf, shape: &Shape) {
         if contains_itself(self.registry, name) {
             self.line(&format!("if level > {MOST_LEVELS} {{ too_deep() }}"));
         }
-        let own = self.own(half);
-        self.line(&format!("let given = value.{own}()"));
         let brackets = match shape {
-            Shape::Value(ty) => return self.write(ty, "given", 0),
+            Shape::Value(ty) => return self.write_own_value(half, ty, "value", 0),
             Shape::Items(_) => ["[", "]"],
             Shape::Members { .. } => ["{", "}"],
         };
         self.name_lines();
         self.add(brackets[0]);
         self.flush();
-        self.line("let mut is_first = true");
+        let own = self.own(half);
+        self.line(&format!("let given = value.{own}()\nlet mut is_first = true"));
         let is_map = matches!(shape, Shape::Members { is_map: true, .. });
         self.line(if is_map { "for key, item in given.values {" } else { "for item in given.values {" });
         self.next_one();
@@ -1191,9 +1218,7 @@ impl<'r> Code<'r> {
             Type::Ref { inner, .. } => self.write_key(inner, &format!("(*{place})")),
             Type::Struct(name) | Type::Enum(name) => {
                 if let Some(Own::By(half, Shape::Value(text))) = own(self.registry, name, Way::Write) {
-                    let own = self.own(half);
-                    self.call(&format!("let name = {place}.{own}()"));
-                    self.write(&text, "name", 0);
+                    self.write_own_value(half, &text, place, 0);
                 }
             }
             Type::Str | Type::StrView => self.write(key, place, 0),
@@ -1342,6 +1367,12 @@ impl<'r> Code<'r> {
 
     /// Writes the value at `place`, which has the type `ty`.
     fn write(&mut self, ty: &Type, place: &str, depth: usize) {
+        if let Type::Struct(name) | Type::Enum(name) = ty
+            && let Some(Own::By(half, Shape::Value(of))) = own(self.registry, name, Way::Write)
+            && !contains_itself(self.registry, name)
+        {
+            return self.write_own_value(half, &of, place, depth);
+        }
         match ty {
             Type::Bool | Type::Int(_) => self.add_value(place),
             Type::Float(FloatType::F64) => self.call(&format!("write_num(out, {place})")),
