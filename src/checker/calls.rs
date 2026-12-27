@@ -2772,7 +2772,7 @@ impl<'a> FnChecker<'a> {
 
             _ => {
                 let mut found = self.no_method(&recv.ty, method);
-                if let Some(help) = self.end_of_channel(&recv.ty, object, method) {
+                if let Some(help) = self.form_since_change(&recv.ty, object, method) {
                     found = found.with_help(help);
                 }
                 self.report(found);
