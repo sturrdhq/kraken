@@ -1,0 +1,124 @@
+// The ways in which a local can get its value late, and the types that keep their start value.
+import { catch_panic, channel, spawn2, Receiver, Sender } from "std/sync"
+
+struct Row { a: int?, b: i32?, c: u8 }
+enum Shape { Dot, Round(int), Flat(u8, i32) }
+enum Color { Red, Green }
+enum Word { Nothing, One(str) }
+struct Named { name: str, row: Row }
+struct Listed { rows: [Row], n: u8 }
+struct Lent { row: &Row, n: u8 }
+struct Door {
+    n: u8
+    row: Row
+
+    auto fn close(self) { print("closed", self.n) }
+}
+
+fn sides(n: int) -> Row {
+    let row = if n > 2 {
+        Row(a: n, b: none, c: 1)
+    } else if n == 2 {
+        Row(a: none, b: 7, c: 2)
+    } else {
+        return Row(a: none, b: none, c: 3)
+    }
+    return row
+}
+
+fn found(rows: &[Row], c: u8) -> int? {
+    let mut best: int? = none
+    for i in 0..rows.len() {
+        if rows[i].c != c { continue }
+        let row = rows[i].copy()
+        if row.a == none { break }
+        best = row.a
+    }
+    return best
+}
+
+fn shape(n: int) -> Shape {
+    let mut shape = Shape.Dot
+    let mut i = 0
+    while i < n {
+        shape = when shape {
+            Dot { Shape.Round(i) }
+            Round(r) { Shape.Flat(r as u8, 5) }
+            Flat(a, b) { if b > 5 { Shape.Dot } else { Shape.Flat(a + 1, b + 1) } }
+        }
+        i += 1
+    }
+    return shape
+}
+
+fn late(n: int) -> Row {
+    let mut row = sides(n)
+    if n == 4 { row = Row(a: 1, b: 2, c: 3) }
+    row.b = none
+    row.c += 1
+    return row
+}
+
+fn crashes(n: int) -> int {
+    let row = sides(n)
+    let items = [1, 2, 3]
+    let last = Row(a: items[n], b: none, c: row.c)
+    return (last.a else 0) + (row.a else 10)
+}
+
+fn color(n: int) -> Color {
+    return if n > 0 { Color.Red } else { Color.Green }
+}
+
+fn word(n: int) -> Word {
+    return if n > 0 { Word.One(str("one")) } else { Word.Nothing }
+}
+
+fn array(n: int) -> int {
+    let mut items: [int?; 4] = [none; 4]
+    items[n] = n
+    let mut sum = 0
+    for item in items { sum += item else 100 }
+    return sum
+}
+
+// Between a value and its use, the task waits for the next number.
+fn answers(from: Receiver[int], to: Sender[Row]) {
+    while true {
+        let n = from.recv() else { break }
+        let row = if n > 3 { late(n) } else { sides(n) }
+        let shape = shape(n)
+        let more = from.recv() else { break }
+        let c = when shape { Flat(a, _) { a } _ { row.c } }
+        let _ = to.send(Row(a: row.a, b: more as i32, c: c))
+    }
+}
+
+fn keeps(n: int) {
+    let named = if n > 0 { Named(name: str("a"), row: sides(n)) } else { Named(name: str("b"), row: late(n)) }
+    let listed = Listed(rows: [sides(n), late(n)], n: 1)
+    let lent = Lent(row: &listed.rows[1], n: 2)
+    let door = Door(n: 3, row: lent.row.copy())
+    print(named.name, named.row, listed.rows.len() as u8 + listed.n, lent.row.c + lent.n, door.row)
+}
+
+fn main() {
+    let mut rows: [Row] = []
+    for n in 0..6 {
+        rows.push(sides(n))
+        print(sides(n), late(n), shape(n))
+        print(found(&rows, 1), found(&rows, 2), found(&rows, 9))
+    }
+    for n in 0..5 { print(catch_panic(crashes, n) else -1) }
+    print(color(1), color(0), word(1), word(0), array(2))
+    let numbers = channel[int](1)
+    let rows_back = channel[Row](1)
+    spawn2(answers, numbers.receiver, rows_back.sender)
+    for n in 0..5 {
+        let _ = numbers.sender.send(n)
+        let _ = numbers.sender.send(n + 10)
+        print(rows_back.receiver.recv())
+    }
+    keeps(0)
+    keeps(3)
+}

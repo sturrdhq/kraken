@@ -19,11 +19,18 @@ KR_UNUSED static int64_t kr_time_now_ms(void) {
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-/* Nanoseconds since some moment. It never goes back, so use it to measure time. */
+/* Nanoseconds since some moment. It never goes back, so use it to measure time. It stands still while the
+ * computer sleeps. */
 KR_UNUSED static int64_t kr_time_timer_ns(void) {
+#if defined(__APPLE__)
+    /* macOS uses this clock for all waits with a time, so a wait never seems to end too early. CLOCK_MONOTONIC
+     * runs a bit faster or slower than that while macOS corrects the time, and it goes on during sleep. */
+    return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+#endif
 }
 
 /* Waits at least this long, also if a signal interrupts it. */
