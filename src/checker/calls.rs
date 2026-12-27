@@ -693,7 +693,7 @@ impl<'a> FnChecker<'a> {
         let can_edit = !sig.name.contains('[') && module_of(&sig.name) == module_of(&self.fn_name);
         for (arg, (pname, pty, pspan)) in args.iter().zip(&sig.params[self_count..]) {
             if let Some(n) = &arg.name
-                && n.name != *pname
+                && !is_name_of(&n.name, pname)
             {
                 self.mistake(
                     "argument-form",

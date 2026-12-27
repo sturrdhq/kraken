@@ -14,7 +14,7 @@ use crate::ast::{Block, Item};
 use crate::lexer;
 use crate::parser;
 use crate::span::{Diagnostic, Span};
-use crate::types::{FloatType, IntType, Type, TypeRegistry};
+use crate::types::{CODABLE, FloatType, HasTrait, IntType, Limit, Type, TypeRegistry};
 
 pub(super) const JSON: &str = "std/json::Json";
 /// The functions and types of the library that the code uses by their own names.
@@ -171,11 +171,24 @@ pub(super) struct Problem {
     /// The field with the wrong type, and what is wrong with it.
     pub(super) label: Option<(Span, String)>,
     pub(super) help: Option<String>,
+    /// The type parameter that would need the limit `Codable`.
+    param: Option<Type>,
 }
 
-/// Finds the first type in `ty` that JSON has nothing for.
-pub(super) fn problem(registry: &TypeRegistry, ty: &Type, way: Way) -> Option<Problem> {
-    let mut search = Search { registry, way, seen: HashSet::new(), field: None };
+/// Whether a type has the trait `Codable`. It needs no `impl` for that, JSON only has to be able to read and write it.
+pub(crate) fn is_codable(registry: &TypeRegistry, ty: &Type, here: &[Limit]) -> HasTrait {
+    match [Way::Read, Way::Write].into_iter().find_map(|way| problem(registry, ty, way, here)) {
+        Some(found) => {
+            HasTrait::No { inner: found.param.unwrap_or_else(|| ty.clone()), needs: CODABLE.to_string() }
+        }
+        None if registry.mentions_stand_in(ty) => HasTrait::Open,
+        None => HasTrait::Yes,
+    }
+}
+
+/// Finds the first type in `ty` that JSON has nothing for. `here` are the limits of the code around it.
+pub(super) fn problem(registry: &TypeRegistry, ty: &Type, way: Way, here: &[Limit]) -> Option<Problem> {
+    let mut search = Search { registry, way, here, seen: HashSet::new(), field: None, param: None };
     let (why, help) = search.problem(ty)?;
     let does = if way == Way::Read { "read from JSON" } else { "written as JSON" };
     let (message, label) = match search.field {
@@ -184,7 +197,11 @@ pub(super) fn problem(registry: &TypeRegistry, ty: &Type, way: Way) -> Option<Pr
         }
         None => (format!("{why}, so it can't be {does}"), None),
     };
-    Some(Problem { message, label, help: help.map(str::to_string) })
+    let help = match &search.param {
+        Some(Type::Struct(param)) => Some(super::limits::one_more(param, CODABLE, here)),
+        _ => help.map(str::to_string),
+    };
+    Some(Problem { message, label, help, param: search.param })
 }
 
 /// True for a `Json`, also behind a pointer.
@@ -195,9 +212,11 @@ pub(super) fn is_json(ty: &Type) -> bool {
 struct Search<'r> {
     registry: &'r TypeRegistry,
     way: Way,
+    here: &'r [Limit],
     seen: HashSet<String>,
     /// The field that is being looked at: its struct, its name and its place.
     field: Option<(String, String, Span)>,
+    param: Option<Type>,
 }
 
 impl Search<'_> {
@@ -228,7 +247,14 @@ impl Search<'_> {
                 _ => self.problem(inner),
             },
             Type::Struct(name) => {
-                if self.registry.stand_ins.contains(name) || !self.seen.insert(name.clone()) {
+                if self.registry.stand_ins.contains(name) {
+                    if let HasTrait::No { inner, .. } = self.registry.has_trait(ty, CODABLE, self.here) {
+                        self.param = Some(inner);
+                        return Some((format!("no limit says that a `{ty}` has JSON"), None));
+                    }
+                    return None;
+                }
+                if !self.seen.insert(name.clone()) {
                     return None;
                 }
                 if let Some(found) = self.of_library(name) {
@@ -372,7 +398,7 @@ pub(super) fn body(
     start: usize,
 ) -> Option<(Block, HashMap<String, Type>, usize)> {
     let way = if matches!(made, Made::Parse | Made::Read) { Way::Read } else { Way::Write };
-    if problem(registry, ty, way).is_some() {
+    if problem(registry, ty, way, &[]).is_some() {
         return None;
     }
     let is_pretty = made == Made::WritePretty;

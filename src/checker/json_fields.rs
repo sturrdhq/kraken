@@ -5,9 +5,8 @@
 
 use super::*;
 use crate::names::module_of;
-use crate::types::{JsonField, JsonFields};
+use crate::types::{CODABLE, JsonField, JsonFields};
 
-const CODABLE: &str = "std/json::Codable";
 const FIELD: &str = "std/json::Field";
 const FIELDS: &str = "fields";
 

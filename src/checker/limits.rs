@@ -8,10 +8,11 @@
 //! same one, so another function `area` of a type never takes its place.
 
 use super::generics::{Origin, Template, is_about, is_certain};
+use super::json::{self, Problem, Way};
 use super::traits::LIMIT_HELP;
 use super::*;
 use crate::names::IN_MODULE;
-use crate::types::{HasTrait, ImplDef, Limit};
+use crate::types::{CODABLE, HasTrait, ImplDef, Limit};
 use std::sync::Arc;
 
 /// The codes of mistakes that say nothing about the limits, although the message has a `T` in it: every type can be
@@ -25,6 +26,7 @@ pub(super) const STORE_BY_LIMIT: &str = "store-by-limit";
 /// type that can be copied, a pointer, or one with another function of that name.
 const CERTAIN_WITH_LIMITS: &[&str] = &[
     "always-none",
+    "no-json",
     "no-value",
     "not-callable",
     "optional-has-no-error",
@@ -33,6 +35,7 @@ const CERTAIN_WITH_LIMITS: &[&str] = &[
     "self-by-value",
     "takes-no-self",
     "takes-self",
+    "unknown-type-argument",
 ];
 
 impl<'p> ProgramChecker<'p> {
@@ -129,12 +132,18 @@ impl<'p> ProgramChecker<'p> {
 
     /// Takes the mistakes after `before` that are certain because of the limits of the function `template`. Without
     /// limits, only the actual types tell whether something is one.
-    pub(super) fn take_certain_by_limits(&mut self, template: &str, before: usize) -> Vec<Diagnostic> {
+    /// `params` are all of its type parameters.
+    pub(super) fn take_certain_by_limits(
+        &mut self,
+        template: &str,
+        params: &HashSet<String>,
+        before: usize,
+    ) -> Vec<Diagnostic> {
         let limits = self.registry.limits_in(template);
         if limits.is_empty() || self.diagnostics.len() == before {
             return Vec::new();
         }
-        let open = &self.registry.stand_ins - &self.registry.limited;
+        let open = params - &self.registry.limited;
         let is_one_of = |d: &Diagnostic, codes: &[&str]| d.code.is_some_and(|code| codes.contains(&code));
         let mut found = Vec::new();
         for d in &self.diagnostics[before..] {
@@ -241,6 +250,13 @@ fn unmet_limit(
     None
 }
 
+/// The advice to give the type parameter `param` one more limit.
+pub(super) fn one_more(param: &str, of_trait: &str, here: &[Limit]) -> String {
+    let known = here.iter().filter(|limit| limit.name == param).filter_map(|limit| limit.of_trait.as_deref());
+    let all: Vec<&str> = known.chain([of_trait]).map(short).collect();
+    format!("add it to the limits: `{}: {}`", short(param), all.join(" + "))
+}
+
 /// The error for a type that doesn't have a trait. None if it has it, or if only the actual types can tell.
 pub(super) fn lacks_trait(
     registry: &TypeRegistry,
@@ -256,12 +272,20 @@ pub(super) fn lacks_trait(
         found = found.with_note(format!("it has it only if `{inner}` has the trait `{needs}`"));
     }
     let name = short(&needs);
+    let is_param = matches!(&inner, Type::Struct(param) if registry.stand_ins.contains(param));
+    if needs == CODABLE && !is_param && !matches!(inner, Type::Ref { .. } | Type::StrView) {
+        let why = [Way::Read, Way::Write].into_iter().find_map(|way| json::problem(registry, &inner, way, here));
+        if let Some(Problem { message, label, help, .. }) = why {
+            found = found.with_note(message).with_some_help(help);
+            return Some(match label {
+                Some((place, label)) => found.with_label(place, label),
+                None => found,
+            });
+        }
+    }
     let help = match &inner {
         Type::Struct(param) if registry.stand_ins.contains(param) => {
-            let known: Vec<&str> =
-                here.iter().filter(|l| l.name == *param).filter_map(|l| l.of_trait.as_deref()).collect();
-            let all: Vec<&str> = known.iter().map(|name| short(name)).chain([name]).collect();
-            format!("add it to the limits: `{}: {}`", short(param), all.join(" + "))
+            one_more(param, &needs, here)
         }
         Type::Ref { .. } | Type::StrView => {
             let value = inner.behind_pointers();

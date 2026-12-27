@@ -574,7 +574,7 @@ impl<'a> FnChecker<'a> {
         if expected.is_numeric() && actual.ty.is_numeric() {
             return Some(format!("convert explicitly with `as {expected}`"));
         }
-        if is_json(&actual.ty) && json::problem(self.registry, expected, Way::Read).is_none() {
+        if is_json(&actual.ty) && json::problem(self.registry, expected, Way::Read, self.limits).is_none() {
             let help = "say the type where the text is read, and it becomes that: `let value: ";
             return Some(format!("{help}{expected} = json.parse(text) ...`"));
         }

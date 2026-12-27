@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::*;
-use crate::checker::{bracket_types, fits_several_types};
+use crate::checker::{bracket_types, fits_several_types, is_name_of};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LoadedFile, Project};
 use crate::span::Span;
@@ -1647,14 +1647,14 @@ impl Analysis {
     }
 
     /// Every function that has to have the same name as this one: it can be the one of a trait, and then
-    /// there is one for each type with that trait. This one comes first.
+    /// there is one for each type with that trait. This one comes first. The same for a parameter.
     pub fn same_function(&self, id: SymbolId) -> Vec<SymbolId> {
         let mut found = vec![id];
         let mut next = 0;
         while let Some(&id) = found.get(next) {
             next += 1;
             let symbol = &self.symbols[id];
-            if symbol.kind != Kind::Method {
+            if !matches!(symbol.kind, Kind::Method | Kind::Param) {
                 continue;
             }
             let others = self.symbols.iter().enumerate();
@@ -2773,6 +2773,18 @@ impl Walker {
             };
             if let Some(id) = all.and_then(|all| all.iter().find(is_it).copied()) {
                 self.symbols[id].stands_for.push(wanted);
+                self.connect_params(id, wanted);
+            }
+        }
+    }
+
+    /// Connects the parameters of a function with the ones of the trait's function that it stands for. They have
+    /// the same names, because a call through the trait can use those.
+    fn connect_params(&mut self, function: SymbolId, wanted: SymbolId) {
+        let of = |id| self.params_of.get(&id).cloned().unwrap_or_default();
+        for (param, wanted) in of(function).into_iter().zip(of(wanted)) {
+            if is_name_of(&self.symbols[wanted].name, &self.symbols[param].name) {
+                self.symbols[param].stands_for.push(wanted);
             }
         }
     }
@@ -5666,7 +5678,7 @@ impl Walker {
     /// The parameter at this place of a function, if it has this name.
     fn param_called(&self, function: SymbolId, i: usize, name: &Ident) -> Option<SymbolId> {
         let id = *self.params_of.get(&function)?.get(i)?;
-        (self.symbols[id].name == name.name).then_some(id)
+        is_name_of(&name.name, &self.symbols[id].name).then_some(id)
     }
 
     fn check_count(&mut self, id: SymbolId, args: &[CallArg], span: Span) {
@@ -6362,8 +6374,10 @@ impl Walker {
                     "{remove}call it `_{}` if that's on purpose",
                     s.name
                 ));
+                // A call can still say `by: 3` when the parameter is called `_by`.
+                let is_inside = |at: &Span| s.visible.start <= at.start && at.end <= s.visible.end;
                 let edits = std::iter::once(s.span)
-                    .chain(s.uses.iter().copied())
+                    .chain(s.uses.iter().copied().filter(is_inside))
                     .map(|at| (Span::new(at.start, at.start), "_".to_string()))
                     .collect();
                 self.fix(format!("Rename to `_{}`", s.name), false, edits);

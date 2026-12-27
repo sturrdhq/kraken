@@ -2456,6 +2456,8 @@ impl Doc {
             // An imported name only counts for its file, and `self` for its function.
             _ if s.origin.is_some() || s.name == "self" => Reach::Module,
             (Kind::Let { .. } | Kind::Binding | Kind::TypeParam, _) => Reach::Module,
+            // The parameters of a trait's functions have the same names in every `impl`.
+            (Kind::Param, _) if !s.stands_for.is_empty() => Reach::Program,
             // A call can name it, as in `connect(port: 80)`.
             (Kind::Param, Some(function)) => is_pub(function),
             (Kind::Variant, Some(parent)) => of_enum(parent),
@@ -2983,6 +2985,9 @@ impl Doc {
         let places = self.places(pos, false);
         let mut edits: Vec<(Span, String)> =
             places.iter().map(|&at| (at, name.to_string())).collect();
+        if old.kind == Kind::Param {
+            self.keep_underscores(id, name, &mut edits);
+        }
         if let Some(origin) = &old.origin {
             // The other module keeps its name, so this file gives it another one with `as`.
             let is_own = name == origin.own_name();
@@ -3007,6 +3012,27 @@ impl Doc {
             ));
         }
         Ok(self.edits(edits))
+    }
+
+    /// A parameter that nothing uses can be called `_by`, where the trait and the calls have `by`. When one of them
+    /// gets a new name, the others keep what they have in front.
+    fn keep_underscores(&self, param: SymbolId, new: &str, edits: &mut Vec<(Span, String)>) {
+        let old = &self.analysis.symbols[param];
+        let plain = match old.name.starts_with('_') {
+            true => new.strip_prefix('_').unwrap_or(new),
+            false => new,
+        };
+        for (at, text) in edits.iter_mut() {
+            let written = self.text_at(at.start).at(*at);
+            let is_own = written == old.name && (*at == old.span || old.uses.contains(at));
+            if !is_own {
+                *text = match written.starts_with('_') {
+                    true => format!("_{plain}"),
+                    false => plain.to_string(),
+                };
+            }
+        }
+        edits.retain(|(at, text)| self.text_at(at.start).at(*at) != text);
     }
 
     /// Changes to one or more files.

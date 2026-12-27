@@ -1253,6 +1253,9 @@ pub struct Limit {
     pub at: Span,
 }
 
+/// The trait of `std/json` that a type also has without an `impl`, if JSON can read and write it.
+pub const CODABLE: &str = "std/json::Codable";
+
 /// Whether a type has a trait.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HasTrait {
@@ -2733,6 +2736,7 @@ impl TypeRegistry {
                 };
             }
             Type::Ref { .. } | Type::StrView => return no(),
+            _ if of_trait == CODABLE => return crate::checker::is_codable(self, ty, here),
             _ => Self::owner_name(ty),
         };
         match owner.and_then(|owner| Some((owner, self.impl_of(owner, of_trait)?))) {
@@ -2832,6 +2836,11 @@ impl TypeRegistry {
     /// True if a type parameter appears anywhere in `ty`.
     pub fn mentions_stand_in(&self, ty: &Type) -> bool {
         self.mentions_one_of(ty, &|name| self.stand_ins.contains(name))
+    }
+
+    /// The same for one that has no limit in the code that is checked now.
+    pub fn mentions_open(&self, ty: &Type) -> bool {
+        self.mentions_one_of(ty, &|name| self.stand_ins.contains(name) && !self.limited.contains(name))
     }
 
     /// True if the struct or enum that `is_one` looks for appears anywhere in `ty`.

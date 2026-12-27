@@ -1620,7 +1620,10 @@ impl<'p> ProgramChecker<'p> {
             alone.check_function(&v.decl, &v.env);
             let found = match holds_borrow {
                 true => alone.take_stored_by_limits(before),
-                false => alone.take_certain_by_limits(&template, before),
+                false => {
+                    let params = v.env.values().filter_map(TypeRegistry::owner_name).map(str::to_string).collect();
+                    alone.take_certain_by_limits(&template, &params, before)
+                }
             };
             alone.by_limits.extend(found);
         }
@@ -2093,10 +2096,11 @@ impl<'a> FnChecker<'a> {
 
     /// True if a generic function is checked by itself, and only the actual types tell what the type
     /// of a list or map is, as in `T(items: [none, 1])`. Its items can't be compared with each other.
+    /// A `T` with a limit is never a list or a map.
     pub(super) fn type_is_open(&self, expected: Option<&Type>) -> bool {
         self.kind == BodyKind::Alone
             && match expected {
-                Some(ty) => ty.is_error() || self.registry.mentions_stand_in(ty),
+                Some(ty) => ty.is_error() || self.registry.mentions_open(ty),
                 None => self.in_open_call,
             }
     }
@@ -2532,7 +2536,7 @@ impl<'a> FnChecker<'a> {
 
     /// Rejects a type that JSON has nothing for, and one with a field that is private here.
     fn check_json(&mut self, way: Way, ty: &Type, call: Span) {
-        if let Some(problem) = json::problem(self.registry, ty, way) {
+        if let Some(problem) = json::problem(self.registry, ty, way, self.limits) {
             let mut found = Diagnostic::error(problem.message, call).with_code("no-json").with_some_help(problem.help);
             if let Some((place, label)) = problem.label {
                 found = found.with_label(place, label);
