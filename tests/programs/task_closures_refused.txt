@@ -147,7 +147,7 @@ fn main() {
     print(t.wait())
 }
 //> cannot use `user` because `user.name` was moved out of it
-//> borrow `user.name` with `&`, or copy it with `.copy()` instead
+//> give the closure a copy, made before it: `let own = user.name.copy()`
 
 === not_mut
 import "std/sync"
@@ -449,7 +449,7 @@ struct Shop {
 }
 fn main() { Shop(name: str("a")).go() }
 //> this closure can't take `self` along
-//> let it use a value without pointers, such as a copy
+//> make a copy first: `let own = self.copy()`
 
 === outer_pointer
 import "std/sync"

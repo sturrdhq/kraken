@@ -11,6 +11,14 @@ use super::taken::Runs;
 use super::*;
 use crate::types::SigPlaces;
 
+/// A place outside that a closure gives away.
+pub(super) struct GivenAway {
+    pub(super) root: VarId,
+    pub(super) path: Vec<String>,
+    pub(super) ty: Type,
+    pub(super) at: Span,
+}
+
 /// A closure whose body is being checked.
 pub(super) struct Around {
     /// The first variable that belongs to it. Everything before is outside.
@@ -29,6 +37,8 @@ pub(super) struct Around {
     pub(super) used: Vec<(PlaceInfo, bool, Span)>,
     /// The variables outside that are named in it. If it owns them, this has every place where they are.
     pub(super) named: Vec<(VarId, Span)>,
+    /// The places outside that it gives away, if it can.
+    pub(super) given_away: Vec<GivenAway>,
     /// Where the value at the end of its body is.
     result: Option<Span>,
     /// The types of what it gives, and of the error that it can fail with.
@@ -167,17 +177,20 @@ impl<'a> FnChecker<'a> {
         let Some(root) = place.root else {
             return false;
         };
-        let Some(closure) = self.closures.iter().rev().find(|c| root < c.first_var) else {
+        let Some(closure) = self.closures.iter_mut().rev().find(|c| root < c.first_var) else {
             return false;
         };
         if closure.owns == Some(Runs::Once) {
+            let path = place.fields.iter().filter(|f| *f != HOP).cloned().collect();
+            closure.given_away.push(GivenAway { root, path, ty: ty.clone(), at: span });
             return false;
         }
+        let head = closure.head;
         let copy = self.registry.can_explicit_copy(ty).then(|| "use a pointer to it, or a `.copy()`".to_string());
         let name = place.fields.iter().filter(|f| *f != HOP).fold(self.vars[root].name.clone(), |name, f| format!("{name}.{f}"));
         let found = Diagnostic::error(format!("this closure can't give `{name}` away"), span)
             .with_code("closure-moves")
-            .with_label(closure.head, "can run more than once")
+            .with_label(head, "can run more than once")
             .with_some_help(copy);
         self.report(found);
         true
@@ -274,6 +287,7 @@ impl<'a> FnChecker<'a> {
             head,
             used: Vec::new(),
             named: Vec::new(),
+            given_away: Vec::new(),
             result: match closure.body.stmts.last() {
                 // An `if` alone gives nothing.
                 Some(Stmt { kind: StmtKind::Expr { expr, .. }, .. })
@@ -576,7 +590,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The closure as a value: a pointer to a new struct, with a pointer to every place that its body uses.
-    fn value_of_closure(&mut self, ty: Type, used: Vec<(PlaceInfo, bool, Span)>, span: Span) -> ExprInfo {
+    pub(super) fn value_of_closure(&mut self, ty: Type, used: Vec<(PlaceInfo, bool, Span)>, span: Span) -> ExprInfo {
         let Type::Ref { mutable, inner } = &ty else {
             return ExprInfo::error();
         };
