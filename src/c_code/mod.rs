@@ -458,7 +458,7 @@ mod tests {
 
     #[test]
     fn a_file_that_changes_during_a_build_is_not_in_a_list() {
-        let object = Object { start: PathBuf::from("/cache/c-1") };
+        let object = Object { start: PathBuf::from("/cache/c-1"), folders: Vec::new() };
         let file = env::temp_dir().join(format!("kraken_c_list_{}.h", process::id()));
         fs::write(&file, "int f(void);\n").unwrap();
         let name = file.to_str().unwrap().to_string();

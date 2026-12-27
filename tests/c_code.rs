@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 const HEADER: &str = include_str!("c_code/store.h");
@@ -150,17 +151,17 @@ fn objects(project: &Project) -> Vec<String> {
     found
 }
 
+/// A file that was saved just before a build is compiled again by the next one.
+fn wait_until_saved() {
+    thread::sleep(Duration::from_millis(2100));
+}
+
 /// The project is inside the folder for temporary files, and the build starts there or at the top.
 #[test]
 fn a_file_is_compiled_again_only_after_a_change() {
     let half = "extern \"C\" from \"store.h\" {\n    fn half(x: f64) -> f64\n}\nfn main() { print(half(3.0)) }\n";
-    for at_the_top in [false, true] {
+    let check = |at_the_top: bool| {
         let project = Project::with_library(half);
-        // A file that was saved just before a build is compiled again by the next one.
-        let saved = |path: &str, hours: u64| {
-            let file = fs::File::open(project.0.join(path)).expect("the file");
-            file.set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).expect("another time");
-        };
         let run = || {
             let main = project.0.join("src/main.kr");
             let out = match at_the_top {
@@ -170,8 +171,7 @@ fn a_file_is_compiled_again_only_after_a_change() {
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             text(&out.stdout)
         };
-        saved("c/store.h", 9);
-        saved("c/store.c", 9);
+        wait_until_saved();
         assert_eq!(run(), "1.5\n");
         let first = objects(&project);
         assert_eq!(run(), "1.5\n");
@@ -179,14 +179,68 @@ fn a_file_is_compiled_again_only_after_a_change() {
         assert_eq!(first.len(), 4, "two objects and their lists: {first:?}");
 
         project.write("c/store.c", &LIBRARY.replace("return x / 2;", "return x / 4;"));
-        saved("c/store.c", 8);
+        wait_until_saved();
         assert_eq!(run(), "0.75\n");
         assert_eq!(objects(&project).len(), 5);
         project.write("c/store.h", &format!("{HEADER}\n"));
-        saved("c/store.h", 8);
+        wait_until_saved();
         assert_eq!(run(), "0.75\n");
         assert_eq!(objects(&project).len(), 7);
-    }
+    };
+    thread::scope(|scope| [false, true].map(|at_the_top| scope.spawn(move || check(at_the_top))).map(|check| check.join().expect("right")));
+}
+
+/// Each time, `n.h` or what it says changes without another size or time of a file that clang has read.
+#[test]
+fn a_header_that_clang_would_find_now_is_seen() {
+    let manifest = "[package]\nname = \"n\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"c/n.c\"]\ninclude = [\"a\", \"b\"]\n";
+    let program = "extern \"C\" from \"num.h\" {\n    fn num() -> i32\n    fn n() -> i32\n}\nfn main() { print(num(), n()) }\n";
+    let num = "#include <lib/n.h>\nint n(void);\nstatic inline int num(void) { return N; }\n";
+    let old = SystemTime::now() - Duration::from_secs(9 * 3600);
+    let write = |project: &Project, path: &str, text: &str| {
+        project.write(path, text);
+        fs::File::open(project.0.join(path)).expect("the file").set_modified(old).expect("another time");
+    };
+    let cases = [
+        ("the same size and time", "b/lib/n.h", "3 3\n"),
+        ("an earlier folder", "a/lib/n.h", "3 3\n"),
+        // Only the C file names it in quotes, and it is in this folder.
+        ("the folder of the C file", "c/lib/n.h", "1 3\n"),
+        ("the folder of the Kraken file", "src/lib/n.h", "3 1\n"),
+        ("a header of the system", "a/limits.h", "1 1\n"),
+        ("a name that clang doesn't use", "b/n.h", "1 1\n"),
+    ];
+    let projects = cases.map(|_| {
+        let project = Project::new(&[]);
+        write(&project, "kraken.toml", manifest);
+        write(&project, "a/lib/other.h", "");
+        write(&project, "b/lib/n.h", "#include <limits.h>\n#define N 1\n");
+        write(&project, "b/num.h", num);
+        write(&project, "c/n.c", "#include \"lib/n.h\"\nint n(void) { return N; }\n");
+        write(&project, "src/main.kr", program);
+        project
+    });
+    wait_until_saved();
+    let check = |project: &Project, (name, path, want): (&str, &str, &str)| {
+        let before = project.run(&["run"]);
+        assert_eq!(before, "1 1\n", "{name}");
+        let first = objects(project);
+        assert_eq!(project.run(&["run"]), before, "{name}");
+        assert_eq!(objects(project), first, "{name}: nothing changed");
+        write(project, path, if path.ends_with("limits.h") { "" } else { "#include <limits.h>\n#define N 3\n" });
+        // The new one is too young for a list, so clang looks again.
+        assert_eq!(project.run(&["run"]), want, "{name}");
+        assert_ne!(objects(project), first, "{name}");
+        wait_until_saved();
+        assert_eq!(project.run(&["run"]), want, "{name}");
+        let last = objects(project);
+        assert_eq!(project.run(&["run"]), want, "{name}");
+        assert_eq!(objects(project), last, "{name}: compiled only once");
+    };
+    thread::scope(|scope| {
+        let checks: Vec<_> = projects.iter().zip(cases).map(|(project, case)| scope.spawn(move || check(project, case))).collect();
+        checks.into_iter().for_each(|check| check.join().expect("right"));
+    });
 }
 
 /// Tasks have a stack like the one of the main thread, and a C function that waits doesn't stop other tasks.

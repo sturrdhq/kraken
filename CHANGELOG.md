@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- C code is compiled again if a header appears that clang finds before the old one, such as in an earlier folder of `include` or next to the Kraken file, and if a header changes without another size or time. Before, the program kept the old code, and a declaration that had become wrong gave no error.
+
 ## 0.3.0
 
 - **Closures**: functions without a name that can use the variables around them. `sum(&xs, |x| x * k)` works for a function with a parameter `f: &fn(int) -> int`, and with `f: &mut fn(int)` the closure can also change variables.
