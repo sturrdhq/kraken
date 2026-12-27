@@ -58,6 +58,13 @@ const ABOUT_COPIES: &[&str] =
 
 /// How deep the types of a version can be nested if it is still checked with the limits of the functions that lead to it.
 const MAX_NESTING_WITHIN: usize = 8;
+/// The same for a function that calls itself with a longer type each time. Another function can start at it, so its first
+/// versions are always checked. Whether a mistake in a later one is found can depend on the order of the functions. That
+/// is no danger, because every call of such a function is an error.
+const MAX_NESTING_ENDLESS: usize = 3;
+/// How many versions are checked with the same limits, and 16 more for each function. A program only gets there if many
+/// functions call each other with longer and longer types. A mistake after that is found when somebody calls it.
+const MAX_VERSIONS_WITHIN: usize = 2000;
 
 /// The code for storing a borrow for too long in a type that is only known by its limits.
 pub(super) const STORE_BY_LIMIT: &str = "store-by-limit";
@@ -328,9 +335,12 @@ impl<'p> ProgramChecker<'p> {
             {
                 if !known.bodies.contains_key(&key) {
                     let template = self.registry.written_from.get(&key).cloned().unwrap_or_default();
+                    known.templates.insert(template.clone());
+                    let is_too_much = known.bodies.len() > MAX_VERSIONS_WITHIN + 16 * known.templates.len();
                     let body = match known.endless.contains(&template) {
-                        true => Body::default(),
-                        false => self.check_within(&key, reported),
+                        _ if is_too_much => Body::default(),
+                        true => self.check_within(&key, MAX_NESTING_ENDLESS, reported),
+                        false => self.check_within(&key, MAX_NESTING_WITHIN, reported),
                     };
                     let is_same = |(key, _): &&(String, usize)| self.registry.written_from.get(key) == Some(&template);
                     // Once isn't enough: it could go to one deep type and stay there.
@@ -360,7 +370,7 @@ impl<'p> ProgramChecker<'p> {
     }
 
     /// Checks the body of the version `key` with the limits of the function that it is called in.
-    fn check_within(&mut self, key: &str, reported: &[Span]) -> Body {
+    fn check_within(&mut self, key: &str, max_nesting: usize, reported: &[Span]) -> Body {
         let Some(template) = self.registry.written_from.get(key) else { return Body::default() };
         let own = self.registry.limits_in(template);
         let Some(v) = self.waiting.remove(key) else { return Body::default() };
@@ -371,7 +381,7 @@ impl<'p> ProgramChecker<'p> {
         let code = v.decl.span;
         let is_wrong = reported.iter().any(|at| code.start <= at.start && at.end <= code.end);
         // A function that calls itself with a longer type each time has no end.
-        let is_deep = v.env.values().any(|ty| self.registry.nesting(ty) > MAX_NESTING_WITHIN);
+        let is_deep = v.env.values().any(|ty| self.registry.nesting(ty) > max_nesting);
         let mut body = Body { is_deep, ..Body::default() };
         if gets_one && !is_wrong && !is_deep {
             let before = self.diagnostics.len();
@@ -496,9 +506,11 @@ struct Known {
     right: HashSet<String>,
     /// The versions that lead to one with a mistake, and which one that is.
     wrong: HashMap<String, String>,
-    /// The functions that call themselves with a longer type each time. Every call of one is an error, so no more
+    /// The functions that call themselves with a longer type each time. Every call of one is an error, so only the first
     /// versions of it are checked once that is known.
     endless: HashSet<String>,
+    /// The functions that the versions in `bodies` come from.
+    templates: HashSet<String>,
 }
 
 /// What the check of a body with the limits around it says.
