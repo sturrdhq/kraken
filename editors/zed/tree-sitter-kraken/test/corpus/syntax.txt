@@ -1170,6 +1170,43 @@ fn main() {
             (number)))))))
 
 ================================================================================
+Defaults of type parameters
+================================================================================
+
+fn parse[T = Json](text: &str) -> T { }
+fn both[A, B = [json.Json]]() { }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (type_parameters
+      (identifier)
+      (named_type
+        (identifier)))
+    (parameters
+      (parameter
+        (identifier)
+        (reference_type
+          (named_type
+            (identifier)))))
+    (named_type
+      (identifier))
+    (block))
+  (function
+    (identifier)
+    (type_parameters
+      (identifier)
+      (identifier)
+      (list_type
+        (named_type
+          (identifier)
+          (identifier))))
+    (parameters)
+    (block)))
+
+================================================================================
 Traits
 ================================================================================
 

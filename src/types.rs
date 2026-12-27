@@ -1138,6 +1138,9 @@ pub struct TypeRegistry {
     pub expanded: Option<Program>,
     /// The fields and methods without `pub`, `User.id` and `User.rename()`, with the places of their names.
     pub private: HashMap<String, Span>,
+    /// The functions whose body the compiler makes for a type of the user. They can use its private fields,
+    /// because that is checked where the user calls them.
+    pub made: HashSet<String>,
     /// The traits, by their full names.
     pub traits: HashMap<String, TraitDef>,
     /// The `impl`s for each type, by the name it is declared with, or `i64` for a built-in one.
@@ -2590,7 +2593,7 @@ impl TypeRegistry {
     pub fn is_private(&self, user: &str, owner: &str, member: &str, is_fn: bool) -> bool {
         let declared = self.declared_name(owner);
         let brackets = if is_fn { "()" } else { "" };
-        module_of(declared) != module_of(user) && self.private.contains_key(&format!("{declared}.{member}{brackets}"))
+        module_of(declared) != module_of(user) && !self.made.contains(user) && self.private.contains_key(&format!("{declared}.{member}{brackets}"))
     }
 
     /// The mistake in using a field or method of `owner` inside the function `user`, if it is private.

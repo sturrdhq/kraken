@@ -1,0 +1,863 @@
+// Reads and writes structs, lists, maps and numbers as JSON, without a line of code for the types. It also shows the
+// message for each kind of mistake.
+import "std/json"
+import { Json, ParseError } from "std/json"
+
+// ---- every type, there and back ----
+
+struct Inner { x: int, y: str }
+
+struct Pair[A, B] { a: A, b: B }
+
+struct Node { v: int, kids: [Node], next: Node? }
+
+struct Nothing {}
+
+struct Zoo {
+    i8_: i8
+    i16_: i16
+    i32_: i32
+    int_: int
+    u8_: u8
+    u16_: u16
+    u32_: u32
+    u64_: u64
+    us: usize
+    big: i128
+    ubig: u128
+    f: float
+    g: f32
+    c: char
+    b: bool
+    s: str
+    oi: int?
+    os: str?
+    oin: Inner?
+    ol: [int]?
+    ob: bool?
+    li: [int]
+    ls: [str]
+    lin: [Inner]
+    loi: [int?]
+    ll: [[u8]]
+    los: [str?]
+    a3: [int; 3]
+    as2: [str; 2]
+    a40: [u8; 40]
+    a0: [int; 0]
+    ms: [str: int]
+    mi: [int: str]
+    min: [str: Inner]
+    mu: [u8: [int]]
+    mo: [str: int?]
+    j: Json
+    oj: Json?
+    lj: [Json]
+    p: Pair[int, str]
+    pp: Pair[Inner, [Pair[int, bool]]]
+    n: Node
+    e: Nothing
+}
+
+fn every_type() {
+    let mut a40: [u8; 40] = [0u8; 40]
+    for i in 0..40 { a40[i] = i as u8 }
+    let z = Zoo(
+        i8_: -128i8,
+        i16_: -32768i16,
+        i32_: 2147483647i32,
+        int_: int.min,
+        u8_: 255u8,
+        u16_: 65535u16,
+        u32_: 4294967295u32,
+        u64_: 18446744073709551615u64,
+        us: 7,
+        big: -170141183460469231731687303715884105728i128,
+        ubig: 340282366920938463463374607431768211455u128,
+        f: 1.5e300,
+        g: 1.1f32,
+        c: '\n',
+        b: true,
+        s: str("a\"b\\ \u{1} ü 🎉"),
+        oi: none,
+        os: str("x"),
+        oin: Inner(x: 1, y: str("y")),
+        ol: [1, 2],
+        ob: false,
+        li: [1, 2, 3],
+        ls: [str("a"), str("")],
+        lin: [Inner(x: 5, y: str("z"))],
+        loi: [1, none, 3],
+        ll: [[1u8], []],
+        los: [none, str("q")],
+        a3: [7, 8, 9],
+        as2: [str("p"), str("q")],
+        a40: a40,
+        a0: [],
+        ms: [str("k\n"): 1],
+        mi: [-5: str("five")],
+        min: [str("i"): Inner(x: 2, y: str(""))],
+        mu: [9u8: [1]],
+        mo: [str("n"): none],
+        j: json.parse("[1,{\"a\":null}]") else { return },
+        oj: none,
+        lj: [Json.Null, Json.Int(4)],
+        p: Pair(a: 1, b: str("b")),
+        pp: Pair(a: Inner(x: 3, y: str("w")), b: [Pair(a: 4, b: true)]),
+        n: Node(
+            v: 1,
+            kids: [Node(v: 2, kids: [], next: none)],
+            next: Node(v: 3, kids: [], next: none),
+        ),
+        e: Nothing(),
+    )
+    let text = json.stringify(&z)
+    print(text)
+    let back: Zoo = json.parse(&text) else err {
+        print(err.to_text())
+        return
+    }
+    print(json.stringify(&back) == text, back.a40[39], back.c == '\n')
+    let any = json.parse(&text) else err {
+        print("any", err.to_text())
+        return
+    }
+    let again: Zoo = json.parse(&any.to_text()) else err {
+        print(err.to_text())
+        return
+    }
+    print(json.stringify(&again) == text)
+    // Something else than a struct.
+    let l: [int] = json.parse(" [1, 2 ,3] ") else { return }
+    let o: int? = json.parse("null") else err {
+        print(err.to_text())
+        return
+    }
+    let o2: int? = json.parse("5") else err {
+        print(err.to_text())
+        return
+    }
+    let s: str = json.parse("\"hi\"") else err {
+        print(err.to_text())
+        return
+    }
+    let m: [str: [int]] = json.parse("{\"a\": [1], \"b\": []}") else err {
+        print(err.to_text())
+        return
+    }
+    let t = json.parse[bool]("true") else err {
+        print(err.to_text())
+        return
+    }
+    print(
+        l,
+        o,
+        o2,
+        s,
+        m.len(),
+        t,
+        json.stringify(&5),
+        json.stringify("x"),
+        json.stringify(&l),
+        json.stringify(l[1..]),
+    )
+}
+
+// ---- wrong texts ----
+
+struct ReadUser { id: int, name: str, age: u8, role: str?, score: float, tags: [str], at: [int; 2] }
+
+struct ReadTeam { users: [ReadUser] }
+
+struct Many { m: [str: int] }
+
+struct Keys { m: [i8: int] }
+
+struct One { c: char, f: f32, u: u64, i: i128 }
+
+fn show[T](text: &str) {
+    let got = json.parse[T](text) else err {
+        print(err.to_text())
+        return
+    }
+    print("ok", json.stringify(&got))
+}
+
+fn read_user(change: &str) {
+    show[ReadTeam](
+        f"{{\"users\": [{{\"id\":1,\"name\":\"a\",\"age\":2,\"score\":1,\"tags\":[],\"at\":[1,2]}}, {change}]}}",
+    )
+}
+
+fn wrong_texts() {
+    for t in [
+        "{\"id\": \"x\"}", "{\"id\": 7.5}", "{\"id\": 7.0}", "{\"age\": 300}", "{\"age\": -1}",
+        "{\"age\": -0}", "{\"id\": 9223372036854775808}",
+        "{\"id\": -9223372036854775808, \"id\": 1}", "{\"name\": null}", "{\"name\": [1]}",
+        "{\"tags\": {}}", "{\"tags\": [\"a\", 5]}", "{\"at\": [1]}", "{\"at\": [1,2,3]}",
+        "{\"at\": 5}", "5", "null", "{\"id\": tru}", "{\"id\": true}", "{\"id\" 5}", "{id: 5}",
+        "{\"id\": 5,}",
+        "{\"extra\": {\"a\": [1, 2, {}]}, \"id\": \"long long long long long long long long long long long\"}",
+        "{\"id\": \"a\\nb\u{1}\"}", "{\"id\": 1e2}", "{\"id\": 1e400}",
+        "{\"id\": 1.0000000000000000001}", "{\"id\": 01}", "{\"id\": 1.}", "{\"id\": -}",
+        "{\"score\": 1e999}", "{\"score\": \"1\"}", "{\"id\"", "{\"id\":", "{", "{\"x\": 1e999}",
+        "{\"x\": \"\\ud800\"}", "{\"x\": 01}", "{\"i\\u0064\": 3}",
+    ] { read_user(t) }
+    show[ReadTeam]("")
+    show[ReadTeam]("{\"users\": []} x")
+    show[Many]("{\"m\": {\"a\": 1, \"b\": 2, \"a\": 3}}")
+    show[Many]("{\"m\": {\"a b\nc\": 1}}")
+    show[Many]("{\"m\": {\"a b\\nc\": \"x\"}}")
+    show[Many]("{\"m\": {\"a\": 1, \"\": true}}")
+    show[Keys]("{\"m\": {\"1\": 1, \"-128\": 2, \"01\": 3}}")
+    show[Keys]("{\"m\": {\"1\": 1, \"128\": 2}}")
+    show[Keys]("{\"m\": {\"1\": 1, \"1\": 2}}")
+    show[One]("{\"c\": \"ab\", \"f\": 1, \"u\": 1, \"i\": 1}")
+    show[One]("{\"c\": \"\", \"f\": 1, \"u\": 1, \"i\": 1}")
+    show[One]("{\"c\": \"ü\", \"f\": 1e39, \"u\": 1, \"i\": 1}")
+    show[One]("{\"c\": \"ü\", \"f\": 1e38, \"u\": 18446744073709551616, \"i\": 1}")
+    show[One](
+        "{\"c\": \"ü\", \"f\": 1e38, \"u\": 18446744073709551615, \"i\": 170141183460469231731687303715884105728}",
+    )
+    show[One](
+        "{\"c\": \"ü\", \"f\": 1.1, \"u\": 1844674407370955161.0e1, \"i\": -170141183460469231731687303715884105728}",
+    )
+    show[[int]]("[1, x]")
+    show[[int]]("[1 2]")
+    show[int]("\"5\"")
+    show[int?]("nul")
+    show[Inner]("nul")
+    show[Inner]("{\"x\": nulls, \"y\": \"\"}")
+    show[Inner]("true")
+    show[int]("\"a\u{61c}\u{ad}\u{2060}\u{2064}\u{2065}\u{202e}\"")
+}
+
+// ---- long numbers ----
+
+fn long_numbers() {
+    for text in [
+        "9223372036854775807", "9223372036854775808", "-9223372036854775808",
+        "-9223372036854775809", "9999999999999999999", "-1000000000000000000",
+    ] { show[int](text) }
+    for text in [
+        "9999999999999999999", "10000000000000000000", "18446744073709551615",
+        "18446744073709551616", "19999999999999999999", "28446744073709551615",
+        "100000000000000000000",
+    ] { show[u64](text) }
+    show[i32]("2147483648")
+    show[i32]("-2147483648")
+    show[u8]("1000000000000000001")
+    show[u8]("-1")
+}
+
+// ---- an optional before `else` ----
+
+struct Both { inner: Inner?, raw: Json? }
+
+struct Box[T] {
+    item: T
+
+    fn read(text: &str) -> Box[T] fails ParseError { return Box(item: try json.parse(text)) }
+
+    fn other[U](&self, text: &str) -> U fails ParseError { return try json.parse(text) }
+}
+
+fn inner_or_none(text: &str) -> Inner? { return json.parse(text) else { return none } }
+
+fn json_or_none(text: &str) -> Json? { return json.parse(text) else { return none } }
+
+fn list_or_none(text: &str) -> [int]? { return json.parse(text) else { return none } }
+
+fn box_or_none(text: &str) -> Box[Inner]? { return Box.read(text) else { return none } }
+
+fn own[T](text: &str) -> T fails str { return json.parse(text) else { fail str("no") } }
+
+fn own_or_none(text: &str) -> Inner? { return own(text) else { return none } }
+
+fn or_none() {
+    let good = "{\"x\": 1, \"y\": \"a\"}"
+    print(inner_or_none(good), inner_or_none("null"), json_or_none("null"), json_or_none("x"))
+    print(
+        list_or_none("[1]"),
+        list_or_none("{}"),
+        box_or_none(good),
+        own_or_none(good),
+        own_or_none("1"),
+    )
+    let inner: Inner? = json.parse(good) else { return }
+    let number: int? = json.parse("x") else 8
+    let method: Inner? = Box(item: 3).other(good) else { return }
+    let both = Both(
+        inner: json.parse(good) else { return },
+        raw: json.parse("null") else { return },
+    )
+    print(inner, number, method, both)
+    // `null` can be the value here, so these are none.
+    let a: Json? = json.parse("null") else err {
+        print(err)
+        return
+    }
+    let b: Box[Inner?] = Box(
+        item: json.parse("null") else err {
+            print(err)
+            return
+        },
+    )
+    print(a, b)
+}
+
+// ---- escapes at every place of a text ----
+
+fn quoted_slowly(text: &str) -> str {
+    let mut out = str("\"")
+    for c in text {
+        when c {
+            '"' { out.push_str("\\\"") }
+            '\\' { out.push_str("\\\\") }
+            '\n' { out.push_str("\\n") }
+            '\r' { out.push_str("\\r") }
+            '\t' { out.push_str("\\t") }
+            '\u{8}' { out.push_str("\\b") }
+            '\u{c}' { out.push_str("\\f") }
+            _ {
+                if (c as u32) < 32 { out.push_str(f"\\u{c as u32:04x}") } else { out.push(c) }
+            }
+        }
+    }
+    out.push('"')
+    return out
+}
+
+fn escapes() {
+    let mut wrong = 0
+    let mut count = 0
+    for size in 0..40 {
+        for place in 0..size + 1 {
+            for special in [
+                "\"", "\\", "\n", "\u{0}", "\u{1f}\u{8}\u{c}", " ", "ü", "\u{7f}🎉", "\r\"\t",
+            ] {
+                let mut text = str("")
+                for i in 0..size {
+                    if i == place { text.push_str(special) }
+                    text.push(char.from(97 + (i % 26) as u32) else 'x')
+                }
+                if place == size { text.push_str(special) }
+                let all = [text.copy(), str("x"), text]
+                let out = json.stringify(&all)
+                let one = quoted_slowly(&all[0])
+                count += 1
+                let back: [str] = json.parse(&out) else {
+                    wrong += 1
+                    continue
+                }
+                if out != f"[{one},\"x\",{one}]" || back != all { wrong += 1 }
+            }
+        }
+    }
+    print(f"{count} texts, {wrong} wrong")
+    // The reader makes short texts with an escape in the same place, but not long ones.
+    for size in [4094, 4095, 4096, 4097, 20000] {
+        let mut long = str("\n")
+        for i in 1..size { long.push(char.from(97 + (i % 26) as u32) else 'x') }
+        let all = [str("a\nb"), long.copy(), str("\t"), long, str("\"c")]
+        let back: [str] = json.parse(&json.stringify(&all)) else { return }
+        print(size, back == all)
+    }
+}
+
+// ---- more levels than one line has room for ----
+
+struct Tree { kids: [Tree] }
+
+fn deep_lines() {
+    let mut tree = Tree(kids: [])
+    for _ in 0..40 { tree = Tree(kids: [tree]) }
+    let text = json.pretty(&tree)
+    let mut most = 0usize
+    for line in text.split("\n") {
+        let spaces = line.find("\"") else line.len()
+        if spaces > most { most = spaces }
+    }
+    let back: Json = json.parse(&text) else { return }
+    print(most, text == back.to_pretty(), json.stringify(&tree) == back.to_text())
+}
+
+// ---- fields with odd names, and in another order ----
+
+struct Odd {
+    type_: int
+    self_: int
+    value: int
+    id: int
+    parser: int
+    level: int
+    out: int
+    start: int
+    next: int
+    is_first: int
+    seen0: int
+    f0: int
+    g0: int
+    name: int
+    v1: int
+    text: int
+    state: int
+}
+
+// The compiler uses these names in the code that it makes.
+// lint: allow(naming)
+struct reader { read_value: int, write_int: str, Parser: bool }
+
+// lint: allow(naming)
+struct T0 { T1: int, T0: T1? }
+
+struct T1 { x: int }
+
+struct AllOptional { a: int?, b: str? }
+
+fn odd_names() {
+    let o = Odd(
+        type_: 1,
+        self_: 2,
+        value: 3,
+        id: 4,
+        parser: 5,
+        level: 6,
+        out: 7,
+        start: 8,
+        next: 9,
+        is_first: 10,
+        seen0: 11,
+        f0: 12,
+        g0: 13,
+        name: 14,
+        v1: 15,
+        text: 16,
+        state: 17,
+    )
+    let t = json.stringify(&o)
+    print(t)
+    let p: Odd = json.parse(&t) else { return }
+    print(p)
+    let r: reader = json.parse(
+        "{\"Parser\": true, \"write_int\": \"x\", \"read_\\u0076alue\": 5}",
+    ) else err {
+        print(err.to_text())
+        return
+    }
+    print(r, json.stringify(&r))
+    let q: T0 = json.parse("{\"T1\": 3, \"T0\": {\"x\": 5}}") else err {
+        print(err.to_text())
+        return
+    }
+    print(q, json.stringify(&q))
+    let all: [AllOptional] = json.parse("[{}, {}, {\"b\": \"\"}, {\"b\": null}]") else err {
+        print(err.to_text())
+        return
+    }
+    print(all)
+    for bad in [
+        "{\"write_int\": 1, \"write_int\": 2}", "\u{FEFF}{}", "   ", "{} {}",
+        "{\"Parser\": true, \"Parser\": false}", "{\"\": 1}",
+    ] {
+        let r: reader = json.parse(bad) else err {
+            print(err.to_text())
+            continue
+        }
+        print(r)
+    }
+}
+
+// ---- where the type comes from ----
+
+struct User { id: int, name: str }
+
+struct Holder { u: User, n: int }
+
+fn ret(t: &str) -> User fails ParseError { return try json.parse(t) }
+
+fn load[T](t: &str) -> T fails ParseError { return try json.parse(t) }
+
+fn take(u: User) -> int { return u.id }
+
+fn opt(t: &str) -> User? { return json.parse(t) else _err { return none } }
+
+fn where_the_type_comes_from() {
+    let t = "{\"id\": 1, \"name\": \"a\"}"
+    let bad = "{\"id\": 1}"
+    let a = ret(t) else { return }
+    let b: User = load(t) else { return }
+    let c = load[User](t) else { return }
+    print(a, b, c)
+    print(take(json.parse(t) else { return }))
+    let h = Holder(u: json.parse(t) else { return }, n: json.parse("5") else 0)
+    print(h)
+    let yes = true
+    let d: User = yes ? (json.parse(t) else { return }) : (json.parse(bad) else { return })
+    print(d)
+    let f: User = json.parse(bad) else User(id: 8, name: str("x"))
+    print(f)
+    print(opt(t), opt(bad))
+    let list: [User] = json.parse(
+        "[{\"id\": 1, \"name\": \"a\"}, {\"name\": \"b\", \"id\": 2}]",
+    ) else { return }
+    for u in &list { print(u.id, u.name) }
+    let mut m: [str: User] = [:]
+    m[str("k")] = json.parse(t) else { return }
+    print(json.stringify(&m))
+}
+
+// ---- values inside each other ----
+
+struct DeepNode { v: int, kids: [DeepNode] }
+
+struct Opt { next: Opt? }
+
+struct M { m: [str: M] }
+
+fn nest(open: &str, close: &str, inner: &str, n: int) -> str {
+    let mut t = str("")
+    for _ in 0..n { t.push_str(open) }
+    t.push_str(inner)
+    for _ in 0..n { t.push_str(close) }
+    return t
+}
+
+fn deep_values() {
+    for n in [63, 64, 65, 100] {
+        let a: DeepNode = json.parse(&nest("{\"v\":1,\"kids\":[", "]}", "", n)) else err {
+            print(n, "DeepNode", err.to_text())
+            continue
+        }
+        print(n, json.stringify(&a).len())
+        let _j = json.parse(&json.stringify(&a)) else err {
+            print("Json", err.to_text())
+            continue
+        }
+    }
+    for n in [126, 127, 128, 129, 5000] {
+        let o: Opt = json.parse(&nest("{\"next\":", "}", "{}", n)) else err {
+            print(n, "Opt", err.to_text())
+            continue
+        }
+        print(n, json.stringify(&o).len())
+        let j = json.parse(&nest("{\"next\":", "}", "{}", n)) else err {
+            print(n, "Json", err.to_text())
+            continue
+        }
+        print(json.stringify(&j).len())
+    }
+    for n in [63, 64] {
+        let o: M = json.parse(&nest("{\"m\":{\"a\":", "}}", "{\"m\":{}}", n)) else err {
+            print(n, "M", err.to_text())
+            continue
+        }
+        print(n, json.stringify(&o).len())
+    }
+    // Skipped fields count too.
+    for n in [127, 128] {
+        let t = f"{{\"x\":{nest("[", "]", "", n)},\"v\":1,\"kids\":[]}}"
+        let o: DeepNode = json.parse(&t) else err {
+            print(n, "skipped", err.to_text())
+            continue
+        }
+        print(n, o)
+    }
+}
+
+// ---- over several lines ----
+
+struct Shown {
+    name: str
+    tags: [str]
+    users: [Person]
+    more: [str: int]
+    empty: [int]
+    nothing: Person?
+}
+
+struct Person { id: int, role: str? }
+
+fn several_lines() {
+    let t = Shown(
+        name: str("a\"b,[{:\\"),
+        tags: [str("x"), str("\\\\\"")],
+        users: [Person(id: 1, role: none), Person(id: 2, role: str("ü"))],
+        more: [str("{"): 1],
+        empty: [],
+        nothing: none,
+    )
+    print(json.pretty(&t))
+    let v = json.parse(&json.stringify(&t)) else { return }
+    print(
+        json.pretty(&t) == v.to_pretty(),
+        json.pretty(&v) == v.to_pretty(),
+        json.pretty(&5),
+        json.pretty("a"),
+        json.pretty(&[1, 2]),
+    )
+}
+
+// ---- what closes after a mistake ----
+
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+struct Logs {
+    first: Log
+    three: [Log; 3]
+    many: [str: [Log?]]
+    last: int
+}
+
+fn log(name: &str) -> str { return f"{{\"name\": \"{name}\"}}" }
+
+fn logs(text: &str) {
+    let all: Logs = json.parse(text) else err {
+        print(err.to_text())
+        return
+    }
+    print("read", all.last)
+}
+
+fn after_a_mistake() {
+    let a = f"\"first\": {log("a")}"
+    let two = f"{log("b")}, {log("c")}"
+    let three = f"\"three\": [{two}, {log("d")}]"
+    logs(f"{{{a}, {three}, \"many\": {{\"x\": [{log("e")}, null]}}, \"last\": 1}}")
+    logs(f"{{{a}, {three}, \"many\": {{\"x\": [{log("e")}, null]}}, \"last\": \"\"}}")
+    logs(f"{{{a}, {three}, \"many\": {{\"x\": [{log("e")}, 5]}}, \"last\": 1}}")
+    logs(f"{{{a}, {three}, \"many\": {{\"x\": [{log("e")}], \"x\": [{log("f")}]}}, \"last\": 1}}")
+    logs(f"{{{a}, \"three\": [{two}], \"many\": {{}}, \"last\": 1}}")
+    logs(f"{{{a}, \"three\": [{two}, {two}], \"many\": {{}}, \"last\": 1}}")
+    logs(f"{{{a}, \"three\": [{two}, {{}}], \"many\": {{}}, \"last\": 1}}")
+    logs(f"{{{a}, {three}, {a}, \"many\": {{}}, \"last\": 1}}")
+    logs(f"{{{a}, {three}, \"last\": 1}}")
+    logs(f"{{{a}, {three}, \"many\": {{}}, \"last\": 1}} 5")
+}
+
+fn main() {
+    every_type()
+    wrong_texts()
+    long_numbers()
+    or_none()
+    escapes()
+    odd_names()
+    where_the_type_comes_from()
+    deep_values()
+    several_lines()
+    deep_lines()
+    after_a_mistake()
+}
+
+//> {"i8_":-128,"i16_":-32768,"i32_":2147483647,"int_":-9223372036854775808,"u8_":255,"u16_":65535,"u32_":4294967295,"u64_":18446744073709551615,"us":7,"big":-170141183460469231731687303715884105728,"ubig":340282366920938463463374607431768211455,"f":1.5e+300,"g":1.1,"c":"\n","b":true,"s":"a\"b\\ \u0001 ü 🎉","oi":null,"os":"x","oin":{"x":1,"y":"y"},"ol":[1,2],"ob":false,"li":[1,2,3],"ls":["a",""],"lin":[{"x":5,"y":"z"}],"loi":[1,null,3],"ll":[[1],[]],"los":[null,"q"],"a3":[7,8,9],"as2":["p","q"],"a40":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39],"a0":[],"ms":{"k\n":1},"mi":{"-5":"five"},"min":{"i":{"x":2,"y":""}},"mu":{"9":[1]},"mo":{"n":null},"j":[1,{"a":null}],"oj":null,"lj":[null,4],"p":{"a":1,"b":"b"},"pp":{"a":{"x":3,"y":"w"},"b":[{"a":4,"b":true}]},"n":{"v":1,"kids":[{"v":2,"kids":[],"next":null}],"next":{"v":3,"kids":[],"next":null}},"e":{}}
+//> true 39 true
+//> true
+//> [1, 2, 3] none 5 hi 2 true 5 "x" [1,2,3] [2,3]
+//> users[1].id: expected a number, found "x" (line 1, column 79)
+//> users[1].id: expected a whole number, found 7.5 (line 1, column 79)
+//> users[1]: `name` is missing (line 1, column 72)
+//> users[1].age: 300 doesn't fit in a u8, which goes from 0 to 255 (line 1, column 80)
+//> users[1].age: -1 doesn't fit in a u8, which goes from 0 to 255 (line 1, column 80)
+//> users[1]: `id` is missing (line 1, column 72)
+//> users[1].id: 9223372036854775808 doesn't fit in an int, which goes from -9223372036854775808 to 9223372036854775807 (line 1, column 79)
+//> users[1]: `id` is there twice (line 1, column 101)
+//> users[1].name: expected text, found null (line 1, column 81)
+//> users[1].name: expected text, found a list (line 1, column 81)
+//> users[1].tags: expected a list, found an object (line 1, column 81)
+//> users[1].tags[1]: expected text, found 5 (line 1, column 87)
+//> users[1].at: expected a list of exactly 2 values (line 1, column 79)
+//> users[1].at: expected a list of exactly 2 values (line 1, column 79)
+//> users[1].at: expected a list of exactly 2 values, found 5 (line 1, column 79)
+//> users[1]: expected an object, found 5 (line 1, column 72)
+//> users[1]: expected an object, found null (line 1, column 72)
+//> line 1, column 79: expected a value
+//> users[1].id: expected a number, found true (line 1, column 79)
+//> line 1, column 78: expected `:`
+//> line 1, column 73: expected a name in double quotes
+//> line 1, column 81: expected a name in double quotes
+//> users[1].id: expected a number, found "long long long long long long long long ..." (line 1, column 107)
+//> users[1].id: expected a number, found "a\nb\u0001" (line 1, column 79)
+//> users[1]: `name` is missing (line 1, column 72)
+//> users[1].id: 1e400 doesn't fit in an int, which goes from -9223372036854775808 to 9223372036854775807 (line 1, column 79)
+//> users[1].id: expected a whole number, found 1.0000000000000000001 (line 1, column 79)
+//> line 1, column 80: a number can't start with `0`
+//> line 1, column 81: expected a digit
+//> line 1, column 80: expected a digit
+//> line 1, column 82: this number is too large
+//> users[1].score: expected a number, found "1" (line 1, column 82)
+//> line 1, column 77: expected `:`
+//> line 1, column 78: expected a value
+//> line 1, column 73: expected a name in double quotes
+//> users[1]: `id` is missing (line 1, column 72)
+//> line 1, column 79: this escape is only half of a character
+//> line 1, column 79: a number can't start with `0`
+//> users[1]: `name` is missing (line 1, column 72)
+//> line 1, column 1: expected a value, but the text ended
+//> line 1, column 15: expected nothing after the value
+//> m: `a` is there twice (line 1, column 24)
+//> line 1, column 12: a control character in text has to be written as an escape such as `\n`
+//> m["a b\nc"]: expected a number, found "x" (line 1, column 18)
+//> m[""]: expected a number, found true (line 1, column 20)
+//> m: the name `01` has to be an i8, which goes from -128 to 127 (line 1, column 27)
+//> m: the name `128` has to be an i8, which goes from -128 to 127 (line 1, column 16)
+//> m: `1` is there twice (line 1, column 16)
+//> c: expected one character, found "ab" (line 1, column 7)
+//> c: expected one character, found "" (line 1, column 7)
+//> f: 1e39 doesn't fit in an f32 (line 1, column 17)
+//> u: 18446744073709551616 doesn't fit in a u64, which goes from 0 to 18446744073709551615 (line 1, column 28)
+//> i: 170141183460469231731687303715884105728 doesn't fit in an i128, which goes from -170141183460469231731687303715884105728 to 170141183460469231731687303715884105727 (line 1, column 55)
+//> ok {"c":"ü","f":1.1,"u":18446744073709551610,"i":-170141183460469231731687303715884105728}
+//> line 1, column 5: expected a value
+//> line 1, column 4: expected `,` or `]`
+//> line 1, column 1: expected a number, found "5"
+//> line 1, column 4: expected `null`, but the text ended
+//> line 1, column 1: expected a value
+//> line 1, column 7: expected a value
+//> line 1, column 1: expected an object, found true
+//> line 1, column 1: expected a number, found "a\u061c\u00ad\u2060\u2064⁥\u202e"
+//> ok 9223372036854775807
+//> line 1, column 1: 9223372036854775808 doesn't fit in an int, which goes from -9223372036854775808 to 9223372036854775807
+//> ok -9223372036854775808
+//> line 1, column 1: -9223372036854775809 doesn't fit in an int, which goes from -9223372036854775808 to 9223372036854775807
+//> line 1, column 1: 9999999999999999999 doesn't fit in an int, which goes from -9223372036854775808 to 9223372036854775807
+//> ok -1000000000000000000
+//> ok 9999999999999999999
+//> ok 10000000000000000000
+//> ok 18446744073709551615
+//> line 1, column 1: 18446744073709551616 doesn't fit in a u64, which goes from 0 to 18446744073709551615
+//> line 1, column 1: 19999999999999999999 doesn't fit in a u64, which goes from 0 to 18446744073709551615
+//> line 1, column 1: 28446744073709551615 doesn't fit in a u64, which goes from 0 to 18446744073709551615
+//> line 1, column 1: 100000000000000000000 doesn't fit in a u64, which goes from 0 to 18446744073709551615
+//> line 1, column 1: 2147483648 doesn't fit in an i32, which goes from -2147483648 to 2147483647
+//> ok -2147483648
+//> line 1, column 1: 1000000000000000001 doesn't fit in a u8, which goes from 0 to 255
+//> line 1, column 1: -1 doesn't fit in a u8, which goes from 0 to 255
+//> Inner(x: 1, y: "a") none Null none
+//> [1] none Box(item: Inner(x: 1, y: "a")) Inner(x: 1, y: "a") none
+//> Inner(x: 1, y: "a") 8 Inner(x: 1, y: "a") Both(inner: Inner(x: 1, y: "a"), raw: Null)
+//> none Box(item: none)
+//> 7380 texts, 0 wrong
+//> 4094 true
+//> 4095 true
+//> 4096 true
+//> 4097 true
+//> 20000 true
+//> {"type_":1,"self_":2,"value":3,"id":4,"parser":5,"level":6,"out":7,"start":8,"next":9,"is_first":10,"seen0":11,"f0":12,"g0":13,"name":14,"v1":15,"text":16,"state":17}
+//> Odd(type_: 1, self_: 2, value: 3, id: 4, parser: 5, level: 6, out: 7, start: 8, next: 9, is_first: 10, seen0: 11, f0: 12, g0: 13, name: 14, v1: 15, text: 16, state: 17)
+//> reader(read_value: 5, write_int: "x", Parser: true) {"read_value":5,"write_int":"x","Parser":true}
+//> T0(T1: 3, T0: T1(x: 5)) {"T1":3,"T0":{"x":5}}
+//> [AllOptional(a: none, b: none), AllOptional(a: none, b: none), AllOptional(a: none, b: ""), AllOptional(a: none, b: none)]
+//> write_int: expected text, found 1 (line 1, column 15)
+//> line 1, column 1: expected a value
+//> line 1, column 4: expected a value, but the text ended
+//> line 1, column 1: `read_value` is missing
+//> line 1, column 18: `Parser` is there twice
+//> line 1, column 1: `read_value` is missing
+//> User(id: 1, name: "a") User(id: 1, name: "a") User(id: 1, name: "a")
+//> 1
+//> Holder(u: User(id: 1, name: "a"), n: 5)
+//> User(id: 1, name: "a")
+//> User(id: 8, name: "x")
+//> User(id: 1, name: "a") none
+//> 1 a
+//> 2 b
+//> {"k":{"id":1,"name":"a"}}
+//> 63 1071
+//> 64 1088
+//> 65 DeepNode line 1, column 961: more than 128 arrays and objects inside each other
+//> 100 DeepNode line 1, column 961: more than 128 arrays and objects inside each other
+//> 126 1147
+//> 1136
+//> 127 1156
+//> 1145
+//> 128 Opt line 1, column 1025: more than 128 arrays and objects inside each other
+//> 129 Opt line 1, column 1025: more than 128 arrays and objects inside each other
+//> 5000 Opt line 1, column 1025: more than 128 arrays and objects inside each other
+//> 63 764
+//> 64 M line 1, column 641: more than 128 arrays and objects inside each other
+//> 127 DeepNode(v: 1, kids: [])
+//> 128 skipped line 1, column 133: more than 128 arrays and objects inside each other
+//> {
+//>   "name": "a\"b,[{:\\",
+//>   "tags": [
+//>     "x",
+//>     "\\\\\""
+//>   ],
+//>   "users": [
+//>     {
+//>       "id": 1,
+//>       "role": null
+//>     },
+//>     {
+//>       "id": 2,
+//>       "role": "ü"
+//>     }
+//>   ],
+//>   "more": {
+//>     "{": 1
+//>   },
+//>   "empty": [],
+//>   "nothing": null
+//> }
+//> true true 5 "a" [
+//>   1,
+//>   2
+//> ]
+//> 162 true true
+//> read 1
+//> close a
+//> close b
+//> close c
+//> close d
+//> close e
+//> close e
+//> close b
+//> close c
+//> close d
+//> close a
+//> last: expected a number, found "" (line 1, column 128)
+//> close e
+//> close b
+//> close c
+//> close d
+//> close a
+//> many.x[1]: expected an object, found 5 (line 1, column 112)
+//> close e
+//> close f
+//> close b
+//> close c
+//> close d
+//> close a
+//> many: `x` is there twice (line 1, column 113)
+//> close c
+//> close b
+//> close a
+//> three: expected a list of exactly 3 values (line 1, column 35)
+//> close b
+//> close c
+//> close b
+//> close a
+//> three: expected a list of exactly 3 values (line 1, column 35)
+//> close c
+//> close b
+//> close a
+//> three[2]: `name` is missing (line 1, column 66)
+//> close b
+//> close c
+//> close d
+//> close a
+//> line 1, column 82: `first` is there twice
+//> close b
+//> close c
+//> close d
+//> close a
+//> line 1, column 1: `many` is missing
+//> close a
+//> close b
+//> close c
+//> close d
+//> line 1, column 105: expected nothing after the value

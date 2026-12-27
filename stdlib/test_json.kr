@@ -1,5 +1,5 @@
 // Reads, uses, builds and writes JSON, and shows the message for each kind of mistake.
-import { Json, Member, parse } from "json"
+import { Json, Member, parse } from "std/json"
 
 fn show(text: &str) {
     let value = parse(text) else err {
