@@ -30,6 +30,7 @@ use crate::runtime::{
     KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::span::Span;
+use crate::start_values::written_before_read;
 use crate::types::{
     is_nullable_pointer, is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry,
 };
@@ -518,6 +519,9 @@ struct CGenerator<'a> {
     enums_by_name: HashMap<String, &'a IrEnum>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
+    /// The answers of `holds_only_numbers` and of `has_gaps`.
+    only_numbers: RefCell<HashMap<Type, bool>>,
+    gaps: RefCell<HashMap<Type, bool>>,
     tags: RefCell<HashMap<String, Rc<Tag>>>,
     check_overflow: bool,
     test_mode: bool,
@@ -533,6 +537,8 @@ struct CGenerator<'a> {
     /// The locals that say where a loop over a map is.
     map_loops: HashSet<LocalId>,
     kept_branches: HashSet<BlockId>,
+    /// The locals of the function that start without a value in C.
+    empty_at_first: HashSet<LocalId>,
     /// When emitting an outlined `kr_loop_` helper, jumps to this block redirect to `_kr_loop_exit`.
     active_exit_bb: Option<BlockId>,
     /// Active struct-element register promotion for the block currently being emitted.
@@ -673,6 +679,8 @@ impl<'a> CGenerator<'a> {
             structs_by_name,
             enums_by_name,
             layouts: RefCell::default(),
+            only_numbers: RefCell::default(),
+            gaps: RefCell::default(),
             tags: RefCell::default(),
             check_overflow,
             test_mode,
@@ -683,6 +691,7 @@ impl<'a> CGenerator<'a> {
             skipped_alias_defs: HashSet::new(),
             map_loops: HashSet::new(),
             kept_branches: HashSet::new(),
+            empty_at_first: HashSet::new(),
             active_exit_bb: None,
             active_struct_promo: None,
             active_scalar_promos: HashMap::new(),
@@ -1933,6 +1942,61 @@ impl<'a> CGenerator<'a> {
         let mut order: Vec<_> = fields.iter().enumerate().collect();
         order.sort_by_key(|&(i, _)| (layouts[i].align, Some(i) == last));
         order
+    }
+
+    fn start_value(&self, id: LocalId) -> &'static str {
+        if self.empty_at_first.contains(&id) { "" } else { "={0}" }
+    }
+
+    /// Whether a local of this type may start without a value in C, see `start_values.rs`. It holds no pointer and
+    /// nothing that has to be closed, so a mistake could give a wrong number, but never touch other memory. Without gaps
+    /// there is nothing to gain. Nor is there for an array, which clang fills faster if it starts with zeros.
+    fn may_start_empty(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Struct(_) | Type::Enum(_) | Type::Optional(_))
+            && self.holds_only_numbers(ty)
+            && self.has_gaps(ty)
+    }
+
+    fn holds_only_numbers(&self, ty: &Type) -> bool {
+        once_for_each_type(&self.only_numbers, ty, || match ty {
+            Type::Bool | Type::Char | Type::Int(_) | Type::Float(_) => true,
+            Type::Array(item, _) => self.holds_only_numbers(item),
+            Type::Optional(inner) => {
+                !is_nullable_pointer(ty) && !self.is_opt_boxed(ty) && self.holds_only_numbers(inner)
+            }
+            Type::Struct(name) => {
+                let fields = self.structs_by_name.get(name).map(|s| &s.fields);
+                !self.needs_drop(ty)
+                    && fields.is_some_and(|fields| fields.iter().all(|(_, ty)| self.holds_only_numbers(ty)))
+            }
+            Type::Enum(name) => {
+                let cases = self.enums_by_name.get(name).map(|e| &e.variants);
+                let is_number = |ty| !self.registry.is_boxed_enum_field(name, ty) && self.holds_only_numbers(ty);
+                !self.needs_drop(ty)
+                    && cases.is_some_and(|cases| cases.iter().flat_map(|case| &case.fields).all(|(_, ty)| is_number(ty)))
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether a new value can leave some of its bytes as they were.
+    fn has_gaps(&self, ty: &Type) -> bool {
+        once_for_each_type(&self.gaps, ty, || match ty {
+            Type::Array(item, _) => self.has_gaps(item),
+            Type::Optional(inner) => {
+                let inside = self.layout_of(inner);
+                inside.free == 0 || inside.size > inside.next.width() || self.has_gaps(inner)
+            }
+            Type::Struct(name) => {
+                let Some(s) = self.structs_by_name.get(name) else { return true };
+                let filled: usize = s.fields.iter().map(|(_, ty)| self.layout_of(ty).size).sum();
+                filled < self.layout_of(ty).size || s.fields.iter().any(|(_, ty)| self.has_gaps(ty))
+            }
+            Type::Enum(name) => {
+                self.enums_by_name.get(name).is_none_or(|e| e.variants.iter().any(|case| !case.fields.is_empty()))
+            }
+            _ => false,
+        })
     }
 
     /// The value of `T` that means `none` in this `T?`: where it is, and what stands there. Without one, or if the `T?`
@@ -6188,7 +6252,8 @@ impl<'a> CGenerator<'a> {
         }
         for &id in &outline.local_vars {
             let ct = self.local_c_type(f, id);
-            writeln!(self.out, "    KR_UNUSED {ct} v{id} = {{0}};").unwrap();
+            let start = self.start_value(id);
+            writeln!(self.out, "    KR_UNUSED {ct} v{id}{start};").unwrap();
         }
         self.out.push_str(&guards);
         if let Some(promo) = &outline.promo {
@@ -6322,6 +6387,10 @@ impl<'a> CGenerator<'a> {
                 IrTerm::Return(_) | IrTerm::Unreachable => {}
             }
         }
+
+        let may_start_empty =
+            f.locals.iter().filter(|local| self.may_start_empty(&local.ty)).map(|local| local.id).collect();
+        self.empty_at_first = written_before_read(f, &targeted_bbs, &may_start_empty);
 
         // Analyze function-entry hoistable `&[T]` / `&mut [T]` / `&str` parameters,
         // loop-region hoistable local buffers, and intra-block single-use expression folding.
@@ -6621,7 +6690,8 @@ impl<'a> CGenerator<'a> {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
-                    write!(self.out, "v{id}={{0}}").unwrap();
+                    let start = self.start_value(*id);
+                    write!(self.out, "v{id}{start}").unwrap();
                 }
                 self.out.push_str(";\n");
             }
@@ -11452,6 +11522,67 @@ const LINES_NEXT: &str = "KR_UNUSED static inline bool kr_lines_next(KrStrView s
 }
 ";
 
+/// Counts the lines of a text without looking for each one, which would take a call for every line. There is one line for each
+/// `\n`, and one more if something comes after the last `\n`.
+const LINES_LEN: &str = "/* The number of line breaks in eight bytes. */
+KR_UNUSED static inline size_t kr_breaks_in_8(uint64_t bytes) {
+    const uint64_t low = 0x7F7F7F7F7F7F7F7Fu, one = 0x0101010101010101u;
+    bytes ^= one * '\\n';
+    uint64_t others = ((bytes & low) + low) | bytes | low; /* all bits, but not the highest one of a line break */
+    return (size_t)(((~others >> 7) * one) >> 56);
+}
+KR_UNUSED KR_NOINLINE static size_t kr_lines_len(KrStrView s) {
+    typedef uint8_t Sixteen __attribute__((vector_size(16)));
+    const uint8_t* p = s.ptr;
+    size_t len = s.len;
+    if (len == 0) return 0;
+    size_t n = p[len - 1u] != '\\n';
+    if (len < 4u) { /* up to 15 bytes go into one or two numbers, and it doesn't matter if a byte is put in twice */
+        uint64_t bytes = p[0] | (uint64_t)p[len / 2u] << (len / 2u * 8u) | (uint64_t)p[len - 1u] << ((len - 1u) * 8u);
+        return n + kr_breaks_in_8(bytes);
+    }
+    if (len < 8u) {
+        uint32_t first, last;
+        memcpy(&first, p, 4);
+        memcpy(&last, p + len - 4u, 4);
+        return n + kr_breaks_in_8(first | (uint64_t)last << ((len - 4u) * 8u));
+    }
+    if (len < 16u) {
+        uint64_t first, last;
+        memcpy(&first, p, 8);
+        memcpy(&last, p + len - 8u, 8);
+        return n + kr_breaks_in_8(first) + kr_breaks_in_8(last >> 8u >> ((15u - len) * 8u));
+    }
+    size_t left = len;
+    while (left > 0) { /* a byte of `sum` can count to 255 */
+        Sixteen sum = {0}, more = {0}, bytes, next;
+        for (size_t rounds = 0; left >= 32u && rounds < 126u; rounds++, p += 32, left -= 32u) { /* two sums are twice as fast */
+            memcpy(&bytes, p, 16);
+            memcpy(&next, p + 16, 16);
+            sum -= (Sixteen)(bytes == '\\n');
+            more -= (Sixteen)(next == '\\n');
+        }
+        sum += more; /* at most 252 */
+        for (size_t rounds = 0; left >= 16u && rounds < 2u; rounds++, p += 16, left -= 16u) {
+            memcpy(&bytes, p, 16);
+            sum -= (Sixteen)(bytes == '\\n');
+        }
+        if (left < 16u) { /* the last sixteen bytes again, but only what wasn't counted yet */
+            const Sixteen number = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+            memcpy(&bytes, s.ptr + len - 16u, 16);
+            sum -= (Sixteen)(bytes == '\\n') & (Sixteen)(number >= (uint8_t)(16u - left));
+            left = 0;
+        }
+        uint64_t half[2];
+        memcpy(half, &sum, 16);
+        const uint64_t even = 0x00FF00FF00FF00FFu;
+        uint64_t pairs = (half[0] & even) + (half[0] >> 8 & even) + (half[1] & even) + (half[1] >> 8 & even);
+        n += (size_t)((pairs * 0x0001000100010001u) >> 48);
+    }
+    return n;
+}
+";
+
 /// Counts the parts of a text or finds one of them, for `text.split(..).len()`, `text.lines()[0]` and so on.
 /// `clang -O3` can work for more than 20 minutes on a function with a few calls of these for fixed texts, if it is allowed to
 /// put their loops into it. So it isn't.
@@ -11460,6 +11591,9 @@ fn parts_helper(of_lines: bool, counts: bool) -> String {
         true => ("lines", "", "kr_lines_next(s, &pos, &part)"),
         false => ("split", ", KrStrView separator", "kr_split_part(s, separator, &pos, &part)"),
     };
+    if of_lines && counts {
+        return LINES_LEN.to_string();
+    }
     let start = "    size_t pos = 0, n = 0;\n    KrStrView part = {NULL, 0};\n";
     if counts {
         return format!(
@@ -11656,6 +11790,20 @@ fn is_scalar_copy(ty: &Type) -> bool {
 /// True if two values are equal exactly when all their bytes are. Not for a `float`: `-0.0 == 0.0`.
 fn is_plain(ty: &Type) -> bool {
     matches!(ty, Type::Int(_) | Type::Bool | Type::Char)
+}
+
+/// The answer for this type, which `find` has to look for only once. A type can occur in many others, and each of them in
+/// many more, so that asking each time takes three times as long for each level of enums with three cases.
+fn once_for_each_type(known: &RefCell<HashMap<Type, bool>>, ty: &Type, find: impl FnOnce() -> bool) -> bool {
+    if !matches!(ty, Type::Struct(_) | Type::Enum(_) | Type::Optional(_)) {
+        return find();
+    }
+    let answer = known.borrow().get(ty).copied();
+    answer.unwrap_or_else(|| {
+        let answer = find();
+        known.borrow_mut().insert(ty.clone(), answer);
+        answer
+    })
 }
 
 fn needs_eq_helper(ty: &Type) -> bool {
@@ -12605,7 +12753,7 @@ fn count_fn_defs(f: &IrFunction) -> Vec<usize> {
     defs
 }
 
-fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
+pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
     match inst {
         IrInst::Const { dst, .. }
         | IrInst::CopyLocal { dst, .. }
@@ -13803,7 +13951,7 @@ fn visit_place_reads(place: &IrPlace, on_read: &mut impl FnMut(LocalId)) {
     }
 }
 
-fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
+pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
     match inst {
         IrInst::Const { .. }
         | IrInst::SetFlag { .. }
@@ -14009,7 +14157,7 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
     }
 }
 
-fn visit_term_reads(term: &IrTerm, on_read: &mut impl FnMut(LocalId)) {
+pub fn visit_term_reads(term: &IrTerm, on_read: &mut impl FnMut(LocalId)) {
     match term {
         IrTerm::Branch { cond, .. } | IrTerm::BranchLikely { cond, .. } => on_read(*cond),
         IrTerm::SwitchTag { scrutinee, .. } => on_read(*scrutinee),
