@@ -395,6 +395,8 @@ pub fn compile_c(
             cmd.args(calls::DESCRIBE);
         }
         run_clang(cmd.args([parallel_build::SHOWS_CALLS, "-c"]).arg(&c_path).arg("-o").arg(&object))?;
+        // With `-O3`, the linker on macOS would put equal functions together, and the list could show the name of the
+        // wrong one.
         cmd = clang();
         if let Some(pieces) = Pieces::read(&object, c_source) {
             let file = temporary("calls");
