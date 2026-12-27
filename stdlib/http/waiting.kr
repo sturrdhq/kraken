@@ -182,11 +182,19 @@ struct Ticket {
 
 /// Keeps a load until its connection wakes up. `ticket` is the one that it had before, if any. `moved` says whether there
 /// was progress. It is also progress if the load has grown by `PART_BYTES`. With less, somebody who sends one byte now
-/// and then could keep their place for a long time. If there is no room for the load, this returns `none`, and it is gone.
-fn keep(waiting: &Mutex[Waiting], load: Load, ticket: Ticket?, moved: bool, now: int) -> Storage? {
+/// and then could keep their place for a long time. `since` is for `reserve`, if there is no ticket. If there is no room
+/// for the load, this returns `none`, and it is gone.
+fn keep(
+    waiting: &Mutex[Waiting],
+    load: Load,
+    ticket: Ticket?,
+    moved: bool,
+    since: int?,
+    now: int,
+) -> Storage? {
     let size = load.size()
     if size <= SMALL_BYTES { return Storage.Here(load) }
-    let ticket = ticket else reserve(waiting, size) else { return none }
+    let ticket = ticket else reserve(waiting, size, since) else { return none }
     let change = Change(place: ticket.place, size: size, moved: moved, now: now)
     let entered = waiting.with_lock_with(change, put_back)
     if entered.place == 0 { return none }
@@ -211,19 +219,27 @@ fn take_back(storage: Storage) -> Taken? {
     }
 }
 
-/// Makes room for a load of this size. If there isn't enough, it returns `none`.
-fn reserve(waiting: &Mutex[Waiting], size: usize) -> Ticket? {
+/// Makes room for a load of this size. If there isn't enough, it returns `none`. `since` is when there was progress the
+/// last time, if that wasn't now.
+fn reserve(waiting: &Mutex[Waiting], size: usize, since: int?) -> Ticket? {
     let load: Mutex[Load?] = sync.mutex(none)
-    let new = New(load: load.clone_handle(), size: size, now: clock.monotonic_ns())
+    let now = clock.monotonic_ns()
+    let new = New(load: load.clone_handle(), size: size, moved_at: since else now, now: now)
     let entered = waiting.with_lock_with(new, enter)
     if entered.place == 0 { return none }
     return Ticket(waiting: waiting.clone_handle(), place: entered.place, load: load)
+}
+
+/// Gives the place back, and returns when there was progress the last time.
+fn give_back(ticket: Ticket) -> int {
+    return ticket.waiting.with_lock_with(ticket.place, last_progress)
 }
 
 // What the functions below get and return.
 struct New {
     load: Mutex[Load?]
     size: usize
+    moved_at: int
     now: int
 }
 
@@ -255,7 +271,8 @@ fn enter(waiting: &mut Waiting, new: New) -> Entered {
         waiting.free = waiting.entries[place].after
         waiting.entries[place] = entry
     }
-    waiting.put_last(place, new.size, new.now)
+    // With an earlier time, it comes after others that are less silent. So it can go a bit later than it could.
+    waiting.put_last(place, new.size, new.moved_at)
     return Entered(place: place, dropped: dropped)
 }
 
@@ -279,6 +296,10 @@ fn put_back(waiting: &mut Waiting, change: Change) -> Entered {
         waiting.set_size(place, change.size)
     }
     return Entered(place: place, dropped: dropped)
+}
+
+fn last_progress(waiting: &mut Waiting, place: usize) -> int {
+    return waiting.entries[place].moved_at
 }
 
 /// Gives a place back. Returns the load that was there, so that it is freed after the lock.

@@ -350,6 +350,27 @@ struct Half[A] {
     ends_at: int
     // It keeps the place for a part of a request that has waited before.
     ticket: Ticket?
+    silent: Silence?
+
+    fn silent_since(&self) -> int? {
+        let silent = &self.silent else { return none }
+        return silent.since
+    }
+}
+
+/// A visitor who had read nothing for a while when the system took the end of an answer by itself. So the answer is
+/// gone, but for the limit for all answers together, the next one is as silent as that one.
+struct Silence {
+    // When there was progress the last time, in nanoseconds.
+    since: int
+    // So much has gone out after that answer.
+    sent: usize
+
+    /// Returns `none` if so much has gone out now that the visitor must have read.
+    fn after(self, sent: usize) -> Silence? {
+        let sum = self.sent + sent
+        return sum < TAKEN_BYTES ? Silence(since: self.since, sent: sum) : none
+    }
 }
 
 /// A visitor with a part of a request. It waits for the rest without a task too. Otherwise, many of them could take
@@ -442,7 +463,8 @@ enum Next {
     RestOfRequest
     // There is no room for the rest of an answer, because the visitor hasn't read enough yet.
     // A large answer has its ticket already.
-    RestOfAnswer(unsent: Unsent, ticket: Ticket?)
+    // `silent_since` is there if the visitor hasn't read anything since then.
+    RestOfAnswer(unsent: Unsent, ticket: Ticket?, silent_since: int?)
     // The visitor has got the last response, and still has to read it.
     End
     Nothing
@@ -463,6 +485,8 @@ const MOST_READ_BYTES: usize = 262144
 // After how many bytes the time for sending starts again. This isn't how much a visitor has to read in this time,
 // because the system reports it in much larger steps. See `write_timeout_ms`.
 const PART_BYTES: usize = 65536
+/// Linux takes about 94 KB more of an answer after a moment, although nobody reads. With more than this, somebody does.
+const TAKEN_BYTES: usize = 262144
 // How long the system can need to take more by itself, although nobody reads. See `Reading`.
 const MOVING_MS: int = 2000
 // Up to this size, copying the body behind the headers takes no longer than giving both to the system.
@@ -527,7 +551,7 @@ fn go_on[A](stream: net.TcpStream, visitor: Visitor[A], reason: WakeReason) {
     let config = &visitor.site.get().config
     let reader = RequestReader.new(config.limits.copy())
     let ends_at = now + config.read_timeout_ms * 1000000
-    let half = Half(visitor: visitor, reader: reader, ends_at: ends_at, ticket: none)
+    let half = Half(visitor: visitor, reader: reader, ends_at: ends_at, ticket: none, silent: none)
     go_on_with(stream, half, true, is_busy)
 }
 
@@ -551,6 +575,7 @@ fn go_on_with_part[A](stream: net.TcpStream, part: Unfinished[A], reason: WakeRe
         reader: taken.load.reader,
         ends_at: part.ends_at,
         ticket: taken.ticket,
+        silent: none,
     )
     if !half.reader.has_started() {
         // There was only an empty line, so the request itself starts now, or never.
@@ -587,7 +612,7 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             half.reader.input = half.reader.input.copy()
             let site = half.visitor.site.get()
             let load = Load(reader: half.reader, unsent: none)
-            let place = keep(&site.waiting, load, half.ticket, false, now) else {
+            let place = keep(&site.waiting, load, half.ticket, false, none, now) else {
                 refuse(stream, &site.config)
                 return
             }
@@ -596,13 +621,20 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
                 return
             }
         }
-        RestOfAnswer(unsent, ticket) {
+        RestOfAnswer(unsent, ticket, silent_since) {
             let limit_ms = half.visitor.site.get().config.write_timeout_ms
             let moving_ms = limit_ms < 4 * MOVING_MS ? limit_ms / 4 : MOVING_MS
             let from = unsent.sent
             let waiting = &half.visitor.site.get().waiting
             let load = Load(reader: half.reader, unsent: unsent)
-            let place = keep(waiting, load, ticket, true, now) else { return }
+            let place = keep(
+                waiting,
+                load,
+                ticket,
+                silent_since.is_none(),
+                silent_since,
+                now,
+            ) else { return }
             let reading = Reading(
                 visitor: half.visitor,
                 place: place,
@@ -665,7 +697,7 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
         if moved { reading.shown = sent }
         let waiting = &reading.visitor.site.get().waiting
         let load = Load(reader: reader, unsent: unsent)
-        reading.place = keep(waiting, load, ticket, moved, now) else { return }
+        reading.place = keep(waiting, load, ticket, moved, none, now) else { return }
         if reading.is_moving {
             reading.from = sent
             reading.is_moving = now < reading.moves_until
@@ -681,8 +713,20 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
         }
         return
     }
-    ticket = none
-    let mut half = Half(visitor: reading.visitor, reader: reader, ends_at: 0, ticket: none)
+    // The place goes back now, and not after the next requests. Their functions can take long.
+    let mut silent: Silence? = none
+    if is_ready {
+        ticket = none
+    } else if let last = ticket.take() {
+        silent = Silence(since: give_back(last), sent: 0)
+    }
+    let mut half = Half(
+        visitor: reading.visitor,
+        reader: reader,
+        ends_at: 0,
+        ticket: none,
+        silent: silent,
+    )
     if !keep_open || net.stopping() {
         wait_for(stream, half, Next.End)
     } else if half.reader.has_started() {
@@ -747,7 +791,7 @@ fn answer_all[A](
             let response = Response.error(err.status.copy())
             let start = response.start(false, date.text_for(&response, config))
             let left = send(stream, start, response, false, false) else _ { return Next.Nothing }
-            return Next.RestOfAnswer(left else { return Next.End }, none)
+            return Next.RestOfAnswer(left else { return Next.End }, none, none)
         }
         let mut request = when found {
             Whole(request) { request }
@@ -772,14 +816,21 @@ fn answer_all[A](
         if !is_head && response.is_large() {
             // All that `keep` counts later. With less, an answer could end in the middle.
             let size = half.reader.size() + start.len() + response.body.len()
-            ticket = reserve(&site.waiting, size)
+            ticket = reserve(&site.waiting, size, half.silent_since())
             if ticket.is_none() {
                 response = Response.error(Status.ServiceUnavailable)
                 start = response.start(keep_open, date.text_for(&response, config))
             }
         }
+        let size = start.len() + (is_head ? 0 : response.body.len())
         let left = send(stream, start, response, is_head, keep_open) else _ { return Next.Nothing }
-        if left.is_some() { return Next.RestOfAnswer(left else { return Next.Nothing }, ticket) }
+        if let silent = half.silent.take() {
+            half.silent = silent.after(if let rest = &left { rest.sent } else { size })
+        }
+        if left.is_some() {
+            let rest = left else { return Next.Nothing }
+            return Next.RestOfAnswer(rest, ticket, half.silent_since())
+        }
         if !keep_open || net.stopping() { return Next.End }
         if !half.reader.has_started() {
             if !is_busy { return Next.Request(0) }

@@ -33,6 +33,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - In release, a crash in `task.wait()` or `sync.wait_all(..)` named the wrong line, or none, if the call was the last thing in its function.
 - `kraken lint` no longer says that a task on a line by itself, as in `sync.spawn(work)`, closes right away. It runs to its end.
 - On Linux, building the same program twice gives the same bytes. Before, the name of a temporary file with the time in it was in a small program.
+- `std/http` on Linux: when the memory for answers that nobody reads is full, somebody who reads slowly keeps their download. Before, they could lose it to others who had sent several requests at once and read nothing.
 
 ## 0.2.5
 
