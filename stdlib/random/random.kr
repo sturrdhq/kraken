@@ -16,8 +16,7 @@
 
 /// Makes random numbers. `Random.with_seed(42)` gives the same ones in each run.
 ///
-/// The functions of the module do the same without a `Random`. In a loop that needs very many numbers, a `Random` of
-/// its own is faster.
+/// The functions of the module do the same without a `Random`.
 pub struct Random {
     state: u64
 
