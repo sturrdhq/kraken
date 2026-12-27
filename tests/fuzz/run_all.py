@@ -121,12 +121,13 @@ USUAL = {
     "bytefuzz": (SOME, 1, 0.5),
     "fillfuzz": (SOME, 40, 0.5),
     "crashfuzz": (SOME, 1, 1),
-    # These four and deepfuzz have a limit for the safe programs in their own check.
+    # These five and deepfuzz have a limit for the safe programs in their own check.
     "storefuzz": (SOME, 80, 0),
     "deepfuzz": (SOME, 40, 0),
     "forfuzz": (SOME, 60, 0),
     "newfuzz": (SOME, 80, 0),
     "libfuzz": (SOME, 80, 0),
+    "viewfuzz": (SOME, 40, 0),
     "jumpfuzz": (SOME, 60, 0.3),
     "letfuzz": (SOME, 60, 0.3),
     "shiftfuzz": (SOME, 480, 0.3),
@@ -135,6 +136,8 @@ USUAL = {
     "ownfuzz": (SOME, 1, 1),
     "armfuzz": (SOME, 440, 0.2),
     "rustfuzz": (SOME, 25, 0.9),
+    # Most of its programs are wrong, and both compilers refuse them.
+    "pairfuzz": (SOME, 60, 0.02),
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
     "callfuzz": (SOME, 100, 0.9),
     "resultfuzz": (SOME, 30, 0.1),
@@ -328,7 +331,7 @@ def check_stored(out, least=0.8):
 
 
 def check_stores(out):
-    """For storefuzz.py, where about three in four safe programs are accepted."""
+    """For storefuzz.py and viewfuzz.py, where about three in four safe programs are accepted."""
     return check_stored(out, least=0.5)
 
 
@@ -785,9 +788,19 @@ def main():
             check_stored,
         ),
         (
+            "viewfuzz",
+            [py, os.path.join(FUZZ_DIR, "viewfuzz.py"), kraken, os.path.join(tmp, "view"), str(seed), str(cnt(6, 1))],
+            check_stores,
+        ),
+        (
             "rustfuzz",
             [py, os.path.join(FUZZ_DIR, "rustfuzz.py"), kraken, os.path.join(tmp, "rust"), str(seed), str(cnt(12, 2))],
             check_rust,
+        ),
+        (
+            "pairfuzz",
+            [py, os.path.join(FUZZ_DIR, "pairfuzz.py"), kraken, os.path.join(tmp, "pair"), str(seed), str(cnt(20, 4))],
+            check_tried,
         ),
         (
             "splitfuzz",

@@ -17,6 +17,7 @@ use crate::token::{Token, TokenKind};
 
 mod copies;
 mod lists;
+mod maps;
 mod recheck;
 mod repair;
 
@@ -363,6 +364,7 @@ fn with_errors(
     remove_early_mut_advice(program, &errors, is_known, &mut lints);
     lints.extend(lists::advice(program, analysis));
     lints.extend(copies::advice(program, analysis));
+    lints.extend(maps::advice(src, program, analysis));
     remove_allowed(src, &mut lints);
     let lines = lexer::lex_with_recovery(src).0;
     let comments = comments(src, &lines);
@@ -1459,6 +1461,17 @@ fn all() -> int fails str {
             )
         );
         assert_eq!(advice("for _, v in &m { print(v) }"), []);
+        // The first name for a list is a number. Without it, only the items are left. Without the second one,
+        // the first one would be the item.
+        assert_eq!(
+            advice("for i, x in [m.len()] { print(x) }"),
+            own("leave it out, and the loop only gives the items", "for x in [m.len()] { print(x) }")
+        );
+        assert_eq!(
+            advice("for i, x in [m.len()] { print(i) }"),
+            own("call it `_x` if that's on purpose", "for i, _x in [m.len()] { print(i) }")
+        );
+        assert_eq!(advice("for i, x in [m.len()] { print(i, x) }"), []);
     }
 
     /// A loop holds on to what it goes over. A second list only helps where there was a first one.

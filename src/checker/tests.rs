@@ -399,6 +399,25 @@ fn loops_are_checked() {
     }
 }
 
+/// These have no error with other names for the fields, so they aren't among the programs where a test gives everything
+/// another name.
+#[test]
+fn an_iterator_with_keys_has_no_numbers() {
+    let entry = "struct Entry { key: str, value: int }\nstruct Count { i: int\n fn next(&mut self) -> Entry? { return none } }";
+    let of_any = "struct Entry[K, V] { key: K, value: V }\nstruct Count[K, V] { all: [Entry[K, V]]\n fn next(&mut self) -> &Entry[K, V]? { return self.all.get(0) } }";
+    for (src, item) in [
+        (format!("{entry}\nfn main() {{ for k, v in Count(i: 0) {{ print(k, v) }} }}"), "Entry"),
+        (
+            format!("{of_any}\nfn show[K, V](all: Count[K, V]) {{ for k, v in all {{}} }}\nfn main() {{ show(Count(all: [Entry(key: 1, value: 2)])) }}"),
+            "&Entry[K, V]",
+        ),
+    ] {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, format!("each round gives one `{item}`, with a `key` and a `value`"));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+    }
+}
+
 #[test]
 fn equals_is_checked() {
     let all = programs(include_str!("../../tests/programs/equality_refused.txt"));

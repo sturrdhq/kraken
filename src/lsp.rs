@@ -3642,13 +3642,14 @@ impl Doc {
             true => (0, self.text.src.len()),
             false => (self.byte(range.get("start")), self.byte(range.get("end"))),
         };
-        let is_here = |s: &&Symbol| {
-            let is_variable = matches!(s.kind, Kind::Let { .. } | Kind::Binding);
+        let is_here = |(id, s): &(usize, &Symbol)| {
+            // The number of an item is one, as anyone can see.
+            let is_variable = matches!(s.kind, Kind::Let { .. } | Kind::Binding) && !self.analysis.numbers.contains_key(id);
             let is_shown = is_variable && s.file == 0 && s.name != "_";
             is_shown && start <= s.span.end && s.span.end <= end && s.ty.is_known()
         };
         let mut hints = Vec::new();
-        for symbol in self.analysis.symbols.iter().filter(is_here) {
+        for (_, symbol) in self.analysis.symbols.iter().enumerate().filter(is_here) {
             let after = self
                 .tokens
                 .partition_point(|t| t.span.start < symbol.span.end);
@@ -8559,6 +8560,11 @@ fn main() {
                 "next_key(at: &mut usize) -> &K?",
                 "Borrows the next key",
             ),
+            (
+                "m.get_or_insert(\"b\", 0)",
+                "get_or_insert(key: K, value: V) -> &mut V",
+                "Borrows the value for a key.",
+            ),
         ] {
             let shown = hover(&body(&call.replacen('.', ".|", 1)));
             assert!(
@@ -8573,6 +8579,10 @@ fn main() {
             ("let old| = xs.remove(0)", "let old: &str?"),
             ("let old| = xs.remove(0) else \"\"", "let old: &str"),
             ("let key| = m.next_key(&mut at)", "let key: &&str?"),
+            (
+                "let value| = m.get_or_insert(\"b\", 0)",
+                "let value: &mut int",
+            ),
         ] {
             let shown = hover(&body(line));
             assert!(shown.contains(&format!("\n{want}\n")), "{line}: {shown}");
@@ -8773,7 +8783,16 @@ fn main() {
             (
                 "[int: int]",
                 &["len", "is_empty", "contains", "get", "next_key"],
-                &["len", "is_empty", "contains", "get", "remove", "reserve", "next_key"],
+                &[
+                    "len",
+                    "is_empty",
+                    "contains",
+                    "get",
+                    "get_or_insert",
+                    "remove",
+                    "reserve",
+                    "next_key",
+                ],
             ),
             ("Down", &["n", "left"], &["n", "next", "left"]),
         ] {
@@ -8911,6 +8930,8 @@ fn main() {
             ("for c in \"abc\" {}", "for c: char in \"abc\" {}"),
             ("for x in Down(n: 1) {}", "for x: int in Down(n: 1) {}"),
             ("for x in xs {}", "for x: &str in xs {}"),
+            ("for i, x in xs {}", "for i, x: &str in xs {}"),
+            ("for i, x in Down(n: 1) {}", "for i, x: int in Down(n: 1) {}"),
             ("for c in xs[0][0..1] {}", "for c: char in xs[0][0..1] {}"),
             // These are numbers, as anyone can see.
             ("for i in 0..3 {}", ""),
@@ -8957,6 +8978,7 @@ fn main() {
             ("for k|, v in m {}", "k: &str"),
             ("for k, v| in m {}", "v: &[int]"),
             ("for k, v in m { print(v|) }", "v: &[int]"),
+            ("for i, x in m[\"a\"] { print(i|, x) }", "i: usize"),
             ("for c| in \"a\" {}", "c: char"),
         ] {
             let shown = hover(&src.replace("LOOP", line));
