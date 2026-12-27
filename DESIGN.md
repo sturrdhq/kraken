@@ -755,7 +755,7 @@ fn main() {
 ```
 
 - **The type.** `fn(int, &str) -> bool fails str`. The parameters can have names, which don't change the type. `?`, `fails` and `from` belong to the nearest function type, so an optional function is `(fn(int) -> int)?`.
-- **What can be a value:** a function, `shapes.area` from another module, `User.new`, and a method. `User.is_empty` is a `fn(&User) -> bool`. A generic function needs its types: `first[int]`, or just `first` where the expected type decides. Built-in functions, enum variants and `main` can only be called. There are no functions without a name, and a function value can't bring variables along.
+- **What can be a value:** a function, `shapes.area` from another module, `User.new`, and a method. `User.is_empty` is a `fn(&User) -> bool`. A generic function needs its types: `first[int]`, or just `first` where the expected type decides. Built-in functions, enum variants and `main` can only be called. A function value can't bring variables along: that is what [closures](#closures-x--x--n) are for.
 - **It holds no data.** It is copied like a number and holds no borrow. Functions can't be compared with `==`. `print` shows `<fn>`.
 - **Calling.** Every expression that gives a function can be called: `f(2)`, `handlers[i](&req)`, `route.handler(&req)`, `pick("x")(2)`. The arguments have no names. The function is read before the arguments. An optional one has to be unwrapped first.
 - **Names.** If a type has a method and a field with the same name, `r.name(...)` calls the method and `let f = r.name` reads the field. A variable hides a function with the same name, also in a call.
@@ -764,7 +764,54 @@ fn main() {
 
 The rule for values moved out of a `&mut` goes for function types as well, so a function that returns `-> Pair from q.name` doesn't fit in a `fn(&mut Queue) -> Pair`.
 
-A function can be used where its parameters and results are the same, and it borrows and stores no more than the type says. This only goes for the function itself. A `[fn(...)]` or a `&mut fn(...)` needs exactly the same type, because a list that is filled through one type could otherwise be called through another.
+A function can be used where its parameters and results are the same, and it borrows and stores no more than the type says. This only goes for the function itself. A `[fn(...)]` or a `&mut (fn(...))` needs exactly the same type, because a list that is filled through one type could otherwise be called through another.
+
+### Closures (`|x| x + n`)
+A closure is a function without a name, written right where it is needed. It can use the variables around it.
+
+```kraken
+fn sum(xs: &[int], f: &fn(int) -> int) -> int {
+    let mut total = 0
+    for x in xs { total += f(x) }
+    return total
+}
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn main() {
+    let xs = [1, 2, 3]
+    let k = 10
+    print(sum(&xs, |x| x * k))
+
+    let mut large: [int] = []
+    each(&xs, |x| {
+        if x < 2 { return }
+        large.push(x * k)
+    })
+    print(large)
+}
+```
+
+- **The form.** `|x| x * 2`, `|a, b| a + b`, `|| count(&text)`, or a block: `|x| { ... return x }`. A block gives its value with `return`, or as its last line. `return` only ends this one call of the closure. `break` and `continue` can't leave it.
+- **The types** come from the function that is called. `|x: int|` is allowed, and has to be the same type. In a call of a generic function, the other arguments are read first, and what the closure gives can decide the rest: `conv(&names, |n| n.len())` with `f: &fn(&T) -> R` finds `R`.
+- **The function that takes the closure says what it may do**, in its signature:
+
+| Parameter | What it is |
+| --- | --- |
+| `f: &fn(int) -> bool` | A closure that is used during the call. It can only read the variables around it. |
+| `f: &mut fn(int)` | The same, and it can change them. |
+| `f: fn(int) -> bool` | A function with a name that is kept. Closures can't be kept yet. |
+
+  There is no word like `move`, and no list of the variables.
+- **Borrows.** A closure points at the variables that it uses, for as long as the call takes, as if they were arguments: `&x` for what it only reads, `&mut x` for what it changes. So `each(&xs, |x| xs.push(x))` is refused. After the call, they are free again. Only the field that is used is borrowed, not the whole struct.
+- **Everything outside has to be there when the closure is made.** A closure can't give a variable from outside away, because it can run more than once. It can't fill one that was given away before, either.
+- **What it gives** can point at the variables outside, and these stay borrowed for as long as the result is used. It can't point at the closure's own variables. What the parameters point at can only be put outside if the signature says so.
+- **A function with a name fits, too:** `sum(&xs, double)`. So does a `&f` of a variable that holds a function. `&fn` fits where a `&mut fn` is needed, but not the other way round. A pointer to a variable that holds a function is written with parentheses: `&(fn(int) -> int)`, or `&mut (fn(int) -> int)` to put another function in there.
+- **Errors.** `try` and `fail` work if the type says so: `f: &fn(&str) -> int fails str`.
+- **Closures in closures** work. What the inner one changes, the outer one changes as well, so it needs a `&mut fn`, too.
+- **Passing it on.** A function can give its `f` to another function. A closure can't be put into a variable, a field or a list yet.
+
+**What it costs.** Nothing is copied, and no memory is requested. A closure is a small struct on the stack with one pointer for each variable that it uses. The compiler writes a version of the called function for each closure that it gets, so the calls in there are direct and often disappear. This stops if the versions of one function get too large, or are nested more than four deep. Then the closure is called through a pointer.
 
 ### Errors (`fails`, `fail`, `else`, `try`)
 Functions that can fail declare `fails ErrorType`. Success paths use plain `return` (no `Ok(...)` wrapper). Error paths use `fail`.
@@ -1647,7 +1694,7 @@ These features are agreed on and scheduled in implementation order:
 
 ### 9.6 Step 6 (In Progress): Formatted Text, Function Values, Automatic Closing
 - Done: `f"{name} is {age}"` (Section 3), also with digits as in `{x:.2}`, with zeros in front as in `{n:05}`, and in hexadecimal as in `{n:x}`. Left for later: a width with spaces.
-- Done: functions as values, such as `fn(&str) -> bool` (Section 4). Left for later: functions without a name.
+- Done: functions as values, such as `fn(&str) -> bool`, and closures that are used during a call (Section 4). Left for later: closures that are kept.
 - Done: `auto fn close(self)` (Section 5.1). Left for later: closing in a fixed order inside types that contain themselves.
 - Done: loops over maps, text and your own iterators (Section 6), your own `equals` (Section 4), `str` compared with `&str`, optional methods through pointers, and `while true` as the end of a function.
 - Done: values moved out of a `&mut` parameter don't lock it (Section 4), and a method can get a view that `self` only points at, such as `self.step(self.text[0..1])`.

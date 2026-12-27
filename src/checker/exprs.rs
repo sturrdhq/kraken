@@ -744,7 +744,7 @@ impl<'a> FnChecker<'a> {
                     Type::Ref { mutable, inner: pointee }
                         if matches!(&*pointee, Type::Fn(f) if f.is_closure) && self.lends_closure != Some((mutable, span)) =>
                     {
-                        self.report(closures::has_to_be_called(span));
+                        self.report(closures::has_to_be_called(mutable, &pointee, span));
                         ExprInfo::error()
                     }
                     Type::Ref {

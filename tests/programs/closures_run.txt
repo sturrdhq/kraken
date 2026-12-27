@@ -422,3 +422,69 @@ fn main() {
 }
 //> 20
 //> 5 4
+
+=== a_closure_changes_a_list_and_gives_a_pointer_into_it
+fn use(f: &mut fn() -> &str) {
+    print(f())
+    let a = f()
+    print(a)
+}
+
+fn last(f: &mut fn() -> &str) -> &str { return f() }
+
+fn main() {
+    let mut l = [str("a")]
+    use(|| {
+        l.push(f"b{l.len()}")
+        &l[l.len() - 1]
+    })
+    let first = last(|| {
+        l.push(str("c"))
+        &l[0]
+    })
+    print(first, l.len())
+}
+//> b1
+//> b2
+//> a 4
+
+=== many_kinds_of_values_from_outside
+fn twice(f: &mut fn()) {
+    f()
+    f()
+}
+
+struct P { a: [int], n: int }
+
+fn main() {
+    let parts = "a,bb,ccc".split(",")
+    twice(|| print(parts[1], parts.len()))
+    let mut p = P(a: [1, 2, 3], n: 0)
+    twice(|| {
+        for x in &p.a { p.n += x }
+        p.a.push(p.n)
+    })
+    print(p.a, p.n)
+    let xs = [3, 1, 2]
+    let mut grid = [[0; 3]; 3]
+    twice(|| {
+        for i in 0..xs.len() { grid[i][xs[i] as usize - 1] += xs[i] }
+    })
+    print(grid)
+    let mut i = 0
+    while i < 3 { twice(|| i += 1) }
+    let mut o: int? = none
+    twice(|| o = (o else 0) + 1)
+    let mut m: [str: int] = [:]
+    twice(|| m[str("k")] = *(m.get("k") else &0) + 1)
+    let mut text = str("")
+    twice(|| text.push_str("ab"))
+    let mut arr = [1, 2, 3]
+    twice(|| arr[0] += 1)
+    print(i, o, m["k"], text, arr)
+}
+//> bb 3
+//> bb 3
+//> [1, 2, 3, 6, 18] 18
+//> [[0, 0, 6], [2, 0, 0], [0, 4, 0]]
+//> 4 2 2 abab [3, 2, 3]

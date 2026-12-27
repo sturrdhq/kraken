@@ -8238,7 +8238,12 @@ fn main() {
         let mut here: HashMap<String, usize> = HashMap::new();
         for f in ir::lower(&program, &registry).functions {
             // The calls in a closure are calls of the function around it, which comes right after its closures.
-            let caller = as_written(f.name.rsplit(" in ").next().unwrap_or_default());
+            let (closure, function) = f.name.rsplit_once(" in ").unwrap_or(("", &f.name));
+            // `apply(double, 1)` for a `&fn` makes a closure that calls `double`.
+            if closure.contains(" of ") {
+                continue;
+            }
+            let caller = as_written(function);
             let copied = second_copies(&f);
             let blocks = f.blocks.iter().filter(|b| !copied.contains(&b.id));
             for inst in blocks.flat_map(|block| &block.insts) {

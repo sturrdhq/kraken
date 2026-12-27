@@ -432,3 +432,39 @@ fn give[A, T](f: &fn(A) -> T) -> int { return 1 }
 
 fn main() { print(give(|x| x)) }
 //> cannot infer type parameter `A` for `give`
+
+=== a_function_behind_a_pointer_in_the_old_form
+fn half(x: int) -> int { return x / 2 }
+
+fn swap(f: &mut fn(int) -> int) { *f = half }
+
+fn main() {
+    let mut f = half
+    swap(&mut f)
+}
+//> the function behind a `&fn(..)` can only be called
+
+=== a_copy_of_a_closure
+fn use(f: &fn(int) -> int) -> int {
+    let g = f.copy()
+    return g(2)
+}
+
+fn main() { print(use(|x| x)) }
+//> cannot copy `&fn(i64) -> i64`
+
+=== the_pointer_of_the_first_call_after_the_second
+fn use(f: &mut fn() -> &str) {
+    let a = f()
+    let b = f()
+    print(a, b)
+}
+
+fn main() {
+    let mut l = [str("a")]
+    use(|| {
+        l.push(str("b"))
+        &l[0]
+    })
+}
+//> cannot use `f` while it is mutably borrowed

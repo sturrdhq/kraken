@@ -575,11 +575,14 @@ pub(super) fn kept(span: Span) -> Diagnostic {
         .with_help("put it right into the call that uses it, or write a function with a name")
 }
 
-/// The error for `*f`, where `f` is a closure.
-pub(super) fn has_to_be_called(span: Span) -> Diagnostic {
+/// The error for `*f`, where `f` is a closure of the type `f`.
+pub(super) fn has_to_be_called(mutable: bool, f: &Type, span: Span) -> Diagnostic {
+    let pointer = if mutable { "&mut " } else { "&" };
     Diagnostic::error("the function behind a `&fn(..)` can only be called", span)
         .with_code("closure-place")
-        .with_help("call it without the `*`")
+        .with_help(format!(
+            "call it without the `*`, or write `{pointer}({f})` for a pointer to a variable that holds a function"
+        ))
 }
 
 /// A pointer to the variable `target`.

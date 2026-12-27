@@ -4180,7 +4180,7 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
             ("for i in 1.. { print(i) }", "expected `{`, found `}`"),
             ("let r = [1..];", "expected `,` or `]`, found `..`"),
             ("go(|x| -> int { return x })", "a closure has no written result"),
-            ("go(|x, 1| x)", "expected parameter name, found `1`"),
+            ("go(|x, 1| x)", "expected parameter name, found integer literal"),
             ("go(|x x)", "expected `,` or `|`, found identifier `x`"),
         ];
         for (body, want) in refused {
