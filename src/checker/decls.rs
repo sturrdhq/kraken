@@ -602,9 +602,13 @@ impl<'p> ProgramChecker<'p> {
                     if self.has_infinite_size(&s.name.name) {
                         infinite_types.insert(s.name.name.clone());
                         let name = &s.name.name;
+                        let help = match s.c {
+                            Some(_) => format!("in C this can only be a pointer, such as `*mut {name}?`"),
+                            None => format!("break the cycle with `{name}?`, `[{name}]`, or an `enum`"),
+                        };
                         let found = Diagnostic::error(format!("recursive struct `{name}` has infinite size"), s.span)
                             .with_code("recursive-type")
-                            .with_help(format!("break the cycle with `{name}?`, `[{name}]`, or an `enum`"));
+                            .with_help(help);
                         self.report(found);
                     }
                 }

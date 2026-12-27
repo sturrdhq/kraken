@@ -4,7 +4,6 @@
 //! the types, and the names of other fields, are in warnings. clang gives them for lines that are written for that.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
 
 use super::ask::MARK;
 use super::compare::{CError, Guesses, Lines, OneStruct, Place, is_name, kraken_type};
@@ -27,7 +26,8 @@ const BY_HAND: &str = "read it with a small C function, in a file that `sources`
 const MOST_ALIGN: usize = 16;
 
 /// What `__builtin_classify_type` says about a `struct` and a `union`.
-const STRUCTS: [usize; 2] = [12, 13];
+const STRUCT: usize = 12;
+const UNION: usize = 13;
 
 /// What the warnings say.
 pub struct Texts {
@@ -105,12 +105,13 @@ impl OneStruct<'_> {
             lines.add(Some(Place::Field(i, k)), &line);
         }
         let ty = format!(
-            "struct {{ char mark[16]; unsigned long long at, size, align; \
+            "struct {{ char mark[16]; unsigned long long at, size, align, kind; \
              struct {{ unsigned long long at, size, align, fits, kind; }} fields[{}]; }}",
             self.fields.len()
         );
         let start = format!(
-            "const {ty} kr_answer_{number} = {{ \"{MARK}\", {number}, sizeof(kr_struct_{i}), _Alignof(kr_struct_{i}), {{"
+            "const {ty} kr_answer_{number} = {{ \"{MARK}\", {number}, sizeof(kr_struct_{i}), _Alignof(kr_struct_{i}), \
+             __builtin_classify_type(*(kr_struct_{i} *)0), {{"
         );
         lines.add(Some(Place::Count(i, 0)), &start);
         for (k, (name, ty, _)) in self.fields.iter().enumerate() {
@@ -146,8 +147,14 @@ impl OneStruct<'_> {
         let number = |at: usize| {
             answer.get(at * 8..at * 8 + 8).map_or(0, |bytes| u64::from_le_bytes(bytes.try_into().unwrap()) as usize)
         };
-        let (size, align) = (number(0), number(1));
-        let field = |k: usize| [0, 1, 2, 3, 4].map(|part| number(2 + k * 5 + part));
+        let (size, align, kind) = (number(0), number(1), number(2));
+        if kind != STRUCT {
+            let name = &self.decl.name;
+            let what = if kind == UNION { "a `union`" } else { "no `struct`" };
+            let found = Diagnostic::error(format!("`{}` is {what} in C", name.name), name.span);
+            return Err(vec![found.with_code("c-declaration").with_help(BY_HAND)]);
+        }
+        let field = |k: usize| [0, 1, 2, 3, 4].map(|part| number(3 + k * 5 + part));
         let places = (0..self.fields.len()).map(|k| {
             let [at, size, align, ..] = field(k);
             CPlace { at, size, align }
@@ -160,7 +167,7 @@ impl OneStruct<'_> {
             let text = texts.types.get(&(i, k));
             let is_enum = || text.and_then(|[_, plain]| Written::read(plain)).is_some_and(|ty| ty.is_enum());
             if fits != 1 && !(fits == 2 && is_enum()) {
-                wrong.push(self.wrong_type(k, text, STRUCTS.contains(&kind), all));
+                wrong.push(self.wrong_type(k, text, [STRUCT, UNION].contains(&kind), all));
             }
         }
         wrong.extend(self.missing(i, texts));
@@ -176,6 +183,10 @@ impl OneStruct<'_> {
         let name = &field.name.name;
         let message = format!("`{name}` is different in \"{}\"", self.header.name);
         let found = Diagnostic::error(message, field.ty.span).with_code("c-declaration");
+        if let Some([written, _]) = text.filter(|[_, plain]| plain.contains("(**)(")) {
+            let found = found.with_primary_label(format!("C has `{}`", written.replace("(**)(", "(*)(")));
+            return found.with_note("Kraken can't have a pointer to a function in a struct yet").with_help(BY_HAND);
+        }
         let types = text.and_then(|[written, plain]| Some((Written::read(written)?, Written::read(plain)?)));
         let Some((written, plain)) = types else {
             return match text {
@@ -183,6 +194,12 @@ impl OneStruct<'_> {
                 None => found.with_help(BY_HAND),
             };
         };
+        // `union (unnamed union at sound.h:3:5)`
+        if let Some((word, _)) = plain.item.split_once(" (") {
+            let found = found.with_primary_label(format!("C has a type without a name here: `{word} {{ … }}`"));
+            let is_number = word == "enum" && plain.sizes.is_empty() && !plain.item.contains('*');
+            return found.with_help(if is_number { format!("write `{name}: i32`") } else { BY_HAND.to_string() });
+        }
         let found = found.with_primary_label(format!("C has `{}`", written.show()));
 
         // A typedef can be an array, too.
@@ -199,6 +216,10 @@ impl OneStruct<'_> {
             let Some(mut ty) = kraken_type(item, &plain.item, false, &mut Vec::new()) else {
                 return found.with_note("Kraken can't use this type yet").with_help(BY_HAND);
             };
+            // `char` has a sign on some computers only. As text it is always `u8`.
+            if plain.item == "char" {
+                ty = "u8".to_string();
+            }
             // Whether it can be null doesn't matter: C can always write that into a field.
             if ty.starts_with('*') {
                 ty.push('?');
@@ -221,7 +242,8 @@ impl OneStruct<'_> {
         let start = |message: String| Diagnostic::error(message, name.span).with_code("c-declaration");
         let is_here = |name: &str| self.fields.iter().any(|(own, ..)| own == name);
         let after: Vec<&String> = (1..=self.fields.len()).filter_map(|count| texts.after.get(&(i, count))).collect();
-        if texts.fewer.contains(&i) || after.iter().any(|name| name.is_empty()) {
+        let is_nameless = |name: &&String| name.is_empty() || name.contains("::(") || name.contains(" at ");
+        if texts.fewer.contains(&i) || after.iter().any(is_nameless) {
             let found = start(format!("`{}` has a `struct` or `union` without a name in it in C", name.name));
             return Some(found.with_help(BY_HAND));
         }
@@ -229,9 +251,9 @@ impl OneStruct<'_> {
         let what = if !missing.is_empty() {
             missing.join(" and ")
         } else if after.len() >= self.fields.len() {
-            "its first one".to_string()
+            format!("one before `{}`", self.fields.iter().find(|(own, ..)| *own == *after[0]).map_or("", |(own, ..)| own))
         } else if texts.open.contains(&i) {
-            "an array without a length".to_string()
+            "an array without a length at its end".to_string()
         } else {
             return None;
         };
@@ -276,6 +298,10 @@ impl OneStruct<'_> {
             let found = Diagnostic::error(message, name.span).with_code("c-declaration");
             return vec![found.with_help(format!("write only `struct {}`, and use it with a pointer", name.name))];
         }
+        if errors.iter().any(|error| error.message.contains("_Atomic")) {
+            let message = format!("`{}` has a field that is `_Atomic` in C", name.name);
+            return vec![Diagnostic::error(message, name.span).with_code("c-declaration").with_help(BY_HAND)];
+        }
         let mut found = Vec::new();
         for (k, field) in self.decl.fields.iter().enumerate() {
             let is_here = |error: &&CError| matches!(error.place, Some(Place::Field(_, at)) if at == k);
@@ -300,11 +326,8 @@ impl OneStruct<'_> {
             && let Some(error) = errors.first()
         {
             let message = format!("clang can't say where the fields of `{}` are", name.name);
-            let mut shown = Diagnostic::error(message, name.span).with_code("c-declaration");
-            let mut note = "clang: ".to_string();
-            write!(note, "{}", error.message).unwrap();
-            shown.notes.push(note);
-            found.push(shown);
+            let shown = Diagnostic::error(message, name.span).with_code("c-declaration");
+            found.push(shown.with_note(format!("clang: {}", error.message)));
         }
         found
     }
