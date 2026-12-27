@@ -100,6 +100,8 @@ search iterator, generator -> ref-iterators.html
 search lambda, closure, anonymous function, arrow function, capture, move closure, fnmut -> ref-closures.html
 search callback, function pointer -> ref-function-types.html
 search c callback, qsort, atexit -> ref-c-callbacks.html
+search void pointer, user data, userdata, f.data -> ref-c-callbacks.html#a-closure-with-variables
+search event, button, click, window, gui, event loop -> ref-c-callbacks.html#buttons-and-other-events
 search list comprehension, where, select items, collect -> ref-lists.html#with-a-function
 search template, type parameter, generic -> ref-generics.html
 Debug = ref-traits.html#debug
@@ -119,6 +121,8 @@ search ffi, c interop, c library -> ref-c.html
 search c macro, define, c constant -> ref-c.html#constants
 search objective-c, objc, framework, macos -> ref-c.html#objective-c
 search dependency, dependencies, crate, cargo, workspace -> libraries.html
+search package manager, kraken add, kraken.lock, lock file, install library, version -> libraries.html#from-git
+search c struct, struct layout, repr -> ref-c-structs.html
 search async, await, goroutine, thread, threads, promise, future, parallel -> concurrency.html
 search lock, atomic -> std-sync.html#mutex-1
 search arc, rc, shared pointer -> std-sync.html#shared-1
@@ -126,7 +130,8 @@ search queue, stack -> std-collections.html#deque
 search sort a list, sorting, order by -> std-collections.html#sort
 search tree map, ordered map -> std-collections.html#btreemap
 search arena, graph -> std-collections.html#pool
-search random, random number, uuid -> std-os.html#random_bytes
+search random, random number, rand, rng, dice, shuffle, seed -> std-random.html
+search uuid, secure random, token -> std-os.html#random_bytes
 search date, time, timestamp, now -> std-clock.html
 search input, stdin, readline, command line, argv, arguments -> std-os.html
 search stderr -> std-os.html#eprint

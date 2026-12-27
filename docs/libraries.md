@@ -1,6 +1,6 @@
 # Libraries
 
-A library is code that several programs can use. It has a folder of its own, and a program names this folder in its `kraken.toml`.
+A library is code that several programs can use. It has a folder of its own, and a program names it in its `kraken.toml`.
 
 ## Make and use one
 
@@ -115,6 +115,63 @@ Kraken 0.3 doesn't know libraries yet. It stops too, but says `dependencies are 
 
 A program can have this line too.
 
+## From git
+
+A library can also come from a git repository. Name its address and a version:
+
+```toml
+[dependencies]
+colors = { git = "github.com/sturrdhq/kraken-colors", version = "1.0.0" }
+```
+
+Then run this once, and again after each change in `[dependencies]`:
+
+```sh
+kraken add
+```
+
+```text
+added github.com/sturrdhq/kraken-colors 1.0.0
+```
+
+This library exists, so you can try it. After `import "colors"`, `colors.rgb(255, 91, 58).hex()` is `#ff5b3a`.
+
+`kraken add` downloads the library and writes `kraken.lock`, with the exact commit and a checksum of the files. **Keep `kraken.lock` in git.** Then every build, on every computer, gets the same code, or it stops.
+
+- **Downloads** only happen if this computer doesn't have a version yet. After that, a build needs no network. `kraken doctor` shows where the files are.
+- **Nothing of a library runs** while it is downloaded or built.
+- **A private repository** works with your ssh key: `git = "ssh://git@example.com/ada/colors"`.
+- **`git` has to be installed.**
+
+### Which version you get
+
+The one that you name, and never a newer one by itself. For an update, change the number in `kraken.toml` and run `kraken add`.
+
+If several libraries need the same one, everybody gets the highest version that one of them names. With 1.4.0 in your program and 1.6.0 in a library, both use 1.6.0.
+
+Versions 1.x and 2.x count as two libraries, and one program can have both. So do 0.3.x and 0.4.x.
+
+### If the code changes
+
+If somebody moves the tag of a version to other code, `kraken.lock` no longer fits. A computer that already has the right files goes on with them. One that has to download them stops:
+
+```text
+error: example.com/ada/colors 1.4.0 is not the code in `kraken.lock`
+```
+
+Ask the author why, before you delete this version in `kraken.lock` and run `kraken add` again.
+
+### Publish your own
+
+Push the library to a git server and give the commit a tag with a `v` in front, such as `v1.4.0`. The `version` in its `kraken.toml` has to be the same.
+
+```sh
+git tag v1.4.0
+git push origin v1.4.0
+```
+
+`kraken.toml` and `src` have to stand at the top of the repository. A library from git can only need others from git, because a `path` is only on your own computer.
+
 ## Libraries that need others
 
 A library can have its own `[dependencies]`. The program doesn't see them. If it needs one of them itself, it names it in its own `kraken.toml`.
@@ -131,9 +188,5 @@ A library can have its own `[dependencies]`. The program doesn't see them. If it
 - **Decide how it is built.** `[build]` stands in the `kraken.toml` of the program.
 
 Names of files have only letters, digits, `_`, `-` and `.`, and two of them can't differ only in large and small letters. That way, a library works on every system.
-
-## From other people
-
-There is no command yet that downloads a library. Get its folder yourself, for example with `git clone`, and name it with `path`.
 
 All keys: [Project File](tool-project.md#dependencies).

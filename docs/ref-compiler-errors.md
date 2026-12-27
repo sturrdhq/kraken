@@ -2923,7 +2923,7 @@ fn main() {
 error: this closure can't use `name`
 ```
 
-**Fix:** Give C the name of a function, or a closure that uses nothing from outside. See [What C can get](ref-c-callbacks.md#what-c-can-get).
+**Fix:** Give C the name of a function, or a closure that uses nothing from outside. If the C function has a `void *` for the variables, declare it as [`f.data`](ref-c-callbacks.md#a-closure-with-variables).
 
 ### c-constant
 
@@ -2948,7 +2948,7 @@ error: the value of `PATH_MAX` is in a C header, so it isn't known yet here
 
 ### c-struct-value
 
-A struct of C can only be used through a pointer.
+A struct of C that is declared without its fields can only be used through a pointer.
 
 ```kraken error
 extern "C" from "stdio.h" {
@@ -2964,7 +2964,7 @@ error: `FILE` is a struct of C, so only a pointer to it can be used
   = help: write `*mut FILE`, or `*FILE` if C only reads it
 ```
 
-**Fix:** Write `*mut FILE`, or `*FILE` if C only reads it.
+**Fix:** Write `*mut FILE`, or `*FILE` if C only reads it. If you need what is in it, declare [its fields](ref-c-structs.md).
 
 ### c-pointer-read
 
@@ -3137,10 +3137,13 @@ And with [libraries](libraries.md):
 | :--- | :--- | :--- |
 | `library-path` | ``the folder `../colours` does not exist`` | Correct the `path`. It starts at the folder of this `kraken.toml` |
 | `library-name` | ``a library can't be called `std` `` | Use another word in `[dependencies]` |
-| `library-files` | `` `../colors` is a program and not a library, because it has a `main.kr` `` | A library has no `main.kr`, no links, and only [plain names](libraries.md#what-a-library-cant-do) |
+| `library-files` | `` `../colors` is a program and not a library, because it has `../colors/src/main.kr` `` | A library has no `main.kr`, no links, and only [plain names](libraries.md#what-a-library-cant-do) |
 | `library-with-c` | ``a library can't use C yet`` | Move this file into the program |
 | `library-setting` | ``a library can't have `[build]`, because the program decides this`` | Remove it there |
-| `no-dependencies` | ``libraries from git are not supported yet`` | Get its folder yourself, and use `path` |
+| `library-address` | ``an address has nothing in front of the host, write it as `github.com/ada/colors` `` | Leave out `https://` and `.git` |
+| `library-download` | ``example.com/ada/colors has no version 1.5.0: there is no tag `v1.5.0` `` | Name a version that has a tag |
+| `library-cache` | The folder for the downloads can't be used | Read the rest of the message |
+| `wrong-lock` | ``there is no `kraken.lock`, which says what each library has to be`` | Run [`kraken add`](tool-cli.md#kraken-add) |
 
 ## More errors
 

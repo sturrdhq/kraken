@@ -62,10 +62,17 @@ The [libraries](libraries.md) that the program uses. Each has a line:
 ```toml
 [dependencies]
 colors = { path = "../colors" }
+charts = { git = "example.com/ada/charts", version = "1.4.0" }
 ```
 
 - The word on the left is the one for `import "colors"`. If two libraries have the same name, choose another word for one of them.
 - `path` leads to the folder with the `kraken.toml` of the library. It starts at the folder of this file, so it can't be a full path such as `/home/ada/colors`.
 - The word can't be the name of a file or folder in your `src`, and not `std` or `main`.
+- `git` is the address of a repository, without `https://` and `.git`. For a private one, write `ssh://git@example.com/ada/charts`.
+- `version` belongs to `git`. It has three numbers, and the repository needs a tag with a `v` in front, `v1.4.0`.
 
-Libraries can't be downloaded from git yet.
+After a change to a `git` library, run [`kraken add`](tool-cli.md#kraken-add).
+
+## kraken.lock
+
+`kraken add` writes this file. It has the commit and a checksum for each [library from git](libraries.md#from-git), so that every build gets the same code. Keep it in git, and don't change it by hand.
