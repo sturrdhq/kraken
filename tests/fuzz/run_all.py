@@ -139,6 +139,7 @@ USUAL = {
     "taskfuzz": (SOME, 30, 0.3),
     # Most of its programs are wrong, and both compilers refuse them.
     "pairfuzz": (SOME, 60, 0.02),
+    "wholefuzz": (SOME, 60, 0.05),
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
     "callfuzz": (SOME, 100, 0.9),
     "resultfuzz": (SOME, 30, 0.1),
@@ -806,6 +807,11 @@ def main():
         (
             "pairfuzz",
             [py, os.path.join(FUZZ_DIR, "pairfuzz.py"), kraken, os.path.join(tmp, "pair"), str(seed), str(cnt(20, 4))],
+            check_tried,
+        ),
+        (
+            "wholefuzz",
+            [py, os.path.join(FUZZ_DIR, "wholefuzz.py"), kraken, os.path.join(tmp, "whole"), str(seed), str(cnt(12, 3))],
             check_tried,
         ),
         (

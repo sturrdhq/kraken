@@ -957,14 +957,13 @@ impl<'a> FnChecker<'a> {
             for b in in_item.iter().flat_map(all_behind) {
                 push_borrow_unique(&mut var.holds_borrows, b);
             }
-            let (in_item, others) = std::mem::take(&mut var.stored).into_iter().partition(|s| is_in_item(&s.entry));
-            var.stored = others;
-            let in_item: Vec<Stored> = in_item;
-            for Stored { at, entry } in in_item {
-                for entry in all_behind(&entry) {
-                    push_stored_unique(&mut var.stored, &Stored { at: at.clone(), entry });
-                }
+            for (_, entries) in &mut var.stored.places {
+                let (in_item, others) = std::mem::take(entries).into_iter().partition(is_in_item);
+                *entries = others;
+                let in_item: Vec<BorrowEntry> = in_item;
+                in_item.iter().flat_map(all_behind).for_each(|b| push_borrow_unique(entries, b));
             }
+            var.stored.places.retain(|(_, entries)| !entries.is_empty());
         }
     }
 
@@ -1439,7 +1438,7 @@ impl<'a> FnChecker<'a> {
         }
         for v in &mut self.vars {
             v.holds_borrows.retain(|b| b.target < n);
-            v.stored.retain(|s| s.entry.target < n);
+            v.stored.keep_below(n);
         }
     }
 
@@ -1479,8 +1478,8 @@ impl<'a> FnChecker<'a> {
             dedup_borrows(&mut borrows);
             self.vars[i].holds_borrows = borrows;
             let mut stored = t.stored.clone();
-            e.stored.iter().for_each(|new| push_stored_unique(&mut stored, new));
-            stored.retain(|s| s.entry.target < n);
+            stored.keep_below(n);
+            stored.add_all(&e.stored, n);
             self.vars[i].stored = stored;
         }
     }
@@ -1507,9 +1506,9 @@ impl<'a> FnChecker<'a> {
                 depth = depth.max(other[i].value_depth);
                 wdepth = wdepth.min(other[i].write_depth);
                 borrows.extend(other[i].holds_borrows.iter().cloned());
-                other[i].stored.iter().for_each(|new| push_stored_unique(&mut stored, new));
+                stored.add_all(&other[i].stored, base_len);
             }
-            stored.retain(|s| s.entry.target < base_len);
+            stored.keep_below(base_len);
             self.vars[i].stored = stored;
             borrows.retain(|b| b.target < base_len);
             dedup_borrows(&mut borrows);

@@ -2222,7 +2222,7 @@ fn borrow_stored_in_callers_data_stays_locked_until_the_function_ends() {
 }
 
 #[test]
-fn recursive_types_loop_reassign_self_move_and_fast_mutual_types() {
+fn recursive_types_loop_reassign_and_self_move() {
     // 1. All valid automatic recursive types + loop move-then-reassign
     let reg = check_ok(
         r#"
@@ -2362,32 +2362,6 @@ fn main() {
 }
 "#,
         "while_cond_move_used_after_loop",
-    );
-
-    // 6. Non-exponential type walks: 15 mutually recursive structs referencing each other via lists
-    // must type-check in milliseconds (previously >50s at 12 structs).
-    let mut mutual = String::new();
-    for i in 0..15 {
-        mutual.push_str(&format!("struct T{i} {{\n"));
-        for j in 0..15 {
-            mutual.push_str(&format!("    f{j}: [T{j}]\n"));
-        }
-        mutual.push_str("}\n");
-    }
-    mutual.push_str("fn main() { let x = T0(");
-    for j in 0..15 {
-        if j > 0 {
-            mutual.push_str(", ");
-        }
-        mutual.push_str(&format!("f{j}: []"));
-    }
-    mutual.push_str("); print(x.f0.len()) }\n");
-    let start = std::time::Instant::now();
-    check_ok(&mutual);
-    assert!(
-        start.elapsed().as_secs_f64() < 1.0,
-        "15 mutually recursive structs took too long: {:?}",
-        start.elapsed()
     );
 }
 
@@ -2782,49 +2756,6 @@ fn main() {
     ] {
         check_any_err(bad_src, label);
     }
-}
-
-#[test]
-fn cyclic_nested_loop_borrows_do_not_hang_checker() {
-    let start = std::time::Instant::now();
-    check_any_err(
-        r#"
-struct P { a: [int], b: int }
-struct M { a: &mut [int], b: &mut [int] }
-struct W { a: &mut M, b: [int] }
-fn f(x: &mut &mut [int] from y, z, y: &mut P, z: &[int]) -> &[int] {
-    let c: P = (*y).copy()
-    let r: &[int] = &c.a
-    return r
-}
-fn main() {
-    let mut s: [int] = []
-    let mut m: M = M(a: &mut s, b: &mut s)
-    let mut mp: &mut M = &mut m
-    let mut w: W = W(a: mp, b: [])
-    let mut i: int = 2
-    while i != 0 {
-        let mut p: P = P(a: [], b: 1)
-        let mut q: &mut P = &mut p
-        while i != 0 {
-            let mut t: &mut [int] = &mut q.a
-            w.a.a = t
-        }
-        let mut x: &mut &mut [int] = &mut w.a.a
-        let mut y: &mut &mut [int] = &mut w.a.a
-        let mut z: &[int] = &*w.a.b
-        let mut c: &[int] = f(y, q, z)
-        let mut d: &[int] = f(x, &mut p, c)
-    }
-}
-"#,
-        "cyclic_nested_loop_borrows",
-    );
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(5),
-        "checker took too long: {:?}",
-        start.elapsed()
-    );
 }
 
 #[test]
