@@ -896,7 +896,8 @@ impl<'a> CGenerator<'a> {
             }
             self.out.push('\n');
             for f in &all_fns {
-                if !self.try_emit_std_runtime_fn(f) {
+                // The other parts of the program can only get copies of small functions that are not in this one.
+                if self.needs_no_system_header(f) || !self.try_emit_std_runtime_fn(f) {
                     user_fns.push(f);
                 }
             }
@@ -9261,6 +9262,11 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
     /// The name that a function was written with: `std/json::parse` for each of its versions.
     fn template_of<'f>(&'f self, f: &'f IrFunction) -> &'f str {
         self.registry.written_from.get(&f.name).map_or(f.name.as_str(), String::as_str)
+    }
+
+    /// Whether each part of the program could have this function of the library.
+    fn needs_no_system_header(&self, f: &IrFunction) -> bool {
+        ["std/collections::", "std/json::"].iter().any(|module| self.template_of(f).starts_with(module))
     }
 
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,

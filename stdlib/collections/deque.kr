@@ -89,9 +89,13 @@ pub struct Deque[T] {
     fn equals(&self, other: &Deque[T]) -> bool {
         if self.count != other.count { return false }
         for i in 0..self.count {
+            let a = look_at(&self.slots[(self.head + i) & (self.slots.len() - 1)]) else {
+                return false
+            }
+            let b = look_at(&other.slots[(other.head + i) & (other.slots.len() - 1)]) else {
+                return false
+            }
             // `==` on two references would compare their addresses.
-            let a = self.get(i) else { return false }
-            let b = other.get(i) else { return false }
             if *a != *b { return false }
         }
         return true
@@ -104,12 +108,16 @@ pub struct Deque[T] {
 
     /// Makes sure that a slot is free.
     fn make_room(&mut self) {
-        if self.count >= self.slots.len() { double(&mut self.slots, self.head) }
+        if self.count >= self.slots.len() {
+            // Without a `&mut` to the queue itself, clang can keep `head` and `count` in registers.
+            let mut slots = replace(&mut self.slots, [])
+            double(&mut slots, self.head)
+            self.slots = slots
+        }
     }
 }
 
-/// Doubles the number of slots. The compiler never puts this function into the one that calls it, see `never_inline`. It
-/// gets no `&mut` to the queue, because then `head` and `count` would have to be in the memory for it each time.
+/// Doubles the number of slots. The compiler never puts this function into the one that calls it, see `never_inline`.
 fn double[T](slots: &mut [RingSlot[T]], head: usize) {
     let old = slots.len()
     let more: usize = old == 0 ? 4 : old
