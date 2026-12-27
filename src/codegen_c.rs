@@ -230,6 +230,7 @@ pub(crate) fn clang_version_string() -> Result<&'static str, String> {
 pub(crate) fn cached_sqlite_object(
     release: bool,
     extra_flags: &[&str],
+    needed: &Needed,
 ) -> Result<PathBuf, String> {
     static SQLITE_TMP_COUNT: AtomicUsize = AtomicUsize::new(0);
     let extra_flags = [if release { parallel_build::APART } else { &[] }, extra_flags].concat();
@@ -265,6 +266,7 @@ pub(crate) fn cached_sqlite_object(
     let tmp_obj = cache_dir.join(format!("sqlite3_tmp_{pid}_{seq}.o"));
 
     fs::write(&src_path, crate::runtime::sqlite::SOURCE).map_err(|e| {
+        needed.add_if_gone(&src_path);
         format!(
             "failed to write temporary SQLite source `{}`: {e}",
             src_path.display()
@@ -282,6 +284,7 @@ pub(crate) fn cached_sqlite_object(
         .arg("-o")
         .arg(&tmp_obj);
     let out = cmd.output();
+    needed.add_if_gone(&src_path);
     let _ = fs::remove_file(&src_path);
 
     let out = out.map_err(|e| {
@@ -295,6 +298,7 @@ pub(crate) fn cached_sqlite_object(
     }
 
     if let Err(err) = fs::rename(&tmp_obj, &obj_path) {
+        needed.add_if_gone(&tmp_obj);
         let _ = fs::remove_file(&tmp_obj);
         if !obj_path.is_file() {
             return Err(format!(
@@ -356,17 +360,17 @@ fn compile_c_once(
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let uses_sqlite = c_source.contains("#define KR_STD_SQLITE\n");
     let sqlite_obj = if uses_sqlite {
-        Some(cached_sqlite_object(release, &[])?)
+        Some(cached_sqlite_object(release, &[], needed)?)
     } else {
         None
     };
     let tls_library = if parallel_build::uses_tls(c_source) {
-        Some(parallel_build::cached_tls_library(&cache::folder()?)?)
+        Some(parallel_build::cached_tls_library(&cache::folder()?, needed)?)
     } else {
         None
     };
     let compress_obj = if parallel_build::uses_compress(c_source) {
-        Some(parallel_build::cached_compress_object(&cache::folder()?)?)
+        Some(parallel_build::cached_compress_object(&cache::folder()?, needed)?)
     } else {
         None
     };
@@ -18177,14 +18181,14 @@ fn main() {
         let c_path = std::env::temp_dir().join(format!("kraken_netsql_{}_{id}.c", std::process::id()));
         fs::write(&c_path, &c_src).unwrap();
 
-        let fast_obj = cached_sqlite_object(true, &[]).expect("cached sqlite fast obj");
+        let fast_obj = cached_sqlite_object(true, &[], &Needed::default()).expect("cached sqlite fast obj");
         let asan_flags = &[
             "-O1",
             "-g",
             "-fsanitize=address,undefined",
             "-fno-sanitize-recover=undefined",
         ];
-        let asan_obj = cached_sqlite_object(false, asan_flags).expect("cached sqlite asan obj");
+        let asan_obj = cached_sqlite_object(false, asan_flags, &Needed::default()).expect("cached sqlite asan obj");
 
         let modes: &[(&str, &[&str], &Path)] = &[
             (

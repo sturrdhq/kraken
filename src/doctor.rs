@@ -51,9 +51,10 @@ pub fn run() -> i32 {
         n => report.ok(&format!("stdlib: {n} bundled modules")),
     }
 
-    match cache::folder() {
-        Ok(root) => report.ok(&format!("cache: {} MB in {}", cache::size(&root).div_ceil(1_000_000), root.display())),
-        Err(problem) => {
+    match cache::folder_if_there() {
+        None => report.ok("cache: empty"),
+        Some(Ok(root)) => report.ok(&format!("cache: {} MB in {}", cache::size(&root).div_ceil(1_000_000), root.display())),
+        Some(Err(problem)) => {
             report.fail(&format!("cache: {problem}"));
             say(&cache::help(&problem).map_or(String::new(), |help| format!("\nFor the cache, {help}.")));
         }

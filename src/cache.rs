@@ -104,11 +104,19 @@ pub fn folder() -> Result<PathBuf, String> {
         .clone()
 }
 
-fn find(
-    var: impl Fn(&str) -> Option<OsString>,
-    shared: &Path,
-    user: u32,
-) -> Result<PathBuf, String> {
+/// The same, but None if the next build has to make it first. This only looks.
+pub fn folder_if_there() -> Option<Result<PathBuf, String>> {
+    next(|name| env::var_os(name), &env::temp_dir(), geteuid()).is_dir().then(folder)
+}
+
+/// The folder that [`find`] will take, which may not be there yet.
+fn next(var: impl Fn(&str) -> Option<OsString>, shared: &Path, user: u32) -> PathBuf {
+    let can_be_made = |path: &PathBuf| path.ancestors().find(|part| part.exists()).is_some_and(can_write);
+    own_folders(var).find(can_be_made).unwrap_or_else(|| in_shared(shared, user))
+}
+
+/// The folders to try before the one in a place that others can use too.
+fn own_folders(var: impl Fn(&str) -> Option<OsString>) -> impl Iterator<Item = PathBuf> {
     // A path that is not a full one would depend on the current folder.
     let full = |name: &str| {
         var(name)
@@ -119,7 +127,19 @@ fn find(
         full("XDG_CACHE_HOME"),
         full("HOME").map(|home| home.join(".cache")),
     ];
-    for path in own.into_iter().flatten().map(|path| path.join("kraken")) {
+    own.into_iter().flatten().map(|path| path.join("kraken"))
+}
+
+fn in_shared(shared: &Path, user: u32) -> PathBuf {
+    shared.join(format!("kraken-cache-{user}"))
+}
+
+fn find(
+    var: impl Fn(&str) -> Option<OsString>,
+    shared: &Path,
+    user: u32,
+) -> Result<PathBuf, String> {
+    for path in own_folders(var) {
         // For example, the home folder of a service may not exist, or a disk may be there only for reading.
         let parts = [path.clone(), path.join("shards"), path.join("pch")];
         if make_private(&path, user, false).is_ok()
@@ -128,7 +148,7 @@ fn find(
             return Ok(path);
         }
     }
-    let path = shared.join(format!("kraken-cache-{user}"));
+    let path = in_shared(shared, user);
     make_private(&path, user, true)?;
     Ok(path)
 }
@@ -139,6 +159,12 @@ fn can_write(folder: &Path) -> bool {
     let path = CString::new(folder.as_os_str().as_bytes());
     // SAFETY: the text ends with a zero byte, and `access` only reads it.
     path.is_ok_and(|path| unsafe { access(path.as_ptr(), WRITE_AND_OPEN) } == 0)
+}
+
+/// Makes a folder in the cache, also if somebody has just deleted the whole cache. Then only this user can open that one
+/// too, or the next build would not use it.
+pub fn make_folder(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().mode(0o700).recursive(true).create(path)
 }
 
 /// Makes the folder if it is not there, and checks that it belongs to `user`. If it is in a `shared` place, somebody
@@ -344,12 +370,14 @@ impl Kept {
         let file = &self.files[0];
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         let going = file.with_file_name(format!("{GOING}{}", name.trim_start_matches(GOING)));
+        let is_unused = |path: &Path| fs::metadata(path).and_then(|about| about.modified()).ok() == Some(self.time);
         // A build that finds the file first writes the time and then looks if it is still there. This does the same two
-        // things the other way round, so at least one of them sees the other.
-        if fs::rename(file, &going).is_err() {
+        // things the other way round, so at least one of them sees the other. The first look is only so that a file in
+        // use isn't away for a moment.
+        if !is_unused(file) || fs::rename(file, &going).is_err() {
             return !file.exists();
         }
-        if fs::metadata(&going).and_then(|about| about.modified()).ok() != Some(self.time) {
+        if !is_unused(&going) {
             let _ = fs::rename(&going, file);
             return false;
         }
@@ -419,6 +447,13 @@ impl Needed {
         self.0.lock().unwrap().push((path.to_path_buf(), id(path)));
     }
 
+    /// Notes this file if it is gone already. For one that a build only needs while it compiles, and then deletes.
+    pub fn add_if_gone(&self, path: &Path) {
+        if !path.exists() {
+            self.add(path);
+        }
+    }
+
     /// Says if one was deleted. Another build can have made it again since.
     fn is_one_gone(&self) -> bool {
         self.0.lock().unwrap().iter().any(|(path, before)| before.is_none() || id(path) != *before)
@@ -435,6 +470,8 @@ pub fn again_if_gone<T>(root: &Path, build: impl Fn(&Needed) -> Result<T, String
         if result.is_ok() || no_cleaning.len() == 2 || !needed.is_one_gone() {
             return result;
         }
+        // Somebody else can have made one with this name since.
+        make_private(root, geteuid(), root == in_shared(&env::temp_dir(), geteuid()))?;
         // A new one each time, because somebody may have deleted the file with the lock too.
         no_cleaning.push(fs::File::create(root.join(LOCK)).and_then(|file| file.lock_shared().map(|()| file)));
     }
@@ -708,10 +745,12 @@ mod tests {
         let old = cache.file("runtime-2.o", 10, DAY * 6);
         let found = all_kept(root);
         assert!(has(&file));
-        // It was found with the old time.
+        // It was found with the old time. To take it away for a moment would change its id.
+        let before = id(&file);
         for one in &found {
             assert_eq!(one.delete(), one.files[0] == old);
         }
+        assert_eq!(id(&file), before);
         assert_eq!(cache.left(), ["runtime-1.o"]);
         assert!(has(&file) && !has(&old));
 
@@ -854,6 +893,31 @@ mod tests {
             Err("missing".to_string())
         });
         assert_eq!((count.get(), result), (3, Err("missing".to_string())));
+
+        // Somebody deletes the whole folder. The next run has one that only this user can open.
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+        let result = again_if_gone(root, |needed| {
+            count.set(count.get() + 1);
+            needed.add(root);
+            if count.get() == 4 {
+                fs::remove_dir_all(root).unwrap();
+                return Err("no folder".to_string());
+            }
+            Ok(mode(root))
+        });
+        assert_eq!((count.get(), result), (5, Ok(0o700)));
+        fs::remove_dir_all(root).unwrap();
+        make_folder(&root.join("shards")).unwrap();
+        assert_eq!((mode(root), mode(&root.join("shards"))), (0o700, 0o700));
+
+        // Somebody else has made something in its place.
+        let result: Result<(), String> = again_if_gone(root, |needed| {
+            fs::remove_dir_all(root).unwrap();
+            needed.add(root);
+            fs::write(root, "").unwrap();
+            Err("no folder".to_string())
+        });
+        assert!(result.unwrap_err().starts_with("cannot use cache folder"));
     }
 
     #[test]
@@ -865,9 +929,16 @@ mod tests {
         let top = TempDir::new("read_only");
         let shared = top.0.join(format!("kraken-cache-{}", geteuid()));
         let home = top.0.clone().into_os_string();
-        let found = || find(|name| (name == "HOME").then(|| home.clone()), &top.0, geteuid()).unwrap();
-        let usual = found();
-        assert_eq!(usual, top.0.join(".cache/kraken"));
+        let home = |name: &str| (name == "HOME").then(|| home.clone());
+        let found = || find(home, &top.0, geteuid()).unwrap();
+        // One in the shared place is no reason to make the usual one just by looking.
+        fs::create_dir(&shared).unwrap();
+        let usual = next(home, &top.0, geteuid());
+        assert!(!top.0.join(".cache").exists());
+        assert_eq!((&usual, &found()), (&top.0.join(".cache/kraken"), &usual));
+        fs::set_permissions(&usual, fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!((next(home, &top.0, geteuid()), found()), (shared.clone(), shared.clone()));
+        fs::set_permissions(&usual, fs::Permissions::from_mode(0o700)).unwrap();
         for part in ["shards", "pch"] {
             fs::create_dir(usual.join(part)).unwrap();
             fs::set_permissions(usual.join(part), fs::Permissions::from_mode(0o500)).unwrap();

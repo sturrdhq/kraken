@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -178,7 +179,7 @@ pub(crate) fn uses_tls(c: &str) -> bool {
 
 /// AWS-LC for this system and this `clang`, for programs that use TLS. It has about 410 files, so it is compiled
 /// once and then kept in the cache.
-pub(crate) fn cached_tls_library(cache_root: &Path) -> Result<PathBuf, String> {
+pub(crate) fn cached_tls_library(cache_root: &Path, needed: &Needed) -> Result<PathBuf, String> {
     let platform = awslc::this_platform();
     let mut key = Sha256::new();
     for part in [CACHE_SCHEMA_VERSION, clang_version_string()?, &awslc::key(&platform)] {
@@ -192,7 +193,7 @@ pub(crate) fn cached_tls_library(cache_root: &Path) -> Result<PathBuf, String> {
         return Ok(finished);
     }
     let library = cache_root.join(name);
-    make_tls_library_once(cache_root, &library, |dir, out| awslc::build(&platform, dir, &[], out))?;
+    make_tls_library_once(cache_root, &library, needed, |dir, out| awslc::build(&platform, dir, &[], out))?;
     Ok(library)
 }
 
@@ -203,7 +204,7 @@ pub(crate) fn uses_compress(c: &str) -> bool {
 
 /// libdeflate for this system and this `clang`, for programs that use `std/compress`. It is compiled once and then
 /// kept in the cache.
-pub(crate) fn cached_compress_object(cache_root: &Path) -> Result<PathBuf, String> {
+pub(crate) fn cached_compress_object(cache_root: &Path, needed: &Needed) -> Result<PathBuf, String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let flags = [libdeflate::FLAGS, APART].concat();
     let mut key = Sha256::new();
@@ -222,13 +223,11 @@ pub(crate) fn cached_compress_object(cache_root: &Path) -> Result<PathBuf, Strin
     }
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let source = cache_root.join(format!("tmp_libdeflate_{}_{count}.c", std::process::id()));
-    let made = fs::create_dir_all(cache_root)
+    let made = cache::make_folder(cache_root)
         .map_err(|e| not_created(cache_root, &e))
         .and_then(|()| fs::write(&source, libdeflate::SOURCE).map_err(|e| not_written(&source, &e)))
-        .and_then(|()| {
-            let needed = Needed::default();
-            compile_c_to_cached_obj(&source, None, None, &flags, cache_root, &object, "libdeflate", &needed)
-        });
+        .and_then(|()| compile_c_to_cached_obj(&source, None, None, &flags, cache_root, &object, "libdeflate", needed));
+    needed.add_if_gone(&source);
     let _ = fs::remove_file(&source);
     match made {
         Ok(()) => Ok(object),
@@ -241,16 +240,21 @@ pub(crate) fn cached_compress_object(cache_root: &Path) -> Result<PathBuf, Strin
 fn make_tls_library_once(
     cache_root: &Path,
     library: &Path,
+    needed: &Needed,
     make: impl FnOnce(&Path, &Path) -> Result<(), String>,
 ) -> Result<(), String> {
     if cache::has(library) {
         return Ok(());
     }
-    fs::create_dir_all(cache_root).map_err(|e| not_created(cache_root, &e))?;
+    cache::make_folder(cache_root).map_err(|e| not_created(cache_root, &e))?;
     eprintln!("building the TLS library (cached for later builds; this can take a minute)");
 
     // The system unlocks it when the file is closed, also if this program is stopped.
-    let lock = fs::File::create(cache_root.join("libawslc.lock")).and_then(|f| f.lock().map(|()| f));
+    let lock_path = cache_root.join("libawslc.lock");
+    let file = fs::OpenOptions::new().write(true).create(true).truncate(false).open(&lock_path);
+    // Whoever empties the folder deletes this file too. Then another build can take a new lock and use the folder below.
+    needed.add(&lock_path);
+    let lock = file.and_then(|f| f.lock().map(|()| f));
     if library.is_file() {
         return Ok(());
     }
@@ -261,12 +265,15 @@ fn make_tls_library_once(
     });
     let _ = fs::remove_dir_all(&dir);
     let made = dir.join("libawslc.a");
-    let result = fs::create_dir_all(&dir)
+    let result = cache::make_folder(&dir)
         .map_err(|e| not_created(&dir, &e))
         .and_then(|()| make(&dir, &made))
         .and_then(|()| fs::rename(&made, library).map_err(|e| not_written(library, &e)))
         .inspect(|()| cache::wrote(library));
-    let _ = fs::remove_dir_all(&dir);
+    let number = |about: std::io::Result<fs::Metadata>| about.map(|about| about.ino()).ok();
+    if lock.is_err() || lock.is_ok_and(|file| number(file.metadata()) == number(fs::metadata(&lock_path))) {
+        let _ = fs::remove_dir_all(&dir);
+    }
     result.map_err(|reason| {
         if reason.starts_with("TLS ") {
             return reason;
@@ -505,7 +512,7 @@ fn ensure_cached_pch(
     needed: &Needed,
 ) -> Result<PathBuf, String> {
     static PCH_SEQ: AtomicUsize = AtomicUsize::new(0);
-    fs::create_dir_all(pch_dir).map_err(|e| not_created(pch_dir, &e))?;
+    cache::make_folder(pch_dir).map_err(|e| not_created(pch_dir, &e))?;
     needed.add(pch_dir);
 
     let cached_h = pch_dir.join(format!("header-{header_hash_hex}.h"));
@@ -733,7 +740,7 @@ fn compile_sharded_once(
     let cache_root = cache_root.to_path_buf();
     let shards_cache_dir = cache_root.join("shards");
     let pch_cache_dir = cache_root.join("pch");
-    fs::create_dir_all(&shards_cache_dir).map_err(|e| not_created(&shards_cache_dir, &e))?;
+    cache::make_folder(&shards_cache_dir).map_err(|e| not_created(&shards_cache_dir, &e))?;
     needed.add(&shards_cache_dir);
 
     let shard_flags = common_compile_flags(release, werror, sharded.cleans_up, cpu);
@@ -929,7 +936,7 @@ fn compile_sharded_once(
             if sharded.uses_sqlite {
                 let slot = &sqlite_obj;
                 s.spawn(move || {
-                    let res = codegen_c::cached_sqlite_object(release, &[]);
+                    let res = codegen_c::cached_sqlite_object(release, &[], needed);
                     *slot.lock().unwrap() = Some(res);
                 });
             }
@@ -937,7 +944,7 @@ fn compile_sharded_once(
                 let slot = &tls_library;
                 let cache_ref = &cache_root;
                 s.spawn(move || {
-                    let res = cached_tls_library(cache_ref);
+                    let res = cached_tls_library(cache_ref, needed);
                     *slot.lock().unwrap() = Some(res);
                 });
             }
@@ -945,7 +952,7 @@ fn compile_sharded_once(
                 let slot = &compress_obj;
                 let cache_ref = &cache_root;
                 s.spawn(move || {
-                    let res = cached_compress_object(cache_ref);
+                    let res = cached_compress_object(cache_ref, needed);
                     *slot.lock().unwrap() = Some(res);
                 });
             }
@@ -2433,7 +2440,7 @@ fn main() {
 
         // Nothing stays behind if it fails, and the next build tries again.
         let failed = |reason: &str| {
-            make_tls_library_once(&cache, &library, |dir, out| {
+            make_tls_library_once(&cache, &library, &Needed::default(), |dir, out| {
                 fs::write(dir.join("half.o"), "half").unwrap();
                 fs::write(out, "half").unwrap();
                 Err(reason.to_string())
@@ -2451,7 +2458,7 @@ fn main() {
         std::thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {
-                    make_tls_library_once(&cache, &library, |dir, out| {
+                    make_tls_library_once(&cache, &library, &Needed::default(), |dir, out| {
                         assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
                         made.fetch_add(1, Ordering::Relaxed);
                         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -2465,6 +2472,48 @@ fn main() {
         });
         assert_eq!(made.into_inner(), 1);
         assert_eq!(in_cache(), ["libawslc-1.a", "libawslc.lock", "written"]);
+
+        // Somebody empties the folder meanwhile, and another build may start in the new one.
+        for has_other in [false, true] {
+            let runs = AtomicUsize::new(0);
+            let result = cache::again_if_gone(&cache, |needed| {
+                let _ = fs::remove_file(&library);
+                make_tls_library_once(&cache, &library, needed, |_, out| {
+                    if runs.fetch_add(1, Ordering::Relaxed) > 0 {
+                        return fs::write(out, "library").map_err(|e| e.to_string());
+                    }
+                    fs::remove_dir_all(&cache).unwrap();
+                    if has_other {
+                        fs::create_dir_all(cache.join("libawslc-build")).unwrap();
+                        fs::write(cache.join("libawslc.lock"), "").unwrap();
+                    }
+                    Err("a file is missing".to_string())
+                })
+            });
+            assert_eq!((result, runs.into_inner()), (Ok(()), 2), "{has_other}");
+            assert_eq!(fs::read_to_string(&library).unwrap(), "library");
+        }
+        // The folder of that other build stays as it is.
+        fs::remove_file(&library).unwrap();
+        let theirs = cache.join("libawslc-build/theirs.o");
+        let result = make_tls_library_once(&cache, &library, &Needed::default(), |_, _| {
+            fs::remove_dir_all(&cache).unwrap();
+            fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+            fs::write(cache.join("libawslc.lock"), "").unwrap();
+            fs::write(&theirs, "").unwrap();
+            Err("a file is missing".to_string())
+        });
+        assert!(result.is_err() && theirs.exists());
+        // Any other mistake stays one, also if other builds wait for the lock.
+        let runs = AtomicUsize::new(0);
+        let result = cache::again_if_gone(&cache, |needed| {
+            make_tls_library_once(&cache, &library, needed, |_, _| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                let _ = fs::OpenOptions::new().write(true).open(cache.join("libawslc.lock")).unwrap().try_lock();
+                Err("no space".to_string())
+            })
+        });
+        assert_eq!((result.is_err(), runs.into_inner()), (true, 1));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2488,7 +2537,7 @@ fn main() {
 
         // The usual cache is empty in a new container, so Cargo's folder keeps the library for the next run.
         let tests = env::current_exe().unwrap();
-        let kept = cached_tls_library(&tests.ancestors().nth(2).unwrap().join("tls-cache")).unwrap();
+        let kept = cached_tls_library(&tests.ancestors().nth(2).unwrap().join("tls-cache"), &Needed::default()).unwrap();
         let root = cache::folder().unwrap();
         let usual = root.join(kept.file_name().unwrap());
         if !usual.exists() {

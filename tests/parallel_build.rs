@@ -893,3 +893,53 @@ fn a_finished_library_is_not_made_again() {
         assert_eq!(made.filter(is_sqlite).count(), 0, "{name}");
     }
 }
+
+/// A person can empty the cache folder at any time. The build then starts again and doesn't fail.
+#[test]
+fn the_folder_is_emptied_while_a_library_is_compiled() {
+    let many: String = (0..70).map(|i| format!("fn step_{i}(a: int) -> int {{ return a * {i} }}\n")).collect();
+    let calls: String = (0..70).map(|i| format!("    sum = sum + step_{i}(1)\n")).collect();
+    let sqlite = ("sqlite3_src_", "import \"std/sqlite\"\n", "    print(sqlite.fts5_quote(\"hi\"))\n");
+    let compress = ("tmp_libdeflate_", "import \"std/compress\"\n", "    print(compress.gzip(&[]).len() > 0)\n");
+    let clang = Command::new("sh").args(["-c", "command -v clang"]).output().unwrap();
+    let clang = String::from_utf8(clang.stdout).unwrap();
+    let clang = clang.trim();
+
+    let test = &|(source, import, call): (&str, &str, &str), is_large: bool, is_before: bool| {
+        let name = format!("{source} large: {is_large} before: {is_before}");
+        let dir = TempDir::new("emptied");
+        let path = |name: &str| dir.path().join(name);
+        let (functions, sum) = if is_large { (many.as_str(), calls.as_str()) } else { ("", "") };
+        let src = format!("{import}\n{functions}\nfn main() {{\n    let mut sum = 0\n{sum}{call}    sum = sum + 1\n}}\n");
+        fs::write(path("main.kr"), src).unwrap();
+        // The first time, it empties the folder before or after it compiles the library. Without `-O0`, SQLite takes long.
+        let empty = format!("[ -e emptied ] || {{ echo > emptied; rm -rf {}/*; }}", path("tmp/kraken").display());
+        let (before, after) = if is_before { (empty.as_str(), ":") } else { (":", empty.as_str()) };
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *{source}*) {before}; {clang} \"$@\" -O0 || exit 1; {after}; exit 0;; esac\nexec {clang} \"$@\"\n"
+        );
+        fs::create_dir(path("bin")).unwrap();
+        fs::write(path("bin/clang"), script).unwrap();
+        fs::set_permissions(path("bin/clang"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let out = Command::new(kraken_bin())
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:{}", path("bin").display(), env::var("PATH").unwrap()))
+            .env("XDG_CACHE_HOME", dir.tmp_dir())
+            .args(["build", "main.kr", "-o", "program"])
+            .output()
+            .unwrap();
+        assert!(path("emptied").exists(), "{name}: the folder was not emptied");
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        let shown = run_bin(&path("program"), &[]);
+        assert!(["\"hi\"\n", "true\n"].contains(&shown.as_str()), "{name}: {shown}");
+    };
+    std::thread::scope(|s| {
+        for library in [sqlite, compress] {
+            s.spawn(move || {
+                for (is_large, is_before) in [(false, false), (false, true), (true, false), (true, true)] {
+                    test(library, is_large, is_before);
+                }
+            });
+        }
+    });
+}
