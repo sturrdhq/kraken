@@ -347,10 +347,22 @@ impl Loader<'_> {
     // --- files and folders ---
 
     fn read(&self, path: &Path) -> io::Result<String> {
+        if let Some((library, inside)) = self.in_library(path)
+            && let Some(text) = library.texts.get(inside)
+            && (library.release.is_some() || !self.unsaved.contains_key(path))
+        {
+            return Ok(text.clone());
+        }
         match self.unsaved.get(path) {
             Some(text) => Ok(text.clone()),
             None => fs::read_to_string(path),
         }
+    }
+
+    /// The library that a file or folder is in, and its path below the `src` there.
+    fn in_library<'b>(&self, path: &'b Path) -> Option<(&Library, &'b Path)> {
+        let inside = |library: &Library| path.strip_prefix(library.folder.join(manifest::SOURCES)).ok();
+        self.project.libraries.iter().find_map(|library| Some((library, inside(library)?)))
     }
 
     /// What is in a folder. Empty if it isn't there or can't be read.
@@ -358,16 +370,29 @@ impl Loader<'_> {
     /// Names are compared with this list. A Mac opens `HTTP/a.kr` for `http/a.kr`, but Linux doesn't,
     /// and a program has to mean the same on both.
     fn names_in(&mut self, folder: &Path) -> &Names {
-        let unsaved = self.unsaved;
-        self.folders.entry(folder.to_path_buf()).or_insert_with(|| {
+        let mut unsaved = Some(self.unsaved);
+        // The files of a library were checked, and one that wasn't there at that time doesn't count.
+        let checked = self.in_library(folder).filter(|_| !self.folders.contains_key(folder)).map(|(library, inside)| {
+            unsaved = unsaved.filter(|_| library.release.is_none());
             let mut names = Names::new();
-            for entry in fs::read_dir(on_disk(folder)).into_iter().flatten().flatten() {
+            for rest in library.texts.keys().filter_map(|path| path.strip_prefix(inside).ok()) {
+                let mut parts = rest.components();
+                if let Some(Component::Normal(name)) = parts.next() {
+                    names.insert(name.to_string_lossy().into_owned(), parts.next().is_some());
+                }
+            }
+            names
+        });
+        self.folders.entry(folder.to_path_buf()).or_insert_with(|| {
+            let is_checked = checked.is_some();
+            let mut names = checked.unwrap_or_default();
+            for entry in fs::read_dir(on_disk(folder)).into_iter().filter(|_| !is_checked).flatten().flatten() {
                 if let Ok(name) = entry.file_name().into_string() {
                     let is_folder = entry.path().is_dir();
                     names.insert(name, is_folder);
                 }
             }
-            for path in unsaved.keys() {
+            for path in unsaved.into_iter().flat_map(|unsaved| unsaved.keys()) {
                 if path.starts_with("<std>") {
                     continue;
                 }
@@ -629,8 +654,7 @@ impl Loader<'_> {
             // Without libraries, one file of a project can still be checked by itself.
             Err(problem) => {
                 let text = fs::read_to_string(folder.join(manifest::FILE)).unwrap_or_default();
-                let has_libraries = text.lines().any(|line| line.trim_start().starts_with("[dependencies"));
-                self.project.library_problem = has_libraries.then(|| Box::new(problem));
+                self.project.library_problem = manifest::has_libraries(&text).then(|| Box::new(problem));
                 return;
             }
         };

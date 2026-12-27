@@ -152,7 +152,7 @@ pub fn red() -> int { return 31 }
 --- colors/src/main.kr
 fn main() {}
 $ shop run
-! `../colors` is a program and not a library, because it has a `main.kr`
+! `../colors` is a program and not a library, because it has `../colors/src/main.kr`
 
 === a_program_deeper_inside
 --- shop/kraken.toml
@@ -171,7 +171,7 @@ fn main() {}
 $ shop run
 ! `../colors` is a program and not a library
 $ colors check
-! is a program and not a library
+! this is a program and not a library, because it has `src/tools/main.kr`
 
 === names_that_a_mac_has_only_once
 --- shop/kraken.toml
@@ -665,7 +665,7 @@ library colors
 --- colors/src/c.kr
 pub fn red() -> int { return 31 }
 $ shop run
-! missing `path` in `colors`
+! missing `git` or `path` in `colors`
 ! kraken.toml:5:
 
 === an_unknown_key_for_a_library
@@ -761,8 +761,8 @@ library colors
 --- colors/src/c.kr
 pub fn red() -> int { return 31 }
 $ shop run
-! libraries from git are not supported yet
-! kraken.toml:5:
+! there is no `kraken.lock`, which says what each library has to be
+! run `kraken add`
 
 === inside_of_the_own_code
 --- shop/kraken.toml
