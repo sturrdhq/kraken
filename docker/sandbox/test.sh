@@ -268,7 +268,9 @@ fn main() {
     if sync.wait_all(2000) { print("30 waited") }
 }
 K
+# A task only needs a stack once it has started, so they get time for that before they may end.
 kraken_test too_many_tasks 134 "kraken panic: no memory for the stack of another task" <<'K'
+import "std/clock"
 import "std/sync"
 import Receiver from "std/sync"
 
@@ -277,6 +279,7 @@ fn wait(go: Receiver[bool]) { let _ = go.recv() }
 fn main() {
     let gate = sync.channel[bool](1)
     for _i in 0..10000 { sync.spawn1(wait, gate.receiver.clone_handle()) }
+    clock.sleep_ms(1000)
     gate.sender.close()
     print("all of them", sync.wait_all(4000))
 }
