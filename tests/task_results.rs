@@ -22,6 +22,12 @@ fn catch_panic_takes_a_closure() {
 }
 
 #[test]
+fn list_functions_work_in_tasks_and_start_tasks() {
+    must_run(include_str!("programs/task_lists_run.txt"), 15);
+    must_be_refused(include_str!("programs/task_lists_refused.txt"), 9);
+}
+
+#[test]
 fn wrong_uses_of_a_task_are_refused() {
     must_be_refused(include_str!("programs/task_results_refused.txt"), 18);
 }

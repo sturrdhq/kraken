@@ -705,3 +705,351 @@ fn main() {
     print(f, [f, f], f"{f}")
 }
 //> <fn> [<fn>, <fn>] <fn>
+
+=== kept_closures_as_the_function
+struct User { name: str, age: int }
+
+struct Rule { name: str, fits: fn(&User) -> bool }
+
+fn older(than: int) -> (fn(&User) -> bool) { return |u| u.age > than }
+
+fn main() {
+    let users = [User(name: "Ada", age: 36), User(name: "Bo", age: 9), User(name: "Cy", age: 51)]
+    let word = f"n{1}"
+    let grown = older(17)
+    print(users.filter(grown).len(), users.any(grown), users.all(grown), users.count(grown))
+    if let first = users.find(grown) { print(first.name) }
+    let show = |u: &User| f"{word}:{u.name}"
+    print(users.map(show))
+    print(users.filter(grown).map(show))
+    for text in users.filter(grown).map(show) { print(text) }
+    let rule = Rule(name: "old", fits: older(40))
+    print(users.filter(rule.fits).map(|u| u.age))
+    let rules = [older(10), older(40)]
+    for fits in rules { print(users.count(fits)) }
+    print(users.count(rules[1]))
+    let step = 2
+    let add = |n: int| n + step
+    let numbers = [3, 1, 2]
+    print(numbers.map(add), numbers.map(add).len())
+    let mut team = users
+    let limit = 20
+    let by_age = |a: &User, b: &User| a.age * limit > b.age * limit
+    team.sort_by(by_age)
+    print(team.map(|u| u.age))
+    team.retain(grown)
+    print(team.len())
+}
+//> 2 true false 2
+//> Ada
+//> ["n1:Ada", "n1:Bo", "n1:Cy"]
+//> ["n1:Ada", "n1:Cy"]
+//> n1:Ada
+//> n1:Cy
+//> [51]
+//> 2
+//> 1
+//> 1
+//> [5, 3, 4] 3
+//> [51, 36, 9]
+//> 2
+
+=== a_list_of_closures_goes_through_them
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print(f"close {self.n}") }
+}
+
+fn make(n: int) -> (fn(int) -> int) {
+    let text = f"text {n}"
+    return |x| x * n + text.len() as int * 0
+}
+
+fn main() {
+    let fs = [make(3), make(1), make(2)]
+    print(fs.map(|f| f(10)))
+    let big = fs.filter(|f| f(1) > 1)
+    print(big.len(), big[0](5), big[1](5))
+    print(fs.any(|f| f(1) == 2), fs.all(|f| f(1) == 2), fs.count(|f| f(1) < 3))
+    if let two = fs.find(|f| f(1) == 2) { print(two(100)) }
+    print(fs.find(|f| f(1) == 9).is_some())
+    let again = fs.map(|f| f)
+    print(again.len(), again[2](1))
+    for f in fs.filter(|f| f(1) != 1) { print(f(7)) }
+    let mut own = fs
+    own.sort_by(|a, b| a(1) < b(1))
+    print(own.map(|f| f(1)))
+    own.retain(|f| f(1) != 2)
+    print(own.map(|f| f(1)))
+    own.retain(|f| false)
+    print(own.len(), big[0](1), again[1](1))
+    let made = [1, 2, 3].map(|n| make(n))
+    print(made.map(|f| f(2)), made[0](9))
+}
+//> [30, 10, 20]
+//> 2 15 10
+//> true false 2
+//> 200
+//> false
+//> 3 2
+//> 21
+//> 14
+//> [1, 2, 3]
+//> [1, 3]
+//> 0 3 1
+//> [2, 4, 6] 9
+
+=== closures_that_close_something
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print(f"close {self.n}") }
+}
+
+fn make(n: int) -> (fn() -> int) {
+    let l = Loud(n: n)
+    return || look(&l)
+}
+
+fn look(l: &Loud) -> int { return l.n }
+
+fn main() {
+    let mut fs = [make(3), make(1), make(2)]
+    fs.sort_by(|a, b| a() < b())
+    print(fs.map(|f| f()))
+    fs.retain(|f| f() != 2)
+    print("kept", fs.len())
+    let some = fs.filter(|f| f() > 1)
+    fs.retain(|f| f() < 1)
+    print("some", some.len())
+    let one = [make(7), make(8)].find(|f| f() > 7)
+    print("found", one.is_some())
+}
+//> [1, 2, 3]
+//> close 2
+//> kept 2
+//> close 1
+//> some 1
+//> close 7
+//> found true
+//> close 8
+//> close 3
+
+=== maybe_a_closure_and_arrays
+fn make(n: int) -> (fn(int) -> int) {
+    let text = f"text {n}"
+    return |x| x * n + text.len() as int * 0
+}
+
+fn main() {
+    let none_yet: (fn(int) -> int)? = none
+    let mut maybe = [none_yet, make(2), none_yet, make(1)]
+    print(maybe.count(|f| f.is_some()))
+    let there = maybe.filter(|f| f.is_some())
+    print(there.len())
+    maybe.sort_by(|a, b| a.is_some() && !b.is_some())
+    print(maybe.map(|f| f.is_some()))
+    maybe.retain(|f| f.is_some())
+    print(maybe.len())
+    let mut four: [fn(int) -> int; 4] = [make(4), make(3), make(2), make(1)]
+    four.sort_by(|a, b| a(1) < b(1))
+    print(four.map(|f| f(1)), four.filter(|f| f(1) > 2).len())
+}
+//> 2
+//> 2
+//> [true, true, false, false]
+//> 2
+//> [1, 2, 3, 4] 2
+
+=== kept_out_of_a_filter
+struct App { handlers: [fn(&str) -> str] }
+
+fn app() -> App {
+    let mut all: [fn(&str) -> str] = []
+    for i in 0..5 {
+        let own = f"h{i}"
+        all.push(|t| f"{own} {t}")
+    }
+    let kept = all.filter(|h| h("x") != "h1 x" && h("x") != "h3 x")
+    return App(handlers: kept)
+}
+
+fn main() {
+    let a = app()
+    print(a.handlers.map(|h| h("a")))
+    let longest = a.handlers.map(|h| h("b").len()).filter(|n| n > 3)
+    print(longest)
+    let words = [str("b"), str("a")]
+    let own = str("!")
+    let shout = |t: &str| f"{t}{own}"
+    print(words.map(|w| shout(w)), a.handlers.map(|h| h(&shout("z"))))
+}
+//> ["h0 a", "h2 a", "h4 a"]
+//> [4, 4, 4]
+//> ["b!", "a!"] ["h0 z!", "h2 z!", "h4 z!"]
+
+=== functions_with_a_name_over_closures
+fn make(n: int) -> (fn(int) -> int) {
+    let text = f"text {n}"
+    return |x| x * n + text.len() as int * 0
+}
+
+fn smaller(a: fn(int) -> int, b: fn(int) -> int) -> bool { return a(1) < b(1) }
+
+fn large(f: fn(int) -> int) -> bool { return f(1) > 1 }
+
+fn large_too(f: &(fn(int) -> int)) -> bool { return f(1) > 1 }
+
+fn same(f: fn(int) -> int) -> (fn(int) -> int) { return f }
+
+fn sorted(fs: &mut [fn(int) -> int], before: &mut fn(fn(int) -> int, fn(int) -> int) -> bool) {
+    fs.sort_by(before)
+}
+
+fn main() {
+    let mut fs = [make(3), make(1), make(2)]
+    fs.sort_by(smaller)
+    print(fs.map(|f| f(1)))
+    print(fs.filter(large).len(), fs.count(large_too), fs.map(same)[2](2))
+    let mut calls = 0
+    sorted(&mut fs, |a, b| {
+        calls += 1
+        a(1) > b(1)
+    })
+    print(fs.map(|f| f(1)), calls > 1)
+    fs.retain(large)
+    print(fs.len())
+    fs.retain(large_too)
+    print(fs.len())
+    let bound = 2
+    let own = |f: fn(int) -> int| f(1) > bound
+    fs.retain(own)
+    print(fs.len())
+}
+//> [1, 2, 3]
+//> 2 2 6
+//> [3, 2, 1] true
+//> 2
+//> 2
+//> 1
+
+=== closures_made_in_a_map
+fn main() {
+    let numbers = [1, 2, 3]
+    let adders: [fn(int) -> int] = numbers.map(|n| |m| n + m)
+    print(adders.map(|f| f(10)))
+    let words = [str("a"), str("bc")]
+    let sizes: [fn() -> usize] = words.map(|w| {
+        let own = w.copy()
+        || own.len()
+    })
+    print(sizes.map(|f| f()))
+    let picked: [fn(int) -> int] = numbers.map(|n| n > 1 ? adders[0] : adders[1])
+    print(picked.map(|f| f(0)))
+}
+//> [11, 12, 13]
+//> [1, 2]
+//> [2, 1, 1]
+
+=== in_structs_maps_and_optionals
+struct Route { path: str, run: fn(&str) -> str }
+
+struct App { routes: [Route], names: [str: fn(&str) -> str] }
+
+fn main() {
+    let site = f"site {1}"
+    let other = site.copy()
+    let mut app = App(
+        routes: [Route(path: "/b", run: |p| f"{site}{p}"), Route(path: "/a", run: |p| p.copy())],
+        names: [:],
+    )
+    app.names["x"] = |p| f"{other}!{p}"
+    app.routes.sort_by(|a, b| a.path < b.path)
+    print(app.routes.map(|r| (r.run)(&r.path)))
+    let runs = app.routes.map(|r| r.run)
+    app.routes.retain(|r| r.path == "/a")
+    print(runs.map(|run| run("/z")), app.routes.len())
+    if let found = app.routes.find(|r| r.path == "/a") { print((found.run)("/q")) }
+    let mut both = [runs, [app.names["x"]]]
+    both.sort_by(|a, b| a.len() < b.len())
+    print(both.map(|list| list.map(|run| run("/k"))))
+}
+//> ["/a", "site 1/b"]
+//> ["/z", "site 1/z"] 1
+//> /q
+//> [["site 1!/k"], ["/k", "site 1/k"]]
+
+=== many_of_them_sorted
+fn make(n: int) -> (fn() -> int) {
+    let text = f"{n}"
+    return || text.len() as int * 1000 + n
+}
+
+fn main() {
+    let mut fs: [fn() -> int] = []
+    let mut seed = 7
+    for i in 0..500 {
+        seed = (seed * 131 + 17) % 1009
+        fs.push(make(seed))
+    }
+    fs.sort_by(|a, b| a() < b())
+    let values = fs.map(|f| f())
+    let mut wrong = 0
+    for i in 1..values.len() { if values[i - 1] > values[i] { wrong += 1 } }
+    print(fs.len(), wrong)
+    fs.retain(|f| f() % 2 == 0)
+    print(fs.all(|f| f() % 2 == 0), fs.len() < 500)
+    fs.sort_by(|a, b| true)
+    print(fs.count(|f| f() > 0) == fs.len())
+}
+//> 500 0
+//> true true
+//> true
+
+=== the_function_is_replaced_in_the_loop
+fn make(n: int) -> (fn(int) -> int) {
+    let text = f"text {n}"
+    return |x| x * n + text.len() as int * 0
+}
+
+struct App { f: fn(int) -> int, fs: [fn(int) -> int] }
+
+fn main() {
+    let xs = [1, 2, 3]
+    let mut f = make(2)
+    for y in xs.map(f) {
+        f = make(3)
+        print(y)
+    }
+    let mut app = App(f: make(4), fs: [make(5)])
+    for y in xs.filter(|x| x > 1).map(app.f) {
+        app.f = make(y)
+        print(y, app.f(1))
+    }
+    print(xs.map(|x| {
+        f = make(x)
+        f(10)
+    }))
+    let mut slot = make(1)
+    app.fs.retain(|g| {
+        slot = g
+        false
+    })
+    print(app.fs.len(), slot(2))
+    let mut fs = [make(1), make(2)]
+    fs.sort_by(|a, b| {
+        slot = b
+        a(1) > b(1)
+    })
+    fs.retain(|g| false)
+    print(slot(1) > 0)
+}
+//> 2
+//> 4
+//> 6
+//> 8 8
+//> 12 12
+//> [10, 20, 30]
+//> 0 10
+//> true

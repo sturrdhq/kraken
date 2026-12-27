@@ -265,7 +265,7 @@ impl<'a> FnChecker<'a> {
                     self.report(found);
                 }
                 self.check_result_sources(true, &info.borrowed_vars, expr.span);
-                self.note_given(info.value_depth, &info.borrowed_vars);
+                self.note_given(info.value_depth, info.write_depth, &info.borrowed_vars);
                 self.leave_with(&info.borrowed_vars, expr.span);
                 true
             }
@@ -376,6 +376,14 @@ impl<'a> FnChecker<'a> {
             return;
         }
         self.needs_value(&mut info, expr);
+        // For a closure that owns what it uses, `with_results` says that.
+        if expected == Type::Unknown && !self.gives_nothing_yet() && !info.ty.is_error() && !generics::is_known(&info.ty) {
+            let found = Diagnostic::error("nothing says what type this closure gives", expr.span)
+                .with_code("closure-gives")
+                .with_help("give the value a name with a type first, such as `let y: int? = none`");
+            self.report(found);
+            return;
+        }
         self.closure_gives(&info.ty);
         let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
         self.check_type_for(&expected, &mut info, expr, Wanted::Return(result));
@@ -385,7 +393,7 @@ impl<'a> FnChecker<'a> {
             self.report(found);
         }
         self.check_result_sources(false, &info.borrowed_vars, expr.span);
-        self.note_given(info.value_depth, &info.borrowed_vars);
+        self.note_given(info.value_depth, info.write_depth, &info.borrowed_vars);
         self.leave_with(&info.borrowed_vars, expr.span);
     }
 
@@ -801,6 +809,9 @@ impl<'a> FnChecker<'a> {
         let loop_depth = self.block_depth + 1;
         if self.has_own_loop(&iter_info, names, iter.span) {
             return false;
+        }
+        if names.len() == 1 {
+            self.goes_over_chain(iter.span);
         }
         if let [a, b] = names
             && a.name == b.name

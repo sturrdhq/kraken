@@ -233,3 +233,88 @@ fn main() {
 //> 2
 //> first 4 late
 //> first big 6
+
+=== lists_of_closures_in_tasks
+import "std/sync"
+
+fn make(n: int) -> (fn() -> int) {
+    let text = f"text {n}"
+    return || text.len() as int + n
+}
+
+fn main() {
+    let fs = [make(3), make(1), make(2)]
+    let own = fs.copy()
+    let task = sync.spawn(|| {
+        let mut mine = own.copy()
+        mine.sort_by(|a, b| a() < b())
+        mine.retain(|f| f() > 7)
+        mine.map(|f| f())
+    })
+    print(fs.map(|f| f()))
+    print(task.wait())
+    let jobs = [4, 5].map(|n| sync.spawn(make(n)))
+    print(sync.wait_each(jobs))
+}
+//> [9, 7, 8]
+//> [8, 9]
+//> [10, 11]
+
+=== a_crash_while_closures_are_sorted
+import "std/sync"
+
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+fn look(l: &Loud) -> int { return l.n }
+
+fn make(n: int) -> (fn() -> int) {
+    let l = Loud(n: n)
+    return || look(&l)
+}
+
+fn sorts(at: int) -> int {
+    let mut fs = [make(3), make(1), make(4), make(2)]
+    let xs = [1]
+    let mut calls = 0
+    fs.sort_by(|a, b| {
+        calls += 1
+        a() + xs[calls >= at ? 5 : 0] < b()
+    })
+    return calls
+}
+
+fn retains(at: int) -> int {
+    let mut fs = [make(5), make(6), make(7), make(8)]
+    let xs = [1]
+    let mut calls = 0
+    fs.retain(|f| {
+        calls += 1
+        f() % 2 == xs[calls >= at ? 5 : 0]
+    })
+    return calls
+}
+
+fn main() {
+    print(sync.catch_panic(sorts, 2).is_some())
+    print(sync.catch_panic(retains, 3).is_some())
+    print(sync.catch_panic(retains, 9).is_some())
+}
+//> close 1
+//> close 3
+//> close 4
+//> close 2
+//> false
+//> close 6
+//> close 5
+//> close 7
+//> close 8
+//> false
+//> close 6
+//> close 8
+//> close 5
+//> close 7
+//> true

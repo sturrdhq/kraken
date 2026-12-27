@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{IrCallee, IrConst, IrFormatPart, IrFunction, IrInst, IrModule, SHOW};
+use crate::ir::{IrConst, IrFormatPart, IrFunction, IrInst, IrModule, SHOW};
 use crate::names::is_std;
 use crate::types::{Type, TypeRegistry};
 
@@ -93,8 +93,8 @@ impl<'a> Search<'a> {
         function.locals.iter().for_each(|local| self.ty(&local.ty));
         for inst in function.blocks.iter().flat_map(|block| &block.insts) {
             let values = match inst {
-                IrInst::Call { callee: IrCallee::Function(name) | IrCallee::Closure { function: name, .. }, .. } => {
-                    self.function(name);
+                IrInst::Call { callee, .. } => {
+                    callee.function().into_iter().for_each(|name| self.function(name));
                     continue;
                 }
                 IrInst::MakeClosure { function, .. } | IrInst::KeepClosure { function, .. } => {

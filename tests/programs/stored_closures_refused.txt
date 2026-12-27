@@ -231,3 +231,82 @@ fn main() {
 }
 //> this closure can't store a pointer to `word` in its parameter
 //> store a copy, or do it in a loop instead of a closure
+
+=== a_kept_closure_with_a_pointer_to_an_item
+struct User { name: str }
+
+fn main() {
+    let users = [User(name: "Ada")]
+    let fs: [fn() -> usize] = users.map(|u| || u.name.len())
+    print(fs.len())
+}
+//> this closure can't take `u.name` along
+//> make a copy first: `let name = u.name.copy()`
+
+=== a_kept_closure_takes_what_all_need
+fn main() {
+    let name = f"n{1}"
+    let fs: [fn(int) -> bool] = [1, 2].map(|n| |m| name.len() as int + n > m)
+    print(fs.len())
+}
+//> this closure can't give `name` away
+//> use a pointer to it, or a `.copy()`
+
+=== a_kept_closure_that_counts
+fn main() {
+    let mut n = 0
+    let f = |x: int| {
+        n += 1
+        x > 1
+    }
+    print([1, 2].filter(f), n)
+}
+//> this closure can't change `n`
+//> a `Mutex` can be changed by all of them: `let n = sync.mutex(..)`
+
+=== the_list_changes_in_its_own_closure
+fn main() {
+    let mut fs: [fn(int) -> bool] = [|n| n > 1]
+    fs.retain(|f| {
+        fs.push(f)
+        f(1)
+    })
+}
+//> cannot push into `fs` while it is borrowed
+
+=== the_list_changes_in_the_loop
+fn main() {
+    let mut fs: [fn(int) -> bool] = [|n| n > 1]
+    for f in fs.filter(|f| f(2)) { fs.push(f) }
+}
+//> cannot push into `fs` while it is borrowed
+
+=== the_wrong_type
+fn main() {
+    let least = f"{1}"
+    let f = |x: &str| x.len() > least.len()
+    print([1, 2].filter(f))
+}
+//> type mismatch: expected `&str`, found `i64`
+
+=== a_kept_closure_that_can_fail
+fn main() {
+    let least = f"{1}"
+    let f = |x: int| {
+        if x > 1 { fail least.copy() }
+        return true
+    }
+    print([1, 2].filter(f))
+}
+//> this function can fail, but `filter` doesn't expect an error
+//> handle the error in a closure: `filter(|x| f(x) else ..)`
+
+=== gives_a_pointer_to_a_closure_that_is_gone
+struct Named { name: str, f: fn() -> int }
+
+fn main() {
+    let first = [Named(name: "a", f: || 1)].filter(|n| (n.f)() == 1)
+    print(first.len(), first)
+}
+//> the result of `filter` would point into a value that is gone by then
+//> give that value a name in a line before this one, or copy what you need from it

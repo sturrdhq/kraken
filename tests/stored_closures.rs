@@ -10,13 +10,13 @@ const RUN_SYNC: &str = include_str!("programs/stored_closures_sync_run.txt");
 
 #[test]
 fn a_closure_can_be_kept() {
-    must_run(RUN, 31);
-    must_run(RUN_SYNC, 6);
+    must_run(RUN, 41);
+    must_run(RUN_SYNC, 8);
 }
 
 #[test]
 fn wrong_closures_are_refused() {
-    must_be_refused(include_str!("programs/stored_closures_refused.txt"), 23);
+    must_be_refused(include_str!("programs/stored_closures_refused.txt"), 31);
     must_be_refused(include_str!("programs/stored_closures_sync_refused.txt"), 1);
 }
 

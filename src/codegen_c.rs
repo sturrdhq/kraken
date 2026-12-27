@@ -35,7 +35,7 @@ use crate::runtime::{
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
 use crate::types::{
-    ConstVal, FloatType, FnType, IntType, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
+    ConstVal, FloatType, FnType, IntType, ItemsOp, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
     is_shown_in_steps, is_view,
 };
 
@@ -6671,6 +6671,54 @@ impl<'a> CGenerator<'a> {
         if self.map_loops.contains(&id) { "KrMapLoop".to_string() } else { self.c_type(&f.locals[id].ty) }
     }
 
+    /// The name of the C function for `retain` or `sort_by` with the closure in this local, without the function around it.
+    fn items_fn(&self, op: ItemsOp, closure: LocalId) -> String {
+        format!("kr_{}_{}_{closure}", op.name(), self.checks_of)
+    }
+
+    /// Writes the C functions for `retain` and `sort_by` in `f`. Each call gets its own, so that the C compiler can put the
+    /// code of the closure in there.
+    fn emit_items_fns(&mut self, f: &IrFunction) {
+        let mut done = HashSet::new();
+        for inst in f.blocks.iter().flat_map(|block| &block.insts) {
+            let IrInst::Call { callee: IrCallee::List { op, item, function }, args, .. } = inst else { continue };
+            let closure = args[1];
+            if !done.insert((*op, closure)) {
+                continue;
+            }
+            let ty = &f.locals[closure].ty;
+            let (_, takes) = ty.as_closure().expect("a closure");
+            let item_at = |at: &str| match &takes.params[0] {
+                Type::StrView if *item == Type::Str => format!("kr_str_as_view({at})"),
+                Type::Ref { .. } if takes.params[0] != *item => self.ref_to(item, &format!("*({at})")),
+                // The closure closes what it gets, and the list keeps its own.
+                ty if self.registry.counts_copies(ty) => self.emit_clone_expr(ty, &format!("*({at})")),
+                _ => format!("*({at})"),
+            };
+            let (a, b) = (item_at("a"), item_at("b"));
+            let code = function.as_ref().map_or("f->code".to_string(), |name| c_fn_name(name));
+            let end = format!("{}_{closure}", self.checks_of);
+            let (ct, head) = (self.c_type(item), self.c_type(ty.behind_pointers()));
+            write!(self.out, "typedef {ct} ITEM_{end};\ntypedef {head} const* CLOSURE_{end};\n").unwrap();
+            let template = match op {
+                ItemsOp::Retain => {
+                    let close = self.emit_drop_call(item, "(a)");
+                    let (closes, close) = (close.is_some(), close.unwrap_or("((void)(a))".to_string()));
+                    writeln!(self.out, "#define KEEP_{end}(a) {code}(f, {a})").unwrap();
+                    writeln!(self.out, "#define CLOSES_{end} {closes}\n#define CLOSE_{end}(a) {close}").unwrap();
+                    include_str!("c_code/retain.h")
+                }
+                ItemsOp::SortBy => {
+                    writeln!(self.out, "#define BEFORE_{end}(a, b) {code}(f, {a}, {b})").unwrap();
+                    include_str!("c_code/sort_by.h")
+                }
+            };
+            // Without the comment for the readers of the template.
+            let template = template.split_once("*/\n").map_or(template, |(_, code)| code);
+            writeln!(self.out, "{}", template.replace("_X", &format!("_{end}"))).unwrap();
+        }
+    }
+
     /// Declares the structs of the closures in `f` that are made for the variables `here`.
     fn declare_closures(&mut self, f: &IrFunction, here: impl Fn(&LocalId) -> bool) {
         for inst in f.blocks.iter().flat_map(|block| &block.insts) {
@@ -6863,6 +6911,7 @@ impl<'a> CGenerator<'a> {
 
         let cname = c_fn_name(&f.name);
         self.checks_of.clone_from(&cname);
+        self.emit_items_fns(f);
         let param_ids: HashSet<LocalId> = f.given().collect();
 
         // Only consider basic blocks actually targeted by a jump/branch/switch (plus entry `bb0`).
@@ -8906,6 +8955,16 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    kr_panic_at(\"{message}\", {at});").unwrap();
             }
             IrInst::Call { dst, callee: IrCallee::Text(op), args, .. } => self.emit_text_op(*dst, *op, args),
+            IrInst::Call { callee: IrCallee::List { op, .. }, args, at, .. } => {
+                let [list, closure] = args[..] else { unreachable!("a list and a closure") };
+                let (name, items) = (self.items_fn(*op, closure), self.val_expr(list));
+                let len = match self.local_type(list).behind_pointers() {
+                    Type::Array(_, len) => format!("{len}u"),
+                    _ if *op == ItemsOp::Retain => format!("&{items}->len"),
+                    _ => format!("{items}->len"),
+                };
+                writeln!(self.out, "    {}{name}({items}->data, {len}, v{closure});", self.call_at(*at)).unwrap();
+            }
             IrInst::Call { dst, callee, args, at } => {
                 let is_c = matches!(callee, IrCallee::Function(name) if self.registry.c_functions.contains(name));
                 let closure = match callee {
@@ -8925,7 +8984,7 @@ impl<'a> CGenerator<'a> {
                         c_fn_name(function)
                     }
                     IrCallee::Value(f) => format!("v{f}"),
-                    IrCallee::Text(_) => unreachable!("written out above"),
+                    IrCallee::Text(_) | IrCallee::List { .. } => unreachable!("written out above"),
                 };
                 if (closure.is_some() || kept.is_some())
                     && let Some(d) = dst.filter(|d| self.declared_later.contains(d))
@@ -15231,7 +15290,7 @@ fn consumer_supports_fold(f: &IrFunction, bb: &IrBlock, use_idx: usize, target: 
             *key == target && place_uses_scalar_index_only(map, target)
         }
         IrInst::Call { callee, args, .. } => {
-            !matches!(callee, IrCallee::Text(_))
+            !matches!(callee, IrCallee::Text(_) | IrCallee::List { .. })
                 && !matches!(callee, IrCallee::Value(fv) | IrCallee::Closure { closure: fv, .. } if *fv == target)
                 && args.contains(&target)
         }
@@ -15620,6 +15679,11 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     #[test]
     fn functions_run() {
         run_programs(include_str!("../tests/programs/functions_run.txt"), 15);
+    }
+
+    #[test]
+    fn list_functions_run() {
+        run_programs(include_str!("../tests/programs/list_functions_run.txt"), 10);
     }
 
     #[test]

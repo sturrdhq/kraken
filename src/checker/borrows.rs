@@ -1,5 +1,8 @@
 use super::*;
 
+/// The label of the place that still needs a borrow.
+pub(super) const STILL_USED: &str = "borrow is still used here";
+
 impl<'a> FnChecker<'a> {
     /// Releases locks held by any local borrow variable that is never referenced again
     /// in any remaining statement (or enclosing loop body if declared outside the loop)
@@ -709,7 +712,7 @@ impl<'a> FnChecker<'a> {
             return found;
         };
         let is_new = next.span != span && next.span != start;
-        let found = if is_new { found.with_label(next.span, "borrow is still used here") } else { found };
+        let found = if is_new { found.with_label(next.span, STILL_USED) } else { found };
         if next.next_round {
             return found;
         }
@@ -1134,6 +1137,7 @@ impl<'a> FnChecker<'a> {
 
     /// What helps if a closure took `name` at `moved_at`, and `span` outside of the closure uses it.
     fn help_after_closure(&self, name: &str, ty: &Type, moved_at: Span, span: Span) -> Option<String> {
+        let (moved_at, span) = (moved_at.shown(), span.shown());
         let is_in = |closure: &Span, at: Span| closure.start <= at.start && at.end <= closure.end;
         let mut closures = self.findings.taken.keys();
         // In a loop, the closure itself is the later use.

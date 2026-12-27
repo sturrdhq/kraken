@@ -36,7 +36,7 @@ pub(super) struct Around {
     /// Where the `|x|` is.
     head: Span,
     /// The places outside that it uses, and whether it changes them.
-    pub(super) used: Vec<(PlaceInfo, bool, Span)>,
+    pub(super) used: Vec<UsedPlace>,
     /// The variables outside that are named in it. If it owns them, this has every place where they are.
     pub(super) named: Vec<(VarId, Span)>,
     /// The places outside that it gives away, if it can.
@@ -49,13 +49,53 @@ pub(super) struct Around {
     pub(super) leads_to: Gives,
     /// The variables outside that were given away before, and get a new value in here, which is reported.
     refilled: Vec<VarId>,
+    /// Whether it is called once, right where it stands, so that its parameters are ordinary variables.
+    is_here: bool,
+}
+
+impl Around {
+    fn new(closure: &Closure, first_var: VarId, data_depth: usize, round: usize, head: Span) -> Self {
+        let result = match closure.body.stmts.last() {
+            // An `if` alone gives nothing.
+            Some(Stmt { kind: StmtKind::Expr { expr, .. }, .. }) if matches!(expr.kind, ExprKind::If { else_branch: None, .. }) => {
+                None
+            }
+            Some(Stmt { kind: StmtKind::Expr { has_semi: false, .. }, span, .. }) => Some(*span),
+            _ => None,
+        };
+        Self {
+            first_var,
+            data_depth,
+            round,
+            can_change: true,
+            owns: None,
+            once: false,
+            head,
+            used: Vec::new(),
+            named: Vec::new(),
+            given_away: Vec::new(),
+            result,
+            gives: None,
+            fails: None,
+            leads_to: Gives::default(),
+            refilled: Vec::new(),
+            is_here: false,
+        }
+    }
 }
 
 /// What the values lead to that a closure gives, or that it fails with: only what is outside of it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(super) struct Gives {
     pub depth: usize,
+    pub write_depth: usize,
     pub borrows: Vec<BorrowEntry>,
+}
+
+impl Default for Gives {
+    fn default() -> Self {
+        Self { depth: 0, write_depth: usize::MAX, borrows: Vec::new() }
+    }
 }
 
 impl Gives {
@@ -72,6 +112,9 @@ pub(super) struct Params {
     pub first: VarId,
     pub count: usize,
 }
+
+/// A place outside of a closure that it uses, whether it changes it, and where.
+type UsedPlace = (PlaceInfo, bool, Span);
 
 /// What a closure changes for `return`, `fail` and the checks of a signature, to be put back after its body.
 struct Outside {
@@ -130,7 +173,7 @@ impl<'a> FnChecker<'a> {
             if changes && !closure.can_change {
                 refused = Some((closure.head, closure.owns.is_some()));
             }
-            let same = |(old, _, _): &&mut (PlaceInfo, bool, Span)| {
+            let same = |(old, _, _): &&mut UsedPlace| {
                 old.root == place.root && old.fields == place.fields && old.deep == place.deep && old.kind == place.kind
             };
             match closure.used.iter_mut().find(same) {
@@ -234,13 +277,8 @@ impl<'a> FnChecker<'a> {
             return taken
                 .map_or_else(ExprInfo::error, |(value, gives)| ExprInfo { gives: Some(Box::new(gives)), ..value });
         }
-        let Around { mut used, named, leads_to, .. } = around;
-        // Whatever is only named still has to stay as it is.
-        for (id, at) in named {
-            if !used.iter().any(|(place, _, _)| place.root == Some(id)) {
-                used.extend(self.variable(id).place.map(|place| (place, false, at)));
-            }
-        }
+        let used = self.used_places(&mut around);
+        let Around { leads_to, .. } = around;
         // One error for each of them is enough.
         refilled.into_iter().for_each(|id| self.refill(id));
         let value = self.value_of_closure(Type::make_ref(can_change, Type::Fn(Box::new(f))), used, head);
@@ -316,32 +354,9 @@ impl<'a> FnChecker<'a> {
         }
         self.params.push(Params { first: first_var, count: closure.params.len() });
         let outside = self.enter_closure(&wanted);
-        self.closures.push(Around {
-            first_var,
-            data_depth,
-            round: self.loop_frames.len(),
-            can_change,
-            owns,
-            once: owns == Some(Runs::Once) || owns.is_none() && self.runs_once.contains(&closure.body.span),
-            head,
-            used: Vec::new(),
-            named: Vec::new(),
-            given_away: Vec::new(),
-            result: match closure.body.stmts.last() {
-                // An `if` alone gives nothing.
-                Some(Stmt { kind: StmtKind::Expr { expr, .. }, .. })
-                    if matches!(expr.kind, ExprKind::If { else_branch: None, .. }) =>
-                {
-                    None
-                }
-                Some(Stmt { kind: StmtKind::Expr { has_semi: false, .. }, span, .. }) => Some(*span),
-                _ => None,
-            },
-            gives: None,
-            fails: None,
-            leads_to: Gives::default(),
-            refilled: Vec::new(),
-        });
+        let once = owns == Some(Runs::Once) || owns.is_none() && self.runs_once.contains(&closure.body.span);
+        let around = Around::new(closure, first_var, data_depth, self.loop_frames.len(), head);
+        self.closures.push(Around { can_change, owns, once, ..around });
 
         self.check_closure_rounds(closure, &wanted);
 
@@ -358,6 +373,75 @@ impl<'a> FnChecker<'a> {
             f.error_type = around.fails.clone().or(f.error_type);
         }
         (f, around)
+    }
+
+    /// Checks the body of a closure that is called once, right where it stands. Its parameters are there already, from
+    /// the variable `first_var` on, and what is not deeper than `depth` lives longer than the call. Gives the type of the
+    /// result, and what that leads to, or None if the closure never gets to its end.
+    pub(super) fn check_closure_once(
+        &mut self,
+        closure: &'a Closure,
+        wanted: &FnType,
+        (first_var, depth): (VarId, usize),
+        head: Span,
+    ) -> (Vec<UsedPlace>, Option<(Type, Gives)>) {
+        // They are ordinary variables here, and not something that the caller passes in.
+        let outside = self.enter_closure(&FnType { params: Vec::new(), param_from: Vec::new(), ..wanted.clone() });
+        self.closures.push(Around { is_here: true, ..Around::new(closure, first_var, depth, self.loop_frames.len(), head) });
+        let body = &closure.body;
+        self.remaining_scopes.push(RemainingScope {
+            block_depth: self.block_depth,
+            remaining: &[],
+            loop_depth: Some(self.block_depth),
+            loop_stmts: Some(&[]),
+            loop_cond: None,
+            is_closure: true,
+        });
+        self.start_round();
+        self.loop_frames.last_mut().unwrap().first_var = first_var;
+        let diverges = self.check_to_the_end(body, wanted, first_var);
+        let mut ends = self.loop_frames.pop().unwrap().continue_states;
+        if !diverges {
+            ends.push(self.snapshot_vars());
+        }
+        self.remaining_scopes.pop();
+        let mut closure = self.closures.pop().unwrap();
+        let used = self.used_places(&mut closure);
+        let Around { gives, leads_to, refilled, .. } = closure;
+        self.leave_closure(outside);
+        ends.iter_mut().for_each(|state| state.truncate(first_var));
+        let mut ends = ends.into_iter();
+        let Some(mut after) = ends.next() else {
+            return (used, None);
+        };
+        ends.for_each(|state| merge_into_var_state(&mut after, &state));
+        self.restore_vars(after);
+        refilled.into_iter().for_each(|id| self.is_there_again(id));
+        let ty = match &wanted.return_type {
+            Type::Unknown => gives.unwrap_or(Type::Error),
+            ty => ty.clone(),
+        };
+        (used, Some((ty, leads_to)))
+    }
+
+    /// Checks the body itself, once. True if it never gets to its end.
+    fn check_to_the_end(&mut self, body: &'a Block, wanted: &FnType, first_var: VarId) -> bool {
+        let (_, diverges) = self.check_block(body, None, false);
+        if !diverges {
+            if wanted.return_type != Type::Void {
+                let message = match &wanted.return_type {
+                    Type::Unknown => "this closure has to give a value".to_string(),
+                    ty => format!("this closure has to give a `{ty}`"),
+                };
+                let at = body.stmts.last().map_or(body.span, |stmt| stmt.span);
+                let found = Diagnostic::error(message, at)
+                    .with_code("missing-return")
+                    .with_help("end it with the value, or with `return` and the value");
+                self.report(found);
+            }
+            self.leave(first_var, &[], Way::End, body.span);
+        }
+        diverges
     }
 
     /// The pointers that a parameter of the type `ty` starts with: to the hidden variable `data`.
@@ -447,21 +531,7 @@ impl<'a> FnChecker<'a> {
             self.vars[own.clone()].clone_from_slice(&entry_snap[own.clone()]);
             self.start_round();
             self.loop_frames.last_mut().unwrap().first_var = own.start;
-            let (_, diverges) = self.check_block(body, None, false);
-            if !diverges {
-                if wanted.return_type != Type::Void {
-                    let message = match &wanted.return_type {
-                        Type::Unknown => "this closure has to give a value".to_string(),
-                        ty => format!("this closure has to give a `{ty}`"),
-                    };
-                    let at = body.stmts.last().map_or(body.span, |stmt| stmt.span);
-                    let found = Diagnostic::error(message, at)
-                        .with_code("missing-return")
-                        .with_help("end it with the value, or with `return` and the value");
-                    self.report(found);
-                }
-                self.leave(own.start, &[], Way::End, body.span);
-            }
+            let diverges = self.check_to_the_end(body, wanted, own.start);
             let mut frame = self.loop_frames.pop().unwrap();
             if once && owns.is_some() {
                 break;
@@ -523,12 +593,12 @@ impl<'a> FnChecker<'a> {
 
     /// Writes down what a value leads to that leaves a closure. What the parameters of the closure point at comes from
     /// the function that calls it.
-    pub(super) fn note_given(&mut self, depth: usize, borrows: &[BorrowEntry]) {
+    pub(super) fn note_given(&mut self, depth: usize, write_depth: usize, borrows: &[BorrowEntry]) {
         let Some(closure) = self.closures.last_mut() else {
             return;
         };
         let outside = borrows.iter().filter(|b| b.target < closure.first_var);
-        let depth = match depth < closure.data_depth {
+        let depth = match closure.is_here || depth < closure.data_depth {
             true => depth,
             false => {
                 let depths = outside.clone().map(|b| self.vars[b.target].declared_depth.max(self.vars[b.target].value_depth));
@@ -536,6 +606,7 @@ impl<'a> FnChecker<'a> {
             }
         };
         closure.leads_to.depth = closure.leads_to.depth.max(depth);
+        closure.leads_to.write_depth = closure.leads_to.write_depth.min(write_depth);
         for b in outside {
             push_borrow_unique(&mut closure.leads_to.borrows, b.clone());
         }
@@ -638,11 +709,37 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The closure as a value: a pointer to a new struct, with a pointer to every place that its body uses.
-    pub(super) fn value_of_closure(&mut self, ty: Type, used: Vec<(PlaceInfo, bool, Span)>, span: Span) -> ExprInfo {
+    pub(super) fn value_of_closure(&mut self, ty: Type, used: Vec<UsedPlace>, span: Span) -> ExprInfo {
         let Type::Ref { mutable, inner } = &ty else {
             return ExprInfo::error();
         };
-        let mut held = ExprInfo { ty: (**inner).clone(), write_depth: usize::MAX, ..ExprInfo::error() };
+        let held = ExprInfo { ty: (**inner).clone(), ..self.held_by_closure(used) };
+        let borrowed_vars = self.to_new_value(&held, *mutable, span);
+        ExprInfo {
+            ty,
+            beyond_depth: Some(held.value_depth),
+            value_depth: self.block_depth + 1,
+            borrowed_vars,
+            write_depth: usize::MAX,
+            ..ExprInfo::error()
+        }
+    }
+
+    /// Everything that a closure uses from outside, and how.
+    fn used_places(&self, closure: &mut Around) -> Vec<UsedPlace> {
+        let mut used = std::mem::take(&mut closure.used);
+        // Whatever is only named still has to stay as it is.
+        for (id, at) in std::mem::take(&mut closure.named) {
+            if !used.iter().any(|(place, _, _)| place.root == Some(id)) {
+                used.extend(self.variable(id).place.map(|place| (place, false, at)));
+            }
+        }
+        used
+    }
+
+    /// The pointers to what a closure uses, as if a struct with all of them were written there.
+    pub(super) fn held_by_closure(&mut self, used: Vec<UsedPlace>) -> ExprInfo {
+        let mut held = ExprInfo { write_depth: usize::MAX, ..ExprInfo::error() };
         for (place, changes, span) in used {
             let root = place.root.unwrap();
             let flat = !self.registry.contains_borrow(&self.vars[root].ty);
@@ -653,15 +750,7 @@ impl<'a> FnChecker<'a> {
             let depth = place.place_depth.max(self.place_content_depth(&place, &of_place));
             held.value_depth = held.value_depth.max(depth);
         }
-        let borrowed_vars = self.to_new_value(&held, *mutable, span);
-        ExprInfo {
-            ty,
-            beyond_depth: Some(held.value_depth),
-            value_depth: self.block_depth + 1,
-            borrowed_vars,
-            write_depth: usize::MAX,
-            ..ExprInfo::error()
-        }
+        held
     }
 
     /// A function, or a pointer to a variable with a function, that goes where the type `expected` wants a closure. The
@@ -691,17 +780,15 @@ impl<'a> FnChecker<'a> {
     }
 }
 
-/// The `|x|` of a closure at `span`.
-pub(super) fn head_of(closure: &Closure, span: Span) -> Span {
-    let last = closure.params.last().map(|p| p.ty.as_ref().map_or(p.name.span.end, |ty| ty.span.end));
-    Span { end: last.unwrap_or(span.start + 1) + 1, ..span }
-}
-
-/// True if there is a closure in `expr`.
+/// True if there is a closure in `expr`, other than those that are called where they stand.
 pub(super) fn is_in(expr: &Expr) -> bool {
-    let mut found = false;
-    in_expr(expr, &mut |node| found |= matches!(node, Node::Expr(Expr { kind: ExprKind::Closure(_), .. })));
-    found
+    let mut found = 0;
+    in_expr(expr, &mut |node| match node {
+        Node::Expr(Expr { kind: ExprKind::Closure(_), .. }) => found += 1,
+        Node::Expr(Expr { kind: ExprKind::Call { callee, .. }, .. }) if matches!(callee.kind, ExprKind::Closure(_)) => found -= 1,
+        _ => {}
+    });
+    found > 0
 }
 
 /// The error for a value at `span` that points at a closure and is kept in a variable.
@@ -766,4 +853,10 @@ pub(super) fn first_borrow(registry: &TypeRegistry, ty: &Type, data: VarId, span
         several: !is_pointer && registry.keeps_several_pointers(ty),
         ..whole(data, !registry.mut_ref_inner_types(ty).is_empty(), span)
     }
+}
+
+/// The `|x|` of a closure.
+pub(super) fn head_of(closure: &Closure, span: Span) -> Span {
+    let last = closure.params.last().map(|p| p.ty.as_ref().map_or(p.name.span.end, |ty| ty.span.end));
+    Span { end: last.unwrap_or(span.start + 1) + 1, ..span }
 }

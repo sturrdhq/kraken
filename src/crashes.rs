@@ -75,10 +75,8 @@ impl<'a> Crashes<'a> {
         for f in module.functions.iter().filter(|f| found.calm.contains(f.name.as_str())) {
             for inst in f.blocks.iter().flat_map(|block| &block.insts) {
                 match inst {
-                    IrInst::Call { callee: IrCallee::Function(name) | IrCallee::Closure { function: name, .. }, .. }
-                        if found.calm.contains(name.as_str()) =>
-                    {
-                        callers.entry(name).or_default().push(&f.name);
+                    IrInst::Call { callee, .. } if callee.function().is_some_and(|name| found.calm.contains(name)) => {
+                        callers.entry(callee.function().unwrap()).or_default().push(&f.name);
                     }
                     IrInst::AddFormat { parts, .. } => {
                         for name in found.strings_called(parts) {
@@ -185,11 +183,8 @@ impl<'a> Crashes<'a> {
         let ty = |local: &LocalId| &f.locals[*local].ty;
         let own_equals = |ty: &Type| self.registry.compares_by_equals(ty);
         match inst {
-            IrInst::Call { callee, .. } => match callee {
-                IrCallee::Function(name) | IrCallee::Closure { function: name, .. } => !self.calm.contains(name.as_str()),
-                IrCallee::Value(_) => true,
-                IrCallee::Text(_) => false,
-            },
+            IrInst::Call { callee: IrCallee::Text(_), .. } => false,
+            IrInst::Call { callee, .. } => callee.function().is_none_or(|name| !self.calm.contains(name)),
             IrInst::AssertFail { .. }
             | IrInst::NullFail { .. }
             | IrInst::Clamp { .. }
