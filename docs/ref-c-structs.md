@@ -31,7 +31,8 @@ This needs `clang` 16 or newer. Everything else on these pages works with older 
 | C | Kraken |
 | :--- | :--- |
 | `int`, `float`, `bool`, ... | The type from the [table](ref-c.md#types) |
-| an `enum`, `char` | `i32`, `u8` |
+| an `enum` | `i32` |
+| `char` | `u8`, also where a [parameter](ref-c.md#types) would be `i8` |
 | `char name[16]` | `[u8; 16]` |
 | `float m[4][2]` | `[[f32; 2]; 4]` |
 | `struct point at` | `at: point`, after `struct point { .. }` in the block |
