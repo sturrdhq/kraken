@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **`std/random`**: random numbers for games, tests and simulations. `random.int(1, 6)`, `random.float()`, `random.bool()`, `random.shuffle(&mut cards)`, `random.shuffled([1, 2, 3])` and `random.pick(&words)`. `Random.with_seed(42)` has the same functions and gives the same numbers in each run, on every computer, for tests. A new version of Kraken can give other ones for the same seed. Keys and passwords still need `os.random_bytes`.
+
 ## 0.3.0
 
 - **Closures**: functions without a name that can use the variables around them. `sum(&xs, |x| x * k)` works for a function with a parameter `f: &fn(int) -> int`, and with `f: &mut fn(int)` the closure can also change variables.
