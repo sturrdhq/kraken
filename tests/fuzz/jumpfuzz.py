@@ -29,7 +29,7 @@ KRAKEN = '''struct Note {
     n: int
 
     fn see(&self, n: int) -> int { print("see", self.n, n); return n }
-    fn bump(&mut self, n: int) -> int { self.n += n; print("bump", self.n); return n }
+    fn bump(&mut self, n: int) -> int { self.n = (self.n + n) % 1000000; print("bump", self.n); return n }
     fn into(self, n: int) -> int { print("into", self.n, n); return self.n }
     auto fn close(self) { print("close", self.n) }
 }
@@ -42,10 +42,10 @@ enum Way {
 fn note(n: int) -> Note { print("make", n); return Note(n: n) }
 fn may(n: int) -> int? { print("may", n); return n % 3 != 0 ? n : none }
 fn some(a: Note, n: int) -> Note? { print("some", a.n, n); return n % 3 != 0 ? a : none }
-fn join(a: Note, b: Note, n: int) -> Note { print("join", a.n, b.n, n); return Note(n: a.n + b.n) }
+fn join(a: Note, b: Note, n: int) -> Note { print("join", a.n, b.n, n); return Note(n: (a.n + b.n) % 1000000) }
 fn see(a: &Note, n: int) -> int { print("see", a.n, n); return n }
-fn bump(a: &mut Note, n: int) -> int { a.n += n; print("bump", a.n); return n }
-fn sum(xs: &[Note], n: int) -> int { let mut s = n; for x in xs { s += x.n }; print("sum", s); return s }
+fn bump(a: &mut Note, n: int) -> int { a.n = (a.n + n) % 1000000; print("bump", a.n); return n }
+fn sum(xs: &[Note], n: int) -> int { let mut s = n; for x in xs { s = (s + x.n) % 1000000 }; print("sum", s); return s }
 fn eat(a: Note) { print("eat", a.n) }
 fn yes(n: int) -> bool { return n % 2 == 0 }
 fn step(w: &mut int) -> bool { *w += 1; print("step", *w); return *w < 4 }
@@ -54,7 +54,7 @@ RUST = r'''#![allow(warnings)]
 struct Note { n: i64 }
 impl Note {
     fn see(&self, n: i64) -> i64 { println!("see {} {}", self.n, n); n }
-    fn bump(&mut self, n: i64) -> i64 { self.n += n; println!("bump {}", self.n); n }
+    fn bump(&mut self, n: i64) -> i64 { self.n = (self.n + n) % 1000000; println!("bump {}", self.n); n }
     fn into(self, n: i64) -> i64 { println!("into {} {}", self.n, n); self.n }
 }
 impl Drop for Note { fn drop(&mut self) { println!("close {}", self.n) } }
@@ -63,10 +63,10 @@ enum Way { One(Note), Both(Note, Note), Not }
 fn note(n: i64) -> Note { println!("make {n}"); Note { n } }
 fn may(n: i64) -> Option<i64> { println!("may {n}"); if n % 3 != 0 { Some(n) } else { None } }
 fn some(a: Note, n: i64) -> Option<Note> { println!("some {} {}", a.n, n); if n % 3 != 0 { Some(a) } else { None } }
-fn join(a: Note, b: Note, n: i64) -> Note { println!("join {} {} {}", a.n, b.n, n); Note { n: a.n + b.n } }
+fn join(a: Note, b: Note, n: i64) -> Note { println!("join {} {} {}", a.n, b.n, n); Note { n: (a.n + b.n) % 1000000 } }
 fn see(a: &Note, n: i64) -> i64 { println!("see {} {}", a.n, n); n }
-fn bump(a: &mut Note, n: i64) -> i64 { a.n += n; println!("bump {}", a.n); n }
-fn sum(xs: &[Note], n: i64) -> i64 { let mut s = n; for x in xs { s += x.n } println!("sum {s}"); s }
+fn bump(a: &mut Note, n: i64) -> i64 { a.n = (a.n + n) % 1000000; println!("bump {}", a.n); n }
+fn sum(xs: &[Note], n: i64) -> i64 { let mut s = n; for x in xs { s = (s + x.n) % 1000000 } println!("sum {s}"); s }
 fn eat(a: Note) { println!("eat {}", a.n) }
 fn yes(n: i64) -> bool { n % 2 == 0 }
 fn step(w: &mut i64) -> bool { *w += 1; println!("step {}", *w); *w < 4 }
