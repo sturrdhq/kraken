@@ -687,3 +687,288 @@ fn main() {
     sync.spawn[int, int](|| 1).wait()
 }
 //> `std/sync.spawn` takes 1 type argument, found 2
+
+=== the_first_error_cannot_hold_the_second
+import "std/sync"
+
+struct Io { code: int }
+
+impl Debug for Io {
+    fn string(&self) -> str { return f"code {self.code}" }
+}
+
+fn a(k: int) -> int fails str {
+    if k == 0 { fail str("a failed") }
+    return k
+}
+
+fn b(k: int) -> int fails Io {
+    if k == 1 { fail Io(code: k) }
+    return k
+}
+
+fn load(k: int) -> int fails str { return try sync.spawn(|| (try b(k)) + (try a(k))).wait() }
+
+fn main() {
+    for k in 0..3 { print(load(k) else e { print(e); continue }) }
+}
+//> `try` error type `str` does not match this closure's `fails Io`
+//> write `impl From[str] for Io { fn from(error: str) -> Self { ... } }`
+
+=== a_fail_after_another_error
+import "std/sync"
+
+struct Io { code: int }
+
+impl Debug for Io {
+    fn string(&self) -> str { return f"code {self.code}" }
+}
+
+fn a(k: int) -> int fails str {
+    if k == 0 { fail str("a failed") }
+    return k
+}
+
+fn b(k: int) -> int fails Io {
+    if k == 1 { fail Io(code: k) }
+    return k
+}
+
+fn load(k: int) -> int fails str {
+    return try sync.spawn(|| {
+        let n = try b(k)
+        if n == 0 { fail str("zero") }
+        return n
+    }).wait()
+}
+
+fn main() {
+    for k in 0..3 { print(load(k) else e { print(e); continue }) }
+}
+//> type mismatch: expected `Io`, found `str`
+
+=== an_error_that_points_at_a_parameter
+import "std/sync"
+
+struct Page { name: &str }
+
+fn fixed(k: int) -> int fails &str {
+    if k > 0 { fail "a fixed text" }
+    return k
+}
+
+fn plain() -> int fails &str { fail "plain" }
+
+fn part(s: &str) -> int fails &str { fail s }
+
+fn name(p: &Page) -> int fails &str from p.name { fail p.name }
+
+fn load(s: &str) -> int fails &str { return try sync.spawn(|| try part(s)).wait() }
+
+fn main() {}
+//> this closure can't take `s` along
+//> make a text of its own first: `let s = str(s)`
+
+=== an_error_that_points_at_what_the_task_owns
+import "std/sync"
+
+struct Page { name: &str }
+
+fn fixed(k: int) -> int fails &str {
+    if k > 0 { fail "a fixed text" }
+    return k
+}
+
+fn plain() -> int fails &str { fail "plain" }
+
+fn part(s: &str) -> int fails &str { fail s }
+
+fn name(p: &Page) -> int fails &str from p.name { fail p.name }
+
+fn main() {
+    let s = str("a")
+    sync.spawn(|| try part(&s)).wait() else e { print(e); return }
+}
+//> a task can't give a `&str`
+//> give a text of its own: `str(..)`
+
+=== an_error_with_a_pointer_in_a_struct
+import "std/sync"
+
+struct Page { name: &str }
+
+fn fixed(k: int) -> int fails &str {
+    if k > 0 { fail "a fixed text" }
+    return k
+}
+
+fn plain() -> int fails &str { fail "plain" }
+
+fn part(s: &str) -> int fails &str { fail s }
+
+fn name(p: &Page) -> int fails &str from p.name { fail p.name }
+
+fn main() {
+    let s = str("a")
+    let p = Page(name: &s)
+    sync.spawn(|| try name(&p)).wait() else e { print(e); return }
+}
+//> this closure can't take `p` along
+//> let it use a value without pointers, such as a copy
+
+=== an_error_that_points_at_a_local
+import "std/sync"
+
+struct Page { name: &str }
+
+fn fixed(k: int) -> int fails &str {
+    if k > 0 { fail "a fixed text" }
+    return k
+}
+
+fn plain() -> int fails &str { fail "plain" }
+
+fn part(s: &str) -> int fails &str { fail s }
+
+fn name(p: &Page) -> int fails &str from p.name { fail p.name }
+
+fn main() {
+    let t = sync.spawn(|| {
+        let s = str("a")
+        try part(&s)
+    })
+    t.wait() else e { print(e); return }
+}
+//> cannot propagate error with `try` because it may borrow a local variable
+//> handle the error here with `else err { ... }` instead
+
+=== a_fixed_text_or_a_parameter
+import "std/sync"
+
+struct Page { name: &str }
+
+fn fixed(k: int) -> int fails &str {
+    if k > 0 { fail "a fixed text" }
+    return k
+}
+
+fn plain() -> int fails &str { fail "plain" }
+
+fn part(s: &str) -> int fails &str { fail s }
+
+fn name(p: &Page) -> int fails &str from p.name { fail p.name }
+
+fn load(s: &str, k: int) -> &str { return sync.spawn(|| k > 0 ? "fixed" : s).wait() }
+
+fn main() {}
+//> this closure can't take `s` along
+//> make a text of its own first: `let s = str(s)`
+
+=== try_on_a_task
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn load() -> int fails str { return try sync.spawn(parse) }
+
+fn main() {}
+//> `try` can only be used on a `fails` expression, found `std/sync.Task[i64 fails str]`
+//> wait for the task: `try sync.spawn(parse).wait()`
+
+=== try_on_a_task_that_cannot_fail
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn load() -> int fails str { return try sync.spawn(number) }
+
+fn main() {}
+//> `try` can only be used on a `fails` expression, found `std/sync.Task[i64]`
+//> wait for the task: `sync.spawn(number).wait()`
+
+=== try_on_a_closure_of_a_task
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn load(k: int) -> int fails str { return try sync.spawn(|| k + try parse()) }
+
+fn main() {}
+//> `try` can only be used on a `fails` expression, found `std/sync.Task[i64 fails str]`
+//> wait for the task: `try task.wait()`
+
+=== else_on_a_task
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn load() -> int { return sync.spawn(parse) else 0 }
+
+fn main() {}
+//> `else` requires an optional (`T?`) or `fails` expression, found `std/sync.Task[i64 fails str]`
+//> wait for the task: `sync.spawn(parse).wait() else ...`
+
+=== a_task_for_its_result
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn load() -> int { return sync.spawn(number) }
+
+fn main() {}
+//> type mismatch: expected `i64`, found `std/sync.Task[i64]`
+//> wait for the task: `sync.spawn(number).wait()`
+
+=== a_task_in_a_variable_for_its_result
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn twice(n: int) -> int { return n * 2 }
+
+fn load() -> int fails str {
+    let t = sync.spawn(parse)
+    return twice(t)
+}
+
+fn main() {}
+//> type mismatch: expected `i64`, found `std/sync.Task[i64 fails str]`
+//> wait for the task: `try t.wait()`
+
+=== a_task_for_another_type
+import "std/sync"
+
+fn parse() -> int fails str { return 1 }
+
+fn number() -> int { return 1 }
+
+fn save() fails str {}
+
+fn load() -> str { return sync.spawn(number) }
+
+fn main() {}
+//> type mismatch: expected `str`, found `std/sync.Task[i64]`

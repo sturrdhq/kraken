@@ -854,3 +854,262 @@ fn main() {
 //> k 2
 //> other 2
 //> two
+
+=== converted_errors_of_closures
+import "std/sync"
+
+struct Io { path: str, code: int }
+
+impl Debug for Io {
+    fn string(&self) -> str { return f"{self.path}: code {self.code}" }
+}
+
+struct AppError { text: str, tries: int }
+
+impl From[Io] for AppError {
+    fn from(error: Io) -> Self { return AppError(text: f"{error}", tries: 1) }
+}
+
+struct File {
+    path: str
+
+    auto fn close(self) { print("close", self.path) }
+}
+
+fn read(file: &File, code: int) -> int fails Io {
+    if code > 0 { fail Io(path: str(&file.path), code: code) }
+    return file.path.len() as int
+}
+
+fn fixed(k: int) -> int fails &str {
+    if k > 0 { fail "a fixed text" }
+    return k
+}
+
+fn as_text(code: int) -> int fails str {
+    let file = File(path: str("a.txt"))
+    return try sync.spawn(|| try read(&file, code)).wait()
+}
+
+fn as_app(code: int) -> int fails AppError {
+    let file = File(path: str("b.txt"))
+    return try sync.spawn(|| try read(&file, code)).wait()
+}
+
+/// The closure itself turns the errors into the one of its task.
+fn inside(code: int) -> int fails AppError {
+    let file = File(path: str("c.txt"))
+    let task: sync.Task[int fails AppError] = sync.spawn(
+        || (try read(&file, 0)) + (try read(&file, code)),
+    )
+    return try task.wait()
+}
+
+fn view(k: int) -> int fails str { return try sync.spawn(|| try fixed(k)).wait() }
+
+fn all(code: int) -> int fails str {
+    let mut tasks: [sync.Task[int fails Io]] = []
+    for i in 0..3 {
+        let file = File(path: f"d{i}")
+        let n = i == 1 ? code : 0
+        let task = sync.spawn(|| try read(&file, n))
+        // One after the other, so that the lines come in order.
+        sync.wait_all(-1)
+        tasks.push(task)
+    }
+    return (try sync.wait_each(tasks)).len() as int
+}
+
+fn main() {
+    for code in 0..2 {
+        print("code", code)
+        print(
+            as_text(code) else err {
+                print("error:", err)
+                continue
+            },
+        )
+    }
+    for code in 0..2 {
+        print(
+            as_app(code) else err {
+                print("error:", err)
+                continue
+            },
+        )
+    }
+    for code in 0..2 {
+        print(
+            inside(code) else err {
+                print("error:", err)
+                continue
+            },
+        )
+    }
+    for code in 0..2 {
+        print(
+            view(code) else err {
+                print("error:", err)
+                continue
+            },
+        )
+    }
+    for code in 0..2 {
+        print(
+            all(code) else err {
+                print("error:", err)
+                continue
+            },
+        )
+    }
+}
+//> code 0
+//> close a.txt
+//> 5
+//> code 1
+//> close a.txt
+//> error: a.txt: code 1
+//> close b.txt
+//> 5
+//> close b.txt
+//> error: AppError(text: "b.txt: code 1", tries: 1)
+//> close c.txt
+//> 10
+//> close c.txt
+//> error: AppError(text: "c.txt: code 1", tries: 1)
+//> 0
+//> error: a fixed text
+//> close d0
+//> close d1
+//> close d2
+//> 3
+//> close d0
+//> close d1
+//> close d2
+//> error: d1: code 1
+
+=== fixed_texts_as_errors
+import "std/sync"
+
+struct Page { name: &str }
+
+fn fixed(k: int) -> int fails &str {
+    if k > 0 { fail "a fixed text" }
+    return k
+}
+
+fn plain() -> int fails &str { fail "plain" }
+
+fn part(s: &str) -> int fails &str { fail s }
+
+fn name(p: &Page) -> int fails &str from p.name { fail p.name }
+
+fn load(k: int) -> int fails &str {
+    return try sync
+        .spawn(|| {
+            if k > 5 { fail "directly" }
+            try fixed(k)
+        })
+        .wait()
+}
+
+fn as_own(k: int) -> int fails str { return try sync.spawn(|| try fixed(k)).wait() }
+
+fn main() {
+    for k in 0..2 {
+        let n = load(k) else err {
+            print("error:", err)
+            continue
+        }
+        print(n)
+    }
+    for k in 0..2 {
+        let n = as_own(k) else err {
+            print("own:", err)
+            continue
+        }
+        print(n)
+    }
+    sync.spawn(plain).wait() else err {
+        print("function:", err)
+        return
+    }
+}
+//> 0
+//> error: a fixed text
+//> 0
+//> own: a fixed text
+//> function: plain
+
+=== two_kinds_of_errors_in_one_closure
+import "std/sync"
+
+struct Io { code: int }
+
+impl Debug for Io {
+    fn string(&self) -> str { return f"code {self.code}" }
+}
+
+fn a(k: int) -> int fails str {
+    if k == 0 { fail str("a failed") }
+    return k
+}
+
+fn b(k: int) -> int fails Io {
+    if k == 1 { fail Io(code: k) }
+    return k
+}
+
+fn load(k: int) -> int fails str {
+    let t: sync.Task[int fails str] = sync.spawn(|| (try b(k)) + (try a(k)))
+    return try t.wait()
+}
+
+fn main() {
+    for k in 0..3 {
+        print(
+            load(k) else e {
+                print(e)
+                continue
+            },
+        )
+    }
+}
+//> a failed
+//> code 1
+//> 4
+
+=== the_first_error_decides
+import "std/sync"
+
+struct Io { code: int }
+
+impl Debug for Io {
+    fn string(&self) -> str { return f"code {self.code}" }
+}
+
+fn a(k: int) -> int fails str {
+    if k == 0 { fail str("a failed") }
+    return k
+}
+
+fn b(k: int) -> int fails Io {
+    if k == 1 { fail Io(code: k) }
+    return k
+}
+
+fn load(k: int) -> int fails str { return try sync.spawn(|| (try a(k)) + (try b(k))).wait() }
+
+fn main() {
+    for k in 0..3 {
+        print(
+            load(k) else e {
+                print(e)
+                continue
+            },
+        )
+    }
+}
+//> a failed
+//> code 1
+//> 4
