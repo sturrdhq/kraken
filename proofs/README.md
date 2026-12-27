@@ -449,11 +449,12 @@ language has two branches with the same statements. So the proof already covers 
 `p` is a `&(T?)` or a `&mut (T?)`: in the small language, all of these look at the optional through the pointer. In `../tests/fuzz`,
 `whenfuzz.py` and `optfuzz.py` test only these two, with more types, and run the programs with memory checks.
 
-An arm of `when v` that takes nothing out, such as `E1(_)` or `E3`, leaves the value in `v`, and the arm can use `v` again. The same
+An arm of `when v` that takes nothing out, such as `E1(_)`, `E3` or `_`, leaves the value in `v`, and the arm can use `v` again. The same
 goes for the block in `let x = v else { .. }`. In the small language, `when` always takes `v` apart. So `compare.py` looks at `v`
 through a pointer first, and only the arms that take something out have a `when v` in them, with a `stop` in the branches for the other
 cases. If the cases of an arm have no pointer in them, `v` holds none there, although its type has some: the compiler lets go of
-everything that `v` borrowed. For that, the small program takes `v` apart and stores the same value in it again.
+everything that `v` borrowed. For that, the small program takes `v` apart and stores the same value in it again. An arm that
+only copies a `&` out leaves the value in `v` too, and `v` still borrows what the `&` leads to.
 
 A choice can have different kinds of pointers in its branches: in `let w: &[int] = c ? p : v`, `p` can be a `&mut [int]` and `v` a
 `&[int]`. In the small language, the branch with the `&mut` ends with a new `&` to the same place, so the proof needs no rule for

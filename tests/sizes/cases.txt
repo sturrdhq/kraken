@@ -1,0 +1,62 @@
+tree [Leaf, Node(Leaf, Leaf), Node(Node(Leaf, Leaf), Leaf)]
+3 [none, Leaf, Node(Leaf, Leaf), Node(Node(Leaf, Leaf), Leaf), none] [none, Leaf, none]
+Leaf 2 Node(Node(Leaf, Leaf), Leaf)
+chain [End, Item(1, End), Item(0, Item(2, End))]
+3 [none, End, Item(1, End), Item(0, Item(2, End)), none] [none, End, none]
+End 2 Item(0, Item(2, End))
+three [None, One(None), Two(One(None), None)]
+3 [none, None, One(None), Two(One(None), None), none] [none, None, none]
+None 2 Two(One(None), None)
+json [Null, Bool(false), Bool(true), Int(0), Int(-1), Float(0.5), Text(""), Text("x"), List([]), List([Null, Text("y")]), Object({}), Object({"k": List([Int(3)])})]
+12 [none, Null, Bool(false), Bool(true), Int(0), Int(-1), Float(0.5), Text(""), Text("x"), List([]), List([Null, Text("y")]), Object({}), Object({"k": List([Int(3)])}), none] [none, Null, none]
+Null 11 Object({"k": List([Int(3)])})
+order [Text("", 0), Numbers(-1, -1), Text("a", -1)]
+3 [none, Text("", 0), Numbers(-1, -1), Text("a", -1), none] [none, Text("", 0), none]
+Text("", 0) 2 Text("a", -1)
+tight [Text("", 0), Numbers(-1, -1, -1), Text("a", -1)]
+3 [none, Text("", 0), Numbers(-1, -1, -1), Text("a", -1), none] [none, Text("", 0), none]
+Text("", 0) 2 Text("a", -1)
+full [Text(""), Numbers(-1, -1, -1)]
+2 [none, Text(""), Numbers(-1, -1, -1), none] [none, Text(""), none]
+Text("") 1 Numbers(-1, -1, -1)
+front [Flag(false, -1), Flag(true, 0), Number(-1), Small(255, 65535), Empty]
+5 [none, Flag(false, -1), Flag(true, 0), Number(-1), Small(255, 65535), Empty, none] [none, Flag(false, -1), none]
+Flag(false, -1) 4 Empty
+letter [Char('a'), Char('􏿿'), Digit(255), Space]
+4 [none, Char('a'), Char('􏿿'), Digit(255), Space, none] [none, Char('a'), none]
+Char('a') 3 Space
+only [One(1, true), One(-1, false)]
+2 [none, One(1, true), One(-1, false), none] [none, One(1, true), none]
+One(1, true) 1 One(-1, false)
+bare [One(1), One(-1)]
+2 [none, One(1), One(-1), none] [none, One(1), none]
+One(1) 1 One(-1)
+paint [Of(Red), Of(Blue), Clear, Mixed]
+4 [none, Of(Red), Of(Blue), Clear, Mixed, none] [none, Of(Red), none]
+Of(Red) 3 Mixed
+outer [Of(Null), Of(Object({})), Of(Text("z")), Paint(Mixed), Paint(Of(Green)), Nothing]
+6 [none, Of(Null), Of(Object({})), Of(Text("z")), Paint(Mixed), Paint(Of(Green)), Nothing, none] [none, Of(Null), none]
+Of(Null) 5 Nothing
+deep [Of(Pair(flag: none, names: [], n: -1), 255), Of(Pair(flag: true, names: ["q"], n: 1), 0), Other(255, 4294967295)]
+3 [none, Of(Pair(flag: none, names: [], n: -1), 255), Of(Pair(flag: true, names: ["q"], n: 1), 0), Other(255, 4294967295), none] [none, Of(Pair(flag: none, names: [], n: -1), 255), none]
+Of(Pair(flag: none, names: [], n: -1), 255) 2 Other(255, 4294967295)
+fixed [Names(["", ""]), Names(["a", "b"]), Count(-1)]
+3 [none, Names(["", ""]), Names(["a", "b"]), Count(-1), none] [none, Names(["", ""]), none]
+Names(["", ""]) 2 Count(-1)
+maybe [Text(none), Text(""), Number(none), Number(-1), Empty]
+5 [none, Text(none), Text(""), Number(none), Number(-1), Empty, none] [none, Text(none), none]
+Text(none) 4 Empty
+5
+nowhere
+8
+skip
+9 6
+close a
+close b
+close c
+one 
+nobody
+many 0 7
+number 8
+end
+close 

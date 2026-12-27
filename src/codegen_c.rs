@@ -10,6 +10,7 @@ use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -19,7 +20,7 @@ use crate::cache;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst,
-    IrEnum, IrFormatPart, IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm,
+    IrEnum, IrFormatPart, IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm, IrVariant,
     LocalId,
 };
 use crate::parallel_build;
@@ -31,6 +32,56 @@ use crate::span::Span;
 use crate::types::{
     is_nullable_pointer, is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry,
 };
+
+/// How a value of a type lies in memory.
+#[derive(Clone)]
+struct Layout {
+    size: usize,
+    /// Its address is a multiple of this number.
+    align: usize,
+    /// How many values its bytes could have that no program ever makes. A `T?` uses one of them for `none`.
+    free: u64,
+    /// Where these values would be: as C writes it behind the name of the value, and how many bytes stand before it.
+    at: String,
+    offset: usize,
+    /// The next one of them.
+    next: Free,
+}
+
+/// The size and the alignment of a union of these.
+fn largest(parts: &[Layout]) -> (usize, usize) {
+    let align = parts.iter().map(|part| part.align).max().unwrap_or(1);
+    (parts.iter().map(|part| part.size).max().unwrap_or(0).next_multiple_of(align), align)
+}
+
+/// How C knows which case an enum has.
+enum Tag {
+    /// A field of this type.
+    Field(&'static str),
+    /// The largest case has a place with free values. The other cases stand in front of that place or behind it, and
+    /// each has a free value there: the first case the first one, and so on.
+    Inside {
+        large: usize,
+        cases: usize,
+        /// The place, seen from the enum.
+        place: Layout,
+        /// How many bytes stand before the values of each case.
+        skips: Vec<usize>,
+    },
+}
+
+/// A value that no program ever makes.
+#[derive(Clone, Copy)]
+enum Free {
+    /// Of a length or a capacity: that much less than the largest number.
+    Size(u64),
+    /// Of a pointer.
+    Null,
+    /// Of a `char`, or the tag of an enum with very many cases.
+    Number(u64),
+    /// Of the byte of a `bool` or a tag. C makes 0 or 1 from everything that is written as a `bool`.
+    Byte(u64),
+}
 
 /// Emits a self-contained C11 translation unit from `module` (wrapping integer arithmetic).
 pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
@@ -449,6 +500,9 @@ struct CGenerator<'a> {
     all_checks: Vec<(String, Vec<Span>)>,
     structs_by_name: HashMap<String, &'a IrStruct>,
     enums_by_name: HashMap<String, &'a IrEnum>,
+    /// The structs and enums that `layout_of` knows already.
+    layouts: RefCell<HashMap<Type, Layout>>,
+    tags: RefCell<HashMap<String, Rc<Tag>>>,
     check_overflow: bool,
     test_mode: bool,
     sharded: bool,
@@ -504,6 +558,80 @@ struct CGenerator<'a> {
     all_value_set: HashSet<Type>,
 }
 
+impl Layout {
+    fn full(size: usize, align: usize) -> Layout {
+        Layout { size, align, free: 0, at: String::new(), offset: 0, next: Free::Null }
+    }
+
+    /// The same place, seen from a value that has this one at `at`, behind `before` bytes.
+    fn inside(mut self, at: &str, before: usize) -> Layout {
+        self.at.insert_str(0, at);
+        self.offset += before;
+        self
+    }
+
+    /// After the next `count` free values are in use.
+    fn without(mut self, count: usize) -> Layout {
+        self.free = self.free.saturating_sub(count as u64);
+        self.next = self.next.after(count);
+        self
+    }
+
+    /// C code that is true if the free value `free` stands at this place in `value`.
+    fn has(&self, value: &str, free: Free) -> String {
+        match free {
+            Free::Byte(byte) => format!("(*(const uint8_t*)&{value}{} == {byte}u)", self.at),
+            _ => format!("({value}{} == {})", self.at, free.in_c()),
+        }
+    }
+
+    /// C code that says which free value stands there, counted from the next one. Any other value is a larger number.
+    fn number_of(&self, value: &str) -> String {
+        match self.next {
+            Free::Byte(first) => format!("((uint32_t)*(const uint8_t*)&{value}{} - {first}u)", self.at),
+            Free::Number(first) => format!("((uint32_t){value}{} - {first}u)", self.at),
+            first => format!("({} - {value}{})", first.in_c(), self.at),
+        }
+    }
+
+    /// The statement that puts it there.
+    fn put(&self, value: &str, free: Free) -> String {
+        match free {
+            Free::Byte(byte) => format!("*(uint8_t*)&{value}{} = {byte}u;", self.at),
+            _ => format!("{value}{} = {};", self.at, free.in_c()),
+        }
+    }
+}
+
+impl Free {
+    fn after(self, count: usize) -> Free {
+        let count = count as u64;
+        match self {
+            Free::Size(less) => Free::Size(less + count),
+            Free::Null => Free::Null,
+            Free::Number(number) => Free::Number(number + count),
+            Free::Byte(byte) => Free::Byte(byte + count),
+        }
+    }
+
+    fn width(self) -> usize {
+        match self {
+            Free::Size(_) | Free::Null => 8,
+            Free::Number(_) => 4,
+            Free::Byte(_) => 1,
+        }
+    }
+
+    fn in_c(self) -> String {
+        match self {
+            Free::Size(0) => "SIZE_MAX".to_string(),
+            Free::Size(less) => format!("SIZE_MAX - {less}u"),
+            Free::Null => "NULL".to_string(),
+            Free::Number(number) | Free::Byte(number) => format!("{number}u"),
+        }
+    }
+}
+
 impl<'a> CGenerator<'a> {
     fn new(
         module: &'a IrModule,
@@ -527,6 +655,8 @@ impl<'a> CGenerator<'a> {
             all_checks: Vec::new(),
             structs_by_name,
             enums_by_name,
+            layouts: RefCell::default(),
+            tags: RefCell::default(),
             check_overflow,
             test_mode,
             sharded: false,
@@ -1580,6 +1710,249 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    fn layout_of(&self, ty: &Type) -> Layout {
+        let number = |size| Layout::full(size, size);
+        // The free values are in the last field of each. An empty text has the pointer NULL, so that isn't one.
+        let with_size = |size, at: &str| {
+            Layout { free: 1 << 63, at: at.to_string(), offset: size - 8, next: Free::Size(0), ..Layout::full(size, 8) }
+        };
+        match ty {
+            Type::Bool => Layout { free: 254, next: Free::Byte(2), ..number(1) },
+            Type::Char => {
+                Layout { free: u64::from(u32::MAX) - 0x0010_FFFF, next: Free::Number(0x0011_0000), ..number(4) }
+            }
+            Type::Int(int) => number(match int {
+                IntType::I8 | IntType::U8 => 1,
+                IntType::I16 | IntType::U16 => 2,
+                IntType::I32 | IntType::U32 => 4,
+                IntType::I64 | IntType::U64 | IntType::Isize | IntType::Usize => 8,
+                IntType::I128 | IntType::U128 => 16,
+            }),
+            Type::Float(FloatType::F32) => number(4),
+            Type::Str | Type::List(_) => with_size(24, ".cap"),
+            Type::Map(..) => with_size(32, ".left"),
+            Type::StrView => with_size(16, ".len"),
+            view if is_view(view) => with_size(16, ".len"),
+            Type::Ref { .. } | Type::Fn(_) => Layout { free: 1, ..number(8) },
+            Type::Struct(_) | Type::Enum(_) => {
+                if let Some(known) = self.layouts.borrow().get(ty) {
+                    return known.clone();
+                }
+                let layout = match ty {
+                    Type::Enum(name) => self.layout_of_enum(name),
+                    Type::Struct(name) => match self.structs_by_name.get(name) {
+                        Some(s) if !s.fields.is_empty() => {
+                            self.layout_of_fields(&s.fields, None, 0, &|i| format!(".f_{}", s.fields[i].0))
+                        }
+                        _ => number(1),
+                    },
+                    _ => unreachable!(),
+                };
+                self.layouts.borrow_mut().insert(ty.clone(), layout.clone());
+                layout
+            }
+            Type::Array(_, 0) => number(1),
+            Type::Array(item, len) => {
+                let item = self.layout_of(item);
+                Layout { size: item.size * len, ..item.inside(".data[0]", 0) }
+            }
+            Type::Optional(inner) if !is_nullable_pointer(ty) && !self.is_opt_boxed(ty) => {
+                let inner = self.layout_of(inner);
+                if inner.free > 0 {
+                    return inner.without(1).inside(".val", 0);
+                }
+                let (size, at) = (inner.align + inner.size, ".is_some".to_string());
+                Layout { free: 254, at, next: Free::Byte(2), ..Layout::full(size, inner.align) }
+            }
+            Type::Fallible { ok, err } => {
+                let ok = if **ok == Type::Void { Layout::full(0, 1) } else { self.layout_of(ok) };
+                let err = self.layout_of(err);
+                let align = ok.align.max(err.align);
+                Layout::full((align + ok.size.max(err.size)).next_multiple_of(align), align)
+            }
+            _ => number(8),
+        }
+    }
+
+    /// The layout of a struct with these fields behind its first `skip` bytes. `of` is the enum if it is one of its cases.
+    fn layout_of_fields<N>(
+        &self,
+        fields: &[(N, Type)],
+        of: Option<&str>,
+        skip: usize,
+        name: &dyn Fn(usize) -> String,
+    ) -> Layout {
+        let mut all = Layout::full(skip, 1);
+        for (i, (_, field)) in self.order_in_memory(fields, of) {
+            let field = self.layout_of_field(field, of);
+            let before = all.size.next_multiple_of(field.align);
+            let (size, align) = (before + field.size, all.align.max(field.align));
+            if field.free > 0 && field.free >= all.free {
+                all = field.inside(&name(i), before);
+            }
+            (all.size, all.align) = (size, align);
+        }
+        all.size = all.size.next_multiple_of(all.align);
+        all
+    }
+
+    fn layout_of_enum(&self, name: &str) -> Layout {
+        let count = self.enums_by_name.get(name).map_or(0, |e| e.variants.len());
+        match &*self.tag_of(name) {
+            Tag::Inside { place, .. } => place.clone().without(if count == 1 { 0 } else { count }),
+            Tag::Field(ty) => {
+                let width = if *ty == "uint8_t" { 1 } else { 4 };
+                let (free, next) = match width {
+                    1 => (256 - count as u64, Free::Byte(count as u64)),
+                    _ => (1 << 31, Free::Number(count as u64)),
+                };
+                let (size, align) = largest(&self.layouts_of_cases(name, width));
+                Layout { free, at: ".tag".to_string(), next, ..Layout::full(size.max(width), align.max(width)) }
+            }
+        }
+    }
+
+    /// The layout of the values of each case, behind the first `skip` bytes.
+    fn layouts_of_cases(&self, name: &str, skip: usize) -> Vec<Layout> {
+        let cases = self.enums_by_name.get(name).map_or(&[][..], |e| &e.variants);
+        let of_case = |(i, case): (usize, &IrVariant)| {
+            self.layout_of_fields(&case.fields, Some(name), skip, &|field| format!(".u.v{i}.f{field}"))
+        };
+        cases.iter().enumerate().map(of_case).collect()
+    }
+
+    fn tag_of(&self, name: &str) -> Rc<Tag> {
+        if let Some(known) = self.tags.borrow().get(name) {
+            return known.clone();
+        }
+        let tag = Rc::new(self.new_tag_of(name));
+        self.tags.borrow_mut().insert(name.to_string(), tag.clone());
+        tag
+    }
+
+    /// The tag is a field, unless the enum is smaller without one.
+    fn new_tag_of(&self, name: &str) -> Tag {
+        let mut cases = self.layouts_of_cases(name, 0);
+        let count = cases.len();
+        let (field, width) = if count <= 256 { ("uint8_t", 1) } else { ("int32_t", 4) };
+        let Some(large) = (0..count).max_by_key(|&i| (cases[i].size, cases[i].free)) else { return Tag::Field(field) };
+        let place = cases[large].clone();
+        // NULL is only one value, so there can be only one other case.
+        let is_enough = count == 1
+            || place.free >= count as u64
+            || count == 2 && place.free == 1 && matches!(place.next, Free::Null);
+        if !is_enough || place.size == 0 {
+            return Tag::Field(field);
+        }
+        let end = place.offset + place.next.width();
+        let mut skips = vec![0; count];
+        for (i, behind) in self.layouts_of_cases(name, end).into_iter().enumerate() {
+            if i != large && cases[i].size > place.offset {
+                (skips[i], cases[i]) = (end, behind);
+            }
+        }
+        let (size, align) = largest(&cases);
+        if size >= largest(&self.layouts_of_cases(name, width)).0 {
+            return Tag::Field(field);
+        }
+        Tag::Inside { large, cases: count, place: Layout { size, align, ..place }, skips }
+    }
+
+    /// C code for the number of the case that `value` has.
+    fn tag(&self, name: &str, value: &str) -> String {
+        match &*self.tag_of(name) {
+            Tag::Field(_) => format!("{value}.tag"),
+            Tag::Inside { cases: 1, .. } => "0".to_string(),
+            Tag::Inside { large, cases: 2, place, .. } => {
+                let other = 1 - large;
+                format!("({} ? {other} : {large})", place.has(value, place.next.after(other)))
+            }
+            Tag::Inside { large, cases, place, .. } => {
+                let number = place.number_of(value);
+                format!("({number} < {cases}u ? (int32_t){number} : {large})")
+            }
+        }
+    }
+
+    /// The type of `head`, the tag together with the gap behind it. A new value sets both at once, because clang copies a
+    /// gap that was never set in pieces, which is slow.
+    fn head_of(&self, name: &str) -> Option<&'static str> {
+        let Tag::Field(ty) = &*self.tag_of(name) else { return None };
+        match self.layout_of(&Type::Enum(name.to_string())).align {
+            8.. => Some("uint64_t"),
+            4 if *ty == "uint8_t" => Some("uint32_t"),
+            2 => Some("uint16_t"),
+            _ => None,
+        }
+    }
+
+    /// The statement that makes `value` have this case. A tag in a field comes before the values of the case, and one
+    /// inside of them after them.
+    fn put_tag(&self, name: &str, value: &str, case: usize) -> String {
+        match &*self.tag_of(name) {
+            Tag::Field(_) if self.head_of(name).is_some() => format!("{value}.head = {case}u;"),
+            Tag::Field(_) => format!("{value}.tag = {case};"),
+            Tag::Inside { large, place, .. } if case != *large => place.put(value, place.next.after(case)),
+            Tag::Inside { .. } => format!("KR_ALWAYS({} == {case});", self.tag(name, value)),
+        }
+    }
+
+    /// The layout of a field. In a case of the enum `of`, a value that contains the enum itself is a pointer.
+    fn layout_of_field(&self, field: &Type, of: Option<&str>) -> Layout {
+        if of.is_some_and(|name| self.registry.is_boxed_enum_field(name, field)) {
+            return Layout { free: 1, ..Layout::full(8, 8) };
+        }
+        self.layout_of(field)
+    }
+
+    /// The order of the fields in memory: sorted by alignment, so that there are no more gaps than needed, and the
+    /// one with the most free values is the last one of its alignment. What a program prints, compares and closes has
+    /// the order of its source, and C code of others never looks into a struct.
+    fn order_in_memory<'f, N>(&self, fields: &'f [(N, Type)], of: Option<&str>) -> Vec<(usize, &'f (N, Type))> {
+        let layouts: Vec<_> = fields.iter().map(|(_, ty)| self.layout_of_field(ty, of)).collect();
+        let last = (0..fields.len()).max_by_key(|&i| (layouts[i].free, layouts[i].align));
+        let mut order: Vec<_> = fields.iter().enumerate().collect();
+        order.sort_by_key(|&(i, _)| (layouts[i].align, Some(i) == last));
+        order
+    }
+
+    /// The value of `T` that means `none` in this `T?`: where it is, and what stands there. Without one, or if the `T?`
+    /// is a pointer, there is a field `is_some`.
+    fn sign_of_none(&self, opt: &Type) -> Option<Layout> {
+        let Type::Optional(inner) = opt else { return None };
+        let inner = self.layout_of(inner);
+        (inner.free > 0).then(|| inner.inside(".val", 0))
+    }
+
+    /// C code that is true if `place` holds a value. `opt` is no pointer in C, here and in the next three.
+    fn holds(&self, opt: &Type, place: &str) -> String {
+        match self.sign_of_none(opt) {
+            None => format!("{place}.is_some"),
+            Some(sign) => format!("(!{})", sign.has(place, sign.next)),
+        }
+    }
+
+    /// The statement that puts `none` into `place`.
+    fn put_none(&self, opt: &Type, place: &str) -> String {
+        match self.sign_of_none(opt) {
+            None => format!("{place}.is_some = false;"),
+            Some(sign) => sign.put(place, sign.next),
+        }
+    }
+
+    /// The statement after `place.val` got its value.
+    fn has_value(&self, opt: &Type, place: &str) -> String {
+        match self.sign_of_none(opt) {
+            None => format!("{place}.is_some = true;"),
+            Some(_) => format!("KR_ALWAYS({});", self.holds(opt, place)),
+        }
+    }
+
+    /// The statements that put a value into `place`.
+    fn put_some(&self, opt: &Type, place: &str, value: &str) -> String {
+        format!("{place}.val = {value}; {}", self.has_value(opt, place))
+    }
+
     fn emit_value_def_recursive(&mut self, key: &ValueDefKey, emitted: &mut HashSet<ValueDefKey>) {
         if !emitted.insert(key.clone()) {
             return;
@@ -1632,7 +2005,7 @@ impl<'a> CGenerator<'a> {
                     if s.fields.is_empty() {
                         writeln!(self.out, "    uint8_t _dummy;").unwrap();
                     } else {
-                        for (fname, fty) in &s.fields {
+                        for (_, (fname, fty)) in self.order_in_memory(&s.fields, None) {
                             writeln!(self.out, "    {} f_{fname};", self.c_type(fty)).unwrap();
                         }
                     }
@@ -1641,17 +2014,27 @@ impl<'a> CGenerator<'a> {
             }
             ValueDefKey::Enum(n) => {
                 if let Some(&e) = self.enums_by_name.get(n) {
-                    let has_payload = e.variants.iter().any(|v| !v.fields.is_empty());
-                    writeln!(self.out, "struct {} {{", c_type_name("KrE", &e.name)).unwrap();
-                    writeln!(self.out, "    int32_t tag;").unwrap();
-                    if has_payload {
-                        writeln!(self.out, "    union {{").unwrap();
+                    let name = c_type_name("KrE", &e.name);
+                    let tag = self.tag_of(&e.name);
+                    writeln!(self.out, "struct {name} {{").unwrap();
+                    if e.variants.iter().all(|v| v.fields.is_empty()) {
+                        let Tag::Field(ty) = &*tag else { unreachable!() };
+                        writeln!(self.out, "    {ty} tag;").unwrap();
+                    } else {
+                        // Each case begins with the tag, so that small values stand in the gap behind it. The cases come
+                        // before `tag`, because `{0}` only has to set the first part of a union.
+                        writeln!(self.out, "    union {{ union {{").unwrap();
                         for (vidx, v) in e.variants.iter().enumerate() {
                             if v.fields.is_empty() {
                                 continue;
                             }
-                            writeln!(self.out, "        struct {{").unwrap();
-                            for (fidx, (_, fty)) in v.fields.iter().enumerate() {
+                            let first = match &*tag {
+                                Tag::Field(ty) => format!(" {ty} _tag;"),
+                                Tag::Inside { skips, .. } if skips[vidx] > 0 => format!(" uint8_t _skip[{}];", skips[vidx]),
+                                Tag::Inside { .. } => String::new(),
+                            };
+                            writeln!(self.out, "        struct {{{first}").unwrap();
+                            for (fidx, (_, fty)) in self.order_in_memory(&v.fields, Some(&e.name)) {
                                 let ptr = if self.registry.is_boxed_enum_field(&e.name, fty) {
                                     "*"
                                 } else {
@@ -1666,9 +2049,42 @@ impl<'a> CGenerator<'a> {
                             }
                             writeln!(self.out, "        }} v{vidx};").unwrap();
                         }
-                        writeln!(self.out, "    }} u;").unwrap();
+                        let last = match &*tag {
+                            Tag::Field(ty) => format!(" {ty} tag;"),
+                            Tag::Inside { .. } => String::new(),
+                        };
+                        let head = self.head_of(&e.name).map(|ty| format!(" {ty} head;")).unwrap_or_default();
+                        writeln!(self.out, "    }} u;{last}{head} }};").unwrap();
                     }
                     writeln!(self.out, "}};").unwrap();
+                    if self.head_of(&e.name).is_some() {
+                        writeln!(
+                            self.out,
+                            "_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, \"the tag is the first byte of head\");"
+                        )
+                        .unwrap();
+                    }
+                    // If one of these were wrong, a case would write over the place that says which case it is.
+                    if let Tag::Inside { large, cases, place, skips } = &*tag && *cases > 1 {
+                        writeln!(
+                            self.out,
+                            "_Static_assert(sizeof({name}) == {} && offsetof({name}, {}) == {}, \"where the tag is\");",
+                            place.size,
+                            &place.at[1..],
+                            place.offset
+                        )
+                        .unwrap();
+                        for (i, case) in e.variants.iter().enumerate() {
+                            if i != *large && !case.fields.is_empty() && skips[i] == 0 {
+                                writeln!(
+                                    self.out,
+                                    "_Static_assert(sizeof((({name}*)NULL)->u.v{i}) <= {}, \"in front of the tag\");",
+                                    place.offset
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }
                 }
             }
             ValueDefKey::Array(inner, len) => {
@@ -1683,9 +2099,11 @@ impl<'a> CGenerator<'a> {
             ValueDefKey::Optional(inner) => {
                 let m = self.mangle(inner);
                 let ct = self.c_type(inner);
+                let has_sign = self.sign_of_none(&Type::Optional(Box::new(inner.clone()))).is_some();
+                let flag = if has_sign { "" } else { "bool is_some; " };
                 writeln!(
                     self.out,
-                    "struct KrOpt_{m} {{ bool is_some; {ct} val; }};"
+                    "struct KrOpt_{m} {{ {flag}{ct} val; }};"
                 )
                 .unwrap();
             }
@@ -2256,10 +2674,8 @@ impl<'a> CGenerator<'a> {
         let m = self.mangle(&arr_ty);
         let ct = self.c_type(elem);
         let arr_ct = self.c_type(&arr_ty);
-        let get_ret = self.c_type(&Type::Optional(Box::new(Type::make_ref(
-            false,
-            elem.clone(),
-        ))));
+        let got = Type::Optional(Box::new(Type::make_ref(false, elem.clone())));
+        let get_ret = self.c_type(&got);
 
         if len == 0 {
             writeln!(
@@ -2276,8 +2692,12 @@ impl<'a> CGenerator<'a> {
                 writeln!(
                     self.out,
                     "KR_UNUSED static inline {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
-                     \x20   (void)a; (void)idx; return ({get_ret}){{ false, {{ NULL, 0 }} }};\n\
-                     }}"
+                     \x20   (void)a; (void)idx;\n\
+                     \x20   {get_ret} o = {{0}};\n\
+                     \x20   {}\n\
+                     \x20   return o;\n\
+                     }}",
+                    self.put_none(&got, "o")
                 )
                 .unwrap();
             } else {
@@ -2309,23 +2729,21 @@ impl<'a> CGenerator<'a> {
                  }}"
             )
             .unwrap();
-            if *elem == Type::Str {
+            if matches!(elem, Type::Str | Type::List(_)) {
+                let item = match elem {
+                    Type::Str => "kr_str_as_view(&a->data[idx])".to_string(),
+                    _ => self.ref_to(elem, "a->data[idx]"),
+                };
                 writeln!(
                     self.out,
                     "KR_UNUSED static inline {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
-                     \x20   if (idx >= {len}ULL) return ({get_ret}){{ false, {{ NULL, 0 }} }};\n\
-                     \x20   return ({get_ret}){{ true, kr_str_as_view(&a->data[idx]) }};\n\
-                     }}"
-                )
-                .unwrap();
-            } else if matches!(elem, Type::List(_)) {
-                writeln!(
-                    self.out,
-                    "KR_UNUSED static inline {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
-                     \x20   if (idx >= {len}ULL) return ({get_ret}){{ false, {{ NULL, 0 }} }};\n\
-                     \x20   return ({get_ret}){{ true, {} }};\n\
+                     \x20   {get_ret} o = {{0}};\n\
+                     \x20   if (idx >= {len}ULL) {{ {none} return o; }}\n\
+                     \x20   {some}\n\
+                     \x20   return o;\n\
                      }}",
-                    self.ref_to(elem, "a->data[idx]")
+                    none = self.put_none(&got, "o"),
+                    some = self.put_some(&got, "o", &item)
                 )
                 .unwrap();
             } else {
@@ -2364,8 +2782,9 @@ impl<'a> CGenerator<'a> {
         let opt_elem_npo = is_nullable_pointer(&opt_elem_ty);
         let opt_elem_boxed = self.is_opt_boxed(&opt_elem_ty);
         let get_ref_ty = Type::make_ref(false, elem.clone());
-        let opt_get_ct = self.c_type(&Type::Optional(Box::new(get_ref_ty.clone())));
-        let opt_get_npo = is_nullable_pointer(&Type::Optional(Box::new(get_ref_ty)));
+        let opt_get = Type::Optional(Box::new(get_ref_ty));
+        let opt_get_ct = self.c_type(&opt_get);
+        let opt_get_npo = is_nullable_pointer(&opt_get);
 
         // new
         writeln!(
@@ -2418,11 +2837,12 @@ impl<'a> CGenerator<'a> {
                 self.out,
                 "KR_UNUSED static inline {opt_elem_ct} kr_list_{m}_pop({list_ct}* l) {{\n\
                  \x20   {opt_elem_ct} o;\n\
-                 \x20   if (l->len == 0) {{ o.is_some = false; return o; }}\n\
-                 \x20   o.is_some = true;\n\
-                 \x20   o.val = l->data[--l->len];\n\
+                 \x20   if (l->len == 0) {{ {none} return o; }}\n\
+                 \x20   {some}\n\
                  \x20   return o;\n\
-                 }}"
+                 }}",
+                none = self.put_none(&opt_elem_ty, "o"),
+                some = self.put_some(&opt_elem_ty, "o", "l->data[--l->len]")
             )
             .unwrap();
         }
@@ -2433,11 +2853,12 @@ impl<'a> CGenerator<'a> {
                 self.out,
                 "KR_UNUSED static inline KrOpt_strview kr_list_{m}_get(const {list_ct}* l, size_t idx) {{\n\
                  \x20   KrOpt_strview o;\n\
-                 \x20   if (idx >= l->len) {{ o.is_some = false; o.val.ptr = NULL; o.val.len = 0; return o; }}\n\
-                 \x20   o.is_some = true;\n\
-                 \x20   o.val = kr_str_as_view(&l->data[idx]);\n\
+                 \x20   if (idx >= l->len) {{ o.val.ptr = NULL; {none} return o; }}\n\
+                 \x20   {some}\n\
                  \x20   return o;\n\
-                 }}"
+                 }}",
+                none = self.put_none(&opt_get, "o"),
+                some = self.put_some(&opt_get, "o", "kr_str_as_view(&l->data[idx])")
             )
             .unwrap();
         } else if opt_get_npo {
@@ -2454,12 +2875,12 @@ impl<'a> CGenerator<'a> {
                 self.out,
                 "KR_UNUSED static inline {opt_get_ct} kr_list_{m}_get(const {list_ct}* l, size_t idx) {{\n\
                  \x20   {opt_get_ct} o;\n\
-                 \x20   if (idx >= l->len) {{ o.is_some = false; return o; }}\n\
-                 \x20   o.is_some = true;\n\
-                 \x20   o.val = {};\n\
+                 \x20   if (idx >= l->len) {{ {none} return o; }}\n\
+                 \x20   {some}\n\
                  \x20   return o;\n\
                  }}",
-                self.ref_to(elem, "l->data[idx]")
+                none = self.put_none(&opt_get, "o"),
+                some = self.put_some(&opt_get, "o", &self.ref_to(elem, "l->data[idx]"))
             )
             .unwrap();
         }
@@ -2479,11 +2900,12 @@ impl<'a> CGenerator<'a> {
             format!(
                 "KR_UNUSED static inline KrOpt_strview kr_ptr_{m}_get(const {ct}* d, size_t len, size_t idx) {{\n\
                  \x20   KrOpt_strview o;\n\
-                 \x20   if (idx >= len) {{ o.is_some = false; o.val.ptr = NULL; o.val.len = 0; return o; }}\n\
-                 \x20   o.is_some = true;\n\
-                 \x20   o.val = kr_str_as_view(&d[idx]);\n\
+                 \x20   if (idx >= len) {{ o.val.ptr = NULL; {none} return o; }}\n\
+                 \x20   {some}\n\
                  \x20   return o;\n\
-                 }}\n"
+                 }}\n",
+                none = self.put_none(&opt_get, "o"),
+                some = self.put_some(&opt_get, "o", "kr_str_as_view(&d[idx])")
             )
         } else if opt_get_npo {
             format!(
@@ -2496,12 +2918,12 @@ impl<'a> CGenerator<'a> {
             format!(
                 "KR_UNUSED static inline {opt_get_ct} kr_ptr_{m}_get({ct} const* d, size_t len, size_t idx) {{\n\
                  \x20   {opt_get_ct} o;\n\
-                 \x20   if (idx >= len) {{ o.is_some = false; return o; }}\n\
-                 \x20   o.is_some = true;\n\
-                 \x20   o.val = {};\n\
+                 \x20   if (idx >= len) {{ {none} return o; }}\n\
+                 \x20   {some}\n\
                  \x20   return o;\n\
                  }}\n",
-                self.ref_to(elem, "d[idx]")
+                none = self.put_none(&opt_get, "o"),
+                some = self.put_some(&opt_get, "o", &self.ref_to(elem, "d[idx]"))
             )
         };
         writeln!(
@@ -2916,9 +3338,10 @@ impl<'a> CGenerator<'a> {
             };
             format!(
                 "    {got_ct} o;\n\
-                 \x20   o.is_some = i != KR_MAP_NOWHERE;\n\
-                 \x20   if (o.is_some) o.val = {value};\n\
-                 \x20   return o;"
+                 \x20   if (i != KR_MAP_NOWHERE) {{ {some} }} else {{ {none} }}\n\
+                 \x20   return o;",
+                none = self.put_none(&got, "o"),
+                some = self.put_some(&got, "o", &value)
             )
         };
         writeln!(
@@ -2991,12 +3414,12 @@ impl<'a> CGenerator<'a> {
             )
         } else {
             (
-                format!("{{ {removed_ct} none; none.is_some = false; return none; }}"),
+                format!("{{ {removed_ct} none; {} return none; }}", self.put_none(&removed, "none")),
                 format!(
                     "    {removed_ct} o;\n\
-                     \x20   o.is_some = true;\n\
-                     \x20   o.val = {entry_val};\n\
-                     \x20   return o;"
+                     \x20   {}\n\
+                     \x20   return o;",
+                    self.put_some(&removed, "o", &entry_val)
                 ),
             )
         };
@@ -3149,7 +3572,7 @@ impl<'a> CGenerator<'a> {
             }
             Type::Enum(name) => {
                 if let Some(&e) = self.enums_by_name.get(name) {
-                    writeln!(self.out, "        switch ({ptr_var}->tag) {{").unwrap();
+                    writeln!(self.out, "        switch ({}) {{", self.tag(name, &format!("(*{ptr_var})"))).unwrap();
                     for (vidx, var) in e.variants.iter().enumerate() {
                         let mut lines: Vec<String> = Vec::new();
                         for (fidx, (_, fty)) in var.fields.iter().enumerate() {
@@ -3470,7 +3893,8 @@ impl<'a> CGenerator<'a> {
                 let variants = e.variants.clone();
                 writeln!(
                     self.out,
-                    "KR_UNUSED static void kr_scc{scc_id}_dexp_{m}({ct}* v, KrDStk_scc{scc_id}* stk) {{\n    (void)v; (void)stk;\n    switch (v->tag) {{"
+                    "KR_UNUSED static void kr_scc{scc_id}_dexp_{m}({ct}* v, KrDStk_scc{scc_id}* stk) {{\n    (void)v; (void)stk;\n    switch ({}) {{",
+                    self.tag(name, "(*v)")
                 )
                 .unwrap();
                 for (vidx, var) in variants.iter().enumerate() {
@@ -3749,7 +4173,8 @@ impl<'a> CGenerator<'a> {
                     )
                     .unwrap();
                 } else {
-                    writeln!(self.out, "{indent}if ({ptr_expr}->is_some) {{").unwrap();
+                    let place = format!("(*{ptr_expr})");
+                    writeln!(self.out, "{indent}if ({}) {{", self.holds(ty, &place)).unwrap();
                     self.emit_scc_drop_field(
                         scc_id,
                         inner,
@@ -3763,8 +4188,7 @@ impl<'a> CGenerator<'a> {
                         depth + 1,
                         &format!("{indent}    "),
                     );
-                    writeln!(self.out, "{indent}    {ptr_expr}->is_some = false;\n{indent}}}")
-                        .unwrap();
+                    writeln!(self.out, "{indent}    {}\n{indent}}}", self.put_none(ty, &place)).unwrap();
                 }
             }
             Type::List(elem) => {
@@ -3967,7 +4391,8 @@ impl<'a> CGenerator<'a> {
                 let variants = e.variants.clone();
                 writeln!(
                     self.out,
-                    "KR_UNUSED static void kr_scc{scc_id}_cexp_{m}(const {ct}* src, {ct}* dst, KrCStk_scc{scc_id}* stk) {{\n    (void)stk;\n    *dst = *src;\n    switch (src->tag) {{"
+                    "KR_UNUSED static void kr_scc{scc_id}_cexp_{m}(const {ct}* src, {ct}* dst, KrCStk_scc{scc_id}* stk) {{\n    (void)stk;\n    *dst = *src;\n    switch ({}) {{",
+                    self.tag(name, "(*src)")
                 )
                 .unwrap();
                 for (vidx, var) in variants.iter().enumerate() {
@@ -4216,12 +4641,10 @@ impl<'a> CGenerator<'a> {
                     )
                     .unwrap();
                 } else {
-                    writeln!(
-                        self.out,
-                        "{indent}{dst_ptr}->is_some = {src_ptr}->is_some;\n\
-                         {indent}if ({src_ptr}->is_some) {{"
-                    )
-                    .unwrap();
+                    let (src, dst) = (format!("(*{src_ptr})"), format!("(*{dst_ptr})"));
+                    writeln!(self.out, "{indent}if (!{}) {{\n{indent}    {}", self.holds(ty, &src), self.put_none(ty, &dst))
+                        .unwrap();
+                    writeln!(self.out, "{indent}}} else {{").unwrap();
                     self.emit_scc_clone_field(
                         scc_id,
                         inner,
@@ -4236,6 +4659,9 @@ impl<'a> CGenerator<'a> {
                         depth + 1,
                         &format!("{indent}    "),
                     );
+                    if self.sign_of_none(ty).is_none() {
+                        writeln!(self.out, "{indent}    {dst}.is_some = true;").unwrap();
+                    }
                     writeln!(self.out, "{indent}}}").unwrap();
                 }
             }
@@ -4473,7 +4899,9 @@ impl<'a> CGenerator<'a> {
                 let variants = e.variants.clone();
                 writeln!(
                     self.out,
-                    "KR_UNUSED static bool kr_scc{scc_id}_eexp_{m}(const {ct}* a, const {ct}* b, KrEStk_scc{scc_id}* stk) {{\n    (void)stk;\n    if (a->tag != b->tag) return false;\n    switch (a->tag) {{"
+                    "KR_UNUSED static bool kr_scc{scc_id}_eexp_{m}(const {ct}* a, const {ct}* b, KrEStk_scc{scc_id}* stk) {{\n    (void)stk;\n    if ({a_tag} != {b_tag}) return false;\n    switch ({a_tag}) {{",
+                    a_tag = self.tag(name, "(*a)"),
+                    b_tag = self.tag(name, "(*b)")
                 )
                 .unwrap();
                 for (vidx, var) in variants.iter().enumerate() {
@@ -4602,8 +5030,11 @@ impl<'a> CGenerator<'a> {
             let got_ref = Type::make_ref(false, v.clone());
             let got_ty = self.c_type(&Type::Optional(Box::new(got_ref.clone())));
             let (is_missing, got) = match is_view(&got_ref) {
-                true => ("!_got.is_some", format!("(&{})", self.behind(&got_ref, "_got.val"))),
-                false => ("_got == NULL", "_got".to_string()),
+                true => {
+                    let got = Type::Optional(Box::new(got_ref.clone()));
+                    (format!("!{}", self.holds(&got, "_got")), format!("(&{})", self.behind(&got_ref, "_got.val")))
+                }
+                false => ("_got == NULL".to_string(), "_got".to_string()),
             };
             let lookup_key = if *k == Type::Str {
                 "kr_str_as_view(&_ma->entries[_idx].key)"
@@ -4738,8 +5169,10 @@ impl<'a> CGenerator<'a> {
                 } else {
                     writeln!(
                         self.out,
-                        "    if ({a_ptr}->is_some != {b_ptr}->is_some) {{ _ok = false; }}\n\
-                         \x20   else if ({a_ptr}->is_some) {{"
+                        "    if ({a_has} != {b_has}) {{ _ok = false; }}\n\
+                         \x20   else if ({a_has}) {{",
+                        a_has = self.holds(ty, &format!("(*{a_ptr})")),
+                        b_has = self.holds(ty, &format!("(*{b_ptr})"))
                     )
                     .unwrap();
                     self.emit_scc_eq_entry_check(
@@ -4849,8 +5282,10 @@ impl<'a> CGenerator<'a> {
                 } else {
                     writeln!(
                         self.out,
-                        "{indent}if ({a_ptr}->is_some != {b_ptr}->is_some) return false;\n\
-                         {indent}if ({a_ptr}->is_some) {{"
+                        "{indent}if ({a_has} != {b_has}) return false;\n\
+                         {indent}if ({a_has}) {{",
+                        a_has = self.holds(ty, &format!("(*{a_ptr})")),
+                        b_has = self.holds(ty, &format!("(*{b_ptr})"))
                     )
                     .unwrap();
                     self.emit_scc_eq_field(
@@ -5021,7 +5456,7 @@ impl<'a> CGenerator<'a> {
             }
             Type::Enum(name) => {
                 if let Some(&e) = self.enums_by_name.get(name) {
-                    writeln!(self.out, "    switch (v->tag) {{").unwrap();
+                    writeln!(self.out, "    switch ({}) {{", self.tag(name, "(*v)")).unwrap();
                     for (vidx, var) in e.variants.iter().enumerate() {
                         let mut drops: Vec<String> = Vec::new();
                         for (fidx, (_, fty)) in var.fields.iter().enumerate() {
@@ -5063,8 +5498,8 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "        *v = NULL;").unwrap();
                     writeln!(self.out, "    }}").unwrap();
                 } else if let Some(dc) = self.emit_drop_call(inner, "&v->val") {
-                    writeln!(self.out, "    if (v->is_some) {dc};").unwrap();
-                    writeln!(self.out, "    v->is_some = false;").unwrap();
+                    writeln!(self.out, "    if ({}) {dc};", self.holds(ty, "(*v)")).unwrap();
+                    writeln!(self.out, "    {}", self.put_none(ty, "(*v)")).unwrap();
                 } else {
                     writeln!(self.out, "    (void)v;").unwrap();
                 }
@@ -5185,7 +5620,7 @@ impl<'a> CGenerator<'a> {
                 if let Some(&e) = self.enums_by_name.get(name) {
                     let has_payload = e.variants.iter().any(|var| !var.fields.is_empty());
                     if has_payload {
-                        writeln!(self.out, "    switch (v.tag) {{").unwrap();
+                        writeln!(self.out, "    switch ({}) {{", self.tag(name, "v")).unwrap();
                         for (vidx, var) in e.variants.iter().enumerate() {
                             if var.fields.is_empty() {
                                 continue;
@@ -5238,7 +5673,8 @@ impl<'a> CGenerator<'a> {
                     let c = self.emit_clone_expr(inner, "v.val");
                     writeln!(
                         self.out,
-                        "    {ct} out = v;\n    if (v.is_some) out.val = {c};\n    return out;"
+                        "    {ct} out = v;\n    if ({}) out.val = {c};\n    return out;",
+                        self.holds(ty, "v")
                     )
                     .unwrap();
                 }
@@ -5307,11 +5743,12 @@ impl<'a> CGenerator<'a> {
                 }
             }
             Type::Enum(name) => {
-                writeln!(self.out, "    if ({a}.tag != {b}.tag) return false;").unwrap();
+                let (a_tag, b_tag) = (self.tag(name, a), self.tag(name, b));
+                writeln!(self.out, "    if ({a_tag} != {b_tag}) return false;").unwrap();
                 if let Some(&e) = self.enums_by_name.get(name) {
                     let has_payload = e.variants.iter().any(|var| !var.fields.is_empty());
                     if has_payload {
-                        writeln!(self.out, "    switch ({a}.tag) {{").unwrap();
+                        writeln!(self.out, "    switch ({a_tag}) {{").unwrap();
                         for (vidx, var) in e.variants.iter().enumerate() {
                             if var.fields.is_empty() {
                                 continue;
@@ -5382,10 +5819,11 @@ impl<'a> CGenerator<'a> {
                 let got_ref = Type::make_ref(false, (**v).clone());
                 let got_ty = self.c_type(&Type::Optional(Box::new(got_ref.clone())));
                 let value = self.entry_val(k, v, &format!("{a}.entries[i]"));
+                let is_there = self.holds(&Type::Optional(Box::new(got_ref.clone())), "got");
                 let (got_present, eq_val) = match &**v {
-                    Type::Str => ("got.is_some", format!("kr_strview_eq(kr_str_as_view(&{value}), got.val)")),
-                    Type::List(_) => ("got.is_some", self.emit_eq_expr(v, &value, &self.behind(&got_ref, "got.val"))),
-                    _ => ("got != NULL", self.emit_eq_expr(v, &value, "*got")),
+                    Type::Str => (is_there, format!("kr_strview_eq(kr_str_as_view(&{value}), got.val)")),
+                    Type::List(_) => (is_there, self.emit_eq_expr(v, &value, &self.behind(&got_ref, "got.val"))),
+                    _ => ("got != NULL".to_string(), self.emit_eq_expr(v, &value, "*got")),
                 };
                 let lookup_key = if **k == Type::Str {
                     format!("kr_str_as_view(&{a}.entries[i].key)")
@@ -5421,9 +5859,11 @@ impl<'a> CGenerator<'a> {
                     let eq = self.emit_eq_expr(inner, &format!("{a}.val"), &format!("{b}.val"));
                     writeln!(
                         self.out,
-                        "    if ({a}.is_some != {b}.is_some) return false;\n\
-                         \x20   if (!{a}.is_some) return true;\n\
-                         \x20   return {eq};"
+                        "    if ({a_has} != {b_has}) return false;\n\
+                         \x20   if (!{a_has}) return true;\n\
+                         \x20   return {eq};",
+                        a_has = self.holds(ty, a),
+                        b_has = self.holds(ty, b)
                     )
                     .unwrap();
                 }
@@ -5828,7 +6268,9 @@ impl<'a> CGenerator<'a> {
                     for (_, t) in cases {
                         targeted_bbs.insert(*t);
                     }
-                    targeted_bbs.insert(*default_bb);
+                    if !self.has_all_cases(bb) {
+                        targeted_bbs.insert(*default_bb);
+                    }
                 }
                 IrTerm::Return(_) | IrTerm::Unreachable => {}
             }
@@ -6393,7 +6835,7 @@ impl<'a> CGenerator<'a> {
             }
             update_const_ints_for_inst(inst, &self.addr_taken, &mut self.const_ints);
         }
-        self.emit_term(f, &bb.term, next_bb);
+        self.emit_term(f, bb, next_bb);
         self.folded_exprs.clear();
         self.const_ints.clear();
     }
@@ -6611,7 +7053,8 @@ impl<'a> CGenerator<'a> {
             writeln!(self.out, "    {name}({args});").unwrap();
             return;
         };
-        let ty = self.c_type(&op.sig().return_type);
+        let opt = op.sig().return_type;
+        let ty = self.c_type(&opt);
         let parsed = |number: &str, name: &str| {
             format!("{{ {number} n = 0; bool ok = {name}({args}, &n) == KR_PARSE_OK; v{dst} = ({ty}){{ok, n}}; }}")
         };
@@ -6630,11 +7073,15 @@ impl<'a> CGenerator<'a> {
             ),
             // The code points from 0xD800 to 0xDFFF are not characters.
             TextOp::CharFrom => format!(
-                "v{dst} = {args} <= 0x10FFFFu && ({args} < 0xD800u || {args} > 0xDFFFu) ? ({ty}){{true, {args}}} : ({ty}){{false, 0}};"
+                "if ({args} <= 0x10FFFFu && ({args} < 0xD800u || {args} > 0xDFFFu)) {{ {} }} else {{ {} }}",
+                self.put_some(&opt, &format!("v{dst}"), &args),
+                self.put_none(&opt, &format!("v{dst}"))
             ),
             TextOp::Bytes => format!("v{dst} = ({ty}){{ {args}.ptr, {args}.len }};"),
             TextOp::FromUtf8 => format!(
-                "{{ KrStrView text = {{ {args}.data, {args}.len }}; v{dst}.is_some = kr_utf8_valid(text); if (v{dst}.is_some) v{dst}.val = kr_str_from_view(text); }}"
+                "{{ KrStrView text = {{ {args}.data, {args}.len }}; if (kr_utf8_valid(text)) {{ {} }} else {{ {} }} }}",
+                self.put_some(&opt, &format!("v{dst}"), "kr_str_from_view(text)"),
+                self.put_none(&opt, &format!("v{dst}"))
             ),
             TextOp::Push | TextOp::PushStr => unreachable!("they give nothing"),
         };
@@ -6811,7 +7258,11 @@ impl<'a> CGenerator<'a> {
                 variant_idx,
                 fields,
             } => {
-                writeln!(self.out, "    v{dst}.tag = {variant_idx};").unwrap();
+                let tag = self.put_tag(enum_name, &format!("v{dst}"), *variant_idx);
+                let is_first = matches!(&*self.tag_of(enum_name), Tag::Field(_));
+                if is_first {
+                    writeln!(self.out, "    {tag}").unwrap();
+                }
                 for (fidx, fid) in fields.iter().enumerate() {
                     let fe = self.val_expr(*fid);
                     let boxed_fty = self
@@ -6833,15 +7284,19 @@ impl<'a> CGenerator<'a> {
                             .unwrap();
                     }
                 }
+                if !is_first {
+                    writeln!(self.out, "    {tag}").unwrap();
+                }
             }
             IrInst::EnumTag {
                 dst,
                 scrutinee,
+                enum_name,
                 is_ref,
                 ..
             } => {
-                let acc = if *is_ref { "->" } else { "." };
-                writeln!(self.out, "    v{dst} = v{scrutinee}{acc}tag;").unwrap();
+                let value = if *is_ref { format!("(*v{scrutinee})") } else { format!("v{scrutinee}") };
+                writeln!(self.out, "    v{dst} = {};", self.tag(enum_name, &value)).unwrap();
             }
             IrInst::EnumField {
                 dst,
@@ -6902,22 +7357,21 @@ impl<'a> CGenerator<'a> {
                     )
                     .unwrap();
                 } else {
-                    writeln!(self.out, "    v{dst}.is_some = true;").unwrap();
-                    writeln!(self.out, "    v{dst}.val = {ve};").unwrap();
+                    writeln!(self.out, "    {}", self.put_some(opt_ty, &format!("v{dst}"), &ve)).unwrap();
                 }
             }
             IrInst::MakeNone { dst, opt_ty } => {
                 if is_nullable_pointer(opt_ty) || self.is_opt_boxed(opt_ty) {
                     writeln!(self.out, "    v{dst} = NULL;").unwrap();
                 } else {
-                    writeln!(self.out, "    v{dst}.is_some = false;").unwrap();
+                    writeln!(self.out, "    {}", self.put_none(opt_ty, &format!("v{dst}"))).unwrap();
                 }
             }
             IrInst::IsSome { dst, opt, opt_ty } => {
                 if is_nullable_pointer(opt_ty) || self.is_opt_boxed(opt_ty) {
                     writeln!(self.out, "    v{dst} = (v{opt} != NULL);").unwrap();
                 } else {
-                    writeln!(self.out, "    v{dst} = v{opt}.is_some;").unwrap();
+                    writeln!(self.out, "    v{dst} = {};", self.holds(opt_ty, &format!("v{opt}"))).unwrap();
                 }
             }
             IrInst::UnwrapSome { dst, opt, opt_ty } => {
@@ -6960,7 +7414,7 @@ impl<'a> CGenerator<'a> {
                 if is_nullable_pointer(opt_ty) || self.is_opt_boxed(opt_ty) {
                     writeln!(self.out, "    v{dst} = {p}; {p} = NULL;").unwrap();
                 } else {
-                    writeln!(self.out, "    v{dst} = {p}; ({p}).is_some = false;").unwrap();
+                    writeln!(self.out, "    v{dst} = {p}; {}", self.put_none(opt_ty, &format!("({p})"))).unwrap();
                 }
             }
             IrInst::MakeOk { dst, val, res_ty } => {
@@ -7528,8 +7982,9 @@ impl<'a> CGenerator<'a> {
                 let part = format!("(KrView_{m}){{ _from ? v{list}.data + _from : v{list}.data, _to - _from }}");
                 let fits = format!("_from <= _to && _to <= v{list}.len");
                 let make = if *checked_opt {
-                    let opt = self.c_type(self.local_type(*dst));
-                    format!("v{dst} = ({opt}){{0}}; if ({fits}) {{ v{dst}.is_some = true; v{dst}.val = {part}; }}")
+                    let (opt, place) = (self.local_type(*dst), format!("v{dst}"));
+                    let (some, none) = (self.put_some(opt, &place, &part), self.put_none(opt, &place));
+                    format!("if ({fits}) {{ {some} }} else {{ {none} }}")
                 } else {
                     let at = self.at(*at);
                     format!("if (KR_UNLIKELY(!({fits}))) kr_panic_part(_from, _to, v{list}.len, {at}); v{dst} = {part};")
@@ -8183,7 +8638,8 @@ impl<'a> CGenerator<'a> {
                 } else {
                     writeln!(
                         self.out,
-                        "    if (!v->is_some) {{ fputs(\"none\", stdout); return; }}"
+                        "    if (!{}) {{ fputs(\"none\", stdout); return; }}",
+                        self.holds(ty, "(*v)")
                     )
                     .unwrap();
                     self.emit_print_expr("v->val", inner, true);
@@ -8214,7 +8670,7 @@ impl<'a> CGenerator<'a> {
                 if let Some(&e) = self.enums_by_name.get(name) {
                     let variants = e.variants.clone();
                     let enum_name = e.name.clone();
-                    writeln!(self.out, "    switch (v->tag) {{").unwrap();
+                    writeln!(self.out, "    switch ({}) {{", self.tag(name, "(*v)")).unwrap();
                     for (vidx, var) in variants.iter().enumerate() {
                         let vname = escape_c_str(&var.name);
                         writeln!(self.out, "        case {vidx}:").unwrap();
@@ -8321,9 +8777,18 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    fn emit_term(&mut self, f: &IrFunction, term: &IrTerm, next_bb: Option<BlockId>) {
+    /// Whether the block ends with a `when` that has all cases of its enum. C code can't get an enum and nothing can be
+    /// cast to one, so there is never another case. Clang leaves out a comparison when it knows that.
+    fn has_all_cases(&self, bb: &IrBlock) -> bool {
+        let IrTerm::SwitchTag { cases, .. } = &bb.term else { return false };
+        let Some(IrInst::EnumTag { enum_name, .. }) = bb.insts.last() else { return false };
+        let names: HashSet<i128> = cases.iter().map(|(case, _)| *case).collect();
+        self.enums_by_name.get(enum_name).is_some_and(|e| e.variants.len() == names.len())
+    }
+
+    fn emit_term(&mut self, f: &IrFunction, bb: &IrBlock, next_bb: Option<BlockId>) {
         let is_fallthrough = |bb: BlockId| self.active_exit_bb != Some(bb) && Some(bb) == next_bb;
-        match term {
+        match &bb.term {
             IrTerm::Jump(bb) => {
                 if !is_fallthrough(*bb) {
                     let lbl = self.target_label(*bb);
@@ -8373,11 +8838,23 @@ impl<'a> CGenerator<'a> {
                 cases,
                 default_bb,
             } => {
+                let mut cases = cases.clone();
+                if let Some(IrInst::EnumTag { dst, scrutinee: value, enum_name, is_ref }) = bb.insts.last()
+                    && dst == scrutinee
+                    && let Tag::Inside { large, cases: count @ 3.., place, .. } = &*self.tag_of(enum_name)
+                {
+                    // Only the largest case has no number of its own, so it is faster to ask for that one first.
+                    let value = if *is_ref { format!("(*v{value})") } else { format!("v{value}") };
+                    let found = cases.iter().position(|(case, _)| *case == *large as i128);
+                    let bb = found.map_or(*default_bb, |i| cases.remove(i).1);
+                    let (number, lbl) = (place.number_of(&value), self.target_label(bb));
+                    writeln!(self.out, "    if ({number} >= {count}u) goto {lbl};").unwrap();
+                }
                 let scr_ty = &f.locals[*scrutinee].ty;
                 let def_fall = is_fallthrough(*default_bb);
                 let def_lbl = self.target_label(*default_bb);
                 if *scr_ty == Type::Bool {
-                    for (val, bb) in cases {
+                    for (val, bb) in &cases {
                         let lbl = self.target_label(*bb);
                         if *val != 0 {
                             writeln!(self.out, "    if (v{scrutinee}) goto {lbl};").unwrap();
@@ -8389,7 +8866,7 @@ impl<'a> CGenerator<'a> {
                         writeln!(self.out, "    goto {def_lbl};").unwrap();
                     }
                 } else if matches!(scr_ty, Type::Int(IntType::I128 | IntType::U128)) {
-                    for (val, bb) in cases {
+                    for (val, bb) in &cases {
                         let lbl = self.target_label(*bb);
                         let c = if *val < 0 {
                             emit_int_const(val.unsigned_abs(), true, IntType::I128)
@@ -8416,7 +8893,7 @@ impl<'a> CGenerator<'a> {
                     );
                     let scr = self.val_expr(*scrutinee);
                     writeln!(self.out, "    switch ({scr}) {{").unwrap();
-                    for (val, bb) in cases {
+                    for (val, bb) in &cases {
                         let lbl = self.target_label(*bb);
                         if is_unsigned {
                             writeln!(self.out, "        case {val}ULL: goto {lbl};").unwrap();
@@ -8426,7 +8903,9 @@ impl<'a> CGenerator<'a> {
                             writeln!(self.out, "        case {val}LL: goto {lbl};").unwrap();
                         }
                     }
-                    if def_fall {
+                    if self.has_all_cases(bb) {
+                        writeln!(self.out, "        default: KR_NEVER;").unwrap();
+                    } else if def_fall {
                         writeln!(self.out, "        default: break;").unwrap();
                     } else {
                         writeln!(self.out, "        default: goto {def_lbl};").unwrap();
@@ -8653,6 +9132,7 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
             let cname = c_fn_name(&f.name);
             let (fn_ct, value_ct) = (self.c_type(&f.params[0].2), self.c_type(&f.params[1].2));
             let result_ct = self.c_type(result);
+            let none;
             let (none, some) = if is_nullable_pointer(&ret_ty) {
                 ("return NULL;", "return _c.result;".to_string())
             } else if self.is_opt_boxed(&ret_ty) {
@@ -8663,7 +9143,8 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 );
                 ("return NULL;", some)
             } else {
-                ("{ _res.is_some = false; return _res; }", "_res.is_some = true;\n    _res.val = _c.result;\n    return _res;".into())
+                none = format!("{{ {} return _res; }}", self.put_none(&ret_ty, "_res"));
+                (none.as_str(), format!("{}\n    return _res;", self.put_some(&ret_ty, "_res", "_c.result")))
             };
             let result_here = if none.contains("_res") { format!("    {ret_ct} _res;\n    memset(&_res, 0, sizeof(_res));\n") } else { String::new() };
             writeln!(
@@ -8698,15 +9179,20 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 .to_string(),
             "std/os::env" => format!(
                 "\
+    {ret_ct} _res;
     bool _found = false;
     KrStr _val = {{ NULL, 0, 0 }};
     int _err = kr_env_get(v{}, &_found, &_val);
     if (_err != 0 || !_found) {{
         kr_str_drop(&_val);
-        return ({ret_ct}){{ false, {{ NULL, 0, 0 }} }};
+        {}
+        return _res;
     }}
-    return ({ret_ct}){{ true, _val }};",
-                p(0)
+    {}
+    return _res;",
+                p(0),
+                self.put_none(&ret_ty, "_res"),
+                self.put_some(&ret_ty, "_res", "_val")
             ),
             "std/os::env_all" => format!(
                 "\
@@ -8766,9 +9252,10 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
         return _res;
     }}
     _res.is_ok = true;
-    _res.u.ok.is_some = _got;
-    _res.u.ok.val = _line;
-    return _res;"
+    if (_got) {{ {} }} else {{ {} }}
+    return _res;",
+                self.put_some(&Type::Optional(Box::new(Type::Str)), "_res.u.ok", "_line"),
+                self.put_none(&Type::Optional(Box::new(Type::Str)), "_res.u.ok")
             ),
             "std/os::read_line_max" => format!(
                 "\
@@ -8783,10 +9270,11 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
         return _res;
     }}
     _res.is_ok = true;
-    _res.u.ok.is_some = _got;
-    _res.u.ok.val = _line;
+    if (_got) {{ {} }} else {{ {} }}
     return _res;",
-                p(0)
+                p(0),
+                self.put_some(&Type::Optional(Box::new(Type::Str)), "_res.u.ok", "_line"),
+                self.put_none(&Type::Optional(Box::new(Type::Str)), "_res.u.ok")
             ),
             "std/os::eprint" => format!(
                 "\
@@ -8812,13 +9300,11 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 "\
     KrStrView _text = {{ v{p}, strlen((const char*)v{p}) }};
     {ret_ct} _res;
-    memset(&_res, 0, sizeof(_res));
-    if (kr_utf8_valid(_text)) {{
-        _res.is_some = true;
-        _res.val = kr_str_from_view(_text);
-    }}
+    if (kr_utf8_valid(_text)) {{ {some} }} else {{ {none} }}
     return _res;",
-                p = p(0)
+                p = p(0),
+                some = self.put_some(&ret_ty, "_res", "kr_str_from_view(_text)"),
+                none = self.put_none(&ret_ty, "_res")
             ),
             "std/c::read_bytes" => format!(
                 "\
@@ -8998,7 +9484,7 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     /* `FileKind` has the same order as `KrFsKind`. */
     _Static_assert(KR_FS_FILE == 0 && KR_FS_FOLDER == 1 && KR_FS_LINK == 2 && KR_FS_OTHER == 3, \"FileKind\");
     _res.is_ok = true;
-    _res.u.ok.f_kind.tag = (int32_t)_info.kind;
+    _res.u.ok.f_kind.tag = (uint8_t)_info.kind;
     _res.u.ok.f_size = (int64_t)_info.size;
     _res.u.ok.f_modified_ms = _info.modified_ms;
     _res.u.ok.f_mode = _info.mode;
@@ -9516,7 +10002,15 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
 
             // ---- std/encoding and std/hash ----
             name if name.starts_with("std/encoding::") || name.starts_with("std/hash::") => {
-                let Some(body) = std_bytes_body(name, &ret_ct, &p) else {
+                let bytes = "(KrList_u8){ _out.ptr, _out.len, _out.cap }";
+                let bytes_or_none = match &ret_ty {
+                    Type::Optional(_) => {
+                        let (some, none) = (self.put_some(&ret_ty, "_res", bytes), self.put_none(&ret_ty, "_res"));
+                        format!("    {ret_ct} _res;\n    if (_ok) {{ {some} }} else {{ {none} }}\n    return _res;")
+                    }
+                    _ => String::new(),
+                };
+                let Some(body) = std_bytes_body(name, &ret_ct, &bytes_or_none, &p) else {
                     return false;
                 };
                 body
@@ -9945,10 +10439,10 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     format!(
                         "\
 {send}    {ret_ct} _res;
-    _res.is_some = _sent != KR_CHANNEL_OK;
-    if (_res.is_some) _res.val = v{0};
+    if (_sent != KR_CHANNEL_OK) {{ {} }} else {{ {} }}
     return _res;",
-                        p(1)
+                        self.put_some(&ret_ty, "_res", &format!("v{}", p(1))),
+                        self.put_none(&ret_ty, "_res")
                     )
                 }
             }
@@ -9977,13 +10471,12 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     format!(
                         "\
     {ret_ct} _res;
-    memset(&_res, 0, sizeof(_res));
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
-    if (_ch != NULL && kr_channel_take(_ch, &_res.val, {timeout}) == KR_CHANNEL_OK) {{
-        _res.is_some = true;
-    }}
+    if (_ch != NULL && kr_channel_take(_ch, &_res.val, {timeout}) == KR_CHANNEL_OK) {{ {1} }} else {{ {2} }}
     return _res;",
-                        p(0)
+                        p(0),
+                        self.has_value(&ret_ty, "_res"),
+                        self.put_none(&ret_ty, "_res")
                     )
                 }
             }
@@ -10630,17 +11123,11 @@ fn sent_or_error(ret_ct: &str, call: &str) -> String {
 }
 
 /// The body of a function from `std/encoding` or `std/hash`. `None` if it is written in Kraken.
-fn std_bytes_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<String> {
+/// `bytes_or_none` is the end of one that gives a `[u8]?`, after `_out` and `_ok` are set.
+fn std_bytes_body(name: &str, ret_ct: &str, bytes_or_none: &str, p: &dyn Fn(usize) -> usize) -> Option<String> {
     let view = |i: usize| format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(i));
     // It returns false for a text that it doesn't accept.
-    let decoded = |call: &str| {
-        format!(
-            "\
-    KrStr _out;
-    if (!{call}) return ({ret_ct}){{ false, {{ NULL, 0, 0 }} }};
-    return ({ret_ct}){{ true, {{ _out.ptr, _out.len, _out.cap }} }};"
-        )
-    };
+    let decoded = |call: &str| format!("    KrStr _out;\n    const bool _ok = {call};\n{bytes_or_none}");
     Some(match name {
         "std/encoding::encode_hex" => format!("    return kr_hex_encode({});", view(0)),
         "std/encoding::encode_base64" => format!("    return kr_base64_encode({}, false);", view(0)),
@@ -12364,7 +12851,7 @@ fn plan_loop_outline(
         }
         targets.clear();
         term_targets(&bb.term, &mut targets);
-        for &t in &targets {
+        for &t in targets.iter().filter(|t| targeted_bbs.contains(t)) {
             if body_set.contains(&t) {
                 internal_targeted_bbs.insert(t);
             } else {
