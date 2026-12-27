@@ -527,7 +527,7 @@ impl Loader<'_> {
                             _ => None,
                         })
                         .collect();
-                    let own_name = manifest.entry.is_none().then_some(manifest.name);
+                    let own_name = manifest.entry.is_none().then(|| manifest.word());
                     return Some(Above { top: manifest.top, module: prefix.join("/"), own_name });
                 }
             }
@@ -686,8 +686,8 @@ impl Loader<'_> {
         let path = &import.path;
         let name = &path.name;
         if let Some(mut problem) = wrong_path(path) {
-            if self.is_own_library(name, own) {
-                problem.help = Some(format!("change `name` in `{}` to `{}`", manifest::FILE, manifest::possible_word(name)));
+            if let Some(help) = self.help_with_library(name, own) {
+                problem.help = Some(help);
             }
             return Err(Box::new(match name.strip_suffix(".kr") {
                 Some(module) => self.without_kr(problem, module, own),
@@ -756,14 +756,24 @@ impl Loader<'_> {
         }
     }
 
-    /// Whether this file is next to the code of a library with this name, such as in `examples/`.
-    fn is_own_library(&mut self, name: &str, own: usize) -> bool {
-        let is_outside = self.places[own].home == Home::Project && self.project.own_name.is_none();
-        if is_outside {
-            self.look_for_libraries();
+    /// What to write for a library whose name can't be used like this.
+    fn help_with_library(&mut self, name: &str, own: usize) -> Option<String> {
+        let home = self.places[own].home;
+        if home == Home::Std {
+            return None;
         }
-        // A library in `kraken.toml` can't have a name that is no word.
-        is_outside && self.project.words.contains_key(name)
+        self.look_for_libraries();
+        let words = match home {
+            Home::Library(library) => &self.project.libraries[library].words,
+            _ => &self.project.words,
+        };
+        let word = manifest::word_of(name);
+        if !words.contains_key(&word) {
+            return None;
+        }
+        // Only the own library of an example can have a name that is no word, such as `fn`.
+        let is_possible = manifest::wrong_word(&word).is_none();
+        Some(if is_possible { format!("write `\"{word}\"`") } else { format!("change `name` in `{}` to `{}`", manifest::FILE, manifest::possible_word(name)) })
     }
 
     /// The place that `path` leads to if it is imported in this home. There may be nothing.

@@ -743,7 +743,8 @@ fn a_lock_that_does_not_fit() {
         (start.to_string(), "doesn't have github.com/ada/colors 1.4.0"),
         (lock.replace("1.4.0", "1.5.0"), "doesn't have github.com/ada/colors 1.4.0"),
         (lock.replace("github.com/ada", "ssh://git@github.com/ada"), "`kraken.lock` has another address for github.com/ada/colors"),
-        (format!("{lock}built = false\n"), "is used in this program, but `kraken.lock` says something else"),
+        (format!("{lock}built = false\n"), "this line doesn't belong here"),
+        (format!("{}built = false\n", lock.replace("uses = []\n", "")), "is used in this program, but `kraken.lock` says something else"),
         (format!("{lock}missing = true\n"), "github.com/ada/colors has no version 1.4.0"),
         (lock.replace("format = 1", "format = 2"), "this file was made by a newer Kraken"),
         (String::new(), "this has to be `format = 1`"),
@@ -997,7 +998,7 @@ fn add_that_does_not_work() {
     computer.git("github.com/ada/empty", "init --quiet");
     computer.publish("github.com/ada/none", "1.0.0", "", &[("src/b.kr", "")]);
     computer.git("github.com/ada/none", "tag --delete v1.0.0");
-    for (folder, name) in [("dashes", "my-colors"), ("std", "std"), ("word", "fn"), ("src/inner", "inner")] {
+    for (folder, name) in [("std", "std"), ("word", "fn"), ("src/inner", "inner")] {
         computer.write(&format!("shop/{folder}/kraken.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nkraken = \"{THIS}\"\n"));
         computer.write(&format!("shop/{folder}/src/c.kr"), "pub fn n() -> int { return 1 }\n");
     }
@@ -1028,7 +1029,6 @@ fn add_that_does_not_work() {
         ("add github.com/ada/worse", "github.com/ada/names has no version 7.0.0, which github.com/ada/worse 1.0.0 needs"),
         ("add github.com/ada/next", "the library `github.com/ada/next` needs Kraken 9.0"),
         ("add ../next", "the library `../next` needs Kraken 9.0"),
-        ("add ./dashes", "give it another name here: `kraken add ./dashes --as my_colors`"),
         ("add ./std", "give it another name here: `kraken add ./std --as my_std`"),
         ("add ./word", "give it another name here: `kraken add ./word --as my_fn`"),
         ("add ./src/inner", "the library `inner` can't be inside of `src`"),
@@ -1072,14 +1072,20 @@ fn add_that_does_not_work() {
     assert_eq!(computer.read("shop/kraken.toml"), toml);
     fs::remove_dir(shop.join("kraken.lock")).expect("is there");
 
-    // Written in a way that no line fits into.
+    // Written in a way that has no line for each library.
     let inline = "dependencies = { colors = { git = \"github.com/ada/colors\", version = \"1.0.0\" } }\n";
     computer.write("shop/kraken.toml", &format!("{inline}{SHOP}"));
-    for (args, message) in [("add github.com/ada/names", "`names = { git = \"github.com/ada/names\", version = \"1.1.0\" }`"), ("remove colors", "remove the line by hand")] {
-        computer.kraken(args).says(&["is written in a way that this command can't change", message]);
-        assert_eq!(computer.read("shop/kraken.toml"), format!("{inline}{SHOP}"));
-    }
-    computer.kraken("update colors").is("added github.com/ada/colors 1.2.0\nadded github.com/ada/names 1.0.0\n");
+    let with_names = inline.replace(" } }", " }, names = { git = \"github.com/ada/names\", version = \"1.1.0\" } }");
+    computer.kraken("add github.com/ada/names").is("added github.com/ada/colors 1.0.0\nadded github.com/ada/names 1.1.0\n`import \"names\"` leads to it\n");
+    assert_eq!(computer.read("shop/kraken.toml"), format!("{with_names}{SHOP}"));
+    computer.kraken("remove names").is("removed github.com/ada/names 1.1.0\n");
+    assert_eq!(computer.read("shop/kraken.toml"), format!("{inline}{SHOP}"));
+    let mixed = "dependencies = { colors.git = \"github.com/ada/colors\", x.path = \"../paint\", colors.version = \"1.0.0\" }\n";
+    computer.write("shop/kraken.toml", &format!("{mixed}{SHOP}"));
+    computer.kraken("remove colors").says(&["is written in a way that this command can't change", "remove the line by hand"]);
+    assert_eq!(computer.read("shop/kraken.toml"), format!("{mixed}{SHOP}"));
+    computer.write("shop/kraken.toml", &format!("{inline}{SHOP}"));
+    computer.kraken("update colors").is("added github.com/ada/names 1.0.0\nchanged github.com/ada/colors from 1.0.0 to 1.2.0\n");
     assert_eq!(computer.read("shop/kraken.toml"), format!("{inline}{SHOP}").replace("1.0.0", "1.2.0"));
 }
 
@@ -1144,6 +1150,12 @@ fn add_a_folder() {
         Said::of(command.args(["add", path]).output().expect("starts kraken")).is("`import \"paint\"` leads to it\n");
         assert_eq!(computer.read("shop/kraken.toml"), expected);
     }
+    // A `-` in the name of a library is a `_` in programs.
+    computer.write("libs/dash/kraken.toml", &format!("[package]\nname = \"my-dash\"\nversion = \"1.0.0\"\nkraken = \"{THIS}\"\n"));
+    computer.write("libs/dash/src/d.kr", "");
+    computer.kraken("add ../libs/dash").is("`import \"my_dash\"` leads to it\n");
+    assert_eq!(computer.read("shop/kraken.toml"), format!("{expected}my_dash = {{ path = \"../libs/dash\" }}\n"));
+    computer.kraken("remove my_dash").is("");
     let full = computer.0.join("libs/paint").display().to_string();
     computer.kraken(&format!("add {full}")).says(&["`paint` is there already"]);
     computer.kraken("run").is("2\n");

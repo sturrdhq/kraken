@@ -2,11 +2,10 @@
 //!
 //! TOML has many ways to write the same, so whoever calls this reads the new text again and compares.
 
-use super::{Made, Table, Value, parse};
+use super::{Entry, Made, Table, Value, parse};
 use crate::span::Span;
 
-/// Adds `word = value` to `[dependencies]`. None if that is written in a way without a place for one more line, such as
-/// `dependencies = {}`.
+/// Adds `word = value` to `[dependencies]`, or to what stands there in place of it. None if there is no place for it.
 pub fn add(text: &str, word: &str, value: &str) -> Option<String> {
     let (toml, _) = parse(text);
     let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -16,7 +15,15 @@ pub fn add(text: &str, word: &str, value: &str) -> Option<String> {
             (line_end(text, last_line(text, &toml, i).max(toml[i].key.end)), line)
         }
         // One that is only there because of `[dependencies.colors]` can still get its own header.
-        Some(&Value::Table(i)) if toml[i].made != Made::Around => return None,
+        // `dependencies.colors = ..` only works above the first header.
+        Some(&Value::Table(i)) if toml[i].made == Made::Dots => (line_end(text, last_line(text, &toml, i)), format!("dependencies.{line}")),
+        Some(&Value::Inline(i)) => {
+            let new = match last_line(text, &toml, i) {
+                0 => (toml[0].get("dependencies")?.span, format!("{{ {word} = {value} }}")),
+                last => (Span::new(last, last), format!(", {word} = {value}")),
+            };
+            return Some(replaced(text, new.0, &new.1));
+        }
         None | Some(Value::Table(_)) => {
             let space = if text.trim().is_empty() || text.ends_with(&format!("{end}{end}")) { "" } else { end };
             (text.len(), format!("{space}[dependencies]{end}{line}"))
@@ -28,10 +35,14 @@ pub fn add(text: &str, word: &str, value: &str) -> Option<String> {
     Some(format!("{before}{missing_end}{line}{after}"))
 }
 
-/// Removes a library, with every line that belongs to it. None if it has no lines of its own.
+/// Removes a library, with every line that belongs to it. None if that isn't possible without changing others.
 pub fn remove(text: &str, word: &str) -> Option<String> {
     let (toml, _) = parse(text);
-    let Value::Table(all) = toml[0].get("dependencies")?.value else { return None };
+    let all = match toml[0].get("dependencies")?.value {
+        Value::Table(all) => all,
+        Value::Inline(all) => return remove_inside(text, &toml, all, word),
+        _ => return None,
+    };
     let entry = toml[all].get(word)?;
     let mut lines = Vec::new();
     match entry.value {
@@ -55,6 +66,28 @@ pub fn remove(text: &str, word: &str) -> Option<String> {
     Some(new)
 }
 
+/// Removes a library from `{ colors = .., names = .. }`.
+fn remove_inside(text: &str, toml: &[Table], all: usize, word: &str) -> Option<String> {
+    let mut entries: Vec<&Entry> = toml[all].entries.iter().collect();
+    entries.sort_by_key(|entry| entry.key.start);
+    let at = entries.iter().position(|entry| entry.name == word)?;
+    // The parts of `colors.git = ..` and `colors.version = ..` can have others between them.
+    if entries.iter().any(|entry| matches!(entry.value, Value::Table(_))) {
+        return None;
+    }
+    let here = entries[at];
+    let gone = match (entries.get(at + 1), at.checked_sub(1)) {
+        (Some(next), _) => Span::new(here.key.start, next.key.start),
+        (None, Some(before)) => Span::new(entries[before].span.end, here.span.end),
+        (None, None) => return Some(replaced(text, toml[0].get("dependencies")?.span, "{}")),
+    };
+    Some(replaced(text, gone, ""))
+}
+
+fn replaced(text: &str, span: Span, new: &str) -> String {
+    format!("{}{new}{}", &text[..span.start], &text[span.end..])
+}
+
 /// Writes another version for a library from git.
 pub fn set_version(text: &str, word: &str, version: &str) -> Option<String> {
     let (toml, _) = parse(text);
@@ -63,7 +96,7 @@ pub fn set_version(text: &str, word: &str, version: &str) -> Option<String> {
         _ => None,
     };
     let span = toml[inside(inside(0, "dependencies")?, word)?].get("version")?.span;
-    Some(format!("{}\"{version}\"{}", &text[..span.start], &text[span.end..]))
+    Some(replaced(text, span, &format!("\"{version}\"")))
 }
 
 /// Where the last value ends that is written below the header of this table, before the next header.
@@ -111,9 +144,17 @@ mod tests {
             assert_eq!(with(before).as_deref(), Some(after), "{before}");
             assert!(parse(&format!("{PACKAGE}{after}")).1.is_none(), "{after}");
         }
-        for text in ["dependencies = {}\n", "dependencies.b.path = 'b'\n", "dependencies = 5\n"] {
-            assert_eq!(add(text, "c", "1"), None, "{text}");
+        for (before, after) in [
+            ("dependencies = {} # x\n[a]\n", "dependencies = { c = 1 } # x\n[a]\n"),
+            ("dependencies = { b = { path = '}' } }", "dependencies = { b = { path = '}' }, c = 1 }"),
+            ("dependencies = {b.git='x', b.version='1'}", "dependencies = {b.git='x', b.version='1', c = 1}"),
+            ("dependencies.b.path = 'b' # x\nx = 1\n[a]\n", "dependencies.b.path = 'b' # x\ndependencies.c = 1\nx = 1\n[a]\n"),
+            ("dependencies.b = { path = 'b' }", "dependencies.b = { path = 'b' }\ndependencies.c = 1\n"),
+        ] {
+            assert_eq!(add(before, "c", "1").as_deref(), Some(after), "{before}");
+            assert!(parse(after).1.is_none(), "{after}");
         }
+        assert_eq!(add("dependencies = 5\n", "c", "1"), None);
     }
 
     #[test]
@@ -130,7 +171,15 @@ mod tests {
         ] {
             assert_eq!(remove(before, "b").as_deref(), Some(after), "{before}");
         }
-        assert_eq!(remove("dependencies = { b = 1 }", "b"), None);
+        for (before, after) in [
+            ("dependencies = { b = 1 } # x\n", "dependencies = {} # x\n"),
+            ("dependencies = { b = { x = 1 }, c = 2 }", "dependencies = { c = 2 }"),
+            ("dependencies = { a = 1 , b = 2 }", "dependencies = { a = 1 }"),
+            ("dependencies = { a = 1, b = 2, c = 3 }", "dependencies = { a = 1, c = 3 }"),
+        ] {
+            assert_eq!(remove(before, "b").as_deref(), Some(after), "{before}");
+        }
+        assert_eq!(remove("dependencies = { b.git = 1, c = 2, b.version = 3 }", "b"), None);
         assert_eq!(remove("[dependencies]\na = 1\n", "b"), None);
     }
 

@@ -284,6 +284,20 @@ ok: examples/show.kr (1 struct, 0 enums, 5 functions)
 $ colors lint
 6 files checked, no problems
 
+=== a_name_with_a_minus
+--- colors/kraken.toml
+[package]
+name = "my-colors"
+version = "1.4.0"
+kraken = "0.3"
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/examples/show.kr
+import "my_colors"
+fn main() { print(my_colors.red()) }
+$ colors run examples/show.kr
+31
+
 === hidden_files_in_its_own_folder
 --- colors/kraken.toml
 library colors

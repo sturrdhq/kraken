@@ -48,11 +48,11 @@ pub fn add(project: &Manifest, typed: &str, word: Option<&str>, allowed: &Allowe
         let library = manifest::load_library(manifest::path_of(&project.root, written), word.unwrap_or(typed))?;
         // Another name would not help here.
         if folder.starts_with(manifest::SOURCES) {
-            return Err(wrong(format!("the library `{}` can't be inside of `{}`", word.unwrap_or(&library.name), manifest::SOURCES), None));
+            return Err(wrong(format!("the library `{}` can't be inside of `{}`", word.unwrap_or(&library.word()), manifest::SOURCES), None));
         }
         // A `'` starts a text in which nothing else has a meaning.
         let quote = if written.contains(['"', '\\']) { '\'' } else { '"' };
-        (library.name, From::Folder(library.root), format!("{{ path = {quote}{written}{quote} }}"))
+        (library.word(), From::Folder(library.root), format!("{{ path = {quote}{written}{quote} }}"))
     } else {
         let (address, version) = versions::split(typed);
         let address = Address::typed(address).map_err(|why| {
@@ -94,8 +94,8 @@ pub fn add(project: &Manifest, typed: &str, word: Option<&str>, allowed: &Allowe
         return Err(wrong(message, other_word().filter(|_| !is_same)));
     }
     let is_library = project.entry.is_none();
-    if is_library && project.name.eq_ignore_ascii_case(word) {
-        return Err(wrong(format!("`{}` is the name of this library itself", project.name), other_word()));
+    if is_library && project.word().eq_ignore_ascii_case(word) {
+        return Err(wrong(format!("`{}` is the name of this library itself", project.word()), other_word()));
     }
     let is_taken = |name: &str| name.eq_ignore_ascii_case(word) || !is_library && name.strip_suffix(".kr").is_some_and(|name| name.eq_ignore_ascii_case(word));
     let mut own = fs::read_dir(manifest::here(&project.top)).into_iter().flatten().flatten().map(|entry| entry.file_name());

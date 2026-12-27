@@ -585,10 +585,10 @@ fn uses(project: &Manifest, found: Found, old: &[Locked], allowed: &Allowed) -> 
     Err(Problem::Other { code: "library-reach", file: path.display().to_string(), message, help: Some(help) })
 }
 
-/// What a library calls itself.
+/// What a library is called if nobody gives it another name.
 pub fn name_of(folder: PathBuf, files: &Files, word: &str) -> Result<String, Problem> {
     let text = text_of(files, manifest::FILE).map_err(|why| problem("library-files", &folder, why))?;
-    manifest::read_from_git(folder, text, word).map(|manifest| manifest.name)
+    manifest::read_from_git(folder, text, word).map(|manifest| manifest.word())
 }
 
 fn text_of<'a>(files: &'a Files, path: &str) -> Result<&'a str, String> {

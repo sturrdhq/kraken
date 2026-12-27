@@ -45,13 +45,18 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// What a library is called in `import`, if nobody gives it another name.
+    pub fn word(&self) -> String {
+        word_of(&self.name)
+    }
+
     /// The project for a file that is in the folder of a library, but not in `src`, such as `examples/show.kr`. It uses the
     /// library as every program does, by its name. For all other files, it is this project itself.
     pub fn for_file(mut self, is_in_library: bool) -> Manifest {
         if self.entry.is_some() || is_in_library {
             return self;
         }
-        self.dependencies.push(Dependency { name: self.name.clone(), from: From::Folder(self.root.clone()), span: Span::new(0, 0) });
+        self.dependencies.push(Dependency { name: self.word(), from: From::Folder(self.root.clone()), span: Span::new(0, 0) });
         self.entry = Some(PathBuf::new());
         self
     }
@@ -439,6 +444,11 @@ fn short(path: &Path) -> PathBuf {
     if id(&out) == id(path) { out } else { path.to_path_buf() }
 }
 
+/// The name of a library can have a `-`, as `my-colors`. In a program, that would be a minus, so there it is `my_colors`.
+pub fn word_of(name: &str) -> String {
+    name.replace('-', "_")
+}
+
 /// What is wrong with this word for a library, and what to write instead.
 pub fn wrong_word(word: &str) -> Option<(String, Option<String>)> {
     if word == "std" || word == "main" {
@@ -560,7 +570,7 @@ impl<'a> Reader<'a> {
             self.wrong("invalid-name", err, span);
         }
         if self.is_library {
-            self.check_own_name(root, name, &dependencies);
+            self.check_own_name(root, &word_of(name), &dependencies);
         }
         Some(Settings {
             name,
