@@ -821,6 +821,10 @@ impl<'a> CGenerator<'a> {
         for e in &module.enums {
             enums_by_name.insert(e.name.clone(), e);
         }
+        let waits_in_c = match crashes::starts_tasks(module, registry) {
+            true => crashes::called_by_c_that_wait(module, registry),
+            false => HashMap::new(),
+        };
         let mut cg = Self {
             module,
             registry,
@@ -833,12 +837,9 @@ impl<'a> CGenerator<'a> {
             structs_by_name,
             enums_by_name,
             in_one_file: HashSet::new(),
-            waits_in_c: match crashes::starts_tasks(module, registry) {
-                true => crashes::called_by_c_that_wait(module, registry),
-                false => HashMap::new(),
-            },
-            called_again_by_c: crashes::called_again_by_c(module, registry),
-            freed_while_it_runs: crashes::freed_while_it_runs(module, registry),
+            called_again_by_c: crashes::called_again_by_c(module, registry, &waits_in_c),
+            freed_while_it_runs: crashes::freed_while_it_runs(module, registry, &waits_in_c),
+            waits_in_c,
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
             gaps: RefCell::default(),
@@ -945,6 +946,17 @@ impl<'a> CGenerator<'a> {
 
     fn uses_std_sync(&self) -> bool {
         self.uses_std_module("std/sync::") || self.module.functions.iter().any(IrFunction::starts_task)
+    }
+
+    /// What the runtime has to know before all of its parts, if a task can wait in a function that C calls.
+    fn emit_called_by_c(&mut self) {
+        if self.waits_in_c.is_empty() {
+            return;
+        }
+        self.out.push_str(CALLED_BY_C);
+        if !self.freed_while_it_runs.is_empty() && !self.registry.counted.is_empty() {
+            self.out.push_str("#define KR_CLOSURE_C_FREES 1\n");
+        }
     }
 
     /// The part of the runtime for closures that are kept, if the program has any.
@@ -1103,9 +1115,7 @@ impl<'a> CGenerator<'a> {
         self.out.push_str("#ifndef KR_SHARED_H\n#define KR_SHARED_H\n");
         if self.crashes.is_some() {
             self.out.push_str(CLEANS_UP);
-            if !self.waits_in_c.is_empty() {
-                self.out.push_str(CALLED_BY_C);
-            }
+            self.emit_called_by_c();
         }
         self.out.push_str(runtime_header_prefix);
         if self.check_overflow {
@@ -1306,9 +1316,7 @@ impl<'a> CGenerator<'a> {
         }
         if self.crashes.is_some() {
             self.out.push_str(CLEANS_UP);
-            if !self.waits_in_c.is_empty() {
-                self.out.push_str(CALLED_BY_C);
-            }
+            self.emit_called_by_c();
         }
         self.out.push_str(KRAKEN_RUNTIME_H);
         if self.check_overflow {
@@ -2054,6 +2062,7 @@ impl<'a> CGenerator<'a> {
             ConstVal::Int(mag, neg, it) => emit_int_const(*mag, *neg, *it),
             ConstVal::Float(v, ft) => emit_float_const(*v, *ft),
             ConstVal::Char(ch) => format!("((uint32_t){}u)", *ch as u32),
+            ConstVal::InC => unreachable!("clang has given the value"),
             ConstVal::Bool(b) => {
                 if *b {
                     "true".into()
@@ -10399,7 +10408,10 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
     fn emit_way_from_c(&mut self, f: &IrFunction) {
         // C can give the same pointer twice, so nothing here may count on it.
         let sig = self.fn_sig_string(f).replace("* restrict v", "* v");
-        writeln!(self.out, "{sig} {{").unwrap();
+        let can_be_freed =
+            self.freed_while_it_runs.contains(&f.name[..]) && f.params.iter().any(|(_, _, ty)| self.is_counted(ty));
+        let mark = if can_be_freed { "KR_CLOSURE_RUNS " } else { "" };
+        writeln!(self.out, "{mark}{sig} {{").unwrap();
         let (hold, let_go) = match f.is_kept_by_c() && self.waits_in_c.contains_key(&f.name[..]) {
             true => ("    KrHeld held = kr_c_hold();\n", "    kr_c_let_go(held);\n"),
             false => ("", ""),
@@ -10534,8 +10546,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
                 };
                 // C can free it while it runs. Then it closes after that. `outer` is a variable of its own, so that it can
                 // stay in a register: in `run`, each call would have to wait for the memory of the last one.
-                let is_freed = self.is_counted(ty) && self.freed_while_it_runs.contains(&f.name[..]);
-                let (own, end) = match is_freed {
+                let (own, end) = match can_be_freed {
                     true => (
                         format!(
                             "    KrClosureRun* const outer = kr_closure_runs;\n    KrClosureRun run = {{{value}, outer, 0}};\n    \

@@ -967,7 +967,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
     for item in &program.items {
         match item {
             Item::Struct(s) => {
-                if let Some(def) = registry.structs.get(&s.name.name).filter(|_| !s.is_c) {
+                if let Some(def) = registry.structs.get(&s.name.name).filter(|_| s.c.is_none()) {
                     structs.push(IrStruct {
                         name: def.name.clone(),
                         fields: def
@@ -4565,6 +4565,7 @@ impl<'a> FnLowerer<'a> {
                                 value: IrConst::Bool(*b),
                             });
                         }
+                        ConstVal::InC => unreachable!("clang has given the value of `{name}`"),
                         ConstVal::StrView(_)
                         | ConstVal::Array { .. }
                         | ConstVal::ArrayRepeat { .. } => {
@@ -5041,6 +5042,7 @@ impl<'a> FnLowerer<'a> {
                     ConstVal::Bool(b) => Some((Type::Bool, IrConst::Bool(*b))),
                     ConstVal::StrView(s) => Some((Type::StrView, IrConst::StrView(s.clone()))),
                     ConstVal::Array { .. } | ConstVal::ArrayRepeat { .. } => None,
+                    ConstVal::InC => unreachable!("clang has given the value of `{name}`"),
                 }
             }
             _ => None,
@@ -5757,7 +5759,10 @@ impl<'a> FnLowerer<'a> {
             self.lower_expr(scrutinee, None)?
         };
         let scr_id = self.behind_optional_pointer(scr_id);
-        let has_values = || arms.iter().flat_map(WhenArm::patterns).any(|p| matches!(p, Pattern::Literal { lit, .. } if *lit != Literal::None));
+        let has_values = || arms.iter().flat_map(WhenArm::patterns).any(|p| match p {
+            Pattern::Literal { lit, .. } => *lit != Literal::None,
+            _ => p.constant().is_some_and(|name| self.registry.consts.contains_key(name)),
+        });
         let scr_id = match self.locals[scr_id].ty.clone() {
             Type::Optional(inner) if has_values() => self.optional_to_compare(scr_id, *inner),
             _ => self.value_to_compare(scr_id),
@@ -5781,6 +5786,15 @@ impl<'a> FnLowerer<'a> {
         } else if let Some((local, path)) = self.moved_field(scrutinee) {
             come_back = self.moved_parts.known_flag(local, &path).map(|flag| (flag, false));
         }
+
+        // The value to compare with, for a literal and for a constant.
+        let consts = &self.registry.consts;
+        let value_in = |pattern: &Pattern| match pattern {
+            Pattern::Literal { neg, lit, .. } => Some((*neg, lit.clone())),
+            _ if enum_name.is_none() => consts.get(pattern.constant()?)?.value.as_literal(),
+            _ => None,
+        };
+        let values: Vec<Option<(bool, Literal)>> = arms.iter().flat_map(WhenArm::patterns).map(value_in).collect();
 
         // Enum or integer switch uses `SwitchTag`; float/string/optional uses sequential `if` chain.
         let use_switch = enum_name.is_some() || scr_ty.is_int() || scr_ty == Type::Bool || scr_ty == Type::Char;
@@ -5817,7 +5831,20 @@ impl<'a> FnLowerer<'a> {
 
             let mut cases = Vec::new();
             let mut default_bb = unreachable_bb;
-            for (pattern, &bb) in arms.iter().flat_map(WhenArm::patterns).zip(entries.iter().flatten()) {
+            for ((pattern, value), &bb) in
+                arms.iter().flat_map(WhenArm::patterns).zip(&values).zip(entries.iter().flatten())
+            {
+                if let Some((neg, literal)) = value {
+                    let key = match literal {
+                        Literal::Int { value, .. } if *neg => -(*value as i128),
+                        Literal::Int { value, .. } => *value as i128,
+                        Literal::Bool(b) => i128::from(*b),
+                        Literal::Char(c) => *c as i128,
+                        _ => 0,
+                    };
+                    cases.push((key, bb));
+                    continue;
+                }
                 match pattern {
                     // The arms after it never run, as with texts.
                     Pattern::Wildcard(_) => {
@@ -5832,21 +5859,7 @@ impl<'a> FnLowerer<'a> {
                             cases.push((vidx as i128, bb));
                         }
                     }
-                    Pattern::Literal { neg, lit, .. } => {
-                        let key = match lit {
-                            Literal::Int { value, .. } => {
-                                if *neg {
-                                    -(*value as i128)
-                                } else {
-                                    *value as i128
-                                }
-                            }
-                            Literal::Bool(b) => i128::from(*b),
-                            Literal::Char(c) => *c as i128,
-                            _ => 0,
-                        };
-                        cases.push((key, bb));
-                    }
+                    Pattern::Literal { .. } => unreachable!("it has a value"),
                 }
             }
             self.terminate(IrTerm::SwitchTag {
@@ -5856,13 +5869,14 @@ impl<'a> FnLowerer<'a> {
             });
         } else {
             // Sequential comparison dispatch for floats, strings, optionals.
-            for (pattern, &arm_bb) in arms.iter().flat_map(WhenArm::patterns).zip(entries.iter().flatten()) {
-                match pattern {
-                    Pattern::Wildcard(_) => {
+            let patterns = arms.iter().flat_map(WhenArm::patterns).zip(&values);
+            for ((pattern, value), &arm_bb) in patterns.zip(entries.iter().flatten()) {
+                match (pattern, value) {
+                    (Pattern::Wildcard(_), _) => {
                         self.terminate(IrTerm::Jump(arm_bb));
                         break;
                     }
-                    Pattern::Literal { neg, lit, .. } => {
+                    (_, Some((neg, lit))) => {
                         let next_test_bb = self.new_block();
                         let cond = if matches!(lit, Literal::None) {
                             let is_some = self.new_local("_is_some", Type::Bool);
@@ -5897,9 +5911,7 @@ impl<'a> FnLowerer<'a> {
                         });
                         self.switch_to(next_test_bb);
                     }
-                    Pattern::Variant { .. } => {
-                        self.terminate(IrTerm::Jump(arm_bb));
-                    }
+                    (_, None) => self.terminate(IrTerm::Jump(arm_bb)),
                 }
             }
             if !self.terminated {
@@ -6511,7 +6523,7 @@ impl<'a> FnLowerer<'a> {
                         KeptForC { way, value, free: None }
                     }
                     None => {
-                        let frees = parts.iter().any(|part| *part == CParam::Free { of: *i });
+                        let frees = parts.contains(&CParam::Free { of: *i });
                         self.lower_kept_for_c(&arg.value, wanted, *at, frees)?
                     }
                 };

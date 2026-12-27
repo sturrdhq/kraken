@@ -52,6 +52,12 @@ true
 closed sixth
 13 14
 40 21 -1
+in the main thread 5 1 2
+closed in the main thread
+6 is done
+in a task 5 1 2
+closed in a task
+6 is done
 closed often
 closed shared
 closed button

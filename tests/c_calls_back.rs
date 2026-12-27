@@ -151,6 +151,33 @@ fn main() {
     assert!(wrong.starts_with("kraken panic: C called closure 2 in main again while it still runs\n"), "{wrong}");
 }
 
+/// While it waits, another task can call C, and C could call the closure from there.
+#[test]
+fn a_closure_that_waits_runs_once_at_a_time() {
+    let main = "
+fn main() {
+    let messages = sync.channel[int](1)
+    let sender = messages.sender
+    let mut all = [1]
+    sync.spawn(|| {
+        sync.sleep_ms(20)
+        once_more(0)
+        sender.send(1)
+    })
+    again(|depth| {
+        let first = &all[0]
+        let got = if depth == 0 { messages.receiver.recv() else 0 } else { 0 }
+        print(got, *first)
+        all.clear()
+        return depth
+    })
+}
+";
+    let (code, printed, wrong) = run(main);
+    assert!(code != Some(0) && printed.is_empty(), "{printed}");
+    assert!(wrong.starts_with("kraken panic: C called closure 1 in main again while it still runs\n"), "{wrong}");
+}
+
 /// What only reads can run again, also if a lock lets it change something.
 #[test]
 fn a_closure_that_only_reads_runs_again() {
@@ -543,9 +570,19 @@ fn main() {
     print(sync.wait_all(3000))
 }
 ";
-    let (_, printed, wrong) = run(main);
-    assert_eq!(printed, "false\n");
-    assert!(wrong.starts_with("kraken: 256 tasks wait in functions that C has called."), "{wrong}");
+    let sleeps = "
+fn sleeps() { sync.sleep_ms(60000) }
+
+fn main() {
+    for _ in 0..300 { sync.spawn(|| call_now(sleeps)) }
+    print(sync.wait_all(3000))
+}
+";
+    for main in [main, sleeps] {
+        let (_, printed, wrong) = run(main);
+        assert_eq!(printed, "false\n");
+        assert!(wrong.starts_with("kraken: 256 tasks wait in functions that C has called."), "{wrong}");
+    }
 }
 
 /// Everything that a program needs is still there after `main`.

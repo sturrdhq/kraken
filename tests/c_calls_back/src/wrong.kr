@@ -17,6 +17,9 @@ extern "C" from "calls.h" {
     fn clicks(clicked: &mut fn(i32, clicked.data), clicked.data)
     fn repeats(times: i32, f.data, f: &mut fn(i64, f.data) -> i32) -> i32
     fn both(a: &fn(a.data), a.data, b: &fn(b.data), b.data)
+    fn walk(path: *u8, f.data, f: &mut fn(*u8, f.data))
+    fn each_name(f: &mut fn(f.data, *u8), f.data)
+    fn each_word(f: &mut fn(f.data), f.data)
     fn takes_any(f: fn()) -> i32
     fn takes_flag(f: &fn()) -> i32
     fn takes_old(f: fn()) -> i32
@@ -26,6 +29,8 @@ extern "C" from "calls.h" {
     fn threads_keep(count: i32, f.free, f: fn(f.data, i32), f.data)
     fn always(f: fn(i32, f.data) -> i32, f.data, f.free)
     fn maybe(f: (fn(u8) -> i32)?) -> i32
+    fn keep_names(f: fn(f.data, *u8), f.data, f.free)
+    fn keep_text(f: fn(f.data), f.data, f.free)
     fn casts(f: fn(i64), n: i32)
     fn calls_twice(f: fn(i64), n: i32)
 }

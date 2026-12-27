@@ -12,7 +12,7 @@ use std::process::Command;
 
 use super::callbacks::{self, Callback};
 use super::{Object, Problem, Settings, Temporary, flags, folder_with};
-use crate::ast::{ExternDecl, FnDecl, Ident, Item, Param, StructDecl, TypeExpr, fmt_type};
+use crate::ast::{ConstDecl, ExternDecl, FnDecl, Ident, Item, Param, StructDecl, TypeExpr, fmt_type};
 use crate::codegen_c::c_fn_name;
 use crate::modules::{LoadedFile, Project};
 use crate::names::{c_name, without_modules};
@@ -49,12 +49,20 @@ const RETURN: &str = "kr_return_in_macro";
 /// The C blocks of one Kraken file.
 pub struct CFile<'a> {
     /// The folder of the Kraken file.
-    folder: PathBuf,
+    pub folder: PathBuf,
     /// The `extern` blocks as they are written.
     written: Vec<&'a str>,
     headers: Vec<&'a Ident>,
+    pub consts: Vec<CConst<'a>>,
     structs: Vec<&'a StructDecl>,
     functions: Vec<Function<'a>>,
+}
+
+pub struct CConst<'a> {
+    pub decl: &'a ConstDecl,
+    pub full_name: String,
+    pub ty: Type,
+    pub header: &'a Ident,
 }
 
 struct Function<'a> {
@@ -70,6 +78,7 @@ struct Function<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Place {
     Header,
+    Const(usize),
     Struct(usize),
     Function(usize),
     Param(usize, usize),
@@ -86,7 +95,7 @@ impl Place {
     /// The function that the line belongs to.
     fn function(self) -> Option<usize> {
         match self {
-            Place::Header | Place::Struct(_) => None,
+            Place::Header | Place::Struct(_) | Place::Const(_) => None,
             Place::Function(i) | Place::NoResult(i) | Place::Result(i) => Some(i),
             Place::Param(i, _) | Place::Given(i, ..) | Place::Gives(i, _) => Some(i),
         }
@@ -108,14 +117,14 @@ pub struct Guesses {
     called: HashMap<(usize, usize), CSignature>,
 }
 
-struct CError {
+pub struct CError {
     /// Nothing if it is in a header.
-    place: Option<Place>,
-    message: String,
+    pub place: Option<Place>,
+    pub message: String,
     /// The whole line, with the name of the file.
     line: String,
     /// The name that clang thinks was meant.
-    similar: Option<String>,
+    pub similar: Option<String>,
 }
 
 impl CError {
@@ -159,11 +168,17 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
                 .map(|b| &file.source.src[b.span.start - file.start..b.span.end - file.start])
                 .collect(),
             headers: blocks.iter().map(|block| &block.header).collect(),
+            consts: Vec::new(),
             structs: Vec::new(),
             functions: Vec::new(),
         };
         for (block, item) in blocks.iter().flat_map(|block| block.items.iter().map(move |item| (block, item))) {
             match item {
+                Item::Const(decl) => {
+                    let full_name = c_name(at, &decl.name.name);
+                    let ty = registry.consts.get(&full_name)?.ty.clone();
+                    found.consts.push(CConst { decl, full_name, ty, header: &block.header });
+                }
                 Item::Struct(s) => found.structs.push(s),
                 Item::Fn(decl) => {
                     let name = c_name(at, &decl.name.name);
@@ -184,7 +199,7 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
 /// The text of a C file, and what each line is for.
 #[derive(Default)]
 pub struct Lines {
-    text: String,
+    pub text: String,
     places: Vec<Option<Place>>,
 }
 
@@ -254,7 +269,7 @@ impl CFile<'_> {
         key
     }
 
-    fn include(&self, lines: &mut Lines) {
+    pub fn include(&self, lines: &mut Lines) {
         for header in &self.headers {
             lines.add(Some(Place::Header), &format!("#include \"{}\"", header.name));
         }
@@ -395,7 +410,7 @@ impl CFile<'_> {
         Ok(Problem::InProgram(found))
     }
 
-    fn wrong_header(&self, error: &CError) -> Diagnostic {
+    pub fn wrong_header(&self, error: &CError) -> Diagnostic {
         let named = |header: &&&Ident| error.message.starts_with(&format!("'{}' file not found", header.name));
         if let Some(header) = self.headers.iter().find(named) {
             let help = match folder_with(&header.name) {
@@ -504,6 +519,7 @@ impl Function<'_> {
             .enumerate()
             .map(|(k, (_, ty, _))| match &self.callbacks[k] {
                 Some(_) => Callback::argument(k, guesses.called.get(&(i, k))),
+                None if self.decl.params[k].ty.is_c_part() => format!("({})a{k}", callbacks::UNKNOWN),
                 None => format!("({})a{k}", guesses.c_type(ty, choice(Place::Param(i, k)))),
             })
             .collect();
@@ -777,7 +793,7 @@ impl Function<'_> {
                 }
                 let is_struct = error.is_some_and(|error| error.message.contains("incompatible type '"));
                 let ty = match CSignature::behind_pointer(plain) {
-                    Some(c) => callbacks::in_kraken(&c, was, |_| true, structs),
+                    Some(c) => callbacks::in_kraken(&c, was, true, |_| true, structs),
                     None => kraken_type(written, plain, is_struct, structs),
                 };
                 let mut ty = ty.ok_or_else(|| written.to_string())?;
@@ -805,6 +821,24 @@ impl Function<'_> {
                 order.swap(k, m);
             }
         }
+        // It needs a `void *` in both places, or it can't be there at all.
+        let has_data = |function: usize| {
+            let name = self.decl.params.get(function).map(|param| format!("{}.data", param.name.name));
+            let is_at = |k: &usize| {
+                self.decl.params.get(order[*k]).is_some_and(|param| Some(&param.name.name) == name.as_ref())
+            };
+            let place = (0..order.len()).find(is_at);
+            let c =
+                order.iter().position(|k| *k == function).and_then(|k| CSignature::behind_pointer(&plain.params[k]));
+            place.is_none_or(|k| callbacks::is_any(&plain.params[k]))
+                && c.is_none_or(|c| c.params.iter().any(|c| callbacks::is_any(c)))
+        };
+        let lost: Vec<String> = (0..self.decl.params.len())
+            .filter(|function| !has_data(*function))
+            .flat_map(|function| {
+                ["data", "free"].map(|part| format!("{}.{part}", self.decl.params[function].name.name))
+            })
+            .collect();
         for (k, (written, plain)) in written.params.iter().zip(&plain.params).enumerate() {
             let own = self.decl.params.get(order[k]);
             line += if k > 0 { ", " } else { "" };
@@ -812,6 +846,7 @@ impl Function<'_> {
                 write!(line, "{function}.free").unwrap();
                 continue;
             }
+            let own = own.filter(|param| !lost.contains(&param.name.name));
             if let Some(part) = own.filter(|param| param.ty.is_c_part() && callbacks::fits_part(&param.ty, plain)) {
                 line += &part.name.name;
                 continue;
@@ -819,7 +854,8 @@ impl Function<'_> {
             let ty = if let (Some(c), false) = (guesses.called.get(&(i, k)), has_count) {
                 let is_at = |place| errors.iter().any(|error| error.place == Some(place));
                 let is_wrong = |j: Option<usize>| is_at(j.map_or(Place::Gives(i, k), |j| Place::Given(i, k, j)));
-                callbacks::in_kraken(c, own.map(|param| &param.ty), is_wrong, &mut structs)
+                let has_data = !own.is_some_and(|param| lost.contains(&format!("{}.data", param.name.name)));
+                callbacks::in_kraken(c, own.map(|param| &param.ty), has_data, is_wrong, &mut structs)
                     .ok_or_else(|| plain.clone())?
             } else {
                 in_kraken(Place::Param(i, k), written, plain, own.map(|param| &param.ty), &mut structs)?
@@ -966,7 +1002,7 @@ fn is_name(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !text.starts_with(|c: char| c.is_ascii_digit())
 }
 
-fn read_errors(output: &str, source: &Temporary, lines: &Lines) -> Vec<CError> {
+pub fn read_errors(output: &str, source: &Temporary, lines: &Lines) -> Vec<CError> {
     let own = format!("{}:", source.0.display());
     let mut errors: Vec<CError> = Vec::new();
     for line in output.lines() {

@@ -1916,11 +1916,12 @@ KR_UNUSED static void kr_task_yield(void) {
 /* Like `kr_time_sleep_ms`, but a task does not keep its thread. */
 KR_UNUSED static void kr_task_sleep_ms(int64_t ms) {
     if (ms <= 0) return;
-    if (kr_task_here() == NULL) {
+    if (kr_task_here() == NULL && kr_task_below() == NULL) {
         kr_c_keeps_thread();
         kr_time_sleep_ms(ms);
         return;
     }
+    /* In a function that C has called, this counts as a task that keeps its thread. */
     KrWait w;
     kr_wait_start(&w);
     kr_wait(&w, kr_time_limit(ms));

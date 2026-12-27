@@ -656,7 +656,7 @@ fn without_bodies(project: &Project, kept: &HashSet<Place>, gone: &HashSet<Place
                     fields: s.fields.clone(),
                     methods: methods(),
                     span: s.span,
-                    is_c: s.is_c,
+                    c: s.c.clone(),
                 }),
                 Item::Enum(e) => Item::Enum(EnumDecl {
                     is_pub: e.is_pub,
@@ -700,6 +700,7 @@ fn without_bodies(project: &Project, kept: &HashSet<Place>, gone: &HashSet<Place
                     .filter_map(item)
                     .collect(),
                 lengths: Vec::new(),
+                file_starts: Vec::new(),
             },
             imports: file.imports.clone(),
             errors: Vec::new(),
