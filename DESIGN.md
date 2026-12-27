@@ -298,7 +298,7 @@ log(f"listening on {port}")               // for a parameter that is a `&str`
 ```
 
 - **Any expression** can go between the braces, on the same line: `{user.name}`, `{total(&xs)}`, `{try read()}`. A ternary needs parentheses, because of its `:`: `{(n == 1 ? "file" : "files")}`.
-- **Numbers, `bool`, `char` and text** can be shown, and pointers to them, exactly as `print` writes them. Anything else is an error: `` cannot put `User` in formatted text ``. An optional needs its `else` first: `{port else 80}`.
+- **Every value can be shown,** and a pointer to it, exactly as `print` writes it: `User(name: "Ada", age: 36)`, `[1, 2]`. Texts and characters have quotes when they are inside of something else. A type can have a text of its own (Section "An own text for a type"). Only an optional is an error, because it needs its `else` first: `{port else 80}`.
 - **The values are only read,** from left to right, so `name` still has its value afterwards. As in `print`, a later value can't change an earlier one: `f"{s} {change(&mut s)}"` is refused.
 - **As an argument for a `&str`,** `log(f"...")` is short for `log(&f"...")`. The text is freed at the end of the statement, so a function can't return it as a `&str`, and `let s: &str = f"..."` is an error. Write `let s = f"..."`.
 - **Behind a text that is there already,** use `out.push_str(f"{name},")`. That writes the values right into `out` and makes no text in between.
@@ -523,7 +523,36 @@ impl Shape for Pair[T: Shape] {
 - **A pointer doesn't have the traits of its value.** `total(&[&circle])` is an error, because its `T` would be `&Circle`.
 - **`impl Shape for Pair[T: Shape]`** gives the trait only to a `Pair` of types that have it. A `Pair[str]` can still be used for everything else.
 
-Left for later: type parameters on a trait, and traits for `==`, `print` and loops.
+#### An own text for a type (`impl Debug`)
+
+`print(x)` and `f"{x}"` show the name of a type and its fields. An `impl Debug` changes that, and every file knows this trait without an import:
+
+```kraken
+struct Point { x: int, y: int }
+
+impl Debug for Point {
+    fn string(&self) -> str { return f"{self.x}/{self.y}" }
+}
+
+struct Line { from_: Point, to: Point }
+
+fn main() {
+    let p = Point(x: 1, y: 2)
+    print(p, f"at {p}", [p.copy()])                       // 1/2 at 1/2 [1/2]
+    print(Line(from_: p.copy(), to: Point(x: 3, y: 4)))   // Line(from_: 1/2, to: 3/4)
+    print(p.string().len(), 5.string())                   // 3 5
+}
+```
+
+- **It counts wherever the value is shown:** in a list, a map, an optional, a field of another type, and in generic code.
+- **No text is made in between.** The parts of `return f"..."` go right into the text that `print` or `f"..."` is making. This also works behind an `if`, `when`, or a ternary. If a `string` makes its text in another way, such as with `push_str`, that text is made first and then copied. Large values are printed in pieces, so a list with a million values is never in memory as a text.
+- **Every type has `string()`,** also without an `impl`: `x.string()` is the same text as `f"{x}"`. An optional doesn't, like in `f"..."`. A function `string` that a type has without an `impl` has nothing to do with `print`.
+- **`T: Debug`** is for every type. A `T` with other limits can be printed too, as every value can.
+- **Numbers, `bool`, `char`, texts, lists and maps** can't have an own `impl Debug`: `` `int` already has the trait `Debug` ``.
+- **Showing `self` in its own `string` is an error,** because it would call itself forever. A tree that shows its kids is fine. One that is deeper than the stack ends with the message `stack overflow`, like every function that calls itself too often.
+- **`Set` shows `{1, 2}`,** `Deque` shows `[1, 2]`, and `BTreeMap` shows `{1: "a", 2: "b"}`.
+
+Left for later: type parameters on a trait, and traits for `==`, `<`, map keys and loops.
 
 ### Where a Borrow Comes From (`from`)
 When a function returns a borrow, the caller has to know what it points into, so that those values stay locked and alive. Kraken assumes the safest answer unless the signature says more:
