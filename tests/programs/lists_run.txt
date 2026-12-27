@@ -575,7 +575,9 @@ struct Door {
     auto fn close(self) { print("closed", self.n) }
 }
 
-fn slot[K, V](map: &mut [K: V] from key, value, key: K, value: V) -> &mut V { return map.get_or_insert(key, value) }
+fn slot[K, V](map: &mut [K: V] from key, value, key: K, value: V) -> &mut V {
+    return map.get_or_insert(key, value)
+}
 
 fn closes() {
     let mut doors: [int: Door] = [:]
@@ -589,7 +591,10 @@ fn closes() {
 fn leaves_early() -> usize {
     let mut names: [str: str] = [:]
     let missing: str? = none
-    names.get_or_insert(f"a key that is long enough for the heap {1}", missing else { return names.len() })
+    names.get_or_insert(
+        f"a key that is long enough for the heap {1}",
+        missing else { return names.len() },
+    )
     return 9
 }
 
@@ -613,7 +618,9 @@ fn main() {
 
     let mut texts: [int: str] = [:]
     texts.get_or_insert(1, str("a")).push_str("b")
-    texts.get_or_insert(1, str("this one isn't needed, and it is long enough for the heap")).push_str("c")
+    texts
+        .get_or_insert(1, str("this one isn't needed, and it is long enough for the heap"))
+        .push_str("c")
     print(texts[1])
 
     // Empty again, but with a table.
