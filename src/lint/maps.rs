@@ -96,7 +96,7 @@ mod tests {
     use crate::lint::{Lint, Severity, apply, check_project};
     use crate::modules::tests::project_in;
 
-    const START: &str = "struct Counter { seen: [str: int], n: int }
+    const START: &str = "pub struct Counter { seen: [str: int], n: int }
 
 pub fn go(m: &mut [str: int], xs: &mut [int], c: &mut Counter, word: &str, n: int) {
     let mut ages: [int: float] = [:]
@@ -150,7 +150,7 @@ pub fn go(m: &mut [str: int], xs: &mut [int], c: &mut Counter, word: &str, n: in
             "ages[1] = (ages.get(n).copy() else 0.0) + 1.0",
             "m[word.copy()] = (c.seen.get(word).copy() else 0) + 1",
             "m[word.copy()] = (m.get(word).copy() else xs.len() as int) + 1",
-            "m[word.copy()] = (m.get(word).copy() else 0) + (m.remove(word) else 0)",
+            "m[word.copy()] = (m.get(word).copy() else 0) + (m.len() as int)",
             "m[word.copy()] = 1 + (m.get(word).copy() else 0)",
             "m[word.copy()] = (m.get(word).copy() else 0)",
             "*m.get_or_insert(word, 0) += 1",
