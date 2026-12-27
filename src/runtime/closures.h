@@ -62,60 +62,14 @@ KR_UNUSED static inline void kr_closure_drop(uintptr_t f) {
     if (!kr_is_closure(f)) return;
     KrClosureBlock* kept = (KrClosureBlock*)(f & ~KR_CLOSURE_BIT);
 #if defined(KR_CLOSURE_TASKS)
-    /* The last owner has to see everything the others did before they let go. */
-    if (atomic_fetch_sub_explicit(&kept->count, 1, memory_order_acq_rel) != 1) return;
+    /* The last owner has to see everything the others did before they let go. Only that one needs to look for it. */
+    if (atomic_fetch_sub_explicit(&kept->count, 1, memory_order_release) != 1) return;
+    (void)atomic_load_explicit(&kept->count, memory_order_acquire);
 #else
     if (--kept->count != 0) return;
 #endif
     kept->close(kept);
 }
-
-/* C can free a closure while it runs, for example if a button takes itself away. Then it closes as soon as it is done.
- * So each thread knows which closures of that kind run in it. If C frees one on another thread, and it doesn't wait there,
- * that is a mistake in C, as with every `void *`. */
-#if defined(KR_CLOSURE_C_FREES)
-typedef struct KrClosureRun {
-    uintptr_t f;
-    struct KrClosureRun* outer; /* the one that it runs in */
-    size_t freed;               /* so many owners it loses at the end, because C can have it in several places */
-} KrClosureRun;
-
-/* A large program has several C files, and this exists only once. */
-#if defined(KR_SHARED_H)
-__attribute__((weak))
-#else
-static
-#endif
-_Thread_local KrClosureRun* kr_closure_runs;
-
-/* For ThreadSanitizer, two tasks that run in one thread after each other are two threads. So it should not look at what
- * uses this list, which belongs to the thread. */
-#define KR_CLOSURE_RUNS KR_UNUSED __attribute__((no_sanitize("thread")))
-
-/* C lets go of a closure. One that calls itself through C is only done when the first call is. */
-KR_CLOSURE_RUNS static void kr_closure_c_frees(uintptr_t f) {
-    KrClosureRun* first = NULL;
-    for (KrClosureRun* run = kr_closure_runs; run != NULL; run = run->outer) {
-        if (run->f == f) first = run;
-    }
-    if (first == NULL) kr_closure_drop(f);
-    else first->freed++;
-}
-
-/* The thread is about to wait, and meanwhile another task can get C to free what runs here. So each closure gets one more
- * owner, until it is done. One that C has already freed in this thread still has such an owner. */
-KR_CLOSURE_RUNS static void kr_closures_wait(void) {
-    for (KrClosureRun* run = kr_closure_runs; run != NULL; run = run->outer) {
-        if (run->freed > 0) continue;
-        kr_closure_copy(run->f);
-        run->freed = 1;
-    }
-}
-
-KR_UNUSED KR_COLD KR_NOINLINE static void kr_closure_drop_late(KrClosureRun run) {
-    while (run.freed-- > 0) kr_closure_drop(run.f);
-}
-#endif
 
 /* For C code that owns a function value until the end of a block, also if a crash ends it. */
 KR_UNUSED static inline void kr_closure_end(uintptr_t* f) { kr_closure_drop(*f); }

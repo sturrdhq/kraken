@@ -1,6 +1,8 @@
 #include "calls.h"
 #include <stdarg.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -137,6 +139,20 @@ void on_event(int (*f)(void *, int), void *data, void (*done)(void *)) {
     now.f = f, now.data = data, now.done = done;
 }
 int event(int n) { return now.f ? now.f(now.data, n) : -1; }
+bool is_event(int (*f)(void *, int), void *data) { return f == now.f && data == now.data; }
+static atomic_int told, was_freed;
+static void *frees(void *unused) {
+    while (!atomic_load(&told)) sched_yield();
+    no_event();
+    atomic_store(&was_freed, 1);
+    return unused;
+}
+void a_thread_frees(void) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, frees, NULL) == 0) pthread_detach(thread);
+}
+void tell(void) { atomic_store(&told, 1); }
+int is_freed(void) { return atomic_load(&was_freed); }
 int parts_set(void) { return (now.f != NULL) + (now.data != NULL) + (now.done != NULL); }
 
 static struct { void (*f)(void *); void *data; void (*done)(void *); } next;
