@@ -67,6 +67,12 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        if let ExprKind::Closure(closure) = &callee.kind
+            && span.is_hidden()
+        {
+            return self.check_closure_here(callee, closure, args, expected);
+        }
+
         // The types in `first[int](xs)`, if there are any.
         let (callee, types) = self.split_callee(callee);
 
@@ -255,6 +261,18 @@ impl<'a> FnChecker<'a> {
         // User function call (shadows built-in `assert` if declared or imported)
         if self.templates.functions.contains_key(fname) {
             let mut fname = fname.as_str();
+            if let ("std/sync::catch_panic", None, [arg, more @ ..]) = (fname, &types, args)
+                && let ExprKind::Closure(closure) = &arg.value.kind
+            {
+                if let [value, ..] = more {
+                    let found = Diagnostic::error("a closure can use this value where it is", value.span)
+                        .with_code("argument-count")
+                        .with_help("write only `sync.catch_panic(|| ..)`");
+                    self.report(found);
+                    return ExprInfo::error();
+                }
+                return self.check_caught_closure(closure, arg.value.span, callee.span);
+            }
             if let ("std/sync::catch_panic", None, Some(function)) = (fname, &types, args.first()) {
                 match self.results_of(&function.value) {
                     (_, true) => {
@@ -268,6 +286,19 @@ impl<'a> FnChecker<'a> {
                     (false, false) => fname = generics::CATCH_PANIC_ONLY,
                     (true, false) => {}
                 }
+            }
+            if let ("std/sync::spawn" | "std/sync::spawn_os", [arg]) = (fname, args)
+                && let ExprKind::Closure(closure) = &arg.value.kind
+            {
+                if let Some(problem) = types.as_ref().and_then(|types| generics::wrong_count(fname, 1, types.len())) {
+                    self.report(Diagnostic::error(problem, callee.span).with_code("type-argument-count"));
+                    return ExprInfo::error();
+                }
+                let gives = match types.as_ref().and_then(|types| types.first()) {
+                    Some(written) => Some(self.written_result(written, true)),
+                    None => expected.and_then(|ty| self.registry.result_of_task(ty.in_sum())).cloned(),
+                };
+                return self.check_spawned_closure(closure, arg.value.span, gives, span, callee.span);
             }
             let name = Ident::new(fname, callee.span);
             // What stands in the brackets has to be what the function or the tasks give.
@@ -2369,6 +2400,14 @@ impl<'a> FnChecker<'a> {
         {
             return self.check_list_op(op, (**item).clone(), (object, recv), deref_place, args, span);
         }
+        if let Some(found) = self.check_list_fn(method, (object, &recv), &base_ty, args, expected, span) {
+            return found;
+        }
+        if let Some(op) = ItemsOp::method(&method.name)
+            && (matches!(base_ty, Type::List(_)) || op == ItemsOp::SortBy && matches!(base_ty, Type::Array(..)))
+        {
+            return self.check_items_op(op, method.span, (object, recv), base_ty, args, span);
+        }
         if method.name == "reserve" && matches!(base_ty, Type::List(_) | Type::Str | Type::Map(..)) {
             return self.check_reserve((object, recv), deref_place, args, span);
         }
@@ -3101,6 +3140,5 @@ fn cannot_start(spawn: &str, ty: &Type, value: &Expr) -> Diagnostic {
     let name = if let ExprKind::Ident(name) = &value.kind { name.rsplit("::").next().unwrap_or(name) } else { "f" };
     let found = Diagnostic::error(format!("`sync.{spawn}` starts a function without parameters, but this one has {takes}"), value.span)
         .with_code("function-parameters");
-    let gives_nothing = f.return_type == Type::Void && f.error_type.is_none();
-    found.with_some_help((count <= 3 && gives_nothing).then(|| format!("`sync.{spawn}{count}({name}, ..)` gives it what it needs")))
+    found.with_help(format!("write what it needs: `sync.{spawn}(|| {name}(..))`"))
 }

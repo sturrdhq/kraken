@@ -97,20 +97,11 @@ fn main() {
 }
 //> `wait` does not return a value
 
-=== gives_a_borrow
-import "std/sync"
-fn n() -> &str { return "a" }
-fn main() {
-    let t = sync.spawn(n)
-    print(t.wait())
-}
-//> cannot send `&str` across tasks
-
 === type_with_a_borrow
 import "std/sync"
-fn f(t: sync.Task[&str]) {}
+fn f(t: sync.Task[&int]) {}
 fn main() {}
-//> cannot send `&str` across tasks
+//> cannot send `&i64` across tasks
 
 === wrong_type
 import "std/sync"
@@ -128,7 +119,7 @@ fn show(x: int, y: int) { print(x, y) }
 
 fn main() { sync.spawn(show) }
 //> `sync.spawn` starts a function without parameters, but this one has 2 parameters
-//> `sync.spawn2(show, ..)` gives it what it needs
+//> write what it needs: `sync.spawn(|| show(..))`
 
 === function_with_a_parameter_and_a_result
 import "std/sync"

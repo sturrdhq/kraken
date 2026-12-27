@@ -263,7 +263,7 @@ impl<'a> FnChecker<'a> {
                     self.report(found);
                 }
                 self.check_result_sources(true, &info.borrowed_vars, expr.span);
-                self.note_given(info.value_depth, &info.borrowed_vars);
+                self.note_given(info.value_depth, info.write_depth, &info.borrowed_vars);
                 self.leave_with(&info.borrowed_vars, expr.span);
                 true
             }
@@ -343,7 +343,9 @@ impl<'a> FnChecker<'a> {
     fn check_return(&mut self, value: Option<&'a Expr>, span: Span) {
         let expected = self.return_type.clone();
         let Some(expr) = value else {
-            if expected != Type::Void && !expected.is_error() {
+            if self.gives_nothing_yet() {
+                self.closures.last_mut().unwrap().gives.get_or_insert(Type::Void);
+            } else if expected != Type::Void && !expected.is_error() {
                 let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
                 let found = Diagnostic::error(format!("missing return value: expected `{expected}`"), span)
                     .with_code("missing-return-value")
@@ -357,6 +359,20 @@ impl<'a> FnChecker<'a> {
         if info.diverges {
             return;
         }
+        // An error that a closure doesn't handle is one mistake. After that, it goes on with the value.
+        if self.in_closure()
+            && let Type::Fallible { ok, .. } = &info.ty
+        {
+            self.reject_unhandled_fallible(&info.ty, expr);
+            info.ty = (**ok).clone();
+        }
+        // In the last line, a `return` without a value says that the closure gives nothing.
+        let is_statement = self.closures.last().is_some_and(|c| c.result == Some(span) && c.gives == Some(Type::Void));
+        if self.gives_nothing_yet() && (info.ty == Type::Void || is_statement) {
+            self.closures.last_mut().unwrap().gives.get_or_insert(Type::Void);
+            self.leave_with(&[], span);
+            return;
+        }
         if expected == Type::Void {
             self.reject_unhandled_fallible(&info.ty, expr);
             let found = self.returns_nothing(expr.span);
@@ -365,6 +381,14 @@ impl<'a> FnChecker<'a> {
             return;
         }
         self.needs_value(&mut info, expr);
+        // For a closure that owns what it uses, `with_results` says that.
+        if expected == Type::Unknown && !self.gives_nothing_yet() && !info.ty.is_error() && !generics::is_known(&info.ty) {
+            let found = Diagnostic::error("nothing says what type this closure gives", expr.span)
+                .with_code("closure-gives")
+                .with_help("give the value a name with a type first, such as `let y: int? = none`");
+            self.report(found);
+            return;
+        }
         self.closure_gives(&info.ty);
         let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
         self.check_type_for(&expected, &mut info, expr, Wanted::Return(result));
@@ -374,7 +398,7 @@ impl<'a> FnChecker<'a> {
             self.report(found);
         }
         self.check_result_sources(false, &info.borrowed_vars, expr.span);
-        self.note_given(info.value_depth, &info.borrowed_vars);
+        self.note_given(info.value_depth, info.write_depth, &info.borrowed_vars);
         self.leave_with(&info.borrowed_vars, expr.span);
     }
 
@@ -453,6 +477,7 @@ impl<'a> FnChecker<'a> {
             && let ExprKind::Ident(name) = &target.kind
         {
             if let Some(id) = self.lookup_var(name) {
+                self.note_name(id, target.span);
                 let var = self.vars[id].clone();
                 ExprInfo {
                     ty: var.ty.clone(),
@@ -789,6 +814,9 @@ impl<'a> FnChecker<'a> {
         let loop_depth = self.block_depth + 1;
         if self.has_own_loop(&iter_info, names, iter.span) {
             return false;
+        }
+        if names.len() == 1 {
+            self.goes_over_chain(iter.span);
         }
         if let [a, b] = names
             && a.name == b.name
@@ -1214,11 +1242,7 @@ impl<'a> FnChecker<'a> {
     /// Reports a value that is thrown away, if it is or has a task that can fail. Nobody could ever see its error.
     fn reject_lost_task(&mut self, ty: &Type, span: Span) {
         if let Some(err) = self.registry.error_of_task_in(ty) {
-            let found = Diagnostic::error("nobody would see the error of this task", span)
-                .with_code("lost-task-error")
-                .with_note(format!("the task can fail with `{err}`, and only `wait()` gives that to somebody"))
-                .with_help("keep the task and write `try task.wait()`, or handle the error inside of the task");
-            self.report(found);
+            self.report(taken::lost_error(err, span));
         }
     }
 
@@ -1329,6 +1353,10 @@ impl<'a> FnChecker<'a> {
         if a.ty.is_error() || b.ty.is_error() {
             return ExprInfo::error();
         }
+        // At the end of a closure, this is a statement if a branch has no value. Then the closure gives nothing.
+        if self.gives_nothing_yet() && (a.ty == Type::Void) != (b.ty == Type::Void) {
+            return if a.ty == Type::Void { a } else { b };
+        }
 
         // `none` fits any optional type, whichever branch comes first.
         let is_none = |ty: &Type| matches!(ty, Type::Optional(inner) if **inner == Type::Unknown);
@@ -1355,10 +1383,11 @@ impl<'a> FnChecker<'a> {
         } else if let Some(ty) = self.pointer_for_both(&a.ty, &b.ty, expected) {
             ty.clone()
         } else {
-            self.report(Diagnostic::error(
-                format!("branch types do not match: `{}` vs `{}`", a.ty, b.ty),
-                span,
-            ).with_code("branch-types"));
+            let is_last = self.is_at_the_end(span);
+            let found = Diagnostic::error(format!("branch types do not match: `{}` vs `{}`", a.ty, b.ty), span)
+                .with_code("branch-types")
+                .with_some_help(is_last.then_some("if the closure gives nothing, write `return` after this"));
+            self.report(found);
             return ExprInfo::error();
         };
 

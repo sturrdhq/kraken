@@ -523,7 +523,7 @@ impl<'a> FnChecker<'a> {
             Some(own) if own == err => {
                 "use `try ...` to pass the error to the caller, or `else err { ... }` to handle it here".to_string()
             }
-            None if self.fn_name != "main" && !self.is_test() => {
+            None if self.fn_name != "main" && !self.is_test() && !self.in_closure() => {
                 format!("{handle}, or add `fails {err}` to `{}` and use `try`", self.short_name)
             }
             _ => handle.to_string(),
@@ -583,6 +583,18 @@ impl<'a> FnChecker<'a> {
         found.with_some_help(help)
     }
 
+    /// The help where a task stands in the place of what it gives. `after` comes behind it if it can fail, and a `try` in
+    /// front of it if that is empty.
+    pub(super) fn wait_first(&self, task: &Type, value: Option<&Expr>, after: &str) -> Option<String> {
+        let fails = matches!(self.registry.result_of_task(task)?, Type::Fallible { .. });
+        let text = value.and_then(Expr::text_before_dot).unwrap_or_else(|| "task".to_string());
+        let (before, after) = match fails {
+            true => (if after.is_empty() { "try " } else { "" }, after),
+            false => ("", ""),
+        };
+        Some(format!("wait for the task: `{before}{text}.wait(){after}`"))
+    }
+
     /// The same as `form_since_change`, for a value that had the right type before the change.
     fn type_since_change(&self, expected: &Type, actual: &Type, value: Option<&Expr>) -> Option<String> {
         let declared = |ty| TypeRegistry::named(ty).map(|name| self.registry.declared_name(name));
@@ -621,11 +633,15 @@ impl<'a> FnChecker<'a> {
 
     /// How to turn a value into one of the type that is expected, if there is a short way.
     fn conversion(&self, expected: &Type, actual: &ExprInfo, value: Option<&Expr>, wanted: Wanted) -> Option<String> {
+        let gives = self.registry.result_of_task(&actual.ty);
+        if gives.is_some_and(|ty| matches!(ty, Type::Fallible { ok, .. } if **ok == *expected) || ty == expected) {
+            return self.wait_first(&actual.ty, value, "");
+        }
         if let (Type::Optional(wanted), Type::Optional(text)) = (expected, &actual.ty)
             && (&**wanted, &**text) == (&Type::Str, &Type::StrView)
         {
-            let text = value.and_then(Expr::text_before_dot).unwrap_or("...".to_string());
-            return Some(format!("the text can be missing, so it isn't copied by itself: `{text}.copy()`"));
+            let text = value.and_then(Expr::text_before_dot).unwrap_or_default();
+            return Some(format!("the text can be missing, so it isn't copied by itself: use `{text}.copy()`"));
         }
         if let Some(help) = self.c_conversion(expected, &actual.ty) {
             return Some(help);

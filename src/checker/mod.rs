@@ -6,7 +6,7 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ListOp, MAX_ARRAY_BYTES,
+    Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, ListOp, MAX_ARRAY_BYTES,
     REPLACE, StructDef, TextOp, Type, TypeRegistry, VariantDef, has_unknown_ty, is_view, item_expected,
     pointee_expected,
 };
@@ -17,6 +17,7 @@ mod c_types;
 mod closing;
 mod closures;
 mod calls;
+mod chains;
 mod consts;
 mod decls;
 mod exprs;
@@ -30,6 +31,7 @@ mod lists;
 mod own_names;
 mod quoted;
 mod stmts;
+mod taken;
 mod temporary;
 mod traits;
 mod uses;

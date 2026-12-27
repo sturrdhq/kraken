@@ -1629,6 +1629,45 @@ fn all() -> int fails str {
         }
     }
 
+    /// A task goes on without anybody who waits for it. Other values of the library end something when they close.
+    #[test]
+    fn a_task_on_a_line_by_itself_goes_on() {
+        let found = |code: &str| {
+            let program = format!(
+                "import \"std/sync\"\nimport \"std/fs\"\nimport {{ spawn as start }} from \"std/sync\"\n\n\
+                 struct Job {{ task: sync.Task[int] }}\n\nstruct Both {{ task: sync.Task[int], file: fs.File }}\n\n\
+                 fn work() {{ print(1) }}\n\nfn five() -> int {{ return 5 }}\n\nfn count() -> int fails str {{ return 1 }}\n\n\
+                 fn begin() -> sync.Task[int] {{ return sync.spawn(|| 2) }}\n\n\
+                 fn job() -> Job {{ return Job(task: begin()) }}\n\n\
+                 fn both() -> Both fails str {{ return Both(task: begin(), file: try fs.open(\"a\")) }}\n\n\
+                 fn main() fails str {{\n    let xs = [1, 2]\n    {code}\n    print(xs.len(), try count(), job().task.wait())\n    \
+                 let two = try both()\n    print(two.task.wait())\n}}\n"
+            );
+            let project = crate::modules::tests::project_in(&format!("--- main.kr\n{program}"));
+            let analysis = Analysis::of_project(&project, &project.files[0].program, |f| f.module == 0);
+            let lints = check_project(&project, &analysis);
+            assert!(lints.iter().all(|l| l.severity != Severity::Error), "{code}: {lints:?}");
+            lints.iter().filter(|l| l.rule == "closes-right-away").count()
+        };
+        for goes_on in [
+            "sync.spawn(work)",
+            "let n = xs.len(); sync.spawn(|| print(n))",
+            "sync.spawn_os[int](|| 5)",
+            "sync.spawn(five)",
+            "start(work)",
+            "sync.spawn1(print_one, 1)\n}\n\nfn print_one(n: int) { print(n) }\n\nfn other() fails str {\n    let xs = [1]",
+            "for x in &xs { sync.spawn(|| print(x)) }",
+            "xs.map(|x| sync.spawn(|| x + 1))",
+            "begin()",
+            "job()",
+        ] {
+            assert_eq!(found(goes_on), 0, "{goes_on}");
+        }
+        for ends in ["try fs.open(\"a\")", "sync.mutex(5)", "sync.shared(5)", "try both()"] {
+            assert_eq!(found(ends), 1, "{ends}");
+        }
+    }
+
     #[test]
     fn keeping_a_value_open_uses_a_new_name() {
         let fixed = |body: &str| {
@@ -2627,6 +2666,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closures_refused.txt"),
+            include_str!("../tests/programs/list_functions_refused.txt"),
             include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/equality_refused.txt"),
@@ -2815,6 +2855,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
+            include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
@@ -3006,6 +3047,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
+            include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
@@ -3551,6 +3593,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closures_refused.txt"),
+            include_str!("../tests/programs/list_functions_refused.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/methods_refused.txt"),

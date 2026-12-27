@@ -9,11 +9,13 @@
 
 use super::*;
 use super::calls::results;
+use super::chains::{Chains, ListCall, Places, name_the_chains};
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
 use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
+use super::taken::TakenAlong;
 use super::traits::type_named;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
 use crate::token::IntSuffix;
@@ -157,6 +159,9 @@ pub(super) struct Findings {
     /// The loops over a type with its own `next`, by where the iterator is written. Nothing inside
     /// them has been checked: see `OwnLoops`.
     pub(super) own_loops: HashMap<Span, Hold>,
+    /// The calls of `filter`, `map` and the others like them, and the `for` loops over what they give. See `chains`.
+    pub(super) list_calls: HashMap<Span, ListCall>,
+    pub(super) chain_loops: HashMap<Span, bool>,
     /// Loops, `when` bindings and `else` whose item doesn't depend on a type parameter.
     pub(super) settled_sites: HashSet<Span>,
     /// The ones whose item does, so it comes as a pointer.
@@ -183,6 +188,8 @@ pub(super) struct Findings {
     pub(super) own_names: Vec<OwnName>,
     /// JSON for types with private fields, in a version whose own module can't see them.
     pub(super) private_in_json: Vec<PrivateInJson>,
+    /// What moves into each closure that owns what it uses, by where the closure is.
+    pub(super) taken: HashMap<Span, TakenAlong>,
 }
 
 // =============================================================================
@@ -195,6 +202,12 @@ pub(super) trait Rewrite {
     fn expr(&mut self, _expr: &mut Expr) {}
     /// Called after everything inside the statement.
     fn stmt(&mut self, _stmt: &mut Stmt) {}
+    /// Called after everything inside the block.
+    fn block(&mut self, _stmts: &mut Vec<Stmt>) {}
+    /// False if the bodies of loops and closures stay as they are.
+    fn goes_into_loops(&self) -> bool {
+        true
+    }
 }
 
 pub(super) fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
@@ -220,7 +233,7 @@ pub(super) fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
     r.type_expr(ty);
 }
 
-fn walk_block(block: &mut Block, r: &mut impl Rewrite) {
+pub(super) fn walk_block(block: &mut Block, r: &mut impl Rewrite) {
     for stmt in &mut block.stmts {
         match &mut stmt.kind {
             StmtKind::Let { ty, value, .. } => {
@@ -239,18 +252,23 @@ fn walk_block(block: &mut Block, r: &mut impl Rewrite) {
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
             StmtKind::While { cond, body } => {
                 walk_expr(cond, r);
-                walk_block(body, r);
+                if r.goes_into_loops() {
+                    walk_block(body, r);
+                }
             }
             StmtKind::For { iter, body, .. } => {
                 walk_expr(iter, r);
-                walk_block(body, r);
+                if r.goes_into_loops() {
+                    walk_block(body, r);
+                }
             }
         }
         r.stmt(stmt);
     }
+    r.block(&mut block.stmts);
 }
 
-fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
+pub(super) fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
     match &mut expr.kind {
         ExprKind::Literal(_) | ExprKind::Ident(_) => {}
         ExprKind::Format(parts) => {
@@ -331,7 +349,10 @@ fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
         ExprKind::Block(block) => walk_block(block, r),
         ExprKind::Closure(closure) => {
             closure.params.iter_mut().filter_map(|p| p.ty.as_mut()).for_each(|ty| walk_type(ty, r));
-            walk_block(&mut closure.body, r);
+            closure.taken.iter_mut().for_each(|taken| walk_expr(&mut taken.place, r));
+            if r.goes_into_loops() {
+                walk_block(&mut closure.body, r);
+            }
         }
     }
     r.expr(expr);
@@ -716,7 +737,24 @@ impl Rewrite for Findings {
                 expr.kind =
                     ExprKind::Format(value.into_iter().map(|expr| FormatPart::Value { expr, spec: None }).collect());
             }
+            ExprKind::Closure(closure) => {
+                if let Some(along) = self.taken.get(&span) {
+                    walk_block(&mut closure.body, &mut NamesInside(&along.names));
+                    closure.taken.clone_from(&along.taken);
+                }
+            }
             _ => {}
+        }
+    }
+}
+
+/// Writes the names that places outside have in the body of a closure that owns them.
+struct NamesInside<'a>(&'a HashMap<Span, String>);
+
+impl Rewrite for NamesInside<'_> {
+    fn expr(&mut self, expr: &mut Expr) {
+        if let Some(name) = self.0.get(&expr.span) {
+            expr.kind = ExprKind::Ident(name.clone());
         }
     }
 }
@@ -889,7 +927,7 @@ fn cannot_send_c(ty: &Type, span: Span) -> Diagnostic {
 }
 
 /// The errors for the types whose values can't go to another task.
-fn wrong_to_send(registry: &TypeRegistry, types: &[Type], span: Span) -> Vec<Diagnostic> {
+pub(super) fn wrong_to_send(registry: &TypeRegistry, types: &[Type], span: Span) -> Vec<Diagnostic> {
     let known = types.iter().filter(|ty| !ty.is_error() && !registry.mentions_stand_in(ty));
     known
         .filter_map(|ty| match ty {
@@ -1440,7 +1478,10 @@ impl<'p> ProgramChecker<'p> {
         ) {
             return;
         }
-        let args: Vec<Type> = args.iter().flat_map(Type::results).cloned().collect();
+        // A task only gives a `&str` that is written in the program: a function without parameters has no other one, and
+        // what a closure gives is checked where it is.
+        let is_fixed_text = |ty: &&Type| template == TASK && **ty == Type::StrView;
+        let args: Vec<Type> = args.iter().flat_map(Type::results).filter(|ty| !is_fixed_text(ty)).cloned().collect();
         let found = wrong_to_send(&self.registry, &args, origin);
         found.into_iter().for_each(|d| self.report(d));
     }
@@ -1502,6 +1543,8 @@ impl<'p> ProgramChecker<'p> {
             self.current = around;
             self.settle_new_types();
         }
+        let (mut settled_sites, mut open_sites) = (HashSet::new(), HashSet::new());
+        let mut places = Places::new();
         loop {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
             if let Some(within) = &self.within {
@@ -1509,15 +1552,22 @@ impl<'p> ProgramChecker<'p> {
             }
             checker.two_names = self.two_names && kind == BodyKind::Version && self.registry.limited.is_empty();
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
-            if !checker.findings.own_loops.is_empty() {
-                let mut own_loops = OwnLoops(checker.findings.own_loops);
-                walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut own_loops);
+            checker.findings.settled_sites.extend(settled_sites.drain());
+            checker.findings.open_sites.extend(open_sites.drain());
+            let mut found = checker.findings;
+            if !found.own_loops.is_empty() || !found.list_calls.is_empty() {
+                (settled_sites, open_sites) = (found.settled_sites, found.open_sites);
+                let body = &mut decl.get_or_insert_with(|| f.clone()).body;
+                walk_block(body, &mut OwnLoops(std::mem::take(&mut found.own_loops)));
+                walk_block(body, &mut Chains::new(found.list_calls, found.chain_loops, &mut places));
                 continue;
             }
+            checker.findings = found;
             if checker.needs.is_empty() || !self.has_new_names() {
                 let mut findings = checker.findings;
                 let found = checker.diagnostics;
-                self.diagnostics.extend(found.into_iter().map(name_the_iterator));
+                let found = found.into_iter().map(name_the_iterator).collect();
+                self.diagnostics.extend(name_the_chains(found, &places));
                 self.lent_by_limits.extend(findings.lent_by_limits.drain());
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);
@@ -2109,6 +2159,13 @@ impl<'a> FnChecker<'a> {
         if let Some(known) = self.probed.get(&expr.span) {
             return known.clone();
         }
+        let result = self.try_out(|me| me.check_expr(expr, expected).ty);
+        self.probed.insert(expr.span, result.clone());
+        result
+    }
+
+    /// Does `check` without any effect on the function, apart from what it gives. That can be a guess.
+    pub(super) fn try_out<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> (T, bool) {
         let vars = self.vars.clone();
         let settled = self.settled_loops.clone();
         let reported = self.diagnostics.len();
@@ -2120,8 +2177,8 @@ impl<'a> FnChecker<'a> {
             .map(|f| (f.break_states.len(), f.continue_states.len()))
             .collect();
         let guessed = std::mem::take(&mut self.guessed);
-        let ty = self.check_expr(expr, expected).ty;
-        let result = (ty, std::mem::replace(&mut self.guessed, guessed));
+        let found = check(self);
+        let result = (found, std::mem::replace(&mut self.guessed, guessed));
         self.vars = vars;
         self.settled_loops = settled;
         self.take_errors_after(reported);
@@ -2131,7 +2188,6 @@ impl<'a> FnChecker<'a> {
             frame.break_states.truncate(breaks);
             frame.continue_states.truncate(continues);
         }
-        self.probed.insert(expr.span, result.clone());
         result
     }
 
@@ -2518,7 +2574,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Like `written_type`, and with `is_result` also for what a function gives.
-    fn written_result(&mut self, ty: &TypeExpr, is_result: bool) -> Type {
+    pub(super) fn written_result(&mut self, ty: &TypeExpr, is_result: bool) -> Type {
         match &ty.kind {
             TypeKind::Fails { ok, err } if is_result => Type::Fallible {
                 ok: Box::new(self.written_result(ok, true)),
@@ -2555,7 +2611,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The full name of one version of a generic type, if it is written out. Asks for it if not.
-    fn type_version(&mut self, template: &str, args: Vec<Type>, span: Span) -> Option<String> {
+    pub(super) fn type_version(&mut self, template: &str, args: Vec<Type>, span: Span) -> Option<String> {
         let name = version_name(template, &args);
         if self.registry.is_type_name(&name) {
             return Some(name);

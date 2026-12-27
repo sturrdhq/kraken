@@ -179,6 +179,10 @@ impl<'a> Code<'a> {
     /// Whether this use of a parameter only reads it, also as a `&str`. If so, there can be a `&` in front of it
     /// that has to go then.
     fn reads(&self, at: Span, function: &FnDecl) -> Option<Option<Span>> {
+        // A task owns what it uses, so it can't have a `&str` from outside.
+        if self.analysis.task_closures.iter().any(|closure| has(*closure, at)) {
+            return None;
+        }
         if let Some(borrow) = self.borrows.get(&at) {
             // `names.push(&name)` copies the text anyway, so the function can need its own one.
             return (!self.copies.contains(borrow)).then_some(Some(Span::new(borrow.start, at.start)));
@@ -349,7 +353,8 @@ mod tests {
     fn check(functions: &str, code: &str, want: (&str, &str)) {
         let program = |functions: &str, code: &str| {
             format!(
-                "pub struct User {{\n    name: str\n\n    fn rename(&mut self, to: str) {{ self.name = to }}\n}}\n\n{functions}\n\n\
+                "import \"std/sync\"\nimport {{ spawn as start }} from \"std/sync\"\n\n\
+                 pub struct User {{\n    name: str\n\n    fn rename(&mut self, to: str) {{ self.name = to }}\n}}\n\n{functions}\n\n\
                  fn main() {{\n    let name = str(\"Ada\")\n    let mut user = User(name: \"Bo\")\n    {code}\n    \
                  user.rename(\"Cy\")\n    print(user.name)\n}}\n"
             )
@@ -387,6 +392,13 @@ mod tests {
                 "greet(&name); each(|_| greet(&name))",
             ),
         );
+        // A list function and `catch_panic` run a closure right away.
+        let functions = |ty: &str| {
+            let texts = format!("fn count(xs: &[str], text: {ty}) -> usize {{ return xs.filter(|x| x != text).len() }}");
+            format!("{texts}\n\nfn greet(text: {ty}) -> bool {{ return sync.catch_panic(|| print(text)) }}")
+        };
+        let calls = "print(count(&[\"x\"], &name), greet(&name), name)";
+        check(&functions("str"), calls, (&functions("&str"), calls));
         // Two of them in one function, and a name in front of the value.
         check(
             "fn both(a: str, b: str) -> bool { return a.contains(&b) }",
@@ -404,6 +416,10 @@ mod tests {
             "fn greet(text: str) { let own = text; print(own) }",
             "fn greet(text: &str) { print(text) }",
             "fn greet(text: str) { print(text) }\n\nfn call(f: fn(str)) { f(\"x\") }\n\nfn all() { call(greet) }",
+            // A task owns what its closure uses.
+            "fn greet(text: str) { let _task = sync.spawn(|| print(text)) }",
+            "fn greet(text: str) -> usize { return sync.spawn_os[usize](|| text.len()).wait() }",
+            "fn greet(text: str) -> usize { return start(|| [\"x\"].map(|x| x.len() + text.len()).len()).wait() }",
         ];
         functions.iter().for_each(|f| unchanged(f, "print(greet(&name)); print(name)".trim_start_matches("print(")));
     }
@@ -428,7 +444,10 @@ mod tests {
             "let mut all: [str] = [\"x\"]; all[0] = &name",
             "let mut all: [str] = []; all.push(&name)",
             "each(|x| print(x == name)); print(keep(&name).name)",
-            "with(|x| print(x == name), keep(\"x\")); with(|x| print(x), keep(&name))",
+            "let all = [str(\"x\")]; let some = all.filter(|x| x == name); print(keep(&name).name, some.len())",
+            "print(sync.catch_panic(|| print(name))); print(keep(&name).name)",
+            "let kept = keep(&name); let _task = sync.spawn(|| print(kept.name))",
+            "with(|x| print(x, name == \"x\"), keep(\"x\")); with(|x| print(x), keep(&name))",
             "each(|x| { let own = str(\"y\"); print(x, keep(&own).name) })",
             "each(|x: str| { print(x); print(keep(&x).name) })",
         ];
@@ -439,6 +458,9 @@ mod tests {
         let needed = [
             "print(keep(&name).name); print(name)",
             "for _ in 0..2 { print(keep(&name).name) }",
+            "print(keep(&name).name); let _task = sync.spawn(|| print(name))",
+            "print([\"x\"].map(|x| x.len() + name.len()), keep(&name).name)",
+            "let mut all = [str(\"x\")]; all.retain(|x| x != keep(&name).name); print(all)",
             "while keep(&name).name == \"x\" {}",
             "let part = name.trim(); print(keep(&name).name, part)",
             "if user.name == \"x\" { print(keep(&name).name) } else { print(name) }",
