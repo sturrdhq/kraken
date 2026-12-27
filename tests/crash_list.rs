@@ -454,6 +454,37 @@ fn main() {
     );
 }
 
+/// The task has its list, once. There is no result to wait for, so that is a panic too, with the list of who waits.
+#[test]
+fn a_crash_in_a_task_that_somebody_waits_for() {
+    let program = r#"import "std/sync"
+fn bad(n: usize) -> int { return [1, 2][@bad@n] }
+fn three() -> int { return @three@bad(3) + 1 }
+fn waits() -> int { return sync.spawn(three).@waits@wait() + 1 }
+fn twice(n: int) -> int { return sync.spawn(waits).@twice@wait() + n }
+fn alone(n: int) -> int {
+    sync.spawn(three).close()
+    sync.wait_all(-1)
+    return n
+}
+fn main() {
+    assert(@main_twice@sync.catch_panic(twice, 5).is_none())
+    assert(sync.catch_panic(alone, 5).is_some())
+    print(sync.spawn_os(three).@main@wait())
+}
+"#;
+    let task = "kraken panic: list index out of bounds: index 3, len 2
+  --> @bad@
+     in bad
+     called by three at @three@
+";
+    let waiter = "kraken panic: the task that this waits for has crashed\n  --> ";
+    let wanted = format!(
+        "{task}{waiter}@waits@\n     in waits\n{waiter}@twice@\n     in twice\n     called by main at @main_twice@\n{task}{task}{waiter}@main@\n     in main\n"
+    );
+    check(program, &wanted);
+}
+
 /// The linker gets the folder of the table as an argument.
 #[test]
 fn a_folder_can_have_a_comma_in_its_name() {
