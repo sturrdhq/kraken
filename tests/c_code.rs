@@ -219,6 +219,33 @@ fn a_new_header_in_the_current_folder_is_seen() {
     assert_eq!(project.run(&["run"]), "3 3\n");
 }
 
+/// Clang also looks into the folders of `CPATH`, and an empty part of it is the current folder.
+#[test]
+fn folders_for_clang_in_the_environment_are_looked_through() {
+    let project = Project::new(&[
+        ("main.kr", "extern \"C\" from \"num.h\" {\n    fn num() -> i32\n}\nfn main() { print(num()) }\n"),
+        ("one/x.h", ""),
+        ("two/num.h", "static inline int num(void) { return 2; }\n"),
+        ("three/num.h", "static inline int num(void) { return 3; }\n"),
+    ]);
+    let run = |folders: &str| {
+        let mut kraken = Command::new(env!("CARGO_BIN_EXE_kraken"));
+        kraken.args(["run", "main.kr"]).current_dir(&project.0).env("XDG_CACHE_HOME", project.0.join("cache")).env("CPATH", folders);
+        let out = kraken.output().expect("kraken runs");
+        assert!(out.status.success(), "{folders}: {}", String::from_utf8_lossy(&out.stderr));
+        text(&out.stdout)
+    };
+    wait_until_saved();
+    assert_eq!([run("one:two"), run(":two/"), run("three")], ["2\n", "2\n", "3\n"]);
+    let first = objects(&project);
+    assert_eq!([run("one:two"), run(":two/"), run("three")], ["2\n", "2\n", "3\n"]);
+    assert_eq!(objects(&project), first, "nothing changed");
+    project.write("one/num.h", "static inline int num(void) { return 1; }\n");
+    assert_eq!([run("one:two"), run(":two/"), run("three")], ["1\n", "2\n", "3\n"]);
+    project.write("num.h", "static inline int num(void) { return 0; }\n");
+    assert_eq!(run(":two/"), "0\n");
+}
+
 /// Each time, `n.h` or what it says changes without another size or time of a file that clang has read.
 #[test]
 fn a_header_that_clang_would_find_now_is_seen() {
