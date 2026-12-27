@@ -54,6 +54,7 @@ extern "C" from "calls.h" {
     fn a_thread_frees()
     fn tell()
     fn is_freed() -> i32
+    fn threads_keep(f.free, count: i32, f: fn(f.data), f.data)
 }
 "#;
 
@@ -887,13 +888,6 @@ fn main() {
 #[test]
 fn threads_of_c_and_tasks_work_together() {
     let main = "
-extern \"C\" from \"calls.h\" {
-    fn on_event(f: (fn(f.data, i32) -> i32)?, f.data, f.free)
-    fn event(n: i32) -> i32
-    fn no_event()
-    fn threads_keep(f.free, count: i32, f: fn(f.data), f.data)
-}
-
 /// C frees each closure after its last call, on any thread, or while it runs.
 fn keeps() -> int {
     let names = [str(\"a text that is long enough for a block of memory\"), str(\"b\")]
