@@ -746,7 +746,7 @@ KR_UNUSED static KrTask* kr_note_start(KrTask* t) {
         kr_sys_unlock(&p->lock);
         if (!has_place) return NULL;
     }
-    KrTask* started = kr_task_new(t->run, t->args, t->size);
+    KrTask* started = kr_task_new(kr_worker_here(), t->run, t->args, t->size);
     kr_free(n, sizeof(KrNote) + t->size);
     return started;
 }
