@@ -1207,8 +1207,9 @@ impl<'a> FnChecker<'a> {
                 // If a `&mut` to it can be kept there, and if a `&` can. A lock on the way to the data says
                 // nothing about the pointer itself.
                 let mut fits = leaves.iter().filter(|leaf| self.fits(**leaf, types));
-                let is_mut = borrow.is_pointer_mut() && fits.clone().any(|leaf| !leaf.is_shared);
-                let is_view = !is_mut || is_lent || fits.any(|leaf| leaf.is_shared);
+                let can_change = borrow.mutable && fits.clone().any(|leaf| !leaf.is_shared);
+                let is_mut = can_change && borrow.points_at_target();
+                let is_view = !can_change || is_lent || fits.any(|leaf| leaf.is_shared);
                 let kept_by = is_new.then_some(b.target);
                 let is_mut = is_new && is_mut;
                 if is_new {
@@ -1333,17 +1334,42 @@ impl<'a> FnChecker<'a> {
             if self.stand_in_param(to.target).is_some() {
                 continue;
             }
-            let var = &mut self.vars[to.target];
+            let var = &self.vars[to.target];
             let path = to.path_in_target();
-            for b in &mut var.holds_borrows {
-                match &b.held_in {
+            let held_after = |b: &BorrowEntry| {
+                let held = b.held_in.as_ref()?;
+                if held.ty != var.ty {
                     // With another type, it can be anywhere, and not only in the part at `path`.
-                    Some(held) if held.ty != var.ty => b.held_in = None,
-                    Some(held) if held.path.starts_with(path) => b.held_in = HeldIn::new(&var.ty, path.to_vec()),
-                    _ => {}
+                    return None;
                 }
+                if !held.path.starts_with(path) {
+                    return Some(Rc::clone(held));
+                }
+                let stays = (path.len()..held.path.len()).find(|&at| self.fits_in_other_field(b, held, at));
+                HeldIn::new(&var.ty, held.path[..stays.unwrap_or(held.path.len())].to_vec())
+            };
+            let after: Vec<_> = var.holds_borrows.iter().map(held_after).collect();
+            for (b, held_in) in self.vars[to.target].holds_borrows.iter_mut().zip(after) {
+                b.held_in = held_in;
             }
         }
+    }
+
+    /// Whether the pointer `b` can also be in another field of the struct that has the field `held.path[at]`.
+    fn fits_in_other_field(&self, b: &BorrowEntry, held: &HeldIn, at: usize) -> bool {
+        let owners = self.registry.types_at(&held.ty, &held.path[..at]);
+        let [owner @ Type::Struct(name)] = &owners[..] else { return true };
+        let Some(def) = self.registry.structs.get(name) else { return true };
+        // A `&mut` stays what it is: the function's own check refuses a pointer to a part of its data, and a `&` to it.
+        let kept = match &self.registry.types_at(&held.ty, &held.path)[..] {
+            [pointer @ Type::Ref { mutable: true, .. }] => Some(self.registry.aims(pointer)),
+            _ => None,
+        };
+        let others = def.fields.iter().filter(|(name, ..)| *name != held.path[at]);
+        others.map(|(name, ..)| self.registry.field_type(owner, name)).any(|ty| match &kept {
+            Some(kept) => self.registry.aims(&ty).iter().any(|aim| aim.1 == Type::Unknown || kept.contains(aim)),
+            None => self.borrow_or_lock(&ty, b).is_some(),
+        })
     }
 
     /// The shortest-lived data that may be stored through or in `id`.
@@ -1480,7 +1506,8 @@ impl<'a> FnChecker<'a> {
         let told_apart = passed_on || self.registry.pointer_fields(param_ty) <= 1;
         let has_several = self.registry.keeps_several_pointers(param_ty);
         let by_field = self.targets_by_field(param_ty, info, &direct);
-        for to in targets {
+        // A lock isn't a place of its own: the data behind it is in `targets` too.
+        for to in targets.iter().filter(|to| !to.through) {
             // The same goes for a pointer in a field of a struct, if the function can only change `to` through that field:
             // storing `&items.parser.text` in `items.parser` is refused. Two fields can lead to each other's data.
             let is_part = |t: &BorrowEntry| t.target == to.target && paths_overlap(&t.fields, &to.fields);
@@ -1500,12 +1527,18 @@ impl<'a> FnChecker<'a> {
             let can_store = can_store_with(param_ty) && to.came_in.as_ref().is_none_or(|ty| can_store_with(ty));
             let to_is_led = movable.iter().all(|r| r.is_new || !same_but_for_deep(&r.borrow, to));
             for (Reached { borrow, is_view, depth, is_new, .. }, is_direct) in movable.iter().zip(&are_direct) {
+                if std::env::var("KR_DBG").is_ok() {
+                    eprintln!("{function} to {}{}{:?} thr={} | from {}{}{:?} thr={} lock={} mut={} several={} | view={is_view} new={is_new} direct={is_direct} can_store={can_store} keeps={keeps_mut}/{keeps_view} only={only_way:?} led={to_is_led} depth={depth}/{limit}", self.vars[to.target].name, to.target, to.fields, to.through, self.vars[borrow.target].name, borrow.target, borrow.fields, borrow.through, borrow.from_mut_reborrow, borrow.mutable, borrow.several);
+                }
                 if *is_direct && only_way.is_some() && self.pointer_field(param_ty, borrow) == only_way {
                     continue;
                 }
                 // A function can't keep a view of data that its parameter can still change. So a `&mut`
                 // behind the parameter can only end up where a `&mut` fits.
-                let is_new = *is_new && can_store && (*is_direct || *is_view || keeps_mut);
+                if *is_new && !(*is_direct || *is_view || keeps_mut) {
+                    continue;
+                }
+                let is_new = *is_new && can_store;
                 let is_new = is_new && (borrow.mutable || keeps_view);
                 let with_lock = *is_direct || !to.through && (!borrow.mutable || keeps_mut);
                 // A lock on the way to the data holds nothing that has to live long enough: that data
@@ -1566,6 +1599,14 @@ impl<'a> FnChecker<'a> {
                         .with_primary_label(format!("borrow of `{from}` stored in `{into}`"))
                         .with_some_help(self.how_to_store(&info.ty, Some(into.as_str())));
                     self.report(found);
+                }
+                let var = &self.vars[to.target];
+                let is_there = |e: &BorrowEntry| {
+                    paths_overlap(e.path_in(&var.ty), to.path_in_target()) && same_but_for_deep(&e.kept(), &b)
+                };
+                // It is there already, and `can_be_moved_in` knows where it can be now.
+                if self.stand_in_param(to.target).is_none() && var.holds_borrows.iter().any(is_there) {
+                    continue;
                 }
                 let moved = [b];
                 self.store_borrows_in(to, &holders, depth, &moved, false, span);

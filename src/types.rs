@@ -2104,7 +2104,7 @@ impl TypeRegistry {
     }
 
     /// The type of the field `name`, or `Unknown` if `ty` isn't a struct with that field.
-    fn field_type(&self, ty: &Type, name: &str) -> Type {
+    pub fn field_type(&self, ty: &Type, name: &str) -> Type {
         let Type::Struct(owner) = ty else {
             return Type::Unknown;
         };

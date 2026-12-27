@@ -153,6 +153,20 @@ impl<'a> FnChecker<'a> {
         b.new_value.as_ref().map_or(&self.vars[b.target].ty, |new| &new.ty)
     }
 
+    /// The type of what `b` is about: the variable or the new value, or for a lock on a field, that field. The data behind
+    /// such a lock is only reached through the field.
+    pub(super) fn ty_at_lock(&self, b: &BorrowEntry) -> Type {
+        let whole = self.ty_of_target(b);
+        if b.is_way_to_other_data()
+            && let [ty] = &self.registry.types_at(whole, &b.fields)[..]
+            && !b.fields.is_empty()
+            && *ty != Type::Unknown
+        {
+            return ty.clone();
+        }
+        whole.clone()
+    }
+
     /// How long the variable, or the new value, lives that `b` points at.
     fn depth_of_target(&self, b: &BorrowEntry) -> usize {
         b.new_value.as_ref().map_or(self.vars[b.target].declared_depth, |new| new.depth)
@@ -188,12 +202,15 @@ impl<'a> FnChecker<'a> {
             Some(_) if hops(&b.fields) >= MAX_HOPS => vec![Type::Unknown],
             Some(param) => self.registry.types_at(self.param_ty(param), &b.fields),
             None => {
-                let whole = self.ty_of_target(b);
-                let mut found = self.registry.types_at(whole, &b.fields);
+                let whole = self.ty_at_lock(b);
+                if b.is_way_to_other_data() && !b.fields.is_empty() && whole != *self.ty_of_target(b) {
+                    return vec![whole];
+                }
+                let mut found = self.registry.types_at(&whole, &b.fields);
                 if matches!(whole, Type::Ref { .. } | Type::StrView)
                     || found.contains(&Type::Unknown)
                 {
-                    found.push(whole.clone());
+                    found.push(whole);
                 }
                 found
             }
@@ -231,7 +248,8 @@ impl<'a> FnChecker<'a> {
             return types.iter().any(|t| self.points_into(holder, t));
         }
         // `b` can also stand for the data behind this variable, if it is a pointer.
-        let mut ty = self.ty_of_target(b);
+        let whole = self.ty_at_lock(b);
+        let mut ty = &whole;
         loop {
             if self.points_into(holder, ty) {
                 return true;
@@ -943,7 +961,8 @@ impl<'a> FnChecker<'a> {
 
     /// Where the pointers stored in the data at `b` may point.
     pub(super) fn content_of(&self, b: &BorrowEntry) -> Vec<BorrowEntry> {
-        if b.from_mut_reborrow || b.flat {
+        // Next to a lock, there is always a borrow of the data that the lock is about.
+        if b.is_way_to_other_data() || b.flat {
             return Vec::new();
         }
         if let Some(param) = self.stand_in_param(b.target) {
