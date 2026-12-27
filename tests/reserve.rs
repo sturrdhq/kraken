@@ -94,6 +94,20 @@ fn main() {
 }
 "#;
 
+/// The program made from this C code.
+fn compiled(dir: &TempDir, name: &str, code: &str) -> PathBuf {
+    let (file, program) = (dir.0.join(format!("{name}.c")), dir.0.join(name));
+    fs::write(&file, code).expect("write the C code");
+    let clang = Command::new("clang")
+        .args(["-std=gnu11", "-fwrapv", "-fexceptions", "-w", "-O2", "-o"])
+        .args([&program, &file])
+        .arg("-lm")
+        .output()
+        .expect("run clang");
+    assert!(clang.status.success(), "{}", String::from_utf8_lossy(&clang.stderr));
+    program
+}
+
 /// Counts how often a list, a text or a map gets other memory.
 #[test]
 fn room_is_made_at_once_or_seldom() {
@@ -112,15 +126,7 @@ fn room_is_made_at_once_or_seldom() {
     let end = "static void kr_fn_end(KrStrView v0, size_t v1) {\n";
     assert_eq!(code.matches(end).count(), 1);
     code = code.replace(end, &format!("{end}    printf(\"%zu \", kr_moves);\n"));
-    let (file, program) = (dir.0.join("steps.c"), dir.0.join("steps"));
-    fs::write(&file, format!("#include <stddef.h>\nstatic size_t kr_moves;\n{code}")).expect("write the C code");
-    let clang = Command::new("clang")
-        .args(["-std=gnu11", "-fwrapv", "-fexceptions", "-w", "-O2", "-o"])
-        .args([&program, &file])
-        .arg("-lm")
-        .output()
-        .expect("run clang");
-    assert!(clang.status.success(), "{}", String::from_utf8_lossy(&clang.stderr));
+    let program = compiled(&dir, "steps", &format!("#include <stddef.h>\nstatic size_t kr_moves;\n{code}"));
     let out = Command::new(&program).output().expect("run the program");
     let out = String::from_utf8(out.stdout).expect("text");
     let lines: Vec<&str> = out.lines().filter(|line| *line != "begin").collect();
@@ -134,6 +140,51 @@ fn room_is_made_at_once_or_seldom() {
     for what in ["list, one by one 100000", "text, one by one 100000", "map, one by one 57000"] {
         assert!(moves(what) <= 20, "{out}");
     }
+}
+
+const FIRST: &str = r#"
+struct Pair { name: str, n: int }
+
+fn end(what: &str, n: usize) { print(what, n) }
+
+fn main() {
+    let mut bytes: [u8] = []
+    bytes.push(1)
+    end("u8", bytes.len())
+    let mut small: [u16] = []
+    small.push(1)
+    end("u16", small.len())
+    let mut numbers: [int] = []
+    for i in 0..4 { numbers.push(i) }
+    end("int", numbers.len())
+    numbers.push(4)
+    end("int", numbers.len())
+    let mut pairs: [Pair] = []
+    for i in 0..4 { pairs.push(Pair(name: str("a"), n: i)) }
+    end("Pair", pairs.len())
+    let mut wide: [[int; 200]] = []
+    wide.push([0; 200])
+    end("wide", wide.len())
+}
+"#;
+
+/// Most lists stay short. The first room is for 4 items, for more if they are small, and for 1 if they are large.
+#[test]
+fn the_first_push_makes_little_room() {
+    let dir = TempDir::new("first");
+    let out = dir.kraken(&["emit-c"], FIRST);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let mut code = String::from_utf8(out.stdout).expect("C code");
+    let grow = "static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new_size) {\n";
+    let end = "static void kr_fn_end(KrStrView v0, size_t v1) {\n";
+    assert!(code.contains(grow) && code.contains(end));
+    code = code.replace(grow, &format!("{grow}    kr_bytes = new_size;\n"));
+    code = code.replace(end, &format!("{end}    printf(\"%zu \", kr_bytes);\n"));
+    let program = compiled(&dir, "first", &format!("#include <stddef.h>\nstatic size_t kr_bytes;\n{code}"));
+    let out = Command::new(&program).output().expect("run the program");
+    let out = String::from_utf8(out.stdout).expect("text");
+    let wanted = ["16 u8 1", "16 u16 1", "32 int 4", "64 int 5", "128 Pair 4", "1600 wide 1"];
+    assert_eq!(out.lines().collect::<Vec<_>>(), wanted);
 }
 
 /// Every system refuses these sizes. For many smaller ones, macOS gives more memory than there is.

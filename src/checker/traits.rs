@@ -38,6 +38,7 @@ struct Difference {
     message: String,
     at: Span,
     in_trait: Span,
+    help: Option<String>,
 }
 
 fn other_type_params(f: &FnDecl, at: Span, has: usize) -> Difference {
@@ -449,13 +450,15 @@ impl<'p> ProgramChecker<'p> {
                         of_the_trait.push(name.clone());
                         continue;
                     }
+                    let here = format!("write `{} {{ ... }}` for the trait in this `impl`", signature_text(f));
+                    let help = other.help.map_or(here.clone(), |help| format!("{help}; or {here}"));
                     let message =
                         format!("`{owner}` has a function `{name}`, but it doesn't fit the trait `{of_trait}`");
                     let found = Diagnostic::error(message, i.head())
                         .with_code("impl-signature")
                         .with_label(if other.at == Span::default() { own } else { other.at }, other.message)
                         .with_label(other.in_trait, "the trait says this")
-                        .with_help(format!("write `{} {{ ... }}` for the trait in this `impl`", signature_text(f)));
+                        .with_help(help);
                     all.push(found);
                     wrong.push(name.clone());
                 }
@@ -475,7 +478,8 @@ impl<'p> ProgramChecker<'p> {
                 let message = format!("`{name}` doesn't fit the trait `{of_trait}`: {}", other.message);
                 let found = Diagnostic::error(message, if other.at == Span::default() { at } else { other.at })
                     .with_code("impl-signature")
-                    .with_label(other.in_trait, "the trait says this");
+                    .with_label(other.in_trait, "the trait says this")
+                    .with_some_help(other.help);
                 all.push(found);
                 wrong.push(name.clone());
             }
@@ -576,7 +580,7 @@ impl<'p> ProgramChecker<'p> {
 
     /// `is_known` is false if a mistake after a `from` hides what the results borrow from.
     fn difference(&self, wanted: &FnSig, sig: &FnSig, is_known: bool) -> Option<Difference> {
-        let differ = |message: String, at: Span, in_trait: Span| Some(Difference { message, at, in_trait });
+        let differ = |message: String, at: Span, in_trait: Span| Some(Difference { message, at, in_trait, help: None });
         let whole = |sig: &FnSig| sig.places.name;
         let of_self = |sig: &FnSig| sig.params[0].2;
         match (wanted.has_self, sig.has_self) {
@@ -648,8 +652,24 @@ impl<'p> ProgramChecker<'p> {
             };
             return differ(format!("{message}, but the trait doesn't say that"), at, in_trait);
         }
-        None
+        // A call can name its arguments, and it uses the names of the trait.
+        let names = |sig: &FnSig| -> Vec<String> { sig.params[skip..].iter().map(|(name, ..)| name.clone()).collect() };
+        let (this, that) = (names(sig), names(wanted));
+        let i = this.iter().zip(&that).position(|(this, that)| !is_name_of(that, this))?;
+        let help = match that.iter().any(|that| is_name_of(that, &this[i])) {
+            true => format!("the trait has them in this order: `{}`", that.join(", ")),
+            false => format!("call it `{0}`, or `_{0}` if nothing uses it", that[i]),
+        };
+        let message = format!("the trait calls this parameter `{}`", that[i]);
+        let (at, in_trait) = (sig.params[skip + i].2, wanted.params[skip + i].2);
+        Some(Difference { message, at, in_trait, help: Some(help) })
     }
+}
+
+/// True if an argument with this name in a call is for the parameter `param`. A parameter that nothing uses is called
+/// `_by`, and a call still says `by: 3`.
+pub(crate) fn is_name_of(name: &str, param: &str) -> bool {
+    param == name || param.strip_prefix('_') == Some(name)
 }
 
 /// `fn area(&self) -> float`, as it is written in a trait.

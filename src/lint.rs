@@ -2028,6 +2028,24 @@ fn all() -> int fails str {
         );
     }
 
+    /// Only the compiler knows the type of the error, and that `main` can't declare `fails`.
+    #[test]
+    fn help_for_an_error_that_is_not_declared() {
+        let handle = "handle the error with `else err { ... }`";
+        let cases = [
+            ("fn f() { fail str(\"a\") }\nfn main() { f() }", Some("add `fails str` to `f`".to_string())),
+            ("fn f() { fail \"a\" }\nfn main() { f() }", Some("add `fails &str` to `f`".to_string())),
+            ("fn main() { fail \"a\" }", None),
+            ("fn g() fails int { fail 1 }\nfn main() { try g() }", Some(format!("`main` cannot declare `fails`; {handle}"))),
+            ("fn g() fails int { fail 1 }\nfn f() { try g() }\nfn main() { f() }", Some(format!("add `fails i64` to `f`, or {handle}"))),
+        ];
+        for (src, help) in cases {
+            let all = lints(src);
+            assert_eq!(all.len(), 1, "{src}: {all:?}");
+            assert_eq!((all[0].rule, &all[0].help), ("cannot-fail", &help), "{src}");
+        }
+    }
+
     #[test]
     fn borrows() {
         expect(

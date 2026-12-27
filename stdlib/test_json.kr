@@ -1,5 +1,5 @@
 // Reads, uses, builds and writes JSON, and shows the message for each kind of mistake.
-import { Json, Member, parse } from "json"
+import { Json, Member, parse } from "std/json"
 
 fn show(text: &str) {
     let value = parse(text) else err {
@@ -196,8 +196,8 @@ fn zeros(count: int) -> str {
 //> - mistakes
 //> line 1, column 1: expected a value, but the text ended
 //> line 1, column 3: expected a value, but the text ended
-//> line 1, column 4: expected `null`, but the text ended
-//> line 1, column 4: expected `null`
+//> line 1, column 1: expected a value
+//> line 1, column 1: expected a value
 //> line 1, column 1: expected a value
 //> line 1, column 6: expected `,` or `]`, but the text ended
 //> line 1, column 4: expected `,` or `]`

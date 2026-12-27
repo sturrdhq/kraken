@@ -4,7 +4,7 @@
 // one before it. `run_tests.py` works out the right answers in Python.
 //
 // Each text comes after a line with its length in bytes, and has a new line after it.
-import { Json, parse } from "json"
+import { Json, parse } from "std/json"
 
 /// Prints everything about one text. Returns its value, or the one before it if the text isn't JSON.
 fn show(text: &str, before: Json) -> Json {

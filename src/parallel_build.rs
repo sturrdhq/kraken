@@ -1165,6 +1165,7 @@ KR_CALM extern uint64_t kr_rt_hash_bytes(const uint8_t* data, size_t len);
 KR_CALM extern uint64_t kr_rt_hash_key_bytes(const uint8_t* data, size_t len, size_t cap);
 KR_CALM extern uint64_t kr_rt_hash_u128(kr_u128 x, size_t cap);
 
+KR_CALM extern size_t kr_rt_fmt_u64(uint64_t v, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_u128(kr_u128 v, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_i128(kr_i128 v, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_u128_zpad(kr_u128 v, size_t width, uint8_t* out);
@@ -1189,6 +1190,8 @@ KR_CALM extern void kr_rt_print_quoted_char(uint32_t v);
 
 KR_CALM extern KrStrView kr_rt_strview_trim_wide(KrStrView s);
 KR_CALM extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
+KR_CALM extern size_t kr_rt_text_plain_end(KrStrView s, size_t start);
+KR_CALM extern void kr_rt_text_add_quoted(KrStr* b, KrStrView s);
 KR_CALM extern bool kr_rt_split_next(KrSplit* it, KrStrView* part);
 KR_CALM extern bool kr_rt_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part);
 KR_CALM extern KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to);
@@ -1219,6 +1222,7 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_hash_bytes kr_rt_hash_bytes
 #define kr_hash_key_bytes kr_rt_hash_key_bytes
 #define kr_hash_u128 kr_rt_hash_u128
+#define kr_fmt_u64 kr_rt_fmt_u64
 #define kr_fmt_u128 kr_rt_fmt_u128
 #define kr_fmt_i128 kr_rt_fmt_i128
 #define kr_fmt_u128_zpad kr_rt_fmt_u128_zpad
@@ -1241,6 +1245,8 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_print_quoted_char kr_rt_print_quoted_char
 #define kr_strview_trim_wide kr_rt_strview_trim_wide
 #define kr_text_find kr_rt_text_find
+#define kr_text_plain_end kr_rt_text_plain_end
+#define kr_text_add_quoted kr_rt_text_add_quoted
 #define kr_split_next kr_rt_split_next
 #define kr_split_part kr_rt_split_part
 #define kr_text_replace kr_rt_text_replace
@@ -1483,13 +1489,19 @@ KR_MIN_MAX(kr_min_f32, float, uint32_t, |, fminf)
 KR_MIN_MAX(kr_max_f32, float, uint32_t, &, fmaxf)
 KR_MIN_MAX(kr_min_f64, double, uint64_t, |, fmin)
 KR_MIN_MAX(kr_max_f64, double, uint64_t, &, fmax)
-KR_UNUSED static inline size_t kr_fmt_u64(uint64_t v, uint8_t* out) { return kr_fmt_u128(v, out); }
-KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) { return kr_fmt_i128(v, out); }
+KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) {
+    if (v >= 0) return kr_fmt_u64((uint64_t)v, out);
+    out[0] = '-';
+    return 1u + kr_fmt_u64(0u - (uint64_t)v, out + 1);
+}
+KR_UNUSED static inline size_t kr_first_room(size_t item) { return item < 4u ? 16u / item : item <= 1024u ? 4u : 1u; }
 KR_UNUSED static inline size_t kr_fmt_text(const char* text, uint8_t* out) {
     size_t len = strlen(text); memcpy(out, text, len); return len;
 }
 KR_UNUSED static inline size_t kr_fmt_bool(bool b, uint8_t* out) {
-    return kr_fmt_text(b ? "true" : "false", out);
+    memcpy(out, b ? "true" : "fals", 4);
+    out[4] = 'e';
+    return b ? 4u : 5u;
 }
 KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) { return kr_utf8_encode(cp, out); }
 KR_UNUSED static inline void kr_print_strview(KrStrView v) { if (v.len > 0) fwrite(v.ptr, 1, v.len, stdout); }
@@ -1536,6 +1548,36 @@ KR_UNUSED static inline void kr_text_add_char(KrStr* b, uint32_t c) {
     }
     kr_text_reserve(b, 2u + (c > 0x7FFu) + (c > 0xFFFFu));
     b->len += kr_utf8_encode(c, b->ptr + b->len);
+}
+KR_UNUSED static inline uint8_t* kr_text_write(uint8_t* at, KrStrView s) {
+    if (s.len == 0) return at;
+    memcpy(at, s.ptr, s.len);
+    return at + s.len;
+}
+#define KR_TEXT_ADD(name, type)                                               \
+    static void kr_text_add_grow_##name(KrStr* b, type v);                    \
+    KR_UNUSED static void kr_text_add_##name(KrStr* b, type v) {              \
+        if (KR_LIKELY(b->cap - b->len >= KR_FMT_MOST)) {                      \
+            b->len += kr_fmt_##name(v, b->ptr + b->len);                      \
+        } else {                                                              \
+            kr_text_add_grow_##name(b, v);                                    \
+        }                                                                     \
+    }                                                                         \
+    KR_UNUSED KR_NOINLINE static void kr_text_add_grow_##name(KrStr* b, type v) { \
+        uint8_t text[KR_FMT_MOST];                                            \
+        KrStr made = {text, 0, KR_FMT_MOST};                                  \
+        kr_text_add_##name(&made, v);                                         \
+        kr_text_add(b, (KrStrView){text, made.len});                          \
+    }
+KR_TEXT_ADD(i64, int64_t)
+KR_TEXT_ADD(u64, uint64_t)
+KR_TEXT_ADD(i128, kr_i128)
+KR_TEXT_ADD(u128, kr_u128)
+KR_TEXT_ADD(f32, float)
+KR_TEXT_ADD(f64, double)
+
+KR_UNUSED static inline void kr_text_add_bool(KrStr* b, bool v) {
+    kr_text_add(b, v ? (KrStrView){(const uint8_t*)"true", 4} : (KrStrView){(const uint8_t*)"false", 5});
 }
 KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
     size_t len = s.len;
@@ -1617,6 +1659,7 @@ uint64_t kr_rt_hash_bytes(const uint8_t* data, size_t len) { return kr_hash_byte
 uint64_t kr_rt_hash_key_bytes(const uint8_t* data, size_t len, uint64_t salt) { return kr_hash_key_bytes(data, len, salt); }
 uint64_t kr_rt_hash_u128(kr_u128 x, uint64_t salt) { return kr_hash_u128(x, salt); }
 
+size_t kr_rt_fmt_u64(uint64_t v, uint8_t* out) { return kr_fmt_u64(v, out); }
 size_t kr_rt_fmt_u128(kr_u128 v, uint8_t* out) { return kr_fmt_u128(v, out); }
 size_t kr_rt_fmt_i128(kr_i128 v, uint8_t* out) { return kr_fmt_i128(v, out); }
 size_t kr_rt_fmt_u128_zpad(kr_u128 v, size_t width, uint8_t* out) { return kr_fmt_u128_zpad(v, width, out); }
@@ -1641,6 +1684,8 @@ void kr_rt_print_quoted_char(uint32_t v) { kr_print_quoted_char(v); }
 
 KrStrView kr_rt_strview_trim_wide(KrStrView s) { return kr_strview_trim_wide(s); }
 size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from) { return kr_text_find(s, needle, from); }
+size_t kr_rt_text_plain_end(KrStrView s, size_t start) { return kr_text_plain_end(s, start); }
+void kr_rt_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted(b, s); }
 bool kr_rt_split_next(KrSplit* it, KrStrView* part) { return kr_split_next(it, part); }
 bool kr_rt_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part) { return kr_split_part(s, separator, at, part); }
 KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to) { return kr_text_replace(s, from, to); }
@@ -1930,8 +1975,9 @@ mod tests {
         ];
         writers.extend(std);
         let has: HashSet<&str> = generated_names(KR_SHARED_RUNTIME_H).chain(generated_names(KR_TASKS_SHARD_PREAMBLE)).collect();
-        // Only `kr_fmt_f64` and `kr_fmt_f32` call these, although `kr_fmt_{write}` could be one of them.
-        let inner = ["kr_fmt_decimal", "kr_fmt_special"];
+        // Only other functions of the runtime call these, although `kr_fmt_{write}` could be one of them.
+        let inner =
+            ["kr_fmt_decimal", "kr_fmt_special", "kr_fmt_short", "kr_fmt_eight_digits", "kr_fmt_sixteen_digits"];
         let names: HashSet<&str> = writers.iter().flat_map(|text| generated_names(text)).collect();
         // Names such as `kr_max_{ty}`: what is before the `{` and after the `}`.
         let mut patterns: HashSet<(&str, &str)> = HashSet::new();

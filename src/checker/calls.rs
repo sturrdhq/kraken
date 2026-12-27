@@ -427,6 +427,7 @@ impl<'a> FnChecker<'a> {
                     came_in: None,
                     in_new: 0,
                     new_value: None,
+                    held_in: None,
                     mutable: false,
                     span,
                 });
@@ -693,7 +694,7 @@ impl<'a> FnChecker<'a> {
         let can_edit = !sig.name.contains('[') && module_of(&sig.name) == module_of(&self.fn_name);
         for (arg, (pname, pty, pspan)) in args.iter().zip(&sig.params[self_count..]) {
             if let Some(n) = &arg.name
-                && n.name != *pname
+                && !is_name_of(&n.name, pname)
             {
                 self.mistake(
                     "argument-form",
@@ -762,6 +763,7 @@ impl<'a> FnChecker<'a> {
                             came_in: None,
                             in_new: 0,
                             new_value: None,
+                            held_in: None,
                             mutable: p_mut,
                             span: arg.value.span,
                         },
@@ -1096,7 +1098,7 @@ impl<'a> FnChecker<'a> {
         let came_in = Some(Rc::new(holder.clone()));
         for b in borrows {
             let came_in = came_in.clone();
-            push_borrow_unique(&mut out, BorrowEntry { deep: true, came_in, span, ..b });
+            push_borrow_unique(&mut out, BorrowEntry { deep: true, came_in, held_in: None, span, ..b });
         }
         Some((depth, out))
     }
@@ -1275,6 +1277,7 @@ impl<'a> FnChecker<'a> {
             return;
         }
         let targets = self.reachable_mut_targets(&infos[param]);
+        self.can_be_moved_in(&targets);
         self.share_borrows_between(&sig.name, &sig.params[param].1, &infos[param], &targets, spans[param]);
 
         let limits = targets.iter().map(|t| self.write_limit(t.target));
@@ -1324,6 +1327,25 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// A call or a `close` can move the pointers in the data at `targets`, but only within that data.
+    pub(super) fn can_be_moved_in(&mut self, targets: &[BorrowEntry]) {
+        for to in targets {
+            if self.stand_in_param(to.target).is_some() {
+                continue;
+            }
+            let var = &mut self.vars[to.target];
+            let path = to.path_in_target();
+            for b in &mut var.holds_borrows {
+                match &b.held_in {
+                    // With another type, it can be anywhere, and not only in the part at `path`.
+                    Some(held) if held.ty != var.ty => b.held_in = None,
+                    Some(held) if held.path.starts_with(path) => b.held_in = HeldIn::new(&var.ty, path.to_vec()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// The shortest-lived data that may be stored through or in `id`.
     pub(super) fn write_limit(&self, id: VarId) -> usize {
         let var = &self.vars[id];
@@ -1366,7 +1388,11 @@ impl<'a> FnChecker<'a> {
         }
         let var = &mut self.vars[to.target];
         var.value_depth = var.value_depth.max(depth);
-        let kept: Vec<BorrowEntry> = borrows.iter().map(BorrowEntry::kept).collect();
+        // Only then the whole new value is at `to`, with its own fields.
+        let is_there = !to.deep && !to.through && to.new_value.is_none();
+        let part = holders.first().filter(|_| is_there && holders.len() == 1).unwrap_or(&Type::Error);
+        let put_there = |b: &BorrowEntry| b.kept().put_in(&var.ty, to.path_in_target(), part);
+        let kept: Vec<BorrowEntry> = borrows.iter().map(put_there).collect();
         if is_new && self.registry.keeps_several_pointers(&var.ty) {
             combine_borrows(&mut var.holds_borrows, kept);
         } else {
@@ -1507,6 +1533,12 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// The borrows of a value that becomes the field `field` of a new value of the type `made`.
+    fn pointers_of_field(&self, info: ExprInfo, made: &Type, field: &str) -> Vec<BorrowEntry> {
+        let (part, path) = (info.ty.clone(), [field.to_string()]);
+        self.pointers_in(info).into_iter().map(|b| b.put_in(made, &path, &part)).collect()
+    }
+
     /// The borrows of a value that is put in a variable or in another value. If it is one pointer, each
     /// of them stands for one pointer, whatever the value was taken from.
     pub(super) fn pointers_in(&self, info: ExprInfo) -> Vec<BorrowEntry> {
@@ -1580,6 +1612,7 @@ impl<'a> FnChecker<'a> {
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
+        let made = Type::Struct(name.to_string());
         let lock_start = self.held();
 
         if all_positional {
@@ -1588,7 +1621,7 @@ impl<'a> FnChecker<'a> {
                 self.report(Diagnostic::error(message, span).with_code("field-count"));
                 return ExprInfo::error();
             }
-            for (arg, (_, fty, _)) in args.iter().zip(&def.fields) {
+            for (arg, (fname, fty, _)) in args.iter().zip(&def.fields) {
                 let mut info = self.check_expr(&arg.value, Some(fty));
                 self.needs_value(&mut info, &arg.value);
                 self.check_assignable_type(fty, &mut info, arg.value.span);
@@ -1596,7 +1629,7 @@ impl<'a> FnChecker<'a> {
                 self.hold_argument(&info);
                 max_depth = max_depth.max(info.value_depth);
                 min_write_depth = min_write_depth.min(info.write_depth);
-                combine_borrows(&mut borrows, self.pointers_in(info));
+                combine_borrows(&mut borrows, self.pointers_of_field(info, &made, fname));
             }
         } else {
             let mut provided: HashMap<&str, Span> = HashMap::new();
@@ -1617,7 +1650,7 @@ impl<'a> FnChecker<'a> {
                     self.hold_argument(&info);
                     max_depth = max_depth.max(info.value_depth);
                     min_write_depth = min_write_depth.min(info.write_depth);
-                    combine_borrows(&mut borrows, self.pointers_in(info));
+                    combine_borrows(&mut borrows, self.pointers_of_field(info, &made, fname));
                 } else {
                     let found = Diagnostic::error(format!("`{name}` has no field `{fname}`"), arg.span)
                         .with_code("no-such-member");

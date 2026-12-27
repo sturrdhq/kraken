@@ -84,7 +84,7 @@ KR_UNUSED static inline uint64_t kr_scale(KrPower power, uint64_t number) {
 /* The shortest decimal number that is closer to m * 2^e than to any other float, and of these the closest one.
  * If two are equally close, it is the one with an even last digit. `below_is_closer` is for a power of two: the
  * float below it is only half as far away as the one above. */
-KR_UNUSED static inline KrDecimal kr_shortest(uint64_t m, int e, bool below_is_closer) {
+KR_UNUSED KR_NOINLINE static KrDecimal kr_shortest_exact(uint64_t m, int e, bool below_is_closer) {
     /* 10^k is just below the distance between two floats. */
     int k = (int)(((int64_t)e * 1262611 - (below_is_closer ? 524031 : 0)) >> 22);
     int shift = e + kr_log2_of_ten(-k) + 1;
@@ -112,61 +112,82 @@ KR_UNUSED static inline KrDecimal kr_shortest(uint64_t m, int e, bool below_is_c
     return (KrDecimal){digits + (value > middle || (value == middle && digits % 2u == 1u)), k};
 }
 
-/* The 8 digits of a number, one in each byte, with the first digit in the lowest one. */
-KR_UNUSED static inline uint64_t kr_eight_digits(uint32_t number) {
-    uint64_t v = (uint64_t)(number % 10000u) << 32 | number / 10000u;
-    uint64_t hundreds = ((v * 10486u) >> 20) & UINT64_C(0x0000007f0000007f);
-    v = (v - 100u * hundreds) << 16 | hundreds;
-    uint64_t tens = ((v * 103u) >> 10) & UINT64_C(0x000f000f000f000f);
-    return (v - 10u * tens) << 8 | tens;
+/* The same for m from 2^23 to 2^53, if the float below isn't closer. In nearly all cases 64 bits are enough to see on
+ * which side of an end a number is. If not, `kr_shortest_exact` looks at all of them. */
+KR_UNUSED static inline KrDecimal kr_shortest(uint64_t m, int e) {
+    int k = (int)(((int64_t)e * 1262611) >> 22);
+    /* 10^-k, as in `kr_power_of_ten`, but the highest bit can be 0. */
+    unsigned at = (unsigned)(13 * 28 - k);
+    int small_power = (int)(at % 28u);
+    const uint64_t* large = kr_large_powers[at / 28u];
+    uint64_t small = kr_small_powers[small_power];
+    kr_u128 rest = (kr_u128)large[1] * small + (uint64_t)(((kr_u128)large[2] * small) >> 64);
+    kr_u128 power = (kr_u128)large[0] * small + (uint64_t)(rest >> 64);
+    uint64_t high = (uint64_t)(power >> 64);
+    int shift = e + 2 + kr_log2_of_ten(-k - small_power) + kr_log2_of_ten(small_power); /* from 1 to 5 */
+    /* m * 2^e / 10^k: a whole number, and 64 bits after the point. */
+    uint64_t number = m << shift;
+    kr_u128 all = (kr_u128)high * number + (uint64_t)(((kr_u128)(uint64_t)power * number) >> 64);
+    uint64_t digits = (uint64_t)(all >> 64);
+    uint64_t fraction = (uint64_t)all;
+    /* How far it is to the multiples of ten below and above, and to the ends, with 60 bits after the point. */
+    uint64_t tens = digits / 10u * 10u;
+    uint64_t below = (digits - tens) << 60 | fraction >> 4;
+    uint64_t above = (UINT64_C(10) << 60) - below;
+    uint64_t end = high >> (5 - shift);
+    if (KR_UNLIKELY(below - end + 2u <= 4u || above - end + 2u <= 4u || fraction - (UINT64_C(1) << 63) + 2u <= 4u)) {
+        return kr_shortest_exact(m, e, false);
+    }
+    digits += fraction >> 63;
+    if (below < end) digits = tens;
+    if (above < end) digits = tens + 10u;
+    return (KrDecimal){digits, k};
 }
 
-/* Writes a number that isn't 0. From 0.00001 up to 10^`whole`, there is no `e`. */
+/* Writes a number that isn't 0 and has at most 17 digits. From 0.00001 up to 10^`whole`, there is no `e`. Each copy has
+ * a fixed size, and what is too much of it gets written over or isn't counted. */
 KR_UNUSED static size_t kr_fmt_decimal(KrDecimal d, bool negative, int whole, uint8_t* out) {
-    const uint64_t zeros = UINT64_C(0x3030303030303030);
-    /* 17 digits, with zeros at both ends. */
-    uint8_t text[24];
-    uint64_t upper = d.digits / 100000000u;
-    uint64_t a = kr_eight_digits((uint32_t)(upper % 100000000u));
-    uint64_t b = kr_eight_digits((uint32_t)(d.digits % 100000000u));
-    text[0] = (uint8_t)('0' + upper / 100000000u);
-    uint64_t a_text = a | zeros;
-    uint64_t b_text = b | zeros;
-    memcpy(text + 1, &a_text, 8);
-    memcpy(text + 9, &b_text, 8);
-    int first = text[0] != '0' ? 0 : a != 0 ? 1 + __builtin_ctzll(a) / 8 : 9 + __builtin_ctzll(b) / 8;
-    int end = b != 0 ? 17 - __builtin_clzll(b) / 8 : a != 0 ? 9 - __builtin_clzll(a) / 8 : 1;
-    const uint8_t* digits = text + first;
-    int count = end - first;
-    int exponent = d.power + 16 - first; /* of the first digit */
+    while (d.digits < UINT64_C(1000000000000000)) {
+        d.digits *= 10u;
+        d.power--;
+    }
+    /* Now it has 16 or 17 digits. */
+    uint32_t upper = (uint32_t)(d.digits / 100000000u);
+    uint32_t lower = (uint32_t)(d.digits % 100000000u);
+    uint8_t first = (uint8_t)(upper / 100000000u);
+    int has_first = first != 0;
+    KrTwoLongs digits = kr_sixteen_digits(upper % 100000000u, lower);
+    KrTwoLongs text = digits | UINT64_C(0x3030303030303030);
+    int count = has_first; /* without the zeros at the end */
+    if (digits[1] != 0) {
+        count += 16 - __builtin_clzll(digits[1]) / 8;
+    } else if (digits[0] != 0) {
+        count += 8 - __builtin_clzll(digits[0]) / 8;
+    }
+    int exponent = d.power + 15 + has_first; /* of the first digit */
 
     uint8_t* at = out;
-    if (negative) *at++ = '-';
+    *at = '-';
+    at += negative;
     if (exponent >= -5 && (exponent < whole || exponent < count)) {
         if (exponent < 0) {
-            memcpy(at, "0.0000", 6);
+            memcpy(at, "0.000000", 8);
             at += 1 - exponent;
-            memcpy(at, digits, (size_t)count);
-            return (size_t)(at - out) + (size_t)count;
         }
+        *at = (uint8_t)('0' + first);
+        memcpy(at + has_first, &text, 16);
         int before = exponent + 1;
-        if (count <= before) {
-            memset(at, '0', (size_t)before);
-            memcpy(at, digits, (size_t)count);
-            return (size_t)(at - out) + (size_t)before;
-        }
-        memcpy(at, digits, (size_t)before);
+        if (exponent < 0 || count <= before) return (size_t)(at - out) + (size_t)(exponent < 0 ? count : before);
         at += before;
-        *at++ = '.';
-        memcpy(at, digits + before, (size_t)(count - before));
-        return (size_t)(at - out) + (size_t)(count - before);
+        memmove(at + 1, at, 16);
+        *at = '.';
+        return (size_t)(at - out) + (size_t)(count - before) + 1u;
     }
-    *at++ = digits[0];
-    if (count > 1) {
-        *at++ = '.';
-        memcpy(at, digits + 1, (size_t)(count - 1));
-        at += count - 1;
-    }
+    at[1] = (uint8_t)('0' + first);
+    memcpy(at + 1 + has_first, &text, 16);
+    at[0] = at[1];
+    at[1] = '.';
+    at += count > 1 ? count + 1 : 1;
     *at++ = 'e';
     *at++ = exponent < 0 ? '-' : '+';
     unsigned size = (unsigned)(exponent < 0 ? -exponent : exponent);
@@ -192,12 +213,17 @@ KR_UNUSED static size_t kr_fmt_f64(double v, uint8_t* out) {
     double size = fabs(v);
     /* A whole number has all of its digits. */
     if (size < 1e16 && size == (double)(uint64_t)size) {
-        return kr_fmt_decimal((KrDecimal){(uint64_t)size, 0}, negative, 16, out);
+        out[0] = '-';
+        return negative + kr_fmt_u64((uint64_t)size, out + negative);
     }
     uint64_t m = bits & ((UINT64_C(1) << 52) - 1u);
     int e = (int)(bits >> 52 & 0x7ffu);
-    KrDecimal d = e == 0 ? kr_shortest(m, -1074, false)
-                         : kr_shortest(m | UINT64_C(1) << 52, e - 1075, m == 0 && e > 1);
+    KrDecimal d;
+    if (KR_LIKELY(m != 0 && e != 0)) {
+        d = kr_shortest(m | UINT64_C(1) << 52, e - 1075);
+    } else {
+        d = kr_shortest_exact(e == 0 ? m : UINT64_C(1) << 52, e == 0 ? -1074 : e - 1075, e > 1);
+    }
     return kr_fmt_decimal(d, negative, 16, out);
 }
 
@@ -208,10 +234,17 @@ KR_UNUSED static size_t kr_fmt_f32(float v, uint8_t* out) {
     bool negative = bits >> 31 != 0;
     float size = fabsf(v);
     if (size < 1e8f && size == (float)(uint32_t)size) {
-        return kr_fmt_decimal((KrDecimal){(uint32_t)size, 0}, negative, 8, out);
+        out[0] = '-';
+        return negative + kr_fmt_u64((uint32_t)size, out + negative);
     }
     uint32_t m = bits & ((1u << 23) - 1u);
     int e = (int)(bits >> 23 & 0xffu);
-    KrDecimal d = e == 0 ? kr_shortest(m, -149, false) : kr_shortest(m | 1u << 23, e - 150, m == 0 && e > 1);
-    return kr_fmt_decimal(d, negative, 8, out);
+    KrDecimal d;
+    if (KR_LIKELY(m != 0 && e != 0)) {
+        d = kr_shortest(m | 1u << 23, e - 150);
+    } else {
+        d = kr_shortest_exact(e == 0 ? m : 1u << 23, e == 0 ? -149 : e - 150, e > 1);
+    }
+    /* It has at most 9 digits, and `kr_fmt_decimal` wants 16 or 17. */
+    return kr_fmt_decimal((KrDecimal){d.digits * 100000000u, d.power - 8}, negative, 8, out);
 }

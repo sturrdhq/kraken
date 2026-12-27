@@ -1,3 +1,35 @@
+/// Writes a value as JSON: a struct, a list, a map, text, a number, or a `Json`.
+///
+///     print(json.stringify(&team))        // {"name":"Core","users":[]}
+///
+/// The fields come in the order of the struct. An empty optional is `null`, and so is a `nan`, because JSON has
+/// no other word for them. A map has no fixed order, so its members come in another order in each run. A struct
+/// that contains itself can have 5,000 levels, and more is a panic.
+pub fn stringify[T](value: &T) -> str {
+    let mut out = str("")
+    write_value(&mut out, value, 0)
+    return out
+}
+
+/// Writes the same as `stringify`, but over several lines, with two spaces for each level.
+pub fn pretty[T](value: &T) -> str {
+    let mut out = str("")
+    pretty_value(&mut out, value, 0)
+    return out
+}
+
+/// Writes a value inside of another one. `level` is how many are around it.
+// lint: allow(unused-function, unused-parameter)
+fn write_value[T](out: &mut str, value: &T, level: int) {
+    // The compiler writes this for each type. See `src/checker/json.rs`.
+}
+
+/// The same for `pretty`. A program that only uses `stringify` doesn't have it.
+// lint: allow(unused-function, unused-parameter)
+fn pretty_value[T](out: &mut str, value: &T, level: int) {
+    // The compiler writes this for each type too.
+}
+
 /// An array or object that isn't finished, and how many of its values are written.
 struct Open {
     value: &Json
@@ -24,7 +56,7 @@ fn write_compact(out: &mut str, value: &Json, depth: int) {
     when value {
         Null { out.push_str("null") }
         Bool(v) { out.push_str(v ? "true" : "false") }
-        Int(v) { write_int(out, v) }
+        Int(v) { out.push_str(f"{v}") }
         BigInt(v) { out.push_str(&v.digits) }
         Num(v) { write_num(out, v) }
         Str(text) { write_text(out, text) }
@@ -49,15 +81,15 @@ fn write_compact(out: &mut str, value: &Json, depth: int) {
                 out.push_str("{}")
                 return
             }
-            out.push_str("{\"")
-            write_text_inner(out, &members[0].name)
-            out.push_str("\":")
+            out.push('{')
+            write_text(out, &members[0].name)
+            out.push(':')
             let next = depth + 1
             write_compact(out, &members[0].value, next)
             for i in 1..len {
-                out.push_str(",\"")
-                write_text_inner(out, &members[i].name)
-                out.push_str("\":")
+                out.push(',')
+                write_text(out, &members[i].name)
+                out.push(':')
                 write_compact(out, &members[i].value, next)
             }
             out.push('}')
@@ -73,7 +105,7 @@ fn write_pretty(out: &mut str, value: &Json, depth: int) {
     when value {
         Null { out.push_str("null") }
         Bool(v) { out.push_str(v ? "true" : "false") }
-        Int(v) { write_int(out, v) }
+        Int(v) { out.push_str(f"{v}") }
         BigInt(v) { out.push_str(&v.digits) }
         Num(v) { write_num(out, v) }
         Str(text) { write_text(out, text) }
@@ -83,15 +115,14 @@ fn write_pretty(out: &mut str, value: &Json, depth: int) {
                 out.push_str("[]")
                 return
             }
-            out.push('[')
             let next = depth + 1
+            let mut far = str("")
+            let line = line_of(&mut far, next)
             for i in 0..len {
-                if i > 0 { out.push(',') }
-                write_indent(out, next as usize)
+                out.push_str(i == 0 ? f"[{line[1..]}" : line)
                 write_pretty(out, &items[i], next)
             }
-            write_indent(out, depth as usize)
-            out.push(']')
+            out.push_str(f"{line[1..line.len() - 2]}]")
         }
         Object(members) {
             let len = members.len()
@@ -99,24 +130,46 @@ fn write_pretty(out: &mut str, value: &Json, depth: int) {
                 out.push_str("{}")
                 return
             }
-            out.push('{')
             let next = depth + 1
+            let mut far = str("")
+            let line = line_of(&mut far, next)
             for i in 0..len {
-                if i > 0 { out.push(',') }
-                write_indent(out, next as usize)
+                out.push_str(i == 0 ? f"{{{line[1..]}" : line)
                 write_text(out, &members[i].name)
                 out.push_str(": ")
                 write_pretty(out, &members[i].value, next)
             }
-            write_indent(out, depth as usize)
-            out.push('}')
+            out.push_str(f"{line[1..line.len() - 2]}}}")
         }
     }
 }
 
-fn write_indent(out: &mut str, level: usize) {
-    out.push('\n')
-    for _ in 0..level { out.push_str("  ") }
+/// The end of a line with a comma, and the spaces of 32 levels.
+const LINE: &str = ",\n                                                                "
+
+/// The end of a line with a comma, and the spaces for `level`. What is too much for `LINE` goes into `far`.
+fn line_of(far: &mut str, level: int) -> &str from far {
+    let end = 2 + 2 * level as usize
+    if end <= LINE.len() { return LINE[0..end] }
+    far.push_str(LINE)
+    for _ in 32..level { far.push_str("  ") }
+    return far
+}
+
+/// The same for a type that contains itself, but never more than 32 levels, because the values around this one are still
+/// being written too. `add_far` writes the rest.
+// lint: allow(unused-function)
+fn near_line_of(level: int) -> &str { return LINE[0..2 + 2 * (level < 32 ? level : 32) as usize] }
+
+/// Writes the spaces after the first 32 levels.
+// lint: allow(unused-function)
+fn add_far(out: &mut str, level: int) {
+    let mut left = level - 32
+    while left > 32 {
+        out.push_str(LINE[2..])
+        left -= 32
+    }
+    if left > 0 { out.push_str(LINE[2..2 + 2 * left as usize]) }
 }
 
 /// Explicit-stack writer for values nested past the recursion threshold.
@@ -161,7 +214,7 @@ fn write_start(out: &mut str, open: &mut [Open] from value, value: &Json) {
     when value {
         Null { out.push_str("null") }
         Bool(v) { out.push_str(v ? "true" : "false") }
-        Int(v) { write_int(out, v) }
+        Int(v) { out.push_str(f"{v}") }
         BigInt(v) { out.push_str(&v.digits) }
         Num(v) { write_num(out, v) }
         Str(text) { write_text(out, text) }
@@ -185,137 +238,49 @@ fn write_between(out: &mut str, i: usize, more: bool, level: usize) {
     for _ in 0..(more ? level : level - 1) { out.push_str("  ") }
 }
 
-/// Writes a number, avoiding float formatting and temporary strings for integers and short decimals.
+/// Writes a number. JSON has nothing for the ones that aren't finite.
 fn write_num(out: &mut str, value: float) {
-    if !value.is_finite() {
-        out.push_str("null")
-        return
-    }
-    if value > -10000000000000000.0 && value < 10000000000000000.0 {
-        let whole = value as int
-        if whole as float == value {
-            if whole == 0 && 1.0 / value < 0.0 { out.push('-') }
-            write_int(out, whole)
-            return
-        }
-        let neg = value < 0.0
-        let av = neg ? -value : value
-        if av >= 0.00001 && av < 1000000000.0 {
-            let scaled = (av * 1000000.0 + 0.5) as u64
-            if (scaled as float) / 1000000.0 == av {
-                let mut fpart = scaled % 1000000u64
-                if fpart > 0u64 {
-                    if neg { out.push('-') }
-                    write_u64(out, scaled / 1000000u64)
-                    out.push('.')
-                    let mut width = 6
-                    while width > 1 && fpart % 10u64 == 0u64 {
-                        fpart /= 10u64
-                        width -= 1
-                    }
-                    write_frac(out, fpart, width)
-                    return
-                }
-            }
-        }
-    }
-    out.push_str(f"{value}")
+    if value.is_finite() { out.push_str(f"{value}") } else { out.push_str("null") }
 }
 
-fn write_int(out: &mut str, value: int) {
-    if value >= 0 {
-        write_u64(out, value as u64)
-        return
-    }
-    out.push('-')
-    // The smallest `int` has no counterpart above 0, so this takes one less.
-    write_u64(out, (-(value + 1)) as u64 + 1u64)
-}
+// The C code of the compiler takes the place of these three bodies. The first two look at 16 bytes at once.
 
-fn write_u64(out: &mut str, value: u64) {
-    if value < 10u64 {
-        out.push(char.from(48u32 + value as u32) else '0')
-        return
-    }
-    if value < 100u64 {
-        out.push(char.from(48u32 + (value / 10u64) as u32) else '0')
-        out.push(char.from(48u32 + (value % 10u64) as u32) else '0')
-        return
-    }
-    let mut buf: [u8; 20] = [0u8; 20]
-    let mut n = value
-    let mut k: usize = 0
-    while n > 0u64 {
-        buf[k] = 48u8 + (n % 10u64) as u8
-        n /= 10u64
-        k += 1
-    }
-    while k > 0 {
-        k -= 1
-        out.push(char.from(buf[k] as u32) else '0')
+/// Writes text in quotes, with an escape for each `"`, `\` and control character.
+fn write_text(_out: &mut str, _text: &str) {}
+
+/// Where the first of these bytes is, from `start` on. Without one, this is the end of the text.
+fn plain_end(_text: &str, start: usize) -> usize { return start }
+
+/// A copy that only has as much memory as it needs. Then `out` is empty, but keeps its own memory.
+fn take_copy(out: &mut str) -> str { return (*out).copy() }
+
+/// True for a value that `OmitEmpty` leaves out.
+// lint: allow(unused-function)
+fn is_blank(value: &Json) -> bool {
+    when value {
+        Null { return true }
+        Str(text) { return text.is_empty() }
+        Array(items) { return items.is_empty() }
+        Object(members) { return members.is_empty() }
+        _ { return false }
     }
 }
 
-fn write_frac(out: &mut str, value: u64, width: int) {
-    if width == 1 {
-        out.push(char.from(48u32 + value as u32) else '0')
-        return
+/// Writes one character as text.
+// lint: allow(unused-function)
+fn write_character(out: &mut str, value: char) {
+    if value >= ' ' && value != '"' && value != '\\' {
+        out.push_str(f"\"{value}\"")
+    } else {
+        write_text(out, f"{value}")
     }
-    if width == 2 {
-        out.push(char.from(48u32 + (value / 10u64) as u32) else '0')
-        out.push(char.from(48u32 + (value % 10u64) as u32) else '0')
-        return
-    }
-    let mut buf: [u8; 6] = [0u8; 6]
-    let mut n = value
-    let mut k = width as usize
-    while k > 0 {
-        k -= 1
-        buf[k] = 48u8 + (n % 10u64) as u8
-        n /= 10u64
-    }
-    for i in 0..(width as usize) { out.push(char.from(buf[i] as u32) else '0') }
 }
 
-/// Writes text in quotes.
-fn write_text(out: &mut str, text: &str) {
-    out.push('"')
-    write_text_inner(out, text)
-    out.push('"')
+/// Writes the shortest number that reads as the same `f32`.
+// lint: allow(unused-function)
+fn write_num32(out: &mut str, value: f32) {
+    if value.is_finite() { out.push_str(f"{value}") } else { out.push_str("null") }
 }
 
-/// Writes the escaped contents of a JSON string without the surrounding quotes.
-fn write_text_inner(out: &mut str, text: &str) {
-    let mut start: usize = 0
-    let mut i: usize = 0
-    while true {
-        let b = text.byte(i) else { break }
-        if b >= 32u8 && b != 34u8 && b != 92u8 {
-            i += 1
-            continue
-        }
-        if i > start { out.push_str(text[start..i]) }
-        start = i + 1
-        when b {
-            34u8 { out.push_str("\\\"") }
-            92u8 { out.push_str("\\\\") }
-            10u8 { out.push_str("\\n") }
-            13u8 { out.push_str("\\r") }
-            9u8 { out.push_str("\\t") }
-            8u8 { out.push_str("\\b") }
-            12u8 { out.push_str("\\f") }
-            _ {
-                // A control character, which is below 32.
-                let code = b as usize
-                out.push_str(code < 16 ? "\\u000" : "\\u001")
-                out.push_str("0123456789abcdef"[code % 16..code % 16 + 1])
-            }
-        }
-        i += 1
-    }
-    if start == 0 {
-        out.push_str(text)
-    } else if start < text.len() {
-        out.push_str(text[start..text.len()])
-    }
-}
+// lint: allow(unused-function)
+fn too_deep() { assert(false, "more than 5000 values inside each other can't be written as JSON") }

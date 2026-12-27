@@ -1139,6 +1139,9 @@ pub struct TypeRegistry {
     pub expanded: Option<Program>,
     /// The fields and methods without `pub`, `User.id` and `User.rename()`, with the places of their names.
     pub private: HashMap<String, Span>,
+    /// The functions whose body the compiler makes for a type of the user. They can use its private fields,
+    /// because that is checked where the user calls them.
+    pub made: HashSet<String>,
     /// The traits, by their full names.
     pub traits: HashMap<String, TraitDef>,
     /// The `impl`s for each type, by the name it is declared with, or `i64` for a built-in one.
@@ -1147,6 +1150,8 @@ pub struct TypeRegistry {
     pub limits: HashMap<String, Vec<Limit>>,
     /// The trait that a call in generic code means because of a limit, by the place of the function's name.
     pub by_limit: HashMap<Span, String>,
+    /// What `fields()` of an `impl Codable` says, by the name that the struct is declared with.
+    pub json_fields: HashMap<String, JsonFields>,
     /// Where the name of each struct, enum and trait is declared, also of generic ones.
     pub type_places: HashMap<String, Span>,
     /// The structs with an `auto fn close(self)`, by the name they are declared with.
@@ -1264,6 +1269,9 @@ pub struct Limit {
     pub at: Span,
 }
 
+/// The trait of `std/json` that a type also has without an `impl`, if JSON can read and write it.
+pub const CODABLE: &str = "std/json::Codable";
+
 /// Whether a type has a trait.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HasTrait {
@@ -1275,6 +1283,29 @@ pub enum HasTrait {
         inner: Type,
         needs: String,
     },
+}
+
+/// What `fields()` of an `impl Codable` says about a struct.
+#[derive(Debug, Clone)]
+pub struct JsonFields {
+    /// The `impl`, up to the `{`.
+    pub at: Span,
+    /// The name of the function in the program, without the type.
+    pub function: String,
+    /// Only the fields that are in the list.
+    pub fields: HashMap<String, JsonField>,
+}
+
+/// What is different about a field in JSON.
+#[derive(Debug, Clone, Default)]
+pub struct JsonField {
+    pub name: Option<String>,
+    /// Never written, but still read.
+    pub omit: bool,
+    /// Only written with a value.
+    pub omit_none: bool,
+    /// Only written if it isn't empty, and empty if it is missing.
+    pub omit_empty: bool,
 }
 
 /// See `TypeRegistry::compared`.
@@ -2642,7 +2673,7 @@ impl TypeRegistry {
     pub fn is_private(&self, user: &str, owner: &str, member: &str, is_fn: bool) -> bool {
         let declared = self.declared_name(owner);
         let brackets = if is_fn { "()" } else { "" };
-        module_of(declared) != module_of(user) && self.private.contains_key(&format!("{declared}.{member}{brackets}"))
+        module_of(declared) != module_of(user) && !self.made.contains(user) && self.private.contains_key(&format!("{declared}.{member}{brackets}"))
     }
 
     /// The mistake in using a field or method of `owner` inside the function `user`, if it is private.
@@ -2735,6 +2766,7 @@ impl TypeRegistry {
                 };
             }
             Type::Ref { .. } | Type::StrView => return no(),
+            _ if of_trait == CODABLE => return crate::checker::is_codable(self, ty, here),
             _ => Self::owner_name(ty),
         };
         match owner.and_then(|owner| Some((owner, self.impl_of(owner, of_trait)?))) {
@@ -2834,6 +2866,11 @@ impl TypeRegistry {
     /// True if a type parameter appears anywhere in `ty`.
     pub fn mentions_stand_in(&self, ty: &Type) -> bool {
         self.mentions_one_of(ty, &|name| self.stand_ins.contains(name))
+    }
+
+    /// The same for one that has no limit in the code that is checked now.
+    pub fn mentions_open(&self, ty: &Type) -> bool {
+        self.mentions_one_of(ty, &|name| self.stand_ins.contains(name) && !self.limited.contains(name))
     }
 
     /// True if the struct or enum that `is_one` looks for appears anywhere in `ty`.

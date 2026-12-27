@@ -714,6 +714,12 @@ pub enum IrInst {
         dst: LocalId,
         parts: Vec<IrFormatPart>,
     },
+    /// Puts the parts at the end of a text that is there already, behind the `&mut str` in `text`. One of them can be
+    /// a piece of that same text.
+    AddFormat {
+        text: LocalId,
+        parts: Vec<IrFormatPart>,
+    },
     Drop {
         local: LocalId,
         flag: Option<LocalId>,
@@ -1182,8 +1188,8 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                             check_local(*a, "print arg", &mut errors);
                         }
                     }
-                    IrInst::Format { dst, parts } => {
-                        check_local(*dst, "dst", &mut errors);
+                    IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts } => {
+                        check_local(*text, "format text", &mut errors);
                         for part in parts {
                             if let IrFormatPart::Value(id, _, _) = part {
                                 check_local(*id, "format part", &mut errors);
@@ -1635,14 +1641,15 @@ fn fmt_inst(inst: &IrInst) -> String {
             let ps: Vec<String> = args.iter().map(|(a, _)| format!("%{a}")).collect();
             format!("print({})", ps.join(", "))
         }
-        IrInst::Format { dst, parts } => {
+        IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts } => {
             let show = |part: &IrFormatPart| match part {
                 IrFormatPart::Text(text) => format!("{text:?}"),
                 IrFormatPart::Value(id, _, Some(spec)) => format!("%{id}{spec}"),
                 IrFormatPart::Value(id, _, None) => format!("%{id}"),
             };
             let parts: Vec<String> = parts.iter().map(show).collect();
-            format!("%{dst} = format({})", parts.join(", "))
+            let sign = if matches!(inst, IrInst::Format { .. }) { "=" } else { "+=" };
+            format!("%{text} {sign} format({})", parts.join(", "))
         }
         IrInst::Drop { local, flag } => match flag {
             Some(f) => format!("drop %{local} if %{f}"),
@@ -4199,7 +4206,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn lower_format(&mut self, parts: &[FormatPart], expected: Option<&Type>) -> LocalId {
+    fn lower_format_parts(&mut self, parts: &[FormatPart]) -> Vec<IrFormatPart> {
         let mut out = Vec::with_capacity(parts.len());
         for part in parts {
             match part {
@@ -4217,8 +4224,13 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
+        out
+    }
+
+    fn lower_format(&mut self, parts: &[FormatPart], expected: Option<&Type>) -> LocalId {
+        let parts = self.lower_format_parts(parts);
         let dst = self.new_local("_format", Type::Str);
-        self.emit(IrInst::Format { dst, parts: out });
+        self.emit(IrInst::Format { dst, parts });
         self.register_temp(dst);
         if !wants_view(expected) {
             return dst;
@@ -5865,6 +5877,14 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_text_op(&mut self, op: TextOp, text: Option<LocalId>, args: &[CallArg]) -> Option<LocalId> {
+        // `out.push_str(f"{x}")` needs no text of its own for `f"{x}"`.
+        if let (TextOp::PushStr, Some(out), [CallArg { value, .. }]) = (op, text, args)
+            && let ExprKind::Format(parts) = &value.kind
+        {
+            let parts = self.lower_format_parts(parts);
+            self.emit(IrInst::AddFormat { text: out, parts });
+            return None;
+        }
         self.lower_call_of(IrCallee::Text(op), &op.sig(), text, args)
     }
 

@@ -534,7 +534,7 @@ fn main() {
     xs.reserve(5)
     print(p)
 }
-//> cannot make room in `xs` while it is borrowed
+//> cannot reserve room in `xs` while it is borrowed
 
 === reserve_with_a_part_of_the_text
 fn main() {
@@ -543,7 +543,7 @@ fn main() {
     s.reserve(5)
     print(p)
 }
-//> cannot make room in `s` while it is borrowed
+//> cannot reserve room in `s` while it is borrowed
 
 === reserve_with_a_value_of_the_map
 fn main() {
@@ -552,7 +552,7 @@ fn main() {
     m.reserve(5)
     print(p.is_some())
 }
-//> cannot make room in `m` while it is borrowed
+//> cannot reserve room in `m` while it is borrowed
 
 === reserve_through_a_read_only_pointer
 fn f(xs: &[int]) { xs.reserve(5) }
@@ -572,14 +572,14 @@ fn main() {
     let mut xs = [1]
     for x in &xs { xs.reserve(x) }
 }
-//> cannot make room in `xs` while it is borrowed
+//> cannot reserve room in `xs` while it is borrowed
 
 === reserve_in_a_loop_over_the_same_map
 fn main() {
     let mut m = [1: 2]
     for _, v in &m { m.reserve(v) }
 }
-//> cannot make room in `m` while it is borrowed
+//> cannot reserve room in `m` while it is borrowed
 
 === reserve_with_a_number_that_changes_the_map
 fn grow(m: &mut [int: int]) -> int {
