@@ -212,6 +212,16 @@ KR_UNUSED static void kr_sort_all_X(ITEM_X* v, size_t n, ITEM_X* scratch, size_t
     kr_quicksort_X(v, n, scratch, room, 2 * kr_log2_X(n), NULL, f);
 }
 
+/* Swaps the first item of `a` with the last one of `b`, and so on. In a function of its own, because clang only makes good
+ * code out of it, and out of the loops that look for a run, if they are apart. */
+KR_UNUSED KR_NOINLINE static void kr_reverse_X(ITEM_X* restrict a, ITEM_X* restrict b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        ITEM_X item = a[i];
+        a[i] = b[n - 1 - i];
+        b[n - 1 - i] = item;
+    }
+}
+
 /* The next run from `v` on: one that is in order already, or some items that still have to be sorted. */
 KR_UNUSED static KrRun_X kr_next_run_X(ITEM_X* v, size_t n, ITEM_X* scratch, size_t room, size_t good, bool eager, CLOSURE_X f) {
     if (n >= good && n >= 2) {
@@ -224,11 +234,7 @@ KR_UNUSED static KrRun_X kr_next_run_X(ITEM_X* v, size_t n, ITEM_X* scratch, siz
             while (run < n && !BEFORE_X(v + run, v + run - 1)) run++;
         }
         if (run >= good) {
-            for (size_t i = 0; falls && i < run / 2; i++) {
-                ITEM_X item = v[i];
-                v[i] = v[run - 1 - i];
-                v[run - 1 - i] = item;
-            }
+            if (falls) kr_reverse_X(v, v + run - run / 2, run / 2);
             return (KrRun_X){run, true};
         }
     }
