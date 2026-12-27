@@ -3847,8 +3847,6 @@ impl Walker {
                     self.type_expr(ty);
                     found = self.ty(ty);
                     self.expect(value, &found);
-                } else if let ExprKind::Closure(closure) = &value.kind {
-                    found = self.type_of_kept(closure);
                 }
                 // The missing handler was reported above, so carry on as if it was there.
                 if let Ty::Fails(ok, _) = found {
@@ -4428,9 +4426,9 @@ impl Walker {
         value.map_or(Ty::Unknown, |(_, ty)| ty.clone())
     }
 
-    /// The type of a closure that gets a name: `let add = |x: int| x + n`. It is unknown if more than its last statement
-    /// tells what the closure gives.
-    fn type_of_kept(&self, closure: &Closure) -> Ty {
+    /// The type of a closure that says what it takes: `|x: int| x + n`. It is unknown if more than its last statement tells
+    /// what the closure gives.
+    fn type_of_closure(&self, closure: &Closure) -> Ty {
         let last = closure.body.stmts.last().map(|stmt| &stmt.kind);
         let mut exits = 0;
         in_block(&closure.body, &mut |node| {
@@ -4890,7 +4888,7 @@ impl Walker {
                 }
                 self.block(&closure.body, true);
                 self.scopes.pop();
-                Ty::Unknown
+                self.type_of_closure(closure)
             }
             // Only the condition of an `if`, see `if_let`.
             ExprKind::Let { .. } => Ty::named("bool"),

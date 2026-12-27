@@ -75,19 +75,16 @@ fn main() { print(greet(&User(name: str("Ada")))()) }
 //> make a copy first: `let name = user.name.copy()`
 
 === takes_a_c_pointer
-extern "C" from "stdlib.h" {
-    fn malloc(n: usize) -> *mut u8
-}
-
 struct Memory { p: *mut u8 }
 
 fn use(m: &Memory) -> int { return 1 }
 
-fn main() {
-    let m = Memory(p: malloc(4))
+fn keep(m: Memory) -> (fn() -> int) {
     let f = || use(&m)
-    print(f())
+    return f
 }
+
+fn main() {}
 //> this closure can't take `m` along
 //> let it use a value without C pointers
 
