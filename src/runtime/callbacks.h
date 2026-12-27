@@ -30,17 +30,10 @@ KR_CRASH_LINK KR_NO_THREAD_CHECK void kr_c_let_go(KrHeld held) {
     w->below = NULL;
 }
 
-#if defined(KR_CLOSURE_C_FREES)
-static void kr_closures_wait(void); /* in closures.h */
-#else
-#define kr_closures_wait() ((void)0)
-#endif
-
 /* A wait is about to begin. If it keeps the thread of a task, one more worker may be awake, as if the
  * watcher had marked this one as stuck. But that would only see it after 10 ms or 20 ms. The mark goes
  * when the task stops. */
 KR_UNUSED static void kr_c_keeps_thread(void) {
-    kr_closures_wait();
     KrWorker* w = *kr_worker_place();
     if (w == NULL || w->below == NULL || atomic_load(&w->stuck)) return;
     kr_sys_lock(&kr_tasks.lock);

@@ -76,6 +76,11 @@ void on_event(int (*f)(void *data, int n), void *data, void (*done)(void *data))
 int event(int n);
 void no_event(void);
 int parts_set(void);
+bool is_event(int (*f)(void *data, int n), void *data);
+// Another thread calls `no_event` once somebody has called `tell`.
+void a_thread_frees(void);
+void tell(void);
+int is_freed(void);
 void later(void (*f)(void *data), void *data, void (*done)(void *data));
 bool run_later(void);
 // Calls it and frees it at once. Whether C is still on the same thread then.

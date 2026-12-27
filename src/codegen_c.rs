@@ -857,7 +857,7 @@ impl<'a> CGenerator<'a> {
             in_one_file: HashSet::new(),
             in_unions: registry.structs_in_unions(),
             called_again_by_c: crashes::called_again_by_c(module, registry, &waits_in_c),
-            freed_while_it_runs: crashes::freed_while_it_runs(module, registry, &waits_in_c),
+            freed_while_it_runs: crashes::freed_while_it_runs(module, registry),
             waits_in_c,
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
@@ -973,9 +973,6 @@ impl<'a> CGenerator<'a> {
             return;
         }
         self.out.push_str(CALLED_BY_C);
-        if !self.freed_while_it_runs.is_empty() && !self.registry.counted.is_empty() {
-            self.out.push_str("#define KR_CLOSURE_C_FREES 1\n");
-        }
     }
 
     /// The part of the runtime for `std/random`, if the program has this module. `before` is what C has to know before it.
@@ -1000,9 +997,6 @@ impl<'a> CGenerator<'a> {
         let is_in_c = self.module.functions.iter().any(|f| f.is_kept_by_c() && f.params.iter().any(is_value));
         if has_tasks || is_in_c {
             self.out.push_str("#define KR_CLOSURE_TASKS 1\n");
-        }
-        if !self.freed_while_it_runs.is_empty() {
-            self.out.push_str("#define KR_CLOSURE_C_FREES 1\n");
         }
         self.out.push_str(KRAKEN_CLOSURES_H);
     }
@@ -10565,8 +10559,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         let sig = self.fn_sig_string(f).replace("* restrict v", "* v");
         let can_be_freed =
             self.freed_while_it_runs.contains(&f.name[..]) && f.params.iter().any(|(_, _, ty)| self.is_counted(ty));
-        let mark = if can_be_freed { "KR_CLOSURE_RUNS " } else { "" };
-        writeln!(self.out, "{mark}{sig} {{").unwrap();
+        writeln!(self.out, "{sig} {{").unwrap();
         let (hold, let_go) = match f.is_kept_by_c() && self.waits_in_c.contains_key(&f.name[..]) {
             true => ("    KrHeld held = kr_c_hold();\n", "    kr_c_let_go(held);\n"),
             false => ("", ""),
@@ -10584,9 +10577,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             // C lets go of a closure. If something in it crashes while it closes, that ends the program anyway.
             _ => {
                 let (id, _, ty) = &f.params[0];
-                let frees = if self.freed_while_it_runs.is_empty() { "kr_closure_drop" } else { "kr_closure_c_frees" };
                 let drop = match self.is_counted(ty) {
-                    true => format!("    {}{frees}((uintptr_t)v{id});\n", calls::mark(1)),
+                    true => format!("    {}kr_closure_drop((uintptr_t)v{id});\n", calls::mark(1)),
                     false => String::new(),
                 };
                 writeln!(self.out, "{hold}{drop}{let_go}}}\n").unwrap();
@@ -10699,19 +10691,13 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
                     }
                     None => self.call_of_value(ty, &format!("v{id}"), &args, &format!("{put}{}", calls::mark(1))),
                 };
-                // C can free it while it runs. Then it closes after that. `outer` is a variable of its own, so that it can
-                // stay in a register: in `run`, each call would have to wait for the memory of the last one.
+                // C can free it while it runs. Then it closes after that. So it has one more owner, from the start: once the
+                // others can see how far it is, they can be faster.
                 let (own, end) = match can_be_freed {
-                    true => (
-                        format!(
-                            "    KrClosureRun* const outer = kr_closure_runs;\n    KrClosureRun run = {{{value}, outer, 0}};\n    \
-                             kr_closure_runs = &run;\n"
-                        ),
-                        "    kr_closure_runs = outer;\n    if (KR_UNLIKELY(run.freed > 0)) kr_closure_drop_late(run);\n",
-                    ),
+                    true => (format!("    kr_closure_copy({value});\n"), format!("    kr_closure_drop({value});\n")),
                     false => Default::default(),
                 };
-                (call, own, end.to_string())
+                (call, own, end)
             }
             None => {
                 let unused = f.params.iter().find(|(_, _, ty)| matches!(ty, Type::Fn(_)));

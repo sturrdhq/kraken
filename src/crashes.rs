@@ -111,33 +111,37 @@ pub fn called_again_by_c<'m>(
     let can_change =
         |f: &&IrFunction| f.params.iter().any(|(_, _, ty)| ty.as_closure().is_some_and(|(mutable, _)| mutable));
     let called = module.functions.iter().filter(|f| f.is_called_by_c()).filter(can_change);
-    let in_c = |name: &str| registry.c_functions.contains(name);
-    let again = |f: &&IrFunction| waits.contains_key(&f.name[..]) || reaches(module, registry, f, in_c);
+    let calls_c = |f: &IrFunction| {
+        reached(module, registry, f).is_none_or(|names| names.iter().any(|name| registry.c_functions.contains(name)))
+    };
+    let again = |f: &&IrFunction| waits.contains_key(&f.name[..]) || calls_c(f);
     called.filter(again).map(|f| &f.name[..]).collect()
 }
 
-/// The functions that C calls with a closure that C can free, and where C can do that before they are done: because they
-/// call C themselves, or because they wait and another task calls C.
-pub fn freed_while_it_runs<'m>(
-    module: &'m IrModule,
-    registry: &TypeRegistry,
-    waits: &HashMap<&str, bool>,
-) -> HashSet<&'m str> {
+/// The functions that C calls with a closure that C can free, and where C can do that before they are done: in a function of
+/// C that they call, or on another thread, once that knows how far they are. Others can only see that if the closure does
+/// more than compute: if it waits, takes a lock, sends or prints something, starts a task or calls C.
+pub fn freed_while_it_runs<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashSet<&'m str> {
     let frees =
         |f: &&IrFunction| f.starts.as_ref().is_some_and(|start| matches!(start.way, IrWay::FromC { frees: true, .. }));
-    let in_c = |name: &str| registry.c_functions.contains(name);
-    let called = module.functions.iter().filter(frees);
-    let early = |f: &&IrFunction| waits.contains_key(&f.name[..]) || reaches(module, registry, f, in_c);
-    called.filter(early).map(|f| &f.name[..]).collect()
+    let only_computes = |f: &IrFunction| {
+        let Some(names) = reached(module, registry, f) else { return false };
+        let prints = |f: &IrFunction| {
+            f.blocks.iter().flat_map(|block| &block.insts).any(|inst| matches!(inst, IrInst::Print { .. }))
+        };
+        !names.iter().any(|name| is_in_c(registry, name) || registry.c_functions.contains(name))
+            && !module.functions.iter().any(|f| prints(f) && names.contains(&f.name))
+    };
+    module.functions.iter().filter(frees).filter(|f| !only_computes(f)).map(|f| &f.name[..]).collect()
 }
 
 /// Whether a task can wait while `f` runs: for a lock, a message, another task. It only has to be right if it says no.
 fn can_wait(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> bool {
-    reaches(module, registry, f, |name| is_in_c(registry, name))
+    reached(module, registry, f).is_none_or(|names| names.iter().any(|name| is_in_c(registry, name)))
 }
 
-/// Whether `f` can call a function that `in_c` finds, itself or through others. If it isn't known what it calls, it can.
-fn reaches(module: &IrModule, registry: &TypeRegistry, f: &IrFunction, in_c: impl Fn(&str) -> bool) -> bool {
+/// The functions that `f` can call, itself or through others. `None` if it isn't known what it calls.
+fn reached(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> Option<HashSet<String>> {
     let functions: HashMap<&str, &IrFunction> = module.functions.iter().map(|f| (&f.name[..], f)).collect();
     let mut seen: HashSet<String> = HashSet::new();
     let mut open = vec![f];
@@ -148,13 +152,13 @@ fn reaches(module: &IrModule, registry: &TypeRegistry, f: &IrFunction, in_c: imp
             _ => None,
         });
         if f.starts_task() || calls.into_iter().any(|callee| callee.function().is_none()) {
-            return true;
+            return None;
         }
         let mut called: Vec<String> = names_in(f).map(str::to_string).collect();
         // Closing or showing a value can run a function of its type. Only the types tell where that is.
         for local in &f.locals {
             if registry.compares_by_equals(&local.ty) {
-                return true;
+                return None;
             }
             // What a pointer leads to can be closed as well, for example by `all.clear()`.
             let ty = local.ty.behind_pointers();
@@ -171,15 +175,13 @@ fn reaches(module: &IrModule, registry: &TypeRegistry, f: &IrFunction, in_c: imp
             );
         }
         for name in called {
-            if in_c(&name) {
-                return true;
-            }
-            if let Some(f) = functions.get(&name[..]).filter(|_| seen.insert(name.clone())) {
-                open.push(f);
+            if !seen.contains(&name) {
+                open.extend(functions.get(&name[..]));
+                seen.insert(name);
             }
         }
     }
-    false
+    Some(seen)
 }
 
 impl<'a> Crashes<'a> {
