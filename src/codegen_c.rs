@@ -8524,7 +8524,7 @@ impl<'a> CGenerator<'a> {
         let mut made = String::new();
         let mut copies = String::new();
         for part in parts {
-            let (id, mut ty, spec) = match part {
+            let (id, ty, spec) = match part {
                 IrFormatPart::Text(text) => {
                     let (literal, len) = (escape_c_str(text), text.len());
                     fixed += len;
@@ -8537,11 +8537,7 @@ impl<'a> CGenerator<'a> {
                 IrFormatPart::Value(id, ty, spec) => (id, ty, *spec),
                 IrFormatPart::Item(..) => unreachable!("an item is added by `emit_show_parts`"),
             };
-            let mut value = format!("v{id}");
-            while let Type::Ref { inner, .. } = ty {
-                value = format!("(*{value})");
-                ty = inner;
-            }
+            let (value, ty) = (value_behind(*id, ty), behind_refs(ty));
             let Some((writer, most)) = Self::format_writer(&value, ty, spec) else {
                 write!(lengths, " + {value}.len").unwrap();
                 let view = if *ty == Type::Str { format!("kr_str_as_view(&{value})") } else { value };
@@ -8637,7 +8633,7 @@ impl<'a> CGenerator<'a> {
                 IrFormatPart::Value(id, ty, None) => self.emit_show_expr(&format!("v{id}"), ty, false),
                 IrFormatPart::Item(id, ty) => self.emit_show_expr(&format!("v{id}"), ty, true),
                 IrFormatPart::Value(id, ty, spec) => {
-                    let value = self.behind(ty, &format!("v{id}"));
+                    let value = value_behind(*id, ty);
                     let Some((writer, most)) = Self::format_writer(&value, behind_refs(ty), *spec) else { continue };
                     writeln!(self.out, "    {{ uint8_t t[{most}]; size_t n = {writer}t); kr_text_add(to, (KrStrView){{t, n}}); }}")
                         .unwrap();
@@ -11686,6 +11682,16 @@ fn behind_refs(mut ty: &Type) -> &Type {
         ty = inner;
     }
     ty
+}
+
+/// The value of the variable `id`, or the one that it points at.
+fn value_behind(id: LocalId, mut ty: &Type) -> String {
+    let mut value = format!("v{id}");
+    while let Type::Ref { inner, .. } = ty {
+        value = format!("(*{value})");
+        ty = inner;
+    }
+    value
 }
 
 /// The `T` of a `[T]`.

@@ -905,6 +905,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
             }
         }
     }
+    keep_used_shows(registry, &mut functions, &tests);
 
     IrModule {
         structs,
@@ -914,6 +915,32 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         tests,
         sources: Vec::new(),
     }
+}
+
+/// Keeps the second version of a `string` only if something shows a value of that type.
+fn keep_used_shows(registry: &TypeRegistry, functions: &mut Vec<IrFunction>, tests: &[IrTest]) {
+    let second = functions.iter().filter(|f| f.name.ends_with(SHOW));
+    let second: HashMap<&str, &IrFunction> = second.map(|f| (f.name.as_str(), f)).collect();
+    if second.is_empty() {
+        return;
+    }
+    let first = functions.iter().filter(|f| !f.name.ends_with(SHOW));
+    let mut waiting: Vec<&IrFunction> = first.chain(tests.iter().map(|t| &t.func)).collect();
+    let mut used: HashSet<String> = HashSet::new();
+    while let Some(f) = waiting.pop() {
+        for inst in f.blocks.iter().flat_map(|block| &block.insts) {
+            let IrInst::AddFormat { parts, .. } = inst else { continue };
+            for owner in parts.iter().filter_map(IrFormatPart::value).flat_map(|(_, ty)| registry.shown(ty)) {
+                let name = format!("{owner}.{}{SHOW}", registry.own_string(&owner).unwrap_or_default());
+                if let Some(f) = second.get(name.as_str())
+                    && used.insert(name)
+                {
+                    waiting.push(f);
+                }
+            }
+        }
+    }
+    functions.retain(|f| !f.name.ends_with(SHOW) || used.contains(&f.name));
 }
 
 /// Verifies structural invariants of an `IrModule` (valid block targets, valid local IDs, non-empty blocks).
