@@ -339,7 +339,14 @@ impl Library {
 
     /// True for a file of the standard library, and for the copy of one.
     fn has(&self, path: &Path) -> bool {
-        path.starts_with(IN_PROGRAM) || self.as_copy(path).is_some()
+        path.starts_with(IN_PROGRAM) || self.as_copy(path).is_some() || self.is_older(path)
+    }
+
+    /// True for a copy that another version of `kraken` made. It can still be open after an installation.
+    fn is_older(&self, path: &Path) -> bool {
+        let copies = self.folder.as_ref().and_then(|folder| folder.parent());
+        let inside = copies.and_then(|copies| path.strip_prefix(copies).ok()?.iter().next()?.to_str());
+        inside.is_some_and(|folder| folder.starts_with("std-"))
     }
 
     /// The real path of a copy. An editor can also come to it through a link, such as `/tmp` on a Mac.
@@ -11062,6 +11069,67 @@ fn main() {
     }
 
     /// A server that keeps its copies of the standard library in this folder.
+    /// The library has other names in another version. That is no mistake in a copy from there.
+    #[test]
+    fn a_library_file_of_an_older_version() {
+        let cache = Folder::new("older_library");
+        let mut server = with_library(&cache, &[]);
+        let copies = server.open.library.folder.clone().expect("a folder");
+        let copies = copies.parent().expect("a folder");
+        for (folder, mistakes) in [("std-0123456789abcdef", 0), ("other", 1)] {
+            let uri = uri_of(&copies.join(folder).join("text/text.kr"));
+            let document = Json::obj([("uri", uri.as_str().into()), ("text", "pub fn old() { gone() }\n".into())]);
+            let sent = server.handle(&notification("textDocument/didOpen", Json::obj([("textDocument", document)])));
+            assert_eq!(sent[0].get("params").get("diagnostics").as_arr().len(), mistakes, "{folder}");
+        }
+    }
+
+    /// A new program gets every text as the editor has it, and says what is wrong there now.
+    #[test]
+    fn a_server_goes_on_in_another_program() {
+        let mut server = opened(&[("main.kr", "import \"lib\"\n\nfn main() { print(lib.size()) }\n"), ("lib.kr", "pub fn size() -> int { return 1 }\n")]);
+        // Nothing is known about the editor yet.
+        assert_eq!(server.state(), None);
+        let editor = Json::parse(r#"{"capabilities": {"workspace": {"inlayHint": {"refreshSupport": true}, "didChangeWatchedFiles": {"dynamicRegistration": true}}}}"#);
+        let ask = |method: &str, params: &Json| Json::obj([("id", 1.into()), ("method", method.into()), ("params", params.clone())]);
+        server.handle(&ask("initialize", &editor.expect("JSON")));
+        assert_eq!(server.state(), None);
+        server.handle(&notification("initialized", Json::Null));
+        tell(&mut server, "didChange", "lib.kr", "pub fn size() -> str { return str(\"ü\\n\") }\n\nfn wrong() -> int { return \"\" }\n");
+        server.refreshed = 7;
+
+        let state = server.state().expect("a state");
+        assert!(!state.contains('\n'));
+        let state = Json::parse(&state).expect("JSON");
+        let (mut next, sent) = Server::from_state(&state);
+        assert_eq!(next.state(), server.state().map(|state| state.replace("\"refreshed\":7", "\"refreshed\":8")));
+        let problems = |path: &str| {
+            let found = sent.iter().map(|message| message.get("params"));
+            let mut found = found.filter(|params| params.get("uri").as_str() == Some(&uri(path)));
+            let found = found.next().expect("an answer").get("diagnostics").as_arr().iter();
+            // Without the warnings.
+            found.filter(|problem| problem.get("severity").as_usize() == Some(1)).count()
+        };
+        assert_eq!((problems("main.kr"), problems("lib.kr")), (0, 1));
+        let last = sent.last().and_then(|message| message.get("method").as_str());
+        assert_eq!(last, Some("workspace/inlayHint/refresh"));
+        let shown = ask_in(&mut next, "main.kr", ("print(lib", "size"), "hover", &[]);
+        assert!(shown.to_string().contains("size() -> str"), "{shown}");
+
+        next.handle(&ask("shutdown", &Json::Null));
+        assert_eq!(next.state(), None);
+    }
+
+    #[test]
+    fn what_an_editor_was_told_stays_true() {
+        let has = |new: &str, old: &str| includes(&Json::parse(new).expect("JSON"), &Json::parse(old).expect("JSON"));
+        assert!(has(r#"{"a": {"x": 1, "y": 2}, "b": true}"#, r#"{"a": {"x": 1}}"#));
+        assert!(!has(r#"{"a": {"y": 2}}"#, r#"{"a": {"x": 1}}"#));
+        assert!(!has(r#"{"a": false}"#, r#"{"a": true}"#));
+        // The place of a name in a list is what the editor knows it by.
+        assert!(!has(r#"{"a": ["x", "y"]}"#, r#"{"a": ["x"]}"#));
+    }
+
     fn with_library(cache: &Folder, files: &[(&str, &str)]) -> Server {
         let mut server = Server::default();
         server.open.library = Library::inside(Some(cache.0.clone()));

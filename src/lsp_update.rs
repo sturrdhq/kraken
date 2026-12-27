@@ -83,21 +83,21 @@ pub fn read_messages(left: Vec<u8>, most: usize, send: impl Fn(String) -> bool +
         let mut chunk = vec![0; 64 * 1024];
         loop {
             let mut unread = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            loop {
+            let missing = loop {
                 match next_message(&mut unread, most) {
-                    Ok(Some(message)) => {
+                    Ok(Next::Message(message)) => {
                         if !send(message) {
                             return;
                         }
                     }
-                    Ok(None) => break,
+                    Ok(Next::Missing(count)) => break count.min(chunk.len()),
                     Err(()) => return,
                 }
-            }
+            };
             drop(unread);
             wait_for(&input);
             let mut unread = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            match input.read(&mut chunk) {
+            match input.read(&mut chunk[..missing]) {
                 Ok(0) => return,
                 Ok(count) => unread.extend_from_slice(&chunk[..count]),
                 Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
@@ -108,13 +108,20 @@ pub fn read_messages(left: Vec<u8>, most: usize, send: impl Fn(String) -> bool +
     Ok(unread)
 }
 
-/// Takes the first message out. None if it isn't whole yet, and an error if this can't be a message.
-fn next_message(bytes: &mut Vec<u8>, most: usize) -> Result<Option<String>, ()> {
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Message(String),
+    /// It isn't whole yet. No more than this many bytes should be read before looking again.
+    Missing(usize),
+}
+
+/// Takes the first message out. An error if this can't be a message.
+fn next_message(bytes: &mut Vec<u8>, most: usize) -> Result<Next, ()> {
     let mut length = None;
     let mut at = 0;
     loop {
         let Some(end) = bytes[at..].iter().position(|&b| b == b'\n') else {
-            return if bytes.len() - at > most { Err(()) } else { Ok(None) };
+            return if bytes.len() - at > most { Err(()) } else { Ok(Next::Missing(usize::MAX)) };
         };
         let line = String::from_utf8_lossy(&bytes[at..at + end]);
         let line = line.trim();
@@ -129,13 +136,16 @@ fn next_message(bytes: &mut Vec<u8>, most: usize) -> Result<Option<String>, ()> 
         }
     }
     let length = length.filter(|&n| n <= most).ok_or(())?;
-    if bytes.len() - at < length {
-        return Ok(None);
+    if bytes.len() < at + length {
+        // A large text would need up to twice the memory without this.
+        let missing = at + length - bytes.len();
+        bytes.reserve_exact(missing);
+        return Ok(Next::Missing(missing));
     }
     let rest = bytes.split_off(at + length);
     let mut message = mem::replace(bytes, rest);
     message.drain(..at);
-    String::from_utf8(message).map(Some).map_err(|_| ())
+    String::from_utf8(message).map(Next::Message).map_err(|_| ())
 }
 
 // ---- What the new program gets ----
@@ -256,11 +266,7 @@ impl Updates {
             match found {
                 Trial::Works => {}
                 Trial::NeedsRestart => return News::Tell(RESTART.to_string()),
-                Trial::Broken => {
-                    let program = self.program.display();
-                    let text = format!("`{program}` was installed again, but it doesn't run. The editor still uses the version from before.");
-                    return News::Tell(text);
-                }
+                Trial::Broken => return self.is_broken(),
             }
         }
         let now = Stamp::of(&self.program);
@@ -285,6 +291,11 @@ impl Updates {
                 News::Nothing
             }
         }
+    }
+
+    fn is_broken(&self) -> News {
+        let program = self.program.display();
+        News::Tell(format!("`{program}` was installed again, but it doesn't run. The editor still uses the version from before."))
     }
 
     fn needs_restart(&mut self, stamp: Stamp) -> News {
@@ -344,4 +355,106 @@ fn answer(command: &mut Command) -> Option<String> {
     let mut said = String::new();
     child.stdout.take()?.read_to_string(&mut said).ok()?;
     status.success().then_some(said)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MOST: usize = 1000;
+
+    fn message(text: &str) -> Vec<u8> {
+        format!("Content-Length: {}\r\n\r\n{text}", text.len()).into_bytes()
+    }
+
+    /// The bytes can come in any pieces, and what is over stays for the next message.
+    #[test]
+    fn messages_in_pieces() {
+        let all = [message("{\"a\":\"ü\"}"), message(""), message("[]")].concat();
+        for cut in 0..=all.len() {
+            let mut bytes = Vec::new();
+            let mut found = Vec::new();
+            for piece in [&all[..cut], &all[cut..]] {
+                bytes.extend_from_slice(piece);
+                while let Next::Message(text) = next_message(&mut bytes, MOST).expect("a message") {
+                    found.push(text);
+                }
+            }
+            assert_eq!(found, ["{\"a\":\"ü\"}", "", "[]"], "cut at {cut}");
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn headers() {
+        let read = |text: &str| next_message(&mut text.as_bytes().to_vec(), MOST);
+        assert_eq!(read("content-length:2\nContent-Type: x\n\n{}"), Ok(Next::Message("{}".to_string())));
+        assert_eq!(read("Content-Length: 2\r\n"), Ok(Next::Missing(usize::MAX)));
+        assert_eq!(read("Content-Length: 7\r\n\r\n{"), Ok(Next::Missing(6)));
+        assert_eq!(read("Content-Length: 1001\r\n\r\n{"), Err(()));
+        assert_eq!(read("Content-Length: x\r\n\r\n{}"), Err(()));
+        assert_eq!(read("\r\n{}"), Err(()));
+        assert_eq!(read(&"x".repeat(MOST + 1)), Err(()));
+        assert_eq!(next_message(&mut b"Content-Length: 1\r\n\r\n\xff".to_vec(), MOST), Err(()));
+    }
+
+    /// Texts that aren't saved are private, and they don't stay on the disk.
+    #[test]
+    fn a_handover_is_private_and_read_once() {
+        let handover = Handover::new("{\"open\":[]}", b"Content-Le\n\xc3").expect("writes the file");
+        let mode = fs::metadata(&handover.0).expect("is there").mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let read = read_handover(&handover.0).expect("reads the file");
+        assert_eq!(read, ("{\"open\":[]}".to_string(), b"Content-Le\n\xc3".to_vec()));
+        assert!(!handover.0.exists());
+        assert!(read_handover(&handover.0).is_err());
+
+        let path = Handover::new("", b"").expect("writes the file").0.clone();
+        assert!(!path.exists());
+    }
+
+    /// What the server does after each installation. A script stands for the new program.
+    #[test]
+    fn news() {
+        let folder = env::temp_dir().join(format!("kraken_news_{}", process::id()));
+        fs::create_dir_all(&folder).expect("creates the folder");
+        let program = folder.join("kraken");
+        let install = |text: &str| {
+            let new = folder.join("kraken.new");
+            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o755).open(&new).expect("a new file");
+            file.write_all(text.as_bytes()).expect("writes the file");
+            drop(file);
+            fs::rename(new, &program).expect("replaces the program");
+        };
+        let state = || Some("{}".to_string());
+        install("first");
+        let mut updates = Updates::of(program.clone());
+        assert_eq!(updates.look(|| panic!("nothing is new")), News::Nothing);
+        for (text, want) in [
+            ("#!/bin/sh\necho 'can continue'", News::Ready),
+            ("#!/bin/sh\necho 'needs a restart'", News::Tell(RESTART.to_string())),
+            // An older version: only `--version` works.
+            ("#!/bin/sh\n[ \"$1\" = --version ]", News::Tell(RESTART.to_string())),
+            ("#!/bin/sh\nexit 1", updates.is_broken()),
+            ("half a file", updates.is_broken()),
+        ] {
+            install(text);
+            // It could still be written.
+            assert_eq!(updates.look(|| panic!("too early")), News::Nothing, "{text}");
+            // Maybe the editor isn't ready yet.
+            assert_eq!(updates.look(|| None), News::Nothing, "{text}");
+            assert_eq!(updates.look(state), News::Nothing, "{text}");
+            assert_eq!(updates.wait(), LOOK_SOON);
+            while !updates.trying.as_ref().expect("a trial").1.is_finished() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(updates.look(state), want, "{text}");
+            // Nobody has to read the same warning twice.
+            let again = if want == News::Ready { News::Ready } else { News::Nothing };
+            assert_eq!(updates.look(|| panic!("tried already")), again, "{text}");
+        }
+        fs::remove_dir_all(&folder).expect("removes the folder");
+        assert_eq!(updates.look(state), News::Nothing);
+        assert_eq!(updates.look(state), News::Nothing);
+    }
 }
