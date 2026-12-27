@@ -2532,7 +2532,7 @@ fn main() {
                     std::thread::scope(|s| {
                         let tests = [
                             "order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
-                            "large", "large-once", "large-turn", "large-behind", "large-again", "large-zeros",
+                            "large", "large-last", "large-once", "large-turn", "large-behind", "large-again", "large-zeros",
                         ];
                         for test in tests {
                             s.spawn(move || run(bin, &[test]));

@@ -8,6 +8,7 @@
  *   alloc_test keep-here   small blocks are kept while large ones come and go
  *   alloc_test keep-there  the same, but another thread frees the large ones
  *   alloc_test large     threads grow, shrink and swap blocks of many MB
+ *   alloc_test large-last  threads need the same few sizes again and again
  *   alloc_test large-once  one block grows, and leaves little behind
  *   alloc_test large-turn  many blocks grow in turn, and leave little behind
  *   alloc_test large-behind  zeros and growing blocks take kept pages behind them
@@ -513,10 +514,33 @@ static void* large_thread(void* arg) {
     return NULL;
 }
 
-static void large(void) {
+/* The same few sizes again and again, and a few blocks at the same time. */
+static void* large_last_thread(void* arg) {
+    uint32_t s = (uint32_t)(uintptr_t)arg * 7919u;
+    enum { HELD = 11 };
+    Large held[HELD] = {{NULL, 0, 0}};
+    for (size_t step = 0; step < 1500u * SCALE; step++) {
+        /* Sometimes only one or two of them change, sometimes all. */
+        Large* l = &held[next_random(&s) % (step / 100u % 3u == 0 ? 2u : HELD)];
+        large_check(l, l->size);
+        kr_free(l->ptr, l->size);
+        *l = (Large){NULL, (4u + next_random(&s) % 4u) * 16384u, next_random(&s)};
+        bool zeros = next_random(&s) % 4u == 0;
+        l->ptr = (uint8_t*)(zeros ? kr_xcalloc(l->size, 1) : kr_xmalloc(l->size));
+        for (size_t i = 0; zeros && i < l->size; i += 1000u) CHECK(l->ptr[i] == 0, "large-last: byte %zu isn't 0", i);
+        large_fill(l, 0);
+    }
+    for (size_t i = 0; i < HELD; i++) {
+        large_check(&held[i], held[i].size);
+        kr_free(held[i].ptr, held[i].size);
+    }
+    return NULL;
+}
+
+static void large(void* (*thread)(void*)) {
     pthread_t t[LARGE_THREADS];
     long before = atomic_load(&mapped_live);
-    for (size_t i = 0; i < LARGE_THREADS; i++) t[i] = start(large_thread, (void*)(uintptr_t)(i + 1u));
+    for (size_t i = 0; i < LARGE_THREADS; i++) t[i] = start(thread, (void*)(uintptr_t)(i + 1u));
     for (size_t i = 0; i < LARGE_THREADS; i++) join(t[i]);
     for (size_t i = 0; i < 2u; i++) kr_free(large_swap[i].ptr, large_swap[i].size);
     size_t kept = 0;
@@ -654,14 +678,15 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "handoff") == 0) handoff();
     else if (strcmp(mode, "swap") == 0) swap();
     else if (strcmp(mode, "exits") == 0) exits();
-    else if (strcmp(mode, "large") == 0) large();
+    else if (strcmp(mode, "large") == 0) large(large_thread);
+    else if (strcmp(mode, "large-last") == 0) large(large_last_thread);
     else if (strcmp(mode, "large-once") == 0) large_once();
     else if (strcmp(mode, "large-turn") == 0) large_turn();
     else if (strcmp(mode, "large-behind") == 0) large_behind();
     else if (strcmp(mode, "large-again") == 0) large_again();
     else if (strcmp(mode, "large-zeros") == 0) large_zeros();
     else {
-        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-once|large-turn|large-behind|large-again|large-zeros\n");
+        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-last|large-once|large-turn|large-behind|large-again|large-zeros\n");
         return 2;
     }
     return 0;
