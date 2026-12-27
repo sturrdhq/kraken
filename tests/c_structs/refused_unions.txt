@@ -1,0 +1,140 @@
+error: `partly` has more fields in C
+  --> main.kr:20:13
+   |
+20 |     let a = partly(a: 1, b: 2)
+   |             ^^^^^^^^^^^^^^^^^^
+   = help: write `..` at the end, and the rest is zero
+
+error: `partly` has more fields in C
+  --> main.kr:21:13
+   |
+21 |     let b = partly(a: 1)
+   |             ^^^^^^^^^^^^
+   = help: write `..` at the end, and the rest is zero
+
+error: the values before `..` need names
+  --> main.kr:22:20
+   |
+22 |     let c = partly(1, ..)
+   |                    ^
+   = help: write the name of the field before the value, and `:` between them
+
+error: missing field `down` in `key_event` constructor
+  --> main.kr:23:13
+   |
+ 5 |     struct key_event { key: i32, down: bool }
+   |                                  ---- defined here
+...
+23 |     let d = key_event(key: 1)
+   |             ^^^^^^^^^^^^^^^^^
+   = help: or write `..` at the end, and the rest is zero
+
+error: which field of the union `number` is this?
+  --> main.kr:24:20
+   |
+24 |     let e = number(5)
+   |                    ^
+   = help: write the name of the field before the value, and `:` between them
+
+error: a new `number` can only have one field
+  --> main.kr:25:26
+   |
+25 |     let f = number(i: 1, f: 2.0)
+   |                    ----  ^^^^^^
+   |                    |
+   |                    this one is in the same place
+   = note: `number` is a union
+
+error: a new `number` needs one of its fields
+  --> main.kr:26:13
+   |
+26 |     let g = number()
+   |             ^^^^^^^^
+   = help: write `number(..)` if everything in it can be zero
+
+error: a new `Own` can't leave fields out with `..`
+  --> main.kr:27:23
+   |
+27 |     let h = Own(a: 1, ..)
+   |                       ^^
+   = note: only the fields of a struct of C can be zero by themselves
+   = help: write all of its fields
+
+error: `..` can only be in a new value of a C struct
+  --> main.kr:28:18
+   |
+28 |     let i = take(..)
+   |                  ^^
+   = help: write all of the values here
+
+error: this value is gone after this statement, but `j` still needs it
+  --> main.kr:29:13
+   |
+29 |     let j = [1, 2, 3][..]
+   |         -   ^^^^^^^^^ no variable keeps it
+   |         |
+   |         points into it
+   = help: keep the value in a variable first:
+           let list = [1, 2, 3]
+           let j = list[..]
+
+error: cannot borrow `n` more than once in the same call when one borrow is `&mut`
+  --> main.kr:31:20
+   |
+31 |     both(&mut n.i, &mut n.f)
+   |          --------  ^^^^^^^^ second borrow here
+   |          |
+   |          first borrow here
+
+error: cannot mutate `n` while it is borrowed
+  --> main.kr:33:5
+   |
+32 |     let there = &n.i
+   |                 ---- borrow starts here
+33 |     n.f = 1.0
+   |     ^^^ modified here
+34 |     print(there)
+   |           ----- borrow is still used here
+   = help: finish using `there` before modifying `n`
+
+error: cannot compare two `partly`
+  --> main.kr:36:9
+   |
+36 |         partly(..) == partly(..),
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: `partly` has more fields in C than the program knows
+   = help: compare its fields
+
+error: cannot call `.contains()` on this
+  --> main.kr:37:9
+   |
+37 |         [n.copy()].contains(&n),
+   |         ^^^^^^^^^^^^^^^^^^^^^^^
+   = note: `number` is a union, and only C knows which of its fields is in use
+   = help: compare its fields
+
+error: cannot compare two `Own`
+  --> main.kr:38:9
+   |
+38 |         Own(a: 1, inside: n.copy()) == Own(a: 1, inside: n.copy()),
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: `number` is a union, and only C knows which of its fields is in use
+   = help: compare its fields
+
+error: this closure can't take `own` along
+  --> main.kr:41:28
+   |
+41 |     let _t = sync.spawn(|| own.copy().a)
+   |                         -- ^^^ this `Own` has parts that only C knows, and one could be a pointer
+   |                         |
+   |                         can run after this function has ended
+   = help: let it use only the fields that it needs
+
+error: cannot send `partly` across tasks
+  --> main.kr:42:14
+   |
+42 |     let _c = sync.channel[partly](1)
+   |              ^^^^^^^^^^^^
+   = note: only C knows all parts of `partly`, and one of them could be a C pointer, and many C libraries don't work with several tasks at once
+   = help: make the value in the task that uses it
+

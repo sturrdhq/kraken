@@ -17,6 +17,9 @@ const STRUCTS_HEADER: &str = include_str!("c_structs/structs.h");
 /// Structs with fields of every type, in every place where a value can be. C reads and changes them.
 const STRUCTS: &str = include_str!("c_structs/structs.kr");
 const STRUCTS_OUT: &str = include_str!("c_structs/structs.txt");
+const UNIONS_HEADER: &str = include_str!("c_structs/unions.h");
+const UNIONS: &str = include_str!("c_structs/unions.kr");
+const UNIONS_OUT: &str = include_str!("c_structs/unions.txt");
 
 /// A new folder with programs, which is removed at the end.
 struct Folder(PathBuf);
@@ -225,6 +228,20 @@ fn structs_have_the_same_places_as_in_c() {
     assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
 }
 
+/// With `..`, C has more fields. They are zero in a new value, and each copy has them.
+#[test]
+fn unions_and_unknown_fields_work_as_in_c() {
+    let folder = Folder::new(&[("unions.h", UNIONS_HEADER), ("main.kr", UNIONS)]);
+    folder.write("parts.kr", &with_more_functions(UNIONS));
+    std::thread::scope(|scope| {
+        for args in [["run", "--debug", "main.kr"], ["run", "--release", "main.kr"], ["run", "--release", "parts.kr"]] {
+            let folder = &folder;
+            scope.spawn(move || assert_eq!(folder.run(&args), UNIONS_OUT, "{args:?}"));
+        }
+    });
+    assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
+}
+
 /// Each struct that isn't as in the header is named, with all of its wrong fields.
 #[test]
 fn wrong_structs_say_what_c_has() {
@@ -237,6 +254,9 @@ fn wrong_structs_say_what_c_has() {
         ),
         ("structs.h", STRUCTS_HEADER, include_str!("c_structs/refused_structs.kr"), include_str!("c_structs/refused_structs.txt")),
         ("structs.h", STRUCTS_HEADER, include_str!("c_structs/refused_uses.kr"), include_str!("c_structs/refused_uses.txt")),
+        ("unions.h", UNIONS_HEADER, include_str!("c_structs/wrong_unions.kr"), include_str!("c_structs/wrong_unions.txt")),
+        ("unions.h", UNIONS_HEADER, include_str!("c_structs/refused_unions.kr"), include_str!("c_structs/refused_unions.txt")),
+        ("unions.h", UNIONS_HEADER, include_str!("c_structs/refused_pointers.kr"), include_str!("c_structs/refused_pointers.txt")),
     ] {
         let folder = Folder::new(&[(name, header), ("main.kr", program)]);
         assert_eq!(folder.error(&["build", "main.kr"]), want);

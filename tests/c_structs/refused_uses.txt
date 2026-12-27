@@ -6,6 +6,7 @@ error: missing field `y` in `point` constructor
 ...
 11 |     let p = point(x: 1.0)
    |             ^^^^^^^^^^^^^
+   = help: or write `..` at the end, and the rest is zero
 
 error: `point` has no field `z`
   --> main.kr:12:35

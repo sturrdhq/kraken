@@ -96,21 +96,21 @@ error: `more` has more fields in C: `hidden`
    |
 17 |     struct more { a: i32 }
    |            ^^^^
-   = help: a struct has to be here with all of its fields, or without any
+   = help: write `..` after the last field if the program doesn't need them
 
 error: `before` has more fields in C: one before `a`
   --> main.kr:18:12
    |
 18 |     struct before { a: i32 }
    |            ^^^^^^
-   = help: a struct has to be here with all of its fields, or without any
+   = help: write `..` after the last field if the program doesn't need them
 
 error: `gap` has more fields in C: `b`
   --> main.kr:19:12
    |
 19 |     struct gap { a: u8, c: i32 }
    |            ^^^
-   = help: a struct has to be here with all of its fields, or without any
+   = help: write `..` after the last field if the program doesn't need them
 
 error: `a` is only some bits of a number in C
   --> main.kr:20:19
@@ -132,21 +132,21 @@ error: `either` is a `union` in C
    |
 22 |     struct either { a: i32, b: f32 }
    |            ^^^^^^
-   = help: read it with a small C function, in a file that `sources` in `[c]` inside `kraken.toml` names
+   = help: write `union either { … }`
 
 error: `nameless` has a `struct` or `union` without a name in it in C
   --> main.kr:23:12
    |
 23 |     struct nameless { kind: i32 }
    |            ^^^^^^^^
-   = help: read it with a small C function, in a file that `sources` in `[c]` inside `kraken.toml` names
+   = help: write `..` after the last field, and leave out what is in there
 
 error: `open` has more fields in C: an array without a length at its end
   --> main.kr:24:12
    |
 24 |     struct open { n: i32 }
    |            ^^^^
-   = help: a struct has to be here with all of its fields, or without any
+   = help: write `..` after the last field if the program doesn't need them
 
 error: `far` has to start at a multiple of 32 in memory
   --> main.kr:25:12

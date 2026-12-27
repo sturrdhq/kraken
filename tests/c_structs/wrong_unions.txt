@@ -1,0 +1,63 @@
+error: `key_event` is a `struct` in C
+ --> main.kr:2:11
+  |
+2 |     union key_event { type: u32, .. }
+  |           ^^^^^^^^^
+  = help: write `struct key_event { … }`
+
+error: `number` is a `union` in C
+ --> main.kr:3:12
+  |
+3 |     struct number { i: i64, .. }
+  |            ^^^^^^
+  = help: write `union number { … }`
+
+error: `event` has more fields in C: `key`, `text` and 2 more
+ --> main.kr:4:11
+  |
+4 |     union event { type: u32, common: common }
+  |           ^^^^^
+  = help: write `..` after the last field if the program doesn't need them
+
+error: `common` has more fields in C: `window`
+ --> main.kr:5:12
+  |
+5 |     struct common { type: u32 }
+  |            ^^^^^^
+  = help: write `..` after the last field if the program doesn't need them
+
+error: `with_union` is a `struct` in C
+ --> main.kr:6:11
+  |
+6 |     union with_union { kind: i32 }
+  |           ^^^^^^^^^^
+  = help: write `struct with_union { … }`
+
+error: `text_event` has no field `mods` in C
+ --> main.kr:7:36
+  |
+7 |     struct text_event { type: u32, mods: u32, .. }
+  |                                    ^^^^
+  = help: check its name, and that it is in `text_event` itself
+
+error: `partly` has more fields in C: `hidden`
+ --> main.kr:8:12
+  |
+8 |     struct partly { a: u8, b: u32 }
+  |            ^^^^^^
+  = help: write `..` after the last field if the program doesn't need them
+
+error: `code` is different in "unions.h"
+ --> main.kr:9:31
+  |
+9 |     struct user_event { code: u32, data: *u8?, .. }
+  |                               ^^^ C has `int32_t`
+  = help: write `code: i32`
+
+error: `data` is different in "unions.h"
+ --> main.kr:9:42
+  |
+9 |     struct user_event { code: u32, data: *u8?, .. }
+  |                                          ^^^^ C has `void *`
+  = help: write `data: *mut u8?`
+

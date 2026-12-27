@@ -2,7 +2,14 @@ extern "C" from "unions.h" {
     struct common { type: u32, window: u32 }
     struct text_event { window: u32, text: *u8?, .. }
     struct user_event { code: i32, data: *mut u8?, .. }
-    union event { type: u32, common: common, text: text_event, user: user_event, padding: [u8; 128], .. }
+    union event {
+        type: u32
+        common: common
+        text: text_event
+        user: user_event
+        padding: [u8; 128]
+        ..
+    }
     fn set(to: *mut u8)
 }
 

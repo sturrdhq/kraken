@@ -32,7 +32,11 @@ fn main() {
     let there = &n.i
     n.f = 1.0
     print(there)
-    print(partly(..) == partly(..), [n.copy()].contains(&n), Own(a: 1, inside: n.copy()) == Own(a: 1, inside: n.copy()))
+    print(
+        partly(..) == partly(..),
+        [n.copy()].contains(&n),
+        Own(a: 1, inside: n.copy()) == Own(a: 1, inside: n.copy()),
+    )
     let own = Own(a: 1, inside: n)
     let _t = sync.spawn(|| own.copy().a)
     let _c = sync.channel[partly](1)

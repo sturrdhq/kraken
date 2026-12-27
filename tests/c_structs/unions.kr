@@ -44,7 +44,13 @@ fn events() {
     e.text = text_event(type: TEXT, window: 9, text: greeting(), ..)
     let mut kept = Kept(last: e, count: 1)
     kept.last.text.window += 1
-    print(kept.last.type, kept.last.text.window, kept.last.copy().text.text == none, kept.count, kept)
+    print(
+        kept.last.type,
+        kept.last.text.window,
+        kept.last.copy().text.text == none,
+        kept.count,
+        kept,
+    )
     print(is_zero(&event(type: 0)), event(key: key_event(key: 5, ..)).key.key)
 }
 
