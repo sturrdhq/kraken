@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 struct TempDir(PathBuf);
 
@@ -91,7 +91,7 @@ close second
 /// The name in C and the size.
 const SIZES: &[(&str, usize)] = &[
     ("KrS_Mixed", 24),
-    ("KrS_Person", 64), // 56 in Rust
+    ("KrS_Person", 56),
     ("KrS_Small", 8),
     ("KrS_Inner", 40),
     ("KrS_Wide", 32),
@@ -101,6 +101,35 @@ const SIZES: &[(&str, usize)] = &[
     ("KrE_Color", 1),
     ("KrE_Mark", 2),
     ("KrE_Form", 24),
+];
+
+/// The optionals in `kinds.kr`, and `T??` for some of them.
+const OPTIONALS: &[(&str, usize)] = &[
+    ("KrOpt_bool", 1),
+    ("KrOpt_O_bool", 1),
+    ("KrOpt_char", 4),
+    ("KrOpt_O_char", 4),
+    ("KrOpt_i64", 16),
+    ("KrOpt_str", 24),
+    ("KrOpt_O_str", 24),
+    ("KrOpt_strview", 16),
+    ("KrOpt_L_i64", 24),
+    ("KrOpt_M_strview__i64", 32), // 48 in Rust
+    ("KrOpt_S_Point", 24),
+    ("KrOpt_S_Named", 32),
+    ("KrOpt_S_Seen", 24),
+    ("KrOpt_S_Holder", 8),
+    ("KrOpt_F26_fn_Pi64_Q_S_x2d__x3e__Si64", 8),
+    ("KrOpt_E_Color", 1),
+    ("KrOpt_E_Shape", 32), // 24 in Rust
+    ("KrOpt_O_E_Shape", 32), // 24 in Rust
+];
+
+/// Programs that make a `T?` in each way there is: `places.kr` with a type that closes itself, so that a `none` that
+/// becomes a value prints a line too much, and `kinds.kr` with each kind of `T`. The number is the exit code.
+const PROGRAMS: &[(&str, &str, &str, i32)] = &[
+    ("places", include_str!("sizes/places.kr"), include_str!("sizes/places.txt"), 1),
+    ("kinds", include_str!("sizes/kinds.kr"), include_str!("sizes/kinds.txt"), 0),
 ];
 
 fn succeeds(command: &mut Command) -> String {
@@ -113,13 +142,12 @@ fn kraken(dir: &Path, args: &[&str]) -> String {
     succeeds(Command::new(env!("CARGO_BIN_EXE_kraken")).args(args).current_dir(dir))
 }
 
-#[test]
-fn values_have_no_gaps() {
-    let dir = &TempDir::new("gaps").0;
-    fs::write(dir.join("main.kr"), PROGRAM).unwrap();
+fn have_sizes(name: &str, program: &str, sizes: &[(&str, usize)]) {
+    let dir = &TempDir::new(name).0;
+    fs::write(dir.join("main.kr"), program).unwrap();
     let mut c = kraken(dir, &["emit-c", "main.kr"]).replace("int main(", "int program_main(");
     c.push_str("int main(void) {\n");
-    for (name, _) in SIZES {
+    for (name, _) in sizes {
         c.push_str(&format!("    printf(\"{name} %zu\\n\", sizeof({name}));\n"));
     }
     c.push_str("    return 0;\n}\n");
@@ -129,8 +157,18 @@ fn values_have_no_gaps() {
             .args(["-std=c11", "-fwrapv", "-fexceptions", "-w", "sizes.c", "-lm", "-lpthread", "-o", "sizes"])
             .current_dir(dir),
     );
-    let want: String = SIZES.iter().map(|(name, size)| format!("{name} {size}\n")).collect();
+    let want: String = sizes.iter().map(|(name, size)| format!("{name} {size}\n")).collect();
     assert_eq!(succeeds(&mut Command::new(dir.join("sizes"))), want);
+}
+
+#[test]
+fn values_have_no_gaps() {
+    have_sizes("gaps", PROGRAM, SIZES);
+}
+
+#[test]
+fn optionals_need_no_more_than_their_value() {
+    have_sizes("optionals", PROGRAMS[1].1, OPTIONALS);
 }
 
 #[test]
@@ -142,5 +180,29 @@ fn a_program_prints_compares_and_closes_in_the_order_of_its_source() {
         args.extend(more);
         kraken(dir, &args);
         assert_eq!(succeeds(&mut Command::new(dir.join(name))), PRINTS, "{name}");
+    }
+}
+
+#[test]
+fn none_and_values_stay_what_they_are() {
+    for (program, source, want, code) in PROGRAMS {
+        let dir = &TempDir::new(program).0;
+        fs::write(dir.join("main.kr"), source).unwrap();
+        kraken(dir, &["build", "main.kr", "-o", "debug"]);
+        kraken(dir, &["build", "--release", "main.kr", "-o", "release"]);
+        fs::write(dir.join("main.c"), kraken(dir, &["emit-c", "main.kr"])).unwrap();
+        succeeds(
+            Command::new("clang")
+                .args(["-std=c11", "-fwrapv", "-fexceptions", "-Wall", "-Wextra", "-Werror", "-O1", "-g"])
+                .args(["-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
+                .args(["main.c", "-lm", "-lpthread", "-o", "checked"])
+                .current_dir(dir),
+        );
+        for way in ["debug", "release", "checked"] {
+            let out = Command::new(dir.join(way)).stdin(Stdio::null()).output().unwrap();
+            let errors = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), *want, "{program}, {way}: {errors}");
+            assert_eq!(out.status.code(), Some(*code), "{program}, {way}: {errors}");
+        }
     }
 }

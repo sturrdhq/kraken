@@ -38,12 +38,28 @@ fn tag_type(cases: usize) -> &'static str {
 }
 
 /// How a value of a type lies in memory.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Layout {
     /// Its address is a multiple of this number.
     align: usize,
-    /// How many values its bytes could have that no program ever makes.
+    /// How many values its bytes could have that no program ever makes. A `T?` uses one of them for `none`.
     free: u64,
+    /// Where these values would be, as C writes it behind the name of the value, and the next one of them.
+    at: String,
+    next: Free,
+}
+
+/// A value that no program ever makes.
+#[derive(Clone, Copy)]
+enum Free {
+    /// Of a length or a capacity: that much less than the largest number.
+    Size(u64),
+    /// Of a pointer.
+    Null,
+    /// Of a `char` or the tag of an enum.
+    Number(u64),
+    /// Of the byte of a `bool`. C makes 0 or 1 from everything that is written as a `bool`.
+    Byte(u64),
 }
 
 /// Emits a self-contained C11 translation unit from `module` (wrapping integer arithmetic).
@@ -518,6 +534,37 @@ struct CGenerator<'a> {
     fallible_set: HashSet<(Type, Type)>,
     all_value_types: Vec<Type>,
     all_value_set: HashSet<Type>,
+}
+
+impl Layout {
+    /// The same, seen from a value that has this one at `place`.
+    fn inside(mut self, place: &str) -> Layout {
+        self.at.insert_str(0, place);
+        self
+    }
+
+    /// For the `T?` that uses the next free value for its `none`.
+    fn without_next(mut self) -> Layout {
+        self.free -= 1;
+        self.next = match self.next {
+            Free::Size(less) => Free::Size(less + 1),
+            Free::Null => Free::Null,
+            Free::Number(number) => Free::Number(number + 1),
+            Free::Byte(byte) => Free::Byte(byte + 1),
+        };
+        self.inside(".val")
+    }
+}
+
+impl Free {
+    fn in_c(self) -> String {
+        match self {
+            Free::Size(0) => "SIZE_MAX".to_string(),
+            Free::Size(less) => format!("SIZE_MAX - {less}u"),
+            Free::Null => "NULL".to_string(),
+            Free::Number(number) | Free::Byte(number) => format!("{number}u"),
+        }
+    }
 }
 
 impl<'a> CGenerator<'a> {
@@ -1597,57 +1644,65 @@ impl<'a> CGenerator<'a> {
     }
 
     fn layout_of(&self, ty: &Type) -> Layout {
-        let new = |align, free| Layout { align, free };
+        let new = |align, free, at: &str, next| Layout { align, free, at: at.to_string(), next };
+        let full = |align| new(align, 0, "", Free::Null);
         match ty {
-            Type::Bool => new(1, 254),
-            Type::Char => new(4, u64::from(u32::MAX) - 0x0010_FFFF),
-            Type::Int(int) => match int {
-                IntType::I8 | IntType::U8 => new(1, 0),
-                IntType::I16 | IntType::U16 => new(2, 0),
-                IntType::I32 | IntType::U32 => new(4, 0),
-                IntType::I64 | IntType::U64 | IntType::Isize | IntType::Usize => new(8, 0),
-                IntType::I128 | IntType::U128 => new(16, 0),
-            },
-            Type::Float(FloatType::F32) => new(4, 0),
-            Type::Float(FloatType::F64) => new(8, 0),
-            // A capacity or a length is never that large.
-            Type::Str | Type::StrView | Type::List(_) | Type::Map(..) => new(8, 1 << 63),
-            view if is_view(view) => new(8, 1 << 63),
-            // Never NULL.
-            Type::Ref { .. } | Type::Fn(_) => new(8, 1),
+            Type::Bool => new(1, 254, "", Free::Byte(2)),
+            Type::Char => new(4, u64::from(u32::MAX) - 0x0010_FFFF, "", Free::Number(0x0011_0000)),
+            Type::Int(int) => full(match int {
+                IntType::I8 | IntType::U8 => 1,
+                IntType::I16 | IntType::U16 => 2,
+                IntType::I32 | IntType::U32 => 4,
+                IntType::I64 | IntType::U64 | IntType::Isize | IntType::Usize => 8,
+                IntType::I128 | IntType::U128 => 16,
+            }),
+            Type::Float(FloatType::F32) => full(4),
+            Type::Float(FloatType::F64) => full(8),
+            // The last field of each. An empty one has NULL as its pointer, so that can't mean `none`.
+            Type::Str | Type::List(_) => new(8, 1 << 63, ".cap", Free::Size(0)),
+            Type::Map(..) => new(8, 1 << 63, ".left", Free::Size(0)),
+            Type::StrView => new(8, 1 << 63, ".len", Free::Size(0)),
+            view if is_view(view) => new(8, 1 << 63, ".len", Free::Size(0)),
+            Type::Ref { .. } | Type::Fn(_) => new(8, 1, "", Free::Null),
             Type::Struct(_) | Type::Enum(_) => {
                 if let Some(known) = self.layouts.borrow().get(ty) {
-                    return *known;
+                    return known.clone();
                 }
                 let layout = self.layout_of_parts(ty);
-                self.layouts.borrow_mut().insert(ty.clone(), layout);
+                self.layouts.borrow_mut().insert(ty.clone(), layout.clone());
                 layout
             }
-            Type::Array(_, 0) => new(1, 0),
-            Type::Array(item, _) => self.layout_of(item),
+            Type::Array(_, 0) => full(1),
+            Type::Array(item, _) => self.layout_of(item).inside(".data[0]"),
             Type::Optional(inner) if !is_nullable_pointer(ty) && !self.is_opt_boxed(ty) => {
-                new(self.layout_of(inner).align, 254)
+                let inner = self.layout_of(inner);
+                if inner.free == 0 { new(inner.align, 254, ".is_some", Free::Byte(2)) } else { inner.without_next() }
             }
-            Type::Fallible { ok, err } if **ok == Type::Void => new(self.layout_of(err).align, 0),
-            Type::Fallible { ok, err } => new(self.layout_of(ok).align.max(self.layout_of(err).align), 0),
-            _ => new(8, 0),
+            Type::Fallible { ok, err } if **ok == Type::Void => full(self.layout_of(err).align),
+            Type::Fallible { ok, err } => full(self.layout_of(ok).align.max(self.layout_of(err).align)),
+            _ => full(8),
         }
     }
 
     /// The same for a struct or an enum.
     fn layout_of_parts(&self, ty: &Type) -> Layout {
-        let mut all = Layout { align: 1, free: 0 };
+        let mut all = Layout { align: 1, free: 0, at: String::new(), next: Free::Null };
         if let Type::Struct(name) = ty {
-            for (_, field) in self.structs_by_name.get(name).map_or(&[][..], |s| &s.fields) {
+            let fields = self.structs_by_name.get(name).map_or(&[][..], |s| &s.fields);
+            let mut align = 1;
+            for (_, (name, field)) in self.order_in_memory(fields, None) {
                 let field = self.layout_of(field);
-                all = Layout { align: all.align.max(field.align), free: all.free.max(field.free) };
+                align = align.max(field.align);
+                if field.free > 0 && field.free >= all.free {
+                    all = field.inside(&format!(".f_{name}"));
+                }
             }
+            all.align = align;
         } else if let Type::Enum(name) = ty {
             let cases = self.enums_by_name.get(name).map_or(&[][..], |e| &e.variants);
-            all = match tag_type(cases.len()) {
-                "uint8_t" => Layout { align: 1, free: 256 - cases.len() as u64 },
-                _ => Layout { align: 4, free: 1 << 31 },
-            };
+            let count = cases.len() as u64;
+            (all.align, all.free) = if tag_type(cases.len()) == "uint8_t" { (1, 256 - count) } else { (4, 1 << 31) };
+            (all.at, all.next) = (".tag".to_string(), Free::Number(count));
             for (_, field) in cases.iter().flat_map(|case| &case.fields) {
                 all.align = all.align.max(self.layout_of_field(field, Some(name)).align);
             }
@@ -1658,7 +1713,7 @@ impl<'a> CGenerator<'a> {
     /// The layout of a field. In a case of the enum `of`, a value that contains the enum itself is a pointer.
     fn layout_of_field(&self, field: &Type, of: Option<&str>) -> Layout {
         if of.is_some_and(|name| self.registry.is_boxed_enum_field(name, field)) {
-            return Layout { align: 8, free: 1 };
+            return Layout { align: 8, free: 1, at: String::new(), next: Free::Null };
         }
         self.layout_of(field)
     }
@@ -1672,6 +1727,45 @@ impl<'a> CGenerator<'a> {
         let mut order: Vec<_> = fields.iter().enumerate().collect();
         order.sort_by_key(|&(i, _)| (layouts[i].align, Some(i) == last));
         order
+    }
+
+    /// The value of `T` that means `none` in this `T?`: where it is, and what stands there. Without one, or if the `T?`
+    /// is a pointer, there is a field `is_some`.
+    fn sign_of_none(&self, opt: &Type) -> Option<(String, Free)> {
+        let Type::Optional(inner) = opt else { return None };
+        let inner = self.layout_of(inner);
+        (inner.free > 0).then(|| (format!(".val{}", inner.at), inner.next))
+    }
+
+    /// C code that is true if `place` holds a value. `opt` is no pointer in C, here and in the next three.
+    fn holds(&self, opt: &Type, place: &str) -> String {
+        match self.sign_of_none(opt) {
+            None => format!("{place}.is_some"),
+            Some((at, Free::Byte(byte))) => format!("(*(const uint8_t*)&{place}{at} != {byte}u)"),
+            Some((at, free)) => format!("({place}{at} != {})", free.in_c()),
+        }
+    }
+
+    /// The statement that puts `none` into `place`.
+    fn put_none(&self, opt: &Type, place: &str) -> String {
+        match self.sign_of_none(opt) {
+            None => format!("{place}.is_some = false;"),
+            Some((at, Free::Byte(byte))) => format!("*(uint8_t*)&{place}{at} = {byte}u;"),
+            Some((at, free)) => format!("{place}{at} = {};", free.in_c()),
+        }
+    }
+
+    /// The statement after `place.val` got its value.
+    fn has_value(&self, opt: &Type, place: &str) -> String {
+        match self.sign_of_none(opt) {
+            None => format!("{place}.is_some = true;"),
+            Some(_) => format!("KR_ALWAYS({});", self.holds(opt, place)),
+        }
+    }
+
+    /// The statements that put a value into `place`.
+    fn put_some(&self, opt: &Type, place: &str, value: &str) -> String {
+        format!("{place}.val = {value}; {}", self.has_value(opt, place))
     }
 
     fn emit_value_def_recursive(&mut self, key: &ValueDefKey, emitted: &mut HashSet<ValueDefKey>) {
@@ -1781,9 +1875,11 @@ impl<'a> CGenerator<'a> {
             ValueDefKey::Optional(inner) => {
                 let m = self.mangle(inner);
                 let ct = self.c_type(inner);
+                let has_sign = self.sign_of_none(&Type::Optional(Box::new(inner.clone()))).is_some();
+                let flag = if has_sign { "" } else { "bool is_some; " };
                 writeln!(
                     self.out,
-                    "struct KrOpt_{m} {{ bool is_some; {ct} val; }};"
+                    "struct KrOpt_{m} {{ {flag}{ct} val; }};"
                 )
                 .unwrap();
             }
@@ -2354,10 +2450,8 @@ impl<'a> CGenerator<'a> {
         let m = self.mangle(&arr_ty);
         let ct = self.c_type(elem);
         let arr_ct = self.c_type(&arr_ty);
-        let get_ret = self.c_type(&Type::Optional(Box::new(Type::make_ref(
-            false,
-            elem.clone(),
-        ))));
+        let got = Type::Optional(Box::new(Type::make_ref(false, elem.clone())));
+        let get_ret = self.c_type(&got);
 
         if len == 0 {
             writeln!(
@@ -2374,8 +2468,12 @@ impl<'a> CGenerator<'a> {
                 writeln!(
                     self.out,
                     "KR_UNUSED static inline {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
-                     \x20   (void)a; (void)idx; return ({get_ret}){{ false, {{ NULL, 0 }} }};\n\
-                     }}"
+                     \x20   (void)a; (void)idx;\n\
+                     \x20   {get_ret} o = {{0}};\n\
+                     \x20   {}\n\
+                     \x20   return o;\n\
+                     }}",
+                    self.put_none(&got, "o")
                 )
                 .unwrap();
             } else {
@@ -2407,23 +2505,21 @@ impl<'a> CGenerator<'a> {
                  }}"
             )
             .unwrap();
-            if *elem == Type::Str {
+            if matches!(elem, Type::Str | Type::List(_)) {
+                let item = match elem {
+                    Type::Str => "kr_str_as_view(&a->data[idx])".to_string(),
+                    _ => self.ref_to(elem, "a->data[idx]"),
+                };
                 writeln!(
                     self.out,
                     "KR_UNUSED static inline {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
-                     \x20   if (idx >= {len}ULL) return ({get_ret}){{ false, {{ NULL, 0 }} }};\n\
-                     \x20   return ({get_ret}){{ true, kr_str_as_view(&a->data[idx]) }};\n\
-                     }}"
-                )
-                .unwrap();
-            } else if matches!(elem, Type::List(_)) {
-                writeln!(
-                    self.out,
-                    "KR_UNUSED static inline {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
-                     \x20   if (idx >= {len}ULL) return ({get_ret}){{ false, {{ NULL, 0 }} }};\n\
-                     \x20   return ({get_ret}){{ true, {} }};\n\
+                     \x20   {get_ret} o = {{0}};\n\
+                     \x20   if (idx >= {len}ULL) {{ {none} return o; }}\n\
+                     \x20   {some}\n\
+                     \x20   return o;\n\
                      }}",
-                    self.ref_to(elem, "a->data[idx]")
+                    none = self.put_none(&got, "o"),
+                    some = self.put_some(&got, "o", &item)
                 )
                 .unwrap();
             } else {
@@ -2462,8 +2558,9 @@ impl<'a> CGenerator<'a> {
         let opt_elem_npo = is_nullable_pointer(&opt_elem_ty);
         let opt_elem_boxed = self.is_opt_boxed(&opt_elem_ty);
         let get_ref_ty = Type::make_ref(false, elem.clone());
-        let opt_get_ct = self.c_type(&Type::Optional(Box::new(get_ref_ty.clone())));
-        let opt_get_npo = is_nullable_pointer(&Type::Optional(Box::new(get_ref_ty)));
+        let opt_get = Type::Optional(Box::new(get_ref_ty));
+        let opt_get_ct = self.c_type(&opt_get);
+        let opt_get_npo = is_nullable_pointer(&opt_get);
 
         // new
         writeln!(
@@ -2516,11 +2613,12 @@ impl<'a> CGenerator<'a> {
                 self.out,
                 "KR_UNUSED static inline {opt_elem_ct} kr_list_{m}_pop({list_ct}* l) {{\n\
                  \x20   {opt_elem_ct} o;\n\
-                 \x20   if (l->len == 0) {{ o.is_some = false; return o; }}\n\
-                 \x20   o.is_some = true;\n\
-                 \x20   o.val = l->data[--l->len];\n\
+                 \x20   if (l->len == 0) {{ {none} return o; }}\n\
+                 \x20   {some}\n\
                  \x20   return o;\n\
-                 }}"
+                 }}",
+                none = self.put_none(&opt_elem_ty, "o"),
+                some = self.put_some(&opt_elem_ty, "o", "l->data[--l->len]")
             )
             .unwrap();
         }
@@ -2531,11 +2629,12 @@ impl<'a> CGenerator<'a> {
                 self.out,
                 "KR_UNUSED static inline KrOpt_strview kr_list_{m}_get(const {list_ct}* l, size_t idx) {{\n\
                  \x20   KrOpt_strview o;\n\
-                 \x20   if (idx >= l->len) {{ o.is_some = false; o.val.ptr = NULL; o.val.len = 0; return o; }}\n\
-                 \x20   o.is_some = true;\n\
-                 \x20   o.val = kr_str_as_view(&l->data[idx]);\n\
+                 \x20   if (idx >= l->len) {{ o.val.ptr = NULL; {none} return o; }}\n\
+                 \x20   {some}\n\
                  \x20   return o;\n\
-                 }}"
+                 }}",
+                none = self.put_none(&opt_get, "o"),
+                some = self.put_some(&opt_get, "o", "kr_str_as_view(&l->data[idx])")
             )
             .unwrap();
         } else if opt_get_npo {
@@ -2552,12 +2651,12 @@ impl<'a> CGenerator<'a> {
                 self.out,
                 "KR_UNUSED static inline {opt_get_ct} kr_list_{m}_get(const {list_ct}* l, size_t idx) {{\n\
                  \x20   {opt_get_ct} o;\n\
-                 \x20   if (idx >= l->len) {{ o.is_some = false; return o; }}\n\
-                 \x20   o.is_some = true;\n\
-                 \x20   o.val = {};\n\
+                 \x20   if (idx >= l->len) {{ {none} return o; }}\n\
+                 \x20   {some}\n\
                  \x20   return o;\n\
                  }}",
-                self.ref_to(elem, "l->data[idx]")
+                none = self.put_none(&opt_get, "o"),
+                some = self.put_some(&opt_get, "o", &self.ref_to(elem, "l->data[idx]"))
             )
             .unwrap();
         }
@@ -2577,11 +2676,12 @@ impl<'a> CGenerator<'a> {
             format!(
                 "KR_UNUSED static inline KrOpt_strview kr_ptr_{m}_get(const {ct}* d, size_t len, size_t idx) {{\n\
                  \x20   KrOpt_strview o;\n\
-                 \x20   if (idx >= len) {{ o.is_some = false; o.val.ptr = NULL; o.val.len = 0; return o; }}\n\
-                 \x20   o.is_some = true;\n\
-                 \x20   o.val = kr_str_as_view(&d[idx]);\n\
+                 \x20   if (idx >= len) {{ o.val.ptr = NULL; {none} return o; }}\n\
+                 \x20   {some}\n\
                  \x20   return o;\n\
-                 }}\n"
+                 }}\n",
+                none = self.put_none(&opt_get, "o"),
+                some = self.put_some(&opt_get, "o", "kr_str_as_view(&d[idx])")
             )
         } else if opt_get_npo {
             format!(
@@ -2594,12 +2694,12 @@ impl<'a> CGenerator<'a> {
             format!(
                 "KR_UNUSED static inline {opt_get_ct} kr_ptr_{m}_get({ct} const* d, size_t len, size_t idx) {{\n\
                  \x20   {opt_get_ct} o;\n\
-                 \x20   if (idx >= len) {{ o.is_some = false; return o; }}\n\
-                 \x20   o.is_some = true;\n\
-                 \x20   o.val = {};\n\
+                 \x20   if (idx >= len) {{ {none} return o; }}\n\
+                 \x20   {some}\n\
                  \x20   return o;\n\
                  }}\n",
-                self.ref_to(elem, "d[idx]")
+                none = self.put_none(&opt_get, "o"),
+                some = self.put_some(&opt_get, "o", &self.ref_to(elem, "d[idx]"))
             )
         };
         writeln!(
@@ -3014,9 +3114,10 @@ impl<'a> CGenerator<'a> {
             };
             format!(
                 "    {got_ct} o;\n\
-                 \x20   o.is_some = i != KR_MAP_NOWHERE;\n\
-                 \x20   if (o.is_some) o.val = {value};\n\
-                 \x20   return o;"
+                 \x20   if (i != KR_MAP_NOWHERE) {{ {some} }} else {{ {none} }}\n\
+                 \x20   return o;",
+                none = self.put_none(&got, "o"),
+                some = self.put_some(&got, "o", &value)
             )
         };
         writeln!(
@@ -3089,12 +3190,12 @@ impl<'a> CGenerator<'a> {
             )
         } else {
             (
-                format!("{{ {removed_ct} none; none.is_some = false; return none; }}"),
+                format!("{{ {removed_ct} none; {} return none; }}", self.put_none(&removed, "none")),
                 format!(
                     "    {removed_ct} o;\n\
-                     \x20   o.is_some = true;\n\
-                     \x20   o.val = {entry_val};\n\
-                     \x20   return o;"
+                     \x20   {}\n\
+                     \x20   return o;",
+                    self.put_some(&removed, "o", &entry_val)
                 ),
             )
         };
@@ -3847,7 +3948,8 @@ impl<'a> CGenerator<'a> {
                     )
                     .unwrap();
                 } else {
-                    writeln!(self.out, "{indent}if ({ptr_expr}->is_some) {{").unwrap();
+                    let place = format!("(*{ptr_expr})");
+                    writeln!(self.out, "{indent}if ({}) {{", self.holds(ty, &place)).unwrap();
                     self.emit_scc_drop_field(
                         scc_id,
                         inner,
@@ -3861,8 +3963,7 @@ impl<'a> CGenerator<'a> {
                         depth + 1,
                         &format!("{indent}    "),
                     );
-                    writeln!(self.out, "{indent}    {ptr_expr}->is_some = false;\n{indent}}}")
-                        .unwrap();
+                    writeln!(self.out, "{indent}    {}\n{indent}}}", self.put_none(ty, &place)).unwrap();
                 }
             }
             Type::List(elem) => {
@@ -4314,12 +4415,10 @@ impl<'a> CGenerator<'a> {
                     )
                     .unwrap();
                 } else {
-                    writeln!(
-                        self.out,
-                        "{indent}{dst_ptr}->is_some = {src_ptr}->is_some;\n\
-                         {indent}if ({src_ptr}->is_some) {{"
-                    )
-                    .unwrap();
+                    let (src, dst) = (format!("(*{src_ptr})"), format!("(*{dst_ptr})"));
+                    writeln!(self.out, "{indent}if (!{}) {{\n{indent}    {}", self.holds(ty, &src), self.put_none(ty, &dst))
+                        .unwrap();
+                    writeln!(self.out, "{indent}}} else {{").unwrap();
                     self.emit_scc_clone_field(
                         scc_id,
                         inner,
@@ -4334,6 +4433,9 @@ impl<'a> CGenerator<'a> {
                         depth + 1,
                         &format!("{indent}    "),
                     );
+                    if self.sign_of_none(ty).is_none() {
+                        writeln!(self.out, "{indent}    {dst}.is_some = true;").unwrap();
+                    }
                     writeln!(self.out, "{indent}}}").unwrap();
                 }
             }
@@ -4700,8 +4802,11 @@ impl<'a> CGenerator<'a> {
             let got_ref = Type::make_ref(false, v.clone());
             let got_ty = self.c_type(&Type::Optional(Box::new(got_ref.clone())));
             let (is_missing, got) = match is_view(&got_ref) {
-                true => ("!_got.is_some", format!("(&{})", self.behind(&got_ref, "_got.val"))),
-                false => ("_got == NULL", "_got".to_string()),
+                true => {
+                    let got = Type::Optional(Box::new(got_ref.clone()));
+                    (format!("!{}", self.holds(&got, "_got")), format!("(&{})", self.behind(&got_ref, "_got.val")))
+                }
+                false => ("_got == NULL".to_string(), "_got".to_string()),
             };
             let lookup_key = if *k == Type::Str {
                 "kr_str_as_view(&_ma->entries[_idx].key)"
@@ -4836,8 +4941,10 @@ impl<'a> CGenerator<'a> {
                 } else {
                     writeln!(
                         self.out,
-                        "    if ({a_ptr}->is_some != {b_ptr}->is_some) {{ _ok = false; }}\n\
-                         \x20   else if ({a_ptr}->is_some) {{"
+                        "    if ({a_has} != {b_has}) {{ _ok = false; }}\n\
+                         \x20   else if ({a_has}) {{",
+                        a_has = self.holds(ty, &format!("(*{a_ptr})")),
+                        b_has = self.holds(ty, &format!("(*{b_ptr})"))
                     )
                     .unwrap();
                     self.emit_scc_eq_entry_check(
@@ -4947,8 +5054,10 @@ impl<'a> CGenerator<'a> {
                 } else {
                     writeln!(
                         self.out,
-                        "{indent}if ({a_ptr}->is_some != {b_ptr}->is_some) return false;\n\
-                         {indent}if ({a_ptr}->is_some) {{"
+                        "{indent}if ({a_has} != {b_has}) return false;\n\
+                         {indent}if ({a_has}) {{",
+                        a_has = self.holds(ty, &format!("(*{a_ptr})")),
+                        b_has = self.holds(ty, &format!("(*{b_ptr})"))
                     )
                     .unwrap();
                     self.emit_scc_eq_field(
@@ -5161,8 +5270,8 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "        *v = NULL;").unwrap();
                     writeln!(self.out, "    }}").unwrap();
                 } else if let Some(dc) = self.emit_drop_call(inner, "&v->val") {
-                    writeln!(self.out, "    if (v->is_some) {dc};").unwrap();
-                    writeln!(self.out, "    v->is_some = false;").unwrap();
+                    writeln!(self.out, "    if ({}) {dc};", self.holds(ty, "(*v)")).unwrap();
+                    writeln!(self.out, "    {}", self.put_none(ty, "(*v)")).unwrap();
                 } else {
                     writeln!(self.out, "    (void)v;").unwrap();
                 }
@@ -5336,7 +5445,8 @@ impl<'a> CGenerator<'a> {
                     let c = self.emit_clone_expr(inner, "v.val");
                     writeln!(
                         self.out,
-                        "    {ct} out = v;\n    if (v.is_some) out.val = {c};\n    return out;"
+                        "    {ct} out = v;\n    if ({}) out.val = {c};\n    return out;",
+                        self.holds(ty, "v")
                     )
                     .unwrap();
                 }
@@ -5480,10 +5590,11 @@ impl<'a> CGenerator<'a> {
                 let got_ref = Type::make_ref(false, (**v).clone());
                 let got_ty = self.c_type(&Type::Optional(Box::new(got_ref.clone())));
                 let value = self.entry_val(k, v, &format!("{a}.entries[i]"));
+                let is_there = self.holds(&Type::Optional(Box::new(got_ref.clone())), "got");
                 let (got_present, eq_val) = match &**v {
-                    Type::Str => ("got.is_some", format!("kr_strview_eq(kr_str_as_view(&{value}), got.val)")),
-                    Type::List(_) => ("got.is_some", self.emit_eq_expr(v, &value, &self.behind(&got_ref, "got.val"))),
-                    _ => ("got != NULL", self.emit_eq_expr(v, &value, "*got")),
+                    Type::Str => (is_there, format!("kr_strview_eq(kr_str_as_view(&{value}), got.val)")),
+                    Type::List(_) => (is_there, self.emit_eq_expr(v, &value, &self.behind(&got_ref, "got.val"))),
+                    _ => ("got != NULL".to_string(), self.emit_eq_expr(v, &value, "*got")),
                 };
                 let lookup_key = if **k == Type::Str {
                     format!("kr_str_as_view(&{a}.entries[i].key)")
@@ -5519,9 +5630,11 @@ impl<'a> CGenerator<'a> {
                     let eq = self.emit_eq_expr(inner, &format!("{a}.val"), &format!("{b}.val"));
                     writeln!(
                         self.out,
-                        "    if ({a}.is_some != {b}.is_some) return false;\n\
-                         \x20   if (!{a}.is_some) return true;\n\
-                         \x20   return {eq};"
+                        "    if ({a_has} != {b_has}) return false;\n\
+                         \x20   if (!{a_has}) return true;\n\
+                         \x20   return {eq};",
+                        a_has = self.holds(ty, a),
+                        b_has = self.holds(ty, b)
                     )
                     .unwrap();
                 }
@@ -6709,7 +6822,8 @@ impl<'a> CGenerator<'a> {
             writeln!(self.out, "    {name}({args});").unwrap();
             return;
         };
-        let ty = self.c_type(&op.sig().return_type);
+        let opt = op.sig().return_type;
+        let ty = self.c_type(&opt);
         let parsed = |number: &str, name: &str| {
             format!("{{ {number} n = 0; bool ok = {name}({args}, &n) == KR_PARSE_OK; v{dst} = ({ty}){{ok, n}}; }}")
         };
@@ -6728,11 +6842,15 @@ impl<'a> CGenerator<'a> {
             ),
             // The code points from 0xD800 to 0xDFFF are not characters.
             TextOp::CharFrom => format!(
-                "v{dst} = {args} <= 0x10FFFFu && ({args} < 0xD800u || {args} > 0xDFFFu) ? ({ty}){{true, {args}}} : ({ty}){{false, 0}};"
+                "if ({args} <= 0x10FFFFu && ({args} < 0xD800u || {args} > 0xDFFFu)) {{ {} }} else {{ {} }}",
+                self.put_some(&opt, &format!("v{dst}"), &args),
+                self.put_none(&opt, &format!("v{dst}"))
             ),
             TextOp::Bytes => format!("v{dst} = ({ty}){{ {args}.ptr, {args}.len }};"),
             TextOp::FromUtf8 => format!(
-                "{{ KrStrView text = {{ {args}.data, {args}.len }}; v{dst}.is_some = kr_utf8_valid(text); if (v{dst}.is_some) v{dst}.val = kr_str_from_view(text); }}"
+                "{{ KrStrView text = {{ {args}.data, {args}.len }}; if (kr_utf8_valid(text)) {{ {} }} else {{ {} }} }}",
+                self.put_some(&opt, &format!("v{dst}"), "kr_str_from_view(text)"),
+                self.put_none(&opt, &format!("v{dst}"))
             ),
             TextOp::Push | TextOp::PushStr => unreachable!("they give nothing"),
         };
@@ -7000,22 +7118,21 @@ impl<'a> CGenerator<'a> {
                     )
                     .unwrap();
                 } else {
-                    writeln!(self.out, "    v{dst}.is_some = true;").unwrap();
-                    writeln!(self.out, "    v{dst}.val = {ve};").unwrap();
+                    writeln!(self.out, "    {}", self.put_some(opt_ty, &format!("v{dst}"), &ve)).unwrap();
                 }
             }
             IrInst::MakeNone { dst, opt_ty } => {
                 if is_nullable_pointer(opt_ty) || self.is_opt_boxed(opt_ty) {
                     writeln!(self.out, "    v{dst} = NULL;").unwrap();
                 } else {
-                    writeln!(self.out, "    v{dst}.is_some = false;").unwrap();
+                    writeln!(self.out, "    {}", self.put_none(opt_ty, &format!("v{dst}"))).unwrap();
                 }
             }
             IrInst::IsSome { dst, opt, opt_ty } => {
                 if is_nullable_pointer(opt_ty) || self.is_opt_boxed(opt_ty) {
                     writeln!(self.out, "    v{dst} = (v{opt} != NULL);").unwrap();
                 } else {
-                    writeln!(self.out, "    v{dst} = v{opt}.is_some;").unwrap();
+                    writeln!(self.out, "    v{dst} = {};", self.holds(opt_ty, &format!("v{opt}"))).unwrap();
                 }
             }
             IrInst::UnwrapSome { dst, opt, opt_ty } => {
@@ -7058,7 +7175,7 @@ impl<'a> CGenerator<'a> {
                 if is_nullable_pointer(opt_ty) || self.is_opt_boxed(opt_ty) {
                     writeln!(self.out, "    v{dst} = {p}; {p} = NULL;").unwrap();
                 } else {
-                    writeln!(self.out, "    v{dst} = {p}; ({p}).is_some = false;").unwrap();
+                    writeln!(self.out, "    v{dst} = {p}; {}", self.put_none(opt_ty, &format!("({p})"))).unwrap();
                 }
             }
             IrInst::MakeOk { dst, val, res_ty } => {
@@ -7626,8 +7743,9 @@ impl<'a> CGenerator<'a> {
                 let part = format!("(KrView_{m}){{ _from ? v{list}.data + _from : v{list}.data, _to - _from }}");
                 let fits = format!("_from <= _to && _to <= v{list}.len");
                 let make = if *checked_opt {
-                    let opt = self.c_type(self.local_type(*dst));
-                    format!("v{dst} = ({opt}){{0}}; if ({fits}) {{ v{dst}.is_some = true; v{dst}.val = {part}; }}")
+                    let (opt, place) = (self.local_type(*dst), format!("v{dst}"));
+                    let (some, none) = (self.put_some(opt, &place, &part), self.put_none(opt, &place));
+                    format!("if ({fits}) {{ {some} }} else {{ {none} }}")
                 } else {
                     let at = self.at(*at);
                     format!("if (KR_UNLIKELY(!({fits}))) kr_panic_part(_from, _to, v{list}.len, {at}); v{dst} = {part};")
@@ -8281,7 +8399,8 @@ impl<'a> CGenerator<'a> {
                 } else {
                     writeln!(
                         self.out,
-                        "    if (!v->is_some) {{ fputs(\"none\", stdout); return; }}"
+                        "    if (!{}) {{ fputs(\"none\", stdout); return; }}",
+                        self.holds(ty, "(*v)")
                     )
                     .unwrap();
                     self.emit_print_expr("v->val", inner, true);
@@ -8756,6 +8875,7 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
             let cname = c_fn_name(&f.name);
             let (fn_ct, value_ct) = (self.c_type(&f.params[0].2), self.c_type(&f.params[1].2));
             let result_ct = self.c_type(result);
+            let none;
             let (none, some) = if is_nullable_pointer(&ret_ty) {
                 ("return NULL;", "return _c.result;".to_string())
             } else if self.is_opt_boxed(&ret_ty) {
@@ -8766,7 +8886,8 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 );
                 ("return NULL;", some)
             } else {
-                ("{ _res.is_some = false; return _res; }", "_res.is_some = true;\n    _res.val = _c.result;\n    return _res;".into())
+                none = format!("{{ {} return _res; }}", self.put_none(&ret_ty, "_res"));
+                (none.as_str(), format!("{}\n    return _res;", self.put_some(&ret_ty, "_res", "_c.result")))
             };
             let result_here = if none.contains("_res") { format!("    {ret_ct} _res;\n    memset(&_res, 0, sizeof(_res));\n") } else { String::new() };
             writeln!(
@@ -8801,15 +8922,20 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 .to_string(),
             "std/os::env" => format!(
                 "\
+    {ret_ct} _res;
     bool _found = false;
     KrStr _val = {{ NULL, 0, 0 }};
     int _err = kr_env_get(v{}, &_found, &_val);
     if (_err != 0 || !_found) {{
         kr_str_drop(&_val);
-        return ({ret_ct}){{ false, {{ NULL, 0, 0 }} }};
+        {}
+        return _res;
     }}
-    return ({ret_ct}){{ true, _val }};",
-                p(0)
+    {}
+    return _res;",
+                p(0),
+                self.put_none(&ret_ty, "_res"),
+                self.put_some(&ret_ty, "_res", "_val")
             ),
             "std/os::env_all" => format!(
                 "\
@@ -8869,9 +8995,10 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
         return _res;
     }}
     _res.is_ok = true;
-    _res.u.ok.is_some = _got;
-    _res.u.ok.val = _line;
-    return _res;"
+    if (_got) {{ {} }} else {{ {} }}
+    return _res;",
+                self.put_some(&Type::Optional(Box::new(Type::Str)), "_res.u.ok", "_line"),
+                self.put_none(&Type::Optional(Box::new(Type::Str)), "_res.u.ok")
             ),
             "std/os::read_line_max" => format!(
                 "\
@@ -8886,10 +9013,11 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
         return _res;
     }}
     _res.is_ok = true;
-    _res.u.ok.is_some = _got;
-    _res.u.ok.val = _line;
+    if (_got) {{ {} }} else {{ {} }}
     return _res;",
-                p(0)
+                p(0),
+                self.put_some(&Type::Optional(Box::new(Type::Str)), "_res.u.ok", "_line"),
+                self.put_none(&Type::Optional(Box::new(Type::Str)), "_res.u.ok")
             ),
             "std/os::eprint" => format!(
                 "\
@@ -8915,13 +9043,11 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 "\
     KrStrView _text = {{ v{p}, strlen((const char*)v{p}) }};
     {ret_ct} _res;
-    memset(&_res, 0, sizeof(_res));
-    if (kr_utf8_valid(_text)) {{
-        _res.is_some = true;
-        _res.val = kr_str_from_view(_text);
-    }}
+    if (kr_utf8_valid(_text)) {{ {some} }} else {{ {none} }}
     return _res;",
-                p = p(0)
+                p = p(0),
+                some = self.put_some(&ret_ty, "_res", "kr_str_from_view(_text)"),
+                none = self.put_none(&ret_ty, "_res")
             ),
             "std/c::read_bytes" => format!(
                 "\
@@ -9619,7 +9745,15 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
 
             // ---- std/encoding and std/hash ----
             name if name.starts_with("std/encoding::") || name.starts_with("std/hash::") => {
-                let Some(body) = std_bytes_body(name, &ret_ct, &p) else {
+                let bytes = "(KrList_u8){ _out.ptr, _out.len, _out.cap }";
+                let bytes_or_none = match &ret_ty {
+                    Type::Optional(_) => {
+                        let (some, none) = (self.put_some(&ret_ty, "_res", bytes), self.put_none(&ret_ty, "_res"));
+                        format!("    {ret_ct} _res;\n    if (_ok) {{ {some} }} else {{ {none} }}\n    return _res;")
+                    }
+                    _ => String::new(),
+                };
+                let Some(body) = std_bytes_body(name, &ret_ct, &bytes_or_none, &p) else {
                     return false;
                 };
                 body
@@ -10048,10 +10182,10 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     format!(
                         "\
 {send}    {ret_ct} _res;
-    _res.is_some = _sent != KR_CHANNEL_OK;
-    if (_res.is_some) _res.val = v{0};
+    if (_sent != KR_CHANNEL_OK) {{ {} }} else {{ {} }}
     return _res;",
-                        p(1)
+                        self.put_some(&ret_ty, "_res", &format!("v{}", p(1))),
+                        self.put_none(&ret_ty, "_res")
                     )
                 }
             }
@@ -10080,13 +10214,12 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     format!(
                         "\
     {ret_ct} _res;
-    memset(&_res, 0, sizeof(_res));
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
-    if (_ch != NULL && kr_channel_take(_ch, &_res.val, {timeout}) == KR_CHANNEL_OK) {{
-        _res.is_some = true;
-    }}
+    if (_ch != NULL && kr_channel_take(_ch, &_res.val, {timeout}) == KR_CHANNEL_OK) {{ {1} }} else {{ {2} }}
     return _res;",
-                        p(0)
+                        p(0),
+                        self.has_value(&ret_ty, "_res"),
+                        self.put_none(&ret_ty, "_res")
                     )
                 }
             }
@@ -10724,17 +10857,11 @@ fn sent_or_error(ret_ct: &str, call: &str) -> String {
 }
 
 /// The body of a function from `std/encoding` or `std/hash`. `None` if it is written in Kraken.
-fn std_bytes_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<String> {
+/// `bytes_or_none` is the end of one that gives a `[u8]?`, after `_out` and `_ok` are set.
+fn std_bytes_body(name: &str, ret_ct: &str, bytes_or_none: &str, p: &dyn Fn(usize) -> usize) -> Option<String> {
     let view = |i: usize| format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(i));
     // It returns false for a text that it doesn't accept.
-    let decoded = |call: &str| {
-        format!(
-            "\
-    KrStr _out;
-    if (!{call}) return ({ret_ct}){{ false, {{ NULL, 0, 0 }} }};
-    return ({ret_ct}){{ true, {{ _out.ptr, _out.len, _out.cap }} }};"
-        )
-    };
+    let decoded = |call: &str| format!("    KrStr _out;\n    const bool _ok = {call};\n{bytes_or_none}");
     Some(match name {
         "std/encoding::encode_hex" => format!("    return kr_hex_encode({});", view(0)),
         "std/encoding::encode_base64" => format!("    return kr_base64_encode({}, false);", view(0)),

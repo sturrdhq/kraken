@@ -57,6 +57,16 @@ typedef unsigned __int128 kr_u128;
 #define KR_LIKELY(x) (x)
 #define KR_UNLIKELY(x) (x)
 #endif
+/* Tells the compiler what is always true, so that it can leave out a test. */
+#if defined(__OPTIMIZE__) && defined(__GNUC__)
+#define KR_ALWAYS(c) do { if (!(c)) __builtin_unreachable(); } while (0)
+#else
+#define KR_ALWAYS(c) ((void)0)
+#endif
+/* `(KrOpt_x){true, value}` where a `KrOpt_x` has no `is_some` would put `true` into the value. */
+#if defined(__clang__)
+#pragma clang diagnostic error "-Wexcess-initializers"
+#endif
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define KR_SANITIZER_ACTIVE 1
@@ -1328,8 +1338,8 @@ typedef struct KrStr {
     size_t cap;
 } KrStr;
 
+/* `none` is the length SIZE_MAX, because an empty text has the pointer NULL. */
 typedef struct KrOpt_strview {
-    bool is_some;
     KrStrView val;
 } KrOpt_strview;
 
@@ -1423,12 +1433,10 @@ KR_UNUSED static inline KrOpt_strview kr_strview_slice_opt(KrStrView s, size_t s
     if (start > end || end > s.len ||
         !kr_is_utf8_boundary(s.ptr, s.len, start) ||
         !kr_is_utf8_boundary(s.ptr, s.len, end)) {
-        out.is_some = false;
         out.val.ptr = NULL;
-        out.val.len = 0;
+        out.val.len = SIZE_MAX;
         return out;
     }
-    out.is_some = true;
     out.val.ptr = s.ptr + start;
     out.val.len = end - start;
     return out;
@@ -1436,7 +1444,7 @@ KR_UNUSED static inline KrOpt_strview kr_strview_slice_opt(KrStrView s, size_t s
 
 KR_UNUSED static inline KrStrView kr_strview_slice_checked(KrStrView s, size_t start, size_t end, const KrAt* at) {
     KrOpt_strview o = kr_strview_slice_opt(s, start, end);
-    if (!o.is_some) {
+    if (o.val.len == SIZE_MAX) {
         kr_panic_at("string slice out of bounds or not on UTF-8 character boundary", at);
     }
     return o.val;
