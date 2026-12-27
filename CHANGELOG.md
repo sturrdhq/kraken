@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- Channels of `std/sync` need less processor time if a thread sends faster than the others take, up to a third less for many small values. With several senders and receivers at once, they wait less for each other.
+
 ## 0.2.0
 
 Everything since 24 December 2026, the first day of today's language in git. Before that, there was only 0.1.0.
