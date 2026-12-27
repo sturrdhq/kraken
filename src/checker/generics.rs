@@ -1755,6 +1755,8 @@ impl<'p> ProgramChecker<'p> {
             alone.in_impls = alone.diagnostics.split_off(before);
         }
         let mut with_calls = Vec::new();
+        // Only a function with limits needs the others again.
+        let is_limited = !holds_borrow && !alone.registry.limits.is_empty();
         let mut checked = Vec::new();
         for mut v in own {
             alone.in_versions.append(&mut v.found);
@@ -1772,7 +1774,7 @@ impl<'p> ProgramChecker<'p> {
             };
             alone.by_limits.extend(found);
             let called = std::mem::take(&mut alone.called);
-            if !holds_borrow {
+            if is_limited {
                 with_calls.extend((!called.is_empty()).then_some((template, called)));
                 checked.push(v);
             }

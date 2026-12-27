@@ -26,7 +26,7 @@ fn not_text(mut ty: &Type) -> Option<&'static str> {
 }
 
 /// The name that a built-in type has in `TypeRegistry::impls`: `i64` for `int`.
-fn built_in_owner(name: &str) -> Option<&'static str> {
+pub(super) fn built_in_owner(name: &str) -> Option<&'static str> {
     let int = IntType::from_name(name).map(IntType::as_str);
     let number = int.or_else(|| FloatType::from_name(name).map(FloatType::as_str));
     number.or_else(|| ["bool", "char", "str"].into_iter().find(|known| *known == name))
