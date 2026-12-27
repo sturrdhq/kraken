@@ -2758,20 +2758,19 @@ impl Walker {
                 .iter_mut()
                 .for_each(|(_, ty, _)| *ty = ty.fill(&types));
         }
-        // A function that the type has itself counts too.
+        // A function that the type has itself counts too, if the `impl` doesn't have one.
         for wanted in of_trait.map_or(Vec::new(), |id| self.symbols[id].children.clone()) {
             let name = &self.symbols[wanted].name;
-            let is_it = |&&id: &&SymbolId| {
+            let is_it = |&id: &SymbolId, of: Option<SymbolId>| {
                 let s = &self.symbols[id];
-                s.name == *name
-                    && s.kind == Kind::Method
-                    && (s.of_trait.is_none() || s.of_trait == of_trait)
+                s.name == *name && s.kind == Kind::Method && s.of_trait == of
             };
             let all = match parent {
                 Some(parent) => Some(&self.symbols[parent].children),
                 None => built_in_name(&ty).and_then(|name| self.built_in.get(name)),
             };
-            if let Some(id) = all.and_then(|all| all.iter().find(is_it).copied()) {
+            let find = |of| all.and_then(|all| all.iter().find(|id| is_it(id, of)).copied());
+            if let Some(id) = find(of_trait).or_else(|| find(None)) {
                 self.symbols[id].stands_for.push(wanted);
                 self.connect_params(id, wanted);
             }
