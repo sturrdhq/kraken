@@ -3266,10 +3266,12 @@ impl<'a> CGenerator<'a> {
         )
         .unwrap();
 
-        // grow (cold out-of-line, takes data/ocap/ncap by value so `&l` never escapes and LLVM keeps l->len in SSA) + push (hot inline)
+        // grow (out-of-line, takes data/ocap/ncap by value so `&l` never escapes and LLVM keeps l->len in SSA) + push (hot inline).
+        // It is not KR_COLD: a function that fills a list always gets here, and Apple's clang makes all of such a function small
+        // instead of fast.
         writeln!(
             self.out,
-            "KR_UNUSED KR_NOINLINE KR_COLD static {ct}* kr_list_{m}_grow({ct}* data, size_t ocap, size_t ncap) {{\n\
+            "KR_UNUSED KR_NOINLINE static {ct}* kr_list_{m}_grow({ct}* data, size_t ocap, size_t ncap) {{\n\
              \x20   if (KR_UNLIKELY(ncap > SIZE_MAX / sizeof({ct}))) kr_fatal(\"out of memory\");\n\
              \x20   return ({ct}*)kr_xrealloc(data, ocap * sizeof({ct}), ncap * sizeof({ct}));\n\
              }}\n\
