@@ -174,6 +174,7 @@ impl<'a> FnChecker<'a> {
             // used any longer than the value.
             in_new: u8::from(self.registry.closing_of(&info.ty).changes()),
             new_value: Some(Rc::new(NewValue { ty: info.ty.clone(), depth: self.block_depth + 1 })),
+            held_in: None,
             // Nothing else can point at it, so it needs no lock.
             mutable: false,
             span,
@@ -812,6 +813,7 @@ impl<'a> FnChecker<'a> {
                         came_in: None,
                         in_new: 0,
                         new_value: None,
+                        held_in: None,
                         mutable,
                         span,
                     },
@@ -832,6 +834,7 @@ impl<'a> FnChecker<'a> {
                         came_in: None,
                         in_new: 0,
                         new_value: None,
+                        held_in: None,
                         mutable,
                         span,
                     },
@@ -859,6 +862,7 @@ impl<'a> FnChecker<'a> {
                         came_in: None,
                         in_new: 0,
                         new_value: None,
+                        held_in: None,
                         mutable,
                         span,
                     },
@@ -957,16 +961,18 @@ impl<'a> FnChecker<'a> {
             }
             return out;
         }
+        let var = &self.vars[b.target];
+        let is_there = |e: &&BorrowEntry| paths_overlap(e.path_in(&var.ty), b.path_in_target());
         // Nothing can be changed through a `&`, whatever pointers are kept behind it.
-        let held = self.vars[b.target].holds_borrows.iter();
-        let seen = held.map(|e| BorrowEntry { mutable: e.mutable && b.mutable, ..e.kept() });
+        let held = var.holds_borrows.iter().filter(is_there);
+        let seen = held.map(|e| BorrowEntry { held_in: None, mutable: e.mutable && b.mutable, ..e.kept() });
         seen.collect()
     }
 
     /// The caller's data one pointer further in than `b`, or `None` if `b` holds no pointers.
     pub(super) fn stand_in_content(&self, param: usize, b: &BorrowEntry) -> Option<BorrowEntry> {
         // `came_in` is about the pointer to `b`, and not about the ones kept there.
-        let mut further = BorrowEntry { deep: true, came_in: None, ..b.clone() };
+        let mut further = BorrowEntry { deep: true, came_in: None, held_in: None, ..b.clone() };
         if hops(&b.fields) >= MAX_HOPS {
             return Some(further);
         }
@@ -1268,6 +1274,7 @@ impl<'a> FnChecker<'a> {
                 came_in: None,
                 in_new: 0,
                 new_value: None,
+                held_in: None,
                 mutable: true,
                 span: Span::default(),
             });

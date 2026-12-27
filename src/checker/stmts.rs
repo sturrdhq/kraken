@@ -1051,6 +1051,7 @@ impl<'a> FnChecker<'a> {
                             came_in: None,
                             in_new: 0,
                             new_value: None,
+                            held_in: None,
                             mutable: true,
                             span,
                         },

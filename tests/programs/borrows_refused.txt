@@ -4680,7 +4680,7 @@ fn main() {
     *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     print(outer[0])
 }
-//> cannot store a borrow of `outer` into `outer` itself
+//> cannot mutate `s.r` while it is borrowed
 
 === through_mut__direct_push_param
 struct S { out: &mut [&str], r: &mut str }
