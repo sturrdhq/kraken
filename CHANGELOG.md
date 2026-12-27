@@ -10,6 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **Objective-C files** (`.m`) can be in a project on a Mac: `sources = ["mac/window.m"]` in `[c]` inside `kraken.toml`. They are built with ARC, and the frameworks that they import are linked by themselves. If a `.c` file or an `extern "C"` block uses a framework, name it: `frameworks = ["CoreGraphics"]`. On Linux, building such a project is an error that says so.
 - `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
+- **Web server**: when the memory for waiting answers is full, a slow download isn't cut off any more because it is the only one that has shown no progress for 2 seconds. Only those in the size that needs the most memory lose something. If none of them has been silent for that long, a new large answer gets a `503`. This was wrong in all versions since 0.2.0.
 
 ## 0.3.0
 

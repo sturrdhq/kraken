@@ -1,0 +1,65 @@
+
+// `run_tests.py` adds this to a copy of `http/waiting.kr`. The times are fixed, so no clock decides who loses something.
+
+/// Another load comes in, whose last progress was at `moved_ms`.
+fn comes(waiting: &mut Waiting, size: usize, moved_ms: int, now_ms: int) -> Entered {
+    let load = Load(reader: RequestReader.new(Limits.standard()), unsent: none)
+    let place: Mutex[Load?] = sync.mutex(load)
+    let new = New(load: place, size: size, moved_at: moved_ms * 1000000, now: now_ms * 1000000)
+    return enter(waiting, new)
+}
+
+/// A slow download of 8 MB from second 0 on, and 49 others with 241 KB from `others_ms` on. One more has no room.
+fn full(others_ms: int) -> Waiting {
+    let mut waiting = Waiting.new(20_000_000)
+    assert(comes(&mut waiting, 8_000_000, 0, 0).place == SIZES)
+    for _ in 0..49 { assert(comes(&mut waiting, 241_000, others_ms, others_ms).place != 0) }
+    assert(waiting.bytes == 19_809_000)
+    return waiting
+}
+
+test "a slow download stays while the others haven't been silent for long enough" {
+    for silent_ms in [0, 1000, 1993, 1999] {
+        let mut waiting = full(1100)
+        let entered = comes(&mut waiting, 241_000, 1100 + silent_ms, 1100 + silent_ms)
+        assert(entered.place == 0)
+        assert(entered.dropped.len() == 0)
+        assert(waiting.entries[SIZES].size == 8_000_000)
+    }
+}
+
+test "a slow download stays when the others have been silent, and they lose something" {
+    for silent_ms in [2000, 2019, 60000] {
+        let mut waiting = full(1100)
+        let entered = comes(&mut waiting, 241_000, 1100 + silent_ms, 1100 + silent_ms)
+        assert(entered.place != 0)
+        assert(entered.dropped.len() == 1)
+        assert(waiting.entries[SIZES].size == 8_000_000)
+        // The first of the others is gone, and the second one isn't.
+        assert(waiting.entries[SIZES + 1].size == 0)
+        assert(waiting.entries[SIZES + 2].size == 241_000)
+    }
+}
+
+test "a slow download stays while others come again and again" {
+    let mut waiting = full(0)
+    // Each of them leaves after 1.9 seconds, and another one comes.
+    for round in 1..100 {
+        let now_ms = round * 1900
+        for place in SIZES + 1..SIZES + 50 {
+            forget(&mut waiting, place)
+            assert(comes(&mut waiting, 241_000, now_ms, now_ms).dropped.len() == 0)
+        }
+        assert(comes(&mut waiting, 241_000, now_ms + 1899, now_ms + 1899).place == 0)
+        assert(waiting.entries[SIZES].size == 8_000_000)
+    }
+}
+
+test "somebody who needs the most alone loses their place after 2 seconds" {
+    let mut waiting = Waiting.new(20_000_000)
+    assert(comes(&mut waiting, 12_000_000, 0, 0).place != 0)
+    for _ in 0..30 { assert(comes(&mut waiting, 241_000, 0, 0).place != 0) }
+    assert(comes(&mut waiting, 1_000_000, 1999, 1999).place == 0)
+    assert(comes(&mut waiting, 1_000_000, 2000, 2000).place != 0)
+    assert(waiting.entries[SIZES].size == 0)
+}

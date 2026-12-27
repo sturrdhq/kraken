@@ -4271,6 +4271,17 @@ def tidy(kraken, command):
     return None if code == 0 and "warning" not in out + err else out + err
 
 
+def who_loses_first(kraken, folder):
+    """The rule for the memory of waiting data, with fixed times. `waiting_limit` tests the whole server."""
+    copy = os.path.join(folder, "who-loses-first")
+    shutil.copytree(HERE, copy)
+    path = os.path.join(copy, "http", "waiting.kr")
+    with open(os.path.join(HERE, "waiting_tests.txt")) as tests, open(path, "a") as code:
+        code.write(tests.read())
+    code, text, err = run([kraken, "test", path])
+    return None if code == 0 and "4 passed, 0 failed" in text + err else text + err
+
+
 def build(kraken, path, out, flags):
     """Compiles a program, and returns what went wrong."""
     if flags == DEBUG:
@@ -4972,10 +4983,10 @@ def waiting_limit(program):
     """All answers that wait because nobody reads them have a limit together. Above it, new large ones become a 503, and
     after 2 seconds, those who have read nothing lose theirs. Somebody who reads gets everything, and those who need the
     most memory together lose something first."""
-    with concurrent.futures.ThreadPoolExecutor(9) as pool:
+    with concurrent.futures.ThreadPoolExecutor(10) as pool:
         tasks = [pool.submit(part, program) for part in (large_answers_wait, small_answers_wait, requests_wait,
-                                                        slow_uploads_stay, slow_download_stays, finished_gives_room,
-                                                        next_in_two_parts)]
+                                                        slow_uploads_stay, slow_download_stays, few_bytes_hold_nothing,
+                                                        finished_gives_room, next_in_two_parts)]
         tasks += [pool.submit(whole_or_refused, program, *case) for case in ((0, 50_001_000), (400, 50_125_600))]
         return next((task.result() for task in tasks if task.result()), None)
 
@@ -5056,13 +5067,15 @@ def slow_uploads_stay(program):
 
 def slow_download_stays(program):
     # The same the other way round: 62 smaller answers that nobody reads need more memory than this large one. With 250 of
-    # 60 KB, two of these tests at once fill the memory that macOS has for all connections.
+    # 60 KB, two of these tests at once fill the memory that macOS has for all connections. When the 62 come, only the
+    # download has been silent for 2 seconds, and it must not lose its place because of that. When the 15 come, the 62 have
+    # been silent too.
     server = RunningServer(program, waiting=20_000_000)
     size, others = 8_000_000, []
     with server.connect() as slow:
         slow.sendall(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
         got = slow.recv(100_000)
-        time.sleep(0.3)
+        time.sleep(2.5)
         for count in (62, 15):
             for _ in range(count):
                 others.append(server.connect())
@@ -5073,6 +5086,24 @@ def slow_download_stays(program):
         visitor.close()
     is_whole = got.partition(b"\r\n\r\n")[2] == some_bytes(size)
     return server.stop() or (None if is_whole else f"a slow download got only {len(got)} bytes while others read nothing")
+
+
+def few_bytes_hold_nothing(program):
+    # Somebody who reads a few bytes now and then is as silent as somebody who reads nothing. When another visitor needs the
+    # room, they lose it after 2 seconds.
+    server = RunningServer(program, waiting=20_000_000)
+    others = [server.connect() for _ in range(100)]
+    for visitor in others:
+        visitor.sendall(b"GET /large/240000 HTTP/1.1\r\nhost: a\r\n\r\n" * 38)
+    for _ in range(6):
+        time.sleep(0.5)
+        for visitor in others:
+            visitor.recv(100)
+    got = server.ask(b"GET /large/8000000 HTTP/1.0\r\n\r\n")
+    for visitor in others:
+        visitor.close()
+    is_whole = got.partition(b"\r\n\r\n")[2] == some_bytes(8_000_000)
+    return server.stop() or (None if is_whole else f"no room next to visitors who read a few bytes: {got[:60]}")
 
 
 def taken_in_two_steps():
@@ -5643,6 +5674,7 @@ def main():
             "format": pool.submit(tidy, kraken, ["fmt", "--check"]),
             "lint": pool.submit(tidy, kraken, ["lint"]),
             "Unicode tables": pool.submit(unicode_file),
+            "who loses something first": pool.submit(who_loses_first, kraken, folder),
         }
         programs, builds = {}, {}
         for driver in DRIVERS:

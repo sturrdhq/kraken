@@ -38,9 +38,13 @@ enum Storage {
 ///
 /// The system reports only in steps of up to 1 to 2 MB what somebody has read. So a visitor with 50 KB/s can look
 /// silent for 20 seconds or more, and somebody who sends slowly can too. When there is too much, these shouldn't lose
-/// their loads because of others who fill the memory on purpose. So the loads are in groups by their size, and the
-/// group that needs the most memory loses some first. That is mostly the group of those others. If many honest visitors
-/// need the most in one size, the longest silent of them go first, even if others have been silent for longer.
+/// their loads because of others who fill the memory on purpose. So the loads are in groups by their size, and only the
+/// group that needs the most memory loses some. That is mostly the group of those others. If many honest visitors need
+/// the most in one size, the longest silent of them go first, even if others have been silent for longer.
+///
+/// If nobody in that group has been silent for long enough, there is no room. Another group must not lose something
+/// instead: the others could come again and again, and then a slow download would be the only silent one. The silent ones
+/// of a smaller group go when their time for writing is over.
 ///
 /// If simply the largest went first, a slow download would be lost as soon as others fill the memory with small answers.
 /// If the one that is silent for the longest time went first, a slow upload would be lost that began before them.
@@ -91,21 +95,15 @@ struct Waiting {
         return self.bytes == 0 || self.bytes + size <= self.most
     }
 
-    /// Of the groups whose next entry has been silent for long enough, returns the one that needs the most memory.
+    /// Returns the group that needs the most memory, if its next entry has been silent for long enough.
     fn group_to_drop(&self, next: &[usize; 16], now: int) -> usize? {
-        let mut found: usize? = none
-        let mut most: usize = 0
-        for i in 0..SIZES {
-            let place = next[i]
-            if place < SIZES || now - self.entries[place].moved_at < SILENT_MS * 1000000 {
-                continue
-            }
-            if self.entries[i].size >= most {
-                most = self.entries[i].size
-                found = i
-            }
+        let mut largest: usize = 0
+        for i in 1..SIZES {
+            if self.entries[i].size >= self.entries[largest].size { largest = i }
         }
-        return found
+        let place = next[largest]
+        if place < SIZES || now - self.entries[place].moved_at < SILENT_MS * 1000000 { return none }
+        return largest
     }
 
     /// Takes a load out of its place. It isn't there while a task uses it.
