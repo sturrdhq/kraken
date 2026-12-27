@@ -8624,7 +8624,7 @@ impl<'a> CGenerator<'a> {
         writeln!(self.out, "    {{ KrStr* to = v{text}; const bool prints = {prints}; (void)prints;").unwrap();
         match printed {
             Printed::No => {}
-            Printed::Yes => writeln!(self.out, "    kr_text_reserve(to, KR_SHOW_FIRST);").unwrap(),
+            Printed::Yes => writeln!(self.out, "    kr_show_start(to);").unwrap(),
             Printed::If(_) => writeln!(self.out, "    kr_show_room(to, prints);").unwrap(),
         }
         for part in parts {
@@ -8690,21 +8690,26 @@ impl<'a> CGenerator<'a> {
 
     /// Adds a text that is known here to the text behind the pointer `to`.
     fn emit_show_text(&mut self, text: &str) {
-        let (literal, len) = (escape_c_str(text), text.len());
-        writeln!(self.out, "    kr_text_add(to, kr_strview_lit(\"{literal}\", {len}u));").unwrap();
+        if !text.is_empty() {
+            let (literal, len) = (escape_c_str(text), text.len());
+            writeln!(self.out, "    kr_show_text(to, \"{literal}\", {len}u, prints);").unwrap();
+        }
     }
 
     fn emit_show_helper(&mut self, ty: &Type) {
-        writeln!(self.out, "{}{} {{", self.linkage(), self.show_helper_sig(ty)).unwrap();
-        if let Type::Struct(name) | Type::Enum(name) = ty
-            && let Some(string) = self.registry.own_string(name)
-        {
+        let own = match ty {
+            Type::Struct(name) | Type::Enum(name) => self.registry.own_string(name).map(|string| (name, string)),
+            _ => None,
+        };
+        // In each place that shows such a value, the code of these would take a lot of room.
+        let inline = if own.is_some() { "" } else { "KR_NOINLINE " };
+        writeln!(self.out, "{inline}{}{} {{", self.linkage(), self.show_helper_sig(ty)).unwrap();
+        if let Some((name, string)) = own {
             let key = format!("{name}.{string}");
             let is_there = |name: &str| self.module.functions.iter().any(|f| f.name == name);
             let second = format!("{key}{SHOW}");
             if is_there(&second) {
-                writeln!(self.out, "    kr_show_room(to, prints);\n    {}(v, to, prints);", c_fn_name(&second))
-                    .unwrap();
+                writeln!(self.out, "    {}(v, to, prints);", c_fn_name(&second)).unwrap();
             } else if is_there(&key) {
                 writeln!(self.out, "    KrStr text = {}(v);", c_fn_name(&key)).unwrap();
                 writeln!(self.out, "    kr_show_str(to, kr_str_as_view(&text), prints);\n    kr_str_drop(&text);")
@@ -8716,7 +8721,7 @@ impl<'a> CGenerator<'a> {
             writeln!(self.out, "}}").unwrap();
             return;
         }
-        writeln!(self.out, "    (void)v; kr_show_room(to, prints);").unwrap();
+        writeln!(self.out, "    (void)v;").unwrap();
         match ty {
             Type::List(elem) => {
                 self.emit_show_text("[");
@@ -8742,14 +8747,14 @@ impl<'a> CGenerator<'a> {
                      \x20   KrMapLoop loop = {{ 0, 0 }};\n\
                      \x20   while (kr_map_go(v->entries, sizeof(*v->entries), v->cap, &loop)) {{\n\
                      \x20       size_t i = kr_map_at(loop);\n\
-                     \x20       if (!first) kr_text_add(to, kr_strview_lit(\", \", 2u));\n\
+                     \x20       if (!first) kr_show_text(to, \", \", 2u, prints);\n\
                      \x20       first = false;"
                 )
                 .unwrap();
                 self.emit_show_expr("v->entries[i].key", k, true);
                 self.emit_show_text(": ");
                 self.emit_show_expr(&self.entry_val(k, val_ty, "v->entries[i]"), val_ty, true);
-                writeln!(self.out, "    kr_show_room(to, prints);\n    }}").unwrap();
+                writeln!(self.out, "    }}").unwrap();
                 self.emit_show_text("}");
             }
             Type::Optional(inner) => {
@@ -8815,9 +8820,8 @@ impl<'a> CGenerator<'a> {
 
     /// Shows the item `i` of a list. What comes before it in the list stands in front of it already.
     fn emit_show_item(&mut self, expr: &str, ty: &Type) {
-        writeln!(self.out, "    if (i > 0) kr_text_add(to, kr_strview_lit(\", \", 2u));").unwrap();
+        writeln!(self.out, "    if (i > 0) kr_show_text(to, \", \", 2u, prints);").unwrap();
         self.emit_show_expr(expr, ty, true);
-        writeln!(self.out, "    kr_show_room(to, prints);").unwrap();
     }
 
     /// Adds a value of type `ty` to the text behind the pointer `to`, in quotes if it is a text inside of something.
@@ -11433,14 +11437,21 @@ KR_UNUSED static inline unsigned kr_shift_wide(kr_u128 bits, const KrAt* at) {
 /// printed, they write it out and empty it whenever it is long, so that a large value never is in memory as a text.
 pub(crate) static SHOW_HELPERS: &str = r#"
 #define KR_SHOW_MOST 4096u
-/* A line that is printed gets this much room at once. */
-#define KR_SHOW_FIRST 256u
 
 KR_UNUSED static inline void kr_show_room(KrStr* to, bool prints) {
     if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) {
         fwrite(to->ptr, 1, to->len, stdout);
         to->len = 0;
     }
+}
+
+/* A line that is printed gets this much room at once. */
+KR_UNUSED KR_NOINLINE static void kr_show_start(KrStr* to) { kr_text_reserve(to, 256u); }
+
+/* Adds a text that is known when the program is built. A program has many of these, so its code isn't in each place. */
+KR_UNUSED KR_NOINLINE static void kr_show_text(KrStr* to, const char* text, size_t len, bool prints) {
+    kr_show_room(to, prints);
+    kr_text_add(to, (KrStrView){(const uint8_t*)text, len});
 }
 
 KR_UNUSED static void kr_show_str(KrStr* to, KrStrView s, bool prints) {

@@ -1210,6 +1210,8 @@ KR_CALM extern void kr_rt_print_f32(float v);
 KR_CALM extern void kr_rt_print_f64(double v);
 KR_CALM extern void kr_rt_print_char(uint32_t v);
 KR_CALM extern void kr_rt_print_bool(bool v);
+KR_CALM extern void kr_rt_show_start(KrStr* to);
+KR_CALM extern void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints);
 KR_CALM extern void kr_rt_show_str(KrStr* to, KrStrView s, bool prints);
 KR_CALM extern void kr_rt_show_quoted(KrStr* to, KrStrView s, bool prints);
 KR_CALM extern void kr_rt_show_quoted_char(KrStr* to, uint32_t c);
@@ -1267,11 +1269,12 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_print_f64 kr_rt_print_f64
 #define kr_print_char kr_rt_print_char
 #define kr_print_bool kr_rt_print_bool
+#define kr_show_start kr_rt_show_start
+#define kr_show_text kr_rt_show_text
 #define kr_show_str kr_rt_show_str
 #define kr_show_quoted kr_rt_show_quoted
 #define kr_show_quoted_char kr_rt_show_quoted_char
 #define KR_SHOW_MOST 4096u
-#define KR_SHOW_FIRST 256u
 #define kr_strview_trim_wide kr_rt_strview_trim_wide
 #define kr_text_find kr_rt_text_find
 #define kr_text_plain_end kr_rt_text_plain_end
@@ -1712,6 +1715,8 @@ void kr_rt_print_f32(float v) { kr_print_f32(v); }
 void kr_rt_print_f64(double v) { kr_print_f64(v); }
 void kr_rt_print_char(uint32_t v) { kr_print_char(v); }
 void kr_rt_print_bool(bool v) { kr_print_bool(v); }
+void kr_rt_show_start(KrStr* to) { kr_show_start(to); }
+void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints) { kr_show_text(to, text, len, prints); }
 void kr_rt_show_str(KrStr* to, KrStrView s, bool prints) { kr_show_str(to, s, prints); }
 void kr_rt_show_quoted(KrStr* to, KrStrView s, bool prints) { kr_show_quoted(to, s, prints); }
 void kr_rt_show_quoted_char(KrStr* to, uint32_t c) { kr_show_quoted_char(to, c); }
