@@ -39,7 +39,7 @@ fn main() {
 | `unsigned long`, `uint64_t`, `size_t` | `u64`, `u64`, `usize` |
 | `char` | `i8`, but `u8` on Linux with ARM |
 | `double`, `float`, `_Bool` | `f64`, `f32`, `bool` |
-| an `enum` | `i32` or `u32` |
+| an `enum` | `i32`, or `u32` if no value is below 0 |
 | `const char *`, `const void *` | `*u8` |
 | `char *`, `void *` | `*mut u8` |
 | `sqlite3 *` | `*mut sqlite3`, after `struct sqlite3` in the block |
@@ -107,14 +107,13 @@ extern "C" from "string.h" {
 
 fn main() {
     let mut bytes = [1u8, 2, 3]
-    let count = bytes.len()
-    memset(&mut bytes, 7, count)
+    memset(&mut bytes, 7, bytes.len())
     print(bytes)
 }
 //> [7, 7, 7]
 ```
 
-- The length has to go into a variable first, because `&mut bytes` already borrows the list.
+- The other arguments can read `bytes` next to the `&mut bytes`, because C only gets an address. In a call of a Kraken function, that is an error.
 - Some C functions count bytes and not items, so look into the documentation.
 - C can't make a list longer. Give it one that already has enough items.
 

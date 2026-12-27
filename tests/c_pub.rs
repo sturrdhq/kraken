@@ -1,6 +1,5 @@
 //! What C declares can be `pub`. Then the other files of a program use it, and clang still compares it only once.
 
-use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -107,8 +106,8 @@ fn each_block_is_compared_once() {
     let project = Project::new("once");
     project.run(&["run"]);
     let files = fs::read_dir(project.0.join("cache/kraken")).expect("the cache");
-    let names = files.map(|file| file.expect("a file").path()).filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()));
-    let objects: HashSet<String> = names.filter(|name| name.starts_with("c-")).collect();
+    let names = files.map(|file| file.expect("a file").file_name().into_string().expect("a name"));
+    let objects: Vec<String> = names.filter(|name| name.starts_with("c-") && name.ends_with(".o")).collect();
     assert_eq!(objects.len(), 6, "{objects:?}");
 }
 
@@ -149,6 +148,15 @@ fn main() {
         scope.spawn(|| check("called", use_called, with_called, &called, "2 2\n"));
         scope.spawn(|| check("fields", use_fields, with_fields, &fields, "321 1.5 [104, 105, 0, 0]\n"));
     });
+}
+
+/// A header without a guard can only be included once in a C file. So two blocks for it don't include it twice.
+#[test]
+fn two_blocks_for_a_header_without_a_guard() {
+    let header = "struct pair { int one; int two; };\nstatic int sum(const struct pair *p) { return p->one + p->two; }\n";
+    let b = "extern \"C\" from \"b.h\" {\n    pub struct pair { one: i32, two: i32 }\n}\n\nextern \"C\" from \"b.h\" {\n    pub fn sum(p: *pair) -> i32\n}\n";
+    let main = "import \"b\"\n\nfn main() { print(b.sum(&b.pair(one: 1, two: 2))) }\n";
+    assert_eq!(Project::with_boxes("twice", main, b, header).run(&["run", "main.kr"]), "3\n");
 }
 
 /// Both headers have a struct with this name, but it isn't the same one.

@@ -10305,7 +10305,7 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         assert!(["dstW", "type"].iter().all(|name| found.contains(&name.to_string())), "{found:?}");
         let mut shown = |at: (&str, &str)| ask_in(&mut server, "main.kr", at, "hover", &[]).get("result").to_string();
         assert!(shown(("= c.", "Rect")).contains("Where it is."));
-        assert!(shown(("print(c.", "area")).contains("fn area(r: *Rect) -> f64"));
+        assert!(shown(("print(c.", "area")).contains("pub fn c.area(r: *Rect) -> f64"));
         for (at, name) in [(("= c.", "Rect"), "Rect"), (("print(c.", "area"), "area"), (("), c.", "MOST"), "MOST"), (("r.", "type"), "type")] {
             assert_eq!(places_in(&ask_in(&mut server, "main.kr", at, "definition", &[])).len(), 1, "{name}");
             let reply = ask_in(&mut server, "main.kr", at, "rename", &[("newName", "other")]);

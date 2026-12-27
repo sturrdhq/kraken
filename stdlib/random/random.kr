@@ -3,7 +3,7 @@
 /// Not for passwords, keys and tokens: somebody who knows a few of these numbers can work out the next ones. Use
 /// `os.random_bytes` for those.
 ///
-///     let dice = random.int(1, 6)
+///     let roll = random.int(1, 6)
 ///     if random.float() < 0.3 { print("this happens in 3 of 10 runs") }
 ///     random.shuffle(&mut cards)
 ///     let word = random.pick(&words) else { return }
@@ -31,7 +31,7 @@ pub struct Random {
         return Random(state: first.next())
     }
 
-    /// A whole number from `low` to `high`. Both can come up, so `int(1, 6)` is a dice.
+    /// A whole number from `low` to `high`. Both can come up, so `int(1, 6)` is a die.
     ///
     /// It works with every type of whole numbers. If `low` is above `high`, that is a panic.
     pub fn int[T](&mut self, low: T, high: T) -> T from low, high {
@@ -47,10 +47,7 @@ pub struct Random {
     /// Puts the items of a list in a random order.
     pub fn shuffle[T](&mut self, items: &mut [T]) {
         for i in 1..items.len() {
-            let other = below(self, i as u64 + 1) as usize
-            // It is always one of the items. clang doesn't know that, but with this line it leaves out the panic of `swap`.
-            if other >= items.len() { return }
-            items.swap(i, other)
+            items.swap(i, inside(below(self, i as u64 + 1) as usize, items.len()))
         }
     }
 
@@ -65,7 +62,7 @@ pub struct Random {
     pub fn pick[T](&mut self, items: &[T]) -> &T? from items { return pick_from(self, items) }
 }
 
-/// A whole number from `low` to `high`. Both can come up, so `random.int(1, 6)` is a dice.
+/// A whole number from `low` to `high`. Both can come up, so `random.int(1, 6)` is a die.
 ///
 /// It works with every type of whole numbers. If `low` is above `high`, that is a panic.
 pub fn int[T](low: T, high: T) -> T {
@@ -142,6 +139,10 @@ fn below[S: Source](source: &mut S, count: u64) -> u64 {
     }
     return (product >> 64) as u64
 }
+
+/// Gives `place` back, which is always below `len`. The compiler writes this function itself: in a release build, a larger
+/// one would end the program. That check is smaller than the panic of `swap`, so `shuffle` is as fast in large programs.
+fn inside(place: usize, len: usize) -> usize { return place }
 
 fn pick_from[S: Source, T](source: &mut S, items: &[T]) -> &T? from items {
     if items.is_empty() { return none }

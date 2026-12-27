@@ -1314,6 +1314,8 @@ pub struct TypeRegistry {
     pub c_arms: Vec<Vec<ConstArm>>,
     /// Which of these write over a pointer is only known when clang has said where the fields are.
     pub union_changes: Vec<UnionChange>,
+    /// Where the values of the C constants and the places of the fields in C structs come from.
+    pub c_answered: crate::c_code::Answered,
 
     /// Inline value-containment SCC index for every named type (Struct or Enum).
     pub inline_scc_id: HashMap<String, usize>,

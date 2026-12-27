@@ -11,14 +11,15 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use super::callbacks::{self, Callback};
-use super::{Object, Problem, Settings, Temporary, flags, folder_with};
+use super::{Answered, Kept, Object, Problem, Settings, Temporary, flags, folder_with};
 use crate::ast::{ConstDecl, ExternDecl, FnDecl, Ident, Item, StructDecl, TypeExpr, TypeKind, fmt_type};
 use crate::codegen_c::c_fn_name;
 use crate::modules::{LoadedFile, Project};
 use crate::names::{c_name, without_modules};
+use crate::diagnostics::Failure;
 use crate::parallel_build::clang_not_run;
 use crate::span::{Diagnostic, Span};
-use crate::types::{CLayout, FloatType, FnSig, IntType, Type, TypeRegistry};
+use crate::types::{CLayout, ConstVal, FloatType, FnSig, IntType, Type, TypeRegistry};
 
 /// The rules for the comparison. They only count after the headers, which can break them.
 const RULES: &[&str] = &[
@@ -55,6 +56,7 @@ pub struct CFile<'a> {
     pub folder: PathBuf,
     /// The `extern` blocks as they are written.
     written: Vec<&'a str>,
+    /// Each header once, because it can have no guard against being included twice.
     headers: Vec<&'a Ident>,
     pub consts: Vec<CConst<'a>>,
     /// First the ones of this file, then the ones of other files that the declarations here use.
@@ -66,6 +68,8 @@ pub struct CConst<'a> {
     pub decl: &'a ConstDecl,
     pub full_name: String,
     pub ty: Type,
+    /// `InC` until clang has said it.
+    pub value: &'a ConstVal,
     pub header: &'a Ident,
 }
 
@@ -94,6 +98,8 @@ struct Function<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Place {
     Header,
+    /// The check that C still says the same as in the answers of clang. The number is that of the question.
+    Same(usize),
     Const(usize),
     Struct(usize),
     /// A struct, and one of its fields.
@@ -115,7 +121,8 @@ impl Place {
     /// The function that the line belongs to.
     fn function(self) -> Option<usize> {
         match self {
-            Place::Header | Place::Struct(_) | Place::Const(_) | Place::Field(..) | Place::Whole(_) => None,
+            Place::Header | Place::Same(_) | Place::Const(_) => None,
+            Place::Struct(_) | Place::Field(..) | Place::Whole(_) => None,
             Place::Function(i) | Place::NoResult(i) | Place::Result(i) => Some(i),
             Place::Param(i, _) | Place::Given(i, ..) | Place::Gives(i, _) => Some(i),
         }
@@ -137,6 +144,8 @@ pub struct Guesses {
     called: HashMap<(usize, usize), CSignature>,
     /// The structs of other files that the headers of this one have only by name, or not at all.
     only_names: HashSet<usize>,
+    /// The answers that depend on the place in the C file, such as `__LINE__`, or on the time. Nothing can check those.
+    unchecked: HashSet<usize>,
 }
 
 pub struct CError {
@@ -220,13 +229,19 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
     }
     let file = |(at, file): (usize, &'a LoadedFile)| {
         let blocks: Vec<&ExternDecl> = blocks_of(&file.program.items).collect();
+        let mut headers: Vec<&Ident> = Vec::new();
+        for block in &blocks {
+            if !headers.iter().any(|header| header.name == block.header.name) {
+                headers.push(&block.header);
+            }
+        }
         let mut found = CFile {
             folder: file.path.parent().unwrap_or(&file.path).to_path_buf(),
             written: blocks
                 .iter()
                 .map(|b| &file.source.src[b.span.start - file.start..b.span.end - file.start])
                 .collect(),
-            headers: blocks.iter().map(|block| &block.header).collect(),
+            headers,
             consts: Vec::new(),
             structs: Vec::new(),
             functions: Vec::new(),
@@ -235,8 +250,9 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
             match item {
                 Item::Const(decl) => {
                     let full_name = c_name(at, &decl.name.name);
-                    let ty = registry.consts.get(&full_name)?.ty.clone();
-                    found.consts.push(CConst { decl, full_name, ty, header: &block.header });
+                    let known = registry.consts.get(&full_name)?;
+                    let (ty, value) = (known.ty.clone(), &known.value);
+                    found.consts.push(CConst { decl, full_name, ty, value, header: &block.header });
                 }
                 Item::Struct(decl) => {
                     found.structs.push(one_struct(at, decl, &block.header, None));
@@ -295,21 +311,30 @@ impl CFile<'_> {
         used.map(|f| (f.decl.name.name.clone(), f.header.name.clone()))
     }
 
-    pub fn build(&self, settings: &Settings) -> Result<PathBuf, Problem> {
+    /// Whether the program needs a C file for it. Constants are only values in the code of Kraken.
+    pub fn has_object(&self) -> bool {
+        !self.functions.is_empty() || !self.structs.is_empty()
+    }
+
+    pub fn build(&self, settings: &Settings, answered: &Answered, release: bool) -> Result<Kept, Problem> {
         let mut flags = flags(settings, Some(&self.folder));
         flags.extend(["-O2", "-Wno-everything", "-ferror-limit=0", "-fno-caret-diagnostics"].map(str::to_string));
+        // For the header, it has to look like the build in which clang gave the answers.
+        if !release && (self.has_questions() || self.structs.iter().any(|s| s.layout.is_some())) {
+            flags.extend(["-U__OPTIMIZE__", "-D__NO_INLINE__=1"].map(str::to_string));
+        }
         let mut guesses = Guesses::default();
         let mut lines = self.lines(&guesses);
         let object = Object::new(&flags, &self.key(&lines.text), None)?;
-        if let Some(path) = object.find() {
-            return Ok(path);
+        if let Some(kept) = object.find() {
+            return Ok(kept);
         }
         // The message about the first guess is the one that fits what is written in Kraken.
         let first_messages = RefCell::new(HashMap::new());
         loop {
             let source = Temporary::new(&lines.text)?;
             let output = match object.make(&flags, &source.0)? {
-                Ok(path) => return Ok(path),
+                Ok(kept) => return Ok(kept),
                 Err(output) => output,
             };
             let mut errors = read_errors(&output, &source, &lines);
@@ -322,6 +347,33 @@ impl CFile<'_> {
             });
             if errors.is_empty() {
                 return Err(format!("`clang` failed:\n{output}").into());
+            }
+            let other_answers = errors.iter().filter_map(|error| match error.place {
+                Some(Place::Same(i)) => Some(i),
+                _ => None,
+            });
+            let other_answers: HashSet<usize> = other_answers.collect();
+            // If C has no such type, or only with a word in front of it, the checks fail because of that.
+            let has_types = !errors.iter().any(|error| matches!(error.place, Some(Place::Struct(_))));
+            if has_types && !other_answers.is_empty() {
+                let with_time = read_messages(&output, &source, &lines, &[": warning: expansion of date or time macro"]);
+                let with_time = with_time.iter().filter_map(|warning| match warning.place {
+                    Some(Place::Same(i)) if other_answers.contains(&i) => Some(i),
+                    _ => None,
+                });
+                let before = guesses.unchecked.len();
+                guesses.unchecked.extend(with_time);
+                let is_time = guesses.unchecked.len() > before;
+                if is_time || self.has_same_answers(settings, release, &guesses.unchecked)? {
+                    if !is_time {
+                        guesses.unchecked.extend(other_answers);
+                    }
+                    lines = self.lines(&guesses);
+                    continue;
+                }
+                answered.forget();
+                let changed = Failure::new("c-header", format!("the constants or structs in {} have changed", self.shown_headers()));
+                return Err(Problem::Other(changed.with_help("build it again, and Kraken asks clang for the new ones")));
             }
             let is_final =
                 |error: &&CError| guesses.can_be_macro(error).is_none() && guesses.can_be_statement(error).is_none();
@@ -338,8 +390,9 @@ impl CFile<'_> {
     /// Everything in the project that decides what the object is. `text` is the C file with the first guesses. That isn't
     /// enough, because a guess can stand for several types in Kraken. So the whole declarations belong to it, as they are
     /// written, and the types that the names in them mean. And another version of Kraken may check more.
-    fn key(&self, text: &str) -> String {
+    pub fn key(&self, text: &str) -> String {
         let mut key = format!("{}\n{text}\n{}", env!("CARGO_PKG_VERSION"), self.written.join("\n"));
+        self.consts.iter().for_each(|c| write!(key, "\n{:?}", c.ty).unwrap());
         for sig in self.functions.iter().map(|f| f.sig) {
             let params = sig.params.iter().map(|(_, ty, _)| ty);
             params.chain([&sig.return_type]).for_each(|ty| write!(key, "\n{ty:?}").unwrap());
@@ -359,27 +412,30 @@ impl CFile<'_> {
     fn lines(&self, guesses: &Guesses) -> Lines {
         let mut lines = Lines::default();
         self.include(&mut lines);
+        lines.add(None, "#pragma clang diagnostic warning \"-Wdate-time\"");
+        for (i, c) in self.consts.iter().enumerate().filter(|(i, _)| !guesses.unchecked.contains(i)) {
+            if let Some(check) = c.is_same() {
+                lines.add(Some(Place::Same(i)), &format!("_Static_assert({check}, \"the same\");"));
+            }
+        }
         for rule in RULES {
             lines.add(None, &format!("#pragma clang diagnostic error \"-W{rule}\""));
         }
         self.add_structs(&mut lines, guesses);
         for (i, s) in self.structs.iter().enumerate() {
-            if let Some(CLayout { size, align, fields, .. }) = s.layout {
-                let places = s.fields.iter().zip(fields);
-                let places = places.map(|((name, ..), place)| format!(" && __builtin_offsetof(kr_struct_{i}, {name}) == {}", place.at));
-                let places: String = places.collect();
-                let same = format!("sizeof(kr_struct_{i}) == {size} && _Alignof(kr_struct_{i}) == {align}{places}");
-                match s.used_as {
-                    // `ask` has just asked for these. They are also here because the cache looks for this text.
-                    None => lines.add(None, &format!("_Static_assert({same}, \"the header has changed\");")),
-                    // The file that declares it has another header, or the same one with other macros before it.
-                    Some(_) if !guesses.only_names.contains(&i) => {
-                        let types: String = s.fields.iter().filter_map(|(name, ty, _)| s.same_type(i, name, ty, guesses)).collect();
-                        let line = format!("_Static_assert({same}{types}, \"{OTHER_STRUCT}\");");
-                        lines.add(Some(Place::Struct(i)), &line);
-                    }
-                    Some(_) => {}
+            let number = self.consts.len() + i;
+            let Some(layout) = s.layout else { continue };
+            let mut add = |place, what| {
+                let check = s.is_same(i, layout, guesses, &self.structs);
+                lines.add(Some(place), &format!("_Static_assert({check}, \"{what}\");"));
+            };
+            if s.used_as.is_none() {
+                if !guesses.unchecked.contains(&number) {
+                    add(Place::Same(number), "the same");
                 }
+            } else if !guesses.only_names.contains(&i) {
+                // The file that declares it has another header, or the same one with other macros before it.
+                add(Place::Struct(i), OTHER_STRUCT);
             }
         }
         for (i, f) in self.functions.iter().enumerate() {
@@ -543,8 +599,7 @@ impl CFile<'_> {
             let found = Diagnostic::error(format!("the C header \"{}\" wasn't found", header.name), header.span);
             return found.with_code("c-header").with_help(help);
         }
-        let shown: Vec<String> = self.headers.iter().map(|header| format!("\"{}\"", header.name)).collect();
-        let shown = shown.join(" or ");
+        let shown = self.shown_headers();
         let (message, help) = if error.is_in_objective_c() {
             let help = "move it from the header to the `.m` file that needs it, or put it between `#ifdef __OBJC__` and `#endif`";
             (format!("there is Objective-C in {shown}, and Kraken can only use C"), help)
@@ -596,8 +651,7 @@ impl CFile<'_> {
     }
 
     fn shown_headers(&self) -> String {
-        let mut names: Vec<String> = self.headers.iter().map(|header| format!("\"{}\"", header.name)).collect();
-        names.dedup();
+        let names: Vec<String> = self.headers.iter().map(|header| format!("\"{}\"", header.name)).collect();
         names.join(" or ")
     }
 
@@ -1078,24 +1132,6 @@ impl Guesses {
             Type::Struct(name) => self.c_struct(&without_modules(name)),
             ty => possible(ty, depth)[choice].to_string(),
         }
-    }
-}
-
-impl OneStruct<'_> {
-    /// Asks C whether a number in this struct has the type that is known from another header. The rest isn't compared
-    /// again: that header can have other names for it.
-    fn same_type(&self, i: usize, name: &str, ty: &Type, guesses: &Guesses) -> Option<String> {
-        let mut item = ty;
-        while let Type::Array(inner, _) = item {
-            item = inner;
-        }
-        if !matches!(item, Type::Int(_) | Type::Float(_) | Type::Bool) {
-            return None;
-        }
-        let field = format!("__typeof__(((kr_struct_{i} *)0)->{name})");
-        let types = guesses.types_of_field(ty, &[]).concat();
-        let is = types.iter().map(|ty| format!("__builtin_types_compatible_p({field}, {ty})"));
-        Some(format!(" && ({})", is.collect::<Vec<_>>().join(" || ")))
     }
 }
 

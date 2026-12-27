@@ -10595,7 +10595,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
 
     /// Whether each part of the program could have this function of the library.
     fn needs_no_system_header(&self, f: &IrFunction) -> bool {
-        ["std/collections::", "std/json::", RANDOM_STEP].iter().any(|module| self.template_of(f).starts_with(module))
+        let of_library = ["std/collections::", "std/json::", RANDOM_STEP, RANDOM_INSIDE];
+        of_library.iter().any(|name| self.template_of(f).starts_with(name))
     }
 
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
@@ -10894,6 +10895,19 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             ),
 
             RANDOM_STEP => "    return kr_random_step();".to_string(),
+            // `below(.., i + 1)` is the upper half of some number of 64 bits times `i + 1`, so it is always below `i + 1`, and
+            // never above the last item. clang can't know that. As a promise to clang, lists of 4 to 6 items took 30 %
+            // longer than with a check. Without `-O`, `swap` checks it, with a message.
+            RANDOM_INSIDE => format!(
+                "#if defined(__OPTIMIZE__)
+    if (KR_UNLIKELY(v{place} >= v{len})) __builtin_trap();
+#else
+    (void)v{len};
+#endif
+    return v{place};",
+                place = p(0),
+                len = p(1)
+            ),
 
             // ---- std/clock ----
             "std/clock::now_ms" => "    return kr_time_now_ms();".to_string(),
@@ -12390,6 +12404,8 @@ fn escape(name: &str) -> String {
 
 /// The function of the library that `kr_random_step` stands for.
 const RANDOM_STEP: &str = "std/random::step";
+/// The function of the library that checks the place for `shuffle`.
+const RANDOM_INSIDE: &str = "std/random::inside";
 
 /// The function of `runtime/text.h` that a function of the library stands for.
 fn in_text_h(template: &str) -> Option<&'static str> {
@@ -16637,6 +16653,8 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         let with_tasks = c_of(&["random", "sync"], "print(random.int(1, 6))\n sync.yield_now()");
         assert!(with_tasks.contains("return kr_random_step();") && with_tasks.contains("#define KR_RANDOM_TASKS 1"));
         assert!(KRAKEN_RANDOM_H.contains("KrRandomState* state = kr_random_place(kr_random_moved);"));
+        let shuffled = c_of(&["random"], "print(random.shuffled([1, 2, 3]))");
+        assert!(shuffled.contains("#if defined(__OPTIMIZE__)\n    if (KR_UNLIKELY(v0 >= v1)) __builtin_trap();\n#else\n"));
     }
 
     /// An own `string` of a type gives back all memory that it takes, also after a crash. So does an error that a `try`

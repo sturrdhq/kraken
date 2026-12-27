@@ -4,12 +4,13 @@
 //! the types, and the names of all fields in C, are in messages. clang gives them for lines that are written for that.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use super::ask::MARK;
 use super::compare::{CError, Guesses, Lines, OneStruct, Place, is_name, kraken_type};
 use crate::ast::fmt_type;
 use crate::span::Diagnostic;
-use crate::types::{CLayout, CPlace, MAX_ARRAY_BYTES};
+use crate::types::{CLayout, CPlace, MAX_ARRAY_BYTES, Type};
 
 /// These lines come before the questions, and after the headers. A header can have macros with any name, so each name here
 /// starts with `kr_` or `__`.
@@ -98,6 +99,11 @@ impl Written {
     }
 }
 
+/// The condition in C that a value has this type.
+fn is_type(value: &str, ty: &str) -> String {
+    format!("__builtin_types_compatible_p(__typeof__({value}), {ty})")
+}
+
 impl OneStruct<'_> {
     /// Whether clang has to say where the fields are. The file that declares it asks for that.
     pub fn is_asked(&self) -> bool {
@@ -129,7 +135,7 @@ impl OneStruct<'_> {
         lines.add(Some(Place::Whole(i)), &start);
         for (k, (name, ty, _)) in self.fields.iter().enumerate() {
             let field = field(name);
-            let is = |ty: &String| format!("__builtin_types_compatible_p(__typeof__({field}), {ty})");
+            let is = |ty: &String| is_type(&field, ty);
             let [right, other] = guesses.types_of_field(ty, all);
             // A `typedef` can have an alignment of its own. The program has the one of the type itself.
             let plain = right.first().map_or("char", |ty| ty);
@@ -148,6 +154,25 @@ impl OneStruct<'_> {
             let line = format!("void kr_show_{i}(kr_struct_{i} *kr_p) {{ __builtin_dump_struct(kr_p, kr_show); }}");
             lines.add(Some(Place::Whole(i)), &line);
         }
+    }
+
+    /// The condition in C that is true as long as the struct has this layout, and fields of these types. For a struct of
+    /// another file, only the types of numbers are compared, because the headers here can have other names for the rest.
+    pub fn is_same(&self, i: usize, layout: &CLayout, guesses: &Guesses, all: &[OneStruct]) -> String {
+        let mut check = format!("sizeof(kr_struct_{i}) == {} && _Alignof(kr_struct_{i}) == {}", layout.size, layout.align);
+        for ((name, ty, _), place) in self.fields.iter().zip(&layout.fields) {
+            write!(check, " && __builtin_offsetof(kr_struct_{i}, {name}) == {}", place.at).unwrap();
+            let mut item = ty;
+            while let Type::Array(inner, _) = item {
+                item = inner;
+            }
+            if self.used_as.is_none() || matches!(item, Type::Int(_) | Type::Float(_) | Type::Bool) {
+                let types = guesses.types_of_field(ty, all).concat();
+                let types = types.iter().map(|ty| is_type(&format!("((kr_struct_{i} *)0)->{name}"), ty));
+                write!(check, " && ({})", types.collect::<Vec<_>>().join(" || ")).unwrap();
+            }
+        }
+        check
     }
 
     /// The layout in the answer, or everything that is wrong. `i` is the number of the struct in the file.
