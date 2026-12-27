@@ -62,12 +62,24 @@ fn a_closure_that_stays_in_its_function_has_no_block() {
     }
 }
 
-/// `older` always gives the same closure, so the C compiler can see where a call of it goes.
+/// Where only one closure is possible, the C compiler can see where a call of it goes.
 #[test]
-fn a_closure_from_a_function_is_called_directly() {
-    let code = "fn older(than: int) -> (fn(int) -> bool) { return |x| x > than }\n\n\
-                fn main() {\n    let f = older(17)\n    print(f(18), [1, 20].filter(f))\n}\n";
-    let out = Source::new("direct", code).kraken(&["emit-c"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(text(&out.stdout).matches("closure->code(closure").count(), 0);
+fn a_closure_that_is_known_is_called_directly() {
+    let uses = [
+        ("let f = older(17)", 0),
+        // A closure that owns two others has a block, but its own calls are direct.
+        ("let one = older(17)\n    let two = |x: int| x < n\n    let f = |x: int| one(x) && two(x)", 0),
+        ("let one = older(n)\n    let inner = |x: int| one(x)\n    let f = |x: int| inner(x) && one(x + 1)", 0),
+        ("let one = n > 2 ? older(17) : other(3)\n    let f = |x: int| one(x)", 1),
+    ];
+    for (made, through_pointers) in uses {
+        let code = format!(
+            "fn older(than: int) -> (fn(int) -> bool) {{ return |x| x > than }}\n\
+             fn other(than: int) -> (fn(int) -> bool) {{ return |x| x < than }}\n\n\
+             fn main() {{\n    let xs = [1, 20]\n    let n = xs.len() as int\n    {made}\n    print(f(18), xs.filter(f))\n}}\n"
+        );
+        let out = Source::new("direct", &code).kraken(&["emit-c"]);
+        assert!(out.status.success(), "{made}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout).matches("closure->code(closure").count(), through_pointers, "{made}");
+    }
 }
