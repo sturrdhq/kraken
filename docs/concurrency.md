@@ -1,324 +1,242 @@
 # Concurrency Guide
 
-Kraken gives you lightweight M:N tasks (`spawn*`), dedicated OS threads (`spawn_os*`), bounded channels, task-aware mutexes, and atomically reference-counted `Shared[T]` values in [`std/sync`](standard-library.md#sync) — with **no `async`/`await` function coloring** and **compile-time send safety**.
+How to run functions at the same time with [`std/sync`](std-sync.md): tasks, channels, shared values and locks.
 
-Regular functions can wait on channels, mutexes, timers, TCP sockets, DNS lookups, and SQLite write locks without changing their signatures or splitting your codebase into sync and async halves.
+There is no `async` and no `await`. Any function can wait for a channel, a timer or a socket, and only its own task stops.
 
----
+## Start a task
 
-## How tasks work under the hood
-
-- **No function coloring:** a normal `fn` can call `ch.recv()`, `sync.sleep_ms(...)`, `stream.read(...)`, or `db.begin_write()`. When an M:N task waits, it parks on its own stack and hands its OS worker thread back to other ready tasks.
-- **Edge-triggered `kqueue`/`epoll` I/O reactor:** `std/net` registers sockets once (`kqueue` on macOS, `epoll` on Linux) so waiting on `accept`, `connect`, `read`, `write_all`, `write_str`, or `SIGTERM`/`SIGINT` shutdown never pins an OS worker thread.
-- **Non-blocking DNS and SQLite write-wait:** numeric IPs skip DNS entirely; hostname lookups run on helper threads (up to 64 at once) while the calling task parks with its timeout. Inside an M:N task, `db.begin_write()` in `std/sqlite` yields its worker thread between retries instead of holding the thread while another writer finishes.
-- **Automatic open-file limit raise:** the first time `std/net` opens a socket or `std/sqlite` opens a database, the runtime raises `RLIMIT_NOFILE` up to 65,536 (falling back to 10,240 on macOS versions that cap `setrlimit` there), so servers do not run into the default 256-file limit on macOS.
-- **16,384 default live task limit:** up to 16,384 M:N tasks can be live at once by default. You can raise or lower that cap with `sync.set_task_limit(limit)` (`limit >= 1`). If live tasks hit the limit, `spawn*` applies backpressure and waits for an active task to finish (panicking only if every live task is simultaneously blocked trying to spawn another).
-- **Zero overhead when unused:** the task scheduler and sync runtime are only compiled into programs that import `std/sync` or `std/net`.
-
----
-
-## 1. Worker pools with `Channel[T]`
-
-`Channel[T]` is a bounded multi-producer, multi-consumer queue (`cap >= 1`). It implements `auto fn close(self)` so handles clean up automatically, and you share it across tasks with `.clone_handle()`.
-
-The standard worker-pool shape in Kraken is:
-
-1. Create a bounded `jobs` channel and a bounded `results` channel.
-2. Spawn `N` worker tasks with `sync.spawn2(worker, jobs.clone_handle(), results.clone_handle())`.
-3. Send jobs into `jobs`, then call `jobs.close_channel()` — workers drain any buffered items and exit cleanly as soon as `jobs.recv()` returns `none`.
-4. Read the results and call `sync.wait_all(timeout_ms)` from `main` to make sure every worker has finished.
+[`spawn1`](std-sync.md#spawn1) runs a function with one value in a new task. `spawn` takes no value, and `spawn2` and `spawn3` take two and three. For more, put them into a struct.
 
 ```kraken
 import "std/sync"
-import { Channel } from "std/sync"
 
-struct Job {
-    id: int
-    n: int
+fn greet(name: str) { print(f"hello {name}") }
+
+fn main() {
+    sync.spawn1(greet, str("Ada"))
+    print(sync.wait_all(5000))
+}
+//> hello Ada
+//> true
+```
+
+When `main` ends, the program ends, also if tasks still run. [`wait_all`](std-sync.md#wait_all) waits for them, here for up to 5,000 milliseconds, and gives `false` if that wasn't enough. Only call it in `main`.
+
+A task is light. By default, 16,384 can be alive at once, and another `spawn` waits until one of them ends. [`set_task_limit`](std-sync.md#set_task_limit) changes the number.
+
+## Send values through a channel
+
+A [channel](std-sync.md#channel) is a queue with two ends. What goes into `sender` comes out of `receiver`, in the same order. Give each task only the end that it needs.
+
+```kraken
+import "std/sync"
+import Sender from "std/sync"
+
+fn count(out: Sender[int]) {
+    for n in 1..4 { let _ = out.send(n) }
 }
 
-struct Done {
-    id: int
-    square: int
-}
+fn main() {
+    let numbers = sync.channel[int](8)
+    sync.spawn1(count, numbers.sender)
 
-fn worker(jobs: Channel[Job], out: Channel[Done]) {
+    while true {
+        let n = numbers.receiver.recv() else { break }
+        print(n)
+    }
+}
+//> 1
+//> 2
+//> 3
+```
+
+- The `8` is the room in the queue. If it is full, `send` waits, so a fast task can't fill the memory.
+- When all senders are gone, `recv` gives what is left, and then `none`. Here that happens when `count` returns.
+- When all receivers are gone, `send` gives `false`.
+
+| Want to | Send | Receive |
+| :--- | :--- | :--- |
+| Wait as long as it takes | [`send`](std-sync.md#sendersend) | [`recv`](std-sync.md#receiverrecv) |
+| Not wait at all | [`try_send`](std-sync.md#sendertry_send) | [`try_recv`](std-sync.md#receivertry_recv) |
+| Wait for some time | [`send_timeout`](std-sync.md#sendersend_timeout) | [`recv_timeout`](std-sync.md#receiverrecv_timeout) |
+
+After a `none` from `try_recv` or `recv_timeout`, [`has_ended`](std-sync.md#receiverhas_ended) says whether another value can still come.
+
+## Share work between tasks
+
+Several tasks can take jobs from the same channel. Each job goes to one of them. `clone_handle` makes another end of the same channel.
+
+```kraken
+import "std/sync"
+import { Receiver, Sender } from "std/sync"
+
+struct Job { id: int, n: int }
+struct Done { id: int, square: int }
+
+fn work(jobs: Receiver[Job], results: Sender[Done]) {
     while true {
         let job = jobs.recv() else { break }
-        let _ = out.send(Done(id: job.id, square: job.n * job.n))
+        let _ = results.send(Done(id: job.id, square: job.n * job.n))
     }
 }
 
 fn main() {
     let jobs = sync.channel[Job](8)
-    let out = sync.channel[Done](8)
-
+    let results = sync.channel[Done](8)
     for _ in 0..4 {
-        sync.spawn2(worker, jobs.clone_handle(), out.clone_handle())
+        sync.spawn2(work, jobs.receiver.clone_handle(), results.sender.clone_handle())
     }
+    results.sender.close()
 
-    for i in 0..6 {
-        let _ = jobs.send(Job(id: i, n: i + 1))
+    for i in 0..6 { let _ = jobs.sender.send(Job(id: i, n: i + 1)) }
+    jobs.sender.close()
+
+    let mut squares = [0; 6]
+    while true {
+        let done = results.receiver.recv() else { break }
+        squares[done.id] = done.square
     }
-    jobs.close_channel()
-
-    let mut squares = [0, 0, 0, 0, 0, 0]
-    for _ in 0..6 {
-        let res = out.recv() else { break }
-        squares[res.id] = res.square
-    }
-
-    let finished = sync.wait_all(5000)
-    print(finished, squares)
+    print(squares)
 }
-//> true [1, 4, 9, 16, 25, 36]
+//> [1, 4, 9, 16, 25, 36]
 ```
 
-Channel details worth knowing:
+> **Close the senders that you don't need.** `main` keeps the first sender of each channel. Without the two `close()` lines, the tasks and `main` would wait for each other forever.
 
-- **Backpressure is built in:** `send(val)` parks the sender when the buffer is full; `recv()` parks the receiver when it is empty.
-- **Non-blocking and timed variants:** use `try_send(val)` / `try_recv()` to check immediately without waiting, or `send_timeout(val, ms)` / `recv_timeout(ms)` (negative `ms` = wait forever) when you need a deadline.
-- **Closing cleanly:** once `close_channel()` runs, every subsequent send returns `false` (and drops the unsent value cleanly), while receivers keep draining queued items until the channel is empty and then get `none`.
+## Read the same value
 
----
-
-## 2. Read-only sharing with `Shared[T]`
-
-If many tasks need the same read-only config, routing table, or lookup data, copying it into every task wastes memory and CPU. Wrap it once in `sync.shared(val)` (`Shared[T]`):
-
-- `.clone_handle()` increments an atomic reference count without copying `T`.
-- `.get() -> &T` borrows the inner value directly — and Kraken's borrow checker keeps the `Shared[T]` handle locked while that `&T` is in use, so you cannot move the handle away out from under the borrow.
-- When the last handle leaves scope, `auto fn close(self)` drops `T` and frees the allocation.
+[`Shared`](std-sync.md#shared-1) lets tasks read one value without a copy for each of them. `clone_handle` gives another task access, and `get` borrows the value.
 
 ```kraken
 import "std/sync"
-import { Channel, Shared } from "std/sync"
+import { Sender, Shared } from "std/sync"
 
-struct Pricing {
-    currency: str
-    tax_pct: int
-    free_over: int
-}
+struct Pricing { currency: str, tax: int }
 
-fn price_order(cfg: Shared[Pricing], amount: int, out: Channel[int]) {
-    let p = cfg.get()
-    let shipping = amount >= p.free_over ? 0 : 5
-    let total = amount + (amount * p.tax_pct) / 100 + shipping
-    let _ = out.send(total)
+fn price(pricing: Shared[Pricing], amount: int, out: Sender[int]) {
+    let _ = out.send(amount + amount * pricing.get().tax / 100)
 }
 
 fn main() {
-    let cfg = sync.shared(Pricing(currency: str("USD"), tax_pct: 10, free_over: 100))
-    let out = sync.channel[int](4)
-
+    let pricing = sync.shared(Pricing(currency: str("EUR"), tax: 10))
+    let prices = sync.channel[int](4)
     for amount in [50, 100, 200] {
-        sync.spawn3(price_order, cfg.clone_handle(), amount, out.clone_handle())
+        sync.spawn3(price, pricing.clone_handle(), amount, prices.sender.clone_handle())
     }
+    prices.sender.close()
 
-    let mut grand_total = 0
-    for _ in 0..3 {
-        let total = out.recv() else { break }
-        grand_total += total
-    }
-
-    let _ = sync.wait_all(5000)
-    print(cfg.get().currency, grand_total)
+    let mut total = 0
+    while true { total += prices.receiver.recv() else { break } }
+    print(total, pricing.get().currency)
 }
-//> USD 390
+//> 385 EUR
 ```
 
----
+## Change the same value
 
-## 3. Guarded mutable state with `Mutex[T]`
-
-When multiple tasks need to update shared state — counters, caches, in-memory metrics — put the owned value inside `sync.mutex(val)` (`Mutex[T]`).
-
-Instead of manual `lock()` / `unlock()` calls that are easy to forget on an early `return`, `Mutex[T]` scopes every critical section to a callback (plus `set` and `swap`):
-
-- `.update(f: fn(&mut T))` and `.update_with(arg, f: fn(&mut T, A))` — mutate the value in place.
-- `.with_lock(f: fn(&mut T) -> R) -> R` and `.with_lock_with(arg, f: fn(&mut T, A) -> R) -> R` — inspect or mutate the value and return a result.
-- `.set(val)` and `.swap(val) -> T` — replace the inner value atomically (dropping or returning the old one after unlocking).
+A [`Mutex`](std-sync.md#mutex-1) lets one task at a time change a value. You give it a function, and it is locked while that function runs. So nobody can forget to unlock it.
 
 ```kraken
 import "std/sync"
-import { Mutex } from "std/sync"
+import Mutex from "std/sync"
 
-struct Stats {
-    ok: int
-    failed: int
+struct Stats { ok: int, failed: int }
+
+fn add(stats: &mut Stats, ok: bool) {
+    if ok { stats.ok += 1 } else { stats.failed += 1 }
 }
 
-fn record_result(stats: &mut Stats, succeeded: bool) {
-    if succeeded {
-        stats.ok += 1
-    } else {
-        stats.failed += 1
-    }
-}
+fn summary(stats: &mut Stats) -> str { return f"{stats.ok} ok, {stats.failed} failed" }
 
-fn read_summary(stats: &mut Stats) -> str {
-    return f"ok={stats.ok} failed={stats.failed}"
-}
-
-fn run_check(id: int, stats: Mutex[Stats]) {
-    let ok = id % 3 != 0
-    stats.update_with(ok, record_result)
-}
+fn check(id: int, stats: Mutex[Stats]) { stats.update_with(id % 3 != 0, add) }
 
 fn main() {
     let stats = sync.mutex(Stats(ok: 0, failed: 0))
+    for id in 0..6 { sync.spawn2(check, id, stats.clone_handle()) }
 
-    for i in 0..6 {
-        sync.spawn2(run_check, i, stats.clone_handle())
-    }
-
-    let done = sync.wait_all(5000)
-    print(done, stats.with_lock(read_summary))
-
-    let prev = stats.swap(Stats(ok: 0, failed: 0))
-    print("reset from:", prev.ok, prev.failed, "now:", stats.with_lock(read_summary))
+    let _ = sync.wait_all(5000)
+    print(stats.with_lock(summary))
 }
-//> true ok=4 failed=2
-//> reset from: 4 2 now: ok=0 failed=0
+//> 4 ok, 2 failed
 ```
 
-How `Mutex[T]` behaves at runtime:
+| Want to | Method |
+| :--- | :--- |
+| Change the value | [`update`](std-sync.md#mutexupdate), or [`update_with`](std-sync.md#mutexupdate_with) with one more argument |
+| Get something out of it | [`with_lock`](std-sync.md#mutexwith_lock), or [`with_lock_with`](std-sync.md#mutexwith_lock_with) |
+| Put in another value | [`set`](std-sync.md#mutexset), or [`swap`](std-sync.md#mutexswap) to get the old one |
 
-- **Task-aware locking:** waiting on a contended mutex parks only the waiting M:N task, freeing its OS worker thread for other tasks.
-- **Owned by the task, not the OS thread:** a task can yield or wait while holding a mutex and resume safely on another worker thread. Locking the same mutex twice from the same task panics immediately instead of deadlocking silently.
-- **No starvation:** after 1 ms of waiting, the lock hands off directly to the longest-waiting task.
-- **Keep critical sections short:** do parsing, formatting, or I/O outside the lock whenever you can.
+Locking a mutex again inside its own function is a [panic](ref-panics.md). Keep these functions short, because other tasks wait for them.
 
----
+## What a task may get
 
-## 4. When to pick `spawn` vs `spawn_os` (and `wait_all`)
-
-Kraken gives you both M:N tasks (`spawn`, `spawn1`, `spawn2`, `spawn3`) and dedicated OS threads (`spawn_os`, `spawn_os1`, `spawn_os2`, `spawn_os3`). Both work with the exact same `Channel[T]`, `Mutex[T]`, and `Shared[T]` handles.
-
-| Pick | When to use it | Details |
-| :--- | :--- | :--- |
-| **`spawn` / `spawn1..3`** | Default choice for almost everything: TCP connections (`std/net`), HTTP handlers, channel pipelines, timers (`sync.sleep_ms`), SQLite `begin_write()` loops, fan-out requests | Runs on the M:N worker pool; parks on waits without holding an OS thread; counts toward `set_task_limit` (default 16,384) |
-| **`spawn_os` / `spawn_os1..3`** | Heavy CPU loops that rarely yield, blocking syscalls (`std/fs`, `std/exec`, or single-statement SQLite queries that wait), or a long-lived producer/coordinator that must stay on its own OS thread | Gets a dedicated OS thread with an 8 MB stack; does **not** count against `set_task_limit`; waiting on a channel or mutex parks that OS thread |
-
-Two small runtime helpers round out the picture:
-
-- **`sync.yield_now()`** — cooperatively yields an M:N task inside a long loop so other ready tasks get a turn.
-- **`sync.wait_all(timeout_ms) -> bool`** — blocks the **main thread** until every spawned M:N task *and* every `spawn_os` thread has finished (negative `timeout_ms` = wait forever; returns `true` if all finished before the deadline). Always call `wait_all` from `main` — calling it from inside a spawned task or `spawn_os` thread panics, since a task cannot wait for itself to exit.
-
-Here is a dedicated `spawn_os` producer feeding a capped pool of M:N consumers, joined cleanly with `wait_all`:
-
-```kraken
-import "std/sync"
-import { Channel } from "std/sync"
-
-fn heavy_producer(out: Channel[int], count: int) {
-    // Runs on its own OS thread so CPU-heavy loops never hold an M:N worker thread.
-    let mut acc = 1
-    for i in 1..count + 1 {
-        acc = (acc * 3 + i) % 97
-        let _ = out.send(acc)
-    }
-    out.close_channel()
-}
-
-fn consumer(inbox: Channel[int], sums: Channel[int]) {
-    let mut subtotal = 0
-    while true {
-        let v = inbox.recv() else { break }
-        subtotal += v
-        sync.yield_now()
-    }
-    let _ = sums.send(subtotal)
-}
-
-fn main() {
-    sync.set_task_limit(64)
-    let work = sync.channel[int](8)
-    let sums = sync.channel[int](4)
-
-    sync.spawn_os2(heavy_producer, work.clone_handle(), 10)
-    for _ in 0..3 {
-        sync.spawn2(consumer, work.clone_handle(), sums.clone_handle())
-    }
-
-    let mut total = 0
-    for _ in 0..3 {
-        let part = sums.recv() else { break }
-        total += part
-    }
-
-    let done = sync.wait_all(5000)
-    print(done, total)
-}
-//> true 251
-```
-
-> **Tip:** If you need to pass more than 3 arguments to `spawn*` or `spawn_os*`, pack them into a small owned struct and pass it with `spawn1` or `spawn_os1` (just like `Work` in [`std/sync`](standard-library.md#sync)).
-
----
-
-## 5. Compile-time send safety (no borrows across tasks)
-
-Kraken's concurrency safety rule is simple: **only owned values cross task boundaries**.
-
-The compiler rejects `&T`, `&mut T`, `&str`, and any struct, enum, or list containing a borrow whenever you pass it to `spawn*`, `spawn_os*`, `Channel[T]`, `Mutex[T]`, or `Shared[T]`. Because a spawned task can outlive the stack frame that spawned it, refusing borrows at compile time eliminates dangling cross-thread pointers and unsynchronized shared mutation before the program ever builds.
-
-Even when a borrow is tucked inside a struct, Kraken catches it:
+A task can live longer than the function that started it. So the compiler refuses to send a borrow such as `&str`, also inside a struct or a list:
 
 ```kraken error
 import "std/sync"
 
-struct Job {
-    label: &str
-}
+struct Job { label: &str }
 
-fn run_job(job: Job) {
-    print(job.label)
-}
+fn run(job: Job) { print(job.label) }
 
 fn main() {
-    let name = str("resize-avatar")
-    sync.spawn1(run_job, Job(label: &name))
+    let name = str("resize")
+    sync.spawn1(run, Job(label: &name))
 }
 ```
 
 ```text
-error: cannot send type `Job` across tasks: it contains a borrow that may not outlive the task
+error: cannot send `Job` across tasks
+  = help: send owned data without borrows instead
 ```
 
-How to fix it:
+- Send the value itself, or a `.copy()` of it.
+- To let several tasks read it, use a `Shared`.
+- To let several tasks change it, use a `Mutex`.
 
-- Move an owned value (`str`, `[T]`, owned struct) into the task — or pass `.copy()` if the caller still needs its own copy.
-- Wrap read-only data in `sync.shared(val)` and pass `cfg.clone_handle()` so tasks share it without copying.
-- Wrap shared mutable data in `sync.mutex(val)` and pass `state.clone_handle()`.
+This is why two tasks can never change the same memory at once.
 
-The compiler enforces one more lock guardrail too: `Mutex.with_lock` and `Mutex.with_lock_with` cannot return a borrow pointing into the locked value, because the lock releases the moment the callback returns:
+A mutex doesn't let a borrow of its value out either, because it would still be there after the lock:
 
 ```kraken error
-import { Mutex } from "std/sync"
+import Mutex from "std/sync"
 
-fn leak_ref(n: &mut int) -> &int {
-    return n
-}
+fn leak(n: &mut int) -> &int { return n }
 
 fn main() {
     let m = Mutex[int].new(42)
-    let bad = m.with_lock(leak_ref)
+    let bad = m.with_lock(leak)
     print(*bad)
 }
 ```
 
 ```text
-error: cannot return type `&i64` from a mutex lock: it contains a borrow that would outlive the lock
+error: cannot return `&i64` from a mutex lock
+  = help: return owned data without borrows instead
 ```
 
----
+## Tasks and threads
 
-## 6. Concurrency with `std/net` and `std/sqlite`
+Tasks share a few threads of the system. A task that waits for a channel, a mutex, a timer or a socket gives its thread to another one. Reading a file, running a program or a long calculation doesn't, so these can hold up other tasks.
 
-A few practical habits when combining `std/sync` with sockets and SQLite (see [Building Web Apps](building-web-apps.md) for full HTTP and website patterns):
+| Use | For |
+| :--- | :--- |
+| [`spawn`](std-sync.md#spawn) | Nearly everything: connections, requests, timers, pipelines |
+| [`spawn_os`](std-sync.md#spawn_os) | Long calculations, and code that blocks for a long time, such as `std/exec` |
 
-- **One task per connection (`std/net`):** `listener.accept(...)` and every `TcpStream` call (`connect`, `read`, `write_all`, `write_str`, `close_now`) park only the calling M:N task on the `kqueue`/`epoll` reactor. You can spawn a lightweight task per accepted socket without paying an OS thread per client.
-- **Set timeouts on every network call:** always pass a positive `timeout_ms` to `read` / `write_all` / `write_str` so slow or silent clients cannot sit in your task pool forever, and install `net.stop_on_signals()` so `SIGTERM`/`SIGINT` wakes `accept` cleanly before you call `sync.wait_all(...)`.
-- **One `Db` connection per writer (`std/sqlite`):** several tasks can read through `std/sqlite`, and a task waiting in `db.begin_write()` (`BEGIN IMMEDIATE`) yields its OS worker thread cleanly instead of blocking the pool. Because each `Db` handle holds a single transaction, `changes()`, and `last_id()`, give each writing task its own `Db.open(...)` connection (or serialize writes through a dedicated writer task over a `Channel`). Never open the same `.db` file through `std/fs` while SQLite has it open.
-- **Coming next:** `select` language syntax for waiting on multiple channels at once (the underlying `kr_select` runtime primitive is already built and tested).
+`spawn_os` makes a thread of its own. It has the same forms, `spawn_os1` to `spawn_os3`, and works with the same channels.
+
+In a long loop in a task, [`yield_now`](std-sync.md#yield_now) lets other tasks run in between.
+
+## After a panic
+
+A [panic](ref-panics.md) in a task ends only that task. What it owns closes, and the others go on. The exit code of the program isn't 0 after that.
+
+The whole program ends if the panic is in `main`, or while the task holds a [`Mutex`](std-sync.md#mutex). To go on in the same task, call the function with [`catch_panic`](std-sync.md#catch_panic).
+
+## With sockets and databases
+
+- Start one task for each connection, and always give `read` and `write_all` a timeout. Otherwise a silent client keeps its task forever.
+- [`net.stop_on_signals`](std-net.md#stop_on_signals) wakes up `accept` when the program should stop. Then call `wait_all`, so that open requests can finish.
+- Give each task that writes to a database its own [`Db.open`](std-sqlite.md#dbopen).
