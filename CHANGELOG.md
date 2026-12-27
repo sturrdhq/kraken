@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Closures**: functions without a name that can use the variables around them. `sum(&xs, |x| x * k)` works for a function with a parameter `f: &fn(int) -> int`, and with `f: &mut fn(int)` the closure can also change variables. They can't be kept in a variable, a field or a list yet.
+- **Changed, can break programs: `&fn(..)` now means a closure.** A pointer to a variable that holds a function is written `&(fn(..))`, and `&mut (fn(..))` to put another function in there. Before: `fn swap(f: &mut fn(int) -> int) { *f = half }`. Now: `fn swap(f: &mut (fn(int) -> int)) { *f = half }`. For the old form, the compiler says what to write.
+- A text in quotes works wherever a `str` is needed: `User(name: "Ada")`, `names.push("Bo")`, `return "none"`. `str("Ada")` still works.
+- `when` works with a `str?`, a `&int`, a `bool?` and other optionals and pointers of texts, numbers, chars and bools.
 - `sync.spawn(f)` and `sync.spawn_os(f)` give a task, and `task.wait()` gives the result of `f`: `let n = sync.spawn(count).wait()`. If `f` can fail, so does `wait`: `try task.wait()`. `sync.wait_each(tasks)` waits for a whole list and gives all results in order. The type is `sync.Task[int]`, `sync.Task[int fails str]` or, for a function without a result, `sync.Task[void]`. Programs that don't wait stay as they are.
 - A task can run a closure: `sync.spawn(|| count(&text))`. It owns what it uses, so `text` moves into the task, and numbers are copied. `spawn1`, `spawn2` and `spawn3` still work.
 - `sync.catch_panic(|| ..)` takes a closure as well: `let answer = sync.catch_panic(|| answer_to(&request)) else { return }`. It can use what is around it, but not change it.

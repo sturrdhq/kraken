@@ -134,6 +134,38 @@ fn main() {
 //> x none Ada p zero nil Ada "first" left grows+
 //> y Ada none q one one one "A" left 1+
 
+=== branches in branches
+fn main() {
+    let name = str("Ada")
+    let maybe: str? = "M"
+    for n in 0..3 {
+        let a = if n == 0 { name.copy() } else if n == 1 { "x" } else { "y" }
+        let b = n == 0 ? "x" : (n == 1 ? name.copy() : "y")
+        let c = n == 0 ? "x" : (n == 1 ? "y" : (n == 2 ? name.copy() : "z"))
+        let d = if n == 0 { "x" } else if n == 1 { name.copy() } else if n == 5 { "y" } else { "z" }
+        let e = when n {
+            0 { "x" }
+            1 { n == 1 ? name.copy() : "y" }
+            _ { if n == 7 { "z" } else { "w" } }
+        }
+        let f = [n == 0 ? "x" : "y", n == 1 ? name.copy() : "z", "w"]
+        let g = ["k": "x", "l": n == 1 ? name.copy() : "y"]
+        let h = n == 0 ? "x" : (n == 1 ? maybe.copy() : "y")
+        let mut i = if n == 0 { name.copy() } else if n == 1 { "x" } else { "y" }
+        i.push('+')
+        print(a, b, c, d, e, f, g["l"], h, i)
+    }
+    // Only texts in quotes stay a `&str`, and so does a `&str` with them.
+    let view: &str = "v"
+    let j: &str = name == "Ada" ? "x" : (name == "Bo" ? "y" : "z")
+    let k: &str = name == "Bo" ? "x" : (name == "Ada" ? view : "z")
+    print(j, k)
+}
+//> Ada x x x x ["x", "z", "w"] y "x" Ada+
+//> x Ada y Ada Ada ["y", "Ada", "w"] Ada "M" x+
+//> y y Ada z w ["y", "z", "w"] y "y" y+
+//> x v
+
 === the items before a str
 fn main() {
     let name = str("Ada")

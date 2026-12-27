@@ -31,7 +31,28 @@ pub(super) struct Quoted {
 }
 
 impl Quoted {
-    pub(super) fn add(&mut self, expr: &Expr) {
+    /// Those of one value.
+    pub(super) fn of(expr: &Expr) -> Self {
+        let mut found = Self::default();
+        found.add(expr);
+        found
+    }
+
+    /// Those of the value of a block.
+    pub(super) fn of_block(block: &Block) -> Self {
+        let mut found = Self::default();
+        found.add_block(block);
+        found
+    }
+
+    /// Adds a value after the ones so far. Once there is something else, no text in quotes among them becomes a `str`.
+    pub(super) fn add_next(&mut self, expr: &Expr) {
+        if !self.others {
+            self.add(expr);
+        }
+    }
+
+    fn add(&mut self, expr: &Expr) {
         match &expr.kind {
             ExprKind::Literal(Literal::Str(_)) => self.places.push(expr.span),
             ExprKind::Ternary { then_expr, else_expr, .. } => {
@@ -65,15 +86,18 @@ impl Quoted {
     }
 }
 
+/// The type to expect of `next`, after values that are a `ty` so far. If those are only texts in quotes, and there are more
+/// in `next`, that is none: whether they all are a `str` isn't clear yet, as in `yes ? "a" : (no ? name : "b")`.
+pub(super) fn known_so_far<'t>(ty: &'t Type, before: &Quoted, next: impl FnOnce() -> Quoted) -> Option<&'t Type> {
+    let is_open = *ty == Type::StrView && !before.others && !before.places.is_empty() && !next().places.is_empty();
+    Some(ty).filter(|_| !is_open)
+}
+
 /// The type to expect of a value that is only read, as in `name == "Ada"`. A text in quotes is read where it is in the
 /// program there, so it isn't told that the other side is a `str`.
 pub(super) fn only_read<'t>(expr: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
     expected.filter(|_| {
-        let mut found = Quoted::default();
-        if quoted_type(expected) != Type::StrView {
-            found.add(expr);
-        }
-        found.places.is_empty()
+        quoted_type(expected) == Type::StrView || Quoted::of(expr).places.is_empty()
     })
 }
 
@@ -113,15 +137,10 @@ impl<'a> FnChecker<'a> {
     /// Makes the texts in quotes from `before` a `str` if the value after them is one, as in `known ? "none" : name` and
     /// `["none", name]`. `ty` is their type so far. Another `&str` among them doesn't become a `str`, so then they all
     /// stay as they are.
-    pub(super) fn follow_str(&mut self, ty: &mut Type, next: &Type, before: impl FnOnce(&mut Quoted)) {
-        if *ty != Type::StrView || *next.in_sum() != Type::Str {
-            return;
-        }
-        let mut found = Quoted::default();
-        before(&mut found);
-        if !found.others {
-            let places = found.places.into_iter().chain(found.branches);
-            self.findings.expr_types.extend(places.map(|place| (place, Type::Str)));
+    pub(super) fn follow_str(&mut self, ty: &mut Type, next: &Type, before: &Quoted) {
+        if *ty == Type::StrView && *next.in_sum() == Type::Str && !before.others {
+            let places = before.places.iter().chain(&before.branches);
+            self.findings.expr_types.extend(places.map(|place| (*place, Type::Str)));
             *ty = Type::Str;
         }
     }

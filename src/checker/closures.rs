@@ -559,7 +559,7 @@ impl<'a> FnChecker<'a> {
     /// nothing outside is locked for the closure any more. So it can only be something from the parameters, and only if
     /// the type says so.
     pub(super) fn check_store_in_closure_param(&mut self, target: usize, sig: &FnSig, borrows: &[BorrowEntry], span: Span) {
-        let (name, ty, _) = &sig.params[target];
+        let ty = &sig.params[target].1;
         let stores = self.registry.stores_in(ty);
         let is_said = |b: &&BorrowEntry| match self.stand_in_param(b.target) {
             Some(source) if source == target => true,
@@ -578,16 +578,14 @@ impl<'a> FnChecker<'a> {
             .with_code("closure-stores")
             .with_note("what the parameter points at can still be used after the closure is gone".to_string())
             .with_help("store a copy, or do it in a loop instead of a closure");
-        let _ = name;
         self.report(found);
     }
 
     /// The error for a closure that gives something from its parameter `param`, although its type doesn't say so.
-    pub(super) fn closure_gives_other(&mut self, sig: &FnSig, param: usize, span: Span) {
+    pub(super) fn closure_gives_other(&mut self, param: usize, span: Span) {
         let at = param - self.params[..self.params.len() - 1].iter().map(|p| p.count).sum::<usize>();
         let id = self.params.last().unwrap().first + at;
         let name = self.vars[id].name.clone();
-        let _ = sig;
         let found = Diagnostic::error(format!("this closure can't give something that points at `{name}`"), span)
             .with_code("closure-gives")
             .with_note(format!("the `from` in the type of the closure doesn't list its parameter {}", at + 1));
@@ -619,6 +617,32 @@ impl<'a> FnChecker<'a> {
             write_depth: usize::MAX,
             ..ExprInfo::error()
         }
+    }
+
+    /// A function, or a pointer to a variable with a function, that goes where the type `expected` wants a closure. The
+    /// compiler makes a closure that only calls it, and that is gone at the end of the statement like any other.
+    pub(super) fn becomes_closure(&self, expected: &Type, value: &mut ExprInfo, span: Span) {
+        let Some((mutable, f)) = expected.in_sum().as_closure() else {
+            return;
+        };
+        if value.ty.as_fn().is_none() || value.ty.as_closure().is_some() {
+            return;
+        }
+        let held = ExprInfo {
+            ty: Type::Fn(Box::new(f.clone())),
+            borrowed_vars: std::mem::take(&mut value.borrowed_vars),
+            ..ExprInfo::error()
+        };
+        *value = ExprInfo {
+            ty: expected.in_sum().clone(),
+            beyond_depth: Some(value.value_depth),
+            value_depth: self.block_depth + 1,
+            borrowed_vars: self.to_new_value(&held, mutable, span),
+            diverges: value.diverges,
+            // A function has no variables from outside that its result could lead to.
+            gives: Some(Box::default()),
+            ..ExprInfo::error()
+        };
     }
 
     /// The error for a closure where none can be.
@@ -656,11 +680,25 @@ pub(super) fn kept(span: Span) -> Diagnostic {
         .with_help("put it right into the call that uses it, or write a function with a name")
 }
 
-/// The error for `*f`, where `f` is a closure.
-pub(super) fn has_to_be_called(span: Span) -> Diagnostic {
+/// The error for a function at `span` that becomes a closure in a value of the type `ty`, which is kept in a variable.
+pub(super) fn kept_function(ty: &Type, span: Span) -> Diagnostic {
+    let found = Diagnostic::error("a `&fn(..)` can't be kept in a variable yet", span)
+        .with_code("closure-place")
+        .with_note("it is gone at the end of this statement".to_string());
+    match ty.in_sum().as_closure() {
+        Some((_, f)) => found.with_help(format!("keep the function itself, with the type `{}`", f)),
+        None => found.with_help("keep the function itself, with a type like `fn(int) -> int`"),
+    }
+}
+
+/// The error for `*f`, where `f` is a closure of the type `f`.
+pub(super) fn has_to_be_called(mutable: bool, f: &Type, span: Span) -> Diagnostic {
+    let pointer = if mutable { "&mut " } else { "&" };
     Diagnostic::error("the function behind a `&fn(..)` can only be called", span)
         .with_code("closure-place")
-        .with_help("call it without the `*`")
+        .with_help(format!(
+            "call it without the `*`, or write `{pointer}({f})` for a pointer to a variable that holds a function"
+        ))
 }
 
 /// A pointer to the variable `target`.

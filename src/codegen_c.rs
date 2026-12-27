@@ -6198,7 +6198,8 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{}{ret_ct} {}({plist})", self.never_inline(&f.name), self.linkage_of(f, self.linkage()), c_fn_name(&f.name))
+        let linkage = self.linkage_of(f, self.linkage());
+        format!("{}{linkage}{ret_ct} {}({plist})", self.never_inline(&f.name), c_fn_name(&f.name))
     }
 
     /// The closure itself, as the first parameter of its code.
@@ -6218,7 +6219,8 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{}{ret_ct} {}({plist})", self.never_inline(&f.name), self.linkage_of(f, self.decl_linkage()), c_fn_name(&f.name))
+        let linkage = self.linkage_of(f, self.decl_linkage());
+        format!("{}{linkage}{ret_ct} {}({plist})", self.never_inline(&f.name), c_fn_name(&f.name))
     }
 
     /// The functions in C that this program calls. Each is a small one that calls the real one, see `c_code`.
@@ -6383,6 +6385,17 @@ impl<'a> CGenerator<'a> {
         if self.map_loops.contains(&id) { "KrMapLoop".to_string() } else { self.c_type(&f.locals[id].ty) }
     }
 
+    /// Declares the structs of the closures in `f` that are made for the variables `here`.
+    fn declare_closures(&mut self, f: &IrFunction, here: impl Fn(&LocalId) -> bool) {
+        for inst in f.blocks.iter().flat_map(|block| &block.insts) {
+            if let IrInst::MakeClosure { dst, function, .. } = inst
+                && here(dst)
+            {
+                writeln!(self.out, "    KR_UNUSED KrOutside_{} k{dst};", c_fn_name(function)).unwrap();
+            }
+        }
+    }
+
     fn emit_outlined_loop_helper(
         &mut self,
         f: &IrFunction,
@@ -6451,6 +6464,7 @@ impl<'a> CGenerator<'a> {
             let start = self.start_value(id);
             writeln!(self.out, "    KR_UNUSED {ct} v{id}{start};").unwrap();
         }
+        self.declare_closures(f, |id| outline.local_vars.contains(id));
         self.out.push_str(&guards);
         if let Some(promo) = &outline.promo {
             self.emit_promo_var_decls(promo);
@@ -6906,13 +6920,9 @@ impl<'a> CGenerator<'a> {
         for promo in &fn_loop_promos {
             self.emit_promo_var_decls(promo);
         }
-        for block in f.blocks.iter().filter(|block| block.id == 0 || targeted_bbs.contains(&block.id)) {
-            for inst in &block.insts {
-                if let IrInst::MakeClosure { dst, function, .. } = inst {
-                    writeln!(self.out, "    KR_UNUSED KrOutside_{} k{dst};", c_fn_name(function)).unwrap();
-                }
-            }
-        }
+        // The ones in a loop with a helper of its own are declared there.
+        let in_helper = |id: &LocalId| loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(id));
+        self.declare_closures(f, |id| live_locals[*id] && !in_helper(id));
         self.out.push_str(&guards);
 
         if let Some(dispatch) = radix_dispatch {

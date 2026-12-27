@@ -99,6 +99,49 @@ fn closures_are_checked() {
     }
 }
 
+/// Nothing says that `f` stores something in its first parameter, so no form of a closure can do that. Without braces, the
+/// body once had the same place as its only statement, and the checker took one for the other.
+#[test]
+fn no_closure_stores_in_a_parameter() {
+    let forms = [
+        "|l, s| STORE",
+        "|l, s| (STORE)",
+        "|l, s| { STORE }",
+        "|l, s| if n > 0 { STORE }",
+        "|l, s| if n > 9 { print(s) } else { STORE }",
+        "|l, s| if let _ = maybe { STORE }",
+        "|l, s| when n {\n        1 { STORE }\n        _ {}\n    }",
+        "|l, s| call(|| STORE)",
+        "|l, s| call(|| { STORE })",
+        "|l, s| {\n        for _ in 0..2 { STORE }\n    }",
+        "|l, s| {\n        if n > 0 { STORE }\n        print(s)\n    }",
+    ];
+    let stores = ["l.names.push(VALUE)", "l.names.insert(0, VALUE)", "add(&mut l.names, VALUE)", "l.first = VALUE", "l.by[1] = VALUE"];
+    for form in forms {
+        for store in stores {
+            // `(l.first = s)` isn't an expression.
+            if form.contains("(STORE)") && store.contains(" = ") {
+                continue;
+            }
+            for value in ["s", "same(s)", "&outside", "view"] {
+                let closure = form.replace("STORE", &store.replace("VALUE", value));
+                let src = format!(
+                    "struct Names {{ names: [&str], first: &str, by: [int: &str] }}\n\n\
+                     fn add(l: &mut [&str] from s, s: &str) {{ l.push(s) }}\n\n\
+                     fn same(s: &str) -> &str {{ return s }}\n\n\
+                     fn call(f: &mut fn()) {{ f() }}\n\n\
+                     fn fill(f: &fn(&mut Names, &str)) {{\n    let mut l = Names(names: [], first: \"\", by: [:])\n    \
+                     f(&mut l, \"a\")\n    print(l.first)\n}}\n\n\
+                     fn main() {{\n    let n = 1\n    let maybe: int? = 1\n    let outside = str(\"b\")\n    \
+                     let view: &str = &outside\n    fill({closure})\n    print(n, maybe, view)\n}}\n"
+                );
+                let errs = refused(&src);
+                assert!(errs.iter().all(|e| e.code == Some("closure-stores")), "{closure}: {errs:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn functions_used_as_values_are_checked() {
     let all = programs(include_str!("../../tests/programs/functions_refused.txt"));

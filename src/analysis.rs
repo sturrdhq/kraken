@@ -4697,6 +4697,9 @@ impl Walker {
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => {
                         let b = self.expr_in(nested, is_value);
+                        if is_value && a.decides() {
+                            self.expect(nested, &a);
+                        }
                         either(a, b)
                     }
                     Some(ElseBranch::Block(block)) => {
@@ -7406,6 +7409,7 @@ pub(crate) fn distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ast::{Node, in_block};
     use crate::checker::tests::programs;
     use crate::token::TokenKind;
     use crate::{checker, ir, lexer, modules, parser};
@@ -7441,6 +7445,16 @@ pub(crate) mod tests {
         // What a trait gives to a type has its code in the trait.
         let in_traits: Vec<FnDecl> = named.items.iter().flat_map(given_in).collect();
         functions.extend(&in_traits);
+        // A closure is a function of its own in the compiler. What its parameters are isn't known here.
+        let mut closures: Vec<Span> = Vec::new();
+        for f in &functions {
+            in_block(&f.body, &mut |node| {
+                if let Node::Expr(Expr { kind: ExprKind::Closure(_), span }) = node {
+                    closures.push(*span);
+                }
+            });
+        }
+        let in_closure = |s: &&Symbol| closures.iter().any(|c| c.start <= s.span.start && s.span.end <= c.end);
         // The compiler has no name for a pointer into a map. `loop_variables_match_the_compiler` looks
         // at those.
         let in_maps = names_in_map_loops(src);
@@ -7448,7 +7462,7 @@ pub(crate) mod tests {
             in_maps.contains(&s.span) && matches!(ty, Ty::Ref { .. }) && *ty != Ty::view()
         };
         let mut out = Vec::new();
-        for lowered in &module.functions {
+        for lowered in module.functions.iter().filter(|f| f.closure.is_none()) {
             let (name, args) = split_name(&lowered.name);
             let full_name = |f: &&&FnDecl| match &f.owner {
                 Some(owner) if owner == SELF => name.ends_with(&format!(".{}", f.name.name)),
@@ -7473,7 +7487,8 @@ pub(crate) mod tests {
             }
             let types: Types = names.into_iter().zip(args).collect();
             let mut seen: HashMap<&str, usize> = HashMap::new();
-            for s in &analysis.symbols {
+            let own: Vec<&Symbol> = analysis.symbols.iter().filter(|s| !in_closure(s)).collect();
+            for s in &own {
                 let inside = f.span.start <= s.span.start && s.span.end <= f.span.end;
                 if !inside || !s.kind.is_local() || s.name.starts_with('_') {
                     continue;
@@ -7483,10 +7498,10 @@ pub(crate) mod tests {
                     continue;
                 }
                 // After `let parts = text.split(",")`, there is no variable in the compiler if only one loop uses it.
-                let is_same = |other: &&Symbol| {
+                let is_same = |other: &&&Symbol| {
                     other.name == s.name && f.span.start <= other.span.start && other.span.end <= f.span.end
                 };
-                let variables = analysis.symbols.iter().filter(is_same).filter(|s| s.kind.is_local()).count();
+                let variables = own.iter().filter(is_same).filter(|s| s.kind.is_local()).count();
                 let is_left_out = variables > lowered.locals.iter().filter(|l| l.name == s.name).count();
                 if is_left_out && matches!(&ty, Ty::List(item) if **item == Ty::view()) {
                     continue;
@@ -8238,7 +8253,12 @@ fn main() {
         let mut here: HashMap<String, usize> = HashMap::new();
         for f in ir::lower(&program, &registry).functions {
             // The calls in a closure are calls of the function around it, which comes right after its closures.
-            let caller = as_written(f.name.rsplit(" in ").next().unwrap_or_default());
+            let (closure, function) = f.name.rsplit_once(" in ").unwrap_or(("", &f.name));
+            // `apply(double, 1)` for a `&fn` makes a closure that calls `double`.
+            if closure.contains(" of ") {
+                continue;
+            }
+            let caller = as_written(function);
             let copied = second_copies(&f);
             let blocks = f.blocks.iter().filter(|b| !copied.contains(&b.id));
             for inst in blocks.flat_map(|block| &block.insts) {
@@ -8903,7 +8923,7 @@ fn main() {
                 }
             }
         }
-        assert_eq!(checked, 756);
+        assert_eq!(checked, 788);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",
@@ -8971,7 +8991,7 @@ fn main() {
                 }
             }
         }
-        assert_eq!(checked, 1166);
+        assert_eq!(checked, 1170);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",

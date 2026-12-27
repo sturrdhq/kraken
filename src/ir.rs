@@ -6174,10 +6174,10 @@ impl<'a> FnLowerer<'a> {
         Some(dst)
     }
 
-    /// Starts the function of a closure of the type `f` in this function.
-    fn new_closure(&mut self, f: &FnType) -> Self {
+    /// Starts the function of a closure of the type `f` in this function. `of` is ` of double` if it only calls that.
+    fn new_closure(&mut self, f: &FnType, of: &str) -> Self {
         self.closure_count += 1;
-        let name = format!("closure {} in {}", self.closure_count, self.name);
+        let name = format!("closure {}{of} in {}", self.closure_count, self.name);
         let mut lowerer = Self::empty(self.registry, self.key.clone(), name, &f.return_type, &f.error_type);
         lowerer.closure = Some(IrClosure { ty: f.clone(), captured: Vec::new() });
         lowerer
@@ -6203,7 +6203,7 @@ impl<'a> FnLowerer<'a> {
     /// Lowers `|x| x + n`. Its body becomes a function of its own.
     fn lower_closure(&mut self, closure: &Closure, ty: &Type) -> Option<LocalId> {
         let (_, f) = ty.as_closure()?;
-        let mut inside = self.new_closure(f);
+        let mut inside = self.new_closure(f, "");
         let mut names: Vec<&str> = Vec::new();
         in_block(&closure.body, &mut |node| match node {
             Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) if !names.contains(&&**name) => names.push(name),
@@ -6335,11 +6335,11 @@ impl<'a> FnLowerer<'a> {
             self.emit(IrInst::LoadPlace { dst, place: IrPlace::Deref(function) });
             function = dst;
         }
-        let mut inside = self.new_closure(f);
         let known = match self.blocks[self.cur_bb].insts.last() {
             Some(IrInst::Const { dst, value: IrConst::Function(name) }) if *dst == function => Some(name.clone()),
             _ => None,
         };
+        let mut inside = self.new_closure(f, &format!(" of {}", known.as_deref().unwrap_or("a function")));
         let (callee, captured) = match known {
             Some(name) => (IrCallee::Function(name), Vec::new()),
             None => {
@@ -8618,7 +8618,8 @@ impl<'a> FnLowerer<'a> {
             }
             return val;
         }
-        if let Some((_, wanted)) = expected.in_sum().as_closure().filter(|_| actual.as_fn().is_some()) {
+        let is_new = actual != *expected.in_sum() && actual.as_fn().is_some();
+        if let Some((_, wanted)) = expected.in_sum().as_closure().filter(|_| is_new) {
             let made = match actual.as_closure() {
                 Some(_) => val,
                 None => self.closure_from_function(val, wanted),
@@ -10199,7 +10200,7 @@ fn maybe_text() -> str? { return str(\"b\") }
                 }
             }
         }
-        assert_eq!(accepted, 677);
+        assert_eq!(accepted, 709);
     }
 
     /// `none` gives the same type whether it comes first or last.

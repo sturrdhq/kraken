@@ -128,7 +128,15 @@ impl<'a> FnChecker<'a> {
             return extra_ref(&Type::StrView, false, expr.span);
         }
         let copy = self.can_copy_out(&info.ty).then(|| "return an owned value with `.copy()`".to_string());
-        let Some(id) = self.short_lived_source(&info.borrowed_vars, self.result_depth()) else {
+        let source = self.short_lived_source(&info.borrowed_vars, self.result_depth());
+        if source.is_none() && self.registry.holds_closure(&info.ty) {
+            let ty = info.ty.in_sum().as_closure().map_or("fn(int) -> int".to_string(), |(_, f)| f.to_string());
+            return Diagnostic::error("a closure can't be given back yet", expr.span)
+                .with_code("closure-place")
+                .with_note(format!("it is gone when {name} returns"))
+                .with_help(format!("give back a function with a name, with a type like `{ty}`"));
+        }
+        let Some(id) = source else {
             return Diagnostic::error("cannot return a borrow of a local variable", expr.span)
                 .with_code("return-local-borrow")
                 .with_some_help(copy);
@@ -191,6 +199,8 @@ impl<'a> FnChecker<'a> {
                             .with_help("remove the `&str` annotation so `let` owns the `str`")
                     } else if closures::is_in(value) {
                         closures::kept(value.span)
+                    } else if self.registry.holds_closure(&final_ty) {
+                        closures::kept_function(&final_ty, value.span)
                     } else if value.behind_ref().is_some_and(Expr::is_part) {
                         extra_ref(&Type::StrView, false, value.span)
                     } else {
@@ -1284,6 +1294,7 @@ impl<'a> FnChecker<'a> {
         wanted: Wanted,
     ) -> Type {
         if is_assignable(self.registry, expected, &actual.ty) {
+            self.becomes_closure(expected, actual, span);
             return expected.clone();
         }
         let after = ExprInfo {
@@ -1300,8 +1311,8 @@ impl<'a> FnChecker<'a> {
     /// wanted there, if that is known.
     pub(super) fn merge_branch_expr_infos(
         &mut self,
-        a: ExprInfo,
-        b: ExprInfo,
+        mut a: ExprInfo,
+        mut b: ExprInfo,
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
@@ -1352,6 +1363,9 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         };
 
+        for branch in [&mut a, &mut b] {
+            self.becomes_closure(&ty, branch, span);
+        }
         let mut borrows = a.borrowed_vars;
         borrows.extend(b.borrowed_vars);
         ExprInfo {
@@ -1496,6 +1510,9 @@ pub(super) fn is_assignable(registry: &TypeRegistry, expected: &Type, actual: &T
             _ => inner == actual,
         },
         (Type::Optional(inner), Type::Ref { .. }) if matches!(**inner, Type::Ref { mutable: false, .. }) => {
+            is_assignable(registry, inner, actual)
+        }
+        (Type::Optional(inner), Type::Ref { .. } | Type::Fn(_)) if inner.as_closure().is_some() => {
             is_assignable(registry, inner, actual)
         }
         (Type::StrView, Type::Ref { inner, .. }) => **inner == Type::Str,
