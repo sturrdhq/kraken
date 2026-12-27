@@ -546,6 +546,18 @@ static void* large_last_thread(void* arg) {
     return NULL;
 }
 
+/* The bytes in all kept blocks. */
+static size_t large_kept(void) {
+    size_t kept = 0;
+#if defined(__APPLE__)
+    for (size_t i = 0; i < KR_KEPT; i++) kept += kr_kept[i].ptr != NULL ? kr_kept[i].size : 0;
+    for (size_t i = 0; i < KR_LAST; i++) kept += kr_last[i] != NULL ? i << 14 : 0;
+    for (size_t i = 0; i < KR_RESTS; i++) kept += kr_rest[i].size;
+    CHECK(kept > 0 && kept == kr_kept_bytes && kept <= KR_KEPT_BYTES, "%zu bytes are kept, %zu counted", kept, kr_kept_bytes);
+#endif
+    return kept;
+}
+
 /* All places are taken by small blocks. Then a program needs many sizes in turn, like a server with a buffer for each
  * request. After a few rounds, each size has to find its own block again. */
 static void large_sizes(void) {
@@ -567,7 +579,22 @@ static void large_sizes(void) {
             kr_free(p, size);
         }
     }
+    large_kept();
+    /* Two blocks of one size: only one has a place of its own. The other has to stay too, and a small one goes. */
+    size_t size = 150u * 16384u;
+    uint8_t* a = (uint8_t*)kr_xmalloc(size);
+    uint8_t* b = (uint8_t*)kr_xmalloc(size);
+    kr_free(a, size);
+    kr_free(b, size);
+    large_kept();
+    long live = atomic_load(&mapped_live);
+    a = (uint8_t*)kr_xmalloc(size);
+    b = (uint8_t*)kr_xmalloc(size);
+    CHECK(atomic_load(&mapped_live) == live, "large-sizes: a large block went away, and the small ones stayed");
+    kr_free(a, size);
+    kr_free(b, size);
     for (size_t i = 1; i < SMALL; i += 2u) kr_free(small[i], (4u + i % 5u) * 16384u);
+    large_kept();
 #endif
 }
 
@@ -583,7 +610,9 @@ static void large_direct(void) {
     uint8_t* q = (uint8_t*)kr_large_resize((KrLarge){p, 6u * u}, 10u * u, true);
     CHECK(q == p, "large-direct: the block has moved");
     for (size_t i = 0; i < 10u * u; i++) CHECK(q[i] == 0, "large-direct: byte %zu isn't 0", i);
-    /* A kept block whose page number has the same lowest 32 bits as the end of ours, and one like that at the start. */
+    /* A kept block whose page number has the same lowest 32 bits as the end of ours, and one like that at the start. The
+     * thread checker doesn't allow memory that far away. */
+#if !defined(__has_feature) || !__has_feature(thread_sanitizer)
     uint8_t* a = kr_map(NULL, 24u * u);
     size_t apart = (size_t)1 << 44;
     int fixed = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
@@ -609,6 +638,7 @@ static void large_direct(void) {
     }
     CHECK(kr_kept_count == 3u && kept == kr_kept_bytes, "large-direct: %zu blocks, %zu bytes", kr_kept_count, kept);
 #endif
+#endif
 }
 
 static void large(void* (*thread)(void*)) {
@@ -617,13 +647,7 @@ static void large(void* (*thread)(void*)) {
     for (size_t i = 0; i < LARGE_THREADS; i++) t[i] = start(thread, (void*)(uintptr_t)(i + 1u));
     for (size_t i = 0; i < LARGE_THREADS; i++) join(t[i]);
     for (size_t i = 0; i < 2u; i++) kr_free(large_swap[i].ptr, large_swap[i].size);
-    size_t kept = 0;
-#if defined(__APPLE__)
-    for (size_t i = 0; i < KR_KEPT; i++) kept += kr_kept[i].ptr != NULL ? kr_kept[i].size : 0;
-    for (size_t i = 0; i < KR_LAST; i++) kept += kr_last[i] != NULL ? i << 14 : 0;
-    for (size_t i = 0; i < KR_RESTS; i++) kept += kr_rest[i].size;
-    CHECK(kept > 0 && kept == kr_kept_bytes && kept <= KR_KEPT_BYTES, "large: %zu bytes are kept", kept);
-#endif
+    size_t kept = large_kept();
     long live = atomic_load(&mapped_live) - before;
     CHECK(live == (long)kept, "large: %ld bytes came from the system, %zu are kept", live, kept);
 }
