@@ -73,7 +73,7 @@ fn main() {
 - **No `main.kr`:** a library has a `kraken.toml` and a folder `src`. With a `main.kr` in it, it would be a program.
 - **Files directly in `src`** are one module together, `"colors"`. A folder in there is a module of its own, `"colors/names"`.
 - **`pub`** says what programs can use. Everything else stays inside the library.
-- **The word in `[dependencies]`** is the one for `import`. It can be another one than the name of the library.
+- **The word in `[dependencies]`** is the one for `import`. It can be another one than the name of the library. A library called `my-colors` is `my_colors` there.
 - **Nothing runs** when a library is added or built. There are no scripts for that.
 
 ## Work on a library
@@ -91,7 +91,11 @@ kraken fmt
 
 `kraken test` in a program only runs the tests of the program, not the ones of its libraries.
 
-To try the library while you write it, put a small program into a folder next to `src`, such as `examples/demo`, with `colors = { path = "../.." }` in its own `kraken.toml`.
+To try the library while you write it, put a small program into a folder `examples` next to `src`. It imports the library by its own name, and so do the files in a folder `tests`:
+
+```sh
+kraken run examples/show.kr    # starts with import "colors"
+```
 
 ## Which Kraken it needs
 
@@ -117,35 +121,57 @@ A program can have this line too.
 
 ## From git
 
-A library can also come from a git repository. Name its address and a version:
+A library can also come from a git repository. This one exists, so you can try it in a project of your own:
+
+```sh
+kraken add github.com/sturrdhq/kraken-colors
+```
+
+```text
+downloading github.com/sturrdhq/kraken-colors 1.0.0
+added github.com/sturrdhq/kraken-colors 1.0.0
+`import "colors"` leads to it
+```
+
+After that, `colors.rgb(255, 91, 58).hex()` is `#ff5b3a`. The command has added this line to `kraken.toml`:
 
 ```toml
 [dependencies]
 colors = { git = "github.com/sturrdhq/kraken-colors", version = "1.0.0" }
 ```
 
-Then run this once, and again after each change in `[dependencies]`:
+It has also written `kraken.lock`, with the exact commit and a checksum of the files. **Keep `kraken.lock` in git.** Then every build, on every computer, gets the same code, or it stops.
 
-```sh
-kraken add
-```
-
-```text
-added github.com/sturrdhq/kraken-colors 1.0.0
-```
-
-This library exists, so you can try it. After `import "colors"`, `colors.rgb(255, 91, 58).hex()` is `#ff5b3a`.
-
-`kraken add` downloads the library and writes `kraken.lock`, with the exact commit and a checksum of the files. **Keep `kraken.lock` in git.** Then every build, on every computer, gets the same code, or it stops.
+| Command | What it does |
+| :--- | :--- |
+| `kraken add example.com/ada/colors` | Adds the newest version |
+| `kraken add example.com/ada/colors@1.4.0` | Adds this version |
+| `kraken add example.com/ada/colors --as paint` | Uses another word, for `import "paint"` |
+| `kraken add ../colors` | Adds a folder on this computer |
+| `kraken add` | Brings `kraken.lock` in line after a change in `kraken.toml` |
+| `kraken update` | Shows which libraries have newer versions |
+| `kraken update colors` | Takes the newest version that fits |
+| `kraken remove colors` | Removes it |
 
 - **Downloads** only happen if this computer doesn't have a version yet. After that, a build needs no network. `kraken doctor` shows where the files are.
 - **Nothing of a library runs** while it is downloaded or built.
-- **A private repository** works with your ssh key: `git = "ssh://git@example.com/ada/colors"`.
+- **A private repository** works with your ssh key: `kraken add ssh://git@example.com/ada/colors`.
 - **`git` has to be installed.**
+
+### What it can reach
+
+When you add a library, `kraken add` says if it can use files, the network, other programs or environment variables, and where in its code. If a later version wants more, the command stops and changes nothing until you say yes, for example with `kraken update colors --allow net`. [kraken reach](tool-reach.md) shows the whole list, and says what it can't tell you.
 
 ### Which version you get
 
-The one that you name, and never a newer one by itself. For an update, change the number in `kraken.toml` and run `kraken add`.
+The one in `kraken.toml`, and never a newer one by itself. `kraken update` shows what is new:
+
+```text
+paint 1.0.0: 1.2.0 is there. `kraken update paint` takes it
+paint 1.0.0: 2.0.0 is there, with changes that can break this program
+```
+
+`kraken update paint` takes 1.2.0. For 2.0.0, change the number in `kraken.toml` and run `kraken add`.
 
 If several libraries need the same one, everybody gets the highest version that one of them names. With 1.4.0 in your program and 1.6.0 in a library, both use 1.6.0.
 
@@ -153,13 +179,14 @@ Versions 1.x and 2.x count as two libraries, and one program can have both. So d
 
 ### If the code changes
 
-If somebody moves the tag of a version to other code, `kraken.lock` no longer fits. A computer that already has the right files goes on with them. One that has to download them stops:
+If the code of a version isn't the one in `kraken.lock`, the build stops. The message says which of these it is:
 
-```text
-error: example.com/ada/colors 1.4.0 is not the code in `kraken.lock`
-```
+| Message | What happened | What to do |
+| :--- | :--- | :--- |
+| ``the files of example.com/ada/colors 1.4.0 are not the ones in `kraken.lock` `` | Somebody changed `kraken.lock`, for example while solving a conflict in git | Take the file from git again |
+| ``example.com/ada/colors 1.4.0 is not the code in `kraken.lock` `` | The same, or the author moved the tag of this version to other code | Find out which one it was |
 
-Ask the author why, before you delete this version in `kraken.lock` and run `kraken add` again.
+If the author moved the tag, ask why. Only if you know that the new code is right, delete this version in `kraken.lock` and run `kraken add` again. A computer that already has the right files goes on with them.
 
 ### Publish your own
 

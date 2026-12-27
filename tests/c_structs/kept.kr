@@ -4,115 +4,224 @@ import "std/sync"
 extern "C" from "kept.h" {
     struct pair { a: i32, b: i32 }
     fn keep(p: *mut pair) -> *mut pair
-    fn keep_number(p: *mut i64) -> *mut i64
     fn see() -> i32
     fn add(n: i32)
-    fn see_number() -> i64
-    fn set_number(n: i64)
+    fn same(p: *mut i64) -> *mut i64
+    fn get(p: *i64) -> i64
+    fn set(p: *mut i64, n: i64)
 }
 
 struct Kept {
-    p: *mut pair
-    fn now(&self) -> int { return c.read(self.p).a as int }
+    p: *mut i64
+
+    fn now(&self) -> int { return get(self.p) }
 }
 
 /// It adds something when it goes away.
 struct Adds {
-    n: i32
-    fn close(self) { add(self.n) }
+    p: *mut i64
+
+    auto fn close(self) { set(self.p, get(self.p) + 1) }
 }
 
-struct Seen { a: int }
+/// Two of these are never the same, and looking at that changes something.
+struct Counts {
+    p: *mut i64
+
+    fn equals(&self, _other: &Counts) -> bool {
+        set(self.p, get(self.p) + 1)
+        return false
+    }
+}
+
+struct Seen { p: *mut i64 }
 
 impl Debug for Seen {
-    fn string(&self) -> str { return f"{self.a} {see()}" }
+    fn string(&self) -> str { return f"{get(self.p)}" }
 }
 
-fn read(p: *mut pair) -> int { return c.read(p).a as int }
-fn deeper(p: *mut pair) -> int { return read(p) }
-fn any[T](p: *mut T) -> T { return c.read(p) }
+fn read(p: *mut i64) -> int { return get(p) }
+
+fn deeper(p: *mut i64) -> int { return read(p) }
+
 fn call(f: &fn() -> int) -> int { return f() }
 
-/// C keeps a pointer to the first item, and reads and changes it while loops change the list.
+fn any[T](x: &T, f: fn(&T) -> int) -> int { return f(x) }
+
+/// C has a pointer to the first item, and reads and changes it while loops change the list.
 fn main() {
+    print("items that C reads:", for_loop(), index(), nested(), functions(), closures())
+    print("items that C changes:", changed(), closed(), compared(), shown())
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    print("in a function:", parameter(&mut l, p), l)
+    structs()
+    print("c.read:", copied(), copied_in_a_function(), stored())
+}
+
+/// `c.read` reads what C could change, so it counts as C code.
+fn copied() -> int {
     let mut l = [pair(a: 1, b: 0), pair(a: 2, b: 0)]
     let p = keep(&mut l[0])
     let mut t = 0
     for v in &mut l {
         v.a += 5
-        t = t * 100 + c.read(p).a as int
+        t = t * 10 + c.read(p).a as int
     }
-    for i in 0..2 {
-        l[i].a += 5
-        t = t * 100 + see() as int
-    }
-    print("in the loop:", t)
-    t = 0
-    for i, v in &mut l {
-        v.a += 5
-        t = t * 100 + deeper(p) + (i as int) * any(p).b as int
-    }
-    for i in 0..2 {
-        l[i] = pair(a: 20 + i as i32, b: 0)
-        t = t * 100 + Kept(p: p).now()
-    }
-    print("in a function:", t)
-    t = 0
-    for v in &mut l {
-        v.a += 5
-        t = t * 100 + call(|| see() as int)
-    }
-    for v in &mut l {
-        v.a += 5
-        t = t * 100 + (sync.catch_panic(|| see() as int) else 0)
-    }
-    print("in a closure:", t)
-    t = 0
-    for i in 0..3 {
-        let _last = Adds(n: 1)
-        t = t * 100 + l[0].a as int + i * 0
-    }
-    print("when a value goes away:", t)
-    for v in &mut l {
-        v.a += 5
-        print("while it is shown:", Seen(a: v.a as int))
-    }
-    t = 0
-    for i in 0..3 {
-        t = t * 100 + l[0].a as int
-        add(1)
-        t = t * 100 + l[i % 1].a as int
-    }
-    print("C changes it:", t, changes(&mut l, p))
-
-    let mut numbers = [1, 2, 3]
-    let n = keep_number(&mut numbers)
-    for v in &mut numbers { *v = c.read(n) + 1 }
-    print("numbers:", numbers, only_c())
+    return t
 }
 
-fn only_c() -> int {
+fn any_copy[T](p: *mut T) -> T {
+    return c.read(p)
+}
+
+fn copied_in_a_function() -> int {
     let mut l = [1, 2, 3]
-    keep_number(&mut l)
+    let p = same(&mut l)
+    let mut t = 0
+    for v in &mut l {
+        *v += 5
+        t = t * 10 + any_copy(p)
+    }
+    return t
+}
+
+fn stored() -> [int] {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    for v in &mut l {
+        *v = c.read(p) + 1
+    }
+    return l
+}
+
+fn for_loop() -> int {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    let mut t = 0
+    for v in &mut l {
+        *v += 5
+        t = t * 10 + get(p)
+    }
+    return t
+}
+
+fn index() -> int {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
     let mut t = 0
     for i in 0..3 {
         l[0] += 1
-        t = t * 10 + see_number()
+        t = t * 10 + get(p) + i * 0
     }
+    return t
+}
+
+fn nested() -> int {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    let mut t = 0
+    for _ in 0..2 {
+        for i in 0..2 {
+            l[i] += 1
+            t = t * 10 + get(p)
+        }
+    }
+    return t
+}
+
+fn functions() -> int {
+    let mut l = [1, 2, 3]
+    let kept = Kept(p: same(&mut l))
+    let mut t = 0
     for i in 0..3 {
-        set_number(i + 5)
+        l[0] += 1
+        t = t * 100 + deeper(kept.p) + kept.now() + any(&kept, now) + i * 0
+    }
+    return t
+}
+
+fn now(kept: &Kept) -> int { return kept.now() }
+
+fn closures() -> int {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    let mut t = 0
+    for i in 0..3 {
+        l[0] += 1
+        t = t * 100 + call(|| get(p)) + (sync.catch_panic(|| get(p)) else 0) + i * 0
+    }
+    return t
+}
+
+fn changed() -> int {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    let mut t = 0
+    for i in 0..3 {
+        t = t * 10 + l[0]
+        set(p, i + 5)
         t = t * 10 + l[0]
     }
     return t
 }
 
-fn changes(l: &mut [pair], p: *mut pair) -> int {
+fn closed() -> int {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    let mut t = 0
+    for i in 0..3 {
+        let _last = Adds(p: p)
+        t = t * 10 + l[0] + i * 0
+    }
+    return t
+}
+
+fn compared() -> int {
+    let mut l = [1, 2, 3]
+    let one = Counts(p: same(&mut l))
+    let mut t = 0
+    for i in 0..3 {
+        if one != one { t = t * 10 + l[0] + i * 0 }
+    }
+    return t
+}
+
+fn shown() -> str {
+    let mut l = [1, 2, 3]
+    let seen = Seen(p: same(&mut l))
+    let mut t = "".copy()
+    for i in 0..3 {
+        l[0] += 1
+        t.push_str(f"{seen}{i} ")
+    }
+    return t
+}
+
+fn parameter(l: &mut [int], p: *mut i64) -> int {
     let mut t = 0
     for i in 0..2 {
-        l[0].a += 10
-        t = t * 100 + c.read(p).a as int
+        l[0] += 10
+        t = t * 100 + get(p) + i * 0
     }
-    l[0].a = 1
-    add(1)
-    return t * 100 + l[0].a as int
+    l[0] = 1
+    set(p, 2)
+    return t * 100 + l[0]
+}
+
+/// The same with structs of C, which C keeps by itself.
+fn structs() {
+    let mut l = [pair(a: 1, b: 0), pair(a: 2, b: 0)]
+    keep(&mut l[0])
+    let mut t = 0
+    for v in &mut l {
+        v.a += 5
+        t = t * 100 + see() as int
+    }
+    for i in 0..2 {
+        add(1)
+        l[i] = pair(a: l[0].a + 1, b: 0)
+        t = t * 100 + see() as int
+    }
+    print("structs:", t, l)
 }

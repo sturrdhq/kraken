@@ -31,7 +31,7 @@ const READ_HEADER: &str = include_str!("c_structs/read.h");
 const READ: &str = include_str!("c_structs/read.kr");
 const READ_OUT: &str = include_str!("c_structs/read.txt");
 const KEPT_HEADER: &str = include_str!("c_structs/kept.h");
-/// C keeps a pointer into a list that Kraken changes.
+/// C keeps pointers into lists that Kraken changes.
 const KEPT: &str = include_str!("c_structs/kept.kr");
 const KEPT_OUT: &str = include_str!("c_structs/kept.txt");
 
@@ -283,9 +283,12 @@ fn values_behind_pointers_of_c_can_be_copied() {
 fn c_and_a_loop_see_the_same_items() {
     let folder = Folder::new(&[("kept.h", KEPT_HEADER), ("main.kr", KEPT)]);
     folder.write("parts.kr", &with_more_functions(KEPT));
-    for args in [["run", "--debug", "main.kr"], ["run", "--release", "main.kr"], ["run", "--release", "parts.kr"]] {
-        assert_eq!(folder.run(&args), KEPT_OUT, "{args:?}");
-    }
+    std::thread::scope(|scope| {
+        for args in [["run", "--debug", "main.kr"], ["run", "--release", "main.kr"], ["run", "--release", "parts.kr"]] {
+            let folder = &folder;
+            scope.spawn(move || assert_eq!(folder.run(&args), KEPT_OUT, "{args:?}"));
+        }
+    });
 }
 
 /// Each struct that isn't as in the header is named, with all of its wrong fields.

@@ -2887,7 +2887,7 @@ Mistakes in an [`extern "C"`](ref-c.md) block and with C files. `c-header`, `c-d
 
 ### c-type
 
-C doesn't have this type.
+C doesn't have this type, or it can't be used like this.
 
 ```kraken error
 extern "C" from "string.h" {
@@ -2903,6 +2903,14 @@ error: C doesn't know the type `str`
 ```
 
 **Fix:** Write the type that C uses. See [Types](ref-c.md#types).
+
+These messages have the same name:
+
+| Message | Fix |
+| :--- | :--- |
+| ``C could put null into this `*mut node` `` | Write a `?` after it, `*mut node?`. Then null is `none` |
+| ``C doesn't get `step.data` `` | Write `step.data` as a parameter too, [where C takes the `void *`](ref-c-callbacks.md#a-closure-with-variables) |
+| ``C can't keep a closure with `data` yet`` | Write `&fn(..)` if C only calls it during the call. For later, [give it the name of a function](ref-c-callbacks.md#during-the-call-or-later) |
 
 ### c-function
 
@@ -3140,10 +3148,11 @@ And with [libraries](libraries.md):
 | `library-files` | `` `../colors` is a program and not a library, because it has `../colors/src/main.kr` `` | A library has no `main.kr`, no links, and only [plain names](libraries.md#what-a-library-cant-do) |
 | `library-with-c` | ``a library can't use C yet`` | Move this file into the program |
 | `library-setting` | ``a library can't have `[build]`, because the program decides this`` | Remove it there |
-| `library-address` | ``an address has nothing in front of the host, write it as `github.com/ada/colors` `` | Leave out `https://` and `.git` |
+| `library-address` | ``an address has nothing in front of the host, write it as `example.com/ada/colors` `` | Leave out `https://` and `.git` |
 | `library-download` | ``example.com/ada/colors has no version 1.5.0: there is no tag `v1.5.0` `` | Name a version that has a tag |
 | `library-cache` | The folder for the downloads can't be used | Read the rest of the message |
 | `wrong-lock` | ``there is no `kraken.lock`, which says what each library has to be`` | Run [`kraken add`](tool-cli.md#kraken-add) |
+| `library-reach` | ``example.com/ada/colors 1.5.0 wants something new: the network`` | Look at the place that it names, and then accept it with [`--allow`](tool-reach.md#when-a-library-wants-something-new) |
 
 ## More errors
 

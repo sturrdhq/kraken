@@ -71,8 +71,8 @@ charts = { git = "example.com/ada/charts", version = "1.4.0" }
 - `git` is the address of a repository, without `https://` and `.git`. For a private one, write `ssh://git@example.com/ada/charts`.
 - `version` belongs to `git`. It has three numbers, and the repository needs a tag with a `v` in front, `v1.4.0`.
 
-After a change to a `git` library, run [`kraken add`](tool-cli.md#kraken-add).
+[`kraken add`](tool-cli.md#kraken-add) writes these lines. After a change by hand, run it without a library.
 
 ## kraken.lock
 
-`kraken add` writes this file. It has the commit and a checksum for each [library from git](libraries.md#from-git), so that every build gets the same code. Keep it in git, and don't change it by hand.
+`kraken add` writes this file. It has the commit and a checksum for each [library from git](libraries.md#from-git), so that every build gets the same code. The line `uses` says [what it can reach](tool-reach.md). Keep it in git, and don't change it by hand.
