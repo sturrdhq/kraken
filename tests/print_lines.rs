@@ -1,0 +1,228 @@
+//! A line goes out in one piece, with its end, also if many tasks print at the same time.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// A folder that is removed when the test ends.
+struct Folder(PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const PROGRAM: &str = r#"import "std/os"
+import "std/sync"
+
+struct Plain { n: int, name: str }
+
+struct Quiet { n: int }
+
+impl Debug for Quiet {
+    fn string(&self) -> str { return f"quiet {self.n}" }
+}
+
+struct Loud { n: int }
+
+impl Debug for Loud {
+    fn string(&self) -> str {
+        print("inside")
+        return f"loud {self.n}"
+    }
+}
+
+struct Slow { n: int }
+
+impl Debug for Slow {
+    fn string(&self) -> str {
+        sync.yield_now()
+        return f"slow {self.n}"
+    }
+}
+
+struct Weak { n: int }
+
+impl Debug for Weak {
+    fn string(&self) -> str { return f"weak {[7, 8][self.n]}" }
+}
+
+fn many(text: &str, count: int) -> str {
+    let mut all = str("")
+    for _ in 0..count { all.push_str(text) }
+    return all
+}
+
+fn said(k: int) -> int {
+    print("said", k)
+    return k
+}
+
+fn values(k: int) {
+    let long = many("x", 700)
+    for i in 0..20 {
+        print(12345)
+        print("task", k, true, 0.5, 'c', i)
+        print(f"task {k} text {i}")
+        print(Plain(n: k, name: str("name")))
+        print("value", said(k), f"and {said(k)}")
+        print(long)
+        print()
+    }
+}
+
+/// Lines that are much longer than what is written at once.
+fn long(k: int) {
+    let mut plain: [Plain] = []
+    let mut quiet: [Quiet] = []
+    for _ in 0..2000 {
+        plain.push(Plain(n: k, name: str("name")))
+        quiet.push(Quiet(n: k))
+    }
+    for _ in 0..5 {
+        print(plain)
+        print("two", quiet)
+    }
+}
+
+fn loud(k: int) {
+    let mut all: [Loud] = []
+    for _ in 0..1000 { all.push(Loud(n: k)) }
+    print(all)
+}
+
+fn slow(k: int) {
+    let mut all: [Slow] = []
+    for _ in 0..1000 { all.push(Slow(n: k)) }
+    print(all)
+}
+
+fn weak(k: int) {
+    let mut all: [Weak] = []
+    for i in 0..2000 { all.push(Weak(n: i == 1999 ? 2 : 0)) }
+    let _ = sync.catch_panic(|| shown(&all))
+    print("after", k)
+}
+
+fn shown(all: &[Weak]) -> int {
+    print(all)
+    return 1
+}
+
+fn errors(k: int) {
+    let line = many(f"{k % 10}", 200000)
+    for _ in 0..5 { os.eprint(&line) }
+}
+
+fn main() {
+    let args = os.args()
+    let work = when str(args[1]) {
+        "values" { values }
+        "long" { long }
+        "loud" { loud }
+        "slow" { slow }
+        "weak" { weak }
+        _ { errors }
+    }
+    let tasks = args[2].parse_int() else 1
+    let mut all: [sync.Task[void]] = []
+    for k in 0..tasks { all.push(sync.spawn(|| work(k))) }
+    sync.wait_each(all)
+}
+"#;
+
+/// So many functions that the program is compiled in parts.
+fn many_functions() -> String {
+    (0..80).map(|i| format!("\nfn number{i}() {{ print({i}, \"of\", 80) }}\n")).collect()
+}
+
+fn run(program: &Path, what: &str, tasks: usize) -> Output {
+    let out = Command::new(program).args([what, &tasks.to_string()]).output().unwrap();
+    assert!(out.status.success(), "{what}: {}", String::from_utf8_lossy(&out.stderr));
+    out
+}
+
+/// The lines of `text`, sorted, and each only once with how often it is there.
+fn counted(text: &[u8]) -> Vec<(usize, String)> {
+    let text = std::str::from_utf8(text).unwrap();
+    assert!(text.ends_with('\n'), "the last line has no end");
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.sort_unstable();
+    lines.chunk_by(|a, b| a == b).map(|same| (same.len(), same[0].to_string())).collect()
+}
+
+fn list(count: usize, item: &str) -> String {
+    format!("[{}]", vec![item; count].join(", "))
+}
+
+/// Compares what tasks print with `expected`, in any order. A wrong line is shown without most of its text.
+fn check(way: &str, program: &Path, what: &str, tasks: usize, expected: impl Fn(usize) -> Vec<(usize, String)>) {
+    let mut wanted: std::collections::BTreeMap<String, usize> = Default::default();
+    for (count, line) in (0..tasks).flat_map(expected) {
+        *wanted.entry(line).or_default() += count;
+    }
+    let found = counted(&run(program, what, tasks).stdout);
+    for (count, line) in &found {
+        let start: String = line.chars().take(200).collect();
+        assert_eq!(wanted.remove(line), Some(*count), "{way}, {what}: {} characters, {start}", line.len());
+    }
+    assert!(wanted.is_empty(), "{way}, {what}: {} different lines are missing", wanted.len());
+}
+
+fn check_all(way: &str, more: &str, options: &[&str]) {
+    let folder = Folder(std::env::temp_dir().join(format!("kraken_print_{way}_{}", std::process::id())));
+    std::fs::create_dir_all(&folder.0).unwrap();
+    let (file, program) = (folder.0.join("main.kr"), folder.0.join("program"));
+    std::fs::write(&file, format!("{PROGRAM}{more}")).unwrap();
+    let mut build = Command::new(env!("CARGO_BIN_EXE_kraken"));
+    let built = build.arg("build").args(options).arg(&file).arg("-o").arg(&program).output().unwrap();
+    assert!(built.status.success(), "{way}: {}", String::from_utf8_lossy(&built.stderr));
+
+    check(way, &program, "values", 100, |k| {
+        let mut all = vec![
+            (20, "12345".to_string()),
+            (20, format!("Plain(n: {k}, name: \"name\")")),
+            (40, format!("said {k}")),
+            (20, format!("value {k} and {k}")),
+            (20, "x".repeat(700)),
+            (20, String::new()),
+        ];
+        all.extend((0..20).map(|i| (1, format!("task {k} true 0.5 c {i}"))));
+        all.extend((0..20).map(|i| (1, format!("task {k} text {i}"))));
+        all
+    });
+    check(way, &program, "long", 20, |k| {
+        let plain = list(2000, &format!("Plain(n: {k}, name: \"name\")"));
+        vec![(5, plain), (5, format!("two {}", list(2000, &format!("quiet {k}"))))]
+    });
+    // A function that prints or waits while its value is shown neither gets into the line nor stops the others.
+    check(way, &program, "loud", 20, |k| vec![(1000, "inside".to_string()), (1, list(1000, &format!("loud {k}")))]);
+    check(way, &program, "slow", 20, |k| vec![(1, list(1000, &format!("slow {k}")))]);
+
+    // After a crash in the middle of a line, the others can print, and on lines of their own.
+    let out = run(&program, "weak", 20);
+    let lines = counted(&out.stdout);
+    let (after, cut): (Vec<_>, Vec<_>) = lines.iter().partition(|(_, line)| line.starts_with("after "));
+    assert_eq!(after.len(), 20, "{way}, weak: {} lines", lines.len());
+    assert!(cut.iter().all(|(_, line)| list(2000, "weak 7").starts_with(line.as_str())), "{way}, weak");
+    assert_eq!(cut.iter().map(|(count, _)| count).sum::<usize>(), 20, "{way}, weak");
+
+    let found = counted(&run(&program, "errors", 20).stderr);
+    let wanted: Vec<_> = (0..10).map(|k| (10, k.to_string().repeat(200_000))).collect();
+    assert!(found == wanted, "{way}, eprint: {} different lines", found.len());
+}
+
+#[test]
+fn lines_of_many_tasks_are_whole_in_release() {
+    check_all("release", "", &["--release"]);
+}
+
+#[test]
+fn lines_of_many_tasks_are_whole_in_debug() {
+    check_all("debug", "", &["--debug"]);
+}
+
+#[test]
+fn lines_of_many_tasks_are_whole_in_a_program_in_parts() {
+    check_all("parts", &many_functions(), &["--release"]);
+}

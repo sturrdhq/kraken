@@ -101,8 +101,27 @@ pub fn called_by_c_that_wait<'m>(module: &'m IrModule, registry: &TypeRegistry) 
     called.filter(|f| can_wait(module, registry, f)).map(|f| (&f.name[..], f.is_kept_by_c())).collect()
 }
 
+/// The functions of the program that are called to show these parts.
+pub fn strings_called(registry: &TypeRegistry, parts: &[IrFormatPart]) -> Vec<String> {
+    let owners = parts.iter().filter_map(IrFormatPart::value).flat_map(|(_, ty)| registry.shown(ty));
+    // The second version runs the same code.
+    owners.map(|owner| format!("{owner}.{}", registry.own_string(&owner).unwrap_or_default())).collect()
+}
+
+/// Whether the function `name` can run in the middle of a line that is printed: it can't wait, prints nothing itself and
+/// calls no C. It only has to be right if it says yes.
+pub fn only_shows(module: &IrModule, registry: &TypeRegistry, name: &str) -> bool {
+    let f = module.functions.iter().find(|f| f.name == name);
+    f.is_some_and(|f| !can_reach(module, registry, f, true))
+}
+
 /// Whether a task can wait while `f` runs: for a lock, a message, another task. It only has to be right if it says no.
 fn can_wait(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> bool {
+    can_reach(module, registry, f, false)
+}
+
+/// Whether `f` can get to something that waits, and with `or_prints` also to a `print` or to C code of the program.
+fn can_reach(module: &IrModule, registry: &TypeRegistry, f: &IrFunction, or_prints: bool) -> bool {
     let functions: HashMap<&str, &IrFunction> = module.functions.iter().map(|f| (&f.name[..], f)).collect();
     let mut seen: HashSet<String> = HashSet::new();
     let mut open = vec![f];
@@ -113,6 +132,10 @@ fn can_wait(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> bool 
             _ => None,
         });
         if f.starts_task() || calls.into_iter().any(|callee| callee.function().is_none()) {
+            return true;
+        }
+        let mut insts = f.blocks.iter().flat_map(|block| &block.insts);
+        if or_prints && insts.any(|inst| matches!(inst, IrInst::Print { .. })) {
             return true;
         }
         let mut called: Vec<String> = names_in(f).map(str::to_string).collect();
@@ -128,7 +151,7 @@ fn can_wait(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> bool 
             );
         }
         for name in called {
-            if is_in_c(registry, &name) {
+            if is_in_c(registry, &name) || or_prints && registry.c_functions.contains(&name) {
                 return true;
             }
             if let Some(f) = functions.get(&name[..]).filter(|_| seen.insert(name.clone())) {
@@ -157,7 +180,7 @@ impl<'a> Crashes<'a> {
                         callers.entry(callee.function().unwrap()).or_default().push(&f.name);
                     }
                     IrInst::AddFormat { parts, .. } => {
-                        for name in found.strings_called(parts) {
+                        for name in strings_called(registry, parts) {
                             match found.calm.get(name.as_str()) {
                                 Some(&name) => callers.entry(name).or_default().push(f.name.as_str()),
                                 None => open.push(f.name.as_str()),
@@ -177,18 +200,9 @@ impl<'a> Crashes<'a> {
         found
     }
 
-    /// The functions of the program that are called to show these parts.
-    fn strings_called(&self, parts: &[IrFormatPart]) -> Vec<String> {
-        let mut found = Vec::new();
-        for part in parts {
-            let Some((_, ty)) = part.value() else { continue };
-            for owner in self.registry.shown(ty) {
-                let string = self.registry.own_string(&owner).unwrap_or_default();
-                // The second version runs the same code.
-                found.push(format!("{owner}.{string}"));
-            }
-        }
-        found
+    /// Whether a function of the program that shows one of these parts can crash.
+    pub fn can_crash_in_parts(&self, parts: &[IrFormatPart]) -> bool {
+        strings_called(self.registry, parts).iter().any(|name| !self.calm.contains(name.as_str()))
     }
 
     /// The values in `f` that are there while something can crash.
@@ -282,9 +296,7 @@ impl<'a> Crashes<'a> {
                 _ => false,
             },
             IrInst::EqBehind { ty, .. } => own_equals(ty),
-            IrInst::AddFormat { parts, .. } => {
-                self.strings_called(parts).iter().any(|name| !self.calm.contains(name.as_str()))
-            }
+            IrInst::AddFormat { parts, .. } => self.can_crash_in_parts(parts),
             IrInst::ListContains { elem_ty, .. } | IrInst::ArrayContains { elem_ty, .. } => own_equals(elem_ty),
             IrInst::ListChange { op, list, .. } => *op == ListOp::Insert || is_checked(list),
             IrInst::AddrOf { place, .. }

@@ -709,6 +709,10 @@ struct CGenerator<'a> {
     active_drop_actions: HashMap<(BlockId, usize), DropAction>,
     /// Set if the program can start tasks, so that a crash closes what its task owns.
     crashes: Option<Crashes<'a>>,
+    /// For each function of the program that shows a value: whether it does nothing else, see `crashes::only_shows`.
+    only_show: RefCell<HashMap<String, bool>>,
+    /// True after a value that is printed was shown, until its line ends.
+    prints_shown: bool,
     /// Per-function locals whose address is taken (never tracked in `const_ints`).
     addr_taken: HashSet<LocalId>,
     /// Per-block known compile-time integer constants for safe constant-divisor `div`/`rem`.
@@ -869,6 +873,8 @@ impl<'a> CGenerator<'a> {
             fn_const_ints: HashMap::new(),
             active_drop_actions: HashMap::new(),
             crashes: crashes::starts_tasks(module, registry).then(|| Crashes::new(module, registry, check_overflow)),
+            only_show: RefCell::default(),
+            prints_shown: false,
             addr_taken: HashSet::new(),
             const_ints: HashMap::new(),
             list_const_counter: 0,
@@ -9304,13 +9310,25 @@ impl<'a> CGenerator<'a> {
                 }
             }
             IrInst::Print { args } => {
-                for (i, (id, ty)) in args.iter().enumerate() {
-                    if i > 0 {
-                        writeln!(self.out, "    putchar(' ');").unwrap();
-                    }
-                    self.emit_print_value(*id, ty);
+                if let [(text, _)] = args[..]
+                    && std::mem::take(&mut self.prints_shown)
+                {
+                    writeln!(self.out, "    kr_print_shown(v{text});").unwrap();
+                    return;
                 }
-                writeln!(self.out, "    putchar('\\n');").unwrap();
+                if args.is_empty() {
+                    writeln!(self.out, "    putchar('\\n');").unwrap();
+                }
+                if args.len() > 1 {
+                    writeln!(self.out, "    flockfile(stdout);").unwrap();
+                }
+                for (i, (id, ty)) in args.iter().enumerate() {
+                    let after = if i + 1 < args.len() { " " } else { "\\n" };
+                    self.emit_print_expr(&format!("v{id}"), ty, after);
+                }
+                if args.len() > 1 {
+                    writeln!(self.out, "    funlockfile(stdout);").unwrap();
+                }
             }
             IrInst::Format { dst, parts } if parts.is_empty() && self.declared_later.contains(dst) => {
                 writeln!(self.out, "    KR_UNUSED KrStr v{dst} = {{NULL, 0, 0}};").unwrap();
@@ -9721,21 +9739,28 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    fn emit_print_value(&mut self, id: LocalId, ty: &Type) {
-        self.emit_print_expr(&format!("v{id}"), ty);
-    }
-
     /// Adds the parts to the text behind the pointer `text` one after the other. None of them is a piece of that text.
     fn emit_show_parts(&mut self, text: LocalId, parts: &[IrFormatPart], printed: Printed) {
+        // A long line holds the output from its first part to its end. A function of the program that waits could then make
+        // the others wait too, and one that prints would do it in the middle of the line. So with those, and with C code,
+        // the whole line is made first.
+        let is_made_first = printed == Printed::Yes && !self.only_shows(parts);
         let prints = match printed {
-            Printed::No => "false".to_string(),
-            Printed::Yes => "true".to_string(),
+            Printed::Yes if !is_made_first => "true".to_string(),
+            Printed::No | Printed::Yes => "false".to_string(),
             Printed::If(local) => format!("v{local}"),
         };
+        self.prints_shown = printed == Printed::Yes && !is_made_first;
+        let can_crash = self.prints_shown && self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in_parts(parts));
         writeln!(self.out, "    {{ KrStr* to = v{text}; const bool prints = {prints}; (void)prints;").unwrap();
         match printed {
             Printed::No => {}
-            Printed::Yes => writeln!(self.out, "    kr_show_start(to);").unwrap(),
+            Printed::Yes => {
+                writeln!(self.out, "    kr_show_start(to);").unwrap();
+                if can_crash {
+                    writeln!(self.out, "    __attribute__((cleanup(kr_show_crashed))) bool crashes = true;").unwrap();
+                }
+            }
             Printed::If(_) => writeln!(self.out, "    kr_show_room(to, prints);").unwrap(),
         }
         for part in parts {
@@ -9754,7 +9779,18 @@ impl<'a> CGenerator<'a> {
                 }
             }
         }
+        if can_crash {
+            writeln!(self.out, "    crashes = false;").unwrap();
+        }
         writeln!(self.out, "    }}").unwrap();
+    }
+
+    /// Whether the functions of the program that show these parts do nothing else, see `crashes::only_shows`.
+    fn only_shows(&self, parts: &[IrFormatPart]) -> bool {
+        crashes::strings_called(self.registry, parts).into_iter().all(|name| {
+            let mut known = self.only_show.borrow_mut();
+            *known.entry(name).or_insert_with_key(|name| crashes::only_shows(self.module, self.registry, name))
+        })
     }
 
     /// The types that need a function to show them: the ones that the program shows, and what is inside of these.
@@ -9960,44 +9996,46 @@ impl<'a> CGenerator<'a> {
         writeln!(self.out, "    {call};").unwrap();
     }
 
-    fn emit_print_expr(&mut self, expr: &str, ty: &Type) {
+    /// Prints a value, and then `after`, which is a space or the end of the line.
+    fn emit_print_expr(&mut self, expr: &str, ty: &Type, after: &str) {
         match ty {
             Type::Int(IntType::I8 | IntType::I16 | IntType::I32 | IntType::I64 | IntType::Isize) => {
-                writeln!(self.out, "    kr_print_i64({expr});").unwrap();
+                writeln!(self.out, "    kr_print_i64({expr}, '{after}');").unwrap();
             }
             Type::Int(IntType::U8 | IntType::U16 | IntType::U32 | IntType::U64 | IntType::Usize) => {
-                writeln!(self.out, "    kr_print_u64({expr});").unwrap();
+                writeln!(self.out, "    kr_print_u64({expr}, '{after}');").unwrap();
             }
             Type::Int(IntType::I128) => {
-                writeln!(self.out, "    kr_print_i128({expr});").unwrap();
+                writeln!(self.out, "    kr_print_i128({expr}, '{after}');").unwrap();
             }
             Type::Int(IntType::U128) => {
-                writeln!(self.out, "    kr_print_u128({expr});").unwrap();
+                writeln!(self.out, "    kr_print_u128({expr}, '{after}');").unwrap();
             }
             Type::Float(FloatType::F32) => {
-                writeln!(self.out, "    kr_print_f32({expr});").unwrap();
+                writeln!(self.out, "    kr_print_f32({expr}, '{after}');").unwrap();
             }
             Type::Float(FloatType::F64) => {
-                writeln!(self.out, "    kr_print_f64({expr});").unwrap();
+                writeln!(self.out, "    kr_print_f64({expr}, '{after}');").unwrap();
             }
             Type::Char => {
-                writeln!(self.out, "    kr_print_char({expr});").unwrap();
+                writeln!(self.out, "    kr_print_char({expr}, '{after}');").unwrap();
             }
             Type::Bool => {
-                writeln!(self.out, "    kr_print_bool({expr});").unwrap();
+                writeln!(self.out, "    kr_print_bool({expr}, '{after}');").unwrap();
             }
             Type::Str => {
-                writeln!(self.out, "    kr_print_str({expr});").unwrap();
+                writeln!(self.out, "    kr_print_strview(kr_str_as_view(&({expr})), '{after}');").unwrap();
             }
             Type::StrView => {
-                writeln!(self.out, "    kr_print_strview({expr});").unwrap();
+                writeln!(self.out, "    kr_print_strview({expr}, '{after}');").unwrap();
             }
             Type::Ref { inner, .. } => {
-                self.emit_print_expr(&self.behind(ty, &format!("({expr})")), inner);
+                self.emit_print_expr(&self.behind(ty, &format!("({expr})")), inner, after);
             }
             _ => {
-                let name = escape_c_str(&name_in_brackets(ty));
-                writeln!(self.out, "    fputs(\"{name}\", stdout);").unwrap();
+                let name = name_in_brackets(ty);
+                let (literal, len) = (escape_c_str(&name), name.len());
+                writeln!(self.out, "    kr_print_strview(kr_strview_lit(\"{literal}\", {len}u), '{after}');").unwrap();
             }
         }
     }
@@ -12759,11 +12797,42 @@ KR_UNUSED static inline unsigned kr_shift_wide(kr_u128 bits, const KrAt* at) {
 pub(crate) static SHOW_HELPERS: &str = r#"
 #define KR_SHOW_MOST 4096u
 
+/* Whether this thread holds the output, because the first parts of a long line are written. Nothing waits or prints
+   until the end of the line, so the thread stays the same, and there is only one such line at a time. */
+static _Thread_local bool kr_show_holds;
+
+/* Writes this part of a line, and empties it. */
+KR_UNUSED KR_NOINLINE static void kr_show_out(KrStr* to) {
+    if (!kr_show_holds) flockfile(stdout);
+    kr_show_holds = true;
+    if (to->len > 0) fwrite(to->ptr, 1, to->len, stdout);
+    to->len = 0;
+}
+
+KR_UNUSED KR_NOINLINE static void kr_show_let_go(void) {
+    if (!kr_show_holds) return;
+    kr_show_holds = false;
+    funlockfile(stdout);
+}
+
+/* For the case that a function of the program crashes in the middle of the line. The next one starts on a line of its own. */
+KR_UNUSED KR_NOINLINE static void kr_show_stop(void) {
+    if (kr_show_holds) putc_unlocked('\n', stdout);
+    kr_show_let_go();
+}
+
+KR_UNUSED static inline void kr_show_crashed(const bool* crashes) {
+    if (KR_UNLIKELY(*crashes)) kr_show_stop();
+}
+
+/* Writes the last part of the line. */
+KR_UNUSED KR_NOINLINE static void kr_print_shown(KrStr s) {
+    kr_print_strview(kr_str_as_view(&s), '\n');
+    kr_show_let_go();
+}
+
 KR_UNUSED static inline void kr_show_room(KrStr* to, bool prints) {
-    if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) {
-        fwrite(to->ptr, 1, to->len, stdout);
-        to->len = 0;
-    }
+    if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) kr_show_out(to);
 }
 
 /* A line that is printed gets this much room at once. */
@@ -12777,8 +12846,7 @@ KR_UNUSED KR_NOINLINE static void kr_show_text(KrStr* to, const char* text, size
 
 KR_UNUSED static void kr_show_str(KrStr* to, KrStrView s, bool prints) {
     if (prints && KR_UNLIKELY(s.len >= KR_SHOW_MOST)) {
-        if (to->len > 0) fwrite(to->ptr, 1, to->len, stdout);
-        to->len = 0;
+        kr_show_out(to);
         fwrite(s.ptr, 1, s.len, stdout);
         return;
     }

@@ -2412,54 +2412,80 @@ KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) {
 "#,
     include_str!("runtime/floats.h"),
     r#"
-/* ---- Printing ---- */
+/* ---- Printing ----
+ *
+ * Each one writes a value together with what comes after it: a space, or the end of the line. So a line with one value
+ * goes out in one piece, also if other threads print at the same time. A line with several values holds the output with
+ * `flockfile` until it ends. */
 
-KR_UNUSED static void kr_print_u64(uint64_t v) {
-    uint8_t text[KR_FMT_MOST];
-    fwrite(text, 1, kr_fmt_u64(v, text), stdout);
+KR_UNUSED static void kr_print_u64(uint64_t v, char after) {
+    uint8_t text[KR_FMT_MOST + 1u];
+    size_t len = kr_fmt_u64(v, text);
+    text[len++] = (uint8_t)after;
+    fwrite(text, 1, len, stdout);
 }
 
-KR_UNUSED static void kr_print_i64(int64_t v) {
-    uint8_t text[KR_FMT_MOST];
-    fwrite(text, 1, kr_fmt_i64(v, text), stdout);
+KR_UNUSED static void kr_print_i64(int64_t v, char after) {
+    uint8_t text[KR_FMT_MOST + 1u];
+    size_t len = kr_fmt_i64(v, text);
+    text[len++] = (uint8_t)after;
+    fwrite(text, 1, len, stdout);
 }
 
-KR_UNUSED static void kr_print_u128(kr_u128 v) {
-    uint8_t text[KR_FMT_MOST];
-    fwrite(text, 1, kr_fmt_u128(v, text), stdout);
+KR_UNUSED static void kr_print_u128(kr_u128 v, char after) {
+    uint8_t text[KR_FMT_MOST + 1u];
+    size_t len = kr_fmt_u128(v, text);
+    text[len++] = (uint8_t)after;
+    fwrite(text, 1, len, stdout);
 }
 
-KR_UNUSED static void kr_print_i128(kr_i128 v) {
-    uint8_t text[KR_FMT_MOST];
-    fwrite(text, 1, kr_fmt_i128(v, text), stdout);
+KR_UNUSED static void kr_print_i128(kr_i128 v, char after) {
+    uint8_t text[KR_FMT_MOST + 1u];
+    size_t len = kr_fmt_i128(v, text);
+    text[len++] = (uint8_t)after;
+    fwrite(text, 1, len, stdout);
 }
 
-KR_UNUSED static void kr_print_f32(float v) {
-    uint8_t text[KR_FMT_MOST];
-    fwrite(text, 1, kr_fmt_f32(v, text), stdout);
+KR_UNUSED static void kr_print_f32(float v, char after) {
+    uint8_t text[KR_FMT_MOST + 1u];
+    size_t len = kr_fmt_f32(v, text);
+    text[len++] = (uint8_t)after;
+    fwrite(text, 1, len, stdout);
 }
 
-KR_UNUSED static void kr_print_f64(double v) {
-    uint8_t text[KR_FMT_MOST];
-    fwrite(text, 1, kr_fmt_f64(v, text), stdout);
+KR_UNUSED static void kr_print_f64(double v, char after) {
+    uint8_t text[KR_FMT_MOST + 1u];
+    size_t len = kr_fmt_f64(v, text);
+    text[len++] = (uint8_t)after;
+    fwrite(text, 1, len, stdout);
 }
 
-KR_UNUSED static void kr_print_char(uint32_t v) {
-    uint8_t text[KR_FMT_MOST];
-    fwrite(text, 1, kr_fmt_char(v, text), stdout);
+KR_UNUSED static void kr_print_char(uint32_t v, char after) {
+    uint8_t text[KR_FMT_MOST + 1u];
+    size_t len = kr_fmt_char(v, text);
+    text[len++] = (uint8_t)after;
+    fwrite(text, 1, len, stdout);
 }
 
-KR_UNUSED static void kr_print_bool(bool v) {
-    uint8_t text[KR_FMT_MOST];
-    fwrite(text, 1, kr_fmt_bool(v, text), stdout);
+KR_UNUSED static void kr_print_bool(bool v, char after) {
+    uint8_t text[KR_FMT_MOST + 1u];
+    size_t len = kr_fmt_bool(v, text);
+    text[len++] = (uint8_t)after;
+    fwrite(text, 1, len, stdout);
 }
 
-KR_UNUSED static inline void kr_print_strview(KrStrView v) {
-    if (v.len > 0) fwrite(v.ptr, 1, v.len, stdout);
-}
-
-KR_UNUSED static inline void kr_print_str(KrStr s) {
-    if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout);
+KR_UNUSED KR_NOINLINE static void kr_print_strview(KrStrView v, char after) {
+    uint8_t text[512];
+    if (KR_LIKELY(v.len < sizeof(text))) {
+        if (v.len > 0) memcpy(text, v.ptr, v.len);
+        text[v.len] = (uint8_t)after;
+        fwrite(text, 1, v.len + 1u, stdout);
+        return;
+    }
+    flockfile(stdout);
+    fwrite(v.ptr, 1, v.len, stdout);
+    putc_unlocked(after, stdout);
+    funlockfile(stdout);
 }
 "#
 );

@@ -20,6 +20,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **Constants of C**: an `extern "C"` block can declare them, also macros and the values of an `enum`: `const SDL_INIT_VIDEO: u32`. The value comes from the header in every build, so nobody has to copy it. If the type doesn't fit, the message says which one does.
 - **Constants as arms of a `when`**: `when key { KEY_LEFT { left() } KEY_RIGHT { right() } _ {} }`, with constants of Kraken and of C. A name that isn't a constant is an error, and never a new variable.
 - C can call functions of Kraken: `fn atexit(f: fn()) -> i32` in an `extern "C"` block takes the name of a function, or a closure that uses nothing from outside. `&fn(..)` is for a function that C only calls during the call, such as the one for `qsort`. clang compares both with the header.
+- A line of `print` goes out in one piece, with its end, also if many tasks print at the same time. Before, lines could get into each other, such as `1234512345`. This also holds for several values, for long lists, and for a type whose `string` prints something itself, which now comes before the line. Long texts of `os.eprint` stay whole in a pipe as well.
 
 ## 0.3.0
 
