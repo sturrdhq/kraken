@@ -1,0 +1,161 @@
+error: `MOST` is 18446744073709551615 in C, and that doesn't fit in `i64`
+ --> main.kr:2:17
+  |
+2 |     const MOST: i64
+  |                 ^^^
+  = help: write `const MOST: u64`
+
+error: `LEAST` is -9223372036854775808 in C, and that doesn't fit in `u64`
+ --> main.kr:3:18
+  |
+3 |     const LEAST: u64
+  |                  ^^^
+  = help: write `const LEAST: i64`
+
+error: `LETTER` is a number in C, with the type `int`
+ --> main.kr:4:19
+  |
+4 |     const LETTER: &str
+  |                   ^^^^
+  = help: write `const LETTER: i32`, or the type that fits
+
+error: `HELLO` is a text in C
+ --> main.kr:5:18
+  |
+5 |     const HELLO: i32
+  |                  ^^^
+  = help: write `const HELLO: &str`
+
+error: the text of `NOT_UTF8` isn't UTF-8
+ --> main.kr:6:21
+  |
+6 |     const NOT_UTF8: &str
+  |                     ^^^^
+  = help: write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `WIDE` has the type `unsigned short[4]` in C, so it can't be a constant here
+ --> main.kr:7:11
+  |
+7 |     const WIDE: &str
+  |           ^^^^
+  = help: write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `LETTERS` has the type `const char[4]` in C, so it can't be a constant here
+ --> main.kr:8:11
+  |
+8 |     const LETTERS: &str
+  |           ^^^^^^^
+  = help: write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `THREE` is 3 in C, but its type here is `bool`
+ --> main.kr:9:18
+  |
+9 |     const THREE: bool
+  |                  ^^^^
+  = help: write `const THREE: i32`
+
+error: `HALF` is 0.5 in C, but its type here is `i32`
+  --> main.kr:10:17
+   |
+10 |     const HALF: i32
+   |                 ^^^
+   = help: write `const HALF: f32`
+
+error: `TENTH` is 0.1 in C, and `f32` can't hold that exactly
+  --> main.kr:11:18
+   |
+11 |     const TENTH: f32
+   |                  ^^^
+   = help: write `const TENTH: f64`
+
+error: `M_PI` is 3.141592653589793 in C, and `f32` can't hold that exactly
+  --> main.kr:12:17
+   |
+12 |     const M_PI: f32
+   |                 ^^^
+   = help: write `const M_PI: f64`
+
+error: `POINTER` has the type `void *` in C, so it can't be a constant here
+  --> main.kr:13:11
+   |
+13 |     const POINTER: u64
+   |           ^^^^^^^
+   = help: write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `EMPTY` isn't a value in C
+  --> main.kr:14:11
+   |
+14 |     const EMPTY: i32
+   |           ^^^^^
+   = note: clang: expected expression
+
+error: `SIZE` is more than one value in C
+  --> main.kr:15:11
+   |
+15 |     const SIZE: i32
+   |           ^^^^
+   = help: write a small C function that gives one of them, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `SEMICOLON` isn't a value in C
+  --> main.kr:16:11
+   |
+16 |     const SEMICOLON: i32
+   |           ^^^^^^^^^
+   = note: clang: unexpected ';' before ')'
+
+error: C has no constant `TWICE` in "constants.h"
+  --> main.kr:17:11
+   |
+17 |     const TWICE: i32
+   |           ^^^^^
+   = help: check its name, and which header the C documentation names for it
+
+error: `SMALL` is -128 in C, and that doesn't fit in `u8`
+  --> main.kr:18:18
+   |
+18 |     const SMALL: u8
+   |                  ^^
+   = help: write `const SMALL: i32`
+
+error: `BLUE` is -2 in C, and that doesn't fit in `u32`
+  --> main.kr:19:17
+   |
+19 |     const BLUE: u32
+   |                 ^^^
+   = help: write `const BLUE: i32`
+
+error: the value of `OUTSIDE` is only known in C while the program runs
+  --> main.kr:20:11
+   |
+20 |     const OUTSIDE: i32
+   |           ^^^^^^^
+   = help: write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: the value of `errno` is only known in C while the program runs
+  --> main.kr:21:11
+   |
+21 |     const errno: i32
+   |           ^^^^^
+   = help: write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: C has no constant `GREN` in "constants.h"
+  --> main.kr:22:11
+   |
+22 |     const GREN: i32
+   |           ^^^^
+   = help: did you mean `GREEN`?
+
+error: `FIXED` is 9 in C, but its type here is `f64`
+  --> main.kr:23:18
+   |
+23 |     const FIXED: f64
+   |                  ^^^
+   = help: write `const FIXED: i32`
+
+error: `twice` has the type `int (int)` in C, so it can't be a constant here
+  --> main.kr:24:11
+   |
+24 |     const twice: i64
+   |           ^^^^^
+   = help: write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names
+

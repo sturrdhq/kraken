@@ -66,7 +66,7 @@ impl<'a> Repair<'a> {
     fn each_around(&self, at: Span, look: &mut dyn FnMut(Node<'a>)) {
         for item in &self.program.items {
             match item {
-                Item::Const(c) if has(c.span, at) => in_expr(&c.value, look),
+                Item::Const(c) if has(c.span, at) => c.value.iter().for_each(|value| in_expr(value, look)),
                 Item::Test(t) if has(t.span, at) => in_block(&t.body, look),
                 _ => {}
             }

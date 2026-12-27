@@ -1,0 +1,2 @@
+pub const TOP: i32 = 90
+pub const NAME: &str = "kraken"
