@@ -43,4 +43,4 @@ A request can have 448 KB, 32 KB of headers, and 15 seconds to arrive. The JSON 
 - **The disk during a compile job.** A compiler that was taken over could write many files of 32 MB in 10 seconds. The folder is deleted afterwards. The server doesn't look at the free space.
 - **`KRAKEN_SANDBOX` has to be set.** Without it, programs run without a sandbox, which is for a developer's own computer. The image sets it.
 - **The checksums of the downloads come from the same server as the downloads.** They find a broken download, but not a server that somebody has taken over. There is no signature.
-- **The log has the path of each request**, so also the names of shared programs. It has the address of the proxy, and not of the visitor. The database only has a hash of it, which can't be turned back.
+- **The log has the path of each request**, so also the names of shared programs. It has the address of the proxy, and not of the visitor. The database only has a hash of it, which can't be turned back. If the compiler crashes with a program, the log has the place in the compiler, and nothing of the program.

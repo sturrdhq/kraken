@@ -10,6 +10,14 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - After a crash, the message lists the functions that led there, each with file, line and column, in debug and in release: `called by receipt at src/main.kr:21:12`.
 
+## 0.2.1
+
+- `Deque` and `BTreeMap` are faster and need less memory: a `Deque` of a million numbers takes 9 MB instead of 17. `insert` and `remove` on a list are faster when only a few items move.
+
+### Repaired
+
+- A function or a C pointer alone in formatted text, such as `f"{handler}"`, crashed the compiler. It shows `<fn>` now, as `print` does.
+
 ## 0.2.0
 
 Everything since 24 December 2026, the first day of today's language in git. Before that, there was only 0.1.0.

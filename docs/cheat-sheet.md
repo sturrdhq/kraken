@@ -41,6 +41,7 @@ The language on one page. Every part links to its details.
 | `trait Area { fn area(&self) -> float }` | A function that several types can have | [Traits](ref-traits.md) |
 | `impl Area for Shape { }` | The code of a trait for one type | [Traits](ref-traits.md) |
 | `struct Stack[T] { items: [T] }` | Works with any type | [Generics](ref-generics.md) |
+| `impl Debug for Shape { }` | How `print` and `f"{x}"` show a type | [Traits](ref-traits.md#debug) |
 | `fn total[T: Area](xs: &[T])` | Works with every type that has the trait | [Traits](ref-traits.md#in-generic-code) |
 
 ## Control flow

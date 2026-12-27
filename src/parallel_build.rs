@@ -1159,6 +1159,15 @@ typedef unsigned __int128 kr_u128;
 #define KR_NEVER kr_fatal("unreachable")
 #define KR_KEEP_BRANCH ((void)0)
 #endif
+/* Fills `count` slots of a `Deque` that are empty with junk, so that reading one by mistake shows. Only without `-O`, or
+ * with `-DKR_JUNK_IN_SLOTS` for tests. */
+#if !defined(__OPTIMIZE__) || defined(KR_JUNK_IN_SLOTS)
+#define KR_EMPTIED(slots, count) memset((slots), 0xAA, (count) * sizeof *(slots))
+#define KR_EXPECTS_EMPTY(is_empty) do { if (!(is_empty)) kr_fatal("a slot isn't empty"); } while (0)
+#else
+#define KR_EMPTIED(slots, count) ((void)0)
+#define KR_EXPECTS_EMPTY(is_empty) ((void)0)
+#endif
 /* `(KrOpt_x){true, value}` where a `KrOpt_x` has no `is_some` would put `true` into the value. */
 #if defined(__clang__)
 #pragma clang diagnostic error "-Wexcess-initializers"

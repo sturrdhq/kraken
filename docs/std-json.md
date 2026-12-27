@@ -33,6 +33,7 @@ fn main() {
 | Type | In JSON |
 | :--- | :--- |
 | A struct | An object, with the fields in their order |
+| An enum | [Text, or an object](#enums) |
 | `[T]`, `[T; 3]` | An array |
 | `[str: T]`, `[int: T]` | An object. Its members have no fixed order |
 | [`Deque`](std-collections.md#deque), [`Set`](std-collections.md#set) | An array. A `Set` has no fixed order |
@@ -44,7 +45,48 @@ fn main() {
 
 They can be combined in any way. A pointer such as `&str` can be written, but not read.
 
-An enum needs [code of its own](#a-form-of-its-own) for now. Functions can't have JSON. The compiler says which field is the problem.
+Functions can't have JSON. The compiler says which field is the problem.
+
+## Enums
+
+An enum without values is a text. If one of the variants has values, each variant is an object with a `type`:
+
+```kraken
+import "std/json"
+
+enum Light { Red, Green }
+
+enum Shape {
+    Circle(r: float)
+    Num(int)
+    Pair(int, str)
+    Empty
+}
+
+fn main() {
+    print(json.stringify(&[Light.Red, Light.Green]))
+    for shape in [Shape.Circle(r: 1.5), Shape.Num(5), Shape.Pair(1, str("a")), Shape.Empty] {
+        print(json.stringify(&shape))
+    }
+    let shape: Shape = json.parse("{\"type\": \"Circle\", \"r\": 2}") else err {
+        print(err.to_text())
+        return
+    }
+    print(shape)
+}
+//> ["Red","Green"]
+//> {"type":"Circle","r":1.5}
+//> {"type":"Num","value":5}
+//> {"type":"Pair","value":[1,"a"]}
+//> {"type":"Empty"}
+//> Circle(2)
+```
+
+- Values with names are members of the object. Without names, they are in `value`: one as it is, several as an array.
+- Reading takes both forms for every enum, `"Empty"` and `{"type": "Empty"}`. So a program can still read its old files when a variant gets its first value.
+- `type` can stand anywhere in the object. It is fastest at the beginning, where `stringify` writes it.
+- A variant can have [another name](#other-names-and-fields-that-arent-always-written) in JSON: `"Circle": [Field.Name("circle")]`. The values in it always have their own names.
+- A value in a variant can't be called `type`. For another form, such as `kind` instead of `type`, write [`encode` and `decode`](#a-form-of-its-own).
 
 ## Reading is strict
 
@@ -178,7 +220,7 @@ fn main() {
 - Both count everywhere: in a field, a list, a map and an optional.
 - It costs the call of the function, and nothing else.
 
-This is also the way for an enum:
+An enum can have a form of its own too:
 
 ```kraken
 import Codable from "std/json"
@@ -199,8 +241,8 @@ impl Codable for State {
 
     fn decode(text: &str) -> State fails str {
         if text == "open" { return State.Open }
-        if text.starts_with("late ") {
-            let days = text[5..].parse_int() else { fail str("no number after `late`") }
+        if let rest = text.strip_prefix("late ") {
+            let days = rest.parse_int() else { fail str("no number after `late`") }
             return State.Late(days)
         }
         fail f"`{text}` is no state"
@@ -383,6 +425,8 @@ It follows RFC 8259, so there are no comments and no comma after the last value.
 - A field that is missing is an error, unless it is a `T?`. Then it is `none`, and so is `null`.
 - A name that is there twice is an error.
 - A number has to fit the type of the field. `7.0` is a whole number, and `7.5` is not.
+
+A variant of an enum is `"Red"` or `{"type": "Circle", "r": 1.5}`, with `type` anywhere in the object.
 
 These are refused as well, because no type can hold them or to protect the program:
 - more than 128 arrays and objects inside each other
@@ -694,7 +738,8 @@ impl Codable for User {
 }
 ```
 
-The fields that aren't in the list are read and written as usual.
+The fields that aren't in the list are read and written as usual. For an enum, the names in the list are the variants,
+and `Name` is the only flag: `"Circle": [Field.Name("circle")]`.
 
 A type that is something else in JSON has `encode` and `decode` instead of `fields`:
 
