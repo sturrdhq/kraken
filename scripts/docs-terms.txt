@@ -92,6 +92,8 @@ search foreach, loop, for each, iterate, enumerate -> ref-loops.html
 search iterator, generator -> ref-iterators.html
 search lambda, closure, callback, anonymous function, function pointer -> ref-function-types.html
 search template, type parameter, generic -> ref-generics.html
+Debug = ref-traits.html#debug
+search tostring, to string, stringer, display, repr, print a struct, custom print, __str__, fmt -> ref-traits.html#debug
 search trait bound, bounds, constraint, constraints, type constraint, where clause, concept -> ref-traits.html#in-generic-code
 search serialize, deserialize, serialise, serde, marshal, unmarshal, json tag, encode json, decode json -> std-json.html
 search custom json, marshaljson, json enum, enum as json, date in json -> std-json.html#a-form-of-its-own
