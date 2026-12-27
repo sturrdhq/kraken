@@ -6556,14 +6556,19 @@ impl<'a> FnLowerer<'a> {
     fn lower_closure_for_c(&mut self, function: &Expr, wanted: &Type, data: usize) -> Option<(LocalId, LocalId)> {
         let (mutable, f) = wanted.as_closure()?;
         let own = f.without_data(data);
-        let ty = Type::make_ref(mutable, Type::Fn(Box::new(own.clone())));
-        let closure = self.lower_expr(function, Some(&ty))?;
-        let closure = self.coerce_if_needed(closure, &ty);
+        let of = |mutable| Type::make_ref(mutable, Type::Fn(Box::new(own.clone())));
+        let given = self.lower_expr(function, Some(&of(mutable)))?;
+        // C can want one that changes something, and get one that only reads.
+        let can_change = |ty: &Type| matches!(ty, Type::Ref { mutable: true, .. });
+        let known = self.registry.expr_types.get(&self.key).and_then(|types| types.get(&function.span));
+        let ty = of(mutable && can_change(&self.locals[given].ty) && known.is_none_or(can_change));
         // Which code it runs is known if it is made right here.
-        let made = match self.blocks[self.cur_bb].insts.last() {
+        let made = |me: &Self, closure| match me.blocks[me.cur_bb].insts.last() {
             Some(IrInst::MakeClosure { dst, function, .. }) if *dst == closure => Some(function.clone()),
             _ => None,
         };
+        let closure = if made(self, given).is_some() { given } else { self.coerce_if_needed(given, &ty) };
+        let made = made(self, closure);
         let way = match &made {
             Some(function) => format!("{function}{FOR_C}"),
             None => format!("{ty}{FOR_C} with {data}"),

@@ -1379,7 +1379,7 @@ fn main() {
   }
   ```
 
-  The rules are the ones for every closure: with `&mut fn(..)` it can change variables, with `&fn(..)` only read them. If C calls one that can change something again while it still runs, that is a panic. C can't keep a closure with `data` yet.
+  The rules are the ones for every closure: with `&mut fn(..)` it can change variables, with `&fn(..)` only read them. If C calls one that changes variables again while it still runs, that is a panic. One that only reads can run again, and what is behind a `Mutex` can be changed by it. C can't keep a closure with `data` yet.
 - **What C can give:** numbers, `bool`, C pointers, and `&T` or `&mut T`, with a `?` if it can be null. If C gives null for a type without a `?`, that is a panic. So is the same address for two parameters if one of them is a `&mut`.
 - **A panic ends the whole program**, also in a task, because C can't clean up. `sync.catch_panic` inside of the function catches it before it gets to C. For the same reason, the function can't have `fails`.
 - **The function can do everything that others can**, also start tasks and wait for them, on a thread that Kraken didn't start as well. A task that waits in there keeps its thread, because C has to go on in the same one. If 256 tasks do that at the same time, the others have to wait, and the program says so.

@@ -137,6 +137,100 @@ fn main() {
     assert!(wrong.starts_with("kraken panic: C called closure 2 in main again while it still runs\n"), "{wrong}");
 }
 
+/// What only reads can run again, also if a lock lets it change something.
+#[test]
+fn a_closure_that_only_reads_runs_again() {
+    let main = r#"
+fn deeper(depth: i32) -> i32 { return once_more(depth) }
+
+fn pass_on(f: &fn(i32) -> i32) -> i32 { return again(f) }
+
+fn lengths[T](xs: &[T]) -> i32 { return again(|depth| once_more(depth) + xs.len() as i32) }
+
+fn main() {
+    let name = str("a name")
+    let seen = sync.mutex(0)
+    print(again(|depth| {
+        seen.update(|n| *n += name.len() as int)
+        return once_more(depth)
+    }))
+    seen.update(|n| print(*n))
+    print(again(deeper), again(|depth| once_more(depth)))
+    print(pass_on(|depth| once_more(depth) + name.len() as i32))
+    print(lengths(&[1, 2]), lengths(&["a"]))
+    let kept: fn(i32) -> i32 = |depth| once_more(depth) + name.len() as i32
+    print(again(&kept))
+}
+"#;
+    let (code, printed, wrong) = run(main);
+    assert_eq!((code, &printed[..], &wrong[..]), (Some(0), "3\n24\n3 3\n27\n11 7\n27\n", ""));
+}
+
+/// Whatever is between C and the closure, it can't change something twice at a time.
+#[test]
+fn no_way_leads_around_the_check() {
+    let passed_on = r#"
+fn pass_on(f: &mut fn(i32) -> i32) -> i32 { return again(|depth| f(depth)) }
+
+fn main() {
+    let mut xs = [1, 2, 3]
+    pass_on(|depth| {
+        for x in &mut xs { *x += once_more(depth) as int }
+        xs.clear()
+        return depth
+    })
+    print(xs)
+}
+"#;
+    let in_a_field = r#"
+struct Window {
+    xs: [int]
+
+    fn run(&mut self) {
+        again(|depth| {
+            for x in &mut self.xs { *x += once_more(depth) as int }
+            self.xs.clear()
+            return depth
+        })
+    }
+}
+
+fn main() {
+    let mut window = Window(xs: [1, 2])
+    window.run()
+}
+"#;
+    let closes = r#"
+struct Calls {
+    n: i32
+
+    auto fn close(self) { once_more(self.n) }
+}
+
+fn main() {
+    let mut xs = [1, 2, 3]
+    again(|depth| {
+        for x in &mut xs {
+            let calls = Calls(n: depth)
+            *x += 1
+        }
+        xs.clear()
+        return depth
+    })
+    print(xs)
+}
+"#;
+    thread::scope(|scope| {
+        for main in [passed_on, in_a_field, closes] {
+            scope.spawn(move || {
+                let (code, printed, wrong) = run(main);
+                assert!(code != Some(0) && printed.is_empty(), "{main}{printed}");
+                assert!(wrong.contains(" again while it still runs\n"), "{wrong}");
+            });
+        }
+    });
+}
+
 #[test]
 fn the_header_says_what_a_function_gets() {
     let project = Project::new(WRONG);
