@@ -574,6 +574,9 @@ fn servers_that_are_no_help() {
     said.says(&["could not get github.com/ada/colors 1.4.0: fatal: no"]);
     assert!(said.err.len() < 1000, "{}", said.err.len());
 
+    on_fetch("echo \"fatal: could not read Username for 'https://github.com': terminal prompts disabled\" >&2; exit 128");
+    computer.kraken("add").says(&["nobody can read a repository there without a password (for a private one, write `ssh://git@github.com/ada/colors`)"]);
+
     // Ctrl-C also stops what git has started, and that is in no terminal that could ask for a password.
     let top = computer.0.display();
     on_fetch(&format!("(sleep 3; touch '{top}/still-there') & (: < /dev/tty) 2> /dev/null && touch '{top}/terminal'; touch '{top}/started'; sleep 30"));

@@ -167,6 +167,11 @@ impl Fetched<'_> {
 }
 
 fn cannot(address: &Address, version: &Version, why: &str) -> Problem {
+    // Servers don't say if a repository is private or not there, so git wants to ask for a name.
+    if address.ssh_user.is_none() && why.contains("terminal prompts disabled") {
+        let private = format!("for a private one, write `ssh://git@{address}`");
+        return Problem::Other(format!("could not get {address} {version}: nobody can read a repository there without a password ({private})"));
+    }
     Problem::Other(format!("could not get {address} {version}: {why}"))
 }
 
@@ -373,7 +378,9 @@ fn said_by_git(errors: &[u8], signal: Option<i32>) -> String {
     let clean = |line: &str| line.chars().filter(|c| !c.is_control() && !is_hidden(*c)).take(300).collect::<String>();
     // Each step of the progress ends with `\r`, so only the last one is there.
     let lines = text.lines().filter_map(|line| line.rsplit('\r').find(|part| !part.trim().is_empty())).map(clean);
-    let is_error = |line: &String| ["fatal:", "error:", "ERROR:", "ssh:"].iter().any(|start| line.starts_with(start));
+    let is_error = |line: &String| {
+        ["fatal:", "error:", "ERROR:", "ssh:", "Host key"].iter().any(|start| line.starts_with(start)) || line.contains("Permission denied")
+    };
     let lines: Vec<String> = lines.filter(|line| !line.trim().is_empty()).collect();
     let mut errors: Vec<&String> = lines.iter().filter(|line| is_error(line)).collect();
     if errors.is_empty() {
@@ -409,6 +416,8 @@ mod tests {
         let run = |script: &str, most, longest| run_for(sh(script), &folder, b"in\n", most, short, longest);
         assert_eq!(run("cat; echo out; echo no >&2", 100, LONGEST), Ok(b"in\nout\n".to_vec()));
         assert_eq!(run("echo 'fatal: no\u{1b}[2J \u{202e}such' >&2; exit 3", 100, LONGEST), Err("fatal: no[2J such".to_string()));
+        let said = run("echo 'Warning: x\nHost key verification failed.\nfatal: no' >&2; exit 3", 1000, LONGEST);
+        assert_eq!(said, Err("Host key verification failed.\n  fatal: no".to_string()));
         assert_eq!(run("sleep 30", 100, LONGEST), Err("nothing came for 0 seconds".to_string()));
         assert_eq!(run("while :; do echo .; sleep 0.05; done", 1_000_000, short * 2), Err("it took more than 0 minutes".to_string()));
         assert_eq!(run("yes", 1000, LONGEST), Err("it is too large".to_string()));
