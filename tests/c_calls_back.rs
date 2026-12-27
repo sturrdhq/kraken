@@ -196,13 +196,16 @@ fn main() {
 fn what_c_gives_is_checked() {
     let (code, _, wrong) = run("\nfn main() { print(nothing(|place| *place)) }\n");
     assert!(
-        code != Some(0) && wrong.starts_with("kraken panic: C gave null for `place`, but its type has no `?`\n"),
+        code != Some(0)
+            && wrong
+                .starts_with("kraken panic: C gave null for `place` in closure 1 in main, but its type has no `?`\n"),
         "{wrong}"
     );
 
     let add = "|a, b| { *a += *b }";
     let (code, _, wrong) = run(&format!("\nfn main() {{ print(two({add}, true)) }}\n"));
-    let start = "kraken panic: C gave the same value for `a` and `b`, and one of them can change it\n";
+    let start =
+        "kraken panic: C gave the same value for `a` and `b` in closure 1 in main, and one of them can change it\n";
     assert!(code != Some(0) && wrong.starts_with(start), "{wrong}");
 }
 
@@ -305,4 +308,68 @@ fn main() {
 }
 ";
     must_print(main, "main ends\n1000 value 999 is long enough for a block of memory\n2 5\n");
+}
+
+/// Builds the C code of a program and the library with one of clang's checkers, and runs it. `kraken build` makes the small
+/// C functions between both, so they are written by hand here.
+fn check_with(checker: &str, main: &str) {
+    let project = Project::new(&format!("{DECLARED}{main}"));
+    let (code, made, wrong) = project.kraken(&["emit-c", "src/main.kr"]);
+    assert_eq!(code, Some(0), "{wrong}");
+    let small = "
+#include \"calls.h\"
+void kr_g_____c0_K_Kcall__now(void* f) { call_now((plain)f); }
+void kr_g_____c0_K_Kcall__often(void* f, int32_t n) { call_often((plain)f, n); }
+void kr_g_____c0_K_Kon__threads(void* f, int32_t n) { on_threads((plain)f, n); }
+";
+    let at = |file: &str| project.0.join(file);
+    fs::write(at("main.c"), made + small).expect("the C code");
+    let mut clang = Command::new("clang");
+    clang.args(["-std=c11", "-fwrapv", "-w", "-O1", "-g", "-fexceptions", "-fno-sanitize-recover=all"]);
+    clang.arg(format!("-fsanitize={checker}")).arg("-I").arg(at("c")).arg(at("main.c")).arg(at("c/calls.c"));
+    let built = clang.arg("-o").arg(at("main")).args(["-lm", "-pthread"]).output().expect("clang");
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    let ran = Command::new(at("main")).env("ASAN_OPTIONS", "detect_leaks=0").output().expect("the program");
+    let wrong = text(&ran.stderr);
+    assert!(ran.status.success() && wrong.is_empty() && text(&ran.stdout) == "done\n", "{checker}: {wrong}");
+}
+
+/// The threads that C starts use the same memory, locks and tasks as the rest of the program.
+#[test]
+fn threads_of_c_and_tasks_work_together() {
+    let main = "
+fn works() {
+    let mut all: [str] = []
+    for i in 0..200 { all.push(f\"text {i} is long enough for a block\") }
+    let numbers = sync.channel[usize](1)
+    let sender = numbers.sender
+    let task = sync.spawn(|| {
+        sender.send(all.len())
+        return all
+    })
+    let count = sync.mutex(numbers.receiver.recv() else 0)
+    count.update(|n| { *n += task.wait().len() })
+    if count.with_lock(|n| *n) != 400 { print(\"never here\") }
+}
+
+fn main() {
+    call_often(works, 3)
+    let mut tasks: [sync.Task[int]] = []
+    for _ in 0..20 {
+        tasks.push(sync.spawn(|| {
+            call_now(works)
+            call_often(works, 2)
+            on_threads(works, 2)
+            return 1
+        }))
+    }
+    on_threads(works, 8)
+    if sync.wait_each(tasks).len() == 20 { print(\"done\") }
+}
+";
+    thread::scope(|scope| {
+        for checker in ["address,undefined", "thread"] {
+            scope.spawn(move || check_with(checker, main));
+        }
+    });
 }

@@ -10345,9 +10345,16 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         // C can give the same pointer twice, so nothing here may count on it.
         let sig = self.fn_sig_string(f).replace("* restrict v", "* v");
         writeln!(self.out, "{sig} {{").unwrap();
+        let called = f.blocks[0].insts.iter().find_map(|inst| match inst {
+            IrInst::Call { callee, .. } => callee.function(),
+            _ => None,
+        });
+        let called = called.expect("it calls a function");
+        let shown = calls::shown_name(called, |test| self.module.tests.get(test).map(|test| &test.name[..]));
+        let shown = escape_c_str(&shown);
         for (id, name, ty) in &f.params {
             if matches!(ty, Type::Ref { .. } | Type::CPtr { .. }) {
-                let message = format!("C gave null for `{name}`, but its type has no `?`");
+                let message = format!("C gave null for `{name}` in {shown}, but its type has no `?`");
                 writeln!(self.out, "    if (KR_UNLIKELY(v{id} == NULL)) kr_fatal(\"{message}\");").unwrap();
             }
         }
@@ -10361,8 +10368,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             .collect();
         for (i, (a, first, changes)) in pointers.iter().enumerate() {
             for (b, second, _) in pointers[i + 1..].iter().filter(|(_, _, other)| *changes || *other) {
-                let message =
-                    format!("C gave the same value for `{first}` and `{second}`, and one of them can change it");
+                let both = format!("`{first}` and `{second}` in {shown}");
+                let message = format!("C gave the same value for {both}, and one of them can change it");
                 let part = |a, b| format!("(uintptr_t)v{a} < (uintptr_t)v{b} + sizeof(*v{b})");
                 let test = format!("v{a} != NULL && {} && {}", part(a, b), part(b, a));
                 writeln!(self.out, "    if (KR_UNLIKELY({test})) kr_fatal(\"{message}\");").unwrap();
@@ -10370,11 +10377,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         }
         let has_edge = self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in(f, &[0]));
         let given: Vec<String> = f.params.iter().map(|(id, _, _)| format!("v{id}")).collect();
-        let called = f.blocks[0].insts.iter().find_map(|inst| match inst {
-            IrInst::Call { callee, .. } => callee.function(),
-            _ => None,
-        });
-        let cname = c_fn_name(called.expect("it calls a function"));
+        let cname = c_fn_name(called);
         let call = format!("{}{cname}({})", calls::mark(1), given.join(", "));
         let (put, back) = match &f.return_type {
             Type::Void => (String::new(), ""),
