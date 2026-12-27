@@ -93,7 +93,8 @@ pub fn must_be_refused(file: &str, at_least: usize) {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
-/// Runs a program, and gives what it prints and how many blocks of memory it still has when it ends.
+/// Runs a program with the address checker, and gives what it prints and how many blocks of memory it still has when it ends.
+/// The checker can't see everything in optimized code: clang leaves out what uses a freed block.
 pub fn blocks_left(code: &str) -> (String, i64) {
     let source = Source::new("blocks", code);
     let made = source.kraken(&["emit-c"]);
@@ -102,12 +103,14 @@ pub fn blocks_left(code: &str) -> (String, i64) {
     fs::write(at("main.c"), &made.stdout).expect("the C code");
     fs::write(at("count.h"), COUNT_BLOCKS).expect("the counter");
     let mut clang = Command::new("clang");
-    clang.args(["-std=c11", "-fwrapv", "-w", "-O1", "-fexceptions", "-DKR_PLAIN_MALLOC", "-include"]).arg(at("count.h")).arg(at("main.c"));
+    clang.args(["-std=c11", "-fwrapv", "-w", "-O0", "-g", "-fexceptions", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]);
+    clang.args(["-DKR_PLAIN_MALLOC", "-include"]).arg(at("count.h")).arg(at("main.c"));
     let built = clang.arg("-o").arg(at("main")).args(["-lm", "-pthread"]).output().expect("clang");
     assert!(built.status.success(), "{}", text(&built.stderr));
-    let ran = Command::new(at("main")).output().expect("the program");
-    let blocks = text(&ran.stderr);
-    (text(&ran.stdout), blocks.lines().last().and_then(|line| line.parse().ok()).expect("the number of blocks"))
+    let ran = Command::new(at("main")).env("ASAN_OPTIONS", "detect_leaks=0").output().expect("the program");
+    let said = text(&ran.stderr);
+    let blocks = said.lines().last().and_then(|line| line.parse().ok());
+    (text(&ran.stdout), blocks.unwrap_or_else(|| panic!("no number of blocks:\n{said}")))
 }
 
 /// Goes in front of a program, which then prints at its end how many blocks it didn't free.

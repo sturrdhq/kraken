@@ -394,12 +394,16 @@ fn work(n: int) -> int {
     return f(n)
 }
 
+fn reader(n: int) -> (fn(int) -> int) {
+    let loud = Loud(n: n)
+    let list = [2]
+    return |x| number(&loud) + list[x]
+}
+
 fn main() {
     print(sync.catch_panic(work, 0) else -1)
     print(sync.catch_panic(work, 1) else -1)
-    let loud = Loud(n: 7)
-    let list = [2]
-    print(sync.catch_panic(|x: int| number(&loud) + list[x], 3) else -1)
+    print(sync.catch_panic(reader(7), 3) else -1)
 }
 //> close 0
 //> 1
@@ -830,3 +834,17 @@ fn main() {
     print(f, [f, f], f"{f}")
 }
 //> <fn> [<fn>, <fn>] <fn>
+
+=== a_text_of_the_program_goes_to_a_task
+import "std/sync"
+
+fn main() {
+    let title = "Notes"
+    let more = f"{1}"
+    let f: fn() -> &str = || more.len() > 0 ? title : "none"
+    let g: fn() -> &str = || f()
+    print(f(), g())
+    print(sync.spawn(g).wait())
+}
+//> Notes Notes
+//> Notes

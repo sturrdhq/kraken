@@ -671,7 +671,7 @@ pub(super) fn is_in(expr: &Expr) -> bool {
 pub(super) fn kept(span: Span) -> Diagnostic {
     Diagnostic::error("this points at a closure that is gone at the end of the statement", span)
         .with_code("closure-place")
-        .with_help("give the closure a name first: `let check = |x: int| x > 0`")
+        .with_help("keep the closure itself instead: `let check = |x: int| x > 0`")
 }
 
 /// The error for a function at `span` that becomes a closure in a value of the type `ty`, which is kept in a variable.

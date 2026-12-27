@@ -458,7 +458,7 @@ def one(kraken, out, seed, at):
     for how, (got, why) in (('with the address checker', build_and_run(kraken, kr)), ('as a release build', build_as_users_do(kraken, kr))):
         # After a crash that was caught, a program that got to its end stops with 1.
         ended = way == 'crash' and '@end' in got and re.match(r'STOPPED (?:--release with 1:|panic: list index out)', why)
-        if why and not ended: report('STOPPED', None, f'{how}: {why}'); continue
+        if why and (not ended or 'LEAKED' in why): report('STOPPED', None, f'{how}: {why}'); continue
         got = seen_in(got, way != 'tasks')
         for f in good:
             calls = [f'{f.number} {k}' for k in range(TIMES)]; first = next((c for c in calls if got.get(c) != want[c]), None)

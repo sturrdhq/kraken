@@ -221,7 +221,7 @@ def build_and_run(K, f):
     if x.returncode: return '', f'C ERROR {" ".join(re.findall(r"error: .*", x.stderr))[:300]}'
     x, wrong = run(b); os.remove(b); os.remove(b + '.c')
     if wrong: return '', wrong
-    if x.returncode: return x.stdout, 'STOPPED ' + (' '.join(re.findall(r'(?:ERROR: |runtime error: |panic: ).*', x.stderr))[:200] or f'EXIT {x.returncode} {x.stderr[:200]}')
+    if x.returncode: return x.stdout, 'STOPPED ' + (' '.join(re.findall(r'(?:ERROR: |runtime error: |panic: ).*', x.stderr))[:200] or f'EXIT {x.returncode} {x.stderr[:200]}') + ' LEAKED' * ('LEAKED' in x.stderr)
     return x.stdout, 'LEAK ' + x.stderr[:100] if 'LEAKED' in x.stderr else ''
 
 def build_as_users_do(K, f, how='--release'):
