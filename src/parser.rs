@@ -870,6 +870,10 @@ impl<'a> Parser<'a> {
 
     /// A name that C has chosen. It can be a word that Kraken uses itself, such as `in`.
     fn expect_c_name(&mut self, label: &str) -> Result<Ident, ()> {
+        // Nearly always. `word` writes the token as text to find out, and that takes long.
+        if matches!(self.peek_kind(), TokenKind::Ident(_)) {
+            return self.expect_ident(label);
+        }
         match self.peek_kind().word() {
             Some(word) => Ok(Ident::new(word, self.bump().span)),
             None => self.expect_ident(label),
@@ -2870,8 +2874,8 @@ impl<'a> Parser<'a> {
         let mut max_h = callee_h;
 
         while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-            let is_name = matches!(self.peek_kind(), TokenKind::Ident(_)) || self.peek_kind().word().is_some();
-            let arg = if is_name && matches!(self.peek_at(1).kind, TokenKind::Colon) {
+            let is_name = |kind: &TokenKind| matches!(kind, TokenKind::Ident(_)) || kind.word().is_some();
+            let arg = if matches!(self.peek_at(1).kind, TokenKind::Colon) && is_name(self.peek_kind()) {
                 let name = self.expect_c_name("argument name")?;
                 self.expect(&TokenKind::Colon, "`:`")?;
                 let value = self.parse_expr()?;
