@@ -184,3 +184,20 @@ fn main() {
     print(t.raw)
 }
 //> field `raw` of `std/sync.Task[i64]` is private
+
+=== a_list_of_tasks_thrown_away
+import "std/sync"
+fn save() fails str { fail str("full") }
+fn all() -> [sync.Task[void fails str]] { return [sync.spawn(save)] }
+fn main() { all() }
+//> nobody would see the error of this task
+//> keep the task and write `try task.wait()`, or handle the error inside of the task
+
+=== a_task_that_a_task_gives
+import "std/sync"
+fn save() fails str { fail str("full") }
+struct Job { name: str, task: (sync.Task[void fails str])? }
+fn job() -> Job { return Job(name: str("a"), task: sync.spawn(save)) }
+fn main() { sync.spawn(job).wait() }
+//> nobody would see the error of this task
+//> keep the task and write `try task.wait()`, or handle the error inside of the task

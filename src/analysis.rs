@@ -8498,17 +8498,24 @@ fn up() -> Up { return Up(n: 1) }
                 _ => format!("{}_{path}", s.name),
             }
         };
-        // The compiler knows `sync.catch_panic` by its name, and takes another function if there is no `R`.
+        // The compiler knows `sync.spawn` and `sync.catch_panic` by their names, and takes another function if there is no
+        // `R`.
         let name_at = |s: &Symbol, at: Span| {
             let types = analysis.filled.get(&at.start);
-            let is_only = s.name == "catch_panic" && types.is_some_and(|t| !t.contains_key("R"));
-            match is_only {
-                true => new_name(s).replace("catch_panic", "catch_panic_only"),
+            let is_known = matches!(s.name.as_str(), "spawn" | "spawn_os" | "catch_panic");
+            match is_known && types.is_some_and(|t| !t.contains_key("R")) {
+                true => new_name(s).replace(&s.name, &format!("{}_only", s.name)),
                 false => new_name(s),
             }
         };
         let imports = project.files.iter().flat_map(|f| &f.program.imports);
         let mut edits: Vec<(Span, String)> = imports.map(|i| (i.span, String::new())).collect();
+        // It knows `Task[void]` by its name, too. These take one, and no program in `stdlib` needs them.
+        let functions = project.files.iter().flat_map(|f| &f.program.items).filter_map(|item| match item {
+            Item::Fn(f) if f.name.name.starts_with("wait_each_") => Some(f.span),
+            _ => None,
+        });
+        let gone: Vec<Span> = functions.collect();
         for s in symbols
             .iter()
             .filter(|s| !s.kind.is_local() && s.parent.is_none())
@@ -8530,6 +8537,8 @@ fn up() -> Up { return Up(n: 1) }
                 None => {}
             }
         }
+        edits.retain(|(at, _)| !gone.iter().any(|f| f.start <= at.start && at.end <= f.end));
+        edits.extend(gone.iter().map(|f| (*f, String::new())));
         // JSON knows `encode` by the full name of the trait, and in one text the trait has another name.
         let files = project.files.iter().filter(|file| !file.path.ends_with("collections/json.kr"));
         let texts = files.map(|file| {
