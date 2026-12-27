@@ -518,7 +518,7 @@ fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeR
         }
         process::exit(1);
     }
-    unused::remove_unused_std(&mut module);
+    unused::remove_unused_std(&mut module, &registry);
     (module, registry, project)
 }
 

@@ -162,7 +162,7 @@ module.exports = grammar({
         seq(
           "fn",
           field("name", $.identifier),
-          optional($.type_parameters),
+          optional(alias($._type_parameters_with_defaults, $.type_parameters)),
           field("parameters", $.parameters),
           optional($._results),
         ),
@@ -181,6 +181,10 @@ module.exports = grammar({
     _error: ($) => prec.right(seq("fails", field("error", $._type), optional($.from_clause))),
 
     type_parameters: ($) => seq("[", list($.identifier), "]"),
+
+    // `fn parse[T = Json]`: only a function can have a type for when nothing else decides it.
+    _type_parameters_with_defaults: ($) =>
+      seq("[", list(seq($.identifier, optional(seq("=", field("default", $._type))))), "]"),
 
     parameters: ($) => seq("(", list(choice($.self_parameter, $.parameter)), ")"),
 

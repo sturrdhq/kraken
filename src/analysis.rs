@@ -1327,6 +1327,8 @@ pub struct Symbol {
     /// The names in brackets after a generic type or function. A method doesn't list the ones of its
     /// type.
     pub type_params: Vec<String>,
+    /// The `Json` in `parse[T = Json]`, by the name of the type parameter.
+    type_defaults: Types,
     /// Field types of a variant, or parameter types of a function, with their names. The `self` of
     /// a method isn't one of them.
     pub params: Vec<(Option<String>, Ty)>,
@@ -1449,6 +1451,8 @@ pub struct Analysis {
     pub held: HashMap<SymbolId, SymbolId>,
     /// For each call of something generic, by where its name starts: what its type parameters are.
     pub filled: HashMap<usize, Types>,
+    /// Each `fields()` of an `impl Codable` in the open file: the struct, and the body of the function.
+    pub json_fields: Vec<(SymbolId, Span)>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
     /// a block are here too, with no value.
     values: Vec<(Span, Ty)>,
@@ -1506,6 +1510,7 @@ impl Analysis {
             called: walker.called,
             held: walker.held,
             filled: walker.filled,
+            json_fields: walker.json_fields,
             values: walker.values,
             globals: walker.globals,
             types: walker.types,
@@ -2039,6 +2044,8 @@ struct GenericCall {
     params: Vec<String>,
     /// What the type before the dot and the types in brackets say.
     known: Types,
+    /// What a type parameter is if nothing else says it, as in `fn parse[T = Json]`.
+    defaults: Types,
     args: Vec<Arg>,
     result: Ty,
 }
@@ -2054,6 +2061,15 @@ fn compared(ty: &Ty) -> Option<&Ty> {
         },
         _ => Some(ty),
     }
+}
+
+/// What a call stands before, as in the checker.
+#[derive(Clone, Copy, PartialEq)]
+enum Before {
+    Nothing,
+    TryOrElse,
+    /// An `else` without a name. After a call that can fail, it never comes after an optional.
+    OnlyElse,
 }
 
 impl GenericCall {
@@ -2108,23 +2124,45 @@ impl GenericCall {
 
     /// Like `solve`. If the result can't have the expected type that way, it also tries to start from
     /// the expected type. This follows `solve_for_result` in the checker.
-    fn types(&self, expected: Option<&Ty>, before_else: bool) -> (Types, bool) {
-        let with_expected = || self.solve(&self.known, expected);
+    fn types(&self, expected: Option<&Ty>, before: Before) -> (Types, bool) {
+        let (mut found, guessed) = self.types_without_defaults(expected, before);
+        let before = found.len();
+        // Unless the expected type can still decide it.
+        if expected.is_none_or(Ty::is_known) {
+            for (param, ty) in &self.defaults {
+                found.entry(param.clone()).or_insert_with(|| ty.clone());
+            }
+        }
+        let has_default = found.len() > before;
+        (found, guessed || has_default)
+    }
+
+    fn types_without_defaults(&self, expected: Option<&Ty>, before: Before) -> (Types, bool) {
         let Some(expected) = expected.filter(|ty| ty.is_known()) else {
-            return with_expected();
+            return self.solve(&self.known, expected);
         };
         let is_complete = |types: &Types| self.params.iter().all(|p| types.contains_key(p));
         let fits = |types: &Types| match self.fill(self.value(), types) {
-            Ty::Opt(inner) if before_else => expected.accepts(&inner),
+            Ty::Opt(inner) if before != Before::Nothing => expected.accepts(&inner),
             ty => expected.accepts(&ty),
         };
-        if before_else {
+        if before != Before::Nothing {
             let alone = self.solve(&self.known, None);
             if is_complete(&alone.0) && fits(&alone.0) {
                 return alone;
             }
         }
-        let first = with_expected();
+        let expected = match expected {
+            Ty::Opt(inner)
+                if before == Before::OnlyElse
+                    && matches!(self.result, Ty::Fails(..))
+                    && !matches!(**inner, Ty::Opt(_)) =>
+            {
+                inner
+            }
+            _ => expected,
+        };
+        let first = self.solve(&self.known, Some(expected));
         if fits(&first.0) {
             return first;
         }
@@ -2198,6 +2236,7 @@ struct Walker {
     /// The type parameters that can be used here, innermost last.
     type_params: Vec<SymbolId>,
     filled: HashMap<usize, Types>,
+    json_fields: Vec<(SymbolId, Span)>,
     /// The generic calls so far, by where the name starts.
     calls: HashMap<usize, GenericCall>,
     /// True once a literal decided a type parameter.
@@ -2287,6 +2326,7 @@ impl Walker {
             results: Vec::new(),
             value: Ty::Unknown,
             type_params: Vec::new(),
+            type_defaults: Types::new(),
             is_pub: false,
             is_auto: false,
             of_trait: None,
@@ -3084,7 +3124,10 @@ impl Walker {
             params: f.params.iter().map(param).collect(),
             results: results.clone(),
         });
+        let default = |(i, ty): &(usize, TypeExpr)| Some((f.type_params.get(*i)?.name.clone(), self.ty(ty)));
+        let type_defaults = f.type_defaults.iter().filter_map(default).collect();
         let symbol = &mut self.symbols[id];
+        symbol.type_defaults = type_defaults;
         symbol.is_auto = f.is_auto;
         symbol.value = value;
         symbol.params = params;
@@ -3207,6 +3250,53 @@ impl Walker {
             | Item::Impl(_) => {}
         }
         item.functions().iter().for_each(|f| self.function(f));
+        let owner = match item {
+            Item::Struct(s) => self.globals.get(&s.name.name).copied(),
+            Item::Impl(i) => self.item_of_type(&i.ty),
+            _ => None,
+        };
+        let f = item.functions().iter().find(|f| f.name.name == "fields");
+        if let (Some(owner), Some(f)) = (owner, f) {
+            self.names_in_json(owner, f);
+        }
+    }
+
+    /// The names in the list that `fields()` of an `impl Codable` returns are uses of the fields.
+    fn names_in_json(&mut self, owner: SymbolId, f: &FnDecl) {
+        let is_codable = |&wanted: &SymbolId| {
+            let of_trait = self.symbols[wanted].parent;
+            of_trait.is_some_and(|id| self.is_from(id, "std/json", "Codable"))
+        };
+        let is_it = |id: &&SymbolId| {
+            let s = &self.symbols[**id];
+            s.span == f.name.span && s.stands_for.iter().any(is_codable)
+        };
+        if !self.symbols[owner].children.iter().any(|id| is_it(&id)) {
+            return;
+        }
+        if self.file == 0 {
+            self.json_fields.push((owner, f.body.span));
+        }
+        let values = f.body.stmts.iter().filter_map(|stmt| match &stmt.kind {
+            StmtKind::Return(value) => value.as_ref(),
+            StmtKind::Expr { expr, .. } => Some(expr),
+            _ => None,
+        });
+        for value in values {
+            let ExprKind::Map(entries) = &value.kind else {
+                continue;
+            };
+            for (key, _) in entries {
+                let ExprKind::Literal(Literal::Str(name)) = &key.kind else {
+                    continue;
+                };
+                // With the quotes, but not in `"""`, and without an escape.
+                let is_plain = key.span.end - key.span.start == name.len() + 2;
+                if let Some(id) = self.member(owner, name).filter(|_| is_plain) {
+                    self.use_symbol(id, Span::new(key.span.start + 1, key.span.end - 1));
+                }
+            }
+        }
     }
 
     fn test_body(&mut self, t: &TestDecl) {
@@ -3241,6 +3331,7 @@ impl Walker {
 
     /// The names and types in the first line of a function. Its parameters go into the scope around.
     fn signature(&mut self, f: &FnDecl) {
+        f.type_defaults.iter().for_each(|(_, ty)| self.type_expr(ty));
         for (i, param) in f.params.iter().enumerate() {
             // `&self` has the type it's written in, but doesn't spell its name.
             if !(f.has_self && i == 0) {
@@ -3574,7 +3665,6 @@ impl Walker {
                         "`fail` only works in a function that declares `fails`",
                         word,
                     );
-                    self.help("add `fails &str` after the function's return type");
                 }
             }
             StmtKind::Break | StmtKind::Continue => {}
@@ -4209,7 +4299,7 @@ impl Walker {
         if let Some(ty) = ty {
             self.type_expr(ty);
             found = self.ty(ty);
-            self.expect_call(value, &found, true);
+            self.expect_call(value, &found, Before::TryOrElse);
         }
         self.scopes.push(HashMap::new());
         self.block_ends.push(block.span.end);
@@ -4433,7 +4523,6 @@ impl Walker {
                         "`try` only works in a function that declares `fails`",
                         Span::new(expr.span.start, expr.span.start + 3),
                     );
-                    self.help("handle the error here with `else err { ... }`, or add `fails` to the function");
                 }
                 match ty {
                     Ty::Fails(ok, _) => *ok,
@@ -4536,10 +4625,12 @@ impl Walker {
             }
             ExprKind::Block(block) => self.expect_last(block, ty),
             ExprKind::Try(_) => {
-                self.expect_call(expr, ty, true);
+                self.expect_call(expr, ty, Before::Nothing);
             }
             ExprKind::ElseValue { expr: call, .. } | ExprKind::ElseBlock { expr: call, .. } => {
-                let Some(result) = self.expect_call(call, ty, true) else {
+                let has_name = matches!(expr.kind, ExprKind::ElseBlock { binding: Some(_), .. });
+                let before = if has_name { Before::TryOrElse } else { Before::OnlyElse };
+                let Some(result) = self.expect_call(call, ty, before) else {
                     return;
                 };
                 let value = unwrap(call, result);
@@ -4576,24 +4667,24 @@ impl Walker {
                 }
             }
             ExprKind::Call { .. } => {
-                self.expect_call(expr, ty, false);
+                self.expect_call(expr, ty, Before::Nothing);
             }
             ExprKind::Ident(_) | ExprKind::Field { .. } => {
-                self.expect_result(expr, &[], ty, false);
+                self.expect_result(expr, &[], ty, Before::Nothing);
             }
             _ => {}
         }
     }
 
     /// Like `expect`, for a call that can have a `try` before it. Returns the type of the result if that says
-    /// more than before. For a call `before_else`, or before `try`, the type is what is expected after them.
-    fn expect_call(&mut self, expr: &Expr, ty: &Ty, before_else: bool) -> Option<Ty> {
+    /// more than before. For a call before `else` or `try`, the type is what is expected after them.
+    fn expect_call(&mut self, expr: &Expr, ty: &Ty, before: Before) -> Option<Ty> {
         let result = match &expr.kind {
             ExprKind::Call { callee, args } => {
                 let callee = bracket_types(callee).map_or(&**callee, |(callee, _)| callee);
-                self.expect_result(callee, args, ty, before_else)?
+                self.expect_result(callee, args, ty, before)?
             }
-            ExprKind::Try(inner) => match self.expect_call(inner, ty, true)? {
+            ExprKind::Try(inner) => match self.expect_call(inner, ty, Before::TryOrElse)? {
                 Ty::Fails(ok, _) => *ok,
                 _ => return None,
             },
@@ -4622,7 +4713,7 @@ impl Walker {
         callee: &Expr,
         args: &[CallArg],
         ty: &Ty,
-        before_else: bool,
+        before: Before,
     ) -> Option<Ty> {
         let name = match &callee.kind {
             ExprKind::Field { field, .. } => field.span,
@@ -4631,7 +4722,7 @@ impl Walker {
         let call = self.calls.get(&name.start).cloned()?;
         // `none` only says that there can be a value, not what type it has.
         let wanted = Some(ty).filter(|ty| **ty != Ty::None);
-        let types = call.all(&call.types(wanted, before_else).0);
+        let types = call.all(&call.types(wanted, before).0);
         if self.filled.get(&name.start) == Some(&types) {
             return None;
         }
@@ -4687,6 +4778,7 @@ impl Walker {
         let call = GenericCall {
             params,
             known,
+            defaults: self.symbols[id].type_defaults.clone(),
             args: Vec::new(),
             result: ty.clone(),
         };
@@ -4886,7 +4978,7 @@ impl Walker {
                 .filter(|s| s.kind == Kind::Fn && !s.type_params.is_empty())
                 .map(|s| (s.type_params.clone(), s.value.clone()));
         }
-        let (types, guessed) = call.types(None, false);
+        let (types, guessed) = call.types(None, Before::Nothing);
         self.guessed |= guessed;
         let types = call.all(&types);
         self.expect_args(values, &call.args, &types);
@@ -4934,6 +5026,7 @@ impl Walker {
         let call = GenericCall {
             params,
             known,
+            defaults: symbol.type_defaults,
             args: arguments(written, values, actual),
             result: symbol.ty.clone(),
         };
@@ -5322,6 +5415,7 @@ impl Walker {
                 let given = given.into_iter().flatten();
                 let call = GenericCall {
                     known: params.iter().cloned().zip(given).collect(),
+                    defaults: Types::new(),
                     params,
                     args: arguments(written, args, actual),
                     result: result.clone(),
@@ -6489,10 +6583,14 @@ fn fn_header(
         (&f.error_type, &f.error_from),
         to_type,
     );
+    let mut type_params = names(&f.type_params);
+    for (i, ty) in &f.type_defaults {
+        type_params[*i] += &format!(" = {}", to_type(ty));
+    }
     let header = format!(
         "{}fn {name}{}({}){}",
         if f.is_auto { "auto " } else { "" },
-        in_brackets(&names(&f.type_params)),
+        in_brackets(&type_params),
         params.join(", "),
         results_text(&results, &Types::new()),
     );
@@ -7594,6 +7692,38 @@ pub(crate) mod tests {
         all
     }
 
+    /// `fn read[T = Json]`: the default only counts if nothing else decides the type.
+    #[test]
+    fn defaults_of_type_parameters() {
+        const DEFAULTS: &str = r#"struct Json { n: int }
+fn read[T = Json](text: &str) -> T fails str { fail str(text) }
+fn make[T = int]() -> [T] { return [] }
+fn second[A, B = [Json]](a: A) -> B? { return none }
+fn small(n: u8) -> u8 { return n }
+fn from_result() -> Json fails str { return try read("x") }
+fn from_other() -> bool fails str { return try read("x") }
+fn main() {
+    let a = read("x") else { return }
+    let b: int = read("x") else { return }
+    let c = read[bool]("x") else { return }
+    small(read("x") else 0u8)
+    let d = make()
+    let e: [u8] = make()
+    let f = second(5)
+    let g: bool? = second("x")
+    let h = second[int, char](5)
+    print(a, b, c, d, e, f, g, h)
+}
+"#;
+        let calls = compare_calls(DEFAULTS).expect("compiles");
+        let found: Vec<&str> = calls.iter().map(|(_, ours, _)| &ours[..]).collect();
+        let want = ["Json", "bool", "Json", "i64", "bool", "u8", "i64", "u8", "i64, [Json]", "&str, bool", "i64, char"];
+        assert_eq!(found, want);
+        for (at, ours, real) in &calls {
+            assert!(is_same(ours, real), "{}: {ours}, not {real}", &DEFAULTS[*at..at + 30]);
+        }
+    }
+
     /// The types that hover and call help show for a call are the ones the compiler picked.
     #[test]
     fn calls_match_the_compiler() {
@@ -7932,12 +8062,15 @@ fn up() -> Up { return Up(n: 1) }
             paths
         };
         let is_code = |path: &&PathBuf| path.extension().is_some_and(|e| e == "kr");
-        let top = paths(&Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib");
+        let top = paths(&root);
         let mut read = HashSet::new();
         let mut programs = Vec::new();
         for path in top.iter().filter(is_code) {
             let project = modules::load(path, &modules::Unsaved::new()).expect("loads");
-            read.extend(project.files.iter().map(|file| file.path.clone()));
+            // `import "std/json"` gives the same file, out of the compiler.
+            let same = |path: &Path| path.strip_prefix("<std>").map_or(path.to_path_buf(), |path| root.join(path));
+            read.extend(project.files.iter().map(|file| same(&file.path)));
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             programs.push((name.to_string(), in_one_text(&project)));
         }

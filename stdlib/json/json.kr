@@ -131,3 +131,30 @@ pub struct Member {
 
     pub fn new(name: &str, value: Json) -> Member { return Member(name: name.copy(), value: value) }
 }
+
+/// How a type becomes JSON, where the names or some of the fields are different from the struct:
+///
+/// ```
+/// impl Codable for User {
+///     fn fields() -> [&str: [Field]] {
+///         return ["id": [Field.Name("user_id")], "password": [Field.Omit]]
+///     }
+/// }
+/// ```
+///
+/// The fields that aren't in the list are read and written as usual.
+pub trait Codable {
+    fn fields() -> [&str: [Field]]
+}
+
+/// What is different about a field in JSON.
+pub enum Field {
+    /// Another name, for reading and writing.
+    Name(name: &str)
+    /// Never written. It is still read.
+    Omit
+    /// Not written if it is `none`.
+    OmitNone
+    /// Not written if it is `none`, or an empty text, list or map. If it is missing in the text, it is read as empty.
+    OmitEmpty
+}
