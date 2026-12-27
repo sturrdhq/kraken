@@ -1,0 +1,71 @@
+extern "C" from "bools.h" {
+    fn answers(n: i32) -> bool
+    fn sets(one: (*mut bool)?, n: i32)
+    fn fills(items: *mut bool, count: usize, n: i32)
+    fn reads(items: *bool, count: usize) -> i32
+    fn gives(f: fn(bool) -> i32, n: i32) -> i32
+    fn shows(f: fn(&bool?) -> i32, n: i32) -> i32
+    fn lends(f: fn(&mut bool) -> i32, n: i32) -> i32
+    fn lends_constant(f: fn(&mut bool) -> i32) -> i32
+    fn shares(f: &fn(f.data, &bool) -> i32, f.data, n: i32) -> i32
+}
+
+struct Light {
+    name: str
+    on: bool
+}
+
+fn show(on: &bool?) -> i32 {
+    let on = on else { return -1 }
+    return *on as i32
+}
+
+fn main() {
+    let words = ["off", "on"]
+    print(words[answers(0) as int], words[answers(1) as int], words[answers(96) as int])
+
+    let yes = true
+    let mut one = false
+    sets(&mut one, 96)
+    print(words[one as int], one == yes)
+    sets(&mut one, 0)
+    print(words[one as int])
+    sets(none, 96)
+    let mut light = Light(name: str("lamp"), on: false)
+    sets(&mut light.on, 96)
+    print(light.name, words[light.on as int])
+
+    let mut items = [false, true, false, true, false]
+    fills(&mut items, 3, 96)
+    print(items.count(|item| item), words[items[1] as int], words[items[4] as int])
+    sets(&mut items[4], 96)
+    print(words[items[4] as int])
+    fills(&mut items, 5, 0)
+    print(items)
+    let mut few: [bool; 3] = [false, true, false]
+    fills(&mut few, 2, 96)
+    print(words[few[0] as int], words[few[1] as int], words[few[2] as int])
+    let mut rows = [[false, false], [false]]
+    fills(&mut rows[0], 2, 96)
+    print(words[rows[0][1] as int], words[rows[1][0] as int])
+    let mut nothing: [bool] = []
+    fills(&mut nothing, 0, 96)
+    print(nothing)
+    print(reads(&mut one, 1), reads(&mut few, 3), reads(&mut items, 5))
+
+    print(gives(|on| on as i32, 96), gives(|on| on as i32, 0))
+    print(shows(show, 96), shows(show, 0), shows(show, -1))
+    // The last digit is what C sees afterwards.
+    print(
+        lends(|on| *on as i32, 96),
+        lends(
+            |on| {
+                *on = !*on
+                return 5
+            },
+            96,
+        ),
+    )
+    print(lends_constant(|on| *on as i32))
+    print(shares(|on| words[*on as int].len() as i32, 96))
+}

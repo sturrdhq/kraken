@@ -6776,7 +6776,7 @@ impl<'a> CGenerator<'a> {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
         let mut params = self.closure_param(f);
         for (id, _, ty) in &f.params {
-            params.push(format!("{} v{id}", self.c_param_type(ty)));
+            params.push(format!("{} v{id}", self.param_type(f, ty)));
         }
         let plist = if params.is_empty() {
             "void".to_string()
@@ -6789,6 +6789,31 @@ impl<'a> CGenerator<'a> {
         format!("{never_inline}{keeps_caller}{linkage}{hint}{ret_ct} {}({plist})", c_fn_name(&f.name))
     }
 
+    /// The C type of a parameter of `f`. If C calls it, a `bool` is only a byte there, because C could give any number.
+    fn param_type(&self, f: &IrFunction, ty: &Type) -> String {
+        match ty {
+            Type::Bool if f.is_called_by_c() => "uint8_t".to_string(),
+            ty => self.c_param_type(ty),
+        }
+    }
+
+    /// After a call of C, which could have written any number into a `bool` behind the pointer `v{id}`: makes that 0 or 1.
+    /// Nothing if there is none, or if the type of the parameter, `wanted`, doesn't let C write there. C only gets the first
+    /// item of a list, so nobody knows which ones it has changed.
+    fn repair_bools(&self, id: LocalId, wanted: &Type) -> Option<String> {
+        if let Type::CPtr { mutable: false, .. } | Type::Ref { mutable: false, .. } = wanted.in_sum() {
+            return None;
+        }
+        let Type::Ref { mutable: true, inner } = self.local_type(id) else { return None };
+        let value = self.val_expr(id);
+        match &**inner {
+            Type::Bool => Some(format!("kr_c_bool_at({value});")),
+            Type::Array(item, len) if **item == Type::Bool => Some(format!("kr_c_bools({value}, {len}u);")),
+            Type::List(item) if **item == Type::Bool => Some(format!("kr_c_bools(({value})->data, ({value})->len);")),
+            _ => None,
+        }
+    }
+
     /// The closure itself, as the first parameter of its code.
     fn closure_param(&self, f: &IrFunction) -> Vec<String> {
         let closure = f.closure.iter();
@@ -6799,7 +6824,7 @@ impl<'a> CGenerator<'a> {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
         let mut params = self.closure_param(f);
         for (id, _, ty) in &f.params {
-            params.push(format!("{} v{id}", self.c_param_type(ty)));
+            params.push(format!("{} v{id}", self.param_type(f, ty)));
         }
         let plist = if params.is_empty() {
             "void".to_string()
@@ -6818,6 +6843,19 @@ impl<'a> CGenerator<'a> {
         }
         names.sort();
         self.out.push_str(C_ITEMS);
+        // Whether C can write a `bool` of Kraken, or gives one of its own that Kraken can change.
+        let is_bool = |ty: &Type| match ty.in_sum() {
+            Type::CPtr { mutable: true, inner } | Type::Ref { mutable: true, inner } => **inner == Type::Bool,
+            _ => false,
+        };
+        let has_bool = |ty: &Type| {
+            let f = ty.in_sum().behind_pointers().as_fn();
+            is_bool(ty) || f.is_some_and(|f| f.params.iter().any(is_bool))
+        };
+        let sigs = names.iter().filter_map(|name| self.registry.functions.get(*name));
+        if sigs.flat_map(|sig| &sig.params).any(|(_, ty, _)| has_bool(ty)) {
+            self.out.push_str(C_BOOLS);
+        }
         if self.crashes.is_some() {
             self.out.push_str(C_EDGE);
         }
@@ -6829,7 +6867,9 @@ impl<'a> CGenerator<'a> {
             let c_type = |ty: &Type| if ty.in_sum().as_fn().is_some() { "void*".to_string() } else { self.c_type(ty) };
             let types: Vec<String> = sig.params.iter().map(|(_, ty, _)| c_type(ty)).collect();
             let types = if types.is_empty() { "void".to_string() } else { types.join(", ") };
-            let result = self.c_type(&sig.return_type);
+            // Whatever C gives as a `bool`, the call makes it 0 or 1.
+            let is_bool = sig.return_type == Type::Bool;
+            let result = if is_bool { "uint8_t".to_string() } else { self.c_type(&sig.return_type) };
             // A function that C calls can crash, and the list then names who called C.
             let calls_back = sig.params.iter().any(|(_, ty, _)| ty.in_sum().as_fn().is_some());
             let keeps_caller = if calls_back { "KR_KEEPS_CALLER " } else { "" };
@@ -9343,7 +9383,8 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    {}{name}({items}->data, {len}, v{closure});", self.call_at(*at)).unwrap();
             }
             IrInst::Call { dst, callee, args, at } => {
-                let is_c = matches!(callee, IrCallee::Function(name) if self.registry.c_functions.contains(name));
+                let in_c = callee.function().filter(|name| self.registry.c_functions.contains(*name));
+                let is_c = in_c.is_some();
                 let closure = match callee {
                     IrCallee::Value(value) => Some(*value).filter(|id| self.local_type(*id).as_closure().is_some()),
                     _ => None,
@@ -9402,6 +9443,12 @@ impl<'a> CGenerator<'a> {
                 }
                 if held {
                     writeln!(self.out, "    kr_c_let_go(held{number});").unwrap();
+                }
+                if let Some(sig) = in_c.and_then(|name| self.registry.functions.get(name)) {
+                    let wanted = sig.params.iter().map(|(_, ty, _)| ty);
+                    let repairs = args.iter().zip(wanted).filter_map(|(arg, wanted)| self.repair_bools(*arg, wanted));
+                    let repairs: String = repairs.map(|repair| format!("    {repair}\n")).collect();
+                    self.out.push_str(&repairs);
                 }
             }
             IrInst::Print { args } => {
@@ -10610,6 +10657,19 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
                 let part = |a, b| format!("(uintptr_t)v{a} < (uintptr_t)v{b} + sizeof(*v{b})");
                 let test = format!("v{a} != NULL && {} && {}", part(a, b), part(b, a));
                 writeln!(self.out, "    if (KR_UNLIKELY({test})) kr_fatal(\"{message}\");").unwrap();
+            }
+        }
+        for (id, _, ty) in &f.params {
+            match (ty.in_sum(), ty) {
+                (Type::Ref { mutable: true, inner }, _) if **inner == Type::Bool => {
+                    writeln!(self.out, "    if (v{id} != NULL) kr_c_bool_at(v{id});").unwrap();
+                }
+                // C may not want this one to change, so Kraken gets a copy.
+                (Type::Ref { mutable: false, inner }, _) if **inner == Type::Bool => {
+                    writeln!(self.out, "    bool given{id} = v{id} != NULL && *(uint8_t const*)v{id} != 0;").unwrap();
+                    writeln!(self.out, "    if (v{id} != NULL) v{id} = &given{id};").unwrap();
+                }
+                _ => {}
             }
         }
         let has_edge = self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in(f, &[0]));
@@ -13238,6 +13298,23 @@ const TEXT_SPLIT_EXTERN: &str = "KrList_strview kr_strview_split(KrStrView s, Kr
 const C_ITEMS: &str = "KR_UNUSED static inline void* kr_c_items(const void* items) {
     static _Alignas(16) char none[16];
     return items ? (void*)items : none;
+}
+";
+
+/// C could have written any number into a `bool`. This makes it 0 or 1. In a list, there is nothing to do most of the time,
+/// so it only reads.
+const C_BOOLS: &str = "KR_UNUSED static inline void kr_c_bool_at(void* at) {
+    uint8_t* byte = (uint8_t*)at;
+    /* Several threads of C can use the same one, so it is only written if it is wrong. */
+    if (KR_UNLIKELY(*byte > 1)) *byte = 1;
+}
+KR_UNUSED static inline void kr_c_bools(void* items, size_t len) {
+    uint8_t* bytes = (uint8_t*)items;
+    uint8_t all = 0;
+    for (size_t i = 0; i < len; i++) all |= bytes[i];
+    if (KR_UNLIKELY(all > 1)) {
+        for (size_t i = 0; i < len; i++) if (bytes[i] > 1) bytes[i] = 1;
+    }
 }
 ";
 
