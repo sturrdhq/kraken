@@ -3847,6 +3847,8 @@ impl Walker {
                     self.type_expr(ty);
                     found = self.ty(ty);
                     self.expect(value, &found);
+                } else if let ExprKind::Closure(closure) = &value.kind {
+                    found = self.type_of_kept(closure);
                 }
                 // The missing handler was reported above, so carry on as if it was there.
                 if let Ty::Fails(ok, _) = found {
@@ -4424,6 +4426,42 @@ impl Walker {
         }
         let value = self.values.iter().rfind(|(span, _)| *span == expr.span);
         value.map_or(Ty::Unknown, |(_, ty)| ty.clone())
+    }
+
+    /// The type of a closure that gets a name: `let add = |x: int| x + n`. It is unknown if more than its last statement
+    /// tells what the closure gives.
+    fn type_of_kept(&self, closure: &Closure) -> Ty {
+        let last = closure.body.stmts.last().map(|stmt| &stmt.kind);
+        let mut exits = 0;
+        in_block(&closure.body, &mut |node| {
+            exits += usize::from(match node {
+                Node::Stmt(stmt) => matches!(stmt.kind, StmtKind::Return(_) | StmtKind::Fail(_)),
+                Node::Expr(expr) => matches!(expr.kind, ExprKind::Try(_)),
+            })
+        });
+        let (gives, own_exits) = match last {
+            Some(StmtKind::Return(Some(value))) => (self.type_of_value(value), 1),
+            Some(StmtKind::Expr {
+                expr,
+                has_semi: false,
+            }) => (self.type_of_value(expr), 0),
+            _ => (Ty::Void, 0),
+        };
+        let gives = gives.settled();
+        let param = |param: &ClosureParam| {
+            let ty = param.ty.as_ref().map_or(Ty::Unknown, |ty| self.ty(ty));
+            (None, ty, String::new())
+        };
+        let params: Vec<_> = closure.params.iter().map(param).collect();
+        let is_open = params.iter().any(|(_, ty, _)| !ty.is_known());
+        if exits > own_exits || is_open || !(gives == Ty::Void || gives.is_known()) {
+            return Ty::Unknown;
+        }
+        Ty::function(FnTy {
+            params,
+            results: vec![("->", gives, String::new())],
+            is_closure: false,
+        })
     }
 
     fn report_slices(&mut self) {
