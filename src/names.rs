@@ -26,8 +26,48 @@ use crate::types::{FROM, FloatType, IntType, REPLACE};
 /// Stands in the place of a name that was reported here. The checker says nothing more about it.
 pub const REPORTED: &str = "<error>";
 
+/// An item with the names in it that lead somewhere: to another item, or to something built in.
+#[derive(Debug)]
+pub struct Named {
+    /// Where its file is in `Project::files`.
+    pub file: usize,
+    /// Its full name. A test has none. An `impl` has the name of its type if both are in the same module. Any other one
+    /// runs for whoever has such a value and knows the module, so it belongs to `impls_in` its module.
+    pub item: Option<String>,
+    pub is_test: bool,
+    /// Whether it is a function, or has functions with a body.
+    pub has_code: bool,
+    /// Full names, each with the place where it is written.
+    pub names: Vec<(String, Span)>,
+}
+
 /// Puts all files together. After a mistake, the program is still there for further checks.
 pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
+    join_and_note(project, None, false)
+}
+
+/// The same as `join`, with all items of the program and the names in each. `with_tests` adds the tests of every file to
+/// them, and the mistakes in those. Every name is noted where it gets its full name. The checker finds nothing without one, so there is nothing that is
+/// used and not here. What needs no name are the functions of an `impl`. So each file is in the list once more, for
+/// `impls_in` its module, with the modules that it imports.
+pub fn join_with_names(project: &Project, with_tests: bool) -> (Program, Vec<Named>, Vec<Diagnostic>) {
+    let mut noted = Vec::new();
+    let (program, errors) = join_and_note(project, Some(&mut noted), with_tests);
+    for (at, file) in project.files.iter().enumerate() {
+        let imports = file.program.imports.iter().zip(&file.imports);
+        let names = imports.filter_map(|(import, module)| Some((impls_in(project, (*module)?), import.path.span)));
+        let item = Some(impls_in(project, file.module));
+        noted.push(Named { file: at, item, is_test: false, has_code: false, names: names.collect() });
+    }
+    (program, noted, errors)
+}
+
+/// Stands for every `impl` in a module that isn't next to its type. No item can have this name.
+fn impls_in(project: &Project, module: usize) -> String {
+    format!("{}::impl", project.modules[module].path)
+}
+
+fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tests: bool) -> (Program, Vec<Diagnostic>) {
     let items: Vec<Items> = (0..project.modules.len()).map(|m| items_of(project, m)).collect();
     let mut program = Program {
         imports: Vec::new(),
@@ -52,6 +92,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
             in_length: false,
             lengths: Vec::new(),
             opened: BTreeMap::new(),
+            noted: noted.is_some().then(Vec::new),
             errors: Vec::new(),
         };
         for (import, module) in file.program.imports.iter().zip(&file.imports) {
@@ -63,14 +104,27 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
         names.add_language_traits();
         for item in &file.program.items {
             // Only tests in the opened file belong to this compilation unit.
-            if file_idx > 0 && matches!(item, Item::Test(_)) {
+            let is_test = matches!(item, Item::Test(_));
+            let is_left_out = file_idx > 0 && is_test;
+            if is_left_out && !with_tests {
                 continue;
             }
             // After this, C functions and structs are ordinary items with a name of their own.
             for part in with_c_items(std::slice::from_ref(item)) {
                 let mut part = part.clone();
                 names.item(&mut part);
-                if !is_reported(&part) {
+                if let (Some(noted), Some(own)) = (&mut noted, &mut names.noted) {
+                    let module = if file.module == 0 { "" } else { &project.modules[file.module].path };
+                    let is_here = |ty: &str| !is_builtin_type(ty) && module_of(ty) == module;
+                    let item = match &part {
+                        Item::Impl(i) if !i.type_name().is_some_and(is_here) => Some(impls_in(project, file.module)),
+                        Item::Impl(i) => i.type_name().map(String::from),
+                        _ => item_name(&part).map(|name| name.name.clone()),
+                    };
+                    let has_code = matches!(part, Item::Fn(_)) || !part.functions().is_empty();
+                    noted.push(Named { file: file_idx, item, is_test, has_code, names: std::mem::take(own) });
+                }
+                if !is_left_out && !is_reported(&part) {
                     program.items.push(part);
                 }
             }
@@ -149,7 +203,7 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
             let shown = project.modules[found].shown();
             let is_same = |m: &Module| m.path != module && m.shown() == shown && m.files.iter().any(is_item);
             Some(match way_to(module) {
-                Some(way) if project.modules.iter().any(is_same) => format!("{shown}.{name} of {way}"),
+                Some(way) if way != shown && project.modules.iter().any(is_same) => format!("{shown}.{name} of {way}"),
                 _ => format!("{shown}.{name}"),
             })
         });
@@ -163,7 +217,7 @@ pub fn shown_path(path: &str) -> &str {
 }
 
 /// The library that needs the one with this module: `colors` for `colors/0util/names`.
-fn way_to(path: &str) -> Option<&str> {
+pub fn way_to(path: &str) -> Option<&str> {
     path.rfind("/0").map(|at| shown_path(&path[..at]))
 }
 
@@ -487,10 +541,18 @@ struct Names<'a> {
     lengths: Vec<Arc<ConstLen>>,
     /// The types that stand in the brackets of `From`, each with the name of the trait for it.
     opened: BTreeMap<String, TypeExpr>,
+    /// The names in the item that is being read, if somebody wants to know them.
+    noted: Option<Vec<(String, Span)>>,
     errors: Vec<Diagnostic>,
 }
 
 impl Names<'_> {
+    fn note(&mut self, full: &str, span: Span) {
+        if let Some(noted) = &mut self.noted {
+            noted.push((full.to_string(), span));
+        }
+    }
+
     fn full(&self, module: usize, name: &str) -> String {
         if module == 0 || name == REPORTED {
             return name.to_string();
@@ -511,6 +573,19 @@ impl Names<'_> {
             };
         }
         format!("{}::{name}", self.project.modules[module].path)
+    }
+
+    /// The full name of a function. Such as `random.int`, it can be called like a built-in type, and it is still another
+    /// thing than the type.
+    fn full_fn(&self, module: usize, name: &str) -> String {
+        if module > 0 && is_builtin_type(name) && !is_builtin_function(name) {
+            return format!("{}::{name}", self.project.modules[module].path);
+        }
+        self.full(module, name)
+    }
+
+    fn has_fn(&self, module: usize, name: &str) -> bool {
+        self.items[module].get(name).is_some_and(|item| item.kind == ItemKind::Fn)
     }
 
     // --- imports ---
@@ -629,7 +704,10 @@ impl Names<'_> {
                         .with_help("a `string` can give back any text, such as `return f\"{self.x}\"`"),
                 );
             }
-            Some(found) if found.is_pub => return Some((self.full(module, text), *found)),
+            Some(found) if found.is_pub => {
+                let full = if found.kind == ItemKind::Fn { self.full_fn(module, text) } else { self.full(module, text) };
+                return Some((full, *found));
+            }
             Some(found) => {
                 let kind = found.kind.name();
                 let keyword = match found.kind {
@@ -699,6 +777,12 @@ impl Names<'_> {
 
     /// The full name of something that isn't a local variable.
     fn name(&mut self, name: &str, span: Span, place: Place) -> String {
+        let full = self.find_name(name, span, place);
+        self.note(&full, span);
+        full
+    }
+
+    fn find_name(&mut self, name: &str, span: Span, place: Place) -> String {
         if self.type_params.iter().any(|p| p == name) {
             return self.full(self.module, name);
         }
@@ -743,6 +827,12 @@ impl Names<'_> {
                 );
                 REPORTED.to_string()
             }
+            // The function `int` of this module. One of the first module isn't meant in another one.
+            None if matches!(place, Place::Call | Place::Value)
+                && (self.has_fn(self.module, name) || self.has_fn(0, name)) =>
+            {
+                self.full_fn(self.module, name)
+            }
             None => self.full(self.module, name),
         }
     }
@@ -768,7 +858,10 @@ impl Names<'_> {
                 self.wrong_kind(&format!("{module}.{}", name.name), name.span, item, place);
                 REPORTED.to_string()
             }
-            Some((full, _)) => full,
+            Some((full, _)) => {
+                self.note(&full, name.span);
+                full
+            }
             None => REPORTED.to_string(),
         })
     }
@@ -870,7 +963,7 @@ impl Names<'_> {
             Item::Fn(f) => {
                 self.function(f);
                 let name = &f.name.name;
-                f.name.name = if f.is_c { self.c_full(name) } else { self.full(self.module, name) };
+                f.name.name = if f.is_c { self.c_full(name) } else { self.full_fn(self.module, name) };
             }
             Item::Const(c) => {
                 if let Some(ty) = &mut c.ty {
@@ -1048,6 +1141,7 @@ impl Names<'_> {
                 }
                 return;
             }
+            TypeKind::CPart { .. } => return,
             TypeKind::CPtr { .. } => {
                 if !self.is_bundled {
                     self.errors.push(
@@ -1131,6 +1225,7 @@ impl Names<'_> {
     fn type_expr(&mut self, ty: &mut TypeExpr) {
         match &mut ty.kind {
             TypeKind::Named(name) => *name = self.name(name, ty.span, Place::Type),
+            TypeKind::CPart { .. } => {}
             TypeKind::Generic { name, args } => {
                 name.name = self.name(&name.name, name.span, Place::Type);
                 args.iter_mut().for_each(|a| self.type_expr(a));
@@ -1275,7 +1370,11 @@ impl Names<'_> {
                     expr.kind = ExprKind::Ident(full);
                     return;
                 }
-                self.expr(object);
+                // `int.max` belongs to the type, also in a module with a function `int`.
+                let is_type = matches!(&object.kind, ExprKind::Ident(name) if is_builtin_type(name) && !self.is_local(name));
+                if !is_type {
+                    self.expr(object);
+                }
             }
             ExprKind::Index { object, index } => {
                 let brackets = self.brackets_after(object);
@@ -1985,5 +2084,49 @@ pub fn check(ok: bool) { assert(ok) }
 ",
         );
         assert_eq!(found(&root_shadow, &root_shadow.check().2), [""; 0]);
+    }
+
+    /// `random.int`, `random.float` and `random.bool` are called like types.
+    #[test]
+    fn a_function_can_be_called_like_a_built_in_type() {
+        let apart = [
+            // Next to a function of the program, and next to one of another module.
+            "--- main.kr
+import \"std/random\"
+import \"read\"
+fn int(text: &str) -> int { return text.parse_int() else 0 }
+fn main() { print(int(\"5\"), random.int(2, 2), read.bool(\"yes\"), random.bool()) }
+--- read.kr
+pub fn bool(text: &str) -> bool { return text == \"yes\" }
+",
+            // The program has a `random` of its own.
+            "--- main.kr
+import \"random\"
+import \"std/random\" as chance
+fn main() { print(random.int(\"6\"), chance.int(2, 2)) }
+--- random.kr
+pub fn int(text: &str) -> int { return int.max }
+",
+        ];
+        for src in apart {
+            let project = project_in(src);
+            assert_eq!(found(&project, &project.check().2), [""; 0], "{src}");
+        }
+        let elsewhere = project_in(
+            "--- main.kr
+import \"game\"
+fn bool() -> int { return 1 }
+fn main() { print(int(3, 3), float(), bool(), game.dice()) }
+--- game.kr
+import \"std/random\"
+pub fn dice() -> int { return random.int(1, 1) + bool() }
+",
+        );
+        let expected = [
+            "main.kr:3:19 cannot find function `int`",
+            "main.kr:3:30 cannot find function `float`",
+            "game.kr:2:50 cannot find function `bool`",
+        ];
+        assert_eq!(found(&elsewhere, &elsewhere.check().2), expected);
     }
 }

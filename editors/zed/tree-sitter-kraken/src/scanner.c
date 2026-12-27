@@ -13,6 +13,9 @@ enum Token {
     // The same between two `"""`, where only another `"""` ends it.
     LONG_CONTENT,
     LONG_FORMAT_CONTENT,
+    // The end of a line inside `"..."`, while somebody types and the second quote is missing. The rest of the file
+    // keeps its colours.
+    MISSING_QUOTE,
 };
 
 void *tree_sitter_kraken_external_scanner_create(void) { return NULL; }
@@ -117,7 +120,9 @@ bool tree_sitter_kraken_external_scanner_scan(void *scanner, TSLexer *lexer, con
             has_content = true;
         }
         lexer->result_symbol = is_format ? FORMAT_CONTENT : STRING_CONTENT;
-        return has_content;
+        if (has_content || !valid[MISSING_QUOTE]) return has_content;
+        lexer->result_symbol = MISSING_QUOTE;
+        return lexer->lookahead == '\n' || lexer->lookahead == '\r' || lexer->eof(lexer);
     }
     while (is_space(lexer->lookahead)) {
         if (lexer->lookahead == '\n' && valid[NEWLINE]) {

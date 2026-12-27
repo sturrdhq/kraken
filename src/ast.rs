@@ -396,6 +396,12 @@ pub enum TypeKind {
         err: Box<TypeExpr>,
     },
     Fn(Box<FnTypeExpr>),
+    /// `clicked.data` in the declaration of a C function: the `void *` that belongs to its parameter `clicked`, a function.
+    /// It stands for a parameter of its own, and for the one that `clicked` gets.
+    CPart {
+        of: Ident,
+        part: Ident,
+    },
 }
 
 /// The length of an array, in a type or in `[0; 16]`.
@@ -507,6 +513,11 @@ pub struct FnTypeExpr {
 }
 
 impl TypeExpr {
+    /// Whether it is `clicked.data`, which C gets and the program doesn't write.
+    pub fn is_c_part(&self) -> bool {
+        matches!(self.kind, TypeKind::CPart { .. })
+    }
+
     /// The name of a struct, enum or trait: `Stack` for `Stack[int]`, and `Client` for `http.Client`.
     pub fn item_name(&self) -> Option<&str> {
         match &self.kind {
@@ -528,7 +539,7 @@ impl TypeExpr {
     /// The types directly inside it.
     pub fn parts(&self) -> Vec<&TypeExpr> {
         match &self.kind {
-            TypeKind::Named(_) => Vec::new(),
+            TypeKind::Named(_) | TypeKind::CPart { .. } => Vec::new(),
             TypeKind::Generic { args, .. } => args.iter().collect(),
             TypeKind::Qualified { item, .. } => item.parts(),
             TypeKind::List(inner)
@@ -566,7 +577,7 @@ impl TypeExpr {
     /// The types that it is made of.
     fn parts_mut(&mut self) -> Vec<&mut TypeExpr> {
         match &mut self.kind {
-            TypeKind::Named(_) => Vec::new(),
+            TypeKind::Named(_) | TypeKind::CPart { .. } => Vec::new(),
             TypeKind::Generic { args, .. } => args.iter_mut().collect(),
             TypeKind::Qualified { item, .. } => vec![item],
             TypeKind::List(inner)
@@ -1216,6 +1227,7 @@ pub fn fmt_type(ty: &TypeExpr) -> String {
             format!("{}[{}]", name.name, args.join(", "))
         }
         TypeKind::Qualified { module, item } => format!("{}.{}", module.name, fmt_type(item)),
+        TypeKind::CPart { of, part } => format!("{}.{}", of.name, part.name),
         TypeKind::List(inner) => format!("[{}]", fmt_type(inner)),
         TypeKind::Array { elem, len } => format!("[{}; {len}]", fmt_type(elem)),
         TypeKind::Map(k, v) => format!("[{}: {}]", fmt_type(k), fmt_type(v)),

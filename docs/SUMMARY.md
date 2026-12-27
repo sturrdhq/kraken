@@ -20,6 +20,7 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 - [Generics](generics.md) — code that works with any type.
 - [Function Values](function-values.md) — passing functions around.
 - [Modules and Imports](modules-and-imports.md) — programs with more than one file.
+- [Libraries](libraries.md) — code that several programs share.
 
 ## Build something
 
@@ -96,6 +97,8 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 - [Modules](ref-modules.md) — files, imports and `pub`.
 - [Tests](ref-tests.md) — `test` and `assert`.
 - [Calling C](ref-c.md) — `extern "C"`.
+- [Structs of C](ref-c-structs.md) — structs with fields from a C header.
+- [C Calls Kraken](ref-c-callbacks.md) — functions that a C library calls.
 - [Grammar](ref-grammar.md) — the exact syntax.
 
 ## Library
@@ -106,6 +109,7 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 
 - [collections](std-collections.md) — sorting, sets, queues, sorted maps and pools.
 - [math](std-math.md) — sine, powers, logarithms and constants.
+- [random](std-random.md) — random numbers.
 - [regex](std-regex.md) — patterns in text.
 
 ## Files and formats

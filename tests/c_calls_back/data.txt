@@ -1,0 +1,25 @@
+4 4
+8
+3 value 4 is long enough for a block of memory
+clicked 0
+clicked 1
+clicked 0
+clicked 1
+clicked 0
+clicked 1
+clicked 0
+clicked 1
+2
+[7, 3, 1, 2]
+[1, 2, 3, 7]
+a text
+a text
+1.5
+["<a>", "<b>"]
+depth 0 a text
+depth 1 a text
+depth 2 a text
+depth 3 a text
+3
+760 20
+closed main

@@ -951,7 +951,9 @@ impl Ty {
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
             // It has no parts and no methods, so its name is enough.
-            TypeKind::CPtr { .. } | TypeKind::Fails { .. } => Ty::Named(fmt_type(ty)),
+            TypeKind::CPtr { .. } | TypeKind::Fails { .. } | TypeKind::CPart { .. } => {
+                Ty::Named(fmt_type(ty))
+            }
             TypeKind::Optional(inner) => Ty::Opt(Box::new(Ty::from_expr(inner))),
             TypeKind::Fn(f) => {
                 let param = |p: &FnTypeParam| {
@@ -959,7 +961,13 @@ impl Ty {
                     (name, Ty::from_expr(&p.ty), from_text(&p.from))
                 };
                 Ty::function(FnTy {
-                    params: f.params.iter().map(param).collect(),
+                    // A program doesn't write the `clicked.data` that C passes on.
+                    params: f
+                        .params
+                        .iter()
+                        .filter(|p| !p.ty.is_c_part())
+                        .map(param)
+                        .collect(),
                     results: results(
                         (&f.return_type, &f.return_from),
                         (&f.error_type, &f.error_from),
@@ -3498,12 +3506,14 @@ impl Walker {
                 Some(TypeKind::Ref { .. }) => "&self",
                 _ => "self",
             });
-        let params = f.params.iter().skip(usize::from(f.has_self));
+        // A call leaves `clicked.data` out.
+        let given = || f.params.iter().filter(|p| !p.ty.is_c_part());
+        let params = given().skip(usize::from(f.has_self));
         // They are declared here and not with the body, which isn't read for every file. A call in
         // another file can still name them, as in `connect(port: 80)`.
         self.block_ends.push(f.body.span.end);
         let mut declared = Vec::new();
-        for param in &f.params {
+        for param in given() {
             let ty = self.ty(&param.ty);
             let param_id = self.add(&param.name, Kind::Param, param.span, ty);
             self.symbols[param_id].parent = Some(id);
@@ -3530,7 +3540,7 @@ impl Walker {
             (name, self.ty(&p.ty), from_text(&p.from))
         };
         let value = Ty::function(FnTy {
-            params: f.params.iter().map(param).collect(),
+            params: given().map(param).collect(),
             results: results.clone(),
             is_closure: false,
         });
@@ -3770,8 +3780,9 @@ impl Walker {
     fn signature(&mut self, f: &FnDecl) {
         f.type_defaults.iter().for_each(|(_, ty)| self.type_expr(ty));
         for (i, param) in f.params.iter().enumerate() {
-            // `&self` has the type it's written in, but doesn't spell its name.
-            if !(f.has_self && i == 0) {
+            // `&self` has the type it's written in, but doesn't spell its name. In a declaration for C, a type can name a
+            // parameter, so all names come first.
+            if !(f.has_self && i == 0 || f.is_c) {
                 self.type_expr(&param.ty);
             }
             let place = (self.file, param.name.span.start);
@@ -3783,6 +3794,9 @@ impl Walker {
                 // Only C knows what happens to it.
                 self.symbols[id].reads += usize::from(f.is_c);
             }
+        }
+        if f.is_c {
+            f.params.iter().for_each(|param| self.type_expr(&param.ty));
         }
         for ty in [&f.return_type, &f.error_type].into_iter().flatten() {
             self.type_expr(ty);
@@ -3888,6 +3902,15 @@ impl Walker {
 
     fn type_expr(&mut self, ty: &TypeExpr) {
         match &ty.kind {
+            // Its parameter can come after it. Another name is a mistake that the checker reports.
+            TypeKind::CPart { of, .. } => {
+                if let Some(id) = self
+                    .lookup(&of.name)
+                    .filter(|id| self.symbols[*id].kind == Kind::Param)
+                {
+                    self.use_symbol(id, of.span);
+                }
+            }
             TypeKind::Named(name) => {
                 if let Some(id) = self.type_param(name) {
                     self.use_symbol(id, ty.span);
@@ -5710,7 +5733,7 @@ impl Walker {
             expr: object,
         } = &place.kind
         {
-            let on = self.expr(object);
+            let on = self.before_dot(object);
             if matches!(on, Ty::TypeName(..) | Ty::Module(_)) {
                 // `Side.Left` makes a new value.
                 break;
@@ -5732,8 +5755,21 @@ impl Walker {
 
     /// The type of `object.field`, with the types in brackets after it.
     fn field_with(&mut self, object: &Expr, field: &Ident, given: Option<Vec<Ty>>) -> Ty {
-        let ty = self.expr(object);
+        let ty = self.before_dot(object);
         self.field_of(ty, object, field, given)
+    }
+
+    /// The type of what stands before a dot. `int.max` belongs to the type, also in a file with a function `int`.
+    fn before_dot(&mut self, object: &Expr) -> Ty {
+        if let ExprKind::Ident(name) = &object.kind
+            && PRIMITIVES.contains(&name.as_str())
+            && self.item_named(object).is_some_and(|id| self.symbols[id].kind == Kind::Fn)
+        {
+            let ty = Ty::TypeName(name.clone(), Vec::new());
+            self.remember(object.span, &ty);
+            return ty;
+        }
+        self.expr(object)
     }
 
     /// The field of `object`, which has this type.
@@ -5885,7 +5921,7 @@ impl Walker {
         if self.item_named(owner).is_some_and(is_item) || self.item_named(inner).is_some() {
             return None;
         }
-        let ty = self.expr(object);
+        let ty = self.before_dot(object);
         if self.are_types(&ty, &field.name, callee) {
             types.iter().for_each(|ty| self.type_expr(ty));
             let given = types.iter().map(|ty| self.ty(ty)).collect();
@@ -6018,7 +6054,7 @@ impl Walker {
                 let is_type =
                     |&id: &SymbolId| matches!(self.symbols[id].kind, Kind::Enum | Kind::Struct);
                 let Some(parent) = self.item_named(name).filter(is_type) else {
-                    let ty = self.expr(object);
+                    let ty = self.before_dot(object);
                     return self.method((whole, callee), ty, object, field, given, args);
                 };
                 if field.name == PROBE {
@@ -7377,6 +7413,8 @@ fn fn_header(
         .map(|(i, p)| {
             let what = match receiver {
                 Some(receiver) if i == 0 => receiver.to_string(),
+                _ if p.ty.is_c_part() => p.name.name.clone(),
+                _ if f.is_c => format!("{}: {}", p.name.name, fmt_type(&p.ty)),
                 _ => format!("{}: {}", p.name.name, to_type(&p.ty)),
             };
             format!("{what}{}", from_text(&p.from))

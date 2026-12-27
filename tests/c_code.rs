@@ -18,6 +18,11 @@ const PROGRAM_OUT: &str = include_str!("c_code/main.txt");
 const WRONG: &str = include_str!("c_code/wrong.kr");
 const WRONG_OUT: &str = include_str!("c_code/wrong.txt");
 
+const MACROS: &str = include_str!("c_code/macros.kr");
+const MACROS_OUT: &str = include_str!("c_code/macros.txt");
+const MACROS_WRONG: &str = include_str!("c_code/macros_wrong.kr");
+const MACROS_WRONG_OUT: &str = include_str!("c_code/macros_wrong.txt");
+
 const MANIFEST: &str = r#"[package]
 name = "store"
 version = "0.1.0"
@@ -107,6 +112,18 @@ fn every_kind_of_c_function_can_be_called() {
     for mode in ["--debug", "--release"] {
         assert_eq!(project.run(&["run", mode]), PROGRAM_OUT, "{mode}, in parts");
     }
+}
+
+/// A macro can be a value or a statement, and it has no types.
+#[test]
+fn macros_can_be_called_like_functions() {
+    let project = Project::with_library(MACROS);
+    project.write("c/macros.h", include_str!("c_code/macros.h"));
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.run(&["run", mode]), MACROS_OUT, "{mode}");
+    }
+    project.write("src/main.kr", MACROS_WRONG);
+    assert_eq!(project.build_error(&["--debug"]), MACROS_WRONG_OUT);
 }
 
 #[test]
@@ -535,6 +552,81 @@ fn main() {
     let want = "true false true\nfalse true true\ntrue\ntrue true 2\ntrue\ntrue false\n";
     for mode in ["--debug", "--release"] {
         assert_eq!(project.run(&["run", mode, "main.kr"]), want, "{mode}");
+    }
+}
+
+/// C only gets an address, so the arguments after it can read the data. They can't move or change it, and when C runs,
+/// nothing else may point there.
+#[test]
+fn arguments_after_a_pointer_can_read_the_data() {
+    let header = "typedef struct { int n; int items[2]; } box;
+static inline int fill(int *p, unsigned long n) { for (unsigned long i = 0; i < n; i++) p[i] = (int)n; return (int)n; }
+static inline int two(int *p, unsigned long n, int *q, unsigned long m) { return fill(p, n) + fill(q, m); }
+static inline int copy(int *to, const int *from) { return *to = *from; }
+static inline int add(box *b, int n) { return b->n += n; }
+";
+    let start = r#"extern "C" from "fill.h" {
+    struct box { n: i32, items: [i32; 2] }
+    fn fill(p: *mut i32, n: usize) -> i32
+    fn two(p: *mut i32, n: usize, q: *mut i32, m: usize) -> i32
+    fn copy(to: *mut i32, from: *i32) -> i32
+    fn add(b: *mut box, n: i32) -> i32
+}
+struct Held { p: &i32 }
+fn size(xs: &[i32]) -> usize { return xs.len() }
+fn grow(xs: &mut [i32]) -> usize {
+    xs.push(1)
+    return xs.len()
+}
+fn take(xs: [i32]) -> usize { return xs.len() }
+fn hold(h: &mut Held from p, p: &i32) -> usize {
+    h.p = p
+    return 1
+}
+fn in_kraken(xs: &mut [i32], n: usize) { xs[0] = n as i32 }
+"#;
+    let main = r#"fn all_of(xs: &mut [i32]) -> i32 {
+    fill(xs, xs.len())
+    xs[0] = 7
+    return fill(&mut xs[1], xs.len() - 1)
+}
+fn main() {
+    let mut xs: [i32] = [1, 2, 3]
+    let mut b = box(n: 2, items: [5, 6])
+    print(fill(&mut xs, xs.len()), xs)
+    print(fill(&mut xs, size(&xs) - xs[0] as usize + 2), xs)
+    print(all_of(&mut xs), xs)
+    print(two(&mut xs, xs.len(), &mut b.items, b.items.len()), xs, b.items)
+    print(add(&mut b, b.n), two(&mut b.items, b.items.len(), &mut b.n, 1), b.n)
+    let mut lists: [[i32]] = [[1, 2], [3]]
+    print(fill(&mut lists[0], lists[1].len()), fill(&mut lists[1], lists[1].len()), lists)
+}
+"#;
+    let project = Project::new(&[("fill.h", header), ("main.kr", &format!("{start}{main}"))]);
+    let want = "3 [3, 3, 3]\n2 [2, 2, 3]\n2 [7, 2, 2]\n5 [3, 3, 3] [2, 2]\n4 3 1\n1 1 [[1, 2], [1]]\n";
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.run(&["run", mode, "main.kr"]), want, "{mode}");
+    }
+
+    let twice = "cannot borrow `xs` more than once in the same call when one borrow is `&mut`";
+    let kept = "cannot modify `xs` while `h` keeps a borrow of it from the same statement";
+    let wrong = [
+        ("fill(&mut xs, grow(&mut xs))", twice),
+        ("fill(&mut xs, fill(&mut xs, 1) as usize)", twice),
+        ("fill(&mut xs, take(xs))", "cannot move `xs` while it is borrowed"),
+        ("fill(&mut xs, if true { xs.push(1); 1 } else { 0 })", "cannot push into `xs` while it is borrowed"),
+        ("fill(&mut xs, if true { xs = []; 1 } else { 0 })", "cannot reassign `xs` while it is borrowed"),
+        ("copy(&mut xs, &xs)", twice),
+        ("copy(&mut xs[0], &xs[1])", twice),
+        ("two(&mut xs, xs.len(), &mut xs, xs.len())", twice),
+        ("fill(&mut xs, hold(&mut h, &xs[0]))", kept),
+        ("in_kraken(&mut xs, xs.len())", "cannot use `xs` while it is mutably borrowed"),
+    ];
+    for (call, message) in wrong {
+        let main = format!("fn main() {{\n    let mut xs: [i32] = [1, 2]\n    let y: i32 = 1\n    let mut h = Held(p: &y)\n    {call}\n    print(*h.p)\n}}\n");
+        project.write("main.kr", &format!("{start}{main}"));
+        let error = project.build_error(&["main.kr"]);
+        assert!(error.contains(message), "{call}: {error}");
     }
 }
 

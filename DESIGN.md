@@ -1299,6 +1299,16 @@ pub struct User {
 
 ---
 
+### What a module or a library can reach (`kraken reach`)
+
+The compiler lists for each module of a program, and for each library, whether it can use files, the network, other programs, C code or environment variables, and where.
+
+- **It goes by names.** Each function and type that names something from the list has it too, through other modules as well. It counts that the code is there, not that it is called, so code can't hide by never being called in a test.
+- **Where it begins**: the parts of `std` whose code is in the runtime (`by_runtime` in `src/reach.rs`), each `extern "C"` block, and `sources`, `link` and `frameworks` in `kraken.toml`. A test compares the first with the functions of the system that the C code of the runtime calls. It fails for a function of the system that nobody has looked at.
+- **C code can do everything.** So the list only says that there is some, and where.
+- **It costs programs nothing.** The compiler makes the list, and nothing of it is in the program.
+- **When it may grow.** If a later Kraken finds more in a library than the one that wrote `kraken.lock`, each project with this library stops until somebody allows it. So for what is there already, the list only grows in a version such as 0.5.0, and not in 0.4.1, and `CHANGELOG.md` says it. The one exception is a hole through which a library reaches something without the question. That is repaired at once, and `CHANGELOG.md` says that too.
+
 ### Calling C (`extern "C"`)
 
 ```rust
@@ -1340,7 +1350,7 @@ An `extern "C"` block declares functions, structs and constants of C. Around the
 
 - **The header is always named.** When the program is built, clang compares every declaration with it. A wrong size, sign, name or number of parameters is an error, and the message shows how to write the declaration. `kraken check` doesn't need the header, so it doesn't compare.
 - **C functions and structs only exist in the file that declares them.** They can't be `pub`, and nothing that is `pub` can have a C pointer in its signature.
-- **A macro that is used like a function** can be declared like one, with the types that fit. If there is also a function with that name, Kraken calls the function.
+- **A macro that is used like a function** can be declared like one, with the types that fit. It can also be a statement, such as `do { .. } while (0)`. Then it has no result. If there is also a function with that name, Kraken calls the function.
 - **Constants have no value here:** `const SQLITE_BUSY: i32`. It comes from the header in every build, also for a macro and for a value of an `enum`. The type can be a number, `bool` or `&str`, and the build stops if the value doesn't fit. Then it's a constant like any other: it can be an arm of a `when` or a number in an array, and costs nothing at run time. Only the length of an array, `[i32; N]`, and the value of another constant can't use it, because `kraken check` needs those and doesn't read the header.
 - **`struct sqlite3` has no fields here.** Only C knows what is in it, so a program can only have a pointer to it.
 - **A struct with fields** is a value like any other: `struct SDL_FRect { x: f32, y: f32, w: f32, h: f32 }`. A program can make one, read and change its fields, copy it, keep it in a list, and pass it with `&r` or `&mut r`.
@@ -1354,7 +1364,7 @@ An `extern "C"` block declares functions, structs and constants of C. Around the
   - Not possible yet, each with an error that says so: bit fields, fields at odd places in a packed struct, functions in fields, arrays without a length, arrays of `bool`, and structs that have to start at a multiple of more than 16. A small C function can read those.
 - **A union** has all of its fields in the same place: `union SDL_Event { type: u32, key: SDL_KeyboardEvent, .. }`. A new one gets one field, `SDL_Event(type: 1)`, or is all zero, `SDL_Event(..)`. Reading a field takes the bytes as they are, as in C, and only the program can know which field is in use. So `print` shows only its name, and a pointer to one field holds the whole union.
   - Kraken code can't make a pointer out of a number. If a field with a pointer is in the same place as another field, only C can change that other one, and `&mut` of it isn't possible either. Reading always works.
-- **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call. For a `&str`, use `c.text`, because C text ends with a zero byte.
+- **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call, with one difference: after a `&mut xs`, the other arguments can still read `xs`, because C only gets an address. So `memset(&mut xs, 0, xs.len())` works. They can't change it, and `f(&mut xs, &xs)` is refused, because C could then write to what the other pointer reads. For a `&str`, use `c.text`, because C text ends with a zero byte.
 - **Null:** if C gives null for a type without a `?`, that is a panic.
 - **Kraken can't read through a C pointer.** `std/c` copies: `c.read_text(p) -> str?` for text that ends with a zero byte, `c.read_bytes(p, len) -> [u8]`, `c.read(p) -> T` for a number or a struct with fields, and `c.text(s) -> [u8]?` for the way to C. `c.read(e).kind` costs what `e->kind` costs in C: clang only reads the fields that are used. Two C pointers are equal if they lead to the same place.
 - **A value with a C pointer in it stays in its task**, because many C libraries don't allow anything else.
@@ -1388,18 +1398,33 @@ fn bye() { print("bye") }
 fn main() {
     atexit(bye)
     let mut xs: [i32] = [3, 1, 2]
-    qsort(&mut xs, 3, 4, |a, b| *a - *b)
+    qsort(&mut xs, xs.len(), 4, |a, b| *a - *b)
 }
 ```
 
 - **`&fn(..)`** is for a function that C only calls during this call, and on the same thread. **`fn(..)`** is for one that C can keep, and call later or from another thread. The header doesn't say which one it is, so this has to come from the documentation of the C library.
 - **What C can get:** the name of a function, or a closure that uses nothing from outside. C only gets an address, and it is always the same one for the same function, so functions such as `SDL_RemoveEventWatch` find it.
+- **A closure that uses something** needs a `void *` in C that comes back with every call. In the declaration, `clicked.data` is the one that belongs to `clicked`, and a call leaves it out:
+
+  ```rust
+  extern "C" from "window.h" {   // void window_run(void (*clicked)(void *data, int id), void *data);
+      fn window_run(clicked: &mut fn(clicked.data, i32), clicked.data)
+  }
+
+  fn count_clicks() -> int {
+      let mut count = 0
+      window_run(|id| { count += 1 })
+      return count
+  }
+  ```
+
+  The rules are the ones for every closure: with `&mut fn(..)` it can change variables, with `&fn(..)` only read them. If C calls one that changes variables again while it still runs, that is a panic. One that only reads can run again, and what is behind a `Mutex` can be changed by it. C can't keep a closure with `data` yet.
 - **What C can give:** numbers, `bool`, C pointers, and `&T` or `&mut T`, with a `?` if it can be null. If C gives null for a type without a `?`, that is a panic. So is the same address for two parameters if one of them is a `&mut`.
 - **A panic ends the whole program**, also in a task, because C can't clean up. `sync.catch_panic` inside of the function catches it before it gets to C. For the same reason, the function can't have `fails`.
-- **The function can do everything that others can**, also start tasks and wait for them, on a thread that Kraken didn't start as well. A task that waits in there keeps its thread, because C has to go on in the same one. If 256 tasks do that at the same time, the others have to wait, and the program says so.
-- **What Kraken can't check here:** that C really calls a `&fn` only during the call, `longjmp` over a Kraken function, and that a thread of C has enough stack. Where C has a `...`, such as in `curl_easy_setopt`, its header says nothing about the type of the function, so that has to come from the documentation too. Everywhere else, a function that can't be compared is refused. A function for `signal` is refused, because almost nothing is allowed in there.
+- **The function can do everything that others can**, also start tasks and wait for them, on a thread that Kraken didn't start as well. A task that waits in there keeps its thread, because C has to go on in the same one. Another thread runs the other tasks meanwhile. If 256 tasks do that at the same time, the others have to wait, and the program says so.
+- **What Kraken can't check here:** that C really calls a `&fn` or a `&mut fn` only during the call and on the same thread, `longjmp` over a Kraken function, and that a thread of C has enough stack. Where C has a `...`, such as in `curl_easy_setopt`, its header says nothing about the type of the function, so that has to come from the documentation too. Everywhere else, a function that can't be compared is refused. A function for `signal` is refused, because almost nothing is allowed in there.
 
-**How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed. For the constants and the fields of structs, clang compiles another small file with one variable for each constant and struct, and the compiler reads the values and places from the result. Nothing of that is kept for the next build, because a header can change. The generated C of the program has the fields in the same places, and clang checks that again there. A struct by itself goes to the small function like in C, in registers if it fits. Which registers depends on the type of each field, so one with parts that the program doesn't know goes there as numbers of 8 bytes, and a large one with a pointer. The small function then gives it to C by itself.
+**How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed. For the constants and the fields of structs, clang compiles another small file with one variable for each constant and struct, and the compiler reads the values and places from the result. The generated C of the program has the fields in the same places, and clang checks that again there. The answers stay in the cache until a file changes that clang has read for them. If a header changes during a build, the build stops and says so, because the program and its C functions must have the same numbers and places. A struct by itself goes to the small function like in C, in registers if it fits. Which registers depends on the type of each field, so one with parts that the program doesn't know goes there as numbers of 8 bytes, and a large one with a pointer. The small function then gives it to C by itself.
 
 **What it costs:** fields, `&x` and constants cost nothing. Each call goes through its small function, and that takes about 1 cycle more than in Rust on a Mac with ARM, and nothing on Linux. In a loop that takes 200 million events of 128 bytes out of a queue of C and reads their fields, that is 8.5 cycles for each event against 7.0 in Rust. Structs up to 16 bytes, and up to 32 with only `f32` or `f64`, go to C and back in registers: 4.2 cycles for a call with two of 8 bytes, 3.2 in Rust. A larger one is copied once more than in Rust: 21 cycles against 16 for 32 bytes of `i64`. A pointer such as `&x` has no copy. Calling C directly would save this cycle, but then a wrong type of a number would be accepted without a message.
 

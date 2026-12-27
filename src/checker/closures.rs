@@ -282,6 +282,10 @@ impl<'a> FnChecker<'a> {
         }
         let used = self.used_places(&mut around);
         let Around { leads_to, .. } = around;
+        if can_change && self.given_to_c.contains(&span) && !used.iter().any(|(_, changes, _)| *changes) {
+            // C can call it again while it still runs. So the function that C calls needs no check for that.
+            self.findings.expr_types.insert(span, Type::make_ref(false, Type::Fn(Box::new(f.clone()))));
+        }
         // One error for each of them is enough.
         refilled.into_iter().for_each(|id| self.refill(id));
         let value = self.value_of_closure(Type::make_ref(can_change, Type::Fn(Box::new(f))), used, head);

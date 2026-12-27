@@ -31,9 +31,10 @@ Each arm is a pattern and a block. Only one arm runs, and there is no `break`.
 
 | Pattern | Fits |
 | :--- | :--- |
-| `Close` | This variant of an [enum](ref-enums.md), without the name of the enum |
+| `Close` | This variant of an [enum](ref-enums.md). The name of the enum isn't needed |
 | `Click(x, y)` | This variant, and gives names to its values. `_` leaves one out |
 | `1`, `"yes"`, `'a'`, `true` | A value that is equal |
+| `LEFT`, `keys.LEFT` | The value of a [constant](#constants) |
 | `1 \| 2 \| 3` | One of several |
 | `none` | An [optional](ref-optionals.md) without a value |
 | `_` | Everything else. Put it last, because nothing after it can run |
@@ -93,6 +94,46 @@ A `bool` is complete with `true` and `false`, and a `bool?` with `none` as well.
 
 If several variants stand in one arm, each side needs the same names with the same types: `Opened(n) | Closed(n) { n }`.
 
+## Constants
+
+A [constant](ref-variables.md#const) can be an arm too, also one of another module, `keys.LEFT`, or one [from a C header](ref-c.md#constants):
+
+```kraken
+const LEFT = 37
+const RIGHT = 39
+
+fn step(key: int) -> int {
+    return when key {
+        LEFT { -1 }
+        RIGHT { 1 }
+        _ { 0 }
+    }
+}
+
+fn main() {
+    print(step(37), step(39), step(13))
+}
+//> -1 1 0
+```
+
+A name in an arm never makes a new variable. If there is no constant with this name, that is an error:
+
+```kraken error
+const LEFT = 37
+
+fn main() {
+    when 37 {
+        LEFTT { print("left") }
+        _ {}
+    }
+}
+```
+
+```text
+error: cannot find constant `LEFTT`
+  = help: did you mean `LEFT`?
+```
+
 ## Nothing can be missing
 
 The arms have to cover every case. For an enum, that is every variant. For numbers and text, there has to be a `_`. So when you add a variant, the compiler shows every `when` that has to change.
@@ -111,7 +152,7 @@ error: `when` on `i64` is not exhaustive
   = help: add a `_` arm to match the rest
 ```
 
-Two arms for the same value are an error too.
+Two arms for the same value are an error too, also if they are two constants with one value.
 
 ## As a value
 

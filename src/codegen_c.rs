@@ -24,13 +24,14 @@ use crate::c_reach::ReachesC;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
-    IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrWay, IrTerm, IrVariant, LocalId, Printed, SHOW,
+    IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrTerm, IrVariant, IrWay, LocalId,
+    Printed, SHOW, is_way_from_c,
 };
 use crate::kept_branches::kept_branches;
 use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
-    KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
+    KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
     KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::span::Span;
@@ -671,6 +672,8 @@ struct CGenerator<'a> {
     in_unions: HashSet<String>,
     /// The functions that C calls and that can wait, in a program with tasks. True for one that C keeps.
     waits_in_c: HashMap<&'a str, bool>,
+    /// The functions that C calls with a closure that it could call again before the closure is done.
+    called_again_by_c: HashSet<&'a str>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
@@ -853,6 +856,7 @@ impl<'a> CGenerator<'a> {
                 true => crashes::called_by_c_that_wait(module, registry),
                 false => HashMap::new(),
             },
+            called_again_by_c: crashes::called_again_by_c(module, registry),
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
             gaps: RefCell::default(),
@@ -960,6 +964,18 @@ impl<'a> CGenerator<'a> {
 
     fn uses_std_sync(&self) -> bool {
         self.uses_std_module("std/sync::") || self.module.functions.iter().any(IrFunction::starts_task)
+    }
+
+    /// The part of the runtime for `std/random`, if the program has this module. `before` is what C has to know before it.
+    fn emit_random_runtime(&mut self, before: &str, has_tasks: bool) {
+        if !self.module.functions.iter().any(|f| f.name == RANDOM_STEP) {
+            return;
+        }
+        self.out.push_str(before);
+        if has_tasks {
+            self.out.push_str("#define KR_RANDOM_TASKS 1\n");
+        }
+        self.out.push_str(KRAKEN_RANDOM_H);
     }
 
     /// The part of the runtime for closures that are kept, if the program has any.
@@ -1121,6 +1137,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
         self.emit_kept_runtime(uses_sync);
+        self.emit_random_runtime("#define KR_RANDOM_PARTS 1\n", uses_sync);
         self.out.push_str("\n/* Generated Types */\n");
         self.emit_forward_typedefs();
         self.emit_container_headers();
@@ -1212,6 +1229,7 @@ impl<'a> CGenerator<'a> {
         // 3. Globals + non-inline helpers shard (+ radix sort helpers if used)
         self.out
             .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
+        self.emit_random_runtime("#define KR_RANDOM_HERE 1\n", false);
         self.emit_consts();
         self.emit_sharded_non_inline_helper_defs();
         if !radix_sort_fns.is_empty() {
@@ -1375,6 +1393,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(KRAKEN_BYTES_H);
         }
         self.emit_kept_runtime(uses_sync);
+        self.emit_random_runtime("", uses_sync);
         self.out.push_str("\n/* ============================================================================\n");
         self.out.push_str(" * Generated Types\n");
         self.out.push_str(" * ============================================================================ */\n\n");
@@ -9532,6 +9551,8 @@ impl<'a> CGenerator<'a> {
                 let escaped = escape_c_str(s);
                 format!("kr_strview_lit(\"{escaped}\", {}u)", s.len())
             }
+            // C gives the closure back as a `void *`, and here that has a type.
+            IrConst::Function(name) if is_way_from_c(name) => format!("(void*){}", c_fn_name(name)),
             IrConst::Function(name) => c_fn_name(name),
             IrConst::StrViewPlace(_) => unreachable!("`emit_inst` writes the text first"),
             IrConst::NumericMin(ty) => match ty {
@@ -10542,24 +10563,38 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         // C can give the same pointer twice, so nothing here may count on it.
         let sig = self.fn_sig_string(f).replace("* restrict v", "* v");
         writeln!(self.out, "{sig} {{").unwrap();
-        let called = f.blocks[0].insts.iter().find_map(|inst| match inst {
-            IrInst::Call { callee, .. } => callee.function(),
-            _ => None,
-        });
-        let called = called.expect("it calls a function");
-        let shown = calls::shown_name(called, |test| self.module.tests.get(test).map(|test| &test.name[..]));
+        let Some(IrInst::Call { callee, args, .. }) = f.blocks[0].insts.first() else {
+            unreachable!("it only calls a function");
+        };
+        let shown = match callee.function() {
+            Some(name) => calls::shown_name(name, |test| self.module.tests.get(test).map(|test| &test.name[..])),
+            None => "a closure".to_string(),
+        };
         let shown = escape_c_str(&shown);
-        for (id, name, ty) in &f.params {
-            if matches!(ty, Type::Ref { .. } | Type::CPtr { .. }) {
-                let message = format!("C gave null for `{name}` in {shown}, but its type has no `?`");
-                writeln!(self.out, "    if (KR_UNLIKELY(v{id} == NULL)) kr_fatal(\"{message}\");").unwrap();
+        let never_null: Vec<(LocalId, &str)> = f
+            .params
+            .iter()
+            .filter(|(_, _, ty)| matches!(ty, Type::Ref { .. } | Type::CPtr { .. }))
+            .map(|(id, name, _)| (*id, &name[..]))
+            .collect();
+        if !never_null.is_empty() {
+            // One way out for all of them. With more, clang makes a stack frame in each call.
+            let tests: Vec<String> = never_null.iter().map(|(id, _)| format!("v{id} == NULL")).collect();
+            let mut message = String::new();
+            for (i, (id, name)) in never_null.iter().enumerate() {
+                if i + 1 < never_null.len() {
+                    write!(message, "v{id} == NULL ? ").unwrap();
+                }
+                write!(message, "\"C gave null for `{name}` in {shown}, but its type has no `?`\"").unwrap();
+                message += if i + 1 < never_null.len() { " : " } else { "" };
             }
+            writeln!(self.out, "    if (KR_UNLIKELY({})) kr_fatal({message});", tests.join(" || ")).unwrap();
         }
         let pointers: Vec<(LocalId, &str, bool)> = f
             .params
             .iter()
             .filter_map(|(id, name, ty)| match ty.in_sum() {
-                Type::Ref { mutable, .. } => Some((*id, &name[..], *mutable)),
+                Type::Ref { mutable, .. } if ty.as_closure().is_none() => Some((*id, &name[..], *mutable)),
                 _ => None,
             })
             .collect();
@@ -10573,22 +10608,44 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             }
         }
         let has_edge = self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in(f, &[0]));
-        let given: Vec<String> = f.params.iter().map(|(id, _, _)| format!("v{id}")).collect();
-        let cname = c_fn_name(called);
-        let call = format!("{}{cname}({})", calls::mark(1), given.join(", "));
+        let closure = f.params.iter().find(|(_, _, ty)| ty.as_closure().is_some());
+        let given = closure.iter().map(|(id, _, _)| id).chain(args).map(|id| format!("v{id}"));
+        let given: Vec<String> = given.collect();
+        let (code, name) = match callee.function() {
+            Some(name) => (String::new(), c_fn_name(name)),
+            None => {
+                let (id, _, ty) = closure.expect("it calls the closure that it gets");
+                (format!("    {}_code code = v{id}->code;\n", self.c_type(ty.behind_pointers())), "code".to_string())
+            }
+        };
+        let call = format!("{}{name}({})", calls::mark(1), given.join(", "));
+        // While it runs, the closure has no code. So C can't call it again, and nothing else can change what it changes.
+        let (runs, ran) = match closure.filter(|_| self.called_again_by_c.contains(&f.name[..])) {
+            Some((id, _, _)) => {
+                let message = format!("C called {shown} again while it still runs");
+                let test = format!("    if (KR_UNLIKELY(v{id}->code == NULL)) kr_fatal(\"{message}\");\n");
+                let place =
+                    format!("(({}*)(uintptr_t)v{id})->code", self.c_type(self.local_type(*id).behind_pointers()));
+                let taken = format!("    __typeof__(v{id}->code) runs = v{id}->code;\n    {place} = NULL;\n");
+                (test + &taken, format!("    {place} = runs;\n"))
+            }
+            None => Default::default(),
+        };
         let (put, back) = match &f.return_type {
             Type::Void => (String::new(), ""),
             ty => (format!("{} result = ", self.c_type(ty)), "    return result;\n"),
         };
         let (edge, left) = match has_edge {
             true => ("    __attribute__((cleanup(kr_c_edge))) bool left = false;\n", "    left = true;\n"),
+            // So that the call doesn't become a jump. Then this function would be missing in the list of a panic.
+            false if self.crashes.is_none() => ("", "    __asm__ volatile(\"\");\n"),
             false => ("", ""),
         };
         let (hold, let_go) = match f.is_kept_by_c() && self.waits_in_c.contains_key(&f.name[..]) {
             true => ("    KrHeld held = kr_c_hold();\n", "    kr_c_let_go(held);\n"),
             false => ("", ""),
         };
-        writeln!(self.out, "{edge}{hold}    {put}{call};\n{let_go}{left}{back}}}\n").unwrap();
+        writeln!(self.out, "{edge}{hold}{code}{runs}    {put}{call};\n{ran}{let_go}{left}{back}}}\n").unwrap();
         // The list of a panic says `called by C code`. Only C knows the place.
         let (c_name, calls) = (c_fn_name(&f.name), vec![Span::default()]);
         self.callers.push(Caller { c_name, name: "C code".to_string(), calls, uses: HashSet::new() });
@@ -10596,7 +10653,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
 
     /// Whether each part of the program could have this function of the library.
     fn needs_no_system_header(&self, f: &IrFunction) -> bool {
-        ["std/collections::", "std/json::"].iter().any(|module| self.template_of(f).starts_with(module))
+        let of_library = ["std/collections::", "std/json::", RANDOM_STEP, RANDOM_INSIDE];
+        of_library.iter().any(|name| self.template_of(f).starts_with(name))
     }
 
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
@@ -10904,6 +10962,20 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     memcpy(&_value, _from, sizeof(_value));
     return _value;",
                 p(0)
+            ),
+            RANDOM_STEP => "    return kr_random_step();".to_string(),
+            // `below(.., i + 1)` is the upper half of some number of 64 bits times `i + 1`, so it is always below `i + 1`, and
+            // never above the last item. clang can't know that. As a promise to clang, lists of 4 to 6 items took 30 %
+            // longer than with a check. Without `-O`, `swap` checks it, with a message.
+            RANDOM_INSIDE => format!(
+                "#if defined(__OPTIMIZE__)
+    if (KR_UNLIKELY(v{place} >= v{len})) __builtin_trap();
+#else
+    (void)v{len};
+#endif
+    return v{place};",
+                place = p(0),
+                len = p(1)
             ),
 
             // ---- std/clock ----
@@ -12398,6 +12470,11 @@ fn escape(name: &str) -> String {
     }
     out
 }
+
+/// The function of the library that `kr_random_step` stands for.
+const RANDOM_STEP: &str = "std/random::step";
+/// The function of the library that checks the place for `shuffle`.
+const RANDOM_INSIDE: &str = "std/random::inside";
 
 /// The function of `runtime/text.h` that a function of the library stands for.
 fn in_text_h(template: &str) -> Option<&'static str> {
@@ -16634,6 +16711,27 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
                 s.spawn(move || part.iter().for_each(try_all));
             }
         });
+    }
+
+    /// The state for random numbers is only in programs with `std/random`. With tasks, `kr_random_place` looks it up again
+    /// after each wait: otherwise a task that goes on in another thread changes the state of the old thread.
+    #[test]
+    fn random_numbers_of_a_thread_are_looked_up_after_each_wait() {
+        let c_of = |modules: &[&str], body: &str| {
+            let imports: String = modules.iter().map(|module| format!("import \"std/{module}\"\n")).collect();
+            let src = format!("--- main.kr\n{imports}fn main() {{\n {body}\n}}\n");
+            let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+            assert!(errors.is_empty(), "{errors:?}");
+            emit_c(&ir::lower(&program, &registry), &registry)
+        };
+        assert!(!c_of(&[], "print(1)").contains("kr_random_step"));
+        let alone = c_of(&["random"], "print(random.int(1, 6))");
+        assert!(alone.contains("return kr_random_step();") && !alone.contains("#define KR_RANDOM_TASKS 1"));
+        let with_tasks = c_of(&["random", "sync"], "print(random.int(1, 6))\n sync.yield_now()");
+        assert!(with_tasks.contains("return kr_random_step();") && with_tasks.contains("#define KR_RANDOM_TASKS 1"));
+        assert!(KRAKEN_RANDOM_H.contains("KrRandomState* state = kr_random_place(kr_random_moved);"));
+        let shuffled = c_of(&["random"], "print(random.shuffled([1, 2, 3]))");
+        assert!(shuffled.contains("#if defined(__OPTIMIZE__)\n    if (KR_UNLIKELY(v0 >= v1)) __builtin_trap();\n#else\n"));
     }
 
     /// An own `string` of a type gives back all memory that it takes, also after a crash. So does an error that a `try`

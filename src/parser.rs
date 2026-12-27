@@ -90,6 +90,8 @@ struct Parser<'a> {
     lengths: Vec<Arc<ConstLen>>,
     /// Only there where a type parameter of an `impl` can have limits: the `Shape` in `Pair[T: Shape]`.
     impl_limits: Option<TypeLimits>,
+    /// Whether this is the first line of a C function, where a parameter can be `clicked.data`.
+    is_in_c: bool,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -108,6 +110,7 @@ impl<'a> Parser<'a> {
             unfinished: None,
             lengths: Vec::new(),
             impl_limits: None,
+            is_in_c: false,
             diagnostics: Vec::new(),
         }
     }
@@ -891,7 +894,11 @@ impl<'a> Parser<'a> {
             self.error_with_help("a C function with `...` can't be called yet", dots, help);
             return Err(());
         }
-        let mut f = self.parse_signature(None, None, None)?;
+        self.is_in_c = true;
+        let f = self.parse_signature(None, None, None);
+        self.is_in_c = false;
+        let mut f = f?;
+        parts_of_functions(&mut f.params);
         for (what, place) in [
             ("no type parameters", f.type_params.first().map(|param| param.span)),
             ("no `from`", f.return_from.first().map(|from| from.span)),
@@ -1368,6 +1375,13 @@ impl<'a> Parser<'a> {
                 params.push(param);
             } else {
                 let pname = self.expect_ident("parameter name")?;
+                if self.is_in_c && self.eat(&TokenKind::Dot) {
+                    params.push(c_part(pname, self.expect_ident("`data`")?));
+                    if self.eat(&TokenKind::Comma) {
+                        continue;
+                    }
+                    break;
+                }
                 self.expect(&TokenKind::Colon, "`:`")?;
                 let ty = self.parse_type()?;
                 let from = self.parse_from(Self::at_param_name)?;
@@ -3381,6 +3395,48 @@ impl<'a> Parser<'a> {
                     span,
                 );
                 Err(())
+            }
+        }
+    }
+}
+
+/// The parameter `clicked.data` of a C function.
+fn c_part(of: Ident, part: Ident) -> Param {
+    let (name, span) = (
+        format!("{}.{}", of.name, part.name),
+        of.span.merge(part.span),
+    );
+    Param {
+        name: Ident::new(name, span),
+        ty: TypeExpr {
+            kind: TypeKind::CPart { of, part },
+            span,
+        },
+        from: Vec::new(),
+        span,
+    }
+}
+
+/// Finds each `clicked.data` in the type of a function that C gets. It is read as the type `data` of a module `clicked`.
+fn parts_of_functions(params: &mut [Param]) {
+    let names: Vec<String> = params.iter().map(|param| param.name.name.clone()).collect();
+    for param in params {
+        let ty = match &mut param.ty.kind {
+            TypeKind::Ref { inner, .. } => &mut inner.kind,
+            kind => kind,
+        };
+        let TypeKind::Fn(f) = ty else { continue };
+        for given in &mut f.params {
+            let TypeKind::Qualified { module, item } = &given.ty.kind else {
+                continue;
+            };
+            if let TypeKind::Named(part) = &item.kind
+                && names.contains(&module.name)
+            {
+                given.ty.kind = TypeKind::CPart {
+                    of: module.clone(),
+                    part: Ident::new(part.clone(), item.span),
+                };
             }
         }
     }

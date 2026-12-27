@@ -11,15 +11,18 @@ mod closures_here;
 mod codegen_c;
 mod cpu;
 mod crashes;
+mod dependencies;
 mod diagnostics;
 mod doctor;
 mod format;
+mod git;
 mod ir;
 mod json;
 mod kept_branches;
 mod lexer;
 mod libraries;
 mod lint;
+mod lock;
 mod lsp;
 mod lsp_update;
 mod manifest;
@@ -30,15 +33,19 @@ mod parallel_build;
 mod parser;
 mod parts;
 mod radix_sort;
+mod reach;
+mod releases;
 mod runtime;
 mod scaffold;
 mod span;
 mod start_values;
 mod stdlib;
+mod store;
 mod test_runner;
 mod token;
 mod types;
 mod unused;
+mod versions;
 
 use std::collections::HashSet;
 use std::env;
@@ -80,7 +87,7 @@ struct Usage {
     options: &'static [&'static str],
 }
 
-const COMMANDS: [Usage; 13] = [
+const COMMANDS: [Usage; 17] = [
     Usage { name: "new", text: "usage: kraken new <name>", options: &[] },
     Usage { name: "lex", text: "usage: kraken lex <file.kr>", options: &[] },
     Usage { name: "ast", text: "usage: kraken ast <file.kr>", options: &[] },
@@ -116,6 +123,10 @@ const COMMANDS: [Usage; 13] = [
         text: "usage: kraken lint [paths] [--fix] [--error-format=human|json]",
         options: &["--fix", "--error-format"],
     },
+    Usage { name: "add", text: "usage: kraken add [<address>[@<version>] | <folder>] [--as <name>] [--allow <kinds>]", options: &["--as", "--allow"] },
+    Usage { name: "remove", text: "usage: kraken remove <library>... [--allow <kinds>]", options: &["--allow"] },
+    Usage { name: "update", text: "usage: kraken update [<library>...] [--allow <kinds>]", options: &["--allow"] },
+    Usage { name: "reach", text: "usage: kraken reach [file.kr]", options: &[] },
     Usage { name: "lsp", text: "usage: kraken lsp", options: &[] },
     Usage { name: "doctor", text: "usage: kraken doctor", options: &[] },
 ];
@@ -139,11 +150,15 @@ usage:
   kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)
   kraken fmt [paths]               format files in place (--check, --stdin)
   kraken lint [paths]              find mistakes and untidy code (--fix)
+  kraken add [library]             add a library, such as example.com/ada/colors, or write `kraken.lock` after a change
+  kraken remove <library>          remove a library
+  kraken update [library]          take the newest version of a library, or show what is new
+  kraken reach [file.kr]           show what can use files, the network, other programs or C code
   kraken lsp                       start the language server (editors run this)
   kraken doctor                    check your installation, clang, and standard library
   kraken --version                 print the compiler version
 
-Inside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, and `lint` work without a path.
+Inside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, `lint`, and `reach` work without a path.
 `check`, `build`, and `lint` also take `--error-format=human|json`.
 "
 );
@@ -165,6 +180,9 @@ fn run_command() {
         _ => (args, &[][..]),
     };
     // `kraken test` looks for it by itself, because the pattern after `--filter` can be anything.
+    if !["lsp", "doctor", "fmt"].contains(&&command[..]) {
+        releases::allow_downloads();
+    }
     let asks_for_help = command != "test" && args.iter().any(|arg| arg == "-h" || arg == "--help");
     if asks_for_help && !usage_of(command).is_empty() {
         print_usage(command);
@@ -178,11 +196,13 @@ fn run_command() {
         "ir" => run_ir(only_file(command, args)),
         "emit-c" => run_emit_c(only_file(command, args)),
         "new" => process::exit(scaffold::run(args)),
+        "add" | "remove" | "update" => run_change(command, args),
         "build" => run_build(args),
         "run" => run_exec(args, for_program),
         "test" => test_runner::run(&with_project_folder(args)),
         "fmt" => run_fmt(args),
         "lint" => run_lint(args),
+        "reach" => run_reach(args),
         "lsp" => process::exit(lsp::run(args)),
         "doctor" => {
             if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
@@ -442,7 +462,9 @@ fn fail(format: ErrorFormat, failure: Failure) -> ! {
 /// something is wrong with its `kraken.toml`.
 fn open_project(command: &str, format: ErrorFormat) -> Manifest {
     let Some(root) = manifest::find_root() else {
-        let message = "no file was given, and no `kraken.toml` was found in this folder or any parent folder";
+        // These never take a file.
+        let no_file = if ["add", "remove", "update"].contains(&command) { "" } else { "no file was given, and " };
+        let message = format!("{no_file}no `kraken.toml` was found in this folder or any parent folder");
         fail(format, Failure::new("no-project", message).with_usage(usage_of(command)));
     };
     let project = manifest::load(root).unwrap_or_else(|problem| stop_at(&problem, format));
@@ -453,6 +475,74 @@ fn open_project(command: &str, format: ErrorFormat) -> Manifest {
         stop_at(&problem, format);
     }
     project
+}
+
+/// `kraken add example.com/ada/colors`, or only `kraken add` after a change in `kraken.toml`. `kraken remove colors`.
+/// `kraken update colors`, or only `kraken update` to see what is new.
+fn run_change(command: &str, args: &[String]) {
+    let (mut names, mut word, mut kinds) = (Vec::new(), None, None);
+    let mut typed = format!("kraken {command}");
+    let mut left = args.iter();
+    while let Some(arg) = left.next() {
+        let (option, value) = arg.split_once('=').map_or((arg.as_str(), None), |(option, value)| (option, Some(value.to_string())));
+        let mut value = || value.clone().or_else(|| left.next().cloned()).unwrap_or_else(|| usage(command));
+        match option {
+            "--allow" if kinds.is_none() => kinds = Some(kinds_in(&value())),
+            "--as" if word.is_none() && command == "add" => {
+                let value = value();
+                typed += &format!(" --as {value}");
+                word = Some(value);
+            }
+            _ if arg.starts_with('-') => stop(unknown_option(command, arg)),
+            _ => {
+                typed += &format!(" {arg}");
+                if !names.contains(arg) {
+                    names.push(arg.clone());
+                }
+            }
+        }
+    }
+    let is_wrong = match command {
+        "add" => names.len() > 1 || names.is_empty() && word.is_some(),
+        "remove" => names.is_empty(),
+        // This only shows something.
+        _ => names.is_empty() && kinds.is_some(),
+    };
+    if is_wrong {
+        usage(command);
+    }
+    let allowed = releases::Allowed { kinds: kinds.unwrap_or_default(), command: typed };
+    let project = open_project(command, ErrorFormat::Human);
+    print_changes(match (command, &names[..]) {
+        ("add", [library, ..]) => dependencies::add(&project, library, word.as_deref(), &allowed),
+        ("add", _) => dependencies::lock(&project, &allowed),
+        ("remove", _) => dependencies::remove(&project, &names, &allowed),
+        (_, []) => dependencies::news(&project),
+        _ => dependencies::update(&project, &names, &allowed),
+    });
+}
+
+/// What stands after `--allow`, such as `files,net`.
+fn kinds_in(words: &str) -> Vec<reach::Kind> {
+    let kind = |word: &str| {
+        reach::Kind::from_word(word.trim()).unwrap_or_else(|| {
+            let all: Vec<&str> = reach::Kind::ALL.into_iter().map(reach::Kind::word).collect();
+            let message = format!("`{word}` is nothing that a library can reach");
+            stop(Failure::new("invalid-value", message).with_help(format!("after `--allow`, write one or more of `{}`", all.join(","))))
+        })
+    };
+    words.split(',').map(kind).collect()
+}
+
+fn print_changes(said: Result<Vec<String>, manifest::Problem>) {
+    let said = said.unwrap_or_else(|problem| stop_at(&problem, ErrorFormat::Human));
+    // Ignored, because the reader may close early, as `head` does.
+    let _ = said.iter().try_for_each(|line| writeln!(io::stdout(), "{line}"));
+}
+
+fn usage(command: &str) -> ! {
+    eprintln!("{}", usage_of(command));
+    process::exit(1)
 }
 
 /// Says what is wrong with a project, and stops.
@@ -493,8 +583,10 @@ fn project_folder() -> Option<String> {
 }
 
 /// Loads and checks a file with everything it imports. Prints the mistakes and stops if there are any.
-fn check_program(path: &str, format: ErrorFormat) -> (ast::Program, types::TypeRegistry, modules::Project) {
-    let project = modules::load(Path::new(path), &modules::Unsaved::new());
+///
+/// `manifest` is the project of the file, if it was opened already.
+fn check_program(path: &str, manifest: Option<&Manifest>, format: ErrorFormat) -> (ast::Program, types::TypeRegistry, modules::Project) {
+    let project = modules::load_program(Path::new(path), manifest);
     let project = project.unwrap_or_else(|err| fail(format, Failure::unreadable(path, &err)));
     // One file of a library is refused for the same reasons as all of them.
     if project.own_name.is_some()
@@ -561,9 +653,9 @@ fn run_check(args: &[String]) {
             (library.top.display().to_string(), check_loaded(all, format).1)
         }
         None => {
-            let entry = project.map(|project| entry_of(&project, "check", format));
+            let entry = project.as_ref().map(|project| entry_of(project, "check", format));
             let path = entry.or(input.map(str::to_string)).unwrap_or_default();
-            let registry = check_program(&path, format).1;
+            let registry = check_program(&path, project.as_ref(), format).1;
             (path, registry)
         }
     };
@@ -579,8 +671,48 @@ fn run_check(args: &[String]) {
     );
 }
 
+/// Shows what each module of a program, and each library, can reach outside of it. A library that is opened itself is
+/// one part, as in a program that uses it.
+fn run_reach(args: &[String]) {
+    let given = (!args.is_empty()).then(|| PathBuf::from(only_file("reach", args)));
+    // A list with a gap is no list, so a mistake in `kraken.toml` ends this.
+    let manifest = match &given {
+        None => Some(open_project("reach", ErrorFormat::Human)),
+        Some(path) => manifest::root_of(path)
+            .map(|root| manifest::load(root).unwrap_or_else(|problem| stop_at(&problem, ErrorFormat::Human))),
+    };
+    // In a project, every file counts. A single program can lie next to others that have nothing to do with it.
+    let load = if manifest.is_some() { modules::load_with_libraries } else { modules::load };
+    let open = |path: &Path| match load(path, &modules::Unsaved::new()) {
+        Ok(project) => project,
+        Err(err) => stop(Failure::unreadable(&path.display().to_string(), &err)),
+    };
+    let has = |project: &modules::Project, file: &Path| {
+        file.canonicalize().is_ok_and(|file| project.files.iter().any(|f| f.path.canonicalize().is_ok_and(|path| path == file)))
+    };
+    let start = manifest.as_ref().and_then(|manifest| manifest.entry.clone().or_else(|| libraries::first_file(manifest)));
+    // The list is the same for every file of a project. An example or another `main.kr` in it is a program of its own.
+    let project = match (start.map(|start| open(&start)), &given) {
+        (Some(project), None) => project,
+        (Some(project), Some(given)) if has(&project, given) => project,
+        (_, given) => open(given.as_deref().unwrap_or(Path::new(""))),
+    };
+    if let Some(problem) = &project.library_problem {
+        stop_at(problem, ErrorFormat::Human);
+    }
+    let settings = manifest.map(|manifest| manifest.c).unwrap_or_default();
+    match reach::of(&project, &settings) {
+        Ok(lists) => print!("{}", reach::render(&lists, &project)),
+        Err(mistakes) => {
+            let style = ColorMode::Auto.style(io::stderr().is_terminal());
+            mistakes.iter().for_each(|mistake| eprintln!("{}\n", project.render_with(mistake, &style)));
+            process::exit(1);
+        }
+    }
+}
+
 fn run_ir(path: &str) {
-    let (module, ..) = compile_to_ir(path, true, ErrorFormat::Human);
+    let (module, ..) = compile_to_ir(path, None, true, ErrorFormat::Human);
     let mut out = io::stdout().lock();
     for line in module.format_ir().lines() {
         if !write_stdout_line(&mut out, line) {
@@ -591,10 +723,11 @@ fn run_ir(path: &str) {
 
 fn compile_to_ir(
     path: &str,
+    manifest: Option<&Manifest>,
     release: bool,
     format: ErrorFormat,
 ) -> (ir::IrModule, types::TypeRegistry, modules::Project) {
-    let (program, mut registry, project) = check_program(path, format);
+    let (program, mut registry, project) = check_program(path, manifest, format);
     c_code::ask(&project, &mut registry, release).unwrap_or_else(|problem| stop_at_c(&problem, &project, format));
     let mut module = ir::lower(&program, &registry);
     module.sources = project.shown_sources();
@@ -635,7 +768,7 @@ fn stop_at_c(problem: &c_code::Problem, project: &modules::Project, format: Erro
 }
 
 fn run_emit_c(path: &str) {
-    let (module, registry, _) = compile_to_ir(path, true, ErrorFormat::Human);
+    let (module, registry, _) = compile_to_ir(path, None, true, ErrorFormat::Human);
     let c_src = codegen_c::emit_c(&module, &registry);
     let mut out = io::stdout().lock();
     let _ = out.write_all(c_src.as_bytes());
@@ -699,7 +832,7 @@ fn run_build(args: &[String]) {
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
 
-    let (module, registry, source) = compile_to_ir(&path, release, format);
+    let (module, registry, source) = compile_to_ir(&path, project.as_ref(), release, format);
     if !module.functions.iter().any(|f| f.name == "main") {
         fail(format, no_main(&path));
     }
@@ -821,7 +954,7 @@ fn run_exec(args: &[String], for_program: &[String]) {
         entry_of(project.insert(open_project("run", ErrorFormat::Human)), "run", ErrorFormat::Human)
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
-    let (module, registry, source) = compile_to_ir(&path, release, ErrorFormat::Human);
+    let (module, registry, source) = compile_to_ir(&path, project.as_ref(), release, ErrorFormat::Human);
     if !module.functions.iter().any(|f| f.name == "main") {
         stop(no_main(&path));
     }

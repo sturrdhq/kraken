@@ -2,6 +2,8 @@
 called
 and this one
 2
+twice 5
+twice 5
 [10, 20, 30]
 false true
 [30, 20, 10]

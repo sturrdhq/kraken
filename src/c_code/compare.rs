@@ -11,14 +11,15 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use super::callbacks::{self, Callback};
-use super::{Object, Problem, Settings, Temporary, flags, folder_with};
+use super::{Answered, Kept, Object, Problem, Settings, Temporary, flags, folder_with};
 use crate::ast::{ConstDecl, ExternDecl, FnDecl, Ident, Item, StructDecl, TypeExpr, fmt_type};
 use crate::codegen_c::c_fn_name;
 use crate::modules::{LoadedFile, Project};
 use crate::names::{c_name, without_modules};
+use crate::diagnostics::Failure;
 use crate::parallel_build::clang_not_run;
 use crate::span::{Diagnostic, Span};
-use crate::types::{CLayout, CWay, FloatType, FnSig, IntType, Type, TypeRegistry};
+use crate::types::{CLayout, CWay, ConstVal, FloatType, FnSig, IntType, Type, TypeRegistry};
 
 /// The rules for the comparison. They only count after the headers, which can break them.
 const RULES: &[&str] = &[
@@ -42,6 +43,10 @@ const OWN_FUNCTION: &str =
 /// What clang calls the check that a header says which parameters a function has.
 const NO_PARAMETERS: &str = "kraken-no-parameters";
 
+/// What `return` is called in the macros of C. There, it leaves the function that uses the macro. Here, that would only be
+/// the small one that calls it for Kraken, and the program would go on.
+const RETURN: &str = "kr_return_in_macro";
+
 /// The C blocks of one Kraken file.
 pub struct CFile<'a> {
     /// The folder of the Kraken file.
@@ -58,6 +63,8 @@ pub struct CConst<'a> {
     pub decl: &'a ConstDecl,
     pub full_name: String,
     pub ty: Type,
+    /// `InC` until clang has said it.
+    pub value: &'a ConstVal,
     pub header: &'a Ident,
 }
 
@@ -86,6 +93,8 @@ struct Function<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Place {
     Header,
+    /// The check that C still says the same as in the answers of clang. The number is that of the question.
+    Same(usize),
     Const(usize),
     Struct(usize),
     /// A struct, and one of its fields.
@@ -103,6 +112,18 @@ pub enum Place {
     Gives(usize, usize),
 }
 
+impl Place {
+    /// The function that the line belongs to.
+    fn function(self) -> Option<usize> {
+        match self {
+            Place::Header | Place::Same(_) | Place::Const(_) => None,
+            Place::Struct(_) | Place::Field(..) | Place::Whole(_) => None,
+            Place::Function(i) | Place::NoResult(i) | Place::Result(i) => Some(i),
+            Place::Param(i, _) | Place::Given(i, ..) | Place::Gives(i, _) => Some(i),
+        }
+    }
+}
+
 /// What is known about the C types that a declaration can mean. A `*u8` can be a `char *` or an `unsigned char *`.
 #[derive(Default)]
 pub struct Guesses {
@@ -112,8 +133,12 @@ pub struct Guesses {
     choices: HashMap<Place, usize>,
     /// The functions that only exist as a macro.
     macros: HashSet<usize>,
+    /// The macros that are a statement, such as `do { .. } while (0)`. So they have no result.
+    statements: HashSet<usize>,
     /// What the functions look like that C calls: which function gets them, and as which parameter.
     called: HashMap<(usize, usize), CSignature>,
+    /// The answers that depend on the place in the C file, such as `__LINE__`, or on the time. Nothing can check those.
+    unchecked: HashSet<usize>,
 }
 
 pub struct CError {
@@ -127,6 +152,18 @@ pub struct CError {
 }
 
 impl CError {
+    /// Whether a macro got another number of parameters than it has.
+    fn is_about_macro(&self) -> bool {
+        self.message.contains("macro invocation")
+    }
+
+    /// The name that C doesn't know, if that is the mistake.
+    fn says_undeclared(&self) -> Option<&str> {
+        let rest =
+            ["use of undeclared ", "call to undeclared "].iter().find_map(|start| self.message.strip_prefix(start))?;
+        rest.split('\'').nth(1)
+    }
+
     /// Whether clang stopped at a line such as `@interface Window : NSObject`. No line of C starts like that.
     fn is_in_objective_c(&self) -> bool {
         let mut parts = self.line.splitn(3, ':');
@@ -163,8 +200,9 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
             match item {
                 Item::Const(decl) => {
                     let full_name = c_name(at, &decl.name.name);
-                    let ty = registry.consts.get(&full_name)?.ty.clone();
-                    found.consts.push(CConst { decl, full_name, ty, header: &block.header });
+                    let known = registry.consts.get(&full_name)?;
+                    let (ty, value) = (known.ty.clone(), &known.value);
+                    found.consts.push(CConst { decl, full_name, ty, value, header: &block.header });
                 }
                 Item::Struct(decl) => {
                     let full_name = c_name(at, &decl.name.name);
@@ -181,7 +219,8 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
                     let name = c_name(at, &decl.name.name);
                     let is_used = used.contains(name.as_str());
                     let sig = registry.functions.get(&name)?;
-                    let callbacks = sig.params.iter().map(|(_, ty, _)| Callback::new(ty)).collect();
+                    let params = sig.params.iter().zip(&decl.params);
+                    let callbacks = params.map(|((_, ty, _), written)| Callback::new(ty, &written.ty)).collect();
                     found.functions.push(Function { decl, sig, header: &block.header, is_used, callbacks });
                 }
                 _ => {}
@@ -213,25 +252,74 @@ impl CFile<'_> {
         used.map(|f| (f.decl.name.name.clone(), f.header.name.clone()))
     }
 
-    pub fn build(&self, settings: &Settings) -> Result<PathBuf, Problem> {
+    /// Whether the program needs a C file for it. Constants are only values in the code of Kraken.
+    pub fn has_object(&self) -> bool {
+        !self.functions.is_empty() || !self.structs.is_empty()
+    }
+
+    pub fn build(&self, settings: &Settings, answered: &Answered, release: bool) -> Result<Kept, Problem> {
         let mut flags = flags(settings, Some(&self.folder));
         flags.extend(["-O2", "-Wno-everything", "-ferror-limit=0", "-fno-caret-diagnostics"].map(str::to_string));
+        // For the header, it has to look like the build in which clang gave the answers.
+        if !release && self.has_questions() {
+            flags.extend(["-U__OPTIMIZE__", "-D__NO_INLINE__=1"].map(str::to_string));
+        }
         let mut guesses = Guesses::default();
         let mut lines = self.lines(&guesses);
         let object = Object::new(&flags, &self.key(&lines.text), None)?;
-        if let Some(path) = object.find() {
-            return Ok(path);
+        if let Some(kept) = object.find() {
+            return Ok(kept);
         }
         // The message about the first guess is the one that fits what is written in Kraken.
         let first_messages = RefCell::new(HashMap::new());
         loop {
             let source = Temporary::new(&lines.text)?;
             let output = match object.make(&flags, &source.0)? {
-                Ok(path) => return Ok(path),
+                Ok(kept) => return Ok(kept),
                 Err(output) => output,
             };
-            let errors = read_errors(&output, &source, &lines);
-            for error in errors.iter().filter(|error| guesses.can_be_macro(error).is_none()) {
+            let mut errors = read_errors(&output, &source, &lines);
+            // If there is no function with the name, clang goes on with one that has a similar name. So all it says about the
+            // parameters and the result is about that one.
+            let unknown: HashSet<usize> = errors.iter().filter_map(|error| guesses.can_be_macro(error)).collect();
+            errors.retain(|error| {
+                let i = error.place.and_then(Place::function);
+                i.is_none_or(|i| !unknown.contains(&i)) || guesses.can_be_macro(error).is_some()
+            });
+            if errors.is_empty() {
+                return Err(format!("`clang` failed:\n{output}").into());
+            }
+            let other_answers = errors.iter().filter_map(|error| match error.place {
+                Some(Place::Same(i)) => Some(i),
+                _ => None,
+            });
+            let other_answers: HashSet<usize> = other_answers.collect();
+            // If C has no such type, or only with a word in front of it, the checks fail because of that.
+            let has_types = !errors.iter().any(|error| matches!(error.place, Some(Place::Struct(_))));
+            if has_types && !other_answers.is_empty() {
+                let with_time = read_messages(&output, &source, &lines, &[": warning: expansion of date or time macro"]);
+                let with_time = with_time.iter().filter_map(|warning| match warning.place {
+                    Some(Place::Same(i)) if other_answers.contains(&i) => Some(i),
+                    _ => None,
+                });
+                let before = guesses.unchecked.len();
+                guesses.unchecked.extend(with_time);
+                let is_time = guesses.unchecked.len() > before;
+                if is_time || self.has_same_answers(settings, release, &guesses.unchecked)? {
+                    if !is_time {
+                        guesses.unchecked.extend(other_answers);
+                    }
+                    lines = self.lines(&guesses);
+                    continue;
+                }
+                answered.forget();
+                let headers: Vec<String> = self.headers.iter().map(|header| format!("\"{}\"", header.name)).collect();
+                let changed = Failure::new("c-header", format!("the constants or structs in {} have changed", headers.join(" or ")));
+                return Err(Problem::Other(changed.with_help("build it again, and Kraken asks clang for the new ones")));
+            }
+            let is_final =
+                |error: &&CError| guesses.can_be_macro(error).is_none() && guesses.can_be_statement(error).is_none();
+            for error in errors.iter().filter(is_final) {
                 first_messages.borrow_mut().entry(error.place).or_insert_with(|| error.message.clone());
             }
             if !self.improve(&mut guesses, &errors) {
@@ -244,8 +332,9 @@ impl CFile<'_> {
     /// Everything in the project that decides what the object is. `text` is the C file with the first guesses. That isn't
     /// enough, because a guess can stand for several types in Kraken. So the whole declarations belong to it, as they are
     /// written, and the types that the names in them mean. And another version of Kraken may check more.
-    fn key(&self, text: &str) -> String {
+    pub fn key(&self, text: &str) -> String {
         let mut key = format!("{}\n{text}\n{}", env!("CARGO_PKG_VERSION"), self.written.join("\n"));
+        self.consts.iter().for_each(|c| write!(key, "\n{:?}", c.ty).unwrap());
         for sig in self.functions.iter().map(|f| f.sig) {
             let params = sig.params.iter().map(|(_, ty, _)| ty);
             params.chain([&sig.return_type]).for_each(|ty| write!(key, "\n{ty:?}").unwrap());
@@ -265,18 +354,21 @@ impl CFile<'_> {
     fn lines(&self, guesses: &Guesses) -> Lines {
         let mut lines = Lines::default();
         self.include(&mut lines);
+        lines.add(None, "#pragma clang diagnostic warning \"-Wdate-time\"");
+        for (i, c) in self.consts.iter().enumerate().filter(|(i, _)| !guesses.unchecked.contains(i)) {
+            if let Some(check) = c.is_same() {
+                lines.add(Some(Place::Same(i)), &format!("_Static_assert({check}, \"the same\");"));
+            }
+        }
         for rule in RULES {
             lines.add(None, &format!("#pragma clang diagnostic error \"-W{rule}\""));
         }
         self.add_structs(&mut lines, guesses);
         for (i, s) in self.structs.iter().enumerate() {
-            if let Some(CLayout { size, align, fields, .. }) = s.layout {
-                let places = s.fields.iter().zip(fields);
-                let places = places.map(|((name, ..), place)| format!(" && __builtin_offsetof(kr_struct_{i}, {name}) == {}", place.at));
-                let places: String = places.collect();
-                // `ask` has just asked for these. They are also here because the cache looks for this text.
-                let same = format!("sizeof(kr_struct_{i}) == {size} && _Alignof(kr_struct_{i}) == {align}{places}");
-                lines.add(None, &format!("_Static_assert({same}, \"the header has changed\");"));
+            let number = self.consts.len() + i;
+            if let Some(layout) = s.layout.filter(|_| !guesses.unchecked.contains(&number)) {
+                let check = s.is_same(i, layout, guesses, &self.structs);
+                lines.add(Some(Place::Same(number)), &format!("_Static_assert({check}, \"the same\");"));
             }
         }
         for count in 1..=8 {
@@ -342,6 +434,10 @@ impl CFile<'_> {
                 found |= guesses.macros.insert(i);
                 continue;
             }
+            if let Some(i) = guesses.can_be_statement(error) {
+                found |= guesses.statements.insert(i);
+                continue;
+            }
             if let Some(Place::Param(f, k)) = error.place
                 && let Some(callback) = &self.functions[f].callbacks[k]
             {
@@ -399,25 +495,34 @@ impl CFile<'_> {
             return Ok(Problem::InProgram(found));
         }
         let mut missing = HashSet::new();
-        for error in errors.iter().filter(|error| error.message.contains("undeclared")) {
+        for error in errors {
+            // Something else can be missing in a macro. And one with another number of parameters is there.
             if let Some(Place::Function(i) | Place::NoResult(i)) = error.place
+                && error.says_undeclared() == Some(&self.functions[i].decl.name.name)
+                && !errors
+                    .iter()
+                    .any(|other| other.place.and_then(Place::function) == Some(i) && other.is_about_macro())
                 && missing.insert(i)
             {
                 found.push(self.functions[i].missing(error));
             }
         }
-        let types = self.ask_for_types(flags)?;
+        let types = self.ask_for_types(flags, guesses)?;
         for (i, f) in self.functions.iter().enumerate() {
-            let is_here = |error: &&CError| match error.place {
-                Some(Place::NoResult(f)) => f == i && error.message.contains(NO_RESULT),
-                Some(Place::Function(f) | Place::Param(f, _) | Place::Result(f)) => f == i,
-                Some(Place::Given(f, ..) | Place::Gives(f, _)) => f == i,
-                _ => false,
-            };
-            let here: Vec<&CError> = errors.iter().filter(is_here).collect();
+            let here: Vec<&CError> =
+                errors.iter().filter(|error| error.place.and_then(Place::function) == Some(i)).collect();
             if here.is_empty() || missing.contains(&i) {
                 continue;
             }
+            if guesses.macros.contains(&i) {
+                found.push(f.wrong_macro(i, &here, guesses));
+                continue;
+            }
+            // The check for no result repeats the call, so it also has its mistakes.
+            let is_repeated =
+                |error: &&CError| matches!(error.place, Some(Place::NoResult(_))) && !error.message.contains(NO_RESULT);
+            let own: Vec<&CError> = here.iter().copied().filter(|error| !is_repeated(error)).collect();
+            let here = if own.is_empty() { here } else { own };
             let message = first_messages.get(&here[0].place).unwrap_or(&here[0].message);
             found.push(f.wrong(i, &here, message, types.get(&i), self, guesses));
         }
@@ -468,11 +573,12 @@ impl CFile<'_> {
 
     /// The C type of each function, as clang writes it: once as in the header, and once without other names for types.
     /// Something that isn't a function, such as a macro, isn't in there.
-    fn ask_for_types(&self, flags: &[String]) -> Result<HashMap<usize, [String; 2]>, String> {
+    fn ask_for_types(&self, flags: &[String], guesses: &Guesses) -> Result<HashMap<usize, [String; 2]>, String> {
         let mut lines = Lines::default();
         self.include(&mut lines);
         lines.add(None, "struct kr_type { int kr; };");
-        for (i, f) in self.functions.iter().enumerate() {
+        // For a macro, clang would take a function with a similar name.
+        for (i, f) in self.functions.iter().enumerate().filter(|(i, _)| !guesses.macros.contains(i)) {
             let line = format!("void kr_type_{i}(struct kr_type v) {{ v = {}; }}", f.decl.name.name);
             lines.add(Some(Place::Function(i)), &line);
         }
@@ -526,6 +632,10 @@ impl Function<'_> {
             _ => result.clone(),
         };
         lines.add(None, &format!("{linkage} {given} {}({params}) {{", c_fn_name(&self.sig.name)));
+        let is_macro = guesses.macros.contains(&i);
+        if is_macro {
+            lines.add(None, &format!("#define return {RETURN}"));
+        }
 
         let choice = |place: Place| guesses.choices.get(&place).copied().unwrap_or_default();
         let args: Vec<String> = self
@@ -535,6 +645,7 @@ impl Function<'_> {
             .enumerate()
             .map(|(k, (_, ty, _))| match &self.callbacks[k] {
                 Some(_) => Callback::argument(k, guesses.called.get(&(i, k))),
+                None if self.decl.params[k].ty.is_c_part() => format!("({})a{k}", callbacks::UNKNOWN),
                 // C has no `(type)value` for a struct.
                 None => match file.struct_of(ty) {
                     Some((_, OneStruct { ways: [CWay::Pointer, _], .. })) => format!("(*a{k})"),
@@ -550,9 +661,11 @@ impl Function<'_> {
                 None => guesses.c_type(&self.sig.return_type, choice(Place::Result(i))),
             };
             lines.add(Some(Place::Result(i)), &format!("{ty} r ="));
-        } else {
+        } else if !guesses.statements.contains(&i) {
             let call = format!("{name}({})", args.join(", "));
-            let check = format!("_Static_assert(__builtin_types_compatible_p(__typeof__({call}), void), \"{NO_RESULT}\");");
+            // Without the 0, a macro with `{ .. }` would be a value of GNU C.
+            let check =
+                format!("_Static_assert(__builtin_types_compatible_p(__typeof__(0, {call}), void), \"{NO_RESULT}\");");
             lines.add(Some(Place::NoResult(i)), &check);
         }
         lines.add(Some(Place::Function(i)), &format!("{name}("));
@@ -561,6 +674,9 @@ impl Function<'_> {
             lines.add(Some(Place::Param(i, k)), &format!("{arg}{comma}"));
         }
         lines.add(Some(Place::Function(i)), ");");
+        if is_macro {
+            lines.add(None, "#undef return");
+        }
         let end = match struct_given {
             Some((s, OneStruct { ways: [_, CWay::Words(_)], .. })) => format!("return kr_words_of_{s}(r); }}"),
             Some(_) => "return r; }".to_string(),
@@ -576,7 +692,8 @@ impl Function<'_> {
                     // which has no type to compare with. An old `int f();` takes a struct as well, and that is the only
                     // kind of function that has the type of one with this parameter.
                     let of_struct = format!("__typeof__({name}), __typeof__({name}(");
-                    let (start, end) = match guesses.macros.contains(&i) {
+                    let (start, end) = match is_macro {
+                        true if guesses.statements.contains(&i) => (format!("{name}("), ");".to_string()),
                         true => (format!("(void){name}("), ");".to_string()),
                         false => (
                             format!("_Static_assert(!__builtin_types_compatible_p({of_struct}"),
@@ -608,6 +725,84 @@ impl Function<'_> {
             .with_help(help)
     }
 
+    fn without_parameters(&self) -> Diagnostic {
+        let name = &self.decl.name;
+        let title = format!("\"{}\" doesn't say which parameters `{}` has", self.header.name, name.name);
+        Diagnostic::error(title, name.span)
+            .with_code("c-declaration")
+            .with_note("one of them is a function that C calls, so its type has to be compared")
+            .with_help(OWN_FUNCTION)
+    }
+
+    /// What is wrong in the type of the parameter `k`, which is a function that C calls.
+    fn wrong_parts(&self, i: usize, k: usize, errors: &[&CError], guesses: &Guesses) -> Vec<(Span, String)> {
+        let param = &self.decl.params[k];
+        let (Some(c), Some((_, f))) = (guesses.called.get(&(i, k)), callbacks::written_parts(&param.ty)) else {
+            return Vec::new();
+        };
+        let is_at = |place| errors.iter().any(|error| error.place == Some(place));
+        let given = f.params.iter().enumerate().filter(|(j, _)| is_at(Place::Given(i, k, *j)));
+        let mut parts: Vec<(Span, String)> =
+            given.map(|(j, param)| (param.ty.span, format!("C gives `{}`", c.params[j]))).collect();
+        if is_at(Place::Gives(i, k)) {
+            let wanted = match &c.result[..] {
+                "void" => "C wants nothing back".to_string(),
+                result => format!("C wants `{result}`"),
+            };
+            parts.push((f.return_type.as_ref().map_or(param.ty.span, |ty| ty.span), wanted));
+        }
+        parts
+    }
+
+    /// A macro has no types, so only its call says what is wrong.
+    fn wrong_macro(&self, i: usize, errors: &[&CError], guesses: &Guesses) -> Diagnostic {
+        let name = &self.decl.name;
+        let macro_ = format!("the macro `{}` in \"{}\"", name.name, self.header.name);
+        let start = |text: String, span: Span| Diagnostic::error(text, span).with_code("c-declaration");
+        let with = |text: &str| errors.iter().find(|error| error.message.contains(text));
+        if errors.iter().any(|error| error.is_about_macro()) {
+            return start(format!("{macro_} has another number of parameters"), name.span);
+        }
+        if with(RETURN).is_some() {
+            return start(format!("{macro_} has a `return`"), name.span)
+                .with_note("it leaves the C function that uses the macro, so it can't be used in Kraken")
+                .with_help(OWN_FUNCTION);
+        }
+        if let Some(missing) = errors.iter().find_map(|error| error.says_undeclared()) {
+            let help = "if another header has it, add an empty block for that one before it: `extern \"C\" from \"stdio.h\" {}`";
+            return start(format!("{macro_} uses `{missing}`, which isn't there"), name.span).with_help(help);
+        }
+        if with("kr_unknown").is_some() {
+            return self.without_parameters();
+        }
+        if let Some(error) = with(NO_RESULT).filter(|error| matches!(error.place, Some(Place::NoResult(_)))) {
+            let given = error.message.split_once("compatible_p(").and_then(|(_, ty)| ty.rsplit_once(", void)"));
+            let label = given.map_or("C gives something back".to_string(), |(ty, _)| format!("C gives `{ty}`"));
+            let ty = given.and_then(|(ty, _)| kraken_type(ty, ty, false, &mut Vec::new()));
+            return start(format!("{macro_} has a result"), name.span)
+                .with_primary_label(label)
+                .with_some_help(ty.map(|ty| format!("write `-> {ty}` behind the parameters")));
+        }
+        let parts: Vec<(Span, String)> =
+            (0..self.decl.params.len()).flat_map(|k| self.wrong_parts(i, k, errors, guesses)).collect();
+        if let Some(((span, label), others)) = parts.split_first() {
+            let title = format!("`{}` is different in \"{}\"", name.name, self.header.name);
+            let found = start(title, *span).with_primary_label(label.clone());
+            return others.iter().fold(found, |found, (span, label)| found.with_label(*span, label.clone()));
+        }
+        let has_nothing = |error: &&CError| {
+            let is_call = matches!(error.place, Some(Place::Function(_) | Place::Result(_)));
+            is_call
+                && (error.message.starts_with("expected expression")
+                    || error.message.ends_with("incompatible type 'void'"))
+        };
+        if let (Some(ty), true) = (&self.decl.return_type, errors.iter().any(has_nothing)) {
+            return start(format!("{macro_} has no result"), ty.span)
+                .with_help(format!("leave out the `-> {}`", fmt_type(ty)));
+        }
+        start(format!("{macro_} can't be used like this"), name.span).with_note(format!("clang: {}", errors[0].message))
+    }
+
     /// `c` is the type of the function in C, if it is known, and `message` is what clang said first.
     fn wrong(
         &self,
@@ -626,16 +821,9 @@ impl Function<'_> {
         }
         let title = format!("`{}` is different in \"{}\"", name.name, self.header.name);
         let start = |span: Span| Diagnostic::error(title.clone(), span).with_code("c-declaration");
-        // An old `int f();`, or a macro that takes anything.
-        let is_macro = guesses.macros.contains(&i);
-        let is_unknown =
-            |error: &&CError| error.message.contains(NO_PARAMETERS) || is_macro && error.message.contains("kr_unknown");
-        if errors.iter().any(is_unknown) {
-            let title = format!("\"{}\" doesn't say which parameters `{}` has", self.header.name, name.name);
-            return Diagnostic::error(title, name.span)
-                .with_code("c-declaration")
-                .with_note("one of them is a function that C calls, so its type has to be compared")
-                .with_help(OWN_FUNCTION);
+        // An old `int f();`.
+        if errors.iter().any(|error| error.message.contains(NO_PARAMETERS)) {
+            return self.without_parameters();
         }
         let c = c.and_then(|[written, plain]| Some((CSignature::read(written)?, CSignature::read(plain)?)));
         let Some((written, plain)) = c else {
@@ -663,21 +851,7 @@ impl Function<'_> {
             if is_wrong && let Some(ty) = of_function.or(written.params.get(k).cloned()) {
                 parts.push((param.ty.span, format!("C has `{ty}`")));
             }
-            let (Some(c), Some((_, f))) = (guesses.called.get(&(i, k)), callbacks::written_parts(&param.ty)) else {
-                continue;
-            };
-            let is_at = |place| errors.iter().any(|error| error.place == Some(place));
-            for (j, param) in f.params.iter().enumerate().filter(|(j, _)| is_at(Place::Given(i, k, *j))) {
-                parts.push((param.ty.span, format!("C gives `{}`", c.params[j])));
-            }
-            if is_at(Place::Gives(i, k)) {
-                let wanted = if c.result == "void" {
-                    "C wants nothing back".to_string()
-                } else {
-                    format!("C wants `{}`", c.result)
-                };
-                parts.push((f.return_type.as_ref().map_or(param.ty.span, |ty| ty.span), wanted));
-            }
+            parts.extend(self.wrong_parts(i, k, errors, guesses));
         }
         let in_name = |error: &&CError| error.place == Some(Place::Function(i)) && !error.message.starts_with("too ");
         if errors.iter().any(|error| matches!(error.place, Some(Place::Result(_) | Place::NoResult(_))) || in_name(error)) {
@@ -727,18 +901,53 @@ impl Function<'_> {
             structs: Vec::new(),
             values: Vec::new(),
         };
+        // Where each parameter was written. A `clicked.data` can only stand where C has a `void *`.
+        let mut order: Vec<usize> = (0..plain.params.len()).collect();
+        let is_part = |k: usize| self.decl.params.get(k).is_some_and(|param| param.ty.is_c_part());
+        for k in (0..order.len()).filter(|k| is_part(*k) && !callbacks::is_any(&plain.params[*k])) {
+            let fits = |m: &usize| callbacks::is_any(&plain.params[*m]) && !is_part(order[*m]);
+            if let Some(m) = (0..order.len()).find(fits) {
+                order.swap(k, m);
+            }
+        }
+        // It needs a `void *` in both places, or it can't be there at all.
+        let has_data = |function: usize| {
+            let name = self.decl.params.get(function).map(|param| format!("{}.data", param.name.name));
+            let is_at = |k: &usize| {
+                self.decl.params.get(order[*k]).is_some_and(|param| Some(&param.name.name) == name.as_ref())
+            };
+            let place = (0..order.len()).find(is_at);
+            let c =
+                order.iter().position(|k| *k == function).and_then(|k| CSignature::behind_pointer(&plain.params[k]));
+            place.is_none_or(|k| callbacks::is_any(&plain.params[k]))
+                && c.is_none_or(|c| c.params.iter().any(|c| callbacks::is_any(c)))
+        };
+        let lost: Vec<String> = (0..self.decl.params.len())
+            .filter(|function| !has_data(*function))
+            .map(|function| format!("{}.data", self.decl.params[function].name.name))
+            .collect();
         for (k, (written, plain)) in written.params.iter().zip(&plain.params).enumerate() {
-            let own = self.decl.params.get(k);
-            let was = own.map(|param| &param.ty);
+            let own = self.decl.params.get(order[k]);
+            new.line += if k > 0 { ", " } else { "" };
+            let own = own.filter(|param| !lost.contains(&param.name.name));
+            if let Some(part) = own.filter(|param| param.ty.is_c_part() && callbacks::is_any(plain)) {
+                new.line += &part.name.name;
+                continue;
+            }
             let ty = if let (Some(c), false) = (guesses.called.get(&(i, k)), new.has_count) {
                 let is_at = |place| errors.iter().any(|error| error.place == Some(place));
                 let is_wrong = |j: Option<usize>| is_at(j.map_or(Place::Gives(i, k), |j| Place::Given(i, k, j)));
-                callbacks::in_kraken(c, was, is_wrong, &mut new.structs).ok_or_else(|| plain.clone())?
+                let has_data = !own.is_some_and(|param| lost.contains(&format!("{}.data", param.name.name)));
+                callbacks::in_kraken(c, own.map(|param| &param.ty), has_data, is_wrong, &mut new.structs)
+                    .ok_or_else(|| plain.clone())?
             } else {
-                new.type_at(Place::Param(i, k), written, plain, was)?
+                new.type_at(Place::Param(i, k), written, plain, own.map(|param| &param.ty))?
             };
-            let name = own.map_or_else(|| format!("p{}", k + 1), |param| param.name.name.clone());
-            write!(new.line, "{}{name}: {ty}", if k > 0 { ", " } else { "" }).unwrap();
+            let name = match own.filter(|param| !param.ty.is_c_part()) {
+                Some(param) => param.name.name.clone(),
+                None => format!("p{}", k + 1),
+            };
+            write!(new.line, "{name}: {ty}").unwrap();
         }
         new.line.push(')');
         if plain.result != "void" {
@@ -792,7 +1001,7 @@ impl Rewritten<'_> {
             return Ok(name);
         }
         let ty = match CSignature::behind_pointer(plain) {
-            Some(c) => callbacks::in_kraken(&c, was, |_| true, &mut self.structs),
+            Some(c) => callbacks::in_kraken(&c, was, true, |_| true, &mut self.structs),
             None => kraken_type(written, plain, is_struct, &mut self.structs),
         };
         let mut ty = ty.ok_or_else(|| written.to_string())?;
@@ -833,6 +1042,18 @@ impl Guesses {
             Some(Place::Function(i) | Place::NoResult(i))
                 if error.message.starts_with("use of undeclared") && !self.macros.contains(&i) =>
             {
+                Some(i)
+            }
+            _ => None,
+        }
+    }
+
+    /// The function that `error` is about, if it is a macro that may be a statement. If something else is wrong with it, the
+    /// call says so as well.
+    fn can_be_statement(&self, error: &CError) -> Option<usize> {
+        let is_known = error.message.contains(NO_RESULT) || error.is_about_macro();
+        match error.place {
+            Some(Place::NoResult(i)) if !is_known && self.macros.contains(&i) && !self.statements.contains(&i) => {
                 Some(i)
             }
             _ => None,
