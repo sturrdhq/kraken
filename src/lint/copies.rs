@@ -105,14 +105,17 @@ impl<'a> Code<'a> {
             let Some(args) = calls.get(&i).filter(|args| args.iter().any(|arg| arg.given == GivenText::View)) else {
                 continue;
             };
+            // Otherwise another file calls it, or it is used as a value. A new thread needs its own text, for example.
+            if symbols[id].uses.len() != args.len() {
+                continue;
+            }
             let Some(symbol) = symbols.iter().find(|s| s.file == 0 && s.span == param.name.span) else { continue };
             let uses = uses_in(symbol).map(|at| self.reads(at, function));
             let Some(borrows) = uses.collect::<Option<Vec<_>>>() else { continue };
             better.extend(args.iter().map(|arg| arg.value));
-            // The other calls aren't in this file if there are any, or the function is used as a value.
-            let is_known = !function.is_pub && symbols[id].uses.len() == args.len();
             let changes: Option<Vec<_>> = args.iter().map(|arg| self.for_a_view(arg)).collect();
-            let fix = changes.filter(|_| is_known).map(|changes| {
+            // Other programs can call a `pub` one.
+            let fix = changes.filter(|_| !function.is_pub).map(|changes| {
                 let mut edits = vec![(param.ty.span, "&str".to_string())];
                 edits.extend(borrows.into_iter().flatten().map(|at| (at, String::new())));
                 edits.extend(changes.into_iter().flatten().map(|at| (Span::new(at, at), "&".to_string())));
@@ -332,6 +335,7 @@ mod tests {
             "fn greet(text: str) { let mut all: [str] = []; all.push(&text); print(all, text) }",
             "fn greet(text: str) { let own = text; print(own) }",
             "fn greet(text: &str) { print(text) }",
+            "fn greet(text: str) { print(text) }\n\nfn call(f: fn(str)) { f(\"x\") }\n\nfn all() { call(greet) }",
         ];
         functions.iter().for_each(|f| unchanged(f, "print(greet(&name)); print(name)".trim_start_matches("print(")));
     }
