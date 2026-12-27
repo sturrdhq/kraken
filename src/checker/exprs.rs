@@ -2104,7 +2104,9 @@ impl<'a> FnChecker<'a> {
                 if p.kind == PlaceKind::DirectVar {
                     p.kind = PlaceKind::ThroughField;
                 }
-                p.step_in_unions(&UnionStep::Field(field.name.clone()));
+                if !p.unions.is_empty() {
+                    p.step_in_unions(&UnionStep::Field(field.name.clone()));
+                }
                 if self.registry.is_c_union(&sname) {
                     p.unions.push((sname.clone(), vec![UnionStep::Field(field.name.clone())]));
                     // The fields are in one place, so a pointer to one of them is a pointer to all.
