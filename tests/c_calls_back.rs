@@ -5,6 +5,7 @@ mod common;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 use std::{env, fs, process, thread};
 
 use common::{must_be_refused, text};
@@ -239,6 +240,36 @@ fn the_header_says_what_a_function_gets() {
     assert_eq!(project.kraken(&["check"]).0, Some(0), "that needs no header");
 }
 
+/// The compiler remembers which declarations fit. It has to know the old one from the new one, also if only the type of a
+/// function in it is different.
+#[test]
+fn a_declaration_is_compared_again_after_each_change() {
+    let project = Project::new("");
+    // The compiler doesn't remember anything about a header that has changed only just before.
+    let header = fs::File::open(project.0.join("c/calls.h")).expect("the header");
+    header.set_modified(SystemTime::now() - Duration::from_secs(3600)).expect("another time");
+    let built = |own: &str| {
+        let main = format!(
+            "extern \"C\" from \"calls.h\" {{\n    fn moods({own}) -> i32\n}}\n\nfn main() {{ print(moods(|_, _| 7)) }}\n"
+        );
+        fs::write(project.0.join("src/main.kr"), main).expect("the program");
+        let (code, _, wrong) = project.kraken(&["build"]);
+        (code == Some(0), wrong.lines().next().unwrap_or_default().to_string())
+    };
+    let right = (true, String::new());
+    let wrong = (false, "error: `moods` is different in \"calls.h\"".to_string());
+    for _ in 0..2 {
+        assert_eq!(built("f: &fn(i32, u32) -> i32"), right);
+        assert_eq!(built("f: &fn(i32, u64) -> i32"), wrong);
+        assert_eq!(built("f: &fn(i32, u32) -> i64"), wrong);
+        assert_eq!(built("f: &fn(u32, u32) -> i32"), right);
+        assert_eq!(
+            built("f: &fn(i32, u32, i32) -> i32"),
+            (false, "error: this closure has 2 parameters, but it gets 3".to_string())
+        );
+    }
+}
+
 #[test]
 fn wrong_functions_for_c_are_refused() {
     must_be_refused(include_str!("programs/c_calls_back_refused.txt"), 13);
@@ -319,6 +350,40 @@ fn main() {
     assert!(wrong.starts_with("kraken panic: this task waits for a lock that it holds itself\n"), "{wrong}");
     let mut callers = wrong.lines().skip_while(|line| !line.contains("called by closure 1 in closure 1 in main at"));
     assert_eq!(callers.nth(1), Some("     called by C code"), "{wrong}");
+}
+
+/// While C calls a function that can wait, `kr_crash` doesn't see that this is a task. The reason has to be there anyway.
+#[test]
+fn a_panic_after_a_wait_says_why_the_whole_program_ends() {
+    let start = "
+fn broken() {
+    sync.sleep_ms(1)
+    let xs = [1, 2]
+    print(xs[xs.len()])
+}
+
+fn main() {
+    let lock = sync.Mutex.new(1)
+";
+    let reason = "C called this function, so the whole program ends\n";
+    let ways = [
+        ("call_now(broken)", true),
+        ("call_often(broken, 1)", true),
+        ("print(sync.catch_panic(|| call_often(broken, 1)))", true),
+        // Here, the lock is the reason. Without C, the program would end as well.
+        ("lock.update(|n| { call_often(broken, 1); *n += 1 })", false),
+    ];
+    thread::scope(|scope| {
+        for (call, has_reason) in ways {
+            scope.spawn(move || {
+                let (code, printed, wrong) =
+                    run(&format!("{start}    sync.spawn(|| {{ {call} }}).wait()\n    print(\"never here\")\n}}\n"));
+                assert!(code != Some(0) && printed.is_empty(), "{call}: {printed}");
+                assert!(wrong.contains("     called by C code\n"), "{call}: {wrong}");
+                assert_eq!(wrong.matches(reason).count(), usize::from(has_reason), "{call}: {wrong}");
+            });
+        }
+    });
 }
 
 #[test]
@@ -504,7 +569,9 @@ fn main() {
 /// Builds the C code of a program and the library with one of clang's checkers, and runs it. `kraken build` makes the small
 /// C functions between both, so they are written by hand here.
 fn check_with(checker: &str, main: &str) {
-    must_be_done(&["-O1", "-g", "-fno-sanitize-recover=all", &format!("-fsanitize={checker}")], main, &[]);
+    // On Linux, this would report it if C has a `const int *` where Kraken has a `void *`. They look the same.
+    let checks = [&format!("-fsanitize={checker}"), "-fno-sanitize=function"];
+    must_be_done(&["-O1", "-g", "-fno-sanitize-recover=all", checks[0], checks[1]], main, &[]);
 }
 
 /// Builds the C code of a program and the library with `flags`, after `changes` in the code, and runs it.

@@ -17,6 +17,10 @@ extern "C" from "calls.h" {
     fn clicks(clicked: &mut fn(i32, clicked.data), clicked.data)
     fn repeats(times: i32, f.data, f: &mut fn(i64, f.data) -> i32) -> i32
     fn both(a: &fn(a.data), a.data, b: &fn(b.data), b.data)
+    fn takes_any(f: fn()) -> i32
+    fn takes_flag(f: &fn()) -> i32
+    fn takes_old(f: fn()) -> i32
+    fn takes_macro(f: fn()) -> bool
 }
 
 fn main() {}

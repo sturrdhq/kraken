@@ -51,10 +51,19 @@ KR_UNUSED static _Unwind_Reason_Code kr_crash_step(int version, _Unwind_Action a
     return _URC_NO_REASON;
 }
 
+#if defined(KR_CALLED_BY_C)
+static void kr_c_says_why(const KrCrashes* here); /* in callbacks.h */
+#else
+#define kr_c_says_why(here) ((void)0)
+#endif
+
 /* Closes what the task owns and ends the task, or ends the program if that is not possible. */
 KR_CRASH_LINK KR_NOINLINE KR_COLD _Noreturn void kr_crash(void) {
     KrCrashes* here = kr_crashes_here();
-    if (here->catch == NULL || here->off > 0) abort();
+    if (here->catch == NULL || here->off > 0) {
+        kr_c_says_why(here);
+        abort();
+    }
     atomic_store(&kr_crashed, true);
     here->off = 1; /* until `kr_crash_catch` goes on */
     memset(&here->catch->walk, 0, sizeof(here->catch->walk));

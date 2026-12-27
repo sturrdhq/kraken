@@ -31,6 +31,7 @@ extern "C" from "calls.h" {
     fn keep(f: fn())
     fn forget(f: fn()) -> bool
     fn call_kept() -> i32
+    fn takes_rest(count: i32, f: fn(), g: fn()) -> i32
 }
 
 struct Order {
@@ -49,6 +50,8 @@ fn twice(n: &mut i32) { *n = *n * 10 + 3 }
 
 fn main() {
     print(atexit(bye), atexit(|| print("main has ended")))
+    // Behind `...`, C says nothing about the types.
+    print(takes_rest(2, say, || print("and this one")))
 
     let mut xs: [i32] = [30, 10, 20]
     qsort(&mut xs, 3, 4, Order.up)

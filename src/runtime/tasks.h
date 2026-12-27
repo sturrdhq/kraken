@@ -59,7 +59,8 @@ void __tsan_release(void* at);
 
 /* For ThreadSanitizer, a task and its worker are two threads. These few functions hand
  * over between them, so it should not look at what they use. */
-#define KR_HANDOVER KR_UNUSED KR_NOINLINE __attribute__((no_sanitize("thread")))
+#define KR_NO_THREAD_CHECK KR_UNUSED __attribute__((no_sanitize("thread")))
+#define KR_HANDOVER KR_NOINLINE KR_NO_THREAD_CHECK
 
 /* What this task or thread did before `gives`, has happened for whoever `takes` it. */
 KR_UNUSED static inline void kr_order_give(void* at) {
@@ -444,14 +445,14 @@ KR_HANDOVER static KrTask* kr_task_here(void) {
 }
 
 /* The task that has called C, if C has called this code, or NULL. See callbacks.h. */
-KR_UNUSED static inline KrTask* kr_task_below(void) {
 #if defined(KR_CALLED_BY_C)
+KR_NO_THREAD_CHECK static KrTask* kr_task_below(void) {
     KrWorker* w = *kr_worker_place();
     return w == NULL ? NULL : w->below;
-#else
-    return NULL;
-#endif
 }
+#else
+KR_UNUSED static inline KrTask* kr_task_below(void) { return NULL; }
+#endif
 
 #if defined(KR_CLEANS_UP)
 static _Thread_local KrCrashes kr_thread_crashes;
