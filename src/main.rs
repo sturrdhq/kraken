@@ -562,8 +562,10 @@ fn project_folder() -> Option<String> {
 }
 
 /// Loads and checks a file with everything it imports. Prints the mistakes and stops if there are any.
-fn check_program(path: &str, format: ErrorFormat) -> (ast::Program, types::TypeRegistry, modules::Project) {
-    let project = modules::load(Path::new(path), &modules::Unsaved::new());
+///
+/// `manifest` is the project of the file, if it was opened already.
+fn check_program(path: &str, manifest: Option<&Manifest>, format: ErrorFormat) -> (ast::Program, types::TypeRegistry, modules::Project) {
+    let project = modules::load_program(Path::new(path), manifest);
     let project = project.unwrap_or_else(|err| fail(format, Failure::unreadable(path, &err)));
     // One file of a library is refused for the same reasons as all of them.
     if project.own_name.is_some()
@@ -630,9 +632,9 @@ fn run_check(args: &[String]) {
             (library.top.display().to_string(), check_loaded(all, format).1)
         }
         None => {
-            let entry = project.map(|project| entry_of(&project, "check", format));
+            let entry = project.as_ref().map(|project| entry_of(project, "check", format));
             let path = entry.or(input.map(str::to_string)).unwrap_or_default();
-            let registry = check_program(&path, format).1;
+            let registry = check_program(&path, project.as_ref(), format).1;
             (path, registry)
         }
     };
@@ -649,7 +651,7 @@ fn run_check(args: &[String]) {
 }
 
 fn run_ir(path: &str) {
-    let (module, ..) = compile_to_ir(path, ErrorFormat::Human);
+    let (module, ..) = compile_to_ir(path, None, ErrorFormat::Human);
     let mut out = io::stdout().lock();
     for line in module.format_ir().lines() {
         if !write_stdout_line(&mut out, line) {
@@ -658,8 +660,8 @@ fn run_ir(path: &str) {
     }
 }
 
-fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeRegistry, modules::Project) {
-    let (program, registry, project) = check_program(path, format);
+fn compile_to_ir(path: &str, manifest: Option<&Manifest>, format: ErrorFormat) -> (ir::IrModule, types::TypeRegistry, modules::Project) {
+    let (program, registry, project) = check_program(path, manifest, format);
     let mut module = ir::lower(&program, &registry);
     module.sources = project.shown_sources();
     if let Err(errs) = ir::verify(&module) {
@@ -697,7 +699,7 @@ fn build_c(
 }
 
 fn run_emit_c(path: &str) {
-    let (module, registry, _) = compile_to_ir(path, ErrorFormat::Human);
+    let (module, registry, _) = compile_to_ir(path, None, ErrorFormat::Human);
     let c_src = codegen_c::emit_c(&module, &registry);
     let mut out = io::stdout().lock();
     let _ = out.write_all(c_src.as_bytes());
@@ -761,7 +763,7 @@ fn run_build(args: &[String]) {
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
 
-    let (module, registry, source) = compile_to_ir(&path, format);
+    let (module, registry, source) = compile_to_ir(&path, project.as_ref(), format);
     if !module.functions.iter().any(|f| f.name == "main") {
         fail(format, no_main(&path));
     }
@@ -883,7 +885,7 @@ fn run_exec(args: &[String], for_program: &[String]) {
         entry_of(project.insert(open_project("run", ErrorFormat::Human)), "run", ErrorFormat::Human)
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
-    let (module, registry, source) = compile_to_ir(&path, ErrorFormat::Human);
+    let (module, registry, source) = compile_to_ir(&path, project.as_ref(), ErrorFormat::Human);
     if !module.functions.iter().any(|f| f.name == "main") {
         stop(no_main(&path));
     }

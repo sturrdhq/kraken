@@ -12,6 +12,7 @@ use crate::ast::{Ident, Import, Item, Program};
 use crate::diagnostics::{self, ColorMode, suggest_similar, why_unreadable};
 use crate::lint::Style;
 use crate::libraries::{self, Library, Words};
+use crate::manifest::Manifest;
 use crate::{checker, lexer, manifest, names, parser, stdlib};
 use crate::span::{Diagnostic, SourceFile, Span};
 use crate::token::TokenKind;
@@ -187,6 +188,14 @@ pub fn load(path: &Path, unsaved: &Unsaved) -> io::Result<Project> {
     Ok(start(path, unsaved)?.finish())
 }
 
+/// The same for a program. If its `kraken.toml` was read just now, it isn't read again.
+pub fn load_program(path: &Path, manifest: Option<&Manifest>) -> io::Result<Project> {
+    let unsaved = Unsaved::new();
+    let mut loader = start(path, &unsaved)?;
+    loader.manifest = manifest;
+    Ok(loader.finish())
+}
+
 /// Reads the same files as `load`, and then every other `.kr` file below the top folder. A folder
 /// with its own `main.kr` is another program, so it is left out.
 #[allow(dead_code)]
@@ -202,6 +211,7 @@ fn start<'a>(path: &Path, unsaved: &'a Unsaved) -> io::Result<Loader<'a>> {
         unsaved,
         project: Project::default(),
         looked_for_libraries: false,
+        manifest: None,
         places: Vec::new(),
         by_path: HashMap::new(),
         bundled: HashSet::new(),
@@ -295,6 +305,8 @@ struct Loader<'a> {
     project: Project,
     /// This is only done when a file imports something that isn't in the standard library.
     looked_for_libraries: bool,
+    /// The project, if it is known already.
+    manifest: Option<&'a Manifest>,
     /// The places of `project.modules`.
     places: Vec<Place>,
     by_path: HashMap<String, usize>,
@@ -649,8 +661,9 @@ impl Loader<'_> {
                 return;
             }
         }
-        let manifest = match manifest::load(folder.clone()) {
-            Ok(manifest) => manifest,
+        let known = self.manifest.filter(|known| known.root == folder);
+        let read = match known.is_none().then(|| manifest::load(folder.clone())).transpose() {
+            Ok(read) => read.map(|read| read.for_file(self.project.own_name.is_some())),
             // Without libraries, one file of a project can still be checked by itself.
             Err(problem) => {
                 let text = fs::read_to_string(folder.join(manifest::FILE)).unwrap_or_default();
@@ -658,11 +671,11 @@ impl Loader<'_> {
                 return;
             }
         };
-        let manifest = manifest.for_file(self.project.own_name.is_some());
-        match libraries::of(&manifest) {
+        let Some(manifest) = known.or(read.as_ref()) else { return };
+        match libraries::of(manifest) {
             Ok((words, libraries)) => (self.project.words, self.project.libraries) = (words, libraries),
             Err((_, problem)) => {
-                self.project.words = manifest.dependencies.into_iter().map(|one| (one.name, None)).collect();
+                self.project.words = manifest.dependencies.iter().map(|one| (one.name.clone(), None)).collect();
                 self.project.library_problem = Some(Box::new(problem));
             }
         }
