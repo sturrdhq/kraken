@@ -1,3 +1,5 @@
+import { show, show_item, shown } from "std/traits"
+
 /// A set: a group of values with no value in it twice.
 ///
 /// Values can be of any type that works as a map key: integers, `bool`, `char`, `str` and `&str`.
@@ -72,6 +74,21 @@ pub struct Set[T] {
             if other.contains(value) == shared { out.insert(value.copy()) }
         }
         return out
+    }
+}
+
+/// Shows a set as `{1, 2}`.
+impl Debug for Set[T] {
+    fn string(&self) -> str {
+        show("{")
+        let mut is_first = true
+        for value in self.iter() {
+            if !is_first { show(", ") }
+            is_first = false
+            show_item(value)
+        }
+        show("}")
+        return shown()
     }
 }
 

@@ -1,0 +1,22 @@
+// The traits that belong to the language. Every file knows them without an import.
+
+// What `print(x)` and `f"{x}"` show for a type. Every type has it: without an `impl`, a struct shows its name and its
+// fields, as in `Point(x: 1, y: 2)`.
+//
+//     impl Debug for Point {
+//         fn string(&self) -> str { return f"{self.x}/{self.y}" }
+//     }
+pub trait Debug {
+    fn string(&self) -> str
+}
+
+// Only the library can use the rest, and only in a `string`. A collection shows its items with these one after the other,
+// so the text of a large one never is in memory as a whole. The compiler knows them, so their code never runs.
+
+pub fn show(_text: &str) {}
+
+/// A text gets quotes, as inside of a list.
+pub fn show_item[T](item: &T) { print(item) }
+
+/// Gives back everything that was shown.
+pub fn shown() -> str { return str("") }

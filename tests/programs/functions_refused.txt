@@ -232,12 +232,6 @@ fn same(a: Route, b: Route) -> bool { return a == b }
 fn main() { let m: [fn(int): int] = [:] }
 //> `fn(i64)` cannot be used as a map key
 
-=== in_formatted_text
-fn one() -> int { return 1 }
-
-fn main() { print(f"{one}") }
-//> cannot format `fn() -> i64` in formatted text
-
 === assigned_to_a_function
 fn one() -> int { return 1 }
 
