@@ -615,7 +615,7 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             half.reader.input = half.reader.input.copy()
             let site = half.visitor.site.get()
             let load = Load(reader: half.reader, unsent: none)
-            let place = keep(&site.waiting, load, none, half.ticket, false, none, now) else {
+            let place = keep(&site.waiting, load, none, false, half.ticket, false, none, now) else {
                 refuse(stream, &site.config)
                 return
             }
@@ -634,6 +634,7 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
                 waiting,
                 load,
                 stream.sending(),
+                true,
                 ticket,
                 silent_since.is_none(),
                 silent_since,
@@ -648,7 +649,9 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
                 moves_until: now + moving_ms * 1000000,
                 is_moving: true,
             )
-            stream.park_writing_with(moving_ms, reading, go_on_with_answer[A]) else _ { return }
+            // By then, the system of somebody who reads nothing has taken what it takes by itself. The list counts from there
+            // what arrives.
+            stream.park_writing_with(moving_ms / 4, reading, go_on_with_answer[A]) else _ { return }
         }
         End {
             stream.shutdown_write() else _ { return }
@@ -701,11 +704,12 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
         if moved { reading.shown = sent }
         let waiting = &reading.visitor.site.get().waiting
         let load = Load(reader: reader, unsent: unsent)
-        let place = keep(waiting, load, stream.sending(), ticket, moved, none, now)
+        let is_moving = reading.is_moving && now < reading.moves_until
+        let place = keep(waiting, load, stream.sending(), is_moving, ticket, moved, none, now)
         reading.place = place else { return }
         if reading.is_moving {
             reading.from = sent
-            reading.is_moving = now < reading.moves_until
+            reading.is_moving = is_moving
         } else if sent - reading.from >= PART_BYTES {
             reading.from = sent
             reading.ends_at = now + limit_ms * 1000000

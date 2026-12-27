@@ -275,11 +275,13 @@ struct Ticket {
 /// Keeps a load until its connection wakes up. `ticket` is the one that it had before, if any. `moved` says whether there
 /// was progress. It is also progress if the load has grown by `PART_BYTES`. With less, somebody who sends one byte now
 /// and then could keep their place for a long time. `since` is for `reserve`, if there is no ticket. If there is no room
-/// for the load, this returns `none`, and it is gone. `stream` is there if the rest of an answer waits.
+/// for the load, this returns `none`, and it is gone. `stream` is there if the rest of an answer waits. `is_moving` says
+/// that this is still its first moment, in which the system of the visitor takes more by itself.
 fn keep(
     waiting: &Mutex[Waiting],
     load: Load,
     stream: net.Sending?,
+    is_moving: bool,
     ticket: Ticket?,
     moved: bool,
     since: int?,
@@ -296,6 +298,7 @@ fn keep(
         stream: stream,
         sent: sent,
         left: left,
+        is_moving: is_moving,
         size: size,
         moved: moved,
         now: now,
@@ -352,6 +355,7 @@ struct Change {
     stream: net.Sending?
     sent: usize
     left: usize
+    is_moving: bool
     size: usize
     moved: bool
     now: int
@@ -408,11 +412,11 @@ fn put_back(waiting: &mut Waiting, change: Change) -> Entered {
         }
     }
     let before = &mut waiting.entries[place]
-    if moved || before.stream.is_none() || change.sent < before.sent {
+    if moved || change.is_moving || before.stream.is_none() || change.sent < before.sent {
         before.left = change.left
     } else {
-        // At the end of the first moment, there was no progress yet that proves something. But if the list forgot what has
-        // arrived until then, somebody who reads would look silent right after it.
+        // At the end of the first moment, this keeps what has arrived since the look in the middle of it. Otherwise somebody
+        // who reads would look silent right after it.
         before.left += change.sent - before.sent
     }
     before.stream = change.stream
