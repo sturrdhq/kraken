@@ -1350,6 +1350,8 @@ An `extern "C"` block declares functions, structs and constants of C. Around the
 
 - **The header is always named.** When the program is built, clang compares every declaration with it. A wrong size, sign, name or number of parameters is an error, and the message shows how to write the declaration. `kraken check` doesn't need the header, so it doesn't compare.
 - **What C declares only exists in the file that declares it**, unless it is `pub`: `pub fn SDL_Quit()`, and the same for a `struct`, a `union` and a `const`. Then it belongs to its module like everything else: `import "sdl"`, and `sdl.SDL_Quit()` or `sdl.SDL_Event(..)`. The header is still compared only once, in the file with the block.
+  - A block can use a struct of another file: `pub fn stat(path: *u8, out: *mut files.stat) -> i32`. clang then also checks that the headers of both files mean the same struct.
+  - C can have a struct and a function with one name, such as `struct stat` and `stat()`. In Kraken they need two modules.
   - A `pub` struct of C has no private fields, and what is `pub` needs `pub` types: if `SDL_Event` has a field `key: SDL_KeyboardEvent`, both are `pub`.
   - Two modules can declare the same name. They call the same function of C then, but their structs are two types, also if the header is the same.
   - A function or a field of Kraken that is `pub` can have a pointer to a `pub` struct of C, such as `*mut SDL_Window`, and no other C pointer. Often a struct with the pointer in a private field is better, because then nothing outside of the file can use it in a wrong way.

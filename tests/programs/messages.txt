@@ -2726,3 +2726,28 @@ fn main() { print(1) }
 //> 4 | impl From[Late] for Trouble { fn from(error: Late) -> Self { return Trouble(text: str("b")) } }
 //>   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 //>   = note: a type can have `From` only once for each type in brackets
+
+=== the value of a mutex without its lock
+import "std/sync"
+
+struct Page { count: sync.Mutex[int], users: sync.Mutex[[str]] }
+
+fn f(page: &Page) {
+    print(page.count.get())
+    print(page.users.value())
+}
+
+fn main() {}
+//> error: `std/sync.Mutex[i64]` has no method `get`
+//>  --> main.kr:6:22
+//>   |
+//> 6 |     print(page.count.get())
+//>   |                      ^^^
+//>   = help: only a function that has the lock can read the value: `page.count.with_lock(|value| *value)`
+//>
+//> error: `std/sync.Mutex[[str]]` has no method `value`
+//>  --> main.kr:7:22
+//>   |
+//> 7 |     print(page.users.value())
+//>   |                      ^^^^^
+//>   = help: only a function that has the lock can read the value: `page.users.with_lock(|value| ..)`
