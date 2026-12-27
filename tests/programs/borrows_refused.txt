@@ -8186,3 +8186,42 @@ fn main() {
     print(q.t)
 }
 //> cannot use `x.p` while it is mutably borrowed
+
+=== what strip_prefix gives belongs to the text
+fn main() {
+    let mut t = str("abc")
+    let rest = t.strip_prefix("a")
+    t.push_str("x")
+    print(rest else "none")
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== what strip_suffix gives keeps the text in its place
+fn main() {
+    let t = str("abc")
+    let rest = t.strip_suffix("c")
+    let moved = t
+    print(rest else "none", moved)
+}
+//> cannot move `t` while it is borrowed
+
+=== strip_prefix of a new text that is gone
+fn make() -> str { return str("abc") }
+
+fn main() {
+    let rest = make().strip_prefix("a")
+    print(rest else "none")
+}
+//> this value is gone after this statement, but `rest` still needs it
+
+=== a when over a str that is mutably borrowed
+fn main() {
+    let mut s = str("a")
+    let m = &mut s
+    when s {
+        "a" { print(1) }
+        _ { print(2) }
+    }
+    m.push_str("b")
+}
+//> cannot match on `s` while it is mutably borrowed

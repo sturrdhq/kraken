@@ -53,8 +53,9 @@ fn nested(depth: usize) -> String {
 fn large_functions_and_nested_types_need_little() {
     let dir = std::env::temp_dir().join(format!("kraken_cost_{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    // The first one needed 296 MB, and 26 MB now. The second one took 16 billion instructions, and 60 million now.
-    for (name, source) in [("values", many_values(1000)), ("nested", nested(12))] {
+    // The first one needed 315 MB, and 35 MB now. The second one took three times as long with each level, 16 billion
+    // instructions for 12 of them, and takes 30 million now.
+    for (name, source) in [("values", many_values(1000)), ("nested", nested(14))] {
         let file = dir.join(format!("{name}.kr"));
         fs::write(&file, source).unwrap();
         let (before, _) = used();
