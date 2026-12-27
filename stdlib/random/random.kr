@@ -46,12 +46,7 @@ pub struct Random {
 
     /// Puts the items of a list in a random order.
     pub fn shuffle[T](&mut self, items: &mut [T]) {
-        for i in 1..items.len() {
-            let other = below(self, i as u64 + 1) as usize
-            // It is always one of the items. clang doesn't know that, but with this line it leaves out the panic of `swap`.
-            if other >= items.len() { return }
-            items.swap(i, other)
-        }
+        for i in 1..items.len() { items.swap(i, below(self, i as u64 + 1) as usize) }
     }
 
     /// Gives a list back in a random order: `let cards = dice.shuffled([1, 2, 3])`.
@@ -129,7 +124,7 @@ fn to_float(bits: u64) -> float { return (bits >> 11) as float * (1.0 / 90071992
 
 fn to_bool(bits: u64) -> bool { return bits >> 63 == 1 }
 
-/// A number from 0 up to `count`, without `count`.
+/// A number from 0 up to `count`, without `count`, which is at least 1.
 ///
 /// The upper half of `bits * count` is the result. That alone would give some results more often than others, because
 /// 2^64 can't be divided evenly by most counts. So a few of the bits are left out, and then every result has exactly
@@ -140,8 +135,12 @@ fn below[S: Source](source: &mut S, count: u64) -> u64 {
         let left_out = 0u64.wrapping_sub(count) % count
         while product as u64 < left_out { product = source.next() as u128 * count as u128 }
     }
-    return (product >> 64) as u64
+    return upper(product, count)
 }
+
+/// The upper half of `product`, which is some number of 64 bits times `count`. So it is always below `count`. The
+/// compiler writes this function itself, to promise that to clang, which then leaves out the check in `swap`.
+fn upper(product: u128, count: u64) -> u64 { return (product >> 64) as u64 }
 
 fn pick_from[S: Source, T](source: &mut S, items: &[T]) -> &T? from items {
     if items.is_empty() { return none }

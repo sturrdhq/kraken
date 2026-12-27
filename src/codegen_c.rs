@@ -10415,7 +10415,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
 
     /// Whether each part of the program could have this function of the library.
     fn needs_no_system_header(&self, f: &IrFunction) -> bool {
-        ["std/collections::", "std/json::", RANDOM_STEP].iter().any(|module| self.template_of(f).starts_with(module))
+        let of_library = ["std/collections::", "std/json::", RANDOM_STEP, RANDOM_UPPER];
+        of_library.iter().any(|name| self.template_of(f).starts_with(name))
     }
 
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
@@ -10714,6 +10715,14 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             ),
 
             RANDOM_STEP => "    return kr_random_step();".to_string(),
+            RANDOM_UPPER => format!(
+                "\
+    uint64_t upper = (uint64_t)(v{} >> 64);
+    __builtin_assume(upper < v{});
+    return upper;",
+                p(0),
+                p(1)
+            ),
 
             // ---- std/clock ----
             "std/clock::now_ms" => "    return kr_time_now_ms();".to_string(),
@@ -12210,6 +12219,8 @@ fn escape(name: &str) -> String {
 
 /// The function of the library that `kr_random_step` stands for.
 const RANDOM_STEP: &str = "std/random::step";
+/// The function of the library that promises clang that its result is below `count`.
+const RANDOM_UPPER: &str = "std/random::upper";
 
 /// The function of `runtime/text.h` that a function of the library stands for.
 fn in_text_h(template: &str) -> Option<&'static str> {
