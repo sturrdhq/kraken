@@ -69,7 +69,8 @@ KR_UNUSED static uintptr_t kr_lock_me(void) {
 }
 
 KR_UNUSED KR_NOINLINE static void kr_mutex_lock_slow(KrLock* l, uintptr_t me) {
-    if ((atomic_load(&l->holder) & ~KR_LOCK_WAITED) == me) {
+    uintptr_t held_by = atomic_load(&l->holder) & ~KR_LOCK_WAITED;
+    if (held_by == me || (held_by != 0 && held_by == (uintptr_t)kr_task_below())) {
         kr_fatal("this task waits for a lock that it holds itself");
     }
     KrLockWait w = {.who = me, .since = 0};

@@ -113,8 +113,9 @@ pub enum IrWay {
     Thread,
     /// Right here, and the program goes on after a panic. The first parameter is the closure.
     Caught,
-    /// Called by C. It ends the program if there is a panic, because that can't go on through the functions of C.
-    FromC,
+    /// Called by C. It ends the program if there is a panic, because that can't go on through the functions of C. If C keeps
+    /// it, C can call it whenever it likes. If not, only until the call that gives it to C is done.
+    FromC { is_kept: bool },
 }
 
 /// What the function of a closure gets besides its parameters.
@@ -135,7 +136,17 @@ impl IrFunction {
 
     /// Whether it starts a task or catches a panic. Then the program needs the part of the runtime for tasks.
     pub fn starts_task(&self) -> bool {
-        self.starts.as_ref().is_some_and(|start| start.way != IrWay::FromC)
+        self.starts.as_ref().is_some_and(|start| !matches!(start.way, IrWay::FromC { .. }))
+    }
+
+    /// Whether C calls it, instead of the function after it.
+    pub fn is_called_by_c(&self) -> bool {
+        self.starts.as_ref().is_some_and(|start| matches!(start.way, IrWay::FromC { .. }))
+    }
+
+    /// Whether C can still call it after the call that has given it to C.
+    pub fn is_kept_by_c(&self) -> bool {
+        self.starts.as_ref().is_some_and(|start| start.way == IrWay::FromC { is_kept: true })
     }
 
     /// The locals that have a value when the function starts.
@@ -1028,12 +1039,18 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
 /// Puts each function that C calls instead of another one right before that one, so that the C compiler can make one out of
 /// both. The same function can go to C in several places, and always has the same address.
 fn with_ways_from_c(functions: Vec<IrFunction>) -> Vec<IrFunction> {
-    let is_way = |f: &IrFunction| f.starts.as_ref().is_some_and(|start| start.way == IrWay::FromC);
-    if !functions.iter().any(is_way) {
+    if !functions.iter().any(IrFunction::is_called_by_c) {
         return functions;
     }
-    let (ways, others): (Vec<_>, Vec<_>) = functions.into_iter().partition(is_way);
-    let mut ways: HashMap<String, IrFunction> = ways.into_iter().map(|way| (way.name.clone(), way)).collect();
+    let (same, others): (Vec<_>, Vec<_>) = functions.into_iter().partition(IrFunction::is_called_by_c);
+    let mut ways: HashMap<String, IrFunction> = HashMap::new();
+    for way in same {
+        let is_kept = way.is_kept_by_c();
+        let known = ways.entry(way.name.clone()).or_insert(way);
+        if let Some(IrStart { way: IrWay::FromC { is_kept: known }, .. }) = &mut known.starts {
+            *known |= is_kept;
+        }
+    }
     let mut all = Vec::with_capacity(ways.len() + others.len());
     for f in others {
         if let Some(mut way) = ways.remove(&format!("{} for C", f.name)) {
@@ -6505,7 +6522,7 @@ impl<'a> FnLowerer<'a> {
         start.emit(IrInst::Call { dst, callee: IrCallee::Function(called), args, at: Span::default() });
         start.terminate(IrTerm::Return(dst));
         let mut start = start.finish();
-        start.starts = Some(IrStart { result: own.return_type.clone(), way: IrWay::FromC });
+        start.starts = Some(IrStart { result: own.return_type.clone(), way: IrWay::FromC { is_kept: !f.is_closure } });
         self.closures.push(start);
         Some(value)
     }

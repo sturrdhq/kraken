@@ -650,6 +650,8 @@ struct CGenerator<'a> {
     enums_by_name: HashMap<String, &'a IrEnum>,
     /// If the C code goes into several files, the functions that only one of them uses.
     in_one_file: HashSet<String>,
+    /// The functions that C calls and that can wait, in a program with tasks. True for one that C keeps.
+    waits_in_c: HashMap<&'a str, bool>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
@@ -826,6 +828,10 @@ impl<'a> CGenerator<'a> {
             structs_by_name,
             enums_by_name,
             in_one_file: HashSet::new(),
+            waits_in_c: match crashes::starts_tasks(module, registry) {
+                true => crashes::called_by_c_that_wait(module, registry),
+                false => HashMap::new(),
+            },
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
             gaps: RefCell::default(),
@@ -1084,6 +1090,9 @@ impl<'a> CGenerator<'a> {
         self.out.push_str("#ifndef KR_SHARED_H\n#define KR_SHARED_H\n");
         if self.crashes.is_some() {
             self.out.push_str(CLEANS_UP);
+            if !self.waits_in_c.is_empty() {
+                self.out.push_str(CALLED_BY_C);
+            }
         }
         self.out.push_str(runtime_header_prefix);
         if self.check_overflow {
@@ -1284,6 +1293,9 @@ impl<'a> CGenerator<'a> {
         }
         if self.crashes.is_some() {
             self.out.push_str(CLEANS_UP);
+            if !self.waits_in_c.is_empty() {
+                self.out.push_str(CALLED_BY_C);
+            }
         }
         self.out.push_str(KRAKEN_RUNTIME_H);
         if self.check_overflow {
@@ -6679,6 +6691,9 @@ impl<'a> CGenerator<'a> {
         if self.crashes.is_some() {
             self.out.push_str(C_EDGE);
         }
+        if !self.waits_in_c.is_empty() {
+            self.out.push_str(HOLDS);
+        }
         for sig in names.into_iter().filter_map(|name| self.registry.functions.get(name)) {
             // The small function knows the real type of a function pointer.
             let c_type = |ty: &Type| if ty.as_fn().is_some() { "void*".to_string() } else { self.c_type(ty) };
@@ -7078,7 +7093,7 @@ impl<'a> CGenerator<'a> {
         self.locals = &f.locals;
         self.map_loops = map_loops(f);
         self.kept_branches = kept_branches(f);
-        if f.starts.as_ref().is_some_and(|start| start.way == IrWay::FromC) {
+        if f.is_called_by_c() {
             return self.emit_way_from_c(f);
         }
         if self.try_emit_std_runtime_fn(f) {
@@ -9201,12 +9216,20 @@ impl<'a> CGenerator<'a> {
                     return;
                 }
                 let call = format!("{}{callee}({})", self.call_at(*at), parts.join(", "));
+                let held = is_c && args.iter().any(|arg| self.waits_during_call(f, *arg));
+                let number = self.calls.borrow().len();
+                if held {
+                    writeln!(self.out, "    KrHeld held{number} = kr_c_hold();").unwrap();
+                }
                 match dst {
                     Some(d) if self.declared_later.contains(d) => {
                         writeln!(self.out, "    KR_UNUSED {} v{d} = {call};", self.local_c_type(f, *d)).unwrap();
                     }
                     Some(d) => writeln!(self.out, "    v{d} = {call};").unwrap(),
                     None => writeln!(self.out, "    {call};").unwrap(),
+                }
+                if held {
+                    writeln!(self.out, "    kr_c_let_go(held{number});").unwrap();
                 }
             }
             IrInst::Print { args } => {
@@ -10300,6 +10323,19 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         .unwrap();
     }
 
+    /// Whether `arg` is a function that C only calls during the call that gets it, and that can wait. Then the task keeps
+    /// its thread from before the call, and not each time that C calls the function.
+    fn waits_during_call(&self, f: &IrFunction, arg: LocalId) -> bool {
+        if self.waits_in_c.is_empty() || self.local_type(arg).as_fn().is_none() {
+            return false;
+        }
+        let name = f.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
+            IrInst::Const { dst, value: IrConst::Function(name) } if *dst == arg => Some(&name[..]),
+            _ => None,
+        });
+        name.is_some_and(|name| self.waits_in_c.get(name) == Some(&false))
+    }
+
     /// Writes a function that C calls. It checks what C gives, because the types promise that no pointer is null, and that
     /// nothing else leads to what a `&mut` can change. A panic ends the program here, before it gets into C code.
     fn emit_way_from_c(&mut self, f: &IrFunction) {
@@ -10344,7 +10380,11 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             true => ("    __attribute__((cleanup(kr_c_edge))) bool left = false;\n", "    left = true;\n"),
             false => ("", ""),
         };
-        writeln!(self.out, "{edge}    {put}{call};\n{left}{back}}}\n").unwrap();
+        let (hold, let_go) = match f.is_kept_by_c() && self.waits_in_c.contains_key(&f.name[..]) {
+            true => ("    KrHeld held = kr_c_hold();\n", "    kr_c_let_go(held);\n"),
+            false => ("", ""),
+        };
+        writeln!(self.out, "{edge}{hold}    {put}{call};\n{let_go}{left}{back}}}\n").unwrap();
         // The list of a panic says `called by C code`. Only C knows the place.
         let (c_name, calls) = (c_fn_name(&f.name), vec![Span::default()]);
         self.callers.push(Caller { c_name, name: "C code".to_string(), calls, uses: HashSet::new() });
@@ -10361,9 +10401,9 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         let ret_ty = Self::fn_ret_type(f);
         let ret_ct = self.c_type(&ret_ty);
         let p = |idx: usize| f.params[idx].0;
-        if let Some(start) = f.starts.as_ref().filter(|start| start.way != IrWay::FromC) {
+        if let Some(start) = f.starts.as_ref().filter(|_| f.starts_task()) {
             match start.way {
-                IrWay::FromC => unreachable!("written by `emit_way_from_c`"),
+                IrWay::FromC { .. } => unreachable!("written by `emit_way_from_c`"),
                 IrWay::Caught => self.emit_caught_closure(f),
                 IrWay::Task | IrWay::Thread => self.emit_start(f, start),
             }
@@ -12867,6 +12907,15 @@ const C_ITEMS: &str = "KR_UNUSED static inline void* kr_c_items(const void* item
     static _Alignas(16) char none[16];
     return items ? (void*)items : none;
 }
+";
+
+/// In a program with tasks where C calls something: the task that keeps its thread until C is done, and its worker. See
+/// callbacks.h.
+const CALLED_BY_C: &str = "#define KR_CALLED_BY_C 1
+typedef struct KrHeld { void* worker; void* task; } KrHeld;
+";
+const HOLDS: &str = "KR_CRASH_LINK KR_CALM KrHeld kr_c_hold(void);
+KR_CRASH_LINK KR_CALM void kr_c_let_go(KrHeld held);
 ";
 
 /// In a function that C calls. A panic goes up through the functions, and the ones of C aren't made for that: a lock would

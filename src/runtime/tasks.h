@@ -276,6 +276,9 @@ typedef struct KrWorker {
     /* These are only for the thread itself. */
     void* sp; /* where its own stack is, while a task runs */
     KrTask* now;
+#if defined(KR_CALLED_BY_C)
+    KrTask* below; /* the task that has called C, while that calls Kraken. Then `now` is NULL */
+#endif
     KrTaskStop stop;
     bool went_first; /* its last task was one of KR_FIRST */
     bool new_next;   /* the last one of the others was not a new one */
@@ -438,6 +441,16 @@ KR_UNUSED static KrWorker* kr_worker_here(void) { return *kr_worker_place(); }
 KR_HANDOVER static KrTask* kr_task_here(void) {
     KrWorker* w = *kr_worker_place();
     return w == NULL ? NULL : w->now;
+}
+
+/* The task that has called C, if C has called this code, or NULL. See callbacks.h. */
+KR_UNUSED static inline KrTask* kr_task_below(void) {
+#if defined(KR_CALLED_BY_C)
+    KrWorker* w = *kr_worker_place();
+    return w == NULL ? NULL : w->below;
+#else
+    return NULL;
+#endif
 }
 
 #if defined(KR_CLEANS_UP)
@@ -1837,18 +1850,28 @@ KR_UNUSED static size_t kr_limits_check(void) {
     return n;
 }
 
+#if defined(KR_CALLED_BY_C)
+static void kr_c_wait_starts(KrWait* w, int64_t limit); /* in callbacks.h */
+static void kr_c_wait_ends(void);
+#else
+#define kr_c_wait_starts(w, limit) ((void)0)
+#define kr_c_wait_ends() ((void)0)
+#endif
+
 /* Waits until somebody has won, and returns what they gave to `kr_wait_win`. If the
  * limit comes first, that is KR_WAIT_TIMED_OUT. */
 KR_UNUSED static int kr_wait(KrWait* w, int64_t limit) {
     if (w->task == NULL) {
         kr_sys_lock(&w->lock);
         bool in_time = true;
+        kr_c_wait_starts(w, limit);
         while (!w->woken && in_time) in_time = kr_cond_wait(&w->wake, &w->lock, limit);
         /* If somebody has won just now, they still use this. */
         if (!w->woken && !kr_wait_win(w, KR_WAIT_TIMED_OUT)) {
             while (!w->woken) kr_cond_wait(&w->wake, &w->lock, KR_TIME_NEVER);
         }
         kr_sys_unlock(&w->lock);
+        kr_c_wait_ends();
         kr_wait_end(w);
         return atomic_load(&w->won);
     }
@@ -2106,7 +2129,7 @@ KR_UNUSED KR_KEEPS_CALLER static void kr_tasks_limit(size_t most) {
 /* Waits until every task has ended, also those of `spawn_os`. Returns false if that took
  * too long. */
 KR_UNUSED KR_KEEPS_CALLER static bool kr_tasks_wait(int64_t timeout_ms) {
-    if (kr_task_here() != NULL || *kr_os_task_place()) {
+    if (kr_task_here() != NULL || kr_task_below() != NULL || *kr_os_task_place()) {
         kr_panic("a task cannot wait until every task has ended");
     }
     int64_t limit = kr_time_limit(timeout_ms);
