@@ -7,7 +7,7 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TEXT_OF, TextOp, Type,
+    ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, SigPlaces, TEXT_OF, TextOp, Type,
     TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected, pointee_expected,
     version_name,
 };
@@ -300,6 +300,19 @@ pub enum IrCallee {
     Closure { function: String, closure: LocalId },
     /// A function of text that is written in C.
     Text(TextOp),
+    /// `retain` or `sort_by`, with a pointer to the list or array, and the closure. The code for it is written out for each
+    /// call. `function` is what the closure runs, where that is known.
+    List { op: ItemsOp, item: Type, function: Option<String> },
+}
+
+impl IrCallee {
+    /// The declared function or closure that this calls, where it is known.
+    pub fn function(&self) -> Option<&str> {
+        match self {
+            Self::Function(name) | Self::Closure { function: name, .. } | Self::List { function: Some(name), .. } => Some(name),
+            Self::Value(_) | Self::Text(_) | Self::List { function: None, .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1788,6 +1801,7 @@ fn fmt_inst(inst: &IrInst) -> String {
                 IrCallee::Value(f) => format!("%{f}"),
                 IrCallee::Closure { function, closure } => format!("%{closure} `{function}`"),
                 IrCallee::Text(op) => op.sig().name,
+                IrCallee::List { op, function, .. } => format!("{} `{}`", op.name(), function.as_deref().unwrap_or("?")),
             };
             match dst {
                 Some(d) => format!("%{d} = call {callee}({})", parts.join(", ")),
@@ -6617,6 +6631,28 @@ impl<'a> FnLowerer<'a> {
         dst
     }
 
+    /// Lowers `xs.retain(f)` and `xs.sort_by(f)`.
+    fn lower_on_list(
+        &mut self,
+        op: ItemsOp,
+        name: Span,
+        object: &Expr,
+        lowered: Option<LocalId>,
+        args: &[CallArg],
+    ) -> Option<LocalId> {
+        let (place, ty, _) = self.lower_object_place(object, lowered)?;
+        let (place, ty) = self.place_behind_pointers(place, ty);
+        let list = ty.behind_pointers().clone();
+        let (Type::List(item) | Type::Array(item, _)) = &list else {
+            return None;
+        };
+        let item = (**item).clone();
+        let gets = self.registry.expr_types.get(&self.key)?.get(&name.hidden(0))?.clone();
+        let sig = FnSig::on_list(op, list, gets);
+        let list = self.lower_receiver(&sig, object, place, ty)?;
+        self.lower_call_of(IrCallee::List { op, item, function: None }, &sig, Some(list), args)
+    }
+
     /// Lowers `map.next_key(&mut at)`. `at` counts the slots of the table that are done.
     fn lower_next_key(&mut self, object: &Expr, lowered: Option<LocalId>, args: &[CallArg]) -> Option<LocalId> {
         let (place, ty, _) = self.lower_object_place(object, lowered)?;
@@ -6748,6 +6784,10 @@ impl<'a> FnLowerer<'a> {
                 });
                 return Some(dst);
             }
+        }
+
+        if let Some(op) = ItemsOp::method(&method.name) {
+            return self.lower_on_list(op, method.span, object, lowered, args);
         }
 
         // Mutating list/array/map methods need a place.

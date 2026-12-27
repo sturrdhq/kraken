@@ -634,6 +634,40 @@ impl TextOp {
     }
 }
 
+/// The methods that change a whole list, and ask a closure about its items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ItemsOp {
+    /// `xs.retain(|x| x > 0)` keeps the items that the closure says yes to.
+    Retain,
+    /// `xs.sort_by(|a, b| a > b)` puts `a` before `b` if the closure says yes.
+    SortBy,
+}
+
+impl ItemsOp {
+    pub fn method(name: &str) -> Option<Self> {
+        match name {
+            "retain" => Some(Self::Retain),
+            "sort_by" => Some(Self::SortBy),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Retain => "retain",
+            Self::SortBy => "sort_by",
+        }
+    }
+
+    /// How many items the closure gets.
+    pub fn items(self) -> usize {
+        match self {
+            Self::Retain => 1,
+            Self::SortBy => 2,
+        }
+    }
+}
+
 /// The methods that change a whole list, and the one that takes an item out of the middle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ListOp {
@@ -767,6 +801,13 @@ impl FnSig {
             sig.param_from[0].push(FromSource { param: 1, fields: Vec::new() });
         }
         sig
+    }
+
+    /// `fn retain(&mut self, f: &mut fn(&T) -> bool)` or `sort_by` of a list. The closure gets each item as `gets`.
+    pub fn on_list(op: ItemsOp, list: Type, gets: Type) -> Self {
+        let f = FnType::of_closure(vec![gets; op.items()], Type::Bool);
+        let params = [("self", Type::make_ref(true, list)), ("f", Type::make_ref(true, Type::Fn(Box::new(f))))];
+        Self::built_in(op.name(), params, Type::Void)
     }
 
     /// `fn next_key(&self, at: &mut usize) -> &K?` of a map.

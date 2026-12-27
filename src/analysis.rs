@@ -7932,7 +7932,7 @@ pub(crate) mod tests {
                 // The checker handles these by itself.
                 let own = [
                     "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
-                    "swap", "reserve",
+                    "swap", "reserve", "filter", "map", "find", "any", "all", "count",
                 ];
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;

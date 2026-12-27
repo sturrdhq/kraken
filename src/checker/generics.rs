@@ -189,6 +189,12 @@ pub(super) trait Rewrite {
     fn expr(&mut self, _expr: &mut Expr) {}
     /// Called after everything inside the statement.
     fn stmt(&mut self, _stmt: &mut Stmt) {}
+    /// Called after everything inside the block.
+    fn block(&mut self, _stmts: &mut Vec<Stmt>) {}
+    /// False if the bodies of loops and closures stay as they are.
+    fn goes_into_loops(&self) -> bool {
+        true
+    }
 }
 
 pub(super) fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
@@ -214,7 +220,7 @@ pub(super) fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
     r.type_expr(ty);
 }
 
-fn walk_block(block: &mut Block, r: &mut impl Rewrite) {
+pub(super) fn walk_block(block: &mut Block, r: &mut impl Rewrite) {
     for stmt in &mut block.stmts {
         match &mut stmt.kind {
             StmtKind::Let { ty, value, .. } => {
@@ -233,15 +239,20 @@ fn walk_block(block: &mut Block, r: &mut impl Rewrite) {
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
             StmtKind::While { cond, body } => {
                 walk_expr(cond, r);
-                walk_block(body, r);
+                if r.goes_into_loops() {
+                    walk_block(body, r);
+                }
             }
             StmtKind::For { iter, body, .. } => {
                 walk_expr(iter, r);
-                walk_block(body, r);
+                if r.goes_into_loops() {
+                    walk_block(body, r);
+                }
             }
         }
         r.stmt(stmt);
     }
+    r.block(&mut block.stmts);
 }
 
 fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
@@ -325,7 +336,9 @@ fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
         ExprKind::Block(block) => walk_block(block, r),
         ExprKind::Closure(closure) => {
             closure.params.iter_mut().filter_map(|p| p.ty.as_mut()).for_each(|ty| walk_type(ty, r));
-            walk_block(&mut closure.body, r);
+            if r.goes_into_loops() {
+                walk_block(&mut closure.body, r);
+            }
         }
     }
     r.expr(expr);

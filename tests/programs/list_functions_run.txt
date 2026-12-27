@@ -11,7 +11,12 @@ fn main() {
     print(xs.any(|x| x > 3), xs.any(|x| x > 9), xs.all(|x| x > 0), xs.all(|x| x > 3))
     print(xs.count(|x| x > 1))
     let nothing: [int] = []
-    print(nothing.map(|x| x + 1), nothing.any(|_x| true), nothing.all(|_x| false), nothing.find(|_x| true))
+    print(
+        nothing.map(|x| x + 1),
+        nothing.any(|_x| true),
+        nothing.all(|_x| false),
+        nothing.find(|_x| true),
+    )
 }
 //> [3, 4] []
 //> [10, 20, 30, 40] [2, 4, 6, 8]
@@ -64,18 +69,22 @@ fn main() {
 === the_items_go_through_one_by_one
 fn main() {
     let xs = [1, 2, 3]
-    let l = xs.filter(|x| {
-        print("filter", x)
-        return x != 2
-    }).map(|x| {
-        print("map", x)
-        return f"<{x}>"
-    })
+    let l = xs
+        .filter(|x| {
+            print("filter", x)
+            return x != 2
+        })
+        .map(|x| {
+            print("map", x)
+            return f"<{x}>"
+        })
     print(l)
-    print(xs.map(|x| {
-        print("look at", x)
-        return x * x
-    }).find(|x| x > 3))
+    print(xs
+        .map(|x| {
+            print("look at", x)
+            return x * x
+        })
+        .find(|x| x > 3))
 }
 //> filter 1
 //> map 1
@@ -183,7 +192,11 @@ fn main() {
     print(xs[1..].map(|x| x + 1), xs[..2].filter(|x| x > 1))
     print("a bb ccc".split(" ").filter(|t| t.len() > 1), "x\n\ny".lines().count(|t| t.is_empty()))
     let grid = [[1, 2], [3], []]
-    print(grid.map(|row| row.len()), grid[0].map(|x| x * 2), grid.filter(|row| row.any(|x| x > 2)).len())
+    print(
+        grid.map(|row| row.len()),
+        grid[0].map(|x| x * 2),
+        grid.filter(|row| row.any(|x| x > 2)).len(),
+    )
     let maybe: [int?] = [1, none, 3]
     print(maybe.map(|o| o else 0), maybe.count(|o| o == none))
     print([1.5, 2.5].map(|x| x as f32), "abc".bytes().map(|b| b as int))
@@ -210,17 +223,26 @@ fn half(x: int) -> int { return x / 2 }
 
 fn double(x: int) -> int { return x * 2 }
 
-fn all_with(xs: &[int], f: &fn(int) -> int, g: &mut fn(int) -> bool) -> [int] { return xs.map(f).filter(g) }
+fn all_with(xs: &[int], f: &fn(int) -> int, g: &mut fn(int) -> bool) -> [int] {
+    return xs.map(f).filter(g)
+}
 
 fn main() {
     let xs = [1, 2, 3]
     let users = [User(name: "Ada", age: 36), User(name: "Bo", age: 9)]
-    print(xs.map(show), users.filter(User.is_grown).map(|u| u.name.copy()), users.count(User.is_grown))
+    print(
+        xs.map(show),
+        users.filter(User.is_grown).map(|u| u.name.copy()),
+        users.count(User.is_grown),
+    )
     let mut seen = 0
-    print(all_with(&xs, double, |x| {
-        seen += x
-        return x > 2
-    }), seen)
+    print(
+        all_with(&xs, double, |x| {
+            seen += x
+            return x > 2
+        }),
+        seen,
+    )
     // The list function takes what is in the variable now.
     let mut f = double
     for x in xs.map(f) {
@@ -259,7 +281,9 @@ struct Box[T] {
     fn has(&self, f: &fn(&T) -> bool) -> bool { return self.items.map(|x| f(x)).any(|yes| yes) }
 }
 
-fn pairs[T](xs: &[T], ys: &[T]) -> [[&T]] { return xs.map(|x| [x].map(|y| y)).filter(|l| l.len() == ys.len()) }
+fn pairs[T](xs: &[T], ys: &[T]) -> [[&T]] {
+    return xs.map(|x| [x].map(|y| y)).filter(|l| l.len() == ys.len())
+}
 
 fn main() {
     let numbers = Box(items: [1, 2, 3])
@@ -306,19 +330,30 @@ fn main() {
     let mut i = 0
     while xs.any(|x| x > i) { i += 1 }
     print(i, Range(start: 1, end: 4).map(2))
-    if xs.all(|x| x > 0) && !xs.any(|x| x > 5) { print(f"{xs.map(|x| x + 1)} {xs.count(|x| x > 1)}") }
+    if xs.all(|x| x > 0) && !xs.any(|x| x > 5) {
+        print(f"{xs.map(|x| x + 1)} {xs.count(|x| x > 1)}")
+    }
     print(xs.any(|x| x > 2) ? "large" : "small", grown(&[20, 3, 40]))
     let found = xs.find(|x| x < 2) else { return }
     print(found, xs.find(|x| x > 5) else -1)
     if let x = xs.find(|x| x == 2) { print(x) }
     let mut names = [str("a"), str("b")]
     names = names.map(|n| f"{n}{n}")
-    print(names, names.map(|n| n.len()).filter(|n| n > 1).len(), names.filter(|n| n == "x").is_empty())
+    print(
+        names,
+        names.map(|n| n.len()).filter(|n| n > 1).len(),
+        names.filter(|n| n == "x").is_empty(),
+    )
     let mut keep: [&str] = []
-    print(names.filter(|n| {
-        keep.push(n)
-        return true
-    }).len(), keep)
+    print(
+        names
+            .filter(|n| {
+                keep.push(n)
+                return true
+            })
+            .len(),
+        keep,
+    )
 }
 //> 3 6
 //> [4, 2, 3] 2

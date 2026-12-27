@@ -37,10 +37,12 @@ fn main() {
 === a_later_closure_changes_what_the_first_one_reads
 fn main() {
     let mut name = str("a")
-    print([1, 2].map(|x| f"{name}{x}").filter(|t| {
-        name = t.copy()
-        return true
-    }))
+    print([1, 2]
+        .map(|x| f"{name}{x}")
+        .filter(|t| {
+            name = t.copy()
+            return true
+        }))
 }
 //> cannot reassign `name` while it is borrowed
 
@@ -91,10 +93,12 @@ fn main() {
 === a_new_value_is_kept_outside
 fn main() {
     let mut keep: [&str] = []
-    print([1, 2].map(|x| f"{x}").filter(|t| {
-        keep.push(t)
-        return true
-    }))
+    print([1, 2]
+        .map(|x| f"{x}")
+        .filter(|t| {
+            keep.push(t)
+            return true
+        }))
     print(keep)
 }
 //> cannot push a shorter-lived borrow into `keep`

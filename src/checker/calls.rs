@@ -2305,6 +2305,11 @@ impl<'a> FnChecker<'a> {
         if let Some(found) = self.check_list_fn(method, (object, &recv), &base_ty, args, expected, span) {
             return found;
         }
+        if let Some(op) = ItemsOp::method(&method.name)
+            && (matches!(base_ty, Type::List(_)) || op == ItemsOp::SortBy && matches!(base_ty, Type::Array(..)))
+        {
+            return self.check_items_op(op, method.span, (object, recv), base_ty, args, span);
+        }
         if method.name == "reserve" && matches!(base_ty, Type::List(_) | Type::Str | Type::Map(..)) {
             return self.check_reserve((object, recv), deref_place, args, span);
         }

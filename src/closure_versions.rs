@@ -109,6 +109,11 @@ impl Versions {
                             *name = version;
                         }
                     }
+                    IrCallee::List { function, .. } => {
+                        if let Some(name) = known.get(&args[1]) {
+                            *function = Some(name.clone());
+                        }
+                    }
                     IrCallee::Text(_) | IrCallee::Closure { .. } => {}
                 }
             }
@@ -203,9 +208,8 @@ fn takes_closure(f: &IrFunction) -> bool {
 /// The functions that `f` names.
 pub fn names_in(f: &IrFunction) -> impl Iterator<Item = &str> {
     f.blocks.iter().flat_map(|block| &block.insts).filter_map(|inst| match inst {
-        IrInst::Call { callee: IrCallee::Function(name) | IrCallee::Closure { function: name, .. }, .. }
-        | IrInst::Const { value: IrConst::Function(name), .. }
-        | IrInst::MakeClosure { function: name, .. } => Some(&name[..]),
+        IrInst::Call { callee, .. } => callee.function(),
+        IrInst::Const { value: IrConst::Function(name), .. } | IrInst::MakeClosure { function: name, .. } => Some(name),
         _ => None,
     })
 }

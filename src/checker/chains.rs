@@ -19,7 +19,7 @@
 //! function, a `for` loop or `.len()` behind it, a chain needs no list at all.
 
 use super::borrows::STILL_USED;
-use super::generics::{Rewrite, is_known, type_to_expr};
+use super::generics::{Rewrite, is_known, type_to_expr, walk_block};
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -480,7 +480,7 @@ impl Chain {
         // the next item.
         let closures = self.steps.iter().filter(|step| matches!(&step.f, Some(f) if matches!(f.kind, ExprKind::Closure(_))));
         let holds = closures.count() > usize::from(matches!(end, End::Function));
-        let mut after = Vec::new();
+        let mut used = Vec::new();
         let mut round = Vec::new();
         let mut at = 0;
         for (number, step) in self.steps.into_iter().enumerate() {
@@ -492,9 +492,8 @@ impl Chain {
                     let variables = format!("{OF_CLOSURE}{}{}", step.name.name, mark(name, number));
                     let start = new.expr(flag(false));
                     round.push(new.let_(true, &variables, None, start));
-                    let read = new.ident(&variables);
-                    after.push(new.stmt(StmtKind::Expr { expr: read, has_semi: true }));
                     uses = Some(new.name(&variables));
+                    used.push(variables);
                     f
                 }
                 _ if step.call.before_loop => {
@@ -539,7 +538,8 @@ impl Chain {
         }
         let mut body_span = new.at();
         match end {
-            End::Loop(binding, body, by_pointer) => {
+            End::Loop(binding, mut body, by_pointer) => {
+                walk_block(&mut body, &mut BeforeContinue { new: &mut new, used: &used });
                 let mut value = new.ident(&item(at));
                 if by_pointer {
                     value = new.unary(UnaryOp::Ref, value);
@@ -564,7 +564,7 @@ impl Chain {
                 _ => {}
             },
         }
-        round.extend(after);
+        round.extend(new.reads(&used));
         // The check of generic code notes by this place whether the items are copied.
         over.span = place;
         let body = Block { stmts: round, span: body_span };
@@ -575,6 +575,28 @@ impl Chain {
             before.push(new.stmt(StmtKind::Expr { expr, has_semi: false }));
         }
         Block { stmts: before, span }
+    }
+}
+
+/// A `continue` in the body of a loop goes on with the next item, as the end of the body does. So what the closures use is
+/// still needed there, too.
+struct BeforeContinue<'w> {
+    new: &'w mut Writer,
+    used: &'w [String],
+}
+
+impl Rewrite for BeforeContinue<'_> {
+    fn block(&mut self, stmts: &mut Vec<Stmt>) {
+        for i in (0..stmts.len()).rev() {
+            if matches!(stmts[i].kind, StmtKind::Continue) {
+                stmts.splice(i..i, self.new.reads(self.used));
+            }
+        }
+    }
+
+    /// The `continue` of a loop or a closure in there belongs to that one.
+    fn goes_into_loops(&self) -> bool {
+        false
     }
 }
 
@@ -626,6 +648,15 @@ impl Writer {
     fn assign(&mut self, target: &str, value: Expr) -> Stmt {
         let target = self.ident(target);
         self.stmt(StmtKind::Assign { target, op: AssignOp::Assign, value })
+    }
+
+    /// Statements that read these variables, and do nothing else.
+    fn reads(&mut self, names: &[String]) -> Vec<Stmt> {
+        let reads = names.iter().map(|name| {
+            let expr = self.ident(name);
+            self.stmt(StmtKind::Expr { expr, has_semi: true })
+        });
+        reads.collect()
     }
 
     fn add_one(&mut self, target: &str) -> Stmt {
