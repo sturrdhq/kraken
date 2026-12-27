@@ -8,9 +8,23 @@ use crate::types::{ArmValue, ConstArm, ConstVal, literal_value};
 /// What the arms of a `when` are, unless it is about an enum.
 #[derive(Default)]
 struct ConstArms {
-    arms: Vec<ConstArm>,
     /// The first arm with each value that is known here.
     first: HashMap<String, Span>,
+    /// The arms with a constant of C.
+    in_c: Vec<ConstArm>,
+}
+
+impl ConstArms {
+    /// All of them in their order, if one is a constant of C. Only its header tells whether two are the same.
+    fn to_compare(self) -> Option<Vec<ConstArm>> {
+        let mut arms = self.in_c;
+        if arms.is_empty() {
+            return None;
+        }
+        arms.extend(self.first.into_iter().map(|(value, span)| ConstArm { value: ArmValue::Known(value), span }));
+        arms.sort_unstable_by_key(|arm| arm.span.start);
+        Some(arms)
+    }
 }
 
 /// The type to expect of a second branch: the one that is wanted, or the type of the first branch. A
@@ -1676,9 +1690,7 @@ impl<'a> FnChecker<'a> {
         // Exhaustiveness check.
         let has_none = values.first.contains_key("none");
         let covers_optional = covered_bools == (true, true) && has_none;
-        if values.arms.iter().any(|arm| matches!(arm.value, ArmValue::InC(_))) {
-            self.findings.c_arms.push(values.arms);
-        }
+        self.findings.c_arms.extend(values.to_compare());
         if let Some(ename) = &enum_name
             && !has_wildcard
             && let Some(edef) = self.registry.enums.get(ename)
@@ -1749,10 +1761,7 @@ impl<'a> FnChecker<'a> {
                 let found = duplicate_arm(first.key(), name, span, *first.get());
                 self.report(found);
             }
-            Entry::Vacant(first) => {
-                values.arms.push(ConstArm { value: ArmValue::Known(first.key().clone()), span });
-                first.insert(span);
-            }
+            Entry::Vacant(first) => _ = first.insert(span),
         }
     }
 
@@ -1783,7 +1792,7 @@ impl<'a> FnChecker<'a> {
             return None;
         }
         if constant.value == ConstVal::InC {
-            values.arms.push(ConstArm { value: ArmValue::InC(name.to_string()), span });
+            values.in_c.push(ConstArm { value: ArmValue::InC(name.to_string()), span });
             return None;
         }
         let (neg, literal) = constant.value.as_literal()?;

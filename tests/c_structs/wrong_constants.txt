@@ -89,59 +89,73 @@ error: `EMPTY` isn't a value in C
    |           ^^^^^
    = note: clang: expected expression
 
-error: C has no constant `TWICE` in "constants.h"
+error: `SIZE` is more than one value in C
   --> main.kr:15:11
    |
-15 |     const TWICE: i32
+15 |     const SIZE: i32
+   |           ^^^^
+   = help: write a small C function that gives one of them, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `SEMICOLON` isn't a value in C
+  --> main.kr:16:11
+   |
+16 |     const SEMICOLON: i32
+   |           ^^^^^^^^^
+   = note: clang: unexpected ';' before ')'
+
+error: C has no constant `TWICE` in "constants.h"
+  --> main.kr:17:11
+   |
+17 |     const TWICE: i32
    |           ^^^^^
    = help: check its name, and which header the C documentation names for it
 
 error: `SMALL` is -128 in C, and that doesn't fit in `u8`
-  --> main.kr:16:18
+  --> main.kr:18:18
    |
-16 |     const SMALL: u8
+18 |     const SMALL: u8
    |                  ^^
    = help: write `const SMALL: i32`
 
 error: `BLUE` is -2 in C, and that doesn't fit in `u32`
-  --> main.kr:17:17
+  --> main.kr:19:17
    |
-17 |     const BLUE: u32
+19 |     const BLUE: u32
    |                 ^^^
    = help: write `const BLUE: i32`
 
 error: the value of `OUTSIDE` is only known in C while the program runs
-  --> main.kr:18:11
+  --> main.kr:20:11
    |
-18 |     const OUTSIDE: i32
+20 |     const OUTSIDE: i32
    |           ^^^^^^^
    = help: write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names
 
 error: the value of `errno` is only known in C while the program runs
-  --> main.kr:19:11
+  --> main.kr:21:11
    |
-19 |     const errno: i32
+21 |     const errno: i32
    |           ^^^^^
    = help: write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names
 
 error: C has no constant `GREN` in "constants.h"
-  --> main.kr:20:11
+  --> main.kr:22:11
    |
-20 |     const GREN: i32
+22 |     const GREN: i32
    |           ^^^^
    = help: did you mean `GREEN`?
 
 error: `FIXED` is 9 in C, but its type here is `f64`
-  --> main.kr:21:18
+  --> main.kr:23:18
    |
-21 |     const FIXED: f64
+23 |     const FIXED: f64
    |                  ^^^
    = help: write `const FIXED: i32`
 
 error: `twice` has the type `int (int)` in C, so it can't be a constant here
-  --> main.kr:22:11
+  --> main.kr:24:11
    |
-22 |     const twice: i64
+24 |     const twice: i64
    |           ^^^^^
    = help: write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names
 
