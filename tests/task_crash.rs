@@ -436,6 +436,94 @@ fn main() {{
     }
 }
 
+/// In C, the locals of such a function are macros. So no part of an enum or a struct may have the same name as one.
+#[test]
+fn many_values_beside_enums_with_the_same_numbers() {
+    let values: String = (0..40).map(|i| format!("let t{i} = f\"{{a}} {i}\"\n")).collect();
+    let src = format!(
+        r#"import "std/sync"
+
+enum Shape {{ Round(str, int), Named(str), Pair(Shape, Shape), Many([str], str) }}
+
+struct Row {{ v0: str, v1: Shape, v2: str, v3: int }}
+
+fn kind(shape: &Shape) -> str {{
+    when shape {{
+        Shape.Round(name, size) {{ return f"{{name}} {{size}}" }}
+        Shape.Named(name) {{ return f"{{name}}" }}
+        Shape.Pair(a, b) {{ return f"({{kind(a)}}, {{kind(b)}})" }}
+        Shape.Many(names, last) {{ return f"{{names.len()}} {{last}}" }}
+    }}
+}}
+
+fn mix(a: str, b: Shape, c: str, d: Shape) -> Shape {{
+    {values}
+    let mut made = [Shape.Round(f"{{a}}!", 1), Shape.Named(f"{{c}}!"), Shape.Pair(b.copy(), d.copy()), Shape.Many([f"{{a}}", f"{{c}}"], str("end"))]
+    let row = Row(v0: f"{{a}}", v1: d.copy(), v2: f"{{c}}", v3: 4)
+    print(made[2] == Shape.Pair(b.copy(), d.copy()), row.v0, kind(&row.v1), row.v2, row.v3)
+    for shape in &mut made {{
+        when shape {{
+            Shape.Round(name, size) {{ name.push_str("?")
+                *size += 1 }}
+            Shape.Named(name) {{ name.push_str("?") }}
+            Shape.Pair(first, second) {{ *first = Shape.Named(f"{{t0}}") }}
+            Shape.Many(names, last) {{ names.push(f"{{last}}") }}
+        }}
+    }}
+    for shape in &made {{ print(kind(shape)) }}
+    when b {{
+        Shape.Round(name, size) {{ print("round", name, size) }}
+        Shape.Named(name) {{ print("named", name) }}
+        Shape.Pair(first, second) {{ return Shape.Pair(second, first) }}
+        Shape.Many(names, last) {{ return Shape.Many(names, last) }}
+    }}
+    return d
+}}
+
+fn work(n: int) {{
+    let shapes = [Shape.Round(str("r"), 7), Shape.Named(str("n")), Shape.Pair(Shape.Named(str("x")), Shape.Round(str("y"), 2)), Shape.Many([str("m")], str("z"))]
+    print("->", kind(&mix(str("a"), shapes[n].copy(), str("c"), shapes[3 - n].copy())))
+}}
+
+fn main() {{
+    for n in 0..4 {{ sync.catch_panic(work, n) }}
+}}
+"#
+    );
+    let wanted = "\
+true a 1 z c 4
+a!? 2
+c!?
+(a 0, 1 z)
+3 end
+round r 7
+-> 1 z
+true a (x, y 2) c 4
+a!? 2
+c!?
+(a 0, (x, y 2))
+3 end
+named n
+-> (x, y 2)
+true a n c 4
+a!? 2
+c!?
+(a 0, n)
+3 end
+-> (y 2, x)
+true a r 7 c 4
+a!? 2
+c!?
+(a 0, r 7)
+3 end
+-> 1 z
+";
+    for mode in ["--debug", "--release"] {
+        let (code, out, err) = TempDir::new("enums").run(&src, mode);
+        assert_eq!((code, out.as_str()), (Some(0), wanted), "{mode}\n{err}");
+    }
+}
+
 /// The compiler makes a function of its own out of such a loop.
 #[test]
 fn many_values_in_a_loop_close_in_each_round() {

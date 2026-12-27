@@ -1986,7 +1986,7 @@ impl<'a> CGenerator<'a> {
     fn layouts_of_cases(&self, name: &str, skip: usize) -> Vec<Layout> {
         let cases = self.enums_by_name.get(name).map_or(&[][..], |e| &e.variants);
         let of_case = |(i, case): (usize, &IrVariant)| {
-            self.layout_of_fields(&case.fields, Some(name), skip, &|field| format!(".u.v{i}.f{field}"))
+            self.layout_of_fields(&case.fields, Some(name), skip, &|field| format!(".u.c{i}.f{field}"))
         };
         cases.iter().enumerate().map(of_case).collect()
     }
@@ -2374,7 +2374,8 @@ impl<'a> CGenerator<'a> {
                                 )
                                 .unwrap();
                             }
-                            writeln!(self.out, "        }} v{vidx};").unwrap();
+                            // Not `v`: that is the name of a local, and in a function with `kr_own` it is a macro.
+                            writeln!(self.out, "        }} c{vidx};").unwrap();
                         }
                         let last = match &*tag {
                             Tag::Field(ty) => format!(" {ty} tag;"),
@@ -2401,7 +2402,7 @@ impl<'a> CGenerator<'a> {
                             if i != *large && !case.fields.is_empty() && skips[i] == 0 {
                                 writeln!(
                                     self.out,
-                                    "_Static_assert(sizeof((({name}*)NULL)->u.v{i}) <= {}, \"in front of the tag\");",
+                                    "_Static_assert(sizeof((({name}*)NULL)->u.c{i}) <= {}, \"in front of the tag\");",
                                     place.offset
                                 )
                                 .unwrap();
@@ -4106,15 +4107,15 @@ impl<'a> CGenerator<'a> {
                         for (fidx, (_, fty)) in var.fields.iter().enumerate() {
                             if self.direct_scc_of(fty) == Some(scc_id) {
                                 if max_ch == 1 {
-                                    lines.push(format!("_next = {ptr_var}->u.v{vidx}.f{fidx};"));
+                                    lines.push(format!("_next = {ptr_var}->u.c{vidx}.f{fidx};"));
                                 } else {
                                     lines.push(format!(
-                                        "if ({ptr_var}->u.v{vidx}.f{fidx} != NULL) _ch[_nch++] = {ptr_var}->u.v{vidx}.f{fidx};"
+                                        "if ({ptr_var}->u.c{vidx}.f{fidx} != NULL) _ch[_nch++] = {ptr_var}->u.c{vidx}.f{fidx};"
                                     ));
                                 }
-                                lines.push(format!("{ptr_var}->u.v{vidx}.f{fidx} = NULL;"));
+                                lines.push(format!("{ptr_var}->u.c{vidx}.f{fidx} = NULL;"));
                             } else if let Some(dc) =
-                                self.emit_drop_call(fty, &format!("&{ptr_var}->u.v{vidx}.f{fidx}"))
+                                self.emit_drop_call(fty, &format!("&{ptr_var}->u.c{vidx}.f{fidx}"))
                             {
                                 lines.push(format!("{dc};"));
                             }
@@ -4435,14 +4436,14 @@ impl<'a> CGenerator<'a> {
                             let tag = b_off + box_idx[fty];
                             writeln!(
                                 self.out,
-                                "            if (v->u.v{vidx}.f{fidx} != NULL) {{ kr_dstk{scc_id}_push_box(stk, {tag}u, v->u.v{vidx}.f{fidx}); v->u.v{vidx}.f{fidx} = NULL; }}"
+                                "            if (v->u.c{vidx}.f{fidx} != NULL) {{ kr_dstk{scc_id}_push_box(stk, {tag}u, v->u.c{vidx}.f{fidx}); v->u.c{vidx}.f{fidx} = NULL; }}"
                             )
                             .unwrap();
                         } else {
                             self.emit_scc_drop_field(
                                 scc_id,
                                 fty,
-                                &format!("(&v->u.v{vidx}.f{fidx})"),
+                                &format!("(&v->u.c{vidx}.f{fidx})"),
                                 &box_idx,
                                 b_off,
                                 &list_idx,
@@ -4934,15 +4935,15 @@ impl<'a> CGenerator<'a> {
                             let fct = self.c_type(fty);
                             writeln!(
                                 self.out,
-                                "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); dst->u.v{vidx}.f{fidx} = _b; kr_cstk{scc_id}_push_item(stk, {tag}u, src->u.v{vidx}.f{fidx}, _b); }}"
+                                "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); dst->u.c{vidx}.f{fidx} = _b; kr_cstk{scc_id}_push_item(stk, {tag}u, src->u.c{vidx}.f{fidx}, _b); }}"
                             )
                             .unwrap();
                         } else {
                             self.emit_scc_clone_field(
                                 scc_id,
                                 fty,
-                                &format!("(&src->u.v{vidx}.f{fidx})"),
-                                &format!("(&dst->u.v{vidx}.f{fidx})"),
+                                &format!("(&src->u.c{vidx}.f{fidx})"),
+                                &format!("(&dst->u.c{vidx}.f{fidx})"),
                                 &item_idx,
                                 i_off,
                                 &list_idx,
@@ -5444,8 +5445,8 @@ impl<'a> CGenerator<'a> {
                         {
                             let eq = self.emit_eq_expr(
                                 fty,
-                                &format!("a->u.v{vidx}.f{fidx}"),
-                                &format!("b->u.v{vidx}.f{fidx}"),
+                                &format!("a->u.c{vidx}.f{fidx}"),
+                                &format!("b->u.c{vidx}.f{fidx}"),
                             );
                             writeln!(self.out, "            if (!({eq})) return false;").unwrap();
                         }
@@ -5455,15 +5456,15 @@ impl<'a> CGenerator<'a> {
                             let tag = p_off + pair_idx[fty];
                             writeln!(
                                 self.out,
-                                "            kr_estk{scc_id}_push_pair(stk, {tag}u, a->u.v{vidx}.f{fidx}, b->u.v{vidx}.f{fidx});"
+                                "            kr_estk{scc_id}_push_pair(stk, {tag}u, a->u.c{vidx}.f{fidx}, b->u.c{vidx}.f{fidx});"
                             )
                             .unwrap();
                         } else if self.direct_scc_of(fty) == Some(scc_id) {
                             self.emit_scc_eq_field(
                                 scc_id,
                                 fty,
-                                &format!("(&a->u.v{vidx}.f{fidx})"),
-                                &format!("(&b->u.v{vidx}.f{fidx})"),
+                                &format!("(&a->u.c{vidx}.f{fidx})"),
+                                &format!("(&b->u.c{vidx}.f{fidx})"),
                                 &pair_idx,
                                 p_off,
                                 &list_idx,
@@ -5991,14 +5992,14 @@ impl<'a> CGenerator<'a> {
                             if self.registry.is_boxed_enum_field(name, fty) {
                                 let fct = self.c_type(fty);
                                 let inner_drop = self
-                                    .emit_drop_call(fty, &format!("v->u.v{vidx}.f{fidx}"))
+                                    .emit_drop_call(fty, &format!("v->u.c{vidx}.f{fidx}"))
                                     .map(|c| format!("{c}; "))
                                     .unwrap_or_default();
                                 drops.push(format!(
-                                    "if (v->u.v{vidx}.f{fidx} != NULL) {{ {inner_drop}kr_free(v->u.v{vidx}.f{fidx}, sizeof({fct})); v->u.v{vidx}.f{fidx} = NULL; }}"
+                                    "if (v->u.c{vidx}.f{fidx} != NULL) {{ {inner_drop}kr_free(v->u.c{vidx}.f{fidx}, sizeof({fct})); v->u.c{vidx}.f{fidx} = NULL; }}"
                                 ));
                             } else if let Some(dc) =
-                                self.emit_drop_call(fty, &format!("&v->u.v{vidx}.f{fidx}"))
+                                self.emit_drop_call(fty, &format!("&v->u.c{vidx}.f{fidx}"))
                             {
                                 drops.push(format!("{dc};"));
                             }
@@ -6159,19 +6160,19 @@ impl<'a> CGenerator<'a> {
                                     let fct = self.c_type(fty);
                                     let c = self.emit_clone_expr(
                                         fty,
-                                        &format!("(*v.u.v{vidx}.f{fidx})"),
+                                        &format!("(*v.u.c{vidx}.f{fidx})"),
                                     );
                                     writeln!(
                                         self.out,
-                                        "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); *_b = {c}; out.u.v{vidx}.f{fidx} = _b; }}"
+                                        "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); *_b = {c}; out.u.c{vidx}.f{fidx} = _b; }}"
                                     )
                                     .unwrap();
                                 } else if !is_scalar_copy(fty) && *fty != Type::StrView {
                                     let c = self.emit_clone_expr(
                                         fty,
-                                        &format!("v.u.v{vidx}.f{fidx}"),
+                                        &format!("v.u.c{vidx}.f{fidx}"),
                                     );
-                                    writeln!(self.out, "            out.u.v{vidx}.f{fidx} = {c};")
+                                    writeln!(self.out, "            out.u.c{vidx}.f{fidx} = {c};")
                                         .unwrap();
                                 }
                             }
@@ -6285,13 +6286,13 @@ impl<'a> CGenerator<'a> {
                             for (fidx, (_, fty)) in var.fields.iter().enumerate() {
                                 let (ae, be) = if self.registry.is_boxed_enum_field(name, fty) {
                                     (
-                                        format!("(*{a}.u.v{vidx}.f{fidx})"),
-                                        format!("(*{b}.u.v{vidx}.f{fidx})"),
+                                        format!("(*{a}.u.c{vidx}.f{fidx})"),
+                                        format!("(*{b}.u.c{vidx}.f{fidx})"),
                                     )
                                 } else {
                                     (
-                                        format!("{a}.u.v{vidx}.f{fidx}"),
-                                        format!("{b}.u.v{vidx}.f{fidx}"),
+                                        format!("{a}.u.c{vidx}.f{fidx}"),
+                                        format!("{b}.u.c{vidx}.f{fidx}"),
                                     )
                                 };
                                 let eq = self.emit_eq_expr(fty, &ae, &be);
@@ -7910,11 +7911,11 @@ impl<'a> CGenerator<'a> {
                         let fct = self.c_type(fty);
                         writeln!(
                             self.out,
-                            "    {{ {fct}* _eb = ({fct}*)kr_xmalloc(sizeof({fct})); *_eb = {fe}; v{dst}.u.v{variant_idx}.f{fidx} = _eb; }}"
+                            "    {{ {fct}* _eb = ({fct}*)kr_xmalloc(sizeof({fct})); *_eb = {fe}; v{dst}.u.c{variant_idx}.f{fidx} = _eb; }}"
                         )
                         .unwrap();
                     } else {
-                        writeln!(self.out, "    v{dst}.u.v{variant_idx}.f{fidx} = {fe};")
+                        writeln!(self.out, "    v{dst}.u.c{variant_idx}.f{fidx} = {fe};")
                             .unwrap();
                     }
                 }
@@ -7954,19 +7955,19 @@ impl<'a> CGenerator<'a> {
                     if *borrow_field {
                         writeln!(
                             self.out,
-                            "    v{dst} = v{scrutinee}{acc}u.v{variant_idx}.f{field_idx};"
+                            "    v{dst} = v{scrutinee}{acc}u.c{variant_idx}.f{field_idx};"
                         )
                         .unwrap();
                     } else {
                         let fct = self.c_type(fty);
                         writeln!(
                             self.out,
-                            "    {{ {fct}* _eb = v{scrutinee}{acc}u.v{variant_idx}.f{field_idx}; v{dst} = *_eb; kr_free(_eb, sizeof({fct})); }}"
+                            "    {{ {fct}* _eb = v{scrutinee}{acc}u.c{variant_idx}.f{field_idx}; v{dst} = *_eb; kr_free(_eb, sizeof({fct})); }}"
                         )
                         .unwrap();
                     }
                 } else {
-                    let mut field = format!("v{scrutinee}{acc}u.v{variant_idx}.f{field_idx}");
+                    let mut field = format!("v{scrutinee}{acc}u.c{variant_idx}.f{field_idx}");
                     if *borrow_field {
                         field = match self.local_type(*dst) {
                             view if is_view(view) => self.ref_to(behind_refs(view), &field),
@@ -9435,7 +9436,7 @@ impl<'a> CGenerator<'a> {
                 if fidx > 0 {
                     self.emit_show_text(", ");
                 }
-                let field = format!("v->u.v{vidx}.f{fidx}");
+                let field = format!("v->u.c{vidx}.f{fidx}");
                 let is_boxed = self.registry.is_boxed_enum_field(name, fty);
                 self.emit_show_expr(&if is_boxed { format!("(*{field})") } else { field }, fty, true);
             }
