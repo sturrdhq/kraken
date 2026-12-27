@@ -379,3 +379,34 @@ fn main() {
 //> State(count: Mutex(..), name: "a", config: ["x"], maybe: none)
 //> "a text" 7
 //> Channel(sender: Sender(..), receiver: Receiver(..))
+
+=== functions_in_a_text
+--- main.kr
+struct Route { path: str, handler: fn(int) -> int, more: [fn(int) -> int], last: (fn(int) -> int)? }
+
+impl Debug for Route {
+    fn string(&self) -> str { return f"{self.path} {self.handler} {self.more}" }
+}
+
+fn double(n: int) -> int { return n * 2 }
+
+fn generic[T](x: T) -> str { return f"{x} {x.string()} {[&x]}" }
+
+fn main() {
+    let g = double
+    let p = &g
+    print(g, f"{g}", f"{p}", g.string(), p.string())
+    print(f"a{g}b{double}c", f"{g}".len())
+    print(generic(g), generic(p))
+    let mut text = str("t")
+    text.push_str(f"{g}, ")
+    text.push_str(f"{text.len()}{g}{text.len()}")
+    print(text)
+    let route = Route(path: str("/"), handler: double, more: [double, double], last: double)
+    print(route, f"{route}", f"{route.handler}", f"{route.last else double}")
+}
+//> <fn> <fn> <fn> <fn> <fn>
+//> a<fn>b<fn>c 4
+//> <fn> <fn> [<fn>] <fn> <fn> [<fn>]
+//> t<fn>, 7<fn>7
+//> / <fn> [<fn>, <fn>] / <fn> [<fn>, <fn>] <fn> <fn>

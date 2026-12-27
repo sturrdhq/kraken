@@ -208,6 +208,10 @@ def check_block(block: Block, kraken_bin: str, repo_root: Path) -> tuple[str, st
         src_file = tmp_dir / "snippet.kr"
         src_file.write_text(code + "\n", encoding="utf-8")
 
+        if "old" in tags:    # a program from before a change, in the changelog
+            res = run_cmd([kraken_bin, "check", str(src_file)], tmp_dir)
+            return ("old", None if res.returncode != 0 else "this program still compiles, so nothing broke it")
+
         if "error" in tags or "lint" in tags:
             # The page shows what people see first, which is the text of `kraken check`.
             subcmd = "lint" if "lint" in tags else "check"
