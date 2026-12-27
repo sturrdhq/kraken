@@ -159,8 +159,7 @@ impl<'a> FnChecker<'a> {
             | ExprKind::Unary { expr: inside, .. }
             | ExprKind::Try(inside)
             | ExprKind::ElseBlock { expr: inside, .. } => self.is_changed(inside, new),
-            ExprKind::ElseValue { expr: first, fallback: second }
-            | ExprKind::Ternary { then_expr: first, else_expr: second, .. } => {
+            ExprKind::ElseValue { expr: first, fallback: second } => {
                 self.is_changed(first, new) || self.is_changed(second, new)
             }
             ExprKind::List(items) => items.iter().any(|item| self.is_changed(item, new)),
