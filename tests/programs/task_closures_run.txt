@@ -540,9 +540,10 @@ fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
 
 fn main() {
     let f = File(path: str("a"), id: 1)
-    sync.spawn(|| { print(f.id) })
+    sync.spawn(|| { print(f.id) }).wait()
     print(f.path)
 }
+//> 1
 //> a
 
 === two_parts

@@ -679,3 +679,11 @@ fn main() {
     let t = sync.spawn(|| { if k == 0 { return }; return 5 })
 }
 //> missing return value: expected `i64`
+
+=== two_types_for_one_result
+import "std/sync"
+
+fn main() {
+    sync.spawn[int, int](|| 1).wait()
+}
+//> `std/sync.spawn` takes 1 type argument, found 2
