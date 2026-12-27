@@ -85,7 +85,7 @@ pub fn starts_tasks(module: &IrModule, registry: &TypeRegistry) -> bool {
 }
 
 /// The name under which a function was declared, also for a version of a generic one.
-fn template_of<'a>(registry: &'a TypeRegistry, name: &'a str) -> &'a str {
+pub fn template_of<'a>(registry: &'a TypeRegistry, name: &'a str) -> &'a str {
     registry.written_from.get(name).map_or(name, String::as_str)
 }
 
