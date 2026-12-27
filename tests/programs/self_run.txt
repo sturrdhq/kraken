@@ -404,9 +404,9 @@ impl Parse for str {
 }
 
 fn total[T: Parse](n: int) -> T {
-    let mut out: T = T.parse("start ")
+    let mut out: T = T.parse("start;")
     for i in 0..n {
-        let line = f"line {i} "
+        let line = f"line {i};"
         out = out.joined(T.parse(&line))
     }
     return out
@@ -417,4 +417,4 @@ fn main() {
     let s: str = total(2)
     print(n, s)
 }
-//> 20 start line 0 line 1 
+//> 20 start;line 0;line 1;
