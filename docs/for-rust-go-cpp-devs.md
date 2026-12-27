@@ -24,6 +24,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `fn total<T: Shape>(x: &[T])` | `fn total[T: Shape](x: &[T])` |
 | `#[derive(Serialize, Deserialize)]` | Nothing: [JSON](std-json.md) works with every struct |
 | `impl Serialize`, `impl Deserialize` | `encode` and `decode` in an [`impl Codable`](std-json.md#a-form-of-its-own) |
+| `impl From<X> for AppError` | [`impl From[X] for AppError`](ref-errors.md#to-another-type-of-error), which `try` uses as `?` does. An error with a text goes into `fails str` without it |
 | `impl Drop` | `auto fn close(self)` |
 | `Arc<T>`, `Mutex<T>` | `Shared[T]`, `Mutex[T]` |
 | `format!("{x}")` | `f"{x}"` |

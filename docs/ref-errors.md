@@ -29,7 +29,7 @@ fn main() {
 
 ## try
 
-`try` gives the result, or passes the error on to the caller. The function around it has to `fails` with the same type.
+`try` gives the result, or passes the error on to the caller. The function around it has to have `fails` too, with the same type or [one that fits](#to-another-type-of-error).
 
 ```kraken
 fn half(n: int) -> int fails str {
@@ -78,38 +78,89 @@ error: unhandled error from `save`
 
 ## To another type of error
 
-`try` can't change the type of an error. Use `else` and `fail`:
+`try` changes the type of an error by itself in two cases.
+
+**To a text:** a function with `fails str` takes a `&str` and every error with an [`impl Debug`](ref-traits.md#debug). All errors of the library have one. The error becomes the text that `print` shows for it:
 
 ```kraken
-enum ConfigError {
-    Missing(name: str)
-    Bad(text: str)
+import "std/json"
+
+fn load(text: &str) -> [int] fails str {
+    return try json.parse(text)
 }
 
+fn main() {
+    let numbers = load("[1, true]") else err {
+        print("error:", err)
+        return
+    }
+    print(numbers)
+}
+//> error: [1]: expected a number, found true (line 1, column 5)
+```
+
+**To your own type:** `impl From[X] for ConfigError` says how a `ConfigError` is made out of an `X`. Write one for each type of error that can come:
+
+```kraken
+import "std/json"
+
+enum ConfigError {
+    Missing(name: str)
+    Json(json.ParseError)
+}
+
+impl From[json.ParseError] for ConfigError {
+    fn from(error: json.ParseError) -> Self { return ConfigError.Json(error) }
+}
+
+struct Config { port: int }
+
+fn load(text: &str) -> Config fails ConfigError {
+    if text.is_empty() { fail ConfigError.Missing("config") }
+    return try json.parse(text)
+}
+
+fn main() {
+    for text in ["{\"port\": 80}", "", "{"] {
+        let config = load(text) else err {
+            print(err)
+            continue
+        }
+        print(config.port)
+    }
+}
+//> 80
+//> Missing("config")
+//> Json(line 1, column 2: expected a name in double quotes, but the text ended)
+```
+
+With an enum as the error, the caller can use [`when`](ref-when.md) to do something different for each case.
+
+- An error type of yours without an `impl Debug` doesn't become a text. The compiler says which `impl` is missing.
+- `try` makes one step only: if an `A` can become a `B`, and a `B` a `C`, an `A` doesn't become a `C`.
+- `X` can also be `&str`, `str` or a number. What `from` gives back can't point into the error, so copy a text with `str(error)`.
+- `From` is only for your own structs and enums. You can also call it: `ConfigError.from(error)`.
+
+To say more about an error, handle it yourself:
+
+```kraken
 fn number(text: &str) -> int fails str {
     return text.parse_int() else { fail f"`{text}` is not a number" }
 }
 
-fn load(text: &str) -> int fails ConfigError {
-    if text.is_empty() { fail ConfigError.Missing("port") }
-    return number(text) else err { fail ConfigError.Bad(err) }
+fn port(text: &str) -> int fails str {
+    return number(text) else err { fail f"port: {err}" }
 }
 
 fn main() {
-    for text in ["80", "", "x"] {
-        let port = load(text) else err {
-            print(err)
-            continue
-        }
-        print(port)
+    let p = port("x") else err {
+        print(err)
+        return
     }
+    print(p)
 }
-//> 80
-//> Missing("port")
-//> Bad("`x` is not a number")
+//> port: `x` is not a number
 ```
-
-With an enum as the error, the caller can use [`when`](ref-when.md) to do something different for each case.
 
 ## An error and an optional
 
@@ -125,4 +176,4 @@ With an enum as the error, the caller can use [`when`](ref-when.md) to do someth
 
 ## Cost
 
-An error is a normal return value. There is no search for a handler, and a call that doesn't fail costs almost nothing extra.
+An error is a normal return value. There is no search for a handler, and a call that doesn't fail costs almost nothing extra. Changing the type of an error costs nothing either while nothing fails.
