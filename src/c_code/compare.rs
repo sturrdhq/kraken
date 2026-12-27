@@ -519,6 +519,7 @@ impl Function<'_> {
             .enumerate()
             .map(|(k, (_, ty, _))| match &self.callbacks[k] {
                 Some(_) => Callback::argument(k, guesses.called.get(&(i, k))),
+                None if self.decl.params[k].ty.is_c_part() => format!("({})a{k}", callbacks::UNKNOWN),
                 None => format!("({})a{k}", guesses.c_type(ty, choice(Place::Param(i, k)))),
             })
             .collect();
@@ -783,7 +784,7 @@ impl Function<'_> {
                 }
                 let is_struct = error.is_some_and(|error| error.message.contains("incompatible type '"));
                 let ty = match CSignature::behind_pointer(plain) {
-                    Some(c) => callbacks::in_kraken(&c, was, |_| true, structs),
+                    Some(c) => callbacks::in_kraken(&c, was, true, |_| true, structs),
                     None => kraken_type(written, plain, is_struct, structs),
                 };
                 let mut ty = ty.ok_or_else(|| written.to_string())?;
@@ -811,6 +812,24 @@ impl Function<'_> {
                 order.swap(k, m);
             }
         }
+        // It needs a `void *` in both places, or it can't be there at all.
+        let has_data = |function: usize| {
+            let name = self.decl.params.get(function).map(|param| format!("{}.data", param.name.name));
+            let is_at = |k: &usize| {
+                self.decl.params.get(order[*k]).is_some_and(|param| Some(&param.name.name) == name.as_ref())
+            };
+            let place = (0..order.len()).find(is_at);
+            let c =
+                order.iter().position(|k| *k == function).and_then(|k| CSignature::behind_pointer(&plain.params[k]));
+            place.is_none_or(|k| callbacks::is_any(&plain.params[k]))
+                && c.is_none_or(|c| c.params.iter().any(|c| callbacks::is_any(c)))
+        };
+        let lost: Vec<String> = (0..self.decl.params.len())
+            .filter(|function| !has_data(*function))
+            .flat_map(|function| {
+                ["data", "free"].map(|part| format!("{}.{part}", self.decl.params[function].name.name))
+            })
+            .collect();
         for (k, (written, plain)) in written.params.iter().zip(&plain.params).enumerate() {
             let own = self.decl.params.get(order[k]);
             line += if k > 0 { ", " } else { "" };
@@ -818,6 +837,7 @@ impl Function<'_> {
                 write!(line, "{function}.free").unwrap();
                 continue;
             }
+            let own = own.filter(|param| !lost.contains(&param.name.name));
             if let Some(part) = own.filter(|param| param.ty.is_c_part() && callbacks::fits_part(&param.ty, plain)) {
                 line += &part.name.name;
                 continue;
@@ -825,7 +845,8 @@ impl Function<'_> {
             let ty = if let (Some(c), false) = (guesses.called.get(&(i, k)), has_count) {
                 let is_at = |place| errors.iter().any(|error| error.place == Some(place));
                 let is_wrong = |j: Option<usize>| is_at(j.map_or(Place::Gives(i, k), |j| Place::Given(i, k, j)));
-                callbacks::in_kraken(c, own.map(|param| &param.ty), is_wrong, &mut structs)
+                let has_data = !own.is_some_and(|param| lost.contains(&format!("{}.data", param.name.name)));
+                callbacks::in_kraken(c, own.map(|param| &param.ty), has_data, is_wrong, &mut structs)
                     .ok_or_else(|| plain.clone())?
             } else {
                 in_kraken(Place::Param(i, k), written, plain, own.map(|param| &param.ty), &mut structs)?

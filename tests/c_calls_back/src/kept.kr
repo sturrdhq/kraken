@@ -48,6 +48,29 @@ fn give[T](value: T) {
     })
 }
 
+/// C frees the closure in another task, while it waits here.
+fn wait_and_lose(name: &str) {
+    let mine = noisy(name)
+    let messages = sync.channel[int](1)
+    let sender = messages.sender
+    let receiver = messages.receiver
+    on_event(|n| {
+        let first = receiver.recv() else 0
+        let second = receiver.recv() else 0
+        print(mine.name, n, first, second)
+        return n + 1
+    })
+    let other = sync.spawn(|| {
+        sync.sleep_ms(20)
+        no_event()
+        sender.send(1)
+        sync.sleep_ms(20)
+        sender.send(2)
+    })
+    print(event(5), "is done")
+    other.wait()
+}
+
 fn main() {
     let first = noisy("first")
     on_event(|n| {
@@ -138,4 +161,6 @@ fn main() {
     print(call_always(1), call_always(2))
 
     print(maybe(twice), maybe(|n| n + 1), maybe(none))
+    wait_and_lose("in the main thread")
+    sync.spawn(|| wait_and_lose("in a task")).wait()
 }
