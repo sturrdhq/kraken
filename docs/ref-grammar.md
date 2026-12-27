@@ -21,7 +21,7 @@ item        = 'pub'? (const | struct | enum | trait | function)
             | impl | test | extern
 const       = 'const' NAME (':' type)? '=' value
 test        = 'test' TEXT block
-extern      = 'extern' '"C"' 'from' TEXT '{' (c_struct | c_const | c_function)* '}'
+extern      = 'extern' '"C"' 'from' TEXT '{' ('pub'? (c_struct | c_const | c_function))* '}'
 c_struct    = ('struct' | 'union') NAME ('{' (NAME ':' type)* '..'? '}')?
 c_const     = 'const' NAME ':' type
 c_function  = 'fn' NAME '(' list(NAME ':' type | c_data) ')' ('->' type)?

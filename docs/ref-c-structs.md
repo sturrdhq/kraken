@@ -115,7 +115,7 @@ fn main() {
 //> 8.25
 ```
 
-Like all of C, it can only be used in the file that declares it. A [trait](ref-traits.md) can give it functions.
+Like all of C, it can only be used in the file that declares it, unless it is [`pub`](ref-c.md#use-it-in-other-files). A [trait](ref-traits.md) can give it functions.
 
 ## Unions
 
