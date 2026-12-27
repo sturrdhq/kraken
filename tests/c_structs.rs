@@ -398,6 +398,43 @@ fn the_cache_keeps_the_answers_until_something_changes() {
     assert_eq!(folder.run_counted(&["all.kr"]), (PROGRAM_OUT.to_string(), String::new()));
 }
 
+/// The same for the places of fields. With old ones, a program would read a field where C has another one.
+#[test]
+fn the_cache_keeps_the_places_of_fields() {
+    let program = r#"extern "C" from "pair.h" {
+    struct pair { a: i32, b: i64 }
+    fn fill(p: *mut pair)
+}
+
+fn main() {
+    let mut p = pair(a: 0, b: 0)
+    fill(&mut p)
+    print(p.a, p.b)
+}
+"#;
+    let header = |fields: &str| {
+        format!("struct pair {{ {fields} }};\nstatic inline void fill(struct pair *p) {{ p->a = 1; p->b = 2; }}\n")
+    };
+    let folder = with_number(&number_header(1), &[("pair.h", &header("int a; long long b;")), ("pair.kr", program)]);
+    let run = || folder.run_counted(&["pair.kr"]);
+    let expect = |parts: &str| ("1 2\n".to_string(), parts.to_string());
+    // The first try is without the word `struct`.
+    assert_eq!(run(), expect("answers answers functions functions source"));
+    assert_eq!(run(), expect(""), "nothing changed");
+    folder.write("pair.h", &header("long long b; int a;"));
+    assert_eq!(run(), expect("answers answers functions functions"));
+    thread::sleep(Duration::from_millis(2100));
+    assert_eq!(run(), expect("answers answers functions functions"), "now the header is old enough");
+    assert_eq!(run(), expect(""), "nothing changed");
+    // The header changes after clang has answered.
+    folder.write("before-functions", &format!("cat > new.h <<'END'\n{}END\nmv new.h pair.h\n", header("int a; long long b;")));
+    folder.delete_kept("o");
+    let error = "error: \"pair.h\" has other constants or structs now\nhelp: build it again, and Kraken asks clang for the new ones\n";
+    assert_eq!(run().0, error);
+    fs::remove_file(folder.0.join("before-functions")).expect("the script is there");
+    assert_eq!(run().0, "1 2\n");
+}
+
 /// Otherwise a program could have an old number, and C the new one.
 #[test]
 fn all_parts_come_from_the_same_header() {
