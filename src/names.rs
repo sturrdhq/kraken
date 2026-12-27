@@ -1922,4 +1922,48 @@ pub fn check(ok: bool) { assert(ok) }
         );
         assert_eq!(found(&root_shadow, &root_shadow.check().2), [""; 0]);
     }
+
+    /// `random.int`, `random.float` and `random.bool` are called like types.
+    #[test]
+    fn a_function_can_be_called_like_a_built_in_type() {
+        let apart = [
+            // Next to a function of the program, and next to one of another module.
+            "--- main.kr
+import \"std/random\"
+import \"read\"
+fn int(text: &str) -> int { return text.parse_int() else 0 }
+fn main() { print(int(\"5\"), random.int(2, 2), read.bool(\"yes\"), random.bool()) }
+--- read.kr
+pub fn bool(text: &str) -> bool { return text == \"yes\" }
+",
+            // The program has a `random` of its own.
+            "--- main.kr
+import \"random\"
+import \"std/random\" as chance
+fn main() { print(random.int(\"6\"), chance.int(2, 2)) }
+--- random.kr
+pub fn int(text: &str) -> int { return int.max }
+",
+        ];
+        for src in apart {
+            let project = project_in(src);
+            assert_eq!(found(&project, &project.check().2), [""; 0], "{src}");
+        }
+        let elsewhere = project_in(
+            "--- main.kr
+import \"game\"
+fn bool() -> int { return 1 }
+fn main() { print(int(3, 3), float(), bool(), game.dice()) }
+--- game.kr
+import \"std/random\"
+pub fn dice() -> int { return random.int(1, 1) + bool() }
+",
+        );
+        let expected = [
+            "main.kr:3:19 cannot find function `int`",
+            "main.kr:3:30 cannot find function `float`",
+            "game.kr:2:50 cannot find function `bool`",
+        ];
+        assert_eq!(found(&elsewhere, &elsewhere.check().2), expected);
+    }
 }

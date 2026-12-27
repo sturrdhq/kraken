@@ -8,7 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Objective-C files** (`.m`) can be in a project on a Mac: `sources = ["mac/window.m"]` in `[c]` inside `kraken.toml`. They are built with ARC, and the frameworks that they import are linked by themselves. If a `.c` file or an `extern "C"` block uses a framework, name it: `frameworks = ["CoreGraphics"]`. On Linux, building such a project is an error that says so.
+- `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
 - **`std/random`**: random numbers for games, tests and simulations. `random.int(1, 6)`, `random.float()`, `random.bool()`, `random.shuffle(&mut cards)`, `random.shuffled([1, 2, 3])` and `random.pick(&words)`. `Random.with_seed(42)` has the same functions and gives the same numbers in each run, on every computer, for tests. A new version of Kraken can give other ones for the same seed. Keys and passwords still need `os.random_bytes`.
+- Two modules can each have a function with the name of a built-in type, such as `int`. Before, that was an error, and one of them could be called without its module.
 
 ## 0.3.0
 
