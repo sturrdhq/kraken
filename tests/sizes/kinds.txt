@@ -1,0 +1,73 @@
+bool [true, none, false] 1 0
+true false true false
+true none true
+[true, none, none] false
+true true false
+true 1
+char ['a', none, 'b'] 1 0
+true false true false
+'a' none true
+['a', none, none] false
+true true false
+true 1
+int [1, none, 0] 1 0
+true false true false
+1 none true
+[1, none, none] false
+true true false
+true 1
+str ["x", none, ""] 1 0
+true false true false
+"x" none true
+["x", none, none] false
+true true false
+true 1
+list [[1, 2], none, []] 1 0
+true false true false
+[1, 2] none true
+[[1, 2], none, none] false
+true true false
+true 1
+map [{"a": 1}, none, {}] 1 0
+true false true false
+{"a": 1} none true
+[{"a": 1}, none, none] false
+true true false
+true 1
+point [Point(x: 1, y: 2), none, Point(x: 0, y: 0)] 1 0
+true false true false
+Point(x: 1, y: 2) none true
+[Point(x: 1, y: 2), none, none] false
+true true false
+true 1
+named [Named(name: "n", n: 1), none, Named(name: "", n: 0)] 1 0
+true false true false
+Named(name: "n", n: 1) none true
+[Named(name: "n", n: 1), none, none] false
+true true false
+true 1
+color [Red, none, Blue] 1 0
+true false true false
+Red none true
+[Red, none, none] false
+true true false
+true 1
+shape [Two(Blue, true), none, Word("")] 1 0
+true false true false
+Two(Blue, true) none true
+[Two(Blue, true), none, none] false
+true true false
+true 1
+pair [["a", ""], none, ["", ""]] 1 0
+true false true false
+["a", ""] none true
+[["a", ""], none, none] false
+true true false
+true 1
+[Seen(at: "abc", n: 1), none, Seen(at: "", n: 0)]
+none
+5
+8
+none
+["a", none, ""]
+[none, 'z'] true
