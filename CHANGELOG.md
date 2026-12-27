@@ -4,6 +4,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 `kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
 
+## 0.2.1
+
+- A struct with several pointers can be passed on: a function can lend it, put it into another struct and give it away, also if it has a `&mut` next to other pointers. Before, many safe programs got `cannot store a borrow of x into x itself`.
+
 ## 0.2.0
 
 Everything since 24 December 2026, the first day of today's language in git. Before that, there was only 0.1.0.
