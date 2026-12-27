@@ -114,6 +114,18 @@ fn every_kind_of_c_function_can_be_called() {
     }
 }
 
+/// C has other rules than Kraken for the byte of a `bool`.
+#[test]
+fn a_bool_from_c_is_true_or_false() {
+    let project = Project::with_library(include_str!("c_code/bools.kr"));
+    project.write("kraken.toml", &MANIFEST.replace("\"c/store.c\"", "\"c/bools.c\""));
+    project.write("c/bools.h", include_str!("c_code/bools.h"));
+    project.write("c/bools.c", include_str!("c_code/bools.c"));
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.run(&["run", mode]), include_str!("c_code/bools.txt"), "{mode}");
+    }
+}
+
 /// A macro can be a value or a statement, and it has no types.
 #[test]
 fn macros_can_be_called_like_functions() {

@@ -628,7 +628,16 @@ impl Function<'_> {
         if is_macro {
             lines.add(None, "#undef return");
         }
-        lines.add(None, &if has_result { format!("return ({result})r; }}") } else { "}".to_string() });
+        lines.add(
+            None,
+            &match &self.sig.return_type {
+                Type::Void => "}".to_string(),
+                // A library from another compiler could give any number. clang doesn't expect that, so it must not know
+                // where the number comes from.
+                Type::Bool => "unsigned char n = r; __asm__(\"\" : \"+r\"(n)); return n != 0; }".to_string(),
+                _ => format!("return ({result})r; }}"),
+            },
+        );
         for (k, callback) in self.callbacks.iter().enumerate() {
             match (callback, guesses.called.get(&(i, k))) {
                 (Some(callback), Some(c)) => callback.add_checks(lines, i, k, c, guesses),
