@@ -1,7 +1,17 @@
+use std::collections::hash_map::Entry;
+
 use super::generics::is_known;
 use super::*;
 use crate::names::{module_of, without_modules};
 use crate::types::{ArmValue, ConstArm, ConstVal, literal_value};
+
+/// What the arms of a `when` are, unless it is about an enum.
+#[derive(Default)]
+struct Values {
+    arms: Vec<ConstArm>,
+    /// The first arm with each value that is known here.
+    first: HashMap<String, Span>,
+}
 
 /// The type to expect of a second branch: the one that is wanted, or the type of the first branch. A
 /// type such as the one of `none` says less than the other one.
@@ -1321,7 +1331,7 @@ impl<'a> FnChecker<'a> {
 
         let mut covered_variants: HashMap<String, Span> = HashMap::new();
         let mut covered_bools = (false, false);
-        let mut values: Vec<ConstArm> = Vec::new();
+        let mut values = Values::default();
         let mut has_wildcard = false;
 
         // Matching an owned enum by value that binds any non-copy payload field moves the enum.
@@ -1664,10 +1674,10 @@ impl<'a> FnChecker<'a> {
         }
 
         // Exhaustiveness check.
-        let has_none = values.iter().any(|arm| arm.value == ArmValue::Known("none".to_string()));
+        let has_none = values.first.contains_key("none");
         let covers_optional = covered_bools == (true, true) && has_none;
-        if values.iter().any(|arm| matches!(arm.value, ArmValue::InC(_))) {
-            self.findings.c_arms.push(values);
+        if values.arms.iter().any(|arm| matches!(arm.value, ArmValue::InC(_))) {
+            self.findings.c_arms.push(values.arms);
         }
         if let Some(ename) = &enum_name
             && !has_wildcard
@@ -1733,14 +1743,17 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Notes the value of an arm, and reports it if an earlier arm has the same one. `name` is there for a constant.
-    fn note_arm_value(&mut self, arms: &mut Vec<ConstArm>, value: String, name: Option<&str>, span: Span) {
-        let value = ArmValue::Known(value);
-        if let Some(first) = arms.iter().find(|arm| arm.value == value) {
-            let ArmValue::Known(shown) = &value else { return };
-            let found = duplicate_arm(shown, name, span, first.span);
-            self.report(found);
+    fn note_arm_value(&mut self, values: &mut Values, value: String, name: Option<&str>, span: Span) {
+        match values.first.entry(value) {
+            Entry::Occupied(first) => {
+                let found = duplicate_arm(first.key(), name, span, *first.get());
+                self.report(found);
+            }
+            Entry::Vacant(first) => {
+                values.arms.push(ConstArm { value: ArmValue::Known(first.key().clone()), span });
+                first.insert(span);
+            }
         }
-        arms.push(ConstArm { value, span });
     }
 
     /// Whether there is a constant with the name in this arm. A variable with the same name hides it.
@@ -1750,7 +1763,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Checks an arm with a constant in a `when` over a value of the type `ty`. Gives the value of a `bool`.
-    fn check_const_arm(&mut self, pattern: &Pattern, ty: &Type, arms: &mut Vec<ConstArm>) -> Option<bool> {
+    fn check_const_arm(&mut self, pattern: &Pattern, ty: &Type, values: &mut Values) -> Option<bool> {
         let (name, span) = (pattern.constant(), pattern.span());
         let Some(constant) = name.filter(|_| self.is_constant(pattern)).and_then(|name| self.registry.consts.get(name)).cloned() else {
             // One with a mistake in it was reported.
@@ -1770,11 +1783,11 @@ impl<'a> FnChecker<'a> {
             return None;
         }
         if constant.value == ConstVal::InC {
-            arms.push(ConstArm { value: ArmValue::InC(name.to_string()), span });
+            values.arms.push(ConstArm { value: ArmValue::InC(name.to_string()), span });
             return None;
         }
         let (neg, literal) = constant.value.as_literal()?;
-        self.note_arm_value(arms, literal_value(neg, &literal), Some(&short), span);
+        self.note_arm_value(values, literal_value(neg, &literal), Some(&short), span);
         if let Literal::Bool(value) = literal { Some(value) } else { None }
     }
 

@@ -14,10 +14,14 @@
 #define SMALL (-128)
 #define YES true
 #define HALF 0.5f
+#define FIFTH 0.2f
 #define TENTH 0.1
 #define NO_NUMBER NAN
 #define NEVER_ENDS INFINITY
 #define BELOW_ZERO -0.0
+#define PAIR (1, 2)
+// What the compiler looks for in the answers of clang, with the number of a question.
+#define MARKED "KRAKEN-ANSWER-1\0\2\0\0\0\0\0\0\0\7KRAKEN-ANSWER-1\0\177\177\177\177\177\177\177\177"
 
 enum color { RED, GREEN = 5, BLUE = -2 };
 static const int FIXED = 9;
@@ -30,4 +34,6 @@ static const char LETTERS[] = "abc";
 #define WIDE u"abc"
 #define POINTER ((void *)-1)
 #define EMPTY
+#define SIZE 800, 600
+#define SEMICOLON 5;
 #define TWICE(x) ((x) * 2)

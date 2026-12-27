@@ -127,6 +127,17 @@ fn main() {
     assert!(error.contains("'inner.h' file not found"), "{error}");
 }
 
+/// A header can give other values in a release build.
+#[test]
+fn the_values_fit_the_kind_of_build() {
+    let header = "#ifdef __OPTIMIZE__\n#define LEVEL \"release\"\n#else\n#define LEVEL \"debug\"\n#endif\n";
+    let program = "extern \"C\" from \"level.h\" {\n    const LEVEL: &str\n}\nfn main() { print(LEVEL) }\ntest \"debug\" { assert(LEVEL == \"debug\") }\n";
+    let folder = Folder::new(&[("level.h", header), ("main.kr", program)]);
+    assert_eq!(folder.run(&["run", "--release", "main.kr"]), "release\n");
+    assert_eq!(folder.run(&["run", "--debug", "main.kr"]), "debug\n");
+    folder.run(&["test", "--debug", "main.kr"]);
+}
+
 /// Only clang knows that two arms are the same.
 #[test]
 fn arms_that_never_match_are_mistakes() {
@@ -134,7 +145,10 @@ fn arms_that_never_match_are_mistakes() {
     const NO_NUMBER: f32
     const RED: i32
     const ZERO: i32
+    const FIFTH: f32
 }
+
+const OWN_FIFTH: f32 = 0.2
 
 fn color[T](_x: &T, n: i32) -> int {
     return when n {
@@ -148,26 +162,36 @@ fn main() {
     print(color(&1, 2), color(&"a", 2))
     print(when 0.5f32 {
         NO_NUMBER { 1 }
-        _ { 2 }
+        OWN_FIFTH { 2 }
+        FIFTH { 3 }
+        _ { 4 }
     })
 }
 "#;
     let folder = Folder::new(&[("constants.h", HEADER), ("main.kr", program)]);
     let expected = "\
 error: duplicate `when` arm: `ZERO` is `0`, and so is an earlier arm
-  --> main.kr:10:9
+  --> main.kr:13:9
    |
- 9 |         RED { 1 }
+12 |         RED { 1 }
    |         --- first arm here
-10 |         ZERO { 2 }
+13 |         ZERO { 2 }
    |         ^^^^
 
 error: `NO_NUMBER` is NaN, and no value is equal to that, so this arm never matches
-  --> main.kr:18:9
+  --> main.kr:21:9
    |
-18 |         NO_NUMBER { 1 }
+21 |         NO_NUMBER { 1 }
    |         ^^^^^^^^^
    = help: ask with `is_nan()` before the `when`
+
+error: duplicate `when` arm: `FIFTH` is `0.2`, and so is an earlier arm
+  --> main.kr:23:9
+   |
+22 |         OWN_FIFTH { 2 }
+   |         --------- first arm here
+23 |         FIFTH { 3 }
+   |         ^^^^^
 
 ";
     assert_eq!(folder.error(&["build", "main.kr"]), expected);

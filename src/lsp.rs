@@ -4199,13 +4199,13 @@ impl Doc {
             if value.ty == Ty::Unknown
                 && let Some(ty) = self.enum_before(start)
             {
-                // Only an enum or one of its variants can be part of a pattern.
+                // Only a constant, an enum or one of its variants can be part of a pattern.
                 let name = Probe {
                     ty,
                     ..Probe::default()
                 };
                 items = self.members_of(&name, snippets);
-                items.retain(|i| matches!(i.get("kind").as_usize(), Some(13 | VARIANT)));
+                items.retain(|i| matches!(i.get("kind").as_usize(), Some(13 | 21 | VARIANT)));
             }
             if self.header_before(start).is_some() {
                 // `from p.` can only be followed by a field.
@@ -6450,6 +6450,14 @@ fn return_it() {}
             );
             assert_eq!(labels(&src), want, "{arm}");
         }
+    }
+
+    #[test]
+    fn completion_of_constants_in_patterns() {
+        let main = "import \"limits\"\nfn f(n: int) -> int {\n    return when n {\n        limits. { 1 }\n        _ { 2 }\n    }\n}\nfn main() {}\n";
+        let limits = "pub const TOP: int = 5\nconst HIDDEN: int = 6\npub fn top() -> int { return TOP + HIDDEN }\n";
+        let mut server = opened(&[("main.kr", main), ("limits.kr", limits)]);
+        assert_eq!(labels_in(&mut server, "main.kr", ("limits.", "")), ["TOP"]);
     }
 
     #[test]

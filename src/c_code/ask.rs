@@ -4,7 +4,7 @@
 //! file, so nothing has to run. This happens in every build. The cache only knows the files that clang read last time,
 //! and not a new header in a folder that comes before them. With an old answer, a program would have wrong numbers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
 use super::compare::{CConst, CError, CFile, Guesses, Lines, Place, read_errors, read_messages};
@@ -34,6 +34,9 @@ const KINDS: &str = "char *: 1, const char *: 1, _Bool: 2, char: (char)-1 < 0 ? 
                      long: 3, long long: 3, unsigned char: 4, unsigned short: 4, unsigned int: 4, unsigned long: 4, \
                      unsigned long long: 4, float: 5, double: 6, long double: 7, default: 0";
 
+/// `KR_JUST(SIZE)` is `SIZE` in brackets. For `#define SIZE 800, 600` it is an error, where C would only take the 600.
+const JUST: [&str; 2] = ["#define KR_ONE(x) (x)", "#define KR_JUST(x) KR_ONE(x)"];
+
 const OWN_FUNCTION: &str =
     "write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names";
 
@@ -45,8 +48,9 @@ struct Answers {
     layouts: Vec<(String, CLayout)>,
 }
 
-/// Puts the values of all C constants and the places of all fields in C structs into `registry`.
-pub fn ask(project: &Project, registry: &mut TypeRegistry) -> Result<(), Problem> {
+/// Puts the values of all C constants and the places of all fields in C structs into `registry`. They can depend on
+/// whether this is a `release` build.
+pub fn ask(project: &Project, registry: &mut TypeRegistry, release: bool) -> Result<(), Problem> {
     if registry.c_layouts.is_empty() && registry.consts.values().all(|c| c.value != ConstVal::InC) {
         return Ok(());
     }
@@ -54,7 +58,7 @@ pub fn ask(project: &Project, registry: &mut TypeRegistry) -> Result<(), Problem
     let found = {
         let files = super::compare::files(project, registry, &Default::default());
         let files: Vec<CFile> = files.into_iter().filter(|file| !file.consts.is_empty() || file.has_fields()).collect();
-        in_parallel(&files, |file| file.ask(&settings))
+        in_parallel(&files, |file| file.ask(&settings, release))
     };
     let mut mistakes = Vec::new();
     for found in found {
@@ -123,6 +127,7 @@ impl CFile<'_> {
     fn questions(&self, guesses: &Guesses, wrong: &HashMap<usize, Vec<CError>>) -> Lines {
         let mut lines = Lines::default();
         self.include(&mut lines);
+        JUST.iter().for_each(|line| lines.add(None, line));
         for (i, c) in self.consts.iter().enumerate().filter(|(i, _)| !wrong.contains_key(i)) {
             lines.add(Some(Place::Const(i)), &c.question(i));
         }
@@ -139,9 +144,11 @@ impl CFile<'_> {
         lines
     }
 
-    fn ask(&self, settings: &Settings) -> Result<Answers, Problem> {
+    fn ask(&self, settings: &Settings, release: bool) -> Result<Answers, Problem> {
         let mut flags = flags(settings, Some(&self.folder));
-        let more = ["-O0", "-Wno-everything", "-ferror-limit=0", "-fno-caret-diagnostics", "-fno-lto"];
+        // The same level as for the C files of the program, because a header can ask for it.
+        let level = if release { "-O2" } else { "-O0" };
+        let more = [level, "-Wno-everything", "-ferror-limit=0", "-fno-caret-diagnostics", "-fno-lto"];
         flags.extend(more.map(str::to_string));
         let mut guesses = Guesses::default();
         let mut wrong = HashMap::new();
@@ -191,16 +198,17 @@ impl CFile<'_> {
 
         let texts = Texts::new(&answer.warnings);
         let mut found = Answers::default();
-        for (number, answer) in answers(&answer.object) {
-            let Some(i) = number.checked_sub(self.consts.len()) else {
-                let c = &self.consts[number];
+        let is_text = |number: usize| self.consts.get(number).is_some_and(|c| c.ty == Type::StrView);
+        for (number, answer) in answers(&answer.object, is_text) {
+            if let Some(c) = self.consts.get(number) {
                 match c.read(answer) {
                     Ok(value) => found.consts.push((c.full_name.clone(), value)),
                     Err(mistake) => mistakes.push(*mistake),
                 }
                 continue;
-            };
-            let s = &self.structs[i];
+            }
+            let i = number - self.consts.len();
+            let Some(s) = self.structs.get(i) else { continue };
             match s.read(i, answer, &texts, &self.structs) {
                 Ok(layout) => found.layouts.push((s.full_name.clone(), layout)),
                 Err(wrong) => mistakes.extend(wrong),
@@ -252,7 +260,7 @@ impl CConst<'_> {
             let ty = format!("struct {{ char mark[16]; unsigned long long at, size; char text[sizeof({name})]; }}");
             // C also takes a number there, as the first letter.
             let check =
-                format!("_Static_assert(_Generic(({name}), char *: 1, const char *: 1, default: 0), \"a text\");");
+                format!("_Static_assert(_Generic(KR_JUST({name}), char *: 1, const char *: 1, default: 0), \"a text\");");
             return format!("{check} const {ty} kr_answer_{i} = {{ \"{MARK}\", {i}, sizeof({name}), {name} }};");
         }
         let ty = "struct { char mark[16]; unsigned long long at, kind, size, less, bits, fits; double decimal; }";
@@ -260,7 +268,7 @@ impl CConst<'_> {
             format!("_Generic(({name}), float: ({name}), double: ({name}), long double: ({name}), default: 0.0)");
         let fits = format!("_Generic(({name}), long double: (double)({name}) == ({name}), default: 1)");
         format!(
-            "const {ty} kr_answer_{i} = {{ \"{MARK}\", {i}, _Generic(({name}), {KINDS}), sizeof({name}), ({name}) < 0, \
+            "const {ty} kr_answer_{i} = {{ \"{MARK}\", {i}, _Generic(KR_JUST({name}), {KINDS}), sizeof({name}), ({name}) < 0, \
              (unsigned long long)({name}), {fits}, {decimal} }};"
         )
     }
@@ -350,11 +358,15 @@ impl CConst<'_> {
             .with_code("c-declaration")
             .with_help(help);
         }
-        let Some(ty) = ty else {
-            return Diagnostic::error(format!("`{}` isn't a value in C", name.name), name.span)
-                .with_code("c-declaration")
-                .with_note(format!("clang: {}", error.message));
+        let not_a_value = || {
+            let found = Diagnostic::error(format!("`{}` isn't a value in C", name.name), name.span);
+            found.with_code("c-declaration").with_note(format!("clang: {}", error.message))
         };
+        if error.message.starts_with("too many arguments provided to function-like macro") {
+            let found = Diagnostic::error(format!("`{}` is more than one value in C", name.name), name.span);
+            return found.with_code("c-declaration").with_help(OWN_FUNCTION.replace("gives it", "gives one of them"));
+        }
+        let Some(ty) = ty else { return not_a_value() };
         let is_text = ty.starts_with("char[") || ty.starts_with("char [") || ty == "char *" || ty == "const char *";
         let is_number = !ty.contains(['*', '(', '[', '{']) && !ty.starts_with("struct ") && !ty.starts_with("union ");
         if is_text && self.ty != Type::StrView {
@@ -367,6 +379,11 @@ impl CConst<'_> {
             return found.with_help(format!("write `const {}: i32`, or the type that fits", name.name));
         }
         if is_text || is_number {
+            // The second one is about an array of letters that isn't a macro.
+            let runs = ["initializer element is not a compile-time", "array initializer must be"];
+            if !runs.iter().any(|start| error.message.starts_with(start)) {
+                return not_a_value();
+            }
             let message = format!("the value of `{}` is only known in C while the program runs", name.name);
             return Diagnostic::error(message, name.span).with_code("c-declaration").with_help(OWN_FUNCTION);
         }
@@ -402,13 +419,24 @@ fn run(lines: &Lines, flags: &[String]) -> Result<Made, String> {
 }
 
 /// The answers in an object file, each with the number of its question. What comes after an answer is still behind it.
-fn answers(object: &[u8]) -> Vec<(usize, &[u8])> {
+/// A text could have the mark in it, so nothing is looked for inside of one.
+fn answers(object: &[u8], is_text: impl Fn(usize) -> bool) -> Vec<(usize, &[u8])> {
     let mark = [MARK.as_bytes(), b"\0"].concat();
-    let starts = object.windows(mark.len()).enumerate().filter(|(_, part)| *part == mark);
-    starts
-        .filter_map(|(at, _)| {
-            let (number, answer) = object[at + mark.len()..].split_first_chunk::<8>()?;
-            Some((u64::from_le_bytes(*number) as usize, answer))
-        })
-        .collect()
+    let mut found = Vec::new();
+    let mut numbers = HashSet::new();
+    let mut rest = object;
+    while let Some(at) = rest.windows(mark.len()).position(|part| part == mark) {
+        rest = &rest[at + mark.len()..];
+        let Some((number, answer)) = rest.split_first_chunk::<8>() else { break };
+        let number = u64::from_le_bytes(*number) as usize;
+        if numbers.insert(number) {
+            found.push((number, answer));
+        }
+        if is_text(number)
+            && let Some((size, text)) = answer.split_first_chunk::<8>()
+        {
+            rest = text.get(u64::from_le_bytes(*size) as usize..).unwrap_or_default();
+        }
+    }
+    found
 }
