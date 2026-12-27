@@ -15,6 +15,16 @@
   (_)* @class.inside
   "}") @class.around
 
+(union
+  "{"
+  (_)* @class.inside
+  "}") @class.around
+
+(extern
+  "{"
+  (_)* @class.inside
+  "}") @class.around
+
 (enum
   "{"
   (_)* @class.inside

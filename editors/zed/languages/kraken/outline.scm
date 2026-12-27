@@ -3,6 +3,14 @@
   "struct" @context
   name: (identifier) @name) @item
 
+(extern
+  "extern" @context
+  header: (string) @name) @item
+
+(union
+  "union" @context
+  name: (identifier) @name) @item
+
 (enum
   "pub"? @context
   "enum" @context

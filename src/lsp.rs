@@ -14348,7 +14348,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         for word in KEYWORDS
             .iter()
             .chain(&PRIMITIVES)
-            .chain(&["void", "from", "self", "auto"])
+            .chain(&["void", "from", "self", "auto", "extern", "union"])
             .chain(&DECLARES)
         {
             assert!(has(&vscode_words, word), "VS Code: {word}");
@@ -14364,7 +14364,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         // How formatted text and text over several lines start.
         assert!(vscode.contains(r#"\\bf\""#) && nvim.contains(r#"start=/\<f"/"#));
         assert!(vscode.contains(r#"\\bf\"\"\""#) && nvim.contains(r#"start=/\<f"""/"#));
-        let words = KEYWORDS.iter().chain(&["from", "self", "auto"]);
+        let words = KEYWORDS.iter().chain(&["from", "self", "auto", "extern", "union"]);
         for word in words.chain(&DECLARES) {
             let quoted = format!("\"{word}\"");
             assert!(grammar.contains(&quoted), "Zed's grammar: {word}");
