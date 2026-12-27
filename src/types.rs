@@ -953,6 +953,14 @@ pub struct FnType {
 }
 
 impl FnType {
+    /// The type of a closure whose `data` is the parameter `data` in C.
+    pub fn without_data(&self, data: usize) -> Self {
+        let mut own = self.clone();
+        own.params.remove(data);
+        own.param_from.remove(data);
+        own
+    }
+
     /// The type of a closure whose result can point at anything.
     pub fn of_closure(params: Vec<Type>, return_type: Type) -> Self {
         Self {
@@ -1387,6 +1395,8 @@ pub struct TypeRegistry {
     pub c_layouts: HashMap<String, CLayout>,
     /// The functions that are written in C.
     pub c_functions: HashSet<String>,
+    /// What each parameter of a C function is, if one of them is a `clicked.data`.
+    pub c_params: HashMap<String, Vec<CParam>>,
     /// The types of function values that can be a closure with variables of its own. Such a value has a counter, see
     /// `is_counted`. Each type is here without its `from`.
     pub counted: HashSet<FnType>,
@@ -1406,6 +1416,17 @@ pub struct CPlace {
     pub at: usize,
     pub size: usize,
     pub align: usize,
+}
+
+/// A parameter of a C function with a `clicked.data`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CParam {
+    /// The call gives it.
+    Given,
+    /// A function that the call gives, and that gets its `data` as the parameter with this number.
+    Function { data: usize },
+    /// The `data` of the parameter with this number. The call leaves it out.
+    Data { of: usize },
 }
 
 /// `trait Shape { ... }`.
@@ -1649,6 +1670,14 @@ impl Closing {
 }
 
 impl TypeRegistry {
+    /// The parameters of a C function that a call gives, each with its number in C.
+    pub fn given_to_c(&self, sig: &FnSig) -> Vec<(usize, CParam)> {
+        match self.c_params.get(&sig.name) {
+            Some(all) => all.iter().copied().enumerate().filter(|(_, p)| !matches!(p, CParam::Data { .. })).collect(),
+            None => (0..sig.params.len()).map(|i| (i, CParam::Given)).collect(),
+        }
+    }
+
     /// Computes inline-cycle SCCs (for automatic recursive boxing) and owned-cycle SCCs
     /// (for stack-safe iterative drop/copy/eq). Must be called once all struct/enum fields are resolved.
     pub fn analyze_recursive_types(&mut self) {
@@ -3014,6 +3043,20 @@ impl TypeRegistry {
         let mut pointees = HashSet::new();
         self.pointees(ty, &mut pointees, &mut HashSet::new());
         pointees.iter().any(|t| matches!(t, Type::Fn(f) if f.is_closure))
+    }
+
+    /// True if a value of type `ty` can own a kept closure with variables of its own. What closing that runs isn't known
+    /// from the type.
+    pub fn owns_kept_closure(&self, ty: &Type) -> bool {
+        !self.counted.is_empty() && self.owns_kept_inside(ty, &mut HashSet::new())
+    }
+
+    fn owns_kept_inside(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        let mut found = matches!(ty, Type::Fn(f) if self.is_counted(f));
+        self.for_each_part(ty, visited, &mut |part, visited| {
+            found = found || !matches!(part, Type::Ref { .. }) && self.owns_kept_inside(part, visited);
+        });
+        found
     }
 
     /// Calls `visit` on the types directly inside `ty`, entering each named type once.

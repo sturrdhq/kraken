@@ -767,6 +767,7 @@ KR_UNUSED static int kr_poll(struct pollfd* p, size_t n, int64_t limit, const un
     for (;;) {
         if (!park || seen == NULL) {
             for (size_t i = 0; i < n; i++) now[i] = kr_poll_state(p[i].fd);
+            if (!park) kr_c_keeps_thread();
             int ready = poll(p, (nfds_t)n, park ? 0 : kr_poll_ms(limit));
             if (ready > 0) return ready;
             if (ready < 0 && errno == EAGAIN) kr_task_sleep_ms(1); /* macOS is short of memory */

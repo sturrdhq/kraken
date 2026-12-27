@@ -874,6 +874,8 @@ struct FnChecker<'a> {
     closure_types: HashMap<Span, Option<Type>>,
     /// The bodies of the closures that run exactly once, before the call that they are written in is over.
     runs_once: HashSet<Span>,
+    /// The closures that C gets with a `void *`.
+    given_to_c: HashSet<Span>,
     /// Where the `*f` of a `&*f` or `&mut *f` is that is being checked, and whether it is a `&mut`.
     lends_closure: Option<(bool, Span)>,
     /// The state each loop settled on when it was last checked, by where its body starts.
@@ -980,6 +982,7 @@ impl<'a> FnChecker<'a> {
             closures: Vec::new(),
             closure_types: HashMap::new(),
             runs_once: HashSet::new(),
+            given_to_c: HashSet::new(),
             lends_closure: None,
         };
 

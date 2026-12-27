@@ -223,7 +223,7 @@ pub(super) trait Rewrite {
 
 pub(super) fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
     match &mut ty.kind {
-        TypeKind::Named(_) => {}
+        TypeKind::Named(_) | TypeKind::CPart { .. } => {}
         TypeKind::Generic { args, .. } => args.iter_mut().for_each(|a| walk_type(a, r)),
         TypeKind::Qualified { item, .. } => {
             if let TypeKind::Generic { args, .. } = &mut item.kind {
@@ -988,6 +988,7 @@ fn inside_optional<'t>(written: &TypeExpr, mut expected: &'t Type) -> &'t Type {
 fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
     match &ty.kind {
         TypeKind::Named(name) => params(name),
+        TypeKind::CPart { .. } => false,
         TypeKind::Generic { args, .. } => args.iter().any(|a| mentions(a, params)),
         TypeKind::Qualified { item, .. } => {
             matches!(item.kind, TypeKind::Generic { .. }) && mentions(item, params)
@@ -1160,7 +1161,7 @@ impl<'p> ProgramChecker<'p> {
     /// Writes out every version that a type mentions, so the type can be looked up.
     pub(super) fn write_out_types_in(&mut self, ty: &TypeExpr) {
         match &ty.kind {
-            TypeKind::Named(_) | TypeKind::Qualified { .. } => {}
+            TypeKind::Named(_) | TypeKind::Qualified { .. } | TypeKind::CPart { .. } => {}
             TypeKind::Array { elem, len } => {
                 self.write_out_types_in(elem);
                 if let ArrayLen::Constant(len) = len {
@@ -2470,7 +2471,7 @@ impl<'a> FnChecker<'a> {
         let part = |ty: &TypeExpr| self.filled_in(ty, found).map(Box::new);
         Some(match &written.kind {
             TypeKind::Named(name) if found.contains_key(name) => found[name].clone(),
-            TypeKind::Named(_) | TypeKind::Qualified { .. } => {
+            TypeKind::Named(_) | TypeKind::Qualified { .. } | TypeKind::CPart { .. } => {
                 let ty = resolve_type_with_registry(self.registry, written, true, &mut Vec::new());
                 return (!ty.is_error()).then_some(ty);
             }
@@ -2625,7 +2626,7 @@ impl<'a> FnChecker<'a> {
 
     fn need_types_in(&mut self, ty: &TypeExpr) {
         match &ty.kind {
-            TypeKind::Named(_) | TypeKind::Qualified { .. } => {}
+            TypeKind::Named(_) | TypeKind::Qualified { .. } | TypeKind::CPart { .. } => {}
             TypeKind::List(t)
             | TypeKind::Array { elem: t, .. }
             | TypeKind::Ref { inner: t, .. }

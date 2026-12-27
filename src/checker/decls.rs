@@ -445,6 +445,9 @@ impl<'p> ProgramChecker<'p> {
         let sig = self.signature_of(f, key.clone());
         if f.is_c {
             self.registry.c_functions.insert(key.clone());
+            if let Some(params) = c_calls_back::c_params(f) {
+                self.registry.c_params.insert(key.clone(), params);
+            }
         }
         self.registry.functions.insert(key, sig);
     }
@@ -1255,6 +1258,7 @@ pub(super) fn resolve_type_with_registry(
             diagnostics.push(Diagnostic::error(message, module.span).with_code("unknown-import"));
             Type::Error
         }
+        TypeKind::CPart { .. } => Type::CPtr { mutable: true, inner: Box::new(Type::Int(IntType::U8)) },
         TypeKind::List(inner) => Type::List(Box::new(resolve_type_with_registry(
             registry,
             inner,

@@ -19,7 +19,9 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **Structs of C with fields**: `struct SDL_FRect { x: f32, y: f32, w: f32, h: f32 }` in an `extern "C"` block. A program can make them, use their fields and pass them to C with `&r` and `&mut r`. The places of the fields come from the header, so nothing is copied, and a wrong field is an error that says what C has.
 - **Constants of C**: an `extern "C"` block can declare them, also macros and the values of an `enum`: `const SDL_INIT_VIDEO: u32`. The value comes from the header in every build, so nobody has to copy it. If the type doesn't fit, the message says which one does.
 - **Constants as arms of a `when`**: `when key { KEY_LEFT { left() } KEY_RIGHT { right() } _ {} }`, with constants of Kraken and of C. A name that isn't a constant is an error, and never a new variable.
-- C can call functions of Kraken: `fn atexit(f: fn()) -> i32` in an `extern "C"` block takes the name of a function, or a closure that uses nothing from outside. `&fn(..)` is for a function that C only calls during the call, such as the one for `qsort`. clang compares both with the header.
+- C can call functions of Kraken: `fn atexit(f: fn()) -> i32` in an `extern "C"` block takes the name of a function, or a closure that uses nothing from outside. `&fn(..)` is for a function that C only calls during the call, such as the one for `qsort`. clang compares both with the header. A function that C can keep and that can wait, for example for a lock, costs about 5 processor cycles more for each call, because it has to find its task first.
+- A closure that uses variables can go to C if C has a `void *` for it. In the declaration, that is `clicked.data`: `fn window_run(clicked: &mut fn(clicked.data, i32), clicked.data)`. The call is just `window_run(|id| { count += 1 })`.
+- C macros that are a statement, such as `do { .. } while (0)`, can be declared as functions too. Before, the linker stopped with `Undefined symbols`. And mistakes in the declaration of a macro have clear messages.
 
 ## 0.3.0
 

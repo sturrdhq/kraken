@@ -28,6 +28,11 @@ int takes_flag(bool flag);
 int takes_rest(int count, ...);
 int takes_old();
 #define takes_macro(any) ((any) != 0)
+// It makes the function fit, whatever it is. And there is a function with nearly the same name.
+static inline void call_with(void (*f)(int), int n) { f(n); }
+static inline void casts2(void (*f)(int64_t), int n) { f(n); }
+#define casts(f, n) call_with((void (*)(int))(f), n)
+#define calls_twice(f, n) do { call_with(f, n); call_with(f, n); } while (0)
 
 // Finds a function by its address, as libraries do that can forget one.
 void keep(plain f);
@@ -38,3 +43,17 @@ int call_kept(void);
 bool stays_on_thread(plain f);
 // Calls it on so many threads that Kraken didn't start.
 void on_threads(plain f, int count);
+
+// A `void *` for the data of the function, which the function gets back: first, last, and as a pointer to something constant.
+void clicks(void (*clicked)(void *data, int id), void *data);
+int repeats(void *user, int times, int (*f)(int n, const void *user));
+void both(void (*a)(void *), void *for_a, void (*b)(void *, double), void *for_b);
+void walk(const char *path, void *user, void (*f)(void *user, const char *name));
+void each_name(void (*f)(void *user, const char *name), const char *names);
+void each_word(void (*f)(const char *word), void *user);
+void sorts(int *items, size_t count, int (*compare)(const int *a, const int *b, void *data), void *data);
+// `once_more` calls the function that `again` has, while that still runs.
+int again(int (*f)(int depth, void *data), void *data);
+int once_more(int depth);
+// Whether it is still the same thread after `f`.
+_Bool stays_with(void (*f)(void *data), void *data);

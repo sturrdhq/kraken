@@ -18,6 +18,11 @@ const PROGRAM_OUT: &str = include_str!("c_code/main.txt");
 const WRONG: &str = include_str!("c_code/wrong.kr");
 const WRONG_OUT: &str = include_str!("c_code/wrong.txt");
 
+const MACROS: &str = include_str!("c_code/macros.kr");
+const MACROS_OUT: &str = include_str!("c_code/macros.txt");
+const MACROS_WRONG: &str = include_str!("c_code/macros_wrong.kr");
+const MACROS_WRONG_OUT: &str = include_str!("c_code/macros_wrong.txt");
+
 const MANIFEST: &str = r#"[package]
 name = "store"
 version = "0.1.0"
@@ -107,6 +112,18 @@ fn every_kind_of_c_function_can_be_called() {
     for mode in ["--debug", "--release"] {
         assert_eq!(project.run(&["run", mode]), PROGRAM_OUT, "{mode}, in parts");
     }
+}
+
+/// A macro can be a value or a statement, and it has no types.
+#[test]
+fn macros_can_be_called_like_functions() {
+    let project = Project::with_library(MACROS);
+    project.write("c/macros.h", include_str!("c_code/macros.h"));
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.run(&["run", mode]), MACROS_OUT, "{mode}");
+    }
+    project.write("src/main.kr", MACROS_WRONG);
+    assert_eq!(project.build_error(&["--debug"]), MACROS_WRONG_OUT);
 }
 
 #[test]

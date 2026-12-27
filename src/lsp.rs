@@ -6529,6 +6529,41 @@ fn return_it() {}
     }
 
     #[test]
+    fn the_data_of_a_function_that_c_calls() {
+        let src = |line: &str| {
+            format!(
+                "extern \"C\" from \"a.h\" {{\n    {line}\n}}\n\nfn main() {{ run(|id| print(id), 2) }}\n"
+            )
+        };
+        for line in [
+            "fn run(cli|cked: &mut fn(clicked.data, i32), n: i32, clicked.data)",
+            "fn run(clicked: &mut fn(cli|cked.data, i32), n: i32, clicked.data)",
+            "fn run(clicked: &mut fn(clicked.data, i32), n: i32, cli|cked.data)",
+        ] {
+            let reply = ask(&src(line), "rename", vec![("newName", "pressed".into())]);
+            let changes = reply.get("result").get("changes").get(URI).clone();
+            let want = src("fn run(pressed: &mut fn(pressed.data, i32), n: i32, pressed.data)");
+            assert_eq!(edited(&src(line), &changes), want, "{line}");
+        }
+        let line = "fn run(clicked: &mut fn(clicked.data, i32), n: i32, clicked.data)";
+        assert!(hover(&src(&line.replacen("run", "r|un", 1))).contains(line));
+        // The call doesn't write the `data`.
+        let call = src(line).replace("run(|id| print(id), 2)", "run(a, |)");
+        let help = ask(&call, "signatureHelp", Vec::new());
+        assert_eq!(
+            help.get("result").get("activeParameter").as_usize(),
+            Some(1)
+        );
+        let label = help.get("result").get("signatures").as_arr()[0]
+            .get("label")
+            .as_str()
+            .map(String::from);
+        assert_eq!(label.as_deref(), Some("run(clicked: &mut fn(i32), n: i32)"));
+        let server = opened(&[("main.kr", &src(line))]);
+        assert_eq!(server.docs[&uri("main.kr")].problems(), []);
+    }
+
+    #[test]
     fn rename_changes_every_use() {
         let src = "struct Us|er { a: int }\nfn f(u: &(User), l: [User]) -> User? { return User(a: u.a + l[0].a) }";
         let reply = ask(src, "rename", vec![("newName", "Person".into())]);

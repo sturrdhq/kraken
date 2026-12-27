@@ -83,3 +83,44 @@ void on_threads(plain f, int count) {
     for (int i = 0; i < count; i++) pthread_create(&all[i], NULL, run, data);
     for (int i = 0; i < count; i++) pthread_join(all[i], NULL);
 }
+
+void clicks(void (*clicked)(void *, int), void *data) { for (int i = 0; i < 4; i++) clicked(data, i % 2); }
+
+int repeats(void *user, int times, int (*f)(int, const void *)) {
+    int n = 1;
+    for (int i = 0; i < times; i++) n = f(n, user);
+    return n;
+}
+
+void both(void (*a)(void *), void *for_a, void (*b)(void *, double), void *for_b) {
+    a(for_a);
+    b(for_b, 1.5);
+    a(for_a);
+}
+
+void sorts(int *items, size_t count, int (*compare)(const int *, const int *, void *), void *data) {
+    for (size_t i = 1; i < count; i++) {
+        for (size_t j = i; j > 0 && compare(&items[j - 1], &items[j], data) > 0; j--) {
+            int item = items[j];
+            items[j] = items[j - 1];
+            items[j - 1] = item;
+        }
+    }
+}
+
+static int (*running)(int, void *);
+static void *data_of_running;
+int again(int (*f)(int, void *), void *data) {
+    running = f;
+    data_of_running = data;
+    int result = f(0, data);
+    running = NULL;
+    return result;
+}
+int once_more(int depth) { return running && depth < 3 ? running(depth + 1, data_of_running) : depth; }
+
+bool stays_with(void (*f)(void *), void *data) {
+    pthread_t before = pthread_self();
+    f(data);
+    return pthread_equal(before, pthread_self());
+}

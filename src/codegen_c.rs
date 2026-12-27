@@ -23,7 +23,8 @@ use crate::cpu::Cpu;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
-    IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrWay, IrTerm, IrVariant, LocalId, Printed, SHOW,
+    IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrTerm, IrVariant, IrWay, LocalId,
+    Printed, SHOW, is_way_from_c,
 };
 use crate::kept_branches::kept_branches;
 use crate::parallel_build::{self, Mode};
@@ -663,6 +664,8 @@ struct CGenerator<'a> {
     in_one_file: HashSet<String>,
     /// The functions that C calls and that can wait, in a program with tasks. True for one that C keeps.
     waits_in_c: HashMap<&'a str, bool>,
+    /// The functions that C calls with a closure that it could call again before the closure is done.
+    called_again_by_c: HashSet<&'a str>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
@@ -843,6 +846,7 @@ impl<'a> CGenerator<'a> {
                 true => crashes::called_by_c_that_wait(module, registry),
                 false => HashMap::new(),
             },
+            called_again_by_c: crashes::called_again_by_c(module, registry),
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
             gaps: RefCell::default(),
@@ -9406,6 +9410,8 @@ impl<'a> CGenerator<'a> {
                 let escaped = escape_c_str(s);
                 format!("kr_strview_lit(\"{escaped}\", {}u)", s.len())
             }
+            // C gives the closure back as a `void *`, and here that has a type.
+            IrConst::Function(name) if is_way_from_c(name) => format!("(void*){}", c_fn_name(name)),
             IrConst::Function(name) => c_fn_name(name),
             IrConst::StrViewPlace(_) => unreachable!("`emit_inst` writes the text first"),
             IrConst::NumericMin(ty) => match ty {
@@ -10413,24 +10419,38 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         // C can give the same pointer twice, so nothing here may count on it.
         let sig = self.fn_sig_string(f).replace("* restrict v", "* v");
         writeln!(self.out, "{sig} {{").unwrap();
-        let called = f.blocks[0].insts.iter().find_map(|inst| match inst {
-            IrInst::Call { callee, .. } => callee.function(),
-            _ => None,
-        });
-        let called = called.expect("it calls a function");
-        let shown = calls::shown_name(called, |test| self.module.tests.get(test).map(|test| &test.name[..]));
+        let Some(IrInst::Call { callee, args, .. }) = f.blocks[0].insts.first() else {
+            unreachable!("it only calls a function");
+        };
+        let shown = match callee.function() {
+            Some(name) => calls::shown_name(name, |test| self.module.tests.get(test).map(|test| &test.name[..])),
+            None => "a closure".to_string(),
+        };
         let shown = escape_c_str(&shown);
-        for (id, name, ty) in &f.params {
-            if matches!(ty, Type::Ref { .. } | Type::CPtr { .. }) {
-                let message = format!("C gave null for `{name}` in {shown}, but its type has no `?`");
-                writeln!(self.out, "    if (KR_UNLIKELY(v{id} == NULL)) kr_fatal(\"{message}\");").unwrap();
+        let never_null: Vec<(LocalId, &str)> = f
+            .params
+            .iter()
+            .filter(|(_, _, ty)| matches!(ty, Type::Ref { .. } | Type::CPtr { .. }))
+            .map(|(id, name, _)| (*id, &name[..]))
+            .collect();
+        if !never_null.is_empty() {
+            // One way out for all of them. With more, clang makes a stack frame in each call.
+            let tests: Vec<String> = never_null.iter().map(|(id, _)| format!("v{id} == NULL")).collect();
+            let mut message = String::new();
+            for (i, (id, name)) in never_null.iter().enumerate() {
+                if i + 1 < never_null.len() {
+                    write!(message, "v{id} == NULL ? ").unwrap();
+                }
+                write!(message, "\"C gave null for `{name}` in {shown}, but its type has no `?`\"").unwrap();
+                message += if i + 1 < never_null.len() { " : " } else { "" };
             }
+            writeln!(self.out, "    if (KR_UNLIKELY({})) kr_fatal({message});", tests.join(" || ")).unwrap();
         }
         let pointers: Vec<(LocalId, &str, bool)> = f
             .params
             .iter()
             .filter_map(|(id, name, ty)| match ty.in_sum() {
-                Type::Ref { mutable, .. } => Some((*id, &name[..], *mutable)),
+                Type::Ref { mutable, .. } if ty.as_closure().is_none() => Some((*id, &name[..], *mutable)),
                 _ => None,
             })
             .collect();
@@ -10444,22 +10464,44 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             }
         }
         let has_edge = self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in(f, &[0]));
-        let given: Vec<String> = f.params.iter().map(|(id, _, _)| format!("v{id}")).collect();
-        let cname = c_fn_name(called);
-        let call = format!("{}{cname}({})", calls::mark(1), given.join(", "));
+        let closure = f.params.iter().find(|(_, _, ty)| ty.as_closure().is_some());
+        let given = closure.iter().map(|(id, _, _)| id).chain(args).map(|id| format!("v{id}"));
+        let given: Vec<String> = given.collect();
+        let (code, name) = match callee.function() {
+            Some(name) => (String::new(), c_fn_name(name)),
+            None => {
+                let (id, _, ty) = closure.expect("it calls the closure that it gets");
+                (format!("    {}_code code = v{id}->code;\n", self.c_type(ty.behind_pointers())), "code".to_string())
+            }
+        };
+        let call = format!("{}{name}({})", calls::mark(1), given.join(", "));
+        // While it runs, the closure has no code. So C can't call it again, and nothing else can change what it changes.
+        let (runs, ran) = match closure.filter(|_| self.called_again_by_c.contains(&f.name[..])) {
+            Some((id, _, _)) => {
+                let message = format!("C called {shown} again while it still runs");
+                let test = format!("    if (KR_UNLIKELY(v{id}->code == NULL)) kr_fatal(\"{message}\");\n");
+                let place =
+                    format!("(({}*)(uintptr_t)v{id})->code", self.c_type(self.local_type(*id).behind_pointers()));
+                let taken = format!("    __typeof__(v{id}->code) runs = v{id}->code;\n    {place} = NULL;\n");
+                (test + &taken, format!("    {place} = runs;\n"))
+            }
+            None => Default::default(),
+        };
         let (put, back) = match &f.return_type {
             Type::Void => (String::new(), ""),
             ty => (format!("{} result = ", self.c_type(ty)), "    return result;\n"),
         };
         let (edge, left) = match has_edge {
             true => ("    __attribute__((cleanup(kr_c_edge))) bool left = false;\n", "    left = true;\n"),
+            // So that the call doesn't become a jump. Then this function would be missing in the list of a panic.
+            false if self.crashes.is_none() => ("", "    __asm__ volatile(\"\");\n"),
             false => ("", ""),
         };
         let (hold, let_go) = match f.is_kept_by_c() && self.waits_in_c.contains_key(&f.name[..]) {
             true => ("    KrHeld held = kr_c_hold();\n", "    kr_c_let_go(held);\n"),
             false => ("", ""),
         };
-        writeln!(self.out, "{edge}{hold}    {put}{call};\n{let_go}{left}{back}}}\n").unwrap();
+        writeln!(self.out, "{edge}{hold}{code}{runs}    {put}{call};\n{ran}{let_go}{left}{back}}}\n").unwrap();
         // The list of a panic says `called by C code`. Only C knows the place.
         let (c_name, calls) = (c_fn_name(&f.name), vec![Span::default()]);
         self.callers.push(Caller { c_name, name: "C code".to_string(), calls, uses: HashSet::new() });
