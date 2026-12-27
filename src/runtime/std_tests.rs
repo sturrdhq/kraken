@@ -1521,6 +1521,7 @@ fn connections_work() {
         "park",
         "room",
         "pollers",
+        "order",
         "quick",
         "both",
         "closed",
@@ -1547,10 +1548,6 @@ fn connections_work() {
         s.spawn(|| check_modes(dir, "net_steps", NET_TEST, steps, &all[1..6]));
         s.spawn(|| check_threads(dir, "net_threads", NET_TEST, all));
     });
-    // Alone, because it looks who gets an answer first. If other programs compute, the system decides that too.
-    for name in ["net_fast", "net_checked", "net_threads"] {
-        if dir.0.join(name).exists() { run_modes(dir, name, &["turns"]); }
-    }
     // Alone, because on macOS it can reach other listeners with the same port.
     check_modes(dir, "net_addresses", NET_TEST, SANITIZE, &["addresses"]);
 }
