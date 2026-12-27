@@ -856,6 +856,11 @@ class Gen:
             if m == 1 and copies(t[1]): m = 0
             y = g.new_name(); b = g.leave(); return s + [('unwrap', m, x, t, y, seen(t[1]), g.branch([(y, seen(t[1]))], r.randint(1, 4), d - 1, m != 'own' and (x, t, m)), b)]
         return s + [g.when(x, t, m, lambda ys, fs: g.branch([(y, seen(u)) for y, u in zip(ys, fs)], r.randint(0, 3), d - 1, m != 'own' and (x, t, m)))]
+    def left(g, d):
+        """An arm for two cases, one of them with a pointer in it. It takes nothing out, changes what the pointer leads to, and uses the enum again."""
+        s, l = g.let(L, ('new', I), True); a, p = g.let(ML, ('borrow', 1, L, ('v', l), ()), True); b, y = g.let(Y, ('make', 0, (p,)), True); names = tuple(tuple(g.new_name() for _ in fs) for _, fs in ENUMS['Y'])
+        body = g.change(L, ('v', l), ()) * (g.r.random() < .8) + g.look([(y, Y)])
+        return s + a + b + [('when', ('own', False), y, Y, names, g.branch(list(zip(names[0], ENUMS['Y'][0][1])), g.r.randint(0, 2), d - 1), body, again(body))]
     def taken(g, d):
         """Put a pointer in an enum or a `T?`, maybe in a struct, and take it out again."""
         s, p = g.val(ML)
@@ -1033,9 +1038,10 @@ class Gen:
             if r.random() < (.2 if q else .8): change(b, new(b))
             if r.random() < .8: b.extend(g.look(l))
         def opened(b, own_, kind):
-            """`when E` or `when &E` for a new enum. `kind` writes an arm, with the names of the arm that have a pointer or a list."""
+            """`when E` or `when &E` for a new enum. `kind` writes an arm, with the names of the arm that have a pointer or a list,
+            or with the enum itself: an arm that takes nothing out can use it again."""
             u = X if not own_ or coin() else E; h = hold(b, X, some(b)) if u == X else make(b, E, ('make', 0, (new(b),))); m = 'own' if own_ else 0; vs = ENUMS[u[1]]; names = tuple(tuple(g.new_name() for _ in fs) for _, fs in vs)
-            return (m, False), h if own_ else (('v', h), ()), u, names, *(block(lambda b2: kind(b2, [(n, t if m == 'own' or copies(t) else ref(t)) for n, t in zip(ns, fs)], u)) for ns, (_, fs) in zip(names, vs))
+            return (m, False), h if own_ else (('v', h), ()), u, names, *(block(lambda b2: kind(b2, [(h, u)] if own_ and r.random() < .3 else [(n, t if m == 'own' or copies(t) else ref(t)) for n, t in zip(ns, fs)], u)) for ns, (_, fs) in zip(names, vs))
         if k == 7:   # a loop over a new list: the list has no name, and the loop needs it until it is over
             t = r.choice([LR, LR, LRR, own(X)]); w = g.new_name(); m = r.choice([0, 'own']); wt = t[1] if m == 'own' or copies(t[1]) else ref(t[1])
             def go(b): h = hold(b, t, some(b)); b.append(('for', m, w, wt, ('v', h), (), block(lambda b2: later(b2, [(w, wt)]))))
@@ -1119,6 +1125,7 @@ class Gen:
         if d and g.muts and r.random() < .04: return g.choice()
         if d and g.fns and r.random() < .1: return g.reuse(d)
         if d and g.rich and g.muts and r.random() < .06: return g.taken(d)
+        if d and g.muts and r.random() < .03: return g.left(d)
         if d and g.rich and r.random() < .22: return g.open(d)
         if d and g.dics and r.random() < .22: return g.dic(d)
         if d and r.random() < .18: return g.lists(d)
@@ -1836,16 +1843,28 @@ class Kr:
                 s.out(d, '{'); s.out(d + 1, f'let {n[4]}: {kr(n[5])} = {x} else {{', n); s.block(n[7], d + 2); s.out(d + 1, '}'); s.block(n[6], d + 1); s.out(d, '}')
             elif k == 'when':
                 s.out(d, f'when {s.opened(*n[1], n[2])} {{', n)
-                arms = list(zip([v for v, _ in ENUMS[n[3][1]]], n[4], n[5:]))
-                while arms:   # variants with the same body are one arm, with a `_` for what it doesn't use
-                    b2 = arms[0][2]; one = [a for a in arms if a is arms[0] or a[2] == b2 and (b2 or len(arms) == 2)]; arms = [a for a in arms if a not in one]
-                    if len(one) > 1: used = strings(b2); one = [(v, [y if y in used else '_' for y in ys], b) for v, ys, b in one]
-                    s.out(d + 1, ' | '.join(v + (f"({', '.join(ys)})" if ys else '') for v, ys, _ in one) + ' {', n); s.block(b2, d + 2); s.out(d + 1, '}')
+                for one, b2 in written(n): s.out(d + 1, ' | '.join(v + (f"({', '.join(ys)})" if ys else '') for _, v, ys in one) + ' {', n); s.block(b2, d + 2); s.out(d + 1, '}')
                 s.out(d, '}')
     def text(s):
         pre = ''.join(t + '\n' for t in s.types); return pre + '\n'.join(s.lines) + '\n', pre.count('\n')
 
+def written(n):
+    """The arms of a `when` as they are written: variants with the same body are one arm, with a `_` for what it doesn't use. An arm for one
+    variant has a `_` for about half of what it doesn't use. The variants of an arm come in both orders."""
+    arms = list(zip(range(len(n[4])), [v for v, _ in ENUMS[n[3][1]]], n[4], n[5:]))
+    while arms:
+        b = arms[0][3]; one = [a for a in arms if a is arms[0] or a[3] == b and (b or len(arms) == 2)]; arms = [a for a in arms if a not in one]
+        used = strings(b) | {y for a in one for y in a[2] if len(one) == 1 and int(re.sub(r'\D', '', y) or 1) % 2}; one = [(i, v, [y if y in used else '_' for y in ys]) for i, v, ys, _ in one]; yield one[::-1] if len(repr(b)) % 2 else one, b
+
 # ---- The small language ----
+def stays(x, kinds, names, bodies, n):
+    """The arms of `when x` that take nothing out, if that makes a difference: the value is still in `x` there, and after the `when` if all
+    other arms leave. It makes none if nobody uses `x` in such an arm or later. Then `x` can also be a new value without a name.
+    An arm takes nothing out if it only has a `_` or names for what is copied, such as a `&`. For each of these arms, the result says whether
+    its cases have no pointer in them. `names` has the cases of each arm, with their names."""
+    arms = {i: not any(pointers(u) for j, _ in one for u in kinds[j][1]) for one in names if all(y == '_' or copies(u) for j, ys in one for y, u in zip(ys, kinds[j][1])) for i, _ in one}
+    later = now.text.count(repr(x)) - repr(n).count(repr(x)) > (x not in now.params)
+    return arms if later or any(x in strings(bodies[i]) for i in arms) else {}
 class Unknown(Exception): pass
 def core_path(f): return f"{len(f)} {''.join('ab'[k] + ' ' if k in (0, 1) else k + ' ' for k in f)}"
 def flat(t): return int(not any(True for _ in pointers(t)))
@@ -1942,8 +1961,9 @@ def core_prog(p, exact=False, sure=True, body=False, soon=False):
     ids |= {h.name: ids[h.same] for h in p.types if getattr(h, 'same', None) in ids}
     o = [str(len(NAMES)), *(str(ids[end[t].name]) if t in end else '0' for t in NAMES), str(len(fns) + len(p.types))]
     for f in fns:
-        b = f.body + [('ret', f.out)]; ways = {'ret': meet(follow(b, {})[1]['ret'])}
+        b = f.body + [('ret', f.out)]; now.text = repr(b); now.params = dict(f.params); ways = {'ret': meet(follow(b, {})[1]['ret'])}
         o += [signature(f, exact, sure, body), 'scope ' + core(b, ids, ('',) + tuple(n for n, _ in f.params), (f, 1, 0, ways))]
+    now.text = repr(p.main); now.params = ()
     o += [signature(h, exact, sure) + ' stop' for h in p.types] + ['scope ' + core(p.main, ids)]
     return ' '.join([str(len(NAMES)), *map(core_ty, NAMES), str(len(now.pairs)), *(f'{f} {h}' for f, h in now.pairs)] + o)
 def ask(lean, lines):
@@ -2235,7 +2255,7 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
             o.append(core(b2, ids, env, (fn, depth + 2, depth + 1, {**ways, 'break': end_, 'continue': start}), None, start, start))
         last = 'exit 1' if end_ == start else sub([], lambda: (turn(start, end_), o.append('exit 1')))
         o.append(ending(f'while {ix(one)} scope first {ix(ps)} {sub([x], go)} {last}'))
-    def arms(how, x, t, names, bs, body):
+    def arms(how, x, t, names, bs, body, stays={}):
         """`when x`: one arm after the other, and `body` writes what is in it."""
         m = how[0]; l = [payload(f) for _, f in ENUMS[t[1]]]
         def arm(i, h):
@@ -2247,13 +2267,28 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
                 else: hs = [h]
                 for z, y, u in zip(hs, ys, fs): let(f'unbox {ix(z)}' if u in BOXED else f'move {ix(z)}', y)
             body(bs[i])
-        def pick(i, h):
+        def pick(i, h, m=m, arm=arm):
             """Look at case `i` and the ones after it. `h` is a variable, or a place."""
             if i == len(l) - 1: return arm(i, h)
             w = f'when {ix(h)}' if m == 'own' else f'peek {m} {l[i]} {cases(l[i + 1:])} ' + (pl(*h) if i == 0 else ix(h) + ' 1 *')
             v = f' {len(env)}'
-            o.append(f'{w} {sub([v], lambda: arm(i, v))} {sub([v], lambda: pick(i + 1, v))}')
-        pick(0, x)
+            o.append(f'{w} {sub([v], lambda: arm(i, v))} {sub([v], lambda: pick(i + 1, v, m, arm))}')
+        if not stays: return pick(0, x)
+        # Look first. An arm in `stays` takes nothing out, so the value is still in `x`. Every other arm takes `x` apart.
+        # If the cases of the arm have no pointer in them, `x` has none there, whatever its type says: the same value goes in once more.
+        def apart(i, go): pick(0, x, 'own', lambda j, h: go(h) if j == i else o.append('stop'))
+        def there(i, h):
+            fs = ENUMS[t[1]][i][1]
+            for j, (y, u) in enumerate(zip(names[i], fs)):
+                if copies(u): now.types[y] = u; look(0, h, (j,) if len(fs) == 2 else (), u, False, y)
+            if stays[i]: apart(i, lambda h: o.append(f"assign {ix(x)} {ix(tag(h, i, l, f' {len(env)}same'))}"))
+            body(bs[i])
+        pick(0, (('v', x), ()), 0, lambda i, h: there(i, h) if i in stays else apart(i, lambda h: arm(i, h)))
+    def still(x, u, none_, some):
+        """`x else { .. }`, where the block uses `x` again. Nothing was taken out of it there. `some` gets the name of what was in it."""
+        h = f' {len(env)}'
+        def there(): k = f' {len(env)}'; o.append(f"when {ix(x)} {sub([k], lambda: o.append('stop'))} {sub([k], lambda: some(k))}")
+        o.append(f"peek 0 i {part(u)} {pl(('v', x), ())} {sub([h], none_)} {sub([h], there)}")
     def ending(loop_):
         """A loop, in the scope that `break` leaves."""
         return 'scope ' + (loop_ if end_ == start else sub([], lambda: (o.append(loop_), turn(start, end_))))
@@ -2341,12 +2376,13 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
             if x: now.types[x] = t; o.append('decl ' + core_ty(t)); env.append(x); to_ = len(env) - 1
             into = lambda b2: core(self_last(b2 if x else unused(b2)), ids, env, at, to_, start, end_)
             if k == 'in': o.append('block ' + into(n[3]))
-            if k == 'match': arms(*n[3:7], n[7:], lambda b2: o.append('block ' + into(b2)))
+            if k == 'match': arms(*n[3:7], n[7:], lambda b2: o.append('block ' + into(b2)), stays(n[4], ENUMS[n[5][1]], [[x] for x in enumerate(n[6])], n[7:], n) if n[3][0] == 'own' else {})
             if k == 'pick': o.append(f'if {ix(n[3])} {into(n[4])} {into(n[5])}')
             if k == 'both': l = [into(n[4]), sub([], lambda: (o.append(f"assign {ix(x)} {ix(let(f'int {int(n[2] == chr(124) * 2)}'))}"), turn(start, end_)))]; o.append(f"if {ix(n[3])} {' '.join(l if n[2] == '&&' else l[::-1])}")
             if k == 'or':
                 y = dup(ix(n[3]) + ' 0', opt(t)) if copies(t) else n[3]; h = f' {len(env)}'
-                o.append(f"when {ix(y)} {sub([h], lambda: o.append('block ' + into(n[4])))} {sub([h], lambda: (x and o.append(f'assign {ix(x)} ' + ix(let(f'unbox {ix(h)}') if t in BOXED else h)), turn(start, end_)))}")
+                if not copies(t) and n[3] in strings(n[4]): still(n[3], t, lambda: o.append('block ' + into(n[4])), lambda h: (x and o.append(f'assign {ix(x)} ' + ix(let(f'unbox {ix(h)}') if t in BOXED else h)), turn(start, end_)))
+                else: o.append(f"when {ix(y)} {sub([h], lambda: o.append('block ' + into(n[4])))} {sub([h], lambda: (x and o.append(f'assign {ix(x)} ' + ix(let(f'unbox {ix(h)}') if t in BOXED else h)), turn(start, end_)))}")
         elif k == 'put': p = let(f'item 1 {core_ty(n[1], True)} {pl(n[2], n[3])} {ix(n[4])}'); o.append(f'store {ix(p)} 1 * {ix(n[5])}')
         elif k == 'bare': o.append('block ' + core(n[1], ids, env, at, None, start, end_))
         elif k == 'call': run(n[2], n[3]); env.append(n[1] or ' '); now.types[n[1]] = n[2].ret
@@ -2387,7 +2423,8 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
             o.append(ending(f'while {ix(n[1])} scope {inner}'))
         elif k == 'unwrap':
             _, m, x, t, y, w, b2, b3 = n; u = t[1]; now.types[y] = w; other = lambda: sub([f' {len(env)}'], lambda: body(b3))
-            if m == 'own' or copies(u):
+            if m == 'own' and not copies(u) and x in strings(b3): still(x, u, lambda: body(b3), lambda h: (let(f'{"unbox" if u in BOXED else "move"} {ix(h)}', y), body(b2)))
+            elif m == 'own' or copies(u):
                 if m != 'own' or copies(u): x = dup(pl(*x) if m != 'own' else ix(x) + ' 0', t)
                 h = f' {len(env)}'
                 go = lambda: (let(f'unbox {ix(h)}', y) if u in BOXED else None, body(b2))
@@ -2396,7 +2433,7 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
                 h = f' {len(env)}'
                 go = lambda: (look(m, h, (), u, True, y), body(b2))
                 o.append(f'peek {m} i {part(u)} {pl(*x)} {other()} {sub([h], go)}')
-        elif k == 'when': arms(*n[1:5], n[5:], body)
+        elif k == 'when': arms(*n[1:5], n[5:], body, stays(n[2], ENUMS[n[3][1]], [[(i, ys) for i, _, ys in one] for one, _ in written(n)], n[5:], n) if n[1][0] == 'own' else {})
         fields = then
     if to is not None and not gone:
         if not b or maker(b[-1]) != env[to]: raise Unknown(env[to])
