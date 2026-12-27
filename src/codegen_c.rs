@@ -11480,8 +11480,15 @@ KR_UNUSED KR_NOINLINE static size_t kr_lines_len(KrStrView s) {
     }
     size_t left = len;
     while (left > 0) { /* a byte of `sum` can count to 255 */
-        Sixteen sum = {0}, bytes;
-        for (size_t rounds = 0; left >= 16u && rounds < 254u; rounds++, p += 16, left -= 16u) {
+        Sixteen sum = {0}, more = {0}, bytes, next;
+        for (size_t rounds = 0; left >= 32u && rounds < 126u; rounds++, p += 32, left -= 32u) { /* two sums are twice as fast */
+            memcpy(&bytes, p, 16);
+            memcpy(&next, p + 16, 16);
+            sum -= (Sixteen)(bytes == '\\n');
+            more -= (Sixteen)(next == '\\n');
+        }
+        sum += more; /* at most 252 */
+        for (size_t rounds = 0; left >= 16u && rounds < 2u; rounds++, p += 16, left -= 16u) {
             memcpy(&bytes, p, 16);
             sum -= (Sixteen)(bytes == '\\n');
         }
