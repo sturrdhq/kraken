@@ -585,8 +585,15 @@ mod tests {
         uses
     }
 
+    /// What the runtime needs to know about the system. These functions only read files with a fixed name, and most of
+    /// them only on Linux: how much memory and how many processors a container may use, how many stacks the system
+    /// allows, random bytes from the system, and the list of certificates.
+    const ABOUT_THE_SYSTEM: [&str; 5] =
+        ["kr_sys_memory", "kr_os_cpu_count", "kr_tasks_most_normal", "kr_random_bytes", "kr_tls_trust_list"];
+
     fn kinds_in_c(uses: &HashMap<String, HashSet<String>>, function: &str) -> BTreeSet<Kind> {
         let mut seen = HashSet::from([function]);
+        seen.extend(ABOUT_THE_SYSTEM);
         let mut open = vec![function];
         let mut kinds = BTreeSet::new();
         while let Some(next) = open.pop() {
@@ -610,6 +617,8 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let module = ir::lower(&program, &registry);
         let uses = uses_in_c(&codegen_c::emit_c(&module, &registry));
+        let gone: Vec<&str> = ABOUT_THE_SYSTEM.into_iter().filter(|name| !uses.contains_key(*name)).collect();
+        assert!(gone.is_empty(), "these functions have another name now: {gone:?}");
         let mut in_c: BTreeMap<String, BTreeSet<Kind>> = BTreeMap::new();
         for function in module.functions.iter().filter(|f| f.name.starts_with("std/")) {
             let c_name = codegen_c::c_fn_name(&function.name);
