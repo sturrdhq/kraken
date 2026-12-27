@@ -30,6 +30,7 @@ use crate::runtime::{
     KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::span::Span;
+use crate::start_values::written_before_read;
 use crate::types::{
     is_nullable_pointer, is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry,
 };
@@ -533,6 +534,8 @@ struct CGenerator<'a> {
     /// The locals that say where a loop over a map is.
     map_loops: HashSet<LocalId>,
     kept_branches: HashSet<BlockId>,
+    /// The locals of the function that start without a value in C.
+    empty_at_first: HashSet<LocalId>,
     /// When emitting an outlined `kr_loop_` helper, jumps to this block redirect to `_kr_loop_exit`.
     active_exit_bb: Option<BlockId>,
     /// Active struct-element register promotion for the block currently being emitted.
@@ -683,6 +686,7 @@ impl<'a> CGenerator<'a> {
             skipped_alias_defs: HashSet::new(),
             map_loops: HashSet::new(),
             kept_branches: HashSet::new(),
+            empty_at_first: HashSet::new(),
             active_exit_bb: None,
             active_struct_promo: None,
             active_scalar_promos: HashMap::new(),
@@ -1929,6 +1933,61 @@ impl<'a> CGenerator<'a> {
         let mut order: Vec<_> = fields.iter().enumerate().collect();
         order.sort_by_key(|&(i, _)| (layouts[i].align, Some(i) == last));
         order
+    }
+
+    fn start_value(&self, id: LocalId) -> &'static str {
+        if self.empty_at_first.contains(&id) { "" } else { "={0}" }
+    }
+
+    /// Whether a local of this type may start without a value in C, see `start_values.rs`. It holds no pointer and
+    /// nothing that has to be closed, so a mistake could give a wrong number, but never touch other memory. Without gaps
+    /// there is nothing to gain. Nor is there for an array, which clang fills faster if it starts with zeros.
+    fn may_start_empty(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Struct(_) | Type::Enum(_) | Type::Optional(_))
+            && self.holds_only_numbers(ty)
+            && self.has_gaps(ty)
+    }
+
+    fn holds_only_numbers(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Bool | Type::Char | Type::Int(_) | Type::Float(_) => true,
+            Type::Array(item, _) => self.holds_only_numbers(item),
+            Type::Optional(inner) => {
+                !is_nullable_pointer(ty) && !self.is_opt_boxed(ty) && self.holds_only_numbers(inner)
+            }
+            Type::Struct(name) => {
+                let fields = self.structs_by_name.get(name).map(|s| &s.fields);
+                !self.needs_drop(ty)
+                    && fields.is_some_and(|fields| fields.iter().all(|(_, ty)| self.holds_only_numbers(ty)))
+            }
+            Type::Enum(name) => {
+                let cases = self.enums_by_name.get(name).map(|e| &e.variants);
+                let is_number = |ty| !self.registry.is_boxed_enum_field(name, ty) && self.holds_only_numbers(ty);
+                !self.needs_drop(ty)
+                    && cases.is_some_and(|cases| cases.iter().flat_map(|case| &case.fields).all(|(_, ty)| is_number(ty)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a new value can leave some of its bytes as they were.
+    fn has_gaps(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Array(item, _) => self.has_gaps(item),
+            Type::Optional(inner) => {
+                let inside = self.layout_of(inner);
+                inside.free == 0 || inside.size > inside.next.width() || self.has_gaps(inner)
+            }
+            Type::Struct(name) => {
+                let Some(s) = self.structs_by_name.get(name) else { return true };
+                let filled: usize = s.fields.iter().map(|(_, ty)| self.layout_of(ty).size).sum();
+                filled < self.layout_of(ty).size || s.fields.iter().any(|(_, ty)| self.has_gaps(ty))
+            }
+            Type::Enum(name) => {
+                self.enums_by_name.get(name).is_none_or(|e| e.variants.iter().any(|case| !case.fields.is_empty()))
+            }
+            _ => false,
+        }
     }
 
     /// The value of `T` that means `none` in this `T?`: where it is, and what stands there. Without one, or if the `T?`
@@ -6169,7 +6228,8 @@ impl<'a> CGenerator<'a> {
         }
         for &id in &outline.local_vars {
             let ct = self.local_c_type(f, id);
-            writeln!(self.out, "    KR_UNUSED {ct} v{id} = {{0}};").unwrap();
+            let start = self.start_value(id);
+            writeln!(self.out, "    KR_UNUSED {ct} v{id}{start};").unwrap();
         }
         self.out.push_str(&guards);
         if let Some(promo) = &outline.promo {
@@ -6303,6 +6363,10 @@ impl<'a> CGenerator<'a> {
                 IrTerm::Return(_) | IrTerm::Unreachable => {}
             }
         }
+
+        let may_start_empty =
+            f.locals.iter().filter(|local| self.may_start_empty(&local.ty)).map(|local| local.id).collect();
+        self.empty_at_first = written_before_read(f, &targeted_bbs, &may_start_empty);
 
         // Analyze function-entry hoistable `&[T]` / `&mut [T]` / `&str` parameters,
         // loop-region hoistable local buffers, and intra-block single-use expression folding.
@@ -6602,7 +6666,8 @@ impl<'a> CGenerator<'a> {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
-                    write!(self.out, "v{id}={{0}}").unwrap();
+                    let start = self.start_value(*id);
+                    write!(self.out, "v{id}{start}").unwrap();
                 }
                 self.out.push_str(";\n");
             }
@@ -12546,7 +12611,7 @@ fn count_fn_defs(f: &IrFunction) -> Vec<usize> {
     defs
 }
 
-fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
+pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
     match inst {
         IrInst::Const { dst, .. }
         | IrInst::CopyLocal { dst, .. }
@@ -13743,7 +13808,7 @@ fn visit_place_reads(place: &IrPlace, on_read: &mut impl FnMut(LocalId)) {
     }
 }
 
-fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
+pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
     match inst {
         IrInst::Const { .. }
         | IrInst::SetFlag { .. }
@@ -13946,7 +14011,7 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
     }
 }
 
-fn visit_term_reads(term: &IrTerm, on_read: &mut impl FnMut(LocalId)) {
+pub fn visit_term_reads(term: &IrTerm, on_read: &mut impl FnMut(LocalId)) {
     match term {
         IrTerm::Branch { cond, .. } | IrTerm::BranchLikely { cond, .. } => on_read(*cond),
         IrTerm::SwitchTag { scrutinee, .. } => on_read(*scrutinee),

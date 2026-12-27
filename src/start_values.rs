@@ -1,0 +1,165 @@
+//! Finds the locals that need no start value in C.
+//!
+//! Each local starts as `{0}`, so that a mistake in the compiler can't read what was in the memory before. For a struct
+//! this is slow: clang writes the zeros into the gaps between the fields too, piece by piece, and computes a value for
+//! each `none`. So a local starts without a value if its whole value is written before it is read, whichever way the
+//! function takes. A crash leaves the function, and nothing reads a local after that unless it has to be closed. Those
+//! aren't asked for here.
+
+use std::collections::HashSet;
+
+use crate::codegen_c::{term_targets, visit_inst_defs, visit_inst_reads, visit_term_reads};
+use crate::ir::{BlockId, IrFunction, LocalId};
+
+/// The locals of `wanted` that are always written before they are read. `blocks` are the ones that run at all.
+pub fn written_before_read(f: &IrFunction, blocks: &HashSet<BlockId>, wanted: &HashSet<LocalId>) -> HashSet<LocalId> {
+    let mut found = wanted.clone();
+    if wanted.is_empty() {
+        return found;
+    }
+    let mut writes = vec![HashSet::new(); f.blocks.len()];
+    let mut ways_to = vec![Vec::new(); f.blocks.len()];
+    // The blocks that read a local before they write it, so the value has to come from the blocks before.
+    let mut todo = Vec::new();
+    for block in f.blocks.iter().filter(|block| block.id == 0 || blocks.contains(&block.id)) {
+        let written = &mut writes[block.id];
+        let mut read = |local, written: &HashSet<LocalId>| {
+            if wanted.contains(&local) && !written.contains(&local) {
+                todo.push((block.id, local));
+            }
+        };
+        for inst in &block.insts {
+            visit_inst_reads(inst, &mut |local| read(local, written));
+            // One field or one item is no whole value, so it doesn't count here.
+            visit_inst_defs(inst, &mut |local| {
+                if wanted.contains(&local) {
+                    written.insert(local);
+                }
+            });
+        }
+        visit_term_reads(&block.term, &mut |local| read(local, written));
+        let mut targets = Vec::new();
+        term_targets(&block.term, &mut targets);
+        for to in targets {
+            ways_to[to].push(block.id);
+        }
+    }
+    let mut seen: HashSet<(BlockId, LocalId)> = todo.iter().copied().collect();
+    while let Some((id, local)) = todo.pop() {
+        // At the start of the function nothing is written yet.
+        if id == 0 {
+            found.remove(&local);
+        }
+        for &from in &ways_to[id] {
+            if !writes[from].contains(&local) && found.contains(&local) && seen.insert((from, local)) {
+                todo.push((from, local));
+            }
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{IrBlock, IrInst, IrPlace, IrTerm};
+    use crate::types::Type;
+
+    /// Local 0 is asked for, 1 is the condition, 2 and 3 are other values.
+    fn found(blocks: Vec<(Vec<IrInst>, IrTerm)>) -> bool {
+        let blocks: Vec<IrBlock> =
+            blocks.into_iter().enumerate().map(|(id, (insts, term))| IrBlock { id, insts, term }).collect();
+        let all = blocks.iter().map(|block| block.id).collect();
+        let f = IrFunction {
+            name: "f".to_string(),
+            params: Vec::new(),
+            return_type: Type::Void,
+            error_type: None,
+            locals: Vec::new(),
+            blocks,
+            loop_regions: Vec::new(),
+        };
+        written_before_read(&f, &all, &HashSet::from([0])).contains(&0)
+    }
+
+    fn write() -> IrInst {
+        IrInst::CopyLocal { dst: 0, src: 2 }
+    }
+
+    fn read() -> IrInst {
+        IrInst::CopyLocal { dst: 3, src: 0 }
+    }
+
+    fn write_field() -> IrInst {
+        let base = Box::new(IrPlace::Local(0));
+        let place = IrPlace::Field {
+            base,
+            struct_name: "S".to_string(),
+            field_name: "a".to_string(),
+            field_idx: 0,
+            auto_deref_count: 0,
+        };
+        IrInst::StorePlace { place, val: 2 }
+    }
+
+    fn borrow() -> IrInst {
+        IrInst::AddrOf { dst: 3, place: IrPlace::Local(0), mutable: true }
+    }
+
+    fn split(then_bb: usize, else_bb: usize) -> IrTerm {
+        IrTerm::Branch { cond: 1, then_bb, else_bb }
+    }
+
+    #[test]
+    fn a_value_that_every_way_writes_needs_no_start() {
+        assert!(found(vec![(vec![write(), read()], IrTerm::Return(None))]));
+        assert!(found(vec![
+            (vec![], split(1, 2)),
+            (vec![write()], IrTerm::Jump(3)),
+            (vec![write()], IrTerm::Jump(3)),
+            (vec![read()], IrTerm::Return(None)),
+        ]));
+        // The other way leaves the function.
+        assert!(found(vec![
+            (vec![], split(1, 2)),
+            (vec![write()], IrTerm::Jump(3)),
+            (vec![], IrTerm::Return(None)),
+            (vec![read()], IrTerm::Return(None)),
+        ]));
+        // Each round of the loop writes it again.
+        assert!(found(vec![
+            (vec![], IrTerm::Jump(1)),
+            (vec![], split(2, 3)),
+            (vec![write(), read(), write_field()], IrTerm::Jump(1)),
+            (vec![], IrTerm::Return(None)),
+        ]));
+    }
+
+    #[test]
+    fn a_value_that_one_way_leaves_out_keeps_its_start() {
+        assert!(!found(vec![(vec![read(), write()], IrTerm::Return(None))]));
+        assert!(!found(vec![(vec![], IrTerm::Return(Some(0)))]));
+        assert!(!found(vec![
+            (vec![], split(1, 2)),
+            (vec![write()], IrTerm::Jump(3)),
+            (vec![], IrTerm::Jump(3)),
+            (vec![read()], IrTerm::Return(None)),
+        ]));
+        // The loop may run zero times.
+        assert!(!found(vec![
+            (vec![], IrTerm::Jump(1)),
+            (vec![], split(2, 3)),
+            (vec![write()], IrTerm::Jump(1)),
+            (vec![read()], IrTerm::Return(None)),
+        ]));
+        // Only the second round has a value.
+        assert!(!found(vec![
+            (vec![], IrTerm::Jump(1)),
+            (vec![read(), write()], split(1, 2)),
+            (vec![], IrTerm::Return(None)),
+        ]));
+        // One field, or a pointer that somebody could write through.
+        assert!(!found(vec![(vec![write_field(), read()], IrTerm::Return(None))]));
+        assert!(!found(vec![(vec![borrow(), write(), read()], IrTerm::Return(None))]));
+    }
+}
