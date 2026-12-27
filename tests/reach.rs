@@ -132,7 +132,7 @@ fn another_program_in_the_project() {
     ]);
     let want = "main  files and C code
   files: help, in src/tool/main.kr:2:18
-  C code: the library z, in kraken.toml:7:9
+  C code: the library z, in kraken.toml:6:9
 help  files
   files: std/fs, in src/tool/help/h.kr:2:26
 ";
