@@ -12,7 +12,7 @@ use std::fmt;
 use crate::ast::*;
 use crate::checker::{bracket_types, fits_several_types, is_name_of, json_functions_of};
 use crate::lint::{Fix, Lint, Severity};
-use crate::modules::{LoadedFile, Project};
+use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::span::Span;
 use crate::types::built_in_members;
 
@@ -54,6 +54,8 @@ pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 5] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum On {
     Any,
+    /// Everything that can't be `none`.
+    Value,
     Text,
     List,
     TextList,
@@ -179,6 +181,20 @@ pub const METHODS: &[Method] = &[
         "ends_with(text: &str) -> bool",
         false,
         "True if this text ends with the other one.",
+    ),
+    method(
+        On::Text,
+        "strip_prefix",
+        "strip_prefix(text: &str) -> &str?",
+        false,
+        "What comes after the other text, or `none` if this text doesn't start with it.",
+    ),
+    method(
+        On::Text,
+        "strip_suffix",
+        "strip_suffix(text: &str) -> &str?",
+        false,
+        "What comes before the other text, or `none` if this text doesn't end with it.",
     ),
     method(
         On::Text,
@@ -675,6 +691,13 @@ pub const METHODS: &[Method] = &[
         false,
         "Makes a separate copy.",
     ),
+    method(
+        On::Value,
+        "string",
+        "string() -> str",
+        false,
+        "The text that `print` and `f\"{value}\"` show for this value.",
+    ),
 ];
 
 /// The built-in methods that can be called on something of this type. A module and the name of a type
@@ -702,6 +725,7 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
         Some(m.on) == on
             || (is_text_list && m.on == On::TextList)
             || (is_value && m.on == On::Any)
+            || (is_value && m.on == On::Value && on != Some(On::Optional))
             || (m.on == On::Int && matches!(on, Some(On::SignedInt | On::UnsignedInt)))
     };
     METHODS.iter().filter(fits)
@@ -2568,6 +2592,7 @@ impl Walker {
                 }
             }
         }
+        self.know_language_traits(files);
         for &id in &ids {
             let shown = self.shown(id);
             let symbol = &mut self.symbols[id];
@@ -2622,10 +2647,32 @@ impl Walker {
         }
     }
 
+    /// Every file knows the traits of the language, such as `Debug`, if it has nothing else with that name.
+    fn know_language_traits(&mut self, files: &[File]) {
+        let Some(module) = self.paths.iter().position(|path| path == LANGUAGE_MODULE) else {
+            return;
+        };
+        for name in LANGUAGE_TRAITS {
+            let Some(&id) = self.modules[module].get(name) else {
+                continue;
+            };
+            for (file, imported) in files.iter().zip(&mut self.imported) {
+                if !self.modules[file.module].contains_key(name) {
+                    imported.entry(name.to_string()).or_insert(id);
+                }
+            }
+        }
+    }
+
     /// How the open file writes the name of an item.
     fn shown(&self, id: SymbolId) -> String {
         let Symbol { name, module, .. } = &self.symbols[id];
-        if *module == 0 {
+        if *module == 0
+            || self
+                .paths
+                .get(*module)
+                .is_some_and(|path| path == LANGUAGE_MODULE)
+        {
             return name.clone();
         }
         // The open file is declared first, so its imports come before every other symbol.
@@ -3399,6 +3446,7 @@ impl Walker {
         item.functions().iter().for_each(|f| self.function(f));
         let owner = match item {
             Item::Struct(s) => self.globals.get(&s.name.name).copied(),
+            Item::Enum(e) => self.globals.get(&e.name.name).copied(),
             Item::Impl(i) => self.item_of_type(&i.ty),
             _ => None,
         };
@@ -3408,7 +3456,7 @@ impl Walker {
         }
     }
 
-    /// The names in the list that `fields()` of an `impl Codable` returns are uses of the fields.
+    /// The names in the list that `fields()` of an `impl Codable` returns are uses of the fields, or of the variants.
     fn names_in_json(&mut self, owner: SymbolId, f: &FnDecl) {
         let is_codable = |&wanted: &SymbolId| {
             let of_trait = self.symbols[wanted].parent;
@@ -6127,6 +6175,7 @@ impl Walker {
         }
         match (method.name.as_str(), target) {
             ("copy", _) => ty.copied(),
+            ("string", _) => Ty::named("str"),
             ("len", _) => Ty::named("usize"),
             ("push" | "push_str" | "swap" | "reserve", _) => Ty::Void,
             ("insert" | "append" | "extend" | "truncate" | "clear" | "reverse", Ty::List(_)) => {
@@ -6142,7 +6191,7 @@ impl Walker {
             ("slice", Ty::List(item) | Ty::Array(item, _)) => {
                 Ty::opt(Ty::reference(false, Ty::List(item)))
             }
-            ("slice", _) => Ty::opt(Ty::view()),
+            ("slice" | "strip_prefix" | "strip_suffix", _) => Ty::opt(Ty::view()),
             ("trim", _) => Ty::view(),
             ("lines" | "split", _) => Ty::List(Box::new(Ty::view())),
             ("replace" | "to_lower" | "to_upper" | "join", _) => Ty::named("str"),
@@ -7629,7 +7678,7 @@ pub(crate) mod tests {
             assert_eq!(m.changes, op.changes(), "{}", m.name);
             found += 1;
         }
-        assert_eq!(found, 15);
+        assert_eq!(found, 17);
     }
 
     /// The new methods of lists and maps, and `replace`, have the same names and types in the compiler.

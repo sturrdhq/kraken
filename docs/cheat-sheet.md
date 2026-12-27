@@ -1,35 +1,89 @@
 # Cheat Sheet
 
-Coming from Rust, Go, or Python? Here is Kraken v0.1 on one page — ownership, `from`, `else`, `when`, `auto fn close`, `const`, `test`, `std/sync`, and the CLI.
+The language on one page. Every part links to its details.
 
----
+## Basics
 
-## Side-by-side map (Rust / Go / Python -> Kraken)
-
-| Concept | Rust / Go / Python | Kraken |
+| Write | Meaning | More |
 | :--- | :--- | :--- |
-| Bindings | `let` / `let mut` (Rust), `:=` (Go), `x = 1` (Python) | `let x = 1`, `let mut x = 1` |
-| Constants | `const N: i64 = 64;` (Rust), `const N = 64` (Go) | `const N = 64` / `pub const N = 64` (top-level, contextual) |
-| Strings & formatting | `&str` vs `String` + `format!` (Rust), `f"..."` (Python) | `"hi"` is `&str`, `str("hi")` is owned `str`; `f"{pi:.2} {n:04x} {ok ? 1 : 2}"` allocates owned `str` |
-| Lists, arrays, maps | `Vec<T>`, `[T; N]`, `HashMap<K, V>` | `[T]` (`.contains`, `.join`), `[T; N]` (`.contains`), `[K: V]` (random OS-seeded hash) |
-| Ownership & moves | Move by default, `.clone()` (Rust); GC (Go/Python) | Single owner, move by default, explicit `.copy()`, zero GC |
-| Borrowing & lifetimes | `&T` / `&mut T` + `'a` lifetimes (Rust) | `&T` / `&mut T`, non-lexical locks, per-field borrows, block-depth lifetimes (no `'a`) |
-| Returning / storing borrows | `fn pick<'a>(xs: &'a [String], k: &str) -> &'a str` | `fn pick(xs: &[str], k: &str) -> &str from xs` (and `out: &mut [&str] from s`) |
-| Optionals | `Option<T>` / `unwrap_or` (Rust), `nil` (Go), `None` (Python) | `T?`, `none`, `val else fallback`, `val else { return }`, `opt.take()` |
-| Error handling | `Result<T, E>` + `?` (Rust), `(T, error)` (Go), `try`/`except` (Python) | `-> T fails E`, `fail err`, `try call()`, `call() else err { ... }` |
-| Pattern matching | `match x { ... }` (Rust), `switch` (Go) | `when x { ... }` (exhaustive; `when &mut x` mutates payloads in place) |
-| Recursive types | `Option<Box<Node>>` (Rust), `*Node` (Go) | `struct Node { next: Node? }`, `enum Tree { Leaf, Branch(Tree, Tree) }` (no `Box`) |
-| Cleanup / RAII | `impl Drop` (Rust), `defer` (Go), `with` (Python) | `auto fn close(self)` inside the struct — runs automatically at scope exit (or early via `x.close()`) |
-| Generics | `struct Box<T>` (Rust), `type Box[T any]` (Go) | `struct Box[T]`, `fn first[T](xs: &[T]) -> &T?` (monomorphized) |
-| Modules | `mod` / `use` (Rust), packages (Go), `import` (Python) | Folder = module, `pub`, `import "std/json"`, `import { Set } from "std/collections"` |
-| Concurrency | `tokio::spawn` + `async`/`await` (Rust), `go f()` + `chan` (Go) | `std/sync`: `sync.spawn*` (M:N + `kqueue`/`epoll`), `sync.spawn_os*`, `Channel[T]`, `Mutex[T]`, `Shared[T]`, `sync.wait_all` — no `async`/`await`, no borrows across tasks |
-| Tests | `#[test]` + `cargo test` (Rust), `func TestX` (Go), `pytest` (Python) | `test "name" { assert(...) }` (contextual) + `kraken test` |
+| `let x = 1` | A variable that keeps its value | [Variables](ref-variables.md) |
+| `let mut x = 1` | One that can change | [Variables](ref-variables.md#let-mut) |
+| `const LIMIT = 64` | A value that is known before the program runs | [Constants](ref-variables.md#const) |
+| `x as float` | Convert a number | [Conversions](ref-conversions.md) |
+| `f"{name}: {x:.2}"` | Text with values in it | [Formatted Text](ref-formatted-text.md) |
+| `"""` before and after | Text over several lines, a `&str`. `f"""` has values in it | [Text](ref-text.md#over-several-lines) |
+| `a ? b : c` | One of two values | [If](ref-if.md) |
+| `// note` | A comment | [Syntax](ref-syntax.md#comments) |
 
----
+## Types
 
-## Everyday Kraken in one snippet
+| Type | Example | More |
+| :--- | :--- | :--- |
+| `int`, `u8`, `usize` | `42`, `0xFFu8` | [Integers](ref-integers.md) |
+| `float`, `f32` | `2.5` | [Floats](ref-floats.md) |
+| `bool`, `char` | `true`, `'a'` | [Booleans and Characters](ref-bool-and-char.md) |
+| `str` | `str("hi")`, owns its text | [Text](ref-text.md) |
+| `&str` | `"hi"`, only looks at text | [Text](ref-text.md) |
+| `[T]` | `[1, 2, 3]` | [Lists](ref-lists.md) |
+| `[T; 3]` | `[1, 2, 3]`, or `[0; 3]` | [Fixed Arrays](ref-arrays.md) |
+| `&[T]` | `xs[1..3]` | [Parts of Lists](ref-list-parts.md) |
+| `[K: V]` | `["a": 1]`, or `[:]` for an empty one | [Maps](ref-maps.md) |
+| `T?` | `none` or a value | [Optionals](ref-optionals.md) |
+| `fn(int) -> int` | The name of a function | [Function Types](ref-function-types.md) |
 
-`const`, `auto fn close`, `from`, `T?`, `fails`/`try`/`else`, `when`, f-string format specifiers, `.contains()`, `.join()`, and `test`:
+## Your own types
+
+| Write | Meaning | More |
+| :--- | :--- | :--- |
+| `struct User { name: str }` | Values that belong together | [Structs](ref-structs.md) |
+| `enum Shape { Dot, Circle(r: float) }` | One of several things | [Enums](ref-enums.md) |
+| `fn area(&self) -> float { }` | A method, inside the type | [Methods](ref-methods.md) |
+| `trait Area { fn area(&self) -> float }` | A function that several types can have | [Traits](ref-traits.md) |
+| `impl Area for Shape { }` | The code of a trait for one type | [Traits](ref-traits.md) |
+| `struct Stack[T] { items: [T] }` | Works with any type | [Generics](ref-generics.md) |
+| `impl Debug for Shape { }` | How `print` and `f"{x}"` show a type | [Traits](ref-traits.md#debug) |
+| `fn total[T: Area](xs: &[T])` | Works with every type that has the trait | [Traits](ref-traits.md#in-generic-code) |
+
+## Control flow
+
+| Write | Meaning | More |
+| :--- | :--- | :--- |
+| `if a { } else { }` | Also gives a value | [If](ref-if.md) |
+| `if let x = maybe { }` | Only if there is a value | [If](ref-if.md#if-let) |
+| `when shape { Circle(r) { } _ { } }` | One block for each case | [When](ref-when.md) |
+| `for i in 0..n { }` | The numbers from 0 to `n - 1` | [Loops](ref-loops.md) |
+| `for x in &xs { }` | Read every item | [Loops](ref-loops.md#for) |
+| `for x in &mut xs { }` | Change every item | [Loops](ref-loops.md#for) |
+| `for k, v in &map { }` | Keys and values | [Loops](ref-loops.md#for) |
+| `while a { }` | As long as `a` is true | [Loops](ref-loops.md#while) |
+
+## Missing values and errors
+
+| Write | Meaning | More |
+| :--- | :--- | :--- |
+| `x else 0` | Another value for `none` or an error | [Optionals](ref-optionals.md#else) |
+| `let v = x else { return }` | Leave if there is no value | [Optionals](ref-optionals.md#else) |
+| `-> int fails str` | Can fail, with a `str` | [Errors](ref-errors.md) |
+| `fail str("why")` | End with an error | [Errors](ref-errors.md#fail) |
+| `try f()` | Pass the error on | [Errors](ref-errors.md#try) |
+| `f() else err { ... }` | Handle the error | [Errors](ref-errors.md#else) |
+| `assert(a, "why")` | Stop the program if `a` is false | [assert](ref-built-in-functions.md#assert) |
+
+## Memory
+
+| Write | Meaning | More |
+| :--- | :--- | :--- |
+| `f(x)` | Gives `x` away, but copies small values | [Ownership](ref-ownership.md) |
+| `f(&x)` | Lets `f` read it | [Borrowing](ref-borrowing.md) |
+| `f(&mut x)` | Lets `f` change it | [Borrowing](ref-borrowing.md) |
+| `x.copy()` | A second one | [Ownership](ref-ownership.md#copy) |
+| `-> &str from names` | The result points into `names` | [From](ref-from.md) |
+| `replace(&mut x, new)` | Puts `new` there and gives the old value | [replace](ref-built-in-functions.md#replace) |
+| `auto fn close(self)` | Runs when a value goes away | [Automatic Closing](ref-closing.md) |
+
+Many can read a value, or one can change it. Never both at once.
+
+## A bit of everything
 
 ```kraken
 const DEFAULT_PORT = 8080
@@ -91,58 +145,38 @@ fn main() {
 //> closed: session
 ```
 
-And the one-liner shape for concurrency with [`std/sync`](standard-library.md#sync) (no `async`/`await`; see [Concurrency Guide](concurrency.md) for worker pools, `Shared[T]`, `Mutex[T]`, and `spawn` vs `spawn_os`):
+## Tasks
 
 ```kraken
 import "std/sync"
-import { Channel } from "std/sync"
+import Sender from "std/sync"
 
-fn double_and_send(n: int, out: Channel[int]) {
+fn double_and_send(n: int, out: Sender[int]) {
     let _ = out.send(n * 2)
 }
 
 fn main() {
     let ch = sync.channel[int](4)
-    sync.spawn2(double_and_send, 21, ch.clone_handle())
-    let answer = ch.recv() else 0
+    sync.spawn2(double_and_send, 21, ch.sender)
+    let answer = ch.receiver.recv() else 0
     let done = sync.wait_all(5000)
     print(done, answer)
 }
 //> true 42
 ```
 
----
+More: [Concurrency](concurrency.md), [`std/sync`](std-sync.md)
 
-## Ownership and `from` in 5 rules
-
-1. **Move by default, copy on purpose:** primitives (`int`, `float`, `bool`, `char`) copy; owned values (`str`, `[T]`, `[K: V]`, structs, enums) move. Call `.copy()` to keep the original.
-2. **Reads share, writes lock:** many `&x` borrows can overlap, or one `&mut x` — never both while a borrow is still used (locks release after the last use, not at `}`).
-3. **Fields stay independent:** `&mut p.a` and `&mut p.b` work at the same time.
-4. **Block-depth lifetimes (no `'a`):** a borrow just has to outlive the variable holding it (target declared in the same or outer block).
-5. **Use `from` when ambiguous:** add `-> &T from param` (or `from p.field`) when returning a borrow from a multi-parameter function, and `out: &mut [&str] from s` when storing a borrow into a `&mut` parameter.
-
----
-
-## `kraken` CLI quick reference
+## Commands
 
 | Command | What it does |
 | :--- | :--- |
-| `kraken new <name>` | Scaffold a new project (`kraken.toml`, `src/main.kr`, `.gitignore`) |
-| `kraken run <file.kr>` | Compile (`--release` default; `--debug`, `--overflow=auto\|check\|wrap`) and run |
-| `kraken build <file.kr> -o app` | Build a standalone native binary (`--debug`, `--release`, `--overflow=...`, `--error-format=json`) |
-| `kraken check <file.kr>` | Type-check and borrow-check without compiling C (`--error-format=human\|json`) |
-| `kraken test [paths]` | Run `test "..."` blocks (`--filter <pat>` / `-f`, `--debug` default or `--release`) |
-| `kraken fmt [paths]` | Format code to Kraken's single standard style (`--check` for CI, `--stdin`) |
-| `kraken lint [paths] [--fix]` | Run checker + warnings; `--fix` applies safe rewrites only (`// lint: allow(rule)`) |
-| `kraken doctor` / `kraken -V` | Verify `kraken`, `clang`, bundled `std/*` modules, and smoke-test compile |
-| `kraken lsp` | Run the Language Server Protocol server for VS Code, Neovim, and Zed |
+| `kraken new shop` | Makes a project |
+| `kraken run main.kr` | Builds and runs |
+| `kraken build main.kr -o app` | Builds a program to keep |
+| `kraken check main.kr` | Only looks for mistakes |
+| `kraken test` | Runs all tests |
+| `kraken fmt` | Formats the code |
+| `kraken lint --fix` | Finds unused code and more, and repairs what is safe |
 
----
-
-## Where to go next
-
-- [A 5-Minute Tour](tour.md) — walkthrough of a real mini-program
-- [Ownership and Borrowing](ownership-and-borrowing.md) & [Where Borrows Come From (`from`)](from-clauses.md) — the full memory model
-- [Standard Library](standard-library.md) — all 18 bundled `"std/..."` modules
-- [Concurrency Guide](concurrency.md) — worker pools, `Shared[T]`, `Mutex[T]`, `spawn` vs `spawn_os`
-- [Building Web Apps](building-web-apps.md) — HTTP/1.1, JSON, templates, SQLite FTS5, and deploying on Pier
+More: [Commands](tool-cli.md)

@@ -1,0 +1,412 @@
+// Programs with an own `string` for a type, each with its output after `//>`.
+
+=== own_text_everywhere
+--- main.kr
+struct Point { x: int, y: int }
+
+impl Debug for Point {
+    fn string(&self) -> str { return f"{self.x}/{self.y}" }
+}
+
+struct Line { from_: Point, to: Point, name: str }
+
+enum Light {
+    Red
+    Green(Point)
+}
+
+fn main() {
+    let p = Point(x: 1, y: 2)
+    print(p)
+    print("at", p, 7, 'c', "end")
+    print(&p, f"{p} and {&p}", p.string().len(), Debug.string(&p))
+    print([p.copy(), Point(x: 3, y: 4)])
+    print(["a": p.copy()], some(&p), Light.Green(p.copy()), Light.Red)
+    print(Line(from_: p.copy(), to: Point(x: 5, y: 6), name: str("a \"b\"\n")))
+    let mut out = str("so: ")
+    out.push_str(f"{p}, {[p.copy()]}")
+    out.push_str(&p.string())
+    print(out)
+}
+
+fn some(p: &Point) -> &Point? { return p }
+//> 1/2
+//> at 1/2 7 c end
+//> 1/2 1/2 and 1/2 3 1/2
+//> [1/2, 3/4]
+//> {"a": 1/2} 1/2 Green(1/2) Red
+//> Line(from_: 1/2, to: 5/6, name: "a \"b\"\n")
+//> so: 1/2, [1/2]1/2
+
+=== every_way_to_give_the_text_back
+--- main.kr
+enum Shape {
+    Dot
+    Circle(float)
+    Named(str, &str)
+    Group([Shape])
+}
+
+impl Debug for Shape {
+    fn string(&self) -> str {
+        return when self {
+            Dot { str("dot") }
+            Circle(r) { f"circle {r:.1}" }
+            Named(name, more) { more.is_empty() ? name.copy() : f"{name} ({more})" }
+            Group(all) {
+                if all.is_empty() { f"nothing" } else { f"group of {all.len()}: {all}" }
+            }
+        }
+    }
+}
+
+struct Early { n: int }
+
+impl Debug for Early {
+    fn string(&self) -> str {
+        if self.n < 0 { return str("below") }
+        if self.n == 0 {
+            let mut out = str("")
+            for i in 0..3 { out.push_str(f"{i};") }
+            return out
+        }
+        let half = self.n / 2
+        return self.n > 100 ? half.string() : f"{self.n} = 2 * {half} + {self.n % 2}"
+    }
+}
+
+fn main() {
+    let all = [Shape.Dot, Shape.Circle(1.25), Shape.Named(str("a"), ""), Shape.Named(str("b"), "c")]
+    print(all)
+    print(Shape.Group([Shape.Dot, Shape.Group([])]))
+    print(f"{Shape.Group(all)}!")
+    print([Early(n: -1), Early(n: 0), Early(n: 7), Early(n: 300)])
+}
+//> [dot, circle 1.2, a, b (c)]
+//> group of 2: [dot, nothing]
+//> group of 4: [dot, circle 1.2, a, b (c)]!
+//> [below, 0;1;2;, 7 = 2 * 3 + 1, 150]
+
+=== string_of_everything
+--- main.kr
+struct Plain { a: int, b: [str] }
+
+struct Own { n: int
+
+    // This has nothing to do with `Debug`.
+    fn string(&self) -> int { return self.n * 2 }
+}
+
+fn joined[T: Debug](all: &[T]) -> str {
+    let mut out = str("")
+    for x in all {
+        out.push_str(&x.string())
+        out.push(';')
+    }
+    return out
+}
+
+fn both[T: Debug](x: &T) -> str { return f"{x}|{x.string()}|{Debug.string(x)}" }
+
+fn main() {
+    print(5.string(), 1.5.string(), true.string(), 'c'.string(), "text".string())
+    print([1, 2].string(), ["a": 'b'].string(), Plain(a: 1, b: [str("x")]).string())
+    print(joined(&[1, 2]), joined(&["a", "b"]), joined(&[[1], []]), joined(&[Plain(a: 1, b: [])]))
+    let own = Own(n: 4)
+    print(own.string(), own, both(&own), Debug.string(&own))
+    print(5.string().len(), both(&2))
+    let text = str("t")
+    let view: &str = &text
+    print(Debug.string(&text), Debug.string(view), Debug.string(&view), Debug.string("lit"), both(&view), both(&text))
+}
+//> 5 1.5 true c text
+//> [1, 2] {"a": 'b'} Plain(a: 1, b: ["x"])
+//> 1;2; a;b; [1];[]; Plain(a: 1, b: []);
+//> 8 Own(n: 4) Own(n: 4)|Own(n: 4)|Own(n: 4) Own(n: 4)
+//> 1 2|2|2
+//> t t t lit t|t|t t|t|t
+
+=== generic_types
+--- main.kr
+struct Pair[A, B] { a: A, b: B }
+
+impl Debug for Pair[A, B] {
+    fn string(&self) -> str { return f"<{self.a} {self.b}>" }
+}
+
+struct Box1[T] { value: T }
+
+// Only a box with a value that has an area shows it.
+trait Area { fn area(&self) -> int }
+
+struct Sq { n: int }
+
+impl Area for Sq { fn area(&self) -> int { return self.n * self.n } }
+
+impl Debug for Box1[T: Area] {
+    fn string(&self) -> str { return f"area {self.value.area()}" }
+}
+
+fn show[T](x: T) { print(x, f"{x}") }
+
+fn main() {
+    show(Pair(a: 1, b: "x"))
+    show(Pair(a: [1], b: Pair(a: 'a', b: 2.5)))
+    show(Box1(value: Sq(n: 3)))
+    show(Box1(value: 3))
+}
+//> <1 x> <1 x>
+//> <[1] <a 2.5>> <[1] <a 2.5>>
+//> area 9 area 9
+//> Box1(value: 3) Box1(value: 3)
+
+=== the_collections
+--- main.kr
+import { BTreeMap, Deque, Set } from "std/collections"
+
+struct Point { x: int }
+
+impl Debug for Point {
+    fn string(&self) -> str { return f"p{self.x}" }
+}
+
+struct Holder { names: Set[str], waiting: Deque[Point] }
+
+fn main() {
+    let empty: Set[int] = Set.new()
+    print(empty, Set.of(&[7]), f"{Set.of(&["a"])}")
+    let mut queue: Deque[Point] = Deque.new()
+    for i in 0..5 { queue.push_back(Point(x: i)) }
+    let first = queue.pop_front()
+    queue.push_back(Point(x: 9))
+    print(queue, first)
+    let mut map: BTreeMap[int, str] = BTreeMap.new()
+    print(map)
+    for i in 0..4 { map.insert(3 - i, f"v{i}") }
+    print(map, map.string().len())
+    print(Holder(names: Set.of(&["a\"b".string()]), waiting: queue))
+    let mut maybe: BTreeMap[str, int?] = BTreeMap.new()
+    maybe.insert(str("a"), none)
+    maybe.insert(str("b"), 2)
+    print([maybe])
+}
+//> {} {7} {"a"}
+//> [p1, p2, p3, p4, p9] p0
+//> {}
+//> {0: "v3", 1: "v2", 2: "v1", 3: "v0"} 36
+//> Holder(names: {"a\"b"}, waiting: [p1, p2, p3, p4, p9])
+//> [{"a": none, "b": 2}]
+
+=== a_close_that_prints_comes_first
+--- main.kr
+struct Note { text: &str
+
+    auto fn close(self) { print("closed", self.text) }
+}
+
+struct Page { n: int }
+
+impl Debug for Page {
+    fn string(&self) -> str {
+        let note = Note(text: "a note")
+        return f"page {self.n} with {note.text}"
+    }
+}
+
+fn main() {
+    print(Page(n: 1))
+    print(f"{Page(n: 2)}")
+}
+//> closed a note
+//> page 1 with a note
+//> closed a note
+//> page 2 with a note
+
+=== a_text_in_itself
+--- main.kr
+struct Log { text: str, n: int }
+
+impl Debug for Log {
+    fn string(&self) -> str { return f"[{self.text}]" }
+}
+
+fn main() {
+    let mut log = Log(text: str("abc"), n: 1)
+    for _ in 0..3 { log.text.push_str(&f"{log}") }
+    print(log.text)
+}
+//> abc[abc][abc[abc]][abc[abc][abc[abc]]]
+
+=== a_string_that_crashes
+--- main.kr
+import "std/sync"
+
+struct Bad { n: int, name: str }
+
+impl Debug for Bad {
+    fn string(&self) -> str {
+        let half = f"half of {self.name}"
+        return f"{self.name}: {half} {100 / self.n}"
+    }
+}
+
+struct Slow { n: int, name: str }
+
+impl Debug for Slow {
+    fn string(&self) -> str {
+        let mut out = str("a text of its own ")
+        out.push_str(f"{100 / self.n}")
+        return out
+    }
+}
+
+struct Pair { a: Bad, b: Slow }
+
+fn bad(n: int) -> Bad { return Bad(n: n, name: str("a long enough name")) }
+
+fn slow(n: int) -> Slow { return Slow(n: n, name: str("another long enough name")) }
+
+fn in_print(_n: int) -> int { print(f"first {1}", [bad(5), bad(0)], "after"); return 1 }
+
+fn in_text(_n: int) -> int {
+    let text = f"text {bad(4)} {[slow(0)]}"
+    print(text)
+    return 1
+}
+
+fn in_push(_n: int) -> int {
+    let mut out = str("start")
+    out.push_str(f"{Pair(a: bad(2), b: slow(0))}")
+    print(out)
+    return 1
+}
+
+fn by_hand(_n: int) -> int { print(slow(0).string().len()); return 1 }
+
+fn in_map(_n: int) -> int { print(["key": bad(0)]); return 1 }
+
+fn main() {
+    for job in [in_print, in_text, in_push, by_hand, in_map] {
+        let found = sync.catch_panic(job, 1)
+        print(found.is_some())
+    }
+    print(bad(1), slow(1))
+}
+//> false
+//> false
+//> false
+//> false
+//> false
+//> a long enough name: half of a long enough name 100 a text of its own 100
+
+=== a_copy_of_a_module_of_the_library
+--- main.kr
+import { Set } from "collections"
+
+fn main() {
+    let set = Set(first: 1, second: str("a"))
+    print(set, [set.copy()], f"{set}")
+}
+--- collections/set.kr
+import { show, show_item, shown } from "std/traits"
+
+pub struct Set {
+    pub first: int
+    pub second: str
+}
+
+impl Debug for Set {
+    fn string(&self) -> str {
+        show("{")
+        show_item(&self.first)
+        show(", ")
+        show_item(&self.second)
+        show("}")
+        return shown()
+    }
+}
+//> {1, "a"} [{1, "a"}] {1, "a"}
+
+=== two_strings_without_a_mistake
+--- main.kr
+trait Named { fn string(&self) -> str }
+
+impl Named for int { fn string(&self) -> str { return str("a number") } }
+
+struct Dog { n: int }
+
+impl Named for Dog { fn string(&self) -> str { return str("a dog") } }
+
+fn helper[T](x: &T) { print(x.string()) }
+
+fn shown[T: Debug](x: &T) { helper(x) }
+
+fn named[T: Named](x: &T) { print(x.string(), x) }
+
+fn main() {
+    helper(&5)
+    helper(&Dog(n: 1))
+    shown(&5)
+    named(&5)
+    named(&Dog(n: 1))
+}
+//> 5
+//> a dog
+//> 5
+//> a number 5
+//> a dog Dog(n: 1)
+
+=== no_address_in_a_text
+--- main.kr
+import "std/sync"
+import { Mutex, Shared } from "std/sync"
+
+struct State { count: Mutex[int], name: str, config: Shared[[str]], maybe: Shared[int?] }
+
+// Showing it doesn't wait for the lock.
+fn see(n: &mut int, m: Mutex[int]) { print(m, "while it is locked", *n) }
+
+fn main() {
+    let m = Mutex.new(5)
+    print(m, f"{m}", m.string(), [Mutex.new(str("secret"))])
+    m.update_with(m.clone_handle(), see)
+    print(State(count: Mutex.new(1), name: str("a"), config: Shared.new([str("x")]), maybe: Shared.new(none)))
+    print(Shared.new(str("a text")), Shared.new(Shared.new(7)))
+    print(sync.channel[int](3))
+}
+//> Mutex(..) Mutex(..) Mutex(..) [Mutex(..)]
+//> Mutex(..) while it is locked 5
+//> State(count: Mutex(..), name: "a", config: ["x"], maybe: none)
+//> "a text" 7
+//> Channel(sender: Sender(..), receiver: Receiver(..))
+
+=== functions_in_a_text
+--- main.kr
+struct Route { path: str, handler: fn(int) -> int, more: [fn(int) -> int], last: (fn(int) -> int)? }
+
+impl Debug for Route {
+    fn string(&self) -> str { return f"{self.path} {self.handler} {self.more}" }
+}
+
+fn double(n: int) -> int { return n * 2 }
+
+fn generic[T](x: T) -> str { return f"{x} {x.string()} {[&x]}" }
+
+fn main() {
+    let g = double
+    let p = &g
+    print(g, f"{g}", f"{p}", g.string(), p.string())
+    print(f"a{g}b{double}c", f"{g}".len())
+    print(generic(g), generic(p))
+    let mut text = str("t")
+    text.push_str(f"{g}, ")
+    text.push_str(f"{text.len()}{g}{text.len()}")
+    print(text)
+    let route = Route(path: str("/"), handler: double, more: [double, double], last: double)
+    print(route, f"{route}", f"{route.handler}", f"{route.last else double}")
+}
+//> <fn> <fn> <fn> <fn> <fn>
+//> a<fn>b<fn>c 4
+//> <fn> <fn> [<fn>] <fn> <fn> [<fn>]
+//> t<fn>, 7<fn>7
+//> / <fn> [<fn>, <fn>] / <fn> [<fn>, <fn>] <fn> <fn>

@@ -29,6 +29,7 @@ const SYNC_TEST: &str = include_str!("../../scripts/runtime/sync_test.c");
 const TASKS_TEST: &str = include_str!("../../scripts/runtime/tasks_test.c");
 const CRASH_TEST: &str = include_str!("../../scripts/runtime/crash_test.c");
 const CRASH_ONE_TEST: &str = include_str!("../../scripts/runtime/crash_one_test.c");
+const CALLS_TEST: &str = include_str!("../../scripts/runtime/calls_test.c");
 const NET_TEST: &str = include_str!("../../scripts/runtime/net_test.c");
 const SQLITE_TEST: &str = include_str!("../../scripts/runtime/sqlite_test.c");
 const COMPRESS_TEST: &str = include_str!("../../scripts/runtime/compress_test.c");
@@ -1333,6 +1334,24 @@ fn a_crash_closes_everything_in_a_program_with_one_catch() {
                     (Some(0), "closed 2 and 1\n"),
                     "{level}"
                 );
+            });
+        }
+    });
+}
+
+/// The list of functions that led to a crash, from tables written by hand. Many damaged ones may
+/// not make the program read anything else.
+#[test]
+fn the_list_of_calls_reads_only_its_table() {
+    let dir = &TempDir::new("calls");
+    // On Linux, what finds the way back is only for programs that clean up after a crash.
+    let quiet = "-Wno-unused-function";
+    std::thread::scope(|s| {
+        for (name, flags) in [("fast", &["-O3"][..]), ("small", &["-Oz"]), ("checked", SANITIZE)] {
+            s.spawn(move || {
+                let bin = &dir.build(name, CALLS_TEST, &[flags, &[quiet]].concat());
+                let (code, out, errors) = outcome(&mut Command::new(bin), b"");
+                assert_eq!((code, out.as_str()), (Some(0), "ok\n"), "{name}: {errors}");
             });
         }
     });

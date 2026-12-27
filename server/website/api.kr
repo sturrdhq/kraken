@@ -1,11 +1,16 @@
 import { Request, Response, Status } from "std/http"
-import { Json, Member, parse } from "std/json"
+import { Json, Member } from "std/json"
+import "std/json"
 
 const MOST_BYTES: usize = 65536
 
 const MOST_LINES: usize = 5000
 
-fn read_json(request: &Request) -> Json fails Response {
+/// What a visitor sends. It is read without a tree of `Json` values, because that needs up to 40 times the memory of
+/// the text.
+struct Sent { file: str, code: str, ttl: int? }
+
+fn read_sent(request: &Request) -> Sent fails Response {
     let kinds = request.headers.all("content-type")
     if kinds.len() != 1 || kinds[0].split(";")[0].trim().to_lower() != "application/json" {
         fail api_error(Status.UnsupportedMediaType, "the content type has to be application/json")
@@ -13,29 +18,23 @@ fn read_json(request: &Request) -> Json fails Response {
     let text = request.text() else {
         fail api_error(Status.BadRequest, "the text isn't valid UTF-8")
     }
-    return parse(&text) else _ { fail api_error(Status.BadRequest, "this isn't valid JSON") }
+    return json.parse(&text) else err { fail api_error(Status.BadRequest, &err.to_text()) }
 }
 
-fn read_program(json: &Json) -> Program fails Response {
-    let file = text_in(json, "file") else {
-        fail api_error(Status.BadRequest, "`file` has to be a text")
-    }
-    let code = text_in(json, "code") else {
-        fail api_error(Status.BadRequest, "`code` has to be a text")
-    }
-    if !is_file_name(file) {
+fn read_program(sent: Sent) -> Program fails Response {
+    let file = sent.file
+    let code = sent.code
+    if !is_file_name(&file) {
         fail api_error(Status.BadRequest, "`file` has to be a simple name such as main.kr")
     }
-    let counted = code.ends_with("\n") ? code[0..code.len() - 1] : code
+    if code.contains("\0") {
+        fail api_error(Status.BadRequest, "`code` has a zero byte in it")
+    }
+    let counted = code.ends_with("\n") ? code[0..code.len() - 1] : code[0..code.len()]
     if counted.len() > MOST_BYTES || counted.split("\n").len() > MOST_LINES {
         fail api_error(Status.ContentTooLarge, "the program is too long")
     }
-    return Program(file: str(file), code: str(code))
-}
-
-fn text_in(json: &Json, name: &str) -> &str? from json {
-    let value = json.get(name) else { return none }
-    return value.as_str()
+    return Program(file: file, code: code)
 }
 
 fn is_file_name(name: &str) -> bool {

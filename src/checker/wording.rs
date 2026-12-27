@@ -6,7 +6,7 @@ use super::*;
 use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
 use crate::names::{IN_MODULE, module_of};
-use crate::types::{SigPlaces, TraitDef, built_in_members};
+use crate::types::{IntType, SigPlaces, TraitDef, built_in_members};
 
 /// A name that can be used, and where it is declared. Something built in has no place.
 pub(super) type Known<'n> = (&'n str, Span);
@@ -64,8 +64,16 @@ pub(super) fn listed(names: &[&str]) -> String {
     }
 }
 
-/// How to make two numbers fit together, if they are of different types.
+/// How to make two values fit together, if their types are different.
 pub(super) fn how_to_fit(a: &Type, b: &Type) -> Option<&'static str> {
+    if a.behind_pointers() == b.behind_pointers() && a.behind_pointers().is_numeric() {
+        let is_pointer = |ty: &Type| matches!(ty, Type::Ref { .. });
+        return match (is_pointer(a), is_pointer(b)) {
+            (true, true) => Some("read the values behind the pointers with `*`"),
+            (false, false) => None,
+            _ => Some("read the value behind the pointer with `*`"),
+        };
+    }
     (a.is_numeric() && b.is_numeric() && a != b).then_some("convert one side explicitly with `as`")
 }
 
@@ -95,7 +103,8 @@ pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> 
         Type::Int(_) => &[On::UnsignedInt, On::Int],
         _ => &[],
     };
-    METHODS.iter().filter(move |m| m.on == On::Any || on.contains(&m.on)).map(|m| m.name)
+    let on_all: &[On] = if on == [On::Optional] { &[On::Any] } else { &[On::Any, On::Value] };
+    METHODS.iter().filter(move |m| on_all.contains(&m.on) || on.contains(&m.on)).map(|m| m.name)
 }
 
 /// True if the language gives the built-in type `owner` something with this name: a constant such as `int.max`, a
@@ -194,7 +203,7 @@ impl<'a> FnChecker<'a> {
 
     /// True for a type parameter without a limit. Only the versions for actual types tell what it has, so nobody sees
     /// an error about the parameter itself, and it needs no help. Finding similar names takes long in a large program.
-    fn is_open_param(&self, name: &str) -> bool {
+    pub(super) fn is_open_param(&self, name: &str) -> bool {
         self.registry.stand_ins.contains(name) && !self.registry.limited.contains(name)
     }
 
@@ -231,12 +240,13 @@ impl<'a> FnChecker<'a> {
         found.with_label(def.span, "the trait is defined here").with_help(help)
     }
 
-    /// The help for programs from before a channel had two ends, where `c.send(1)` was right.
-    pub(super) fn end_of_channel(&self, ty: &Type, channel: &Expr, method: &Ident) -> Option<String> {
+    /// The help for programs from before a change of the library, where this call was right. `CHANGELOG.md` has these
+    /// changes.
+    pub(super) fn form_since_change(&self, ty: &Type, object: &Expr, method: &Ident) -> Option<String> {
         if self.registry.declared_name(TypeRegistry::named(ty)?) != "std/sync::Channel" {
             return None;
         }
-        let channel = simple_place(channel).unwrap_or_else(|| "c".to_string());
+        let channel = simple_place(object).unwrap_or_else(|| "c".to_string());
         let name = &method.name;
         let form = match name.as_str() {
             "send" | "try_send" | "send_timeout" => format!("`{channel}.sender.{name}(...)`"),
@@ -558,6 +568,42 @@ impl<'a> FnChecker<'a> {
         found.with_some_help(help)
     }
 
+    /// The same as `form_since_change`, for a value that had the right type before the change.
+    fn type_since_change(&self, expected: &Type, actual: &Type, value: Option<&Expr>) -> Option<String> {
+        let declared = |ty| TypeRegistry::named(ty).map(|name| self.registry.declared_name(name));
+        let bytes = Type::List(Box::new(Type::Int(IntType::U8)));
+        let part = Type::make_ref(false, bytes.clone());
+        let text = value.and_then(|value| value.behind_ref().unwrap_or(value).text_before_dot());
+        let shared = "many responses can share a body now";
+        Some(match (declared(expected), declared(actual)) {
+            (Some("std/sync::Channel"), Some("std/sync::Sender" | "std/sync::Receiver")) => {
+                format!("a channel has two ends now: the function can take `{actual}`")
+            }
+            (Some(end @ ("std/sync::Sender" | "std/sync::Receiver")), Some("std/sync::Channel")) => {
+                let end = if end.ends_with("Sender") { "sender" } else { "receiver" };
+                let and = if matches!(expected, Type::Ref { .. }) { "&" } else { "" };
+                let form = text.map_or(format!("take the `{end}` of it"), |text| format!("`{and}{text}.{end}`"));
+                format!("a channel has two ends now: {form}")
+            }
+            (Some("std/http::Body"), None) if *actual == bytes => {
+                let text = text.unwrap_or_else(|| "...".to_string());
+                format!("{shared}: `http.Body.Bytes(content: {text})`")
+            }
+            (Some("std/http::Body"), None) if *actual == part => match text {
+                Some(text) => format!("{shared}: `http.Body.Bytes(content: {text}.copy())`"),
+                None => format!("{shared}: `http.Body.Bytes(content: ...)` with a `.copy()` of the bytes"),
+            },
+            (None, Some("std/http::Body")) if *expected == part || *expected == bytes => {
+                let form = if *expected == part { ".bytes()" } else { ".bytes().copy()" };
+                match text {
+                    Some(text) => format!("{shared}: `{text}{form}`"),
+                    None => format!("{shared}, and `{form}` gives what is in it"),
+                }
+            }
+            _ => return None,
+        })
+    }
+
     /// How to turn a value into one of the type that is expected, if there is a short way.
     fn conversion(&self, expected: &Type, actual: &ExprInfo, value: Option<&Expr>, wanted: Wanted) -> Option<String> {
         if *expected == Type::Str && actual.ty == Type::StrView {
@@ -573,6 +619,9 @@ impl<'a> FnChecker<'a> {
         }
         if expected.is_numeric() && actual.ty.is_numeric() {
             return Some(format!("convert explicitly with `as {expected}`"));
+        }
+        if let Some(help) = self.type_since_change(expected, &actual.ty, value) {
+            return Some(help);
         }
         if is_json(&actual.ty) && json::problem(self.registry, expected, Way::Read, self.limits).is_none() {
             let help = "say the type where the text is read, and it becomes that: `let value: ";

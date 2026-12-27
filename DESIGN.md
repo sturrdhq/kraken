@@ -133,6 +133,16 @@ let id = when event {
 }
 ```
 
+A `when` over text takes a `str` as well as a `&str`. It only reads the text, so there is no `&` to write, and the variable can be used afterwards:
+
+```kraken
+when args[1] {
+    "show" { show() }
+    "add" | "new" { add() }
+    _ { help() }
+}
+```
+
 - It works for numbers, text, characters, `bool` and enums, also with a line break around the `|`.
 - If one side names a field, every side needs the same names with the same types.
 - The same value can't be there twice, and `_` stands alone, because it matches everything.
@@ -263,6 +273,7 @@ Every method works on a `str`, a `&str`, and pointers to them. Only `push` and `
 | `s.trim() -> &str` | The text without the white space at both ends, without copying. White space is what Unicode says, as in Rust, so also a no-break space. |
 | `s.lines() -> [&str]`, `s.split(separator: &str) -> [&str]` | All parts, without copying the text. `lines` leaves out each `\n` and one `\r` before it. It also leaves out one `\r` at the very end of the text, where no `\n` follows. |
 | `s.contains(text: &str)`, `s.starts_with(text: &str)`, `s.ends_with(text: &str)` | `bool` |
+| `s.strip_prefix(text: &str)`, `s.strip_suffix(text: &str)` | `&str?` with the rest of `s`, without copying it. `none` if `s` does not start or end with it |
 | `s.find(text: &str) -> usize?` | The byte where `text` first starts, or `none`. It is always safe to cut there. |
 | `s.replace(from: &str, to: &str) -> str`, `s.to_lower() -> str`, `s.to_upper() -> str` | New text. The last two only change `a` to `z` and `A` to `Z`. |
 | `s.parse_int() -> int?`, `s.parse_float() -> float?` | The number, or `none`. All of the text has to be the number: no spaces, no `_`. `parse_float` also gives `none` for `inf`, for `nan` and for a number that is too large, such as `1e400`, so a number from outside never becomes NaN or infinity unnoticed. |
@@ -298,8 +309,8 @@ let json = f"{{\"port\": {port}}}"        // `{{` and `}}` are the braces themse
 log(f"listening on {port}")               // for a parameter that is a `&str`
 ```
 
-- **Any expression** can go between the braces, on the same line: `{user.name}`, `{total(&xs)}`, `{try read()}`. A ternary needs parentheses, because of its `:`: `{(n == 1 ? "file" : "files")}`.
-- **Numbers, `bool`, `char` and text** can be shown, and pointers to them, exactly as `print` writes them. Anything else is an error: `` cannot put `User` in formatted text ``. An optional needs its `else` first: `{port else 80}`.
+- **Any expression** can go between the braces, on the same line: `{user.name}`, `{total(&xs)}`, `{try read()}`. A ternary too: `{n == 1 ? "file" : "files"}`.
+- **Every value can be shown,** and a pointer to it, exactly as `print` writes it: `User(name: "Ada", age: 36)`, `[1, 2]`. Texts and characters have quotes when they are inside of something else. A type can have a text of its own (Section "An own text for a type"). Only an optional is an error, because it needs its `else` first: `{port else 80}`.
 - **The values are only read,** from left to right, so `name` still has its value afterwards. As in `print`, a later value can't change an earlier one: `f"{s} {change(&mut s)}"` is refused.
 - **As an argument for a `&str`,** `log(f"...")` is short for `log(&f"...")`. The text is freed at the end of the statement, so a function can't return it as a `&str`, and `let s: &str = f"..."` is an error. Write `let s = f"..."`.
 - **Behind a text that is there already,** use `out.push_str(f"{name},")`. That writes the values right into `out` and makes no text in between.
@@ -490,7 +501,7 @@ fn latest[T: Record](first: T, lines: &[str]) -> T fails str {
 - **In an `impl`, `Self` is just a short name for its type.** `Self(day: 1)`, `Self.parse(..)` and `Self.Red` work too. Outside of a trait and an `impl` it stands for nothing.
 - **A `Self` that a function gives holds no pointer to what it was made from,** unless the trait says so. With `fn parse(line: &str) -> Self`, the line can go away afterwards, whatever type it is. So an `impl` for a type that keeps a part of the line is an error. If types should be able to do that, the trait says `-> Self from line`. Pointers that were in another `Self` before, as in `fn merge(self, other: Self) -> Self`, need no `from`.
 - **`T.fields()` with `T: Codable` is an error,** because a type also has `Codable` without an `impl`, and then it has no such function.
-- **Functions in a trait can have type parameters:** `fn write_to[W: Sink](&self, out: &mut W)`. In an `impl` they can have other names, and fewer limits, but no other ones.
+- **Functions in a trait can have type parameters:** `fn write_to[W: Sink](&self, out: &mut W)`. In an `impl` they can have other names, and fewer limits, but no other ones. The limits of the trait also count for a function of an `impl` that doesn't repeat them, so a call that doesn't fit them is an error (E0277 in Rust).
 
 #### Limits (`[T: Shape]`)
 
@@ -517,14 +528,43 @@ impl Shape for Pair[T: Shape] {
 - **With a limit, `T` has the functions of its traits and nothing else.** A field, `+` or a function that no trait has is an error in the generic code itself, also if nobody calls it. What works for every type still works: moving, borrowing, storing, `==`, `.copy()` and printing. Such a `T` can't be the key of a map yet, because no trait says that.
 - **The limit goes along into functions without one.** `fn plus[U](u: U) -> U { return u + u }` can be called with a number. In `fn f[T: Shape](x: T) -> T`, the call `plus(x)` is an error, because `Shape` has no `+`. `area_of(x)` is right if `area_of` only uses `area`. So a `T: Shape` can go into a `Deque` and through `sort_by`, but not into a `Set` or through `sort`.
 - **`T: Codable`** is for every type that JSON can read and write, also without an `impl`. Only with this limit can `json.stringify` and `json.parse` be used for a `T` that has limits.
-- **Without a limit nothing changes.** `fn larger[T](a: T, b: T) -> T` can use anything, and each type that it is called with has to have it. If a type has its own `name` and another one from an `impl`, `x.name()` is the own one there. A function with `T: Named` can't lead such a type into it, because the same `x.name()` would mean two things then: that call is an error, and `Named.name(x)` or a limit in the helper says which one is meant.
+- **Without a limit nothing changes.** `fn larger[T](a: T, b: T) -> T` can use anything, and each type that it is called with has to have it. If a type has its own `name` and another one from an `impl`, `x.name()` is the own one there. A function with `T: Named` can't lead such a type into it, because the same `x.name()` would mean two things then: that call is an error, and `Named.name(x)` or a limit in the helper says which one is meant. The same goes for a field `name` that holds a function, for a `name` of another trait, and for `string`, which every type has.
 - **The function always comes from the trait.** If `T` has the limit `Shape`, then `x.area()` is the one from `impl Shape`, even if the type has another function `area`, and `x.len()` is the one from the trait for a `str` too.
 - **Several traits** go with a `+`. If two of them have the same function, `Shape.area(x)` says which one is meant.
 - **As a function value,** `T.area` or `Circle.area` is the one of that type. `Shape.area` works too, where the type of the function is known: with `f: fn(&Circle) -> float`, `apply(Shape.area)` means the one of `Circle`. So both functions can be written if a type has its own `area` as well.
 - **A pointer doesn't have the traits of its value.** `total(&[&circle])` is an error, because its `T` would be `&Circle`.
 - **`impl Shape for Pair[T: Shape]`** gives the trait only to a `Pair` of types that have it. A `Pair[str]` can still be used for everything else.
 
-Left for later: type parameters on a trait, and traits for `==`, `print` and loops.
+#### An own text for a type (`impl Debug`)
+
+`print(x)` and `f"{x}"` show the name of a type and its fields. An `impl Debug` changes that, and every file knows this trait without an import:
+
+```kraken
+struct Point { x: int, y: int }
+
+impl Debug for Point {
+    fn string(&self) -> str { return f"{self.x}/{self.y}" }
+}
+
+struct Line { from_: Point, to: Point }
+
+fn main() {
+    let p = Point(x: 1, y: 2)
+    print(p, f"at {p}", [p.copy()])                       // 1/2 at 1/2 [1/2]
+    print(Line(from_: p.copy(), to: Point(x: 3, y: 4)))   // Line(from_: 1/2, to: 3/4)
+    print(p.string().len(), 5.string())                   // 3 5
+}
+```
+
+- **It counts wherever the value is shown:** in a list, a map, an optional, a field of another type, and in generic code.
+- **No text is made in between.** The parts of `return f"..."` go right into the text that `print` or `f"..."` is making. This also works behind an `if`, `when`, or a ternary. If a `string` makes its text in another way, such as with `push_str`, that text is made first and then copied. Large values are printed in pieces, so a list with a million values is never in memory as a text. If a `string` crashes in the middle of a `print`, the pieces before it are shown, but not the last up to 4 KB. A line below that size isn't shown at all.
+- **Every type has `string()`,** also without an `impl`: `x.string()` is the same text as `f"{x}"`. An optional doesn't, like in `f"..."`. A function `string` that a type has without an `impl` has nothing to do with `print`.
+- **`T: Debug`** is for every type. A `T` with other limits can be printed too, as every value can.
+- **Numbers, `bool`, `char`, texts, lists and maps** can't have an own `impl Debug`: `` `int` already has the trait `Debug` ``.
+- **Showing `self` in its own `string` is an error,** because it would call itself forever. A tree that shows its kids is fine. One that is deeper than the stack ends with the message `stack overflow`, like every function that calls itself too often.
+- **`Set` shows `{1, 2}`,** `Deque` shows `[1, 2]`, and `BTreeMap` shows `{1: "a", 2: "b"}`. A `Mutex` shows `Mutex(..)` and doesn't wait for its lock, and a `Shared` shows its value.
+
+Left for later: type parameters on a trait, and traits for `==`, `<`, map keys and loops.
 
 ### Where a Borrow Comes From (`from`)
 When a function returns a borrow, the caller has to know what it points into, so that those values stay locked and alive. Kraken assumes the safest answer unless the signature says more:
@@ -685,7 +725,7 @@ fn main() {
 
 - **The type.** `fn(int, &str) -> bool fails str`. The parameters can have names, which don't change the type. `?`, `fails` and `from` belong to the nearest function type, so an optional function is `(fn(int) -> int)?`.
 - **What can be a value:** a function, `shapes.area` from another module, `User.new`, and a method. `User.is_empty` is a `fn(&User) -> bool`. A generic function needs its types: `first[int]`, or just `first` where the expected type decides. Built-in functions, enum variants and `main` can only be called. There are no functions without a name, and a function value can't bring variables along.
-- **It holds no data.** It is copied like a number and holds no borrow. Functions can't be compared with `==`. `print` shows the type: `<fn(i64) -> i64>`.
+- **It holds no data.** It is copied like a number and holds no borrow. Functions can't be compared with `==`. `print` and formatted text show `<fn>`.
 - **Calling.** Every expression that gives a function can be called: `f(2)`, `handlers[i](&req)`, `route.handler(&req)`, `pick("x")(2)`. The arguments have no names. The function is read before the arguments. An optional one has to be unwrapped first.
 - **Names.** If a type has a method and a field with the same name, `r.name(...)` calls the method and `let f = r.name` reads the field. A variable hides a function with the same name, also in a call.
 
@@ -746,15 +786,23 @@ let user = maybe else default_user     // unwraps `User?` -> `User`
 
 ### Panics
 
-Some mistakes can't be handled in a sensible way where they happen. The code stops there, and this is a panic. The message says what went wrong and where:
+Some mistakes can't be handled in a sensible way where they happen. The code stops there, and this is a panic. The message says what went wrong, where, and which functions led there:
 
 ```
 kraken panic: list index out of bounds: index 5, len 2
   --> src/main.kr:14:9
+     in total
+     called by receipt at src/main.kr:21:12
+     called by main at src/main.kr:30:5
 ```
 
 - **What can panic:** an index or a range outside its list, array or text, `m[key]` with a key that isn't in the map, `insert` and `swap` outside the list, a division by zero, `clamp` with `low` above `high`, and a failed `assert`. With `--debug`, an integer `+`, `-`, `*` or `-x` whose result doesn't fit panics too, and so does a shift by a negative number or by as many bits as the type has. With `--release` the result wraps, and `x << 8` is `x << 0` for a `u8`.
 - **The place** is the index, the operator, the range, the condition of the `assert` or the name of the method, so it is clear which one it was on a line with several. In a project, the name of the file starts from the folder of the project. A file of the standard library starts with `std/`.
+- **The functions** are listed in debug and in release, without a flag or a variable to set. The list ends with `main`, or with the function that the task began with. If more than 32 calls led there, the ones in the middle are only counted, and a call that repeats itself is one line with `(500 times)`.
+  - In release, a function can be missing if the call was the last thing that it did. `clang` can then jump to the other function, and nothing remembers the way.
+  - A `close` that runs by itself at the end of a block is not a call in the source, so that line has no place.
+  - The list needs no memory, so it also works if there is none left or if the stack is full.
+  - While nothing panics, it costs no time: the machine code is the same with and without it. The program has a table with the places of the calls and about 3.5 KB of code to read it.
 - **Before the message**, everything that the program has printed comes out.
 - **In a task** (`sync.spawn`, `sync.spawn_os` or `park`), only that task ends. Everything it owns closes, from the innermost function outwards. All other tasks go on. This is safe, because no other task can reach what the task owns. `wait_all` counts the task as ended.
 - **The whole program ends**, and nothing closes, if the panic is in `main` outside of any task and of `catch_panic`, while the task holds a `Mutex`, or in a `close` that runs by itself. The same happens if there is no memory left or the stack is full. The value in a `Mutex` could be half changed, and a list could be half closed.
@@ -785,7 +833,7 @@ fn main() {
 }
 ```
 
-- **Which types.** Structs, lists, maps, arrays, optionals, text, `char`, `bool`, every number and `Json`, in any combination, and `Set`, `Deque` and `BTreeMap` from `std/collections`. The key of a map is a `str` or a whole number. A type that has no JSON is an error when compiling, and the error names the field: functions, `Mutex`, C pointers, `T??`, and for now an enum without its own `encode` and `decode`. A `&str` or another pointer can be written, but not read.
+- **Which types.** Structs, enums, lists, maps, arrays, optionals, text, `char`, `bool`, every number and `Json`, in any combination, and `Set`, `Deque` and `BTreeMap` from `std/collections`. The key of a map is a `str` or a whole number. A type that has no JSON is an error when compiling, and the error names the field: functions, `Mutex`, C pointers and `T??`. A `&str` or another pointer can be written, but not read.
 - **Without a type**, as in `let value = json.parse(text) else { return }`, the result is a `Json`, which can hold everything.
 - **`none` for any mistake.** In a function that gives a `User?`, that is `return json.parse(text) else { return none }`. A plain `else` never comes after an optional of a call that can fail, so the type here is `User`, and `null` is a mistake too. After `try` or `else err`, the type is `User?`, and `null` gives `none`. That is also so for a `Json?`; it used to be a `Json` with `null` in it.
 - **Reading is strict.** Names have to be the same to the letter. A field that is missing is an error, unless its type is a `T?`. Then it is `none`, and so is `null`. The same name twice is an error, also in a map. Members that the struct doesn't have are skipped, but they have to be right JSON too. `7.0` is a whole number, and `7.5` isn't. A number that doesn't fit in the type is an error.
@@ -794,6 +842,40 @@ fn main() {
 - **Private fields.** JSON shows and sets every field. So it only works where the program could also write `User(..)` itself, or in a generic function that is called from there. A private field that `fields()` names is open to every module (see below).
 - **Levels.** Text can have at most 128 arrays and objects inside each other. A struct that contains itself can be written up to 5,000 levels deep; more is a panic.
 - **What it costs.** The compiler writes a function for each type that is read or written, so nothing about the type has to be found out while the program runs. Types that never become JSON add nothing.
+
+**Enums.** If none of the variants has values, the enum is a text. As soon as one has values, every variant is an object with `type`:
+
+```kraken
+import "std/json"
+
+enum Light { Red, Green }
+
+enum Shape {
+    Circle(r: float)
+    Num(int)
+    Pair(int, str)
+    Empty
+}
+
+fn main() {
+    let all = [Shape.Circle(r: 1.5), Shape.Num(5), Shape.Pair(1, str("a")), Shape.Empty]
+    print(json.stringify(&all), json.stringify(&Light.Red))
+}
+```
+
+| In the program | In JSON |
+|---|---|
+| `Light.Red` | `"Red"` |
+| `Shape.Circle(r: 1.5)` | `{"type":"Circle","r":1.5}` |
+| `Shape.Num(5)` | `{"type":"Num","value":5}` |
+| `Shape.Pair(1, str("a"))` | `{"type":"Pair","value":[1,"a"]}` |
+| `Shape.Empty` | `{"type":"Empty"}` |
+
+- **Reading takes both forms for every enum.** `"Red"` is the same as `{"type":"Red"}`. So a program can still read what it stored before a variant got its first value.
+- **`type` can stand anywhere** in the object. `stringify` writes it first, and then it is read in one go. Anywhere else, reading looks for it first, which takes about half as long again.
+- **Everything else is as in a struct**: a missing value is only right for a `T?`, other members are skipped, and the same name twice is an error. So is a name that no variant has: `shapes[2].type: expected `Circle`, `Num`, `Pair` or `Empty`, found "Line"`.
+- **Another name for a variant** goes into `fields()`, as for a struct (see below): `"Circle": [Field.Name("circle")]`. A variant can't have the other flags, and the values inside of one always have their own names.
+- **A value called `type`** can't be in a variant, because that name is taken. The error comes when the program is compiled. For any other form, such as `kind` instead of `type`, an enum can have its own `encode` and `decode`.
 
 **Other names, and fields that aren't always written.** An `impl Codable` says what is different, and only for the fields that need it:
 
@@ -997,8 +1079,8 @@ pub struct User {
 - A `pub` item can't show a private type in its parameters, result, `fails`, `pub` fields or variants.
 - Generic code follows the rules of the module it is written in. If a library function reads `x.name` and `T` is your `User`, then `name` has to be `pub`.
 
-Two limits, until a `kraken.toml` can say which folder is the top folder:
-- In a library without a `main.kr` above it, every file you check is in the top folder, so it doesn't see the other files in its folder.
+**The top folder** is the nearest one above with a `main.kr`, or the folder of `entry` in the nearest `kraken.toml`. Two limits:
+- In a library with neither of them, every file you check is in the top folder, so it doesn't see the other files in its folder.
 - A file with its own `fn main` is always a program by itself, with its own folder as the top folder. In an imported module, `main` is an ordinary private function.
 
 ---
@@ -1269,7 +1351,7 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 3. **Copy propagation**: A struct or container supports `.copy()` if all of its fields do. Exclusive `&mut T` and types that close themselves cannot be `.copy()`-ed. In generic code, `x.copy()` on a `T` gives a `T`: for `&str` that is the same `&str`, with everything it borrows.
 4. **Every version is checked**: `Stack[&str]` gets the full borrow, move and copy checks with `&str` in place of `T`, exactly as if it was written by hand. A `from` that can't apply to a type is left out for that version.
 5. **The generic code is also checked by itself**, even if nobody uses it. `T` is replaced by a stand-in type that can be copied, once holding a borrow and once not. The first is the strictest case for `from`, so a missing `from` is reported before a caller runs into it. The second finds moves and borrows that are wrong for every type. A `from` that no type could need is refused here.
-6. **No endless versions**: A function or type that would need a new version of itself forever, such as `fn grow[T](x: T) { grow([x]) }`, is an error. The limits are 48 types inside each other and 2,000 versions of one declaration.
+6. **No endless versions**: A function or type that would need a new version of itself forever, such as `fn grow[T](x: T) { grow([x]) }`, is an error. The limits are 48 types inside each other, and 2,000 bytes for the name of one version, such as `Stack[Pair[i64, str]]`. A program that does have an end can still be too large: 3,000 generic types that each have a field of the next one, or 200 MB of code for all versions together.
 
 ---
 
@@ -1492,8 +1574,17 @@ fn main() {
       |                  crash guards for tasks, fast size-class runtime allocator
       |                  --> clang -O3 --> Native binary
       |
-      +--> (Future v0.2: direct LLVM / Cranelift backend from Middle IR)
+      +--> (Later: direct LLVM / Cranelift backend from Middle IR)
 ```
+
+**The list of functions in a panic** comes from `clang` itself. It writes notes for debuggers into the object files (DWARF), also in release, and they change nothing in the machine code. `src/objects.rs` reads from them where each call ends, and through which functions `clang` has put into each other. `src/calls.rs` turns that into a small table in the program, and `src/runtime/calls.c` reads it after a crash. The notes themselves don't go into the program.
+
+### Version Numbers
+
+`kraken --version` prints `kraken 0.2.0 (d9cdaff0, 2026-12-27)`: the version in `Cargo.toml`, the last commit that changed the compiler, and the day of that commit. `kraken doctor`, the log of the language server and its `serverInfo` show the same. `CHANGELOG.md` says when the number goes up.
+- **Which commit.** The last one on this branch that changed `src`, `stdlib`, `build.rs` or the files of cargo. With changes that are in no commit, it is `(d9cdaff0 with changes, 2026-12-27)`. `cargo build` doesn't compile again only because of a new commit, so a compiler that was built just before its commit keeps the words `with changes`.
+- **Without git**, in a copy without its git folder, and as a part of another project, it is only `kraken 0.2.0`.
+- **What it costs.** A small macro in `src/version` asks git, and cargo runs a macro only when it compiles the compiler anyway: about 0.1 seconds each time. With a build script, one of two things would be wrong: it runs only for some changes and shows an old commit, or it runs after each edit and all of `tests/` is compiled again too. Rust leaves the commit out of its own builds while somebody works on the compiler, for the same reason.
 
 ### Concrete Performance Levers
 1. **Native code via `clang -O3`**: Full LLVM optimizer pipeline (inlining, DCE, register allocation, SIMD auto-vectorization). A program that never starts a task has no code for cleaning up after a panic, because the panic ends it.
@@ -1534,7 +1625,7 @@ These features are agreed on and scheduled in implementation order:
 - Left for later: `kraken.toml`, the standard library as `import "std/..."`, `import *`, and passing an import on to other modules.
 
 ### 9.6 Step 6 (In Progress): Formatted Text, Function Values, Automatic Closing
-- Done: `f"{name} is {age}"` (Section 3). Left for later: widths and digits, as in `{x:.2}`.
+- Done: `f"{name} is {age}"` (Section 3), also with digits as in `{x:.2}`, with zeros in front as in `{n:05}`, and in hexadecimal as in `{n:x}`. Left for later: a width with spaces.
 - Done: functions as values, such as `fn(&str) -> bool` (Section 4). Left for later: functions without a name.
 - Done: `auto fn close(self)` (Section 5.1). Left for later: closing in a fixed order inside types that contain themselves.
 - Done: loops over maps, text and your own iterators (Section 6), your own `equals` (Section 4), `str` compared with `&str`, optional methods through pointers, and `while true` as the end of a function.

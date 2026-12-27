@@ -17,13 +17,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cache;
+use crate::clang::clang;
+use crate::calls::{self, Known, Pieces, Table};
 use crate::c_code::CParts;
-use crate::codegen_c::{
-    self, PRINT_QUOTED_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name,
-};
+use crate::codegen_c::{self, SHOW_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name};
 use crate::diagnostics::{Failure, why};
 use crate::ir::IrModule;
-use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
+use crate::runtime::{KRAKEN_CALLS_C, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
+use crate::span::SourceFile;
 use crate::types::TypeRegistry;
 
 /// Minimum non-runtime function count before engaging sharded parallel compilation.
@@ -128,12 +129,9 @@ fn build_native_with_stats(
     cache_root_override: Option<&Path>,
 ) -> Result<BuildStats, String> {
     if !should_shard(module) {
-        let c_src = if test_mode {
-            codegen_c::emit_c_tests(module, registry, check_overflow)
-        } else {
-            codegen_c::emit_c_with_overflow(module, registry, check_overflow)
-        };
-        codegen_c::compile_c(&c_src, out_bin, release, werror, c_parts)?;
+        let (c_src, callers) = codegen_c::emit_program(module, registry, check_overflow, test_mode);
+        let known = Known { callers: &callers, sources: &module.sources };
+        codegen_c::compile_c(&c_src, out_bin, release, werror, c_parts, Some(known))?;
         return Ok(BuildStats {
             sharded: false,
             total_shards: 1,
@@ -159,7 +157,7 @@ fn build_native_with_stats(
         Some(root) => root.to_path_buf(),
         None => cache::folder()?,
     };
-    compile_sharded(&sharded, out_bin, release, werror, c_parts, &cache_root)
+    compile_sharded(&sharded, &module.sources, out_bin, release, werror, c_parts, &cache_root)
 }
 
 /// Says if generated C has the header for TLS, so the program needs [`cached_tls_library`].
@@ -226,6 +224,32 @@ pub(crate) fn cached_compress_object(cache_root: &Path) -> Result<PathBuf, Strin
     }
 }
 
+/// Says that a program shows the list of functions that led to a crash.
+pub(crate) const SHOWS_CALLS: &str = "-DKR_SHOWS_CALLS";
+
+/// The code for that, compiled once and then kept in the cache.
+pub(crate) fn cached_calls_object(cache_root: &Path, cleans_up: bool) -> Result<PathBuf, String> {
+    // `-mno-outline` costs 152 bytes. With it, a test can look for moved code in the whole program.
+    let mut flags = vec!["-std=c11", "-Oz", "-mno-outline"];
+    if cleans_up {
+        flags.extend(["-fexceptions", "-DKR_CLEANS_UP"]);
+    }
+    let mut key = Sha256::new();
+    // It is the same with any clang, and asking for the version would take longer than all else here.
+    for part in [CACHE_SCHEMA_VERSION].iter().chain(&flags) {
+        key.update(part.as_bytes());
+        key.update(b"\0");
+    }
+    key.update(KRAKEN_CALLS_C.as_bytes());
+    let object = cache_root.join(format!("calls-{}.o", bytes_to_hex(&key.finalize())));
+    if !cache::has(&object) {
+        let source = object.with_extension("c");
+        write_file_once(&source, KRAKEN_CALLS_C, "calls")?;
+        compile_c_to_cached_obj(&source, None, None, &flags, cache_root, &object, "calls")?;
+    }
+    Ok(object)
+}
+
 /// Calls `make` with a new folder and the file to write, if there is no `library` yet. Of several builds at the same
 /// time, only one makes it, and the others wait for it.
 fn make_tls_library_once(
@@ -270,6 +294,9 @@ fn make_tls_library_once(
 const DROP_UNUSED: &str =
     if cfg!(target_os = "macos") { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" };
 
+/// Leaves out what `calls::DESCRIBE` is for.
+const NO_DEBUG_INFO: &str = "-Wl,-S";
+
 /// On macOS, a program has a list of the names of all its functions for others, as a library has. Linux only does
 /// that when asked. This leaves the list empty. `-no_exported_symbols` does the same, but only since Xcode 14.
 const NO_NAMES: &[&str] =
@@ -279,7 +306,7 @@ const NO_NAMES: &[&str] =
 /// for functions of the program by their names. So a program with C parts keeps the list.
 pub(crate) fn release_link_flags(c_parts: &CParts) -> Vec<&'static str> {
     let no_names = if c_parts.is_empty() { NO_NAMES } else { &[] };
-    [&[DROP_UNUSED], no_names].concat()
+    [&[DROP_UNUSED, NO_DEBUG_INFO], no_names].concat()
 }
 
 /// For each file, so that the linker can drop single functions. On macOS it always can.
@@ -293,6 +320,18 @@ pub(crate) const APART: &[&str] =
 /// also out of loops, and each round then has two jumps more. Without that, the code of most programs changes by less
 /// than 1%. In small ones it can be 4% bigger.
 pub(crate) const FAST: [&str; 3] = ["-O3", "-fno-math-errno", "-mno-outline"];
+
+/// For a debugger, in a debug build. `calls.rs` reads version 4 too.
+pub(crate) const DEBUG: &str = "-gdwarf-4";
+
+/// On macOS, what a debugger needs stays in the object files. This puts it next to the program.
+pub(crate) fn keep_debug_info(program: &Path) -> Result<(), String> {
+    let mut to = program.as_os_str().to_owned();
+    to.push(".dSYM");
+    let out = Command::new("dsymutil").arg(program).arg("-o").arg(to).output();
+    let out = out.map_err(|err| format!("could not run `dsymutil`: {}", why(&err)))?;
+    if out.status.success() { Ok(()) } else { Err(format!("`dsymutil` failed:\n{}", String::from_utf8_lossy(&out.stderr))) }
+}
 
 /// For a program where a crash closes what its task owned.
 pub(crate) const CLEANS_UP_FLAGS: [&str; 1] = ["-fexceptions"];
@@ -308,9 +347,10 @@ fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'s
     if release {
         flags.extend(FAST);
         flags.extend(APART);
+        flags.extend(calls::DESCRIBE);
     } else {
         flags.push("-O0");
-        flags.push("-g");
+        flags.push(DEBUG);
     }
     if cleans_up {
         flags.extend(CLEANS_UP_FLAGS);
@@ -328,13 +368,14 @@ fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'
     } else {
         // Keep the shared runtime fast while retaining debug symbols in debug builds.
         flags.push("-O2");
-        flags.push("-g");
+        flags.push(DEBUG);
     }
     if cleans_up {
         flags.extend(CLEANS_UP_FLAGS);
     }
     #[cfg(target_os = "linux")]
     flags.push("-fstack-clash-protection");
+    flags.push(SHOWS_CALLS);
     flags
 }
 
@@ -356,8 +397,8 @@ fn build_runtime_c(uses_tasks: bool, cleans_up: bool) -> String {
         1,
     );
     src.push_str(&rt_body);
-    src.push_str(PRINT_QUOTED_HELPERS);
     src.push_str(KRAKEN_TEXT_H);
+    src.push_str(SHOW_HELPERS);
     src.push_str(KR_RUNTIME_EXPORTS_C);
     if uses_tasks {
         src.push_str(KR_RUNTIME_TASKS_EXPORTS_C);
@@ -393,7 +434,7 @@ fn compile_c_to_cached_obj(
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_obj = cache_dir.join(format!("tmp_{label}_{pid}_{seq}.o"));
 
-    let mut cmd = Command::new("clang");
+    let mut cmd = clang();
     cmd.args(flags);
     if let Some(inc) = include_dir {
         cmd.arg("-I").arg(inc);
@@ -496,7 +537,7 @@ fn ensure_cached_pch(
     let seq = PCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_pch = pch_dir.join(format!("tmp_pch_{pid}_{seq}.pch"));
 
-    let mut cmd = Command::new("clang");
+    let mut cmd = clang();
     cmd.args(shard_flags)
         .arg("-x")
         .arg("c-header")
@@ -673,8 +714,22 @@ fn is_separate(label: &str) -> bool {
     matches!(label, "std_main" | "checks")
 }
 
+/// The pieces of machine code in an object file of the cache. They are in the cache too.
+fn cached_pieces(object: &Path, c: &str) -> Option<Pieces> {
+    let kept = object.with_extension("calls");
+    if cache::has(&kept)
+        && let Some(pieces) = fs::read_to_string(&kept).ok().and_then(|text| Pieces::from_text(&text))
+    {
+        return Some(pieces);
+    }
+    let pieces = Pieces::read(object, c)?;
+    let _ = fs::write(&kept, pieces.to_text());
+    Some(pieces)
+}
+
 fn compile_sharded(
     sharded: &codegen_c::ShardedC,
+    sources: &[(SourceFile, usize)],
     out_bin: &Path,
     release: bool,
     werror: bool,
@@ -987,7 +1042,13 @@ fn compile_sharded(
     }
 
     // Final link step: invoke clang once over all cached/compiled `.o` files.
-    let mut link = Command::new("clang");
+    let mut link = clang();
+    let pieces: Vec<Pieces> =
+        shard_obj_paths.iter().zip(&shard_sources).filter_map(|(object, (_, c))| cached_pieces(object, c)).collect();
+    let known = Known { callers: &sharded.callers, sources };
+    let table = env::temp_dir().join(format!("kraken_calls_{}_{}", std::process::id(), BUILD_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let calls = Table::new(&pieces, known).link(&table, &mut link);
+    link.arg(cached_calls_object(&cache_root, sharded.cleans_up)?);
     if release {
         link.args(release_link_flags(c_parts));
     }
@@ -1019,10 +1080,15 @@ fn compile_sharded(
 
     let out = link
         .output()
-        .map_err(|e| clang_not_run(&e))?;
+        .map_err(|e| clang_not_run(&e));
+    let _ = fs::remove_file(&table);
+    let out = out?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("`clang` failed:\n{stderr}"));
+    }
+    if let Some(calls) = calls {
+        calls.finish(out_bin);
     }
 
     Ok(BuildStats {
@@ -1066,6 +1132,7 @@ typedef unsigned __int128 kr_u128;
 #if defined(__GNUC__) || defined(__clang__)
 #define KR_UNUSED __attribute__((unused))
 #define KR_NOINLINE __attribute__((noinline))
+#define KR_INLINE static inline __attribute__((always_inline))
 #define KR_COLD __attribute__((cold))
 #define KR_HIDDEN __attribute__((visibility("hidden")))
 #define KR_CALM __attribute__((nothrow))
@@ -1074,6 +1141,7 @@ typedef unsigned __int128 kr_u128;
 #else
 #define KR_UNUSED
 #define KR_NOINLINE
+#define KR_INLINE static inline
 #define KR_COLD
 #define KR_HIDDEN
 #define KR_CALM
@@ -1090,6 +1158,15 @@ typedef unsigned __int128 kr_u128;
 #define KR_ALWAYS(c) ((void)0)
 #define KR_NEVER kr_fatal("unreachable")
 #define KR_KEEP_BRANCH ((void)0)
+#endif
+/* Fills `count` slots of a `Deque` that are empty with junk, so that reading one by mistake shows. Only without `-O`, or
+ * with `-DKR_JUNK_IN_SLOTS` for tests. */
+#if !defined(__OPTIMIZE__) || defined(KR_JUNK_IN_SLOTS)
+#define KR_EMPTIED(slots, count) memset((slots), 0xAA, (count) * sizeof *(slots))
+#define KR_EXPECTS_EMPTY(is_empty) do { if (!(is_empty)) kr_fatal("a slot isn't empty"); } while (0)
+#else
+#define KR_EMPTIED(slots, count) ((void)0)
+#define KR_EXPECTS_EMPTY(is_empty) ((void)0)
 #endif
 /* `(KrOpt_x){true, value}` where a `KrOpt_x` has no `is_some` would put `true` into the value. */
 #if defined(__clang__)
@@ -1212,8 +1289,11 @@ KR_CALM extern void kr_rt_print_f32(float v);
 KR_CALM extern void kr_rt_print_f64(double v);
 KR_CALM extern void kr_rt_print_char(uint32_t v);
 KR_CALM extern void kr_rt_print_bool(bool v);
-KR_CALM extern void kr_rt_print_quoted_bytes(const uint8_t* ptr, size_t len);
-KR_CALM extern void kr_rt_print_quoted_char(uint32_t v);
+KR_CALM extern void kr_rt_show_start(KrStr* to);
+KR_CALM extern void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints);
+KR_CALM extern void kr_rt_show_str(KrStr* to, KrStrView s, bool prints);
+KR_CALM extern void kr_rt_show_quoted(KrStr* to, KrStrView s, bool prints);
+KR_CALM extern void kr_rt_show_quoted_char(KrStr* to, uint32_t c);
 
 KR_CALM extern KrStrView kr_rt_strview_trim_wide(KrStrView s);
 KR_CALM extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
@@ -1268,8 +1348,12 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_print_f64 kr_rt_print_f64
 #define kr_print_char kr_rt_print_char
 #define kr_print_bool kr_rt_print_bool
-#define kr_print_quoted_bytes kr_rt_print_quoted_bytes
-#define kr_print_quoted_char kr_rt_print_quoted_char
+#define kr_show_start kr_rt_show_start
+#define kr_show_text kr_rt_show_text
+#define kr_show_str kr_rt_show_str
+#define kr_show_quoted kr_rt_show_quoted
+#define kr_show_quoted_char kr_rt_show_quoted_char
+#define KR_SHOW_MOST 4096u
 #define kr_strview_trim_wide kr_rt_strview_trim_wide
 #define kr_text_find kr_rt_text_find
 #define kr_text_plain_end kr_rt_text_plain_end
@@ -1308,10 +1392,41 @@ KR_UNUSED static inline void kr_str_drop(KrStr* s) {
     }
     s->ptr = NULL; s->len = 0; s->cap = 0;
 }
-KR_UNUSED static inline bool kr_strview_eq(KrStrView a, KrStrView b) {
+#if defined(__OPTIMIZE__)
+#define KR_FIXED(n) (__builtin_constant_p(n) && (n) > 0 && (n) <= 32)
+#else
+#define KR_FIXED(n) 0
+#endif
+KR_UNUSED KR_INLINE uint64_t kr_differ_8(const uint8_t* a, const uint8_t* b, size_t at) {
+    uint64_t x, y;
+    memcpy(&x, a + at, 8);
+    memcpy(&y, b + at, 8);
+    return x ^ y;
+}
+KR_UNUSED KR_INLINE uint32_t kr_differ_4(const uint8_t* a, const uint8_t* b, size_t at) {
+    uint32_t x, y;
+    memcpy(&x, a + at, 4);
+    memcpy(&y, b + at, 4);
+    return x ^ y;
+}
+KR_UNUSED KR_INLINE bool kr_same_fixed(const uint8_t* a, const uint8_t* b, size_t n) {
+    if (n > 16) {
+        uint64_t first = kr_differ_8(a, b, 0) | kr_differ_8(a, b, 8);
+        return (first | kr_differ_8(a, b, n - 16) | kr_differ_8(a, b, n - 8)) == 0;
+    }
+    if (n >= 8) return (kr_differ_8(a, b, 0) | kr_differ_8(a, b, n - 8)) == 0;
+    if (n >= 4) return (kr_differ_4(a, b, 0) | kr_differ_4(a, b, n - 4)) == 0;
+    return ((a[0] ^ b[0]) | (a[n / 2] ^ b[n / 2]) | (a[n - 1] ^ b[n - 1])) == 0;
+}
+KR_UNUSED static inline bool kr_strview_same(KrStrView a, KrStrView b) {
     if (a.len != b.len) return false;
     if (a.len == 0 || a.ptr == b.ptr) return true;
     return memcmp(a.ptr, b.ptr, a.len) == 0;
+}
+KR_UNUSED KR_INLINE bool kr_strview_eq(KrStrView a, KrStrView b) {
+    if (KR_FIXED(b.len)) return a.len == b.len && kr_same_fixed(a.ptr, b.ptr, b.len);
+    if (KR_FIXED(a.len)) return a.len == b.len && kr_same_fixed(a.ptr, b.ptr, a.len);
+    return kr_strview_same(a, b);
 }
 KR_UNUSED static inline int kr_strview_cmp(KrStrView a, KrStrView b) {
     size_t m = a.len < b.len ? a.len : b.len;
@@ -1533,18 +1648,30 @@ KR_UNUSED static inline size_t kr_fmt_bool(bool b, uint8_t* out) {
 KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) { return kr_utf8_encode(cp, out); }
 KR_UNUSED static inline void kr_print_strview(KrStrView v) { if (v.len > 0) fwrite(v.ptr, 1, v.len, stdout); }
 KR_UNUSED static inline void kr_print_str(KrStr s) { if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout); }
-KR_UNUSED static inline void kr_print_quoted_str(KrStr s) { kr_print_quoted_bytes(s.ptr, s.len); }
-KR_UNUSED static inline void kr_print_quoted_strview(KrStrView v) { kr_print_quoted_bytes(v.ptr, v.len); }
+KR_UNUSED static inline void kr_show_room(KrStr* to, bool prints) {
+    if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) {
+        fwrite(to->ptr, 1, to->len, stdout);
+        to->len = 0;
+    }
+}
 KR_UNUSED static inline bool kr_text_contains(KrStrView s, KrStrView needle) {
     return kr_text_find(s, needle, 0) != KR_NOT_FOUND;
 }
-KR_UNUSED static inline bool kr_text_starts_with(KrStrView s, KrStrView start) {
+KR_UNUSED static inline bool kr_text_starts(KrStrView s, KrStrView start) {
     if (start.len == 0) return true;
     return start.len <= s.len && memcmp(s.ptr, start.ptr, start.len) == 0;
 }
-KR_UNUSED static inline bool kr_text_ends_with(KrStrView s, KrStrView end) {
+KR_UNUSED static inline bool kr_text_ends(KrStrView s, KrStrView end) {
     if (end.len == 0) return true;
     return end.len <= s.len && memcmp(s.ptr + (s.len - end.len), end.ptr, end.len) == 0;
+}
+KR_UNUSED KR_INLINE bool kr_text_starts_with(KrStrView s, KrStrView start) {
+    if (KR_FIXED(start.len)) return start.len <= s.len && kr_same_fixed(s.ptr, start.ptr, start.len);
+    return kr_text_starts(s, start);
+}
+KR_UNUSED KR_INLINE bool kr_text_ends_with(KrStrView s, KrStrView end) {
+    if (KR_FIXED(end.len)) return end.len <= s.len && kr_same_fixed(s.ptr + (s.len - end.len), end.ptr, end.len);
+    return kr_text_ends(s, end);
 }
 KR_UNUSED static inline KrSplit kr_text_split(KrStrView s, KrStrView separator) {
     return (KrSplit){.text = s, .separator = separator, .at = 0, .done = false};
@@ -1660,7 +1787,7 @@ extern void kr_rt_stack_guard_own(uintptr_t* low, uintptr_t* high);
 "#;
 
 /// Non-static wrappers appended to `runtime.c` exposing `KRAKEN_RUNTIME_H`,
-/// `PRINT_QUOTED_HELPERS`, and `KRAKEN_TEXT_H` once from `runtime.o`.
+/// `KRAKEN_TEXT_H`, and `SHOW_HELPERS` once from `runtime.o`.
 static KR_RUNTIME_EXPORTS_C: &str = r#"
 _Noreturn void kr_rt_panic(const char* msg) { kr_panic(msg); }
 _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at) { kr_panic_at(msg, at); }
@@ -1706,8 +1833,11 @@ void kr_rt_print_f32(float v) { kr_print_f32(v); }
 void kr_rt_print_f64(double v) { kr_print_f64(v); }
 void kr_rt_print_char(uint32_t v) { kr_print_char(v); }
 void kr_rt_print_bool(bool v) { kr_print_bool(v); }
-void kr_rt_print_quoted_bytes(const uint8_t* ptr, size_t len) { kr_print_quoted_bytes(ptr, len); }
-void kr_rt_print_quoted_char(uint32_t v) { kr_print_quoted_char(v); }
+void kr_rt_show_start(KrStr* to) { kr_show_start(to); }
+void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints) { kr_show_text(to, text, len, prints); }
+void kr_rt_show_str(KrStr* to, KrStrView s, bool prints) { kr_show_str(to, s, prints); }
+void kr_rt_show_quoted(KrStr* to, KrStrView s, bool prints) { kr_show_quoted(to, s, prints); }
+void kr_rt_show_quoted_char(KrStr* to, uint32_t c) { kr_show_quoted_char(to, c); }
 
 KrStrView kr_rt_strview_trim_wide(KrStrView s) { return kr_strview_trim_wide(s); }
 size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from) { return kr_text_find(s, needle, from); }
@@ -1843,7 +1973,7 @@ impl Sha256 {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total_bytes.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -1979,7 +2109,7 @@ mod tests {
     /// code writes, and names that begin with a piece, such as `kr_{op}_f64`.
     #[test]
     fn the_shared_header_has_what_large_programs_need() {
-        let runtime = c_functions(&[KRAKEN_RUNTIME_H, PRINT_QUOTED_HELPERS, KRAKEN_TEXT_H].concat());
+        let runtime = c_functions(&[KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, SHOW_HELPERS].concat());
         let copies = c_functions(KR_SHARED_RUNTIME_H);
         assert!(runtime.len() > 160 && copies.len() > 60, "{} {}", runtime.len(), copies.len());
         let different: Vec<_> = copies.keys().filter(|name| runtime.get(*name) != copies.get(*name)).collect();
@@ -1990,6 +2120,12 @@ mod tests {
             &c[start..start + end]
         };
         assert_eq!(min_and_max(KR_SHARED_RUNTIME_H), min_and_max(KRAKEN_RUNTIME_H));
+        let defines = |c: &'static str| {
+            let is_one = |line: &&str| ["#define KR_FIXED(", "#define KR_INLINE "].iter().any(|start| line.starts_with(start));
+            c.lines().filter(is_one).collect::<Vec<_>>()
+        };
+        assert_eq!(defines(KR_SHARED_RUNTIME_H), defines(KRAKEN_RUNTIME_H));
+        assert_eq!(defines(KR_SHARED_RUNTIME_H).len(), 4);
 
         // All that writes C code, and the C code that goes into the parts as it is. `std_main.c` has the last ones.
         let mut writers = vec![
@@ -2003,8 +2139,14 @@ mod tests {
         writers.extend(std);
         let has: HashSet<&str> = generated_names(KR_SHARED_RUNTIME_H).chain(generated_names(KR_TASKS_SHARD_PREAMBLE)).collect();
         // Only other functions of the runtime call these, although `kr_fmt_{write}` could be one of them.
-        let inner =
-            ["kr_fmt_decimal", "kr_fmt_special", "kr_fmt_short", "kr_fmt_eight_digits", "kr_fmt_sixteen_digits"];
+        let inner = [
+            "kr_fmt_decimal",
+            "kr_fmt_special",
+            "kr_fmt_short",
+            "kr_fmt_eight_digits",
+            "kr_fmt_sixteen_digits",
+            "kr_show_escape",
+        ];
         let names: HashSet<&str> = writers.iter().flat_map(|text| generated_names(text)).collect();
         // Names such as `kr_max_{ty}`: what is before the `{` and after the `}`.
         let mut patterns: HashSet<(&str, &str)> = HashSet::new();
@@ -2019,13 +2161,12 @@ mod tests {
                 }
             }
         }
-        assert!(patterns.contains(&("kr_print_", "")), "{patterns:?}");
+        assert!(patterns.contains(&("kr_show_", "")), "{patterns:?}");
         let is_written = |name: &str| {
-            names.contains(name)
-                || !inner.contains(&name)
-                    && patterns.iter().any(|(before, after)| {
-                        name.len() > before.len() + after.len() && name.starts_with(before) && name.ends_with(after)
-                    })
+            let fits = |(before, after): &(&str, &str)| {
+                name.len() > before.len() + after.len() && name.starts_with(before) && name.ends_with(after)
+            };
+            !inner.contains(&name) && (names.contains(name) || patterns.iter().any(fits))
         };
         let missing: Vec<_> = runtime.keys().filter(|name| !has.contains(name.as_str()) && is_written(name)).collect();
         assert!(missing.is_empty(), "not in the header: {missing:?}");
@@ -2096,7 +2237,7 @@ fn main() {
             }
             let whole = |code: &str| {
                 let code = format!("{start}{code}\nint main(void) {{ return 0; }}\n");
-                codegen_c::compile_c(&code, &program, release, false, &CParts::default())
+                codegen_c::compile_c(&code, &program, release, false, &CParts::default(), None)
             };
             wrong.iter().for_each(|code| assert!(whole(code).is_err(), "{code}"));
             whole(harmless).unwrap();
@@ -2310,7 +2451,7 @@ fn main() {
         ];
         for release in [false, true] {
             let small = dir.join(format!("small_{release}"));
-            codegen_c::compile_c(&small_c.concat(), &small, release, true, &CParts::default()).unwrap();
+            codegen_c::compile_c(&small_c.concat(), &small, release, true, &CParts::default(), None).unwrap();
             assert_eq!(run(&small), "asked\n");
         }
 
@@ -2325,7 +2466,7 @@ fn main() {
             sharded.uses_tls = true;
             sharded.helpers_shard.push_str(call);
             let large = dir.join(format!("large_{release}"));
-            compile_sharded(&sharded, &large, release, true, &CParts::default(), &root).unwrap();
+            compile_sharded(&sharded, &module.sources, &large, release, true, &CParts::default(), &root).unwrap();
             assert_eq!(run(&large), "AWS-LC 5.19.0 1\n72\n");
         }
         let _ = fs::remove_dir_all(&dir);

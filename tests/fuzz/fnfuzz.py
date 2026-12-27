@@ -19,7 +19,8 @@ class ByValue(Kr):
     def called(s, n): return f"{s.name[id(n)]}({', '.join(n[3])})"
     def block(s, b, d):
         for n in b:
-            for m in nodes([n]) if n[0] in INSIDE else [n]:   # calls inside a statement get their function values before it
+            # Calls inside a statement, or in the condition of an `if` or a `while`, get their function values before it.
+            for m in nodes([n]) if n[0] in INSIDE else nodes(n[2]) if n[0] in ('test', 'loop') else [n]:
                 if m[0] not in ('call', 'fcall'): continue
                 f = m[2]; s.k += 1; g = f'g{s.k}'; way = s.r.choice(['typed', 'plain', 'list', 'field', 'result'])
                 make = {'typed': f'let {g}: {fn_type(f)} = {f.name}', 'plain': f'let {g} = {f.name}', 'list': f'let {g} = [{f.name}, {f.name}]',

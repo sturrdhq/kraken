@@ -255,3 +255,13 @@ impl Letters for int {
 pub fn unrelated() -> int { return 1 }
 //> Array([Int(1), Int(2)]) A 9223372036854775807 5 1
 //> 9223372036854775807 A
+
+=== no_address_of_a_database
+--- main.kr
+import { Db } from "std/sqlite"
+
+fn main() {
+    let db = Db.open(":memory:") else err { print(err); return }
+    print(db, db.prepare("select 1") else err { print(err); return })
+}
+//> Db(..) Stmt(..)

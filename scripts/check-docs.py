@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -67,7 +68,7 @@ def parse_blocks(md_path: Path) -> list[Block]:
                 ]
                 # Only attach immediately following output blocks (0-2 short caption lines between).
                 if len(between) <= 2 and any(
-                    ln.startswith("error:") or ln.startswith("warning:")
+                    ln.startswith(("error:", "warning:", "kraken panic:"))
                     for ln in next_code.splitlines()
                 ):
                     next_out = next_code
@@ -100,13 +101,17 @@ def extract_expected_errors(code: str, next_output_block: str | None) -> list[st
 
 
 def run_cmd(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
-        cwd=cwd,
-        text=True,
-        capture_output=True,
-        timeout=30,
-    )
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=cwd,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=20,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", "it didn't end after 20 seconds")
 
 
 def verify_stdout(actual: str, expected_lines: list[str]) -> str | None:
@@ -163,10 +168,10 @@ def check_block(block: Block, kraken_bin: str, repo_root: Path) -> tuple[str, st
 
             entry = "main.kr" if "main.kr" in files else next(iter(files))
             if "project-error" in tags:
-                res = run_cmd([kraken_bin, "lint", entry], tmp_dir)
+                res = run_cmd([kraken_bin, "check", entry], tmp_dir)
                 combined = res.stdout + "\n" + res.stderr
                 if res.returncode == 0:
-                    return ("project-error", "expected compiler error, but kraken lint succeeded")
+                    return ("project-error", "expected compiler error, but kraken check succeeded")
                 expected_errs = extract_expected_errors(block.code, block.next_output_block)
                 if not expected_errs:
                     return (
@@ -203,11 +208,17 @@ def check_block(block: Block, kraken_bin: str, repo_root: Path) -> tuple[str, st
         src_file = tmp_dir / "snippet.kr"
         src_file.write_text(code + "\n", encoding="utf-8")
 
+        if "old" in tags:    # a program from before a change, in the changelog
+            res = run_cmd([kraken_bin, "check", str(src_file)], tmp_dir)
+            return ("old", None if res.returncode != 0 else "this program still compiles, so nothing broke it")
+
         if "error" in tags or "lint" in tags:
-            res = run_cmd([kraken_bin, "lint", str(src_file)], tmp_dir)
+            # The page shows what people see first, which is the text of `kraken check`.
+            subcmd = "lint" if "lint" in tags else "check"
+            res = run_cmd([kraken_bin, subcmd, str(src_file)], tmp_dir)
             combined = res.stdout + "\n" + res.stderr
             if res.returncode == 0:
-                return ("error", "expected kraken lint to fail, but it succeeded")
+                return ("error", f"expected kraken {subcmd} to fail, but it succeeded")
             expected_errs = extract_expected_errors(block.code, block.next_output_block)
             if not expected_errs:
                 return (
@@ -233,6 +244,13 @@ def check_block(block: Block, kraken_bin: str, repo_root: Path) -> tuple[str, st
             return ("check", None)
 
         res = run_cmd([kraken_bin, "run", str(src_file)], tmp_dir)
+        if "panic" in tags:
+            if res.returncode == 0 or "kraken panic:" not in res.stderr:
+                return ("panic", f"expected a panic (exit {res.returncode}):\n{res.stdout}{res.stderr}")
+            for needle in (block.next_output_block or "").splitlines():
+                if needle.startswith("kraken panic:") and needle not in res.stderr:
+                    return ("panic", f"expected {needle!r}, got:\n{res.stderr}")
+            return ("panic", verify_stdout(res.stdout, extract_expected_stdout(block.code)))
         if res.returncode != 0:
             return (
                 "run",
@@ -307,6 +325,7 @@ def resolve_kraken(explicit: str | None, repo_root: Path) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify all Kraken code snippets in docs/.")
     parser.add_argument("--kraken", help="Path to kraken compiler binary")
+    parser.add_argument("--jobs", type=int, default=4, help="How many snippets to check at the same time")
     parser.add_argument("paths", nargs="*", help="Specific markdown files or directories to check")
     args = parser.parse_args()
 
@@ -331,13 +350,14 @@ def main() -> int:
     failures: list[str] = []
     total = 0
 
-    for md_path in md_files:
-        blocks = parse_blocks(md_path)
-        for block in blocks:
+    blocks = [block for md_path in md_files for block in parse_blocks(md_path)]
+    with ThreadPoolExecutor(args.jobs) as pool:
+        results = pool.map(lambda block: check_block(block, kraken_bin, repo_root), blocks)
+        for block, (mode, err) in zip(blocks, results):
             total += 1
-            mode, err = check_block(block, kraken_bin, repo_root)
             counts[mode] = counts.get(mode, 0) + 1
-            rel = md_path.relative_to(repo_root) if md_path.is_relative_to(repo_root) else md_path
+            path = block.path
+            rel = path.relative_to(repo_root) if path.is_relative_to(repo_root) else path
             if err:
                 failures.append(f"FAIL {rel}:{block.line} [{mode}]\n{err}")
 

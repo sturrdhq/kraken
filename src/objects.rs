@@ -1,0 +1,937 @@
+//! Reads what clang writes into an object file: the functions, and the place in the C text of each call.
+//!
+//! clang describes both for debuggers (DWARF, version 4), also for a function that it made a part of another one. That
+//! description only stays in the object file. `calls.rs` makes the list from it that a crash shows.
+//!
+//! Object files have two formats: Mach-O on macOS and ELF on Linux. Only 64 bits and little-endian, like all processors
+//! that Kraken builds for. Each read checks its limits. Something unexpected gives `None`, and then a crash shows less.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+/// A function, with what is known about the calls in it.
+#[derive(Debug, PartialEq)]
+pub struct Function<'a> {
+    /// The name for the linker. On macOS without the `_` in front of it.
+    pub name: &'a str,
+    /// In bytes.
+    pub size: u64,
+    /// True if each piece is one call and ends right after it. clang lists the calls only in optimized code. In other
+    /// code, the pieces are all of the machine code, cut where the place changes.
+    pub is_exact: bool,
+    pub pieces: Vec<Piece<'a>>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Piece<'a> {
+    /// Counted in bytes from the start of the function.
+    pub end: u64,
+    /// What it calls, if this is a call and clang knows that.
+    pub callee: Option<&'a str>,
+    /// Where the last instruction before `end` comes from. If clang put that function into another one, the place of
+    /// that call is next, and so on.
+    pub places: Vec<Place<'a>>,
+    /// clang can turn equal calls from several functions into one, and then it doesn't know the place. These are the
+    /// functions that it can be from, each with its places. If there are very many, some are missing.
+    pub maybe: Vec<Vec<Place<'a>>>,
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct Place<'a> {
+    pub function: &'a str,
+    /// Only the name of the file, or its path.
+    pub file: &'a str,
+    /// Both are 0 if clang doesn't know them.
+    pub line: u32,
+    pub col: u32,
+}
+
+/// So many are in `Piece::maybe`, so that a very long function doesn't take very long.
+const MOST_MAYBE: usize = 200;
+
+/// A part of a file. For an object file, `addr` is unique in the file: in ELF each section starts at 0, so there the
+/// upper half of an address is the number of the section.
+struct Section {
+    name: String,
+    addr: u64,
+    bytes: Range<usize>,
+}
+
+struct Symbol {
+    name: String,
+    addr: u64,
+    /// Belongs to a section, so it isn't only a name for something in another file.
+    defined: bool,
+    /// How long it is, for a function in an ELF file. Everything else has a 0 here.
+    len: u64,
+}
+
+/// An object file, or a finished program.
+pub struct Binary {
+    data: Vec<u8>,
+    sections: Vec<Section>,
+    symbols: Vec<Symbol>,
+    is_elf: bool,
+}
+
+/// Reads one value after the other.
+#[derive(Clone)]
+struct Reader<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8], at: usize) -> Self {
+        Self { data, at }
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let bytes = self.data.get(self.at..self.at.checked_add(len)?)?;
+        self.at += len;
+        Some(bytes)
+    }
+
+    fn number(&mut self, len: usize) -> Option<u64> {
+        Some(self.take(len)?.iter().rev().fold(0, |n, byte| n << 8 | u64::from(*byte)))
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        self.number(2).map(|n| n as u16)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.number(4).map(|n| n as u32)
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.number(8)
+    }
+
+    /// A number in as many bytes as it needs, seven bits in each.
+    fn uleb(&mut self) -> Option<u64> {
+        let mut n = 0;
+        for shift in (0..64).step_by(7) {
+            let byte = self.u8()?;
+            n |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    fn sleb(&mut self) -> Option<i64> {
+        let mut n = 0;
+        for shift in (0..64).step_by(7) {
+            let byte = self.u8()?;
+            n |= i64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                let is_negative = byte & 0x40 != 0 && shift < 57;
+                return Some(if is_negative { n | -1 << (shift + 7) } else { n });
+            }
+        }
+        None
+    }
+
+    /// Up to the next 0.
+    fn text(&mut self) -> Option<&'a str> {
+        let rest = self.data.get(self.at..)?;
+        let len = rest.iter().position(|byte| *byte == 0)?;
+        self.at += len + 1;
+        std::str::from_utf8(&rest[..len]).ok()
+    }
+}
+
+fn text_at(data: &[u8], at: usize) -> Option<&str> {
+    Reader::new(data, at).text()
+}
+
+/// A name in a field of 16 bytes, with zeros behind it.
+fn short_text(bytes: &[u8]) -> String {
+    let len = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
+}
+
+impl Binary {
+    pub fn read(data: Vec<u8>) -> Option<Self> {
+        match data.get(..4)? {
+            [0xcf, 0xfa, 0xed, 0xfe] => Self::read_mach_o(data),
+            [0x7f, b'E', b'L', b'F'] => Self::read_elf(data),
+            _ => None,
+        }
+    }
+
+    fn read_mach_o(mut data: Vec<u8>) -> Option<Self> {
+        const SEGMENT: u32 = 0x19;
+        const SYMBOLS: u32 = 2;
+        let (mut sections, mut symbols, mut changes) = (Vec::new(), Vec::new(), Vec::new());
+        let mut commands = Reader::new(&data, 16);
+        let count = commands.u32()?;
+        commands.at = 32;
+        for _ in 0..count {
+            let start = commands.at;
+            let (kind, size) = (commands.u32()?, commands.u32()? as usize);
+            if kind == SEGMENT {
+                commands.at = start + 64;
+                let count = commands.u32()?;
+                commands.at = start + 72;
+                for _ in 0..count {
+                    let name = short_text(commands.take(16)?);
+                    commands.take(16)?;
+                    let (addr, len) = (commands.u64()?, commands.u64()? as usize);
+                    let (from, _, relocations, count) = (commands.u32()? as usize, commands.u32()?, commands.u32()?, commands.u32()?);
+                    let kind = commands.u32()? & 0xff;
+                    commands.take(12)?;
+                    // Sections that are only zeros aren't in the file.
+                    let is_empty = matches!(kind, 0x1 | 0xc | 0x12);
+                    let bytes = if is_empty { 0..0 } else { from..from.checked_add(len)? };
+                    data.get(bytes.clone())?;
+                    if name.starts_with("__debug_") {
+                        changes.push((bytes.start, relocations as usize, count));
+                    }
+                    sections.push(Section { name, addr, bytes });
+                }
+            } else if kind == SYMBOLS {
+                let (at, count) = (commands.u32()? as usize, commands.u32()?);
+                let texts = commands.u32()? as usize;
+                let mut entries = Reader::new(&data, at);
+                for _ in 0..count {
+                    let name = texts.checked_add(entries.u32()? as usize)?;
+                    let (kind, _, _, addr) = (entries.u8()?, entries.u8()?, entries.u16()?, entries.u64()?);
+                    let name = text_at(&data, name)?;
+                    let name = name.strip_prefix('_').unwrap_or(name).to_string();
+                    // 0xe0: an entry for debuggers. 0x0e: it is in a section.
+                    let defined = kind & 0xe0 == 0 && kind & 0x0e == 0x0e;
+                    symbols.push(Symbol { name, addr, defined, len: 0 });
+                }
+            }
+            commands.at = start.checked_add(size)?;
+        }
+        // The addresses are there already, except for those that are given with a name.
+        let mut found = Vec::new();
+        for (start, at, count) in changes {
+            let mut entries = Reader::new(&data, at);
+            for _ in 0..count {
+                let (place, what) = (start.checked_add(entries.u32()? as usize)?, entries.u32()?);
+                let (symbol, len, has_name) = (what & 0xff_ffff, 1 << (what >> 25 & 3), what >> 27 & 1 == 1);
+                if has_name {
+                    let before = Reader::new(&data, place).number(len)?;
+                    found.push((place, len, before.wrapping_add(symbols.get(symbol as usize)?.addr)));
+                }
+            }
+        }
+        for (at, len, value) in found {
+            data.get_mut(at..at + len)?.copy_from_slice(&value.to_le_bytes()[..len]);
+        }
+        Some(Self { data, sections, symbols, is_elf: false })
+    }
+
+    fn read_elf(mut data: Vec<u8>) -> Option<Self> {
+        const NOT_IN_FILE: u32 = 8;
+        const SYMBOLS: u32 = 2;
+        const RELOCATIONS: u32 = 4;
+        const FUNCTION: u8 = 2;
+        // 64 bits, little-endian.
+        if data.get(4..6)? != [2, 1] {
+            return None;
+        }
+        // An object file (1) has no addresses yet. In a finished program, each section has its own.
+        let is_object = Reader::new(&data, 16).u16()? == 1;
+        let headers = Reader::new(&data, 40).u64()? as usize;
+        let mut counts = Reader::new(&data, 58);
+        let (size, mut count, mut names_in) = (counts.u16()? as usize, u64::from(counts.u16()?), u32::from(counts.u16()?));
+        // With very many sections, the numbers are in the first header.
+        let header = |i: usize| Some(Reader::new(&data, headers.checked_add(i.checked_mul(size)?)?));
+        if count == 0 {
+            let mut first = header(0)?;
+            first.at += 32;
+            count = first.u64()?;
+            let link = first.u32()?;
+            names_in = if names_in == 0xffff { link } else { names_in };
+        }
+        struct Header {
+            name: usize,
+            kind: u32,
+            link: usize,
+            info: usize,
+        }
+        let (mut sections, mut kinds) = (Vec::new(), Vec::new());
+        for i in 0..count as usize {
+            let mut h = header(i)?;
+            let (name, kind, _) = (h.u32()? as usize, h.u32()?, h.u64()?);
+            let (addr, from, len) = (h.u64()?, h.u64()? as usize, h.u64()? as usize);
+            let (link, info) = (h.u32()? as usize, h.u32()? as usize);
+            let bytes = if matches!(kind, 0 | NOT_IN_FILE) { 0..0 } else { from..from.checked_add(len)? };
+            data.get(bytes.clone())?;
+            sections.push(Section { name: String::new(), addr: if is_object { (i as u64) << 32 } else { addr }, bytes });
+            kinds.push(Header { name, kind, link, info });
+        }
+        let texts = sections.get(names_in as usize)?.bytes.start;
+        for (section, header) in sections.iter_mut().zip(&kinds) {
+            section.name = text_at(&data, texts.checked_add(header.name)?)?.to_string();
+        }
+        let mut symbols = Vec::new();
+        for (i, header) in kinds.iter().enumerate().filter(|(_, header)| header.kind == SYMBOLS) {
+            let texts = sections.get(header.link)?.bytes.start;
+            let bytes = &sections[i].bytes;
+            let mut entries = Reader::new(&data, bytes.start);
+            while entries.at < bytes.end {
+                let name = texts.checked_add(entries.u32()? as usize)?;
+                let (kind, _, section) = (entries.u8()? & 15, entries.u8()?, entries.u16()?);
+                let (value, len) = (entries.u64()?, entries.u64()?);
+                // From 0xff00 on, it isn't the number of a section.
+                let defined = section != 0 && section < 0xff00;
+                let start = if defined && is_object { sections.get(section as usize)?.addr } else { 0 };
+                let (name, addr) = (text_at(&data, name)?.to_string(), start.wrapping_add(value));
+                symbols.push(Symbol { name, addr, defined, len: if kind == FUNCTION { len } else { 0 } });
+            }
+        }
+        // The addresses in an object file are only in these lists.
+        let mut found = Vec::new();
+        for (i, header) in kinds.iter().enumerate().filter(|(_, header)| header.kind == RELOCATIONS && is_object) {
+            let Some(target) = sections.get(header.info).filter(|target| target.name.starts_with(".debug_")) else { continue };
+            let bytes = &sections[i].bytes;
+            let mut entries = Reader::new(&data, bytes.start);
+            while entries.at < bytes.end {
+                let (at, what, add) = (entries.u64()? as usize, entries.u64()?, entries.u64()?);
+                let value = symbols.get((what >> 32) as usize)?.addr.wrapping_add(add);
+                // The full address on x86-64 and ARM, or the lower half: the place in another part of the description.
+                let len = match what as u32 {
+                    1 | 257 => 8,
+                    10 | 258 => 4,
+                    _ => return None,
+                };
+                found.push((target.bytes.start.checked_add(at)?, len, value));
+            }
+        }
+        for (at, len, value) in found {
+            data.get_mut(at..at + len)?.copy_from_slice(&value.to_le_bytes()[..len]);
+        }
+        Some(Self { data, sections, symbols, is_elf: true })
+    }
+
+    /// The addresses of all functions and values that are in the file, by name. If two have the same name, it isn't clear
+    /// which one is meant, so both are missing.
+    pub fn addresses(&self) -> HashMap<&str, u64> {
+        let mut found: HashMap<&str, Option<u64>> = HashMap::new();
+        for symbol in self.symbols.iter().filter(|symbol| symbol.defined) {
+            found.entry(&symbol.name).and_modify(|addr| *addr = addr.filter(|addr| *addr == symbol.addr)).or_insert(Some(symbol.addr));
+        }
+        found.into_iter().filter_map(|(name, addr)| Some((name, addr?))).collect()
+    }
+
+    /// Where something is in the file and in memory.
+    pub fn section(&self, name: &str) -> Option<(Range<usize>, u64)> {
+        self.sections.iter().find(|section| section.name == name).map(|section| (section.bytes.clone(), section.addr))
+    }
+
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
+    fn debug(&self, name: &str) -> &[u8] {
+        let full = if self.is_elf { format!(".debug_{name}") } else { format!("__debug_{name}") };
+        self.section(&full).map_or(&[], |(bytes, _)| &self.data[bytes])
+    }
+
+    /// All functions with machine code of their own.
+    pub fn functions(&self) -> Option<Vec<Function<'_>>> {
+        let mut names: HashMap<u64, &str> = HashMap::new();
+        for symbol in self.symbols.iter().filter(|symbol| symbol.defined && !symbol.name.is_empty()) {
+            // Some addresses have more than one name. clang's own ones start with `l` or `.L`, and ELF has `$x`.
+            let is_own = ["ltmp", "l_", ".L", "$"].iter().any(|start| symbol.name.starts_with(start));
+            if !is_own {
+                names.entry(symbol.addr).or_insert(&symbol.name);
+            }
+        }
+        let mut functions = Vec::new();
+        let mut unit = Reader::new(self.debug("info"), 0);
+        while unit.at < unit.data.len() {
+            Unit::read(self, &mut unit)?.functions(&names, &mut functions)?;
+        }
+        Some(functions)
+    }
+}
+
+/// What the entries of a kind look like.
+struct Kind {
+    tag: u64,
+    has_children: bool,
+    fields: Vec<(u64, u64)>,
+}
+
+/// One entry about a function, a call and so on. Only the fields that this file needs.
+#[derive(Default, Clone)]
+struct Entry {
+    low: Option<u64>,
+    high: Option<u64>,
+    high_is_len: bool,
+    ranges: Option<u64>,
+    name: Option<usize>,
+    origin: Option<usize>,
+    lines: Option<u64>,
+    file: u64,
+    line: u64,
+    col: u64,
+    back: Option<u64>,
+    is_jump: bool,
+    has_all_calls: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Row {
+    addr: u64,
+    file: u64,
+    line: u32,
+    col: u32,
+    is_end: bool,
+}
+
+/// A function that clang put into another one.
+struct Inlined<'a> {
+    parent: Option<usize>,
+    function: &'a str,
+    file: u64,
+    line: u32,
+    col: u32,
+}
+
+/// The function that is being read.
+struct Open<'a> {
+    start: u64,
+    end: u64,
+    name: &'a str,
+    has_all_calls: bool,
+    /// How deep its own entry is.
+    depth: usize,
+    inlined: Vec<Inlined<'a>>,
+    /// The machine code of each of them: from, to and which one.
+    ranges: Vec<(u64, u64, usize)>,
+    /// The addresses after the calls, each with what it calls.
+    calls: Vec<(u64, Option<&'a str>)>,
+}
+
+/// All about one C file.
+struct Unit<'a> {
+    binary: &'a Binary,
+    entries: Reader<'a>,
+    start: usize,
+    kinds: HashMap<u64, Kind>,
+}
+
+mod tag {
+    pub const UNIT: u64 = 0x11;
+    pub const INLINED: u64 = 0x1d;
+    pub const FUNCTION: u64 = 0x2e;
+    pub const CALL: u64 = 0x48;
+    pub const GNU_CALL: u64 = 0x4109;
+}
+
+impl<'a> Unit<'a> {
+    /// Reads the head, and goes on to the next one.
+    fn read(binary: &'a Binary, all: &mut Reader<'a>) -> Option<Self> {
+        let start = all.at;
+        let len = all.u32()? as usize;
+        let end = all.at.checked_add(len)?;
+        let data = all.data.get(..end)?;
+        let (version, kinds, bytes) = (all.u16()?, all.u32()? as usize, all.u8()?);
+        if version != 4 || bytes != 8 {
+            return None;
+        }
+        let entries = Reader::new(data, all.at);
+        all.at = end;
+        let mut list = Reader::new(binary.debug("abbrev"), kinds);
+        let mut kinds = HashMap::new();
+        loop {
+            let code = list.uleb()?;
+            if code == 0 {
+                break;
+            }
+            let (tag, has_children, mut fields) = (list.uleb()?, list.u8()? != 0, Vec::new());
+            loop {
+                match (list.uleb()?, list.uleb()?) {
+                    (0, 0) => break,
+                    field => fields.push(field),
+                }
+            }
+            kinds.insert(code, Kind { tag, has_children, fields });
+        }
+        Some(Self { binary, entries, start, kinds })
+    }
+
+    /// The next entry, or `None` in the first part at the end of a list of children.
+    fn entry(&self, at: &mut Reader<'a>) -> Option<Option<(&Kind, Entry)>> {
+        let code = at.uleb()?;
+        if code == 0 {
+            return Some(None);
+        }
+        let kind = self.kinds.get(&code)?;
+        let mut entry = Entry::default();
+        for &(field, form) in &kind.fields {
+            let mut form = form;
+            if form == 0x16 {
+                form = at.uleb()?;
+            }
+            let is_len = !matches!(form, 0x01);
+            let value = match form {
+                0x01 | 0x07 | 0x20 => at.u64()?,
+                0x05 => u64::from(at.u16()?),
+                0x06 | 0x0e | 0x17 => u64::from(at.u32()?),
+                0x0b | 0x0c => u64::from(at.u8()?),
+                0x0d => at.sleb()? as u64,
+                0x0f => at.uleb()?,
+                0x19 => 1,
+                // Entries point to each other by the place in their unit.
+                0x11 => self.start as u64 + u64::from(at.u8()?),
+                0x12 => self.start as u64 + u64::from(at.u16()?),
+                0x13 => self.start as u64 + u64::from(at.u32()?),
+                0x14 => self.start as u64 + at.u64()?,
+                0x15 => self.start as u64 + at.uleb()?,
+                0x10 => u64::from(at.u32()?),
+                0x08 => {
+                    at.text()?;
+                    continue;
+                }
+                0x03 | 0x04 | 0x09 | 0x0a | 0x18 => {
+                    let len = match form {
+                        0x03 => u64::from(at.u16()?),
+                        0x04 => u64::from(at.u32()?),
+                        0x0a => u64::from(at.u8()?),
+                        _ => at.uleb()?,
+                    };
+                    at.take(usize::try_from(len).ok()?)?;
+                    continue;
+                }
+                _ => return None,
+            };
+            match field {
+                0x03 if form == 0x0e => entry.name = Some(value as usize),
+                0x10 => entry.lines = Some(value),
+                0x11 => entry.low = Some(value),
+                0x12 => (entry.high, entry.high_is_len) = (Some(value), is_len),
+                0x31 | 0x47 | 0x7f => entry.origin = Some(value as usize),
+                0x55 => entry.ranges = Some(value),
+                0x57 => entry.col = value,
+                0x58 => entry.file = value,
+                0x59 => entry.line = value,
+                0x7d => entry.back = Some(value),
+                0x82 | 0x2115 => entry.is_jump = value != 0,
+                0x7a | 0x2117 => entry.has_all_calls = value != 0,
+                _ => {}
+            }
+        }
+        Some(Some((kind, entry)))
+    }
+
+    /// The name of a function. Its entry can also be a pointer to another one.
+    fn name(&self, mut at: usize) -> Option<&'a str> {
+        for _ in 0..4 {
+            let (_, entry) = self.entry(&mut Reader::new(self.entries.data, at))??;
+            if let Some(name) = entry.name {
+                return text_at(self.binary.debug("str"), name);
+            }
+            at = entry.origin?;
+        }
+        None
+    }
+
+    fn known_name(&self, at: usize, known: &mut HashMap<usize, &'a str>) -> Option<&'a str> {
+        if let Some(name) = known.get(&at) {
+            return Some(name);
+        }
+        let name = self.name(at)?;
+        known.insert(at, name);
+        Some(name)
+    }
+
+    fn ranges(&self, entry: &Entry, base: u64) -> Option<Vec<(u64, u64)>> {
+        if let Some(low) = entry.low {
+            let high = entry.high?;
+            return Some(vec![(low, if entry.high_is_len { low.checked_add(high)? } else { high })]);
+        }
+        let Some(at) = entry.ranges else { return Some(Vec::new()) };
+        let mut list = Reader::new(self.binary.debug("ranges"), at as usize);
+        let (mut base, mut found) = (base, Vec::new());
+        loop {
+            match (list.u64()?, list.u64()?) {
+                (0, 0) => return Some(found),
+                (u64::MAX, start) => base = start,
+                (low, high) => found.push((base.wrapping_add(low), base.wrapping_add(high))),
+            }
+        }
+    }
+
+    fn functions(&self, names: &HashMap<u64, &'a str>, out: &mut Vec<Function<'a>>) -> Option<()> {
+        let mut at = self.entries.clone();
+        let (kind, unit) = self.entry(&mut at)??;
+        if kind.tag != tag::UNIT {
+            return None;
+        }
+        let base = unit.low.unwrap_or(0);
+        let (files, rows) = lines(self.binary.debug("line"), unit.lines? as usize)?;
+
+        // Around the current entry: the function that clang put here, or nothing.
+        let mut around: Vec<Option<usize>> = Vec::new();
+        let mut open: Option<Open<'a>> = None;
+        let mut known: HashMap<usize, &'a str> = HashMap::new();
+        let mut starts: HashSet<u64> = HashSet::new();
+        let mut depth = 1;
+        while depth > 0 && at.at < at.data.len() {
+            let Some((kind, entry)) = self.entry(&mut at)? else {
+                depth -= 1;
+                around.pop();
+                if let Some(done) = open.take_if(|open| open.depth == depth) {
+                    out.push(done.finish(&files, &rows));
+                }
+                continue;
+            };
+            let mut inside = around.last().copied().flatten();
+            match (kind.tag, &mut open) {
+                (tag::FUNCTION, None) => {
+                    if let (Some(start), Some(&(_, end))) = (entry.low, self.ranges(&entry, base)?.first())
+                        && let Some(name) = names.get(&start)
+                    {
+                        starts.insert(start);
+                        let has_all_calls = entry.has_all_calls;
+                        let (inlined, ranges, calls) = (Vec::new(), Vec::new(), Vec::new());
+                        let new = Open { start, end, name, has_all_calls, depth, inlined, ranges, calls };
+                        if kind.has_children {
+                            open = Some(new);
+                        } else {
+                            out.push(new.finish(&files, &rows));
+                        }
+                    }
+                }
+                (tag::INLINED, Some(open)) => {
+                    let function = self.known_name(entry.origin?, &mut known)?;
+                    let number = open.inlined.len();
+                    open.ranges.extend(self.ranges(&entry, base)?.into_iter().map(|(low, high)| (low, high, number)));
+                    let (file, line, col) = (entry.file, entry.line as u32, entry.col as u32);
+                    open.inlined.push(Inlined { parent: inside, function, file, line, col });
+                    inside = Some(number);
+                }
+                // The older kind of entry has the place after the call in another field.
+                (tag::CALL | tag::GNU_CALL, Some(open)) if !entry.is_jump => {
+                    let after = if kind.tag == tag::CALL { entry.back } else { entry.low };
+                    let callee = entry.origin.and_then(|origin| self.known_name(origin, &mut known));
+                    open.calls.extend(after.map(|after| (after, callee)));
+                }
+                _ => {}
+            }
+            if kind.has_children {
+                depth += 1;
+                around.push(inside);
+            }
+        }
+        // For Linux, clang leaves out a function if no other one is inside it. Its lines are there, and they say enough.
+        for symbol in self.binary.symbols.iter().filter(|symbol| symbol.defined && symbol.len > 0) {
+            let (start, end) = (symbol.addr, symbol.addr.checked_add(symbol.len)?);
+            if let Some(name) = names.get(&start)
+                && rows.binary_search_by_key(&start, |row| row.addr).is_ok()
+                && starts.insert(start)
+            {
+                let (inlined, ranges, calls) = (Vec::new(), Vec::new(), Vec::new());
+                let new = Open { start, end, name, has_all_calls: false, depth, inlined, ranges, calls };
+                out.push(new.finish(&files, &rows));
+            }
+        }
+        Some(())
+    }
+}
+
+impl<'a> Open<'a> {
+    fn finish(mut self, files: &[&'a str], rows: &[Row]) -> Function<'a> {
+        let Self { start, end, has_all_calls, .. } = self;
+        let first = rows.partition_point(|row| row.addr < start);
+        let rows = &rows[first..first + rows[first..].partition_point(|row| row.addr < end)];
+        let mut ends = std::mem::take(&mut self.calls);
+        if !has_all_calls {
+            ends = rows.iter().skip(1).map(|row| (row.addr, None)).collect();
+            ends.extend(self.ranges.iter().flat_map(|(low, high, _)| [(*low, None), (*high, None)]));
+            ends.push((end, None));
+        }
+        ends.retain(|(at, _)| *at > start && *at <= end);
+        ends.sort_unstable();
+        ends.dedup_by_key(|(at, _)| *at);
+
+        // One is inside of the other, and the inner one has the higher number. So the last one that is still open is
+        // the innermost one.
+        self.ranges.sort_unstable_by_key(|(low, _, number)| (*low, *number));
+        let mut ranges = self.ranges.iter().peekable();
+        let mut inside: Vec<(u64, usize)> = Vec::new();
+        let mut row = 0;
+        let file = |number: u64| (number as usize).checked_sub(1).and_then(|i| files.get(i)).copied().unwrap_or("");
+        let mut pieces: Vec<Piece> = Vec::with_capacity(ends.len());
+        for (end, callee) in ends {
+            // The call itself is just before the place where the function goes on.
+            let at = end - 1;
+            while let Some((_, high, number)) = ranges.next_if(|(low, _, _)| *low <= at) {
+                while inside.pop_if(|(high, _)| *high <= at).is_some() {}
+                if *high > at {
+                    inside.push((*high, *number));
+                }
+            }
+            while inside.pop_if(|(high, _)| *high <= at).is_some() {}
+            while rows.get(row + 1).is_some_and(|next| next.addr <= at) {
+                row += 1;
+            }
+            let places_from = |mut next: Option<usize>, mut place: (u64, u32, u32)| {
+                let mut places = Vec::new();
+                loop {
+                    let one = next.map(|number| &self.inlined[number]);
+                    let function = one.map_or(self.name, |one| one.function);
+                    places.push(Place { function, file: file(place.0), line: place.1, col: place.2 });
+                    let Some(one) = one else { return places };
+                    place = (one.file, one.line, one.col);
+                    next = one.parent;
+                }
+            };
+            let row = rows.get(row).filter(|row| row.addr <= at && !row.is_end);
+            let place = row.map_or((0, 0, 0), |row| (row.file, row.line, row.col));
+            let around = inside.last().map(|(_, number)| *number);
+            let mut maybe = Vec::new();
+            // Then it has no line, or only that of the function around it. A real call always has a column.
+            if callee.is_some() && place.2 == 0 {
+                // Each one comes after the one that it is in.
+                let mut within: HashSet<usize> = around.into_iter().collect();
+                for (number, one) in self.inlined.iter().enumerate().skip(around.map_or(0, |number| number + 1)) {
+                    if around.is_none() || one.parent.is_some_and(|parent| within.contains(&parent)) {
+                        within.insert(number);
+                        maybe.push(places_from(Some(number), (0, 0, 0)));
+                    }
+                    if maybe.len() == MOST_MAYBE {
+                        break;
+                    }
+                }
+            }
+            pieces.push(Piece { end: end - start, callee, places: places_from(around, place), maybe });
+        }
+        Function { name: self.name, size: end - start, is_exact: has_all_calls, pieces }
+    }
+}
+
+/// The names of the files, and which place in them the machine code at each address comes from, in the order of the
+/// addresses.
+fn lines(data: &[u8], at: usize) -> Option<(Vec<&str>, Vec<Row>)> {
+    let mut r = Reader::new(data, at);
+    let len = r.u32()? as usize;
+    let end = r.at.checked_add(len)?;
+    r.data = data.get(..end)?;
+    if r.u16()? != 4 {
+        return None;
+    }
+    let head = r.u32()? as usize;
+    let code = r.at.checked_add(head)?;
+    let (step, _, _) = (u64::from(r.u8()?), r.u8()?, r.u8()?);
+    let (line_base, line_range, first_special) = (r.u8()? as i8, r.u8()?, r.u8()?);
+    if line_range == 0 {
+        return None;
+    }
+    let counts: Vec<u8> = r.take(usize::from(first_special).checked_sub(1)?)?.to_vec();
+    while !r.text()?.is_empty() {}
+    let mut files = Vec::new();
+    loop {
+        let name = r.text()?;
+        if name.is_empty() {
+            break;
+        }
+        files.push(name);
+        for _ in 0..3 {
+            r.uleb()?;
+        }
+    }
+
+    r.at = code;
+    let mut rows = Vec::new();
+    let new = || Row { addr: 0, file: 1, line: 1, col: 0, is_end: false };
+    let mut now = new();
+    let copy = |now: &Row, is_end| Row { is_end, ..*now };
+    let moved = |line: u32, by: i64| (i64::from(line) + by) as u32;
+    while r.at < end {
+        let op = r.u8()?;
+        if op >= first_special {
+            let n = op - first_special;
+            now.addr = now.addr.wrapping_add(u64::from(n / line_range) * step);
+            now.line = moved(now.line, i64::from(line_base) + i64::from(n % line_range));
+            rows.push(copy(&now, false));
+            continue;
+        }
+        match op {
+            0 => {
+                let len = r.uleb()? as usize;
+                let next = r.at.checked_add(len)?;
+                match r.u8()? {
+                    1 => {
+                        rows.push(copy(&now, true));
+                        now = new();
+                    }
+                    2 => now.addr = r.u64()?,
+                    _ => {}
+                }
+                r.at = next;
+            }
+            1 => rows.push(copy(&now, false)),
+            2 => now.addr = now.addr.wrapping_add(r.uleb()?.wrapping_mul(step)),
+            3 => now.line = moved(now.line, r.sleb()?),
+            4 => now.file = r.uleb()?,
+            5 => now.col = r.uleb()? as u32,
+            8 => now.addr = now.addr.wrapping_add(u64::from((255 - first_special) / line_range) * step),
+            9 => now.addr = now.addr.wrapping_add(u64::from(r.u16()?)),
+            _ => {
+                for _ in 0..counts[usize::from(op) - 1] {
+                    r.uleb()?;
+                }
+            }
+        }
+    }
+    // At the same address, the last one counts. An end is before the start of what comes next.
+    rows.sort_by_key(|row| (row.addr, !row.is_end));
+    Some((files, rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Each of the systems that Kraken builds for. clang can compile for all of them everywhere, as long as the code
+    /// needs no header.
+    const SYSTEMS: [&str; 4] = ["arm64-apple-macosx", "x86_64-apple-macosx", "aarch64-linux-gnu", "x86_64-linux-gnu"];
+
+    const CODE: &str = "extern int kr_ask(int);
+_Noreturn extern void kr_panic_it(int);
+static inline int third(int x) { int y = /*c*/kr_ask(x); if (y > 7) kr_panic_it(y); return y * 3; }
+static inline int second(int x) { return /*b*/third(x + 1) + 1; }
+int first(int x) { return /*a*/second(x * 2) + x; }
+__attribute__((noinline)) int by_value(int (*f)(int), int x) { return f(x) + 1; }
+int alone(int x) { return x + 1; }
+";
+
+    fn compile(system: &str, flags: &[&str], code: &str) -> Vec<u8> {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let object = std::env::temp_dir().join(format!("kraken_objects_{}_{count}.o", std::process::id()));
+        let source = object.with_extension("c");
+        std::fs::write(&source, code).unwrap();
+        let mut clang = Command::new("clang");
+        clang.arg(format!("--target={system}")).args(flags).arg("-c").arg(&source).arg("-o").arg(&object);
+        let out = clang.output().unwrap();
+        assert!(out.status.success(), "{system}: {}", String::from_utf8_lossy(&out.stderr));
+        let data = std::fs::read(&object).unwrap();
+        let _ = std::fs::remove_file(object);
+        let _ = std::fs::remove_file(source);
+        data
+    }
+
+    fn described() -> Vec<&'static str> {
+        [&["-O3"][..], &crate::calls::DESCRIBE].concat()
+    }
+
+    fn function<'a, 'b>(all: &'b [Function<'a>], name: &str) -> &'b Function<'a> {
+        all.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("no {name} in {all:#?}"))
+    }
+
+    /// The function, line and column of each place.
+    fn short<'a>(piece: &Piece<'a>) -> Vec<(&'a str, u32, u32)> {
+        piece.places.iter().map(|place| (place.function, place.line, place.col)).collect()
+    }
+
+    #[test]
+    fn optimized_code_lists_each_call_with_all_functions() {
+        let col = |line: usize, mark: &str| CODE.lines().nth(line - 1).unwrap().find(mark).unwrap() as u32 + 6;
+        let (a, b, c) = (col(5, "/*a*/"), col(4, "/*b*/"), col(3, "/*c*/"));
+        for system in SYSTEMS {
+            let flags = [&described()[..], &["-ffunction-sections"]].concat();
+            let binary = Binary::read(compile(system, &flags, CODE)).unwrap();
+            let all = binary.functions().unwrap();
+            let first = function(&all, "first");
+            assert!(first.is_exact, "{system}");
+            let of = |callee: &str| first.pieces.iter().find(|piece| piece.callee == Some(callee)).unwrap();
+            assert_eq!(short(of("kr_ask")), [("third", 3, c), ("second", 4, b), ("first", 5, a)], "{system}");
+            assert_eq!(short(of("kr_panic_it"))[1..], [("second", 4, b), ("first", 5, a)], "{system}");
+            assert_eq!(first.pieces.len(), 2, "{system}: {first:#?}");
+            assert!(first.pieces.iter().all(|piece| piece.end <= first.size && piece.maybe.is_empty()), "{system}");
+            // For Linux, clang doesn't list the calls of the others.
+            let (by_value, alone) = (function(&all, "by_value"), function(&all, "alone"));
+            let call = ("by_value", 6, CODE.lines().nth(5).unwrap().rfind("f(x)").unwrap() as u32 + 1);
+            assert!(by_value.pieces.iter().any(|piece| short(piece) == [call]), "{system}: {by_value:#?}");
+            if by_value.is_exact {
+                assert_eq!((by_value.pieces.len(), by_value.pieces[0].callee), (1, None), "{system}");
+                assert_eq!(alone.pieces, [], "{system}");
+            } else {
+                assert!(system.contains("linux"));
+                assert_eq!(alone.pieces.last().unwrap().end, alone.size, "{system}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_code_is_cut_where_the_place_changes() {
+        for system in SYSTEMS {
+            let binary = Binary::read(compile(system, &["-O0", "-gdwarf-4"], CODE)).unwrap();
+            let all = binary.functions().unwrap();
+            let first = function(&all, "first");
+            assert!(!first.is_exact, "{system}");
+            assert_eq!(first.pieces.last().unwrap().end, first.size, "{system}");
+            let col = CODE.lines().nth(4).unwrap().find("second").unwrap() as u32 + 1;
+            assert!(first.pieces.iter().any(|piece| short(piece) == [("first", 5, col)]), "{system}: {first:#?}");
+        }
+    }
+
+    /// clang makes one call out of two that are the same, and then it doesn't say how `check` was called.
+    #[test]
+    fn a_call_that_was_two_names_every_function() {
+        let code = "_Noreturn extern void kr_panic_it(const int*);
+extern int kr_ask(int);
+extern const int places[];
+static inline int check(int x) { int y = kr_ask(x); if (y > 7) kr_panic_it(&places[3]); return y; }
+static inline int left(int x) { return check(x) + 1; }
+static inline int right(int x) { return check(x) * 3; }
+int both(int x) { return left(x) + right(x + 1); }
+";
+        for system in SYSTEMS {
+            let binary = Binary::read(compile(system, &described(), code)).unwrap();
+            let all = binary.functions().unwrap();
+            let pieces = &function(&all, "both").pieces;
+            let ends: Vec<_> = pieces.iter().filter(|piece| piece.callee == Some("kr_panic_it")).collect();
+            let [one] = ends[..] else { panic!("{system}: {pieces:#?}") };
+            assert_eq!(one.places.last().unwrap().function, "both", "{system}");
+            let maybe: Vec<Vec<_>> =
+                one.maybe.iter().map(|places| places.iter().map(|place| place.function).collect()).collect();
+            for wanted in [["check", "left", "both"], ["check", "right", "both"]] {
+                assert!(maybe.iter().any(|functions| *functions == wanted), "{system}: {maybe:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_no_problem() {
+        let mut next = 7u64;
+        let mut random = |below: usize| {
+            next = next.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (next >> 33) as usize % below
+        };
+        for system in SYSTEMS {
+            let right = compile(system, &described(), CODE);
+            for _ in 0..3000 {
+                let mut data = right.clone();
+                for _ in 0..=random(4) {
+                    let at = random(data.len());
+                    data[at] = random(256) as u8;
+                }
+                if random(4) == 0 {
+                    data.truncate(random(data.len()));
+                }
+                if let Some(binary) = Binary::read(data) {
+                    let _ = (binary.functions(), binary.addresses());
+                }
+            }
+        }
+    }
+}

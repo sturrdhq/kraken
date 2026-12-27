@@ -10,7 +10,7 @@ use crate::c_code::CParts;
 use crate::diagnostics::ColorMode;
 use crate::lint::Style;
 use crate::modules::{self, Unsaved};
-use crate::{codegen_c, ir, stdlib};
+use crate::{VERSION, codegen_c, ir, stdlib};
 
 /// The program that is compiled and run, and what it prints.
 const PROGRAM: &str = "fn main() {
@@ -36,7 +36,7 @@ pub fn run() -> i32 {
         style: ColorMode::Auto.style(io::stdout().is_terminal()),
         problems: 0,
     };
-    report.ok(&format!("kraken {}", env!("CARGO_PKG_VERSION")));
+    report.ok(&format!("kraken {VERSION}"));
 
     let clang = clang_version();
     match &clang {
@@ -150,7 +150,7 @@ fn smoke_test() -> Result<(), String> {
 fn compile_and_run(folder: &Path) -> Result<(), String> {
     let program = folder.join("main");
     let c_source = translate(&folder.join("main.kr")).map_err(|err| not_compiled(&err))?;
-    codegen_c::compile_c(&c_source, &program, true, false, &CParts::default()).map_err(|err| not_compiled(&err))?;
+    codegen_c::compile_c(&c_source, &program, true, false, &CParts::default(), None).map_err(|err| not_compiled(&err))?;
 
     let not_run = |err: &str| with_details("compiled binary failed to run", err);
     let output = Command::new(&program).output().map_err(|err| not_run(&err.to_string()))?;

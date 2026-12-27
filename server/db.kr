@@ -1,10 +1,14 @@
+import { Set } from "std/collections"
 import { Docs } from "std/docs"
 import { encode_base64_url } from "std/encoding"
 import "std/fs"
+import sha256_hex from "std/hash"
 import { render } from "std/markdown"
 import "std/os"
 import "std/path"
 import "std/sqlite"
+import "std/sync"
+import { Sender, Shared } from "std/sync"
 import { Found, Program, Snippet } from "website"
 
 const MAX_SEARCH_RESULTS: int = 20
@@ -12,17 +16,35 @@ const MAX_SEARCH_RESULTS: int = 20
 /// 128 bits, which nobody can guess.
 const SHARE_ID_BYTES: usize = 16
 
+/// How many snippets are kept at the same time. Each has at most 64 KiB, so together they take up to 200 MB of
+/// the disk with the files of SQLite, however many somebody sends.
+pub const MOST_SHARES: int = 2000
+
+/// How many of them can be from one visitor.
+pub const MOST_FOR_ONE: int = 20
+
+/// What `save_share` did.
+pub enum Saved {
+    Id(id: str)
+    // There is no room for anybody.
+    Full
+    // This visitor has as many as one can have.
+    TooMany
+}
+
 /// SQLite-backed store for FTS5 docs search and temporary expiring playground snippets.
 /// Many requests can use it at the same time, because each one prepares its own statements.
 pub struct Store {
     db: sqlite.Db
+    // The database has no addresses of visitors, only a hash that nobody can turn back without this.
+    secret: str
 
     pub fn open(db_path: &str) -> Store fails str {
         let db = try sqlite.Db.open(db_path)
         try db.exec(
-            "CREATE TABLE IF NOT EXISTS shares (\n    id TEXT PRIMARY KEY,\n    file TEXT NOT NULL,\n    code TEXT NOT NULL,\n    expires_at INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_shares_expires ON shares(expires_at);\nDROP TABLE IF EXISTS docs_fts;\nCREATE VIRTUAL TABLE docs_fts USING fts5(\n    page UNINDEXED,\n    place UNINDEXED,\n    title,\n    body,\n    tokenize = 'porter unicode61'\n);",
+            "DROP TABLE IF EXISTS shares;\nCREATE TABLE IF NOT EXISTS snippets (\n    id TEXT PRIMARY KEY,\n    file TEXT NOT NULL,\n    code TEXT NOT NULL,\n    visitor TEXT NOT NULL,\n    expires_at INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_snippets_expires ON snippets(expires_at);\nCREATE INDEX IF NOT EXISTS idx_snippets_visitor ON snippets(visitor);\nDROP TABLE IF EXISTS docs_fts;\nCREATE VIRTUAL TABLE docs_fts USING fts5(\n    page UNINDEXED,\n    place UNINDEXED,\n    title,\n    body,\n    tokenize = 'porter unicode61'\n);",
         )
-        return Store(db: db)
+        return Store(db: db, secret: encode_base64_url(&os.random_bytes(SHARE_ID_BYTES)))
     }
 
     /// Indexes every docs chapter from `docs` (by intro + each `##` section) into `docs_fts`.
@@ -70,7 +92,7 @@ pub struct Store {
 
     /// Queries `docs_fts` with BM25 ranking (weighting title hits above body hits) and plain snippets.
     pub fn search_docs(&self, words: &str) -> [Found] fails str {
-        let quoted = sqlite.fts5_quote(words)
+        let quoted = each_once(&sqlite.fts5_quote(words))
         if quoted.is_empty() { return [] }
         let mut stmt = try self.db.prepare(
             "SELECT page, place, title, snippet(docs_fts, 3, '', '', '...', 24)\nFROM docs_fts\nWHERE docs_fts MATCH ?1\nORDER BY bm25(docs_fts, 0.0, 0.0, 4.0, 1.0)\nLIMIT ?2",
@@ -92,17 +114,19 @@ pub struct Store {
 
     /// Removes all snippets whose `expires_at <= now_sec`.
     pub fn prune_expired(&self, now_sec: int) -> int fails str {
-        let mut stmt = try self.db.prepare("DELETE FROM shares WHERE expires_at <= ?1")
+        let mut stmt = try self.db.prepare("DELETE FROM snippets WHERE expires_at <= ?1")
         try stmt.bind_int(1, now_sec)
         let _ = try stmt.step()
         return self.db.changes()
     }
 
-    /// Prunes expired rows, stores `snippet` under a random base64url ID, and returns the ID.
-    pub fn save_share(&self, snippet: &Snippet, now_sec: int) -> str fails str {
+    /// Prunes expired rows, and stores `snippet` under a random base64url ID if there is room for it. That is one
+    /// step, so that many requests at the same time can't get above the limits.
+    pub fn save_share(&self, snippet: &Snippet, visitor: &str, now_sec: int) -> Saved fails str {
         let _ = try self.prune_expired(now_sec)
+        let who = sha256_hex(f"{self.secret} {visitor}".bytes())
         let mut insert = try self.db.prepare(
-            "INSERT INTO shares (id, file, code, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO snippets (id, file, code, expires_at, visitor)\nSELECT ?1, ?2, ?3, ?4, ?5\nWHERE (SELECT COUNT(*) FROM snippets) < ?6\n  AND (SELECT COUNT(*) FROM snippets WHERE visitor = ?5) < ?7\nRETURNING id",
         )
         for _ in 0..4 {
             let id = encode_base64_url(&os.random_bytes(SHARE_ID_BYTES))
@@ -111,16 +135,27 @@ pub struct Store {
             try insert.bind_text(2, &snippet.program.file)
             try insert.bind_text(3, &snippet.program.code)
             try insert.bind_int(4, snippet.expires)
-            let _ = insert.step() else _ { continue }
-            return id
+            try insert.bind_text(5, &who)
+            try insert.bind_int(6, MOST_SHARES)
+            try insert.bind_int(7, MOST_FOR_ONE)
+            let has_room = insert.step() else _ { continue }
+            if has_room { return Saved.Id(id) }
+            return (try self.count_of(&who)) < MOST_FOR_ONE ? Saved.Full : Saved.TooMany
         }
         fail str("failed to allocate unique share id")
+    }
+
+    fn count_of(&self, who: &str) -> int fails str {
+        let mut stmt = try self.db.prepare("SELECT COUNT(*) FROM snippets WHERE visitor = ?1")
+        try stmt.bind_text(1, who)
+        let _ = try stmt.step()
+        return try stmt.column_int(0)
     }
 
     /// Loads an unexpired snippet by ID, returning `none` if missing or expired.
     pub fn load_share(&self, id: &str, now_sec: int) -> Snippet? fails str {
         let mut stmt = try self.db.prepare(
-            "SELECT file, code, expires_at FROM shares WHERE id = ?1 AND expires_at > ?2",
+            "SELECT file, code, expires_at FROM snippets WHERE id = ?1 AND expires_at > ?2",
         )
         try stmt.bind_text(1, id)
         try stmt.bind_int(2, now_sec)
@@ -131,6 +166,18 @@ pub struct Store {
         let expires = try stmt.column_int(2)
         return Snippet(program: Program(file: file, code: code), expires: expires)
     }
+}
+
+/// The words without those that were there before. Searching for a word again costs time and finds nothing new.
+/// `words` comes from `fts5_quote`, which leaves one space between two words, whatever the visitor typed there.
+fn each_once(words: &str) -> str {
+    let mut seen = Set[str].new()
+    let mut out = str("")
+    for word in words.split(" ") {
+        if word.is_empty() || !seen.insert(word.to_lower()) { continue }
+        out.push_str(f"{word} ")
+    }
+    return out
 }
 
 fn rollback_quiet(db: &sqlite.Db) {
@@ -201,14 +248,8 @@ test "sqlite store saves, loads, and expires playground snippets" {
         program: Program(file: str("hello.kr"), code: str("fn main() { print(1) }\n")),
         expires: 2000,
     )
-    let id1 = store.save_share(&s1, 1000) else err {
-        assert(false, &err)
-        return
-    }
-    let id2 = store.save_share(&s1, 1000) else err {
-        assert(false, &err)
-        return
-    }
+    let id1 = saved(&store, &s1, "a", 1000)
+    let id2 = saved(&store, &s1, "a", 1000)
     assert(id1.len() == 22)
     assert(id1 != id2)
 
@@ -233,6 +274,73 @@ test "sqlite store saves, loads, and expires playground snippets" {
         return
     }
     assert(pruned == 2)
+}
+
+/// For the tests: saves a snippet, and gives its id, or a word for what went wrong.
+fn saved(store: &Store, snippet: &Snippet, visitor: &str, now_sec: int) -> str {
+    let done = store.save_share(snippet, visitor, now_sec) else err { return err }
+    return when done {
+        Id(id) { id }
+        Full { str("full") }
+        TooMany { str("too many") }
+    }
+}
+
+/// Saves as many as possible for 30 visitors, who each want 5 too many.
+fn save_many(store: Shared[Store], first: int, done: Sender[int]) {
+    let snippet = Snippet(
+        program: Program(file: str("a.kr"), code: str("fn main() {}\n")),
+        expires: 2000,
+    )
+    let mut count = 0
+    for i in 0..30 * (MOST_FOR_ONE + 5) {
+        if saved(store.get(), &snippet, &f"{first + i % 30}", 1000).len() == 22 { count += 1 }
+    }
+    let _ = done.send(count)
+}
+
+test "keeps exactly so many snippets, also with many visitors at once" {
+    let opened = Store.open(":memory:") else err {
+        assert(false, &err)
+        return
+    }
+    let store = sync.shared(opened)
+    let done = sync.channel[int](8)
+    // Two tasks for each visitor, and more visitors than there is room for.
+    for i in 0..8 {
+        sync.spawn3(save_many, store.clone_handle(), i / 2 * 30, done.sender.clone_handle())
+    }
+    let mut count = 0
+    for _ in 0..8 { count += done.receiver.recv() else 0 }
+    assert(count == MOST_SHARES, f"kept {count}")
+
+    let snippet = Snippet(
+        program: Program(file: str("a.kr"), code: str("fn main() {}\n")),
+        expires: 3000,
+    )
+    assert(saved(store.get(), &snippet, "new", 1999) == "full")
+    assert(saved(store.get(), &snippet, "new", 2000).len() == 22)
+}
+
+test "one visitor can only keep some snippets, and the others have room" {
+    let store = Store.open(":memory:") else err {
+        assert(false, &err)
+        return
+    }
+    let snippet = Snippet(
+        program: Program(file: str("a.kr"), code: str("fn main() {}\n")),
+        expires: 2000,
+    )
+    for _ in 0..MOST_FOR_ONE { assert(saved(&store, &snippet, "1.2.3.4", 1000).len() == 22) }
+    assert(saved(&store, &snippet, "1.2.3.4", 1000) == "too many")
+    assert(saved(&store, &snippet, "1.2.3.5", 1000).len() == 22)
+    assert(saved(&store, &snippet, "1.2.3.4", 2000).len() == 22)
+}
+
+test "searches for each word once" {
+    assert(each_once(&sqlite.fts5_quote("the  The list the of")) == "\"the\" \"list\" \"of\" ")
+    assert(each_once(&sqlite.fts5_quote("the\tthe\nTHE\r\nthe list")) == "\"the\" \"list\" ")
+    assert(each_once(&sqlite.fts5_quote(" \t")) == "")
 }
 
 test "sqlite fts5 indexes docs chapters and ranks search queries" {

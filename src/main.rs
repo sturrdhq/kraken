@@ -2,7 +2,9 @@ mod analysis;
 mod ast;
 mod c_code;
 mod cache;
+mod calls;
 mod checker;
+mod clang;
 mod codegen_c;
 mod crashes;
 mod diagnostics;
@@ -18,6 +20,7 @@ mod lsp_update;
 mod manifest;
 mod modules;
 mod names;
+mod objects;
 mod parallel_build;
 mod parser;
 mod parts;
@@ -110,6 +113,9 @@ const COMMANDS: [Usage; 13] = [
     Usage { name: "doctor", text: "usage: kraken doctor", options: &[] },
 ];
 
+/// The version and the commit that this compiler was built from: `0.2.0 (d9cdaff0, 2026-12-27)`.
+const VERSION: &str = kraken_version::version!();
+
 const HELP: &str = concat!(
     "kraken ",
     env!("CARGO_PKG_VERSION"),
@@ -181,7 +187,7 @@ fn run_command() {
             }
             process::exit(doctor::run());
         }
-        "-V" | "--version" => println!("kraken {}", env!("CARGO_PKG_VERSION")),
+        "-V" | "--version" => println!("kraken {VERSION}"),
         // The reader may close early, as `head` does. The same goes for `print_usage`.
         "-h" | "--help" | "help" => drop(io::stdout().write_all(HELP.as_bytes())),
         other => stop(unknown_command(other)),

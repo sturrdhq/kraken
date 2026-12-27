@@ -1,3 +1,5 @@
+import { show, show_item, shown } from "std/traits"
+
 /// A map that keeps its keys in order, from small to large.
 ///
 /// Keys can be of any type that has `<`: numbers, `char`, `str` and `&str`. A `nan` key comes last.
@@ -49,30 +51,32 @@ pub struct BTreeMap[K, V] {
             while true {
                 let i = search_ord(&node.keys, &key)
                 if i < node.keys.len() && node.keys[i] == key {
-                    return replace(&mut node.values, i, value)
+                    return replace(&mut node.values[i], value)
                 }
                 if node.kids.is_empty() {
                     if node.keys.len() >= most_keys() { break }
-                    insert_at(&mut node.keys, i, key)
-                    insert_at(&mut node.values, i, value)
+                    node.keys.insert(i, key)
+                    node.values.insert(i, value)
                     self.count += 1
                     return none
                 }
                 if node.kids[i].kids.is_empty() {
                     let parent_full = node.keys.len() >= most_keys()
                     let mut need_split = false
+                    let mut added: usize = 0
                     {
                         let leaf = &mut node.kids[i]
                         let j = search_ord(&leaf.keys, &key)
                         if j < leaf.keys.len() && leaf.keys[j] == key {
-                            return replace(&mut leaf.values, j, value)
+                            return replace(&mut leaf.values[j], value)
                         }
                         if parent_full && leaf.keys.len() >= most_keys() { break }
-                        insert_at(&mut leaf.keys, j, key)
-                        insert_at(&mut leaf.values, j, value)
+                        leaf.keys.insert(j, key)
+                        leaf.values.insert(j, value)
+                        added = j
                         need_split = leaf.keys.len() > most_keys()
                     }
-                    if need_split { node.split_kid(i) }
+                    if need_split { node.split_leaf(i, added) }
                     self.count += 1
                     return none
                 }
@@ -105,8 +109,8 @@ pub struct BTreeMap[K, V] {
                 let found = i < node.keys.len() && node.keys[i] == *key
                 if node.kids.is_empty() {
                     if !found { return none }
-                    remove_at(&mut node.keys, i)
-                    let old = remove_at(&mut node.values, i)
+                    node.keys.remove(i)
+                    let old = node.values.remove(i)
                     self.count -= 1
                     return old
                 }
@@ -120,8 +124,8 @@ pub struct BTreeMap[K, V] {
                         let j = search_ord(&leaf.keys, key)
                         if j >= leaf.keys.len() || leaf.keys[j] != *key { return none }
                         if parent_min && leaf.keys.len() <= least_keys() { break }
-                        remove_at(&mut leaf.keys, j)
-                        removed = remove_at(&mut leaf.values, j)
+                        leaf.keys.remove(j)
+                        removed = leaf.values.remove(j)
                         need_repair = leaf.keys.len() < least_keys()
                     }
                     if need_repair { node.repair_kid(i) }
@@ -232,6 +236,23 @@ pub struct BTreeMap[K, V] {
     }
 }
 
+/// Shows a map in the order of its keys: `{1: "a", 2: "b"}`.
+impl Debug for BTreeMap[K, V] {
+    fn string(&self) -> str {
+        show("{")
+        let mut is_first = true
+        for e in self.iter() {
+            if !is_first { show(", ") }
+            is_first = false
+            show_item(e.key)
+            show(": ")
+            show_item(e.value)
+        }
+        show("}")
+        return shown()
+    }
+}
+
 /// A key of a `BTreeMap` and its value.
 pub struct Entry[K, V] {
     pub key: &K
@@ -306,10 +327,10 @@ struct Node[K, V] {
     /// May leave this node with one key too many.
     fn insert(&mut self from key, value, key: K, value: V) -> V? {
         let i = search_any(&self.keys, &key)
-        if self.has(i, &key) { return replace(&mut self.values, i, value) }
+        if self.has(i, &key) { return replace(&mut self.values[i], value) }
         if self.kids.is_empty() {
-            insert_at(&mut self.keys, i, key)
-            insert_at(&mut self.values, i, value)
+            self.keys.insert(i, key)
+            self.values.insert(i, value)
             return none
         }
         let old = self.kids[i].insert(key, value)
@@ -323,8 +344,8 @@ struct Node[K, V] {
         let found = self.has(i, key)
         if self.kids.is_empty() {
             if !found { return none }
-            remove_at(&mut self.keys, i)
-            return remove_at(&mut self.values, i)
+            self.keys.remove(i)
+            return self.values.remove(i)
         }
         if !found {
             let old = self.kids[i].remove(key)
@@ -371,8 +392,8 @@ struct Node[K, V] {
 
     fn borrow_from_left(&mut self, i: usize, take: usize) {
         let orig_n = self.kids[i].keys.len()
-        reverse(&mut self.kids[i].keys)
-        reverse(&mut self.kids[i].values)
+        self.kids[i].keys.reverse()
+        self.kids[i].values.reverse()
         for _ in 1..take {
             let k = self.kids[i - 1].keys.pop() else { break }
             let v = self.kids[i - 1].values.pop() else { break }
@@ -381,26 +402,26 @@ struct Node[K, V] {
         }
         let key = self.kids[i - 1].keys.pop() else { return }
         let value = self.kids[i - 1].values.pop() else { return }
-        let old_key = replace(&mut self.keys, i - 1, key) else { return }
-        let old_value = replace(&mut self.values, i - 1, value) else { return }
-        insert_at(&mut self.kids[i].keys, orig_n, old_key)
-        insert_at(&mut self.kids[i].values, orig_n, old_value)
-        reverse(&mut self.kids[i].keys)
-        reverse(&mut self.kids[i].values)
+        let old_key = replace(&mut self.keys[i - 1], key)
+        let old_value = replace(&mut self.values[i - 1], value)
+        self.kids[i].keys.insert(orig_n, old_key)
+        self.kids[i].values.insert(orig_n, old_value)
+        self.kids[i].keys.reverse()
+        self.kids[i].values.reverse()
         if !self.kids[i - 1].kids.is_empty() {
-            reverse(&mut self.kids[i].kids)
+            self.kids[i].kids.reverse()
             for _ in 0..take {
                 let moved = self.kids[i - 1].kids.pop() else { break }
                 self.kids[i].kids.push(moved)
             }
-            reverse(&mut self.kids[i].kids)
+            self.kids[i].kids.reverse()
         }
     }
 
     fn borrow_from_right(&mut self, i: usize, take: usize) {
         let sep_pos = self.kids[i].keys.len()
-        reverse(&mut self.kids[i + 1].keys)
-        reverse(&mut self.kids[i + 1].values)
+        self.kids[i + 1].keys.reverse()
+        self.kids[i + 1].values.reverse()
         for _ in 1..take {
             let k = self.kids[i + 1].keys.pop() else { break }
             let v = self.kids[i + 1].values.pop() else { break }
@@ -409,44 +430,61 @@ struct Node[K, V] {
         }
         let key = self.kids[i + 1].keys.pop() else { return }
         let value = self.kids[i + 1].values.pop() else { return }
-        let old_key = replace(&mut self.keys, i, key) else { return }
-        let old_value = replace(&mut self.values, i, value) else { return }
-        insert_at(&mut self.kids[i].keys, sep_pos, old_key)
-        insert_at(&mut self.kids[i].values, sep_pos, old_value)
-        reverse(&mut self.kids[i + 1].keys)
-        reverse(&mut self.kids[i + 1].values)
+        let old_key = replace(&mut self.keys[i], key)
+        let old_value = replace(&mut self.values[i], value)
+        self.kids[i].keys.insert(sep_pos, old_key)
+        self.kids[i].values.insert(sep_pos, old_value)
+        self.kids[i + 1].keys.reverse()
+        self.kids[i + 1].values.reverse()
         if !self.kids[i + 1].kids.is_empty() {
-            reverse(&mut self.kids[i + 1].kids)
+            self.kids[i + 1].kids.reverse()
             for _ in 0..take {
                 let moved = self.kids[i + 1].kids.pop() else { break }
                 self.kids[i].kids.push(moved)
             }
-            reverse(&mut self.kids[i + 1].kids)
+            self.kids[i + 1].kids.reverse()
         }
     }
 
     /// Moves everything from the kid after `i`, and the key between the two, into kid `i`.
     fn join_kids(&mut self, i: usize) {
-        let mut right = remove_at(&mut self.kids, i + 1) else { return }
-        let key = remove_at(&mut self.keys, i) else { return }
-        let value = remove_at(&mut self.values, i) else { return }
+        let right = self.kids.remove(i + 1) else { return }
+        let key = self.keys.remove(i) else { return }
+        let value = self.values.remove(i) else { return }
         let left = &mut self.kids[i]
         left.keys.push(key)
         left.values.push(value)
-        append(&mut left.keys, &mut right.keys)
-        append(&mut left.values, &mut right.values)
-        if !right.kids.is_empty() { append(&mut left.kids, &mut right.kids) }
+        left.keys.append(right.keys)
+        left.values.append(right.values)
+        if !right.kids.is_empty() { left.kids.append(right.kids) }
     }
 
     /// Splits a kid in two, and puts the key from its middle between them.
-    fn split_kid(&mut self, i: usize) {
+    fn split_kid(&mut self, i: usize) { self.split_kid_at(i, self.kids[i].keys.len() / 2) }
+
+    /// Splits a leaf after a key was added at `added`. If keys come in order, the next ones all go to the same side, and
+    /// the other side stays as it is. So that one gets more than half of the keys. In falling order it gets `half_room`
+    /// of them, so it has no empty room.
+    fn split_leaf(&mut self, i: usize, added: usize) {
+        let len = self.kids[i].keys.len()
+        if added + 1 == len && i + 1 == self.kids.len() {
+            self.split_kid_at(i, len - 1 - least_keys())
+        } else if added == 0 && i == 0 {
+            self.split_kid_at(i, len - 1 - half_room())
+        } else {
+            self.split_kid(i)
+        }
+    }
+
+    /// The key at `middle` goes up, and the ones after it to a new kid.
+    fn split_kid_at(&mut self, i: usize, middle: usize) {
         let kid = &mut self.kids[i]
-        let right = kid.split_off(kid.keys.len() / 2 + 1)
+        let right = kid.split_off(middle + 1)
         let key = kid.keys.pop() else { return }
         let value = kid.values.pop() else { return }
-        insert_at(&mut self.keys, i, key)
-        insert_at(&mut self.values, i, value)
-        insert_at(&mut self.kids, i + 1, right)
+        self.keys.insert(i, key)
+        self.values.insert(i, value)
+        self.kids.insert(i + 1, right)
     }
 
     /// Moves the keys, values and kids from `start` on to a new node.
@@ -458,6 +496,16 @@ struct Node[K, V] {
             kids: kids,
         )
     }
+}
+
+/// Takes out all values from a position on, in the same order.
+fn take_from[T](list: &mut [T], start: usize) -> [T] {
+    let mut out: [T] = []
+    let count = list.len() - start
+    out.reserve(count > half_room() ? count : half_room())
+    while list.len() > start { out.push(list.pop() else { break }) }
+    out.reverse()
+    return out
 }
 
 /// Strided sequential search for the first key that is not less than `key` (assuming `!is_nan(key)`).
@@ -480,3 +528,6 @@ fn search_any[K](keys: &[K], key: &K) -> usize {
 fn most_keys() -> usize { return 62 }
 
 fn least_keys() -> usize { return 20 }
+
+/// The room for keys in a new node. If it needs more, the list doubles it, and that is enough for `most_keys` and one more.
+fn half_room() -> usize { return 32 }

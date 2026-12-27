@@ -42,6 +42,7 @@ typedef unsigned __int128 kr_u128;
 #if defined(__GNUC__) || defined(__clang__)
 #define KR_UNUSED __attribute__((unused))
 #define KR_NOINLINE __attribute__((noinline))
+#define KR_INLINE static inline __attribute__((always_inline))
 #define KR_COLD __attribute__((cold))
 #define KR_HIDDEN __attribute__((visibility("hidden")))
 /* A function that never crashes, or only in a way that ends the whole program. */
@@ -51,6 +52,7 @@ typedef unsigned __int128 kr_u128;
 #else
 #define KR_UNUSED
 #define KR_NOINLINE
+#define KR_INLINE static inline
 #define KR_COLD
 #define KR_HIDDEN
 #define KR_CALM
@@ -67,6 +69,15 @@ typedef unsigned __int128 kr_u128;
 #define KR_ALWAYS(c) ((void)0)
 #define KR_NEVER kr_fatal("unreachable")
 #define KR_KEEP_BRANCH ((void)0)
+#endif
+/* Fills `count` slots of a `Deque` that are empty with junk, so that reading one by mistake shows. Only without `-O`, or
+ * with `-DKR_JUNK_IN_SLOTS` for tests. */
+#if !defined(__OPTIMIZE__) || defined(KR_JUNK_IN_SLOTS)
+#define KR_EMPTIED(slots, count) memset((slots), 0xAA, (count) * sizeof *(slots))
+#define KR_EXPECTS_EMPTY(is_empty) do { if (!(is_empty)) kr_fatal("a slot isn't empty"); } while (0)
+#else
+#define KR_EMPTIED(slots, count) ((void)0)
+#define KR_EXPECTS_EMPTY(is_empty) ((void)0)
 #endif
 /* `(KrOpt_x){true, value}` where a `KrOpt_x` has no `is_some` would put `true` into the value. */
 #if defined(__clang__)
@@ -97,16 +108,33 @@ KR_CRASH_LINK _Noreturn void kr_crash(void);
 #define kr_crash abort
 #endif
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic(const char* msg) {
+/* Shows the functions that led here, with the place of each call. `src/runtime/calls.c` does that, if the compiler has
+   added it with the table that it needs. It is in a file of its own, so that not every build has to compile it.
+   `at` is the place of the check that failed, if the message has one. */
+struct KrAt;
+KR_COLD static void kr_calls_show(const struct KrAt* at);
+#if defined(KR_SHOWS_CALLS)
+extern void kr_calls_list(const void* at, uintptr_t stack_end) KR_HIDDEN;
+extern void kr_calls_list_overflow(const void* context, uintptr_t stack_end) KR_HIDDEN;
+#endif
+
+/* The lock keeps the messages of two threads apart. */
+KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_panic_show(const char* msg) {
     fflush(stdout);
+    flockfile(stderr);
     fprintf(stderr, "kraken panic: %s\n", msg);
+    kr_calls_show(NULL);
+    funlockfile(stderr);
+}
+
+KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic(const char* msg) {
+    kr_panic_show(msg);
     kr_crash();
 }
 
 /* Like `kr_panic`, but always ends the whole program. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static _Noreturn void kr_fatal(const char* msg) {
-    fflush(stdout);
-    fprintf(stderr, "kraken panic: %s\n", msg);
+    kr_panic_show(msg);
     abort();
 }
 
@@ -117,12 +145,14 @@ typedef struct KrAt {
     unsigned col;
 } KrAt;
 
-/* Crashes with a message about a failed check. `at` can be NULL. It is a single call of `fprintf`, so that
-   the messages of two threads don't mix. */
+/* Crashes with a message about a failed check. `at` can be NULL. */
 #define KR_PANIC_SHOW(at, format, ...) do { \
     fflush(stdout); \
+    flockfile(stderr); \
     if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
     else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (at)->col); \
+    kr_calls_show(at); \
+    funlockfile(stderr); \
     kr_crash(); \
 } while (0)
 
@@ -283,6 +313,9 @@ static void kr_on_bad_access(int sig, siginfo_t* info, void* context) {
         while (atomic_flag_test_and_set(&reported)) pause(); /* another thread is ending it */
         ssize_t n = write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)n;
+#if defined(KR_SHOWS_CALLS)
+        kr_calls_list_overflow(context, g->high);
+#endif
         abort();
     }
     /* The signal is blocked until this handler returns, and then ends the program
@@ -412,7 +445,18 @@ __attribute__((constructor)) static void kr_stack_guard_init(void) {
     kr_stack_guard_set(true);
 }
 
+#define KR_HAS_STACK_GUARD 1
 #endif
+
+KR_COLD static void kr_calls_show(const KrAt* at) {
+#if !defined(KR_SHOWS_CALLS)
+    (void)at;
+#elif defined(KR_HAS_STACK_GUARD)
+    kr_calls_list(at, kr_stack_guard.high);
+#else
+    kr_calls_list(at, 0);
+#endif
+}
 
 /* ============================================================================
  * Sized-Free Runtime Allocator
@@ -1406,10 +1450,52 @@ KR_UNUSED static inline void kr_str_drop(KrStr* s) {
     s->cap = 0;
 }
 
-KR_UNUSED static inline bool kr_strview_eq(KrStrView a, KrStrView b) {
+/* Whether two places have the same `n` bytes, for an `n` from 1 to 32 that the compiler knows, as the length of a text that
+ * is written in the program. `clang` can compare a `memcmp` with 0 without a call too, but at `-O3` it often puts a step in
+ * between, and then it doesn't see any more that only this matters. Two loads can have some bytes in common.
+ *
+ * `KR_FIXED` asks for that. A function that does has to be `KR_INLINE`, because in a large program `clang` would keep one
+ * copy for all callers, which doesn't know the length. */
+#if defined(__OPTIMIZE__)
+#define KR_FIXED(n) (__builtin_constant_p(n) && (n) > 0 && (n) <= 32)
+#else
+#define KR_FIXED(n) 0
+#endif
+
+KR_UNUSED KR_INLINE uint64_t kr_differ_8(const uint8_t* a, const uint8_t* b, size_t at) {
+    uint64_t x, y;
+    memcpy(&x, a + at, 8);
+    memcpy(&y, b + at, 8);
+    return x ^ y;
+}
+
+KR_UNUSED KR_INLINE uint32_t kr_differ_4(const uint8_t* a, const uint8_t* b, size_t at) {
+    uint32_t x, y;
+    memcpy(&x, a + at, 4);
+    memcpy(&y, b + at, 4);
+    return x ^ y;
+}
+
+KR_UNUSED KR_INLINE bool kr_same_fixed(const uint8_t* a, const uint8_t* b, size_t n) {
+    if (n > 16) {
+        uint64_t first = kr_differ_8(a, b, 0) | kr_differ_8(a, b, 8);
+        return (first | kr_differ_8(a, b, n - 16) | kr_differ_8(a, b, n - 8)) == 0;
+    }
+    if (n >= 8) return (kr_differ_8(a, b, 0) | kr_differ_8(a, b, n - 8)) == 0;
+    if (n >= 4) return (kr_differ_4(a, b, 0) | kr_differ_4(a, b, n - 4)) == 0;
+    return ((a[0] ^ b[0]) | (a[n / 2] ^ b[n / 2]) | (a[n - 1] ^ b[n - 1])) == 0;
+}
+
+KR_UNUSED static inline bool kr_strview_same(KrStrView a, KrStrView b) {
     if (a.len != b.len) return false;
     if (a.len == 0 || a.ptr == b.ptr) return true;
     return memcmp(a.ptr, b.ptr, a.len) == 0;
+}
+
+KR_UNUSED KR_INLINE bool kr_strview_eq(KrStrView a, KrStrView b) {
+    if (KR_FIXED(b.len)) return a.len == b.len && kr_same_fixed(a.ptr, b.ptr, b.len);
+    if (KR_FIXED(a.len)) return a.len == b.len && kr_same_fixed(a.ptr, b.ptr, a.len);
+    return kr_strview_same(a, b);
 }
 
 KR_UNUSED static inline int kr_strview_cmp(KrStrView a, KrStrView b) {
@@ -2298,6 +2384,9 @@ typedef struct KrAt {
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
 
+/// Writes the list of functions that led to a crash. A file of its own, which is compiled once and then kept.
+pub static KRAKEN_CALLS_C: &str = include_str!("runtime/calls.c");
+
 /// The table of a map. Needs `KRAKEN_RUNTIME_H` before it. Only programs with a map get it.
 pub static KRAKEN_MAP_H: &str = include_str!("runtime/map.h");
 
@@ -2403,6 +2492,7 @@ mod tests {
                 ("sqlite.h", KRAKEN_SQLITE_H),
                 ("tls.h", KRAKEN_TLS_H),
                 ("compress.h", KRAKEN_COMPRESS_H),
+                ("calls.c", KRAKEN_CALLS_C),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }
@@ -2573,7 +2663,7 @@ mod tests {
         let dir = TempDir::new("clash");
         for release in [true, false] {
             let bin = dir.0.join(format!("clash_{release}"));
-            crate::codegen_c::compile_c(&source, &bin, release, true, &crate::c_code::CParts::default()).unwrap();
+            crate::codegen_c::compile_c(&source, &bin, release, true, &crate::c_code::CParts::default(), None).unwrap();
             let got = run_crash(&bin, &["clash"], 8192);
             assert_eq!(got, (SIGABRT, STACK_MESSAGE.to_string()), "release: {release}");
         }

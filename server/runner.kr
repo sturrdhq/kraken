@@ -31,6 +31,13 @@ const MAX_JOBS: usize = 2
 /// How long a visitor waits for the others before the answer is `Trouble.Busy`.
 const QUEUE_TIMEOUT_MS: int = 10000
 
+/// How many programs can be here at once, with those that are running. In 10 seconds, no more get their turn.
+const MOST_HERE: int = 20
+
+/// How many of them can be from one visitor. So nobody can take all places, and the next free one goes to somebody
+/// who waits already.
+const MOST_FROM_ONE: int = 2
+
 /// Runs and formats playground programs, a few at a time. The others wait for their turn.
 ///
 /// Waiting for another program keeps a whole thread of the operating system. So each job gets its own thread,
@@ -40,6 +47,7 @@ pub struct Runner {
     next_uid: Mutex[int]
     // Has a value for each job that is running.
     jobs: Channel[bool]
+    here: Mutex[Here]
 
     pub fn new(kraken_bin: &str, sandbox_bin: &str) -> Runner {
         let resolved_kraken = resolve_tool(kraken_bin)
@@ -49,29 +57,40 @@ pub struct Runner {
             tools: Tools(kraken_bin: resolved_kraken, sandbox_bin: resolved_sandbox),
             next_uid: sync.mutex(SANDBOX_UID_BASE + offset),
             jobs: sync.channel(MAX_JOBS),
+            here: sync.mutex(Here(all: 0, from: [:])),
         )
     }
 
-    pub fn run_program(&self, program: &Program) -> Ran fails Trouble {
-        try self.wait_for_turn()
-        return when try self.finish(Job.Run(program: program.copy(), uid: self.take_user())) {
+    pub fn run_program(&self, program: &Program, visitor: &str) -> Ran fails Trouble {
+        if has_extern(&program.code) {
+            return Ran(outcome: Outcome.CompileError, output: str(""), error: str(NO_C), cut: false)
+        }
+        try self.wait_for_turn(visitor)
+        let job = Job.Run(program: program.copy(), uid: self.take_user())
+        return when try self.finish(job, visitor) {
             Ran(ran) { ran }
             Formatted(_) { fail Trouble.Broken }
             Failed(trouble) { fail trouble }
         }
     }
 
-    pub fn format_program(&self, program: &Program) -> Formatted fails Trouble {
-        try self.wait_for_turn()
-        return when try self.finish(Job.Format(program: program.copy(), uid: self.take_user())) {
+    pub fn format_program(&self, program: &Program, visitor: &str) -> Formatted fails Trouble {
+        try self.wait_for_turn(visitor)
+        let job = Job.Format(program: program.copy(), uid: self.take_user())
+        return when try self.finish(job, visitor) {
             Ran(_) { fail Trouble.Broken }
             Formatted(formatted) { formatted }
             Failed(trouble) { fail trouble }
         }
     }
 
-    fn wait_for_turn(&self) fails Trouble {
-        self.jobs.sender.send_timeout(true, QUEUE_TIMEOUT_MS) else { fail Trouble.Busy }
+    fn wait_for_turn(&self, visitor: &str) fails Trouble {
+        let trouble = self.here.with_lock_with(str(visitor), come)
+        if let why = trouble { fail why }
+        self.jobs.sender.send_timeout(true, QUEUE_TIMEOUT_MS) else {
+            self.here.with_lock_with(str(visitor), leave)
+            fail Trouble.Busy
+        }
     }
 
     /// The user for a job in the sandbox. Call `wait_for_turn` first, so that no other job that is running can
@@ -81,13 +100,37 @@ pub struct Runner {
     }
 
     /// Does a job on a thread of its own, and lets the next one start. Call `wait_for_turn` first.
-    fn finish(&self, job: Job) -> Done fails Trouble {
+    fn finish(&self, job: Job, visitor: &str) -> Done fails Trouble {
         let answer = sync.channel[Done](1)
         sync.spawn_os3(do_job, self.tools.copy(), job, answer.sender)
         let done = answer.receiver.recv()
         let _ = self.jobs.receiver.recv()
+        self.here.with_lock_with(str(visitor), leave)
         return done else { fail Trouble.Broken }
     }
+}
+
+/// The programs that are running or waiting.
+struct Here {
+    all: int
+    from: [str: int]
+}
+
+/// Counts one more program of this visitor, or says why there is no place for it.
+fn come(here: &mut Here, visitor: str) -> Trouble? {
+    if here.all >= MOST_HERE { return Trouble.Busy }
+    let before = here.from.get(&visitor).copy() else 0
+    if before >= MOST_FROM_ONE { return Trouble.TooMany }
+    here.all += 1
+    here.from[visitor] = before + 1
+    return none
+}
+
+fn leave(here: &mut Here, visitor: str) -> int {
+    here.all -= 1
+    let left = (here.from.get(&visitor).copy() else 1) - 1
+    if left > 0 { here.from[visitor] = left } else { let _ = here.from.remove(&visitor) }
+    return left
 }
 
 enum Job {
@@ -207,7 +250,7 @@ struct Tools {
             return Ran(
                 outcome: Outcome.CompileError,
                 output: str(""),
-                error: non_empty_error(&compiled.stderr, &compiled.stdout),
+                error: compile_error(&compiled),
                 cut: compiled.cut,
             )
         }
@@ -258,7 +301,7 @@ struct Tools {
             )
         }
         if compiled.code != 0 {
-            let raw_err = non_empty_error(&compiled.stderr, &compiled.stdout)
+            let raw_err = compile_error(&compiled)
             let shown_err = program.file == "main.kr" ?
                 raw_err :
                 raw_err.replace("main.kr", &program.file)
@@ -305,6 +348,30 @@ struct Tools {
     }
 }
 
+const NO_C: &str = "error: the playground can't run programs with `extern`\n  = help: C functions only work in a program on your own computer\n"
+
+/// Whether the word `extern` is anywhere in a program. With it, a program can call every function of C, and then
+/// the rules of Kraken don't hold any more. A comment or a text with this word counts too, so that nobody can
+/// find a way around this with code that only looks like one.
+fn has_extern(code: &str) -> bool {
+    let bytes = code.bytes()
+    let wanted = "extern".bytes()
+    let mut word = 0usize
+    for i in 0..bytes.len() {
+        if is_word(bytes[i]) { continue }
+        if bytes[word..i] == wanted { return true }
+        word = i + 1
+    }
+    return bytes[word..] == wanted
+}
+
+fn is_word(byte: u8) -> bool {
+    return byte == '_' as u8 ||
+        byte >= '0' as u8 && byte <= '9' as u8 ||
+        byte >= 'a' as u8 && byte <= 'z' as u8 ||
+        byte >= 'A' as u8 && byte <= 'Z' as u8
+}
+
 /// What the formatter has said about a program.
 fn formatted(program: &Program, out: &Output) -> Formatted fails Trouble {
     // The sandbox ends with 124 after its time limit, and with 123 if there was too much output.
@@ -346,6 +413,29 @@ fn resolve_tool(bin: &str) -> str {
     return fs.real_path(bin) else _ { return str(bin) }
 }
 
+/// The code of a program in Rust that crashed. The compiler is one.
+const CRASHED: int = 101
+
+const COMPILER_BUG: &str = "error: the compiler has a bug, and crashed with this program\n  = help: it isn't your mistake. Write the part that you changed last in another way\n"
+
+/// What the compiler has said about the program of a visitor. If the compiler itself crashed, that is only for
+/// people who work on it, so the visitor gets another message, and the log says where it was.
+fn compile_error(compiled: &Output) -> str {
+    if compiled.code != CRASHED { return non_empty_error(&compiled.stderr, &compiled.stdout) }
+    os.eprint(f"the compiler crashed at {crash_place(&compiled.stderr)}")
+    return str(COMPILER_BUG)
+}
+
+/// The place in the compiler, and nothing of the program of the visitor.
+fn crash_place(said: &str) -> &str from said {
+    for line in said.lines() {
+        let at = line.find(" panicked at src/") else { continue }
+        let place = line[at + " panicked at ".len()..]
+        return place.strip_suffix(":") else place
+    }
+    return "an unknown place"
+}
+
 fn non_empty_error(stderr: &str, stdout: &str) -> str {
     if !stderr.is_empty() { return str(stderr) }
     return str(stdout)
@@ -380,6 +470,30 @@ test "each job gets the next sandbox user, and the first one again after the las
     assert(next.with_lock(take_uid) == 20001)
 }
 
+/// For the test below: whether there is a place for one more program of this visitor.
+fn came(here: &mut Here, visitor: &str) -> &str {
+    let trouble = come(here, str(visitor)) else { return "yes" }
+    return when trouble {
+        TooMany { "too many" }
+        Busy { "busy" }
+        Broken { "broken" }
+    }
+}
+
+test "one visitor has only some places, and all together too" {
+    let mut here = Here(all: 0, from: [:])
+    for _ in 0..MOST_FROM_ONE { assert(came(&mut here, "a") == "yes") }
+    assert(came(&mut here, "a") == "too many")
+    assert(leave(&mut here, str("a")) == MOST_FROM_ONE - 1)
+    assert(came(&mut here, "a") == "yes")
+    for i in 0..MOST_HERE - MOST_FROM_ONE { assert(came(&mut here, &f"{i}") == "yes") }
+    assert(came(&mut here, "b") == "busy")
+    for _ in 0..MOST_FROM_ONE { leave(&mut here, str("a")) }
+    assert(!here.from.contains("a"))
+    assert(here.all == MOST_HERE - MOST_FROM_ONE)
+    assert(came(&mut here, "b") == "yes")
+}
+
 /// For the test below: what a visitor gets if the formatter, or the sandbox, ends with `code`.
 fn shown(code: int, cut: bool) -> str {
     let program = Program(file: str("a.kr"), code: str(""))
@@ -403,12 +517,54 @@ fn shown(code: int, cut: bool) -> str {
     }
 }
 
+test "a crash of the compiler gets a message for visitors" {
+    let crash = "\nthread 'main' (23002113) panicked at src/codegen_c.rs:8607:22:\ncompiler bug: `fn(i64) -> i64` in formatted text\n"
+    assert(crash_place(crash) == "src/codegen_c.rs:8607:22")
+    assert(crash_place("out of memory") == "an unknown place")
+    let mut out = Output(
+        code: CRASHED,
+        stdout: str(""),
+        stderr: str(crash),
+        timed_out: false,
+        cut: false,
+    )
+    assert(compile_error(&out) == COMPILER_BUG)
+    out.code = 1
+    assert(compile_error(&out) == crash)
+}
+
 test "a visitor only sees what the formatter itself has said" {
     assert(shown(0, false) == "code")
     assert(shown(1, false) == "a.kr:1")
     assert(shown(0, true) == "broken")
     assert(shown(123, false) == "broken")
     assert(shown(124, false) == "busy")
+}
+
+test "finds the word extern, and not only parts of a word" {
+    for code in [
+        "extern", "extern \"C\" {}", "\n\textern/**/\"C\"", "fn a() {}extern", "éexterné",
+        "// extern",
+    ] {
+        assert(has_extern(code), code)
+    }
+    for code in ["", "external", "my_extern", "extern2", "Extern", "ext ern"] {
+        assert(!has_extern(code), code)
+    }
+}
+
+test "a program with C functions doesn't run" {
+    let runner = Runner.new("/bin/there-is-no-compiler", "")
+    let program = Program(
+        file: str("a.kr"),
+        code: str("extern \"C\" {\n    fn getpid() -> i32\n}\n"),
+    )
+    let ran = runner.run_program(&program, "a") else _ {
+        assert(false, "it has to answer")
+        return
+    }
+    assert(ran.outcome == Outcome.CompileError)
+    assert(ran.error.contains("can't run programs with `extern`"))
 }
 
 test "remove_tree deletes nested temporary files cleanly" {
