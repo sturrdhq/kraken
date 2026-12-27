@@ -89,6 +89,10 @@ The items of a `[T]` lie next to each other, and the processor reads them fast. 
 
 [`sort`](std-collections.md#sort) has a special way for long lists of numbers. It takes at most 512 KB more memory, however long the list is. Text is sorted in place.
 
+## Build for one processor
+
+If a program only runs on one kind of computer, [`--cpu=native`](tool-cli.md#for-one-processor) lets it use everything that this processor has. Measure if it helps: it is mostly for loops over many numbers.
+
 ## Look at the result
 
 ```sh

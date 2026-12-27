@@ -25,12 +25,12 @@ An empty map is `[:]`. A variable with one needs a type.
 | `m[key] = v` | Adds an entry, or gives it a new value |
 | `m[key] += 1` | Changes a value that is already there |
 | [`m.get(key)`](#get) | The value, or `none` |
+| [`*m.get_or_insert(key, 0) += 1`](#get_or_insert) | Changes a value, and adds it first if it isn't there |
 
 ```kraken body
 let mut count: [&str: int] = [:]
 for word in ["a", "b", "a"] {
-    let old = count.get(word).copy() else 0
-    count[word] = old + 1
+    *count.get_or_insert(word, 0) += 1
 }
 print(count["a"], count["b"])
 //> 2 1
@@ -87,6 +87,27 @@ fn get(&self, key: &K) -> &V?
 ```
 
 A pointer to the value, or `none` if the key isn't there. For the value itself, write `m.get(key).copy()`.
+
+### get_or_insert
+
+```api
+fn get_or_insert(&mut self, key: &K, value: V) -> &mut V
+```
+
+A `&mut` to the value of this key. If the key isn't there, it is added with `value` first. It searches only once.
+
+```kraken body
+let mut groups: [str: [str]] = [:]
+for name in ["Ada", "Alan", "Grace"] {
+    groups.get_or_insert(name[0..1], []).push(str(name))
+}
+print(groups["A"], groups["G"])
+//> ["Ada", "Alan"] ["Grace"]
+```
+
+- With `str` keys, it takes a `&str`. The text is only copied if the key is new.
+- `value` is worked out every time, also if the key is there. If that is a lot of work, use [`get`](#get) first.
+- The map can't change while the result is in use, as with every [`&mut`](ref-borrowing.md).
 
 ### remove
 

@@ -50,7 +50,7 @@ error: cannot move `str` out of a container
 let mut xs = [1, 2, 3]
 for x in &mut xs { *x *= 10 }
 for x in &xs { print(x) }
-for i in 0..xs.len() { print(i, xs[i]) }
+for i, x in xs { print(i, x) }
 //> 10
 //> 20
 //> 30

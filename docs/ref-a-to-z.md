@@ -266,6 +266,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | Name | What it is |
 | :--- | :--- |
 | [`.get`](ref-all-methods.md#get) |  |
+| [`.get_or_insert`](ref-maps.md#get_or_insert) | A &mut to the value of this key. |
 | [`gunzip`](std-compress.md#gunzip) | `std/compress` · Decompresses gzip data (RFC 1952), returning at most `max_bytes` bytes. |
 | [`gzip`](std-compress.md#gzip) | `std/compress` · Compresses `data` into gzip format (RFC 1952) at the default level (`DEFAULT_LEVEL`, 6). |
 | [`gzip_level`](std-compress.md#gzip_level) | `std/compress` · Compresses `data` into gzip format (RFC 1952) at `level` (from `1` fastest to `12` smallest). |

@@ -219,6 +219,7 @@ fn main() {
 | `for i in 0..n` | The numbers from 0 to `n - 1` |
 | `for x in &list` | The items, to read them |
 | `for x in &mut list` | The items, to change them |
+| `for i, x in list` | The number of each item, from 0, and the item |
 | `for k, v in &map` | The keys and values |
 | `for c in text` | The characters |
 | `while a > b` | As long as something is true |

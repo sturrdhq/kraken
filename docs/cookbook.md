@@ -44,7 +44,7 @@ fn main() {
 //> the 3
 ```
 
-A `BTreeMap` keeps its keys in order. If the order doesn't matter, use a normal [map](ref-maps.md).
+A `BTreeMap` keeps its keys in order. If the order doesn't matter, use a normal [map](ref-maps.md#get_or_insert), which also needs less code.
 
 ## Sort your own types
 

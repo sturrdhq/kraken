@@ -79,6 +79,7 @@ search concat, concatenate, append string, join strings -> ref-text.html#push_st
 search array, vector, vec, arraylist, list -> ref-lists.html
 search slice, span, slices, view -> ref-list-parts.html
 search static array, stack array -> ref-arrays.html
+search or_insert, map entry, setdefault, defaultdict, computeifabsent, count words -> ref-maps.html#get_or_insert
 search hashmap, hash map, dictionary, dict, object, associative array -> ref-maps.html
 search null, nil, undefined, option, maybe, nullable -> ref-optionals.html
 search exception, exceptions, throw, throws, catch, result, error handling -> ref-errors.html
@@ -88,7 +89,9 @@ search constructor, static method -> ref-structs.html#syntax
 search union, sum type, tagged union, variant -> ref-enums.html
 search match, switch, case, pattern matching -> ref-when.html
 search ternary, conditional, elif, else if -> ref-if.html
-search foreach, loop, for each, iterate, enumerate -> ref-loops.html
+search enumerate, index and value, loop with index, loop counter -> ref-loops.html#count-the-items
+search foreach, loop, for each, iterate -> ref-loops.html
+search target-cpu, march, native, avx, simd, cpu -> tool-cli.html#for-one-processor
 search iterator, generator -> ref-iterators.html
 search lambda, closure, callback, anonymous function, function pointer -> ref-function-types.html
 search template, type parameter, generic -> ref-generics.html

@@ -4,6 +4,18 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 `kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
 
+## 0.2.2
+
+### New
+
+- Maps have `get_or_insert`: `*counts.get_or_insert(word, 0) += 1` counts with one search, and `groups.get_or_insert(name, []).push(user)` fills lists. The value goes in only if the key is missing, and a `str` key is copied only then. `kraken lint --fix` changes the long form `m[key] = (m.get(key).copy() else 0) + 1`.
+- `for i, x in list` gives the number of each item too. It works for lists, arrays, slices, lines and parts of a text, and types with their own `next`.
+- `kraken build --cpu=native` makes a program for the processor in this computer, which can be faster there, and `--cpu=<name>` one for another. The results stay the same. `kraken run` has it too.
+
+### Faster
+
+- Threads that build and free many small values at the same time get faster: trees on 8 threads need a third less processor time, with the same memory.
+
 ## 0.2.1
 
 - `Deque` and `BTreeMap` are faster and need less memory: a `Deque` of a million numbers takes 9 MB instead of 17. `insert` and `remove` on a list are faster when only a few items move.
