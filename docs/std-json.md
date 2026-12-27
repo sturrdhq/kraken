@@ -199,8 +199,8 @@ impl Codable for State {
 
     fn decode(text: &str) -> State fails str {
         if text == "open" { return State.Open }
-        if text.starts_with("late ") {
-            let days = text[5..].parse_int() else { fail str("no number after `late`") }
+        if let rest = text.strip_prefix("late ") {
+            let days = rest.parse_int() else { fail str("no number after `late`") }
             return State.Late(days)
         }
         fail f"`{text}` is no state"
