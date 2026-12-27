@@ -2413,7 +2413,7 @@ fn main() {
         let dir = env::temp_dir().join(format!("kraken_par_clean_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let cache = dir.join("cache");
-        fs::create_dir_all(&cache).unwrap();
+        cache::make_folder(&cache).unwrap();
         let stop = AtomicBool::new(false);
         std::thread::scope(|s| {
             for _ in 0..2 {
@@ -2529,7 +2529,7 @@ fn main() {
         assert_eq!(in_cache(), ["libawslc.lock"]);
 
         // Files of a build that was stopped are gone before the next one starts. Of several at once, one makes it.
-        fs::create_dir_all(cache.join("libawslc-build/crypto")).unwrap();
+        cache::make_folder(&cache.join("libawslc-build/crypto")).unwrap();
         let made = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..8 {
@@ -2560,7 +2560,7 @@ fn main() {
                     }
                     fs::remove_dir_all(&cache).unwrap();
                     if has_other {
-                        fs::create_dir_all(cache.join("libawslc-build")).unwrap();
+                        cache::make_folder(&cache.join("libawslc-build")).unwrap();
                         fs::write(cache.join("libawslc.lock"), "").unwrap();
                     }
                     Err("a file is missing".to_string())
@@ -2574,7 +2574,7 @@ fn main() {
         let theirs = cache.join("libawslc-build/theirs.o");
         let result = make_tls_library_once(&cache, &library, &Needed::default(), |_, _| {
             fs::remove_dir_all(&cache).unwrap();
-            fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+            cache::make_folder(theirs.parent().unwrap()).unwrap();
             fs::write(cache.join("libawslc.lock"), "").unwrap();
             fs::write(&theirs, "").unwrap();
             Err("a file is missing".to_string())

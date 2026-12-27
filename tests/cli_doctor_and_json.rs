@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -194,7 +195,7 @@ fn doctor_shows_how_large_the_cache_is() {
     assert_eq!(fs::read_dir(&home.0).expect("is still there").count(), 0, "it only looks");
 
     let cache = home.0.join(".cache/kraken");
-    fs::create_dir_all(cache.join("shards")).expect("can be made");
+    fs::DirBuilder::new().mode(0o700).recursive(true).create(cache.join("shards")).expect("can be made");
     fs::write(cache.join("shards/shard-1.o"), vec![0; 2_500_000]).expect("can be written");
     let shown = format!("  ok  cache: 3 MB in {}", cache.display());
     assert_eq!(line(&doctor_at_home(None, &home)), Some(shown));

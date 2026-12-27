@@ -164,6 +164,6 @@ test "only a test uses this" {
         .unwrap()
         .map(|file| file.unwrap().file_name().into_string().unwrap())
         .collect();
-    names.retain(|name| !name.starts_with("calls-") && name != "last-cleanup");
+    names.retain(|name| !name.starts_with("calls-") && !["last-cleanup", "written"].contains(&&name[..]));
     assert_eq!(names, [""; 0], "nothing here needs a compiled library");
 }

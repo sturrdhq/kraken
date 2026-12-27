@@ -490,7 +490,7 @@ mod tests {
         fn new(name: &str) -> TempDir {
             let path = env::temp_dir().join(format!("kraken_cache_{name}_{}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
+            make_folder(&path).unwrap();
             TempDir(path)
         }
     }
@@ -935,7 +935,7 @@ mod tests {
         let home = |name: &str| (name == "HOME").then(|| home.clone());
         let found = || find(home, &top.0, geteuid()).unwrap();
         // One in the shared place is no reason to make the usual one just by looking.
-        fs::create_dir(&shared).unwrap();
+        make_folder(&shared).unwrap();
         let usual = next(home, &top.0, geteuid());
         assert!(!top.0.join(".cache").exists());
         assert_eq!((&usual, &found()), (&top.0.join(".cache/kraken"), &usual));
