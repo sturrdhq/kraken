@@ -29,11 +29,15 @@ class Module:
     items: list[Item]
 
 
+# `website` is only for the tests. What people need of `traits` is in every file without an import: see ref-traits.md.
+INTERNAL = ("website", "traits")
+
+
 def sources() -> dict[str, list[tuple[str, str]]]:
     """The files of each module, by its name."""
     found: dict[str, list[tuple[str, str]]] = {}
     for folder in sorted((ROOT / "stdlib").iterdir()):
-        if folder.is_dir() and folder.name != "website" and not folder.name.startswith((".", "_")):
+        if folder.is_dir() and folder.name not in INTERNAL and not folder.name.startswith((".", "_")):
             files = [(p.name, p.read_text(encoding="utf-8")) for p in sorted(folder.glob("*.kr"))]
             if files:
                 found[folder.name] = files

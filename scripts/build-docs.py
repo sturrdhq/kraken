@@ -4,6 +4,7 @@
 - the reference of each library module, in `docs/std-<module>.md` from the heading `## Reference` on
 - `docs/ref-all-methods.md`, the methods of the built-in types
 - `docs/ref-a-to-z.md`, the list of everything that has a name
+- `docs/changelog.md`, from `CHANGELOG.md`
 - `site/js/docs-index.json`, for the search and for the links in code examples
 
 Run it after a change in docs/ or in the standard library. `--check` only says whether something is old.
@@ -300,6 +301,15 @@ def a_to_z(index: dict) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
+def changelog() -> str:
+    """The programs under "Before:" are errors today, so they get a tag that check-docs.py knows.
+
+    What stands under "Next" isn't in any version yet, so it isn't on the page."""
+    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    text = re.sub(r"^## Next\n.*?(?=^## |\Z)", "", text, flags=re.M | re.S)
+    return re.sub(r"^(\s*Before:\n\n\s*```kraken)$", r"\1 old", text, flags=re.M)
+
+
 def main() -> int:
     check = "--check" in sys.argv
     mods, old, problems = modules(), [], []
@@ -319,6 +329,7 @@ def main() -> int:
         problems += [f"std/{m.name}: `{x.owner + '.' if x.owner else ''}{x.name}` has no description"
                      for i in m.items for x in [i, *i.parts] if not x.text]
     put(DOCS / "ref-all-methods.md", methods_page(built_in_methods()))
+    put(DOCS / "changelog.md", changelog())
     if not (DOCS / "ref-a-to-z.md").exists() and not check:
         (DOCS / "ref-a-to-z.md").write_text("# A to Z\n", encoding="utf-8")
     if check and old:                    # the index needs the pages as they should be
