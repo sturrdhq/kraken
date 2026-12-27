@@ -405,15 +405,16 @@ def check_traits(out):
     """For traitfuzz.py. Half of its programs have an error, and it moves about as many functions as there are programs."""
     m = re.search(
         r"^\d+ of (\d+) programs run the same with traits, (\d+) have the same errors; (\d+) functions in traits, "
-        r"(\d+) times several together, (\d+) through a `\[T: \.\.\]`, (\d+) wrong `impl`s refused; (\d+) problems$",
+        r"(\d+) times several together, (\d+) through a `\[T: \.\.\]`, (\d+) in a struct with a limit, (\d+) beside one with the same name, "
+        r"(\d+) uses without a limit refused, (\d+) wrong `impl`s refused; (\d+) problems$",
         out,
         re.M,
     )
     if not m:
         return ["missing summary line"]
-    all_, refused, moved, together, limited, wrong, bad = map(int, m.groups())
+    all_, refused, moved, together, limited, wrapped, own, lost, wrong, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
-    if refused > all_ * 0.8 or moved < all_ * 0.5 or not together or not limited or wrong < all_ * 0.08 or bad and not problems:
+    if refused > all_ * 0.8 or moved < all_ * 0.5 or not together or not all([limited, wrapped, own]) or lost < all_ * 0.08 or wrong < all_ * 0.08 or bad and not problems:
         problems.append(m.group(0))
     return problems
 
