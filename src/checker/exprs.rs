@@ -1380,7 +1380,11 @@ impl<'a> FnChecker<'a> {
                             }
                         } else {
                             let lit_info = self.check_literal(lit, *neg, Some(pat_target), *pspan);
-                            if !lit_info.ty.is_error() && lit_info.ty != *pat_target {
+                            // A `when` only compares a text, so a `str` needs no `&` here.
+                            let is_text = lit_info.ty == Type::StrView
+                                && *pat_target == Type::Str
+                                && !matches!(scr_info.ty, Type::Optional(_));
+                            if !lit_info.ty.is_error() && lit_info.ty != *pat_target && !is_text {
                                 let message = format!(
                                     "pattern type `{}` does not match `when` scrutinee `{}`",
                                     lit_info.ty, scr_info.ty

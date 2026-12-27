@@ -182,6 +182,20 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::Text,
+        "strip_prefix",
+        "strip_prefix(text: &str) -> &str?",
+        false,
+        "What comes after the other text, or `none` if this text doesn't start with it.",
+    ),
+    method(
+        On::Text,
+        "strip_suffix",
+        "strip_suffix(text: &str) -> &str?",
+        false,
+        "What comes before the other text, or `none` if this text doesn't end with it.",
+    ),
+    method(
+        On::Text,
         "find",
         "find(text: &str) -> usize?",
         false,
@@ -6143,7 +6157,7 @@ impl Walker {
             ("slice", Ty::List(item) | Ty::Array(item, _)) => {
                 Ty::opt(Ty::reference(false, Ty::List(item)))
             }
-            ("slice", _) => Ty::opt(Ty::view()),
+            ("slice" | "strip_prefix" | "strip_suffix", _) => Ty::opt(Ty::view()),
             ("trim", _) => Ty::view(),
             ("lines" | "split", _) => Ty::List(Box::new(Ty::view())),
             ("replace" | "to_lower" | "to_upper" | "join", _) => Ty::named("str"),
@@ -7630,7 +7644,7 @@ pub(crate) mod tests {
             assert_eq!(m.changes, op.changes(), "{}", m.name);
             found += 1;
         }
-        assert_eq!(found, 15);
+        assert_eq!(found, 17);
     }
 
     /// The new methods of lists and maps, and `replace`, have the same names and types in the compiler.
