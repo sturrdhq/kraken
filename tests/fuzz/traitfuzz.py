@@ -130,7 +130,7 @@ class Version:
             for k in range(r.choice([0, 0, 1, 2])): f.rest.insert(r.randint(0, len(f.rest)), f'zp{k}: ' + r.choice(['int', '&[int]', '&mut [int]', '&str', '&mut str', '[char]', '&mut int']))
         # A `&str` is a type of its own and not a pointer to a `str`, so it doesn't fit in a `&T`.
         self.limited = {self.moved[f.name][1:]: f for f in fs if r.random() < limits and f.type != 'str'} if limits and not methods else {}
-        self.lost = [] if lost else None; self.extra = []; types = {}; self.own = set(); self.wrapped = set(); more = limits and not methods and not wrong and not lost and shared is None
+        self.lost = [] if lost else None; self.never = False; self.depths = collections.Counter(); self.extra = []; types = {}; self.own = set(); self.wrapped = set(); more = limits and not methods and not wrong and not lost and shared is None
         for f in fs: types.setdefault(self.moved[f.name][1], set()).add(f.type)
         for f in fs if more else []:
             zt, name = self.moved[f.name][1:]
@@ -160,6 +160,7 @@ class Version:
             for kind, zt, group in blocks.get(p, []): getattr(self, kind)(zt, group, wrong)
             for a, b, f in cut:
                 if a == p: i = b
+        if self.never: self.new_line(len(t)); self.put('fn zo_never() -> bool { return false }\n', len(t))
         self.text = ''.join(self.out); line = lambda p: t.count('\n', 0, p) + 1; self.me = {l: f.me for f in fs if f.me for l in range(line(f.start), line(f.end) + 1)}
 
     def group(self, fs):
@@ -255,8 +256,16 @@ class Version:
                 bare = ', '.join(x.split(' from ')[0] for x in [f'zme: {kind.replace("self", "Zz")}', *f.rest]); self.put(f'fn zn_{name}[Zz: {limit}]({bare}){f" {me(f.after)}" if f.after else ""} {{ {body} }}\n', f.start); self.lost.append((f'fn zn_{name}[', 'no `from`'))
             if self.lost is not None and kind == '&mut self':
                 self.put(f'fn zm_{name}[Zz: {limit}]({sig.replace("zme: &mut Zz", "zme: &Zz", 1)}){f" {me(f.after)}" if f.after else ""} {{ {body} }}\n', f.start); self.lost.append((f'fn zm_{name}[', 'a `&` for a `&mut`'))
-            if self.lost is not None: limit, body = self.lose(zt, name, limit, body)
-            a = self.size; self.put(f'fn zl_{name}[Zz: {limit}]({sig}){f" {me(f.after)}" if f.after else ""} {{ {body} }}\n', f.start); self.extra.append((a, self.size))
+            a = self.size; how = ''; end = f' {me(f.after)}' if f.after else ''
+            if self.lost is not None:
+                if self.r.random() < .4 and limit == zt:
+                    how = self.gap(zt); self.lost.append((f'fn zl_{name}[', 'in a function without a limit'))
+                else: limit, body = self.lose(zt, name, limit, body)
+            if how or self.lost is None and self.r.random() < .3:
+                # Without a limit, `zme.f()` means the type's own function, if it has one.
+                if any(g.name in self.own and self.moved[g.name][2] == name for g in group): body = f'{ret}{fails}{zt}.{name}({", ".join(["zme", *names])})'
+                body = self.chain(name, f'[Zz]({sig}){end}', ret, fails, names, body, how, f.start)
+            self.put(f'fn zl_{name}[Zz: {limit}]({sig}){f" {me(f.after)}" if f.after else ""} {{ {body} }}\n', f.start); self.extra.append((a, self.size))
         if self.lost is not None:
             # A call with a type that doesn't have the trait.
             f = group[0]; have = {g.type for g in group}; v = self.r.choice([v for v, ty in (('[1]', '[int]'), ('true', 'bool'), ("'c'", 'char'), ('"text"', '&str'), ('&5', '&int'), ('Zn(n: 1)', 'Zn'), ('2.5', 'float')) if ty not in have])
@@ -268,11 +277,23 @@ class Version:
                 self.put((f'struct Zs{k}[Zz: {two}] {{ z: [Zz] }}\nfn ze_{k}(zy: Zs{k}[{g.target}]) {{ }}\n' if struct else f'fn zd_{k}[Zz: {two}](zx: &Zz) {{ }}\nfn ze_{k}(zy: &{g.target}) {{ zd_{k}(zy) }}\n'), f.start)
                 self.lost.append((f'fn ze_{k}(', 'one of two traits' + ', in a struct' * struct))
 
+    def chain(self, name, head, ret, fails, names, body, how, src):
+        """One to four functions without a limit that call each other. The last one does the work, and `how` stands in one of them. In a circle,
+        the last one can also call the first one again, but never does."""
+        r = self.r; depth = r.choice([1, 2, 2, 3, 4]); at = r.randrange(depth); circle = r.random() < .4; self.never |= circle; call = lambda k: f'{ret}{fails}zu{k}_{name}({", ".join(["zme", *names])})'; texts = []
+        for k in range(depth):
+            text = call(k - 1) if k else (f'if zo_never() {{ {call(depth - 1)}{"" if ret else "; return"} }} ' if circle else '') + body
+            texts.append(f'fn zu{k}_{name}{head} {{ {how + "; " if how and k == at else ""}{text} }}\n')
+        r.shuffle(texts); self.put(''.join(texts), src); self.depths[depth, circle] += 1; return call(depth - 1)
+
+    def gap(self, zt):
+        mine = {self.moved[g.name][2] for g in self.groups[zt]}; others = sorted({n for _, z, n in self.moved.values() if z != zt} - mine)
+        return self.r.choice(['zme.zq_none()', 'let zx = zme.zq', 'let zx = zme + zme', 'let zx = zme < zme', 'let zx: int = zme', 'let zx = zme[0]', 'for zx in zme { }', 'zme()', 'let zx = Zz.zq_none', 'let zx = -zme'] + [f'zme.{x}()' for x in others[:1]] * 3)
+
     def lose(self, zt, name, limit, body):
         """Something that the limit doesn't give, in front of the rest."""
-        mine = {self.moved[g.name][2] for g in self.groups[zt]}; others = sorted({n for _, z, n in self.moved.values() if z != zt} - mine)
-        how = self.r.choice(['zme.zq_none()', 'let zx = zme.zq', 'let zx = zme + zme', 'let zx = zme < zme', 'let zx: int = zme', 'let zx = zme[0]', 'for zx in zme { }', 'zme()', 'let zx = Zz.zq_none', 'let zx = -zme', 'no trait'] + [f'zme.{x}()' for x in others[:1]] * 3)
-        self.lost.append((f'fn zl_{name}[', 'another trait' if others and how == f'zme.{others[0]}()' else how))
+        how = 'no trait' if self.r.random() < .08 else self.gap(zt)
+        self.lost.append((f'fn zl_{name}[', 'another trait' if re.fullmatch(r'zme\.(?!zq_)\w+\(\)', how) else how))
         return ('Zt9999', body) if how == 'no trait' else (limit, f'{how}; {body}')
 
     def decoy(self, zt, group, wrong):
@@ -299,7 +320,7 @@ class Version:
 
     def mistake(self, f, name):
         """The signature for the trait, with something that doesn't fit the `impl`."""
-        r = self.r; kind = f.self_.split(' from ')[0]; kinds = ['self', '&self', '&mut self']; self.wrong.append(f); ret = re.match(r'-> (.*?)(?= from | fails |$)', f.after); s = f.signature(name); w = r.randrange(11)
+        r = self.r; kind = f.self_.split(' from ')[0]; kinds = ['self', '&self', '&mut self']; self.wrong.append(f); ret = re.match(r'-> (.*?)(?= from | fails |$)', f.after); s = f.signature(name); w = r.randrange(13)
         end = f' {f.after}' if f.after else ''; ps = ', '.join([f.self_, *f.rest])
         if w == 0: how, s = 'self', f'fn {name}({", ".join([r.choice([k for k in kinds if k != kind]), *(re.sub(" from .*", "", x) for x in f.rest)])})' + re.sub(r' from (?:(?! fails ).)*', '', end)
         elif w == 1: how, s = 'one more', f'fn {name}({ps}, zq: int){end}'
@@ -308,6 +329,10 @@ class Version:
         elif w == 4: how, s = 'other error', f'fn {name}({ps})' + (re.sub(r' fails .*', '', end) if ' fails ' in end else f'{end} fails [char]')
         elif w == 5: how, s = 'too many', f'{s}; fn zq_{name}(&self)'
         elif w == 6: how, s = 'too few', f'fn zq_{name}(&self)'
+        elif w > 10 and f.rest:
+            # An `impl` has to use the names of the trait, in their order.
+            names = [x.split(':')[0].removeprefix('mut ') for x in f.rest]; a = r.choice(names); b = r.choice([x for x in names if x != a] or [f'zq_{a}']) if r.random() < .5 else f'zq_{a}'
+            how, s = 'swapped names' if b in names else 'other name', re.sub(rf'\b({a}|{b})\b', lambda m: b if m[0] == a else a, s)
         else:
             # Another type for any parameter or for the result. Mostly only `&` for `&mut`, or the other way round.
             k = r.randrange(-1 if ret else 0, len(f.rest)) if f.rest or ret else None; types = [x.split(': ', 1) for x in f.rest]; pure = lambda x: re.sub(r' from (?:(?! fails ).)*', '', x)
