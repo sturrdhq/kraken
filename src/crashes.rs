@@ -97,7 +97,7 @@ impl<'a> Crashes<'a> {
     fn strings_called(&self, parts: &[IrFormatPart]) -> Vec<String> {
         let mut found = Vec::new();
         for part in parts {
-            let IrFormatPart::Value(_, ty, _) = part else { continue };
+            let Some((_, ty)) = part.value() else { continue };
             for owner in self.registry.shown(ty) {
                 let string = self.registry.own_string(&owner).unwrap_or_default();
                 // The second version runs the same code.

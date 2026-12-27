@@ -3,7 +3,7 @@ use std::fmt::Write;
 
 use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, wants_view};
-use crate::names::{IN_MODULE, without_modules};
+use crate::names::{IN_MODULE, is_std, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
@@ -238,7 +238,29 @@ impl IrPlace {
 pub enum IrFormatPart {
     Text(String),
     Value(LocalId, Type, Option<FormatSpec>),
+    /// A value inside of another one, so a text gets quotes.
+    Item(LocalId, Type),
 }
+
+impl IrFormatPart {
+    /// The variable that this part shows, and its type.
+    pub fn value(&self) -> Option<(LocalId, &Type)> {
+        match self {
+            Self::Text(_) => None,
+            Self::Value(id, ty, _) | Self::Item(id, ty) => Some((*id, ty)),
+        }
+    }
+
+    /// True if this can't be added to a text in one step.
+    pub fn has_steps(&self) -> bool {
+        matches!(self, Self::Item(..)) || self.value().is_some_and(|(_, ty)| is_shown_in_steps(ty.behind_pointers()))
+    }
+}
+
+/// The functions of `std/traits` that a collection of the library shows its items with.
+const SHOW_TEXT: &str = "std/traits::show";
+const SHOW_ITEM: &str = "std/traits::show_item[";
+const SHOWN: &str = "std/traits::shown";
 
 #[derive(Debug, Clone)]
 pub enum IrCallee {
@@ -871,10 +893,14 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         }
         for f in item.functions() {
             let mut lowerer = FnLowerer::new(registry, f);
+            let shows = |owner: &str| registry.own_string(owner) == Some(&f.name.name);
+            let shows = f.owner.as_deref().is_some_and(shows);
+            if shows && is_std(&f.key()) {
+                lowerer.start_text();
+            }
             lowerer.lower_fn(f);
             functions.push(lowerer.finish());
-            let shows = |owner: &str| registry.own_string(owner) == Some(&f.name.name);
-            if f.owner.as_deref().is_some_and(shows) {
+            if shows {
                 functions.extend(FnLowerer::lower_show(registry, f));
             }
         }
@@ -1212,8 +1238,8 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                             check_local(*prints, "format printed", &mut errors);
                         }
                         for part in parts {
-                            if let IrFormatPart::Value(id, _, _) = part {
-                                check_local(*id, "format part", &mut errors);
+                            if let Some((id, _)) = part.value() {
+                                check_local(id, "format part", &mut errors);
                             }
                         }
                     }
@@ -1667,6 +1693,7 @@ fn fmt_inst(inst: &IrInst) -> String {
                 IrFormatPart::Text(text) => format!("{text:?}"),
                 IrFormatPart::Value(id, _, Some(spec)) => format!("%{id}{spec}"),
                 IrFormatPart::Value(id, _, None) => format!("%{id}"),
+                IrFormatPart::Item(id, _) => format!("item %{id}"),
             };
             let parts: Vec<String> = parts.iter().map(show).collect();
             let sign = if matches!(inst, IrInst::Format { .. }) { "=" } else { "+=" };
@@ -1821,8 +1848,12 @@ struct FnLowerer<'a> {
     closing_self: Option<LocalId>,
     /// The fields that were moved out of a local.
     moved_parts: MovedParts,
-    /// In the second version of a type's own `string`: the text that it adds to, and whether that is printed.
-    shows_to: Option<(LocalId, LocalId)>,
+    /// In the second version of a type's own `string`: the text that it adds to.
+    shows_to: Option<LocalId>,
+    /// Whether that one is printed.
+    printed: Printed,
+    /// In the first version of a `string` of the library: the text that `show` adds to, and a pointer to it.
+    shown: Option<(LocalId, LocalId)>,
     /// True once a text was added to that one without making it first.
     adds_directly: bool,
     /// Recorded innermost loop regions for loop-preheader data-pointer hoisting in codegen.
@@ -1864,6 +1895,8 @@ impl<'a> FnLowerer<'a> {
             closing_self: None,
             moved_parts: MovedParts::default(),
             shows_to: None,
+            printed: Printed::No,
+            shown: None,
             adds_directly: false,
             loop_regions: Vec::new(),
         };
@@ -1917,15 +1950,51 @@ impl<'a> FnLowerer<'a> {
             me.params.push((id, name.to_string(), ty));
             id
         };
-        me.shows_to = Some((param("_to", text), param("_prints", Type::Bool)));
+        me.shows_to = Some(param("_to", text));
+        me.printed = Printed::If(param("_prints", Type::Bool));
         me.lower_fn(decl);
         // What a `close` prints comes before the text, so that one has to be ready first.
         let closes = |local: &IrLocal| !registry.closers(&local.ty).is_empty();
         (me.adds_directly && !me.locals.iter().any(closes)).then(|| me.finish())
     }
 
+    /// Makes the empty text that `show` adds to.
+    fn start_text(&mut self) {
+        let made = self.new_text();
+        self.shown = Some((made, self.pointer_to_text(made)));
+    }
+
+    fn new_text(&mut self) -> LocalId {
+        let made = self.new_local("_format", Type::Str);
+        self.emit(IrInst::Format { dst: made, parts: Vec::new() });
+        self.register_temp(made);
+        made
+    }
+
+    fn pointer_to_text(&mut self, made: LocalId) -> LocalId {
+        let pointer = self.new_local("_to", Type::Ref { mutable: true, inner: Box::new(Type::Str) });
+        self.emit(IrInst::AddrOf { dst: pointer, place: IrPlace::Local(made), mutable: true });
+        pointer
+    }
+
+    /// A call of `show`, `show_item` or `shown` in a `string` of the library. The checker allows them nowhere else.
+    fn lower_show_call(&mut self, name: &str, args: &[CallArg]) -> Option<LocalId> {
+        let to = self.shows_to.or(self.shown.map(|(_, pointer)| pointer));
+        let (Some(text), Some(arg)) = (to, args.first()) else { return self.shown.map(|(made, _)| made) };
+        let part = match &arg.value.kind {
+            ExprKind::Literal(Literal::Str(text)) => IrFormatPart::Text(text.clone()),
+            _ => {
+                let value = self.lower_expr(&arg.value, None)?;
+                let ty = self.locals[value].ty.clone();
+                if name == SHOW_TEXT { IrFormatPart::Value(value, ty, None) } else { IrFormatPart::Item(value, ty) }
+            }
+        };
+        self.emit(IrInst::AddFormat { text, parts: vec![part], printed: self.printed });
+        None
+    }
+
     /// Adds the text that `string` gives back to the one that it is for.
-    fn lower_shown_text(&mut self, expr: &Expr, (text, prints): (LocalId, LocalId)) {
+    fn lower_shown_text(&mut self, expr: &Expr, text: LocalId) {
         let span = expr.span;
         let give = |value: &Expr| Stmt { kind: StmtKind::Return(Some(value.clone())), span };
         let block = |value: &Expr| Block { stmts: vec![give(value)], span };
@@ -1948,6 +2017,8 @@ impl<'a> FnLowerer<'a> {
         }
         let (parts, made) = match &expr.kind {
             ExprKind::Format(parts) => (self.lower_format_parts(parts), None),
+            // Everything was added already.
+            ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::Ident(name) if name == SHOWN) => (vec![], None),
             _ => {
                 let Some(value) = self.lower_expr_move(expr, Some(&Type::Str)) else { return };
                 let value = self.coerce_if_needed(value, &Type::Str);
@@ -1955,7 +2026,9 @@ impl<'a> FnLowerer<'a> {
             }
         };
         self.adds_directly |= made.is_none();
-        self.emit(IrInst::AddFormat { text, parts, printed: Printed::If(prints) });
+        if !parts.is_empty() {
+            self.emit(IrInst::AddFormat { text, parts, printed: self.printed });
+        }
         if let Some(made) = made.filter(|made| !self.temp_flags.contains_key(made)) {
             self.emit(IrInst::Drop { local: made, flag: None });
         }
@@ -4319,11 +4392,8 @@ impl<'a> FnLowerer<'a> {
     /// Makes a new text of these parts one after the other. A part can call a function of the program that crashes,
     /// so the text has an owner from the start.
     fn lower_steps(&mut self, parts: Vec<IrFormatPart>, printed: Printed) -> LocalId {
-        let made = self.new_local("_format", Type::Str);
-        self.emit(IrInst::Format { dst: made, parts: Vec::new() });
-        self.register_temp(made);
-        let text = self.new_local("_to", Type::Ref { mutable: true, inner: Box::new(Type::Str) });
-        self.emit(IrInst::AddrOf { dst: text, place: IrPlace::Local(made), mutable: true });
+        let made = self.new_text();
+        let text = self.pointer_to_text(made);
         self.emit(IrInst::AddFormat { text, parts, printed });
         made
     }
@@ -5746,6 +5816,10 @@ impl<'a> FnLowerer<'a> {
             });
             self.register_temp(dst);
             return Some(dst);
+        }
+
+        if fname == SHOW_TEXT || fname == SHOWN || fname.starts_with(SHOW_ITEM) {
+            return self.lower_show_call(fname, args);
         }
 
         // User function call (shadows built-in `assert` if declared or imported)
@@ -8348,9 +8422,8 @@ fn gives_back(kind: &mut ExprKind) -> bool {
     }
 }
 
-/// True if one of these parts can't be added to a text in one step.
 fn has_steps(parts: &[IrFormatPart]) -> bool {
-    parts.iter().any(|part| matches!(part, IrFormatPart::Value(_, ty, _) if is_shown_in_steps(ty.behind_pointers())))
+    parts.iter().any(IrFormatPart::has_steps)
 }
 
 fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {

@@ -513,7 +513,10 @@ impl Names<'_> {
         let path = &self.project.modules[module].path;
         let text = &name.name;
         match self.items[module].get(text) {
-            Some(found) if found.is_pub => return Some((self.full(module, text), *found)),
+            // The library has functions that only it can use, such as `show`.
+            Some(found) if found.is_pub || path == LANGUAGE_MODULE && self.is_in_std() => {
+                return Some((self.full(module, text), *found));
+            }
             Some(found) => {
                 let kind = found.kind.name();
                 let keyword = match found.kind {
@@ -543,6 +546,10 @@ impl Names<'_> {
             }
         }
         None
+    }
+
+    fn is_in_std(&self) -> bool {
+        self.project.modules[self.module].path.starts_with("std/")
     }
 
     // --- names ---

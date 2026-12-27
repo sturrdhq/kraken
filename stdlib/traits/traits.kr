@@ -9,3 +9,14 @@
 pub trait Debug {
     fn string(&self) -> str
 }
+
+// Only the library can use the rest, and only in a `string`. A collection shows its items with these one after the other,
+// so the text of a large one never is in memory as a whole. The compiler knows them, so their code never runs.
+
+fn show(_text: &str) {}
+
+/// A text gets quotes, as inside of a list.
+fn show_item[T](item: &T) { print(item) }
+
+/// Gives back everything that was shown.
+fn shown() -> str { return str("") }

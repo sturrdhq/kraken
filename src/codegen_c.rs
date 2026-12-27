@@ -8178,9 +8178,7 @@ impl<'a> CGenerator<'a> {
                 self.emit_format(&format!("&v{dst}"), None, parts);
             }
             IrInst::AddFormat { text, parts, printed } => {
-                let has_steps =
-                    |part: &IrFormatPart| matches!(part, IrFormatPart::Value(_, ty, _) if is_shown_in_steps(behind_refs(ty)));
-                if parts.iter().any(has_steps) {
+                if parts.iter().any(IrFormatPart::has_steps) {
                     self.emit_show_parts(*text, parts, *printed);
                 } else {
                     self.emit_format(&format!("v{text}"), Some(*printed), parts);
@@ -8502,6 +8500,7 @@ impl<'a> CGenerator<'a> {
                     continue;
                 }
                 IrFormatPart::Value(id, ty, spec) => (id, ty, *spec),
+                IrFormatPart::Item(..) => unreachable!("an item is added by `emit_show_parts`"),
             };
             let mut value = format!("v{id}");
             while let Type::Ref { inner, .. } = ty {
@@ -8592,13 +8591,16 @@ impl<'a> CGenerator<'a> {
             Printed::If(local) => format!("v{local}"),
         };
         writeln!(self.out, "    {{ KrStr* to = v{text}; const bool prints = {prints}; (void)prints;").unwrap();
-        if printed == Printed::Yes {
-            writeln!(self.out, "    kr_text_reserve(to, KR_SHOW_FIRST);").unwrap();
+        match printed {
+            Printed::No => {}
+            Printed::Yes => writeln!(self.out, "    kr_text_reserve(to, KR_SHOW_FIRST);").unwrap(),
+            Printed::If(_) => writeln!(self.out, "    kr_show_room(to, prints);").unwrap(),
         }
         for part in parts {
             match part {
                 IrFormatPart::Text(text) => self.emit_show_text(text),
                 IrFormatPart::Value(id, ty, None) => self.emit_show_expr(&format!("v{id}"), ty, false),
+                IrFormatPart::Item(id, ty) => self.emit_show_expr(&format!("v{id}"), ty, true),
                 IrFormatPart::Value(id, ty, spec) => {
                     let value = self.behind(ty, &format!("v{id}"));
                     let Some((writer, most)) = Self::format_writer(&value, behind_refs(ty), *spec) else { continue };
@@ -8616,10 +8618,7 @@ impl<'a> CGenerator<'a> {
         let mut waiting: Vec<&Type> = Vec::new();
         for inst in self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
             match inst {
-                IrInst::AddFormat { parts, .. } => waiting.extend(parts.iter().filter_map(|part| match part {
-                    IrFormatPart::Value(_, ty, _) => Some(ty),
-                    IrFormatPart::Text(_) => None,
-                })),
+                IrInst::AddFormat { parts, .. } => waiting.extend(parts.iter().filter_map(IrFormatPart::value).map(|(_, ty)| ty)),
                 _ => {}
             }
         }
@@ -12555,8 +12554,8 @@ fn classify_inst_for_hoist(
         IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts, .. } => {
             disq!(*text);
             for p in parts {
-                if let IrFormatPart::Value(v, _, _) = p {
-                    disq!(*v);
+                if let Some((v, _)) = p.value() {
+                    disq!(v);
                 }
             }
         }
@@ -13988,8 +13987,8 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
                 }
             }
             for p in parts {
-                if let IrFormatPart::Value(v, _, _) = p {
-                    on_read(*v);
+                if let Some((v, _)) = p.value() {
+                    on_read(v);
                 }
             }
         }
