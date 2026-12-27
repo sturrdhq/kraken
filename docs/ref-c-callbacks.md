@@ -31,7 +31,7 @@ In the declaration, the parameter gets the [type of a function](ref-function-typ
 | `&fn(..)` | Calls it only while the C function runs, and on the same thread, as `qsort` does |
 | `fn(..)` | Keeps it, and calls it later or from another thread, as `atexit` does |
 
-The header doesn't say which one it is, so look into the documentation of the C library. If you aren't sure, take `fn(..)`.
+The header doesn't say which one it is, so look into the documentation of the C library. If you aren't sure, take `fn(..)`. Kraken can't check it, and with a wrong `&` the program can crash, hang or compute wrong values.
 
 ```kraken
 extern "C" from "stdlib.h" {
@@ -82,7 +82,10 @@ The address of a function is always the same one. Some C libraries need that, be
 | a pointer to something of C | `*mut sqlite3`, `*u8` |
 | a pointer that can be null | with a `?`: `&i32?` |
 
-If C gives null for a type without a `?`, that is a [panic](ref-panics.md).
+Two things are a [panic](ref-panics.md):
+
+- C gives null for a type without a `?`.
+- C gives the same address for two parameters, and one of them is a `&mut`.
 
 ## Panics and errors
 
@@ -96,20 +99,22 @@ fn compare(a: &i32, b: &i32) -> i32 {
 }
 ```
 
+The text of the panic is still printed, and the exit code of the program [isn't 0](ref-panics.md#go-on-after-a-panic) at its end.
+
 The function can't have `fails`. Handle the error in it, and give C a number that says so.
 
 ## Tasks
 
 The function can do what every other one can, also start [tasks](concurrency.md) and wait for them, even if C calls it on a thread of its own.
 
-If a task calls C and the function waits, the task keeps its thread, because C has to go on in the same one. At most 256 tasks can wait like that at the same time. With more, all others have to wait too, and the program says so.
+If a task calls C and the function waits, the task keeps its thread, because C has to go on in the same one. At most 255 tasks should wait like that at the same time. At 256, no other task can run. If they wait for one of those, the program stands still forever. After a second, it prints a line that says so.
 
 ## What the compiler can't check
 
-- that C calls a `&fn(..)` only during the call and on the same thread
-- that C doesn't jump over a Kraken function with `longjmp`
-- that a thread of C has enough stack
-- the type of a function behind a `...`, such as in `curl_easy_setopt`, because the header doesn't say it
+- **`&fn(..)`:** that C calls it [only during the call](#during-the-call-or-later) and on the same thread.
+- **`longjmp`:** with it, a C function can jump back out of several functions at once. If a Kraken function is one of them, nothing in it is closed or freed, and the program goes on.
+- **The stack of a thread that C starts:** if it is too small, the program ends without a message. In a [task](concurrency.md), there is one. Most functions need little, but one that calls itself many times can need a lot.
+- **A function behind a `...`,** such as in `curl_easy_setopt`: its type, because the header doesn't say it.
 
 ## Signals
 

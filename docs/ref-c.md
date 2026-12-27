@@ -24,7 +24,7 @@ fn main() {
 }
 ```
 
-- The header is always named. When the program is built, `clang` compares every declaration with it. A wrong type or number of parameters is an error, and the message shows the right one. `kraken check` doesn't need the header, so it doesn't compare.
+- The header is always named. When the program is built, `clang` compares every declaration with it. A wrong number of parameters is an error, and so is a type that a value may not fit into. The message shows the right one. A larger type is fine, such as `i64` for the result of an `int`. `kraken check` doesn't need the header, so it doesn't compare.
 - The header can also be a file of your own, in the folder of the Kraken file.
 - A macro that is used like a function can be declared like one, with the types that fit: `fn MAX(a: i32, b: i32) -> i32` from `sys/param.h`.
 - What a block declares can only be used in the same file, and can't be `pub`. So a program usually has one small file around the C library, and the rest of the program uses that.
@@ -33,8 +33,11 @@ fn main() {
 
 | C | Kraken |
 | :--- | :--- |
-| `int`, `unsigned int` | `i32`, `u32` |
-| `long`, `size_t` | `i64`, `usize` |
+| `signed char`, `short`, `int` | `i8`, `i16`, `i32` |
+| `unsigned char`, `unsigned short`, `unsigned int` | `u8`, `u16`, `u32` |
+| `long`, `long long`, `int64_t` | `i64` |
+| `unsigned long`, `uint64_t`, `size_t` | `u64`, `u64`, `usize` |
+| `char` | `i8`, but `u8` on Linux with ARM |
 | `double`, `float`, `_Bool` | `f64`, `f32`, `bool` |
 | an `enum` | `i32` or `u32` |
 | `const char *`, `const void *` | `*u8` |
@@ -42,7 +45,9 @@ fn main() {
 | `sqlite3 *` | `*mut sqlite3`, after `struct sqlite3` in the block |
 | a pointer that can be null | with a `?`: `*mut sqlite3?` |
 | `sqlite3 **` | `*mut (*mut sqlite3?)` |
+| `void` as the result | nothing, so no `->` |
 
+- **Not sure about a type?** Write `*u8?` for it and run `kraken build`. If that is wrong, the message shows the right one. Only for a `bool` there is no message, because C takes a pointer there too.
 - `struct sqlite3` has no fields. Only C knows what is in it, so there can only be pointers to it.
 - If C gives null for a type without a `?`, that is a [panic](ref-panics.md).
 
@@ -164,8 +169,8 @@ fn main() {
 - **Memory:** the files are built with ARC, which frees objects by itself. Older code that calls `release` can't be built.
 - **Frameworks** that a `.m` file imports are linked by themselves. If a `.c` file or an `extern "C"` block uses one, name it in `frameworks`.
 - **The header** has to be C. Put Objective-C in it between `#ifdef __OBJC__` and `#endif`.
-- **Windows:** `main` always runs in the first thread, as macOS needs it, also after it has waited for a [task](concurrency.md).
-- **In a long loop,** put an `@autoreleasepool` into the Objective-C function that the loop calls. Without one, the objects that it makes on the way can stay in memory until the program ends.
+- **Main thread:** `main` always runs in the first thread, which macOS needs for windows on the screen. That stays so after it has waited for a [task](concurrency.md).
+- **In a long loop,** put an `@autoreleasepool` into the Objective-C function that the loop calls: `int count(void) { @autoreleasepool { ... } }`. Without one, the objects that it makes on the way can stay in memory until the program ends.
 - **Linux** can't build such a project, and the error says so. `kraken check` works there.
 
 C++ and Objective-C++ (`.mm`) can't be in `sources`. Make a library of them, and name it in `link`.

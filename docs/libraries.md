@@ -78,6 +78,8 @@ fn main() {
 
 ## Work on a library
 
+There is no command that makes a library. Run [`kraken new`](tool-cli.md#kraken-new), delete `src/main.kr`, and add the line [`kraken`](#which-kraken-it-needs) under `[package]` in `kraken.toml`.
+
 These commands work in its folder, as in a program:
 
 ```sh
@@ -102,12 +104,14 @@ version = "1.0.0"
 kraken = "0.3"
 ```
 
-With an older Kraken, the build stops with a message that says so:
+If the Kraken on a computer is older, the build stops:
 
 ```text
 error: the library `colors` needs Kraken 0.4, and this is Kraken 0.3.0
   = help: install a newer Kraken
 ```
+
+Kraken 0.3 doesn't know libraries yet, so it only says that `kraken` is an unknown key.
 
 A program can have this line too.
 
