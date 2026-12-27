@@ -179,12 +179,22 @@ def check_block(block: Block, kraken_bin: str, repo_root: Path) -> tuple[str, st
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_text("\n".join(flines) + "\n", encoding="utf-8")
 
-            entry = "main.kr" if "main.kr" in files else next(iter(files))
+            # With a `kraken.toml`, everything runs in its folder and without the name of a file. If there are several,
+            # one belongs to the program, and the others to its libraries.
+            tomls = [Path(rel).parent for rel in files if Path(rel).name == "kraken.toml"]
+            programs = [folder for folder in tomls if (folder / "src/main.kr").as_posix() in files]
+            if tomls:
+                entry = []
+                tmp_dir = tmp_dir / (programs or tomls)[0]
+            else:
+                entry = ["main.kr" if "main.kr" in files else next(iter(files))]
             if "project-error" in tags:
-                res = run_cmd([kraken_bin, "check", entry], tmp_dir)
+                # What clang finds in a header only comes when the program is built.
+                subcmd = "build" if "build" in tags else "check"
+                res = run_cmd([kraken_bin, subcmd, *entry], tmp_dir)
                 combined = res.stdout + "\n" + res.stderr
                 if res.returncode == 0:
-                    return ("project-error", "expected compiler error, but kraken check succeeded")
+                    return ("project-error", f"expected compiler error, but kraken {subcmd} succeeded")
                 expected_errs = extract_expected_errors(block.code, block.next_output_block)
                 if not expected_errs:
                     return (
@@ -200,8 +210,10 @@ def check_block(block: Block, kraken_bin: str, repo_root: Path) -> tuple[str, st
                 return ("project-error", None)
 
             has_main = any("fn main(" in "\n".join(fl) for fl in files.values())
-            subcmd = "run" if has_main and "check" not in tags else "check"
-            res = run_cmd([kraken_bin, subcmd, entry], tmp_dir)
+            # Objective-C and frameworks can only be built on a Mac. `kraken check` works everywhere.
+            only_check = "check" in tags or ("mac" in tags and sys.platform != "darwin")
+            subcmd = "run" if has_main and not only_check else "check"
+            res = run_cmd([kraken_bin, subcmd, *entry], tmp_dir)
             if res.returncode != 0:
                 return (
                     f"project-{subcmd}",
@@ -227,7 +239,8 @@ def check_block(block: Block, kraken_bin: str, repo_root: Path) -> tuple[str, st
 
         if "error" in tags or "lint" in tags:
             # The page shows what people see first, which is the text of `kraken check`.
-            subcmd = "lint" if "lint" in tags else "check"
+            # What clang finds in a header only comes when the program is built.
+            subcmd = "lint" if "lint" in tags else "build" if "build" in tags else "check"
             res = run_cmd([kraken_bin, subcmd, str(src_file)], tmp_dir)
             combined = res.stdout + "\n" + res.stderr
             if res.returncode == 0:
