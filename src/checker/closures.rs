@@ -23,7 +23,7 @@ pub(super) struct Around {
     /// Where the `|x|` is.
     head: Span,
     /// The places outside that it uses, and whether it changes them.
-    used: Vec<(PlaceInfo, bool, Span)>,
+    used: Vec<UsedPlace>,
     /// The variables outside that are named in it.
     named: Vec<(VarId, Span)>,
     /// Where the value at the end of its body is.
@@ -88,6 +88,9 @@ pub(super) struct Params {
     pub count: usize,
 }
 
+/// A place outside of a closure that it uses, whether it changes it, and where.
+type UsedPlace = (PlaceInfo, bool, Span);
+
 /// What a closure changes for `return`, `fail` and the checks of a signature, to be put back after its body.
 struct Outside {
     return_type: Type,
@@ -144,7 +147,7 @@ impl<'a> FnChecker<'a> {
             if changes && !closure.can_change {
                 refused = Some(closure.head);
             }
-            let same = |(old, _, _): &&mut (PlaceInfo, bool, Span)| {
+            let same = |(old, _, _): &&mut UsedPlace| {
                 old.root == place.root && old.fields == place.fields && old.deep == place.deep && old.kind == place.kind
             };
             match closure.used.iter_mut().find(same) {
@@ -240,13 +243,9 @@ impl<'a> FnChecker<'a> {
 
         self.check_closure_rounds(closure, &wanted);
 
-        let Around { mut used, named, gives, fails, leads_to, refilled, .. } = self.closures.pop().unwrap();
-        // Whatever is only named still has to stay as it is.
-        for (id, at) in named {
-            if !used.iter().any(|(place, _, _)| place.root == Some(id)) {
-                used.extend(self.variable(id).place.map(|place| (place, false, at)));
-            }
-        }
+        let mut around = self.closures.pop().unwrap();
+        let used = self.used_places(&mut around);
+        let Around { gives, fails, leads_to, refilled, .. } = around;
         // One error for each of them is enough.
         for id in refilled {
             self.is_there_again(id);
@@ -303,7 +302,7 @@ impl<'a> FnChecker<'a> {
         wanted: &FnType,
         (first_var, depth): (VarId, usize),
         head: Span,
-    ) -> Option<(Type, Gives)> {
+    ) -> (Vec<UsedPlace>, Option<(Type, Gives)>) {
         // They are ordinary variables here, and not something that the caller passes in.
         let outside = self.enter_closure(&FnType { params: Vec::new(), param_from: Vec::new(), ..wanted.clone() });
         self.closures.push(Around { is_here: true, ..Around::new(closure, first_var, depth, self.loop_frames.len(), head) });
@@ -324,11 +323,15 @@ impl<'a> FnChecker<'a> {
             ends.push(self.snapshot_vars());
         }
         self.remaining_scopes.pop();
-        let Around { gives, leads_to, refilled, .. } = self.closures.pop().unwrap();
+        let mut closure = self.closures.pop().unwrap();
+        let used = self.used_places(&mut closure);
+        let Around { gives, leads_to, refilled, .. } = closure;
         self.leave_closure(outside);
         ends.iter_mut().for_each(|state| state.truncate(first_var));
         let mut ends = ends.into_iter();
-        let mut after = ends.next()?;
+        let Some(mut after) = ends.next() else {
+            return (used, None);
+        };
         ends.for_each(|state| merge_into_var_state(&mut after, &state));
         self.restore_vars(after);
         refilled.into_iter().for_each(|id| self.is_there_again(id));
@@ -336,7 +339,7 @@ impl<'a> FnChecker<'a> {
             Type::Unknown => gives.unwrap_or(Type::Error),
             ty => ty.clone(),
         };
-        Some((ty, leads_to))
+        (used, Some((ty, leads_to)))
     }
 
     /// Checks the body itself. True if it never gets to its end.
@@ -592,11 +595,37 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The closure as a value: a pointer to a new struct, with a pointer to every place that its body uses.
-    fn value_of_closure(&mut self, ty: Type, used: Vec<(PlaceInfo, bool, Span)>, span: Span) -> ExprInfo {
+    fn value_of_closure(&mut self, ty: Type, used: Vec<UsedPlace>, span: Span) -> ExprInfo {
         let Type::Ref { mutable, inner } = &ty else {
             return ExprInfo::error();
         };
-        let mut held = ExprInfo { ty: (**inner).clone(), write_depth: usize::MAX, ..ExprInfo::error() };
+        let held = ExprInfo { ty: (**inner).clone(), ..self.held_by_closure(used) };
+        let borrowed_vars = self.to_new_value(&held, *mutable, span);
+        ExprInfo {
+            ty,
+            beyond_depth: Some(held.value_depth),
+            value_depth: self.block_depth + 1,
+            borrowed_vars,
+            write_depth: usize::MAX,
+            ..ExprInfo::error()
+        }
+    }
+
+    /// Everything that a closure uses from outside, and how.
+    fn used_places(&self, closure: &mut Around) -> Vec<UsedPlace> {
+        let mut used = std::mem::take(&mut closure.used);
+        // Whatever is only named still has to stay as it is.
+        for (id, at) in std::mem::take(&mut closure.named) {
+            if !used.iter().any(|(place, _, _)| place.root == Some(id)) {
+                used.extend(self.variable(id).place.map(|place| (place, false, at)));
+            }
+        }
+        used
+    }
+
+    /// The pointers to what a closure uses, as if a struct with all of them were written there.
+    pub(super) fn held_by_closure(&mut self, used: Vec<UsedPlace>) -> ExprInfo {
+        let mut held = ExprInfo { write_depth: usize::MAX, ..ExprInfo::error() };
         for (place, changes, span) in used {
             let root = place.root.unwrap();
             let flat = !self.registry.contains_borrow(&self.vars[root].ty);
@@ -607,15 +636,7 @@ impl<'a> FnChecker<'a> {
             let depth = place.place_depth.max(self.place_content_depth(&place, &of_place));
             held.value_depth = held.value_depth.max(depth);
         }
-        let borrowed_vars = self.to_new_value(&held, *mutable, span);
-        ExprInfo {
-            ty,
-            beyond_depth: Some(held.value_depth),
-            value_depth: self.block_depth + 1,
-            borrowed_vars,
-            write_depth: usize::MAX,
-            ..ExprInfo::error()
-        }
+        held
     }
 
     /// A function, or a pointer to a variable with a function, that goes where the type `expected` wants a closure. The

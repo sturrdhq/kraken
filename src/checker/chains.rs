@@ -18,6 +18,7 @@
 //! So every rule for borrows, moves and closing comes from code that could also be written by hand. With another list
 //! function, a `for` loop or `.len()` behind it, a chain needs no list at all.
 
+use super::borrows::STILL_USED;
 use super::generics::{Rewrite, is_known, type_to_expr};
 use super::*;
 
@@ -67,6 +68,9 @@ pub(super) struct ListCall {
     pointers: usize,
     by_mut: bool,
     room: Room,
+    /// Whether the function is worked out before the loop. A closure, the name of a function and a parameter that is a
+    /// closure are always the same, but `f` in `let mut f = double` can change.
+    before_loop: bool,
 }
 
 /// How a `map` knows how many items there will be, so that its list never has to grow.
@@ -114,6 +118,7 @@ impl<'a> FnChecker<'a> {
             pointers: pointers.count() - 1,
             by_mut: matches!(recv.ty, Type::Ref { mutable: true, .. }),
             room: Room::Unknown,
+            before_loop: false,
         };
         let given = match op {
             ListFn::Len => Type::Int(IntType::Usize),
@@ -170,6 +175,11 @@ impl<'a> FnChecker<'a> {
                 _ => Type::Unknown,
             },
             _ => Type::Bool,
+        };
+        call.before_loop = match &f.kind {
+            ExprKind::Closure(_) => false,
+            ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|id| self.vars[id].ty.as_closure().is_none()),
+            _ => true,
         };
         let gives = self.result_of_item_fn(name, f, gets.clone(), wanted);
         if gives.is_error() {
@@ -262,6 +272,9 @@ impl<'a> FnChecker<'a> {
 
     /// Checks a closure that is called right where it stands, which only `Chains` writes. Its body is an ordinary part of
     /// the loop around it. Only `return` and `fail` mean something else, and it can't give away what is outside.
+    ///
+    /// The name of its argument is a hidden variable that points at everything the closure uses. It is there until the end
+    /// of the round, so nothing that comes after the closure can change that, or read what the closure changes.
     pub(super) fn check_closure_here(
         &mut self,
         callee: &'a Expr,
@@ -282,6 +295,7 @@ impl<'a> FnChecker<'a> {
         if !self.fits_params(closure, &wanted, head) {
             return ExprInfo::error();
         }
+        let uses = args.first().and_then(|arg| arg.name.as_ref()).and_then(|name| self.lookup_var(&name.name));
         let depth = self.block_depth;
         let first_var = self.vars.len();
         self.push_scope();
@@ -290,8 +304,11 @@ impl<'a> FnChecker<'a> {
             let holds = self.pointers_in(item);
             self.define_var(&param.name, ty, false, value_depth, write_depth, holds);
         }
-        let gives = self.check_closure_once(closure, &wanted, (first_var, depth), head);
+        let (used, gives) = self.check_closure_once(closure, &wanted, (first_var, depth), head);
         self.pop_scope();
+        if let Some(id) = uses {
+            self.vars[id].holds_borrows = self.held_by_closure(used).borrowed_vars;
+        }
         let Some((ty, gives)) = gives else {
             return ExprInfo::never();
         };
@@ -335,8 +352,7 @@ struct Chain {
 #[derive(Clone)]
 struct Step {
     call: ListCall,
-    /// The name of the function.
-    name: Span,
+    name: Ident,
     f: Option<Expr>,
 }
 
@@ -369,7 +385,7 @@ impl Rewrite for Chains {
             list: std::mem::replace(object, Expr { kind: ExprKind::Literal(Literal::None), span: object.span }),
             steps: Vec::new(),
         });
-        chain.steps.push(Step { call: call.clone(), name: field.span, f: args.pop().map(|arg| arg.value) });
+        chain.steps.push(Step { call: call.clone(), name: field.clone(), f: args.pop().map(|arg| arg.value) });
         expr.kind = ExprKind::Block(chain.clone().written_out(End::Function, expr.span));
         if call.op.is_step() {
             self.made.insert(expr.span, chain);
@@ -395,7 +411,7 @@ impl Rewrite for Chains {
 
 impl Chain {
     fn written_out(self, end: End, span: Span) -> Block {
-        let name = self.steps[0].name;
+        let name = self.steps[0].name.span;
         let last = self.steps.last().unwrap().clone();
         let mut new = Writer { name, count: 9 };
         let item = |number: usize| format!("the item{}", mark(name, number));
@@ -448,25 +464,39 @@ impl Chain {
             before.push(new.stmt(StmtKind::Expr { expr: reserve, has_semi: true }));
         }
 
+        // The closures of one chain and the body of the loop behind it take turns. Each of them needs what it uses again for
+        // the next item.
+        let closures = self.steps.iter().filter(|step| matches!(&step.f, Some(f) if matches!(f.kind, ExprKind::Closure(_))));
+        let holds = closures.count() > usize::from(matches!(end, End::Function));
+        let mut after = Vec::new();
         let mut round = Vec::new();
         let mut at = 0;
         for (number, step) in self.steps.into_iter().enumerate() {
-            new.name = step.name;
+            new.name = step.name.span;
             let Some(f) = step.f else { continue };
-            // `users.map(User.name)`: the function is looked up once.
+            let mut uses = None;
             let f = match f.kind {
-                ExprKind::Closure(_) | ExprKind::Ident(_) => f,
-                _ => {
+                ExprKind::Closure(_) if holds => {
+                    let variables = format!("{OF_CLOSURE}{}{}", step.name.name, mark(name, number));
+                    let start = new.expr(flag(false));
+                    round.push(new.let_(true, &variables, None, start));
+                    let read = new.ident(&variables);
+                    after.push(new.stmt(StmtKind::Expr { expr: read, has_semi: true }));
+                    uses = Some(new.name(&variables));
+                    f
+                }
+                _ if step.call.before_loop => {
                     let function = format!("the function{}", mark(name, number));
                     before.push(new.let_(false, &function, None, f));
                     new.ident(&function)
                 }
+                _ => f,
             };
             let mut given = new.ident(&item(at));
             if step.call.by_pointer {
                 given = new.unary(UnaryOp::Ref, given);
             }
-            let given = CallArg { name: None, span: f.span, value: given };
+            let given = CallArg { name: uses, span: f.span, value: given };
             let called = new.expr(ExprKind::Call { callee: Box::new(f), args: vec![given] });
             match step.call.op {
                 ListFn::Map => {
@@ -522,6 +552,7 @@ impl Chain {
                 _ => {}
             },
         }
+        round.extend(after);
         // The check of generic code notes by this place whether the items are copied.
         over.span = place;
         let body = Block { stmts: round, span: body_span };
@@ -604,12 +635,23 @@ fn mark(name: Span, number: usize) -> String {
     format!("#{}.{number}#", name.start)
 }
 
+/// How the variables begin that hold what a closure uses. After that comes the name of the list function.
+const OF_CLOSURE: &str = "the closure of ";
+
 /// Mistakes in a chain can be about the variables and the places that `Chains` adds.
 pub(super) fn name_the_chain(mut d: Diagnostic) -> Diagnostic {
     d.each_place(|span| *span = span.shown());
     let labels = d.labels.iter_mut().map(|label| &mut label.message);
     let texts = std::iter::once(&mut d.message).chain(labels).chain(&mut d.notes).chain(&mut d.help);
     texts.for_each(without_marks);
+    let closure = d.help.as_ref().and_then(|help| help.split(OF_CLOSURE).nth(1)?.split('`').next());
+    if let Some(function) = closure {
+        let help = format!("`{function}` runs this closure for each item, so the closure needs it until the last one");
+        for label in d.labels.iter_mut().filter(|label| label.message == STILL_USED) {
+            label.message = "needed again for the next item".to_string();
+        }
+        d.help = Some(help);
+    }
     d
 }
 

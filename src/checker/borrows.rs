@@ -1,5 +1,8 @@
 use super::*;
 
+/// The label of the place that still needs a borrow.
+pub(super) const STILL_USED: &str = "borrow is still used here";
+
 impl<'a> FnChecker<'a> {
     /// Releases locks held by any local borrow variable that is never referenced again
     /// in any remaining statement (or enclosing loop body if declared outside the loop)
@@ -708,7 +711,7 @@ impl<'a> FnChecker<'a> {
             return found;
         };
         let is_new = next.span != span && next.span != start;
-        let found = if is_new { found.with_label(next.span, "borrow is still used here") } else { found };
+        let found = if is_new { found.with_label(next.span, STILL_USED) } else { found };
         if next.next_round {
             return found;
         }
