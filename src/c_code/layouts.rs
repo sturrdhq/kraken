@@ -9,7 +9,7 @@ use super::ask::MARK;
 use super::compare::{CError, Guesses, Lines, OneStruct, Place, is_name, kraken_type};
 use crate::ast::fmt_type;
 use crate::span::Diagnostic;
-use crate::types::{CLayout, CPlace};
+use crate::types::{CLayout, CPlace, MAX_ARRAY_BYTES};
 
 /// These lines come before the questions, and after the headers. A header can have macros with any name, so each name here
 /// starts with `kr_` or `__`.
@@ -165,6 +165,12 @@ impl OneStruct<'_> {
         }
         if size == 0 {
             return Err(vec![wrong("has nothing in it").with_help("leave it out")]);
+        }
+        if size > MAX_ARRAY_BYTES {
+            let word = if is_union { "union" } else { "struct" };
+            let what = format!("is too large for the stack ({size} bytes, limit is {MAX_ARRAY_BYTES})");
+            let found = Diagnostic::error(format!("{word} `{}` {what}", name.name), name.span).with_code("type-size");
+            return Err(vec![found.with_help(format!("write only `{word} {}`, and use it with a pointer", name.name))]);
         }
         let field = |k: usize| [0, 1, 2, 3, 4].map(|part| number(3 + k * 5 + part));
         let places = (0..self.fields.len()).map(|k| {

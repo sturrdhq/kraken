@@ -10,6 +10,7 @@ extern "C" from "unions.h" {
         padding: [u8; 128]
         ..
     }
+    union large_integer { place: *mut i32?, high: i32, all: [i64; 2], first: i64, .. }
     fn set(to: *mut u8)
 }
 
@@ -26,7 +27,10 @@ fn twice(f: &mut fn()) {
     f()
 }
 
-fn allowed(e: &mut event) {
+fn allowed(e: &mut event, large: &mut large_integer) {
+    large.first = 1
+    large.high = 2
+    large.place = none
     e.type = 1
     e.common = common(type: 1, window: 2)
     e.user.code = 5
@@ -39,7 +43,9 @@ fn allowed(e: &mut event) {
 
 fn main() {
     let mut e = event(..)
-    allowed(&mut e)
+    let mut large = large_integer(high: 1)
+    allowed(&mut e, &mut large)
+    large.all[1] = 4096
     change(&mut e)
     let place = 3
     e.padding[place] = 1

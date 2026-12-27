@@ -8,6 +8,8 @@ true 5
 17 17 17 partly(b: 0, a: 1, last: 7, ..)
 tagged(kind: 1, number: 2.5, after: 3, ..) 128 2.5
 true true
+4294967296 0 1
+12884901893 3
 0 0 common(..)
 4607182418800017408 63 false
 true true

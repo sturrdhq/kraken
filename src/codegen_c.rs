@@ -35,7 +35,7 @@ use crate::runtime::{
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
 use crate::types::{
-    CLayout, ConstVal, FloatType, FnType, IntType, ItemsOp, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
+    CLayout, CPlace, ConstVal, FloatType, FnType, IntType, ItemsOp, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
     is_shown_in_steps, is_view,
 };
 
@@ -2742,9 +2742,14 @@ impl<'a> CGenerator<'a> {
         if layout.is_union {
             // The first one is as large as the union, so that `{0}` and a copy are about all of it.
             writeln!(self.out, "    union {{\n        _Alignas({}) uint8_t all[{}];", layout.align, layout.size).unwrap();
-            for (name, ty) in &s.fields {
+            for ((name, ty), CPlace { at, .. }) in s.fields.iter().zip(&layout.fields) {
                 let ty = if *ty == Type::Bool { "uint8_t".to_string() } else { self.c_type(ty) };
-                writeln!(self.out, "        {ty} f_{name};").unwrap();
+                // A field of a part without a name can be further back.
+                match at {
+                    0 => writeln!(self.out, "        {ty} f_{name};"),
+                    at => writeln!(self.out, "        struct {{ uint8_t gap_{name}[{at}]; {ty} f_{name}; }};"),
+                }
+                .unwrap();
             }
             self.out.push_str("    };\n");
             return;
