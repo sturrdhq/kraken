@@ -2276,7 +2276,7 @@ impl<'a> FnChecker<'a> {
             fits_several_types(arg) || {
                 let (actual, _) = self.type_of(arg);
                 let wanted = self.filled_in(written, &other);
-                wanted.is_none_or(|wanted| is_assignable(self.registry, &wanted, &actual))
+                wanted.is_none_or(|wanted| quoted_fits(arg, &wanted) || is_assignable(self.registry, &wanted, &actual))
             }
         });
         if args_fit && fits(self, &other) && params.iter().all(|p| other.contains_key(p)) {

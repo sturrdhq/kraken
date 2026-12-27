@@ -10,6 +10,15 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - `sync.spawn(f)` and `sync.spawn_os(f)` give a task, and `task.wait()` gives the result of `f`: `let n = sync.spawn(count).wait()`. If `f` can fail, so does `wait`: `try task.wait()`. `sync.wait_each(tasks)` waits for a whole list and gives all results in order. The type is `sync.Task[int]`, `sync.Task[int fails str]` or, for a function without a result, `sync.Task[void]`. Programs that don't wait stay as they are.
 
+## 0.2.3
+
+- A text in quotes works wherever a `str` is needed: `User(name: "Ada")`, `names.push("Bo")`, `return "none"`. `str("Ada")` still works.
+- `when` works with a `str?`, a `&int`, a `bool?` and other optionals and pointers of texts, numbers, chars and bools.
+
+### Repaired
+
+- One more kind of wrong program with pointers in a struct is refused now.
+
 ## 0.2.2
 
 ### New

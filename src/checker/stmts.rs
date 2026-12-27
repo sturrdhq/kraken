@@ -1114,7 +1114,8 @@ impl<'a> FnChecker<'a> {
         value: &'a Expr,
         span: Span,
     ) -> ExprInfo {
-        let mut val_info = self.check_expr(value, Some(target_ty));
+        // `name += "!"` isn't allowed, and the message says `&str` for the text.
+        let mut val_info = self.check_expr(value, only_read(value, Some(target_ty)));
         self.needs_value(&mut val_info, value);
         if target_ty.is_error() || val_info.ty.is_error() {
             return val_info;

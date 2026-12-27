@@ -589,34 +589,35 @@ fn main() {
 fn area(width: i32, name: str) {}
 fn main() {
     let w: i64 = 1
-    area(w, str("a"))
-    area(1, "a")
+    let a = "a"
+    area(w, "a")
+    area(1, a)
     area(1)
 }
 //> error: type mismatch: expected `i32`, found `i64`
-//>  --> main.kr:4:10
+//>  --> main.kr:5:10
 //>   |
 //> 1 | fn area(width: i32, name: str) {}
 //>   |         ---------- parameter takes `i32`
 //> ...
-//> 4 |     area(w, str("a"))
+//> 5 |     area(w, "a")
 //>   |          ^ expected `i32`, found `i64`
 //>   = help: convert explicitly with `as i32`
 //>
 //> error: type mismatch: expected `str`, found `&str`
-//>  --> main.kr:5:13
+//>  --> main.kr:6:13
 //>   |
 //> 1 | fn area(width: i32, name: str) {}
 //>   |                     --------- parameter takes `str`
 //> ...
-//> 5 |     area(1, "a")
-//>   |             ^^^ expected `str`, found `&str`
-//>   = help: pass an owned string with `str("a")`, or change `name` to `&str`
+//> 6 |     area(1, a)
+//>   |             ^ expected `str`, found `&str`
+//>   = help: pass an owned string with `str(a)`, or change `name` to `&str`
 //>
 //> error: `area` takes 2 arguments, found 1
-//>  --> main.kr:6:5
+//>  --> main.kr:7:5
 //>   |
-//> 6 |     area(1)
+//> 7 |     area(1)
 //>   |     ^^^^^^^
 
 === wrong result

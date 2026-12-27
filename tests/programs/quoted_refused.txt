@@ -1,0 +1,81 @@
+=== a variable with a view
+fn owned(s: str) { print(s) }
+
+fn main() {
+    let v = "a"
+    owned(v)
+}
+//> type mismatch: expected `str`, found `&str`
+
+=== a constant
+const NAME = "a"
+
+struct User { name: str }
+
+fn main() { print(User(name: NAME)) }
+//> type mismatch: expected `str`, found `&str`
+
+=== a part of a text in quotes
+fn main() {
+    let s: str = " a ".trim()
+    print(s)
+}
+//> type mismatch: expected `str`, found `&str`
+
+=== a view next to a text in quotes
+fn main() {
+    let v = "a"
+    let own = str("b")
+    let s = own.len() > 3 ? (own.len() > 5 ? v : "c") : own
+    print(s)
+}
+//> branch types do not match: `&str` vs `str`
+
+=== a view among the items
+fn main() {
+    let v = "a"
+    let xs = ["b", v, str("c")]
+    print(xs)
+}
+//> type mismatch: expected `&str`, found `str`
+
+=== the first argument decides
+fn both[T](a: T, _b: T) -> T { return a }
+
+fn main() { print(both("a", str("b"))) }
+//> type mismatch: expected `&str`, found `str`
+
+=== without a type
+fn main() {
+    let mut s = "a"
+    s.push('b')
+}
+//> cannot call `.push()` on `&str`
+
+=== a pointer to one
+fn edit(s: &mut str) { s.push('x') }
+
+fn main() { edit(&mut "a") }
+//> cannot take `&mut` of a temporary value
+
+=== many of one
+fn main() {
+    let xs: [str; 3] = ["a"; 3]
+    print(xs)
+}
+//> array repeat `[value; 3]` requires a copyable element type, found `str`
+
+=== adding to a text
+fn main() {
+    let mut s: str = "a"
+    s += "b"
+    print(s)
+}
+//> cannot apply `+=` to `str` and `&str`
+
+=== an optional is not only read
+fn main() {
+    let s: str? = "a"
+    print(s == "a")
+}
+//> cannot compare `str?` and `&str` with `==`
