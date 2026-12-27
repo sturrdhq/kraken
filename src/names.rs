@@ -693,11 +693,13 @@ impl Names<'_> {
 
     fn item(&mut self, item: &mut Item) {
         self.check_public(item);
-        item_name(item).iter().for_each(|name| self.refuse_self(name));
+        // `function` looks at the name of a function.
+        item_name(item).filter(|_| !matches!(item, Item::Fn(_))).iter().for_each(|name| self.refuse_self(name));
         match item {
             Item::Struct(s) => {
                 let outer = self.add_type_params(&mut s.type_params, &mut s.type_limits);
                 for field in &mut s.fields {
+                    self.refuse_self(&field.name);
                     self.type_expr(&mut field.ty);
                 }
                 s.methods.iter_mut().for_each(|m| self.function(m));
@@ -706,6 +708,7 @@ impl Names<'_> {
             }
             Item::Enum(e) => {
                 let outer = self.add_type_params(&mut e.type_params, &mut e.type_limits);
+                e.variants.iter().for_each(|v| self.refuse_self(&v.name));
                 for field in e.variants.iter_mut().flat_map(|v| &mut v.fields) {
                     self.type_expr(&mut field.ty);
                 }
@@ -928,6 +931,7 @@ impl Names<'_> {
         }
         let types = f.params.iter_mut().map(|p| &mut p.ty);
         types.chain(&mut f.return_type).chain(&mut f.error_type).for_each(|ty| self.type_expr(ty));
+        self.refuse_self(&f.name);
         f.params.iter().for_each(|p| self.refuse_self(&p.name));
         self.scopes.push(f.params.iter().map(|p| p.name.name.clone()).collect());
         self.block(&mut f.body);
