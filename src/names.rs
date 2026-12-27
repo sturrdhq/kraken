@@ -565,7 +565,8 @@ impl Names<'_> {
             let (Some(own), Some(folder)) = (name(file), file.parent().and_then(name)) else { return false };
             stdlib::has_module(&folder) && stdlib::files(&folder).any(|(known, _)| known == own)
         };
-        self.project.modules[self.module].path.starts_with("std/") || self.module == 0 && !self.items[0].contains_key("main") && is_copy()
+        self.project.modules[self.module].path.starts_with("std/")
+            || self.module == 0 && !self.items[0].contains_key("main") && is_copy()
     }
 
     // --- names ---
