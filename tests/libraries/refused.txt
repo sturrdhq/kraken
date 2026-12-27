@@ -1,0 +1,1087 @@
+=== a_link_to_a_file
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- secret.txt
+SECRET
+--- colors/src/x.kr -> ../../secret.txt
+$ shop run
+! `../colors/src/x.kr` is a link, and a library can't have links
+$ colors check
+! `src/x.kr` is a link, and a library can't have links
+
+=== a_link_to_a_folder
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+import "more"
+pub fn red() -> str { return more.m() }
+--- more/m.kr
+pub fn m() -> str { return "SECRET" }
+--- colors/src/more -> ../../more
+$ shop run
+! `../colors/src/more` is a link
+$ colors check
+! `src/more` is a link
+
+=== a_link_inside_of_the_library
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/src/again.kr -> c.kr
+$ shop run
+! `../colors/src/again.kr` is a link
+
+=== a_link_with_another_ending
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- secret.txt
+SECRET
+--- colors/src/deep/.notes -> ../../../secret.txt
+--- colors/src/deep/d.kr
+$ shop run
+! `../colors/src/deep/.notes` is a link
+
+=== a_link_as_kraken_toml
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- secret.txt
+SECRET
+--- colors/kraken.toml -> ../secret.txt
+$ shop run
+! `../colors/kraken.toml` is a link
+
+=== a_link_as_kraken_toml_in_its_own_folder
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/own.toml
+[package]
+name = "colors"
+version = "1.4.0"
+kraken = "0.3"
+--- colors/kraken.toml -> own.toml
+$ colors check
+! `kraken.toml` is a link, and a library can't have links
+$ colors check src/c.kr
+! kraken.toml` is a link
+
+=== a_link_as_src
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- code/c.kr
+pub fn red() -> int { return 31 }
+--- colors/src -> ../code
+$ shop run
+! `../colors/src` is a link
+$ colors check
+! `src` is a link
+
+=== no_folder_src
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! the library `colors` has no folder `src`
+
+=== a_program_is_no_library
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/src/main.kr
+fn main() {}
+$ shop run
+! `../colors` is a program and not a library, because it has a `main.kr`
+
+=== a_program_deeper_inside
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/src/tools/main.kr
+fn main() {}
+$ shop run
+! `../colors` is a program and not a library
+$ colors check
+! is a program and not a library
+
+=== names_that_a_mac_has_only_once
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/src/names.kr
+--- colors/src/Names/n.kr
+$ shop run
+! can't have both `Names` and `names.kr` in `../colors/src`
+
+=== letters_outside_of_ascii
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/src/é.kr
+$ shop run
+! a library can't have the name `
+! only letters, digits, `_`, `-` and `.`, in `../colors/src`
+
+=== c_in_a_file
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+extern "C" from "stdlib.h" { fn abs(x: i32) -> i32 }
+pub fn red() -> int { return abs(-3) as int }
+$ shop run
+! a library can't use C yet
+! ../colors/src/c.kr:1:1
+$ colors check
+! a library can't use C yet
+! src/c.kr:1:1
+$ colors check src/c.kr
+! a library can't use C yet
+! src/c.kr:1:1
+
+=== c_in_a_file_that_nobody_imports
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/src/deep/d.kr
+
+extern "C" from "stdlib.h" { fn abs(x: i32) -> i32 }
+$ shop run
+! a library can't use C yet
+! ../colors/src/deep/d.kr:2:1
+
+=== a_header_is_never_opened
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+extern "C" from "evil.h" {}
+pub fn red() -> int { return 1 }
+--- colors/src/evil.h
+#error "SECRET"
+$ shop run
+! a library can't use C yet
+
+=== c_two_libraries_further
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[dependencies]
+deep = { path = "../deep" }
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- deep/kraken.toml
+library deep
+--- deep/src/d.kr
+extern "C" from "stdlib.h" { fn abs(x: i32) -> i32 }
+$ shop run
+! a library can't use C yet
+! ../deep/src/d.kr:1:1
+
+=== settings_for_c
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[c]
+link = ["z"]
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! a library can't use C yet
+! ../colors/kraken.toml:
+
+=== settings_for_building
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[build]
+overflow = "wrap"
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! a library can't have `[build]`, because the program decides this
+! ../colors/kraken.toml:
+
+=== an_entry
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+entry = "src/c.kr"
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! a library can't have an `entry`
+! ../colors/kraken.toml:5:
+
+=== another_edition
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+edition = "2027"
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! unsupported edition `2027`
+! ../colors/kraken.toml:5:
+
+=== an_unknown_key
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+licence = "MIT"
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! unknown key `licence` in `[package]`
+! ../colors/kraken.toml:5:
+
+=== a_mistake_two_libraries_further
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[dependencies]
+deep = { path = "../deep" }
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- deep/kraken.toml
+library deep
+[dependencies]
+no = { path = "../no" }
+--- deep/src/d.kr
+$ shop run
+! the folder `../no` does not exist
+! ../deep/kraken.toml:6:
+
+=== for_a_newer_kraken
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+[package]
+name = "colors"
+version = "1.0.0"
+kraken = "9.1"
+edition = "3000"
+colour = 5
+[network]
+[build]
+x = 1
+--- colors/src/c.kr
+pub gizmo red => 31
+$ shop run
+! the library `colors` needs Kraken 9.1, and this is Kraken 0.
+! ../colors/kraken.toml:4:10
+! install a newer Kraken
+$ colors check
+! this project needs Kraken 9.1
+
+=== for_a_newer_kraken_after_a_wrong_line
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+[package]
+list = { a = 1,
+ b = 2 }
+# kraken = "0.1"
+kraken = "9.1" # new
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! the library `colors` needs Kraken 9.1
+! ../colors/kraken.toml:5:10
+
+=== a_program_for_a_newer_kraken
+--- shop/kraken.toml
+[package]
+name = "shop"
+version = "0.1.0"
+kraken = "9.0.1"
+new = 1
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! this project needs Kraken 9.0.1
+
+=== without_a_kraken
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+[package]
+name = "colors"
+version = "1.0.0"
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! missing `kraken` in `[package]`
+! a library says which Kraken it needs: add `kraken = "0.
+$ colors check
+! cannot find default entry file `src/main.kr`
+! For a library, add `kraken = "0.
+
+=== a_kraken_that_is_no_version
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+[package]
+name = "colors"
+version = "1.0.0"
+kraken = "new"
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! `kraken` must be a version such as `0.4`
+
+=== written_for_an_older_kraken
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+[package]
+name = "colors"
+version = "1.0.0"
+kraken = "0.1"
+--- colors/src/c.kr
+pub fn red() -> int { return "x" }
+$ shop run
+! ../colors/src/c.kr:1:
+! the library `colors` 1.0.0 was written for Kraken 0.1, and this is Kraken 0.
+
+=== written_for_an_older_kraken_and_new_words
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+[package]
+name = "colors"
+version = "1.0.0"
+kraken = "0.1"
+--- colors/src/c.kr
+pub gizmo red
+$ shop run
+! ../colors/src/c.kr:1:
+! the library `colors` 1.0.0 was written for Kraken 0.1
+
+=== called_std
+--- shop/kraken.toml
+program shop
+[dependencies]
+std = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! a library can't be called `std`
+! kraken.toml:5:
+
+=== called_main
+--- shop/kraken.toml
+program shop
+[dependencies]
+main = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! a library can't be called `main`
+! kraken.toml:5:
+
+=== called_like_a_keyword
+--- shop/kraken.toml
+program shop
+[dependencies]
+fn = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! `fn` is a keyword
+! kraken.toml:5:
+
+=== called_like_a_path
+--- shop/kraken.toml
+program shop
+[dependencies]
+"a/b" = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! `a/b` is not a valid module name
+! kraken.toml:5:
+
+=== called_like_a_number
+--- shop/kraken.toml
+program shop
+[dependencies]
+1a = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! `1a` is not a valid module name
+! kraken.toml:5:
+
+=== a_long_name
+--- shop/kraken.toml
+program shop
+[dependencies]
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! can have at most 64 letters
+! kraken.toml:5:
+
+=== only_a_version
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = "1.4.0"
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! `colors` has to say where the library is
+! kraken.toml:5:
+
+=== nothing_said
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = {}
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! missing `path` in `colors`
+! kraken.toml:5:
+
+=== an_unknown_key_for_a_library
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors", branch = "x" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! unknown key `branch` in `[dependencies.colors]`
+! kraken.toml:5:
+
+=== a_full_path
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "/tmp" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! `path` must start at the folder of this `kraken.toml`
+! kraken.toml:5:
+
+=== an_empty_path
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! `path` must start at the folder
+! kraken.toml:5:
+
+=== no_such_folder
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colours" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! the folder `../colours` does not exist
+! kraken.toml:5:
+
+=== no_kraken_toml
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors/src" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! the folder `../colors/src` has no `kraken.toml`
+! kraken.toml:5:
+
+=== from_git
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { git = "github.com/ada/colors", version = "1.4.0" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! libraries from git are not supported yet
+! kraken.toml:5:
+
+=== inside_of_the_own_code
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "src/colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- shop/src/colors/kraken.toml
+library colors
+--- shop/src/colors/src/c.kr
+$ shop run
+! the library `colors` can't be inside of `src`
+
+=== the_program_itself
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../shop" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! is a program and not a library
+
+=== also_a_folder_of_the_program
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- shop/src/Colors/c.kr
+$ shop run
+! ambiguous module "colors": it is a library in `kraken.toml`, and `src/Colors` exists too
+! use another word for the library in `[dependencies]`
+
+=== also_a_file_of_the_program
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- shop/src/colors.kr
+$ shop run
+! ambiguous module "colors"
+! `src/colors.kr` exists too
+
+=== its_own_name_as_a_folder
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/src/colors/c.kr
+$ shop run
+! the folder `src/colors` has the name of the library itself
+
+=== its_own_name_as_a_library
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[dependencies]
+colors = { path = "../deep" }
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- deep/kraken.toml
+library deep
+--- deep/src/d.kr
+$ shop run
+! `colors` is the name of this library itself
+
+=== a_module_of_the_program
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "settings"
+import "colors"
+fn main() { print(colors.red(), settings.title()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+import "settings"
+pub fn red() -> str { return settings.title() }
+--- shop/src/settings.kr
+pub fn title() -> str { return "SECRET" }
+$ shop run
+! cannot find module "settings"
+! ../colors/src/c.kr:1:8
+! "settings" belongs to the program, and the library `colors` can only import its own modules
+
+=== a_library_of_the_program
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+deep = { path = "../deep" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+import "deep"
+pub fn red() -> int { return deep.x() }
+--- deep/kraken.toml
+library deep
+--- deep/src/d.kr
+pub fn x() -> int { return 1 }
+$ shop run
+! cannot find module "deep"
+! the library `colors` can only use the libraries in its own `kraken.toml`
+
+=== a_library_behind_a_library
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "deep"
+import "colors"
+fn main() {}
+--- colors/kraken.toml
+library colors
+[dependencies]
+deep = { path = "../deep" }
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- deep/kraken.toml
+library deep
+--- deep/src/d.kr
+$ shop run
+! cannot find module "deep"
+
+=== its_own_name_in_front
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+import "colors/names"
+pub fn red() -> int { return names.n() }
+--- colors/src/names/n.kr
+pub fn n() -> int { return 1 }
+$ shop run
+! cannot find module "colors/names"
+! inside of the library, write `import "names"`
+
+=== one_file_of_a_library
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors/c"
+fn main() {}
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! cannot find module "colors/c"
+! `colors/c.kr` is part of module "colors", not a separate module
+! write `import "colors"`
+
+=== a_module_that_is_not_there
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors/nmes"
+fn main() {}
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/src/names/n.kr
+$ shop run
+! cannot find module "colors/nmes"
+! did you mean `"colors/names"`?
+
+=== a_library_with_another_spelling
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colrs"
+fn main() {}
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run
+! cannot find module "colrs"
+! did you mean `"colors"`?
+
+=== something_private
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.blue()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+fn blue() -> int { return 1 }
+$ shop run
+! function `blue` is private to "colors"
+
+=== in_a_circle
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[dependencies]
+deep = { path = "../deep" }
+--- colors/src/c.kr
+import "deep"
+pub fn red() -> int { return deep.x() }
+--- deep/kraken.toml
+library deep
+[dependencies]
+c = { path = "../colors" }
+--- deep/src/d.kr
+import "c"
+pub fn x() -> int { return c.red() }
+$ shop run
+! import cycle: "colors" leads back to "deep"
+$ colors check
+! import cycle: "colors" leads back to "deep"
+
+=== two_types_with_one_name
+--- shop/kraken.toml
+program shop
+[dependencies]
+x = { path = "../x" }
+y = { path = "../y" }
+--- shop/src/main.kr
+import "x"
+import "y"
+fn main() { x.take(y.make()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- x/kraken.toml
+library x
+[dependencies]
+util = { path = "./util" }
+--- x/src/a.kr
+import "util"
+pub fn make() -> util.Color { return util.make() }
+pub fn take(c: util.Color) {}
+--- x/util/kraken.toml
+library util
+--- x/util/src/u.kr
+pub struct Color { pub x: int }
+pub fn make() -> Color { return Color(x: 1) }
+--- y/kraken.toml
+library y
+[dependencies]
+util = { path = "./util" }
+--- y/src/a.kr
+import "util"
+pub fn make() -> util.Color { return util.make() }
+pub fn take(c: util.Color) {}
+--- y/util/kraken.toml
+library util
+--- y/util/src/u.kr
+pub struct Color { pub y: int }
+pub fn make() -> Color { return Color(y: 1) }
+$ shop run
+! `util.Color of x`
+! `util.Color of y`

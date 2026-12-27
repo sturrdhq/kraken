@@ -322,11 +322,13 @@ fn files_that_are_missing() {
     let folder = demo();
     fs::remove_file(folder.0.join("src/main.kr")).expect("removes the file");
     let message = "cannot find default entry file `../src/main.kr`";
+    let this = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
     let help = "create `../src/main.kr`, or set `entry` in `[package]` inside `kraken.toml`";
+    let help = &format!("{help}. For a library, add `kraken = \"{this}\"` there");
     assert_eq!(folder.kraken("docs", "run"), refused(&format!("error: {message}\nhelp: {help}\n")));
     let json = folder.json("docs", "check");
     assert_eq!(json.get("file").as_str(), Some("../kraken.toml"));
-    assert_eq!((json.get("message").as_str(), json.get("help").as_str()), (Some(message), Some(help)));
+    assert_eq!((json.get("message").as_str(), json.get("help").as_str()), (Some(message), Some(&help[..])));
     assert!(json.get("line").is_null());
 
     fs::create_dir(folder.0.join("src/main.kr")).expect("creates the folder");

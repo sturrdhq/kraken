@@ -1,0 +1,124 @@
+error: `atexit` is different in "stdlib.h"
+ --> src/main.kr:2:18
+  |
+2 |     fn atexit(f: i32) -> i32
+  |                  ^^^ C has `void (*)(void)`
+  = note: in C: `int atexit(void (*)(void))`
+  = help: write `fn atexit(f: fn()) -> i32`
+
+error: `call_now` is different in "calls.h"
+ --> src/main.kr:8:20
+  |
+8 |     fn call_now(f: fn(i32))
+  |                    ^^^^^^^ C has `void (*)(void)`
+  = note: in C: `void call_now(plain)`
+  = help: write `fn call_now(f: fn())`
+
+error: `call_often` is different in "calls.h"
+ --> src/main.kr:9:30
+  |
+9 |     fn call_often(f: fn() -> i32, times: i32)
+  |                              ^^^ C wants nothing back
+  = note: in C: `void call_often(plain, int)`
+  = help: write `fn call_often(f: fn(), times: i32)`
+
+error: `small` is different in "calls.h"
+  --> src/main.kr:10:21
+   |
+10 |     fn small(f: &fn(i32, u16, bool, f64) -> i8) -> i8
+   |                     ^^^             --- C gives `float`
+   |                     |
+   |                     C gives `signed char`
+   = note: in C: `int8_t small(int8_t (*)(int8_t, uint16_t, bool, float))`
+   = help: write `fn small(f: &fn(i8, u16, bool, f32) -> i8) -> i8`
+
+error: `sizes` is different in "calls.h"
+  --> src/main.kr:11:21
+   |
+11 |     fn sizes(f: &fn(i64, i32, u64) -> i64) -> i64
+   |                     ^^^  --- C gives `long`
+   |                     |
+   |                     C gives `unsigned long`
+   = note: in C: `long sizes(long (*)(size_t, long, unsigned long long))`
+   = help: write `fn sizes(f: &fn(u64, i64, u64) -> i64) -> i64`
+
+error: `moods` is different in "calls.h"
+  --> src/main.kr:12:21
+   |
+12 |     fn moods(f: &fn(bool, i32) -> i32) -> i32
+   |                     ^^^^  --- C gives `unsigned int`
+   |                     |
+   |                     C gives `enum mood`
+   = note: in C: `int moods(int (*)(enum mood, unsigned int))`
+   = help: write `fn moods(f: &fn(i32, u32) -> i32) -> i32`
+
+error: `texts` is different in "calls.h"
+  --> src/main.kr:13:21
+   |
+13 |     fn texts(f: &fn(*mut u8, *mut u8) -> i32) -> bool
+   |                     ^^^^^^^              --- C wants `bool`
+   |                     |
+   |                     C gives `const char *`
+   = note: in C: `bool texts(bool (*)(const char *, void *))`
+   = help: write `fn texts(f: &fn(*u8, *mut u8) -> bool) -> bool`
+
+error: `rooms` is different in "calls.h"
+  --> src/main.kr:14:21
+   |
+14 |     fn rooms(f: &fn(*u8, *room) -> *room) -> *mut room
+   |                     ^^^            ----- C wants `struct room *`
+   |                     |
+   |                     C gives `struct room *`
+   = note: in C: `room *rooms(room *(*)(room *, room *))`
+   = help: write `fn rooms(f: &fn(*mut room, *room) -> *mut room) -> *mut room`
+
+error: `two` is different in "calls.h"
+  --> src/main.kr:15:23
+   |
+15 |     fn two(f: &mut fn(&mut i64, &mut i32), same: bool) -> i32
+   |                       ^^^^^^^^  -------- C gives `const int *`
+   |                       |
+   |                       C gives `int *`
+   = note: in C: `int two(void (*)(int *, const int *), bool)`
+   = help: write `fn two(f: &mut fn(&mut i32, &i32), same: bool) -> i32`
+
+error: `nothing` is different in "calls.h"
+  --> src/main.kr:16:19
+   |
+16 |     fn nothing(f: &fn(&i32?)) -> i32
+   |                   ^^^^^^^^^^ C wants `int`
+   = note: in C: `int nothing(int (*)(const int *))`
+   = help: write `fn nothing(f: &fn(&i32?) -> i32) -> i32`
+
+error: `takes_any` is different in "calls.h"
+  --> src/main.kr:17:21
+   |
+17 |     fn takes_any(f: fn()) -> i32
+   |                     ^^^^ C has `void *`
+   = note: in C: `int takes_any(void *)`
+   = help: write `fn takes_any(f: *mut u8) -> i32`
+
+error: `takes_flag` is different in "calls.h"
+  --> src/main.kr:18:22
+   |
+18 |     fn takes_flag(f: &fn()) -> i32
+   |                      ^^^^^ C has `bool`
+   = note: in C: `int takes_flag(bool)`
+   = help: write `fn takes_flag(f: bool) -> i32`
+
+error: "calls.h" doesn't say which parameters `takes_old` has
+  --> src/main.kr:19:8
+   |
+19 |     fn takes_old(f: fn()) -> i32
+   |        ^^^^^^^^^
+   = note: one of them is a function that C calls, so its type has to be compared
+   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: "calls.h" doesn't say which parameters `takes_macro` has
+  --> src/main.kr:20:8
+   |
+20 |     fn takes_macro(f: fn()) -> bool
+   |        ^^^^^^^^^^^
+   = note: one of them is a function that C calls, so its type has to be compared
+   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
