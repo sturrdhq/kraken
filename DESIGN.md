@@ -839,7 +839,7 @@ kraken panic: list index out of bounds: index 5, len 2
   - In release, a function can be missing if the call was the last thing that it did. `clang` can then jump to the other function, and nothing remembers the way.
   - A `close` that runs by itself at the end of a block is not a call in the source, so that line has no place.
   - The list needs no memory, so it also works if there is none left or if the stack is full.
-  - A line with only `...` means that a function can be missing there. In release, `clang` can make one call out of two that are the same in different functions, and then nobody knows which of them it was. Two panics never become one, so the function with the mistake has its name.
+  - In release, a line can have no place, or it is only `...`. `clang` can make one call out of two that are the same, and then nobody knows which of them it was. With `...`, they were in different functions, and one or more can be missing there. Two panics never become one, so the first line always has its function and its place.
   - While nothing panics, it costs no time. The program has a table with the places of the calls and about 3 KB of code to read it.
 - **Before the message**, everything that the program has printed comes out.
 - **In a task** (`sync.spawn`, `sync.spawn_os` or `park`), only that task ends. Everything it owns closes, from the innermost function outwards. All other tasks go on. This is safe, because no other task can reach what the task owns. `wait_all` counts the task as ended.
@@ -1631,7 +1631,7 @@ fn main() {
       +--> (Later: direct LLVM / Cranelift backend from Middle IR)
 ```
 
-**The list of functions in a panic** comes from `clang` itself. It writes notes for debuggers into the object files (DWARF), also in release, and they change nothing in the machine code. `src/objects.rs` reads from them where each call ends, and through which functions `clang` has put into each other. `src/calls.rs` turns that into a small table in the program, and `src/runtime/calls.c` reads it after a crash. The notes themselves don't go into the program.
+**The list of functions in a panic** comes from `clang` itself. It writes notes for debuggers into the object files (DWARF), also in release, and they change nothing in the machine code. The functions that end a program with a panic are marked with `nomerge`, or `clang` would make one call out of several, and nobody could say in which function it was. That is the only thing that makes a program different: up to 0.6 % more code, and no more instructions while nothing panics. `src/objects.rs` reads from them where each call ends, and through which functions `clang` has put into each other. `src/calls.rs` turns that into a small table in the program, and `src/runtime/calls.c` reads it after a crash. The notes themselves don't go into the program.
 
 ### Version Numbers
 
