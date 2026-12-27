@@ -224,7 +224,7 @@ fn circles(project: &Project) -> Vec<Lint> {
     let imports = file.program.imports.iter().zip(&file.imports);
     let circles = imports.filter(|(_, module)| module.is_some_and(|m| leads_back(project, m)));
     let lint = |path: &str, span: Span| {
-        let own = &project.modules[0].path;
+        let own = project.modules[0].shown();
         let message = format!("import cycle: \"{path}\" leads back to \"{own}\"");
         Lint::error(
             "import",
@@ -332,10 +332,8 @@ fn blocked_by(project: &Project, broken: &LoadedFile) -> Lint {
     let import = imports.find(|(_, module)| **module == Some(broken.module));
     let error = &broken.errors[0];
     let (line, _) = broken.source.line_col(error.span.start - broken.start);
-    let path = broken
-        .path
-        .strip_prefix(&project.top)
-        .unwrap_or(&broken.path);
+    let path = project.in_library(broken);
+    let path = path.unwrap_or_else(|| broken.path.strip_prefix(&project.top).unwrap_or(&broken.path).to_path_buf());
     let message = format!("this can't be checked until `{}` is fixed", path.display());
     let span = import.map_or(Span::new(0, 0), |(import, _)| import.path.span);
     let mut blocked =

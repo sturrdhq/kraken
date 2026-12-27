@@ -1,0 +1,137 @@
+//! Libraries: folders that `[dependencies]` in a `kraken.toml` names.
+//!
+//! Each case in `tests/libraries/*.txt` has files, and commands with what they have to print. `library colors` and
+//! `program shop` in a `kraken.toml` stand for a whole `[package]`. A line with `! ` has to be in the error, in this order.
+
+use std::env;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod common;
+use common::text;
+
+/// A folder for one case, which is removed at the end.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Folder {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("kraken_libraries_{}_{count}", std::process::id()));
+        fs::create_dir_all(&path).expect("creates the folder");
+        Folder(path.canonicalize().expect("is there"))
+    }
+
+    /// `name` can be a link: `a/b.kr -> c.kr`.
+    fn write(&self, name: &str, text: &str) {
+        let (name, link) = name.split_once(" -> ").map_or((name, None), |(name, to)| (name, Some(to)));
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().expect("has a parent")).expect("creates the folder");
+        match link {
+            Some(to) => symlink(to, path).expect("makes the link"),
+            None => fs::write(path, text).expect("writes the file"),
+        }
+    }
+
+    /// Runs `kraken`, and gives its code, output and errors.
+    fn kraken(&self, inside: &str, args: &str) -> (Option<i32>, String, String) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kraken"));
+        let output = command.args(args.split_whitespace()).current_dir(self.0.join(inside)).output().expect("starts kraken");
+        (output.status.code(), text(&output.stdout), text(&output.stderr))
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// This Kraken without the last number, such as `0.4`.
+const THIS: &str = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
+
+/// Writes the files of a case. Returns the folder and the commands.
+fn set_up(case: &str) -> (Folder, &str) {
+    let (files, commands) = case.split_once("\n$ ").expect("has a command");
+    let folder = Folder::new();
+    for file in files.split("--- ").skip(1) {
+        let (name, content) = file.split_once('\n').unwrap_or((file, ""));
+        let mut content = format!("{}\n", content.trim_end());
+        for (kind, more) in [("library", format!("kraken = \"{THIS}\"\n")), ("program", String::new())] {
+            if let Some(rest) = content.strip_prefix(kind).filter(|_| name.ends_with("kraken.toml")) {
+                let (name, rest) = rest.trim_start().split_once('\n').expect("ends the line");
+                content = format!("[package]\nname = \"{name}\"\nversion = \"1.4.0\"\n{more}{rest}");
+            }
+        }
+        folder.write(name, &content);
+    }
+    (folder, commands)
+}
+
+/// Runs all cases of a file, three at a time.
+fn check(file: &str, least: usize) {
+    let cases: Vec<(&str, String, Vec<&str>)> =
+        file.split("=== ").skip(1).filter_map(|case| case.split_once('\n')).map(|(name, case)| (name, case.to_string(), Vec::new())).collect();
+    assert!(cases.len() >= least, "only {} cases", cases.len());
+    let wrong = common::wrong_ones(&cases, |name, case, _| {
+        if name.ends_with("(mac)") && !cfg!(target_os = "macos") {
+            return None;
+        }
+        let (folder, commands) = set_up(case);
+        commands.split("\n$ ").find_map(|command| {
+            let (command, want) = command.split_once('\n').unwrap_or((command, ""));
+            let (inside, args) = command.split_once(' ').expect("a folder and a command");
+            let (code, out, err) = folder.kraken(inside, args);
+            let (errors, lines): (Vec<&str>, Vec<&str>) = want.trim_end().lines().partition(|line| line.starts_with("! "));
+            let mut rest = err.as_str();
+            let missing = errors.iter().find(|line| match rest.split_once(&line[2..]) {
+                Some((_, after)) => {
+                    rest = after;
+                    false
+                }
+                None => true,
+            });
+            let is_right = if errors.is_empty() {
+                code == Some(0) && out.trim_end() == lines.join("\n") && err.is_empty()
+            } else {
+                // After a crash, `> ` is in front of the output.
+                let is_out = lines.is_empty() || lines.iter().map(|line| line.trim_start_matches("> ")).eq(out.lines());
+                code == Some(1) && is_out && missing.is_none() && !err.contains("SECRET") && !err.contains("panicked")
+            };
+            (!is_right).then(|| format!("`{command}` gave {code:?}\n{out}{err}(not there: {missing:?})"))
+        })
+    });
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+#[test]
+fn libraries_work() {
+    check(include_str!("libraries/work.txt"), 12);
+}
+
+#[test]
+fn wrong_libraries_are_refused() {
+    check(include_str!("libraries/refused.txt"), 30);
+}
+
+/// The names in C are made of the words for the libraries, so they don't depend on the folder. The finished program and
+/// its crashes don't show where the library was.
+#[test]
+fn no_path_of_this_computer() {
+    let case = include_str!("libraries/work.txt").split("=== ").find(|case| case.starts_with("two_with_one_name\n"));
+    let made = || {
+        let (folder, _) = set_up(case.expect("this case is there"));
+        let (code, c, err) = folder.kraken("shop", "emit-c src/main.kr");
+        assert_eq!((code, err.as_str()), (Some(0), ""));
+        let (code, _, err) = folder.kraken("shop", "build");
+        assert_eq!((code, err.as_str()), (Some(0), ""));
+        let program = fs::read(folder.0.join("shop/target/shop")).expect("was built");
+        let own = folder.0.file_name().expect("has a name").to_str().expect("is plain").to_string();
+        assert!(!text(&program).contains(&own), "the program knows {own}");
+        c
+    };
+    assert!(made() == made(), "the C code depends on the folder");
+}

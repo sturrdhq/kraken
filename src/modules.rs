@@ -11,6 +11,7 @@ use std::{fs, io};
 use crate::ast::{Ident, Import, Item, Program};
 use crate::diagnostics::{self, ColorMode, suggest_similar, why_unreadable};
 use crate::lint::Style;
+use crate::libraries::{self, Library, Words};
 use crate::{checker, lexer, manifest, names, parser, stdlib};
 use crate::span::{Diagnostic, SourceFile, Span};
 use crate::token::TokenKind;
@@ -21,7 +22,7 @@ use crate::types::TypeRegistry;
 pub type Unsaved = HashMap<PathBuf, String>;
 
 /// Every file that a program needs.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Project {
     /// The folder that the paths after `import` start from.
     pub top: PathBuf,
@@ -29,6 +30,14 @@ pub struct Project {
     pub files: Vec<LoadedFile>,
     /// The module of the opened file is the first one.
     pub modules: Vec<Module>,
+    /// What the `kraken.toml` of the project names, and what those libraries need. Empty if nothing imports one.
+    pub libraries: Vec<Library>,
+    /// The words for libraries in the files of the project itself.
+    pub words: Words,
+    /// What the project calls itself, if it is a library.
+    pub own_name: Option<String>,
+    /// Why the libraries can't be used. Every import of one is a mistake then.
+    pub library_problem: Option<Box<manifest::Problem>>,
 }
 
 #[derive(Debug)]
@@ -51,10 +60,19 @@ pub struct LoadedFile {
 
 #[derive(Debug)]
 pub struct Module {
-    /// The path that `import` uses for it, such as `net/http`.
+    /// The path that `import` uses for it, such as `net/http`. In a library, `Library::path` is in front.
     pub path: String,
     /// Where its files are in `Project::files`, in the order of their names.
     pub files: Vec<usize>,
+    /// Where its library is in `Project::libraries`. None for the project itself and for the standard library.
+    pub library: Option<usize>,
+}
+
+impl Module {
+    /// Its path for a reader, such as `util/names` for one of a library `util`.
+    pub fn shown(&self) -> &str {
+        names::shown_path(&self.path)
+    }
 }
 
 impl Project {
@@ -77,7 +95,38 @@ impl Project {
         errors.extend(found);
         checker::drop_consequences(&mut errors);
         errors.iter_mut().for_each(|error| names::show(self, error));
+        self.say_written_for(errors.iter_mut().map(|error| (self.file_at(error.span.start).module, error)));
         (program, registry, errors)
+    }
+
+    /// Adds to the first mistake in each library that it was written for an older Kraken.
+    fn say_written_for<'a>(&self, errors: impl Iterator<Item = (usize, &'a mut Diagnostic)>) {
+        let mut said = HashSet::new();
+        for (module, error) in errors {
+            let Some(library) = self.modules[module].library.filter(|library| said.insert(*library)) else { continue };
+            let Library { name, version, kraken, .. } = &self.libraries[library];
+            if manifest::is_older(kraken) {
+                let this = manifest::THIS_KRAKEN;
+                let note = format!("the library `{name}` {version} was written for Kraken {kraken}, and this is Kraken {this}");
+                error.notes.push(note);
+            }
+        }
+    }
+
+    /// What an `import` in the module `from` writes to get the module `to`. None if it can't.
+    pub fn import_path(&self, from: usize, to: usize) -> Option<String> {
+        let (from, to) = (self.modules[from].library, &self.modules[to]);
+        let Some(library) = to.library else {
+            return (from.is_none() || to.path.starts_with("std/")).then(|| to.path.clone());
+        };
+        let rest = to.path[self.libraries[library].path.len()..].trim_start_matches('/');
+        let own = &self.libraries[library].own_name;
+        if from == Some(library) {
+            return Some(if rest.is_empty() { own.clone() } else { rest.to_string() });
+        }
+        let words = from.map_or(&self.words, |from| &self.libraries[from].words);
+        let (word, _) = words.iter().find(|(_, found)| **found == Some(library))?;
+        Some(if rest.is_empty() { word.clone() } else { format!("{word}/{rest}") })
     }
 
     /// Writes a mistake out with the file and line it is on, and with every other place it points at.
@@ -103,6 +152,9 @@ impl Project {
             if let Ok(bundled) = path.strip_prefix("<std>") {
                 return Path::new("std").join(bundled);
             }
+            if let Some(path) = self.in_library(file) {
+                return path;
+            }
             let folder = in_project.or(path.is_absolute().then_some(&self.top));
             folder.and_then(|folder| path.strip_prefix(folder).ok()).unwrap_or(path).to_path_buf()
         };
@@ -112,6 +164,12 @@ impl Project {
             (source, file.start)
         };
         self.files.iter().map(named).collect()
+    }
+
+    /// The path of a file in a library: `colors/src/names.kr`.
+    pub fn in_library(&self, file: &LoadedFile) -> Option<PathBuf> {
+        let library = &self.libraries[self.modules.get(file.module)?.library?];
+        Some(Path::new(&library.name).join(file.path.strip_prefix(&library.folder).ok()?))
     }
 
     /// `src/main.kr:3:5`.
@@ -142,11 +200,9 @@ pub fn load_all(path: &Path, unsaved: &Unsaved) -> io::Result<Project> {
 fn start<'a>(path: &Path, unsaved: &'a Unsaved) -> io::Result<Loader<'a>> {
     let mut loader = Loader {
         unsaved,
-        project: Project {
-            top: PathBuf::new(),
-            files: Vec::new(),
-            modules: Vec::new(),
-        },
+        project: Project::default(),
+        looked_for_libraries: false,
+        places: Vec::new(),
         by_path: HashMap::new(),
         bundled: HashSet::new(),
         folders: HashMap::new(),
@@ -158,17 +214,18 @@ fn start<'a>(path: &Path, unsaved: &'a Unsaved) -> io::Result<Loader<'a>> {
     let opened = loader.parse(path.to_path_buf(), text, 0);
     let folder = path.parent().unwrap_or(Path::new("")).to_path_buf();
     let above = if has_main(&opened.program) { None } else { loader.top_above(&folder) };
+    loader.project.own_name = above.as_ref().and_then(|above| above.own_name.clone());
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     loader.project.files.push(opened);
     match above {
-        Some((top, module)) if !module.is_empty() => {
+        Some(Above { top, module, own_name }) if !module.is_empty() || own_name.is_some() => {
             loader.project.top = top;
             let files = loader.sources_in(&folder);
-            loader.add_module(module, files);
+            loader.add_module(Place::of_project(module), files);
         }
         _ => {
             loader.project.top = folder;
-            loader.add_module(stem, Vec::new());
+            loader.add_module(Place::of_project(stem), Vec::new());
         }
     }
     Ok(loader)
@@ -194,15 +251,53 @@ fn has_main(program: &Program) -> bool {
 /// The names in a folder, with true for the ones that are folders themselves.
 type Names = BTreeMap<String, bool>;
 
+/// The folder above a file that imports start from.
+struct Above {
+    top: PathBuf,
+    /// The path from there to the folder of the file.
+    module: String,
+    /// What the project calls itself, if it is a library.
+    own_name: Option<String>,
+}
+
+/// Whose files an import is looked for in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Home {
+    /// The project of the opened file.
+    Project,
+    /// One of `Project::libraries`.
+    Library(usize),
+    /// The standard library.
+    Std,
+}
+
+/// A module, by the files that it belongs to and the path from there. The path is empty for the files directly in `src`
+/// of a library.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Place {
+    home: Home,
+    path: String,
+}
+
+impl Place {
+    fn of_project(path: String) -> Place {
+        Place { home: Home::Project, path }
+    }
+}
+
 struct Loader<'a> {
     unsaved: &'a Unsaved,
     project: Project,
+    /// This is only done when a file imports something that isn't in the standard library.
+    looked_for_libraries: bool,
+    /// The places of `project.modules`.
+    places: Vec<Place>,
     by_path: HashMap<String, usize>,
     /// Indices in `project.modules` that came from the bundled standard library.
     bundled: HashSet<usize>,
     folders: HashMap<PathBuf, Names>,
     /// What each module imports, or None if there is no such module. Only filled for suggestions.
-    imports: HashMap<String, Option<Vec<String>>>,
+    imports: HashMap<Place, Option<Vec<Place>>>,
     /// The position of the first byte of the next file.
     next_start: usize,
     /// How many files had their imports looked up.
@@ -213,6 +308,12 @@ struct Loader<'a> {
 enum Why {
     /// There is a file and a folder with this name.
     Ambiguous(String),
+    /// There is a library with this name, and also this file or folder.
+    AlsoLibrary { library: String, found: String },
+    /// The libraries can't be used.
+    NoLibraries,
+    /// The own name of a library is in front of the path of one of its modules.
+    OwnName(String),
     /// It is one file of a module.
     PartOf { module: String, source: String },
     /// This part of the path is a file, so nothing can be in it.
@@ -230,6 +331,11 @@ impl Loader<'_> {
         self.follow_imports();
         self.add_files_together();
         self.report_loops();
+        let mut errors: Vec<_> = self.project.files.iter_mut().map(|file| std::mem::take(&mut file.errors)).collect();
+        let modules = self.project.files.iter().map(|file| file.module);
+        let all = modules.zip(&mut errors).flat_map(|(module, errors)| errors.iter_mut().map(move |error| (module, error)));
+        self.project.say_written_for(all);
+        self.project.files.iter_mut().zip(errors).for_each(|(file, errors)| file.errors = errors);
         self.project
     }
 
@@ -283,18 +389,18 @@ impl Loader<'_> {
     /// Finds the nearest folder with a `main.kr`, or a `kraken.toml` whose entry folder contains
     /// `folder`, starting with this one and going up. Returns it with the path from there to here.
     /// The search ends at a folder with `.git`.
-    fn top_above(&mut self, folder: &Path) -> Option<(PathBuf, String)> {
+    fn top_above(&mut self, folder: &Path) -> Option<Above> {
         let mut top = folder.to_path_buf();
         let mut below: Vec<String> = Vec::new();
         loop {
             if self.names_in(&top).get("main.kr") == Some(&false) {
                 below.reverse();
-                return Some((top, below.join("/")));
+                return Some(Above { top, module: below.join("/"), own_name: None });
             }
             if self.names_in(&top).get("kraken.toml") == Some(&false)
                 && let Ok(manifest) = crate::manifest::load(top.clone())
-                && let Some(entry_dir) = manifest.entry.parent()
             {
+                let entry_dir = &manifest.top;
                 let mut abs_folder = top.clone();
                 for part in below.iter().rev() {
                     abs_folder.push(part);
@@ -307,7 +413,8 @@ impl Loader<'_> {
                             _ => None,
                         })
                         .collect();
-                    return Some((entry_dir.to_path_buf(), prefix.join("/")));
+                    let own_name = manifest.entry.is_none().then_some(manifest.name);
+                    return Some(Above { top: manifest.top, module: prefix.join("/"), own_name });
                 }
             }
             if top.join(".git").exists() {
@@ -351,13 +458,8 @@ impl Loader<'_> {
     }
 
     /// Adds a module and reads its files. The opened file is in the first module, and was read before.
-    fn add_module(&mut self, path: String, mut files: Vec<PathBuf>) -> usize {
-        let module = self.project.modules.len();
-        self.by_path.insert(path.clone(), module);
-        self.project.modules.push(Module {
-            path,
-            files: Vec::new(),
-        });
+    fn add_module(&mut self, place: Place, mut files: Vec<PathBuf>) -> usize {
+        let module = self.start_module(place);
         let opened = self.project.files[0].path.clone();
         if module == 0 && !files.contains(&opened) {
             // On a Mac, it can be opened with the wrong upper and lower case.
@@ -388,16 +490,35 @@ impl Loader<'_> {
         module
     }
 
+    /// Adds a module that has no files yet.
+    fn start_module(&mut self, place: Place) -> usize {
+        let module = self.project.modules.len();
+        let path = self.full_path(&place);
+        self.by_path.insert(path.clone(), module);
+        let library = match place.home {
+            Home::Library(library) => Some(library),
+            Home::Project | Home::Std => None,
+        };
+        self.project.modules.push(Module { path, files: Vec::new(), library });
+        self.places.push(place);
+        module
+    }
+
+    /// The path of a module in the whole program.
+    fn full_path(&self, place: &Place) -> String {
+        let before = match place.home {
+            Home::Project if place.path.is_empty() => return self.project.own_name.clone().unwrap_or_default(),
+            Home::Project => return place.path.clone(),
+            Home::Library(library) => &self.project.libraries[library].path,
+            Home::Std => "std",
+        };
+        if place.path.is_empty() { before.to_string() } else { format!("{before}/{}", place.path) }
+    }
+
     /// Adds a bundled standard library module and parses its embedded files.
     fn add_std_module(&mut self, name: &str) -> usize {
-        let module_path = format!("std/{name}");
-        let module = self.project.modules.len();
-        self.by_path.insert(module_path.clone(), module);
+        let module = self.start_module(Place { home: Home::Std, path: name.to_string() });
         self.bundled.insert(module);
-        self.project.modules.push(Module {
-            path: module_path,
-            files: Vec::new(),
-        });
         let mut found = Vec::new();
         for (file_name, source) in stdlib::files(name) {
             if stdlib::TOGETHER.iter().any(|(module, file, _)| (*module, *file) == (name, file_name)) {
@@ -465,16 +586,100 @@ impl Loader<'_> {
         if self.bundled.contains(&own) {
             return self.std_module_for(name, path, own);
         }
-        if let Some(&module) = self.by_path.get(name) {
+        let place = match self.place_of(name, self.places[own].home) {
+            Ok(place) => place,
+            Err(why) => return Err(Box::new(self.explain(why, path, None, own))),
+        };
+        if let Some(&module) = self.by_path.get(&self.full_path(&place)) {
             if module != own {
                 return Ok(module);
             }
             return Err(Box::new(self.self_import_error(name, path.span, own)));
         }
-        match self.find(name) {
-            Ok(files) => Ok(self.add_module(name.clone(), files)),
-            Err(why) => Err(Box::new(self.explain(why, path, own))),
+        match self.find(&place) {
+            Ok(files) => Ok(self.add_module(place, files)),
+            Err(why) => Err(Box::new(self.explain(why, path, Some(&place), own))),
         }
+    }
+
+    // --- libraries ---
+
+    /// Reads which libraries the project has, from the closest `kraken.toml` above the opened file.
+    fn look_for_libraries(&mut self) {
+        if std::mem::replace(&mut self.looked_for_libraries, true) {
+            return;
+        }
+        let mut folder = self.project.files[0].path.parent().unwrap_or(Path::new("")).to_path_buf();
+        while !folder.join(manifest::FILE).is_file() {
+            if !matches!(folder.components().next_back(), Some(Component::Normal(_))) {
+                let Ok(whole) = fs::canonicalize(on_disk(&folder)) else { return };
+                folder = whole;
+            }
+            if !folder.pop() {
+                return;
+            }
+        }
+        // What is wrong with the file itself is shown for the project.
+        let Ok(manifest) = manifest::load(folder) else { return };
+        match libraries::of(&manifest) {
+            Ok((words, libraries)) => (self.project.words, self.project.libraries) = (words, libraries),
+            Err((_, problem)) => {
+                self.project.words = manifest.dependencies.into_iter().map(|one| (one.name, None)).collect();
+                self.project.library_problem = Some(Box::new(problem));
+            }
+        }
+    }
+
+    /// The place that `path` leads to if it is imported in this home. There may be nothing.
+    fn place_of(&mut self, path: &str, from: Home) -> Result<Place, Why> {
+        if let Some(sub) = path.strip_prefix("std/") {
+            return Ok(Place { home: Home::Std, path: sub.to_string() });
+        }
+        if from == Home::Std {
+            return Ok(Place { home: from, path: path.to_string() });
+        }
+        self.look_for_libraries();
+        let (first, rest) = path.split_once('/').unwrap_or((path, ""));
+        let (words, own_name) = match from {
+            Home::Library(library) => {
+                let library = &self.project.libraries[library];
+                (&library.words, Some(&library.own_name))
+            }
+            _ => (&self.project.words, self.project.own_name.as_ref()),
+        };
+        if own_name.is_some_and(|own| own == first) {
+            return if rest.is_empty() { Ok(Place { home: from, path: String::new() }) } else { Err(Why::OwnName(rest.to_string())) };
+        }
+        let Some(&library) = words.get(first) else {
+            return Ok(Place { home: from, path: path.to_string() });
+        };
+        let source = format!("{first}.kr");
+        let top = self.top_of(from);
+        let is_library = self.is_library(from);
+        let mut names = self.names_in(&top).iter();
+        let same = |(name, is_folder): &(&String, &bool)| {
+            if **is_folder { name.eq_ignore_ascii_case(first) } else { !is_library && name.eq_ignore_ascii_case(&source) }
+        };
+        if let Some((found, _)) = names.find(same) {
+            return Err(Why::AlsoLibrary { library: first.to_string(), found: shown(&top.join(found)) });
+        }
+        if self.project.library_problem.is_some() {
+            return Err(Why::NoLibraries);
+        }
+        Ok(Place { home: library.map_or(Home::Project, Home::Library), path: rest.to_string() })
+    }
+
+    /// The folder that the paths of modules start from.
+    fn top_of(&self, home: Home) -> PathBuf {
+        match home {
+            Home::Library(library) => self.project.libraries[library].folder.join(manifest::SOURCES),
+            _ => self.project.top.clone(),
+        }
+    }
+
+    /// In a library, all files directly in `src` are one module.
+    fn is_library(&self, home: Home) -> bool {
+        matches!(home, Home::Library(_)) || home == Home::Project && self.project.own_name.is_some()
     }
 
     fn std_module_for(&mut self, sub: &str, path: &Ident, own: usize) -> Result<usize, Box<Diagnostic>> {
@@ -510,8 +715,10 @@ impl Loader<'_> {
                 module = full;
             }
         } else if module != "std"
-            && let Err(Why::PartOf { module: whole, source }) = self.find(&module)
+            && let Ok(place) = self.place_of(&module, self.places[own].home)
+            && let Err(Why::PartOf { module: whole, source }) = self.find(&place)
         {
+            let whole = self.written(&place, &whole, own);
             problem = problem.with_note(part_of(&whole, &source));
             module = whole;
         }
@@ -521,24 +728,50 @@ impl Loader<'_> {
         }
     }
 
+    /// How an import in the module `own` writes another path in the same home as `place`.
+    fn written(&self, place: &Place, path: &str, own: usize) -> String {
+        let own = self.places[own].home;
+        let words = match (own, place.home) {
+            _ if own == place.home => None,
+            (Home::Library(own), _) => Some(&self.project.libraries[own].words),
+            _ => Some(&self.project.words),
+        };
+        let library = match place.home {
+            Home::Library(library) => Some(library),
+            _ => None,
+        };
+        let word = words.and_then(|words| words.iter().find(|(_, found)| **found == library)).map(|(word, _)| word);
+        let own_name = || match own {
+            Home::Library(own) => Some(&self.project.libraries[own].own_name),
+            _ => self.project.own_name.as_ref(),
+        };
+        match (word, path) {
+            (Some(word), "") => word.clone(),
+            (Some(word), _) => format!("{word}/{path}"),
+            (None, "") => own_name().cloned().unwrap_or_default(),
+            (None, _) => path.to_string(),
+        }
+    }
+
     /// Finds the files of a module.
-    fn find(&mut self, path: &str) -> Result<Vec<PathBuf>, Why> {
-        let parts: Vec<&str> = path.split('/').collect();
-        let mut folder = self.project.top.clone();
+    fn find(&mut self, place: &Place) -> Result<Vec<PathBuf>, Why> {
+        let mut folder = self.top_of(place.home);
+        let is_library = self.is_library(place.home);
+        let parts: Vec<&str> = if place.path.is_empty() { Vec::new() } else { place.path.split('/').collect() };
         for (i, part) in parts.iter().enumerate() {
             let is_last = i + 1 == parts.len();
             let source = format!("{part}.kr");
             let names = self.names_in(&folder);
             let has_folder = names.get(*part) == Some(&true);
             let has_file = names.get(&source) == Some(&false);
-            if i == 0 && has_folder && has_file {
+            if i == 0 && has_folder && has_file && !is_library {
                 return Err(Why::Ambiguous(part.to_string()));
             }
             if has_folder {
                 folder.push(part);
                 continue;
             }
-            if i == 0 && is_last && has_file {
+            if i == 0 && is_last && has_file && !is_library {
                 return Ok(vec![folder.join(source)]);
             }
             let same = |name: &&String| name.eq_ignore_ascii_case(part) || name.eq_ignore_ascii_case(&source);
@@ -560,28 +793,51 @@ impl Loader<'_> {
     }
 
     /// The mistake to show for an import of a module that isn't there.
-    fn explain(&mut self, why: Why, path: &Ident, own: usize) -> Diagnostic {
+    fn explain(&mut self, why: Why, path: &Ident, place: Option<&Place>, own: usize) -> Diagnostic {
         let error = |message: String| Diagnostic::error(message, path.span);
         let missing = unknown_module(path);
+        let written = |loader: &Self, path: &str| place.map_or(path.to_string(), |place| loader.written(place, path, own));
         match why {
+            Why::AlsoLibrary { library, found } => {
+                error(format!("ambiguous module \"{library}\": it is a library in `{}`, and `{found}` exists too", manifest::FILE))
+                    .with_code("ambiguous-module")
+                    .with_help(format!("rename `{found}`, or use another word for the library in `[dependencies]`"))
+            }
+            Why::NoLibraries => {
+                let problem = self.project.library_problem.as_ref().map(|problem| problem.message());
+                error("the libraries of this project can't be used".to_string())
+                    .with_code("broken-library")
+                    .with_note(problem.unwrap_or_default())
+            }
+            Why::OwnName(rest) => {
+                missing.with_help(format!("inside of the library, write `import \"{rest}\"`"))
+            }
             Why::Ambiguous(name) => {
                 error(format!("ambiguous module \"{name}\": both `{name}.kr` and `{name}/` exist"))
                     .with_code("ambiguous-module")
                     .with_help(format!("rename one of them, or move `{name}.kr` into `{name}/`"))
             }
             Why::PartOf { module, source } => {
+                let module = written(self, &module);
                 self.with_import(missing.with_note(part_of(&module, &source)), &module, own)
             }
             Why::FileNotFolder(name) => missing.with_note(format!("`{name}.kr` is a file, not a folder")),
             Why::OtherCase { found, fixed } => {
                 let note = format!("module names are case-sensitive; found `{found}` on disk");
+                let fixed = written(self, &fixed);
                 self.with_import(missing.with_note(note), &fixed, own)
             }
             Why::Missing { folder, part } => {
-                if let Some(better) = self.similar(&path.name, &folder, part, own) {
+                let Some(place) = place else { return missing };
+                if part == 0
+                    && let Some(why) = self.not_of_library(place, own)
+                {
+                    return missing.with_note(why);
+                }
+                if let Some(better) = self.similar(place, &folder, part, own) {
                     return missing.with_help(format!("did you mean `\"{better}\"`?"));
                 }
-                let parts: Vec<&str> = path.name.split('/').collect();
+                let parts: Vec<&str> = place.path.split('/').collect();
                 let place = shown(&folder.join(parts[part]));
                 missing.with_note(match parts.len() {
                     1 => format!("no file `{place}.kr` or folder `{place}`"),
@@ -608,20 +864,44 @@ impl Loader<'_> {
         }
     }
 
+    /// Why a library can't import this, if the program or the library that needs it could.
+    fn not_of_library(&mut self, place: &Place, own: usize) -> Option<String> {
+        let Home::Library(library) = self.places[own].home else { return None };
+        if place.home != self.places[own].home {
+            return None;
+        }
+        let first = place.path.split('/').next().unwrap_or_default().to_string();
+        let name = self.project.libraries[library].name.clone();
+        let in_program = self.names_in(&self.project.top.clone());
+        let is_in_program = in_program.get(&first) == Some(&true) || in_program.get(&format!("{first}.kr")) == Some(&false);
+        let mut others = self.project.libraries.iter().map(|library| &library.words).chain([&self.project.words]);
+        if others.any(|words| words.contains_key(&first)) {
+            return Some(format!("the library `{name}` can only use the libraries in its own `{}`", manifest::FILE));
+        }
+        is_in_program.then(|| format!("\"{first}\" belongs to the program, and the library `{name}` can only import its own modules"))
+    }
+
     /// A module with almost the same path, where only this part of it is written differently.
-    fn similar(&mut self, path: &str, folder: &Path, part: usize, own: usize) -> Option<String> {
-        let parts: Vec<&str> = path.split('/').collect();
+    fn similar(&mut self, place: &Place, folder: &Path, part: usize, own: usize) -> Option<String> {
+        let parts: Vec<&str> = place.path.split('/').collect();
+        let is_library = self.is_library(place.home);
         // A file is only a module by itself in the top folder.
         let as_part = |(name, is_folder): (&String, &bool)| match is_folder {
             true => Some(name.clone()),
-            false if parts.len() == 1 => name.strip_suffix(".kr").map(str::to_string),
+            false if parts.len() == 1 && !is_library => name.strip_suffix(".kr").map(str::to_string),
             false => None,
         };
         let mut close: Vec<String> = self.names_in(folder).iter().filter_map(as_part).collect();
+        if part == 0 && place.home == self.places[own].home {
+            close.extend(match place.home {
+                Home::Library(library) => self.project.libraries[library].words.keys().cloned().collect::<Vec<_>>(),
+                _ => self.project.words.keys().cloned().collect(),
+            });
+        }
         // Looking for a cycle takes long in a big program, so only the closest names are tried.
         for _ in 0..MAX_TRIES {
             let name = suggest_similar(parts[part], close.iter().map(String::as_str))?;
-            let better = with_part(&parts, part, &name);
+            let better = self.written(place, &with_part(&parts, part, &name), own);
             if self.can_import(&better, own) {
                 return Some(better);
             }
@@ -632,67 +912,49 @@ impl Loader<'_> {
 
     /// True if there is a module with this path, and a file of `own` can import it without a cycle.
     fn can_import(&mut self, path: &str, own: usize) -> bool {
-        let own = self.project.modules[own].path.clone();
-        if self.imports_of(path).is_none() {
+        let own = self.places[own].clone();
+        if wrong_path(&Ident::new(path.to_string(), Span::default())).is_some() || path == "std" {
             return false;
         }
-        let mut seen = HashSet::from([path.to_string()]);
-        let mut left = vec![path.to_string()];
+        let Ok(first) = self.place_of(path, own.home) else { return false };
+        if self.imports_of(&first).is_none() {
+            return false;
+        }
+        let mut seen = HashSet::from([first.clone()]);
+        let mut left = vec![first];
         while let Some(module) = left.pop() {
             if module == own {
                 return false;
             }
             let imports = self.imports_of(&module).into_iter().flatten();
-            left.extend(imports.filter(|import| seen.insert(import.to_string())).cloned());
+            left.extend(imports.filter(|import| seen.insert((*import).clone())).cloned());
         }
         true
     }
 
     /// What the files of a module import. The module isn't added to the program.
-    fn imports_of(&mut self, path: &str) -> Option<&Vec<String>> {
-        if !self.imports.contains_key(path) {
-            let names = |program: &Program, is_std: bool| {
-                program
-                    .imports
-                    .iter()
-                    .map(|i| {
-                        let imp = &i.path.name;
-                        if is_std && imp != "std" && !imp.starts_with("std/") {
-                            format!("std/{imp}")
-                        } else {
-                            imp.clone()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let found = if path == "std" {
-                None
-            } else if let Some(&module) = self.by_path.get(path) {
-                let is_std = self.bundled.contains(&module);
+    fn imports_of(&mut self, place: &Place) -> Option<&Vec<Place>> {
+        if !self.imports.contains_key(place) {
+            let names = |program: &Program| program.imports.iter().map(|import| import.path.name.clone()).collect::<Vec<_>>();
+            let parse = |text: &str| parser::parse_with_recovery(&lexer::lex_with_recovery(text).0).0;
+            let found: Option<Vec<String>> = if let Some(&module) = self.by_path.get(&self.full_path(place)) {
                 let files = self.project.modules[module].files.iter();
-                Some(files.flat_map(|&f| names(&self.project.files[f].program, is_std)).collect())
-            } else if let Some(sub) = path.strip_prefix("std/") {
-                stdlib::has_module(sub).then(|| {
-                    stdlib::files(sub)
-                        .flat_map(|(_, src)| {
-                            let (tokens, _) = lexer::lex_with_recovery(src);
-                            names(&parser::parse_with_recovery(&tokens).0, true)
-                        })
-                        .collect()
-                })
-            } else if wrong_path(&Ident::new(path.to_string(), Span::default())).is_some() {
-                None
+                Some(files.flat_map(|&f| names(&self.project.files[f].program)).collect())
+            } else if place.home == Home::Std {
+                let files = stdlib::has_module(&place.path).then(|| stdlib::files(&place.path));
+                files.map(|files| files.flat_map(|(_, text)| names(&parse(text))).collect())
             } else {
-                let files = self.find(path).ok();
-                let of_file = |file: &PathBuf| {
-                    let (tokens, _) = lexer::lex_with_recovery(&self.read(file).unwrap_or_default());
-                    names(&parser::parse_with_recovery(&tokens).0, false)
-                };
-                files.map(|files| files.iter().flat_map(of_file).collect())
+                let files = self.find(place).ok();
+                files.map(|files| files.iter().flat_map(|file| names(&parse(&self.read(file).unwrap_or_default()))).collect())
             };
-            self.imports.insert(path.to_string(), found);
+            let is_path = |path: &String| path != "std" && wrong_path(&Ident::new(path.clone(), Span::default())).is_none();
+            let found = found.map(|paths| {
+                let paths = paths.iter().filter(|path| is_path(path));
+                paths.filter_map(|path| self.place_of(path, place.home).ok()).collect()
+            });
+            self.imports.insert(place.clone(), found);
         }
-        self.imports[path].as_ref()
+        self.imports[place].as_ref()
     }
 
     /// The names of the folders in a folder, without hidden ones.
@@ -769,10 +1031,16 @@ impl Loader<'_> {
 
     fn add_the_rest(&mut self) {
         let top = self.project.top.clone();
-        for file in self.sources_in(&top) {
+        let is_library = self.is_library(Home::Project);
+        let direct = self.sources_in(&top);
+        let own = Place::of_project(String::new());
+        if is_library && !direct.is_empty() && !self.by_path.contains_key(&self.full_path(&own)) {
+            self.add_module(own, direct.clone());
+        }
+        for file in direct.into_iter().filter(|_| !is_library) {
             let module = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             if module != "std" && !self.by_path.contains_key(&module) {
-                self.add_module(module, vec![file]);
+                self.add_module(Place::of_project(module), vec![file]);
             }
         }
         let mut folders = vec![(top, String::new())];
@@ -781,8 +1049,9 @@ impl Loader<'_> {
                 let inside = folder.join(&name);
                 // A link back to a folder above would never end.
                 let is_link = fs::symlink_metadata(&inside).is_ok_and(|m| m.is_symlink());
+                // In a library, an import can lead to every folder.
                 if is_link
-                    || name == "target"
+                    || (name == "target" && !is_library)
                     || (path.is_empty() && name == "std")
                     || self.names_in(&inside).contains_key("main.kr")
                 {
@@ -791,7 +1060,7 @@ impl Loader<'_> {
                 let module = if path.is_empty() { name } else { format!("{path}/{name}") };
                 let files = self.sources_in(&inside);
                 if !self.by_path.contains_key(&module) && !files.is_empty() {
-                    self.add_module(module.clone(), files);
+                    self.add_module(Place::of_project(module.clone()), files);
                 }
                 folders.push((inside, module));
             }
@@ -808,7 +1077,7 @@ const MAX_CYCLE: usize = 6;
 /// The mistake for a cycle. Each step is a module, the one it imports, and where it does that. The last
 /// step leads back to the first module.
 fn cycle(project: &Project, steps: &[(usize, usize, Span)]) -> Diagnostic {
-    let name = |module: usize| format!("\"{}\"", project.modules[module].path);
+    let name = |module: usize| format!("\"{}\"", project.modules[module].shown());
     let (&(from, to, span), others) = steps.split_last().expect("a cycle has a step");
     let message = format!("import cycle: {} leads back to {}", name(to), name(from));
     let mut problem = Diagnostic::error(message, span)
@@ -909,18 +1178,21 @@ fn wrong_path(path: &Ident) -> Option<Diagnostic> {
         let start = span.start + 1 + at;
         let here = if is_as_written { Span::new(start, start + part.len()) } else { *span };
         at += part.len() + 1;
-        let is_name = part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !is_name || part.starts_with(|c: char| c.is_ascii_digit()) {
-            let message = format!("`{}` is not a valid module name", part.escape_debug());
-            let help = "use only letters, digits, and `_`, and do not start with a digit";
-            return Some(wrong(&message, here).with_help(help));
-        }
-        if TokenKind::keyword(part).is_some() {
-            let message = format!("`{part}` is a keyword and cannot be used as a module name");
-            return Some(wrong(&message, here));
+        if let Some((message, help)) = wrong_name(part) {
+            return Some(wrong(&message, here).with_some_help(help.map(str::to_string)));
         }
     }
     None
+}
+
+/// What is wrong with the name of a module, and what to do about it.
+pub fn wrong_name(name: &str) -> Option<(String, Option<&'static str>)> {
+    let is_name = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if name.is_empty() || !is_name || name.starts_with(|c: char| c.is_ascii_digit()) {
+        let help = "use only letters, digits, and `_`, and do not start with a digit";
+        return Some((format!("`{}` is not a valid module name", name.escape_debug()), Some(help)));
+    }
+    TokenKind::keyword(name).map(|_| (format!("`{name}` is a keyword and cannot be used as a module name"), None))
 }
 
 /// The current folder has an empty path, which can't be opened.

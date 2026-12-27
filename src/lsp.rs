@@ -31,6 +31,7 @@ use crate::json::Json;
 use crate::lexer;
 use crate::lint::{self, Checked, Fix, Lint, Severity};
 use crate::lsp_update::{self, News, Updates};
+use crate::libraries::{self, Words};
 use crate::manifest::{self, Problem};
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
@@ -562,7 +563,18 @@ fn manifest_problems(folder: &Path) -> Vec<Json> {
     };
     let uri = uri_of(&folder.join(MANIFEST));
     match manifest::load(folder.to_path_buf()) {
-        Ok(_) => Vec::new(),
+        Ok(project) => {
+            let own = if project.entry.is_none() { libraries::check(&project).err() } else { None };
+            let in_library = || libraries::of(&project).err();
+            let Some((word, problem_there)) = own.map(|problem| (String::new(), problem)).or_else(in_library) else {
+                return Vec::new();
+            };
+            // The mistake is in another file, so this only says where.
+            let src = fs::read_to_string(folder.join(MANIFEST)).unwrap_or_default();
+            let line = project.dependencies.iter().find(|one| one.name == word).map(|one| one.span);
+            let mistake = Diagnostic::error(problem_there.message(), line.unwrap_or(Span::new(0, 0)));
+            vec![problem(&Text::new(uri, src, 0), mistake)]
+        }
         Err(Problem::InManifest(project, mistakes)) => {
             let text = Text::new(uri, project.files[0].source.src.clone(), 0);
             mistakes.into_iter().map(|m| problem(&text, m)).collect()
@@ -784,7 +796,13 @@ impl Server {
             let path = path_of(uri).map(|path| real_path(&path));
             path.is_some_and(|path| folders.iter().any(|folder| path.starts_with(folder)))
         };
-        let inside: Vec<String> = self.docs.keys().filter(is_inside).cloned().collect();
+        let has_changed = |library: &libraries::Library| folders.contains(&real_path(&library.folder));
+        let uses_library = |doc: &Doc| {
+            let mut projects = doc.project.iter();
+            projects.any(|project| project.library_problem.is_some() || project.libraries.iter().any(has_changed))
+        };
+        let changed = self.docs.iter().filter(|(uri, doc)| is_inside(uri) || uses_library(doc));
+        let inside: Vec<String> = changed.map(|(uri, _)| uri.clone()).collect();
         let mut sent = self.check_manifests();
         if !inside.is_empty() || !sent.is_empty() {
             sent.extend(self.ask_for_buttons());
@@ -848,6 +866,7 @@ impl Server {
         let uses = |doc: &Doc| {
             doc.project.as_ref().is_some_and(|project| {
                 (any && path.starts_with(&project.top))
+                    || (any && project.libraries.iter().any(|library| path.starts_with(&library.folder)))
                     || project.files.iter().any(|file| file.path == path)
             })
         };
@@ -918,7 +937,7 @@ impl Server {
                     continue;
                 }
                 let text = Text::new(self.open.address(&path), file.source.src, file.start);
-                let module = &project.modules[file.module].path;
+                let module = project.modules[file.module].shown();
                 found.extend(names.map(|d| d.entry(&text, module)));
             }
         }
@@ -2305,23 +2324,24 @@ impl Doc {
         // Each module with its place in the project and its files. A module of the standard library that
         // the project doesn't use yet has no place.
         let modules = project.modules.iter().enumerate().skip(1);
-        let modules = modules.map(|(i, module)| {
+        let modules = modules.filter_map(|(i, module)| {
             let files = module
                 .files
                 .iter()
                 .map(|&file| &project.files[file].program);
-            (&module.path[..], Some(i), files.collect::<Vec<_>>())
+            // A library behind another one has no path here.
+            Some((project.import_path(0, i)?, Some(i), files.collect::<Vec<_>>()))
         });
         let mut found: Vec<_> = modules
-            .filter(|(path, ..)| *path != "main" && path.split('/').all(is_module_name))
+            .filter(|(path, ..)| path != "main" && path.split('/').all(is_module_name))
             .collect();
         for module in library_modules() {
             if !found.iter().any(|(path, ..)| *path == module.path) {
-                found.push((&module.path, None, module.programs.iter().collect()));
+                found.push((module.path.clone(), None, module.programs.iter().collect()));
             }
         }
         // The modules of the program come first.
-        found.sort_unstable_by_key(|(path, ..)| (path.starts_with("std/"), *path));
+        found.sort_unstable_by(|(a, ..), (b, ..)| (a.starts_with("std/"), a).cmp(&(b.starts_with("std/"), b)));
         let is_free =
             |module: Option<usize>| !module.is_some_and(|i| lint::leads_back(&project, i));
         // Something with this name is already there, such as a function where a type is needed.
@@ -2336,10 +2356,10 @@ impl Doc {
                 |files: &[&Program]| member.is_none_or(|item| has(files, item, is_type_member));
             let is_called = |path: &str| path.rsplit('/').next() == Some(name);
             let found = found.iter().filter(|(path, ..)| is_called(path));
-            for &(path, ..) in found.filter(|(_, i, files)| is_it(files) && is_free(*i)) {
+            for (path, ..) in found.filter(|(_, i, files)| is_it(files) && is_free(*i)) {
                 let mut imports = self.program.imports.iter();
                 let alias = imports.find_map(|import| match &import.kind {
-                    ImportKind::Module { alias } if import.path.name == path => alias.as_ref(),
+                    ImportKind::Module { alias } if import.path.name == *path => alias.as_ref(),
                     _ => None,
                 });
                 if let Some(alias) = alias {
@@ -2361,7 +2381,7 @@ impl Doc {
         let declared = lint.labels.iter().find(|l| l.span != lint.span)?;
         let module = project.file_at(declared.span.start).module;
         let mut ways = Vec::new();
-        self.import_item(&project.modules[module].path, name, lint.span, &mut ways);
+        self.import_item(&project.import_path(0, module)?, name, lint.span, &mut ways);
         Some(ways)
     }
 
@@ -2441,8 +2461,9 @@ impl Doc {
 
     /// The place of a module in the lists of the program, by how an import writes it.
     fn module_called(&self, path: &str) -> Option<usize> {
-        let modules = &self.project.as_ref()?.modules;
-        modules.iter().position(|module| module.path == path)
+        let project = self.project.as_ref()?;
+        let by_path = project.modules.iter().position(|module| module.path == path);
+        by_path.or_else(|| (0..project.modules.len()).find(|&i| project.import_path(0, i).as_deref() == Some(path)))
     }
 
     /// The struct or enum with this name in a message of the compiler: `net/http.Box[i64]`, or `Box`
@@ -2498,7 +2519,8 @@ impl Doc {
             }
             _ => return None,
         };
-        let private: Vec<&Symbol> = (private.iter().map(|&id| &symbols[id]))
+        let private: Vec<&Symbol> = (private.iter().filter(|&&id| self.library_of(id).is_none()))
+            .map(|&id| &symbols[id])
             .filter(|s| !s.is_pub && !self.is_in_library(s, open))
             .collect();
         let file = self.file_name(self.text_at(private.first()?.full.start));
@@ -2686,7 +2708,7 @@ impl Doc {
             return Vec::new().into();
         };
         let project = project_folder(&path).and_then(|folder| manifest::load(folder).ok());
-        let project = project.filter(|project| project.entry == path);
+        let project = project.filter(|project| project.entry.as_ref() == Some(&path));
         let project = project.map(|project| uri_of(&project.root));
         let button = |span: Span, title: &str, command: &str, name: Option<&str>| {
             let uri = self.text.uri.as_str();
@@ -2758,7 +2780,7 @@ impl Doc {
     fn hierarchy_item(&self, id: SymbolId) -> Json {
         let symbol = &self.analysis.symbols[id];
         let kind = if symbol.kind == Kind::Method { 6 } else { 12 };
-        let module = |project: &Project| project.modules[symbol.module].path.clone();
+        let module = |project: &Project| project.modules[symbol.module].shown().to_string();
         let module = self.project.as_ref().map(module).unwrap_or_default();
         Json::obj([
             ("name", self.full_name(id).into()),
@@ -3033,6 +3055,13 @@ impl Doc {
         project.is_some_and(|project| open.library.has(&project.files[symbol.file].path))
     }
 
+    /// The library that this is a part of, if the open file only uses it.
+    fn library_of(&self, id: SymbolId) -> Option<&str> {
+        let project = self.project.as_ref()?;
+        let library = project.modules.get(self.analysis.symbols[id].module)?.library?;
+        Some(&project.libraries[library].name)
+    }
+
     /// Why the name at this place can't be changed to anything else, if that is so.
     fn fixed_name(&self, pos: usize, open: &OpenFiles) -> Option<String> {
         let id = self.meaning_at(pos)?;
@@ -3043,6 +3072,10 @@ impl Doc {
                 "`{}` is part of the standard library, so it can't be renamed",
                 symbol.name
             ));
+        }
+        if let Some(library) = self.analysis.same_function(id).into_iter().find_map(|id| self.library_of(id)) {
+            let name = &symbol.name;
+            return Some(format!("`{name}` is part of the library `{library}`, and other programs can use it too"));
         }
         let mut loops = self.analysis.loops.iter();
         let reason = if symbol.is_auto {
@@ -3240,8 +3273,9 @@ impl Doc {
         let (Some(project), Some(i)) = (project, i) else {
             return String::new();
         };
-        let path = &project.files[i + 1].path;
-        let path = path.strip_prefix(&project.top).unwrap_or(path);
+        let file = &project.files[i + 1].path;
+        let path = project.in_library(&project.files[i + 1]);
+        let path = path.unwrap_or_else(|| file.strip_prefix(&project.top).unwrap_or(file).to_path_buf());
         format!(" of {}", path.display())
     }
 
@@ -3354,7 +3388,7 @@ impl Doc {
                 &file.program,
             )
         });
-        about_module(&module.path, files)
+        about_module(module.shown(), files)
     }
 
     fn token_at(&self, pos: usize) -> Option<usize> {
@@ -4316,6 +4350,13 @@ impl Doc {
         if before.starts_with("std/") {
             return Some(Vec::new());
         }
+        // The files of a library start from its own `src`. The ones directly in there are no modules by themselves.
+        let folder = path_of(&self.text.uri).and_then(|path| project_folder(&path));
+        let own = folder.and_then(|folder| manifest::load(folder).ok());
+        let own_is_library = own.as_ref().is_some_and(|own| own.entry.is_none());
+        let (words, libraries): (Words, Vec<libraries::Library>) = own.and_then(|own| libraries::of(&own).ok()).unwrap_or_default();
+        let (word, rest) = before.split_once('/').unwrap_or((before, ""));
+        let library = words.get(word).copied().flatten().map(|library| &libraries[library]);
         let has_code = |folder: &Path| {
             let names = names_in(folder, unsaved);
             names
@@ -4323,21 +4364,26 @@ impl Doc {
                 .any(|(name, is_folder)| !is_folder && name.ends_with(".kr"))
         };
         let mut items = Vec::new();
-        let names = |project: &Project| names_in(&project.top.join(before), unsaved);
+        let folder_in = |project: &Project| match library {
+            Some(library) => library.folder.join(manifest::SOURCES).join(rest),
+            None => project.top.join(before),
+        };
+        let is_library = library.is_some() || own_is_library;
+        let names = |project: &Project| names_in(&folder_in(project), unsaved);
         let names = self
             .project
             .iter()
             .flat_map(|p| names(p).into_iter().map(move |n| (p, n)));
         for (project, (name, is_folder)) in names {
             let module = if is_folder {
-                let folder = project.top.join(before).join(&name);
+                let folder = folder_in(project).join(&name);
                 let mut inside = names_in(&folder, unsaved).into_iter();
                 let has_module = has_code(&folder)
                     || inside.any(|(name, is_folder)| is_folder && has_code(&folder.join(name)));
-                Some(name.as_str()).filter(|_| has_module && name != "target")
+                Some(name.as_str()).filter(|_| has_module && (name != "target" || is_library))
             } else {
                 name.strip_suffix(".kr")
-                    .filter(|name| before.is_empty() && *name != "main")
+                    .filter(|name| before.is_empty() && *name != "main" && !is_library)
             };
             let Some(module) = module.filter(|name| is_module_name(name)) else {
                 continue;
@@ -4352,6 +4398,7 @@ impl Doc {
         if before.is_empty() {
             let doc = "The modules of the standard library.";
             items.push(item("std", 9, "std", doc));
+            items.extend(words.keys().map(|word| item(word, 9, word, "A library in `kraken.toml`.")));
         }
         let mut seen = HashSet::new();
         items.retain(|item| seen.insert(item.get("label").to_string()));

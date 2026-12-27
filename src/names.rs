@@ -18,7 +18,7 @@ use std::sync::Arc;
 use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, is_builtin_function, is_builtin_type};
 use crate::diagnostics::suggest_similar;
-use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
+use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Module, Project};
 use crate::span::{Diagnostic, Span};
 use crate::stdlib;
 use crate::types::{FROM, FloatType, IntType, REPLACE};
@@ -194,9 +194,41 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
                     .any(|item| item_name(item).is_some_and(|n| n.name == name))
             };
             let elsewhere = found != here && project.modules[found].files.iter().any(is_item);
-            Some(if elsewhere { format!("{module}.{name}") } else { name.to_string() })
+            if !elsewhere {
+                return Some(name.to_string());
+            }
+            // Two libraries can have the same name.
+            let shown = project.modules[found].shown();
+            let is_same = |m: &Module| m.path != module && m.shown() == shown && m.files.iter().any(is_item);
+            Some(match way_to(module) {
+                Some(way) if project.modules.iter().any(is_same) => format!("{shown}.{name} of {way}"),
+                _ => format!("{shown}.{name}"),
+            })
         });
     }
+}
+
+/// The path of a module without the libraries that lead to its own one: `util/names` for `colors/0util/names`. No name
+/// has a digit in front, so this is the only way to get `/0`.
+pub fn shown_path(path: &str) -> &str {
+    path.rfind("/0").map_or(path, |at| &path[at + 2..])
+}
+
+/// The library that needs the one with this module: `colors` for `colors/0util/names`.
+fn way_to(path: &str) -> Option<&str> {
+    path.rfind("/0").map(|at| shown_path(&path[..at]))
+}
+
+/// The same as `shown_path` for each path in the name of a function.
+pub fn with_shown_paths(name: &str) -> String {
+    let in_path = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '/';
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some(at) = rest.find("/0") {
+        out.push_str(rest[..at].trim_end_matches(in_path));
+        rest = &rest[at + 2..];
+    }
+    out + rest
 }
 
 /// Leaves out the modules in a name, for what `print` writes: `<Client>`.
@@ -207,7 +239,7 @@ pub fn without_modules(name: &str) -> String {
 /// The names in a type as code in the module `here` writes them after `import "std/json"`: `json.ParseError`.
 pub fn as_written(ty: &str, here: &str) -> String {
     shown_names(ty, |module, name| {
-        let last = module.rsplit('/').next().filter(|_| module != here && module != LANGUAGE_MODULE);
+        let last = shown_path(module).rsplit('/').next().filter(|_| module != here && module != LANGUAGE_MODULE);
         Some(last.map_or(name.to_string(), |last| format!("{last}.{name}")))
     })
 }
@@ -635,7 +667,11 @@ impl Names<'_> {
 
     /// Finds an item of another module, and reports it if it isn't there or is private.
     fn item_in(&mut self, module: usize, name: &Ident) -> Option<(String, Declared)> {
-        let path = &self.project.modules[module].path;
+        let Module { path, library, .. } = &self.project.modules[module];
+        let written = self.project.import_path(self.module, module);
+        let written = written.as_deref().unwrap_or(path);
+        // Nobody should change a library of somebody else.
+        let can_change = library.is_none() || *library == self.project.modules[self.module].library;
         let text = &name.name;
         match self.items[module].get(text) {
             // The library has functions that only it can use, such as `show`.
@@ -657,16 +693,17 @@ impl Names<'_> {
                     ItemKind::Enum => "enum",
                     ItemKind::Trait => "trait",
                 };
+                let help = format!("make it public in \"{written}\" with `pub {keyword} {text}`");
                 self.errors.push(
-                    Diagnostic::error(format!("{kind} `{text}` is private to \"{path}\""), name.span)
+                    Diagnostic::error(format!("{kind} `{text}` is private to \"{written}\""), name.span)
                         .with_code("private-item")
                         .with_primary_label(format!("private {kind}"))
                         .with_label(found.span, "defined here without `pub`")
-                        .with_help(format!("make it public in \"{path}\" with `pub {keyword} {text}`")),
+                        .with_some_help(can_change.then_some(help)),
                 );
             }
             None => {
-                let mut problem = Diagnostic::error(format!("\"{path}\" has nothing called `{text}`"), name.span);
+                let mut problem = Diagnostic::error(format!("\"{written}\" has nothing called `{text}`"), name.span);
                 let public = self.items[module].iter().filter(|(_, found)| found.is_pub);
                 if let Some(better) = suggest_similar(text, public.map(|(name, _)| name.as_str())) {
                     problem = problem
@@ -689,7 +726,7 @@ impl Names<'_> {
             let (Some(own), Some(folder)) = (name(path), path.parent().and_then(name)) else { return false };
             stdlib::has_module(&folder) && stdlib::files(&folder).any(|(known, _)| known == own)
         };
-        module.path.starts_with("std/") || module.files.iter().all(is_copy)
+        module.path.starts_with("std/") || module.library.is_none() && module.files.iter().all(is_copy)
     }
 
     // --- names ---
@@ -813,6 +850,9 @@ impl Names<'_> {
                     "" => &self.project.modules[0].path,
                     module => module,
                 };
+                let modules = &self.project.modules;
+                let found = modules.iter().position(|m| m.path == *module).and_then(|m| self.project.import_path(self.module, m));
+                let module = found.as_deref().unwrap_or(module);
                 Diagnostic::error(message(item.kind), *span)
                     .with_label(*import, "imported here")
                     .with_help(format!("to use other items from \"{module}\", write `import \"{module}\"`"))
@@ -837,10 +877,10 @@ impl Names<'_> {
         }
         // Only a module with exactly this name, and only if the import would be allowed.
         let is_imported = |m: usize| self.imports.values().any(|(i, _)| matches!(i, Imported::Module(i) if *i == m));
-        let could_be_it = |&(m, path): &(usize, &str)| {
-            path.rsplit('/').next() == Some(name) && !is_imported(m) && !self.needs(m, self.module)
+        let could_be_it = |(m, path): &(usize, String)| {
+            path.rsplit('/').next() == Some(name) && !is_imported(*m) && !self.needs(*m, self.module)
         };
-        let paths = self.project.modules.iter().map(|m| m.path.as_str()).enumerate();
+        let paths = (0..self.project.modules.len()).filter_map(|m| Some((m, self.project.import_path(self.module, m)?)));
         let mut found = paths.filter(could_be_it);
         match (found.next(), found.next()) {
             (Some((_, path)), None) => problem.with_help(format!("add `import \"{path}\"` at the top of this file")),

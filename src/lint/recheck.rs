@@ -708,11 +708,16 @@ fn without_bodies(project: &Project, kept: &HashSet<Place>, gone: &HashSet<Place
     let module = |module: &Module| Module {
         path: module.path.clone(),
         files: module.files.clone(),
+        library: module.library,
     };
     Project {
         top: project.top.clone(),
         files: project.files.iter().enumerate().map(file).collect(),
         modules: project.modules.iter().map(module).collect(),
+        libraries: project.libraries.clone(),
+        words: project.words.clone(),
+        own_name: project.own_name.clone(),
+        library_problem: None,
     }
 }
 
