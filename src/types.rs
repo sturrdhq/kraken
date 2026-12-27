@@ -305,6 +305,15 @@ impl Type {
         ty
     }
 
+    /// The type of the items in arrays, also in arrays of arrays: `T` for `[[T; 2]; 3]`, and `T` for `T`.
+    pub fn in_arrays(&self) -> &Type {
+        let mut ty = self;
+        while let Type::Array(inner, _) = ty {
+            ty = inner;
+        }
+        ty
+    }
+
     /// The values that something with this result gives: `int` and `str` for `int fails str`, and nothing for `void`.
     pub fn results(&self) -> impl Iterator<Item = &Type> {
         let (ok, err) = match self {
@@ -1394,8 +1403,19 @@ pub struct TypeRegistry {
     pub counted: HashSet<FnType>,
 }
 
-/// The largest struct of C that can be in registers when it goes to a function: four `f64` on ARM.
-const MOST_IN_REGISTERS: usize = 32;
+/// The largest struct that a function can get in registers. With only decimal numbers, it can be twice as large on ARM.
+const IN_REGISTERS: usize = 16;
+
+/// How a struct of C goes from the program to the small function that calls C, or back. In which registers it is depends
+/// on the type of each field: two `f32` can be in two of them, and an `f32` with an `i32` is in one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CWay {
+    /// Both know everything about it.
+    Itself,
+    /// As this many numbers of 8 bytes, because the program doesn't know all of its fields.
+    Words(usize),
+    Pointer,
+}
 
 /// Where a struct of C has its fields, as clang says it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -3411,15 +3431,29 @@ impl TypeRegistry {
         });
     }
 
-    /// Whether the small function in C gets a pointer to the struct `name`, because by itself it could be in another place
-    /// than where C looks for it. That place depends on every field: two `f32` go in registers of their own.
-    pub fn needs_pointer_in_c(&self, name: &str) -> bool {
-        self.c_layouts[name].size > MOST_IN_REGISTERS || !self.is_all_known(name)
+    /// How an argument that is the struct `name` goes to the small function in C.
+    pub fn way_to_c(&self, name: &str) -> CWay {
+        let size = self.c_layouts[name].size;
+        match self.is_all_known(name) {
+            true if size <= IN_REGISTERS || size <= 2 * IN_REGISTERS && self.is_all_float(name) => CWay::Itself,
+            false if size <= IN_REGISTERS => CWay::Words(size.div_ceil(8)),
+            // This way it's only copied once.
+            _ => CWay::Pointer,
+        }
     }
 
-    /// The same for a result. A large one is always in the memory that the one who calls has for it.
-    pub fn needs_pointer_from_c(&self, name: &str) -> bool {
-        self.c_layouts[name].size <= MOST_IN_REGISTERS && !self.is_all_known(name)
+    /// The same for a result. A large one is always in memory, and the one who calls says where.
+    pub fn way_from_c(&self, name: &str) -> CWay {
+        let size = self.c_layouts[name].size;
+        if size > 2 * IN_REGISTERS || self.is_all_known(name) { CWay::Itself } else { CWay::Words(size.div_ceil(8)) }
+    }
+
+    /// Whether everything in a struct is an `f32` or an `f64`.
+    fn is_all_float(&self, name: &str) -> bool {
+        self.structs[name].fields.iter().all(|(_, ty, _)| match ty.in_arrays() {
+            Type::Struct(inner) => self.is_all_float(inner),
+            ty => matches!(ty, Type::Float(_)),
+        })
     }
 
     /// Whether a struct of C has only what its fields in Kraken say, so that both have the same type for clang.
@@ -3431,11 +3465,7 @@ impl TypeRegistry {
         let has_no_gap = order.into_iter().all(|((_, ty, _), place)| {
             let is_next = place.at == end.next_multiple_of(place.align);
             (end, align) = (place.at + place.size, align.max(place.align));
-            let mut item = ty;
-            while let Type::Array(inner, _) = item {
-                item = inner;
-            }
-            is_next && !matches!(item, Type::Struct(inner) if !self.is_all_known(inner))
+            is_next && !matches!(ty.in_arrays(), Type::Struct(inner) if !self.is_all_known(inner))
         });
         !layout.is_union
             && !layout.has_more

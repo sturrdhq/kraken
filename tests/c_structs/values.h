@@ -49,10 +49,16 @@ static int last(struct many v) { return v.name ? v.secret[19] : -1; }
 static number twice(number n) { return (number){.d = n.d * 2}; }
 static tagged tag(tagged t, double by) { return (tagged){t.kind + 1, {.d = t.value.d + by}}; }
 // The first values fill the registers, so that some structs are in memory.
-static double all(int a, int b, int c, int d, int e, int f, int g, vec2 h, vec2 i, vec2 j, vec2 k, color l, rect m,
+static double everything(int a, int b, int c, int d, int e, int f, int g, vec2 h, vec2 i, vec2 j, vec2 k, color l, rect m,
                   struct hidden n, three o, int p) {
     return a + b + c + d + e + f + g + h.x + i.y + j.x + k.y + l.a + l.b + l.c + m.x + m.h + n.x + n.secret + o.a + o.c + p;
 }
+static int two(large a, int n) { return a.last * 100 + n; }
+static int both(int n, large a) { return a.last * 100 + n; }
+static int first(large *a, large b) { return a->last + b.last; }
+static int own(large a, large b) { a.last++; return a.last * 1000 + b.last; }
+static void odd(struct answer *a) { *(unsigned char *)a = 7; }
+static int byte(struct answer a) { return *(unsigned char *)&a; }
 #define LENGTH(v) ((v).x * (v).x + (v).y * (v).y)
 
 static pair *point(pair *p) { return p; }

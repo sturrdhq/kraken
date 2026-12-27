@@ -246,6 +246,19 @@ fn unions_and_unknown_fields_work_as_in_c() {
     assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
 }
 
+#[test]
+fn structs_go_to_c_and_back_by_themselves() {
+    let folder = Folder::new(&[("values.h", VALUES_HEADER), ("main.kr", VALUES)]);
+    folder.write("parts.kr", &with_more_functions(VALUES));
+    std::thread::scope(|scope| {
+        for args in [["run", "--debug", "main.kr"], ["run", "--release", "main.kr"], ["run", "--release", "parts.kr"]] {
+            let folder = &folder;
+            scope.spawn(move || assert_eq!(folder.run(&args), VALUES_OUT, "{args:?}"));
+        }
+    });
+    assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
+}
+
 /// Each struct that isn't as in the header is named, with all of its wrong fields.
 #[test]
 fn wrong_structs_say_what_c_has() {
@@ -264,6 +277,7 @@ fn wrong_structs_say_what_c_has() {
         ("unions.h", UNIONS_HEADER, refused!("refused_pointers")),
         ("values.h", VALUES_HEADER, refused!("wrong_values")),
         ("values.h", VALUES_HEADER, refused!("refused_values")),
+        ("values.h", VALUES_HEADER, refused!("refused_copies")),
     ] {
         let folder = Folder::new(&[(name, header), ("main.kr", program)]);
         assert_eq!(folder.error(&["build", "main.kr"]), want);

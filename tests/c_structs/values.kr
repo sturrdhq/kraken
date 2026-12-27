@@ -35,7 +35,7 @@ extern "C" from "values.h" {
     fn last(v: many) -> i32
     fn twice(n: number) -> number
     fn tag(t: tagged, by: f64) -> tagged
-    fn all(
+    fn everything(
         a: i32,
         b: i32,
         c: i32,
@@ -54,6 +54,11 @@ extern "C" from "values.h" {
         p: i32,
     ) -> f64
     fn LENGTH(v: vec2) -> f32
+    fn two(a: large, n: i32) -> i32
+    fn both(n: i32, a: large) -> i32
+    fn own(a: large, b: large) -> i32
+    fn odd(a: *mut answer)
+    fn byte(a: answer) -> i32
     fn div(a: i32, b: i32) -> div_t
 }
 
@@ -97,7 +102,7 @@ fn unknown() {
     let some: hidden? = hide(4.0)
     if let h = some { print(h.x, secret(h)) }
     let v = vec2(x: 1.0, y: 2.0)
-    print(all(
+    print(everything(
         1,
         2,
         3,
@@ -164,8 +169,35 @@ fn copied() {
     print(add(some else vec2(x: 9.0, y: 9.0), vec2(x: 1.0, y: 1.0)))
 }
 
+fn change(l: &mut large) -> i32 {
+    l.last += 1
+    return l.last
+}
+
+/// The arguments come one after the other, and what C changes in its copy stays there.
+fn in_order() {
+    let mut l = large(all: [1; 100], last: 5)
+    print(two(l, change(&mut l)), l.last)
+    print(both(change(&mut l), l), l.last)
+    print(own(l, l), l.last)
+    let there = &mut l
+    there.last = 9
+    print(two(*there, 1))
+    let mut twice = l.copy()
+    for i in 0..3 {
+        l = twice
+        twice = l.copy()
+        twice.last += two(l, i as i32)
+        print(twice.last)
+    }
+    let mut a = answer(yes: false)
+    odd(&mut a)
+    print(byte(a), a.yes as int)
+}
+
 fn main() {
     known()
     unknown()
     copied()
+    in_order()
 }

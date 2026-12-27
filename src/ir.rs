@@ -7,7 +7,7 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, SigPlaces, TEXT_OF, TextOp, Type,
+    CWay, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, SigPlaces, TEXT_OF, TextOp, Type,
     TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected, pointee_expected,
     version_name,
 };
@@ -6479,6 +6479,7 @@ impl<'a> FnLowerer<'a> {
         let given = |arg: &CallArg| known.and_then(|types| types.get(&arg.value.span)).filter(|ty| matches!(ty, Type::Ref { .. }));
         let types: Vec<&Type> = args.iter().zip(&sig.params).map(|(arg, (_, ty, _))| given(arg).unwrap_or(ty)).collect();
         let mut values = Vec::with_capacity(args.len());
+        let start = (self.cur_bb, self.blocks[self.cur_bb].insts.len());
         for ((arg, ty), (_, wanted, _)) in args.iter().zip(types).zip(&sig.params) {
             if let Some(f) = wanted.as_fn() {
                 values.push(self.lower_function_for_c(&arg.value, f)?);
@@ -6487,6 +6488,7 @@ impl<'a> FnLowerer<'a> {
             let value = self.lower_expr(&arg.value, Some(ty))?;
             values.push(self.coerce_if_needed(value, ty));
         }
+        self.pass_in_place(&mut values, &start);
         let args = values;
         let callee = IrCallee::Function(sig.name.clone());
         let pointer = match &sig.return_type {
@@ -6515,6 +6517,38 @@ impl<'a> FnLowerer<'a> {
         let dst = self.new_local("_c_ptr", pointer);
         self.emit(IrInst::UnwrapSome { dst, opt: given, opt_ty });
         Some(dst)
+    }
+
+    /// C only reads a struct that it gets through a pointer. So that can lead to the variable itself and not to a copy of
+    /// it, if nothing after `start` could change the variable before the call.
+    fn pass_in_place(&mut self, values: &mut [LocalId], start: &(BlockId, usize)) {
+        let through_pointer = |ty: &Type| matches!(ty, Type::Struct(name) if self.registry.way_to_c(name) == CWay::Pointer);
+        if self.cur_bb != start.0 || !values.iter().any(|value| through_pointer(&self.locals[*value].ty)) {
+            return;
+        }
+        let new = &self.blocks[self.cur_bb].insts[start.1..];
+        let only_reads = |inst: &IrInst| matches!(inst, IrInst::Const { .. } | IrInst::CopyLocal { .. } | IrInst::LoadPlace { .. });
+        if !new.iter().all(only_reads) {
+            return;
+        }
+        let copies: HashMap<LocalId, LocalId> = new
+            .iter()
+            .filter_map(|inst| match inst {
+                IrInst::CopyLocal { dst, src } if through_pointer(&self.locals[*dst].ty) => Some((*dst, *src)),
+                _ => None,
+            })
+            .collect();
+        let is_copy = |inst: &IrInst| matches!(inst, IrInst::CopyLocal { dst, .. } if copies.contains_key(dst));
+        let mut at = 0;
+        self.blocks[self.cur_bb].insts.retain(|inst| {
+            at += 1;
+            at <= start.1 || !is_copy(inst)
+        });
+        for value in values {
+            while let Some(own) = copies.get(value) {
+                *value = *own;
+            }
+        }
     }
 
     /// Lowers the name of a function or a closure that C is going to call. C gets the address of a function that calls it.

@@ -1,0 +1,61 @@
+error: cannot use `l` while it is mutably borrowed
+  --> main.kr:14:15
+   |
+13 |     let there = &mut l
+   |                 ------ mutable borrow starts here
+14 |     print(two(l, 1))
+   |               ^ used here
+15 |     there.last = 9
+   |     ----- borrow is still used here
+   = help: finish using `there` before using `l`
+
+error: cannot use `l` while it is mutably borrowed
+  --> main.kr:17:15
+   |
+16 |     let part = &mut l.last
+   |                ----------- mutable borrow starts here
+17 |     print(two(l, 1))
+   |               ^ used here
+18 |     *part = 1
+   |     ----- borrow is still used here
+   = help: finish using `part` before using `l`
+
+error: cannot use `l` while it is mutably borrowed
+  --> main.kr:19:25
+   |
+19 |     print(first(&mut l, l))
+   |                 ------  ^ used here
+   |                 |
+   |                 mutable borrow starts here
+
+error: `l` was already moved
+  --> main.kr:21:15
+   |
+20 |     let mut moved = [l]
+   |                      - moved here
+21 |     print(two(l, 1))
+   |               ^ used here after move
+   = help: borrow it with `&l`, or copy it with `l.copy()`
+
+error: `k` may have already been moved
+  --> main.kr:24:15
+   |
+23 |     if moved.len() > 1 { moved.push(k) }
+   |                                     - may be moved here
+24 |     print(two(k, 1))
+   |               ^ used here
+   = help: borrow it with `&k`, or copy it with `k.copy()`
+
+error: `x` was already moved
+  --> main.kr:8:39
+   |
+ 8 | fn twice[T](x: T) -> [T] { return [x, x] }
+   |                                    -  ^ used here after move
+   |                                    |
+   |                                    moved here
+...
+25 |     print(twice(vec2(x: 1.0, y: 2.0)))
+   |           ----- called here
+   = note: in `twice[vec2]` (`T` is `vec2`)
+   = help: borrow it with `&x`, or copy it with `x.copy()`
+

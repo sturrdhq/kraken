@@ -1,7 +1,7 @@
 error: `first` is `pub`, but the struct of C `node` only exists in this file
-  --> main.kr:23:17
+  --> main.kr:22:17
    |
-23 | pub fn first(n: node) {}
+22 | pub fn first(n: node) {}
    |                 ^^^^ struct of C
    = help: put it in a private field of a struct, and make the struct `pub`
 
@@ -74,20 +74,6 @@ error: an array in a struct of C has at least one item
 16 |         none: [i32; 0]
    |               ^^^^^^^^
    = help: C knows how many there are behind an array without a length, so read them with a small C function
-
-error: C doesn't know the type `node`
-  --> main.kr:20:16
-   |
-20 |     fn area(r: node) -> node
-   |                ^^^^
-   = help: a function of C can't take or give the struct itself here yet, only a pointer such as `*node`
-
-error: C doesn't know the type `node`
-  --> main.kr:20:25
-   |
-20 |     fn area(r: node) -> node
-   |                         ^^^^
-   = help: a function of C can't take or give the struct itself here yet, only a pointer such as `*node`
 
 error: recursive struct `inside` has infinite size
   --> main.kr:18:5
