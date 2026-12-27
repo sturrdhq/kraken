@@ -460,6 +460,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`parse`](std-csv.md#parse) | `std/csv` · Reads the rows of a CSV file with commas between the values. |
 | [`parse`](std-json.md#parse) | `std/json` · Reads JSON into the type that the result goes to, such as a struct, a list or a `Json`. |
 | [`parse`](std-toml.md#parse) | `std/toml` · Reads a TOML file. |
+| [`parse`](std-uuid.md#parse) | `std/uuid` · Reads the usual form: 32 hexadecimal digits, with a hyphen after 8, 12, 16 and 20 of them. |
 | [`.parse_float`](ref-text.md#parse_float) | The number in the text, or none. |
 | [`parse_form`](std-http.md#parse_form) | `std/http` · Reads a form that was sent as `multipart/form-data`, which is the way to send files. |
 | [`parse_http_date`](std-clock.md#parse_http_date) | `std/clock` · Reads the date of an HTTP header such as `If-Modified-Since` and returns its milliseconds since 1970, or `none` if there is no such date. |
@@ -875,11 +876,19 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`UnixStream.write_str`](std-net.md#unixstreamwrite_str) | `std/net` · Writes all bytes of `text` within `timeout_ms`. |
 | [`unzlib`](std-compress.md#unzlib) | `std/compress` · Decompresses zlib data (RFC 1950, what HTTP calls `"deflate"`), returning at most `max_bytes` bytes. |
 | [`usize`](ref-integers.md#types) |  |
+| [`Uuid`](std-uuid.md#uuid) | `std/uuid` · An id with 16 bytes. |
+| [`Uuid.bytes`](std-uuid.md#uuidbytes) | `std/uuid` · All 16 bytes, in the order in which the text shows them. |
+| [`Uuid.from_bytes`](std-uuid.md#uuidfrom_bytes) | `std/uuid` · The id with these bytes. |
+| [`Uuid.from_number`](std-uuid.md#uuidfrom_number) | `std/uuid` · The id with this `number`. |
+| [`Uuid.is_before`](std-uuid.md#uuidis_before) | `std/uuid` · Whether this id comes first: `ids.sort_by(\|a, b\| a.is_before(b))`. |
+| [`Uuid.number`](std-uuid.md#uuidnumber) | `std/uuid` · The id as one number, for the key of a map. |
 
 ## V
 
 | Name | What it is |
 | :--- | :--- |
+| [`v4`](std-uuid.md#v4) | `std/uuid` · A random id. |
+| [`v7`](std-uuid.md#v7) | `std/uuid` · An id that begins with the time, so that newer ones come later. |
 | [`Values`](std-template.md#values) | `std/template` · What goes into the places of a template, see `fill`. |
 | [`Values.html`](std-template.md#valueshtml) | `std/template` · Sets a value that is HTML, such as a page from `markdown.render`. |
 | [`Values.new`](std-template.md#valuesnew) | `std/template` · Makes an empty set of values. |
