@@ -1061,11 +1061,27 @@ KR_NOINLINE static bool kr_large_settle_all(void) {
     }
 }
 
+/* Gives the smallest blocks back to the system, until they had `size` bytes together. Blocks of that size stay, so it can
+ * fail. The caller holds the lock. */
+KR_NOINLINE static bool kr_large_make_room(size_t size) {
+    kr_large_settle_all();
+    for (size_t gone = 0; gone < size;) {
+        size_t i = kr_kept_fit(0).best & 255u;
+        if (kr_kept_count == 0 || kr_kept[i].size >= size) return false;
+        KrLarge away = kr_large_cut(i, SIZE_MAX);
+        gone += away.size;
+        kr_kept_bytes -= away.size;
+        munmap(away.ptr, away.size);
+    }
+    return true;
+}
+
 /* Keeps the block for the next large one, or gives it back to the system. */
 static void kr_large_keep(KrLarge b) {
     KrLarge away = b;
     kr_kept_wait();
-    if (b.size <= KR_KEPT_BYTES - kr_kept_bytes && (b.size < KR_HUGE || kr_kept_bytes <= 3u * b.size || kr_kept_fit((uint32_t)(b.size >> 14)).best == UINT32_MAX)) {
+    if ((b.size < KR_HUGE || kr_kept_bytes <= 3u * b.size || kr_large_make_room(b.size)) &&
+        b.size <= KR_KEPT_BYTES - kr_kept_bytes) {
         kr_kept_bytes += b.size;
         KrLarge* rest = kr_rest_find(b.ptr + b.size);
         if (rest != NULL) b.size += kr_rest_cut(rest, SIZE_MAX);

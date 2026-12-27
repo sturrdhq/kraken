@@ -39,6 +39,7 @@
 static atomic_size_t slab_bytes;
 static atomic_long large_live;
 static atomic_long mapped_live;
+static atomic_long mapped_calls;
 
 static void* counted_malloc(size_t n) {
     /* The tests never ask for this much, so it can only be a slab. */
@@ -57,6 +58,7 @@ static void counted_free(void* p) {
 static void* counted_mmap(void* place, size_t n, int allowed, int flags, int file, off_t at) {
     void* p = mmap(place, n, allowed, flags, file, at);
     if (p != MAP_FAILED) atomic_fetch_add(&mapped_live, (long)n);
+    atomic_fetch_add(&mapped_calls, 1);
     return p;
 }
 static int counted_munmap(void* p, size_t n) {
@@ -598,6 +600,15 @@ static void large_sizes(void) {
     CHECK(atomic_load(&mapped_live) == live, "large-sizes: a large block went away, and the small ones stayed");
     kr_free(a, size);
     kr_free(b, size);
+    /* A very large block that is needed again and again stays too, and small ones go for it. */
+    CHECK(kr_kept_bytes > 3u * KR_HUGE, "large-sizes: only %zu bytes are kept", kr_kept_bytes);
+    size_t before = kr_kept_bytes;
+    kr_free(kr_xmalloc(KR_HUGE), KR_HUGE);
+    CHECK(large_kept() <= before, "large-sizes: %zu bytes are kept, %zu before", kr_kept_bytes, before);
+    long calls = atomic_load(&mapped_calls);
+    for (size_t i = 0; i < 20u; i++) kr_free(kr_xmalloc(KR_HUGE), KR_HUGE);
+    calls = atomic_load(&mapped_calls) - calls;
+    CHECK(calls == 0, "large-sizes: the very large block came from the system %ld times", calls);
     kr_free(wall, size + 16384u);
     kr_free(wall2, size + 16384u);
     for (size_t i = 1; i < SMALL; i += 2u) kr_free(small[i], (4u + i % 5u) * 16384u);
