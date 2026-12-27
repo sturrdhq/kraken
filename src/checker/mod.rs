@@ -15,6 +15,7 @@ mod answers;
 mod borrows;
 mod c_types;
 mod closing;
+mod closures;
 mod calls;
 mod consts;
 mod decls;
@@ -27,6 +28,7 @@ mod library;
 mod limits;
 mod lists;
 mod own_names;
+mod quoted;
 mod stmts;
 mod temporary;
 mod traits;
@@ -45,7 +47,9 @@ pub(crate) use generics::replace_self;
 pub(crate) use json::{has_halves, is_codable};
 pub(crate) use json_own::functions_of as json_functions_of;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
+use quoted::{Quoted, only_read, quoted_fits};
 use temporary::CHANGED_TEMPORARY;
+pub(crate) use quoted::has_only_quoted;
 pub(crate) use traits::is_name_of;
 pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
@@ -728,6 +732,8 @@ struct RemainingScope<'a> {
     loop_depth: Option<usize>,
     loop_stmts: Option<&'a [Stmt]>,
     loop_cond: Option<&'a Expr>,
+    /// True for the body of a closure. A `return` in it ends one round, and what comes after the closure still runs.
+    is_closure: bool,
 }
 
 // =============================================================================
@@ -807,7 +813,14 @@ struct FnChecker<'a> {
     /// One hidden variable per parameter, in order, right after the parameters. Each stands for the
     /// caller's data that the parameter points at, so a borrow can be traced back to where it came
     /// from and compared with `from`. They never lock anything.
-    stand_ins: std::ops::Range<VarId>,
+    ///
+    /// The first entry has the parameters of this function. After it come those of each closure around what is being
+    /// checked, and `sig` has all of them in the same order.
+    params: Vec<closures::Params>,
+    /// The closures around what is being checked, the innermost one last.
+    closures: Vec<closures::Around>,
+    /// Where the `*f` of a `&*f` or `&mut *f` is that is being checked, and whether it is a `&mut`.
+    lends_closure: Option<(bool, Span)>,
     /// The state each loop settled on when it was last checked, by where its body starts.
     settled_loops: HashMap<usize, Vec<VarInfo>>,
 
@@ -906,7 +919,9 @@ impl<'a> FnChecker<'a> {
             closes_self: decl.is_auto,
             caller_var: 0,
             new_values: 0,
-            stand_ins: decl.params.len()..2 * decl.params.len(),
+            params: vec![closures::Params { first: 0, count: decl.params.len() }],
+            closures: Vec::new(),
+            lends_closure: None,
         };
 
         // Parameters live on the function's stack frame (`declared_depth = 1`),
@@ -917,27 +932,7 @@ impl<'a> FnChecker<'a> {
             let id = checker.vars.len();
             let mut holds_borrows = Vec::new();
             if registry.contains_borrow(&ty) {
-                // The path starts at what a pointer parameter points at. The pointers kept in any
-                // other parameter are one hop further.
-                let is_pointer = matches!(ty, Type::Ref { .. } | Type::StrView);
-                holds_borrows.push(BorrowEntry {
-                    target: checker.stand_ins.start + id,
-                    fields: if is_pointer { Vec::new() } else { vec![HOP.to_string()] },
-                    deep: !is_pointer,
-                    flat: match &ty {
-                        Type::Ref { inner, .. } => !registry.contains_borrow(inner),
-                        other => *other == Type::StrView,
-                    },
-                    from_mut_reborrow: false,
-                    through: false,
-                    several: !is_pointer && registry.keeps_several_pointers(&ty),
-                    came_in: None,
-                    in_new: 0,
-                    new_value: None,
-                    held_in: None,
-                    mutable: !registry.mut_ref_inner_types(&ty).is_empty(),
-                    span: p.span,
-                });
+                holds_borrows.push(closures::first_borrow(registry, &ty, decl.params.len() + id, p.span));
             }
             let mut closers = registry.closers(&ty);
             if decl.is_auto

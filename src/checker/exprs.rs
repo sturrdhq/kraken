@@ -80,11 +80,16 @@ impl<'a> FnChecker<'a> {
         let mut info = match &expr.kind {
             ExprKind::Format(parts) => self.check_format(parts, expected, expr.span),
 
+            ExprKind::Literal(Literal::Str(_)) => self.check_quoted(expected, expr.span),
+
+            ExprKind::Closure(closure) => self.check_closure(closure, expected, expr.span),
+
             ExprKind::Literal(lit) => self.check_literal(lit, false, expected, expr.span),
 
             ExprKind::Ident(name) => {
                 if let Some(id) = self.lookup_var(name) {
                     self.check_var_available(id, expr.span);
+                    self.note_name(id, expr.span);
                     self.variable(id)
                 } else if let Some(cdef) = self.registry.consts.get(name) {
                     ExprInfo {
@@ -191,6 +196,7 @@ impl<'a> FnChecker<'a> {
                 self.skip_spans.pop();
                 self.skip_spans.pop();
                 self.reject_unhandled_fallible(&e.ty, else_expr);
+                self.follow_str(&mut t.ty, &e.ty, |found| found.add(then_expr));
                 self.consume_value(&e, else_expr.span);
                 e.place = None;
                 let after_else = self.snapshot_vars();
@@ -455,9 +461,12 @@ impl<'a> FnChecker<'a> {
         let mut borrows = Vec::new();
         let lock_start = self.held();
 
-        for el in elems {
+        for (i, el) in elems.iter().enumerate() {
             let mut info = self.check_expr(el, inferred_elem.as_ref());
             self.needs_value(&mut info, el);
+            if let Some(et) = inferred_elem.as_mut().filter(|_| exp_elem.is_none()) {
+                self.follow_str(et, &info.ty, |found| elems[..i].iter().for_each(|el| found.add(el)));
+            }
             if let Some(et) = &inferred_elem {
                 self.check_assignable_type(et, &mut info, el.span);
             } else if info.ty.is_error() {
@@ -617,9 +626,12 @@ impl<'a> FnChecker<'a> {
         let mut borrows = Vec::new();
         let lock_start = self.held();
 
-        for (k, v) in entries {
+        for (i, (k, v)) in entries.iter().enumerate() {
             let mut ki = self.check_expr(k, k_ty.as_ref());
             self.needs_value(&mut ki, k);
+            if let Some(kt) = k_ty.as_mut().filter(|_| exp_k.is_none()) {
+                self.follow_str(kt, &ki.ty, |found| entries[..i].iter().for_each(|(k, _)| found.add(k)));
+            }
             if let Some(kt) = &k_ty {
                 self.check_assignable_type(kt, &mut ki, k.span);
             } else if !ki.ty.is_error() && !open {
@@ -634,6 +646,9 @@ impl<'a> FnChecker<'a> {
 
             let mut vi = self.check_expr(v, v_ty.as_ref());
             self.needs_value(&mut vi, v);
+            if let Some(vt) = v_ty.as_mut().filter(|_| exp_v.is_none()) {
+                self.follow_str(vt, &vi.ty, |found| entries[..i].iter().for_each(|(_, v)| found.add(v)));
+            }
             if let Some(vt) = &v_ty {
                 self.check_assignable_type(vt, &mut vi, v.span);
             } else if vi.ty.is_error() {
@@ -725,6 +740,13 @@ impl<'a> FnChecker<'a> {
                 let mut info = self.check_place_no_lock(inner);
                 self.needs_value(&mut info, inner);
                 match info.ty.clone() {
+                    // `&mut *f` lends it on. Nothing else can be done with what a closure pointer points at.
+                    Type::Ref { mutable, inner: pointee }
+                        if matches!(&*pointee, Type::Fn(f) if f.is_closure) && self.lends_closure != Some((mutable, span)) =>
+                    {
+                        self.report(closures::has_to_be_called(span));
+                        ExprInfo::error()
+                    }
                     Type::Ref {
                         mutable,
                         inner: pointee,
@@ -772,9 +794,10 @@ impl<'a> FnChecker<'a> {
             }
             UnaryOp::Ref | UnaryOp::RefMut => {
                 let mutable = op == UnaryOp::RefMut;
+                self.lends_closure = Some((mutable, inner.span));
                 let mut info = match pointee_expected(inner, expected) {
                     Some(ty) => {
-                        let mut info = self.check_expr_full(inner, Some(ty), true, true);
+                        let mut info = self.check_expr_full(inner, only_read(inner, Some(ty)), true, true);
                         if matches!(&info.ty, Type::Optional(t) if **t == Type::Unknown)
                             && matches!(ty, Type::Optional(_))
                         {
@@ -893,7 +916,7 @@ impl<'a> FnChecker<'a> {
     fn compares_itself(&self, left: &Expr, right: &Expr) -> bool {
         let is_param = |e: &Expr| match &e.kind {
             ExprKind::Unary { op: UnaryOp::Deref, expr } => match &expr.kind {
-                ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|id| id < self.stand_ins.start),
+                ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|id| self.stand_in_of(id).is_some()),
                 _ => false,
             },
             _ => false,
@@ -924,7 +947,7 @@ impl<'a> FnChecker<'a> {
                 | BinaryOp::Shr
         );
         let left_expected = if is_arith_or_bit {
-            expected.map(Type::in_sum)
+            only_read(left, expected.map(Type::in_sum))
         } else if matches!(op, BinaryOp::And | BinaryOp::Or) {
             Some(&Type::Bool)
         } else {
@@ -947,8 +970,8 @@ impl<'a> FnChecker<'a> {
             let l = self.check_expr(left, left_expected);
             let right_expected = match op {
                 BinaryOp::And | BinaryOp::Or => Some(&Type::Bool),
-                _ if !l.ty.is_error() && l.ty != Type::Unknown => Some(&l.ty),
-                _ => left_expected,
+                _ if !l.ty.is_error() && l.ty != Type::Unknown => only_read(right, Some(&l.ty)),
+                _ => only_read(right, left_expected),
             };
             let lock_start = self.held();
             if matches!(
@@ -1116,7 +1139,7 @@ impl<'a> FnChecker<'a> {
         let base_len = snap.len();
         // Condition is finished and sibling `else` branch cannot run while in `then_branch`.
         self.skip_spans.push(span);
-        let (then_info, then_div) = match kept {
+        let (mut then_info, then_div) = match kept {
             None => self.check_block(then_branch, expected, expect_value),
             Some(kept) => {
                 let temps = self.open_temps.clone();
@@ -1175,6 +1198,7 @@ impl<'a> FnChecker<'a> {
         if !expect_value {
             return ExprInfo::void();
         }
+        self.follow_str(&mut then_info.ty, &else_info.ty, |found| found.add_block(then_branch));
         self.merge_branch_expr_infos(then_info, else_info, expected, span)
             .leave_branch(base_len)
     }
@@ -1330,7 +1354,7 @@ impl<'a> FnChecker<'a> {
         let mut arm_states: Vec<(Vec<VarInfo>, bool)> = Vec::new();
         let mut merged_info: Option<ExprInfo> = None;
 
-        for (arm, left) in arms.iter().zip(&leaves) {
+        for (i, (arm, left)) in arms.iter().zip(&leaves).enumerate() {
             self.restore_vars(snap.clone());
             self.push_scope();
             let first_var = self.vars.len();
@@ -1358,11 +1382,7 @@ impl<'a> FnChecker<'a> {
                         lit,
                         span: pspan,
                     } => {
-                        let pat_target = match &scr_info.ty {
-                            Type::Optional(inner) => inner.as_ref(),
-                            Type::Ref { inner, .. } => inner.as_ref(),
-                            other => other,
-                        };
+                        let pat_target = scr_info.ty.compared_in_when();
                         let value = literal_value(*neg, lit);
                         if let Some(first) = literals.get(&value) {
                             let message = format!("duplicate `when` arm for `{value}`");
@@ -1381,9 +1401,7 @@ impl<'a> FnChecker<'a> {
                         } else {
                             let lit_info = self.check_literal(lit, *neg, Some(pat_target), *pspan);
                             // A `when` only compares a text, so a `str` needs no `&` here.
-                            let is_text = lit_info.ty == Type::StrView
-                                && *pat_target == Type::Str
-                                && !matches!(scr_info.ty, Type::Optional(_));
+                            let is_text = lit_info.ty == Type::StrView && *pat_target == Type::Str;
                             if !lit_info.ty.is_error() && lit_info.ty != *pat_target && !is_text {
                                 let message = format!(
                                     "pattern type `{}` does not match `when` scrutinee `{}`",
@@ -1628,12 +1646,17 @@ impl<'a> FnChecker<'a> {
             if expect_value && !arm_div {
                 merged_info = Some(match merged_info {
                     None => arm_info,
-                    Some(prev) => self.merge_branch_expr_infos(prev, arm_info, expected, arm.span),
+                    Some(mut prev) => {
+                        let before = |found: &mut Quoted| arms[..i].iter().for_each(|arm| found.add_block(&arm.body));
+                        self.follow_str(&mut prev.ty, &arm_info.ty, before);
+                        self.merge_branch_expr_infos(prev, arm_info, expected, arm.span)
+                    }
                 });
             }
         }
 
         // Exhaustiveness check.
+        let covers_optional = covered_bools == (true, true) && literals.contains_key("none");
         if let Some(ename) = &enum_name
             && !has_wildcard
             && let Some(edef) = self.registry.enums.get(ename)
@@ -1665,13 +1688,13 @@ impl<'a> FnChecker<'a> {
                 }
                 self.report(found);
             }
-        } else if scr_info.ty == Type::Bool && !has_wildcard && !(covered_bools.0 && covered_bools.1)
+        } else if *scr_info.ty.behind_pointers() == Type::Bool && !has_wildcard && !(covered_bools.0 && covered_bools.1)
         {
             let found = Diagnostic::error("`when` on `bool` does not cover both `true` and `false`", span)
                 .with_code("missing-cases")
                 .with_help("add the missing branch, or add a `_` arm");
             self.report(found);
-        } else if enum_name.is_none() && scr_info.ty != Type::Bool && !has_wildcard {
+        } else if enum_name.is_none() && *scr_info.ty.behind_pointers() != Type::Bool && !has_wildcard && !covers_optional {
             let found = Diagnostic::error(format!("`when` on `{}` is not exhaustive", scr_info.ty), span)
                 .with_code("missing-cases")
                 .with_help("add a `_` arm to match the rest");
@@ -1965,11 +1988,10 @@ impl<'a> FnChecker<'a> {
                     p.fields.push(field.name.clone());
                     // `p.a` of a parameter `p` only holds the pointers in that field.
                     if !p.through_ref
-                        && let Some(r) = p.root
-                        && r < self.stand_ins.start
+                        && let Some(data) = p.root.and_then(|r| self.stand_in_of(r))
                     {
                         for b in &mut obj.borrowed_vars {
-                            if b.target == self.stand_ins.start + r
+                            if b.target == data
                                 && b.fields.split_last().is_some_and(|(last, path)| {
                                     last == HOP && *path == before[..]
                                 })
@@ -2332,28 +2354,32 @@ impl<'a> FnChecker<'a> {
             self.report(found.with_code(self.code_here("wrong-try")));
             return ExprInfo::error();
         };
-        if !err.is_error() && !fn_err.is_error() && *err != fn_err {
+        self.closure_fails(&err);
+        if !err.is_error() && !fn_err.is_error() && fn_err != Type::Unknown && *err != fn_err {
             let declared = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.error);
-            let name = &self.short_name;
-            let message = format!("`try` error type `{err}` does not match `{name}`'s `fails {fn_err}`");
+            let name = self.this_function();
+            let message = format!("`try` error type `{err}` does not match {name}'s `fails {fn_err}`");
             let found = Diagnostic::error(message, span)
                 .with_code("wrong-try")
                 .with_label(declared, format!("declared `fails {fn_err}` here"));
             self.report(found);
         }
-        if info.err_depth > 0 {
+        if info.err_depth > self.result_depth() {
             let message = "cannot propagate error with `try` because it may borrow a local variable";
             let mut found = Diagnostic::error(message, span)
                 .with_code("try-borrows-local")
                 .with_help("handle the error here with `else err { ... }` instead");
-            if let Some(source) = self.short_lived_source(&info.err_borrows, 0) {
-                let label = format!("dropped when `{}` returns", self.short_name);
+            if let Some(source) = self.short_lived_source(&info.err_borrows, self.result_depth()) {
+                let label = format!("dropped when {} returns", self.this_function());
                 found = found.with_label(self.vars[source].decl_span, label);
             }
             self.report(found);
         }
         self.check_result_sources(true, &info.err_borrows, span);
-        self.leave(0, &info.err_borrows, Way::Out, span);
+        // After a `try` that worked, everything is still there.
+        let before = self.in_closure().then(|| self.snapshot_vars());
+        self.leave_with(&info.err_borrows, span);
+        before.into_iter().for_each(|before| self.restore_vars(before));
         ExprInfo {
             ty: *ok,
             value_depth: info.value_depth,
@@ -2459,6 +2485,7 @@ impl<'a> FnChecker<'a> {
                 loop_depth: None,
                 loop_stmts: None,
                 loop_cond: None,
+                is_closure: false,
             });
             if self.check_stmt(s) {
                 diverges = true;

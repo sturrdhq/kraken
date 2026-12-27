@@ -97,6 +97,10 @@ impl<'a> Search<'a> {
                     self.function(name);
                     continue;
                 }
+                IrInst::MakeClosure { function, .. } => {
+                    self.function(function);
+                    continue;
+                }
                 IrInst::AddFormat { parts, .. } => {
                     parts.iter().filter_map(IrFormatPart::value).for_each(|(_, ty)| self.shown(ty));
                     continue;
