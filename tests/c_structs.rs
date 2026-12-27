@@ -267,3 +267,35 @@ fn main() {
     let error = folder.error(&["build", "main.kr"]);
     assert!(error.contains("`pair` has more fields in C: `c`"), "{error}");
 }
+
+/// What was built before doesn't count for another declaration. The header is old, so the cache trusts it.
+#[test]
+fn a_wrong_declaration_is_seen_after_a_right_one() {
+    let header = "#define MOST 70000\ntypedef struct { int a; float b; } pair;\nstatic inline int first(const pair *p) { return p->a; }\n";
+    let folder = Folder::new(&[("old.h", header)]);
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let file = fs::File::options().write(true).open(folder.0.join("old.h")).expect("the header is there");
+    file.set_modified(long_ago).expect("a new time");
+    let write = |constant: &str, fields: &str, values: &str| {
+        let block = format!("    const MOST: {constant}\n    struct pair {{ {fields} }}\n    fn first(p: *pair) -> i32\n");
+        let main = format!("fn main() {{ print(MOST, first(&pair({values}))) }}\n");
+        folder.write("main.kr", &format!("extern \"C\" from \"old.h\" {{\n{block}}}\n{main}"));
+    };
+    let right = || {
+        write("i32", "a: i32, b: f32", "a: 5, b: 1.0");
+        assert_eq!(folder.run(&["run", "main.kr"]), "70000 5\n");
+    };
+    for (constant, fields, values, want) in [
+        ("u16", "a: i32, b: f32", "a: 5, b: 1.0", "doesn't fit in `u16`"),
+        ("i32", "a: u32, b: f32", "a: 5, b: 1.0", "write `a: i32`"),
+        ("i32", "b: i32, a: f32", "a: 5.0, b: 1", "write `a: i32`"),
+        ("i32", "a: i32, b: f32, c: i32", "a: 5, b: 1.0, c: 1", "`pair` has no field `c` in C"),
+        ("i32", "a: i32", "a: 5", "`pair` has more fields in C: `b`"),
+    ] {
+        right();
+        write(constant, fields, values);
+        let error = folder.error(&["build", "main.kr"]);
+        assert!(error.contains(want), "{fields}: {error}");
+    }
+    right();
+}
