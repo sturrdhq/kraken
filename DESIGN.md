@@ -1350,7 +1350,7 @@ An `extern "C"` block declares functions, structs and constants of C. Around the
   - Only a pointer that C gave can go into a field, never `&x`: C could use it for longer than the value lives.
   - Whatever number C writes into a `bool`, it is `true` or `false` when Kraken reads it.
   - Not possible yet, each with an error that says so: a struct as a parameter or result of a C function without a pointer, a `union`, bit fields, fields at odd places in a packed struct, functions in fields, arrays without a length, arrays of `bool`, and structs that have to start at a multiple of more than 16. A small C function can read those.
-- **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call. For a `&str`, use `c.text`, because C text ends with a zero byte.
+- **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call, with one difference: after a `&mut xs`, the other arguments can still read `xs`, because C only gets an address. So `memset(&mut xs, 0, xs.len())` works. They can't change it, and `f(&mut xs, &xs)` is refused, because C could then write to what the other pointer reads. For a `&str`, use `c.text`, because C text ends with a zero byte.
 - **Null:** if C gives null for a type without a `?`, that is a panic.
 - **Kraken can't read through a C pointer.** `std/c` copies: `c.read_text(p) -> str?` for text that ends with a zero byte, `c.read_bytes(p, len) -> [u8]`, and `c.text(s) -> [u8]?` for the way to C. Two C pointers are equal if they lead to the same place.
 - **A value with a C pointer in it stays in its task**, because many C libraries don't allow anything else.
@@ -1384,7 +1384,7 @@ fn bye() { print("bye") }
 fn main() {
     atexit(bye)
     let mut xs: [i32] = [3, 1, 2]
-    qsort(&mut xs, 3, 4, |a, b| *a - *b)
+    qsort(&mut xs, xs.len(), 4, |a, b| *a - *b)
 }
 ```
 
