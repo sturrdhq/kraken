@@ -16,6 +16,10 @@ Some calls go through a generic function that takes every type with the trait. I
 - In some versions the type has another function with the same name, which must never be called where the trait is meant. The generic function
   calls the trait's function directly, as `Zt0.put(..)`, or as a value, `Zz.put` or `Zt0.put`. And a value that is given away goes in a
   `struct Zw0[Zz: Zt0] { z: Zz }` first, which has the trait only for such types: `impl Zt0 for Zw0[Zz: Zt0] { .. }`.
+- In some versions, the trait has the function with a body: `fn put(..) { self.zi_put(..) }`, and the types only have `zi_put`. Or the type has
+  a function of its own instead, and the one in the trait would never end.
+- Where a signature has the type itself, the trait can say `Self`: `fn less(&self, x: &Self) -> bool`. Then types with other types there can
+  have the same trait. And a function that makes a `P` can become one without `self`: `fn made(k: int) -> Self`, called `P.made(1)`.
 - With one mistake in each generic function, each needs an error of its own, although nobody calls it: something that the limit doesn't give, or
   a trait that doesn't exist. So does each call with a type that doesn't have the trait, or only one of two, or a struct with such a type in it.
   And so does the function without its `from`, or with a `&` for a `&mut`.
@@ -77,7 +81,9 @@ def split(t, a, b):
 
 
 class Fn:
-    """A function that can go into a trait: its place in the text, and its signature with `self`."""
+    """A function that can go into a trait: its place in the text, and its signature with `self`. `holds` says if its type has a pointer in it."""
+    holds = True
+
     def __init__(self, t, m, owner=None, owner_params=()):
         self.start, self.name = m.start(), m['name']; own = [x.strip() for x in (m['tps'] or '')[1:-1].split(',') if x.strip()]; a = m.end() - 1; b = close_of(t, a)
         self.open = t.index('{', b) if '{' in t[b:t.index('\n', b)] else None; self.ok = False
@@ -102,18 +108,50 @@ class Fn:
         self.target = self.type + (f'[{", ".join(args or params)}]' if args or params else ''); self.rest = rest
         self.ok = not any(re.search(rf'\b{x}\b', ' '.join([*rest, self.after])) for x in params)
 
-    def signature(self, name): return f'fn {name}({", ".join([self.self_, *self.rest])})' + (f' {self.after}' if self.after else '')
+    def signature(self, name, change=lambda x: x):
+        return f'fn {name}({", ".join([x for x in (self.self_, *map(change, self.rest)) if x])})' + (f' {change(self.after)}' if self.after else '')
+
+    def with_self(self, s, share=1, r=random):
+        """`Self` where this has the type itself, everywhere or in some places. For `str`, a `&Self` would be no `&str`. And Kraken refuses
+        `-> Self from h.b` if `h.b` holds no pointer, as it does for `-> T from h.b`. Rust accepts that. For a type with pointers, `-> Self`
+        needs a `from`, and `-> Part` doesn't."""
+        return s if '[' in self.target or self.type == 'str' or s.startswith('->') and ' from ' not in s and self.holds or re.search(r' from .*\w\.\w', s) else re.sub(rf'\b{self.type}\b(?![\[:])', lambda m: 'Self' if share == 1 or r.random() < share else m[0], s)
+
+    def names(self): return [x.split(':')[0].removeprefix('mut ') for x in self.rest]
 
 
-def functions(t):
-    """All functions that can move, and the types with the names of what is in them."""
+class Made(Fn):
+    """A function without `self`, for the type that it makes."""
+    def __init__(self, t, m, simple):
+        self.start, self.name = m.start(), m['name']; a = m.end() - 1; b = close_of(t, a); self.ok = False; self.open = t.index('{', b) if '{' in t[b:t.index('\n', b)] else None
+        if self.open is None or m['tps']: return
+        self.end = close_of(t, self.open) + 1; self.params = split(t, a + 1, b); self.after = t[b + 1:self.open].strip(); self.owner = self.me = self.of_field = None; self.self_ = ''
+        ret = re.match(r'-> \[?(\w+)\]?\??(?= from | fails |$)', self.after); self.rest = [t[slice(*p)] for p in self.params]
+        if ret and ret[1] in simple: self.type = self.target = ret[1]; self.ok = True
+
+
+def functions(t, made=False):
+    """All functions that can move, and the types with the names of what is in them. With `made`, also those that need no `self`."""
     out = []; types = collections.defaultdict(set); ends = {}
     for m in re.finditer(r'^(?:struct|enum) (\w+)(\[[^\]]*\])? \{', t, re.M):
         a = m.end() - 1; b = close_of(t, a); ends[m[1]] = b + 1; types[m[1]] |= set(re.findall(r'\bfn (\w+)|^ +(\w+):', t[a:b], re.M) and [x or y for x, y in re.findall(r'\bfn (\w+)|(\w+):', t[a:b])])
         params = [x.strip() for x in (m[2] or '')[1:-1].split(',') if x.strip()]
         out += [Fn(t, x, m[1], params) for x in re.compile(r'^    fn (?P<name>\w+)(?P<tps>\[[^\]]*\])?\(', re.M).finditer(t, a, b)]
-    out += [Fn(t, x) for x in re.finditer(r'^fn (?P<name>\w+)(?P<tps>\[[^\]]*\])?\(', t, re.M)]
-    out = [f for f in out if f.ok]; names = collections.Counter(re.findall(r'\bfn (\w+)', t)); code = re.sub(r'"(?:\\.|[^"\\])*"', '""', t); callable_ = set(shiftfuzz.can_shift(code))
+    for x in re.finditer(r'^fn (?P<name>\w+)(?P<tps>\[[^\]]*\])?\(', t, re.M):
+        f = Fn(t, x)
+        if made and (not f.ok or made.random() < .3) and (g := Made(t, x, {k for k, e in ends.items() if re.search(rf'^(?:struct|enum) {k} \{{', t, re.M)})).ok: f = g
+        out.append(f)
+    # The types without a pointer in them, also not in another type there.
+    inside = {}
+    for k, e in ends.items():
+        a = re.search(rf'^(?:struct|enum) {k}\b', t, re.M).start(); text = t[a:e]
+        while m := re.search(r'\b(?:auto )?fn \w+(?:\[[^\]]*\])?\(', text): text = text[:m.start()] + text[close_of(text, text.index('{', close_of(text, m.end() - 1))) + 1:]
+        inside[k] = text
+    holds = {k for k, x in inside.items() if '&' in x}
+    while more := {k for k, x in inside.items() if k not in holds and holds & set(re.findall(r'\w+', x))}: holds |= more
+    out = [f for f in out if f.ok]
+    for f in out: f.holds = f.type in holds
+    names = collections.Counter(re.findall(r'\bfn (\w+)', t)); code = re.sub(r'"(?:\\.|[^"\\])*"', '""', t); callable_ = set(shiftfuzz.can_shift(code))
     free = lambda f: f.name in callable_ and f.name not in types[f.type] and (f.type in PLAIN or f.type in ends)
     return [f for f in out if f.name not in SPECIAL and names[f.name] == 1 and (f.owner or free(f))], ends
 
@@ -121,15 +159,25 @@ def functions(t):
 class Version:
     """The text with some functions in traits. `at` finds the place in the first text for a place in this one. With `shared`, each trait and
     `impl` stands next to its function or type, and only functions before that place come together in a trait. splitfuzz.py uses that.
-    `limits` is the share of functions that are also called through a generic function."""
-    def __init__(self, t, r, methods=False, share=1.0, wrong=False, shared=None, limits=0, lost=False):
+    `limits` is the share of functions that are also called through a generic function. Those in `bad` have a `from` that can't be true. They
+    get no body in the trait, because a call of such a function has errors of its own."""
+    def __init__(self, t, r, methods=False, share=1.0, wrong=False, shared=None, limits=0, lost=False, bad=()):
         self.t, self.r, self.methods, self.out, self.src, self.exact, self.size = t, r, methods, [], [], [], 0; self.starts = []
-        fs, self.ends = functions(t); fs = [f for f in fs if r.random() < share and not (methods and (f.owner or f.type in PLAIN)) and (methods or not f.of_field)]
+        self.new = not methods and not wrong and not lost and shared is None   # these versions also have what came with step 2b of the traits
+        fs, self.ends = functions(t, r if self.new else None); fs = [f for f in fs if r.random() < share and not (methods and (f.owner or f.type in PLAIN)) and (methods or not f.of_field)]
         self.moved = {f.name: (f, f'Zt{i}', f.name) for i, f in enumerate(fs)}; self.groups = {f'Zt{i}': [f] for i, f in enumerate(fs)}; self.wrong = []; self.many = 0
         if not methods and not wrong: self.group([f for f in fs if shared is None or f.end <= shared])
         # Most functions have only one parameter after `self`. So in half of the wrong versions there are more of them, in the trait and in the `impl`.
         for f in fs if wrong else []:
             for k in range(r.choice([0, 0, 1, 2])): f.rest.insert(r.randint(0, len(f.rest)), f'zp{k}: ' + r.choice(['int', '&[int]', '&mut [int]', '&str', '&mut str', '[char]', '&mut int']))
+        # The signatures for the traits. One function for several types needs `Self` in all places.
+        self.signs = {}; self.given = {}
+        for zt, group in self.groups.items() if self.new else []:
+            for f in group:
+                k = self.moved[f.name][1:]
+                if k in self.signs: continue
+                share = 1 if sum(self.moved[g.name][2] == k[1] for g in group) > 1 else .6; self.signs[k] = [f.with_self(x, share, r) for x in f.rest], f.with_self(f.after, share, r)
+                if r.random() < .3 and not any(g.name in bad for g in group if self.moved[g.name][2] == k[1]): self.given[k] = r.choice(['given', 'given', 'own'])
         # A `&str` is a type of its own and not a pointer to a `str`, so it doesn't fit in a `&T`.
         self.limited = {self.moved[f.name][1:]: f for f in fs if r.random() < limits and f.type != 'str'} if limits and not methods else {}
         self.lost = [] if lost else None; self.never = False; self.extra = []; types = {}; self.own = set(); self.wrapped = set(); more = limits and not methods and not wrong and not lost and shared is None
@@ -137,12 +185,12 @@ class Version:
         for f in fs if more else []:
             zt, name = self.moved[f.name][1:]
             # The type gets a function with this name too, which must not be called.
-            if not f.owner and f.type in self.ends and r.random() < .4: self.own.add(f.name)
+            if not f.owner and f.self_ and f.type in self.ends and r.random() < .4: self.own.add(f.name)
             # A value that is given away goes in a struct with a limit first.
-            if (zt, name) in self.limited and re.match(r'self\b', f.self_) and r.random() < .6: self.wrapped.add((zt, name))
+            if (zt, name) in self.limited and re.match(r'self\b', f.self_) and r.random() < .6 and all(g.self_ and 'Self' not in str(self.signs[self.moved[g.name][1:]]) for g in self.groups[zt]): self.wrapped.add((zt, name))
         # Two limits, if the type has two traits.
         self.both = {k: r.choice(two) for k, f in self.limited.items() if k not in self.wrapped and types[k[0]] == {f.type} and r.random() < .4 and (two := sorted(z for z, x in types.items() if z != k[0] and f.type in x))}
-        cut = sorted((f.start, f.end, f) for f in fs); blocks = collections.defaultdict(list); self.names = {f.name for f in fs} | {n for _, _, n in self.moved.values()} | {f'zl_{n}' for _, n in self.limited}
+        cut = sorted((f.start, f.end, f) for f in fs); blocks = collections.defaultdict(list); self.names = {f.name for f in fs} | {n for _, _, n in self.moved.values()} | {f'zl_{n}' for _, n in self.limited} | {f'zi_{n}' for _, n in self.given}
         first = max([m.end() + 1 for m in re.finditer(r'^import .*$', t, re.M)], default=0)
         for zt, group in self.groups.items():
             here = [f.start if f.owner is None else self.ends[f.type] for f in group]; places = [first, len(t), min(here), max(here)]
@@ -173,7 +221,7 @@ class Version:
             while len(x) > 1 and r.random() < .5: a, b = x.pop(), x.pop(); self.join(a, b); self.many += 1
         alike = collections.defaultdict(list)
         for f in fs:
-            if len(self.groups.get(self.moved[f.name][1], ())) == 1: alike[f.signature('f')].append(f)
+            if len(self.groups.get(self.moved[f.name][1], ())) == 1: alike[f.signature('f', f.with_self) if self.new else f.signature('f')].append(f)
         for k, x in enumerate(alike.values()):
             seen = {}; x = [seen.setdefault(f.type, f) for f in x if f.type not in seen]
             if len(x) > 1 and r.random() < .8:
@@ -207,7 +255,12 @@ class Version:
             if w == me and not re.match(r': |:$', t[m.end():m.end() + 2]): self.put(t[i:m.start()], i, True); self.put('self', m.start()); i = m.end(); continue
             called = re.compile(r'(?:\[[^\]()]*\])?\(').match(t, m.end(), b)
             if w not in self.moved or self.moved[w][0].owner or not called: continue
-            self.put(t[i:m.start()], i, True); end = close_of(t, called.end() - 1); args = split(t, called.end(), end); _, zt, name = self.moved[w]; i = end + 1; first = args[0]
+            self.put(t[i:m.start()], i, True); end = close_of(t, called.end() - 1); args = split(t, called.end(), end); f, zt, name = self.moved[w]; i = end + 1
+            if not f.self_:
+                self.put(f'zl_{name}[{f.type}](' if (zt, name) in self.limited else f'{f.type}.{name}(', m.start())
+                for k, x in enumerate(args): self.put(', ' if k else '', x[0]); self.code(*x, me)
+                self.put(')', end); continue
+            first = args[0]
             value = re.fullmatch(r'(?:&mut |&)?(.*)', t[slice(*first)], re.S)[1]; path = re.fullmatch(r'[a-z_][\w.]*|\(\*\w+\)', value)
             # Kraken refuses `x.a.f(x.b)` if both fields are a `&mut` into the same variable, and accepts `f(x.a, x.b)`. Rust accepts both.
             two = path and '.' in value and any(re.search(rf'\b{value.split(".")[0]}\.', t[slice(*x)]) for x in args[1:])
@@ -224,18 +277,29 @@ class Version:
         self.put(t[i:b], i, True)
 
     def body(self, f, indent='    '):
-        self.put(f'{indent}{f.signature(self.moved[f.name][2])} ', f.start + (4 if f.owner else 0)); self.code(f.open, f.end, f.me); self.put('\n', f.end - 1)
+        k = self.moved[f.name][1:]; name = f'zi_{k[1]}' if self.given.get(k) == 'given' else k[1]
+        self.put(f'{indent}{f.signature(name, (lambda x: f.with_self(x, .5, self.r)) if self.new else lambda x: x)} ', f.start + (4 if f.owner else 0)); self.code(f.open, f.end, f.me); self.put('\n', f.end - 1)
 
     def method(self, zt, group, wrong):
         for f in group: self.put('\n', f.start); self.body(f)
 
     def trait(self, zt, group, wrong):
-        f = group[0]; self.put(f'trait {zt} {{ ', f.start); names = []
+        f = group[0]; self.new_line(f.start); start = self.size; self.put(f'trait {zt} {{ ', f.start); names = []
         for g in group:
             name = self.moved[g.name][2]
             if name in names: continue
-            names.append(name); s = self.mistake(g, name) if wrong else g.signature(name); self.put(s + ('' if g is group[-1] else '; '), g.start)
+            names.append(name); k = zt, name
+            if self.new:
+                rest, after = self.signs[k]; s = lambda n: f'fn {n}({", ".join([x for x in (g.self_, *rest) if x])})' + (f' {after}' if after else '')
+                if k in self.given:
+                    # With a body. If the type has a function of its own instead, this one would never end.
+                    inner = f'zi_{name}' if self.given[k] == 'given' else name; ret = 'return ' if after.startswith('->') else ''; fails = 'try ' if re.search(r'(?:^| )fails ', after) else ''
+                    s = (f'{s(inner)}; ' if inner != name else '') + f'{s(name)} {{ {ret}{fails}{"self" if g.self_ else "Self"}.{inner}({", ".join(g.names())}) }}'
+                else: s = s(name)
+            else: s = self.mistake(g, name) if wrong else g.signature(name)
+            self.put(s + ('' if g is group[-1] else '; '), g.start)
         self.put(' }\n', f.start)
+        if any(z == zt for z, _ in self.given): self.extra.append((start, self.size))   # a trait is one line
 
     def new_line(self, src):
         if self.out and not self.out[-1].endswith('\n'): self.put('\n', src)
@@ -244,21 +308,24 @@ class Version:
         self.new_line(group[0].start)
         for (z, name), f in self.limited.items():
             if z != zt: continue
-            kind, _, more = f.self_.partition(' from '); me = lambda s: re.sub(r'\bself\b', 'zme', s); sig = ', '.join([f'zme: {kind.replace("self", "Zz")}' + (f' from {me(more)}' if more else ''), *(me(re.sub(r'( from .*)?$', lambda m: me(m[0]), x, count=1)) for x in f.rest)])
-            fails = 'try ' if re.search(r'(?:^| )fails ', f.after) else ''; names = [x.split(':')[0].removeprefix('mut ') for x in f.rest]; way = self.r.random(); ret = 'return ' if f.after.startswith('->') else ''
+            rest, after = self.signs.get((z, name), (f.rest, f.after)); fails = 'try ' if re.search(r'(?:^| )fails ', f.after) else ''; names = f.names(); limit = zt + (f' + {self.both[z, name]}' if (z, name) in self.both else '')
+            if not f.self_:
+                zz = lambda s: re.sub(r'\bSelf\b', 'Zz', s); sig = ', '.join(map(zz, rest)); body = f'return {fails}Zz.{name}({", ".join(names)})' if self.r.random() < .7 else f'let zf = Zz.{name}; return {fails}zf({", ".join(names)})'
+                a = self.size; self.put(f'fn zl_{name}[Zz: {limit}]({sig}) {zz(after)} {{ {body} }}\n', f.start); self.extra.append((a, self.size)); continue
+            kind, _, more = f.self_.partition(' from '); me = lambda s: re.sub(r'\bself\b', 'zme', re.sub(r'\bSelf\b', 'Zz', s)); sig = ', '.join([f'zme: {kind.replace("self", "Zz")}' + (f' from {me(more)}' if more else ''), *(me(re.sub(r'( from .*)?$', lambda m: me(m[0]), x, count=1)) for x in rest)])
+            way = self.r.random(); ret = 'return ' if f.after.startswith('->') else ''
             if way < .5: body = f'{ret}{fails}zme.{name}({", ".join(names)})'
             elif way < .7: body = f'{ret}{fails}{zt}.{name}({", ".join(["zme", *names])})'
             else:
                 # As a value: the one of the type, or the one of the trait where the type of the function is known.
-                known = f'Zz.{name}' if way < .85 else f'{zt}.{name}'; typed = '' if way < .85 else f': fn({sig})' + (f' {me(f.after)}' if f.after else '')
+                known = f'Zz.{name}' if way < .85 else f'{zt}.{name}'; typed = '' if way < .85 else f': fn({sig})' + (f' {me(after)}' if after else '')
                 body = f'let zf{typed} = {known}; {ret}{fails}zf({", ".join(["zme", *names])})'
-            limit = zt + (f' + {self.both[z, name]}' if (z, name) in self.both else '')
             if self.lost is not None and ' from ' in ' '.join([f.self_, *f.rest]):
                 # Without the `from` at a parameter, nobody can store there what the trait's function stores.
-                bare = ', '.join(x.split(' from ')[0] for x in [f'zme: {kind.replace("self", "Zz")}', *f.rest]); self.put(f'fn zn_{name}[Zz: {limit}]({bare}){f" {me(f.after)}" if f.after else ""} {{ {body} }}\n', f.start); self.lost.append((f'fn zn_{name}[', 'no `from`'))
+                bare = ', '.join(x.split(' from ')[0] for x in [f'zme: {kind.replace("self", "Zz")}', *f.rest]); self.put(f'fn zn_{name}[Zz: {limit}]({bare}){f" {me(after)}" if after else ""} {{ {body} }}\n', f.start); self.lost.append((f'fn zn_{name}[', 'no `from`'))
             if self.lost is not None and kind == '&mut self':
-                self.put(f'fn zm_{name}[Zz: {limit}]({sig.replace("zme: &mut Zz", "zme: &Zz", 1)}){f" {me(f.after)}" if f.after else ""} {{ {body} }}\n', f.start); self.lost.append((f'fn zm_{name}[', 'a `&` for a `&mut`'))
-            a = self.size; how = ''; end = f' {me(f.after)}' if f.after else ''
+                self.put(f'fn zm_{name}[Zz: {limit}]({sig.replace("zme: &mut Zz", "zme: &Zz", 1)}){f" {me(after)}" if after else ""} {{ {body} }}\n', f.start); self.lost.append((f'fn zm_{name}[', 'a `&` for a `&mut`'))
+            a = self.size; how = ''; end = f' {me(after)}' if f.after else ''
             if self.lost is not None:
                 if self.r.random() < .4 and limit == zt:
                     how = self.gap(zt); self.lost.append((f'fn zl_{name}[', 'in a function without a limit'))
@@ -267,7 +334,7 @@ class Version:
                 # Without a limit, `zme.f()` means the type's own function, if it has one.
                 if any(g.name in self.own and self.moved[g.name][2] == name for g in group): body = f'{ret}{fails}{zt}.{name}({", ".join(["zme", *names])})'
                 body = self.chain(name, f'[Zz]({sig}){end}', ret, fails, names, body, how, f.start)
-            self.put(f'fn zl_{name}[Zz: {limit}]({sig}){f" {me(f.after)}" if f.after else ""} {{ {body} }}\n', f.start); self.extra.append((a, self.size))
+            self.put(f'fn zl_{name}[Zz: {limit}]({sig}){f" {me(after)}" if after else ""} {{ {body} }}\n', f.start); self.extra.append((a, self.size))
         if self.lost is not None:
             # A call with a type that doesn't have the trait.
             f = group[0]; have = {g.type for g in group}; v = self.r.choice([v for v, ty in (('[1]', '[int]'), ('true', 'bool'), ("'c'", 'char'), ('"text"', '&str'), ('&5', '&int'), ('Zn(n: 1)', 'Zn'), ('2.5', 'float')) if ty not in have])
@@ -307,7 +374,7 @@ class Version:
         for g in group:
             name = self.moved[g.name][2]
             if name in done: continue
-            done.add(name); fails = 'try ' if re.search(r'(?:^| )fails ', g.after) else ''; ret = 'return ' if g.after.startswith('->') else ''
+            done.add(name); name = f'zi_{name}' if self.given.get((zt, name)) == 'given' else name; fails = 'try ' if re.search(r'(?:^| )fails ', g.after) else ''; ret = 'return ' if g.after.startswith('->') else ''
             self.put(f'    {g.signature(name)} {{ {ret}{fails}self.z.{name}({", ".join(x.split(":")[0].removeprefix("mut ") for x in g.rest)}) }}\n', g.start)
         self.put('}\n', f.start); self.extra.append((a, self.size))
         if self.lost is not None:   # the struct can have anything in it, but then it doesn't have the trait
@@ -366,6 +433,7 @@ def plain(message, names):
     the point isn't written. A second borrow in the same call has a text of its own."""
     message = re.sub(r'^cannot borrow (`.*?`) more than once in the same call when one borrow is `&mut`$', r'cannot use \1 while it is borrowed', message)
     message = re.sub(r'^cannot (?:use|move|mutate|reassign|borrow|mutably borrow) (`.*?`) while it is (?:mutably )?borrowed$', r'cannot use \1 while it is borrowed', message)
+    message = re.sub(r'\ba returned `\w+`', 'a returned `_`', message)   # `Self`, or the name of the type
     return re.sub(r'`(?:Zt\d+\.)?(\w+)(\(\))?`', lambda m: '`_`' if m[1] in names else m[0], re.sub(r'\b(?:self|zme)\b', '_', message))
 
 
@@ -421,7 +489,8 @@ def one(K, D, seed, source, methods):
         got = without_gap(v, got); a = {(l, plain(re.sub(rf'\b{v.me[l]}\b', 'self', m) if l in v.me else m, v.names)) for l, _, m in want}; b = {(v.at(l, c), plain(m, v.names)): l for l, c, m in got}; n['versions'] += 1; n['moved'] += len(v.moved); n['together'] += v.many; n['limited'] += len(v.limited); n['wrapped'] += len(v.wrapped); n['own'] += len(v.own)
         if a == set(b): os.remove(g); return
         l, m = min(a ^ set(b)); seen.append((source, m)); bad.append(f'{seed} ANOTHER ANSWER for {of[l]}, line {l} of {f}.kr' + (f' and line {b[l, m]}' if (l, m) in b else '') + f' of {g}: only the {"second" if (l, m) in b else "first"} has "{m}"')
-    for k in range(VERSIONS): compare(Version(t, r, methods, [1, .5, .8][k % 3], limits=[0, .7, 1][k % 3]), f'{f}_{k}.kr', first)
+    no_source = {of[l] for l, _, m in first if ' cannot hold a borrow from ' in m}
+    for k in range(VERSIONS): compare(Version(t, r, methods, [1, .5, .8][k % 3], limits=[0, .7, 1][k % 3], bad=no_source), f'{f}_{k}.kr', first)
     good = [i for i in programs if i not in refused]
     while good:   # one error can hide another
         t2, _ = base(source, r, good, programs); again, wrong = answer(K, f + '_run.kr', t2, ())
@@ -431,7 +500,7 @@ def one(K, D, seed, source, methods):
     if good:
         v = Version(t2, r, methods, limits=.6); g = f'{f}_run.kr'; open(g, 'w').write(t2); want, wrong = build_and_run(K, g); h = f'{f}_run_trait.kr'
         errors, _ = answer(K, h, v.text, v.names)
-        if errors and not without_gap(v, errors): v = Version(t2, r, methods); open(h, 'w').write(v.text)
+        if errors and not without_gap(v, errors): v = Version(t2, r, methods, bad=set(owners(t2).values())); open(h, 'w').write(v.text)
         n['limited'] += len(v.limited); n['wrapped'] += len(v.wrapped); n['own'] += len(v.own); got, wrong2 = build_and_run(K, h)
         if wrong: bad.append(f'{seed} {wrong} in {g}')
         elif wrong2 or got != want and (source != 'for' or not same_some_time(K, g, h, want, got)):
