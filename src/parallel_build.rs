@@ -274,6 +274,14 @@ pub(crate) const DROP_UNUSED: &str =
 pub(crate) const APART: &[&str] =
     if cfg!(target_os = "macos") { &[] } else { &["-ffunction-sections", "-fdata-sections"] };
 
+/// For every file of a release build.
+/// `-fno-math-errno`: Kraken never reads C's `errno` after a math function, so clang can use single instructions for
+/// them (`fsqrt`, `frint*`).
+/// `-mno-outline`: for ARM, Apple's clang moves equal pieces of code into small functions of their own to save space,
+/// also out of loops, and each round then has two jumps more. Without that, the code of most programs changes by less
+/// than 1%. In small ones it can be 4% bigger.
+pub(crate) const FAST: [&str; 3] = ["-O3", "-fno-math-errno", "-mno-outline"];
+
 /// For a program where a crash closes what its task owned.
 pub(crate) const CLEANS_UP_FLAGS: [&str; 1] = ["-fexceptions"];
 
@@ -286,7 +294,7 @@ pub(crate) const CLEANS_UP_LINK: &str = "-static-libgcc";
 fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'static str> {
     let mut flags = c_flags(werror);
     if release {
-        flags.extend(["-O3", "-fno-math-errno"]);
+        flags.extend(FAST);
         flags.extend(APART);
     } else {
         flags.push("-O0");
@@ -303,7 +311,7 @@ fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'s
 fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'static str> {
     let mut flags = c_flags(werror);
     if release {
-        flags.extend(["-O3", "-fno-math-errno"]);
+        flags.extend(FAST);
         flags.extend(APART);
     } else {
         // Keep the shared runtime fast while retaining debug symbols in debug builds.
@@ -1951,6 +1959,44 @@ mod tests {
         assert!(missing.is_empty(), "not in the header: {missing:?}");
     }
 
+    /// Without `-mno-outline`, each call in these loops took half as long again as in Rust.
+    #[test]
+    fn a_release_build_keeps_the_code_in_its_loops() {
+        let src = "enum Light {
+    Red
+    Green
+    Off(why: str)
+
+    fn after(&self, by: int) -> int {
+        return when self {
+            Red { by ^ 1 }
+            Green { by ^ 2 }
+            Off(why) { why.len() as int }
+        }
+    }
+}
+
+fn main() {
+    let text = str(\"100 200\")
+    let words = text.split(\" \")
+    let light = Light.Red
+    let mut sum = 0
+    if words.len() == 2 {
+        for i in 0..(words[0].parse_int() else 1) { sum = (sum + light.after(i)) & 0xFFFFFFF }
+    } else {
+        for i in 0..(words[1].parse_int() else 1) { sum = (sum + light.after(i)) & 0xFFFFFFF }
+    }
+    print(sum)
+}
+";
+        let dir = env::temp_dir().join(format!("kraken_loops_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (stats, out) = build_and_run(src, &dir.join("small"), true, &dir.join("cache"));
+        assert!(!stats.sharded);
+        assert_eq!(out, "4950\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Such C code would run and read the wrong memory.
     #[test]
     fn a_pointer_of_the_wrong_type_stops_every_build() {
@@ -2086,6 +2132,11 @@ mod tests {
         let (module, reg) = lowered(src);
         let stats =
             build_native_with_stats(&module, &reg, out_bin, release, true, false, true, &CParts::default(), Some(cache)).unwrap();
+        if release {
+            let names = Command::new("nm").arg(out_bin).output().unwrap();
+            assert!(names.status.success());
+            assert!(!String::from_utf8(names.stdout).unwrap().contains("OUTLINED"), "clang moved code into its own functions");
+        }
         let out = Command::new(out_bin).output().unwrap();
         assert!(out.status.success());
         (stats, String::from_utf8(out.stdout).unwrap())

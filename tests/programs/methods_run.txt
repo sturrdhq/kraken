@@ -1640,3 +1640,44 @@ fn main() {
 }
 //> 9223372036854775807 5 7 none 2147483647
 //> 3 255 false true
+
+=== method__with_another_field_of_the_same_value
+struct Part {
+    words: [str]
+
+    fn fill(&mut self, from: &mut Part) { self.words.push(from.words.pop() else str("none")) }
+
+    fn read(&mut self, from: &Part) { self.words.push(from.words[0].copy()) }
+
+    fn give(&self, to: &mut Part) { to.words.push(self.words[0].copy()) }
+
+    fn put(&mut self, word: &str) { self.words.push(word.copy()) }
+}
+
+struct Two { a: &mut Part, b: &mut Part }
+
+struct Book { first: Part, last: Part }
+
+fn both(book: &mut Book) -> Two from book { return Two(a: &mut book.first, b: &mut book.last) }
+
+fn change(two: &mut Two) {
+    two.a.fill(two.b)
+    two.b.put(&two.a.words[0])
+}
+
+fn main() {
+    let mut book = Book(
+        first: Part(words: [str("one")]),
+        last: Part(words: [str("two"), str("three")]),
+    )
+    let mut two = both(&mut book)
+    two.a.fill(two.b)
+    two.a.read(two.b)
+    two.b.read(&*two.a)
+    two.a.give(two.b)
+    two.a.fill(&mut *two.b)
+    two.a.put(&two.b.words[0])
+    change(&mut two)
+    print(book.first.words, book.last.words)
+}
+//> ["one", "three", "two", "one", "two", "one"] ["two", "one"]

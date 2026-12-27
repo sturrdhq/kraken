@@ -178,6 +178,16 @@ impl<'a> Uses<'a> {
     }
 }
 
+/// True if `expr` reads the variable `name`.
+pub fn reads(expr: &Expr, name: &str) -> bool {
+    Search::new(&Uses::default(), name, &[]).in_expr(expr).is_some()
+}
+
+/// The same for the statements of a block.
+pub fn block_reads(block: &Block, name: &str) -> bool {
+    Search::new(&Uses::default(), name, &[]).in_stmts(&block.stmts).is_some()
+}
+
 fn address(stmt: &Stmt) -> usize {
     std::ptr::from_ref(stmt) as usize
 }

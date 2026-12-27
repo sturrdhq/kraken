@@ -3073,7 +3073,7 @@ fn three() {
         Some(y) { print(y) }
         Nothing { }
     }
-    let z = x               //= E0382 `x` was already moved
+    let z = x               //= E0382 `x` may have already been moved
     print(z)
 }
 
