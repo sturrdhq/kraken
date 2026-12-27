@@ -117,6 +117,16 @@ pub enum Problem {
 }
 
 impl Problem {
+    /// The first mistake in a text that is not in the file, so nobody can look at its place. None if it isn't even TOML.
+    pub fn without_a_place(self, file: &Path) -> Option<Problem> {
+        let mistake = match self {
+            Problem::InManifest(_, mistakes) => mistakes.into_iter().next()?,
+            other => return Some(other),
+        };
+        let code = mistake.code.filter(|code| !matches!(*code, "invalid-toml" | "duplicate-key"))?;
+        Some(Problem::Other { code, file: file.display().to_string(), message: mistake.message, help: mistake.help })
+    }
+
     /// The same form as for mistakes in a program.
     pub fn render(&self, style: &Style) -> String {
         match self {
@@ -438,6 +448,12 @@ pub fn wrong_word(word: &str) -> Option<(String, Option<String>)> {
         return Some((format!("the name of a library can have at most {MAX_WORD} letters"), None));
     }
     wrong_name(word).map(|(why, help)| (why, help.map(str::to_string)))
+}
+
+/// A word close to this one that a library can have.
+pub fn possible_word(word: &str) -> String {
+    let plain: String = word.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(MAX_WORD / 2).collect();
+    if plain != word && wrong_word(&plain).is_none() { plain } else { format!("my_{plain}") }
 }
 
 /// The longest word for a library. It is a part of many names in the program.

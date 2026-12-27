@@ -685,7 +685,10 @@ impl Loader<'_> {
     fn module_for(&mut self, import: &Import, own: usize) -> Result<usize, Box<Diagnostic>> {
         let path = &import.path;
         let name = &path.name;
-        if let Some(problem) = wrong_path(path) {
+        if let Some(mut problem) = wrong_path(path) {
+            if self.is_own_library(name, own) {
+                problem.help = Some(format!("change `name` in `{}` to `{}`", manifest::FILE, manifest::possible_word(name)));
+            }
             return Err(Box::new(match name.strip_suffix(".kr") {
                 Some(module) => self.without_kr(problem, module, own),
                 None => problem,
@@ -751,6 +754,16 @@ impl Loader<'_> {
                 self.project.library_problem = Some(Box::new(problem));
             }
         }
+    }
+
+    /// Whether this file is next to the code of a library with this name, such as in `examples/`.
+    fn is_own_library(&mut self, name: &str, own: usize) -> bool {
+        let is_outside = self.places[own].home == Home::Project && self.project.own_name.is_none();
+        if is_outside {
+            self.look_for_libraries();
+        }
+        // A library in `kraken.toml` can't have a name that is no word.
+        is_outside && self.project.words.contains_key(name)
     }
 
     /// The place that `path` leads to if it is imported in this home. There may be nothing.
