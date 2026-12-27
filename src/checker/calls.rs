@@ -1533,7 +1533,10 @@ impl<'a> FnChecker<'a> {
                 })
             };
             let can_store = can_store_with(param_ty) && to.came_in.as_ref().is_none_or(|ty| can_store_with(ty));
-            let to_is_led = movable.iter().all(|r| r.is_new || !same_but_for_deep(&r.borrow, to));
+            // The same data can have several entries, such as for a list that the value was in before a call moved it.
+            // One that the function gets to is enough.
+            let mut ways_to_it = movable.iter().filter(|r| same_but_for_deep(&r.borrow, to)).peekable();
+            let to_is_led = ways_to_it.peek().is_none() || ways_to_it.any(|r| r.is_new);
             for (Reached { borrow, is_view, depth, is_new, .. }, is_direct) in movable.iter().zip(&are_direct) {
                 if *is_direct && only_way.is_some() && self.pointer_field(param_ty, borrow) == only_way {
                     continue;
