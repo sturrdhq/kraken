@@ -531,7 +531,7 @@ impl CParts {
     fn explain_main(&self, message: &str) -> Option<Failure> {
         let mut is_after = false;
         let about_main = message.lines().filter(|line| {
-            let is_start = line.contains("duplicate symbol '_main'") || line.contains("duplicate symbol: main");
+            let is_start = line.contains("duplicate symbol '_main'") || line.trim_end().ends_with("duplicate symbol: main");
             is_after = is_start || is_after && line.starts_with([' ', '>']);
             is_after || line.contains("in function `main'") || line.contains("multiple definition of `main'")
         });
@@ -609,6 +609,23 @@ impl Drop for Temporary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The words of lld, which is the linker of some systems.
+    #[test]
+    fn only_a_second_main_is_one() {
+        let sources = ["c/a.c", "c/b.c", "c/m.c"].map(PathBuf::from).to_vec();
+        let objects = ["/k/c-1.o", "/k/c-2.o", "/k/c-3.o"].map(PathBuf::from).to_vec();
+        let parts = CParts { objects, settings: Settings { sources, ..Settings::default() }, ..CParts::default() };
+        let twice = |name: &str, files: [&str; 2]| {
+            let [a, b] = files.map(|file| format!(">>> defined at x.c\n>>>            {file}:({name})\n"));
+            format!("ld.lld: error: duplicate symbol: {name}\n{a}{b}\n")
+        };
+        let menu = twice("main_menu", ["/k/c-1.o", "/k/c-2.o"]);
+        assert!(parts.explain_main(&menu).is_none());
+        let both = menu + &twice("main", ["/k/c-3.o", "/tmp/program.o"]);
+        let failure = parts.explain_main(&both).expect("a second main");
+        assert_eq!(failure.message, "`c/m.c` has a `main` too, but the program starts in the one of Kraken");
+    }
 
     #[test]
     fn folders_as_clang_writes_them() {
