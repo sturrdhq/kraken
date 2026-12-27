@@ -60,7 +60,7 @@ const ABOUT_COPIES: &[&str] =
 const MAX_NESTING_WITHIN: usize = 8;
 /// The same for a function that calls itself with a longer type each time. Another function can start at it, so its first
 /// versions are always checked. Whether a mistake in a later one is found can depend on the order of the functions. That
-/// is no danger, because every call of such a function is an error.
+/// is no danger: at the latest, it is found when somebody calls the function with an actual type.
 const MAX_NESTING_ENDLESS: usize = 3;
 /// How many versions are checked with the same limits, and 16 more for each function. A program only gets there if many
 /// functions call each other with longer and longer types. A mistake after that is found when somebody calls it.
@@ -506,8 +506,8 @@ struct Known {
     right: HashSet<String>,
     /// The versions that lead to one with a mistake, and which one that is.
     wrong: HashMap<String, String>,
-    /// The functions that call themselves with a longer type each time. Every call of one is an error, so only the first
-    /// versions of it are checked once that is known.
+    /// The functions that seem to call themselves with a longer type each time. Nearly every one has no end, so that a
+    /// call of it is an error. Only the first versions are checked once a function is in here.
     endless: HashSet<String>,
     /// The functions that the versions in `bodies` come from.
     templates: HashSet<String>,
