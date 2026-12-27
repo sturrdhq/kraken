@@ -484,7 +484,7 @@ impl<'a> FnChecker<'a> {
     /// nothing outside is locked for the closure any more. So it can only be something from the parameters, and only if
     /// the type says so.
     pub(super) fn check_store_in_closure_param(&mut self, target: usize, sig: &FnSig, borrows: &[BorrowEntry], span: Span) {
-        let (name, ty, _) = &sig.params[target];
+        let ty = &sig.params[target].1;
         let stores = self.registry.stores_in(ty);
         let is_said = |b: &&BorrowEntry| match self.stand_in_param(b.target) {
             Some(source) if source == target => true,
