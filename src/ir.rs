@@ -6511,7 +6511,7 @@ impl<'a> FnLowerer<'a> {
                         KeptForC { way, value, free: None }
                     }
                     None => {
-                        let frees = parts.iter().any(|part| *part == CParam::Free { of: *i });
+                        let frees = parts.contains(&CParam::Free { of: *i });
                         self.lower_kept_for_c(&arg.value, wanted, *at, frees)?
                     }
                 };
