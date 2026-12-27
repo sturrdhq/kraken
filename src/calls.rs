@@ -135,7 +135,7 @@ struct Piece {
 fn is_harmless(callee: &str) -> bool {
     const MEMORY: [&str; 7] = ["free", "memchr", "memcmp", "memcpy", "memmove", "memset", "kr_rt_free"];
     const OUTPUT: [&str; 9] =
-        ["flockfile", "fputc", "fputs", "funlockfile", "fwrite", "printf", "putc", "putchar", "puts"];
+        ["fputc", "fputs", "fwrite", "kr_print_text", "kr_rt_print_text", "printf", "putc", "putchar", "puts"];
     MEMORY.contains(&callee) || OUTPUT.contains(&callee)
 }
 

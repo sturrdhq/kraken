@@ -2414,79 +2414,80 @@ KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) {
     r#"
 /* ---- Printing ----
  *
- * Each one writes a value together with what comes after it: a space, or the end of the line. So a line with one value
- * goes out in one piece, also if other threads print at the same time. A line with several values holds the output with
- * `flockfile` until it ends. */
+ * A line goes out in one piece, also if other threads print at the same time. So a thread keeps the values of a line until
+ * it is complete. If it gets too long for that, the thread holds the output until the end of the line. All values are ready
+ * before the first one is printed, so there is only one such line at a time. */
+typedef struct {
+    size_t len;
+    bool holds;
+    uint8_t text[512];
+} KrLine;
+
+static _Thread_local KrLine kr_line;
+
+/* Adds a value to the line, and `after`: a space, or the end of the line. */
+KR_UNUSED KR_NOINLINE static void kr_print_text(const uint8_t* text, size_t len, char after) {
+    KrLine* line = &kr_line;
+    if (KR_UNLIKELY(len >= sizeof(line->text) - line->len)) {
+        if (!line->holds) flockfile(stdout);
+        line->holds = true;
+        if (line->len > 0) fwrite(line->text, 1, line->len, stdout);
+        fwrite(text, 1, len, stdout);
+        line->len = len = 0;
+    }
+    if (len > 0) memcpy(line->text + line->len, text, len);
+    line->len += len;
+    line->text[line->len++] = (uint8_t)after;
+    if (after != '\n') return;
+    fwrite(line->text, 1, line->len, stdout);
+    line->len = 0;
+    if (KR_UNLIKELY(line->holds)) {
+        line->holds = false;
+        funlockfile(stdout);
+    }
+}
 
 KR_UNUSED static void kr_print_u64(uint64_t v, char after) {
-    uint8_t text[KR_FMT_MOST + 1u];
-    size_t len = kr_fmt_u64(v, text);
-    text[len++] = (uint8_t)after;
-    fwrite(text, 1, len, stdout);
+    uint8_t text[KR_FMT_MOST];
+    kr_print_text(text, kr_fmt_u64(v, text), after);
 }
 
 KR_UNUSED static void kr_print_i64(int64_t v, char after) {
-    uint8_t text[KR_FMT_MOST + 1u];
-    size_t len = kr_fmt_i64(v, text);
-    text[len++] = (uint8_t)after;
-    fwrite(text, 1, len, stdout);
+    uint8_t text[KR_FMT_MOST];
+    kr_print_text(text, kr_fmt_i64(v, text), after);
 }
 
 KR_UNUSED static void kr_print_u128(kr_u128 v, char after) {
-    uint8_t text[KR_FMT_MOST + 1u];
-    size_t len = kr_fmt_u128(v, text);
-    text[len++] = (uint8_t)after;
-    fwrite(text, 1, len, stdout);
+    uint8_t text[KR_FMT_MOST];
+    kr_print_text(text, kr_fmt_u128(v, text), after);
 }
 
 KR_UNUSED static void kr_print_i128(kr_i128 v, char after) {
-    uint8_t text[KR_FMT_MOST + 1u];
-    size_t len = kr_fmt_i128(v, text);
-    text[len++] = (uint8_t)after;
-    fwrite(text, 1, len, stdout);
+    uint8_t text[KR_FMT_MOST];
+    kr_print_text(text, kr_fmt_i128(v, text), after);
 }
 
 KR_UNUSED static void kr_print_f32(float v, char after) {
-    uint8_t text[KR_FMT_MOST + 1u];
-    size_t len = kr_fmt_f32(v, text);
-    text[len++] = (uint8_t)after;
-    fwrite(text, 1, len, stdout);
+    uint8_t text[KR_FMT_MOST];
+    kr_print_text(text, kr_fmt_f32(v, text), after);
 }
 
 KR_UNUSED static void kr_print_f64(double v, char after) {
-    uint8_t text[KR_FMT_MOST + 1u];
-    size_t len = kr_fmt_f64(v, text);
-    text[len++] = (uint8_t)after;
-    fwrite(text, 1, len, stdout);
+    uint8_t text[KR_FMT_MOST];
+    kr_print_text(text, kr_fmt_f64(v, text), after);
 }
 
 KR_UNUSED static void kr_print_char(uint32_t v, char after) {
-    uint8_t text[KR_FMT_MOST + 1u];
-    size_t len = kr_fmt_char(v, text);
-    text[len++] = (uint8_t)after;
-    fwrite(text, 1, len, stdout);
+    uint8_t text[KR_FMT_MOST];
+    kr_print_text(text, kr_fmt_char(v, text), after);
 }
 
 KR_UNUSED static void kr_print_bool(bool v, char after) {
-    uint8_t text[KR_FMT_MOST + 1u];
-    size_t len = kr_fmt_bool(v, text);
-    text[len++] = (uint8_t)after;
-    fwrite(text, 1, len, stdout);
+    uint8_t text[KR_FMT_MOST];
+    kr_print_text(text, kr_fmt_bool(v, text), after);
 }
 
-KR_UNUSED KR_NOINLINE static void kr_print_strview(KrStrView v, char after) {
-    uint8_t text[512];
-    if (KR_LIKELY(v.len < sizeof(text))) {
-        if (v.len > 0) memcpy(text, v.ptr, v.len);
-        text[v.len] = (uint8_t)after;
-        fwrite(text, 1, v.len + 1u, stdout);
-        return;
-    }
-    flockfile(stdout);
-    fwrite(v.ptr, 1, v.len, stdout);
-    putc_unlocked(after, stdout);
-    funlockfile(stdout);
-}
+KR_UNUSED static inline void kr_print_strview(KrStrView v, char after) { kr_print_text(v.ptr, v.len, after); }
 "#
 );
 

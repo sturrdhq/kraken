@@ -711,8 +711,6 @@ struct CGenerator<'a> {
     crashes: Option<Crashes<'a>>,
     /// For each function of the program that shows a value: whether it does nothing else, see `crashes::only_shows`.
     only_show: RefCell<HashMap<String, bool>>,
-    /// True after a value that is printed was shown, until its line ends.
-    prints_shown: bool,
     /// Per-function locals whose address is taken (never tracked in `const_ints`).
     addr_taken: HashSet<LocalId>,
     /// Per-block known compile-time integer constants for safe constant-divisor `div`/`rem`.
@@ -874,7 +872,6 @@ impl<'a> CGenerator<'a> {
             active_drop_actions: HashMap::new(),
             crashes: crashes::starts_tasks(module, registry).then(|| Crashes::new(module, registry, check_overflow)),
             only_show: RefCell::default(),
-            prints_shown: false,
             addr_taken: HashSet::new(),
             const_ints: HashMap::new(),
             list_const_counter: 0,
@@ -9310,24 +9307,12 @@ impl<'a> CGenerator<'a> {
                 }
             }
             IrInst::Print { args } => {
-                if let [(text, _)] = args[..]
-                    && std::mem::take(&mut self.prints_shown)
-                {
-                    writeln!(self.out, "    kr_print_shown(v{text});").unwrap();
-                    return;
-                }
                 if args.is_empty() {
                     writeln!(self.out, "    putchar('\\n');").unwrap();
-                }
-                if args.len() > 1 {
-                    writeln!(self.out, "    flockfile(stdout);").unwrap();
                 }
                 for (i, (id, ty)) in args.iter().enumerate() {
                     let after = if i + 1 < args.len() { " " } else { "\\n" };
                     self.emit_print_expr(&format!("v{id}"), ty, after);
-                }
-                if args.len() > 1 {
-                    writeln!(self.out, "    funlockfile(stdout);").unwrap();
                 }
             }
             IrInst::Format { dst, parts } if parts.is_empty() && self.declared_later.contains(dst) => {
@@ -9750,8 +9735,8 @@ impl<'a> CGenerator<'a> {
             Printed::No | Printed::Yes => "false".to_string(),
             Printed::If(local) => format!("v{local}"),
         };
-        self.prints_shown = printed == Printed::Yes && !is_made_first;
-        let can_crash = self.prints_shown && self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in_parts(parts));
+        let is_held = printed == Printed::Yes && !is_made_first;
+        let can_crash = is_held && self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in_parts(parts));
         writeln!(self.out, "    {{ KrStr* to = v{text}; const bool prints = {prints}; (void)prints;").unwrap();
         match printed {
             Printed::No => {}
@@ -12797,38 +12782,22 @@ KR_UNUSED static inline unsigned kr_shift_wide(kr_u128 bits, const KrAt* at) {
 pub(crate) static SHOW_HELPERS: &str = r#"
 #define KR_SHOW_MOST 4096u
 
-/* Whether this thread holds the output, because the first parts of a long line are written. Nothing waits or prints
-   until the end of the line, so the thread stays the same, and there is only one such line at a time. */
-static _Thread_local bool kr_show_holds;
-
-/* Writes this part of a line, and empties it. */
+/* Writes this part of a line, and empties it. Nothing waits or prints until the end of the line, so the thread stays the
+   same, and `kr_print_text` gives the output back. */
 KR_UNUSED KR_NOINLINE static void kr_show_out(KrStr* to) {
-    if (!kr_show_holds) flockfile(stdout);
-    kr_show_holds = true;
+    if (!kr_line.holds) flockfile(stdout);
+    kr_line.holds = true;
     if (to->len > 0) fwrite(to->ptr, 1, to->len, stdout);
     to->len = 0;
 }
 
-KR_UNUSED KR_NOINLINE static void kr_show_let_go(void) {
-    if (!kr_show_holds) return;
-    kr_show_holds = false;
-    funlockfile(stdout);
-}
-
 /* For the case that a function of the program crashes in the middle of the line. The next one starts on a line of its own. */
 KR_UNUSED KR_NOINLINE static void kr_show_stop(void) {
-    if (kr_show_holds) putc_unlocked('\n', stdout);
-    kr_show_let_go();
+    if (kr_line.holds) kr_print_text(NULL, 0, '\n');
 }
 
 KR_UNUSED static inline void kr_show_crashed(const bool* crashes) {
     if (KR_UNLIKELY(*crashes)) kr_show_stop();
-}
-
-/* Writes the last part of the line. */
-KR_UNUSED KR_NOINLINE static void kr_print_shown(KrStr s) {
-    kr_print_strview(kr_str_as_view(&s), '\n');
-    kr_show_let_go();
 }
 
 KR_UNUSED static inline void kr_show_room(KrStr* to, bool prints) {
