@@ -1133,3 +1133,97 @@ fn main() {
     print("end")
 }
 //> end
+
+=== what_the_messages_suggest
+import "std/sync"
+
+struct User { name: str, tag: str }
+
+struct File {
+    path: str
+
+    pub auto fn close(self) { print("close", self.path) }
+}
+
+fn eat(_s: str) {}
+
+// "make a text of its own first" and "make a copy first"
+fn pointers(key: &str, user: &User) {
+    let key = str(key)
+    sync.spawn(|| print(key)).wait()
+    let own = user.copy()
+    sync.spawn_os(|| print(own)).wait()
+    let name = user.name.copy()
+    sync.spawn(|| print(name)).wait()
+}
+
+fn main() {
+    // "give the closure a copy, made before it"
+    let key = str("k")
+    let user = User(name: str("a"), tag: str("b"))
+    for n in 0..2 {
+        let own = key.copy()
+        sync.spawn(|| print(own, n)).wait()
+    }
+    for n in 0..2 {
+        let own = user.name.copy()
+        sync.spawn_os(|| print(own, n)).wait()
+    }
+    for n in 0..2 {
+        let own = key.copy()
+        sync.catch_panic(|| eat(own))
+        print(n)
+    }
+    // "borrow it with `&key`, or copy it with `key.copy()`", for a closure that gives it away twice
+    sync
+        .spawn(|| {
+            eat(key.copy())
+            eat(key)
+        })
+        .wait()
+
+    // "give the closure a handle of its own, made before it"
+    let five = sync.shared(5)
+    for n in 0..2 {
+        let own = five.clone_handle()
+        sync.spawn(|| print(own.get(), n)).wait()
+    }
+    let c = sync.channel[int](5)
+    let out = c.sender
+    for n in 0..2 {
+        let own = out.clone_handle()
+        sync.spawn(|| own.send(n)).wait()
+    }
+    print(c.receiver.recv() else -1)
+
+    // "make a new one in each round, or share one with `sync.shared`"
+    for n in 0..2 {
+        let f = File(path: f"new {n}")
+        sync.spawn(|| print(f.path)).wait()
+    }
+    let shared = sync.shared(File(path: str("shared")))
+    for n in 0..2 {
+        let own = shared.clone_handle()
+        sync.spawn(|| print(own.get().path, n)).wait()
+    }
+    pointers("p", &user)
+}
+//> k 0
+//> k 1
+//> a 0
+//> a 1
+//> 0
+//> 1
+//> 5 0
+//> 5 1
+//> 0
+//> new 0
+//> close new 0
+//> new 1
+//> close new 1
+//> shared 0
+//> shared 1
+//> p
+//> User(name: "a", tag: "b")
+//> a
+//> close shared
