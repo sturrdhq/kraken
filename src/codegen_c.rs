@@ -15037,9 +15037,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     /// never ends with a panic.
     #[test]
     fn every_type_can_be_shown_or_is_an_error() {
-        const START: &str = "import \"std/sync\"
-import \"std/collections\"
-extern \"C\" from \"stdlib.h\" { fn getenv(name: *u8) -> *mut u8? }
+        const START: &str = "extern \"C\" from \"stdlib.h\" { fn getenv(name: *u8) -> *mut u8? }
 struct Own { n: int }
 impl Debug for Own { fn string(&self) -> str { return f\"own {self.n}\" } }
 enum Color { Red, Mixed(r: int, name: str) }
@@ -15050,6 +15048,7 @@ fn nothing() {}
 fn fails_with() -> int fails str { fail str(\"no\") }
 fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
 ";
+        const LIBRARY: &str = "import \"std/sync\"\nimport \"std/collections\"\n";
         let good = [
             "print(X, X)",
             "print(f\"{X}\")",
@@ -15062,7 +15061,10 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         let others = ["print(f\"{X:.2}\")", "print(f\"{X:05}\")", "print(f\"{X:x}\")", "print([X])", "generic(X)"];
         // True if there is no error in it.
         let make = |before: &str, ways: &str| {
-            let src = format!("--- main.kr\n{START}fn main() {{\n {before}\n {ways}\n}}\n");
+            // Only a few need the library, and reading it takes most of the time.
+            let needs_library = ["sync", "collections"].iter().any(|name| before.contains(name) || ways.contains(name));
+            let library = if needs_library { LIBRARY } else { "" };
+            let src = format!("--- main.kr\n{library}{START}fn main() {{\n {before}\n {ways}\n}}\n");
             let made = std::panic::catch_unwind(|| {
                 let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
                 if errors.is_empty() {
