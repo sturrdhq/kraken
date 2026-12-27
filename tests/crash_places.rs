@@ -518,7 +518,10 @@ fn check_all(mode: &str, more_functions: usize) {
         let out = Command::new(dir.0.join("program")).arg(crash.name).output().expect("the program runs");
         let (code, out, err) = text_of(out);
         let message = format!("kraken panic: {}\n  --> main.kr:{line}:{column}\n", crash.message);
-        if code.is_some() || out != crash.printed || err != message {
+        // After that, there are the functions that led to it, see `crash_list.rs`.
+        let list = err.strip_prefix(&message).unwrap_or("");
+        let has_list = list.starts_with("     in ") && list.lines().last().is_some_and(|last| last.contains(" main"));
+        if code.is_some() || out != crash.printed || !has_list {
             wrong += &format!("{}: {code:?} {out:?}\n{err}wanted {:?}\n{message}\n", crash.name, crash.printed);
         }
     }
@@ -564,7 +567,11 @@ fn names_of_files_start_from_the_project() {
     ];
     for (folder, args, place) in cases {
         let (_, _, err) = kraken(&dir.0.join(folder), &cache, args);
-        let wanted = format!("kraken panic: list index out of bounds: index 0, len 0\n  --> {place}\n");
+        let (function, main) = if place == cart { ("shop.first", "src/main.kr:3:19") } else { ("first", "alone.kr:3:19") };
+        let wanted = format!(
+            "kraken panic: list index out of bounds: index 0, len 0\n  --> {place}\n     in {function}\n     \
+             called by main at {main}\n"
+        );
         assert_eq!(err, wanted, "{args:?} in {folder}");
     }
 }
@@ -598,5 +605,5 @@ fn new_lines_keep_the_compiled_pieces() {
     let out = Command::new(dir.0.join("program")).arg(CRASHES[0].name).output().expect("the program runs");
     let (_, _, err) = text_of(out);
     let (line, column) = places[0];
-    assert!(err.ends_with(&format!("\n  --> main.kr:{}:{column}\n", line + 3)), "{err}");
+    assert!(err.contains(&format!("\n  --> main.kr:{}:{column}\n", line + 3)), "{err}");
 }

@@ -319,3 +319,45 @@ fn load() -> int fails &str { return try sync.spawn(text).wait() }
 fn main() {}
 //> `try` error type `str` does not match `load`'s `fails &str`
 //> write `fails str`: a `&str` would point into a text that is gone
+
+=== lost_in_a_closure
+import "std/sync"
+
+fn only(f: &fn()) { f() }
+
+fn half() -> int fails str { fail "half" }
+
+fn main() {
+    only(|| {
+        sync.spawn(half)
+        print(1)
+    })
+}
+//> nobody would see the error of this task
+//> keep the task and write `try task.wait()`, or handle the error inside of the task
+
+=== lost_at_the_end_of_a_closure
+import "std/sync"
+
+fn only(f: &fn()) { f() }
+
+fn half() -> int fails str { fail "half" }
+
+fn main() {
+    only(|| sync.spawn(half))
+}
+//> nobody would see the error of this task
+//> keep the task and write `try task.wait()`, or handle the error inside of the task
+
+=== a_closure_that_waits_twice
+import "std/sync"
+
+fn twice(f: &fn() -> int) -> int { return f() + f() }
+
+fn seven() -> int { return 7 }
+
+fn main() {
+    let task = sync.spawn(seven)
+    print(twice(|| task.wait()))
+}
+//> this closure can't give `task` away

@@ -59,6 +59,15 @@ typedef unsigned __int128 kr_u128;
 #define KR_LIKELY(x) (x)
 #define KR_UNLIKELY(x) (x)
 #endif
+/* Two calls of such a function never become one. So each has a place of its own for the list of functions. */
+#if defined(__has_attribute)
+#if __has_attribute(nomerge)
+#define KR_NOMERGE __attribute__((nomerge))
+#endif
+#endif
+#if !defined(KR_NOMERGE)
+#define KR_NOMERGE
+#endif
 /* These tell the compiler what is always true and what never runs, so that it can leave out a test. */
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
 #define KR_ALWAYS(c) do { if (!(c)) __builtin_unreachable(); } while (0)
@@ -108,16 +117,32 @@ KR_CRASH_LINK _Noreturn void kr_crash(void);
 #define kr_crash abort
 #endif
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic(const char* msg) {
+/* Shows the functions that led here, with the place of each call. `src/runtime/calls.c` does that, if the compiler has
+   added it with the table that it needs. It is in a file of its own, so that not every build has to compile it.
+   `has_place` says that the message has the place of the crash already. */
+KR_COLD static void kr_calls_show(bool has_place);
+#if defined(KR_SHOWS_CALLS)
+extern void kr_calls_list(bool has_place, uintptr_t stack_end) KR_HIDDEN;
+extern void kr_calls_list_overflow(const void* context, uintptr_t stack_end) KR_HIDDEN;
+#endif
+
+/* The lock keeps the messages of two threads apart. */
+KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_panic_show(const char* msg) {
     fflush(stdout);
+    flockfile(stderr);
     fprintf(stderr, "kraken panic: %s\n", msg);
+    kr_calls_show(false);
+    funlockfile(stderr);
+}
+
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic(const char* msg) {
+    kr_panic_show(msg);
     kr_crash();
 }
 
 /* Like `kr_panic`, but always ends the whole program. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static _Noreturn void kr_fatal(const char* msg) {
-    fflush(stdout);
-    fprintf(stderr, "kraken panic: %s\n", msg);
+    kr_panic_show(msg);
     abort();
 }
 
@@ -128,28 +153,30 @@ typedef struct KrAt {
     unsigned col;
 } KrAt;
 
-/* Crashes with a message about a failed check. `at` can be NULL. It is a single call of `fprintf`, so that
-   the messages of two threads don't mix. */
+/* Crashes with a message about a failed check. `at` can be NULL. */
 #define KR_PANIC_SHOW(at, format, ...) do { \
     fflush(stdout); \
+    flockfile(stderr); \
     if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
     else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (at)->col); \
+    kr_calls_show((at) != NULL); \
+    funlockfile(stderr); \
     kr_crash(); \
 } while (0)
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_at(const char* msg, const KrAt* at) {
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_at(const char* msg, const KrAt* at) {
     KR_PANIC_SHOW(at, "%s", msg);
 }
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_oob(size_t idx, size_t len, const KrAt* at) {
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_oob(size_t idx, size_t len, const KrAt* at) {
     KR_PANIC_SHOW(at, "list index out of bounds: index %zu, len %zu", idx, len);
 }
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_array_oob(size_t idx, size_t len, const KrAt* at) {
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_array_oob(size_t idx, size_t len, const KrAt* at) {
     KR_PANIC_SHOW(at, "array index out of bounds: index %zu, len %zu", idx, len);
 }
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_room(size_t more, const char* one, const char* many, const KrAt* at) {
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_room(size_t more, const char* one, const char* many, const KrAt* at) {
     KR_PANIC_SHOW(at, "not enough memory for %zu more %s", more, more == 1u ? one : many);
 }
 
@@ -179,7 +206,7 @@ KR_UNUSED KR_NOINLINE static size_t kr_room(size_t len, size_t cap, size_t more,
     kr_panic_room(more, one, many, at);
 }
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {
     KR_PANIC_SHOW(at, "list part out of bounds: %zu..%zu, len %zu", from, to, len);
 }
 
@@ -294,6 +321,9 @@ static void kr_on_bad_access(int sig, siginfo_t* info, void* context) {
         while (atomic_flag_test_and_set(&reported)) pause(); /* another thread is ending it */
         ssize_t n = write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)n;
+#if defined(KR_SHOWS_CALLS)
+        kr_calls_list_overflow(context, g->high);
+#endif
         abort();
     }
     /* The signal is blocked until this handler returns, and then ends the program
@@ -423,7 +453,18 @@ __attribute__((constructor)) static void kr_stack_guard_init(void) {
     kr_stack_guard_set(true);
 }
 
+#define KR_HAS_STACK_GUARD 1
 #endif
+
+KR_COLD static void kr_calls_show(bool has_place) {
+#if !defined(KR_SHOWS_CALLS)
+    (void)has_place;
+#elif defined(KR_HAS_STACK_GUARD)
+    kr_calls_list(has_place, kr_stack_guard.high);
+#else
+    kr_calls_list(has_place, 0);
+#endif
+}
 
 /* ============================================================================
  * Sized-Free Runtime Allocator
@@ -1466,7 +1507,7 @@ KR_UNUSED static inline KrStr kr_view_as_str(KrStrView v) {
     return (KrStr){.ptr = (uint8_t*)v.ptr, .len = v.len, .cap = 0};
 }
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_assert(KrStrView msg, const KrAt* at) {
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_assert(KrStrView msg, const KrAt* at) {
     int len = msg.ptr == NULL ? 0 : msg.len < INT_MAX ? (int)msg.len : INT_MAX;
     KR_PANIC_SHOW(at, "assertion failed%s%.*s", len > 0 ? ": " : "", len, len > 0 ? (const char*)msg.ptr : "");
 }
@@ -2431,6 +2472,9 @@ typedef struct KrAt {
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
 
+/// Writes the list of functions that led to a crash. A file of its own, which is compiled once and then kept.
+pub static KRAKEN_CALLS_C: &str = include_str!("runtime/calls.c");
+
 /// The table of a map. Needs `KRAKEN_RUNTIME_H` before it. Only programs with a map get it.
 pub static KRAKEN_MAP_H: &str = include_str!("runtime/map.h");
 
@@ -2537,6 +2581,7 @@ mod tests {
                 ("sqlite.h", KRAKEN_SQLITE_H),
                 ("tls.h", KRAKEN_TLS_H),
                 ("compress.h", KRAKEN_COMPRESS_H),
+                ("calls.c", KRAKEN_CALLS_C),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }
@@ -2707,7 +2752,7 @@ mod tests {
         let dir = TempDir::new("clash");
         for release in [true, false] {
             let bin = dir.0.join(format!("clash_{release}"));
-            crate::codegen_c::compile_c(&source, &bin, release, true, &crate::c_code::CParts::default(), &crate::cpu::Cpu::default()).unwrap();
+            crate::codegen_c::compile_c(&source, &bin, release, true, &crate::c_code::CParts::default(), &crate::cpu::Cpu::default(), None).unwrap();
             let got = run_crash(&bin, &["clash"], 8192);
             assert_eq!(got, (SIGABRT, STACK_MESSAGE.to_string()), "release: {release}");
         }

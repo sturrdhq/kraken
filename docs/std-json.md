@@ -14,7 +14,7 @@ struct User { id: int, name: str, role: str? }
 fn main() {
     let text = "{\"name\": \"Core\", \"users\": [{\"id\": 7, \"name\": \"Ada\"}]}"
     let team: Team = json.parse(text) else err {
-        print(err.to_text())
+        print(err)
         return
     }
     for user in &team.users { print(user.name, user.role else "guest") }
@@ -69,7 +69,7 @@ fn main() {
         print(json.stringify(&shape))
     }
     let shape: Shape = json.parse("{\"type\": \"Circle\", \"r\": 2}") else err {
-        print(err.to_text())
+        print(err)
         return
     }
     print(shape)
@@ -115,7 +115,7 @@ fn main() {
     ]
     for text in texts {
         let users: [User] = json.parse(text) else err {
-            print(err.to_text())
+            print(err)
             continue
         }
         print(users)
@@ -205,7 +205,7 @@ fn main() {
         "{\"name\": \"Ada\", \"born\": \"soon\"}",
     ] {
         let user: User = json.parse(text) else err {
-            print(err.to_text())
+            print(err)
             continue
         }
         print(user.born.year, json.stringify(&user))
@@ -251,7 +251,7 @@ impl Codable for State {
 
 fn main() {
     let states: [State] = json.parse("[\"open\", \"late 3\"]") else err {
-        print(err.to_text())
+        print(err)
         return
     }
     print(states)
@@ -285,7 +285,7 @@ impl Codable for Stack[T] {
 
 fn main() {
     let stack: Stack[int] = json.parse("[1, 2, 3]") else err {
-        print(err.to_text())
+        print(err)
         return
     }
     print(stack.items.len(), json.stringify(&stack))
@@ -353,7 +353,7 @@ fn port(config: &Json) -> int? {
 fn main() {
     for text in ["{\"port\": 80}", "{\"port\": \"x\"}", "{}", "{"] {
         let config = parse(text) else err {
-            print(err.to_text())
+            print(err)
             continue
         }
         print(port(&config))
@@ -417,7 +417,7 @@ Reads JSON into the type that the result goes to, such as a struct, a list or a 
 type, it is a `Json`. The value has to be the whole text.
 
 ```api
-let team: Team = json.parse(text) else err { fail err.to_text() }
+let team: Team = try json.parse(text)
 ```
 
 It follows RFC 8259, so there are no comments and no comma after the last value. For a struct:

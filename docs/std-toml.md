@@ -10,7 +10,7 @@ import { DateTime, Table, Toml, parse } from "std/toml"
 fn main() {
     let raw = "[package]\nname = \"squid\"\nthreads = 4\nreleased = 2026-05-27T07:32:00+02:00\n\n[[bin]]\nname = \"cli\"\n"
     let cfg = parse(raw) else err {
-        print(err.to_text())
+        print(err)
         return
     }
 
@@ -35,7 +35,7 @@ fn main() {
     print(dt.to_text(), dt.time().is_none())
 
     let _ = parse("\u{feff}a = 1") else err {
-        print(err.to_text())
+        print(err)
         return
     }
 }
