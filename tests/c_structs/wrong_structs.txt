@@ -96,21 +96,21 @@ error: `more` has more fields in C: `hidden` and `last`
    |
 17 |     struct more { a: i32 }
    |            ^^^^
-   = help: a struct has to be here with all of its fields, or without any
+   = help: write `..` after the last field if the program doesn't need them
 
 error: `before` has more fields in C: `hidden`
   --> main.kr:18:12
    |
 18 |     struct before { a: i32 }
    |            ^^^^^^
-   = help: a struct has to be here with all of its fields, or without any
+   = help: write `..` after the last field if the program doesn't need them
 
 error: `gap` has more fields in C: `b`
   --> main.kr:19:12
    |
 19 |     struct gap { a: u8, c: i32 }
    |            ^^^
-   = help: a struct has to be here with all of its fields, or without any
+   = help: write `..` after the last field if the program doesn't need them
 
 error: `a` is only some bits of a number in C
   --> main.kr:20:19
@@ -132,35 +132,35 @@ error: `either` is a `union` in C
    |
 22 |     struct either { a: i32, b: f32 }
    |            ^^^^^^
-   = help: read it with a small C function, in a file that `sources` in `[c]` inside `kraken.toml` names
+   = help: write `union either { … }`
 
 error: `nameless` has more fields in C: `a` and `b`
   --> main.kr:23:12
    |
 23 |     struct nameless { kind: i32 }
    |            ^^^^^^^^
-   = help: a struct has to be here with all of its fields, or without any
+   = help: write `..` after the last field if the program doesn't need them
 
 error: `value` has more fields in C: `p`
   --> main.kr:24:12
    |
 24 |     struct value { n: i64, kind: i32 }
    |            ^^^^^
-   = help: a struct has to be here with all of its fields, or without any
+   = help: write `..` after the last field if the program doesn't need them
 
 error: `three` has more fields in C: `b` and `p`
   --> main.kr:25:12
    |
 25 |     struct three { a: i32, c: i32 }
    |            ^^^^^
-   = help: a struct has to be here with all of its fields, or without any
+   = help: write `..` after the last field if the program doesn't need them
 
 error: `only` has more fields in C: `p`
   --> main.kr:26:12
    |
 26 |     struct only { n: i32 }
    |            ^^^^
-   = help: a struct has to be here with all of its fields, or without any
+   = help: write `..` after the last field if the program doesn't need them
 
 error: `b` can be in an odd place in memory in C
   --> main.kr:27:27
@@ -175,7 +175,7 @@ error: `open` has more fields in C: `data`
    |
 28 |     struct open { n: i32 }
    |            ^^^^
-   = help: a struct has to be here with all of its fields, or without any
+   = help: write `..` after the last field if the program doesn't need them
 
 error: `far` has to start at a multiple of 32 in memory
   --> main.kr:29:12
@@ -199,4 +199,11 @@ error: the header doesn't say what is in `hidden`
 31 |     struct hidden { n: i32 }
    |            ^^^^^^
    = help: write only `struct hidden`, and use it with a pointer
+
+error: struct `huge` is too large for the stack (20971524 bytes, limit is 2097152)
+  --> main.kr:32:12
+   |
+32 |     struct huge { n: i32, .. }
+   |            ^^^^
+   = help: write only `struct huge`, and use it with a pointer
 

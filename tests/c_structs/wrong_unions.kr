@@ -1,0 +1,13 @@
+extern "C" from "unions.h" {
+    union key_event { type: u32, .. }
+    struct number { i: i64, .. }
+    union event { type: u32, common: common }
+    struct common { type: u32 }
+    union with_union { kind: i32 }
+    struct text_event { type: u32, mods: u32, .. }
+    struct tagged { kind: i32, number: f64, text: *u8?, .. }
+    struct partly { a: u8, b: u32 }
+    struct user_event { code: u32, data: *u8?, .. }
+}
+
+fn main() {}

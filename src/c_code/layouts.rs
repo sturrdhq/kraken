@@ -9,7 +9,7 @@ use super::ask::MARK;
 use super::compare::{CError, Guesses, Lines, OneStruct, Place, is_name, kraken_type};
 use crate::ast::fmt_type;
 use crate::span::Diagnostic;
-use crate::types::{CLayout, CPlace};
+use crate::types::{CLayout, CPlace, MAX_ARRAY_BYTES};
 
 /// These lines come before the questions, and after the headers. A header can have macros with any name, so each name here
 /// starts with `kr_` or `__`.
@@ -99,6 +99,11 @@ impl Written {
 }
 
 impl OneStruct<'_> {
+    /// What the declaration says. Only a struct with fields is asked about.
+    fn known(&self) -> &CLayout {
+        self.layout.expect("a struct with fields")
+    }
+
     /// Adds a variable with everything about this struct, which has the number `i` in the file.
     pub fn add_question(&self, lines: &mut Lines, i: usize, number: usize, guesses: &Guesses, all: &[OneStruct]) {
         let field = |name: &str| format!("((kr_struct_{i} *)0)->{name}");
@@ -133,8 +138,11 @@ impl OneStruct<'_> {
             lines.add(Some(Place::Field(i, k)), &line);
         }
         lines.add(None, "} };");
-        let line = format!("void kr_show_{i}(kr_struct_{i} *kr_p) {{ __builtin_dump_struct(kr_p, kr_show); }}");
-        lines.add(Some(Place::Whole(i)), &line);
+        // What C has more is only a question if the program says that this is everything.
+        if !self.known().has_more {
+            let line = format!("void kr_show_{i}(kr_struct_{i} *kr_p) {{ __builtin_dump_struct(kr_p, kr_show); }}");
+            lines.add(Some(Place::Whole(i)), &line);
+        }
     }
 
     /// The layout in the answer, or everything that is wrong. `i` is the number of the struct in the file.
@@ -143,18 +151,33 @@ impl OneStruct<'_> {
             answer.get(at * 8..at * 8 + 8).map_or(0, |bytes| u64::from_le_bytes(bytes.try_into().unwrap()) as usize)
         };
         let (size, align, kind) = (number(0), number(1), number(2));
-        if kind != STRUCT {
-            let name = &self.decl.name;
-            let what = if kind == UNION { "a `union`" } else { "no `struct`" };
-            let found = Diagnostic::error(format!("`{}` is {what} in C", name.name), name.span);
-            return Err(vec![found.with_code("c-declaration").with_help(BY_HAND)]);
+        let CLayout { is_union, has_more, .. } = *self.known();
+        let name = &self.decl.name;
+        let wrong = |what: &str| {
+            Diagnostic::error(format!("`{}` {what} in C", name.name), name.span).with_code("c-declaration")
+        };
+        if kind != if is_union { UNION } else { STRUCT } {
+            return Err(vec![match kind {
+                UNION => wrong("is a `union`").with_help(format!("write `union {} {{ … }}`", name.name)),
+                STRUCT => wrong("is a `struct`").with_help(format!("write `struct {} {{ … }}`", name.name)),
+                _ => wrong(if is_union { "is no `union`" } else { "is no `struct`" }).with_help(BY_HAND),
+            }]);
+        }
+        if size == 0 {
+            return Err(vec![wrong("has nothing in it").with_help("leave it out")]);
+        }
+        if size > MAX_ARRAY_BYTES {
+            let word = if is_union { "union" } else { "struct" };
+            let what = format!("is too large for the stack ({size} bytes, limit is {MAX_ARRAY_BYTES})");
+            let found = Diagnostic::error(format!("{word} `{}` {what}", name.name), name.span).with_code("type-size");
+            return Err(vec![found.with_help(format!("write only `{word} {}`, and use it with a pointer", name.name))]);
         }
         let field = |k: usize| [0, 1, 2, 3, 4].map(|part| number(3 + k * 5 + part));
         let places = (0..self.fields.len()).map(|k| {
             let [at, size, align, ..] = field(k);
             CPlace { at, size, align }
         });
-        let layout = CLayout { size, align, fields: places.collect() };
+        let layout = CLayout { is_union, has_more, size, align, fields: places.collect() };
 
         let mut wrong = Vec::new();
         for k in 0..self.fields.len() {
@@ -162,7 +185,7 @@ impl OneStruct<'_> {
             let text = texts.types.get(&(i, k));
             let is_enum = || text.and_then(|[_, plain]| Written::read(plain)).is_some_and(|ty| ty.is_enum());
             if fits != 1 && !(fits == 2 && is_enum()) {
-                wrong.push(self.wrong_type(k, text, [STRUCT, UNION].contains(&kind), all));
+                wrong.push(self.wrong_type(k, text, kind, all));
             }
         }
         wrong.extend(self.missing(i, texts));
@@ -173,7 +196,7 @@ impl OneStruct<'_> {
     }
 
     /// A field with another type in C.
-    fn wrong_type(&self, k: usize, text: Option<&[String; 2]>, is_struct: bool, all: &[OneStruct]) -> Diagnostic {
+    fn wrong_type(&self, k: usize, text: Option<&[String; 2]>, kind: usize, all: &[OneStruct]) -> Diagnostic {
         let field = &self.decl.fields[k];
         let name = &field.name.name;
         let message = format!("`{name}` is different in \"{}\"", self.header.name);
@@ -202,14 +225,15 @@ impl OneStruct<'_> {
         // A typedef can be an array, too.
         let item = if written.sizes == plain.sizes { &written.item } else { &plain.item };
         let struct_name = ["struct ", "union "].iter().find_map(|word| plain.item.strip_prefix(word));
-        let by_itself = is_struct && plain.sizes.is_empty();
+        let by_itself = [STRUCT, UNION].contains(&kind) && plain.sizes.is_empty();
         let mut ty = if let (Some(name), false) = (struct_name.or(by_itself.then_some(item)), plain.item.contains('*'))
         {
             let name = if is_name(item) { item } else { name };
             if !all.iter().any(|s| s.decl.name.name == *name) {
-                return found.with_help(format!(
-                    "add `struct {name}` with its fields to the block, and write `{name}: {name}`"
-                ));
+                let word = if kind == UNION || plain.item.starts_with("union ") { "union" } else { "struct" };
+                let own = &field.name.name;
+                return found
+                    .with_help(format!("add `{word} {name}` with its fields to the block, and write `{own}: {name}`"));
             }
             name.to_string()
         } else {
@@ -238,12 +262,15 @@ impl OneStruct<'_> {
 
     /// Whether C has fields that aren't here.
     fn missing(&self, i: usize, texts: &Texts) -> Option<Diagnostic> {
+        if self.known().has_more {
+            return None;
+        }
         let name = &self.decl.name;
         let start = |message: String| Diagnostic::error(message, name.span).with_code("c-declaration");
         let all = texts.names.get(&i).map_or(&[][..], |names| names);
         if self.fields.iter().any(|(own, ..)| !all.contains(own)) {
             let found = start(format!("this clang can't say which fields `{}` has", name.name));
-            return Some(found.with_help("use clang 16 or a newer one"));
+            return Some(found.with_help("use clang 16 or a newer one, or write `..` after the last field"));
         }
         let is_here = |name: &&String| self.fields.iter().any(|(own, ..)| own == *name);
         let mut more: Vec<String> = all.iter().filter(|name| !is_here(name)).map(|name| format!("`{name}`")).collect();
@@ -253,7 +280,7 @@ impl OneStruct<'_> {
         let last = more.pop()?;
         let before = if more.is_empty() { String::new() } else { format!("{} and ", more.join(", ")) };
         let found = start(format!("`{}` has more fields in C: {before}{last}", name.name));
-        Some(found.with_help("a struct has to be here with all of its fields, or without any"))
+        Some(found.with_help("write `..` after the last field if the program doesn't need them"))
     }
 
     /// Fields in places where Kraken can't have them.
@@ -269,7 +296,8 @@ impl OneStruct<'_> {
         }
         let mut order: Vec<(usize, &CPlace)> = layout.fields.iter().enumerate().collect();
         order.sort_by_key(|(_, place)| place.at);
-        for pair in order.windows(2) {
+        let pairs = if layout.is_union { &[][..] } else { &order };
+        for pair in pairs.windows(2) {
             let ((first, before), (second, place)) = (pair[0], pair[1]);
             if before.at + before.size > place.at {
                 let (first, second) = (first.min(second), first.max(second));

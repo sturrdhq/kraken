@@ -1,0 +1,128 @@
+error: only C can change `padding[20]` in the union `event`
+  --> main.kr:22:5
+   |
+22 |     e.padding[20] = 1
+   |     ^^^^^^^^^^^^^
+   = note: the pointer `text.text` is in the same place, so this could make a pointer out of a number
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `text.text` in the union `event`
+  --> main.kr:39:5
+   |
+39 |     e.text.text = none
+   |     ^^^^^^^^^^^
+   = note: `text.text` and `user.data` are in the same place, and they are two types of pointers
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `text` in the union `event`
+  --> main.kr:40:5
+   |
+40 |     e.text = text_event(..)
+   |     ^^^^^^
+   = note: `text.text` and `user.data` are in the same place, and they are two types of pointers
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `all[1]` in the union `large_integer`
+  --> main.kr:48:5
+   |
+48 |     large.all[1] = 4096
+   |     ^^^^^^^^^^^^
+   = note: the pointer `place` is in the same place, so this could make a pointer out of a number
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `padding` in the union `event`
+  --> main.kr:51:5
+   |
+51 |     e.padding[place] = 1
+   |     ^^^^^^^^^^^^^^^^
+   = note: the pointer `text.text` is in the same place, so this could make a pointer out of a number
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `padding` in the union `event`
+  --> main.kr:52:5
+   |
+52 |     e.padding = [0; 128]
+   |     ^^^^^^^^^
+   = note: the pointer `text.text` is in the same place, so this could make a pointer out of a number
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `user.data` in the union `event`
+  --> main.kr:53:5
+   |
+53 |     e.user.data = none
+   |     ^^^^^^^^^^^
+   = note: `user.data` and `text.text` are in the same place, and they are two types of pointers
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `user` in the union `event`
+  --> main.kr:54:5
+   |
+54 |     e.user = user_event(..)
+   |     ^^^^^^
+   = note: `user.data` and `text.text` are in the same place, and they are two types of pointers
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `padding` in the union `event`
+  --> main.kr:55:10
+   |
+55 |     zero(&mut e.padding)
+   |          ^^^^^^^^^^^^^^
+   = note: the pointer `text.text` is in the same place, so this could make a pointer out of a number
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `padding` in the union `event`
+  --> main.kr:56:9
+   |
+56 |     set(&mut e.padding)
+   |         ^^^^^^^^^^^^^^
+   = note: the pointer `text.text` is in the same place, so this could make a pointer out of a number
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `user` in the union `event`
+  --> main.kr:57:17
+   |
+57 |     let there = &mut e.user
+   |                 ^^^^^^^^^^^
+   = note: `user.data` and `text.text` are in the same place, and they are two types of pointers
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `padding[16]` in the union `event`
+  --> main.kr:59:16
+   |
+59 |     twice(|| { e.padding[16] += 1 })
+   |                ^^^^^^^^^^^^^
+   = note: the pointer `text.text` is in the same place, so this could make a pointer out of a number
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `user` in the union `event`
+  --> main.kr:60:26
+   |
+60 |     let mut all = [event(user: user_event(code: 1, ..)), event(padding: [1; 128])]
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: `user.data` and `text.text` are in the same place, and they are two types of pointers
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `padding` in the union `event`
+  --> main.kr:60:64
+   |
+60 |     let mut all = [event(user: user_event(code: 1, ..)), event(padding: [1; 128])]
+   |                                                                ^^^^^^^^^^^^^^^^^
+   = note: the pointer `text.text` is in the same place, so this could make a pointer out of a number
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `padding[23]` in the union `event`
+  --> main.kr:61:5
+   |
+61 |     all[0].padding[23] = 1
+   |     ^^^^^^^^^^^^^^^^^^
+   = note: the pointer `text.text` is in the same place, so this could make a pointer out of a number
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: only C can change `padding` in the union `event`
+  --> main.kr:62:27
+   |
+62 |     for one in &mut all { one.padding.swap(0, 17) }
+   |                           ^^^^^^^^^^^^^^^^^^^^^^^
+   = note: the pointer `text.text` is in the same place, so this could make a pointer out of a number
+   = help: write a small C function that changes it, in a file that `sources` in `[c]` inside `kraken.toml` names
+

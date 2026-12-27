@@ -10134,6 +10134,17 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             let why = format!("`{old}` has to keep this name, because C has it with this name");
             assert_eq!(reply.get("error").get("message").as_str(), Some(&why[..]), "{marked}");
         }
+        // A union, and structs with more fields in C.
+        let block_with_more = "extern \"C\" from \"a.h\" {\n    struct Key { key: i32, down: bool, .. }\n    union Event { kind: u32, key: Key, .. }\n}\n";
+        let program = |rest: &str| format!("{block_with_more}fn f(e: &Event) -> i32 {{\n    print(e.kind)\n    {rest}\n}}\nfn main() {{ print(f(&Event(..))) }}\n");
+        let members = labels(&program("return e.|"));
+        assert!(["kind", "key"].iter().all(|name| members.contains(&name.to_string())), "{members:?}");
+        assert!(hover(&program("return e.key.ke|y")).contains("key: i32"));
+        assert!(hover(&program("return Eve|nt(kind: 1).key.key")).contains("union Event"));
+        for right in ["return Event(kind: 1).key.key|", "return Key(key: 1, ..).key|", "return Event(key: Key(..)).key.key|"] {
+            let sent = open(&program(right)).2;
+            assert_eq!(sent[0].get("params").get("diagnostics").to_string(), "[]", "{right}");
+        }
         // The names of parameters are only for Kraken.
         let marked = block.replace("(r:", "(|r:") + "fn main() {}\n";
         assert!(ask(&marked, "rename", vec![("newName", "rect".into())]).get("error").is_null());
