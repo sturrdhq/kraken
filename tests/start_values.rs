@@ -135,7 +135,8 @@ fn only_numbers_with_gaps_start_without_a_value() {
 fn nothing_is_done_for_an_error_that_does_not_come() {
     let dir = TempDir::new("good_way");
     let c = c_code(&dir.0, include_str!("start_values/results.kr"));
-    let step = c.split("\nKR_UNUSED static KrRes_i64__str kr_fn_step(int64_t v0) {\n").nth(1).expect("has the function");
+    let step =
+        c.split("\nKR_UNUSED static KrRes_i64__str kr_fn_step(int64_t v0) {\n").nth(1).expect("has the function");
     let step = step.split("\n}\n").next().unwrap();
     let start: Vec<&str> = step.lines().take_while(|line| line.starts_with("    KR_UNUSED ")).collect();
     let of_an_error = |line: &&&str| line.contains(" KrStr ") || line.contains("KrRes_i64__str");
