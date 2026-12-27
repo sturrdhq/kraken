@@ -616,3 +616,32 @@ fn main() {
     both(&f, || f = half)
 }
 //> cannot reassign `f` while it is borrowed
+
+=== a_return_in_a_closure_does_not_end_the_loop
+fn call(f: &mut fn() -> int) -> int { return f() }
+
+fn main() {
+    let mut words = [str("a"), str("b")]
+    for w in words {
+        call(|| {
+            words.clear()
+            return 1
+        })
+        print(w)
+    }
+}
+//> cannot clear `words` while it is borrowed
+
+=== a_return_in_a_closure_does_not_end_the_loop_over_copies
+fn call(f: &mut fn() -> int) -> int { return f() }
+
+fn main() {
+    let mut xs = [1, 2, 3]
+    for x in xs {
+        print(call(|| {
+            xs.push(x)
+            return x
+        }))
+    }
+}
+//> cannot push into `xs` while it is borrowed

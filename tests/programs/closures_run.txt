@@ -785,3 +785,20 @@ fn main() {
     )
 }
 //> 2 2 12 21 2 1
+
+=== a_return_ends_a_loop_in_the_closure
+fn call(f: &mut fn() -> int) -> int { return f() }
+
+fn main() {
+    let mut words = [str("a"), str("b")]
+    print(call(|| {
+        for w in words {
+            if w == "b" {
+                words.clear()
+                return 1
+            }
+        }
+        return 2
+    }), words)
+}
+//> 1 []
