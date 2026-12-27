@@ -1,0 +1,90 @@
+# Linter
+
+`kraken lint` shows all [errors](ref-compiler-errors.md) of a program, and warns about code that is allowed but probably wrong or untidy.
+
+## Use it
+
+```sh
+kraken lint          # the whole project
+kraken lint --fix    # repair what is safe to repair
+```
+
+`--fix` only makes changes that keep the program the same, such as removing an import that isn't used. Editors show the same warnings while you type, and offer more repairs.
+
+## Turn a warning off
+
+Write its name in a comment on the same line, or on the line above:
+
+```kraken
+fn main() {
+    let count = 1 // lint: allow(unused-variable)
+}
+```
+
+For something that isn't used on purpose, a name that starts with `_` does the same.
+
+## Rules
+
+### unused-variable
+
+A variable or parameter that nothing reads. Remove it, or start its name with `_`.
+
+### unused-function
+
+A private function or method that nothing calls. A test counts as a use.
+
+### unused-constant
+
+A private constant that nothing uses.
+
+### unused-import
+
+An import that nothing in the file uses. `--fix` removes it.
+
+### unused-mut
+
+A `let mut` for something that never changes. `--fix` removes the `mut`.
+
+### unused-type-parameter
+
+A type parameter that appears nowhere in the function or type.
+
+### naming
+
+A name in another [style](ref-syntax.md#names): `like_this` for variables and functions, `LikeThis` for types, `LIKE_THIS` for constants.
+
+### unreachable-code
+
+Code that can never run, such as after a `return`.
+
+### constant-condition
+
+A condition that is always true or always false. `while true` is fine.
+
+### bool-compare
+
+`x == true` or `x == false`. Write `x` or `!x`.
+
+### self-compare
+
+A comparison of something with itself.
+
+### self-assign
+
+`x = x`, which does nothing.
+
+### duplicate-arm
+
+An arm of a [`when`](ref-when.md) that never runs, because an earlier one covers it.
+
+### divide-by-zero
+
+A division by a literal zero.
+
+### split-character
+
+A range such as `text[i..i + 1]` that can cut a character with several bytes in half, which is a [panic](ref-panics.md). Use [`slice`](ref-text.md#slice).
+
+### closes-right-away
+
+A value that [closes itself](ref-closing.md) and is held by no variable, so it closes at once. Write `let _guard = ...` to keep it.

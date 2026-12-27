@@ -1,0 +1,395 @@
+// Mistakes in an own `string`, each with its messages after `//>`.
+
+=== what_an_impl_can_not_be
+--- main.kr
+struct Point { x: int }
+
+impl Debug for int {
+    fn string(&self) -> str { return str("a number") }
+}
+
+impl Debug for str {
+    fn string(&self) -> str { return str("a text") }
+}
+
+impl Debug for Point {
+    fn string(&self) -> &str { return "a point" }
+}
+
+struct Empty {}
+
+impl Debug for Empty {}
+
+fn main() { print(1, Point(x: 1), Empty()) }
+//> main.kr:3:1 `i64` already has the trait `Debug`
+//> main.kr:7:1 `str` already has the trait `Debug`
+//> main.kr:17:1 `string` of the trait `Debug` is missing in this `impl`
+//> main.kr:12:25 `string` doesn't fit the trait `Debug`: it gives `&str`, but the trait says `str`
+
+=== a_text_without_an_end
+--- main.kr
+struct Point { x: int, y: int }
+
+impl Debug for Point {
+    fn string(&self) -> str { return f"{self} {self.x}" }
+}
+
+struct Other { p: int }
+
+impl Debug for Other {
+    fn string(&self) -> str {
+        print(self)
+        return f"{self.p}"
+    }
+}
+
+fn main() { print(Point(x: 1, y: 2), Other(p: 1)) }
+//> main.kr:4:41 `string` shows `self`, so it calls itself forever
+//> main.kr:11:15 `string` shows `self`, so it calls itself forever
+
+=== what_has_no_text
+--- main.kr
+fn show[T: Debug](x: &T) -> str { return x.string() }
+
+fn main() {
+    let maybe: int? = 3
+    print(f"{maybe}")
+    print(maybe.string())
+    print(show(&maybe))
+    print(5.string(1))
+    let f: fn(&int) -> str = Debug.string
+}
+//> main.kr:5:14 cannot format `i64?` in formatted text
+//> main.kr:6:17 cannot call `.string()` on optional value `maybe`
+//> main.kr:7:11 `i64?` doesn't have the trait `Debug`
+//> main.kr:8:11 `.string()` takes no arguments
+//> main.kr:9:36 `i64` has no function of its own for this
+
+=== used_after_it_is_gone
+--- main.kr
+struct View { text: &str }
+
+impl Debug for View {
+    fn string(&self) -> str { return f"{self.text}" }
+}
+
+fn take(v: str) { print(v) }
+
+fn main() {
+    let text = str("abc")
+    let v = View(text: &text)
+    take(text)
+    print(v)
+    let mut out = str("abc")
+    let inside = View(text: &out)
+    out.push_str(f"{inside}")
+    print(inside.string())
+}
+//> main.kr:12:10 cannot move `text` while it is borrowed
+//> main.kr:16:5 cannot mutably borrow `out` while it is borrowed
+
+=== only_the_library_shows_items
+--- main.kr
+import { show } from "std/traits"
+
+fn main() { show("a") }
+//> main.kr:1:10 `show` can only be used in the standard library
+
+=== an_own_string_that_is_something_else
+--- main.kr
+struct Own { n: int
+
+    fn string(&self) -> int { return self.n * 2 }
+}
+
+fn helper[U](x: &U) { print(x.string()) }
+
+fn text[T: Debug](x: &T) { helper(x) }
+
+fn main() { text(&Own(n: 1)) }
+//> main.kr:10:13 `helper` uses the own `string` of `Own`, not the one of `Debug`
+
+=== a_string_that_needs_more_than_the_limit_says
+--- main.kr
+trait Named { fn name(&self) -> str }
+
+struct Dog { n: int
+
+    fn bark(&self) -> int { return self.n }
+}
+
+impl Named for Dog { fn name(&self) -> str { return str("dog") } }
+
+struct Pair[A] { a: A
+
+    fn equals(&self, other: &Pair[A]) -> bool { return self.a.bark() == other.a.bark() }
+}
+
+struct Shown[A] { a: A }
+
+impl Debug for Shown[A] {
+    fn string(&self) -> str { return f"{self.a.bark()}" }
+}
+
+fn same[T: Named](x: &Pair[T], y: &Pair[T]) -> bool { return *x == *y }
+
+fn shows[T: Named](x: &Shown[T]) { print(x) }
+
+fn text[T: Named](x: &Shown[T]) -> usize { return f"{[x]}".len() }
+
+fn by_hand[T: Named](x: &Shown[T]) -> str { return x.string() }
+
+fn by_trait[T: Debug](x: &T) -> str { return x.string() }
+
+fn calls[T: Named](x: &Shown[T]) -> str { return by_trait(x) }
+
+fn main() {
+    print(same(&Pair(a: Dog(n: 7)), &Pair(a: Dog(n: 7))))
+    let x = Shown(a: Dog(n: 7))
+    shows(&x)
+    print(text(&x), by_hand(&x), calls(&x))
+}
+//> main.kr:21:62 `Pair.equals` uses `bark`, which `Named` doesn't have
+//> main.kr:23:42 `Shown.string` uses `bark`, which `Named` doesn't have
+//> main.kr:25:54 `Shown.string` uses `bark`, which `Named` doesn't have
+//> main.kr:27:54 `Shown.string` uses `bark`, which `Named` doesn't have
+//> main.kr:31:50 `Shown.string` uses `bark`, which `Named` doesn't have
+
+=== an_own_name_in_an_equals
+--- main.kr
+trait Named { fn name(&self) -> str }
+
+struct Dog { n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog { fn name(&self) -> str { return str("dog") } }
+
+fn helper[U](x: &U) { print(x.name()) }
+
+struct Pair[A] { a: A
+
+    fn equals(&self, other: &Pair[A]) -> bool {
+        helper(&self.a)
+        return true
+    }
+}
+
+struct Shown[A] { a: A }
+
+impl Debug for Shown[A] {
+    fn string(&self) -> str {
+        helper(&self.a)
+        return str("shown")
+    }
+}
+
+fn same[T: Named](x: &Pair[T], y: &Pair[T]) -> bool { return *x == *y }
+
+fn shows[T: Named](x: &Shown[T]) { print(x) }
+
+fn text[T: Named](x: &Shown[T]) -> usize { return f"{[x]}".len() }
+
+fn main() {
+    print(same(&Pair(a: Dog(n: 7)), &Pair(a: Dog(n: 7))))
+}
+//> main.kr:36:11 `helper` uses the own `name` of `Dog`, not the one of `Named`
+
+=== an_own_name_in_a_string
+--- main.kr
+trait Named { fn name(&self) -> str }
+
+struct Dog { n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog { fn name(&self) -> str { return str("dog") } }
+
+fn helper[U](x: &U) { print(x.name()) }
+
+struct Pair[A] { a: A
+
+    fn equals(&self, other: &Pair[A]) -> bool {
+        helper(&self.a)
+        return true
+    }
+}
+
+struct Shown[A] { a: A }
+
+impl Debug for Shown[A] {
+    fn string(&self) -> str {
+        helper(&self.a)
+        return str("shown")
+    }
+}
+
+fn same[T: Named](x: &Pair[T], y: &Pair[T]) -> bool { return *x == *y }
+
+fn shows[T: Named](x: &Shown[T]) { print(x) }
+
+fn text[T: Named](x: &Shown[T]) -> usize { return f"{[x]}".len() }
+
+fn main() {
+    shows(&Shown(a: Dog(n: 7)))
+}
+//> main.kr:36:5 `helper` uses the own `name` of `Dog`, not the one of `Named`
+
+=== an_own_name_in_an_f_text
+--- main.kr
+trait Named { fn name(&self) -> str }
+
+struct Dog { n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog { fn name(&self) -> str { return str("dog") } }
+
+fn helper[U](x: &U) { print(x.name()) }
+
+struct Pair[A] { a: A
+
+    fn equals(&self, other: &Pair[A]) -> bool {
+        helper(&self.a)
+        return true
+    }
+}
+
+struct Shown[A] { a: A }
+
+impl Debug for Shown[A] {
+    fn string(&self) -> str {
+        helper(&self.a)
+        return str("shown")
+    }
+}
+
+fn same[T: Named](x: &Pair[T], y: &Pair[T]) -> bool { return *x == *y }
+
+fn shows[T: Named](x: &Shown[T]) { print(x) }
+
+fn text[T: Named](x: &Shown[T]) -> usize { return f"{[x]}".len() }
+
+fn main() {
+    print(text(&Shown(a: Dog(n: 7))))
+}
+//> main.kr:36:11 `helper` uses the own `name` of `Dog`, not the one of `Named`
+
+=== show_outside_of_a_string
+--- main.kr
+import { Set } from "collections"
+
+fn main() {
+    print(Set(first: 1).text())
+}
+--- collections/set.kr
+import { show, shown } from "std/traits"
+
+pub struct Set {
+    pub first: int
+
+    pub fn text(&self) -> str {
+        show("a")
+        return shown()
+    }
+}
+//> collections/set.kr:7:9 this can only be used in the `string` of an `impl Debug`
+//> collections/set.kr:8:16 this can only be used in the `string` of an `impl Debug`
+
+=== the_text_of_the_language_in_a_helper
+--- main.kr
+trait Named { fn string(&self) -> str }
+
+impl Named for int { fn string(&self) -> str { return str("a number") } }
+
+struct Dog { n: int }
+
+impl Named for Dog { fn string(&self) -> str { return str("a dog") } }
+
+struct Shut[T] {
+    v: T
+
+    auto fn close(self) { print("closing", self.v.string()) }
+}
+
+fn helper[T](x: &T) { print(x.string()) }
+
+fn all[T: Named](x: &T) { helper(x) }
+
+fn shown[T: Debug](x: &T) { helper(x) }
+
+fn closed[T: Named](x: T) { let _s = Shut(v: x) }
+
+fn main() {
+    all(&5)
+    closed(5)
+    shown(&Dog(n: 1))
+    // These two are the same function.
+    all(&Dog(n: 1))
+    shown(&5)
+}
+//> main.kr:24:5 `helper` uses the `string` of `Debug`, not the one of `Named`
+//> main.kr:25:5 `Shut.close` uses the `string` of `Debug`, not the one of `Named`
+//> main.kr:26:5 `helper` uses the `string` of `Named`, not the one of `Debug`
+
+=== another_trait_or_a_field_in_a_helper
+--- main.kr
+import "far"
+
+trait Mine {
+    fn name(&self) -> str
+    fn make() -> int
+}
+
+struct Dog { n: int }
+
+impl Mine for Dog {
+    fn name(&self) -> str { return str("mine") }
+
+    fn make() -> int { return 1 }
+}
+
+impl far.Other for Dog {
+    fn name(&self) -> str { return str("other") }
+
+    fn make() -> int { return 2 }
+}
+
+struct Cat { pub name: fn() -> str }
+
+fn field() -> str { return str("a field") }
+
+impl Mine for Cat {
+    fn name(&self) -> str { return str("mine") }
+
+    fn make() -> int { return 3 }
+}
+
+fn all[T: Mine](x: &T) { far.show(x) }
+
+fn make[T: Mine](_x: &T) -> int { return far.make[T]() }
+
+fn others[T: far.Other](x: &T) { far.show(x) }
+
+fn main() {
+    all(&Dog(n: 1))
+    print(make(&Dog(n: 1)))
+    all(&Cat(name: field))
+    // This one is right.
+    others(&Dog(n: 1))
+}
+--- far/far.kr
+pub trait Other {
+    fn name(&self) -> str
+    fn make() -> int
+}
+
+pub fn show[T](x: &T) { print(x.name()) }
+
+pub fn make[T]() -> int { return T.make() }
+//> main.kr:39:5 `show` uses the `name` of `Other`, not the one of `Mine`
+//> main.kr:40:11 `make` uses the `make` of `Other`, not the one of `Mine`
+//> main.kr:41:5 `show` uses the field `name` of `Cat`, not the one of `Mine`

@@ -31,10 +31,12 @@
 #include <grp.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
+#include <linux/futex.h>
 #include <linux/landlock.h>
 #include <linux/openat2.h>
 #include <linux/seccomp.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -42,7 +44,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -63,10 +67,11 @@ typedef struct Limits {
 } Limits;
 
 /* Linux counts a user's processes on the whole machine, so a second container
- * that uses the same UIDs adds to the count. The run stage does not need this
- * limit, because it cannot start a process at all. */
+ * that uses the same UIDs adds to the count. The run stage can only start threads.
+ * Each task and thread of Kraken has 8 MiB of address space for its stack, and only
+ * uses the memory that it touches. Two jobs together still fit into 1 GiB. */
 static const Limits COMPILE = {10, 8, 1024 * MIB, 32, 32 * MIB, 128, 64 * 1024};
-static const Limits RUN = {5, 3, 256 * MIB, 0, 0, 16, 256 * 1024};
+static const Limits RUN = {5, 3, 384 * MIB, 64, 0, 16, 256 * 1024};
 /* The formatted code can be larger than the code, because of the spaces in front of the lines. */
 static const Limits FORMAT = {5, 3, 1024 * MIB, 32, 0, 16, 1024 * 1024};
 
@@ -166,17 +171,17 @@ static void limit_files(Stage stage, const char* dir) {
 #endif
 
 /* A compiled Kraken program may make only these. There is nothing here to start
- * a process or a thread, or to use the network. When Kraken gets `spawn`, this
- * list needs `clone`, limited to threads, and RUN.processes needs a value. */
+ * a process or to use the network. `limit_calls` also allows three calls in one form only:
+ * `clone` for a thread, `futex` for waiting, and `execve` for the start of the program. */
 static const int RUN_ALLOWED[] = {
     SYS_read, SYS_write, SYS_readv, SYS_writev, SYS_pread64, SYS_lseek, SYS_close,
     SYS_openat, SYS_fstat, SYS_newfstatat, SYS_faccessat,
     SYS_mmap, SYS_munmap, SYS_mprotect, SYS_mremap, SYS_madvise, SYS_brk,
     SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_sigaltstack,
-    SYS_futex, SYS_set_tid_address, SYS_set_robust_list, SYS_rseq,
+    SYS_sched_yield, SYS_set_tid_address, SYS_set_robust_list, SYS_rseq,
     SYS_getpid, SYS_gettid, SYS_tgkill, SYS_prlimit64, SYS_getrandom,
     SYS_clock_gettime, SYS_clock_nanosleep, SYS_nanosleep, SYS_restart_syscall,
-    SYS_execve, SYS_exit, SYS_exit_group,
+    SYS_exit, SYS_exit_group,
 #if defined(__x86_64__)
     SYS_arch_prctl, SYS_access,
 #endif
@@ -196,16 +201,43 @@ static const int COMPILE_REFUSED[] = {
     SYS_memfd_create,
 };
 
+/* What `pthread_create` asks for: another thread of the same process. Without one of
+ * these it would be a new process, and with another one it could get a new namespace. */
+#define NEW_THREAD                                                                       \
+    (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM |  \
+     CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID)
+
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
-static void limit_calls(bool compile) {
+/* Puts the path of the program at an address that nobody can guess, for the rule about `execve`. */
+static const char* hidden(const char* path) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t len = strlen(path) + 1;
+    if (len > page) child_fail(path);
+    for (int i = 0; i < 100; i++) {
+        uint64_t r[2];
+        if (getrandom(r, sizeof(r), 0) != (ssize_t)sizeof(r)) child_fail("getrandom");
+        /* Programs have 47 bits of addresses, or more. */
+        uint64_t at = (r[0] & ((1ull << 46) - 1)) / page * page;
+        if (at < 1ull << 32) continue;
+        void* got = mmap((void*)(uintptr_t)at, page, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (got == MAP_FAILED) continue;
+        if (got != (void*)(uintptr_t)at) child_fail("mmap");
+        return memcpy((char*)got + r[1] % (page - len + 1), path, len);
+    }
+    child_fail("no free address");
+}
+
+/* `start` is the path that the run stage starts, at the address that `execve` gets. */
+static void limit_calls(bool compile, const char* start) {
     const int* list = compile ? COMPILE_REFUSED : RUN_ALLOWED;
     size_t n = compile ? COUNT(COMPILE_REFUSED) : COUNT(RUN_ALLOWED);
     uint32_t refuse = SECCOMP_RET_ERRNO | EPERM;
     uint32_t listed = compile ? refuse : SECCOMP_RET_ALLOW;
     uint32_t others = compile ? SECCOMP_RET_ALLOW : refuse;
 
-    struct sock_filter code[2 * COUNT(RUN_ALLOWED) + 2 * COUNT(COMPILE_REFUSED) + 16];
+    struct sock_filter code[2 * COUNT(RUN_ALLOWED) + 2 * COUNT(COMPILE_REFUSED) + 40];
     unsigned short len = 0;
 #define EMIT(op, value, yes, no) \
     code[len++] = (struct sock_filter)BPF_JUMP((op), (value), (yes), (no))
@@ -222,6 +254,37 @@ static void limit_calls(bool compile) {
         /* The C library asks if its output is a terminal. It never is. */
         EMIT(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 0, 1);
         EMIT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOTTY, 0, 0);
+        /* This has its flags in memory, where they cannot be checked. The C library then uses `clone`. */
+        EMIT(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1);
+        EMIT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS, 0, 0);
+        /* The program starts with this `execve`, and can never use it again: it has a new address
+         * space then, and does not know the address. A thread that starts the program again would
+         * outlive a sandbox that was killed, because Linux forgets PR_SET_PDEATHSIG for a thread.
+         * And the arguments of `execve` need memory that RLIMIT_AS does not count. */
+        const struct { uint32_t call; uint64_t value; } only[] = {
+            {SYS_clone, NEW_THREAD},
+            {SYS_execve, (uint64_t)(uintptr_t)start},
+        };
+        for (size_t i = 0; i < COUNT(only); i++) {
+            EMIT(BPF_JMP | BPF_JEQ | BPF_K, only[i].call, 0, 6);
+            /* The lower half first: it is longer, so the time of a refused call tells nothing useful. */
+            EMIT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]), 0, 0);
+            EMIT(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)only[i].value, 0, 3);
+            EMIT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]) + 4, 0, 0);
+            EMIT(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(only[i].value >> 32), 0, 1);
+            EMIT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW, 0, 0);
+            EMIT(BPF_RET | BPF_K, refuse, 0, 0);
+        }
+        /* Only waiting and waking up. The other kinds had several holes in Linux. */
+        EMIT(BPF_JMP | BPF_JEQ | BPF_K, SYS_futex, 0, 8);
+        EMIT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]), 0, 0);
+        EMIT(BPF_ALU | BPF_AND | BPF_K, ~(uint32_t)(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME), 0, 0);
+        EMIT(BPF_JMP | BPF_JEQ | BPF_K, FUTEX_WAIT, 3, 0);
+        EMIT(BPF_JMP | BPF_JEQ | BPF_K, FUTEX_WAKE, 2, 0);
+        EMIT(BPF_JMP | BPF_JEQ | BPF_K, FUTEX_WAIT_BITSET, 1, 0);
+        EMIT(BPF_JMP | BPF_JEQ | BPF_K, FUTEX_WAKE_BITSET, 0, 1);
+        EMIT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW, 0, 0);
+        EMIT(BPF_RET | BPF_K, refuse, 0, 0);
     }
     for (size_t i = 0; i < n; i++) {
         EMIT(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)list[i], 0, 1);
@@ -277,13 +340,24 @@ static _Noreturn void child(Stage stage, const Limits* l, const char* dir, uid_t
     limit(RLIMIT_MEMLOCK, 0);
     limit(RLIMIT_MSGQUEUE, 0);
 
+    /* Linux shares the processor by thread, and a job can have many. So all of them together get
+     * about as much as one thread of the server. The job cannot undo this. All stages have the
+     * same priority, so a job that compiles doesn't take the processor from one that runs. */
+    if (setpriority(PRIO_PROCESS, 0, 19) != 0) child_fail("setpriority");
+
     become(uid);
     /* After the user change, which would undo it. */
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) child_fail("PR_SET_PDEATHSIG");
     if (getppid() != parent) _exit(125); /* it ended before the line above */
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) child_fail("PR_SET_NO_NEW_PRIVS");
     limit_files(stage, dir);
-    limit_calls(stage != TO_RUN);
+    const char* start = "";
+    if (stage == TO_RUN) {
+        char program[4096];
+        snprintf(program, sizeof(program), "%s/main", dir);
+        start = hidden(program);
+    }
+    limit_calls(stage != TO_RUN, start);
 
     if (stage == TO_FORMAT) {
         char* env[] = {NULL};
@@ -296,11 +370,10 @@ static _Noreturn void child(Stage stage, const Limits* l, const char* dir, uid_t
         char* args[] = {"kraken", "build", "main.kr", "-o", "main", NULL};
         execve("/usr/local/bin/kraken", args, env);
     } else {
-        char program[4096];
-        snprintf(program, sizeof(program), "%s/main", dir);
-        char* env[] = {NULL};
+        /* The C library would reserve 64 MiB of address space for each thread that allocates. */
+        char* env[] = {"MALLOC_ARENA_MAX=1", NULL};
         char* args[] = {"main", NULL};
-        execve(program, args, env);
+        execve(start, args, env);
     }
     child_fail("could not start");
 }

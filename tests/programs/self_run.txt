@@ -501,3 +501,48 @@ fn main() {
     print(bag.n, both(&bag), bag.twice_three())
 }
 //> 40 86 86
+
+=== a_value_that_points_into_a_field_behind_a_pointer
+struct H { a: [int], b: [int] }
+
+struct Part { b: &mut [int] }
+
+struct Own { n: int }
+
+trait Make {
+    fn made(h: &mut H) -> Self from h.b
+
+    fn used(&mut self) -> usize
+}
+
+impl Make for Part {
+    fn made(h: &mut H) -> Self from h.b { return Self(b: &mut h.b) }
+
+    fn used(&mut self) -> usize {
+        self.b.push(2)
+        return self.b.len()
+    }
+}
+
+impl Make for Own {
+    fn made(h: &mut H) -> Self { return Self(n: h.b[0]) }
+
+    fn used(&mut self) -> usize { return self.n as usize }
+}
+
+fn both[T: Make](h: &mut H) -> usize {
+    let mut made = T.made(h)
+    h.a.push(4)
+    return made.used() + h.a.len()
+}
+
+fn first[T](h: &mut H, x: T) -> T from h.b, x {
+    h.b.push(9)
+    return x
+}
+
+fn main() {
+    let mut h = H(a: [], b: [1])
+    print(both[Part](&mut h), both[Own](&mut h), first(&mut h, "x"), h.b)
+}
+//> 3 3 x [1, 2, 9]

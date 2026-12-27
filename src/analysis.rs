@@ -12,7 +12,7 @@ use std::fmt;
 use crate::ast::*;
 use crate::checker::{bracket_types, fits_several_types, has_only_quoted, is_name_of, json_functions_of};
 use crate::lint::{Fix, Lint, Severity};
-use crate::modules::{LoadedFile, Project};
+use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::span::Span;
 use crate::types::built_in_members;
 
@@ -54,6 +54,8 @@ pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 5] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum On {
     Any,
+    /// Everything that can't be `none`.
+    Value,
     Text,
     List,
     TextList,
@@ -689,6 +691,13 @@ pub const METHODS: &[Method] = &[
         false,
         "Makes a separate copy.",
     ),
+    method(
+        On::Value,
+        "string",
+        "string() -> str",
+        false,
+        "The text that `print` and `f\"{value}\"` show for this value.",
+    ),
 ];
 
 /// The built-in methods that can be called on something of this type. A module and the name of a type
@@ -716,6 +725,7 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
         Some(m.on) == on
             || (is_text_list && m.on == On::TextList)
             || (is_value && m.on == On::Any)
+            || (is_value && m.on == On::Value && on != Some(On::Optional))
             || (m.on == On::Int && matches!(on, Some(On::SignedInt | On::UnsignedInt)))
     };
     METHODS.iter().filter(fits)
@@ -2592,6 +2602,7 @@ impl Walker {
                 }
             }
         }
+        self.know_language_traits(files);
         for &id in &ids {
             let shown = self.shown(id);
             let symbol = &mut self.symbols[id];
@@ -2646,10 +2657,32 @@ impl Walker {
         }
     }
 
+    /// Every file knows the traits of the language, such as `Debug`, if it has nothing else with that name.
+    fn know_language_traits(&mut self, files: &[File]) {
+        let Some(module) = self.paths.iter().position(|path| path == LANGUAGE_MODULE) else {
+            return;
+        };
+        for name in LANGUAGE_TRAITS {
+            let Some(&id) = self.modules[module].get(name) else {
+                continue;
+            };
+            for (file, imported) in files.iter().zip(&mut self.imported) {
+                if !self.modules[file.module].contains_key(name) {
+                    imported.entry(name.to_string()).or_insert(id);
+                }
+            }
+        }
+    }
+
     /// How the open file writes the name of an item.
     fn shown(&self, id: SymbolId) -> String {
         let Symbol { name, module, .. } = &self.symbols[id];
-        if *module == 0 {
+        if *module == 0
+            || self
+                .paths
+                .get(*module)
+                .is_some_and(|path| path == LANGUAGE_MODULE)
+        {
             return name.clone();
         }
         // The open file is declared first, so its imports come before every other symbol.
@@ -6158,6 +6191,7 @@ impl Walker {
         }
         match (method.name.as_str(), target) {
             ("copy", _) => ty.copied(),
+            ("string", _) => Ty::named("str"),
             ("len", _) => Ty::named("usize"),
             ("push" | "push_str" | "swap" | "reserve", _) => Ty::Void,
             ("insert" | "append" | "extend" | "truncate" | "clear" | "reverse", Ty::List(_)) => {

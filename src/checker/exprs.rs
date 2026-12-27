@@ -1052,7 +1052,7 @@ impl<'a> FnChecker<'a> {
                         return ExprInfo::error();
                     }
                     for owner in compared.by_equals {
-                        self.use_equals(&owner, span);
+                        self.use_by_itself(&owner, "equals", span);
                     }
                 }
                 ExprInfo::primitive(Type::Bool)

@@ -130,16 +130,16 @@ pub struct Website[S] {
     }
 
     fn run(&self, state: &S, request: &Request, visitor: &str) -> Response {
-        let json = read_json(request) else answer { return answer }
-        let program = read_program(&json) else answer { return answer }
+        let sent = read_sent(request) else answer { return answer }
+        let program = read_program(sent) else answer { return answer }
         return ran_answer(
             self.hooks.run(state, &program, visitor) else err { return trouble_answer(err) },
         )
     }
 
     fn format(&self, state: &S, request: &Request, visitor: &str) -> Response {
-        let json = read_json(request) else answer { return answer }
-        let program = read_program(&json) else answer { return answer }
+        let sent = read_sent(request) else answer { return answer }
+        let program = read_program(sent) else answer { return answer }
         return formatted_answer(
             self.hooks.format(state, &program, visitor) else err { return trouble_answer(err) },
         )
@@ -147,10 +147,9 @@ pub struct Website[S] {
 
     /// Saves a temporary snippet for `ttl` seconds (default 3 hours, min 60s, max 24 hours).
     fn save(&self, state: &S, request: &Request, visitor: &str) -> Response {
-        let json = read_json(request) else answer { return answer }
-        let program = read_program(&json) else answer { return answer }
-        let default = Json.Num(DEFAULT_TTL_SECONDS as float)
-        let ttl = (json.get("ttl") else &default).as_int() else 0
+        let sent = read_sent(request) else answer { return answer }
+        let ttl = sent.ttl else DEFAULT_TTL_SECONDS
+        let program = read_program(sent) else answer { return answer }
         if ttl < MIN_TTL_SECONDS || ttl > MAX_TTL_SECONDS {
             return api_error(
                 Status.BadRequest,
