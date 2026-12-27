@@ -803,12 +803,11 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The function behind `AppError.from(error)` if the type has several. The argument says which one it is.
-    pub(super) fn from_for(&mut self, owner: &str, name: &Ident, args: &'a [CallArg]) -> Option<Option<ByTrait>> {
+    pub(super) fn which_from(&mut self, owner: &str, name: &Ident, args: &'a [CallArg]) -> Option<Option<ByTrait>> {
         let ([arg], FROM_FN) = (args, name.name.as_str()) else { return None };
         let known = self.registry.impls.get(self.registry.declared_name(owner))?;
-        if known.with_function(FROM_FN).filter(|i| i.of_trait.starts_with(FROM)).nth(1).is_none() {
-            return None;
-        }
+        // With only one, there is nothing to decide.
+        known.with_function(FROM_FN).filter(|i| i.of_trait.starts_with(FROM)).nth(1)?;
         let (ty, _) = self.type_of(&arg.value);
         let to = Type::Struct(owner.to_string());
         let Conversion::From { function, of_trait, .. } = self.registry.conversion(&ty, &to)? else { return None };
