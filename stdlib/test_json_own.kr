@@ -2,7 +2,17 @@
 // value, and `Set`, `Deque` and `BTreeMap` from the library.
 import "std/json"
 import { BTreeMap, Deque, Set } from "std/collections"
-import { Codable, Decodable, Encodable, Field, Items, Json, ListOf, Members, ObjectOf } from "std/json"
+import {
+    Codable,
+    Decodable,
+    Encodable,
+    Field,
+    Items,
+    Json,
+    ListOf,
+    Members,
+    ObjectOf,
+} from "std/json"
 
 /// A date is a text such as "2026-12-26".
 struct Date { year: int, month: int, day: int }
@@ -44,6 +54,7 @@ fn go[T](text: &str) {
 }
 
 struct User { name: str, born: Date, last: Date?, all: [Date], by: [str: Date] }
+
 struct Team { users: [User] }
 
 fn dates() {
@@ -53,15 +64,19 @@ fn dates() {
     go[Date]("null")
     go[Date](" \"soon\"")
     let right = "\"name\": \"a\", \"born\": \"1990-01-02\""
-    go[Team](f"{{\"users\": [{{{right}, \"last\": null, \"all\": [\"1991-01-02\"], \"by\": {{\"x\": \"1992-01-02\"}}}}]}}")
+    go[Team](
+        f"{{\"users\": [{{{right}, \"last\": null, \"all\": [\"1991-01-02\"], \"by\": {{\"x\": \"1992-01-02\"}}}}]}}",
+    )
     go[Team](f"{{\"users\": [{{{right}, \"all\": [\"1990-01-02\", \"\\u0041\"]}}]}}")
     go[Team](f"{{\"users\": [{{{right}, \"by\": {{\"x\": \"1992\"}}}}]}}")
     go[Team](f"{{\"users\": [{{{right}, \"last\": 7}}]}}")
 }
 
 struct Level { n: int }
+
 impl Codable for Level {
     fn encode(&self) -> int { return self.n }
+
     fn decode(n: int) -> Level fails str {
         if n < 0 { fail f"a level can't be {n}" }
         return Level(n: n)
@@ -72,10 +87,15 @@ enum Color {
     Red
     Green
 }
+
 impl Codable for Color {
     fn encode(&self) -> &str {
-        when self { Red { return "red" } Green { return "green" } }
+        when self {
+            Red { return "red" }
+            Green { return "green" }
+        }
     }
+
     fn decode(text: &str) -> Color fails str {
         when text {
             "red" { return Color.Red }
@@ -87,15 +107,29 @@ impl Codable for Color {
 
 /// A type that has itself in it.
 struct Forest { all: [Forest] }
+
 impl Codable for Forest {
     fn encode(&self) -> &[Forest] { return &self.all }
+
     fn decode(all: [Forest]) -> Forest { return Forest(all: all) }
 }
 
 /// Something else in JSON that has an own form too.
 struct Badge { color: Color, level: Level }
+
 impl Codable for Badge {
-    fn encode(&self) -> [Level] { return [Level(n: self.level.n), Level(n: when self.color { Red { 0 } Green { 1 } })] }
+    fn encode(&self) -> [Level] {
+        return [
+            Level(n: self.level.n),
+            Level(
+                n: when self.color {
+                    Red { 0 }
+                    Green { 1 }
+                },
+            ),
+        ]
+    }
+
     fn decode(two: [Level]) -> Badge fails str {
         if two.len() != 2 { fail str("a badge has two numbers") }
         return Badge(color: two[1].n == 0 ? Color.Red : Color.Green, level: Level(n: two[0].n))
@@ -104,17 +138,21 @@ impl Codable for Badge {
 
 /// Only with an actual type it is clear what it is.
 struct Wrap[T] { value: T }
+
 impl Codable for Wrap[T] {
     fn encode(&self) -> &T { return &self.value }
+
     fn decode(value: T) -> Wrap[T] { return Wrap(value: value) }
 }
 
 struct Log { text: str }
+
 impl Encodable for Log {
     fn encode(&self) -> Json { return Json.Array([Json.Str(self.text.copy()), Json.Null]) }
 }
 
 struct Port { number: int }
+
 impl Decodable for Port {
     // A number, or a text with a number.
     fn decode(value: Json) -> Port fails str {
@@ -126,10 +164,18 @@ impl Decodable for Port {
     }
 }
 
-struct Values { level: Level, colors: [Color], forest: Forest, badge: Badge?, wraps: [Wrap[Wrap[Level]?]] }
+struct Values {
+    level: Level
+    colors: [Color]
+    forest: Forest
+    badge: Badge?
+    wraps: [Wrap[Wrap[Level]?]]
+}
 
 fn values() {
-    go[Values]("{\"level\":3,\"colors\":[\"red\",\"green\"],\"forest\":[[],[[]]],\"badge\":[4,1],\"wraps\":[7,null]}")
+    go[Values](
+        "{\"level\":3,\"colors\":[\"red\",\"green\"],\"forest\":[[],[[]]],\"badge\":[4,1],\"wraps\":[7,null]}",
+    )
     go[Values]("{\"level\":-3}")
     go[Values]("{\"colors\":[\"red\",\"blue\"]}")
     go[Values]("{\"colors\":{}}")
@@ -139,7 +185,10 @@ fn values() {
     go[Values]("{\"wraps\":[1,-7]}")
     print(json.stringify(&[Log(text: str("a \"b\""))]))
     for text in ["80", "\"81\"", "\"x\"", "[]"] {
-        let port: Port = json.parse(text) else err { print("!", err.to_text()); continue }
+        let port: Port = json.parse(text) else err {
+            print("!", err.to_text())
+            continue
+        }
         print(port.number)
     }
 }
@@ -147,11 +196,15 @@ fn values() {
 /// At most three. The values go into it one after the other.
 struct Few[T] {
     all: [T]
+
     fn new() -> Few[T] { return Few(all: []) }
+
     fn is_empty(&self) -> bool { return self.all.is_empty() }
 }
+
 impl Codable for Few[T] {
     fn encode(&self) -> ListOf[&[T]] { return ListOf(&self.all) }
+
     fn decode(items: Items[T]) -> Few[T] fails str {
         let mut all: [T] = []
         for item in items {
@@ -164,8 +217,10 @@ impl Codable for Few[T] {
 
 /// Takes the first two, and leaves the rest.
 struct Two { all: [int] }
+
 impl Codable for Two {
     fn encode(&self) -> &[int] { return &self.all }
+
     fn decode(items: Items[int]) -> Two {
         let mut all: [int] = []
         for item in items {
@@ -178,18 +233,25 @@ impl Codable for Two {
 
 /// An object that keeps its order, and each name as often as it is there.
 struct Header { key: str, value: str }
+
 struct Headers { all: [Header] }
+
 struct HeadersIter {
     all: &[Header]
     at: usize
+
     fn next(&mut self) -> &Header? {
         if self.at == self.all.len() { return none }
         self.at += 1
         return &self.all[self.at - 1]
     }
 }
+
 impl Codable for Headers {
-    fn encode(&self) -> ObjectOf[HeadersIter] { return ObjectOf(HeadersIter(all: &self.all, at: 0)) }
+    fn encode(&self) -> ObjectOf[HeadersIter] {
+        return ObjectOf(HeadersIter(all: &self.all, at: 0))
+    }
+
     fn decode(members: Members[str, str]) -> Headers fails str {
         let mut all: [Header] = []
         for member in members {
@@ -202,18 +264,23 @@ impl Codable for Headers {
 
 /// The names are dates.
 struct Entry { key: Date, value: Level? }
+
 struct Plan { all: [Entry] }
+
 struct PlanIter {
     all: &[Entry]
     at: usize
+
     fn next(&mut self) -> &Entry? {
         if self.at == self.all.len() { return none }
         self.at += 1
         return &self.all[self.at - 1]
     }
 }
+
 impl Codable for Plan {
     fn encode(&self) -> ObjectOf[PlanIter] { return ObjectOf(PlanIter(all: &self.all, at: 0)) }
+
     fn decode(members: Members[Date, Level?]) -> Plan {
         let mut all: [Entry] = []
         for member in members { all.push(Entry(key: member.key, value: member.value)) }
@@ -224,7 +291,9 @@ impl Codable for Plan {
 struct Streams { few: Few[Level], two: Two, headers: Headers }
 
 fn streams() {
-    go[Streams]("{\"few\":[1,2],\"two\":[1,2,3,[{}]],\"headers\":{\"b\":\"1\",\"a\":\"2\",\"b\":\"3\"}}")
+    go[Streams](
+        "{\"few\":[1,2],\"two\":[1,2,3,[{}]],\"headers\":{\"b\":\"1\",\"a\":\"2\",\"b\":\"3\"}}",
+    )
     go[Streams]("{\"few\":[],\"two\":[],\"headers\":{}}")
     go[Few[int]]("[1,2,3,4]")
     go[Few[int]]("[1,x]")
@@ -245,9 +314,22 @@ fn streams() {
     go[Plan]("{\"2026-01-02\":-1}")
 }
 
-struct Row { id: int, tags: Set[str], last: Deque[int?], by: BTreeMap[str, [Level]], more: BTreeMap[u8, Deque[Date]]? }
+struct Row {
+    id: int
+    tags: Set[str]
+    last: Deque[int?]
+    by: BTreeMap[str, [Level]]
+    more: BTreeMap[u8, Deque[Date]]?
+}
 
-struct Short { tags: Set[int], last: Deque[int], by: BTreeMap[str, int], few: Few[int], maybe: Set[int]? }
+struct Short {
+    tags: Set[int]
+    last: Deque[int]
+    by: BTreeMap[str, int]
+    few: Few[int]
+    maybe: Set[int]?
+}
+
 impl Codable for Short {
     fn fields() -> [&str: [Field]] {
         return [
@@ -255,13 +337,15 @@ impl Codable for Short {
             "last": [Field.OmitEmpty, Field.Name("LAST")],
             "by": [Field.OmitEmpty],
             "few": [Field.OmitEmpty],
-            "maybe": [Field.OmitEmpty]
+            "maybe": [Field.OmitEmpty],
         ]
     }
 }
 
 fn collections() {
-    go[Row]("{\"id\":1,\"tags\":[\"a\",\"a\"],\"last\":[1,null,3],\"by\":{\"b\":[1],\"a\":[],\"\\u0063\":[2,3]},\"more\":{\"10\":[\"2026-01-02\"],\"9\":[]}}")
+    go[Row](
+        "{\"id\":1,\"tags\":[\"a\",\"a\"],\"last\":[1,null,3],\"by\":{\"b\":[1],\"a\":[],\"\\u0063\":[2,3]},\"more\":{\"10\":[\"2026-01-02\"],\"9\":[]}}",
+    )
     go[Row]("{\"id\":1,\"tags\":[],\"last\":[],\"by\":{}}")
     go[Row]("{\"tags\":[\"a\",7]}")
     go[Row]("{\"tags\":{}}")
@@ -279,10 +363,13 @@ fn collections() {
 /// Each value says when it is made and when it closes.
 struct Loud {
     name: str
+
     auto fn close(self) { print("  closes", self.name) }
 }
+
 impl Codable for Loud {
     fn encode(&self) -> &str { return &self.name }
+
     fn decode(text: &str) -> Loud fails str {
         if text == "bad" { fail str("this one is bad") }
         print("  makes", text)
@@ -292,6 +379,7 @@ impl Codable for Loud {
 
 /// Makes the second one, if there is one.
 struct Second { a: Loud }
+
 impl Decodable for Second {
     fn decode(items: Items[Loud]) -> Second fails str {
         let mut items = items
@@ -312,7 +400,9 @@ fn read[T](text: &str) {
 }
 
 fn closing() {
-    read[Louds]("{\"a\":\"1\",\"b\":\"2\",\"c\":[\"3\",\"4\"],\"d\":[\"5\",\"6\"],\"e\":{\"7\":\"7\",\"8\":\"8\"}}")
+    read[Louds](
+        "{\"a\":\"1\",\"b\":\"2\",\"c\":[\"3\",\"4\"],\"d\":[\"5\",\"6\"],\"e\":{\"7\":\"7\",\"8\":\"8\"}}",
+    )
     read[Louds]("{\"a\":\"1\",\"b\":\"2\",\"c\":[\"3\",\"4\"],\"d\":[\"5\",\"bad\"]}")
     read[Louds]("{\"d\":[\"5\"],\"e\":{\"7\":\"7\",\"7\":\"8\"}}")
     read[Louds]("{\"d\":[\"5\"],\"e\":{\"7\":\"7\",\"8\":\"bad\"}}")
