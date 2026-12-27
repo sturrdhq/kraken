@@ -556,17 +556,17 @@ impl Names<'_> {
         None
     }
 
-    /// True if this is a file of the standard library, also if somebody opened that file itself. It has no name of a
-    /// module then. A program with a `main` is never one.
+    /// True in the standard library, and in a copy of one of its modules, such as `collections/set.kr` next to a program.
+    /// Somebody can also open such a file itself.
     fn is_in_std(&self) -> bool {
-        let is_copy = || {
-            let file = &self.project.files[0].path;
-            let name = |path: &Path| path.file_name().and_then(|name| name.to_str()).map(String::from);
-            let (Some(own), Some(folder)) = (name(file), file.parent().and_then(name)) else { return false };
+        let module = &self.project.modules[self.module];
+        let name = |path: &Path| path.file_name().and_then(|name| name.to_str()).map(String::from);
+        let is_copy = |&file: &usize| {
+            let path = &self.project.files[file].path;
+            let (Some(own), Some(folder)) = (name(path), path.parent().and_then(name)) else { return false };
             stdlib::has_module(&folder) && stdlib::files(&folder).any(|(known, _)| known == own)
         };
-        self.project.modules[self.module].path.starts_with("std/")
-            || self.module == 0 && !self.items[0].contains_key("main") && is_copy()
+        module.path.starts_with("std/") || module.files.iter().all(is_copy)
     }
 
     // --- names ---

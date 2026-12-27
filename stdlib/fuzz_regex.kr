@@ -72,6 +72,29 @@ fn check(regex: &Regex, text: &str, all: &[Match]) {
     if joined != text || regex.replace_with(text, same) != text {
         print("split or replace_with is wrong")
     }
+    let mut at = 0usize
+    for found in regex.matches(text) {
+        if at >= all.len() || found.start != all[at].start || found.text() != all[at].text() {
+            print("matches is wrong")
+            break
+        }
+        for number in 1usize..12 {
+            if (found.group(number) else "-") != (all[at].group(number) else "-") {
+                print("matches has another group")
+            }
+        }
+        at += 1
+    }
+    if at != all.len() { print("matches has another number") }
+    at = 0
+    for part in regex.parts(text) {
+        if at >= parts.len() || part != parts[at] {
+            print("parts is wrong")
+            break
+        }
+        at += 1
+    }
+    if at != parts.len() { print("parts has another number") }
     if regex.replace_all(text, "<$1>") != parts_with(&parts, "<$1>") {
         print("replace_all is wrong")
     }

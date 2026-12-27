@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::ast::*;
-use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, wants_view};
-use crate::names::{IN_MODULE, is_std, without_modules};
+use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, stmts_read, wants_view};
+use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
@@ -257,7 +257,7 @@ impl IrFormatPart {
     }
 }
 
-/// The functions of `std/traits` that a collection of the library shows its items with.
+/// The functions of `std/traits` that a collection of the library shows its items with. The last one gives the text back.
 const SHOW_TEXT: &str = "std/traits::show";
 const SHOW_ITEM: &str = "std/traits::show_item[";
 const SHOWN: &str = "std/traits::shown";
@@ -616,6 +616,15 @@ pub enum IrInst {
         text: LocalId,
         separator: LocalId,
     },
+    /// How many parts `text.split(separator)` or `text.lines()` has, or the part `index`, without a `[&str]` list.
+    /// It is for `lines` if there is no separator.
+    PartOf {
+        dst: LocalId,
+        text: LocalId,
+        separator: Option<LocalId>,
+        index: Option<LocalId>,
+        at: Span,
+    },
     StrFromView {
         dst: LocalId,
         view: LocalId,
@@ -895,7 +904,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
             let mut lowerer = FnLowerer::new(registry, f);
             let shows = |owner: &str| registry.own_string(owner) == Some(&f.name.name);
             let shows = f.owner.as_deref().is_some_and(shows);
-            if shows && is_std(&f.key()) {
+            if shows && block_reads(&f.body, SHOWN) {
                 lowerer.start_text();
             }
             lowerer.lower_fn(f);
@@ -1139,6 +1148,11 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*pos, "pos", &mut errors);
                         check_local(*text, "text", &mut errors);
                         check_local(*separator, "separator", &mut errors);
+                    }
+                    IrInst::PartOf { dst, text, separator, index, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*text, "text", &mut errors);
+                        separator.iter().chain(index).for_each(|id| check_local(*id, "argument", &mut errors));
                     }
                     IrInst::EqBehind { dst, left, right, .. } => {
                         check_local(*dst, "dst", &mut errors);
@@ -1634,6 +1648,11 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::SplitNext { found, part, pos, text, separator } => {
             format!("%{found}, %{part} = split_next(%{text}, %{separator}, %{pos})")
         }
+        IrInst::PartOf { dst, text, separator, index, .. } => {
+            let what = index.map_or("count".to_string(), |index| format!("%{index}"));
+            let separator = separator.map_or(String::new(), |separator| format!(", %{separator}"));
+            format!("%{dst} = part_of(%{text}{separator})[{what}]")
+        }
         IrInst::StrFromView { dst, view } => format!("%{dst} = str_from_view(%{view})"),
         IrInst::ViewAsStr { dst, view } => format!("%{dst} = view_as_str(%{view})"),
         IrInst::StrAsView { dst, str_val, .. } => format!("%{dst} = str_as_view(%{str_val})"),
@@ -1829,6 +1848,16 @@ struct LowerScope {
     safe_indices: Vec<SafeIndexRule>,
     /// Tracks immutable locals bound directly to `xs.len()` while `xs` cannot change length.
     len_aliases: HashMap<LocalId, (String, LocalId)>, // len_local -> (list_var_name, list_local)
+    /// The variables that need no list, because a single loop goes over them. They aren't in `vars`.
+    parts: HashMap<String, TextParts>,
+}
+
+/// The parts of a text that `split` or `lines` gives, before there is a list of them.
+#[derive(Debug, Clone, Copy)]
+struct TextParts {
+    text: LocalId,
+    /// None for `lines`.
+    separator: Option<LocalId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1936,6 +1965,7 @@ impl<'a> FnLowerer<'a> {
             drops: Vec::new(),
             safe_indices: Vec::new(),
             len_aliases: HashMap::new(),
+            parts: HashMap::new(),
         };
 
         for (pname, pty, _) in &sig.params {
@@ -2039,7 +2069,7 @@ impl<'a> FnLowerer<'a> {
             _ => None,
         };
         if let Some(kind) = branches {
-            self.lower_stmt(&Stmt { kind: StmtKind::Expr { expr: Expr { kind, span }, has_semi: true }, span });
+            self.lower_stmt(&Stmt { kind: StmtKind::Expr { expr: Expr { kind, span }, has_semi: true }, span }, &[]);
             return;
         }
         let (parts, made) = match &expr.kind {
@@ -2242,6 +2272,7 @@ impl<'a> FnLowerer<'a> {
             drops: Vec::new(),
             safe_indices: Vec::new(),
             len_aliases: HashMap::new(),
+            parts: HashMap::new(),
         });
     }
 
@@ -2357,6 +2388,15 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    fn lower_stmts(&mut self, stmts: &[Stmt]) {
+        for (i, stmt) in stmts.iter().enumerate() {
+            if self.terminated {
+                break;
+            }
+            self.lower_stmt(stmt, &stmts[i + 1..]);
+        }
+    }
+
     fn lower_block_stmts(
         &mut self,
         block: &Block,
@@ -2386,7 +2426,7 @@ impl<'a> FnLowerer<'a> {
                 tail_val = v;
                 continue;
             }
-            self.lower_stmt(stmt);
+            self.lower_stmt(stmt, &block.stmts[i + 1..]);
         }
         self.pop_scope();
         tail_val
@@ -2399,6 +2439,22 @@ impl<'a> FnLowerer<'a> {
         let variable = self.new_local(&name.name, ty);
         self.emit(IrInst::CopyLocal { dst: variable, src: value });
         variable
+    }
+
+    /// Ends the scope of `let name = text.split(..)`. The variable stands for `parts`, and `value` is a copy of the
+    /// separator or nothing.
+    fn keep_parts(&mut self, name: &Ident, value: LocalId, mut parts: TextParts) {
+        if self.locals[value].ty == Type::Str {
+            // No name in a program can have spaces in it.
+            let own = Ident { name: format!("separator of {}", name.name), span: name.span };
+            let separator = self.keep_value(&own, Type::Str, value);
+            self.pop_scope();
+            self.add_variable(&own, separator);
+            parts.separator = Some(self.lower_text_view_from_val(separator));
+        } else {
+            self.pop_scope();
+        }
+        self.scopes.last_mut().unwrap().parts.insert(name.name.clone(), parts);
     }
 
     /// Adds a variable to the current scope, so it is dropped at the end of it.
@@ -2414,7 +2470,8 @@ impl<'a> FnLowerer<'a> {
         scope.vars.insert(name.name.clone(), (variable, drop_flag));
     }
 
-    fn lower_stmt(&mut self, stmt: &Stmt) {
+    /// `rest` is what comes after it in the same block.
+    fn lower_stmt(&mut self, stmt: &Stmt, rest: &[Stmt]) {
         self.invalidate_len_aliases_for_stmt(stmt);
         match &stmt.kind {
             StmtKind::Let {
@@ -2452,6 +2509,15 @@ impl<'a> FnLowerer<'a> {
                     self.pop_scope();
                     return;
                 };
+                if !*mutable
+                    && ty.is_none()
+                    && makes_parts(value)
+                    && is_only_for_one_loop(&name.name, rest)
+                    && let Some(parts) = self.take_back_parts(val_id, true)
+                {
+                    self.keep_parts(name, val_id, parts);
+                    return;
+                }
 
                 let final_ty = annotated.unwrap_or_else(|| self.locals[val_id].ty.clone());
                 let var_local = self.keep_value(name, final_ty, val_id);
@@ -3008,48 +3074,10 @@ impl<'a> FnLowerer<'a> {
             return;
         }
 
-        // Case 1b: Streaming `for line in text.lines()` (zero heap allocation, exact same semantics).
-        let lines_object = if value.is_none() {
-            let call_expr = match &iter.kind {
-                ExprKind::Unary {
-                    op: UnaryOp::Ref,
-                    expr: inner,
-                } => inner,
-                _ => iter,
-            };
-            match &call_expr.kind {
-                ExprKind::Call { callee, args } if args.is_empty() => match &callee.kind {
-                    ExprKind::Field { object, field } if field.name == "lines" => {
-                        Some(object.as_ref())
-                    }
-                    _ => None,
-                },
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(object) = lines_object {
-            let is_text_place = self
-                .place_type(object)
-                .is_some_and(|ty| ty.behind_pointers().is_text());
-            if is_text_place
-                && is_place_expr(object)
-                && let Some((place, place_ty, _)) = self.lower_place_with_ty(object)
-            {
-                let text = self.lower_text_view_from_place(place, place_ty);
-                self.lower_lines_loop(binding, text, body);
-                self.pop_scope();
-                return;
-            }
-            if !is_place_expr(object) && !self.registry.has_method_named("lines") {
-                if let Some(val) = self.lower_expr(object, None) {
-                    let text = self.lower_text_view_from_val(val);
-                    self.lower_lines_loop(binding, text, body);
-                }
-                self.pop_scope();
-                return;
-            }
+        if let Some(parts) = self.parts_in_variable(iter) {
+            self.lower_parts_loop(binding, parts, body);
+            self.pop_scope();
+            return;
         }
 
         // Case 2: Iterating over a list `[T]`, fixed array `[T; N]`, map, text, or pointer to one.
@@ -3076,17 +3104,19 @@ impl<'a> FnLowerer<'a> {
                 (loaded, place_ty)
             }
         } else {
-            let Some(id) = self.lower_expr(iter, None) else {
+            // `&text.split(",")` is the same loop as `text.split(",")`.
+            let behind = Some(behind_borrow(iter)).filter(|behind| makes_parts(behind));
+            let Some(mut id) = self.lower_expr(behind.unwrap_or(iter), None) else {
                 self.pop_scope();
                 return;
             };
-            // `for part in text.split(",")` needs no list.
-            if value.is_none()
-                && let Some((text, separator)) = self.take_back_split(id, iter)
-            {
-                self.lower_split_loop(binding, text, separator, body);
+            if let Some(parts) = self.take_back_parts(id, true) {
+                self.lower_parts_loop(binding, parts, body);
                 self.pop_scope();
                 return;
+            }
+            if behind.is_some_and(|behind| behind.span != iter.span) {
+                id = self.pointer_to_local(id);
             }
             let ty = self.locals[id].ty.clone();
             (id, ty)
@@ -3242,12 +3272,7 @@ impl<'a> FnLowerer<'a> {
             scope_idx,
             is_left: false,
         });
-        for s in &body.stmts {
-            if self.terminated {
-                break;
-            }
-            self.lower_stmt(s);
-        }
+        self.lower_stmts(&body.stmts);
         self.loops.pop();
         self.pop_scope();
         if !self.terminated {
@@ -3776,12 +3801,7 @@ impl<'a> FnLowerer<'a> {
             scope_idx,
             is_left: false,
         });
-        for s in &body.stmts {
-            if self.terminated {
-                break;
-            }
-            self.lower_stmt(s);
-        }
+        self.lower_stmts(&body.stmts);
         self.loops.pop();
         self.pop_scope();
         if !self.terminated {
@@ -3897,92 +3917,57 @@ impl<'a> FnLowerer<'a> {
         self.lower_loop(body, next, |me| me.name_local(binding, ch));
     }
 
-    /// Lowers `for line in text.lines()` as a zero-allocation streaming loop.
-    fn lower_lines_loop(&mut self, binding: &Ident, text: LocalId, body: &Block) {
-        let pos = self.zero("_lpos");
-        let line = self.new_local(&binding.name, Type::StrView);
-        let next = |me: &mut Self| {
-            let found = me.new_local("_lfound", Type::Bool);
-            me.emit(IrInst::LinesNext { found, line, pos, text });
-            found
-        };
-        self.lower_loop(body, next, |me| me.name_local(binding, line));
-    }
-
-    /// If `parts` is the list that `text.split(..)` in `call` just gave, that call goes away again. Returns the text and
-    /// the separator. The parts only point into the text, so the program can change the separator in the loop, which
-    /// still needs it. Unless it is written right there, `parts` becomes a copy of it, and is freed where the list was.
-    fn take_back_split(&mut self, parts: LocalId, call: &Expr) -> Option<(LocalId, LocalId)> {
+    /// If `list` is what `text.split(..)` or `text.lines()` just gave, that call goes away again. The parts only point
+    /// into the text, so the program can change the separator before it is used. If that `can_change`, `list` becomes a
+    /// copy of the separator, and is freed where the list was.
+    fn take_back_parts(&mut self, list: LocalId, can_change: bool) -> Option<TextParts> {
         let insts = &mut self.blocks[self.cur_bb].insts;
         let at = insts.len().checked_sub(2)?;
-        let IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::Split), args } = &insts[at] else {
-            return None;
+        let (dst, text, separator) = match &insts[at] {
+            IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::Split), args } => (*dst, args[0], Some(args[1])),
+            IrInst::StrLines { dst, s, .. } => (*dst, *s, None),
+            _ => return None,
         };
-        if self.terminated || *dst != parts {
+        if self.terminated || dst != list {
             return None;
         }
-        let (text, separator) = (args[0], args[1]);
-        let ExprKind::Call { args, .. } = &call.kind else { return None };
-        if matches!(args[0].value.kind, ExprKind::Literal(Literal::Str(_))) {
-            insts.truncate(at);
-            self.locals[parts].ty = Type::StrView;
-            self.temp_flags.remove(&parts);
-            self.scopes.last_mut()?.drops.pop();
-            return Some((text, separator));
+        let is_fixed = |separator| {
+            let before = at.checked_sub(1).map(|before| &insts[before]);
+            matches!(before, Some(IrInst::Const { dst, .. }) if *dst == separator)
+        };
+        if let Some(separator) = separator.filter(|separator| can_change && !is_fixed(*separator)) {
+            insts[at] = IrInst::StrFromView { dst: list, view: separator };
+            self.locals[list].ty = Type::Str;
+            let copy = self.lower_text_view_from_val(list);
+            return Some(TextParts { text, separator: Some(copy) });
         }
-        insts[at] = IrInst::StrFromView { dst: parts, view: separator };
-        self.locals[parts].ty = Type::Str;
-        let view = self.lower_text_view_from_val(parts);
-        Some((text, view))
+        insts.truncate(at);
+        self.locals[list].ty = Type::StrView;
+        self.temp_flags.remove(&list);
+        self.scopes.last_mut()?.drops.pop();
+        Some(TextParts { text: self.lower_text_view_from_val(text), separator })
     }
 
-    fn lower_split_loop(&mut self, binding: &Ident, text: LocalId, separator: LocalId, body: &Block) {
-        let pos = self.zero("_spos");
+    /// Lowers `for part in text.split(",")` and `for line in text.lines()`, which need no list.
+    fn lower_parts_loop(&mut self, binding: &Ident, parts: TextParts, body: &Block) {
+        let pos = self.zero("_pos");
         let part = self.new_local(&binding.name, Type::StrView);
         let next = |me: &mut Self| {
-            let found = me.new_local("_sfound", Type::Bool);
-            me.emit(IrInst::SplitNext { found, part, pos, text, separator });
+            let found = me.new_local("_found", Type::Bool);
+            me.emit(match parts {
+                TextParts { text, separator: Some(separator) } => IrInst::SplitNext { found, part, pos, text, separator },
+                TextParts { text, separator: None } => IrInst::LinesNext { found, line: part, pos, text },
+            });
             found
         };
         self.lower_loop(body, next, |me| me.name_local(binding, part));
     }
 
-    /// Borrows a text place (`str`, `&str`, `&mut str`, or nested refs to one) as a `StrView`.
-    fn lower_text_view_from_place(&mut self, place: IrPlace, ty: Type) -> LocalId {
-        let (place, ty) = self.place_behind_pointers(place, ty);
-        match ty {
-            Type::StrView => {
-                let view = self.new_local("_ltext", Type::StrView);
-                self.emit(IrInst::LoadPlace { dst: view, place });
-                view
-            }
-            Type::Str => {
-                let ptr = self.new_local(
-                    "_lptr",
-                    Type::Ref {
-                        mutable: false,
-                        inner: Box::new(Type::Str),
-                    },
-                );
-                self.emit(IrInst::AddrOf {
-                    dst: ptr,
-                    place,
-                    mutable: false,
-                });
-                let view = self.new_local("_ltext", Type::StrView);
-                self.emit(IrInst::StrAsView {
-                    dst: view,
-                    str_val: ptr,
-                    is_ref: true,
-                });
-                view
-            }
-            _ => {
-                let loaded = self.new_local("_lptr", ty);
-                self.emit(IrInst::LoadPlace { dst: loaded, place });
-                self.lower_text_view_from_val(loaded)
-            }
-        }
+    /// The parts that the variable in `for part in words` or `for part in &words` stands for.
+    fn parts_in_variable(&mut self, iter: &Expr) -> Option<TextParts> {
+        let ExprKind::Ident(name) = &behind_borrow(iter).kind else { return None };
+        let scope = self.scopes.iter_mut().rev().find(|s| s.parts.contains_key(name) || s.vars.contains_key(name))?;
+        scope.parts.remove(name)
     }
 
     /// Converts an already-lowered text value (`str`, `&str`, or refs to one) into a `StrView`.
@@ -4035,12 +4020,7 @@ impl<'a> FnLowerer<'a> {
             scope_idx,
             is_left: false,
         });
-        for s in &body.stmts {
-            if self.terminated {
-                break;
-            }
-            self.lower_stmt(s);
-        }
+        self.lower_stmts(&body.stmts);
         self.loops.pop();
         self.pop_scope();
         if !self.terminated {
@@ -6942,12 +6922,13 @@ impl<'a> FnLowerer<'a> {
                     self.lower_slice(IrPlace::Local(recv), ty, args)
                 }
                 "len" => {
+                    let parts = self.take_back_parts(recv, false);
                     let dst = self.new_local("_llen", Type::Int(IntType::Usize));
-                    self.emit(IrInst::ListLen {
-                        dst,
-                        list: recv,
-                        elem_ty: *elem_ty,
-                        is_ref,
+                    self.emit(match parts {
+                        Some(TextParts { text, separator }) => {
+                            IrInst::PartOf { dst, text, separator, index: None, at: Span::default() }
+                        }
+                        None => IrInst::ListLen { dst, list: recv, elem_ty: *elem_ty, is_ref },
                     });
                     Some(dst)
                 }
@@ -7565,6 +7546,14 @@ impl<'a> FnLowerer<'a> {
         }
         match cur_ty.clone() {
             Type::List(elem_ty) => {
+                if let IrPlace::Local(list) = base
+                    && let Some(TextParts { text, separator }) = self.take_back_parts(list, !is_plain(index))
+                {
+                    let index_value = self.lower_index_value(index)?;
+                    let dst = self.new_local("_part", Type::StrView);
+                    self.emit(IrInst::PartOf { dst, text, separator, index: Some(index_value), at: index.span });
+                    return Some((IrPlace::Local(dst), Type::StrView, false));
+                }
                 let pat = self.extract_index_pattern(index);
                 let idx = self.lower_index_value(index)?;
                 let elided = match (place_root_local(&base), pat) {
@@ -8384,6 +8373,38 @@ fn is_place_expr(expr: &Expr) -> bool {
                 ..
             }
     )
+}
+
+/// `xs` in `&xs`, and anything else as it is.
+fn behind_borrow(expr: &Expr) -> &Expr {
+    match &expr.kind {
+        ExprKind::Unary { op: UnaryOp::Ref, expr } => expr,
+        _ => expr,
+    }
+}
+
+/// True for a call of a method `split` or `lines`, which can still be a method of the program itself.
+fn makes_parts(expr: &Expr) -> bool {
+    let ExprKind::Call { callee, .. } = &expr.kind else { return false };
+    matches!(&callee.kind, ExprKind::Field { field, .. } if matches!(field.name.as_str(), "split" | "lines"))
+}
+
+/// True if finding `index` can't change a variable.
+fn is_plain(index: &Expr) -> bool {
+    matches!(index.kind, ExprKind::Literal(_) | ExprKind::Ident(_))
+}
+
+/// True if `rest` uses the variable `name` only once, for a loop over it. The loop has to be in the same block: inside
+/// another loop, the text would be split again each time.
+fn is_only_for_one_loop(name: &str, rest: &[Stmt]) -> bool {
+    let is_loop = |stmt: &Stmt| match &stmt.kind {
+        StmtKind::For { iter, .. } => matches!(&behind_borrow(iter).kind, ExprKind::Ident(n) if n == name),
+        _ => false,
+    };
+    let Some(at) = rest.iter().position(is_loop) else { return false };
+    let StmtKind::For { body, .. } = &rest[at].kind else { return false };
+    let is_hidden = rest[..at].iter().any(|stmt| matches!(&stmt.kind, StmtKind::Let { name: n, .. } if n.name == name));
+    !is_hidden && !stmts_read(&rest[..at], name) && !block_reads(body, name) && !stmts_read(&rest[at + 1..], name)
 }
 
 fn unwrap_derefs_ident(expr: &Expr) -> Option<&str> {

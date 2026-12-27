@@ -228,6 +228,7 @@ enum Why {
 impl Loader<'_> {
     fn finish(mut self) -> Project {
         self.follow_imports();
+        self.add_files_together();
         self.report_loops();
         self.project
     }
@@ -399,6 +400,9 @@ impl Loader<'_> {
         });
         let mut found = Vec::new();
         for (file_name, source) in stdlib::files(name) {
+            if stdlib::TOGETHER.iter().any(|(module, file, _)| (*module, *file) == (name, file_name)) {
+                continue;
+            }
             let path = stdlib::virtual_path(name, file_name);
             let file = self.parse(path, source.to_string(), module);
             found.push(self.project.files.len());
@@ -406,6 +410,20 @@ impl Loader<'_> {
         }
         self.project.modules[module].files = found;
         module
+    }
+
+    /// Adds the files of the library that are for two modules together, if both are there.
+    fn add_files_together(&mut self) {
+        for (name, file_name, other) in stdlib::TOGETHER {
+            let known = |name: &str| self.by_path.get(&format!("std/{name}")).copied();
+            let (Some(module), Some(_)) = (known(name), known(other)) else { continue };
+            let Some((_, source)) = stdlib::files(name).find(|(file, _)| *file == file_name) else { continue };
+            let path = stdlib::virtual_path(name, file_name);
+            let file = self.parse(path, source.to_string(), module);
+            self.project.modules[module].files.push(self.project.files.len());
+            self.project.files.push(file);
+        }
+        self.follow_imports();
     }
 
     // --- imports ---

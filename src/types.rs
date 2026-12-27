@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Program, UnaryOp};
+use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Program, TypeExpr, UnaryOp};
 use crate::names::module_of;
 use crate::span::{Diagnostic, Span};
 use crate::token::{FloatSuffix, IntSuffix};
@@ -1163,6 +1163,11 @@ pub struct TypeRegistry {
     pub by_limit: HashMap<Span, String>,
     /// What `fields()` of an `impl Codable` says, by the name that the struct is declared with.
     pub json_fields: HashMap<String, JsonFields>,
+    /// The types with their own `encode` or `decode`, by the name that they are declared with.
+    pub own_json: HashMap<String, OwnJson>,
+    /// The structs with a `new()` and an `is_empty()`, by the name that they are declared with, and whether every module can
+    /// call the two. `OmitEmpty` can be used for them. Empty in a program without an `impl Codable`.
+    pub can_be_empty: HashMap<String, bool>,
     /// Where the name of each struct, enum and trait is declared, also of generic ones.
     pub type_places: HashMap<String, Span>,
     /// The structs with an `auto fn close(self)`, by the name they are declared with.
@@ -1282,6 +1287,9 @@ pub struct Limit {
 
 /// The trait of `std/json` that a type also has without an `impl`, if JSON can read and write it.
 pub const CODABLE: &str = "std/json::Codable";
+/// The two halves of it: only written, and only read.
+pub const ENCODABLE: &str = "std/json::Encodable";
+pub const DECODABLE: &str = "std/json::Decodable";
 /// The trait of the language that says what `print(x)` and `f"{x}"` show. Every type has it, also without an `impl`.
 pub const DEBUG: &str = "std/traits::Debug";
 
@@ -1308,6 +1316,8 @@ pub struct JsonFields {
     pub at: Span,
     /// The name of the function in the program, without the type.
     pub function: String,
+    /// The module of the function.
+    pub module: String,
     /// Only the fields that are in the list.
     pub fields: HashMap<String, JsonField>,
 }
@@ -1322,6 +1332,48 @@ pub struct JsonField {
     pub omit_none: bool,
     /// Only written if it isn't empty, and empty if it is missing.
     pub omit_empty: bool,
+}
+
+/// The own `encode` and `decode` of a type that is something else in JSON.
+#[derive(Debug, Clone, Default)]
+pub struct OwnJson {
+    pub encode: Option<OwnHalf>,
+    pub decode: Option<OwnHalf>,
+}
+
+/// One of these two functions.
+#[derive(Debug, Clone)]
+pub struct OwnHalf {
+    /// The `impl`, up to the `{`.
+    pub at: Span,
+    /// The module of the `impl`. JSON can show the private fields of this module that are in the value.
+    pub module: String,
+    /// The name of the function in the program, without the type.
+    pub function: String,
+    /// What the `impl` calls the types in the brackets.
+    pub params: Vec<String>,
+    /// None after a mistake, which is reported at the `impl`.
+    pub form: Option<OwnForm>,
+    pub can_fail: bool,
+}
+
+/// What a type is in JSON. A type in here can have the names in `OwnHalf::params`.
+#[derive(Debug, Clone)]
+pub enum OwnForm {
+    Value(TypeExpr),
+    /// A list whose items come one after the other.
+    Items(TypeExpr),
+    /// An object whose members do. A loop over a map gives the key and the value, any other loop a struct with both.
+    Members { key: TypeExpr, value: TypeExpr, is_map: bool },
+}
+
+impl OwnForm {
+    pub fn types(&self) -> Vec<&TypeExpr> {
+        match self {
+            Self::Value(ty) | Self::Items(ty) => vec![ty],
+            Self::Members { key, value, .. } => vec![key, value],
+        }
+    }
 }
 
 /// See `TypeRegistry::compared`.
@@ -2811,14 +2863,17 @@ impl TypeRegistry {
             Type::Struct(name) if self.stand_ins.contains(name) => {
                 let mut own = here.iter().filter(|limit| limit.name == *name).peekable();
                 let is_open = own.peek().is_none() || own.clone().any(|limit| limit.of_trait.is_none());
-                return match own.any(|limit| limit.of_trait.as_deref() == Some(of_trait)) {
+                let known: Vec<&str> = own.filter_map(|limit| limit.of_trait.as_deref()).collect();
+                return match known.contains(&of_trait) || crate::checker::has_halves(&known, of_trait) {
                     true => HasTrait::Yes,
                     false if is_open => HasTrait::Open,
                     false => no(),
                 };
             }
             Type::Ref { .. } | Type::StrView => return no(),
-            _ if of_trait == CODABLE => return crate::checker::is_codable(self, ty, here),
+            _ if [CODABLE, ENCODABLE, DECODABLE].contains(&of_trait) => {
+                return crate::checker::is_codable(self, ty, of_trait, here);
+            }
             _ => Self::owner_name(ty),
         };
         match owner.and_then(|owner| Some((owner, self.impl_of(owner, of_trait)?))) {

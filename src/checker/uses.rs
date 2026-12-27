@@ -185,7 +185,11 @@ pub fn reads(expr: &Expr, name: &str) -> bool {
 
 /// The same for the statements of a block.
 pub fn block_reads(block: &Block, name: &str) -> bool {
-    Search::new(&Uses::default(), name, &[]).in_stmts(&block.stmts).is_some()
+    stmts_read(&block.stmts, name)
+}
+
+pub fn stmts_read(stmts: &[Stmt], name: &str) -> bool {
+    Search::new(&Uses::default(), name, &[]).in_stmts(stmts).is_some()
 }
 
 fn address(stmt: &Stmt) -> usize {

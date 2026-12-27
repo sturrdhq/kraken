@@ -69,6 +69,17 @@ impl<'a> FnChecker<'a> {
         // The types in `first[int](xs)`, if there are any.
         let (callee, types) = self.split_callee(callee);
 
+        // The library's `show`, `show_item` and `shown` add to the text that such a function makes.
+        if let ExprKind::Ident(name) = &callee.kind
+            && name.starts_with("std/traits::show")
+            && !self.is_own_string()
+        {
+            let found = Diagnostic::error("this can only be used in the `string` of an `impl Debug`", callee.span);
+            self.report(found.with_code("only-in-string"));
+            self.check_args(args);
+            return ExprInfo::error();
+        }
+
         if let ExprKind::Field { object, field } = &callee.kind {
             // `Shape.area(&circle)`
             if let ExprKind::Ident(name) = &object.kind
@@ -430,14 +441,19 @@ impl<'a> FnChecker<'a> {
         entries.into_iter().for_each(|entry| self.lock(entry, in_call));
     }
 
+    /// True in the `string` of an `impl Debug`.
+    fn is_own_string(&self) -> bool {
+        let is_own = |(owner, name): (&str, &str)| self.registry.own_string(owner) == Some(name);
+        self.fn_name.split_once('.').is_some_and(is_own)
+    }
+
     /// Notes that the program shows `value`, which has the type `ty`. A function that shows `self` would call itself.
     fn show(&mut self, value: &Expr, ty: &Type) {
         let mut inner = value;
         while let ExprKind::Unary { op: UnaryOp::Deref | UnaryOp::Ref | UnaryOp::RefMut, expr } = &inner.kind {
             inner = expr;
         }
-        let shows = self.fn_name.split_once('.').filter(|(owner, name)| self.registry.own_string(owner) == Some(name));
-        if shows.is_some() && matches!(&inner.kind, ExprKind::Ident(name) if name == "self") {
+        if self.is_own_string() && matches!(&inner.kind, ExprKind::Ident(name) if name == "self") {
             let found = Diagnostic::error("`string` shows `self`, so it calls itself forever", value.span)
                 .with_code("endless-string")
                 .with_help("show the fields: `{self.x}`");
