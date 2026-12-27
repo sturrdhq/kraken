@@ -23,7 +23,7 @@ use crate::cpu::Cpu;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
-    IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm, IrVariant, LocalId, Printed, SHOW,
+    IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrWay, IrTerm, IrVariant, LocalId, Printed, SHOW,
 };
 use crate::kept_branches::kept_branches;
 use crate::parallel_build::{self, Mode};
@@ -34,7 +34,7 @@ use crate::runtime::{
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
 use crate::types::{
-    ConstVal, FloatType, FnType, IntType, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
+    ConstVal, FloatType, FnType, IntType, ItemsOp, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
     is_shown_in_steps, is_view,
 };
 
@@ -550,6 +550,32 @@ struct SccEmitted {
     eq_emitted: HashSet<Type>,
 }
 
+/// With more than this to close in one function, there is one guard for all, see `guards_of`.
+const MANY_TO_CLOSE: usize = 16;
+
+/// Each part that can be moved away on its own counts, because clang writes out the closing of each one.
+fn many_to_close(guards: &[Guard]) -> bool {
+    guards.iter().map(|guard| guard.parts.as_ref().map_or(1, Vec::len)).sum::<usize>() > MANY_TO_CLOSE
+}
+
+/// What the guards of a function need in C.
+#[derive(Default)]
+struct Guards {
+    /// Their types and functions, which go before the function.
+    before: String,
+    /// The guards themselves, which go after its locals.
+    inside: String,
+    /// The locals that are in the struct `kr_own`. Their names stand for its fields.
+    in_struct: BTreeSet<LocalId>,
+}
+
+impl Guards {
+    /// After a function, its locals have no other meaning.
+    fn after(&self) -> String {
+        self.in_struct.iter().map(|id| format!("#undef v{id}\n")).collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct HoistedBuf {
     root_local: LocalId,
@@ -617,6 +643,8 @@ struct CGenerator<'a> {
     used: HashSet<String>,
     structs_by_name: HashMap<String, &'a IrStruct>,
     enums_by_name: HashMap<String, &'a IrEnum>,
+    /// If the C code goes into several files, the functions that only one of them uses.
+    in_one_file: HashSet<String>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
@@ -639,6 +667,10 @@ struct CGenerator<'a> {
     kept_branches: HashSet<BlockId>,
     /// The locals of the function that start without a value in C.
     empty_at_first: HashSet<LocalId>,
+    /// The guarded locals that are always written before they are read, in a function with many of them.
+    written_first: HashSet<LocalId>,
+    /// Whether the function that is being written has a struct `kr_own`.
+    has_struct: bool,
     /// The locals of this function that are declared where they get their value.
     declared_later: HashSet<LocalId>,
     /// When emitting an outlined `kr_loop_` helper, jumps to this block redirect to `_kr_loop_exit`.
@@ -788,6 +820,7 @@ impl<'a> CGenerator<'a> {
             used: HashSet::new(),
             structs_by_name,
             enums_by_name,
+            in_one_file: HashSet::new(),
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
             gaps: RefCell::default(),
@@ -802,6 +835,8 @@ impl<'a> CGenerator<'a> {
             map_loops: HashSet::new(),
             kept_branches: HashSet::new(),
             empty_at_first: HashSet::new(),
+            written_first: HashSet::new(),
+            has_struct: false,
             declared_later: HashSet::new(),
             active_exit_bb: None,
             active_struct_promo: None,
@@ -891,7 +926,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn uses_std_sync(&self) -> bool {
-        self.uses_std_module("std/sync::")
+        self.uses_std_module("std/sync::") || self.module.functions.iter().any(|f| f.starts.is_some())
     }
 
     fn linkage(&self) -> &'static str {
@@ -910,6 +945,34 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// The same for `f`. One that is only used in its own file is dropped if the C compiler merges all calls of it.
+    fn linkage_of<'l>(&self, f: &IrFunction, other: &'l str) -> &'l str {
+        if self.in_one_file.contains(&f.name) { "KR_UNUSED static " } else { other }
+    }
+
+    /// The functions that only the functions in the same group use. See `IrFunction::with_next`.
+    fn used_in_one_file(&self) -> HashSet<String> {
+        let mut group_of = HashMap::new();
+        let mut group = 0;
+        for f in self.all_functions() {
+            // A function that only C code can write goes into the file with the runtime.
+            group_of.insert(&f.name[..], if f.starts.is_some() { usize::MAX } else { group });
+            group += usize::from(!f.with_next);
+        }
+        let mut own: HashSet<String> = self.all_functions().filter(|f| f.with_next).map(|f| f.name.clone()).collect();
+        if own.is_empty() {
+            return own;
+        }
+        for f in self.all_functions() {
+            for name in crate::closure_versions::names_in(f) {
+                if group_of.get(name) != group_of.get(&f.name[..]) {
+                    own.remove(name);
+                }
+            }
+        }
+        own
+    }
+
     fn generate_sharded(
         &mut self,
         num_shards: usize,
@@ -918,6 +981,7 @@ impl<'a> CGenerator<'a> {
     ) -> ShardedC {
         self.collect_types();
         self.shown_types = self.find_shown_types();
+        self.in_one_file = self.used_in_one_file();
 
         let uses_os = self.uses_std_os();
         let uses_clock_mod = self.uses_std_clock();
@@ -1050,34 +1114,45 @@ impl<'a> CGenerator<'a> {
         // 4. Partition user functions into deterministic contiguous shards.
         // Separate a large `main()` into its own shard so it never creates a tail straggler
         // and editing a helper function never forces `main()` to recompile.
-        let mut big_main: Option<&IrFunction> = None;
-        let mut rest_fns: Vec<&IrFunction> = Vec::with_capacity(non_radix_fns.len());
+        let mut big_main: Option<Vec<&IrFunction>> = None;
+        let mut groups: Vec<Vec<&IrFunction>> = Vec::with_capacity(non_radix_fns.len());
+        let mut group = Vec::new();
         for f in non_radix_fns {
+            group.push(f);
+            if f.with_next {
+                continue;
+            }
+            let group = std::mem::take(&mut group);
             if !self.test_mode && f.name == "main" {
                 let inst_count: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
                 if inst_count >= 400 {
-                    big_main = Some(f);
+                    big_main = Some(group);
                     continue;
                 }
             }
-            rest_fns.push(f);
+            groups.push(group);
         }
+        groups.extend(Some(group).filter(|group| !group.is_empty()));
 
+        let count: usize = groups.iter().map(Vec::len).sum();
         let target_shards = num_shards.max(1);
-        let actual_shards = target_shards.min(rest_fns.len().max(1));
-        let chunk_size = rest_fns.len().div_ceil(actual_shards).max(1);
-        let mut user_shards = Vec::with_capacity(actual_shards + usize::from(big_main.is_some()));
-
-        if let Some(main_f) = big_main {
-            self.out
-                .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
-            self.emit_fn(main_f);
-            user_shards.push(std::mem::take(&mut self.out));
+        let actual_shards = target_shards.min(count.max(1));
+        let chunk_size = count.div_ceil(actual_shards).max(1);
+        let mut chunks: Vec<Vec<&IrFunction>> = big_main.into_iter().collect();
+        let first = chunks.len();
+        for group in groups {
+            match chunks[first..].last_mut().filter(|chunk| chunk.len() < chunk_size) {
+                Some(chunk) => chunk.extend(group),
+                None => chunks.push(group),
+            }
         }
-
-        for chunk in rest_fns.chunks(chunk_size) {
+        let mut user_shards = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
             self.out
                 .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
+            for f in chunk.iter().filter(|f| self.in_one_file.contains(&f.name)) {
+                writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
+            }
             for f in chunk {
                 self.emit_fn(f);
             }
@@ -1437,7 +1512,7 @@ impl<'a> CGenerator<'a> {
             Type::Fallible { ok, err } => format!("R_{}__{}", self.mangle(ok), self.mangle(err)),
             Type::Fn(f) => {
                 let name = escape(&f.to_string());
-                format!("F{}_{name}", name.len())
+                format!("{}{}_{name}", if f.is_closure { "Fc" } else { "F" }, name.len())
             }
             Type::Range(_) | Type::Unknown | Type::Error => "err".to_string(),
         }
@@ -1469,6 +1544,7 @@ impl<'a> CGenerator<'a> {
             Type::List(i) => format!("KrList_{}", self.mangle(i)),
             Type::Array(_, _) => format!("KrArr_{}", self.mangle(ty)),
             Type::Map(k, v) => format!("KrMap_{}__{}", self.mangle(k), self.mangle(v)),
+            closure if closure.as_closure().is_some() => format!("{} const*", self.c_type(closure.behind_pointers())),
             Type::Ref { mutable: true, inner } => format!("{}*", self.c_type(inner)),
             view if is_view(view) => self.view_type(view),
             // East-const ensures `&(&mut T)` is `T* const*`, compatible with `T**` without warnings.
@@ -1491,6 +1567,7 @@ impl<'a> CGenerator<'a> {
                     format!("KrRes_{}__{}", self.mangle(ok), self.mangle(err))
                 }
             }
+            Type::Fn(f) if f.is_closure => format!("KrClosure_{}", closure_key(f)),
             Type::Fn(f) => format!("KrFn_{}", escape(&f.to_string())),
             Type::Range(_) | Type::Unknown | Type::Error => "int64_t".into(),
         }
@@ -1609,7 +1686,7 @@ impl<'a> CGenerator<'a> {
             Type::Ref {
                 mutable: true,
                 inner,
-            } => format!("{}* restrict", self.c_type(inner)),
+            } if ty.as_closure().is_none() => format!("{}* restrict", self.c_type(inner)),
             other => self.c_type(other),
         }
     }
@@ -1680,14 +1757,34 @@ impl<'a> CGenerator<'a> {
             .unwrap();
         }
         // Every type that a function can take or give has a name by now.
+        let mut closures = HashSet::new();
         for ty in &self.fn_types {
             let Type::Fn(f) = ty else {
                 continue;
             };
-            let params: Vec<String> = f.params.iter().map(|ty| self.c_type(ty)).collect();
+            let mut params: Vec<String> = f.params.iter().map(|ty| self.c_type(ty)).collect();
+            if f.is_closure {
+                let name = self.c_type(ty);
+                if closures.insert(name.clone()) {
+                    params.insert(0, format!("{name} const*"));
+                    let result = self.c_type(&fn_result(f));
+                    writeln!(self.out, "typedef struct {name} {name};").unwrap();
+                    writeln!(self.out, "typedef {result} (*{name}_code)({});", params.join(", ")).unwrap();
+                    writeln!(self.out, "struct {name} {{ {name}_code code; }};").unwrap();
+                }
+                continue;
+            }
             let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
             let result = self.c_type(&fn_result(f));
             writeln!(self.out, "typedef {result} (*{})({params});", self.c_type(ty)).unwrap();
+        }
+        // A closure is a struct that starts with its code. After that come pointers to the variables outside.
+        for f in self.all_functions() {
+            let Some(closure) = &f.closure else { continue };
+            let captured: String =
+                closure.captured.iter().map(|id| format!(" {}* c{id};", self.c_type(&f.locals[*id].ty))).collect();
+            let head = self.c_type(&Type::Fn(Box::new(closure.ty.clone())));
+            writeln!(self.out, "typedef struct {{ {head} head;{captured} }} KrOutside_{};", c_fn_name(&f.name)).unwrap();
         }
         self.out.push('\n');
     }
@@ -1990,7 +2087,7 @@ impl<'a> CGenerator<'a> {
     fn layouts_of_cases(&self, name: &str, skip: usize) -> Vec<Layout> {
         let cases = self.enums_by_name.get(name).map_or(&[][..], |e| &e.variants);
         let of_case = |(i, case): (usize, &IrVariant)| {
-            self.layout_of_fields(&case.fields, Some(name), skip, &|field| format!(".u.v{i}.f{field}"))
+            self.layout_of_fields(&case.fields, Some(name), skip, &|field| format!(".u.c{i}.f{field}"))
         };
         cases.iter().enumerate().map(of_case).collect()
     }
@@ -2378,7 +2475,8 @@ impl<'a> CGenerator<'a> {
                                 )
                                 .unwrap();
                             }
-                            writeln!(self.out, "        }} v{vidx};").unwrap();
+                            // Not `v`: that is the name of a local, and in a function with `kr_own` it is a macro.
+                            writeln!(self.out, "        }} c{vidx};").unwrap();
                         }
                         let last = match &*tag {
                             Tag::Field(ty) => format!(" {ty} tag;"),
@@ -2405,7 +2503,7 @@ impl<'a> CGenerator<'a> {
                             if i != *large && !case.fields.is_empty() && skips[i] == 0 {
                                 writeln!(
                                     self.out,
-                                    "_Static_assert(sizeof((({name}*)NULL)->u.v{i}) <= {}, \"in front of the tag\");",
+                                    "_Static_assert(sizeof((({name}*)NULL)->u.c{i}) <= {}, \"in front of the tag\");",
                                     place.offset
                                 )
                                 .unwrap();
@@ -2936,37 +3034,111 @@ impl<'a> CGenerator<'a> {
         if self.crashes.is_some() { " __attribute__((nothrow))" } else { "" }
     }
 
-    /// Writes the guards of the function `f`, which close its values if the task crashes. The ones of
-    /// values that can lose parts have a type of their own, which goes to `before`.
-    fn guards_of(&mut self, f: &IrFunction, guards: &[Guard]) -> (String, String) {
-        let cname = c_fn_name(&f.name);
-        let mut inside = String::new();
+    /// Writes the guards of the function `f`, which close its values if the task crashes.
+    ///
+    /// Usually each value has a guard of its own, and then most values stay in registers. But clang writes out the
+    /// closing for each call that can crash, and with 100 texts and 300 calls that took 7 seconds. So if there are many,
+    /// they get one guard together. Lists and maps that change in place still have their own, or a loop that fills one
+    /// would get slower. It makes no difference that these close first, because closing them runs no code of the program.
+    /// The locals in `given` have their value already.
+    fn guards_of(&mut self, f: &IrFunction, guards: &[Guard], given: &[LocalId]) -> Guards {
+        let mut out = Guards::default();
         let body = std::mem::take(&mut self.out);
-        for Guard { local, flag, parts } in guards {
-            let (ty, ct) = (&f.locals[*local].ty, self.c_type(&f.locals[*local].ty));
-            let Some(parts) = parts else {
-                let m = self.mangle(ty);
-                writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{m}))) KrGuard_{m} g{local} = {{ &v{local}, &v{flag} }};").unwrap();
-                continue;
-            };
-            let gone: BTreeSet<LocalId> = parts.iter().flat_map(|part| &part.unless).copied().collect();
-            let name = format!("{cname}_{local}");
-            let fields: String = gone.iter().map(|id| format!(" const bool* v{id};")).collect();
-            let copies: String = gone.iter().map(|id| format!(" const bool v{id} = *g->v{id};")).collect();
-            write!(
-                self.out,
-                "typedef struct {{ const {ct}* v; const bool* on;{fields} }} KrGuard_{name};\n\
-                 KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{name}(KrGuard_{name}* g) {{\n\
-                 \x20   if (KR_LIKELY(!*g->on)) return;\n\
-                 \x20   {ct} v{local} = *g->v;{copies}\n"
-            )
-            .unwrap();
-            self.emit_inst(f, &IrInst::DropParts { flag: None, parts: parts.clone() });
-            self.out.push_str("}\n");
-            let addresses: String = gone.iter().map(|id| format!(", &v{id}")).collect();
-            writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{name}))) KrGuard_{name} g{local} = {{ &v{local}, &v{flag}{addresses} }};").unwrap();
+        let mut together: Vec<&Guard> = Vec::new();
+        if many_to_close(guards) {
+            let changed = crate::crashes::changed_in_place(f);
+            let mut alone = 0;
+            for guard in guards {
+                let is_alone = alone < MANY_TO_CLOSE
+                    && guard.parts.is_none()
+                    && changed.contains(&guard.local)
+                    && self.registry.closers(&f.locals[guard.local].ty).is_empty();
+                alone += usize::from(is_alone);
+                if !is_alone {
+                    together.push(guard);
+                }
+            }
+            self.guard_together(f, &together, given, &mut out);
         }
-        (std::mem::replace(&mut self.out, body), inside)
+        let flags: HashSet<LocalId> = together.iter().map(|guard| guard.flag).collect();
+        for guard in guards.iter().filter(|guard| !flags.contains(&guard.flag)) {
+            self.guard_alone(f, guard, &mut out.inside);
+        }
+        out.before = std::mem::replace(&mut self.out, body);
+        out
+    }
+
+    /// A value that can lose parts has a type of its own.
+    fn guard_alone(&mut self, f: &IrFunction, guard: &Guard, inside: &mut String) {
+        let Guard { local, flag, parts } = guard;
+        let (ty, ct) = (&f.locals[*local].ty, self.c_type(&f.locals[*local].ty));
+        let Some(parts) = parts else {
+            let m = self.mangle(ty);
+            writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{m}))) KrGuard_{m} g{local} = {{ &v{local}, &v{flag} }};").unwrap();
+            return;
+        };
+        let gone = guard.gone();
+        let name = format!("{}_{local}", c_fn_name(&f.name));
+        let fields: String = gone.iter().map(|id| format!(" const bool* v{id};")).collect();
+        let copies: String = gone.iter().map(|id| format!(" const bool v{id} = *g->v{id};")).collect();
+        write!(
+            self.out,
+            "typedef struct {{ const {ct}* v; const bool* on;{fields} }} KrGuard_{name};\n\
+             KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{name}(KrGuard_{name}* g) {{\n\
+             \x20   if (KR_LIKELY(!*g->on)) return;\n\
+             \x20   {ct} v{local} = *g->v;{copies}\n"
+        )
+        .unwrap();
+        self.emit_inst(f, &IrInst::DropParts { flag: None, parts: parts.clone() });
+        self.out.push_str("}\n");
+        let addresses: String = gone.iter().map(|id| format!(", &v{id}")).collect();
+        writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{name}))) KrGuard_{name} g{local} = {{ &v{local}, &v{flag}{addresses} }};").unwrap();
+    }
+
+    /// One guard for all of these. The values and their flags are in one struct, which stays in memory, and one function
+    /// closes them. So the function has one place for crashes, and clang writes nothing out for each call. Each `return`
+    /// says before that everything is closed.
+    fn guard_together(&mut self, f: &IrFunction, guards: &[&Guard], given: &[LocalId], out: &mut Guards) {
+        let name = format!("{}_{}", c_fn_name(&f.name), guards[0].local);
+        let flags: BTreeSet<LocalId> = guards.iter().flat_map(|guard| guard.gone().into_iter().chain([guard.flag])).collect();
+        let values: BTreeSet<LocalId> = guards.iter().map(|guard| guard.local).collect();
+        let names: String = flags.iter().map(|id| format!(", v{id}")).collect();
+        let fields: String = values.iter().map(|id| format!(" {} v{id};", self.local_c_type(f, *id))).collect();
+        writeln!(self.out, "typedef struct {{ bool done{names};{fields} }} KrOwn_{name};").unwrap();
+        writeln!(self.out, "KR_UNUSED static __attribute__((noinline, cold, minsize, nothrow)) void kr_lost_{name}(const KrOwn_{name}* own) {{").unwrap();
+        for guard in guards.iter().rev() {
+            let Guard { local, flag, parts } = guard;
+            let ct = self.local_c_type(f, *local);
+            let copies: String = guard.gone().iter().map(|id| format!(" const bool v{id} = own->v{id};")).collect();
+            writeln!(self.out, "    if (own->v{flag}) {{\n    {ct} v{local} = own->v{local};{copies}").unwrap();
+            let close = match parts {
+                Some(parts) => IrInst::DropParts { flag: None, parts: parts.clone() },
+                None => IrInst::Drop { local: *local, flag: None },
+            };
+            self.emit_inst(f, &close);
+            self.out.push_str("    }\n");
+        }
+        writeln!(
+            self.out,
+            "}}\n\
+             KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{name}(const KrOwn_{name}* own) {{\n\
+             \x20   if (KR_UNLIKELY(!own->done)) kr_lost_{name}(own);\n\
+             }}"
+        )
+        .unwrap();
+        writeln!(out.inside, "    __attribute__((cleanup(kr_guard_{name}))) KrOwn_{name} kr_own;").unwrap();
+        writeln!(out.inside, "    __builtin_memset(&kr_own, 0, {});", flags.len() + 1).unwrap();
+        out.in_struct = values.into_iter().chain(flags).collect();
+        for id in &out.in_struct {
+            if given.contains(id) {
+                writeln!(out.inside, "    kr_own.v{id} = v{id};").unwrap();
+            } else if f.locals[*id].ty != Type::Bool && !self.written_first.contains(id) {
+                writeln!(out.inside, "    kr_own.v{id} = ({}){{0}};", self.local_c_type(f, *id)).unwrap();
+            }
+        }
+        for id in &out.in_struct {
+            writeln!(out.inside, "#define v{id} kr_own.v{id}").unwrap();
+        }
     }
 
     fn emit_drop_call(&self, ty: &Type, ptr_expr: &str) -> Option<String> {
@@ -4036,15 +4208,15 @@ impl<'a> CGenerator<'a> {
                         for (fidx, (_, fty)) in var.fields.iter().enumerate() {
                             if self.direct_scc_of(fty) == Some(scc_id) {
                                 if max_ch == 1 {
-                                    lines.push(format!("_next = {ptr_var}->u.v{vidx}.f{fidx};"));
+                                    lines.push(format!("_next = {ptr_var}->u.c{vidx}.f{fidx};"));
                                 } else {
                                     lines.push(format!(
-                                        "if ({ptr_var}->u.v{vidx}.f{fidx} != NULL) _ch[_nch++] = {ptr_var}->u.v{vidx}.f{fidx};"
+                                        "if ({ptr_var}->u.c{vidx}.f{fidx} != NULL) _ch[_nch++] = {ptr_var}->u.c{vidx}.f{fidx};"
                                     ));
                                 }
-                                lines.push(format!("{ptr_var}->u.v{vidx}.f{fidx} = NULL;"));
+                                lines.push(format!("{ptr_var}->u.c{vidx}.f{fidx} = NULL;"));
                             } else if let Some(dc) =
-                                self.emit_drop_call(fty, &format!("&{ptr_var}->u.v{vidx}.f{fidx}"))
+                                self.emit_drop_call(fty, &format!("&{ptr_var}->u.c{vidx}.f{fidx}"))
                             {
                                 lines.push(format!("{dc};"));
                             }
@@ -4365,14 +4537,14 @@ impl<'a> CGenerator<'a> {
                             let tag = b_off + box_idx[fty];
                             writeln!(
                                 self.out,
-                                "            if (v->u.v{vidx}.f{fidx} != NULL) {{ kr_dstk{scc_id}_push_box(stk, {tag}u, v->u.v{vidx}.f{fidx}); v->u.v{vidx}.f{fidx} = NULL; }}"
+                                "            if (v->u.c{vidx}.f{fidx} != NULL) {{ kr_dstk{scc_id}_push_box(stk, {tag}u, v->u.c{vidx}.f{fidx}); v->u.c{vidx}.f{fidx} = NULL; }}"
                             )
                             .unwrap();
                         } else {
                             self.emit_scc_drop_field(
                                 scc_id,
                                 fty,
-                                &format!("(&v->u.v{vidx}.f{fidx})"),
+                                &format!("(&v->u.c{vidx}.f{fidx})"),
                                 &box_idx,
                                 b_off,
                                 &list_idx,
@@ -4864,15 +5036,15 @@ impl<'a> CGenerator<'a> {
                             let fct = self.c_type(fty);
                             writeln!(
                                 self.out,
-                                "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); dst->u.v{vidx}.f{fidx} = _b; kr_cstk{scc_id}_push_item(stk, {tag}u, src->u.v{vidx}.f{fidx}, _b); }}"
+                                "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); dst->u.c{vidx}.f{fidx} = _b; kr_cstk{scc_id}_push_item(stk, {tag}u, src->u.c{vidx}.f{fidx}, _b); }}"
                             )
                             .unwrap();
                         } else {
                             self.emit_scc_clone_field(
                                 scc_id,
                                 fty,
-                                &format!("(&src->u.v{vidx}.f{fidx})"),
-                                &format!("(&dst->u.v{vidx}.f{fidx})"),
+                                &format!("(&src->u.c{vidx}.f{fidx})"),
+                                &format!("(&dst->u.c{vidx}.f{fidx})"),
                                 &item_idx,
                                 i_off,
                                 &list_idx,
@@ -5374,8 +5546,8 @@ impl<'a> CGenerator<'a> {
                         {
                             let eq = self.emit_eq_expr(
                                 fty,
-                                &format!("a->u.v{vidx}.f{fidx}"),
-                                &format!("b->u.v{vidx}.f{fidx}"),
+                                &format!("a->u.c{vidx}.f{fidx}"),
+                                &format!("b->u.c{vidx}.f{fidx}"),
                             );
                             writeln!(self.out, "            if (!({eq})) return false;").unwrap();
                         }
@@ -5385,15 +5557,15 @@ impl<'a> CGenerator<'a> {
                             let tag = p_off + pair_idx[fty];
                             writeln!(
                                 self.out,
-                                "            kr_estk{scc_id}_push_pair(stk, {tag}u, a->u.v{vidx}.f{fidx}, b->u.v{vidx}.f{fidx});"
+                                "            kr_estk{scc_id}_push_pair(stk, {tag}u, a->u.c{vidx}.f{fidx}, b->u.c{vidx}.f{fidx});"
                             )
                             .unwrap();
                         } else if self.direct_scc_of(fty) == Some(scc_id) {
                             self.emit_scc_eq_field(
                                 scc_id,
                                 fty,
-                                &format!("(&a->u.v{vidx}.f{fidx})"),
-                                &format!("(&b->u.v{vidx}.f{fidx})"),
+                                &format!("(&a->u.c{vidx}.f{fidx})"),
+                                &format!("(&b->u.c{vidx}.f{fidx})"),
                                 &pair_idx,
                                 p_off,
                                 &list_idx,
@@ -5921,14 +6093,14 @@ impl<'a> CGenerator<'a> {
                             if self.registry.is_boxed_enum_field(name, fty) {
                                 let fct = self.c_type(fty);
                                 let inner_drop = self
-                                    .emit_drop_call(fty, &format!("v->u.v{vidx}.f{fidx}"))
+                                    .emit_drop_call(fty, &format!("v->u.c{vidx}.f{fidx}"))
                                     .map(|c| format!("{c}; "))
                                     .unwrap_or_default();
                                 drops.push(format!(
-                                    "if (v->u.v{vidx}.f{fidx} != NULL) {{ {inner_drop}kr_free(v->u.v{vidx}.f{fidx}, sizeof({fct})); v->u.v{vidx}.f{fidx} = NULL; }}"
+                                    "if (v->u.c{vidx}.f{fidx} != NULL) {{ {inner_drop}kr_free(v->u.c{vidx}.f{fidx}, sizeof({fct})); v->u.c{vidx}.f{fidx} = NULL; }}"
                                 ));
                             } else if let Some(dc) =
-                                self.emit_drop_call(fty, &format!("&v->u.v{vidx}.f{fidx}"))
+                                self.emit_drop_call(fty, &format!("&v->u.c{vidx}.f{fidx}"))
                             {
                                 drops.push(format!("{dc};"));
                             }
@@ -6089,19 +6261,19 @@ impl<'a> CGenerator<'a> {
                                     let fct = self.c_type(fty);
                                     let c = self.emit_clone_expr(
                                         fty,
-                                        &format!("(*v.u.v{vidx}.f{fidx})"),
+                                        &format!("(*v.u.c{vidx}.f{fidx})"),
                                     );
                                     writeln!(
                                         self.out,
-                                        "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); *_b = {c}; out.u.v{vidx}.f{fidx} = _b; }}"
+                                        "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); *_b = {c}; out.u.c{vidx}.f{fidx} = _b; }}"
                                     )
                                     .unwrap();
                                 } else if !is_scalar_copy(fty) && *fty != Type::StrView {
                                     let c = self.emit_clone_expr(
                                         fty,
-                                        &format!("v.u.v{vidx}.f{fidx}"),
+                                        &format!("v.u.c{vidx}.f{fidx}"),
                                     );
-                                    writeln!(self.out, "            out.u.v{vidx}.f{fidx} = {c};")
+                                    writeln!(self.out, "            out.u.c{vidx}.f{fidx} = {c};")
                                         .unwrap();
                                 }
                             }
@@ -6215,13 +6387,13 @@ impl<'a> CGenerator<'a> {
                             for (fidx, (_, fty)) in var.fields.iter().enumerate() {
                                 let (ae, be) = if self.registry.is_boxed_enum_field(name, fty) {
                                     (
-                                        format!("(*{a}.u.v{vidx}.f{fidx})"),
-                                        format!("(*{b}.u.v{vidx}.f{fidx})"),
+                                        format!("(*{a}.u.c{vidx}.f{fidx})"),
+                                        format!("(*{b}.u.c{vidx}.f{fidx})"),
                                     )
                                 } else {
                                     (
-                                        format!("{a}.u.v{vidx}.f{fidx}"),
-                                        format!("{b}.u.v{vidx}.f{fidx}"),
+                                        format!("{a}.u.c{vidx}.f{fidx}"),
+                                        format!("{b}.u.c{vidx}.f{fidx}"),
                                     )
                                 };
                                 let eq = self.emit_eq_expr(fty, &ae, &be);
@@ -6349,7 +6521,7 @@ impl<'a> CGenerator<'a> {
 
     fn fn_sig_string(&self, f: &IrFunction) -> String {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
-        let mut params = Vec::new();
+        let mut params = self.closure_param(f);
         for (id, _, ty) in &f.params {
             params.push(format!("{} v{id}", self.c_param_type(ty)));
         }
@@ -6358,12 +6530,19 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{}{ret_ct} {}({plist})", self.never_inline(&f.name), self.linkage(), c_fn_name(&f.name))
+        let linkage = self.linkage_of(f, self.linkage());
+        format!("{}{linkage}{ret_ct} {}({plist})", self.never_inline(&f.name), c_fn_name(&f.name))
+    }
+
+    /// The closure itself, as the first parameter of its code.
+    fn closure_param(&self, f: &IrFunction) -> Vec<String> {
+        let closure = f.closure.iter();
+        closure.map(|c| format!("{} const* closure", self.c_type(&Type::Fn(Box::new(c.ty.clone()))))).collect()
     }
 
     fn fn_decl_sig_string(&self, f: &IrFunction) -> String {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
-        let mut params = Vec::new();
+        let mut params = self.closure_param(f);
         for (id, _, ty) in &f.params {
             params.push(format!("{} v{id}", self.c_param_type(ty)));
         }
@@ -6372,7 +6551,8 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{}{ret_ct} {}({plist})", self.never_inline(&f.name), self.decl_linkage(), c_fn_name(&f.name))
+        let linkage = self.linkage_of(f, self.decl_linkage());
+        format!("{}{linkage}{ret_ct} {}({plist})", self.never_inline(&f.name), c_fn_name(&f.name))
     }
 
     /// The functions in C that this program calls. Each is a small one that calls the real one, see `c_code`.
@@ -6395,7 +6575,9 @@ impl<'a> CGenerator<'a> {
         self.emit_c_fn_decls();
         self.out.push_str("/* Forward function declarations */\n");
         for f in self.all_functions() {
-            writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
+            if !self.in_one_file.contains(&f.name) {
+                writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
+            }
             if !self.module.sources.is_empty() {
                 writeln!(self.out, "extern const KrAt kr_at_{}[] KR_HIDDEN;", c_fn_name(&f.name)).unwrap();
             }
@@ -6544,6 +6726,63 @@ impl<'a> CGenerator<'a> {
         if self.map_loops.contains(&id) { "KrMapLoop".to_string() } else { self.c_type(&f.locals[id].ty) }
     }
 
+    /// The name of the C function for `retain` or `sort_by` with the closure in this local, without the function around it.
+    fn items_fn(&self, op: ItemsOp, closure: LocalId) -> String {
+        format!("kr_{}_{}_{closure}", op.name(), self.checks_of)
+    }
+
+    /// Writes the C functions for `retain` and `sort_by` in `f`. Each call gets its own, so that the C compiler can put the
+    /// code of the closure in there.
+    fn emit_items_fns(&mut self, f: &IrFunction) {
+        let mut done = HashSet::new();
+        for inst in f.blocks.iter().flat_map(|block| &block.insts) {
+            let IrInst::Call { callee: IrCallee::List { op, item, function }, args, .. } = inst else { continue };
+            let closure = args[1];
+            if !done.insert((*op, closure)) {
+                continue;
+            }
+            let ty = &f.locals[closure].ty;
+            let (_, takes) = ty.as_closure().expect("a closure");
+            let item_at = |at: &str| match &takes.params[0] {
+                Type::StrView if *item == Type::Str => format!("kr_str_as_view({at})"),
+                Type::Ref { .. } if takes.params[0] != *item => self.ref_to(item, &format!("*({at})")),
+                _ => format!("*({at})"),
+            };
+            let (a, b) = (item_at("a"), item_at("b"));
+            let code = function.as_ref().map_or("f->code".to_string(), |name| c_fn_name(name));
+            let end = format!("{}_{closure}", self.checks_of);
+            let (ct, head) = (self.c_type(item), self.c_type(ty.behind_pointers()));
+            write!(self.out, "typedef {ct} ITEM_{end};\ntypedef {head} const* CLOSURE_{end};\n").unwrap();
+            let template = match op {
+                ItemsOp::Retain => {
+                    let close = self.emit_drop_call(item, "(a)");
+                    let (closes, close) = (close.is_some(), close.unwrap_or("((void)(a))".to_string()));
+                    writeln!(self.out, "#define KEEP_{end}(a) {code}(f, {a})").unwrap();
+                    writeln!(self.out, "#define CLOSES_{end} {closes}\n#define CLOSE_{end}(a) {close}").unwrap();
+                    include_str!("c_code/retain.h")
+                }
+                ItemsOp::SortBy => {
+                    writeln!(self.out, "#define BEFORE_{end}(a, b) {code}(f, {a}, {b})").unwrap();
+                    include_str!("c_code/sort_by.h")
+                }
+            };
+            // Without the comment for the readers of the template.
+            let template = template.split_once("*/\n").map_or(template, |(_, code)| code);
+            writeln!(self.out, "{}", template.replace("_X", &format!("_{end}"))).unwrap();
+        }
+    }
+
+    /// Declares the structs of the closures in `f` that are made for the variables `here`.
+    fn declare_closures(&mut self, f: &IrFunction, here: impl Fn(&LocalId) -> bool) {
+        for inst in f.blocks.iter().flat_map(|block| &block.insts) {
+            if let IrInst::MakeClosure { dst, function, .. } = inst
+                && here(dst)
+            {
+                writeln!(self.out, "    KR_UNUSED KrOutside_{} k{dst};", c_fn_name(function)).unwrap();
+            }
+        }
+    }
+
     fn emit_outlined_loop_helper(
         &mut self,
         f: &IrFunction,
@@ -6554,8 +6793,9 @@ impl<'a> CGenerator<'a> {
         guards: &[Guard],
     ) {
         let guards: Vec<Guard> = guards.iter().filter(|guard| outline.local_vars.contains(&guard.local)).cloned().collect();
-        let (types, guards) = self.guards_of(f, &guards);
-        self.out.push_str(&types);
+        let given = [outline.live_ins.as_slice(), &outline.live_outs].concat();
+        let guards = self.guards_of(f, &guards, &given);
+        self.out.push_str(&guards.before);
         let mut params = Vec::new();
         let mut void_suppressions = Vec::new();
 
@@ -6607,12 +6847,13 @@ impl<'a> CGenerator<'a> {
             // Also if the loop only sets it: a loop that doesn't get there leaves the old value.
             writeln!(self.out, "    KR_UNUSED {ct} v{id} = *_out_v{id};").unwrap();
         }
-        for &id in &outline.local_vars {
+        for &id in outline.local_vars.iter().filter(|id| !guards.in_struct.contains(id)) {
             let ct = self.local_c_type(f, id);
             let start = self.start_value(id);
             writeln!(self.out, "    KR_UNUSED {ct} v{id}{start};").unwrap();
         }
-        self.out.push_str(&guards);
+        self.declare_closures(f, |id| outline.local_vars.contains(id));
+        self.out.push_str(&guards.inside);
         if let Some(promo) = &outline.promo {
             self.emit_promo_var_decls(promo);
         }
@@ -6695,9 +6936,10 @@ impl<'a> CGenerator<'a> {
             for &id in &outline.live_outs {
                 writeln!(self.out, "    *_out_v{id} = v{id};").unwrap();
             }
-            writeln!(self.out, "    return;").unwrap();
+            let done = if guards.in_struct.is_empty() { "" } else { "kr_own.done = true; " };
+            writeln!(self.out, "    {done}return;").unwrap();
         }
-        writeln!(self.out, "}}\n").unwrap();
+        writeln!(self.out, "}}\n{}", guards.after()).unwrap();
 
         self.active_exit_bb = None;
         self.hoisted_bufs = saved_hoisted;
@@ -6724,7 +6966,8 @@ impl<'a> CGenerator<'a> {
 
         let cname = c_fn_name(&f.name);
         self.checks_of.clone_from(&cname);
-        let param_ids: HashSet<LocalId> = f.params.iter().map(|(id, _, _)| *id).collect();
+        self.emit_items_fns(f);
+        let param_ids: HashSet<LocalId> = f.given().collect();
 
         // Only consider basic blocks actually targeted by a jump/branch/switch (plus entry `bb0`).
         let mut targeted_bbs: HashSet<usize> = HashSet::new();
@@ -6762,7 +7005,7 @@ impl<'a> CGenerator<'a> {
 
         // Analyze function-entry hoistable `&[T]` / `&mut [T]` / `&str` parameters,
         // loop-region hoistable local buffers, and intra-block single-use expression folding.
-        let fn_hoists = analyze_fn_hoistable_params(f);
+        let fn_hoists = if f.closure.is_some() { Vec::new() } else { analyze_fn_hoistable_params(f) };
         let fn_hoist_map: HashMap<LocalId, &HoistEntry> = fn_hoists
             .iter()
             .map(|h| (h.root_local, h))
@@ -6797,6 +7040,8 @@ impl<'a> CGenerator<'a> {
         }
 
         self.addr_taken = collect_fn_addr_taken(f, &targeted_bbs);
+        // Something outside has a pointer to each of these.
+        self.addr_taken.extend(f.captured());
         let fold_plan = analyze_fn_folding(
             f,
             &targeted_bbs,
@@ -6869,6 +7114,13 @@ impl<'a> CGenerator<'a> {
         let (loop_guards, guards): (Vec<Guard>, Vec<Guard>) = guards.into_iter().partition(|guard| {
             loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(&guard.local))
         });
+
+        self.written_first = if many_to_close(&guards) || many_to_close(&loop_guards) {
+            let guarded = guards.iter().chain(&loop_guards).map(|guard| guard.local).collect();
+            written_before_read(f, &targeted_bbs, &guarded)
+        } else {
+            HashSet::new()
+        };
 
         // Eliminate dead pure drop flags across non-outlined blocks.
         let guarded = guards.iter().map(|guard| guard.flag).collect();
@@ -6978,8 +7230,11 @@ impl<'a> CGenerator<'a> {
             }
         }
 
-        let (guard_types, guards) = self.guards_of(f, &guards);
-        self.out.push_str(&guard_types);
+        let given: Vec<LocalId> = f.given().collect();
+        let guards = self.guards_of(f, &guards, &given);
+        self.out.push_str(&guards.before);
+        self.has_struct = !guards.in_struct.is_empty();
+        let outside = f.captured();
 
         let use_noalias_worker = !fn_hoists.is_empty();
         let radix_dispatch = if !use_noalias_worker {
@@ -7031,7 +7286,15 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    (void)v{id};").unwrap();
                 }
             }
+            if f.closure.is_some() && !outside.iter().any(|id| live_locals[*id]) {
+                self.out.push_str("    (void)closure;\n");
+            }
         }
+        for id in outside.iter().filter(|id| live_locals[**id]) {
+            let ct = self.c_type(&f.locals[*id].ty);
+            writeln!(self.out, "    {ct}* const c{id} = ((KrOutside_{cname} const*)closure)->c{id};").unwrap();
+        }
+        let start = self.out.len();
 
         // Declare live non-folded locals, packing non-pointer locals of the same C type up to 12 per line.
         let mut by_type_order: Vec<String> = Vec::new();
@@ -7041,6 +7304,7 @@ impl<'a> CGenerator<'a> {
                 || !live_locals[loc.id]
                 || fold_plan.folded_locals.contains(&loc.id)
                 || dead_drop_flags.contains(&loc.id)
+                || guards.in_struct.contains(&loc.id)
                 || (use_noalias_worker && hoisted_alias_ids.contains(&loc.id))
                 || self.declared_later.contains(&loc.id)
             {
@@ -7076,7 +7340,10 @@ impl<'a> CGenerator<'a> {
         for promo in &fn_loop_promos {
             self.emit_promo_var_decls(promo);
         }
-        self.out.push_str(&guards);
+        // The ones in a loop with a helper of its own are declared there.
+        let in_helper = |id: &LocalId| loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(id));
+        self.declare_closures(f, |id| live_locals[*id] && !in_helper(id));
+        self.out.push_str(&guards.inside);
 
         if let Some(dispatch) = radix_dispatch {
             self.out.push_str(&dispatch);
@@ -7210,7 +7477,12 @@ impl<'a> CGenerator<'a> {
             }
         }
 
-        writeln!(self.out, "}}\n").unwrap();
+        if !outside.is_empty() {
+            let body = self.out.split_off(start);
+            with_outside(&body, outside, &mut self.out);
+        }
+        writeln!(self.out, "}}\n{}", guards.after()).unwrap();
+        self.has_struct = false;
 
         if use_noalias_worker {
             writeln!(self.out, "{} {{", self.fn_sig_string(f)).unwrap();
@@ -7256,8 +7528,7 @@ impl<'a> CGenerator<'a> {
         self.addr_taken.clear();
         self.const_ints.clear();
 
-        let test = f.name.strip_prefix("test#").and_then(|number| self.module.tests.get(number.parse::<usize>().ok()?));
-        let name = test.map_or_else(|| calls::shown_name(&f.name), |test| format!("test \"{}\"", test.name));
+        let name = calls::shown_name(&f.name, |test| self.module.tests.get(test).map(|test| &test.name[..]));
         let mut checks: Vec<(Span, usize)> = self.checks.take().into_iter().collect();
         self.callers.push(Caller { c_name: cname.clone(), name, calls: self.calls.take(), uses: HashSet::new() });
         if !checks.is_empty() {
@@ -7827,11 +8098,11 @@ impl<'a> CGenerator<'a> {
                         let fct = self.c_type(fty);
                         writeln!(
                             self.out,
-                            "    {{ {fct}* _eb = ({fct}*)kr_xmalloc(sizeof({fct})); *_eb = {fe}; v{dst}.u.v{variant_idx}.f{fidx} = _eb; }}"
+                            "    {{ {fct}* _eb = ({fct}*)kr_xmalloc(sizeof({fct})); *_eb = {fe}; v{dst}.u.c{variant_idx}.f{fidx} = _eb; }}"
                         )
                         .unwrap();
                     } else {
-                        writeln!(self.out, "    v{dst}.u.v{variant_idx}.f{fidx} = {fe};")
+                        writeln!(self.out, "    v{dst}.u.c{variant_idx}.f{fidx} = {fe};")
                             .unwrap();
                     }
                 }
@@ -7871,19 +8142,19 @@ impl<'a> CGenerator<'a> {
                     if *borrow_field {
                         writeln!(
                             self.out,
-                            "    v{dst} = v{scrutinee}{acc}u.v{variant_idx}.f{field_idx};"
+                            "    v{dst} = v{scrutinee}{acc}u.c{variant_idx}.f{field_idx};"
                         )
                         .unwrap();
                     } else {
                         let fct = self.c_type(fty);
                         writeln!(
                             self.out,
-                            "    {{ {fct}* _eb = v{scrutinee}{acc}u.v{variant_idx}.f{field_idx}; v{dst} = *_eb; kr_free(_eb, sizeof({fct})); }}"
+                            "    {{ {fct}* _eb = v{scrutinee}{acc}u.c{variant_idx}.f{field_idx}; v{dst} = *_eb; kr_free(_eb, sizeof({fct})); }}"
                         )
                         .unwrap();
                     }
                 } else {
-                    let mut field = format!("v{scrutinee}{acc}u.v{variant_idx}.f{field_idx}");
+                    let mut field = format!("v{scrutinee}{acc}u.c{variant_idx}.f{field_idx}");
                     if *borrow_field {
                         field = match self.local_type(*dst) {
                             view if is_view(view) => self.ref_to(behind_refs(view), &field),
@@ -8714,21 +8985,58 @@ impl<'a> CGenerator<'a> {
                 (Some(m), at) => writeln!(self.out, "    kr_panic_assert(v{m}, {at});").unwrap(),
                 (None, at) => writeln!(self.out, "    kr_panic_at(\"assertion failed\", {at});").unwrap(),
             },
+            IrInst::MakeClosure { dst, function, captured } => {
+                writeln!(self.out, "    k{dst}.head.code = {};", c_fn_name(function)).unwrap();
+                let made = self.module.functions.iter().find(|f| f.name == *function).unwrap();
+                for (inside, pointer) in made.captured().iter().zip(captured) {
+                    writeln!(self.out, "    k{dst}.c{inside} = {};", self.val_expr(*pointer)).unwrap();
+                }
+                writeln!(self.out, "    v{dst} = &k{dst}.head;").unwrap();
+            }
             IrInst::NullFail { function, at } => {
                 let message = format!("the C function `{function}` gave null, but its type has no `?`");
                 let at = self.at(*at);
                 writeln!(self.out, "    kr_panic_at(\"{message}\", {at});").unwrap();
             }
             IrInst::Call { dst, callee: IrCallee::Text(op), args, .. } => self.emit_text_op(*dst, *op, args),
+            IrInst::Call { callee: IrCallee::List { op, .. }, args, at, .. } => {
+                let [list, closure] = args[..] else { unreachable!("a list and a closure") };
+                let (name, items) = (self.items_fn(*op, closure), self.val_expr(list));
+                let len = match self.local_type(list).behind_pointers() {
+                    Type::Array(_, len) => format!("{len}u"),
+                    _ if *op == ItemsOp::Retain => format!("&{items}->len"),
+                    _ => format!("{items}->len"),
+                };
+                writeln!(self.out, "    {}{name}({items}->data, {len}, v{closure});", self.call_at(*at)).unwrap();
+            }
             IrInst::Call { dst, callee, args, at } => {
                 let is_c = matches!(callee, IrCallee::Function(name) if self.registry.c_functions.contains(name));
+                let closure = match callee {
+                    IrCallee::Value(value) => Some(*value).filter(|id| self.local_type(*id).as_closure().is_some()),
+                    _ => None,
+                };
                 let value = |a: &LocalId| if is_c { self.c_argument(*a) } else { self.val_expr(*a) };
-                let parts: Vec<String> = args.iter().map(value).collect();
+                let mut parts: Vec<String> = args.iter().map(value).collect();
                 let callee = match callee {
                     IrCallee::Function(name) => c_fn_name(name),
+                    IrCallee::Closure { function, closure } => {
+                        parts.insert(0, format!("v{closure}"));
+                        c_fn_name(function)
+                    }
                     IrCallee::Value(f) => format!("v{f}"),
-                    IrCallee::Text(_) => unreachable!("written out above"),
+                    IrCallee::Text(_) | IrCallee::List { .. } => unreachable!("written out above"),
                 };
+                // The code of the closure is read first, so that the C compiler can see where the call goes.
+                if let Some(value) = closure {
+                    let ty = self.c_type(self.local_type(value).behind_pointers());
+                    let parts: String = parts.iter().map(|part| format!(", {part}")).collect();
+                    let to = dst.map_or(String::new(), |d| format!("v{d} = "));
+                    if let Some(d) = dst.filter(|d| self.declared_later.contains(d)) {
+                        writeln!(self.out, "    KR_UNUSED {} v{d};", self.local_c_type(f, d)).unwrap();
+                    }
+                    writeln!(self.out, "    {{ {ty}_code code = v{value}->code; {to}{}code(v{value}{parts}); }}", self.call_at(*at)).unwrap();
+                    return;
+                }
                 let call = format!("{}{callee}({})", self.call_at(*at), parts.join(", "));
                 match dst {
                     Some(d) if self.declared_later.contains(d) => {
@@ -9352,7 +9660,7 @@ impl<'a> CGenerator<'a> {
                 if fidx > 0 {
                     self.emit_show_text(", ");
                 }
-                let field = format!("v->u.v{vidx}.f{fidx}");
+                let field = format!("v->u.c{vidx}.f{fidx}");
                 let is_boxed = self.registry.is_boxed_enum_field(name, fty);
                 self.emit_show_expr(&if is_boxed { format!("(*{field})") } else { field }, fty, true);
             }
@@ -9583,9 +9891,20 @@ impl<'a> CGenerator<'a> {
             }
             IrTerm::Return(Some(v)) => {
                 let e = self.val_expr(*v);
-                writeln!(self.out, "    return {e};").unwrap();
+                if !self.has_struct {
+                    writeln!(self.out, "    return {e};").unwrap();
+                } else if e == format!("v{v}") {
+                    writeln!(self.out, "    kr_own.done = true; return {e};").unwrap();
+                } else {
+                    // This can still crash.
+                    let ct = self.c_type(&Self::fn_ret_type(f));
+                    writeln!(self.out, "    {{ {ct} result = {e}; kr_own.done = true; return result; }}").unwrap();
+                }
             }
-            IrTerm::Return(None) => writeln!(self.out, "    return;").unwrap(),
+            IrTerm::Return(None) => {
+                let done = if self.has_struct { "kr_own.done = true; " } else { "" };
+                writeln!(self.out, "    {done}return;").unwrap();
+            }
             IrTerm::Unreachable => writeln!(self.out, "    kr_fatal(\"unreachable\");").unwrap(),
         }
     }
@@ -9686,6 +10005,129 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         self.registry.written_from.get(&f.name).map_or(f.name.as_str(), String::as_str)
     }
 
+    /// Writes a function that does `call` and gives its result, or `none` if there was a panic in it. Without a result, it
+    /// gives `false` for that. `fields` are the parameters that `call` finds in `_c`.
+    fn emit_catch(&mut self, f: &IrFunction, fields: &[(String, LocalId)], call: &str) {
+        let (cname, sig, ret_ty) = (c_fn_name(&f.name), self.fn_sig_string(f), Self::fn_ret_type(f));
+        let ret_ct = self.c_type(&ret_ty);
+        let types: Vec<String> = fields.iter().map(|(name, id)| format!("{} {name};", self.c_type(&f.locals[*id].ty))).collect();
+        let types = types.join(" ");
+        let Type::Optional(result) = &ret_ty else {
+            let values: Vec<String> = fields.iter().map(|(_, id)| format!("v{id}")).collect();
+            writeln!(
+                self.out,
+                "typedef struct {{ {types} }} _KrCatch_{cname};
+KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
+    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+    {call};
+}}
+{sig} {{
+    _KrCatch_{cname} _c = {{ {} }};
+    return !kr_crash_catch(_kr_catch_{cname}, &_c);
+}}\n",
+                values.join(", "),
+            )
+            .unwrap();
+            return;
+        };
+        let result_ct = self.c_type(result);
+        let none;
+        let (none, some) = if is_nullable_pointer(&ret_ty) {
+            ("return NULL;", "return _c.result;".to_string())
+        } else if self.is_opt_boxed(&ret_ty) {
+            let some = format!(
+                "{result_ct}* _box = ({result_ct}*)kr_xmalloc(sizeof({result_ct}));
+    *_box = _c.result;
+    return _box;"
+            );
+            ("return NULL;", some)
+        } else {
+            none = format!("{{ {} return _res; }}", self.put_none(&ret_ty, "_res"));
+            (none.as_str(), format!("{}\n    return _res;", self.put_some(&ret_ty, "_res", "_c.result")))
+        };
+        let result_here = match none.contains("_res") {
+            true => format!("    {ret_ct} _res;\n    memset(&_res, 0, sizeof(_res));\n"),
+            false => String::new(),
+        };
+        let values: String = fields.iter().map(|(name, id)| format!("    _c.{name} = v{id};\n")).collect();
+        writeln!(
+            self.out,
+            "typedef struct {{ {types} {result_ct} result; }} _KrCatch_{cname};
+KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
+    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+    _c->result = {call};
+}}
+{sig} {{
+    _KrCatch_{cname} _c;
+{values}{result_here}    if (kr_crash_catch(_kr_catch_{cname}, &_c)) {none}
+    {some}
+}}\n",
+        )
+        .unwrap();
+    }
+
+    /// Writes the function of `sync.catch_panic(|| ..)`. It gets the closure, and then what goes to it.
+    fn emit_caught_closure(&mut self, f: &IrFunction) {
+        let fields: Vec<(String, LocalId)> = f.params.iter().enumerate().map(|(i, (id, _, _))| (format!("a{i}"), *id)).collect();
+        self.emit_catch(f, &fields, &call_in_start(f, "_c->"));
+    }
+
+    /// Writes a function that starts a task with its parameters. They wait in a struct until the task runs. If it gives a
+    /// task, the result goes into a block that the task and whoever waits for it share.
+    fn emit_start(&mut self, f: &IrFunction, start: &IrStart) {
+        let cname = c_fn_name(&f.name);
+        let kr_spawn = if start.way == IrWay::Thread { "kr_spawn_os" } else { "kr_spawn" };
+        let mut fields: Vec<String> =
+            f.params.iter().enumerate().map(|(i, (_, _, ty))| format!("{} a{i};", self.c_type(ty))).collect();
+        let call = call_in_start(f, "a.");
+        let mut values: Vec<String> = f.params.iter().map(|(id, _, _)| format!("v{id}")).collect();
+        let ty = &start.result;
+        let mut runs = match self.emit_drop_call(ty, "&unused") {
+            Some(drop) => format!("    {} unused = {call};\n    {drop};\n", self.c_type(ty)),
+            None => format!("    {call};\n"),
+        };
+        let mut gives = String::new();
+        if f.return_type != Type::Void {
+            let block = format!("KrTaskOf_{}", self.mangle(ty));
+            fields.insert(0, format!("{block}* join;"));
+            values.insert(0, format!("({block}*)kr_join_new(sizeof({block}))"));
+            let put = if *ty == Type::Void { "" } else { "a.join->result = " };
+            let drop_result = self.emit_drop_call(ty, "&a.join->result").map(|d| format!("        {d};\n"));
+            runs = format!(
+                "    __attribute__((cleanup(kr_join_crash))) KrJoinTask here = {{ &a.join->join, sizeof(*a.join) }};
+    {put}{call};
+    here.join = NULL;
+    if (kr_join_end(&a.join->join, KR_JOIN_DONE)) {{
+{}        kr_free(a.join, sizeof(*a.join));
+    }}
+",
+                drop_result.unwrap_or_default()
+            );
+            gives = format!("    return ({}){{ .f_raw = (size_t)(uintptr_t)a.join }};\n", self.c_type(&f.return_type));
+        }
+        let sig = self.fn_sig_string(f);
+        if fields.is_empty() {
+            let run = format!("KR_UNUSED static void _kr_run_{cname}(void* _raw) {{\n    (void)_raw;\n{runs}}}");
+            writeln!(self.out, "{run}\n{sig} {{\n    {kr_spawn}(_kr_run_{cname}, NULL, 0);\n}}\n").unwrap();
+            return;
+        }
+        writeln!(
+            self.out,
+            "typedef struct {{ {} }} _KrStart_{cname};
+KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
+    _KrStart_{cname} a;
+    memcpy(&a, _raw, sizeof(a));
+{runs}}}
+{sig} {{
+    _KrStart_{cname} a = {{ {} }};
+    {kr_spawn}(_kr_run_{cname}, &a, sizeof(a));
+{gives}}}\n",
+            fields.join(" "),
+            values.join(", "),
+        )
+        .unwrap();
+    }
+
     /// Whether each part of the program could have this function of the library.
     fn needs_no_system_header(&self, f: &IrFunction) -> bool {
         ["std/collections::", "std/json::"].iter().any(|module| self.template_of(f).starts_with(module))
@@ -9697,6 +10139,13 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         let ret_ty = Self::fn_ret_type(f);
         let ret_ct = self.c_type(&ret_ty);
         let p = |idx: usize| f.params[idx].0;
+        if let Some(start) = &f.starts {
+            match start.way {
+                IrWay::Caught => self.emit_caught_closure(f),
+                IrWay::Task | IrWay::Thread => self.emit_start(f, start),
+            }
+            return true;
+        }
         let template = self.template_of(f);
 
         if let Some(call) = in_text_h(template) {
@@ -9817,66 +10266,9 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
         }
 
         // The function gets its value, and leaves its result, in a struct.
-        if template == "std/sync::catch_panic_only" {
-            let cname = c_fn_name(&f.name);
-            let (fn_ct, value_ct) = (self.c_type(&f.params[0].2), self.c_type(&f.params[1].2));
-            writeln!(
-                self.out,
-                "typedef struct {{ {fn_ct} fn; {value_ct} value; }} _KrCatch_{cname};
-KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
-    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
-    _c->fn(_c->value);
-}}
-{} {{
-    _KrCatch_{cname} _c = {{ v{}, v{} }};
-    return !kr_crash_catch(_kr_catch_{cname}, &_c);
-}}\n",
-                self.fn_sig_string(f),
-                p(0),
-                p(1),
-            )
-            .unwrap();
-            return true;
-        }
-        if template == "std/sync::catch_panic" {
-            let Type::Optional(result) = &ret_ty else { unreachable!() };
-            let cname = c_fn_name(&f.name);
-            let (fn_ct, value_ct) = (self.c_type(&f.params[0].2), self.c_type(&f.params[1].2));
-            let result_ct = self.c_type(result);
-            let none;
-            let (none, some) = if is_nullable_pointer(&ret_ty) {
-                ("return NULL;", "return _c.result;".to_string())
-            } else if self.is_opt_boxed(&ret_ty) {
-                let some = format!(
-                    "{result_ct}* _box = ({result_ct}*)kr_xmalloc(sizeof({result_ct}));
-    *_box = _c.result;
-    return _box;"
-                );
-                ("return NULL;", some)
-            } else {
-                none = format!("{{ {} return _res; }}", self.put_none(&ret_ty, "_res"));
-                (none.as_str(), format!("{}\n    return _res;", self.put_some(&ret_ty, "_res", "_c.result")))
-            };
-            let result_here = if none.contains("_res") { format!("    {ret_ct} _res;\n    memset(&_res, 0, sizeof(_res));\n") } else { String::new() };
-            writeln!(
-                self.out,
-                "typedef struct {{ {fn_ct} fn; {value_ct} value; {result_ct} result; }} _KrCatch_{cname};
-KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
-    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
-    _c->result = _c->fn(_c->value);
-}}
-{} {{
-    _KrCatch_{cname} _c;
-    _c.fn = v{};
-    _c.value = v{};
-{result_here}    if (kr_crash_catch(_kr_catch_{cname}, &_c)) {none}
-    {some}
-}}\n",
-                self.fn_sig_string(f),
-                p(0),
-                p(1),
-            )
-            .unwrap();
+        if template == "std/sync::catch_panic_only" || template == "std/sync::catch_panic" {
+            let fields = [("fn", p(0)), ("value", p(1))].map(|(name, id)| (name.to_string(), id));
+            self.emit_catch(f, &fields, "_c->fn(_c->value)");
             return true;
         }
 
@@ -12128,6 +12520,18 @@ KR_UNUSED static void kr_show_quoted_char(KrStr* to, uint32_t c) {
 }
 "#;
 
+/// The call in a function with `starts`, in C. Its parameters are in `from` as `a0`, `a1` and so on.
+fn call_in_start(f: &IrFunction, from: &str) -> String {
+    let given: Vec<String> = (0..f.params.len()).map(|i| format!("{from}a{i}")).collect();
+    let mut insts = f.blocks.iter().flat_map(|block| &block.insts);
+    let called = insts.find_map(|inst| match inst {
+        IrInst::Call { callee: IrCallee::Function(name) | IrCallee::Closure { function: name, .. }, .. } => Some(c_fn_name(name)),
+        IrInst::Call { callee: IrCallee::Value(_), .. } => Some(format!("{from}a0->code")),
+        _ => None,
+    });
+    format!("{}({})", called.expect("a function with `starts` calls something"), given.join(", "))
+}
+
 /// Reads the character that starts at `*pos`, and moves `*pos` to the byte after it. Text is always
 /// valid UTF-8. Even so, this never reads past the end of it.
 const TEXT_NEXT: &str = "KR_UNUSED static inline bool kr_text_next(KrStrView s, size_t* pos, uint32_t* ch) {
@@ -12281,7 +12685,8 @@ pub(crate) fn c_fn_name(name: &str) -> String {
     if let Some(idx) = name.strip_prefix("test#") {
         return format!("kr_test_{idx}");
     }
-    if needs_escape(name) {
+    // `closure 1 in main` has spaces.
+    if needs_escape(name) || name.contains(' ') {
         return format!("kr_g_{}", escape(name));
     }
     match name.split_once('.') {
@@ -13188,7 +13593,9 @@ fn classify_inst_for_hoist(
             disq!(*left);
             disq!(*right);
         }
-        IrInst::MakeStruct { dst, fields, .. } | IrInst::MakeEnum { dst, fields, .. } => {
+        IrInst::MakeStruct { dst, fields, .. }
+        | IrInst::MakeEnum { dst, fields, .. }
+        | IrInst::MakeClosure { dst, captured: fields, .. } => {
             disq!(*dst);
             for f in fields {
                 disq!(*f);
@@ -13333,7 +13740,7 @@ fn classify_inst_for_hoist(
             if let Some(d) = dst {
                 disq!(*d);
             }
-            if let IrCallee::Value(v) = callee {
+            if let IrCallee::Value(v) | IrCallee::Closure { closure: v, .. } = callee {
                 disq!(*v);
             }
             for a in args {
@@ -13407,7 +13814,7 @@ fn classify_term_for_hoist(
 
 fn count_fn_defs(f: &IrFunction) -> Vec<usize> {
     let mut defs = vec![0usize; f.locals.len()];
-    for &(pid, _, _) in &f.params {
+    for pid in f.given() {
         defs[pid] += 1;
     }
     for bb in &f.blocks {
@@ -13416,6 +13823,40 @@ fn count_fn_defs(f: &IrFunction) -> Vec<usize> {
         }
     }
     defs
+}
+
+/// Writes `body` to `out`, with `(*c5)` for each variable `v5` in `outside`. Such a variable of a closure lives in the
+/// function around it, and `c5` points at it. A field can be called `v5`, too, and stays.
+fn with_outside(body: &str, outside: &[LocalId], out: &mut String) {
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = body.as_bytes();
+    let (mut i, mut done) = (0, 0);
+    while i < bytes.len() {
+        let start = i;
+        i += 1;
+        match bytes[start] {
+            quote @ (b'"' | b'\'') => {
+                while i < bytes.len() && bytes[i] != quote {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b if is_word(b) => {
+                while i < bytes.len() && is_word(bytes[i]) {
+                    i += 1;
+                }
+                let id = body[start..i].strip_prefix('v').and_then(|id| id.parse::<LocalId>().ok());
+                let is_field = matches!(bytes[..start], [.., b'.'] | [.., b'-', b'>']);
+                if let Some(id) = id.filter(|id| !is_field && outside.contains(id)) {
+                    out.push_str(&body[done..start]);
+                    write!(out, "(*c{id})").unwrap();
+                    done = i;
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&body[done..]);
 }
 
 pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
@@ -13429,6 +13870,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::AddrOf { dst, .. }
         | IrInst::LoadPlace { dst, .. }
         | IrInst::MakeStruct { dst, .. }
+        | IrInst::MakeClosure { dst, .. }
         | IrInst::MakeEnum { dst, .. }
         | IrInst::EnumTag { dst, .. }
         | IrInst::EnumField { dst, .. }
@@ -13799,7 +14241,7 @@ fn plan_loop_outline(
 
     let mut reads_out: HashSet<LocalId> = HashSet::new();
     let mut defs_out: HashSet<LocalId> = HashSet::new();
-    for &(pid, _, _) in &f.params {
+    for pid in f.given() {
         defs_out.insert(pid);
     }
     for bb in &f.blocks {
@@ -14653,7 +15095,9 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             }
             on_read(*val);
         }
-        IrInst::MakeStruct { fields, .. } | IrInst::MakeEnum { fields, .. } => {
+        IrInst::MakeStruct { fields, .. }
+        | IrInst::MakeEnum { fields, .. }
+        | IrInst::MakeClosure { captured: fields, .. } => {
             for f in fields {
                 on_read(*f);
             }
@@ -14783,7 +15227,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             }
         }
         IrInst::Call { callee, args, .. } => {
-            if let IrCallee::Value(v) = callee {
+            if let IrCallee::Value(v) | IrCallee::Closure { closure: v, .. } = callee {
                 on_read(*v);
             }
             for a in args {
@@ -14910,8 +15354,8 @@ fn consumer_supports_fold(f: &IrFunction, bb: &IrBlock, use_idx: usize, target: 
             *key == target && place_uses_scalar_index_only(map, target)
         }
         IrInst::Call { callee, args, .. } => {
-            !matches!(callee, IrCallee::Text(_))
-                && !matches!(callee, IrCallee::Value(fv) if *fv == target)
+            !matches!(callee, IrCallee::Text(_) | IrCallee::List { .. })
+                && !matches!(callee, IrCallee::Value(fv) | IrCallee::Closure { closure: fv, .. } if *fv == target)
                 && args.contains(&target)
         }
         _ => false,
@@ -14935,7 +15379,7 @@ fn analyze_fn_folding(
     let mut signed_neg_uses = vec![false; n];
     let mut signed_arith_partners: Vec<Vec<LocalId>> = vec![Vec::new(); n];
 
-    for &(pid, _, _) in &f.params {
+    for pid in f.given() {
         def_count[pid] += 1;
     }
 
@@ -15176,6 +15620,13 @@ fn analyze_fn_folding(
     }
 }
 
+/// The name of a closure's type in C. What `from` says in it makes no difference there, and a closure can go where its
+/// type has another one.
+fn closure_key(f: &FnType) -> String {
+    let nothing = vec![Vec::new(); f.params.len()];
+    escape(&FnType { param_from: nothing, return_from: None, error_from: None, ..f.clone() }.to_string())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -15205,7 +15656,8 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
 
     /// The C code for this program must be right. This doesn't make a program from it, so it is fast.
     pub(crate) fn must_compile(prog: &Program, reg: &TypeRegistry) {
-        let module = ir::lower(prog, reg);
+        let mut module = ir::lower(prog, reg);
+        crate::closure_versions::write_out(&mut module);
         ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
         let c_src = emit_c(&module, reg);
         let mut clang = Command::new("clang")
@@ -15228,9 +15680,22 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     }
 
     fn build_and_run_checked(prog: &Program, reg: &TypeRegistry, cwd: Option<&Path>) -> std::process::Output {
-        let module = ir::lower(prog, reg);
-        ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
-        let c_src = emit_c(&module, reg);
+        let mut module = ir::lower(prog, reg);
+        let out = build_and_run_module(&module, reg, cwd);
+        // The same program, where each function has a version for the closures that it gets.
+        if module.functions.iter().any(|f| f.closure.is_some()) {
+            crate::closure_versions::write_out(&mut module);
+            let versions = build_and_run_module(&module, reg, cwd);
+            let shown = |out: &std::process::Output| String::from_utf8_lossy(&out.stdout).into_owned();
+            assert_eq!(shown(&out), shown(&versions), "the versions for closures do something else");
+            assert_eq!(out.status, versions.status);
+        }
+        out
+    }
+
+    fn build_and_run_module(module: &IrModule, reg: &TypeRegistry, cwd: Option<&Path>) -> std::process::Output {
+        ir::verify(module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
+        let c_src = emit_c(module, reg);
 
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let bin = std::env::temp_dir().join(format!(
@@ -15281,6 +15746,16 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     }
 
     #[test]
+    fn list_functions_run() {
+        run_programs(include_str!("../tests/programs/list_functions_run.txt"), 10);
+    }
+
+    #[test]
+    fn closures_run() {
+        run_programs(include_str!("../tests/programs/closures_run.txt"), 15);
+    }
+
+    #[test]
     fn closing_run() {
         run_programs(include_str!("../tests/programs/closing_run.txt"), 30);
     }
@@ -15288,7 +15763,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     #[test]
     fn values_moved_out_run() {
         run_programs(include_str!("../tests/programs/taken_run.txt"), 11);
-        run_programs(include_str!("../tests/programs/moved_run.txt"), 4);
+        run_programs(include_str!("../tests/programs/moved_run.txt"), 12);
     }
 
     /// Pointers into separate parts of one value can be used together if nothing is stored in itself.
@@ -15464,7 +15939,7 @@ fn main() {
 
     #[test]
     fn pointers_in_other_fields_do_not_count() {
-        run_programs(include_str!("../tests/programs/pointer_fields_run.txt"), 18);
+        run_programs(include_str!("../tests/programs/pointer_fields_run.txt"), 21);
     }
 
     #[test]

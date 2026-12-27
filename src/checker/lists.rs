@@ -91,6 +91,50 @@ impl<'a> FnChecker<'a> {
         ExprInfo::void()
     }
 
+    /// Checks `xs.retain(f)` and `xs.sort_by(f)`. They are like functions that get the list as a `&mut [T]`.
+    pub(super) fn check_items_op(
+        &mut self,
+        op: ItemsOp,
+        name: Span,
+        (object, recv): (&'a Expr, ExprInfo),
+        list: Type,
+        args: &'a [CallArg],
+        span: Span,
+    ) -> ExprInfo {
+        let (Type::List(item) | Type::Array(item, _)) = &list else { unreachable!("a list or an array") };
+        let item = (**item).clone();
+        let [CallArg { name: None, value: f, .. }] = args else {
+            let (method, params) = (op.name(), if op == ItemsOp::Retain { "|x|" } else { "|a, b|" });
+            let found = Diagnostic::error(format!("`.{method}(f)` expects 1 positional argument"), span)
+                .with_code("argument-form")
+                .with_help(format!("give it a closure, such as `.{method}({params} ..)`, or the name of a function"));
+            self.report(found);
+            self.check_args(args);
+            return ExprInfo::void();
+        };
+        let copied = self.copies_item(&item, name.hidden(0));
+        let by_pointer = Type::make_ref(false, item.clone());
+        // A function with a name can also take a pointer to an item that is copied.
+        let gets = match copied && !self.takes_first(f, &by_pointer) {
+            true => item.clone(),
+            false => by_pointer,
+        };
+        self.findings.expr_types.insert(name.hidden(0), gets.clone());
+        let place = self.auto_deref_place(&recv, object.span).1;
+        let old = ExprInfo { place, ..recv.clone() };
+        let info = self.check_user_fn_call(&FnSig::on_list(op, list, gets), Some((object, recv)), args, span);
+        if op == ItemsOp::Retain && old.place.is_some() {
+            self.close_replaced(&old, &item);
+        }
+        info
+    }
+
+    /// Whether `f` is a function, not written here, that takes a `ty` first.
+    fn takes_first(&mut self, f: &'a Expr, ty: &Type) -> bool {
+        let is_closure = matches!(f.kind, ExprKind::Closure(_));
+        !is_closure && self.type_of(f).0.as_fn().is_some_and(|f| f.params.first() == Some(ty))
+    }
+
     /// Checks `xs.reserve(n)`, for a list, a `str` or a map. It adds nothing, but all items can move, as with `push`.
     pub(super) fn check_reserve(
         &mut self,

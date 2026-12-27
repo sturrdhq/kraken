@@ -585,3 +585,103 @@ fn main() {
     print(x)
 }
 //> cannot reassign `e` while it is borrowed
+
+=== a_struct_is_wrapped_and_links_its_fields
+struct P { t: &str, c: str }
+
+struct View { a: &mut P, v: &str }
+
+struct Wrap {
+    i: View
+    k: int
+
+    fn put(self) { put(self.i) }
+}
+
+fn put(x: View) { x.a.t = x.v }
+
+fn main() {
+    let mut p = P(t: "p", c: str("the text of p, on the heap"))
+    let mut s = str("some text that is long enough for the heap")
+    Wrap(i: View(a: &mut p, v: &s), k: 1).put()
+    s = str("another text that is long enough for the heap")
+    print(p.t)
+}
+//> cannot reassign `s` while it is borrowed
+
+=== a_pointer_goes_to_the_next_field_in_a_call
+struct P { t: &str, c: str }
+
+struct Views { a: &mut P, v: &str, w: &str }
+
+fn turn(x: &mut Views) { x.w = x.v }
+
+fn put(x: Views) { x.a.t = x.w }
+
+fn main() {
+    let mut p = P(t: "p", c: str("the text of p, on the heap"))
+    let mut s = str("some text that is long enough for the heap")
+    let mut x = Views(a: &mut p, v: &s, w: "w")
+    turn(&mut x)
+    put(x)
+    s = str("another text that is long enough for the heap")
+    print(p.t)
+}
+//> cannot reassign `s` while it is borrowed
+
+=== lent_again_and_again_with_a_store
+struct P { t: &str, c: str }
+
+struct View { a: &mut P, v: &str }
+
+fn put(x: &mut View) { x.a.t = x.v }
+
+fn look(x: &mut View) { print(x.a.t) }
+
+fn main() {
+    let mut p = P(t: "p", c: str("the text of p, on the heap"))
+    let mut s = str("some text that is long enough for the heap")
+    let mut x = View(a: &mut p, v: &s)
+    look(&mut x)
+    put(&mut x)
+    look(&mut x)
+    s = str("another text that is long enough for the heap")
+    print(p.t)
+}
+//> cannot reassign `s` while it is borrowed
+
+=== two_fields_of_a_parameter_in_one_struct
+struct H { list: [&str], text: str }
+
+struct Part { a: &mut [&str], b: &mut str }
+
+fn made(h: &mut H) -> Part from h.list, h.text { return Part(a: &mut h.list, b: &mut h.text) }
+
+fn keep(p: Part) { p.a.push(&*p.b) }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text that is long enough for the heap"))
+    keep(made(&mut h))
+    h.text = str("another text that is long enough for the heap")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== a closure takes a struct out whole and keeps its `&mut` as a `&`
+struct W { view: &str, data: &mut str }
+
+fn with(run: &mut fn(w: &mut W from q, q: &mut str), w: &mut W from q, q: &mut str) { run(w, q) }
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    let mut t = str("a text that is long enough for the heap")
+    let mut w = W(view: "x", data: &mut s)
+    with(|w, q| {
+        let old = replace(w, W(view: "y", data: q))
+        w.view = old.data
+    }, &mut w, &mut t)
+    let v = w.view
+    s = str("another text, long enough for the heap too")
+    print(v)
+}
+//> cannot reassign `s` while it is mutably borrowed

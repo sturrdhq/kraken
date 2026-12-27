@@ -408,6 +408,26 @@ impl Type {
         }
     }
 
+    /// What a closure for this type has to look like, and if it can change what is outside: `&fn(int) -> bool` or
+    /// `&mut fn(int)`.
+    pub fn as_closure(&self) -> Option<(bool, &FnType)> {
+        match self {
+            Self::Ref { mutable, inner } => match &**inner {
+                Self::Fn(f) if f.is_closure => Some((*mutable, f)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The same, also if there are more pointers in front of it.
+    pub fn behind_pointers_to_closure(&self) -> Option<(bool, &FnType)> {
+        match self {
+            Self::Ref { inner, .. } => self.as_closure().or_else(|| inner.behind_pointers_to_closure()),
+            _ => None,
+        }
+    }
+
     /// Whether values of this type can hold a borrow, going by how the type looks. It says yes for
     /// every struct and enum, so the answer is the same before their fields are known.
     pub fn may_hold_borrow(&self) -> bool {
@@ -461,6 +481,7 @@ impl fmt::Display for Type {
                 let prefix = if *mutable { "&mut " } else { "&" };
                 match inner.as_ref() {
                     Self::Optional(_) => write!(f, "{prefix}({inner})"),
+                    Self::Fn(function) if !function.is_closure => write!(f, "{prefix}({inner})"),
                     _ => write!(f, "{prefix}{inner}"),
                 }
             }
@@ -625,6 +646,40 @@ impl TextOp {
     }
 }
 
+/// The methods that change a whole list, and ask a closure about its items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ItemsOp {
+    /// `xs.retain(|x| x > 0)` keeps the items that the closure says yes to.
+    Retain,
+    /// `xs.sort_by(|a, b| a > b)` puts `a` before `b` if the closure says yes.
+    SortBy,
+}
+
+impl ItemsOp {
+    pub fn method(name: &str) -> Option<Self> {
+        match name {
+            "retain" => Some(Self::Retain),
+            "sort_by" => Some(Self::SortBy),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Retain => "retain",
+            Self::SortBy => "sort_by",
+        }
+    }
+
+    /// How many items the closure gets.
+    pub fn items(self) -> usize {
+        match self {
+            Self::Retain => 1,
+            Self::SortBy => 2,
+        }
+    }
+}
+
 /// The methods that change a whole list, and the one that takes an item out of the middle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ListOp {
@@ -679,11 +734,11 @@ impl ListOp {
     }
 }
 
-/// The name of the built-in `replace` where a declared function could have the same one.
+// The checker relies on what these built-in functions do. No declared function can have such a name, also not a method of
+// a type that is called `map`.
 pub const REPLACE: &str = "::replace";
-/// The name of `xs.extend(&items)` in its signature.
-const EXTEND: &str = "list.extend";
-pub const GET_OR_INSERT: &str = "map.get_or_insert";
+const EXTEND: &str = "::list.extend";
+pub const GET_OR_INSERT: &str = "::map.get_or_insert";
 
 #[derive(Debug, Clone)]
 pub struct FnSig {
@@ -758,6 +813,13 @@ impl FnSig {
             sig.param_from[0].push(FromSource { param: 1, fields: Vec::new() });
         }
         sig
+    }
+
+    /// `fn retain(&mut self, f: &mut fn(&T) -> bool)` or `sort_by` of a list. The closure gets each item as `gets`.
+    pub fn on_list(op: ItemsOp, list: Type, gets: Type) -> Self {
+        let f = FnType::of_closure(vec![gets; op.items()], Type::Bool);
+        let params = [("self", Type::make_ref(true, list)), ("f", Type::make_ref(true, Type::Fn(Box::new(f))))];
+        Self::built_in(op.name(), params, Type::Void)
     }
 
     /// `fn next_key(&self, at: &mut usize) -> &K?` of a map.
@@ -885,9 +947,25 @@ pub struct FnType {
     pub return_from: Option<Vec<FromSource>>,
     pub error_type: Option<Type>,
     pub error_from: Option<Vec<FromSource>>,
+    /// The `fn(int) -> bool` of a `&fn(int) -> bool`. It can be a closure with variables of its own, so nobody knows how
+    /// large it is, and it is only ever behind a pointer. In a `&(fn(int) -> bool)` it is a variable with a function.
+    pub is_closure: bool,
 }
 
 impl FnType {
+    /// The type of a closure whose result can point at anything.
+    pub fn of_closure(params: Vec<Type>, return_type: Type) -> Self {
+        Self {
+            param_from: vec![Vec::new(); params.len()],
+            params,
+            return_type,
+            return_from: None,
+            error_type: None,
+            error_from: None,
+            is_closure: true,
+        }
+    }
+
     /// The type that a function with this signature has as a value.
     pub fn new(sig: &FnSig) -> Self {
         let params: Vec<Type> = sig.params.iter().map(|(_, ty, _)| ty.clone()).collect();
@@ -927,6 +1005,7 @@ impl FnType {
             return_type: sig.return_type.clone(),
             error_type: sig.error_type.clone(),
             params,
+            is_closure: false,
         }
     }
 
@@ -946,7 +1025,7 @@ impl FnType {
             let is_nothing = paths.iter().any(|p| p.param.name == NOTHING);
             (is_nothing || !found.is_empty()).then_some(found)
         };
-        Self::new(&FnSig {
+        let ty = Self::new(&FnSig {
             name: String::new(),
             has_self: false,
             param_from: f.params.iter().map(|p| sources(&p.from)).collect(),
@@ -958,7 +1037,8 @@ impl FnType {
             gives_held: Vec::new(),
             span: Span::default(),
             places: SigPlaces::default(),
-        })
+        });
+        Self { is_closure: f.is_closure, ..ty }
     }
 
     /// A signature to check a call of such a function with. In messages it is called `name`.
@@ -1784,7 +1864,7 @@ impl TypeRegistry {
         let any = |test: &dyn Fn(&Type) -> bool| {
             !closers.is_empty() && test(ty) && closers.iter().any(|name| test(&Type::Struct(name.clone())))
         };
-        let stores = |ty: &Type| self.mut_ref_inner_types(ty).iter().any(|t| self.contains_borrow(t));
+        let stores = |ty: &Type| self.stores_in(ty).iter().any(|t| self.contains_borrow(t));
         if !any(&|ty| self.contains_borrow(ty)) {
             Closing::Nothing
         } else if any(&stores) {
@@ -1805,6 +1885,7 @@ impl TypeRegistry {
 
     fn can_explicit_copy_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
         match ty {
+            Type::Fn(f) if f.is_closure => false,
             Type::Int(_)
             | Type::Float(_)
             | Type::Char
@@ -1927,6 +2008,7 @@ impl TypeRegistry {
     fn contains_borrow_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
         match ty {
             Type::StrView | Type::Ref { .. } => true,
+            Type::Fn(f) => f.is_closure,
             Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
                 self.contains_borrow_inner(inner, visited)
             }
@@ -1982,6 +2064,9 @@ impl TypeRegistry {
             Type::Ref { inner, .. } => {
                 add_slot(inner, out);
                 self.reachable_borrowable_targets(inner, out, visited);
+            }
+            Type::Fn(f) if f.is_closure => {
+                out.insert(Type::Unknown);
             }
             Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
                 add_slot(ty, out);
@@ -2044,6 +2129,9 @@ impl TypeRegistry {
                 out.insert((**inner).clone());
                 self.borrow_targets_in(inner, out, visited);
             }
+            Type::Fn(f) if f.is_closure => {
+                out.insert(Type::Unknown);
+            }
             Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
                 self.borrow_targets_in(inner, out, visited);
             }
@@ -2096,7 +2184,8 @@ impl TypeRegistry {
         let mut in_targets = HashSet::new();
         self.reachable_borrowable_targets(input_ty, &mut in_targets, &mut HashSet::new());
         // A type that couldn't be worked out might fit.
-        in_targets.contains(&Type::Unknown) || out_borrows.iter().any(|t| t.is_error() || in_targets.contains(t))
+        let unsure = |t: &Type| t.is_error() || *t == Type::Unknown && self.holds_closure(output_ty);
+        in_targets.contains(&Type::Unknown) || out_borrows.iter().any(|t| unsure(t) || in_targets.contains(t))
     }
 
     /// Can a borrow inside `holder` point into memory that only `owner` gives access to?
@@ -2230,7 +2319,7 @@ impl TypeRegistry {
     }
 
     /// The type of the field `name`, or `Unknown` if `ty` isn't a struct with that field.
-    fn field_type(&self, ty: &Type, name: &str) -> Type {
+    pub fn field_type(&self, ty: &Type, name: &str) -> Type {
         let Type::Struct(owner) = ty else {
             return Type::Unknown;
         };
@@ -2268,6 +2357,34 @@ impl TypeRegistry {
             }
         }
         found
+    }
+
+    /// The path to each field that keeps pointers in a `ty`, and the type of that field. Only the fields of structs can be
+    /// told apart, so anything else counts as one.
+    pub fn pointer_places(&self, ty: &Type) -> Vec<(Vec<String>, Type)> {
+        let mut found = Vec::new();
+        self.pointer_places_in(ty, &mut Vec::new(), &mut found);
+        found
+    }
+
+    fn pointer_places_in(&self, ty: &Type, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, Type)>) {
+        if !self.contains_borrow(ty) {
+            return;
+        }
+        let known = out.len();
+        if let Type::Struct(name) = ty
+            && let Some(def) = self.structs.get(name)
+        {
+            // A recursive type can only contain itself inside a list or an optional.
+            for (name, field, _) in &def.fields {
+                path.push(name.clone());
+                self.pointer_places_in(field, path, out);
+                path.pop();
+            }
+        }
+        if out.len() == known {
+            out.push((path.clone(), ty.clone()));
+        }
     }
 
     /// The type of each pointer that a value of type `ty` can keep. If there can be several of one type,
@@ -2591,7 +2708,7 @@ impl TypeRegistry {
         let holder = sig.type_of(what)?;
         if let Gives::Stored(param) = what {
             // Behind a second `&mut` there is other data to store in, with other pointers.
-            if self.mut_ref_inner_types(&sig.params[param].1).len() > 1 {
+            if self.stores_in(&sig.params[param].1).len() > 1 {
                 return None;
             }
         }
@@ -2646,7 +2763,7 @@ impl TypeRegistry {
     /// Something that `what` can borrow from in `sig`, although `wanted` doesn't say so.
     pub fn gives_more(&self, wanted: &FnSig, sig: &FnSig, what: Gives) -> Option<FromSource> {
         let holders = match what {
-            Gives::Stored(param) => self.mut_ref_inner_types(&sig.params[param].1),
+            Gives::Stored(param) => self.stores_in(&sig.params[param].1),
             _ => sig.type_of(what).cloned().into_iter().collect(),
         };
         let allowed = wanted.sources_of(what);
@@ -2773,8 +2890,18 @@ impl TypeRegistry {
         });
     }
 
+    /// True if a value of type `ty` can hold a pointer to a closure, or lead to one.
+    pub fn holds_closure(&self, ty: &Type) -> bool {
+        let mut pointees = HashSet::new();
+        self.pointees(ty, &mut pointees, &mut HashSet::new());
+        pointees.iter().any(|t| matches!(t, Type::Fn(f) if f.is_closure))
+    }
+
     /// Calls `visit` on the types directly inside `ty`, entering each named type once.
     /// Pointers have no parts here.
+    ///
+    /// A closure is a hidden struct with pointers to what it uses from outside. Nobody else knows their types, so the
+    /// only part here is a `&mut` to anything. Behind a `&fn`, that can't change anything, like in any other struct.
     fn for_each_part(
         &self,
         ty: &Type,
@@ -2793,6 +2920,7 @@ impl TypeRegistry {
                 visit(ok, visited);
                 visit(err, visited);
             }
+            Type::Fn(f) if f.is_closure => visit(&Type::make_ref(true, Type::Unknown), visited),
             Type::Struct(name) => {
                 if visited.insert(name.clone())
                     && let Some(def) = self.structs.get(name)
@@ -3143,6 +3271,14 @@ impl TypeRegistry {
         let mut out = Vec::new();
         self.mut_ref_inner_types_rec(ty, &mut out, &mut HashSet::new());
         out
+    }
+
+    /// The part of `mut_ref_inner_types` that a function can store something in. It can only call a closure, and a
+    /// closure keeps nothing of what it is given.
+    pub fn stores_in(&self, ty: &Type) -> Vec<Type> {
+        let mut types = self.mut_ref_inner_types(ty);
+        types.retain(|ty| !matches!(ty, Type::Fn(f) if f.is_closure));
+        types
     }
 
     fn mut_ref_inner_types_rec(

@@ -98,6 +98,7 @@ Runs the [`test` blocks](ref-tests.md) in these files and folders. Without a pat
   FAIL  src/main.kr :: two (4ms)
         kraken panic: assertion failed: not equal
           --> src/main.kr:6:21
+             in test "two"
 
 1 passed, 1 failed (301ms)
 ```

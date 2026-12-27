@@ -868,7 +868,7 @@ impl<'r> FromCheck<'r> {
             if from.is_empty() || sig.params[i].1.is_error() {
                 continue;
             }
-            let stores = self.registry.mut_ref_inner_types(&sig.params[i].1);
+            let stores = self.registry.stores_in(&sig.params[i].1);
             if stores.is_empty() {
                 let refuse = match self.impossible {
                     Impossible::Refuse => true,

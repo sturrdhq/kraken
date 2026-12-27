@@ -729,3 +729,85 @@ fn main() {
 //> [1, 2]
 //> 5
 //> line 1, column 1: expected a value
+
+=== try_in_a_closure
+--- main.kr
+struct Late {
+    minutes: int
+}
+
+impl Debug for Late {
+    fn string(&self) -> str { return f"{self.minutes} minutes late" }
+}
+
+enum AppError { Train(late: Late), Other(text: str) }
+
+impl From[Late] for AppError {
+    fn from(error: Late) -> Self { return AppError.Train(error) }
+}
+
+fn train(n: int) -> int fails Late {
+    if n > 1 { fail Late(minutes: n) }
+    return n * 10
+}
+
+fn bus(n: int) -> int fails &str {
+    if n > 2 { fail "no bus" }
+    return n
+}
+
+fn as_text(f: &fn(int) -> int fails str, n: int) -> str {
+    let got = f(n) else err { return err }
+    return f"{got}"
+}
+
+fn as_app(f: &fn(int) -> int fails AppError, n: int) -> str {
+    let got = f(n) else err {
+        return when err {
+            Train(late) { f"train: {late}" }
+            Other(text) { text }
+        }
+    }
+    return f"{got}"
+}
+
+fn first_error[E](f: &fn(int) -> int fails E, g: &fn(E) -> str) -> str {
+    for n in 0..9 { f(n) else err { return g(err) } }
+    return "none"
+}
+
+fn all(ns: &[int], f: &mut fn(int) -> int fails str) -> [int] fails str {
+    let mut out: [int] = []
+    for n in ns { out.push(try f(n)) }
+    return out
+}
+
+fn sums() -> int fails AppError {
+    let mut total = 0
+    let list = all(&[0, 1, 2], |n| {
+        let own = [f"round {n}"]
+        total += own.len() as int
+        return try train(n) + try bus(n)
+    }) else err { fail AppError.Other(f"{total} rounds, {err}") }
+    return total + list.len() as int
+}
+
+fn main() {
+    print(as_text(|n| try train(n), 1), as_text(|n| try train(n), 5), as_text(|n| try bus(n), 5))
+    print(as_app(|n| try train(n), 1), as_app(|n| { return try train(n) }, 7))
+    print(
+        first_error(|n| try train(n), |late| f"{late.minutes}"),
+        first_error(|n| try bus(n), |text| str(text)),
+    )
+    sums() else err {
+        when err {
+            Other(text) { print(text) }
+            Train(late) { print(late) }
+        }
+        return
+    }
+}
+//> 10 5 minutes late no bus
+//> 10 train: 7 minutes late
+//> 2 no bus
+//> 3 rounds, 2 minutes late
