@@ -13,14 +13,17 @@ fn largest_first(a: &i32, b: &i32) -> i32 { return *b - *a }
 
 fn main() {
     let mut numbers: [i32] = [3, 1, 2]
-    qsort(&mut numbers, 3, 4, |a, b| *a - *b)
+    let count = numbers.len()
+    qsort(&mut numbers, count, 4, |a, b| *a - *b)
     print(numbers)
-    qsort(&mut numbers, 3, 4, largest_first)
+    qsort(&mut numbers, count, 4, largest_first)
     print(numbers)
 }
 //> [1, 2, 3]
 //> [3, 2, 1]
 ```
+
+The `4` is the size of an `i32` in bytes. Take the [number of items](ref-c.md#how-many-items) from the list, because Kraken can't check it.
 
 In the declaration, the parameter gets the [type of a function](ref-function-types.md). When the program is built, `clang` compares it with the header, like every other type.
 
@@ -62,8 +65,9 @@ extern "C" from "stdlib.h" {
 
 fn main() {
     let mut numbers: [i32] = [3, 1, 2]
+    let count = numbers.len()
     let sign: i32 = -1
-    qsort(&mut numbers, 3, 4, |a, b| (*a - *b) * sign)
+    qsort(&mut numbers, count, 4, |a, b| (*a - *b) * sign)
 }
 ```
 

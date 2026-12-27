@@ -95,6 +95,30 @@ fn main() {
 | The name of a function, or a closure | A function that [C calls back](ref-c-callbacks.md) |
 | [`c.text(s)`](std-c.md#text) | Text for C, which ends with a zero byte |
 
+### How many items
+
+C only gets the address of a list, and Kraken doesn't know how much C reads or writes there. If the number is too large, C writes behind the end, into memory that belongs to something else, and there is no message. So take the number from the list itself:
+
+```kraken
+extern "C" from "string.h" {
+    fn memset(place: *mut u8, value: i32, count: usize) -> *mut u8
+}
+
+fn main() {
+    let mut bytes = [1u8, 2, 3]
+    let count = bytes.len()
+    memset(&mut bytes, 7, count)
+    print(bytes)
+}
+//> [7, 7, 7]
+```
+
+- The length has to go into a variable first, because `&mut bytes` already borrows the list.
+- Some C functions count bytes and not items, so look into the documentation.
+- C can't make a list longer. Give it one that already has enough items.
+
+### What C gives back
+
 Kraken can't read through a C pointer. [`c.read_text`](std-c.md#read_text) and [`c.read_bytes`](std-c.md#read_bytes) copy what is there. `==` says if two C pointers lead to the same place.
 
 ## Close a C value
@@ -179,6 +203,7 @@ C++ and Objective-C++ (`.mm`) can't be in `sources`. Make a library of them, and
 
 - that the C code itself is right
 - that a pointer from C still leads to something
+- that C stays inside of a list that it gets: [the number](#how-many-items) has to be right
 - that `read_bytes` doesn't read too far
 - when C [calls a function](ref-c-callbacks.md#what-the-compiler-cant-check) that it got
 - that C doesn't keep a pointer to a Kraken value after the call
