@@ -31,9 +31,6 @@ pub struct Piece<'a> {
     /// Where the last instruction before `end` comes from. If clang put that function into another one, the place of
     /// that call is next, and so on.
     pub places: Vec<Place<'a>>,
-    /// clang can turn equal calls from several functions into one, and then it doesn't know the place. These are the
-    /// functions that it can be from, each with its places. If there are very many, some are missing.
-    pub maybe: Vec<Vec<Place<'a>>>,
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -41,13 +38,10 @@ pub struct Place<'a> {
     pub function: &'a str,
     /// Only the name of the file, or its path.
     pub file: &'a str,
-    /// Both are 0 if clang doesn't know them.
+    /// 0 if clang doesn't know it.
     pub line: u32,
     pub col: u32,
 }
-
-/// So many are in `Piece::maybe`, so that a very long function doesn't take very long.
-const MOST_MAYBE: usize = 200;
 
 /// A part of a file. For an object file, `addr` is unique in the file: in ELF each section starts at 0, so there the
 /// upper half of an address is the number of the section.
@@ -694,22 +688,7 @@ impl<'a> Open<'a> {
             let row = rows.get(row).filter(|row| row.addr <= at && !row.is_end);
             let place = row.map_or((0, 0, 0), |row| (row.file, row.line, row.col));
             let around = inside.last().map(|(_, number)| *number);
-            let mut maybe = Vec::new();
-            // Then it has no line, or only that of the function around it. A real call always has a column.
-            if callee.is_some() && place.2 == 0 {
-                // Each one comes after the one that it is in.
-                let mut within: HashSet<usize> = around.into_iter().collect();
-                for (number, one) in self.inlined.iter().enumerate().skip(around.map_or(0, |number| number + 1)) {
-                    if around.is_none() || one.parent.is_some_and(|parent| within.contains(&parent)) {
-                        within.insert(number);
-                        maybe.push(places_from(Some(number), (0, 0, 0)));
-                    }
-                    if maybe.len() == MOST_MAYBE {
-                        break;
-                    }
-                }
-            }
-            pieces.push(Piece { end: end - start, callee, places: places_from(around, place), maybe });
+            pieces.push(Piece { end: end - start, callee, places: places_from(around, place) });
         }
         Function { name: self.name, size: end - start, is_exact: has_all_calls, pieces }
     }
@@ -856,7 +835,7 @@ int alone(int x) { return x + 1; }
             assert_eq!(short(of("kr_ask")), [("third", 3, c), ("second", 4, b), ("first", 5, a)], "{system}");
             assert_eq!(short(of("kr_panic_it"))[1..], [("second", 4, b), ("first", 5, a)], "{system}");
             assert_eq!(first.pieces.len(), 2, "{system}: {first:#?}");
-            assert!(first.pieces.iter().all(|piece| piece.end <= first.size && piece.maybe.is_empty()), "{system}");
+            assert!(first.pieces.iter().all(|piece| piece.end <= first.size), "{system}");
             // For Linux, clang doesn't list the calls of the others.
             let (by_value, alone) = (function(&all, "by_value"), function(&all, "alone"));
             let call = ("by_value", 6, CODE.lines().nth(5).unwrap().rfind("f(x)").unwrap() as u32 + 1);
@@ -884,10 +863,11 @@ int alone(int x) { return x + 1; }
         }
     }
 
-    /// clang makes one call out of two that are the same, and then it doesn't say how `check` was called.
+    /// clang makes one call out of two that are the same, and then it doesn't say how `check` was called. With `nomerge`,
+    /// each one stays and has its place.
     #[test]
-    fn a_call_that_was_two_names_every_function() {
-        let code = "_Noreturn extern void kr_panic_it(const int*);
+    fn a_call_that_was_two_has_no_place() {
+        let code = "WHAT _Noreturn extern void kr_panic_it(const int*);
 extern int kr_ask(int);
 extern const int places[];
 static inline int check(int x) { int y = kr_ask(x); if (y > 7) kr_panic_it(&places[3]); return y; }
@@ -896,17 +876,19 @@ static inline int right(int x) { return check(x) * 3; }
 int both(int x) { return left(x) + right(x + 1); }
 ";
         for system in SYSTEMS {
-            let binary = Binary::read(compile(system, &described(), code)).unwrap();
-            let all = binary.functions().unwrap();
-            let pieces = &function(&all, "both").pieces;
-            let ends: Vec<_> = pieces.iter().filter(|piece| piece.callee == Some("kr_panic_it")).collect();
-            let [one] = ends[..] else { panic!("{system}: {pieces:#?}") };
-            assert_eq!(one.places.last().unwrap().function, "both", "{system}");
-            let maybe: Vec<Vec<_>> =
-                one.maybe.iter().map(|places| places.iter().map(|place| place.function).collect()).collect();
-            for wanted in [["check", "left", "both"], ["check", "right", "both"]] {
-                assert!(maybe.iter().any(|functions| *functions == wanted), "{system}: {maybe:?}");
-            }
+            let places = |what: &str| {
+                let binary = Binary::read(compile(system, &described(), &code.replace("WHAT", what))).unwrap();
+                let all = binary.functions().unwrap();
+                let pieces = function(&all, "both").pieces.iter();
+                let ends = pieces.filter(|piece| piece.callee == Some("kr_panic_it"));
+                let place = |place: &Place| (place.function.to_string(), place.line);
+                ends.map(|piece| piece.places.iter().map(place).collect::<Vec<_>>()).collect::<Vec<_>>()
+            };
+            let at = |list: &[(&str, u32)]| list.iter().map(|(name, line)| (name.to_string(), *line)).collect::<Vec<_>>();
+            assert_eq!(places(""), [at(&[("both", 0)])], "{system}");
+            let mut each = places("__attribute__((nomerge))");
+            each.sort();
+            assert_eq!(each, [at(&[("check", 4), ("left", 5), ("both", 7)]), at(&[("check", 4), ("right", 6), ("both", 7)])], "{system}");
         }
     }
 

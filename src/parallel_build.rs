@@ -1148,6 +1148,14 @@ typedef unsigned __int128 kr_u128;
 #define KR_LIKELY(x) (x)
 #define KR_UNLIKELY(x) (x)
 #endif
+#if defined(__has_attribute)
+#if __has_attribute(nomerge)
+#define KR_NOMERGE __attribute__((nomerge))
+#endif
+#endif
+#if !defined(KR_NOMERGE)
+#define KR_NOMERGE
+#endif
 /* These tell the compiler what is always true and what never runs, so that it can leave out a test. */
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
 #define KR_ALWAYS(c) do { if (!(c)) __builtin_unreachable(); } while (0)
@@ -1237,13 +1245,13 @@ typedef struct KrAt {
 /* Runtime symbols defined once in cached runtime.o */
 extern KrHashKeys kr_hash_keys;
 
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic(const char* msg);
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at);
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at);
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at);
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at);
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at);
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic(const char* msg);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at);
 KR_CALM extern bool kr_rt_can_have(size_t bytes);
 KR_NOINLINE extern size_t kr_rt_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at);
 

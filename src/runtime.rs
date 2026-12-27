@@ -59,6 +59,15 @@ typedef unsigned __int128 kr_u128;
 #define KR_LIKELY(x) (x)
 #define KR_UNLIKELY(x) (x)
 #endif
+/* Two calls of such a function never become one. So each has a place of its own for the list of functions. */
+#if defined(__has_attribute)
+#if __has_attribute(nomerge)
+#define KR_NOMERGE __attribute__((nomerge))
+#endif
+#endif
+#if !defined(KR_NOMERGE)
+#define KR_NOMERGE
+#endif
 /* These tell the compiler what is always true and what never runs, so that it can leave out a test. */
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
 #define KR_ALWAYS(c) do { if (!(c)) __builtin_unreachable(); } while (0)
@@ -110,11 +119,10 @@ KR_CRASH_LINK _Noreturn void kr_crash(void);
 
 /* Shows the functions that led here, with the place of each call. `src/runtime/calls.c` does that, if the compiler has
    added it with the table that it needs. It is in a file of its own, so that not every build has to compile it.
-   `at` is the place of the check that failed, if the message has one. */
-struct KrAt;
-KR_COLD static void kr_calls_show(const struct KrAt* at);
+   `has_place` says that the message has the place of the crash already. */
+KR_COLD static void kr_calls_show(bool has_place);
 #if defined(KR_SHOWS_CALLS)
-extern void kr_calls_list(const void* at, uintptr_t stack_end) KR_HIDDEN;
+extern void kr_calls_list(bool has_place, uintptr_t stack_end) KR_HIDDEN;
 extern void kr_calls_list_overflow(const void* context, uintptr_t stack_end) KR_HIDDEN;
 #endif
 
@@ -123,11 +131,11 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_panic_show(const char* msg)
     fflush(stdout);
     flockfile(stderr);
     fprintf(stderr, "kraken panic: %s\n", msg);
-    kr_calls_show(NULL);
+    kr_calls_show(false);
     funlockfile(stderr);
 }
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic(const char* msg) {
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic(const char* msg) {
     kr_panic_show(msg);
     kr_crash();
 }
@@ -151,24 +159,24 @@ typedef struct KrAt {
     flockfile(stderr); \
     if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
     else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (at)->col); \
-    kr_calls_show(at); \
+    kr_calls_show((at) != NULL); \
     funlockfile(stderr); \
     kr_crash(); \
 } while (0)
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_at(const char* msg, const KrAt* at) {
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_at(const char* msg, const KrAt* at) {
     KR_PANIC_SHOW(at, "%s", msg);
 }
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_oob(size_t idx, size_t len, const KrAt* at) {
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_oob(size_t idx, size_t len, const KrAt* at) {
     KR_PANIC_SHOW(at, "list index out of bounds: index %zu, len %zu", idx, len);
 }
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_array_oob(size_t idx, size_t len, const KrAt* at) {
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_array_oob(size_t idx, size_t len, const KrAt* at) {
     KR_PANIC_SHOW(at, "array index out of bounds: index %zu, len %zu", idx, len);
 }
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_room(size_t more, const char* one, const char* many, const KrAt* at) {
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_room(size_t more, const char* one, const char* many, const KrAt* at) {
     KR_PANIC_SHOW(at, "not enough memory for %zu more %s", more, more == 1u ? one : many);
 }
 
@@ -198,7 +206,7 @@ KR_UNUSED KR_NOINLINE static size_t kr_room(size_t len, size_t cap, size_t more,
     kr_panic_room(more, one, many, at);
 }
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {
     KR_PANIC_SHOW(at, "list part out of bounds: %zu..%zu, len %zu", from, to, len);
 }
 
@@ -448,13 +456,13 @@ __attribute__((constructor)) static void kr_stack_guard_init(void) {
 #define KR_HAS_STACK_GUARD 1
 #endif
 
-KR_COLD static void kr_calls_show(const KrAt* at) {
+KR_COLD static void kr_calls_show(bool has_place) {
 #if !defined(KR_SHOWS_CALLS)
-    (void)at;
+    (void)has_place;
 #elif defined(KR_HAS_STACK_GUARD)
-    kr_calls_list(at, kr_stack_guard.high);
+    kr_calls_list(has_place, kr_stack_guard.high);
 #else
-    kr_calls_list(at, 0);
+    kr_calls_list(has_place, 0);
 #endif
 }
 
@@ -1419,7 +1427,7 @@ KR_UNUSED static inline KrStr kr_view_as_str(KrStrView v) {
     return (KrStr){.ptr = (uint8_t*)v.ptr, .len = v.len, .cap = 0};
 }
 
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_assert(KrStrView msg, const KrAt* at) {
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_assert(KrStrView msg, const KrAt* at) {
     int len = msg.ptr == NULL ? 0 : msg.len < INT_MAX ? (int)msg.len : INT_MAX;
     KR_PANIC_SHOW(at, "assertion failed%s%.*s", len > 0 ? ": " : "", len, len > 0 ? (const char*)msg.ptr : "");
 }

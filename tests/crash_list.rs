@@ -408,3 +408,64 @@ fn without_a_cache_the_place_is_still_there() {
         assert!(err.starts_with(start), "{mode}: {err}");
     }
 }
+
+/// Each small function here has more than one caller, and their crashes look the same to clang. It must not make one out
+/// of them, or the list has the name of the wrong function.
+#[test]
+fn small_functions_with_the_same_check_keep_their_names() {
+    let lists = |kind: &str, from: &str, call: &str, then: &str, job: &str| {
+        let start = format!("kraken panic: list index out of bounds: index 2, len 2\n  --> @{kind}@\n     in {kind}\n");
+        start + &format!("     called by {from} at @{call}@\n     called by {job} at @{then}@\n     called by main at @{job}@\n")
+    };
+    let wanted = lists("price", "worth", "worth_price", "show_worth", "show")
+        + &lists("price", "line", "line_price", "tell_line", "tell")
+        + &lists("stock", "worth", "worth_stock", "show_worth", "show")
+        + &lists("stock", "line", "line_stock", "tell_line", "tell");
+    check(
+        "import \"std/sync\"
+struct Shop { prices: [int], stock: [int] }
+fn price(s: &Shop, i: int) -> int { return s.prices[@price@i] }
+fn stock(s: &Shop, i: int) -> int { return s.stock[@stock@i] }
+fn worth(s: &Shop, i: int) -> int { return @worth_price@price(s, i) * @worth_stock@stock(s, i) }
+fn line(s: &Shop, i: int) -> str { return f\"{@line_price@price(s, i)} for {@line_stock@stock(s, i)}\" }
+fn open(which: int) -> Shop {
+    let mut s = Shop(prices: [3, 4, 5], stock: [1, 2, 3])
+    if which == 0 { s.prices = [3, 4] } else { s.stock = [1, 2] }
+    return s
+}
+fn show(which: int) -> int {
+    let s = open(which)
+    print(@show_worth@worth(&s, 2))
+    return 0
+}
+fn tell(which: int) -> int {
+    let s = open(which)
+    print(@tell_line@line(&s, 2))
+    return 0
+}
+fn main() {
+    for which in 0..2 {
+        sync.@show@catch_panic(show, which)
+        sync.@tell@catch_panic(tell, which)
+    }
+}
+",
+        &wanted,
+    );
+}
+
+/// The linker gets the folder of the table as an argument.
+#[test]
+fn a_folder_can_have_a_comma_in_its_name() {
+    let folder = Folder::new();
+    folder.write("a, b/main.kr", "fn main() {\n    let xs = [1, 2]\n    print(xs[xs[1]])\n}\n");
+    let inside = folder.0.join("a, b");
+    for mode in MODES {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kraken"));
+        command.args(["run", mode, "main.kr"]).current_dir(&inside);
+        let out = command.env("XDG_CACHE_HOME", inside.join("cache")).env("TMPDIR", &inside).output().expect("kraken runs");
+        let err = String::from_utf8(out.stderr).expect("UTF-8");
+        let wanted = "kraken panic: list index out of bounds: index 2, len 2\n  --> main.kr:3:14\n     in main\n";
+        assert_eq!(err, wanted, "{mode}");
+    }
+}
