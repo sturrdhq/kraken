@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- Threads that build and free many small values at the same time get faster: trees on 8 threads need a third less processor time, with the same memory.
+
 ### Repaired
 
 - A wrong program with pointers in a struct is refused now.
