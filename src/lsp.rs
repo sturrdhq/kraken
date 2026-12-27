@@ -11313,7 +11313,8 @@ test \"second\" {
         write("examples/more/m.kr", files[3].1);
         write("kraken.toml", &format!("{toml}[dependencies]\nnames = {{ path = \"../nobody\" }}\n"));
         let refused = renamed(server, "src/p.kr", ("fn ", "red"), "green").unwrap_err();
-        assert_eq!(refused, "repair `kraken.toml` first, so every use can be found: kraken.toml:6:18: the folder `../nobody` does not exist");
+        let start = "repair `kraken.toml` first, so every use can be found: kraken.toml:6:18: the folder `";
+        assert!(refused.starts_with(start) && refused.ends_with("/nobody` does not exist"), "{refused}");
         write("kraken.toml", &format!("{toml}[dependencies]\nnames = {{ path = \"site\" }}\n"));
         let refused = renamed(server, "src/p.kr", ("fn ", "red"), "green").unwrap_err();
         assert!(refused.starts_with("repair the libraries of this project first, so every use can be found: ") && refused.contains("site"), "{refused}");

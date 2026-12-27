@@ -294,6 +294,13 @@ fn read(root: PathBuf, text: &str, kind: Kind) -> Result<Manifest, Problem> {
     let path = entry.display();
     let (message, help) = if entry.is_dir() {
         (is_a_folder(&entry), None)
+    } else if !entry.is_file() && settings.entry.is_none() && settings.kraken.is_some() {
+        // A program can have this line too, so nobody knows what it will be. The first file decides that.
+        let word = word_of(settings.name);
+        let word = if wrong_word(&word).is_some() { possible_word(&word) } else { word };
+        let first = path_of(&root, &format!("{SOURCES}/{word}.kr"));
+        let help = format!("for a library, create a file such as `{}`. For a program, create `{path}`", first.display());
+        (format!("there is no code in `{}` yet", root.join(SOURCES).display()), Some(help))
     } else if !entry.is_file() {
         let mut help = format!("create `{path}`, or set `entry` in `[package]` inside `{FILE}`");
         if settings.entry.is_none() && has_code(&root.join(SOURCES)) {
