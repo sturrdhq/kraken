@@ -11305,7 +11305,7 @@ KR_UNUSED static inline unsigned kr_shift_wide(kr_u128 bits, const KrAt* at) {
 ";
 
 /// Quoted string and char printing helpers used when printing values inside containers.
-pub(crate) const PRINT_QUOTED_HELPERS: &str = "
+pub(crate) static PRINT_QUOTED_HELPERS: &str = "
 KR_UNUSED static void kr_print_quoted_bytes(const uint8_t* ptr, size_t len) {
     fputc('\"', stdout);
     for (size_t i = 0; i < len; i++) {
