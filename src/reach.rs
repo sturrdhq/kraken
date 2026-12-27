@@ -153,11 +153,11 @@ impl<'a> Graph<'a> {
             })
         };
         for item in items {
-            let Some(name) = &item.item else { continue };
-            let own = number(name, &mut graph, &mut named_by);
+            // Nobody can name a test, but what it names has to be known too.
+            let own = item.item.as_ref().map(|name| number(name, &mut graph, &mut named_by));
             for (other, _) in &item.names {
                 let other = number(other, &mut graph, &mut named_by);
-                named_by[other].push(own);
+                named_by[other].extend(own);
             }
         }
         while let Some((item, kind)) = open.pop_front() {
@@ -430,6 +430,7 @@ mod tests {
             ),
             // The code of a test runs only if somebody tests this module.
             ("import \"std/fs\"\ntest \"red\" { assert(fs.exists(\"x\")) }", "files only in tests: std/fs 2:24"),
+            ("test \"red\" { print(read_file(\"x\") else _ { return }) }", "files only in tests: read_file 1:20"),
             ("import \"std/fs\"\nfn a() -> bool { return fs.exists(\"x\") }\ntest \"red\" { assert(fs.exists(\"x\")) }", "files: std/fs 2:28"),
         ];
         let found = cases.iter().map(|(file, want)| (file, colors_with(file, ""), want));
