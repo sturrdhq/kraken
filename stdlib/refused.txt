@@ -120,6 +120,58 @@ fn main() {
 }
 //> cannot mutably borrow `a` while it is borrowed
 
+=== deque_slots_are_private
+import Deque from "collections"
+
+fn main() {
+    let mut a = Deque[int].new()
+    a.push_back(1)
+    print(a.slots.len())
+}
+//> field `slots` of `collections.Deque[i64]` is private
+
+=== deque_count_is_private
+import Deque from "collections"
+
+fn main() {
+    let mut a = Deque[int].new()
+    a.count = 1
+}
+//> field `count` of `collections.Deque[i64]` is private
+
+=== deque_place_of_an_iterator_is_private
+import Deque from "collections"
+
+fn main() {
+    let mut a = Deque[int].new()
+    a.push_back(1)
+    let mut iter = a.iter()
+    iter.left = 4
+    print(iter.next() else &0)
+}
+//> field `left` of `collections.DequeIter[i64]` is private
+
+=== deque_cannot_be_put_together
+import Deque from "collections"
+
+fn main() {
+    let a: Deque[int] = Deque(slots: [], head: 0, count: 1)
+    print(a.len())
+}
+//> cannot construct `collections.Deque[i64]` here because field `slots` is private
+
+=== deque_slot_is_private
+import { Deque, RingSlot } from "collections"
+
+fn main() { print(1) }
+//> struct `RingSlot` is private to "collections"
+
+=== deque_slot_functions_are_private
+import { Deque, open_slots } from "collections"
+
+fn main() { print(1) }
+//> function `open_slots` is private to "collections"
+
 === set_parts_are_private
 import Set from "collections"
 
