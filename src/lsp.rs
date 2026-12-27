@@ -2903,6 +2903,8 @@ impl Doc {
             format!("`auto fn {}` runs by itself", symbol.name)
         } else if symbol.is_equals() {
             "`==` uses it".to_string()
+        } else if symbol.is_for_json {
+            "JSON calls it".to_string()
         } else {
             let calls_it =
                 |next: Option<SymbolId>| next == Some(id) || (next.is_none() && symbol.is_next());

@@ -41,6 +41,7 @@ pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
 pub(crate) use json::{has_halves, is_codable};
+pub(crate) use json_own::functions_of as json_functions_of;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
 use temporary::CHANGED_TEMPORARY;
 pub(crate) use traits::is_name_of;

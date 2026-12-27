@@ -19,7 +19,7 @@ const ITEMS: &str = "std/json::Items";
 const MEMBERS: &str = "std/json::Members";
 
 /// Which of the two functions an `impl` of this trait can have, although the trait itself doesn't say so.
-pub(super) fn functions_of(of_trait: &str) -> &'static [&'static str] {
+pub(crate) fn functions_of(of_trait: &str) -> &'static [&'static str] {
     match of_trait {
         CODABLE => &[ENCODE, DECODE],
         ENCODABLE => &[ENCODE],

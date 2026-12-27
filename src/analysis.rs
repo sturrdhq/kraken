@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::*;
-use crate::checker::{bracket_types, fits_several_types, is_name_of};
+use crate::checker::{bracket_types, fits_several_types, is_name_of, json_functions_of};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LoadedFile, Project};
 use crate::span::Span;
@@ -1344,6 +1344,8 @@ pub struct Symbol {
     pub is_pub: bool,
     /// True for an `auto fn close`, which runs by itself.
     pub is_auto: bool,
+    /// True for the `encode` and `decode` that JSON calls because of an `impl`.
+    pub is_for_json: bool,
     /// The trait that a function is declared in, or that the `impl` around it is about.
     pub of_trait: Option<SymbolId>,
     /// The functions of traits that this one stands for. A function that is written in the type itself can
@@ -2333,6 +2335,7 @@ impl Walker {
             type_defaults: Types::new(),
             is_pub: false,
             is_auto: false,
+            is_for_json: false,
             of_trait: None,
             stands_for: Vec::new(),
             limits: Vec::new(),
@@ -2773,6 +2776,13 @@ impl Walker {
             if let Some(id) = find(of_trait).or_else(|| find(None)) {
                 self.symbols[id].stands_for.push(wanted);
                 self.connect_params(id, wanted);
+            }
+        }
+        let for_json = of_trait.filter(|&id| self.paths.get(self.symbols[id].module).is_some_and(|path| path == "std/json"));
+        if let (Some(id), Some(parent)) = (for_json, parent) {
+            let names = json_functions_of(&format!("std/json::{}", self.symbols[id].name));
+            for child in self.symbols[parent].children.clone() {
+                self.symbols[child].is_for_json |= names.contains(&self.symbols[child].name.as_str());
             }
         }
     }
@@ -6325,7 +6335,7 @@ impl Walker {
             if matches!(s.kind, Kind::Fn | Kind::Method) {
                 let is_main = s.kind == Kind::Fn && s.name == "main";
                 // Other modules can call a `pub` function.
-                let is_for_compiler = s.is_auto || s.is_equals();
+                let is_for_compiler = s.is_auto || s.is_equals() || s.is_for_json;
                 // What a trait asks for has to be there.
                 let is_for_compiler =
                     is_for_compiler || s.of_trait.is_some() || !s.stands_for.is_empty();

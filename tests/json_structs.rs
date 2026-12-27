@@ -424,3 +424,21 @@ fn main() {{
     assert_eq!(out, "no answer\n");
     assert!(panic.contains("more than 5000 values inside each other can't be written as JSON"), "{panic}");
 }
+
+/// Each of these is the only thing in its program that needs the part of the runtime for texts.
+#[test]
+fn alone_in_a_program() {
+    for (code, want) in [
+        ("print(json.stringify(&\"a\\n\"))", "\"a\\n\"\n"),
+        ("print(json.pretty(&\"a\"))", "\"a\"\n"),
+        ("let t: str = json.parse(\"\\\"a\\\"\") else { return }\n    print(t)", "a\n"),
+        ("let n: int = json.parse(\"7\") else { return }\n    print(n)", "7\n"),
+        ("print(json.stringify(&7))", "7\n"),
+        ("print(json.stringify(&true))", "true\n"),
+    ] {
+        let main = format!("import \"std/json\"\n\nfn main() {{\n    {code}\n}}\n");
+        for how in ["--debug", "--release"] {
+            assert_eq!(Folder::new(&[("main.kr", &main)]).output(how), (want.to_string(), String::new()), "{code} {how}");
+        }
+    }
+}

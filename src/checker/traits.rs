@@ -250,6 +250,9 @@ impl<'p> ProgramChecker<'p> {
                     found = found.with_label(*own, "this one is private to its module");
                 }
             }
+            if !json_own::functions_of(of_trait).is_empty() {
+                found = found.with_note("a type that is something else in JSON, such as a text, has `encode` and `decode` instead");
+            }
             let first = signature_text(missing[0]);
             self.report(found.with_help(format!("write `{first} {{ ... }}` in it")));
         }
