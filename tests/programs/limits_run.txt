@@ -68,7 +68,7 @@ struct Sorted[T: Shape + Named] {
 
     fn names(&self) -> str {
         let mut out = str("")
-        for item in &self.items { out.push_str(&f"{item.name()}, ") }
+        for item in &self.items { out.push_str(&f"{item.name()};") }
         return out
     }
 }
@@ -126,7 +126,7 @@ fn main() {
 //> square 3 13 3 int 1 6 1
 //> 7 3 34
 //> 18 26
-//> square 1, square 2, square 3,
+//> square 1;square 2;square 3;
 //> 16
 //> 9
 

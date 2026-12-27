@@ -3385,7 +3385,7 @@ fn a_loop_over_a_type_with_next_from_a_trait_says_what_to_do() {
         (
             "impl Steps for Walk[T] { fn next(&mut self) -> int? { return none } }\n\
              fn main() { for x in Walk(at: 1) { print(x) } }",
-            "Walk[int]",
+            "Walk[i64]",
             format!("write it in `Walk` instead of the `impl`, or {call}"),
         ),
         ("fn all[T: Steps](from: T) { for x in from { print(x) } }\nfn main() {}", "T", call.to_string()),
