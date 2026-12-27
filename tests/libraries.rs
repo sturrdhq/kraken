@@ -143,6 +143,35 @@ fn a_library_is_never_changed_or_tested() {
     assert_eq!(fs::read_to_string(folder.0.join("colors/src/c.kr")).expect("is there"), colors);
 }
 
+/// `kraken lint` checks each file by itself, but a library that can't be used is only one mistake.
+#[test]
+fn lint_with_a_wrong_library() {
+    let folder = Folder::new();
+    folder.write("shop/kraken.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\n[dependencies]\ncolors = { path = \"../colors\" }\n");
+    lint_finds_the_library(&folder);
+    // The folder is there now, but it is no library.
+    folder.write("colors/src/c.kr", "");
+    lint_finds_the_library(&folder);
+}
+
+#[track_caller]
+fn lint_finds_the_library(folder: &Folder) {
+    // Nobody imports it.
+    let main = "import \"m\"\nfn main() { let mut a = m.one()\n print(a) }\n";
+    folder.write("shop/src/main.kr", main);
+    folder.write("shop/src/m/m.kr", "import \"n\"\npub fn one() -> int { return n.one() }\n");
+    folder.write("shop/src/n/n.kr", "pub fn one() -> int { return 1 }\n");
+    for args in ["lint", "lint --fix"] {
+        let (code, out, _) = folder.kraken("shop", args);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("../colors") && out.matches("error: ").count() == 1, "{out}");
+        assert!(out.contains("1 error, 0 warnings"), "{out}");
+    }
+    assert_eq!(fs::read_to_string(folder.0.join("shop/src/main.kr")).expect("is there"), main);
+    let (code, out, _) = folder.kraken("shop", "lint --error-format=json");
+    assert_eq!((code, out.matches("\"severity\"").count()), (Some(1), 1), "{out}");
+}
+
 /// The names in C are made of the words for the libraries, so they don't depend on the folder. The finished program and
 /// its crashes don't show where the library was.
 #[test]

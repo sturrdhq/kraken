@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
-use crate::c_code::CParts;
+use crate::c_code::{self, CParts};
 use crate::cpu::Cpu;
 use crate::diagnostics::ColorMode;
 use crate::lint::Style;
@@ -77,7 +77,16 @@ pub fn run() -> i32 {
             say(INSTALL);
         }
         Ok(_) => match smoke_test() {
-            Ok(()) => report.ok("smoke test: compiled and ran a test program"),
+            Ok(()) => {
+                report.ok("smoke test: compiled and ran a test program");
+                // Most programs don't need it, so it isn't a problem.
+                if cfg!(target_os = "macos") {
+                    match in_a_folder(c_code::try_objective_c) {
+                        Ok(()) => report.ok("Objective-C: compiled and ran a `.m` file"),
+                        Err(err) => report.skip(&with_details("Objective-C: `.m` files can't be built here", &err)),
+                    }
+                }
+            }
             Err(problem) => {
                 report.fail(&format!("smoke test: {problem}"));
                 say(LINKING);
@@ -153,12 +162,17 @@ fn first_line(bytes: &[u8]) -> Option<String> {
     line.map(str::to_string)
 }
 
-/// Compiles a small program and runs it, all in a folder of its own.
+/// Compiles a small program and runs it.
 fn smoke_test() -> Result<(), String> {
+    in_a_folder(compile_and_run)
+}
+
+/// Runs something in a folder of its own, which is removed again.
+fn in_a_folder(run: fn(&Path) -> Result<(), String>) -> Result<(), String> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos());
     let folder = env::temp_dir().join(format!("kraken_doctor_{}_{nanos}", process::id()));
     fs::create_dir(&folder).map_err(|err| not_compiled(&cannot_write(&folder, &err)))?;
-    let result = compile_and_run(&folder);
+    let result = run(&folder);
     let _ = fs::remove_dir_all(&folder);
     result
 }

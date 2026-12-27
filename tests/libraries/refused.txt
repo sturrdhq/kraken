@@ -90,6 +90,20 @@ SECRET
 $ shop run
 ! `../colors/kraken.toml` is a link
 
+=== a_link_as_kraken_toml_in_its_own_folder
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/own.toml
+[package]
+name = "colors"
+version = "1.4.0"
+kraken = "0.3"
+--- colors/kraken.toml -> own.toml
+$ colors check
+! `kraken.toml` is a link, and a library can't have links
+$ colors check src/c.kr
+! kraken.toml` is a link
+
 === a_link_as_src
 --- shop/kraken.toml
 program shop
@@ -210,6 +224,9 @@ $ shop run
 ! a library can't use C yet
 ! ../colors/src/c.kr:1:1
 $ colors check
+! a library can't use C yet
+! src/c.kr:1:1
+$ colors check src/c.kr
 ! a library can't use C yet
 ! src/c.kr:1:1
 

@@ -192,9 +192,7 @@ fn too_many(project: &Manifest) -> Problem {
 
 /// Reads a library in a folder and checks it.
 fn open(word: &str, folder: PathBuf) -> Result<(Manifest, Texts), Problem> {
-    if fs::symlink_metadata(folder.join(manifest::FILE)).is_ok_and(|about| about.is_symlink()) {
-        return Err(is_a_link(&folder.join(manifest::FILE)));
-    }
+    no_link(&folder.join(manifest::FILE))?;
     let main = folder.join(SOURCES).join("main.kr");
     let is_program = fs::symlink_metadata(&main).is_ok();
     let manifest = manifest::load_library(folder.clone(), word).map_err(|problem| {
@@ -243,10 +241,9 @@ pub fn check(library: &Manifest) -> Result<Texts, Problem> {
 /// Everything below `src` of a library in a folder, without what is in hidden folders.
 fn walk(library: &Manifest) -> Result<Vec<Entry>, Problem> {
     let sources = library.root.join(SOURCES);
+    no_link(&library.root.join(manifest::FILE))?;
+    no_link(&sources)?;
     let about = fs::symlink_metadata(&sources);
-    if about.as_ref().is_ok_and(|about| about.is_symlink()) {
-        return Err(is_a_link(&sources));
-    }
     if !about.is_ok_and(|about| about.is_dir()) {
         let message = format!("the library `{}` has no folder `{SOURCES}`", library.name);
         return Err(problem("library-files", &library.root.join(manifest::FILE), message));
@@ -366,6 +363,11 @@ pub fn refuse_c(root: &Path, file: PathBuf, text: &str) -> Result<(), Problem> {
 
 fn is_a_program(root: &Path, main: &Path) -> Problem {
     problem("library-files", main, is_no_library(&root.display().to_string()))
+}
+
+fn no_link(path: &Path) -> Result<(), Problem> {
+    let is_link = fs::symlink_metadata(path).is_ok_and(|about| about.is_symlink());
+    if is_link { Err(is_a_link(path)) } else { Ok(()) }
 }
 
 fn is_a_link(path: &Path) -> Problem {

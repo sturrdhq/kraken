@@ -20,6 +20,8 @@ pub const FILE: &str = "kraken.toml";
 const DEFAULT_ENTRY: &str = "src/main.kr";
 /// The folder with the code of a library.
 pub const SOURCES: &str = "src";
+/// How the names of C++ files end, and of files with C++ and Objective-C in them.
+const CPP: &[&str] = &["cpp", "cc", "cxx", "C", "mm", "M"];
 
 /// What a `kraken.toml` says. The paths start from the current folder.
 #[derive(Debug)]
@@ -204,6 +206,14 @@ pub fn in_file(root: PathBuf, path: PathBuf, text: &str, mistakes: Vec<Diagnosti
         ..Project::default()
     };
     Problem::InManifest(Box::new(project), mistakes)
+}
+
+/// The error for parts of a project that can only be built on a Mac.
+pub fn only_on_a_mac(root: PathBuf, mut parts: Vec<Diagnostic>) -> Problem {
+    parts.sort_by_key(|part| part.span.start);
+    let text = fs::read_to_string(root.join(FILE)).unwrap_or_default();
+    let path = root.join(FILE);
+    in_file(root, path, &text, parts)
 }
 
 fn read(root: PathBuf, text: &str, kind: Kind) -> Result<Manifest, Problem> {
@@ -607,7 +617,7 @@ impl<'a> Reader<'a> {
 
     /// What `[c]` says about the C code in a program.
     fn c_settings(&mut self, root: &Path, table: &'a Table) -> c_code::Settings {
-        self.check_keys(table, "c", &["link", "sources", "include", "folders"]);
+        self.check_keys(table, "c", &["link", "sources", "include", "folders", "frameworks"]);
         let mut link = Vec::new();
         for (name, span) in self.strings(table, "link") {
             let short = name.strip_prefix("lib").unwrap_or(name).split('.').next().unwrap_or(name);
@@ -618,23 +628,50 @@ impl<'a> Reader<'a> {
             }
             link.push(name.to_string());
         }
+        let on_a_mac = |message: String, span: Span| {
+            Diagnostic::error(message, span).with_code("only-on-a-mac").with_help("`kraken check` works on every computer")
+        };
+        let mut only_on_a_mac = Vec::new();
+        let mut frameworks = Vec::new();
+        for (name, span) in self.strings(table, "frameworks") {
+            let is_odd = |c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '+');
+            if name.is_empty() || name.starts_with('-') || name.contains(is_odd) {
+                let short = name.trim_end_matches('/').rsplit('/').next().unwrap_or(name).trim_end_matches(".framework");
+                let is_fine = !short.is_empty() && !short.starts_with('-') && !short.contains(is_odd);
+                let help = if is_fine { format!("write `\"{short}\"`") } else { "write a name such as `\"Cocoa\"`".to_string() };
+                let mistake = Diagnostic::error("`frameworks` needs only the name of a framework", span);
+                self.mistakes.push(mistake.with_code("wrong-value").with_help(help));
+            }
+            only_on_a_mac.push(on_a_mac(format!("the framework `{name}` is a part of macOS, so this can only be built on a Mac"), span));
+            frameworks.push(name.to_string());
+        }
         let mut paths = |key: &str, is_folder: bool| {
             let mut found = Vec::new();
             for (written, span) in self.strings(table, key) {
-                let path = path_of(root, written);
+                let mut path = path_of(root, written);
+                // The folder of the project itself.
+                if path.as_os_str().is_empty() && !written.is_empty() {
+                    path = PathBuf::from(".");
+                }
                 let shown = path.display();
                 if written.is_empty() || is_folder && !path.is_dir() {
                     self.wrong("wrong-value", format!("the folder `{shown}` in `{key}` does not exist"), span);
                 } else if !is_folder && !path.is_file() {
                     self.wrong("wrong-value", format!("the file `{shown}` in `{key}` does not exist"), span);
-                } else if !is_folder && path.extension().is_none_or(|end| end != "c") {
-                    self.wrong("wrong-value", format!("`{key}` can only have `.c` files"), span);
+                } else if !is_folder && path.extension().is_none_or(|end| end != "c" && end != "m") {
+                    let mistake = Diagnostic::error(format!("`{key}` can only have `.c` and `.m` files"), span);
+                    let is_cpp = path.extension().and_then(|end| end.to_str()).is_some_and(|end| CPP.contains(&end));
+                    let help = is_cpp.then(|| "Kraken can't build C++: make a library of it, and add that to `link`".to_string());
+                    self.mistakes.push(mistake.with_code("wrong-value").with_some_help(help));
+                } else if !is_folder && c_code::is_objective_c(&path) {
+                    only_on_a_mac.push(on_a_mac(format!("`{shown}` is Objective-C, which can only be built on a Mac"), span));
                 }
                 found.push(path);
             }
             found
         };
-        c_code::Settings { sources: paths("sources", false), include: paths("include", true), folders: paths("folders", true), link }
+        let [sources, include, folders] = [("sources", false), ("include", true), ("folders", true)].map(|(key, is_folder)| paths(key, is_folder));
+        c_code::Settings { link, sources, include, folders, frameworks, only_on_a_mac }
     }
 
     fn check_entry(&mut self, root: &Path, entry: &str, span: Span) {
@@ -1602,6 +1639,17 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
             ("[c]\ninclude = ['a']", "the folder `/no-such-folder/a` in `include` does not exist >'a'<"),
             ("[c]\nfolders = ['a']", "the folder `/no-such-folder/a` in `folders` does not exist >'a'<"),
             ("[c]\nlibs = ['z']", "unknown key `libs` in `[c]` >libs<"),
+            ("[c]\nframework = ['Cocoa']", "unknown key `framework` in `[c]` >framework< (did you mean `frameworks`?)"),
+            ("[c]\nframeworks = 'Cocoa'", "`frameworks` must be a list of strings, such as `[\"a\", \"b\"]` >'Cocoa'<"),
+            (
+                "[c]\nframeworks = ['Cocoa', '/a/Metal.framework/']",
+                "`frameworks` needs only the name of a framework >'/a/Metal.framework/'< (write `\"Metal\"`)",
+            ),
+            (
+                "[c]\nframeworks = ['-x', '']",
+                "`frameworks` needs only the name of a framework >'-x'< (write a name such as `\"Cocoa\"`)\n\
+                 `frameworks` needs only the name of a framework >''< (write a name such as `\"Cocoa\"`)",
+            ),
         ] {
             assert_eq!(mistakes(&format!("{PACKAGE}{more}")), expected, "{more}");
         }
