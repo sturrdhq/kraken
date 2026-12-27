@@ -78,6 +78,11 @@ pub fn mark(number: usize) -> String {
     format!("/*@{number}*/")
 }
 
+/// The bytes that all marks in a piece of C code have together.
+pub fn size_of_marks(c: &str) -> usize {
+    c.split("/*@").skip(1).filter_map(|rest| rest.find("*/")).map(|number| number + "/*@*/".len()).sum()
+}
+
 /// The number in the mark that ends at a place in the C code, or 0.
 fn number_before(line: &str, col: u32) -> u32 {
     let before = (col as usize).checked_sub(1).and_then(|end| line.get(..end));
@@ -619,6 +624,13 @@ int helper(int x) { return kr_fn_first(x) + 1; }
         };
         vec![caller("ask", "ask"), caller("third", "ask"), caller("second", "third() }"),
             caller("first", "second() }"), caller("by_value", "first")]
+    }
+
+    #[test]
+    fn the_size_of_marks_is_theirs_alone() {
+        let code = format!("x = {}kr_fn_a({}kr_fn_b(y)); /* no mark */", mark(12), mark(3));
+        assert_eq!(size_of_marks(&code), mark(12).len() + mark(3).len());
+        assert_eq!(size_of_marks("s = \"/*@\";"), 0);
     }
 
     #[test]

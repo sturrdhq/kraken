@@ -563,11 +563,15 @@ fn ensure_cached_pch(
 const MAX_SHARED_FN: usize = 800;
 
 /// The bytes of C in a function that clang makes code from. What only declares a variable or tells clang what is always
-/// true doesn't count. A long name counts like a short one: the ones of the library often have more than 40 bytes.
+/// true doesn't count, and neither do the marks in front of calls. A long name counts like a short one: the ones of the
+/// library often have more than 40 bytes.
 fn size_of_code(function: &str) -> usize {
     const ALWAYS: &str = "KR_ALWAYS(";
     const LONG_NAME: usize = 16;
-    let size_of = |c: &str| c.len() - generated_names(c).map(|name| name.len().saturating_sub(LONG_NAME)).sum::<usize>();
+    let size_of = |c: &str| {
+        let names: usize = generated_names(c).map(|name| name.len().saturating_sub(LONG_NAME)).sum();
+        c.len().saturating_sub(names + calls::size_of_marks(c))
+    };
     let size_of_line = |line: &str| {
         let line = line.trim_start();
         if line.starts_with("KR_UNUSED ") {
@@ -583,7 +587,7 @@ fn size_of_code(function: &str) -> usize {
             });
             // With the `)` and the `;`.
             let (condition, after) = rest.split_at(end.map_or(rest.len(), |end| (end + 2).min(rest.len())));
-            size -= size_of(condition);
+            size = size.saturating_sub(size_of(condition));
             rest = after;
         }
         size
@@ -2588,6 +2592,8 @@ fn main() {
         let long = "int kr_fn_std_Fcollections_K_KDeque_LP_R_M_look_at(int v0) {\n    KR_UNUSED KrP v2;\n    KrP v1;\n    \
                     KR_ALWAYS(v0 >= 0 && (v0 < 9 || kr_g(v0) > 1));v1 = kr_g(v0);\n    return kr_h(v1);\n}\n";
         assert_eq!(size_of_code(short), size_of_code(long));
+        let marked = short.replace("kr_g", &format!("{}kr_g", calls::mark(1))).replace("kr_h", &format!("{}kr_h", calls::mark(12)));
+        assert_eq!(size_of_code(short), size_of_code(&marked));
         // From 16 bytes on, a longer name doesn't count more.
         let size_with = |name: &str| size_of_code(&short.replace("kr_h", name));
         assert_eq!(size_with("kr_1234567890123"), size_of_code(short) + 12);
