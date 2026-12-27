@@ -159,8 +159,11 @@ test "only a test uses this" {
             .env("XDG_CACHE_HOME", &cache),
         src,
     );
-    assert!(
-        !cache.join("kraken").exists(),
-        "nothing here needs a compiled library"
-    );
+    // Every program has the code that shows the list of functions after a crash.
+    let mut names: Vec<String> = fs::read_dir(cache.join("kraken"))
+        .unwrap()
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.retain(|name| !name.starts_with("calls-") && name != "last-cleanup");
+    assert_eq!(names, [""; 0], "nothing here needs a compiled library");
 }
