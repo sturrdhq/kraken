@@ -7,6 +7,7 @@
 mod ask;
 mod callbacks;
 mod compare;
+mod layouts;
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};

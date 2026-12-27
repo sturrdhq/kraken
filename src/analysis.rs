@@ -1459,6 +1459,8 @@ pub struct Symbol {
     pub is_auto: bool,
     /// True for the `encode` and `decode` that JSON calls because of an `impl`.
     pub is_for_json: bool,
+    /// Its name is from a C header.
+    pub is_c: bool,
     /// The trait that a function is declared in, or that the `impl` around it is about.
     pub of_trait: Option<SymbolId>,
     /// The functions of traits that this one stands for. A function that is written in the type itself can
@@ -2569,6 +2571,7 @@ impl Walker {
             is_pub: false,
             is_auto: false,
             is_for_json: false,
+            is_c: false,
             of_trait: None,
             stands_for: Vec::new(),
             limits: Vec::new(),
@@ -2928,10 +2931,12 @@ impl Walker {
         let is_c = match item {
             Item::Struct(s) => s.c.is_some(),
             Item::Fn(f) => f.is_c,
+            Item::Const(c) => c.value.is_none(),
             _ => false,
         };
         let id = self.add(name, kind, full, Ty::Unknown);
         self.symbols[id].is_pub = is_pub;
+        self.symbols[id].is_c = is_c;
         let items = &mut self.modules[self.module];
         items.entry(name.name.clone()).or_insert(id);
         if kind != Kind::Const && !is_c {
@@ -3572,7 +3577,10 @@ impl Walker {
         let id = self.add(name, kind, full, ty);
         self.symbols[id].parent = Some(parent);
         self.symbols[parent].children.push(id);
-        self.check_case(id, kind == Kind::Variant);
+        self.symbols[id].is_c = self.symbols[parent].is_c;
+        if !self.symbols[id].is_c {
+            self.check_case(id, kind == Kind::Variant);
+        }
         id
     }
 

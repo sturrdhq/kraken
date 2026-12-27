@@ -801,12 +801,18 @@ impl<'a> Parser<'a> {
         let mut fields = Vec::new();
         let mut end = name.span;
         if matches!(self.peek_kind(), TokenKind::LBrace) {
-            let open = self.bump().span;
+            self.bump();
             c.has_fields = true;
             self.parse_c_fields(&mut fields, &mut c)?;
             end = self.expect(&TokenKind::RBrace, "`}`")?.span;
-            let help = format!("write only `struct {}`, and read its fields with a small C function", name.name);
-            self.error_with_help("a struct of C can't have fields here yet", open, help);
+            if c.is_union || c.more.is_some() {
+                let help = format!("write only `struct {}`, and read its fields with a small C function", name.name);
+                let what = if c.is_union { "a `union` can't be declared here yet" } else { "`..` can't be used here yet" };
+                self.error_with_help(what, c.more.filter(|_| !c.is_union).unwrap_or(start), help);
+            } else if fields.is_empty() {
+                let help = format!("write only `struct {}` if the program doesn't need its fields", name.name);
+                self.error_with_help("a struct of C needs a field between `{` and `}`", start.merge(end), help);
+            }
         }
         Ok(StructDecl {
             is_pub: false,
@@ -823,8 +829,11 @@ impl<'a> Parser<'a> {
     fn parse_c_fields(&mut self, fields: &mut Vec<Field>, c: &mut CStruct) -> Result<(), ()> {
         self.skip_separators();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
-            if let Some(public) = self.parse_pub() {
-                self.c_is_private(public);
+            // C can use words such as `pub` and `fn` as names.
+            let is_name = |parser: &Self| parser.peek_at(1).kind == TokenKind::Colon;
+            if !is_name(self) && let Some(public) = self.parse_pub() {
+                let help = "leave it out, because this file can use all fields anyway";
+                self.error_with_help("a field of a C struct can't be `pub`", public, help);
             }
             if let Some(more) = c.more {
                 self.error("`..` comes after the last field", more);
@@ -832,11 +841,19 @@ impl<'a> Parser<'a> {
             }
             match self.peek_kind() {
                 TokenKind::DotDot => c.more = Some(self.bump().span),
-                TokenKind::Fn => {
+                TokenKind::Fn if !is_name(self) => {
                     let place = self.peek().span;
                     let help = "write a function outside of the `extern` block that takes the struct";
                     self.error_with_help("a struct of C has no functions", place, help);
-                    return Err(());
+                    while !matches!(
+                        self.peek_kind(),
+                        TokenKind::LBrace | TokenKind::RBrace | TokenKind::Newline | TokenKind::Eof
+                    ) {
+                        self.bump();
+                    }
+                    if *self.peek_kind() == TokenKind::LBrace {
+                        self.skip_balanced_braces();
+                    }
                 }
                 _ => {
                     let name = self.expect_c_name("field name")?;
@@ -2352,7 +2369,8 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Dot if 35 >= min_bp => {
                     self.bump();
-                    let field = self.expect_ident("field or method name")?;
+                    // Only a struct of C can have a field with a name such as `in`.
+                    let field = self.expect_c_name("field or method name")?;
                     lhs_h += 1;
                     self.check_expr_height(lhs_h)?;
                     let span = lhs.span.merge(field.span);
@@ -2370,7 +2388,7 @@ impl<'a> Parser<'a> {
                 {
                     self.bump(); // consume Newline
                     self.bump(); // consume Dot
-                    let field = self.expect_ident("field or method name")?;
+                    let field = self.expect_c_name("field or method name")?;
                     lhs_h += 1;
                     self.check_expr_height(lhs_h)?;
                     let span = lhs.span.merge(field.span);
@@ -2847,10 +2865,9 @@ impl<'a> Parser<'a> {
         let mut max_h = callee_h;
 
         while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-            let arg = if matches!(self.peek_kind(), TokenKind::Ident(_))
-                && matches!(self.peek_at(1).kind, TokenKind::Colon)
-            {
-                let name = self.expect_ident("argument name")?;
+            let is_name = matches!(self.peek_kind(), TokenKind::Ident(_)) || self.peek_kind().word().is_some();
+            let arg = if is_name && matches!(self.peek_at(1).kind, TokenKind::Colon) {
+                let name = self.expect_c_name("argument name")?;
                 self.expect(&TokenKind::Colon, "`:`")?;
                 let value = self.parse_expr()?;
                 max_h = max_h.max(self.expr_height);
@@ -3689,7 +3706,16 @@ fn build() -> [int] {
 extern "D" from "x.h" {}
 extern fn b()
 extern "C" from "x.h" {
-    struct S { n: i32 }
+    struct S { n: i32, .. }
+    struct Empty {}
+    struct Own {
+        n: i32
+        fn len(&self) -> int { return 1 }
+        pub: i32
+        pub fn: i32
+        pub other: i32
+    }
+    union U { a: i32, b: f32 }
 }
 extern "C" from "x.h" {
     fn c() { return }
@@ -3727,42 +3753,77 @@ error: `extern` needs the language "C"
   |        ^^
   = help: write `extern "C" from "stdio.h" { ... }`
 
-error: a struct of C can't have fields here yet
- --> main.kr:7:14
+error: `..` can't be used here yet
+ --> main.kr:7:24
   |
-7 |     struct S { n: i32 }
-  |              ^
+7 |     struct S { n: i32, .. }
+  |                        ^^
   = help: write only `struct S`, and read its fields with a small C function
 
-error: a function of C has no body here
-  --> main.kr:10:12
+error: a struct of C needs a field between `{` and `}`
+ --> main.kr:8:5
+  |
+8 |     struct Empty {}
+  |     ^^^^^^^^^^^^^^^
+  = help: write only `struct Empty` if the program doesn't need its fields
+
+error: a struct of C has no functions
+  --> main.kr:11:9
    |
-10 |     fn c() { return }
+11 |         fn len(&self) -> int { return 1 }
+   |         ^^
+   = help: write a function outside of the `extern` block that takes the struct
+
+error: a field of a C struct can't be `pub`
+  --> main.kr:13:9
+   |
+13 |         pub fn: i32
+   |         ^^^
+   = help: leave it out, because this file can use all fields anyway
+
+error: a field of a C struct can't be `pub`
+  --> main.kr:14:9
+   |
+14 |         pub other: i32
+   |         ^^^
+   = help: leave it out, because this file can use all fields anyway
+
+error: a `union` can't be declared here yet
+  --> main.kr:16:5
+   |
+16 |     union U { a: i32, b: f32 }
+   |     ^^^^^
+   = help: write only `struct U`, and read its fields with a small C function
+
+error: a function of C has no body here
+  --> main.kr:19:12
+   |
+19 |     fn c() { return }
    |            ^
 
 error: a C function with `...` can't be called yet
-  --> main.kr:13:18
+  --> main.kr:22:18
    |
-13 |     fn d(p: *u8, ...) -> i32
+22 |     fn d(p: *u8, ...) -> i32
    |                  ^^
    = help: write a small C function with fixed parameters that calls it
 
 error: expected `fn`, `struct`, `union` or `const`, found `let`
-  --> main.kr:16:5
+  --> main.kr:25:5
    |
-16 |     let n = 1
+25 |     let n = 1
    |     ^^^
 
 error: a function of C has no `fails`
-  --> main.kr:19:24
+  --> main.kr:28:24
    |
-19 |     fn e(n: i32) fails str
+28 |     fn e(n: i32) fails str
    |                        ^^^
 
 error: a function of C has no type parameters
-  --> main.kr:20:10
+  --> main.kr:29:10
    |
-20 |     fn f[T](t: T)
+29 |     fn f[T](t: T)
    |          ^"#;
         assert_eq!(shown(src), want);
     }
