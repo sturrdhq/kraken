@@ -264,8 +264,9 @@ pub fn strings_called(registry: &TypeRegistry, parts: &[IrFormatPart]) -> Vec<St
 /// Whether the function `name` can run in the middle of a line that is printed: it can't wait, prints nothing itself and
 /// calls no C. It only has to be right if it says yes.
 pub fn only_shows(module: &IrModule, registry: &TypeRegistry, name: &str) -> bool {
-    let prints =
-        |f: &IrFunction| f.blocks.iter().flat_map(|block| &block.insts).any(|inst| matches!(inst, IrInst::Print { .. }));
+    let prints = |f: &IrFunction| {
+        f.blocks.iter().flat_map(|block| &block.insts).any(|inst| matches!(inst, IrInst::Print { .. }))
+    };
     let in_c = |name: &String| is_in_c(registry, name) || registry.c_functions.contains(name);
     let Some(f) = module.functions.iter().find(|f| f.name == name) else { return false };
     let is_calm = |names: HashSet<String>| {
