@@ -2910,7 +2910,8 @@ These messages have the same name:
 | :--- | :--- |
 | ``C could put null into this `*mut node` `` | Write a `?` after it, `*mut node?`. Then null is `none` |
 | ``C doesn't get `step.data` `` | Write `step.data` as a parameter too, [where C takes the `void *`](ref-c-callbacks.md#a-closure-with-variables) |
-| ``C can't keep a closure with `data` yet`` | Write `&fn(..)` if C only calls it during the call. For later, [give it the name of a function](ref-c-callbacks.md#during-the-call-or-later) |
+| ``C doesn't keep `step`, so there is nothing to free`` | Leave out the `&` if [C keeps the closure](ref-c-callbacks.md#if-c-keeps-the-closure). If not, leave out `step.free` |
+| ``C doesn't give `step.free` back`` | Write `step.free` as a parameter of the C function, not in the type of `step` |
 
 ### c-function
 
