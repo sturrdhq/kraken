@@ -4,13 +4,15 @@
 //! a program here, and nothing is written except packs in a folder that is deleted afterwards. The user's keys and
 //! helpers for passwords work as always.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +29,20 @@ pub enum Problem {
 impl From<String> for Problem {
     fn from(message: String) -> Problem {
         Problem::Other(message)
+    }
+}
+
+/// Why a call of git gave nothing.
+#[derive(Debug, PartialEq)]
+struct Failed {
+    why: String,
+    /// Git ended with an error by itself. Otherwise it was stopped, or didn't start.
+    is_from_git: bool,
+}
+
+impl From<Failed> for String {
+    fn from(failed: Failed) -> String {
+        failed.why
     }
 }
 
@@ -73,11 +89,17 @@ pub struct Fetched<'a> {
     pub commit: String,
 }
 
+/// Git finds nothing in a web page either, and that is no error.
+const NOTHING: &str = "the server shows no repository there, or an empty one";
+
 /// The tags of a repository that are versions.
 pub fn versions(address: &Address, folder: &Path) -> Result<Vec<Version>, Problem> {
     let mut git = command(folder);
-    git.args(["ls-remote", "--quiet", "--", &address.url(), "refs/tags/v*"]);
-    let said = run(git, folder, &[], MAX_NAMES).map_err(|why| cannot(address, None, &why))?;
+    git.args(["ls-remote", "--quiet", "--", &address.url(), "HEAD", "refs/heads/*", "refs/tags/v*"]);
+    let said = run(git, folder, &[], MAX_NAMES).map_err(|failed| cannot(address, None, &failed.why))?;
+    if said.is_empty() {
+        return Err(cannot(address, None, NOTHING));
+    }
     let lines = String::from_utf8_lossy(&said).into_owned();
     let tags = lines.lines().filter_map(|line| line.split_once("\trefs/tags/v")).map(|(_, tag)| tag);
     let mut found: Vec<Version> = tags.filter_map(Version::parse).collect();
@@ -87,7 +109,8 @@ pub fn versions(address: &Address, folder: &Path) -> Result<Vec<Version>, Proble
 
 /// Downloads the commit of a tag such as `v1.4.0` into `folder`, which has to be new.
 pub fn fetch<'a>(address: &Address, version: &Version, folder: &'a Path) -> Result<Fetched<'a>, Problem> {
-    let failed = |why: String| cannot(address, Some(version), &why);
+    let failed = |failed: Failed| cannot(address, Some(version), &failed.why);
+    let wrong = |why: &str| cannot(address, Some(version), why);
     // This format is the only one that the big servers have.
     let mut init = command(folder);
     init.args(["init", "--quiet", "--bare", "--template=", "--object-format=sha1", "--"]).arg(folder);
@@ -97,21 +120,26 @@ pub fn fetch<'a>(address: &Address, version: &Version, folder: &'a Path) -> Resu
     let mut fetch = command(folder);
     fetch.args(["fetch", "--progress", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", &address.url(), &tag]);
     if let Err(why) = run(fetch, folder, &[], 1000) {
-        // Only the server itself can say that there is no such tag.
+        // A server that says nothing would hold this up for the same time again.
+        if !why.is_from_git {
+            return Err(failed(why));
+        }
+        // Only the server itself can say that there is no such tag. If it shows nothing at all, it can be a web page.
         let mut ask = command(folder);
-        ask.args(["ls-remote", "--quiet", "--", &address.url(), &tag]);
-        return Err(match run(ask, folder, &[], 1000) {
-            Ok(tags) if tags.is_empty() => Problem::NoTag,
+        ask.args(["ls-remote", "--quiet", "--", &address.url(), "HEAD", "refs/heads/*", &tag]);
+        return Err(match run(ask, folder, &[], MAX_NAMES) {
+            Ok(names) if names.is_empty() => wrong(NOTHING),
+            Ok(names) if !String::from_utf8_lossy(&names).lines().any(|line| line.ends_with(&format!("\t{tag}"))) => Problem::NoTag,
             _ => failed(why),
         });
     }
     // A tag can lead to another tag, and that one to the commit.
     let mut parse = command(folder);
     parse.args(["rev-parse", "--quiet", "--verify", "--end-of-options", "FETCH_HEAD^{commit}"]);
-    let commit = run(parse, folder, &[], 1000).map_err(|_| failed("its tag doesn't lead to a commit".to_string()))?;
+    let commit = run(parse, folder, &[], 1000).map_err(|_| wrong("its tag doesn't lead to a commit"))?;
     let commit = String::from_utf8_lossy(&commit).trim().to_string();
     if !is_commit(&commit) {
-        return Err(failed("its tag doesn't lead to a commit".to_string()));
+        return Err(wrong("its tag doesn't lead to a commit"));
     }
     Ok(Fetched { folder, commit })
 }
@@ -154,6 +182,11 @@ impl Fetched<'_> {
         if found.len() > MAX_ENTRIES {
             return Err(format!("it has more than {MAX_ENTRIES} files and folders"));
         }
+        // Git itself never makes such a commit.
+        let mut paths = HashSet::new();
+        if let Some(twice) = found.iter().find(|entry| !paths.insert(&entry.path)) {
+            return Err(format!("it has `{}` twice", twice.path.escape_debug()));
+        }
         Ok(found)
     }
 
@@ -191,7 +224,8 @@ fn cannot(address: &Address, version: Option<&Version>, why: &str) -> Problem {
 /// `git` for a folder of its own. It never asks anything, and only uses https and ssh.
 fn command(folder: &Path) -> Command {
     let mut git = Command::new("git");
-    // Inside of a hook, these lead to the repository of the user. From `git rev-parse --local-env-vars`.
+    // Inside of a hook, these lead to the repository of the user. From `git rev-parse --local-env-vars`, with the ones
+    // that change what a path means.
     for name in [
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_COMMON_DIR",
@@ -199,11 +233,15 @@ fn command(folder: &Path) -> Command {
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_PARAMETERS",
         "GIT_DIR",
+        "GIT_GLOB_PATHSPECS",
         "GIT_GRAFT_FILE",
+        "GIT_ICASE_PATHSPECS",
         "GIT_IMPLICIT_WORK_TREE",
         "GIT_INDEX_FILE",
         "GIT_INTERNAL_SUPER_PREFIX",
+        "GIT_LITERAL_PATHSPECS",
         "GIT_NAMESPACE",
+        "GIT_NOGLOB_PATHSPECS",
         "GIT_NO_REPLACE_OBJECTS",
         "GIT_OBJECT_DIRECTORY",
         "GIT_PREFIX",
@@ -237,7 +275,24 @@ unsafe extern "C" {
     safe fn kill(process: i32, signal: i32) -> i32;
     safe fn raise(signal: i32) -> i32;
     fn signal(signal: i32, handler: usize) -> usize;
+    fn waitid(kind: i32, process: u32, info: *mut [u64; 32], options: i32) -> i32;
+    fn poll(files: *mut Ready, count: Count, milliseconds: i32) -> i32;
 }
+
+#[cfg(target_os = "macos")]
+type Count = u32;
+#[cfg(not(target_os = "macos"))]
+type Count = std::ffi::c_ulong;
+
+/// What `poll` takes for each pipe: struct pollfd. It leaves out a negative number.
+#[repr(C)]
+struct Ready {
+    file: i32,
+    asked: i16,
+    found: i16,
+}
+
+const CAN_READ: i16 = 1;
 
 const INTERRUPT: i32 = 2;
 const KILL: i32 = 9;
@@ -266,10 +321,11 @@ extern "C" fn stop_all(number: i32) {
 struct Running {
     child: Child,
     place: Option<&'static AtomicI32>,
+    is_stopped: bool,
 }
 
 impl Running {
-    fn start(mut git: Command) -> Result<Running, String> {
+    fn start(mut git: Command) -> Result<Running, Failed> {
         static HANDLERS: std::sync::Once = std::sync::Once::new();
         HANDLERS.call_once(|| {
             for number in [INTERRUPT, TERMINATE, HANG_UP] {
@@ -290,95 +346,146 @@ impl Running {
                 Ok(())
             })
         };
-        let child = git.spawn().map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => "`git` is not installed, and libraries come with it".to_string(),
-            _ => format!("could not start `git`: {}", crate::diagnostics::why_unreadable(&err)),
+        let child = git.spawn().map_err(|err| {
+            let why = match err.kind() {
+                std::io::ErrorKind::NotFound => "`git` is not installed, and libraries come with it".to_string(),
+                _ => format!("could not start `git`: {}", crate::diagnostics::why_unreadable(&err)),
+            };
+            Failed { why, is_from_git: false }
         })?;
         let process = child.id() as i32;
         let is_free = |place: &&AtomicI32| place.compare_exchange(0, process, Ordering::SeqCst, Ordering::SeqCst).is_ok();
-        Ok(Running { child, place: RUNNING.iter().find(is_free) })
+        Ok(Running { child, place: RUNNING.iter().find(is_free), is_stopped: false })
+    }
+
+    /// Whether git itself has ended. Its number stays taken until `stop`, so no other program can get it.
+    fn has_ended(&self) -> bool {
+        const BY_NUMBER: i32 = 1;
+        const NOT_YET: i32 = 1;
+        const ENDED: i32 = 4;
+        const STAYS: i32 = if cfg!(target_os = "macos") { 0x20 } else { 0x0100_0000 };
+        // More than `siginfo_t` needs. It starts with the number of a signal, or 0 if nothing has happened.
+        let mut info = [0; 32];
+        // SAFETY: `info` is large enough and lives until this returns.
+        let result = unsafe { waitid(BY_NUMBER, self.child.id(), &mut info, ENDED | NOT_YET | STAYS) };
+        // Without such a child, there is nothing to wait for.
+        result != 0 || info[0] as u32 != 0
+    }
+
+    /// Stops everything that is left of it, and says how git itself ended.
+    fn stop(&mut self) -> Option<ExitStatus> {
+        if !std::mem::replace(&mut self.is_stopped, true) {
+            // Its helpers can still wait for the network.
+            kill(-(self.child.id() as i32), KILL);
+            if let Some(place) = self.place {
+                place.store(0, Ordering::SeqCst);
+            }
+        }
+        self.child.wait().ok()
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        // Its helpers can still wait for the network. Its number isn't used again before `wait`.
-        kill(-(self.child.id() as i32), KILL);
-        let _ = self.child.wait();
-        if let Some(place) = self.place {
-            place.store(0, Ordering::SeqCst);
+        self.stop();
+    }
+}
+
+/// What a program prints into a pipe.
+struct Said<Pipe> {
+    /// None after the end.
+    pipe: Option<Pipe>,
+    text: Vec<u8>,
+}
+
+impl<Pipe: Read + AsRawFd> Said<Pipe> {
+    fn new(pipe: Option<Pipe>) -> Self {
+        Said { pipe, text: Vec::new() }
+    }
+
+    fn ready(&self) -> Ready {
+        Ready { file: self.pipe.as_ref().map_or(-1, |pipe| pipe.as_raw_fd()), asked: CAN_READ, found: 0 }
+    }
+
+    /// Reads what is there, after `poll` has found something.
+    fn read(&mut self) {
+        let mut part = [0; 16 * 1024];
+        match self.pipe.as_mut().map(|pipe| pipe.read(&mut part)) {
+            Some(Ok(length @ 1..)) => self.text.extend_from_slice(&part[..length]),
+            Some(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => self.pipe = None,
         }
     }
 }
 
 /// Runs git to its end, and gives what it printed: at most `most` bytes. An error says why it failed.
-fn run(git: Command, folder: &Path, input: &[u8], most: usize) -> Result<Vec<u8>, String> {
+fn run(git: Command, folder: &Path, input: &[u8], most: usize) -> Result<Vec<u8>, Failed> {
     run_for(git, folder, input, most, SILENT, LONGEST)
 }
 
-fn run_for(git: Command, folder: &Path, input: &[u8], most: usize, silent: Duration, longest: Duration) -> Result<Vec<u8>, String> {
+fn run_for(git: Command, folder: &Path, input: &[u8], most: usize, silent: Duration, longest: Duration) -> Result<Vec<u8>, Failed> {
     let started = Instant::now();
     let mut running = Running::start(git)?;
-    let (mut stdin, stdout, stderr) = (running.child.stdin.take(), running.child.stdout.take(), running.child.stderr.take());
-    // The milliseconds after the start when it last printed anything.
-    let last_sign = AtomicU64::new(0);
-    let is_too_long = AtomicBool::new(false);
-    let read = |from: Option<&mut dyn Read>, most: usize, all: bool| {
-        let mut said = Vec::new();
-        let mut part = [0; 16 * 1024];
-        let Some(from) = from else { return said };
-        while let Ok(length @ 1..) = from.read(&mut part) {
-            last_sign.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-            said.extend_from_slice(&part[..length]);
-            if said.len() > most {
-                if all {
-                    is_too_long.store(true, Ordering::Relaxed);
-                    break;
-                }
-                // The end of the messages says why it failed.
-                said.drain(..said.len() - most / 2);
-            }
+    let mut stdin = running.child.stdin.take();
+    let (mut out, mut errors) = (Said::new(running.child.stdout.take()), Said::new(running.child.stderr.take()));
+    // Reads what is there, and waits for it at most this long. False if nothing came.
+    let mut read = |wait: Duration| {
+        let mut ready = [out.ready(), errors.ready()];
+        // SAFETY: there are two of them, and both live until this returns.
+        let count = unsafe { poll(ready.as_mut_ptr(), 2, wait.as_millis() as i32) };
+        if count > 0 && ready[0].found != 0 {
+            out.read();
         }
-        said
+        if count > 0 && ready[1].found != 0 {
+            errors.read();
+            // The end of the messages says why it failed.
+            let long = errors.text.len().saturating_sub(20_000);
+            errors.text.drain(..if long > 0 { long + 10_000 } else { 0 });
+        }
+        (count > 0, out.text.len() > most)
     };
-    thread::scope(|scope| {
+    let (why, status) = thread::scope(|scope| {
         scope.spawn(|| stdin.take().map(|mut stdin| stdin.write_all(input)));
-        let (mut stdout, mut stderr) = (stdout, stderr);
-        let read = &read;
-        let out = scope.spawn(move || read(stdout.as_mut().map(|pipe| pipe as &mut dyn Read), most, true));
-        let errors = scope.spawn(move || read(stderr.as_mut().map(|pipe| pipe as &mut dyn Read), 20_000, false));
-        let mut wait = Duration::from_millis(1);
+        let (mut wait, mut last_sign) = (Duration::from_millis(1), started);
         let mut why = None;
-        let mut status = None;
-        while why.is_none() && status.is_none() {
-            thread::sleep(wait);
-            wait = (wait * 2).min(Duration::from_millis(50));
-            let now = started.elapsed();
-            let since = now.saturating_sub(Duration::from_millis(last_sign.load(Ordering::Relaxed)));
-            why = if is_too_long.load(Ordering::Relaxed) {
+        while why.is_none() && !running.has_ended() {
+            let (has_come, is_too_long) = read(wait);
+            (wait, last_sign) = match has_come {
+                true => (Duration::from_millis(1), Instant::now()),
+                false => ((wait * 2).min(Duration::from_millis(50)), last_sign),
+            };
+            why = if is_too_long {
                 Some("it is too large".to_string())
-            } else if since > silent {
+            } else if last_sign.elapsed() > silent {
                 Some(format!("nothing came for {} seconds", silent.as_secs()))
-            } else if now > longest {
+            } else if started.elapsed() > longest {
                 Some(format!("it took more than {} minutes", longest.as_secs() / 60))
             } else if size(folder) > MAX_DOWNLOAD {
                 Some(format!("it is larger than {} MB", MAX_DOWNLOAD / 1_000_000))
             } else {
                 None
             };
-            status = running.child.try_wait().ok().flatten();
         }
-        // This closes the pipes, so both threads end.
-        drop(running);
-        let out = out.join().unwrap_or_default();
-        let errors = errors.join().unwrap_or_default();
-        match (why, status) {
-            (Some(why), _) => Err(why),
-            (None, Some(status)) if status.success() && !is_too_long.load(Ordering::Relaxed) => Ok(out),
-            (None, Some(status)) if status.success() => Err("it is too large".to_string()),
-            (None, status) => Err(said_by_git(&errors, status.and_then(|status| status.signal()))),
+        (why, running.stop())
+    });
+    // Everything from git itself is in the pipes now. A helper with a session of its own can keep them open for longer, as
+    // ssh does if it keeps a connection for the next time, so nobody waits for their end.
+    let end = Instant::now() + Duration::from_secs(1);
+    let mut is_too_long = false;
+    while why.is_none() && !is_too_long && Instant::now() < end {
+        let (has_come, is_long) = read(Duration::ZERO);
+        is_too_long = is_long;
+        if !has_come {
+            break;
         }
-    })
+    }
+    let stopped = |why: String| Err(Failed { why, is_from_git: false });
+    match (why, status) {
+        (Some(why), _) => stopped(why),
+        (None, Some(status)) if status.success() && !is_too_long => Ok(out.text),
+        (None, Some(status)) if status.success() => stopped("it is too large".to_string()),
+        (None, status) => Err(Failed { why: said_by_git(&errors.text, status.and_then(|status| status.signal())), is_from_git: true }),
+    }
 }
 
 /// The bytes that git has written so far.
@@ -397,7 +504,10 @@ fn said_by_git(errors: &[u8], signal: Option<i32>) -> String {
         ["fatal:", "error:", "ERROR:", "ssh:", "Host key"].iter().any(|start| line.starts_with(start)) || line.contains("Permission denied")
     };
     let lines: Vec<String> = lines.filter(|line| !line.trim().is_empty()).collect();
-    let mut errors: Vec<&String> = lines.iter().filter(|line| is_error(line)).collect();
+    // With ssh, only the lines before this one say what is wrong.
+    let end = lines.iter().position(|line| line.starts_with("fatal: Could not read from remote repository")).unwrap_or(0);
+    let is_reason = |(at, line): &(usize, &String)| is_error(line) || (end.saturating_sub(2)..end).contains(at);
+    let mut errors: Vec<&String> = lines.iter().enumerate().filter(is_reason).map(|(_, line)| line).collect();
     if errors.is_empty() {
         errors = lines.iter().rev().take(3).rev().collect();
     }
@@ -429,14 +539,21 @@ mod tests {
         let folder = std::env::temp_dir();
         let short = Duration::from_millis(300);
         let run = |script: &str, most, longest| run_for(sh(script), &folder, b"in\n", most, short, longest);
+        let from_git = |why: &str| Err(Failed { why: why.to_string(), is_from_git: true });
+        let stopped = |why: &str| Err(Failed { why: why.to_string(), is_from_git: false });
         assert_eq!(run("cat; echo out; echo no >&2", 100, LONGEST), Ok(b"in\nout\n".to_vec()));
-        assert_eq!(run("echo 'fatal: no\u{1b}[2J \u{202e}such' >&2; exit 3", 100, LONGEST), Err("fatal: no[2J such".to_string()));
+        assert_eq!(run("echo 'fatal: no\u{1b}[2J \u{202e}such' >&2; exit 3", 100, LONGEST), from_git("fatal: no[2J such"));
         let said = run("echo 'Warning: x\nHost key verification failed.\nfatal: no' >&2; exit 3", 1000, LONGEST);
-        assert_eq!(said, Err("Host key verification failed.\n  fatal: no".to_string()));
-        assert_eq!(run("sleep 30", 100, LONGEST), Err("nothing came for 0 seconds".to_string()));
-        assert_eq!(run("while :; do echo .; sleep 0.05; done", 1_000_000, short * 2), Err("it took more than 0 minutes".to_string()));
-        assert_eq!(run("yes", 1000, LONGEST), Err("it is too large".to_string()));
-        assert_eq!(run("kill -9 $$", 1000, LONGEST), Err("git was stopped by signal 9".to_string()));
+        assert_eq!(said, from_git("Host key verification failed.\n  fatal: no"));
+        // ssh says why, and git only that it didn't work.
+        let ssh = "kex_exchange_identification: read: Connection reset by peer";
+        let git = "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.";
+        let said = run(&format!("echo 'progress\n{ssh}\nConnection reset by 10.0.0.1 port 22\n{git}' >&2; exit 128"), 1000, LONGEST);
+        assert_eq!(said, from_git(&format!("{ssh}\n  Connection reset by 10.0.0.1 port 22\n  fatal: Could not read from remote repository.")));
+        assert_eq!(run("sleep 30", 100, LONGEST), stopped("nothing came for 0 seconds"));
+        assert_eq!(run("while :; do echo .; sleep 0.05; done", 1_000_000, short * 2), stopped("it took more than 0 minutes"));
+        assert_eq!(run("yes", 1000, LONGEST), stopped("it is too large"));
+        assert_eq!(run("kill -9 $$", 1000, LONGEST), from_git("git was stopped by signal 9"));
 
         // Everything that it started is stopped too.
         let file = folder.join(format!("kraken_git_{}", std::process::id()));
@@ -444,9 +561,16 @@ mod tests {
         assert!(run(&script, 100, LONGEST).is_err());
         thread::sleep(Duration::from_millis(1200));
         assert!(!file.exists());
-        // A helper that goes on and keeps the pipe open doesn't hold anything up.
+        // A helper that goes on and keeps the pipes open doesn't hold anything up, also with a session of its own. Everything
+        // from the program itself is there.
         let start = Instant::now();
         assert_eq!(run("sleep 30 & echo x", 100, LONGEST), Ok(b"x\n".to_vec()));
+        let own = "perl -MPOSIX -e 'exit if fork; POSIX::setsid(); sleep 30'";
+        assert_eq!(run(&format!("{own}; echo x"), 100, LONGEST), Ok(b"x\n".to_vec()));
+        assert_eq!(run(&format!("{own}; echo 'fatal: x' >&2; exit 1"), 100, LONGEST), from_git("fatal: x"));
+        assert_eq!(run(&format!("{own}; sleep 30"), 100, LONGEST), stopped("nothing came for 0 seconds"));
+        let long = run(&format!("{own}; head -c 5000000 /dev/zero"), 5_000_000, LONGEST).expect("works");
+        assert_eq!(long.len(), 5_000_000);
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

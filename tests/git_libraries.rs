@@ -319,6 +319,8 @@ fn nothing_runs_and_nothing_is_changed() {
     let _ = fs::remove_file(computer.0.join("it-ran"));
     let in_hook = |command: &mut Command| {
         command.env("GIT_DIR", &own).env("GIT_INDEX_FILE", own.join("index")).env("GIT_WORK_TREE", &top).env("GIT_NAMESPACE", "x");
+        // This one changes what a path means.
+        command.env("GIT_ICASE_PATHSPECS", "1");
     };
     computer.kraken_with("add", in_hook).is("added github.com/ada/colors 1.4.0\n");
     computer.kraken_with("run", in_hook).is("14\n");
@@ -361,7 +363,7 @@ fn a_tag_that_moved_or_is_gone() {
     computer.forget_downloads();
     for command in ["run", "check", "add"] {
         let said = computer.kraken(command);
-        said.says(&["is not the same code as before", &old[..12], &new[..12], "ask its author", "delete this version in `kraken.lock`"]);
+        said.says(&["is not the code in `kraken.lock`", &old[..12], &new[..12], "Either its author moved the tag", "delete this version in `kraken.lock`"]);
         assert!(!said.err.contains("kraken add"), "{}", said.err);
         assert_eq!(computer.lock(), lock);
     }
@@ -408,7 +410,7 @@ fn a_lock_with_other_code() {
     let evil = computer.lock().replace("1.4.1", "1.4.0");
     computer.asks(COLORS);
     computer.write("shop/kraken.lock", &evil);
-    computer.kraken("run").says(&["is not the same code as before"]);
+    computer.kraken("run").says(&["is not the code in `kraken.lock`"]);
     assert_eq!(computer.lock(), evil);
 }
 
@@ -514,6 +516,32 @@ fn repositories_that_are_no_library() {
     }
 }
 
+/// Commits that git itself never makes: a `/` in a name, and the same name twice.
+#[test]
+fn commits_made_by_hand() {
+    let computer = shop();
+    let address = "github.com/ada/colors";
+    let tree = r#"tree() { perl -e 'while (@ARGV) { my ($mode, $name, $id) = splice(@ARGV, 0, 3); print "$mode $name\0", pack("H*", $id) }' "$@" | git hash-object -t tree --literally -w --stdin; }
+        toml=$(git rev-parse v1.4.0:kraken.toml); code=$(git rev-parse v1.4.0:src/c.kr); other=$(echo 'pub fn red() -> int { return 666 }' | git hash-object -w --stdin)
+        "#;
+    let commit = "\ngit tag --force v1.4.0 $(git -c user.name=a -c user.email=a@b.c commit-tree -m x $all)";
+    let top = "; all=$(tree 100644 kraken.toml $toml 40000 src $src)";
+    for (script, message) in [
+        (format!("src=$(tree 100644 c.kr $code 100644 'x\ny/b.kr' $other){top}"), "a library can't have the name `x\\ny`"),
+        (format!("src=$(tree 100644 c.kr $code 100644 'C.kr/b.kr' $other){top}"), "a library can't have both `C.kr` and `c.kr`"),
+        (format!("src=$(tree 100644 Names/b.kr $code 100644 c.kr $code 100644 names/b.kr $other){top}"), "a library can't have both `Names` and `names`"),
+        (format!("src=$(tree 100644 c.kr $code 100644 'c.kr/b.kr' $other){top}"), "a library can't have both `c.kr` and `c.kr`"),
+        (format!("src=$(tree 100644 c.kr $code 100644 c.kr $other){top}"), "it has `src/c.kr` twice"),
+        ("src=$(tree 100644 c.kr $code); more=$(tree 100644 d.kr $other); all=$(tree 100644 kraken.toml $toml 40000 src $src 40000 src $more)".to_string(), "it has `src` twice"),
+        ("src=$(tree 100644 c.kr $code); all=$(tree 100644 kraken.toml $toml 100644 kraken.toml $other 40000 src $src)".to_string(), "github.com/ada/colors 1.4.0 can't be used: it has `kraken.toml` twice"),
+    ] {
+        computer.publish(address, "1.4.0", "", &[("src/c.kr", "pub fn red() -> int { return 1 }\n")]);
+        computer.sh(address, &format!("{tree}{script}{commit}"));
+        computer.kraken("add").says(&[message]);
+        assert_eq!(computer.lock(), "", "{message}");
+    }
+}
+
 /// Tags that aren't versions, and tags that lead to something else than a commit.
 #[test]
 fn tags() {
@@ -552,7 +580,7 @@ fn which_versions() {
     computer.write("shop/src/main.kr", "import \"a\"\nimport \"b\"\nfn main() { print(a.n(), b.n()) }\n");
     // `d` was only needed by a version of `c` that nobody gets. That version never had a tag.
     let said = computer.kraken("add");
-    said.is("added github.com/x/a 1.0.0\nadded github.com/x/b 1.0.0\nadded github.com/x/c 1.4.0\nnot needed, and has no tag: github.com/x/d 1.0.0\n");
+    said.is("added github.com/x/a 1.0.0\nadded github.com/x/b 1.0.0\nadded github.com/x/c 1.4.0\ngithub.com/x/d 1.0.0 has no tag. What it needs doesn't count, so other libraries can be older than with it\n");
     computer.kraken("run").is("(c 1.4.0) (c 1.4.0)\n");
     let lock = computer.lock();
     assert!(lock.contains("version = \"1.2.0\"\ncommit = ") && lock.matches("built = false").count() == 2, "{lock}");
@@ -593,6 +621,16 @@ fn servers_that_are_no_help() {
     let said = computer.kraken("add");
     said.says(&["could not get github.com/ada/colors 1.4.0: fatal: no"]);
     assert!(said.err.len() < 1000, "{}", said.err.len());
+
+    // A web page with a friendly text and no error. Git finds nothing there, and that isn't the same as a missing tag.
+    let page = script.replacen("n=$#\n", "case \"$*\" in *' fetch '*) echo \"fatal: couldn't find remote ref\" >&2; exit 128 ;; *ls-remote*) exit 0 ;; esac\nn=$#\n", 1);
+    computer.write("bin/git", &page);
+    computer.kraken("add").says(&["github.com/ada/colors 1.4.0: the server shows no repository there, or an empty one"]);
+    // The own limits count for both questions together.
+    on_fetch("yes | head -c 9000000; sleep 30");
+    let _ = computer.calls();
+    computer.kraken("add").says(&["it is too large"]);
+    assert_eq!(computer.calls(), 2, "`init` and `fetch`");
 
     on_fetch("echo \"fatal: could not read Username for 'https://github.com': terminal prompts disabled\" >&2; exit 128");
     computer.kraken("add").says(&["nobody can read a repository there without a password (for a private one, write `ssh://git@github.com/ada/colors`)"]);
@@ -719,6 +757,10 @@ fn files_in_the_cache_that_changed() {
     fs::write(&path, text.replace('1', "2")).expect("is written");
     computer.kraken("run").says(&["`src/names/n.kr` was changed in"]);
     fs::write(&path, &text).expect("is written");
+    // What the Finder and vim leave behind if somebody only looks at a file.
+    fs::write(folder.join(".DS_Store"), "x").expect("is written");
+    fs::write(folder.join("src/names/.n.kr.swp"), "x").expect("is written");
+    computer.kraken("run").is("14\n");
     fs::write(folder.join("src/names/more.kr"), "").expect("is written");
     computer.kraken("run").says(&["`src/names/more.kr` was added in"]);
     assert_eq!(computer.calls(), 0);
@@ -926,6 +968,8 @@ fn add_that_does_not_work() {
     let empty = computer.0.join("servers/github.com/ada/empty");
     fs::create_dir_all(&empty).expect("a folder");
     computer.git("github.com/ada/empty", "init --quiet");
+    computer.publish("github.com/ada/none", "1.0.0", "", &[("src/b.kr", "")]);
+    computer.git("github.com/ada/none", "tag --delete v1.0.0");
     let (toml, lock) = (computer.read("shop/kraken.toml"), computer.lock());
     for (args, message) in [
         ("add colors", "this address has no path, write it as `github.com/ada/colors`"),
@@ -933,7 +977,8 @@ fn add_that_does_not_work() {
         ("add github.com/ada/names@latest", "`latest` is not a version"),
         ("add github.com/ada/names@1.0", "`1.0` is not a version"),
         ("add github.com/ada/names@5.0.0", "github.com/ada/names has no version 5.0.0"),
-        ("add github.com/ada/empty", "github.com/ada/empty has no versions. A version is a tag such as `v1.4.0`"),
+        ("add github.com/ada/empty", "could not get github.com/ada/empty: the server shows no repository there, or an empty one"),
+        ("add github.com/ada/none", "github.com/ada/none has no versions. A version is a tag such as `v1.4.0`"),
         ("add github.com/ada/early", "write `github.com/ada/early@1.0.0-rc.1`"),
         ("add github.com/ada/colors", "this library is there already: `colors` is github.com/ada/colors 1.0.0"),
         ("add github.com/ada/colors@1.2.0", "run `kraken update colors` for the newest one"),

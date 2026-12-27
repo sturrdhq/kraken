@@ -216,8 +216,8 @@ fn change(project: &Manifest, wanted: &[Dependency], edit: impl Fn(&str) -> Opti
 }
 
 fn said(changes: Changes) -> Said {
-    let all = [("added", changes.added), ("changed", changes.other), ("removed", changes.removed), ("not needed, and has no tag:", changes.missing)];
-    all.into_iter().flat_map(|(what, names)| names.into_iter().map(move |name| format!("{what} {name}"))).collect()
+    let all = [("added ", changes.added), ("changed ", changes.other), ("removed ", changes.removed), ("", changes.missing)];
+    all.into_iter().flat_map(|(what, names)| names.into_iter().map(move |name| format!("{what}{name}"))).collect()
 }
 
 fn find<'a>(project: &'a Manifest, word: &str) -> Result<&'a Dependency, Problem> {

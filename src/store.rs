@@ -123,8 +123,9 @@ impl Store {
         }
     }
 
-    /// The files of a library, after a comparison with the checksum. None if it isn't there.
-    pub fn read(&self, checksum: &str) -> Result<Option<Files>, String> {
+    /// The files of a library, after a comparison with the checksum. None if it isn't there. With `only`, nothing is done
+    /// with the other files.
+    pub fn read(&self, checksum: &str, only: Option<&str>) -> Result<Option<Files>, String> {
         let folder = self.folder_of(checksum);
         let changed = |what: String| {
             let folder = folder.display();
@@ -143,6 +144,9 @@ impl Store {
             let (Some(sum), Some(_), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
                 return changed(format!("the list `{LIST}` was changed"));
             };
+            if only.is_some_and(|only| only != path) {
+                continue;
+            }
             let Ok(content) = fs::read(folder.join(path)) else {
                 return changed(format!("`{path}` can't be read"));
             };
@@ -151,7 +155,9 @@ impl Store {
             }
             files.insert(path.to_string(), content);
         }
-        if let Some(path) = other_file(&folder, &folder, &files) {
+        if only.is_none()
+            && let Some(path) = other_file(&folder, &folder, &files)
+        {
             return changed(format!("`{path}` was added"));
         }
         Ok(Some(files))
@@ -176,14 +182,18 @@ impl Store {
     }
 }
 
-/// A file or link in the folder of a library that isn't in its list.
+/// A file or link in the folder of a library that isn't in its list. Hidden ones don't count: the Finder and some
+/// editors leave them behind where somebody only looks at a file, and nothing ever reads them.
 fn other_file(top: &Path, folder: &Path, files: &Files) -> Option<String> {
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = entry.path();
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
         let name = path.strip_prefix(top).unwrap_or(&path).to_string_lossy().into_owned();
         let found = match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             true => other_file(top, &path, files),
-            false => Some(name).filter(|name| !files.contains_key(name) && name != LIST),
+            false => Some(name).filter(|name| !files.contains_key(name)),
         };
         if found.is_some() {
             return found;
@@ -242,8 +252,8 @@ mod tests {
         let store = Own::new("changed");
         let store = &store.0;
         let checksum = store.save(&files()).expect("is saved");
-        assert_eq!(store.read(&checksum), Ok(Some(files())));
-        assert_eq!(store.read(&"0".repeat(64)), Ok(None));
+        assert_eq!(store.read(&checksum, None), Ok(Some(files())));
+        assert_eq!(store.read(&"0".repeat(64), None), Ok(None));
         // The second time, everything is there.
         assert_eq!(store.save(&files()).expect("is saved"), checksum);
         assert_eq!(fs::read_dir(&store.0).expect("a folder").count(), 2, "nothing is left");
@@ -252,7 +262,7 @@ mod tests {
         let path = folder.join("src/c.kr");
         assert!(fs::metadata(&path).expect("is there").permissions().readonly());
         let expect = |what: &str| {
-            let problem = store.read(&checksum).expect_err(what);
+            let problem = store.read(&checksum, None).expect_err(what);
             assert!(problem.starts_with(&format!("{what} in `{}`", folder.display())), "{problem}");
         };
         let write = |path: &Path, text: &str| {
@@ -264,7 +274,7 @@ mod tests {
         fs::remove_file(&path).expect("is deleted");
         expect("`src/c.kr` can't be read");
         write(&path, "pub fn f() {}\n");
-        assert_eq!(store.read(&checksum), Ok(Some(files())));
+        assert_eq!(store.read(&checksum, None), Ok(Some(files())));
         let other = folder.join("src/names/other.kr");
         write(&other, "");
         expect("`src/names/other.kr` was added");
@@ -272,6 +282,17 @@ mod tests {
         std::os::unix::fs::symlink("/tmp", &other).expect("a link");
         expect("`src/names/other.kr` was added");
         fs::remove_file(&other).expect("is deleted");
+        // What the Finder and vim leave behind.
+        for name in [".DS_Store", "src/.c.kr.swp", "src/names/._n.kr"] {
+            write(&folder.join(name), "x");
+        }
+        assert_eq!(store.read(&checksum, None), Ok(Some(files())));
+        // Only one file is compared.
+        write(&path, "pub fn g() {}\n");
+        let toml = store.read(&checksum, Some("kraken.toml")).expect("is right").expect("is there");
+        assert_eq!(toml.into_iter().collect::<Vec<_>>(), [("kraken.toml".to_string(), b"[package]\n".to_vec())]);
+        write(&folder.join("kraken.toml"), "[package] \n");
+        assert!(store.read(&checksum, Some("kraken.toml")).is_err_and(|why| why.starts_with("`kraken.toml` was changed")));
         let text = fs::read_to_string(folder.join(LIST)).expect("the list");
         write(&folder.join(LIST), &text.replace("14 src/c.kr", "14 src/d.kr"));
         expect("the list `.files` was changed");
