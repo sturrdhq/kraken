@@ -1,0 +1,292 @@
+//! Types with their own `encode` and `decode`: which signatures are right, who can use them, and the types of
+//! `std/collections`. `stdlib/test_json_own.kr` has what they read and write.
+
+mod json_folder;
+
+use json_folder::Folder;
+
+const IMPORTS: &str = "import \"std/json\"\nimport { Codable, Decodable, Encodable, Field, Items, ListOf, Members, ObjectOf } from \"std/json\"\n";
+
+/// The errors for `Date` with this code behind it.
+fn errors(code: &str) -> Vec<String> {
+    let main = if code.contains("fn main()") { "" } else { "fn main() {}\n" };
+    let src = format!("{IMPORTS}struct Date {{ y: int }}\n{code}\n{main}");
+    Folder::new(&[("main.kr", &src)]).errors()
+}
+
+#[test]
+fn signatures() {
+    let decode = "help: write it like this: `fn decode(text: &str) -> Date fails str { ... }`";
+    let encode = "help: write it like this: `fn encode(&self) -> str { ... }`";
+    let wrong = [
+        ("fn encode(&self) -> str fails str { return str(\"\") }", "`encode` can't fail", encode),
+        ("fn encode(&mut self) -> int { return 1 }", "`encode` only looks at the value, so it takes `&self`", encode),
+        ("fn encode(self) -> int { return 1 }", "`encode` only looks at the value, so it takes `&self`", encode),
+        ("fn encode(&self, a: int) -> int { return 1 }", "`encode` takes nothing but `&self`", encode),
+        ("fn encode(&self) {}", "`encode` has to give the value that is written", encode),
+        ("fn encode() -> int { return 1 }", "`encode` has to take `&self`", encode),
+        ("fn decode(&self) -> Date { return Date(y: 1) }", "`decode` makes a new `Date`, so it takes no `self`", decode),
+        ("fn decode(n: &int) -> Date { return Date(y: 1) }", "`decode` takes the value itself, so there is no `&` before its type", decode),
+        ("fn decode(n: &mut str) -> Date { return Date(y: 1) }", "`decode` takes the value itself, so there is no `&` before its type", decode),
+        ("fn decode(n: str) -> Date { return Date(y: 1) }", "`decode` takes a text as `&str`", decode),
+        ("fn decode(n: int) -> int { return n }", "`decode` has to give a `Date`", decode),
+        ("fn decode(n: int) -> Date? { return none }", "`decode` has to give a `Date`", decode),
+        ("fn decode(n: int) { }", "`decode` has to give a `Date`", decode),
+        ("fn decode(n: int) -> Date fails int { return Date(y: 1) }", "`decode` can only fail with a `str`", decode),
+        ("fn decode() -> Date { return Date(y: 1) }", "`decode` has to take the value from the JSON", decode),
+        ("fn decode(a: int, b: int) -> Date { return Date(y: 1) }", "`decode` takes only the value from the JSON", decode),
+        (
+            "fn encode(&self) -> Items[int] { return self.encode() }",
+            "`encode` can't give `Items`",
+            "help: it can give `ListOf` or `ObjectOf`",
+        ),
+        (
+            "fn decode(a: ListOf[&[int]]) -> Date { return Date(y: 1) }",
+            "`decode` can't take `ListOf`",
+            "help: it can take `Items` or `Members`",
+        ),
+        (
+            "fn encode(&self) -> ListOf[int] { return ListOf(1) }",
+            "these values can't be written as a list",
+            "help: `ListOf` needs a list, a map, or a type with `fn next(&mut self) -> T?`",
+        ),
+        (
+            "fn encode(&self) -> ObjectOf[[int]] { return ObjectOf([1]) }",
+            "these values can't be written as an object",
+            "help: `ObjectOf` needs a map, or a type whose `next` gives a struct with a `key` and a `value`",
+        ),
+    ];
+    for (code, message, help) in wrong {
+        let half = if code.contains("encode") { "Encodable" } else { "Decodable" };
+        assert_eq!(errors(&format!("impl {half} for Date {{\n    {code}\n}}")), [format!("{message} | {help}")], "{code}");
+    }
+}
+
+#[test]
+fn halves() {
+    let encode = "    fn encode(&self) -> int { return self.y }\n";
+    let decode = "    fn decode(y: int) -> Date { return Date(y: y) }\n";
+    let text = "    fn decode(text: &str) -> Date { return Date(y: 1) }\n";
+    let only = "    fn encode(&self) -> str { return str(\"\") }\n";
+    let fields = "    fn fields() -> [&str: [Field]] { return [\"y\": [Field.Omit]] }\n";
+    let two = |does: &str| {
+        format!(
+            "two `impl`s say how `Date` is {does} | the other one is here | help: remove one of the two: `Codable` is `Encodable` and `Decodable` together"
+        )
+    };
+    let cases = [
+        (
+            format!("impl Codable for Date {{\n{encode}}}"),
+            "`decode` of the trait `std/json.Codable` is missing in this `impl` | help: write `fn decode(...) -> Date` in it, or `impl Encodable` if a `Date` is never read".to_string(),
+        ),
+        (
+            format!("impl Codable for Date {{\n{decode}}}"),
+            "`encode` of the trait `std/json.Codable` is missing in this `impl` | help: write `fn encode(&self) -> ...` in it, or `impl Decodable` if a `Date` is never written".to_string(),
+        ),
+        (
+            "impl Encodable for Date {}".to_string(),
+            "`encode` of the trait `std/json.Encodable` is missing in this `impl` | help: write `fn encode(&self) -> ... { ... }` in it".to_string(),
+        ),
+        (
+            format!("impl Decodable for Date {{\n{encode}{decode}}}"),
+            "the trait `std/json.Decodable` has no function `encode`".to_string(),
+        ),
+        (
+            format!("impl Codable for Date {{\n{encode}{text}}}"),
+            "`decode` has to take what `encode` gives | `encode` gives this | help: it takes the value itself, without a `&`".to_string(),
+        ),
+        (
+            format!("impl Codable for Date {{\n{only}{decode}}}"),
+            "`decode` has to take what `encode` gives | `encode` gives this | help: for a text, it takes a `&str`".to_string(),
+        ),
+        (format!("impl Codable for Date {{\n{encode}{decode}}}\nimpl Encodable for Date {{\n{encode}}}"), two("written as JSON")),
+        (format!("impl Decodable for Date {{\n{decode}}}\nimpl Codable for Date {{\n{encode}{decode}}}"), two("read from JSON")),
+        (format!("impl Codable for Date {{\n{fields}}}\nimpl Encodable for Date {{\n{encode}}}"), two("written as JSON")),
+        (
+            format!("impl Codable for Date {{\n{fields}{encode}{decode}}}"),
+            "`fields` does nothing next to `encode` and `decode`".to_string(),
+        ),
+        (
+            "impl Codable for int {\n    fn encode(&self) -> bool { return true }\n    fn decode(b: bool) -> int { return 1 }\n}".to_string(),
+            "`int` has its own JSON already | help: write the `impl` for a struct with this value in it".to_string(),
+        ),
+    ];
+    for (code, want) in cases {
+        assert_eq!(errors(&code), [want], "{code}");
+    }
+    // The two halves can also be two `impl`s, with something else in each direction.
+    let apart = format!("impl Encodable for Date {{\n{encode}}}\nimpl Decodable for Date {{\n{text}}}");
+    assert_eq!(errors(&apart), [""; 0]);
+}
+
+/// A type that ends in itself has no JSON, a tree has.
+#[test]
+fn circles() {
+    let other = "struct Other { y: int }\n";
+    let to_other = "    fn encode(&self) -> Other { return Other(y: 1) }\n    fn decode(o: Other) -> Date { return Date(y: 1) }\n";
+    let to_date = "    fn encode(&self) -> Date { return Date(y: 1) }\n    fn decode(d: Date) -> Other { return Other(y: 1) }\n";
+    assert_eq!(
+        errors(&format!("{other}impl Codable for Date {{\n{to_other}}}\nimpl Codable for Other {{\n{to_date}}}")),
+        ["`Date` is written as `Other`, which is written as `Date` again", "`Date` is read from `Other`, which is read from `Date` again"]
+    );
+    assert_eq!(
+        errors("impl Encodable for Date {\n    fn encode(&self) -> &Date { return self }\n}"),
+        ["`Date` is written as `Date` again"]
+    );
+    assert_eq!(
+        errors("impl Decodable for Date {\n    fn decode(d: Date?) -> Date { return Date(y: 1) }\n}"),
+        ["`Date` is read from `Date` again"]
+    );
+    let tree = "struct Tree { all: [Tree] }\nimpl Codable for Tree {\n    fn encode(&self) -> &[Tree] { return &self.all }\n    fn decode(all: [Tree]) -> Tree { return Tree(all: all) }\n}";
+    assert_eq!(errors(tree), [""; 0]);
+}
+
+#[test]
+fn types_that_cannot_be_used() {
+    let view = "struct Name { text: &str }\nimpl Codable for Name {\n    fn encode(&self) -> &str { return self.text }\n    fn decode(text: &str) -> Name { return Name(text: text) }\n}";
+    assert_eq!(
+        errors(view),
+        [
+            "`decode` can't make a `Name`, because it has a pointer in it | help: use `str` and values without a `&` in it, or `impl Encodable` if it is only written"
+        ]
+    );
+    let call = "impl Encodable for Date {\n    fn encode(&self) -> fn(int) -> int { return same }\n}\nfn same(n: int) -> int { return n }";
+    assert_eq!(errors(call), ["JSON has nothing for a `fn(i64) -> i64`, so it can't be written as JSON"]);
+
+    let written = "impl Encodable for Date {\n    fn encode(&self) -> int { return self.y }\n}\nstruct Row { d: [Date] }\n";
+    let read = "impl Decodable for Date {\n    fn decode(y: int) -> Date { return Date(y: y) }\n}\nstruct Row { d: [Date] }\n";
+    let load = "fn load[T: Decodable](text: &str) -> T? { return none }\n";
+    let save = "fn save[T: Encodable](value: &T) -> str { return json.stringify(value) }\n";
+    let both = "help: write an `impl Codable` with both";
+    let only_written = "a `Date` is only written: it has an `encode` and no `decode`";
+    let only_read = "a `Date` is only read: it has a `decode` and no `encode`";
+    for (code, main, want) in [
+        (
+            written,
+            "    let row: Row = json.parse(\"\") else { return }",
+            format!("`Row` can't be read from JSON because of its field `d` | {only_written} | {both}"),
+        ),
+        (
+            read,
+            "    print(json.stringify(&Row(d: [])))",
+            format!("`Row` can't be written as JSON because of its field `d` | {only_read} | {both}"),
+        ),
+        (written, "    let d: Date? = load(\"\")", format!("`Date` doesn't have the trait `std/json.Decodable` | `load` needs it for `T` | {both}")),
+        (read, "    print(save(&Date(y: 1)))", format!("`Date` doesn't have the trait `std/json.Encodable` | `save` needs it for `T` | {both}")),
+        (written, "    let d: Date = json.parse(\"\") else { return }", format!("{only_written}, so it can't be read from JSON | {both}")),
+    ] {
+        assert_eq!(errors(&format!("{code}{load}{save}fn main() {{\n{main}\n}}")), [want], "{main}");
+    }
+    let no_limit = "no limit says that a `T` has JSON, so it can't be written as JSON | help: add it to the limits: `T: ";
+    assert_eq!(errors("fn save[T: Decodable](value: &T) -> str { return json.stringify(value) }"), [format!("{no_limit}Decodable + Encodable`")]);
+    assert_eq!(
+        errors("trait Named { fn name(&self) -> str }\nfn save[T: Named](value: &T) -> str { return json.stringify(value) }"),
+        [format!("{no_limit}Named + Codable`")]
+    );
+}
+
+/// `OmitEmpty` for a struct needs a `new()` for a missing field, and an `is_empty()`.
+#[test]
+fn empty_structs() {
+    let row = "struct Row { d: Bag }\nimpl Codable for Row {\n    fn fields() -> [&str: [Field]] { return [\"d\": [Field.OmitEmpty]] }\n}";
+    let bag = |functions: &str| format!("struct Bag {{\n    n: int\n    {functions}\n}}\n{row}");
+    let new = "fn new() -> Bag { return Bag(n: 0) }";
+    let is_empty = "fn is_empty(&self) -> bool { return self.n == 0 }";
+    assert_eq!(errors(&bag(&format!("{new}\n    {is_empty}"))), [""; 0]);
+    for functions in [
+        String::new(),
+        new.to_string(),
+        is_empty.to_string(),
+        format!("fn new(n: int) -> Bag {{ return Bag(n: n) }}\n    {is_empty}"),
+        format!("{new}\n    fn is_empty(self) -> bool {{ return true }}"),
+        format!("{new}\n    fn is_empty(&self) -> int {{ return 0 }}"),
+    ] {
+        assert_eq!(errors(&bag(&functions)), ["this `OmitEmpty` does nothing | the field is here | `d` is never empty"], "{functions}");
+    }
+}
+
+const SHOP: &str = "import { Codable } from \"std/json\"
+/// Money in cents, in JSON a text such as \"12.50\".
+pub struct Money {
+    cents: int
+    pub fn of(cents: int) -> Money { return Money(cents: cents) }
+}
+impl Codable for Money {
+    fn encode(&self) -> str { return f\"{self.cents / 100}.{self.cents % 100:02}\" }
+    fn decode(text: &str) -> Money fails str {
+        let dot = text.find(\".\") else { fail f\"expected an amount, found `{text}`\" }
+        return Money(cents: text[dot + 1..].parse_int() else { fail str(\"no cents\") })
+    }
+}
+struct Item { name: str, price: Money }
+pub struct Cart {
+    items: [Item]
+    pub fn new() -> Cart { return Cart(items: [Item(name: str(\"pen\"), price: Money.of(1250))]) }
+}
+impl Codable for Cart {
+    fn encode(&self) -> &[Item] { return &self.items }
+    fn decode(items: [Item]) -> Cart { return Cart(items: items) }
+}
+pub struct Hidden {
+    cents: int
+    pub fn new() -> Hidden { return Hidden(cents: 1) }
+}
+";
+
+/// An `encode` opens the private fields of what it writes, so JSON in another module works.
+#[test]
+fn private_fields() {
+    let program = |main: &str| {
+        let main = format!("import \"std/json\"\nimport {{ Encodable }} from \"std/json\"\nimport \"shop\"\n{main}");
+        Folder::new(&[("main.kr", &main), ("shop/shop.kr", SHOP)])
+    };
+    let right = program(
+        "struct Order { id: int, cart: shop.Cart }
+fn main() {
+    let text = json.stringify(&Order(id: 1, cart: shop.Cart.new()))
+    print(text)
+    let again: Order = json.parse(&text) else err { print(err.to_text()); return }
+    print(json.stringify(&again))
+    let wrong: Order = json.parse(&text.replace(\".\", \"\")) else err { print(err.to_text()); return }
+}
+",
+    );
+    let want = "{\"id\":1,\"cart\":[{\"name\":\"pen\",\"price\":\"12.50\"}]}
+{\"id\":1,\"cart\":[{\"name\":\"pen\",\"price\":\"0.50\"}]}
+cart[0].price: expected an amount, found `1250` (line 1, column 40)\n";
+    assert_eq!(right.output("--debug"), (want.to_string(), String::new()));
+
+    // But nobody can open the fields of another module with an `encode` of their own.
+    let foreign = "struct Mine { h: shop.Hidden }
+impl Encodable for Mine {
+    fn encode(&self) -> &shop.Hidden { return &self.h }
+}
+fn main() { print(json.stringify(&Mine(h: shop.Hidden.new()))) }
+";
+    assert_eq!(program(foreign).errors(), ["`shop.Hidden` can't be written as JSON here | `cents` is private"]);
+}
+
+/// The JSON for `std/collections` is there in every program that uses both modules, whoever imports them first.
+#[test]
+fn collections_in_any_order() {
+    let json = "import \"std/json\"\n";
+    let set = "import { Set } from \"std/collections\"\n";
+    let made = "pub fn made() -> Set[int] {\n    let mut s: Set[int] = Set.new()\n    s.insert(3)\n    return s\n}\n";
+    let made_here = made.replace("pub ", "");
+    let other = "import \"other\"\n";
+    let show = "fn main() { print(json.stringify(&other.made())) }\n";
+    let show_here = "fn main() { print(json.stringify(&made())) }\n";
+    let save = "pub fn save[T](value: &T) -> str { return json.stringify(value) }\n";
+    let saved = "fn main() { print(other.save(&made())) }\n";
+    for (main, in_other) in [
+        (format!("{json}{set}{made_here}{show_here}"), String::new()),
+        (format!("{set}{json}{made_here}{show_here}"), String::new()),
+        (format!("{json}{other}{show}"), format!("{set}{made}")),
+        (format!("{other}{json}{show}"), format!("{set}{made}")),
+        (format!("{set}{other}{made_here}{saved}"), format!("{json}{save}")),
+        (format!("{other}{set}{made_here}{saved}"), format!("{json}{save}")),
+    ] {
+        let folder = Folder::new(&[("main.kr", &main), ("other/other.kr", &in_other)]);
+        assert_eq!(folder.output("--debug"), ("[3]\n".to_string(), String::new()), "{main}");
+    }
+}

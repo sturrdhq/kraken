@@ -445,15 +445,11 @@ impl Search<'_> {
         if !declared.starts_with("std/") || !self.registry.structs.get(name)?.fields.iter().any(|(f, ..)| is_private(f)) {
             return None;
         }
-        let (yet, help) = match (declared, self.way) {
-            ("std/collections::BTreeMap", Way::Read) => (" yet", "read a map, and insert its members into the `BTreeMap`"),
-            ("std/collections::BTreeMap", Way::Write) => (" yet", "write a map, or a list of its entries"),
-            ("std/collections::Set" | "std/collections::Deque", Way::Read) => (" yet", "read a list, and insert its items"),
-            ("std/collections::Set" | "std/collections::Deque", Way::Write) => (" yet", "write a list of its items"),
-            (_, Way::Read) => ("", "read the values that it is made from"),
-            (_, Way::Write) => ("", "write only the values from it that you need"),
+        let help = match self.way {
+            Way::Read => "read the values that it is made from",
+            Way::Write => "write only the values from it that you need",
         };
-        Some((format!("a `{name}` has no JSON{yet}"), Some(help)))
+        Some((format!("a `{name}` has no JSON"), Some(help)))
     }
 }
 

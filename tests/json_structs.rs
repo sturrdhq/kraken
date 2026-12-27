@@ -1,76 +1,13 @@
 //! `json.parse` and `json.stringify` with types of the user: which types they take, who can see private fields, and
 //! structs with many fields or many levels. `stdlib/test_json_structs.kr` has what they read and write.
 
-use std::fmt::Write;
-use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod json_folder;
 
-struct Folder(PathBuf);
-
-impl Folder {
-    /// Writes files as `name: text` in a new folder.
-    fn new(files: &[(&str, &str)]) -> Self {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let number = COUNT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("kraken_json_{}_{number}", std::process::id()));
-        for (name, text) in files {
-            let file = path.join(name);
-            fs::create_dir_all(file.parent().expect("a folder")).expect("create a folder");
-            fs::write(file, text).expect("write a file");
-        }
-        Self(path)
-    }
-
-    fn kraken(&self, args: &[&str]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_kraken"));
-        command.args(args).current_dir(&self.0).output().expect("kraken runs")
-    }
-
-    /// The errors of `kraken check main.kr`, each with its labels and its help behind it.
-    fn errors(&self) -> Vec<String> {
-        let out = self.kraken(&["check", "main.kr"]);
-        let text = String::from_utf8(out.stderr).expect("text");
-        let mut found: Vec<String> = Vec::new();
-        for line in text.lines() {
-            if let Some(message) = line.strip_prefix("error: ") {
-                found.push(message.to_string());
-            } else if let Some(all) = found.last_mut() {
-                let marks = line.split_once('|').map_or("", |(_, code)| code.trim_start());
-                let label = marks.trim_start_matches(['^', '-']).trim();
-                if marks.starts_with(['^', '-']) && !label.is_empty() {
-                    write!(all, " | {label}").expect("a string");
-                }
-                if let Some(help) = line.trim_start().strip_prefix("= help: ") {
-                    write!(all, " | help: {help}").expect("a string");
-                }
-            }
-        }
-        assert_eq!(out.status.success(), found.is_empty(), "{text}");
-        found
-    }
-
-    /// What a program prints, and what it writes about a panic.
-    fn output(&self, how: &str) -> (String, String) {
-        let built = self.kraken(&["build", "main.kr", how, "-o", "program"]);
-        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-        let out = Command::new(self.0.join("program")).output().expect("the program runs");
-        let text = |bytes| String::from_utf8(bytes).expect("text");
-        (text(out.stdout), text(out.stderr))
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use json_folder::Folder;
 
 #[test]
 fn types_without_json() {
     const TYPES: &str = "import \"std/json\"
-import { BTreeMap, Deque, Set } from \"std/collections\"
 import { Mutex } from \"std/sync\"
 enum Color { Red, Green }
 struct Call { f: fn(int) -> int }
@@ -82,9 +19,6 @@ struct Twice { x: int?? }
 struct Painted { c: Color }
 struct Long { a: [str; 100] }
 struct Refs { r: [&int] }
-struct Sorted { m: BTreeMap[str, int] }
-struct Unique { s: Set[int]? }
-struct Queue { q: [Deque[int]] }
 struct Locked { l: Mutex[int] }
 struct Small { a: [str; 32], b: [int; 100], m: [u8: [str: bool?]]? }
 ";
@@ -116,8 +50,8 @@ struct Small { a: [str; 32], b: [int; 100], m: [u8: [str: bool?]]? }
         ),
         (
             "Painted",
-            "`Painted` can't be read from JSON because of its field `c` | the enum `Color` has no JSON yet",
-            "`Painted` can't be written as JSON because of its field `c` | the enum `Color` has no JSON yet",
+            "`Painted` can't be read from JSON because of its field `c` | the enum `Color` has no JSON yet | help: write an `impl Codable` for it with `encode` and `decode`",
+            "`Painted` can't be written as JSON because of its field `c` | the enum `Color` has no JSON yet | help: write an `impl Codable` for it with `encode` and `decode`",
         ),
         (
             "Long",
@@ -130,27 +64,12 @@ struct Small { a: [str; 32], b: [int; 100], m: [u8: [str: bool?]]? }
             "",
         ),
         (
-            "Sorted",
-            "`Sorted` can't be read from JSON because of its field `m` | a `std/collections.BTreeMap[str, i64]` has no JSON yet | help: read a map, and insert its members into the `BTreeMap`",
-            "`Sorted` can't be written as JSON because of its field `m` | a `std/collections.BTreeMap[str, i64]` has no JSON yet | help: write a map, or a list of its entries",
-        ),
-        (
-            "Unique",
-            "`Unique` can't be read from JSON because of its field `s` | a `std/collections.Set[i64]` has no JSON yet | help: read a list, and insert its items",
-            "`Unique` can't be written as JSON because of its field `s` | a `std/collections.Set[i64]` has no JSON yet | help: write a list of its items",
-        ),
-        (
-            "Queue",
-            "`Queue` can't be read from JSON because of its field `q` | a `std/collections.Deque[i64]` has no JSON yet | help: read a list, and insert its items",
-            "`Queue` can't be written as JSON because of its field `q` | a `std/collections.Deque[i64]` has no JSON yet | help: write a list of its items",
-        ),
-        (
             "Locked",
             "`Locked` can't be read from JSON because of its field `l` | a `std/sync.Mutex[i64]` has no JSON | help: read the values that it is made from",
             "`Locked` can't be written as JSON because of its field `l` | a `std/sync.Mutex[i64]` has no JSON | help: write only the values from it that you need",
         ),
         ("Small", "", ""),
-        ("Color", "the enum `Color` has no JSON yet, so it can't be read from JSON", "the enum `Color` has no JSON yet, so it can't be written as JSON"),
+        ("Color", "the enum `Color` has no JSON yet, so it can't be read from JSON | help: write an `impl Codable` for it with `encode` and `decode`", "the enum `Color` has no JSON yet, so it can't be written as JSON | help: write an `impl Codable` for it with `encode` and `decode`"),
         ("&str", "a `&str` only points at a value, so it can't be read from JSON | help: use `str`", ""),
     ];
     let read = |ty: &str, i: usize| format!("fn f{i}() {{\n    let x: {ty} = json.parse(\"\") else {{ return }}\n    print(1)\n}}\n");
