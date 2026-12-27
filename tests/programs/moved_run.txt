@@ -1,0 +1,119 @@
+// A `Pair` that a function moved to another place, and that is used correctly. The output is after `//>`.
+=== moved_and_changed_here
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [Pair] = []
+        move_on(&mut a, &mut b)
+        if let p = b.pop() { p.data.push(3) }
+    }
+    s.data.push(4)
+    print(s.data, s.views.len())
+}
+//> [1, 2, 3, 4] 0
+
+=== moved_and_only_the_data_given_on
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn change(data: &mut [int]) { data.push(3) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [Pair] = []
+        move_on(&mut a, &mut b)
+        if let p = b.pop() { change(p.data) }
+    }
+    print(s.data)
+}
+//> [1, 2, 3]
+
+=== moved_and_the_data_is_in_another_variable
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut data = [1, 2]
+    let mut views: [&[int]] = []
+    if true {
+        let mut a = [Pair(views: &mut views, data: &mut data)]
+        let mut b: [Pair] = []
+        move_on(&mut a, &mut b)
+        if let p = b.pop() { keep(p) }
+    }
+    print(views)
+}
+//> [[1, 2]]
+
+=== moved_twice_and_the_data_is_in_another_variable
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut data = [1, 2]
+    let mut views: [&[int]] = []
+    if true {
+        let mut a = [Pair(views: &mut views, data: &mut data)]
+        let mut b: [Pair] = []
+        let mut c: [Pair] = []
+        move_on(&mut a, &mut b)
+        move_on(&mut b, &mut c)
+        if let p = c.pop() { keep(p) }
+    }
+    print(views)
+}
+//> [[1, 2]]
+
+=== one_pointer_moved
+struct Reader { words: &mut [int] }
+
+struct Store { words: [int], count: usize }
+
+fn move_on(from_a: &mut [Reader], to_b: &mut [Reader] from from_a) {
+    if let r = from_a.pop() { to_b.push(r) }
+}
+
+fn change(r: Reader) { r.words.push(3) }
+
+fn main() {
+    let mut s = Store(words: [1, 2], count: 0)
+    if true {
+        let mut a = [Reader(words: &mut s.words)]
+        let mut b: [Reader] = []
+        move_on(&mut a, &mut b)
+        if let r = b.pop() { change(r) }
+    }
+    s.count = s.words.len()
+    print(s.words, s.count)
+}
+//> [1, 2, 3] 3

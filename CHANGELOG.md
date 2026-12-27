@@ -10,6 +10,15 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - Channels of `std/sync` need less processor time if a thread sends faster than the others take, up to a third less for many small values. With several senders and receivers at once, they wait less for each other.
 
+## 0.2.3
+
+- A text in quotes works wherever a `str` is needed: `User(name: "Ada")`, `names.push("Bo")`, `return "none"`. `str("Ada")` still works.
+- `when` works with a `str?`, a `&int`, a `bool?` and other optionals and pointers of texts, numbers, chars and bools.
+
+### Repaired
+
+- One more kind of wrong program with pointers in a struct is refused now.
+
 ## 0.2.2
 
 ### New

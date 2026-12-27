@@ -324,6 +324,15 @@ impl Type {
         matches!(self, Self::Int(_) | Self::Float(_))
     }
 
+    /// What the arms of a `when` over a value of this type are compared with, unless it is an enum: the `int` in
+    /// `int?`, `&int` and `&int?`.
+    pub fn compared_in_when(&self) -> &Type {
+        match self.behind_pointers() {
+            Type::Optional(inner) => inner.behind_pointers(),
+            ty => ty,
+        }
+    }
+
     /// True if the type, or a type inside it, couldn't be worked out. That was reported.
     pub fn is_error(&self) -> bool {
         match self {
