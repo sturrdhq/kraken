@@ -1,4 +1,4 @@
-//! Constants of C: their values come from the header, in every build.
+//! Constants and structs of C: the values and the places of the fields come from the header, in every build.
 
 use std::env;
 use std::fs;
@@ -13,6 +13,10 @@ const PROGRAM_OUT: &str = include_str!("c_structs/constants.txt");
 const LIMITS: &str = include_str!("c_structs/limits.kr");
 const WRONG: &str = include_str!("c_structs/wrong_constants.kr");
 const WRONG_OUT: &str = include_str!("c_structs/wrong_constants.txt");
+const STRUCTS_HEADER: &str = include_str!("c_structs/structs.h");
+/// Structs with fields of every type, in every place where a value can be. C reads and changes them.
+const STRUCTS: &str = include_str!("c_structs/structs.kr");
+const STRUCTS_OUT: &str = include_str!("c_structs/structs.txt");
 
 /// A new folder with programs, which is removed at the end.
 struct Folder(PathBuf);
@@ -182,4 +186,60 @@ test "green" {
     let folder = Folder::new(&[("constants.h", HEADER), ("main.kr", program)]);
     let out = folder.run(&["test", "main.kr"]);
     assert!(out.contains("1 passed"), "{out}");
+}
+
+#[test]
+fn structs_have_the_same_places_as_in_c() {
+    let folder = Folder::new(&[("structs.h", STRUCTS_HEADER), ("main.kr", STRUCTS)]);
+    folder.write("parts.kr", &with_more_functions(STRUCTS));
+    std::thread::scope(|scope| {
+        for args in [["run", "--debug", "main.kr"], ["run", "--release", "main.kr"], ["run", "--release", "parts.kr"]] {
+            let folder = &folder;
+            scope.spawn(move || assert_eq!(folder.run(&args), STRUCTS_OUT, "{args:?}"));
+        }
+    });
+    assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
+}
+
+/// Each struct that isn't as in the header is named, with all of its wrong fields.
+#[test]
+fn wrong_structs_say_what_c_has() {
+    for (name, header, program, want) in [
+        (
+            "wrong_structs.h",
+            include_str!("c_structs/wrong_structs.h"),
+            include_str!("c_structs/wrong_structs.kr"),
+            include_str!("c_structs/wrong_structs.txt"),
+        ),
+        ("structs.h", STRUCTS_HEADER, include_str!("c_structs/refused_structs.kr"), include_str!("c_structs/refused_structs.txt")),
+        ("structs.h", STRUCTS_HEADER, include_str!("c_structs/refused_uses.kr"), include_str!("c_structs/refused_uses.txt")),
+    ] {
+        let folder = Folder::new(&[(name, header), ("main.kr", program)]);
+        assert_eq!(folder.error(&["build", "main.kr"]), want);
+    }
+}
+
+/// The places are in the program, so old ones would stay wrong.
+#[test]
+fn a_new_order_in_the_header_is_seen() {
+    let program = r#"extern "C" from "pair.h" {
+    struct pair { a: i32, b: i64 }
+    fn sum(p: *pair) -> i64
+}
+
+fn main() {
+    print(sum(&pair(a: 1, b: 2)))
+}
+"#;
+    let header = |fields: &str| {
+        format!("typedef struct {{ {fields} }} pair;\nstatic inline long long sum(const pair *p) {{ return p->a * 10 + p->b; }}\n")
+    };
+    let folder = Folder::new(&[("main.kr", program), ("pair.h", &header("int a; long long b;"))]);
+    let run = || folder.run(&["run", "main.kr"]);
+    assert_eq!(run(), "12\n");
+    folder.write("pair.h", &header("long long b; int a;"));
+    assert_eq!(run(), "12\n");
+    folder.write("pair.h", &header("long long b; int a, c;"));
+    let error = folder.error(&["build", "main.kr"]);
+    assert!(error.contains("`pair` has more fields in C: `c`"), "{error}");
 }

@@ -1,0 +1,15 @@
+import "std/sync"
+
+extern "C" from "structs.h" {
+    struct point { x: f32, y: f32 }
+    struct node { name: *u8?, value: i32 }
+}
+
+fn main() {
+    let p = point(x: 1.0)
+    let q = point(x: 1.0, y: 2.0, z: 3.0)
+    print(p.z, q.x + 1)
+    p.x = 2.0
+    let n = node(name: none, value: 1)
+    let _t = sync.spawn(|| n.value + n.copy().value)
+}

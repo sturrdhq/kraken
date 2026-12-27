@@ -1,0 +1,25 @@
+struct Own {
+    a: int
+}
+
+extern "C" from "structs.h" {
+    struct rect {
+        flags: [bool; 2]
+        name: str
+        next: *u8
+        some: int?
+        one: &i32
+        many: [i32]
+        call: fn(int)
+        own: Own
+        letter: char
+        none: [i32; 0]
+    }
+    struct inside { a: inside }
+    struct node { value: i32 }
+    fn area(r: node) -> node
+}
+
+pub fn first(n: node) {}
+
+fn main() {}
