@@ -1214,7 +1214,7 @@ impl<'r> Code<'r> {
         self.line(&format!("let name = parser.variant(level, &mut form, {}) else {{ return none }}", literal(&what)));
         self.find_variant(&all, "return none");
         self.line("if form == 2u8 { parser.at = start + 1 }");
-        let end = "if !parser.end_variant(form, level + 1) { return none }";
+        let end = "if form != 0u8 && !parser.end_variant(form, level + 1) { return none }";
         if is_plain {
             self.line(end);
             let value = self.nth_variant(name);

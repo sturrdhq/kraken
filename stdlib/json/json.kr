@@ -142,7 +142,8 @@ pub struct Member {
 /// }
 /// ```
 ///
-/// The fields that aren't in the list are read and written as usual.
+/// The fields that aren't in the list are read and written as usual. For an enum, the names in the list are the variants,
+/// and `Name` is the only flag: `"Circle": [Field.Name("circle")]`.
 ///
 /// A type that is something else in JSON has `encode` and `decode` instead of `fields`:
 ///

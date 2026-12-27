@@ -785,7 +785,7 @@ fn main() {
 }
 ```
 
-- **Which types.** Structs, lists, maps, arrays, optionals, text, `char`, `bool`, every number and `Json`, in any combination, and `Set`, `Deque` and `BTreeMap` from `std/collections`. The key of a map is a `str` or a whole number. A type that has no JSON is an error when compiling, and the error names the field: functions, `Mutex`, C pointers, `T??`, and for now an enum without its own `encode` and `decode`. A `&str` or another pointer can be written, but not read.
+- **Which types.** Structs, enums, lists, maps, arrays, optionals, text, `char`, `bool`, every number and `Json`, in any combination, and `Set`, `Deque` and `BTreeMap` from `std/collections`. The key of a map is a `str` or a whole number. A type that has no JSON is an error when compiling, and the error names the field: functions, `Mutex`, C pointers and `T??`. A `&str` or another pointer can be written, but not read.
 - **Without a type**, as in `let value = json.parse(text) else { return }`, the result is a `Json`, which can hold everything.
 - **`none` for any mistake.** In a function that gives a `User?`, that is `return json.parse(text) else { return none }`. A plain `else` never comes after an optional of a call that can fail, so the type here is `User`, and `null` is a mistake too. After `try` or `else err`, the type is `User?`, and `null` gives `none`. That is also so for a `Json?`; it used to be a `Json` with `null` in it.
 - **Reading is strict.** Names have to be the same to the letter. A field that is missing is an error, unless its type is a `T?`. Then it is `none`, and so is `null`. The same name twice is an error, also in a map. Members that the struct doesn't have are skipped, but they have to be right JSON too. `7.0` is a whole number, and `7.5` isn't. A number that doesn't fit in the type is an error.
@@ -794,6 +794,40 @@ fn main() {
 - **Private fields.** JSON shows and sets every field. So it only works where the program could also write `User(..)` itself, or in a generic function that is called from there. A private field that `fields()` names is open to every module (see below).
 - **Levels.** Text can have at most 128 arrays and objects inside each other. A struct that contains itself can be written up to 5,000 levels deep; more is a panic.
 - **What it costs.** The compiler writes a function for each type that is read or written, so nothing about the type has to be found out while the program runs. Types that never become JSON add nothing.
+
+**Enums.** If none of the variants has values, the enum is a text. As soon as one has values, every variant is an object with `type`:
+
+```kraken
+import "std/json"
+
+enum Light { Red, Green }
+
+enum Shape {
+    Circle(r: float)
+    Num(int)
+    Pair(int, str)
+    Empty
+}
+
+fn main() {
+    let all = [Shape.Circle(r: 1.5), Shape.Num(5), Shape.Pair(1, str("a")), Shape.Empty]
+    print(json.stringify(&all), json.stringify(&Light.Red))
+}
+```
+
+| In the program | In JSON |
+|---|---|
+| `Light.Red` | `"Red"` |
+| `Shape.Circle(r: 1.5)` | `{"type":"Circle","r":1.5}` |
+| `Shape.Num(5)` | `{"type":"Num","value":5}` |
+| `Shape.Pair(1, str("a"))` | `{"type":"Pair","value":[1,"a"]}` |
+| `Shape.Empty` | `{"type":"Empty"}` |
+
+- **Reading takes both forms for every enum.** `"Red"` is the same as `{"type":"Red"}`. So a program can still read what it stored before a variant got its first value.
+- **`type` can stand anywhere** in the object. It is a little faster to read if it is the first member, which is where `stringify` writes it.
+- **Everything else is as in a struct**: a missing value is only right for a `T?`, other members are skipped, and the same name twice is an error. So is a name that no variant has: `shapes[2].type: expected `Circle`, `Num`, `Pair` or `Empty`, found "Line"`.
+- **Another name for a variant** goes into `fields()`, as for a struct (see below): `"Circle": [Field.Name("circle")]`. A variant can't have the other flags, and the values inside of one always have their own names.
+- **A value called `type`** can't be in a variant, because that name is taken. The error comes when the program is compiled. For any other form, such as `kind` instead of `type`, an enum can have its own `encode` and `decode`.
 
 **Other names, and fields that aren't always written.** An `impl Codable` says what is different, and only for the fields that need it:
 
