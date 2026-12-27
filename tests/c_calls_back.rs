@@ -202,6 +202,30 @@ fn calls() {
     });
 }
 
+/// A program without tasks closes nothing after a panic. Its functions for C still have a line of their own in the list.
+#[test]
+fn a_lock_is_not_taken_again_through_c() {
+    let main = "
+fn main() {
+    let total = sync.mutex(1)
+    total.update(|n| {
+        *n += 1
+        print(again(|depth| {
+            total.update(|m| { *m += 1 })
+            return depth
+        }))
+    })
+    print(\"never here\")
+}
+";
+    let (code, printed, wrong) = run(main);
+    assert_ne!(code, Some(0));
+    assert_eq!(printed, "");
+    assert!(wrong.starts_with("kraken panic: this task waits for a lock that it holds itself\n"), "{wrong}");
+    let mut callers = wrong.lines().skip_while(|line| !line.contains("called by closure 1 in closure 1 in main at"));
+    assert_eq!(callers.nth(1), Some("     called by C code"), "{wrong}");
+}
+
 #[test]
 fn a_panic_can_be_caught_inside_of_the_function() {
     let main = "

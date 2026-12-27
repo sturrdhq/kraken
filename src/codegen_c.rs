@@ -10412,6 +10412,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         };
         let (edge, left) = match has_edge {
             true => ("    __attribute__((cleanup(kr_c_edge))) bool left = false;\n", "    left = true;\n"),
+            // So that the call doesn't become a jump. Then this function would be missing in the list of a panic.
+            false if self.crashes.is_none() => ("", "    __asm__ volatile(\"\");\n"),
             false => ("", ""),
         };
         let (hold, let_go) = match f.is_kept_by_c() && self.waits_in_c.contains_key(&f.name[..]) {
