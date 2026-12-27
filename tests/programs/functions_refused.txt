@@ -44,13 +44,13 @@ fn left(a: &str, b: &str) -> &str from a { return a }
 
 fn right(a: &str, b: &str) -> &str { return b }
 
-fn set(f: &mut fn(&str, &str) -> &str) { *f = right }
+fn set(f: &mut (fn(&str, &str) -> &str)) { *f = right }
 
 fn main() {
     let mut f = left
     set(&mut f)
 }
-//> type mismatch: expected `&mut fn(&str, &str) -> &str`, found `&mut fn(a: &str, b: &str) -> &str from a`
+//> type mismatch: expected `&mut (fn(&str, &str) -> &str)`, found `&mut (fn(a: &str, b: &str) -> &str from a)`
 
 === branches_that_borrow_from_different_parameters
 fn left(a: &str, b: &str) -> &str from a { return a }
