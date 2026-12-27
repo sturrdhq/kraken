@@ -89,10 +89,28 @@ pub struct Fetched<'a> {
     pub commit: String,
 }
 
+/// Git finds nothing in a web page either, and that is no error.
+const NOTHING: &str = "the server shows no repository there, or an empty one";
+
+/// The tags of a repository that are versions.
+pub fn versions(address: &Address, folder: &Path) -> Result<Vec<Version>, Problem> {
+    let mut git = command(folder);
+    git.args(["ls-remote", "--quiet", "--", &address.url(), "HEAD", "refs/heads/*", "refs/tags/v*"]);
+    let said = run(git, folder, &[], MAX_NAMES).map_err(|failed| cannot(address, None, &failed.why))?;
+    if said.is_empty() {
+        return Err(cannot(address, None, NOTHING));
+    }
+    let lines = String::from_utf8_lossy(&said).into_owned();
+    let tags = lines.lines().filter_map(|line| line.split_once("\trefs/tags/v")).map(|(_, tag)| tag);
+    let mut found: Vec<Version> = tags.filter_map(Version::parse).collect();
+    found.sort();
+    Ok(found)
+}
+
 /// Downloads the commit of a tag such as `v1.4.0` into `folder`, which has to be new.
 pub fn fetch<'a>(address: &Address, version: &Version, folder: &'a Path) -> Result<Fetched<'a>, Problem> {
-    let failed = |failed: Failed| cannot(address, version, &failed.why);
-    let wrong = |why: &str| cannot(address, version, why);
+    let failed = |failed: Failed| cannot(address, Some(version), &failed.why);
+    let wrong = |why: &str| cannot(address, Some(version), why);
     // This format is the only one that the big servers have.
     let mut init = command(folder);
     init.args(["init", "--quiet", "--bare", "--template=", "--object-format=sha1", "--"]).arg(folder);
@@ -111,7 +129,7 @@ pub fn fetch<'a>(address: &Address, version: &Version, folder: &'a Path) -> Resu
         let mut ask = command(folder);
         ask.args(["ls-remote", "--quiet", "--", &address.url(), "HEAD", "refs/heads/*", "refs/tags/v*"]);
         return Err(match run(ask, folder, &[], MAX_NAMES) {
-            Ok(names) if names.is_empty() => wrong("the server shows no repository there, or an empty one"),
+            Ok(names) if names.is_empty() => wrong(NOTHING),
             Ok(names) if !String::from_utf8_lossy(&names).lines().any(|line| line.ends_with(&format!("\t{tag}"))) => Problem::NoTag,
             _ => failed(why),
         });
@@ -194,13 +212,14 @@ impl Fetched<'_> {
     }
 }
 
-fn cannot(address: &Address, version: &Version, why: &str) -> Problem {
+fn cannot(address: &Address, version: Option<&Version>, why: &str) -> Problem {
+    let library = version.map_or(address.to_string(), |version| format!("{address} {version}"));
     // Servers don't say if a repository is private or not there, so git wants to ask for a name.
     if address.ssh_user.is_none() && why.contains("terminal prompts disabled") {
         let private = format!("for a private one, write `ssh://git@{address}`");
-        return Problem::Other(format!("could not get {address} {version}: nobody can read a repository there without a password ({private})"));
+        return Problem::Other(format!("could not get {library}: nobody can read a repository there without a password ({private})"));
     }
-    Problem::Other(format!("could not get {address} {version}: {why}"))
+    Problem::Other(format!("could not get {library}: {why}"))
 }
 
 /// `git` for a folder of its own. It never asks anything, and only uses https and ssh.

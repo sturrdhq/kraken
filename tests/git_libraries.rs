@@ -41,7 +41,8 @@ n=$#
 while [ $n -gt 0 ]; do
   arg="$1"; shift; n=$((n-1))
   case "$arg" in
-    https://*) arg="file://$top/servers/${arg#https://}" ;;
+    # As on GitHub, upper and lower case don't matter.
+    https://*) arg="file://$top/servers/$(printf %s "${arg#https://}" | tr A-Z a-z)" ;;
     ssh://git@*) arg="file://$top/servers/${arg#ssh://git@}" ;;
   esac
   set -- "$@" "$arg"
@@ -596,8 +597,8 @@ fn which_versions() {
     assert_eq!(computer.lock(), lock);
     computer.publish("github.com/x/d", "1.0.0", "", &[("src/d.kr", "")]);
     computer.kraken("add").is(
-        "added github.com/x/b 1.1.0\nadded github.com/x/c 1.2.0\nadded github.com/x/c 2.0.0\nadded github.com/x/d 1.0.0\n\
-         removed github.com/x/b 1.0.0\nremoved github.com/x/c 1.4.0\n",
+        "added github.com/x/c 2.0.0\nadded github.com/x/d 1.0.0\n\
+         changed github.com/x/b from 1.0.0 to 1.1.0\nchanged github.com/x/c from 1.4.0 to 1.2.0\n",
     );
     computer.kraken("run").is("(c 1.2.0) (c 2.0.0)\n");
 }
@@ -831,11 +832,6 @@ fn circles_and_spellings() {
         ("src/b.kr", "import \"a/low\"\npub fn n() -> int { return low.n() }\n"),
     ]);
     // On this server, `X/B` and `x/b` are the same, as on github.com.
-    let servers = computer.0.join("servers/github.com");
-    if !servers.join("X").exists() {
-        fs::create_dir_all(servers.join("X")).expect("a folder");
-        std::os::unix::fs::symlink(servers.join("x/b"), servers.join("X/B")).expect("a link");
-    }
     computer.kraken("add").is("added github.com/x/a 1.0.0\nadded github.com/x/b 1.0.0\n");
     computer.kraken("run").is("6\n");
     // `kraken.toml` says https for `a`, so nobody else decides that.
@@ -920,4 +916,244 @@ fn in_the_editor() {
     let said = editor(&computer, &[opened(&main, MAIN)]);
     assert!(said.contains("github.com/ada/colors 1.4.0 is not on this computer yet. `kraken build` downloads it"), "{said}");
     assert_eq!(computer.calls(), 0);
+}
+
+/// A server with several versions of two libraries: `colors` needs `names` from 1.2.0 on.
+fn several_versions() -> Computer {
+    let computer = Computer::new("");
+    computer.write("shop/kraken.toml", "# My shop\n[package]\nname = \"shop\" # ours\nversion = \"0.1.0\"\n");
+    let names = |text: &str| format!("pub fn all() -> str {{ return str(\"{text}\") }}\n");
+    for version in ["0.9.0", "1.0.0", "1.1.0", "2.0.0-beta.1"] {
+        computer.publish("github.com/ada/names", version, "", &[("src/n.kr", &names(version))]);
+    }
+    let needs = "names = { git = \"github.com/ada/names\", version = \"1.0.0\" }\n";
+    let colors = "import \"names\"\npub fn red() -> str { return names.all() }\n";
+    computer.publish("github.com/ada/colors", "1.0.0", "", &[("src/c.kr", "pub fn red() -> str { return str(\"old\") }\n")]);
+    computer.publish("github.com/ada/colors", "1.2.0", needs, &[("src/c.kr", colors)]);
+    computer.publish("github.com/ada/colors", "2.0.0", needs, &[("src/c.kr", colors)]);
+    computer.git("github.com/ada/colors", "tag vnext");
+    computer.write("shop/src/main.kr", "import \"colors\"\nfn main() { print(colors.red()) }\n");
+    computer
+}
+
+const SHOP: &str = "# My shop\n[package]\nname = \"shop\" # ours\nversion = \"0.1.0\"\n";
+
+#[test]
+fn add_update_and_remove() {
+    let computer = several_versions();
+    let toml = || computer.read("shop/kraken.toml");
+    // The newest finished version, with its own name.
+    computer.kraken("add https://github.com/Ada/Colors.git").is("added github.com/ada/colors 2.0.0\nadded github.com/ada/names 1.0.0\n`import \"colors\"` leads to it\n");
+    assert_eq!(toml(), format!("{SHOP}\n[dependencies]\ncolors = {{ git = \"github.com/Ada/Colors\", version = \"2.0.0\" }}\n"));
+    computer.kraken("run").is("1.0.0\n");
+    computer.publish("github.com/ada/names", "2.0.0", "", &[("src/n.kr", "")]);
+    computer.kraken("update").is("github.com/ada/names 1.0.0: 1.1.0 is there. `kraken add github.com/ada/names@1.1.0` takes it\n");
+    computer.kraken("remove colors").is("removed github.com/ada/colors 2.0.0\nremoved github.com/ada/names 1.0.0\n");
+    assert_eq!(toml(), format!("{SHOP}\n[dependencies]\n"));
+
+    // A version, with and without the `v` of its tag, and another word.
+    computer.kraken("add github.com/ada/colors@v1.0.0 --as paint").is("added github.com/ada/colors 1.0.0\n`import \"paint\"` leads to it\n");
+    computer.write("shop/src/main.kr", "import \"paint\"\nfn main() { print(paint.red()) }\n");
+    computer.kraken("run").is("old\n");
+    computer.kraken("update").is(
+        "paint 1.0.0: 1.2.0 is there. `kraken update paint` takes it\npaint 1.0.0: 2.0.0 is there, with changes that can break this program\n",
+    );
+    computer.kraken("update paint").is("added github.com/ada/names 1.0.0\nchanged github.com/ada/colors from 1.0.0 to 1.2.0\n");
+    computer.kraken("run").is("1.0.0\n");
+    computer.kraken("update paint").is("paint 1.2.0 is the newest version\n");
+    // One more line for the library behind it raises that one.
+    computer.kraken("add github.com/ada/names@1.1.0").is("changed github.com/ada/names from 1.0.0 to 1.1.0\n`import \"names\"` leads to it\n");
+    computer.kraken("run").is("1.1.0\n");
+    computer.kraken("remove names").is("changed github.com/ada/names from 1.1.0 to 1.0.0\n");
+    // Another line of versions is another library, but only if somebody asks for it.
+    computer.kraken("add github.com/ada/colors --as=colors").says(&["this library is there already: `paint` is github.com/ada/colors 1.2.0"]);
+    computer.kraken("add github.com/ada/colors@2.0.0 --as=colors").is("added github.com/ada/colors 2.0.0\n`import \"colors\"` leads to it\n");
+    computer.kraken("update").is("github.com/ada/names 1.0.0: 1.1.0 is there. `kraken add github.com/ada/names@1.1.0` takes it\n");
+}
+
+/// After an error, both files are as before.
+#[test]
+fn add_that_does_not_work() {
+    let computer = several_versions();
+    computer.kraken("add github.com/ada/colors@1.0.0").is("added github.com/ada/colors 1.0.0\n`import \"colors\"` leads to it\n");
+    computer.write("shop/src/tools/t.kr", "");
+    computer.write("paint/kraken.toml", &format!("[package]\nname = \"paint\"\nversion = \"1.0.0\"\nkraken = \"{THIS}\"\n"));
+    computer.write("paint/src/p.kr", "");
+    computer.publish("github.com/ada/bad", "1.0.0", "", &[("src/b.kr", "extern \"C\" from \"x.h\" {}\n")]);
+    computer.publish("github.com/ada/worse", "1.0.0", "gone = { git = \"github.com/ada/names\", version = \"7.0.0\" }\n", &[("src/b.kr", "")]);
+    computer.publish("github.com/ada/early", "1.0.0-rc.1", "", &[("src/b.kr", "")]);
+    computer.publish("github.com/ada/tools", "1.0.0", "", &[("src/b.kr", "")]);
+    let empty = computer.0.join("servers/github.com/ada/empty");
+    fs::create_dir_all(&empty).expect("a folder");
+    computer.git("github.com/ada/empty", "init --quiet");
+    computer.publish("github.com/ada/none", "1.0.0", "", &[("src/b.kr", "")]);
+    computer.git("github.com/ada/none", "tag --delete v1.0.0");
+    for (folder, name) in [("std", "std"), ("word", "fn"), ("src/inner", "inner")] {
+        computer.write(&format!("shop/{folder}/kraken.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nkraken = \"{THIS}\"\n"));
+        computer.write(&format!("shop/{folder}/src/c.kr"), "pub fn n() -> int { return 1 }\n");
+    }
+    computer.publish("github.com/ada/next", "1.0.0", "", &[("src/b.kr", "")]);
+    let next = computer.read("servers/github.com/ada/next/kraken.toml").replace(THIS, "9.0");
+    computer.write("servers/github.com/ada/next/kraken.toml", &next);
+    computer.tag("github.com/ada/next", "1.0.0");
+    computer.write("next/kraken.toml", &next);
+    let (toml, lock) = (computer.read("shop/kraken.toml"), computer.lock());
+    for (args, message) in [
+        ("add colors", "this address has no path, write it as `example.com/ada/colors`"),
+        ("add http://github.com/ada/names", "write it as `example.com/ada/colors`"),
+        ("add github.com/ada/names@latest", "`latest` is not a version"),
+        ("add github.com/ada/names@1.0", "`1.0` is not a version"),
+        ("add github.com/ada/names@5.0.0", "github.com/ada/names has no version 5.0.0"),
+        ("add github.com/ada/empty", "could not get github.com/ada/empty: the server shows no repository there, or an empty one"),
+        ("add github.com/ada/none", "github.com/ada/none has no versions. A version is a tag such as `v1.4.0`"),
+        ("add github.com/ada/early", "write `github.com/ada/early@1.0.0-rc.1`"),
+        ("add github.com/ada/colors", "this library is there already: `colors` is github.com/ada/colors 1.0.0"),
+        ("add github.com/ada/colors@1.2.0", "run `kraken update colors` for the newest one"),
+        ("add github.com/ada/names --as colors", "another library is called `colors` there"),
+        ("add github.com/ada/names --as Colors", "another library is called `colors` there"),
+        ("add github.com/ada/tools", "the name `tools` is taken by `src/tools`"),
+        ("add github.com/ada/names --as main", "a library can't be called `main`"),
+        ("add github.com/ada/names --as fn", "`fn`"),
+        ("add github.com/ada/names --as a/b", "a/b"),
+        ("add github.com/ada/bad", "a library can't use C yet"),
+        ("add github.com/ada/worse", "github.com/ada/names has no version 7.0.0, which github.com/ada/worse 1.0.0 needs"),
+        ("add github.com/ada/next", "the library `github.com/ada/next` needs Kraken 9.0"),
+        ("add ../next", "the library `../next` needs Kraken 9.0"),
+        ("add ./std", "give it another name here: `kraken add ./std --as my_std`"),
+        ("add ./word", "give it another name here: `kraken add ./word --as my_fn`"),
+        ("add ./src/inner", "the library `inner` can't be inside of `src`"),
+        ("add ./src/inner --as x", "the library `x` can't be inside of `src`"),
+        ("add ../nothing", "`../nothing` can't be reached from this project"),
+        ("add ../servers", "kraken.toml"),
+        ("add .", "`.` is this project itself"),
+        ("add ../shop/", "`../shop/` is this project itself"),
+        ("add ./src", "kraken.toml"),
+        ("add github.com/ada/names github.com/ada/bad", "usage: kraken add"),
+        ("add --as x", "usage: kraken add"),
+        ("add github.com/ada/names --us x", "unknown option `--us`"),
+        ("remove", "usage: kraken remove"),
+        ("remove paint", "no library is called `paint` in `kraken.toml`"),
+        ("remove colors paint", "there are `colors`"),
+        ("update paint", "no library is called `paint` in `kraken.toml`"),
+    ] {
+        computer.kraken(args).says(&[message]);
+        assert_eq!((computer.read("shop/kraken.toml"), computer.lock()), (toml.clone(), lock.clone()), "{args}");
+    }
+    // Somebody else changes the file while git is still busy.
+    let script = computer.read("bin/git");
+    let writes = format!("n=$#\ncase \"$*\" in *' fetch '*) echo '# new' >> '{}' ;; esac\n", computer.0.join("shop/kraken.toml").display());
+    computer.write("bin/git", &script.replacen("n=$#\n", &writes, 1));
+    computer.forget_downloads();
+    computer.kraken("update colors").says(&["`kraken.toml` was changed in the meantime", "run the command again"]);
+    assert_eq!(computer.lock(), lock);
+    computer.write("bin/git", &script);
+    computer.write("shop/kraken.toml", &toml);
+    // After a merge that didn't work, every command says so.
+    computer.write("shop/kraken.lock", &format!("<<<<<<< HEAD\n{lock}"));
+    for args in ["update", "update colors", "add github.com/ada/names", "remove colors"] {
+        computer.kraken(args).says(&["kraken.lock:1:1"]);
+        assert_eq!(computer.read("shop/kraken.toml"), toml, "{args}");
+    }
+    // The lock can't be written, so `kraken.toml` isn't changed either.
+    let shop = computer.0.join("shop");
+    fs::remove_file(shop.join("kraken.lock")).expect("is there");
+    fs::create_dir(shop.join("kraken.lock")).expect("a folder");
+    computer.kraken("add github.com/ada/names").says(&["kraken.lock"]);
+    assert_eq!(computer.read("shop/kraken.toml"), toml);
+    fs::remove_dir(shop.join("kraken.lock")).expect("is there");
+
+    // Written in a way that has no line for each library.
+    let inline = "dependencies = { colors = { git = \"github.com/ada/colors\", version = \"1.0.0\" } }\n";
+    computer.write("shop/kraken.toml", &format!("{inline}{SHOP}"));
+    let with_names = inline.replace(" } }", " }, names = { git = \"github.com/ada/names\", version = \"1.1.0\" } }");
+    computer.kraken("add github.com/ada/names").is("added github.com/ada/colors 1.0.0\nadded github.com/ada/names 1.1.0\n`import \"names\"` leads to it\n");
+    assert_eq!(computer.read("shop/kraken.toml"), format!("{with_names}{SHOP}"));
+    computer.kraken("remove names").is("removed github.com/ada/names 1.1.0\n");
+    assert_eq!(computer.read("shop/kraken.toml"), format!("{inline}{SHOP}"));
+    let mixed = "dependencies = { colors.git = \"github.com/ada/colors\", x.path = \"../paint\", colors.version = \"1.0.0\" }\n";
+    computer.write("shop/kraken.toml", &format!("{mixed}{SHOP}"));
+    computer.kraken("remove colors").says(&["is written in a way that this command can't change", "remove the line by hand"]);
+    assert_eq!(computer.read("shop/kraken.toml"), format!("{mixed}{SHOP}"));
+    computer.write("shop/kraken.toml", &format!("{inline}{SHOP}"));
+    computer.kraken("update colors").is("added github.com/ada/names 1.0.0\nchanged github.com/ada/colors from 1.0.0 to 1.2.0\n");
+    assert_eq!(computer.read("shop/kraken.toml"), format!("{inline}{SHOP}").replace("1.0.0", "1.2.0"));
+}
+
+/// Somebody with an early version hears of the next one, others don't.
+#[test]
+fn early_versions() {
+    let computer = Computer::new("");
+    computer.write("shop/src/main.kr", "fn main() {}\n");
+    let publish = |version: &str| computer.publish("github.com/ada/early", version, "", &[("src/e.kr", "")]);
+    publish("1.0.0-beta.1");
+    computer.kraken("add github.com/ada/early@1.0.0-beta.1").is("added github.com/ada/early 1.0.0-beta.1\n`import \"early\"` leads to it\n");
+    computer.kraken("update").is("every library has its newest version\n");
+    publish("1.0.0-beta.2");
+    publish("1.1.0-beta.1");
+    computer.kraken("update").is("early 1.0.0-beta.1: 1.0.0-beta.2 is there. `kraken update early` takes it\n");
+    computer.kraken("update early").is("changed github.com/ada/early from 1.0.0-beta.1 to 1.0.0-beta.2\n");
+    computer.kraken("update early").is("early 1.0.0-beta.2 is the newest version\n");
+    publish("1.0.0");
+    computer.kraken("update early").is("changed github.com/ada/early from 1.0.0-beta.2 to 1.0.0\n");
+    computer.kraken("update").is("every library has its newest version\n");
+}
+
+/// Eight terminals at once. Whoever is too late hears of it, and no file is damaged.
+#[test]
+fn several_adds_at_once() {
+    let computer = Computer::new("");
+    computer.write("shop/src/main.kr", "fn main() {}\n");
+    let computer = &computer;
+    let names: Vec<String> = ('a'..='h').map(|name| format!("lib_{name}")).collect();
+    for name in &names {
+        computer.write(&format!("{name}/kraken.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nkraken = \"{THIS}\"\n"));
+        computer.write(&format!("{name}/src/c.kr"), "");
+    }
+    thread::scope(|scope| {
+        for name in &names {
+            scope.spawn(move || {
+                let said = computer.kraken(&format!("add ../{name}"));
+                assert!(said.code == Some(0) || said.err.contains("was changed in the meantime"), "{}", said.err);
+            });
+        }
+    });
+    for name in &names {
+        let said = computer.kraken(&format!("add ../{name}"));
+        assert!(said.code == Some(0) || said.err.contains("is there already"), "{}", said.err);
+    }
+    let toml = computer.read("shop/kraken.toml");
+    assert_eq!(toml.matches("path = ").count(), 8, "{toml}");
+}
+
+/// Folders are written from the folder of the project, also if the command runs somewhere else.
+#[test]
+fn add_a_folder() {
+    let computer = Computer::new("");
+    computer.write("shop/src/main.kr", "import \"paint\"\nfn main() { print(paint.two()) }\n");
+    computer.write("libs/paint/kraken.toml", &format!("[package]\nname = \"paint\"\nversion = \"1.0.0\"\nkraken = \"{THIS}\"\n"));
+    computer.write("libs/paint/src/p.kr", "pub fn two() -> int { return 2 }\n");
+    let toml = computer.read("shop/kraken.toml");
+    let expected = format!("{toml}paint = {{ path = \"../libs/paint\" }}\n");
+    for (folder, path) in [("shop", "../libs/paint"), ("shop/src", "../../libs/paint/"), ("shop", "../shop/./../libs/paint")] {
+        computer.write("shop/kraken.toml", &toml);
+        let mut command = computer.command(env!("CARGO_BIN_EXE_kraken"), folder);
+        Said::of(command.args(["add", path]).output().expect("starts kraken")).is("`import \"paint\"` leads to it\n");
+        assert_eq!(computer.read("shop/kraken.toml"), expected);
+    }
+    // A `-` in the name of a library is a `_` in programs.
+    computer.write("libs/dash/kraken.toml", &format!("[package]\nname = \"my-dash\"\nversion = \"1.0.0\"\nkraken = \"{THIS}\"\n"));
+    computer.write("libs/dash/src/d.kr", "");
+    computer.kraken("add ../libs/dash").is("`import \"my_dash\"` leads to it\n");
+    assert_eq!(computer.read("shop/kraken.toml"), format!("{expected}my_dash = {{ path = \"../libs/dash\" }}\n"));
+    computer.kraken("remove my_dash").is("");
+    let full = computer.0.join("libs/paint").display().to_string();
+    computer.kraken(&format!("add {full}")).says(&["`paint` is there already"]);
+    computer.kraken("run").is("2\n");
+    assert!(!computer.0.join("shop/kraken.lock").exists());
+    computer.kraken("update").is("every library has its newest version\n");
+    computer.kraken("update paint").says(&["`paint` is a folder, so there are no other versions"]);
+    computer.kraken("remove paint paint").is("");
+    assert_eq!((computer.read("shop/kraken.toml"), computer.calls()), (toml, 0));
+    let mut command = computer.command(env!("CARGO_BIN_EXE_kraken"), "libs");
+    Said::of(command.args(["add", "./paint"]).output().expect("starts kraken")).says(&["error: no `kraken.toml` was found in this folder"]);
 }
