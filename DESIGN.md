@@ -1345,6 +1345,7 @@ An `extern "C"` block declares functions, structs and constants of C. Around the
 - **`struct sqlite3` has no fields here.** Only C knows what is in it, so a program can only have a pointer to it.
 - **A struct with fields** is a value like any other: `struct SDL_FRect { x: f32, y: f32, w: f32, h: f32 }`. A program can make one, read and change its fields, copy it, keep it in a list, and pass it with `&r` or `&mut r`.
   - The fields can be in any order, and every field has to be there. Their places come from the header in every build, so C and Kraken use the same memory, and nothing is copied. If a name or a type is wrong or a field is missing, the message says what C has.
+  - Only clang 16 or a newer one can say which fields a struct has. With an older one, a struct with fields is an error that says this. Constants, functions and structs without fields work there.
   - A field can be a number, a `bool`, a C pointer, an array such as `[u8; 16]`, or another struct of C. A pointer always has a `?`, because C can write null. An `enum` is an `i32`, and a `char` is a `u8`. The names can also be words of Kraken, such as `in` and `when`.
   - Only a pointer that C gave can go into a field, never `&x`: C could use it for longer than the value lives.
   - Whatever number C writes into a `bool`, it is `true` or `false` when Kraken reads it.
