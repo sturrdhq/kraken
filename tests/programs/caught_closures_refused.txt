@@ -285,7 +285,7 @@ fn main() {
     }
 }
 //> `words` may have already been moved
-//> borrow it with `&words`, or copy it with `words.copy()`
+//> give the closure a copy, made before it: `let own = words.copy()`
 
 === given_away_before_a_return
 import "std/sync"
