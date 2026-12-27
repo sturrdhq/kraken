@@ -489,7 +489,7 @@ fn latest[T: Record](first: T, lines: &[str]) -> T fails str {
 - **In an `impl`, `Self` is just a short name for its type.** `Self(day: 1)`, `Self.parse(..)` and `Self.Red` work too. Outside of a trait and an `impl` it stands for nothing.
 - **A `Self` that a function gives holds no pointer to what it was made from,** unless the trait says so. With `fn parse(line: &str) -> Self`, the line can go away afterwards, whatever type it is. So an `impl` for a type that keeps a part of the line is an error. If types should be able to do that, the trait says `-> Self from line`. Pointers that were in another `Self` before, as in `fn merge(self, other: Self) -> Self`, need no `from`.
 - **`T.fields()` with `T: Codable` is an error,** because a type also has `Codable` without an `impl`, and then it has no such function.
-- **Functions in a trait can have type parameters:** `fn write_to[W: Sink](&self, out: &mut W)`. In an `impl` they can have other names, and fewer limits, but no other ones.
+- **Functions in a trait can have type parameters:** `fn write_to[W: Sink](&self, out: &mut W)`. In an `impl` they can have other names, and fewer limits, but no other ones. The limits of the trait also count for a function of an `impl` that doesn't repeat them, so a call that doesn't fit them is an error (E0277 in Rust).
 
 #### Limits (`[T: Shape]`)
 

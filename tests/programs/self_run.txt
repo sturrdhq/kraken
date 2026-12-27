@@ -458,3 +458,46 @@ fn main() {
 }
 //> 211 36
 //> 100 12
+
+=== calls_with_own_type_parameters_and_a_result
+trait Sized {
+    fn size(&self) -> int
+}
+
+trait Pack {
+    fn with[X: Sized](&self, x: &X) -> int
+
+    fn made[X: Sized](x: &X) -> Self
+
+    // This one has no body in the trait, and it is called in one that has.
+    fn twice_three(&self) -> int { return self.with(&3) * 2 }
+}
+
+struct Bag { n: int }
+
+impl Sized for int {
+    fn size(&self) -> int { return *self }
+}
+
+impl Sized for Bag {
+    fn size(&self) -> int { return self.n }
+}
+
+impl Pack for Bag {
+    fn with[X: Sized](&self, x: &X) -> int { return self.n + x.size() }
+
+    // The trait says that `Y` is `Sized`, also if this doesn't repeat it.
+    fn made[Y](x: &Y) -> Bag { return Bag(n: x.size() * 10) }
+}
+
+fn both[T: Pack](t: &T) -> int { return t.with(&Bag(n: 5)) + through(t) }
+
+fn through[U](u: &U) -> int { return u.with(&1) }
+
+fn new[T: Pack, V: Sized](v: &V) -> T { return T.made(v) }
+
+fn main() {
+    let bag: Bag = new(&4)
+    print(bag.n, both(&bag), bag.twice_three())
+}
+//> 40 86 86

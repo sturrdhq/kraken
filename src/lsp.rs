@@ -3517,7 +3517,10 @@ impl Doc {
         let mut docs = vec![self.doc_comment(symbol)];
         if symbol.kind == Kind::TypeParam {
             let owner = symbol.parent.map_or("", |p| &self.analysis.symbols[p].name);
-            docs = vec![format!("A type parameter of `{owner}`.")];
+            docs = vec![match symbol.name.as_str() {
+                SELF => "The type that an `impl` is for.".to_string(),
+                _ => format!("A type parameter of `{owner}`."),
+            }];
         }
         docs.extend(self.types_of_call(pos));
         docs.retain(|d| !d.is_empty());
@@ -6735,6 +6738,8 @@ fn main() {
             text.contains("is_before(&self, other: &Self) -> bool"),
             "{text}"
         );
+        let text = hover(&RECORDS.replacen("&Self) -> bool", "&Se|lf) -> bool", 1));
+        assert!(text.contains("The type that an `impl` is for."), "{text}");
     }
 
     #[test]

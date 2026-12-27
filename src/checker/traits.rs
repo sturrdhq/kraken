@@ -1033,7 +1033,6 @@ impl<'a> FnChecker<'a> {
         (!registry.is_wrong_impl(owner, of_trait, name)).then(|| (owner.to_string(), stored.to_string()))
     }
 
-    /// Notes that the name at this place means a function of an `impl`.
     /// Notes which function of the type `owner` a use of `name` means: the one that `by_trait` found, or an own one.
     pub(super) fn use_function(&mut self, owner: &str, name: &Ident, by_trait: &Option<ByTrait>) {
         match by_trait {
@@ -1042,6 +1041,7 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Notes that the name at this place means a function of an `impl`.
     fn use_by_trait(&mut self, owner: &str, found: &ByTrait) {
         self.findings.names.insert(found.name.span, found.name.name.clone());
         if let Some(of_trait) = &found.of_limit {

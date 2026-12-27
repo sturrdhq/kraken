@@ -817,6 +817,8 @@ struct FnChecker<'a> {
     /// Generic code this function uses that isn't written out yet. If there is any, the function is
     /// checked again afterwards.
     needs: Vec<Need>,
+    /// True if `check_own_names` has to know what this version leads to.
+    two_names: bool,
     /// The types that `note_closing` has seen.
     closing: HashSet<Type>,
     /// The type of each argument that was looked at to work out a type parameter.
@@ -890,6 +892,7 @@ impl<'a> FnChecker<'a> {
             limits: registry.written_from.get(&decl.key()).map_or(&[], |template| registry.limits_in(template)),
             findings: Findings::default(),
             needs: Vec::new(),
+            two_names: false,
             closing: HashSet::new(),
             probed: HashMap::new(),
             callees: HashMap::new(),
