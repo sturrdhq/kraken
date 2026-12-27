@@ -537,3 +537,47 @@ fn main() {
 //> 7
 //> henhen
 //> hen
+
+=== its_own_function_beside_one_with_a_limit
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Dog {
+    n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog {
+    fn name(&self) -> str { return str("dog") }
+}
+
+struct Cat { n: int }
+
+impl Named for Cat {
+    fn name(&self) -> str { return str("cat") }
+}
+
+fn show_any[T](x: &T) { print(x.name()) }
+
+fn fixed[T: Named](x: &T) {
+    show_any(x)
+    show_any(&Dog(n: 1))
+}
+
+fn two[T: Named, U](x: &T, y: &U) {
+    show_any(x)
+    show_any(y)
+}
+
+fn main() {
+    let c = Cat(n: 1)
+    let d = Dog(n: 7)
+    fixed(&c)
+    two(&c, &d)
+}
+//> cat
+//> 1
+//> cat
+//> 7

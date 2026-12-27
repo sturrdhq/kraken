@@ -1260,3 +1260,144 @@ fn second[T: Shape](x: &T) { two(x, &1, &1, 2) }
 
 fn main() {}
 //> main.kr:19:30 `two` uses `size`, which `Shape` doesn't have
+
+=== its_own_function_through_a_list
+--- main.kr
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Dog {
+    n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog {
+    fn name(&self) -> str { return str("dog") }
+}
+
+struct Box1[V] {
+    v: V
+
+    fn name(&self) -> int { return 5 }
+
+    fn both(&self) { show_any(&self.v) }
+}
+
+impl Named for Box1[V: Named] {
+    fn name(&self) -> str {
+        show_any(&self.v)
+        return str("box")
+    }
+}
+
+fn show_any[T](x: &T) { print(x.name()) }
+
+fn in_a_list[T: Named](x: T) {
+    let all = [x]
+    for one in &all { show_any(one) }
+}
+
+fn in_a_box[T: Named](x: T) { Box1(v: x).both() }
+
+fn boxed[T: Named](x: T) { show_any(&Box1(v: x)) }
+
+fn plain[T: Named](x: &T) { print(x.name()) }
+
+fn main() { in_a_list(Dog(n: 1)) }
+//> main.kr:43:13 `show_any` uses the own `name` of `Dog`, not the one of `Named`
+
+=== its_own_function_through_a_method
+--- main.kr
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Dog {
+    n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog {
+    fn name(&self) -> str { return str("dog") }
+}
+
+struct Box1[V] {
+    v: V
+
+    fn name(&self) -> int { return 5 }
+
+    fn both(&self) { show_any(&self.v) }
+}
+
+impl Named for Box1[V: Named] {
+    fn name(&self) -> str {
+        show_any(&self.v)
+        return str("box")
+    }
+}
+
+fn show_any[T](x: &T) { print(x.name()) }
+
+fn in_a_list[T: Named](x: T) {
+    let all = [x]
+    for one in &all { show_any(one) }
+}
+
+fn in_a_box[T: Named](x: T) { Box1(v: x).both() }
+
+fn boxed[T: Named](x: T) { show_any(&Box1(v: x)) }
+
+fn plain[T: Named](x: &T) { print(x.name()) }
+
+fn main() { in_a_box(Dog(n: 1)) }
+//> main.kr:43:13 `show_any` uses the own `name` of `Dog`, not the one of `Named`
+
+=== its_own_function_through_an_impl
+--- main.kr
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Dog {
+    n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog {
+    fn name(&self) -> str { return str("dog") }
+}
+
+struct Box1[V] {
+    v: V
+
+    fn name(&self) -> int { return 5 }
+
+    fn both(&self) { show_any(&self.v) }
+}
+
+impl Named for Box1[V: Named] {
+    fn name(&self) -> str {
+        show_any(&self.v)
+        return str("box")
+    }
+}
+
+fn show_any[T](x: &T) { print(x.name()) }
+
+fn in_a_list[T: Named](x: T) {
+    let all = [x]
+    for one in &all { show_any(one) }
+}
+
+fn in_a_box[T: Named](x: T) { Box1(v: x).both() }
+
+fn boxed[T: Named](x: T) { show_any(&Box1(v: x)) }
+
+fn plain[T: Named](x: &T) { print(x.name()) }
+
+fn main() { plain(&Box1(v: Dog(n: 1))) }
+//> main.kr:43:13 `show_any` uses the own `name` of `Dog`, not the one of `Named`

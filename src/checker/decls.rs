@@ -3,7 +3,7 @@ use super::generics::{Origin, Template, TemplateOrigin, Templates, Version, type
 use super::json::PrivateInJson;
 use super::library::{Calls, InVersion, Number};
 use super::limits::{EarlyDefault, EarlyType};
-use super::own_names::{LedTo, OwnName};
+use super::own_names::{KnownVersion, LedTo, OwnName};
 use super::traits::Traits;
 use super::*;
 use crate::types::{SigPlaces, version_name};
@@ -77,11 +77,10 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) two_names: bool,
     pub(super) led_to: LedTo,
     /// The names in the last function that mean one of a trait because of a limit.
-    pub(super) meant: HashMap<Span, String>,
+    pub(super) meant: HashMap<Span, (String, String)>,
     /// The places in each version that use a function of the type itself.
     pub(super) own_names: Vec<(String, OwnName)>,
-    /// Where the function of each version is declared, and what needs that version.
-    pub(super) places_of_versions: HashMap<Number, (Span, Origin)>,
+    pub(super) versions_by_number: HashMap<Number, KnownVersion>,
     /// The types that type parameters have if a call doesn't say another one.
     pub(super) early_defaults: Vec<EarlyDefault>,
     /// True while generic code is checked by itself, with stand-ins for its type parameters.

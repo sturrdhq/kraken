@@ -11,7 +11,7 @@ use super::*;
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
-use super::own_names::OwnName;
+use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
 use super::traits::type_named;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
@@ -158,7 +158,7 @@ pub(super) struct Findings {
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
-    pub(super) by_limit: HashMap<Span, String>,
+    pub(super) by_limit: HashMap<Span, (String, String)>,
     /// The calls of a function that a type parameter has because of a limit, if the `from` of the trait says that the
     /// result points into something, and the variables that it points into.
     pub(super) lent_by_limits: HashSet<Span>,
@@ -1493,7 +1493,8 @@ impl<'p> ProgramChecker<'p> {
         if self.alone {
             self.settled_sites.extend(findings.settled_sites);
             self.open_sites.extend(findings.open_sites);
-            self.registry.by_limit.extend(findings.by_limit);
+            let traits = findings.by_limit.into_iter().map(|(at, (_, of_trait))| (at, of_trait));
+            self.registry.by_limit.extend(traits);
             return;
         }
         self.registry.pointer_sites.extend(findings.open_sites);
@@ -1535,7 +1536,9 @@ impl<'p> ProgramChecker<'p> {
                 self.in_versions.append(&mut v.found);
                 let key = v.decl.key();
                 if self.two_names {
-                    self.places_of_versions.insert(number(&key), (v.decl.name.span, v.origin));
+                    let env = v.env.clone();
+                    let version = KnownVersion { declared: v.decl.name.span, env, origin: v.origin };
+                    self.versions_by_number.insert(number(&key), version);
                 }
                 let decl = self.as_version(&v.env, &key, v.origin, |me| me.check_function(&v.decl, &v.env));
                 functions.extend(decl);

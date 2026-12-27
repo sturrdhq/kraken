@@ -977,15 +977,15 @@ impl<'a> FnChecker<'a> {
     /// Notes which function of the type `owner` a use of `name` means: the one that `by_trait` found, or an own one.
     pub(super) fn use_function(&mut self, owner: &str, name: &Ident, by_trait: &Option<ByTrait>) {
         match by_trait {
-            Some(found) => self.use_by_trait(found),
+            Some(found) => self.use_by_trait(owner, found),
             None => self.note_own_name(owner, name),
         }
     }
 
-    fn use_by_trait(&mut self, found: &ByTrait) {
+    fn use_by_trait(&mut self, owner: &str, found: &ByTrait) {
         self.findings.names.insert(found.name.span, found.name.name.clone());
         if let Some(of_trait) = &found.of_limit {
-            self.findings.by_limit.insert(found.name.span, of_trait.clone());
+            self.findings.by_limit.insert(found.name.span, (owner.to_string(), of_trait.clone()));
         }
     }
 }

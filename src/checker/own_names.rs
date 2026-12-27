@@ -35,19 +35,33 @@ pub(super) struct LedTo {
 pub(super) struct LimitedBody {
     /// The versions that it calls.
     pub(super) called: Vec<String>,
-    /// The names in it that mean a function of a trait because of a limit, and which trait.
-    pub(super) meant: HashMap<Span, String>,
+    /// The names in it that mean a function of a trait because of a limit: which type parameter has it, and which trait
+    /// that is.
+    pub(super) meant: HashMap<Span, (String, String)>,
+}
+
+/// A version that the program needs.
+pub(super) struct KnownVersion {
+    /// Where the name of its function is declared.
+    pub(super) declared: Span,
+    pub(super) env: HashMap<String, Type>,
+    /// What needs it.
+    pub(super) origin: Origin,
 }
 
 impl LedTo {
-    /// True if the function that is declared at `start` leads to the name at `at`, and means the one of `of_trait` there.
-    fn reaches(&self, start: Span, at: Span, of_trait: &str) -> bool {
-        let Some((limits, called)) = self.starts.get(&start) else { return false };
+    /// True if `start` leads to the place in `used`, and one of its limits says there that this type has the function of
+    /// the trait.
+    fn reaches(&self, start: &KnownVersion, used: &OwnName) -> bool {
+        let Some((limits, called)) = self.starts.get(&start.declared) else { return false };
         let Some(bodies) = self.bodies.get(limits) else { return false };
         let (mut seen, mut waiting) = (HashSet::new(), Vec::from_iter(called));
         while let Some(version) = waiting.pop() {
             let Some(body) = bodies.get(version).filter(|_| seen.insert(version)) else { continue };
-            if body.meant.get(&at).is_some_and(|found| found == of_trait) {
+            if let Some((param, of_trait)) = body.meant.get(&used.at)
+                && *of_trait == used.of_trait
+                && start.env.get(param).and_then(TypeRegistry::owner_name) == Some(&used.owner)
+            {
                 return true;
             }
             waiting.extend(&body.called);
@@ -108,10 +122,8 @@ impl ProgramChecker<'_> {
                     continue;
                 }
                 waiting.push_back(caller);
-                if let Some((declared, origin)) = self.places_of_versions.get(&caller)
-                    && self.led_to.reaches(*declared, used.at, &used.of_trait)
-                {
-                    found = Some(*origin);
+                if let Some(limited) = self.versions_by_number.get(&caller).filter(|v| self.led_to.reaches(v, used)) {
+                    found = Some(limited.origin);
                 }
             }
         }
