@@ -758,7 +758,7 @@ fn main() {
 
 - **The type.** `fn(int, &str) -> bool fails str`. The parameters can have names, which don't change the type. `?`, `fails` and `from` belong to the nearest function type, so an optional function is `(fn(int) -> int)?`.
 - **What can be a value:** a function, `shapes.area` from another module, `User.new`, and a method. `User.is_empty` is a `fn(&User) -> bool`. A generic function needs its types: `first[int]`, or just `first` where the expected type decides. Built-in functions, enum variants and `main` can only be called. There are no functions without a name, and a function value can't bring variables along.
-- **It holds no data.** It is copied like a number and holds no borrow. Functions can't be compared with `==`. `print` shows `<fn>`.
+- **It holds no data.** It is copied like a number and holds no borrow. Functions can't be compared with `==`. `print` and formatted text show `<fn>`.
 - **Calling.** Every expression that gives a function can be called: `f(2)`, `handlers[i](&req)`, `route.handler(&req)`, `pick("x")(2)`. The arguments have no names. The function is read before the arguments. An optional one has to be unwrapped first.
 - **Names.** If a type has a method and a field with the same name, `r.name(...)` calls the method and `let f = r.name` reads the field. A variable hides a function with the same name, also in a call.
 
