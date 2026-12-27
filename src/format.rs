@@ -941,6 +941,7 @@ impl<'a> Printer<'a> {
             self.tok(),
             text(" "),
             self.tok(),
+            self.type_params(&t.type_params, &TypeLimits::new(), &[]),
             text(" "),
         ]);
         // There is an empty line around each function with a body.

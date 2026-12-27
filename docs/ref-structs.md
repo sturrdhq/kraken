@@ -11,7 +11,7 @@ struct User {
 }
 
 fn main() {
-    let mut user = User(name: str("Ada"), age: 36)
+    let mut user = User(name: "Ada", age: 36)
     user.age += 1
     print(user.name, user.age)
     print(user)
@@ -54,10 +54,10 @@ A struct always [moves](ref-ownership.md) when it is given away without a `.copy
 struct User { name: str, city: str }
 
 fn main() {
-    let mut user = User(name: str("Ada"), city: str("London"))
+    let mut user = User(name: "Ada", city: "London")
     let name = user.name
     print(name, user.city)
-    user.name = str("Grace")
+    user.name = "Grace"
     print(user)
 }
 //> Ada London

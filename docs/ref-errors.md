@@ -64,7 +64,7 @@ The block has to end with `return`, `fail`, `break`, `continue` or [`os.exit`](s
 An error that isn't handled doesn't compile:
 
 ```kraken error
-fn save() fails str { fail str("disk full") }
+fn save() fails str { fail "disk full" }
 
 fn main() {
     save()
@@ -91,7 +91,7 @@ fn number(text: &str) -> int fails str {
 }
 
 fn load(text: &str) -> int fails ConfigError {
-    if text.is_empty() { fail ConfigError.Missing(str("port")) }
+    if text.is_empty() { fail ConfigError.Missing("port") }
     return number(text) else err { fail ConfigError.Bad(err) }
 }
 

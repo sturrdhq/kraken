@@ -17,7 +17,7 @@ use super::stmts::is_assignable;
 use super::traits::type_named;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
 use crate::token::IntSuffix;
-use crate::types::{ImplDef, NOTHING, TASK, version_name};
+use crate::types::{ImplDef, NOTHING, TASK, TEXT_OF, version_name};
 use std::collections::BTreeSet;
 
 /// How deep the types of one version can nest, and how long its name can get. Generics that would expand
@@ -716,7 +716,7 @@ impl Rewrite for Findings {
 }
 
 /// The type that a type stands for in the code of one version.
-pub(super) fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
+pub(crate) fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
     let inner = |t: &Type| Box::new(type_to_expr(t, span));
     let kind = match ty {
         Type::List(t) => TypeKind::List(inner(t)),
@@ -2784,6 +2784,12 @@ impl<'a> FnChecker<'a> {
         self.version_sig(template, None, vec![result], name, Origin::call(name.span))
     }
 
+    /// Makes sure that the function is written out that turns an error of this type into its text for a `try` at `span`.
+    pub(super) fn use_text_of(&mut self, error: &Type, span: Span) {
+        let name = Ident::new(TEXT_OF, span);
+        self.version_sig(TEXT_OF, None, vec![error.clone()], &name, Origin::mention(span));
+    }
+
     /// The signature of one version of a generic function, if it is written out. Asks for it if not.
     fn version_sig(
         &mut self,
@@ -3013,8 +3019,13 @@ impl<'a> FnChecker<'a> {
         if self.registry.functions.contains_key(&key) {
             self.findings.by_itself.insert(key);
         } else if !self.registry.refused.contains(&key) {
+            let template = format!("{template}.{name}");
+            // It isn't there if the `impl` lacks it. That is an error of its own.
+            if !self.templates.functions.contains_key(&template) {
+                return;
+            }
             self.needs.push(Need::Function {
-                template: format!("{template}.{name}"),
+                template,
                 owner: Some(owner.to_string()),
                 args: Vec::new(),
                 origin: Origin::mention(span),

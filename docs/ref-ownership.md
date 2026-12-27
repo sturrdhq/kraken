@@ -7,7 +7,7 @@ Every value has one owner. When the owner goes away, the value is freed at once.
 The variable, field or list that holds the value. A variable goes away at the end of its block.
 
 ```kraken body
-let names = [str("Ada")]     // `names` owns the list, and the list owns the text
+let names: [str] = ["Ada"]   // `names` owns the list, and the list owns the text
 {
     let city = str("London")
     print(city)
@@ -42,7 +42,7 @@ These move a value: `let b = a`, passing it to a function that takes a `T`, putt
 | :--- | :--- |
 | Let the function only look at it | `show(&name)`, with a parameter `&str`. See [Borrowing](ref-borrowing.md) |
 | Have a second value | `save(name.copy())` |
-| Use the name again | `name = str("Grace")` gives it a new value |
+| Use the name again | `name = "Grace"` gives it a new value |
 
 ## What copies by itself
 
@@ -115,7 +115,7 @@ fn main() {
 A new value that no variable holds lives until the end of its statement: `os.args().len()` is fine. A pointer into it can't be kept:
 
 ```kraken error
-fn names() -> [str] { return [str("Ada")] }
+fn names() -> [str] { return ["Ada"] }
 
 fn main() {
     let first = names().get(0) else { return }

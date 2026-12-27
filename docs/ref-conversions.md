@@ -58,7 +58,7 @@ print('a' as u32, 97u8 as char, true as int)
 | A `u32` to a `char` | [`char.from`](ref-bool-and-char.md#charfrom) |
 | Bytes to text | [`str.from_utf8`](ref-text.md#strfrom_utf8) |
 | Text to bytes | [`bytes`](ref-text.md#bytes) |
-| `&str` to `str` | [`str(text)`](ref-built-in-functions.md#str) or `text.copy()` |
+| `&str` to `str` | [`str(text)`](ref-built-in-functions.md#str) or `text.copy()`. [Text in quotes](ref-text.md#text-in-quotes) needs nothing |
 
 ## Literals
 
