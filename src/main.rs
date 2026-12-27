@@ -122,9 +122,9 @@ const COMMANDS: [Usage; 17] = [
         text: "usage: kraken lint [paths] [--fix] [--error-format=human|json]",
         options: &["--fix", "--error-format"],
     },
-    Usage { name: "add", text: "usage: kraken add [<address>[@<version>] | <folder>] [--as <name>]", options: &["--as"] },
-    Usage { name: "remove", text: "usage: kraken remove <library>...", options: &[] },
-    Usage { name: "update", text: "usage: kraken update [<library>...]", options: &[] },
+    Usage { name: "add", text: "usage: kraken add [<address>[@<version>] | <folder>] [--as <name>] [--allow <kinds>]", options: &["--as", "--allow"] },
+    Usage { name: "remove", text: "usage: kraken remove <library>... [--allow <kinds>]", options: &["--allow"] },
+    Usage { name: "update", text: "usage: kraken update [<library>...] [--allow <kinds>]", options: &["--allow"] },
     Usage { name: "reach", text: "usage: kraken reach [file.kr]", options: &[] },
     Usage { name: "lsp", text: "usage: kraken lsp", options: &[] },
     Usage { name: "doctor", text: "usage: kraken doctor", options: &[] },
@@ -195,8 +195,7 @@ fn run_command() {
         "ir" => run_ir(only_file(command, args)),
         "emit-c" => run_emit_c(only_file(command, args)),
         "new" => process::exit(scaffold::run(args)),
-        "add" => run_add(args),
-        "remove" | "update" => run_change(command, args),
+        "add" | "remove" | "update" => run_change(command, args),
         "build" => run_build(args),
         "run" => run_exec(args, for_program),
         "test" => test_runner::run(&with_project_folder(args)),
@@ -477,44 +476,61 @@ fn open_project(command: &str, format: ErrorFormat) -> Manifest {
     project
 }
 
-/// Adds a library, or brings `kraken.lock` in line with a `kraken.toml` that was changed by hand.
-fn run_add(args: &[String]) {
-    let (mut library, mut word) = (None, None);
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.strip_prefix("--as") {
-            Some("") if word.is_none() => word = Some(args.next().unwrap_or_else(|| usage("add")).clone()),
-            Some(rest) if rest.starts_with('=') && word.is_none() => word = Some(rest[1..].to_string()),
-            _ if arg.starts_with('-') => stop(unknown_option("add", arg)),
-            _ if library.is_none() => library = Some(arg),
-            _ => usage("add"),
+/// `kraken add github.com/ada/colors`, or only `kraken add` after a change in `kraken.toml`. `kraken remove colors`.
+/// `kraken update colors`, or only `kraken update` to see what is new.
+fn run_change(command: &str, args: &[String]) {
+    let (mut names, mut word, mut kinds) = (Vec::new(), None, None);
+    let mut typed = format!("kraken {command}");
+    let mut left = args.iter();
+    while let Some(arg) = left.next() {
+        let (option, value) = arg.split_once('=').map_or((arg.as_str(), None), |(option, value)| (option, Some(value.to_string())));
+        let mut value = || value.clone().or_else(|| left.next().cloned()).unwrap_or_else(|| usage(command));
+        match option {
+            "--allow" if kinds.is_none() => kinds = Some(kinds_in(&value())),
+            "--as" if word.is_none() && command == "add" => {
+                let value = value();
+                typed += &format!(" --as {value}");
+                word = Some(value);
+            }
+            _ if arg.starts_with('-') => stop(unknown_option(command, arg)),
+            _ => {
+                typed += &format!(" {arg}");
+                if !names.contains(arg) {
+                    names.push(arg.clone());
+                }
+            }
         }
     }
-    let project = open_project("add", ErrorFormat::Human);
-    print_changes(match library {
-        Some(library) => dependencies::add(&project, library, word.as_deref()),
-        None if word.is_some() => usage("add"),
-        None => dependencies::lock(&project),
+    let is_wrong = match command {
+        "add" => names.len() > 1 || names.is_empty() && word.is_some(),
+        "remove" => names.is_empty(),
+        // This only shows something.
+        _ => names.is_empty() && kinds.is_some(),
+    };
+    if is_wrong {
+        usage(command);
+    }
+    let allowed = releases::Allowed { kinds: kinds.unwrap_or_default(), command: typed };
+    let project = open_project(command, ErrorFormat::Human);
+    print_changes(match (command, &names[..]) {
+        ("add", [library, ..]) => dependencies::add(&project, library, word.as_deref(), &allowed),
+        ("add", _) => dependencies::lock(&project, &allowed),
+        ("remove", _) => dependencies::remove(&project, &names, &allowed),
+        (_, []) => dependencies::news(&project),
+        _ => dependencies::update(&project, &names, &allowed),
     });
 }
 
-/// `kraken remove colors`, `kraken update colors`, and `kraken update` to see what is new.
-fn run_change(command: &str, words: &[String]) {
-    let mut words = words.to_vec();
-    let mut known = HashSet::new();
-    words.retain(|word| known.insert(word.clone()));
-    if let Some(option) = words.iter().find(|word| word.starts_with('-')) {
-        stop(unknown_option(command, option));
-    }
-    if words.is_empty() && command == "remove" {
-        usage(command);
-    }
-    let project = open_project(command, ErrorFormat::Human);
-    print_changes(match command {
-        "remove" => dependencies::remove(&project, &words),
-        _ if words.is_empty() => dependencies::news(&project),
-        _ => dependencies::update(&project, &words),
-    });
+/// What stands after `--allow`, such as `files,net`.
+fn kinds_in(words: &str) -> Vec<reach::Kind> {
+    let kind = |word: &str| {
+        reach::Kind::from_word(word.trim()).unwrap_or_else(|| {
+            let all: Vec<&str> = reach::Kind::ALL.into_iter().map(reach::Kind::word).collect();
+            let message = format!("`{word}` is nothing that a library can reach");
+            stop(Failure::new("invalid-value", message).with_help(format!("after `--allow`, write one or more of `{}`", all.join(","))))
+        })
+    };
+    words.split(',').map(kind).collect()
 }
 
 fn print_changes(said: Result<Vec<String>, manifest::Problem>) {

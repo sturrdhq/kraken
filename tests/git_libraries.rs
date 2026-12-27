@@ -198,6 +198,15 @@ impl Said {
         assert_eq!((self.code, self.out.as_str(), err), (Some(0), out, Vec::new()), "{}", self.err);
     }
 
+    /// It worked, and printed all of this.
+    #[track_caller]
+    fn has(&self, parts: &[&str]) {
+        assert_eq!(self.code, Some(0), "{self:?}");
+        for part in parts {
+            assert!(self.out.contains(part), "{part}\n{}", self.out);
+        }
+    }
+
     /// It failed, and said all of this.
     #[track_caller]
     fn says(&self, parts: &[&str]) {
@@ -237,7 +246,7 @@ fn add_and_build() {
     let commit = computer.git("github.com/ada/colors", "rev-parse HEAD");
     let start = "# Written by kraken. Keep it in git, and change kraken.toml instead.\nformat = 1\n\n[[library]]\n";
     let start = format!("{start}git = \"github.com/ada/colors\"\nversion = \"1.4.0\"\ncommit = \"{commit}\"\nchecksum = \"sha256:");
-    assert!(lock.starts_with(&start) && lock.lines().count() == 8, "{lock}");
+    assert!(lock.starts_with(&start) && lock.lines().count() == 9 && lock.ends_with("\"\nuses = []\n"), "{lock}");
 
     // Only the files that count are on this computer, with the bytes of the commit.
     let folder = computer.cached();
@@ -1015,4 +1024,119 @@ fn add_a_folder() {
     assert_eq!((computer.read("shop/kraken.toml"), computer.calls()), (toml, 0));
     let mut command = computer.command(env!("CARGO_BIN_EXE_kraken"), "libs");
     Said::of(command.args(["add", "./paint"]).output().expect("starts kraken")).says(&["error: no `kraken.toml` was found in this folder"]);
+}
+
+/// `names` reads a file from 1.1.0 on, and an environment variable from 1.2.0 on. `colors` uses it, and has code of its
+/// own for the network from 1.1.0 on.
+fn libraries_that_reach_things() -> Computer {
+    let computer = Computer::new("");
+    computer.write("shop/kraken.toml", SHOP);
+    computer.write("shop/src/main.kr", "import \"colors\"\nfn main() { print(colors.red()) }\ntest \"red\" { assert(colors.red() == 1) }\n");
+    let names = |more: &str| format!("pub fn one() -> int {{\n{more}    return 1\n}}\n");
+    let file = "    if fs.exists(\"/none\") { return 2 }\n";
+    let env = format!("{file}    if os.env(\"NONE_OF_THESE\") != none {{ return 3 }}\n");
+    computer.publish("github.com/ada/names", "1.0.0", "", &[("src/n.kr", &names(""))]);
+    computer.publish("github.com/ada/names", "1.1.0", "", &[("src/n.kr", &format!("import \"std/fs\"\n{}", names(file)))]);
+    computer.publish("github.com/ada/names", "1.2.0", "", &[("src/n.kr", &format!("import \"std/fs\"\nimport \"std/os\"\n{}", names(&env)))]);
+    let needs = |version: &str| format!("names = {{ git = \"github.com/ada/names\", version = \"{version}\" }}\n");
+    let colors = "import \"names\"\npub fn red() -> int { return names.one() }\n";
+    // Tests of the library don't run in a program that uses it.
+    let tests = "import \"std/exec\"\ntest \"x\" { let done = exec.run(\"true\", [], 1000) else { return } }\n";
+    let net = "import \"std/net\"\npub fn send() -> bool {\n    let stream = net.TcpStream.connect(\"127.0.0.1\", 1, 1000) else { return false }\n    return true\n}\n";
+    computer.publish("github.com/ada/colors", "1.0.0", &needs("1.0.0"), &[("src/c.kr", colors), ("src/t.kr", tests)]);
+    computer.publish("github.com/ada/colors", "1.1.0", &needs("1.1.0"), &[("src/c.kr", colors), ("src/web/w.kr", net)]);
+    computer.publish("github.com/ada/colors", "2.0.0", &needs("1.1.0"), &[("src/c.kr", colors), ("src/web/w.kr", net)]);
+    computer
+}
+
+#[test]
+fn what_libraries_can_reach() {
+    let computer = libraries_that_reach_things();
+    let both = |computer: &Computer| (computer.read("shop/kraken.toml"), computer.lock());
+    computer.kraken("add github.com/ada/colors@1.0.0").is("added github.com/ada/colors 1.0.0\nadded github.com/ada/names 1.0.0\n`import \"colors\"` leads to it\n");
+    assert_eq!(computer.lock().matches("\nuses = []\n").count(), 2, "{}", computer.lock());
+
+    // Nothing changes until somebody says yes to everything that is new. What nobody calls counts too.
+    let before = both(&computer);
+    let colors = "error: 2 libraries want something new\n  github.com/ada/colors 1.1.0: files (names, in src/c.kr:2:36) and the network (std/net, in src/web/w.kr:3:";
+    let names = "\n  github.com/ada/names 1.1.0: files (std/fs, in src/n.kr:3:";
+    for (args, help) in [
+        ("update colors", "nothing was changed. To accept it: `kraken update colors --allow files,net`"),
+        ("update colors --allow files", "To accept it: `kraken update colors --allow files,net`"),
+        ("update colors --allow=net,c", "To accept it: `kraken update colors --allow files,net,c`"),
+    ] {
+        computer.kraken(args).says(&[help]);
+        assert_eq!(both(&computer), before, "{args}");
+    }
+    computer.kraken("update colors").says(&[colors, names]);
+    for (args, message) in [
+        ("update colors --allow web", "`web` is nothing that a library can reach"),
+        ("update colors --allow files,", "`` is nothing that a library can reach"),
+        ("update colors --allow", "usage: kraken update"),
+        ("update --allow net", "usage: kraken update"),
+        ("update colors --as x", "unknown option `--as`"),
+        ("update colors --allow net --allow files", "unknown option `--allow`"),
+    ] {
+        computer.kraken(args).says(&[message]);
+        assert_eq!(both(&computer), before, "{args}");
+    }
+    let done = computer.kraken("update colors --allow net,files");
+    let start = "changed github.com/ada/colors from 1.0.0 to 1.1.0, which can reach files (names, in src/c.kr:2:36) and the network (std/net, in src/web/w.kr:3:";
+    done.has(&[start, "\nchanged github.com/ada/names from 1.0.0 to 1.1.0, which can reach files (std/fs, in "]);
+    let lock = computer.lock();
+    assert!(lock.contains("\nuses = [\"files\", \"net\"]\n") && lock.contains("\nuses = [\"files\"]\n"), "{lock}");
+    computer.kraken("run").is("1\n");
+    computer.kraken("add").is("");
+    assert_eq!(computer.lock(), lock);
+
+    // A library behind another one, and another line of versions written by hand.
+    computer.kraken("add github.com/ada/names").says(&["github.com/ada/colors 1.1.0: environment variables (names, in ", "github.com/ada/names 1.2.0: environment variables (std/os, in src/n.kr:5:"]);
+    computer.kraken("add github.com/ada/names --as n").says(&["To accept it: `kraken add github.com/ada/names --as n --allow env`"]);
+    computer.write("shop/kraken.toml", &computer.read("shop/kraken.toml").replace("1.1.0", "2.0.0"));
+    computer.kraken("add").is("added github.com/ada/colors 2.0.0\nremoved github.com/ada/colors 1.1.0\n");
+    computer.kraken("reach").has(&["colors 2.0.0", "files and the network\n", "names, in src/c.kr:2:36"]);
+
+    // Without a lock, nothing was there before, so everything is shown.
+    fs::remove_file(computer.0.join("shop/kraken.lock")).expect("is there");
+    computer.kraken("add").has(&["added github.com/ada/colors 2.0.0, which can reach files (", "added github.com/ada/names 1.1.0, which can reach files ("]);
+}
+
+/// Every build compares the code with the lock. So nobody can hide something new in it.
+#[test]
+fn a_lock_that_hides_what_a_library_can_reach() {
+    let computer = libraries_that_reach_things();
+    computer.kraken("add github.com/ada/colors@1.1.0").has(&["which can reach files"]);
+    let lock = computer.lock();
+    let less = lock.replace("uses = [\"files\", \"net\"]", "uses = [\"net\"]").replace("uses = [\"files\"]", "uses = []");
+    for args in ["check", "build", "run", "test", "check src/main.kr", "run src/main.kr"] {
+        computer.write("shop/kraken.lock", &less);
+        let said = computer.kraken(args);
+        assert_eq!(said.code, Some(1), "{args}: {said:?}");
+        let all = format!("{}{}", said.out, said.err);
+        for message in ["`kraken.lock` doesn't say that `colors` 1.1.0 can reach files", "`kraken.lock` doesn't say that `names` 1.1.0 can reach files", "src/n.kr:3:"] {
+            assert!(all.contains(message), "{args}: {all}");
+        }
+        assert_eq!(computer.lock(), less);
+        computer.write("shop/kraken.lock", &lock);
+        computer.kraken(args).has(&[]);
+    }
+    computer.write("shop/kraken.lock", &less);
+    computer.kraken("add").says(&["colors 1.1.0: files (names, in src/c.kr:2:36)", "`kraken add --allow files`"]);
+    assert_eq!(computer.lock(), less);
+    computer.kraken("add --allow files").has(&["changed github.com/ada/names 1.1.0, which can also reach files (std/fs, in "]);
+    assert_eq!(computer.lock(), lock);
+    computer.write("shop/kraken.lock", &lock.replacen("uses = [\"files\", \"net\"]\n", "", 1));
+    for args in ["run", "add"] {
+        computer.kraken(args).says(&["this library has no `uses`"]);
+    }
+}
+
+/// With a mistake in a library, nobody can say what it reaches.
+#[test]
+fn a_library_with_a_mistake() {
+    let computer = libraries_that_reach_things();
+    computer.publish("github.com/ada/wrong", "1.0.0", "", &[("src/w.kr", "pub fn a() -> int { return 1 }\n"), ("src/more/m.kr", "pub fn b() -> int { return \"x\" }\n")]);
+    let toml = computer.read("shop/kraken.toml");
+    computer.kraken("add github.com/ada/wrong").says(&["github.com/ada/wrong 1.0.0/src/more/m.kr:1:28"]);
+    assert_eq!((computer.read("shop/kraken.toml"), computer.0.join("shop/kraken.lock").exists()), (toml, false));
 }

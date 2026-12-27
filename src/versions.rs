@@ -188,7 +188,7 @@ impl fmt::Display for Address {
 pub type Release = (String, Version);
 
 /// Everything that a program gets.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Chosen {
     /// The version for each library and line of versions, such as 1.x.
     best: BTreeMap<(String, [u32; 3]), Version>,

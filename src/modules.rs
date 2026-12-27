@@ -4,16 +4,18 @@
 //! it is written in. All `.kr` files in that folder are one module. A file directly in the top folder
 //! is a module by itself, so running one file never reads the ones next to it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
 use crate::ast::{Ident, Import, Item, Program};
+use crate::c_code::Settings;
 use crate::diagnostics::{self, ColorMode, suggest_similar, why_unreadable};
 use crate::lint::Style;
 use crate::names::Named;
 use crate::libraries::{self, Library, Words};
 use crate::manifest::Manifest;
+use crate::reach::{self, Part};
 use crate::{checker, lexer, manifest, names, parser, stdlib};
 use crate::span::{Diagnostic, SourceFile, Span};
 use crate::token::TokenKind;
@@ -92,8 +94,35 @@ impl Project {
     /// Checks all files as one program, and returns that program too. The mistakes are the ones that
     /// loading didn't report. With mistakes in `errors()`, they can be a consequence of those.
     pub fn check(&self) -> (Program, TypeRegistry, Vec<Diagnostic>) {
-        let (program, errors) = names::join(self);
-        self.check_joined(program, errors)
+        if self.libraries.iter().all(|library| library.uses.is_none()) {
+            let (program, errors) = names::join(self);
+            return self.check_joined(program, errors);
+        }
+        let (program, registry, items, mut errors) = self.check_with_names(false);
+        // With mistakes, the lists could have gaps.
+        if errors.is_empty() && self.errors().next().is_none() {
+            errors = self.reaches_more(&items);
+        }
+        (program, registry, errors)
+    }
+
+    /// What libraries can reach without a word about it in `kraken.lock`. The files are the ones that were checked when
+    /// it was written, so somebody changed it by hand, or this Kraken finds more.
+    fn reaches_more(&self, items: &[Named]) -> Vec<Diagnostic> {
+        let mut errors = Vec::new();
+        // Libraries have no C code.
+        for list in reach::lists(self, items, &Settings::default()) {
+            let Part::Library(library) = list.part else { continue };
+            let Library { name, version, uses: Some(uses), .. } = &self.libraries[library] else { continue };
+            for kind in list.kinds().into_iter().filter(|kind| !uses.contains(kind)) {
+                let Some(found) = list.reaches.iter().find(|found| found.kind == kind) else { continue };
+                let place = Span::new(found.places[0], found.places[0]);
+                let message = format!("`kraken.lock` doesn't say that `{name}` {version} can reach {}", kind.shown());
+                let help = "run `kraken add`, which asks before it changes that";
+                errors.push(Diagnostic::error(message, place).with_code("library-reach").with_help(help));
+            }
+        }
+        errors
     }
 
     /// The same, and all items with the names in them, for `reach::lists`. `with_tests` adds the tests of every file to
@@ -219,20 +248,30 @@ pub fn load_all(path: &Path, unsaved: &Unsaved) -> io::Result<Project> {
     Ok(loader.finish())
 }
 
+/// All files of the libraries from git, without a program that uses them. The first file is an empty one.
+pub fn load_libraries(libraries: Vec<Library>) -> Project {
+    let unsaved = Unsaved::new();
+    let mut loader = Loader::new(&unsaved);
+    loader.looked_for_libraries = true;
+    loader.project.libraries = libraries;
+    let opened = loader.parse(PathBuf::new(), String::new(), 0);
+    loader.project.files.push(opened);
+    loader.add_module(Place::of_project(String::new()), Vec::new());
+    for library in 0..loader.project.libraries.len() {
+        let Library { folder, texts, release: Some(_), .. } = &loader.project.libraries[library] else { continue };
+        let top = folder.join(manifest::SOURCES);
+        let folders: BTreeSet<PathBuf> = texts.keys().filter_map(|path| path.parent()).map(Path::to_path_buf).collect();
+        for folder in folders {
+            let files = loader.sources_in(&top.join(&folder));
+            let path = folder.to_string_lossy().into_owned();
+            loader.add_module(Place { home: Home::Library(library), path }, files);
+        }
+    }
+    loader.finish()
+}
+
 fn start<'a>(path: &Path, unsaved: &'a Unsaved) -> io::Result<Loader<'a>> {
-    let mut loader = Loader {
-        unsaved,
-        project: Project::default(),
-        looked_for_libraries: false,
-        manifest: None,
-        places: Vec::new(),
-        by_path: HashMap::new(),
-        bundled: HashSet::new(),
-        folders: HashMap::new(),
-        imports: HashMap::new(),
-        next_start: 0,
-        followed: 0,
-    };
+    let mut loader = Loader::new(unsaved);
     let text = loader.read(path)?;
     let opened = loader.parse(path.to_path_buf(), text, 0);
     let folder = path.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -354,6 +393,24 @@ enum Why {
     Missing { folder: PathBuf, part: usize },
     /// The folder has no `.kr` files.
     Empty(PathBuf),
+}
+
+impl<'a> Loader<'a> {
+    fn new(unsaved: &'a Unsaved) -> Self {
+        Loader {
+            unsaved,
+            project: Project::default(),
+            looked_for_libraries: false,
+            manifest: None,
+            places: Vec::new(),
+            by_path: HashMap::new(),
+            bundled: HashSet::new(),
+            folders: HashMap::new(),
+            imports: HashMap::new(),
+            next_start: 0,
+            followed: 0,
+        }
+    }
 }
 
 impl Loader<'_> {
