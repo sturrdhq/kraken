@@ -14,6 +14,7 @@ use crate::checker::{bracket_types, fits_several_types};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LoadedFile, Project};
 use crate::span::Span;
+use crate::types::built_in_members;
 
 pub type SymbolId = usize;
 
@@ -1227,12 +1228,13 @@ impl fmt::Display for Ty {
 pub enum Kind {
     Struct,
     Enum,
+    Trait,
     Variant,
     Field,
     Fn,
     /// A top-level compile-time constant.
     Const,
-    /// A function written inside a struct or enum.
+    /// A function written inside a struct, an enum, a trait or an `impl`.
     Method,
     /// The `T` in `struct Stack[T]`.
     TypeParam,
@@ -1256,6 +1258,14 @@ impl Kind {
     /// True for names that can be used as a type. An imported name could also be a function.
     fn is_type(self) -> bool {
         matches!(self, Kind::Struct | Kind::Enum | Kind::Import)
+    }
+
+    /// True for what is declared outside of everything else, and has a name.
+    pub fn is_item(self) -> bool {
+        matches!(
+            self,
+            Kind::Struct | Kind::Enum | Kind::Trait | Kind::Fn | Kind::Const
+        )
     }
 
     /// True for the parts a type is made of, rather than the functions written inside it.
@@ -1332,6 +1342,11 @@ pub struct Symbol {
     pub is_pub: bool,
     /// True for an `auto fn close`, which runs by itself.
     pub is_auto: bool,
+    /// The trait that a function is declared in, or that the `impl` around it is about.
+    pub of_trait: Option<SymbolId>,
+    /// The functions of traits that this one stands for. A function that is written in the type itself can
+    /// stand for one of each trait.
+    pub stands_for: Vec<SymbolId>,
     /// For an imported name.
     pub origin: Option<Origin>,
     /// Every use after the declaration.
@@ -1441,9 +1456,13 @@ pub struct Analysis {
     globals: HashMap<String, SymbolId>,
     /// Every struct and enum, by the name it is shown with.
     types: HashMap<String, SymbolId>,
+    built_in: BuiltIn,
     /// The items of each module.
     modules: Vec<HashMap<String, SymbolId>>,
 }
+
+/// The functions that an `impl` gives to a type like `int`, by the name of that type.
+type BuiltIn = HashMap<String, Vec<SymbolId>>;
 
 impl Analysis {
     /// Reads one file by itself. What it imports isn't known.
@@ -1490,6 +1509,7 @@ impl Analysis {
             values: walker.values,
             globals: walker.globals,
             types: walker.types,
+            built_in: walker.built_in,
             modules: walker.modules,
         }
     }
@@ -1600,25 +1620,50 @@ impl Analysis {
 
     /// True if the open file can use this field or function of a type.
     pub fn is_visible(&self, symbol: &Symbol) -> bool {
-        is_visible(&self.symbols, symbol, 0)
+        // What an `impl` adds also needs its trait.
+        is_visible(&self.symbols, symbol, 0) && symbol.of_trait.is_none_or(|id| self.can_name(id))
+    }
+
+    /// True if this item is declared in the module of the open file, or imported there.
+    fn can_name(&self, id: SymbolId) -> bool {
+        let item = &self.symbols[id];
+        let mut imports = self.symbols.iter().filter(|s| s.file == 0);
+        item.module == 0
+            || imports.any(|s| {
+                s.origin.as_ref().is_some_and(|origin| {
+                    let has_all = origin.item.is_none() && origin.module == Some(item.module);
+                    origin.target == Some(id) || has_all
+                })
+            })
+    }
+
+    /// Every function that has to have the same name as this one: it can be the one of a trait, and then
+    /// there is one for each type with that trait. This one comes first.
+    pub fn same_function(&self, id: SymbolId) -> Vec<SymbolId> {
+        let mut found = vec![id];
+        let mut next = 0;
+        while let Some(&id) = found.get(next) {
+            next += 1;
+            let symbol = &self.symbols[id];
+            if symbol.kind != Kind::Method {
+                continue;
+            }
+            let others = self.symbols.iter().enumerate();
+            let others = others
+                .filter(|(_, s)| s.stands_for.contains(&id))
+                .map(|(id, _)| id);
+            for id in symbol.stands_for.iter().copied().chain(others) {
+                if !found.contains(&id) {
+                    found.push(id);
+                }
+            }
+        }
+        found
     }
 
     /// True if the open file can write this type: all of it is built in, declared here or imported.
     pub fn can_write(&self, ty: &Ty) -> bool {
-        let has_name = |name: &str| {
-            let Some(id) = self.type_called(name) else {
-                return true;
-            };
-            let item = &self.symbols[id];
-            let mut imports = self.symbols.iter().filter(|s| s.file == 0);
-            item.module == 0
-                || imports.any(|s| {
-                    s.origin.as_ref().is_some_and(|origin| {
-                        let has_all = origin.item.is_none() && origin.module == Some(item.module);
-                        origin.target == Some(id) || has_all
-                    })
-                })
-        };
+        let has_name = |name: &str| self.type_called(name).is_none_or(|id| self.can_name(id));
         let can = Cell::new(true);
         ty.map(&|part| {
             let fits = match part {
@@ -1793,7 +1838,13 @@ impl Analysis {
             .filter(|s| s.kind.is_member())
     }
 
-    /// The functions written inside a struct or enum.
+    /// The functions that an `impl` adds to a type like `int`.
+    pub fn methods_of_built_in(&self, ty: &Ty) -> impl Iterator<Item = &Symbol> {
+        let all = built_in_name(ty).and_then(|name| self.built_in.get(name));
+        all.into_iter().flatten().map(|&id| &self.symbols[id])
+    }
+
+    /// The functions written inside a struct, an enum or a trait, and the ones from every `impl`.
     pub fn methods(&self, parent: SymbolId) -> impl Iterator<Item = &Symbol> {
         let children = self.symbols[parent].children.iter();
         children
@@ -1803,7 +1854,7 @@ impl Analysis {
 
     /// The function called `name` that is written inside this type.
     pub fn method_of(&self, ty: &Ty, name: &str) -> Option<SymbolId> {
-        method_of(&self.symbols, &self.types, ty, name)
+        method_of(&self.symbols, &self.types, &self.built_in, ty, name)
     }
 
     /// True if a value of this type closes itself when its owner goes away.
@@ -1836,7 +1887,12 @@ impl Analysis {
     /// A one-line description of a symbol, written as Kraken code.
     pub fn describe(&self, id: SymbolId) -> String {
         let s = &self.symbols[id];
-        let public = if s.is_pub { "pub " } else { "" };
+        // Nobody writes `pub` in a trait or an `impl`.
+        let public = if s.is_pub && s.of_trait.is_none() {
+            "pub "
+        } else {
+            ""
+        };
         let typed = |word: &str| match s.ty {
             Ty::Unknown => format!("{word}{}", s.name),
             _ => format!("{word}{}: {}", s.name, s.ty),
@@ -1844,6 +1900,7 @@ impl Analysis {
         match s.kind {
             Kind::Struct => format!("{public}struct {}", self.full_name(id)),
             Kind::Enum => format!("{public}enum {}", self.full_name(id)),
+            Kind::Trait => format!("{public}trait {}", self.full_name(id)),
             Kind::Module | Kind::Import => s.origin.as_ref().map_or(String::new(), |origin| {
                 let alias = match s.has_alias() {
                     true => format!(" as {}", s.name),
@@ -2117,6 +2174,7 @@ struct Walker {
     globals: HashMap<String, SymbolId>,
     /// Every struct and enum, by the name it is shown with.
     types: HashMap<String, SymbolId>,
+    built_in: BuiltIn,
     scopes: Vec<HashMap<String, SymbolId>>,
     /// End of each open block, innermost last.
     block_ends: Vec<usize>,
@@ -2231,6 +2289,8 @@ impl Walker {
             type_params: Vec::new(),
             is_pub: false,
             is_auto: false,
+            of_trait: None,
+            stands_for: Vec::new(),
             origin: None,
             uses: Vec::new(),
             visible,
@@ -2280,7 +2340,20 @@ impl Walker {
     }
 
     fn method_of(&self, ty: &Ty, name: &str) -> Option<SymbolId> {
-        method_of(&self.symbols, &self.types, ty, name)
+        method_of(&self.symbols, &self.types, &self.built_in, ty, name)
+    }
+
+    /// The function in `User.new`. A trait can have one with the name of a variant, and `Light.Red` is the variant. And
+    /// `int.max` is the constant.
+    fn function_of_type(&self, ty: &Ty, name: &str) -> Option<SymbolId> {
+        let of_language = built_in_name(ty).map(built_in_members);
+        if of_language.is_some_and(|names| names.iter().any(|known| known == name)) {
+            return None;
+        }
+        let variant = self
+            .global_of(ty.target(), Kind::Enum)
+            .and_then(|id| self.member(id, name));
+        self.method_of(ty, name).filter(|_| variant.is_none())
     }
 
     fn global_of(&self, ty: &Ty, kind: Kind) -> Option<SymbolId> {
@@ -2308,6 +2381,7 @@ impl Walker {
         let what = match self.symbols[id].kind {
             Kind::Struct => "struct",
             Kind::Enum => "enum",
+            Kind::Trait => "trait",
             Kind::Variant => "variant",
             Kind::Field => "field",
             Kind::Fn => "function",
@@ -2362,9 +2436,10 @@ impl Walker {
             });
         }
         let mut ids = Vec::new();
+        let has_name = |item: &&Item| !matches!(item, Item::Test(_) | Item::Impl(_));
         for (i, file) in files.iter().enumerate() {
             self.in_file(i, file, |walker| {
-                let items = with_c_items(&file.program.items).filter(|item| !matches!(item, Item::Test(_)));
+                let items = with_c_items(&file.program.items).filter(has_name);
                 ids.extend(items.map(|item| walker.declare_name(item)));
             });
         }
@@ -2391,13 +2466,23 @@ impl Walker {
         let mut ids_iter = ids.into_iter();
         for (i, file) in files.iter().enumerate() {
             self.in_file(i, file, |walker| {
-                let items = with_c_items(&file.program.items).filter(|item| !matches!(item, Item::Test(_)));
+                let items = with_c_items(&file.program.items).filter(has_name);
                 for (item, id) in items.zip(ids_iter.by_ref()) {
                     walker.declare_parts(item, id);
                     if let Item::Const(c) = item
                         && c.ty.is_none()
                     {
                         const_items.push((i, file.module, id, c));
+                    }
+                }
+            });
+        }
+        // What a type has itself comes first, so this comes after all types.
+        for (i, file) in files.iter().enumerate() {
+            self.in_file(i, file, |walker| {
+                for item in &file.program.items {
+                    if let Item::Impl(decl) = item {
+                        walker.declare_impl(decl);
                     }
                 }
             });
@@ -2509,7 +2594,8 @@ impl Walker {
             Item::Enum(e) => (&e.name, Kind::Enum, e.span, e.is_pub),
             Item::Fn(f) => (&f.name, Kind::Fn, f.span, f.is_pub),
             Item::Const(c) => (&c.name, Kind::Const, c.span, c.is_pub),
-            Item::Test(_) | Item::Extern(_) => unreachable!("skipped in declare"),
+            Item::Trait(t) => (&t.name, Kind::Trait, t.span, t.is_pub),
+            Item::Impl(_) | Item::Test(_) | Item::Extern(_) => unreachable!("skipped in declare"),
         };
         let is_c = match item {
             Item::Struct(s) => s.is_c,
@@ -2534,11 +2620,21 @@ impl Walker {
             }
             return;
         }
+        if let Item::Trait(t) = item {
+            for f in &t.functions {
+                let function = self.declare_function(f, id, &t.name.name);
+                self.symbols[function].is_pub = true;
+                self.symbols[function].of_trait = Some(id);
+            }
+            return;
+        }
         let (params, full) = match item {
             Item::Struct(s) => (&s.type_params, s.span),
             Item::Enum(e) => (&e.type_params, e.span),
             Item::Fn(f) => (&f.type_params, f.span),
-            Item::Const(_) | Item::Test(_) | Item::Extern(_) => unreachable!(),
+            Item::Trait(_) | Item::Impl(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {
+                unreachable!()
+            }
         };
         self.declare_type_params(params, full, id);
         self.declare_members(item, id);
@@ -2549,12 +2645,155 @@ impl Walker {
             return;
         }
         for method in item.functions() {
-            let ty = self.fn_result(method);
-            let method_id = self.declare_member(&method.name, Kind::Method, method.span, ty, id);
-            self.symbols[method_id].is_pub = method.is_pub;
-            self.declare_type_params(&method.type_params, method.span, method_id);
             let owner = format!("{shown}{}", in_brackets(&names(params)));
-            self.describe_fn(method_id, method, &format!("{owner}.{}", method.name.name));
+            let method_id = self.declare_function(method, id, &owner);
+            self.symbols[method_id].is_pub = method.is_pub;
+        }
+    }
+
+    /// A function of a type or a trait, which is shown as `owner`.
+    fn declare_function(&mut self, f: &FnDecl, parent: SymbolId, owner: &str) -> SymbolId {
+        let ty = self.fn_result(f);
+        let id = self.declare_member(&f.name, Kind::Method, f.span, ty, parent);
+        self.declare_type_params(&f.type_params, f.span, id);
+        self.describe_fn(id, f, &format!("{owner}.{}", f.name.name));
+        id
+    }
+
+    /// Gives the functions of an `impl` to its type, and connects them with the ones of the trait.
+    fn declare_impl(&mut self, decl: &ImplDecl) {
+        let of_trait = self.item_of_type(&decl.of_trait);
+        let of_trait = of_trait.filter(|&id| self.symbols[id].kind == Kind::Trait);
+        let is_type = |id: &SymbolId| matches!(self.symbols[*id].kind, Kind::Struct | Kind::Enum);
+        let parent = self.item_of_type(&decl.ty).filter(is_type);
+        // `impl Shape for Pair[X]` can have another name for the `T` in `struct Pair[T]`.
+        let own = parent.map_or(Vec::new(), |id| self.symbols[id].type_params.clone());
+        let own = own.iter().map(|name| Ty::named(name));
+        let types: Types = names(&decl.type_params).into_iter().zip(own).collect();
+        for param in &decl.type_params {
+            let id = self.add(param, Kind::TypeParam, param.span, Ty::named(&param.name));
+            self.symbols[id].parent = parent;
+            self.symbols[id].visible = decl.span;
+            // It has to be there, because the type has it.
+            self.symbols[id].reads = 1;
+            self.check_case(id, true);
+        }
+        let ty = self.ty(&decl.ty);
+        let owner = ty.fill(&types).to_string();
+        for f in &decl.functions {
+            let result = self.fn_result(f);
+            let id = self.add(&f.name, Kind::Method, f.span, result);
+            self.check_case(id, false);
+            self.declare_type_params(&f.type_params, f.span, id);
+            self.describe_fn(id, f, &format!("{owner}.{}", f.name.name));
+            if let Some(parent) = parent {
+                self.symbols[id].parent = Some(parent);
+                self.symbols[parent].children.push(id);
+            } else if let Some(name) = built_in_name(&ty) {
+                self.built_in.entry(name.to_string()).or_default().push(id);
+            }
+            let symbol = &mut self.symbols[id];
+            symbol.is_pub = true;
+            symbol.of_trait = of_trait;
+            symbol.ty = symbol.ty.fill(&types);
+            symbol.value = symbol.value.fill(&types);
+            symbol
+                .params
+                .iter_mut()
+                .for_each(|(_, ty)| *ty = ty.fill(&types));
+            symbol
+                .results
+                .iter_mut()
+                .for_each(|(_, ty, _)| *ty = ty.fill(&types));
+        }
+        // A function that the type has itself counts too.
+        for wanted in of_trait.map_or(Vec::new(), |id| self.symbols[id].children.clone()) {
+            let name = &self.symbols[wanted].name;
+            let is_it = |&&id: &&SymbolId| {
+                let s = &self.symbols[id];
+                s.name == *name
+                    && s.kind == Kind::Method
+                    && (s.of_trait.is_none() || s.of_trait == of_trait)
+            };
+            let all = match parent {
+                Some(parent) => Some(&self.symbols[parent].children),
+                None => built_in_name(&ty).and_then(|name| self.built_in.get(name)),
+            };
+            if let Some(id) = all.and_then(|all| all.iter().find(is_it).copied()) {
+                self.symbols[id].stands_for.push(wanted);
+            }
+        }
+    }
+
+    /// The struct, enum or trait that this names.
+    fn item_of_type(&self, ty: &TypeExpr) -> Option<SymbolId> {
+        let (ty, module) = match &ty.kind {
+            TypeKind::Qualified { module, item } => (&**item, Some(module)),
+            _ => (ty, None),
+        };
+        let name = ty.item_name()?;
+        match module {
+            Some(module) => self.item_in(*self.globals.get(&module.name)?, name),
+            None => Some(self.target(*self.globals.get(name)?)),
+        }
+    }
+
+    /// Uses the name of the struct, enum or trait at the start of an `impl`. What is in the brackets after
+    /// it declares the type parameters, so that isn't a use.
+    fn use_name(&mut self, ty: &TypeExpr, is_trait: bool) {
+        let name = match &ty.kind {
+            TypeKind::Qualified { module, item } => {
+                let name = match &item.kind {
+                    TypeKind::Named(name) => Ident::new(name.clone(), item.span),
+                    TypeKind::Generic { name, .. } => name.clone(),
+                    _ => return,
+                };
+                self.use_item(module, &name);
+                return;
+            }
+            TypeKind::Named(name) => Ident::new(name.clone(), ty.span),
+            TypeKind::Generic { name, .. } => name.clone(),
+            _ => return,
+        };
+        if let Some(&id) = self.globals.get(&name.name) {
+            self.use_symbol(id, name.span);
+        } else if is_trait {
+            let message = format!("there is no trait called `{}`", name.name);
+            self.error("unknown-trait", message, name.span);
+            let globals = self.globals.iter();
+            let traits =
+                globals.filter(|(_, id)| self.symbols[self.target(**id)].kind == Kind::Trait);
+            let traits: Vec<String> = traits.map(|(name, _)| name.clone()).collect();
+            self.suggest(&name.name, &traits);
+        } else if !PRIMITIVES.contains(&name.name.as_str()) {
+            let message = format!("there is no type called `{}`", name.name);
+            self.error("unknown-type", message, name.span);
+            let types = self.type_names();
+            self.suggest(&name.name, &types);
+        }
+    }
+
+    /// Counts the import that brings the trait of a function to this file, because the call needs it.
+    fn use_trait_of(&mut self, function: SymbolId) {
+        let Some(of_trait) = self.symbols[function].of_trait else {
+            return;
+        };
+        let module = self.symbols[of_trait].module;
+        let Some(imported) = self
+            .imported
+            .get(self.file)
+            .filter(|_| module != self.module)
+        else {
+            return;
+        };
+        let ids: Vec<SymbolId> = imported.values().copied().collect();
+        for id in ids {
+            let origin = self.symbols[id].origin.as_ref();
+            let brings_it = origin.is_some_and(|origin| match origin.item {
+                Some(_) => origin.target == Some(of_trait),
+                None => origin.module == Some(module),
+            });
+            self.symbols[id].reads += usize::from(brings_it);
         }
     }
 
@@ -2881,7 +3120,12 @@ impl Walker {
                     }
                 }
             }
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
+            Item::Fn(_)
+            | Item::Const(_)
+            | Item::Test(_)
+            | Item::Extern(_)
+            | Item::Trait(_)
+            | Item::Impl(_) => {}
         }
     }
 
@@ -2924,6 +3168,25 @@ impl Walker {
             // A test in another file of the module can use what is private here.
             Item::Test(t) => return self.test_body(t),
             Item::Extern(block) => return block.items.iter().for_each(|item| self.item(item)),
+            Item::Trait(t) => {
+                for f in &t.functions {
+                    self.with_type_params(f.span, &f.type_params, |walker| {
+                        walker.scopes.push(HashMap::new());
+                        walker.signature(f);
+                        // Its code is somewhere else.
+                        let params = walker.scopes.pop().unwrap_or_default();
+                        params
+                            .values()
+                            .for_each(|&id| walker.symbols[id].reads += 1);
+                    });
+                }
+                return;
+            }
+            Item::Impl(i) => {
+                self.use_name(&i.of_trait, true);
+                self.use_name(&i.ty, false);
+                (i.span, &i.type_params)
+            }
         };
         self.with_type_params(span, params, |walker| walker.parts(item));
     }
@@ -2936,7 +3199,12 @@ impl Walker {
                     self.type_expr(&field.ty);
                 }
             }
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
+            Item::Fn(_)
+            | Item::Const(_)
+            | Item::Test(_)
+            | Item::Extern(_)
+            | Item::Trait(_)
+            | Item::Impl(_) => {}
         }
         item.functions().iter().for_each(|f| self.function(f));
     }
@@ -2971,9 +3239,8 @@ impl Walker {
         self.with_type_params(f.span, &f.type_params, |walker| walker.body(f));
     }
 
-    fn body(&mut self, f: &FnDecl) {
-        self.scopes.push(HashMap::new());
-        self.block_ends.push(f.body.span.end);
+    /// The names and types in the first line of a function. Its parameters go into the scope around.
+    fn signature(&mut self, f: &FnDecl) {
         for (i, param) in f.params.iter().enumerate() {
             // `&self` has the type it's written in, but doesn't spell its name.
             if !(f.has_self && i == 0) {
@@ -3000,6 +3267,12 @@ impl Walker {
         for path in f.return_from.iter().chain(&f.error_from) {
             self.source_path(f, path, None);
         }
+    }
+
+    fn body(&mut self, f: &FnDecl) {
+        self.scopes.push(HashMap::new());
+        self.block_ends.push(f.body.span.end);
+        self.signature(f);
         let result = f.return_type.as_ref().map_or(Ty::Void, |ty| self.ty(ty));
         self.function = FnContext {
             returns_value: result != Ty::Void,
@@ -4723,7 +4996,7 @@ impl Walker {
             };
         }
         if let Ty::TypeName(name, _) = &ty {
-            if let Some(id) = self.method_of(&ty, &field.name) {
+            if let Some(id) = self.function_of_type(&ty, &field.name) {
                 self.use_symbol(id, field.span);
                 return self.function_value(id, field.span, &ty, given);
             }
@@ -4972,6 +5245,11 @@ impl Walker {
                     ExprKind::Index { object, .. } | ExprKind::TypeArgs { object, .. } => object,
                     _ => object,
                 };
+                if let Some(id) = self.item_named(name)
+                    && self.symbols[id].kind == Kind::Trait
+                {
+                    return self.trait_call(id, object, field, args);
+                }
                 let is_type =
                     |&id: &SymbolId| matches!(self.symbols[id].kind, Kind::Enum | Kind::Struct);
                 let Some(parent) = self.item_named(name).filter(is_type) else {
@@ -4986,9 +5264,10 @@ impl Walker {
                 }
                 // `User.create(...)`, or `Shape.Circle(...)`.
                 owner = self.symbols[parent].ty.clone();
-                if let Some(id) = self.method_of(&owner, &field.name) {
+                if let Some(id) = self.function_of_type(&owner, &field.name) {
                     owner = self.expr(object);
                     self.use_symbol(id, field.span);
+                    self.use_trait_of(id);
                     self.called.push((id, field.span));
                     let actual = self.args(args);
                     self.check_aliases(args);
@@ -5081,6 +5360,62 @@ impl Walker {
         }
     }
 
+    /// `Shape.area(&circle)`. The first argument decides whose `area` it is.
+    fn trait_call(
+        &mut self,
+        of_trait: SymbolId,
+        object: &Expr,
+        name: &Ident,
+        args: &[CallArg],
+    ) -> Ty {
+        self.expr(object);
+        let actual = self.args(args);
+        if name.name == PROBE {
+            self.probe_value(object, Ty::Unknown);
+            return Ty::Unknown;
+        }
+        let Some(wanted) = self.member_function(of_trait, &name.name) else {
+            let shown = self.symbols[of_trait].name.clone();
+            let message = format!("the trait `{shown}` has no function `{}`", name.name);
+            self.error("unknown-method", message, name.span);
+            let known = self.symbols[of_trait].children.iter();
+            let known: Vec<String> = known.map(|&id| self.symbols[id].name.clone()).collect();
+            self.suggest_or_list(&name.name, &known);
+            return Ty::Unknown;
+        };
+        self.use_symbol(wanted, name.span);
+        let Some((owner, values)) = actual.split_first() else {
+            return Ty::Unknown;
+        };
+        if self.symbols[wanted].receiver == Some("&mut self")
+            && let ExprKind::Unary {
+                op: UnaryOp::RefMut,
+                expr,
+            } = &args[0].value.kind
+            && let Some((root, _)) = self.root(expr)
+        {
+            self.change(root, expr, "add to");
+        }
+        let owner = owner.0.target().clone();
+        let stands_for_it = |s: &Symbol| s.name == name.name && s.stands_for.contains(&wanted);
+        let all = match owner.parts().and_then(|(owner, _)| self.types.get(owner)) {
+            Some(&parent) => Some(&self.symbols[parent].children),
+            None => built_in_name(&owner).and_then(|name| self.built_in.get(name)),
+        };
+        let mut all = all.into_iter().flatten().copied();
+        let Some(id) = all.find(|&id| stands_for_it(&self.symbols[id])) else {
+            return Ty::Unknown;
+        };
+        self.called.push((id, name.span));
+        self.result_of(id, name.span, &owner, None, &args[1..], values.to_vec())
+    }
+
+    /// The function with this name that is written in a type or a trait.
+    fn member_function(&self, parent: SymbolId, name: &str) -> Option<SymbolId> {
+        let mut children = self.symbols[parent].children.iter().copied();
+        children.find(|&id| self.symbols[id].kind == Kind::Method && self.symbols[id].name == name)
+    }
+
     /// The function that this value always is: `double`, `first[int]`, `User.new`, or a variable that was
     /// made with one of these and can't change.
     fn function_in(&self, value: &Expr) -> Option<SymbolId> {
@@ -5095,7 +5430,7 @@ impl Walker {
         let owner = &self.symbols[self.item_named(without_types(object))?];
         // Without a call, `a.go` on a value is a field, even if there is a method `go` too.
         let is_type = matches!(owner.kind, Kind::Struct | Kind::Enum);
-        let method = is_type.then(|| self.method_of(&owner.ty, &field.name));
+        let method = is_type.then(|| self.function_of_type(&owner.ty, &field.name));
         method.flatten()
     }
 
@@ -5317,9 +5652,15 @@ impl Walker {
         self.check_handled(object, &ty);
         if let Some(id) = self.method_of(ty.target(), &method.name) {
             self.use_symbol(id, method.span);
+            self.use_trait_of(id);
             self.called.push((id, method.span));
             self.check_aliases(args);
             self.name_args(id, args);
+            if matches!(ty, Ty::TypeName(..)) {
+                // `bool.first()`, from an `impl` for `bool`
+                self.check_count(id, args, method.span);
+                return self.result_of(id, method.span, &ty, given, args, actual);
+            }
             if self.symbols[id].receiver.is_none() {
                 self.error(
                     "unknown-method",
@@ -5384,6 +5725,7 @@ impl Walker {
                 let s = &mut self.symbols[id];
                 if s.kind == Kind::Method && s.name == method.name {
                     s.reads += 1;
+                    self.use_trait_of(id);
                     for (i, arg) in args.iter().enumerate() {
                         if let Some(name) = &arg.name
                             && let Some(param) = self.param_called(id, i, name)
@@ -5810,6 +6152,9 @@ impl Walker {
                 let is_main = s.kind == Kind::Fn && s.name == "main";
                 // Other modules can call a `pub` function.
                 let is_for_compiler = s.is_auto || s.is_equals();
+                // What a trait asks for has to be there.
+                let is_for_compiler =
+                    is_for_compiler || s.of_trait.is_some() || !s.stands_for.is_empty();
                 if is_used && s.reads == 0 && !is_main && !s.is_pub && !is_for_compiler {
                     self.warn(
                         "unused-function",
@@ -5843,7 +6188,13 @@ impl Walker {
                 };
                 self.warn(rule, message, s.span);
                 self.mark_unused();
-                let remove = match self.needed.contains(&id) {
+                // A trait says which parameters the functions of its `impl`s have.
+                let is_asked_for = s.kind == Kind::Param
+                    && s.parent.is_some_and(|id| {
+                        let function = &self.symbols[id];
+                        function.of_trait.is_some() || !function.stands_for.is_empty()
+                    });
+                let remove = match is_asked_for || self.needed.contains(&id) {
                     true => "",
                     false => "remove it, or ",
                 };
@@ -6080,16 +6431,37 @@ fn without_types(value: &Expr) -> &Expr {
     bracket_types(value).map_or(value, |(value, _)| value)
 }
 
-/// The function called `name` that is written inside a struct or enum.
+/// The function called `name` that is written inside a struct or enum, or in an `impl` for the type.
 fn method_of(
     symbols: &[Symbol],
     globals: &HashMap<String, SymbolId>,
+    built_in: &BuiltIn,
     ty: &Ty,
     name: &str,
 ) -> Option<SymbolId> {
-    let parent = *globals.get(ty.target().parts()?.0)?;
-    let mut children = symbols[parent].children.iter().copied();
-    children.find(|&id| symbols[id].name == name && symbols[id].kind == Kind::Method)
+    let ty = ty.target();
+    let children = match ty.parts().and_then(|(owner, _)| globals.get(owner)) {
+        Some(&parent) => &symbols[parent].children,
+        // What the language gives to these types comes first.
+        None if methods_on(ty).any(|m| m.name == name) => return None,
+        None => built_in.get(built_in_name(ty)?)?,
+    };
+    let is_it = |&id: &SymbolId| symbols[id].name == name && symbols[id].kind == Kind::Method;
+    children.iter().copied().find(is_it)
+}
+
+/// The name of a type like `int`, which is the same as `i64`.
+fn built_in_name(ty: &Ty) -> Option<&str> {
+    match ty {
+        Ty::AnyInt => Some("i64"),
+        Ty::AnyFloat => Some("f64"),
+        Ty::Named(name) | Ty::TypeName(name, _) => Some(match name.as_str() {
+            "int" => "i64",
+            "float" => "f64",
+            name => name,
+        }),
+        _ => None,
+    }
 }
 
 /// `fn User.next(&mut self, n: int) -> &str from self.text`, and the parts after the parameters.
@@ -6626,7 +6998,13 @@ pub(crate) mod tests {
         let registry = checker::check(&program).ok()?;
         let module = ir::lower(&program, &registry);
         let analysis = Analysis::new(&program);
-        let functions: Vec<&FnDecl> = program.items.iter().flat_map(Item::functions).collect();
+        let mut named = program.clone();
+        for item in &mut named.items {
+            if let Item::Impl(i) = item {
+                crate::names::name_functions(i);
+            }
+        }
+        let functions: Vec<&FnDecl> = named.items.iter().flat_map(Item::functions).collect();
         // The compiler has no name for a pointer into a map. `loop_variables_match_the_compiler` looks
         // at those.
         let in_maps = names_in_map_loops(src);
@@ -6641,10 +7019,7 @@ pub(crate) mod tests {
                 None => f.name.name == name,
             };
             let f = functions.iter().find(full_name).expect(&lowered.name);
-            let params = analysis.symbols.iter().filter(|s| {
-                let owns = |p: SymbolId| f.owner.as_ref() == Some(&analysis.symbols[p].name);
-                s.kind == Kind::TypeParam && (s.visible == f.span || s.parent.is_some_and(owns))
-            });
+            let params = type_params_around(&analysis, f, f.owner.clone());
             let types: Types = params.map(|p| p.name.clone()).zip(args).collect();
             let mut seen: HashMap<&str, usize> = HashMap::new();
             for s in &analysis.symbols {
@@ -6671,6 +7046,20 @@ pub(crate) mod tests {
         Some(out)
     }
 
+    /// The type parameters of a function, and those of the type or the `impl` around it.
+    fn type_params_around<'a>(
+        analysis: &'a Analysis,
+        f: &'a FnDecl,
+        owner: Option<String>,
+    ) -> impl Iterator<Item = &'a Symbol> {
+        analysis.symbols.iter().filter(move |s| {
+            let is_owner = |p: SymbolId| owner.as_ref() == Some(&analysis.symbols[p].name);
+            let is_around = s.visible.start <= f.span.start && f.span.end <= s.visible.end;
+            let owns = s.parent.is_some_and(is_owner) && is_around;
+            s.kind == Kind::TypeParam && (s.visible == f.span || owns)
+        })
+    }
+
     /// Every call to generic code in a program, with its types here and in the compiler, as in
     /// `Box[&str]`. The compiler puts the full name in the program it writes out.
     fn compare_calls(src: &str) -> Option<Vec<(usize, String, String)>> {
@@ -6687,11 +7076,8 @@ pub(crate) mod tests {
         {
             // The types of the function around the call.
             let own = split_name(&f.key());
-            let around = analysis.symbols.iter().filter(|s| {
-                let owner = f.owner.as_ref().map(|o| split_name(o).0);
-                let owns = |p: SymbolId| owner.as_ref() == Some(&analysis.symbols[p].name);
-                s.kind == Kind::TypeParam && (s.visible == f.span || s.parent.is_some_and(owns))
-            });
+            let owner = f.owner.as_ref().map(|o| split_name(o).0);
+            let around = type_params_around(&analysis, f, owner);
             let around: Types = around.map(|p| p.name.clone()).zip(own.1).collect();
             // Names are easiest to find in the debug text: `"first[i64]"`, then where it starts.
             let text = format!("{:?}", f.body);
@@ -6795,7 +7181,12 @@ pub(crate) mod tests {
     fn loops_in(src: &str) -> Vec<(Vec<Span>, usize)> {
         let tokens = lexer::lex(src).expect("lexes");
         let analysis = Analysis::new(&parser::parse(&tokens).expect("parses"));
-        let starts = (0..tokens.len()).filter(|&i| tokens[i].kind == TokenKind::For);
+        // `impl Shape for Circle {` isn't a loop.
+        let is_loop = |i: &usize| {
+            tokens[*i].kind == TokenKind::For
+                && matches!(tokens[i + 2].kind, TokenKind::In | TokenKind::Comma)
+        };
+        let starts = (0..tokens.len()).filter(is_loop);
         let names = starts.map(|i| match tokens[i + 2].kind {
             TokenKind::Comma => vec![tokens[i + 1].span, tokens[i + 3].span],
             _ => vec![tokens[i + 1].span],
@@ -6942,6 +7333,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
+            include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
@@ -7183,6 +7575,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
+            include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
@@ -7245,6 +7638,19 @@ pub(crate) mod tests {
         fast.flat_map(|l| l.body_blocks.iter().copied()).collect()
     }
 
+    /// The name of a compiled function in the words of the editor: `Pair.size` for `Pair[i64].Size@::size`, which is
+    /// from an `impl`, and `size` for `i64.Size@::size`, because a built-in type isn't declared anywhere.
+    fn as_written(name: &str) -> String {
+        let name = split_name(name).0;
+        let name = crate::names::without_impls(&name).unwrap_or(name);
+        let owner = |name: &str| name.split_once('.').map(|(owner, _)| owner.to_string());
+        let is_built_in = owner(&name).is_some_and(|owner| checker::is_builtin_type(&owner));
+        match name.split_once('.') {
+            Some((_, name)) if is_built_in => name.to_string(),
+            _ => name,
+        }
+    }
+
     /// Compares the calls in a program with the ones in the compiled program. Returns how many there
     /// are, and each difference that has no good reason.
     fn compare_called(src: &str) -> (usize, Vec<String>) {
@@ -7278,10 +7684,10 @@ pub(crate) mod tests {
                     ..
                 } = inst
                 {
-                    *here.entry(split_name(name).0).or_default() += 1;
+                    *here.entry(as_written(name)).or_default() += 1;
                 }
             }
-            let caller = split_name(&f.name).0;
+            let caller = as_written(&f.name);
             compiled.insert(caller.clone());
             for (callee, count) in here {
                 let most = real.entry((caller.clone(), callee)).or_default();
@@ -7799,6 +8205,7 @@ fn main() {
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
+            include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
@@ -8186,6 +8593,7 @@ fn main() {
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
+            include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),

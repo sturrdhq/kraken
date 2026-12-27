@@ -798,11 +798,16 @@ impl<'a> FnChecker<'a> {
                     return ExprInfo::error();
                 }
 
+                // `&mut "abc"` for a `&mut str`. The help makes a `str` of it, so its type is no second mistake.
+                let is_new_view = info.ty == Type::StrView && info.place.is_none();
+                let as_str = mutable && is_new_view && pointee_expected(inner, expected) == Some(&Type::Str);
+                if as_str {
+                    info.ty = Type::Str;
+                }
                 let pointee_flat = !self.registry.contains_borrow(&info.ty);
                 let (depth, write_depth, borrows) = if let Some(place) = &info.place {
                     if mutable && !place.mutable {
-                        let found = self.cannot_change(Change::Borrow, Some(place), span);
-                        self.report(found);
+                        self.cannot_borrow_mut(inner, Some(place), false, span);
                     }
 
                     self.check_place_not_locked(
@@ -835,7 +840,7 @@ impl<'a> FnChecker<'a> {
                     (d, wd, bs)
                 } else {
                     if mutable {
-                        self.error("cannot take `&mut` of a temporary value", span);
+                        self.cannot_borrow_mut(inner, None, as_str, span);
                     }
                     (self.block_depth + 1, usize::MAX, self.to_new_value(&info, mutable, span))
                 };
@@ -857,6 +862,16 @@ impl<'a> FnChecker<'a> {
                 }
             }
         }
+    }
+
+    /// The error for `&mut expr` at `span`, where `expr` can't change.
+    /// With `as_str`, it is a `&str` where a `&mut str` is wanted.
+    fn cannot_borrow_mut(&mut self, expr: &'a Expr, place: Option<&PlaceInfo>, as_str: bool, span: Span) {
+        let mut found = self.cannot_change(Change::Borrow, place, span);
+        if found.code == Some(CHANGED_TEMPORARY) {
+            found = found.with_some_help(self.name_it_first(expr, as_str, |name| format!("`&mut {name}`")));
+        }
+        self.report(found);
     }
 
     /// A comparison reads its left side in place after the right side has run (`j == eat(j)`),
@@ -1089,7 +1104,7 @@ impl<'a> FnChecker<'a> {
         let open = self.temp_count;
         let kept = self.if_let_variable(cond);
         // In `if let x = o { .. }`, `o` only moves if there is something in it.
-        let moved = kept.as_ref().and_then(|kept| kept.moved.clone());
+        let empty = kept.as_ref().and_then(|kept| kept.empty.clone());
         if kept.is_none() {
             let mut c = self.check_expr(cond, Some(&Type::Bool));
             self.needs_value(&mut c, cond);
@@ -1120,7 +1135,7 @@ impl<'a> FnChecker<'a> {
         self.skip_spans.pop();
         let after_then = self.snapshot_vars();
 
-        if let Some((id, var)) = moved {
+        if let Some((id, var)) = empty {
             snap[id] = var;
         }
         self.restore_vars(snap);
@@ -1179,10 +1194,7 @@ impl<'a> FnChecker<'a> {
             return None;
         };
         let annotated = ty.as_ref().map(|t| self.resolve_value_type(t));
-        let before = match &value.kind {
-            ExprKind::Ident(name) => self.lookup_var(name).map(|id| (id, self.vars[id].clone())),
-            _ => None,
-        };
+        let empty = self.empty_variable(value);
         let (mut info, _, is_right) = self.unwrap_else_scrutinee_with_err(value, Unwrap::If(name), annotated.as_ref(), cond.span);
         let ty = match &annotated {
             Some(wanted) if is_right => self.check_assignable_type(wanted, &mut info, value.span),
@@ -1191,7 +1203,18 @@ impl<'a> FnChecker<'a> {
             None => Type::Error,
         };
         self.consume_value(&info, value.span);
-        Some(IfLet { name, mutable: *mutable, ty, value, info, moved: before })
+        Some(IfLet { name, mutable: *mutable, ty, value, info, empty })
+    }
+
+    /// If `value` is a variable with a `T?`: that variable as it is after the `else` of `value else ..`. It is `none`
+    /// there, so nothing was taken out of it, and it holds no pointers.
+    fn empty_variable(&self, value: &Expr) -> Option<(VarId, VarInfo)> {
+        let ExprKind::Ident(name) = &value.kind else {
+            return None;
+        };
+        let id = self.lookup_var(name)?;
+        let is_optional = matches!(self.vars[id].ty, Type::Optional(_));
+        is_optional.then(|| (id, VarInfo { holds_borrows: Vec::new(), ..self.vars[id].clone() }))
     }
 
     /// Checks the first block of `if let x = value { .. }`, with `x` in it.
@@ -1273,31 +1296,25 @@ impl<'a> FnChecker<'a> {
 
         // Matching an owned enum by value that binds any non-copy payload field moves the enum.
         let mut moved_scrutinee = false;
-        let mut left_to_close = Vec::new();
+        // Which arms leave the value where it is, because they take nothing out of it, and what they leave.
+        let mut leaves: Vec<Option<Left>> = arms.iter().map(|_| None).collect();
         if let Some(ename) = &enum_name
             && borrowed_mut.is_none()
             && let Some(edef) = self.registry.enums.get(ename)
         {
-            let moves_non_copy = arms.iter().flat_map(WhenArm::patterns).any(|p| match p {
-                Pattern::Variant { name, bindings, .. } if !bindings.is_empty() => edef
-                    .variants
-                    .iter()
-                    .find(|v| v.name == name.name)
-                    .is_some_and(|v| {
-                        v.fields
-                            .iter()
-                            .any(|(_, fty, _)| !self.registry.is_auto_copy(fty))
-                    }),
-                _ => false,
-            });
-            if moves_non_copy {
-                // A `_` arm takes nothing out of the value, so all of it closes after the arm.
-                let named = |variant: &str| {
-                    let is_it = |p: &Pattern| matches!(p, Pattern::Variant { name, .. } if name.name == variant);
-                    arms.iter().flat_map(WhenArm::patterns).any(is_it)
-                };
-                let left = edef.variants.iter().filter(|v| !named(&v.name)).flat_map(|v| &v.fields);
-                left_to_close = self.that_use_pointers_to_close(left.map(|(_, ty, _)| ty));
+            leaves = arms.iter().enumerate().map(|(i, arm)| self.left_by(arm, &arms[..i], edef)).collect();
+            if leaves.iter().any(Option::is_none) {
+                let place = scr_info.place.as_ref().filter(|place| !place.through_ref);
+                let kept = place.and_then(|place| place.root).map(|root| (root, self.vars[root].clone()));
+                for left in leaves.iter_mut().flatten() {
+                    left.variable.clone_from(&kept);
+                    if left.holds_nothing
+                        && scr_info.place.as_ref().is_some_and(|place| place.kind == PlaceKind::DirectVar)
+                        && let Some((_, var)) = &mut left.variable
+                    {
+                        var.holds_borrows.clear();
+                    }
+                }
                 self.keep_temp(&mut scr_info);
                 self.consume_value(&scr_info, scrutinee.span);
                 moved_scrutinee = true;
@@ -1321,23 +1338,28 @@ impl<'a> FnChecker<'a> {
         let mut arm_states: Vec<(Vec<VarInfo>, bool)> = Vec::new();
         let mut merged_info: Option<ExprInfo> = None;
 
-        for arm in arms {
+        for (arm, left) in arms.iter().zip(&leaves) {
             self.restore_vars(snap.clone());
             self.push_scope();
             let first_var = self.vars.len();
             let open = self.temp_count;
+            if moved_scrutinee && let Some(left) = left {
+                match &left.variable {
+                    Some((id, var)) => self.vars[*id] = var.clone(),
+                    None if left.closing.is_empty() => {}
+                    // A new value closes after the arm.
+                    None => {
+                        let types = left.closing.clone();
+                        self.close_later(ClosingValue { types, ..ClosingValue::new(&scr_info) });
+                    }
+                }
+            }
             self.check_pattern_names(arm);
 
             for (side, pattern) in arm.patterns().enumerate() {
                 match pattern {
                     Pattern::Wildcard(_) => {
                         has_wildcard = true;
-                        if !left_to_close.is_empty() {
-                            self.close_later(ClosingValue {
-                                types: left_to_close.clone(),
-                                ..ClosingValue::new(&scr_info)
-                            });
-                        }
                     }
                     Pattern::Literal {
                         neg,
@@ -1428,7 +1450,10 @@ impl<'a> FnChecker<'a> {
                                             format!("`{ename}.{}` has {fields}, found {}", name.name, bindings.len());
                                         self.report(Diagnostic::error(message, *pspan).with_code("field-count"));
                                     } else {
-                                        for (b, (_, fty, _)) in bindings.iter().zip(&vdef.fields) {
+                                        // An arm that leaves the value where it is needs no variable for `_`.
+                                        let named = |b: &Ident| left.is_none() || b.name != "_";
+                                        let fields = bindings.iter().zip(&vdef.fields);
+                                        for (b, (_, fty, _)) in fields.filter(|(b, _)| named(b)) {
                                             let is_copy = match borrowed_mut {
                                                 Some(true) => false,
                                                 Some(false) => self.copies_item(fty, b.span),
@@ -1660,8 +1685,10 @@ impl<'a> FnChecker<'a> {
             self.report(found);
         }
 
-        if !left_to_close.is_empty() && has_wildcard {
-            self.close_later(ClosingValue { types: left_to_close, ..ClosingValue::new(&scr_info) });
+        let left = leaves.iter().flatten().filter(|left| moved_scrutinee && left.variable.is_none());
+        let types: Vec<Type> = left.flat_map(|left| &left.closing).cloned().collect();
+        if !types.is_empty() {
+            self.close_later(ClosingValue { types, ..ClosingValue::new(&scr_info) });
         }
 
         let all_diverge = arm_states.iter().all(|(_, d)| *d);
@@ -1675,6 +1702,32 @@ impl<'a> FnChecker<'a> {
         } else {
             ExprInfo::void()
         }
+    }
+
+    /// What `arm`, which comes after the arms `before`, leaves in an enum that is matched by value. `None` if it takes
+    /// something out of it.
+    fn left_by(&self, arm: &WhenArm, before: &[WhenArm], edef: &EnumDef) -> Option<Left> {
+        let variant = |name: &str| edef.variants.iter().find(|v| v.name == name);
+        let field_moves = |name: &str, i: usize| {
+            variant(name).and_then(|v| v.fields.get(i)).is_some_and(|(_, ty, _)| !self.registry.is_auto_copy(ty))
+        };
+        if arm.takes(field_moves) {
+            return None;
+        }
+        let in_pattern = |p: &Pattern, name: &str| matches!(p, Pattern::Variant { name: n, .. } if n.name == name);
+        let has_wildcard = arm.patterns().any(|p| matches!(p, Pattern::Wildcard(_)));
+        // A `_` stands for every variant that no arm before it names.
+        let is_here = |name: &str| {
+            arm.patterns().any(|p| in_pattern(p, name))
+                || has_wildcard && !before.iter().flat_map(WhenArm::patterns).any(|p| in_pattern(p, name))
+        };
+        let left = edef.variants.iter().filter(|v| is_here(&v.name)).flat_map(|v| &v.fields).map(|(_, ty, _)| ty);
+        let left: Vec<&Type> = left.collect();
+        Some(Left {
+            variable: None,
+            holds_nothing: !left.iter().any(|ty| self.registry.contains_borrow(ty)),
+            closing: self.that_use_pointers_to_close(left),
+        })
     }
 
     /// Every side of `A(n) | B(n)` has to set the same variables, and each of them once.
@@ -1761,6 +1814,13 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        // `int.area`, from an `impl` for a built-in type
+        if let Some(owner) = self.built_in_named(object).filter(|owner| !is_built_in_member(owner, &field.name))
+            && let Some(function) = self.check_member_value(&owner, field, None, expected)
+        {
+            self.findings.names.insert(object.span, owner);
+            return function;
+        }
         // 1. Numeric type constants & unit enum variants
         let type_name = match (self.named_type(object), &object.kind) {
             (Some(Named::Type(name)), _) => Some(name),
@@ -1786,11 +1846,11 @@ impl<'a> FnChecker<'a> {
         if let Some(type_name) = &type_name {
             if let Some(it) = IntType::from_name(type_name) {
                 return match field.name.as_str() {
-                    "min" | "max" => ExprInfo::primitive(Type::Int(it)),
+                    name if IntType::CONSTANTS.contains(&name) => ExprInfo::primitive(Type::Int(it)),
                     _ => {
                         let message = format!("integer type `{type_name}` has no constant `{}`", field.name);
                         let found = Diagnostic::error(message, field.span).with_code("no-such-member");
-                        let known = ["min", "max"].map(|name| (name, Span::default()));
+                        let known = IntType::CONSTANTS.map(|name| (name, Span::default()));
                         self.report(or_similar(found, &field.name, known, ""));
                         ExprInfo::error()
                     }
@@ -1798,11 +1858,11 @@ impl<'a> FnChecker<'a> {
             }
             if let Some(ft) = FloatType::from_name(type_name) {
                 return match field.name.as_str() {
-                    "min" | "max" | "inf" | "nan" => ExprInfo::primitive(Type::Float(ft)),
+                    name if FloatType::CONSTANTS.contains(&name) => ExprInfo::primitive(Type::Float(ft)),
                     _ => {
                         let message = format!("float type `{type_name}` has no constant `{}`", field.name);
                         let found = Diagnostic::error(message, field.span).with_code("no-such-member");
-                        let known = ["min", "max", "inf", "nan"].map(|name| (name, Span::default()));
+                        let known = FloatType::CONSTANTS.map(|name| (name, Span::default()));
                         self.report(or_similar(found, &field.name, known, ""));
                         ExprInfo::error()
                     }
@@ -2292,6 +2352,7 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        let empty = self.empty_variable(inner).filter(|(id, _)| reads(fallback, &self.vars[*id].name));
         let (unwrapped, _, unwrap_ok) = self.unwrap_else_scrutinee_with_err(inner, Unwrap::Else { has_name: false }, expected, span);
         if !unwrap_ok {
             let _ = self.check_expr(fallback, expected);
@@ -2304,6 +2365,9 @@ impl<'a> FnChecker<'a> {
             expected
         };
         let fb = self.check_sometimes(|me| {
+            if let Some((id, var)) = empty {
+                me.vars[id] = var;
+            }
             let mut fb = me.check_expr(fallback, fb_expected);
             me.reject_unhandled_fallible(&fb.ty, fallback);
             me.check_assignable_type(&unwrapped.ty, &mut fb, fallback.span);
@@ -2334,6 +2398,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         let has_binding = binding.is_some();
+        let empty = self.empty_variable(inner);
         let (unwrapped, err_meta, ok) =
             self.unwrap_else_scrutinee_with_err(inner, Unwrap::Else { has_name: has_binding }, expected, span);
         if !ok {
@@ -2347,6 +2412,9 @@ impl<'a> FnChecker<'a> {
         }
 
         let snap = self.snapshot_vars();
+        if let Some((id, var)) = empty {
+            self.vars[id] = var;
+        }
         let of_let = self.let_else.filter(|(at, _)| *at == block.span);
         let closed = of_let.map(|(_, first)| {
             let open = self.open_temps.clone();
@@ -2448,7 +2516,9 @@ impl<'a> FnChecker<'a> {
                 self.copies_item(opt_inner, inner.span);
                 let whole = self.findings.open_sites.contains(&inner.span);
                 if let Some(p) = &pinfo.place {
-                    if !p.mutable {
+                    if p.is_temporary() {
+                        self.cannot_borrow_mut(place_expr, Some(p), false, inner.span);
+                    } else if !p.mutable {
                         let found = self.cannot_change(Change::Borrow, Some(p), inner.span);
                         self.report(found.with_code("read-only-borrow"));
                     }
@@ -2472,7 +2542,7 @@ impl<'a> FnChecker<'a> {
                     };
                     (d, p.write_depth, bs)
                 } else {
-                    self.error("cannot take `&mut` of a temporary value", inner.span);
+                    self.cannot_borrow_mut(place_expr, None, false, inner.span);
                     (self.block_depth + 1, usize::MAX, pinfo.borrowed_vars.clone())
                 };
                 return (
@@ -2657,8 +2727,18 @@ struct IfLet<'a> {
     ty: Type,
     value: &'a Expr,
     info: ExprInfo,
-    /// If `value` is a variable: that variable as it was before.
-    moved: Option<(VarId, VarInfo)>,
+    /// If `value` is a variable: that variable in the `else`.
+    empty: Option<(VarId, VarInfo)>,
+}
+
+/// What an arm of a `when` leaves in the value that it is over.
+struct Left {
+    /// The variable that the value is in, as it was before the `when`.
+    variable: Option<(VarId, VarInfo)>,
+    /// True if no pointer can be in there.
+    holds_nothing: bool,
+    /// The types in there with values that use their pointers when they close.
+    closing: Vec<Type>,
 }
 
 /// False if working out `expr`, which gives a `bool`, only reads variables.

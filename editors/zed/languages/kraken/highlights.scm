@@ -24,6 +24,9 @@
 (enum
   name: (identifier) @type)
 
+(trait
+  name: (identifier) @type)
+
 (type_parameters
   (identifier) @type)
 
@@ -167,6 +170,7 @@
   "for"
   "from"
   "if"
+  "impl"
   "import"
   "in"
   "let"
@@ -175,6 +179,7 @@
   "return"
   "struct"
   "test"
+  "trait"
   "try"
   "when"
   "while"

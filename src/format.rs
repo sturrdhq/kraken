@@ -812,6 +812,8 @@ impl<'a> Printer<'a> {
                 Item::Const(c) => self.const_decl(c),
                 Item::Test(t) => self.test_decl(t),
                 Item::Extern(block) => self.extern_decl(block),
+                Item::Trait(t) => self.trait_decl(t),
+                Item::Impl(i) => self.impl_decl(i),
             });
         }
         docs.push(self.drop_separators());
@@ -933,6 +935,36 @@ impl<'a> Printer<'a> {
         concat(docs)
     }
 
+    fn trait_decl(&mut self, t: &TraitDecl) -> Doc {
+        let head = concat(vec![
+            self.public(t.is_pub),
+            self.tok(),
+            text(" "),
+            self.tok(),
+            text(" "),
+        ]);
+        let one_line = t.functions.len() == 1;
+        concat(vec![
+            head,
+            self.lines_in_braces(t.functions.len(), one_line, &[], |p, i| {
+                p.fn_head(&t.functions[i])
+            }),
+        ])
+    }
+
+    fn impl_decl(&mut self, i: &ImplDecl) -> Doc {
+        let mut docs = Vec::new();
+        for ty in [&i.of_trait, &i.ty] {
+            // `impl` or `for`
+            docs.push(self.tok());
+            docs.push(text(" "));
+            docs.push(self.type_expr(ty));
+            docs.push(text(" "));
+        }
+        docs.push(self.fields_in_braces(0, &i.functions, |_, _| Doc::Nil));
+        concat(docs)
+    }
+
     fn struct_decl(&mut self, s: &StructDecl) -> Doc {
         let head = concat(vec![
             self.public(s.is_pub),
@@ -984,9 +1016,20 @@ impl<'a> Printer<'a> {
         &mut self,
         count: usize,
         methods: &[FnDecl],
+        field: impl FnMut(&mut Self, usize) -> Doc,
+    ) -> Doc {
+        self.lines_in_braces(count, methods.is_empty(), methods, field)
+    }
+
+    /// The same, where `can_be_one_line` says if everything can stay on one line.
+    fn lines_in_braces(
+        &mut self,
+        count: usize,
+        can_be_one_line: bool,
+        methods: &[FnDecl],
         mut field: impl FnMut(&mut Self, usize) -> Doc,
     ) -> Doc {
-        let one_line = methods.is_empty() && self.braces_on_one_line(self.cur);
+        let one_line = can_be_one_line && self.braces_on_one_line(self.cur);
         if count == 0 && self.is_empty_pair() {
             return self.empty_pair();
         }
@@ -2155,6 +2198,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
+            include_str!("../tests/programs/traits_run.txt"),
         ];
         for (name, src, _) in files.into_iter().flat_map(crate::checker::tests::programs) {
             assert_eq!(fmt(&src).trim_end(), src, "{name}");
@@ -2359,6 +2403,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
+            include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
@@ -2564,6 +2609,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
+            include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);

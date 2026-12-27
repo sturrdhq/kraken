@@ -120,6 +120,9 @@ class Version:
         fs, self.ends = functions(t); fs = [f for f in fs if r.random() < share and not (methods and (f.owner or f.type in PLAIN)) and (methods or not f.of_field)]
         self.moved = {f.name: (f, f'Zt{i}', f.name) for i, f in enumerate(fs)}; self.groups = {f'Zt{i}': [f] for i, f in enumerate(fs)}; self.wrong = []; self.many = 0
         if not methods and not wrong: self.group([f for f in fs if shared is None or f.end <= shared])
+        # Most functions have only one parameter after `self`. So in half of the wrong versions there are more of them, in the trait and in the `impl`.
+        for f in fs if wrong else []:
+            for k in range(r.choice([0, 0, 1, 2])): f.rest.insert(r.randint(0, len(f.rest)), f'zp{k}: ' + r.choice(['int', '&[int]', '&mut [int]', '&str', '&mut str', '[char]', '&mut int']))
         # A `&str` is a type of its own and not a pointer to a `str`, so it doesn't fit in a `&T`.
         self.limited = {self.moved[f.name][1:]: f for f in fs if r.random() < limits and f.type != 'str'} if limits and not methods else {}
         cut = sorted((f.start, f.end, f) for f in fs); blocks = collections.defaultdict(list); self.names = {f.name for f in fs} | {n for _, _, n in self.moved.values()} | {f'zl_{n}' for _, n in self.limited}
@@ -227,7 +230,7 @@ class Version:
 
     def mistake(self, f, name):
         """The signature for the trait, with something that doesn't fit the `impl`."""
-        r = self.r; kind = f.self_.split(' from ')[0]; kinds = ['self', '&self', '&mut self']; self.wrong.append(f); ret = re.match(r'-> (.*?)(?= from | fails |$)', f.after); s = f.signature(name); w = r.randrange(7)
+        r = self.r; kind = f.self_.split(' from ')[0]; kinds = ['self', '&self', '&mut self']; self.wrong.append(f); ret = re.match(r'-> (.*?)(?= from | fails |$)', f.after); s = f.signature(name); w = r.randrange(11)
         end = f' {f.after}' if f.after else ''; ps = ', '.join([f.self_, *f.rest])
         if w == 0: how, s = 'self', f'fn {name}({", ".join([r.choice([k for k in kinds if k != kind]), *(re.sub(" from .*", "", x) for x in f.rest)])})' + re.sub(r' from (?:(?! fails ).)*', '', end)
         elif w == 1: how, s = 'one more', f'fn {name}({ps}, zq: int){end}'
@@ -235,7 +238,18 @@ class Version:
         elif w == 3: how, s = 'other result', f'fn {name}({ps}) -> [char]' if not ret or ret[1] != '[char]' else f'fn {name}({ps})'
         elif w == 4: how, s = 'other error', f'fn {name}({ps})' + (re.sub(r' fails .*', '', end) if ' fails ' in end else f'{end} fails [char]')
         elif w == 5: how, s = 'too many', f'{s}; fn zq_{name}(&self)'
-        else: how, s = 'too few', f'fn zq_{name}(&self)'
+        elif w == 6: how, s = 'too few', f'fn zq_{name}(&self)'
+        else:
+            # Another type for any parameter or for the result. Mostly only `&` for `&mut`, or the other way round.
+            k = r.randrange(-1 if ret else 0, len(f.rest)) if f.rest or ret else None; types = [x.split(': ', 1) for x in f.rest]; pure = lambda x: re.sub(r' from (?:(?! fails ).)*', '', x)
+            if k is None: how, s = 'one more', f'fn {name}({ps}, zq: int){end}'
+            else:
+                old = ret[1] if k == -1 else types[k][1].split(' from ')[0]; m = re.match(r'&(mut )?(.*)$', old)
+                if m and r.random() < .8: new = f'&{"" if m[1] else "mut "}{m[2]}'; keep = lambda x: x
+                else: new = r.choice([x for x in ('[char]', 'bool', '&[char]', 'char') if x != old]); keep = pure
+                how = f'`{new}` for `{old}` in {"the result" if k == -1 else f"parameter {k + 1}"}'
+                rest = [keep(x if j != k else f'{types[k][0]}: {new}{types[k][1][len(old):]}') for j, x in enumerate(f.rest)]
+                s = f'fn {name}({", ".join([keep(f.self_), *rest])})' + keep(end if k != -1 else f' -> {new}{f.after[3 + len(old):]}')
         f.how = how; return s
 
 
@@ -253,7 +267,8 @@ def answer(K, f, text, names):
 
 def plain(message, names):
     """Without the names of functions, traits and `self`, which are others in each version, and without the kind of use: a `&mut` in front of
-    the point isn't written."""
+    the point isn't written. A second borrow in the same call has a text of its own."""
+    message = re.sub(r'^cannot borrow (`.*?`) more than once in the same call when one borrow is `&mut`$', r'cannot use \1 while it is borrowed', message)
     message = re.sub(r'^cannot (?:use|move|mutate|borrow|mutably borrow) (`.*?`) while it is (?:mutably )?borrowed$', r'cannot use \1 while it is borrowed', message)
     return re.sub(r'`(?:Zt\d+\.)?(\w+)(\(\))?`', lambda m: '`_`' if m[1] in names else m[0], re.sub(r'\b(?:self|zme)\b', '_', message))
 
@@ -332,7 +347,7 @@ def one(K, D, seed, source, methods):
         places = {v.at(l, c) for l, c, _ in got}
         for x in v.wrong:
             a = v.t.count('\n', 0, x.start) + 1
-            if a in places or a + 1 in places and x.owner: n['wrong'] += 1
+            if a in places or a + 1 in places and x.owner: n['wrong'] += 1; n['wrong: ' + re.sub(r'`.*?`', '`..`', x.how)] += 1
             else: bad.append(f'{seed} ACCEPTED an `impl` that doesn\'t fit ({x.how}): `{x.name}` in {g}')
     if not bad: os.remove(f + '.kr')
     return n, bad, seen
@@ -346,4 +361,6 @@ if __name__ == '__main__':
     for b in bad: print(b)
     if '-v' in sys.argv:
         for w, k in collections.Counter(w for _, _, ws in results for w in ws).most_common(): print(k, *w)
+        for w, k in sorted(n.items()):
+            if w.startswith('wrong: '): print(k, w)
     print(f'{n["ran"]} of {n["functions"]} programs run the same with traits, {n["refused"]} have the same errors; {n["moved"]} functions in traits, {n["together"]} times several together, {n["limited"]} through a `[T: ..]`, {n["wrong"]} wrong `impl`s refused; {len(bad)} problems')

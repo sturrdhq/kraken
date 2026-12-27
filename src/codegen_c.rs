@@ -104,18 +104,23 @@ pub(crate) fn emit_c_sharded(
 }
 
 pub(crate) fn is_std_runtime_fn_name(name: &str) -> bool {
-    name.starts_with("std/os::")
-        || name.starts_with("std/clock::")
-        || name.starts_with("std/math::")
-        || name.starts_with("std/fs::")
-        || name.starts_with("std/exec::")
-        || name.starts_with("std/net::")
-        || name.starts_with("std/sqlite::")
-        || name.starts_with("std/sync::")
-        || name.starts_with("std/tls::")
-        || name.starts_with("std/compress::")
-        || name.starts_with("std/encoding::")
-        || name.starts_with("std/hash::")
+    let module = crate::names::module_of(name).strip_prefix("std/");
+    matches!(
+        module,
+        Some(
+            "os" | "clock"
+                | "math"
+                | "fs"
+                | "exec"
+                | "net"
+                | "sqlite"
+                | "sync"
+                | "tls"
+                | "compress"
+                | "encoding"
+                | "hash"
+        )
+    )
 }
 
 fn fnv1a_128_update(h: &mut u128, bytes: &[u8]) {
@@ -285,9 +290,7 @@ pub fn compile_c(
     let mut cmd = Command::new("clang");
     cmd.args(c_flags(werror));
     if release {
-        // `-fno-math-errno`: Kraken never inspects C `errno` after libm calls, so Clang can emit
-        // single hardware instructions (`fsqrt`, `frint*`).
-        cmd.arg("-O3").arg("-fno-math-errno");
+        cmd.args(parallel_build::FAST);
     } else {
         cmd.arg("-O0").arg("-g");
     }
@@ -13899,6 +13902,11 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     }
 
     #[test]
+    fn traits_run() {
+        run_programs(include_str!("../tests/programs/traits_run.txt"), 8);
+    }
+
+    #[test]
     fn slices_run() {
         run_programs(include_str!("../tests/programs/slices_run.txt"), 8);
     }
@@ -13918,7 +13926,8 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     fn modules_run() {
         let mut all = checker::tests::programs(include_str!("../tests/programs/modules_run.txt"));
         all.extend(checker::tests::programs(include_str!("../tests/programs/loops_modules_run.txt")));
-        assert!(all.len() > 16);
+        all.extend(checker::tests::programs(include_str!("../tests/programs/traits_modules_run.txt")));
+        assert!(all.len() > 23);
         let run = |(name, src, want): &(&str, String, String)| {
             let project = crate::modules::tests::project_in(src);
             let mistakes: Vec<_> = project.errors().collect();

@@ -51,6 +51,12 @@ def program(r, i):
     for p, v in r.sample([('One({})', a), ('Two({}, _)', b), ('Three({})', c)], r.choice([1, 1, 2, 3])): v = hide(v); arms.append((p.format(v), [v] if v != '_' else []))
     if r.random() < .3: arms.append(('Not', []))
     if len(arms) < 4: arms.append(('_', []))
+    if r.random() < .3:
+        # A text or a number, with every arm once, also what a new arm asks for.
+        texts = r.random() < .7; names = ['"one"', '"two"', '"three"'] if texts else ['1', '2 | 3', '4']; some = r.sample(names, r.randint(1, 3)) + ['_']; k = iter(range(100, 200)); v = f'n{next(n)}'
+        loop = f'for {v} in ' + ('["two", "zd", "one", "four", "three"]' if texts else '[2, 60, 1, 7, 4, 3]') + ' {'
+        body = [loop, f'    print(when {v} {{ {" ".join(f"{p} {{ {next(k)} }}" for p in some)} }})', f'    when {v} {{'] + [f'        {p} {{ {"; ".join([f"print({next(k)})", *does([], 2)])} }}' for p in some] + ['    }', '}'] + does([], 2)
+        return f'fn go_{i}() {{\n' + ''.join(f'    {l}\n' for l in ['let mut text = long(1)', 'let mut more = long(2)', f'let mut w = {value()}', *body]) + '}\n'
     how = r.choice(['w'] * 5 + ['&w', '&mut w', value()]); body = [f'when {how} {{'] + [f'    {p} {{ {"; ".join(does(names, 3))} }}' for p, names in arms] + ['}'] + does([], 2)
     if r.random() < .3: body = ['for _ in 0..2 {'] + ['    ' + l for l in body] + ['}']
     joined = '\n'.join(body); lists = [f'let mut {x}: [{t}] = []' for x, t in (('kept', '&str'), ('tags', 'Tag')) if x + '.' in joined]
@@ -67,6 +73,15 @@ def skip(t, i):
     if t[i] == '"': return after_text(t, i)[0]
     if m := re.compile(r"'(?:\\.|[^'\\])'|//.*").match(t, i): return m.end()
     return i + 1
+
+
+def last(t, i, end):
+    """The last statement of a body: what stands after the last `;` or new line outside of all brackets."""
+    s = i
+    while i < end:
+        if t[i] in ';\n': i += 1; s = i if t[i:end].strip() else s
+        else: i = skip(t, i)
+    return t[s:end].strip()
 
 
 def whens(t):
@@ -146,9 +161,11 @@ class Dead(Version):
         plain = [x for x, p in zip(arms, patterns) if not NAME.search(re.sub(r'"(?:\\.|[^"\\])*"|\b(?:none|true|false)\b', '', p))]
         if '_' not in patterns: return '_ at the end', [('_', '', r.choice(plain))] if plain else []
         rest = arms[patterns.index('_')]; seen = {w for p in patterns for w in re.findall(r'\b[A-Z]\w*', p)}
-        gives = [x for _, b, e in arms if (x := t[b + 1:e].strip()) and not x.endswith((';', '}')) and not re.search(r'(?:^|[;\n]) *(?:let |return\b|break\b|continue\b|print\(|[\w.*()]+ = |[\w.]+\.push\()[^;\n]*$', x)]
-        # The other arms can give a variable its value back. Then an empty one would need another error after this `when`.
-        if not gives and not re.search(r'[^=!<>]=(?![=>])', re.sub(r'\blet (?:mut )?\w+(?:: [^=]*)? =', '', t[rest[1] + 1:rest[2]])) and r.random() < .6: rest = None
+        gives = [x for _, b, e in arms if (x := last(t, b + 1, e)) and not x.endswith((';', '}')) and not re.match(r'(?:let |return\b|break\b|continue\b|print\(|[\w.*()]+ = |[\w.]+\.push\()[^;\n]*$', x)]
+        # The other arms can give a variable its value back, or leave. Then an empty one would need another error after this `when`.
+        if not gives and not re.search(r'\b(return|break|continue)\b', t[rest[1]:rest[2]]) and not re.search(r'[^=!<>]=(?![=>])', re.sub(r'\blet (?:mut )?\w+(?:: [^=]*)? =', '', t[rest[1] + 1:rest[2]])) and r.random() < .6: rest = None
+        # What another arm does, so the output tells which one ran. Not for an enum: in the arm of another variant, more can be borrowed.
+        elif re.match(r'["\d-]', patterns[0]) and r.random() < .5: rest = r.choice(plain)
         if seen and r.random() < .8:
             # The last enum before this place that has all of them.
             fits = [vs for at, vs in enums if seen <= set(vs) and at < arms[0][0]]; free = [(v, n) for v, n in (fits[-1] if fits else {}).items() if v not in seen]; out = []; took = False
@@ -161,18 +178,24 @@ class Dead(Version):
         return 'a second _', [('_', '', rest)]
 
 
+def errors(K, path, text):
+    """An empty new arm moves nothing. So what "was already moved" without it only "may have already been moved"."""
+    got, wrong = answer(K, path, text, ())
+    return [(l, c, m.replace('was already moved', 'may have already been moved')) for l, c, m in got], wrong
+
+
 def one(K, D, seed, source):
     r = random.Random(f'{seed} {source}'); n = collections.Counter(); bad = []; seen = []; _, programs = base(source, r); t, programs = base(source, r, None, {i: loosen(p, r) for i, p in programs.items()}); f = f'{D}/{seed}_{source}'; of = owners(t)
-    first, wrong = answer(K, f + '.kr', t, ()); n['functions'] = len(programs)
+    first, wrong = errors(K, f + '.kr', t); n['functions'] = len(programs)
     if wrong: return n, [f'{seed} {wrong}'], seen
     refused = {int(m[1]) for l, _, _ in first if (m := re.search(r'_(\d+)$', of[l] or ''))}; n['refused'] = len(refused)
     if lost := [(l, m) for l, _, m in first if not re.search(r'_\d+$', of[l] or '')]: return n, [f'{seed} STUCK, line {lost[0][0]} of {f}.kr is in no program, and it has "{lost[0][1]}"'], seen
-    want = {(l, m) for l, _, m in first}
+    wrong_ones = {of[l] for l, _, _ in first}; want = {(l, m) for l, _, m in first if not m.endswith('is not exhaustive')}   # a new `_` repairs that
     for k in range(VERSIONS):
-        v = Dead(t, r, [1, .3, .6][k % 3]); g = f'{f}_{k}.kr'; got, wrong = answer(K, g, v.text, ()); n.update({f'arm {k}': c for k, c in v.kinds.items()}); n['arms'] += sum(v.kinds.values())
+        v = Dead(t, r, [1, .3, .6][k % 3]); g = f'{f}_{k}.kr'; got, wrong = errors(K, g, v.text); n.update({f'arm {k}': c for k, c in v.kinds.items()}); n['arms'] += sum(v.kinds.values())
         if wrong: bad.append(f'{seed} {wrong}'); continue
         inside = {(v.at(l, c), m): l for l, c, m in got if v.is_new(l, c)}; got = {(v.at(l, c), m): l for l, c, m in got if not v.is_new(l, c)}; got.update((x, l) for x, l in inside.items() if x not in want)
-        got = {x: l for x, l in got.items() if x in want or of[x[0]] not in {of[l] for l, _ in want}}   # one more error in a wrong program is fine
+        got = {x: l for x, l in got.items() if x in want or of[x[0]] not in wrong_ones}   # one more error in a wrong program is fine
         if want == set(got): os.remove(g); continue
         l, m = min(want ^ set(got)); seen.append((source, m)); bad.append(f'{seed} ANOTHER ANSWER for {of[l]}, line {l} of {f}.kr' + (f' and line {got[l, m]} of {g}: only the second' if (l, m) in got else f': only it, and not {g},') + f' has "{m}"')
     good = [i for i in programs if i not in refused]

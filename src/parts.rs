@@ -22,6 +22,11 @@ impl MovedParts {
         *self.of_local.entry(local).or_default().entry(path).or_insert_with(new_flag)
     }
 
+    /// The flag for `path` in `local`, if that field moves somewhere.
+    pub fn known_flag(&self, local: LocalId, path: &[String]) -> Option<LocalId> {
+        self.of_local.get(&local)?.get(path).copied()
+    }
+
     /// Changes the finished code of a function so that only what is left of each value is freed.
     pub fn split_drops(&self, registry: &TypeRegistry, types: impl Fn(LocalId) -> Type, blocks: &mut [IrBlock]) {
         if self.of_local.is_empty() {

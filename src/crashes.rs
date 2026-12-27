@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::ir::{BlockId, DropPart, IrCallee, IrConst, IrFunction, IrInst, IrModule, IrPlace, IrTerm, LocalId};
+use crate::names::module_of;
 use crate::types::{ListOp, Type, TypeRegistry};
 
 /// Modules of the library whose functions are written in C. Their bodies in Kraken are empty.
@@ -51,8 +52,8 @@ fn template_of<'a>(registry: &'a TypeRegistry, name: &'a str) -> &'a str {
 }
 
 fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
-    let module = template_of(registry, name).strip_prefix("std/").and_then(|rest| rest.split_once("::"));
-    module.is_some_and(|(module, _)| IN_C.contains(&module))
+    let module = module_of(template_of(registry, name)).strip_prefix("std/");
+    module.is_some_and(|module| IN_C.contains(&module))
 }
 
 impl<'a> Crashes<'a> {

@@ -24,6 +24,7 @@ mod library;
 mod lists;
 mod stmts;
 mod temporary;
+mod traits;
 mod uses;
 mod wording;
 #[cfg(test)]
@@ -36,10 +37,12 @@ pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
+use temporary::CHANGED_TEMPORARY;
+pub use uses::{block_reads, reads};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of,
-    listed, or_similar, short, takes_no_self, takes_self,
+    is_built_in_member, listed, or_similar, short, takes_no_self, takes_self,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
@@ -57,8 +60,11 @@ pub fn check(program: &Program) -> Result<TypeRegistry, Vec<Diagnostic>> {
 /// Checks a program and returns both the collected type registry and any diagnostics.
 /// Its imports must be resolved already, as `Project::check` does.
 pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>) {
+    let named = traits::with_names(program);
     let mut checker = ProgramChecker::default();
-    checker.check_program(program);
+    checker.check_program(named.as_ref().unwrap_or(program));
+    checker.drop_lost_calls();
+    checker.diagnostics.iter_mut().for_each(traits::show_names);
     drop_consequences(&mut checker.diagnostics);
     (checker.registry, checker.diagnostics)
 }

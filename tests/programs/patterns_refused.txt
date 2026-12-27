@@ -143,7 +143,7 @@ fn f(e: E) {
 }
 
 fn main() {}
-//> `e` was already moved
+//> `e` may have already been moved
 === kept_for_too_long
 struct Log {
     name: str
@@ -187,3 +187,196 @@ fn main() {
     }
 }
 //> cannot reassign `a` while it is borrowed
+=== changed_while_the_value_that_stays_still_closes
+struct Ends {
+    text: &mut str
+
+    auto fn close(self) { self.text.push('.') }
+}
+
+enum Way2 {
+    One(a: Ends)
+    Two(a: Ends, k: int)
+    Not
+}
+
+fn main() {
+    let mut text = str("a text for the heap, long enough")
+    let w = Way2.Two(Ends(text: &mut text), 5)
+    when w {
+        One(a) { print(a.text) }
+        _ { print("other") }
+    }
+    text = str("new")
+}
+//> cannot reassign `text` while it is mutably borrowed
+=== moved_twice_in_an_arm
+struct Note {
+    text: str
+
+    auto fn close(self) { print("close", self.text) }
+}
+
+enum Way {
+    One(a: Note)
+    Two(a: Note, k: int)
+    Not
+}
+
+fn note(n: int) -> Note { return Note(text: f"note {n}, a text for the heap") }
+
+fn show(w: &Way) -> usize {
+    when w {
+        One(a) | Two(a, _) { return a.text.len() }
+        Not { return 0 }
+    }
+}
+
+fn main() {
+    let w = Way.One(note(1))
+    when w {
+        One(a) { print(a.text) }
+        _ {
+            let one = w
+            let two = w
+            print(show(&one), show(&two))
+        }
+    }
+}
+//> `w` was already moved
+=== taken_by_an_arm_after_a_wildcard
+struct Ends {
+    text: &mut str
+
+    auto fn close(self) { self.text.push('.') }
+}
+
+enum Way2 {
+    One(a: Ends)
+    Two(a: Ends, k: int)
+    Not
+}
+
+fn main() {
+    let mut text = str("a text for the heap, long enough")
+    let w = Way2.One(Ends(text: &mut text))
+    when w {
+        Two(a, _) { print(a.text) }
+        _ { print("rest") }
+        One(a) { print(a.text) }
+    }
+    text = str("new")
+}
+//> cannot reassign `text` while it is mutably borrowed
+=== used_after_an_arm_that_took_half_of_it
+struct Note {
+    text: str
+
+    auto fn close(self) { print("close", self.text) }
+}
+
+enum Way {
+    One(a: Note)
+    Two(a: Note, k: int)
+    Not
+}
+
+fn note(n: int) -> Note { return Note(text: f"note {n}, a text for the heap") }
+
+fn show(w: &Way) -> usize {
+    when w {
+        One(a) | Two(a, _) { return a.text.len() }
+        Not { return 0 }
+    }
+}
+
+fn main() {
+    let w = Way.Two(note(1), 5)
+    when w {
+        Two(a, _) | One(a) { print(a.text, show(&w)) }
+        Not {}
+    }
+}
+//> `w` was already moved
+=== used_after_an_arm_that_took_it
+struct Note {
+    text: str
+
+    auto fn close(self) { print("close", self.text) }
+}
+
+enum Way {
+    One(a: Note)
+    Two(a: Note, k: int)
+    Not
+}
+
+fn note(n: int) -> Note { return Note(text: f"note {n}, a text for the heap") }
+
+fn show(w: &Way) -> usize {
+    when w {
+        One(a) | Two(a, _) { return a.text.len() }
+        Not { return 0 }
+    }
+}
+
+fn main() {
+    let w = Way.One(note(1))
+    when w {
+        One(a) { print(a.text) }
+        _ { print(show(&w)) }
+    }
+    print(show(&w))
+}
+//> `w` may have already been moved
+=== used_in_the_arm_that_took_it
+struct Note {
+    text: str
+
+    auto fn close(self) { print("close", self.text) }
+}
+
+enum Way {
+    One(a: Note)
+    Two(a: Note, k: int)
+    Not
+}
+
+fn note(n: int) -> Note { return Note(text: f"note {n}, a text for the heap") }
+
+fn show(w: &Way) -> usize {
+    when w {
+        One(a) | Two(a, _) { return a.text.len() }
+        Not { return 0 }
+    }
+}
+
+fn main() {
+    let w = Way.One(note(1))
+    when w {
+        One(a) { print(a.text, show(&w)) }
+        _ { print("other") }
+    }
+}
+//> `w` was already moved
+=== changed_in_an_arm_before_another_one
+struct Tag {
+    text: &str
+
+    auto fn close(self) { print("close", self.text) }
+}
+
+enum Way { One(Tag), Two(Tag), Not }
+
+fn main() {
+    let mut text = f"a text that is long enough for the heap {1}"
+    let w = Way.Two(Tag(text: &text))
+    when w {
+        One(a) { print(a.text) }
+        _ {
+            text = f"another text that is long enough {2}"
+        }
+        Two(b) { print(b.text) }
+    }
+}
+//> cannot reassign `text` while it is borrowed
