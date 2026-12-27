@@ -133,7 +133,7 @@ fn main() {
     let mut xs: [i32] = [1]
     a(&mut xs, || print(xs.len()))
 }
-//> cannot use `xs` while it is mutably borrowed
+//> cannot borrow `xs` more than once in the same call when one borrow is `&mut`
 
 === two_that_change_the_same
 extern "C" from "x.h" {
@@ -145,7 +145,7 @@ fn main() {
     a(|| { n += 1 }, || { n += 2 })
     print(n)
 }
-//> cannot mutate `n` while it is mutably borrowed
+//> cannot mutate `n` while it is borrowed
 
 === what_c_gives_gets_out
 extern "C" from "x.h" {
