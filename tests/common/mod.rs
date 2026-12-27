@@ -46,7 +46,10 @@ pub fn programs(file: &str) -> Vec<(&str, String, Vec<&str>)> {
 }
 
 /// Does `check` with every program, a few at a time, and gives what it says about the wrong ones.
-pub fn wrong_ones(all: &[(&str, String, Vec<&str>)], check: impl Fn(&str, &str, &[&str]) -> Option<String> + Sync) -> String {
+pub fn wrong_ones(
+    all: &[(&str, String, Vec<&str>)],
+    check: impl Fn(&str, &str, &[&str]) -> Option<String> + Sync,
+) -> String {
     let next = AtomicUsize::new(0);
     let work = || {
         let mut wrong = String::new();
@@ -103,7 +106,16 @@ pub fn blocks_left(code: &str) -> (String, i64) {
     fs::write(at("main.c"), &made.stdout).expect("the C code");
     fs::write(at("count.h"), COUNT_BLOCKS).expect("the counter");
     let mut clang = Command::new("clang");
-    clang.args(["-std=c11", "-fwrapv", "-w", "-O0", "-g", "-fexceptions", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]);
+    clang.args([
+        "-std=c11",
+        "-fwrapv",
+        "-w",
+        "-O0",
+        "-g",
+        "-fexceptions",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+    ]);
     clang.args(["-DKR_PLAIN_MALLOC", "-include"]).arg(at("count.h")).arg(at("main.c"));
     let built = clang.arg("-o").arg(at("main")).args(["-lm", "-pthread"]).output().expect("clang");
     assert!(built.status.success(), "{}", text(&built.stderr));

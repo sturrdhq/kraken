@@ -26,8 +26,9 @@ use crate::ir::{
 use crate::kept_branches::kept_branches;
 use crate::parallel_build;
 use crate::runtime::{
-    KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H,
-    KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
+    KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
+    KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
+    KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
@@ -5076,10 +5077,7 @@ impl<'a> CGenerator<'a> {
 
         let link = self.linkage();
         for ty in scc_types {
-            if !self.registry.can_explicit_copy(ty)
-                || matches!(ty, Type::Str | Type::StrView)
-                || self.is_bits(ty)
-            {
+            if !self.registry.can_explicit_copy(ty) || matches!(ty, Type::Str | Type::StrView) || self.is_bits(ty) {
                 continue;
             }
             let m = self.mangle(ty);
@@ -7110,8 +7108,11 @@ impl<'a> CGenerator<'a> {
             let ct = self.c_type(&f.locals[*id].ty);
             match owns {
                 // The variables are in the closure itself. It only reads them, but a pointer to one has no `const` here.
-                true => writeln!(self.out, "    {ct}* const c{id} = &((KrOutside_{cname}*)(uintptr_t)closure)->c{id};").unwrap(),
-                false => writeln!(self.out, "    {ct}* const c{id} = ((KrOutside_{cname} const*)closure)->c{id};").unwrap(),
+                true => writeln!(self.out, "    {ct}* const c{id} = &((KrOutside_{cname}*)(uintptr_t)closure)->c{id};")
+                    .unwrap(),
+                false => {
+                    writeln!(self.out, "    {ct}* const c{id} = ((KrOutside_{cname} const*)closure)->c{id};").unwrap()
+                }
             }
         }
         let start = self.out.len();
@@ -8328,7 +8329,8 @@ impl<'a> CGenerator<'a> {
                         true => self.emit_clone_expr(self.local_type(*val), &format!("v{val}")),
                         false => format!("v{val}"),
                     };
-                    writeln!(self.out, "    for (size_t _ri = 0; _ri < {len}ULL; _ri++) v{dst}.data[_ri] = {item};").unwrap();
+                    writeln!(self.out, "    for (size_t _ri = 0; _ri < {len}ULL; _ri++) v{dst}.data[_ri] = {item};")
+                        .unwrap();
                 }
             }
             IrInst::ArrayGet {

@@ -26,7 +26,8 @@ fn a_kept_closure_is_closed_once() {
     let all = [programs(RUN), programs(RUN_SYNC)].concat();
     let wrong = wrong_ones(&all, |_, code, want| {
         let (printed, blocks) = blocks_left(code);
-        (blocks != 0 || printed.lines().ne(want.iter().copied())).then(|| format!("{blocks} blocks stay, and it printed {printed}"))
+        (blocks != 0 || printed.lines().ne(want.iter().copied()))
+            .then(|| format!("{blocks} blocks stay, and it printed {printed}"))
     });
     assert!(wrong.is_empty(), "{wrong}");
 }

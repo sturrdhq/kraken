@@ -101,7 +101,11 @@ impl<'a> FnChecker<'a> {
         }
         if around.leads_to.is_pointer() {
             let place = closure.body.stmts.last().map_or(at, |stmt| stmt.span);
-            let ty = if self.registry.contains_borrow(&f.return_type) { &f.return_type } else { f.error_type.as_ref().unwrap_or(&f.return_type) };
+            let ty = if self.registry.contains_borrow(&f.return_type) {
+                &f.return_type
+            } else {
+                f.error_type.as_ref().unwrap_or(&f.return_type)
+            };
             let help = match ty {
                 Type::StrView => "give a text of its own: `str(..)`",
                 _ => "give a copy instead",
@@ -207,7 +211,9 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
         let before = self.diagnostics.len();
-        let Some((mut f, around)) = self.check_own_body(closure, at, Runs::Once, open_type(Vec::new(), Type::Unknown), head) else {
+        let Some((mut f, around)) =
+            self.check_own_body(closure, at, Runs::Once, open_type(Vec::new(), Type::Unknown), head)
+        else {
             return ExprInfo::error();
         };
         if f.error_type.is_some() {

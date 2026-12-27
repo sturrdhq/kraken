@@ -198,7 +198,10 @@ impl<'a> FnChecker<'a> {
         let name = place.fields.iter().filter(|f| *f != HOP).fold(self.vars[root].name.clone(), |name, f| format!("{name}.{f}"));
         let found = Diagnostic::error(format!("this closure can't give `{name}` away"), span)
             .with_code("closure-moves")
-            .with_label(head, if shares { "can run more than once, and all its copies share this" } else { "can run more than once" })
+            .with_label(
+                head,
+                if shares { "can run more than once, and all its copies share this" } else { "can run more than once" },
+            )
             .with_some_help(copy);
         self.report(found);
         true
