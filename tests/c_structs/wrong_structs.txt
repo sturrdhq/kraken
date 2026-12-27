@@ -91,14 +91,14 @@ error: `either` is different in "wrong_structs.h"
    |                 ^^^ C has a type without a name here: `union { … }`
    = help: read it with a small C function, in a file that `sources` in `[c]` inside `kraken.toml` names
 
-error: `more` has more fields in C: `hidden`
+error: `more` has more fields in C: `hidden` and `last`
   --> main.kr:17:12
    |
 17 |     struct more { a: i32 }
    |            ^^^^
    = help: a struct has to be here with all of its fields, or without any
 
-error: `before` has more fields in C: one before `a`
+error: `before` has more fields in C: `hidden`
   --> main.kr:18:12
    |
 18 |     struct before { a: i32 }
@@ -119,7 +119,7 @@ error: `a` is only some bits of a number in C
    |                   ^
    = help: read it with a small C function, in a file that `sources` in `[c]` inside `kraken.toml` names
 
-error: `b` can be in an odd place in memory, because `packed` is packed in C
+error: `b` can be in an odd place in memory in C
   --> main.kr:21:28
    |
 21 |     struct packed { a: u8, b: i32 }
@@ -134,39 +134,69 @@ error: `either` is a `union` in C
    |            ^^^^^^
    = help: read it with a small C function, in a file that `sources` in `[c]` inside `kraken.toml` names
 
-error: `nameless` has a `struct` or `union` without a name in it in C
+error: `nameless` has more fields in C: `a` and `b`
   --> main.kr:23:12
    |
 23 |     struct nameless { kind: i32 }
    |            ^^^^^^^^
-   = help: read it with a small C function, in a file that `sources` in `[c]` inside `kraken.toml` names
+   = help: a struct has to be here with all of its fields, or without any
 
-error: `open` has more fields in C: an array without a length at its end
+error: `value` has more fields in C: `p`
   --> main.kr:24:12
    |
-24 |     struct open { n: i32 }
+24 |     struct value { n: i64, kind: i32 }
+   |            ^^^^^
+   = help: a struct has to be here with all of its fields, or without any
+
+error: `three` has more fields in C: `b` and `p`
+  --> main.kr:25:12
+   |
+25 |     struct three { a: i32, c: i32 }
+   |            ^^^^^
+   = help: a struct has to be here with all of its fields, or without any
+
+error: `only` has more fields in C: `p`
+  --> main.kr:26:12
+   |
+26 |     struct only { n: i32 }
+   |            ^^^^
+   = help: a struct has to be here with all of its fields, or without any
+
+error: `b` can be in an odd place in memory in C
+  --> main.kr:27:27
+   |
+27 |     struct apart { a: u8, b: i32 }
+   |                           ^
+   = note: a number has to start at a multiple of its size
+   = help: read it with a small C function, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `open` has more fields in C: `data`
+  --> main.kr:28:12
+   |
+28 |     struct open { n: i32 }
    |            ^^^^
    = help: a struct has to be here with all of its fields, or without any
 
 error: `far` has to start at a multiple of 32 in memory
-  --> main.kr:25:12
+  --> main.kr:29:12
    |
-25 |     struct far { n: i32 }
+29 |     struct far { n: i32 }
    |            ^^^
    = note: Kraken can do that up to 16
    = help: read it with a small C function, in a file that `sources` in `[c]` inside `kraken.toml` names
 
-error: `atom` has a field that is `_Atomic` in C
-  --> main.kr:26:12
+error: `n` is different in "wrong_structs.h"
+  --> main.kr:30:22
    |
-26 |     struct atom { n: i32 }
-   |            ^^^^
+30 |     struct atom { n: i32 }
+   |                      ^^^ C has `_Atomic(int)`
+   = note: Kraken can't use this type yet
    = help: read it with a small C function, in a file that `sources` in `[c]` inside `kraken.toml` names
 
 error: the header doesn't say what is in `hidden`
-  --> main.kr:27:12
+  --> main.kr:31:12
    |
-27 |     struct hidden { n: i32 }
+31 |     struct hidden { n: i32 }
    |            ^^^^^^
    = help: write only `struct hidden`, and use it with a pointer
 

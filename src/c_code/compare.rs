@@ -88,8 +88,8 @@ pub enum Place {
     Struct(usize),
     /// A struct, and one of its fields.
     Field(usize, usize),
-    /// How many fields a struct has in C. The second number says how many of them are known in this line.
-    Count(usize, usize),
+    /// A struct with everything that is in it.
+    Whole(usize),
     Function(usize),
     Param(usize, usize),
     Result(usize),
