@@ -1,6 +1,12 @@
+import "std/c"
 import "std/sync"
 
 extern "C" from "calls.h" {
+    struct key_input { kind: u32, code: i32, down: bool }
+    struct text_input { kind: u32, text: *u8? }
+    union any_input { kind: u32, key: key_input, text: text_input, .. }
+    fn send_any(f: &mut fn(f.data, &mut any_input) -> bool, f.data, count: i32) -> i32
+
     struct spot { x: f32, y: f32 }
     struct input { kind: i32, at: spot, down: bool, key: [u8; 8], .. }
 
@@ -37,10 +43,16 @@ fn main() {
         one.down = !one.down
         *count = one.key.len() as i32
     }))
-    print(ask_input(|one| {
-        let one = one else { return -1 }
-        return one.kind + one.key[0] as i32
-    }, true), ask_input(|one| if one == none { -1 } else { 1 }, false))
+    print(
+        ask_input(
+            |one| {
+                let one = one else { return -1 }
+                return one.kind + one.key[0] as i32
+            },
+            true,
+        ),
+        ask_input(|one| if one == none { -1 } else { 1 }, false),
+    )
 
     let taken = sync.mutex(0)
     let name = str("kinds")
@@ -57,4 +69,20 @@ fn main() {
     let mut spots = [spot(x: 3.0, y: 1.0), spot(x: 1.0, y: 2.0), spot(x: 2.0, y: 3.0)]
     qsort(&mut spots, 3, 8, |a, b| if a.x < b.x { -1 } else if a.x > b.x { 1 } else { 0 })
     for one in &spots { print(one.x, one.y) }
+
+    let mut seen: [str] = []
+    let sent = send_any(
+        |input| {
+            if input.kind == 2 {
+                let text = input.text.text else { return false }
+                seen.push(c.read_text(text) else str("no text"))
+                return true
+            }
+            seen.push(f"{input.key.code} {input.key.down}")
+            input.key.code += 1
+            return input.key.down
+        },
+        4,
+    )
+    print(sent, seen)
 }

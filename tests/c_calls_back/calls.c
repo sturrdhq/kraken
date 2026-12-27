@@ -261,3 +261,18 @@ bool send_input(int kind) {
     input one = make(kind);
     return watching.f && watching.f(watching.user, &one) && one.kind == 0;
 }
+
+int32_t send_any(bool (*f)(void *user, any_input *input), void *user, int32_t count) {
+    int32_t all = 0;
+    for (int32_t i = 0; i < count; i++) {
+        any_input input = {0};
+        if (i % 2 == 1) {
+            input.key = (key_input){.kind = 1, .code = i * 10};
+            memset(&input.key.down, 96, 1);
+        } else {
+            input.text = (text_input){.kind = 2, .text = "typed"};
+        }
+        if (f(user, &input)) all += input.kind == 1 ? input.key.code : 1000;
+    }
+    return all;
+}

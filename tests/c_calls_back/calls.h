@@ -98,3 +98,9 @@ void always(int (*f)(int n, void *data), void *data);
 int call_always(int n);
 // A function can be missing.
 int maybe(int (*f)(int n));
+
+// All of them begin with the kind, as in SDL.
+typedef struct { uint32_t kind; int32_t code; bool down; } key_input;
+typedef struct { uint32_t kind; const char *text; } text_input;
+typedef union { uint32_t kind; key_input key; text_input text; char room[128]; } any_input;
+int32_t send_any(bool (*f)(void *user, any_input *input), void *user, int32_t count);
