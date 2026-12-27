@@ -758,10 +758,11 @@ when 5 {
 ```
 
 ```text
-error: variant pattern `Red` cannot match non-enum type `i64`
+error: cannot find constant `Red`
+  = help: write `_` for all other values
 ```
 
-**Fix:** Use a value of the same type, or a variant of the enum.
+**Fix:** Use a value or a [constant](ref-when.md#constants) of the same type, or a variant of the enum. For all other values, write `_`. A name never makes a new variable there.
 
 ### pattern-names
 
@@ -2725,7 +2726,7 @@ fn main() {}
 error: cannot find module "shapes"
 ```
 
-**Fix:** The path starts at the folder of the main file. See [Modules](ref-modules.md).
+**Fix:** The path starts at the folder of the main file. See [Modules](ref-modules.md). For a [library](libraries.md), name its folder in `[dependencies]`.
 
 ### private-field
 
@@ -2825,7 +2826,7 @@ error: ambiguous module "tool": both `tool.kr` and `tool/` exist
   = help: rename one of them, or move `tool.kr` into `tool/`
 ```
 
-**Fix:** Rename one, or move the file into the folder.
+**Fix:** Rename one, or move the file into the folder. If one of them is a [library](libraries.md), you can also use another word for it in `[dependencies]`.
 
 ### empty-module
 
@@ -2882,7 +2883,7 @@ error: could not read `main.kr`: file is not valid UTF-8 text
 
 ## C
 
-Mistakes in an [`extern "C"`](ref-c.md) block. `c-header` and `c-declaration` come from a comparison with the real header, so only `kraken build`, `run` and `test` show them.
+Mistakes in an [`extern "C"`](ref-c.md) block and with C files. `c-header`, `c-declaration`, `c-source` and `c-link` come from `clang`, so only `kraken build`, `run` and `test` show them.
 
 ### c-type
 
@@ -2903,9 +2904,51 @@ error: C doesn't know the type `str`
 
 **Fix:** Write the type that C uses. See [Types](ref-c.md#types).
 
+### c-function
+
+C can't get this function. It only takes an address, so nothing can come along.
+
+```kraken error
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn()) -> i32
+}
+
+fn main() {
+    let name = "Ada"
+    atexit(|| print("bye", name))
+}
+```
+
+```text
+error: this closure can't use `name`
+```
+
+**Fix:** Give C the name of a function, or a closure that uses nothing from outside. If the C function has a `void *` for the variables, declare it as [`f.data`](ref-c-callbacks.md#a-closure-with-variables).
+
+### c-constant
+
+The value of a C constant is needed before the header is read. That is so for the length of an array and for the value of another `const`.
+
+```kraken error
+extern "C" from "limits.h" {
+    const PATH_MAX: i32
+}
+
+const TWICE: i32 = PATH_MAX * 2
+
+fn main() { print(TWICE) }
+```
+
+```text
+error: the value of `PATH_MAX` is in a C header, so it isn't known yet here
+  = help: work it out in a function, or write a constant with the number itself
+```
+
+**Fix:** Calculate it in a function, or write a constant with the number itself.
+
 ### c-struct-value
 
-A struct of C can only be used through a pointer.
+A struct of C that is declared without its fields can only be used through a pointer.
 
 ```kraken error
 extern "C" from "stdio.h" {
@@ -2921,7 +2964,7 @@ error: `FILE` is a struct of C, so only a pointer to it can be used
   = help: write `*mut FILE`, or `*FILE` if C only reads it
 ```
 
-**Fix:** Write `*mut FILE`, or `*FILE` if C only reads it.
+**Fix:** Write `*mut FILE`, or `*FILE` if C only reads it. If you need what is in it, declare [its fields](ref-c-structs.md).
 
 ### c-pointer-read
 
@@ -2986,7 +3029,7 @@ error: `length` is `pub`, but it has a C pointer in it
 
 ### c-in-another-file
 
-A C function or struct is used in a file that doesn't declare it.
+A C function, struct or constant is used in a file that doesn't declare it.
 
 ```text
 error: the C function `sqrt` can only be used in the file that declares it
@@ -2999,6 +3042,14 @@ error: the C function `sqrt` can only be used in the file that declares it
 
 The header isn't there, or has a mistake.
 
+```kraken build error
+extern "C" from "nothing.h" {
+    fn nothing()
+}
+
+fn main() { nothing() }
+```
+
 ```text
 error: the C header "nothing.h" wasn't found
   = help: install the library that it belongs to, or add its folder to `include` in `[c]` inside `kraken.toml`
@@ -3008,14 +3059,60 @@ error: the C header "nothing.h" wasn't found
 
 ### c-declaration
 
-What the block says about a function or struct is different in the header.
+What the block says about a function, struct or constant is different in the header.
 
-```text
-error: C has no function `squareroot` in "math.h"
-  = help: check its name, and which header the C documentation names for it
+```kraken build error
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn(i32)) -> i32
+}
+
+fn main() {}
 ```
 
-**Fix:** Correct the name or the types.
+```text
+error: `atexit` is different in "stdlib.h"
+  = help: write `fn atexit(f: fn()) -> i32`
+```
+
+For a constant, the value has to fit in the type:
+
+```kraken build error
+extern "C" from "limits.h" {
+    const INT_MAX: i16
+}
+
+fn main() {}
+```
+
+```text
+error: `INT_MAX` is 2147483647 in C, and that doesn't fit in `i16`
+  = help: write `const INT_MAX: i32`
+```
+
+**Fix:** Write what the help says. If the header doesn't have the name, check the spelling, and which header the C documentation names for it.
+
+### c-source
+
+`clang` found a mistake in a `.c` or `.m` file of the project. Its own message follows.
+
+```text
+error: could not build the C file `c/steps.c`:
+```
+
+**Fix:** Correct the file.
+
+### c-link
+
+A function is declared, but its code isn't there.
+
+```text
+error: the code of the C function `zlibVersion` wasn't found, only its declaration in "zlib.h"
+help: add its library to `link`, or its C file to `sources`, in `[c]` inside `kraken.toml`
+```
+
+**Fix:** Name its library, C file or [framework](tool-project.md#c) in `kraken.toml`.
+
+A C file with a `main` of its own gives this error too, because the program starts in the `main` of Kraken. Give the one in C another name.
 
 ## The project file
 
@@ -3031,6 +3128,22 @@ Mistakes in [`kraken.toml`](tool-project.md).
 | `invalid-version` | ``invalid package version `1`: expected `major.minor.patch` `` | Write three numbers, such as `0.1.0` |
 | `entry-file` | ``entry file `start.kr` does not exist`` | Name a `.kr` file inside the project |
 | `wrong-value` | `` `link` needs only the name of a library`` | Write `"z"`, and not `"libz.so"` |
+| `needs-newer-kraken` | ``the library `colors` needs Kraken 0.4, and this is Kraken 0.3.0`` | Install a newer Kraken |
+| `only-on-a-mac` | `` `mac/looks.m` is Objective-C, which can only be built on a Mac`` | Build it there. `kraken check` works everywhere |
+
+And with [libraries](libraries.md):
+
+| Name | Message | Fix |
+| :--- | :--- | :--- |
+| `library-path` | ``the folder `../colours` does not exist`` | Correct the `path`. It starts at the folder of this `kraken.toml` |
+| `library-name` | ``a library can't be called `std` `` | Use another word in `[dependencies]` |
+| `library-files` | `` `../colors` is a program and not a library, because it has `../colors/src/main.kr` `` | A library has no `main.kr`, no links, and only [plain names](libraries.md#what-a-library-cant-do) |
+| `library-with-c` | ``a library can't use C yet`` | Move this file into the program |
+| `library-setting` | ``a library can't have `[build]`, because the program decides this`` | Remove it there |
+| `library-address` | ``an address has nothing in front of the host, write it as `github.com/ada/colors` `` | Leave out `https://` and `.git` |
+| `library-download` | ``example.com/ada/colors has no version 1.5.0: there is no tag `v1.5.0` `` | Name a version that has a tag |
+| `library-cache` | The folder for the downloads can't be used | Read the rest of the message |
+| `wrong-lock` | ``there is no `kraken.lock`, which says what each library has to be`` | Run [`kraken add`](tool-cli.md#kraken-add) |
 
 ## More errors
 

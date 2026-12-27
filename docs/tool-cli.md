@@ -7,6 +7,7 @@ Every command of `kraken` and its options.
 | Command | What it does |
 | :--- | :--- |
 | [`kraken new <name>`](#kraken-new) | Makes a project |
+| [`kraken add`](#kraken-add) | Downloads the libraries in `kraken.toml` |
 | [`kraken run [file]`](#kraken-run) | Builds a program and runs it |
 | [`kraken build [file]`](#kraken-build) | Builds a program |
 | [`kraken check [file]`](#kraken-check) | Looks for errors without building |
@@ -28,6 +29,14 @@ kraken new hello
 
 Makes a folder with `kraken.toml`, `src/main.kr` and `.gitignore`. The name can have letters, digits, `_` and `-`. A folder that already has files in it isn't touched.
 
+## kraken add
+
+```sh
+kraken add
+```
+
+Downloads the [libraries from git](libraries.md#from-git) that `kraken.toml` names, and writes [`kraken.lock`](tool-project.md#krakenlock). Run it after each change in `[dependencies]`. It prints what was added and removed. It needs `git`.
+
 ## kraken run
 
 ```sh
@@ -45,7 +54,7 @@ kraken build
 kraken build src/main.kr -o hello
 ```
 
-Makes one file that runs without `kraken`. In a project it is `target/<name>`. For a single file it has the name of the file, in the current folder.
+Makes one file that runs without `kraken`. In a project it is `target/<name>`. A [library](libraries.md) isn't a program, so `build` and `run` don't work there. For a single file it has the name of the file, in the current folder.
 
 | Option | What it does |
 | :--- | :--- |
@@ -74,7 +83,7 @@ A program normally runs on every processor of its kind, so it can't use what onl
 kraken check src/main.kr
 ```
 
-Finds all errors without making a program, which is much faster. It takes `--error-format=json`.
+Finds all errors without making a program, which is much faster. In a [library](libraries.md), it looks at every file. It takes `--error-format=json`.
 
 ## kraken test
 
@@ -137,7 +146,7 @@ The exit code is 1 if there is an error. Warnings don't change it.
 
 ## kraken doctor
 
-Checks the version, `clang` and the library, and builds and runs a small program. If something is missing, it says how to install it. It also shows how large the [cache](#the-cache) is.
+Checks the version, `clang` and the library, and builds and runs a small program. On a Mac, it also builds an [Objective-C file](ref-c.md#objective-c). If something is missing, it says how to install it. It also shows how large the [cache](#the-cache) and the downloaded [libraries](libraries.md#from-git) are, and where.
 
 ## The cache
 
