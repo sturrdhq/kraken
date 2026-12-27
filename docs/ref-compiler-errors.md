@@ -3153,6 +3153,7 @@ And with [libraries](libraries.md):
 | `library-cache` | The folder for the downloads can't be used | Read the rest of the message |
 | `wrong-lock` | ``there is no `kraken.lock`, which says what each library has to be`` | Run [`kraken add`](tool-cli.md#kraken-add) |
 | `library-reach` | ``example.com/ada/colors 1.5.0 wants something new: the network`` | Look at the place that it names, and then accept it with [`--allow`](tool-reach.md#when-a-library-wants-something-new) |
+| `library-reach` | `` `kraken.lock` doesn't say that `settings` 1.0.0 can reach files `` | Take `kraken.lock` from git again if somebody changed it. If not, run [`kraken add`](tool-reach.md#when-a-library-wants-something-new), which asks |
 
 ## More errors
 

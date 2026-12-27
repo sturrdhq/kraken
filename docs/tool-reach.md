@@ -67,6 +67,6 @@ kraken update colors --allow net
 
 - **More than one** goes with a comma: `--allow files,net`.
 - **[`kraken add`](tool-cli.md#kraken-add) and [`kraken remove`](tool-cli.md#kraken-remove)** ask in the same way, because they can change versions too.
-- **Every build** compares the code with `kraken.lock`. If the code can reach more than the file says, the build stops.
+- **Every build** compares the code of every library that the program imports with `kraken.lock`. If it can reach more than the file says, the build stops: `` `kraken.lock` doesn't say that `colors` 1.5.0 can reach the network ``. Then `kraken add` asks again.
 - **Keep `kraken.lock`.** Without it, every library counts as new, and nothing asks.
 - **A library in a folder**, with `path`, isn't in `kraken.lock`. So nothing asks there, but `kraken reach` shows it.
