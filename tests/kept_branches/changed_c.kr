@@ -1,0 +1,21 @@
+enum Op { Put(to: u8, value: int), Halt }
+
+struct M { ops: [Op], n: int }
+
+fn main() {
+    let mut o = Op.Put(1, 5)
+    when &mut o {
+        Put(to, value) {
+            *value += 1
+            if *to == 1 { print(*value) }
+        }
+        Halt { }
+    }
+    when o {
+        Put(to, value) {
+            o = Op.Put(1, 99)
+            if to == 1 { print(value) }
+        }
+        Halt { }
+    }
+}

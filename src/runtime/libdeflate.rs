@@ -5,7 +5,7 @@
 //! these settings, keep that, and link it.
 
 /// All of libdeflate in one file. See `libdeflate/README.md`.
-pub const SOURCE: &[u8] = include_bytes!("libdeflate/libdeflate.c");
+pub static SOURCE: &[u8] = include_bytes!("libdeflate/libdeflate.c");
 
 /// What to give to clang for it, with `-c`. It decides itself what the processor can do.
 pub const FLAGS: &[&str] = &["-std=gnu11", "-O2", "-w", "-DNDEBUG"];

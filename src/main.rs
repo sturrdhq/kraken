@@ -10,6 +10,7 @@ mod doctor;
 mod format;
 mod ir;
 mod json;
+mod kept_branches;
 mod lexer;
 mod lint;
 mod lsp;

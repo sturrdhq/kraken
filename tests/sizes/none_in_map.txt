@@ -1,0 +1,30 @@
+none "" none
+38 none "" none
+true 37
+none false none
+38 none false none
+true 37
+none 'c' none
+38 none 'c' none
+true 37
+none 0 none
+38 none 0 none
+true 37
+none [""] none
+38 none [""] none
+true 37
+none Named(name: "", n: 0) none
+38 none Named(name: "", n: 0) none
+true 37
+none Dot none
+38 none Dot none
+true 37
+none Two(false, 'z') none
+38 none Two(false, 'z') none
+true 37
+none Word("") none
+38 none Word("") none
+true 37
+none {1: 2} none
+38 none {1: 2} none
+true 37

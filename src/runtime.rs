@@ -1,7 +1,7 @@
 //! Self-contained C11 runtime header (`kraken_rt.h`) embedded into generated C files.
 //! Zero external dependencies beyond standard C11 libc + `<math.h>`.
 
-pub const KRAKEN_RUNTIME_H: &str = concat!(
+pub static KRAKEN_RUNTIME_H: &str = concat!(
     r#"#define _POSIX_C_SOURCE 200809L
 /* The signal handler below needs more than POSIX has. */
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
@@ -61,9 +61,12 @@ typedef unsigned __int128 kr_u128;
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
 #define KR_ALWAYS(c) do { if (!(c)) __builtin_unreachable(); } while (0)
 #define KR_NEVER __builtin_unreachable()
+/* Behind an `if`, so that it stays a branch and becomes no conditional move. */
+#define KR_KEEP_BRANCH __asm__ volatile("")
 #else
 #define KR_ALWAYS(c) ((void)0)
 #define KR_NEVER kr_fatal("unreachable")
+#define KR_KEEP_BRANCH ((void)0)
 #endif
 /* `(KrOpt_x){true, value}` where a `KrOpt_x` has no `is_some` would put `true` into the value. */
 #if defined(__clang__)
@@ -2293,40 +2296,40 @@ typedef struct KrAt {
 
 /// `std/str`.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub const KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
+pub static KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
 
 /// The table of a map. Needs `KRAKEN_RUNTIME_H` before it. Only programs with a map get it.
-pub const KRAKEN_MAP_H: &str = include_str!("runtime/map.h");
+pub static KRAKEN_MAP_H: &str = include_str!("runtime/map.h");
 
 /// `std/bytes`.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub const KRAKEN_BYTES_H: &str = include_str!("runtime/bytes.h");
+pub static KRAKEN_BYTES_H: &str = include_str!("runtime/bytes.h");
 
 /// What the next parts share: errors, reading and writing. Needs `KRAKEN_TEXT_H`.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub const KRAKEN_SYS_H: &str = include_str!("runtime/sys.h");
+pub static KRAKEN_SYS_H: &str = include_str!("runtime/sys.h");
 
 /// `std/fs`. Needs `KRAKEN_TEXT_H` and `KRAKEN_SYS_H`.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub const KRAKEN_FS_H: &str = include_str!("runtime/fs.h");
+pub static KRAKEN_FS_H: &str = include_str!("runtime/fs.h");
 
 /// `std/os`, `std/env` and `std/io`. Needs `KRAKEN_TEXT_H` and `KRAKEN_SYS_H`, and
 /// `main` has to call `kr_os_start(argc, argv)` first.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub const KRAKEN_OS_H: &str = include_str!("runtime/os.h");
+pub static KRAKEN_OS_H: &str = include_str!("runtime/os.h");
 
 /// `std/time`.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub const KRAKEN_CLOCK_H: &str = include_str!("runtime/clock.h");
+pub static KRAKEN_CLOCK_H: &str = include_str!("runtime/clock.h");
 
 /// `std/os.exec`. Needs `KRAKEN_TEXT_H`, `KRAKEN_SYS_H` and `KRAKEN_CLOCK_H`.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub const KRAKEN_EXEC_H: &str = include_str!("runtime/exec.h");
+pub static KRAKEN_EXEC_H: &str = include_str!("runtime/exec.h");
 
 /// `std/sync` and `spawn`. Needs `KRAKEN_CLOCK_H`, and `#define KR_TASKS 1` before
 /// `KRAKEN_RUNTIME_H`.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub const KRAKEN_SYNC_H: &str = concat!(
+pub static KRAKEN_SYNC_H: &str = concat!(
     include_str!("runtime/crash.h"),
     include_str!("runtime/tasks.h"),
     include_str!("runtime/events.h"),
@@ -2336,21 +2339,21 @@ pub const KRAKEN_SYNC_H: &str = concat!(
 /// `std/net`. Needs `KRAKEN_TEXT_H`, `KRAKEN_SYS_H`, `KRAKEN_CLOCK_H` and
 /// `KRAKEN_SYNC_H`.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub const KRAKEN_NET_H: &str = include_str!("runtime/net.h");
+pub static KRAKEN_NET_H: &str = include_str!("runtime/net.h");
 
 /// `std/sqlite`. Needs `KRAKEN_TEXT_H`, `KRAKEN_SYS_H` and `KRAKEN_CLOCK_H`, and the
 /// program has to be linked with `sqlite::SOURCE`.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub const KRAKEN_SQLITE_H: &str = include_str!("runtime/sqlite.h");
+pub static KRAKEN_SQLITE_H: &str = include_str!("runtime/sqlite.h");
 
 /// `std/tls`. Needs `KRAKEN_NET_H` and what that needs, and the program has to be linked with
 /// what `awslc::build` makes.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub const KRAKEN_TLS_H: &str = include_str!("runtime/tls.h");
+pub static KRAKEN_TLS_H: &str = include_str!("runtime/tls.h");
 
 /// `std/compress`. Needs `KRAKEN_TEXT_H` and `KRAKEN_SYS_H`, and the program has to be linked with
 /// `libdeflate::SOURCE`.
-pub const KRAKEN_COMPRESS_H: &str = include_str!("runtime/compress.h");
+pub static KRAKEN_COMPRESS_H: &str = include_str!("runtime/compress.h");
 
 pub mod sqlite;
 

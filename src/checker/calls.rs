@@ -611,7 +611,7 @@ impl<'a> FnChecker<'a> {
                 return ExprInfo::error();
             }
         };
-        by_trait.iter().for_each(|found| self.use_by_trait(found));
+        self.use_function(name, member, &by_trait);
         let asked = &member.name;
         let member = match &by_trait {
             Some(found) => &found.name,
@@ -816,6 +816,8 @@ impl<'a> FnChecker<'a> {
         }
         let ok = replaced.unwrap_or_else(|| self.result_borrows(sig, Gives::Result, &arg_infos, span));
         let err = self.result_borrows(sig, Gives::Error, &arg_infos, span);
+        self.note_lent(sig, Gives::Result, &ok.borrows, span);
+        self.note_lent(sig, Gives::Error, &err.borrows, span);
 
         ExprInfo {
             ty: ret_ty,
@@ -1289,16 +1291,17 @@ impl<'a> FnChecker<'a> {
                 let Some((depth, borrows)) = found else {
                     continue;
                 };
+                let by_limit = self.is_store_by_limit(u, &sig.params[source.param].1);
+                if by_limit {
+                    self.findings.lent_by_limits.extend([span, from].into_iter().filter(|at| *at != Span::default()));
+                }
                 if depth > max_depth {
                     let target = targets.first().map(|t| t.target);
                     let target = target.or_else(|| infos[param].place.as_ref().and_then(|p| p.root));
                     let label = target.map_or("parameter", |id| self.vars[id].name.as_str());
                     let call = sig.name.trim_start_matches(':');
                     let message = format!("`{call}` may store a shorter-lived borrow into `{label}`");
-                    let code = match self.is_store_by_limit(u, &sig.params[source.param].1) {
-                        true => STORE_BY_LIMIT,
-                        false => "short-lived-store",
-                    };
+                    let code = if by_limit { STORE_BY_LIMIT } else { "short-lived-store" };
                     let found = Diagnostic::error(message, from).with_code(code);
                     let found = self.explain_short_life(found, target, max_depth, info);
                     self.report(found);
@@ -1410,6 +1413,40 @@ impl<'a> FnChecker<'a> {
         push_stored_unique(stored, &new);
     }
 
+    /// The field that is this pointer, in a struct of the type `ty`. None if the pointer can be anywhere, or if it is only
+    /// a part of the field.
+    fn pointer_field<'b>(&self, ty: &Type, b: &'b BorrowEntry) -> Option<&'b [String]> {
+        let held = b.held_in.as_ref().filter(|held| held.ty == *ty && !b.leads_to_new())?;
+        let types = self.registry.types_at(ty, &held.path);
+        matches!(types[..], [Type::Ref { .. }]).then_some(&held.path[..])
+    }
+
+    /// What a function can change through each field of its argument, a struct with the pointers `own`. Those without a
+    /// known field are together. Empty if no field is known.
+    fn targets_by_field<'b>(
+        &self,
+        ty: &Type,
+        info: &ExprInfo,
+        own: &'b [BorrowEntry],
+    ) -> Vec<(Option<&'b [String]>, Vec<BorrowEntry>)> {
+        let mut by_field: Vec<(Option<&[String]>, Vec<BorrowEntry>)> = Vec::new();
+        if own.iter().all(|b| self.pointer_field(ty, b).is_none()) {
+            return by_field;
+        }
+        for b in own {
+            let field = self.pointer_field(ty, b);
+            match by_field.iter_mut().find(|(other, _)| *other == field) {
+                Some((_, pointers)) => pointers.push(b.clone()),
+                None => by_field.push((field, vec![b.clone()])),
+            }
+        }
+        for (_, pointers) in &mut by_field {
+            let borrowed_vars = std::mem::take(pointers);
+            *pointers = self.reachable_mut_targets(&ExprInfo { borrowed_vars, ..info.clone() });
+        }
+        by_field
+    }
+
     /// One argument can hold several pointers, like `Reader(text: &s, words: &mut xs)`. The function
     /// can then store any of them, and anything behind them, through each `&mut` it can reach.
     pub(super) fn share_borrows_between(
@@ -1442,7 +1479,13 @@ impl<'a> FnChecker<'a> {
         });
         let told_apart = passed_on || self.registry.pointer_fields(param_ty) <= 1;
         let has_several = self.registry.keeps_several_pointers(param_ty);
+        let by_field = self.targets_by_field(param_ty, info, &direct);
         for to in targets {
+            // The same goes for a pointer in a field of a struct, if the function can only change `to` through that field:
+            // storing `&items.parser.text` in `items.parser` is refused. Two fields can lead to each other's data.
+            let is_part = |t: &BorrowEntry| t.target == to.target && paths_overlap(&t.fields, &to.fields);
+            let mut ways = by_field.iter().filter(|(_, reached)| reached.iter().any(is_part));
+            let only_way = ways.next().filter(|_| ways.next().is_none()).and_then(|(field, _)| *field);
             let holders = self.types_at_borrow(to);
             let limit = self.write_limit(to.target);
             let kept = holders.iter().flat_map(|holder| self.registry.direct_pointees(holder));
@@ -1457,6 +1500,9 @@ impl<'a> FnChecker<'a> {
             let can_store = can_store_with(param_ty) && to.came_in.as_ref().is_none_or(|ty| can_store_with(ty));
             let to_is_led = movable.iter().all(|r| r.is_new || !same_but_for_deep(&r.borrow, to));
             for (Reached { borrow, is_view, depth, is_new, .. }, is_direct) in movable.iter().zip(&are_direct) {
+                if *is_direct && only_way.is_some() && self.pointer_field(param_ty, borrow) == only_way {
+                    continue;
+                }
                 // A function can't keep a view of data that its parameter can still change. So a `&mut`
                 // behind the parameter can only end up where a `&mut` fits.
                 let is_new = *is_new && can_store && (*is_direct || *is_view || keeps_mut);
@@ -2017,7 +2063,9 @@ impl<'a> FnChecker<'a> {
                 return ExprInfo::error();
             }
         };
-        by_trait.iter().for_each(|found| self.use_by_trait(found));
+        if let Some(owner) = TypeRegistry::owner_name(&recv.ty) {
+            self.use_function(owner, method, &by_trait);
+        }
         let method = match &by_trait {
             Some(found) => &found.name,
             None => method,
@@ -2029,7 +2077,7 @@ impl<'a> FnChecker<'a> {
             self.report(problem);
         }
 
-        if let Some(owner) = TypeRegistry::named(&recv.ty)
+        if let Some(owner) = TypeRegistry::owner_name(&recv.ty)
             && let Some(template) = self.method_template(owner, &method.name)
         {
             let owner = owner.to_string();

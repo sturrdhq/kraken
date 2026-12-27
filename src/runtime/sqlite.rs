@@ -7,7 +7,7 @@
 
 /// The file `sqlite3.c`, unchanged. See `sqlite/README.md`.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub const SOURCE: &[u8] = include_bytes!("sqlite/sqlite3.c");
+pub static SOURCE: &[u8] = include_bytes!("sqlite/sqlite3.c");
 
 /// What to give to clang for it, with `-c`.
 #[allow(dead_code)] // The compiler does not have the module yet.

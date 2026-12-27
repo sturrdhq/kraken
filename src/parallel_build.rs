@@ -267,8 +267,20 @@ fn make_tls_library_once(
 /// For the linker in a release build, so that a program has no code that it doesn't use. The parts of a program see
 /// each other's functions, and clang keeps all of those. Debug builds go without it: on Linux, they took 4 to 9%
 /// longer with it when only the linker had something to do.
-pub(crate) const DROP_UNUSED: &str =
+const DROP_UNUSED: &str =
     if cfg!(target_os = "macos") { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" };
+
+/// On macOS, a program has a list of the names of all its functions for others, as a library has. Linux only does
+/// that when asked. This leaves the list empty. `-no_exported_symbols` does the same, but only since Xcode 14.
+const NO_NAMES: &[&str] =
+    if cfg!(target_os = "macos") { &["-Wl,-exported_symbols_list,/dev/null"] } else { &[] };
+
+/// For the linker in a release build. C code can load a library while the program runs, and that library can look
+/// for functions of the program by their names. So a program with C parts keeps the list.
+pub(crate) fn release_link_flags(c_parts: &CParts) -> Vec<&'static str> {
+    let no_names = if c_parts.is_empty() { NO_NAMES } else { &[] };
+    [&[DROP_UNUSED], no_names].concat()
+}
 
 /// For each file, so that the linker can drop single functions. On macOS it always can.
 pub(crate) const APART: &[&str] =
@@ -977,7 +989,7 @@ fn compile_sharded(
     // Final link step: invoke clang once over all cached/compiled `.o` files.
     let mut link = Command::new("clang");
     if release {
-        link.arg(DROP_UNUSED);
+        link.args(release_link_flags(c_parts));
     }
     link.arg("-o").arg(out_bin).arg(&rt_obj_path);
     if let Some(sq) = &sqlite_path {
@@ -1031,7 +1043,7 @@ fn compile_sharded(
 /// float formatter, SipHash, Two-Way search, BigInt float parser) lives once in
 /// `runtime.o`, keeping every shard free of heavy POSIX headers (`<pthread.h>`,
 /// `<signal.h>`, `<sys/mman.h>`, `<unistd.h>`).
-const KR_SHARED_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
+static KR_SHARED_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
 #elif defined(__linux__) && !defined(_GNU_SOURCE)
@@ -1072,9 +1084,12 @@ typedef unsigned __int128 kr_u128;
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
 #define KR_ALWAYS(c) do { if (!(c)) __builtin_unreachable(); } while (0)
 #define KR_NEVER __builtin_unreachable()
+/* Behind an `if`, so that it stays a branch and becomes no conditional move. */
+#define KR_KEEP_BRANCH __asm__ volatile("")
 #else
 #define KR_ALWAYS(c) ((void)0)
 #define KR_NEVER kr_fatal("unreachable")
+#define KR_KEEP_BRANCH ((void)0)
 #endif
 /* `(KrOpt_x){true, value}` where a `KrOpt_x` has no `is_some` would put `true` into the value. */
 #if defined(__clang__)
@@ -1628,7 +1643,7 @@ KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
 "#;
 
 /// Preamble injected into `std_main.c` when `KR_TASKS` (`std/net`) is enabled.
-const KR_TASKS_SHARD_PREAMBLE: &str = r#"#include <errno.h>
+static KR_TASKS_SHARD_PREAMBLE: &str = r#"#include <errno.h>
 #define KR_THREAD_DATA(type, name, where)               \
     KR_UNUSED KR_NOINLINE static type* name(void) {     \
         type* here = (where);                           \
@@ -1646,7 +1661,7 @@ extern void kr_rt_stack_guard_own(uintptr_t* low, uintptr_t* high);
 
 /// Non-static wrappers appended to `runtime.c` exposing `KRAKEN_RUNTIME_H`,
 /// `PRINT_QUOTED_HELPERS`, and `KRAKEN_TEXT_H` once from `runtime.o`.
-const KR_RUNTIME_EXPORTS_C: &str = r#"
+static KR_RUNTIME_EXPORTS_C: &str = r#"
 _Noreturn void kr_rt_panic(const char* msg) { kr_panic(msg); }
 _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at) { kr_panic_at(msg, at); }
 _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_oob(idx, len, at); }
@@ -1709,7 +1724,7 @@ void kr_rt_stack_guard_start(void) { kr_stack_guard_start(); }
 void kr_rt_stack_guard_end(void) { kr_stack_guard_end(); }
 "#;
 
-const KR_RUNTIME_TASKS_EXPORTS_C: &str = r#"
+static KR_RUNTIME_TASKS_EXPORTS_C: &str = r#"
 void kr_rt_stack_guard_use(uintptr_t low, uintptr_t high) { kr_stack_guard_use(low, high); }
 void kr_rt_stack_guard_own(uintptr_t* low, uintptr_t* high) { kr_stack_guard_own(low, high); }
 "#;
