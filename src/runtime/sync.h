@@ -112,7 +112,7 @@ KR_UNUSED KR_NOINLINE static void kr_mutex_lock_slow(KrLock* l, uintptr_t me) {
 
 /* Takes the lock if it is free. All that matters here is `holder`, and that whoever has the lock sees what the
  * last one did with it. So this only has to be an "acquire", and the unlock a "release". The full order of
- * `atomic_compare_exchange_strong` costs half as much again on ARM. */
+ * `atomic_compare_exchange_strong` makes an update cost half as much again on Apple's processors. */
 KR_UNUSED static bool kr_mutex_take(KrLock* l, uintptr_t me) {
     uintptr_t nobody = 0;
     return atomic_compare_exchange_strong_explicit(&l->holder, &nobody, me, memory_order_acquire,
