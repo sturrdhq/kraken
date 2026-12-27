@@ -931,12 +931,12 @@ fn main() {
 }
 //> 0
 
-=== two parts of a value from a pool, and one is kept in the other
-import { Pool } from "std/collections"
-
+=== two parts of what a generic function gives, and one is kept in the other
 struct Book { name: str, seen: [&[int]] }
 
 struct Both { seen: &mut [&[int]], data: &mut [int] }
+
+fn first_of[T](list: &mut [T]) -> &mut T { return &mut list[0] }
 
 fn both(book: &mut Book, data: &mut [int]) -> Both from book.seen, data {
     return Both(seen: &mut book.seen, data: data)
@@ -949,9 +949,8 @@ fn add(seen: &mut [&[int]] from data, data: &mut [int]) {
 
 fn main() {
     let mut data = [4, 5, 6]
-    let mut books: Pool[Book] = Pool.new()
-    let id = books.insert(Book(name: str("one"), seen: []))
-    let book = books.get_mut(&id) else { return }
+    let mut books = [Book(name: str("one"), seen: [])]
+    let book = first_of(&mut books)
     if true {
         let parts = both(book, &mut data)
         add(parts.seen, parts.data)
@@ -959,3 +958,36 @@ fn main() {
     print(book.name, book.seen)
 }
 //> one [[4, 5, 6, 9]]
+
+=== a struct with several pointers goes into a closure
+struct Book { name: str, seen: [&[int]] }
+
+struct Both { seen: &mut [&[int]], data: &mut [int] }
+
+fn both(book: &mut Book, data: &mut [int]) -> Both from book.seen, data {
+    return Both(seen: &mut book.seen, data: data)
+}
+
+fn with(run: &mut fn(Both), parts: Both) { run(parts) }
+
+fn main() {
+    let mut data = [4, 5, 6]
+    let mut more = [1]
+    let mut times = 0
+    let mut book = Book(name: str("one"), seen: [])
+    with(|parts| {
+        times += 1
+        parts.data.push(parts.seen.len() as int)
+        print(parts.data)
+    }, both(&mut book, &mut data))
+    let parts = both(&mut book, &mut more)
+    with(|parts| {
+        let again = Both(seen: parts.seen, data: parts.data)
+        again.data.push(times)
+        print(again.data, again.seen.len())
+    }, parts)
+    print(book.name, book.seen, times)
+}
+//> [4, 5, 6, 0]
+//> [1, 1] 0
+//> one [] 1

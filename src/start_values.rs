@@ -83,7 +83,7 @@ pub fn declared_later(f: &IrFunction, blocks: &HashSet<BlockId>) -> HashSet<Loca
     for block in f.blocks.iter().filter(|block| runs(block.id) && matches!(block.term, IrTerm::Return(_))) {
         for (at, inst) in block.insts.iter().enumerate() {
             let dst = match inst {
-                IrInst::Call { dst: Some(dst), callee: IrCallee::Function(_) | IrCallee::Value(_), .. } => dst,
+                IrInst::Call { dst: Some(dst), callee, .. } if !matches!(callee, IrCallee::Text(_)) => dst,
                 IrInst::Format { dst, parts } if parts.is_empty() => dst,
                 IrInst::MakeOk { dst, .. } | IrInst::MakeErr { dst, .. } => dst,
                 _ => continue,
@@ -123,6 +123,7 @@ pub fn declared_later(f: &IrFunction, blocks: &HashSet<BlockId>) -> HashSet<Loca
 mod tests {
     use super::*;
     use crate::ir::{IrBlock, IrPlace};
+    use crate::span::Span;
     use crate::types::Type;
 
     /// Local 0 is asked for, 1 is the condition, 2 and 3 are other values.
@@ -143,6 +144,9 @@ mod tests {
             locals: Vec::new(),
             blocks,
             loop_regions: Vec::new(),
+            closure: None,
+            starts: None,
+            with_next: false,
         }
     }
 
@@ -202,7 +206,8 @@ mod tests {
     #[test]
     fn a_value_for_the_way_out_is_declared_there() {
         let is_later = |blocks| declared_later(&function(blocks), &HashSet::from([0, 1, 2, 3])).contains(&0);
-        let call = || IrInst::Call { dst: Some(0), callee: IrCallee::Function("g".to_string()), args: Vec::new() };
+        let callee = || IrCallee::Function("g".to_string());
+        let call = || IrInst::Call { dst: Some(0), callee: callee(), args: Vec::new(), at: Span::default() };
         let fail = || IrInst::MakeErr { dst: 0, err: 2, res_ty: Type::Void };
         let leave = || IrTerm::Return(Some(0));
         assert!(is_later(vec![(vec![call(), read()], IrTerm::Return(None))]));

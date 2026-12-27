@@ -100,7 +100,7 @@ There are three ways to call such a function:
 
 | Way | What happens on an error |
 | :--- | :--- |
-| `try half(n)` | Your function ends with the same error |
+| `try half(n)` | Your function ends with the same error, or with [one made out of it](ref-errors.md#to-another-type-of-error) |
 | `half(n) else err { ... }` | The block runs, and `err` is the error |
 | `half(n) else 0` | You get another value |
 

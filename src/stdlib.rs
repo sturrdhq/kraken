@@ -921,8 +921,44 @@ static STD_SYNC_KR: &str = r#"/// Lightweight M:N tasks, OS threads, channels, m
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 import { show_item, shown } from "std/traits"
 
-/// Runs `f` in a new lightweight M:N task on the worker pool.
-pub fn spawn(f: fn()) {}
+/// Runs `f` in a new lightweight M:N task on the worker pool. `wait` on the task gives its result:
+///
+/// ```
+/// let task = sync.spawn(|| count_words(&text))
+/// print(task.wait())
+/// ```
+///
+/// What the closure uses moves into the task, and numbers are copied. For anything that is still needed outside, give it
+/// a `.copy()` or a `sync.shared(..)`.
+///
+/// Without `wait`, the task still runs to its end.
+pub fn spawn[R](f: fn() -> R) -> Task[R] {
+    while true {}
+}
+
+/// `spawn` for a function without a result, if nobody keeps the task.
+fn spawn_only(f: fn()) {}
+
+/// A started task that gives a `T`. For a function without a result, that is `Task[void]`, and for one that can fail
+/// `Task[int fails str]`.
+pub struct Task[T] {
+    raw: usize
+
+    /// Waits until the task has ended, and returns its result. If the function of the task can fail, so does this:
+    /// `try task.wait()`. If the task had a panic, there is no result, so this is a panic too.
+    pub fn wait(self) -> T {
+        while true {}
+    }
+
+    /// Stops caring about the result. The task still runs to its end. This also happens by itself when the task goes
+    /// out of scope.
+    pub auto fn close(self) {}
+}
+
+/// Shows `Task(..)`, because the result can still be on its way.
+impl Debug for Task[T] {
+    fn string(&self) -> str { return f"Task(..)" }
+}
 
 /// Runs `f(arg)` in a new lightweight M:N task, moving `arg` into the task.
 pub fn spawn1[A](f: fn(A), arg: A) {}
@@ -933,8 +969,13 @@ pub fn spawn2[A, B](f: fn(A, B), a: A, b: B) {}
 /// Runs `f(a, b, c)` in a new lightweight M:N task, moving `a`, `b`, and `c` into the task.
 pub fn spawn3[A, B, C](f: fn(A, B, C), a: A, b: B, c: C) {}
 
-/// Runs `f` on its own dedicated OS thread.
-pub fn spawn_os(f: fn()) {}
+/// Runs `f` on its own dedicated OS thread. Its result is a task, as with `spawn`.
+pub fn spawn_os[R](f: fn() -> R) -> Task[R] {
+    while true {}
+}
+
+/// `spawn_os` for a function without a result, if nobody keeps the task.
+fn spawn_os_only(f: fn()) {}
 
 /// Runs `f(arg)` on its own dedicated OS thread, moving `arg` into the thread.
 pub fn spawn_os1[A](f: fn(A), arg: A) {}
@@ -945,10 +986,17 @@ pub fn spawn_os2[A, B](f: fn(A, B), a: A, b: B) {}
 /// Runs `f(a, b, c)` on its own dedicated OS thread, moving `a`, `b`, and `c` into the thread.
 pub fn spawn_os3[A, B, C](f: fn(A, B, C), a: A, b: B, c: C) {}
 
-/// Runs `f(value)` and returns its result, or `none` if it had a panic, such as for an index that is too large.
-/// If `f` has no result, this returns a `bool` instead: `true` if there was no panic.
+/// Runs a function and returns its result, or `none` if it had a panic, such as for an index that is too large. If it has
+/// no result, this returns a `bool` instead: `true` if there was no panic.
 ///
-/// The message of the panic is still written. Everything that `f` owned is closed, and then the program goes on
+/// ```kraken
+/// let answer = sync.catch_panic(|| answer_to(&request)) else { return }
+/// ```
+///
+/// The closure can use what is around it, but not change it, because that could be half changed after a panic. A
+/// function with one parameter gets its value after it: `sync.catch_panic(f, value)`.
+///
+/// The message of the panic is still written. Everything that the function owned is closed, and then the program goes on
 /// after this call. In the end, its exit code is 1. A panic while a `Mutex` is locked still ends the program,
 /// because the value in it can be half changed.
 pub fn catch_panic[T, R](f: fn(T) -> R, value: T) -> R? {
@@ -970,6 +1018,62 @@ pub fn sleep_ms(ms: int) {}
 /// Returns `true` if all tasks finished before the timeout.
 pub fn wait_all(timeout_ms: int) -> bool {
     return true
+}
+
+/// Waits for all these tasks, and returns their results in the same order. If some of them fail, this still waits for
+/// all, and then fails with the first error in the list. If one had a panic, this is a panic too.
+pub fn wait_each[T](tasks: [Task[T]]) -> [T] {
+    let mut left = tasks
+    left.reverse()
+    let mut results: [T] = []
+    while true {
+        let task = left.pop() else { return results }
+        results.push(task.wait())
+    }
+}
+
+/// `wait_each` for tasks that can fail.
+fn wait_each_or_fail[T, E](tasks: [Task[T fails E]]) -> [T] fails E {
+    let mut left = tasks
+    left.reverse()
+    let mut results: [T] = []
+    let mut first: E? = none
+    while true {
+        let task = left.pop() else { break }
+        let value = task.wait() else err {
+            if first == none { first = err }
+            continue
+        }
+        results.push(value)
+    }
+    let err = first else { return results }
+    fail err
+}
+
+/// `wait_each` for tasks without a result.
+fn wait_each_only(tasks: [Task[void]]) {
+    let mut left = tasks
+    left.reverse()
+    while true {
+        let task = left.pop() else { return }
+        task.wait()
+    }
+}
+
+/// `wait_each` for tasks without a result that can fail.
+fn wait_each_only_or_fail[E](tasks: [Task[void fails E]]) fails E {
+    let mut left = tasks
+    left.reverse()
+    let mut first: E? = none
+    while true {
+        let task = left.pop() else { break }
+        task.wait() else err {
+            if first == none { first = err }
+            continue
+        }
+    }
+    let err = first else { return }
+    fail err
 }
 
 /// Sets the maximum number of concurrently live M:N tasks (`limit >= 1`).

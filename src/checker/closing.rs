@@ -259,8 +259,8 @@ impl<'a> FnChecker<'a> {
         });
     }
 
-    /// Checks what closes at a `break` or a `continue`.
-    pub(super) fn leave_round(&mut self, again: bool, span: Span) {
+    /// Checks what closes at a `break` or a `continue`, or at a `return` with a value that points at `escaping`.
+    pub(super) fn leave_round(&mut self, again: bool, escaping: &[BorrowEntry], span: Span) {
         let Some(frame) = self.loop_frames.last() else {
             return;
         };
@@ -268,7 +268,7 @@ impl<'a> FnChecker<'a> {
         self.close_unfinished(frame.first_temp, frame.first_waiting);
         // The statements after this one don't run. Those of the loop only do if it goes on.
         let rest = self.remaining_scopes.split_off(if again { scopes } else { scopes - 1 });
-        self.leave(first, &[], Way::End, span);
+        self.leave(first, escaping, Way::End, span);
         self.remaining_scopes.extend(rest);
     }
 

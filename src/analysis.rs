@@ -60,6 +60,8 @@ pub enum On {
     List,
     TextList,
     Array,
+    /// A list or an array.
+    Items,
     Map,
     Optional,
     Float,
@@ -279,6 +281,63 @@ pub const METHODS: &[Method] = &[
         "is_empty() -> bool",
         false,
         "True when the list holds nothing.",
+    ),
+    method(
+        On::Items,
+        "filter",
+        "filter(f: &mut fn(&T) -> bool) -> [&T]",
+        false,
+        "The items that `f` says yes to: `users.filter(|u| u.age > 17)`. Numbers and other small values are copied.",
+    ),
+    method(
+        On::Items,
+        "map",
+        "map(f: &mut fn(&T) -> R) -> [R]",
+        false,
+        "What `f` gives for each item: `users.map(|u| u.name.len())`.",
+    ),
+    method(
+        On::Items,
+        "find",
+        "find(f: &mut fn(&T) -> bool) -> &T?",
+        false,
+        "The first item that `f` says yes to, or `none`.",
+    ),
+    method(
+        On::Items,
+        "any",
+        "any(f: &mut fn(&T) -> bool) -> bool",
+        false,
+        "True when `f` says yes to at least one item. It stops at the first one.",
+    ),
+    method(
+        On::Items,
+        "all",
+        "all(f: &mut fn(&T) -> bool) -> bool",
+        false,
+        "True when `f` says yes to every item, and for an empty list. It stops at the first no.",
+    ),
+    method(
+        On::Items,
+        "count",
+        "count(f: &mut fn(&T) -> bool) -> usize",
+        false,
+        "How many items `f` says yes to.",
+    ),
+    method(
+        On::List,
+        "retain",
+        "retain(f: &mut fn(&T) -> bool)",
+        true,
+        "Keeps the items that `f` says yes to, and closes the others: `users.retain(|u| u.age > 17)`.",
+    ),
+    method(
+        On::Items,
+        "sort_by",
+        "sort_by(f: &mut fn(&T, &T) -> bool)",
+        true,
+        "Sorts the list. `f` says whether its first item comes before the second: `users.sort_by(|a, b| a.age < b.age)`. \
+         Equal items keep their order.",
     ),
     method(
         On::List,
@@ -734,6 +793,7 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
             || (is_value && m.on == On::Any)
             || (is_value && m.on == On::Value && on != Some(On::Optional))
             || (m.on == On::Int && matches!(on, Some(On::SignedInt | On::UnsignedInt)))
+            || (m.on == On::Items && matches!(on, Some(On::List | On::Array)))
     };
     METHODS.iter().filter(fits)
 }
@@ -818,6 +878,8 @@ pub struct FnTy {
     pub params: Vec<(Option<String>, Ty, String)>,
     /// What comes after the parameters, as in `Symbol::results`.
     pub results: Vec<(&'static str, Ty, String)>,
+    /// The `fn(int)` of a `&fn(int)`, see `FnTypeExpr`.
+    is_closure: bool,
 }
 
 impl PartialEq for FnTy {
@@ -889,7 +951,7 @@ impl Ty {
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
             // It has no parts and no methods, so its name is enough.
-            TypeKind::CPtr { .. } => Ty::Named(fmt_type(ty)),
+            TypeKind::CPtr { .. } | TypeKind::Fails { .. } => Ty::Named(fmt_type(ty)),
             TypeKind::Optional(inner) => Ty::Opt(Box::new(Ty::from_expr(inner))),
             TypeKind::Fn(f) => {
                 let param = |p: &FnTypeParam| {
@@ -903,6 +965,7 @@ impl Ty {
                         (&f.error_type, &f.error_from),
                         &Ty::from_expr,
                     ),
+                    is_closure: f.is_closure,
                 })
             }
         }
@@ -1247,8 +1310,9 @@ impl fmt::Display for Ty {
             Ty::Range(inner) => write!(f, "{inner}..{inner}"),
             Ty::Ref { mutable, inner } => {
                 let sign = if *mutable { "&mut " } else { "&" };
-                match **inner {
+                match &**inner {
                     Ty::Opt(_) => write!(f, "{sign}({inner})"),
+                    Ty::Fn(function) if !function.is_closure => write!(f, "{sign}({inner})"),
                     _ => write!(f, "{sign}{inner}"),
                 }
             }
@@ -2046,6 +2110,19 @@ pub fn params_text(params: &[(Option<String>, Ty)]) -> String {
         .join(", ")
 }
 
+/// The types of the parameters of a closure, and what it gives.
+#[derive(Clone)]
+struct KnownClosure {
+    gets: Vec<Ty>,
+    gives: Ty,
+}
+
+impl Default for KnownClosure {
+    fn default() -> Self {
+        Self { gets: Vec::new(), gives: Ty::Unknown }
+    }
+}
+
 /// How a function is allowed to finish, and with which types.
 #[derive(Default, Clone)]
 struct FnContext {
@@ -2308,6 +2385,12 @@ struct Walker {
     /// End of each open block, innermost last.
     block_ends: Vec<usize>,
     function: FnContext,
+    /// What the calls around them know of the closures, by their places.
+    closures: HashMap<Span, KnownClosure>,
+    /// In a closure, the type of the first `return` so far.
+    returned: Option<Ty>,
+    /// The calls of `map`, and of `filter` after them, which give new values.
+    new_items: HashSet<Span>,
     /// Variables that an enclosing `for` loop is reading.
     looped: Vec<SymbolId>,
     probe: Option<Probe>,
@@ -3357,6 +3440,7 @@ impl Walker {
         let value = Ty::function(FnTy {
             params: f.params.iter().map(param).collect(),
             results: results.clone(),
+            is_closure: false,
         });
         let default = |(i, ty): &(usize, TypeExpr)| Some((f.type_params.get(*i)?.name.clone(), self.ty(ty)));
         let type_defaults = f.type_defaults.iter().filter_map(default).collect();
@@ -3758,7 +3842,7 @@ impl Walker {
             | TypeKind::Ref { inner, .. } => {
                 self.type_expr(inner);
             }
-            TypeKind::Map(key, value) => {
+            TypeKind::Map(key, value) | TypeKind::Fails { ok: key, err: value } => {
                 self.type_expr(key);
                 self.type_expr(value);
             }
@@ -3888,7 +3972,10 @@ impl Walker {
             }
             StmtKind::Return(value) => {
                 if let Some(value) = value {
-                    self.expr(value);
+                    let ty = self.expr(value);
+                    if let Some(returned) = self.returned.as_mut().filter(|ty| **ty == Ty::Unknown) {
+                        *returned = ty;
+                    }
                     self.expect(value, &self.function.result.clone());
                     if !self.function.returns_value {
                         self.error(
@@ -4852,9 +4939,43 @@ impl Walker {
                 unwrap(expr, ty)
             }
             ExprKind::Block(block) => self.block(block, is_value),
+            ExprKind::Closure(closure) => self.closure(closure, expr.span),
             // Only the condition of an `if`, see `if_let`.
             ExprKind::Let { .. } => Ty::named("bool"),
         }
+    }
+
+    /// The types of its parameters and of what it gives are in `closures`, if the call around it knows them.
+    fn closure(&mut self, closure: &Closure, span: Span) -> Ty {
+        let known = self.closures.get(&span).cloned().unwrap_or_default();
+        self.scopes.push(HashMap::new());
+        for (i, param) in closure.params.iter().enumerate() {
+            let ty = match &param.ty {
+                Some(ty) => {
+                    self.type_expr(ty);
+                    self.ty(ty)
+                }
+                None => known.gets.get(i).cloned().unwrap_or(Ty::Unknown),
+            };
+            let id = self.declare_local(&param.name, Kind::Param, param.name.span, ty);
+            self.symbols[id].visible = closure.body.span;
+        }
+        // A `return` in there leaves the closure. What it can give and fail with isn't checked here.
+        let function = &mut self.function;
+        let outside = (function.returns_value, function.can_fail);
+        (function.returns_value, function.can_fail) = (true, true);
+        let result = std::mem::replace(&mut function.result, known.gives);
+        let error = std::mem::replace(&mut function.error, Ty::Unknown);
+        let returned = self.returned.replace(Ty::Unknown);
+        let last = self.block(&closure.body, true);
+        let given = std::mem::replace(&mut self.returned, returned).unwrap_or(Ty::Unknown);
+        let function = &mut self.function;
+        (function.returns_value, function.can_fail) = outside;
+        (function.result, function.error) = (result, error);
+        self.scopes.pop();
+        let gives = if given == Ty::Unknown { last } else { given };
+        self.closures.entry(span).or_default().gives = gives;
+        Ty::Unknown
     }
 
     /// Reads a value that has to have the same type as `other`.
@@ -5537,7 +5658,7 @@ impl Walker {
 
     /// `s.map[str](x)` gives a method its types, and `r.handlers[i](x)` calls an item of a list. Only
     /// the type of the value in front tells which one it is. None if this isn't either of them.
-    fn call_with_brackets(&mut self, callee: &Expr, args: &[CallArg]) -> Option<Ty> {
+    fn call_with_brackets(&mut self, whole: &Expr, callee: &Expr, args: &[CallArg]) -> Option<Ty> {
         let (inner, types) = bracket_types(callee)?;
         let ExprKind::Field { object, field } = &inner.kind else {
             return None;
@@ -5552,7 +5673,7 @@ impl Walker {
         if self.are_types(&ty, &field.name, callee) {
             types.iter().for_each(|ty| self.type_expr(ty));
             let given = types.iter().map(|ty| self.ty(ty)).collect();
-            return Some(self.method(inner, ty, object, field, Some(given), args));
+            return Some(self.method((whole, inner), ty, object, field, Some(given), args));
         }
         let list = self.field_of(ty, object, field, None);
         let item = match &callee.kind {
@@ -5605,7 +5726,7 @@ impl Walker {
     }
 
     fn call(&mut self, whole: &Expr, callee: &Expr, args: &[CallArg]) -> Ty {
-        if let Some(result) = self.call_with_brackets(callee, args) {
+        if let Some(result) = self.call_with_brackets(whole, callee, args) {
             return result;
         }
         let (callee, given) = self.split_types(callee);
@@ -5682,7 +5803,7 @@ impl Walker {
                     |&id: &SymbolId| matches!(self.symbols[id].kind, Kind::Enum | Kind::Struct);
                 let Some(parent) = self.item_named(name).filter(is_type) else {
                     let ty = self.expr(object);
-                    return self.method(callee, ty, object, field, given, args);
+                    return self.method((whole, callee), ty, object, field, given, args);
                 };
                 if field.name == PROBE {
                     // With the types in brackets after the name.
@@ -6080,13 +6201,14 @@ impl Walker {
 
     fn method(
         &mut self,
-        callee: &Expr,
+        (whole, callee): (&Expr, &Expr),
         ty: Ty,
         object: &Expr,
         method: &Ident,
         given: Option<Vec<Ty>>,
         args: &[CallArg],
     ) -> Ty {
+        let of_item = self.item_fn(&ty, object, method, args);
         let actual = self.args(args);
         if method.name == PROBE {
             self.probe_value(object, ty);
@@ -6238,6 +6360,9 @@ impl Walker {
         {
             self.called.push((id, method.span));
         }
+        if let Some(item) = of_item {
+            return self.result_of_item_fn(item, (whole.span, object.span), &method.name, args, &actual);
+        }
         match (method.name.as_str(), target) {
             ("copy", _) => ty.copied(),
             ("string", _) => Ty::named("str"),
@@ -6278,6 +6403,56 @@ impl Walker {
             ("is_empty" | "contains" | "starts_with" | "ends_with", _)
             | ("is_some" | "is_none" | "is_nan" | "is_inf" | "is_finite", _) => Ty::named("bool"),
             _ => Ty::Unknown,
+        }
+    }
+
+    /// The type of the items that `filter`, `map` and the other methods with a function go over. A closure gets one of
+    /// them, and that is written down for it here.
+    fn item_fn(&mut self, ty: &Ty, object: &Expr, method: &Ident, args: &[CallArg]) -> Option<Ty> {
+        const WITH_ITEMS: [&str; 8] = ["filter", "map", "find", "any", "all", "count", "retain", "sort_by"];
+        let (Ty::List(item) | Ty::Array(item, _)) = ty.target() else { return None };
+        if !WITH_ITEMS.contains(&&method.name[..]) || self.method_of(ty.target(), &method.name).is_some() {
+            return None;
+        }
+        let item = (**item).clone();
+        let gets = item.clone().borrowed(false);
+        for arg in args.iter().filter(|arg| matches!(arg.value.kind, ExprKind::Closure(_))) {
+            let gives = if method.name == "map" { Ty::Unknown } else { Ty::named("bool") };
+            let count = if method.name == "sort_by" { 2 } else { 1 };
+            self.closures.insert(arg.value.span, KnownClosure { gets: vec![gets.clone(); count], gives });
+        }
+        // `map` makes new values, and `filter` and `find` give those as they are.
+        Some(if self.new_items.contains(&object.span) { item } else { gets })
+    }
+
+    fn result_of_item_fn(
+        &mut self,
+        item: Ty,
+        (call, list): (Span, Span),
+        name: &str,
+        args: &[CallArg],
+        actual: &[(Ty, bool)],
+    ) -> Ty {
+        match name {
+            "filter" => {
+                if self.new_items.contains(&list) {
+                    self.new_items.insert(call);
+                }
+                Ty::List(Box::new(item))
+            }
+            "map" => {
+                self.new_items.insert(call);
+                let by_closure = args.first().and_then(|arg| self.closures.get(&arg.value.span)).map(|known| known.gives.clone());
+                let gives = match actual.first() {
+                    Some((Ty::Fn(f), _)) => f.result(),
+                    _ => by_closure.unwrap_or(Ty::Unknown),
+                };
+                Ty::List(Box::new(gives.settled()))
+            }
+            "find" => Ty::opt(item),
+            "count" => Ty::named("usize"),
+            "retain" | "sort_by" => Ty::Void,
+            _ => Ty::named("bool"),
         }
     }
 
@@ -7446,6 +7621,7 @@ pub(crate) fn distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ast::{Node, in_block};
     use crate::checker::tests::programs;
     use crate::token::TokenKind;
     use crate::{checker, ir, lexer, modules, parser};
@@ -7481,6 +7657,16 @@ pub(crate) mod tests {
         // What a trait gives to a type has its code in the trait.
         let in_traits: Vec<FnDecl> = named.items.iter().flat_map(given_in).collect();
         functions.extend(&in_traits);
+        // A closure is a function of its own in the compiler. What its parameters are isn't known here.
+        let mut closures: Vec<Span> = Vec::new();
+        for f in &functions {
+            in_block(&f.body, &mut |node| {
+                if let Node::Expr(Expr { kind: ExprKind::Closure(_), span }) = node {
+                    closures.push(*span);
+                }
+            });
+        }
+        let in_closure = |s: &&Symbol| closures.iter().any(|c| c.start <= s.span.start && s.span.end <= c.end);
         // The compiler has no name for a pointer into a map. `loop_variables_match_the_compiler` looks
         // at those.
         let in_maps = names_in_map_loops(src);
@@ -7488,7 +7674,7 @@ pub(crate) mod tests {
             in_maps.contains(&s.span) && matches!(ty, Ty::Ref { .. }) && *ty != Ty::view()
         };
         let mut out = Vec::new();
-        for lowered in &module.functions {
+        for lowered in module.functions.iter().filter(|f| f.closure.is_none()) {
             let (name, args) = split_name(&lowered.name);
             let full_name = |f: &&&FnDecl| match &f.owner {
                 Some(owner) if owner == SELF => name.ends_with(&format!(".{}", f.name.name)),
@@ -7513,7 +7699,8 @@ pub(crate) mod tests {
             }
             let types: Types = names.into_iter().zip(args).collect();
             let mut seen: HashMap<&str, usize> = HashMap::new();
-            for s in &analysis.symbols {
+            let own: Vec<&Symbol> = analysis.symbols.iter().filter(|s| !in_closure(s)).collect();
+            for s in &own {
                 let inside = f.span.start <= s.span.start && s.span.end <= f.span.end;
                 if !inside || !s.kind.is_local() || s.name.starts_with('_') {
                     continue;
@@ -7523,10 +7710,10 @@ pub(crate) mod tests {
                     continue;
                 }
                 // After `let parts = text.split(",")`, there is no variable in the compiler if only one loop uses it.
-                let is_same = |other: &&Symbol| {
+                let is_same = |other: &&&Symbol| {
                     other.name == s.name && f.span.start <= other.span.start && other.span.end <= f.span.end
                 };
-                let variables = analysis.symbols.iter().filter(is_same).filter(|s| s.kind.is_local()).count();
+                let variables = own.iter().filter(is_same).filter(|s| s.kind.is_local()).count();
                 let is_left_out = variables > lowered.locals.iter().filter(|l| l.name == s.name).count();
                 if is_left_out && matches!(&ty, Ty::List(item) if **item == Ty::view()) {
                     continue;
@@ -7765,7 +7952,7 @@ pub(crate) mod tests {
                 // The checker handles these by itself.
                 let own = [
                     "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
-                    "swap", "reserve",
+                    "swap", "reserve", "retain",
                 ];
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;
@@ -8084,6 +8271,10 @@ pub(crate) mod tests {
         }
     }
 
+    /// In these programs, a type parameter is what a closure gives, as in `conv(&words, |w| w.len())`. This file can't work
+    /// that out yet, because it doesn't know the type of `w`.
+    const OF_CLOSURES: [&str; 2] = ["types_come_from_the_function", "in_generic_code"];
+
     /// Many programs without a mistake, with their names.
     fn programs_that_compile() -> Vec<(String, String)> {
         let files = [
@@ -8091,6 +8282,8 @@ pub(crate) mod tests {
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closures_run.txt"),
+            include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
@@ -8161,7 +8354,7 @@ fn main() {
     #[test]
     fn calls_match_the_compiler() {
         let all = programs_that_compile();
-        let (mut checked, mut open, mut wrong) = (0, 0, Vec::new());
+        let (mut checked, mut open, mut of_closures, mut wrong) = (0, 0, 0, Vec::new());
         for (name, src) in &all {
             let calls = compare_calls(src).unwrap_or_else(|| panic!("{name} has to compile"));
             for (at, ours, real) in calls {
@@ -8169,6 +8362,8 @@ fn main() {
                 if ours == "?" && ["types_from_a_method_of_t", "open"].contains(&&name[..]) {
                     // `x.put(Stack.new())`: what `put` takes depends on the type of `x`.
                     open += 1;
+                } else if ours.contains('?') && OF_CLOSURES.contains(&&name[..]) {
+                    of_closures += 1;
                 } else if !is_same(&ours, &real) {
                     let line = src[..at].matches('\n').count();
                     let line = src.lines().nth(line).unwrap_or_default().trim();
@@ -8177,7 +8372,7 @@ fn main() {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        assert_eq!(open, 24);
+        assert_eq!((open, of_closures), (24, 9));
         assert!(checked > 700, "{checked}");
     }
 
@@ -8278,10 +8473,16 @@ fn main() {
         }
         let mut real: HashMap<(String, String), usize> = HashMap::new();
         let mut compiled = HashSet::new();
+        // There is one for each version of a generic function.
+        let mut here: HashMap<String, usize> = HashMap::new();
         for f in ir::lower(&program, &registry).functions {
-            // There is one for each version of a generic function.
-            let mut here: HashMap<String, usize> = HashMap::new();
-            let caller = as_written(&f.name);
+            // The calls in a closure are calls of the function around it, which comes right after its closures.
+            let (closure, function) = f.name.rsplit_once(" in ").unwrap_or(("", &f.name));
+            // `apply(double, 1)` for a `&fn` makes a closure that calls `double`.
+            if closure.contains(" of ") {
+                continue;
+            }
+            let caller = as_written(function);
             let copied = second_copies(&f);
             let blocks = f.blocks.iter().filter(|b| !copied.contains(&b.id));
             for inst in blocks.flat_map(|block| &block.insts) {
@@ -8299,8 +8500,11 @@ fn main() {
                         .or_default() += 1;
                 }
             }
+            if f.with_next {
+                continue;
+            }
             compiled.insert(caller.clone());
-            for (callee, count) in here {
+            for (callee, count) in here.drain() {
                 let most = real.entry((caller.clone(), callee)).or_default();
                 *most = count.max(*most);
             }
@@ -8317,6 +8521,8 @@ fn main() {
             let mut held = analysis.held.values();
             name.ends_with(".equals") || held.any(|&id| full_name(&symbols[id]) == name)
         };
+        // `xs.map(double)` is a loop in the compiled program that calls `double`.
+        let is_in_a_loop = |name: &str| ["filter", "map", "count"].iter().any(|m| src.contains(&format!(".{m}({name})")));
         // A generic function that nothing uses isn't compiled.
         let ours = ours
             .into_iter()
@@ -8328,7 +8534,7 @@ fn main() {
             let wanted = real.get(pair).copied().unwrap_or(0);
             let is_fine = match found.cmp(&wanted) {
                 std::cmp::Ordering::Equal => true,
-                std::cmp::Ordering::Less => is_open(&pair.1),
+                std::cmp::Ordering::Less => is_open(&pair.1) || is_in_a_loop(&pair.1),
                 std::cmp::Ordering::Greater => is_hidden(&pair.1),
             };
             let (caller, callee) = pair;
@@ -8578,17 +8784,24 @@ fn up() -> Up { return Up(n: 1) }
                 _ => format!("{}_{path}", s.name),
             }
         };
-        // The compiler knows `sync.catch_panic` by its name, and takes another function if there is no `R`.
+        // The compiler knows `sync.spawn` and `sync.catch_panic` by their names, and takes another function if there is no
+        // `R`.
         let name_at = |s: &Symbol, at: Span| {
             let types = analysis.filled.get(&at.start);
-            let is_only = s.name == "catch_panic" && types.is_some_and(|t| !t.contains_key("R"));
-            match is_only {
-                true => new_name(s).replace("catch_panic", "catch_panic_only"),
+            let is_known = matches!(s.name.as_str(), "spawn" | "spawn_os" | "catch_panic");
+            match is_known && types.is_some_and(|t| !t.contains_key("R")) {
+                true => new_name(s).replace(&s.name, &format!("{}_only", s.name)),
                 false => new_name(s),
             }
         };
         let imports = project.files.iter().flat_map(|f| &f.program.imports);
         let mut edits: Vec<(Span, String)> = imports.map(|i| (i.span, String::new())).collect();
+        // It knows `Task[void]` by its name, too. These take one, and no program in `stdlib` needs them.
+        let functions = project.files.iter().flat_map(|f| &f.program.items).filter_map(|item| match item {
+            Item::Fn(f) if f.name.name.starts_with("wait_each_") => Some(f.span),
+            _ => None,
+        });
+        let gone: Vec<Span> = functions.collect();
         for s in symbols
             .iter()
             .filter(|s| !s.kind.is_local() && s.parent.is_none())
@@ -8610,6 +8823,8 @@ fn up() -> Up { return Up(n: 1) }
                 None => {}
             }
         }
+        edits.retain(|(at, _)| !gone.iter().any(|f| f.start <= at.start && at.end <= f.end));
+        edits.extend(gone.iter().map(|f| (*f, String::new())));
         // JSON knows `encode` by the full name of the trait, and in one text the trait has another name.
         let files = project.files.iter().filter(|file| !file.path.ends_with("collections/json.kr"));
         let texts = files.map(|file| {
@@ -8810,6 +9025,8 @@ fn main() {
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closures_run.txt"),
+            include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
@@ -8859,6 +9076,9 @@ fn main() {
                 let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
                 for (var, ty, real) in vars {
                     let ours = in_compiler(&ty);
+                    if ours.contains('?') && OF_CLOSURES.contains(&&name[..]) {
+                        continue;
+                    }
                     assert!(is_same(&ours, &real), "{var} in {name}: {ours} and {real}");
                     checked.fetch_add(1, Relaxed);
                 }
@@ -9224,6 +9444,8 @@ fn main() {
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closures_run.txt"),
+            include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];
         let all = files.into_iter().flat_map(programs);

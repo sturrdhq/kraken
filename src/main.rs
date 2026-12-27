@@ -2,7 +2,10 @@ mod analysis;
 mod ast;
 mod c_code;
 mod cache;
+mod calls;
 mod checker;
+mod clang;
+mod closure_versions;
 mod codegen_c;
 mod cpu;
 mod crashes;
@@ -19,6 +22,7 @@ mod lsp_update;
 mod manifest;
 mod modules;
 mod names;
+mod objects;
 mod parallel_build;
 mod parser;
 mod parts;
@@ -554,6 +558,7 @@ fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeR
         process::exit(1);
     }
     unused::remove_unused_std(&mut module, &registry);
+    closure_versions::write_out(&mut module);
     (module, registry, project)
 }
 

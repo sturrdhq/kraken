@@ -6,7 +6,7 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ListOp, MAX_ARRAY_BYTES,
+    Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, ListOp, MAX_ARRAY_BYTES,
     REPLACE, StructDef, TextOp, Type, TypeRegistry, VariantDef, has_unknown_ty, is_view, item_expected,
     pointee_expected,
 };
@@ -15,7 +15,9 @@ mod answers;
 mod borrows;
 mod c_types;
 mod closing;
+mod closures;
 mod calls;
+mod chains;
 mod consts;
 mod decls;
 mod exprs;
@@ -29,6 +31,7 @@ mod lists;
 mod own_names;
 mod quoted;
 mod stmts;
+mod taken;
 mod temporary;
 mod traits;
 mod uses;
@@ -485,6 +488,9 @@ struct ExprInfo {
     beyond_depth: Option<usize>,
     /// Set for a new value that closes itself and that nothing keeps yet (see `OpenTemp`).
     temp: Option<usize>,
+    /// For a new closure, what the values that it gives lead to. Nobody can get at anything else behind it, unless they
+    /// keep the closure itself.
+    gives: Option<Box<closures::Gives>>,
 }
 
 impl ExprInfo {
@@ -500,6 +506,7 @@ impl ExprInfo {
             diverges: false,
             beyond_depth: None,
             temp: None,
+            gives: None,
         }
     }
 
@@ -767,6 +774,9 @@ struct RemainingScope<'a> {
     loop_depth: Option<usize>,
     loop_stmts: Option<&'a [Stmt]>,
     loop_cond: Option<&'a Expr>,
+    /// True for the body of a closure. A `return` in it ends one round, and what comes after the closure still runs.
+    /// So whoever follows a `Jump::Return` from the inner scopes to the outer ones has to stop here.
+    is_closure: bool,
 }
 
 // =============================================================================
@@ -826,6 +836,8 @@ struct FnChecker<'a> {
     /// The name in the call that is being checked, if it stands right before `try` or `else`. True for an `else` without
     /// a name for the error.
     call_before_else: Option<(Span, bool)>,
+    /// The expression that is a statement of its own right now, so nothing uses its value.
+    statement: Option<Span>,
     /// What is closing right now, for error messages.
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
@@ -844,7 +856,17 @@ struct FnChecker<'a> {
     /// One hidden variable per parameter, in order, right after the parameters. Each stands for the
     /// caller's data that the parameter points at, so a borrow can be traced back to where it came
     /// from and compared with `from`. They never lock anything.
-    stand_ins: std::ops::Range<VarId>,
+    ///
+    /// The first entry has the parameters of this function. After it come those of each closure around what is being
+    /// checked, and `sig` has all of them in the same order.
+    params: Vec<closures::Params>,
+    /// The closures around what is being checked, the innermost one last.
+    closures: Vec<closures::Around>,
+    /// What a closure has to fit in a call of a generic function, as far as that is known. None if the function doesn't
+    /// take a closure there.
+    closure_types: HashMap<Span, Option<Type>>,
+    /// Where the `*f` of a `&*f` or `&mut *f` is that is being checked, and whether it is a `&mut`.
+    lends_closure: Option<(bool, Span)>,
     /// The state each loop settled on when it was last checked, by where its body starts.
     settled_loops: HashMap<usize, Vec<VarInfo>>,
 
@@ -921,6 +943,7 @@ impl<'a> FnChecker<'a> {
             pinned: Vec::new(),
             path_goes_on: false,
             call_before_else: None,
+            statement: None,
             closing_now: None,
             remaining_scopes: Vec::new(),
             body: None,
@@ -942,7 +965,10 @@ impl<'a> FnChecker<'a> {
             closes_self: decl.is_auto,
             caller_var: 0,
             new_values: 0,
-            stand_ins: decl.params.len()..2 * decl.params.len(),
+            params: vec![closures::Params { first: 0, count: decl.params.len() }],
+            closures: Vec::new(),
+            closure_types: HashMap::new(),
+            lends_closure: None,
         };
 
         // Parameters live on the function's stack frame (`declared_depth = 1`),
@@ -951,28 +977,7 @@ impl<'a> FnChecker<'a> {
             let mut p_diags = Vec::new();
             let ty = resolve_type_with_registry(registry, &p.ty, false, &mut p_diags);
             let id = checker.vars.len();
-            let is_pointer = matches!(ty, Type::Ref { .. } | Type::StrView);
-            let pointers = |(place, kept): (Vec<String>, Type)| BorrowEntry {
-                target: checker.stand_ins.start + id,
-                // The path starts at what a pointer parameter points at. The pointers kept in any
-                // other parameter are one hop further.
-                fields: if is_pointer { Vec::new() } else { place.iter().map(String::as_str).chain([HOP]).map(str::to_string).collect() },
-                deep: !is_pointer,
-                flat: match &ty {
-                    Type::Ref { inner, .. } => !registry.contains_borrow(inner),
-                    other => *other == Type::StrView,
-                },
-                from_mut_reborrow: false,
-                through: false,
-                several: !is_pointer && registry.keeps_several_pointers(&kept),
-                came_in: None,
-                in_new: 0,
-                new_value: None,
-                mutable: !registry.mut_ref_inner_types(&kept).is_empty(),
-                held_in: HeldIn::new(&ty, place),
-                span: p.span,
-            };
-            let holds_borrows = registry.pointer_places(&ty).into_iter().map(pointers).collect();
+            let holds_borrows = closures::first_borrows(registry, &ty, decl.params.len() + id, p.span);
             let mut closers = registry.closers(&ty);
             if decl.is_auto
                 && let Type::Struct(name) = &ty

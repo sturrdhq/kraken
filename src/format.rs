@@ -1228,6 +1228,9 @@ impl<'a> Printer<'a> {
                 concat(docs)
             }
             TypeKind::Optional(inner) => concat(vec![self.type_expr(inner), self.tok()]),
+            TypeKind::Fails { ok, err } => {
+                concat(vec![self.type_expr(ok), text(" "), self.tok(), text(" "), self.type_expr(err)])
+            }
             TypeKind::Fn(f) => {
                 let word = self.tok();
                 let params = self.delimited(f.params.len(), true, false, |p, i| {
@@ -1584,7 +1587,30 @@ impl<'a> Printer<'a> {
                 Some((first, expr)) => self.whole_if(Some(first), expr),
                 None => self.block(block, BlockStyle::Auto),
             },
+            ExprKind::Closure(closure) => self.closure(closure),
         }
+    }
+
+    /// Prints `|a, b: int| a + b`. The parameters always share a line.
+    fn closure(&mut self, closure: &Closure) -> Doc {
+        let mut docs = vec![self.tok()];
+        for (i, param) in closure.params.iter().enumerate() {
+            match &param.ty {
+                Some(ty) => docs.extend([self.name_colon(), self.type_expr(ty)]),
+                None => docs.push(self.tok()),
+            }
+            if i + 1 < closure.params.len() {
+                docs.extend([self.tok(), text(" ")]);
+            } else {
+                docs.extend([self.drop_separators(), self.tok()]);
+            }
+        }
+        docs.push(text(" "));
+        docs.push(match closure.body.stmts.as_slice() {
+            [stmt] if !closure.is_block => self.stmt(stmt),
+            _ => self.block(&closure.body, BlockStyle::Auto),
+        });
+        concat(docs)
     }
 
     /// Prints `1 | 2 | 3`. As many values as possible share a line.
@@ -1830,13 +1856,34 @@ impl<'a> Printer<'a> {
             return concat(vec![open, arg, comments, self.tok()]);
         }
         let named = args.iter().any(|a| a.name.is_some());
-        self.delimited(args.len(), named, false, |p, i| {
+        let arg = |p: &mut Self, i: usize| {
             let name = match args[i].name {
                 Some(_) => p.name_colon(),
                 None => Doc::Nil,
             };
             concat(vec![name, p.expr(&args[i].value)])
-        })
+        };
+        // So does a closure with a block at the end: `retry(3, |i| {` ... `})`.
+        let first = args.first().map_or(0, |a| a.span.start);
+        let is_long = |a: &CallArg| matches!(&a.value.kind, ExprKind::Closure(c) if c.is_block);
+        if args.last().is_some_and(is_long) && !self.has_comments_or_lines(first, args[args.len() - 1].value.span.start) {
+            let mut docs = vec![self.tok()];
+            for i in 0..args.len() {
+                docs.push(arg(self, i));
+                docs.extend(if i + 1 < args.len() { [self.tok(), text(" ")] } else { [self.drop_separators(), Doc::Nil] });
+            }
+            docs.push(self.tok());
+            return concat(docs);
+        }
+        self.delimited(args.len(), named, false, arg)
+    }
+
+    /// Whether there is a comment or a new line between the bracket here and the token at `end`. The first argument
+    /// starts at `first`.
+    fn has_comments_or_lines(&self, first: usize, end: usize) -> bool {
+        let toks = self.toks[self.cur..].iter().take_while(|t| t.span.start <= end);
+        toks.skip(1).any(|t| !t.lead.is_empty() || t.on_new_line && t.span.start > first)
+            || !self.toks[self.cur].trail.is_empty()
     }
 
     /// Prints a bracketed list with commas. When it takes several lines, each item gets its own
@@ -2210,6 +2257,8 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/methods_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closures_run.txt"),
+            include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
@@ -2228,6 +2277,10 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
+            include_str!("../tests/programs/task_results_run.txt"),
+            include_str!("../tests/programs/task_closures_run.txt"),
+            include_str!("../tests/programs/caught_closures_run.txt"),
+            include_str!("../tests/programs/task_lists_run.txt"),
         ];
         for (name, src, _) in files.into_iter().flat_map(crate::checker::tests::programs) {
             assert_eq!(fmt(&src).trim_end(), src, "{name}");
@@ -2421,6 +2474,8 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closures_run.txt"),
+            include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
@@ -2638,6 +2693,8 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/methods_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closures_run.txt"),
+            include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/quoted_run.txt"),

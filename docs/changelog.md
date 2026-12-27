@@ -4,10 +4,29 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 `kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
 
+## 0.2.4
+
+### New
+
+- `try` turns an error into the one of the function. With `fails str`, it takes a `&str` and every error with an `impl Debug`: `fn load(text: &str) -> [int] fails str { return try json.parse(text) }`. For an own error type, write the way once: `impl From[json.ParseError] for AppError { fn from(error: json.ParseError) -> Self { return AppError.Json(error) } }`.
+
+### Faster
+
+- Functions that can fail need fewer instructions while nothing fails.
+- Channels of `std/sync` need less processor time if a thread sends faster than the others take, up to a quarter less for many small values. With several senders and receivers at once, they wait less for each other.
+
+### Programs that do something else now
+
+- `print(err)` and `f"{err}"` show the text of an error of `json`, `toml`, `csv`, `regex` and `http`, such as `line 1, column 5: expected a value, but the text ended`. Before, they showed its fields. `err.to_text()` stays.
+
 ## 0.2.3
 
 - A text in quotes works wherever a `str` is needed: `User(name: "Ada")`, `names.push("Bo")`, `return "none"`. `str("Ada")` still works.
 - `when` works with a `str?`, a `&int`, a `bool?` and other optionals and pointers of texts, numbers, chars and bools.
+
+### Repaired
+
+- The compiler accepted some wrong programs that could read memory after it was freed. It refuses them now. If you have an older version, update.
 
 ## 0.2.2
 

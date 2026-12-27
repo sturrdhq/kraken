@@ -1,0 +1,149 @@
+// Wrong programs with a list function and a closure of `sync.spawn` or `sync.catch_panic`, each with the first error and its
+// help after `//>`.
+=== a_task_for_each_item_takes_the_same_text
+import "std/sync"
+
+fn main() {
+    let xs = [1, 2]
+    let text = str("a")
+    let tasks = xs.map(|x| sync.spawn(|| text.len() + x as usize))
+    for task in tasks { print(task.wait()) }
+}
+//> this closure can't give `text` away
+//> use a pointer to it, or a `.copy()`
+
+=== the_list_is_gone_after_the_task
+import "std/sync"
+
+fn main() {
+    let xs = [1, 2]
+    let task = sync.spawn(|| xs.map(|x| x + 1))
+    print(task.wait(), xs)
+}
+//> `xs` was already moved
+//> give the closure a copy, made before it: `let own = xs.copy()`
+
+=== a_task_gives_pointers_into_its_list
+import "std/sync"
+
+struct User {
+    age: int
+}
+
+fn main() {
+    let users = [User(age: 1), User(age: 2)]
+    let task = sync.spawn(|| users.filter(|u| u.age > 1))
+    print(task.wait().len())
+}
+//> a task can't give a `[&User]`
+//> give a value without pointers, such as a copy
+
+=== a_chain_in_a_task_changes_a_copy
+import "std/sync"
+
+fn main() {
+    let xs = [1, 2]
+    let mut n = 0
+    let task = sync.spawn(|| xs.map(|x| {
+        n += 1
+        x
+    }))
+    print(task.wait(), n)
+}
+//> this closure can't change `n`, because it has a copy of it
+//> give the new value back as the result of the closure
+
+=== a_task_takes_a_pointer_to_an_item
+import "std/sync"
+
+fn main() {
+    let names = [str("a"), str("b")]
+    let tasks = names.map(|n| sync.spawn(|| n.len()))
+    for task in tasks { print(task.wait()) }
+}
+//> this closure can't take `n` along
+//> make a text of its own first: `let n = str(n)`
+
+=== a_chain_in_catch_panic_changes_something
+import "std/sync"
+
+fn main() {
+    let xs = [1, 2]
+    let mut n = 0
+    let ys = sync.catch_panic(|| xs.map(|x| {
+        n += 1
+        x
+    })) else []
+    print(ys, n)
+}
+//> this closure can't change `n`
+//> give the new value back as the result of the closure
+
+=== a_task_gives_a_list_without_a_type
+import "std/sync"
+
+fn main() {
+    let xs = [1, 2]
+    let task = sync.spawn(|| {
+        print(xs.count(|x| x > 1))
+        []
+    })
+    print(task.wait())
+}
+//> nothing says what type this closure gives
+//> give the value a type first: `let items: [int] = []`
+
+=== a_closure_of_map_gives_the_text_of_the_task_away
+import "std/sync"
+
+fn eat(s: str) -> usize { return s.len() }
+
+fn main() {
+    let xs = [1, 2]
+    let text = str("a")
+    let task = sync.spawn(|| xs.map(|x| eat(text) + x as usize))
+    print(task.wait())
+}
+//> this closure can't give `text` away
+//> use a pointer to it, or a `.copy()`
+
+=== the_task_changes_the_list_of_the_chain
+import "std/sync"
+
+fn main() {
+    let mut xs = [1, 2]
+    let task = sync.spawn(|| {
+        for x in xs.filter(|x| x > 0) {
+            xs.push(x)
+        }
+        xs.len()
+    })
+    print(task.wait())
+}
+//> cannot push into `xs` while it is borrowed
+
+=== a_wrong_type_in_a_closure_in_a_task
+import "std/sync"
+
+fn main() {
+    let xs = [1, 2]
+    let task = sync.spawn(|| xs.map(|x| x + "a"))
+    print(task.wait())
+}
+//> cannot apply `+` to `i64` and `&str`
+
+=== a_field_is_gone_after_the_task
+import "std/sync"
+
+struct Data {
+    xs: [int]
+    k: int
+}
+
+fn main() {
+    let data = Data(xs: [1, 2], k: 1)
+    let task = sync.spawn(|| data.xs.filter(|x| x > data.k))
+    print(task.wait(), data.k, data.xs)
+}
+//> `data.xs` was already moved
+//> give the closure a copy, made before it: `let own = data.xs.copy()`
