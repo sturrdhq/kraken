@@ -6100,7 +6100,7 @@ impl<'a> FnLowerer<'a> {
                 let made = self.lower_steps(parts, Printed::No);
                 let view = self.new_local("_sview", Type::StrView);
                 self.emit(IrInst::StrAsView { dst: view, str_val: made, is_ref: false });
-                self.emit(IrInst::Call { dst: None, callee: IrCallee::Text(op), args: vec![out, view] });
+                self.emit(IrInst::Call { dst: None, callee: IrCallee::Text(op), args: vec![out, view], at });
                 self.drop_temp_now(made);
                 return None;
             }
