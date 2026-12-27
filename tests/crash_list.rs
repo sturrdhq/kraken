@@ -445,8 +445,8 @@ fn tell(which: int) -> int {
 }
 fn main() {
     for which in 0..2 {
-        sync.@show@catch_panic(show, which)
-        sync.@tell@catch_panic(tell, which)
+        @show@sync.catch_panic(show, which)
+        @tell@sync.catch_panic(tell, which)
     }
 }
 ",
