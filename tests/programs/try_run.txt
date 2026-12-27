@@ -1,4 +1,5 @@
 === every_error_that_has_a_text_or_a_from
+--- main.kr
 import "std/json"
 import "std/toml"
 
@@ -135,6 +136,7 @@ fn main() {
 //> by hand
 
 === conversions_in_generic_code
+--- main.kr
 import "std/json"
 
 struct Point { x: int, y: int }
@@ -240,6 +242,7 @@ fn main() {
 //> 5 is odd
 
 === the_error_goes_away_exactly_once
+--- main.kr
 struct Noisy {
     name: str
 
@@ -328,6 +331,7 @@ fn main() {
 //> Part(len: 7)
 
 === an_error_that_points_into_something_local
+--- main.kr
 struct Bad { word: &str }
 
 impl Debug for Bad {
@@ -418,6 +422,7 @@ fn main() {
 //> 12345
 
 === a_conversion_that_crashes
+--- main.kr
 import "std/sync"
 
 struct Loud { name: str }
@@ -477,6 +482,7 @@ fn main() {
 //> false
 
 === an_optional_and_no_value
+--- main.kr
 struct Gone { id: int }
 
 impl Debug for Gone {
@@ -615,6 +621,7 @@ pub fn put(n: int) -> int fails Full {
 //> mine: 10
 
 === own_types_with_the_name_of_the_trait
+--- main.kr
 struct From { place: str }
 
 enum Other { From(int) }
@@ -627,6 +634,7 @@ fn main() {
 //> From(place: "1") From(2)
 
 === an_own_function_beside_a_from
+--- main.kr
 struct Bad { n: int }
 
 struct Own {
@@ -658,6 +666,7 @@ fn main() {
 //> Own(n: 500)
 
 === a_from_that_the_type_already_has
+--- main.kr
 struct Bad { n: int }
 
 struct Own {
@@ -682,6 +691,7 @@ fn main() {
 //> Own(n: 50)
 
 === in_a_trait_and_a_generic_type
+--- main.kr
 import "std/json"
 
 trait Reader {
