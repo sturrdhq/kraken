@@ -162,7 +162,7 @@ error: `free_text` is different in "store.h"
    = note: in C: `void free_text(void *)`
    = help: write `fn free_text(p: *mut u8)`
 
-error: `TWICE` is different in "store.h"
+error: the macro `TWICE` in "store.h" can't be used like this
   --> src/main.kr:24:8
    |
 24 |     fn TWICE(x: i32) -> u8

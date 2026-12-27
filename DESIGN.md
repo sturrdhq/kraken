@@ -1326,7 +1326,7 @@ An `extern "C"` block declares functions and structs of C. Around them, a progra
 
 - **The header is always named.** When the program is built, clang compares every declaration with it. A wrong size, sign, name or number of parameters is an error, and the message shows how to write the declaration. `kraken check` doesn't need the header, so it doesn't compare.
 - **C functions and structs only exist in the file that declares them.** They can't be `pub`, and nothing that is `pub` can have a C pointer in its signature.
-- **A macro that is used like a function** can be declared like one, with the types that fit. If there is also a function with that name, Kraken calls the function.
+- **A macro that is used like a function** can be declared like one, with the types that fit. It can also be a statement, such as `do { .. } while (0)`. Then it has no result. If there is also a function with that name, Kraken calls the function.
 - **`struct sqlite3` has no fields here.** Only C knows what is in it, so a program can only have a pointer to it.
 - **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call. For a `&str`, use `c.text`, because C text ends with a zero byte.
 - **Null:** if C gives null for a type without a `?`, that is a panic.

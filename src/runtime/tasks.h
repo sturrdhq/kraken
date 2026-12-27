@@ -57,9 +57,7 @@ void __tsan_release(void* at);
 #endif
 #endif
 
-/* For ThreadSanitizer, a task and its worker are two threads. These few functions hand
- * over between them, so it should not look at what they use. */
-#define KR_NO_THREAD_CHECK KR_UNUSED __attribute__((no_sanitize("thread")))
+/* These few functions hand over between a task and its worker. */
 #define KR_HANDOVER KR_NOINLINE KR_NO_THREAD_CHECK
 
 /* What this task or thread did before `gives`, has happened for whoever `takes` it. */

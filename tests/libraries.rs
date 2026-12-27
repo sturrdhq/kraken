@@ -1,0 +1,206 @@
+//! Libraries: folders that `[dependencies]` in a `kraken.toml` names.
+//!
+//! Each case in `tests/libraries/*.txt` has files, and commands with what they have to print. `library colors` and
+//! `program shop` in a `kraken.toml` stand for a whole `[package]`. A line with `! ` has to be in the error, in this order.
+
+use std::env;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod common;
+use common::text;
+
+/// A folder for one case, which is removed at the end.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Folder {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("kraken_libraries_{}_{count}", std::process::id()));
+        fs::create_dir_all(&path).expect("creates the folder");
+        Folder(path.canonicalize().expect("is there"))
+    }
+
+    /// `name` can be a link: `a/b.kr -> c.kr`.
+    fn write(&self, name: &str, text: &str) {
+        let (name, link) = name.split_once(" -> ").map_or((name, None), |(name, to)| (name, Some(to)));
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().expect("has a parent")).expect("creates the folder");
+        match link {
+            Some(to) => symlink(to, path).expect("makes the link"),
+            None => fs::write(path, text).expect("writes the file"),
+        }
+    }
+
+    /// Runs `kraken`, and gives its code, output and errors.
+    fn kraken(&self, inside: &str, args: &str) -> (Option<i32>, String, String) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kraken"));
+        let output = command.args(args.split_whitespace()).current_dir(self.0.join(inside)).output().expect("starts kraken");
+        (output.status.code(), text(&output.stdout), text(&output.stderr))
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// This Kraken without the last number, such as `0.4`.
+const THIS: &str = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
+
+/// Writes the files of a case. Returns the folder and the commands.
+fn set_up(case: &str) -> (Folder, &str) {
+    let (files, commands) = case.split_once("\n$ ").expect("has a command");
+    let folder = Folder::new();
+    for file in files.split("--- ").skip(1) {
+        let (name, content) = file.split_once('\n').unwrap_or((file, ""));
+        let mut content = format!("{}\n", content.trim_end());
+        for (kind, more) in [("library", format!("kraken = \"{THIS}\"\n")), ("program", String::new())] {
+            if let Some(rest) = content.strip_prefix(kind).filter(|_| name.ends_with("kraken.toml")) {
+                let (name, rest) = rest.trim_start().split_once('\n').expect("ends the line");
+                content = format!("[package]\nname = \"{name}\"\nversion = \"1.4.0\"\n{more}{rest}");
+            }
+        }
+        folder.write(name, &content);
+    }
+    (folder, commands)
+}
+
+/// Runs all cases of a file, three at a time.
+fn check(file: &str, least: usize) {
+    let cases: Vec<(&str, String, Vec<&str>)> =
+        file.split("=== ").skip(1).filter_map(|case| case.split_once('\n')).map(|(name, case)| (name, case.to_string(), Vec::new())).collect();
+    assert!(cases.len() >= least, "only {} cases", cases.len());
+    let wrong = common::wrong_ones(&cases, |name, case, _| {
+        if name.ends_with("(mac)") && !cfg!(target_os = "macos") {
+            return None;
+        }
+        let (folder, commands) = set_up(case);
+        commands.split("\n$ ").find_map(|command| {
+            let (command, want) = command.split_once('\n').unwrap_or((command, ""));
+            let (inside, args) = command.split_once(' ').expect("a folder and a command");
+            let (code, out, err) = folder.kraken(inside, args);
+            let (errors, lines): (Vec<&str>, Vec<&str>) = want.trim_end().lines().partition(|line| line.starts_with("! "));
+            let mut rest = err.as_str();
+            let missing = errors.iter().find(|line| match rest.split_once(&line[2..]) {
+                Some((_, after)) => {
+                    rest = after;
+                    false
+                }
+                None => true,
+            });
+            let is_right = if errors.is_empty() {
+                code == Some(0) && out.trim_end() == lines.join("\n") && err.is_empty()
+            } else {
+                // After a crash, `> ` is in front of the output.
+                let is_out = lines.is_empty() || lines.iter().map(|line| line.trim_start_matches("> ")).eq(out.lines());
+                code == Some(1) && is_out && missing.is_none() && !err.contains("SECRET") && !err.contains("panicked")
+            };
+            (!is_right).then(|| format!("`{command}` gave {code:?}\n{out}{err}(not there: {missing:?})"))
+        })
+    });
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+#[test]
+fn libraries_work() {
+    check(include_str!("libraries/work.txt"), 12);
+}
+
+#[test]
+fn wrong_libraries_are_refused() {
+    check(include_str!("libraries/refused.txt"), 30);
+}
+
+/// `kraken test`, `fmt` and `lint --fix` in a program are about its own files.
+#[test]
+fn a_library_is_never_changed_or_tested() {
+    let folder = Folder::new();
+    let library = format!("[package]\nname = \"colors\"\nversion = \"1.4.0\"\nkraken = \"{THIS}\"\n");
+    let colors = "import \"std/clock\"\npub fn red()->int{\n  let mut a=31\n  return a }\ntest \"theirs\" { assert(false) }\n";
+    folder.write("colors/kraken.toml", &library);
+    folder.write("colors/src/c.kr", colors);
+    let program = "[package]\nname = \"shop\"\nversion = \"0.1.0\"\n[dependencies]\ncolors = { path = \"../colors\" }\n";
+    folder.write("shop/kraken.toml", program);
+    let main = "import \"colors\"\nimport \"std/clock\"\n\nfn main() {\n    let mut a = colors.red()\n    print(a)\n}\n";
+    folder.write("shop/src/main.kr", &format!("{main}\ntest \"ours\" {{ assert(colors.red()==31) }}\n"));
+
+    let (code, out, err) = folder.kraken("shop", "test");
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert!(out.contains(":: ours") && out.contains("1 passed, 0 failed") && !out.contains("theirs"), "{out}");
+    for command in ["fmt", "lint --fix"] {
+        let (code, out, err) = folder.kraken("shop", command);
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{command}: {out}");
+        assert!(!out.contains("colors"), "{command}: {out}");
+    }
+    let own = fs::read_to_string(folder.0.join("shop/src/main.kr")).expect("is there");
+    assert!(own.contains("let a = colors.red()") && own.contains("colors.red() == 31") && !own.contains("clock"), "{own}");
+    assert_eq!(fs::read_to_string(folder.0.join("colors/src/c.kr")).expect("is there"), colors);
+}
+
+/// `kraken lint` checks each file by itself, but a library that can't be used is only one mistake.
+#[test]
+fn lint_with_a_wrong_library() {
+    let folder = Folder::new();
+    folder.write("shop/kraken.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\n[dependencies]\ncolors = { path = \"../colors\" }\n");
+    lint_finds_the_library(&folder);
+    // The folder is there now, but it is no library.
+    folder.write("colors/src/c.kr", "");
+    lint_finds_the_library(&folder);
+}
+
+#[track_caller]
+fn lint_finds_the_library(folder: &Folder) {
+    // Nobody imports it.
+    let main = "import \"m\"\nfn main() { let mut a = m.one()\n print(a) }\n";
+    folder.write("shop/src/main.kr", main);
+    folder.write("shop/src/m/m.kr", "import \"n\"\npub fn one() -> int { return n.one() }\n");
+    folder.write("shop/src/n/n.kr", "pub fn one() -> int { return 1 }\n");
+    for args in ["lint", "lint --fix"] {
+        let (code, out, _) = folder.kraken("shop", args);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("../colors") && out.matches("error: ").count() == 1, "{out}");
+        assert!(out.contains("1 error, 0 warnings"), "{out}");
+    }
+    assert_eq!(fs::read_to_string(folder.0.join("shop/src/main.kr")).expect("is there"), main);
+    let (code, out, _) = folder.kraken("shop", "lint --error-format=json");
+    assert_eq!((code, out.matches("\"severity\"").count()), (Some(1), 1), "{out}");
+}
+
+/// The names in C are made of the words for the libraries, so they don't depend on the folder. The finished program and
+/// its crashes don't show where the library was.
+#[test]
+fn no_path_of_this_computer() {
+    let case = include_str!("libraries/work.txt").split("=== ").find(|case| case.starts_with("two_with_one_name\n"));
+    let made = || {
+        let (folder, _) = set_up(case.expect("this case is there"));
+        let (code, c, err) = folder.kraken("shop", "emit-c src/main.kr");
+        assert_eq!((code, err.as_str()), (Some(0), ""));
+        let (code, _, err) = folder.kraken("shop", "build");
+        assert_eq!((code, err.as_str()), (Some(0), ""));
+        let program = fs::read(folder.0.join("shop/target/shop")).expect("was built");
+        let own = folder.0.file_name().expect("has a name").to_str().expect("is plain").to_string();
+        assert!(!text(&program).contains(&own), "the program knows {own}");
+        c
+    };
+    let c = made();
+    assert!(c == made(), "the C code depends on the folder");
+
+    // Each of the two types with one name is freed as what it is.
+    let folder = Folder::new();
+    folder.write("main.c", &c);
+    let flags = "-std=c11 -fwrapv -fexceptions -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined main.c -lm -pthread -o main";
+    let built = Command::new("clang").args(flags.split(' ')).current_dir(&folder.0).output().expect("starts clang");
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    // Only Linux can find memory that is never freed.
+    let leaks = format!("detect_leaks={}", u8::from(cfg!(target_os = "linux")));
+    let output = Command::new(folder.0.join("main")).env("ASAN_OPTIONS", leaks).output().expect("starts");
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert_eq!(out, "Color(code: 7) Color(name: \"red\", parts: [1, 2, 3])\n14 600\n-1\n", "{err}");
+    assert!(!err.contains("Sanitizer") && !err.contains("runtime error"), "{err}");
+}

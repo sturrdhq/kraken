@@ -26,6 +26,8 @@ extern "C" from "calls.h" {
     fn threads_keep(count: i32, f.free, f: fn(f.data, i32), f.data)
     fn always(f: fn(i32, f.data) -> i32, f.data, f.free)
     fn maybe(f: (fn(u8) -> i32)?) -> i32
+    fn casts(f: fn(i64), n: i32)
+    fn calls_twice(f: fn(i64), n: i32)
 }
 
 fn main() {}

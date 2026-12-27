@@ -32,6 +32,7 @@ extern "C" from "calls.h" {
     fn forget(f: fn()) -> bool
     fn call_kept() -> i32
     fn takes_rest(count: i32, f: fn(), g: fn()) -> i32
+    fn calls_twice(f: fn(i32), n: i32)
 }
 
 struct Order {
@@ -52,6 +53,8 @@ fn main() {
     print(atexit(bye), atexit(|| print("main has ended")))
     // Behind `...`, C says nothing about the types.
     print(takes_rest(2, say, || print("and this one")))
+    // This is a macro.
+    calls_twice(|n| print("twice", n), 5)
 
     let mut xs: [i32] = [30, 10, 20]
     qsort(&mut xs, 3, 4, Order.up)

@@ -1,0 +1,22 @@
+extern "C" from "macros.h" {
+    fn say(n: i32)
+    fn say_in_block(n: i32)
+    fn say_if(n: i32)
+    fn say_twice(n: i32)
+    fn say_nothing(n: i32)
+    fn say_hello()
+    fn say_value(n: i32)
+    fn add_one(n: i32) -> i32
+}
+
+fn main() {
+    say(1)
+    say_in_block(2)
+    say_if(0)
+    say_if(3)
+    say_twice(4)
+    say_nothing(5)
+    say_hello()
+    say_value(6)
+    print(add_one(6))
+}
