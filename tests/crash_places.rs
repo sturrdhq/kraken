@@ -108,7 +108,7 @@ const CRASHES: &[Crash] = &[
         helper: "fn map_store(m: &mut [&str: int], k: &str) { m[@k] += 1 }",
         call: r#"let mut m = ["a": 1]
     map_store(&mut m, "b")"#,
-        message: "map key not found",
+        message: "map key not found (`get_or_insert(key, value)` adds a missing one)",
         only_debug: false,
         printed: "",
     },

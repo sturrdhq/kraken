@@ -4,6 +4,8 @@
  *   alloc_test swap      threads swap blocks of every size and check contents
  *   alloc_test exits     thousands of short threads that end holding memory
  *   alloc_test order     exact reuse rules on one thread
+ *   alloc_test own       threads get back the blocks that they freed, and then those of others
+ *   alloc_test crowd     more threads than places, all at once
  *   alloc_test mixed     one thread uses every size again and again
  *   alloc_test keep-here   small blocks are kept while large ones come and go
  *   alloc_test keep-there  the same, but another thread frees the large ones
@@ -112,6 +114,22 @@ static size_t list_len(void* list) {
     return n;
 }
 
+/* Adds up the lists of one size in a place, and checks the links in both directions. */
+static size_t place_blocks(const char* test, const KrPlace* p, size_t c) {
+    size_t blocks = 0;
+    void* newer = NULL;
+    for (void* b = p->newest[c]; newer != p->oldest[c]; b = kr_block_word(b, 1)) {
+        CHECK(b != NULL, "%s: the newest list leads to the oldest one", test);
+        size_t n = list_len(b);
+        CHECK(n >= 2 && n <= kr_batch_len(c) + 1u, "%s: a list of size %zu in a place has %zu blocks", test, c * 16, n);
+        CHECK(newer == NULL || kr_block_word(kr_block_word(b, 0), 1) == newer, "%s: link to the newer list", test);
+        blocks += n;
+        newer = b;
+    }
+    CHECK((p->newest[c] == NULL) == (p->oldest[c] == NULL), "%s: only one end of the lists", test);
+    return blocks;
+}
+
 /* Only the main thread is left. Gives back what it holds, then adds up every
  * list. */
 static void check_all_returned(const char* test) {
@@ -119,18 +137,24 @@ static void check_all_returned(const char* test) {
     size_t total = 0;
     for (size_t c = 1; c < KR_CLASSES; c++) {
         KrSharedClass* sh = &kr_shared[c];
-        size_t lists = 0, blocks = 0;
+        size_t blocks = 0, ready = 0;
+        for (size_t i = 0; i < KR_PLACES; i++) {
+            CHECK(kr_places[i].threads == 0, "%s: a thread that ended still has a place", test);
+            size_t n = place_blocks(test, &kr_places[i], c);
+            blocks += n;
+            if (n > 0) ready |= (size_t)1 << i;
+        }
         for (void* b = sh->lists; b != NULL; b = kr_block_word(b, 1)) {
             size_t n = list_len(b);
             CHECK(n <= kr_batch_len(c), "%s: a list of size %zu has %zu blocks", test, c * 16, n);
             blocks += n;
-            lists++;
+            ready |= KR_ENDED;
         }
         size_t loose = list_len(sh->loose);
         CHECK(loose == sh->loose_len && loose < kr_batch_len(c), "%s: loose count", test);
         blocks += loose;
-        lists += loose > 0;
-        CHECK(lists == atomic_load(&sh->ready), "%s: ready count", test);
+        if (loose > 0) ready |= KR_ENDED;
+        CHECK(ready == atomic_load(&sh->ready), "%s: ready bits", test);
         total += blocks * c * 16u;
     }
     for (KrSlabRest* r = kr_slab_rests; r != NULL; r = r->next) total += r->size;
@@ -349,10 +373,138 @@ static void order(void) {
     check_all_returned("order");
 
     /* The state still works after the thread has given everything back. */
+    size_t used = 0;
+    while (kr_shared[4].lists != NULL || kr_shared[4].loose != NULL) {
+        CHECK(used < MOST, "order: blocks of ended threads are not used");
+        p[used++] = kr_xmalloc(64);
+    }
+    CHECK((atomic_load(&kr_shared[4].ready) & KR_ENDED) == 0, "order: ready bit of ended threads");
+    while (used > 0) kr_free(p[--used], 64);
     for (int i = 0; i < 1000; i++) p[i] = kr_xmalloc(64);
     for (int i = 0; i < 1000; i++) kr_free(p[i], 64);
     check_all_returned("order, second time");
     printf("order: ok\n");
+}
+
+/* ---- own ----------------------------------------------------------------- */
+
+enum { OWN_THREADS = 8, OWN_BATCHES = 10, OWN_BLOCKS = OWN_BATCHES * 256 };
+static void* own_blocks[OWN_THREADS][OWN_BLOCKS];
+static atomic_size_t own_turn;
+
+/* The threads take turns, so the order is the same in every run. */
+static void own_begin(size_t id, size_t step) {
+    while (atomic_load_explicit(&own_turn, memory_order_acquire) != step * OWN_THREADS + id) sched_yield();
+}
+static void own_end(void) {
+    atomic_fetch_add_explicit(&own_turn, 1u, memory_order_release);
+}
+
+static void* own_worker(void* arg) {
+    size_t id = (size_t)(uintptr_t)arg;
+    void** mine = own_blocks[id];
+    size_t step = 0;
+    own_begin(id, step++);
+    for (size_t i = 0; i < OWN_BLOCKS; i++) mine[i] = kr_xmalloc(64);
+    own_end();
+    for (int round = 0; round < 3; round++) {
+        own_begin(id, step++);
+        for (size_t i = 0; i < OWN_BLOCKS; i++) kr_free(mine[i], 64);
+        own_end();
+        own_begin(id, step++);
+        for (size_t i = OWN_BLOCKS; i-- > 0;) {
+            CHECK(kr_xmalloc(64) == mine[i], "own: thread %zu got a block that another one freed", id);
+        }
+        own_end();
+    }
+    own_begin(id, step++);
+    for (size_t i = 0; i < OWN_BLOCKS; i++) kr_free(mine[i], 64);
+    own_end();
+
+    /* The first thread needs more than its own. The others keep up to two batches
+     * each, and all the rest must be used before new memory. */
+    own_begin(id, step++);
+    if (id == 0) {
+        size_t before = kr_tls.slab_rem, slabs = atomic_load(&slab_bytes);
+        size_t n = OWN_BLOCKS + (OWN_THREADS - 1) * (OWN_BATCHES - 2) * 256;
+        void** p = (void**)kr_xmalloc(n * sizeof(void*));
+        for (size_t i = 0; i < n; i++) p[i] = kr_xmalloc(64);
+        CHECK(before == kr_tls.slab_rem && slabs == atomic_load(&slab_bytes), "own: new memory while others had free blocks");
+        CHECK(p[OWN_BLOCKS - 1] == mine[0], "own: the thread's own blocks come first");
+        CHECK(p[OWN_BLOCKS] == own_blocks[1][255], "own: then the oldest list of the next thread");
+        for (size_t i = 0; i < n; i++) kr_free(p[i], 64);
+        kr_free(p, n * sizeof(void*));
+    }
+    own_end();
+    own_begin(id, step++); /* All stay until here, so that nobody gets the place of another one. */
+    own_end();
+    return NULL;
+}
+
+static void own(void) {
+    pthread_t t[OWN_THREADS];
+    for (size_t i = 0; i < OWN_THREADS; i++) t[i] = start(own_worker, (void*)(uintptr_t)i);
+    for (int i = 0; i < OWN_THREADS; i++) join(t[i]);
+    check_all_returned("own");
+    printf("own: ok\n");
+}
+
+/* ---- crowd --------------------------------------------------------------- */
+
+enum { CROWD = 100, CROWD_HOLDS = 600 };
+static atomic_int crowd_here;
+static atomic_int crowd_most;
+
+/* There are more threads than places, so some share one. They take and give back whole
+ * lists of a few sizes, swap blocks, and end at different times. */
+static void* crowd_worker(void* arg) {
+    size_t id = (size_t)(uintptr_t)arg;
+    uint32_t rng = 99u + (uint32_t)id * 7919u;
+    kr_free(kr_xmalloc(16), 16); /* now it has a place */
+    int here = atomic_fetch_add(&crowd_here, 1) + 1;
+    int most = atomic_load(&crowd_most);
+    while (here > most && !atomic_compare_exchange_weak(&crowd_most, &most, here)) {}
+    if (id < CROWD) {
+        while (atomic_load(&crowd_most) < CROWD) sched_yield();
+    }
+    static const size_t sizes[] = {48, 512, 496, 64};
+    Block** mine = (Block**)calloc(CROWD_HOLDS, sizeof(Block*));
+    CHECK(mine != NULL, "crowd: calloc");
+    for (size_t round = 0; round < 40u * SCALE; round++) {
+        size_t size = sizes[(id + round / 8u) % 4u];
+        size_t n = 1u + next_random(&rng) % CROWD_HOLDS;
+        for (size_t i = 0; i < n; i++) {
+            mine[i] = (Block*)kr_xmalloc(size);
+            fill(mine[i], size, next_random(&rng));
+        }
+        for (size_t i = 0; i < n; i++) {
+            Block* b = mine[i];
+            uint32_t r = next_random(&rng);
+            if (r % 2u == 0) b = atomic_exchange_explicit(&slots[(r >> 8) % SLOTS], b, memory_order_acq_rel);
+            if (b == NULL) continue;
+            check_block(b);
+            kr_free(b, b->size);
+        }
+    }
+    free(mine);
+    atomic_fetch_sub(&crowd_here, 1);
+    return NULL;
+}
+
+static void crowd(void) {
+    for (uintptr_t round = 0; round < 3; round++) {
+        pthread_t t[CROWD];
+        for (uintptr_t i = 0; i < CROWD; i++) t[i] = start(crowd_worker, (void*)(round * CROWD + i));
+        for (int i = 0; i < CROWD; i++) join(t[i]);
+    }
+    for (size_t i = 0; i < SLOTS; i++) {
+        Block* b = atomic_exchange(&slots[i], NULL);
+        if (b == NULL) continue;
+        check_block(b);
+        kr_free(b, b->size);
+    }
+    check_all_returned("crowd");
+    printf("crowd: %d threads at once used %.2f MiB\n", CROWD, (double)atomic_load(&slab_bytes) / (double)MIB);
 }
 
 /* ---- mixed --------------------------------------------------------------- */
@@ -799,6 +951,8 @@ static void* kept_blocks[KEEP_STEPS];
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "order") == 0) order();
+    else if (strcmp(mode, "own") == 0) own();
+    else if (strcmp(mode, "crowd") == 0) crowd();
     else if (strcmp(mode, "mixed") == 0) mixed();
     else if (strcmp(mode, "keep-here") == 0) keep_here(kept_blocks);
     else if (strcmp(mode, "keep-there") == 0) keep_there(kept_blocks);
@@ -815,7 +969,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "large-again") == 0) large_again();
     else if (strcmp(mode, "large-zeros") == 0) large_zeros();
     else {
-        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-last|large-sizes|large-direct|large-once|large-turn|large-behind|large-again|large-zeros\n");
+        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|own|crowd|mixed|keep-here|keep-there|large|large-last|large-sizes|large-direct|large-once|large-turn|large-behind|large-again|large-zeros\n");
         return 2;
     }
     return 0;
