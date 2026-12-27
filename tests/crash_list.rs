@@ -202,6 +202,49 @@ fn a_test_and_another_file_have_their_names() {
     }
 }
 
+/// A closure in a test has the name of the test, wherever that is in its own name.
+#[test]
+fn closures_in_a_test_have_its_name() {
+    let folder = Folder::new();
+    let program = r#"import "std/sync"
+fn pick(xs: &[int], i: int) -> int { return xs[@index@i] }
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { @f@f(x) } }
+fn main() {}
+test "one" {}
+test "a::b, test#0" {
+    let xs = [5]
+    @catch@sync.catch_panic(|| @caught@pick(&xs, 1))
+    let task = sync.spawn(|| @task@pick(&[1, 2], 2))
+    print(sync.wait_all(10000))
+    @each@each(&xs, |x| { print(@inner@pick(&xs, x)) })
+}
+"#;
+    let wanted = r#"index 1, len 1
+  --> @index@
+     in pick
+     called by closure 1 in test "a::b, test#0" at @caught@
+     called by test "a::b, test#0" at @catch@
+index 2, len 2
+  --> @index@
+     in pick
+     called by task 1 in test "a::b, test#0" at @task@
+index 5, len 1
+  --> @index@
+     in pick
+     called by closure 2 in test "a::b, test#0" at @inner@
+     called by each for closure 2 in test "a::b, test#0" at @f@
+     called by test "a::b, test#0" at @each@
+"#;
+    let (program, wanted) = with_places(program, wanted);
+    folder.write("main.kr", &program);
+    for mode in MODES {
+        let (out, err) = folder.kraken(&folder.0.join("cache"), &["test", mode, "main.kr"]);
+        let lines = |text: &str| text.lines().map(|line| line.trim().to_string()).collect::<Vec<_>>().join("\n");
+        let shown = lines(&(out + &err)).replace("kraken panic: list index out of bounds: ", "");
+        assert!(shown.contains(&lines(&wanted)), "{mode}: {shown}");
+    }
+}
+
 /// The body of a closure is a function too. What starts the task or catches the crash is not in the list.
 #[test]
 fn closures_of_tasks_and_of_catch_panic_are_in_the_list() {

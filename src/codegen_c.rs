@@ -7325,8 +7325,7 @@ impl<'a> CGenerator<'a> {
         self.addr_taken.clear();
         self.const_ints.clear();
 
-        let test = f.name.strip_prefix("test#").and_then(|number| self.module.tests.get(number.parse::<usize>().ok()?));
-        let name = test.map_or_else(|| calls::shown_name(&f.name), |test| format!("test \"{}\"", test.name));
+        let name = calls::shown_name(&f.name, |test| self.module.tests.get(test).map(|test| &test.name[..]));
         let mut checks: Vec<(Span, usize)> = self.checks.take().into_iter().collect();
         self.callers.push(Caller { c_name: cname.clone(), name, calls: self.calls.take(), uses: HashSet::new() });
         if !checks.is_empty() {
