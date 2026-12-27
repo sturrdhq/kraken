@@ -6377,7 +6377,9 @@ impl Walker {
                     s.name
                 ));
                 // A call can still say `by: 3` when the parameter is called `_by`.
-                let is_inside = |at: &Span| s.visible.start <= at.start && at.end <= s.visible.end;
+                let is_inside = |at: &Span| {
+                    s.kind != Kind::Param || s.visible.start <= at.start && at.end <= s.visible.end
+                };
                 let edits = std::iter::once(s.span)
                     .chain(s.uses.iter().copied().filter(is_inside))
                     .map(|at| (Span::new(at.start, at.start), "_".to_string()))
