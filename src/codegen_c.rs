@@ -15734,6 +15734,24 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         run_programs(include_str!("../tests/programs/closures_run.txt"), 15);
     }
 
+    /// With the hint, clang also takes a closure that is called at several places into its callers. A long one would be there
+    /// once for each call, and only make the program larger.
+    #[test]
+    fn only_short_closures_have_a_hint_for_clang() {
+        for (lines, has_hint) in [(1, true), (60, false)] {
+            let body = "        sum = (sum ^ x) + x * 3\n".repeat(lines);
+            let src = format!(
+                "fn twice(n: int, f: &mut fn(int)) {{\n    f(n)\n    f(n + 1)\n}}\n\nfn main() {{\n    let mut sum = 0\n    \
+                 twice(3, |x| {{\n{body}    }})\n    print(sum)\n}}\n"
+            );
+            let prog = parser::parse(&lexer::lex(&src).unwrap()).unwrap();
+            let reg = checker::check(&prog).unwrap();
+            let c = emit_c(&ir::lower(&prog, &reg), &reg);
+            let head = c.lines().find(|line| line.contains("kr_g_closure_S1_Sin_Smain(") && line.ends_with(" {"));
+            assert_eq!(head.expect("the closure").contains("static inline "), has_hint, "{lines} lines: {head:?}");
+        }
+    }
+
     #[test]
     fn closing_run() {
         run_programs(include_str!("../tests/programs/closing_run.txt"), 30);
