@@ -200,7 +200,7 @@ fn a_file_is_compiled_again_only_after_a_change() {
     thread::scope(|scope| [false, true].map(|at_the_top| scope.spawn(move || check(at_the_top))).map(|check| check.join().expect("right")));
 }
 
-/// Clang writes `lib/num.h` for a header in the current folder, and not `./lib/num.h`.
+/// Clang writes `lib/num.h` for a header in the current folder, and not `./lib/num.h`. The same for `./src`.
 #[test]
 fn a_new_header_in_the_current_folder_is_seen() {
     let project = Project::new(&[
@@ -210,7 +210,20 @@ fn a_new_header_in_the_current_folder_is_seen() {
         ("n.c", "#include \"lib/num.h\"\nint n(void) { return N; }\n"),
         ("main.kr", "extern \"C\" from \"lib/num.h\" {\n    fn num() -> i32\n    fn n() -> i32\n}\nfn main() { print(num(), n()) }\n"),
     ]);
+    let below = Project::new(&[
+        ("src/deep.h", "#define N 1\n"),
+        ("src/lib/num.h", "#include \"deep.h\"\nstatic inline int num(void) { return N; }\n"),
+        ("src/main.kr", "extern \"C\" from \"lib/num.h\" {\n    fn num() -> i32\n}\nfn main() { print(num()) }\n"),
+    ]);
     wait_until_saved();
+    for path in ["src/main.kr", "./src/main.kr"] {
+        assert_eq!(below.run(&["run", path]), "1\n");
+    }
+    below.write("src/lib/deep.h", "#define N 3\n");
+    for path in ["src/main.kr", "./src/main.kr"] {
+        assert_eq!(below.run(&["run", path]), "3\n", "{path}");
+    }
+
     assert_eq!(project.run(&["run"]), "1 1\n");
     let first = objects(&project);
     assert_eq!(project.run(&["run"]), "1 1\n");
