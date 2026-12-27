@@ -135,6 +135,7 @@ USUAL = {
     "ownfuzz": (SOME, 1, 1),
     "armfuzz": (SOME, 440, 0.2),
     "rustfuzz": (SOME, 25, 0.9),
+    "taskfuzz": (SOME, 30, 0.3),
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
     "callfuzz": (SOME, 100, 0.9),
     "resultfuzz": (SOME, 30, 0.1),
@@ -788,6 +789,11 @@ def main():
             "rustfuzz",
             [py, os.path.join(FUZZ_DIR, "rustfuzz.py"), kraken, os.path.join(tmp, "rust"), str(seed), str(cnt(12, 2))],
             check_rust,
+        ),
+        (
+            "taskfuzz",
+            [py, os.path.join(FUZZ_DIR, "taskfuzz.py"), kraken, os.path.join(tmp, "task"), str(seed), str(cnt(12, 2))],
+            check_tried,
         ),
         (
             "splitfuzz",
