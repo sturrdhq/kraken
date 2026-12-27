@@ -443,3 +443,46 @@ fn main() {
     for w in s.views { print(*w) }
 }
 //> cannot store a borrow of `s` into `s` itself
+
+=== put_in_a_map_and_kept_there
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut pairs: [int: Pair] = [:]
+        let p = pairs.get_or_insert(1, both(&mut s))
+        p.views.push(&*p.data)
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== a_value_that_the_map_does_not_need_closes
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+struct Keeper {
+    p: Pair
+
+    auto fn close(self) { self.p.views.push(&*self.p.data) }
+}
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut keepers: [int: Keeper] = [:]
+        keepers.get_or_insert(1, Keeper(p: both(&mut s)))
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself

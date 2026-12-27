@@ -117,3 +117,74 @@ fn main() {
     print(s.words, s.count)
 }
 //> [1, 2, 3] 3
+
+=== put_in_a_map_with_get_or_insert
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut pairs: [int: Pair] = [:]
+        pairs.get_or_insert(1, both(&mut s)).data.push(3)
+        pairs[1].data.push(4)
+        if let p = pairs.remove(1) { p.data.push(5) }
+    }
+    print(s.data)
+}
+//> [1, 2, 3, 4, 5]
+
+=== one_for_another_with_replace
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn main() {
+    let mut one = Store(views: [], data: [1])
+    let mut two = Store(views: [], data: [2])
+    if true {
+        let mut pairs = [both(&mut one)]
+        let old = replace(&mut pairs[0], both(&mut two))
+        old.data.push(10)
+        pairs[0].data.push(20)
+    }
+    print(one.data)
+    print(two.data)
+}
+//> [1, 10]
+//> [2, 20]
+
+=== a_moved_list_is_changed_and_moved_again
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn change_all(pairs: &mut [Pair]) {
+    for p in pairs { p.data.push(3) }
+}
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [Pair] = []
+        let mut c: [Pair] = []
+        move_on(&mut a, &mut b)
+        change_all(&mut b)
+        move_on(&mut b, &mut c)
+        change_all(&mut c)
+    }
+    print(s.data)
+}
+//> [1, 2, 3, 3]

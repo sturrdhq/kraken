@@ -1315,7 +1315,7 @@ impl<'a> FnChecker<'a> {
         }
         let targets = self.reachable_mut_targets(&infos[param]);
         self.can_be_moved_in(&targets);
-        if !self.has_only_own_pointers(&sig.params[param].1, &infos[param], &targets) {
+        if !self.only_moves(sig, param) && !self.has_only_own_pointers(&sig.params[param].1, &infos[param], &targets) {
             self.share_borrows_between(&sig.name, &sig.params[param].1, &infos[param], &targets, spans[param]);
         }
 
@@ -1435,7 +1435,10 @@ impl<'a> FnChecker<'a> {
             if self.stand_in_param(id).is_some() && borrows.iter().any(|b| apart(&b)) {
                 let name = &self.vars[id].name;
                 let message = format!("cannot store a borrow of `{name}` into `{name}` itself");
-                let help = "pass the two parts as separate parameters and list the source with `from`";
+                let help = borrows.iter().filter(apart).find_map(|b| self.held_in_many(b)).map_or_else(
+                    || "pass the two parts as separate parameters and list the source with `from`".to_string(),
+                    |holder| format!("take the `{holder}` out of `{name}` in the caller, and pass it by value"),
+                );
                 self.report(Diagnostic::error(message, span).with_code("self-borrow").with_help(help));
             } else {
                 self.report_points_into_itself(id, span);
@@ -1504,6 +1507,13 @@ impl<'a> FnChecker<'a> {
             *pointers = self.reachable_mut_targets(&ExprInfo { borrowed_vars, ..info.clone() });
         }
         by_field
+    }
+
+    /// True for a function that is built in and moves whole values, so it never stores one pointer of a value behind another
+    /// one. A value that it doesn't keep closes, and `close` could.
+    fn only_moves(&self, sig: &FnSig, param: usize) -> bool {
+        matches!(sig.name.as_str(), GET_OR_INSERT | REPLACE)
+            && self.registry.closing_of(sig.params[param].1.behind_pointers()) != Closing::Stores
     }
 
     /// True if the argument is a pointer to a variable, and a call finds no pointers there but the ones in this variable. It

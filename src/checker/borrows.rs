@@ -343,6 +343,20 @@ impl<'a> FnChecker<'a> {
         true
     }
 
+    /// The struct or enum that has the pointer to `b`, if a parameter leads to a list, a map or an optional of them. A
+    /// caller can't pass the pointers in there as separate parameters.
+    pub(super) fn held_in_many(&self, b: &BorrowEntry) -> Option<Type> {
+        let last_hop = b.fields.iter().rposition(|step| step == HOP)?;
+        let ty = self.param_ty(self.stand_in_param(b.target)?);
+        let mut inside = self.registry.types_at(ty, &b.fields[..last_hop]);
+        let (Some(whole), None) = (inside.pop(), inside.pop()) else { return None };
+        let mut item = &whole;
+        while let Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) | Type::Map(_, inner) = item {
+            item = inner;
+        }
+        (*item != whole && matches!(item, Type::Struct(_) | Type::Enum(_))).then(|| item.clone())
+    }
+
     pub(super) fn report_points_into_itself(&mut self, id: VarId, span: Span) {
         let name = &self.vars[id].name;
         let message = format!("cannot store a borrow of `{name}` into `{name}` itself");
