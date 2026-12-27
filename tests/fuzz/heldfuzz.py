@@ -65,7 +65,11 @@ fn choose(c: bool, f: fn(int) -> int, g: fn(int) -> int) -> (fn(int) -> int) { r
 fn adder(n: int) -> (fn(int) -> int) { return |x| x + n }
 fn holder(file: File) -> (fn(int) -> int) { return |x| look(&file, x) }
 fn run(f: fn(int) -> int, x: int) -> int { return f(x) + 1 }
-fn change(f: &mut fn(int) -> int, g: fn(int) -> int) { *f = g }
+fn change(f: &mut (fn(int) -> int), g: fn(int) -> int) { *f = g }
+fn under(m: &[str: fn(int) -> int], key: &str) -> (fn(int) -> int) {
+    let f = m.get(key) else { return dbl }
+    return *f
+}
 fn call_it(f: fn(int) -> int) -> int { return f(3) }
 '''
 RUST = r'''#![allow(warnings)]
@@ -73,9 +77,9 @@ use std::{collections::HashMap, panic::{catch_unwind, AssertUnwindSafe}, sync::A
 type F1 = Arc<dyn Fn(i64) -> i64 + Send + Sync>;
 type F2 = Arc<dyn Fn(&str) -> String + Send + Sync>;
 type F3 = Arc<dyn Fn(i64) -> F1 + Send + Sync>;
-fn f1(f: impl Fn(i64) -> i64 + Send + Sync + 'static) -> F1 { Arc::new(f) }
-fn f2(f: impl Fn(&str) -> String + Send + Sync + 'static) -> F2 { Arc::new(f) }
-fn f3(f: impl Fn(i64) -> F1 + Send + Sync + 'static) -> F3 { Arc::new(f) }
+fn fn1(f: impl Fn(i64) -> i64 + Send + Sync + 'static) -> F1 { Arc::new(f) }
+fn fn2(f: impl Fn(&str) -> String + Send + Sync + 'static) -> F2 { Arc::new(f) }
+fn fn3(f: impl Fn(i64) -> F1 + Send + Sync + 'static) -> F3 { Arc::new(f) }
 struct File { n: i64, name: String }
 impl Drop for File { fn drop(&mut self) { println!("closed {}", self.n) } }
 struct Box_ { f: F1, g: F2, file: File }
@@ -93,14 +97,15 @@ fn look_act(a: &Act, x: i64) -> i64 { match a { Act::Nothing => x, Act::One(f) =
 fn eat(f: File) { println!("gave {}", f.n) }
 fn eat_box(b: Box_) { println!("gave box {}", (b.f)(1)) }
 fn eat_list(l: Vec<F1>) { println!("gave list {}", l.len()) }
-fn eat_act(a: Act) -> F1 { match a { Act::Nothing => f1(inc), Act::One(f) => f, Act::Two(f, n) => f1(move |x| f(x) + n), Act::Keep(file) => f1(move |x| look(&file, x)) } }
-fn at(l: &Vec<F1>, i: i64) -> F1 { if l.len() > 0 { l[i as usize % l.len()].clone() } else { f1(inc) } }
-fn twice(f: F1) -> F1 { f1(move |x| f(f(x))) }
+fn eat_act(a: Act) -> F1 { match a { Act::Nothing => fn1(inc), Act::One(f) => f, Act::Two(f, n) => fn1(move |x| f(x) + n), Act::Keep(file) => fn1(move |x| look(&file, x)) } }
+fn at(l: &Vec<F1>, i: i64) -> F1 { if l.len() > 0 { l[i as usize % l.len()].clone() } else { fn1(inc) } }
+fn twice(f: F1) -> F1 { fn1(move |x| f(f(x))) }
 fn choose(c: bool, f: F1, g: F1) -> F1 { if c { f } else { g } }
-fn adder(n: i64) -> F1 { f1(move |x| x + n) }
-fn holder(file: File) -> F1 { f1(move |x| look(&file, x)) }
+fn adder(n: i64) -> F1 { fn1(move |x| x + n) }
+fn holder(file: File) -> F1 { fn1(move |x| look(&file, x)) }
 fn run(f: F1, x: i64) -> i64 { f(x) + 1 }
 fn change(f: &mut F1, g: F1) { *f = g }
+fn under(m: &HashMap<String, F1>, key: &str) -> F1 { m.get(key).cloned().unwrap_or(fn1(dbl)) }
 fn call_it(f: F1) -> i64 { f(3) }
 '''
 TYPES = {'f': ('fn(int) -> int', 'F1'), 'g': ('fn(&str) -> str', 'F2'), 'm': ('fn(int) -> (fn(int) -> int)', 'F3'), 'o': ('(fn(int) -> int)?', 'Option<F1>')}
@@ -116,7 +121,7 @@ class Function:
     function values that it uses, which Kraken does by itself."""
     def __init__(self, r, number, way):
         self.r, self.number, self.way, self.count, self.loop, self.closure = r, number, way, 0, 0, 0
-        self.vars, self.used = [], []; self.in_loops = []
+        self.vars, self.used, self.busy = [], [], ()   # `busy` is what a statement changes: its new value can't use that
         self.kraken, self.rust = [f'fn go_{number}(k: int) {{'], [f'fn go_{number}(k: i64) {{']
         for _ in range(r.randint(2, 4)): self.declare(1)
         self.block(1, r.randint(5, 11), new=False)
@@ -126,10 +131,10 @@ class Function:
     def name(self, kind): self.count += 1; return f'{kind}{self.count}'
     def maybe(self, p): return self.r.random() < p
 
-    def find(self, kinds, without=(), moving=False):
+    def find(self, kinds, moving=False):
         """A variable of one of these kinds that is still there. One in a hundred is not."""
         def fits(v):
-            if v.kind not in kinds or v.name in without: return False
+            if v.kind not in kinds or v.name in self.busy: return False
             if self.maybe(0.01): return True
             return not v.gone and not (moving and v.kind not in COPIED and (v.loop != self.loop or v.closure != self.closure))
         found = [v for v in self.vars if fits(v)]
@@ -168,7 +173,7 @@ class Function:
 
     def taken_whole(self, kinds):
         """A value that moves into the closure that is written here, and is only read there."""
-        found = [v for v in self.vars if v.kind in kinds and not v.gone and v.loop == self.loop and v.closure == self.closure - 1]
+        found = [v for v in self.vars if v.kind in kinds and not v.gone and v.loop == self.loop and v.closure == self.closure - 1 and v.name not in self.busy]
         if self.maybe(0.01): found = [v for v in self.vars if v.kind in kinds]
         if not found: return None
         v = self.r.choice(found); self.used.append(v); return v
@@ -184,7 +189,7 @@ class Function:
                 return (f'{look}(&{v.name}, x)',) * 2
             way = 6
         if way <= 7:
-            f = self.f_value(depth + 1); return f'({f[0]})(x) + 1' if f[0].startswith(('|', 'if')) else f'{f[0]}(x) + 1', f'({f[1]})(x) + 1'
+            f = self.f_value(depth + 1); return (f'run({f[0]}, x)', f'run({f[1]}, x)') if f[0].startswith('|') else (f'{f[0]}(x) + 1', f'({f[1]})(x) + 1')
         if way == 8:
             f = self.f_value(depth + 1); n = self.number_()
             return (f'{{\n        let mut s = x\n        for i in 0..3 {{ s = run({f[0]}, s + i) % 1000 }}\n        s + {n[0]}\n    }}',
@@ -203,49 +208,53 @@ class Function:
         if g: return f'{g.name}("abc").len() as int + x', f'{g.name}("abc").len() as i64 + x'
         return 'x * 3 % 1000', 'x * 3 % 1000'
 
-    def f_value(self, depth=0, without=()):
+    def f_value(self, depth=0):
         """A `fn(int) -> int`."""
         r = self.r; way = r.randint(0, 17)
         if way <= 4:
-            v = self.find('f', without)
+            v = self.find('f')
             if v: return v.name, f'{v.name}.clone()'
-        if way == 5: name = 'risky' if self.way == 'crash' and self.maybe(0.5) else r.choice(['inc', 'dbl']); return name, f'f1({name})'
+        if way == 5: name = 'risky' if self.way == 'crash' and self.maybe(0.5) else r.choice(['inc', 'dbl']); return name, f'fn1({name})'
         if way == 6:
-            v = self.find('B', without)
+            v = self.find('B')
             if v and v.closure == self.closure: return f'{v.name}.f', f'{v.name}.f.clone()'
         if way == 7:
-            v = self.find('L', without)
+            v = self.find('L')
             if v and v.closure == self.closure: i = self.number_(); return f'at(&{v.name}, {i[0]})', f'at(&{v.name}, {i[1]})'
         if way == 8:
-            v = self.find('o', without)
-            if v: return f'({v.name} else inc)', f'{v.name}.clone().unwrap_or(f1(inc))'
+            v = self.find('o')
+            if v: return f'({v.name} else inc)', f'{v.name}.clone().unwrap_or(fn1(inc))'
         if way == 9:
-            v = self.find('M', without)
-            if v and v.closure == self.closure: key = r.choice('ab'); return f'({v.name}.get("{key}") else dbl)', f'{v.name}.get("{key}").cloned().unwrap_or(f1(dbl))'
+            v = self.find('M')
+            if v and v.closure == self.closure: key = r.choice('ab'); return (f'under(&{v.name}, "{key}")',) * 2
         if way == 10: n = self.number_(); return f'adder({n[0]})', f'adder({n[1]})'
         if way == 11:
-            v = self.find('m', without)
+            v = self.find('m')
             if v: n = self.number_(); return f'{v.name}({n[0]})', f'{v.name}({n[1]})'
         if way == 12: n = r.randint(20, 90); return f'holder(file({n}))', f'holder(file({n}))'
         if depth < 3:
-            if way == 13: f = self.f_value(depth + 1, without); return f'twice({f[0]})', f'twice({f[1]})'
+            if way == 13: f = self.f_value(depth + 1); return f'twice({f[0]})', f'twice({f[1]})'
             if way == 14:
-                c, a, b = self.condition(), self.f_value(depth + 1, without), self.f_value(depth + 1, without)
+                c, a, b = self.condition(), self.f_value(depth + 1), self.f_value(depth + 1)
                 return f'choose({c[0]}, {a[0]}, {b[0]})', f'choose({c[1]}, {a[1]}, {b[1]})'
             if way == 15:
-                c, a = self.condition(), self.f_value(depth + 1, without); b = r.choice(['inc', 'dbl'])
-                if not a[0].startswith('|'): return f'({c[0]} ? {a[0]} : {b})', f'if {c[1]} {{ {a[1]} }} else {{ f1({b}) }}'
+                c, a = self.condition(), self.f_value(depth + 1); b = r.choice(['inc', 'dbl'])
+                if not a[0].startswith('|'): return f'({c[0]} ? {a[0]} : {b})', f'if {c[1]} {{ {a[1]} }} else {{ fn1({b}) }}'
             if way == 16:
-                v = self.find('A', without, moving=True)
+                v = self.find('A', moving=True)
                 if v and not self.closure: v.gone = True; return f'eat_act({v.name})', f'eat_act({v.name})'
-            return self.closure_of([('x', None)], 'x', 'f1', lambda: self.int_body(depth))
-        return 'inc', 'f1(inc)'
+            return self.closure_of([('x', None)], 'x', 'fn1', lambda: self.int_body(depth))
+        return 'inc', 'fn1(inc)'
+
+    def new_value(self, v, can_use_it=False):
+        """A `fn(int) -> int` for the variable `v` or a part of it."""
+        self.busy = () if can_use_it or self.maybe(0.03) else (v.name,); f = self.f_value(); self.busy = (); return f
 
     def g_value(self):
         """A `fn(&str) -> str`."""
         v = self.find('g')
         if v and self.maybe(0.4): return v.name, f'{v.name}.clone()'
-        if self.maybe(0.2): return 'same', 'f2(same)'
+        if self.maybe(0.2): return 'same', 'fn2(same)'
         def body():
             v = self.taken_whole('SF')
             if v and v.kind == 'S': return f'f"{{t}}{{{v.name}}}"', f'format!("{{}}{{}}", t, {v.name})'
@@ -253,11 +262,11 @@ class Function:
             f = self.find('f')
             if f: return f'f"{{t}}{{{f.name}(2)}}"', f'format!("{{}}{{}}", t, {f.name}(2))'
             return 'f"{t}!"', 'format!("{}!", t)'
-        return self.closure_of([('t', None)], 't: &str', 'f2', body)
+        return self.closure_of([('t', None)], 't: &str', 'fn2', body)
 
     def m_value(self):
         """A function that gives a `fn(int) -> int`."""
-        if self.maybe(0.2): return 'adder', 'f3(adder)'
+        if self.maybe(0.2): return 'adder', 'fn3(adder)'
         def outer():
             def inner():
                 f = self.find('f')
@@ -266,8 +275,8 @@ class Function:
                     v = next((v for v in self.vars if v.kind == 'F' and not v.gone and v.loop == self.loop and v.closure == 0), None)   # a mistake: the outer closure would give it away
                     if v: self.used.append(v); return f'look(&{v.name}, x) + n', f'look(&{v.name}, x) + n'
                 return 'x * n % 1000', 'x * n % 1000'
-            return self.closure_of([('x', None)], 'x', 'f1', inner)
-        return self.closure_of([('n', None)], 'n', 'f3', outer)
+            return self.closure_of([('x', None)], 'x', 'fn1', inner)
+        return self.closure_of([('n', None)], 'n', 'fn3', outer)
 
     # Statements
 
@@ -322,14 +331,14 @@ class Function:
             if v: return self.say(depth, (f'{v.name}("q")', f'{v.name}("q")'))
         if way == 9:
             v = self.find('f')
-            if v: f = self.f_value(without=() if self.maybe(0.5) else [v.name]); return self.write(depth, f'{v.name} = {f[0]}', f'{v.name} = {f[1]};')
+            if v: f = self.new_value(v, self.maybe(0.5)); return self.write(depth, f'{v.name} = {f[0]}', f'{v.name} = {f[1]};')
         if way == 10:
             v = self.find('f')
-            if v: f = self.f_value(without=[v.name]); return self.write(depth, f'change(&mut {v.name}, {f[0]})', f'change(&mut {v.name}, {f[1]});')
+            if v: f = self.new_value(v); return self.write(depth, f'change(&mut {v.name}, {f[0]})', f'change(&mut {v.name}, {f[1]});')
         if way in (11, 12):
             v = self.find('L')
             if v:
-                f, i = self.f_value(without=[v.name]), r.randint(0, 2); L = v.name
+                f, i = self.new_value(v), r.randint(0, 2); L = v.name
                 return self.write(depth, *r.choice([
                     (f'{L}.push({f[0]})', f'{L}.push({f[1]});'), (f'{L}.insert(0, {f[0]})', f'{L}.insert(0, {f[1]});'),
                     (f'if {L}.len() > {i} {{ {L}[{i}] = {f[0]} }}', f'if {L}.len() > {i} {{ {L}[{i}] = {f[1]} }}')]))
@@ -348,7 +357,7 @@ class Function:
         if way == 15:
             v = self.find('o')
             if v:
-                f = self.f_value(without=[v.name])
+                f = self.new_value(v)
                 return self.write(depth, *r.choice([
                     (f'{v.name} = {f[0]}', f'{v.name} = Some({f[1]});'), (f'{v.name} = none', f'{v.name} = None;'),
                     (f'print("saw", {v.name}.take() != none)', f'println!("saw {{}}", {v.name}.take().is_some());'),
@@ -356,7 +365,7 @@ class Function:
         if way == 16:
             v = self.find('B')
             if v:
-                f = self.f_value(without=[v.name])
+                f = self.new_value(v)
                 if self.maybe(0.6): return self.write(depth, f'{v.name}.f = {f[0]}', f'{v.name}.f = {f[1]};')
                 name = self.name('f'); self.write(depth, f'let mut {name} = replace(&mut {v.name}.f, {f[0]})', f'let mut {name} = std::mem::replace(&mut {v.name}.f, {f[1]});')
                 self.vars.append(Var(name, 'f', self.loop, self.closure)); return
@@ -366,7 +375,7 @@ class Function:
         if way == 18:
             v = self.find('M')
             if v:
-                f, key = self.f_value(without=[v.name]), r.choice('ab')
+                f, key = self.new_value(v), r.choice('ab')
                 return self.write(depth, *r.choice([(f'{v.name}["{key}"] = {f[0]}', f'{v.name}.insert("{key}".to_string(), {f[1]});'), (f'{v.name}.remove("{key}")', f'{v.name}.remove("{key}");')]))
         if way in (19, 20):
             v = self.find('FBL', moving=True)
@@ -396,7 +405,7 @@ class Function:
             if v: return self.say(depth, (f'look_act(&{v.name}, {x})',) * 2)
         f = self.f_value()
         if self.way == 'tasks' and not self.loop:
-            name = self.name('f'); self.write(depth, f'let {name}: fn(int) -> int = {f[0]}', f'let {name}: F1 = {f[1]};'); self.vars.append(Var(name, 'f', self.loop, self.closure))
+            name = self.name('f'); self.write(depth, f'let mut {name}: fn(int) -> int = {f[0]}', f'let mut {name}: F1 = {f[1]};'); self.vars.append(Var(name, 'f', self.loop, self.closure))
             if self.maybe(0.5): return self.write(depth, f'print("saw", sync.spawn(|| {name}({x})).wait())', f'println!("saw {{}}", {{ let {name} = {name}.clone(); std::thread::spawn(move || {name}({x})).join().unwrap() }});')
             return self.write(depth, f'sync.spawn_os(|| print("saw", {name}({x}))).wait()', f'{{ let {name} = {name}.clone(); std::thread::spawn(move || println!("saw {{}}", {name}({x}))).join().unwrap(); }}')
         if self.way == 'crash': return self.write(depth, f'print("saw", sync.catch_panic(call_it, {f[0]}) else -1)', f'println!("saw {{}}", {{ let f = {f[1]}; catch_unwind(AssertUnwindSafe(move || call_it(f))).unwrap_or(-1) }});')
@@ -447,7 +456,9 @@ def one(kraken, out, seed, at):
     want = seen_in(subprocess.run([name + '_rust'], capture_output=True, text=True, timeout=120).stdout, way != 'tasks'); os.remove(name + '_rust')
     text, _ = text_of(good, True, way); kr = write(f'{name}.kr', text)
     for how, (got, why) in (('with the address checker', build_and_run(kraken, kr)), ('as a release build', build_as_users_do(kraken, kr))):
-        if why: report('STOPPED', None, f'{how}: {why}'); continue
+        # After a crash that was caught, a program that got to its end stops with 1.
+        ended = way == 'crash' and '@end' in got and re.match(r'STOPPED (?:--release with 1:|panic: list index out)', why)
+        if why and not ended: report('STOPPED', None, f'{how}: {why}'); continue
         got = seen_in(got, way != 'tasks')
         for f in good:
             calls = [f'{f.number} {k}' for k in range(TIMES)]; first = next((c for c in calls if got.get(c) != want[c]), None)
