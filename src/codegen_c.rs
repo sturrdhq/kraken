@@ -20,6 +20,7 @@ use crate::cache::{self, Needed};
 use crate::calls::{self, Caller, Known, Pieces, Table, functions_in, only_used};
 use crate::clang::clang;
 use crate::cpu::Cpu;
+use crate::c_reach::ReachesC;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
@@ -716,6 +717,7 @@ struct CGenerator<'a> {
     active_drop_actions: HashMap<(BlockId, usize), DropAction>,
     /// Set if the program can start tasks, so that a crash closes what its task owns.
     crashes: Option<Crashes<'a>>,
+    reaches_c: ReachesC<'a>,
     /// Per-function locals whose address is taken (never tracked in `const_ints`).
     addr_taken: HashSet<LocalId>,
     /// Per-block known compile-time integer constants for safe constant-divisor `div`/`rem`.
@@ -877,6 +879,7 @@ impl<'a> CGenerator<'a> {
             fn_const_ints: HashMap::new(),
             active_drop_actions: HashMap::new(),
             crashes: crashes::starts_tasks(module, registry).then(|| Crashes::new(module, registry, check_overflow)),
+            reaches_c: ReachesC::new(module, registry),
             addr_taken: HashSet::new(),
             const_ints: HashMap::new(),
             list_const_counter: 0,
@@ -6922,14 +6925,15 @@ impl<'a> CGenerator<'a> {
     }
 
     fn hoist_ptr_type(&self, h: &HoistEntry) -> (&'static str, String) {
+        let restrict = if h.is_shared { "" } else { " restrict" };
         if h.is_str {
-            ("ptr", "uint8_t const* restrict".to_string())
+            ("ptr", format!("uint8_t const*{restrict}"))
         } else {
             let ct = self.c_type(&h.elem_ty);
             if h.is_mut {
-                ("data", format!("{ct}* restrict"))
+                ("data", format!("{ct}*{restrict}"))
             } else {
-                ("data", format!("{ct} const* restrict"))
+                ("data", format!("{ct} const*{restrict}"))
             }
         }
     }
@@ -7287,7 +7291,9 @@ impl<'a> CGenerator<'a> {
 
         // Analyze function-entry hoistable `&[T]` / `&mut [T]` / `&str` parameters,
         // loop-region hoistable local buffers, and intra-block single-use expression folding.
-        let fn_hoists = if f.closure.is_some() { Vec::new() } else { analyze_fn_hoistable_params(f) };
+        // C can have a pointer to the items as well, so then only the loops without C get a buffer of their own.
+        let has_own_buffers = f.closure.is_none() && !self.reaches_c.in_function(f);
+        let fn_hoists = if has_own_buffers { analyze_fn_hoistable_params(f) } else { Vec::new() };
         let fn_hoist_map: HashMap<LocalId, &HoistEntry> = fn_hoists
             .iter()
             .map(|h| (h.root_local, h))
@@ -7311,7 +7317,7 @@ impl<'a> CGenerator<'a> {
             }
         }
 
-        let loop_hoists = plan_loop_region_hoists(f, &targeted_bbs, &self.hoisted_bufs);
+        let loop_hoists = plan_loop_region_hoists(f, &targeted_bbs, &self.hoisted_bufs, &self.reaches_c);
         let mut region_by_preheader: HashMap<BlockId, usize> = HashMap::new();
         let mut region_body_blocks: HashSet<BlockId> = HashSet::new();
         for (idx, lh) in loop_hoists.iter().enumerate() {
@@ -7372,14 +7378,16 @@ impl<'a> CGenerator<'a> {
             loop_outlines.push(outline);
         }
 
-        // A crash in the middle of a round would lose what is still in the registers.
-        if let Some(crashes) = &self.crashes {
-            for (outline, lh) in loop_outlines.iter_mut().zip(&loop_hoists) {
-                if let Some(outline) = outline
-                    && crashes.can_crash_in(f, &lh.region.body_blocks)
-                {
-                    outline.promo = None;
-                }
+        // A crash in the middle of a round would lose what is still in the registers, and C doesn't see it there.
+        let needs_memory = |region: &IrLoopRegion| {
+            self.reaches_c.in_blocks(f, &region.body_blocks)
+                || self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in(f, &region.body_blocks))
+        };
+        for (outline, lh) in loop_outlines.iter_mut().zip(&loop_hoists) {
+            if let Some(outline) = outline
+                && needs_memory(&lh.region)
+            {
+                outline.promo = None;
             }
         }
 
@@ -7420,7 +7428,7 @@ impl<'a> CGenerator<'a> {
             if region.body_blocks.iter().any(|b| promo_by_bb.contains_key(b)) {
                 continue;
             }
-            if self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in(f, &region.body_blocks)) {
+            if needs_memory(region) {
                 continue;
             }
             let combined_hoisted = if let Some(&lh_idx) = region_by_preheader.get(&region.preheader) {
@@ -7832,16 +7840,7 @@ impl<'a> CGenerator<'a> {
 
     fn emit_hoist_decl(&mut self, indent: &str, ptr_name: &str, len_name: &str, h: &HoistEntry) {
         let list = self.fields_of(h.root_local, h.is_ref);
-        let (data_field, ptr_ty) = if h.is_str {
-            ("ptr", "uint8_t const* restrict".to_string())
-        } else {
-            let ct = self.c_type(&h.elem_ty);
-            if h.is_mut {
-                ("data", format!("{ct}* restrict"))
-            } else {
-                ("data", format!("{ct} const* restrict"))
-            }
-        };
+        let (data_field, ptr_ty) = self.hoist_ptr_type(h);
         writeln!(
             self.out,
             "{indent}KR_UNUSED {ptr_ty} {ptr_name} = {list}{data_field};"
@@ -13505,6 +13504,8 @@ struct HoistEntry {
     is_ref: bool,
     is_mut: bool,
     is_str: bool,
+    /// C can have a pointer to the items too.
+    is_shared: bool,
 }
 
 struct LoopHoistRegion {
@@ -14513,6 +14514,7 @@ fn analyze_fn_hoistable_params(f: &IrFunction) -> Vec<HoistEntry> {
             is_ref,
             is_mut: written,
             is_str,
+            is_shared: false,
         });
     }
     out
@@ -14548,6 +14550,7 @@ fn plan_loop_region_hoists(
     f: &IrFunction,
     targeted_bbs: &HashSet<BlockId>,
     fn_hoisted: &HashMap<LocalId, HoistedBuf>,
+    reaches_c: &ReachesC,
 ) -> Vec<LoopHoistRegion> {
     if f.loop_regions.is_empty() {
         return Vec::new();
@@ -14612,9 +14615,12 @@ fn plan_loop_region_hoists(
             continue;
         }
 
-        let entries = analyze_loop_region_hoistable(f, region, fn_hoisted);
+        let mut entries = analyze_loop_region_hoistable(f, region, fn_hoisted);
         if entries.is_empty() {
             continue;
+        }
+        if reaches_c.in_blocks(f, &region.body_blocks) {
+            entries.iter_mut().for_each(|entry| entry.is_shared = true);
         }
         claimed.insert(region.preheader);
         for &bid in &region.body_blocks {
@@ -15426,6 +15432,7 @@ fn analyze_loop_region_hoistable(
             is_ref,
             is_mut: written,
             is_str,
+            is_shared: false,
         });
     }
     out

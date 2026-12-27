@@ -3,14 +3,14 @@ error: `*mut event` is a pointer of C, so the value has to be copied first
    |
 12 |     print(*next(), next().kind)
    |           ^^^^^^^
-   = help: write `c.read(..)` around the pointer, with `import "std/c"`
+   = help: write `c.read(p)` with the pointer itself, so without a `*`, and `import "std/c"`
 
 error: `*mut event` is a pointer of C, so the value has to be copied first
   --> main.kr:12:27
    |
 12 |     print(*next(), next().kind)
    |                           ^^^^
-   = help: write `c.read(..)` around the pointer, with `import "std/c"`
+   = help: write `c.read(p)` with the pointer itself, so without a `*`, and `import "std/c"`
 
 error: only C can read what `*mut hidden` points to
   --> main.kr:13:24

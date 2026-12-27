@@ -27,6 +27,10 @@ const VALUES_OUT: &str = include_str!("c_structs/values.txt");
 const READ_HEADER: &str = include_str!("c_structs/read.h");
 const READ: &str = include_str!("c_structs/read.kr");
 const READ_OUT: &str = include_str!("c_structs/read.txt");
+const KEPT_HEADER: &str = include_str!("c_structs/kept.h");
+/// C keeps a pointer into a list that Kraken changes.
+const KEPT: &str = include_str!("c_structs/kept.kr");
+const KEPT_OUT: &str = include_str!("c_structs/kept.txt");
 
 /// A new folder with programs, which is removed at the end.
 struct Folder(PathBuf);
@@ -269,6 +273,16 @@ fn values_behind_pointers_of_c_can_be_copied() {
         assert_eq!(folder.run(&["run", mode, "main.kr"]), READ_OUT, "{mode}");
     }
     assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
+}
+
+/// With optimizations too, a loop doesn't keep an item in a register while C can look at it.
+#[test]
+fn c_and_a_loop_see_the_same_items() {
+    let folder = Folder::new(&[("kept.h", KEPT_HEADER), ("main.kr", KEPT)]);
+    folder.write("parts.kr", &with_more_functions(KEPT));
+    for args in [["run", "--debug", "main.kr"], ["run", "--release", "main.kr"], ["run", "--release", "parts.kr"]] {
+        assert_eq!(folder.run(&args), KEPT_OUT, "{args:?}");
+    }
 }
 
 /// Each struct that isn't as in the header is named, with all of its wrong fields.

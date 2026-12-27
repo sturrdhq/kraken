@@ -593,6 +593,8 @@ impl Names<'_> {
             let message = format!("the name of the C {kind} `{text}` is already used in this file");
             Diagnostic::error(message, name.span).with_label(earlier, "also used here")
         } else if is_builtin_type(text) || is_builtin_function(text) {
+            // The uses of it aren't reported again.
+            self.imports.insert(text.clone(), (Imported::Wrong, name.span));
             Diagnostic::error(format!("the C {kind} `{text}` has the name of something built in"), name.span)
         } else {
             let found = Imported::Item(c_name(file, text), declared);
@@ -600,8 +602,11 @@ impl Names<'_> {
             return;
         };
         if earlier.is_none() {
-            let does = if declared.kind == ItemKind::Const { "gives" } else { "calls" };
-            problem = problem.with_help(format!("write a small C function with another name that {does} it"));
+            problem = problem.with_help(match declared.kind {
+                ItemKind::Struct => format!("give it another name in a header of your own: `typedef {text} my_{text};`"),
+                ItemKind::Const => "write a small C function with another name that gives it".to_string(),
+                _ => "write a small C function with another name that calls it".to_string(),
+            });
         }
         self.errors.push(problem);
     }

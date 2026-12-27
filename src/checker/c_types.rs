@@ -89,7 +89,7 @@ pub(super) fn only_c_reads(registry: &TypeRegistry, ty: &Type, span: Span) -> Di
         ),
         _ => (
             format!("`{ty}` is a pointer of C, so the value has to be copied first"),
-            "write `c.read(..)` around the pointer, with `import \"std/c\"`".to_string(),
+            "write `c.read(p)` with the pointer itself, so without a `*`, and `import \"std/c\"`".to_string(),
         ),
     };
     Diagnostic::error(message, span).with_code("c-pointer-read").with_help(help)

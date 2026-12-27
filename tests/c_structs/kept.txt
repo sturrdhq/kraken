@@ -1,0 +1,8 @@
+in the loop: 6061111
+in a function: 16162020
+in a closure: 25253030
+when a value goes away: 303030
+while it is shown: 35 35
+while it is shown: 36 35
+C changes it: 353636373738 485802
+numbers: [2, 3, 3] 234567

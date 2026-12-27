@@ -1,6 +1,7 @@
 mod analysis;
 mod ast;
 mod c_code;
+mod c_reach;
 mod cache;
 mod calls;
 mod checker;
