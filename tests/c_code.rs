@@ -141,6 +141,16 @@ fn a_change_in_c_is_seen() {
     assert!(error.contains("C has `float`") && error.contains("write `fn half(x: f32) -> f64`"), "{error}");
 }
 
+#[test]
+fn a_header_can_be_in_the_folder_of_the_project() {
+    let project = Project::with_library("extern \"C\" from \"top.h\" {\n    fn six() -> i32\n}\nfn main() { print(six()) }\n");
+    project.write("top.h", "static inline int six(void) { return 6; }\n");
+    for folder in [".", "./", "c/../"] {
+        project.write("kraken.toml", &MANIFEST.replace("include = [\"c\"]", &format!("include = [\"c\", \"{folder}\"]\nfolders = [\"{folder}\"]")));
+        assert_eq!(project.run(&["run"]), "6\n", "{folder}");
+    }
+}
+
 /// The files that a build made for C, from the names in the cache.
 fn objects(project: &Project) -> Vec<String> {
     let files = fs::read_dir(project.0.join("cache/kraken")).expect("the cache");
@@ -484,4 +494,211 @@ fn tests_can_call_c() {
     let project = Project::with_library(&format!("{PROGRAM}{test}"));
     let out = project.run(&["test"]);
     assert!(out.contains("1 passed, 0 failed"), "{out}");
+}
+
+const OBJECTIVE_C_MANIFEST: &str = r#"[package]
+name = "items"
+version = "0.1.0"
+
+[c]
+frameworks = ["CoreFoundation"]
+sources = ["mac/items.m"]
+include = ["mac"]
+"#;
+
+const ITEMS_HEADER: &str = "int length(const char *text);\nvoid make_item(void);\nint items_closed(void);\nint is_first_thread(void);\n";
+
+/// It uses the framework Foundation, which `kraken.toml` doesn't name.
+const ITEMS: &str = r#"#import <Foundation/Foundation.h>
+#import "items.h"
+
+static int closed = 0;
+
+@interface Item : NSObject
+@end
+
+@implementation Item
+- (void)dealloc { closed += 1; }
+@end
+
+int length(const char *text) {
+    @autoreleasepool { return (int)[@(text) length]; }
+}
+void make_item(void) { [[Item new] hash]; }
+int items_closed(void) { return closed; }
+int is_first_thread(void) { return [NSThread isMainThread]; }
+"#;
+
+const ITEMS_PROGRAM: &str = r#"import "std/c"
+import "std/sync"
+
+extern "C" from "items.h" {
+    fn length(text: *u8) -> i32
+    fn make_item()
+    fn items_closed() -> i32
+    fn is_first_thread() -> i32
+}
+extern "C" from "CoreFoundation/CoreFoundation.h" {
+    fn CFAbsoluteTimeGetCurrent() -> f64
+}
+
+fn main() {
+    let text = c.text("größer") else { return }
+    print("length", length(&text), CFAbsoluteTimeGetCurrent() > 0.0)
+    for i in 0..3 { make_item() }
+    print("closed", items_closed())
+    // Windows and buttons only work in the first thread, so `main` has to stay there, also after it has waited.
+    let mut others = 0
+    for i in 0..50 {
+        let task = sync.spawn(|| is_first_thread() as int)
+        others += task.wait()
+    }
+    print("first thread", is_first_thread(), others)
+}
+
+test "Objective-C" { assert(is_first_thread() == 1) }
+"#;
+
+fn with_objective_c() -> Project {
+    Project::new(&[
+        ("kraken.toml", OBJECTIVE_C_MANIFEST),
+        ("mac/items.h", ITEMS_HEADER),
+        ("mac/items.m", ITEMS),
+        ("src/main.kr", ITEMS_PROGRAM),
+    ])
+}
+
+/// With ARC, so an object is closed when nothing uses it any more.
+#[cfg(target_os = "macos")]
+#[test]
+fn objective_c_is_built_with_the_program() {
+    let project = with_objective_c();
+    for program in [ITEMS_PROGRAM.to_string(), with_more_functions(ITEMS_PROGRAM)] {
+        project.write("src/main.kr", &program);
+        for mode in ["--debug", "--release"] {
+            assert_eq!(project.run(&["run", mode]), "length 6 true\nclosed 3\nfirst thread 1 0\n", "{mode}");
+        }
+    }
+    let out = project.run(&["test"]);
+    assert!(out.contains("1 passed, 0 failed"), "{out}");
+
+    // Nothing else is needed for it, and no framework if the file uses none.
+    project.write("kraken.toml", &OBJECTIVE_C_MANIFEST.replace("frameworks = [\"CoreFoundation\"]\n", ""));
+    project.write("mac/items.m", "int length(const char *text) { @autoreleasepool { return text[0]; } }\n");
+    project.write("src/main.kr", "extern \"C\" from \"items.h\" {\n    fn length(text: *u8) -> i32\n}\nfn main() { print(length(&(65 as u8))) }\n");
+    assert_eq!(project.run(&["run"]), "65\n");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn objective_c_is_compiled_again_only_after_a_change() {
+    let project = with_objective_c();
+    let save = |path: &str, text: &str, hours: u64| {
+        project.write(path, text);
+        let file = fs::File::open(project.0.join(path)).expect("the file");
+        file.set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).expect("another time");
+    };
+    save("mac/items.h", ITEMS_HEADER, 9);
+    save("mac/items.m", ITEMS, 9);
+    let first_line = || project.run(&["run"]).lines().next().map(str::to_string);
+    assert_eq!(first_line().as_deref(), Some("length 6 true"));
+    let first = objects(&project);
+    assert_eq!(first.len(), 4, "two objects and their lists: {first:?}");
+    assert_eq!(first_line().as_deref(), Some("length 6 true"));
+    assert_eq!(objects(&project), first, "nothing changed");
+    // Also a header of its own.
+    save("mac/items.h", &format!("{ITEMS_HEADER}#define length(text) length(text) + 1\n"), 8);
+    save("mac/items.m", &ITEMS.replace("int length(const char *text)", "int (length)(const char *text)"), 9);
+    assert_eq!(first_line().as_deref(), Some("length 6 true"), "the function is called, and not the macro");
+    save("mac/items.m", &ITEMS.replace("[@(text) length]", "[@(text) length] * 2"), 7);
+    assert!(project.build_error(&[]).contains("could not build the Objective-C file `mac/items.m`"));
+    save("mac/items.h", ITEMS_HEADER, 6);
+    assert_eq!(first_line().as_deref(), Some("length 12 true"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mistakes_with_frameworks_and_objective_c_have_help() {
+    let project = with_objective_c();
+    let error_with = |manifest: &str| {
+        project.write("kraken.toml", manifest);
+        project.build_error(&[])
+    };
+    project.write("mac/items.mm", ITEMS);
+    assert_eq!(
+        error_with(&OBJECTIVE_C_MANIFEST.replace("items.m", "items.mm")),
+        "error: `sources` can only have `.c` and `.m` files
+ --> kraken.toml:7:12
+  |
+7 | sources = [\"mac/items.mm\"]
+  |            ^^^^^^^^^^^^^^
+  = help: Kraken can't build C++: make a library of it, and add that to `link`
+
+"
+    );
+    assert_eq!(
+        error_with(&OBJECTIVE_C_MANIFEST.replace("CoreFoundation", "CoreFundation")),
+        "error: the framework `CoreFundation` wasn't found
+help: check its name: a framework of macOS is called like its folder in /System/Library/Frameworks
+"
+    );
+
+    // What the functions of a framework need, if no `.m` file imports it.
+    let manifest = OBJECTIVE_C_MANIFEST.replace("frameworks = [\"CoreFoundation\"]\n", "");
+    let program = "extern \"C\" from \"CoreGraphics/CoreGraphics.h\" {\n    fn CGMainDisplayID() -> u32\n}\nfn main() { print(CGMainDisplayID()) }\n";
+    project.write("mac/items.m", "");
+    project.write("src/main.kr", program);
+    assert_eq!(
+        error_with(&manifest),
+        "error: the code of the C function `CGMainDisplayID` wasn't found, only its declaration in \"CoreGraphics/CoreGraphics.h\"
+help: add its framework to `kraken.toml`: `frameworks = [\"CoreGraphics\"]` in `[c]`
+"
+    );
+    // The same for a C file, which has no modules.
+    project.write("src/main.kr", "extern \"C\" from \"items.h\" {\n    fn items_closed() -> i32\n}\nfn main() { print(items_closed()) }\n");
+    project.write("mac/plain.c", "#include <CoreFoundation/CoreFoundation.h>\nint items_closed(void) { return CFAbsoluteTimeGetCurrent() > 0; }\n");
+    let error = error_with(&manifest.replace("items.m", "plain.c"));
+    assert!(error.starts_with("error: something that the C code uses wasn't found:\nUndefined symbols"), "{error}");
+    assert!(error.contains("CFAbsoluteTimeGetCurrent") && error.contains("its framework to `frameworks`"), "{error}");
+    project.write("kraken.toml", &OBJECTIVE_C_MANIFEST.replace("items.m", "plain.c"));
+    assert_eq!(project.run(&["run"]), "1\n");
+
+    // A header with Objective-C in it, or in a header that it imports.
+    let line = "extern \"C\" from \"items.h\" {\n";
+    for header in ["int items_closed(void);\n@class NSString;\n", "#import <Foundation/Foundation.h>\nint items_closed(void);\n"] {
+        project.write("mac/items.h", header);
+        let error = project.build_error(&[]);
+        assert!(error.starts_with("error: there is Objective-C in \"items.h\", and Kraken can only use C\n --> src/main.kr:1:17\n"), "{error}");
+        assert!(error.contains(line) && error.contains("put it between `#ifdef __OBJC__` and `#endif`"), "{error}");
+    }
+    project.write("mac/items.h", "#ifdef __OBJC__\n#import <Foundation/Foundation.h>\n@class Item;\n#endif\nint items_closed(void);\n");
+    assert_eq!(project.run(&["run"]), "1\n");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn only_a_mac_can_build_objective_c() {
+    let project = with_objective_c();
+    let want = "error: the framework `CoreFoundation` is a part of macOS, so this can only be built on a Mac
+ --> kraken.toml:6:15
+  |
+6 | frameworks = [\"CoreFoundation\"]
+  |               ^^^^^^^^^^^^^^^^
+  = help: `kraken check` works on every computer
+
+error: `mac/items.m` is Objective-C, which can only be built on a Mac
+ --> kraken.toml:7:12
+  |
+7 | sources = [\"mac/items.m\"]
+  |            ^^^^^^^^^^^^^
+  = help: `kraken check` works on every computer
+
+";
+    assert_eq!(project.build_error(&[]), want);
+    for command in ["run", "test"] {
+        let out = project.kraken(&[command]);
+        assert_eq!(out.status.code(), Some(1), "{command}");
+        assert!(text(&out.stderr).starts_with(want), "{command}: {}", text(&out.stderr));
+    }
+    project.run(&["check"]);
 }
