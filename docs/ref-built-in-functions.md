@@ -30,6 +30,8 @@ fn main() {
 - Text inside another value has quotes, so `["a, b"]` and `["a", "b"]` look different.
 - A pointer shows what it points at.
 - The entries of a map come in a random order.
+- A `Set` looks like `{1, 2}`, a `Deque` like `[1, 2]`, and a `BTreeMap` like a map. A `Shared` shows its value. A `Mutex` only shows `Mutex(..)`, because it would have to wait for its lock.
+- A type can say itself how it is shown, with [`impl Debug`](ref-traits.md#debug). [`f"{x}"`](ref-formatted-text.md) and `x.string()` give the same text.
 - To write to the error output, use [`os.eprint`](std-os.md#eprint).
 
 ## str

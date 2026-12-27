@@ -8,7 +8,7 @@ import { show, show_item, shown } from "std/traits"
 pub struct Deque[T] {
     // A ring. The first value is at `head`, and the ones after it go on from slot 0 when they reach
     // the end of the list. The number of slots is always 0 or a power of two.
-    slots: [T?]
+    slots: [RingSlot[T]]
     head: usize
     count: usize
 
@@ -21,14 +21,14 @@ pub struct Deque[T] {
     pub fn push_back(&mut self from value, value: T) {
         self.make_room()
         let i = self.slot(self.count)
-        self.slots[i] = value
+        put_in(&mut self.slots[i], value)
         self.count += 1
     }
 
     pub fn push_front(&mut self from value, value: T) {
         self.make_room()
         self.head = self.slot(self.slots.len() - 1)
-        self.slots[self.head] = value
+        put_in(&mut self.slots[self.head], value)
         self.count += 1
     }
 
@@ -38,7 +38,7 @@ pub struct Deque[T] {
         let i = self.head
         self.head = self.slot(1)
         self.count -= 1
-        return self.slots[i].take()
+        return take_out(&mut self.slots[i])
     }
 
     /// Takes the last value out.
@@ -46,7 +46,7 @@ pub struct Deque[T] {
         if self.count == 0 { return none }
         self.count -= 1
         let i = self.slot(self.count)
-        return self.slots[i].take()
+        return take_out(&mut self.slots[i])
     }
 
     pub fn front(&self) -> &T? { return self.get(0) }
@@ -59,12 +59,13 @@ pub struct Deque[T] {
     /// The value at a position, counted from the front.
     pub fn get(&self, position: usize) -> &T? {
         if position >= self.count { return none }
-        let value = self.slots[self.slot(position)] else { return none }
-        return value
+        return look_at(&self.slots[self.slot(position)])
     }
 
     /// Goes over the values from front to back: `for x in queue.iter() { ... }`.
-    pub fn iter(&self) -> DequeIter[T] { return DequeIter(queue: self, position: 0) }
+    pub fn iter(&self) -> DequeIter[T] {
+        return DequeIter(queue: self, at: self.head, left: self.count)
+    }
 
     /// The same as `front`, to change the value in place.
     pub fn front_mut(&mut self) -> &mut T? { return self.get_mut(0) }
@@ -77,8 +78,7 @@ pub struct Deque[T] {
     pub fn get_mut(&mut self, position: usize) -> &mut T? {
         if position >= self.count { return none }
         let i = self.slot(position)
-        let value = &mut self.slots[i] else { return none }
-        return value
+        return look_at_mut(&mut self.slots[i])
     }
 
     pub fn clear(&mut self) {
@@ -91,7 +91,14 @@ pub struct Deque[T] {
     fn equals(&self, other: &Deque[T]) -> bool {
         if self.count != other.count { return false }
         for i in 0..self.count {
-            if self.slots[self.slot(i)] != other.slots[other.slot(i)] { return false }
+            let a = look_at(&self.slots[(self.head + i) & (self.slots.len() - 1)]) else {
+                return false
+            }
+            let b = look_at(&other.slots[(other.head + i) & (other.slots.len() - 1)]) else {
+                return false
+            }
+            // `==` on two references would compare their addresses.
+            if *a != *b { return false }
         }
         return true
     }
@@ -101,14 +108,14 @@ pub struct Deque[T] {
         return (self.head + position) & (self.slots.len() - 1)
     }
 
-    /// Doubles the number of slots if none is free.
+    /// Makes sure that a slot is free.
     fn make_room(&mut self) {
-        let old = self.slots.len()
-        if self.count < old { return }
-        let new: usize = old == 0 ? 4 : old * 2
-        while self.slots.len() < new { self.slots.push(none) }
-        // The values before `head` came after the end of the old ring. Now there is room for them.
-        for i in 0..self.head { self.slots.swap(i, old + i) }
+        if self.count >= self.slots.len() {
+            // Without a `&mut` to the queue itself, clang can keep `head` and `count` in registers.
+            let mut slots = replace(&mut self.slots, [])
+            double(&mut slots, self.head)
+            self.slots = slots
+        }
     }
 }
 
@@ -126,15 +133,59 @@ impl Debug for Deque[T] {
     }
 }
 
+/// Doubles the number of slots. The compiler never puts this function into the one that calls it, see `never_inline`.
+fn double[T](slots: &mut [RingSlot[T]], head: usize) {
+    let old = slots.len()
+    let more: usize = old == 0 ? 4 : old
+    slots.reserve(more)
+    open_slots(slots, more)
+    // The values before `head` came after the end of the old ring. Now there is room for them.
+    for i in 0..head { slots.swap(i, old + i) }
+}
+
+// A slot of the ring. If `T` has only numbers in it, the compiler leaves out the room that says whether there is a value,
+// and writes the five functions below itself. An empty slot can have any bytes then. So only these functions use `value`,
+// and `Deque` calls them only for slots that it knows to be full: the ones from `head` on, `count` in all.
+struct RingSlot[T] {
+    value: T?
+}
+
+/// Puts a value into an empty slot. The compiler writes this one for every `T`, because here nothing has to be closed.
+fn put_in[T](slot: &mut RingSlot[T] from value, value: T) { slot.value = value }
+
+/// Takes the value out of a full slot, which is empty then.
+fn take_out[T](slot: &mut RingSlot[T]) -> T? { return slot.value.take() }
+
+/// The value in a full slot.
+fn look_at[T](slot: &RingSlot[T]) -> &T? {
+    let value = slot.value else { return none }
+    return value
+}
+
+fn look_at_mut[T](slot: &mut RingSlot[T]) -> &mut T? {
+    let value = &mut slot.value else { return none }
+    return value
+}
+
+/// Adds empty slots. The list has to have the room for them already.
+fn open_slots[T](slots: &mut [RingSlot[T]], count: usize) {
+    for _ in 0..count { slots.push(RingSlot(value: none)) }
+}
+
 /// What `Deque.iter` returns.
 pub struct DequeIter[T] {
     queue: &Deque[T]
-    // The position of the next value.
-    position: usize
+    // Where the next value is, counted from the first slot and on past the last one, and how many values are left.
+    at: usize
+    left: usize
 
     pub fn next(&mut self) -> &T? from self.queue {
-        let value = self.queue.get(self.position) else { return none }
-        self.position += 1
-        return value
+        if self.left == 0 { return none }
+        let queue = self.queue
+        let at = self.at
+        self.left -= 1
+        self.at = at + 1
+        // Like this, clang sees that the slot is there, and leaves out the check.
+        return look_at(&queue.slots[at & (queue.slots.len() - 1)])
     }
 }
