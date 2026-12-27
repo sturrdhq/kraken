@@ -72,6 +72,7 @@ const UNIT: u64 = 64 * 1024;
 /// How the names of the files start that builds make in here.
 const OWN_FILES: &[&str] = &[
     "c-",
+    "calls-",
     "header-",
     "runtime-",
     "shard-",
@@ -407,14 +408,15 @@ fn all_kept(root: &Path) -> Vec<Kept> {
             let Some((about, time)) = abouts[0].as_ref().and_then(|about| Some((about, about.modified().ok()?))) else {
                 continue;
             };
-            // All headers have the same time, so for one that is alone this is about when it was made.
+            let is_left_over = ["tmp_", "sqlite3_"].iter().any(|start| name.starts_with(start)) || name.contains("-tmp_c_");
+            // Headers and sources that stay all have the same time, so for one that is alone this is about when it was made.
             let made = UNIX_EPOCH + Duration::from_secs(about.ctime().max(0) as u64);
             kept.push(Kept {
                 size: abouts.iter().flatten().map(fs::Metadata::len).sum(),
-                used: if end == "h" { made } else { time },
+                used: if end == "h" || end == "c" && !is_left_over { made } else { time },
                 time,
                 is_header: end == "pch",
-                is_left_over: ["tmp_", "sqlite3_"].iter().any(|start| name.starts_with(start)) || name.contains("-tmp_c_"),
+                is_left_over,
                 files,
             });
         }
@@ -455,7 +457,7 @@ impl Needed {
     }
 
     /// Says if one was deleted. Another build can have made it again since.
-    fn is_one_gone(&self) -> bool {
+    pub fn is_one_gone(&self) -> bool {
         self.0.lock().unwrap().iter().any(|(path, before)| before.is_none() || id(path) != *before)
     }
 }
@@ -727,10 +729,11 @@ mod tests {
         assert!(make_room(&cache.0.0, cache.1, &limits(1000, 25), &GO_ON));
         assert_eq!(cache.left(), ["header-2.h", "header-2.pch", "header-3.h", "header-3.pch", "shard-9.o"]);
 
-        // One without its compiled header was made just now, although it always has the same old time.
+        // One without its compiled header was made just now, although it always has the same old time. So does a source.
         cache.file("pch/header-6.h", 2, DAY * 4000);
+        cache.file("calls-6.c", 2, DAY * 4000);
         assert!(make_room(&cache.0.0, cache.1, &limits(1000, 25), &GO_ON));
-        assert!(cache.left().contains(&"header-6.h".to_string()));
+        assert!(["calls-6.c", "header-6.h"].iter().all(|name| cache.left().contains(&name.to_string())));
         assert!(make_room(&cache.0.0, cache.1 + DAY * 6, &LIMITS, &GO_ON));
         assert!(cache.left().is_empty());
     }

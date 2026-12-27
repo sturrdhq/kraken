@@ -901,6 +901,8 @@ fn the_folder_is_emptied_while_a_library_is_compiled() {
     let calls: String = (0..70).map(|i| format!("    sum = sum + step_{i}(1)\n")).collect();
     let sqlite = ("sqlite3_src_", "import \"std/sqlite\"\n", "    print(sqlite.fts5_quote(\"hi\"))\n");
     let compress = ("tmp_libdeflate_", "import \"std/compress\"\n", "    print(compress.gzip(&[]).len() > 0)\n");
+    // The code for the list of a crash, which every program has.
+    let list = ("tmp_calls_", "", "    print(true)\n");
     let clang = Command::new("sh").args(["-c", "command -v clang"]).output().unwrap();
     let clang = String::from_utf8(clang.stdout).unwrap();
     let clang = clang.trim();
@@ -940,11 +942,13 @@ fn the_folder_is_emptied_while_a_library_is_compiled() {
             .unwrap();
         assert!(path("emptied").exists(), "{name}: the folder was not emptied");
         assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        let has_list = fs::read(path("program")).unwrap().windows(10).any(|text| text == b"called by ");
+        assert!(has_list, "{name}: a crash has no list of functions");
         let shown = run_bin(&path("program"), &[]);
         assert!(["\"hi\"\n", "true\n"].contains(&shown.as_str()), "{name}: {shown}");
     };
     std::thread::scope(|s| {
-        for library in [sqlite, compress] {
+        for library in [sqlite, compress, list] {
             s.spawn(move || {
                 for (is_large, is_before) in [(false, false), (false, true), (true, false), (true, true)] {
                     test(library, is_large, is_before);

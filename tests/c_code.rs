@@ -395,7 +395,8 @@ fn main() {
     for mode in ["--debug", "--release"] {
         let out = project.kraken(&["run", mode, "main.kr"]);
         assert_eq!((out.status.code(), text(&out.stdout).as_str()), (Some(1), "before\n"), "{mode}");
-        let error = "kraken panic: the C function `getenv` gave null, but its type has no `?`\n  --> main.kr:10:23\n";
+        let error = "kraken panic: the C function `getenv` gave null, but its type has no `?`\n  --> main.kr:10:23\n     \
+                     in main\n";
         assert_eq!(text(&out.stderr), error, "{mode}");
     }
     project.write("main.kr", &program.replace("-> *u8", "-> *u8?").replace("getenv(&name))", "getenv(&name) else { return })"));

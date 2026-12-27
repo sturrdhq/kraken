@@ -19,12 +19,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::cache::{self, Needed};
+use crate::clang::clang;
+use crate::calls::{self, Known, Pieces, Table};
 use crate::c_code::CParts;
 use crate::codegen_c::{self, SHOW_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name};
 use crate::cpu::Cpu;
 use crate::diagnostics::{Failure, why};
 use crate::ir::IrModule;
-use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
+use crate::runtime::{KRAKEN_CALLS_C, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
+use crate::span::SourceFile;
 use crate::types::TypeRegistry;
 
 /// Minimum non-runtime function count before engaging sharded parallel compilation.
@@ -138,12 +141,9 @@ fn build_native_with_stats(
     cache_root_override: Option<&Path>,
 ) -> Result<BuildStats, String> {
     if !should_shard(module) {
-        let c_src = if test_mode {
-            codegen_c::emit_c_tests(module, registry, check_overflow)
-        } else {
-            codegen_c::emit_c_with_overflow(module, registry, check_overflow)
-        };
-        codegen_c::compile_c(&c_src, out_bin, release, werror, c_parts, cpu)?;
+        let (c_src, callers) = codegen_c::emit_program(module, registry, check_overflow, test_mode);
+        let known = Known { callers: &callers, sources: &module.sources };
+        codegen_c::compile_c(&c_src, out_bin, release, werror, c_parts, cpu, Some(known))?;
         return Ok(BuildStats {
             sharded: false,
             total_shards: 1,
@@ -169,7 +169,7 @@ fn build_native_with_stats(
         Some(root) => root.to_path_buf(),
         None => cache::folder()?,
     };
-    compile_sharded(&sharded, out_bin, release, werror, c_parts, cpu, &cache_root)
+    compile_sharded(&sharded, &module.sources, out_bin, Mode { release, werror, cpu }, c_parts, &cache_root)
 }
 
 /// Says if generated C has the header for TLS, so the program needs [`cached_tls_library`].
@@ -226,13 +226,42 @@ pub(crate) fn cached_compress_object(cache_root: &Path, needed: &Needed) -> Resu
     let made = cache::make_folder(cache_root)
         .map_err(|e| not_created(cache_root, &e))
         .and_then(|()| fs::write(&source, libdeflate::SOURCE).map_err(|e| not_written(&source, &e)))
-        .and_then(|()| compile_c_to_cached_obj(&source, None, None, &flags, cache_root, &object, "libdeflate", needed));
+        .and_then(|()| compile_c_to_cached_obj(&source, None, None, &flags, &object, "libdeflate", needed));
     needed.add_if_gone(&source);
     let _ = fs::remove_file(&source);
     match made {
         Ok(()) => Ok(object),
         Err(reason) => Err(format!("could not build the compression library: {reason}")),
     }
+}
+
+/// Says that a program shows the list of functions that led to a crash.
+pub(crate) const SHOWS_CALLS: &str = "-DKR_SHOWS_CALLS";
+
+/// The code for that, compiled once and then kept in the cache.
+pub(crate) fn cached_calls_object(cache_root: &Path, cleans_up: bool, needed: &Needed) -> Result<PathBuf, String> {
+    // `-mno-outline` costs 152 bytes. With it, a test can look for moved code in the whole program.
+    let mut flags = vec!["-std=c11", "-Oz", "-mno-outline"];
+    if cleans_up {
+        flags.extend(["-fexceptions", "-DKR_CLEANS_UP"]);
+    }
+    let mut key = Sha256::new();
+    // It is the same with any clang, and asking for the version would take longer than all else here.
+    for part in [CACHE_SCHEMA_VERSION].iter().chain(&flags) {
+        key.update(part.as_bytes());
+        key.update(b"\0");
+    }
+    key.update(KRAKEN_CALLS_C.as_bytes());
+    let object = cache_root.join(format!("calls-{}.o", bytes_to_hex(&key.finalize())));
+    if !cache::has(&object) {
+        let source = object.with_extension("c");
+        let written = write_file_once(&source, KRAKEN_CALLS_C, "calls");
+        needed.add(&source);
+        written?;
+        compile_c_to_cached_obj(&source, None, None, &flags, &object, "calls", needed)?;
+    }
+    needed.add(&object);
+    Ok(object)
 }
 
 /// Calls `make` with a new folder and the file to write, if there is no `library` yet. Of several builds at the same
@@ -288,6 +317,9 @@ fn make_tls_library_once(
 const DROP_UNUSED: &str =
     if cfg!(target_os = "macos") { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" };
 
+/// Leaves out what `calls::DESCRIBE` is for.
+const NO_DEBUG_INFO: &str = "-Wl,-S";
+
 /// On macOS, a program has a list of the names of all its functions for others, as a library has. Linux only does
 /// that when asked. This leaves the list empty. `-no_exported_symbols` does the same, but only since Xcode 14.
 const NO_NAMES: &[&str] =
@@ -297,7 +329,7 @@ const NO_NAMES: &[&str] =
 /// for functions of the program by their names. So a program with C parts keeps the list.
 pub(crate) fn release_link_flags(c_parts: &CParts) -> Vec<&'static str> {
     let no_names = if c_parts.is_empty() { NO_NAMES } else { &[] };
-    [&[DROP_UNUSED], no_names].concat()
+    [&[DROP_UNUSED, NO_DEBUG_INFO], no_names].concat()
 }
 
 /// For each file, so that the linker can drop single functions. On macOS it always can.
@@ -311,6 +343,18 @@ pub(crate) const APART: &[&str] =
 /// also out of loops, and each round then has two jumps more. Without that, the code of most programs changes by less
 /// than 1%. In small ones it can be 4% bigger.
 pub(crate) const FAST: [&str; 3] = ["-O3", "-fno-math-errno", "-mno-outline"];
+
+/// For a debugger, in a debug build. `calls.rs` reads version 4 too.
+pub(crate) const DEBUG: &str = "-gdwarf-4";
+
+/// On macOS, what a debugger needs stays in the object files. This puts it next to the program.
+pub(crate) fn keep_debug_info(program: &Path) -> Result<(), String> {
+    let mut to = program.as_os_str().to_owned();
+    to.push(".dSYM");
+    let out = Command::new("dsymutil").arg(program).arg("-o").arg(to).output();
+    let out = out.map_err(|err| format!("could not run `dsymutil`: {}", why(&err)))?;
+    if out.status.success() { Ok(()) } else { Err(format!("`dsymutil` failed:\n{}", String::from_utf8_lossy(&out.stderr))) }
+}
 
 /// For a program where a crash closes what its task owned.
 pub(crate) const CLEANS_UP_FLAGS: [&str; 1] = ["-fexceptions"];
@@ -326,9 +370,10 @@ fn common_compile_flags(release: bool, werror: bool, cleans_up: bool, cpu: &Cpu)
     if release {
         flags.extend(FAST);
         flags.extend(APART);
+        flags.extend(calls::DESCRIBE);
     } else {
         flags.push("-O0");
-        flags.push("-g");
+        flags.push(DEBUG);
     }
     if cleans_up {
         flags.extend(CLEANS_UP_FLAGS);
@@ -347,7 +392,7 @@ fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool, cpu: &Cpu
     } else {
         // Keep the shared runtime fast while retaining debug symbols in debug builds.
         flags.push("-O2");
-        flags.push("-g");
+        flags.push(DEBUG);
     }
     if cleans_up {
         flags.extend(CLEANS_UP_FLAGS);
@@ -355,6 +400,7 @@ fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool, cpu: &Cpu
     #[cfg(target_os = "linux")]
     flags.push("-fstack-clash-protection");
     flags.extend(cpu.flags());
+    flags.push(SHOWS_CALLS);
     flags
 }
 
@@ -400,13 +446,11 @@ fn runtime_object_key(version: &str, flags: &[&str], cpu: &Cpu, runtime_c: &str)
     h.hex_digest()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile_c_to_cached_obj(
     src_path: &Path,
     include_dir: Option<&Path>,
     pch_path: Option<&Path>,
     flags: &[&str],
-    cache_dir: &Path,
     final_obj: &Path,
     label: &str,
     needed: &Needed,
@@ -414,9 +458,9 @@ fn compile_c_to_cached_obj(
     static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
     let pid = std::process::id();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_obj = cache_dir.join(format!("tmp_{label}_{pid}_{seq}.o"));
+    let tmp_obj = final_obj.with_file_name(format!("tmp_{label}_{pid}_{seq}.o"));
 
-    let mut cmd = Command::new("clang");
+    let mut cmd = clang();
     cmd.args(flags);
     if let Some(inc) = include_dir {
         cmd.arg("-I").arg(inc);
@@ -451,7 +495,6 @@ fn compile_c_to_cached_obj(
 struct CompileJob<'f> {
     src_path: PathBuf,
     obj_path: PathBuf,
-    cache_dir: PathBuf,
     flags: Vec<&'f str>,
     include_dir: Option<PathBuf>,
     pch_path: Option<PathBuf>,
@@ -529,7 +572,7 @@ fn ensure_cached_pch(
     let seq = PCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_pch = pch_dir.join(format!("tmp_pch_{pid}_{seq}.pch"));
 
-    let mut cmd = Command::new("clang");
+    let mut cmd = clang();
     cmd.args(shard_flags)
         .arg("-x")
         .arg("c-header")
@@ -709,28 +752,47 @@ fn is_separate(label: &str) -> bool {
     matches!(label, "std_main" | "checks")
 }
 
+/// The pieces of machine code in an object file of the cache. They are in the cache too.
+fn cached_pieces(object: &Path, c: &str) -> Option<Pieces> {
+    let kept = object.with_extension("calls");
+    if cache::has(&kept)
+        && let Some(pieces) = fs::read_to_string(&kept).ok().and_then(|text| Pieces::from_text(&text))
+    {
+        return Some(pieces);
+    }
+    let pieces = Pieces::read(object, c)?;
+    let _ = fs::write(&kept, pieces.to_text());
+    Some(pieces)
+}
+
+/// How the C code is compiled.
+#[derive(Clone, Copy)]
+pub(crate) struct Mode<'a> {
+    pub release: bool,
+    /// A warning of clang is an error.
+    pub werror: bool,
+    pub cpu: &'a Cpu,
+}
+
 fn compile_sharded(
     sharded: &codegen_c::ShardedC,
+    sources: &[(SourceFile, usize)],
     out_bin: &Path,
-    release: bool,
-    werror: bool,
+    mode: Mode,
     c_parts: &CParts,
-    cpu: &Cpu,
     cache_root: &Path,
 ) -> Result<BuildStats, String> {
     cache::again_if_gone(cache_root, |needed| {
-        compile_sharded_once(sharded, out_bin, release, werror, c_parts, cpu, cache_root, needed)
+        compile_sharded_once(sharded, sources, out_bin, mode, c_parts, cache_root, needed)
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile_sharded_once(
     sharded: &codegen_c::ShardedC,
+    sources: &[(SourceFile, usize)],
     out_bin: &Path,
-    release: bool,
-    werror: bool,
+    Mode { release, werror, cpu }: Mode,
     c_parts: &CParts,
-    cpu: &Cpu,
     cache_root: &Path,
     needed: &Needed,
 ) -> Result<BuildStats, String> {
@@ -871,7 +933,6 @@ fn compile_sharded_once(
             let job = CompileJob {
                 src_path,
                 obj_path,
-                cache_dir: shards_cache_dir.clone(),
                 flags: shard_flags.clone(),
                 include_dir: Some(dir.clone()),
                 pch_path: None,
@@ -916,7 +977,6 @@ fn compile_sharded_once(
             }
             if let Some(rt_src) = rt_src_path.as_deref() {
                 let rt_obj_ref = &rt_obj_path;
-                let cache_ref = &cache_root;
                 let rt_flags_ref = &rt_flags;
                 let slot = &rt_res;
                 s.spawn(move || {
@@ -925,7 +985,6 @@ fn compile_sharded_once(
                         None,
                         None,
                         rt_flags_ref,
-                        cache_ref,
                         rt_obj_ref,
                         "runtime",
                         needed,
@@ -964,7 +1023,6 @@ fn compile_sharded_once(
                         job.include_dir.as_deref(),
                         None,
                         &job.flags,
-                        &job.cache_dir,
                         &job.obj_path,
                         &job.label,
                         needed,
@@ -1032,7 +1090,6 @@ fn compile_sharded_once(
                         job.include_dir.as_deref(),
                         job.pch_path.as_deref(),
                         &job.flags,
-                        &job.cache_dir,
                         &job.obj_path,
                         &job.label,
                         needed,
@@ -1053,7 +1110,13 @@ fn compile_sharded_once(
     }
 
     // Final link step: invoke clang once over all cached/compiled `.o` files.
-    let mut link = Command::new("clang");
+    let mut link = clang();
+    let pieces: Vec<Pieces> =
+        shard_obj_paths.iter().zip(&shard_sources).filter_map(|(object, (_, c))| cached_pieces(object, c)).collect();
+    let known = Known { callers: &sharded.callers, sources };
+    let table = env::temp_dir().join(format!("kraken_calls_{}_{}", std::process::id(), BUILD_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let calls = Table::new(&pieces, known).link(&table, &mut link);
+    link.arg(cached_calls_object(&cache_root, sharded.cleans_up, needed)?);
     if release {
         link.args(release_link_flags(c_parts));
     }
@@ -1085,10 +1148,15 @@ fn compile_sharded_once(
 
     let out = link
         .output()
-        .map_err(|e| clang_not_run(&e))?;
+        .map_err(|e| clang_not_run(&e));
+    let _ = fs::remove_file(&table);
+    let out = out?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("`clang` failed:\n{stderr}"));
+    }
+    if let Some(calls) = calls {
+        calls.finish(out_bin);
     }
 
     Ok(BuildStats {
@@ -1147,6 +1215,14 @@ typedef unsigned __int128 kr_u128;
 #define KR_CALM
 #define KR_LIKELY(x) (x)
 #define KR_UNLIKELY(x) (x)
+#endif
+#if defined(__has_attribute)
+#if __has_attribute(nomerge)
+#define KR_NOMERGE __attribute__((nomerge))
+#endif
+#endif
+#if !defined(KR_NOMERGE)
+#define KR_NOMERGE
 #endif
 /* These tell the compiler what is always true and what never runs, so that it can leave out a test. */
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
@@ -1237,13 +1313,13 @@ typedef struct KrAt {
 /* Runtime symbols defined once in cached runtime.o */
 extern KrHashKeys kr_hash_keys;
 
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic(const char* msg);
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at);
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at);
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at);
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at);
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at);
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic(const char* msg);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at);
 KR_CALM extern bool kr_rt_can_have(size_t bytes);
 KR_NOINLINE extern size_t kr_rt_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at);
 
@@ -1973,7 +2049,7 @@ impl Sha256 {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total_bytes.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -2228,7 +2304,7 @@ fn main() {
             for flags in [common_compile_flags(release, false, true, &cpu), runtime_compile_flags(release, false, true, &cpu)] {
                 let compile = |code: &str| {
                     fs::write(&file, format!("{start}{code}\n")).unwrap();
-                    compile_c_to_cached_obj(&file, None, None, &flags, &dir, &dir.join("part.o"), "part", &Needed::default())
+                    compile_c_to_cached_obj(&file, None, None, &flags, &dir.join("part.o"), "part", &Needed::default())
                 };
                 for code in wrong {
                     let err = compile(code).expect_err(code);
@@ -2238,7 +2314,7 @@ fn main() {
             }
             let whole = |code: &str| {
                 let code = format!("{start}{code}\nint main(void) {{ return 0; }}\n");
-                codegen_c::compile_c(&code, &program, release, false, &CParts::default(), &cpu)
+                codegen_c::compile_c(&code, &program, release, false, &CParts::default(), &cpu, None)
             };
             wrong.iter().for_each(|code| assert!(whole(code).is_err(), "{code}"));
             whole(harmless).unwrap();
@@ -2380,7 +2456,7 @@ fn main() {
         let source = dir.join("a.c");
         fs::write(&source, "int two(void) { return one; }\n").unwrap();
         let object = dir.join("a.o");
-        compile_c_to_cached_obj(&source, None, Some(&made), &["-std=c11"], &dir, &object, "a", &Needed::default()).unwrap();
+        compile_c_to_cached_obj(&source, None, Some(&made), &["-std=c11"], &object, "a", &Needed::default()).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2561,7 +2637,7 @@ fn main() {
         ];
         for release in [false, true] {
             let small = dir.join(format!("small_{release}"));
-            codegen_c::compile_c(&small_c.concat(), &small, release, true, &CParts::default(), &Cpu::default()).unwrap();
+            codegen_c::compile_c(&small_c.concat(), &small, release, true, &CParts::default(), &Cpu::default(), None).unwrap();
             assert_eq!(run(&small), "asked\n");
         }
 
@@ -2576,7 +2652,8 @@ fn main() {
             sharded.uses_tls = true;
             sharded.helpers_shard.push_str(call);
             let large = dir.join(format!("large_{release}"));
-            compile_sharded(&sharded, &large, release, true, &CParts::default(), &Cpu::default(), &root).unwrap();
+            let mode = Mode { release, werror: true, cpu: &Cpu::default() };
+            compile_sharded(&sharded, &module.sources, &large, mode, &CParts::default(), &root).unwrap();
             assert_eq!(run(&large), "AWS-LC 5.19.0 1\n72\n");
         }
         let _ = fs::remove_dir_all(&dir);
