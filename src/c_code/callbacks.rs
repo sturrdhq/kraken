@@ -116,7 +116,7 @@ pub fn written_parts(ty: &TypeExpr) -> Option<(&'static str, &FnTypeExpr)> {
 }
 
 /// Whether C says nothing about what is behind a pointer.
-fn is_any(c: &str) -> bool {
+pub fn is_any(c: &str) -> bool {
     c.split_whitespace().filter(|word| *word != "const" && !word.starts_with("_N")).eq(["void", "*"])
 }
 
@@ -147,9 +147,17 @@ pub fn in_kraken(
     structs: &mut Vec<String>,
 ) -> Option<String> {
     let (sign, own) = own.and_then(written_parts).unzip();
+    let part = own.and_then(|f| f.params.iter().find(|param| param.ty.is_c_part())).map(|param| fmt_type(&param.ty));
     let own = own.filter(|f| f.params.len() == c.params.len());
+    // A `clicked.data` goes where C has a `void *`. It stays where it is, if that is one.
+    let is_right = |j: &usize| own.is_some_and(|f| f.params[*j].ty.is_c_part()) && is_any(&c.params[*j]);
+    let place = (0..c.params.len()).find(is_right).or_else(|| c.params.iter().position(|c| is_any(c)));
     let mut params = Vec::new();
     for (j, c) in c.params.iter().enumerate() {
+        if let Some(part) = part.as_ref().filter(|_| place == Some(j)) {
+            params.push(part.clone());
+            continue;
+        }
         params.push(match own {
             Some(f) if !is_wrong(Some(j)) => fmt_type(&f.params[j].ty),
             Some(f) => fits_behind(kraken_type(c, c, false, structs)?, &f.params[j].ty, is_any(c)),

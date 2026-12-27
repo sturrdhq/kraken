@@ -14,6 +14,8 @@ const LIBRARY: &str = include_str!("c_calls_back/calls.c");
 const PROGRAM: &str = include_str!("c_calls_back/src/main.kr");
 const OTHER: &str = include_str!("c_calls_back/src/other.kr");
 const PROGRAM_OUT: &str = include_str!("c_calls_back/main.txt");
+const CLOSURES: &str = include_str!("c_calls_back/src/data.kr");
+const CLOSURES_OUT: &str = include_str!("c_calls_back/data.txt");
 const WRONG: &str = include_str!("c_calls_back/src/wrong.kr");
 const WRONG_OUT: &str = include_str!("c_calls_back/wrong.txt");
 
@@ -37,6 +39,8 @@ extern "C" from "calls.h" {
     fn nothing(f: &fn(&i32) -> i32) -> i32
     fn stays_on_thread(f: fn()) -> bool
     fn on_threads(f: fn(), count: i32)
+    fn again(f: &mut fn(i32, f.data) -> i32, f.data) -> i32
+    fn once_more(depth: i32) -> i32
 }
 "#;
 
@@ -97,6 +101,41 @@ fn c_can_call_every_kind_of_function() {
     }
 }
 
+/// A closure that uses something goes to C as a function and a `void *`.
+#[test]
+fn c_can_call_closures_that_use_something() {
+    let project = Project::new(CLOSURES);
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.kraken(&["run", mode]), (Some(0), CLOSURES_OUT.to_string(), String::new()), "{mode}");
+    }
+}
+
+/// While it runs, nothing else can change what it changes. So C can't call it a second time.
+#[test]
+fn a_closure_that_changes_something_runs_once_at_a_time() {
+    let main = "
+fn main() {
+    let mut all = [1, 2, 3]
+    print(again(|depth| {
+        let first = &mut all[0]
+        let got = if depth == 5 { once_more(depth) } else { depth }
+        *first += 1
+        return got
+    }))
+    print(all)
+    print(again(|depth| {
+        for x in &mut all { *x += once_more(depth) as int }
+        all.clear()
+        return depth
+    }))
+}
+";
+    let (code, printed, wrong) = run(main);
+    assert_eq!(printed, "0\n[2, 2, 3]\n");
+    assert!(code != Some(0), "{wrong}");
+    assert!(wrong.starts_with("kraken panic: C called closure 2 in main again while it still runs\n"), "{wrong}");
+}
+
 #[test]
 fn the_header_says_what_a_function_gets() {
     let project = Project::new(WRONG);
@@ -107,6 +146,7 @@ fn the_header_says_what_a_function_gets() {
 #[test]
 fn wrong_functions_for_c_are_refused() {
     must_be_refused(include_str!("programs/c_calls_back_refused.txt"), 13);
+    must_be_refused(include_str!("programs/c_calls_closures_refused.txt"), 15);
 }
 
 /// C could hold a lock, or be in the middle of a list. So nothing after the call of C runs any more.

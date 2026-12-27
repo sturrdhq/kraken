@@ -559,8 +559,22 @@ impl Function<'_> {
                 Ok::<String, String>(ty)
             };
         let mut line = format!("fn {}(", self.decl.name.name);
+        // Where each parameter was written. A `clicked.data` can only stand where C has a `void *`.
+        let mut order: Vec<usize> = (0..plain.params.len()).collect();
+        let is_part = |k: usize| self.decl.params.get(k).is_some_and(|param| param.ty.is_c_part());
+        for k in (0..order.len()).filter(|k| is_part(*k) && !callbacks::is_any(&plain.params[*k])) {
+            let fits = |m: &usize| callbacks::is_any(&plain.params[*m]) && !is_part(order[*m]);
+            if let Some(m) = (0..order.len()).find(fits) {
+                order.swap(k, m);
+            }
+        }
         for (k, (written, plain)) in written.params.iter().zip(&plain.params).enumerate() {
-            let own = self.decl.params.get(k);
+            let own = self.decl.params.get(order[k]);
+            line += if k > 0 { ", " } else { "" };
+            if let Some(part) = own.filter(|param| param.ty.is_c_part() && callbacks::is_any(plain)) {
+                line += &part.name.name;
+                continue;
+            }
             let ty = if let (Some(c), false) = (guesses.called.get(&(i, k)), has_count) {
                 let is_at = |place| errors.iter().any(|error| error.place == Some(place));
                 let is_wrong = |j: Option<usize>| is_at(j.map_or(Place::Gives(i, k), |j| Place::Given(i, k, j)));
@@ -569,10 +583,11 @@ impl Function<'_> {
             } else {
                 in_kraken(Place::Param(i, k), written, plain, own.map(|param| &param.ty), &mut structs)?
             };
-            let name = own.map_or_else(|| format!("p{}", k + 1), |param| param.name.name.clone());
-            line += if k > 0 { ", " } else { "" };
-            // `clicked.data` has no type of its own.
-            line += &if ty == name { ty } else { format!("{name}: {ty}") };
+            let name = match own.filter(|param| !param.ty.is_c_part()) {
+                Some(param) => param.name.name.clone(),
+                None => format!("p{}", k + 1),
+            };
+            write!(line, "{name}: {ty}").unwrap();
         }
         line.push(')');
         if plain.result != "void" {

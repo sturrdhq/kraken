@@ -90,3 +90,32 @@ error: `nothing` is different in "calls.h"
    = note: in C: `int nothing(int (*)(const int *))`
    = help: write `fn nothing(f: &fn(&i32?) -> i32) -> i32`
 
+error: `clicks` is different in "calls.h"
+  --> src/main.kr:17:32
+   |
+17 |     fn clicks(clicked: &mut fn(i32, clicked.data), clicked.data)
+   |                                ^^^  ------------ C gives `int`
+   |                                |
+   |                                C gives `void *`
+   = note: in C: `void clicks(void (*)(void *, int), void *)`
+   = help: write `fn clicks(clicked: &mut fn(clicked.data, i32), clicked.data)`
+
+error: `repeats` is different in "calls.h"
+  --> src/main.kr:18:23
+   |
+18 |     fn repeats(times: i32, f.data, f: &mut fn(i64, f.data) -> i32) -> i32
+   |                       ^^^  ------             --- C gives `int`
+   |                       |    |
+   |                       |    C has `int`
+   |                       C has `void *`
+   = note: in C: `int repeats(void *, int, int (*)(int, const void *))`
+   = help: write `fn repeats(f.data, times: i32, f: &mut fn(i32, f.data) -> i32) -> i32`
+
+error: `both` is different in "calls.h"
+  --> src/main.kr:19:40
+   |
+19 |     fn both(a: &fn(a.data), a.data, b: &fn(b.data), b.data)
+   |                                        ^^^^^^^^^^^ C has `void (*)(void *, double)`
+   = note: in C: `void both(void (*)(void *), void *, void (*)(void *, double), void *)`
+   = help: write `fn both(a: &fn(a.data), a.data, b: &fn(b.data, f64), b.data)`
+

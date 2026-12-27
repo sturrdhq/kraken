@@ -31,3 +31,12 @@ int call_kept(void);
 bool stays_on_thread(plain f);
 // Calls it on so many threads that Kraken didn't start.
 void on_threads(plain f, int count);
+
+// A `void *` for the data of the function, which the function gets back: first, last, and as a pointer to something constant.
+void clicks(void (*clicked)(void *data, int id), void *data);
+int repeats(void *user, int times, int (*f)(int n, const void *user));
+void both(void (*a)(void *), void *for_a, void (*b)(void *, double), void *for_b);
+void sorts(int *items, size_t count, int (*compare)(const int *a, const int *b, void *data), void *data);
+// `once_more` calls the function that `again` has, while that still runs.
+int again(int (*f)(int depth, void *data), void *data);
+int once_more(int depth);

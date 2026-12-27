@@ -178,7 +178,7 @@ fn about_data(of: &Ident) -> String {
 
 /// `function` is the name of the parameter that gets the closure.
 fn uses_outside(name: &str, at: Span, function: &str) -> Diagnostic {
-    let help = format!("if C has a `void *` for the function, write `{function}.data` for it in the declaration, twice");
+    let help = format!("if C has a `void *` for it, declare that: `{function}: &fn({function}.data), {function}.data`");
     Diagnostic::error(format!("this closure can't use `{name}`"), at)
         .with_code("c-function")
         .with_note("C only gets the address of its code here, so nothing can come along")
