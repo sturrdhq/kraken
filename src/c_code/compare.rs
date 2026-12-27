@@ -997,13 +997,14 @@ impl Function<'_> {
     }
 
     /// The first parameter that is a function in C, but not in the declaration, as one that can be `none`. C headers don't
-    /// say whether it can be.
+    /// say whether it can be. With a `clicked.data`, the parameters could be in another order.
     fn or_none(&self, plain: &CSignature, file: &CFile) -> Option<String> {
-        if self.decl.params.len() != plain.params.len() {
+        let params = &self.decl.params;
+        if params.len() != plain.params.len() || params.iter().any(|param| param.ty.is_c_part()) {
             return None;
         }
-        let is_other = |param: &Param| callbacks::written_parts(&param.ty).is_none() && !param.ty.is_c_part();
-        let mut others = self.decl.params.iter().zip(&plain.params).filter(|(param, _)| is_other(param));
+        let is_other = |param: &Param| callbacks::written_parts(&param.ty).is_none();
+        let mut others = params.iter().zip(&plain.params).filter(|(param, _)| is_other(param));
         let (param, c) = others.find_map(|(param, plain)| Some((param, CSignature::behind_pointer(plain)?)))?;
         let ty = callbacks::in_kraken(&c, None, true, |_| true, &mut Vec::new())?;
         Some(format!("{}: ({})?", param.name.name, file.as_written(&ty)))
