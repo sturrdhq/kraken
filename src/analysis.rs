@@ -8213,7 +8213,7 @@ fn up() -> Up { return Up(n: 1) }
             let same = |path: &Path| path.strip_prefix("<std>").map_or(path.to_path_buf(), |path| root.join(path));
             read.extend(project.files.iter().map(|file| same(&file.path)));
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            // JSON knows `encode` by the full name of the trait, and in one text the trait has another name.
+            // It is about `encode` and `decode`, see `in_one_text`.
             if name != "test_json_own.kr" {
                 programs.push((name.to_string(), in_one_text(&project)));
             }
@@ -8270,7 +8270,9 @@ fn up() -> Up { return Up(n: 1) }
                 None => {}
             }
         }
-        let texts = project.files.iter().map(|file| {
+        // JSON knows `encode` by the full name of the trait, and in one text the trait has another name.
+        let files = project.files.iter().filter(|file| !file.path.ends_with("collections/json.kr"));
+        let texts = files.map(|file| {
             let end = file.start + file.source.src.len();
             let here = edits
                 .iter()
