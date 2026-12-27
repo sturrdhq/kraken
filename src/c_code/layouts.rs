@@ -4,6 +4,7 @@
 //! the types, and the names of all fields in C, are in messages. clang gives them for lines that are written for that.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use super::ask::MARK;
 use super::compare::{CError, Guesses, Lines, OneStruct, Place, is_name, kraken_type};
@@ -98,6 +99,11 @@ impl Written {
     }
 }
 
+/// The condition in C that a value has this type.
+fn is_type(value: &str, ty: &str) -> String {
+    format!("__builtin_types_compatible_p(__typeof__({value}), {ty})")
+}
+
 impl OneStruct<'_> {
     /// What the declaration says. Only a struct with fields is asked about.
     fn known(&self) -> &CLayout {
@@ -124,7 +130,7 @@ impl OneStruct<'_> {
         lines.add(Some(Place::Whole(i)), &start);
         for (k, (name, ty, _)) in self.fields.iter().enumerate() {
             let field = field(name);
-            let is = |ty: &String| format!("__builtin_types_compatible_p(__typeof__({field}), {ty})");
+            let is = |ty: &String| is_type(&field, ty);
             let [right, other] = guesses.types_of_field(ty, all);
             // A `typedef` can have an alignment of its own. The program has the one of the type itself.
             let plain = right.first().map_or("char", |ty| ty);
@@ -143,6 +149,18 @@ impl OneStruct<'_> {
             let line = format!("void kr_show_{i}(kr_struct_{i} *kr_p) {{ __builtin_dump_struct(kr_p, kr_show); }}");
             lines.add(Some(Place::Whole(i)), &line);
         }
+    }
+
+    /// The condition in C that is true as long as the struct has this layout, and fields of these types.
+    pub fn is_same(&self, i: usize, layout: &CLayout, guesses: &Guesses, all: &[OneStruct]) -> String {
+        let mut check = format!("sizeof(kr_struct_{i}) == {} && _Alignof(kr_struct_{i}) == {}", layout.size, layout.align);
+        for ((name, ty, _), place) in self.fields.iter().zip(&layout.fields) {
+            let types = guesses.types_of_field(ty, all).concat();
+            let types = types.iter().map(|ty| is_type(&format!("((kr_struct_{i} *)0)->{name}"), ty));
+            let types = types.collect::<Vec<_>>().join(" || ");
+            write!(check, " && __builtin_offsetof(kr_struct_{i}, {name}) == {} && ({types})", place.at).unwrap();
+        }
+        check
     }
 
     /// The layout in the answer, or everything that is wrong. `i` is the number of the struct in the file.
