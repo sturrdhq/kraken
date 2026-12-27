@@ -121,7 +121,7 @@ extern "C" from "s.h" {
 fn SIZE() {}
 
 pub fn f() -> int { return 1 }
-//> m/a.kr:7:15 the name of the C constant `SIZE` is already used in this file
+//> m/a.kr:7:15 the name of the C constant `SIZE` is already used in this module
 //> m/b.kr:2:8 another file of this module already declares the C function `dots`
 //> m/b.kr:3:16 another file of this module already declares the C struct `Dot`
 
@@ -146,8 +146,7 @@ extern "C" from "sys/stat.h" {
 
 pub fn f() {}
 //> main.kr:5:8 the name of the C function `stat` is already used in this file
-//> m/b.kr:2:12 another file of this module already declares the C function `stat`
-//> main.kr:5:8 function `stat` conflicts with existing type `stat`
+//> m/b.kr:2:12 another file of this module already declares the C struct `stat`
 
 === imported_and_own_c
 --- main.kr

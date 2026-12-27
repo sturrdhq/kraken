@@ -12,7 +12,7 @@ use std::process::Command;
 
 use super::callbacks::{self, Callback};
 use super::{Object, Problem, Settings, Temporary, flags, folder_with};
-use crate::ast::{ConstDecl, ExternDecl, FnDecl, Ident, Item, StructDecl, TypeExpr, fmt_type};
+use crate::ast::{ConstDecl, ExternDecl, FnDecl, Ident, Item, StructDecl, TypeExpr, TypeKind, fmt_type};
 use crate::codegen_c::c_fn_name;
 use crate::modules::{LoadedFile, Project};
 use crate::names::{c_name, without_modules};
@@ -39,6 +39,9 @@ pub const NO_RESULT: &str = "kraken-no-result";
 const OWN_FUNCTION: &str =
     "write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names";
 
+/// What clang calls the check that two headers mean the same struct.
+const OTHER_STRUCT: &str = "kraken-other-struct";
+
 /// What clang calls the check that a header says which parameters a function has.
 const NO_PARAMETERS: &str = "kraken-no-parameters";
 
@@ -54,6 +57,7 @@ pub struct CFile<'a> {
     written: Vec<&'a str>,
     headers: Vec<&'a Ident>,
     pub consts: Vec<CConst<'a>>,
+    /// First the ones of this file, then the ones of other files that the declarations here use.
     pub structs: Vec<OneStruct<'a>>,
     functions: Vec<Function<'a>>,
 }
@@ -73,6 +77,8 @@ pub struct OneStruct<'a> {
     /// Where C has them. Empty until clang has said it.
     pub layout: Option<&'a CLayout>,
     pub header: &'a Ident,
+    /// If another file declares it, the place where this file uses it first, such as the `files.stat` in `*mut files.stat`.
+    pub used_as: Option<&'a TypeExpr>,
 }
 
 struct Function<'a> {
@@ -129,6 +135,8 @@ pub struct Guesses {
     statements: HashSet<usize>,
     /// What the functions look like that C calls: which function gets them, and as which parameter.
     called: HashMap<(usize, usize), CSignature>,
+    /// The structs of other files that the headers of this one have only by name, or not at all.
+    only_names: HashSet<usize>,
 }
 
 pub struct CError {
@@ -166,6 +174,27 @@ impl CError {
     }
 }
 
+/// The structs in a type, each with the place where it is written. Without one, that is `whole`.
+fn structs_in<'a>(ty: &'a Type, written: &'a TypeExpr, found: &mut Vec<(&'a str, &'a TypeExpr)>) {
+    match (ty, &written.kind) {
+        (Type::Struct(name), _) => found.push((name, written)),
+        (
+            Type::CPtr { inner, .. } | Type::Optional(inner) | Type::Ref { inner, .. } | Type::Array(inner, _),
+            TypeKind::CPtr { inner: written, .. }
+            | TypeKind::Optional(written)
+            | TypeKind::Ref { inner: written, .. }
+            | TypeKind::Array { elem: written, .. },
+        ) => structs_in(inner, written, found),
+        (Type::Fn(f), TypeKind::Fn(written)) => {
+            f.params.iter().zip(&written.params).for_each(|(ty, written)| structs_in(ty, &written.ty, found));
+            if let Some(written) = &written.return_type {
+                structs_in(&f.return_type, written, found);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSet<&str>) -> Vec<CFile<'a>> {
     let blocks_of = |items: &'a [Item]| {
         items.iter().filter_map(|item| match item {
@@ -173,6 +202,22 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
             _ => None,
         })
     };
+    let one_struct = |at: usize, decl: &'a StructDecl, header: &'a Ident, used_as: Option<&'a TypeExpr>| {
+        let full_name = c_name(at, &decl.name.name);
+        let layout = registry.c_layouts.get(&full_name);
+        let fields = layout.and(registry.structs.get(&full_name)).map_or(&[][..], |s| &s.fields);
+        OneStruct { decl, full_name, fields, layout, header, used_as }
+    };
+    // What other files can use, with the number of its file.
+    let mut public: HashMap<String, (usize, &'a StructDecl, &'a Ident)> = HashMap::new();
+    for (at, file) in project.files.iter().enumerate() {
+        for block in blocks_of(&file.program.items) {
+            public.extend(block.items.iter().filter_map(|item| match item {
+                Item::Struct(decl) if decl.is_pub => Some((c_name(at, &decl.name.name), (at, decl, &block.header))),
+                _ => None,
+            }));
+        }
+    }
     let file = |(at, file): (usize, &'a LoadedFile)| {
         let blocks: Vec<&ExternDecl> = blocks_of(&file.program.items).collect();
         let mut found = CFile {
@@ -194,10 +239,7 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
                     found.consts.push(CConst { decl, full_name, ty, header: &block.header });
                 }
                 Item::Struct(decl) => {
-                    let full_name = c_name(at, &decl.name.name);
-                    let layout = registry.c_layouts.get(&full_name);
-                    let fields = layout.and(registry.structs.get(&full_name)).map_or(&[][..], |s| &s.fields);
-                    found.structs.push(OneStruct { decl, full_name, fields, layout, header: &block.header });
+                    found.structs.push(one_struct(at, decl, &block.header, None));
                 }
                 Item::Fn(decl) => {
                     let name = c_name(at, &decl.name.name);
@@ -208,6 +250,23 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
                     found.functions.push(Function { decl, sig, header: &block.header, is_used, callbacks });
                 }
                 _ => {}
+            }
+        }
+        let mut inside = Vec::new();
+        for Function { decl, sig, .. } in &found.functions {
+            sig.params.iter().zip(&decl.params).for_each(|((_, ty, _), written)| structs_in(ty, &written.ty, &mut inside));
+            if let Some(written) = &decl.return_type {
+                structs_in(&sig.return_type, written, &mut inside);
+            }
+        }
+        for s in &found.structs {
+            s.fields.iter().zip(&s.decl.fields).for_each(|((_, ty, _), field)| structs_in(ty, &field.ty, &mut inside));
+        }
+        for (name, written) in inside {
+            if let Some((from, decl, header)) = public.get(name)
+                && !found.structs.iter().any(|s| s.full_name == name)
+            {
+                found.structs.push(one_struct(*from, decl, header, Some(written)));
             }
         }
         (!found.headers.is_empty()).then_some(found)
@@ -309,9 +368,18 @@ impl CFile<'_> {
                 let places = s.fields.iter().zip(fields);
                 let places = places.map(|((name, ..), place)| format!(" && __builtin_offsetof(kr_struct_{i}, {name}) == {}", place.at));
                 let places: String = places.collect();
-                // `ask` has just asked for these. They are also here because the cache looks for this text.
                 let same = format!("sizeof(kr_struct_{i}) == {size} && _Alignof(kr_struct_{i}) == {align}{places}");
-                lines.add(None, &format!("_Static_assert({same}, \"the header has changed\");"));
+                match s.used_as {
+                    // `ask` has just asked for these. They are also here because the cache looks for this text.
+                    None => lines.add(None, &format!("_Static_assert({same}, \"the header has changed\");")),
+                    // The file that declares it has another header, or the same one with other macros before it.
+                    Some(_) if !guesses.only_names.contains(&i) => {
+                        let types: String = s.fields.iter().filter_map(|(name, ty, _)| s.same_type(i, name, ty, guesses)).collect();
+                        let line = format!("_Static_assert({same}{types}, \"{OTHER_STRUCT}\");");
+                        lines.add(Some(Place::Struct(i)), &line);
+                    }
+                    Some(_) => {}
+                }
             }
         }
         for (i, f) in self.functions.iter().enumerate() {
@@ -334,6 +402,17 @@ impl CFile<'_> {
         for error in errors {
             let Some(Place::Struct(i)) = error.place else { continue };
             any = true;
+            if self.structs[i].used_as.is_some() {
+                let is_unknown = error.message.starts_with("unknown type name");
+                if is_unknown {
+                    // For C it is a new struct then. A function can still take it as a `void *`.
+                    guesses.words.insert(self.structs[i].decl.name.name.clone(), "struct");
+                }
+                if is_unknown || error.message.contains("incomplete type") {
+                    found |= guesses.only_names.insert(i);
+                    continue;
+                }
+            }
             let word = ["struct", "union"].into_iter().find(|word| error.message.starts_with(&format!("must use '{word}'")));
             if let Some(word) = word {
                 found |= guesses.words.insert(self.structs[i].decl.name.name.clone(), word).is_none();
@@ -405,8 +484,12 @@ impl CFile<'_> {
             return Ok(Problem::InProgram(vec![self.wrong_header(error)]));
         }
         let mut found = Vec::new();
+        let mut done = HashSet::new();
         for error in errors {
-            if let Some(Place::Struct(i)) = error.place {
+            // The first error is about the name, and others can come from that.
+            if let Some(Place::Struct(i)) = error.place
+                && done.insert(i)
+            {
                 found.push(self.wrong_struct(i, error));
             }
         }
@@ -474,7 +557,16 @@ impl CFile<'_> {
     }
 
     pub fn wrong_struct(&self, i: usize, error: &CError) -> Diagnostic {
-        let name = &self.structs[i].decl.name;
+        let OneStruct { decl, header, used_as, .. } = &self.structs[i];
+        let name = &decl.name;
+        if let Some(used_as) = used_as {
+            let here = self.shown_headers();
+            let message = format!("`{}` in {here} isn't the same as in \"{}\"", name.name, header.name);
+            return Diagnostic::error(message, used_as.span)
+                .with_code("c-declaration")
+                .with_label(name.span, "declared here")
+                .with_help("declare the one of this header in this file");
+        }
         if error.message.starts_with("must use 'enum'") {
             return Diagnostic::error(format!("`{name}` is an `enum` in C", name = name.name), name.span)
                 .with_code("c-declaration")
@@ -484,6 +576,23 @@ impl CFile<'_> {
         Diagnostic::error(format!("C has no type `{}` in {}", name.name, self.shown_headers()), name.span)
             .with_code("c-declaration")
             .with_some_help(help)
+    }
+
+    /// `*mut files.stat` for `*mut stat`, if another file declares that struct.
+    pub fn as_written(&self, ty: &str) -> String {
+        let is_part = |c: char| c.is_alphanumeric() || c == '_';
+        let mut found = String::new();
+        let mut rest = ty;
+        while let Some(start) = rest.find(is_part) {
+            let end = rest[start..].find(|c| !is_part(c)).map_or(rest.len(), |len| start + len);
+            let word = &rest[start..end];
+            let is_it = |s: &&OneStruct| s.decl.name.name == word;
+            let written = self.structs.iter().find(is_it).and_then(|s| s.used_as).map_or(word.to_string(), fmt_type);
+            found += &rest[..start];
+            found += &written;
+            rest = &rest[end..];
+        }
+        found + rest
     }
 
     fn shown_headers(&self) -> String {
@@ -766,7 +875,7 @@ impl Function<'_> {
         // Only some systems write these into their headers.
         let line = [" _Nonnull", " _Nullable"].iter().fold(line, |line, word| line.replace(word, ""));
         found = found.with_note(format!("in C: `{line}`"));
-        match self.in_kraken(i, errors, &written, &plain, guesses) {
+        match self.in_kraken(i, errors, &written, &plain, guesses, file) {
             Ok((line, structs)) => {
                 let is_new = |name: &&String| !file.structs.iter().any(|s| s.decl.name.name == **name);
                 let new: Vec<String> = structs.iter().filter(is_new).map(|name| format!("`struct {name}`")).collect();
@@ -788,6 +897,7 @@ impl Function<'_> {
         written: &CSignature,
         plain: &CSignature,
         guesses: &Guesses,
+        file: &CFile,
     ) -> Result<(String, Vec<String>), String> {
         let has_count = errors.iter().any(|error| error.message.starts_with("too "));
         let mut structs = Vec::new();
@@ -806,7 +916,7 @@ impl Function<'_> {
                     Some(c) => callbacks::in_kraken(&c, was, true, |_| true, structs),
                     None => kraken_type(written, plain, is_struct, structs),
                 };
-                let mut ty = ty.ok_or_else(|| written.to_string())?;
+                let mut ty = file.as_written(&ty.ok_or_else(|| written.to_string())?);
                 // Whether it can be null is only known to the one who wrote it.
                 if ty.starts_with('*') && was.is_some_and(|was| fmt_type(was).ends_with('?')) {
                     ty.push('?');
@@ -968,6 +1078,24 @@ impl Guesses {
             Type::Struct(name) => self.c_struct(&without_modules(name)),
             ty => possible(ty, depth)[choice].to_string(),
         }
+    }
+}
+
+impl OneStruct<'_> {
+    /// Asks C whether a number in this struct has the type that is known from another header. The rest isn't compared
+    /// again: that header can have other names for it.
+    fn same_type(&self, i: usize, name: &str, ty: &Type, guesses: &Guesses) -> Option<String> {
+        let mut item = ty;
+        while let Type::Array(inner, _) = item {
+            item = inner;
+        }
+        if !matches!(item, Type::Int(_) | Type::Float(_) | Type::Bool) {
+            return None;
+        }
+        let field = format!("__typeof__(((kr_struct_{i} *)0)->{name})");
+        let types = guesses.types_of_field(ty, &[]).concat();
+        let is = types.iter().map(|ty| format!("__builtin_types_compatible_p({field}, {ty})"));
+        Some(format!(" && ({})", is.collect::<Vec<_>>().join(" || ")))
     }
 }
 

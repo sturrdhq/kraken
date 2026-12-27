@@ -1,6 +1,9 @@
 import "canvas"
+import "files"
 import "other"
 import "shapes"
+import "sizes"
+import "std/c"
 import { Point, NAME as LIBRARY, pen_draw } from "shapes"
 
 extern "C" from "stdlib.h" {
@@ -34,4 +37,7 @@ fn main() {
     print(canvas.seed(), canvas.size(-4), abs(-3))
     let d = canvas.divided(17, 5)
     print(d, d.rem, canvas.length(&d), canvas.div_t(quot: 1, rem: 1) == d)
+    let mut info = files.stat(st_size: 1, ..)
+    let path = c.text("kraken.toml") else { return }
+    print(sizes.stat(&path, &mut info), info.st_size > 1, sizes.size("nope"))
 }

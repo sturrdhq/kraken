@@ -99,6 +99,11 @@ impl Written {
 }
 
 impl OneStruct<'_> {
+    /// Whether clang has to say where the fields are. The file that declares it asks for that.
+    pub fn is_asked(&self) -> bool {
+        self.layout.is_some() && self.used_as.is_none()
+    }
+
     /// What the declaration says. Only a struct with fields is asked about.
     fn known(&self) -> &CLayout {
         self.layout.expect("a struct with fields")
@@ -229,13 +234,13 @@ impl OneStruct<'_> {
         let mut ty = if let (Some(name), false) = (struct_name.or(by_itself.then_some(item)), plain.item.contains('*'))
         {
             let name = if is_name(item) { item } else { name };
-            if !all.iter().any(|s| s.decl.name.name == *name) {
+            let Some(known) = all.iter().find(|s| s.decl.name.name == *name) else {
                 let word = if kind == UNION || plain.item.starts_with("union ") { "union" } else { "struct" };
                 let own = &field.name.name;
                 return found
                     .with_help(format!("add `{word} {name}` with its fields to the block, and write `{own}: {name}`"));
-            }
-            name.to_string()
+            };
+            known.used_as.map_or(name.to_string(), fmt_type)
         } else {
             let Some(mut ty) = kraken_type(item, &plain.item, false, &mut Vec::new()) else {
                 return found.with_note("Kraken can't use this type yet").with_help(BY_HAND);

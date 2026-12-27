@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
-use super::compare::{CConst, CError, CFile, Guesses, Lines, Place, read_errors, read_messages};
+use super::compare::{CConst, CError, CFile, Guesses, Lines, OneStruct, Place, read_errors, read_messages};
 use super::layouts::{RULES, SHOWN, Texts};
 use super::unions::changes_over_pointers;
 use super::{Problem, Settings, Temporary, flags, in_parallel, settings_of};
@@ -122,7 +122,7 @@ fn useless_arms(registry: &TypeRegistry) -> Vec<Diagnostic> {
 
 impl CFile<'_> {
     fn has_fields(&self) -> bool {
-        self.structs.iter().any(|s| s.layout.is_some())
+        self.structs.iter().any(OneStruct::is_asked)
     }
 
     /// All questions about this file, without the ones that are in `wrong`. The constants come first, then the structs.
@@ -136,7 +136,7 @@ impl CFile<'_> {
         if self.has_fields() {
             self.add_structs(&mut lines, guesses);
             RULES.iter().flat_map(|rule| rule.lines()).for_each(|rule| lines.add(None, rule));
-            for (i, s) in self.structs.iter().enumerate().filter(|(_, s)| s.layout.is_some()) {
+            for (i, s) in self.structs.iter().enumerate().filter(|(_, s)| s.is_asked()) {
                 let number = self.consts.len() + i;
                 if !wrong.contains_key(&number) {
                     s.add_question(&mut lines, i, number, guesses, &self.structs);
@@ -220,7 +220,7 @@ impl CFile<'_> {
             mistakes.sort_by_key(|mistake| mistake.span.start);
             return Err(Problem::InProgram(mistakes));
         }
-        let structs = self.structs.iter().filter(|s| s.layout.is_some()).count();
+        let structs = self.structs.iter().filter(|s| s.is_asked()).count();
         if (found.consts.len(), found.layouts.len()) != (self.consts.len(), structs) {
             return Err(Problem::from("clang didn't answer the questions about C".to_string()));
         }
