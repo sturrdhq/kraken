@@ -13,12 +13,12 @@ fn a_task_gives_its_result() {
 
 #[test]
 fn a_closure_takes_what_it_uses_into_its_task() {
-    must_run(include_str!("programs/task_closures_run.txt"), 12);
+    must_run(include_str!("programs/task_closures_run.txt"), 23);
 }
 
 #[test]
 fn catch_panic_takes_a_closure() {
-    must_run(include_str!("programs/caught_closures_run.txt"), 2);
+    must_run(include_str!("programs/caught_closures_run.txt"), 3);
 }
 
 #[test]

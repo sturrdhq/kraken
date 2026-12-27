@@ -401,8 +401,8 @@ fn main() {
 //> -- 0
 //> own 2
 //> close own
-//> close a
 //> close one
+//> close a
 //> close b
 //> 2
 //> -- 1
@@ -424,8 +424,8 @@ fn main() {
 //> -- 3
 //> own 2
 //> close own
-//> close a
 //> close one
+//> close a
 //> close b
 //> -1
 
@@ -1283,3 +1283,112 @@ fn main() {
 //> ["one long enough for the heap", "two long enough for the heap", "three"] [2, 2, 2] 3 ["one long enough for the heap", "two long enough for the heap"]
 //> two long enough for the heap text that is long enough for the heap own text that is long enough for the heap ["one long enough for the heap", "two long enough for the heap", "three"]
 //> fixed text that is long enough for the heap own text that is long enough for the heap own text that is long enough for the heap ["new"]
+
+=== closed_in_the_order_of_the_body
+import "std/sync"
+
+struct Door {
+    n: int
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+struct House { front: Door, back: Door, rooms: int }
+
+fn see(d: &Door) -> int { return d.n }
+
+fn eat(d: Door) -> int { return d.n }
+
+fn pick(xs: &[int], i: int) -> int { return xs[i] }
+
+fn waited() {
+    let a = Door(n: 1)
+    let b = Door(n: 2)
+    let c = Door(n: 3)
+    let task = sync.spawn(|| {
+        let own = Door(n: 4)
+        see(&b) + see(&a) + see(&c) + own.n
+    })
+    print(task.wait())
+}
+
+fn not_waited() {
+    let a = Door(n: 11)
+    let b = Door(n: 12)
+    sync.spawn(|| {
+        print("runs", see(&a) + see(&b))
+    })
+    print(sync.wait_all(10000))
+}
+
+fn on_a_thread() {
+    let a = Door(n: 21)
+    let b = Door(n: 22)
+    print(sync.spawn_os(|| see(&a) + see(&b)).wait())
+}
+
+fn crashes() {
+    let a = Door(n: 31)
+    let b = Door(n: 32)
+    let c = Door(n: 33)
+    let task = sync.spawn(|| {
+        let own = Door(n: 34)
+        pick(&[1, 2], see(&a) + see(&c) + see(&b) + own.n)
+    })
+    print(sync.catch_panic(|| task.wait()) else -1)
+}
+
+fn some_given_away() {
+    let a = Door(n: 41)
+    let b = Door(n: 42)
+    let c = Door(n: 43)
+    let task = sync.spawn(|| {
+        let first = see(&a)
+        eat(b) + first + see(&c)
+    })
+    print(task.wait())
+}
+
+fn fields() {
+    let house = House(front: Door(n: 51), back: Door(n: 52), rooms: 3)
+    let other = Door(n: 53)
+    let task = sync.spawn(|| {
+        let rooms = house.rooms + see(&other)
+        rooms + see(&house.back) + see(&house.front)
+    })
+    print(task.wait())
+}
+
+fn main() {
+    waited()
+    not_waited()
+    on_a_thread()
+    crashes()
+    some_given_away()
+    fields()
+}
+//> close 4
+//> close 2
+//> close 1
+//> close 3
+//> 10
+//> runs 23
+//> close 11
+//> close 12
+//> true
+//> close 21
+//> close 22
+//> 43
+//> close 34
+//> close 31
+//> close 33
+//> close 32
+//> -1
+//> close 42
+//> close 41
+//> close 43
+//> 126
+//> close 51
+//> close 52
+//> close 53
+//> 159

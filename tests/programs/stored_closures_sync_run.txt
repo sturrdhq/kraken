@@ -78,6 +78,8 @@ fn main() {
     sync.spawn(fs[0])
     sync.wait_all(5000)
     for f in &fs { sync.spawn_os(f).wait() }
+    // The threads still have a block of their own for a moment.
+    sync.wait_all(5000)
 }
 //> text 1
 //> text 1
