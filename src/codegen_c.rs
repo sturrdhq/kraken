@@ -3228,6 +3228,7 @@ impl<'a> CGenerator<'a> {
                 "void kr_list_{m}_insert({list}* l, size_t i, {ct} val, const KrAt* at) {{\n\
                  \x20   if (i > l->len) kr_panic_oob(i, l->len, at);\n\
                  \x20   kr_list_{m}_push(l, val);\n\
+                 \x20   if (i + 1 == l->len) return;\n\
                  \x20   memmove(&l->data[i] + 1, &l->data[i], (l->len - 1 - i) * sizeof({ct}));\n\
                  \x20   l->data[i] = val;\n\
                  }}"
