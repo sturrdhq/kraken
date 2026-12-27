@@ -57,9 +57,8 @@ void __tsan_release(void* at);
 #endif
 #endif
 
-/* For ThreadSanitizer, a task and its worker are two threads. These few functions hand
- * over between them, so it should not look at what they use. */
-#define KR_HANDOVER KR_UNUSED KR_NOINLINE __attribute__((no_sanitize("thread")))
+/* These few functions hand over between a task and its worker. */
+#define KR_HANDOVER KR_NOINLINE KR_NO_THREAD_CHECK
 
 /* What this task or thread did before `gives`, has happened for whoever `takes` it. */
 KR_UNUSED static inline void kr_order_give(void* at) {
@@ -276,6 +275,9 @@ typedef struct KrWorker {
     /* These are only for the thread itself. */
     void* sp; /* where its own stack is, while a task runs */
     KrTask* now;
+#if defined(KR_CALLED_BY_C)
+    KrTask* below; /* the task that has called C, while that calls Kraken. Then `now` is NULL */
+#endif
     KrTaskStop stop;
     bool went_first; /* its last task was one of KR_FIRST */
     bool new_next;   /* the last one of the others was not a new one */
@@ -439,6 +441,16 @@ KR_HANDOVER static KrTask* kr_task_here(void) {
     KrWorker* w = *kr_worker_place();
     return w == NULL ? NULL : w->now;
 }
+
+/* The task that has called C, if C has called this code, or NULL. See callbacks.h. */
+#if defined(KR_CALLED_BY_C)
+KR_NO_THREAD_CHECK static KrTask* kr_task_below(void) {
+    KrWorker* w = *kr_worker_place();
+    return w == NULL ? NULL : w->below;
+}
+#else
+KR_UNUSED static inline KrTask* kr_task_below(void) { return NULL; }
+#endif
 
 #if defined(KR_CLEANS_UP)
 static _Thread_local KrCrashes kr_thread_crashes;
@@ -654,7 +666,11 @@ KR_UNUSED static uint8_t* kr_stack_get(KrWorker* w) {
  *
  * Saves on the stack what a C function has to keep for its caller, stores where that
  * is, and goes on with another stack in the same way. A new stack looks as if it had
- * stopped just before `kr_task_main`. */
+ * stopped just before `kr_task_main`.
+ *
+ * clang has to think that every variable that other files can see may change here. The
+ * random numbers need that, see `kr_random_moved`. So neither this nor a function that
+ * waits may be `pure` or `const`, and `-flto` isn't possible. */
 
 #if defined(__has_attribute)
 #if __has_attribute(disable_sanitizer_instrumentation)
@@ -1078,7 +1094,19 @@ KR_UNUSED static void kr_wait_end(KrWait* w) {
 typedef struct KrSpawnWait {
     KrWait wait;
     struct KrSpawnWait* next;
+#if defined(KR_CALLED_BY_C)
+    bool in_c; /* a task waits here, in a function that C has called. Then `wait` has no task */
+#endif
 } KrSpawnWait;
+
+KR_UNUSED static inline bool kr_spawn_in_c(const KrSpawnWait* w) {
+#if defined(KR_CALLED_BY_C)
+    return w->in_c;
+#else
+    (void)w;
+    return false;
+#endif
+}
 
 /* A test stops here, to change the limit in exactly this moment. */
 #ifndef KR_PLACE_PAUSE
@@ -1115,6 +1143,9 @@ KR_UNUSED static bool kr_place_try(void) {
 /* For when `kr_place_try` has found none. The caller holds the lock. Returns true if it has a place
  * after all. Otherwise `w` waits until `kr_spawn_admit` gives it one. */
 KR_UNUSED static bool kr_place_wait(KrSpawnWait* w) {
+#if defined(KR_CALLED_BY_C)
+    w->in_c = w->wait.task == NULL && kr_task_below() != NULL;
+#endif
     KrTasks* p = &kr_tasks;
     w->next = NULL;
     if (p->spawn_first != NULL) {
@@ -1142,7 +1173,7 @@ KR_UNUSED static KrSpawnWait* kr_spawn_admit(void) {
     while (p->spawn_first != NULL && kr_place_take() > 0) {
         last = p->spawn_first;
         p->spawn_first = last->next;
-        if (last->wait.task != NULL && last->wait.task->low != NULL) p->waiting--;
+        if (kr_spawn_in_c(last) || (last->wait.task != NULL && last->wait.task->low != NULL)) p->waiting--;
         kr_wait_win(&last->wait, 1);
     }
     if (p->spawn_first == NULL) atomic_store(&p->full, false);
@@ -1837,18 +1868,31 @@ KR_UNUSED static size_t kr_limits_check(void) {
     return n;
 }
 
+#if defined(KR_CALLED_BY_C)
+static void kr_c_keeps_thread(void); /* in callbacks.h */
+static void kr_c_wait_starts(KrWait* w, int64_t limit);
+static void kr_c_wait_ends(void);
+#else
+#define kr_c_keeps_thread() ((void)0)
+#define kr_c_wait_starts(w, limit) ((void)0)
+#define kr_c_wait_ends() ((void)0)
+#endif
+
 /* Waits until somebody has won, and returns what they gave to `kr_wait_win`. If the
  * limit comes first, that is KR_WAIT_TIMED_OUT. */
 KR_UNUSED static int kr_wait(KrWait* w, int64_t limit) {
     if (w->task == NULL) {
+        kr_c_keeps_thread();
         kr_sys_lock(&w->lock);
         bool in_time = true;
+        kr_c_wait_starts(w, limit);
         while (!w->woken && in_time) in_time = kr_cond_wait(&w->wake, &w->lock, limit);
         /* If somebody has won just now, they still use this. */
         if (!w->woken && !kr_wait_win(w, KR_WAIT_TIMED_OUT)) {
             while (!w->woken) kr_cond_wait(&w->wake, &w->lock, KR_TIME_NEVER);
         }
         kr_sys_unlock(&w->lock);
+        kr_c_wait_ends();
         kr_wait_end(w);
         return atomic_load(&w->won);
     }
@@ -1877,6 +1921,7 @@ KR_UNUSED static void kr_task_yield(void) {
 KR_UNUSED static void kr_task_sleep_ms(int64_t ms) {
     if (ms <= 0) return;
     if (kr_task_here() == NULL) {
+        kr_c_keeps_thread();
         kr_time_sleep_ms(ms);
         return;
     }
@@ -2039,7 +2084,7 @@ KR_UNUSED static void kr_spawn(void (*run)(void* args), const void* args, size_t
         kr_wait_start(&w.wait);
         kr_sys_lock(&p->lock);
         bool has_place = kr_place_wait(&w);
-        if (!has_place && w.wait.task != NULL) {
+        if (!has_place && (kr_spawn_in_c(&w) || w.wait.task != NULL)) {
             p->waiting++;
             kr_spawn_check();
         }
@@ -2106,7 +2151,7 @@ KR_UNUSED KR_KEEPS_CALLER static void kr_tasks_limit(size_t most) {
 /* Waits until every task has ended, also those of `spawn_os`. Returns false if that took
  * too long. */
 KR_UNUSED KR_KEEPS_CALLER static bool kr_tasks_wait(int64_t timeout_ms) {
-    if (kr_task_here() != NULL || *kr_os_task_place()) {
+    if (kr_task_here() != NULL || kr_task_below() != NULL || *kr_os_task_place()) {
         kr_panic("a task cannot wait until every task has ended");
     }
     int64_t limit = kr_time_limit(timeout_ms);

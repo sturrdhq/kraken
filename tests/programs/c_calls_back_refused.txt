@@ -1,0 +1,171 @@
+=== a_function_that_can_fail
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn() fails str) -> i32
+}
+
+fn main() {}
+//> a function that C calls can't fail
+//> handle the error inside of it, and give C a number that says so
+
+=== types_that_C_doesnt_know
+extern "C" from "stdlib.h" {
+    fn call(f: &fn(&[i32], &str, (fn())?) -> str)
+}
+
+fn main() {}
+//> C doesn't know the type `&[i32]`
+//> C doesn't say how many there are, so write `*i32`
+
+=== a_function_that_C_gives_back
+extern "C" from "stdlib.h" {
+    fn call(f: fn()) -> fn()
+}
+
+fn main() {}
+//> C doesn't know the type `fn()`
+//> C can't give a function to Kraken yet
+
+=== a_signal
+extern "C" from "signal.h" {
+    fn signal(number: i32, f: fn(i32))
+}
+
+fn main() {}
+//> a function of Kraken can't handle a signal
+//> a server can use `net.stop_on_signals()`
+
+=== a_closure_that_uses_something
+extern "C" from "stdlib.h" {
+    fn qsort(items: *mut i32, count: usize, size: usize, compare: &fn(&i32, &i32) -> i32)
+}
+
+fn main() {
+    let mut xs: [i32] = [3, 1]
+    let k: i32 = 2
+    qsort(&mut xs, 2, 4, |a, b| (*a - *b) * k)
+}
+//> this closure can't use `k`
+
+=== a_closure_that_C_keeps_and_that_uses_something
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn()) -> i32
+}
+
+fn main() {
+    let name = str("Ada")
+    atexit(|| print(name))
+}
+//> this closure can't use `name`
+
+=== a_function_in_a_variable
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn()) -> i32
+}
+
+fn bye() {}
+
+fn main() {
+    let f = bye
+    atexit(f)
+}
+//> C can only get a function that is written here by its name
+//> write the name of a function, or a closure that uses nothing from outside
+
+=== a_function_in_a_field
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn()) -> i32
+}
+
+struct Button { pressed: fn() }
+
+fn bye() {}
+
+fn main() {
+    let button = Button(pressed: bye)
+    atexit(button.pressed)
+}
+//> C can only get a function that is written here by its name
+
+=== a_function_out_of_an_if
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn()) -> i32
+}
+
+fn bye() {}
+
+fn other() {}
+
+fn main() { atexit(if 1 < 2 { bye } else { other }) }
+//> C can only get a function that is written here by its name
+
+=== a_parameter_that_is_a_function
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn()) -> i32
+}
+
+fn at_end(f: fn()) { atexit(f) }
+
+fn main() { at_end(|| print("bye")) }
+//> C can only get a function that is written here by its name
+
+=== a_parameter_that_is_a_closure
+extern "C" from "stdlib.h" {
+    fn atexit(f: &fn()) -> i32
+}
+
+fn at_end(f: &fn()) { atexit(f) }
+
+fn main() { at_end(|| print("bye")) }
+//> type mismatch: expected `fn()`, found `&fn()`
+
+=== another_type
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn()) -> i32
+}
+
+fn bye(n: int) { print(n) }
+
+fn main() { atexit(bye) }
+//> type mismatch: expected `fn()`, found `fn(i64)`
+
+=== a_function_of_C
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn()) -> i32
+    fn abort()
+}
+
+fn main() { atexit(abort) }
+//> the C function `abort` can only be called
+//> write a function of Kraken that calls it, and use that one as the value
+
+=== a_function_that_is_built_in
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn()) -> i32
+}
+
+fn main() { atexit(print) }
+//> `print` is built in, so it can only be called
+
+=== the_list_that_C_sorts
+extern "C" from "stdlib.h" {
+    fn qsort(items: *mut i32, count: usize, size: usize, compare: &fn(&i32, &i32) -> i32)
+}
+
+fn main() {
+    let mut xs: [i32] = [3, 1]
+    qsort(&mut xs, 2, 4, |a, b| *a - *b + xs[0])
+}
+//> this closure can't use `xs`
+
+=== what_C_gives_stays_in_the_function
+extern "C" from "stdlib.h" {
+    fn call(f: &fn(&i32))
+}
+
+fn main() {
+    let zero: i32 = 0
+    let mut last: &i32 = &zero
+    call(|one| { last = one })
+    print(last)
+}
+//> this closure can't use `last`

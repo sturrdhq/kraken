@@ -1,0 +1,27 @@
+extern "C" from "constants.h" {
+    const MOST: i64
+    const LEAST: u64
+    const LETTER: &str
+    const HELLO: i32
+    const NOT_UTF8: &str
+    const WIDE: &str
+    const LETTERS: &str
+    const THREE: bool
+    const HALF: i32
+    const TENTH: f32
+    const M_PI: f32
+    const POINTER: u64
+    const EMPTY: i32
+    const SIZE: i32
+    const SEMICOLON: i32
+    const TWICE: i32
+    const SMALL: u8
+    const BLUE: u32
+    const OUTSIDE: i32
+    const errno: i32
+    const GREN: i32
+    const FIXED: f64
+    const twice: i64
+}
+
+fn main() {}

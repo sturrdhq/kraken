@@ -7,9 +7,9 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, SigPlaces, TEXT_OF, TextOp, Type,
-    TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected, pointee_expected,
-    version_name,
+    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, SigPlaces, TEXT_OF,
+    TextOp, Type, TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
+    pointee_expected, version_name,
 };
 
 pub type LocalId = usize;
@@ -113,6 +113,11 @@ pub enum IrWay {
     Thread,
     /// Right here, and the program goes on after a panic. The first parameter is the closure.
     Caught,
+    /// Called by C. It ends the program if there is a panic, because that can't go on through the functions of C. If C keeps
+    /// it, C can call it whenever it likes. If not, only until the call that gives it to C is done.
+    FromC {
+        is_kept: bool,
+    },
 }
 
 /// What the function of a closure gets besides its parameters.
@@ -129,6 +134,21 @@ pub struct IrClosure {
 impl IrFunction {
     pub fn captured(&self) -> &[LocalId] {
         self.closure.as_ref().map_or(&[], |closure| &closure.captured)
+    }
+
+    /// Whether it starts a task or catches a panic. Then the program needs the part of the runtime for tasks.
+    pub fn starts_task(&self) -> bool {
+        self.starts.as_ref().is_some_and(|start| !matches!(start.way, IrWay::FromC { .. }))
+    }
+
+    /// Whether C calls it, instead of the function after it.
+    pub fn is_called_by_c(&self) -> bool {
+        self.starts.as_ref().is_some_and(|start| matches!(start.way, IrWay::FromC { .. }))
+    }
+
+    /// Whether C can still call it after the call that has given it to C.
+    pub fn is_kept_by_c(&self) -> bool {
+        self.starts.as_ref().is_some_and(|start| start.way == IrWay::FromC { is_kept: true })
     }
 
     /// The locals that have a value when the function starts.
@@ -406,6 +426,8 @@ pub enum IrInst {
         dst: LocalId,
         struct_name: String,
         fields: Vec<LocalId>,
+        /// Which fields these are, if there are others. Everything else in the struct is zero then.
+        only: Option<Vec<usize>>,
     },
     MakeEnum {
         dst: LocalId,
@@ -929,7 +951,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
     for item in &program.items {
         match item {
             Item::Struct(s) => {
-                if let Some(def) = registry.structs.get(&s.name.name).filter(|_| !s.is_c) {
+                if let Some(def) = registry.structs.get(&s.name.name).filter(|_| s.c.as_ref().is_none_or(|c| c.has_fields)) {
                     structs.push(IrStruct {
                         name: def.name.clone(),
                         fields: def
@@ -1006,6 +1028,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         }
     }
     keep_used_shows(registry, &mut functions, &tests);
+    let functions = with_ways_from_c(functions);
 
     IrModule {
         structs,
@@ -1014,6 +1037,51 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         functions,
         tests,
         sources: Vec::new(),
+    }
+}
+
+const FOR_C: &str = " for C";
+
+/// Whether this is the name of a function that only C calls.
+pub fn is_way_from_c(name: &str) -> bool {
+    name.ends_with(FOR_C) || name.contains(&format!("{FOR_C} with "))
+}
+
+/// Puts each function that C calls instead of another one right before that one, so that the C compiler can make one out of
+/// both. The same function can go to C in several places, and always has the same address.
+fn with_ways_from_c(functions: Vec<IrFunction>) -> Vec<IrFunction> {
+    if !functions.iter().any(IrFunction::is_called_by_c) {
+        return functions;
+    }
+    let (same, others): (Vec<_>, Vec<_>) = functions.into_iter().partition(IrFunction::is_called_by_c);
+    let mut ways: HashMap<String, IrFunction> = HashMap::new();
+    for way in same {
+        let is_kept = way.is_kept_by_c();
+        let known = ways.entry(way.name.clone()).or_insert(way);
+        if let Some(IrStart { way: IrWay::FromC { is_kept: known }, .. }) = &mut known.starts {
+            *known |= is_kept;
+        }
+    }
+    let mut all = Vec::with_capacity(ways.len() + others.len());
+    for f in others {
+        if let Some(mut way) = ways.remove(&format!("{}{FOR_C}", f.name)) {
+            way.with_next = true;
+            all.push(way);
+        }
+        all.push(f);
+    }
+    // These call whatever closure they get.
+    let mut others: Vec<IrFunction> = ways.into_values().collect();
+    others.sort_by(|a, b| a.name.cmp(&b.name));
+    all.extend(others);
+    all
+}
+
+/// The names of the parameters of a closure, or numbers for anything else.
+fn param_names(function: &Expr, count: usize) -> Vec<String> {
+    match &function.kind {
+        ExprKind::Closure(closure) => closure.params.iter().map(|param| param.name.name.clone()).collect(),
+        _ => (1..=count).map(|number| format!("parameter {number}")).collect(),
     }
 }
 
@@ -1577,8 +1645,10 @@ fn fmt_inst(inst: &IrInst) -> String {
             dst,
             struct_name,
             fields,
+            only,
         } => {
-            let fs: Vec<String> = fields.iter().map(|f| format!("%{f}")).collect();
+            let mut fs: Vec<String> = fields.iter().map(|f| format!("%{f}")).collect();
+            fs.extend(only.iter().map(|only| format!("for {only:?}, zeros")));
             format!("%{dst} = struct {struct_name}({})", fs.join(", "))
         }
         IrInst::MakeEnum {
@@ -4481,6 +4551,7 @@ impl<'a> FnLowerer<'a> {
                                 value: IrConst::Bool(*b),
                             });
                         }
+                        ConstVal::InC => unreachable!("clang has given the value of `{name}`"),
                         ConstVal::StrView(_)
                         | ConstVal::Array { .. }
                         | ConstVal::ArrayRepeat { .. } => {
@@ -4957,6 +5028,7 @@ impl<'a> FnLowerer<'a> {
                     ConstVal::Bool(b) => Some((Type::Bool, IrConst::Bool(*b))),
                     ConstVal::StrView(s) => Some((Type::StrView, IrConst::StrView(s.clone()))),
                     ConstVal::Array { .. } | ConstVal::ArrayRepeat { .. } => None,
+                    ConstVal::InC => unreachable!("clang has given the value of `{name}`"),
                 }
             }
             _ => None,
@@ -5673,7 +5745,10 @@ impl<'a> FnLowerer<'a> {
             self.lower_expr(scrutinee, None)?
         };
         let scr_id = self.behind_optional_pointer(scr_id);
-        let has_values = || arms.iter().flat_map(WhenArm::patterns).any(|p| matches!(p, Pattern::Literal { lit, .. } if *lit != Literal::None));
+        let has_values = || arms.iter().flat_map(WhenArm::patterns).any(|p| match p {
+            Pattern::Literal { lit, .. } => *lit != Literal::None,
+            _ => p.constant().is_some_and(|name| self.registry.consts.contains_key(name)),
+        });
         let scr_id = match self.locals[scr_id].ty.clone() {
             Type::Optional(inner) if has_values() => self.optional_to_compare(scr_id, *inner),
             _ => self.value_to_compare(scr_id),
@@ -5697,6 +5772,15 @@ impl<'a> FnLowerer<'a> {
         } else if let Some((local, path)) = self.moved_field(scrutinee) {
             come_back = self.moved_parts.known_flag(local, &path).map(|flag| (flag, false));
         }
+
+        // The value to compare with, for a literal and for a constant.
+        let consts = &self.registry.consts;
+        let value_in = |pattern: &Pattern| match pattern {
+            Pattern::Literal { neg, lit, .. } => Some((*neg, lit.clone())),
+            _ if enum_name.is_none() => consts.get(pattern.constant()?)?.value.as_literal(),
+            _ => None,
+        };
+        let values: Vec<Option<(bool, Literal)>> = arms.iter().flat_map(WhenArm::patterns).map(value_in).collect();
 
         // Enum or integer switch uses `SwitchTag`; float/string/optional uses sequential `if` chain.
         let use_switch = enum_name.is_some() || scr_ty.is_int() || scr_ty == Type::Bool || scr_ty == Type::Char;
@@ -5733,7 +5817,20 @@ impl<'a> FnLowerer<'a> {
 
             let mut cases = Vec::new();
             let mut default_bb = unreachable_bb;
-            for (pattern, &bb) in arms.iter().flat_map(WhenArm::patterns).zip(entries.iter().flatten()) {
+            for ((pattern, value), &bb) in
+                arms.iter().flat_map(WhenArm::patterns).zip(&values).zip(entries.iter().flatten())
+            {
+                if let Some((neg, literal)) = value {
+                    let key = match literal {
+                        Literal::Int { value, .. } if *neg => -(*value as i128),
+                        Literal::Int { value, .. } => *value as i128,
+                        Literal::Bool(b) => i128::from(*b),
+                        Literal::Char(c) => *c as i128,
+                        _ => 0,
+                    };
+                    cases.push((key, bb));
+                    continue;
+                }
                 match pattern {
                     // The arms after it never run, as with texts.
                     Pattern::Wildcard(_) => {
@@ -5748,21 +5845,7 @@ impl<'a> FnLowerer<'a> {
                             cases.push((vidx as i128, bb));
                         }
                     }
-                    Pattern::Literal { neg, lit, .. } => {
-                        let key = match lit {
-                            Literal::Int { value, .. } => {
-                                if *neg {
-                                    -(*value as i128)
-                                } else {
-                                    *value as i128
-                                }
-                            }
-                            Literal::Bool(b) => i128::from(*b),
-                            Literal::Char(c) => *c as i128,
-                            _ => 0,
-                        };
-                        cases.push((key, bb));
-                    }
+                    Pattern::Literal { .. } => unreachable!("it has a value"),
                 }
             }
             self.terminate(IrTerm::SwitchTag {
@@ -5772,13 +5855,14 @@ impl<'a> FnLowerer<'a> {
             });
         } else {
             // Sequential comparison dispatch for floats, strings, optionals.
-            for (pattern, &arm_bb) in arms.iter().flat_map(WhenArm::patterns).zip(entries.iter().flatten()) {
-                match pattern {
-                    Pattern::Wildcard(_) => {
+            let patterns = arms.iter().flat_map(WhenArm::patterns).zip(&values);
+            for ((pattern, value), &arm_bb) in patterns.zip(entries.iter().flatten()) {
+                match (pattern, value) {
+                    (Pattern::Wildcard(_), _) => {
                         self.terminate(IrTerm::Jump(arm_bb));
                         break;
                     }
-                    Pattern::Literal { neg, lit, .. } => {
+                    (_, Some((neg, lit))) => {
                         let next_test_bb = self.new_block();
                         let cond = if matches!(lit, Literal::None) {
                             let is_some = self.new_local("_is_some", Type::Bool);
@@ -5813,9 +5897,7 @@ impl<'a> FnLowerer<'a> {
                         });
                         self.switch_to(next_test_bb);
                     }
-                    Pattern::Variant { .. } => {
-                        self.terminate(IrTerm::Jump(arm_bb));
-                    }
+                    (_, None) => self.terminate(IrTerm::Jump(arm_bb)),
                 }
             }
             if !self.terminated {
@@ -6262,7 +6344,8 @@ impl<'a> FnLowerer<'a> {
         // Struct constructor `User(name: ..., age: ...)`
         if let Some(sdef) = self.registry.structs.get(fname).cloned() {
             let mut ordered: Vec<Option<LocalId>> = vec![None; sdef.fields.len()];
-            for (i, arg) in args.iter().enumerate() {
+            let has_rest = args.last().is_some_and(CallArg::is_rest);
+            for (i, arg) in args[..args.len() - usize::from(has_rest)].iter().enumerate() {
                 let idx = if let Some(n) = &arg.name {
                     sdef.fields
                         .iter()
@@ -6275,6 +6358,8 @@ impl<'a> FnLowerer<'a> {
                 let v = self.lower_expr_move(&arg.value, Some(fty))?;
                 ordered[idx] = Some(self.coerce_if_needed(v, fty));
             }
+            let given = (0..ordered.len()).filter(|&i| ordered[i].is_some());
+            let only = (has_rest || self.registry.is_c_union(fname)).then(|| given.collect());
             let fields: Vec<LocalId> = ordered.into_iter().flatten().collect();
             for &fv in &fields {
                 self.consume_temp(fv);
@@ -6284,6 +6369,7 @@ impl<'a> FnLowerer<'a> {
                 dst,
                 struct_name: fname.clone(),
                 fields,
+                only,
             });
             self.register_temp(dst);
             return Some(dst);
@@ -6410,13 +6496,31 @@ impl<'a> FnLowerer<'a> {
         // A `&T` for a `*T` stays a `&T` here, and becomes a C pointer in the call.
         let known = self.registry.expr_types.get(&self.key);
         let given = |arg: &CallArg| known.and_then(|types| types.get(&arg.value.span)).filter(|ty| matches!(ty, Type::Ref { .. }));
-        let types: Vec<&Type> = args.iter().zip(&sig.params).map(|(arg, (_, ty, _))| given(arg).unwrap_or(ty)).collect();
-        let mut values = Vec::with_capacity(args.len());
-        for (arg, ty) in args.iter().zip(types) {
-            let value = self.lower_expr(&arg.value, Some(ty))?;
-            values.push(self.coerce_if_needed(value, ty));
+        let given_to_c = self.registry.given_to_c(sig);
+        let declared = given_to_c.iter().map(|(i, _)| &sig.params[*i].1);
+        let types: Vec<&Type> = args.iter().zip(declared).map(|(arg, ty)| given(arg).unwrap_or(ty)).collect();
+        // In the order of C. A `clicked.data` is the closure that is given for `clicked`.
+        let mut values: Vec<Option<LocalId>> = vec![None; sig.params.len()];
+        let mut data: HashMap<usize, LocalId> = HashMap::new();
+        for ((arg, ty), (i, kind)) in args.iter().zip(types).zip(&given_to_c) {
+            let wanted = &sig.params[*i].1;
+            values[*i] = Some(if let CParam::Function { data: at } = kind {
+                let (way, closure) = self.lower_closure_for_c(&arg.value, wanted, *at)?;
+                data.insert(*i, closure);
+                way
+            } else if let Some(f) = wanted.as_fn() {
+                self.lower_function_for_c(&arg.value, f)?
+            } else {
+                let value = self.lower_expr(&arg.value, Some(ty))?;
+                self.coerce_if_needed(value, ty)
+            });
         }
-        let args = values;
+        for (i, kind) in self.registry.c_params.get(&sig.name).into_iter().flatten().enumerate() {
+            if let CParam::Data { of } = kind {
+                values[i] = data.get(of).copied();
+            }
+        }
+        let args = values.into_iter().collect::<Option<Vec<LocalId>>>()?;
         let callee = IrCallee::Function(sig.name.clone());
         let pointer = match &sig.return_type {
             Type::Void => {
@@ -6444,6 +6548,86 @@ impl<'a> FnLowerer<'a> {
         let dst = self.new_local("_c_ptr", pointer);
         self.emit(IrInst::UnwrapSome { dst, opt: given, opt_ty });
         Some(dst)
+    }
+
+    /// Lowers the name of a function or a closure that C is going to call. C gets the address of a function that calls it.
+    fn lower_function_for_c(&mut self, function: &Expr, f: &FnType) -> Option<LocalId> {
+        let wanted = Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() }));
+        let value = self.lower_expr(function, Some(&wanted))?;
+        let made = self.blocks[self.cur_bb].insts.last_mut();
+        let Some(IrInst::Const { value: IrConst::Function(called), .. }) = made else {
+            unreachable!("the checker only lets functions through that are written by their name");
+        };
+        let way = format!("{called}{FOR_C}");
+        let called = std::mem::replace(called, way.clone());
+
+        let Type::Fn(own) = self.locals[value].ty.clone() else { return None };
+        let names = match (&function.kind, self.registry.functions.get(&called)) {
+            (_, Some(sig)) => sig.params.iter().map(|(name, _, _)| name.clone()).collect(),
+            _ => param_names(function, own.params.len()),
+        };
+        let params = names.into_iter().zip(own.params.iter().cloned()).collect();
+        self.add_way_from_c(way, params, &own.return_type, !f.is_closure, |_| IrCallee::Function(called));
+        Some(value)
+    }
+
+    /// Lowers a closure for C, which gets the address of a function and the closure itself. C gives the closure back to that
+    /// function as the parameter `data`, and there it is called.
+    fn lower_closure_for_c(&mut self, function: &Expr, wanted: &Type, data: usize) -> Option<(LocalId, LocalId)> {
+        let (mutable, f) = wanted.as_closure()?;
+        let own = f.without_data(data);
+        let of = |mutable| Type::make_ref(mutable, Type::Fn(Box::new(own.clone())));
+        let given = self.lower_expr(function, Some(&of(mutable)))?;
+        // C can want one that changes something, and get one that only reads.
+        let can_change = |ty: &Type| matches!(ty, Type::Ref { mutable: true, .. });
+        let known = self.registry.expr_types.get(&self.key).and_then(|types| types.get(&function.span));
+        let ty = of(mutable && can_change(&self.locals[given].ty) && known.is_none_or(can_change));
+        // Which code it runs is known if it is made right here.
+        let made = |me: &Self, closure| match me.blocks[me.cur_bb].insts.last() {
+            Some(IrInst::MakeClosure { dst, function, .. }) if *dst == closure => Some(function.clone()),
+            _ => None,
+        };
+        let closure = if made(self, given).is_some() { given } else { self.coerce_if_needed(given, &ty) };
+        let made = made(self, closure);
+        let way = match &made {
+            Some(function) => format!("{function}{FOR_C}"),
+            None => format!("{ty}{FOR_C} with {data}"),
+        };
+        let names = param_names(function, own.params.len());
+        let mut params: Vec<(String, Type)> = names.into_iter().zip(own.params.iter().cloned()).collect();
+        params.insert(data, ("data".to_string(), ty));
+        self.add_way_from_c(way.clone(), params, &own.return_type, false, |params| {
+            let closure = params.remove(data);
+            made.map_or(IrCallee::Value(closure), |function| IrCallee::Closure { function, closure })
+        });
+        let address = Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() }));
+        let dst = self.new_local("_fn", address);
+        self.emit(IrInst::Const { dst, value: IrConst::Function(way) });
+        Some((dst, closure))
+    }
+
+    /// Adds the function `name` that C calls. `callee` tells what it calls, and takes that out of the parameters if it is one.
+    fn add_way_from_c(
+        &mut self,
+        name: String,
+        params: Vec<(String, Type)>,
+        result: &Type,
+        is_kept: bool,
+        callee: impl FnOnce(&mut Vec<LocalId>) -> IrCallee,
+    ) {
+        let mut way = Self::empty(self.registry, self.key.clone(), name, result, &None);
+        for (name, ty) in params {
+            let id = way.new_local(&name, ty.clone());
+            way.params.push((id, name, ty));
+        }
+        let mut args = way.params.iter().map(|(id, _, _)| *id).collect();
+        let callee = callee(&mut args);
+        let dst = (*result != Type::Void).then(|| way.new_local("_result", result.clone()));
+        way.emit(IrInst::Call { dst, callee, args, at: Span::default() });
+        way.terminate(IrTerm::Return(dst));
+        let mut way = way.finish();
+        way.starts = Some(IrStart { result: result.clone(), way: IrWay::FromC { is_kept } });
+        self.closures.push(way);
     }
 
     /// Lowers the name of a function where a value goes.
@@ -10563,7 +10747,7 @@ fn resolve_type_for_ir(
                 Type::Enum(full)
             }
         }
-        TypeKind::Qualified { .. } => Type::Error,
+        TypeKind::Qualified { .. } | TypeKind::CPart { .. } => Type::Error,
         TypeKind::List(inner) => Type::List(Box::new(resolve_type_for_ir(registry, inner, _diags))),
         TypeKind::Array { elem, len } => Type::Array(
             Box::new(resolve_type_for_ir(registry, elem, _diags)),

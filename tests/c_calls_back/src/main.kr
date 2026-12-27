@@ -1,0 +1,99 @@
+import "other"
+import "std/c"
+
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn()) -> i32
+    fn qsort(items: *mut i32, count: usize, size: usize, compare: &fn(&i32, &i32) -> i32)
+    fn bsearch(
+        key: *i32,
+        items: *i32,
+        count: usize,
+        size: usize,
+        compare: &fn(&i32, &i32) -> i32,
+    ) -> *mut i32?
+}
+
+extern "C" from "calls.h" {
+    struct room
+
+    fn call_now(f: &fn())
+    fn call_often(f: fn(), times: i32)
+    fn small(f: &fn(i8, u16, bool, f32) -> i8) -> i8
+    fn many(f: &fn(i32, i64, f32, f64, i32, i64, f32, f64, u32, i64, u8, i16) -> f64) -> f64
+    fn sizes(f: &fn(usize, i64, u64) -> i64) -> i64
+    fn moods(f: &fn(u32, u32) -> i32) -> i32
+    fn texts(f: &fn(*u8, *mut u8?) -> bool) -> bool
+    fn rooms(f: &fn(*mut room, *mut room?) -> *mut room) -> *mut room
+    fn room_number(one: *room) -> i32
+    fn changes(f: &fn(&mut i32)) -> i32
+    fn two(f: &fn(&mut i32, &i32), same: bool) -> i32
+    fn nothing(f: &fn(&i32?) -> i32) -> i32
+    fn keep(f: fn())
+    fn forget(f: fn()) -> bool
+    fn call_kept() -> i32
+    fn takes_rest(count: i32, f: fn(), g: fn()) -> i32
+    fn calls_twice(f: fn(i32), n: i32)
+}
+
+struct Order {
+    n: i32
+
+    fn up(a: &i32, b: &i32) -> i32 { return *a - *b }
+}
+
+fn first[T](a: &T, _b: &T) -> T { return *a }
+
+fn bye() { print("bye") }
+
+fn say() { print("called") }
+
+fn twice(n: &mut i32) { *n = *n * 10 + 3 }
+
+fn main() {
+    print(atexit(bye), atexit(|| print("main has ended")))
+    // Behind `...`, C says nothing about the types.
+    print(takes_rest(2, say, || print("and this one")))
+    // This is a macro.
+    calls_twice(|n| print("twice", n), 5)
+
+    let mut xs: [i32] = [30, 10, 20]
+    qsort(&mut xs, 3, 4, Order.up)
+    print(xs)
+    print(bsearch(&20, &xs, 3, 4, Order.up) == none, bsearch(&21, &xs, 3, 4, Order.up) == none)
+    qsort(&mut xs, 3, 4, |a, b| *b - *a)
+    print(xs)
+    let mut one: [i32] = [1]
+    qsort(&mut one, 1, 4, first)
+
+    call_now(say)
+    call_now(|| say())
+    call_often(say, 2)
+
+    print(small(|a, b, c, d| {
+        print(a, b, c, d)
+        return a - 1
+    }))
+    print(many(|a, b, c, d, e, f, g, h, i, j, k, l| {
+        print(a, b, c, d, e, f, g, h, i, j, k, l)
+        return d + h
+    }))
+    print(sizes(|a, b, c| a as i64 + b + c as i64))
+    print(moods(|mood, flags| (mood * 100 + flags) as i32))
+    print(texts(|text, data| {
+        print(c.read_text(text) else str("no text"))
+        return data == none
+    }))
+    print(room_number(rooms(|one, nobody| nobody else one)))
+    print(changes(twice))
+    print(two(|a, b| { *a += *b }, false))
+    print(nothing(|n| {
+        let n = n else { return -1 }
+        return *n
+    }))
+
+    keep(other.hello)
+    keep(say)
+    print(call_kept())
+    print(other.forget_hello(), other.forget_hello(), forget(other.hello), forget(say))
+    print(call_kept())
+}

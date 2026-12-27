@@ -231,6 +231,7 @@ pub fn in_file(root: PathBuf, path: PathBuf, text: &str, mistakes: Vec<Diagnosti
             imports: Vec::new(),
             items: Vec::new(),
             lengths: Vec::new(),
+            file_starts: Vec::new(),
         },
         imports: Vec::new(),
         errors: Vec::new(),

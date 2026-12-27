@@ -909,10 +909,12 @@ impl<'a> Printer<'a> {
             docs.push(text(" "));
             docs.push(self.type_expr(ty));
         }
-        docs.push(text(" "));
-        docs.push(self.tok());
-        docs.push(text(" "));
-        docs.push(self.expr(&c.value));
+        if let Some(value) = &c.value {
+            docs.push(text(" "));
+            docs.push(self.tok());
+            docs.push(text(" "));
+            docs.push(self.expr(value));
+        }
         concat(docs)
     }
 
@@ -930,6 +932,8 @@ impl<'a> Printer<'a> {
         }
         docs.push(self.fields_in_braces(block.items.len(), &[], |p, i| match &block.items[i] {
             Item::Fn(f) => p.fn_head(f),
+            Item::Const(c) => p.const_decl(c),
+            Item::Struct(s) if s.c.as_ref().is_some_and(|c| c.has_fields) => p.c_struct_decl(s),
             _ => concat(vec![p.tok(), text(" "), p.tok()]),
         }));
         concat(docs)
@@ -988,6 +992,17 @@ impl<'a> Printer<'a> {
             let public = p.public(s.fields[i].is_pub);
             let name = p.name_colon();
             concat(vec![public, name, p.type_expr(&s.fields[i].ty)])
+        });
+        concat(vec![head, body])
+    }
+
+    /// Prints `struct SDL_FPoint { x: f32, y: f32 }` of an `extern` block, or a `union`. It can end with `..`.
+    fn c_struct_decl(&mut self, s: &StructDecl) -> Doc {
+        let head = concat(vec![self.tok(), text(" "), self.tok(), text(" ")]);
+        let more = s.c.as_ref().is_some_and(|c| c.more.is_some());
+        let body = self.fields_in_braces(s.fields.len() + usize::from(more), &[], |p, i| match s.fields.get(i) {
+            Some(field) => concat(vec![p.name_colon(), p.type_expr(&field.ty)]),
+            None => p.tok(),
         });
         concat(vec![head, body])
     }
@@ -1095,7 +1110,11 @@ impl<'a> Printer<'a> {
             let what = if f.has_self && i == 0 {
                 p.self_param()
             } else {
-                let name = p.name_colon();
+                let name = if param.ty.is_c_part() {
+                    Doc::Nil
+                } else {
+                    p.name_colon()
+                };
                 concat(vec![name, p.type_expr(&param.ty)])
             };
             concat(vec![what, p.sources(&param.from)])
@@ -1190,6 +1209,7 @@ impl<'a> Printer<'a> {
             TypeKind::Qualified { item, .. } => {
                 concat(vec![self.tok(), self.tok(), self.type_expr(item)])
             }
+            TypeKind::CPart { .. } => concat(vec![self.tok(), self.tok(), self.tok()]),
             TypeKind::List(inner) => concat(vec![self.tok(), self.type_expr(inner), self.tok()]),
             TypeKind::Array { elem, len } => self.item_and_length(|p| p.type_expr(elem), len),
             TypeKind::Map(key, value) => concat(vec![

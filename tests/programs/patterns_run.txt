@@ -736,3 +736,64 @@ fn main() {
 }
 //> 2
 //> ["c+", "d"]
+=== constants
+const THREE: i32 = 3
+const LOW: i32 = -5
+const LETTER: char = 'x'
+const WORD: &str = "a \"word\"\n"
+const HALF: f64 = 0.5
+const RED: int = 1
+
+// A variant with the same name comes first.
+enum Color { RED, Other(int) }
+
+fn name(n: i32) -> str {
+    return when n {
+        THREE { "three" }
+        LOW | 7 { "low or seven" }
+        4 { "four" }
+        _ { "other" }
+    }
+}
+
+fn number(o: i32?) -> int {
+    return when o {
+        none { 0 }
+        THREE { 3 }
+        _ { 1 }
+    }
+}
+
+fn main() {
+    for n in [3i32, -5, 7, 4, 9] { print(name(n)) }
+    print(number(none), number(3), number(5))
+    let text = str("a \"word\"\n")
+    when text {
+        "word" { print("no") }
+        WORD { print("the word") }
+        _ { print("no") }
+    }
+    let half = when 1.0 / 2.0 {
+        HALF { "half" }
+        _ { "no" }
+    }
+    let letter = when 'x' {
+        LETTER { "x" }
+        _ { "no" }
+    }
+    print(half, letter)
+    let color = when Color.RED {
+        RED { RED }
+        Other(n) { n }
+    }
+    print(color)
+}
+//> three
+//> low or seven
+//> low or seven
+//> four
+//> other
+//> 0 3 1
+//> the word
+//> half x
+//> 1

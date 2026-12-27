@@ -17,6 +17,10 @@
 #ifndef KR_STD_CRASH
 #define KR_STD_CRASH
 
+/* For ThreadSanitizer, a task and its worker are two threads. So it should not look at what the few
+ * functions use that work for both. */
+#define KR_NO_THREAD_CHECK KR_UNUSED __attribute__((no_sanitize("thread")))
+
 #if defined(KR_CLEANS_UP)
 
 #include <setjmp.h>
@@ -51,10 +55,19 @@ KR_UNUSED static _Unwind_Reason_Code kr_crash_step(int version, _Unwind_Action a
     return _URC_NO_REASON;
 }
 
+#if defined(KR_CALLED_BY_C)
+static void kr_c_says_why(const KrCrashes* here); /* in callbacks.h */
+#else
+#define kr_c_says_why(here) ((void)0)
+#endif
+
 /* Closes what the task owns and ends the task, or ends the program if that is not possible. */
 KR_CRASH_LINK KR_NOINLINE KR_COLD _Noreturn void kr_crash(void) {
     KrCrashes* here = kr_crashes_here();
-    if (here->catch == NULL || here->off > 0) abort();
+    if (here->catch == NULL || here->off > 0) {
+        kr_c_says_why(here);
+        abort();
+    }
     atomic_store(&kr_crashed, true);
     here->off = 1; /* until `kr_crash_catch` goes on */
     memset(&here->catch->walk, 0, sizeof(here->catch->walk));
@@ -65,7 +78,7 @@ KR_CRASH_LINK KR_NOINLINE KR_COLD _Noreturn void kr_crash(void) {
 /* Runs the function, and returns whether it has crashed. If so, everything that it owned is
  * closed. Only the calls of `kr_crash_off` in the function itself count for it. So it has to
  * release every lock that it takes. */
-KR_UNUSED KR_NOINLINE static bool kr_crash_catch(void (*run)(void* arg), void* arg) {
+KR_NOINLINE KR_NO_THREAD_CHECK static bool kr_crash_catch(void (*run)(void* arg), void* arg) {
     KrCrashes* here = kr_crashes_here();
     const KrCrashes before = *here;
     KrCatch c;
@@ -87,8 +100,8 @@ KR_UNUSED KR_NOINLINE static bool kr_crash_catch(void (*run)(void* arg), void* a
 }
 
 /* A crash between these two ends the whole program. They can be nested. */
-KR_CRASH_LINK KR_UNUSED void kr_crash_off(void) { kr_crashes_here()->off++; }
-KR_CRASH_LINK KR_UNUSED void kr_crash_on(void) { kr_crashes_here()->off--; }
+KR_CRASH_LINK KR_NO_THREAD_CHECK void kr_crash_off(void) { kr_crashes_here()->off++; }
+KR_CRASH_LINK KR_NO_THREAD_CHECK void kr_crash_on(void) { kr_crashes_here()->off--; }
 
 /* The exit code of the program: not 0 if a task has crashed. */
 KR_CRASH_LINK KR_UNUSED int kr_exit_code(int code) { return code == 0 && atomic_load(&kr_crashed) ? 1 : code; }

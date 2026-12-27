@@ -1,0 +1,32 @@
+0 0
+called
+and this one
+2
+twice 5
+twice 5
+[10, 20, 30]
+false true
+[30, 20, 10]
+called
+called
+called
+called
+-5 65000 true 1.5
+-6
+-1 -2 3.5 4.25 -5 -6 7.5 8.25 4000000000 -10 200 -12
+12.5
+4
+107
+a text of C
+true
+7
+133
+3
+-1
+hello
+called
+2
+true false false true
+0
+main has ended
+bye

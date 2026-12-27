@@ -73,6 +73,7 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tes
         imports: Vec::new(),
         items: Vec::new(),
         lengths: Vec::new(),
+        file_starts: project.files.iter().map(|file| file.start).collect(),
     };
     let mut errors = Vec::new();
     let mut opened = BTreeMap::new();
@@ -574,6 +575,19 @@ impl Names<'_> {
         format!("{}::{name}", self.project.modules[module].path)
     }
 
+    /// The full name of a function. Such as `random.int`, it can be called like a built-in type, and it is still another
+    /// thing than the type.
+    fn full_fn(&self, module: usize, name: &str) -> String {
+        if module > 0 && is_builtin_type(name) && !is_builtin_function(name) {
+            return format!("{}::{name}", self.project.modules[module].path);
+        }
+        self.full(module, name)
+    }
+
+    fn has_fn(&self, module: usize, name: &str) -> bool {
+        self.items[module].get(name).is_some_and(|item| item.kind == ItemKind::Fn)
+    }
+
     // --- imports ---
 
     fn import(&mut self, import: &Import, module: Option<usize>) {
@@ -661,7 +675,8 @@ impl Names<'_> {
             return;
         };
         if earlier.is_none() {
-            problem = problem.with_help("write a small C function with another name that calls it");
+            let does = if declared.kind == ItemKind::Const { "gives" } else { "calls" };
+            problem = problem.with_help(format!("write a small C function with another name that {does} it"));
         }
         self.errors.push(problem);
     }
@@ -684,7 +699,10 @@ impl Names<'_> {
                         .with_help("a `string` can give back any text, such as `return f\"{self.x}\"`"),
                 );
             }
-            Some(found) if found.is_pub => return Some((self.full(module, text), *found)),
+            Some(found) if found.is_pub => {
+                let full = if found.kind == ItemKind::Fn { self.full_fn(module, text) } else { self.full(module, text) };
+                return Some((full, *found));
+            }
             Some(found) => {
                 let kind = found.kind.name();
                 let keyword = match found.kind {
@@ -804,6 +822,12 @@ impl Names<'_> {
                 );
                 REPORTED.to_string()
             }
+            // The function `int` of this module. One of the first module isn't meant in another one.
+            None if matches!(place, Place::Call | Place::Value)
+                && (self.has_fn(self.module, name) || self.has_fn(0, name)) =>
+            {
+                self.full_fn(self.module, name)
+            }
             None => self.full(self.module, name),
         }
     }
@@ -919,7 +943,7 @@ impl Names<'_> {
                 }
                 s.methods.iter_mut().for_each(|m| self.function(m));
                 self.type_params.truncate(outer);
-                s.name.name = if s.is_c { self.c_full(&s.name.name) } else { self.full(self.module, &s.name.name) };
+                s.name.name = if s.c.is_some() { self.c_full(&s.name.name) } else { self.full(self.module, &s.name.name) };
             }
             Item::Enum(e) => {
                 let outer = self.add_type_params(&mut e.type_params, &mut e.type_limits);
@@ -934,14 +958,19 @@ impl Names<'_> {
             Item::Fn(f) => {
                 self.function(f);
                 let name = &f.name.name;
-                f.name.name = if f.is_c { self.c_full(name) } else { self.full(self.module, name) };
+                f.name.name = if f.is_c { self.c_full(name) } else { self.full_fn(self.module, name) };
             }
             Item::Const(c) => {
                 if let Some(ty) = &mut c.ty {
                     self.type_expr(ty);
                 }
-                self.expr(&mut c.value);
-                c.name.name = self.full(self.module, &c.name.name);
+                match &mut c.value {
+                    Some(value) => {
+                        self.expr(value);
+                        c.name.name = self.full(self.module, &c.name.name);
+                    }
+                    None => c.name.name = self.c_full(&c.name.name),
+                }
             }
             Item::Test(t) => {
                 self.block(&mut t.body);
@@ -1107,6 +1136,7 @@ impl Names<'_> {
                 }
                 return;
             }
+            TypeKind::CPart { .. } => return,
             TypeKind::CPtr { .. } => {
                 if !self.is_bundled {
                     self.errors.push(
@@ -1128,6 +1158,15 @@ impl Names<'_> {
             }
             TypeKind::Fn(f) => return f.types().for_each(|t| self.check_shown(t, place)),
         };
+        if self.c_full(name) != REPORTED {
+            self.errors.push(
+                Diagnostic::error(format!("`{place}` is `pub`, but the struct of C `{name}` only exists in this file"), ty.span)
+                    .with_code("c-pointer-in-public")
+                    .with_primary_label("struct of C")
+                    .with_help("put it in a private field of a struct, and make the struct `pub`"),
+            );
+            return;
+        }
         if let Some(found) = self.items[self.module].get(name)
             && !found.is_pub
             && found.kind.is_type()
@@ -1181,6 +1220,7 @@ impl Names<'_> {
     fn type_expr(&mut self, ty: &mut TypeExpr) {
         match &mut ty.kind {
             TypeKind::Named(name) => *name = self.name(name, ty.span, Place::Type),
+            TypeKind::CPart { .. } => {}
             TypeKind::Generic { name, args } => {
                 name.name = self.name(&name.name, name.span, Place::Type);
                 args.iter_mut().for_each(|a| self.type_expr(a));
@@ -1325,7 +1365,11 @@ impl Names<'_> {
                     expr.kind = ExprKind::Ident(full);
                     return;
                 }
-                self.expr(object);
+                // `int.max` belongs to the type, also in a module with a function `int`.
+                let is_type = matches!(&object.kind, ExprKind::Ident(name) if is_builtin_type(name) && !self.is_local(name));
+                if !is_type {
+                    self.expr(object);
+                }
             }
             ExprKind::Index { object, index } => {
                 let brackets = self.brackets_after(object);
@@ -1559,17 +1603,46 @@ impl Names<'_> {
         drop_brackets(expr);
     }
 
+    /// The full name that the constant `MAX`, or `limits.MAX` for the module `limits`, has or would have.
+    fn constant(&mut self, module: Option<&Ident>, name: &Ident) -> Option<String> {
+        match module {
+            Some(module) if self.is_local(&module.name) => None,
+            // A variant has the name of its enum in front of it, so this can only be a constant.
+            Some(module) => self.name_in(&module.name, name, Place::Value),
+            None if self.is_local(&name.name) => None,
+            None => {
+                let full = match self.imports.get(&name.name) {
+                    Some((Imported::Item(full, _), _)) => full.clone(),
+                    Some((Imported::Wrong, _)) => REPORTED.to_string(),
+                    _ => self.full(self.module, &name.name),
+                };
+                (full != name.name).then_some(full)
+            }
+        }
+    }
+
     /// Replaces the enum in a pattern such as `http.Status.Ok`, and returns the new variables.
     fn pattern(&mut self, pattern: &mut Pattern) -> Vec<Ident> {
         let Pattern::Variant {
             module,
             qualifier,
+            name,
             bindings,
+            constant,
             ..
         } = pattern
         else {
             return Vec::new();
         };
+        if module.is_none() && bindings.is_empty() {
+            *constant = self.constant(qualifier.as_ref(), name);
+            if let (Some(full), Some(module)) = (constant, qualifier.as_mut()) {
+                if full == REPORTED {
+                    module.name = REPORTED.to_string();
+                }
+                return Vec::new();
+            }
+        }
         if let Some(name) = qualifier {
             name.name = match module.take() {
                 Some(module) => {
@@ -2006,5 +2079,49 @@ pub fn check(ok: bool) { assert(ok) }
 ",
         );
         assert_eq!(found(&root_shadow, &root_shadow.check().2), [""; 0]);
+    }
+
+    /// `random.int`, `random.float` and `random.bool` are called like types.
+    #[test]
+    fn a_function_can_be_called_like_a_built_in_type() {
+        let apart = [
+            // Next to a function of the program, and next to one of another module.
+            "--- main.kr
+import \"std/random\"
+import \"read\"
+fn int(text: &str) -> int { return text.parse_int() else 0 }
+fn main() { print(int(\"5\"), random.int(2, 2), read.bool(\"yes\"), random.bool()) }
+--- read.kr
+pub fn bool(text: &str) -> bool { return text == \"yes\" }
+",
+            // The program has a `random` of its own.
+            "--- main.kr
+import \"random\"
+import \"std/random\" as chance
+fn main() { print(random.int(\"6\"), chance.int(2, 2)) }
+--- random.kr
+pub fn int(text: &str) -> int { return int.max }
+",
+        ];
+        for src in apart {
+            let project = project_in(src);
+            assert_eq!(found(&project, &project.check().2), [""; 0], "{src}");
+        }
+        let elsewhere = project_in(
+            "--- main.kr
+import \"game\"
+fn bool() -> int { return 1 }
+fn main() { print(int(3, 3), float(), bool(), game.dice()) }
+--- game.kr
+import \"std/random\"
+pub fn dice() -> int { return random.int(1, 1) + bool() }
+",
+        );
+        let expected = [
+            "main.kr:3:19 cannot find function `int`",
+            "main.kr:3:30 cannot find function `float`",
+            "game.kr:2:50 cannot find function `bool`",
+        ];
+        assert_eq!(found(&elsewhere, &elsewhere.check().2), expected);
     }
 }

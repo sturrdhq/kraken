@@ -5,7 +5,7 @@ use super::json::{self, Way, is_json};
 use super::*;
 use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
-use crate::names::{IN_MODULE, module_of};
+use crate::names::{IN_MODULE, c_name, module_of};
 use crate::types::{IntType, SigPlaces, TraitDef, built_in_members};
 
 /// A name that can be used, and where it is declared. Something built in has no place.
@@ -329,6 +329,16 @@ impl<'a> FnChecker<'a> {
         Some(found.with_code("trait-as-value").with_label(def.span, "defined here"))
     }
 
+    /// The constants that code at this place can use, if it is in this module.
+    pub(super) fn constants_near(&self, module: &str, at: Span) -> impl Iterator<Item = Known<'_>> {
+        let starts = &self.registry.file_starts;
+        let of_c = c_name(starts.partition_point(|start| *start <= at.start).saturating_sub(1), "");
+        self.registry.consts.iter().filter_map(move |(key, def)| {
+            let is_here = module_of(key) == module || key.starts_with(&of_c);
+            is_here.then(|| (short(key), def.span))
+        })
+    }
+
     /// The error for a name that isn't there. If it `is_assigned`, a constant can't be meant.
     pub(super) fn unknown_variable(&self, name: &str, span: Span, is_assigned: bool) -> Diagnostic {
         if let Some(found) = self.trait_as_value(name, span) {
@@ -336,8 +346,7 @@ impl<'a> FnChecker<'a> {
         }
         let found = Diagnostic::error(format!("cannot find variable `{name}`"), span).with_code("unknown-variable");
         let variables = self.scopes.iter().flatten().map(|(name, id)| (name.as_str(), self.vars[*id].decl_span));
-        let consts = self.registry.consts.iter().filter(|_| !is_assigned);
-        let consts = in_module_of(name, consts.map(|(key, def)| (key.as_str(), def.span)));
+        let consts = self.constants_near(module_of(name), span).filter(|_| !is_assigned);
         // A variable hides a constant with the same name.
         or_similar(found, name, consts.chain(variables), "declared here")
     }
@@ -653,6 +662,9 @@ impl<'a> FnChecker<'a> {
         {
             let text = value.and_then(Expr::text_before_dot).unwrap_or_default();
             return Some(format!("the text can be missing, so it isn't copied by itself: use `{text}.copy()`"));
+        }
+        if c_types::is_kept_by_c(expected, &actual.ty, matches!(wanted, Wanted::Here)) {
+            return Some("only a pointer that C gave can be here, because C could use it for longer than the value lives".into());
         }
         if let Some(help) = self.c_conversion(expected, &actual.ty) {
             return Some(help);

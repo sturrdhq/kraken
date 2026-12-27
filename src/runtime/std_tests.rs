@@ -1521,6 +1521,7 @@ fn connections_work() {
         "park",
         "room",
         "pollers",
+        "order",
         "quick",
         "both",
         "closed",
@@ -1547,13 +1548,6 @@ fn connections_work() {
         s.spawn(|| check_modes(dir, "net_steps", NET_TEST, steps, &all[1..6]));
         s.spawn(|| check_threads(dir, "net_threads", NET_TEST, all));
     });
-    // Alone, because it looks who gets an answer first. If other programs compute, the system decides that too.
-    run_modes(dir, "net_fast", &["turns"]);
-    run_modes(dir, "net_checked", &["turns"]);
-    // This one isn't there if ThreadSanitizer can't start.
-    if dir.0.join("net_threads").exists() {
-        run_modes(dir, "net_threads", &["turns"]);
-    }
     // Alone, because on macOS it can reach other listeners with the same port.
     check_modes(dir, "net_addresses", NET_TEST, SANITIZE, &["addresses"]);
 }

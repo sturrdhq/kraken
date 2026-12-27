@@ -1,0 +1,59 @@
+// A C library that calls the functions it gets, in every way that real ones do.
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef void (*plain)(void);
+typedef struct room room;
+enum mood { CALM, LOUD };
+
+void call_now(plain f);
+void call_often(plain f, int times);
+
+// Values: small ones, more than fit in registers, and pointers.
+int8_t small(int8_t (*f)(int8_t, uint16_t, bool, float));
+double many(double (*f)(int32_t, int64_t, float, double, int32_t, int64_t, float, double, uint32_t, int64_t, uint8_t, int16_t));
+long sizes(long (*f)(size_t count, long a, unsigned long long b));
+int moods(int (*f)(enum mood now, unsigned flags));
+bool texts(bool (*f)(const char *name, void *data));
+room *rooms(room *(*f)(room *one, room *none));
+int room_number(const room *one);
+int changes(void (*f)(int *place));
+int two(void (*f)(int *a, const int *b), bool same);
+int nothing(int (*f)(const int *place));
+
+// Places where C doesn't say that it wants a function.
+int takes_any(void *any);
+int takes_flag(bool flag);
+int takes_rest(int count, ...);
+int takes_old();
+#define takes_macro(any) ((any) != 0)
+// It makes the function fit, whatever it is. And there is a function with nearly the same name.
+static inline void call_with(void (*f)(int), int n) { f(n); }
+static inline void casts2(void (*f)(int64_t), int n) { f(n); }
+#define casts(f, n) call_with((void (*)(int))(f), n)
+#define calls_twice(f, n) do { call_with(f, n); call_with(f, n); } while (0)
+
+// Finds a function by its address, as libraries do that can forget one.
+void keep(plain f);
+bool forget(plain f);
+int call_kept(void);
+
+// Whether C is still on the same thread after the call.
+bool stays_on_thread(plain f);
+// Calls it on so many threads that Kraken didn't start.
+void on_threads(plain f, int count);
+
+// A `void *` for the data of the function, which the function gets back: first, last, and as a pointer to something constant.
+void clicks(void (*clicked)(void *data, int id), void *data);
+int repeats(void *user, int times, int (*f)(int n, const void *user));
+void both(void (*a)(void *), void *for_a, void (*b)(void *, double), void *for_b);
+void walk(const char *path, void *user, void (*f)(void *user, const char *name));
+void each_name(void (*f)(void *user, const char *name), const char *names);
+void each_word(void (*f)(const char *word), void *user);
+void sorts(int *items, size_t count, int (*compare)(const int *a, const int *b, void *data), void *data);
+// `once_more` calls the function that `again` has, while that still runs.
+int again(int (*f)(int depth, void *data), void *data);
+int once_more(int depth);
+// Whether it is still the same thread after `f`.
+_Bool stays_with(void (*f)(void *data), void *data);

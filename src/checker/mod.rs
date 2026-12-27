@@ -6,13 +6,15 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, ListOp, MAX_ARRAY_BYTES,
-    REPLACE, StructDef, TextOp, Type, TypeRegistry, VariantDef, has_unknown_ty, is_view, item_expected,
-    pointee_expected,
+    CLayout, Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, ListOp, MAX_ARRAY_BYTES,
+    REPLACE, StructDef, TextOp, Type, TypeRegistry, UnionChange, UnionStep, VariantDef, has_unknown_ty, is_view,
+    item_expected, pointee_expected,
 };
 
 mod answers;
 mod borrows;
+mod c_calls_back;
+mod c_structs;
 mod c_types;
 mod closing;
 mod closures;
@@ -42,6 +44,7 @@ pub(crate) mod tests;
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
 use decls::wrong_map_key;
+pub(crate) use exprs::duplicate_arm;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
@@ -438,6 +441,8 @@ struct PlaceInfo {
     /// A struct with its own `close` that this place is a part of, if there is one. Nothing can be
     /// moved out of it, because `close` gets all of it.
     closer: Option<String>,
+    /// The unions of C that this place is in, and the way to it from each of them.
+    unions: Vec<(String, Vec<UnionStep>)>,
 }
 
 impl PlaceInfo {
@@ -447,6 +452,11 @@ impl PlaceInfo {
             Some((path, deep)) => (path, *deep),
             None => (&self.fields, self.deep),
         }
+    }
+
+    /// The same step from each union around this place.
+    fn step_in_unions(&mut self, step: &UnionStep) {
+        self.unions.iter_mut().for_each(|(_, path)| path.push(step.clone()));
     }
 
     /// Goes on to a part that has no path of its own, such as an item of a list.
@@ -871,6 +881,8 @@ struct FnChecker<'a> {
     closure_types: HashMap<Span, Option<Type>>,
     /// The bodies of the closures that run exactly once, before the call that they are written in is over.
     runs_once: HashSet<Span>,
+    /// The closures that C gets with a `void *`.
+    given_to_c: HashSet<Span>,
     /// Where the `*f` of a `&*f` or `&mut *f` is that is being checked, and whether it is a `&mut`.
     lends_closure: Option<(bool, Span)>,
     /// The state each loop settled on when it was last checked, by where its body starts.
@@ -977,6 +989,7 @@ impl<'a> FnChecker<'a> {
             closures: Vec::new(),
             closure_types: HashMap::new(),
             runs_once: HashSet::new(),
+            given_to_c: HashSet::new(),
             lends_closure: None,
         };
 

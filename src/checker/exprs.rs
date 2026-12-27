@@ -1,5 +1,31 @@
+use std::collections::hash_map::Entry;
+
 use super::generics::is_known;
 use super::*;
+use crate::names::{module_of, without_modules};
+use crate::types::{ArmValue, ConstArm, ConstVal, literal_value};
+
+/// What the arms of a `when` are, unless it is about an enum.
+#[derive(Default)]
+struct ConstArms {
+    /// The first arm with each value that is known here.
+    first: HashMap<String, Span>,
+    /// The arms with a constant of C.
+    in_c: Vec<ConstArm>,
+}
+
+impl ConstArms {
+    /// All of them in their order, if one is a constant of C. Only its header tells whether two are the same.
+    fn into_arms(self) -> Option<Vec<ConstArm>> {
+        let mut arms = self.in_c;
+        if arms.is_empty() {
+            return None;
+        }
+        arms.extend(self.first.into_iter().map(|(value, span)| ConstArm { value: ArmValue::Known(value), span }));
+        arms.sort_unstable_by_key(|arm| arm.span.start);
+        Some(arms)
+    }
+}
 
 /// The type to expect of a second branch: the one that is wanted, or the type of the first branch. A
 /// type such as the one of `none` says less than the other one.
@@ -11,19 +37,13 @@ fn first_known<'t>(wanted: Option<&'t Type>, first: &'t Type, second: Option<&Ex
     }
 }
 
-/// The value of a pattern, written so that equal values are the same text.
-fn literal_value(neg: bool, lit: &Literal) -> String {
-    let sign = if neg { "-" } else { "" };
-    match lit {
-        Literal::Int { value: 0, .. } => "0".to_string(),
-        Literal::Int { value, .. } => format!("{sign}{value}"),
-        Literal::Float { value, .. } if *value == 0.0 => "0.0".to_string(),
-        Literal::Float { value, .. } => format!("{sign}{value:?}"),
-        Literal::Bool(b) => b.to_string(),
-        Literal::Char(c) => format!("{c:?}"),
-        Literal::Str(s) => format!("{s:?}"),
-        Literal::None => "none".to_string(),
-    }
+/// The error for a second arm with the same value. `name` is there if it is a constant.
+pub(crate) fn duplicate_arm(value: &str, name: Option<&str>, span: Span, first: Span) -> Diagnostic {
+    let message = match name {
+        Some(name) => format!("duplicate `when` arm: `{name}` is `{value}`, and so is an earlier arm"),
+        None => format!("duplicate `when` arm for `{value}`"),
+    };
+    Diagnostic::error(message, span).with_code("duplicate").with_label(first, "first arm here")
 }
 
 impl<'a> FnChecker<'a> {
@@ -115,6 +135,7 @@ impl<'a> FnChecker<'a> {
                             write_depth: usize::MAX,
                             key_borrows: Vec::new(),
                             closer: None,
+                            unions: Vec::new(),
                         }),
                         ..ExprInfo::error()
                     }
@@ -153,6 +174,12 @@ impl<'a> FnChecker<'a> {
                     self.report(Diagnostic::error(format!("cannot cast `{}` to `{dst}`", src.ty), expr.span).with_code("cannot-cast"));
                 }
                 ExprInfo::primitive(dst)
+            }
+
+            ExprKind::Range { start: None, end: None } => {
+                let found = Diagnostic::error("`..` can only be in a new value of a C struct", expr.span);
+                self.report(found.with_code("range-value").with_help("write all of the values here"));
+                ExprInfo::error()
             }
 
             ExprKind::Range { .. } => {
@@ -312,6 +339,7 @@ impl<'a> FnChecker<'a> {
             write_depth: var.declared_depth,
             key_borrows: Vec::new(),
             closer: None,
+            unions: Vec::new(),
         };
         ExprInfo {
             ty: var.ty,
@@ -1061,6 +1089,11 @@ impl<'a> FnChecker<'a> {
                 let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
                 if !is_none(left) && !is_none(right) {
                     let compared = self.registry.compared(&l.ty);
+                    if let Some(name) = &compared.unknown {
+                        let found = self.unknown_compared(name, &format!("cannot compare two `{}`", l.ty), span);
+                        self.report(found);
+                        return ExprInfo::error();
+                    }
                     if compared.has_function {
                         let message =
                             format!("cannot compare `{}` with `{}`: functions cannot be compared", l.ty, op.as_str());
@@ -1325,7 +1358,7 @@ impl<'a> FnChecker<'a> {
 
         let mut covered_variants: HashMap<String, Span> = HashMap::new();
         let mut covered_bools = (false, false);
-        let mut literals: HashMap<String, Span> = HashMap::new();
+        let mut values = ConstArms::default();
         let mut has_wildcard = false;
 
         // Matching an owned enum by value that binds any non-copy payload field moves the enum.
@@ -1402,14 +1435,7 @@ impl<'a> FnChecker<'a> {
                     } => {
                         let pat_target = scr_info.ty.compared_in_when();
                         let value = literal_value(*neg, lit);
-                        if let Some(first) = literals.get(&value) {
-                            let message = format!("duplicate `when` arm for `{value}`");
-                            let found = Diagnostic::error(message, *pspan)
-                                .with_code("duplicate")
-                                .with_label(*first, "first arm here");
-                            self.report(found);
-                        }
-                        literals.entry(value).or_insert(*pspan);
+                        self.note_arm_value(&mut values, value.clone(), None, *pspan);
                         if matches!(lit, Literal::None) {
                             if !matches!(scr_info.ty, Type::Optional(_)) {
                                 let message =
@@ -1436,11 +1462,23 @@ impl<'a> FnChecker<'a> {
                             }
                         }
                     }
+                    Pattern::Variant { bindings, .. } if enum_name.is_none() => {
+                        if let Some(value) = self.check_const_arm(pattern, &scr_info.ty, &mut values) {
+                            covered_bools.0 |= value;
+                            covered_bools.1 |= !value;
+                        }
+                        // One mistake is enough.
+                        has_wildcard |= !self.is_constant(pattern);
+                        for b in bindings {
+                            self.define_unknown(b);
+                        }
+                    }
                     Pattern::Variant {
                         module,
                         qualifier,
                         name,
                         bindings,
+                        constant: _,
                         span: pspan,
                     } => {
                         if let Some(module) = module {
@@ -1625,17 +1663,6 @@ impl<'a> FnChecker<'a> {
                                     self.report(found);
                                 }
                             }
-                        } else {
-                            self.report(Diagnostic::error(
-                                format!(
-                                    "variant pattern `{}` cannot match non-enum type `{}`",
-                                    name.name, scr_info.ty
-                                ),
-                                *pspan,
-                            ).with_code("pattern-type"));
-                            for b in bindings {
-                                self.define_unknown(b);
-                            }
                         }
                     }
                 }
@@ -1674,7 +1701,9 @@ impl<'a> FnChecker<'a> {
         }
 
         // Exhaustiveness check.
-        let covers_optional = covered_bools == (true, true) && literals.contains_key("none");
+        let has_none = values.first.contains_key("none");
+        let covers_optional = covered_bools == (true, true) && has_none;
+        self.findings.c_arms.extend(values.into_arms());
         if let Some(ename) = &enum_name
             && !has_wildcard
             && let Some(edef) = self.registry.enums.get(ename)
@@ -1736,6 +1765,82 @@ impl<'a> FnChecker<'a> {
         } else {
             ExprInfo::void()
         }
+    }
+
+    /// Notes the value of an arm, and reports it if an earlier arm has the same one. `name` is there for a constant.
+    fn note_arm_value(&mut self, values: &mut ConstArms, value: String, name: Option<&str>, span: Span) {
+        match values.first.entry(value) {
+            Entry::Occupied(first) => {
+                let found = duplicate_arm(first.key(), name, span, *first.get());
+                self.report(found);
+            }
+            Entry::Vacant(first) => _ = first.insert(span),
+        }
+    }
+
+    /// Whether there is a constant with the name in this arm. A variable with the same name hides it.
+    fn is_constant(&self, pattern: &Pattern) -> bool {
+        let is_variable = matches!(pattern, Pattern::Variant { constant: None, name, .. } if self.lookup_var(&name.name).is_some());
+        !is_variable && pattern.constant().is_some_and(|name| self.registry.consts.contains_key(name))
+    }
+
+    /// Checks an arm with a constant in a `when` over a value of the type `ty`. Gives the value of a `bool`.
+    fn check_const_arm(&mut self, pattern: &Pattern, ty: &Type, values: &mut ConstArms) -> Option<bool> {
+        let (name, span) = (pattern.constant(), pattern.span());
+        let Some(constant) = name.filter(|_| self.is_constant(pattern)).and_then(|name| self.registry.consts.get(name)).cloned() else {
+            // One with a mistake in it was reported.
+            if name.is_none_or(|name| name != REPORTED && !self.registry.wrong_consts.contains(name)) {
+                self.no_constant(pattern, ty);
+            }
+            return None;
+        };
+        let name = &constant.name;
+        let short = without_modules(name);
+        let wanted = ty.compared_in_when();
+        let is_text = constant.ty == Type::StrView && *wanted == Type::Str;
+        if constant.ty != *wanted && !is_text && !wanted.is_error() {
+            let message = format!("`{short}` is of the type `{}`, but this `when` is about `{ty}`", constant.ty);
+            let found = Diagnostic::error(message, span).with_code("pattern-type");
+            self.report(found.with_label(constant.span, "defined here"));
+            return None;
+        }
+        if constant.value == ConstVal::InC {
+            values.in_c.push(ConstArm { value: ArmValue::InC(name.to_string()), span });
+            return None;
+        }
+        let (neg, literal) = constant.value.as_literal()?;
+        self.note_arm_value(values, literal_value(neg, &literal), Some(&short), span);
+        if let Literal::Bool(value) = literal { Some(value) } else { None }
+    }
+
+    /// Reports an arm with a name that is no constant, in a `when` over a value that isn't an enum.
+    fn no_constant(&mut self, pattern: &Pattern, ty: &Type) {
+        let Pattern::Variant { constant, qualifier, name, bindings, span, .. } = pattern else { return };
+        if qualifier.is_some() && constant.is_some() {
+            let message = format!("`{}` isn't a constant, so it can't be an arm of a `when`", name.name);
+            self.report(Diagnostic::error(message, *span).with_code("pattern-type"));
+            return;
+        }
+        // `&&Shape` for example, where the name is one of `Shape`.
+        let is_enum = matches!(ty.behind_pointers(), Type::Enum(_));
+        if qualifier.is_some() || !bindings.is_empty() || is_enum {
+            let message = format!("variant pattern `{}` cannot match non-enum type `{ty}`", name.name);
+            self.report(Diagnostic::error(message, *span).with_code("pattern-type"));
+            return;
+        }
+        if let Some(id) = self.lookup_var(&name.name) {
+            let message = format!("`{}` is a variable, and an arm of a `when` can only be a value or a constant", name.name);
+            let found = Diagnostic::error(message, *span).with_code("pattern-type");
+            let found = found.with_label(self.vars[id].decl_span, "declared here");
+            self.report(found.with_help(format!("write `_` for all other values, or compare with `== {}` in an `if`", name.name)));
+            return;
+        }
+        let found = Diagnostic::error(format!("cannot find constant `{}`", name.name), *span)
+            .with_code("pattern-type")
+            .with_primary_label(format!("this `when` is about `{ty}`"));
+        let found = or_similar(found, &name.name, self.constants_near(module_of(&self.fn_name), *span), "defined here");
+        let has_help = found.help.is_some();
+        self.report(if has_help { found } else { found.with_help("write `_` for all other values") });
     }
 
     /// What `arm`, which comes after the arms `before`, leaves in an enum that is matched by value. `None` if it takes
@@ -1999,6 +2104,12 @@ impl<'a> FnChecker<'a> {
                 if p.kind == PlaceKind::DirectVar {
                     p.kind = PlaceKind::ThroughField;
                 }
+                p.step_in_unions(&UnionStep::Field(field.name.clone()));
+                if self.registry.is_c_union(&sname) {
+                    p.unions.push((sname.clone(), vec![UnionStep::Field(field.name.clone())]));
+                    // The fields are in one place, so a pointer to one of them is a pointer to all.
+                    p.go_deep();
+                }
                 if let Some((path, false)) = &mut p.behind {
                     path.push(field.name.clone());
                 } else if !p.deep {
@@ -2040,6 +2151,7 @@ impl<'a> FnChecker<'a> {
                 write_depth: usize::MAX,
                 key_borrows: Vec::new(),
                 closer,
+                unions: Vec::new(),
             }),
         };
 
@@ -2217,6 +2329,7 @@ impl<'a> FnChecker<'a> {
                         write_depth: usize::MAX,
                         key_borrows: Vec::new(),
                         closer: None,
+                        unions: Vec::new(),
                     }),
                 };
                 ExprInfo {
@@ -2244,6 +2357,10 @@ impl<'a> FnChecker<'a> {
                     Some(mut p) => {
                         p.kind = PlaceKind::ThroughArrayIndex;
                         p.go_deep();
+                        p.step_in_unions(&UnionStep::Item(match &index.kind {
+                            ExprKind::Literal(Literal::Int { value, .. }) => Some(*value),
+                            _ => None,
+                        }));
                         Some(p)
                     }
                     None => Some(PlaceInfo {
@@ -2264,6 +2381,7 @@ impl<'a> FnChecker<'a> {
                         write_depth: usize::MAX,
                         key_borrows: Vec::new(),
                         closer: None,
+                        unions: Vec::new(),
                     }),
                 };
                 ExprInfo {
@@ -2302,6 +2420,7 @@ impl<'a> FnChecker<'a> {
                         write_depth: usize::MAX,
                         key_borrows,
                         closer: None,
+                        unions: Vec::new(),
                     }),
                 };
                 ExprInfo {

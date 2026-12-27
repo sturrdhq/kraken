@@ -808,6 +808,11 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> bool {
         self.note_place(place, need_mut, span);
+        if need_mut {
+            let changes = place.unions.iter();
+            let changes = changes.map(|(name, path)| UnionChange { union: name.clone(), path: path.clone(), span });
+            self.findings.union_changes.extend(changes);
+        }
         if let Some(r) = place.root {
             self.check_not_locked_path(r, &place.fields, need_mut, false, action, span)
         } else {

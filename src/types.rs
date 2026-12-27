@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Program, TypeExpr, UnaryOp};
+use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Literal, Program, TypeExpr, UnaryOp};
 use crate::names::module_of;
 use crate::span::{Diagnostic, Span};
 use crate::token::{FloatSuffix, IntSuffix};
@@ -953,6 +953,14 @@ pub struct FnType {
 }
 
 impl FnType {
+    /// The type of a closure whose `data` is the parameter `data` in C.
+    pub fn without_data(&self, data: usize) -> Self {
+        let mut own = self.clone();
+        own.params.remove(data);
+        own.param_from.remove(data);
+        own
+    }
+
     /// The type of a closure whose result can point at anything.
     pub fn of_closure(params: Vec<Type>, return_type: Type) -> Self {
         Self {
@@ -1206,6 +1214,58 @@ pub enum ConstVal {
         elem: Box<ConstVal>,
         len: usize,
     },
+    /// Only the header of C has it. `c_code::ask` puts the real value here before the program is built.
+    InC,
+}
+
+impl ConstVal {
+    /// The literal with this value, and whether there is a `-` in front of it. Nothing for an array, and as long as only
+    /// C knows the value.
+    pub fn as_literal(&self) -> Option<(bool, Literal)> {
+        Some(match self {
+            ConstVal::Int(value, neg, _) => (*neg, Literal::Int { value: *value, suffix: None }),
+            ConstVal::Float(value, ty) => {
+                let (size, single) = (value.abs(), value.abs() as f32);
+                // As it would be written: `0.1`, and not `0.10000000149011612`.
+                let short = if *ty == FloatType::F32 { single.to_string().parse().ok() } else { None };
+                (value.is_sign_negative(), Literal::Float { value: short.unwrap_or(size), single, suffix: None })
+            }
+            ConstVal::Char(c) => (false, Literal::Char(*c)),
+            ConstVal::Bool(b) => (false, Literal::Bool(*b)),
+            ConstVal::StrView(text) => (false, Literal::Str(text.clone())),
+            ConstVal::Array { .. } | ConstVal::ArrayRepeat { .. } | ConstVal::InC => return None,
+        })
+    }
+}
+
+/// The value in an arm of a `when`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstArm {
+    pub value: ArmValue,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArmValue {
+    /// Written so that equal values are the same text, see `literal_value`.
+    Known(String),
+    /// The full name of a constant of C.
+    InC(String),
+}
+
+/// The value of a pattern, written so that equal values are the same text.
+pub fn literal_value(neg: bool, lit: &Literal) -> String {
+    let sign = if neg { "-" } else { "" };
+    match lit {
+        Literal::Int { value: 0, .. } => "0".to_string(),
+        Literal::Int { value, .. } => format!("{sign}{value}"),
+        Literal::Float { value, .. } if *value == 0.0 => "0.0".to_string(),
+        Literal::Float { value, .. } => format!("{sign}{value:?}"),
+        Literal::Bool(b) => b.to_string(),
+        Literal::Char(c) => format!("{c:?}"),
+        Literal::Str(s) => format!("{s:?}"),
+        Literal::None => "none".to_string(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1247,6 +1307,13 @@ pub struct TypeRegistry {
     pub consts: HashMap<String, ConstDef>,
     /// Constants with a mistake. That was reported, so using them isn't another one.
     pub wrong_consts: HashSet<String>,
+    /// Where each file of the program starts. What C declares only exists in one file.
+    pub file_starts: Vec<usize>,
+    /// The arms of each `when` with a constant of C in it. Two arms can have the same value, and only the C header
+    /// tells which ones, so `c_code::ask` looks for that.
+    pub c_arms: Vec<Vec<ConstArm>>,
+    /// Which of these write over a pointer is only known when clang has said where the fields are.
+    pub union_changes: Vec<UnionChange>,
 
     /// Inline value-containment SCC index for every named type (Struct or Enum).
     pub inline_scc_id: HashMap<String, usize>,
@@ -1323,13 +1390,65 @@ pub struct TypeRegistry {
     pub auto_close: HashSet<String>,
     /// The types with an `equals`, by the name they are declared with.
     pub own_equals: HashSet<String>,
-    /// The structs that only C knows.
+    /// The structs of C.
     pub c_structs: HashSet<String>,
+    /// Those of them that have fields in Kraken, and where C has these. `c_code::ask` fills that in, and until then it's
+    /// empty. Of the other structs, a program can only have a pointer.
+    pub c_layouts: HashMap<String, CLayout>,
     /// The functions that are written in C.
     pub c_functions: HashSet<String>,
+    /// What each parameter of a C function is, if one of them is a `clicked.data`.
+    pub c_params: HashMap<String, Vec<CParam>>,
     /// The types of function values that can be a closure with variables of its own. Such a value has a counter, see
     /// `is_counted`. Each type is here without its `from`.
     pub counted: HashSet<FnType>,
+}
+
+/// Where a struct of C has its fields, as clang says it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CLayout {
+    /// `union`: all fields are in the same place.
+    pub is_union: bool,
+    /// `..`: C has more fields than the program knows.
+    pub has_more: bool,
+    pub size: usize,
+    pub align: usize,
+    /// In the order of the declaration.
+    pub fields: Vec<CPlace>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CPlace {
+    pub at: usize,
+    pub size: usize,
+    pub align: usize,
+}
+
+/// A parameter of a C function with a `clicked.data`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CParam {
+    /// The call gives it.
+    Given,
+    /// A function that the call gives, and that gets its `data` as the parameter with this number.
+    Function { data: usize },
+    /// The `data` of the parameter with this number. The call leaves it out.
+    Data { of: usize },
+}
+
+/// A step from a union of C to a part of it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnionStep {
+    Field(String),
+    /// An item of an array. Without a number, only the running program knows which one.
+    Item(Option<u128>),
+}
+
+/// A place where the program changes a part of a union of C, or gets a pointer that can.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnionChange {
+    pub union: String,
+    pub path: Vec<UnionStep>,
+    pub span: Span,
 }
 
 /// `trait Shape { ... }`.
@@ -1551,6 +1670,8 @@ pub struct Compared {
     pub by_equals: BTreeSet<String>,
     /// Function values can't be compared.
     pub has_function: bool,
+    /// A struct of C with fields that the program doesn't know, or a union.
+    pub unknown: Option<String>,
 }
 
 /// What a value does with its pointers when it closes itself.
@@ -1573,6 +1694,14 @@ impl Closing {
 }
 
 impl TypeRegistry {
+    /// The parameters of a C function that a call gives, each with its number in C.
+    pub fn given_to_c(&self, sig: &FnSig) -> Vec<(usize, CParam)> {
+        match self.c_params.get(&sig.name) {
+            Some(all) => all.iter().copied().enumerate().filter(|(_, p)| !matches!(p, CParam::Data { .. })).collect(),
+            None => (0..sig.params.len()).map(|i| (i, CParam::Given)).collect(),
+        }
+    }
+
     /// Computes inline-cycle SCCs (for automatic recursive boxing) and owned-cycle SCCs
     /// (for stack-safe iterative drop/copy/eq). Must be called once all struct/enum fields are resolved.
     pub fn analyze_recursive_types(&mut self) {
@@ -2854,6 +2983,7 @@ impl TypeRegistry {
     fn add_compared(&self, ty: &Type, visited: &mut HashSet<String>, found: &mut Compared) {
         match ty {
             Type::Fn(_) => found.has_function = true,
+            Type::Struct(name) if self.has_unknown_parts(name) => found.unknown = Some(name.clone()),
             Type::Struct(name) | Type::Enum(name) if self.has_equals(name) => {
                 found.by_equals.insert(name.clone());
             }
@@ -2938,6 +3068,20 @@ impl TypeRegistry {
         let mut pointees = HashSet::new();
         self.pointees(ty, &mut pointees, &mut HashSet::new());
         pointees.iter().any(|t| matches!(t, Type::Fn(f) if f.is_closure))
+    }
+
+    /// True if a value of type `ty` can own a kept closure with variables of its own. What closing that runs isn't known
+    /// from the type.
+    pub fn owns_kept_closure(&self, ty: &Type) -> bool {
+        !self.counted.is_empty() && self.owns_kept_inside(ty, &mut HashSet::new())
+    }
+
+    fn owns_kept_inside(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        let mut found = matches!(ty, Type::Fn(f) if self.is_counted(f));
+        self.for_each_part(ty, visited, &mut |part, visited| {
+            found = found || !matches!(part, Type::Ref { .. }) && self.owns_kept_inside(part, visited);
+        });
+        found
     }
 
     /// Calls `visit` on the types directly inside `ty`, entering each named type once.
@@ -3292,17 +3436,59 @@ impl TypeRegistry {
     }
 
     /// Whether a value of this type has a pointer of C in it, also behind a `&`.
-    pub fn holds_c_pointer(&self, ty: &Type) -> bool {
-        self.finds_c_pointer(ty, &mut HashSet::new())
+    /// The structs of C that a union has as a field, or in one.
+    pub fn structs_in_unions(&self) -> HashSet<String> {
+        let mut found = HashSet::new();
+        for (name, _) in self.c_layouts.iter().filter(|(_, c)| c.is_union) {
+            self.add_c_structs(&Type::Struct(name.clone()), &mut found);
+        }
+        found
     }
 
-    fn finds_c_pointer(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+    fn add_c_structs(&self, ty: &Type, found: &mut HashSet<String>) {
+        self.for_each_part(ty, &mut HashSet::new(), &mut |part, _| match part {
+            Type::Struct(name) if !found.insert(name.clone()) => {}
+            part => self.add_c_structs(part, found),
+        });
+    }
+
+    pub fn is_c_union(&self, name: &str) -> bool {
+        self.c_layouts.get(name).is_some_and(|c| c.is_union)
+    }
+
+    /// The first struct in a value of type `ty` that has parts only C knows, if there is no C pointer that the program
+    /// can name.
+    pub fn only_unknown_parts(&self, ty: &Type) -> Option<String> {
+        let mut unknown = None;
+        let is_known = self.finds_c_pointer(ty, &mut HashSet::new(), &mut unknown);
+        unknown.filter(|_| !is_known)
+    }
+
+    /// Whether only C knows everything that is in this struct. One of its parts could be a pointer.
+    pub fn has_unknown_parts(&self, name: &str) -> bool {
+        self.c_layouts.get(name).is_some_and(|c| c.is_union || c.has_more)
+    }
+
+    pub fn holds_c_pointer(&self, ty: &Type) -> bool {
+        let mut unknown = None;
+        self.finds_c_pointer(ty, &mut HashSet::new(), &mut unknown) || unknown.is_some()
+    }
+
+    /// Whether there is a C pointer in it. `unknown` is the first struct that could have another one.
+    fn finds_c_pointer(&self, ty: &Type, visited: &mut HashSet<String>, unknown: &mut Option<String>) -> bool {
         match ty {
             Type::CPtr { .. } => true,
-            Type::Ref { inner, .. } => self.finds_c_pointer(inner, visited),
+            Type::Ref { inner, .. } => self.finds_c_pointer(inner, visited, unknown),
             _ => {
+                if let Type::Struct(name) = ty
+                    && self.has_unknown_parts(name)
+                {
+                    unknown.get_or_insert_with(|| name.clone());
+                }
                 let mut found = false;
-                self.for_each_part(ty, visited, &mut |part, visited| found |= self.finds_c_pointer(part, visited));
+                self.for_each_part(ty, visited, &mut |part, visited| {
+                    found |= self.finds_c_pointer(part, visited, unknown);
+                });
                 found
             }
         }

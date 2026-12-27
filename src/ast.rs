@@ -11,6 +11,8 @@ pub struct Program {
     pub items: Vec<Item>,
     /// Every length in the items that is made of constants, for the checker.
     pub lengths: Vec<Arc<ConstLen>>,
+    /// Where each file starts, for a program that is put together from all its files.
+    pub file_starts: Vec<usize>,
 }
 
 /// `import "net/http" as web`, `import Client from "http"` or
@@ -194,7 +196,8 @@ pub struct ConstDecl {
     pub is_pub: bool,
     pub name: Ident,
     pub ty: Option<TypeExpr>,
-    pub value: Expr,
+    /// Nothing for a constant of C: only its header knows the value.
+    pub value: Option<Expr>,
     pub span: Span,
 }
 
@@ -210,8 +213,19 @@ pub struct StructDecl {
     /// Functions written inside the declaration, after the fields.
     pub methods: Vec<FnDecl>,
     pub span: Span,
-    /// `struct sqlite3` inside `extern "C"`: only C knows what is in it.
-    pub is_c: bool,
+    /// Set for a struct inside `extern "C"`.
+    pub c: Option<CStruct>,
+}
+
+/// What only a struct of C has.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CStruct {
+    /// It is written with `{ .. }`. Without that, only C knows what is in it.
+    pub has_fields: bool,
+    /// `union`: all fields are in the same place.
+    pub is_union: bool,
+    /// The `..` at the end: C has more fields than these.
+    pub more: Option<Span>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -382,6 +396,12 @@ pub enum TypeKind {
         err: Box<TypeExpr>,
     },
     Fn(Box<FnTypeExpr>),
+    /// `clicked.data` in the declaration of a C function: the `void *` that belongs to its parameter `clicked`, a function.
+    /// It stands for a parameter of its own, and for the one that `clicked` gets.
+    CPart {
+        of: Ident,
+        part: Ident,
+    },
 }
 
 /// The length of an array, in a type or in `[0; 16]`.
@@ -493,6 +513,11 @@ pub struct FnTypeExpr {
 }
 
 impl TypeExpr {
+    /// Whether it is `clicked.data`, which C gets and the program doesn't write.
+    pub fn is_c_part(&self) -> bool {
+        matches!(self.kind, TypeKind::CPart { .. })
+    }
+
     /// The name of a struct, enum or trait: `Stack` for `Stack[int]`, and `Client` for `http.Client`.
     pub fn item_name(&self) -> Option<&str> {
         match &self.kind {
@@ -514,7 +539,7 @@ impl TypeExpr {
     /// The types directly inside it.
     pub fn parts(&self) -> Vec<&TypeExpr> {
         match &self.kind {
-            TypeKind::Named(_) => Vec::new(),
+            TypeKind::Named(_) | TypeKind::CPart { .. } => Vec::new(),
             TypeKind::Generic { args, .. } => args.iter().collect(),
             TypeKind::Qualified { item, .. } => item.parts(),
             TypeKind::List(inner)
@@ -552,7 +577,7 @@ impl TypeExpr {
     /// The types that it is made of.
     fn parts_mut(&mut self) -> Vec<&mut TypeExpr> {
         match &mut self.kind {
-            TypeKind::Named(_) => Vec::new(),
+            TypeKind::Named(_) | TypeKind::CPart { .. } => Vec::new(),
             TypeKind::Generic { args, .. } => args.iter_mut().collect(),
             TypeKind::Qualified { item, .. } => vec![item],
             TypeKind::List(inner)
@@ -998,6 +1023,13 @@ pub struct CallArg {
     pub span: Span,
 }
 
+impl CallArg {
+    /// The `..` at the end of `SDL_Event(..)`: all other fields are zero. Only a struct of C can have it.
+    pub fn is_rest(&self) -> bool {
+        self.name.is_none() && matches!(self.value.kind, ExprKind::Range { start: None, end: None })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WhenArm {
     pub pattern: Pattern,
@@ -1039,6 +1071,8 @@ pub enum Pattern {
         qualifier: Option<Ident>,
         name: Ident,
         bindings: Vec<Ident>,
+        /// The full name of a constant with this name, if that isn't just `name`. See `Pattern::constant`.
+        constant: Option<String>,
         span: Span,
     },
 }
@@ -1047,6 +1081,15 @@ impl Pattern {
     pub fn span(&self) -> Span {
         match self {
             Pattern::Wildcard(span) | Pattern::Literal { span, .. } | Pattern::Variant { span, .. } => *span,
+        }
+    }
+
+    /// The full name of the constant that this is, unless the `when` is about an enum. There may be no such constant.
+    pub fn constant(&self) -> Option<&str> {
+        match self {
+            Pattern::Variant { constant: Some(name), .. } => Some(name),
+            Pattern::Variant { qualifier: None, name, bindings, .. } if bindings.is_empty() => Some(&name.name),
+            _ => None,
         }
     }
 }
@@ -1184,6 +1227,7 @@ pub fn fmt_type(ty: &TypeExpr) -> String {
             format!("{}[{}]", name.name, args.join(", "))
         }
         TypeKind::Qualified { module, item } => format!("{}.{}", module.name, fmt_type(item)),
+        TypeKind::CPart { of, part } => format!("{}.{}", of.name, part.name),
         TypeKind::List(inner) => format!("[{}]", fmt_type(inner)),
         TypeKind::Array { elem, len } => format!("[{}; {len}]", fmt_type(elem)),
         TypeKind::Map(k, v) => format!("[{}: {}]", fmt_type(k), fmt_type(v)),
@@ -1316,7 +1360,9 @@ fn fmt_const(out: &mut String, c: &ConstDecl, indent: usize) {
         None => String::new(),
     };
     writeln!(out, "{}Const {}{ty}", fmt_pub(c.is_pub), c.name.name).unwrap();
-    fmt_expr(out, &c.value, indent + 1);
+    if let Some(value) = &c.value {
+        fmt_expr(out, value, indent + 1);
+    }
 }
 
 fn fmt_pub(is_pub: bool) -> &'static str {

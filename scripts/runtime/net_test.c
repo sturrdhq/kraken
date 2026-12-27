@@ -13,7 +13,9 @@
  *   net_test park         visitors without a task, which starts when something arrives
  *   net_test room         visitors who don't read, without a task until there is room to write
  *   net_test pollers      who waits for connections, with few visitors and with many
- *   net_test turns        with one processor, visitors who come back do not overtake the others
+ *   net_test order        those who wait in a task do not go before those who have parked
+ *   net_test turns        with one processor, visitors who come back do not overtake the others. Only by hand and
+ *                         without other programs: the system decides that too, and then it fails by chance
  *   net_test quick        visitors who need no lock do not wait for many others who do
  *   net_test both         reading and writing on one connection at the same time
  *   net_test closed       closing a connection that a task waits for
@@ -2270,6 +2272,100 @@ static void visitors_take_turns(void) {
     others_end();
 }
 
+/* ---- order ---- */
+
+#define EACH 32 /* so many visitors who wait in a task, and so many who are parked */
+
+static atomic_int order_open; /* 1: the worker is held, 2: it goes on */
+static atomic_int order_next;
+static atomic_int order_waits;  /* tasks that are about to wait */
+static int order[2 * EACH];     /* who had their turn when, a number below EACH waits in a task */
+
+static void takes_a_turn(int who) { order[atomic_fetch_add(&order_next, 1)] = who; }
+
+static void has_waited(void* args) {
+    Answers x;
+    memcpy(&x, args, sizeof(x));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    atomic_fetch_add(&order_waits, 1);
+    CHECK(kr_net_read(x.fd, &got, 1, 60000, &n) == 0 && n == 1, "read");
+    takes_a_turn(x.why);
+    kr_str_drop(&got);
+    kr_net_close(&x.fd);
+}
+
+static void was_parked(void* args) {
+    Answers x;
+    memcpy(&x, args, sizeof(x));
+    CHECK(x.why == 0, "something has arrived");
+    takes_a_turn(EACH);
+    kr_net_close(&x.fd);
+}
+
+static void holds_the_worker(void* args) {
+    (void)args;
+    atomic_store(&order_open, 1);
+    while (atomic_load(&order_open) != 2) sched_yield();
+}
+
+/* Waits until so many tasks are ready, or until all have stopped. */
+static void until_ready(size_t want) {
+    int64_t from = kr_time_timer_ns();
+    while (kr_tasks_ready() != want) {
+        CHECK(ms_since(from) < 60000, "all visitors are ready");
+        kr_time_sleep_ms(1);
+    }
+}
+
+static void workers_for(size_t processors) {
+    kr_tasks_lock();
+    kr_tasks.processors = processors;
+    kr_tasks_allow();
+    kr_sys_unlock(&kr_tasks.lock);
+}
+
+/* Whoever waits in a task for their visitor must not go before those who have parked and were ready sooner. Otherwise
+ * a visitor who asks again and again holds up the others. No time decides here: one worker is held until all have
+ * something to read, and then only the order counts in which they get their turn. */
+static void visitors_go_in_order(void) {
+    workers_for(1);
+    int far[2 * EACH];
+    for (int i = 0; i < 2 * EACH; i++) {
+        Answers x = {i < EACH ? i : 0, 0};
+        pair(&x.fd, &far[i]);
+        if (i < EACH) kr_spawn(has_waited, &x, sizeof(x));
+        else CHECK(kr_net_park(x.fd, 60000, was_parked, &x, sizeof(x)) == 0, "park");
+    }
+    int64_t from = kr_time_timer_ns();
+    while (atomic_load(&order_waits) < EACH) {
+        CHECK(ms_since(from) < 60000, "all wait");
+        kr_time_sleep_ms(1);
+    }
+    kr_time_sleep_ms(50);
+    kr_spawn(holds_the_worker, NULL, 0);
+    while (atomic_load(&order_open) != 1) kr_time_sleep_ms(1);
+    workers_for(0); /* or another one would start, because this one is held for so long */
+    /* The parked ones are ready first. */
+    for (int i = EACH; i < 2 * EACH; i++) CHECK(write(far[i], "x", 1) == 1, "write");
+    until_ready(EACH);
+    for (int i = 0; i < EACH; i++) CHECK(write(far[i], "x", 1) == 1, "write");
+    until_ready(2 * EACH);
+    workers_for(1);
+    atomic_store(&order_open, 2);
+    others_end();
+    CHECK(atomic_load(&order_next) == 2 * EACH, "everybody has had a turn");
+    /* How many pairs there are in which one who waits goes before one who has parked. */
+    int before = 0, waited = 0;
+    for (int i = 0; i < 2 * EACH; i++) {
+        if (order[i] < EACH) waited++;
+        else before += waited;
+    }
+    if (getenv("SHOW") != NULL) printf("%d of %d pairs are in the wrong order\n", before, EACH * EACH);
+    CHECK(before < EACH * EACH / 4, "those who wait in a task do not go before those who have parked");
+    for (int i = 0; i < 2 * EACH; i++) kr_sys_close(&far[i]);
+}
+
 /* ---- quick ---- */
 
 #define QUICK_VISITORS 20
@@ -3724,6 +3820,7 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "room") == 0) room();
     else if (strcmp(mode, "pollers") == 0) pollers();
     else if (strcmp(mode, "turns") == 0) visitors_take_turns();
+    else if (strcmp(mode, "order") == 0) visitors_go_in_order();
     else if (strcmp(mode, "quick") == 0) quick_visitors();
     else if (strcmp(mode, "both") == 0) both();
     else if (strcmp(mode, "closed") == 0) closing_here();

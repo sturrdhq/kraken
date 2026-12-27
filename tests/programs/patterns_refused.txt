@@ -417,3 +417,103 @@ fn main() {
     }
 }
 //> cannot borrow `s` while it is mutably borrowed
+=== a_wrong_name_of_a_constant
+const LEFT: i32 = 1
+
+fn main() {
+    let key: i32 = 1
+    when key {
+        LEFTT {}
+        _ {}
+    }
+}
+//> cannot find constant `LEFTT`
+=== a_name_for_all_other_values
+fn main() {
+    when 1 {
+        2 {}
+        other {}
+    }
+}
+//> cannot find constant `other`
+=== a_variable_as_an_arm
+fn main() {
+    let near = 2
+    when 1 {
+        near {}
+        _ {}
+    }
+}
+//> `near` is a variable, and an arm of a `when` can only be a value or a constant
+=== a_constant_of_another_type
+const LEFT: i32 = 1
+
+fn main() {
+    when 1 {
+        LEFT {}
+        _ {}
+    }
+}
+//> `LEFT` is of the type `i32`, but this `when` is about `i64`
+=== a_list_as_an_arm
+const BOTH: [int; 2] = [1, 2]
+
+fn main() {
+    when 1 {
+        BOTH {}
+        _ {}
+    }
+}
+//> `BOTH` is of the type `[i64; 2]`, but this `when` is about `i64`
+=== two_constants_with_one_value
+const LEFT: int = 1
+const FIRST: int = 1
+
+fn main() {
+    when 1 {
+        LEFT {}
+        FIRST {}
+        _ {}
+    }
+}
+//> duplicate `when` arm: `FIRST` is `1`, and so is an earlier arm
+=== a_number_after_its_constant
+const LEFT: int = 1
+
+fn main() {
+    when 1 {
+        LEFT | 1 {}
+        _ {}
+    }
+}
+//> duplicate `when` arm for `1`
+=== a_function_as_an_arm
+fn one() -> int { return 1 }
+
+fn main() {
+    when 1 {
+        one {}
+        _ {}
+    }
+}
+//> cannot find constant `one`
+=== a_constant_with_values_in_it
+const LEFT: int = 1
+
+fn main() {
+    when 1 {
+        LEFT(n) {}
+        _ {}
+    }
+}
+//> variant pattern `LEFT` cannot match non-enum type `i64`
+=== only_constants
+const YES: bool = true
+const ALSO: bool = true
+
+fn main() {
+    when 1 < 2 {
+        YES {}
+    }
+}
+//> `when` on `bool` does not cover both `true` and `false`

@@ -106,6 +106,7 @@ impl<'p> ProgramChecker<'p> {
     }
 
     pub(super) fn check_program(&mut self, program: &'p Program) {
+        self.registry.file_starts.clone_from(&program.file_starts);
         self.collect_type_names(program);
         // The types below can have a constant as the length of an array.
         self.collect_consts(program);
@@ -187,15 +188,20 @@ impl<'p> ProgramChecker<'p> {
                         continue;
                     }
                     // A second struct of C with the same name is reported with the imports.
-                    if s.is_c && self.registry.type_places.contains_key(&s.name.name) || !self.is_first_type(&s.name) {
+                    if s.c.is_some() && self.registry.type_places.contains_key(&s.name.name) || !self.is_first_type(&s.name) {
                         continue;
                     }
                     if !s.type_params.is_empty() {
                         self.add_generic_type(&s.name, &s.type_params, item);
                         continue;
                     }
-                    if s.is_c {
+                    if let Some(c) = &s.c {
                         self.registry.c_structs.insert(s.name.name.clone());
+                        if c.has_fields {
+                            let (is_union, has_more) = (c.is_union, c.more.is_some());
+                            let layout = CLayout { is_union, has_more, ..CLayout::default() };
+                            self.registry.c_layouts.insert(s.name.name.clone(), layout);
+                        }
                     }
                     self.registry.structs.insert(
                         s.name.name.clone(),
@@ -260,7 +266,8 @@ impl<'p> ProgramChecker<'p> {
         for item in &program.items {
             match item {
                 Item::Struct(s) => {
-                    for field in s.fields.iter().filter(|f| !f.is_pub) {
+                    // A struct of C is only known in its file anyway.
+                    for field in s.fields.iter().filter(|f| !f.is_pub && s.c.is_none()) {
                         self.registry.private.insert(format!("{}.{}", s.name.name, field.name.name), field.name.span);
                     }
                     if s.type_params.is_empty() {
@@ -320,7 +327,10 @@ impl<'p> ProgramChecker<'p> {
                 let found = duplicate(message, f.name.span, first.name.span);
                 self.report(found);
             }
-            let ty = self.resolve_value_type(&f.ty);
+            let mut ty = self.resolve_value_type(&f.ty);
+            if s.c.is_some() {
+                ty = self.check_c_field(ty, f.ty.span);
+            }
             fields.push((f.name.name.clone(), ty, f.name.span));
         }
         if let Some(def) = self.registry.structs.get_mut(&s.name.name) {
@@ -437,6 +447,9 @@ impl<'p> ProgramChecker<'p> {
         let sig = self.signature_of(f, key.clone());
         if f.is_c {
             self.registry.c_functions.insert(key.clone());
+            if let Some(params) = c_calls_back::c_params(f) {
+                self.registry.c_params.insert(key.clone(), params);
+            }
         }
         self.registry.functions.insert(key, sig);
     }
@@ -594,9 +607,13 @@ impl<'p> ProgramChecker<'p> {
                     if self.has_infinite_size(&s.name.name) {
                         infinite_types.insert(s.name.name.clone());
                         let name = &s.name.name;
+                        let help = match s.c {
+                            Some(_) => format!("in C this can only be a pointer, such as `*mut {name}?`"),
+                            None => format!("break the cycle with `{name}?`, `[{name}]`, or an `enum`"),
+                        };
                         let found = Diagnostic::error(format!("recursive struct `{name}` has infinite size"), s.span)
                             .with_code("recursive-type")
-                            .with_help(format!("break the cycle with `{name}?`, `[{name}]`, or an `enum`"));
+                            .with_help(help);
                         self.report(found);
                     }
                 }
@@ -1177,7 +1194,7 @@ pub(super) fn resolve_type_with_registry(
                 }
             } else if name == REPORTED {
                 Type::Error
-            } else if registry.c_structs.contains(name) {
+            } else if registry.is_only_in_c(name) {
                 diagnostics.push(c_types::struct_without_pointer(name, te.span));
                 Type::Error
             } else if registry.structs.contains_key(name) {
@@ -1243,6 +1260,7 @@ pub(super) fn resolve_type_with_registry(
             diagnostics.push(Diagnostic::error(message, module.span).with_code("unknown-import"));
             Type::Error
         }
+        TypeKind::CPart { .. } => Type::CPtr { mutable: true, inner: Box::new(Type::Int(IntType::U8)) },
         TypeKind::List(inner) => Type::List(Box::new(resolve_type_with_registry(
             registry,
             inner,
@@ -1268,7 +1286,7 @@ pub(super) fn resolve_type_with_registry(
         }
         TypeKind::CPtr { mutable, inner } => {
             let behind = match &inner.kind {
-                TypeKind::Named(name) if registry.c_structs.contains(name) => Type::Struct(name.clone()),
+                TypeKind::Named(name) if registry.is_only_in_c(name) => Type::Struct(name.clone()),
                 _ => resolve_type_with_registry(registry, inner, true, diagnostics),
             };
             c_types::pointer_type(registry, *mutable, behind, inner.span, diagnostics)

@@ -2289,7 +2289,7 @@ impl Doc {
         // In a type such as `http.Client`, the first name can only be a module. In a pattern such as
         // `Status.Ok`, it can only be an enum.
         let (is_module, is_enum) = match lint.rule {
-            "unknown-name" | "unknown-type" | "unknown-trait" => (false, false),
+            "unknown-name" | "unknown-type" | "unknown-trait" | "unknown-constant" => (false, false),
             "unknown-module" => (true, false),
             "unknown-enum" => (false, true),
             _ => return ways,
@@ -2320,9 +2320,14 @@ impl Doc {
         let is_type = is_dotted || lint.rule == "unknown-type";
         // `impl Shape for`, or `Shape.area(&circle)`
         let is_trait = lint.rule == "unknown-trait";
+        // The arm of a `when` over a number
+        let is_constant = lint.rule == "unknown-constant";
         let has = |programs: &[&Program], name: &str, is_type: bool| {
             let mut items = programs.iter().flat_map(|program| &program.items);
             items.any(|item| {
+                if is_constant {
+                    return matches!(item, Item::Const(c) if c.is_pub && c.name.name == name);
+                }
                 if let Item::Trait(t) = item {
                     let can_be_it = is_trait || is_dotted && !is_enum;
                     return can_be_it && t.is_pub && t.name.name == name;
@@ -3160,6 +3165,8 @@ impl Doc {
             "`==` uses it".to_string()
         } else if symbol.is_for_json {
             "JSON calls it".to_string()
+        } else if symbol.is_c {
+            "C has it with this name".to_string()
         } else {
             let calls_it =
                 |next: Option<SymbolId>| next == Some(id) || (next.is_none() && symbol.is_next());
@@ -4332,13 +4339,13 @@ impl Doc {
             if value.ty == Ty::Unknown
                 && let Some(ty) = self.enum_before(start)
             {
-                // Only an enum or one of its variants can be part of a pattern.
+                // Only a constant, an enum or one of its variants can be part of a pattern.
                 let name = Probe {
                     ty,
                     ..Probe::default()
                 };
                 items = self.members_of(&name, snippets);
-                items.retain(|i| matches!(i.get("kind").as_usize(), Some(13 | VARIANT)));
+                items.retain(|i| matches!(i.get("kind").as_usize(), Some(13 | 21 | VARIANT)));
             }
             if self.header_before(start).is_some() {
                 // `from p.` can only be followed by a field.
@@ -5774,7 +5781,7 @@ impl Around<'_> {
                         if let Some(ty) = &c.ty {
                             self.ty(ty);
                         }
-                        self.expr(&c.value);
+                        c.value.iter().for_each(|value| self.expr(value));
                     }
                     continue;
                 }
@@ -6259,6 +6266,17 @@ pub(crate) mod tests {
 
     const TYPES: &str = "struct User { name: str, age: int }\nenum Shape { Circle(r: f64), Dot }\n";
 
+    /// `int.max` belongs to the type, and `int(1)` calls the function.
+    #[test]
+    fn a_function_called_like_a_built_in_type_is_not_the_type() {
+        let own = "/// Doubles a number.\nfn int(n: int) -> int { return n * 2 }\n";
+        let on_type = "fn main() { print(in|t.max, u8.max) }";
+        assert_eq!(hover(&format!("{own}{on_type}")), hover(on_type));
+        assert!(!hover(on_type).contains("Doubles"));
+        assert!(hover(&format!("{own}fn main() {{ print(int.max, in|t(1)) }}")).contains("Doubles a number."));
+        assert!(!hover(&own.replace("n: int", "n: i|nt")).contains("Doubles a number."));
+    }
+
     #[test]
     fn positions_count_utf16_units() {
         let doc = read("a\nlet é = \"😀\" x".to_string());
@@ -6600,6 +6618,14 @@ fn return_it() {}
     }
 
     #[test]
+    fn completion_of_constants_in_patterns() {
+        let main = "import \"limits\"\nfn f(n: int) -> int {\n    return when n {\n        limits. { 1 }\n        _ { 2 }\n    }\n}\nfn main() {}\n";
+        let limits = "pub const TOP: int = 5\nconst HIDDEN: int = 6\npub fn top() -> int { return TOP + HIDDEN }\n";
+        let mut server = opened(&[("main.kr", main), ("limits.kr", limits)]);
+        assert_eq!(labels_in(&mut server, "main.kr", ("limits.", "")), ["TOP"]);
+    }
+
+    #[test]
     fn completion_of_names() {
         let src =
             "fn main() {\n    let first = 1\n    { let hidden = 2 }\n    fi|\n    let later = 3\n}";
@@ -6610,6 +6636,41 @@ fn return_it() {}
         for name in ["hidden", "later"] {
             assert!(!found.contains(&name.to_string()), "{name}");
         }
+    }
+
+    #[test]
+    fn the_data_of_a_function_that_c_calls() {
+        let src = |line: &str| {
+            format!(
+                "extern \"C\" from \"a.h\" {{\n    {line}\n}}\n\nfn main() {{ run(|id| print(id), 2) }}\n"
+            )
+        };
+        for line in [
+            "fn run(cli|cked: &mut fn(clicked.data, i32), n: i32, clicked.data)",
+            "fn run(clicked: &mut fn(cli|cked.data, i32), n: i32, clicked.data)",
+            "fn run(clicked: &mut fn(clicked.data, i32), n: i32, cli|cked.data)",
+        ] {
+            let reply = ask(&src(line), "rename", vec![("newName", "pressed".into())]);
+            let changes = reply.get("result").get("changes").get(URI).clone();
+            let want = src("fn run(pressed: &mut fn(pressed.data, i32), n: i32, pressed.data)");
+            assert_eq!(edited(&src(line), &changes), want, "{line}");
+        }
+        let line = "fn run(clicked: &mut fn(clicked.data, i32), n: i32, clicked.data)";
+        assert!(hover(&src(&line.replacen("run", "r|un", 1))).contains(line));
+        // The call doesn't write the `data`.
+        let call = src(line).replace("run(|id| print(id), 2)", "run(a, |)");
+        let help = ask(&call, "signatureHelp", Vec::new());
+        assert_eq!(
+            help.get("result").get("activeParameter").as_usize(),
+            Some(1)
+        );
+        let label = help.get("result").get("signatures").as_arr()[0]
+            .get("label")
+            .as_str()
+            .map(String::from);
+        assert_eq!(label.as_deref(), Some("run(clicked: &mut fn(i32), n: i32)"));
+        let server = opened(&[("main.kr", &src(line))]);
+        assert_eq!(server.docs[&uri("main.kr")].problems(), []);
     }
 
     #[test]
@@ -10149,6 +10210,43 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         ] {
             assert!(!has(src), "{src}");
         }
+    }
+
+    #[test]
+    fn structs_and_constants_of_c() {
+        let block = "extern \"C\" from \"a.h\" {\n    const MOST: i32\n    /// Where it is.\n    struct Rect { dstW: f32, type: i32 }\n    fn area(r: *Rect) -> f64\n}\n";
+        let program = |rest: &str| format!("{block}fn f(r: &Rect) -> f32 {{\n    {rest}\n}}\nfn main() {{ print(MOST) }}\n");
+        let members = labels(&program("return r.|"));
+        assert!(["dstW", "type"].iter().all(|name| members.contains(&name.to_string())), "{members:?}");
+        assert!(labels(&program("return Re|")).contains(&"Rect".to_string()));
+        assert!(hover(&program("return r.dst|W")).contains("dstW: f32"));
+        assert!(hover(&program("return r.ty|pe as f32")).contains("type: i32"));
+        assert!(hover(&program("return R|ect(dstW: 1.0, type: 2).dstW")).contains("Where it is."));
+        for (old, marked) in [
+            ("dstW", program("return r.ds|tW")),
+            ("type", program("return r.t|ype as f32")),
+            ("Rect", program("return Re|ct(dstW: 1.0, type: 2).dstW")),
+            ("MOST", program("return M|OST as f32")),
+            ("area", program("return a|rea(r) as f32")),
+        ] {
+            let reply = ask(&marked, "rename", vec![("newName", "other".into())]);
+            let why = format!("`{old}` has to keep this name, because C has it with this name");
+            assert_eq!(reply.get("error").get("message").as_str(), Some(&why[..]), "{marked}");
+        }
+        // A union, and structs with more fields in C.
+        let block_with_more = "extern \"C\" from \"a.h\" {\n    struct Key { key: i32, down: bool, .. }\n    union Event { kind: u32, key: Key, .. }\n}\n";
+        let program = |rest: &str| format!("{block_with_more}fn f(e: &Event) -> i32 {{\n    print(e.kind)\n    {rest}\n}}\nfn main() {{ print(f(&Event(..))) }}\n");
+        let members = labels(&program("return e.|"));
+        assert!(["kind", "key"].iter().all(|name| members.contains(&name.to_string())), "{members:?}");
+        assert!(hover(&program("return e.key.ke|y")).contains("key: i32"));
+        assert!(hover(&program("return Eve|nt(kind: 1).key.key")).contains("union Event"));
+        for right in ["return Event(kind: 1).key.key|", "return Key(key: 1, ..).key|", "return Event(key: Key(..)).key.key|"] {
+            let sent = open(&program(right)).2;
+            assert_eq!(sent[0].get("params").get("diagnostics").to_string(), "[]", "{right}");
+        }
+        // The names of parameters are only for Kraken.
+        let marked = block.replace("(r:", "(|r:") + "fn main() {}\n";
+        assert!(ask(&marked, "rename", vec![("newName", "rect".into())]).get("error").is_null());
     }
 
     /// `encode` and `decode` aren't in the trait, because each type has other ones. JSON still calls them.
@@ -14497,7 +14595,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         for word in KEYWORDS
             .iter()
             .chain(&PRIMITIVES)
-            .chain(&["void", "from", "self", "auto"])
+            .chain(&["void", "from", "self", "auto", "extern", "union"])
             .chain(&DECLARES)
         {
             assert!(has(&vscode_words, word), "VS Code: {word}");
@@ -14513,7 +14611,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         // How formatted text and text over several lines start.
         assert!(vscode.contains(r#"\\bf\""#) && nvim.contains(r#"start=/\<f"/"#));
         assert!(vscode.contains(r#"\\bf\"\"\""#) && nvim.contains(r#"start=/\<f"""/"#));
-        let words = KEYWORDS.iter().chain(&["from", "self", "auto"]);
+        let words = KEYWORDS.iter().chain(&["from", "self", "auto", "extern", "union"]);
         for word in words.chain(&DECLARES) {
             let quoted = format!("\"{word}\"");
             assert!(grammar.contains(&quoted), "Zed's grammar: {word}");

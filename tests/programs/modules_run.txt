@@ -1,5 +1,32 @@
 // Programs in several files that must run, each with its output after `//>`. The first file is run.
 
+=== constants_as_arms
+--- main.kr
+import "limits"
+import { LOW, NAME as OWN } from "limits"
+
+fn about(n: int) -> str {
+    return when n {
+        LOW { "low" }
+        limits.TOP { "top" }
+        _ { "between" }
+    }
+}
+
+fn main() {
+    print(about(1), about(90), about(5))
+    when "kraken" {
+        OWN { print("own") }
+        _ { print("other") }
+    }
+}
+--- limits.kr
+pub const LOW: int = 1
+pub const TOP: int = 90
+pub const NAME: &str = "kraken"
+//> low top between
+//> own
+
 === all_forms
 --- main.kr
 import "net/http"
@@ -664,3 +691,31 @@ pub struct V { pub b: &str, pub a: &str }
 pub fn crossed(a: &str, b: &str) -> V { return V(b: a, a: b) }
 //> text number 1 that is long enough for the heap
 //> text number 1 that is long enough for the heap
+
+=== functions_called_like_types
+--- main.kr
+import "nums"
+import int as whole from "nums"
+import "std/random"
+
+fn u8(n: int) -> int { return n + 1000 }
+
+fn main() {
+    let f = u8
+    let g: fn(int) -> int = nums.int
+    print(u8(1), f(2), g(3), whole(4), nums.int(5), random.int(6, 6), u8.max)
+    print(nums.all())
+}
+
+--- nums.kr
+pub fn int(n: int) -> int { return n * 2 }
+
+pub fn bool[T](x: T) -> T from x { return x }
+
+pub fn all() -> str {
+    let f = int
+    let all: [int] = [int(1), f(2), bool[int](3), bool(4)]
+    return f"{all} {int.max} {300 as u8} {u8.max} {bool[bool](true)}"
+}
+//> 1001 1002 6 8 10 6 255
+//> [2, 4, 3, 4] 9223372036854775807 44 255 true

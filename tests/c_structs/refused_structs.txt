@@ -1,0 +1,98 @@
+error: `first` is `pub`, but the struct of C `node` only exists in this file
+  --> main.kr:23:17
+   |
+23 | pub fn first(n: node) {}
+   |                 ^^^^ struct of C
+   = help: put it in a private field of a struct, and make the struct `pub`
+
+error: a struct of C can't have an array of `bool` here yet
+ --> main.kr:7:16
+  |
+7 |         flags: [bool; 2]
+  |                ^^^^^^^^^
+  = help: read it with a small C function
+
+error: C doesn't know the type `str`
+ --> main.kr:8:15
+  |
+8 |         name: str
+  |               ^^^
+  = help: write `*u8?` for `const char *`, or `[u8; 16]` for `char[16]`
+
+error: C could put null into this `*u8`
+ --> main.kr:9:15
+  |
+9 |         next: *u8
+  |               ^^^
+  = help: write `*u8?`, where null is `none`
+
+error: C doesn't know the type `i64?`
+  --> main.kr:10:15
+   |
+10 |         some: int?
+   |               ^^^^
+   = help: only a pointer can be `none` in C
+
+error: C doesn't know the type `&i32`
+  --> main.kr:11:14
+   |
+11 |         one: &i32
+   |              ^^^^
+   = help: write `*i32?` for a pointer, which only C can make
+
+error: C doesn't know the type `[i32]`
+  --> main.kr:12:15
+   |
+12 |         many: [i32]
+   |               ^^^^^
+   = help: write `*mut i32?` for a pointer, which only C can make
+
+error: C doesn't know the type `fn(i64)`
+  --> main.kr:13:15
+   |
+13 |         call: fn(int)
+   |               ^^^^^^^
+   = help: a function in a struct of C isn't possible here yet, so use a small C function
+
+error: C doesn't know the type `Own`
+  --> main.kr:14:14
+   |
+14 |         own: Own
+   |              ^^^
+   = help: it can only have other structs of C in it, from an `extern` block of this file
+
+error: C doesn't know the type `char`
+  --> main.kr:15:17
+   |
+15 |         letter: char
+   |                 ^^^^
+   = help: write `u8` for `char`, or `u32`
+
+error: an array in a struct of C has at least one item
+  --> main.kr:16:15
+   |
+16 |         none: [i32; 0]
+   |               ^^^^^^^^
+   = help: C knows how many there are behind an array without a length, so read them with a small C function
+
+error: C doesn't know the type `node`
+  --> main.kr:20:16
+   |
+20 |     fn area(r: node) -> node
+   |                ^^^^
+   = help: a function of C can't take or give the struct itself here yet, only a pointer such as `*node`
+
+error: C doesn't know the type `node`
+  --> main.kr:20:25
+   |
+20 |     fn area(r: node) -> node
+   |                         ^^^^
+   = help: a function of C can't take or give the struct itself here yet, only a pointer such as `*node`
+
+error: recursive struct `inside` has infinite size
+  --> main.kr:18:5
+   |
+18 |     struct inside { a: inside }
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: in C this can only be a pointer, such as `*mut inside?`
+

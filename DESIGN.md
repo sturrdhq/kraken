@@ -133,6 +133,20 @@ let id = when event {
 }
 ```
 
+An arm can also be a constant, or one of another file such as `keys.LEFT`:
+
+```kraken
+const LEFT: i32 = 80
+
+when key {
+    LEFT { move(-1) }
+    keys.SPACE | 13 { drop() }
+    _ {}
+}
+```
+
+The name has to be a constant that exists. A wrong name is an error, and never a new variable that takes every value. Over an enum, a name is a variant of it.
+
 A `when` over text takes a `str` as well as a `&str`. It only reads the text, so there is no `&` to write, and the variable can be used afterwards:
 
 ```kraken
@@ -1313,7 +1327,7 @@ pub fn open(path: &str) -> Database fails str {
 }
 ```
 
-An `extern "C"` block declares functions and structs of C. Around them, a program normally has a small file like this one, and the rest of the program only sees `open` and `Database`.
+An `extern "C"` block declares functions, structs and constants of C. Around them, a program normally has a small file like this one, and the rest of the program only sees `open` and `Database`.
 
 | C | Kraken |
 | --- | --- |
@@ -1326,13 +1340,24 @@ An `extern "C"` block declares functions and structs of C. Around them, a progra
 
 - **The header is always named.** When the program is built, clang compares every declaration with it. A wrong size, sign, name or number of parameters is an error, and the message shows how to write the declaration. `kraken check` doesn't need the header, so it doesn't compare.
 - **C functions and structs only exist in the file that declares them.** They can't be `pub`, and nothing that is `pub` can have a C pointer in its signature.
-- **A macro that is used like a function** can be declared like one, with the types that fit. If there is also a function with that name, Kraken calls the function.
+- **A macro that is used like a function** can be declared like one, with the types that fit. It can also be a statement, such as `do { .. } while (0)`. Then it has no result. If there is also a function with that name, Kraken calls the function.
+- **Constants have no value here:** `const SQLITE_BUSY: i32`. It comes from the header in every build, also for a macro and for a value of an `enum`. The type can be a number, `bool` or `&str`, and the build stops if the value doesn't fit. Then it's a constant like any other: it can be an arm of a `when` or a number in an array, and costs nothing at run time. Only the length of an array, `[i32; N]`, and the value of another constant can't use it, because `kraken check` needs those and doesn't read the header.
 - **`struct sqlite3` has no fields here.** Only C knows what is in it, so a program can only have a pointer to it.
+- **A struct with fields** is a value like any other: `struct SDL_FRect { x: f32, y: f32, w: f32, h: f32 }`. A program can make one, read and change its fields, copy it, keep it in a list, and pass it with `&r` or `&mut r`.
+  - The fields can be in any order. Their places come from the header in every build, so C and Kraken use the same memory, and nothing is copied. If a name or a type is wrong or a field is missing, the message says what C has.
+  - `..` after the last field means that C has more: `struct stat { st_size: i64, .. }`. Then only the fields that the program needs have to be there. A new value needs a `..` as well, and everything without a value is zero: `stat(..)`. The compiler can't know what is in the other fields, so such a value stays in its task, can't be compared with `==`, and `print` shows `..` for the rest.
+  - Only clang 16 or a newer one can say which fields a struct has. With an older one, a struct with fields needs a `..`, and the error says this. Constants, functions and structs without fields work there.
+  - A field can be a number, a `bool`, a C pointer, an array such as `[u8; 16]`, or another struct of C. A pointer always has a `?`, because C can write null. An `enum` is an `i32`, and a `char` is a `u8`. The names can also be words of Kraken, such as `in` and `when`.
+  - Only a pointer that C gave can go into a field, never `&x`: C could use it for longer than the value lives.
+  - Whatever number C writes into a `bool`, it is `true` or `false` when Kraken reads it.
+  - Not possible yet, each with an error that says so: a struct as a parameter or result of a C function without a pointer, bit fields, fields at odd places in a packed struct, functions in fields, arrays without a length, arrays of `bool`, and structs that have to start at a multiple of more than 16. A small C function can read those.
+- **A union** has all of its fields in the same place: `union SDL_Event { type: u32, key: SDL_KeyboardEvent, .. }`. A new one gets one field, `SDL_Event(type: 1)`, or is all zero, `SDL_Event(..)`. Reading a field takes the bytes as they are, as in C, and only the program can know which field is in use. So `print` shows only its name, and a pointer to one field holds the whole union.
+  - Kraken code can't make a pointer out of a number. If a field with a pointer is in the same place as another field, only C can change that other one, and `&mut` of it isn't possible either. Reading always works.
 - **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call. For a `&str`, use `c.text`, because C text ends with a zero byte.
 - **Null:** if C gives null for a type without a `?`, that is a panic.
 - **Kraken can't read through a C pointer.** `std/c` copies: `c.read_text(p) -> str?` for text that ends with a zero byte, `c.read_bytes(p, len) -> [u8]`, and `c.text(s) -> [u8]?` for the way to C. Two C pointers are equal if they lead to the same place.
 - **A value with a C pointer in it stays in its task**, because many C libraries don't allow anything else.
-- **What Kraken can't check:** that the C code itself is right, that a pointer still leads to something, that `read_text` and `read_bytes` don't read too far, and that C doesn't keep a pointer to a Kraken value after the call.
+- **What Kraken can't check:** that the C code itself is right, that a pointer in a union is the field that C has filled, that a pointer still leads to something, that `read_text` and `read_bytes` don't read too far, and that C doesn't keep a pointer to a Kraken value after the call.
 
 The libraries and C files come from `kraken.toml`:
 
@@ -1347,9 +1372,48 @@ frameworks = ["CoreGraphics"]  # frameworks of macOS
 
 A `.m` file is Objective-C. It is built with ARC and with clang's modules, so clang writes into the object file which frameworks it imports, and the linker takes them from there. `frameworks` is only needed for what a `.c` file or an `extern "C"` block uses. The header that Kraken reads has to be C: Objective-C in it goes between `#ifdef __OBJC__` and `#endif`. `main` always runs in the first thread of the program, also after it has waited for a task, as windows need it. On Linux, building a project with a `.m` file or a framework is an error, and `kraken check` works. C++ and Objective-C++ (`.mm`) aren't supported.
 
-A header can also be in the folder of the Kraken file. Callbacks from C, structs with fields and constants of C aren't there yet. A small C file in `sources` can cover them.
+A header can also be in the folder of the Kraken file.
 
-**How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed.
+**C can call functions of Kraken.** The parameter gets the type of a function, and clang compares it with the header like everything else:
+
+```rust
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn()) -> i32
+    fn qsort(items: *mut i32, count: usize, size: usize, compare: &fn(&i32, &i32) -> i32)
+}
+
+fn bye() { print("bye") }
+
+fn main() {
+    atexit(bye)
+    let mut xs: [i32] = [3, 1, 2]
+    qsort(&mut xs, 3, 4, |a, b| *a - *b)
+}
+```
+
+- **`&fn(..)`** is for a function that C only calls during this call, and on the same thread. **`fn(..)`** is for one that C can keep, and call later or from another thread. The header doesn't say which one it is, so this has to come from the documentation of the C library.
+- **What C can get:** the name of a function, or a closure that uses nothing from outside. C only gets an address, and it is always the same one for the same function, so functions such as `SDL_RemoveEventWatch` find it.
+- **A closure that uses something** needs a `void *` in C that comes back with every call. In the declaration, `clicked.data` is the one that belongs to `clicked`, and a call leaves it out:
+
+  ```rust
+  extern "C" from "window.h" {   // void window_run(void (*clicked)(void *data, int id), void *data);
+      fn window_run(clicked: &mut fn(clicked.data, i32), clicked.data)
+  }
+
+  fn count_clicks() -> int {
+      let mut count = 0
+      window_run(|id| { count += 1 })
+      return count
+  }
+  ```
+
+  The rules are the ones for every closure: with `&mut fn(..)` it can change variables, with `&fn(..)` only read them. If C calls one that changes variables again while it still runs, that is a panic. One that only reads can run again, and what is behind a `Mutex` can be changed by it. C can't keep a closure with `data` yet.
+- **What C can give:** numbers, `bool`, C pointers, and `&T` or `&mut T`, with a `?` if it can be null. If C gives null for a type without a `?`, that is a panic. So is the same address for two parameters if one of them is a `&mut`.
+- **A panic ends the whole program**, also in a task, because C can't clean up. `sync.catch_panic` inside of the function catches it before it gets to C. For the same reason, the function can't have `fails`.
+- **The function can do everything that others can**, also start tasks and wait for them, on a thread that Kraken didn't start as well. A task that waits in there keeps its thread, because C has to go on in the same one. Another thread runs the other tasks meanwhile. If 256 tasks do that at the same time, the others have to wait, and the program says so.
+- **What Kraken can't check here:** that C really calls a `&fn` or a `&mut fn` only during the call and on the same thread, `longjmp` over a Kraken function, and that a thread of C has enough stack. Where C has a `...`, such as in `curl_easy_setopt`, its header says nothing about the type of the function, so that has to come from the documentation too. Everywhere else, a function that can't be compared is refused. A function for `signal` is refused, because almost nothing is allowed in there.
+
+**How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed. For the constants and the fields of structs, clang compiles another small file with one variable for each constant and struct, and the compiler reads the values and places from the result. The generated C of the program has the fields in the same places, and clang checks that again there. Nothing of that is kept for the next build, because a header can change.
 
 ## 5. Memory Model: Ownership, Borrows, Block-Depth Lifetimes, and Fast Allocation
 

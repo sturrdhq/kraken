@@ -1,4 +1,5 @@
 use super::answers::{BorrowTypes, Leaf};
+use super::c_structs::ZERO_REST;
 use super::limits::STORE_BY_LIMIT;
 use super::own_names::Used;
 use super::*;
@@ -359,8 +360,18 @@ impl<'a> FnChecker<'a> {
             return self.check_user_fn_call(&sig, None, args, span);
         }
         if let Some(mut sig) = self.registry.functions.get(fname).cloned() {
-            if self.registry.c_functions.contains(fname) && sig.params.len() == args.len() {
-                sig = self.c_call(&sig, args);
+            if self.registry.c_functions.contains(fname) {
+                if self.closure_uses_outside(&sig, args) {
+                    return ExprInfo::error();
+                }
+                let given = self.c_call(&sig, args);
+                let declared = std::mem::replace(&mut sig, given);
+                let before = self.diagnostics.len();
+                let result = self.check_user_fn_call(&sig, None, args, span);
+                if self.diagnostics.len() == before {
+                    self.check_given_to_c(&declared, args);
+                }
+                return result;
             }
             return self.check_user_fn_call(&sig, None, args, span);
         }
@@ -1887,8 +1898,18 @@ impl<'a> FnChecker<'a> {
                 .with_some_help(maker.map(|maker| format!("use `{name}.{maker}(...)` instead")));
             self.report(found);
         }
-        let all_named = args.iter().all(|a| a.name.is_some());
-        let all_positional = args.iter().all(|a| a.name.is_none());
+        let (rest, args) = match args.split_last() {
+            Some((last, before)) if last.is_rest() => (Some(last.span), before),
+            _ => (None, args),
+        };
+        if !self.check_c_values(name, args, rest, span) {
+            self.check_args(args);
+            return ExprInfo::error();
+        }
+        let is_union = self.registry.is_c_union(name);
+        // Without names, the values are for all fields in their order.
+        let all_named = args.iter().all(|a| a.name.is_some()) || rest.is_some();
+        let all_positional = args.iter().all(|a| a.name.is_none()) && rest.is_none();
 
         if !args.is_empty() && !all_named && !all_positional {
             self.mistake(
@@ -1941,6 +1962,11 @@ impl<'a> FnChecker<'a> {
                     max_depth = max_depth.max(info.value_depth);
                     min_write_depth = min_write_depth.min(info.write_depth);
                     combine_borrows(&mut borrows, self.pointers_of_field(info, &made, fname));
+                    if is_union {
+                        let path = vec![UnionStep::Field(fname.clone())];
+                        let change = UnionChange { union: name.to_string(), path, span: arg.span };
+                        self.findings.union_changes.push(change);
+                    }
                 } else {
                     let found = Diagnostic::error(format!("`{name}` has no field `{fname}`"), arg.span)
                         .with_code("no-such-member");
@@ -1949,10 +1975,12 @@ impl<'a> FnChecker<'a> {
                 }
             }
             for (fname, _, place) in &def.fields {
-                if !provided.contains_key(fname.as_str()) {
+                if !provided.contains_key(fname.as_str()) && rest.is_none() && !is_union {
+                    let help = self.registry.c_layouts.contains_key(name).then_some(ZERO_REST);
                     let found = Diagnostic::error(format!("missing field `{fname}` in `{name}` constructor"), span)
                         .with_code("missing-field")
-                        .with_label(*place, "defined here");
+                        .with_label(*place, "defined here")
+                        .with_some_help(help);
                     self.report(found);
                 }
             }
@@ -2088,6 +2116,7 @@ impl<'a> FnChecker<'a> {
                 write_depth: obj.write_depth,
                 key_borrows: prev_key_borrows,
                 closer: None,
+                unions: Vec::new(),
             };
             return (place, ref_targets, obj.value_depth, obj.write_depth);
         }
@@ -2150,6 +2179,7 @@ impl<'a> FnChecker<'a> {
             write_depth,
             key_borrows: prev_key_borrows,
             closer: None,
+            unions: Vec::new(),
         };
         (place, ref_targets, val_depth, write_depth)
     }
@@ -3082,7 +3112,10 @@ impl<'a> FnChecker<'a> {
         }
         if !elem_ty.is_error() {
             let compared = self.registry.compared(elem_ty);
-            if compared.has_function {
+            if let Some(owner) = &compared.unknown {
+                let found = self.unknown_compared(owner, &format!("cannot call `.{name}()` on this"), span);
+                self.report(found);
+            } else if compared.has_function {
                 let seq_label = match array_len {
                     Some(len) => format!("[{elem_ty}; {len}]"),
                     None => format!("[{elem_ty}]"),

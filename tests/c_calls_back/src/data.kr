@@ -1,0 +1,108 @@
+import "std/sync"
+
+extern "C" from "calls.h" {
+    fn clicks(clicked: &mut fn(clicked.data, i32), clicked.data)
+    fn repeats(f.data, times: i32, f: &mut fn(i32, f.data) -> i32) -> i32
+    fn both(a: &mut fn(a.data), a.data, b: &mut fn(b.data, f64), b.data)
+    fn sorts(
+        items: *mut i32,
+        count: usize,
+        compare: &fn(&i32, &i32, compare.data) -> i32,
+        compare.data,
+    )
+    fn again(f: &fn(i32, f.data) -> i32, f.data) -> i32
+    fn once_more(depth: i32) -> i32
+}
+
+struct Window {
+    name: str
+    counts: [i32: int]
+
+    auto fn close(self) { print("closed", self.name) }
+
+    fn run(&mut self) {
+        clicks(|id| {
+            *self.counts.get_or_insert(id, 0) += 1
+        })
+    }
+}
+
+fn say(id: i32) { print("clicked", id) }
+
+/// These don't know which closure they get.
+fn pass_on(f: &mut fn(i32)) { clicks(f) }
+
+fn sort_by(xs: &mut [i32], f: &fn(&i32, &i32) -> i32) {
+    let count = xs.len()
+    sorts(xs, count, f)
+}
+
+fn each[T](xs: &[T], f: &mut fn(&T)) {
+    let mut i = 0
+    repeats(xs.len() as i32, |n| {
+        f(&xs[i])
+        i += 1
+        return n
+    })
+}
+
+fn main() {
+    let mut window = Window(name: str("main"), counts: [:])
+    window.run()
+    window.run()
+    print(window.counts[0], window.counts[1])
+
+    let mut lines: [str] = []
+    print(repeats(3, |n| {
+        lines.push(f"value {n} is long enough for a block of memory")
+        return n * 2
+    }))
+    print(lines.len(), lines[2])
+
+    clicks(say)
+    let mut sum = 0
+    pass_on(|id| { sum += id as int })
+    pass_on(say)
+    print(sum)
+
+    let first: i32 = 7
+    let mut xs: [i32] = [3, 1, 7, 2]
+    let order = |a: &i32, b: &i32| (*a != first) as i32 - (*b != first) as i32
+    sort_by(&mut xs, &order)
+    print(xs)
+    sort_by(&mut xs, |a, b| *a - *b)
+    print(xs)
+
+    let name = str("a text")
+    let mut total = 0.0
+    both(|| print(name), |x| { total += x })
+    print(total)
+
+    let mut texts: [str] = []
+    each(&["a", "b"], |text| texts.push(f"<{text}>"))
+    print(texts)
+
+    print(again(|depth| {
+        print("depth", depth, name)
+        return once_more(depth)
+    }))
+
+    // In tasks, where the closure waits.
+    let ids = sync.channel[int](8)
+    let mut tasks: [sync.Task[int]] = []
+    for i in 0..20 {
+        let sender = ids.sender.clone_handle()
+        tasks.push(sync.spawn(|| {
+            let mut count = 0
+            clicks(|id| {
+                sync.yield_now()
+                sender.send(i)
+                count += id as int
+            })
+            return count
+        }))
+    }
+    let mut got = 0
+    for _ in 0..80 { got += ids.receiver.recv() else 0 }
+    print(got, sync.wait_each(tasks).len())
+}
