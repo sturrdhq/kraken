@@ -188,3 +188,26 @@ fn main() {
     print(s.data)
 }
 //> [1, 2, 3, 3]
+
+=== taken_out_of_one_field_before_the_other_gets_data
+struct Both { a: [&mut [int]], b: [&mut [int]] }
+
+fn take(from_a: &mut [&mut [int]]) -> (&mut [int])? { return from_a.pop() }
+
+fn put(all: &mut [&mut [int]] from one, one: &mut [int]) { all.push(one) }
+
+fn main() {
+    let mut x = [1, 2]
+    if true {
+        let mut others: [&mut [int]] = []
+        let mut w = Both(a: [], b: [])
+        if let one = take(&mut w.a) {
+            w.b.push(&mut x)
+            put(&mut others, one)
+        }
+        print(w.b.len(), others.len())
+    }
+    print(x)
+}
+//> 0 0
+//> [1, 2]

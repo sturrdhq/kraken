@@ -163,10 +163,16 @@ impl<'a> FnChecker<'a> {
         (!matches!(ty, Type::Unknown | Type::Error)).then_some(ty)
     }
 
-    /// True if each lock in the borrows of a value comes with a borrow of data that isn't locked only.
+    /// True if each lock in the borrows of a value comes with a borrow of data that isn't locked only. After a mistake that
+    /// was reported, there can be data behind a lock that came there later than the value was taken out.
     pub(super) fn has_data_behind_locks(&self, borrows: &[BorrowEntry]) -> bool {
-        let leads_on = |lock: &BorrowEntry| self.vars[lock.target].holds_borrows.iter().any(BorrowEntry::points_at_target);
-        borrows.iter().any(BorrowEntry::points_at_target) || !borrows.iter().any(leads_on)
+        let leads_on = |lock: &BorrowEntry| {
+            let var = &self.vars[lock.target];
+            let is_there = |e: &BorrowEntry| paths_overlap(e.path_in(&var.ty), lock.path_in_target());
+            var.holds_borrows.iter().any(|e| e.points_at_target() && is_there(e))
+        };
+        let knows_data = borrows.iter().any(BorrowEntry::points_at_target);
+        knows_data || !self.diagnostics.is_empty() || !borrows.iter().any(leads_on)
     }
 
     /// How long the variable, or the new value, lives that `b` points at.

@@ -486,3 +486,23 @@ fn main() {
     for w in s.views { print(*w) }
 }
 //> cannot store a borrow of `s` into `s` itself
+
+=== put_back_after_the_list_got_another_one
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn take(from_a: &mut [Pair]) -> Pair? { return from_a.pop() }
+
+fn put(all: &mut [Pair] from one, one: Pair) { all.push(one) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    let mut pairs: [Pair] = []
+    let p = Pair(views: &mut s.views, data: &mut s.data)
+    if let first = take(&mut pairs) {
+        pairs.push(p)
+        put(&mut pairs, first)
+    }
+}
+//> cannot push into `pairs` while it is mutably borrowed

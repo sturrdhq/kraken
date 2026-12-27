@@ -15025,7 +15025,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     #[test]
     fn values_moved_out_run() {
         run_programs(include_str!("../tests/programs/taken_run.txt"), 11);
-        run_programs(include_str!("../tests/programs/moved_run.txt"), 7);
+        run_programs(include_str!("../tests/programs/moved_run.txt"), 8);
     }
 
     /// Pointers into separate parts of one value can be used together if nothing is stored in itself.
