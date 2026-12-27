@@ -8,7 +8,11 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
-- `sync.spawn(f)` and `sync.spawn_os(f)` give a task, and `task.wait()` gives the result of `f`: `let n = sync.spawn(count).wait()`. If `f` can fail, so does `wait`: `try task.wait()`. `sync.wait_each(tasks)` waits for a whole list and gives all results in order. The type is `sync.Task[int]`, `sync.Task[int fails str]` or, for a function without a result, `sync.Task[void]`. Programs that don't wait stay as they are.
+- `sync.spawn(f)` and `sync.spawn_os(f)` give a task, and `task.wait()` gives the result of `f`: `let n = sync.spawn(count).wait()`. If `f` can fail, so does `wait`: `try task.wait()`. `sync.wait_each(tasks)` waits for a whole list and gives all results in order. The type is `sync.Task[int]`, `sync.Task[int fails str]` or, for a function without a result, `sync.Task[void]`. Programs that don't wait are the same machine code as before.
+
+### Repaired
+
+- A `? :` inside of another one, with only calls that give nothing, didn't compile: `a ? f() : b ? g() : h()`.
 
 ## 0.2.3
 

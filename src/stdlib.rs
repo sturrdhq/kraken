@@ -952,6 +952,11 @@ pub struct Task[T] {
     pub auto fn close(self) {}
 }
 
+/// Shows `Task(..)`, because the result can still be on its way.
+impl Debug for Task[T] {
+    fn string(&self) -> str { return f"Task(..)" }
+}
+
 /// Runs `f(arg)` in a new lightweight M:N task, moving `arg` into the task.
 pub fn spawn1[A](f: fn(A), arg: A) {}
 

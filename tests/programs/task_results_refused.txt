@@ -201,3 +201,54 @@ fn job() -> Job { return Job(name: str("a"), task: sync.spawn(save)) }
 fn main() { sync.spawn(job).wait() }
 //> nobody would see the error of this task
 //> keep the task and write `try task.wait()`, or handle the error inside of the task
+
+=== written_void_for_a_number
+import "std/sync"
+
+fn number() -> int { return 1 }
+
+fn main() {
+    sync.spawn[void](number)
+}
+//> type mismatch: expected `fn()`, found `fn() -> i64`
+
+=== written_as_failing
+import "std/sync"
+
+fn number() -> int { return 1 }
+
+fn main() {
+    let t = sync.spawn[int fails str](number)
+}
+//> type mismatch: expected `fn() -> i64 fails str`, found `fn() -> i64`
+
+=== two_written_types
+import "std/sync"
+
+fn number() -> int { return 1 }
+
+fn main() {
+    sync.spawn[int, int](number)
+}
+//> `std/sync.spawn` takes 1 type argument, found 2
+
+=== value_with_a_result
+import "std/sync"
+
+fn number() -> int { return 1 }
+
+fn main() {
+    let start = sync.spawn
+    start(number)
+}
+//> type mismatch: expected `fn()`, found `fn() -> i64`
+
+=== a_task_or_nothing
+import "std/sync"
+
+fn work() {}
+
+fn main() {
+    let t = true ? sync.spawn(work) : work()
+}
+//> branch types do not match: `std/sync.Task[void]` vs `void`

@@ -8,6 +8,7 @@
 //! finds mistakes in code that nobody uses yet, and a missing `from` before a caller runs into it.
 
 use super::*;
+use super::calls::results;
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
@@ -40,6 +41,13 @@ const MADE_CODE: usize = 1 << 40;
 const VERSION_SIZE: usize = 500;
 /// What `sync.catch_panic` is for a function without a result.
 pub(super) const CATCH_PANIC_ONLY: &str = "std/sync::catch_panic_only";
+
+pub(super) const WAIT_EACH: &str = "std/sync::wait_each";
+
+/// `sync.spawn` and `sync.spawn_os`, whose type parameter is all that a function gives.
+pub(super) fn starts_task(template: &str) -> bool {
+    matches!(template, "std/sync::spawn" | "std/sync::spawn_os")
+}
 
 /// The generic declarations of a program.
 #[derive(Default, Clone)]
@@ -2396,17 +2404,26 @@ impl<'a> FnChecker<'a> {
 
     /// Reads the types written in the brackets after a name.
     fn written_types(&mut self, args: &[TypeExpr]) -> Option<Vec<Type>> {
+        self.written_types_of(args, false)
+    }
+
+    /// The same. With `are_results`, they can also be what a function gives: `sync.spawn[void](work)`.
+    pub(super) fn written_types_of(&mut self, args: &[TypeExpr], are_results: bool) -> Option<Vec<Type>> {
         let mut out = Vec::new();
         for arg in args {
             let mut arg = arg.clone();
             walk_type(&mut arg, &mut Substitute(self.env));
-            let ty = self.written_type(&arg);
+            let ty = self.written_result(&arg, are_results);
             out.push(ty);
         }
-        if !out.iter().all(is_known) {
+        if !out.iter().all(if are_results { is_known_result } else { is_known }) {
             return None;
         }
-        self.findings.types_in_brackets.extend(out.iter().cloned());
+        let parts = out.iter().flat_map(|ty| match ty {
+            Type::Fallible { ok, err } => vec![&**ok, &**err],
+            ty => vec![ty],
+        });
+        self.findings.types_in_brackets.extend(parts.filter(|ty| **ty != Type::Void).cloned());
         Some(out)
     }
 
@@ -2647,7 +2664,8 @@ impl<'a> FnChecker<'a> {
                 self.check_args(args);
                 return None;
             }
-            let Some(types) = self.written_types(written) else {
+            let are_results = starts_task(template) || template == WAIT_EACH;
+            let Some(types) = self.written_types_of(written, are_results) else {
                 self.check_args(args);
                 return None;
             };
@@ -2736,7 +2754,7 @@ impl<'a> FnChecker<'a> {
                 self.report(Diagnostic::error(problem, name.span).with_code("type-argument-count"));
                 return None;
             }
-            self.written_types(written)?
+            self.written_types_of(written, starts_task(template))?
         } else {
             let mut found = self.solve_from_type(t.decl, &own, expected);
             if !self.add_defaults(t, &mut found) {
@@ -3013,6 +3031,15 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
     ) -> Option<ExprInfo> {
         if self.templates.functions.contains_key(&name.name) {
+            if starts_task(&name.name) && written.is_none() {
+                let gives_task = expected.and_then(|ty| ty.in_sum().as_fn()).filter(|f| f.return_type != Type::Void);
+                let sig = match gives_task.and_then(|f| f.params.first()?.as_fn()) {
+                    Some(f) => self.version_sig(&name.name, None, vec![results(f)], name, Origin::mention(name.span)),
+                    // Nobody expects a task from it, so it starts a function without a result.
+                    None => Some(self.hidden_form(&format!("{}_only", name.name), name.span)),
+                };
+                return Some(self.function_value(sig.as_ref(), expected, name.span));
+            }
             let sig = self.version_as_value(&name.name, None, written, expected, name);
             return Some(self.function_value(sig.as_ref(), expected, name.span));
         }

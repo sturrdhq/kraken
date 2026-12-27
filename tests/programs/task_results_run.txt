@@ -308,3 +308,150 @@ fn main() {
 }
 //> 1200
 //> []
+
+=== spawn_as_a_value
+import "std/sync"
+
+struct Pool { start: fn(fn()), name: str }
+
+fn work() { print("work") }
+
+fn number() -> int { return 7 }
+
+fn run_with(how: fn(fn())) {
+    how(work)
+    sync.wait_all(-1)
+}
+
+fn ask(how: fn(fn() -> int) -> sync.Task[int]) -> int { return how(number).wait() }
+
+fn pick(b: bool) {
+    b ? sync.spawn(work) : work()
+    sync.wait_all(-1)
+    b ? work() : b ? work() : sync.spawn_os(work)
+    sync.wait_all(-1)
+}
+
+fn main() {
+    let f = sync.spawn
+    f(work)
+    sync.wait_all(-1)
+    run_with(sync.spawn)
+    run_with(sync.spawn_os)
+    for how in [sync.spawn, sync.spawn_os] { run_with(how) }
+    let maybe: (fn(fn()))? = sync.spawn
+    if let how = maybe { run_with(how) }
+    let pool = Pool(start: sync.spawn_os, name: str("threads"))
+    (pool.start)(work)
+    sync.wait_all(-1)
+    print(ask(sync.spawn), ask(sync.spawn_os))
+    pick(true)
+    pick(false)
+}
+//> work
+//> work
+//> work
+//> work
+//> work
+//> work
+//> work
+//> 7 7
+//> work
+//> work
+//> work
+//> work
+
+=== written_result
+import "std/sync"
+
+fn work() { print("work") }
+
+fn number() -> int { return 7 }
+
+fn get() -> int fails str { return 8 }
+
+fn save() fails str { fail str("full") }
+
+fn all() fails str {
+    sync.spawn[void](work).wait()
+    print(try sync.spawn[int fails str](get).wait(), sync.spawn_os[int](number).wait())
+    let start = sync.spawn[int]
+    print(start(number).wait())
+    let quiet = sync.spawn[void]
+    quiet(work).wait()
+    sync.wait_each[void]([sync.spawn(work)])
+    print(sync.wait_each[int]([sync.spawn(number), sync.spawn(number)]))
+    print(try sync.wait_each[int fails str]([sync.spawn(get)]))
+    sync.spawn[void](work)
+    sync.wait_all(-1)
+    try sync.spawn[void fails str](save).wait()
+}
+
+fn main() {
+    all() else err {
+        print("error:", err)
+        return
+    }
+}
+//> work
+//> 8 7
+//> 7
+//> work
+//> work
+//> [7, 7]
+//> [8]
+//> work
+//> error: full
+
+=== a_task_as_text
+import "std/sync"
+
+struct Job { id: int, task: sync.Task[int] }
+
+fn number() -> int { return 7 }
+
+fn work() {}
+
+fn main() {
+    let task = sync.spawn(number)
+    print(task)
+    print(f"{task}")
+    let job = Job(id: 1, task: task)
+    print(job)
+    print([sync.spawn(work)])
+    print(job.task.wait())
+}
+//> Task(..)
+//> Task(..)
+//> Job(id: 1, task: Task(..))
+//> [Task(..)]
+//> 7
+
+=== spawn_with_a_written_type
+import "std/sync"
+
+fn work() { print("work") }
+
+fn number() -> int { return 7 }
+
+fn save() fails str { fail str("full") }
+
+fn get() -> int fails str { return 8 }
+
+fn main() {
+    let f: fn(fn()) -> sync.Task[void] = sync.spawn
+    f(work).wait()
+    let g: (fn(fn() -> int) -> sync.Task[int])? = sync.spawn_os
+    if let g = g { print(g(number).wait()) }
+    let k: fn(fn() -> int fails str) -> sync.Task[int fails str] = sync.spawn
+    print(k(get).wait() else 0)
+    let h: fn(fn() fails str) -> sync.Task[void fails str] = sync.spawn
+    h(save).wait() else e {
+        print(e)
+        return
+    }
+}
+//> work
+//> 7
+//> 8
+//> full
