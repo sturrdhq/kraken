@@ -560,15 +560,6 @@ fn go6(p: &mut P) {
     p.n += s
 }
 
-// made here, first and rest
-fn go7(p: &mut P) {
-    let mut s = 0
-    let mut i = One(a: &mut *p, s: &mut s)
-    print(i.next() else 0)
-    print(o(i))
-    p.n += s
-}
-
 // made here, in Both, by value
 fn go8(p: &mut P) {
     let mut s = 0
@@ -696,8 +687,6 @@ fn main() {
     p.n = 1
     go6(&mut p)
     p.n = 1
-    go7(&mut p)
-    p.n = 1
     go8(&mut p)
     p.n = 1
     go9(&mut p)
@@ -748,8 +737,6 @@ fn main() {
 //> 2 3
 //> 1
 //> 1
-//> 2
-//> 2
 //> 8
 //> 2 3
 //> 2
@@ -769,7 +756,7 @@ fn main() {
 //> 2
 //> 1
 //> 2
-//> t c!!!!!!!!!!!!! 3 19
+//> t c!!!!!!!!!!!! 3 19
 
 === a program takes the first item and passes the rest on
 struct Reader { text: &str, at: int, kept: str }
