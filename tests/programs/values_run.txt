@@ -1219,5 +1219,5 @@ fn main() {
     print(f"{[1, 2]} {u} {&u} {one} {E.B('c')} {["a": E.A]}")
     print(show(E.A, &u), show([u.b[0] else "-"], &u))
 }
-//> [1, 2] U(a: 1, b: ["x", none]) U(a: 1, b: ["x", none]) <fn() -> i64> B('c') {"a": A}
+//> [1, 2] U(a: 1, b: ["x", none]) U(a: 1, b: ["x", none]) <fn> B('c') {"a": A}
 //> A U(a: 1, b: ["x", none]) ["x"] U(a: 1, b: ["x", none])

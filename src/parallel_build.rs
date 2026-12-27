@@ -2012,8 +2012,10 @@ mod tests {
         writers.extend(std);
         let has: HashSet<&str> = generated_names(KR_SHARED_RUNTIME_H).chain(generated_names(KR_TASKS_SHARD_PREAMBLE)).collect();
         // Only other functions of the runtime call these, although `kr_fmt_{write}` could be one of them.
-        let inner =
-            ["kr_fmt_decimal", "kr_fmt_special", "kr_fmt_short", "kr_fmt_eight_digits", "kr_fmt_sixteen_digits"];
+        let inner = [
+            "kr_fmt_decimal", "kr_fmt_special", "kr_fmt_short", "kr_fmt_eight_digits", "kr_fmt_sixteen_digits",
+            "kr_show_escape",
+        ];
         let names: HashSet<&str> = writers.iter().flat_map(|text| generated_names(text)).collect();
         // Names such as `kr_max_{ty}`: what is before the `{` and after the `}`.
         let mut patterns: HashSet<(&str, &str)> = HashSet::new();
@@ -2028,13 +2030,12 @@ mod tests {
                 }
             }
         }
-        assert!(patterns.contains(&("kr_print_", "")), "{patterns:?}");
+        assert!(patterns.contains(&("kr_show_", "")), "{patterns:?}");
         let is_written = |name: &str| {
-            names.contains(name)
-                || !inner.contains(&name)
-                    && patterns.iter().any(|(before, after)| {
-                        name.len() > before.len() + after.len() && name.starts_with(before) && name.ends_with(after)
-                    })
+            let fits = |(before, after): &(&str, &str)| {
+                name.len() > before.len() + after.len() && name.starts_with(before) && name.ends_with(after)
+            };
+            !inner.contains(&name) && (names.contains(name) || patterns.iter().any(fits))
         };
         let missing: Vec<_> = runtime.keys().filter(|name| !has.contains(name.as_str()) && is_written(name)).collect();
         assert!(missing.is_empty(), "not in the header: {missing:?}");

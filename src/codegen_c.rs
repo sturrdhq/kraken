@@ -14664,7 +14664,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         let run = |(name, src, want): &(&str, String, String)| {
             let (program, registry, errors) = crate::modules::tests::project_in(src).check();
             assert!(errors.is_empty(), "{name}: {errors:?}");
-            run_in_all_modes(&program, &registry, &format!("{want}\n"), true);
+            run_in_all_modes(&program, &registry, &format!("{want}\n"), true, name.contains("crashes"));
         };
         std::thread::scope(|s| {
             for part in all.chunks(all.len().div_ceil(4)) {
@@ -15725,10 +15725,11 @@ ok-value-long
         let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("lex failed: {e:?}"));
         let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("parse failed: {e:?}"));
         let reg = checker::check(&prog).unwrap_or_else(|e| panic!("check failed: {e:?}"));
-        run_in_all_modes(&prog, &reg, expected, run_asan);
+        run_in_all_modes(&prog, &reg, expected, run_asan, false);
     }
 
-    fn run_in_all_modes(prog: &Program, reg: &TypeRegistry, expected: &str, run_asan: bool) {
+    /// With `crashes`, the program catches a panic, so its exit code isn't 0.
+    fn run_in_all_modes(prog: &Program, reg: &TypeRegistry, expected: &str, run_asan: bool, crashes: bool) {
         let module = ir::lower(prog, reg);
         ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
         let c_src = emit_c(&module, reg);
@@ -15740,7 +15741,7 @@ ok-value-long
         // Mode 1: Default fast headerless size-class allocator at -O3
         let bin_fast = std::env::temp_dir().join(format!("kraken_rec_fast_{}_{id}", std::process::id()));
         let cc1 = Command::new("clang")
-            .args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O3", "-o"])
+            .args(["-std=c11", "-fexceptions", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O3", "-o"])
             .arg(&bin_fast)
             .arg(&c_path)
             .arg("-lm")
@@ -15754,7 +15755,7 @@ ok-value-long
         let run1 = Command::new(&bin_fast).output().expect("fast binary failed");
         let _ = fs::remove_file(&bin_fast);
         assert!(
-            run1.status.success(),
+            run1.status.success() != crashes,
             "fast mode runtime failed:\n{}",
             String::from_utf8_lossy(&run1.stderr)
         );
@@ -15765,6 +15766,7 @@ ok-value-long
         let cc2 = Command::new("clang")
             .args([
                 "-std=c11",
+                "-fexceptions",
                 "-fwrapv",
                 "-Wall",
                 "-Wextra",
@@ -15786,7 +15788,7 @@ ok-value-long
         let run2 = Command::new(&bin_chk).output().expect("check-size binary failed");
         let _ = fs::remove_file(&bin_chk);
         assert!(
-            run2.status.success(),
+            run2.status.success() != crashes,
             "KR_CHECK_ALLOC_SIZE runtime failed:\n{}",
             String::from_utf8_lossy(&run2.stderr)
         );
@@ -15836,7 +15838,7 @@ ok-value-long
             let _ = fs::remove_dir_all(format!("{}.dSYM", bin_plain.display()));
             let stderr3 = String::from_utf8_lossy(&run3.stderr);
             assert!(
-                run3.status.success() && !stderr3.contains("LEAKED"),
+                run3.status.success() != crashes && !stderr3.contains("LEAKED") && !stderr3.contains("runtime error"),
                 "KR_PLAIN_MALLOC+ASan/leak failure:\nstderr: {stderr3}"
             );
             assert_eq!(
