@@ -528,6 +528,7 @@ fn commits_made_by_hand() {
     for (script, message) in [
         (format!("src=$(tree 100644 c.kr $code 100644 'x\ny/b.kr' $other){top}"), "a library can't have the name `x\\ny`"),
         (format!("src=$(tree 100644 c.kr $code 100644 'C.kr/b.kr' $other){top}"), "a library can't have both `C.kr` and `c.kr`"),
+        (format!("src=$(tree 100644 Names/b.kr $code 100644 c.kr $code 100644 names/b.kr $other){top}"), "a library can't have both `Names` and `names`"),
         (format!("src=$(tree 100644 c.kr $code 100644 'c.kr/b.kr' $other){top}"), "a library can't have both `c.kr` and `c.kr`"),
         (format!("src=$(tree 100644 c.kr $code 100644 c.kr $other){top}"), "it has `src/c.kr` twice"),
         ("src=$(tree 100644 c.kr $code); more=$(tree 100644 d.kr $other); all=$(tree 100644 kraken.toml $toml 40000 src $src 40000 src $more)".to_string(), "it has `src` twice"),
