@@ -1,3 +1,5 @@
+import { show, show_item, shown } from "std/traits"
+
 /// A map that keeps its keys in order, from small to large.
 ///
 /// Keys can be of any type that has `<`: numbers, `char`, `str` and `&str`. A `nan` key comes last.
@@ -229,6 +231,23 @@ pub struct BTreeMap[K, V] {
             if *mine.key != *theirs.key || *mine.value != *theirs.value { return false }
         }
         return true
+    }
+}
+
+/// Shows a map in the order of its keys: `{1: "a", 2: "b"}`.
+impl Debug for BTreeMap[K, V] {
+    fn string(&self) -> str {
+        show("{")
+        let mut is_first = true
+        for e in self.iter() {
+            if !is_first { show(", ") }
+            is_first = false
+            show_item(e.key)
+            show(": ")
+            show_item(e.value)
+        }
+        show("}")
+        return shown()
     }
 }
 
