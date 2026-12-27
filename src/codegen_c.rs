@@ -35,7 +35,7 @@ use crate::runtime::{
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
 use crate::types::{
-    ConstVal, FloatType, FnType, IntType, ItemsOp, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
+    CLayout, ConstVal, FloatType, FnType, IntType, ItemsOp, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
     is_shown_in_steps, is_view,
 };
 
@@ -70,6 +70,17 @@ fn head_type(align: usize, width: usize) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// A pointer to a `bool` in a struct of C, where C can have written any number. Another task can read it at the same time.
+const C_BOOL: &str = "#ifndef KR_C_BOOL
+#define KR_C_BOOL
+KR_UNUSED static inline bool* kr_c_bool(const uint8_t* at) {
+    uint8_t* p = (uint8_t*)(uintptr_t)at;
+    if (__atomic_load_n(p, __ATOMIC_RELAXED) > 1) __atomic_store_n(p, 1, __ATOMIC_RELAXED);
+    return (bool*)p;
+}
+#endif
+";
 
 /// In C, that the first byte of `head` is the lowest one.
 const HEAD_ORDER: &str =
@@ -2114,8 +2125,10 @@ impl<'a> CGenerator<'a> {
                 }
                 let layout = match ty {
                     Type::Enum(name) => self.layout_of_enum(name),
-                    Type::Struct(name) => match self.structs_by_name.get(name) {
-                        Some(s) if !s.fields.is_empty() => {
+                    Type::Struct(name) => match (self.registry.c_layouts.get(name), self.structs_by_name.get(name)) {
+                        // C can write any bytes into it, so none of its values is free.
+                        (Some(c), _) => Layout::full(c.size, c.align),
+                        (None, Some(s)) if !s.fields.is_empty() => {
                             self.layout_of_fields(&s.fields, None, 0, &|i| format!(".f_{}", s.fields[i].0))
                         }
                         _ => number(1),
@@ -2539,7 +2552,9 @@ impl<'a> CGenerator<'a> {
             ValueDefKey::Struct(n) => {
                 if let Some(&s) = self.structs_by_name.get(n) {
                     writeln!(self.out, "struct {} {{", c_type_name("KrS", &s.name)).unwrap();
-                    if s.fields.is_empty() {
+                    if let Some(layout) = self.registry.c_layouts.get(n) {
+                        self.emit_c_fields(s, layout);
+                    } else if s.fields.is_empty() {
                         writeln!(self.out, "    uint8_t _dummy;").unwrap();
                     } else {
                         for (_, (fname, fty)) in self.order_in_memory(&s.fields, None) {
@@ -2547,6 +2562,9 @@ impl<'a> CGenerator<'a> {
                         }
                     }
                     writeln!(self.out, "}};").unwrap();
+                    if let Some(layout) = self.registry.c_layouts.get(n) {
+                        self.emit_c_places(s, layout);
+                    }
                 }
             }
             ValueDefKey::Enum(n) => {
@@ -2680,6 +2698,48 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
         }
+    }
+
+    /// The fields of a struct of C, in the places that they have there.
+    fn emit_c_fields(&mut self, s: &IrStruct, layout: &CLayout) {
+        let mut order: Vec<_> = s.fields.iter().zip(&layout.fields).collect();
+        order.sort_by_key(|(_, place)| place.at);
+        let mut align = match order.iter().all(|(_, place)| place.align < layout.align) {
+            true => format!("_Alignas({}) ", layout.align),
+            false => String::new(),
+        };
+        let mut end = 0usize;
+        for (i, ((name, ty), place)) in order.into_iter().enumerate() {
+            if end.next_multiple_of(place.align) < place.at {
+                writeln!(self.out, "    {align}uint8_t gap{i}[{}];", place.at - end).unwrap();
+                align.clear();
+            }
+            // C can write any number there. Reading it into a `bool` makes that 0 or 1.
+            let ty = if *ty == Type::Bool { "uint8_t".to_string() } else { self.c_type(ty) };
+            writeln!(self.out, "    {align}{ty} f_{name};").unwrap();
+            align.clear();
+            end = place.at + place.size;
+        }
+    }
+
+    /// Stops clang if a struct isn't as C has it.
+    fn emit_c_places(&mut self, s: &IrStruct, layout: &CLayout) {
+        let name = c_type_name("KrS", &s.name);
+        write!(self.out, "_Static_assert(sizeof(struct {name}) == {}", layout.size).unwrap();
+        write!(self.out, " && _Alignof(struct {name}) == {}", layout.align).unwrap();
+        for ((field, _), place) in s.fields.iter().zip(&layout.fields) {
+            write!(self.out, " && offsetof(struct {name}, f_{field}) == {}", place.at).unwrap();
+        }
+        writeln!(self.out, ", \"the same places as in C\");").unwrap();
+        if s.fields.iter().any(|(_, ty)| *ty == Type::Bool) {
+            self.out.push_str(C_BOOL);
+        }
+    }
+
+    /// Whether this is a `bool` in a struct of C, where it can be any number.
+    fn is_c_bool(&self, struct_name: &str, field: &str) -> bool {
+        self.registry.c_layouts.contains_key(struct_name)
+            && self.structs_by_name.get(struct_name).is_some_and(|s| s.fields.contains(&(field.to_string(), Type::Bool)))
     }
 
     // -------------------------------------------------------------------------
@@ -6471,11 +6531,12 @@ impl<'a> CGenerator<'a> {
                         writeln!(self.out, "    (void)a; (void)b; return true;").unwrap();
                     } else {
                         for (fname, fty) in &s.fields {
-                            let eq = self.emit_eq_expr(
-                                fty,
-                                &format!("{a}.f_{fname}"),
-                                &format!("{b}.f_{fname}"),
-                            );
+                            let is_c_bool = self.is_c_bool(name, fname);
+                            let of = |value: &str| match is_c_bool {
+                                true => format!("({value}.f_{fname} != 0)"),
+                                false => format!("{value}.f_{fname}"),
+                            };
+                            let eq = self.emit_eq_expr(fty, &of(a), &of(b));
                             writeln!(self.out, "    if (!({eq})) return false;").unwrap();
                         }
                         writeln!(self.out, "    return true;").unwrap();
@@ -8161,6 +8222,9 @@ impl<'a> CGenerator<'a> {
                     // A `&mut` parameter is `restrict` in C, and a pointer to it isn't.
                     (to, IrPlace::Local(id)) if matches!(self.local_type(*id), Type::Ref { mutable: true, .. }) => {
                         format!("({})&({})", self.c_type(to), self.emit_place(place, *mutable))
+                    }
+                    (_, IrPlace::Field { struct_name, field_name, .. }) if self.is_c_bool(struct_name, field_name) => {
+                        format!("kr_c_bool(&({}))", self.emit_place(place, *mutable))
                     }
                     _ => format!("&({})", self.emit_place(place, *mutable)),
                 };

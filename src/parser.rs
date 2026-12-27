@@ -801,12 +801,18 @@ impl<'a> Parser<'a> {
         let mut fields = Vec::new();
         let mut end = name.span;
         if matches!(self.peek_kind(), TokenKind::LBrace) {
-            let open = self.bump().span;
+            self.bump();
             c.has_fields = true;
             self.parse_c_fields(&mut fields, &mut c)?;
             end = self.expect(&TokenKind::RBrace, "`}`")?.span;
-            let help = format!("write only `struct {}`, and read its fields with a small C function", name.name);
-            self.error_with_help("a struct of C can't have fields here yet", open, help);
+            if c.is_union || c.more.is_some() {
+                let help = format!("write only `struct {}`, and read its fields with a small C function", name.name);
+                let what = if c.is_union { "a `union` can't be declared here yet" } else { "`..` can't be used here yet" };
+                self.error_with_help(what, c.more.filter(|_| !c.is_union).unwrap_or(start), help);
+            } else if fields.is_empty() {
+                let help = format!("write only `struct {}` if the program doesn't need its fields", name.name);
+                self.error_with_help("a struct of C needs a field between `{` and `}`", start.merge(end), help);
+            }
         }
         Ok(StructDecl {
             is_pub: false,
@@ -2352,7 +2358,8 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Dot if 35 >= min_bp => {
                     self.bump();
-                    let field = self.expect_ident("field or method name")?;
+                    // Only a struct of C can have a field with a name such as `in`.
+                    let field = self.expect_c_name("field or method name")?;
                     lhs_h += 1;
                     self.check_expr_height(lhs_h)?;
                     let span = lhs.span.merge(field.span);
@@ -2370,7 +2377,7 @@ impl<'a> Parser<'a> {
                 {
                     self.bump(); // consume Newline
                     self.bump(); // consume Dot
-                    let field = self.expect_ident("field or method name")?;
+                    let field = self.expect_c_name("field or method name")?;
                     lhs_h += 1;
                     self.check_expr_height(lhs_h)?;
                     let span = lhs.span.merge(field.span);
@@ -2847,10 +2854,9 @@ impl<'a> Parser<'a> {
         let mut max_h = callee_h;
 
         while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-            let arg = if matches!(self.peek_kind(), TokenKind::Ident(_))
-                && matches!(self.peek_at(1).kind, TokenKind::Colon)
-            {
-                let name = self.expect_ident("argument name")?;
+            let is_name = matches!(self.peek_kind(), TokenKind::Ident(_)) || self.peek_kind().word().is_some();
+            let arg = if is_name && matches!(self.peek_at(1).kind, TokenKind::Colon) {
+                let name = self.expect_c_name("argument name")?;
                 self.expect(&TokenKind::Colon, "`:`")?;
                 let value = self.parse_expr()?;
                 max_h = max_h.max(self.expr_height);

@@ -6,6 +6,7 @@
 
 mod ask;
 mod compare;
+mod layouts;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

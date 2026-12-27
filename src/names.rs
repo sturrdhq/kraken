@@ -1024,6 +1024,15 @@ impl Names<'_> {
             }
             TypeKind::Fn(f) => return f.types().for_each(|t| self.check_shown(t, place)),
         };
+        if self.c_full(name) != REPORTED {
+            self.errors.push(
+                Diagnostic::error(format!("`{place}` is `pub`, but the struct of C `{name}` only exists in this file"), ty.span)
+                    .with_code("c-pointer-in-public")
+                    .with_primary_label("struct of C")
+                    .with_help("put it in a private field of a struct, and make the struct `pub`"),
+            );
+            return;
+        }
         if let Some(found) = self.items[self.module].get(name)
             && !found.is_pub
             && found.kind.is_type()

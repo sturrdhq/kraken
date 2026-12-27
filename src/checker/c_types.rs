@@ -16,7 +16,7 @@ fn c_pointer(ty: &Type) -> Option<(bool, &Type)> {
 }
 
 /// Numbers and `bool`, which are the same in Kraken and in C.
-fn is_plain(ty: &Type) -> bool {
+pub(super) fn is_plain(ty: &Type) -> bool {
     matches!(ty, Type::Int(int) if int.bits() <= 64) || matches!(ty, Type::Float(_) | Type::Bool)
 }
 
@@ -129,6 +129,9 @@ impl ProgramChecker<'_> {
                 Type::Optional(_) => "only a pointer can be `none` in C".to_string(),
                 Type::Void => "leave out the `->`".to_string(),
                 Type::Fn(_) => "C can't call functions of Kraken yet".to_string(),
+                Type::Struct(name) if self.registry.is_c_value(ty) => {
+                    format!("a function of C can't take or give the struct itself here yet, only a pointer such as `*{name}`")
+                }
                 Type::Struct(_) | Type::Enum(_) => {
                     "declare the struct in the `extern` block, and use a pointer to it".to_string()
                 }

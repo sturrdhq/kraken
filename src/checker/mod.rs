@@ -6,13 +6,14 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, ListOp, MAX_ARRAY_BYTES,
+    CLayout, Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, ListOp, MAX_ARRAY_BYTES,
     REPLACE, StructDef, TextOp, Type, TypeRegistry, VariantDef, has_unknown_ty, is_view, item_expected,
     pointee_expected,
 };
 
 mod answers;
 mod borrows;
+mod c_structs;
 mod c_types;
 mod closing;
 mod closures;

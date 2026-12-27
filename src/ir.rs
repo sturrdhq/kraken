@@ -929,7 +929,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
     for item in &program.items {
         match item {
             Item::Struct(s) => {
-                if let Some(def) = registry.structs.get(&s.name.name).filter(|_| s.c.is_none()) {
+                if let Some(def) = registry.structs.get(&s.name.name).filter(|_| s.c.as_ref().is_none_or(|c| c.has_fields)) {
                     structs.push(IrStruct {
                         name: def.name.clone(),
                         fields: def
