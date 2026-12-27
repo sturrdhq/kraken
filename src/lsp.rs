@@ -3963,6 +3963,9 @@ impl Doc {
     }
 
     fn completion(&self, pos: usize, snippets: bool) -> Json {
+        if let Some(items) = self.fields_for_json(pos) {
+            return items.into();
+        }
         if self.in_comment_or_text(pos) {
             return Vec::new().into();
         }
@@ -4044,6 +4047,44 @@ impl Doc {
             )
         };
         in_limit && names && starts
+    }
+
+    /// The fields that can be written here, if this is inside the quotes of a name in the list that `fields()`
+    /// of an `impl Codable` returns.
+    fn fields_for_json(&self, pos: usize) -> Option<Vec<Json>> {
+        let is_inside = |span: Span| span.start < pos && pos < span.end;
+        let mut all = self.analysis.json_fields.iter();
+        let &(owner, body) = all.find(|(_, body)| is_inside(*body))?;
+        let mut last = None;
+        let mut depth = 0;
+        let tokens = self.tokens.iter().filter(|t| t.kind != TokenKind::Newline);
+        for t in tokens.skip_while(|t| t.span.start < body.start).take_while(|t| t.span.end < pos) {
+            depth += match t.kind {
+                TokenKind::LBracket | TokenKind::LParen => 1,
+                TokenKind::RBracket | TokenKind::RParen => -1,
+                _ => 0,
+            };
+            last = Some(t);
+        }
+        // A text without its last quote is not a token.
+        let is_text = |t: &Token| matches!(t.kind, TokenKind::Str(_)) && is_inside(t.span);
+        let written = self.text.src[last?.span.end..pos].trim_start();
+        let is_open = written.strip_prefix('"').is_some_and(|name| name.chars().all(is_word));
+        if !is_open && !self.tokens.iter().any(is_text) {
+            return None;
+        }
+        if depth != 1 || !matches!(last?.kind, TokenKind::LBracket | TokenKind::Comma) {
+            return None;
+        }
+        // The one that is written here can stay.
+        let is_other = |span: &Span| {
+            let is_here = span.start <= pos && pos <= span.end;
+            body.start < span.start && span.end < body.end && !is_here
+        };
+        let is_there = |s: &Symbol| s.uses.iter().any(is_other);
+        let fields = self.analysis.members(owner).filter(|s| !is_there(s));
+        let shown = |s: &Symbol| item(&s.name, FIELD, &s.ty.to_string(), &self.doc_comment(s));
+        Some(fields.map(shown).collect())
     }
 
     /// The modules that can be written here, if this is inside the quotes of an import: one folder at
@@ -13594,6 +13635,11 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
             let found = hover(&format!("{}{more}", generic(body)));
             assert!(found.ends_with(want), "{body}: {found}");
         }
+        let default = "fn read[T = [int]](n: T?) -> T { return n else read(none) }\nfn main() {\n    BODY\n}\n";
+        let shown = |body: &str| hover(&default.replace("BODY", body));
+        assert!(shown("let |a = read(none)").contains("let a: [int]"));
+        assert!(shown("let a = re|ad(none)").contains("fn read[T = [int]](n: T?) -> T"));
+        assert!(shown("let a: str = re|ad(none)").ends_with("`T` is `str`."));
         // Inside the type itself, "`A` is `A`" says nothing, but "`A` is `B`" does.
         let again = hover(&GENERIC.replace("self.flip()", "self.fl|ip()"));
         assert!(again.ends_with("-> Pair[B, A]\n```"), "{again}");
@@ -14137,6 +14183,50 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
         }
     }
 
+    /// The names in `fields()` of an `impl Codable` are the fields, for everything the editor does.
+    #[test]
+    fn the_names_in_the_list_for_json() {
+        let cache = Folder::new("json-fields");
+        let top = "import { Codable, Field } from \"std/json\"\n\n/// Somebody.\nstruct User {\n    /// The number.\n    id: int\n    name: str\n    age: int\n}\n\n";
+        let rest = "\n\nfn main() { print(User(id: 1, name: str(\"id\"), age: 2).id) }\n";
+        let with = |list: &str| {
+            let function = format!("fn fields() -> [&str: [Field]] {{\n        return {list}\n    }}");
+            format!("{top}impl Codable for User {{\n    {function}\n}}{rest}")
+        };
+        let files = |src: &str| with_library(&cache, &[("main.kr", src)]);
+
+        let src = with("[\"id\": [Field.Name(\"id\")], \"name\": []]");
+        let reply = ask_in(&mut files(&src), "main.kr", ("return [\"", "id"), "rename", &[("newName", "key")]);
+        let after = changed(&src, reply.get("result").get("changes").get(&uri("main.kr")));
+        let want = with("[\"key\": [Field.Name(\"id\")], \"name\": []]");
+        let want = want.replace("    id: int", "    key: int").replace("User(id:", "User(key:");
+        assert_eq!(after, want.replace(").id)", ").key)"));
+
+        // The declaration, the list, `User(id: 1` and `.id`.
+        let reply = ask_in(&mut files(&src), "main.kr", ("    ", "id: int"), "references", &[]);
+        assert_eq!(reply.get("result").as_arr().len(), 4);
+        let reply = ask_in(&mut files(&src), "main.kr", ("return [\"", "id"), "hover", &[]);
+        let text = reply.get("result").get("contents").get("value").clone();
+        assert!(text.as_str().unwrap_or_default().contains("The number."), "{text}");
+
+        // What isn't there yet, also if the line isn't finished.
+        for (list, at, want) in [
+            ("[\"\"]", "return [\"", &["id", "name", "age"][..]),
+            ("[\"id\": [], \"\": []]", "[], \"", &["name", "age"]),
+            ("[\"id\": [], \"na", "[], \"na", &["name", "age"]),
+            ("[\"id\": [], \"name\": []]", "return [\"i", &["id", "age"]),
+            ("[\"id\": [Field.Name(\"\")]]", "Name(\"", &[]),
+            ("[\"id\": [\"\"]]", "[\"id\": [\"", &[]),
+            ("[\"id\": \"\"]", "[\"id\": \"", &[]),
+        ] {
+            let src = with(list);
+            let reply = ask_in(&mut files(&src), "main.kr", (at, ""), "completion", &[]);
+            let found: Vec<_> = reply.get("result").as_arr().iter().map(|i| i.get("label").to_string()).collect();
+            let want: Vec<_> = want.iter().map(|name| format!("\"{name}\"")).collect();
+            assert_eq!(found, want, "{list}");
+        }
+    }
+
     /// The type, the length and the modifiers of everything that has a colour.
     fn marks_in(src: &str) -> Vec<(String, usize, usize)> {
         let reply = ask(&format!("|{src}"), "semanticTokens/full", Vec::new());
@@ -14593,7 +14683,8 @@ fn main() {
                 let Some(item_name) = public_name(item) else {
                     continue;
                 };
-                if !matches!(item, Item::Const(_)) && !matches!(item, Item::Enum(_)) {
+                // Nobody can call the others.
+                if !matches!(item, Item::Const(_) | Item::Enum(_) | Item::Trait(_)) {
                     add("", &format!("{name}."), item_name);
                 }
                 let given = match item {

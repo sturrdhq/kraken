@@ -8,6 +8,7 @@
 //! finds mistakes in code that nobody uses yet, and a missing `from` before a caller runs into it.
 
 use super::*;
+use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::stmts::is_assignable;
 use crate::names::is_std;
@@ -29,6 +30,8 @@ const DEEP: usize = 4;
 /// has an end, but far too many versions. One with 300 types, each of them in two collections and sorted,
 /// gets to 15 MB.
 pub(super) const MAX_WRITTEN: usize = 200_000_000;
+/// Where the places in code start that the compiler makes. No program is that long.
+const MADE_CODE: usize = 1 << 40;
 /// What a version needs besides its code, for its signature and its places in the lists.
 const VERSION_SIZE: usize = 500;
 /// What `sync.catch_panic` is for a function without a result.
@@ -141,6 +144,8 @@ pub(super) struct Findings {
     pub(super) moved_fields: HashSet<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
     pub(super) by_limit: HashMap<Span, String>,
+    /// JSON for types with private fields, in a version whose own module can't see them.
+    pub(super) private_in_json: Vec<PrivateInJson>,
 }
 
 // =============================================================================
@@ -300,6 +305,19 @@ impl Rewrite for Substitute<'_> {
             && let Some(actual) = self.0.get(name)
         {
             *ty = type_to_expr(actual, ty.span);
+        }
+    }
+}
+
+/// Gives the functions of the library their full names in the code that the compiler makes.
+struct OfLibrary;
+
+impl Rewrite for OfLibrary {
+    fn expr(&mut self, expr: &mut Expr) {
+        if let ExprKind::Ident(name) = &mut expr.kind
+            && let Some(full) = json::of_library(name)
+        {
+            *name = full;
         }
     }
 }
@@ -722,6 +740,16 @@ pub(super) fn not_generic(name: &str) -> String {
     format!("`{name}` is not generic and takes no type arguments")
 }
 
+/// What a call stands before.
+#[derive(Clone, Copy, PartialEq)]
+enum Before {
+    Nothing,
+    TryOrElse,
+    /// An `else` without a name, after a call that can fail. If the result were an optional too, the `else` could be for
+    /// both, so that is always an error.
+    OnlyElse,
+}
+
 /// The part of `expected` that a result of type `written` fills. A `Box[T]` can go where a
 /// `Box[u8]?` is wanted, so the `Box[u8]` is what tells the `T`. A plain `T` can be the whole type.
 fn inside_optional<'t>(written: &TypeExpr, mut expected: &'t Type) -> &'t Type {
@@ -845,6 +873,21 @@ impl<'p> ProgramChecker<'p> {
                     .with_code("type-parameter-twice")
                     .with_label(first.span, "first declared here");
                 self.report(found);
+            }
+        }
+    }
+
+    /// Reports a default that uses a type parameter, or a type that doesn't exist.
+    pub(super) fn check_type_defaults(&mut self, f: &FnDecl, outer: &[Ident]) {
+        for (_, ty) in &f.type_defaults {
+            let is_param = |name: &str| f.type_params.iter().chain(outer).any(|p| p.name == name);
+            if mentions(ty, &is_param) {
+                let found = Diagnostic::error("a default can't use a type parameter", ty.span)
+                    .with_code("type-parameter-default")
+                    .with_help("write a type that doesn't depend on the call, such as `int`");
+                self.report(found);
+            } else {
+                self.resolve_value_type(ty);
             }
         }
     }
@@ -1089,6 +1132,11 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         self.registry.written_from.insert(key.clone(), template.to_string());
+        let mut env = env;
+        if let Some(made) = Made::of(template).filter(|_| !self.alone) {
+            self.make_body(made, &mut decl, &mut env);
+            self.registry.made.insert(key.clone());
+        }
         let mut r = Substitute(&env);
         for p in &mut decl.params {
             walk_type(&mut p.ty, &mut r);
@@ -1119,6 +1167,19 @@ impl<'p> ProgramChecker<'p> {
             found: self.in_versions.split_off(before),
         };
         self.waiting.insert(key, version);
+    }
+
+    /// Writes the body of a function of the library that is different for each type.
+    fn make_body(&mut self, made: Made, decl: &mut FnDecl, env: &mut HashMap<String, Type>) {
+        let ty = env.values().next().expect("it has one type parameter").clone();
+        let start = MADE_CODE + self.made_code;
+        let Some((mut body, types, len)) = json::body(&self.registry, made, &ty, start) else {
+            return;
+        };
+        self.made_code += len;
+        walk_block(&mut body, &mut OfLibrary);
+        decl.body = body;
+        env.extend(types);
     }
 
     fn write_out(&mut self, need: Need) {
@@ -1292,6 +1353,7 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         self.registry.pointer_sites.extend(findings.open_sites);
+        self.private_in_json.extend(findings.private_in_json.into_iter().map(|p| (caller.to_string(), p)));
         self.types_in_brackets.extend(findings.types_in_brackets);
         let mut calls: Vec<(Span, String)> = findings.calls.into_iter().collect();
         calls.sort_by_key(|(span, _)| span.start);
@@ -1345,7 +1407,8 @@ impl<'p> ProgramChecker<'p> {
         let versions: Vec<Item> = functions.drain(ordinary..).map(Item::Fn).collect();
         let mut functions: HashMap<String, FnDecl> = functions.into_iter().map(|f| (f.key(), f)).collect();
         let (mut found, in_versions) = (std::mem::take(&mut self.diagnostics), std::mem::take(&mut self.in_versions));
-        let calls = std::mem::take(&mut self.calls);
+        let mut calls = std::mem::take(&mut self.calls);
+        found.extend(self.check_private_in_json(program, &mut calls));
         self.add_version_mistakes(&mut found, in_versions, calls);
         self.diagnostics = found;
         if !self.diagnostics.is_empty() || self.over_limit.is_some() {
@@ -1870,9 +1933,10 @@ impl<'a> FnChecker<'a> {
     /// the expected type. In `let b: Box[Node?] = Box(v: node)`, where the field is a `T?` and `node`
     /// is a `Node?`, that tells `T` is `Node?` and not `Node`.
     ///
-    /// `before_else` is for a call before `try` or `else`. The expected type is only what is left after them, so
-    /// the result can also be an optional of it. And it only counts if the arguments don't tell the types, or tell
-    /// something that doesn't fit: in `let x: int? = same(5) else 0`, `T` is `int`.
+    /// Before `try` or `else`, the expected type is only what is left after them, so the result can also be an
+    /// optional of it. And it only counts if the arguments don't tell the types, or tell something that doesn't
+    /// fit: in `let x: int? = same(5) else 0`, `T` is `int`. `Before::OnlyElse` leaves no optional, so in
+    /// `let user: User? = json.parse(text) else { return none }`, `T` is `User`.
     fn solve_for_result(
         &mut self,
         params: &[String],
@@ -1880,7 +1944,7 @@ impl<'a> FnChecker<'a> {
         args: &[(&TypeExpr, &'a Expr)],
         result: Option<&TypeExpr>,
         expected: Option<&Type>,
-        before_else: bool,
+        before: Before,
     ) {
         let known = found.clone();
         let (Some(result), Some(expected)) = (result, expected) else {
@@ -1889,12 +1953,12 @@ impl<'a> FnChecker<'a> {
         };
         let fits = |me: &Self, found: &HashMap<String, Type>| {
             let ty = match me.filled_in(result, found) {
-                Some(Type::Optional(inner)) if before_else => Some(*inner),
+                Some(Type::Optional(inner)) if before != Before::Nothing => Some(*inner),
                 ty => ty,
             };
             ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty))
         };
-        if before_else {
+        if before != Before::Nothing {
             let guessed = self.guessed;
             self.solve(params, found, args, None, None);
             if params.iter().all(|p| found.contains_key(p)) && fits(self, found) {
@@ -1902,6 +1966,13 @@ impl<'a> FnChecker<'a> {
             }
             self.guessed = guessed;
             *found = known.clone();
+        }
+        let mut expected = expected;
+        if before == Before::OnlyElse
+            && let Type::Optional(inner) = expected
+            && !matches!(**inner, Type::Optional(_))
+        {
+            expected = inner;
         }
         self.solve(params, found, args, Some(result), Some(expected));
         if fits(self, found) {
@@ -1919,6 +1990,15 @@ impl<'a> FnChecker<'a> {
         });
         if args_fit && fits(self, &other) && params.iter().all(|p| other.contains_key(p)) {
             *found = other;
+        }
+    }
+
+    /// What follows the call with this name.
+    fn what_follows(&self, name: Span, can_fail: bool) -> Before {
+        match self.call_before_else {
+            Some((call, true)) if call == name && can_fail => Before::OnlyElse,
+            Some((call, _)) if call == name => Before::TryOrElse,
+            _ => Before::Nothing,
         }
     }
 
@@ -2159,6 +2239,7 @@ impl<'a> FnChecker<'a> {
         };
         let mut all = params.clone();
         let mut result = Some(&itself);
+        let mut can_fail = false;
         let written: Vec<(&TypeExpr, &'a Expr)> = match (item, member) {
             (Item::Struct(s), None) => {
                 let field = |(i, a): (usize, &'a CallArg)| {
@@ -2194,6 +2275,7 @@ impl<'a> FnChecker<'a> {
                     }
                     all.extend(t.decl.type_params.iter().map(|p| p.name.clone()));
                     result = t.decl.return_type.as_ref();
+                    can_fail = t.decl.error_type.is_some();
                     t.decl
                         .params
                         .iter()
@@ -2213,8 +2295,8 @@ impl<'a> FnChecker<'a> {
             _ => Vec::new(),
         };
         let mut found = HashMap::new();
-        let before_else = member.is_some_and(|m| self.call_before_else == Some(m.span));
-        self.solve_for_result(&all, &mut found, &written, result, expected, before_else);
+        let before = member.map_or(Before::Nothing, |m| self.what_follows(m.span, can_fail));
+        self.solve_for_result(&all, &mut found, &written, result, expected, before);
         let types = self.all_found(template, &params, &found, args, site)?;
         // If the type is written somewhere, such as after `let s:`, it was checked there.
         let is_written =
@@ -2279,8 +2361,12 @@ impl<'a> FnChecker<'a> {
                 .zip(args)
                 .map(|(p, a)| (&p.ty, &a.value))
                 .collect();
-            let before_else = self.call_before_else == Some(name.span);
-            self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected, before_else);
+            let before = self.what_follows(name.span, t.decl.error_type.is_some());
+            self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected, before);
+            if !self.add_defaults(t, &mut found) {
+                self.check_args(args);
+                return None;
+            }
             self.all_found(&name.name, &own, &found, args, name.span)?
         };
         if !self.fits_limits_of_call(template, owner, &types, name.span) {
@@ -2292,6 +2378,28 @@ impl<'a> FnChecker<'a> {
             self.check_args(args);
         }
         sig
+    }
+
+    /// Fills in the types that nothing else decides: the `Json` in `fn parse[T = Json](...)`. False if a default that
+    /// is needed is wrong, which is reported where it is written.
+    fn add_defaults(&mut self, of: Template, found: &mut HashMap<String, Type>) -> bool {
+        for (i, ty) in &of.decl.type_defaults {
+            let param = &of.decl.type_params[*i].name;
+            if found.contains_key(param) {
+                continue;
+            }
+            let is_param = |name: &str| of.decl.type_params.iter().chain(of.owner_params).any(|p| p.name == name);
+            if mentions(ty, &is_param) {
+                return false;
+            }
+            let Some(mut types) = self.written_types(std::slice::from_ref(ty)) else {
+                return false;
+            };
+            found.extend(types.pop().map(|ty| (param.clone(), ty)));
+            // An expected type says more than this: in `let b: Box[User] = Box(item: try json.parse(text))`.
+            self.guessed = true;
+        }
+        true
     }
 
     /// Picks the version of a generic function or method that is meant by its name alone, and returns
@@ -2313,7 +2421,10 @@ impl<'a> FnChecker<'a> {
             }
             self.written_types(written)?
         } else {
-            let found = self.solve_from_type(t.decl, &own, expected);
+            let mut found = self.solve_from_type(t.decl, &own, expected);
+            if !self.add_defaults(t, &mut found) {
+                return None;
+            }
             self.all_found(&name.name, &own, &found, &[], name.span)?
         };
         if !self.fits_limits_of_call(template, owner, &types, name.span) {
@@ -2372,6 +2483,9 @@ impl<'a> FnChecker<'a> {
     /// Rejects values with borrows that a call gives to another task, or takes out of a lock, and a `&mut` inside
     /// `catch_panic`. `args` are the types that this version is for.
     fn check_what_leaves(&mut self, template: &str, args: &[Type], call: Span) {
+        if let Some(way) = Way::of(template) {
+            self.check_json(way, &args[0], call);
+        }
         match template {
             "std/sync::spawn1"
             | "std/sync::spawn2"
@@ -2413,6 +2527,32 @@ impl<'a> FnChecker<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Rejects a type that JSON has nothing for, and one with a field that is private here.
+    fn check_json(&mut self, way: Way, ty: &Type, call: Span) {
+        if let Some(problem) = json::problem(self.registry, ty, way) {
+            let mut found = Diagnostic::error(problem.message, call).with_code("no-json").with_some_help(problem.help);
+            if let Some((place, label)) = problem.label {
+                found = found.with_label(place, label);
+            }
+            self.report(found);
+            return;
+        }
+        for (owner, field) in json::private_fields(self.registry, ty, way) {
+            if self.registry.is_private(&self.fn_name, &owner, &field, false) {
+                let private = PrivateInJson { way, owner, field, call };
+                match self.kind {
+                    BodyKind::Ordinary => {
+                        // The next ones are often only parts of this one.
+                        self.report(private.error(self.registry, call));
+                        return;
+                    }
+                    BodyKind::Version => self.findings.private_in_json.push(private),
+                    BodyKind::Alone => {}
+                }
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 import { Docs } from "docs"
 import { Method, Request, Response, Router, Status, percent_encode, to_bytes, to_text } from "http"
-import { Json, Member } from "json"
+import { Json, Member } from "std/json"
 import "path"
 import { Values, fill } from "template"
 

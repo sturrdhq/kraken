@@ -51,19 +51,20 @@ impl<'a> FnChecker<'a> {
         self.check_expr_full(expr, None, true, true)
     }
 
-    /// Checks the value before `try` or `else`. If it is a generic call, that can need the type that is `expected`
-    /// after them to work out its own types. For anything else, it would be the wrong type.
-    fn check_before_else(&mut self, inner: &'a Expr, expected: Option<&Type>, as_place: bool) -> ExprInfo {
+    /// Checks the value before `else`, or before `try`, which has no `way`. If it is a generic call, that can need the
+    /// type that is `expected` after them to work out its own types. For anything else, it would be the wrong type.
+    fn check_before_else(&mut self, inner: &'a Expr, expected: Option<&Type>, way: Option<Unwrap>) -> ExprInfo {
         let around = self.call_before_else;
         let expected = expected.filter(|_| matches!(inner.kind, ExprKind::Call { .. } | ExprKind::Try(_)));
         if let ExprKind::Call { callee, .. } = &inner.kind {
             let callee = bracket_types(callee).map_or(&**callee, |(callee, _)| callee);
-            self.call_before_else = Some(match &callee.kind {
+            let name = match &callee.kind {
                 ExprKind::Field { field, .. } => field.span,
                 _ => callee.span,
-            });
+            };
+            self.call_before_else = Some((name, matches!(way, Some(Unwrap::Else { has_name: false }))));
         }
-        let info = self.check_expr_full(inner, expected, true, as_place);
+        let info = self.check_expr_full(inner, expected, true, way.is_some());
         self.call_before_else = around;
         info
     }
@@ -2296,7 +2297,7 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn check_try_expr(&mut self, inner: &'a Expr, expected: Option<&Type>, span: Span) -> ExprInfo {
-        let mut info = self.check_before_else(inner, expected, false);
+        let mut info = self.check_before_else(inner, expected, None);
         if info.ty.is_error() {
             return ExprInfo::error();
         }
@@ -2556,7 +2557,7 @@ impl<'a> FnChecker<'a> {
             }
         }
 
-        let mut info = self.check_before_else(inner, expected, true);
+        let mut info = self.check_before_else(inner, expected, Some(way));
         if info.ty.is_error() {
             return (ExprInfo::error(), None, false);
         }

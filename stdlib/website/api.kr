@@ -1,5 +1,5 @@
 import { Request, Response, Status } from "http"
-import { Json, Member, parse } from "json"
+import { Json, Member, parse } from "std/json"
 
 /// How large a program can be. `site/js/playground.js` has the same limits.
 fn most_bytes() -> usize { return 65536 }

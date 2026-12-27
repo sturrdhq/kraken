@@ -107,7 +107,7 @@ pub fn run(args: &[String]) {
             compile_errors += 1;
             continue;
         }
-        unused::remove_unused_std(&mut module);
+        unused::remove_unused_std(&mut module, &registry);
 
         let check_overflow = !opts.release;
         let c_parts = match c_code::build(&project, &registry, &module, opts.release) {

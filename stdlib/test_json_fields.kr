@@ -1,0 +1,529 @@
+// `fields()` of an `impl Codable`: other names in JSON, and fields that aren't always written.
+
+import { Codable, Field, Json } from "std/json"
+import "std/json"
+
+struct User {
+    id: int
+    password: str
+    nick: str?
+    tags: [str]
+    extra: Json
+    notes: str?
+    odd: bool
+}
+
+impl Codable for User {
+    fn fields() -> [&str: [Field]] {
+        return [
+            "id": [Field.Name("user_id")],
+            "password": [Field.Omit],
+            "nick": [Field.OmitNone],
+            "tags": [Field.OmitEmpty, Field.Name("tags of \"it\"\n")],
+            "extra": [json.Field.OmitEmpty],
+            "notes": [Field.OmitEmpty],
+        ]
+    }
+}
+
+/// Writes a value, and reads that again.
+fn show[T](made: &T) {
+    let text = json.stringify(made)
+    print(text)
+    let back: T = json.parse(&text) else err {
+        print("!", err.to_text())
+        return
+    }
+    let any: Json = json.parse(&text) else { return }
+    let pretty = json.pretty(made)
+    if json.stringify(&back) != text { print("! read back:", json.stringify(&back)) }
+    if any.to_pretty() != pretty { print("! pretty:", pretty) }
+}
+
+fn read[T](text: &str) {
+    let value: T = json.parse(text) else err {
+        print("!", err.to_text())
+        return
+    }
+    print(value)
+}
+
+fn each_flag() {
+    let full = User(
+        id: 5,
+        password: str("secret"),
+        nick: str("Al"),
+        tags: [str("x")],
+        extra: Json.Int(4),
+        notes: str("n"),
+        odd: true,
+    )
+    print(json.stringify(&full))
+    print(json.pretty(&full))
+    let empty = User(
+        id: 6,
+        password: str(""),
+        nick: none,
+        tags: [],
+        extra: Json.Null,
+        notes: str(""),
+        odd: false,
+    )
+    print(json.stringify(&empty))
+    print(json.pretty(&empty))
+    read[User]("{\"user_id\":6,\"odd\":false,\"password\":\"p\"}")
+    read[User](
+        "{\"password\":\"p\",\"odd\":false,\"nick\":null,\"notes\":\"\",\"user_id\":6,\"tags of \\\"it\\\"\\n\":[]}",
+    )
+    read[User]("{\"user_id\":6,\"odd\":false}")
+    read[User]("{\"password\":\"p\",\"odd\":false}")
+    read[User]("{\"id\":6,\"odd\":false,\"password\":\"p\"}")
+    read[User]("{\"user_id\":6,\"odd\":false,\"password\":\"p\",\"password\":\"q\"}")
+    read[User]("{\"user_id\":6,\"odd\":false,\"password\":\"p\",\"tags of \\\"it\\\"\\n\":null}")
+}
+
+// ---- where the commas go ----
+
+/// Any field can be the first one, or none.
+struct Loose { a: str, b: [int], c: int?, d: [str: int] }
+
+impl Codable for Loose {
+    fn fields() -> [&str: [Field]] {
+        return [
+            "a": [Field.OmitEmpty],
+            "b": [Field.OmitEmpty],
+            "c": [Field.OmitNone],
+            "d": [Field.OmitEmpty],
+        ]
+    }
+}
+
+/// One field is always there, with others around it.
+struct Middle { a: str, b: int?, id: int, c: [bool], d: str? }
+
+impl Codable for Middle {
+    fn fields() -> [&str: [Field]] {
+        return [
+            "a": [Field.OmitEmpty],
+            "b": [Field.OmitNone],
+            "c": [Field.OmitEmpty],
+            "d": [Field.OmitEmpty],
+        ]
+    }
+}
+
+/// Nothing is ever written.
+struct Nothing { a: int?, b: str }
+
+impl Codable for Nothing {
+    fn fields() -> [&str: [Field]] {
+        return ["a": [Field.Omit], "b": [Field.OmitEmpty, Field.Omit]]
+    }
+}
+
+fn commas() {
+    for i in 0..16 {
+        let a = i & 1 != 0 ? str("x") : str("")
+        let c = i & 4 != 0 ? 3 : none
+        show(&Loose(a: a, b: i & 2 != 0 ? [1, 2] : [], c: c, d: i & 8 != 0 ? [str("k"): 1] : [:]))
+    }
+    for i in 0..16 {
+        let a = i & 1 != 0 ? str("x") : str("")
+        let b = i & 2 != 0 ? 3 : none
+        let d = i & 8 != 0 ? str("d") : none
+        show(&Middle(a: a, b: b, id: i, c: i & 4 != 0 ? [true] : [], d: d))
+    }
+    show(&Nothing(a: 1, b: str("b")))
+    read[Nothing]("{\"a\":7,\"b\":\"b\"}")
+    read[[Nothing]]("[{},{\"b\":\"\"}]")
+}
+
+// ---- which values are empty ----
+
+struct Empties { a: Json, b: [[int]], c: str?, d: [int]?, e: Json?, f: int?, g: bool? }
+
+impl Codable for Empties {
+    fn fields() -> [&str: [Field]] {
+        return [
+            "a": [Field.OmitEmpty],
+            "b": [Field.OmitEmpty],
+            "c": [Field.OmitEmpty],
+            "d": [Field.OmitEmpty],
+            "e": [Field.OmitEmpty],
+            "f": [Field.OmitEmpty],
+            "g": [Field.OmitEmpty],
+        ]
+    }
+}
+
+/// Pointers can only be written.
+struct Views { s: &str, l: &[int], m: &[str: int], o: &str?, t: &str? }
+
+impl Codable for Views {
+    fn fields() -> [&str: [Field]] {
+        return [
+            "s": [Field.OmitEmpty],
+            "l": [Field.OmitEmpty],
+            "m": [Field.OmitEmpty],
+            "o": [Field.OmitEmpty],
+            "t": [Field.OmitNone, Field.Name("T")],
+        ]
+    }
+}
+
+/// Also a pointer to an optional, and an optional pointer to one.
+struct Far {
+    a: &(str?)
+    b: &([int]?)
+    c: (&(str?))?
+    d: &(int?)
+    e: (&(int?))?
+    f: &(&(str?))
+    g: &((&str)?)
+}
+
+impl Codable for Far {
+    fn fields() -> [&str: [Field]] {
+        return [
+            "a": [Field.OmitEmpty],
+            "b": [Field.OmitEmpty],
+            "c": [Field.OmitEmpty],
+            "d": [Field.OmitNone],
+            "e": [Field.OmitNone],
+            "f": [Field.OmitNone],
+            "g": [Field.OmitEmpty],
+        ]
+    }
+}
+
+fn far_values() {
+    let texts: [str?] = [none, str(""), str("t")]
+    let lists: [[int]?] = [none, [], [1, 2]]
+    let numbers: [int?] = [none, 0, 5]
+    let views: [&str?] = [none, "", "v"]
+    for i in 0..3 {
+        let text = &texts[i]
+        let number = &numbers[i]
+        show_far(&Far(a: text, b: &lists[i], c: text, d: number, e: number, f: &text, g: &views[i]))
+        show_far(&Far(a: text, b: &lists[2], c: none, d: number, e: none, f: &text, g: &views[i]))
+    }
+}
+
+fn show_far(value: &Far) {
+    let text = json.stringify(value)
+    print(text)
+    let any: Json = json.parse(&json.pretty(value)) else { return }
+    if json.stringify(&any) != text { print("pretty:", json.pretty(value)) }
+}
+
+fn empty_values() {
+    for text in ["null", "\"\"", "[]", "{}", "0", "false", "\"x\"", "[null]", "{\"\":0}"] {
+        let a: Json = json.parse(text) else { return }
+        show(&Empties(a: a.copy(), b: [], c: none, d: none, e: a, f: none, g: none))
+    }
+    show(&Empties(a: Json.Null, b: [[]], c: str(""), d: [], e: none, f: 0, g: false))
+    show(&Empties(a: Json.Null, b: [], c: str("c"), d: [0], e: none, f: 1, g: true))
+
+    let no_items: [int] = []
+    let items = [7]
+    let no_members: [str: int] = [:]
+    let members = [str("k"): 1]
+    print(json.stringify(&Views(s: "", l: &no_items, m: &no_members, o: "", t: "")))
+    print(json.stringify(&Views(s: "", l: &no_items, m: &no_members, o: none, t: none)))
+    print(json.stringify(&Views(s: "s", l: &items, m: &members, o: "o", t: "t")))
+}
+
+// ---- names ----
+
+struct Swapped { a: int, b: int, other: str }
+
+impl Codable for Swapped {
+    fn fields() -> [&str: [Field]] {
+        return ["a": [Field.Name("b")], "b": [Field.Name("a")], "other": [Field.Name("")]]
+    }
+}
+
+struct Names { a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int }
+
+impl Codable for Names {
+    fn fields() -> [&str: [Field]] {
+        return [
+            "a": [Field.Name("user-id")],
+            "b": [Field.Name("é")],
+            "c": [Field.Name("😀 {x} }}")],
+            "d": [Field.Name("\\")],
+            "e": [Field.Name("\"")],
+            "f": [Field.Name("\t\u{1}\u{7f}")],
+            "g": [Field.Name("userId")],
+            "h": [Field.Name("user_id")],
+            "i": [Field.Name("a b")],
+        ]
+    }
+}
+
+fn names() {
+    show(&Swapped(a: 1, b: 2, other: str("o")))
+    read[Swapped]("{\"a\":1,\"b\":2,\"\":\"o\"}")
+    let all = Names(a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10)
+    show(&all)
+    print(json.pretty(&all))
+    // In another order, and written in another way.
+    read[Names](
+        "{\"j\":10,\"a\\u0020b\":9,\"user_id\":8,\"userId\":7,\"\\u0009\\u0001\\u007F\":6,\"\\u0022\":5,\"\\u005c\":4,\"\\ud83d\\ude00 {x} }}\":3,\"\\u00e9\":2,\"user-id\":1}",
+    )
+    read[Names]("{\"j\":10,\"UserId\":7}")
+    read[Names]("{\"user-id\":1,\"é\":2,\"😀 {x} }}\":3,\"\\\\\":4}")
+    read[Names]("{\"user-id\":1,\"é\":2,\"é\":3}")
+}
+
+// ---- generic structs, and structs that contain themselves ----
+
+struct Box[T] {
+    item: T
+    count: int
+
+    fn fields() -> [&str: [Field]] {
+        return ["item": [Field.OmitEmpty], "count": [Field.Name("n")]]
+    }
+}
+
+// The function is in the struct itself.
+impl Codable for Box[T] {}
+
+struct Maybe[T] { item: T }
+
+impl Codable for Maybe[T] {
+    fn fields() -> [&str: [Field]] { return ["item": [Field.OmitNone]] }
+}
+
+struct Folder {
+    name: str
+    owner: [Folder]
+    inside: [Folder]
+    next: Folder?
+}
+
+impl Codable for Folder {
+    fn fields() -> [&str: [Field]] {
+        return [
+            "name": [Field.OmitEmpty],
+            "owner": [Field.Omit, Field.OmitEmpty],
+            "inside": [Field.OmitEmpty],
+            "next": [Field.OmitNone],
+        ]
+    }
+}
+
+fn folder(name: &str, inside: [Folder], next: Folder?) -> Folder {
+    let owner = Folder(name: str("root"), owner: [], inside: [], next: none)
+    return Folder(name: str(name), owner: [owner], inside: inside, next: next)
+}
+
+fn types() {
+    show(&Box(item: str(""), count: 1))
+    show(&Box(item: 0, count: 1))
+    show(&Box(item: [str("")], count: 1))
+    show(&Box(item: Box(item: [0; 0], count: 1), count: 1))
+    show(&Maybe(item: 1))
+    show(&Maybe[int?](item: none))
+    show(&Maybe[int?](item: 1))
+    show(&folder("a", [folder("", [], none), folder("b", [], folder("c", [], none))], none))
+    let mut deep = folder("", [], none)
+    for i in 1..100 {
+        deep = i % 3 == 0 ?
+            folder("", [], deep) :
+            folder(i % 2 == 0 ? "" : "x", [deep, folder("", [], none)], none)
+        let back: Json = json.parse(&json.stringify(&deep)) else {
+            print("! level", i)
+            break
+        }
+        if json.pretty(&deep) != back.to_pretty() { print("! pretty", i) }
+        if i > 60 { break }
+    }
+}
+
+// ---- what a message can show ----
+
+struct Inside { a: u8, c: char, l: [int; 2], m: [u8: str], o: Point? }
+
+struct Point { x: int }
+
+struct Secret { id: int, secret: Inside, words: [str: [str]]?, any: Json? }
+
+impl Codable for Secret {
+    fn fields() -> [&str: [Field]] {
+        return ["secret": [Field.Omit], "words": [Field.Omit], "any": [Field.Omit, Field.OmitEmpty]]
+    }
+}
+
+/// No message has `hidden` or 777 in it, except for the last ones.
+fn messages() {
+    let right = "\"id\":1,\"secret\":{\"a\":1,\"c\":\"c\",\"l\":[1,2],\"m\":{}}"
+    for inside in [
+        "777", "\"hidden\"", "{\"a\":777", "{\"a\":77.7", "{\"a\":1,\"a\":2", "{\"c\":\"hidden\"",
+        "{\"c\":true", "{\"l\":[777]", "{\"m\":{\"hidden\":\"\"}", "{\"m\":{\"5\":777}",
+        "{\"a\":1,\"c\":\"c\",\"l\":[1,2],\"m\":{},\"o\":{}", "hidden", "{\"a\":nul",
+        "{\"a\":\"hid\u{1}den\"", "{\"a\":1}", "null", "[777]",
+    ] { read[[Secret]](f"[{{{right},\"any\":[1]}},{{\"id\":1,\"secret\":{inside}}}]") }
+    read[Secret]("{\"id\":1,\"words\":{\"hidden\":[777]}}")
+    read[Secret]("{\"id\":1,\"words\":{\"hidden\":[],\"hidden\":[]}}")
+    read[Secret]("{\"id\":1,\"any\":[777,}")
+    read[Secret]("{\"id\":1}")
+    read[Secret]("{}")
+    read[Secret]("{\"id\":777,\"id\":1}")
+    read[Secret]("{\"id\":\"not hidden\"}")
+}
+
+// ---- a type without JSON, and a call of `fields()` ----
+
+struct Job { name: str, run: fn() -> int }
+
+impl Codable for Job {
+    fn fields() -> [&str: [Field]] { return ["run": [Field.Omit]] }
+}
+
+fn five() -> int { return 5 }
+
+fn main() {
+    each_flag()
+    commas()
+    empty_values()
+    far_values()
+    names()
+    types()
+    messages()
+    print(json.stringify(&Job(name: str("n"), run: five)))
+    print(User.fields()["password"])
+}
+
+//> {"user_id":5,"nick":"Al","tags of \"it\"\n":["x"],"extra":4,"notes":"n","odd":true}
+//> {
+//>   "user_id": 5,
+//>   "nick": "Al",
+//>   "tags of \"it\"\n": [
+//>     "x"
+//>   ],
+//>   "extra": 4,
+//>   "notes": "n",
+//>   "odd": true
+//> }
+//> {"user_id":6,"odd":false}
+//> {
+//>   "user_id": 6,
+//>   "odd": false
+//> }
+//> User(id: 6, password: "p", nick: none, tags: [], extra: Null, notes: none, odd: false)
+//> User(id: 6, password: "p", nick: none, tags: [], extra: Null, notes: "", odd: false)
+//> ! line 1, column 1: `password` is missing. Because of `Omit`, it is never written
+//> ! line 1, column 1: `user_id` is missing
+//> ! line 1, column 1: `user_id` is missing
+//> ! line 1, column 41: `password` is there twice
+//> ! ["tags of \"it\"\n"]: expected a list, found null (line 1, column 60)
+//> {}
+//> {"a":"x"}
+//> {"b":[1,2]}
+//> {"a":"x","b":[1,2]}
+//> {"c":3}
+//> {"a":"x","c":3}
+//> {"b":[1,2],"c":3}
+//> {"a":"x","b":[1,2],"c":3}
+//> {"d":{"k":1}}
+//> {"a":"x","d":{"k":1}}
+//> {"b":[1,2],"d":{"k":1}}
+//> {"a":"x","b":[1,2],"d":{"k":1}}
+//> {"c":3,"d":{"k":1}}
+//> {"a":"x","c":3,"d":{"k":1}}
+//> {"b":[1,2],"c":3,"d":{"k":1}}
+//> {"a":"x","b":[1,2],"c":3,"d":{"k":1}}
+//> {"id":0}
+//> {"a":"x","id":1}
+//> {"b":3,"id":2}
+//> {"a":"x","b":3,"id":3}
+//> {"id":4,"c":[true]}
+//> {"a":"x","id":5,"c":[true]}
+//> {"b":3,"id":6,"c":[true]}
+//> {"a":"x","b":3,"id":7,"c":[true]}
+//> {"id":8,"d":"d"}
+//> {"a":"x","id":9,"d":"d"}
+//> {"b":3,"id":10,"d":"d"}
+//> {"a":"x","b":3,"id":11,"d":"d"}
+//> {"id":12,"c":[true],"d":"d"}
+//> {"a":"x","id":13,"c":[true],"d":"d"}
+//> {"b":3,"id":14,"c":[true],"d":"d"}
+//> {"a":"x","b":3,"id":15,"c":[true],"d":"d"}
+//> {}
+//> Nothing(a: 7, b: "b")
+//> [Nothing(a: none, b: ""), Nothing(a: none, b: "")]
+//> {}
+//> {}
+//> {}
+//> {}
+//> {"a":0,"e":0}
+//> {"a":false,"e":false}
+//> {"a":"x","e":"x"}
+//> {"a":[null],"e":[null]}
+//> {"a":{"":0},"e":{"":0}}
+//> {"b":[[]],"f":0,"g":false}
+//> {"c":"c","d":[0],"f":1,"g":true}
+//> {"T":""}
+//> {}
+//> {"s":"s","l":[7],"m":{"k":1},"o":"o","T":"t"}
+//> {}
+//> {"b":[1,2]}
+//> {"d":0,"e":0,"f":""}
+//> {"b":[1,2],"d":0,"f":""}
+//> {"a":"t","b":[1,2],"c":"t","d":5,"e":5,"f":"t","g":"v"}
+//> {"a":"t","b":[1,2],"d":5,"f":"t","g":"v"}
+//> {"b":1,"a":2,"":"o"}
+//> Swapped(a: 2, b: 1, other: "o")
+//> {"user-id":1,"é":2,"😀 {x} }}":3,"\\":4,"\"":5,"\t\u0001":6,"userId":7,"user_id":8,"a b":9,"j":10}
+//> {
+//>   "user-id": 1,
+//>   "é": 2,
+//>   "😀 {x} }}": 3,
+//>   "\\": 4,
+//>   "\"": 5,
+//>   "\t\u0001": 6,
+//>   "userId": 7,
+//>   "user_id": 8,
+//>   "a b": 9,
+//>   "j": 10
+//> }
+//> Names(a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10)
+//> ! line 1, column 1: `user-id` is missing
+//> ! line 1, column 1: `\"` is missing
+//> ! line 1, column 20: `é` is there twice
+//> {"n":1}
+//> {"item":0,"n":1}
+//> {"item":[""],"n":1}
+//> {"item":{"item":[],"n":1},"n":1}
+//> {"item":1}
+//> {}
+//> {"item":1}
+//> {"name":"a","inside":[{},{"name":"b","next":{"name":"c"}}]}
+//> ! [1].secret: expected an object, found a number (line 1, column 80)
+//> ! [1].secret: expected an object, found text (line 1, column 80)
+//> ! [1].secret: this number doesn't fit in a u8, which goes from 0 to 255 (line 1, column 85)
+//> ! [1].secret: expected a whole number (line 1, column 85)
+//> ! [1].secret: a name is there twice (line 1, column 87)
+//> ! [1].secret: expected one character, found text (line 1, column 85)
+//> ! [1].secret: expected text, found `true` or `false` (line 1, column 85)
+//> ! [1].secret: expected a list of exactly 2 values (line 1, column 85)
+//> ! [1].secret: a name has to be a u8, which goes from 0 to 255 (line 1, column 86)
+//> ! [1].secret: expected text, found a number (line 1, column 90)
+//> ! [1].secret: `x` is missing (line 1, column 116)
+//> ! line 1, column 80: expected a value
+//> ! line 1, column 85: expected a value
+//> ! [1].secret: expected a number, found text (line 1, column 85)
+//> ! [1].secret: `c` is missing (line 1, column 80)
+//> ! [1].secret: expected an object, found `null` (line 1, column 80)
+//> ! [1].secret: expected an object, found a list (line 1, column 80)
+//> ! words: expected text, found a number (line 1, column 28)
+//> ! words: a name is there twice (line 1, column 30)
+//> ! line 1, column 20: expected a value
+//> ! line 1, column 1: `secret` is missing. Because of `Omit`, it is never written
+//> ! line 1, column 1: `id` is missing
+//> ! line 1, column 11: `id` is there twice
+//> ! id: expected a number, found "not hidden" (line 1, column 7)
+//> {"name":"n"}
+//> [Omit]

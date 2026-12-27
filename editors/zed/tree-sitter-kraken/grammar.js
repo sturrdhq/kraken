@@ -162,7 +162,7 @@ module.exports = grammar({
         seq(
           "fn",
           field("name", $.identifier),
-          optional($.type_parameters),
+          optional(alias($._type_parameters_with_defaults, $.type_parameters)),
           field("parameters", $.parameters),
           optional($._results),
         ),
@@ -184,6 +184,10 @@ module.exports = grammar({
 
     // The traits after `T` in `fn total[T: Shape + Debug](...)`.
     _limits: ($) => seq(":", $.named_type, repeat(seq("+", $.named_type))),
+
+    // `fn parse[T = Json]`: only a function can have a type for when nothing else decides it.
+    _type_parameters_with_defaults: ($) =>
+      seq("[", list(seq($.identifier, optional($._limits), optional(seq("=", field("default", $._type))))), "]"),
 
     parameters: ($) => seq("(", list(choice($.self_parameter, $.parameter)), ")"),
 

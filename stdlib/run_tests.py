@@ -691,11 +691,10 @@ def json_error(text):
             brackets.append(c)
             i, want = i + 1, "value or ]" if c == "[" else "name or }"
         elif c and c in "tfn":
-            for letter in {"t": "true", "f": "false", "n": "null"}[c]:
-                if text[i : i + 1] != letter:
-                    return i
-                i += 1
-            want = "end"
+            word = {"t": "true", "f": "false", "n": "null"}[c]
+            if not text.startswith(word, i):
+                return i
+            i, want = i + len(word), "end"
         else:
             end, complete = number_end(text, i)
             if not complete:
