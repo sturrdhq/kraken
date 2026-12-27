@@ -9,7 +9,7 @@ import { Delimiter, Table, parse } from "std/csv"
 
 fn main() {
     let mut table = Table.parse("name,note\nAda,\"likes, commas\"\n") else err {
-        print(err.to_text())
+        print(err)
         return
     }
     table.add(["Grace", "said \"hi\""]) else _ { return }
