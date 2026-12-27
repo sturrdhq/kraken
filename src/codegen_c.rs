@@ -23,6 +23,7 @@ use crate::ir::{
     IrEnum, IrFormatPart, IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm, IrVariant,
     LocalId,
 };
+use crate::kept_branches::kept_branches;
 use crate::parallel_build;
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H,
@@ -516,6 +517,7 @@ struct CGenerator<'a> {
     skipped_alias_defs: HashSet<LocalId>,
     /// The locals that say where a loop over a map is.
     map_loops: HashSet<LocalId>,
+    kept_branches: HashSet<BlockId>,
     /// When emitting an outlined `kr_loop_` helper, jumps to this block redirect to `_kr_loop_exit`.
     active_exit_bb: Option<BlockId>,
     /// Active struct-element register promotion for the block currently being emitted.
@@ -665,6 +667,7 @@ impl<'a> CGenerator<'a> {
             hoisted_bufs: HashMap::new(),
             skipped_alias_defs: HashSet::new(),
             map_loops: HashSet::new(),
+            kept_branches: HashSet::new(),
             active_exit_bb: None,
             active_struct_promo: None,
             active_scalar_promos: HashMap::new(),
@@ -6237,6 +6240,7 @@ impl<'a> CGenerator<'a> {
     fn emit_fn(&mut self, f: &'a IrFunction) {
         self.locals = &f.locals;
         self.map_loops = map_loops(f);
+        self.kept_branches = kept_branches(f);
         if self.try_emit_std_runtime_fn(f) {
             return;
         }
@@ -6801,6 +6805,9 @@ impl<'a> CGenerator<'a> {
     ) {
         self.folded_exprs.clear();
         self.const_ints.clear();
+        if self.kept_branches.contains(&bb.id) {
+            writeln!(self.out, "    KR_KEEP_BRANCH;").unwrap();
+        }
         let bb_foldable = fold_plan.foldable_insts.get(&bb.id);
 
         for (idx, inst) in bb.insts.iter().enumerate() {
@@ -12696,7 +12703,7 @@ fn analyze_fn_hoistable_params(f: &IrFunction) -> Vec<HoistEntry> {
     out
 }
 
-fn term_targets(term: &IrTerm, out: &mut Vec<BlockId>) {
+pub fn term_targets(term: &IrTerm, out: &mut Vec<BlockId>) {
     match term {
         IrTerm::Jump(t) => out.push(*t),
         IrTerm::Branch {

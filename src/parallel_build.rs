@@ -1072,9 +1072,12 @@ typedef unsigned __int128 kr_u128;
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
 #define KR_ALWAYS(c) do { if (!(c)) __builtin_unreachable(); } while (0)
 #define KR_NEVER __builtin_unreachable()
+/* Behind an `if`, so that it stays a branch and becomes no conditional move. */
+#define KR_KEEP_BRANCH __asm__ volatile("")
 #else
 #define KR_ALWAYS(c) ((void)0)
 #define KR_NEVER kr_fatal("unreachable")
+#define KR_KEEP_BRANCH ((void)0)
 #endif
 /* `(KrOpt_x){true, value}` where a `KrOpt_x` has no `is_some` would put `true` into the value. */
 #if defined(__clang__)
