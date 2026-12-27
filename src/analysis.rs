@@ -9056,7 +9056,7 @@ fn main() {
                 }
             }
         }
-        assert_eq!(checked, 1170);
+        assert_eq!(checked, 1521);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",
