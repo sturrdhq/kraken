@@ -52,6 +52,9 @@ pub struct Settings {
     pub frameworks: Vec<String>,
     /// The error for each part that only a Mac can build.
     pub only_on_a_mac: Vec<Diagnostic>,
+    /// Every entry that brings C code into the program, and where it is, for `kraken reach`: `the library sqlite3` and
+    /// `kraken.toml:7:9`.
+    pub entries: Vec<(String, String)>,
 }
 
 /// For every Objective-C file. With modules, clang writes into the object file which frameworks it uses, and the
@@ -190,11 +193,20 @@ fn flags(settings: &Settings, own_folder: Option<&Path>) -> Vec<String> {
     if cfg!(target_os = "linux") {
         flags.push("-fstack-clash-protection".to_string());
     }
-    for folder in own_folder.into_iter().chain(settings.include.iter().map(PathBuf::as_path)) {
-        let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
-        flags.push(format!("-I{}", folder.display()));
-    }
+    flags.extend(header_folders(settings, own_folder).map(|folder| format!("-I{}", folder.display())));
     flags
+}
+
+/// The folders where clang looks for a header first, in this order.
+fn header_folders<'a>(settings: &'a Settings, own_folder: Option<&'a Path>) -> impl Iterator<Item = &'a Path> {
+    let folders = own_folder.into_iter().chain(settings.include.iter().map(PathBuf::as_path));
+    folders.map(|folder| if folder.as_os_str().is_empty() { Path::new(".") } else { folder })
+}
+
+/// The file that clang takes for a header in `extern "C" from`, written in a file in `folder`. `None` if it comes from
+/// the system, or isn't there.
+pub fn header_file(header: &str, folder: &Path, settings: &Settings) -> Option<PathBuf> {
+    header_folders(settings, Some(folder)).map(|folder| folder.join(header)).find(|file| file.is_file())
 }
 
 fn build_source(source: &Path, settings: &Settings, release: bool) -> Result<PathBuf, Problem> {

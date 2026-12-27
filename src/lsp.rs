@@ -1076,7 +1076,7 @@ impl Server {
                 let places_in = |doc: &Doc, pos: usize| doc.places(pos, true).into_iter().map(|s| doc.location(s)).collect::<Vec<_>>();
                 let mut places = places_in(doc, pos);
                 for (user, at) in doc.files_next_to_library(pos, &self.open) {
-                    places.extend(places_in(&user, at));
+                    places.extend(at.map(|at| places_in(&user, at)).unwrap_or_default());
                 }
                 let mut seen = HashSet::new();
                 places.retain(|place| seen.insert(place.to_string()));
@@ -3104,8 +3104,9 @@ impl Doc {
     }
 
     /// The files next to `src` of this library that could use the name at this position, such as its examples. Each is a
-    /// program of its own, so it comes with the place of the declaration in there.
-    fn files_next_to_library(&self, pos: usize, open: &OpenFiles) -> Vec<(Doc, usize)> {
+    /// program of its own, so it comes with the place of the declaration in there. None if nobody can tell, because the
+    /// libraries of the project can't be used, and so not this one either.
+    fn files_next_to_library(&self, pos: usize, open: &OpenFiles) -> Vec<(Doc, Option<usize>)> {
         let is_library = self.project.as_ref().is_some_and(|project| project.own_name.is_some());
         let id = self.meaning_at(pos).filter(|_| is_library && self.reach_of(pos) == Reach::Program);
         let root = path_of(&self.text.uri).and_then(|path| project_folder(&path));
@@ -3134,7 +3135,10 @@ impl Doc {
                 };
                 let doc = Doc::open(&open.address(&path), text, open, Reach::Imports);
                 let there = doc.texts().find(|text| text.uri == declared.uri).map(|text| text.start);
-                found.extend(there.map(|start| (doc, start + symbol.span.start - declared.start)));
+                let place = there.map(|start| start + symbol.span.start - declared.start);
+                if place.is_some() || doc.project.as_ref().is_some_and(|project| project.library_problem.is_some()) {
+                    found.push((doc, place));
+                }
             }
         }
         // A file that another one imports comes first. So when something is in the way, the message names the right one.
@@ -3181,8 +3185,23 @@ impl Doc {
         ))
     }
 
+    /// What is wrong with the `kraken.toml` of the library that this file is in. Without it, the file stands alone, and
+    /// nobody knows which others belong to it.
+    fn broken_library(&self) -> Option<String> {
+        let project = self.project.as_ref().filter(|project| project.own_name.is_none())?;
+        let path = path_of(&self.text.uri)?;
+        let root = project_folder(&path).filter(|root| path.starts_with(root.join(manifest::SOURCES)))?;
+        // The files of a program are found from its `main.kr`.
+        let is_alone = !project.top.join("main.kr").is_file();
+        let problem = manifest::load(root.clone()).err().filter(|_| is_alone)?;
+        Some(problem.message().replace(&format!("{}/", root.display()), ""))
+    }
+
     /// Renames it in this program, and in the files next to a library. If one of them is in the way, nothing changes.
     fn rename_everywhere(&self, pos: usize, name: &str, open: &OpenFiles) -> Reply {
+        if let Some(why) = self.broken_library() {
+            return Err((-32803, format!("repair `{MANIFEST}` first, so every use can be found: {why}")));
+        }
         let mut files: Vec<(String, Vec<Json>)> = Vec::new();
         // Each reply has the files of the library in it, with the same changes.
         let mut add = |reply: &Json| {
@@ -3204,6 +3223,11 @@ impl Doc {
         for (user, at) in self.files_next_to_library(pos, open) {
             let path = path_of(&user.text.uri).unwrap_or_default();
             let root = project_folder(&path).unwrap_or_default();
+            let Some(at) = at else {
+                let problem = user.project.as_ref().and_then(|project| project.library_problem.as_ref());
+                let why = problem.map(|problem| problem.message().replace(&format!("{}/", root.display()), "")).unwrap_or_default();
+                return Err((-32803, format!("repair the libraries of this project first, so every use can be found: {why}")));
+            };
             let shown = path.strip_prefix(root).unwrap_or(&path).display();
             add(&user.rename(at, name, open).map_err(|(code, why)| (code, format!("{why} (in `{shown}`)")))?);
         }
@@ -11285,6 +11309,17 @@ test \"second\" {
         write("examples/more/m.kr", "import red from \"my_paint\"\nfn (");
         let refused = renamed(server, "src/p.kr", ("fn ", "red"), "green").unwrap_err();
         assert!(refused.starts_with("fix the syntax errors") && refused.contains("examples/"), "{refused}");
+        // Without its libraries, no example finds this one, and so nobody knows what it uses.
+        write("examples/more/m.kr", files[3].1);
+        write("kraken.toml", &format!("{toml}[dependencies]\nnames = {{ path = \"../nobody\" }}\n"));
+        let refused = renamed(server, "src/p.kr", ("fn ", "red"), "green").unwrap_err();
+        let start = "repair `kraken.toml` first, so every use can be found: kraken.toml:6:18: the folder `";
+        assert!(refused.starts_with(start) && refused.ends_with("/nobody` does not exist"), "{refused}");
+        write("kraken.toml", &format!("{toml}[dependencies]\nnames = {{ path = \"site\" }}\n"));
+        let refused = renamed(server, "src/p.kr", ("fn ", "red"), "green").unwrap_err();
+        assert!(refused.starts_with("repair the libraries of this project first, so every use can be found: ") && refused.contains("site"), "{refused}");
+        // Nothing else can use this one.
+        assert_eq!(renamed(server, "src/p.kr", ("fn ", "own"), "one"), Ok(want("own()", "one()")));
     }
 
     #[test]

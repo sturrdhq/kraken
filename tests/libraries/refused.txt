@@ -484,6 +484,17 @@ $ colors check
 ! cannot find default entry file `src/main.kr`
 ! For a library, add `kraken = "0.
 
+=== a_library_without_code
+--- my-colors/kraken.toml
+library my-colors
+--- main/kraken.toml
+library main
+$ my-colors check
+! there is no code in `src` yet
+! help: for a library, create a file such as `src/my_colors.kr`. For a program, create `src/main.kr`
+$ main check
+! create a file such as `src/my_main.kr`
+
 === a_kraken_that_is_no_version
 --- shop/kraken.toml
 program shop
