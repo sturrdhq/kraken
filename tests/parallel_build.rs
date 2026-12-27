@@ -894,6 +894,28 @@ fn a_finished_library_is_not_made_again() {
     }
 }
 
+/// Somebody who only builds small programs now can still have the files of a large one.
+#[test]
+fn a_build_of_a_small_program_cleans_the_cache() {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::time::{Duration, SystemTime};
+
+    let dir = TempDir::new("small");
+    let parts = dir.tmp_dir().join("kraken/shards");
+    fs::DirBuilder::new().mode(0o700).recursive(true).create(&parts).unwrap();
+    for (name, days) in [("shard-old.o", 6), ("shard-new.o", 1)] {
+        let file = fs::File::create(parts.join(name)).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(days * 24 * 3600)).unwrap();
+    }
+    fs::write(dir.path().join("main.kr"), "fn main() { print(1) }\n").unwrap();
+    let mut build = Command::new(kraken_bin());
+    build.current_dir(dir.path()).env("XDG_CACHE_HOME", dir.tmp_dir()).args(["build", "main.kr", "-o", "program"]);
+    let out = build.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let left: Vec<_> = fs::read_dir(&parts).unwrap().map(|file| file.unwrap().file_name()).collect();
+    assert_eq!(left, ["shard-new.o"]);
+}
+
 /// A person can empty the cache folder at any time. The build then starts again and doesn't fail.
 #[test]
 fn the_folder_is_emptied_while_a_library_is_compiled() {

@@ -354,8 +354,8 @@ pub fn compile_c(
         Err(_) if !needs_cache => return once(&Needed::default()),
         root => root?,
     };
-    // A small program only puts the code for that list there, once.
-    let _tidying = needs_cache.then(|| cache::tidy(&root));
+    // Somebody who only builds small programs from now on still has the files of a large one.
+    let _tidying = cache::tidy(&root);
     cache::again_if_gone(&root, once)
 }
 

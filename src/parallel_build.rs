@@ -255,9 +255,10 @@ pub(crate) fn cached_calls_object(cache_root: &Path, cleans_up: bool, needed: &N
     let object = cache_root.join(format!("calls-{}.o", bytes_to_hex(&key.finalize())));
     if !cache::has(&object) {
         let source = object.with_extension("c");
-        let written = write_file_once(&source, KRAKEN_CALLS_C, "calls");
+        // If it can't be written because the disk is full, nothing is gone, and the program is built without the list.
+        needed.add(cache_root);
+        write_file_once(&source, KRAKEN_CALLS_C, "calls")?;
         needed.add(&source);
-        written?;
         compile_c_to_cached_obj(&source, None, None, &flags, &object, "calls", needed)?;
     }
     needed.add(&object);
@@ -2404,6 +2405,27 @@ fn main() {
             assert_eq!(out, "2695 0 -0 2\n");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_disk_is_not_a_folder_that_somebody_emptied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cache = env::temp_dir().join(format!("kraken_par_full_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache);
+        cache::make_folder(&cache).unwrap();
+        let is_one_gone = || {
+            let needed = Needed::default();
+            cached_calls_object(&cache, false, &needed).err().map(|_| needed.is_one_gone())
+        };
+        // Nothing can be written here either. Only root still can.
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(cache.join("file"), "").is_err() {
+            assert_eq!(is_one_gone(), Some(false), "so the program is built without the list");
+        }
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&cache).unwrap();
+        assert_eq!(is_one_gone(), Some(true), "so the build runs again");
     }
 
     #[test]
