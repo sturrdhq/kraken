@@ -1547,6 +1547,8 @@ pub struct Analysis {
     pub text_args: Vec<TextArg>,
     /// Each `&name` in the open file where a `str` is needed, so the text is copied.
     pub text_copies: Vec<Span>,
+    /// Each `&name` that is only read although it stands for a `str`: `name == &other`, `ages.get(&name)`.
+    pub text_reads: Vec<Span>,
     /// The `i` in each `for i, x in list`, and what has to go so that only `x` is left.
     pub numbers: HashMap<SymbolId, Span>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
@@ -1637,6 +1639,7 @@ impl Analysis {
             lists: walker.lists,
             text_args: walker.text_args,
             text_copies: walker.text_copies,
+            text_reads: walker.text_reads,
             numbers: walker.numbers,
             values: walker.values,
             globals: walker.globals,
@@ -2383,6 +2386,7 @@ struct Walker {
     lists: Vec<(Span, &'static str)>,
     text_args: Vec<TextArg>,
     text_copies: Vec<Span>,
+    text_reads: Vec<Span>,
     /// The generic calls so far, by where the name starts.
     calls: HashMap<usize, GenericCall>,
     /// True once a literal decided a type parameter.
@@ -3935,6 +3939,9 @@ impl Walker {
                 }
                 let wanted = self.assign_to(target);
                 self.expect(value, &wanted);
+                if *op == AssignOp::Assign {
+                    self.expect_new_key(target);
+                }
             }
             StmtKind::Return(value) => {
                 if let Some(value) = value {
@@ -5031,6 +5038,23 @@ impl Walker {
         Some(result)
     }
 
+    /// `expect` takes a `&name` for a copy if a `str` is wanted. In `name == &other` and `ages.get(&name)`, the text is
+    /// only read.
+    fn only_reads(&mut self, expr: &Expr) {
+        self.text_reads.extend(self.text_copies.pop_if(|at| *at == expr.span));
+    }
+
+    /// In `ages[&name] = 1`, the map gets the key too, unlike in `ages[&name]`.
+    fn expect_new_key(&mut self, target: &Expr) {
+        let ExprKind::Index { object, index } = &target.kind else {
+            return;
+        };
+        let map = self.values.iter().rfind(|(span, _)| *span == object.span);
+        if let Some(Ty::Map(key, _)) = map.map(|(_, ty)| ty.target().clone()) {
+            self.expect(index, &key);
+        }
+    }
+
     /// The last value of a block is the value of the block.
     fn expect_last(&mut self, block: &Block, ty: &Ty) {
         let last = block.stmts.last().map(|s| &s.kind);
@@ -5152,8 +5176,7 @@ impl Walker {
         } else {
             self.expr_like(right, &a)
         };
-        // `name == &other` only reads the text.
-        self.text_copies.pop_if(|at| *at == right.span);
+        self.only_reads(right);
         if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
             self.check_zero(right);
         }
@@ -5261,7 +5284,10 @@ impl Walker {
             Ty::List(_) | Ty::Array(..) if !matches!(index, Ty::Range(_)) => {
                 self.expect(at, &Ty::named("usize"));
             }
-            Ty::Map(key, _) => self.expect(at, key),
+            Ty::Map(key, _) => {
+                self.expect(at, key);
+                self.only_reads(at);
+            }
             // A list or a map, depending on what `T` is.
             target if self.is_open(target) && !matches!(index, Ty::Range(_)) => {
                 self.expect(at, &Ty::Unknown);
@@ -6311,6 +6337,9 @@ impl Walker {
         };
         if let Some(wanted) = wanted {
             args.iter().for_each(|a| self.expect(&a.value, &wanted));
+        }
+        if matches!(&method.name[..], "contains" | "index_of" | "get" | "remove") {
+            args.iter().for_each(|a| self.only_reads(&a.value));
         }
         if !methods_on(&target).any(|m| m.name == method.name) {
             self.unknown_method(&target, method);

@@ -26,6 +26,7 @@ pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
         args,
         texts: own.flat_map(|symbol| uses_in(symbol).map(move |at| (at, symbol))).collect(),
         copies: analysis.text_copies.iter().copied().collect(),
+        looked_up: analysis.text_reads.iter().copied().collect(),
         copied: Vec::new(),
         read: HashSet::new(),
         borrows: HashMap::new(),
@@ -64,7 +65,9 @@ struct Code<'a> {
     texts: HashMap<Span, &'a Symbol>,
     /// Each `&name` that is copied.
     copies: HashSet<Span>,
-    /// The same, with the place of the name.
+    /// Each `&name` that a list or a map only compares with what it has.
+    looked_up: HashSet<Span>,
+    /// The copies, with the place of the name.
     copied: Vec<(Span, Span)>,
     /// The values that something looks at without keeping a part of them.
     read: HashSet<Span>,
@@ -122,7 +125,7 @@ impl<'a> Code<'a> {
                 continue;
             }
             // Otherwise another file calls it, or it is used as a value. A new thread needs its own text, for example.
-            if called.uses.len() != args.len() {
+            if called.uses.len() != args.len() || args.iter().any(|arg| self.needs_its_copy(arg)) {
                 continue;
             }
             let Some(symbol) = symbols.iter().find(|s| s.file == 0 && s.span == param.name.span) else { continue };
@@ -174,7 +177,7 @@ impl<'a> Code<'a> {
 
     /// Where a call needs a `&` once the function takes a `&str`. None if it isn't clear that it still compiles.
     fn for_a_view(&self, arg: &TextArg) -> Option<Option<usize>> {
-        let (callee, args) = self.calls.get(&arg.value)?;
+        let (_, args) = self.calls.get(&arg.value)?;
         let value = &args.iter().find(|other| other.value.span == arg.value)?.value;
         match arg.given {
             GivenText::Quoted => Some(None),
@@ -184,19 +187,24 @@ impl<'a> Code<'a> {
                 let is_short = matches!(value.kind, Ident(_) | Field { .. } | Index { .. } | Call { .. } | Format(_));
                 is_short.then_some(Some(value.span.start))
             }
-            GivenText::View => {
-                // The text isn't copied before the call any more, so nothing in the call can change it or give it away.
-                let names = names_in(value);
-                let is_borrowed = |other: &&Expr| match &other.kind {
-                    ExprKind::Unary { op: UnaryOp::Ref, expr } => root_of(expr).is_some(),
-                    _ => false,
-                };
-                let is_read = self.analysis.symbols[arg.function].receiver == Some("&self") && root_of(callee).is_some();
-                let others = args.iter().map(|other| &other.value).filter(|other| !is_borrowed(other));
-                let mut others = others.chain((!is_read).then_some(*callee)).filter(|other| other.span != arg.value);
-                (!others.any(|other| names_in(other).iter().any(|name| names.contains(name)))).then_some(None)
-            }
+            GivenText::View => Some(None),
         }
+    }
+
+    /// Whether the call changes the text while the function runs, or gives it away, so only a copy can stay as it is:
+    /// `log.put(&log.lines[0])` with a `&mut self`.
+    fn needs_its_copy(&self, arg: &TextArg) -> bool {
+        let Some((callee, args)) = self.calls.get(&arg.value).filter(|_| is_copied(arg)) else { return false };
+        let is_text = |other: &&Expr| other.span == arg.value;
+        let is_borrowed = |other: &&Expr| match &other.kind {
+            ExprKind::Unary { op: UnaryOp::Ref, expr } => root_of(expr).is_some(),
+            _ => false,
+        };
+        let names: Vec<&str> = args.iter().map(|other| &other.value).filter(is_text).flat_map(names_in).collect();
+        let is_read = self.analysis.symbols[arg.function].receiver == Some("&self") && root_of(callee).is_some();
+        let others = args.iter().map(|other| &other.value).chain((!is_read).then_some(*callee));
+        let mut others = others.filter(|other| !is_text(other) && !is_borrowed(other)).flat_map(names_in);
+        others.any(|name| names.contains(&name))
     }
 
     /// Advice for a `&name` that is copied, although nothing uses `name` afterwards.
@@ -209,8 +217,8 @@ impl<'a> Code<'a> {
         let runs_again = |body: &Span| has(*body, at) && !has(*body, symbol.span);
         // Nothing can still point into the text.
         let is_done = |used: Span| {
-            let is_copied = self.borrows.get(&used).is_some_and(|borrow| self.copies.contains(borrow));
-            used.start < at.end && (is_copied || self.read.contains(&used))
+            let is_gone = |borrow| self.copies.contains(borrow) || self.looked_up.contains(borrow);
+            used.start < at.end && (self.read.contains(&used) || self.borrows.get(&used).is_some_and(is_gone))
         };
         if self.loops.iter().any(runs_again) || !uses_in(symbol).all(is_done) {
             return None;
@@ -367,6 +375,12 @@ mod tests {
             "for _ in 0..2 { let own = str(\"x\"); print(keep(&own).name) }",
             "user.rename(&name)",
             "user = User(name: &name)",
+            "let mut ages: [str: int] = [:]; print(ages.contains(&name)); ages[&name] = 1",
+            "let mut ages: [str: int] = [:]; *ages.get_or_insert(\"x\", 0) += 1; ages[&name] = 1",
+            "let ages: [str: int] = [\"x\": 1]; let found = ages.get(&name); print(ages[&name], keep(&name).name, found)",
+            "let all: [str] = [\"x\"]; print(all.index_of(&name), name == &user.name, keep(&name).name)",
+            "let mut all: [str] = [\"x\"]; all[0] = &name",
+            "let mut all: [str] = []; all.push(&name)",
         ];
         for code in better {
             let at = code.rfind('&').expect("a pointer");
@@ -379,6 +393,12 @@ mod tests {
             "let part = name.trim(); print(keep(&name).name, part)",
             "if user.name == \"x\" { print(keep(&name).name) } else { print(name) }",
             "print(name == &user.name, keep(&user.name).name)",
+            // Here the text is only looked up.
+            "let ages: [str: int] = [\"x\": 1]; print(ages.contains(&name), ages.get(&name))",
+            "let mut ages: [str: int] = [name.copy(): 1]; ages[&name] += 1; print(ages[&name])",
+            "let mut ages = [name.copy(): 1]; print(ages.remove(&name))",
+            "let mut all = [name.copy(): [1]]; all[&name].push(2)",
+            "let all = [name.copy()]; print(all.contains(&name), all.index_of(&name))",
         ];
         needed.iter().for_each(|code| unchanged(function, code));
     }
@@ -387,7 +407,7 @@ mod tests {
     fn a_fix_only_where_the_program_still_compiles() {
         let main = "fn main() {\n    let mut user = User(name: \"Bo\")\n    user.show(&user.name)\n    print(user.name)\n}\n";
         let programs = [
-            // The text belongs to what the function changes.
+            // The text belongs to what the function changes, so it needs the copy.
             "struct User {\n    name: str\n\n    fn show(&mut self, text: str) { self.name = \"\"; print(text) }\n}\n",
             // Another file can call it.
             "pub struct User {\n    name: str\n\n    pub fn show(&self, text: str) { print(text) }\n}\n",
@@ -401,8 +421,10 @@ mod tests {
         for (i, program) in programs.iter().enumerate() {
             let program = format!("{program}\n{main}");
             let (after, others) = fixed(&program);
-            assert_eq!((after, others.len()), (program, usize::from(i < 2)), "{others:?}");
+            assert_eq!((after, others.len()), (program, usize::from(i == 1)), "{others:?}");
         }
+        let changed = "fn grow(text: &mut str) -> int {\n    text.push('!')\n    return 1\n}\n\nfn show(text: str, _n: int) { print(text) }\n\nfn main() {\n    let mut name = str(\"a\")\n    show(&name, grow(&mut name))\n    print(name)\n}\n";
+        assert_eq!(fixed(changed), (changed.to_string(), Vec::new()));
         let after = "struct User {\n    name: str\n\n    fn show(&self, text: &str) { print(text) }\n}\n";
         let program = format!("{}\n{main}", after.replace("&str", "str"));
         assert_eq!(fixed(&program), (format!("{after}\n{main}"), Vec::new()));
