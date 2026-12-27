@@ -131,6 +131,7 @@ USUAL = {
     "letfuzz": (SOME, 60, 0.3),
     "shiftfuzz": (SOME, 480, 0.3),
     "traitfuzz": (SOME, 440, 0.2),
+    "armfuzz": (SOME, 440, 0.2),
     "rustfuzz": (SOME, 25, 0.9),
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
     "callfuzz": (SOME, 100, 0.9),
@@ -360,12 +361,13 @@ def check_lets(out):
 
 def check_split(out):
     """For splitfuzz.py. Each project has 24 programs, and at least a third of them are right."""
-    m = re.search(r"^(\d+) programs accepted and (\d+) refused in the same way in more than one file, (\d+) ran in `kraken test`, (\d+) private names refused; (\d+) problems$", out, re.M)
+    m = re.search(r"^(\d+) programs accepted and (\d+) refused in the same way in more than one file, (\d+) ran in `kraken test`, (\d+) private names refused, "
+        r"(\d+) calls of two traits with one name, (\d+) wrong `impl`s in another file refused; (\d+) problems$", out, re.M)
     if not m:
         return ["missing summary line"]
-    accepted, refused, tests, private, bad = map(int, m.groups())
+    accepted, refused, tests, private, two, wrong, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
-    if accepted * 3 < accepted + refused or not tests or not private or bad and not problems:
+    if accepted * 3 < accepted + refused or not tests or not private or not two or not wrong or bad and not problems:
         problems.append(m.group(0))
     return problems
 
@@ -378,6 +380,23 @@ def check_shifted(out):
     refused, all_, versions, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
     if refused > all_ * 0.9 or versions < 5 or bad and not problems:
+        problems.append(m.group(0))
+    return problems
+
+
+def check_arms(out):
+    """For armfuzz.py. Half of its programs have an error, and it writes more new arms than there are programs."""
+    m = re.search(
+        r"^\d+ of (\d+) programs run the same with arms that never run, (\d+) have the same errors; (\d+) such arms, "
+        r"(\d+) times they take something out; (\d+) problems$",
+        out,
+        re.M,
+    )
+    if not m:
+        return ["missing summary line"]
+    all_, refused, arms, take, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
+    if refused > all_ * 0.8 or arms < all_ or take < all_ * 0.1 or bad and not problems:
         problems.append(m.group(0))
     return problems
 
@@ -716,6 +735,11 @@ def main():
             "traitfuzz",
             [py, os.path.join(FUZZ_DIR, "traitfuzz.py"), kraken, os.path.join(tmp, "trait"), str(seed), str(cnt(1, 1))],
             check_traits,
+        ),
+        (
+            "armfuzz",
+            [py, os.path.join(FUZZ_DIR, "armfuzz.py"), kraken, os.path.join(tmp, "arm"), str(seed), str(cnt(2, 1))],
+            check_arms,
         ),
         (
             "libfuzz",

@@ -899,7 +899,7 @@ impl Names<'_> {
         if let Some(owner) = &mut f.owner {
             *owner = self.full(self.module, owner);
         }
-        let types = f.params.iter_mut().map(|p| &mut p.ty);
+        let types = f.params.iter_mut().map(|p| &mut p.ty).chain(f.type_defaults.iter_mut().map(|(_, ty)| ty));
         types.chain(&mut f.return_type).chain(&mut f.error_type).for_each(|ty| self.type_expr(ty));
         self.scopes.push(f.params.iter().map(|p| p.name.name.clone()).collect());
         self.block(&mut f.body);

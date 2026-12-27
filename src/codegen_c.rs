@@ -867,7 +867,7 @@ impl<'a> CGenerator<'a> {
         self.out.push_str(PRINT_QUOTED_HELPERS);
         let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let uses_text_inst = |i: &IrInst| match i {
-            IrInst::Format { .. } | IrInst::SplitNext { .. } => true,
+            IrInst::Format { .. } | IrInst::AddFormat { .. } | IrInst::SplitNext { .. } => true,
             IrInst::Call { callee: IrCallee::Text(op), .. } => {
                 !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8)
             }
@@ -2481,7 +2481,7 @@ impl<'a> CGenerator<'a> {
              }}\n\
              KR_UNUSED static inline void kr_list_{m}_push({list_ct}* l, {ct} val) {{\n\
              \x20   if (KR_UNLIKELY(l->len == l->cap)) {{\n\
-             \x20       size_t ncap = l->cap == 0 ? 8u : l->cap * 2u;\n\
+             \x20       size_t ncap = l->cap == 0 ? kr_first_room(sizeof({ct})) : l->cap * 2u;\n\
              \x20       l->data = kr_list_{m}_grow(l->data, l->cap, ncap);\n\
              \x20       l->cap = ncap;\n\
              \x20   }}\n\
@@ -5614,7 +5614,9 @@ impl<'a> CGenerator<'a> {
     /// The code has only the number of the check in its function, so it stays the same if the function moves to
     /// another line.
     fn at(&self, at: Span) -> String {
-        if self.module.sources.is_empty() || at == Span::default() {
+        // Code that the compiler makes has places after the end of all files.
+        let is_in_a_file = self.module.sources.last().is_some_and(|(file, start)| at.start <= start + file.src.len());
+        if !is_in_a_file || at == Span::default() {
             return "NULL".into();
         }
         let mut checks = self.checks.borrow_mut();
@@ -7812,7 +7814,10 @@ impl<'a> CGenerator<'a> {
                 }
                 writeln!(self.out, "    putchar('\\n');").unwrap();
             }
-            IrInst::Format { dst, parts } => self.emit_format(*dst, parts),
+            IrInst::Format { dst, parts } => {
+                self.emit_format(&format!("&v{dst}"), true, parts);
+            }
+            IrInst::AddFormat { text, parts } => self.emit_format(&format!("v{text}"), false, parts),
             IrInst::Drop { local, flag } => {
                 let ty = &f.locals[*local].ty;
                 if let Some(dc) = self.emit_drop_call(ty, &format!("&v{local}")) {
@@ -8054,17 +8059,73 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    fn emit_format(&mut self, dst: LocalId, parts: &[IrFormatPart]) {
-        // The text and the way to write each value. The size of the longer pieces is known before.
+    /// The start of the call that writes a value of formatted text, and how many bytes that takes at most, as in
+    /// `runtime.rs`. None for a text, which can have any length.
+    fn format_writer(value: &str, ty: &Type, spec: Option<FormatSpec>) -> Option<(String, usize)> {
+        const MOST: usize = 64;
+        const INT_MOST: usize = 24;
+        const SPEC_MOST: usize = 360;
+        if let Some(spec) = spec {
+            let call = match (spec, ty) {
+                (FormatSpec::FloatPrecision(prec), Type::Float(_)) => {
+                    format!("kr_fmt_float_prec((double)({value}), {prec}, ")
+                }
+                (FormatSpec::ZeroPadDec(width), Type::Int(it)) if it.is_signed() => {
+                    format!("kr_fmt_i128_zpad((kr_i128)({value}), {width}u, ")
+                }
+                (FormatSpec::ZeroPadDec(width), Type::Int(_)) => {
+                    format!("kr_fmt_u128_zpad((kr_u128)({value}), {width}u, ")
+                }
+                (FormatSpec::Hex { upper, zero_width }, Type::Int(it)) if it.is_signed() => {
+                    format!("kr_fmt_i128_hex((kr_i128)({value}), {upper}, {zero_width}u, ")
+                }
+                (FormatSpec::Hex { upper, zero_width }, Type::Int(_)) => {
+                    format!("kr_fmt_u128_hex((kr_u128)({value}), {upper}, {zero_width}u, ")
+                }
+                _ => panic!("compiler bug: invalid format spec `{spec}` for `{ty}`"),
+            };
+            return Some((call, SPEC_MOST));
+        }
+        let (name, most) = match ty {
+            Type::Str | Type::StrView => return None,
+            Type::Int(IntType::I128) => ("i128", MOST),
+            Type::Int(IntType::U128) => ("u128", MOST),
+            Type::Int(it) if it.is_signed() => ("i64", INT_MOST),
+            Type::Int(_) => ("u64", INT_MOST),
+            Type::Float(FloatType::F32) => ("f32", MOST),
+            Type::Float(FloatType::F64) => ("f64", MOST),
+            Type::Bool => ("bool", INT_MOST),
+            Type::Char => ("char", INT_MOST),
+            other => panic!("compiler bug: `{other}` in formatted text"),
+        };
+        Some((format!("kr_fmt_{name}({value}, "), most))
+    }
+
+    /// Puts the parts at the end of the text behind the pointer `to`, or makes a new text of them there.
+    fn emit_format(&mut self, to: &str, is_new: bool, parts: &[IrFormatPart]) {
+        /// More than this doesn't go on the stack first.
+        const MOST_ON_STACK: usize = 256;
+        // What the parts need at most: the bytes that are known here, and the lengths of the texts among them.
+        let mut room = 0usize;
         let mut fixed = 0usize;
-        let mut size = String::new();
+        let mut lengths = String::new();
+        // The code that writes each part at `at`, where there is room for all of them, and the code that adds it.
+        let mut writes = String::new();
         let mut adds = Vec::new();
+        // The code for a new text with texts in it: the other values are made on the stack first.
+        let mut on_stack = 0usize;
+        let mut lengths_made = String::new();
+        let mut made = String::new();
+        let mut copies = String::new();
         for part in parts {
             let (id, mut ty, spec) = match part {
                 IrFormatPart::Text(text) => {
-                    fixed += text.len();
-                    let view = self.emit_const(&IrConst::StrView(text.clone()));
-                    adds.push(format!("kr_text_add(&v{dst}, {view});"));
+                    let (literal, len) = (escape_c_str(text), text.len());
+                    fixed += len;
+                    room += len;
+                    write!(writes, "memcpy(at, \"{literal}\", {len}); at += {len}; ").unwrap();
+                    write!(copies, "memcpy(at, \"{literal}\", {len}); at += {len}; ").unwrap();
+                    adds.push(format!("kr_text_add({to}, kr_strview_lit(\"{literal}\", {len}u));"));
                     continue;
                 }
                 IrFormatPart::Value(id, ty, spec) => (id, ty, *spec),
@@ -8074,63 +8135,73 @@ impl<'a> CGenerator<'a> {
                 value = format!("(*{value})");
                 ty = inner;
             }
-            if let Some(spec) = spec {
-                let call = match (spec, ty) {
-                    (FormatSpec::FloatPrecision(prec), Type::Float(_)) => {
-                        format!("kr_fmt_float_prec((double)({value}), {prec}, t)")
-                    }
-                    (FormatSpec::ZeroPadDec(width), Type::Int(it)) if it.is_signed() => {
-                        format!("kr_fmt_i128_zpad((kr_i128)({value}), {width}u, t)")
-                    }
-                    (FormatSpec::ZeroPadDec(width), Type::Int(_)) => {
-                        format!("kr_fmt_u128_zpad((kr_u128)({value}), {width}u, t)")
-                    }
-                    (FormatSpec::Hex { upper, zero_width }, Type::Int(it)) if it.is_signed() => {
-                        format!(
-                            "kr_fmt_i128_hex((kr_i128)({value}), {upper}, {zero_width}u, t)"
-                        )
-                    }
-                    (FormatSpec::Hex { upper, zero_width }, Type::Int(_)) => {
-                        format!(
-                            "kr_fmt_u128_hex((kr_u128)({value}), {upper}, {zero_width}u, t)"
-                        )
-                    }
-                    _ => panic!("compiler bug: invalid format spec `{spec}` for `{ty}`"),
-                };
-                adds.push(format!(
-                    "{{ uint8_t t[KR_FMT_SPEC_MOST]; size_t n = {call}; kr_text_add(&v{dst}, (KrStrView){{t, n}}); }}"
-                ));
+            let Some((writer, most)) = Self::format_writer(&value, ty, spec) else {
+                write!(lengths, " + {value}.len").unwrap();
+                let view = if *ty == Type::Str { format!("kr_str_as_view(&{value})") } else { value };
+                write!(writes, "at = kr_text_write(at, {view}); ").unwrap();
+                write!(copies, "at = kr_text_write(at, {view}); ").unwrap();
+                adds.push(format!("kr_text_add({to}, {view});"));
                 continue;
-            }
-            let write = match ty {
-                Type::Str | Type::StrView => {
-                    size.push_str(&format!(" + {value}.len"));
-                    if *ty == Type::Str {
-                        value = format!("kr_str_as_view(&{value})");
-                    }
-                    adds.push(format!("kr_text_add(&v{dst}, {value});"));
-                    continue;
-                }
-                Type::Int(IntType::I128) => "i128",
-                Type::Int(IntType::U128) => "u128",
-                Type::Int(it) if it.is_signed() => "i64",
-                Type::Int(_) => "u64",
-                Type::Float(FloatType::F32) => "f32",
-                Type::Float(FloatType::F64) => "f64",
-                Type::Bool => "bool",
-                Type::Char => "char",
-                other => panic!("compiler bug: `{other}` in formatted text"),
             };
-            adds.push(format!(
-                "{{ uint8_t t[KR_FMT_MOST]; size_t n = kr_fmt_{write}({value}, t); kr_text_add(&v{dst}, (KrStrView){{t, n}}); }}"
-            ));
+            room += most;
+            write!(writes, "at += {writer}at); ").unwrap();
+            write!(made, "size_t n{on_stack} = {writer}t + {on_stack}); ").unwrap();
+            write!(copies, "at = kr_text_write(at, (KrStrView){{t + {on_stack}, n{on_stack}}}); ").unwrap();
+            write!(lengths_made, " + n{on_stack}").unwrap();
+            on_stack += most;
+            adds.push(if spec.is_some() {
+                format!("{{ uint8_t t[{most}]; size_t n = {writer}t); kr_text_add({to}, (KrStrView){{t, n}}); }}")
+            } else {
+                let name = writer.trim_start_matches("kr_fmt_").split('(').next().unwrap_or_default();
+                format!("kr_text_add_{name}({to}, {value});")
+            });
         }
-        writeln!(self.out, "    v{dst} = (KrStr){{NULL, 0, 0}};").unwrap();
-        if fixed > 0 || !size.is_empty() {
-            writeln!(self.out, "    kr_text_reserve(&v{dst}, {fixed}u{size});").unwrap();
+        let has_texts = !lengths.is_empty();
+        if is_new && !has_texts && room <= MOST_ON_STACK {
+            // Then it gets only as much memory as it has bytes.
+            writeln!(
+                self.out,
+                "    {{ uint8_t t[{room}]; uint8_t* at = t; {writes}*{to} = kr_str_from_view((KrStrView){{t, (size_t)(at - t)}}); }}"
+            )
+            .unwrap();
+            return;
         }
-        for add in adds {
-            writeln!(self.out, "    {add}").unwrap();
+        if is_new && has_texts && on_stack <= MOST_ON_STACK {
+            let memory = if fixed > 0 { "(uint8_t*)kr_xmalloc(n)" } else { "n > 0 ? (uint8_t*)kr_xmalloc(n) : NULL" };
+            let stack = if on_stack > 0 { format!("uint8_t t[{on_stack}]; {made}") } else { String::new() };
+            writeln!(
+                self.out,
+                "    {{ {stack}size_t n = {fixed}u{lengths}{lengths_made}; uint8_t* at = {memory}; *{to} = (KrStr){{at, n, n}}; {copies}}}"
+            )
+            .unwrap();
+            return;
+        }
+        if is_new {
+            writeln!(self.out, "    *{to} = (KrStr){{NULL, 0, 0}};").unwrap();
+        }
+        // One check for all parts. While nothing has to grow, a part can also be a piece of this same text.
+        let at_once = !is_new && (has_texts || parts.len() > 1);
+        if at_once {
+            writeln!(
+                self.out,
+                "    if (KR_LIKELY(({to})->cap - ({to})->len >= {room}u{lengths})) {{ uint8_t* at = ({to})->ptr + ({to})->len; {writes}({to})->len = (size_t)(at - ({to})->ptr); }} else {{"
+            )
+            .unwrap();
+        }
+        if !is_new && has_texts {
+            writeln!(self.out, "    KrStr made;").unwrap();
+            self.emit_format("&made", true, parts);
+            writeln!(self.out, "    kr_text_add({to}, kr_str_as_view(&made)); kr_str_drop(&made);").unwrap();
+        } else {
+            if fixed > 0 && adds.len() > 1 || has_texts {
+                writeln!(self.out, "    kr_text_reserve({to}, {fixed}u{lengths});").unwrap();
+            }
+            for add in adds {
+                writeln!(self.out, "    {add}").unwrap();
+            }
+        }
+        if at_once {
+            writeln!(self.out, "    }}").unwrap();
         }
     }
 
@@ -8573,6 +8644,21 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
             .get(&f.name)
             .map(String::as_str)
             .unwrap_or(f.name.as_str());
+
+        let in_text_h = match template {
+            "std/json::plain_end" => Some("return kr_text_plain_end"),
+            "std/json::write_text" => Some("kr_text_add_quoted"),
+            _ => None,
+        };
+        if let Some(call) = in_text_h {
+            writeln!(self.out, "{} {{ {call}(v{}, v{}); }}\n", self.fn_sig_string(f), p(0), p(1)).unwrap();
+            return true;
+        }
+        if template == "std/json::take_copy" {
+            let body = format!("KrStr made = kr_str_from_view(kr_str_as_view(v{0})); v{0}->len = 0; return made;", p(0));
+            writeln!(self.out, "{} {{ {body} }}\n", self.fn_sig_string(f)).unwrap();
+            return true;
+        }
 
         // Spawn helpers need a file-scope args struct and trampoline emitted right before the function.
         if matches!(
@@ -11979,8 +12065,8 @@ fn classify_inst_for_hoist(
             disq!(*arr_ptr);
             disq!(*val);
         }
-        IrInst::Format { dst, parts } => {
-            disq!(*dst);
+        IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts } => {
+            disq!(*text);
             for p in parts {
                 if let IrFormatPart::Value(v, _, _) = p {
                     disq!(*v);
@@ -12142,6 +12228,7 @@ fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::AssertFail { .. }
         | IrInst::NullFail { .. }
         | IrInst::Print { .. }
+        | IrInst::AddFormat { .. }
         | IrInst::DropPlace { .. } => {}
     }
 }
@@ -13406,7 +13493,10 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
                 on_read(*a);
             }
         }
-        IrInst::Format { parts, .. } => {
+        IrInst::Format { parts, .. } | IrInst::AddFormat { parts, .. } => {
+            if let IrInst::AddFormat { text, .. } = inst {
+                on_read(*text);
+            }
             for p in parts {
                 if let IrFormatPart::Value(v, _, _) = p {
                     on_read(*v);
@@ -13957,6 +14047,11 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     #[test]
     fn moved_fields_run() {
         run_programs(include_str!("../tests/programs/fields_run.txt"), 40);
+    }
+
+    #[test]
+    fn pointers_in_other_fields_do_not_count() {
+        run_programs(include_str!("../tests/programs/pointer_fields_run.txt"), 18);
     }
 
     #[test]

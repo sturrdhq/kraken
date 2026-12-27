@@ -127,6 +127,43 @@ KR_UNUSED static inline size_t kr_text_find_byte(const uint8_t* y, size_t len, u
     return KR_NOT_FOUND;
 }
 
+/* A bit for each of eight bytes that JSON can't have in a text as it is: `"`, `\` and everything below 32. As in
+ * `kr_text_near`, only the first bit counts. */
+KR_UNUSED static inline uint64_t kr_text_near_special(uint64_t bytes) {
+    uint64_t control = (bytes - 0x2020202020202020u) & ~bytes & 0x8080808080808080u;
+    return kr_text_near(bytes, '"') | kr_text_near(bytes, '\\') | control;
+}
+
+/* The same for sixteen bytes, as in `kr_text_marks`. */
+KR_UNUSED static inline uint64_t kr_text_special_marks(KrSixteen bytes) {
+    return kr_text_marks((KrSixteen)(bytes == (KrSixteen){0} + '"') | (KrSixteen)(bytes == (KrSixteen){0} + '\\') |
+                         (KrSixteen)(bytes < (KrSixteen){0} + 32u));
+}
+
+/* Where the first such byte is, from `start` on, or the end of the text. */
+KR_UNUSED static size_t kr_text_plain_end(KrStrView s, size_t start) {
+    if (start >= s.len) return s.len;
+    const uint8_t* y = s.ptr + start;
+    size_t len = s.len - start;
+    if (len < 8u) {
+        size_t j = 0;
+        while (j < len && y[j] >= 32u && y[j] != '"' && y[j] != '\\') j++;
+        return start + j;
+    }
+    uint64_t near = kr_text_near_special(kr_text_8(y));
+    if (near != 0) return start + ((size_t)__builtin_ctzll(near) >> 3);
+    if (len < 16u) {
+        near = kr_text_near_special(kr_text_8(y + len - 8u));
+        return near == 0 ? s.len : s.len - 8u + ((size_t)__builtin_ctzll(near) >> 3);
+    }
+    for (size_t j = 8; j < len; j += 16u) {
+        if (j > len - 16u) j = len - 16u;
+        uint64_t marks = kr_text_special_marks(kr_text_16(y + j));
+        if (marks != 0) return start + j + ((size_t)__builtin_ctzll(marks) >> KR_TEXT_SHIFT);
+    }
+    return s.len;
+}
+
 /* `kr_text_find` for a needle of at least two bytes that fits into the `len` bytes at `y`. It takes at most a few steps for
  * each byte, whatever is in the text. */
 KR_UNUSED KR_NOINLINE static size_t kr_text_find_steady(const uint8_t* y, size_t len, KrStrView needle) {
@@ -349,6 +386,124 @@ KR_UNUSED static inline void kr_text_add_char(KrStr* b, uint32_t c) {
     }
     kr_text_reserve(b, 2u + (c > 0x7FFu) + (c > 0xFFFFu));
     b->len += kr_utf8_encode(c, b->ptr + b->len);
+}
+
+/* Writes a text at `at`, where there is room for it, and returns the place after it. */
+KR_UNUSED static inline uint8_t* kr_text_write(uint8_t* at, KrStrView s) {
+    if (s.len == 0) return at;
+    memcpy(at, s.ptr, s.len);
+    return at + s.len;
+}
+
+/* The last `n` bytes of the `len` bytes before `end`, with zeros after them. `n` is below 8. */
+KR_UNUSED static inline uint64_t kr_text_last(const uint8_t* end, size_t len, size_t n) {
+    if (len >= 8u) return kr_text_8(end - 8) >> (8u * (7u - n)) >> 8;
+    const uint8_t* at = end - n;
+    if (n >= 4u) {
+        uint32_t first;
+        uint32_t last;
+        memcpy(&first, at, 4);
+        memcpy(&last, end - 4, 4);
+        return first | (uint64_t)last << (8u * (n - 4u));
+    }
+    if (n == 0) return 0;
+    return at[0] | (uint64_t)at[n / 2u] << (8u * (n / 2u)) | (uint64_t)at[n - 1u] << (8u * (n - 1u));
+}
+
+/* Adds a text as JSON: in quotes and with escapes. It is copied while the next byte that needs an escape is looked for. */
+KR_UNUSED static void kr_text_add_quoted(KrStr* b, KrStrView s) {
+    /* There is always room for the rest of the text, one more byte, and 8 bytes that are written too much. */
+    const size_t more = 9u;
+    const uint8_t* y = s.ptr;
+    size_t left = s.len;
+    kr_text_reserve(b, left + 1u + more);
+    uint8_t* at = b->ptr + b->len;
+    *at++ = '"';
+    for (;;) {
+        size_t n = 0; /* how many bytes come before the next escape */
+        uint64_t marks = 0;
+        for (; left >= 16u; y += 16, at += 16, left -= 16u) {
+            KrSixteen bytes = kr_text_16(y);
+            memcpy(at, &bytes, 16);
+            marks = kr_text_special_marks(bytes);
+            if (marks != 0) break;
+        }
+        if (marks != 0) {
+            n = (size_t)__builtin_ctzll(marks) >> KR_TEXT_SHIFT;
+        } else {
+            if (left >= 8u) {
+                uint64_t bytes = kr_text_8(y);
+                memcpy(at, &bytes, 8);
+                marks = kr_text_near_special(bytes);
+                n = marks != 0 ? (size_t)__builtin_ctzll(marks) >> 3 : 8u;
+            }
+            if (marks == 0) {
+                uint64_t bytes = kr_text_last(y + left, s.len, left - n);
+                memcpy(at + n, &bytes, 8);
+                /* The zeros after the text are marked too. */
+                marks = kr_text_near_special(bytes);
+                n += marks != 0 ? (size_t)__builtin_ctzll(marks) >> 3 : 8u;
+                if (n >= left) {
+                    at += left;
+                    break;
+                }
+            }
+        }
+        y += n;
+        at += n;
+        left -= n + 1u;
+
+        uint8_t c = *y++;
+        uint8_t letter = c < 32u ? (uint8_t)"\0\0\0\0\0\0\0\0btn\0fr\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"[c] : c;
+        size_t len = (size_t)(at - b->ptr);
+        size_t room = left + (letter != 0 ? 2u : 6u) + more;
+        if (KR_UNLIKELY(b->cap - len < room)) {
+            b->len = len;
+            kr_text_reserve(b, room);
+            at = b->ptr + len;
+        }
+        *at++ = '\\';
+        if (letter != 0) {
+            *at++ = letter;
+        } else {
+            memcpy(at, "u00", 3);
+            at[3] = (uint8_t)('0' + (c >> 4));
+            at[4] = (uint8_t)"0123456789abcdef"[c & 15u];
+            at += 5;
+        }
+    }
+    *at++ = '"';
+    b->len = (size_t)(at - b->ptr);
+}
+
+/* ---- Values at the end of a text ----
+ *
+ * If there is room for the longest one, the value is written into its place at once. Otherwise the text would
+ * have to grow for bytes that it probably doesn't need. */
+#define KR_TEXT_ADD(name, type)                                               \
+    static void kr_text_add_grow_##name(KrStr* b, type v);                    \
+    KR_UNUSED static void kr_text_add_##name(KrStr* b, type v) {              \
+        if (KR_LIKELY(b->cap - b->len >= KR_FMT_MOST)) {                      \
+            b->len += kr_fmt_##name(v, b->ptr + b->len);                      \
+        } else {                                                              \
+            kr_text_add_grow_##name(b, v);                                    \
+        }                                                                     \
+    }                                                                         \
+    KR_UNUSED KR_NOINLINE static void kr_text_add_grow_##name(KrStr* b, type v) { \
+        uint8_t text[KR_FMT_MOST];                                            \
+        KrStr made = {text, 0, KR_FMT_MOST};                                  \
+        kr_text_add_##name(&made, v);                                         \
+        kr_text_add(b, (KrStrView){text, made.len});                          \
+    }
+KR_TEXT_ADD(i64, int64_t)
+KR_TEXT_ADD(u64, uint64_t)
+KR_TEXT_ADD(i128, kr_i128)
+KR_TEXT_ADD(u128, kr_u128)
+KR_TEXT_ADD(f32, float)
+KR_TEXT_ADD(f64, double)
+
+KR_UNUSED static inline void kr_text_add_bool(KrStr* b, bool v) {
+    kr_text_add(b, v ? (KrStrView){(const uint8_t*)"true", 4} : (KrStrView){(const uint8_t*)"false", 5});
 }
 
 /* ---- Changing text ---- */

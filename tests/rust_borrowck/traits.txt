@@ -43,6 +43,69 @@ fn main() {
 //> 6
 //> less
 
+=== mismatched_types/E0053.rs
+trait Foo {
+    fn foo(x: u16)
+    fn bar(&self)
+}
+struct Bar {}
+
+impl Foo for Bar {
+    fn foo(x: i16) { }                      //! E0053 `foo` doesn't fit the trait `Foo`: `x` is `i16`, but the trait says `u16`
+    fn foo(x: u16) { print(x) }             //+
+
+    fn bar(&mut self) { }                   //! E0053 `bar` doesn't fit the trait `Foo`: it takes `&mut self`, but the trait says `&self`
+    fn bar(&self) { print("bar") }          //+
+}
+
+fn main() { Bar.foo(7); Bar().bar() }
+//> 7
+//> bar
+
+=== compare-method/issue-90444.rs
+# The original has an `impl` of Rust's own `From`, for a function with a parameter of the wrong type.
+trait FromPair { fn from(&self, x: &int) -> bool }
+trait FromNumber { fn from(&self, x: u32) }
+struct A {}
+struct B {}
+
+impl FromPair for A {
+    fn from(&self, x: &mut int) -> bool { *x = 2; return true }     //! E0053 `from` doesn't fit the trait `FromPair`: `x` is `&mut i64`, but the trait says `&i64`
+    fn from(&self, x: &int) -> bool { return *x == 2 }              //+
+}
+
+impl FromNumber for B {
+    fn from(&self, x: u64) { print(x) }     //! E0053 `from` doesn't fit the trait `FromNumber`: `x` is `u64`, but the trait says `u32`
+    fn from(&self, x: u32) { print(x) }     //+
+}
+
+fn main() { print(A().from(&2)); B().from(8) }
+//> true
+//> 8
+
+=== own/result.rs
+# Not one of Rust's tests: they have no `&` against `&mut` in a result. Rust gives E0053 for both.
+trait Reads { fn read(&self, xs: &mut [int]) -> &int from xs }
+trait Gives { fn give(&self, xs: &mut [int]) -> &mut int from xs }
+struct A {}
+
+impl Reads for A {
+    fn read(&self, xs: &mut [int]) -> &mut int from xs { return &mut xs[0] }        //! E0053 `read` doesn't fit the trait `Reads`: it gives `&mut i64`, but the trait says `&i64`
+    fn read(&self, xs: &mut [int]) -> &int from xs { return &xs[0] }                //+
+}
+
+impl Gives for A {
+    fn give(&self, xs: &mut [int]) -> &int from xs { return &xs[0] }                //! E0053 `give` doesn't fit the trait `Gives`: it gives `&i64`, but the trait says `&mut i64`
+    fn give(&self, xs: &mut [int]) -> &mut int from xs { return &mut xs[0] }        //+
+}
+
+fn main() {
+    let mut xs = [1, 2]
+    *A().give(&mut xs) += 6
+    print(A().read(&mut xs))
+}
+//> 7
+
 === error-codes/E0185.rs
 # Kraken has functions in a trait without `self` in a later step, so the trait has the `&self` here and the `impl` has none.
 trait Foo { fn foo(&self) }

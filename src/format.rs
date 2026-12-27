@@ -971,7 +971,7 @@ impl<'a> Printer<'a> {
             self.tok(),
             text(" "),
             self.tok(),
-            self.type_params(&s.type_params),
+            self.type_params(&s.type_params, &[]),
             text(" "),
         ]);
         let body = self.fields_in_braces(s.fields.len(), &s.methods, |p, i| {
@@ -988,7 +988,7 @@ impl<'a> Printer<'a> {
             self.tok(),
             text(" "),
             self.tok(),
-            self.type_params(&e.type_params),
+            self.type_params(&e.type_params, &[]),
             text(" "),
         ]);
         let body = self.fields_in_braces(e.variants.len(), &e.methods, |p, i| {
@@ -1074,7 +1074,7 @@ impl<'a> Printer<'a> {
         docs.push(self.tok());
         docs.push(text(" "));
         docs.push(self.tok());
-        docs.push(self.type_params(&f.type_params));
+        docs.push(self.type_params(&f.type_params, &f.type_defaults));
         docs.push(self.delimited(f.params.len(), false, false, |p, i| {
             let param = &f.params[i];
             let what = if f.has_self && i == 0 {
@@ -1101,12 +1101,18 @@ impl<'a> Printer<'a> {
         concat(docs)
     }
 
-    /// Prints `[T, U]`, or nothing.
-    fn type_params(&mut self, params: &[Ident]) -> Doc {
+    /// Prints `[T, U = int]`, or nothing.
+    fn type_params(&mut self, params: &[Ident], defaults: &[(usize, TypeExpr)]) -> Doc {
         if params.is_empty() {
             return Doc::Nil;
         }
-        self.delimited(params.len(), false, false, |p, _| p.tok())
+        self.delimited(params.len(), false, false, |p, i| {
+            let name = p.tok();
+            match defaults.iter().find(|(of, _)| *of == i) {
+                Some((_, ty)) => concat(vec![name, text(" "), p.tok(), text(" "), p.type_expr(ty)]),
+                None => name,
+            }
+        })
     }
 
     /// Prints `[int, str]`.
@@ -2406,6 +2412,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
+            include_str!("../tests/programs/pointer_fields_run.txt"),
         ];
         let mut all: Vec<String> = files
             .into_iter()

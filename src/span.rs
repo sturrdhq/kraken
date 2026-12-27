@@ -180,6 +180,11 @@ impl Diagnostic {
         self.with_styled_label(span, message, LabelStyle::Secondary)
     }
 
+    /// Shows another place with the same mistake. An editor can underline it like the first one.
+    pub fn with_same_mistake(self, span: Span, message: impl Into<String>) -> Self {
+        self.with_styled_label(span, message, LabelStyle::Primary)
+    }
+
     fn with_styled_label(mut self, span: Span, message: impl Into<String>, style: LabelStyle) -> Self {
         self.labels.push(Label {
             span,
