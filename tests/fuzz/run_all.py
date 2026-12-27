@@ -132,6 +132,7 @@ USUAL = {
     "shiftfuzz": (SOME, 480, 0.3),
     "traitfuzz": (SOME, 440, 0.2),
     "limitfuzz": (SOME, 1, 1),
+    "ownfuzz": (SOME, 1, 1),
     "armfuzz": (SOME, 440, 0.2),
     "rustfuzz": (SOME, 25, 0.9),
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
@@ -428,6 +429,18 @@ def check_limits(out):
     tried, refused, all_, ran, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
     if tried >= ENOUGH and not (all_ * 0.2 < refused < all_ * 0.6 and ran > all_ * 0.05) or bad and not problems:
+        problems.append(m.group(0))
+    return problems
+
+
+def check_own(out):
+    """For ownfuzz.py. About one of eight programs has a helper that is wrong."""
+    m = re.search(r"^\d+ of (\d+) programs have the right errors: (\d+) helpers refused, (\d+) programs ran; (\d+) problems$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    tried, refused, ran, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
+    if tried >= ENOUGH and not (refused > tried * 0.04 and ran > tried * 0.4) or bad and not problems:
         problems.append(m.group(0))
     return problems
 
@@ -754,6 +767,11 @@ def main():
             "limitfuzz",
             [py, os.path.join(FUZZ_DIR, "limitfuzz.py"), kraken, os.path.join(tmp, "limit"), str(seed), str(cnt(400, 100))],
             check_limits,
+        ),
+        (
+            "ownfuzz",
+            [py, os.path.join(FUZZ_DIR, "ownfuzz.py"), kraken, os.path.join(tmp, "own"), str(seed), str(cnt(200, 60))],
+            check_own,
         ),
         (
             "armfuzz",

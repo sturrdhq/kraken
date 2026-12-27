@@ -6,7 +6,7 @@
 Each program has 2 to 14 functions without a limit that call each other as they like, with their two values in any order or one of them twice.
 Some use something of a value: a function of the trait `Shape`, one of the trait `Weighed`, a `+` or a `<`. Then there are functions with a
 limit, which come in at any place. A function with a limit needs an error of its own exactly if it leads to something that its limits don't
-give. That is worked out here on the graph, without Kraken. (The idea and the first version are from Pair 5.)
+give. That can also be in the `close` of a value, or in an `impl` for a struct around it. It is worked out here on the graph, without Kraken. (The idea and the first version are from Pair 5.)
 After that, the wrong ones are taken out. In every fourth program, the others run with a type that has both traits, and print what they should.
 
 Usage: limitfuzz.py <kraken> <out> <seed> <count>"""
@@ -23,9 +23,19 @@ impl Shape for Box { fn area(&self) -> int { return self.n * 10 } }
 impl Weighed for Box { fn weight(&self) -> int { return self.n * 100 } }
 impl Shape for int { fn area(&self) -> int { return *self + 5 } }
 impl Weighed for int { fn weight(&self) -> int { return *self + 6 } }
+struct Shut[T] {
+    v: &T
+
+    auto fn close(self) { print(self.v.area()) }
+}
+struct Around[T] { v: &T }
+impl Shape for Around[T] { fn area(&self) -> int { return self.v.area() * 3 } }
+impl Weighed for Around[T] { fn weight(&self) -> int { return self.v.area() * 4 } }
 '''
-USES = {'area': 'print({}.area())', 'weight': 'print({}.weight())', '+': 'print(*{0} + *{0})', '<': 'print(*{0} < *{0})'}
-GIVES = {'Shape': {'area'}, 'Weighed': {'weight'}}
+USES = {'area': 'print({}.area())', 'weight': 'print({}.weight())', '+': 'print(*{0} + *{0})', '<': 'print(*{0} < *{0})',
+        # These use the function `area` too, although nobody writes it here: a value that closes, also in a list, and an `impl` without a limit.
+        'close': 'let s = Shut(v: {})', 'close all': 'let s = [Shut(v: {0}), Shut(v: {0})]', 'around': 'print(Around(v: {}).area())', 'around, weight': 'print(Around(v: {}).weight())'}
+GIVES = {'Shape': {'area', 'close', 'close all', 'around', 'around, weight'}, 'Weighed': {'weight'}}
 
 
 class Program:
@@ -33,7 +43,7 @@ class Program:
         r = self.r = random.Random(f'limit {seed}'); n = r.randint(2, 14); some = r.choice([.1, .3, .5])
         # The calls of each function: which one, and which of the two values it gets for each parameter.
         self.calls = [[(r.randrange(n), *r.choice([(0, 1), (0, 1), (0, 1), (1, 0), (1, 0), (0, 0), (1, 1)])) for _ in range(r.randint(0, 3))] for _ in range(n)]
-        self.uses = [[(r.choice(['area', 'area', 'weight', '+', '<']), r.randrange(2)) for _ in range(r.random() < some)] for _ in range(n)]
+        self.uses = [[(r.choice(['area', 'area', 'weight', '+', '<', *list(USES)[4:]]), r.randrange(2)) for _ in range(r.random() < some)] for _ in range(n)]
         self.users = []
         for _ in range(r.randint(2, 10)):
             limits = [sorted(r.sample(['Shape', 'Weighed'], r.choice([1, 1, 2])), key=lambda _: r.random()) for _ in range(r.choice([1, 1, 2]))]
@@ -69,8 +79,11 @@ class Program:
             for k, (j, a, b) in enumerate(self.calls[i]):
                 if n > k: h(j, (vs[a], vs[b]), n - 1)
             for use, k in self.uses[i]:
-                box, x = vs[k]; out.append({'area': x * 10 if box else x + 5, 'weight': x * 100 if box else x + 6, '+': 2 * x, '<': 'false'}[use])
+                box, x = vs[k]; area = x * 10 if box else x + 5
+                if use not in ('close', 'close all'): out.append({'area': area, 'weight': x * 100 if box else x + 6, '+': 2 * x, '<': 'false', 'around': area * 3, 'around, weight': area * 4}[use])
             out.append(n)
+            for use, k in self.uses[i]:
+                box, x = vs[k]; out.extend([x * 10 if box else x + 5] * {'close': 1, 'close all': 2}.get(use, 0))
         for u in users: i, _, values = self.users[u]; h(i, tuple((False, 1) if v is None else (True, u + 2 + v) for v in values), 3)
         boxes = lambda u: ', '.join(f'&Box(n: {u + 2 + k})' for k in range(len(self.users[u][1]))); main = '; '.join(f'f{u}({boxes(u)})' for u in users)
         return f'fn main() {{ {main} }}\n', out
