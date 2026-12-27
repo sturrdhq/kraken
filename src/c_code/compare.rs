@@ -266,7 +266,7 @@ impl CFile<'_> {
                 }
                 answered.forget();
                 let headers: Vec<String> = self.headers.iter().map(|header| format!("\"{}\"", header.name)).collect();
-                let changed = Failure::new("c-header", format!("{} has other constants or structs now", headers.join(" or ")));
+                let changed = Failure::new("c-header", format!("the constants or structs in {} have changed", headers.join(" or ")));
                 return Err(Problem::Other(changed.with_help("build it again, and Kraken asks clang for the new ones")));
             }
             for error in errors.iter().filter(|error| guesses.can_be_macro(error).is_none()) {

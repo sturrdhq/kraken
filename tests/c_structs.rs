@@ -429,7 +429,7 @@ fn main() {
     // The header changes after clang has answered.
     folder.write("before-functions", &format!("cat > new.h <<'END'\n{}END\nmv new.h pair.h\n", header("int a; long long b;")));
     folder.delete_kept("o");
-    let error = "error: \"pair.h\" has other constants or structs now\nhelp: build it again, and Kraken asks clang for the new ones\n";
+    let error = "error: the constants or structs in \"pair.h\" have changed\nhelp: build it again, and Kraken asks clang for the new ones\n";
     assert_eq!(run().0, error);
     fs::remove_file(folder.0.join("before-functions")).expect("the script is there");
     assert_eq!(run().0, "1 2\n");
@@ -439,7 +439,7 @@ fn main() {
 #[test]
 fn all_parts_come_from_the_same_header() {
     let changed = "error: `n.h` changed while the program was built\nhelp: build it again\n";
-    let new_number = "error: \"n.h\" has other constants or structs now\nhelp: build it again, and Kraken asks clang for the new ones\n";
+    let new_number = "error: the constants or structs in \"n.h\" have changed\nhelp: build it again, and Kraken asks clang for the new ones\n";
     let header = number_header(2);
     let change = format!("cat > new.h <<'END'\n{header}END\nmv new.h n.h\n");
     let cases = [

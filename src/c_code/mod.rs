@@ -434,7 +434,8 @@ impl Object {
         let mut files = files_read(rule.as_deref().unwrap_or_default());
         // The files with the small functions are in the cache folder too, and only there while clang reads them.
         files.retain(|file| Path::new(file).parent() != self.start.parent());
-        let files: Vec<_> = files.into_iter().map(|file| { let about = About::new(&file); (file, about) }).collect();
+        let mut ways = HashMap::new();
+        let files: Vec<_> = files.into_iter().map(|file| { let about = About::with_way(&file, &mut ways); (file, about) }).collect();
         let list = rule.and_then(|_| self.list_of(&files, started));
         let now = SystemTime::now();
         let read = files.into_iter().map(|(file, about)| {
@@ -478,7 +479,10 @@ impl Object {
         let files: Vec<&str> = files.iter().map(|(file, _)| file.as_str()).collect();
         // A new one may have appeared after clang looked for it.
         let others = self.same_names(&files).into_iter();
-        let others = others.map(|file| About::new(&file).filter(is_settled).map(|_| format!("{SAME_NAME} {file}\n")));
+        let mut ways = HashMap::new();
+        let others = others.map(|file| {
+            About::with_way(&file, &mut ways).filter(is_settled).map(|_| format!("{SAME_NAME} {file}\n"))
+        });
         Some(read + &others.collect::<Option<String>>()?)
     }
 }
@@ -519,10 +523,48 @@ impl About {
         let about = fs::metadata(file).ok()?;
         let since = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let content = about.modified().ok()?;
-        let any = UNIX_EPOCH + Duration::new(about.ctime().try_into().unwrap_or(0), about.ctime_nsec().try_into().unwrap_or(0));
+        let any = any_change(&about);
         let text = format!("{}:{}:{}:{}", about.len(), since(content), since(any), about.ino());
         Some(About { text, changed: content.max(any), changed_any: any })
     }
+
+    /// The same, but also with the changes on the way to the file, see `way_changed`.
+    fn with_way(file: &str, ways: &mut HashMap<PathBuf, SystemTime>) -> Option<About> {
+        let about = About::new(file)?;
+        let way = way_changed(Path::new(file), ways);
+        Some(About { changed: about.changed.max(way), changed_any: about.changed_any.max(way), ..about })
+    }
+}
+
+/// The time of the last change of any kind.
+fn any_change(about: &fs::Metadata) -> SystemTime {
+    UNIX_EPOCH + Duration::new(about.ctime().try_into().unwrap_or(0), about.ctime_nsec().try_into().unwrap_or(0))
+}
+
+/// When a link on the way to this file has last changed, or when a folder on it was last moved. After that, there can be
+/// another file with this name, and it can be old. `brew upgrade` changes such links. `known` has what was asked before.
+fn way_changed(path: &Path, known: &mut HashMap<PathBuf, SystemTime>) -> SystemTime {
+    if let Some(time) = known.get(path) {
+        return *time;
+    }
+    // A link can lead to itself.
+    known.insert(path.to_path_buf(), UNIX_EPOCH);
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let mut last = if folder == path { UNIX_EPOCH } else { way_changed(folder, known) };
+    if let Ok(about) = fs::symlink_metadata(path) {
+        let any = any_change(&about);
+        if about.is_symlink() {
+            last = last.max(any);
+            if let Ok(target) = fs::read_link(path) {
+                last = last.max(way_changed(&folder.join(target), known));
+            }
+        } else if about.is_dir() && about.modified().is_ok_and(|content| content != any) {
+            // A new file in a folder changes both of its times.
+            last = last.max(any);
+        }
+    }
+    known.insert(path.to_path_buf(), last);
+    last
 }
 
 /// The files in a rule for `make`, such as `x.o: a.c \` with ` b\ c.h` in the next line.
@@ -755,6 +797,36 @@ mod tests {
         assert_eq!(object.list_of(&files, now + Duration::from_secs(60)), None);
         assert_ne!(object.made_from(&list), object.made_from(""));
         fs::remove_file(&file).unwrap();
+    }
+
+    /// The file itself is old, but its name leads to it only since a moment ago.
+    #[test]
+    fn links_and_moved_folders_on_the_way_count() {
+        let folder = std::env::temp_dir().join(format!("kraken_way_{}", process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(folder.join("v1/in")).unwrap();
+        fs::write(folder.join("v1/in/a.h"), "").unwrap();
+        std::os::unix::fs::symlink("v1", folder.join("last")).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let start = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(50));
+        let is_new = |file: &str| {
+            let about = About::with_way(folder.join(file).to_str().unwrap(), &mut HashMap::new()).expect("it is there");
+            [about.changed > start, about.changed_any > start]
+        };
+        fs::write(folder.join("v1/in/b.h"), "").unwrap();
+        assert_eq!(is_new("v1/in/a.h"), [false; 2], "another file in the folder is new");
+        assert_eq!(is_new("last/in/a.h"), [false; 2]);
+        // Two links one after the other, and only the first one is new.
+        std::os::unix::fs::symlink("last", folder.join("first")).unwrap();
+        assert_eq!(is_new("first/in/a.h"), [true; 2]);
+        assert_eq!(is_new("last/in/a.h"), [false; 2]);
+        fs::rename(folder.join("v1"), folder.join("v2")).unwrap();
+        assert_eq!(is_new("v2/in/a.h"), [true; 2]);
+        // A link that leads to itself has no end.
+        std::os::unix::fs::symlink("round", folder.join("round")).unwrap();
+        way_changed(&folder.join("round"), &mut HashMap::new());
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
