@@ -997,6 +997,9 @@ impl Loader<'_> {
                 {
                     return missing.with_note(why);
                 }
+                if let Some(why) = self.hidden_by_own_name(path, own) {
+                    return missing.with_note(why);
+                }
                 if let Some(better) = self.similar(place, &folder, part, own) {
                     return missing.with_help(format!("did you mean `\"{better}\"`?"));
                 }
@@ -1025,6 +1028,18 @@ impl Loader<'_> {
             true => problem.with_help(format!("write `import \"{module}\"`")),
             false => problem,
         }
+    }
+
+    /// In examples/ and tests/ of the library `colors`, `import "colors/help"` never means the folder `colors` next to
+    /// the file.
+    fn hidden_by_own_name(&mut self, path: &Ident, own: usize) -> Option<String> {
+        let first = path.name.split('/').next().filter(|first| self.own_word.as_deref() == Some(first))?;
+        if self.places[own].home != Home::Project {
+            return None;
+        }
+        let top = self.project.top.clone();
+        let is_folder = self.names_in(&top).get(first) == Some(&true);
+        is_folder.then(|| format!("`{first}` is the library itself, not the folder `{}`", shown(&top.join(first))))
     }
 
     /// Why a library can't import this, if the program or the library that needs it could.
