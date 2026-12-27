@@ -20,6 +20,9 @@ use crate::versions::Release;
 /// The files of a library by their path, such as `src/names/list.kr`.
 pub type Files = BTreeMap<String, Vec<u8>>;
 
+/// The folder in the cache.
+const FOLDER: &str = "libraries";
+
 /// The list of the files, next to them.
 const LIST: &str = ".files";
 
@@ -38,12 +41,30 @@ fn sha256(content: &[u8]) -> String {
     sum.hex_digest()
 }
 
+/// The folder with all libraries, if this computer has one. This only looks.
+pub fn folder_if_there() -> Option<PathBuf> {
+    let folder = cache::folder_if_there()?.ok()?.join(FOLDER);
+    folder.is_dir().then_some(folder)
+}
+
+/// How many libraries are in this folder, and how large they are together.
+pub fn size(folder: &Path) -> (usize, u64) {
+    let (mut count, mut size) = (0, 0);
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        // Each line of the list has the length of a file. An unfinished download has no list.
+        let Ok(list) = fs::read_to_string(entry.path().join(LIST)) else { continue };
+        count += 1;
+        size += list.lines().filter_map(|line| line.split(' ').nth(1)?.parse::<u64>().ok()).sum::<u64>();
+    }
+    (count, size)
+}
+
 pub struct Store(PathBuf);
 
 impl Store {
     /// Finds the folder in the cache of this user, and makes it if it isn't there.
     pub fn open() -> Result<Store, String> {
-        let store = Store(cache::folder()?.join("libraries"));
+        let store = Store(cache::folder()?.join(FOLDER));
         let tags = store.0.join("tags");
         cache::make_folder(&tags).map_err(|err| format!("could not create `{}`: {}", tags.display(), why_unreadable(&err)))?;
         Ok(store)

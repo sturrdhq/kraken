@@ -37,6 +37,7 @@ use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
 use crate::span::{Diagnostic, Label, Span};
 use crate::stdlib;
+use crate::store;
 use crate::token::{Token, TokenKind};
 
 const KEYWORDS: [&str; 23] = [
@@ -293,7 +294,8 @@ impl OpenFiles {
         copy.unwrap_or_else(|| path.to_path_buf())
     }
 
-    /// True for a file of the standard library. What it does is worth reading, but nobody can change it.
+    /// True for a file of the standard library, or of a library from git. What it does is worth reading, but nobody can
+    /// change it.
     fn is_library(&self, uri: &str) -> bool {
         path_of(uri).is_some_and(|path| self.library.has(&path))
     }
@@ -343,9 +345,9 @@ impl Library {
         is_there.then_some(copy)
     }
 
-    /// True for a file of the standard library, and for the copy of one.
+    /// True for a file of the standard library, for the copy of one, and for a file that was downloaded.
     fn has(&self, path: &Path) -> bool {
-        path.starts_with(IN_PROGRAM) || self.as_copy(path).is_some() || self.is_older(path)
+        path.starts_with(IN_PROGRAM) || self.as_copy(path).is_some() || self.is_older(path) || is_download(path)
     }
 
     /// True for a copy that another version of `kraken` made. It can still be open after an installation.
@@ -367,6 +369,12 @@ impl Library {
         }
         Some(real_path(path)).filter(|path| path.starts_with(folder))
     }
+}
+
+/// True for a file of a library from git, in the folder with all downloads.
+fn is_download(path: &Path) -> bool {
+    let folder = store::folder_if_there();
+    folder.is_some_and(|folder| path.starts_with(&folder) || real_path(path).starts_with(real_path(&folder)))
 }
 
 /// The path without any links. The last parts of it don't have to be there yet.

@@ -5,6 +5,7 @@
 
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -474,13 +475,11 @@ fn repositories_that_are_no_library() {
     // Things that only git can make: a name with `..`, and a repository inside of this one.
     computer.publish(address, "1.4.0", "", &[code]);
     let blob = computer.git(address, "hash-object -w src/c.kr");
-    for (path, message) in [("src/sub", "`src/sub` is another repository (a submodule)")] {
-        let commit = computer.git(address, "rev-parse HEAD");
-        computer.git(address, &format!("update-index --add --cacheinfo 160000,{commit},{path}"));
-        computer.git(address, "commit --quiet -m sub");
-        computer.git(address, "tag --force v1.4.0");
-        refused(message);
-    }
+    let commit = computer.git(address, "rev-parse HEAD");
+    computer.git(address, &format!("update-index --add --cacheinfo 160000,{commit},src/sub"));
+    computer.git(address, "commit --quiet -m sub");
+    computer.git(address, "tag --force v1.4.0");
+    refused("`src/sub` is another repository (a submodule)");
     for name in ["..", ".git", "."] {
         let make = format!(
             "blob={blob}; top=$(printf '100644 blob %s\\tx.kr\\n' $blob | git mktree); in=$(printf '100644 blob %s\\tc.kr\\n040000 tree %s\\t{name}\\n' $blob $top | git mktree); \
@@ -756,4 +755,64 @@ fn from_a_folder_to_git() {
     computer.kraken("add").is("added github.com/ada/colors 1.4.0\n");
     computer.kraken("run").is("28\n");
     assert!(!computer.0.join("paint/kraken.lock").exists());
+}
+
+/// Sends these messages to the server for editors, and returns everything that it answers.
+fn editor(computer: &Computer, messages: &[String]) -> String {
+    let mut command = computer.command(env!("CARGO_BIN_EXE_kraken"), "shop");
+    command.arg("lsp").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+    let mut server = command.spawn().expect("starts the server");
+    let start = r#"{"id":1,"method":"initialize","params":{}}"#.to_string();
+    let end = [r#"{"id":99,"method":"shutdown"}"#.to_string(), r#"{"method":"exit"}"#.to_string()];
+    let mut input = server.stdin.take().expect("a pipe");
+    for message in [start].iter().chain(messages).chain(&end) {
+        write!(input, "Content-Length: {}\r\n\r\n{message}", message.len()).expect("is sent");
+    }
+    text(&server.wait_with_output().expect("ends").stdout)
+}
+
+fn opened(path: &std::path::Path, text: &str) -> String {
+    let text = text.replace('"', "\\\"").replace('\n', "\\n");
+    format!(r#"{{"method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file://{}","text":"{text}"}}}}}}"#, path.display())
+}
+
+/// The editor shows libraries, but it never downloads one and never changes a downloaded file.
+#[test]
+fn in_the_editor() {
+    let computer = shop();
+    computer.kraken("add").is("added github.com/ada/colors 1.4.0\n");
+    let _ = computer.calls();
+    let main = computer.0.join("shop/src/main.kr");
+    let file = computer.cached().join("src/c.kr");
+    let ask = |id: usize, method: &str, path: &std::path::Path, line: usize, character: usize, more: &str| {
+        let uri = path.display();
+        format!(r#"{{"id":{id},"method":"textDocument/{method}","params":{{"textDocument":{{"uri":"file://{uri}"}},"position":{{"line":{line},"character":{character}}}{more}}}}}"#)
+    };
+    // `red` leads to the file in the cache.
+    let said = editor(&computer, &[opened(&main, MAIN), ask(2, "definition", &main, 2, 27, "")]);
+    assert!(said.contains(&format!("file://{}", file.display())), "{said}");
+    assert!(!said.contains("\"severity\""), "{said}");
+
+    // There, a mistake isn't shown, and nothing is renamed or formatted.
+    let wrong = "import \"names\"\npub fn red()   -> int { return true }\n";
+    let said = editor(&computer, &[
+        opened(&file, wrong),
+        ask(2, "rename", &file, 1, 8, r#","newName":"blue""#),
+        ask(3, "formatting", &file, 0, 0, ""),
+    ]);
+    assert!(!said.contains("type mismatch") && !said.contains("newText"), "{said}");
+    // The same mistake in a file of the project is one.
+    let said = editor(&computer, &[opened(&main, "fn main() { let x: int = true }\n")]);
+    assert!(said.contains("type mismatch"), "{said}");
+    // Also from the program, the name of a library stays.
+    let said = editor(&computer, &[opened(&main, MAIN), ask(2, "rename", &main, 2, 27, r#","newName":"blue""#)]);
+    assert!(!said.contains("newText"), "{said}");
+
+    let said = computer.kraken("doctor");
+    assert!(said.out.contains("libraries: 1 from git, 1 MB in "), "{}", said.out);
+
+    computer.forget_downloads();
+    let said = editor(&computer, &[opened(&main, MAIN)]);
+    assert!(said.contains("github.com/ada/colors 1.4.0 is not on this computer yet. `kraken build` downloads it"), "{said}");
+    assert_eq!(computer.calls(), 0);
 }

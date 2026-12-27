@@ -11,7 +11,7 @@ use crate::cpu::Cpu;
 use crate::diagnostics::ColorMode;
 use crate::lint::Style;
 use crate::modules::{self, Unsaved};
-use crate::{VERSION, cache, codegen_c, ir, stdlib};
+use crate::{VERSION, cache, codegen_c, ir, stdlib, store};
 
 /// The program that is compiled and run, and what it prints.
 const PROGRAM: &str = "fn main() {
@@ -53,7 +53,13 @@ pub fn run() -> i32 {
 
     match cache::folder_if_there() {
         None => report.ok("cache: empty"),
-        Some(Ok(root)) => report.ok(&format!("cache: {} MB in {}", cache::size(&root).div_ceil(1_000_000), root.display())),
+        Some(Ok(root)) => {
+            report.ok(&format!("cache: {} MB in {}", cache::size(&root).div_ceil(1_000_000), root.display()));
+            if let Some(folder) = store::folder_if_there() {
+                let (count, size) = store::size(&folder);
+                report.ok(&format!("libraries: {count} from git, {} MB in {}", size.div_ceil(1_000_000), folder.display()));
+            }
+        }
         Some(Err(problem)) => {
             report.fail(&format!("cache: {problem}"));
             say(&cache::help(&problem).map_or(String::new(), |help| format!("\nFor the cache, {help}.")));
