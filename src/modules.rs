@@ -101,14 +101,14 @@ impl Project {
         let (program, registry, items, mut errors) = self.check_with_names(false);
         // With mistakes, the lists could have gaps.
         if errors.is_empty() && self.errors().next().is_none() {
-            errors = self.reaches_more(&items);
+            errors = self.reaches_more(&items).into_iter().map(|(_, error)| error).collect();
         }
         (program, registry, errors)
     }
 
     /// What libraries can reach without a word about it in `kraken.lock`. The files are the ones that were checked when
-    /// it was written, so somebody changed it by hand, or this Kraken finds more.
-    fn reaches_more(&self, items: &[Named]) -> Vec<Diagnostic> {
+    /// it was written, so somebody changed it by hand, or this Kraken finds more. Each comes with its place in `libraries`.
+    fn reaches_more(&self, items: &[Named]) -> Vec<(usize, Diagnostic)> {
         let mut errors = Vec::new();
         // Libraries have no C code.
         for list in reach::lists(self, items, &Settings::default()) {
@@ -121,13 +121,20 @@ impl Project {
                 let message = format!("`kraken.lock` doesn't say that `{name}` {version} can reach {}", kind.shown());
                 let note = "either somebody changed `kraken.lock`, or this Kraken finds more than the one that wrote it";
                 let help = "run `kraken add`, which asks before it changes that";
-                errors.push(Diagnostic::error(message, place).with_code("library-reach").with_note(note).with_help(help));
+                let error = Diagnostic::error(message, place).with_code("library-reach").with_note(note).with_help(help);
+                errors.push((library, error));
             }
         }
         errors
     }
 
-    /// The same, and all items with the names in them, for `reach::lists`. `with_tests` adds the tests of every file to
+    /// The same without the types, for the editor. None if a mistake is in the way.
+    pub fn more_than_in_lock(&self) -> Option<Vec<(usize, Diagnostic)>> {
+        let (_, items, errors) = names::join_with_names(self, false);
+        (errors.is_empty() && self.errors().next().is_none()).then(|| self.reaches_more(&items))
+    }
+
+    /// The same as `check`, and all items with the names in them, for `reach::lists`. `with_tests` adds the tests of every file to
     /// them, and the mistakes in the names there.
     pub fn check_with_names(&self, with_tests: bool) -> (Program, TypeRegistry, Vec<Named>, Vec<Diagnostic>) {
         let (program, items, errors) = names::join_with_names(self, with_tests);
