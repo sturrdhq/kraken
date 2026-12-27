@@ -14758,7 +14758,7 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
         let text = reply.get("result").get("contents").get("value").clone();
         assert!(text.as_str().unwrap_or_default().contains("It is round."), "{text}");
 
-        let src = with("[\"Circle\": [], \"\"]");
+        let src = with("[\"Circle\": [], \"\": []]");
         let reply = ask_in(&mut files(&src), "main.kr", ("[], \"", ""), "completion", &[]);
         let found: Vec<_> = reply.get("result").as_arr().iter().map(|i| (i.get("label").to_string(), i.get("kind").as_usize())).collect();
         assert_eq!(found, [("\"Empty\"".to_string(), Some(VARIANT)), ("\"Line\"".to_string(), Some(VARIANT))]);

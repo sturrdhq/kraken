@@ -68,9 +68,10 @@ const TYPE: &str = "type";
 const VALUE: &str = "value";
 /// A message names at most so many variants.
 const MOST_VARIANTS: usize = 8;
-/// An enum with more variants with values than this has a function for each of them. In a debug build, a function has a
-/// place on the stack for each of its variables, and a value inside of another one needs all of that again.
-const MOST_IN_ONE: usize = 6;
+/// An enum with more values than this in all its variants has a function for each variant. In a debug build, a function has a
+/// place on the stack for each of its variables: about 300 bytes for a value here. A value inside of another one needs all
+/// of that again, and there can be 128 levels in a text. In one function, the program is smaller.
+const MOST_IN_ONE: usize = 32;
 
 /// A function of the library whose body is made here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +221,7 @@ fn variants<'r>(registry: &'r TypeRegistry, name: &str) -> Vec<Variant<'r>> {
 
 /// True if each variant with values gets its own function.
 fn is_split(all: &[Variant]) -> bool {
-    all.iter().filter(|variant| !variant.members.is_empty()).count() > MOST_IN_ONE
+    all.iter().map(|variant| variant.places.len()).sum::<usize>() > MOST_IN_ONE
 }
 
 /// True for an enum whose variants are only names. Then each one is a text in JSON.
@@ -740,20 +741,54 @@ fn inside(registry: &TypeRegistry, name: &str, way: Way) -> Vec<Type> {
     }
 }
 
+/// The names of the types directly in what is written for the type `name`.
+fn names_inside(registry: &TypeRegistry, name: &str) -> Vec<String> {
+    inside(registry, name, Way::Write).iter().filter_map(name_in).map(str::to_string).collect()
+}
+
 /// True if a value of the type `name` can have others of the same type inside.
 fn contains_itself(registry: &TypeRegistry, name: &str) -> bool {
-    let mut found = false;
-    for ty in inside(registry, name, Way::Write) {
-        each_type(registry, &ty, Way::Write, &mut |inner| found |= inner == name);
+    let mut seen = HashSet::new();
+    let mut waiting = names_inside(registry, name);
+    while let Some(inner) = waiting.pop() {
+        if inner == name {
+            return true;
+        }
+        if !seen.contains(&inner) {
+            waiting.extend(names_inside(registry, &inner));
+            seen.insert(inner);
+        }
     }
-    found
+    false
 }
 
 /// True if there can be any number of levels in a value of the type `ty`.
 fn has_no_end(registry: &TypeRegistry, ty: &Type) -> bool {
-    let mut found = false;
-    each_type(registry, ty, Way::Write, &mut |name| found |= contains_itself(registry, name));
-    found
+    /// How far the search is with a type.
+    enum Step {
+        Look(String),
+        /// Everything inside of it was looked at.
+        Leave(String),
+    }
+    // The types that the search is inside of now, and the ones that it is done with.
+    let (mut around, mut done) = (HashSet::new(), HashSet::new());
+    let mut waiting: Vec<Step> = name_in(ty).map(|name| Step::Look(name.to_string())).into_iter().collect();
+    while let Some(step) = waiting.pop() {
+        match step {
+            Step::Leave(name) => {
+                around.remove(&name);
+                done.insert(name);
+            }
+            Step::Look(name) if around.contains(&name) => return true,
+            Step::Look(name) if done.contains(&name) => {}
+            Step::Look(name) => {
+                waiting.push(Step::Leave(name.clone()));
+                waiting.extend(names_inside(registry, &name).into_iter().map(Step::Look));
+                around.insert(name);
+            }
+        }
+    }
+    false
 }
 
 /// True if an `impl` has a mistake that says how a type in `ty` is read or written.
@@ -795,11 +830,8 @@ pub(super) fn body(
     variant: Option<usize>,
     start: usize,
 ) -> Option<(Block, HashMap<String, Type>, usize)> {
-    // A type that is only a name can have no JSON by itself, and that is fine.
-    if made != Made::ReadName && problem(registry, ty, made.way(), &[]).is_some() {
-        return None;
-    }
-    if has_mistake(registry, ty, made.way()) {
+    // For one variant, the whole enum was looked at already. And a type that is only a name can have no JSON by itself.
+    if variant.is_none() && (made != Made::ReadName && problem(registry, ty, made.way(), &[]).is_some() || has_mistake(registry, ty, made.way())) {
         return None;
     }
     let is_pretty = matches!(made, Made::WritePretty | Made::PrettyVariant);
@@ -1155,7 +1187,7 @@ impl<'r> Code<'r> {
             }
             Type::Enum(name) if own(self.registry, name, Way::Read).is_none() && is_only_names(self.registry, name) => {
                 self.line("let mut next = 0");
-                self.find_variant(&variants(self.registry, name), "return none");
+                self.find_variant(&variants(self.registry, name));
                 Some(self.nth_variant(name))
             }
             Type::Struct(name) | Type::Enum(name) => {
@@ -1239,7 +1271,7 @@ impl<'r> Code<'r> {
         let what = if is_plain { any_of(&all) } else { format!("an object with a `{TYPE}`") };
         self.line("parser.next_byte()\nlet start = parser.at\nlet mut form = 0u8\nlet mut next = 0");
         self.line(&format!("let name = parser.variant(level, &mut form, {}) else {{ return none }}", literal(&what)));
-        self.find_variant(&all, "return none");
+        self.find_variant(&all);
         self.line("if form == 2u8 { parser.at = start + 1 }");
         let end = "if form != 0u8 && !parser.end_variant(form, level + 1) { return none }";
         if is_plain {
@@ -1281,12 +1313,12 @@ impl<'r> Code<'r> {
         self.ty(&Type::Array(Box::new(Type::Bool), i))
     }
 
-    /// Sets `next` to the number of the variant that is called `name`. `wrong` is for every other name.
-    fn find_variant(&mut self, all: &[Variant], wrong: &str) {
+    /// Sets `next` to the number of the variant that is called `name`. Every other name is a mistake.
+    fn find_variant(&mut self, all: &[Variant]) {
         let names: Vec<(&str, usize)> = all.iter().enumerate().map(|(i, variant)| (variant.name, i)).collect();
         self.find_name(&names, all.len());
         self.line(&format!("if next == {} {{", all.len()));
-        self.line(&format!("parser.wrong(parser.name_at, 25u8, {})\n{wrong}\n}}", literal(&any_of(all))));
+        self.line(&format!("parser.wrong(parser.name_at, 25u8, {})\nreturn none\n}}", literal(&any_of(all))));
     }
 
     /// The variant with the number `next` of an enum that is only names.

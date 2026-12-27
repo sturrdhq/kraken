@@ -47,6 +47,10 @@ impl Codable for Event {
     }
 }
 
+impl Codable for Got[T] {
+    fn fields() -> [&str: [Field]] { return ["No": [Field.Name("nothing")]] }
+}
+
 struct Lamp {
     light: Light
     old: Light?
@@ -69,7 +73,8 @@ fn event(text: &str) -> str {
     return json.stringify(&event)
 }
 
-test "an enum that is only names is a text" {
+/// An enum that is only names is a text.
+fn only_names() {
     assert(json.stringify(&Light.Red) == "\"Red\"")
     assert(json.stringify(&[Light.Green, Light.Blue]) == "[\"Green\",\"Blue\"]")
     assert(light("\"Red\"") == "\"Red\"")
@@ -77,7 +82,8 @@ test "an enum that is only names is a text" {
     assert(light("\"Gr\\u0065en\"") == "\"Green\"")
 }
 
-test "the object with `type` is read as well" {
+/// The object with `type` is read as well.
+fn both_forms() {
     assert(light("{\"type\":\"Green\"}") == "\"Green\"")
     assert(light("{ \"type\" : \"Green\" }") == "\"Green\"")
     assert(light("{\"a\":[1,{\"type\":\"Red\"}],\"type\":\"Green\",\"b\":null}") == "\"Green\"")
@@ -86,7 +92,8 @@ test "the object with `type` is read as well" {
     assert(shape("{\"x\":1,\"type\":\"Empty\",\"y\":{\"type\":5}}") == "{\"type\":\"Empty\"}")
 }
 
-test "variants with values" {
+/// Variants with values.
+fn variants_with_values() {
     assert(json.stringify(&Shape.Circle(r: 1.5)) == "{\"type\":\"Circle\",\"r\":1.5}")
     assert(json.stringify(&Shape.Num(5)) == "{\"type\":\"Num\",\"value\":5}")
     assert(
@@ -111,7 +118,8 @@ test "variants with values" {
     assert(shape(&text) == text)
 }
 
-test "every value comes back" {
+/// Every value comes back.
+fn there_and_back() {
     let all = [
         Shape.Circle(r: -0.5),
         Shape.Rect(at: Point(x: 1, y: 2), size: Point(x: 3, y: 4), tags: []),
@@ -133,7 +141,8 @@ test "every value comes back" {
     assert(pretty == all)
 }
 
-test "the members can have any order, and `type` can be the last one" {
+/// The members can have any order, and `type` can be the last one.
+fn any_order() {
     let wanted = "{\"type\":\"Mix\",\"value\":[1,true],\"name\":\"x\"}"
     assert(shape("{\"type\":\"Mix\",\"name\":\"x\",\"value\":[1,true]}") == wanted)
     assert(shape("{\"name\":\"x\",\"value\":[1,true],\"type\":\"Mix\"}") == wanted)
@@ -150,7 +159,8 @@ test "the members can have any order, and `type` can be the last one" {
     assert(shape("{\"typ\\u0065\":\"Mi\\u0078\",\"name\":\"x\",\"value\":[1,true]}") == wanted)
 }
 
-test "an optional value can be missing" {
+/// An optional value can be missing.
+fn optional_values() {
     assert(shape("{\"type\":\"Maybe\"}") == "{\"type\":\"Maybe\",\"n\":null,\"note\":null}")
     assert(shape("\"Maybe\"") == "{\"type\":\"Maybe\",\"n\":null,\"note\":null}")
     assert(
@@ -159,7 +169,8 @@ test "an optional value can be missing" {
     )
 }
 
-test "what is wrong, and where" {
+/// What is wrong, and where.
+fn what_is_wrong() {
     let names = "`Circle`, `Rect`, `Num`, `Pair`, `Mix`, `Maybe` or `Empty`"
     assert(
         light("\"Purple\"") ==
@@ -209,7 +220,8 @@ test "what is wrong, and where" {
     assert(shape(rect) == "at.y: expected a number, found true (line 1, column 32)")
 }
 
-test "a list of values without names has all of them" {
+/// A list of values without names has all of them.
+fn lists_of_values() {
     assert(
         shape("{\"type\":\"Pair\",\"value\":5}") ==
             "value: expected a list of exactly 2 values, found 5 (line 1, column 24)",
@@ -236,7 +248,8 @@ test "a list of values without names has all of them" {
     )
 }
 
-test "a name that is there twice" {
+/// A name that is there twice.
+fn twice() {
     assert(
         shape("{\"type\":\"Circle\",\"r\":1,\"r\":2}") == "line 1, column 24: `r` is there twice",
     )
@@ -256,7 +269,8 @@ test "a name that is there twice" {
     assert(light("{\"type\":\"Red\",\"a\":1,\"type\":\"Red\"}").contains("`type` is there twice"))
 }
 
-test "a variant with another name" {
+/// A variant with another name.
+fn other_names() {
     assert(
         json.stringify(&Event.InputText(text: str("a"))) ==
             "{\"type\":\"input_text\",\"text\":\"a\"}",
@@ -274,7 +288,8 @@ test "a variant with another name" {
     )
 }
 
-test "an enum that contains itself" {
+/// An enum that contains itself.
+fn contains_itself() {
     let tree = Tree.Two(Tree.Node(kids: [Tree.Leaf(1), Tree.Node(kids: [])]), Tree.Leaf(2))
     let text = json.stringify(&tree)
     let leaf = "{\"type\":\"Leaf\",\"value\":1}"
@@ -292,12 +307,13 @@ test "an enum that contains itself" {
     assert(pretty == tree)
 }
 
-test "a generic enum" {
+/// A generic enum.
+fn generic() {
     let all: [Got[str]] = [Got.One(str("a")), Got.Many(all: [str("b")], first: none), Got.No]
     let text = json.stringify(&all)
     assert(
         text ==
-            "[{\"type\":\"One\",\"value\":\"a\"},{\"type\":\"Many\",\"all\":[\"b\"],\"first\":null},{\"type\":\"No\"}]",
+            "[{\"type\":\"One\",\"value\":\"a\"},{\"type\":\"Many\",\"all\":[\"b\"],\"first\":null},{\"type\":\"nothing\"}]",
     )
     let back: [Got[str]] = json.parse(&text) else err {
         assert(err.to_text() == "")
@@ -313,7 +329,8 @@ test "a generic enum" {
     assert(deep == Got.One(Got.One(Light.Red)))
 }
 
-test "in a struct, a map and an optional" {
+/// In a struct, a map and an optional.
+fn inside_of_others() {
     let text = "{\"light\":\"Red\",\"old\":null,\"by_name\":{\"a\":\"Blue\"},\"shapes\":[{\"type\":\"Num\",\"value\":1},{\"type\":\"Empty\"}]}"
     let lamp: Lamp = json.parse(text) else err {
         assert(err.to_text() == "")
@@ -332,7 +349,8 @@ test "in a struct, a map and an optional" {
     assert(false)
 }
 
-test "over several lines" {
+/// Over several lines.
+fn over_several_lines() {
     let shapes = [Shape.Mix(1, name: str("x"), true), Shape.Empty]
     let wanted = [
         "[", "  {", "    \"type\": \"Mix\",", "    \"value\": [", "      1,", "      true",
@@ -341,3 +359,49 @@ test "over several lines" {
     assert(json.pretty(&shapes) == wanted.join("\n"))
     assert(json.pretty(&Light.Red) == "\"Red\"")
 }
+
+fn main() {
+    only_names()
+    print("an enum that is only names is a text")
+    both_forms()
+    print("the object with `type` is read as well")
+    variants_with_values()
+    print("variants with values")
+    there_and_back()
+    print("every value comes back")
+    any_order()
+    print("the members can have any order, and `type` can be the last one")
+    optional_values()
+    print("an optional value can be missing")
+    what_is_wrong()
+    print("what is wrong, and where")
+    lists_of_values()
+    print("a list of values without names has all of them")
+    twice()
+    print("a name that is there twice")
+    other_names()
+    print("a variant with another name")
+    contains_itself()
+    print("an enum that contains itself")
+    generic()
+    print("a generic enum")
+    inside_of_others()
+    print("in a struct, a map and an optional")
+    over_several_lines()
+    print("over several lines")
+}
+
+//> an enum that is only names is a text
+//> the object with `type` is read as well
+//> variants with values
+//> every value comes back
+//> the members can have any order, and `type` can be the last one
+//> an optional value can be missing
+//> what is wrong, and where
+//> a list of values without names has all of them
+//> a name that is there twice
+//> a variant with another name
+//> an enum that contains itself
+//> a generic enum
+//> in a struct, a map and an optional
+//> over several lines

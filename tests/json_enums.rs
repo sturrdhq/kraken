@@ -163,3 +163,45 @@ fn main() {
     let closes = |name: &str| out.lines().filter(|line| *line == format!("close {name}")).count();
     assert_eq!([closes("a"), closes("b"), closes("c")], [6, 6, 0], "{out}");
 }
+
+/// A text can have 128 levels, also for a large enum in a debug build, where every value of every variant has its own place on
+/// the stack.
+#[test]
+fn many_levels_of_a_large_enum() {
+    for variants in [6, 60] {
+        let fields = |i: usize| format!("a{i}: int, b{i}: str, c{i}: [int], d{i}: float?, e{i}: [str: int]");
+        let all: String = (0..variants).map(|i| format!("    V{i}({})\n", fields(i))).collect();
+        let src = format!(
+            "import \"std/json\"
+enum Large {{
+{all}    In(Large)
+    Out
+}}
+fn read(levels: int) {{
+    let mut text = str(\"\\\"Out\\\"\")
+    for _ in 0..levels {{ text = f\"{{{{\\\"value\\\":{{text}},\\\"type\\\":\\\"In\\\"}}}}\" }}
+    let one: Large = json.parse(&text) else err {{
+        print(err.message)
+        return
+    }}
+    let again: Large = json.parse(&json.pretty(&one)) else err {{
+        print(err.message)
+        return
+    }}
+    print(again == one, json.stringify(&one).len())
+}}
+fn main() {{
+    // `Out` is a text here, and written as an object. So 127 around it can be read again.
+    read(127)
+    read(129)
+    let mut one = Large.Out
+    for _ in 0..500 {{ one = Large.In(one) }}
+    print(json.stringify(&one).len())
+}}
+"
+        );
+        let wanted = "true 2808\nmore than 128 arrays and objects inside each other\n11014\n";
+        let (out, problems) = Folder::new(&[("main.kr", &src)]).output("--debug");
+        assert_eq!((out.as_str(), problems.as_str()), (wanted, ""), "{variants}");
+    }
+}
