@@ -393,11 +393,12 @@ class Function:
             self.count += 1; self.loop = self.count; self.vars.append(Var(i, 'n', -1, self.closure)); self.block(depth + 1, r.randint(1, 4))
             del self.vars[there:]; self.loop = outer; return self.write(depth, '}', '}')
         if way == 26:
-            v = self.find('L', moving=True)
+            v = self.find('L')
             if v:
                 h = self.name('h')
                 if self.maybe(0.5): return self.write(depth, f'for {h} in &{v.name} {{ print("saw", {h}({x})) }}', f'for {h} in &{v.name} {{ println!("saw {{}}", {h}({x})) }}')
-                v.gone = True; self.write(depth, f'for {h} in {v.name} {{', f'for {h} in {v.name} {{'); self.say(depth + 1, (f'{h}({x})',) * 2)
+                # In Kraken, a list of what is copied by itself is still there after such a loop.
+                self.write(depth, f'for {h} in {v.name} {{', f'for {h} in {v.name}.clone() {{'); self.say(depth + 1, (f'{h}({x})',) * 2)
                 if self.maybe(0.4): self.write(depth + 1, 'break', 'break;')
                 return self.write(depth, '}', '}')
         if way == 27:
