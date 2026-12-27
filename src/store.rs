@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::cache;
 use crate::diagnostics::why_unreadable;
 use crate::lock::{Content, is_checksum};
-use crate::parallel_build::Sha256;
+use crate::sha256::Sha256;
 use crate::versions::Release;
 
 /// The files of a library by their path, such as `src/names/list.kr`.

@@ -31,6 +31,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - A closure that uses variables can go to C if C has a `void *` for it. In the declaration, that is `clicked.data`: `fn window_run(clicked: &mut fn(clicked.data, i32), clicked.data)`. The call is just `window_run(|id| { count += 1 })`.
 - C macros that are a statement, such as `do { .. } while (0)`, can be declared as functions too. Before, the linker stopped with `Undefined symbols`. And mistakes in the declaration of a macro have clear messages.
 - `kraken reach` shows for each module of a program whether it can use files, the network, other programs, C code or environment variables, and where: `the network: std/net, in src/report.kr:9:15`. It follows the code through other modules, and counts code that nobody calls too. The C files, libraries and frameworks in `kraken.toml` are in the list as well, with their place there.
+- Checksums use the instructions that the processor has for SHA-256. A check with a library of 10 MB from git needs less than half of the cycles that it needed before, and a build where nothing changed about 4% less.
 
 ## 0.3.0
 
