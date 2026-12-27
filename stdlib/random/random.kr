@@ -46,7 +46,12 @@ pub struct Random {
 
     /// Puts the items of a list in a random order.
     pub fn shuffle[T](&mut self, items: &mut [T]) {
-        for i in 1..items.len() { items.swap(i, below(self, i as u64 + 1) as usize) }
+        for i in 1..items.len() {
+            let other = below(self, i as u64 + 1) as usize
+            // It is always one of the items. clang doesn't know that, but with this line it leaves out the panic of `swap`.
+            if other >= items.len() { return }
+            items.swap(i, other)
+        }
     }
 
     /// Gives a list back in a random order: `let cards = dice.shuffled([1, 2, 3])`.
