@@ -10895,6 +10895,8 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 p(1)
             ),
 
+            // C can have any number in a `bool`.
+            "std/c::read" if ret_ty == Type::Bool => format!("    return *(const uint8_t*)v{} != 0;", p(0)),
             // With a `const T*`, clang would expect a place where a `T` can be. In a packed struct it can be anywhere.
             "std/c::read" => format!(
                 "\
