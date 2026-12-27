@@ -136,9 +136,10 @@ fn many_functions() -> String {
     (0..80).map(|i| format!("\nfn number{i}() {{ print({i}, \"of\", 80) }}\n")).collect()
 }
 
-fn run(program: &Path, what: &str, tasks: usize) -> Output {
+/// `code` is how the program has to end: with 0, or with 1 if a task crashes.
+fn run(program: &Path, what: &str, tasks: usize, code: i32) -> Output {
     let out = Command::new(program).args([what, &tasks.to_string()]).output().unwrap();
-    assert!(out.status.success(), "{what}: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(code), "{what}: {}", String::from_utf8_lossy(&out.stderr));
     out
 }
 
@@ -161,7 +162,7 @@ fn check(way: &str, program: &Path, what: &str, tasks: usize, expected: impl Fn(
     for (count, line) in (0..tasks).flat_map(expected) {
         *wanted.entry(line).or_default() += count;
     }
-    let found = counted(&run(program, what, tasks).stdout);
+    let found = counted(&run(program, what, tasks, 0).stdout);
     for (count, line) in &found {
         let start: String = line.chars().take(200).collect();
         assert_eq!(wanted.remove(line), Some(*count), "{way}, {what}: {} characters, {start}", line.len());
@@ -200,14 +201,15 @@ fn check_all(way: &str, more: &str, options: &[&str]) {
     check(way, &program, "slow", 20, |k| vec![(1, list(1000, &format!("slow {k}")))]);
 
     // After a crash in the middle of a line, the others can print, and on lines of their own.
-    let out = run(&program, "weak", 20);
+    let out = run(&program, "weak", 20, 1);
+    assert_eq!(String::from_utf8_lossy(&out.stderr).matches("kraken panic: list index").count(), 20, "{way}");
     let lines = counted(&out.stdout);
     let (after, cut): (Vec<_>, Vec<_>) = lines.iter().partition(|(_, line)| line.starts_with("after "));
     assert_eq!(after.len(), 20, "{way}, weak: {} lines", lines.len());
     assert!(cut.iter().all(|(_, line)| list(2000, "weak 7").starts_with(line.as_str())), "{way}, weak");
     assert_eq!(cut.iter().map(|(count, _)| count).sum::<usize>(), 20, "{way}, weak");
 
-    let found = counted(&run(&program, "errors", 20).stderr);
+    let found = counted(&run(&program, "errors", 20, 0).stderr);
     let wanted: Vec<_> = (0..10).map(|k| (10, k.to_string().repeat(200_000))).collect();
     assert!(found == wanted, "{way}, eprint: {} different lines", found.len());
 }
