@@ -458,7 +458,9 @@ fn fail(format: ErrorFormat, failure: Failure) -> ! {
 /// something is wrong with its `kraken.toml`.
 fn open_project(command: &str, format: ErrorFormat) -> Manifest {
     let Some(root) = manifest::find_root() else {
-        let message = "no file was given, and no `kraken.toml` was found in this folder or any parent folder";
+        // These never take a file.
+        let no_file = if ["add", "remove", "update"].contains(&command) { "" } else { "no file was given, and " };
+        let message = format!("{no_file}no `kraken.toml` was found in this folder or any parent folder");
         fail(format, Failure::new("no-project", message).with_usage(usage_of(command)));
     };
     let project = manifest::load(root).unwrap_or_else(|problem| stop_at(&problem, format));
@@ -494,6 +496,9 @@ fn run_add(args: &[String]) {
 
 /// `kraken remove colors`, `kraken update colors`, and `kraken update` to see what is new.
 fn run_change(command: &str, words: &[String]) {
+    let mut words = words.to_vec();
+    let mut known = HashSet::new();
+    words.retain(|word| known.insert(word.clone()));
     if let Some(option) = words.iter().find(|word| word.starts_with('-')) {
         stop(unknown_option(command, option));
     }
@@ -502,9 +507,9 @@ fn run_change(command: &str, words: &[String]) {
     }
     let project = open_project(command, ErrorFormat::Human);
     print_changes(match command {
-        "remove" => dependencies::remove(&project, words),
+        "remove" => dependencies::remove(&project, &words),
         _ if words.is_empty() => dependencies::news(&project),
-        _ => dependencies::update(&project, words),
+        _ => dependencies::update(&project, &words),
     });
 }
 

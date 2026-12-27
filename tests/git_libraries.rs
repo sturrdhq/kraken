@@ -951,6 +951,8 @@ fn add_that_does_not_work() {
         ("add github.com/ada/worse", "github.com/ada/names has no version 7.0.0, which github.com/ada/worse 1.0.0 needs"),
         ("add ../nothing", "`../nothing` can't be reached from this project"),
         ("add ../servers", "kraken.toml"),
+        ("add .", "`.` is this project itself"),
+        ("add ../shop/", "`../shop/` is this project itself"),
         ("add ./src", "kraken.toml"),
         ("add github.com/ada/names github.com/ada/bad", "usage: kraken add"),
         ("add --as x", "usage: kraken add"),
@@ -1003,6 +1005,8 @@ fn add_a_folder() {
     assert!(!computer.0.join("shop/kraken.lock").exists());
     computer.kraken("update").is("every library has its newest version\n");
     computer.kraken("update paint").says(&["`paint` is a folder, so there are no other versions"]);
-    computer.kraken("remove paint").is("");
+    computer.kraken("remove paint paint").is("");
     assert_eq!((computer.read("shop/kraken.toml"), computer.calls()), (toml, 0));
+    let mut command = computer.command(env!("CARGO_BIN_EXE_kraken"), "libs");
+    Said::of(command.args(["add", "./paint"]).output().expect("starts kraken")).says(&["error: no `kraken.toml` was found in this folder"]);
 }

@@ -40,6 +40,9 @@ pub fn add(project: &Manifest, typed: &str, word: Option<&str>) -> Result<Said, 
     let mut known = Known::new();
     let (name, from, value) = if typed.starts_with(['.', '/']) {
         let folder = from_root(project, Path::new(typed)).ok_or_else(|| wrong(format!("`{typed}` can't be reached from this project"), None))?;
+        if folder.as_os_str().is_empty() {
+            return Err(wrong(format!("`{typed}` is this project itself"), None));
+        }
         let written = folder.to_str().filter(|path| !path.contains(['\'', '\n', '\r'])).ok_or_else(|| wrong(format!("`{typed}` can't be written there"), None))?;
         let library = manifest::load_library(manifest::path_of(&project.root, written), word.unwrap_or("this library"))?;
         // A `'` starts a text in which nothing else has a meaning.
