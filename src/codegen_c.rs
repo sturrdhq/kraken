@@ -2928,14 +2928,15 @@ impl<'a> CGenerator<'a> {
     }
 
     /// A value that can lose parts has a type of its own.
-    fn guard_alone(&mut self, f: &IrFunction, Guard { local, flag, parts }: &Guard, inside: &mut String) {
+    fn guard_alone(&mut self, f: &IrFunction, guard: &Guard, inside: &mut String) {
+        let Guard { local, flag, parts } = guard;
         let (ty, ct) = (&f.locals[*local].ty, self.c_type(&f.locals[*local].ty));
         let Some(parts) = parts else {
             let m = self.mangle(ty);
             writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{m}))) KrGuard_{m} g{local} = {{ &v{local}, &v{flag} }};").unwrap();
             return;
         };
-        let gone: BTreeSet<LocalId> = parts.iter().flat_map(|part| &part.unless).copied().collect();
+        let gone = guard.gone();
         let name = format!("{}_{local}", c_fn_name(&f.name));
         let fields: String = gone.iter().map(|id| format!(" const bool* v{id};")).collect();
         let copies: String = gone.iter().map(|id| format!(" const bool v{id} = *g->v{id};")).collect();
@@ -2958,18 +2959,16 @@ impl<'a> CGenerator<'a> {
     /// says before that everything is closed.
     fn guard_together(&mut self, f: &IrFunction, guards: &[&Guard], given: &[LocalId], out: &mut Guards) {
         let name = format!("{}_{}", c_fn_name(&f.name), guards[0].local);
-        let gone = |parts: &Option<Vec<DropPart>>| -> BTreeSet<LocalId> {
-            parts.iter().flatten().flat_map(|part| &part.unless).copied().collect()
-        };
-        let flags: BTreeSet<LocalId> = guards.iter().flat_map(|guard| gone(&guard.parts).into_iter().chain([guard.flag])).collect();
+        let flags: BTreeSet<LocalId> = guards.iter().flat_map(|guard| guard.gone().into_iter().chain([guard.flag])).collect();
         let values: BTreeSet<LocalId> = guards.iter().map(|guard| guard.local).collect();
         let names: String = flags.iter().map(|id| format!(", v{id}")).collect();
         let fields: String = values.iter().map(|id| format!(" {} v{id};", self.local_c_type(f, *id))).collect();
         writeln!(self.out, "typedef struct {{ bool done{names};{fields} }} KrOwn_{name};").unwrap();
         writeln!(self.out, "KR_UNUSED static __attribute__((noinline, cold, nothrow)) void kr_lost_{name}(const KrOwn_{name}* own) {{").unwrap();
-        for Guard { local, flag, parts } in guards.iter().rev() {
+        for guard in guards.iter().rev() {
+            let Guard { local, flag, parts } = guard;
             let ct = self.local_c_type(f, *local);
-            let copies: String = gone(parts).iter().map(|id| format!(" const bool v{id} = own->v{id};")).collect();
+            let copies: String = guard.gone().iter().map(|id| format!(" const bool v{id} = own->v{id};")).collect();
             writeln!(self.out, "    if (own->v{flag}) {{\n    {ct} v{local} = own->v{local};{copies}").unwrap();
             let close = match parts {
                 Some(parts) => IrInst::DropParts { flag: None, parts: parts.clone() },

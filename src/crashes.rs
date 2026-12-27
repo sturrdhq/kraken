@@ -4,7 +4,7 @@
 //! closed on the way out. For that, a value needs a guard in the C code, but only if something can crash
 //! while the value is there. This file finds these values, so that all others cost nothing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::ir::{
@@ -23,6 +23,13 @@ pub struct Guard {
     pub flag: LocalId,
     /// What is left to close if parts of the value can be moved away.
     pub parts: Option<Vec<DropPart>>,
+}
+
+impl Guard {
+    /// The flags that say which parts are moved away already.
+    pub fn gone(&self) -> BTreeSet<LocalId> {
+        self.parts.iter().flatten().flat_map(|part| &part.unless).copied().collect()
+    }
 }
 
 /// The values in `f` that change in place, like a list that grows. All others are only set as a whole.
