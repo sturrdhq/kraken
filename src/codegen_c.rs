@@ -964,7 +964,24 @@ impl<'a> CGenerator<'a> {
             user_shards.push(std::mem::take(&mut self.out));
         }
 
-        for chunk in rest_fns.chunks(chunk_size) {
+        // MEASURING ONLY
+        let knob = |name: &str, usual: usize| std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(usual);
+        let cut = knob("KR_CUT", 0) * 1024;
+        if cut > 0 {
+            let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+            self.out.push_str(start);
+            for (i, f) in rest_fns.iter().enumerate() {
+                self.emit_fn(f);
+                let size = self.out.len();
+                let name_cuts = f.name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)) >> 60 == 0;
+                if i + 1 == rest_fns.len() || size >= cut * 2 || size >= cut * 3 / 4 && name_cuts {
+                    user_shards.push(std::mem::take(&mut self.out));
+                    self.out.push_str(start);
+                }
+            }
+            self.out.clear();
+        }
+        for chunk in rest_fns.chunks(chunk_size).filter(|_| cut == 0) {
             self.out
                 .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
             for f in chunk {

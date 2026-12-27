@@ -565,6 +565,27 @@ fn size_of_code(function: &str) -> usize {
     function.lines().skip(1).map(size_of_line).sum()
 }
 
+/// MEASURING ONLY
+fn has_loop(function: &str) -> bool {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for line in function.lines() {
+        let line = line.trim_start();
+        if let Some((label, _)) = line.split_once(":;").filter(|(label, _)| label.starts_with("bb")) {
+            seen.insert(label);
+        }
+        for part in line.split("goto ").skip(1) {
+            let to = part.split(';').next().unwrap_or("");
+            if seen.contains(to) {
+                return true;
+            }
+        }
+        if line.starts_with("for (") || line.starts_with("while (") {
+            return true;
+        }
+    }
+    false
+}
+
 /// A function in one of the generated files.
 struct CFn<'a> {
     file: usize,
@@ -641,6 +662,13 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
     // The static functions that a function needs, in the order of their file, so each is there before it is
     // called. Nothing if they are too large together, or need anything else that only their own file has.
     let statics_of = |name: &str, first: &CFn<'a>| -> Option<Vec<&'a str>> {
+        if name.starts_with("kr_drop_") && size_of_code(first.text) > knob("KR_DROPS", 100000) {
+            return None;
+        }
+        // A jump to an earlier block is a loop.
+        if knob("KR_LOOPS", 1) == 0 && has_loop(first.text) {
+            return None;
+        }
         let max = if has_one_caller(name) { max_one } else { knob("KR_X", MAX_SHARED_FN) };
         let mut names: Vec<&'a str> = Vec::new();
         let mut size = 0;
