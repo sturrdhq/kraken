@@ -611,7 +611,7 @@ impl<'a> FnChecker<'a> {
                 return ExprInfo::error();
             }
         };
-        by_trait.iter().for_each(|found| self.use_by_trait(found));
+        self.use_function(name, member, &by_trait);
         let asked = &member.name;
         let member = match &by_trait {
             Some(found) => &found.name,
@@ -816,6 +816,8 @@ impl<'a> FnChecker<'a> {
         }
         let ok = replaced.unwrap_or_else(|| self.result_borrows(sig, Gives::Result, &arg_infos, span));
         let err = self.result_borrows(sig, Gives::Error, &arg_infos, span);
+        self.note_lent(sig, Gives::Result, &ok.borrows, span);
+        self.note_lent(sig, Gives::Error, &err.borrows, span);
 
         ExprInfo {
             ty: ret_ty,
@@ -1289,16 +1291,17 @@ impl<'a> FnChecker<'a> {
                 let Some((depth, borrows)) = found else {
                     continue;
                 };
+                let by_limit = self.is_store_by_limit(u, &sig.params[source.param].1);
+                if by_limit {
+                    self.findings.lent_by_limits.extend([span, from].into_iter().filter(|at| *at != Span::default()));
+                }
                 if depth > max_depth {
                     let target = targets.first().map(|t| t.target);
                     let target = target.or_else(|| infos[param].place.as_ref().and_then(|p| p.root));
                     let label = target.map_or("parameter", |id| self.vars[id].name.as_str());
                     let call = sig.name.trim_start_matches(':');
                     let message = format!("`{call}` may store a shorter-lived borrow into `{label}`");
-                    let code = match self.is_store_by_limit(u, &sig.params[source.param].1) {
-                        true => STORE_BY_LIMIT,
-                        false => "short-lived-store",
-                    };
+                    let code = if by_limit { STORE_BY_LIMIT } else { "short-lived-store" };
                     let found = Diagnostic::error(message, from).with_code(code);
                     let found = self.explain_short_life(found, target, max_depth, info);
                     self.report(found);
@@ -2060,7 +2063,9 @@ impl<'a> FnChecker<'a> {
                 return ExprInfo::error();
             }
         };
-        by_trait.iter().for_each(|found| self.use_by_trait(found));
+        if let Some(owner) = TypeRegistry::owner_name(&recv.ty) {
+            self.use_function(owner, method, &by_trait);
+        }
         let method = match &by_trait {
             Some(found) => &found.name,
             None => method,
@@ -2072,7 +2077,7 @@ impl<'a> FnChecker<'a> {
             self.report(problem);
         }
 
-        if let Some(owner) = TypeRegistry::named(&recv.ty)
+        if let Some(owner) = TypeRegistry::owner_name(&recv.ty)
             && let Some(template) = self.method_template(owner, &method.name)
         {
             let owner = owner.to_string();

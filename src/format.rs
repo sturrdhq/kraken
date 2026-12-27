@@ -943,12 +943,17 @@ impl<'a> Printer<'a> {
             self.tok(),
             text(" "),
         ]);
-        let one_line = t.functions.len() == 1;
+        // There is an empty line around each function with a body.
+        let first = t
+            .functions
+            .iter()
+            .position(FnDecl::has_body)
+            .unwrap_or(t.functions.len());
+        let (signatures, rest) = t.functions.split_at(first);
+        let one_line = t.functions.len() == 1 && rest.is_empty();
         concat(vec![
             head,
-            self.lines_in_braces(t.functions.len(), one_line, &[], |p, i| {
-                p.fn_head(&t.functions[i])
-            }),
+            self.lines_in_braces(first, one_line, rest, |p, i| p.fn_head(&signatures[i])),
         ])
     }
 
@@ -1068,8 +1073,13 @@ impl<'a> Printer<'a> {
         group(concat(vec![open, indent(concat(docs)), end, close]))
     }
 
+    /// Prints a function. One in a trait doesn't need a body.
     fn fn_decl(&mut self, f: &FnDecl) -> Doc {
-        concat(vec![self.fn_head(f), text(" "), self.block(&f.body, BlockStyle::Auto)])
+        let head = self.fn_head(f);
+        if !f.has_body() {
+            return head;
+        }
+        concat(vec![head, text(" "), self.block(&f.body, BlockStyle::Auto)])
     }
 
     /// Prints a function up to its body.
@@ -2214,6 +2224,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/limits_run.txt"),
+            include_str!("../tests/programs/self_run.txt"),
         ];
         for (name, src, _) in files.into_iter().flat_map(crate::checker::tests::programs) {
             assert_eq!(fmt(&src).trim_end(), src, "{name}");
@@ -2420,6 +2431,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/limits_run.txt"),
+            include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/pointer_fields_run.txt"),
@@ -2628,6 +2640,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/limits_run.txt"),
+            include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);

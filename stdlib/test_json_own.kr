@@ -465,6 +465,139 @@ fn limits() {
     print(both(&Level(n: 1)), halves(&[Level(n: 2)]), halves(&Few(all: [str("a")])))
 }
 
+// `Self`, and traits whose functions have a body.
+
+trait Shown {
+    fn name(&self) -> str
+
+    fn line(&self) -> str { return f"<{self.name()}>" }
+
+    fn same(&self, other: &Self) -> bool { return self.name() == other.name() }
+
+    fn both(&self, other: &Self) -> [str] { return [self.line(), other.line()] }
+}
+
+trait Stored {
+    fn stored(&self) -> str
+
+    fn twice(&self) -> str { return f"{self.stored()}{self.stored()}" }
+}
+
+/// Self in the result and in a list.
+struct Month { y: int, m: int }
+
+impl Codable for Month {
+    fn encode(&self) -> str { return f"{self.y}-{self.m:02}" }
+
+    fn decode(text: &str) -> Self fails str {
+        let at = text.find("-") else { fail f"`{text}` is no month" }
+        let y = text[..at].parse_int() else { fail str("no year") }
+        let m = text[at + 1..].parse_int() else { fail str("no month") }
+        return Self(y: y, m: m)
+    }
+}
+
+impl Shown for Month {
+    fn name(&self) -> str { return json.stringify(self) }
+}
+
+impl Stored for Month {
+    fn stored(&self) -> str { return self.encode() }
+}
+
+/// A tree that is a list of trees.
+struct Trees { kids: [Trees] }
+
+impl Codable for Trees {
+    fn encode(&self) -> &[Self] { return &self.kids }
+
+    fn decode(kids: [Self]) -> Self { return Self(kids: kids) }
+}
+
+/// With items.
+struct Some[T] { all: [T] }
+
+impl Codable for Some[T] {
+    fn encode(&self) -> ListOf[&[T]] { return ListOf(&self.all) }
+
+    fn decode(items: Items[T]) -> Self {
+        let mut all: [T] = []
+        for one in items { all.push(one) }
+        return Self(all: all)
+    }
+}
+
+impl Shown for Some[T] {
+    fn name(&self) -> str { return f"{self.all.len()} values" }
+
+    fn line(&self) -> str { return f"({self.name()})" }
+}
+
+/// `encode` is its own function, and it calls one of a trait that has a body.
+struct Tag {
+    text: str
+
+    fn encode(&self) -> str { return self.line() }
+
+    fn decode(text: &str) -> Tag { return Tag(text: text.copy()) }
+}
+
+impl Shown for Tag {
+    fn name(&self) -> str { return self.text.copy() }
+}
+
+impl Codable for Tag {}
+
+enum Height { Low, High }
+
+impl Codable for Height {
+    fn encode(&self) -> int {
+        when self {
+            Low { return 1 }
+            High { return 2 }
+        }
+    }
+
+    fn decode(n: int) -> Self fails str {
+        return n == 1 ? Self.Low : n == 2 ? Self.High : try none_of(n)
+    }
+}
+
+fn none_of(n: int) -> Height fails str { fail f"no level {n}" }
+
+struct Selves {
+    date: Month
+    last: Month?
+    tree: Trees
+    few: Some[Month]
+    tags: [Tag]
+    set: Set[int]
+    level: Height
+}
+
+fn show_all[T: Shown + Codable](a: &T, b: &T) -> str {
+    return f"{a.both(b).len()} {a.both(b)[1]} {a.same(b)} {json.stringify(a)}"
+}
+
+fn there_and_back[T: Codable + Shown](a: &T) -> str {
+    let back: T = json.parse(&json.stringify(a)) else err { return err.to_text() }
+    return back.line()
+}
+
+fn selves() {
+    let text = "{\"date\":\"2026-12\",\"last\":null,\"tree\":[[],[[]]],\"few\":[\"2025-01\"],\"tags\":[\"x\"],\"set\":[7],\"level\":2}"
+    let all: Selves = json.parse(text) else err {
+        print(err.to_text())
+        return
+    }
+    print(json.stringify(&all))
+    print(all.date.line(), all.date.twice(), all.few.line(), all.tags[0].line())
+    print(show_all(&all.date, &all.few.all[0]))
+    print(show_all(&all.few, &all.few), show_all(&all.tags[0], &all.tags[0]))
+    print(there_and_back(&all.date), there_and_back(&all.few), there_and_back(&all.tags[0]))
+    go[Selves](&text.replace("2025-01", "soon"))
+}
+
 fn main() {
     dates()
     print("---- values ----")
@@ -477,6 +610,8 @@ fn main() {
     closing()
     print("---- limits ----")
     limits()
+    print("---- selves ----")
+    selves()
 }
 
 //> "2026-02-03"
@@ -615,3 +750,10 @@ fn main() {
 //> ---- limits ----
 //> Port(number: 80) [["x",null]]
 //> 1 [2] ["a"]
+//> ---- selves ----
+//> {"date":"2026-12","last":null,"tree":[[],[[]]],"few":["2025-01"],"tags":["<x>"],"set":[7],"level":2}
+//> <"2026-12"> 2026-122026-12 (1 values) <x>
+//> 2 <"2025-01"> false "2026-12"
+//> 2 (1 values) true ["2025-01"] 2 <x> true "<x>"
+//> <"2026-12"> (1 values) <<x>>
+//> ! few[0]: `soon` is no month (line 1, column 55)

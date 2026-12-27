@@ -307,6 +307,11 @@ fn files_read(rule: &str) -> Vec<String> {
 }
 
 impl CParts {
+    /// Whether the program calls no C at all.
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+    }
+
     /// What to add at the end of the command that links the program.
     pub fn link(&self, command: &mut Command) {
         command.args(&self.objects);

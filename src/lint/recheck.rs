@@ -678,6 +678,7 @@ fn without_bodies(project: &Project, kept: &HashSet<Place>, gone: &HashSet<Place
                     type_params: i.type_params.clone(),
                     type_limits: i.type_limits.clone(),
                     functions: methods(),
+                    has_self_type: i.has_self_type,
                     module: i.module.clone(),
                     span: i.span,
                 }),

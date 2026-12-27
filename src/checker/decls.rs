@@ -1,8 +1,9 @@
 use super::consts::Consts;
-use super::generics::{Origin, Template, Templates, Version, type_params_of, wrong_count};
+use super::generics::{Origin, Template, TemplateOrigin, Templates, Version, type_params_of, wrong_count};
 use super::json::PrivateInJson;
-use super::library::{Calls, InVersion};
-use super::limits::EarlyType;
+use super::library::{Calls, InVersion, Number};
+use super::limits::{EarlyDefault, EarlyType};
+use super::own_names::{KnownVersion, LedTo, OwnName};
 use super::traits::Traits;
 use super::*;
 use crate::types::{SigPlaces, version_name};
@@ -59,6 +60,8 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) in_impls: Vec<Diagnostic>,
     /// Mistakes in generic code that are certain because of a limit (see `take_certain_by_limits`).
     pub(super) by_limits: Vec<Diagnostic>,
+    /// See `Findings::lent_by_limits`.
+    pub(super) lent_by_limits: HashSet<Span>,
     /// The generic declaration that is written out or checked now. Its limits count there.
     pub(super) current: String,
     /// The function whose limits count in the body that is checked now, if that belongs to another function (see
@@ -69,6 +72,17 @@ pub(super) struct ProgramChecker<'p> {
     /// True once every `impl` is declared. Until then, `early_types` has the types whose limits have to be checked.
     pub(super) impls_known: bool,
     pub(super) early_types: Vec<EarlyType>,
+    /// True if a type has two functions with one name, so that `check_own_names` has something to do. The fields after
+    /// this one are only for that.
+    pub(super) two_names: bool,
+    pub(super) led_to: LedTo,
+    /// The names in the last function that mean one of a trait because of a limit.
+    pub(super) meant: HashMap<Span, (String, String)>,
+    /// The places in each version that use a function of the type itself.
+    pub(super) own_names: Vec<(String, OwnName)>,
+    pub(super) versions_by_number: HashMap<Number, KnownVersion>,
+    /// The types that type parameters have if a call doesn't say another one.
+    pub(super) early_defaults: Vec<EarlyDefault>,
     /// True while generic code is checked by itself, with stand-ins for its type parameters.
     pub(super) alone: bool,
     pub(super) impossible: Impossible,
@@ -221,6 +235,7 @@ impl<'p> ProgramChecker<'p> {
                         self.error(message, t.name.span);
                     } else if self.is_first_type(&t.name) {
                         self.collect_trait(t);
+                        self.collect_bodies(t);
                     }
                 }
                 Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Impl(_) => {}
@@ -411,10 +426,7 @@ impl<'p> ProgramChecker<'p> {
         } else if key == "main" {
             self.error("`main` cannot have type parameters", f.name.span);
         } else {
-            let template = Template {
-                decl: f,
-                owner_params,
-            };
+            let template = Template { decl: f, owner_params, origin: TemplateOrigin::Declared };
             self.templates.functions.insert(key, template);
         }
     }
@@ -480,6 +492,7 @@ impl<'p> ProgramChecker<'p> {
             return_from: None,
             error_type,
             error_from: None,
+            gives_held: Vec::new(),
             span: f.span,
             places: SigPlaces {
                 name: f.name.span,
@@ -508,7 +521,9 @@ impl<'p> ProgramChecker<'p> {
     /// The same for a signature that isn't stored. False if there is a mistake in them.
     pub(super) fn resolve_from_in(&mut self, f: &FnDecl, sig: &mut FnSig) -> bool {
         let place = sig.name.clone();
-        let mut check = FromCheck::new(&self.registry, self.impossible, &place);
+        let impossible =
+            if self.traits.repeated_from.contains(&f.span) { Impossible::LeaveOut } else { self.impossible };
+        let mut check = FromCheck::new(&self.registry, impossible, &place);
         let params: Vec<&[FromPath]> = f.params.iter().map(|p| p.from.as_slice()).collect();
         check.resolve(sig, &params, &f.return_from, &f.error_from);
         let is_right = check.found.is_empty();
@@ -840,6 +855,7 @@ impl<'r> FromCheck<'r> {
             return_from: None,
             error_type: f.error_type.as_ref().map(resolve),
             error_from: None,
+            gives_held: Vec::new(),
             span: te.span,
             places: SigPlaces::default(),
         };
@@ -1112,7 +1128,7 @@ fn unknown_type(registry: &TypeRegistry, name: &str, span: Span) -> Diagnostic {
             .with_label(def.span, "defined here");
     }
     if short(name) == SELF {
-        return traits::no_self_yet(span);
+        return traits::no_self_here(span);
     }
     let found = Diagnostic::error(format!("cannot find type `{name}`"), span).with_code("unknown-type");
     let built_in = BUILTIN_TYPES.iter().map(|name| (*name, Span::default()));

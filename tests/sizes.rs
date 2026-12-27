@@ -150,11 +150,14 @@ const ENUMS: &[(&str, usize)] = &[
 
 /// Programs that make a `T?` in each way there is: `places.kr` with a type that closes itself, so that a `none` that
 /// becomes a value prints a line too much, and `kinds.kr` with each kind of `T`. `cases.kr` does the same with many
-/// kinds of enums. The number is the exit code.
+/// kinds of enums. `edges.kr` takes something out of lists and maps where nothing is, and `none_in_map.kr` reads back
+/// each `none` that it put into a map. The number is the exit code.
 const PROGRAMS: &[(&str, &str, &str, i32)] = &[
     ("places", include_str!("sizes/places.kr"), include_str!("sizes/places.txt"), 1),
     ("kinds", include_str!("sizes/kinds.kr"), include_str!("sizes/kinds.txt"), 0),
     ("cases", include_str!("sizes/cases.kr"), include_str!("sizes/cases.txt"), 0),
+    ("edges", include_str!("sizes/edges.kr"), include_str!("sizes/edges.txt"), 0),
+    ("none_in_map", include_str!("sizes/none_in_map.kr"), include_str!("sizes/none_in_map.txt"), 0),
 ];
 
 fn succeeds(command: &mut Command) -> String {

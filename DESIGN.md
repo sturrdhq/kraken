@@ -450,6 +450,47 @@ fn main() {
 - **If two traits give a type the same function**, `value.area()` is an error. `Shape.area(&value)` says which one is meant. This also works if the type has another function with that name: a function that is written in the type itself always comes first, and so does everything that the language gives to its own types: methods such as `len` on a `str`, constants such as `int.max`, and `char.from`. `Way.Near(3)` is always the variant `Near`, and `way.Near()` is the function of the trait.
 - `trait` and `impl` are only words of the language where a declaration can start. Everywhere else, they are ordinary names.
 
+#### `Self`, and functions with a body
+
+`Self` is the type that an `impl` is for. A trait can take or give one, and a function without `self` is called on the type:
+
+```kraken
+trait Record {
+    fn parse(line: &str) -> Self fails str
+
+    fn is_before(&self, other: &Self) -> bool
+
+    fn later(self, other: Self) -> Self {
+        if self.is_before(&other) { return other }
+        return self
+    }
+}
+
+struct Entry { day: int }
+
+impl Record for Entry {
+    fn parse(line: &str) -> Self fails str {
+        let day = line.parse_int() else { fail f"not a day: {line}" }
+        return Self(day: day)
+    }
+
+    fn is_before(&self, other: &Self) -> bool { return self.day < other.day }
+}
+
+fn latest[T: Record](first: T, lines: &[str]) -> T fails str {
+    let mut found = first
+    for line in lines { found = found.later(try T.parse(line)) }
+    return found
+}
+```
+
+- **A function with a body in the trait is there for every type that doesn't write its own.** The rules for what a type already has stay the same: a function in the `impl` counts first, then one with the same signature in the type itself, then the one in the trait.
+- **It can only use what the trait has,** like generic code with the limit `[Self: Record]`. A field, `+`, or `Self(..)` is an error in the trait, also if no type has it. It is compiled only for the types that use it, and calls the functions of that type directly.
+- **In an `impl`, `Self` is just a short name for its type.** `Self(day: 1)`, `Self.parse(..)` and `Self.Red` work too. Outside of a trait and an `impl` it stands for nothing.
+- **A `Self` that a function gives holds no pointer to what it was made from,** unless the trait says so. With `fn parse(line: &str) -> Self`, the line can go away afterwards, whatever type it is. So an `impl` for a type that keeps a part of the line is an error. If types should be able to do that, the trait says `-> Self from line`. Pointers that were in another `Self` before, as in `fn merge(self, other: Self) -> Self`, need no `from`.
+- **`T.fields()` with `T: Codable` is an error,** because a type also has `Codable` without an `impl`, and then it has no such function.
+- **Functions in a trait can have type parameters:** `fn write_to[W: Sink](&self, out: &mut W)`. In an `impl` they can have other names, and fewer limits, but no other ones.
+
 #### Limits (`[T: Shape]`)
 
 A limit says which trait a type parameter must have, and then generic code can use its functions:
@@ -475,14 +516,14 @@ impl Shape for Pair[T: Shape] {
 - **With a limit, `T` has the functions of its traits and nothing else.** A field, `+` or a function that no trait has is an error in the generic code itself, also if nobody calls it. What works for every type still works: moving, borrowing, storing, `==`, `.copy()` and printing. Such a `T` can't be the key of a map yet, because no trait says that.
 - **The limit goes along into functions without one.** `fn plus[U](u: U) -> U { return u + u }` can be called with a number. In `fn f[T: Shape](x: T) -> T`, the call `plus(x)` is an error, because `Shape` has no `+`. `area_of(x)` is right if `area_of` only uses `area`. So a `T: Shape` can go into a `Deque` and through `sort_by`, but not into a `Set` or through `sort`.
 - **`T: Codable`** is for every type that JSON can read and write, also without an `impl`. Only with this limit can `json.stringify` and `json.parse` be used for a `T` that has limits.
-- **Without a limit nothing changes.** `fn larger[T](a: T, b: T) -> T` can use anything, and each type that it is called with has to have it.
+- **Without a limit nothing changes.** `fn larger[T](a: T, b: T) -> T` can use anything, and each type that it is called with has to have it. If a type has its own `name` and another one from an `impl`, `x.name()` is the own one there. A function with `T: Named` can't lead such a type into it, because the same `x.name()` would mean two things then: that call is an error, and `Named.name(x)` or a limit in the helper says which one is meant.
 - **The function always comes from the trait.** If `T` has the limit `Shape`, then `x.area()` is the one from `impl Shape`, even if the type has another function `area`, and `x.len()` is the one from the trait for a `str` too.
 - **Several traits** go with a `+`. If two of them have the same function, `Shape.area(x)` says which one is meant.
 - **As a function value,** `T.area` or `Circle.area` is the one of that type. `Shape.area` works too, where the type of the function is known: with `f: fn(&Circle) -> float`, `apply(Shape.area)` means the one of `Circle`. So both functions can be written if a type has its own `area` as well.
 - **A pointer doesn't have the traits of its value.** `total(&[&circle])` is an error, because its `T` would be `&Circle`.
 - **`impl Shape for Pair[T: Shape]`** gives the trait only to a `Pair` of types that have it. A `Pair[str]` can still be used for everything else.
 
-Left for later: `Self` as a type, functions with code in the trait, type parameters on a trait, and traits for `==`, `print` and loops.
+Left for later: type parameters on a trait, and traits for `==`, `print` and loops.
 
 ### Where a Borrow Comes From (`from`)
 When a function returns a borrow, the caller has to know what it points into, so that those values stay locked and alive. Kraken assumes the safest answer unless the signature says more:

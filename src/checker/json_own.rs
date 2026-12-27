@@ -367,10 +367,10 @@ fn wrong_decode(f: &FnDecl, i: &ImplDecl) -> Option<(&'static str, Span)> {
         return Some(("`decode` takes a text as `&str`", param.ty.span));
     }
     let Some(result) = &f.return_type else {
-        return Some(("`decode` has to give a `TYPE`", f.name.span));
+        return Some(("`decode` has to give the type `TYPE`", f.name.span));
     };
     if !is_same_type(result, &i.ty) {
-        return Some(("`decode` has to give a `TYPE`", result.span));
+        return Some(("`decode` has to give the type `TYPE`", result.span));
     }
     let error = f.error_type.as_ref()?;
     (error.item_name() != Some("str")).then_some(("`decode` can only fail with a `str`", error.span))

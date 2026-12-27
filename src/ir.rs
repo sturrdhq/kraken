@@ -1815,6 +1815,7 @@ impl<'a> FnLowerer<'a> {
             return_from: None,
             error_type: None,
             error_from: None,
+            gives_held: Vec::new(),
             span: decl.span,
             places: SigPlaces::default(),
         });

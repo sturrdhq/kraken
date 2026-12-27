@@ -7,17 +7,29 @@
 //! That check also finds out which trait each call in the function means. The versions for the actual types use the
 //! same one, so another function `area` of a type never takes its place.
 
-use super::generics::{Origin, Template, is_about, is_certain};
+use super::generics::{Need, Origin, Template, TemplateOrigin, is_about, is_certain};
 use super::json::{self, Problem};
+use super::own_names::LimitedBody;
 use super::traits::LIMIT_HELP;
 use super::*;
-use crate::names::{IN_MODULE, is_std};
+use crate::names::{is_std, name_in_trait, owner_of_impl, without_impl};
 use crate::types::{HasTrait, ImplDef, Limit};
 use std::sync::Arc;
 
 /// The codes of mistakes that say nothing about the limits, although the message has a `T` in it: every type can be
 /// shown, and its size doesn't come from a trait.
 const NOT_ABOUT_LIMITS: &[&str] = &["cannot-format", "type-size"];
+
+/// The mistakes where something is still used after the data it points into.
+const TOO_SHORT: &[&str] = &[
+    "block-borrows-local",
+    "borrow-conflict",
+    "borrow-out-of-lock",
+    "fail-borrows-local",
+    "return-local-borrow",
+    "short-lived-store",
+    "try-borrows-local",
+];
 
 /// The mistakes about what a value points into. A function without limits is checked for these with each type that it is
 /// really used with, because a type that holds no borrow has none of them.
@@ -48,7 +60,7 @@ const ABOUT_COPIES: &[&str] =
 const MAX_NESTING_WITHIN: usize = 8;
 /// The same for a function that calls itself with a longer type each time. Another function can start at it, so its first
 /// versions are always checked. Whether a mistake in a later one is found can depend on the order of the functions. That
-/// is no danger, because every call of such a function is an error.
+/// is no danger: at the latest, it is found when somebody calls the function with an actual type.
 const MAX_NESTING_ENDLESS: usize = 3;
 /// How many versions are checked with the same limits, and 16 more for each function. A program only gets there if many
 /// functions call each other with longer and longer types. A mistake after that is found when somebody calls it.
@@ -61,6 +73,7 @@ pub(super) const STORE_BY_LIMIT: &str = "store-by-limit";
 /// type that can be copied, a pointer, or one with another function of that name.
 const CERTAIN_WITH_LIMITS: &[&str] = &[
     "always-none",
+    "codable-without-impl",
     "no-json",
     "no-value",
     "not-callable",
@@ -77,6 +90,11 @@ impl<'p> ProgramChecker<'p> {
     /// Notes the limits of all type parameters. All traits are known by now.
     pub(super) fn collect_limits(&mut self, program: &'p Program) {
         for item in &program.items {
+            if let Item::Trait(t) = item {
+                self.collect_limits_of_trait(t);
+            }
+        }
+        for item in &program.items {
             let (params, limits) = match item {
                 Item::Struct(s) => (&s.type_params[..], &s.type_limits[..]),
                 Item::Enum(e) => (&e.type_params[..], &e.type_limits[..]),
@@ -86,16 +104,68 @@ impl<'p> ProgramChecker<'p> {
             };
             let of_type = self.limits_of(params, limits, 0);
             for f in item.functions() {
-                let own = self.limits_of(&f.type_params, &f.type_limits, params.len());
+                let mut own = self.limits_of(&f.type_params, &f.type_limits, params.len());
+                if let Item::Impl(i) = item {
+                    self.add_limits_of_trait(i, f, &mut own);
+                }
                 let all: Vec<Limit> = of_type.iter().cloned().chain(own).collect();
                 if !all.is_empty() {
                     self.registry.limits.insert(f.key(), all);
                 }
             }
+            if let Item::Impl(i) = item {
+                self.limit_functions_of_trait(i, &of_type);
+            }
             if let Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) = item
                 && !of_type.is_empty()
             {
                 self.registry.limits.insert(name.name.clone(), of_type);
+            }
+        }
+    }
+
+    /// Notes the limits of the functions in a trait. The first type parameter is `Self`, which has the trait.
+    fn collect_limits_of_trait(&mut self, t: &'p TraitDecl) {
+        let of_trait = Some(t.name.name.clone());
+        let of_self = Limit { param: 0, name: SELF.to_string(), of_trait, at: t.name.span };
+        for f in &t.functions {
+            let own = self.limits_of(&f.type_params, &f.type_limits, 1);
+            let all = std::iter::once(of_self.clone()).chain(own).collect();
+            self.registry.limits.insert(format!("{}.{}", t.name.name, f.name.name), all);
+        }
+    }
+
+    /// The limits of a function in a trait, for a type that has `of_owner` type parameters itself.
+    fn limits_for_type(&self, of_trait: &str, name: &str, of_owner: usize) -> Vec<Limit> {
+        let all = self.registry.limits_in(&format!("{of_trait}.{name}")).iter();
+        let own = all.filter(|limit| limit.param > 0);
+        own.map(|limit| Limit { param: limit.param - 1 + of_owner, ..limit.clone() }).collect()
+    }
+
+    /// Adds the limits that the trait of an `impl` has for its function `f` and that `f` doesn't repeat. A call goes by
+    /// what the trait says, so they count there and in the body.
+    fn add_limits_of_trait(&self, i: &ImplDecl, f: &FnDecl, own: &mut Vec<Limit>) {
+        let Some(of_trait) = i.trait_name() else { return };
+        let of_type = i.type_params.len();
+        for limit in self.limits_for_type(of_trait, without_impl(&f.name.name), of_type) {
+            let Some(param) = f.type_params.get(limit.param - of_type) else { continue };
+            if !own.iter().any(|o| o.param == limit.param && o.of_trait == limit.of_trait) {
+                own.push(Limit { name: param.name.clone(), ..limit });
+            }
+        }
+    }
+
+    /// Notes the limits of the functions with a body that the type of an `impl` can get from the trait.
+    fn limit_functions_of_trait(&mut self, i: &ImplDecl, of_type: &[Limit]) {
+        let (Some(of_trait), Some(owner)) = (i.trait_name(), owner_of_impl(i)) else { return };
+        if !self.registry.traits.contains_key(of_trait) {
+            return;
+        }
+        for f in self.trait_decl(of_trait).functions.iter().filter(|f| f.has_body()) {
+            let own = self.limits_for_type(of_trait, &f.name.name, i.type_params.len());
+            let all: Vec<Limit> = of_type.iter().cloned().chain(own).collect();
+            if !all.is_empty() {
+                self.registry.limits.insert(format!("{owner}.{}", name_in_trait(of_trait, &f.name.name)), all);
             }
         }
     }
@@ -137,17 +207,25 @@ impl<'p> ProgramChecker<'p> {
                 wrong: HashSet::new(),
                 limits: Vec::new(),
             };
-            for f in t.functions.iter().filter(|f| f.type_params.is_empty()) {
+            for f in &t.functions {
                 let name = &f.name.name;
-                let stored = format!("{}{IN_MODULE}::{name}", of_trait.replace("::", "/"));
+                let stored = name_in_trait(&of_trait, name);
                 let key = format!("{param}.{stored}");
+                def.functions.insert(name.clone(), stored);
+                if !f.type_params.is_empty() {
+                    let own = self.limits_for_type(&of_trait, name, 0);
+                    self.registry.limits.insert(key.clone(), own);
+                    let template = Template { decl: f, owner_params: &[], origin: TemplateOrigin::OfType };
+                    self.templates.functions.insert(key, template);
+                    continue;
+                }
                 let of_param = f.with_self_type(&TypeKind::Named(param.clone()));
                 let mut sig = self.signature_of(&of_param, key.clone());
                 if !self.resolve_from_in(f, &mut sig) || has_mistake(&sig) {
                     def.wrong.insert(name.clone());
                 }
+                self.settle_self(f, &Type::Struct(param.clone()), &mut sig);
                 self.registry.functions.insert(key, sig);
-                def.functions.insert(name.clone(), stored);
             }
             Arc::make_mut(self.registry.impls.entry(param).or_default()).push(def);
         }
@@ -201,10 +279,17 @@ impl<'p> ProgramChecker<'p> {
         found
     }
 
-    /// Takes the mistakes after `before` where a call stores a borrow for too long in a type with a limit. The plain
-    /// stand-in holds no borrow, so only the other one shows them.
-    pub(super) fn take_stored_by_limits(&self, before: usize) -> Vec<Diagnostic> {
-        self.diagnostics[before..].iter().filter(|d| d.code == Some(STORE_BY_LIMIT)).cloned().collect()
+    /// Takes the mistakes after `before` where something that a call stores in a type with a limit, or that a function
+    /// of a trait gives, points into data that is gone too early. The plain stand-in holds no borrow, so only the other
+    /// one shows them.
+    pub(super) fn take_stored_by_limits(&mut self, before: usize) -> Vec<Diagnostic> {
+        let lent = std::mem::take(&mut self.lent_by_limits);
+        let is_by_limit = |d: &&Diagnostic| {
+            let is_lent = lent.contains(&d.span) || d.labels.iter().any(|label| lent.contains(&label.span));
+            let code = d.code.unwrap_or_default();
+            code == STORE_BY_LIMIT || TOO_SHORT.contains(&code) && is_lent
+        };
+        self.diagnostics[before..].iter().filter(is_by_limit).cloned().collect()
     }
 
     /// A function with limits can call one without: `plus(x)`, where `x` is a `T: Shape`. The limits count in there too,
@@ -224,10 +309,17 @@ impl<'p> ProgramChecker<'p> {
             let text = |limit: &Limit| format!("{}: {:?}", limit.name, limit.of_trait);
             let mut limits: Vec<String> = self.registry.limits_in(&template).iter().map(text).collect();
             limits.sort();
-            let known = known.entry(limits.join(", ")).or_default();
+            let limits = limits.join(", ");
+            let known = known.entry(limits.clone()).or_default();
             for (at, key) in called {
                 if self.over_limit.is_some() {
                     break;
+                }
+                if self.two_names
+                    && let Some(t) = self.templates.functions.get(&template)
+                {
+                    let start = || (limits.clone(), Vec::new());
+                    self.led_to.starts.entry(t.decl.name.span).or_insert_with(start).1.push(key.clone());
                 }
                 self.within = Some(template.clone());
                 let found = self.misfit(&key, known, &reported);
@@ -237,6 +329,10 @@ impl<'p> ProgramChecker<'p> {
                     self.by_limits.push(error);
                 }
             }
+        }
+        if self.two_names {
+            let of_limits = |known: Known| known.bodies.into_iter().map(|(key, body)| (key, body.led_to)).collect();
+            self.led_to.bodies = known.into_iter().map(|(limits, known)| (limits, of_limits(known))).collect();
         }
         self.registry.limit(HashSet::new());
         (self.in_types, self.in_versions, self.over_limit) = kept;
@@ -279,7 +375,7 @@ impl<'p> ProgramChecker<'p> {
                 path.push((key, 0));
             }
             let Some((key, looked_at)) = path.last_mut() else { break };
-            next = known.bodies[key.as_str()].called.get(*looked_at).cloned();
+            next = known.bodies[key.as_str()].led_to.called.get(*looked_at).cloned();
             *looked_at += 1;
             if next.is_none() {
                 path.pop();
@@ -294,6 +390,11 @@ impl<'p> ProgramChecker<'p> {
         let Some(template) = self.registry.written_from.get(key) else { return Body::default() };
         let own = self.registry.limits_in(template);
         let Some(v) = self.waiting.remove(key) else { return Body::default() };
+        if !v.decl.has_body() {
+            // A function of a trait that a limit gives. Each `impl` is checked by itself.
+            self.waiting.insert(key.to_string(), v);
+            return Body::default();
+        }
         let is_open = |param: &str| !own.iter().any(|limit| limit.name == param);
         let limited = |name: &str| self.registry.limited.contains(name);
         let gets_one = v.env.iter().any(|(param, ty)| is_open(param) && self.registry.mentions_one_of(ty, &limited));
@@ -317,7 +418,8 @@ impl<'p> ProgramChecker<'p> {
                 is_one && !NOT_ABOUT_LIMITS.contains(&code) && !ABOUT_BORROWS.contains(&code)
             });
             body.found = found.min_by_key(|d| d.span.start);
-            body.called = std::mem::take(&mut self.called).into_iter().map(|(_, key)| key).collect();
+            body.led_to.called = std::mem::take(&mut self.called).into_iter().map(|(_, key)| key).collect();
+            body.led_to.meant = std::mem::take(&mut self.meant);
         }
         self.waiting.insert(key.to_string(), v);
         body
@@ -351,7 +453,7 @@ impl<'p> ProgramChecker<'p> {
         let given = given.first().map_or(short(param), String::as_str);
         let (traits, param) = (listed(&traits), short(param));
         let template = self.registry.written_from.get(key).map_or(key, String::as_str);
-        let name = crate::names::without_impl(short(template)).to_string();
+        let name = shown_name(template);
         let mut words = found.message.split('`').skip(1).step_by(2);
         let used = match found.code.unwrap_or_default() {
             "cannot-apply" | "cannot-compare" => {
@@ -370,10 +472,12 @@ impl<'p> ProgramChecker<'p> {
             _ => format!("`{name}` needs more of `{param}` than {traits} {say}"),
         };
         let error = Diagnostic::error(message, at).with_code("beyond-limits");
-        match is_std(template) {
-            true => error.with_note(format!("the reason in there is: {}", found.message)),
-            false => error.with_label(found.span, found.message.clone()),
+        if !is_std(template) {
+            return error.with_label(found.span, found.message.clone());
         }
+        let is_order = matches!(used, Some("<" | "<=" | ">" | ">="));
+        let help = is_order.then(|| self.without_an_order(&[template]));
+        error.with_note(format!("the reason in there is: {}", found.message)).with_some_help(help)
     }
 
     /// Reports a type such as `Sorted[int]`, if `int` doesn't have a trait that `Sorted` needs.
@@ -398,6 +502,10 @@ impl<'p> ProgramChecker<'p> {
     /// code that is checked by itself, so there are no limits around them.
     pub(super) fn check_early_types(&mut self) {
         self.impls_known = true;
+        for default in std::mem::take(&mut self.early_defaults) {
+            let found = default.unmet_limit(&self.registry);
+            found.into_iter().for_each(|found| self.report(found));
+        }
         for EarlyType { template, args, at, origin } in std::mem::take(&mut self.early_types) {
             let Some(mut found) = unmet_limit(&self.registry, &template, &args, 0, &[], at) else { continue };
             if let Some(origin) = origin {
@@ -419,8 +527,8 @@ struct Known {
     right: HashSet<String>,
     /// The versions that lead to one with a mistake, and which one that is.
     wrong: HashMap<String, String>,
-    /// The functions that call themselves with a longer type each time. Every call of one is an error, so only the first
-    /// versions of it are checked once that is known.
+    /// The functions that seem to call themselves with a longer type each time. Nearly every one has no end, so that a
+    /// call of it is an error. Only the first versions are checked once a function is in here.
     endless: HashSet<String>,
     /// The functions that the versions in `bodies` come from.
     templates: HashSet<String>,
@@ -431,8 +539,7 @@ struct Known {
 struct Body {
     /// The first mistake.
     found: Option<Diagnostic>,
-    /// The versions that it calls.
-    called: Vec<String>,
+    led_to: LimitedBody,
     /// Its types are nested too deep to check it.
     is_deep: bool,
 }
@@ -479,6 +586,35 @@ fn unmet_limit(
         }
     }
     None
+}
+
+/// The type `str` in `fn made[T: Shape = str]()`.
+pub(super) struct EarlyDefault {
+    pub(super) template: String,
+    pub(super) param: usize,
+    pub(super) ty: Type,
+    pub(super) at: Span,
+}
+
+impl EarlyDefault {
+    /// The error if this type doesn't have a trait that the function needs for it.
+    pub(super) fn unmet_limit(&self, registry: &TypeRegistry) -> Option<Diagnostic> {
+        let own = registry.limits_in(&self.template).iter().filter(|limit| limit.param == self.param);
+        let mut found = own.filter_map(|limit| {
+            let found = lacks_trait(registry, &self.ty, limit.of_trait.as_deref()?, &[], self.at)?;
+            let name = crate::names::without_impl(short(&self.template));
+            Some(found.with_label(limit.at, format!("`{name}` needs it for `{}`", short(&limit.name))))
+        });
+        found.next()
+    }
+}
+
+/// How an error names a function: `plus`, or `Two.area` for a method, also if it stands in an `impl`.
+pub(super) fn shown_name(template: &str) -> String {
+    match template.split_once('.') {
+        Some((owner, name)) => format!("{}.{}", short(owner), short(crate::names::without_impl(name))),
+        None => short(template).to_string(),
+    }
 }
 
 /// The advice to give the type parameter `param` one more limit.
@@ -539,13 +675,75 @@ pub(super) fn lacks_trait(
 }
 
 impl FnChecker<'_> {
+    /// Notes that a call at `span` gives something that points into `borrows`, if the limits alone say so.
+    pub(super) fn note_lent(&mut self, sig: &FnSig, what: Gives, borrows: &[BorrowEntry], span: Span) {
+        let by_limit = || sig.name.split_once('.').is_some_and(|(of, _)| self.registry.limited.contains(of));
+        if self.registry.limited.is_empty() || borrows.is_empty() || sig.gives_held.contains(&what) || !by_limit() {
+            return;
+        }
+        let into = borrows.iter().map(|borrow| self.vars[borrow.target].decl_span);
+        self.findings.lent_by_limits.extend(into.chain([span]).filter(|span| *span != Span::default()));
+    }
+
     /// False if the types `args` don't have the traits that `template` needs, which is reported then. The first
     /// `skip` of them were checked elsewhere.
     pub(super) fn fits_limits(&mut self, template: &str, args: &[Type], skip: usize, at: Span) -> bool {
         let found = unmet_limit(self.registry, template, args, skip, self.limits, at);
         let fits = found.is_none();
         found.into_iter().for_each(|found| self.report(found));
+        if fits {
+            self.note_impls(template, args, skip, at);
+        }
         fits
+    }
+
+    /// True if there is a limited type parameter in `ty`.
+    fn mentions_limited(&self, ty: &Type) -> bool {
+        let limited = &self.registry.limited;
+        !limited.is_empty() && self.registry.mentions_one_of(ty, &|name| limited.contains(name))
+    }
+
+    /// Notes the functions of the `impl`s that give the types `args` the traits that `template` needs. An `impl` without a
+    /// limit could need more than what a limited type in its type has.
+    fn note_impls(&mut self, template: &str, args: &[Type], skip: usize, at: Span) {
+        let limits = self.registry.limits_in(template).iter().filter(|limit| limit.param >= skip);
+        let needed = limits.filter_map(|limit| Some((args.get(limit.param)?.clone(), limit.of_trait.as_deref()?)));
+        let mut waiting: Vec<(Type, &str)> = needed.collect();
+        while let Some((ty, of_trait)) = waiting.pop() {
+            let registry = self.registry;
+            let Some(owner) = TypeRegistry::owner_name(&ty).filter(|_| self.mentions_limited(&ty)) else { continue };
+            let Some(i) = registry.impl_of(owner, of_trait) else { continue };
+            for stored in i.functions.values() {
+                let template = format!("{}.{stored}", registry.declared_name(owner));
+                let key = format!("{owner}.{stored}");
+                // One with type parameters of its own is checked where it is called.
+                let is_ready = self.templates.functions.get(&template).is_some_and(|t| t.decl.type_params.is_empty());
+                if registry.functions.contains_key(&key) {
+                    self.findings.without_a_call.entry(key).or_insert(at);
+                } else if is_ready && !registry.refused.contains(&key) {
+                    let (owner, origin) = (Some(owner.to_string()), Origin::mention(at));
+                    self.needs.push(Need::Function { template, owner, args: Vec::new(), origin });
+                }
+            }
+            // The `impl` itself can need a trait for the types in the brackets.
+            let args = registry.instances.get(owner).map(|(_, args)| args.as_slice()).unwrap_or_default();
+            waiting.extend(i.limits.iter().filter_map(|(param, of)| Some((args.get(*param)?.clone(), of.as_str()))));
+        }
+    }
+
+    /// Notes the `close` of everything in a value of type `ty` that has a limited type in it. It runs by itself. With
+    /// `two_names`, the other types count too.
+    pub(super) fn note_closing(&mut self, ty: &Type, at: Span) {
+        let counts = |ty: &Type| self.two_names || self.mentions_limited(ty);
+        if self.registry.auto_close.is_empty() || !counts(ty) || self.closing.contains(ty) {
+            return;
+        }
+        self.closing.insert(ty.clone());
+        for name in self.registry.closers(ty) {
+            if self.two_names || self.mentions_limited(&Type::Struct(name.clone())) {
+                self.findings.without_a_call.entry(format!("{name}.close")).or_insert(at);
+            }
+        }
     }
 
     /// The same for a generic function or method. The types of `owner` are checked where that type is written.
@@ -571,7 +769,8 @@ impl FnChecker<'_> {
     /// value that another call made, could hold no borrow at all.
     pub(super) fn is_store_by_limit(&self, holder: &Type, from: &Type) -> bool {
         let registry = self.registry;
-        registry.mentions_one_of(holder, &|name| registry.limited.contains(name))
+        !registry.limited.is_empty()
+            && registry.mentions_one_of(holder, &|name| registry.limited.contains(name))
             && !self.is_open(holder)
             && !registry.mentions_stand_in(from)
     }

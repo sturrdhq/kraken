@@ -29,9 +29,9 @@ fn signatures() {
         ("fn decode(n: &int) -> Date { return Date(y: 1) }", "`decode` takes the value itself, so there is no `&` before its type", decode),
         ("fn decode(n: &mut str) -> Date { return Date(y: 1) }", "`decode` takes the value itself, so there is no `&` before its type", decode),
         ("fn decode(n: str) -> Date { return Date(y: 1) }", "`decode` takes a text as `&str`", decode),
-        ("fn decode(n: int) -> int { return n }", "`decode` has to give a `Date`", decode),
-        ("fn decode(n: int) -> Date? { return none }", "`decode` has to give a `Date`", decode),
-        ("fn decode(n: int) { }", "`decode` has to give a `Date`", decode),
+        ("fn decode(n: int) -> int { return n }", "`decode` has to give the type `Date`", decode),
+        ("fn decode(n: int) -> Date? { return none }", "`decode` has to give the type `Date`", decode),
+        ("fn decode(n: int) { }", "`decode` has to give the type `Date`", decode),
         ("fn decode(n: int) -> Date fails int { return Date(y: 1) }", "`decode` can only fail with a `str`", decode),
         ("fn decode() -> Date { return Date(y: 1) }", "`decode` has to take the value from the JSON", decode),
         ("fn decode(a: int, b: int) -> Date { return Date(y: 1) }", "`decode` takes only the value from the JSON", decode),
@@ -145,6 +145,23 @@ fn circles() {
     );
     let tree = "struct Tree { all: [Tree] }\nimpl Codable for Tree {\n    fn encode(&self) -> &[Tree] { return &self.all }\n    fn decode(all: [Tree]) -> Tree { return Tree(all: all) }\n}";
     assert_eq!(errors(tree), [""; 0]);
+    // `Self` is the type itself.
+    assert_eq!(errors(&tree.replace("[Tree])", "[Self])").replace("&[Tree]", "&[Self]").replace("-> Tree", "-> Self")), [""; 0]);
+    assert_eq!(
+        errors("impl Codable for Date {\n    fn encode(&self) -> &Self { return self }\n    fn decode(d: Self) -> Self { return d }\n}"),
+        ["`Date` is written as `Date` again", "`Date` is read from `Date` again"]
+    );
+}
+
+/// Another trait can have an `encode` too, also one with a body. JSON never takes that one.
+#[test]
+fn an_encode_of_another_trait() {
+    let coded = "trait Coded {\n    fn encode(&self) -> str { return str(\"other\") }\n}\nimpl Coded for Date {}\n";
+    assert_eq!(
+        errors(&format!("{coded}impl Encodable for Date {{}}")),
+        ["`encode` of the trait `std/json.Encodable` is missing in this `impl` | help: write `fn encode(&self) -> ... { ... }` in it"]
+    );
+    assert_eq!(errors(&format!("{coded}impl Encodable for Date {{\n    fn encode(&self) -> int {{ return self.y }}\n}}")), [""; 0]);
 }
 
 #[test]
