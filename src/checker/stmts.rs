@@ -359,7 +359,9 @@ impl<'a> FnChecker<'a> {
         if info.diverges {
             return;
         }
-        if info.ty == Type::Void && self.gives_nothing_yet() {
+        // In the last line, a `return` without a value says that the closure gives nothing.
+        let is_statement = self.closures.last().is_some_and(|c| c.result == Some(span) && c.gives == Some(Type::Void));
+        if self.gives_nothing_yet() && (info.ty == Type::Void || is_statement) {
             self.closures.last_mut().unwrap().gives.get_or_insert(Type::Void);
             self.leave_with(&[], span);
             return;

@@ -9,7 +9,8 @@ as using what a task has taken, or changing something in `catch_panic`. Every se
   Their order isn't compared, because tasks run at the same time.
 
 There is one known difference: at the end of a closure, Kraken refuses an `if` with a different type in each branch, because it could be
-the result. Rust has a `;` for that.
+the result. Rust has a `;` for that, and in Kraken a `return` after it does the same. So a function that is refused gets these, and then
+it has to be taken.
 
 Usage: taskfuzz.py <kraken> <out> <seed> <count>, with 30 functions for each of `count`. It needs `rustc`."""
 import collections, concurrent.futures as cf, os, random, re, subprocess, sys
@@ -82,6 +83,7 @@ class Function:
     def __init__(self, r, number, crashes):
         self.r, self.number, self.crashes = r, number, crashes
         self.kraken, self.rust, self.files, self.names = [], [], 0, 0
+        self.ends = set()   # the last lines of closures without a result, if they end an `if`
         self.gone, self.dead, self.held, self.used, self.fixed, self.gave, self.points = set(), set(), set(), set(), set(), set(), {}
         self.wild = r.choice([0, 0, .04, .1])   # how often it takes any place, also one that is gone
         self.write(0, f'fn go_{number}(k: int) {{', f'fn go_{number}(k: i64) {{')
@@ -135,6 +137,7 @@ class Function:
             # What a loop gives away has to be back for its next round.
             if of in ('file', 'user', 'optional', 'list') and (root(place) == place or root(place) not in self.gone) and self.r.random() >= self.wild * 2:
                 new = self.new('file' if '.' in place else of); self.write(depth, f'{place} = {new[0]}', f'{place} = {new[1]};'); self.did(place, 'back')
+        if kind in ('task', 'catch') and not gives and self.kraken[-1] == '    ' * depth + '}': self.ends.add(len(self.kraken) - 1)
         after, mine = {p for p in self.gone if root(p) in names}, {p for p in self.used if root(p) in names}
         given = mine if kind == 'task' else {p for p in self.gave if root(p) in names}
         if kind in ('task', 'catch'): self.fixed, self.gave = fixed, gave | given; after |= given
@@ -260,6 +263,14 @@ def seen_in(output):
     return {call: sorted(SEEN.findall(rest)) for call, _, rest in calls}
 
 
+def with_returns(kraken, f, name):
+    """Whether Kraken takes the function with a `return` after every `if` at the end of a closure that gives nothing."""
+    if not f.ends: return False
+    lines = [part for i, line in enumerate(f.kraken) for part in ([line, 'return'] if i in f.ends else [line])]
+    path = write(f'{name}_{f.number}.kr', KRAKEN + '\n'.join(lines) + '\n'); x = subprocess.run([kraken, 'check', path], capture_output=True, text=True)
+    os.remove(path); return x.returncode == 0
+
+
 def one(kraken, out, seed, at):
     r = random.Random(f'{seed}/{at}'); crashes = at % 2 == 1; bad = []; name = f'{out}/{at}'; n = collections.Counter(all=EACH)
     functions = [Function(r, i + 1, crashes) for i in range(EACH)]
@@ -270,7 +281,7 @@ def one(kraken, out, seed, at):
     for f in functions:
         ours, theirs = ' '.join(wrong.get(f.number, [])), refused.get(f.number)
         if theirs and not ours: report('ACCEPTED', f, f'what Rust refuses: {theirs}')
-        if ours and not theirs and 'branch types do not match' not in ours: report('REFUSED', f, f'what Rust takes: {ours[:200]}')
+        if ours and not theirs and not with_returns(kraken, f, name): report('REFUSED', f, f'what Rust takes: {ours[:200]}')
     good = [f for f in functions if f.number not in wrong and f.number not in refused]
     if not good: return n, bad
     text, _ = text_of(good, False); rs = write(f'{name}.rs', text); x = subprocess.run(['rustc', '--edition', '2021', '-o', name + '_rust', rs], capture_output=True, text=True)

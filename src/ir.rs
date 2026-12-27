@@ -6204,20 +6204,27 @@ impl<'a> FnLowerer<'a> {
     fn lower_closure(&mut self, closure: &Closure, ty: &Type) -> Option<LocalId> {
         let (_, f) = ty.as_closure()?;
         let mut inside = self.new_closure(f, "");
-        let mut names: Vec<&str> = Vec::new();
-        in_block(&closure.body, &mut |node| match node {
-            Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) if !names.contains(&&**name) => names.push(name),
+        let mut names: Vec<String> = Vec::new();
+        let mut add = |node: Node<'_>| match node {
+            Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) if !names.contains(name) => names.push(name.clone()),
             _ => {}
+        };
+        in_block(&closure.body, &mut |node| {
+            // What a closure in it takes along has other names in there.
+            if let Node::Expr(Expr { kind: ExprKind::Closure(inner), .. }) = node {
+                inner.taken.iter().for_each(|taken| in_expr(&taken.place, &mut add));
+            }
+            add(node);
         });
         let mut captured = Vec::new();
         for name in names {
             // The variables that it declares itself can have the same name. Then this one just stays unused.
-            let Some((id, _)) = self.lookup_var(name) else { continue };
-            if closure.params.iter().any(|p| p.name.name == *name) || closure.taken.iter().any(|taken| taken.name == *name) {
+            let Some((id, _)) = self.lookup_var(&name) else { continue };
+            if closure.params.iter().any(|p| p.name.name == name) || closure.taken.iter().any(|taken| taken.name == name) {
                 continue;
             }
-            let local = inside.new_local(name, self.locals[id].ty.clone());
-            inside.scopes[0].vars.insert(name.to_string(), (local, None));
+            let local = inside.new_local(&name, self.locals[id].ty.clone());
+            inside.scopes[0].vars.insert(name, (local, None));
             inside.closure.as_mut()?.captured.push(local);
             captured.push(id);
         }
