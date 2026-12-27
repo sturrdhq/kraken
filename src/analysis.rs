@@ -8874,7 +8874,7 @@ fn main() {
                 }
             }
         }
-        assert_eq!(checked, 756);
+        assert_eq!(checked, 788);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",
@@ -8942,7 +8942,7 @@ fn main() {
                 }
             }
         }
-        assert_eq!(checked, 1166);
+        assert_eq!(checked, 1170);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",
