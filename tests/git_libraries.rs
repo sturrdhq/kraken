@@ -6,7 +6,7 @@
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -364,7 +364,7 @@ fn a_tag_that_moved_or_is_gone() {
     computer.git("github.com/ada/colors", "tag --delete v1.4.0");
     computer.forget_downloads();
     for command in ["run", "add"] {
-        computer.kraken(command).says(&["github.com/ada/colors has no version 1.4.0 any more: the tag `v1.4.0` is gone"]);
+        computer.kraken(command).says(&["github.com/ada/colors has no version 1.4.0: there is no tag `v1.4.0`"]);
         assert_eq!(computer.lock(), lock);
     }
 }
@@ -399,4 +399,361 @@ fn a_lock_with_other_code() {
     computer.write("shop/kraken.lock", &evil);
     computer.kraken("run").says(&["is not the same code as before"]);
     assert_eq!(computer.lock(), evil);
+}
+
+/// Each of these repositories has something wrong in it. If it is about names, nothing reaches the disk. The rest can be
+/// in the cache, because it is no problem as long as no program gets that version.
+#[test]
+fn repositories_that_are_no_library() {
+    let computer = shop();
+    let refused = |message: &str| {
+        computer.kraken("add").says(&[message]);
+        let kept = fs::read_dir(computer.0.join("home/.cache/kraken/libraries")).into_iter().flatten().flatten();
+        let is_allowed = message.contains("[build]") || message.contains("use C") || message.contains("needs Kraken");
+        assert_eq!(kept.filter(|entry| entry.file_name() != "tags").count(), usize::from(is_allowed), "{message}");
+        assert_eq!(computer.lock(), "", "{message}");
+        computer.forget_downloads();
+    };
+    let address = "github.com/ada/colors";
+    let folder = computer.0.join("servers").join(address);
+    let code = ("src/c.kr", "pub fn red() -> int { return 1 }\n");
+    let secret = computer.0.join("secret.txt");
+    fs::write(&secret, "SECRET").expect("is written");
+
+    for (from, to) in [("src/x.kr", "../../secret.txt"), ("src/deep", "/etc"), ("src/again.kr", "c.kr"), ("src/deep/.notes", "/etc/passwd")] {
+        computer.publish(address, "1.4.0", "", &[code]);
+        fs::create_dir_all(folder.join(from).parent().expect("a parent")).expect("a folder");
+        std::os::unix::fs::symlink(to, folder.join(from)).expect("a link");
+        computer.tag(address, "1.4.0");
+        refused(&format!("`{from}` is a link, and a library can't have links"));
+    }
+    for name in ["kraken.toml", "src"] {
+        computer.publish(address, "1.4.0", "", &[code]);
+        fs::rename(folder.join(name), folder.join("other")).expect("is renamed");
+        std::os::unix::fs::symlink("other", folder.join(name)).expect("a link");
+        computer.tag(address, "1.4.0");
+        refused(&format!("`{name}` is a link"));
+        fs::remove_file(folder.join(name)).expect("is deleted");
+        computer.tag(address, "1.4.0");
+        refused(if name == "src" { "it has no folder `src`" } else { "it has no `kraken.toml`" });
+    }
+    for (files, message) in [
+        (&[code, ("src/main.kr", "fn main() {}\n")][..], "is a program and not a library"),
+        (&[code, ("src/a/main.kr", "fn main() {}\n")], "is a program and not a library"),
+        (&[code, ("src/names.kr", ""), ("src/names/n.kr", "")], "can't have both `names` and `names.kr` in `src`"),
+        (&[code, ("src/a b.kr", "")], "a library can't have the name `a b.kr`"),
+        (&[code, ("src/a\\b.kr", "")], "a library can't have the name `a\\\\b.kr`"),
+        (&[code, ("src/a\nb.kr", "")], "a library can't have the name `a\\nb.kr`"),
+        (&[code, ("src/a\u{1b}[2J.kr", "")], "a library can't have the name `a\\u{1b}[2J.kr`"),
+        (&[code, ("src/x.kr", "extern \"C\" from \"stdlib.h\" {}\n")], "a library can't use C yet"),
+        (&[code, ("src/x.kr", "version https://git-lfs.github.com/spec/v1\noid sha256:1\nsize 9\n")], "`src/x.kr` is kept in another place (with git-lfs)"),
+    ] {
+        computer.publish(address, "1.4.0", "", files);
+        refused(message);
+    }
+
+    // What `kraken.toml` in the tag says.
+    for (needs, message) in [
+        ("x = { path = \"../x\" }\n", "a library from git can't need a folder, because that is only on the computer of its author"),
+        ("x = { git = \"ext::sh/x\", version = \"1.0.0\" }\n", "in this address can't be right"),
+        ("[c]\nlink = [\"z\"]\n", "a library can't use C yet"),
+        ("[build]\noverflow = \"wrap\"\n", "a library can't have `[build]`"),
+    ] {
+        computer.publish(address, "1.4.0", needs, &[code]);
+        refused(message);
+    }
+    computer.publish(address, "1.3.0", "", &[code]);
+    computer.tag(address, "1.4.0");
+    refused("can't be right: its `kraken.toml` says 1.3.0");
+    computer.publish(address, "1.4.0", "", &[code]);
+    let toml = computer.read(&format!("servers/{address}/kraken.toml"));
+    computer.write(&format!("servers/{address}/kraken.toml"), &toml.replace(THIS, "9.0").replace("[dependencies]", "[networks]\nnew = 1\n[dependencies]"));
+    computer.tag(address, "1.4.0");
+    refused("the library `github.com/ada/colors` needs Kraken 9.0");
+
+    // Things that only git can make: a name with `..`, and a repository inside of this one.
+    computer.publish(address, "1.4.0", "", &[code]);
+    let blob = computer.git(address, "hash-object -w src/c.kr");
+    for (path, message) in [("src/sub", "`src/sub` is another repository (a submodule)")] {
+        let commit = computer.git(address, "rev-parse HEAD");
+        computer.git(address, &format!("update-index --add --cacheinfo 160000,{commit},{path}"));
+        computer.git(address, "commit --quiet -m sub");
+        computer.git(address, "tag --force v1.4.0");
+        refused(message);
+    }
+    for name in ["..", ".git", "."] {
+        let make = format!(
+            "blob={blob}; top=$(printf '100644 blob %s\\tx.kr\\n' $blob | git mktree); in=$(printf '100644 blob %s\\tc.kr\\n040000 tree %s\\t{name}\\n' $blob $top | git mktree); \
+             toml=$(git rev-parse v1.4.0:kraken.toml); all=$(printf '100644 blob %s\\tkraken.toml\\n040000 tree %s\\tsrc\\n' $toml $in | git mktree); \
+             git -c user.name=a -c user.email=a@b.c tag --force v1.4.0 $(git -c user.name=a -c user.email=a@b.c commit-tree -m x $all)"
+        );
+        let mut sh = computer.command("sh", &format!("servers/{address}"));
+        let path = format!("{}:{}", real_git().parent().expect("a folder").display(), env::var("PATH").expect("a path"));
+        let made = sh.env("PATH", path).args(["-c", &make]).output().expect("starts sh");
+        assert!(made.status.success(), "{}", text(&made.stderr));
+        refused(&format!("it has a file with the name `src/{name}"));
+    }
+}
+
+/// Tags that aren't versions, and tags that lead to something else than a commit.
+#[test]
+fn tags() {
+    let computer = shop();
+    let address = "github.com/ada/colors";
+    let commit = computer.git(address, "rev-parse HEAD");
+    computer.git(address, "tag --delete v1.4.0");
+    for tag in ["1.4.0", "v1.4", "v01.4.0", "v1.4.0.0"] {
+        computer.git(address, &format!("tag {tag}"));
+    }
+    computer.git(address, "branch v1.4.0");
+    computer.kraken("add").says(&["github.com/ada/colors has no version 1.4.0"]);
+    // A tag with a text of its own, and one that leads to that.
+    computer.git(address, "tag -a -m first inner");
+    computer.git(address, "tag -a -m second v1.4.0 inner");
+    computer.kraken("add").is("added github.com/ada/colors 1.4.0\n");
+    assert!(computer.lock().contains(&format!("commit = \"{commit}\"")), "{}", computer.lock());
+    fs::remove_file(computer.0.join("shop/kraken.lock")).expect("is there");
+    computer.git(address, "tag --force v1.4.0 HEAD:src/c.kr");
+    computer.kraken("add").says(&["its tag doesn't lead to a commit"]);
+}
+
+/// Several libraries that need each other, in several versions.
+#[test]
+fn which_versions() {
+    let computer = Computer::new("a = { git = \"github.com/x/a\", version = \"1.0.0\" }\nb = { git = \"github.com/x/b\", version = \"1.0.0\" }\n");
+    computer.publish("github.com/x/d", "0.9.0", "", &[("src/d.kr", "")]);
+    let need = |name: &str, version: &str| format!("{name} = {{ git = \"github.com/x/{name}\", version = \"{version}\" }}\n");
+    let gives = |name: &str| format!("import \"{name}\"\npub fn n() -> str {{ return f\"({{{name}.n()}})\" }}\n");
+    let c = |version: &str| format!("pub struct Kind {{ pub n: int }}\npub fn n() -> str {{ return str(\"c {version}\") }}\n");
+    computer.publish("github.com/x/a", "1.0.0", &need("c", "1.2.0"), &[("src/a.kr", &gives("c"))]);
+    computer.publish("github.com/x/b", "1.0.0", &need("c", "1.4.0"), &[("src/b.kr", &gives("c"))]);
+    computer.publish("github.com/x/c", "1.2.0", &need("d", "1.0.0"), &[("src/c.kr", &c("1.2.0"))]);
+    computer.publish("github.com/x/c", "1.4.0", "", &[("src/c.kr", &c("1.4.0"))]);
+    computer.publish("github.com/x/c", "2.0.0", "", &[("src/c.kr", &c("2.0.0"))]);
+    computer.write("shop/src/main.kr", "import \"a\"\nimport \"b\"\nfn main() { print(a.n(), b.n()) }\n");
+    // `d` was only needed by a version of `c` that nobody gets. That version never had a tag.
+    let said = computer.kraken("add");
+    said.is("added github.com/x/a 1.0.0\nadded github.com/x/b 1.0.0\nadded github.com/x/c 1.4.0\nnot needed, and has no tag: github.com/x/d 1.0.0\n");
+    computer.kraken("run").is("(c 1.4.0) (c 1.4.0)\n");
+    let lock = computer.lock();
+    assert!(lock.contains("version = \"1.2.0\"\ncommit = ") && lock.matches("built = false").count() == 2, "{lock}");
+    assert!(lock.ends_with("git = \"github.com/x/d\"\nversion = \"1.0.0\"\nmissing = true\nbuilt = false\n"), "{lock}");
+    assert!(computer.calls() > 0);
+
+    // 1.x and 2.x are two libraries, also with the same word in different files.
+    computer.publish("github.com/x/b", "1.1.0", &need("c", "2.0.0"), &[("src/b.kr", &gives("c"))]);
+    computer.asks(&(need("a", "1.0.0") + &need("b", "1.1.0")));
+    computer.kraken("run").says(&["`kraken.lock` doesn't have github.com/x/b 1.1.0", "run `kraken add`"]);
+    assert_eq!(computer.calls(), 0, "the lock is wrong, so nothing is downloaded");
+    let lock = computer.lock();
+    computer.kraken("add").says(&["github.com/x/d has no version 1.0.0, which github.com/x/c 1.2.0 needs: there is no tag `v1.0.0`"]);
+    assert_eq!(computer.lock(), lock);
+    computer.publish("github.com/x/d", "1.0.0", "", &[("src/d.kr", "")]);
+    computer.kraken("add").is(
+        "added github.com/x/b 1.1.0\nadded github.com/x/c 1.2.0\nadded github.com/x/c 2.0.0\nadded github.com/x/d 1.0.0\n\
+         removed github.com/x/b 1.0.0\nremoved github.com/x/c 1.4.0\n",
+    );
+    computer.kraken("run").is("(c 1.2.0) (c 2.0.0)\n");
+}
+
+/// What a server can do to keep a build busy. The script stands for the server here.
+#[test]
+fn servers_that_are_no_help() {
+    let computer = shop();
+    let script = computer.read("bin/git");
+    let on_fetch = |what: &str| {
+        let script = script.replacen("n=$#\n", &format!("case \"$*\" in *' fetch '*) {what} ;; esac\nn=$#\n"), 1);
+        computer.write("bin/git", &script);
+    };
+    // Colors and cursors in the messages of a server aren't printed, and its text is cut.
+    on_fetch("printf 'remote: \\033[2J\\033]0;x\\007 evil\\nfatal: \\033[31mno \\342\\200\\256entry\\n' >&2; exit 128");
+    let said = computer.kraken("add");
+    said.says(&["could not get github.com/ada/colors 1.4.0: fatal: [31mno entry"]);
+    assert!(!said.err.contains(['\u{1b}', '\u{7}', '\u{202e}']), "{:?}", said.err);
+    on_fetch("yes 'fatal: no' | head -c 9000000 >&2; exit 128");
+    let said = computer.kraken("add");
+    said.says(&["could not get github.com/ada/colors 1.4.0: fatal: no"]);
+    assert!(said.err.len() < 1000, "{}", said.err.len());
+
+    // Ctrl-C also stops what git has started, and that is in no terminal that could ask for a password.
+    let top = computer.0.display();
+    on_fetch(&format!("(sleep 3; touch '{top}/still-there') & (: < /dev/tty) 2> /dev/null && touch '{top}/terminal'; touch '{top}/started'; sleep 30"));
+    let mut command = computer.command(env!("CARGO_BIN_EXE_kraken"), "shop");
+    let mut child = command.arg("add").stderr(std::process::Stdio::null()).spawn().expect("starts kraken");
+    let start = Instant::now();
+    while !computer.0.join("started").exists() && start.elapsed() < Duration::from_secs(20) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let stopped = Command::new("kill").args(["-INT", &child.id().to_string()]).status().expect("starts kill");
+    assert!(stopped.success());
+    let status = child.wait().expect("ends");
+    assert!(std::os::unix::process::ExitStatusExt::signal(&status) == Some(2), "{status}");
+    thread::sleep(Duration::from_millis(3500));
+    assert!(!computer.0.join("still-there").exists() && !computer.0.join("terminal").exists());
+    assert_eq!(computer.lock(), "");
+
+    // Without git, the message says what is missing.
+    let without = |command: &mut Command| {
+        command.env("PATH", computer.0.join("servers"));
+    };
+    computer.kraken_with("add", without).says(&["`git` is not installed"]);
+}
+
+/// Small downloads that would become very large.
+#[test]
+fn large_repositories() {
+    let computer = shop();
+    let address = "github.com/ada/colors";
+    let code = ("src/c.kr", "pub fn red() -> int { return 1 }\n");
+    // Thirty megabytes of zeros are a few kilobytes in git.
+    computer.publish(address, "1.4.0", "", &[code]);
+    let large = fs::File::create(computer.0.join("servers").join(address).join("src/large.kr")).expect("a file");
+    large.set_len(30_000_000).expect("is large");
+    computer.tag(address, "1.4.0");
+    computer.kraken("add").says(&["`src` is too large", "2000 files and 20 MB"]);
+    // The same in a file that isn't used, or that is in the license.
+    computer.publish(address, "1.4.0", "", &[code]);
+    let folder = computer.0.join("servers").join(address);
+    fs::rename(folder.join("src/c.kr"), folder.join("src/d.kr")).expect("is renamed");
+    fs::File::create(folder.join("LICENSE")).expect("a file").set_len(30_000_000).expect("is large");
+    computer.tag(address, "1.4.0");
+    computer.kraken("add").says(&["it is larger than 20 MB"]);
+    computer.publish(address, "1.4.0", "", &[code]);
+    let make = "i=0; while [ $i -lt 2100 ]; do echo > src/f$i.kr; i=$((i+1)); done";
+    assert!(Command::new("sh").args(["-c", make]).current_dir(&folder).status().expect("starts sh").success());
+    computer.tag(address, "1.4.0");
+    computer.kraken("add").says(&["`src` is too large"]);
+
+    // Ten folders in each of ten folders and so on are only a few objects, but 10^9 files.
+    computer.publish(address, "1.4.0", "", &[code]);
+    let make = "blob=$(echo x | git hash-object -w --stdin); tree=$(i=0; while [ $i -lt 10 ]; do printf '100644 blob %s\\tf%s\\n' $blob $i; i=$((i+1)); done | git mktree); \
+        for level in 1 2 3 4 5 6 7 8; do tree=$(i=0; while [ $i -lt 10 ]; do printf '040000 tree %s\\tf%s\\n' $tree $i; i=$((i+1)); done | git mktree); done; \
+        toml=$(git rev-parse v1.4.0:kraken.toml); all=$(printf '100644 blob %s\\tkraken.toml\\n040000 tree %s\\tsrc\\n' $toml $tree | git mktree); \
+        git tag --force v1.4.0 $(git -c user.name=a -c user.email=a@b.c commit-tree -m x $all)";
+    let path = format!("{}:{}", real_git().parent().expect("a folder").display(), env::var("PATH").expect("a path"));
+    let made = computer.command("sh", &format!("servers/{address}")).env("PATH", path).args(["-c", make]).output().expect("starts sh");
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let start = Instant::now();
+    computer.kraken("add").says(&["is too large"]);
+    assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+    assert_eq!(computer.lock(), "");
+}
+
+#[test]
+fn a_lock_that_does_not_fit() {
+    let computer = shop();
+    computer.kraken("add").is("added github.com/ada/colors 1.4.0\n");
+    let lock = computer.lock();
+    let (start, library) = lock.split_once("\n[[library]]").expect("one library");
+    let library = format!("\n[[library]]{library}");
+    let other = library.replace("ada/colors", "ada/other");
+    for (text, message) in [
+        (format!("{start}\n<<<<<<< HEAD{library}=======\n>>>>>>> other\n"), "this is a conflict of git"),
+        (format!("{start}{library}{library}"), "this version is in the file twice"),
+        (format!("{start}{library}{other}"), "nothing needs github.com/ada/other 1.4.0"),
+        (start.to_string(), "doesn't have github.com/ada/colors 1.4.0"),
+        (lock.replace("1.4.0", "1.5.0"), "doesn't have github.com/ada/colors 1.4.0"),
+        (lock.replace("github.com/ada", "ssh://git@github.com/ada"), "`kraken.lock` has another address for github.com/ada/colors"),
+        (format!("{lock}built = false\n"), "is used in this program, but `kraken.lock` says something else"),
+        (format!("{lock}missing = true\n"), "github.com/ada/colors has no version 1.4.0"),
+        (lock.replace("format = 1", "format = 2"), "this file was made by a newer Kraken"),
+        (String::new(), "this has to be `format = 1`"),
+    ] {
+        computer.write("shop/kraken.lock", &text);
+        computer.kraken("run").says(&[message]);
+        assert_eq!(computer.lock(), text, "a build never writes it");
+    }
+    // Windows line ends work, and a lock that was deleted comes back the same.
+    computer.write("shop/kraken.lock", &lock.replace('\n', "\r\n"));
+    computer.kraken("run").is("14\n");
+    fs::remove_file(computer.0.join("shop/kraken.lock")).expect("is there");
+    computer.kraken("add").is("added github.com/ada/colors 1.4.0\n");
+    assert_eq!(computer.lock(), lock);
+    // Without the library, its entry goes too.
+    computer.asks("");
+    computer.kraken("add").is("removed github.com/ada/colors 1.4.0\n");
+    assert_eq!(computer.lock(), start);
+}
+
+#[test]
+fn files_in_the_cache_that_changed() {
+    let computer = shop();
+    computer.kraken("add").is("added github.com/ada/colors 1.4.0\n");
+    let _ = computer.calls();
+    let folder = computer.cached();
+    let path = folder.join("src/names/n.kr");
+    let text = fs::read_to_string(&path).expect("is there");
+    fs::remove_file(&path).expect("is deleted");
+    computer.kraken("run").says(&["`src/names/n.kr` can't be read in", folder.to_str().expect("is plain"), "delete this folder"]);
+    fs::write(&path, text.replace('1', "2")).expect("is written");
+    computer.kraken("run").says(&["`src/names/n.kr` was changed in"]);
+    fs::write(&path, &text).expect("is written");
+    fs::write(folder.join("src/names/more.kr"), "").expect("is written");
+    computer.kraken("run").says(&["`src/names/more.kr` was added in"]);
+    assert_eq!(computer.calls(), 0);
+    fs::remove_dir_all(&folder).expect("is deleted");
+    computer.kraken("run").is("14\n");
+    assert!(computer.calls() > 0);
+}
+
+/// Five builds on a new computer download the same library at the same time.
+#[test]
+fn several_builds_at_once() {
+    let computer = shop();
+    computer.kraken("add").is("added github.com/ada/colors 1.4.0\n");
+    computer.forget_downloads();
+    thread::scope(|scope| {
+        for _ in 0..5 {
+            scope.spawn(|| assert_eq!(computer.kraken("check").code, Some(0)));
+        }
+    });
+    let left = fs::read_dir(computer.0.join("home/.cache/kraken/libraries")).expect("a folder").count();
+    assert_eq!(left, 2);
+    // The disk is full, or the folder can't be written: nothing changes.
+    computer.forget_downloads();
+    let lock = computer.lock();
+    let cache = computer.0.join("home/.cache/kraken/libraries");
+    fs::write(&cache, "").expect("is written");
+    computer.kraken("add").says(&["could not create"]);
+    assert_eq!(computer.lock(), lock);
+}
+
+/// Libraries that need each other, and addresses that only differ in capitals or `ssh://`.
+#[test]
+fn circles_and_spellings() {
+    let computer = Computer::new("a = { git = \"github.com/x/a\", version = \"1.0.0\" }\n");
+    computer.write("shop/src/main.kr", "import \"a\"\nfn main() { print(a.n()) }\n");
+    computer.publish("github.com/x/a", "1.0.0", "b = { git = \"github.com/X/B\", version = \"1.0.0\" }\n", &[
+        ("src/a.kr", "import \"b\"\npub fn n() -> int { return b.n() + 1 }\n"),
+        ("src/low/l.kr", "pub fn n() -> int { return 5 }\n"),
+    ]);
+    computer.publish("github.com/x/b", "1.0.0", "a = { git = \"ssh://git@github.com/x/a\", version = \"1.0.0\" }\n", &[
+        ("src/b.kr", "import \"a/low\"\npub fn n() -> int { return low.n() }\n"),
+    ]);
+    // On this server, `X/B` and `x/b` are the same, as on github.com.
+    let servers = computer.0.join("servers/github.com");
+    if !servers.join("X").exists() {
+        fs::create_dir_all(servers.join("X")).expect("a folder");
+        std::os::unix::fs::symlink(servers.join("x/b"), servers.join("X/B")).expect("a link");
+    }
+    computer.kraken("add").is("added github.com/x/a 1.0.0\nadded github.com/x/b 1.0.0\n");
+    computer.kraken("run").is("6\n");
+    // `kraken.toml` says https for `a`, so nobody else decides that.
+    assert!(computer.lock().contains("git = \"github.com/x/a\"") && !computer.lock().contains("ssh://"), "{}", computer.lock());
+    computer.asks("a = { git = \"gitlab.com/x/a\", version = \"1.0.0\" }\nb = { git = \"gitlab.com/X/a\", version = \"1.0.0\" }\n");
+    computer.kraken("add").says(&["`gitlab.com/X/a` and `gitlab.com/x/a` only differ in capitals"]);
+}
+
+/// A library in a folder can need one from git. The lock belongs to the program.
+#[test]
+fn from_a_folder_to_git() {
+    let computer = shop();
+    computer.write("paint/kraken.toml", &format!("[package]\nname = \"paint\"\nversion = \"1.0.0\"\nkraken = \"{THIS}\"\n[dependencies]\n{COLORS}"));
+    computer.write("paint/src/p.kr", "import \"colors\"\npub fn two() -> int { return colors.red() * 2 }\n");
+    computer.asks("paint = { path = \"../paint\" }\n");
+    computer.write("shop/src/main.kr", "import \"paint\"\nfn main() { print(paint.two()) }\n");
+    computer.kraken("run").says(&["there is no `kraken.lock`"]);
+    computer.kraken("add").is("added github.com/ada/colors 1.4.0\n");
+    computer.kraken("run").is("28\n");
+    assert!(!computer.0.join("paint/kraken.lock").exists());
 }

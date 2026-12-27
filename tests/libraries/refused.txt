@@ -648,7 +648,7 @@ library colors
 --- colors/src/c.kr
 pub fn red() -> int { return 31 }
 $ shop run
-! missing `path` in `colors`
+! missing `git` or `path` in `colors`
 ! kraken.toml:5:
 
 === an_unknown_key_for_a_library
@@ -744,8 +744,8 @@ library colors
 --- colors/src/c.kr
 pub fn red() -> int { return 31 }
 $ shop run
-! libraries from git are not supported yet
-! kraken.toml:5:
+! there is no `kraken.lock`, which says what each library has to be
+! run `kraken add`
 
 === inside_of_the_own_code
 --- shop/kraken.toml

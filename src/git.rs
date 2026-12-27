@@ -73,21 +73,9 @@ pub struct Fetched<'a> {
     pub commit: String,
 }
 
-/// The tags of a repository that are versions.
-pub fn versions(address: &Address, folder: &Path) -> Result<Vec<Version>, Problem> {
-    let mut git = command(folder);
-    git.args(["ls-remote", "--quiet", "--", &address.url(), "refs/tags/v*"]);
-    let said = run(git, folder, &[], MAX_NAMES).map_err(|why| cannot(address, None, &why))?;
-    let lines = String::from_utf8_lossy(&said).into_owned();
-    let tags = lines.lines().filter_map(|line| line.split_once("\trefs/tags/v")).map(|(_, tag)| tag);
-    let mut found: Vec<Version> = tags.filter_map(Version::parse).collect();
-    found.sort();
-    Ok(found)
-}
-
 /// Downloads the commit of a tag such as `v1.4.0` into `folder`, which has to be new.
 pub fn fetch<'a>(address: &Address, version: &Version, folder: &'a Path) -> Result<Fetched<'a>, Problem> {
-    let failed = |why: String| cannot(address, Some(version), &why);
+    let failed = |why: String| cannot(address, version, &why);
     // This format is the only one that the big servers have.
     let mut init = command(folder);
     init.args(["init", "--quiet", "--bare", "--template=", "--object-format=sha1", "--"]).arg(folder);
@@ -178,9 +166,8 @@ impl Fetched<'_> {
     }
 }
 
-fn cannot(address: &Address, version: Option<&Version>, why: &str) -> Problem {
-    let version = version.map_or(String::new(), |version| format!(" {version}"));
-    Problem::Other(format!("could not get {address}{version}: {why}"))
+fn cannot(address: &Address, version: &Version, why: &str) -> Problem {
+    Problem::Other(format!("could not get {address} {version}: {why}"))
 }
 
 /// `git` for a folder of its own. It never asks anything, and only uses https and ssh.

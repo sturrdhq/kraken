@@ -60,8 +60,10 @@ pub fn write(all: &[Locked]) -> String {
 }
 
 /// Reads the file. An error is about one line in it.
-pub fn read(text: &str) -> Result<Vec<Locked>, Diagnostic> {
-    let wrong = |message: &str, span: Span| Diagnostic::error(message, span).with_code("wrong-lock");
+pub fn read(text: &str) -> Result<Vec<Locked>, Box<Diagnostic>> {
+    let wrong = |message: &str, span: Span, help: &str| {
+        Box::new(Diagnostic::error(message, span).with_code("wrong-lock").with_help(help))
+    };
     let again = "take this file from git again, or delete it and run `kraken add`";
     let mut lines = Vec::new();
     let mut at = 0;
@@ -71,7 +73,7 @@ pub fn read(text: &str) -> Result<Vec<Locked>, Diagnostic> {
         at += line.len();
         if ["<<<<<<<", "=======", ">>>>>>>", "|||||||"].iter().any(|mark| content.starts_with(mark)) {
             let help = format!("take one side for all of `{FILE}`, and then run `kraken add`");
-            return Err(wrong("this is a conflict of git", span).with_help(help));
+            return Err(wrong("this is a conflict of git", span, &help));
         }
         if !content.is_empty() && !content.starts_with('#') {
             lines.push((content, span));
@@ -83,15 +85,15 @@ pub fn read(text: &str) -> Result<Vec<Locked>, Diagnostic> {
     match format {
         Some(FORMAT) => {}
         Some(format) if format > FORMAT => {
-            return Err(wrong("this file was made by a newer Kraken", first.1).with_help("install a newer Kraken"));
+            return Err(wrong("this file was made by a newer Kraken", first.1, "install a newer Kraken"));
         }
-        _ => return Err(wrong(&format!("this has to be `format = {FORMAT}`"), first.1).with_help(again)),
+        _ => return Err(wrong(&format!("this has to be `format = {FORMAT}`"), first.1, again)),
     }
     let mut all: Vec<Locked> = Vec::new();
     let mut rest = &lines[1..];
     while let Some((&(header, header_span), after)) = rest.split_first() {
         if header != "[[library]]" {
-            return Err(wrong("this line doesn't belong here", header_span).with_help(again));
+            return Err(wrong("this line doesn't belong here", header_span, again));
         }
         let length = after.iter().position(|(line, _)| line.starts_with('[')).unwrap_or(after.len());
         let (own, next) = after.split_at(length);
@@ -105,15 +107,15 @@ pub fn read(text: &str) -> Result<Vec<Locked>, Diagnostic> {
             Some((value, span))
         };
         let text_of = |found: Option<(&str, Span)>, key: &str| {
-            let (value, span) = found.ok_or_else(|| wrong(&format!("this library has no `{key}`"), header_span).with_help(again))?;
+            let (value, span) = found.ok_or_else(|| wrong(&format!("this library has no `{key}`"), header_span, again))?;
             let value = value.strip_prefix('"').and_then(|value| value.strip_suffix('"'));
-            let value = value.ok_or_else(|| wrong(&format!("`{key}` must be a string"), span).with_help(again))?;
-            Ok::<_, Diagnostic>((value.to_string(), span))
+            let value = value.ok_or_else(|| wrong(&format!("`{key}` must be a string"), span, again))?;
+            Ok::<_, Box<Diagnostic>>((value.to_string(), span))
         };
         let (address, address_span) = text_of(value("git"), "git")?;
-        let address = Address::parse(&address).map_err(|why| wrong(&why, address_span))?;
+        let address = Address::parse(&address).map_err(|why| wrong(&why, address_span, again))?;
         let (version, version_span) = text_of(value("version"), "version")?;
-        let version = Version::parse(&version).ok_or_else(|| wrong("this is not a version", version_span).with_help(again))?;
+        let version = Version::parse(&version).ok_or_else(|| wrong("this is not a version", version_span, again))?;
         let commit = value("commit");
         let checksum = value("checksum");
         let is_missing = value("missing").is_some_and(|(value, _)| value == "true");
@@ -124,18 +126,18 @@ pub fn read(text: &str) -> Result<Vec<Locked>, Diagnostic> {
             let (commit, commit_span) = text_of(commit, "commit")?;
             let (checksum, checksum_span) = text_of(checksum, "checksum")?;
             if !is_commit(&commit) {
-                return Err(wrong("a commit has 40 digits", commit_span).with_help(again));
+                return Err(wrong("a commit has 40 digits", commit_span, again));
             }
             let digits = checksum.strip_prefix("sha256:").filter(|digits| is_checksum(digits));
-            let digits = digits.ok_or_else(|| wrong("a checksum is `sha256:` and 64 digits", checksum_span).with_help(again))?;
+            let digits = digits.ok_or_else(|| wrong("a checksum is `sha256:` and 64 digits", checksum_span, again))?;
             Some(Content { commit, checksum: digits.to_string() })
         };
         if let Some((_, span)) = own.next() {
-            return Err(wrong("this line doesn't belong here", span).with_help(again));
+            return Err(wrong("this line doesn't belong here", span, again));
         }
         let locked = Locked { address, version, content, is_missing, is_built };
         if all.iter().any(|other| other.release() == locked.release()) {
-            return Err(wrong("this version is in the file twice", header_span).with_help(again));
+            return Err(wrong("this version is in the file twice", header_span, again));
         }
         all.push(locked);
     }

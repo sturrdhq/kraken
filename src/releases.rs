@@ -60,7 +60,7 @@ pub fn locked(project: &Manifest, asked: &[Asked]) -> Result<Found, (String, Pro
         };
         (any.clone(), stop(message))
     })?;
-    let all = lock::read(&text).map_err(|mistake| (any.clone(), in_file(project.root.clone(), path.clone(), &text, vec![mistake])))?;
+    let all = lock::read(&text).map_err(|mistake| (any.clone(), in_file(project.root.clone(), path.clone(), &text, vec![*mistake])))?;
     let by_release: BTreeMap<Release, &Locked> = all.iter().map(|locked| (locked.release(), locked)).collect();
     let store = Store::open().map_err(|why| (any.clone(), problem("library-cache", &path, why)))?;
 
@@ -122,7 +122,7 @@ pub fn locked(project: &Manifest, asked: &[Asked]) -> Result<Found, (String, Pro
             return wrong(release, format!("`{shown}` has another address for {name}"));
         }
         if locked.is_built && locked.is_missing {
-            return wrong(release, no_tag(&locked.address, version));
+            return wrong(release, no_tag_for(&locked.address, version, &chosen, asked));
         }
     }
     let mut built = Vec::new();
@@ -157,7 +157,7 @@ pub fn write_lock(project: &Manifest) -> Result<Changes, Problem> {
         Err(err) => return Err(failed(format!("could not read `{}`: {}", path.display(), why_unreadable(&err)))),
     };
     let old = before.as_ref().map_or(Ok(Vec::new()), |text| {
-        lock::read(text).map_err(|mistake| in_file(project.root.clone(), path.clone(), text, vec![mistake]))
+        lock::read(text).map_err(|mistake| in_file(project.root.clone(), path.clone(), text, vec![*mistake]))
     })?;
     if asked.is_empty() && old.is_empty() {
         return Ok(Changes::default());
@@ -208,7 +208,7 @@ pub fn write_lock(project: &Manifest) -> Result<Changes, Problem> {
             Some(files) if is_built => {
                 open(PathBuf::from(&name), files, &release.0, &name)?;
             }
-            None if is_built => return Err(failed(no_tag(address, &release.1))),
+            None if is_built => return Err(failed(no_tag_for(address, &release.1, &chosen, &asked))),
             None => changes.missing.push(name.clone()),
             Some(_) => {}
         }
@@ -356,7 +356,20 @@ fn get(store: &Store, locked: &Locked) -> Result<Files, Refused> {
 }
 
 fn no_tag(address: &Address, version: &Version) -> String {
-    format!("{address} has no version {version} any more: the tag `v{version}` is gone")
+    format!("{address} has no version {version}: there is no tag `v{version}`")
+}
+
+/// The same with a library that needs it, if the project doesn't name it itself.
+fn no_tag_for(address: &Address, version: &Version, chosen: &Chosen, asked: &[Asked]) -> String {
+    let release = (address.key(), version.clone());
+    let is_own = asked.iter().any(|one| one.address.key() == release.0 && one.version == release.1);
+    let mut needs = chosen.read.iter().filter(|(by, needs)| chosen.built.contains(by) && needs.contains(&release));
+    match needs.next().filter(|_| !is_own) {
+        Some(((name, by), _)) => {
+            format!("{address} has no version {version}, which {name} {by} needs: there is no tag `v{version}`")
+        }
+        None => no_tag(address, version),
+    }
 }
 
 fn other_content(address: &Address, version: &Version) -> String {
