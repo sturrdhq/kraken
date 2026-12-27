@@ -817,6 +817,8 @@ struct FnChecker<'a> {
     params: Vec<closures::Params>,
     /// The closures around what is being checked, the innermost one last.
     closures: Vec<closures::Around>,
+    /// Where the `*f` of a `&*f` or `&mut *f` is that is being checked, and whether it is a `&mut`.
+    lends_closure: Option<(bool, Span)>,
     /// The state each loop settled on when it was last checked, by where its body starts.
     settled_loops: HashMap<usize, Vec<VarInfo>>,
 
@@ -916,6 +918,7 @@ impl<'a> FnChecker<'a> {
             new_values: 0,
             params: vec![closures::Params { first: 0, count: decl.params.len() }],
             closures: Vec::new(),
+            lends_closure: None,
         };
 
         // Parameters live on the function's stack frame (`declared_depth = 1`),

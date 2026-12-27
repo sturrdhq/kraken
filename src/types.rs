@@ -1752,7 +1752,7 @@ impl TypeRegistry {
         let any = |test: &dyn Fn(&Type) -> bool| {
             !closers.is_empty() && test(ty) && closers.iter().any(|name| test(&Type::Struct(name.clone())))
         };
-        let stores = |ty: &Type| self.mut_ref_inner_types(ty).iter().any(|t| self.contains_borrow(t));
+        let stores = |ty: &Type| self.stores_in(ty).iter().any(|t| self.contains_borrow(t));
         if !any(&|ty| self.contains_borrow(ty)) {
             Closing::Nothing
         } else if any(&stores) {
@@ -2568,7 +2568,7 @@ impl TypeRegistry {
         let holder = sig.type_of(what)?;
         if let Gives::Stored(param) = what {
             // Behind a second `&mut` there is other data to store in, with other pointers.
-            if self.mut_ref_inner_types(&sig.params[param].1).len() > 1 {
+            if self.stores_in(&sig.params[param].1).len() > 1 {
                 return None;
             }
         }
@@ -2623,7 +2623,7 @@ impl TypeRegistry {
     /// Something that `what` can borrow from in `sig`, although `wanted` doesn't say so.
     pub fn gives_more(&self, wanted: &FnSig, sig: &FnSig, what: Gives) -> Option<FromSource> {
         let holders = match what {
-            Gives::Stored(param) => self.mut_ref_inner_types(&sig.params[param].1),
+            Gives::Stored(param) => self.stores_in(&sig.params[param].1),
             _ => sig.type_of(what).cloned().into_iter().collect(),
         };
         let allowed = wanted.sources_of(what);
@@ -3050,6 +3050,14 @@ impl TypeRegistry {
         out
     }
 
+    /// The part of `mut_ref_inner_types` that a function can store something in. It can only call a closure, and a
+    /// closure keeps nothing of what it is given.
+    pub fn stores_in(&self, ty: &Type) -> Vec<Type> {
+        let mut types = self.mut_ref_inner_types(ty);
+        types.retain(|ty| !matches!(ty, Type::Fn(f) if f.is_closure));
+        types
+    }
+
     fn mut_ref_inner_types_rec(
         &self,
         ty: &Type,
@@ -3065,7 +3073,6 @@ impl TypeRegistry {
                 self.mut_ref_inner_types_rec(inner, out, visited);
             }
             Type::Ref { mutable: false, .. } => {}
-            Type::Fn(f) if f.is_closure => out.push(Type::Unknown),
             Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
                 self.mut_ref_inner_types_rec(inner, out, visited);
             }

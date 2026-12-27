@@ -22,7 +22,7 @@ impl<'a> FnChecker<'a> {
         }
         if self.return_type != Type::Void && !self.return_type.is_error() && !diverges {
             let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
-            let message = format!("`{}` does not return a value on every path", self.short_name);
+            let message = format!("{} does not return a value on every path", self.this_function());
             let found = Diagnostic::error(message, body.span)
                 .with_code("missing-return")
                 .with_label(result, format!("must return `{}`", self.return_type));
@@ -114,11 +114,11 @@ impl<'a> FnChecker<'a> {
 
     /// The error for returning `info`, the value of `expr`, which borrows something of this function.
     pub(super) fn returned_borrow(&self, expr: &Expr, info: &ExprInfo) -> Diagnostic {
-        let name = &self.short_name;
+        let name = self.this_function();
         if matches!(expr.kind, ExprKind::Format(_)) {
             return Diagnostic::error("cannot return formatted text as `&str`", expr.span)
                 .with_code("return-formatted")
-                .with_note(format!("formatted text creates a new owned `str` that is dropped when `{name}` returns"))
+                .with_note(format!("formatted text creates a new owned `str` that is dropped when {name} returns"))
                 .with_help("change the return type to `-> str`");
         }
         let copy = self.can_copy_out(&info.ty).then(|| "return an owned value with `.copy()`".to_string());
@@ -183,6 +183,8 @@ impl<'a> FnChecker<'a> {
                             .with_code("text-in-view")
                             .with_note("formatted text creates a new owned `str`")
                             .with_help("remove the `&str` annotation so `let` owns the `str`")
+                    } else if closures::is_in(value) {
+                        closures::kept(value.span)
                     } else if value.behind_ref().is_some_and(Expr::is_part) {
                         extra_ref(&Type::StrView, false, value.span)
                     } else {
@@ -227,6 +229,7 @@ impl<'a> FnChecker<'a> {
                 };
                 let mut info = self.check_expr(expr, Some(&err_ty));
                 self.needs_value(&mut info, expr);
+                self.closure_fails(&info.ty);
                 self.check_assignable_type(&err_ty, &mut info, expr.span);
                 self.consume_value(&info, expr.span);
                 if info.value_depth > self.result_depth() {
@@ -238,7 +241,7 @@ impl<'a> FnChecker<'a> {
                     let mut found = Diagnostic::error(format!("cannot `fail` with a borrow of {what}"), expr.span)
                         .with_code("fail-borrows-local");
                     if let Some(id) = source {
-                        let label = format!("dropped when `{}` fails", self.short_name);
+                        let label = format!("dropped when {} fails", self.this_function());
                         found = found.with_label(self.vars[id].decl_span, label);
                     }
                     self.report(found);
@@ -504,6 +507,7 @@ impl<'a> FnChecker<'a> {
 
         if op == AssignOp::Assign && place.kind == PlaceKind::DirectVar {
             if let Some(root) = place.root {
+                self.note_use(&place, true, target.span);
                 self.check_not_pinned(root, target.span);
                 self.check_not_locked_path(
                     root,

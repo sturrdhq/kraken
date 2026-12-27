@@ -2159,9 +2159,10 @@ impl<'a> FnChecker<'a> {
             }
         }
         let known: Option<Vec<Type>> = wanted.params.iter().map(|p| self.filled_in(&p.ty, found)).collect();
-        let (Some(known), Some(_)) = (known, &wanted.return_type) else { return };
+        let Some(known) = known else { return };
+        let result = wanted.return_type.as_ref().map_or(Type::Void, |_| Type::Unknown);
         let error = wanted.error_type.as_ref().map(|ty| self.filled_in(ty, found).unwrap_or(Type::Unknown));
-        let f = FnType::from_written(wanted, known, Type::Unknown, error);
+        let f = FnType::from_written(wanted, known, result, error);
         let (ty, _) = self.type_if(arg, Some(&Type::make_ref(*mutable, Type::Fn(Box::new(f)))));
         self.fit(written, &ty, params, found);
     }

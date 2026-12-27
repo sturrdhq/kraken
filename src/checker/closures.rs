@@ -27,8 +27,9 @@ pub(super) struct Around {
     named: Vec<(VarId, Span)>,
     /// Where the value at the end of its body is.
     result: Option<Span>,
-    /// The type of what it gives.
+    /// The types of what it gives, and of the error that it can fail with.
     gives: Option<Type>,
+    fails: Option<Type>,
 }
 
 /// The parameters of a function, or of a closure in it: their variables, and right after those one hidden variable for
@@ -211,11 +212,12 @@ impl<'a> FnChecker<'a> {
                 _ => None,
             },
             gives: None,
+            fails: None,
         });
 
         self.check_closure_rounds(closure, &wanted);
 
-        let Around { mut used, named, gives, .. } = self.closures.pop().unwrap();
+        let Around { mut used, named, gives, fails, .. } = self.closures.pop().unwrap();
         // Whatever is only named still has to stay as it is.
         for (id, at) in named {
             if !used.iter().any(|(place, _, _)| place.root == Some(id)) {
@@ -229,6 +231,9 @@ impl<'a> FnChecker<'a> {
         let mut f = wanted;
         if f.return_type == Type::Unknown {
             f.return_type = gives.unwrap_or(Type::Unknown);
+        }
+        if f.error_type == Some(Type::Unknown) {
+            f.error_type = fails.or(f.error_type);
         }
         self.value_of_closure(Type::make_ref(can_change, Type::Fn(Box::new(f))), used, head)
     }
@@ -369,12 +374,22 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// The same for the error it fails with.
+    pub(super) fn closure_fails(&mut self, ty: &Type) {
+        if let Some(closure) = self.closures.last_mut()
+            && closure.fails.is_none()
+            && is_known(ty)
+        {
+            closure.fails = Some(ty.clone());
+        }
+    }
+
     /// Checks what a closure stores in the data of its own parameter `target`. That data can be used after the call, when
     /// nothing outside is locked for the closure any more. So it can only be something from the parameters, and only if
     /// the type says so.
     pub(super) fn check_store_in_closure_param(&mut self, target: usize, sig: &FnSig, borrows: &[BorrowEntry], span: Span) {
         let (name, ty, _) = &sig.params[target];
-        let stores = self.registry.mut_ref_inner_types(ty);
+        let stores = self.registry.stores_in(ty);
         let is_said = |b: &&BorrowEntry| match self.stand_in_param(b.target) {
             Some(source) if source == target => true,
             Some(source) => {
@@ -444,9 +459,24 @@ impl<'a> FnChecker<'a> {
                 .with_help(format!("take a `&{ty}` if it is only used during the call")),
             Some(ty) if !ty.is_error() && *ty != Type::Unknown => found(&format!("expected `{ty}`, found a closure")),
             _ => found("a closure can only be an argument of a function that takes a `&fn(..)`")
-                .with_help("write a function with a name, or put the closure right into the call"),
+                .with_help("put it right into the call that uses it, or write a function with a name"),
         }
     }
+}
+
+/// True if there is a closure in `expr`.
+pub(super) fn is_in(expr: &Expr) -> bool {
+    let mut found = false;
+    in_expr(expr, &mut |node| found |= matches!(node, Node::Expr(Expr { kind: ExprKind::Closure(_), .. })));
+    found
+}
+
+/// The error for a value at `span` that points at a closure and is kept in a variable.
+pub(super) fn kept(span: Span) -> Diagnostic {
+    Diagnostic::error("a closure can't be kept in a variable yet", span)
+        .with_code("closure-place")
+        .with_note("it is gone at the end of this statement".to_string())
+        .with_help("put it right into the call that uses it, or write a function with a name")
 }
 
 /// The error for `*f`, where `f` is a closure.

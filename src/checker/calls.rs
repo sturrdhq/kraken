@@ -1276,7 +1276,7 @@ impl<'a> FnChecker<'a> {
         spans: &[Span],
         span: Span,
     ) {
-        let stores = self.registry.mut_ref_inner_types(&sig.params[param].1);
+        let stores = self.registry.stores_in(&sig.params[param].1);
         if !stores.iter().any(|u| self.registry.contains_borrow(u)) {
             return;
         }

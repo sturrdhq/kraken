@@ -740,7 +740,10 @@ impl<'a> FnChecker<'a> {
                 let mut info = self.check_place_no_lock(inner);
                 self.needs_value(&mut info, inner);
                 match info.ty.clone() {
-                    Type::Ref { inner: pointee, .. } if matches!(&*pointee, Type::Fn(f) if f.is_closure) => {
+                    // `&mut *f` lends it on. Nothing else can be done with what a closure pointer points at.
+                    Type::Ref { mutable, inner: pointee }
+                        if matches!(&*pointee, Type::Fn(f) if f.is_closure) && self.lends_closure != Some((mutable, span)) =>
+                    {
                         self.report(closures::has_to_be_called(span));
                         ExprInfo::error()
                     }
@@ -791,6 +794,7 @@ impl<'a> FnChecker<'a> {
             }
             UnaryOp::Ref | UnaryOp::RefMut => {
                 let mutable = op == UnaryOp::RefMut;
+                self.lends_closure = Some((mutable, inner.span));
                 let mut info = match pointee_expected(inner, expected) {
                     Some(ty) => {
                         let mut info = self.check_expr_full(inner, only_read(inner, Some(ty)), true, true);
@@ -2350,10 +2354,11 @@ impl<'a> FnChecker<'a> {
             self.report(found.with_code(self.code_here("wrong-try")));
             return ExprInfo::error();
         };
-        if !err.is_error() && !fn_err.is_error() && *err != fn_err {
+        self.closure_fails(&err);
+        if !err.is_error() && !fn_err.is_error() && fn_err != Type::Unknown && *err != fn_err {
             let declared = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.error);
-            let name = &self.short_name;
-            let message = format!("`try` error type `{err}` does not match `{name}`'s `fails {fn_err}`");
+            let name = self.this_function();
+            let message = format!("`try` error type `{err}` does not match {name}'s `fails {fn_err}`");
             let found = Diagnostic::error(message, span)
                 .with_code("wrong-try")
                 .with_label(declared, format!("declared `fails {fn_err}` here"));
@@ -2365,7 +2370,7 @@ impl<'a> FnChecker<'a> {
                 .with_code("try-borrows-local")
                 .with_help("handle the error here with `else err { ... }` instead");
             if let Some(source) = self.short_lived_source(&info.err_borrows, self.result_depth()) {
-                let label = format!("dropped when `{}` returns", self.short_name);
+                let label = format!("dropped when {} returns", self.this_function());
                 found = found.with_label(self.vars[source].decl_span, label);
             }
             self.report(found);

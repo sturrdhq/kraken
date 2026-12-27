@@ -341,7 +341,7 @@ impl<'a> FnChecker<'a> {
             return;
         }
         let (name, ty, param_span) = &sig.params[target];
-        let stores = self.registry.mut_ref_inner_types(ty);
+        let stores = self.registry.stores_in(ty);
         for b in borrows {
             let Some(source) = self.stand_in_param(b.target).filter(|source| !self.is_of_closure(*source)) else {
                 continue;
@@ -365,7 +365,7 @@ impl<'a> FnChecker<'a> {
                 sources.push(sig.source_name(source, if exact { &b.fields } else { &[] }));
                 let message = match &self.closing_now {
                     Some(value) => format!("closing {value} may store a borrow from `{source_name}` in `{name}`"),
-                    None => format!("`{}` stores a borrow from `{source_name}` in `{name}`", self.short_name),
+                    None => format!("{} stores a borrow from `{source_name}` in `{name}`", self.this_function()),
                 };
                 let found = Diagnostic::error(message, span)
                     .with_code("missing-param-from")
@@ -387,7 +387,7 @@ impl<'a> FnChecker<'a> {
             return;
         };
         let holders = match what {
-            Gives::Stored(param) => self.registry.mut_ref_inner_types(&sig.params[param].1),
+            Gives::Stored(param) => self.registry.stores_in(&sig.params[param].1),
             _ => sig.type_of(what).cloned().into_iter().collect(),
         };
         let sources = sig.sources_of(what);
@@ -435,7 +435,7 @@ impl<'a> FnChecker<'a> {
             listed.push(part.clone());
             format!("update the signature to `{start} from {}`", listed.join(", "))
         };
-        let message = format!("`{}` {gives} a borrow of `{part}` instead of moving out of `{owner}`", self.short_name);
+        let message = format!("{} {gives} a borrow of `{part}` instead of moving out of `{owner}`", self.this_function());
         let found = Diagnostic::error(message, span)
             .with_code("points-into-moved")
             .with_primary_label(format!("points into `{part}`"))
@@ -498,7 +498,7 @@ impl<'a> FnChecker<'a> {
         let mut seen = HashSet::new();
         sources.retain(|source| seen.insert(source.clone()));
         let result_span = if is_error { sig.places.error } else { sig.places.result };
-        let found = Diagnostic::error(format!("`{}` can {verb} a borrow from `{bad}`", self.short_name), span)
+        let found = Diagnostic::error(format!("{} can {verb} a borrow from `{bad}`", self.this_function()), span)
             .with_code("missing-result-from")
             .with_primary_label(format!("borrows from `{bad}`"))
             .with_help(format!("update the signature to `{before} {ty} from {}`", sources.join(", ")));
