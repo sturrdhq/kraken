@@ -189,7 +189,9 @@ impl<'a> Crashes<'a> {
             | IrInst::DropPlace { place, .. }
             | IrInst::ListPush { list: place, .. }
             | IrInst::ListPop { list: place, .. } => is_checked(place),
-            IrInst::MapSet { map, key_ty, .. } | IrInst::MapRemove { map, key_ty, .. } => is_checked(map) || own_equals(key_ty),
+            IrInst::MapSet { map, key_ty, .. }
+            | IrInst::MapGetOrInsert { map, key_ty, .. }
+            | IrInst::MapRemove { map, key_ty, .. } => is_checked(map) || own_equals(key_ty),
             IrInst::MapGet { key_ty, .. } | IrInst::MapContains { key_ty, .. } => own_equals(key_ty),
             IrInst::Const { .. }
             | IrInst::CopyLocal { .. }

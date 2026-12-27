@@ -231,6 +231,12 @@ struct Tree {
   let mut scores: [&str: int] = [:]
   ```
   - `map.get(key) -> &V?` (or `&str?` when `V` is `str`) returns an optional reference, matching Rust's `HashMap::get`. `print` prints the pointed-to value when given `&T` or `&mut T`.
+  - `map.get_or_insert(key, value) -> &mut V` borrows the value of a key, and puts `value` in first if the map doesn't have the key. It searches only once:
+    ```kraken
+    *counts.get_or_insert(word, 0) += 1
+    groups.get_or_insert(name, []).push(user)
+    ```
+    With `str` keys, it takes a `&str` or a `str` that you keep, and the text is only copied if the key is new. `value` is always worked out, and it is dropped if the map has the key already. As with every `&mut`, the map can't change while the result is in use.
   - Keys are hashed with random numbers that each run reads from the operating system before `main` starts, so nobody can choose keys that clash. Strings and 128-bit integers use SipHash-1-3. Smaller integers use a cheaper keyed multiply.
   - A loop goes over a map with `for key, value in &map` (Section 6). It reads the hash table from start to end, so **the order is random and changes from run to run**. For entries in order of their keys, use `BTreeMap` from `std/collections`.
   - `map.next_key(&mut at) -> &K?` gives the keys one by one, for an iterator over a map of your own. `at` is a `usize` that starts at 0 and says how far it got. The map is only locked by the keys that are still in use, but if it changes in between, keys can come twice or not at all.

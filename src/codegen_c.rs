@@ -1159,6 +1159,7 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::MapNew { key_ty, val_ty, .. }
             | IrInst::MapSet { key_ty, val_ty, .. }
+            | IrInst::MapGetOrInsert { key_ty, val_ty, .. }
             | IrInst::MapGet { key_ty, val_ty, .. }
             | IrInst::MapContains { key_ty, val_ty, .. }
             | IrInst::MapRemove { key_ty, val_ty, .. }
@@ -3086,6 +3087,17 @@ impl<'a> CGenerator<'a> {
         types
     }
 
+    /// True if the program calls `get_or_insert` of a map with keys of the type `k`, and with values of the type `v` if it
+    /// is given.
+    fn has_get_or_insert(&self, k: &Type, v: Option<&Type>) -> bool {
+        let is_it = |key_ty: &Type, val_ty: &Type| match v {
+            Some(v) => key_ty == k && val_ty == v,
+            None => self.map_keys(key_ty) == self.map_keys(k),
+        };
+        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        insts.any(|inst| matches!(inst, IrInst::MapGetOrInsert { key_ty, val_ty, .. } if is_it(key_ty, val_ty)))
+    }
+
     /// `reserve` for lists and `str`. The one for maps is in `emit_map_key_methods`.
     fn emit_reserve_helpers(&mut self) {
         for ty in self.reserved_types() {
@@ -3273,6 +3285,12 @@ impl<'a> CGenerator<'a> {
              extern size_t {keys}_find(const void* entries, size_t cap, size_t entry, {key} key{hash});"
         )
         .unwrap();
+        if self.has_get_or_insert(k, None) {
+            if Self::hash_is_a_call(k) {
+                writeln!(self.out, "extern KrMapFound {keys}_look(const void* entries, size_t cap, size_t entry, {key} key);").unwrap();
+            }
+            writeln!(self.out, "extern size_t {keys}_add(void* map, size_t entry, {key} key, uint64_t hash);").unwrap();
+        }
     }
 
     /// The functions that only need the key and the size of an entry. In C they get a map as a `KrMapAny`.
@@ -3365,6 +3383,35 @@ impl<'a> CGenerator<'a> {
              }}"
         )
         .unwrap();
+        if self.has_get_or_insert(k, None) {
+            if Self::hash_is_a_call(k) {
+                writeln!(
+                    self.out,
+                    "KR_NOINLINE {link}KrMapFound {keys}_look(const void* entries, size_t cap, size_t entry, {key} key) {{\n\
+                     {find_hash}\
+                     \x20   return (KrMapFound){{ {keys}_search((const uint8_t*)entries, cap, entry, key, hash), hash }};\n\
+                     }}"
+                )
+                .unwrap();
+            }
+            // Takes a slot for a key that isn't in the map.
+            writeln!(
+                self.out,
+                "KR_NOINLINE {link}size_t {keys}_add(void* map, size_t entry, {key} key, uint64_t hash) {{\n\
+                 \x20   KrMapAny m = kr_map_read(map);\n\
+                 \x20   if (KR_LIKELY(m.cap != 0)) {{\n\
+                 \x20       size_t i = kr_map_take((uint8_t*)m.entries + m.cap * entry, m.cap, hash, &m.left);\n\
+                 \x20       if (KR_LIKELY(i != KR_MAP_NOWHERE)) {{\n\
+                 \x20           kr_map_write(map, offsetof(KrMapAny, len), m.len + 1u);\n\
+                 \x20           kr_map_write(map, offsetof(KrMapAny, left), m.left);\n\
+                 \x20           return i;\n\
+                 \x20       }}\n\
+                 \x20   }}\n\
+                 \x20   return {keys}_grow(map, entry, kr_map_grown(m.cap, m.len), true, key);\n\
+                 }}"
+            )
+            .unwrap();
+        }
         if reserve {
             writeln!(
                 self.out,
@@ -3399,6 +3446,58 @@ impl<'a> CGenerator<'a> {
     /// The value of an entry in C. If the entries don't have one, all of them share one that nobody writes.
     fn entry_val(&self, k: &Type, v: &Type, entry: &str) -> String {
         if self.has_nothing(v) { format!("{}_nothing", self.map_names(k, v).prefix) } else { format!("{entry}.val") }
+    }
+
+    /// `m.get_or_insert(key, value)`. The search also gives the hash, so a new key isn't hashed or searched again. A `str`
+    /// key comes as a `&str`, and `own` has it too if the map can keep it. Otherwise a new one is copied.
+    fn emit_map_get_or_insert(&mut self, k: &Type, v: &Type) {
+        let MapNames { map, entry, prefix, val, lookup, .. } = self.map_names(k, v);
+        let keys = self.map_keys(k);
+        let entry_val = self.entry_val(k, v, "m->entries[found.slot]");
+        let set_val = if self.has_nothing(v) { "(void)val;".to_string() } else { format!("{entry_val} = val;") };
+        let find = if Self::hash_is_a_call(k) {
+            format!("found = {keys}_look(m->entries, m->cap, sizeof({entry}), key);")
+        } else {
+            // The first group of slots is searched in place, like in `_find`.
+            let hash = self.emit_hash_expr(k, "key", "kr_map_salt(m->entries + m->cap, m->cap)");
+            let is_it = self.emit_eq_expr(k, "m->entries[i].key", "key");
+            format!(
+                "found.hash = {hash};\n\
+                 \x20       size_t at = kr_map_start(found.hash, kr_map_mask(m->cap));\n\
+                 \x20       uint64_t group = kr_map_group((const uint8_t*)(m->entries + m->cap), at);\n\
+                 \x20       uint64_t hits = kr_map_hits(group, found.hash);\n\
+                 \x20       size_t i = hits != 0 ? at + kr_map_first(hits) : KR_MAP_NOWHERE;\n\
+                 \x20       if (KR_LIKELY(hits != 0 ? {is_it} : kr_map_empty(group) != 0)) found.slot = i;\n\
+                 \x20       else found.slot = {keys}_find(m->entries, m->cap, sizeof({entry}), key, found.hash);"
+            )
+        };
+        let (own, store_key, drop_key) = match k {
+            Type::Str => {
+                (", KrStr* own", "own != NULL ? *own : kr_str_from_view(key)", "        if (own != NULL) kr_str_drop(own);\n")
+            }
+            _ => ("", "key", ""),
+        };
+        let drop_val = self.emit_drop_call(v, "&val").map(|drop| format!("        {drop};\n")).unwrap_or_default();
+        let drop = match format!("{drop_key}{drop_val}") {
+            none if none.is_empty() => none,
+            drop => format!(" else {{\n{drop}    }}"),
+        };
+        writeln!(
+            self.out,
+            "KR_UNUSED static inline {val}* {prefix}_get_or_insert({map}* m, {lookup} key{own}, {val} val) {{\n\
+             \x20   KrMapFound found = {{ KR_MAP_NOWHERE, 0 }};\n\
+             \x20   if (KR_LIKELY(m->cap != 0)) {{\n\
+             \x20       {find}\n\
+             \x20   }}\n\
+             \x20   if (KR_UNLIKELY(found.slot == KR_MAP_NOWHERE)) {{\n\
+             \x20       found.slot = {keys}_add(m, sizeof({entry}), key, found.hash);\n\
+             \x20       m->entries[found.slot].key = {store_key};\n\
+             \x20       {set_val}\n\
+             \x20   }}{drop}\n\
+             \x20   return &{entry_val};\n\
+             }}"
+        )
+        .unwrap();
     }
 
     /// The small functions of a map.
@@ -3469,7 +3568,7 @@ impl<'a> CGenerator<'a> {
              }}\n\
              KR_UNUSED static inline {val}* {prefix}_idx_mut({map}* m, {lookup} key, const KrAt* at) {{\n\
              \x20   size_t i = {prefix}_find(m, key);\n\
-             \x20   if (KR_UNLIKELY(i == KR_MAP_NOWHERE)) kr_panic_at(\"map key not found\", at);\n\
+             \x20   if (KR_UNLIKELY(i == KR_MAP_NOWHERE)) kr_panic_no_key(at);\n\
              \x20   return &{entry_val};\n\
              }}\n\
              KR_UNUSED static inline {val} const* {prefix}_idx_const(const {map}* m, {lookup} key, const KrAt* at) {{\n\
@@ -3479,6 +3578,9 @@ impl<'a> CGenerator<'a> {
              }}"
         )
         .unwrap();
+        if self.has_get_or_insert(k, Some(v)) {
+            self.emit_map_get_or_insert(k, v);
+        }
     }
 
     fn emit_map_methods(&mut self, k: &Type, v: &Type) {
@@ -7889,6 +7991,17 @@ impl<'a> CGenerator<'a> {
                 let ke = self.val_expr(*key);
                 let ve = self.val_expr(*val);
                 writeln!(self.out, "    kr_map_{km}__{vm}_set({mp}, {ke}, {ve});").unwrap();
+            }
+            IrInst::MapGetOrInsert { dst, map, auto_deref, key, val, key_ty, val_ty } => {
+                let prefix = self.map_names(key_ty, val_ty).prefix;
+                let map = self.emit_place_container_ptr(map, *auto_deref);
+                let key = match (&f.locals[*key].ty, key_ty) {
+                    (Type::Str, _) => format!("kr_str_as_view(&v{key}), &v{key}"),
+                    (_, Type::Str) => format!("{}, NULL", self.val_expr(*key)),
+                    _ => self.val_expr(*key),
+                };
+                let val = self.val_expr(*val);
+                writeln!(self.out, "    v{dst} = {prefix}_get_or_insert({map}, {key}, {val});").unwrap();
             }
             IrInst::MapGet {
                 dst,
@@ -12495,6 +12608,12 @@ fn classify_inst_for_hoist(
             disq!(*key);
             disq!(*val);
         }
+        IrInst::MapGetOrInsert { dst, map, key, val, .. } => {
+            disq!(*dst);
+            classify_place_for_hoist(map, true, shapes, alias_to_root, tracker);
+            disq!(*key);
+            disq!(*val);
+        }
         IrInst::MapRemove { dst, map, key, .. } => {
             disq!(*dst);
             classify_place_for_hoist(map, true, shapes, alias_to_root, tracker);
@@ -12801,6 +12920,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::ArrayGet { dst, .. }
         | IrInst::ArrayContains { dst, .. }
         | IrInst::MapNew { dst, .. }
+        | IrInst::MapGetOrInsert { dst, .. }
         | IrInst::MapGet { dst, .. }
         | IrInst::MapContains { dst, .. }
         | IrInst::MapRemove { dst, .. }
@@ -14065,7 +14185,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             on_read(*i);
             on_read(*j);
         }
-        IrInst::MapSet { map, key, val, .. } => {
+        IrInst::MapSet { map, key, val, .. } | IrInst::MapGetOrInsert { map, key, val, .. } => {
             visit_place_reads(map, on_read);
             on_read(*key);
             on_read(*val);
@@ -14240,7 +14360,7 @@ fn consumer_supports_fold(f: &IrFunction, bb: &IrBlock, use_idx: usize, target: 
         IrInst::ListGet { list, index, .. } => *list != target && *index == target,
         IrInst::ArrayInit { elems, .. } => elems.contains(&target),
         IrInst::ArrayGet { arr_ptr, index, .. } => *arr_ptr != target && *index == target,
-        IrInst::MapSet { map, key, val, .. } => {
+        IrInst::MapSet { map, key, val, .. } | IrInst::MapGetOrInsert { map, key, val, .. } => {
             (*key == target || *val == target) && place_uses_scalar_index_only(map, target)
         }
         IrInst::MapGet { map, key, .. } | IrInst::MapContains { map, key, .. } => {

@@ -8538,6 +8538,11 @@ fn main() {
                 "next_key(at: &mut usize) -> &K?",
                 "Borrows the next key",
             ),
+            (
+                "m.get_or_insert(\"b\", 0)",
+                "get_or_insert(key: K, value: V) -> &mut V",
+                "Borrows the value for a key.",
+            ),
         ] {
             let shown = hover(&body(&call.replacen('.', ".|", 1)));
             assert!(
@@ -8552,6 +8557,10 @@ fn main() {
             ("let old| = xs.remove(0)", "let old: &str?"),
             ("let old| = xs.remove(0) else \"\"", "let old: &str"),
             ("let key| = m.next_key(&mut at)", "let key: &&str?"),
+            (
+                "let value| = m.get_or_insert(\"b\", 0)",
+                "let value: &mut int",
+            ),
         ] {
             let shown = hover(&body(line));
             assert!(shown.contains(&format!("\n{want}\n")), "{line}: {shown}");
@@ -8748,7 +8757,16 @@ fn main() {
             (
                 "[int: int]",
                 &["len", "is_empty", "contains", "get", "next_key"],
-                &["len", "is_empty", "contains", "get", "remove", "reserve", "next_key"],
+                &[
+                    "len",
+                    "is_empty",
+                    "contains",
+                    "get",
+                    "get_or_insert",
+                    "remove",
+                    "reserve",
+                    "next_key",
+                ],
             ),
             ("Down", &["n", "left"], &["n", "next", "left"]),
         ] {
