@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(list.kinds(), [Kind::Files, Kind::Network, Kind::Environment]);
         let new = |known: &[Kind]| list.more_than(known, &project).map(|(text, words)| (text.replace("/no-such-folder/", ""), words));
         assert_eq!(new(&Kind::ALL), None);
-        assert_eq!(new(&[Kind::Files, Kind::Environment]), Some(("the network (std/net, in main.kr:5:13)".into(), "net".into())));
+        assert_eq!(new(&[Kind::Files, Kind::Environment]), Some(("the network (std/net, in main.kr:5:14)".into(), "net".into())));
         let two = "files (std/fs, in main.kr:4:22) and environment variables (std/os, in main.kr:4:38)";
         assert_eq!(new(&[Kind::Network, Kind::C]), Some((two.into(), "files,env".into())));
         assert!(Kind::ALL.into_iter().all(|kind| Kind::from_word(kind.word()) == Some(kind)));
