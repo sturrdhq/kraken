@@ -270,6 +270,49 @@ impl<'a> FnChecker<'a> {
                 }
             }
             let name = Ident::new(fname, callee.span);
+            // What stands in the brackets has to be what the function or the tasks give.
+            let written = match types.as_deref() {
+                Some(written) if generics::starts_task(fname) || fname == generics::WAIT_EACH => {
+                    self.written_types_of(written, true)
+                }
+                _ => None,
+            };
+            let fits = |result: &Type| types.is_none() || written.as_deref() == Some(std::slice::from_ref(result));
+            if let (true, [function]) = (generics::starts_task(fname), args) {
+                match self.type_of(&function.value).0 {
+                    Type::Fn(f) if f.params.is_empty() => {
+                        if fits(&results(&f)) {
+                            return self.check_spawn(&f, args, span, &name);
+                        }
+                    }
+                    ty if ty.is_error() => {}
+                    ty => {
+                        self.report(cannot_start(fname, &ty, &function.value));
+                        return ExprInfo::error();
+                    }
+                }
+            }
+            if let (generics::WAIT_EACH, [tasks]) = (fname, args)
+                && let Type::List(task) = self.type_of(&tasks.value).0
+                && let Some(gives) = self.registry.result_of_task(&task).filter(|gives| fits(gives))
+            {
+                let gives = (gives.results().count(), gives);
+                let form = match gives {
+                    (0, _) => "_only",
+                    (1, Type::Fallible { .. }) => "_only_or_fail",
+                    (_, Type::Fallible { .. }) => "_or_fail",
+                    _ => "",
+                };
+                let name = Ident::new(format!("{fname}{form}"), callee.span);
+                let sig = match form {
+                    "_only" => Some(self.hidden_form(&name.name, name.span)),
+                    _ => self.function_version(&name.name, None, None, false, args, expected, &name),
+                };
+                return match sig {
+                    Some(sig) => self.check_user_fn_call(&sig, None, args, span),
+                    None => ExprInfo::error(),
+                };
+            }
             let sig = self.function_version(fname, None, types.as_deref(), false, args, expected, &name);
             let Some(sig) = sig else {
                 return ExprInfo::error();
@@ -291,6 +334,32 @@ impl<'a> FnChecker<'a> {
         self.report(found);
         self.check_args(args);
         ExprInfo::error()
+    }
+
+    /// Checks `sync.spawn(f)` and `sync.spawn_os(f)`. Its result is a task with the result of `f`. As a statement, nobody
+    /// can wait for it, so if `f` gives nothing, there is no need for a place to put a result.
+    fn check_spawn(&mut self, f: &FnType, args: &'a [CallArg], span: Span, name: &Ident) -> ExprInfo {
+        let result = results(f);
+        let sig = if result == Type::Void && self.statement == Some(span) {
+            Some(self.hidden_form(&format!("{}_only", name.name), name.span))
+        } else {
+            let sig = self.version_for_result(&name.name, result, name);
+            if sig.is_none() {
+                self.check_args(args);
+            }
+            sig
+        };
+        match sig {
+            Some(sig) => self.check_user_fn_call(&sig, None, args, span),
+            None => ExprInfo::error(),
+        }
+    }
+
+    /// Calls the function `key` of the library instead of the one that is written at `call`.
+    pub(super) fn hidden_form(&mut self, key: &str, call: Span) -> FnSig {
+        self.findings.calls.insert(call, key.to_string());
+        self.findings.names.insert(call, key.to_string());
+        self.registry.functions[key].clone()
     }
 
     /// Whether a function that is given as a value has a result, and whether it can fail.
@@ -881,7 +950,11 @@ impl<'a> FnChecker<'a> {
         if !matches!(self_ty, Type::Ref { .. } | Type::StrView) {
             // `self` by value: the method takes the object.
             if matches!(recv.ty, Type::Ref { .. }) {
-                let copy = self.can_copy_out(&recv.ty).then_some("copy it first with `.copy()`");
+                let is_task = self.registry.result_of_task(recv.ty.behind_pointers()).is_some();
+                let copy = match is_task {
+                    true => Some("`sync.wait_each(tasks)` waits for all tasks in a list"),
+                    false => self.can_copy_out(&recv.ty).then_some("copy it first with `.copy()`"),
+                };
                 let found = Diagnostic::error(format!("`.{method}()` takes `self` by value, not a borrow"), span)
                     .with_code("self-by-value")
                     .with_some_help(copy);
@@ -2974,4 +3047,28 @@ fn field_path(mut expr: &Expr) -> Option<Vec<&str>> {
 fn are_apart(a: &[&str], b: &[&str]) -> bool {
     let same = a.iter().zip(b).take_while(|(a, b)| a == b).count();
     same > 0 && same < a.len().min(b.len())
+}
+
+/// All that a function of this type gives, as the type in `sync.Task[..]`.
+pub(super) fn results(f: &FnType) -> Type {
+    match &f.error_type {
+        Some(err) => Type::Fallible { ok: Box::new(f.return_type.clone()), err: Box::new(err.clone()) },
+        None => f.return_type.clone(),
+    }
+}
+
+/// The error for giving `value`, which has the type `ty`, to `sync.spawn` or `sync.spawn_os`.
+fn cannot_start(spawn: &str, ty: &Type, value: &Expr) -> Diagnostic {
+    let spawn = spawn.rsplit("::").next().unwrap_or(spawn);
+    let Type::Fn(f) = ty else {
+        return Diagnostic::error(format!("`sync.{spawn}` starts a function, but this is a `{ty}`"), value.span)
+            .with_code("not-a-function");
+    };
+    let count = f.params.len();
+    let takes = if count == 1 { "a parameter".to_string() } else { format!("{count} parameters") };
+    let name = if let ExprKind::Ident(name) = &value.kind { name.rsplit("::").next().unwrap_or(name) } else { "f" };
+    let found = Diagnostic::error(format!("`sync.{spawn}` starts a function without parameters, but this one has {takes}"), value.span)
+        .with_code("function-parameters");
+    let gives_nothing = f.return_type == Type::Void && f.error_type.is_none();
+    found.with_some_help((count <= 3 && gives_nothing).then(|| format!("`sync.{spawn}{count}({name}, ..)` gives it what it needs")))
 }

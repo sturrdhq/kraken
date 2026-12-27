@@ -22,6 +22,7 @@ const KEPT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// How the names of the files start that builds make in here.
 const OWN_FILES: &[&str] = &[
     "c-",
+    "calls-",
     "runtime-",
     "shard-",
     "shared-",
