@@ -119,3 +119,35 @@ error: `both` is different in "calls.h"
    = note: in C: `void both(void (*)(void *), void *, void (*)(void *, double), void *)`
    = help: write `fn both(a: &fn(a.data), a.data, b: &fn(b.data, f64), b.data)`
 
+error: `takes_any` is different in "calls.h"
+  --> src/main.kr:20:21
+   |
+20 |     fn takes_any(f: fn()) -> i32
+   |                     ^^^^ C has `void *`
+   = note: in C: `int takes_any(void *)`
+   = help: write `fn takes_any(f: *mut u8) -> i32`
+
+error: `takes_flag` is different in "calls.h"
+  --> src/main.kr:21:22
+   |
+21 |     fn takes_flag(f: &fn()) -> i32
+   |                      ^^^^^ C has `bool`
+   = note: in C: `int takes_flag(bool)`
+   = help: write `fn takes_flag(f: bool) -> i32`
+
+error: "calls.h" doesn't say which parameters `takes_old` has
+  --> src/main.kr:22:8
+   |
+22 |     fn takes_old(f: fn()) -> i32
+   |        ^^^^^^^^^
+   = note: one of them is a function that C calls, so its type has to be compared
+   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: "calls.h" doesn't say which parameters `takes_macro` has
+  --> src/main.kr:23:8
+   |
+23 |     fn takes_macro(f: fn()) -> bool
+   |        ^^^^^^^^^^^
+   = note: one of them is a function that C calls, so its type has to be compared
+   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+

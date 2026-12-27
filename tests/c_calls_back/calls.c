@@ -1,4 +1,5 @@
 #include "calls.h"
+#include <stdarg.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -50,6 +51,16 @@ int call_kept(void) {
     int n = 0;
     for (int i = 0; i < 8; i++) if (kept[i]) { kept[i](); n++; }
     return n;
+}
+
+int takes_any(void *any) { return any != NULL; }
+int takes_flag(bool flag) { return flag; }
+int takes_rest(int count, ...) {
+    va_list rest;
+    va_start(rest, count);
+    for (int i = 0; i < count; i++) va_arg(rest, plain)();
+    va_end(rest);
+    return count;
 }
 
 bool stays_on_thread(plain f) {

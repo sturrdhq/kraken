@@ -14,7 +14,7 @@
 #if defined(KR_CALLED_BY_C)
 
 /* From here on, the task keeps its thread. It can already be like that. */
-KR_CRASH_LINK KR_UNUSED KrHeld kr_c_hold(void) {
+KR_CRASH_LINK KR_NO_THREAD_CHECK KrHeld kr_c_hold(void) {
     KrWorker* w = *kr_worker_place();
     if (w == NULL || w->now == NULL) return (KrHeld){NULL, NULL};
     KrHeld held = {w, w->now};
@@ -23,7 +23,7 @@ KR_CRASH_LINK KR_UNUSED KrHeld kr_c_hold(void) {
     return held;
 }
 
-KR_CRASH_LINK KR_UNUSED void kr_c_let_go(KrHeld held) {
+KR_CRASH_LINK KR_NO_THREAD_CHECK void kr_c_let_go(KrHeld held) {
     if (held.task == NULL) return;
     KrWorker* w = (KrWorker*)held.worker;
     w->now = (KrTask*)held.task;
@@ -43,6 +43,14 @@ KR_UNUSED static void kr_c_keeps_thread(void) {
         if (kr_tasks_need_worker() && kr_tasks_ready() > 0) kr_tasks_add_worker();
     }
     kr_sys_unlock(&kr_tasks.lock);
+}
+
+/* A panic ends the whole program. Says so if that is only because C has called this function: while a
+ * task keeps its thread, `kr_crash` can't see that it is a task. If it holds a lock, that is the reason. */
+KR_COLD KR_NOINLINE static void kr_c_says_why(const KrCrashes* here) {
+    KrTask* t = kr_task_below();
+    if (t == NULL || here->off > 0 || t->crashes.off > 0) return;
+    fputs("C called this function, so the whole program ends\n", stderr);
 }
 
 /* So many tasks wait in a function that C has called. */
