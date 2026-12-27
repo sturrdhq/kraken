@@ -1,5 +1,5 @@
 import { Config } from "config"
-import { Store } from "db"
+import { MOST_SHARES, Store } from "db"
 import { Downloads } from "downloads"
 import { Runner } from "runner"
 import "std/clock"
@@ -93,6 +93,9 @@ fn server_config() -> ServerConfig {
     config.read_timeout_ms = 15000
     // `write_timeout_ms` stays at 60 s, because a download can take long over a slow connection.
     config.max_requests_per_conn = 100
+    // The container has 1 GB, and two programs of visitors can take most of it. The downloads don't count here,
+    // because they are in memory only once.
+    config.max_waiting_bytes = 134217728
     // Longer than the slowest answer: a program can wait for 10 s, and then the sandbox has 15 s to compile it
     // and 10 s to run it.
     config.shutdown_timeout_ms = 40000
@@ -139,6 +142,8 @@ fn hook_search(state: &AppState, words: &str, _visitor: &str) -> [Found] fails T
 
 fn hook_save(state: &AppState, snippet: &Snippet, _visitor: &str) -> str fails Trouble {
     let now_sec = current_time_sec(state)
+    let full = state.store.is_full(now_sec) else _ { fail Trouble.Broken }
+    if full { fail Trouble.Busy }
     return state.store.save_share(snippet, now_sec) else _ { fail Trouble.Broken }
 }
 
@@ -368,6 +373,25 @@ test "expiring share API creates, loads, enforces TTL bounds, and expires cleanl
     // Loading at/after expiry returns 404.
     srv.app.state.clock_override = 1700000120
     assert(get(&srv, &f"/api/share/{id}").status == Status.NotFound)
+}
+
+test "a full store answers 503, and has room again later" {
+    let mut srv = make_test_server() else { return }
+    srv.app.state.clock_override = 1700000000
+    let snippet = Snippet(
+        program: Program(file: str("a.kr"), code: str("fn main() {}\n")),
+        expires: 1700000100,
+    )
+    for _ in 0..MOST_SHARES {
+        srv.app.state.store.save_share(&snippet, 1700000000) else err {
+            assert(false, &err)
+            return
+        }
+    }
+    let text = "{\"file\":\"a.kr\",\"code\":\"fn main() {}\\n\"}"
+    assert(post_json(&srv, "/api/share", text).status == Status.ServiceUnavailable)
+    srv.app.state.clock_override = 1700000100
+    assert(post_json(&srv, "/api/share", text).status == Status.Created)
 }
 
 test "playground run and fmt APIs execute real kraken compiler" {

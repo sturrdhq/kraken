@@ -40,6 +40,10 @@ Then open <http://127.0.0.1:8080>.
 | `KRAKEN_DOWNLOAD_DIR` | `--download-dir` | *(empty)* | A folder with `install.sh` and the archives. The server keeps them in memory, for `/install.sh` and `/download/` |
 | `KRAKEN_GITHUB` | `--github` | *(empty)* | The address of the repository, for `{{github}}` in the pages. Without it, the pages have no link to it |
 
+## What visitors can do
+
+[SECURITY.md](SECURITY.md) says what the server lets strangers do, what stops them, and what is still open.
+
 ## Deploying on Pier
 
 ```sh

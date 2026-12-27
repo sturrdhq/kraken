@@ -12,6 +12,10 @@ const MAX_SEARCH_RESULTS: int = 20
 /// 128 bits, which nobody can guess.
 const SHARE_ID_BYTES: usize = 16
 
+/// How many snippets are kept at the same time. Each has at most 64 KiB, so together they take about 130 MB of
+/// the disk, however many somebody sends.
+pub const MOST_SHARES: int = 2000
+
 /// SQLite-backed store for FTS5 docs search and temporary expiring playground snippets.
 /// Many requests can use it at the same time, because each one prepares its own statements.
 pub struct Store {
@@ -96,6 +100,14 @@ pub struct Store {
         try stmt.bind_int(1, now_sec)
         let _ = try stmt.step()
         return self.db.changes()
+    }
+
+    /// Whether there is no room for another snippet until one of them expires.
+    pub fn is_full(&self, now_sec: int) -> bool fails str {
+        let mut stmt = try self.db.prepare("SELECT COUNT(*) FROM shares WHERE expires_at > ?1")
+        try stmt.bind_int(1, now_sec)
+        let _ = try stmt.step()
+        return (try stmt.column_int(0)) >= MOST_SHARES
     }
 
     /// Prunes expired rows, stores `snippet` under a random base64url ID, and returns the ID.
@@ -233,6 +245,35 @@ test "sqlite store saves, loads, and expires playground snippets" {
         return
     }
     assert(pruned == 2)
+}
+
+fn is_full(store: &Store, now_sec: int) -> str {
+    let full = store.is_full(now_sec) else err { return err }
+    return str(full ? "yes" : "no")
+}
+
+test "keeps only so many snippets, and has room again when they expire" {
+    let store = Store.open(":memory:") else err {
+        assert(false, &err)
+        return
+    }
+    let snippet = Snippet(
+        program: Program(file: str("a.kr"), code: str("fn main() {}\n")),
+        expires: 2000,
+    )
+    for _ in 1..MOST_SHARES {
+        store.save_share(&snippet, 1000) else err {
+            assert(false, &err)
+            return
+        }
+    }
+    assert(is_full(&store, 1000) == "no")
+    store.save_share(&snippet, 1000) else err {
+        assert(false, &err)
+        return
+    }
+    assert(is_full(&store, 1000) == "yes")
+    assert(is_full(&store, 2000) == "no")
 }
 
 test "sqlite fts5 indexes docs chapters and ranks search queries" {

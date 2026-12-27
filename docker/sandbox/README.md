@@ -3,7 +3,8 @@
 This lets Pier safely run code that strangers write. It is only the sandbox and its
 tests. The playground is in `server/`, and uses it if `KRAKEN_SANDBOX` is set.
 
-**Nothing here is deployed. Deploying needs Jeremiah's approval first.**
+The website uses it since December 2026. What the whole server lets visitors do is in
+`server/SECURITY.md`. Deploying needs Jeremiah's approval first.
 
 ```
 scripts/sandbox-test.sh
