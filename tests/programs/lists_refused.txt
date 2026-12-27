@@ -619,3 +619,62 @@ fn main() {
     s.reserve(1)
 }
 //> `&str` has no method `reserve`
+
+=== get_or_insert_twice_in_a_line
+fn main() {
+    let mut m = [1: 1]
+    *m.get_or_insert(1, 0) += *m.get_or_insert(2, 0)
+}
+//> cannot mutably borrow `m` while it is borrowed
+
+=== get_or_insert_and_a_change
+fn main() {
+    let mut m = [1: 1]
+    let n = m.get_or_insert(1, 0)
+    m[2] = 1
+    *n += 1
+}
+//> cannot mutate `m` while it is mutably borrowed
+
+=== get_or_insert_of_a_changing_value
+fn main() {
+    let mut m = [1: 1]
+    m.get_or_insert(1, m.remove(1) else 0)
+}
+//> cannot remove from `m` while it is borrowed
+
+=== get_or_insert_that_keeps_a_text
+fn main() {
+    let mut m: [&str: int] = [:]
+    if true {
+        let text = str("ab")
+        m.get_or_insert(text[0..1], 0)
+    }
+    print(m)
+}
+//> `map.get_or_insert` may store a shorter-lived borrow into `m`
+
+=== get_or_insert_with_an_owned_text
+fn main() {
+    let mut m: [&str: int] = [:]
+    let text = str("ab")
+    m.get_or_insert(text, 0)
+    print(m)
+}
+//> type mismatch: expected `&str`, found `str`
+
+=== get_or_insert_gives_the_value_away
+fn main() {
+    let mut m: [int: str] = [:]
+    let text = str("ab")
+    m.get_or_insert(1, text)
+    print(text)
+}
+//> `text` was already moved
+
+=== get_or_insert_without_mut
+fn main() {
+    let m = [1: 1]
+    m.get_or_insert(1, 0)
+}
+//> cannot call `.get_or_insert()` on `m` because it is not mutable

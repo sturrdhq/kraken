@@ -63,6 +63,12 @@ KR_UNUSED static inline KrMapAny kr_map_read(const void* map) {
 
 KR_UNUSED static inline void kr_map_write(void* map, size_t field, size_t n) { memcpy((uint8_t*)map + field, &n, sizeof(n)); }
 
+/* Where a key is, or KR_MAP_NOWHERE, and its hash. */
+typedef struct KrMapFound {
+    size_t slot;
+    uint64_t hash;
+} KrMapFound;
+
 /* Where an entry goes, and if there already is one with the same key. */
 typedef struct KrMapPut {
     size_t slot;

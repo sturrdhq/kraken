@@ -231,6 +231,12 @@ struct Tree {
   let mut scores: [&str: int] = [:]
   ```
   - `map.get(key) -> &V?` (or `&str?` when `V` is `str`) returns an optional reference, matching Rust's `HashMap::get`. `print` prints the pointed-to value when given `&T` or `&mut T`.
+  - `map.get_or_insert(key, value) -> &mut V` borrows the value of a key, and puts `value` in first if the map doesn't have the key. It searches only once:
+    ```kraken
+    *counts.get_or_insert(word, 0) += 1
+    groups.get_or_insert(name, []).push(user)
+    ```
+    With `str` keys, it takes a `&str` or a `str` that you keep, and the text is only copied if the key is new. `value` is always worked out, and it is dropped if the map has the key already. As with every `&mut`, the map can't change while the result is in use.
   - Keys are hashed with random numbers that each run reads from the operating system before `main` starts, so nobody can choose keys that clash. Strings and 128-bit integers use SipHash-1-3. Smaller integers use a cheaper keyed multiply.
   - A loop goes over a map with `for key, value in &map` (Section 6). It reads the hash table from start to end, so **the order is random and changes from run to run**. For entries in order of their keys, use `BTreeMap` from `std/collections`.
   - `map.next_key(&mut at) -> &K?` gives the keys one by one, for an iterator over a map of your own. `at` is a `usize` that starts at 0 and says how far it got. The map is only locked by the keys that are still in use, but if it changes in between, keys can come twice or not at all.
@@ -1351,7 +1357,7 @@ Every Kraken allocation has a statically known byte size at `free` and `realloc`
 - Small allocations up to 512 bytes are served in 16-byte-aligned size classes from 256 KiB thread-local slabs and free lists with zero per-object header overhead.
 - Allocations above 512 bytes go directly to the system allocator.
 - **Memory retention note**: Freed small blocks go on the current thread's size-class free lists for immediate reuse rather than back to the operating system.
-- **Threads**: A block can be freed on any thread. Each thread keeps at most two batches of free blocks per size (a batch is up to 256 blocks or 16 KiB) and moves older ones to lists that all threads share. Threads take blocks from the shared lists before they use new memory, so memory stays flat when one thread allocates and another frees. A lock is only needed when a batch moves. A thread that ends gives everything it holds to the shared lists.
+- **Threads**: A block can be freed on any thread. Each thread keeps at most two batches of free blocks per size (a batch is up to 256 blocks or 16 KiB) and moves older ones to a place of its own. There are 32 places, and with more threads than that, some share one. When a thread has no free block of a size left, it takes a batch from its own place, the newest one first. After that come the blocks of ended threads, then the oldest batch in the place of another thread, and only then new memory. So threads get back the blocks that are still in the cache of their processor, and memory stays flat when one thread allocates and another frees. A lock is only needed when a batch moves. A thread that ends gives the blocks it holds to a list for all threads. The batches in its place stay there, for other threads and for the next one that gets the place.
 - **Diagnostic build modes**:
   - `-DKR_PLAIN_MALLOC` (also enabled automatically under the address, thread, memory and leak sanitizers): forwards every allocation directly to system `malloc`/`calloc`/`realloc`/`free` for external leak checkers and sanitizers.
   - `-DKR_CHECK_ALLOC_SIZE`: wraps every allocation with a checked header and aborts immediately if any `free` or `realloc` passes a mismatched size.
@@ -1412,6 +1418,7 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 | `for i in 0..n` | the next number |
 | `for x in &list`, `for x in list` | a `&T`, or a copy if `T` is a small value like `int` |
 | `for x in &mut list` | a `&mut T` |
+| `for i, x in list` | the number of the item, from 0, and the item |
 | `for k in &map` | the key: a `&K`, a `&str` for `str` keys, or a copy |
 | `for k, v in &map` | the key and the value |
 | `for k, v in &mut map` | the key, and a `&mut V` |
@@ -1423,6 +1430,21 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 - **Map entries come in random order,** see Section 3.
 - **Keys can't be changed,** so `for k in &mut map` is an error. So is `for c in &mut text`, because characters take up different amounts of space.
 - **`_` leaves a name out:** `for _, v in &map`.
+- **With two names, the first one is the number of the item**, except for a map, where it is the key. That goes for lists, parts of lists, arrays, `text.lines()`, `text.split(",")` and your own iterators, also with `&` and `&mut`:
+
+  ```kraken
+  fn main() {
+      let names = [str("Ada"), str("Bo")]
+      let points = [7, 9]
+      for i, name in names { print(i + 1, name, points[i]) }
+  }
+  ```
+
+  - `i` is a `usize`, as in `for i in 0..names.len()`, because that is what `len()` gives. So `i < names.len()` and `points[i]` work as they are. For an `int`, write `i as int`.
+  - It counts every item, also the ones that `continue` skips.
+  - It costs nothing: it is the number that the loop has anyway. `names[i]` isn't checked again, and for other lists, one check in front of the loop is mostly enough.
+  - Text has one name, the character. A number could be the number of the character or its place in bytes, and those are different as soon as there is an `é`.
+  - An iterator whose items have a `key` and a `value`, such as `tree.iter()` of a `BTreeMap`, has one name too: `for entry in tree.iter()`, and then `entry.key`. Everybody would take the first of two names for the key.
 
 **Your own iterators.** Any type with a `fn next(&mut self) -> T?` works in a `for` loop:
 
@@ -1603,6 +1625,15 @@ fn main() {
 3. **Fast headerless size-class runtime allocator**: Sized frees avoid per-block headers and recycle small objects on thread-local free lists in O(1), matching arena throughput on allocation-heavy workloads with zero special syntax.
 4. **Compact value layouts & bounds-check elimination**: Stack values by default, 24-byte `str`/`[T]` headers, null-pointer-optimized `&T?` and boxed recursive `T?`, stack tagged unions for `enum` and `fails`, and elided bounds checks on provably safe ranges (`0..list.len()`).
 5. **Planned Struct-of-Arrays (`soa [T]`)**: Cache-packed field arrays for SIMD loops.
+
+### A program for one processor (`--cpu`)
+
+`kraken build` makes a program that runs on every processor of its kind, so it can't use what only newer ones have. `kraken build --cpu=native` makes one for the processor in this computer, and `--cpu=<name>` for another, such as `x86-64-v3` or `znver4`. The names are those of clang, and `clang --print-supported-cpus` lists them. It is the same as `-C target-cpu` in Rust.
+
+- **Never on its own**: Such a program doesn't start on an older processor, or stops there in the middle with "illegal instruction". `kraken run` then says that the processor was the reason.
+- **The same results**: `a * b + c` is still rounded twice, although newer processors can do it in one step. Only the speed changes, mostly in loops over many numbers.
+- **What it is for**: the code of the program, of the library and of the runtime. SQLite, AWS-LC and libdeflate stay as they are. The last two find out what the processor has while they run. C files of the user stay as they are too, because clang would round in another way there.
+- **Only in a release build**. `kraken test` and `kraken.toml` don't have it.
 
 ---
 

@@ -15,6 +15,7 @@ use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
 use super::traits::type_named;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
+use crate::token::IntSuffix;
 use crate::types::{ImplDef, NOTHING, version_name};
 use std::collections::BTreeSet;
 
@@ -518,6 +519,8 @@ pub(super) enum Hold {
 
 /// The variable that holds the iterator. No name in a program can have spaces in it.
 const ITERATOR: &str = "the iterator of this loop";
+/// The variable with the number of the next round.
+const COUNT: &str = "the number of the next round";
 
 /// Writes out loops that call `next`, so that every rule for borrows, moves and closing comes from
 /// code that could also be written by hand:
@@ -525,6 +528,7 @@ const ITERATOR: &str = "the iterator of this loop";
 /// for x in walk { ... }
 /// { let mut it = walk; while true { let x = it.next() else { break }; ... } }
 /// ```
+/// With `for i, x in walk`, there is `let mut count = 0usize` in front of the loop, and `let i = count; count += 1` after `x`.
 struct OwnLoops(HashMap<Span, Hold>);
 
 impl Rewrite for OwnLoops {
@@ -535,8 +539,12 @@ impl Rewrite for OwnLoops {
         let Some(hold) = self.0.get(&iter.span) else {
             return;
         };
-        let StmtKind::For { binding, iter, body, .. } = std::mem::replace(&mut stmt.kind, StmtKind::Break) else {
+        let StmtKind::For { binding, value, iter, body } = std::mem::replace(&mut stmt.kind, StmtKind::Break) else {
             return;
+        };
+        let (number, binding) = match value {
+            Some(value) => (Some(binding), value),
+            None => (None, binding),
         };
         let from = iter.span;
         // Nothing else in the program has this span: `x in walk`.
@@ -577,13 +585,22 @@ impl Rewrite for OwnLoops {
                 value,
             })
         };
+        let literal = |value: u128, suffix: Option<IntSuffix>| expr(ExprKind::Literal(Literal::Int { value, suffix }));
+        let count = || Ident { name: COUNT.to_string(), span };
+        let mut stmts = Vec::new();
         let mut round = vec![let_(false, binding, item)];
+        if let Some(number) = number {
+            stmts.push(let_(true, count(), literal(0, Some(IntSuffix::Usize))));
+            round.push(let_(false, number, expr(ExprKind::Ident(COUNT.to_string()))));
+            let target = expr(ExprKind::Ident(COUNT.to_string()));
+            round.push(statement(StmtKind::Assign { target, op: AssignOp::AddAssign, value: literal(1, None) }));
+        }
         round.extend(body.stmts);
         let iterator = Ident {
             name: ITERATOR.to_string(),
             span: from,
         };
-        let stmts = vec![
+        stmts.extend([
             let_(true, iterator, held),
             statement(StmtKind::While {
                 cond: expr(ExprKind::Literal(Literal::Bool(true))),
@@ -592,7 +609,7 @@ impl Rewrite for OwnLoops {
                     span: body.span,
                 },
             }),
-        ];
+        ]);
         stmt.kind = StmtKind::Expr {
             expr: Expr {
                 kind: ExprKind::Block(Block { stmts, span: stmt.span }),
@@ -2830,10 +2847,7 @@ impl<'a> FnChecker<'a> {
         let Some(fits) = self.has_next(owner) else {
             return false;
         };
-        if names.len() > 1 {
-            let message = format!("only a map loop can take two variables, found `{}`", iter.ty);
-            self.report(Diagnostic::error(message, span).with_code("loop-names"));
-        } else if !fits {
+        if !fits {
             let sig = self.registry.functions.get(&format!("{owner}.next")).map(|sig| sig.places.name);
             let template = self.method_template(owner, "next");
             let next = sig.or_else(|| template.map(|key| self.templates.functions[&key].decl.name.span));
@@ -2848,6 +2862,13 @@ impl<'a> FnChecker<'a> {
                 .with_code("next-needs-mut")
                 .with_help("borrow it mutably with `&mut` because `next` modifies the iterator");
             self.report(found);
+        } else if let (true, Some(item)) = (names.len() > 1, self.pair_of_next(owner)) {
+            let message = format!("each round gives one `{item}`, with a `key` and a `value`");
+            let found = Diagnostic::error(message, span)
+                .with_code("loop-names")
+                .with_label(names[0].span.merge(names[1].span), "so there is one variable here")
+                .with_help("write `for entry in`, and then `entry.key` and `entry.value`");
+            self.report(found);
         } else {
             let hold = match pointer.is_some() && iter.place.is_some() {
                 true => Hold::Through,
@@ -2861,6 +2882,26 @@ impl<'a> FnChecker<'a> {
     /// Whether a `for` loop can use the `next` of the type `owner`, if it has one.
     fn has_next(&self, owner: &str) -> Option<bool> {
         self.is_next(owner, "next")
+    }
+
+    /// The type that the `next` of the type `owner` gives, if it has a `key` and a `value`. In `for a, b in tree.entries()`,
+    /// `a` would be a number, and everybody who knows the loop over a map expects the key.
+    fn pair_of_next(&self, owner: &str) -> Option<String> {
+        let is_pair = |names: &mut dyn Iterator<Item = &str>| names.filter(|name| ["key", "value"].contains(name)).count() == 2;
+        if let Some(sig) = self.registry.functions.get(&format!("{owner}.next")) {
+            let Type::Optional(item) = &sig.return_type else { return None };
+            let Type::Struct(name) = item.behind_pointers() else { return None };
+            let def = self.registry.structs.get(name)?;
+            return is_pair(&mut def.fields.iter().map(|(name, ..)| name.as_str())).then(|| item.to_string());
+        }
+        let decl = self.templates.functions.get(&self.method_template(owner, "next")?)?.decl;
+        let TypeKind::Optional(item) = &decl.return_type.as_ref()?.kind else { return None };
+        let name = item.item_name()?;
+        let fields = match self.templates.types.get(name) {
+            Some(Item::Struct(of)) => is_pair(&mut of.fields.iter().map(|field| field.name.name.as_str())),
+            _ => is_pair(&mut self.registry.structs.get(name)?.fields.iter().map(|(name, ..)| name.as_str())),
+        };
+        fields.then(|| name.to_string())
     }
 
     /// The trait whose `impl` gives the type `owner` a `next` that would fit a `for` loop. A loop doesn't use it yet.
