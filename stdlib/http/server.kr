@@ -350,6 +350,9 @@ struct Half[A] {
     ends_at: int
     // It keeps the place for a part of a request that has waited before.
     ticket: Ticket?
+    // The place of the last answer, if the system took the rest of it by itself. The next answer goes on there. Nobody
+    // has read anything, so for the limit for all answers together, the visitor is still as silent as before.
+    unread: Ticket?
 }
 
 /// A visitor with a part of a request. It waits for the rest without a task too. Otherwise, many of them could take
@@ -442,7 +445,7 @@ enum Next {
     RestOfRequest
     // There is no room for the rest of an answer, because the visitor hasn't read enough yet.
     // A large answer has its ticket already.
-    RestOfAnswer(unsent: Unsent, ticket: Ticket?)
+    RestOfAnswer(unsent: Unsent, ticket: Ticket?, is_unread: bool)
     // The visitor has got the last response, and still has to read it.
     End
     Nothing
@@ -527,7 +530,7 @@ fn go_on[A](stream: net.TcpStream, visitor: Visitor[A], reason: WakeReason) {
     let config = &visitor.site.get().config
     let reader = RequestReader.new(config.limits.copy())
     let ends_at = now + config.read_timeout_ms * 1000000
-    let half = Half(visitor: visitor, reader: reader, ends_at: ends_at, ticket: none)
+    let half = Half(visitor: visitor, reader: reader, ends_at: ends_at, ticket: none, unread: none)
     go_on_with(stream, half, true, is_busy)
 }
 
@@ -551,6 +554,7 @@ fn go_on_with_part[A](stream: net.TcpStream, part: Unfinished[A], reason: WakeRe
         reader: taken.load.reader,
         ends_at: part.ends_at,
         ticket: taken.ticket,
+        unread: none,
     )
     if !half.reader.has_started() {
         // There was only an empty line, so the request itself starts now, or never.
@@ -596,13 +600,13 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
                 return
             }
         }
-        RestOfAnswer(unsent, ticket) {
+        RestOfAnswer(unsent, ticket, is_unread) {
             let limit_ms = half.visitor.site.get().config.write_timeout_ms
             let moving_ms = limit_ms < 4 * MOVING_MS ? limit_ms / 4 : MOVING_MS
             let from = unsent.sent
             let waiting = &half.visitor.site.get().waiting
             let load = Load(reader: half.reader, unsent: unsent)
-            let place = keep(waiting, load, ticket, true, now) else { return }
+            let place = keep(waiting, load, ticket, !is_unread, now) else { return }
             let reading = Reading(
                 visitor: half.visitor,
                 place: place,
@@ -681,8 +685,14 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
         }
         return
     }
-    ticket = none
-    let mut half = Half(visitor: reading.visitor, reader: reader, ends_at: 0, ticket: none)
+    if is_ready { ticket = none }
+    let mut half = Half(
+        visitor: reading.visitor,
+        reader: reader,
+        ends_at: 0,
+        ticket: none,
+        unread: ticket,
+    )
     if !keep_open || net.stopping() {
         wait_for(stream, half, Next.End)
     } else if half.reader.has_started() {
@@ -747,7 +757,7 @@ fn answer_all[A](
             let response = Response.error(err.status.copy())
             let start = response.start(false, date.text_for(&response, config))
             let left = send(stream, start, response, false, false) else _ { return Next.Nothing }
-            return Next.RestOfAnswer(left else { return Next.End }, none)
+            return Next.RestOfAnswer(left else { return Next.End }, none, false)
         }
         let mut request = when found {
             Whole(request) { request }
@@ -769,17 +779,25 @@ fn answer_all[A](
             !net.stopping()
         let mut start = response.start(keep_open, date.text_for(&response, config))
         let mut ticket: Ticket? = none
+        let is_unread = half.unread.is_some()
         if !is_head && response.is_large() {
             // All that `keep` counts later. With less, an answer could end in the middle.
             let size = half.reader.size() + start.len() + response.body.len()
-            ticket = reserve(&site.waiting, size)
+            ticket = if let last = half.unread.take() {
+                go_on_in(last, size)
+            } else {
+                reserve(&site.waiting, size)
+            }
             if ticket.is_none() {
                 response = Response.error(Status.ServiceUnavailable)
                 start = response.start(keep_open, date.text_for(&response, config))
             }
         }
         let left = send(stream, start, response, is_head, keep_open) else _ { return Next.Nothing }
-        if left.is_some() { return Next.RestOfAnswer(left else { return Next.Nothing }, ticket) }
+        if left.is_some() {
+            return Next.RestOfAnswer(left else { return Next.Nothing }, ticket, is_unread)
+        }
+        if is_unread && ticket.is_some() { half.unread = ticket }
         if !keep_open || net.stopping() { return Next.End }
         if !half.reader.has_started() {
             if !is_busy { return Next.Request(0) }

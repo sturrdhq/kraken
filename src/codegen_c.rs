@@ -359,8 +359,11 @@ pub fn compile_c(
         .unwrap_or(0);
     // Two threads can read the same time, so the count keeps their files apart.
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    let c_path = std::env::temp_dir().join(format!("kraken_gen_{pid}_{nanos}_{count}.c"));
-    fs::write(&c_path, c_source)
+    // On Linux, the name of the C file is in the program. It is always the same, so the same code gives the same program.
+    let folder = std::env::temp_dir().join(format!("kraken_gen_{pid}_{nanos}_{count}"));
+    let c_path = folder.join("program.c");
+    fs::create_dir(&folder)
+        .and_then(|()| fs::write(&c_path, c_source))
         .map_err(|e| format!("failed to write temporary C file `{}`: {e}", c_path.display()))?;
 
     let mut cmd = Command::new("clang");
@@ -408,7 +411,7 @@ pub fn compile_c(
     }
 
     let output = cmd.output();
-    let _ = fs::remove_file(&c_path);
+    let _ = fs::remove_dir_all(&folder);
 
     let output = output.map_err(|e| format!("failed to invoke `clang`: {e}"))?;
     if !output.status.success() {

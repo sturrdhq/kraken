@@ -41,7 +41,6 @@
 static atomic_size_t slab_bytes;
 static atomic_long large_live;
 static atomic_long mapped_live;
-static atomic_long mapped_calls;
 
 static void* counted_malloc(size_t n) {
     /* The tests never ask for this much, so it can only be a slab. */
@@ -57,6 +56,9 @@ static void counted_free(void* p) {
     if (p != NULL) atomic_fetch_sub(&large_live, 1);
     free(p);
 }
+/* Only on macOS do large blocks come from `mmap`. */
+#if defined(__APPLE__)
+static atomic_long mapped_calls;
 static void* counted_mmap(void* place, size_t n, int allowed, int flags, int file, off_t at) {
     void* p = mmap(place, n, allowed, flags, file, at);
     if (p != MAP_FAILED) atomic_fetch_add(&mapped_live, (long)n);
@@ -67,10 +69,11 @@ static int counted_munmap(void* p, size_t n) {
     atomic_fetch_sub(&mapped_live, (long)n);
     return munmap(p, n);
 }
-
-#define KR_FAST_ALLOC
 #define mmap counted_mmap
 #define munmap counted_munmap
+#endif
+
+#define KR_FAST_ALLOC
 #define malloc counted_malloc
 #define calloc counted_calloc
 #define free counted_free
@@ -834,11 +837,21 @@ static void large(void* (*thread)(void*)) {
 
 static void needs_little(const char* test, size_t limit) {
 #if !defined(KR_SANITIZER_ACTIVE)
+    size_t most = 0;
+#if defined(__APPLE__)
     struct rusage used;
     getrusage(RUSAGE_SELF, &used);
-    size_t most = (size_t)used.ru_maxrss;
-#if !defined(__APPLE__)
-    most *= 1024u;
+    most = (size_t)used.ru_maxrss;
+#else
+    /* On Linux, `ru_maxrss` also counts what the process before had that started this one. */
+    char line[256];
+    FILE* status = fopen("/proc/self/status", "r");
+    CHECK(status != NULL, "%s: no /proc/self/status", test);
+    while (fgets(line, sizeof line, status) != NULL) {
+        if (strncmp(line, "VmHWM:", 6) == 0) most = strtoul(line + 6, NULL, 10) * 1024u;
+    }
+    fclose(status);
+    CHECK(most > 0, "%s: /proc/self/status has no VmHWM", test);
 #endif
     CHECK(most < limit, "%s: needed %zu bytes", test, most);
 #else

@@ -220,6 +220,13 @@ fn reserve(waiting: &Mutex[Waiting], size: usize) -> Ticket? {
     return Ticket(waiting: waiting.clone_handle(), place: entered.place, load: load)
 }
 
+/// Like `reserve`, in the place of the last answer. The visitor hasn't read anything since then, so this is no progress.
+fn go_on_in(ticket: Ticket, size: usize) -> Ticket? {
+    let change = Change(place: ticket.place, size: size, moved: true, now: clock.monotonic_ns())
+    let entered = ticket.waiting.with_lock_with(change, put_in_place)
+    return entered.place == 0 ? none : ticket
+}
+
 // What the functions below get and return.
 struct New {
     load: Mutex[Load?]
@@ -279,6 +286,16 @@ fn put_back(waiting: &mut Waiting, change: Change) -> Entered {
         waiting.set_size(place, change.size)
     }
     return Entered(place: place, dropped: dropped)
+}
+
+/// Another load in the same place, which has been silent for as long as the one before.
+fn put_in_place(waiting: &mut Waiting, change: Change) -> Entered {
+    let place = change.place
+    let since = waiting.entries[place].moved_at
+    let entered = put_back(waiting, change)
+    // In the ring, it comes after others that are less silent. So it can go a bit later than it could, but never sooner.
+    if entered.place != 0 { waiting.entries[place].moved_at = since }
+    return entered
 }
 
 /// Gives a place back. Returns the load that was there, so that it is freed after the lock.
