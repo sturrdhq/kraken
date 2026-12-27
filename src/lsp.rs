@@ -6323,6 +6323,37 @@ fn main() {
         assert!(!found.contains(&"Circle.area".to_string()), "{found:?}");
     }
 
+    /// A type can have a function `area` of its own and another one for the trait.
+    #[test]
+    fn a_function_of_a_trait_and_an_own_one_with_its_name() {
+        let src = "\
+trait Shape { fn <area>(&self) -> int }
+struct Sq {
+    n: int
+    fn (area)(&self) -> float { return 0.5 }
+}
+impl Shape for Sq { fn <area>(&self) -> int { return self.n } }
+impl Shape for int { fn <area>(&self) -> int { return 1 } }
+fn main() {
+    let p = Sq(n: 3)
+    print(p.(area)(), Shape.<area>(&p), 5.<area>())
+}
+";
+        let plain = |text: &str| {
+            let text = text.replace("<area>", "area").replace("(area)", "area");
+            text.replace("<size>", "size").replace("(size)", "size")
+        };
+        for (marked, new) in [("<area>", "<size>"), ("(area)", "(size)")] {
+            let want = plain(&src.replace(marked, new));
+            for (at, _) in src.match_indices(marked) {
+                let asked = format!("{}|{}", plain(&src[..at]), plain(&src[at..]));
+                let reply = ask(&asked, "rename", vec![("newName", "size".into())]);
+                let changes = reply.get("result").get("changes").get(URI).clone();
+                assert_eq!(edited(&asked, &changes), want, "{asked}");
+            }
+        }
+    }
+
     /// The length of an array can be made of constants.
     #[test]
     fn constants_in_lengths() {
