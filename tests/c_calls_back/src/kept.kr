@@ -97,6 +97,29 @@ fn main() {
     })
     print(event(1), event(2))
 
+    // It runs in itself, and only the outer one is the end.
+    let deep = noisy("deep")
+    on_event(|n| {
+        if n == 0 { no_event() } else { event(n - 1) }
+        print("still there:", deep.name, n)
+        return n
+    })
+    print(event(2), event(2))
+    // C frees it twice while it runs, because it had it twice.
+    let itself = sync.mutex[(fn(i32) -> i32)?](none)
+    let place = itself.clone_handle()
+    let often = noisy("often")
+    let f = |n: i32| {
+        on_event(place.with_lock(|f| *f))
+        no_event()
+        print("still there:", often.name)
+        return n
+    }
+    itself.update(|place| { *place = f })
+    on_event(f)
+    print(event(1), event(2), f(3))
+    itself.update(|place| { *place = none })
+
     give(noisy("generic"))
     print(run_later(), run_later())
     give(5)

@@ -958,6 +958,9 @@ impl<'a> CGenerator<'a> {
         if has_tasks || is_in_c {
             self.out.push_str("#define KR_CLOSURE_TASKS 1\n");
         }
+        if !self.freed_while_it_runs.is_empty() {
+            self.out.push_str("#define KR_CLOSURE_C_FREES 1\n");
+        }
         self.out.push_str(KRAKEN_CLOSURES_H);
     }
 
@@ -10370,8 +10373,9 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             // C lets go of a closure. If something in it crashes while it closes, that ends the program anyway.
             _ => {
                 let (id, _, ty) = &f.params[0];
+                let frees = if self.freed_while_it_runs.is_empty() { "kr_closure_drop" } else { "kr_closure_c_frees" };
                 let drop = match self.is_counted(ty) {
-                    true => format!("    {}kr_closure_drop((uintptr_t)v{id});\n", calls::mark(1)),
+                    true => format!("    {}{frees}((uintptr_t)v{id});\n", calls::mark(1)),
                     false => String::new(),
                 };
                 writeln!(self.out, "{hold}{drop}{let_go}}}\n").unwrap();
@@ -10471,11 +10475,20 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
                     }
                     None => self.call_of_value(ty, &format!("v{id}"), &args, &format!("{put}{}", calls::mark(1))),
                 };
-                // C can free it while it runs. Then it is gone after that.
+                // C can free it while it runs. Then it closes after that. `outer` is a variable of its own, so that it can
+                // stay in a register: in `run`, each call would have to wait for the memory of the last one.
                 let is_freed = self.is_counted(ty) && self.freed_while_it_runs.contains(&f.name[..]);
-                let own = if is_freed { format!("    kr_closure_copy({value});\n") } else { String::new() };
-                let end = if is_freed { format!("    kr_closure_drop({value});\n") } else { String::new() };
-                (call, own, end)
+                let (own, end) = match is_freed {
+                    true => (
+                        format!(
+                            "    KrClosureRun* const outer = kr_closure_runs;\n    KrClosureRun run = {{{value}, outer, 0}};\n    \
+                             kr_closure_runs = &run;\n"
+                        ),
+                        "    kr_closure_runs = outer;\n    if (KR_UNLIKELY(run.freed > 0)) kr_closure_drop_late(run);\n",
+                    ),
+                    false => Default::default(),
+                };
+                (call, own, end.to_string())
             }
             None => {
                 let unused = f.params.iter().find(|(_, _, ty)| matches!(ty, Type::Fn(_)));

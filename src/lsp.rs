@@ -6475,6 +6475,23 @@ fn return_it() {}
             let want = src("fn run(pressed: &mut fn(pressed.data, i32), n: i32, pressed.data)");
             assert_eq!(edited(&src(line), &changes), want, "{line}");
         }
+        // One that C keeps, frees, and can also be missing.
+        let kept = "fn run(clicked: (fn(clicked.data, i32))?, n: i32, clicked.data, cli|cked.free)";
+        let reply = ask(&src(kept), "rename", vec![("newName", "pressed".into())]);
+        let changes = reply.get("result").get("changes").get(URI).clone();
+        let want = src(&kept.replace('|', "").replace("clicked", "pressed"));
+        assert_eq!(edited(&src(kept), &changes), want);
+        let kept = src(&kept.replace('|', ""));
+        let call = kept.replace("run(|id| print(id), 2)", "run(a, |)");
+        let help = ask(&call, "signatureHelp", Vec::new());
+        let label = help.get("result").get("signatures").as_arr()[0]
+            .get("label")
+            .as_str()
+            .map(String::from);
+        assert_eq!(label.as_deref(), Some("run(clicked: (fn(i32))?, n: i32)"));
+        let server = opened(&[("main.kr", &kept)]);
+        assert_eq!(server.docs[&uri("main.kr")].problems(), []);
+
         let line = "fn run(clicked: &mut fn(clicked.data, i32), n: i32, clicked.data)";
         assert!(hover(&src(&line.replacen("run", "r|un", 1))).contains(line));
         // The call doesn't write the `data`.

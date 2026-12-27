@@ -1382,7 +1382,25 @@ fn main() {
   }
   ```
 
-  The rules are the ones for every closure: with `&mut fn(..)` it can change variables, with `&fn(..)` only read them. If C calls one that changes variables again while it still runs, that is a panic. One that only reads can run again, and what is behind a `Mutex` can be changed by it. C can't keep a closure with `data` yet.
+  The rules are the ones for every closure: with `&mut fn(..)` it can change variables, with `&fn(..)` only read them. If C calls one that changes variables again while it still runs, that is a panic. One that only reads can run again, and what is behind a `Mutex` can be changed by it.
+- **A closure that C keeps** has a type without a `&`. The rules are the ones for every [closure that is kept](#closures-that-are-kept): it takes along what it uses, and can only read that, or change what is in a `Mutex`. `order.free` stands where C takes a function that frees the `void *`. A call leaves it out too:
+
+  ```rust
+  extern "C" from "sqlite3.h" {
+      struct sqlite3
+
+      fn sqlite3_create_collation_v2(
+          db: *mut sqlite3,
+          name: *u8,
+          encoding: i32,
+          order.data,
+          order: (fn(order.data, i32, *u8, i32, *u8) -> i32)?,
+          order.free,
+      ) -> i32
+  }
+  ```
+
+  C can free the closure on any thread, and also while it runs, for example if a button takes itself away. Then it closes as soon as it is done. Only one thing is up to C, as with every `void *`: it can't free it on one thread while it runs on another. Without an `order.free` it is never closed, because only C knows when it is done with it. With the `?`, a call can also give `none`, and then C gets a null for all three.
 - **What C can give:** numbers, `bool`, C pointers, and `&T` or `&mut T`, with a `?` if it can be null. If C gives null for a type without a `?`, that is a panic. So is the same address for two parameters if one of them is a `&mut`.
 - **A panic ends the whole program**, also in a task, because C can't clean up. `sync.catch_panic` inside of the function catches it before it gets to C. For the same reason, the function can't have `fails`.
 - **The function can do everything that others can**, also start tasks and wait for them, on a thread that Kraken didn't start as well. A task that waits in there keeps its thread, because C has to go on in the same one. Another thread runs the other tasks meanwhile. If 256 tasks do that at the same time, the others have to wait, and the program says so.
