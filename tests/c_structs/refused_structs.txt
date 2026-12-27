@@ -1,9 +1,8 @@
-error: `first` is `pub`, but the struct of C `node` only exists in this file
+error: `first` is `pub`, but the C struct `node` in it is private
   --> main.kr:23:17
    |
 23 | pub fn first(n: node) {}
-   |                 ^^^^ struct of C
-   = help: put it in a private field of a struct, and make the struct `pub`
+   |                 ^^^^ private struct
 
 error: a struct of C can't have an array of `bool` here yet
  --> main.kr:7:16

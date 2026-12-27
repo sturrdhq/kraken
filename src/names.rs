@@ -643,16 +643,22 @@ impl Names<'_> {
     /// Adds a C function or struct that this file declares.
     fn add_c_item(&mut self, name: &Ident, declared: Declared) {
         let (text, kind) = (&name.name, declared.kind.name());
-        let in_module = self.items[self.module].get(text).filter(|item| item.span != name.span);
-        let same_c = in_module.filter(|item| item.c_file.is_some_and(|other| other != self.file)).map(|item| item.span);
-        let earlier = in_module.map(|item| item.span).or_else(|| self.imports.get(text).map(|(_, span)| *span));
-        let mut problem = if let Some(earlier) = same_c {
-            let message = format!("another file of this module already declares the C {kind} `{text}`");
-            Diagnostic::error(message, name.span)
-                .with_label(earlier, "declared here with `pub`")
-                .with_help("remove this one: the other one can be used in every file of this module")
+        let in_module = self.items[self.module].get(text).copied().filter(|item| item.span != name.span);
+        let (in_file, imported) = match self.imports.get(text) {
+            Some((Imported::Item(_, item), span)) => (Some(*item).filter(|item| item.c_file == Some(self.file)), Some(*span)),
+            Some((_, span)) => (None, Some(*span)),
+            None => (None, None),
+        };
+        // What C has with this name in another place of this module.
+        let of_c = in_module.or(in_file).filter(|item| item.c_file.is_some());
+        let earlier = in_module.map(|item| item.span).or(imported);
+        let mut problem = if let Some(other) = of_c.filter(|item| item.c_file != Some(self.file)) {
+            let message = format!("another file of this module already declares the C {} `{text}`", other.kind.name());
+            Diagnostic::error(message, name.span).with_label(other.span, "declared here with `pub`")
         } else if let Some(earlier) = earlier {
-            let message = format!("the name of the C {kind} `{text}` is already used in this file");
+            let is_here = self.project.file_at(earlier.start).start == self.project.files[self.file].start;
+            let place = if is_here { "file" } else { "module" };
+            let message = format!("the name of the C {kind} `{text}` is already used in this {place}");
             Diagnostic::error(message, name.span).with_label(earlier, "also used here")
         } else if is_built_in(text) {
             Diagnostic::error(format!("the C {kind} `{text}` has the name of something built in"), name.span)
@@ -665,20 +671,31 @@ impl Names<'_> {
             let does = if declared.kind == ItemKind::Const { "gives" } else { "calls" };
             problem = problem.with_help(format!("write a small C function with another name that {does} it"));
         }
+        if let Some(other) = of_c {
+            // C has other names for structs than for functions: `struct stat` and `stat()`.
+            if other.kind.is_type() != declared.kind.is_type() {
+                problem = problem.with_help(format!("put this {kind} in another module, with `pub` in front of it"));
+            } else if other.c_file != Some(self.file) {
+                problem = problem.with_help("remove this one: the other one can be used in every file of this module");
+            }
+        }
         self.errors.push(problem);
     }
 
     /// Finds an item of another module, and reports it if it isn't there or is private.
     fn item_in(&mut self, module: usize, name: &Ident) -> Option<(String, Declared)> {
-        let own_c = self.project.modules[module].files.iter().flat_map(|&at| declared_c(at, &self.project.files[at]));
-        let private_c = own_c.filter(|(found, _)| found.name == name.name).map(|(_, found)| found).next();
         let Module { path, library, .. } = &self.project.modules[module];
         let written = self.project.import_path(self.module, module);
         let written = written.as_deref().unwrap_or(path);
         // Nobody should change a library of somebody else.
         let can_change = library.is_none() || *library == self.project.modules[self.module].library;
         let text = &name.name;
-        match self.items[module].get(text).or(private_c.as_ref()) {
+        let private_c = || {
+            let files = self.project.modules[module].files.iter();
+            let mut own = files.flat_map(|&at| declared_c(at, &self.project.files[at]));
+            own.find(|(name, _)| name.name == *text).map(|(_, found)| found)
+        };
+        match self.items[module].get(text).copied().or_else(private_c) {
             // The library has functions that only it can use, such as `show`.
             Some(found) if path == LANGUAGE_MODULE && found.kind == ItemKind::Fn && !self.is_in_std() => {
                 let message = format!("`{text}` can only be used in the standard library");
@@ -690,7 +707,7 @@ impl Names<'_> {
             }
             Some(found) if found.is_pub => {
                 let full = if found.kind == ItemKind::Fn { self.full_fn(module, text) } else { self.full(module, text) };
-                return Some((full, *found));
+                return Some((full, found));
             }
             Some(found) => {
                 let kind = found.kind.name();
@@ -930,7 +947,7 @@ impl Names<'_> {
                 }
                 s.methods.iter_mut().for_each(|m| self.function(m));
                 self.type_params.truncate(outer);
-                s.name.name = if s.c.is_some() { self.c_full(&s.name.name) } else { self.full(self.module, &s.name.name) };
+                s.name.name = if s.c.is_some() { self.c_full(&s.name) } else { self.full(self.module, &s.name.name) };
             }
             Item::Enum(e) => {
                 let outer = self.add_type_params(&mut e.type_params, &mut e.type_limits);
@@ -944,8 +961,7 @@ impl Names<'_> {
             }
             Item::Fn(f) => {
                 self.function(f);
-                let name = &f.name.name;
-                f.name.name = if f.is_c { self.c_full(name) } else { self.full_fn(self.module, name) };
+                f.name.name = if f.is_c { self.c_full(&f.name) } else { self.full_fn(self.module, &f.name.name) };
             }
             Item::Const(c) => {
                 if let Some(ty) = &mut c.ty {
@@ -956,7 +972,7 @@ impl Names<'_> {
                         self.expr(value);
                         c.name.name = self.full(self.module, &c.name.name);
                     }
-                    None => c.name.name = self.c_full(&c.name.name),
+                    None => c.name.name = self.c_full(&c.name),
                 }
             }
             Item::Test(t) => {
@@ -1061,9 +1077,9 @@ impl Names<'_> {
     }
 
     /// The full name of a C function or struct of this file. One that was refused has no full name.
-    fn c_full(&self, name: &str) -> String {
-        match self.imports.get(name) {
-            Some((Imported::Item(full, item), _)) if item.c_file == Some(self.file) => full.clone(),
+    fn c_full(&self, name: &Ident) -> String {
+        match self.imports.get(&name.name) {
+            Some((Imported::Item(full, _), span)) if *span == name.span => full.clone(),
             _ => REPORTED.to_string(),
         }
     }

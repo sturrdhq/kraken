@@ -4661,6 +4661,9 @@ impl Doc {
             }
         }
         if before.last()?.kind == TokenKind::Pub {
+            if is_in_c(before) {
+                return Some(&["fn", "struct", "union", "const"]);
+            }
             let words: &[&str] = &["fn", "struct", "enum", "const"];
             return Some(&words[..if depth(before) > 0 { 1 } else { 4 }]);
         }
@@ -5472,6 +5475,21 @@ fn depth(tokens: &[Token]) -> i32 {
         TokenKind::RBrace => depth - 1,
         _ => depth,
     })
+}
+
+/// Whether these words end right inside of `extern "C" from "a.h" {`.
+fn is_in_c(tokens: &[Token]) -> bool {
+    let mut closed = 0;
+    let open = tokens.iter().rposition(|t| {
+        match t.kind {
+            TokenKind::RBrace => closed += 1,
+            TokenKind::LBrace => closed -= 1,
+            _ => {}
+        }
+        closed < 0
+    });
+    let is_extern = |t: &Token| matches!(&t.kind, TokenKind::Ident(name) if name == "extern");
+    open.is_some_and(|open| open >= 4 && is_extern(&tokens[open - 4]))
 }
 
 /// The types in `[int, &str]`. There are none if it can't be read.
@@ -10407,6 +10425,8 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             ("struct S {\n    pub |\n}", &["fn", "auto fn close(self)"]),
             ("struct S {\n    pub |\n\n    fn close(self) {}\n}", &["fn"]),
             ("enum S {\n    A\n    pub |\n}", &["fn"]),
+            ("extern \"C\" from \"a.h\" {\n    struct A { a: i32 }\n    pub |\n}", &["fn", "struct", "union", "const"]),
+            ("extern \"C\" from \"a.h\" {}\nstruct S {\n    pub |\n}", &["fn", "auto fn close(self)"]),
             (
                 "struct S { a: int }\npub s|",
                 &["fn", "struct", "enum", "const"],

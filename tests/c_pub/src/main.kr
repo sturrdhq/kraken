@@ -27,7 +27,7 @@ fn main() {
     let mut e = shapes.Event(..)
     while shapes.next_event(&mut e) { print(describe(&e)) }
     let mut points: [Point] = []
-    shapes.each_point(shapes.MOST_POINTS, |p| points.push(Point(x: 0.5, y: points.len() as f32)))
+    shapes.each_point(shapes.MOST_POINTS, |_p| points.push(Point(x: 0.5, y: points.len() as f32)))
     print(points)
     let p = other.Point(x: 1.0, y: 2.0, z: 0.5)
     print(p, other.pen_draw(&p))

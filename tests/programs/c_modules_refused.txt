@@ -1,1 +1,332 @@
 // Programs in several files that use names of C in a wrong way, each with its errors after `//>`.
+
+=== c_items_are_private
+--- main.kr
+import "s"
+import { pen_new } from "s"
+
+fn f(p: *mut s.pen, a: s.Any) {}
+
+fn main() {
+    s.dots(&mut s.Dot(x: 1))
+    print(s.SIZE)
+}
+--- s.kr
+extern "C" from "s.h" {
+    struct pen
+    struct Dot { x: i32 }
+    union Any { n: i32, f: f32 }
+    fn pen_new() -> *mut pen?
+    fn dots(d: *mut Dot) -> i32
+    const SIZE: i32
+}
+//> main.kr:2:10 function `pen_new` is private to "s"
+//> main.kr:4:16 struct `pen` is private to "s"
+//> main.kr:4:26 union `Any` is private to "s"
+//> main.kr:7:7 function `dots` is private to "s"
+//> main.kr:7:19 struct `Dot` is private to "s"
+//> main.kr:8:13 constant `SIZE` is private to "s"
+
+=== c_items_of_another_file
+--- main.kr
+import "m"
+
+fn main() { m.f() }
+--- m/a.kr
+extern "C" from "s.h" {
+    struct pen
+    struct Dot { x: i32 }
+    union Any { n: i32, f: f32 }
+    fn pen_new() -> *mut pen?
+    fn dots(d: *mut Dot) -> i32
+    const SIZE: i32
+}
+--- m/b.kr
+pub fn f() { print(pen_new() == none, SIZE) }
+//> m/b.kr:1:20 the C function `pen_new` can only be used in the file that declares it
+//> m/b.kr:1:39 the C constant `SIZE` can only be used in the file that declares it
+
+=== private_types_in_pub_c
+--- main.kr
+import "s"
+
+fn main() { s.pen_new() }
+--- s.kr
+extern "C" from "s.h" {
+    struct pen
+    union Any { n: i32, f: f32 }
+    pub struct Line { a: Any }
+    pub fn pen_new() -> *mut pen?
+    pub fn draw(a: *Any, done: &fn(*mut pen, done.data), done.data)
+    fn hidden(a: *mut pen)
+}
+
+pub struct Pen { pub raw: *mut pen, own: *mut pen }
+
+pub fn a(p: *u8, q: *mut pen, d: &Any, own: *mut (*mut pen)) {}
+//> s.kr:4:26 `Line.a` is `pub`, but the C union `Any` in it is private
+//> s.kr:5:30 `pen_new` is `pub`, but the C struct `pen` in it is private
+//> s.kr:6:21 `draw` is `pub`, but the C union `Any` in it is private
+//> s.kr:6:41 `draw` is `pub`, but the C struct `pen` in it is private
+//> s.kr:10:32 `Pen.raw` is `pub`, but the C struct `pen` in it is private
+//> s.kr:12:13 `a` is `pub`, but it has a C pointer in it
+//> s.kr:12:26 `a` is `pub`, but the C struct `pen` in it is private
+//> s.kr:12:35 `a` is `pub`, but the C union `Any` in it is private
+//> s.kr:12:56 `a` is `pub`, but the C struct `pen` in it is private
+//> s.kr:12:50 C could put null into the `*mut pen` behind this pointer
+
+=== pointers_to_pub_c
+--- main.kr
+import "s"
+import { Dot } from "s"
+
+pub fn a(p: *mut s.pen, q: *Dot?, r: *mut (*mut s.pen?)) {}
+
+pub fn b(p: *mut i32, q: *mut (*u8)) {}
+
+fn main() {}
+--- s.kr
+extern "C" from "s.h" {
+    pub struct pen
+    pub struct Dot { x: i32 }
+    pub union Any { n: i32, f: f32 }
+    pub fn pen_new() -> *mut pen?
+    pub fn dots(d: *mut Dot) -> i32
+    pub const SIZE: i32
+}
+//> main.kr:6:13 `b` is `pub`, but it has a C pointer in it
+//> main.kr:6:26 `b` is `pub`, but it has a C pointer in it
+//> main.kr:6:31 C could put null into the `*u8` behind this pointer
+
+=== c_names_twice_in_a_module
+--- main.kr
+import "m"
+
+fn main() { print(m.f()) }
+--- m/a.kr
+extern "C" from "s.h" {
+    pub struct pen
+    pub struct Dot { x: i32 }
+    pub union Any { n: i32, f: f32 }
+    pub fn pen_new() -> *mut pen?
+    pub fn dots(d: *mut Dot) -> i32
+    pub const SIZE: i32
+}
+--- m/b.kr
+extern "C" from "s.h" {
+    fn dots(d: *mut i32) -> i32
+    pub struct Dot { x: i32 }
+}
+
+fn SIZE() {}
+
+pub fn f() -> int { return 1 }
+//> m/a.kr:7:15 the name of the C constant `SIZE` is already used in this file
+//> m/b.kr:2:8 another file of this module already declares the C function `dots`
+//> m/b.kr:3:16 another file of this module already declares the C struct `Dot`
+
+=== a_struct_and_a_function_of_c
+--- main.kr
+import "m"
+
+extern "C" from "sys/stat.h" {
+    struct stat { st_size: i64, .. }
+    fn stat(path: *u8, out: *mut stat) -> i32
+}
+
+fn main() { m.f() }
+--- m/a.kr
+extern "C" from "sys/stat.h" {
+    pub struct stat { st_size: i64, .. }
+}
+--- m/b.kr
+extern "C" from "sys/stat.h" {
+    pub fn stat(path: *u8, out: *mut stat) -> i32
+}
+
+pub fn f() {}
+//> main.kr:5:8 the name of the C function `stat` is already used in this file
+//> m/b.kr:2:12 another file of this module already declares the C function `stat`
+//> main.kr:5:8 function `stat` conflicts with existing type `stat`
+
+=== imported_and_own_c
+--- main.kr
+import { dots, Dot as Point, SIZE } from "s"
+
+extern "C" from "s.h" {
+    fn dots(d: *mut i32) -> i32
+    pub fn print(n: i32)
+    pub struct str
+}
+
+fn SIZE() {}
+
+fn main() { print(1) }
+--- s.kr
+extern "C" from "s.h" {
+    pub struct pen
+    pub struct Dot { x: i32 }
+    pub union Any { n: i32, f: f32 }
+    pub fn pen_new() -> *mut pen?
+    pub fn dots(d: *mut Dot) -> i32
+    pub const SIZE: i32
+}
+//> main.kr:1:30 this module already has a function called `SIZE`
+//> main.kr:4:8 the name of the C function `dots` is already used in this file
+//> main.kr:5:12 the C function `print` has the name of something built in
+//> main.kr:6:16 the C struct `str` has the name of something built in
+
+=== c_items_are_no_modules
+--- main.kr
+import { Dot, Any } from "s"
+
+extern "C" from "s.h" {
+    struct pen
+}
+
+fn f(a: Dot.x, b: pen.x, c: Any.n) {}
+
+fn main() {}
+--- s.kr
+extern "C" from "s.h" {
+    pub struct pen
+    pub struct Dot { x: i32 }
+    pub union Any { n: i32, f: f32 }
+    pub fn pen_new() -> *mut pen?
+    pub fn dots(d: *mut Dot) -> i32
+    pub const SIZE: i32
+}
+//> main.kr:7:9 `Dot` is a struct, not a module
+//> main.kr:7:19 `pen` is a struct, not a module
+//> main.kr:7:29 `Any` is a union, not a module
+
+=== missing_c_items
+--- main.kr
+import "s"
+import { dot } from "s"
+
+fn main() { print(s.SIZ, SIZE) }
+--- s.kr
+extern "C" from "s.h" {
+    pub struct pen
+    pub struct Dot { x: i32 }
+    pub union Any { n: i32, f: f32 }
+    pub fn pen_new() -> *mut pen?
+    pub fn dots(d: *mut Dot) -> i32
+    pub const SIZE: i32
+}
+//> main.kr:2:10 "s" has nothing called `dot`
+//> main.kr:4:21 "s" has nothing called `SIZ`
+//> main.kr:4:26 cannot find variable `SIZE`
+
+=== type_parameters_like_c
+--- main.kr
+import "m"
+
+fn main() { print(m.f(1)) }
+--- m/a.kr
+extern "C" from "s.h" {
+    pub struct pen
+    pub struct Dot { x: i32 }
+    pub union Any { n: i32, f: f32 }
+    pub fn pen_new() -> *mut pen?
+    pub fn dots(d: *mut Dot) -> i32
+    pub const SIZE: i32
+}
+--- m/b.kr
+pub fn f[Dot](x: Dot) -> Dot { return x }
+
+pub struct Box[pen] { value: pen }
+//> m/b.kr:1:10 type parameter `Dot` has the same name as a type
+//> m/b.kr:3:16 type parameter `pen` has the same name as a type
+
+=== the_same_c_in_two_modules
+--- main.kr
+import "a"
+import "b"
+
+fn main() {
+    let mut d = a.Dot(x: 1)
+    print(b.dots(&mut d))
+    let e: b.Dot = d
+    let p = a.pen_new() else { return }
+    let q: *mut b.pen = p
+}
+--- a.kr
+extern "C" from "s.h" {
+    pub struct pen
+    pub struct Dot { x: i32 }
+    pub union Any { n: i32, f: f32 }
+    pub fn pen_new() -> *mut pen?
+    pub fn dots(d: *mut Dot) -> i32
+    pub const SIZE: i32
+}
+--- b.kr
+extern "C" from "s.h" {
+    pub struct pen
+    pub struct Dot { x: i32 }
+    pub union Any { n: i32, f: f32 }
+    pub fn pen_new() -> *mut pen?
+    pub fn dots(d: *mut Dot) -> i32
+    pub const SIZE: i32
+}
+//> main.kr:6:18 type mismatch: expected `*mut b.Dot`, found `&mut a.Dot`
+//> main.kr:7:20 type mismatch: expected `b.Dot`, found `a.Dot`
+//> main.kr:9:25 type mismatch: expected `*mut b.pen`, found `*mut a.pen`
+
+=== c_of_another_module_used_wrong
+--- main.kr
+import "s"
+
+fn main() {
+    let d = s.Dot(y: 1)
+    s.dots(1)
+    let p: s.pen = 1
+    print(s.Dot(x: 1).z, s.dots)
+    let xs = [0; s.SIZE]
+}
+--- s.kr
+extern "C" from "s.h" {
+    pub struct pen
+    pub struct Dot { x: i32 }
+    pub union Any { n: i32, f: f32 }
+    pub fn pen_new() -> *mut pen?
+    pub fn dots(d: *mut Dot) -> i32
+    pub const SIZE: i32
+}
+//> main.kr:8:18 the value of `SIZE` is in a C header, so it isn't known yet here
+//> main.kr:4:19 `s.Dot` has no field `y`
+//> main.kr:4:13 missing field `x` in `s.Dot` constructor
+//> main.kr:5:12 type mismatch: expected `*mut s.Dot`, found `i64`
+//> main.kr:6:12 `s.pen` is a struct of C, so only a pointer to it can be used
+//> main.kr:7:23 `s.Dot` has no field `z`
+//> main.kr:7:26 the C function `s.dots` can only be called
+
+=== impl_for_pub_c
+--- main.kr
+import "s"
+import { Dot, Area } from "s"
+
+impl Area for Dot {
+    fn area(&self) -> int { return 1 }
+}
+
+fn main() {}
+--- s.kr
+extern "C" from "s.h" {
+    pub struct pen
+    pub struct Dot { x: i32 }
+    pub union Any { n: i32, f: f32 }
+    pub fn pen_new() -> *mut pen?
+    pub fn dots(d: *mut Dot) -> i32
+    pub const SIZE: i32
+}
+
+pub trait Area {
+    fn area(&self) -> int
+}
+
+impl Area for Dot {
+    fn area(&self) -> int { return self.x as int }
+}
+//> main.kr:4:1 there are two `impl s.Area for s.Dot`

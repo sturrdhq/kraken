@@ -1,0 +1,10 @@
+shapes 3 50
+25 45
+nothing
+click at 1.5 2
+end
+[Point(x: 0.5, y: 0), Point(x: 0.5, y: 1), Point(x: 0.5, y: 2)]
+Point(x: 1, y: 2, z: 0.5) 3.5
+42 5 3
+div_t(quot: 3, rem: 2) 2 5 false
+closed
