@@ -1200,6 +1200,7 @@ fn tasks_locks_channels_and_shared_values_work() {
         "shared",
         "lock",
         "channel",
+        "naps",
         "sides",
         "tasks",
         "changes",

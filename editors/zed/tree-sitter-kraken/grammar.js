@@ -97,6 +97,7 @@ module.exports = grammar({
         optional("pub"),
         "trait",
         field("name", $.identifier),
+        optional($.type_parameters),
         "{",
         repeat(choice(alias($.trait_function, $.function), $._separator)),
         "}",

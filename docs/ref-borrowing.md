@@ -11,7 +11,7 @@ fn show(user: &User) { print(user.name, user.age) }
 fn birthday(user: &mut User) { user.age += 1 }
 
 fn main() {
-    let mut user = User(name: str("Ada"), age: 36)
+    let mut user = User(name: "Ada", age: 36)
     birthday(&mut user)
     show(&user)
 }
@@ -94,7 +94,7 @@ error: cannot assign a shorter-lived borrow into `longest`
 struct Game { score: int, log: [str] }
 
 fn main() {
-    let mut game = Game(score: 0, log: [str("start")])
+    let mut game = Game(score: 0, log: ["start"])
     let score = &mut game.score
     for line in &game.log { *score += line.len() as int }
     print(game.score)
@@ -108,7 +108,7 @@ fn main() {
 struct Page { lines: [str], first: &str }
 
 fn main() {
-    let mut page = Page(lines: [str("one")], first: "")
+    let mut page = Page(lines: ["one"], first: "")
     page.first = &page.lines[0]
     print(page.first)
 }

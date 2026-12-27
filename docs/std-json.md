@@ -65,7 +65,7 @@ enum Shape {
 
 fn main() {
     print(json.stringify(&[Light.Red, Light.Green]))
-    for shape in [Shape.Circle(r: 1.5), Shape.Num(5), Shape.Pair(1, str("a")), Shape.Empty] {
+    for shape in [Shape.Circle(r: 1.5), Shape.Num(5), Shape.Pair(1, "a"), Shape.Empty] {
         print(json.stringify(&shape))
     }
     let shape: Shape = json.parse("{\"type\": \"Circle\", \"r\": 2}") else err {
@@ -152,8 +152,8 @@ impl Codable for Member {
 fn main() {
     let ada = Member(
         id: 7,
-        name: str("Ada"),
-        password: str("secret"),
+        name: "Ada",
+        password: "secret",
         nick: none,
         tags: [],
     )
@@ -190,9 +190,9 @@ impl Codable for Date {
     fn decode(text: &str) -> Date fails str {
         let parts = text.split("-")
         if parts.len() != 3 { fail f"expected a date, found `{text}`" }
-        let year = parts[0].parse_int() else { fail str("the year is no number") }
-        let month = parts[1].parse_int() else { fail str("the month is no number") }
-        let day = parts[2].parse_int() else { fail str("the day is no number") }
+        let year = parts[0].parse_int() else { fail "the year is no number" }
+        let month = parts[1].parse_int() else { fail "the month is no number" }
+        let day = parts[2].parse_int() else { fail "the day is no number" }
         return Date(year: year, month: month, day: day)
     }
 }
@@ -234,7 +234,7 @@ enum State {
 impl Codable for State {
     fn encode(&self) -> str {
         when self {
-            Open { return str("open") }
+            Open { return "open" }
             Late(days) { return f"late {days}" }
         }
     }
@@ -242,7 +242,7 @@ impl Codable for State {
     fn decode(text: &str) -> State fails str {
         if text == "open" { return State.Open }
         if let rest = text.strip_prefix("late ") {
-            let days = rest.parse_int() else { fail str("no number after `late`") }
+            let days = rest.parse_int() else { fail "no number after `late`" }
             return State.Late(days)
         }
         fail f"`{text}` is no state"

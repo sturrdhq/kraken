@@ -1,0 +1,731 @@
+=== every_error_that_has_a_text_or_a_from
+--- main.kr
+import "std/json"
+import "std/toml"
+
+struct User { name: str, age: int }
+
+enum LoadError {
+    Missing(path: str)
+    Broken(line: int)
+}
+
+impl Debug for LoadError {
+    fn string(&self) -> str {
+        return when self {
+            Missing(path) { f"{path} isn't there" }
+            Broken(line) { f"line {line} is broken" }
+        }
+    }
+}
+
+enum AppError {
+    Json(json.ParseError)
+    Toml(toml.ParseError)
+    Load(LoadError)
+    Text(str)
+}
+
+impl From[json.ParseError] for AppError {
+    fn from(error: json.ParseError) -> Self { return AppError.Json(error) }
+}
+
+impl From[toml.ParseError] for AppError {
+    fn from(error: toml.ParseError) -> Self { return Self.Toml(error) }
+}
+
+impl From[LoadError] for AppError {
+    fn from(error: LoadError) -> Self { return Self.Load(error) }
+}
+
+impl From[&str] for AppError {
+    fn from(error: &str) -> Self { return Self.Text(str(error)) }
+}
+
+fn slow(n: int) -> int fails &str {
+    if n > 2 { fail "too slow" }
+    return n
+}
+
+fn read(path: &str) -> str fails LoadError {
+    if path == "none" { fail LoadError.Missing(str(path)) }
+    if path == "bad" { fail LoadError.Broken(7) }
+    return str("{\"name\": \"Ada\", \"age\": 36}")
+}
+
+fn as_text(path: &str, n: int) -> User fails str {
+    let _ = try slow(n)
+    let text = try read(path)
+    if n == 1 { return try json.parse("[1, }") }
+    return try json.parse(&text)
+}
+
+fn as_own(path: &str, n: int) -> User fails AppError {
+    let _ = try slow(n)
+    let text = try read(path)
+    if n == 1 { return try json.parse("[1, }") }
+    if n == 2 { let _ = try toml.parse("a = ") }
+    return try json.parse(&text)
+}
+
+fn nested(path: &str) -> int fails str {
+    let mut sum = 0
+    for n in 0..5 {
+        let user = try as_text(path, try slow(n))
+        sum += user.age
+    }
+    return sum
+}
+
+fn by_hand(path: &str) -> str fails AppError {
+    let text = read(path) else err {
+        print("log:", err)
+        fail AppError.from(err)
+    }
+    return text
+}
+
+fn main() {
+    for path in ["ok", "none", "bad"] {
+        for n in 0..4 {
+            let user = as_text(path, n) else err {
+                print("text:", err)
+                continue
+            }
+            print(user.name)
+        }
+    }
+    for path in ["ok", "none", "bad"] {
+        for n in 0..4 {
+            let user = as_own(path, n) else err {
+                print("own:", err)
+                continue
+            }
+            print(user.name)
+        }
+    }
+    print(nested("ok") else 0)
+    print(by_hand("bad") else str("by hand"))
+}
+//> Ada
+//> text: line 1, column 1: expected an object, found a list
+//> Ada
+//> text: too slow
+//> text: none isn't there
+//> text: none isn't there
+//> text: none isn't there
+//> text: too slow
+//> text: line 7 is broken
+//> text: line 7 is broken
+//> text: line 7 is broken
+//> text: too slow
+//> Ada
+//> own: Json(line 1, column 1: expected an object, found a list)
+//> own: Toml(line 1, column 5: expected a value, but the text ended)
+//> own: Text("too slow")
+//> own: Load(none isn't there)
+//> own: Load(none isn't there)
+//> own: Load(none isn't there)
+//> own: Text("too slow")
+//> own: Load(line 7 is broken)
+//> own: Load(line 7 is broken)
+//> own: Load(line 7 is broken)
+//> own: Text("too slow")
+//> 0
+//> log: line 7 is broken
+//> by hand
+
+=== conversions_in_generic_code
+--- main.kr
+import "std/json"
+
+struct Point { x: int, y: int }
+
+struct Odd { n: int }
+
+impl Debug for Odd {
+    fn string(&self) -> str { return f"{self.n} is odd" }
+}
+
+struct Failed[T] { text: str, last: T? }
+
+impl From[json.ParseError] for Failed[T] {
+    fn from(error: json.ParseError) -> Self { return Failed(text: f"json: {error}", last: none) }
+}
+
+impl From[Odd] for Failed[T] {
+    fn from(error: Odd) -> Self { return Failed(text: f"odd: {error.n}", last: none) }
+}
+
+struct Short { text: str }
+
+impl From[json.ParseError] for Short {
+    fn from(error: json.ParseError) -> Self { return Short(text: error.message) }
+}
+
+fn even(n: int) -> int fails Odd {
+    if n % 2 == 1 { fail Odd(n: n) }
+    return n
+}
+
+fn load[T](text: &str) -> T fails str { return try json.parse(text) }
+
+fn load_for[T](text: &str, n: int) -> T fails Failed[T] {
+    let _ = try even(n)
+    return try json.parse(text)
+}
+
+// Whoever calls it says which error comes out.
+fn load_as[T, E: From[json.ParseError]](text: &str) -> T fails E { return try json.parse(text) }
+
+fn call[E](f: fn(int) -> int fails E, n: int) -> int fails str { return try f(n) }
+
+fn points(text: &str) -> [Point] fails Short { return try load_as[[Point], Short](text) }
+
+fn case_points() {
+    print(
+        points("[1]") else err {
+            print(err.text)
+            return
+        },
+    )
+}
+
+fn show[T](found: &Failed[T]) { print(found.text, found.last.is_none()) }
+
+fn case_0() {
+    let q: [int] = load("[1, true]") else err {
+        print(err)
+        return
+    }
+    print(q)
+}
+
+fn case_1() {
+    let r: Point = load_for("[]", 2) else err {
+        show(&err)
+        return
+    }
+    print("not reached")
+}
+
+fn case_2() {
+    let s: [str] = load_for("[]", 3) else err {
+        show(&err)
+        return
+    }
+    print("not reached")
+}
+
+fn main() {
+    let p: Point = load("{\"x\": 1, \"y\": 2}") else err {
+        print(err)
+        return
+    }
+    print(p)
+    case_0()
+    case_1()
+    case_2()
+    case_points()
+    print(call(even, 4) else 0)
+    let _ = call(even, 5) else err {
+        print(err)
+        return
+    }
+}
+//> Point(x: 1, y: 2)
+//> [1]: expected a number, found true (line 1, column 5)
+//> json: line 1, column 1: expected an object, found a list true
+//> odd: 3 true
+//> expected an object, found 1
+//> 4
+//> 5 is odd
+
+=== the_error_goes_away_exactly_once
+--- main.kr
+struct Noisy {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+impl Debug for Noisy {
+    fn string(&self) -> str { return f"noisy {self.name}" }
+}
+
+struct Whole { of: Noisy }
+
+impl From[Noisy] for Whole {
+    fn from(error: Noisy) -> Self { return Whole(of: error) }
+}
+
+struct Part { len: usize }
+
+impl From[Noisy] for Part {
+    fn from(error: Noisy) -> Self { return Part(len: error.name.len()) }
+}
+
+fn work(n: int) -> Noisy fails Noisy {
+    if n > 1 { fail Noisy(name: f"error {n}") }
+    return Noisy(name: f"value {n}")
+}
+
+fn to_text(n: int) -> int fails str {
+    let first = Noisy(name: str("first"))
+    let made = [Noisy(name: str("in a list")), try work(n)]
+    print("made", made.len(), first.name)
+    return n
+}
+
+fn to_whole(n: int) -> int fails Whole {
+    for i in 0..n {
+        let one = try work(i)
+        print("in the loop", one.name)
+    }
+    return n
+}
+
+fn to_part(n: int) fails Part {
+    let _ = try work(n)
+}
+
+fn case_0() {
+    let _ = to_text(2) else err {
+        print(err)
+        return
+    }
+}
+
+fn case_1() {
+    let _ = to_whole(5) else err {
+        print(err.of)
+        return
+    }
+}
+
+fn main() {
+    print(to_text(1) else 0)
+    case_0()
+    case_1()
+    to_part(3) else err {
+        print(err)
+        return
+    }
+}
+//> made 2 first
+//> close in a list
+//> close value 1
+//> close first
+//> 1
+//> close error 2
+//> close in a list
+//> close first
+//> noisy error 2
+//> in the loop value 0
+//> close value 0
+//> in the loop value 1
+//> close value 1
+//> noisy error 2
+//> close error 2
+//> close error 3
+//> Part(len: 7)
+
+=== an_error_that_points_into_something_local
+--- main.kr
+struct Bad { word: &str }
+
+impl Debug for Bad {
+    fn string(&self) -> str { return f"bad word {self.word}" }
+}
+
+struct Owned { word: str }
+
+impl From[Bad] for Owned {
+    fn from(error: Bad) -> Self { return Owned(word: str(error.word)) }
+}
+
+fn check(text: &str) -> usize fails Bad {
+    for word in text.split(" ") {
+        if word.starts_with("x") { fail Bad(word: word) }
+    }
+    return text.len()
+}
+
+fn first(text: &str) -> &str fails &str {
+    if text.len() > 3 { fail text }
+    return text
+}
+
+fn all(n: int) -> usize fails str {
+    // The text is gone when this function ends, and the error has a text of its own then.
+    let text = f"a b x{n}"
+    let len = try check(&text)
+    return len
+}
+
+fn owned(n: int) -> usize fails Owned {
+    let text = f"a b x{n}"
+    return try check(&text)
+}
+
+fn short(n: int) -> usize fails str {
+    let text = f"{n}"
+    let word = try first(&text)
+    return word.len()
+}
+
+fn case_0() {
+    print(
+        all(1) else err {
+            print(err)
+            return
+        },
+    )
+}
+
+fn case_1() {
+    print(
+        owned(2) else err {
+            print(err)
+            return
+        },
+    )
+}
+
+fn case_2() {
+    print(
+        short(12) else err {
+            print(err)
+            return
+        },
+    )
+}
+
+fn case_3() {
+    print(
+        short(12345) else err {
+            print(err)
+            return
+        },
+    )
+}
+
+fn main() {
+    case_0()
+    case_1()
+    case_2()
+    case_3()
+}
+//> bad word x1
+//> Owned(word: "x2")
+//> 2
+//> 12345
+
+=== a_conversion_that_crashes
+--- main.kr
+import "std/sync"
+
+struct Loud { name: str }
+
+impl Debug for Loud {
+    fn string(&self) -> str {
+        let text = str(&self.name)
+        assert(text.len() < 5)
+        return text
+    }
+}
+
+struct Own { list: [str] }
+
+impl From[Loud] for Own {
+    fn from(error: Loud) -> Self {
+        let list = [str(&error.name), error.name]
+        assert(list[0].len() < 5)
+        return Own(list: list)
+    }
+}
+
+fn fails_with(name: &str) -> str fails Loud { fail Loud(name: str(name)) }
+
+fn text(name: str) -> str fails str {
+    let before = [str("a"), str("b")]
+    return f"{before}{try fails_with(&name)}"
+}
+
+fn own(name: str) -> str fails Own { return try fails_with(&name) }
+
+fn show_text(name: str) {
+    let _ = text(name) else err {
+        print("text", err)
+        return
+    }
+}
+
+fn show_own(name: str) {
+    let _ = own(name) else err {
+        print("own", err.list)
+        return
+    }
+}
+
+fn main() {
+    for name in ["Ada", "Ada Lovelace"] {
+        print(sync.catch_panic(show_text, str(name)))
+        print(sync.catch_panic(show_own, str(name)))
+    }
+}
+//> text Ada
+//> true
+//> own ["Ada", "Ada"]
+//> true
+//> false
+//> false
+
+=== an_optional_and_no_value
+--- main.kr
+struct Gone { id: int }
+
+impl Debug for Gone {
+    fn string(&self) -> str { return f"{self.id} is gone" }
+}
+
+fn find(id: int) -> str? fails Gone {
+    if id == 0 { fail Gone(id: id) }
+    return id == 1 ? none : f"user {id}"
+}
+
+fn remove(id: int) fails Gone { if id == 0 { fail Gone(id: id) } }
+
+fn name(id: int) -> str? fails str {
+    try remove(id + 1)
+    return try find(id)
+}
+
+fn short(id: int) -> str fails str {
+    try remove(id)
+    let found = (try find(id)) else { fail str("nobody") }
+    return found
+}
+
+fn main() {
+    for id in [-1, 0, 1, 2] {
+        let found = name(id) else err {
+            print("error", err)
+            continue
+        }
+        print(found)
+    }
+    for id in [0, 1, 2] {
+        print(
+            short(id) else err {
+                print("error", err)
+                continue
+            },
+        )
+    }
+}
+//> error 0 is gone
+//> error 0 is gone
+//> none
+//> "user 2"
+//> error 0 is gone
+//> error nobody
+//> user 2
+
+=== a_conversion_in_another_module
+--- main.kr
+import { load } from "app"
+import "store"
+
+struct Mine { text: str }
+
+// For a type of another module.
+impl From[store.Full] for Mine {
+    fn from(error: store.Full) -> Self { return Mine(text: f"mine: {error.size}") }
+}
+
+fn try_it(n: int) -> int fails Mine { return try store.put(n) }
+
+fn text(n: int) -> int fails str { return try load(n) }
+
+fn case_0() {
+    print(
+        load(1) else err {
+            print(err)
+            return
+        },
+    )
+}
+
+fn case_1() {
+    print(
+        load(20) else err {
+            print(err)
+            return
+        },
+    )
+}
+
+fn case_2() {
+    print(
+        text(20) else err {
+            print(err)
+            return
+        },
+    )
+}
+
+fn case_3() {
+    print(
+        try_it(30) else err {
+            print(err.text)
+            return
+        },
+    )
+}
+
+fn main() {
+    case_0()
+    case_1()
+    case_2()
+    case_3()
+}
+--- app/app.kr
+import "store"
+
+pub enum Problem { Store(store.Full) }
+
+impl From[store.Full] for Problem {
+    fn from(error: store.Full) -> Self { return Problem.Store(error) }
+}
+
+impl Debug for Problem {
+    fn string(&self) -> str {
+        return when self {
+            Store(full) { f"the store has only {full.size} places" }
+        }
+    }
+}
+
+pub fn load(n: int) -> int fails Problem { return try store.put(n) }
+--- store/store.kr
+pub struct Full { pub size: int }
+
+pub fn put(n: int) -> int fails Full {
+    if n > 10 { fail Full(size: 10) }
+    return n
+}
+//> 1
+//> the store has only 10 places
+//> the store has only 10 places
+//> mine: 10
+
+=== own_types_with_the_name_of_the_trait
+--- main.kr
+struct From { place: str }
+
+enum Other { From(int) }
+
+fn from(n: int) -> From { return From(place: f"{n}") }
+
+fn main() {
+    print(from(1), Other.From(2))
+}
+//> From(place: "1") From(2)
+
+=== an_own_function_beside_a_from
+--- main.kr
+struct Bad { n: int }
+
+struct Own {
+    n: int
+
+    // The type's own one, which has nothing to do with the trait.
+    pub fn from(n: int) -> Own { return Own(n: n) }
+}
+
+impl From[Bad] for Own {
+    fn from(error: Bad) -> Self { return Own(n: error.n * 100) }
+}
+
+fn work(n: int) -> int fails Bad {
+    if n > 1 { fail Bad(n: n) }
+    return n
+}
+
+fn outer(n: int) -> int fails Own { return try work(n) }
+
+fn main() {
+    print(Own.from(3))
+    let _ = outer(5) else err {
+        print(err)
+        return
+    }
+}
+//> Own(n: 3)
+//> Own(n: 500)
+
+=== a_from_that_the_type_already_has
+--- main.kr
+struct Bad { n: int }
+
+struct Own {
+    n: int
+
+    // The function of the type is the one of the trait.
+    pub fn from(error: Bad) -> Own { return Own(n: error.n * 10) }
+}
+
+impl From[Bad] for Own {}
+
+fn work(n: int) -> int fails Bad { fail Bad(n: n) }
+
+fn outer(n: int) -> int fails Own { return try work(n) }
+
+fn main() {
+    let _ = outer(5) else err {
+        print(err)
+        return
+    }
+}
+//> Own(n: 50)
+
+=== in_a_trait_and_a_generic_type
+--- main.kr
+import "std/json"
+
+trait Reader {
+    fn text(&self) -> str
+
+    // A body in a trait can use it too.
+    fn numbers(&self) -> [int] fails str { return try json.parse(&self.text()) }
+}
+
+struct File { name: str }
+
+impl Reader for File {
+    fn text(&self) -> str { return f"[1, {self.name}]" }
+}
+
+struct Loader[T] {
+    last: T?
+
+    fn load(&mut self, text: &str) fails str { self.last = try json.parse(text) }
+}
+
+fn main() {
+    print(File(name: str("2")).numbers() else [])
+    let mut loader: Loader[int] = Loader(last: none)
+    loader.load("5") else err {
+        print(err)
+        return
+    }
+    print(loader.last)
+    loader.load("x") else err {
+        print(err)
+        return
+    }
+}
+//> [1, 2]
+//> 5
+//> line 1, column 1: expected a value

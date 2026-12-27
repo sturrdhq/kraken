@@ -68,8 +68,8 @@ fn main() {
         let has_row = q.step() else _ { return }
         if !has_row { break }
         let id = q.column_int(0) else 0
-        let name = q.column_text(1) else str("")
-        let note = q.column_is_null(2) ? str("NULL") : (q.column_text(2) else str(""))
+        let name = q.column_text(1) else ""
+        let note = q.column_is_null(2) ? "NULL" : (q.column_text(2) else "")
         print(id, name, note)
     }
 
@@ -80,7 +80,7 @@ fn main() {
     let mut fq = db.prepare("SELECT title FROM docs WHERE docs MATCH ?1") else _ { return }
     fq.bind_text(1, &term) else _ { return }
     if fq.step() else false {
-        print("fts:", term, "->", fq.column_text(0) else str(""))
+        print("fts:", term, "->", fq.column_text(0) else "")
     }
 }
 //> 1 alpha NULL
