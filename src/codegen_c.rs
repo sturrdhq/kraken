@@ -3225,15 +3225,29 @@ impl<'a> CGenerator<'a> {
              \x20       l->cap = ncap;\n\
              \x20   }}\n"
         );
+        // For less than 64 bytes, or a few items of one or two bytes, memmove takes up to twice as long as a loop. Without
+        // the empty line of assembly, clang makes a call of memmove from the loop.
+        let few = match self.layout_of(elem).size {
+            0..=3 => 8,
+            size => 64usize.div_ceil(size),
+        };
+        let or_move_few = |start: &str, step: &str| {
+            format!(
+                "if (l->len - 1 - i < {few}u) {{\n\
+                 \x20       for ({start}) {{ {step}; __asm__ volatile(\"\" : : : \"memory\"); }}\n\
+                 \x20   }} else"
+            )
+        };
         let code = match op {
             ListOp::Insert => format!(
                 "void kr_list_{m}_insert({list}* l, size_t i, {ct} val, const KrAt* at) {{\n\
                  \x20   if (i > l->len) kr_panic_oob(i, l->len, at);\n\
                  \x20   kr_list_{m}_push(l, val);\n\
                  \x20   if (i + 1 == l->len) return;\n\
-                 \x20   memmove(&l->data[i] + 1, &l->data[i], (l->len - 1 - i) * sizeof({ct}));\n\
+                 \x20   {} memmove(&l->data[i] + 1, &l->data[i], (l->len - 1 - i) * sizeof({ct}));\n\
                  \x20   l->data[i] = val;\n\
-                 }}"
+                 }}",
+                or_move_few("size_t k = l->len - 1; k > i; k--", "l->data[k] = l->data[k - 1]")
             ),
             // The item goes to the end first, so `pop` can make the optional.
             ListOp::Remove => format!(
@@ -3241,10 +3255,11 @@ impl<'a> CGenerator<'a> {
                  \x20   {list} none = {{ NULL, 0, 0 }};\n\
                  \x20   if (i >= l->len) return kr_list_{m}_pop(&none);\n\
                  \x20   {ct} val = l->data[i];\n\
-                 \x20   memmove(&l->data[i], &l->data[i] + 1, (l->len - 1 - i) * sizeof({ct}));\n\
+                 \x20   {} memmove(&l->data[i], &l->data[i] + 1, (l->len - 1 - i) * sizeof({ct}));\n\
                  \x20   l->data[l->len - 1] = val;\n\
                  \x20   return kr_list_{m}_pop(l);\n\
-                 }}"
+                 }}",
+                or_move_few("size_t k = i; k + 1 < l->len; k++", "l->data[k] = l->data[k + 1]")
             ),
             ListOp::Append => format!(
                 "void kr_list_{m}_append({list}* l, {list} other) {{\n\

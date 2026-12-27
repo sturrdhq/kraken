@@ -25,6 +25,66 @@ fn main() {
 //> true
 //> 7 1
 
+=== insert_and_remove_at_every_place_of_items_of_every_size
+struct Three { a: u8, b: u8, c: u8 }
+struct Four { a: [int; 4] }
+struct Nine { a: [int; 9] }
+struct Named { id: int, name: str, tags: [str] }
+fn a_byte(i: int) -> u8 { return i as u8 }
+fn a_three(i: int) -> Three { return Three(a: i as u8, b: 7, c: (i * 2) as u8) }
+fn a_small(i: int) -> i32 { return i as i32 }
+fn an_int(i: int) -> int { return i }
+fn a_text(i: int) -> str { return f"text {i}" }
+fn a_four(i: int) -> Four { return Four(a: [i, 0, i, 1]) }
+fn a_nine(i: int) -> Nine { return Nine(a: [i; 9]) }
+fn a_named(i: int) -> Named { return Named(id: i, name: f"name {i}", tags: [f"{i}"]) }
+fn maybe(i: int) -> str? { return i % 3 == 0 ? none : f"{i}" }
+
+// Puts a value at each place of lists of each length, and takes it out again. The expected list is made with push alone.
+fn every_place[T](name: &str, make: fn(int) -> T) {
+    let mut wrong = 0
+    for len in 0..20 {
+        for place in 0..len + 1 {
+            let mut list: [T] = []
+            let mut expected: [T] = []
+            for i in 0..len {
+                if i == place { expected.push(make(99)) }
+                list.push(make(i))
+                expected.push(make(i))
+            }
+            if place == len { expected.push(make(99)) }
+            list.insert(place as usize, make(99))
+            if list != expected { wrong += 1 }
+            let out = list.remove(place as usize) else { wrong += 1; continue }
+            if out != make(99) || list.len() != len as usize { wrong += 1 }
+            for i in 0..len { if list[i as usize] != make(i) { wrong += 1 } }
+            if list.remove(len as usize).is_some() { wrong += 1 }
+        }
+    }
+    print(name, wrong)
+}
+
+fn main() {
+    every_place("u8", a_byte)
+    every_place("3 bytes", a_three)
+    every_place("i32", a_small)
+    every_place("int", an_int)
+    every_place("str", a_text)
+    every_place("str?", maybe)
+    every_place("32 bytes", a_four)
+    every_place("72 bytes", a_nine)
+    every_place("with a list", a_named)
+}
+//> u8 0
+//> 3 bytes 0
+//> i32 0
+//> int 0
+//> str 0
+//> str? 0
+//> 32 bytes 0
+//> 72 bytes 0
+//> with a list 0
+
 === append_moves_all_items
 fn make(n: int) -> [str] {
     let mut out: [str] = []
