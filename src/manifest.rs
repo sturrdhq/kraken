@@ -292,6 +292,14 @@ fn is_library(root: &Path, toml: &[Table]) -> bool {
     has("kraken") && !has("entry") && !root.join(DEFAULT_ENTRY).exists() && has_code(&root.join(SOURCES))
 }
 
+/// Whether this text names libraries, in any way that TOML has for it. It can have mistakes.
+pub fn has_libraries(text: &str) -> bool {
+    let (toml, mistake) = parse(text);
+    // After a mistake in the TOML itself, the rest wasn't read.
+    let is_named = |line: &str| line.trim_start_matches(|c: char| c == '[' || c.is_whitespace()).starts_with("dependencies");
+    toml[0].get("dependencies").is_some() || mistake.is_some() && text.lines().any(is_named)
+}
+
 /// This version without the last number, as in `kraken = "0.4"`.
 fn this_middle() -> &'static str {
     THIS_KRAKEN.rsplit_once('.').map_or(THIS_KRAKEN, |(middle, _)| middle)
@@ -1664,6 +1672,16 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
             ),
         ] {
             assert_eq!(mistakes(&format!("{PACKAGE}{more}")), expected, "{more}");
+        }
+    }
+
+    #[test]
+    fn whether_it_names_libraries() {
+        for text in ["[dependencies]", " [ dependencies ]\n", "dependencies.a.path = '../a'", "'dependencies' = {}", "[dependencies.a]", "x = \n[ dependencies]"] {
+            assert!(has_libraries(text), "{text}");
+        }
+        for text in ["", "[package]\nname = 'dependencies'", "x = \n[c]", "[c.dependencies]"] {
+            assert!(!has_libraries(text), "{text}");
         }
     }
 

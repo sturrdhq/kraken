@@ -152,7 +152,7 @@ pub fn red() -> int { return 31 }
 --- colors/src/main.kr
 fn main() {}
 $ shop run
-! `../colors` is a program and not a library, because it has a `main.kr`
+! `../colors` is a program and not a library, because it has `../colors/src/main.kr`
 
 === a_program_deeper_inside
 --- shop/kraken.toml
@@ -171,7 +171,7 @@ fn main() {}
 $ shop run
 ! `../colors` is a program and not a library
 $ colors check
-! is a program and not a library
+! this is a program and not a library, because it has `src/tools/main.kr`
 
 === names_that_a_mac_has_only_once
 --- shop/kraken.toml

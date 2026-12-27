@@ -654,8 +654,7 @@ impl Loader<'_> {
             // Without libraries, one file of a project can still be checked by itself.
             Err(problem) => {
                 let text = fs::read_to_string(folder.join(manifest::FILE)).unwrap_or_default();
-                let has_libraries = text.lines().any(|line| line.trim_start().starts_with("[dependencies"));
-                self.project.library_problem = has_libraries.then(|| Box::new(problem));
+                self.project.library_problem = manifest::has_libraries(&text).then(|| Box::new(problem));
                 return;
             }
         };

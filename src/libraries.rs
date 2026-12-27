@@ -326,8 +326,10 @@ pub fn check_names<'a>(library: &str, entries: &'a [Entry]) -> Result<Vec<&'a st
     Ok(files)
 }
 
+/// `SHOWN` is the `main.kr`. In its own folder, the library has no name here.
 fn is_no_library(library: &str) -> String {
-    format!("`{library}` is a program and not a library, because it has a `main.kr`")
+    let library = if library.is_empty() { "this".to_string() } else { format!("`{library}`") };
+    format!("{library} is a program and not a library, because it has `{SHOWN}`")
 }
 
 /// Looks for names in one folder that aren't the same on every system.
@@ -362,7 +364,7 @@ pub fn refuse_c(root: &Path, file: PathBuf, text: &str) -> Result<(), Problem> {
 }
 
 fn is_a_program(root: &Path, main: &Path) -> Problem {
-    problem("library-files", main, is_no_library(&root.display().to_string()))
+    problem("library-files", main, is_no_library(&root.display().to_string()).replace(SHOWN, &main.display().to_string()))
 }
 
 fn no_link(path: &Path) -> Result<(), Problem> {
