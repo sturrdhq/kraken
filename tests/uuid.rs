@@ -71,6 +71,6 @@ fn the_message_for_a_map_names_the_number() {
     let source = "import { Uuid } from \"std/uuid\"\n\nstruct Users { names: [Uuid: str] }\n\nfn main() {}\n";
     let out = Folder::new("key").run("--release", source);
     let error = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && error.contains("`Uuid` cannot be used as a map key"), "{error}");
+    assert!(!out.status.success() && error.contains("`std/uuid.Uuid` cannot be used as a map key"), "{error}");
     assert!(error.contains("`&str`, such as a number that says which `Uuid` it is"), "{error}");
 }
