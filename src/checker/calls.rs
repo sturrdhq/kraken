@@ -737,7 +737,7 @@ impl<'a> FnChecker<'a> {
                 self.or_take_the_value(sig, arg_infos.len(), &arg.value);
             }
             self.needs_value(&mut info, &arg.value);
-            self.check_type_for(pty, &mut info, &arg.value, Wanted::Param { name: pname, span: *pspan, can_edit });
+            self.check_type_for(pty, &mut info, &arg.value, Wanted::Param(*pspan));
 
             // Reborrow `&mut T` arguments when passed to a `&mut T` or `&T` (or `&str`) parameter,
             // so `show(u); edit(u)` and `edit(u); edit(u)` work cleanly without consuming `u`!

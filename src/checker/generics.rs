@@ -155,6 +155,8 @@ pub(super) struct Findings {
     /// The type of every `if`, `when` and `? :` that gives a value, and of every function value that is
     /// called.
     pub(super) expr_types: HashMap<Span, Type>,
+    /// Every expression with a `&str` that is copied, because a `str` is needed there.
+    pub(super) text_copies: HashSet<Span>,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
@@ -1457,6 +1459,7 @@ impl<'p> ProgramChecker<'p> {
                 self.lent_by_limits.extend(findings.lent_by_limits.drain());
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);
+                self.registry.text_copies.insert(f.key(), std::mem::take(&mut findings.text_copies));
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
                 if self.has_new_names() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
@@ -2203,7 +2206,7 @@ impl<'a> FnChecker<'a> {
                 Some(Type::Optional(inner)) if before != Before::Nothing => Some(*inner),
                 ty => ty,
             };
-            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty))
+            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty) || becomes_str(expected, &ty))
         };
         if before != Before::Nothing {
             let guessed = self.guessed;
@@ -2232,7 +2235,10 @@ impl<'a> FnChecker<'a> {
             fits_several_types(arg) || {
                 let (actual, _) = self.type_of(arg);
                 let wanted = self.filled_in(written, &other);
-                wanted.is_none_or(|wanted| quoted_fits(arg, &wanted) || is_assignable(self.registry, &wanted, &actual))
+                wanted.is_none_or(|wanted| {
+                    let fits = is_assignable(self.registry, &wanted, &actual);
+                    fits || quoted_fits(arg, &wanted) || becomes_str(&wanted, &actual)
+                })
             }
         });
         if args_fit && fits(self, &other) && params.iter().all(|p| other.contains_key(p)) {

@@ -46,7 +46,7 @@ pub(crate) use generics::replace_self;
 pub(crate) use json::{has_halves, is_codable};
 pub(crate) use json_own::functions_of as json_functions_of;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
-use quoted::{Quoted, known_so_far, only_read, quoted_fits};
+use quoted::{Values, becomes_str, known_so_far, quoted_fits, value_of};
 use temporary::CHANGED_TEMPORARY;
 pub(crate) use quoted::has_only_quoted;
 pub(crate) use traits::is_name_of;
@@ -787,6 +787,8 @@ struct FnChecker<'a> {
     pinned: Vec<VarId>,
     /// Set for the `p.a` of `p.a.b`: only the whole path has to be there, not everything in `p.a`.
     path_goes_on: bool,
+    /// The next expression is only read, so its text isn't copied: see `check_read`.
+    only_reads: bool,
     /// The name in the call that is being checked, if it stands right before `try` or `else`. True for an `else` without
     /// a name for the error.
     call_before_else: Option<(Span, bool)>,
@@ -884,6 +886,7 @@ impl<'a> FnChecker<'a> {
             waiting: Vec::new(),
             pinned: Vec::new(),
             path_goes_on: false,
+            only_reads: false,
             call_before_else: None,
             closing_now: None,
             remaining_scopes: Vec::new(),

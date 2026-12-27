@@ -54,7 +54,7 @@ let ratio: f64 = 0.5
   - Integers: decimal (`1_000_000`), hex (`0xFF`), binary (`0b1010_0101`), octal (`0o755`), with optional type suffix (`255u8`, `100i32`). Untyped integer literals adapt to the expected integer type (`let b: u8 = 255`) or default to `i64` (`int`). In `2..name.len()` and `(hex ? 3 : 2) + n` the other side gives the type.
   - Floats: `3.14`, `1e-5`, optional suffix (`1.0f32`). Untyped floats default to `f64` (`float`).
   - Characters: `'a'`, `'\n'`, `'🦀'` (single quotes, distinct from `"str"` and `u8`).
-  - **String literals**: `"hello"` is a `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). Where a `str` is needed, it is a `str` of its own: `User(name: "Ada")`. See [Text in quotes as a `str`](#text-in-quotes-as-a-str).
+  - **String literals**: `"hello"` is a `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). Where a `str` is needed, it is a `str` of its own: `User(name: "Ada")`. See [A `&str` where a `str` is needed](#a-str-where-a-str-is-needed).
 - **No implicit conversions**: Different widths, signed/unsigned types, and floats never mix silently (`u8 + i32` is a compile error). Use explicit `as` casts (`b as i32`, `count as f64`). Optional `?` types are disallowed directly after `as` so `x as int ? a : b` always parses unambiguously as `(x as int) ? a : b`.
 - **Built-in numeric constants**:
   - `.min`, `.max` on every integer and float type (`u8.max`, `i32.min`, `i128.max`, `int.max`, `f32.max`)
@@ -247,35 +247,37 @@ struct Tree {
 - **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, parts such as `s[0..5]`, `s[5..]` and `s[..5]`, or `&owned_str`).
 - **Safety**: Protected by lexical block-depth tracking (Section 5.3) — a `&str` can never outlive the `str` whose bytes it points into.
 
-### Text in Quotes as a `str`
-A text in quotes works wherever a `str` is needed. There, `"Ada"` means `str("Ada")`:
+### A `&str` Where a `str` Is Needed
+A `&str` works wherever a `str` is needed, and so does a text in quotes. There, `word` means `str(word)`: a copy, a text of its own.
 
 ```kraken
 struct User { name: str, nick: str?, tags: [str] }
 
 fn title(user: &User) -> str {
     if user.tags.is_empty() { return "guest" }
-    return user.tags[0].copy()
+    return &user.tags[0]
 }
 
 fn main() {
-    let mut user = User(name: "Ada", nick: "A", tags: ["admin"])
-    user.tags.push("editor")
-    user.name = "Ada Lovelace"
+    let line = str("Ada admin editor")
+    let mut user = User(name: "Ada", nick: "A", tags: [])
+    for word in line.split(" ") { user.tags.push(word) }
+    user.name = user.name[1..]
     let shown = user.nick else "no nickname"
     let ages: [str: int] = ["Ada": 36]
-    print(user.name, user.tags, shown, ages) // Ada Lovelace ["admin", "editor"] A {"Ada": 36}
+    print(user.name, user.tags, shown, ages) // da ["Ada", "admin", "editor"] A {"Ada": 36}
     print(title(&User(name: "Bo", nick: none, tags: []))) // guest
 }
 ```
 
 - **Where:** arguments, fields, enum values, `let x: str = ..` and other assignments, `return`, `fail`, `push`, the items of a list, the keys and values of a map, the value after `else`, and every branch of `? :`, `if` and `when`. A `str?` and a `T!E` work too, and so does text over several lines (`"""`).
-- **Only for a text written in quotes in that place.** A variable or a constant with a `&str` still needs `str(name)`. That makes a copy, and a copy of a text always shows in the code.
+- **Only a `&str`,** also behind another pointer, and a `&mut str`. Lists, maps and structs still need `.copy()`, because those copies can be large. So does a `&str?` for a `str?`, because the text can be missing.
+- **A `str` is never copied.** `greet(name)` with a `str` still gives it away, so using `name` later is an error. `greet(&name)` makes a copy.
+- **It costs the same as `str(word)`:** one copy, made at the same place. `str(word)` still works everywhere, and gives the same program. `kraken lint` says where a copy isn't needed.
 - **Without a type, it stays a `&str`:** `let x = "a"`, `["a", "b"]`, and `id("a")` in `fn id[T](x: T)`. So to change a text later, write `let mut out = str("")` or `let mut out: str = ""`.
 - **The other branch or item can decide too.** `known ? "none" : name` is a `str` if `name` is one, and so is `["none", name]` a `[str]`.
-- **Where the text is only read, nothing is copied:** `name == "Ada"`, `ages["Ada"]`, `names.contains("Ada")` and `when &name { "Ada" { .. } }` use the text where it is in the program. Only `names == ["Ada"]` makes the list first.
-- **A `&&str` works too, and copies nothing:** `line.split(" ").get(0) else "none"`. The text lasts as long as the program.
-- `str("Ada")` still works everywhere, and gives the same program.
+- **Where the text is only read, nothing is copied:** `name == "Ada"`, `ages["Ada"]`, `names.contains("Ada")` and `when &name { "Ada" { .. } }` use the text where it is. Only `names == ["Ada"]` makes the list first.
+- **A text in quotes works as a `&&str` too, and copies nothing:** `line.split(" ").get(0) else "none"`. The text lasts as long as the program.
 
 ### Text Over Several Lines (`"""`)
 ```kraken

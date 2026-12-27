@@ -165,15 +165,10 @@ pub(super) const NONE_NEEDS_TYPE: &str = "add a type annotation, such as `let x:
 
 /// Where it is written which type a value has to have.
 #[derive(Clone, Copy)]
-pub(super) enum Wanted<'n> {
+pub(super) enum Wanted {
     /// Next to the value, or nowhere.
     Here,
-    Param {
-        name: &'n str,
-        span: Span,
-        /// False for a function of another module, and for a type that comes from a type parameter.
-        can_edit: bool,
-    },
+    Param(Span),
     Return(Span),
 }
 
@@ -539,7 +534,7 @@ impl<'a> FnChecker<'a> {
         let mut found = Diagnostic::error(format!("type mismatch: {types}"), span).with_code("type-mismatch");
         let (place, label) = match wanted {
             Wanted::Here => (Span::default(), String::new()),
-            Wanted::Param { span, .. } => (span, format!("parameter takes `{expected}`")),
+            Wanted::Param(span) => (span, format!("parameter takes `{expected}`")),
             Wanted::Return(span) => (span, format!("return type is `{expected}`")),
         };
         if place != Span::default() {
@@ -606,13 +601,11 @@ impl<'a> FnChecker<'a> {
 
     /// How to turn a value into one of the type that is expected, if there is a short way.
     fn conversion(&self, expected: &Type, actual: &ExprInfo, value: Option<&Expr>, wanted: Wanted) -> Option<String> {
-        if *expected == Type::Str && actual.ty == Type::StrView {
-            let Wanted::Param { name, can_edit, .. } = wanted else {
-                return Some("pass an owned string with `str(...)`".to_string());
-            };
-            let text = value.and_then(Expr::short_text).unwrap_or("...".to_string());
-            let change = if can_edit { format!(", or change `{name}` to `&str`") } else { String::new() };
-            return Some(format!("pass an owned string with `str({text})`{change}"));
+        if let (Type::Optional(wanted), Type::Optional(text)) = (expected, &actual.ty)
+            && (&**wanted, &**text) == (&Type::Str, &Type::StrView)
+        {
+            let text = value.and_then(Expr::text_before_dot).unwrap_or("...".to_string());
+            return Some(format!("the text can be missing, so it isn't copied by itself: `{text}.copy()`"));
         }
         if let Some(help) = self.c_conversion(expected, &actual.ty) {
             return Some(help);
