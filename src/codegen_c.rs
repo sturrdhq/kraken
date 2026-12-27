@@ -512,8 +512,13 @@ struct SccEmitted {
     eq_emitted: HashSet<Type>,
 }
 
-/// More guards than this in one function are one guard together, see `guards_of`.
-const MANY_GUARDS: usize = 32;
+/// With more than this to close in one function, there is one guard for all, see `guards_of`.
+const MANY_TO_CLOSE: usize = 16;
+
+/// Each part that can be moved away on its own counts, because clang writes out the closing of each one.
+fn many_to_close(guards: &[Guard]) -> bool {
+    guards.iter().map(|guard| guard.parts.as_ref().map_or(1, Vec::len)).sum::<usize>() > MANY_TO_CLOSE
+}
 
 /// What the guards of a function need in C.
 #[derive(Default)]
@@ -2927,11 +2932,11 @@ impl<'a> CGenerator<'a> {
         let mut out = Guards::default();
         let body = std::mem::take(&mut self.out);
         let mut together: Vec<&Guard> = Vec::new();
-        if guards.len() > MANY_GUARDS {
+        if many_to_close(guards) {
             let changed = crate::crashes::changed_in_place(f);
             let mut alone = 0;
             for guard in guards {
-                let is_alone = alone < MANY_GUARDS
+                let is_alone = alone < MANY_TO_CLOSE
                     && guard.parts.is_none()
                     && changed.contains(&guard.local)
                     && self.registry.closers(&f.locals[guard.local].ty).is_empty();
@@ -6915,7 +6920,7 @@ impl<'a> CGenerator<'a> {
             loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(&guard.local))
         });
 
-        self.written_first = if guards.len().max(loop_guards.len()) > MANY_GUARDS {
+        self.written_first = if many_to_close(&guards) || many_to_close(&loop_guards) {
             let guarded = guards.iter().chain(&loop_guards).map(|guard| guard.local).collect();
             written_before_read(f, &targeted_bbs, &guarded)
         } else {

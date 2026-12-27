@@ -11,6 +11,10 @@ What comes with the next version. Each branch adds its line here, and the headin
 - After a crash, the message lists the functions that led there, each with file, line and column, in debug and in release: `called by receipt at src/main.kr:21:12`.
 - `sync.spawn(f)` and `sync.spawn_os(f)` give a task, and `task.wait()` gives the result of `f`: `let n = sync.spawn(count).wait()`. If `f` can fail, so does `wait`: `try task.wait()`. `sync.wait_each(tasks)` waits for a whole list and gives all results in order. The type is `sync.Task[int]`, `sync.Task[int fails str]` or, for a function without a result, `sync.Task[void]`. Programs that don't wait are the same machine code as before.
 
+### Faster
+
+- In a program with tasks, functions with many values that have to be closed compile much faster and are smaller. With 100 texts in one function, `clang` needs 1 second instead of 7, and the program has 90 KB of code instead of 344.
+
 ### Repaired
 
 - A `? :` inside of another one, with only calls that give nothing, didn't compile: `a ? f() : b ? g() : h()`.
