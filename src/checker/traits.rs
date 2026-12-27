@@ -659,6 +659,10 @@ impl<'p> ProgramChecker<'p> {
         let i = this.iter().zip(&that).position(|(this, that)| !is_name_of(that, this))?;
         let help = match that.iter().any(|that| is_name_of(that, &this[i])) {
             true => format!("the trait has them in this order: `{}`", that.join(", ")),
+            false if that[i] == format!("_{}", this[i]) => {
+                format!("call it `{0}` in the trait too, or `_{0}` here", this[i])
+            }
+            false if that[i].starts_with('_') => format!("call it `{}`", that[i]),
             false => format!("call it `{0}`, or `_{0}` if nothing uses it", that[i]),
         };
         let message = format!("the trait calls this parameter `{}`", that[i]);
@@ -970,10 +974,18 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Notes that the name at this place means a function of an `impl`.
-    pub(super) fn use_by_trait(&mut self, found: &ByTrait) {
+    /// Notes which function of the type `owner` a use of `name` means: the one that `by_trait` found, or an own one.
+    pub(super) fn use_function(&mut self, owner: &str, name: &Ident, by_trait: &Option<ByTrait>) {
+        match by_trait {
+            Some(found) => self.use_by_trait(owner, found),
+            None => self.note_own_name(owner, name),
+        }
+    }
+
+    fn use_by_trait(&mut self, owner: &str, found: &ByTrait) {
         self.findings.names.insert(found.name.span, found.name.name.clone());
         if let Some(of_trait) = &found.of_limit {
-            self.findings.by_limit.insert(found.name.span, of_trait.clone());
+            self.findings.by_limit.insert(found.name.span, (owner.to_string(), of_trait.clone()));
         }
     }
 }

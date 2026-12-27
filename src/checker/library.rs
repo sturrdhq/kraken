@@ -27,7 +27,7 @@ pub(super) struct InVersion {
 
 /// Stands for the name of a version. There can be very many, and long ones. Two versions with the same number
 /// would only add a call to an error.
-type Number = u64;
+pub(super) type Number = u64;
 
 pub(super) fn number(version: &str) -> Number {
     let mut hasher = DefaultHasher::new();
@@ -69,6 +69,15 @@ impl Calls {
             let into_library = calls.iter().filter(|(_, version)| is_std(version));
             self.by_generic.extend(into_library.map(|(span, version)| (number(version), *span)));
         }
+    }
+
+    /// For each version, the ones that call it.
+    pub(super) fn callers(&self) -> HashMap<Number, Vec<Number>> {
+        let mut found: HashMap<Number, Vec<Number>> = HashMap::new();
+        for (version, caller) in &self.inside {
+            found.entry(*version).or_default().push(*caller);
+        }
+        found
     }
 
     /// Every call of the user that leads to `version`, in the order of the text. All lists have to be sorted.

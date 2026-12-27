@@ -7,8 +7,9 @@
 //! That check also finds out which trait each call in the function means. The versions for the actual types use the
 //! same one, so another function `area` of a type never takes its place.
 
-use super::generics::{Origin, Template, TemplateOrigin, is_about, is_certain};
+use super::generics::{Need, Origin, Template, TemplateOrigin, is_about, is_certain};
 use super::json::{self, Problem, Way};
+use super::own_names::LimitedBody;
 use super::traits::LIMIT_HELP;
 use super::*;
 use crate::names::{is_std, name_in_trait, owner_of_impl};
@@ -54,6 +55,16 @@ const ABOUT_BORROWS: &[&str] = &[
 /// The mistakes that a type which can be copied doesn't have.
 const ABOUT_COPIES: &[&str] =
     &["move-out-of-container", "move-through-pointer", "use-after-conditional-move", "use-after-move"];
+
+/// How deep the types of a version can be nested if it is still checked with the limits of the functions that lead to it.
+const MAX_NESTING_WITHIN: usize = 8;
+/// The same for a function that calls itself with a longer type each time. Another function can start at it, so its first
+/// versions are always checked. Whether a mistake in a later one is found can depend on the order of the functions. That
+/// is no danger: at the latest, it is found when somebody calls the function with an actual type.
+const MAX_NESTING_ENDLESS: usize = 3;
+/// How many versions are checked with the same limits, and 16 more for each function. A program only gets there if many
+/// functions call each other with longer and longer types. A mistake after that is found when somebody calls it.
+const MAX_VERSIONS_WITHIN: usize = 2000;
 
 /// The code for storing a borrow for too long in a type that is only known by its limits.
 pub(super) const STORE_BY_LIMIT: &str = "store-by-limit";
@@ -275,20 +286,27 @@ impl<'p> ProgramChecker<'p> {
         let certain = self.diagnostics.iter().filter(|d| is_certain(d, stand_ins));
         let reported: Vec<Span> = certain.chain(&self.by_limits).map(|d| d.span).collect();
         // By the limits, because each function has the same stand-in for a `T`.
-        let mut known: HashMap<String, HashMap<String, Body>> = HashMap::new();
+        let mut known: HashMap<String, Known> = HashMap::new();
         for (template, called) in all {
             let limited = self.limited_in(&template);
             self.registry.limit(limited);
             let text = |limit: &Limit| format!("{}: {:?}", limit.name, limit.of_trait);
             let mut limits: Vec<String> = self.registry.limits_in(&template).iter().map(text).collect();
             limits.sort();
-            let bodies = known.entry(limits.join(", ")).or_default();
+            let limits = limits.join(", ");
+            let known = known.entry(limits.clone()).or_default();
             for (at, key) in called {
                 if self.over_limit.is_some() {
                     break;
                 }
+                if self.two_names
+                    && let Some(t) = self.templates.functions.get(&template)
+                {
+                    let start = || (limits.clone(), Vec::new());
+                    self.led_to.starts.entry(t.decl.name.span).or_insert_with(start).1.push(key.clone());
+                }
                 self.within = Some(template.clone());
-                let found = self.misfit(&key, bodies, &reported, &mut Vec::new(), &mut HashSet::new());
+                let found = self.misfit(&key, known, &reported);
                 self.within = None;
                 if let Some(found) = found {
                     let error = self.beyond_limits(&template, &key, &found, at);
@@ -296,52 +314,76 @@ impl<'p> ProgramChecker<'p> {
                 }
             }
         }
+        if self.two_names {
+            let of_limits = |known: Known| known.bodies.into_iter().map(|(key, body)| (key, body.led_to)).collect();
+            self.led_to.bodies = known.into_iter().map(|(limits, known)| (limits, of_limits(known))).collect();
+        }
         self.registry.limit(HashSet::new());
         (self.in_types, self.in_versions, self.over_limit) = kept;
     }
 
-    /// The first mistake in the version `key`, or in what it calls, that is one because of the limits around it. `path`
-    /// has the functions on the way there.
-    fn misfit(
-        &mut self,
-        key: &str,
-        bodies: &mut HashMap<String, Body>,
-        reported: &[Span],
-        path: &mut Vec<String>,
-        seen: &mut HashSet<String>,
-    ) -> Option<Diagnostic> {
-        let template = self.registry.written_from.get(key)?.clone();
-        // A function that calls itself with a longer type each time has no end.
-        if path.contains(&template) || !seen.insert(key.to_string()) {
-            return None;
+    /// The first mistake in the version `start`, or in what it calls, that is one because of the limits around it.
+    fn misfit(&mut self, start: &str, known: &mut Known, reported: &[Span]) -> Option<Diagnostic> {
+        let mut seen = HashSet::new();
+        // The versions on the way, and how many of the ones that each calls were looked at.
+        let mut path: Vec<(String, usize)> = Vec::new();
+        let mut next = Some(start.to_string());
+        loop {
+            if let Some(key) = next.take()
+                && !known.right.contains(&key)
+                && !seen.contains(&key)
+            {
+                if !known.bodies.contains_key(&key) {
+                    let template = self.registry.written_from.get(&key).cloned().unwrap_or_default();
+                    known.templates.insert(template.clone());
+                    let is_too_much = known.bodies.len() > MAX_VERSIONS_WITHIN + 16 * known.templates.len();
+                    let body = match known.endless.contains(&template) {
+                        _ if is_too_much => Body::default(),
+                        true => self.check_within(&key, MAX_NESTING_ENDLESS, reported),
+                        false => self.check_within(&key, MAX_NESTING_WITHIN, reported),
+                    };
+                    let is_same = |(key, _): &&(String, usize)| self.registry.written_from.get(key) == Some(&template);
+                    // Once isn't enough: it could go to one deep type and stay there.
+                    if body.is_deep && path.iter().filter(is_same).count() > 1 {
+                        known.endless.insert(template);
+                    }
+                    known.bodies.insert(key.clone(), body);
+                }
+                let has_one = known.bodies[&key].found.is_some().then_some(&key);
+                if let Some(wrong) = known.wrong.get(&key).or(has_one).cloned() {
+                    let on_the_way = path.into_iter().map(|(key, _)| key).chain([key]);
+                    known.wrong.extend(on_the_way.map(|key| (key, wrong.clone())));
+                    return known.bodies[&wrong].found.clone();
+                }
+                seen.insert(key.clone());
+                path.push((key, 0));
+            }
+            let Some((key, looked_at)) = path.last_mut() else { break };
+            next = known.bodies[key.as_str()].led_to.called.get(*looked_at).cloned();
+            *looked_at += 1;
+            if next.is_none() {
+                path.pop();
+            }
         }
-        if !bodies.contains_key(key) {
-            let body = self.check_within(key, &template, reported);
-            bodies.insert(key.to_string(), body);
-        }
-        let Body { found, called } = &bodies[key];
-        if found.is_some() {
-            return found.clone();
-        }
-        let called = called.clone();
-        path.push(template);
-        let found = called.iter().find_map(|key| self.misfit(key, bodies, reported, path, seen));
-        path.pop();
-        found
+        known.right.extend(seen);
+        None
     }
 
     /// Checks the body of the version `key` with the limits of the function that it is called in.
-    fn check_within(&mut self, key: &str, template: &str, reported: &[Span]) -> Body {
-        let Some(v) = self.waiting.remove(key) else { return Body::default() };
+    fn check_within(&mut self, key: &str, max_nesting: usize, reported: &[Span]) -> Body {
+        let Some(template) = self.registry.written_from.get(key) else { return Body::default() };
         let own = self.registry.limits_in(template);
+        let Some(v) = self.waiting.remove(key) else { return Body::default() };
         let is_open = |param: &str| !own.iter().any(|limit| limit.name == param);
         let limited = |name: &str| self.registry.limited.contains(name);
         let gets_one = v.env.iter().any(|(param, ty)| is_open(param) && self.registry.mentions_one_of(ty, &limited));
         // Nobody has to hear twice that a function has a mistake.
         let code = v.decl.span;
         let is_wrong = reported.iter().any(|at| code.start <= at.start && at.end <= code.end);
-        let mut body = Body::default();
-        if gets_one && !is_wrong {
+        // A function that calls itself with a longer type each time has no end.
+        let is_deep = v.env.values().any(|ty| self.registry.nesting(ty) > max_nesting);
+        let mut body = Body { is_deep, ..Body::default() };
+        if gets_one && !is_wrong && !is_deep {
             let before = self.diagnostics.len();
             self.check_function(&v.decl, &v.env);
             let of_types = |name: &&String| {
@@ -355,7 +397,8 @@ impl<'p> ProgramChecker<'p> {
                 is_one && !NOT_ABOUT_LIMITS.contains(&code) && !ABOUT_BORROWS.contains(&code)
             });
             body.found = found.min_by_key(|d| d.span.start);
-            body.called = std::mem::take(&mut self.called).into_iter().map(|(_, key)| key).collect();
+            body.led_to.called = std::mem::take(&mut self.called).into_iter().map(|(_, key)| key).collect();
+            body.led_to.meant = std::mem::take(&mut self.meant);
         }
         self.waiting.insert(key.to_string(), v);
         body
@@ -389,7 +432,7 @@ impl<'p> ProgramChecker<'p> {
         let given = given.first().map_or(short(param), String::as_str);
         let (traits, param) = (listed(&traits), short(param));
         let template = self.registry.written_from.get(key).map_or(key, String::as_str);
-        let name = crate::names::without_impl(short(template)).to_string();
+        let name = shown_name(template);
         let mut words = found.message.split('`').skip(1).step_by(2);
         let used = match found.code.unwrap_or_default() {
             "cannot-apply" | "cannot-compare" => {
@@ -438,6 +481,10 @@ impl<'p> ProgramChecker<'p> {
     /// code that is checked by itself, so there are no limits around them.
     pub(super) fn check_early_types(&mut self) {
         self.impls_known = true;
+        for default in std::mem::take(&mut self.early_defaults) {
+            let found = default.unmet_limit(&self.registry);
+            found.into_iter().for_each(|found| self.report(found));
+        }
         for EarlyType { template, args, at, origin } in std::mem::take(&mut self.early_types) {
             let Some(mut found) = unmet_limit(&self.registry, &template, &args, 0, &[], at) else { continue };
             if let Some(origin) = origin {
@@ -450,13 +497,30 @@ impl<'p> ProgramChecker<'p> {
     }
 }
 
+/// What is known about the versions that functions with the same limits lead to. It doesn't depend on the function that
+/// asks first.
+#[derive(Default)]
+struct Known {
+    bodies: HashMap<String, Body>,
+    /// The versions without a mistake, in themselves and in everything that they lead to.
+    right: HashSet<String>,
+    /// The versions that lead to one with a mistake, and which one that is.
+    wrong: HashMap<String, String>,
+    /// The functions that seem to call themselves with a longer type each time. Nearly every one has no end, so that a
+    /// call of it is an error. Only the first versions are checked once a function is in here.
+    endless: HashSet<String>,
+    /// The functions that the versions in `bodies` come from.
+    templates: HashSet<String>,
+}
+
 /// What the check of a body with the limits around it says.
 #[derive(Default)]
 struct Body {
     /// The first mistake.
     found: Option<Diagnostic>,
-    /// The versions that it calls.
-    called: Vec<String>,
+    led_to: LimitedBody,
+    /// Its types are nested too deep to check it.
+    is_deep: bool,
 }
 
 /// A type such as `Sorted[int]` in a signature or a field.
@@ -501,6 +565,35 @@ fn unmet_limit(
         }
     }
     None
+}
+
+/// The type `str` in `fn made[T: Shape = str]()`.
+pub(super) struct EarlyDefault {
+    pub(super) template: String,
+    pub(super) param: usize,
+    pub(super) ty: Type,
+    pub(super) at: Span,
+}
+
+impl EarlyDefault {
+    /// The error if this type doesn't have a trait that the function needs for it.
+    pub(super) fn unmet_limit(&self, registry: &TypeRegistry) -> Option<Diagnostic> {
+        let own = registry.limits_in(&self.template).iter().filter(|limit| limit.param == self.param);
+        let mut found = own.filter_map(|limit| {
+            let found = lacks_trait(registry, &self.ty, limit.of_trait.as_deref()?, &[], self.at)?;
+            let name = crate::names::without_impl(short(&self.template));
+            Some(found.with_label(limit.at, format!("`{name}` needs it for `{}`", short(&limit.name))))
+        });
+        found.next()
+    }
+}
+
+/// How an error names a function: `plus`, or `Two.area` for a method, also if it stands in an `impl`.
+pub(super) fn shown_name(template: &str) -> String {
+    match template.split_once('.') {
+        Some((owner, name)) => format!("{}.{}", short(owner), short(crate::names::without_impl(name))),
+        None => short(template).to_string(),
+    }
 }
 
 /// The advice to give the type parameter `param` one more limit.
@@ -577,7 +670,56 @@ impl FnChecker<'_> {
         let found = unmet_limit(self.registry, template, args, skip, self.limits, at);
         let fits = found.is_none();
         found.into_iter().for_each(|found| self.report(found));
+        if fits {
+            self.note_impls(template, args, skip, at);
+        }
         fits
+    }
+
+    /// True if there is a limited type parameter in `ty`.
+    fn mentions_limited(&self, ty: &Type) -> bool {
+        let limited = &self.registry.limited;
+        !limited.is_empty() && self.registry.mentions_one_of(ty, &|name| limited.contains(name))
+    }
+
+    /// Notes the functions of the `impl`s that give the types `args` the traits that `template` needs. An `impl` without a
+    /// limit could need more than what a limited type in its type has.
+    fn note_impls(&mut self, template: &str, args: &[Type], skip: usize, at: Span) {
+        let limits = self.registry.limits_in(template).iter().filter(|limit| limit.param >= skip);
+        let needed = limits.filter_map(|limit| Some((args.get(limit.param)?.clone(), limit.of_trait.as_deref()?)));
+        let mut waiting: Vec<(Type, &str)> = needed.collect();
+        while let Some((ty, of_trait)) = waiting.pop() {
+            let registry = self.registry;
+            let Some(owner) = TypeRegistry::owner_name(&ty).filter(|_| self.mentions_limited(&ty)) else { continue };
+            let Some(i) = registry.impl_of(owner, of_trait) else { continue };
+            for stored in i.functions.values() {
+                let template = format!("{}.{stored}", registry.declared_name(owner));
+                let key = format!("{owner}.{stored}");
+                // One with type parameters of its own is checked where it is called.
+                let is_ready = self.templates.functions.get(&template).is_some_and(|t| t.decl.type_params.is_empty());
+                if registry.functions.contains_key(&key) {
+                    self.findings.without_a_call.entry(key).or_insert(at);
+                } else if is_ready && !registry.refused.contains(&key) {
+                    let (owner, origin) = (Some(owner.to_string()), Origin::mention(at));
+                    self.needs.push(Need::Function { template, owner, args: Vec::new(), origin });
+                }
+            }
+            // The `impl` itself can need a trait for the types in the brackets.
+            let args = registry.instances.get(owner).map(|(_, args)| args.as_slice()).unwrap_or_default();
+            waiting.extend(i.limits.iter().filter_map(|(param, of)| Some((args.get(*param)?.clone(), of.as_str()))));
+        }
+    }
+
+    /// Notes the `close` of everything in a value of type `ty` that has a limited type in it. It runs by itself.
+    pub(super) fn note_closing(&mut self, ty: &Type, at: Span) {
+        if self.registry.auto_close.is_empty() || !self.mentions_limited(ty) || !self.closing.insert(ty.clone()) {
+            return;
+        }
+        for name in self.registry.closers(ty) {
+            if self.mentions_limited(&Type::Struct(name.clone())) {
+                self.findings.without_a_call.entry(format!("{name}.close")).or_insert(at);
+            }
+        }
     }
 
     /// The same for a generic function or method. The types of `owner` are checked where that type is written.

@@ -266,6 +266,7 @@ impl<'a> FnChecker<'a> {
         if branches && !info.ty.is_error() && !info.ty.is_never() {
             self.findings.expr_types.insert(expr.span, info.ty.clone());
         }
+        self.note_closing(&info.ty, expr.span);
         if !path_goes_on && matches!(expr.kind, ExprKind::Ident(_) | ExprKind::Field { .. }) {
             self.check_parts_available(&info, expr.span);
         }

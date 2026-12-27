@@ -10,6 +10,8 @@
 use super::*;
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
+use super::limits::EarlyDefault;
+use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
 use super::traits::type_named;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
@@ -156,10 +158,15 @@ pub(super) struct Findings {
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
-    pub(super) by_limit: HashMap<Span, String>,
+    pub(super) by_limit: HashMap<Span, (String, String)>,
     /// The calls of a function that a type parameter has because of a limit, if the `from` of the trait says that the
     /// result points into something, and the variables that it points into.
     pub(super) lent_by_limits: HashSet<Span>,
+    /// The functions that a limited type is given to without a call: a `close`, and the ones of an `impl` that another
+    /// limit asks for. Each has the first place that leads to it.
+    pub(super) without_a_call: HashMap<String, Span>,
+    /// The functions that the type has itself, in a version, although an `impl` gives it others with the same names.
+    pub(super) own_names: Vec<OwnName>,
     /// JSON for types with private fields, in a version whose own module can't see them.
     pub(super) private_in_json: Vec<PrivateInJson>,
 }
@@ -985,9 +992,9 @@ impl<'p> ProgramChecker<'p> {
         }
     }
 
-    /// Reports a default that uses a type parameter, or a type that doesn't exist.
+    /// Reports a default that uses a type parameter, or a type that doesn't exist or doesn't have a trait that it needs.
     pub(super) fn check_type_defaults(&mut self, f: &FnDecl, outer: &[Ident]) {
-        for (_, ty) in &f.type_defaults {
+        for (i, ty) in &f.type_defaults {
             let is_param = |name: &str| f.type_params.iter().chain(outer).any(|p| p.name == name);
             if mentions(ty, &is_param) {
                 let found = Diagnostic::error("a default can't use a type parameter", ty.span)
@@ -995,7 +1002,8 @@ impl<'p> ProgramChecker<'p> {
                     .with_help("write a type that doesn't depend on the call, such as `int`");
                 self.report(found);
             } else {
-                self.resolve_value_type(ty);
+                let (ty, at) = (self.resolve_value_type(ty), ty.span);
+                self.early_defaults.push(EarlyDefault { template: f.key(), param: outer.len() + i, ty, at });
             }
         }
     }
@@ -1247,7 +1255,6 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         self.registry.written_from.insert(key.clone(), template.to_string());
-        let mut env = env;
         if let Some(made) = Made::of(template).filter(|_| !self.alone) {
             self.make_body(made, &mut decl, &mut env);
             self.registry.made.insert(key.clone());
@@ -1472,16 +1479,22 @@ impl<'p> ProgramChecker<'p> {
 
     fn use_findings(&mut self, caller: &str, kind: BodyKind, findings: Findings) {
         if self.alone && !self.registry.limited.is_empty() {
-            self.called = findings.calls.iter().map(|(span, key)| (*span, key.clone())).collect();
-            self.called.sort_by_key(|(span, _)| span.start);
+            let without_a_call = findings.without_a_call.iter().map(|(key, span)| (span, key));
+            let called = findings.calls.iter().chain(without_a_call);
+            self.called = called.map(|(span, key)| (*span, key.clone())).collect();
+            self.called.sort_by(|(a, one), (b, other)| (a.start, one).cmp(&(b.start, other)));
         }
         if self.within.is_some() {
+            if self.two_names {
+                self.meant = findings.by_limit;
+            }
             return;
         }
         if self.alone {
             self.settled_sites.extend(findings.settled_sites);
             self.open_sites.extend(findings.open_sites);
-            self.registry.by_limit.extend(findings.by_limit);
+            let traits = findings.by_limit.into_iter().map(|(at, (_, of_trait))| (at, of_trait));
+            self.registry.by_limit.extend(traits);
             return;
         }
         self.registry.pointer_sites.extend(findings.open_sites);
@@ -1494,6 +1507,7 @@ impl<'p> ProgramChecker<'p> {
                 let called = calls.iter().map(|(_, key)| key).chain(&findings.equals);
                 self.calls.add_inside(caller, called.map(String::as_str));
                 self.calls.add_in_generic(caller, &calls);
+                self.own_names.extend(findings.own_names.into_iter().map(|used| (caller.to_string(), used)));
             }
             BodyKind::Ordinary | BodyKind::Alone => self.calls.add(caller, &calls),
         }
@@ -1521,6 +1535,11 @@ impl<'p> ProgramChecker<'p> {
                 }
                 self.in_versions.append(&mut v.found);
                 let key = v.decl.key();
+                if self.two_names {
+                    let env = v.env.clone();
+                    let version = KnownVersion { declared: v.decl.name.span, env, origin: v.origin };
+                    self.versions_by_number.insert(number(&key), version);
+                }
                 let decl = self.as_version(&v.env, &key, v.origin, |me| me.check_function(&v.decl, &v.env));
                 functions.extend(decl);
             }
@@ -1539,9 +1558,11 @@ impl<'p> ProgramChecker<'p> {
         }
         let (mut given, versions) = given_by_traits(program, functions.drain(ordinary..));
         let mut functions: HashMap<String, FnDecl> = functions.into_iter().map(|f| (f.key(), f)).collect();
-        let (mut found, in_versions) = (std::mem::take(&mut self.diagnostics), std::mem::take(&mut self.in_versions));
+        let mut found = std::mem::take(&mut self.diagnostics);
+        let mut in_versions = std::mem::take(&mut self.in_versions);
         let mut calls = std::mem::take(&mut self.calls);
         found.extend(self.check_private_in_json(program, &mut calls));
+        self.check_own_names(&mut found, &mut in_versions, &calls);
         self.add_version_mistakes(&mut found, in_versions, calls);
         self.diagnostics = found;
         if !self.diagnostics.is_empty() || self.over_limit.is_some() {
@@ -1633,11 +1654,13 @@ impl<'p> ProgramChecker<'p> {
         // Calls have to know which `impl`s for generic types have a mistake.
         let is_actual = |name: &String| !with_borrow.registry.stand_ins.contains(name);
         self.registry.impls = with_borrow.registry.impls.into_iter().filter(|(name, _)| is_actual(name)).collect();
+        self.two_names = self.has_two_with_one_name();
         let mut plain = self.check_alone(false);
         if self.stopped_with(&mut plain) {
             return;
         }
         self.registry.by_limit = std::mem::take(&mut plain.registry.by_limit);
+        self.led_to = std::mem::take(&mut plain.led_to);
         let stand_ins = &plain.registry.stand_ins;
         self.diagnostics.append(&mut with_borrow.in_impls);
         let missing_from = with_borrow.diagnostics.into_iter().filter(lacks_from);
@@ -1672,6 +1695,7 @@ impl<'p> ProgramChecker<'p> {
             written: self.written,
             alone: true,
             impls_known: true,
+            two_names: self.two_names,
             ..ProgramChecker::default()
         };
         let mut types: Vec<(&String, &'p [Ident])> = self
@@ -2588,7 +2612,13 @@ impl<'a> FnChecker<'a> {
             let Some(mut types) = self.written_types(std::slice::from_ref(ty)) else {
                 return false;
             };
-            found.extend(types.pop().map(|ty| (param.clone(), ty)));
+            let Some(ty) = types.pop() else { continue };
+            let template = of.decl.key();
+            let place = EarlyDefault { template, param: of.owner_params.len() + i, ty, at: Span::default() };
+            if place.unmet_limit(self.registry).is_some() {
+                return false;
+            }
+            found.insert(param.clone(), place.ty);
             // An expected type says more than this: in `let b: Box[User] = Box(item: try json.parse(text))`.
             self.guessed = true;
         }
@@ -2882,7 +2912,7 @@ impl<'a> FnChecker<'a> {
                 return Some(ExprInfo::error());
             }
         };
-        by_trait.iter().for_each(|found| self.use_by_trait(found));
+        self.use_function(owner, member, &by_trait);
         let member = match &by_trait {
             Some(found) => &found.name,
             None => member,
