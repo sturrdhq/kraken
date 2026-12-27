@@ -3941,6 +3941,10 @@ impl<'a> FnLowerer<'a> {
     ) -> Option<LocalId> {
         match &expr.kind {
             ExprKind::Format(parts) => Some(self.lower_format(parts, expected)),
+            ExprKind::Literal(text @ Literal::Str(_)) if self.is_quoted_str(expr) => {
+                let view = self.lower_literal(text, false, None);
+                Some(self.lower_own_text(view))
+            }
             ExprKind::Literal(lit) => Some(self.lower_literal(lit, false, expected)),
 
             ExprKind::Ident(name) => {
@@ -4224,6 +4228,19 @@ impl<'a> FnLowerer<'a> {
         view
     }
 
+    /// Whether the checker found that the text in quotes `expr` has to be a `str`: `return "none"`.
+    fn is_quoted_str(&self, expr: &Expr) -> bool {
+        self.registry.expr_types.get(&self.key).is_some_and(|types| types.get(&expr.span) == Some(&Type::Str))
+    }
+
+    /// A `str` of its own with the text of `view`, for `str(view)` and for `"none"` where a `str` is needed.
+    fn lower_own_text(&mut self, view: LocalId) -> LocalId {
+        let dst = self.new_local("_str", Type::Str);
+        self.emit(IrInst::StrFromView { dst, view });
+        self.register_temp(dst);
+        dst
+    }
+
     fn lower_literal(&mut self, lit: &Literal, neg: bool, expected: Option<&Type>) -> LocalId {
         let unwrapped = match expected {
             Some(Type::Optional(inner)) => Some(inner.as_ref()),
@@ -4357,6 +4374,7 @@ impl<'a> FnLowerer<'a> {
             return None;
         }
         match &expr.kind {
+            ExprKind::Literal(Literal::Str(_)) if self.is_quoted_str(expr) => None,
             ExprKind::Literal(lit) => self.eval_scalar_literal(lit, false, expected),
             ExprKind::Unary {
                 op: UnaryOp::Neg,
@@ -5556,10 +5574,7 @@ impl<'a> FnLowerer<'a> {
             } else {
                 v
             };
-            let dst = self.new_local("_str", Type::Str);
-            self.emit(IrInst::StrFromView { dst, view });
-            self.register_temp(dst);
-            return Some(dst);
+            return Some(self.lower_own_text(view));
         }
 
         // Built-in `read_file(path)`

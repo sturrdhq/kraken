@@ -1,0 +1,104 @@
+//! A text in quotes as a `str`: `User(name: "Ada")`, `return "none"`, `names.push("Ada")`.
+//!
+//! `"Ada"` is a `&str` into the program. Where a `str` is needed, it is `str("Ada")`, a text of its own. This only counts
+//! for a text that is written right there, so a copy of a text always shows in the code: a variable with a `&str` still
+//! needs `str(..)`. Where the type isn't known, as in `let x = "Ada"`, and where the text is only read, as in
+//! `name == "Ada"`, it stays a `&str`.
+//!
+//! The checker decides that for each text, and writes down the ones that become a `str` in `Findings::expr_types`. The
+//! IR reads it there, so the two always agree.
+
+use super::*;
+
+/// Whether a text in quotes has to be a `str` to fit the type that is expected of it.
+pub(super) fn wants_str(expected: Option<&Type>) -> bool {
+    expected.is_some_and(|ty| *ty.in_sum() == Type::Str)
+}
+
+/// The texts in quotes that can be the value of an expression. For `yes ? "a" : name`, that is `"a"`, and there are
+/// others.
+#[derive(Default)]
+pub(super) struct Quoted {
+    places: Vec<Span>,
+    others: bool,
+}
+
+impl Quoted {
+    pub(super) fn add(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Literal(Literal::Str(_)) => self.places.push(expr.span),
+            ExprKind::Ternary { then_expr, else_expr, .. } => {
+                self.add(then_expr);
+                self.add(else_expr);
+            }
+            ExprKind::If { then_branch, else_branch, .. } => {
+                self.add_block(then_branch);
+                match else_branch.as_deref() {
+                    Some(ElseBranch::If(nested)) => self.add(nested),
+                    Some(ElseBranch::Block(block)) => self.add_block(block),
+                    None => {}
+                }
+            }
+            ExprKind::When { arms, .. } => arms.iter().for_each(|arm| self.add_block(&arm.body)),
+            ExprKind::Block(block) => self.add_block(block),
+            _ => self.others = true,
+        }
+    }
+
+    /// A block that ends in `return` has no value.
+    pub(super) fn add_block(&mut self, block: &Block) {
+        if let Some(StmtKind::Expr { expr, has_semi: false }) = block.stmts.last().map(|stmt| &stmt.kind) {
+            self.add(expr);
+        }
+    }
+}
+
+/// The type to expect of a value that is only read, as in `name == "Ada"` and `name + "!"`. A text in quotes is read
+/// where it is in the program there, so it isn't told that the other side is a `str`.
+pub(super) fn only_read<'t>(expr: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
+    expected.filter(|_| {
+        let mut found = Quoted::default();
+        if wants_str(expected) {
+            found.add(expr);
+        }
+        found.places.is_empty()
+    })
+}
+
+/// Whether texts in quotes in `expr` decide nothing about a type, because `wanted` has a `str` or `&str` there.
+pub(super) fn quoted_fits(expr: &Expr, wanted: &Type) -> bool {
+    match (&expr.kind, wanted.in_sum()) {
+        (ExprKind::Literal(Literal::Str(_)), ty) => matches!(ty, Type::Str | Type::StrView),
+        (ExprKind::List(items), Type::List(item) | Type::Array(item, _)) => items.iter().all(|e| quoted_fits(e, item)),
+        (ExprKind::Map(entries), Type::Map(k, v)) => entries.iter().all(|(a, b)| quoted_fits(a, k) && quoted_fits(b, v)),
+        _ => false,
+    }
+}
+
+impl<'a> FnChecker<'a> {
+    /// The type of a text in quotes.
+    pub(super) fn check_quoted(&mut self, expected: Option<&Type>, span: Span) -> ExprInfo {
+        if !wants_str(expected) {
+            // It can have been checked with another type before, to find out which version of a function to call.
+            self.findings.expr_types.remove(&span);
+            return ExprInfo::primitive(Type::StrView);
+        }
+        self.findings.expr_types.insert(span, Type::Str);
+        ExprInfo::primitive(Type::Str)
+    }
+
+    /// Makes the texts in quotes from `before` a `str` if the value after them is one, as in `known ? "none" : name` and
+    /// `["none", name]`. `ty` is their type so far. Another `&str` among them doesn't become a `str`, so then they all
+    /// stay as they are.
+    pub(super) fn follow_str(&mut self, ty: &mut Type, next: &Type, before: impl FnOnce(&mut Quoted)) {
+        if *ty != Type::StrView || *next.in_sum() != Type::Str {
+            return;
+        }
+        let mut found = Quoted::default();
+        before(&mut found);
+        if !found.others {
+            self.findings.expr_types.extend(found.places.into_iter().map(|place| (place, Type::Str)));
+            *ty = Type::Str;
+        }
+    }
+}

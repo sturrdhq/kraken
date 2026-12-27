@@ -80,6 +80,8 @@ impl<'a> FnChecker<'a> {
         let mut info = match &expr.kind {
             ExprKind::Format(parts) => self.check_format(parts, expected, expr.span),
 
+            ExprKind::Literal(Literal::Str(_)) => self.check_quoted(expected, expr.span),
+
             ExprKind::Literal(lit) => self.check_literal(lit, false, expected, expr.span),
 
             ExprKind::Ident(name) => {
@@ -191,6 +193,7 @@ impl<'a> FnChecker<'a> {
                 self.skip_spans.pop();
                 self.skip_spans.pop();
                 self.reject_unhandled_fallible(&e.ty, else_expr);
+                self.follow_str(&mut t.ty, &e.ty, |found| found.add(then_expr));
                 self.consume_value(&e, else_expr.span);
                 e.place = None;
                 let after_else = self.snapshot_vars();
@@ -455,9 +458,12 @@ impl<'a> FnChecker<'a> {
         let mut borrows = Vec::new();
         let lock_start = self.held();
 
-        for el in elems {
+        for (i, el) in elems.iter().enumerate() {
             let mut info = self.check_expr(el, inferred_elem.as_ref());
             self.needs_value(&mut info, el);
+            if let Some(et) = inferred_elem.as_mut().filter(|_| exp_elem.is_none()) {
+                self.follow_str(et, &info.ty, |found| elems[..i].iter().for_each(|el| found.add(el)));
+            }
             if let Some(et) = &inferred_elem {
                 self.check_assignable_type(et, &mut info, el.span);
             } else if info.ty.is_error() {
@@ -617,9 +623,12 @@ impl<'a> FnChecker<'a> {
         let mut borrows = Vec::new();
         let lock_start = self.held();
 
-        for (k, v) in entries {
+        for (i, (k, v)) in entries.iter().enumerate() {
             let mut ki = self.check_expr(k, k_ty.as_ref());
             self.needs_value(&mut ki, k);
+            if let Some(kt) = k_ty.as_mut().filter(|_| exp_k.is_none()) {
+                self.follow_str(kt, &ki.ty, |found| entries[..i].iter().for_each(|(k, _)| found.add(k)));
+            }
             if let Some(kt) = &k_ty {
                 self.check_assignable_type(kt, &mut ki, k.span);
             } else if !ki.ty.is_error() && !open {
@@ -634,6 +643,9 @@ impl<'a> FnChecker<'a> {
 
             let mut vi = self.check_expr(v, v_ty.as_ref());
             self.needs_value(&mut vi, v);
+            if let Some(vt) = v_ty.as_mut().filter(|_| exp_v.is_none()) {
+                self.follow_str(vt, &vi.ty, |found| entries[..i].iter().for_each(|(_, v)| found.add(v)));
+            }
             if let Some(vt) = &v_ty {
                 self.check_assignable_type(vt, &mut vi, v.span);
             } else if vi.ty.is_error() {
@@ -774,7 +786,7 @@ impl<'a> FnChecker<'a> {
                 let mutable = op == UnaryOp::RefMut;
                 let mut info = match pointee_expected(inner, expected) {
                     Some(ty) => {
-                        let mut info = self.check_expr_full(inner, Some(ty), true, true);
+                        let mut info = self.check_expr_full(inner, only_read(inner, Some(ty)), true, true);
                         if matches!(&info.ty, Type::Optional(t) if **t == Type::Unknown)
                             && matches!(ty, Type::Optional(_))
                         {
@@ -924,7 +936,7 @@ impl<'a> FnChecker<'a> {
                 | BinaryOp::Shr
         );
         let left_expected = if is_arith_or_bit {
-            expected.map(Type::in_sum)
+            only_read(left, expected.map(Type::in_sum))
         } else if matches!(op, BinaryOp::And | BinaryOp::Or) {
             Some(&Type::Bool)
         } else {
@@ -947,8 +959,8 @@ impl<'a> FnChecker<'a> {
             let l = self.check_expr(left, left_expected);
             let right_expected = match op {
                 BinaryOp::And | BinaryOp::Or => Some(&Type::Bool),
-                _ if !l.ty.is_error() && l.ty != Type::Unknown => Some(&l.ty),
-                _ => left_expected,
+                _ if !l.ty.is_error() && l.ty != Type::Unknown => only_read(right, Some(&l.ty)),
+                _ => only_read(right, left_expected),
             };
             let lock_start = self.held();
             if matches!(
@@ -1116,7 +1128,7 @@ impl<'a> FnChecker<'a> {
         let base_len = snap.len();
         // Condition is finished and sibling `else` branch cannot run while in `then_branch`.
         self.skip_spans.push(span);
-        let (then_info, then_div) = match kept {
+        let (mut then_info, then_div) = match kept {
             None => self.check_block(then_branch, expected, expect_value),
             Some(kept) => {
                 let temps = self.open_temps.clone();
@@ -1175,6 +1187,7 @@ impl<'a> FnChecker<'a> {
         if !expect_value {
             return ExprInfo::void();
         }
+        self.follow_str(&mut then_info.ty, &else_info.ty, |found| found.add_block(then_branch));
         self.merge_branch_expr_infos(then_info, else_info, expected, span)
             .leave_branch(base_len)
     }
@@ -1330,7 +1343,7 @@ impl<'a> FnChecker<'a> {
         let mut arm_states: Vec<(Vec<VarInfo>, bool)> = Vec::new();
         let mut merged_info: Option<ExprInfo> = None;
 
-        for (arm, left) in arms.iter().zip(&leaves) {
+        for (i, (arm, left)) in arms.iter().zip(&leaves).enumerate() {
             self.restore_vars(snap.clone());
             self.push_scope();
             let first_var = self.vars.len();
@@ -1624,7 +1637,11 @@ impl<'a> FnChecker<'a> {
             if expect_value && !arm_div {
                 merged_info = Some(match merged_info {
                     None => arm_info,
-                    Some(prev) => self.merge_branch_expr_infos(prev, arm_info, expected, arm.span),
+                    Some(mut prev) => {
+                        let before = |found: &mut Quoted| arms[..i].iter().for_each(|arm| found.add_block(&arm.body));
+                        self.follow_str(&mut prev.ty, &arm_info.ty, before);
+                        self.merge_branch_expr_infos(prev, arm_info, expected, arm.span)
+                    }
                 });
             }
         }
