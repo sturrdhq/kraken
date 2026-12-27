@@ -881,7 +881,8 @@ int both(int x) { return left(x) + right(x + 1); }
                 let all = binary.functions().unwrap();
                 let pieces = function(&all, "both").pieces.iter();
                 let ends = pieces.filter(|piece| piece.callee == Some("kr_panic_it"));
-                let place = |place: &Place| (place.function.to_string(), place.line);
+                // Without a column, the line is only that of the function.
+                let place = |place: &Place| (place.function.to_string(), if place.col == 0 { 0 } else { place.line });
                 ends.map(|piece| piece.places.iter().map(place).collect::<Vec<_>>()).collect::<Vec<_>>()
             };
             let at = |list: &[(&str, u32)]| list.iter().map(|(name, line)| (name.to_string(), *line)).collect::<Vec<_>>();
