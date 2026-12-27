@@ -116,27 +116,75 @@ fn main() {
 }
 //> the keys of a map cannot be changed: write `for key, value in` to change the values, or loop over a `&`
 
-=== two_names_for_a_list
-fn main() { for i, x in [1, 2] { print(x) } }
-//> only a map loop can take two variables, found `[i64]`
+=== the_number_of_an_item_cannot_change
+fn main() { for i, x in [1, 2] { i += x as usize } }
+//> cannot assign to `i` because it is not mutable
+
+=== the_number_of_an_item_is_a_usize
+fn main() { for i, x in [1, 2] { let n: int = i + x } }
+//> cannot apply `+` to `usize` and `i64`
+
+=== the_list_stays_the_same_with_a_number
+fn main() {
+    let mut xs = [1, 2]
+    for i, x in xs { if i == 0 { xs.push(x) } }
+}
+//> cannot push into `xs` while it is borrowed
+
+=== an_item_with_a_number_only_lives_in_its_list
+fn main() {
+    let mut last = ""
+    for i, x in [str("a")] { if i == 0 { last = x } }
+    print(last)
+}
+//> cannot assign a shorter-lived borrow into `last`
 
 === two_names_for_a_range
 fn main() { for i, x in 0..2 { print(x) } }
-//> only a map loop can take two variables, found `Range[i64]`
+//> a range only gives one number in each round, so its loop has one variable
 
 === two_names_for_text
 fn main() { for i, c in "text" { print(c) } }
-//> only a map loop can take two variables, found `&str`
+//> a loop over text can't count, because it could be the number of the character or its place in bytes: count with a variable of your own
 
-=== two_names_for_an_iterator
+=== two_names_for_an_iterator_with_keys
+struct Entry { key: str, value: int }
+
 struct Count {
     i: int
 
-    fn next(&mut self) -> int? { return none }
+    fn next(&mut self) -> Entry? { return none }
 }
 
-fn main() { for i, x in Count(i: 0) { print(x) } }
-//> only a map loop can take two variables, found `Count`
+fn main() { for k, v in Count(i: 0) { print(k, v) } }
+//> each round gives one `Entry`, with a `key` and a `value`
+
+=== two_names_for_a_generic_iterator_with_keys
+struct Entry[K, V] { key: K, value: V }
+
+struct Count[K, V] {
+    all: [Entry[K, V]]
+
+    fn next(&mut self) -> &Entry[K, V]? { return self.all.get(0) }
+}
+
+fn show[K, V](all: Count[K, V]) { for k, v in all { } }
+
+fn main() { show(Count(all: [Entry(key: 1, value: 2)])) }
+//> each round gives one `&Entry[K, V]`, with a `key` and a `value`
+
+=== an_item_of_an_iterator_with_a_number
+struct Words {
+    all: [str]
+
+    fn next(&mut self) -> &str? { return self.all.get(0) }
+}
+
+fn main() {
+    let mut last = ""
+    for i, x in Words(all: [str("a")]) { if i == 0 { last = x } }
+}
+//> cannot assign a shorter-lived borrow into `last`
 
 === the_same_name_twice
 fn main() { for a, a in ["x": 1] { print(a) } }

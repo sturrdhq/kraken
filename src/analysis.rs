@@ -1472,6 +1472,8 @@ pub struct Analysis {
     /// Each call in a `for` that makes a list of the library, by its name, and the function that gives the
     /// same items one by one.
     pub lists: Vec<(Span, &'static str)>,
+    /// The `i` in each `for i, x in list`, and what has to go so that only `x` is left.
+    pub numbers: HashMap<SymbolId, Span>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
     /// a block are here too, with no value.
     values: Vec<(Span, Ty)>,
@@ -1558,6 +1560,7 @@ impl Analysis {
             filled: walker.filled,
             json_fields: walker.json_fields,
             lists: walker.lists,
+            numbers: walker.numbers,
             values: walker.values,
             globals: walker.globals,
             types: walker.types,
@@ -2025,7 +2028,7 @@ type Place = (SymbolId, Vec<String>);
 /// What a function does with positions in a text, to find the slices that can cut a character in half.
 #[derive(Default)]
 struct Positions {
-    /// What moves by a fixed number of bytes: the `i` in `i += 1`, or in `for i in 0..n`.
+    /// What moves by a fixed number of bytes: the `i` in `i += 1`, in `for i in 0..n` or in `for i, b in text.bytes()`.
     steps: HashSet<Place>,
     /// What each call so far was given, and for `text.byte(i + 1)`, how far after `i` it looked. A call
     /// that gets the text and the position can look at the character there, so what comes after it can
@@ -2274,6 +2277,8 @@ struct Walker {
     held: HashMap<SymbolId, SymbolId>,
     /// Names that can't be left out, because something is written after them or in place of them.
     needed: HashSet<SymbolId>,
+    /// See `Analysis`.
+    numbers: HashMap<SymbolId, Span>,
     /// The `x` in `for x in &mut list`. The compiler doesn't let such a pointer move to another variable.
     cannot_move: HashSet<SymbolId>,
     /// The parameters of each function, without `self`.
@@ -3949,7 +3954,10 @@ impl Walker {
         let id = self.declare_local(binding, Kind::Binding, binding.span, item);
         self.symbols[id].visible = body.span;
         self.needed.insert(id);
-        if matches!(inside, Ty::Range(_)) {
+        if let Some(value) = value.filter(|_| has_number) {
+            self.numbers.insert(id, Span::new(binding.span.start, value.span.start));
+        }
+        if has_number || matches!(inside, Ty::Range(_)) {
             self.positions.steps.insert((id, Vec::new()));
         }
         let is_ascii = self.is_ascii(iter);
@@ -3957,6 +3965,10 @@ impl Walker {
         if let Some(value) = value {
             last = self.declare_local(value, Kind::Binding, value.span, value_ty);
             self.symbols[last].visible = body.span;
+            if has_number {
+                // Without it, the number would be the item.
+                self.needed.insert(last);
+            }
         }
         if is_ascii {
             self.ascii.extend([id, last]);
@@ -6533,6 +6545,11 @@ impl Walker {
                 };
                 self.warn(rule, message, s.span);
                 self.mark_unused();
+                if let Some(&number) = self.numbers.get(&id) {
+                    self.help("leave it out, and the loop only gives the items");
+                    self.fix(format!("Remove `{}`", s.name), true, vec![(number, String::new())]);
+                    continue;
+                }
                 // A trait says which parameters the functions of its `impl`s have.
                 let is_asked_for = s.kind == Kind::Param
                     && s.parent.is_some_and(|id| {
