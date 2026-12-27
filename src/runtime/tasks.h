@@ -668,7 +668,11 @@ KR_UNUSED static uint8_t* kr_stack_get(KrWorker* w) {
  *
  * Saves on the stack what a C function has to keep for its caller, stores where that
  * is, and goes on with another stack in the same way. A new stack looks as if it had
- * stopped just before `kr_task_main`. */
+ * stopped just before `kr_task_main`.
+ *
+ * clang has to think that every variable that other files can see may change here. The
+ * random numbers need that, see `kr_random_moved`. So neither this nor a function that
+ * waits may be `pure` or `const`, and `-flto` isn't possible. */
 
 #if defined(__has_attribute)
 #if __has_attribute(disable_sanitizer_instrumentation)

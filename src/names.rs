@@ -513,6 +513,19 @@ impl Names<'_> {
         format!("{}::{name}", self.project.modules[module].path)
     }
 
+    /// The full name of a function. Such as `random.int`, it can be called like a built-in type, and it is still another
+    /// thing than the type.
+    fn full_fn(&self, module: usize, name: &str) -> String {
+        if module > 0 && is_builtin_type(name) && !is_builtin_function(name) {
+            return format!("{}::{name}", self.project.modules[module].path);
+        }
+        self.full(module, name)
+    }
+
+    fn has_fn(&self, module: usize, name: &str) -> bool {
+        self.items[module].get(name).is_some_and(|item| item.kind == ItemKind::Fn)
+    }
+
     // --- imports ---
 
     fn import(&mut self, import: &Import, module: Option<usize>) {
@@ -624,7 +637,10 @@ impl Names<'_> {
                         .with_help("a `string` can give back any text, such as `return f\"{self.x}\"`"),
                 );
             }
-            Some(found) if found.is_pub => return Some((self.full(module, text), *found)),
+            Some(found) if found.is_pub => {
+                let full = if found.kind == ItemKind::Fn { self.full_fn(module, text) } else { self.full(module, text) };
+                return Some((full, *found));
+            }
             Some(found) => {
                 let kind = found.kind.name();
                 let keyword = match found.kind {
@@ -737,6 +753,12 @@ impl Names<'_> {
                         .with_help("call it from a Kraken function in that file, and use that function here"),
                 );
                 REPORTED.to_string()
+            }
+            // The function `int` of this module. One of the first module isn't meant in another one.
+            None if matches!(place, Place::Call | Place::Value)
+                && (self.has_fn(self.module, name) || self.has_fn(0, name)) =>
+            {
+                self.full_fn(self.module, name)
             }
             None => self.full(self.module, name),
         }
@@ -865,7 +887,7 @@ impl Names<'_> {
             Item::Fn(f) => {
                 self.function(f);
                 let name = &f.name.name;
-                f.name.name = if f.is_c { self.c_full(name) } else { self.full(self.module, name) };
+                f.name.name = if f.is_c { self.c_full(name) } else { self.full_fn(self.module, name) };
             }
             Item::Const(c) => {
                 if let Some(ty) = &mut c.ty {
@@ -1270,7 +1292,11 @@ impl Names<'_> {
                     expr.kind = ExprKind::Ident(full);
                     return;
                 }
-                self.expr(object);
+                // `int.max` belongs to the type, also in a module with a function `int`.
+                let is_type = matches!(&object.kind, ExprKind::Ident(name) if is_builtin_type(name) && !self.is_local(name));
+                if !is_type {
+                    self.expr(object);
+                }
             }
             ExprKind::Index { object, index } => {
                 let brackets = self.brackets_after(object);
@@ -1980,5 +2006,49 @@ pub fn check(ok: bool) { assert(ok) }
 ",
         );
         assert_eq!(found(&root_shadow, &root_shadow.check().2), [""; 0]);
+    }
+
+    /// `random.int`, `random.float` and `random.bool` are called like types.
+    #[test]
+    fn a_function_can_be_called_like_a_built_in_type() {
+        let apart = [
+            // Next to a function of the program, and next to one of another module.
+            "--- main.kr
+import \"std/random\"
+import \"read\"
+fn int(text: &str) -> int { return text.parse_int() else 0 }
+fn main() { print(int(\"5\"), random.int(2, 2), read.bool(\"yes\"), random.bool()) }
+--- read.kr
+pub fn bool(text: &str) -> bool { return text == \"yes\" }
+",
+            // The program has a `random` of its own.
+            "--- main.kr
+import \"random\"
+import \"std/random\" as chance
+fn main() { print(random.int(\"6\"), chance.int(2, 2)) }
+--- random.kr
+pub fn int(text: &str) -> int { return int.max }
+",
+        ];
+        for src in apart {
+            let project = project_in(src);
+            assert_eq!(found(&project, &project.check().2), [""; 0], "{src}");
+        }
+        let elsewhere = project_in(
+            "--- main.kr
+import \"game\"
+fn bool() -> int { return 1 }
+fn main() { print(int(3, 3), float(), bool(), game.dice()) }
+--- game.kr
+import \"std/random\"
+pub fn dice() -> int { return random.int(1, 1) + bool() }
+",
+        );
+        let expected = [
+            "main.kr:3:19 cannot find function `int`",
+            "main.kr:3:30 cannot find function `float`",
+            "game.kr:2:50 cannot find function `bool`",
+        ];
+        assert_eq!(found(&elsewhere, &elsewhere.check().2), expected);
     }
 }

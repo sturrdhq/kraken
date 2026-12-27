@@ -1975,6 +1975,7 @@ mod tests {
             "net",
             "os",
             "path",
+            "random",
             "regex",
             "sqlite",
             "sync",

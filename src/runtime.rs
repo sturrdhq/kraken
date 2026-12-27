@@ -2512,6 +2512,9 @@ pub static KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
 /// Writes the list of functions that led to a crash. A file of its own, which is compiled once and then kept.
 pub static KRAKEN_CALLS_C: &str = include_str!("runtime/calls.c");
 
+/// `std/random`. Needs `KRAKEN_RUNTIME_H` before it.
+pub static KRAKEN_RANDOM_H: &str = include_str!("runtime/random.h");
+
 /// The table of a map. Needs `KRAKEN_RUNTIME_H` before it. Only programs with a map get it.
 pub static KRAKEN_MAP_H: &str = include_str!("runtime/map.h");
 
@@ -2611,6 +2614,7 @@ mod tests {
             for (name, code) in [
                 ("text.h", KRAKEN_TEXT_H),
                 ("map.h", KRAKEN_MAP_H),
+                ("random.h", KRAKEN_RANDOM_H),
                 ("bytes.h", KRAKEN_BYTES_H),
                 ("sys.h", KRAKEN_SYS_H),
                 ("fs.h", KRAKEN_FS_H),

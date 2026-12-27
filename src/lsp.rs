@@ -6167,6 +6167,17 @@ pub(crate) mod tests {
 
     const TYPES: &str = "struct User { name: str, age: int }\nenum Shape { Circle(r: f64), Dot }\n";
 
+    /// `int.max` belongs to the type, and `int(1)` calls the function.
+    #[test]
+    fn a_function_called_like_a_built_in_type_is_not_the_type() {
+        let own = "/// Doubles a number.\nfn int(n: int) -> int { return n * 2 }\n";
+        let on_type = "fn main() { print(in|t.max, u8.max) }";
+        assert_eq!(hover(&format!("{own}{on_type}")), hover(on_type));
+        assert!(!hover(on_type).contains("Doubles"));
+        assert!(hover(&format!("{own}fn main() {{ print(int.max, in|t(1)) }}")).contains("Doubles a number."));
+        assert!(!hover(&own.replace("n: int", "n: i|nt")).contains("Doubles a number."));
+    }
+
     #[test]
     fn positions_count_utf16_units() {
         let doc = read("a\nlet é = \"😀\" x".to_string());

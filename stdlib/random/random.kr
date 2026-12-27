@@ -1,0 +1,174 @@
+/// Random numbers for games, tests and simulations.
+///
+/// Not for passwords, keys and tokens: somebody who knows a few of these numbers can work out the next ones. Use
+/// `os.random_bytes` for those.
+///
+///     let dice = random.int(1, 6)
+///     if random.float() < 0.3 { print("this happens in 3 of 10 runs") }
+///     random.shuffle(&mut cards)
+///     let word = random.pick(&words) else { return }
+///
+/// They are different in each run. A test that needs the same numbers in each run makes a `Random` with a seed, which has
+/// the same functions:
+///
+///     let mut dice = Random.with_seed(42)
+///     print(dice.int(1, 6))
+
+/// Makes random numbers. `Random.with_seed(42)` gives the same ones in each run.
+///
+/// The functions of the module do the same without a `Random`.
+pub struct Random {
+    state: u64
+
+    /// Starts somewhere else in each run, as the functions of the module do.
+    pub fn new() -> Random { return Random(state: next_here()) }
+
+    /// Two with the same seed give the same numbers, on every computer. A new version of Kraken can give other ones.
+    pub fn with_seed(seed: u64) -> Random {
+        // Without the two steps, the first numbers of the seeds 1 and 2 would be close to each other.
+        let mut first = Random(state: seed)
+        first.next()
+        return Random(state: first.next())
+    }
+
+    /// A whole number from `low` to `high`. Both can come up, so `int(1, 6)` is a dice.
+    ///
+    /// It works with every type of whole numbers. If `low` is above `high`, that is a panic.
+    pub fn int[T](&mut self, low: T, high: T) -> T from low, high {
+        return int_from(self, low, high)
+    }
+
+    /// A number from 0 up to 1. It can be 0, but not 1.
+    pub fn float(&mut self) -> float { return to_float(self.next()) }
+
+    /// `true` or `false`, each in half of the cases.
+    pub fn bool(&mut self) -> bool { return to_bool(self.next()) }
+
+    /// Puts the items of a list in a random order.
+    pub fn shuffle[T](&mut self, items: &mut [T]) {
+        for i in 1..items.len() {
+            let other = below(self, i as u64 + 1) as usize
+            // It is always one of the items. clang doesn't know that, but with this line it leaves out the panic of `swap`.
+            if other >= items.len() { return }
+            items.swap(i, other)
+        }
+    }
+
+    /// Gives a list back in a random order: `let cards = dice.shuffled([1, 2, 3])`.
+    pub fn shuffled[T](&mut self, items: [T]) -> [T] from items {
+        let mut items = items
+        self.shuffle(&mut items)
+        return items
+    }
+
+    /// One of the items, or `none` if there are none.
+    pub fn pick[T](&mut self, items: &[T]) -> &T? from items { return pick_from(self, items) }
+}
+
+/// A whole number from `low` to `high`. Both can come up, so `random.int(1, 6)` is a dice.
+///
+/// It works with every type of whole numbers. If `low` is above `high`, that is a panic.
+pub fn int[T](low: T, high: T) -> T {
+    let mut here = Here()
+    return int_from(&mut here, low, high)
+}
+
+/// A number from 0 up to 1. It can be 0, but not 1.
+pub fn float() -> float { return to_float(next_here()) }
+
+/// `true` or `false`, each in half of the cases.
+pub fn bool() -> bool { return to_bool(next_here()) }
+
+/// Puts the items of a list in a random order.
+pub fn shuffle[T](items: &mut [T]) { Random.new().shuffle(items) }
+
+/// Gives a list back in a random order: `let cards = random.shuffled([1, 2, 3])`.
+pub fn shuffled[T](items: [T]) -> [T] {
+    let mut items = items
+    Random.new().shuffle(&mut items)
+    return items
+}
+
+/// One of the items, or `none` if there are none.
+pub fn pick[T](items: &[T]) -> &T? {
+    let mut here = Here()
+    return pick_from(&mut here, items)
+}
+
+/// Where the random bits come from.
+trait Source {
+    fn next(&mut self) -> u64
+}
+
+// This is `wyrand` by Wang Yi, with the numbers of its final version 4.2. All 64 bits are equally good.
+impl Source for Random {
+    fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x2d358dccaa6c78a5)
+        return mixed(self.state)
+    }
+}
+
+/// The numbers of this thread.
+struct Here {}
+
+impl Source for Here {
+    fn next(&mut self) -> u64 { return mixed(step()) }
+}
+
+fn next_here() -> u64 { return mixed(step()) }
+
+/// Changes the state of this thread as `Random.next` does it, and gives it back. The runtime has this function.
+fn step() -> u64 { return 0 }
+
+fn mixed(state: u64) -> u64 {
+    let product = state as u128 * (state ^ 0x8bb84b93962eacc9) as u128
+    return product as u64 ^ (product >> 64) as u64
+}
+
+fn to_float(bits: u64) -> float { return (bits >> 11) as float * (1.0 / 9007199254740992.0) }
+
+fn to_bool(bits: u64) -> bool { return bits >> 63 == 1 }
+
+/// A number from 0 up to `count`, without `count`.
+///
+/// The upper half of `bits * count` is the result. That alone would give some results more often than others, because
+/// 2^64 can't be divided evenly by most counts. So a few of the bits are left out, and then every result has exactly
+/// the same chance. Daniel Lemire found this way. It needs the slow `%` only if the bits are close to those.
+fn below[S: Source](source: &mut S, count: u64) -> u64 {
+    let mut product = source.next() as u128 * count as u128
+    if product as u64 < count {
+        let left_out = 0u64.wrapping_sub(count) % count
+        while product as u64 < left_out { product = source.next() as u128 * count as u128 }
+    }
+    return (product >> 64) as u64
+}
+
+fn pick_from[S: Source, T](source: &mut S, items: &[T]) -> &T? from items {
+    if items.is_empty() { return none }
+    return &items[below(source, items.len() as u64)]
+}
+
+fn int_from[S: Source, T](source: &mut S, low: T, high: T) -> T {
+    assert(low <= high, "`low` is above `high` in `int(low, high)`")
+    if T.max as u128 > u64.max as u128 { return wide_from(source, low, high) }
+    let distance = (high as u64).wrapping_sub(low as u64)
+    // For all numbers of a type, the last bits are the number already.
+    if distance == (T.max as u64).wrapping_sub(T.min as u64) { return source.next() as T }
+    return low.wrapping_add(below(source, distance + 1) as T)
+}
+
+/// The same for `i128` and `u128`.
+fn wide_from[S: Source, T](source: &mut S, low: T, high: T) -> T {
+    let distance = (high as u128).wrapping_sub(low as u128)
+    if distance < u64.max as u128 {
+        return low.wrapping_add(below(source, distance as u64 + 1) as T)
+    }
+    // This takes only as many bits as `distance` has, and other ones if the number is too large. That is less than half
+    // of all numbers.
+    let mut mask = distance
+    for bits in [1u128, 2, 4, 8, 16, 32, 64] { mask |= mask >> bits }
+    while true {
+        let number = (source.next() as u128 << 64 | source.next() as u128) & mask
+        if number <= distance { return low.wrapping_add(number as T) }
+    }
+}

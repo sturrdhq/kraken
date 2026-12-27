@@ -29,7 +29,7 @@ use crate::kept_branches::kept_branches;
 use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
-    KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
+    KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
     KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::span::Span;
@@ -954,6 +954,18 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/sync::") || self.module.functions.iter().any(IrFunction::starts_task)
     }
 
+    /// The part of the runtime for `std/random`, if the program has this module. `before` is what C has to know before it.
+    fn emit_random_runtime(&mut self, before: &str, has_tasks: bool) {
+        if !self.module.functions.iter().any(|f| f.name == RANDOM_STEP) {
+            return;
+        }
+        self.out.push_str(before);
+        if has_tasks {
+            self.out.push_str("#define KR_RANDOM_TASKS 1\n");
+        }
+        self.out.push_str(KRAKEN_RANDOM_H);
+    }
+
     /// The part of the runtime for closures that are kept, if the program has any.
     fn emit_kept_runtime(&mut self, has_tasks: bool) {
         if self.registry.counted.is_empty() {
@@ -1113,6 +1125,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
         self.emit_kept_runtime(uses_sync);
+        self.emit_random_runtime("#define KR_RANDOM_PARTS 1\n", uses_sync);
         self.out.push_str("\n/* Generated Types */\n");
         self.emit_forward_typedefs();
         self.emit_container_headers();
@@ -1204,6 +1217,7 @@ impl<'a> CGenerator<'a> {
         // 3. Globals + non-inline helpers shard (+ radix sort helpers if used)
         self.out
             .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
+        self.emit_random_runtime("#define KR_RANDOM_HERE 1\n", false);
         self.emit_consts();
         self.emit_sharded_non_inline_helper_defs();
         if !radix_sort_fns.is_empty() {
@@ -1367,6 +1381,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(KRAKEN_BYTES_H);
         }
         self.emit_kept_runtime(uses_sync);
+        self.emit_random_runtime("", uses_sync);
         self.out.push_str("\n/* ============================================================================\n");
         self.out.push_str(" * Generated Types\n");
         self.out.push_str(" * ============================================================================ */\n\n");
@@ -10490,7 +10505,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
 
     /// Whether each part of the program could have this function of the library.
     fn needs_no_system_header(&self, f: &IrFunction) -> bool {
-        ["std/collections::", "std/json::"].iter().any(|module| self.template_of(f).starts_with(module))
+        ["std/collections::", "std/json::", RANDOM_STEP].iter().any(|module| self.template_of(f).starts_with(module))
     }
 
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
@@ -10787,6 +10802,8 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 p(0),
                 p(1)
             ),
+
+            RANDOM_STEP => "    return kr_random_step();".to_string(),
 
             // ---- std/clock ----
             "std/clock::now_ms" => "    return kr_time_now_ms();".to_string(),
@@ -12280,6 +12297,9 @@ fn escape(name: &str) -> String {
     }
     out
 }
+
+/// The function of the library that `kr_random_step` stands for.
+const RANDOM_STEP: &str = "std/random::step";
 
 /// The function of `runtime/text.h` that a function of the library stands for.
 fn in_text_h(template: &str) -> Option<&'static str> {
@@ -16522,6 +16542,25 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
                 s.spawn(move || part.iter().for_each(try_all));
             }
         });
+    }
+
+    /// The state for random numbers is only in programs with `std/random`. With tasks, `kr_random_place` looks it up again
+    /// after each wait: otherwise a task that goes on in another thread changes the state of the old thread.
+    #[test]
+    fn random_numbers_of_a_thread_are_looked_up_after_each_wait() {
+        let c_of = |modules: &[&str], body: &str| {
+            let imports: String = modules.iter().map(|module| format!("import \"std/{module}\"\n")).collect();
+            let src = format!("--- main.kr\n{imports}fn main() {{\n {body}\n}}\n");
+            let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+            assert!(errors.is_empty(), "{errors:?}");
+            emit_c(&ir::lower(&program, &registry), &registry)
+        };
+        assert!(!c_of(&[], "print(1)").contains("kr_random_step"));
+        let alone = c_of(&["random"], "print(random.int(1, 6))");
+        assert!(alone.contains("return kr_random_step();") && !alone.contains("#define KR_RANDOM_TASKS 1"));
+        let with_tasks = c_of(&["random", "sync"], "print(random.int(1, 6))\n sync.yield_now()");
+        assert!(with_tasks.contains("return kr_random_step();") && with_tasks.contains("#define KR_RANDOM_TASKS 1"));
+        assert!(KRAKEN_RANDOM_H.contains("KrRandomState* state = kr_random_place(kr_random_moved);"));
     }
 
     /// An own `string` of a type gives back all memory that it takes, also after a crash. So does an error that a `try`
