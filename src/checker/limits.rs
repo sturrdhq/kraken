@@ -12,7 +12,7 @@ use super::json::{self, Problem, Way};
 use super::own_names::LimitedBody;
 use super::traits::LIMIT_HELP;
 use super::*;
-use crate::names::{is_std, name_in_trait, owner_of_impl};
+use crate::names::{is_std, name_in_trait, owner_of_impl, without_impl};
 use crate::types::{CODABLE, HasTrait, ImplDef, Limit};
 use std::sync::Arc;
 
@@ -104,7 +104,10 @@ impl<'p> ProgramChecker<'p> {
             };
             let of_type = self.limits_of(params, limits, 0);
             for f in item.functions() {
-                let own = self.limits_of(&f.type_params, &f.type_limits, params.len());
+                let mut own = self.limits_of(&f.type_params, &f.type_limits, params.len());
+                if let Item::Impl(i) = item {
+                    self.add_limits_of_trait(i, f, &mut own);
+                }
                 let all: Vec<Limit> = of_type.iter().cloned().chain(own).collect();
                 if !all.is_empty() {
                     self.registry.limits.insert(f.key(), all);
@@ -137,6 +140,19 @@ impl<'p> ProgramChecker<'p> {
         let all = self.registry.limits_in(&format!("{of_trait}.{name}")).iter();
         let own = all.filter(|limit| limit.param > 0);
         own.map(|limit| Limit { param: limit.param - 1 + of_owner, ..limit.clone() }).collect()
+    }
+
+    /// Adds the limits that the trait of an `impl` has for its function `f` and that `f` doesn't repeat. A call goes by
+    /// what the trait says, so they count there and in the body.
+    fn add_limits_of_trait(&self, i: &ImplDecl, f: &FnDecl, own: &mut Vec<Limit>) {
+        let Some(of_trait) = i.trait_name() else { return };
+        let of_type = i.type_params.len();
+        for limit in self.limits_for_type(of_trait, without_impl(&f.name.name), of_type) {
+            let Some(param) = f.type_params.get(limit.param - of_type) else { continue };
+            if !own.iter().any(|o| o.param == limit.param && o.of_trait == limit.of_trait) {
+                own.push(Limit { name: param.name.clone(), ..limit });
+            }
+        }
     }
 
     /// Notes the limits of the functions with a body that the type of an `impl` can get from the trait.
@@ -374,6 +390,11 @@ impl<'p> ProgramChecker<'p> {
         let Some(template) = self.registry.written_from.get(key) else { return Body::default() };
         let own = self.registry.limits_in(template);
         let Some(v) = self.waiting.remove(key) else { return Body::default() };
+        if !v.decl.has_body() {
+            // A function of a trait that a limit gives. Each `impl` is checked by itself.
+            self.waiting.insert(key.to_string(), v);
+            return Body::default();
+        }
         let is_open = |param: &str| !own.iter().any(|limit| limit.name == param);
         let limited = |name: &str| self.registry.limited.contains(name);
         let gets_one = v.env.iter().any(|(param, ty)| is_open(param) && self.registry.mentions_one_of(ty, &limited));
@@ -710,13 +731,16 @@ impl FnChecker<'_> {
         }
     }
 
-    /// Notes the `close` of everything in a value of type `ty` that has a limited type in it. It runs by itself.
+    /// Notes the `close` of everything in a value of type `ty` that has a limited type in it. It runs by itself. With
+    /// `two_names`, the other types count too.
     pub(super) fn note_closing(&mut self, ty: &Type, at: Span) {
-        if self.registry.auto_close.is_empty() || !self.mentions_limited(ty) || !self.closing.insert(ty.clone()) {
+        let counts = |ty: &Type| self.two_names || self.mentions_limited(ty);
+        if self.registry.auto_close.is_empty() || !counts(ty) || self.closing.contains(ty) {
             return;
         }
+        self.closing.insert(ty.clone());
         for name in self.registry.closers(ty) {
-            if self.mentions_limited(&Type::Struct(name.clone())) {
+            if self.two_names || self.mentions_limited(&Type::Struct(name.clone())) {
                 self.findings.without_a_call.entry(format!("{name}.close")).or_insert(at);
             }
         }

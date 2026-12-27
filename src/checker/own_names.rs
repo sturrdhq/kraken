@@ -49,24 +49,60 @@ pub(super) struct KnownVersion {
     pub(super) origin: Origin,
 }
 
-impl LedTo {
-    /// True if `start` leads to the place in `used`, and one of its limits says there that this type has the function of
-    /// the trait.
-    fn reaches(&self, start: &KnownVersion, used: &OwnName) -> bool {
-        let Some((limits, called)) = self.starts.get(&start.declared) else { return false };
-        let Some(bodies) = self.bodies.get(limits) else { return false };
-        let (mut seen, mut waiting) = (HashSet::new(), Vec::from_iter(called));
-        while let Some(version) = waiting.pop() {
-            let Some(body) = bodies.get(version).filter(|_| seen.insert(version)) else { continue };
-            if let Some((param, of_trait)) = body.meant.get(&used.at)
-                && *of_trait == used.of_trait
-                && start.env.get(param).and_then(TypeRegistry::owner_name) == Some(&used.owner)
-            {
-                return true;
+/// The same as in `LedTo`, but from each place back to the functions with limits that lead there. A program can have many
+/// such places and long ways to them, so each way is only gone once for each place.
+struct Ways<'a> {
+    /// For each body in `LedTo`, the ones that call it.
+    callers: Vec<Vec<usize>>,
+    /// The bodies that are functions with limits themselves, by where their names are declared.
+    starts: HashMap<usize, Span>,
+    /// The bodies where the name at a place means the function of a trait: with which type parameter, and which trait.
+    meant: HashMap<Span, Vec<(usize, &'a str, &'a str)>>,
+}
+
+impl<'a> Ways<'a> {
+    fn new(led_to: &'a LedTo) -> Self {
+        let all = led_to.bodies.iter().flat_map(|(limits, all)| all.iter().map(move |(key, body)| (limits, key, body)));
+        let ids: HashMap<(&str, &str), usize> =
+            all.clone().enumerate().map(|(id, (limits, key, _))| ((limits.as_str(), key.as_str()), id)).collect();
+        let mut ways = Self { callers: vec![Vec::new(); ids.len()], starts: HashMap::new(), meant: HashMap::new() };
+        for (id, (limits, _, body)) in all.enumerate() {
+            for (at, (param, of_trait)) in &body.meant {
+                ways.meant.entry(*at).or_default().push((id, param, of_trait));
             }
-            waiting.extend(&body.called);
+            ways.add_calls(id, body.called.iter().filter_map(|key| ids.get(&(limits.as_str(), key.as_str()))));
         }
-        false
+        for (declared, (limits, called)) in &led_to.starts {
+            let id = ways.callers.len();
+            ways.callers.push(Vec::new());
+            ways.starts.insert(id, *declared);
+            ways.add_calls(id, called.iter().filter_map(|key| ids.get(&(limits.as_str(), key.as_str()))));
+        }
+        ways
+    }
+
+    fn add_calls<'i>(&mut self, caller: usize, called: impl Iterator<Item = &'i usize>) {
+        called.for_each(|id| self.callers[*id].push(caller));
+    }
+
+    /// The functions with limits that lead to the place `at`, where one of the limits says that its type parameter has
+    /// the function of this trait. They are grouped by this type parameter.
+    fn starts_of(&self, at: Span, of_trait: &str) -> Vec<(&'a str, HashSet<Span>)> {
+        let mut bodies: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (id, param, _) in self.meant.get(&at).into_iter().flatten().filter(|(_, _, of)| *of == of_trait) {
+            bodies.entry(param).or_default().push(*id);
+        }
+        let leading_to = |mut waiting: Vec<usize>| {
+            let (mut seen, mut found) = (vec![false; self.callers.len()], HashSet::new());
+            while let Some(id) = waiting.pop() {
+                if !std::mem::replace(&mut seen[id], true) {
+                    found.extend(self.starts.get(&id));
+                    waiting.extend(&self.callers[id]);
+                }
+            }
+            found
+        };
+        bodies.into_iter().map(|(param, waiting)| (param, leading_to(waiting))).collect()
     }
 }
 
@@ -90,9 +126,20 @@ impl ProgramChecker<'_> {
         if self.own_names.is_empty() {
             return;
         }
-        let callers = calls.callers();
+        let (callers, ways) = (calls.callers(), Ways::new(&self.led_to));
+        let (mut starts, before) = (HashMap::new(), all.len());
         for (version, used) in &self.own_names {
-            let Some(origin) = self.brought_in(number(version), used, &callers) else { continue };
+            let starts =
+                starts.entry((used.at, &used.of_trait)).or_insert_with(|| ways.starts_of(used.at, &used.of_trait));
+            let is_led = |limited: &KnownVersion| {
+                let is_owner =
+                    |param: &str| limited.env.get(param).and_then(TypeRegistry::owner_name) == Some(&used.owner);
+                starts.iter().any(|(param, starts)| starts.contains(&limited.declared) && is_owner(param))
+            };
+            if starts.is_empty() {
+                continue;
+            }
+            let Some(origin) = self.brought_in(number(version), &callers, is_led) else { continue };
             let OwnName { at, name, owner, of_trait, param } = used;
             let (owner, of_trait) = (short(owner), short(of_trait));
             let template = self.registry.written_from.get(version).map_or(version.as_str(), String::as_str);
@@ -110,10 +157,17 @@ impl ProgramChecker<'_> {
                 all.push(found);
             }
         }
+        all[before..].sort_by_key(|found| found.span.start);
     }
 
-    /// The first place that needs a version of a function with limits that leads to `version`, as far from it as possible.
-    fn brought_in(&self, version: Number, used: &OwnName, callers: &HashMap<Number, Vec<Number>>) -> Option<Origin> {
+    /// The first place that needs a version for which `is_led` is true and that leads to `version`, as far from it as
+    /// possible.
+    fn brought_in(
+        &self,
+        version: Number,
+        callers: &HashMap<Number, Vec<Number>>,
+        is_led: impl Fn(&KnownVersion) -> bool,
+    ) -> Option<Origin> {
         let (mut seen, mut waiting) = (HashSet::from([version]), VecDeque::from([version]));
         let mut found = None;
         while let Some(at) = waiting.pop_front() {
@@ -122,7 +176,7 @@ impl ProgramChecker<'_> {
                     continue;
                 }
                 waiting.push_back(caller);
-                if let Some(limited) = self.versions_by_number.get(&caller).filter(|v| self.led_to.reaches(v, used)) {
+                if let Some(limited) = self.versions_by_number.get(&caller).filter(|v| is_led(v)) {
                     found = Some(limited.origin);
                 }
             }

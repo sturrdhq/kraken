@@ -1431,3 +1431,75 @@ fn g[T: Shape](x: &T) { b(x, 3) }
 fn main() {}
 //> main.kr:21:25 `a` uses `size`, which `Shape` doesn't have
 //> main.kr:23:25 `b` uses `size`, which `Shape` doesn't have
+
+=== an_own_function_in_a_close
+--- main.kr
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Dog {
+    n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog {
+    fn name(&self) -> str { return str("dog") }
+}
+
+struct Cat {
+    fn name(&self) -> int { return 9 }
+}
+
+impl Named for Cat {
+    fn name(&self) -> str { return str("cat") }
+}
+
+struct Log[U] {
+    u: U
+
+    // This runs by itself, so no call leads to it.
+    auto fn close(self) { print("closes", self.u.name()) }
+}
+
+struct Pair[U] {
+    logs: [Log[U]]
+}
+
+fn work[T: Named](x: T) { let _log = Log(u: x) }
+
+fn in_a_field[T: Named](x: T) { through(x) }
+
+fn through[U](u: U) { let _pair = Pair(logs: [Log(u: u)]) }
+
+fn main() {
+    work(Dog(n: 7))
+    in_a_field(Cat())
+}
+//> main.kr:41:5 `Log.close` uses the own `name` of `Dog`, not the one of `Named`
+//> main.kr:42:5 `Log.close` uses the own `name` of `Cat`, not the one of `Named`
+
+=== an_impl_function_that_uses_more_than_the_trait_says
+--- main.kr
+trait Sized {
+    fn size(&self) -> int
+}
+
+trait Pack {
+    fn with[X: Sized](&self, x: &X) -> int
+}
+
+struct Bag { n: int }
+
+impl Sized for Bag {
+    fn size(&self) -> int { return self.n }
+}
+
+impl Pack for Bag {
+    fn with[Y](&self, x: &Y) -> int { return x.n + x.size() }
+}
+
+fn main() { print(Bag(n: 1).with(&Bag(n: 2)), Bag(n: 1).with(&3)) }
+//> main.kr:16:48 `Y` has no field `n`
+//> main.kr:19:57 `i64` doesn't have the trait `Sized`

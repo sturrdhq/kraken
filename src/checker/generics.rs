@@ -163,7 +163,8 @@ pub(super) struct Findings {
     /// result points into something, and the variables that it points into.
     pub(super) lent_by_limits: HashSet<Span>,
     /// The functions that a limited type is given to without a call: a `close`, and the ones of an `impl` that another
-    /// limit asks for. Each has the first place that leads to it.
+    /// limit asks for. Each has the first place that leads to it. If a type has two functions with one name, every
+    /// `close` in a version is in here.
     pub(super) without_a_call: HashMap<String, Span>,
     /// The functions that the type has itself, in a version, although an `impl` gives it others with the same names.
     pub(super) own_names: Vec<OwnName>,
@@ -1411,6 +1412,7 @@ impl<'p> ProgramChecker<'p> {
             if let Some(within) = &self.within {
                 checker.limits = self.registry.limits_in(within);
             }
+            checker.two_names = self.two_names && kind == BodyKind::Version && self.registry.limited.is_empty();
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
             if !checker.findings.own_loops.is_empty() {
                 let mut own_loops = OwnLoops(checker.findings.own_loops);
@@ -1504,7 +1506,8 @@ impl<'p> ProgramChecker<'p> {
         calls.sort_by_key(|(span, _)| span.start);
         match kind {
             BodyKind::Version => {
-                let called = calls.iter().map(|(_, key)| key).chain(&findings.equals);
+                let called = calls.iter().map(|(_, key)| key);
+                let called = called.chain(&findings.equals).chain(findings.without_a_call.keys());
                 self.calls.add_inside(caller, called.map(String::as_str));
                 self.calls.add_in_generic(caller, &calls);
                 self.own_names.extend(findings.own_names.into_iter().map(|used| (caller.to_string(), used)));
