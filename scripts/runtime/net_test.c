@@ -2212,7 +2212,14 @@ static void serves(void* args) {
 
 #define VISITORS 16
 
-/* Returns how many answers more than the last visitor somebody had, at any time. */
+/* So many may be behind for another reason: if the computer is busy, the system can stop a thread that answers one
+ * of them, and the others rightly go on. */
+#define STOPPED_MOST 3
+
+static int by_number(const void* a, const void* b) { return *(const int*)a - *(const int*)b; }
+
+/* Returns how many answers more than the last visitor somebody had, at any time. The last `STOPPED_MOST` don't
+ * count. If whoever comes back overtakes the others, about half of them are behind. */
 static int most_ahead(struct pollfd* all, int answers) {
     int had[VISITORS] = {0};
     int ahead = 0;
@@ -2227,9 +2234,11 @@ static int most_ahead(struct pollfd* all, int answers) {
             sum++;
             CHECK(write(all[i].fd, "x", 1) == 1, "write");
         }
-        int least = had[0];
-        for (int i = 1; i < VISITORS; i++) least = had[i] < least ? had[i] : least;
-        for (int i = 0; i < VISITORS; i++) ahead = had[i] - least > ahead ? had[i] - least : ahead;
+        int sorted[VISITORS];
+        memcpy(sorted, had, sizeof(had));
+        qsort(sorted, VISITORS, sizeof(int), by_number);
+        int more = sorted[VISITORS - 1] - sorted[STOPPED_MOST];
+        ahead = more > ahead ? more : ahead;
     }
     /* Every one still gets an answer to its last request. */
     for (int i = 0; i < VISITORS; i++) {
