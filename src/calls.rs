@@ -22,7 +22,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Command;
 
-use crate::names::without_impls;
+use crate::names::{with_shown_paths, without_impls};
 use crate::objects::{self, Binary};
 use crate::parallel_build::Sha256;
 use crate::span::{SourceFile, Span};
@@ -383,7 +383,7 @@ impl Writer<'_> {
 /// The name of a function as a reader knows it: `json.decode` for `json::decode`, and `task 1 in test "far away"` for
 /// `task 1 in test#0`. `test_name` gives the name of a test.
 pub fn shown_name<'a>(name: &str, test_name: impl Fn(usize) -> Option<&'a str>) -> String {
-    let shown = |part: &str| without_impls(part).as_deref().unwrap_or(part).replace("::", ".");
+    let shown = |part: &str| with_shown_paths(without_impls(part).as_deref().unwrap_or(part)).replace("::", ".");
     let mut parts = name.split("test#");
     let mut out = shown(parts.next().unwrap_or_default());
     for part in parts {
