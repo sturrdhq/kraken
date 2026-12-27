@@ -26,9 +26,15 @@ static atomic_bool refuse_threads;
 static int test_pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*run)(void*), void* arg) {
     return refuse_threads ? EAGAIN : pthread_create(t, a, run, arg);
 }
+/* Counts how often a worker sleeps because it is too early for the next new task. */
+static atomic_int naps;
+static int test_nanosleep(const struct timespec* t, struct timespec* rest);
+
 #define pthread_create test_pthread_create
+#define nanosleep test_nanosleep
 #include "sync.h"
 #undef pthread_create
+#undef nanosleep
 
 #define CHECK(ok, what)                                                                  \
     do {                                                                                 \
@@ -37,6 +43,12 @@ static int test_pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*ru
             exit(1);                                                                     \
         }                                                                                \
     } while (0)
+
+static int test_nanosleep(const struct timespec* t, struct timespec* rest) {
+    CHECK(!kr_worker_here()->searching, "nobody relies on a worker that sleeps");
+    atomic_fetch_add(&naps, 1);
+    return nanosleep(t, rest);
+}
 
 #define THREADS 8
 
@@ -1687,6 +1699,64 @@ static void crowd_of_all_kinds(void) {
     for (int i = 0; i < 2; i++) channel_free(c[i]);
 }
 
+static KrChannel* outside_to;
+static atomic_int outside_got;
+
+static void takes_from_outside(void* args) {
+    (void)args;
+    for (int v; kr_channel_take(outside_to, &v, -1) == KR_CHANNEL_OK;) atomic_store(&outside_got, v);
+}
+
+static void sleeps_again_and_again(void* args) {
+    (void)args;
+    for (int i = 1; !atomic_load(&hogs_stop); i++) {
+        kr_task_sleep_ms(1);
+        atomic_store(&outside_got, i);
+    }
+}
+
+static void yields_until_stop(void* args) {
+    (void)args;
+    while (!atomic_load(&hogs_stop)) kr_task_yield();
+}
+
+static void outside_waits_for(int v) {
+    int64_t start = kr_time_timer_ns();
+    while (atomic_load(&outside_got) < v) {
+        CHECK(ms_since(start) < 5000, "whoever is woken from outside has a turn, although others always have one");
+        kr_time_sleep_ms(1);
+    }
+}
+
+/* With one worker, which always has something to do. A thread or the watcher wakes up a task, so that one is not
+ * in the queue of the worker. It has its turn all the same. */
+static void crowd_woken_from_outside(void) {
+    KrChannel* c[2];
+    atomic_store(&hogs_stop, false);
+    atomic_store(&outside_got, 0);
+    outside_to = kr_channel_new(1, sizeof(int));
+    starts_pair(c, 0);
+    kr_spawn(takes_from_outside, NULL, 0);
+    for (int v = 1; v <= 20; v++) {
+        kr_time_sleep_ms(1); /* now it waits */
+        CHECK(kr_channel_send(outside_to, &v, 5000) == KR_CHANNEL_OK, "send");
+        outside_waits_for(v);
+    }
+    kr_channel_close(outside_to);
+    atomic_store(&hogs_stop, true);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    for (int i = 0; i < 2; i++) channel_free(c[i]);
+    channel_free(outside_to);
+
+    atomic_store(&hogs_stop, false);
+    atomic_store(&outside_got, 0);
+    for (int i = 0; i < 3; i++) kr_spawn(yields_until_stop, NULL, 0);
+    kr_spawn(sleeps_again_and_again, NULL, 0);
+    outside_waits_for(20);
+    atomic_store(&hogs_stop, true);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+}
+
 static atomic_bool thread_has_started_one;
 
 /* Starts new tasks all the time, so its worker always has some of its own. */
@@ -1711,6 +1781,7 @@ static void stops_the_other(void* args) {
 static void crowd_begins_later(bool one, bool show) {
     Took stay = {INT_MAX, INT_MAX};
     int end = INT_MAX;
+    int most_naps = 0;
     /* Other programs can only make it slower, so the best round counts. The sanitizers look for other mistakes
      * and are slow, so with them one round is enough. */
 #if defined(KR_TASKS_TSAN) || defined(KR_TASKS_ASAN)
@@ -1719,7 +1790,9 @@ static void crowd_begins_later(bool one, bool show) {
     int rounds = 8;
 #endif
     for (int round = 0; round < rounds; round++) {
+        atomic_store(&naps, 0);
         Took took = crowd_that_stays(4000);
+        if (atomic_load(&naps) > most_naps) most_naps = atomic_load(&naps);
         if (took.us < stay.us) stay.us = took.us;
         if (took.processor_us < stay.processor_us) stay.processor_us = took.processor_us;
         if (end <= 150000 && round >= 4) continue;
@@ -1727,13 +1800,14 @@ static void crowd_begins_later(bool one, bool show) {
         if (us < end) end = us;
     }
     if (show) printf("4000 that stay: %d us, %d of the processor. ", stay.us, stay.processor_us);
+    if (show) printf("%d naps. ", most_naps);
     if (show) printf("20000 that end: %d us\n", end);
     /* One in 10 us, with up to 20 workers. More of them do not take more time for each. */
     size_t workers = atomic_load(&kr_tasks.allowed);
     int right = 30000 / (int)(workers > 20 ? (workers + 19) / 20 : 1);
     CHECK(stay.us >= right, "if none ends, they begin one after the other");
 #if !defined(KR_TASKS_TSAN) && !defined(KR_TASKS_ASAN)
-    CHECK(stay.processor_us <= 150000, "a worker sleeps until the next one may begin");
+    CHECK(stay.processor_us <= 150000 && most_naps >= 10, "a worker sleeps until the next one may begin");
     CHECK(end <= 150000, "if they end at once, nobody waits");
 #endif
     if (one) {
@@ -1753,6 +1827,7 @@ static void crowd_begins_later(bool one, bool show) {
         CHECK(large >= 5, "after a yield, a new one goes first");
         atomic_store(&news_begun, 0);
         crowd_of_all_kinds();
+        crowd_woken_from_outside();
         atomic_store(&hogs_stop, false);
         atomic_store(&other_waits, false);
         atomic_store(&thread_has_started_one, false);
@@ -1854,6 +1929,7 @@ static atomic_int given_waits; /* in this round, it comes to the lock now */
 static atomic_int given_done;
 static atomic_int given_held; /* in this round, the other one has the lock */
 static int given_next;        /* so often it ran before the new tasks */
+static atomic_bool given_over;
 
 static void is_given_the_lock(void* args) {
     (void)args;
@@ -1873,6 +1949,14 @@ static void is_given_a_value(void* args) {
     CHECK(kr_channel_take(given_from, &v, -1) == KR_CHANNEL_OK, "take");
 }
 
+static void is_in_line(void* args) {
+    (void)args;
+    while (!atomic_load(&given_over)) {
+        atomic_fetch_add(&crowd_free, 1);
+        kr_task_yield();
+    }
+}
+
 static void gives_all(void* args) {
     (void)args;
     for (int round = 1; round <= GIVEN_ROUNDS; round++) {
@@ -1887,12 +1971,15 @@ static void gives_all(void* args) {
         kr_mutex_unlock(given_locks[round]);
         while (atomic_load(&given_done) < round) kr_task_sleep_ms(1);
     }
+    atomic_store(&given_over, true);
 }
 
-/* With one worker. Whoever is given the lock runs before the new tasks and before those that others have
- * woken up. If it waits for its turn in between, that is so each time. */
-static void crowd_gives_the_lock(bool show) {
+/* With one worker. Whoever is given the lock runs before the new tasks, before those that others have woken up,
+ * and before `line` others who always wait for their turn. If it waits for its turn in between, that is so each
+ * time. Each lock was used for long once, and that alone does not make it a slow one. */
+static void crowd_gives_the_lock(int line, bool show) {
     given_next = 0;
+    atomic_store(&given_over, false);
     atomic_store(&given_waits, 0);
     atomic_store(&given_done, 0);
     atomic_store(&given_held, 0);
@@ -1900,6 +1987,7 @@ static void crowd_gives_the_lock(bool show) {
     for (int i = 1; i <= GIVEN_ROUNDS; i++) given_locks[i] = kr_mutex_new();
     kr_spawn(gives_all, NULL, 0);
     kr_spawn(is_given_the_lock, NULL, 0);
+    for (int i = 0; i < line; i++) kr_spawn(is_in_line, NULL, 0);
     CHECK(kr_tasks_wait(60000), "all of them end");
     channel_free(given_from);
     for (int i = 1; i <= GIVEN_ROUNDS; i++) kr_mutex_drop(&given_locks[i]);
@@ -1987,7 +2075,8 @@ static void crowd(void) {
         crowd_begins_later(one, show);
         if (one) {
             crowd_woken_in_turn();
-            crowd_gives_the_lock(show);
+            crowd_gives_the_lock(0, show);
+            crowd_gives_the_lock(20, show);
 #if defined(KR_CLEANS_UP)
             crowd_yields_with_lock(show);
 #endif
