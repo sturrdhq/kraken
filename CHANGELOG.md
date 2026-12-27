@@ -31,7 +31,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
-- More wrong programs are refused that take a struct with two `&mut` out of a list, an optional or a map, and store one pointer behind the other. A few correct programs are refused with them: give each struct to the function by value instead of the whole list.
+- More wrong programs are refused that take a struct with two `&mut` out of a list, an optional or a map, and store one pointer behind the other. A few correct programs are refused with them: give each struct to the function by value instead of the whole list. <!-- later -->
 
 ## 0.2.1
 

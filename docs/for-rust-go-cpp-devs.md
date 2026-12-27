@@ -13,6 +13,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `HashMap<K, V>` | `[K: V]` |
 | `Option<T>` | `T?` |
 | `Result<T, E>` and `?` | `-> T fails E` and `try` |
+| `*m.entry(key).or_insert(0) += 1` | [`*m.get_or_insert(key, 0) += 1`](ref-maps.md#get_or_insert) |
 | `x.unwrap_or(0)`, `let Some(x) = y else {}` | `x else 0`, `let x = y else {}` |
 | `match` | `when` |
 | `.clone()` | `.copy()` |

@@ -54,6 +54,7 @@ The language on one page. Every part links to its details.
 | `for i in 0..n { }` | The numbers from 0 to `n - 1` | [Loops](ref-loops.md) |
 | `for x in &xs { }` | Read every item | [Loops](ref-loops.md#for) |
 | `for x in &mut xs { }` | Change every item | [Loops](ref-loops.md#for) |
+| `for i, x in xs { }` | The number of each item, and the item | [Loops](ref-loops.md#count-the-items) |
 | `for k, v in &map { }` | Keys and values | [Loops](ref-loops.md#for) |
 | `while a { }` | As long as `a` is true | [Loops](ref-loops.md#while) |
 
