@@ -658,6 +658,7 @@ impl Loader<'_> {
                 return;
             }
         };
+        let manifest = manifest.for_file(self.project.own_name.is_some());
         match libraries::of(&manifest) {
             Ok((words, libraries)) => (self.project.words, self.project.libraries) = (words, libraries),
             Err((_, problem)) => {

@@ -241,6 +241,49 @@ $ colors run src/a.kr
 $ colors run src/tools/t.kr
 62
 
+=== files_next_to_the_code_of_a_library
+--- colors/kraken.toml
+library colors
+[dependencies]
+util = { path = "../util" }
+--- colors/src/c.kr
+import "util"
+pub struct Color { pub r: int }
+pub fn red() -> Color { return Color(r: util.one() + 30) }
+--- colors/src/names/n.kr
+pub fn of(r: int) -> str { return if r > 0 { str("red") } else { str("black") } }
+--- colors/examples/show.kr
+import "colors"
+import of from "colors/names"
+import "util"
+import "more"
+fn main() { print(colors.red().r, of(1), util.one(), more.two()) }
+--- colors/examples/more/m.kr
+import "colors"
+pub fn two() -> int { return colors.red().r * 2 }
+--- colors/tests/t.kr
+import "colors"
+test "red" { assert(colors.red().r == 31) }
+--- colors/tests/deep/d.kr
+import { Color } from "colors"
+test "color" { assert(Color(r: 2).r == 2) }
+--- util/kraken.toml
+library util
+--- util/src/u.kr
+pub fn one() -> int { return 1 }
+$ colors run examples/show.kr
+31 red 1 62
+$ colors/examples run show.kr
+31 red 1 62
+$ util run ../colors/examples/show.kr
+31 red 1 62
+$ colors check
+ok: src (1 struct, 0 enums, 3 functions)
+$ colors check examples/show.kr
+ok: examples/show.kr (1 struct, 0 enums, 5 functions)
+$ colors lint
+6 files checked, no problems
+
 === a_program_that_shows_the_library
 --- colors/kraken.toml
 library colors

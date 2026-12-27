@@ -44,6 +44,19 @@ pub struct Manifest {
     pub dependencies: Vec<Dependency>,
 }
 
+impl Manifest {
+    /// The project for a file that is in the folder of a library, but not in `src`, such as `examples/show.kr`. It uses the
+    /// library as every program does, by its name. For all other files, it is this project itself.
+    pub fn for_file(mut self, is_in_library: bool) -> Manifest {
+        if self.entry.is_some() || is_in_library {
+            return self;
+        }
+        self.dependencies.push(Dependency { name: self.name.clone(), from: From::Folder(self.root.clone()), span: Span::new(0, 0) });
+        self.entry = Some(PathBuf::new());
+        self
+    }
+}
+
 /// A library in `[dependencies]`.
 #[derive(Debug, Clone)]
 pub struct Dependency {

@@ -867,6 +867,36 @@ library deep
 $ shop run
 ! `colors` is the name of this library itself
 
+=== an_example_of_a_wrong_library
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+extern "C" from "stdlib.h" { fn abs(x: i32) -> i32 }
+pub fn red() -> int { return 1 }
+--- colors/src/x.kr
+fn main() {}
+--- colors/examples/show.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/examples/hidden.kr
+import "colors"
+fn main() { print(colors.blue()) }
+$ colors run examples/show.kr
+! a library can't use C yet
+! src/c.kr:1:1
+
+=== an_example_that_uses_something_private
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+fn blue() -> int { return 1 }
+--- colors/examples/show.kr
+import "colors"
+fn main() { print(colors.blue()) }
+$ colors run examples/show.kr
+! blue
+! private
+
 === a_module_of_the_program
 --- shop/kraken.toml
 program shop

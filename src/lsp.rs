@@ -4360,7 +4360,8 @@ impl Doc {
         }
         // The files of a library start from its own `src`. The ones directly in there are no modules by themselves.
         let folder = path_of(&self.text.uri).and_then(|path| project_folder(&path));
-        let own = folder.and_then(|folder| manifest::load(folder).ok());
+        let is_in_library = self.project.as_ref().is_some_and(|project| project.own_name.is_some());
+        let own = folder.and_then(|folder| Some(manifest::load(folder).ok()?.for_file(is_in_library)));
         let own_is_library = own.as_ref().is_some_and(|own| own.entry.is_none());
         let (words, libraries): (Words, Vec<libraries::Library>) = own.and_then(|own| libraries::of(&own).ok()).unwrap_or_default();
         let (word, rest) = before.split_once('/').unwrap_or((before, ""));
@@ -11078,6 +11079,17 @@ test \"second\" {
         let reply = ask_of(server, uri, ("colors/", "\""), "completion", &[]);
         assert_eq!(labels(reply.get("result").clone()), ["names"]);
         tell_of(server, "didChange", uri, main);
+
+        // An example of the library uses it by its own name.
+        let show = "import \"paint\"\nfn main() { print(paint.red()) }\n";
+        write("paint/examples/show.kr", show);
+        let example = &at("paint/examples/show.kr");
+        let sent = tell_of(server, "didOpen", example, show);
+        let mut about = sent.iter().map(|m| m.get("params")).filter(|p| p.get("uri").as_str() == Some(example));
+        assert!(about.next().is_some_and(|p| p.get("diagnostics").as_arr().is_empty()), "{sent:?}");
+        let reply = ask_of(server, example, ("import \"", "paint"), "completion", &[]);
+        assert_eq!(labels(reply.get("result").clone()), ["std", "paint"]);
+        tell_of(server, "didClose", example, show);
 
         // A mistake in the library is shown where the project names it, and everything is checked again after it.
         let on_the_disk = |server: &mut Server| {
