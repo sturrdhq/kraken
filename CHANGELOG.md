@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+## 0.2.5
+
 - After a crash, the message lists the functions that led there, each with file, line and column, in debug and in release: `called by receipt at src/main.kr:21:12`.
 - `sync.spawn(f)` and `sync.spawn_os(f)` give a task, and `task.wait()` gives the result of `f`: `let n = sync.spawn(count).wait()`. If `f` can fail, so does `wait`: `try task.wait()`. `sync.wait_each(tasks)` waits for a whole list and gives all results in order. The type is `sync.Task[int]`, `sync.Task[int fails str]` or, for a function without a result, `sync.Task[void]`. Programs that don't wait are the same machine code as before.
 
