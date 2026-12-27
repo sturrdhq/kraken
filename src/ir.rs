@@ -1085,14 +1085,25 @@ fn param_names(function: &Expr, count: usize) -> Vec<String> {
     }
 }
 
+/// The second version of a `string` that this function belongs to: itself, or the one around a closure, such as
+/// `closure 1 in User.string$show`.
+fn show_around(f: &IrFunction) -> Option<&str> {
+    let name = f.name.strip_suffix(FOR_C).unwrap_or(&f.name);
+    name.rsplit(" in ").next().filter(|name| name.ends_with(SHOW))
+}
+
 /// Keeps the second version of a `string` only if something shows a value of that type.
 fn keep_used_shows(registry: &TypeRegistry, functions: &mut Vec<IrFunction>, tests: &[IrTest]) {
-    let second = functions.iter().filter(|f| f.name.ends_with(SHOW));
-    let second: HashMap<&str, &IrFunction> = second.map(|f| (f.name.as_str(), f)).collect();
+    let mut second: HashMap<&str, Vec<&IrFunction>> = HashMap::new();
+    for f in functions.iter() {
+        if let Some(name) = show_around(f) {
+            second.entry(name).or_default().push(f);
+        }
+    }
     if second.is_empty() {
         return;
     }
-    let first = functions.iter().filter(|f| !f.name.ends_with(SHOW));
+    let first = functions.iter().filter(|f| show_around(f).is_none());
     let mut waiting: Vec<&IrFunction> = first.chain(tests.iter().map(|t| &t.func)).collect();
     let mut used: HashSet<String> = HashSet::new();
     while let Some(f) = waiting.pop() {
@@ -1100,15 +1111,15 @@ fn keep_used_shows(registry: &TypeRegistry, functions: &mut Vec<IrFunction>, tes
             let IrInst::AddFormat { parts, .. } = inst else { continue };
             for owner in parts.iter().filter_map(IrFormatPart::value).flat_map(|(_, ty)| registry.shown(ty)) {
                 let name = format!("{owner}.{}{SHOW}", registry.own_string(&owner).unwrap_or_default());
-                if let Some(f) = second.get(name.as_str())
+                if let Some(all) = second.get(name.as_str())
                     && used.insert(name)
                 {
-                    waiting.push(f);
+                    waiting.extend(all);
                 }
             }
         }
     }
-    functions.retain(|f| !f.name.ends_with(SHOW) || used.contains(&f.name));
+    functions.retain(|f| show_around(f).is_none_or(|name| used.contains(name)));
 }
 
 /// Verifies structural invariants of an `IrModule` (valid block targets, valid local IDs, non-empty blocks).
@@ -2231,8 +2242,9 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// The second version of a type's own `string`. It adds the parts of `return f"..."` to a text that is there
-    /// already, so that no other text is made. None if that is no better than the first one.
-    fn lower_show(registry: &'a TypeRegistry, decl: &FnDecl) -> Option<IrFunction> {
+    /// already, so that no other text is made. The functions of the closures in it come first. Empty if that is no better
+    /// than the first one.
+    fn lower_show(registry: &'a TypeRegistry, decl: &FnDecl) -> Vec<IrFunction> {
         let mut me = Self::new(registry, decl);
         me.name.push_str(SHOW);
         me.return_type = Type::Void;
@@ -2247,7 +2259,12 @@ impl<'a> FnLowerer<'a> {
         me.lower_fn(decl);
         // What a `close` prints comes before the text, so that one has to be ready first.
         let closes = |local: &IrLocal| !registry.closers(&local.ty).is_empty();
-        (me.adds_directly && !me.locals.iter().any(closes)).then(|| me.finish())
+        if !me.adds_directly || me.locals.iter().any(closes) {
+            return Vec::new();
+        }
+        let mut functions = std::mem::take(&mut me.closures);
+        functions.push(me.finish());
+        functions
     }
 
     /// Makes the empty text that `show` adds to.
