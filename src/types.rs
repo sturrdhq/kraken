@@ -1304,6 +1304,8 @@ pub struct TypeRegistry {
     /// The arms of each `when` with a constant of C in it. Two arms can have the same value, and only the C header
     /// tells which ones, so `c_code::ask` looks for that.
     pub c_arms: Vec<Vec<ConstArm>>,
+    /// Where the values of the C constants come from.
+    pub c_answered: crate::c_code::Answered,
 
     /// Inline value-containment SCC index for every named type (Struct or Enum).
     pub inline_scc_id: HashMap<String, usize>,

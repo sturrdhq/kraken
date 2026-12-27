@@ -11,14 +11,15 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use super::callbacks::{self, Callback};
-use super::{Object, Problem, Settings, Temporary, flags, folder_with};
+use super::{Answered, Kept, Object, Problem, Settings, Temporary, flags, folder_with};
 use crate::ast::{ConstDecl, ExternDecl, FnDecl, Ident, Item, StructDecl, TypeExpr, fmt_type};
 use crate::codegen_c::c_fn_name;
 use crate::modules::{LoadedFile, Project};
 use crate::names::{c_name, without_modules};
+use crate::diagnostics::Failure;
 use crate::parallel_build::clang_not_run;
 use crate::span::{Diagnostic, Span};
-use crate::types::{FloatType, FnSig, IntType, Type, TypeRegistry};
+use crate::types::{ConstVal, FloatType, FnSig, IntType, Type, TypeRegistry};
 
 /// The rules for the comparison. They only count after the headers, which can break them.
 const RULES: &[&str] = &[
@@ -58,6 +59,8 @@ pub struct CConst<'a> {
     pub decl: &'a ConstDecl,
     pub full_name: String,
     pub ty: Type,
+    /// `InC` until clang has said it.
+    pub value: &'a ConstVal,
     pub header: &'a Ident,
 }
 
@@ -74,6 +77,8 @@ struct Function<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Place {
     Header,
+    /// The check that C still says the same as in the answers of clang. The number is that of the question.
+    Same(usize),
     Const(usize),
     Struct(usize),
     Function(usize),
@@ -98,6 +103,8 @@ pub struct Guesses {
     macros: HashSet<usize>,
     /// What the functions look like that C calls: which function gets them, and as which parameter.
     called: HashMap<(usize, usize), CSignature>,
+    /// The answers that depend on the place in the C file, such as `__LINE__`. Nothing can check those.
+    unchecked: HashSet<usize>,
 }
 
 pub struct CError {
@@ -147,8 +154,9 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
             match item {
                 Item::Const(decl) => {
                     let full_name = c_name(at, &decl.name.name);
-                    let ty = registry.consts.get(&full_name)?.ty.clone();
-                    found.consts.push(CConst { decl, full_name, ty, header: &block.header });
+                    let known = registry.consts.get(&full_name)?;
+                    let (ty, value) = (known.ty.clone(), &known.value);
+                    found.consts.push(CConst { decl, full_name, ty, value, header: &block.header });
                 }
                 Item::Struct(s) => found.structs.push(s),
                 Item::Fn(decl) => {
@@ -187,24 +195,49 @@ impl CFile<'_> {
         used.map(|f| (f.decl.name.name.clone(), f.header.name.clone()))
     }
 
-    pub fn build(&self, settings: &Settings) -> Result<PathBuf, Problem> {
+    /// Whether the program needs a C file for it. The constants are only values in the code of Kraken.
+    pub fn has_object(&self) -> bool {
+        !self.functions.is_empty() || !self.structs.is_empty()
+    }
+
+    pub fn build(&self, settings: &Settings, answered: &Answered, release: bool) -> Result<Kept, Problem> {
         let mut flags = flags(settings, Some(&self.folder));
         flags.extend(["-O2", "-Wno-everything", "-ferror-limit=0", "-fno-caret-diagnostics"].map(str::to_string));
+        // For the header, it has to look like the build in which clang gave the answers.
+        if !release && !self.consts.is_empty() {
+            flags.extend(["-U__OPTIMIZE__", "-D__NO_INLINE__=1"].map(str::to_string));
+        }
         let mut guesses = Guesses::default();
         let mut lines = self.lines(&guesses);
         let object = Object::new(&flags, &self.key(&lines.text), None)?;
-        if let Some(path) = object.find() {
-            return Ok(path);
+        if let Some(kept) = object.find() {
+            return Ok(kept);
         }
         // The message about the first guess is the one that fits what is written in Kraken.
         let first_messages = RefCell::new(HashMap::new());
         loop {
             let source = Temporary::new(&lines.text)?;
             let output = match object.make(&flags, &source.0)? {
-                Ok(path) => return Ok(path),
+                Ok(kept) => return Ok(kept),
                 Err(output) => output,
             };
             let errors = read_errors(&output, &source, &lines);
+            let other_answers = errors.iter().filter_map(|error| match error.place {
+                Some(Place::Same(i)) => Some(i),
+                _ => None,
+            });
+            let other_answers: Vec<usize> = other_answers.collect();
+            if !other_answers.is_empty() {
+                if self.has_same_answers(settings, release)? {
+                    guesses.unchecked.extend(other_answers);
+                    lines = self.lines(&guesses);
+                    continue;
+                }
+                answered.forget();
+                let headers: Vec<String> = self.headers.iter().map(|header| format!("\"{}\"", header.name)).collect();
+                let changed = Failure::new("c-header", format!("the constants in {} have changed", headers.join(" or ")));
+                return Err(Problem::Other(changed.with_help("build it again, and Kraken asks clang for the new values")));
+            }
             for error in errors.iter().filter(|error| guesses.can_be_macro(error).is_none()) {
                 first_messages.borrow_mut().entry(error.place).or_insert_with(|| error.message.clone());
             }
@@ -218,8 +251,9 @@ impl CFile<'_> {
     /// Everything in the project that decides what the object is. `text` is the C file with the first guesses. That isn't
     /// enough, because a guess can stand for several types in Kraken. So the whole declarations belong to it, as they are
     /// written, and the types that the names in them mean. And another version of Kraken may check more.
-    fn key(&self, text: &str) -> String {
+    pub fn key(&self, text: &str) -> String {
         let mut key = format!("{}\n{text}\n{}", env!("CARGO_PKG_VERSION"), self.written.join("\n"));
+        self.consts.iter().for_each(|c| write!(key, "\n{:?}", c.ty).unwrap());
         for sig in self.functions.iter().map(|f| f.sig) {
             let params = sig.params.iter().map(|(_, ty, _)| ty);
             params.chain([&sig.return_type]).for_each(|ty| write!(key, "\n{ty:?}").unwrap());
@@ -236,6 +270,11 @@ impl CFile<'_> {
     fn lines(&self, guesses: &Guesses) -> Lines {
         let mut lines = Lines::default();
         self.include(&mut lines);
+        for (i, c) in self.consts.iter().enumerate().filter(|(i, _)| !guesses.unchecked.contains(i)) {
+            if let Some(check) = c.is_same() {
+                lines.add(Some(Place::Same(i)), &format!("_Static_assert({check}, \"the same\");"));
+            }
+        }
         for rule in RULES {
             lines.add(None, &format!("#pragma clang diagnostic error \"-W{rule}\""));
         }

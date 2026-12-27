@@ -1,15 +1,21 @@
 //! Asks clang for what only a C header knows: the values of its constants.
 //!
 //! clang compiles a file with one variable for each question. Its value is the answer, and is read from the object
-//! file, so nothing has to run. This happens in every build, because the answers aren't in the cache yet. With an old
-//! answer, a program would have wrong numbers.
+//! file, so nothing has to run. The cache keeps the answers until a header changes, see `Object`.
+//!
+//! The answers in a program and its small C functions must come from the same headers. Otherwise a program could have
+//! the old number for something that C already counts in another way. So the small functions check each answer again
+//! when clang compiles them, see `Place::Same`, and `build` compares what clang has read for all parts.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 
 use super::compare::{CConst, CError, CFile, Lines, Place, read_errors};
-use super::{Problem, Settings, Temporary, flags, in_parallel, settings_of};
+use super::{Answered, FilesRead, Object, Problem, Settings, Temporary, flags, in_parallel, settings_of};
 use crate::checker::duplicate_arm;
+use crate::json::Json;
 use crate::modules::Project;
 use crate::names::without_modules;
 use crate::parallel_build::{clang_not_run, not_written};
@@ -39,6 +45,15 @@ const JUST: [&str; 2] = ["#define KR_ONE(x) (x)", "#define KR_JUST(x) KR_ONE(x)"
 const OWN_FUNCTION: &str =
     "write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names";
 
+/// What clang has said about the declarations of one file.
+struct Answers {
+    /// Each with its full name.
+    consts: Vec<(String, ConstVal)>,
+    read: FilesRead,
+    /// Where the cache has the list of these files.
+    list: PathBuf,
+}
+
 /// Puts the values of all C constants into `registry`. They can depend on whether this is a `release` build.
 pub fn ask(project: &Project, registry: &mut TypeRegistry, release: bool) -> Result<(), Problem> {
     if registry.consts.values().all(|c| c.value != ConstVal::InC) {
@@ -48,13 +63,16 @@ pub fn ask(project: &Project, registry: &mut TypeRegistry, release: bool) -> Res
     let found = {
         let files = super::compare::files(project, registry, &Default::default());
         let files: Vec<CFile> = files.into_iter().filter(|file| !file.consts.is_empty()).collect();
-        in_parallel(&files, |file| file.ask(&settings, release))
+        in_parallel(&files, |file| file.ask(&settings, release, true))
     };
     let mut mistakes = Vec::new();
+    registry.c_answered = Answered::default();
     for found in found {
         match found {
-            Ok(values) => {
-                for (name, value) in values {
+            Ok(answers) => {
+                registry.c_answered.read.extend(answers.read);
+                registry.c_answered.lists.push(answers.list);
+                for (name, value) in answers.consts {
                     if let Some(known) = registry.consts.get_mut(&name) {
                         known.value = value;
                     }
@@ -108,27 +126,62 @@ fn useless_arms(registry: &TypeRegistry) -> Vec<Diagnostic> {
 }
 
 impl CFile<'_> {
-    /// The value of each constant, by its full name.
-    fn ask(&self, settings: &Settings, release: bool) -> Result<Vec<(String, ConstVal)>, Problem> {
+    /// The answers for the cache.
+    fn to_json(&self, consts: &[(String, ConstVal)]) -> Json {
+        Json::obj([("consts", Json::Arr(consts.iter().map(|(_, value)| to_json(value)).collect()))])
+    }
+
+    /// The same answers again. Nothing if this isn't what `to_json` has written.
+    fn consts_in(&self, kept: &Json) -> Option<Vec<(String, ConstVal)>> {
+        let values = kept.get("consts").as_arr();
+        let consts = self.consts.iter().zip(values).map(|(c, value)| Some((c.full_name.clone(), c.value_in(value)?)));
+        (values.len() == self.consts.len()).then(|| consts.collect())?
+    }
+
+    /// Whether clang, asked now, gives the answers that the program has.
+    pub fn has_same_answers(&self, settings: &Settings, release: bool) -> Result<bool, Problem> {
+        let known: Vec<_> = self.consts.iter().map(|c| (c.full_name.clone(), c.value.clone())).collect();
+        // As text, because NaN isn't equal to itself.
+        Ok(self.to_json(&self.ask(settings, release, false)?.consts).to_string() == self.to_json(&known).to_string())
+    }
+
+    /// The answers from the cache, if they can be `kept` ones, or from clang.
+    fn ask(&self, settings: &Settings, release: bool, kept: bool) -> Result<Answers, Problem> {
         let mut flags = flags(settings, Some(&self.folder));
         // The same level as for the C files of the program, because a header can ask for it.
         let level = if release { "-O2" } else { "-O0" };
         flags.extend(
             [level, "-Wno-everything", "-ferror-limit=0", "-fno-caret-diagnostics", "-fno-lto"].map(str::to_string),
         );
-        let ask = |without: &HashMap<usize, CError>| {
+        let questions = |without: &HashMap<usize, CError>| {
             let mut lines = Lines::default();
             self.include(&mut lines);
             JUST.iter().for_each(|line| lines.add(None, line));
             for (i, c) in self.consts.iter().enumerate().filter(|(i, _)| !without.contains_key(i)) {
                 lines.add(Some(Place::Const(i)), &c.question(i));
             }
-            run(&lines, &flags)
+            lines
         };
         let mut wrong = HashMap::new();
-        let (mut object, errors) = ask(&wrong)?;
+        let lines = questions(&wrong);
+        let cached = Object { end: "json", ..Object::new(&flags, &self.key(&lines.text), None)? };
+        let list = cached.list();
+        if kept
+            && let Some(kept) = cached.find()
+            && let Some(answers) = fs::read_to_string(&kept.path).ok().and_then(|text| Json::parse(&text).ok())
+            && let Some(consts) = self.consts_in(&answers)
+        {
+            return Ok(Answers { consts, read: kept.read, list });
+        }
+
+        let source = Temporary::new(&lines.text)?;
+        let mut object = Vec::new();
         let mut mistakes = Vec::new();
-        if !errors.is_empty() {
+        let made = cached.compile(&flags, &source.0)?;
+        if let Ok(made) = &made {
+            object = read_object(&made.object)?;
+        } else if let Err(output) = &made {
+            let errors = errors_in(output, &source, &lines)?;
             if let Some(error) = errors.iter().find(|error| matches!(error.place, None | Some(Place::Header))) {
                 return Err(Problem::InProgram(vec![self.wrong_header(error)]));
             }
@@ -139,7 +192,7 @@ impl CFile<'_> {
             }
             mistakes = self.wrong_consts(&wrong, &flags)?;
             // The others can have a wrong type, and all mistakes come at once.
-            object = ask(&wrong)?.0;
+            object = run(&questions(&wrong), &flags)?.0;
         }
 
         let mut values = Vec::new();
@@ -157,7 +210,13 @@ impl CFile<'_> {
         if values.len() != self.consts.len() {
             return Err(Problem::from("clang didn't answer what the constants of C are".to_string()));
         }
-        Ok(values)
+        let Ok(made) = made else { return Err(Problem::from("clang gave two different answers".to_string())) };
+        let read = made.read.clone();
+        if made.list.is_some() {
+            fs::write(&made.object.0, self.to_json(&values).to_string()).map_err(|err| not_written(&made.object.0, &err))?;
+            cached.keep(made)?;
+        }
+        Ok(Answers { consts: values, read, list })
     }
 
     /// The constants without an answer, each with its first error. Another question to clang finds out what they are.
@@ -182,7 +241,56 @@ impl CFile<'_> {
     }
 }
 
+fn to_json(value: &ConstVal) -> Json {
+    match value {
+        ConstVal::Bool(value) => Json::Bool(*value),
+        ConstVal::StrView(text) => Json::Str(text.clone()),
+        // A number in JSON can't be every `u64`, or NaN.
+        ConstVal::Int(value, is_negative, _) => Json::Str(format!("{}{value}", if *is_negative { "-" } else { "" })),
+        ConstVal::Float(value, _) => Json::Str(value.to_bits().to_string()),
+        _ => Json::Null,
+    }
+}
+
 impl CConst<'_> {
+    fn value_in(&self, kept: &Json) -> Option<ConstVal> {
+        match (&self.ty, kept) {
+            (Type::Bool, Json::Bool(value)) => Some(ConstVal::Bool(*value)),
+            (Type::StrView, Json::Str(text)) => Some(ConstVal::StrView(text.clone())),
+            (Type::Int(int), Json::Str(text)) => {
+                let value: i128 = text.parse().ok()?;
+                Some(ConstVal::Int(value.unsigned_abs(), value < 0, *int))
+            }
+            (Type::Float(float), Json::Str(bits)) => Some(ConstVal::Float(f64::from_bits(bits.parse().ok()?), *float)),
+            _ => None,
+        }
+    }
+
+    /// The condition in C that is true as long as the constant has this value. Nothing if the value isn't known.
+    pub fn is_same(&self) -> Option<String> {
+        let name = &self.decl.name.name;
+        let whole = |bits: u64, is_negative| format!("(({name}) < 0) == {} && (unsigned long long)({name}) == {bits}ull", u8::from(is_negative));
+        Some(match self.value {
+            ConstVal::Bool(value) => whole(u64::from(*value), false),
+            ConstVal::Int(value, is_negative, _) => {
+                let bits = *value as u64;
+                whole(if *is_negative { bits.wrapping_neg() } else { bits }, *is_negative)
+            }
+            ConstVal::Float(value, _) if value.is_nan() => format!("({name}) != ({name})"),
+            ConstVal::Float(value, _) => {
+                let number = if value.is_infinite() { "__builtin_inf()".to_string() } else { format!("{:e}", value.abs()) };
+                let (sign, is_negative) = if value.is_sign_negative() { ("-", 1) } else { ("", 0) };
+                format!("({name}) == {sign}{number} && (__builtin_copysign(1.0, ({name})) < 0) == {is_negative}")
+            }
+            ConstVal::StrView(text) => {
+                let letters: String = text.bytes().map(|byte| format!("\\{byte:03o}")).collect();
+                let size = text.len() + 1;
+                format!("sizeof({name}) == {size} && !__builtin_memcmp({name}, \"{letters}\", {size})")
+            }
+            _ => return None,
+        })
+    }
+
     /// The C variable with everything about this constant.
     fn question(&self, i: usize) -> String {
         let name = &self.decl.name.name;
@@ -330,17 +438,21 @@ fn run(lines: &Lines, flags: &[String]) -> Result<(Vec<u8>, Vec<CError>), String
     clang.args(flags).args(["-fno-color-diagnostics", "-c"]).arg(&source.0).arg("-o").arg(&object.0);
     let output = clang.output().map_err(|err| clang_not_run(&err))?;
     if output.status.success() {
-        let object = std::fs::read(&object.0).map_err(|err| not_written(&object.0, &err))?;
-        return Ok((object, Vec::new()));
+        return Ok((read_object(&object)?, Vec::new()));
     }
-    let errors = read_errors(&String::from_utf8_lossy(&output.stderr), &source, lines);
+    Ok((Vec::new(), errors_in(&String::from_utf8_lossy(&output.stderr), &source, lines)?))
+}
+
+fn read_object(object: &Temporary) -> Result<Vec<u8>, String> {
+    fs::read(&object.0).map_err(|err| not_written(&object.0, &err))
+}
+
+fn errors_in(output: &str, source: &Temporary, lines: &Lines) -> Result<Vec<CError>, String> {
+    let errors = read_errors(output, source, lines);
     if errors.is_empty() {
-        return Err(format!(
-            "clang couldn't read the C headers:\n{}",
-            String::from_utf8_lossy(&output.stderr).trim_end()
-        ));
+        return Err(format!("clang couldn't read the C headers:\n{}", output.trim_end()));
     }
-    Ok((Vec::new(), errors))
+    Ok(errors)
 }
 
 /// The answers in an object file, each with the number of its question. What comes after an answer is still behind it.
