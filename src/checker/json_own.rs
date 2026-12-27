@@ -193,10 +193,13 @@ impl<'p> ProgramChecker<'p> {
                 form
             }
             (Way::Read, LIST_OF | OBJECT_OF, _) | (Way::Write, ITEMS | MEMBERS, _) => {
-                let (this, that) = if way == Way::Read { ("decode", "`Items` and `Members`") } else { ("encode", "`ListOf` and `ObjectOf`") };
-                let found = Diagnostic::error(format!("`{this}` can't use a `{}`", short(&name.name)), ty.span)
+                let (this, that) = match way {
+                    Way::Read => ("`decode` can't take", "it can take `Items` or `Members`"),
+                    Way::Write => ("`encode` can't give", "it can give `ListOf` or `ObjectOf`"),
+                };
+                let found = Diagnostic::error(format!("{this} `{}`", short(&name.name)), ty.span)
                     .with_code("own-json")
-                    .with_help(format!("{that} are for `{this}`"));
+                    .with_help(that);
                 self.report(found);
                 None
             }
@@ -246,15 +249,9 @@ impl<'p> ProgramChecker<'p> {
                     if start > 0 || circle.iter().any(|name| known.contains(&(found.way, name))) {
                         break;
                     }
-                    let (name, does) = if found.way == Way::Write { (ENCODE, "gives") } else { (DECODE, "takes") };
-                    let message = match circle {
-                        [_] => format!("`{name}` of `{}` {does} a `{0}` again", found.owner),
-                        _ => {
-                            let rest = circle[1..].iter().map(|other| format!("a `{other}`"));
-                            let rest = rest.collect::<Vec<_>>().join(", which is ");
-                            format!("`{}` is {rest}, which is a `{0}` again", found.owner)
-                        }
-                    };
+                    let does = if found.way == Way::Write { "written as" } else { "read from" };
+                    let rest: String = circle[1..].iter().map(|other| format!("`{other}`, which is {does} ")).collect();
+                    let message = format!("`{}` is {does} {rest}`{0}` again", found.owner);
                     let at = match found.way {
                         Way::Write => found.f.return_type.as_ref().map_or(found.f.name.span, |ty| ty.span),
                         Way::Read => found.f.params[0].ty.span,
@@ -364,6 +361,10 @@ fn wrong_decode(f: &FnDecl, i: &ImplDecl) -> Option<(&'static str, Span)> {
     };
     if matches!(param.ty.kind, TypeKind::Ref { .. }) && !is_view(&param.ty) {
         return Some(("`decode` takes the value itself, so there is no `&` before its type", param.ty.span));
+    }
+    // Often it only looks at the text, and then nothing has to be copied for it.
+    if param.ty.item_name() == Some("str") {
+        return Some(("`decode` takes a text as `&str`", param.ty.span));
     }
     let Some(result) = &f.return_type else {
         return Some(("`decode` has to give a `TYPE`", f.name.span));

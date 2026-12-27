@@ -22,6 +22,10 @@ struct Flag<'p> {
 impl<'p> ProgramChecker<'p> {
     /// Notes what every `impl Codable` says about its fields, and reports what can't be right.
     pub(super) fn read_json_fields(&mut self, program: &'p Program) {
+        if program.items.iter().any(|item| matches!(item, Item::Impl(i) if i.trait_name() == Some(CODABLE))) {
+            let structs = program.items.iter().filter_map(|item| if let Item::Struct(s) = item { Some(s) } else { None });
+            self.registry.can_be_empty = structs.filter(|s| has_empty(s)).map(|s| s.name.name.clone()).collect();
+        }
         for item in &program.items {
             let Item::Impl(i) = item else {
                 continue;
@@ -120,7 +124,7 @@ impl<'p> ProgramChecker<'p> {
                 }
             };
             let flags: Vec<Flag> = items.iter().filter_map(|item| self.flag_in(item)).collect();
-            let one = self.field_with(&flags, field, &s.type_params);
+            let one = self.field_with(&flags, field, &s.type_params, module);
             if let (Some(text), Some(at)) = (&one.name, flags.iter().find_map(|flag| flag.text)) {
                 debug_assert_eq!(text, at.0);
                 names.push((name, at.0, at.1));
@@ -166,7 +170,7 @@ impl<'p> ProgramChecker<'p> {
     }
 
     /// Puts the flags of one field together, and reports those that do nothing.
-    fn field_with(&mut self, flags: &[Flag], field: &Field, params: &[Ident]) -> JsonField {
+    fn field_with(&mut self, flags: &[Flag], field: &Field, params: &[Ident], module: &str) -> JsonField {
         let has = |name: &str| flags.iter().any(|flag| flag.name == name);
         let name = &field.name.name;
         for (i, flag) in flags.iter().enumerate() {
@@ -176,7 +180,7 @@ impl<'p> ProgramChecker<'p> {
                 "OmitNone" if !can_be_none(&field.ty, params) => format!("`{name}` is never `none`"),
                 "OmitNone" if has("Omit") => format!("`{name}` is never written, because of `Omit`"),
                 "OmitNone" if has("OmitEmpty") => "`OmitEmpty` leaves out `none` too".to_string(),
-                "OmitEmpty" if !can_be_empty(&field.ty, params) => format!("`{name}` is never empty"),
+                "OmitEmpty" if !self.can_be_empty(&field.ty, params, module) => format!("`{name}` is never empty"),
                 _ => continue,
             };
             let mut found = Diagnostic::error(format!("this `{}` does nothing", flag.name), flag.at)
@@ -184,7 +188,9 @@ impl<'p> ProgramChecker<'p> {
                 .with_primary_label(why)
                 .with_label(field.name.span, "the field is here");
             if flag.name == "OmitEmpty" && !is_twice {
-                found = found.with_note("only an optional, a text, a list, a map and a `Json` can be empty: 0 and `false` are always written");
+                found = found
+                    .with_note("only an optional, a text, a list, a map and a `Json` can be empty: 0 and `false` are always written")
+                    .with_note("a struct can be empty if it has `fn new()` without parameters, and `fn is_empty(&self) -> bool`");
             }
             self.report(found);
         }
@@ -193,6 +199,19 @@ impl<'p> ProgramChecker<'p> {
             omit: has("Omit"),
             omit_none: has("OmitNone"),
             omit_empty: has("OmitEmpty"),
+        }
+    }
+
+    /// True if a value of this type can be empty, as `json::can_be_empty` says it for each type that stands for `T`.
+    fn can_be_empty(&self, ty: &TypeExpr, params: &[Ident], module: &str) -> bool {
+        match &ty.kind {
+            TypeKind::Optional(_) | TypeKind::List(_) | TypeKind::Map(..) => true,
+            TypeKind::Ref { inner, .. } => self.can_be_empty(inner, params, module),
+            TypeKind::Named(name) if name == "str" || name == super::json::JSON || is_param(ty, params) => true,
+            _ => ty.item_name().is_some_and(|name| {
+                let is_hidden = |f: &str| module_of(name) != module && self.registry.private.contains_key(&format!("{name}.{f}"));
+                self.registry.can_be_empty.contains(name) && !is_hidden("new") && !is_hidden("is_empty")
+            }),
         }
     }
 
@@ -220,17 +239,19 @@ fn is_param(ty: &TypeExpr, params: &[Ident]) -> bool {
     matches!(&ty.kind, TypeKind::Named(name) if params.iter().any(|param| param.name == *name))
 }
 
-/// True if a value of this type can be empty, as `json::can_be_empty` says it for each type that stands for `T`.
-fn can_be_empty(ty: &TypeExpr, params: &[Ident]) -> bool {
-    match &ty.kind {
-        TypeKind::Optional(_) | TypeKind::List(_) | TypeKind::Map(..) => true,
-        TypeKind::Ref { inner, .. } => can_be_empty(inner, params),
-        TypeKind::Named(name) => name == "str" || name == super::json::JSON || is_param(ty, params),
-        _ => false,
-    }
+/// True for a struct with a `new()` that makes an empty one, and an `is_empty()`.
+fn has_empty(s: &StructDecl) -> bool {
+    let function = |name: &str| s.methods.iter().find(|f| f.name.name == name && f.error_type.is_none() && f.type_params.is_empty());
+    let is_struct = |ty: &TypeExpr| ty.item_name() == Some(&s.name.name);
+    let gives = |f: &FnDecl, is_right: &dyn Fn(&TypeExpr) -> bool| f.return_type.as_ref().is_some_and(is_right);
+    function("new").is_some_and(|f| f.params.is_empty() && gives(f, &is_struct))
+        && function("is_empty").is_some_and(|f| {
+            let is_pointer = matches!(f.params.as_slice(), [this] if matches!(this.ty.kind, TypeKind::Ref { mutable: false, .. }));
+            f.has_self && is_pointer && gives(f, &|ty| ty.item_name() == Some("bool"))
+        })
 }
 
-/// The same for `none` and `json::can_be_none`.
+/// True if a value of this type can be `none`, as `json::can_be_none` says it for each type that stands for `T`.
 fn can_be_none(ty: &TypeExpr, params: &[Ident]) -> bool {
     match &ty.kind {
         TypeKind::Optional(_) => true,

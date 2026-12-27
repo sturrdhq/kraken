@@ -140,7 +140,7 @@ fn members<'r>(registry: &'r TypeRegistry, name: &str) -> Vec<Member<'r>> {
     let member = |(field, ty, at): &'r (String, Type, Span)| {
         let one = said.and_then(|said| said.fields.get(field));
         let leave_out = match one {
-            Some(one) if one.omit_empty && can_be_empty(ty) => LeaveOut::IfEmpty,
+            Some(one) if one.omit_empty && can_be_empty(registry, ty) => LeaveOut::IfEmpty,
             Some(one) if one.omit_none && can_be_none(ty) => LeaveOut::IfNone,
             _ => LeaveOut::Never,
         };
@@ -151,10 +151,11 @@ fn members<'r>(registry: &'r TypeRegistry, name: &str) -> Vec<Member<'r>> {
 }
 
 /// True for the types where `OmitEmpty` leaves out some values.
-fn can_be_empty(ty: &Type) -> bool {
+fn can_be_empty(registry: &TypeRegistry, ty: &Type) -> bool {
     match ty {
         Type::Str | Type::StrView | Type::List(_) | Type::Map(..) | Type::Optional(_) => true,
-        Type::Ref { inner, .. } => can_be_empty(inner),
+        Type::Ref { inner, .. } => can_be_empty(registry, inner),
+        Type::Struct(name) => registry.can_be_empty.contains(registry.declared_name(name)),
         _ => is_json(ty),
     }
 }
@@ -277,12 +278,13 @@ impl Problem {
     }
 }
 
-/// What the traits `Codable`, `Encodable` and `Decodable` are about.
+/// What the traits `Codable`, `Encodable` and `Decodable` are about. Nothing for every other trait.
 pub(super) fn ways_of(of_trait: &str) -> &'static [Way] {
     match of_trait {
         ENCODABLE => &[Way::Write],
         DECODABLE => &[Way::Read],
-        _ => &[Way::Read, Way::Write],
+        CODABLE => &[Way::Read, Way::Write],
+        _ => &[],
     }
 }
 
@@ -294,6 +296,12 @@ pub(crate) fn is_codable(registry: &TypeRegistry, ty: &Type, of_trait: &str, her
         None if registry.mentions_stand_in(ty) => HasTrait::Open,
         None => HasTrait::Yes,
     }
+}
+
+/// True if the traits `known` say together what `of_trait` says: `Codable` is `Encodable` and `Decodable`.
+pub(crate) fn has_halves(known: &[&str], of_trait: &str) -> bool {
+    let ways = ways_of(of_trait);
+    !ways.is_empty() && ways.iter().all(|way| known.iter().any(|name| ways_of(name).contains(way)))
 }
 
 /// Finds the first type in `ty` that JSON has nothing for. `here` are the limits of the code around it.
@@ -308,7 +316,12 @@ pub(super) fn problem(registry: &TypeRegistry, ty: &Type, way: Way, here: &[Limi
         None => (format!("{why}, so it can't be {does}"), None),
     };
     let help = match &search.param {
-        Some(Type::Struct(param)) => Some(super::limits::one_more(param, CODABLE, here)),
+        Some(Type::Struct(param)) => {
+            // `Codable` is the one to know. With the other half there already, only this one is missing.
+            let (half, other) = if way == Way::Read { (DECODABLE, ENCODABLE) } else { (ENCODABLE, DECODABLE) };
+            let has_other = here.iter().any(|limit| limit.name == *param && limit.of_trait.as_deref() == Some(other));
+            Some(super::limits::one_more(param, if has_other { half } else { CODABLE }, here))
+        }
         _ => help.map(str::to_string),
     };
     Some(Problem { message, label, help, param: search.param })
@@ -355,7 +368,8 @@ impl Search<'_> {
             Type::Enum(name) if name == JSON => None,
             Type::Struct(name) | Type::Enum(name) => {
                 if self.registry.stand_ins.contains(name) {
-                    if let HasTrait::No { inner, .. } = self.registry.has_trait(ty, CODABLE, self.here) {
+                    let half = if is_read { DECODABLE } else { ENCODABLE };
+                    if let HasTrait::No { inner, .. } = self.registry.has_trait(ty, half, self.here) {
                         self.param = Some(inner);
                         return Some((format!("no limit says that a `{ty}` has JSON"), None));
                     }
@@ -1064,9 +1078,10 @@ impl<'r> Code<'r> {
         }
         self.line("if parser.err_code != 0u8 { return none }");
         let mut parts = Vec::new();
-        for (i, Member { field, ty, .. }) in fields.iter().enumerate() {
+        for (i, Member { field, ty, leave_out, .. }) in fields.iter().enumerate() {
             if empty(ty).is_none() {
-                self.line(&format!("let g{i} = f{i} else {{ return none }}"));
+                let missing = if *leave_out == LeaveOut::IfEmpty { format!("{}.new()", self.ty(ty)) } else { "{ return none }".to_string() };
+                self.line(&format!("let g{i} = f{i} else {missing}"));
                 parts.push(format!("{field}: g{i}"));
             } else {
                 parts.push(format!("{field}: f{i}"));
@@ -1355,7 +1370,7 @@ impl<'r> Code<'r> {
                 _ => break,
             }
         }
-        if member.leave_out == LeaveOut::IfEmpty && can_be_empty(ty) {
+        if member.leave_out == LeaveOut::IfEmpty && can_be_empty(self.registry, ty) {
             let is_empty = if is_json(ty) { format!("is_blank(&{place})") } else { format!("{place}.is_empty()") };
             self.line(&format!("if !{is_empty} {{"));
             open += 1;

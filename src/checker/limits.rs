@@ -8,11 +8,11 @@
 //! same one, so another function `area` of a type never takes its place.
 
 use super::generics::{Origin, Template, is_about, is_certain};
-use super::json::{self, Problem, Way};
+use super::json::{self, Problem};
 use super::traits::LIMIT_HELP;
 use super::*;
 use crate::names::{IN_MODULE, is_std};
-use crate::types::{CODABLE, HasTrait, ImplDef, Limit};
+use crate::types::{HasTrait, ImplDef, Limit};
 use std::sync::Arc;
 
 /// The codes of mistakes that say nothing about the limits, although the message has a `T` in it: every type can be
@@ -456,8 +456,8 @@ pub(super) fn lacks_trait(
     }
     let name = short(&needs);
     let is_param = matches!(&inner, Type::Struct(param) if registry.stand_ins.contains(param));
-    if needs == CODABLE && !is_param && !matches!(inner, Type::Ref { .. } | Type::StrView) {
-        let why = [Way::Read, Way::Write].into_iter().find_map(|way| json::problem(registry, &inner, way, here));
+    if !is_param && !matches!(inner, Type::Ref { .. } | Type::StrView) {
+        let why = json::ways_of(&needs).iter().find_map(|way| json::problem(registry, &inner, *way, here));
         if let Some(Problem { message, label, help, .. }) = why {
             found = found.with_note(message).with_some_help(help);
             return Some(match label {

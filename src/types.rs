@@ -1148,6 +1148,9 @@ pub struct TypeRegistry {
     pub json_fields: HashMap<String, JsonFields>,
     /// The types with their own `encode` or `decode`, by the name that they are declared with.
     pub own_json: HashMap<String, OwnJson>,
+    /// The structs with a `new()` and an `is_empty()`, by the name that they are declared with. `OmitEmpty` can be used for
+    /// them. Empty in a program without an `impl Codable`.
+    pub can_be_empty: HashSet<String>,
     /// Where the name of each struct, enum and trait is declared, also of generic ones.
     pub type_places: HashMap<String, Span>,
     /// The structs with an `auto fn close(self)`, by the name they are declared with.
@@ -2767,7 +2770,8 @@ impl TypeRegistry {
             Type::Struct(name) if self.stand_ins.contains(name) => {
                 let mut own = here.iter().filter(|limit| limit.name == *name).peekable();
                 let is_open = own.peek().is_none() || own.clone().any(|limit| limit.of_trait.is_none());
-                return match own.any(|limit| limit.of_trait.as_deref() == Some(of_trait)) {
+                let known: Vec<&str> = own.filter_map(|limit| limit.of_trait.as_deref()).collect();
+                return match known.contains(&of_trait) || crate::checker::has_halves(&known, of_trait) {
                     true => HasTrait::Yes,
                     false if is_open => HasTrait::Open,
                     false => no(),
