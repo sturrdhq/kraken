@@ -102,6 +102,41 @@ fn c_code_that_only_the_manifest_names() {
 colors  nothing outside of the program
 ";
     assert_eq!(project.list(), want);
+    for file in ["src/main.kr", "src/colors/c.kr", "./src/../src/colors/c.kr"] {
+        assert_eq!(project.reach(&[file]), (Some(0), want.to_string(), String::new()), "{file}");
+    }
+    // With a mistake there, C code could be missing in the list.
+    let right = format!("{}\n{c}", MANIFEST.1);
+    for (toml, mistake) in [
+        (right.replace("[c]", "colour = 3\n[c]"), "error: unknown key `colour`"),
+        (right.replace("other.c", "nope.c"), "nope.c"),
+    ] {
+        fs::write(project.0.join("kraken.toml"), toml).expect("writes the file");
+        for args in [&[][..], &["src/main.kr"], &["src/colors/c.kr"]] {
+            let (code, list, mistakes) = project.reach(args);
+            assert_eq!((code, list.as_str()), (Some(1), ""), "{args:?}");
+            assert!(mistakes.contains(mistake), "{args:?}: {mistakes}");
+        }
+    }
+}
+
+/// Another `main.kr` in a project is a program of its own, and so is an example. The C code of the project belongs to them
+/// too.
+#[test]
+fn another_program_in_the_project() {
+    let project = Project::with(&[
+        ("kraken.toml", &format!("{}\n[c]\nlink = [\"z\"]\n", MANIFEST.1)),
+        ("src/main.kr", "fn main() {}\n"),
+        ("src/tool/main.kr", "import \"help\"\nfn main() { help.go() }\n"),
+        ("src/tool/help/h.kr", "import \"std/fs\"\npub fn go() { let _ = fs.exists }\n"),
+    ]);
+    let want = "main  files and C code
+  files: help, in src/tool/main.kr:2:18
+  C code: the library z, in kraken.toml:7:9
+help  files
+  files: std/fs, in src/tool/help/h.kr:2:26
+";
+    assert_eq!(project.reach(&["src/tool/main.kr"]), (Some(0), want.to_string(), String::new()));
 }
 
 /// Such a name could delete lines of the list in the terminal, or add some.

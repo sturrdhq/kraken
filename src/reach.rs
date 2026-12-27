@@ -88,6 +88,11 @@ pub struct List {
 /// What a function, or a type with its functions, does outside of the program, if the runtime has the code for it. The
 /// bodies in the file of such a module are only there for the checker, so nothing can be found in them. A test compares
 /// this with the functions of the system that the code really calls.
+///
+/// If a later Kraken finds more in a library than the one that wrote `kraken.lock`, each project with this library stops
+/// until somebody allows it. So for what is there already, this and `by_itself` may only find more in a version such as
+/// 0.5.0, and not in 0.4.1, and `CHANGELOG.md` says it. The one exception is a hole through which a library reaches
+/// something without the question. That is repaired at once, and `CHANGELOG.md` says that too.
 fn by_runtime(module: &str, item: &str) -> Option<Kind> {
     match (module, item) {
         // It only puts quotes around a text.
@@ -243,7 +248,8 @@ pub fn lists(project: &Project, items: &[Named], c: &Settings) -> Vec<List> {
             add(*part, Kind::C, &header, block.header.span.start, false);
         }
     }
-    // This code is a part of the program too, even if no `extern "C"` block names it. A library can't have any.
+    // This code is a part of the program too, even if no `extern "C"` block names it, so it belongs to the module that was
+    // opened. A library can't have any.
     if let Some(list) = lists.first_mut().filter(|list| !matches!(list.part, Part::Library(_))) {
         let entries = c.entries.iter().map(|(through, place)| (through.clone(), Some(place.clone())));
         let kind = Kind::C;
@@ -732,7 +738,8 @@ mod tests {
             ("std/c::read_text", Kind::C),
             // Somebody who has one can read it.
             ("std/fs::File", Kind::Files),
-            // It is only of use for a connection.
+            // They are only of use for a connection.
+            ("std/net::Sending", Kind::Network),
             ("std/tls::Trust", Kind::Network),
         ];
         let is_public = |name: &str| {

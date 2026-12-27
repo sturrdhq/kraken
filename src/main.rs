@@ -585,28 +585,33 @@ fn run_check(args: &[String]) {
 /// Shows what each module of a program, and each library, can reach outside of it. A library that is opened itself is
 /// one part, as in a program that uses it.
 fn run_reach(args: &[String]) {
-    let path = match args {
-        [] => {
-            let project = open_project("reach", ErrorFormat::Human);
-            project.entry.clone().or_else(|| libraries::first_file(&project)).unwrap_or_default()
-        }
-        _ => PathBuf::from(only_file("reach", args)),
+    let given = (!args.is_empty()).then(|| PathBuf::from(only_file("reach", args)));
+    // A list with a gap is no list, so a mistake in `kraken.toml` ends this.
+    let manifest = match &given {
+        None => Some(open_project("reach", ErrorFormat::Human)),
+        Some(path) => manifest::root_of(path)
+            .map(|root| manifest::load(root).unwrap_or_else(|problem| stop_at(&problem, ErrorFormat::Human))),
     };
-    let root = manifest::root_of(&path);
     // In a project, every file counts. A single program can lie next to others that have nothing to do with it.
-    let load = if root.is_some() { modules::load_all } else { modules::load };
-    let project = match load(&path, &modules::Unsaved::new()) {
+    let load = if manifest.is_some() { modules::load_all } else { modules::load };
+    let open = |path: &Path| match load(path, &modules::Unsaved::new()) {
         Ok(project) => project,
         Err(err) => stop(Failure::unreadable(&path.display().to_string(), &err)),
+    };
+    let has = |project: &modules::Project, file: &Path| {
+        file.canonicalize().is_ok_and(|file| project.files.iter().any(|f| f.path.canonicalize().is_ok_and(|path| path == file)))
+    };
+    let start = manifest.as_ref().and_then(|manifest| manifest.entry.clone().or_else(|| libraries::first_file(manifest)));
+    // The list is the same for every file of a project. An example or another `main.kr` in it is a program of its own.
+    let project = match (start.map(|start| open(&start)), &given) {
+        (Some(project), None) => project,
+        (Some(project), Some(given)) if has(&project, given) => project,
+        (_, given) => open(given.as_deref().unwrap_or(Path::new(""))),
     };
     if let Some(problem) = &project.library_problem {
         stop_at(problem, ErrorFormat::Human);
     }
-    let settings = match root.map(manifest::load) {
-        Some(Ok(manifest)) => manifest.c,
-        // `kraken build` explains what is wrong in it. Without it, a header is shown as one of the system.
-        _ => c_code::Settings::default(),
-    };
+    let settings = manifest.map(|manifest| manifest.c).unwrap_or_default();
     match reach::of(&project, &settings) {
         Ok(lists) => print!("{}", reach::render(&lists, &project)),
         Err(mistakes) => {
