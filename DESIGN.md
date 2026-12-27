@@ -803,10 +803,50 @@ Three ways to handle a call that can fail:
    ```kraken
    let b = area(&s) else 0.0
    ```
-3. **Propagate upward** (inside a function whose signature also `fails` with a compatible error type):
+3. **Propagate upward** (inside a function whose signature also `fails`):
    ```kraken
    let c = try area(&s)
    ```
+
+#### `try` with another type of error
+
+If the function fails with the same type, `try` gives the error on as it is. Otherwise there are two ways, and nothing has to be written at the `try`:
+
+```kraken
+import "std/json"
+import "std/toml"
+
+fn load(text: &str) -> [int] fails str {
+    return try json.parse(text)              // fails with: [1]: expected a number, found true (line 1, column 5)
+}
+
+enum AppError {
+    Json(json.ParseError)
+    Toml(toml.ParseError)
+}
+
+impl From[json.ParseError] for AppError {
+    fn from(error: json.ParseError) -> Self { return AppError.Json(error) }
+}
+
+impl From[toml.ParseError] for AppError {
+    fn from(error: toml.ParseError) -> Self { return AppError.Toml(error) }
+}
+
+fn start(data: &str, settings: &str) -> [int] fails AppError {
+    let _ = try toml.parse(settings)         // AppError.Toml
+    return try json.parse(data)              // AppError.Json
+}
+```
+
+- **In a function with `fails str`, `try` takes a `&str` and every error whose type has an `impl Debug`,** and fails with the text that `print` shows for it. All errors of the library have one. A type without one is refused, because its text would be something like `Late(minutes: 5)`: the message says which `impl` to write, and `else err { fail f"{err}" }` takes that text anyway.
+- **In a function with an own type of error, `impl From[X] for AppError` says how it is made out of an `X`.** This is the only trait that a type can have several times, once for each type in the brackets. `X` can also be `&str`, `str` or `int`. An `int` and an `i64` are the same type.
+- **There is no chain.** An error that can become a `B`, which can become a `C`, doesn't become a `C`.
+- **It costs nothing while nothing fails.** The code for the good way is the same as with one type of error. The code that turns an error into its text is there once for each type, and not at each `try`.
+- **`AppError.from(error)` can be called too,** such as in an `else err { ... }` that also prints the error. The type of the argument says which one it is.
+- **In generic code,** `fn load[E: From[ParseError]](..) -> int fails E` lets the caller say what the error becomes. With a limit such as `E: Debug`, a `try` in a function with `fails str` is an error, because every type has that one.
+- **What `from` gives back can't point into the error.** An `impl From[&str]` has to make a text of its own with `str(error)`.
+- `From` can't be written for `str`, numbers, lists and so on, and not for the type itself. An own trait can't have type parameters yet.
 
 **`main` can fail with text:** `fn main() fails str`. The program then writes `error: ` and the text to the error output, and ends with code 1. So `main` can use `try`, too.
 
@@ -842,7 +882,7 @@ kraken panic: list index out of bounds: index 5, len 2
   - In release, a line can have no place, or it is only `...`. `clang` can make one call out of two that are the same, and then nobody knows which of them it was. With `...`, they were in different functions, and one or more can be missing there. Two panics never become one, so the first line always has its function and its place.
   - While nothing panics, it costs no time. The program has a table with the places of the calls and about 3 KB of code to read it.
 - **Before the message**, everything that the program has printed comes out.
-- **In a task** (`sync.spawn`, `sync.spawn_os` or `park`), only that task ends. Everything it owns closes, from the innermost function outwards. All other tasks go on. This is safe, because no other task can reach what the task owns. `wait_all` counts the task as ended.
+- **In a task** (`sync.spawn`, `sync.spawn_os` or `park`), only that task ends. Everything it owns closes, from the innermost function outwards. All other tasks go on. This is safe, because no other task can reach what the task owns. `wait_all` counts the task as ended. If another task waits for its result with `task.wait()`, there is none, so that is a panic too.
 - **The whole program ends**, and nothing closes, if the panic is in `main` outside of any task and of `catch_panic`, while the task holds a `Mutex`, or in a `close` that runs by itself. The same happens if there is no memory left or the stack is full. The value in a `Mutex` could be half changed, and a list could be half closed.
 - **To go on after a panic**, call the function with `sync.catch_panic(f, value) -> R?`. It gives the result of `f(value)`, or `none` after a panic. If `f` has no result, it gives a `bool` instead: `true` if there was no panic. Everything that `f` owned closes, as in a task. The value can't have a `&mut` in it, because what is behind it could be half changed. `std/http` answers with `500` in this way.
 - **The exit code** isn't 0 if there was any panic, also if the program went on to its end.

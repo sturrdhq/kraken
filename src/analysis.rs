@@ -889,7 +889,7 @@ impl Ty {
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
             // It has no parts and no methods, so its name is enough.
-            TypeKind::CPtr { .. } => Ty::Named(fmt_type(ty)),
+            TypeKind::CPtr { .. } | TypeKind::Fails { .. } => Ty::Named(fmt_type(ty)),
             TypeKind::Optional(inner) => Ty::Opt(Box::new(Ty::from_expr(inner))),
             TypeKind::Fn(f) => {
                 let param = |p: &FnTypeParam| {
@@ -2816,6 +2816,7 @@ impl Walker {
             self.symbols[of_self].limits = vec![id];
             // Nobody has to use it.
             self.symbols[of_self].reads = 1;
+            self.declare_type_params(&t.type_params, &TypeLimits::default(), t.span, id);
             for f in &t.functions {
                 let function = self.declare_function(f, id, &t.name.name);
                 self.symbols[function].is_pub = true;
@@ -2876,9 +2877,11 @@ impl Walker {
         }
         let ty = self.ty(&decl.ty);
         let owner = ty.fill(&types).to_string();
+        let mut written = Vec::new();
         for f in &decl.functions {
             let result = self.fn_result(f);
             let id = self.add(&f.name, Kind::Method, f.span, result);
+            written.push(id);
             self.check_case(id, false);
             self.declare_type_params(&f.type_params, &f.type_limits, f.span, id);
             self.describe_fn(id, f, &format!("{owner}.{}", f.name.name));
@@ -2909,12 +2912,17 @@ impl Walker {
                 let s = &self.symbols[id];
                 s.name == *name && s.kind == Kind::Method && s.of_trait == of
             };
+            // A type can have more than one `impl From`, so the functions of this one come first.
+            let here = written
+                .iter()
+                .find(|&&id| self.symbols[id].name == *name)
+                .copied();
             let all = match parent {
                 Some(parent) => Some(&self.symbols[parent].children),
                 None => built_in_name(&ty).and_then(|name| self.built_in.get(name)),
             };
             let find = |of| all.and_then(|all| all.iter().find(|id| is_it(id, of)).copied());
-            let found = find(of_trait).or_else(|| find(None));
+            let found = here.or_else(|| find(of_trait)).or_else(|| find(None));
             let is_given = self.with_body.contains(&wanted);
             // The function that the type has itself can be a different one. Then the trait uses its own.
             let found = found.filter(|&id| {
@@ -2970,8 +2978,11 @@ impl Walker {
     }
 
     /// Uses the name of the struct, enum or trait at the start of an `impl`. What is in the brackets after
-    /// it declares the type parameters, so that isn't a use.
+    /// a type declares the type parameters, so that isn't a use. After a trait, it is one.
     fn use_name(&mut self, ty: &TypeExpr, is_trait: bool) {
+        if let (true, TypeKind::Generic { args, .. }) = (is_trait, &ty.kind) {
+            args.iter().for_each(|arg| self.type_expr(arg));
+        }
         let name = match &ty.kind {
             TypeKind::Qualified { module, item } => {
                 let name = match &item.kind {
@@ -3435,7 +3446,13 @@ impl Walker {
             Item::Test(t) => return self.test_body(t),
             Item::Extern(block) => return block.items.iter().for_each(|item| self.item(item)),
             Item::Trait(t) => {
-                self.with_type_params(t.span, &[self_param(t)], |walker| {
+                let params: Vec<Ident> = t
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .chain([self_param(t)])
+                    .collect();
+                self.with_type_params(t.span, &params, |walker| {
                     t.functions.iter().for_each(|f| walker.function_of_trait(f));
                 });
                 return;
@@ -3741,7 +3758,7 @@ impl Walker {
             | TypeKind::Ref { inner, .. } => {
                 self.type_expr(inner);
             }
-            TypeKind::Map(key, value) => {
+            TypeKind::Map(key, value) | TypeKind::Fails { ok: key, err: value } => {
                 self.type_expr(key);
                 self.type_expr(value);
             }
@@ -8561,17 +8578,24 @@ fn up() -> Up { return Up(n: 1) }
                 _ => format!("{}_{path}", s.name),
             }
         };
-        // The compiler knows `sync.catch_panic` by its name, and takes another function if there is no `R`.
+        // The compiler knows `sync.spawn` and `sync.catch_panic` by their names, and takes another function if there is no
+        // `R`.
         let name_at = |s: &Symbol, at: Span| {
             let types = analysis.filled.get(&at.start);
-            let is_only = s.name == "catch_panic" && types.is_some_and(|t| !t.contains_key("R"));
-            match is_only {
-                true => new_name(s).replace("catch_panic", "catch_panic_only"),
+            let is_known = matches!(s.name.as_str(), "spawn" | "spawn_os" | "catch_panic");
+            match is_known && types.is_some_and(|t| !t.contains_key("R")) {
+                true => new_name(s).replace(&s.name, &format!("{}_only", s.name)),
                 false => new_name(s),
             }
         };
         let imports = project.files.iter().flat_map(|f| &f.program.imports);
         let mut edits: Vec<(Span, String)> = imports.map(|i| (i.span, String::new())).collect();
+        // It knows `Task[void]` by its name, too. These take one, and no program in `stdlib` needs them.
+        let functions = project.files.iter().flat_map(|f| &f.program.items).filter_map(|item| match item {
+            Item::Fn(f) if f.name.name.starts_with("wait_each_") => Some(f.span),
+            _ => None,
+        });
+        let gone: Vec<Span> = functions.collect();
         for s in symbols
             .iter()
             .filter(|s| !s.kind.is_local() && s.parent.is_none())
@@ -8593,6 +8617,8 @@ fn up() -> Up { return Up(n: 1) }
                 None => {}
             }
         }
+        edits.retain(|(at, _)| !gone.iter().any(|f| f.start <= at.start && at.end <= f.end));
+        edits.extend(gone.iter().map(|f| (*f, String::new())));
         // JSON knows `encode` by the full name of the trait, and in one text the trait has another name.
         let files = project.files.iter().filter(|file| !file.path.ends_with("collections/json.kr"));
         let texts = files.map(|file| {

@@ -35,7 +35,7 @@ Each arm is a pattern and a block. Only one arm runs, and there is no `break`.
 | `Click(x, y)` | This variant, and gives names to its values. `_` leaves one out |
 | `1`, `"yes"`, `'a'`, `true` | A value that is equal |
 | `1 \| 2 \| 3` | One of several |
-| `none` | An [optional](ref-optionals.md) without a value. Use `_` for the other case |
+| `none` | An [optional](ref-optionals.md) without a value |
 | `_` | Everything else. Put it last, because nothing after it can run |
 
 ```kraken body
@@ -65,12 +65,31 @@ fn answer(method: str) -> str {
 }
 
 fn main() {
-    print(answer(str("GET")))
-    print(answer(str("PUT")))
+    print(answer("GET"))
+    print(answer("PUT"))
 }
 //> GET: 200
 //> PUT: 405
 ```
+
+Pointers and optionals make no difference: `5` also fits an `int?` or a `&int` with a 5 in it, and `"yes"` a `str?`. `none` is there for no value:
+
+```kraken
+fn meaning(answer: str?) -> &str {
+    return when answer {
+        "yes" | "y" { "go on" }
+        none { "no answer" }
+        _ { "stop" }
+    }
+}
+
+fn main() {
+    print(meaning("y"), meaning(none), meaning("never"))
+}
+//> go on no answer stop
+```
+
+A `bool` is complete with `true` and `false`, and a `bool?` with `none` as well.
 
 If several variants stand in one arm, each side needs the same names with the same types: `Opened(n) | Closed(n) { n }`.
 
@@ -129,7 +148,7 @@ fn length(answer: &Answer) -> usize {
 }
 
 fn main() {
-    let mut answer = Answer.Text(str("yes"))
+    let mut answer = Answer.Text("yes")
     when &mut answer {
         Text(text) { text.push('!') }
         Empty {}

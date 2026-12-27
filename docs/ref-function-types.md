@@ -45,7 +45,7 @@ struct Route {
 fn hello(name: &str) -> str { return f"hello {name}" }
 
 fn main() {
-    let route = Route(path: str("/"), handler: hello)
+    let route = Route(path: "/", handler: hello)
     print(route.handler("Ada"))
 }
 //> hello Ada

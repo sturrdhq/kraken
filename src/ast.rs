@@ -83,6 +83,8 @@ pub const SELF: &str = "Self";
 pub struct TraitDecl {
     pub is_pub: bool,
     pub name: Ident,
+    /// The `X` in `trait From[X]`. Only a trait of the language can have one (see `names::open_traits`).
+    pub type_params: Vec<Ident>,
     /// The type of `self` is `Self`. Only some have a body (see `FnDecl::has_body`).
     pub functions: Vec<FnDecl>,
     /// The files that can call its functions on a value: those of its module, and those that import it.
@@ -374,6 +376,11 @@ pub enum TypeKind {
         inner: Box<TypeExpr>,
     },
     Optional(Box<TypeExpr>),
+    /// `int fails str`, what a function gives that can fail. Only the type of a task has it: `sync.Task[int fails str]`.
+    Fails {
+        ok: Box<TypeExpr>,
+        err: Box<TypeExpr>,
+    },
     Fn(Box<FnTypeExpr>),
 }
 
@@ -512,28 +519,46 @@ impl TypeExpr {
             | TypeKind::Ref { inner, .. }
             | TypeKind::CPtr { inner, .. }
             | TypeKind::Optional(inner) => vec![&**inner],
-            TypeKind::Map(k, v) => vec![&**k, &**v],
+            TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => vec![&**k, &**v],
             TypeKind::Fn(f) => f.types().collect(),
         }
     }
 
     /// Writes `new` in place of every `Self` in it.
     pub fn replace_self(&mut self, new: &TypeKind) {
+        if let TypeKind::Named(name) = &self.kind {
+            if name == SELF {
+                self.kind = new.clone();
+            }
+            return;
+        }
+        self.parts_mut().into_iter().for_each(|part| part.replace_self(new));
+    }
+
+    /// Writes `new` in place of every type `param`.
+    pub fn replace(&mut self, param: &str, new: &TypeExpr) {
+        if let TypeKind::Named(name) = &self.kind {
+            if name == param {
+                *self = new.clone();
+            }
+            return;
+        }
+        self.parts_mut().into_iter().for_each(|part| part.replace(param, new));
+    }
+
+    /// The types that it is made of.
+    fn parts_mut(&mut self) -> Vec<&mut TypeExpr> {
         match &mut self.kind {
-            TypeKind::Named(name) if name == SELF => self.kind = new.clone(),
-            TypeKind::Named(_) => {}
-            TypeKind::Generic { args, .. } => args.iter_mut().for_each(|a| a.replace_self(new)),
-            TypeKind::Qualified { item, .. } => item.replace_self(new),
+            TypeKind::Named(_) => Vec::new(),
+            TypeKind::Generic { args, .. } => args.iter_mut().collect(),
+            TypeKind::Qualified { item, .. } => vec![item],
             TypeKind::List(inner)
             | TypeKind::Array { elem: inner, .. }
             | TypeKind::Ref { inner, .. }
             | TypeKind::CPtr { inner, .. }
-            | TypeKind::Optional(inner) => inner.replace_self(new),
-            TypeKind::Map(k, v) => {
-                k.replace_self(new);
-                v.replace_self(new);
-            }
-            TypeKind::Fn(f) => f.types_mut().for_each(|ty| ty.replace_self(new)),
+            | TypeKind::Optional(inner) => vec![inner],
+            TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => vec![k, v],
+            TypeKind::Fn(f) => f.types_mut().collect(),
         }
     }
 
@@ -1130,6 +1155,7 @@ pub fn fmt_type(ty: &TypeExpr) -> String {
         TypeKind::List(inner) => format!("[{}]", fmt_type(inner)),
         TypeKind::Array { elem, len } => format!("[{}; {len}]", fmt_type(elem)),
         TypeKind::Map(k, v) => format!("[{}: {}]", fmt_type(k), fmt_type(v)),
+        TypeKind::Fails { ok, err } => format!("{} fails {}", fmt_type(ok), fmt_type(err)),
         TypeKind::Ref { mutable, inner } => {
             let prefix = if *mutable { "&mut " } else { "&" };
             match inner.kind {
@@ -1235,7 +1261,8 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
             }
         }
         Item::Trait(t) => {
-            writeln!(out, "{}Trait {}", fmt_pub(t.is_pub), t.name.name).unwrap();
+            let types = fmt_type_params(&t.type_params, &Vec::new(), &[]);
+            writeln!(out, "{}Trait {}{types}", fmt_pub(t.is_pub), t.name.name).unwrap();
             fmt_methods(out, &t.functions, indent + 1);
         }
         Item::Impl(i) => {

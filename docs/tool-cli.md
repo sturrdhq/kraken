@@ -52,12 +52,21 @@ Makes one file that runs without `kraken`. In a project it is `target/<name>`. F
 | `-o <file>` | Where the program goes |
 | `--release` | Fast code. This is the default |
 | `--debug` | Builds faster, and an [overflow](ref-integers.md#overflow) panics |
+| `--cpu=native` | A program for the processor in this computer. See [below](#for-one-processor) |
 | `--overflow=auto` | Panics with `--debug`, and wraps around with `--release`. This is the default |
 | `--overflow=check` | Always panics |
 | `--overflow=wrap` | Always wraps around |
 | `--error-format=json` | [Errors as JSON](#errors-as-json) |
 
 Building needs `clang`. `kraken doctor` says how to get it.
+
+### For one processor
+
+A program normally runs on every processor of its kind, so it can't use what only newer ones have. `--cpu=native` makes one for the processor in this computer, and `--cpu=<name>` for another, such as `x86-64-v3`. `clang --print-supported-cpus` lists the names.
+
+- It can make loops over many numbers faster. The results stay the same.
+- On an older processor, such a program doesn't start, or stops with "illegal instruction". So don't use it for a program that you give to others.
+- It only works for a release build. `kraken run` has it too.
 
 ## kraken check
 

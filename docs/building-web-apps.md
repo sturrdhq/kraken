@@ -93,7 +93,7 @@ fn main() fails str {
     print(server.handle(&mut post).status.code())
 
     let mut get = try Request.new(Method.Get, "/notes")
-    print(str.from_utf8(server.handle(&mut get).body.bytes()) else str(""))
+    print(str.from_utf8(server.handle(&mut get).body.bytes()) else "")
 }
 //> 204
 //> {"notes":["buy milk"]}

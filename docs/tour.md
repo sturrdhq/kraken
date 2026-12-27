@@ -128,7 +128,7 @@ A function that can fail says so with `fails`. `try` passes the error on, and `e
 
 ```kraken
 fn divide(a: float, b: float) -> float fails str {
-    if b == 0.0 { fail str("can't divide by zero") }
+    if b == 0.0 { fail "can't divide by zero" }
     return a / b
 }
 
@@ -166,7 +166,7 @@ fn rename(user: &mut User) { user.name.push_str("!") }
 fn keep(user: User) { print("keeping", user.name) }
 
 fn main() {
-    let mut user = User(name: str("Ada"))
+    let mut user = User(name: "Ada")
     read(&user)
     rename(&mut user)
     keep(user)

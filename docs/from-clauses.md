@@ -33,7 +33,7 @@ fn find(names: &[str], start: &str) -> &str? from names {
 }
 
 fn main() {
-    let names = [str("Ada"), str("Grace")]
+    let names: [str] = ["Ada", "Grace"]
     let mut start = str("Gr")
     let found = find(&names, &start) else { return }
     start.push_str("...")        // allowed: `found` has nothing to do with `start`

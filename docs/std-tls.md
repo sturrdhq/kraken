@@ -16,7 +16,7 @@ fn fetch(host: &str) -> str fails str {
         let count = try stream.read(&mut bytes, 65536, 5000)
         if count == 0 { break }
     }
-    return str.from_utf8(&bytes) else { fail str("the answer isn't text") }
+    return str.from_utf8(&bytes) else { fail "the answer isn't text" }
 }
 
 fn main() fails str {

@@ -182,8 +182,12 @@ impl<'a> FnChecker<'a> {
                 }
                 let snap = self.snapshot_vars();
                 let base_len = snap.len();
+                // The branches of a statement are statements too.
+                let around = self.statement;
+                let is_statement = around == Some(expr.span);
                 self.skip_spans.push(cond.span);
                 self.skip_spans.push(else_expr.span);
+                self.statement = is_statement.then_some(then_expr.span);
                 let mut t = self.check_expr(then_expr, expected);
                 self.skip_spans.pop();
                 self.reject_unhandled_fallible(&t.ty, then_expr);
@@ -195,7 +199,9 @@ impl<'a> FnChecker<'a> {
                 let before = Quoted::of(then_expr);
                 let e_expected = first_known(expected, &t.ty, &before, || Quoted::of(else_expr));
                 self.skip_spans.push(then_expr.span);
+                self.statement = is_statement.then_some(else_expr.span);
                 let mut e = self.check_expr(else_expr, e_expected);
+                self.statement = around;
                 self.skip_spans.pop();
                 self.skip_spans.pop();
                 self.reject_unhandled_fallible(&e.ty, else_expr);
@@ -2366,13 +2372,10 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         };
         if !err.is_error() && !fn_err.is_error() && *err != fn_err {
-            let declared = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.error);
-            let name = &self.short_name;
-            let message = format!("`try` error type `{err}` does not match `{name}`'s `fails {fn_err}`");
-            let found = Diagnostic::error(message, span)
-                .with_code("wrong-try")
-                .with_label(declared, format!("declared `fails {fn_err}` here"));
-            self.report(found);
+            self.convert_error(&err, &fn_err, span);
+            // The new error is made before anything closes, and it holds nothing of the other one.
+            info.err_depth = 0;
+            info.err_borrows.clear();
         }
         if info.err_depth > 0 {
             let message = "cannot propagate error with `try` because it may borrow a local variable";
@@ -2393,6 +2396,48 @@ impl<'a> FnChecker<'a> {
             write_depth: info.write_depth,
             borrowed_vars: info.borrowed_vars,
             ..ExprInfo::error()
+        }
+    }
+
+    /// Notes what `try` calls to make the error `to` of this function out of the error `from`, or reports that it can't.
+    fn convert_error(&mut self, from: &Type, to: &Type, span: Span) {
+        match self.registry.conversion(from, to) {
+            Some(Conversion::Text) if TypeRegistry::named(from).is_some() => return self.use_text_of(from, span),
+            Some(Conversion::Text) => return,
+            Some(Conversion::From { owner, function, .. }) => return self.use_by_itself(&owner, &function, span),
+            None => {}
+        }
+        let declared = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.error);
+        let message = format!("`try` error type `{from}` does not match `{}`'s `fails {to}`", self.short_name);
+        let found = Diagnostic::error(message, span)
+            .with_code("wrong-try")
+            .with_label(declared, format!("declared `fails {to}` here"))
+            .with_help(self.how_to_convert(from, to));
+        self.report(found);
+    }
+
+    fn how_to_convert(&self, from: &Type, to: &Type) -> String {
+        let is_param = |ty: &Type| TypeRegistry::named(ty).is_some_and(|name| self.registry.stand_ins.contains(name));
+        let by_hand = "handle the error here with `else err { ... }`";
+        let written = |ty: &Type| crate::names::as_written(&ty.to_string(), crate::names::module_of(&self.fn_name));
+        match (from, to) {
+            (Type::Str, Type::StrView) => {
+                "write `fails str`: a `&str` would point into a text that is gone".to_string()
+            }
+            (Type::Optional(_), Type::Str) => by_hand.to_string(),
+            (Type::Struct(_) | Type::Enum(_), Type::Str) if !is_param(from) => {
+                let from = written(from);
+                format!("write `impl Debug for {from} {{ fn string(&self) -> str {{ ... }} }}`, which says its text")
+            }
+            (_, Type::Str) => "make a text of it: `else err { fail f\"{err}\" }`".to_string(),
+            (_, Type::Struct(_) | Type::Enum(_)) if !is_param(from) && !is_param(to) => {
+                let (from, to) = (written(from), written(to));
+                format!("write `impl From[{from}] for {to} {{ fn from(error: {from}) -> Self {{ ... }} }}`")
+            }
+            (_, Type::Struct(_)) if is_param(to) && !is_param(from) => {
+                format!("ask for a way to make it with a limit: `{}: From[{}]`", written(to), written(from))
+            }
+            _ => by_hand.to_string(),
         }
     }
 

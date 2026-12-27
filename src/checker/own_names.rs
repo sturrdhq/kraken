@@ -8,7 +8,7 @@ use super::library::{Calls, InVersion, Number, number};
 use super::limits::shown_name;
 use super::*;
 use crate::names::is_std;
-use crate::types::{DEBUG, ImplDef, Impls, STRING};
+use crate::types::{DEBUG, FROM, ImplDef, Impls, STRING};
 use std::collections::VecDeque;
 
 /// What a name means in a version.
@@ -72,6 +72,11 @@ struct Ways<'a> {
     starts: HashMap<usize, Span>,
     /// The bodies where the name at a place means the function of a trait: with which type parameter, and which trait.
     meant: HashMap<Span, Vec<(usize, &'a str, &'a str)>>,
+}
+
+/// True for the traits `From[..]`. If a type has several, the type of the argument says which one a call means.
+fn is_from(of_trait: &str) -> bool {
+    of_trait.starts_with(FROM)
 }
 
 impl<'a> Ways<'a> {
@@ -145,7 +150,9 @@ impl ProgramChecker<'_> {
         let has_two = |owner: &str, all: &Impls, i: &ImplDef| {
             let mut functions = i.functions.iter();
             functions.any(|(name, stored)| {
-                let is_other = |other: &ImplDef| other.functions.get(name) != Some(stored);
+                let is_other = |other: &ImplDef| {
+                    other.functions.get(name) != Some(stored) && !(is_from(&i.of_trait) && is_from(&other.of_trait))
+                };
                 (stored != name && is_own(owner, name))
                     || is_other_text(i, name)
                     || all.with_function(name).any(is_other)
@@ -240,16 +247,17 @@ impl FnChecker<'_> {
         };
         // Without an `impl`, a type has the `string` of `Debug` from the language.
         let is_text = name.name == STRING && !matches!(used, Used::Text) && registry.impl_of(owner, DEBUG).is_none();
-        let others = all.iter().filter(|i| !is_used(i)).map(|i| i.of_trait.as_str()).chain(is_text.then_some(DEBUG));
-        let others: Vec<String> = others.map(str::to_string).collect();
-        if others.is_empty() {
-            return;
-        }
         let of_used = match used {
             Used::Function(stored) if stored == name.name => None,
             Used::Text => Some(DEBUG),
             _ => all.iter().find(|i| is_used(i)).map(|i| i.of_trait.as_str()),
         };
+        let is_by_type = |i: &&&ImplDef| is_from(&i.of_trait) && of_used.is_some_and(is_from);
+        let others = all.iter().filter(|i| !is_used(i) && !is_by_type(i)).map(|i| i.of_trait.as_str());
+        let others: Vec<String> = others.chain(is_text.then_some(DEBUG)).map(str::to_string).collect();
+        if others.is_empty() {
+            return;
+        }
         let (name_of, shown) = (&name.name, short(owner));
         let (text, label) = match (&used, of_used) {
             (Used::Field, _) => (format!("the field `{name_of}` of `{shown}`"), "that field".to_string()),

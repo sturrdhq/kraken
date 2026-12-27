@@ -23,7 +23,7 @@ fn main() {
     let renamed = path.join(&sub, "final.txt")
     fs.rename(&note, &renamed) else _ { return }
 
-    let text = fs.read_file(&renamed) else str("")
+    let text = fs.read_file(&renamed) else ""
     let entries = fs.list_dir(&sub) else []
     print(fs.is_dir(&sub), fs.is_file(&renamed), text, entries)
 
