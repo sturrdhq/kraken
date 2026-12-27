@@ -62,6 +62,8 @@ struct Symbol {
     addr: u64,
     /// Belongs to a section, so it isn't only a name for something in another file.
     defined: bool,
+    /// How long it is, for a function in an ELF file. Everything else has a 0 here.
+    len: u64,
 }
 
 /// An object file, or a finished program.
@@ -205,7 +207,7 @@ impl Binary {
                     let name = name.strip_prefix('_').unwrap_or(name).to_string();
                     // 0xe0: an entry for debuggers. 0x0e: it is in a section.
                     let defined = kind & 0xe0 == 0 && kind & 0x0e == 0x0e;
-                    symbols.push(Symbol { name, addr, defined });
+                    symbols.push(Symbol { name, addr, defined, len: 0 });
                 }
             }
             commands.at = start.checked_add(size)?;
@@ -233,6 +235,7 @@ impl Binary {
         const NOT_IN_FILE: u32 = 8;
         const SYMBOLS: u32 = 2;
         const RELOCATIONS: u32 = 4;
+        const FUNCTION: u8 = 2;
         // 64 bits, little-endian.
         if data.get(4..6)? != [2, 1] {
             return None;
@@ -279,11 +282,13 @@ impl Binary {
             let mut entries = Reader::new(&data, bytes.start);
             while entries.at < bytes.end {
                 let name = texts.checked_add(entries.u32()? as usize)?;
-                let (_, _, section, value, _) = (entries.u8()?, entries.u8()?, entries.u16()?, entries.u64()?, entries.u64()?);
+                let (kind, _, section) = (entries.u8()? & 15, entries.u8()?, entries.u16()?);
+                let (value, len) = (entries.u64()?, entries.u64()?);
                 // From 0xff00 on, it isn't the number of a section.
                 let defined = section != 0 && section < 0xff00;
                 let start = if defined && is_object { sections.get(section as usize)?.addr } else { 0 };
-                symbols.push(Symbol { name: text_at(&data, name)?.to_string(), addr: start.wrapping_add(value), defined });
+                let (name, addr) = (text_at(&data, name)?.to_string(), start.wrapping_add(value));
+                symbols.push(Symbol { name, addr, defined, len: if kind == FUNCTION { len } else { 0 } });
             }
         }
         // The addresses in an object file are only in these lists.
@@ -574,6 +579,7 @@ impl<'a> Unit<'a> {
         let mut around: Vec<Option<usize>> = Vec::new();
         let mut open: Option<Open<'a>> = None;
         let mut known: HashMap<usize, &'a str> = HashMap::new();
+        let mut starts: HashSet<u64> = HashSet::new();
         let mut depth = 1;
         while depth > 0 && at.at < at.data.len() {
             let Some((kind, entry)) = self.entry(&mut at)? else {
@@ -590,6 +596,7 @@ impl<'a> Unit<'a> {
                     if let (Some(start), Some(&(_, end))) = (entry.low, self.ranges(&entry, base)?.first())
                         && let Some(name) = names.get(&start)
                     {
+                        starts.insert(start);
                         let has_all_calls = entry.has_all_calls;
                         let (inlined, ranges, calls) = (Vec::new(), Vec::new(), Vec::new());
                         let new = Open { start, end, name, has_all_calls, depth, inlined, ranges, calls };
@@ -619,6 +626,18 @@ impl<'a> Unit<'a> {
             if kind.has_children {
                 depth += 1;
                 around.push(inside);
+            }
+        }
+        // For Linux, clang leaves out a function if no other one is inside it. Its lines are there, and they say enough.
+        for symbol in self.binary.symbols.iter().filter(|symbol| symbol.defined && symbol.len > 0) {
+            let (start, end) = (symbol.addr, symbol.addr.checked_add(symbol.len)?);
+            if let Some(name) = names.get(&start)
+                && rows.binary_search_by_key(&start, |row| row.addr).is_ok()
+                && starts.insert(start)
+            {
+                let (inlined, ranges, calls) = (Vec::new(), Vec::new(), Vec::new());
+                let new = Open { start, end, name, has_all_calls: false, depth, inlined, ranges, calls };
+                out.push(new.finish(&files, &rows));
             }
         }
         Some(())
@@ -838,9 +857,17 @@ int alone(int x) { return x + 1; }
             assert_eq!(short(of("kr_panic_it"))[1..], [("second", 4, b), ("first", 5, a)], "{system}");
             assert_eq!(first.pieces.len(), 2, "{system}: {first:#?}");
             assert!(first.pieces.iter().all(|piece| piece.end <= first.size && piece.maybe.is_empty()), "{system}");
-            let by_value = function(&all, "by_value");
-            assert_eq!((by_value.pieces.len(), by_value.pieces[0].callee), (1, None), "{system}");
-            assert_eq!(function(&all, "alone").pieces, [], "{system}");
+            // For Linux, clang doesn't list the calls of the others.
+            let (by_value, alone) = (function(&all, "by_value"), function(&all, "alone"));
+            let call = ("by_value", 6, CODE.lines().nth(5).unwrap().rfind("f(x)").unwrap() as u32 + 1);
+            assert!(by_value.pieces.iter().any(|piece| short(piece) == [call]), "{system}: {by_value:#?}");
+            if by_value.is_exact {
+                assert_eq!((by_value.pieces.len(), by_value.pieces[0].callee), (1, None), "{system}");
+                assert_eq!(alone.pieces, [], "{system}");
+            } else {
+                assert!(system.contains("linux"));
+                assert_eq!(alone.pieces.last().unwrap().end, alone.size, "{system}");
+            }
         }
     }
 

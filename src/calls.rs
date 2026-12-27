@@ -27,9 +27,8 @@ use crate::parallel_build::Sha256;
 use crate::span::{SourceFile, Span};
 
 /// clang's flags for a release build. They change nothing in the machine code. The order counts: `-gdwarf-4` alone
-/// asks for much more. On Linux, clang leaves out each function without another one inside it if the last one is
-/// missing.
-pub const DESCRIBE: [&str; 3] = ["-gdwarf-4", "-gline-tables-only", "-fdebug-info-for-profiling"];
+/// asks for much more.
+pub const DESCRIBE: [&str; 2] = ["-gdwarf-4", "-gline-tables-only"];
 
 /// A function of the program.
 pub struct Caller {
@@ -238,7 +237,8 @@ const HEAD: usize = START.len() + 8;
 /// Each instruction starts at a multiple of this, so the table counts in steps of it.
 const STEP: usize = if cfg!(target_arch = "aarch64") { 4 } else { 1 };
 /// The section of the program with the table.
-const SECTION: &str = if cfg!(target_os = "macos") { "__kr_calls" } else { "kr_calls" };
+const SECTION: &str = if cfg!(target_os = "macos") { "__kr_calls" } else { SECTION_ON_LINUX };
+const SECTION_ON_LINUX: &str = "kr_calls";
 
 /// What goes into the program:
 ///
@@ -447,8 +447,12 @@ impl Table {
 
     /// Writes into the finished program where each function starts.
     pub fn finish(&self, program: &Path) -> Option<()> {
+        self.write_into(program, SECTION, cfg!(target_os = "macos"))
+    }
+
+    fn write_into(&self, program: &Path, section: &str, is_signed: bool) -> Option<()> {
         let binary = Binary::read(fs::read(program).ok()?)?;
-        let (place, table) = binary.section(SECTION)?;
+        let (place, table) = binary.section(section)?;
         let addresses = binary.addresses();
         // What isn't used is not in the program.
         let sorted = |all: &[(String, u32)]| -> Option<Vec<(i32, u32)>> {
@@ -471,7 +475,7 @@ impl Table {
         }
         data[at..at + new.len()].copy_from_slice(&new);
         let mut changes = vec![(at, new)];
-        if cfg!(target_os = "macos") {
+        if is_signed {
             changes.extend(new_hashes(&data, at, changes[0].1.len())?);
         }
         let mut file = File::options().write(true).open(program).ok()?;
@@ -564,4 +568,198 @@ fn elf_with(table: &[u8]) -> Vec<u8> {
     out
 }
 
-const SECTION_ON_LINUX: &str = "kr_calls";
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const SOURCE: &str = "fn third() { ask(7) }\nfn second() { third() }\nfn first() { second() }\n";
+    const CODE: &str = "extern int kr_ask(int);
+int kr_fn_ask(int x) { __asm__ volatile(\"\"); return x + 2; }
+static inline int kr_fn_third(int x) { return /*@1*/kr_ask(x) * 3; }
+static inline int kr_fn_second(int x) { return /*@1*/kr_fn_third(x + 1) + 1; }
+__attribute__((noinline)) int kr_fn_first(int x) { return /*@1*/kr_fn_second(x * 2) + x; }
+int kr_fn_by_value(int (*f)(int), int x) { return /*@1*/f(x) + 1; }
+int helper(int x) { return kr_fn_first(x) + 1; }
+";
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!("kraken_calls_{name}_{}", std::process::id()));
+            fs::create_dir_all(&folder).unwrap();
+            Self(folder)
+        }
+
+        /// Compiles `CODE` for Linux or macOS, as in a release build.
+        fn compile(&self, system: &str) -> PathBuf {
+            let (source, object) = (self.0.join("code.c"), self.0.join("code.o"));
+            fs::write(&source, CODE).unwrap();
+            let mut clang = Command::new("clang");
+            clang.arg(format!("--target={system}")).args(["-O3", "-c"]).args(DESCRIBE).arg(&source).arg("-o").arg(&object);
+            let out = clang.output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            object
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn callers() -> Vec<Caller> {
+        let caller = |name: &str, call: &str| {
+            let at = SOURCE.find(call).unwrap();
+            let calls = vec![Span::new(at, at + 1)];
+            Caller { c_name: format!("kr_fn_{name}"), name: name.to_string(), calls, has_checks: false }
+        };
+        vec![caller("ask", "ask"), caller("third", "ask"), caller("second", "third() }"),
+            caller("first", "second() }"), caller("by_value", "first")]
+    }
+
+    #[test]
+    fn a_mark_belongs_to_the_call_after_it() {
+        let line = format!("    x = {}kr_fn_a({}kr_fn_b(y));", mark(12), mark(3));
+        let col = |name: &str| line.find(name).unwrap() as u32 + 1;
+        assert_eq!((number_before(&line, col("kr_fn_a")), number_before(&line, col("kr_fn_b"))), (12, 3));
+        assert_eq!((number_before(&line, 5), number_before(&line, 0), number_before(&line, 500)), (0, 0, 0));
+    }
+
+    #[test]
+    fn only_kraken_functions_have_a_name() {
+        for (name, wanted) in [
+            ("kr_fn_run", Some("kr_fn_run")),
+            ("kr_fn_run.cold.1", Some("kr_fn_run")),
+            ("kr_loop_kr_fn_run_2", Some("kr_fn_run")),
+            ("kr_fn_run__noalias", Some("kr_fn_run")),
+            ("kr_m3Box_area", Some("kr_m3Box_area")),
+            ("kr_test_4", Some("kr_test_4")),
+            ("kr_malloc", None),
+            ("main", None),
+        ] {
+            assert_eq!(kraken_function(name), wanted, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_text_in_the_cache_gives_the_same_pieces() {
+        let folder = Folder::new("text");
+        for system in ["arm64-apple-macosx", "x86_64-linux-gnu"] {
+            let mut pieces = Pieces::read(&folder.compile(system), CODE).unwrap();
+            pieces.functions[0].pieces.push(Piece { end: 900, calls: vec![], maybe: vec![vec![(0, 1), (1, 0)], vec![]] });
+            let text = pieces.to_text();
+            assert_eq!(Pieces::from_text(&text).unwrap(), pieces, "{system}");
+            for wrong in [&text[..text.len() - 1], &text[..text.len() / 2], "", "4 0:0\nend\n", "f 0 9 1 0\nend\n",
+                "n a\nf 0 9 1\nend\n", "n a\nf 0 9 1 0\n4 1:0\nend\n", "n a\nf 0 9 1 0\n4 0:0 | 1:0\nend\n"]
+            {
+                assert_eq!(Pieces::from_text(wrong), None, "{wrong}");
+            }
+        }
+    }
+
+    /// Reads the table as the runtime does, for the place after a call.
+    fn list(table: &[u8], start: u64, after: u64) -> Vec<String> {
+        let u32_at = |at: usize| u32::from_le_bytes(table[at..at + 4].try_into().unwrap());
+        let next = |at: &mut usize| {
+            let (mut n, mut shift) = (0, 0);
+            loop {
+                let byte = table[*at];
+                *at += 1;
+                n |= usize::from(byte & 0x7f) << shift;
+                shift += 7;
+                if byte < 0x80 {
+                    return n;
+                }
+            }
+        };
+        let text = |at: usize| String::from_utf8(table[at..].iter().copied().take_while(|b| *b != 0).collect()).unwrap();
+        assert_eq!(&table[..8], START);
+        let from = (after - 1) as i64 - start as i64;
+        let places = (0..u32_at(8) as usize).map(|i| (i64::from(u32_at(HEAD + i * 8) as i32), u32_at(HEAD + i * 8 + 4)));
+        let Some((function, pieces)) = places.filter(|(function, _)| *function <= from).max() else { return vec![] };
+        let mut at = pieces as usize;
+        let (size, _, first) = (next(&mut at) * STEP, next(&mut at), next(&mut at));
+        assert!(((from - function) as usize) < size);
+        let (mut end, mut call) = (0, pieces as usize);
+        loop {
+            let more = next(&mut at);
+            if more == 0 {
+                return vec![];
+            }
+            end += more * STEP;
+            let what = next(&mut at);
+            assert_eq!(what % 2, 0);
+            call = if what % 4 > 0 { call + what / 4 } else { call - what / 4 };
+            let is_here = if first > 0 { end as i64 == from - function + 1 } else { end as i64 > from - function };
+            if is_here {
+                break;
+            }
+        }
+        let mut out = Vec::new();
+        loop {
+            let mut at = call;
+            let mut name = call - next(&mut at);
+            let (line, col, far) = (next(&mut at), next(&mut at), next(&mut at));
+            let file = name;
+            let file = file - next(&mut name);
+            out.push(format!("{} {}:{line}:{col}", text(name), text(file)));
+            if far == 0 {
+                return out;
+            }
+            call -= far;
+        }
+    }
+
+    /// The object file with the table is written by hand. This links it as on Linux, with the linker that comes with
+    /// Rust, and reads the list from the finished program. The program is for the kind of processor of this computer.
+    #[test]
+    fn a_program_for_linux_has_the_table() {
+        let root = Command::new("rustc").args(["--print", "sysroot"]).output().unwrap().stdout;
+        let root = PathBuf::from(String::from_utf8(root).unwrap().trim()).join("lib/rustlib");
+        let tools = fs::read_dir(&root).unwrap().map(|folder| folder.unwrap().path().join("bin/rust-lld"));
+        let Some(linker) = tools.into_iter().find(|file| file.is_file()) else {
+            return eprintln!("skipped, because this Rust has no rust-lld");
+        };
+        let folder = Folder::new("linux");
+        let object = folder.compile(if cfg!(target_arch = "aarch64") { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" });
+        let (callers, sources) = (callers(), [(SourceFile::new("a.kr", SOURCE), 0)]);
+        let known = Known { callers: &callers, sources: &sources };
+        let table = Table::new(&[Pieces::read(&object, CODE).unwrap()], known);
+        let (file, program) = (folder.0.join("table.o"), folder.0.join("program"));
+        fs::write(&file, elf_with(&table.bytes)).unwrap();
+        let mut link = Command::new(linker);
+        link.args(["-flavor", "gnu", "--gc-sections", "-e", "helper", "--defsym=kr_ask=kr_fn_ask"]);
+        // As the runtime does it. Without these, the linker leaves the table out.
+        link.args(["-u", "kr_calls_start", "-u", "kr_calls_end", "-u", "kr_fn_by_value"]);
+        let out = link.arg(&object).arg(&file).arg("-o").arg(&program).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        table.write_into(&program, SECTION_ON_LINUX, false).unwrap();
+        let binary = Binary::read(fs::read(&program).unwrap()).unwrap();
+        let (place, start) = binary.section(SECTION_ON_LINUX).unwrap();
+        let addresses = binary.addresses();
+        assert_eq!(addresses["kr_calls_start"], start);
+        assert_eq!(addresses["kr_calls_end"], start + place.len() as u64);
+        // Where the calls end in the object file. The linker moves only whole functions.
+        let object = Binary::read(fs::read(&object).unwrap()).unwrap();
+        let functions = object.functions().unwrap();
+        let bytes = fs::read(&program).unwrap();
+        let after = |name: &str| {
+            let function = functions.iter().find(|function| function.name == name).unwrap();
+            let line = CODE.lines().position(|line| line.contains(&format!("{name}("))).unwrap() as u32 + 1;
+            // The mark is 6 bytes long.
+            let col = CODE.lines().nth(line as usize - 1).unwrap().find("/*@1*/").unwrap() as u32 + 7;
+            let is_call = |piece: &&crate::objects::Piece| piece.places.last().is_some_and(|p| (p.line, p.col) == (line, col));
+            let piece = function.pieces.iter().find(is_call).unwrap();
+            addresses[name] + piece.end
+        };
+        let list = |name: &str| list(&bytes[place.clone()], start, after(name));
+        assert_eq!(list("kr_fn_first"), ["third a.kr:1:14", "second a.kr:2:15", "first a.kr:3:14"]);
+        assert_eq!(list("kr_fn_by_value"), ["by_value a.kr:3:4"]);
+        // A file without the table stays as it is.
+        assert_eq!(table.write_into(&folder.0.join("code.o"), SECTION_ON_LINUX, false), None);
+    }
+}

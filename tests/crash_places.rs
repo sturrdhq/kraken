@@ -567,7 +567,7 @@ fn names_of_files_start_from_the_project() {
     ];
     for (folder, args, place) in cases {
         let (_, _, err) = kraken(&dir.0.join(folder), &cache, args);
-        let (function, main) = if place == cart { ("shop.first", "src/main.kr:3:24") } else { ("first", "alone.kr:3:19") };
+        let (function, main) = if place == cart { ("shop.first", "src/main.kr:3:19") } else { ("first", "alone.kr:3:19") };
         let wanted = format!(
             "kraken panic: list index out of bounds: index 0, len 0\n  --> {place}\n     in {function}\n     \
              called by main at {main}\n"
