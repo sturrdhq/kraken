@@ -17,7 +17,7 @@ fn find(users: &[User], name: &str) -> &User? from users {
 }
 
 fn main() {
-    let users = [User(name: str("Ada"), age: 36)]
+    let users = [User(name: "Ada", age: 36)]
 
     let ada = find(&users, "Ada") else {
         print("not there")
@@ -60,7 +60,7 @@ fn main() {
 
 ```kraken
 fn main() {
-    let mut waiting: str? = str("job 1")
+    let mut waiting: str? = "job 1"
     let job = waiting.take() else { return }
     print(job, waiting.is_none())
 }
@@ -143,9 +143,9 @@ A search in a file can fail, or find nothing. That is `-> User? fails str`. Hand
 
 ```kraken
 fn find(id: int) -> str? fails str {
-    if id < 0 { fail str("bad id") }
+    if id < 0 { fail "bad id" }
     if id == 0 { return none }
-    return str("Ada")
+    return "Ada"
 }
 
 fn show(id: int) fails str {

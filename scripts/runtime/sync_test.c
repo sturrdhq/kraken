@@ -3,6 +3,7 @@
  *   sync_test shared       values with several owners
  *   sync_test lock         locks
  *   sync_test channel      channels
+ *   sync_test naps         a thread that finds a channel full, and sleeps until it is half empty
  *   sync_test sides        what happens when all senders or all receivers of a channel are gone
  *   sync_test tasks        tasks, their limit, and threads that end
  *   sync_test changes      tasks while their limit goes up and down
@@ -30,6 +31,9 @@ static int test_pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*ru
 static atomic_int naps;
 static int test_nanosleep(const struct timespec* t, struct timespec* rest);
 
+/* How long a sender sleeps at most, although its value is in. */
+static int64_t nap_ns = 100000;
+#define KR_CHANNEL_NAP_NS nap_ns
 #define pthread_create test_pthread_create
 #define nanosleep test_nanosleep
 #include "sync.h"
@@ -294,6 +298,155 @@ static void channel(void) {
         CHECK(kr_channel_leave_receiver(c) && kr_channel_receiver_done(c), "nobody is left");
         kr_channel_free(c);
     }
+}
+
+/* ---- A long sleep of a sender ---- */
+
+#define NAP_ROOM 16
+static atomic_int nap_sent; /* how many sends have ended */
+static KrChannelResult nap_wanted;
+
+static void* nap_select(void* arg) {
+    int v = NAP_ROOM + 1;
+    KrCase one = {(KrChannel*)arg, &v, true};
+    KrChannelResult result;
+    CHECK(kr_select(&one, 1, -1, &result) == 0 && result == nap_wanted, "a select that waited");
+    atomic_fetch_add(&nap_sent, 1);
+    return NULL;
+}
+
+static void* nap_send(void* arg) {
+    int v = NAP_ROOM + 1;
+    CHECK(kr_channel_send((KrChannel*)arg, &v, -1) == nap_wanted, "a send that waited");
+    atomic_fetch_add(&nap_sent, 1);
+    return NULL;
+}
+
+static void nap_waits(KrChannel* c, int wanted) {
+    for (int n = -1; n != wanted; kr_time_sleep_ms(1)) {
+        kr_sys_lock(&c->lock);
+        n = 0;
+        for (KrChannelWait* w = c->senders.first; w != NULL; w = w->next) n++;
+        kr_sys_unlock(&c->lock);
+    }
+}
+
+static bool nap_goes_on(KrChannel* c) {
+    kr_sys_lock(&c->lock);
+    bool naps = c->napping != NULL;
+    kr_sys_unlock(&c->lock);
+    return naps;
+}
+
+/* A full channel, and one that waits to send to it. */
+static KrChannel* nap_start(pthread_t* sender, size_t room, KrChannelResult wanted) {
+    KrChannel* c = kr_channel_new(room, sizeof(int));
+    for (int i = 0; i < (int)room; i++) CHECK(kr_channel_send(c, &i, 0) == KR_CHANNEL_OK, "send");
+    atomic_store(&nap_sent, 0);
+    nap_wanted = wanted;
+    CHECK(pthread_create(sender, NULL, nap_send, c) == 0, "thread");
+    nap_waits(c, 1);
+    return c;
+}
+
+static void nap_take(KrChannel* c, int from, int to) {
+    int v;
+    for (int i = from; i < to; i++) CHECK(kr_channel_take(c, &v, 0) == KR_CHANNEL_OK && v == i, "the next value");
+}
+
+static void naps_channel(void) {
+    pthread_t a;
+    pthread_t b;
+    int v;
+    const int64_t usual = nap_ns;
+    nap_ns = (int64_t)3600 * 1000000000; /* only what wakes it ends it */
+
+    /* It goes on when half of the channel is empty, and not before. Its value went in at its turn. */
+    KrChannel* c = nap_start(&a, NAP_ROOM, KR_CHANNEL_OK);
+    nap_take(c, 0, NAP_ROOM / 2);
+    kr_time_sleep_ms(20);
+    CHECK(nap_goes_on(c) && atomic_load(&nap_sent) == 0, "more than half is left");
+    nap_take(c, NAP_ROOM / 2, NAP_ROOM / 2 + 1);
+    pthread_join(a, NULL);
+    nap_take(c, NAP_ROOM / 2 + 1, NAP_ROOM);
+    CHECK(kr_channel_take(c, &v, 0) == KR_CHANNEL_OK && v == NAP_ROOM + 1, "the one that waited");
+    channel_free(c);
+
+    /* A second one that waits ends that at once, before the first value is in and after it. */
+    for (int k = 0; k < 4; k++) {
+        int in = k % 2;
+        c = nap_start(&a, NAP_ROOM, KR_CHANNEL_OK);
+        if (in) nap_take(c, 0, 1);
+        CHECK(nap_goes_on(c) == (in == 1), "its value is in");
+        CHECK(pthread_create(&b, NULL, k < 2 ? nap_send : nap_select, c) == 0, "thread");
+        if (in) pthread_join(a, NULL);
+        nap_waits(c, 2 - in);
+        nap_take(c, in, 2);
+        if (!in) pthread_join(a, NULL);
+        pthread_join(b, NULL);
+        channel_free(c);
+    }
+
+    /* The end of the channel wakes it. Its value was in, or was not. */
+    for (int k = 0; k < 4; k++) {
+        bool in = k % 2 == 1;
+        c = nap_start(&a, NAP_ROOM, in ? KR_CHANNEL_OK : KR_CHANNEL_CLOSED);
+        if (in) nap_take(c, 0, 1);
+        if (k < 2) kr_channel_close(c);
+        else CHECK(kr_channel_leave_receiver(c), "the last receiver");
+        pthread_join(a, NULL);
+        if (k >= 2) kr_channel_keep_receiver(c);
+        channel_free(c);
+    }
+
+    /* With little room, it goes on as soon as its value is in. */
+    c = nap_start(&a, 4, KR_CHANNEL_OK);
+    nap_take(c, 0, 1);
+    pthread_join(a, NULL);
+    channel_free(c);
+
+    /* The time is over: its value is in, or it waits on as usual and the next ones do too. */
+    nap_ns = 50000000;
+    c = nap_start(&a, NAP_ROOM, KR_CHANNEL_OK);
+    nap_take(c, 0, 1);
+    pthread_join(a, NULL);
+    CHECK(!nap_goes_on(c), "it is gone");
+    channel_free(c);
+    nap_ns = 1000;
+    c = nap_start(&a, NAP_ROOM, KR_CHANNEL_OK);
+    for (unsigned n = 0; n == 0; kr_time_sleep_ms(1)) {
+        kr_sys_lock(&c->lock);
+        n = c->no_naps;
+        kr_sys_unlock(&c->lock);
+    }
+    nap_ns = (int64_t)3600 * 1000000000;
+    nap_take(c, 0, 1);
+    pthread_join(a, NULL);
+    CHECK(pthread_create(&b, NULL, nap_send, c) == 0, "thread");
+    nap_waits(c, 1);
+    nap_take(c, 1, 2);
+    pthread_join(b, NULL);
+    channel_free(c);
+
+    /* Many values, with every way to end it at once. */
+    const int64_t times[] = {0, 1000, usual};
+    for (int k = 0; k < 6; k++) {
+        nap_ns = times[k % 3];
+        c = kr_channel_new(k < 3 ? 8 : 64, sizeof(Message));
+        atomic_store(&total, 0);
+        atomic_store(&next_thread, 0);
+        for (int i = 0; i < THREADS / 2; i++) {
+            kr_channel_keep_sender(c);
+            kr_channel_keep_receiver(c);
+        }
+        CHECK(!kr_channel_drop_sender(c), "only the threads send");
+        on_threads(send_or_take, c);
+        int64_t wanted = (int64_t)(THREADS / 2) * MESSAGES * (MESSAGES + 1) / 2;
+        CHECK(atomic_load(&total) == wanted, "every message arrives once");
+        CHECK(kr_channel_leave_receiver(c) && kr_channel_receiver_done(c), "nobody is left");
+        kr_channel_free(c);
+    }
+    nap_ns = usual;
 }
 
 /* ---- The two sides of a channel ---- */
@@ -2733,6 +2886,8 @@ int main(int argc, char** argv) {
         lock();
     } else if (strcmp(mode, "channel") == 0) {
         channel();
+    } else if (strcmp(mode, "naps") == 0) {
+        naps_channel();
     } else if (strcmp(mode, "sides") == 0) {
         sides();
     } else if (strcmp(mode, "tasks") == 0) {

@@ -14,7 +14,7 @@ Writes all values on one line, with a space between them. It works for every typ
 struct User { name: str, age: int }
 
 fn main() {
-    let user = User(name: str("Ada"), age: 36)
+    let user = User(name: "Ada", age: 36)
     let port: int? = none
     print("a", 1, 2.5, 'c', true)
     print(user, [1, 2], ["x"], port)
@@ -40,7 +40,7 @@ fn main() {
 fn str(text: &str) -> str
 ```
 
-Makes a `str` with a copy of the text. See [Text](ref-text.md).
+Makes a `str` with a copy of the text. [Text in quotes](ref-text.md#text-in-quotes) becomes a `str` without it.
 
 ## assert
 
@@ -75,7 +75,7 @@ struct Worker {
 }
 
 fn main() {
-    let mut worker = Worker(state: State.Busy(str("copy")))
+    let mut worker = Worker(state: State.Busy("copy"))
     let old = worker.stop()
     print(old, worker.state)
 }

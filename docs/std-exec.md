@@ -8,13 +8,13 @@ Runs another program and gives back what it wrote.
 import "std/exec"
 
 fn main() {
-    let r1 = exec.run("/bin/echo", &[str("hello"), str("kraken")], 5000) else err {
+    let r1 = exec.run("/bin/echo", &["hello", "kraken"], 5000) else err {
         print(err)
         return
     }
     print(r1.code, r1.timed_out, r1.cut, r1.stdout.trim())
 
-    let r2 = exec.run_with_input("/bin/sh", &[str("-c"), str("cat")], "piped text", "", 5000) else err {
+    let r2 = exec.run_with_input("/bin/sh", &["-c", "cat"], "piped text", "", 5000) else err {
         print(err)
         return
     }

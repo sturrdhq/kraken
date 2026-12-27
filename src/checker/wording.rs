@@ -42,9 +42,10 @@ pub(super) fn in_module_of<'n>(
     here.map(|(full, span)| (short(full), span))
 }
 
-/// A name without its module.
+/// A name without its module: `From[std/json::ParseError]` for `std/traits::From[std/json::ParseError]`.
 pub(super) fn short(full: &str) -> &str {
-    full.rsplit("::").next().unwrap_or(full)
+    let name = full.split('[').next().unwrap_or(full);
+    name.rfind("::").map_or(full, |at| &full[at + 2..])
 }
 
 /// `1 argument` or `2 arguments`.

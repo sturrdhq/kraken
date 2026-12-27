@@ -58,7 +58,7 @@ struct User { name: str }
 fn bigger[T](a: &T, b: &T) -> bool { return *a > *b }
 
 fn main() {
-    print(bigger(&User(name: str("a")), &User(name: str("b"))))
+    print(bigger(&User(name: "a"), &User(name: "b")))
 }
 ```
 
@@ -69,7 +69,7 @@ error: cannot compare `User` and `User` with `>`
 3 | fn bigger[T](a: &T, b: &T) -> bool { return *a > *b }
   |                                             ^^^^^^^
 ...
-6 |     print(bigger(&User(name: str("a")), &User(name: str("b"))))
+6 |     print(bigger(&User(name: "a"), &User(name: "b")))
   |           ------ called here
   = note: in `bigger[User]` (`T` is `User`)
 ```

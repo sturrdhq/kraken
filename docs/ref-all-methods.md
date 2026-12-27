@@ -65,6 +65,7 @@ Text, lists, maps, optionals and numbers have these methods without an import.
 | [`.reserve`](ref-maps.md#reserve) | Gets memory for more entries at once. |
 | [`.get`](ref-maps.md#get) | A pointer to the value, or none if the key isn't there. |
 | [`.remove`](ref-maps.md#remove) | Takes an entry out and gives its value, or none. |
+| [`.get_or_insert`](ref-maps.md#get_or_insert) | A &mut to the value of this key. |
 | [`.next_key`](ref-maps.md#next_key) | The keys one by one, for an iterator over a map of your own. |
 
 ## Optionals

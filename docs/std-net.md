@@ -24,7 +24,7 @@ fn main() fails str {
     try stream.write_str("ping", 5000)
     let mut bytes: [u8] = []
     let _ = try stream.read(&mut bytes, 1024, 5000)
-    print(str.from_utf8(&bytes) else str(""))
+    print(str.from_utf8(&bytes) else "")
 }
 //> ping
 ```
