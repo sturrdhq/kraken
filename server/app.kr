@@ -1,5 +1,6 @@
 import { Config } from "config"
 import { Store } from "db"
+import { Downloads } from "downloads"
 import { Runner } from "runner"
 import "std/clock"
 import "std/fs"
@@ -32,11 +33,13 @@ pub struct AppState {
 /// What all requests share.
 struct App {
     website: Website[AppState]
+    downloads: Downloads
     state: AppState
 
     /// Answers one request. The website has its own routes, and its own pages for errors.
     fn answer(&self, request: &Request) -> Response {
-        return self.website.handle(&self.state, request, &request.peer_ip)
+        let download = self.downloads.answer(request)
+        return download else self.website.handle(&self.state, request, &request.peer_ip)
     }
 }
 
@@ -56,11 +59,12 @@ pub struct Server {
             clock_override: none,
         )
         let website = try Website[AppState].new(make_hooks(), &state, &config.github)
+        let downloads = try Downloads.read(&config.download_dir)
         let indexed = try state.store.index_docs(&state.docs_root, website.docs())
         return Server(
             host: config.host.copy(),
             port: config.port,
-            app: App(website: website, state: state),
+            app: App(website: website, downloads: downloads, state: state),
             indexed_sections: indexed,
         )
     }
@@ -74,7 +78,7 @@ pub struct Server {
     fn serve_on(self, listener: net.TcpListener) fails str {
         let docs_count = self.app.website.docs().list().len()
         os.eprint(
-            &f"kraken-site listening on http://{self.host}:{listener.port()} ({docs_count} docs pages, {self.indexed_sections} FTS5 sections)",
+            &f"kraken-site listening on http://{self.host}:{listener.port()} ({docs_count} docs pages, {self.indexed_sections} FTS5 sections, {self.app.downloads.count()} downloads)",
         )
         let mut server = ServerWith.with_config(self.app, server_config())
         // The server has no routes of its own, so the website gets every request.
@@ -87,7 +91,7 @@ pub struct Server {
 fn server_config() -> ServerConfig {
     let mut config = ServerConfig.standard()
     config.read_timeout_ms = 15000
-    config.write_timeout_ms = 15000
+    // `write_timeout_ms` stays at 60 s, because a download can take long over a slow connection.
     config.max_requests_per_conn = 100
     // Longer than the slowest answer: a program can wait for 10 s, and then the sandbox has 15 s to compile it
     // and 10 s to run it.
@@ -271,6 +275,48 @@ test "static files serve cleanly and path traversal is rejected" {
         "/templates/docs.html", "/README.md",
     ] {
         assert(get(&srv, bad).status == Status.NotFound, bad)
+    }
+}
+
+test "downloads are sent from memory, and only what is in the folder" {
+    let mut srv = make_test_server() else { return }
+    assert(get(&srv, "/install.sh").status == Status.NotFound)
+
+    let folder = fs.make_temp_dir() else err {
+        assert(false, &err)
+        return
+    }
+    for name in ["install.sh", "kraken-linux-x64.tar.gz", "secret.txt"] {
+        fs.write_file(&f"{folder}/{name}", &f"this is {name}") else err {
+            assert(false, &err)
+            return
+        }
+    }
+    srv.app.downloads = Downloads.read(&folder) else err {
+        assert(false, &err)
+        return
+    }
+    assert(srv.app.downloads.count() == 2)
+
+    let script = get(&srv, "/install.sh")
+    assert(script.status == Status.Ok)
+    assert(body_of(&script) == "this is install.sh")
+    assert(header_of(&script, "content-type") == "text/plain; charset=utf-8")
+    assert(header_of(&script, "x-content-type-options") == "nosniff")
+    let archive = get(&srv, "/download/kraken-linux-x64.tar.gz")
+    assert(body_of(&archive) == "this is kraken-linux-x64.tar.gz")
+    assert(header_of(&archive, "content-type") == "application/gzip")
+
+    for bad in [
+        "/download/kraken-linux-arm64.tar.gz", "/download/secret.txt", "/download/", "/download",
+        "/download/../install.sh", "/install.sh/",
+    ] {
+        assert(get(&srv, bad).status == Status.NotFound, bad)
+    }
+    assert(post(&srv, "/install.sh", "text/plain", "").status == Status.NotFound)
+    fs.remove_all(&folder) else err {
+        assert(false, &err)
+        return
     }
 }
 

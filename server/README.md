@@ -37,19 +37,23 @@ Then open <http://127.0.0.1:8080>.
 | `KRAKEN_DB_PATH` | `--db` | `kraken-site.db` | SQLite database file (or `:memory:`) |
 | `KRAKEN_BIN` | `--kraken-bin` | `kraken` | Path to the `kraken` compiler binary |
 | `KRAKEN_SANDBOX` | `--sandbox` | *(empty)* | Optional path to compiled `docker/sandbox/sandbox` binary |
-| `KRAKEN_GITHUB` | `--github` | `https://github.com/kraken-lang/kraken` | URL substituted for `{{github}}` |
+| `KRAKEN_DOWNLOAD_DIR` | `--download-dir` | *(empty)* | A folder with `install.sh` and the archives. The server keeps them in memory, for `/install.sh` and `/download/` |
+| `KRAKEN_GITHUB` | `--github` | *(empty)* | The address of the repository, for `{{github}}` in the pages. Without it, the pages have no link to it |
 
 ## Deploying on Pier
 
-Pier sets `PORT` automatically and checks `GET /health`. In a Pier container, bind to all interfaces and enable the Linux sandbox binary from `docker/sandbox/`:
-
 ```sh
-KRAKEN_HOST=0.0.0.0 \
-KRAKEN_DB_PATH=/data/kraken-site.db \
-KRAKEN_BIN=/usr/local/bin/kraken \
-KRAKEN_SANDBOX=/usr/local/bin/sandbox \
-./kraken-site
+scripts/deploy-site.sh --probe    # a preview that only attacks the sandbox
+scripts/deploy-site.sh            # a preview of the website
+scripts/deploy-site.sh --prod     # production
 ```
+
+The script builds `kraken` for macOS and Linux on your computer (`scripts/build-downloads.sh`), and Pier builds the rest from `docker/site/Dockerfile`. Run the probe again after a change in `docker/sandbox/`, and before the first deployment on a new server.
+
+- Pier sets `PORT`, and asks `GET /health` if the server is well.
+- The server has to start as root, because only root can give each playground job a user of its own. See `docker/sandbox/README.md`.
+- The playground refuses every program with the word `extern`, because C code doesn't follow the rules of Kraken.
+- Share links are in a file inside the container, so a new version of the website forgets them. They are temporary anyway.
 
 ## Test, Format, and Lint
 

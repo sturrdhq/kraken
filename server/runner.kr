@@ -53,6 +53,9 @@ pub struct Runner {
     }
 
     pub fn run_program(&self, program: &Program) -> Ran fails Trouble {
+        if has_extern(&program.code) {
+            return Ran(outcome: Outcome.CompileError, output: str(""), error: str(NO_C), cut: false)
+        }
         try self.wait_for_turn()
         return when try self.finish(Job.Run(program: program.copy(), uid: self.take_user())) {
             Ran(ran) { ran }
@@ -305,6 +308,30 @@ struct Tools {
     }
 }
 
+const NO_C: &str = "error: the playground can't run programs with `extern`\n  = help: C functions only work in a program on your own computer\n"
+
+/// Whether the word `extern` is anywhere in a program. With it, a program can call every function of C, and then
+/// the rules of Kraken don't hold any more. A comment or a text with this word counts too, so that nobody can
+/// find a way around this with code that only looks like one.
+fn has_extern(code: &str) -> bool {
+    let bytes = code.bytes()
+    let wanted = "extern".bytes()
+    let mut word = 0usize
+    for i in 0..bytes.len() {
+        if is_word(bytes[i]) { continue }
+        if bytes[word..i] == wanted { return true }
+        word = i + 1
+    }
+    return bytes[word..] == wanted
+}
+
+fn is_word(byte: u8) -> bool {
+    return byte == '_' as u8 ||
+        byte >= '0' as u8 && byte <= '9' as u8 ||
+        byte >= 'a' as u8 && byte <= 'z' as u8 ||
+        byte >= 'A' as u8 && byte <= 'Z' as u8
+}
+
 /// What the formatter has said about a program.
 fn formatted(program: &Program, out: &Output) -> Formatted fails Trouble {
     // The sandbox ends with 124 after its time limit, and with 123 if there was too much output.
@@ -409,6 +436,32 @@ test "a visitor only sees what the formatter itself has said" {
     assert(shown(0, true) == "broken")
     assert(shown(123, false) == "broken")
     assert(shown(124, false) == "busy")
+}
+
+test "finds the word extern, and not only parts of a word" {
+    for code in [
+        "extern", "extern \"C\" {}", "\n\textern/**/\"C\"", "fn a() {}extern", "éexterné",
+        "// extern",
+    ] {
+        assert(has_extern(code), code)
+    }
+    for code in ["", "external", "my_extern", "extern2", "Extern", "ext ern"] {
+        assert(!has_extern(code), code)
+    }
+}
+
+test "a program with C functions doesn't run" {
+    let runner = Runner.new("/bin/there-is-no-compiler", "")
+    let program = Program(
+        file: str("a.kr"),
+        code: str("extern \"C\" {\n    fn getpid() -> i32\n}\n"),
+    )
+    let ran = runner.run_program(&program) else _ {
+        assert(false, "it has to answer")
+        return
+    }
+    assert(ran.outcome == Outcome.CompileError)
+    assert(ran.error.contains("can't run programs with `extern`"))
 }
 
 test "remove_tree deletes nested temporary files cleanly" {
