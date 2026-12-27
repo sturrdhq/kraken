@@ -1068,11 +1068,13 @@ typedef unsigned __int128 kr_u128;
 #define KR_LIKELY(x) (x)
 #define KR_UNLIKELY(x) (x)
 #endif
-/* Tells the compiler what is always true, so that it can leave out a test. */
+/* These tell the compiler what is always true and what never runs, so that it can leave out a test. */
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
 #define KR_ALWAYS(c) do { if (!(c)) __builtin_unreachable(); } while (0)
+#define KR_NEVER __builtin_unreachable()
 #else
 #define KR_ALWAYS(c) ((void)0)
+#define KR_NEVER kr_fatal("unreachable")
 #endif
 /* `(KrOpt_x){true, value}` where a `KrOpt_x` has no `is_some` would put `true` into the value. */
 #if defined(__clang__)

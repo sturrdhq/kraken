@@ -1873,9 +1873,23 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    /// The statement that makes `value` have this case, after its values are set.
+    /// The type of `head`, the tag together with the gap behind it. A new value sets both at once, because clang copies a
+    /// gap that was never set in pieces, which is slow.
+    fn head_of(&self, name: &str) -> Option<&'static str> {
+        let Tag::Field(ty) = &*self.tag_of(name) else { return None };
+        match self.layout_of(&Type::Enum(name.to_string())).align {
+            8.. => Some("uint64_t"),
+            4 if *ty == "uint8_t" => Some("uint32_t"),
+            2 => Some("uint16_t"),
+            _ => None,
+        }
+    }
+
+    /// The statement that makes `value` have this case. A tag in a field comes before the values of the case, and one
+    /// inside of them after them.
     fn put_tag(&self, name: &str, value: &str, case: usize) -> String {
         match &*self.tag_of(name) {
+            Tag::Field(_) if self.head_of(name).is_some() => format!("{value}.head = {case}u;"),
             Tag::Field(_) => format!("{value}.tag = {case};"),
             Tag::Inside { large, place, .. } if case != *large => place.put(value, place.next.after(case)),
             Tag::Inside { .. } => format!("KR_ALWAYS({} == {case});", self.tag(name, value)),
@@ -2038,9 +2052,17 @@ impl<'a> CGenerator<'a> {
                             Tag::Field(ty) => format!(" {ty} tag;"),
                             Tag::Inside { .. } => String::new(),
                         };
-                        writeln!(self.out, "    }} u;{last} }};").unwrap();
+                        let head = self.head_of(&e.name).map(|ty| format!(" {ty} head;")).unwrap_or_default();
+                        writeln!(self.out, "    }} u;{last}{head} }};").unwrap();
                     }
                     writeln!(self.out, "}};").unwrap();
+                    if self.head_of(&e.name).is_some() {
+                        writeln!(
+                            self.out,
+                            "_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, \"the tag is the first byte of head\");"
+                        )
+                        .unwrap();
+                    }
                     // If one of these were wrong, a case would write over the place that says which case it is.
                     if let Tag::Inside { large, cases, place, skips } = &*tag && *cases > 1 {
                         writeln!(
@@ -6245,7 +6267,9 @@ impl<'a> CGenerator<'a> {
                     for (_, t) in cases {
                         targeted_bbs.insert(*t);
                     }
-                    targeted_bbs.insert(*default_bb);
+                    if !self.has_all_cases(bb) {
+                        targeted_bbs.insert(*default_bb);
+                    }
                 }
                 IrTerm::Return(_) | IrTerm::Unreachable => {}
             }
@@ -6810,7 +6834,7 @@ impl<'a> CGenerator<'a> {
             }
             update_const_ints_for_inst(inst, &self.addr_taken, &mut self.const_ints);
         }
-        self.emit_term(f, &bb.term, bb.insts.last(), next_bb);
+        self.emit_term(f, bb, next_bb);
         self.folded_exprs.clear();
         self.const_ints.clear();
     }
@@ -7233,6 +7257,11 @@ impl<'a> CGenerator<'a> {
                 variant_idx,
                 fields,
             } => {
+                let tag = self.put_tag(enum_name, &format!("v{dst}"), *variant_idx);
+                let is_first = matches!(&*self.tag_of(enum_name), Tag::Field(_));
+                if is_first {
+                    writeln!(self.out, "    {tag}").unwrap();
+                }
                 for (fidx, fid) in fields.iter().enumerate() {
                     let fe = self.val_expr(*fid);
                     let boxed_fty = self
@@ -7254,7 +7283,9 @@ impl<'a> CGenerator<'a> {
                             .unwrap();
                     }
                 }
-                writeln!(self.out, "    {}", self.put_tag(enum_name, &format!("v{dst}"), *variant_idx)).unwrap();
+                if !is_first {
+                    writeln!(self.out, "    {tag}").unwrap();
+                }
             }
             IrInst::EnumTag {
                 dst,
@@ -8745,10 +8776,18 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    /// `before` is the last instruction before it.
-    fn emit_term(&mut self, f: &IrFunction, term: &IrTerm, before: Option<&IrInst>, next_bb: Option<BlockId>) {
+    /// Whether the block ends with a `when` that has all cases of its enum. C code can't get an enum and nothing can be
+    /// cast to one, so there is never another case. Clang leaves out a comparison when it knows that.
+    fn has_all_cases(&self, bb: &IrBlock) -> bool {
+        let IrTerm::SwitchTag { cases, .. } = &bb.term else { return false };
+        let Some(IrInst::EnumTag { enum_name, .. }) = bb.insts.last() else { return false };
+        let names: HashSet<i128> = cases.iter().map(|(case, _)| *case).collect();
+        self.enums_by_name.get(enum_name).is_some_and(|e| e.variants.len() == names.len())
+    }
+
+    fn emit_term(&mut self, f: &IrFunction, bb: &IrBlock, next_bb: Option<BlockId>) {
         let is_fallthrough = |bb: BlockId| self.active_exit_bb != Some(bb) && Some(bb) == next_bb;
-        match term {
+        match &bb.term {
             IrTerm::Jump(bb) => {
                 if !is_fallthrough(*bb) {
                     let lbl = self.target_label(*bb);
@@ -8799,7 +8838,7 @@ impl<'a> CGenerator<'a> {
                 default_bb,
             } => {
                 let mut cases = cases.clone();
-                if let Some(IrInst::EnumTag { dst, scrutinee: value, enum_name, is_ref }) = before
+                if let Some(IrInst::EnumTag { dst, scrutinee: value, enum_name, is_ref }) = bb.insts.last()
                     && dst == scrutinee
                     && let Tag::Inside { large, cases: count @ 3.., place, .. } = &*self.tag_of(enum_name)
                 {
@@ -8863,7 +8902,9 @@ impl<'a> CGenerator<'a> {
                             writeln!(self.out, "        case {val}LL: goto {lbl};").unwrap();
                         }
                     }
-                    if def_fall {
+                    if self.has_all_cases(bb) {
+                        writeln!(self.out, "        default: KR_NEVER;").unwrap();
+                    } else if def_fall {
                         writeln!(self.out, "        default: break;").unwrap();
                     } else {
                         writeln!(self.out, "        default: goto {def_lbl};").unwrap();
@@ -12805,7 +12846,7 @@ fn plan_loop_outline(
         }
         targets.clear();
         term_targets(&bb.term, &mut targets);
-        for &t in &targets {
+        for &t in targets.iter().filter(|t| targeted_bbs.contains(t)) {
             if body_set.contains(&t) {
                 internal_targeted_bbs.insert(t);
             } else {
