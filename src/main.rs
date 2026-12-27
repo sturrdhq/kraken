@@ -17,6 +17,7 @@ mod ir;
 mod json;
 mod kept_branches;
 mod lexer;
+mod libraries;
 mod lint;
 mod lsp;
 mod lsp_update;
@@ -442,15 +443,33 @@ fn open_project(command: &str, format: ErrorFormat) -> Manifest {
         let message = "no file was given, and no `kraken.toml` was found in this folder or any parent folder";
         fail(format, Failure::new("no-project", message).with_usage(usage_of(command)));
     };
-    manifest::load(root).unwrap_or_else(|problem| {
-        match format {
-            ErrorFormat::Human => {
-                eprint!("{}", problem.render(&ColorMode::Auto.style(io::stderr().is_terminal())));
-            }
-            ErrorFormat::Json => print_json(problem.to_json()),
-        }
-        process::exit(1);
-    })
+    let project = manifest::load(root).unwrap_or_else(|problem| stop_at(&problem, format));
+    // Whoever writes a library sees here what would be refused in a program that uses it.
+    if project.entry.is_none()
+        && let Err(problem) = libraries::check(&project)
+    {
+        stop_at(&problem, format);
+    }
+    project
+}
+
+/// Says what is wrong with a project, and stops.
+fn stop_at(problem: &manifest::Problem, format: ErrorFormat) -> ! {
+    match format {
+        ErrorFormat::Human => eprint!("{}", problem.render(&ColorMode::Auto.style(io::stderr().is_terminal()))),
+        ErrorFormat::Json => print_json(problem.to_json()),
+    }
+    process::exit(1)
+}
+
+/// The file with `fn main` of a project. Stops if it is a library.
+fn entry_of(project: &Manifest, command: &str, format: ErrorFormat) -> String {
+    let Some(entry) = &project.entry else {
+        let message = format!("`{}` is a library, so there is no program to {command}", project.name);
+        let help = "use `kraken check` or `kraken test`, or write a program in `src/main.kr`";
+        fail(format, Failure::new("no-program", message).with_help(help));
+    };
+    entry.display().to_string()
 }
 
 /// The arguments of `kraken test`, with the folder of the project if they don't name a path.
@@ -473,10 +492,14 @@ fn project_folder() -> Option<String> {
 
 /// Loads and checks a file with everything it imports. Prints the mistakes and stops if there are any.
 fn check_program(path: &str, format: ErrorFormat) -> (ast::Program, types::TypeRegistry, modules::Project) {
-    let project = match modules::load(Path::new(path), &modules::Unsaved::new()) {
-        Ok(project) => project,
-        Err(err) => fail(format, Failure::unreadable(path, &err)),
-    };
+    let project = modules::load(Path::new(path), &modules::Unsaved::new());
+    check_loaded(project.unwrap_or_else(|err| fail(format, Failure::unreadable(path, &err))), format)
+}
+
+fn check_loaded(project: modules::Project, format: ErrorFormat) -> (ast::Program, types::TypeRegistry, modules::Project) {
+    if let Some(problem) = &project.library_problem {
+        stop_at(problem, format);
+    }
     let style = ColorMode::Auto.style(io::stderr().is_terminal());
     let stop_after = |errors: &[&Diagnostic]| {
         if errors.is_empty() {
@@ -518,11 +541,22 @@ fn run_check(args: &[String]) {
         }
         i += 1;
     }
-    let path = input.map(str::to_string).unwrap_or_else(|| {
-        open_project("check", format).entry.display().to_string()
-    });
-
-    let (_, registry, _) = check_program(&path, format);
+    let project = if input.is_none() { Some(open_project("check", format)) } else { None };
+    let (path, registry) = match project.as_ref().filter(|project| project.entry.is_none()) {
+        // All files of a library count, because nothing has to import them.
+        Some(library) => {
+            let first = libraries::first_file(library).unwrap_or_default();
+            let all = modules::load_all(&first, &modules::Unsaved::new());
+            let all = all.unwrap_or_else(|err| fail(format, Failure::unreadable(&first.display().to_string(), &err)));
+            (library.top.display().to_string(), check_loaded(all, format).1)
+        }
+        None => {
+            let entry = project.map(|project| entry_of(&project, "check", format));
+            let path = entry.or(input.map(str::to_string)).unwrap_or_default();
+            let registry = check_program(&path, format).1;
+            (path, registry)
+        }
+    };
     if format == ErrorFormat::Json {
         print_json(Vec::new());
         return;
@@ -644,7 +678,7 @@ fn run_build(args: &[String]) {
     let cpu = cpu_for(cpu, release).unwrap_or_else(|failure| fail(format, failure));
     let mut project = None;
     let path = input.unwrap_or_else(|| {
-        project.insert(open_project("build", format)).entry.display().to_string()
+        entry_of(project.insert(open_project("build", format)), "build", format)
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
 
@@ -767,7 +801,7 @@ fn run_exec(args: &[String], for_program: &[String]) {
     let cpu = cpu_for(cpu, release).unwrap_or_else(|failure| stop(failure));
     let mut project = None;
     let path = input.unwrap_or_else(|| {
-        project.insert(open_project("run", ErrorFormat::Human)).entry.display().to_string()
+        entry_of(project.insert(open_project("run", ErrorFormat::Human)), "run", ErrorFormat::Human)
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
     let (module, registry, source) = compile_to_ir(&path, ErrorFormat::Human);

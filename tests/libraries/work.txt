@@ -1,0 +1,371 @@
+=== a_library
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+import { Color as Paint, red } from "colors"
+import "colors/names"
+import find from "colors/names/deep"
+
+fn main() {
+    let c = colors.Color(code: 5)
+    let d: Paint = red()
+    print(c.show(), d.show(), names.of(&d), find("x"))
+    print(c, d == red())
+}
+--- colors/kraken.toml
+library colors
+--- colors/src/color.kr
+pub struct Color {
+    pub code: int
+    pub fn show(&self) -> str { return f"#{self.code}{end()}" }
+}
+--- colors/src/other.kr
+import "names/deep"
+pub fn red() -> Color { return Color(code: deep.find("red") else 0) }
+fn end() -> &str { return "!" }
+test "of the library" { assert(false) }
+--- colors/src/names/names.kr
+import "colors"
+import Color from "colors"
+pub fn of(c: &Color) -> str { return if c.code == colors.red().code { str("red") } else { str("?") } }
+--- colors/src/names/deep/d.kr
+pub fn find(name: &str) -> int? { return if name == "red" { 31 } else { none } }
+$ shop run
+#5! #31! red none
+Color(code: 5) true
+$ shop run --release
+#5! #31! red none
+Color(code: 5) true
+$ shop run src/main.kr
+#5! #31! red none
+Color(code: 5) true
+$ shop check
+ok: src/main.kr (1 struct, 0 enums, 6 functions)
+$ shop/src check
+ok: ../src/main.kr (1 struct, 0 enums, 6 functions)
+$ shop test
+no tests found
+$ colors check
+ok: src (1 struct, 0 enums, 5 functions)
+$ colors lint
+4 files checked, no problems
+$ colors build
+! `colors` is a library, so there is no program to build
+! `kraken check` or `kraken test`
+
+=== two_with_one_name
+--- shop/kraken.toml
+program shop
+[dependencies]
+x = { path = "../one/x" }
+y = { path = "../two/y" }
+--- shop/src/main.kr
+import "x"
+import "y"
+import "std/sync"
+
+fn main() {
+    let a = x.make()
+    let b = y.make()
+    print(a, b)
+    print(x.area(&a), y.area(&b))
+    print(sync_catch(5) else -1)
+}
+
+fn sync_catch(n: int) -> int? { return sync.catch_panic(y.item, n) }
+--- one/x/kraken.toml
+library x
+[dependencies]
+util = { path = "../util" }
+--- one/x/src/x.kr
+import "util"
+pub fn make() -> util.Color { return util.Color(code: 7) }
+pub fn area(c: &util.Color) -> int { return util.twice(c.size()) }
+--- one/util/kraken.toml
+library util
+--- one/util/src/u.kr
+pub trait Sized { fn size(&self) -> int }
+pub struct Color { pub code: int }
+impl Sized for Color { fn size(&self) -> int { return self.code } }
+pub fn twice(n: int) -> int { return n * 2 }
+--- two/y/kraken.toml
+library y
+[dependencies]
+util = { path = "../util" }
+--- two/y/src/y.kr
+import "util"
+pub fn make() -> util.Color { return util.Color(name: str("red"), parts: [1, 2, 3]) }
+pub fn area(c: &util.Color) -> int { return util.twice(c.size()) }
+pub fn item(n: int) -> int { return util.item(n) }
+--- two/util/kraken.toml
+library util
+--- two/util/src/u.kr
+pub trait Sized { fn size(&self) -> int }
+pub struct Color { pub name: str, pub parts: [int] }
+impl Sized for Color { fn size(&self) -> int { return self.parts.len() as int } }
+pub fn twice(n: int) -> int { return n * 200 }
+pub fn item(n: int) -> int {
+    let list = [1, 2]
+    return list[n]
+}
+$ shop run
+> Color(code: 7) Color(name: "red", parts: [1, 2, 3])
+> 14 600
+> -1
+! kraken panic: list index out of bounds: index 5, len 2
+!   --> util/src/u.kr:7:17
+!      in util.item
+!      called by y.item at y/src/y.kr:4:37
+!      called by sync_catch at src/main.kr:13:40
+
+=== the_library_behind_has_the_name_of_a_folder_here
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+import "text"
+import "text/more"
+fn main() { print(colors.show(), text.up("a"), more.x()) }
+--- shop/src/text/t.kr
+pub struct Line { pub n: int }
+pub fn up(s: &str) -> str { return f"here {s} {Line(n: 1)}" }
+--- shop/src/text/more/m.kr
+pub fn x() -> int { return 1 }
+--- colors/kraken.toml
+library colors
+[dependencies]
+text = { path = "../text" }
+--- colors/src/c.kr
+import "text"
+import "text/more"
+pub fn show() -> str { return f"{text.up("b")} {more.x()}" }
+--- text/kraken.toml
+library text
+--- text/src/t.kr
+pub struct Line { pub s: str }
+pub fn up(s: &str) -> str { return f"library {Line(s: str(s))}" }
+--- text/src/more/m.kr
+pub fn x() -> int { return 2 }
+$ shop run
+library Line(s: "b") 2 here a Line(n: 1) 1
+
+=== one_folder_by_several_paths
+--- shop/kraken.toml
+program shop
+[dependencies]
+paint = { path = "../paint" }
+again = { path = "../shop/../paint/." }
+x = { path = "../x" }
+--- shop/src/main.kr
+import "paint"
+import "again"
+import "x"
+fn main() {
+    let mut c = paint.make()
+    c = again.make()
+    c = x.make()
+    print(c)
+}
+--- x/kraken.toml
+library x
+[dependencies]
+p = { path = "../paint" }
+--- x/src/x.kr
+import "p"
+pub fn make() -> p.Color { return p.Color(n: 3) }
+--- paint/kraken.toml
+library paint
+--- paint/src/p.kr
+pub struct Color { pub n: int }
+pub fn make() -> Color { return Color(n: 1) }
+$ shop run
+Color(n: 3)
+
+=== other_capitals (mac)
+--- shop/kraken.toml
+program shop
+[dependencies]
+paint = { path = "../paint" }
+again = { path = "../PAINT" }
+--- shop/src/main.kr
+import "paint"
+import "again"
+fn main() {
+    let mut c = paint.make()
+    c = again.make()
+    print(c)
+}
+--- paint/kraken.toml
+library paint
+--- paint/src/p.kr
+pub struct Color { pub n: int }
+pub fn make() -> Color { return Color(n: 1) }
+$ shop run
+Color(n: 1)
+
+=== a_program_that_shows_the_library
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+test "red" { assert(red() == 31) }
+--- colors/examples/demo/kraken.toml
+program demo
+[dependencies]
+colors = { path = "../.." }
+--- colors/examples/demo/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+$ colors/examples/demo run
+31
+$ colors check
+ok: src (0 structs, 0 enums, 1 function)
+
+=== they_need_each_other
+--- a/kraken.toml
+library a
+[dependencies]
+b = { path = "../b" }
+--- a/src/a.kr
+import "b/deep"
+pub fn one() -> int { return deep.two() }
+--- a/src/low/l.kr
+pub struct Low { pub n: int }
+--- b/kraken.toml
+library b
+[dependencies]
+a = { path = "../a" }
+--- b/src/b.kr
+import "a"
+pub fn all() -> int { return a.one() }
+--- b/src/deep/d.kr
+import Low from "a/low"
+pub fn two() -> int { return Low(n: 2).n }
+--- shop/kraken.toml
+program shop
+[dependencies]
+b = { path = "../b" }
+--- shop/src/main.kr
+import "b"
+fn main() { print(b.all()) }
+$ shop run
+2
+$ a check
+ok: src (1 struct, 0 enums, 2 functions)
+$ b check
+ok: src (1 struct, 0 enums, 3 functions)
+
+=== a_single_file
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+fn main() {}
+--- shop/scripts/try.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ shop run scripts/try.kr
+31
+$ shop/scripts run try.kr
+31
+
+=== a_header_that_nothing_names
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+extern "C" from "math.h" { fn sqrt(x: f64) -> f64 }
+fn main() { print(colors.red(), sqrt(4.0)) }
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+// No extern "C" here, only the word.
+pub fn red() -> int { return 31 }
+--- colors/src/math.h
+#error "this header is not for you"
+$ shop run
+31 2
+
+=== a_name_that_no_import_can_have
+--- my-colors/kraken.toml
+library my-colors
+--- my-colors/src/a.kr
+import "names"
+pub fn red() -> int { return names.n() }
+--- my-colors/src/names/n.kr
+pub fn n() -> int { return 4 }
+--- shop/kraken.toml
+program shop
+[dependencies.colors]
+path = "../my-colors"
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+$ my-colors check
+ok: src (0 structs, 0 enums, 2 functions)
+$ shop run
+4
+
+=== generic_code_and_traits
+--- shop/kraken.toml
+program shop
+[dependencies]
+boxes = { path = "../boxes" }
+--- shop/src/main.kr
+import "boxes"
+import { Named, Box } from "boxes"
+
+struct Dog { age: int }
+impl Named for Dog { fn name(&self) -> str { return f"dog {self.age}" } }
+impl Named for int { fn name(&self) -> str { return f"number {*self}" } }
+
+fn main() {
+    let b = Box(items: [Dog(age: 3), Dog(age: 4)])
+    print(boxes.names(&b), b.count(), boxes.names(&Box(items: [1, 2])))
+    let twice = b.map(|d| d.age * 2)
+    print(twice)
+}
+--- boxes/kraken.toml
+library boxes
+--- boxes/src/b.kr
+pub trait Named { fn name(&self) -> str }
+pub struct Box[T] {
+    pub items: [T]
+    pub fn count(&self) -> int { return self.items.len() as int }
+    pub fn map[U](&self, f: fn(&T) -> U) -> Box[U] {
+        let mut out: [U] = []
+        for x in self.items { out.push(f(x)) }
+        return Box(items: out)
+    }
+}
+pub fn names[T: Named](b: &Box[T]) -> str {
+    let mut out = f""
+    for x in b.items { out = f"{out}{x.name()}," }
+    return out
+}
+$ shop run
+dog 3,dog 4, 2 number 1,number 2,
+Box(items: [6, 8])
+
+=== kraken_in_a_program
+--- shop/kraken.toml
+[package]
+name = "shop"
+version = "0.1.0"
+kraken = "0.1"
+--- shop/src/main.kr
+fn main() { print("hi") }
+$ shop run
+hi
