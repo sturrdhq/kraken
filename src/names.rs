@@ -837,6 +837,9 @@ impl Names<'_> {
             }
             Item::Extern(_) => {}
             Item::Trait(t) => {
+                if let Some(first) = t.type_params.first().filter(|_| !self.is_in_std()) {
+                    self.errors.push(Diagnostic::error("a trait can't have type parameters yet", first.span));
+                }
                 self.in_trait = true;
                 let outer = self.add_type_params(&mut t.type_params, &mut TypeLimits::new());
                 t.functions.iter_mut().for_each(|f| self.function(f));

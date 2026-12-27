@@ -1,0 +1,35 @@
+step 1 102
+own 1 0
+nothing 1
+text 1 small 1
+maybe 1 none
+list 1 ["start"]
+wide 1 Wide(a: 200, b: 1, c: false, d: ["1", "d"])
+step 2 three 3
+own 2 0
+nothing 2
+text 2 small 2
+maybe 2 2
+list 2 ["start", "102"]
+wide 2 Wide(a: 200, b: 2, c: false, d: ["2", "d"])
+step 3 three 3
+own 3 0
+nothing 3 three 3
+text 3 small 0
+maybe 3 Bad(three 3)
+list 3 three 3
+wide 3 Bad(three 3)
+step 4 405
+own 4 Nothing
+nothing 4
+text 4  0
+maybe 4 4
+list 4 three 3
+wide 4 Wide(a: 200, b: 4, c: true, d: ["4", "d"])
+step 5 three 6
+own 5 5
+nothing 5
+text 5 big 0
+maybe 5 5
+list 5 three 3
+wide 5 Wide(a: 200, b: 5, c: true, d: ["5", "d"])

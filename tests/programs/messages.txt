@@ -699,6 +699,7 @@ fn main() {}
 //>   |                          ---          ^^^^^^^^^^
 //>   |                          |
 //>   |                          declared `fails i64` here
+//>   = help: handle the error here with `else err { ... }`
 
 === could be none
 struct User { age: int }

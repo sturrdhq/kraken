@@ -238,7 +238,7 @@ index 00000000..bec16685
 +          }
 +        },
 +        {
-+          "match": "^\\s*(?:(pub)\\s+)?(trait)\\s+([A-Za-z_]\\w*)(?=\\s*(?:\\{|$))",
++          "match": "^\\s*(?:(pub)\\s+)?(trait)\\s+([A-Za-z_]\\w*)(?=\\s*(?:[\\[{]|$))",
 +          "captures": {
 +            "1": {
 +              "name": "storage.modifier.kraken"

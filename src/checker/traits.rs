@@ -148,9 +148,6 @@ impl<'p> ProgramChecker<'p> {
         if !self.traits.decls.get(t.name.name.as_str()).is_some_and(|known| std::ptr::eq(*known, t)) {
             return;
         }
-        if let Some(first) = t.type_params.first().filter(|_| !crate::names::is_std(&t.name.name)) {
-            self.report(Diagnostic::error("a trait can't have type parameters yet", first.span));
-        }
         let of_trait = self.add_stand_ins(t.type_params.iter());
         for (i, f) in t.functions.iter().enumerate() {
             let name = &f.name;

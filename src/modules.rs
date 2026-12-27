@@ -1458,6 +1458,16 @@ pub(crate) mod tests {
         assert!(lints.is_empty(), "{lints:?}");
     }
 
+    /// The file with the traits of the language has some things that no other file can have, such as `trait From[X]`.
+    #[test]
+    fn the_file_with_the_traits_can_be_opened_itself() {
+        let (file, text) = stdlib::files("traits").next().unwrap();
+        let path = Path::new("/no-such-folder/traits").join(file);
+        let project = load(&path, &[(path.clone(), text.to_string())].into()).expect("loads");
+        let errors = project.check().2;
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
     #[test]
     fn kraken_toml_custom_entry_sets_module_root() {
         let root = std::env::temp_dir().join(format!(

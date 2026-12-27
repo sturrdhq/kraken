@@ -106,7 +106,9 @@ pub struct RequestError {
 }
 
 impl Debug for RequestError {
-    fn string(&self) -> str { return f"{self.status.code()} {self.status.reason()}: {self.message}" }
+    fn string(&self) -> str {
+        return f"{self.status.code()} {self.status.reason()}: {self.message}"
+    }
 }
 
 fn refused(status: Status, message: &str) -> RequestError {
