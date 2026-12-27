@@ -114,6 +114,8 @@ pub struct IrClosure {
     /// The variables outside that it uses. Each is a local here, but it lives in the function around it. The closure
     /// only has a pointer to it.
     pub captured: Vec<LocalId>,
+    /// True if the variables live in the closure itself, which is a function value then. See `IrInst::KeepClosure`.
+    pub owns: bool,
 }
 
 impl IrFunction {
@@ -321,6 +323,12 @@ pub enum IrInst {
         dst: LocalId,
         function: String,
         captured: Vec<LocalId>,
+    },
+    /// The same closure as a function value that can be kept: `taken` moves into it.
+    KeepClosure {
+        dst: LocalId,
+        function: String,
+        taken: Vec<LocalId>,
     },
     Const {
         dst: LocalId,
@@ -1231,6 +1239,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     IrInst::MakeStruct { dst, fields, .. }
                     | IrInst::MakeEnum { dst, fields, .. }
                     | IrInst::MakeClosure { dst, captured: fields, .. }
+                    | IrInst::KeepClosure { dst, taken: fields, .. }
                     | IrInst::ListInit {
                         dst,
                         elems: fields,
@@ -1576,6 +1585,10 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::UnwrapOk { dst, res, .. } => format!("%{dst} = unwrap_ok %{res}"),
         IrInst::UnwrapErr { dst, res, .. } => format!("%{dst} = unwrap_err %{res}"),
         IrInst::ListNew { dst, elem_ty } => format!("%{dst} = list_new<{elem_ty}>()"),
+        IrInst::KeepClosure { dst, function, taken } => {
+            let taken: Vec<String> = taken.iter().map(|id| format!("%{id}")).collect();
+            format!("%{dst} = keep closure `{function}`({})", taken.join(", "))
+        }
         IrInst::MakeClosure { dst, function, captured } => {
             let captured: Vec<String> = captured.iter().map(|id| format!("%{id}")).collect();
             format!("%{dst} = closure `{function}`({})", captured.join(", "))
@@ -2427,6 +2440,26 @@ impl<'a> FnLowerer<'a> {
             .drops
             .push((local, Some(fl)));
         self.temp_flags.insert(local, fl);
+    }
+
+    /// A value that is about to be kept. Most values that are copied by themselves are only bits, but a function value can
+    /// be a closure that all its copies share, and that counts them. So a copy out of a variable or a field is one more.
+    fn own_copy(&mut self, value: LocalId) -> LocalId {
+        let ty = &self.locals[value].ty;
+        if self.temp_flags.contains_key(&value) || !self.registry.counts_copies(ty) {
+            return value;
+        }
+        // The address of a function, or `none`. There is nothing to count.
+        if let Some(IrInst::Const { dst, .. } | IrInst::MakeNone { dst, .. }) = self.blocks[self.cur_bb].insts.last()
+            && *dst == value
+        {
+            return value;
+        }
+        let ty = ty.clone();
+        let dst = self.new_local("_shared", ty.clone());
+        self.emit(IrInst::CloneVal { dst, src: value, src_ty: ty.clone(), dst_ty: ty });
+        self.register_temp(dst);
+        dst
     }
 
     fn consume_temp(&mut self, local: LocalId) {
@@ -4181,7 +4214,10 @@ impl<'a> FnLowerer<'a> {
         };
         let expected = expected.or(of_branches);
         let before = self.emitted;
-        let out = self.lower_expr_kind(expr, expected, in_value_pos, move_ident);
+        let mut out = self.lower_expr_kind(expr, expected, in_value_pos, move_ident);
+        if move_ident && !self.terminated {
+            out = out.map(|value| self.own_copy(value));
+        }
         // The checker accepted this program, so a plain value must always lower to something, and a
         // call that gives nothing must at least do something. Without this, a gap here would silently
         // leave code out of the compiled program.
@@ -4912,6 +4948,8 @@ impl<'a> FnLowerer<'a> {
             val: cv,
             len,
         });
+        // Its items can only be ones that are copied by themselves, but each copy can count.
+        self.register_temp(dst);
         Some(dst)
     }
 
@@ -5642,11 +5680,12 @@ impl<'a> FnLowerer<'a> {
                 self.switch_to(entry);
                 // When moving non-copy payload out of an owned enum, mark the scrutinee temp consumed
                 // so ownership transfers to the extracted payload bindings instead of double-freeing.
-                if !is_ref && side.iter().any(|f| !self.registry.is_auto_copy(&f.ty)) {
+                let is_moved = !is_ref && side.iter().any(|f| !self.registry.is_auto_copy(&f.ty));
+                if is_moved {
                     self.consume_temp(scr_id);
                 }
                 for f in side {
-                    self.lower_bound_field(f, scr_id, enum_name.as_ref().unwrap(), is_ref, is_mut_ref);
+                    self.lower_bound_field(f, scr_id, enum_name.as_ref().unwrap(), is_ref, is_mut_ref, !is_moved);
                 }
                 for &flag in flags.iter().filter(|fl| side.iter().all(|f| f.flag != Some(**fl))) {
                     self.emit(IrInst::SetFlag { flag, active: false });
@@ -5786,12 +5825,24 @@ impl<'a> FnLowerer<'a> {
         dst
     }
 
-    /// Copies one field of a variant into the variable that a `when` arm has for it.
-    fn lower_bound_field(&mut self, f: &BoundField, scrutinee: LocalId, enum_name: &str, is_ref: bool, is_mut_ref: bool) {
+    /// Copies one field of a variant into the variable that a `when` arm has for it. If the enum keeps the field, and the
+    /// field counts its copies, this is one more.
+    fn lower_bound_field(
+        &mut self,
+        f: &BoundField,
+        scrutinee: LocalId,
+        enum_name: &str,
+        is_ref: bool,
+        is_mut_ref: bool,
+        is_kept: bool,
+    ) {
         let is_view = f.is_borrowed && self.locals[f.local].ty == Type::StrView && f.ty == Type::Str;
+        let copies = is_kept && !f.is_borrowed && self.registry.counts_copies(&f.ty);
         let dst = if is_view {
             let inner = Box::new(Type::Str);
             self.new_local("_ef_str_ptr", Type::Ref { mutable: false, inner })
+        } else if copies {
+            self.new_local("_ef_copy", f.ty.clone())
         } else {
             f.local
         };
@@ -5809,7 +5860,49 @@ impl<'a> FnLowerer<'a> {
             self.emit(IrInst::StrAsView { dst: f.local, str_val: dst, is_ref: true });
         }
         if let Some(flag) = f.flag {
+            if copies {
+                let ty = f.ty.clone();
+                self.emit(IrInst::CloneVal { dst: f.local, src: dst, src_ty: ty.clone(), dst_ty: ty });
+            }
             self.emit(IrInst::SetFlag { flag, active: true });
+        }
+    }
+
+    /// True if one of `args` can take the function `callee` out of its place, as in `app.handler(&mut app)`. The function
+    /// can be a closure that would be gone then while it still runs. So such a call counts as an owner.
+    fn can_go_before_call(&self, callee: &Expr, args: &[CallArg]) -> bool {
+        let mut names = HashSet::new();
+        in_expr(callee, &mut |node| match node {
+            Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) => _ = names.insert(name.as_str()),
+            _ => {}
+        });
+        args.iter().any(|arg| self.can_change(&arg.value, &names))
+    }
+
+    /// True if working out `expr`, or whoever gets its value, can change one of the variables in `names`.
+    fn can_change(&self, expr: &Expr, names: &HashSet<&str>) -> bool {
+        match &expr.kind {
+            ExprKind::Literal(_) => false,
+            ExprKind::Unary { op: UnaryOp::Ref, expr: inner } => match &inner.kind {
+                ExprKind::Ident(_) => false,
+                ExprKind::Field { object, .. } if matches!(object.kind, ExprKind::Ident(_)) => false,
+                _ => self.can_change(inner, names),
+            },
+            ExprKind::Unary { op, expr: inner } if *op != UnaryOp::RefMut => self.can_change(inner, names),
+            ExprKind::Binary { left, right, .. } => self.can_change(left, names) || self.can_change(right, names),
+            ExprKind::Ident(_) | ExprKind::Field { .. }
+                if self.place_type(expr).is_some_and(|ty| self.registry.is_auto_copy(&ty)) =>
+            {
+                false
+            }
+            _ => {
+                let mut found = false;
+                in_expr(expr, &mut |node| match node {
+                    Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) => found |= names.contains(name.as_str()),
+                    _ => {}
+                });
+                found
+            }
         }
     }
 
@@ -5834,6 +5927,9 @@ impl<'a> FnLowerer<'a> {
                     place: IrPlace::Deref(value),
                 });
                 value = behind;
+            }
+            if self.can_go_before_call(callee, args) {
+                value = self.own_copy(value);
             }
             return self.lower_call_of(IrCallee::Value(value), &sig, None, args);
         }
@@ -6165,7 +6261,7 @@ impl<'a> FnLowerer<'a> {
         self.closure_count += 1;
         let name = format!("closure {} in {}", self.closure_count, self.name);
         let mut lowerer = Self::empty(self.registry, self.key.clone(), name, &f.return_type, &f.error_type);
-        lowerer.closure = Some(IrClosure { ty: f.clone(), captured: Vec::new() });
+        lowerer.closure = Some(IrClosure { ty: f.clone(), captured: Vec::new(), owns: false });
         lowerer
     }
 
@@ -8142,7 +8238,7 @@ impl<'a> FnLowerer<'a> {
             BeforeElse::Place(place, ty) => {
                 let copy = self.new_local("_opt_load", ty);
                 self.emit(IrInst::LoadPlace { dst: copy, place });
-                copy
+                self.own_copy(copy)
             }
             BeforeElse::Value(id) => id,
         };
@@ -8374,7 +8470,7 @@ impl<'a> FnLowerer<'a> {
             BeforeElse::Place(place, ty) => {
                 let copy = self.new_local("_opt_load", ty);
                 self.emit(IrInst::LoadPlace { dst: copy, place });
-                copy
+                self.own_copy(copy)
             }
             BeforeElse::Value(id) => id,
         };
@@ -8581,6 +8677,10 @@ impl<'a> FnLowerer<'a> {
             if matches!(wanted, Type::Fn(_)) && *wanted != actual {
                 let dst = self.new_local("_fn", wanted.clone());
                 self.emit(IrInst::CopyLocal { dst, src: val });
+                if self.temp_flags.contains_key(&val) {
+                    self.consume_temp(val);
+                    self.register_temp(dst);
+                }
                 return self.coerce_if_needed(dst, expected);
             }
         }

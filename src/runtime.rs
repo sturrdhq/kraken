@@ -2366,6 +2366,9 @@ pub static KRAKEN_OS_H: &str = include_str!("runtime/os.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_CLOCK_H: &str = include_str!("runtime/clock.h");
 
+/// Function values that can be a closure with variables of its own.
+pub static KRAKEN_CLOSURES_H: &str = include_str!("runtime/closures.h");
+
 /// `std/os.exec`. Needs `KRAKEN_TEXT_H`, `KRAKEN_SYS_H` and `KRAKEN_CLOCK_H`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_EXEC_H: &str = include_str!("runtime/exec.h");

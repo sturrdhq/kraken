@@ -25,7 +25,7 @@ use crate::ir::{
 use crate::kept_branches::kept_branches;
 use crate::parallel_build;
 use crate::runtime::{
-    KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H,
+    KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H,
     KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::span::Span;
@@ -782,6 +782,62 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/sync::") || self.module.functions.iter().any(|f| f.starts.is_some())
     }
 
+    /// The part of the runtime for closures that are kept, if the program has any.
+    fn emit_kept_runtime(&mut self, has_tasks: bool) {
+        if self.registry.counted.is_empty() {
+            return;
+        }
+        if has_tasks {
+            self.out.push_str("#define KR_KEPT_TASKS 1\n");
+        }
+        self.out.push_str(KRAKEN_CLOSURES_H);
+    }
+
+    /// True for a value of a type that can be a closure with variables of its own.
+    fn is_counted(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Fn(f) if self.registry.is_counted(f))
+    }
+
+    /// The C type of a closure of the function type `ty`, which starts with its code.
+    fn closure_type(&self, ty: &Type) -> String {
+        let Type::Fn(f) = ty else { panic!("compiler bug: `{ty}` is no function") };
+        self.c_type(&Type::Fn(Box::new(FnType { is_closure: true, ..(**f).clone() })))
+    }
+
+    /// Writes the struct with the variables of each closure that is kept, and the function that closes them.
+    fn emit_kept_closures(&mut self, with_bodies: bool) {
+        for f in self.all_functions() {
+            let Some(closure) = f.closure.as_ref().filter(|closure| closure.owns) else { continue };
+            let name = c_fn_name(&f.name);
+            if !with_bodies {
+                let of_field = |id: &LocalId| format!(" {} c{id};", self.c_type(&f.locals[*id].ty));
+                let fields: String = closure.captured.iter().map(of_field).collect();
+                let head = self.closure_type(&Type::Fn(Box::new(closure.ty.clone())));
+                writeln!(self.out, "typedef struct {{ {head} head;{fields} }} KrOutside_{name};").unwrap();
+                writeln!(self.out, "{}void kr_close_{name}(KrKept* kept);", self.decl_linkage()).unwrap();
+                continue;
+            }
+            writeln!(self.out, "{}void kr_close_{name}(KrKept* kept) {{", self.linkage()).unwrap();
+            let drops: Vec<String> = closure
+                .captured
+                .iter()
+                .filter_map(|id| self.emit_drop_call(&f.locals[*id].ty, &format!("&closure->c{id}")))
+                .collect();
+            if !drops.is_empty() {
+                writeln!(self.out, "    KrOutside_{name}* closure = (KrOutside_{name}*)(kept + 1);").unwrap();
+            }
+            for drop in drops {
+                writeln!(self.out, "    {drop};").unwrap();
+            }
+            writeln!(self.out, "    kr_free(kept, sizeof(KrKept) + sizeof(KrOutside_{name}));\n}}").unwrap();
+        }
+    }
+
+    /// True if a copy of a value is only its bits, without a helper.
+    fn is_bits(&self, ty: &Type) -> bool {
+        is_scalar_copy(ty) && !self.is_counted(ty)
+    }
+
     fn linkage(&self) -> &'static str {
         if self.sharded {
             ""
@@ -859,10 +915,12 @@ impl<'a> CGenerator<'a> {
         if self.check_overflow {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
+        self.emit_kept_runtime(uses_sync);
         self.out.push_str("\n/* Generated Types */\n");
         self.emit_forward_typedefs();
         self.emit_container_headers();
         self.emit_value_type_defs_topo();
+        self.emit_kept_closures(false);
         self.emit_const_extern_decls();
         self.emit_helper_decls();
         self.emit_fn_decls();
@@ -1102,6 +1160,7 @@ impl<'a> CGenerator<'a> {
         if uses_bytes {
             self.out.push_str(KRAKEN_BYTES_H);
         }
+        self.emit_kept_runtime(uses_sync);
         self.out.push_str("\n/* ============================================================================\n");
         self.out.push_str(" * Generated Types\n");
         self.out.push_str(" * ============================================================================ */\n\n");
@@ -1109,6 +1168,7 @@ impl<'a> CGenerator<'a> {
         self.emit_forward_typedefs();
         self.emit_container_headers();
         self.emit_value_type_defs_topo();
+        self.emit_kept_closures(false);
         self.emit_sync_box_defs();
         self.emit_consts();
         self.emit_helper_decls();
@@ -1311,6 +1371,10 @@ impl<'a> CGenerator<'a> {
                 // The function types inside it are in the list by now.
                 if !self.fn_types.contains(ty) {
                     self.fn_types.push(ty.clone());
+                    if self.is_counted(ty) {
+                        // A value of this type can be a closure.
+                        self.fn_types.push(Type::Fn(Box::new(FnType { is_closure: true, ..(**f).clone() })));
+                    }
                 }
             }
             _ => {}
@@ -1617,7 +1681,7 @@ impl<'a> CGenerator<'a> {
         }
         // A closure is a struct that starts with its code. After that come pointers to the variables outside.
         for f in self.all_functions() {
-            let Some(closure) = &f.closure else { continue };
+            let Some(closure) = f.closure.as_ref().filter(|closure| !closure.owns) else { continue };
             let captured: String =
                 closure.captured.iter().map(|id| format!(" {}* c{id};", self.c_type(&f.locals[*id].ty))).collect();
             let head = self.c_type(&Type::Fn(Box::new(closure.ty.clone())));
@@ -2347,7 +2411,7 @@ impl<'a> CGenerator<'a> {
                 )
                 .unwrap();
             }
-            if self.registry.can_explicit_copy(ty) && !matches!(ty, Type::Str | Type::StrView) && !is_scalar_copy(ty) {
+            if self.registry.can_explicit_copy(ty) && !matches!(ty, Type::Str | Type::StrView) && !self.is_bits(ty) {
                 writeln!(self.out, "{decl}{ct} kr_clone_{m}({ct} v);").unwrap();
             }
             if needs_eq_helper(ty) {
@@ -2498,6 +2562,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_sharded_non_inline_helper_defs(&mut self) {
+        self.emit_kept_closures(true);
         if self.list_set.contains(&Type::StrView) {
             self.emit_str_lines_helper();
         }
@@ -2521,7 +2586,7 @@ impl<'a> CGenerator<'a> {
             }
             if self.registry.can_explicit_copy(ty)
                 && !matches!(ty, Type::Str | Type::StrView)
-                && !is_scalar_copy(ty)
+                && !self.is_bits(ty)
                 && !scc_dispatch.clone_emitted.contains(ty)
             {
                 self.emit_clone_helper(ty);
@@ -2552,6 +2617,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_helper_defs(&mut self) {
+        self.emit_kept_closures(true);
         // 1. Monomorphized List methods
         let lists = self.lists.clone();
         for elem in &lists {
@@ -2621,7 +2687,7 @@ impl<'a> CGenerator<'a> {
             }
             if self.registry.can_explicit_copy(ty)
                 && !matches!(ty, Type::Str | Type::StrView)
-                && !is_scalar_copy(ty)
+                && !self.is_bits(ty)
                 && !scc_dispatch.clone_emitted.contains(ty)
             {
                 self.emit_clone_helper(ty);
@@ -2821,7 +2887,7 @@ impl<'a> CGenerator<'a> {
     fn emit_clone_expr(&self, ty: &Type, val_expr: &str) -> String {
         if *ty == Type::Str {
             format!("kr_str_clone({val_expr})")
-        } else if *ty == Type::StrView || is_scalar_copy(ty) {
+        } else if *ty == Type::StrView || self.is_bits(ty) {
             val_expr.to_string()
         } else if self.registry.can_explicit_copy(ty) {
             format!("kr_clone_{}({val_expr})", self.mangle(ty))
@@ -2941,7 +3007,7 @@ impl<'a> CGenerator<'a> {
                 )
                 .unwrap();
             }
-            let swap_body = if is_scalar_copy(elem) {
+            let swap_body = if self.is_bits(elem) {
                 format!("    {{ {ct} _tmp = a->data[i]; a->data[i] = a->data[j]; a->data[j] = _tmp; }}")
             } else {
                 format!("    if (i != j) {{ {ct} _tmp = a->data[i]; a->data[i] = a->data[j]; a->data[j] = _tmp; }}")
@@ -3071,12 +3137,12 @@ impl<'a> CGenerator<'a> {
         }
 
         // bounds-checked index helpers (const and mut), plus pointer+len variants for hoisted buffers
-        let swap_body = if is_scalar_copy(elem) {
+        let swap_body = if self.is_bits(elem) {
             format!("    {{ {ct} _tmp = l->data[i]; l->data[i] = l->data[j]; l->data[j] = _tmp; }}")
         } else {
             format!("    if (i != j) {{ {ct} _tmp = l->data[i]; l->data[i] = l->data[j]; l->data[j] = _tmp; }}")
         };
-        let ptr_swap_body = if is_scalar_copy(elem) {
+        let ptr_swap_body = if self.is_bits(elem) {
             format!("    {{ {ct} _tmp = d[i]; d[i] = d[j]; d[j] = _tmp; }}")
         } else {
             format!("    if (i != j) {{ {ct} _tmp = d[i]; d[i] = d[j]; d[j] = _tmp; }}")
@@ -4742,7 +4808,7 @@ impl<'a> CGenerator<'a> {
         for ty in scc_types {
             if !self.registry.can_explicit_copy(ty)
                 || matches!(ty, Type::Str | Type::StrView)
-                || is_scalar_copy(ty)
+                || self.is_bits(ty)
             {
                 continue;
             }
@@ -4793,7 +4859,7 @@ impl<'a> CGenerator<'a> {
         indent: &str,
     ) {
         if self.direct_scc_of(ty) != Some(scc_id) {
-            if !is_scalar_copy(ty) && *ty != Type::StrView {
+            if !self.is_bits(ty) && *ty != Type::StrView {
                 let c = self.emit_clone_expr(ty, &format!("(*{src_ptr})"));
                 writeln!(self.out, "{indent}*{dst_ptr} = {c};").unwrap();
             } else {
@@ -5545,6 +5611,7 @@ impl<'a> CGenerator<'a> {
         let link = self.linkage();
         writeln!(self.out, "{link}void kr_drop_{m}({ct}* v) {{").unwrap();
         match ty {
+            Type::Fn(_) => writeln!(self.out, "    kr_kept_drop((uintptr_t)*v);").unwrap(),
             Type::List(elem) => {
                 let ect = self.c_type(elem);
                 writeln!(self.out, "    if (v->data != NULL) {{").unwrap();
@@ -5716,6 +5783,7 @@ impl<'a> CGenerator<'a> {
         let link = self.linkage();
         writeln!(self.out, "{link}{ct} kr_clone_{m}({ct} v) {{").unwrap();
         match ty {
+            Type::Fn(_) => writeln!(self.out, "    return ({ct})kr_kept_copy((uintptr_t)v);").unwrap(),
             Type::List(elem) => {
                 let em = self.mangle(elem);
                 let ect = self.c_type(elem);
@@ -5739,7 +5807,7 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
             Type::Array(elem, len) => {
-                if *len > 0 && !is_scalar_copy(elem) && **elem != Type::StrView {
+                if *len > 0 && !self.is_bits(elem) && **elem != Type::StrView {
                     let clone_el = self.emit_clone_expr(elem, "v.data[i]");
                     writeln!(
                         self.out,
@@ -5764,7 +5832,7 @@ impl<'a> CGenerator<'a> {
                      \x20   out.entries = ({entry_ct}*)kr_xmalloc(kr_map_bytes(v.cap, sizeof({entry_ct})));"
                 )
                 .unwrap();
-                if is_scalar_copy(k) && (is_scalar_copy(v) || self.has_nothing(v)) {
+                if self.is_bits(k) && (self.is_bits(v) || self.has_nothing(v)) {
                     writeln!(self.out, "    memcpy(out.entries, v.entries, kr_map_bytes(v.cap, sizeof({entry_ct})));")
                         .unwrap();
                 } else {
@@ -5792,7 +5860,7 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    {ct} out = v;").unwrap();
                 if let Some(&s) = self.structs_by_name.get(name) {
                     for (fname, fty) in &s.fields {
-                        if !is_scalar_copy(fty) && *fty != Type::StrView {
+                        if !self.is_bits(fty) && *fty != Type::StrView {
                             let c = self.emit_clone_expr(fty, &format!("v.f_{fname}"));
                             writeln!(self.out, "    out.f_{fname} = {c};").unwrap();
                         }
@@ -5823,7 +5891,7 @@ impl<'a> CGenerator<'a> {
                                         "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); *_b = {c}; out.u.v{vidx}.f{fidx} = _b; }}"
                                     )
                                     .unwrap();
-                                } else if !is_scalar_copy(fty) && *fty != Type::StrView {
+                                } else if !self.is_bits(fty) && *fty != Type::StrView {
                                     let c = self.emit_clone_expr(
                                         fty,
                                         &format!("v.u.v{vidx}.f{fidx}"),
@@ -6745,9 +6813,14 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str("    (void)closure;\n");
             }
         }
+        let owns = f.closure.as_ref().is_some_and(|closure| closure.owns);
         for id in outside.iter().filter(|id| live_locals[**id]) {
             let ct = self.c_type(&f.locals[*id].ty);
-            writeln!(self.out, "    {ct}* const c{id} = ((KrOutside_{cname} const*)closure)->c{id};").unwrap();
+            match owns {
+                // The variables are in the closure itself. It only reads them, but a pointer to one has no `const` here.
+                true => writeln!(self.out, "    {ct}* const c{id} = &((KrOutside_{cname}*)(uintptr_t)closure)->c{id};").unwrap(),
+                false => writeln!(self.out, "    {ct}* const c{id} = ((KrOutside_{cname} const*)closure)->c{id};").unwrap(),
+            }
         }
         let start = self.out.len();
 
@@ -7926,11 +7999,12 @@ impl<'a> CGenerator<'a> {
                 if *len == 0 {
                     writeln!(self.out, "    (void)v{val}; v{dst}._empty = 0;").unwrap();
                 } else {
-                    writeln!(
-                        self.out,
-                        "    for (size_t _ri = 0; _ri < {len}ULL; _ri++) v{dst}.data[_ri] = v{val};"
-                    )
-                    .unwrap();
+                    // Such an item can count its copies.
+                    let item = match self.registry.needs_drop(self.local_type(*val)) {
+                        true => self.emit_clone_expr(self.local_type(*val), &format!("v{val}")),
+                        false => format!("v{val}"),
+                    };
+                    writeln!(self.out, "    for (size_t _ri = 0; _ri < {len}ULL; _ri++) v{dst}.data[_ri] = {item};").unwrap();
                 }
             }
             IrInst::ArrayGet {
@@ -8401,6 +8475,18 @@ impl<'a> CGenerator<'a> {
                 }
                 writeln!(self.out, "    v{dst} = &k{dst}.head;").unwrap();
             }
+            IrInst::KeepClosure { dst, function, taken } => {
+                let name = c_fn_name(function);
+                let to = self.c_type(self.local_type(*dst));
+                writeln!(self.out, "    {{ KrKept* kept = kr_kept_new(sizeof(KrKept) + sizeof(KrOutside_{name}), kr_close_{name});").unwrap();
+                writeln!(self.out, "    KrOutside_{name}* closure = (KrOutside_{name}*)(kept + 1);").unwrap();
+                writeln!(self.out, "    closure->head.code = {name};").unwrap();
+                let made = self.module.functions.iter().find(|f| f.name == *function).unwrap();
+                for (inside, value) in made.captured().iter().zip(taken) {
+                    writeln!(self.out, "    closure->c{inside} = {};", self.val_expr(*value)).unwrap();
+                }
+                writeln!(self.out, "    v{dst} = ({to})((uintptr_t)kept | KR_KEPT); }}").unwrap();
+            }
             IrInst::NullFail { function, at } => {
                 let message = format!("the C function `{function}` gave null, but its type has no `?`");
                 let at = self.at(*at);
@@ -8411,6 +8497,10 @@ impl<'a> CGenerator<'a> {
                 let is_c = matches!(callee, IrCallee::Function(name) if self.registry.c_functions.contains(name));
                 let closure = match callee {
                     IrCallee::Value(value) => Some(*value).filter(|id| self.local_type(*id).as_closure().is_some()),
+                    _ => None,
+                };
+                let kept = match callee {
+                    IrCallee::Value(value) => Some(*value).filter(|id| self.is_counted(self.local_type(*id))),
                     _ => None,
                 };
                 let value = |a: &LocalId| if is_c { self.c_argument(*a) } else { self.val_expr(*a) };
@@ -8430,6 +8520,22 @@ impl<'a> CGenerator<'a> {
                     let parts: String = parts.iter().map(|part| format!(", {part}")).collect();
                     let to = dst.map_or(String::new(), |d| format!("v{d} = "));
                     writeln!(self.out, "    {{ {ty}_code code = v{value}->code; {to}code(v{value}{parts}); }}").unwrap();
+                    return;
+                }
+                // A value of this type is a function, or a closure with variables of its own.
+                if let Some(value) = kept {
+                    let code = self.closure_type(self.local_type(value));
+                    let of_closure: String = parts.iter().map(|part| format!(", {part}")).collect();
+                    let to = dst.map_or(String::new(), |d| format!("v{d} = "));
+                    writeln!(
+                        self.out,
+                        "    if (kr_is_kept((uintptr_t)v{value})) {{\n\
+                         \x20       {code} const* closure = ({code} const*)kr_kept_closure((uintptr_t)v{value});\n\
+                         \x20       {to}closure->code(closure{of_closure});\n\
+                         \x20   }} else {to}v{value}({});",
+                        parts.join(", ")
+                    )
+                    .unwrap();
                     return;
                 }
                 let call = format!("{callee}({})", parts.join(", "));
@@ -12916,7 +13022,8 @@ fn classify_inst_for_hoist(
         }
         IrInst::MakeStruct { dst, fields, .. }
         | IrInst::MakeEnum { dst, fields, .. }
-        | IrInst::MakeClosure { dst, captured: fields, .. } => {
+        | IrInst::MakeClosure { dst, captured: fields, .. }
+        | IrInst::KeepClosure { dst, taken: fields, .. } => {
             disq!(*dst);
             for f in fields {
                 disq!(*f);
@@ -13192,6 +13299,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::LoadPlace { dst, .. }
         | IrInst::MakeStruct { dst, .. }
         | IrInst::MakeClosure { dst, .. }
+        | IrInst::KeepClosure { dst, .. }
         | IrInst::MakeEnum { dst, .. }
         | IrInst::EnumTag { dst, .. }
         | IrInst::EnumField { dst, .. }
@@ -14036,7 +14144,7 @@ fn analyze_loop_elem_promo(
     // with an unconditional write in `body_entry` and a conditional write in another block.
     let mut bufs_by_ptr: HashMap<String, (LocalId, Type, Vec<LocalId>)> = HashMap::new();
     for (&lid, hb) in hoisted_bufs {
-        if !hb.is_mut || hb.is_str || !is_scalar_copy(&hb.elem_ty) {
+        if !hb.is_mut || hb.is_str || !is_scalar_copy(&hb.elem_ty) || registry.needs_drop(&hb.elem_ty) {
             continue;
         }
         if struct_ref_promo
@@ -14417,7 +14525,8 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         }
         IrInst::MakeStruct { fields, .. }
         | IrInst::MakeEnum { fields, .. }
-        | IrInst::MakeClosure { captured: fields, .. } => {
+        | IrInst::MakeClosure { captured: fields, .. }
+        | IrInst::KeepClosure { taken: fields, .. } => {
             for f in fields {
                 on_read(*f);
             }

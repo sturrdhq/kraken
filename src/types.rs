@@ -996,6 +996,31 @@ impl FnType {
         self.params.iter().chain([&self.return_type]).chain(&self.error_type)
     }
 
+    /// The same type without any `from`. Values go between types that differ only in that.
+    pub fn without_from(&self) -> Self {
+        fn plain(ty: &Type) -> Type {
+            match ty {
+                Type::Fn(f) => Type::Fn(Box::new(f.without_from())),
+                Type::Ref { mutable, inner } => Type::make_ref(*mutable, plain(inner)),
+                Type::List(item) => Type::List(Box::new(plain(item))),
+                Type::Array(item, len) => Type::Array(Box::new(plain(item)), *len),
+                Type::Optional(inner) => Type::Optional(Box::new(plain(inner))),
+                Type::Map(key, value) => Type::Map(Box::new(plain(key)), Box::new(plain(value))),
+                Type::Fallible { ok, err } => Type::Fallible { ok: Box::new(plain(ok)), err: Box::new(plain(err)) },
+                _ => ty.clone(),
+            }
+        }
+        Self {
+            params: self.params.iter().map(plain).collect(),
+            param_from: vec![Vec::new(); self.params.len()],
+            return_type: plain(&self.return_type),
+            return_from: None,
+            error_type: self.error_type.as_ref().map(plain),
+            error_from: None,
+            is_closure: self.is_closure,
+        }
+    }
+
     pub fn has_from(&self) -> bool {
         let stores = self.param_from.iter().any(|sources| !sources.is_empty());
         stores || self.return_from.is_some() || self.error_from.is_some()
@@ -1232,6 +1257,9 @@ pub struct TypeRegistry {
     pub c_structs: HashSet<String>,
     /// The functions that are written in C.
     pub c_functions: HashSet<String>,
+    /// The types of function values that can be a closure with variables of its own. Such a value has a counter, see
+    /// `is_counted`. Each type is here without its `from`.
+    pub counted: HashSet<FnType>,
 }
 
 /// `trait Shape { ... }`.
@@ -1861,6 +1889,18 @@ impl TypeRegistry {
         }
     }
 
+    /// True if a function value of this type can be a closure with variables of its own: one block that all copies of the
+    /// value share. A program that never puts such a closure into this type has plain addresses of functions there. The
+    /// checker finds out which types those are, so this is only known after it.
+    pub fn is_counted(&self, f: &FnType) -> bool {
+        !f.is_closure && !self.counted.is_empty() && self.counted.contains(&f.without_from())
+    }
+
+    /// True for a value that is copied by itself, where a copy adds one to a counter.
+    pub fn counts_copies(&self, ty: &Type) -> bool {
+        !self.counted.is_empty() && self.is_auto_copy(ty) && self.needs_drop(ty)
+    }
+
     /// True if something has to be done when a value of type `ty` goes away: it owns memory (`str`,
     /// `[T]`, `[K: V]`, a boxed recursive `T?` or enum payload), or it closes itself.
     pub fn needs_drop(&self, ty: &Type) -> bool {
@@ -1871,6 +1911,7 @@ impl TypeRegistry {
     fn needs_drop_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
         match ty {
             Type::Str | Type::List(_) | Type::Map(_, _) => true,
+            Type::Fn(f) => self.is_counted(f),
             Type::Optional(inner) => {
                 self.is_boxed_optional(inner) || self.needs_drop_inner(inner, visited)
             }

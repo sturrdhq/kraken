@@ -205,7 +205,8 @@ pub fn names_in(f: &IrFunction) -> impl Iterator<Item = &str> {
     f.blocks.iter().flat_map(|block| &block.insts).filter_map(|inst| match inst {
         IrInst::Call { callee: IrCallee::Function(name) | IrCallee::Closure { function: name, .. }, .. }
         | IrInst::Const { value: IrConst::Function(name), .. }
-        | IrInst::MakeClosure { function: name, .. } => Some(&name[..]),
+        | IrInst::MakeClosure { function: name, .. }
+        | IrInst::KeepClosure { function: name, .. } => Some(&name[..]),
         _ => None,
     })
 }

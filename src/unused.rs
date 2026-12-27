@@ -97,7 +97,7 @@ impl<'a> Search<'a> {
                     self.function(name);
                     continue;
                 }
-                IrInst::MakeClosure { function, .. } => {
+                IrInst::MakeClosure { function, .. } | IrInst::KeepClosure { function, .. } => {
                     self.function(function);
                     continue;
                 }
