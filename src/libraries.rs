@@ -4,7 +4,7 @@
 //! Nothing of a library runs here, and nothing outside of its folder is read. Its files follow rules that hold on every
 //! system: no links, no names that a Mac can't tell apart, and no C.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::{fs, io};
 use std::os::unix::fs::MetadataExt;
@@ -222,7 +222,8 @@ fn open(word: &str, folder: PathBuf) -> Result<(Manifest, Texts), Problem> {
 /// The first file of a library, to open it with all others.
 pub fn first_file(library: &Manifest) -> Option<PathBuf> {
     let entries = walk(library).ok()?;
-    let files = entries.iter().filter(|entry| matches!(entry.kind, Kind::File(_)) && entry.path.ends_with(".kr"));
+    let counts = |entry: &&Entry| matches!(entry.kind, Kind::File(_)) && entry.path.ends_with(".kr") && !is_hidden(&entry.path);
+    let files = entries.iter().filter(counts);
     // The ones directly in `src` come first.
     let first = files.min_by_key(|entry| (entry.path.contains('/'), entry.path.clone()))?;
     Some(library.root.join(SOURCES).join(&first.path))
@@ -303,7 +304,6 @@ pub const SHOWN: &str = "\u{0}";
 
 /// Checks the names below `src`, and returns the `.kr` files. An error has the path, and a message with [`SHOWN`] for it.
 pub fn check_names<'a>(library: &str, entries: &'a [Entry]) -> Result<Vec<&'a str>, (String, String)> {
-    let is_hidden = |path: &str| path.split('/').any(|part| part.starts_with('.'));
     // What is in a hidden folder is never used, but the folder itself could be a link.
     let seen = entries.iter().filter(|entry| !entry.path.rsplit_once('/').is_some_and(|(folder, _)| is_hidden(folder)));
     let seen: Vec<&Entry> = seen.collect();
@@ -316,11 +316,10 @@ pub fn check_names<'a>(library: &str, entries: &'a [Entry]) -> Result<Vec<&'a st
     }
     let counts = |entry: &&&Entry| !is_hidden(&entry.path) && (entry.kind == Kind::Folder || entry.path.ends_with(".kr"));
     let (mut files, mut bytes) = (Vec::new(), 0);
-    let mut folders: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut folders: BTreeMap<&str, BTreeSet<(&str, bool)>> = BTreeMap::new();
     for entry in seen.iter().filter(counts) {
-        let (folder, name) = entry.path.rsplit_once('/').unwrap_or(("", &entry.path));
         match entry.kind {
-            _ if name == "main.kr" => return Err((entry.path.clone(), is_no_library(library))),
+            _ if entry.path.rsplit('/').next() == Some("main.kr") => return Err((entry.path.clone(), is_no_library(library))),
             Kind::File(length) => {
                 files.push(&entry.path[..]);
                 bytes += length;
@@ -328,10 +327,16 @@ pub fn check_names<'a>(library: &str, entries: &'a [Entry]) -> Result<Vec<&'a st
             Kind::Folder => {}
             _ => return Err((entry.path.clone(), format!("`{SHOWN}` is not an ordinary file"))),
         }
-        folders.entry(folder).or_default().push(name.to_string());
+        // In a commit that somebody made by hand, a folder can be in a path without an entry of its own.
+        let (mut path, mut is_folder) = (&entry.path[..], entry.kind == Kind::Folder);
+        while !path.is_empty() {
+            let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+            folders.entry(folder).or_default().insert((name, is_folder));
+            (path, is_folder) = (folder, true);
+        }
     }
     for (folder, names) in folders {
-        if let Some(why) = wrong_names(names) {
+        if let Some(why) = wrong_names(names.into_iter().map(|(name, _)| name.to_string()).collect()) {
             return Err((folder.to_string(), format!("{why} in `{SHOWN}`")));
         }
     }
@@ -346,6 +351,10 @@ pub fn check_names<'a>(library: &str, entries: &'a [Entry]) -> Result<Vec<&'a st
 fn is_no_library(library: &str) -> String {
     let library = if library.is_empty() { "this".to_string() } else { format!("`{library}`") };
     format!("{library} is a program and not a library, because it has `{SHOWN}`")
+}
+
+fn is_hidden(path: &str) -> bool {
+    path.split('/').any(|part| part.starts_with('.'))
 }
 
 /// Looks for names in one folder that aren't the same on every system.
