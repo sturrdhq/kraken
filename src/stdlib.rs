@@ -924,9 +924,12 @@ import { show_item, shown } from "std/traits"
 /// Runs `f` in a new lightweight M:N task on the worker pool. `wait` on the task gives its result:
 ///
 /// ```
-/// let task = sync.spawn(count_words)
+/// let task = sync.spawn(|| count_words(&text))
 /// print(task.wait())
 /// ```
+///
+/// What the closure uses moves into the task, and numbers are copied. For anything that is still needed outside, give it
+/// a `.copy()` or a `sync.shared(..)`.
 ///
 /// Without `wait`, the task still runs to its end.
 pub fn spawn[R](f: fn() -> R) -> Task[R] {

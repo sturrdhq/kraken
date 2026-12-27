@@ -18,9 +18,6 @@ use crate::types::{SigPlaces, TASK};
 pub(super) enum Runs {
     /// So what it took is its own, and it can give that away.
     Once,
-    /// It can only read what it took. This is for closures that are kept.
-    #[allow(dead_code)]
-    Often,
 }
 
 /// What moves into a closure, and the name that each place has in its body after that.
