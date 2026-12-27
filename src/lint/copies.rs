@@ -33,6 +33,7 @@ pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
         borrows: HashMap::new(),
         calls: HashMap::new(),
         loops: Vec::new(),
+        closures: Vec::new(),
     };
     for item in &program.items {
         if let Item::Test(test) = item {
@@ -80,6 +81,7 @@ struct Code<'a> {
     calls: HashMap<Span, (&'a Expr, &'a [CallArg])>,
     /// Everything that can run more than once.
     loops: Vec<Span>,
+    closures: Vec<Span>,
 }
 
 impl<'a> Code<'a> {
@@ -125,7 +127,10 @@ impl<'a> Code<'a> {
                 self.calls.extend(args.iter().map(|arg| (arg.value.span, (&**callee, &args[..]))));
             }
             // Whoever gets it can call it more than once.
-            ExprKind::Closure(_) => self.loops.push(expr.span),
+            ExprKind::Closure(_) => {
+                self.loops.push(expr.span);
+                self.closures.push(expr.span);
+            }
             _ => {}
         }
     }
@@ -236,13 +241,18 @@ impl<'a> Code<'a> {
         }
         // It can run again without a new variable.
         let runs_again = |body: &Span| has(*body, at) && !has(*body, symbol.span);
+        // In `each(|n| print(n, name), keep(&name))`, the closure points at `name` until `each` has ended.
+        let is_held = |used: Span| {
+            let mut around = self.closures.iter().filter(|closure| has(**closure, used) && !has(**closure, at));
+            around.any(|closure| self.needed_by.iter().any(|(part, by)| has(*part, *closure) && has(*by, at)))
+        };
         // Nothing can still point into the text.
         let is_done = |used: Span| {
             // `print(name, keep(&name))` reads `name` after the call in it.
             let is_over = |value| self.needed_by.get(value).is_none_or(|by| !has(*by, at) || *value == at);
             let is_gone = |borrow| (self.copies.contains(borrow) || self.looked_up.contains(borrow)) && is_over(borrow);
             let is_read = self.read.contains(&used) && is_over(&used);
-            used.start < at.end && (is_read || self.borrows.get(&used).is_some_and(is_gone))
+            used.start < at.end && !is_held(used) && (is_read || self.borrows.get(&used).is_some_and(is_gone))
         };
         if self.loops.iter().any(runs_again) || !uses_in(symbol).all(is_done) {
             return None;
@@ -401,7 +411,8 @@ mod tests {
     #[test]
     fn a_text_that_nothing_uses_afterwards() {
         let function = "fn keep(text: str) -> User { return User(name: text) }\n\n\
-                        fn each(f: &fn(str)) { for i in 0..2 { f(f\"{i}\") } }";
+                        fn each(f: &fn(str)) { for i in 0..2 { f(f\"{i}\") } }\n\n\
+                        fn with(f: &fn(int), user: User) { f(1); print(user.name) }";
         let better = [
             "print(keep(&name).name)",
             "print(name); print(keep(&name).name)",
@@ -417,6 +428,7 @@ mod tests {
             "let mut all: [str] = [\"x\"]; all[0] = &name",
             "let mut all: [str] = []; all.push(&name)",
             "each(|x| print(x == name)); print(keep(&name).name)",
+            "with(|x| print(x == name), keep(\"x\")); with(|x| print(x), keep(&name))",
             "each(|x| { let own = str(\"y\"); print(x, keep(&own).name) })",
             "each(|x: str| { print(x); print(keep(&x).name) })",
         ];
@@ -440,6 +452,10 @@ mod tests {
             "let mut ages: [str: usize] = [:]; print(ages.get_or_insert(&name, keep(&name).name.len()))",
             // A closure can run more than once, and a closure can't give away what is outside of it.
             "each(|x| print(keep(&name).name, x))",
+            // The closure points at the text until the call around it has ended.
+            "with(|x| print(x, name), keep(&name))",
+            "with(|x| each(|y| print(x, y, name)), keep(&name))",
+            "with(|x| print(x, keep(&name).name), keep(&name))",
             "each(|x| { if x == \"0\" { print(keep(&name).name) } })",
             // Here the text is only looked up.
             "let ages: [str: int] = [\"x\": 1]; print(ages.contains(&name), ages.get(&name))",
