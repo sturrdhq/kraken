@@ -62,6 +62,15 @@ struct partly {
 union two { int *a; const char *b; };
 typedef union { union two one, other; int n; } pair_of_two;
 
+// Some fields of its parts without a name are further back.
+typedef union {
+    struct { uint32_t low; int32_t high; };
+    struct { uint32_t low; int32_t high; } parts;
+    struct { long long key; int *place; };
+    int64_t all[2];
+    int64_t first;
+} large_integer;
+
 // Its union has no name.
 struct tagged {
     int kind;

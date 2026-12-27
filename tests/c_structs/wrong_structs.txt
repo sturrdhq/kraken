@@ -200,3 +200,10 @@ error: the header doesn't say what is in `hidden`
    |            ^^^^^^
    = help: write only `struct hidden`, and use it with a pointer
 
+error: struct `huge` is too large for the stack (20971524 bytes, limit is 2097152)
+  --> main.kr:32:12
+   |
+32 |     struct huge { n: i32, .. }
+   |            ^^^^
+   = help: write only `struct huge`, and use it with a pointer
+

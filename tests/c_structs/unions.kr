@@ -12,6 +12,7 @@ extern "C" from "unions.h" {
     struct partly { b: u32, a: u8, last: u8, .. }
     union two { a: *mut i32?, b: *u8? }
     union pair_of_two { one: two, other: two, .. }
+    union large_integer { first: i64, low: u32, high: i32, .. }
     struct tagged { kind: i32, number: f64, after: i32, .. }
     fn tagged_sum(t: *tagged) -> f64
     struct with_union { value: number, kind: i32, .. }
@@ -75,8 +76,16 @@ fn parts() {
     let mut both = pair_of_two(one: two(..))
     both.other = two(..)
     print(both.one.a == none, both.other.b == none)
+    let mut large = large_integer(high: 1)
+    print(large.first, large.low, large.high)
+    large.high += 1
+    large.low = 5
+    add_one(&mut large.high)
+    print(large.first, large.copy().high)
     print(partly(..).b, with_union(..).kind, common(..))
 }
+
+fn add_one(to: &mut i32) { *to += 1 }
 
 fn set(to: &mut i64, value: i64) { *to = value }
 

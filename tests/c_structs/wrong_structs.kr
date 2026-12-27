@@ -29,6 +29,7 @@ extern "C" from "wrong_structs.h" {
     struct far { n: i32 }
     struct atom { n: i32 }
     struct hidden { n: i32 }
+    struct huge { n: i32, .. }
 }
 
 fn main() {}
