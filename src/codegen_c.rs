@@ -163,20 +163,19 @@ pub(crate) struct ShardedC {
 }
 
 /// Emits a shared header (`kr_shared.h`), a globals/helpers shard, an optional stdlib/main shard,
-/// and `num_shards` user-function shards for parallel compilation.
+/// and user-function shards for parallel compilation.
 pub(crate) fn emit_c_sharded(
     module: &IrModule,
     registry: &TypeRegistry,
     check_overflow: bool,
     test_mode: bool,
-    num_shards: usize,
     runtime_header_prefix: &str,
     tasks_shard_preamble: &str,
 ) -> ShardedC {
     let slots = OnceCell::new();
     let mut cg = CGenerator::new(module, registry, &slots, check_overflow, test_mode);
     cg.sharded = true;
-    cg.generate_sharded(num_shards, runtime_header_prefix, tasks_shard_preamble)
+    cg.generate_sharded(runtime_header_prefix, tasks_shard_preamble)
 }
 
 pub(crate) fn is_std_runtime_fn_name(name: &str) -> bool {
@@ -946,7 +945,6 @@ impl<'a> CGenerator<'a> {
 
     fn generate_sharded(
         &mut self,
-        num_shards: usize,
         runtime_header_prefix: &str,
         tasks_shard_preamble: &str,
     ) -> ShardedC {
@@ -1105,23 +1103,21 @@ impl<'a> CGenerator<'a> {
         }
         groups.extend(Some(group).filter(|group| !group.is_empty()));
 
+        // Clang compiles a part again when anything in it changes, so small ones make the next build shorter, and large
+        // ones the first. The number of functions decides, because their size would move all parts after a change. A
+        // function counts once with all its closures, so one more closure doesn't move them either.
         let count: usize = groups.iter().map(Vec::len).sum();
-        let target_shards = num_shards.max(1);
-        let actual_shards = target_shards.min(count.max(1));
-        let chunk_size = count.div_ceil(actual_shards).max(1);
+        let parts = (count / 32).clamp(2, 16).max(count / 96);
         let mut chunks: Vec<Vec<&IrFunction>> = big_main.into_iter().collect();
-        let first = chunks.len();
-        for group in groups {
-            match chunks[first..].last_mut().filter(|chunk| chunk.len() < chunk_size) {
-                Some(chunk) => chunk.extend(group),
-                None => chunks.push(group),
-            }
-        }
+        chunks.extend(groups.chunks(groups.len().div_ceil(parts).max(1)).map(|groups| groups.concat()));
         let mut user_shards = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             self.out
                 .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
-            for f in chunk.iter().filter(|f| self.in_one_file.contains(&f.name)) {
+            // What only this part needs isn't in the header, or a change of a closure would be one for all parts.
+            for f in chunk.iter().filter(|f| self.in_one_file.contains(&f.name)).copied().collect::<Vec<_>>() {
+                self.emit_closure_struct(f);
+                self.emit_places_decl(f);
                 writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
             }
             for f in chunk {
@@ -1751,13 +1747,26 @@ impl<'a> CGenerator<'a> {
         }
         // A closure is a struct that starts with its code. After that come pointers to the variables outside.
         for f in self.all_functions() {
-            let Some(closure) = &f.closure else { continue };
-            let captured: String =
-                closure.captured.iter().map(|id| format!(" {}* c{id};", self.c_type(&f.locals[*id].ty))).collect();
-            let head = self.c_type(&Type::Fn(Box::new(closure.ty.clone())));
-            writeln!(self.out, "typedef struct {{ {head} head;{captured} }} KrOutside_{};", c_fn_name(&f.name)).unwrap();
+            if !self.in_one_file.contains(&f.name) {
+                self.emit_closure_struct(f);
+            }
         }
         self.out.push('\n');
+    }
+
+    fn emit_closure_struct(&mut self, f: &IrFunction) {
+        let Some(closure) = &f.closure else { return };
+        let captured: String =
+            closure.captured.iter().map(|id| format!(" {}* c{id};", self.c_type(&f.locals[*id].ty))).collect();
+        let head = self.c_type(&Type::Fn(Box::new(closure.ty.clone())));
+        writeln!(self.out, "typedef struct {{ {head} head;{captured} }} KrOutside_{};", c_fn_name(&f.name)).unwrap();
+    }
+
+    /// Declares the places of the checks in `f`, which are in a file of their own.
+    fn emit_places_decl(&mut self, f: &IrFunction) {
+        if !self.module.sources.is_empty() {
+            writeln!(self.out, "extern const KrAt kr_at_{}[] KR_HIDDEN;", c_fn_name(&f.name)).unwrap();
+        }
     }
 
     fn emit_container_headers(&mut self) {
@@ -6556,9 +6565,7 @@ impl<'a> CGenerator<'a> {
         for f in self.all_functions() {
             if !self.in_one_file.contains(&f.name) {
                 writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
-            }
-            if !self.module.sources.is_empty() {
-                writeln!(self.out, "extern const KrAt kr_at_{}[] KR_HIDDEN;", c_fn_name(&f.name)).unwrap();
+                self.emit_places_decl(f);
             }
         }
         self.out.push('\n');
