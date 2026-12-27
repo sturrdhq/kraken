@@ -6,13 +6,15 @@
 
 mod compare;
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{env, fs, process, thread};
+use std::{env, fs, iter, process, thread};
 
 use crate::codegen_c::clang_version_string;
 use crate::diagnostics::{Failure, to_json};
@@ -175,7 +177,7 @@ fn build_source(source: &Path, settings: &Settings, release: bool) -> Result<Pat
     let apart = if release { APART } else { &[] };
     flags.extend(level.iter().chain(apart).map(|flag| flag.to_string()));
     let shown = source.display().to_string();
-    let object = Object::new(&flags, &shown)?;
+    let object = Object::new(&flags, &shown, source.parent())?;
     if let Some(path) = object.find() {
         return Ok(path);
     }
@@ -188,24 +190,36 @@ fn build_source(source: &Path, settings: &Settings, release: bool) -> Result<Pat
 /// How long before clang started a file must have changed last. Some systems only write down every other second.
 const SETTLED: Duration = Duration::from_secs(2);
 
+/// In a list, the start of a line with a header that clang didn't read, but that has the name of one that it read.
+const SAME_NAME: &str = "same-name";
+
 /// Where the cache keeps a compiled C file, and a list of all files that clang read for it, each with its size and
-/// time, because a header can change as well.
+/// times, because a header can change as well. Another header with the same name is in the list too: if a new one
+/// appears, clang may find that one first.
+///
+/// One change isn't seen: `__has_include("x.h")` in C, if `x.h` appears later. Clang doesn't say what it looked for.
 struct Object {
     /// How the names of both files start.
     start: PathBuf,
+    /// Where clang looks for the headers of the project: the folders in `include`, and the one of the file itself.
+    folders: Vec<String>,
 }
 
 impl Object {
     /// `what` is everything that decides what is in it, apart from the flags and the files that clang reads.
-    fn new(flags: &[String], what: &str) -> Result<Object, String> {
+    /// `folder` is the one of a file in the project.
+    fn new(flags: &[String], what: &str, folder: Option<&Path>) -> Result<Object, String> {
         let mut key = Sha256::new();
         let here = env::current_dir().unwrap_or_default();
-        let parts = [clang_version_string()?, &here.to_string_lossy(), what];
+        // The number is for the form of the list.
+        let parts = ["2", clang_version_string()?, &here.to_string_lossy(), what];
         for part in parts.into_iter().chain(flags.iter().map(String::as_str)) {
             key.update(part.as_bytes());
             key.update(b"\0");
         }
-        Ok(Object { start: cache::folder()?.join(format!("c-{}", key.hex_digest())) })
+        let mut folders: Vec<String> = flags.iter().filter_map(|flag| flag.strip_prefix("-I")).map(str::to_string).collect();
+        folders.extend(folder.map(|folder| if folder.as_os_str().is_empty() { ".".to_string() } else { folder.display().to_string() }));
+        Ok(Object { start: cache::folder()?.join(format!("c-{}", key.hex_digest())), folders })
     }
 
     fn list(&self) -> PathBuf {
@@ -222,10 +236,49 @@ impl Object {
 
     /// The object of an earlier build, if no file has changed since.
     fn find(&self) -> Option<PathBuf> {
-        let is_same = |line: &str| line.split_once(' ').is_some_and(|(about, file)| About::new(file).is_some_and(|now| now.text() == about));
         let list = fs::read_to_string(self.list()).ok()?;
         let object = self.made_from(&list);
-        (cache::has(&self.list()) && cache::has(&object) && list.lines().all(is_same)).then_some(object)
+        if !cache::has(&self.list()) || !cache::has(&object) {
+            return None;
+        }
+        let (mut files, mut known) = (Vec::new(), HashSet::new());
+        for line in list.lines() {
+            match line.split_once(' ')? {
+                (SAME_NAME, file) => _ = known.insert(file),
+                (about, file) if About::new(file)?.text == about => files.push(file),
+                _ => return None,
+            }
+        }
+        self.same_names(&files).iter().all(|file| known.contains(file.as_str())).then_some(object)
+    }
+
+    /// The headers that have the name of one of these files, in the folders where clang could find them for it:
+    /// `a/x/y.h` for `b/x/y.h`.
+    fn same_names(&self, files: &[&str]) -> BTreeSet<String> {
+        // Such as `x/y.h`. Nothing for a header of the system.
+        let in_project = |file: &str| {
+            let names = self.folders.iter().filter_map(|folder| file.strip_prefix(folder.as_str())?.strip_prefix('/'));
+            names.max_by_key(|name| name.len()).map(str::len).map(|len| file.len() - len)
+        };
+        // For `#include "y.h"`, clang looks in the folder of the file with this line first.
+        let mut folders: BTreeSet<&str> = self.folders.iter().map(String::as_str).collect();
+        folders.extend(files.iter().filter(|file| in_project(file).is_some()).filter_map(|file| Some(file.rsplit_once('/')?.0)));
+        let mut inside: HashMap<String, Vec<&str>> = HashMap::from([("..".to_string(), folders.iter().copied().collect())]);
+        for folder in &folders {
+            let names = fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.file_name());
+            names.filter_map(|name| name.into_string().ok()).for_each(|name| inside.entry(name).or_default().push(folder));
+        }
+        let mut found = BTreeSet::new();
+        for file in files {
+            let name = in_project(file).map_or_else(|| name_in_system(file), |start| file[start..].into());
+            // What is written in C can be any end of it.
+            for end in iter::successors(Some(&*name), |end| Some(end.split_once('/')?.1)) {
+                let first = end.split('/').next().unwrap_or(end);
+                let others = inside.get(first).into_iter().flatten().map(|folder| format!("{folder}/{end}"));
+                found.extend(others.filter(|other| other != file && Path::new(other).is_file()));
+            }
+        }
+        found
     }
 
     /// Compiles it. The inner error is what clang says about mistakes.
@@ -275,28 +328,43 @@ impl Object {
     fn list_of(&self, files: &[String], started: SystemTime) -> Option<String> {
         // The files with the small functions are in the cache folder too, and only there while clang reads them.
         let files = files.iter().filter(|file| Path::new(file).parent() != self.start.parent());
-        let line = |file: &String| {
-            let about = About::new(file)?;
-            (about.changed + SETTLED < started).then(|| format!("{} {file}\n", about.text()))
-        };
-        files.map(line).collect()
+        let files: Vec<&str> = files.map(String::as_str).collect();
+        let about = |file: &str| About::new(file).filter(|about| about.changed + SETTLED < started);
+        let read = files.iter().map(|file| Some(format!("{} {file}\n", about(file)?.text)));
+        // A new one may have appeared after clang looked for it.
+        let others = self.same_names(&files).into_iter().map(|file| about(&file).map(|_| format!("{SAME_NAME} {file}\n")));
+        read.chain(others).collect()
     }
+}
+
+/// How a header of the system is written in C: `sys/types.h` for `/usr/include/sys/types.h`, and `Metal/Metal.h` for
+/// `/Library/Frameworks/Metal.framework/Headers/Metal.h`.
+fn name_in_system(file: &str) -> Cow<'_, str> {
+    if let Some((framework, inside)) = file.rsplit_once(".framework/")
+        && let Some((_, name)) = inside.split_once("Headers/")
+    {
+        return format!("{}/{name}", framework.rsplit('/').next().unwrap_or(framework)).into();
+    }
+    file.rsplit_once("/include/").map_or(file, |(_, name)| name).into()
 }
 
 /// What shows that a file has changed.
 struct About {
-    size: u64,
+    /// Its size, the time of its content, the time of the last change of any kind, and its number on the disk. A
+    /// program can set the time of the content back, but not the other one.
+    text: String,
+    /// The later one of both times.
     changed: SystemTime,
 }
 
 impl About {
     fn new(file: &str) -> Option<About> {
         let about = fs::metadata(file).ok()?;
-        Some(About { size: about.len(), changed: about.modified().ok()? })
-    }
-
-    fn text(&self) -> String {
-        format!("{}:{}", self.size, self.changed.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos())
+        let since = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let content = about.modified().ok()?;
+        let any = UNIX_EPOCH + Duration::new(about.ctime().try_into().unwrap_or(0), about.ctime_nsec().try_into().unwrap_or(0));
+        let text = format!("{}:{}:{}:{}", about.len(), since(content), since(any), about.ino());
+        Some(About { text, changed: content.max(any) })
     }
 }
 
