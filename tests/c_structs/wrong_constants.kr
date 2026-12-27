@@ -19,7 +19,7 @@ extern "C" from "constants.h" {
     const errno: i32
     const GREN: i32
     const FIXED: f64
-    const time: i64
+    const twice: i64
 }
 
 fn main() {}

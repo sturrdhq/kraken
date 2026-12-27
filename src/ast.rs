@@ -228,13 +228,6 @@ pub struct CStruct {
     pub more: Option<Span>,
 }
 
-impl StructDecl {
-    /// The word in front of the name.
-    pub fn word(&self) -> &'static str {
-        if self.c.as_ref().is_some_and(|c| c.is_union) { "union" } else { "struct" }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
     pub is_pub: bool,

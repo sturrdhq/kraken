@@ -8,6 +8,9 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Constants of C**: an `extern "C"` block can declare them, also macros and the values of an `enum`: `const SDL_INIT_VIDEO: u32`. The value comes from the header in every build, so nobody has to copy it. If the type doesn't fit, the message says which one does.
+- **Constants as arms of a `when`**: `when key { KEY_LEFT { left() } KEY_RIGHT { right() } _ {} }`, with constants of Kraken and of C. A name that isn't a constant is an error, and never a new variable.
+
 ## 0.3.0
 
 - **Closures**: functions without a name that can use the variables around them. `sum(&xs, |x| x * k)` works for a function with a parameter `f: &fn(int) -> int`, and with `f: &mut fn(int)` the closure can also change variables.

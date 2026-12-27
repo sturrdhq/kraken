@@ -3,7 +3,6 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <time.h>
 
 #define MOST 0xFFFFFFFFFFFFFFFFull
 #define LEAST INT64_MIN
@@ -25,9 +24,10 @@ static const int FIXED = 9;
 
 // None of these can be a constant in Kraken.
 extern const int OUTSIDE;
+int twice(int x);
 static const char LETTERS[] = "abc";
 #define NOT_UTF8 "\xff\xfe"
-#define WIDE L"abc"
+#define WIDE u"abc"
 #define POINTER ((void *)-1)
 #define EMPTY
 #define TWICE(x) ((x) * 2)

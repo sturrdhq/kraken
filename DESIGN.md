@@ -133,6 +133,20 @@ let id = when event {
 }
 ```
 
+An arm can also be a constant, or one of another file such as `keys.LEFT`:
+
+```kraken
+const LEFT: i32 = 80
+
+when key {
+    LEFT { move(-1) }
+    keys.SPACE | 13 { drop() }
+    _ {}
+}
+```
+
+The name has to be a constant that exists. A wrong name is an error, and never a new variable that takes every value. Over an enum, a name is a variant of it.
+
 A `when` over text takes a `str` as well as a `&str`. It only reads the text, so there is no `&` to write, and the variable can be used afterwards:
 
 ```kraken
@@ -1313,7 +1327,7 @@ pub fn open(path: &str) -> Database fails str {
 }
 ```
 
-An `extern "C"` block declares functions and structs of C. Around them, a program normally has a small file like this one, and the rest of the program only sees `open` and `Database`.
+An `extern "C"` block declares functions, structs and constants of C. Around them, a program normally has a small file like this one, and the rest of the program only sees `open` and `Database`.
 
 | C | Kraken |
 | --- | --- |
@@ -1327,6 +1341,7 @@ An `extern "C"` block declares functions and structs of C. Around them, a progra
 - **The header is always named.** When the program is built, clang compares every declaration with it. A wrong size, sign, name or number of parameters is an error, and the message shows how to write the declaration. `kraken check` doesn't need the header, so it doesn't compare.
 - **C functions and structs only exist in the file that declares them.** They can't be `pub`, and nothing that is `pub` can have a C pointer in its signature.
 - **A macro that is used like a function** can be declared like one, with the types that fit. If there is also a function with that name, Kraken calls the function.
+- **Constants have no value here:** `const SQLITE_BUSY: i32`. It comes from the header in every build, also for a macro and for a value of an `enum`. The type can be a number, `bool` or `&str`, and the build stops if the value doesn't fit. Then it's a constant like any other: it can be an arm of a `when` or a number in an array, and costs nothing at run time. Only the length of an array, `[i32; N]`, and the value of another constant can't use it, because `kraken check` needs those and doesn't read the header.
 - **`struct sqlite3` has no fields here.** Only C knows what is in it, so a program can only have a pointer to it.
 - **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call. For a `&str`, use `c.text`, because C text ends with a zero byte.
 - **Null:** if C gives null for a type without a `?`, that is a panic.
@@ -1344,9 +1359,9 @@ include = ["vendor/include"]   # folders with headers
 folders = ["vendor/lib"]       # folders with libraries
 ```
 
-A header can also be in the folder of the Kraken file. Callbacks from C, structs with fields and constants of C aren't there yet. A small C file in `sources` can cover them.
+A header can also be in the folder of the Kraken file. Callbacks from C and structs with fields aren't there yet. A small C file in `sources` can cover them.
 
-**How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed.
+**How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed. For the constants, clang compiles another small file with one variable for each, and the compiler reads the values from the result. Nothing of that is kept for the next build, because a header can change.
 
 ## 5. Memory Model: Ownership, Borrows, Block-Depth Lifetimes, and Fast Allocation
 

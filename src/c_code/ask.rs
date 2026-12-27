@@ -1,18 +1,18 @@
 //! Asks clang for what only a C header knows: the values of its constants.
 //!
-//! clang compiles a file with one variable for each question. Its value is the answer, and is read from the object file,
-//! so nothing has to run. This happens in every build. The cache only knows the files that clang read last time, and not
-//! a new header in a folder that comes before them. With an old answer, a program would have wrong numbers in it.
+//! clang compiles a file with one variable for each question. Its value is the answer, and is read from the object
+//! file, so nothing has to run. This happens in every build. The cache only knows the files that clang read last time,
+//! and not a new header in a folder that comes before them. With an old answer, a program would have wrong numbers.
 
 use std::collections::HashMap;
 use std::process::Command;
 
 use super::compare::{CConst, CError, CFile, Lines, Place, read_errors};
 use super::{Problem, Settings, Temporary, flags, in_parallel, settings_of};
-use crate::modules::Project;
-use crate::parallel_build::{clang_not_run, not_written};
 use crate::checker::duplicate_arm;
+use crate::modules::Project;
 use crate::names::without_modules;
+use crate::parallel_build::{clang_not_run, not_written};
 use crate::span::{Diagnostic, Span};
 use crate::types::{ArmValue, ConstVal, FloatType, IntType, Type, TypeRegistry, literal_value};
 
@@ -33,7 +33,8 @@ const KINDS: &str = "char *: 1, const char *: 1, _Bool: 2, char: (char)-1 < 0 ? 
                      long: 3, long long: 3, unsigned char: 4, unsigned short: 4, unsigned int: 4, unsigned long: 4, \
                      unsigned long long: 4, float: 5, double: 6, long double: 7, default: 0";
 
-const OWN_FUNCTION: &str = "write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names";
+const OWN_FUNCTION: &str =
+    "write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names";
 
 /// Puts the values of all C constants into `registry`.
 pub fn ask(project: &Project, registry: &mut TypeRegistry) -> Result<(), Problem> {
@@ -61,13 +62,14 @@ pub fn ask(project: &Project, registry: &mut TypeRegistry) -> Result<(), Problem
         }
     }
     if mistakes.is_empty() {
-        mistakes = same_arms(registry);
+        mistakes = useless_arms(registry);
     }
     if mistakes.is_empty() { Ok(()) } else { Err(Problem::InProgram(mistakes)) }
 }
 
-/// The arms of a `when` that have the same value as an earlier one, such as `EWOULDBLOCK` after `EAGAIN`.
-fn same_arms(registry: &TypeRegistry) -> Vec<Diagnostic> {
+/// The arms of a `when` that have the same value as an earlier one, such as `EWOULDBLOCK` after `EAGAIN`, and those
+/// that are never equal to anything.
+fn useless_arms(registry: &TypeRegistry) -> Vec<Diagnostic> {
     let mut found: Vec<Diagnostic> = Vec::new();
     for arms in &registry.c_arms {
         let mut seen: HashMap<String, Span> = HashMap::new();
@@ -75,20 +77,30 @@ fn same_arms(registry: &TypeRegistry) -> Vec<Diagnostic> {
             let (value, name) = match &arm.value {
                 ArmValue::Known(value) => (value.clone(), None),
                 ArmValue::InC(name) => {
-                    let Some((neg, value)) = registry.consts.get(name).and_then(|c| c.value.as_literal()) else { continue };
-                    (literal_value(neg, &value), Some(without_modules(name)))
+                    let Some(constant) = registry.consts.get(name) else { continue };
+                    let Some((neg, value)) = constant.value.as_literal() else { continue };
+                    let name = without_modules(name);
+                    if matches!(constant.value, ConstVal::Float(value, _) if value.is_nan()) {
+                        let message =
+                            format!("`{name}` is NaN, and no value is equal to that, so this arm never matches");
+                        found.push(
+                            Diagnostic::error(message, arm.span)
+                                .with_code("pattern-type")
+                                .with_help("ask with `is_nan()` before the `when`"),
+                        );
+                    }
+                    (literal_value(neg, &value), Some(name))
                 }
             };
-            // A `when` in a loop or in a generic function is checked more than once.
             if let Some(first) = seen.get(&value) {
-                let mistake = duplicate_arm(&value, name.as_deref(), arm.span, *first);
-                if !found.contains(&mistake) {
-                    found.push(mistake);
-                }
+                found.push(duplicate_arm(&value, name.as_deref(), arm.span, *first));
             }
             seen.entry(value).or_insert(arm.span);
         }
     }
+    found.sort_by_key(|mistake| mistake.span.start);
+    // A `when` in a loop or in a generic function is checked more than once.
+    found.dedup();
     found
 }
 
@@ -96,7 +108,9 @@ impl CFile<'_> {
     /// The value of each constant, by its full name.
     fn ask(&self, settings: &Settings) -> Result<Vec<(String, ConstVal)>, Problem> {
         let mut flags = flags(settings, Some(&self.folder));
-        flags.extend(["-O0", "-Wno-everything", "-ferror-limit=0", "-fno-caret-diagnostics"].map(str::to_string));
+        flags.extend(
+            ["-O0", "-Wno-everything", "-ferror-limit=0", "-fno-caret-diagnostics", "-fno-lto"].map(str::to_string),
+        );
         let ask = |without: &HashMap<usize, CError>| {
             let mut lines = Lines::default();
             self.include(&mut lines);
@@ -127,7 +141,7 @@ impl CFile<'_> {
             let c = &self.consts[i];
             match c.read(answer) {
                 Ok(value) => values.push((c.full_name.clone(), value)),
-                Err(mistake) => mistakes.push(mistake),
+                Err(mistake) => mistakes.push(*mistake),
             }
         }
         if !mistakes.is_empty() {
@@ -150,11 +164,14 @@ impl CFile<'_> {
             lines.add(Some(Place::Const(*i)), &line);
         }
         let (_, about) = run(&lines, flags)?;
-        let types: HashMap<usize, String> = about.iter().filter_map(|error| {
-            let Some(Place::Const(i)) = error.place else { return None };
-            let (_, ty) = error.message.split_once("incompatible type '")?;
-            Some((i, ty.split('\'').next()?.to_string()))
-        }).collect();
+        let types: HashMap<usize, String> = about
+            .iter()
+            .filter_map(|error| {
+                let Some(Place::Const(i)) = error.place else { return None };
+                let (_, ty) = error.message.split_once("incompatible type '")?;
+                Some((i, ty.split('\'').next()?.to_string()))
+            })
+            .collect();
         Ok(wrong.iter().map(|(i, error)| self.consts[*i].wrong(error, types.get(i))).collect())
     }
 }
@@ -166,11 +183,13 @@ impl CConst<'_> {
         if self.ty == Type::StrView {
             let ty = format!("struct {{ char mark[16]; unsigned long long at, size; char text[sizeof({name})]; }}");
             // C also takes a number there, as the first letter.
-            let check = format!("_Static_assert(_Generic(({name}), char *: 1, const char *: 1, default: 0), \"a text\");");
+            let check =
+                format!("_Static_assert(_Generic(({name}), char *: 1, const char *: 1, default: 0), \"a text\");");
             return format!("{check} const {ty} kr_answer_{i} = {{ \"{MARK}\", {i}, sizeof({name}), {name} }};");
         }
         let ty = "struct { char mark[16]; unsigned long long at, kind, size, less, bits, fits; double decimal; }";
-        let decimal = format!("_Generic(({name}), float: ({name}), double: ({name}), long double: ({name}), default: 0.0)");
+        let decimal =
+            format!("_Generic(({name}), float: ({name}), double: ({name}), long double: ({name}), default: 0.0)");
         let fits = format!("_Generic(({name}), long double: (double)({name}) == ({name}), default: 1)");
         format!(
             "const {ty} kr_answer_{i} = {{ \"{MARK}\", {i}, _Generic(({name}), {KINDS}), sizeof({name}), ({name}) < 0, \
@@ -179,15 +198,17 @@ impl CConst<'_> {
     }
 
     /// The value in the answer, if it is one for the type that is written in Kraken.
-    fn read(&self, answer: &[u8]) -> Result<ConstVal, Diagnostic> {
-        let number = |at: usize| answer.get(at * 8..at * 8 + 8).map_or(0, |bytes| u64::from_le_bytes(bytes.try_into().unwrap()));
+    fn read(&self, answer: &[u8]) -> Result<ConstVal, Box<Diagnostic>> {
+        let number =
+            |at: usize| answer.get(at * 8..at * 8 + 8).map_or(0, |bytes| u64::from_le_bytes(bytes.try_into().unwrap()));
         if self.ty == Type::StrView {
             // The last byte is the 0 at the end of every text in C.
             let end = 8 + (number(0) as usize).saturating_sub(1);
-            return match std::str::from_utf8(answer.get(8..end).unwrap_or_default()) {
-                Ok(text) => Ok(ConstVal::StrView(text.to_string())),
-                Err(_) => Err(self.mistake(format!("the text of `{}` isn't UTF-8", self.decl.name.name)).with_help(OWN_FUNCTION)),
-            };
+            if let Ok(text) = std::str::from_utf8(answer.get(8..end).unwrap_or_default()) {
+                return Ok(ConstVal::StrView(text.to_string()));
+            }
+            let found = self.mistake(format!("the text of `{}` isn't UTF-8", self.decl.name.name));
+            return Err(Box::new(found.with_help(OWN_FUNCTION)));
         }
         let (kind, size, is_negative, bits, fits) = (number(0), number(1), number(2) != 0, number(3), number(4) != 0);
         let decimal = f64::from_bits(number(5));
@@ -203,7 +224,8 @@ impl CConst<'_> {
                 }
             }
             Type::Float(float) if is_decimal => {
-                let is_exact = decimal.is_nan() || fits && (*float == FloatType::F64 || f64::from(decimal as f32) == decimal);
+                let is_exact =
+                    decimal.is_nan() || fits && (*float == FloatType::F64 || f64::from(decimal as f32) == decimal);
                 if is_exact {
                     return Ok(ConstVal::Float(decimal, *float));
                 }
@@ -226,17 +248,18 @@ impl CConst<'_> {
             (UNSIGNED, 4) => Type::Int(IntType::U32),
             (SIGNED | UNSIGNED, _) => Type::Int(IntType::I32),
             _ => {
-                let found = self.mistake(format!("`{name}` isn't a number or a text in C, so it can't be a constant here"));
-                return Err(found.with_help(OWN_FUNCTION));
+                let found =
+                    self.mistake(format!("`{name}` isn't a number or a text in C, so it can't be a constant here"));
+                return Err(Box::new(found.with_help(OWN_FUNCTION)));
             }
         };
         let but = match &self.ty {
-            Type::Float(float) if is_decimal => format!("and an `{}` can't hold that exactly", Type::Float(*float)),
-            Type::Int(_) if is_whole => format!("which doesn't fit in a `{}`", self.ty),
-            ty => format!("so it can't be a `{ty}`"),
+            Type::Float(_) if is_decimal => format!("and `{}` can't hold that exactly", self.ty),
+            Type::Int(_) if is_whole => format!("and that doesn't fit in `{}`", self.ty),
+            ty => format!("but its type here is `{ty}`"),
         };
         let found = self.mistake(format!("`{name}` is {shown} in C, {but}"));
-        Err(found.with_help(format!("write `const {name}: {better}`")))
+        Err(Box::new(found.with_help(format!("write `const {name}: {better}`"))))
     }
 
     fn mistake(&self, message: String) -> Diagnostic {
@@ -252,19 +275,24 @@ impl CConst<'_> {
                 Some(similar) => format!("did you mean `{similar}`?"),
                 None => "check its name, and which header the C documentation names for it".to_string(),
             };
-            return Diagnostic::error(format!("C has no constant `{}` in \"{}\"", name.name, self.header.name), name.span)
-                .with_code("c-declaration")
-                .with_help(help);
+            return Diagnostic::error(
+                format!("C has no constant `{}` in \"{}\"", name.name, self.header.name),
+                name.span,
+            )
+            .with_code("c-declaration")
+            .with_help(help);
         }
         let Some(ty) = ty else {
             return Diagnostic::error(format!("`{}` isn't a value in C", name.name), name.span)
                 .with_code("c-declaration")
                 .with_note(format!("clang: {}", error.message));
         };
-        let is_text = ty.starts_with("char[") || ty == "char *" || ty == "const char *";
+        let is_text = ty.starts_with("char[") || ty.starts_with("char [") || ty == "char *" || ty == "const char *";
         let is_number = !ty.contains(['*', '(', '[', '{']) && !ty.starts_with("struct ") && !ty.starts_with("union ");
         if is_text && self.ty != Type::StrView {
-            return self.mistake(format!("`{}` is a text in C", name.name)).with_help(format!("write `const {}: &str`", name.name));
+            return self
+                .mistake(format!("`{}` is a text in C", name.name))
+                .with_help(format!("write `const {}: &str`", name.name));
         }
         if self.ty == Type::StrView && is_number {
             let found = self.mistake(format!("`{}` is a number in C, with the type `{ty}`", name.name));
@@ -292,7 +320,10 @@ fn run(lines: &Lines, flags: &[String]) -> Result<(Vec<u8>, Vec<CError>), String
     }
     let errors = read_errors(&String::from_utf8_lossy(&output.stderr), &source, lines);
     if errors.is_empty() {
-        return Err(format!("clang couldn't read the C headers:\n{}", String::from_utf8_lossy(&output.stderr).trim_end()));
+        return Err(format!(
+            "clang couldn't read the C headers:\n{}",
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        ));
     }
     Ok((Vec::new(), errors))
 }
@@ -301,8 +332,10 @@ fn run(lines: &Lines, flags: &[String]) -> Result<(Vec<u8>, Vec<CError>), String
 fn answers(object: &[u8]) -> Vec<(usize, &[u8])> {
     let mark = [MARK.as_bytes(), b"\0"].concat();
     let starts = object.windows(mark.len()).enumerate().filter(|(_, part)| *part == mark);
-    starts.filter_map(|(at, _)| {
-        let (number, answer) = object[at + mark.len()..].split_first_chunk::<8>()?;
-        Some((u64::from_le_bytes(*number) as usize, answer))
-    }).collect()
+    starts
+        .filter_map(|(at, _)| {
+            let (number, answer) = object[at + mark.len()..].split_first_chunk::<8>()?;
+            Some((u64::from_le_bytes(*number) as usize, answer))
+        })
+        .collect()
 }
