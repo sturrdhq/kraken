@@ -63,9 +63,9 @@ const USAGES: [(&str, &str); 13] = [
     ("emit-c", "usage: kraken emit-c <file.kr>"),
     (
         "build",
-        "usage: kraken build [file.kr] [-o <bin>] [--debug | --release] [--overflow=auto|check|wrap] [--error-format=human|json]",
+        "usage: kraken build [file.kr] [-o <bin>] [--debug | --release] [--cpu=native|<name>] [--overflow=auto|check|wrap] [--error-format=human|json]",
     ),
-    ("run", "usage: kraken run [file.kr] [--debug | --release] [--overflow=auto|check|wrap] [-- <args>...]"),
+    ("run", "usage: kraken run [file.kr] [--debug | --release] [--cpu=native|<name>] [--overflow=auto|check|wrap] [-- <args>...]"),
     ("test", "usage: kraken test [paths] [--filter <pattern>] [--exact] [--debug | --release]"),
     ("fmt", "usage: kraken fmt [paths] [--check] [--stdin]"),
     ("lint", "usage: kraken lint [paths] [--fix] [--error-format=human|json]"),

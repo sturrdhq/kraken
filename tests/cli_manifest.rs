@@ -258,9 +258,9 @@ fn no_project() {
         ("check", "kraken check [file.kr] [--error-format=human|json]"),
         (
             "build",
-            "kraken build [file.kr] [-o <bin>] [--debug | --release] [--overflow=auto|check|wrap] [--error-format=human|json]",
+            "kraken build [file.kr] [-o <bin>] [--debug | --release] [--cpu=native|<name>] [--overflow=auto|check|wrap] [--error-format=human|json]",
         ),
-        ("run", "kraken run [file.kr] [--debug | --release] [--overflow=auto|check|wrap] [-- <args>...]"),
+        ("run", "kraken run [file.kr] [--debug | --release] [--cpu=native|<name>] [--overflow=auto|check|wrap] [-- <args>...]"),
     ] {
         assert_eq!(folder.kraken("", command), refused(&format!("error: {message}\nusage: {usage}\n")));
         if command != "run" {
@@ -362,8 +362,8 @@ fn help() {
     let help = folder.kraken("", "--help").out;
     for line in [
         "  kraken check [file.kr]           type-check and safety-check a project or source file\n",
-        "  kraken build [file.kr] [-o bin]  compile to a native executable (--debug / --release, --overflow=auto|check|wrap)\n",
-        "  kraken run [file.kr] [-- args]   compile and run immediately (--debug / --release, --overflow=auto|check|wrap)\n",
+        "  kraken build [file.kr] [-o bin]  compile to a native executable (--debug / --release, --cpu=native, --overflow=auto|check|wrap)\n",
+        "  kraken run [file.kr] [-- args]   compile and run immediately (--debug / --release, --cpu=native, --overflow=auto|check|wrap)\n",
         "  kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)\n",
         "  kraken fmt [paths]               format files in place (--check, --stdin)\n",
         "  kraken lint [paths]              find mistakes and untidy code (--fix)\n",

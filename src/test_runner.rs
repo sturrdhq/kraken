@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::ast::Item;
+use crate::cpu::Cpu;
 use crate::diagnostics::{ColorMode, Failure, why};
 use crate::{c_code, ir, lexer, modules, parallel_build, parser, print_usage, unknown_option, unused};
 
@@ -129,6 +130,7 @@ pub fn run(args: &[String]) {
             true,
             false,
             &c_parts,
+            &Cpu::default(),
         ) {
             err.message = format!("could not compile tests in `{path}`: {}", err.message);
             eprint!("{}", err.render());
