@@ -24,7 +24,7 @@ pub fn lock(project: &Manifest, allowed: &Allowed) -> Result<Said, Problem> {
     Ok(said(lock.changes))
 }
 
-/// Adds a library: `github.com/ada/colors`, `github.com/ada/colors@1.4.0` or `../colors`. `word` is what it is called in
+/// Adds a library: `example.com/ada/colors`, `example.com/ada/colors@1.4.0` or `../colors`. `word` is what it is called in
 /// this project. Without one, that is its own name.
 pub fn add(project: &Manifest, typed: &str, word: Option<&str>, allowed: &Allowed) -> Result<Said, Problem> {
     let file = project.root.join(manifest::FILE);

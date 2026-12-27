@@ -149,7 +149,7 @@ usage:
   kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)
   kraken fmt [paths]               format files in place (--check, --stdin)
   kraken lint [paths]              find mistakes and untidy code (--fix)
-  kraken add [library]             add a library, such as github.com/ada/colors, or write `kraken.lock` after a change
+  kraken add [library]             add a library, such as example.com/ada/colors, or write `kraken.lock` after a change
   kraken remove <library>          remove a library
   kraken update [library]          take the newest version of a library, or show what is new
   kraken reach [file.kr]           show what can use files, the network, other programs or C code
@@ -476,7 +476,7 @@ fn open_project(command: &str, format: ErrorFormat) -> Manifest {
     project
 }
 
-/// `kraken add github.com/ada/colors`, or only `kraken add` after a change in `kraken.toml`. `kraken remove colors`.
+/// `kraken add example.com/ada/colors`, or only `kraken add` after a change in `kraken.toml`. `kraken remove colors`.
 /// `kraken update colors`, or only `kraken update` to see what is new.
 fn run_change(command: &str, args: &[String]) {
     let (mut names, mut word, mut kinds) = (Vec::new(), None, None);

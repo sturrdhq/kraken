@@ -151,7 +151,7 @@ pub fn locked(project: &Manifest, asked: &[Asked]) -> Result<Found, (String, Pro
 pub struct Changes {
     pub added: Vec<String>,
     pub removed: Vec<String>,
-    /// `github.com/ada/colors from 1.4.0 to 1.5.0`.
+    /// `example.com/ada/colors from 1.4.0 to 1.5.0`.
     pub other: Vec<String>,
     /// What to say about versions that are only read, and whose tag is gone.
     pub missing: Vec<String>,

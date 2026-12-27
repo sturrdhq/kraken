@@ -745,7 +745,7 @@ fn a_lock_that_does_not_fit() {
         (lock.replace("github.com/ada", "ssh://git@github.com/ada"), "`kraken.lock` has another address for github.com/ada/colors"),
         (format!("{lock}built = false\n"), "this line doesn't belong here"),
         (format!("{}built = false\n", lock.replace("uses = []\n", "")), "is used in this program, but `kraken.lock` says something else"),
-        (format!("{lock}missing = true\n"), "github.com/ada/colors has no version 1.4.0"),
+        (lock.replace("uses = []\n", "missing = true\nuses = []\n"), "github.com/ada/colors has no version 1.4.0"),
         (lock.replace("format = 1", "format = 2"), "this file was made by a newer Kraken"),
         (String::new(), "this has to be `format = 1`"),
     ] {
@@ -1009,8 +1009,8 @@ fn add_that_does_not_work() {
     computer.write("next/kraken.toml", &next);
     let (toml, lock) = (computer.read("shop/kraken.toml"), computer.lock());
     for (args, message) in [
-        ("add colors", "this address has no path, write it as `github.com/ada/colors`"),
-        ("add http://github.com/ada/names", "write it as `github.com/ada/colors`"),
+        ("add colors", "this address has no path, write it as `example.com/ada/colors`"),
+        ("add http://github.com/ada/names", "write it as `example.com/ada/colors`"),
         ("add github.com/ada/names@latest", "`latest` is not a version"),
         ("add github.com/ada/names@1.0", "`1.0` is not a version"),
         ("add github.com/ada/names@5.0.0", "github.com/ada/names has no version 5.0.0"),
