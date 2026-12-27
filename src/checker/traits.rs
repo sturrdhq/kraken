@@ -892,7 +892,9 @@ impl<'a> FnChecker<'a> {
         if self.has_string_of_language(of_trait, &ty) {
             self.findings.shown.insert(span);
             self.use_strings(&ty, span);
-            return self.check_user_fn_call(&FnSig::string_of(ty.behind_pointers()), None, args, span);
+            // A `&str` is a pointer to a `str` here, and a value of its own behind another pointer.
+            let value = if ty == Type::StrView { &Type::Str } else { ty.behind_pointers() };
+            return self.check_user_fn_call(&FnSig::string_of(value), None, args, span);
         }
         let Some((owner, stored)) = self.owner_with_trait(&ty, of_trait, name, first.span) else {
             self.check_args(args);

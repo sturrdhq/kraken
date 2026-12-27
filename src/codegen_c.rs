@@ -8651,11 +8651,8 @@ impl<'a> CGenerator<'a> {
         let mut found: Vec<Type> = Vec::new();
         let mut waiting: Vec<&Type> = Vec::new();
         for inst in self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
-            match inst {
-                IrInst::AddFormat { parts, .. } => {
-                    waiting.extend(parts.iter().filter_map(IrFormatPart::value).map(|(_, ty)| ty))
-                }
-                _ => {}
+            if let IrInst::AddFormat { parts, .. } = inst {
+                waiting.extend(parts.iter().filter_map(IrFormatPart::value).map(|(_, ty)| ty));
             }
         }
         let mut seen: HashSet<&Type> = HashSet::new();

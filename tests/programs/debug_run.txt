@@ -115,12 +115,16 @@ fn main() {
     let own = Own(n: 4)
     print(own.string(), own, both(&own), Debug.string(&own))
     print(5.string().len(), both(&2))
+    let text = str("t")
+    let view: &str = &text
+    print(Debug.string(&text), Debug.string(view), Debug.string(&view), Debug.string("lit"), both(&view), both(&text))
 }
 //> 5 1.5 true c text
 //> [1, 2] {"a": 'b'} Plain(a: 1, b: ["x"])
 //> 1;2; a;b; [1];[]; Plain(a: 1, b: []);
 //> 8 Own(n: 4) Own(n: 4)|Own(n: 4)|Own(n: 4) Own(n: 4)
 //> 1 2|2|2
+//> t t t lit t|t|t t|t|t
 
 === generic_types
 --- main.kr
