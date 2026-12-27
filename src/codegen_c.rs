@@ -2964,7 +2964,7 @@ impl<'a> CGenerator<'a> {
         let names: String = flags.iter().map(|id| format!(", v{id}")).collect();
         let fields: String = values.iter().map(|id| format!(" {} v{id};", self.local_c_type(f, *id))).collect();
         writeln!(self.out, "typedef struct {{ bool done{names};{fields} }} KrOwn_{name};").unwrap();
-        writeln!(self.out, "KR_UNUSED static __attribute__((noinline, cold, nothrow)) void kr_lost_{name}(const KrOwn_{name}* own) {{").unwrap();
+        writeln!(self.out, "KR_UNUSED static __attribute__((noinline, cold, minsize, nothrow)) void kr_lost_{name}(const KrOwn_{name}* own) {{").unwrap();
         for guard in guards.iter().rev() {
             let Guard { local, flag, parts } = guard;
             let ct = self.local_c_type(f, *local);
