@@ -1,0 +1,54 @@
+struct Point { x: int, y: int }
+struct Named { name: str, n: int }
+struct Seen { at: &str, n: int }
+struct Holder { n: &int }
+enum Color { Red, Green, Blue }
+enum Shape { Dot, Round(int), Word(str), Two(Color, bool) }
+
+fn double(x: int) -> int { return x * 2 }
+
+fn length[T](x: &(T?)) -> int { return if x.is_some() { 1 } else { 0 } }
+
+// A list with a value, `none` and a value, through everything that a `T?` can do.
+fn each[T](what: &str, first: T, second: T) {
+    let list: [T?] = [first.copy(), none, second.copy()]
+    print(what, list, length(&list[0]), length(&list[1]))
+    print(list == list.copy(), list[0] == list[1], list[1] == none, list[0] == list[2])
+    let mut one: T? = first.copy()
+    let taken = one.take()
+    print(&taken, &one, taken == list[0])
+    let inner: T? = none
+    let twice: [T??] = [taken, inner, none]
+    print(twice, twice[1] == twice[2])
+    let mut map: [int: T?] = [1: first.copy(), 2: none]
+    print(map.get(1).is_some(), map.get(2).is_some(), map.get(3).is_some())
+    let gone = map.remove(2)
+    print(gone.is_some(), map.len())
+}
+
+fn main() {
+    each("bool", true, false)
+    each("char", 'a', 'b')
+    each("int", 1, 0)
+    each("str", str("x"), str(""))
+    each("list", [1, 2], [])
+    each("map", ["a": 1], [:])
+    each("point", Point(x: 1, y: 2), Point(x: 0, y: 0))
+    each("named", Named(name: str("n"), n: 1), Named(name: str(""), n: 0))
+    each("color", Color.Red, Color.Blue)
+    each("shape", Shape.Two(Color.Blue, true), Shape.Word(str("")))
+    each("pair", [str("a"), str("")], [str(""), str("")])
+    let text = str("abc")
+    let number = 5
+    let seen: [Seen?] = [Seen(at: &text, n: 1), none, Seen(at: "", n: 0)]
+    print(seen)
+    let held: [Holder?] = [none, Holder(n: &number)]
+    for h in &held { if let x = h { print(*x.n) } else { print("none") } }
+    let calls: [(fn(int) -> int)?] = [double, none]
+    for c in calls { if let f = c { print(f(4)) } else { print("none") } }
+    let fixed: [str?; 3] = [str("a"), none, str("")]
+    print(fixed)
+    let mut chars: [char?] = [none, none]
+    chars[1] = 'z'
+    print(chars, chars[0] == none)
+}
