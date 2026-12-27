@@ -8,13 +8,17 @@ The designs are on Glassine board `m20utsgz91fa`.
 | `index.html` | The landing page |
 | `playground.html` | The playground page. It needs a server for Run, Format and temporary links |
 | `templates/docs.html` | The template for every docs page |
-| `docs/ownership-and-borrowing.html` | That template filled in with `docs/ownership-and-borrowing.md`, as an example of what the server should send. The other docs pages are not in this folder |
+| `docs/ownership-and-borrowing.html` | That template filled in with `docs/ownership-and-borrowing.md`, as an example of what the server sends. The other docs pages are not in this folder |
 | `examples/*.kr` | The programs in the playground's Examples menu |
 | `css/site.css` | Fonts, colours, top bar, buttons, code and footer. Every page uses it |
 | `css/landing.css`, `css/docs.css`, `css/playground.css` | The rest, one file for each kind of page |
+| `js/theme.js` | Light and dark, on every page. The dark colours are in `css/site.css`. A page follows the computer's setting until somebody uses the button in the top bar |
 | `js/site.js` | The menu button and the tabs |
 | `js/code.js` | Colours for Kraken code and compiler errors |
-| `js/docs.js`, `js/playground.js` | What only those pages need |
+| `js/docs.js` | The docs pages: links from code to the reference, Copy and Run, and the lists at both sides |
+| `js/docs-search.js` | The search on the docs pages |
+| `js/docs-index.json` | What those two know: every heading, keyword, type and library function, with its place. `scripts/build-docs.py` makes it |
+| `js/playground.js` | The playground |
 | `fonts/` | M PLUS 2, M PLUS 1 Code and Titan One, all under the licence in `fonts/OFL.txt` |
 
 To look at it: `python3 -m http.server --directory site`, then open <http://localhost:8000>.
@@ -28,7 +32,7 @@ Every page has `{{github}}`, the address of the repository.
 | Name | Value |
 | :--- | :--- |
 | `title` | The page title as plain text |
-| `section` | The group the page is in, such as `Core Language`. Shown on phones |
+| `section` | The group the page is in, such as `Learn the language`. Shown on phones, in the button for the list of pages |
 | `sidebar` | For each group in `docs/SUMMARY.md`: `<h2>Group</h2><ul><li><a href="tour.html">...</a></li></ul>`. The link to the current page also gets `aria-current="page"` |
 | `intro` | The page from `<h1>` up to the first `<h2>` |
 | `content` | The rest of the page, from the first `<h2>` |
@@ -47,9 +51,28 @@ Ordinary HTML without classes: `h1` to `h4`, `p`, `ul`, `ol`, `table` with `thea
 
 The CSS and `js/docs.js` do the rest:
 
-- Kraken programs get colours and line numbers. Lines that start with `//>` become the output panel under the program.
+- Kraken programs get colours, line numbers, and the buttons Copy and Run. Lines that start with `//>` become the output panel under the program.
 - A `text` block that starts with `error` right after a program joins that program, and the line it points at is marked.
-- A heading that ends in "in Lean 4" and the paragraph after it become the dark card.
+- Words in a program link to their place in the reference. Under the program is a row with the most important ones.
+- A block with the word `api` is the signature of a function or type.
+
+## The four parts of the docs
+
+The tabs at the top are Guide, Reference, Library and Tools. The start of a file name says where a page belongs: `ref-`, `std-` and `tool-`, and everything else is the Guide. `css/docs.css` uses this to show only the pages of one part in the list at the left. The groups and their order are in `docs/SUMMARY.md`.
+
+After a change in `docs/` or in the public functions of `stdlib/`, run:
+
+```sh
+python3 scripts/build-docs.py     # the reference of each module, All Methods, A to Z, and the search
+python3 scripts/check-docs.py     # compiles every program and follows every link
+```
+
+Then start the server again, because it reads the pages only once.
+
+| File | What it is |
+| :--- | :--- |
+| `scripts/std_source.py`, `scripts/std_notes.py` | Read the public functions of the library, and add what their comments don't say |
+| `scripts/docs-terms.txt` | Where each keyword, symbol and built-in type is explained, and other words that people search for |
 
 Without JavaScript the pages can still be read, but without colours and line numbers. On phones the menus then stay closed.
 

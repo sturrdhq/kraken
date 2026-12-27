@@ -1,7 +1,9 @@
 use super::answers::{BorrowTypes, Leaf};
 use super::limits::STORE_BY_LIMIT;
+use super::own_names::Used;
 use super::*;
 use crate::names::module_of;
+use crate::types::STRING;
 
 /// Whether formatted text has to become a `&str` to fit the type that is expected of it.
 pub(crate) fn wants_view(mut expected: Option<&Type>) -> bool {
@@ -12,17 +14,9 @@ pub(crate) fn wants_view(mut expected: Option<&Type>) -> bool {
 }
 
 /// None if formatted text can show a value of this type. Otherwise, what to do instead.
-fn not_text(mut ty: &Type) -> Option<&'static str> {
-    while let Type::Ref { inner, .. } = ty {
-        ty = inner;
-    }
-    match ty {
-        Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char | Type::Str | Type::StrView => None,
-        // These have been reported.
-        Type::Error | Type::Never | Type::Fallible { .. } => None,
-        Type::Optional(_) => Some("it can be `none`: write `{x else ...}`, or handle the `none` first"),
-        _ => Some("only numbers, `bool`, `char` and text can go there"),
-    }
+fn not_text(ty: &Type) -> Option<&'static str> {
+    let is_optional = matches!(ty.behind_pointers(), Type::Optional(_));
+    is_optional.then_some("it can be `none`: write `{x else ...}`, or handle the `none` first")
 }
 
 /// The name that a built-in type has in `TypeRegistry::impls`: `i64` for `int`.
@@ -75,6 +69,17 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         // The types in `first[int](xs)`, if there are any.
         let (callee, types) = self.split_callee(callee);
+
+        // The library's `show`, `show_item` and `shown` add to the text that such a function makes.
+        if let ExprKind::Ident(name) = &callee.kind
+            && name.starts_with("std/traits::show")
+            && !self.is_own_string()
+        {
+            let found = Diagnostic::error("this can only be used in the `string` of an `impl Debug`", callee.span);
+            self.report(found.with_code("only-in-string"));
+            self.check_args(args);
+            return ExprInfo::error();
+        }
 
         if let ExprKind::Field { object, field } = &callee.kind {
             // `Shape.area(&circle)`
@@ -181,6 +186,7 @@ impl<'a> FnChecker<'a> {
                 let mut info = self.check_expr(&arg.value, None);
                 self.needs_value(&mut info, &arg.value);
                 self.reject_open_none(&info.ty, arg.span, NONE_NEEDS_TYPE);
+                self.show(&arg.value, &info.ty);
                 self.lock_read_value(&info, true, arg.span);
             }
             self.unlock_to(lock_start);
@@ -436,6 +442,28 @@ impl<'a> FnChecker<'a> {
         entries.into_iter().for_each(|entry| self.lock(entry, in_call));
     }
 
+    /// True in the `string` of an `impl Debug`.
+    fn is_own_string(&self) -> bool {
+        let is_own = |(owner, name): (&str, &str)| self.registry.own_string(owner) == Some(name);
+        self.fn_name.split_once('.').is_some_and(is_own)
+    }
+
+    /// Notes that the program shows `value`, which has the type `ty`. A function that shows `self` would call itself.
+    fn show(&mut self, value: &Expr, ty: &Type) {
+        let mut inner = value;
+        while let ExprKind::Unary { op: UnaryOp::Deref | UnaryOp::Ref | UnaryOp::RefMut, expr } = &inner.kind {
+            inner = expr;
+        }
+        if self.is_own_string() && matches!(&inner.kind, ExprKind::Ident(name) if name == "self") {
+            let found = Diagnostic::error("`string` shows `self`, so it calls itself forever", value.span)
+                .with_code("endless-string")
+                .with_help("show the fields: `{self.x}`");
+            self.report(found);
+            return;
+        }
+        self.use_strings(ty, value.span);
+    }
+
     /// Checks `f"{name} is {age}"`. Its values are only read. The result is a new `str`, or a pointer
     /// to it where a `&str` is wanted: `log(f"...")` is short for `log(&f"...")`.
     pub(super) fn check_format(&mut self, parts: &'a [FormatPart], expected: Option<&Type>, all: Span) -> ExprInfo {
@@ -482,6 +510,7 @@ impl<'a> FnChecker<'a> {
                     }
                 }
             }
+            self.show(value, &info.ty);
             self.lock_read_value(&info, false, value.span);
         }
         self.unlock_to(lock_start);
@@ -2126,6 +2155,7 @@ impl<'a> FnChecker<'a> {
             && let Some((_, ty, _)) = self.registry.structs[owner].fields.iter().find(|(n, _, _)| *n == method.name)
             && (ty.as_fn().is_some() || matches!(ty, Type::Optional(inner) if inner.as_fn().is_some()))
         {
+            self.note_use(owner, method, Used::Field);
             let mut value = self.field_of(recv, object, method);
             self.check_parts_available(&value, callee.span);
             self.read_place(&mut value, callee.span);
@@ -2140,6 +2170,13 @@ impl<'a> FnChecker<'a> {
                 return ExprInfo::error();
             }
         };
+        if method.name == STRING
+            && by_trait.is_none()
+            && types.is_none()
+            && let Some(text) = self.check_string(object, &recv, args, span, method)
+        {
+            return text;
+        }
         if let Some(owner) = TypeRegistry::owner_name(&recv.ty) {
             self.use_function(owner, method, &by_trait);
         }
@@ -2897,7 +2934,7 @@ impl<'a> FnChecker<'a> {
                 );
             } else {
                 for owner in compared.by_equals {
-                    self.use_equals(&owner, span);
+                    self.use_by_itself(&owner, "equals", span);
                 }
             }
         }

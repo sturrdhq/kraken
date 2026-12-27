@@ -1,0 +1,132 @@
+# Where the docs explain a word of the language: the names, then " = ", then the place.
+# scripts/build-docs.py reads this for the links in code examples, the search and docs/ref-a-to-z.md.
+# It finds the methods of the built-in types and the library by itself.
+
+# Keywords
+as = ref-conversions.html#as
+break continue = ref-loops.html#break-and-continue
+else = ref-if.html
+enum = ref-enums.html
+fail = ref-errors.html#fail
+fails = ref-errors.html#syntax
+false true bool = ref-bool-and-char.html#bool
+fn = ref-functions.html
+for in = ref-loops.html#for
+if = ref-if.html
+import = ref-modules.html#imports
+let = ref-variables.html#let
+mut = ref-variables.html#let-mut
+none = ref-optionals.html
+pub = ref-modules.html#pub
+return = ref-functions.html#return
+struct = ref-structs.html
+try = ref-errors.html#try
+when = ref-when.html
+while = ref-loops.html#while
+
+# Words that are only special in some places
+auto close = ref-closing.html
+const = ref-variables.html#const
+extern = ref-c.html
+trait impl = ref-traits.html
+Self = ref-traits.html#self
+from = ref-from.html
+self = ref-methods.html#self
+test = ref-tests.html
+equals = ref-methods.html#equals
+next = ref-iterators.html
+main = ref-functions.html#main
+
+# Types
+int i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 usize isize = ref-integers.html#types
+float f32 f64 = ref-floats.html#types
+char = ref-bool-and-char.html#char
+
+# Functions that are always there
+print = ref-built-in-functions.html#print
+str = ref-text.html#str-and-str
+assert = ref-built-in-functions.html#assert
+replace = ref-built-in-functions.html#replace
+read_file = ref-built-in-functions.html#read_file
+char.from = ref-bool-and-char.html#charfrom
+str.from_utf8 = ref-text.html#strfrom_utf8
+
+# Symbols
++ - * / % = ref-operators.html#arithmetic
+== != < <= > >= = ref-operators.html#comparison
+&& || ! = ref-operators.html#logic
+<< >> | ^ ~ = ref-operators.html#bits
+?: = ref-operators.html#one-of-two-values
++= -= *= /= %= = ref-operators.html#assignment
+.. = ref-operators.html#range
+& = ref-borrowing.html#t
+&mut = ref-borrowing.html#mut-t
+? = ref-optionals.html
+f" = ref-formatted-text.html
+""" f""" = ref-text.html#over-several-lines
+// /* = ref-syntax.html#comments
+_ = ref-variables.html#let
+
+# Words from other languages and everyday words, only for the search: words, between commas, then " -> ", then the place
+search string, strings, string type, substring -> ref-text.html
+search multiline string, multi-line string, multiline text, multi-line text, long string, triple quotes, heredoc, raw string, text block, backticks, indentation of text, dedent -> ref-text.html#over-several-lines
+search string interpolation, format, format string, printf, template string -> ref-formatted-text.html
+search string to int, parse int, atoi, text to number -> ref-text.html#parse_int
+search int to string, tostring, to string, number to text -> ref-built-in-functions.html#str
+search concat, concatenate, append string, join strings -> ref-text.html#push_str
+search array, vector, vec, arraylist, list -> ref-lists.html
+search slice, span, slices, view -> ref-list-parts.html
+search static array, stack array -> ref-arrays.html
+search hashmap, hash map, dictionary, dict, object, associative array -> ref-maps.html
+search null, nil, undefined, option, maybe, nullable -> ref-optionals.html
+search exception, exceptions, throw, throws, catch, result, error handling -> ref-errors.html
+search crash, abort, unwrap, stack trace -> ref-panics.html
+search class, object type, record, data class -> ref-structs.html
+search constructor, static method -> ref-structs.html#syntax
+search union, sum type, tagged union, variant -> ref-enums.html
+search match, switch, case, pattern matching -> ref-when.html
+search ternary, conditional, elif, else if -> ref-if.html
+search foreach, loop, for each, iterate, enumerate -> ref-loops.html
+search iterator, generator -> ref-iterators.html
+search lambda, closure, callback, anonymous function, function pointer -> ref-function-types.html
+search template, type parameter, generic -> ref-generics.html
+search trait bound, bounds, constraint, constraints, type constraint, where clause, concept -> ref-traits.html#in-generic-code
+search serialize, deserialize, serialise, serde, marshal, unmarshal, json tag, encode json, decode json -> std-json.html
+search custom json, marshaljson, json enum, enum as json, date in json -> std-json.html#a-form-of-its-own
+search default method, default implementation, associated function -> ref-traits.html#functions-with-code
+search interface, protocol, inheritance, polymorphism, extension method, virtual, dyn -> ref-traits.html
+search lifetime, lifetimes -> ref-from.html
+search reference, references, pointer, pointers, borrow, borrow checker -> ref-borrowing.html
+search move, clone, copy a value, garbage collector, gc, free, malloc -> ref-ownership.html
+search destructor, drop, defer, finally, raii, with -> ref-closing.html
+search cast, type conversion, casting -> ref-conversions.html
+search namespace, package, module, use, include, require, export, private, public -> ref-modules.html
+search ffi, c interop, c library -> ref-c.html
+search async, await, goroutine, thread, threads, promise, future, parallel -> concurrency.html
+search lock, atomic -> std-sync.html#mutex-1
+search arc, rc, shared pointer -> std-sync.html#shared-1
+search queue, stack -> std-collections.html#deque
+search sort a list, sorting, order by -> std-collections.html#sort
+search tree map, ordered map -> std-collections.html#btreemap
+search arena, graph -> std-collections.html#pool
+search random, random number, uuid -> std-os.html#random_bytes
+search date, time, timestamp, now -> std-clock.html
+search input, stdin, readline, command line, argv, arguments -> std-os.html
+search stderr -> std-os.html#eprint
+search shell, subprocess, run a program, command -> std-exec.html
+search web server, rest, api, router, routes -> std-http.html
+search websocket, socket, tcp, udp -> std-net.html
+search https, ssl, certificate -> std-tls.html
+search database, sql, db -> std-sqlite.html
+search password, encrypt, encryption, sign -> std-crypto.html
+search zip, gzip, unzip -> std-compress.html
+search yaml, config, configuration -> std-toml.html
+search write a file, file, files, directory, folder -> std-fs.html
+search comment, semicolon, indentation -> ref-syntax.html
+search reserved words -> ref-keywords.html
+search precedence, modulo, remainder, xor, bitwise, shift -> ref-operators.html
+search constant, global, global variable, static -> ref-variables.html#const
+search install, installation, download, setup -> getting-started.html
+search vscode, vim, neovim, zed, lsp, language server, autocomplete, syntax highlighting -> tool-editors.html
+search unit test, tests, testing -> testing.html
+search debug, release, optimize, flags -> tool-cli.html
