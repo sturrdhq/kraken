@@ -675,3 +675,73 @@ fn main() {
     s.listen("127.0.0.1", 8099) else { return }
 }
 //> main.kr:11:7 cannot send `std/http.Taking[std/http.ServerWith[App]]` across tasks
+
+=== pointers_in_two_types_with_one_name
+--- main.kr
+import "other"
+
+struct V { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn swapped() {
+    let d = long(1)
+    let mut e = long(2)
+    let v = V(a: &d, b: &e)
+    let w = other.V(a: v.b, b: v.a)
+    let x = w.a
+    e = long(9)
+    print(x)
+}
+
+fn kept() {
+    let d = long(1)
+    let mut e = long(2)
+    let w = other.V(a: &d, b: &e)
+    let x = w.b
+    e = long(9)
+    print(x)
+}
+
+fn made_there() {
+    let d = long(1)
+    let mut e = long(2)
+    let w = other.crossed(&d, &e)
+    let x = w.a
+    e = long(9)
+    print(x)
+}
+
+fn main() {
+    swapped()
+    kept()
+    made_there()
+}
+
+--- other.kr
+pub struct V { pub b: &str, pub a: &str }
+
+pub fn crossed(a: &str, b: &str) -> V { return V(b: a, a: b) }
+//> main.kr:13:5 cannot reassign `e` while it is borrowed
+//> main.kr:22:5 cannot reassign `e` while it is borrowed
+//> main.kr:31:5 cannot reassign `e` while it is borrowed
+
+=== fields_swapped_inside_catch_panic
+--- main.kr
+import "std/sync"
+
+struct V { a: &str, b: &str }
+
+fn crossed(v: V) -> V { return V(a: v.b, b: v.a) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let v = sync.catch_panic(crossed, V(a: &d, b: &e)) else { return }
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> main.kr:14:5 cannot reassign `e` while it is borrowed

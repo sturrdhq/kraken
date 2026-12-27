@@ -766,7 +766,7 @@ impl<'a> Parser<'a> {
     fn parse_c_struct(&mut self) -> Result<StructDecl, ()> {
         let start = self.expect(&TokenKind::Struct, "`struct`")?.span;
         let name = self.expect_ident("struct name")?;
-        let type_params = self.parse_type_params()?;
+        let type_params = self.parse_type_params(None)?;
         if let Some(first) = type_params.first() {
             self.error("a struct of C has no type parameters", first.span);
         }
@@ -881,7 +881,7 @@ impl<'a> Parser<'a> {
         let word = self.expect(&TokenKind::Struct, "`struct`")?.span;
         let start = public.unwrap_or(word);
         let name = self.expect_ident("struct name")?;
-        let type_params = self.parse_type_params()?;
+        let type_params = self.parse_type_params(None)?;
         self.skip_newlines();
         self.expect(&TokenKind::LBrace, "`{`")?;
         self.skip_separators();
@@ -946,7 +946,7 @@ impl<'a> Parser<'a> {
         if matches!(self.peek_kind(), TokenKind::LBracket) {
             let open = self.peek().span;
             self.error("a trait can't have type parameters yet", open);
-            self.parse_type_params()?;
+            self.parse_type_params(None)?;
         }
         let mut functions = Vec::new();
         let end = self.parse_only_functions("a trait", &mut functions, |parser| {
@@ -1113,7 +1113,7 @@ impl<'a> Parser<'a> {
         let word = self.expect(&TokenKind::Enum, "`enum`")?.span;
         let start = public.unwrap_or(word);
         let name = self.expect_ident("enum name")?;
-        let type_params = self.parse_type_params()?;
+        let type_params = self.parse_type_params(None)?;
         self.skip_newlines();
         self.expect(&TokenKind::LBrace, "`{`")?;
         self.skip_separators();
@@ -1231,7 +1231,8 @@ impl<'a> Parser<'a> {
         let start = public.or(auto).unwrap_or(word);
 
         let name = self.expect_ident("function name")?;
-        let type_params = self.parse_type_params()?;
+        let mut type_defaults = Vec::new();
+        let type_params = self.parse_type_params(Some(&mut type_defaults))?;
         self.expect(&TokenKind::LParen, "`(`")?;
 
         let mut params = Vec::new();
@@ -1295,6 +1296,7 @@ impl<'a> Parser<'a> {
             is_auto: auto.is_some(),
             name,
             type_params,
+            type_defaults,
             owner: owner.map(|(name, _)| name.to_string()),
             has_self,
             params,
@@ -1309,7 +1311,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses the optional `[T, U]` after the name of a struct, enum or function.
-    fn parse_type_params(&mut self) -> Result<Vec<Ident>, ()> {
+    /// Only a function can have `defaults`: the `Json` in `[T = Json]`.
+    fn parse_type_params(&mut self, mut defaults: Option<&mut Vec<(usize, TypeExpr)>>) -> Result<Vec<Ident>, ()> {
         let mut params: Vec<Ident> = Vec::new();
         if !matches!(self.peek_kind(), TokenKind::LBracket) {
             return Ok(params);
@@ -1322,6 +1325,18 @@ impl<'a> Parser<'a> {
                 self.diagnostics.push(problem.with_label(first.span, "first declared here"));
             } else {
                 params.push(param);
+            }
+            if matches!(self.peek_kind(), TokenKind::Eq) {
+                let sign = self.bump().span;
+                let ty = self.parse_type()?;
+                match &mut defaults {
+                    Some(defaults) => defaults.push((params.len() - 1, ty)),
+                    None => self.error_with_help(
+                        "only a type parameter of a function can have a default",
+                        sign.merge(ty.span),
+                        "leave it out, and write the type where the struct or enum is used",
+                    ),
+                }
             }
             if !self.eat(&TokenKind::Comma) {
                 break;
@@ -4036,6 +4051,29 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
             let (_, found) = parse_with_recovery(&lexer::lex(src).unwrap());
             assert_eq!(found.len(), 1, "expected one error for `{src}`, found {found:?}");
             assert!(found[0].message.contains(want), "`{src}` gave `{}`", found[0].message);
+        }
+    }
+
+    /// Only a function can say what a type parameter is if nothing else decides it.
+    #[test]
+    fn defaults_of_type_parameters() {
+        let (program, found) = parse_with_recovery(&lexer::lex("fn f[A, B = [int], C, D = m.Json]() {}").unwrap());
+        assert!(found.is_empty(), "{found:?}");
+        let Some(Item::Fn(f)) = program.items.first() else {
+            panic!("it is one function");
+        };
+        assert_eq!(f.type_params.len(), 4);
+        assert_eq!(f.type_defaults.iter().map(|(i, _)| *i).collect::<Vec<usize>>(), [1, 3]);
+
+        let not_here = "only a type parameter of a function can have a default";
+        for (src, want) in [
+            ("struct Box[T = int] { x: T }", not_here),
+            ("enum Tree[A, T = int] { Leaf(x: T), Other(a: A) }", not_here),
+            ("fn f[T = ]() {}", "expected type, found `]`"),
+            ("fn f[T: int]() {}", "expected `,` or `]`, found `:`"),
+            ("fn f[T = 5]() {}", "expected type, found integer literal"),
+        ] {
+            assert_eq!(first_error(src), want, "{src}");
         }
     }
 
