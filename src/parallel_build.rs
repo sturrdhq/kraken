@@ -526,8 +526,10 @@ fn ensure_cached_pch(
 const MAX_SHARED_FN: usize = 800;
 
 /// MEASURING ONLY
-fn knob(name: &str, usual: usize) -> usize {
-    std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(usual)
+pub(crate) fn knob(name: &str, usual: usize) -> usize {
+    static ALL: std::sync::OnceLock<HashMap<String, usize>> = std::sync::OnceLock::new();
+    let all = ALL.get_or_init(|| env::vars().filter(|(name, _)| name.starts_with("KR_")).filter_map(|(name, value)| Some((name, value.parse().ok()?))).collect());
+    all.get(name).copied().unwrap_or(usual)
 }
 
 /// The bytes of C in a function that clang makes code from. What only declares a variable or tells clang what is always
@@ -537,7 +539,7 @@ fn size_of_code(function: &str) -> usize {
         return function.len();
     }
     const ALWAYS: &str = "KR_ALWAYS(";
-    let max_name = knob("KR_NAME", 16);
+    let max_name = 16;
     let size_of = |c: &str| c.len() - generated_names(c).map(|name| name.len().saturating_sub(max_name)).sum::<usize>();
     let size_of_line = |line: &str| {
         let line = line.trim_start();
@@ -590,6 +592,8 @@ struct CFn<'a> {
     text: &'a str,
     /// Where it starts in its file.
     at: usize,
+    /// See `size_of_code`.
+    size: usize,
     /// Only seen in its own file, so a copy of a function that calls it needs a copy of this one too.
     is_static: bool,
 }
@@ -621,13 +625,12 @@ fn functions(file: usize, c: &str) -> (Vec<(&str, CFn<'_>)>, HashSet<&str>) {
         let name = before.rsplit([' ', '*']).next().unwrap_or("");
         let is_static = before.split(' ').any(|word| word == "static");
         outside.extend(generated_names(line));
-        found.push((name, CFn { file, text: &c[at..end], at, is_static }));
+        let text = &c[at..end];
+        found.push((name, CFn { file, text, at, size: size_of_code(text), is_static }));
         at = end;
     }
     (found, outside)
 }
-
-const ALWAYS_INLINE: &str = "__attribute__((always_inline)) ";
 
 /// The files, each with copies of the small functions it calls from other files. The compiler can inline them,
 /// and never makes code for the copies themselves, so each function still has one definition for the linker.
@@ -649,31 +652,23 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         }
     }
 
-    // How often each name occurs. A function with one caller has a prototype, its code and one call.
-    let mut uses: HashMap<&str, usize> = HashMap::new();
-    for word in std::iter::once(&header).chain(files).flat_map(|c| generated_names(c)) {
-        *uses.entry(word).or_default() += 1;
-    }
-    let max_one = knob("KR_ONE", 0);
-    let has_one_caller = |name: &str| max_one > 0 && uses.get(name) == Some(&3) && shared.contains_key(name);
-
     // The static functions that a function needs, in the order of their file, so each is there before it is
     // called. Nothing if they are too large together, or need anything else that only their own file has.
     let statics_of = |name: &str, first: &CFn<'a>| -> Option<Vec<&'a str>> {
-        if name.starts_with("kr_drop_") && size_of_code(first.text) > knob("KR_DROPS", 100000) {
+        if name.starts_with("kr_drop_") && first.size > knob("KR_DROPS", 100000) {
             return None;
         }
         // A jump to an earlier block is a loop.
         if knob("KR_LOOPS", 1) == 0 && has_loop(first.text) {
             return None;
         }
-        let max = if has_one_caller(name) { max_one } else { knob("KR_X", MAX_SHARED_FN) };
+        let max = knob("KR_X", MAX_SHARED_FN);
         let mut names: Vec<&'a str> = Vec::new();
         let mut size = 0;
         let mut next = Some(first);
         let mut done = 0;
         while let Some(function) = next {
-            size += size_of_code(function.text);
+            size += function.size;
             // A variable that is `static` in a function must not exist twice.
             let body = &function.text[function.text.find('{').unwrap_or(0)..];
             if size > max || function.text.contains("KR_NOINLINE") || body.contains("static ") {
@@ -695,7 +690,7 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
     };
     let small: HashMap<&str, Vec<&str>> =
         shared.iter().filter_map(|(name, function)| Some((*name, statics_of(name, function)?))).collect();
-    let size_of = |name: &str| size_of_code(shared[name].text);
+    let size_of = |name: &str| shared[name].size;
 
     let with_copies = |(file, c): (usize, &&str)| {
         // After the line that includes the header, or nowhere if the file has none.
@@ -720,7 +715,7 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
             for name in names {
                 let function = shared[name];
                 let needed = &small[name];
-                let size: usize = needed.iter().map(|name| size_of_code(statics[&(function.file, *name)].text)).sum();
+                let size: usize = needed.iter().map(|name| statics[&(function.file, *name)].size).sum();
                 let taken = needed.iter().any(|name| has.get(name).is_some_and(|home| *home != function.file));
                 let size = size + size_of(name);
                 if taken || size > room {
@@ -735,24 +730,11 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
                     texts.push(text);
                 }
                 out.push_str("extern inline __attribute__((gnu_inline)) ");
-                if has_one_caller(name) {
-                    out.push_str(ALWAYS_INLINE);
-                }
                 out.push_str(function.text);
                 texts.push(function.text);
             }
         }
-        // The same for a function whose only caller is in this file.
-        let mut at = start;
-        for (name, function) in found[file].iter().filter(|(name, function)| !function.is_static && has_one_caller(name)) {
-            let calls = |c: &str| generated_names(c).filter(|word| word == name).count();
-            if size_of(name) <= max_one && !function.text.contains("KR_NOINLINE") && calls(c) == 2 {
-                out.push_str(&c[at..function.at]);
-                out.push_str(ALWAYS_INLINE);
-                at = function.at;
-            }
-        }
-        out.push_str(&c[at..]);
+        out.push_str(&c[start..]);
         out
     };
     files.iter().enumerate().map(with_copies).collect()

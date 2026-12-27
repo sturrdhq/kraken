@@ -967,15 +967,15 @@ impl<'a> CGenerator<'a> {
         }
 
         // MEASURING ONLY
-        let knob = |name: &str, usual: usize| std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(usual);
-        let cut = knob("KR_CUT", 0) * 1024;
+        let cut = crate::parallel_build::knob("KR_CUT", 0) * 1024;
         if cut > 0 {
             let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
             self.out.push_str(start);
             for (i, f) in rest_fns.iter().enumerate() {
                 self.emit_fn(f);
                 let size = self.out.len();
-                let name_cuts = f.name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)) >> 60 == 0;
+                let hash = f.name.bytes().fold(0u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29));
+                let name_cuts = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60 == 0;
                 if i + 1 == rest_fns.len() || size >= cut * 2 || size >= cut * 3 / 4 && name_cuts {
                     user_shards.push(std::mem::take(&mut self.out));
                     self.out.push_str(start);
