@@ -9118,7 +9118,8 @@ fn up() -> Up { return Up(n: 1) }
         edits.retain(|(at, _)| !gone.iter().any(|f| f.start <= at.start && at.end <= f.end));
         edits.extend(gone.iter().map(|f| (*f, String::new())));
         // JSON knows `encode` by the full name of the trait, and in one text the trait has another name.
-        let files = project.files.iter().filter(|file| !file.path.ends_with("collections/json.kr"));
+        let of_json = ["collections/json.kr", "uuid/json.kr"];
+        let files = project.files.iter().filter(|file| !of_json.iter().any(|name| file.path.ends_with(name)));
         let texts = files.map(|file| {
             let end = file.start + file.source.src.len();
             let here = edits
