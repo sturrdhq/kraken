@@ -16313,9 +16313,8 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         });
     }
 
-    /// The state for random numbers is only in programs with `std/random`. With tasks, `kr_random_step` stays a function of
-    /// its own: otherwise clang looks up the state only once, and a task that goes on in another thread changes the one of
-    /// the old thread.
+    /// The state for random numbers is only in programs with `std/random`. With tasks, `kr_random_place` looks it up again
+    /// after each wait: otherwise a task that goes on in another thread changes the state of the old thread.
     #[test]
     fn random_numbers_of_a_thread_are_looked_up_after_each_wait() {
         let c_of = |modules: &[&str], body: &str| {
@@ -16330,7 +16329,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         assert!(alone.contains("return kr_random_step();") && !alone.contains("#define KR_RANDOM_TASKS 1"));
         let with_tasks = c_of(&["random", "sync"], "print(random.int(1, 6))\n sync.yield_now()");
         assert!(with_tasks.contains("return kr_random_step();") && with_tasks.contains("#define KR_RANDOM_TASKS 1"));
-        assert!(KRAKEN_RANDOM_H.contains("#if defined(KR_RANDOM_TASKS)\n#define KR_RANDOM_INLINE KR_NOINLINE\n"));
+        assert!(KRAKEN_RANDOM_H.contains("return *kr_random_place(kr_random_moved) += "));
     }
 
     /// An own `string` of a type gives back all memory that it takes, also after a crash. So does an error that a `try`

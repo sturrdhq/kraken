@@ -480,6 +480,19 @@ impl Names<'_> {
         format!("{}::{name}", self.project.modules[module].path)
     }
 
+    /// The full name of a function. Such as `random.int`, it can be called like a built-in type, and it is still another
+    /// thing than the type.
+    fn full_fn(&self, module: usize, name: &str) -> String {
+        if module > 0 && is_builtin_type(name) && !is_builtin_function(name) {
+            return format!("{}::{name}", self.project.modules[module].path);
+        }
+        self.full(module, name)
+    }
+
+    fn has_fn(&self, module: usize, name: &str) -> bool {
+        self.items[module].get(name).is_some_and(|item| item.kind == ItemKind::Fn)
+    }
+
     // --- imports ---
 
     fn import(&mut self, import: &Import, module: Option<usize>) {
@@ -586,7 +599,10 @@ impl Names<'_> {
                         .with_help("a `string` can give back any text, such as `return f\"{self.x}\"`"),
                 );
             }
-            Some(found) if found.is_pub => return Some((self.full(module, text), *found)),
+            Some(found) if found.is_pub => {
+                let full = if found.kind == ItemKind::Fn { self.full_fn(module, text) } else { self.full(module, text) };
+                return Some((full, *found));
+            }
             Some(found) => {
                 let kind = found.kind.name();
                 let keyword = match found.kind {
@@ -698,6 +714,12 @@ impl Names<'_> {
                         .with_help("call it from a Kraken function in that file, and use that function here"),
                 );
                 REPORTED.to_string()
+            }
+            // The function `int` of this module. One of the first module isn't meant in another one.
+            None if matches!(place, Place::Call | Place::Value)
+                && (self.has_fn(self.module, name) || self.has_fn(0, name)) =>
+            {
+                self.full_fn(self.module, name)
             }
             None => self.full(self.module, name),
         }
@@ -823,7 +845,7 @@ impl Names<'_> {
             Item::Fn(f) => {
                 self.function(f);
                 let name = &f.name.name;
-                f.name.name = if f.is_c { self.c_full(name) } else { self.full(self.module, name) };
+                f.name.name = if f.is_c { self.c_full(name) } else { self.full_fn(self.module, name) };
             }
             Item::Const(c) => {
                 if let Some(ty) = &mut c.ty {
@@ -1214,7 +1236,11 @@ impl Names<'_> {
                     expr.kind = ExprKind::Ident(full);
                     return;
                 }
-                self.expr(object);
+                // `int.max` belongs to the type, also in a module with a function `int`.
+                let is_type = matches!(&object.kind, ExprKind::Ident(name) if is_builtin_type(name) && !self.is_local(name));
+                if !is_type {
+                    self.expr(object);
+                }
             }
             ExprKind::Index { object, index } => {
                 let brackets = self.brackets_after(object);
