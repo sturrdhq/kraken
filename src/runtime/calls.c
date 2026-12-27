@@ -179,7 +179,7 @@ static void kr_calls_add(KrCallList* l, KrCall c) {
     now->times = 1;
 }
 
-/* The last of `count` addresses in the table that is not after `address`, or `count`. `first` is the place of the first. */
+/* The last of `count` addresses in the table that is not after `address`, or `count`. `first` is where they start. */
 static uint32_t kr_calls_find(const KrCallList* l, uint32_t first, uint32_t count, int64_t address) {
     uint32_t low = 0, high = count;
     while (low < high) {
@@ -213,8 +213,8 @@ static void kr_calls_chain(KrCallList* l, uint32_t call) {
     }
 }
 
-/* clang has put equal calls from several functions together, and `call` is what they have in common. The others are at
- * `at`, in the pieces from `pieces` on. The check that failed says which one it is. */
+/* clang has put equal calls from several functions together, and `call` is what they have in common. The others are
+ * at `at`, in the pieces from `pieces` on. The check that failed says which one it is. */
 static void kr_calls_unclear(KrCallList* l, uint32_t call, uint32_t at, uint32_t pieces) {
     uint32_t name = l->now.times == 0 ? kr_calls_name_of_check(l) : 0, peek = call;
     if (name == 0 || kr_calls_back(l, &peek, call) == name) {
@@ -241,12 +241,12 @@ static void kr_calls_unclear(KrCallList* l, uint32_t call, uint32_t at, uint32_t
 #define KR_CALLS_STEP 1u
 #endif
 
-/* What `kr_calls_at` says about code that isn't in the table, and about a function that has called something already. */
+/* What `kr_calls_at` says about code that isn't in the table, and about a function that has called something. */
 #define KR_UNKNOWN UINT32_MAX
 #define KR_HAS_CALLED (UINT32_MAX - 1u)
 
-/* Adds the functions for the machine code at `pc`: the one that it was written in, and those that clang put that one
- * into. After a call, `pc` is the place where the function goes on. Returns how far `pc` is from the start of the
+/* Adds the functions for the machine code at `pc`: the one that it was written in, and those that clang put that
+ * one into. After a call, `pc` is the place where the function goes on. Returns how far `pc` is from the start of the
  * function, or one of the two above. */
 static uint32_t kr_calls_at(KrCallList* l, uintptr_t pc, bool is_after_call) {
     int64_t from = (int64_t)(pc - (is_after_call ? 1u : 0u)) - (int64_t)(uintptr_t)l->table;
@@ -399,8 +399,8 @@ KR_LISTS void kr_calls_list(const void* at, uintptr_t stack_end) {
 /* Both ways above also lead from the handler of a signal to the function that ran out of stack. */
 KR_LISTS void kr_calls_list_overflow(const void* context, uintptr_t stack_end) {
 #if !defined(KR_CLEANS_UP)
-    /* `backtrace` can load a library, and that needs memory. If the stack ended inside of `malloc`, it would wait for
-     * itself. So this shows nothing if the stack ended outside of the program. */
+    /* `backtrace` can load a library, and that needs memory. If the stack ended inside of `malloc`, it would wait
+     * for itself. So this shows nothing if the stack ended outside of the program. */
     extern const char __executable_start[] __attribute__((weak, visibility("hidden")));
     extern const char __etext[] __attribute__((weak, visibility("hidden")));
     const ucontext_t* c = (const ucontext_t*)context;

@@ -56,13 +56,15 @@ static void put_piece(uint32_t more, uint32_t call, bool is_unclear) {
     if (call > 0) last_call = call;
 }
 
-/* Four functions of 100 bytes each, from 1000 bytes after the table on, and the places of two checks after them. */
+/* Four functions of 100 bytes each, from 1000 bytes after the table on, with 20 bytes between them. The places of
+ * three checks are after them. */
 #define FIRST 1000u
+#define NEXT 120u
 static void build(void) {
     memcpy(bytes, "krcalls1", 8);
     put_u32(8, 4);
-    put_u32(12, 2);
-    size = KR_CALLS_HEAD + 6u * 8u;
+    put_u32(12, 3);
+    size = KR_CALLS_HEAD + 7u * 8u;
     uint32_t file = put_text("a.kr");
     uint32_t main_name = put_name(file, "main"), left = put_name(file, "left"), right = put_name(file, "right");
     uint32_t down = put_name(file, "down"), both = put_name(file, "both");
@@ -72,14 +74,15 @@ static void build(void) {
     uint32_t unclear = put_call(right, 0, 0, put_call(0, 0, 0, in_both));
     uint32_t in_down = put_call(down, 4, 12, 0);
 
-    /* `main` is in optimized code. It has a call that isn't here and ends at byte 8, one that ends at byte 20, and one
-     * at byte 52 with nothing known. */
+    /* `main` is in optimized code. It has a call that isn't here and ends at byte 8, one that ends at byte 20, and
+     * one at byte 52 with nothing known. */
     uint32_t functions[4] = {put_function(main_name, 8)};
     put_piece(20, in_main, false), put_piece(32, 0, false), (void)put(0);
     /* `both` has one call of the function that ends the program, for `left` and `right`, and ordinary ones. */
     functions[1] = put_function(both, 40);
     put_piece(40, in_both, true), (void)put(2), (void)put_back(pieces, in_left), (void)put_back(pieces, unclear);
-    put_piece(12, in_left, false), put_piece(8, in_main, false), put_piece(8, in_main, false), (void)put(0);
+    put_piece(12, in_left, false), put_piece(8, in_main, false), put_piece(8, in_main, false);
+    put_piece(4, in_left, false), (void)put(0);
     /* `down` is in other code: each part up to a byte belongs to a place. */
     functions[2] = put_function(down, -1);
     put_piece(60, in_down, false), put_piece(40, 0, false), (void)put(0);
@@ -88,12 +91,13 @@ static void build(void) {
     (void)put(0);
 
     for (uint32_t i = 0; i < 4; i++) {
-        put_u32(KR_CALLS_HEAD + i * 8u, FIRST + i * 100u);
+        put_u32(KR_CALLS_HEAD + i * 8u, FIRST + i * NEXT);
         put_u32(KR_CALLS_HEAD + i * 8u + 4u, functions[i]);
     }
-    /* The places of the checks of `left` and `right`. */
+    /* The places of the checks of `left`, `right` and `down`. */
     put_u32(KR_CALLS_HEAD + 32u, 5000), put_u32(KR_CALLS_HEAD + 36u, left);
     put_u32(KR_CALLS_HEAD + 40u, 5100), put_u32(KR_CALLS_HEAD + 44u, right);
+    put_u32(KR_CALLS_HEAD + 48u, 5200), put_u32(KR_CALLS_HEAD + 52u, down);
 }
 
 static char out[1 << 16];
@@ -132,7 +136,7 @@ static void expect(const char* what, const char* wanted) {
     failed = 1;
 }
 
-#define AT(function, byte) ((uintptr_t)bytes + FIRST + (function) * 100u + (byte))
+#define AT(function, byte) ((uintptr_t)bytes + FIRST + (function) * NEXT + (byte))
 
 int main(int argc, char** argv) {
     int rounds = argc > 1 ? atoi(argv[1]) : 200000;
@@ -145,9 +149,10 @@ int main(int argc, char** argv) {
     if (kr_calls_at(&l, AT(1, 52), true) != KR_HAS_CALLED) failed = printf("not after a call\n");
     kr_calls_at(&l, AT(0, 20), true);
     kr_calls_finish(&l);
-    expect("a chain", "  --> a.kr:7:1\n     in left\n     called by both at a.kr:20:2\n     called by main at a.kr:300:5\n");
+    expect("a chain",
+           "  --> a.kr:7:1\n     in left\n     called by both at a.kr:20:2\n     called by main at a.kr:300:5\n");
 
-    /* A call of which nothing is known, a byte beside a call, code after the last call, and code that isn't there. */
+    /* A call of which nothing is known, a byte beside a call, code after the last call, and other code. */
     begin(&l, bytes, size, 0);
     kr_calls_at(&l, AT(0, 52), true);
     kr_calls_finish(&l);
@@ -157,6 +162,10 @@ int main(int argc, char** argv) {
     kr_calls_finish(&l);
     expect("the stack is full", "     in main\n");
     begin(&l, bytes, size, 0);
+    if (kr_calls_at(&l, AT(0, 0), false) != 0) failed = printf("not the start\n");
+    kr_calls_finish(&l);
+    expect("the stack is full at the start", "     in main\n");
+    begin(&l, bytes, size, 0);
     if (kr_calls_at(&l, AT(0, 8), false) != KR_HAS_CALLED) failed = printf("main has called something\n");
     if (kr_calls_at(&l, AT(3, 96), false) != 96u) failed = printf("it calls nothing\n");
     kr_calls_finish(&l);
@@ -165,10 +174,16 @@ int main(int argc, char** argv) {
     kr_calls_at(&l, AT(1, 60), true);
     kr_calls_at(&l, AT(1, 68), true);
     kr_calls_finish(&l);
-    expect("a call before and the same call", "  --> a.kr:300:5\n     in main\n     called by main at a.kr:300:5\n");
+    expect("a call before and the same call",
+           "  --> a.kr:300:5\n     in main\n     called by main at a.kr:300:5\n");
+    begin(&l, bytes, size, 0);
+    kr_calls_at(&l, AT(1, 72), true);
+    kr_calls_finish(&l);
+    expect("a call right after another one", "  --> a.kr:7:1\n     in left\n     called by both at a.kr:20:2\n");
     begin(&l, bytes, size, 0);
     kr_calls_at(&l, AT(3, 5), true);
     kr_calls_at(&l, AT(0, 0), true); /* one byte before the first function */
+    if (kr_calls_at(&l, AT(0, 110), true) != KR_UNKNOWN) failed = printf("code between two functions\n");
     kr_calls_at(&l, AT(4, 1), true);
     kr_calls_at(&l, 0, true);
     kr_calls_at(&l, UINTPTR_MAX, true);
@@ -176,7 +191,7 @@ int main(int argc, char** argv) {
     expect("other code", "");
 
     /* One call for two functions. The check says which one it was. */
-    begin(&l, bytes, size, 5040);
+    begin(&l, bytes, size, 5000);
     kr_calls_at(&l, AT(1, 40), true);
     kr_calls_finish(&l);
     expect("left", "     in left\n     called by both at a.kr:20:2\n");
@@ -184,6 +199,10 @@ int main(int argc, char** argv) {
     kr_calls_at(&l, AT(1, 40), true);
     kr_calls_finish(&l);
     expect("right", "     in right\n     ...\n     called by both\n");
+    begin(&l, bytes, size, 5200);
+    kr_calls_at(&l, AT(1, 40), true);
+    kr_calls_finish(&l);
+    expect("neither of them", "     in down\n     ...\n     called by both\n");
     begin(&l, bytes, size, 0);
     kr_calls_at(&l, AT(1, 40), true);
     kr_calls_finish(&l);
@@ -197,34 +216,38 @@ int main(int argc, char** argv) {
     expect("the same", "  --> a.kr:4:12\n     in down\n     called by down at a.kr:4:12 (999 times)\n"
                        "     called by main at a.kr:300:5\n");
     begin(&l, bytes, size, 0);
-    for (int i = 0; i < 50; i++) kr_calls_at(&l, AT(i % 2 * 2, 20), true);
+    for (int i = 0; i < 49; i++) kr_calls_at(&l, AT(i % 2 * 2, 20), true);
+    kr_calls_at(&l, AT(1, 52), true);
     kr_calls_finish(&l);
     const char* got = shown();
     size_t lines = 0;
     for (const char* c = got; *c; c++) lines += *c == '\n';
-    if (lines != 2u * KR_CALLS_SHOWN + 2u || !strstr(got, "\n     ... 18 more\n")) {
+    const char* end = "at a.kr:300:5\n     called by left at a.kr:7:1\n     called by both at a.kr:20:2\n";
+    size_t length = strlen(got), last = strlen(end);
+    if (lines != 2u * KR_CALLS_SHOWN + 2u || !strstr(got, "\n     ... 19 more\n") || length < last ||
+        strcmp(got + length - last, end) != 0) {
         failed = printf("%zu lines:\n%s", lines, got);
     }
 
     /* A damaged table, in memory that ends with it. */
     size_t longest = 0;
     for (int round = 0; round < rounds; round++) {
-        uint32_t length = below(8) == 0 ? KR_CALLS_HEAD + below(size - KR_CALLS_HEAD) : size;
-        uint8_t* table = malloc(length);
+        uint32_t some = below(8) == 0 ? KR_CALLS_HEAD + below(size - KR_CALLS_HEAD) : size;
+        uint8_t* table = malloc(some);
         if (!table) return 2;
-        memcpy(table, bytes, length);
+        memcpy(table, bytes, some);
         for (uint32_t left = below(6); left > 0; left--) {
-            uint32_t at = below(length);
+            uint32_t at = below(some);
             table[at] = (uint8_t)below(256);
         }
-        begin(&l, table, length, below(2) ? 5000u + below(200) : 0);
+        begin(&l, table, some, below(2) ? 5000u + below(300) : 0);
         for (uint32_t left = below(12); left > 0; left--) {
-            uintptr_t pc = (uintptr_t)table + FIRST + below(420);
+            uintptr_t pc = (uintptr_t)table + FIRST + below(500);
             kr_calls_at(&l, pc, below(4) > 0);
         }
         kr_calls_finish(&l);
-        off_t end = lseek(STDERR_FILENO, 0, SEEK_CUR);
-        if ((size_t)end > longest) longest = (size_t)end;
+        off_t shown_end = lseek(STDERR_FILENO, 0, SEEK_CUR);
+        if ((size_t)shown_end > longest) longest = (size_t)shown_end;
         if (lseek(STDERR_FILENO, 0, SEEK_SET) != 0) return 2;
         free(table);
     }
