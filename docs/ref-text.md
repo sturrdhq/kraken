@@ -203,6 +203,37 @@ fn trim(&self) -> &str
 
 The text without white space at both ends.
 
+### strip_prefix
+
+```api
+fn strip_prefix(&self, text: &str) -> &str?
+```
+
+The rest after `text`, or `none` if it doesn't begin with `text`. It takes `text` away once, and not again if the rest begins with it too.
+
+```kraken body
+let line = "name: Ada"
+if let name = line.strip_prefix("name: ") { print(name) }
+print(line.strip_prefix("age: "))
+//> Ada
+//> none
+```
+
+### strip_suffix
+
+```api
+fn strip_suffix(&self, text: &str) -> &str?
+```
+
+The part before `text`, or `none` if it doesn't end with `text`.
+
+```kraken body
+let file = "photo.png"
+let name = file.strip_suffix(".png") else file
+print(name)
+//> photo
+```
+
 ### split
 
 ```api
