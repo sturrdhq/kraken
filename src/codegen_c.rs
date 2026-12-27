@@ -776,7 +776,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn uses_std_sync(&self) -> bool {
-        self.uses_std_module("std/sync::")
+        self.uses_std_module("std/sync::") || self.module.functions.iter().any(|f| f.starts.is_some())
     }
 
     fn linkage(&self) -> &'static str {

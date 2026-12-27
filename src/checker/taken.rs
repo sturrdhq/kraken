@@ -195,7 +195,7 @@ impl<'a> FnChecker<'a> {
         let is_fixed_text = one.ty == Type::StrView && info.borrowed_vars.is_empty() && info.value_depth == 0;
         let wrong = if is_fixed_text {
             None
-        } else if is_copied && one.is_behind_pointer() || !one.is_behind_pointer() {
+        } else if is_copied && !(one.is_behind_pointer() && self.change_of(one, around).is_some()) || !one.is_behind_pointer() {
             self.cannot_take(one, name, head)
         } else {
             Some(self.behind_pointer(one, name, head))
@@ -204,23 +204,26 @@ impl<'a> FnChecker<'a> {
             self.report(found);
             return false;
         }
-        if is_copied && around.owns == Some(Runs::Once) {
-            let fields: Vec<&String> = one.path.iter().filter(|step| *step != POINTER).collect();
-            let is_same = |place: &PlaceInfo| {
-                let changed: Vec<&String> = place.fields.iter().filter(|step| *step != HOP).collect();
-                place.root == Some(one.root) && (changed.starts_with(&fields) || fields.starts_with(&changed))
-            };
-            if let Some((_, _, change)) = around.used.iter().find(|(place, changes, _)| *changes && is_same(place)) {
-                let found = Diagnostic::error(format!("this closure can't change `{name}`, because it has a copy of it"), *change)
-                    .with_code("closure-changes-copy")
-                    .with_label(head, format!("`{name}` is copied when this starts"))
-                    .with_help("give the new value back as the result of the closure");
-                self.report(found);
-                return false;
-            }
+        if is_copied && let Some(change) = self.change_of(one, around) {
+            let found = Diagnostic::error(format!("this closure can't change `{name}`, because it has a copy of it"), change)
+                .with_code("closure-changes-copy")
+                .with_label(head, format!("`{name}` is copied when this starts"))
+                .with_help("give the new value back as the result of the closure");
+            self.report(found);
+            return false;
         }
         self.consume_value(&info, place.span);
         true
+    }
+
+    /// Where the body of a closure changes a place, or a part of it.
+    fn change_of(&self, one: &Use, around: &Around) -> Option<Span> {
+        let fields: Vec<&String> = one.path.iter().filter(|step| *step != POINTER).collect();
+        let is_same = |place: &PlaceInfo| {
+            let changed: Vec<&String> = place.fields.iter().filter(|step| *step != HOP).collect();
+            place.root == Some(one.root) && (changed.starts_with(&fields) || fields.starts_with(&changed))
+        };
+        around.used.iter().find(|(place, changes, _)| *changes && is_same(place)).map(|(_, _, at)| *at)
     }
 
     /// Every place outside of a closure that its body uses.
