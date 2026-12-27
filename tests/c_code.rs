@@ -142,6 +142,40 @@ fn a_change_in_c_is_seen() {
     assert!(error.contains("C has `float`") && error.contains("write `fn half(x: f32) -> f64`"), "{error}");
 }
 
+/// The linker only knows the names in the cache.
+#[test]
+fn mistakes_of_the_linker_name_the_file_of_the_project() {
+    let project = Project::new(&[
+        ("kraken.toml", "[package]\nname = \"n\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"c/one.c\", \"c/sub/two.c\"]\ninclude = [\"c\"]\n"),
+        ("c/n.h", "int one(void);\nint two(void);\n"),
+        ("src/main.kr", "extern \"C\" from \"n.h\" {\n    fn one() -> i32\n    fn two() -> i32\n}\nfn main() { print(one() + two()) }\n"),
+    ]);
+    let (one, two) = ("int one(void) { return 1; }\n", "int two(void) { return 2; }\n");
+    let main = "int main(void) { return 0; }\n";
+    let help = "help: give it another name, or take the file out of `sources` in `[c]` inside `kraken.toml`\n";
+    for mode in ["--debug", "--release"] {
+        let error_with = |one: &str, two: &str| {
+            project.write("c/one.c", one);
+            project.write("c/sub/two.c", two);
+            project.build_error(&[mode])
+        };
+        let error = error_with(one, &format!("{two}{main}"));
+        assert_eq!(error, format!("error: `c/sub/two.c` has a `main` too, but the program starts in the one of Kraken\n{help}"), "{mode}");
+        let error = error_with(&format!("{one}{main}"), &format!("{two}{main}"));
+        assert_eq!(error, format!("error: `c/one.c` and `c/sub/two.c` have a `main` too, but the program starts in the one of Kraken\n{help}"), "{mode}");
+
+        let error = error_with(one, "int gone(void);\nint two(void) { return gone(); }\n");
+        assert!(error.starts_with("error: something that the C code uses wasn't found:\n"), "{error}");
+        assert!(error.contains("gone") && error.contains("c/sub/two.c") && !error.contains("/c-"), "{error}");
+        // In release, the linker of macOS allows this if nothing calls it.
+        if mode == "--debug" {
+            let other = "int other(void) { return 3; }\n";
+            let error = error_with(&format!("{one}{other}"), &format!("{two}{other}"));
+            assert!(error.contains("other") && error.contains("c/one.c") && error.contains("c/sub/two.c") && !error.contains("/c-"), "{error}");
+        }
+    }
+}
+
 #[test]
 fn a_header_can_be_in_the_folder_of_the_project() {
     let project = Project::with_library("extern \"C\" from \"top.h\" {\n    fn six() -> i32\n}\nfn main() { print(six()) }\n");
@@ -710,6 +744,16 @@ help: add its framework to `kraken.toml`: `frameworks = [\"CoreGraphics\"]` in `
     assert!(error.contains("CFAbsoluteTimeGetCurrent") && error.contains("its framework to `frameworks`"), "{error}");
     project.write("kraken.toml", &OBJECTIVE_C_MANIFEST.replace("items.m", "plain.c"));
     assert_eq!(project.run(&["run"]), "1\n");
+
+    // Each project of Xcode has a file like this one.
+    project.write("mac/main.m", "#import <Foundation/Foundation.h>\nint items_closed(void) { return 1; }\nint main(void) { return 0; }\n");
+    assert_eq!(
+        error_with(&manifest.replace("items.m", "main.m")),
+        "error: `mac/main.m` has a `main` too, but the program starts in the one of Kraken
+help: give it another name, or take the file out of `sources` in `[c]` inside `kraken.toml`
+"
+    );
+    project.write("kraken.toml", &OBJECTIVE_C_MANIFEST.replace("items.m", "plain.c"));
 
     // A header with Objective-C in it, or in a header that it imports.
     let line = "extern \"C\" from \"items.h\" {\n";

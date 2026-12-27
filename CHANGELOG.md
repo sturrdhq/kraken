@@ -10,6 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - C code is compiled again if a header appears that clang finds before the old one, such as in an earlier folder of `include` or next to the Kraken file, and if a header changes without another size or time. Before, the program kept the old code, and a declaration that had become wrong gave no error.
 - **Objective-C files** (`.m`) can be in a project on a Mac: `sources = ["mac/window.m"]` in `[c]` inside `kraken.toml`. They are built with ARC, and the frameworks that they import are linked by themselves. If a `.c` file or an `extern "C"` block uses a framework, name it: `frameworks = ["CoreGraphics"]`. On Linux, building such a project is an error that says so.
+- If the linker finds a mistake in the C files of a project, the error names the file, such as `c/helper.c`, and not a name in the cache. A C file with a `main` of its own, as in each project of Xcode, has a clear error.
 - `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
 
 ## 0.3.0

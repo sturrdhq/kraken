@@ -432,8 +432,29 @@ impl CParts {
         }
     }
 
-    /// The error for a linker that didn't find something of C. Nothing if it is about something else.
+    /// What the linker says, with `mac/window.m` in place of the name that it has in the cache.
+    pub fn with_file_names(&self, message: &str) -> String {
+        let mut message = message.to_string();
+        // The files of the project are the last ones.
+        for (object, source) in self.objects.iter().rev().zip(self.settings.sources.iter().rev()) {
+            let (Some(folder), Some(name)) = (object.parent(), object.file_name()) else {
+                continue;
+            };
+            let (folder, name) = (folder.display(), name.to_string_lossy());
+            // On macOS, the linker writes the real path of a folder such as `/var/folders`.
+            for written in [format!("/private{folder}/{name}"), format!("{folder}/{name}"), name.to_string()] {
+                message = message.replace(&written, &source.display().to_string());
+            }
+        }
+        message
+    }
+
+    /// The error for a linker that didn't find something of C, or found a second `main` in it. Nothing if it is about
+    /// something else. The message is one of `with_file_names`.
     pub fn explain(&self, message: &str) -> Option<Failure> {
+        if let Some(failure) = self.explain_main(message) {
+            return Some(failure);
+        }
         let has = |forms: &[String]| forms.iter().any(|form| message.contains(form));
         let is_missing = |name: &str| {
             has(&[format!("library '{name}' not found"), format!("cannot find -l{name}:"), format!("not found for -l{name}")])
@@ -465,6 +486,27 @@ impl CParts {
             Some(name) => format!("add its framework to `kraken.toml`: `frameworks = [\"{name}\"]` in `[c]`"),
             None => "add its library to `link`, or its C file to `sources`, in `[c]` inside `kraken.toml`".to_string(),
         };
+        Some(Failure::new("c-link", message).with_help(help))
+    }
+
+    /// The error for C files that have a `main` as well, as in each project of Xcode.
+    fn explain_main(&self, message: &str) -> Option<Failure> {
+        let mut is_after = false;
+        let about_main = message.lines().filter(|line| {
+            let is_start = line.contains("duplicate symbol '_main'") || line.contains("duplicate symbol: main");
+            is_after = is_start || is_after && line.starts_with([' ', '>']);
+            is_after || line.contains("in function `main'") || line.contains("multiple definition of `main'")
+        });
+        let about_main: Vec<&str> = about_main.collect();
+        if !about_main.iter().any(|line| line.contains("duplicate symbol") || line.contains("multiple definition")) {
+            return None;
+        }
+        let names = self.settings.sources.iter().map(|source| source.display().to_string());
+        let names: Vec<String> = names.filter(|name| about_main.iter().any(|line| line.contains(name))).map(|name| format!("`{name}`")).collect();
+        let (last, others) = names.split_last()?;
+        let (files, have) = if others.is_empty() { (last.clone(), "has") } else { (format!("{} and {last}", others.join(", ")), "have") };
+        let message = format!("{files} {have} a `main` too, but the program starts in the one of Kraken");
+        let help = "give it another name, or take the file out of `sources` in `[c]` inside `kraken.toml`";
         Some(Failure::new("c-link", message).with_help(help))
     }
 
