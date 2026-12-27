@@ -6783,8 +6783,12 @@ impl<'a> CGenerator<'a> {
     }
 
     /// After a call of C, which could have written any number into a `bool` behind the pointer `v{id}`: makes that 0 or 1.
-    /// Nothing if there is none. C only gets the first item of a list, so nobody knows which ones it has changed.
-    fn repair_bools(&self, id: LocalId) -> Option<String> {
+    /// Nothing if there is none, or if the type of the parameter, `wanted`, doesn't let C write there. C only gets the first
+    /// item of a list, so nobody knows which ones it has changed.
+    fn repair_bools(&self, id: LocalId, wanted: &Type) -> Option<String> {
+        if let Type::CPtr { mutable: false, .. } | Type::Ref { mutable: false, .. } = wanted.in_sum() {
+            return None;
+        }
         let Type::Ref { mutable: true, inner } = self.local_type(id) else { return None };
         let value = self.val_expr(id);
         match &**inner {
@@ -9368,7 +9372,8 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    {}{name}({items}->data, {len}, v{closure});", self.call_at(*at)).unwrap();
             }
             IrInst::Call { dst, callee, args, at } => {
-                let is_c = matches!(callee, IrCallee::Function(name) if self.registry.c_functions.contains(name));
+                let in_c = callee.function().filter(|name| self.registry.c_functions.contains(*name));
+                let is_c = in_c.is_some();
                 let closure = match callee {
                     IrCallee::Value(value) => Some(*value).filter(|id| self.local_type(*id).as_closure().is_some()),
                     _ => None,
@@ -9428,8 +9433,9 @@ impl<'a> CGenerator<'a> {
                 if held {
                     writeln!(self.out, "    kr_c_let_go(held{number});").unwrap();
                 }
-                if is_c {
-                    let repairs = args.iter().filter_map(|arg| self.repair_bools(*arg));
+                if let Some(sig) = in_c.and_then(|name| self.registry.functions.get(name)) {
+                    let wanted = sig.params.iter().map(|(_, ty, _)| ty);
+                    let repairs = args.iter().zip(wanted).filter_map(|(arg, wanted)| self.repair_bools(*arg, wanted));
                     let repairs: String = repairs.map(|repair| format!("    {repair}\n")).collect();
                     self.out.push_str(&repairs);
                 }
@@ -13228,14 +13234,15 @@ const C_ITEMS: &str = "KR_UNUSED static inline void* kr_c_items(const void* item
 /// so it only reads.
 const C_BOOLS: &str = "KR_UNUSED static inline void kr_c_bool_at(void* at) {
     uint8_t* byte = (uint8_t*)at;
-    *byte = *byte != 0;
+    /* Several threads of C can use the same one, so it is only written if it is wrong. */
+    if (KR_UNLIKELY(*byte > 1)) *byte = 1;
 }
 KR_UNUSED static inline void kr_c_bools(void* items, size_t len) {
     uint8_t* bytes = (uint8_t*)items;
     uint8_t all = 0;
     for (size_t i = 0; i < len; i++) all |= bytes[i];
     if (KR_UNLIKELY(all > 1)) {
-        for (size_t i = 0; i < len; i++) bytes[i] = bytes[i] != 0;
+        for (size_t i = 0; i < len; i++) if (bytes[i] > 1) bytes[i] = 1;
     }
 }
 ";

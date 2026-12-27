@@ -2,9 +2,11 @@ extern "C" from "bools.h" {
     fn answers(n: i32) -> bool
     fn sets(one: (*mut bool)?, n: i32)
     fn fills(items: *mut bool, count: usize, n: i32)
+    fn reads(items: *bool, count: usize) -> i32
     fn gives(f: fn(bool) -> i32, n: i32) -> i32
     fn shows(f: fn(&bool?) -> i32, n: i32) -> i32
     fn lends(f: fn(&mut bool) -> i32, n: i32) -> i32
+    fn lends_constant(f: fn(&mut bool) -> i32) -> i32
     fn shares(f: &fn(f.data, &bool) -> i32, f.data, n: i32) -> i32
 }
 
@@ -49,6 +51,7 @@ fn main() {
     let mut nothing: [bool] = []
     fills(&mut nothing, 0, 96)
     print(nothing)
+    print(reads(&mut one, 1), reads(&mut few, 3), reads(&mut items, 5))
 
     print(gives(|on| on as i32, 96), gives(|on| on as i32, 0))
     print(shows(show, 96), shows(show, 0), shows(show, -1))
@@ -63,5 +66,6 @@ fn main() {
             96,
         ),
     )
+    print(lends_constant(|on| *on as i32))
     print(shares(|on| words[*on as int].len() as i32, 96))
 }
