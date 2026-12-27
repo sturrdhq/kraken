@@ -509,3 +509,17 @@ fn main() {
     print(names.map(|n| n.len()))
 }
 //> `names` was already moved
+
+=== a_lock_in_a_kept_closure_gives_away_what_that_one_owns
+import "std/sync"
+
+fn adds(m: sync.Mutex[[str]], a: str) -> fn() {
+    return || { m.update(|l| { l.push(a) }) }
+}
+
+fn main() {
+    let m = sync.mutex([str("first")])
+    let add = adds(m.clone_handle(), str("x"))
+    add()
+}
+//> this closure can't give `a` away
