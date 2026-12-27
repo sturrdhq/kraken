@@ -108,7 +108,7 @@ const CRASHES: &[Crash] = &[
         helper: "fn map_store(m: &mut [&str: int], k: &str) { m[@k] += 1 }",
         call: r#"let mut m = ["a": 1]
     map_store(&mut m, "b")"#,
-        message: "map key not found",
+        message: "map key not found (`get_or_insert(key, value)` adds a missing one)",
         only_debug: false,
         printed: "",
     },
@@ -517,11 +517,7 @@ fn check_all(mode: &str, more_functions: usize) {
         }
         let out = Command::new(dir.0.join("program")).arg(crash.name).output().expect("the program runs");
         let (code, out, err) = text_of(out);
-        let help = match crash.name {
-            "map_store" => "  = help: `get_or_insert(key, value)` adds a key that is missing\n",
-            _ => "",
-        };
-        let message = format!("kraken panic: {}\n  --> main.kr:{line}:{column}\n{help}", crash.message);
+        let message = format!("kraken panic: {}\n  --> main.kr:{line}:{column}\n", crash.message);
         if code.is_some() || out != crash.printed || err != message {
             wrong += &format!("{}: {code:?} {out:?}\n{err}wanted {:?}\n{message}\n", crash.name, crash.printed);
         }

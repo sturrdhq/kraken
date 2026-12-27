@@ -7231,7 +7231,8 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Lowers the key of `m.get_or_insert(key, value)`. A `str` that nothing else owns, like in
-    /// `m.get_or_insert(f"{a} {b}", 0)`, stays a `str`, so a new key doesn't have to be copied. Any other one is a `&str`.
+    /// `m.get_or_insert(f"{a} {b}", 0)`, stays a `str`, so a new key doesn't have to be copied. Any other one is a
+    /// `&str`.
     fn lower_key_to_insert(&mut self, expr: &Expr, k_ty: &Type) -> Option<LocalId> {
         if *k_ty != Type::Str {
             let key = self.lower_expr_move(expr, Some(k_ty))?;

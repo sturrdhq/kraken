@@ -3,7 +3,7 @@
 use super::repair::{Node, in_block};
 use super::{Fix, Lint, Severity};
 use crate::analysis::{Analysis, Ty};
-use crate::ast::{AssignOp, BinaryOp, Expr, ExprKind, Item, Program, StmtKind};
+use crate::ast::{AssignOp, BinaryOp, Expr, ExprKind, Item, Program, StmtKind, UnaryOp};
 use crate::span::Span;
 
 pub fn advice(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
@@ -26,10 +26,8 @@ pub fn advice(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
 
 fn found(src: &str, analysis: &Analysis, line: Span, target: &Expr, value: &Expr) -> Option<Lint> {
     let text = |expr: &Expr| &src[expr.span.start..expr.span.end];
-    let (ExprKind::Index { object: map, index: key }, ExprKind::Binary { left, op, right }) = (&target.kind, &value.kind)
-    else {
-        return None;
-    };
+    let ExprKind::Index { object: map, index: key } = &target.kind else { return None };
+    let ExprKind::Binary { left, op, right } = &value.kind else { return None };
     let op = match op {
         BinaryOp::Add => "+=",
         BinaryOp::Sub => "-=",
@@ -38,10 +36,13 @@ fn found(src: &str, analysis: &Analysis, line: Span, target: &Expr, value: &Expr
     };
     let ExprKind::ElseValue { expr: old, fallback } = &left.kind else { return None };
     let (get, looked_up) = method(method(old, "copy", 0).map_or(old, |(get, _)| get), "get", 1)?;
-    let looked_up = looked_up?;
+    let looked_up = match &looked_up?.kind {
+        ExprKind::Unary { op: UnaryOp::Ref, expr } => expr,
+        _ => looked_up?,
+    };
     // With only names and numbers, nothing else happens in between, and each of them gives the same twice.
     let is_plain = [map, looked_up, right].into_iter().all(is_path) && matches!(fallback.kind, ExprKind::Literal(_));
-    // `words[w.copy()]` and `words[str(w)]` have the same key as `words.get(w)`.
+    // `words[w.copy()]` and `words[str(w)]` have the same key as `words.get(w)` and `words.get(&w)`.
     let own_key = method(key, "copy", 0).map(|(key, _)| key).or_else(|| made_by_str(key)).unwrap_or(key);
     let is_same = text(map) == text(get) && text(own_key) == text(looked_up);
     let is_map = |(span, ty): &(Span, Ty)| *span == map.span && matches!(ty.target(), Ty::Map(..));
@@ -99,9 +100,10 @@ mod tests {
 
 pub fn go(m: &mut [str: int], xs: &mut [int], c: &mut Counter, word: &str, n: int) {
     let mut ages: [int: float] = [:]
+    let own = str(word)
     ";
     const END: &str = "
-    print(m, xs, c.n, word, n, ages)
+    print(m, xs, c.n, word, n, ages, own)
 }
 ";
 
@@ -130,6 +132,8 @@ pub fn go(m: &mut [str: int], xs: &mut [int], c: &mut Counter, word: &str, n: in
             ("m[word.copy()] = (m.get(word).copy() else 0) + 1", "*m.get_or_insert(word, 0) += 1"),
             ("m[str(word)] = (m.get(word).copy() else 5) * n", "*m.get_or_insert(word, 5) *= n"),
             ("ages[n] = (ages.get(n).copy() else 0.5) - 1.5", "*ages.get_or_insert(n, 0.5) -= 1.5"),
+            ("m[own.copy()] = (m.get(&own).copy() else 0) + 1", "*m.get_or_insert(own, 0) += 1"),
+            ("m[own.copy()] = (m.get(own).copy() else 0) + 1", "*m.get_or_insert(own, 0) += 1"),
             ("ages[c.n] = (ages.get(c.n).copy() else 0.0) + 1.0", "*ages.get_or_insert(c.n, 0.0) += 1.0"),
             ("c.seen[word.copy()] = (c.seen.get(word).copy() else 0) + c.n", "*c.seen.get_or_insert(word, 0) += c.n"),
         ] {

@@ -652,7 +652,7 @@ fn main() {
     }
     print(m)
 }
-//> ?
+//> `map.get_or_insert` may store a shorter-lived borrow into `m`
 
 === get_or_insert_with_an_owned_text
 fn main() {
@@ -661,7 +661,7 @@ fn main() {
     m.get_or_insert(text, 0)
     print(m)
 }
-//> ?
+//> type mismatch: expected `&str`, found `str`
 
 === get_or_insert_gives_the_value_away
 fn main() {
@@ -670,11 +670,11 @@ fn main() {
     m.get_or_insert(1, text)
     print(text)
 }
-//> ?
+//> `text` was already moved
 
 === get_or_insert_without_mut
 fn main() {
     let m = [1: 1]
     m.get_or_insert(1, 0)
 }
-//> ?
+//> cannot call `.get_or_insert()` on `m` because it is not mutable

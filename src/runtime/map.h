@@ -63,15 +63,6 @@ KR_UNUSED static inline KrMapAny kr_map_read(const void* map) {
 
 KR_UNUSED static inline void kr_map_write(void* map, size_t field, size_t n) { memcpy((uint8_t*)map + field, &n, sizeof(n)); }
 
-/* For `m[key] += 1` and everything else that changes a value in place. */
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_no_key(const KrAt* at) {
-    if (at == NULL) kr_panic_at("map key not found", at);
-    fflush(stdout);
-    fprintf(stderr, "kraken panic: map key not found\n  --> %s:%u:%u\n"
-        "  = help: `get_or_insert(key, value)` adds a key that is missing\n", at->file, at->line, at->col);
-    kr_crash();
-}
-
 /* Where a key is, or KR_MAP_NOWHERE, and its hash. */
 typedef struct KrMapFound {
     size_t slot;

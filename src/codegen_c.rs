@@ -437,6 +437,9 @@ fn map_loops(f: &IrFunction) -> HashSet<LocalId> {
     loops
 }
 
+/// For `m[key] += 1`, and everything else that changes a value in place.
+const NO_KEY: &str = "map key not found (`get_or_insert(key, value)` adds a missing one)";
+
 /// The names in C for one kind of map.
 struct MapNames {
     map: String,
@@ -572,6 +575,8 @@ struct CGenerator<'a> {
     fn_types: Vec<Type>,
     array_set: HashSet<(Type, usize)>,
     maps: Vec<(Type, Type)>,
+    /// The ones that the program calls `get_or_insert` of.
+    maps_with_get_or_insert: Vec<(Type, Type)>,
     map_set: HashSet<(Type, Type)>,
     optionals: Vec<Type>,
     opt_set: HashSet<Type>,
@@ -713,6 +718,7 @@ impl<'a> CGenerator<'a> {
             fn_types: Vec::new(),
             array_set: HashSet::new(),
             maps: Vec::new(),
+            maps_with_get_or_insert: Vec::new(),
             map_set: HashSet::new(),
             optionals: Vec::new(),
             opt_set: HashSet::new(),
@@ -1166,12 +1172,18 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::MapNew { key_ty, val_ty, .. }
             | IrInst::MapSet { key_ty, val_ty, .. }
-            | IrInst::MapGetOrInsert { key_ty, val_ty, .. }
             | IrInst::MapGet { key_ty, val_ty, .. }
             | IrInst::MapContains { key_ty, val_ty, .. }
             | IrInst::MapRemove { key_ty, val_ty, .. }
             | IrInst::MapLen { key_ty, val_ty, .. } => {
                 self.register_type(&Type::Map(Box::new(key_ty.clone()), Box::new(val_ty.clone())));
+            }
+            IrInst::MapGetOrInsert { key_ty, val_ty, .. } => {
+                self.register_type(&Type::Map(Box::new(key_ty.clone()), Box::new(val_ty.clone())));
+                let map = (key_ty.clone(), val_ty.clone());
+                if !self.maps_with_get_or_insert.contains(&map) {
+                    self.maps_with_get_or_insert.push(map);
+                }
             }
             IrInst::StrLines { .. } => {
                 self.register_type(&Type::List(Box::new(Type::StrView)));
@@ -3091,15 +3103,9 @@ impl<'a> CGenerator<'a> {
         types
     }
 
-    /// True if the program calls `get_or_insert` of a map with keys of the type `k`, and with values of the type `v` if it
-    /// is given.
-    fn has_get_or_insert(&self, k: &Type, v: Option<&Type>) -> bool {
-        let is_it = |key_ty: &Type, val_ty: &Type| match v {
-            Some(v) => key_ty == k && val_ty == v,
-            None => self.map_keys(key_ty) == self.map_keys(k),
-        };
-        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
-        insts.any(|inst| matches!(inst, IrInst::MapGetOrInsert { key_ty, val_ty, .. } if is_it(key_ty, val_ty)))
+    /// True if the program calls `get_or_insert` of a map with this kind of key.
+    fn has_get_or_insert(&self, k: &Type) -> bool {
+        self.maps_with_get_or_insert.iter().any(|(key, _)| self.map_keys(key) == self.map_keys(k))
     }
 
     /// `reserve` for lists and `str`. The one for maps is in `emit_map_key_methods`.
@@ -3289,7 +3295,7 @@ impl<'a> CGenerator<'a> {
              extern size_t {keys}_find(const void* entries, size_t cap, size_t entry, {key} key{hash});"
         )
         .unwrap();
-        if self.has_get_or_insert(k, None) {
+        if self.has_get_or_insert(k) {
             if Self::hash_is_a_call(k) {
                 writeln!(self.out, "extern KrMapFound {keys}_look(const void* entries, size_t cap, size_t entry, {key} key);").unwrap();
             }
@@ -3387,7 +3393,7 @@ impl<'a> CGenerator<'a> {
              }}"
         )
         .unwrap();
-        if self.has_get_or_insert(k, None) {
+        if self.has_get_or_insert(k) {
             if Self::hash_is_a_call(k) {
                 writeln!(
                     self.out,
@@ -3572,7 +3578,7 @@ impl<'a> CGenerator<'a> {
              }}\n\
              KR_UNUSED static inline {val}* {prefix}_idx_mut({map}* m, {lookup} key, const KrAt* at) {{\n\
              \x20   size_t i = {prefix}_find(m, key);\n\
-             \x20   if (KR_UNLIKELY(i == KR_MAP_NOWHERE)) kr_panic_no_key(at);\n\
+             \x20   if (KR_UNLIKELY(i == KR_MAP_NOWHERE)) kr_panic_at(\"{NO_KEY}\", at);\n\
              \x20   return &{entry_val};\n\
              }}\n\
              KR_UNUSED static inline {val} const* {prefix}_idx_const(const {map}* m, {lookup} key, const KrAt* at) {{\n\
@@ -3582,7 +3588,7 @@ impl<'a> CGenerator<'a> {
              }}"
         )
         .unwrap();
-        if self.has_get_or_insert(k, Some(v)) {
+        if self.maps_with_get_or_insert.contains(&(k.clone(), v.clone())) {
             self.emit_map_get_or_insert(k, v);
         }
     }
