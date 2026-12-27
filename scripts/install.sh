@@ -1,7 +1,9 @@
 #!/bin/sh
 # Installs the Kraken compiler on macOS and Linux. `--help` lists the options.
 #
-# A release has one archive for each platform, and its SHA-256 checksum in a file next to it:
+#   curl -fsSL https://kraken.thesunset.live/install.sh | sh
+#
+# There is one archive for each platform, and its SHA-256 checksum in a file next to it:
 #
 #   kraken-<macos|linux>-<arm64|x64>.tar.gz
 #   kraken-<macos|linux>-<arm64|x64>.tar.gz.sha256
@@ -12,8 +14,10 @@
 # shellcheck disable=SC2016
 set -eu
 
-# Where the releases are on GitHub, as owner/name. It is empty until Kraken has a public address.
+# Where the releases are on GitHub, as owner/name. It is empty until the repository is public. Until then the
+# archives come from the website, which only has the newest version.
 KRAKEN_RELEASE_REPO=""
+KRAKEN_DOWNLOADS="https://kraken.thesunset.live/download"
 
 usage() {
     cat <<'TEXT'
@@ -125,8 +129,12 @@ find_archive() {
         url=https://github.com/$KRAKEN_RELEASE_REPO/releases/$release/kraken-$system-$processor.tar.gz
         checksum=${checksum:-file}
     else
-        fail "no public release URL is configured yet" \
-            "Set KRAKEN_INSTALL_URL to a release archive URL or local file path and run this script again."
+        case ${KRAKEN_VERSION:-latest} in
+            latest) ;;
+            *) fail "only the newest version can be installed for now" "Run this script again without KRAKEN_VERSION." ;;
+        esac
+        url=$KRAKEN_DOWNLOADS/kraken-$system-$processor.tar.gz
+        checksum=${checksum:-file}
     fi
     case $url in
         http://*)

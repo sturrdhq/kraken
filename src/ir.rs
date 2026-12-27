@@ -8,7 +8,7 @@ use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
     ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TextOp, Type, TypeRegistry,
-    has_unknown_ty, is_nullable_pointer, is_view, item_expected, pointee_expected, version_name,
+    has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected, pointee_expected, version_name,
 };
 
 pub type LocalId = usize;
@@ -88,6 +88,19 @@ pub struct IrFunction {
     pub blocks: Vec<IrBlock>,
     pub loop_regions: Vec<IrLoopRegion>,
 }
+
+/// Whether a text is going to be printed. Then it is written out and emptied whenever it is long, so that a large value
+/// never is in memory as a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Printed {
+    No,
+    Yes,
+    /// If this variable of the type `bool` is true.
+    If(LocalId),
+}
+
+/// What the name of the second version of a type's own `string` ends with. It adds the text to another one.
+pub const SHOW: &str = "$show";
 
 #[derive(Debug, Clone)]
 pub struct IrLocal {
@@ -225,7 +238,29 @@ impl IrPlace {
 pub enum IrFormatPart {
     Text(String),
     Value(LocalId, Type, Option<FormatSpec>),
+    /// A value inside of another one, so a text gets quotes.
+    Item(LocalId, Type),
 }
+
+impl IrFormatPart {
+    /// The variable that this part shows, and its type.
+    pub fn value(&self) -> Option<(LocalId, &Type)> {
+        match self {
+            Self::Text(_) => None,
+            Self::Value(id, ty, _) | Self::Item(id, ty) => Some((*id, ty)),
+        }
+    }
+
+    /// True if this can't be added to a text in one step.
+    pub fn has_steps(&self) -> bool {
+        matches!(self, Self::Item(..)) || self.value().is_some_and(|(_, ty)| is_shown_in_steps(ty.behind_pointers()))
+    }
+}
+
+/// The functions of `std/traits` that a collection of the library shows its items with. The last one gives the text back.
+const SHOW_TEXT: &str = "std/traits::show";
+const SHOW_ITEM: &str = "std/traits::show_item[";
+const SHOWN: &str = "std/traits::shown";
 
 #[derive(Debug, Clone)]
 pub enum IrCallee {
@@ -729,6 +764,7 @@ pub enum IrInst {
     AddFormat {
         text: LocalId,
         parts: Vec<IrFormatPart>,
+        printed: Printed,
     },
     Drop {
         local: LocalId,
@@ -867,10 +903,19 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         }
         for f in item.functions() {
             let mut lowerer = FnLowerer::new(registry, f);
+            let shows = |owner: &str| registry.own_string(owner) == Some(&f.name.name);
+            let shows = f.owner.as_deref().is_some_and(shows);
+            if shows && block_reads(&f.body, SHOWN) {
+                lowerer.start_text();
+            }
             lowerer.lower_fn(f);
             functions.push(lowerer.finish());
+            if shows {
+                functions.extend(FnLowerer::lower_show(registry, f));
+            }
         }
     }
+    keep_used_shows(registry, &mut functions, &tests);
 
     IrModule {
         structs,
@@ -880,6 +925,32 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         tests,
         sources: Vec::new(),
     }
+}
+
+/// Keeps the second version of a `string` only if something shows a value of that type.
+fn keep_used_shows(registry: &TypeRegistry, functions: &mut Vec<IrFunction>, tests: &[IrTest]) {
+    let second = functions.iter().filter(|f| f.name.ends_with(SHOW));
+    let second: HashMap<&str, &IrFunction> = second.map(|f| (f.name.as_str(), f)).collect();
+    if second.is_empty() {
+        return;
+    }
+    let first = functions.iter().filter(|f| !f.name.ends_with(SHOW));
+    let mut waiting: Vec<&IrFunction> = first.chain(tests.iter().map(|t| &t.func)).collect();
+    let mut used: HashSet<String> = HashSet::new();
+    while let Some(f) = waiting.pop() {
+        for inst in f.blocks.iter().flat_map(|block| &block.insts) {
+            let IrInst::AddFormat { parts, .. } = inst else { continue };
+            for owner in parts.iter().filter_map(IrFormatPart::value).flat_map(|(_, ty)| registry.shown(ty)) {
+                let name = format!("{owner}.{}{SHOW}", registry.own_string(&owner).unwrap_or_default());
+                if let Some(f) = second.get(name.as_str())
+                    && used.insert(name)
+                {
+                    waiting.push(f);
+                }
+            }
+        }
+    }
+    functions.retain(|f| !f.name.ends_with(SHOW) || used.contains(&f.name));
 }
 
 /// Verifies structural invariants of an `IrModule` (valid block targets, valid local IDs, non-empty blocks).
@@ -1203,11 +1274,14 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                             check_local(*a, "print arg", &mut errors);
                         }
                     }
-                    IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts } => {
+                    IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts, .. } => {
                         check_local(*text, "format text", &mut errors);
+                        if let IrInst::AddFormat { printed: Printed::If(prints), .. } = inst {
+                            check_local(*prints, "format printed", &mut errors);
+                        }
                         for part in parts {
-                            if let IrFormatPart::Value(id, _, _) = part {
-                                check_local(*id, "format part", &mut errors);
+                            if let Some((id, _)) = part.value() {
+                                check_local(id, "format part", &mut errors);
                             }
                         }
                     }
@@ -1662,11 +1736,12 @@ fn fmt_inst(inst: &IrInst) -> String {
             let ps: Vec<String> = args.iter().map(|(a, _)| format!("%{a}")).collect();
             format!("print({})", ps.join(", "))
         }
-        IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts } => {
+        IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts, .. } => {
             let show = |part: &IrFormatPart| match part {
                 IrFormatPart::Text(text) => format!("{text:?}"),
                 IrFormatPart::Value(id, _, Some(spec)) => format!("%{id}{spec}"),
                 IrFormatPart::Value(id, _, None) => format!("%{id}"),
+                IrFormatPart::Item(id, _) => format!("item %{id}"),
             };
             let parts: Vec<String> = parts.iter().map(show).collect();
             let sign = if matches!(inst, IrInst::Format { .. }) { "=" } else { "+=" };
@@ -1831,6 +1906,14 @@ struct FnLowerer<'a> {
     closing_self: Option<LocalId>,
     /// The fields that were moved out of a local.
     moved_parts: MovedParts,
+    /// In the second version of a type's own `string`: the text that it adds to.
+    shows_to: Option<LocalId>,
+    /// Whether that one is printed.
+    printed: Printed,
+    /// In the first version of a `string` of the library: the text that `show` adds to, and a pointer to it.
+    shown: Option<(LocalId, LocalId)>,
+    /// True once a text was added to that one without making it first.
+    adds_directly: bool,
     /// Recorded innermost loop regions for loop-preheader data-pointer hoisting in codegen.
     loop_regions: Vec<IrLoopRegion>,
 }
@@ -1869,6 +1952,10 @@ impl<'a> FnLowerer<'a> {
             lowered: Vec::new(),
             closing_self: None,
             moved_parts: MovedParts::default(),
+            shows_to: None,
+            printed: Printed::No,
+            shown: None,
+            adds_directly: false,
             loop_regions: Vec::new(),
         };
 
@@ -1908,6 +1995,106 @@ impl<'a> FnLowerer<'a> {
 
         lowerer.scopes.push(root_scope);
         lowerer
+    }
+
+    /// The second version of a type's own `string`. It adds the parts of `return f"..."` to a text that is there
+    /// already, so that no other text is made. None if that is no better than the first one.
+    fn lower_show(registry: &'a TypeRegistry, decl: &FnDecl) -> Option<IrFunction> {
+        let mut me = Self::new(registry, decl);
+        me.name.push_str(SHOW);
+        me.return_type = Type::Void;
+        let text = Type::Ref { mutable: true, inner: Box::new(Type::Str) };
+        let mut param = |name: &str, ty: Type| {
+            let id = me.new_local(name, ty.clone());
+            me.params.push((id, name.to_string(), ty));
+            id
+        };
+        let (to, prints) = (param("_to", text), param("_prints", Type::Bool));
+        (me.shows_to, me.printed) = (Some(to), Printed::If(prints));
+        me.lower_fn(decl);
+        // What a `close` prints comes before the text, so that one has to be ready first.
+        let closes = |local: &IrLocal| !registry.closers(&local.ty).is_empty();
+        (me.adds_directly && !me.locals.iter().any(closes)).then(|| me.finish())
+    }
+
+    /// Makes the empty text that `show` adds to.
+    fn start_text(&mut self) {
+        let made = self.new_text();
+        self.shown = Some((made, self.pointer_to_text(made)));
+    }
+
+    fn new_text(&mut self) -> LocalId {
+        let made = self.new_local("_format", Type::Str);
+        self.emit(IrInst::Format { dst: made, parts: Vec::new() });
+        self.register_temp(made);
+        made
+    }
+
+    fn pointer_to_text(&mut self, made: LocalId) -> LocalId {
+        let pointer = self.new_local("_to", Type::Ref { mutable: true, inner: Box::new(Type::Str) });
+        self.emit(IrInst::AddrOf { dst: pointer, place: IrPlace::Local(made), mutable: true });
+        pointer
+    }
+
+    /// A call of `show`, `show_item` or `shown` in a `string` of the library. The checker allows them nowhere else.
+    fn lower_show_call(&mut self, name: &str, args: &[CallArg]) -> Option<LocalId> {
+        let to = self.shows_to.or(self.shown.map(|(_, pointer)| pointer));
+        let (Some(text), Some(arg)) = (to, args.first()) else { return self.shown.map(|(made, _)| made) };
+        let part = match &arg.value.kind {
+            ExprKind::Literal(Literal::Str(text)) => IrFormatPart::Text(text.clone()),
+            _ => {
+                let value = self.lower_expr(&arg.value, None)?;
+                let ty = self.locals[value].ty.clone();
+                if name == SHOW_TEXT { IrFormatPart::Value(value, ty, None) } else { IrFormatPart::Item(value, ty) }
+            }
+        };
+        self.emit(IrInst::AddFormat { text, parts: vec![part], printed: self.printed });
+        None
+    }
+
+    /// Adds the text that `string` gives back to the one that it is for.
+    fn lower_shown_text(&mut self, expr: &Expr, text: LocalId) {
+        let span = expr.span;
+        let give = |value: &Expr| Stmt { kind: StmtKind::Return(Some(value.clone())), span };
+        let block = |value: &Expr| Block { stmts: vec![give(value)], span };
+        // Each branch gives its own text back, so each one can add it.
+        let branches = match &expr.kind {
+            ExprKind::Ternary { cond, then_expr, else_expr } => Some(ExprKind::If {
+                cond: cond.clone(),
+                then_branch: block(then_expr),
+                else_branch: Some(Box::new(ElseBranch::Block(block(else_expr)))),
+            }),
+            ExprKind::If { .. } | ExprKind::When { .. } | ExprKind::Block(_) => {
+                let mut kind = expr.kind.clone();
+                gives_back(&mut kind).then_some(kind)
+            }
+            _ => None,
+        };
+        if let Some(kind) = branches {
+            self.lower_stmt(&Stmt { kind: StmtKind::Expr { expr: Expr { kind, span }, has_semi: true }, span }, &[]);
+            return;
+        }
+        let (parts, made) = match &expr.kind {
+            ExprKind::Format(parts) => (self.lower_format_parts(parts), None),
+            // Everything was added already.
+            ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::Ident(name) if name == SHOWN) => {
+                (vec![], None)
+            }
+            _ => {
+                let Some(value) = self.lower_expr_move(expr, Some(&Type::Str)) else { return };
+                let value = self.coerce_if_needed(value, &Type::Str);
+                (vec![IrFormatPart::Value(value, Type::Str, None)], Some(value))
+            }
+        };
+        self.adds_directly |= made.is_none();
+        if !parts.is_empty() {
+            self.emit(IrInst::AddFormat { text, parts, printed: self.printed });
+        }
+        if let Some(made) = made.filter(|made| !self.temp_flags.contains_key(made)) {
+            self.emit(IrInst::Drop { local: made, flag: None });
+        }
+        self.emit_cleanups_down_to(0);
+        self.terminate(IrTerm::Return(None));
     }
 
     fn finish(mut self) -> IrFunction {
@@ -2496,6 +2683,10 @@ impl<'a> FnLowerer<'a> {
                     self.emit(IrInst::StorePlace { place, val: res });
                 }
                 self.pop_scope();
+            }
+
+            StmtKind::Return(Some(expr)) if self.shows_to.is_some() => {
+                self.shows_to.into_iter().for_each(|to| self.lower_shown_text(expr, to));
             }
 
             StmtKind::Return(expr_opt) => {
@@ -4209,11 +4400,25 @@ impl<'a> FnLowerer<'a> {
         out
     }
 
+    /// Makes a new text of these parts one after the other. A part can call a function of the program that crashes,
+    /// so the text has an owner from the start.
+    fn lower_steps(&mut self, parts: Vec<IrFormatPart>, printed: Printed) -> LocalId {
+        let made = self.new_text();
+        let text = self.pointer_to_text(made);
+        self.emit(IrInst::AddFormat { text, parts, printed });
+        made
+    }
+
     fn lower_format(&mut self, parts: &[FormatPart], expected: Option<&Type>) -> LocalId {
         let parts = self.lower_format_parts(parts);
-        let dst = self.new_local("_format", Type::Str);
-        self.emit(IrInst::Format { dst, parts });
-        self.register_temp(dst);
+        let dst = if has_steps(&parts) {
+            self.lower_steps(parts, Printed::No)
+        } else {
+            let dst = self.new_local("_format", Type::Str);
+            self.emit(IrInst::Format { dst, parts });
+            self.register_temp(dst);
+            dst
+        };
         if !wants_view(expected) {
             return dst;
         }
@@ -5545,6 +5750,19 @@ impl<'a> FnLowerer<'a> {
                     None => no_code(a.value.span),
                 }
             }
+            if pargs.iter().any(|(_, ty)| is_shown_in_steps(ty.behind_pointers())) {
+                let mut parts = Vec::with_capacity(2 * pargs.len());
+                for (id, ty) in pargs {
+                    if !parts.is_empty() {
+                        parts.push(IrFormatPart::Text(" ".to_string()));
+                    }
+                    parts.push(IrFormatPart::Value(id, ty, None));
+                }
+                let rest = self.lower_steps(parts, Printed::Yes);
+                self.emit(IrInst::Print { args: vec![(rest, Type::Str)] });
+                self.drop_temp_now(rest);
+                return None;
+            }
             self.emit(IrInst::Print { args: pargs });
             return None;
         }
@@ -5615,6 +5833,10 @@ impl<'a> FnLowerer<'a> {
             });
             self.register_temp(dst);
             return Some(dst);
+        }
+
+        if fname == SHOW_TEXT || fname == SHOWN || fname.starts_with(SHOW_ITEM) {
+            return self.lower_show_call(fname, args);
         }
 
         // User function call (shadows built-in `assert` if declared or imported)
@@ -5873,7 +6095,16 @@ impl<'a> FnLowerer<'a> {
             && let ExprKind::Format(parts) = &value.kind
         {
             let parts = self.lower_format_parts(parts);
-            self.emit(IrInst::AddFormat { text: out, parts });
+            if has_steps(&parts) {
+                // One of the values can hold the text itself, so all of them are shown before it changes.
+                let made = self.lower_steps(parts, Printed::No);
+                let view = self.new_local("_sview", Type::StrView);
+                self.emit(IrInst::StrAsView { dst: view, str_val: made, is_ref: false });
+                self.emit(IrInst::Call { dst: None, callee: IrCallee::Text(op), args: vec![out, view] });
+                self.drop_temp_now(made);
+                return None;
+            }
+            self.emit(IrInst::AddFormat { text: out, parts, printed: Printed::No });
             return None;
         }
         self.lower_call_of(IrCallee::Text(op), &op.sig(), text, args, at)
@@ -8223,6 +8454,37 @@ fn stmt_may_mutate_var(stmt: &Stmt, var_name: &str) -> bool {
             expr_may_mutate_var(iter, var_name) || block_may_mutate_var(body, var_name)
         }
     }
+}
+
+/// Puts a `return` before the value of each branch. False if a branch ends without a value or with something else.
+fn gives_back(kind: &mut ExprKind) -> bool {
+    let of_block = |block: &mut Block| match block.stmts.last_mut() {
+        Some(Stmt { kind, .. }) => match kind {
+            StmtKind::Expr { expr, has_semi: false } => {
+                *kind = StmtKind::Return(Some(expr.clone()));
+                true
+            }
+            StmtKind::Return(_) | StmtKind::Fail(_) => true,
+            _ => false,
+        },
+        None => false,
+    };
+    match kind {
+        ExprKind::Block(block) => of_block(block),
+        ExprKind::When { arms, .. } => arms.iter_mut().all(|arm| of_block(&mut arm.body)),
+        ExprKind::If { then_branch, else_branch: Some(other), .. } => {
+            of_block(then_branch)
+                && match &mut **other {
+                    ElseBranch::Block(block) => of_block(block),
+                    ElseBranch::If(expr) => gives_back(&mut expr.kind),
+                }
+        }
+        _ => false,
+    }
+}
+
+fn has_steps(parts: &[IrFormatPart]) -> bool {
+    parts.iter().any(IrFormatPart::has_steps)
 }
 
 fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {

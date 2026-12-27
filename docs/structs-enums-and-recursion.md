@@ -1,18 +1,11 @@
-# Structs, Enums, and Recursive Types
+# Structs and Enums
 
-Kraken keeps data modeling straightforward: plain structs with named fields, tagged enums with exhaustive `when` matching, and recursive types that work directly without `Box<T>` wrappers.
+Types of your own: a struct for values that belong together, and an enum for one of several things.
 
----
-
-## Structs
-
-Structs are plain value types. You construct them with `Name(field: value, ...)` so `{ ... }` is always reserved for code blocks:
+## Make a struct
 
 ```kraken
-struct Point {
-    x: float
-    y: float
-}
+struct Point { x: int, y: int }
 
 struct Line {
     start: Point
@@ -20,124 +13,113 @@ struct Line {
 }
 
 fn main() {
-    let a = Point(x: 0.0, y: 0.0)
-    let b = Point(x: 3.0, y: 4.0)
-    let seg = Line(start: a, end: b)
-
-    let same = seg.start == Point(x: 0.0, y: 0.0)
-    print(seg.end.x, seg.end.y, same)
+    let mut line = Line(start: Point(x: 0, y: 0), end: Point(x: 3, y: 4))
+    line.end.y += 1
+    print(line.end.x, line.end.y)
+    print(line.start == Point(x: 0, y: 0))
 }
-//> 3 4 true
+//> 3 5
+//> true
 ```
 
-- By default, `==` and `!=` compare every field structurally. (You can override that with a custom `equals` method — see [Methods, Iterators, and Automatic Closing](methods-iterators-and-closing.md).)
-- Structs move on assignment or function calls unless borrowed (`&p` / `&mut p`) or explicitly copied with `.copy()`.
-- Field access through `&Point` or `&mut Point` auto-dereferences (`p.x`, not `(*p).x`).
+- The fields stand on lines of their own, or with commas between them.
+- To make a value, write the name of the struct and its values in `( )`.
+- `==` compares all fields.
+- `print` shows a struct with all of its fields.
 
----
+Functions that belong to a struct go inside it. See [Methods](methods-iterators-and-closing.md).
 
-## Tagged enums and exhaustive `when`
+All details: [Structs](ref-structs.md)
 
-Enums can carry typed data on each variant — either named fields (`Circle(r: float)`) or positional fields (`Num(int)`).
+## Make an enum
 
-`when` matches every variant and checks exhaustiveness at compile time. It works as both a statement and an expression:
+Each variant can have values of its own.
 
 ```kraken
 enum Shape {
-    Circle(r: float)
-    Rect(w: float, h: float)
-    Point
+    Circle(radius: float)
+    Rect(width: float, height: float)
+    Empty
 }
 
-fn area(s: &Shape) -> float {
-    return when s {
-        Circle(r) { 3.14159 * r * r }
+fn area(shape: &Shape) -> float {
+    return when shape {
+        Circle(r) { 3.14 * r * r }
         Rect(w, h) { w * h }
-        Point { 0.0 }
+        Empty { 0.0 }
     }
 }
 
 fn main() {
-    let c = Shape.Circle(2.0)
-    let r = Shape.Rect(3.0, 5.0)
-    let p = Shape.Point
-    print(area(&c), area(&r), area(&p))
+    let shapes = [Shape.Rect(width: 2.0, height: 3.0), Shape.Circle(radius: 1.0), Shape.Empty]
+    for shape in &shapes { print(area(shape)) }
 }
-//> 12.56636 15 0
+//> 6
+//> 3.14
+//> 0
 ```
 
-Forget a variant, and `kraken lint` / `kraken check` catches it and tells you the exact arm to add:
+`when` finds the variant and gives names to its values. It can also give a value itself, as here.
+
+## Nothing gets forgotten
+
+A `when` has to handle every variant. If you add one later, the compiler shows every place that needs it:
 
 ```kraken error
 enum Shape {
-    Circle(r: f64)
-    Rect(w: f64, h: f64)
+    Circle(radius: float)
+    Rect(width: float, height: float)
 }
 
-fn area(s: &Shape) -> f64 {
-    when s {
-        Circle(r) { return 3.14159 * r * r }
+fn name(shape: &Shape) -> &str {
+    return when shape {
+        Circle(_) { "circle" }
     }
 }
+
+fn main() { print(name(&Shape.Circle(radius: 1.0))) }
 ```
 
 ```text
-error: non-exhaustive `when` on enum `Shape`: missing variant(s): Rect
- --> shape.kr:7:5
+error: `when` does not cover every variant of `Shape`
+ --> main.kr:7:12
   |
-7 |     when s {
-  |     ^^^^^^^^
-  = help: add a `Rect(w, h) { ... }` arm
-
-1 error, 0 warnings
+3 |     Rect(width: float, height: float)
+  |     ---- not handled
+...
+7 |     return when shape {
+  |            ^^^^^^^^^^^^ missing `Rect`
+  = help: add an arm for `Rect`, or add a `_` arm to match the rest
 ```
 
-### Borrowing vs. moving in `when`
+`_` stands for all variants that aren't listed. With it, you don't get this help.
 
-- `when &s` (or `when s` where `s` is already `&Shape`) borrows the payload fields read-only.
-- `when &mut s` gives mutable borrows into the matched variant (locking `s` until those borrows end), so you can edit payloads in place:
+## Change the values in an enum
+
+With `when &mut`, the names lead to the values themselves:
 
 ```kraken
 enum Shape {
-    Circle(r: float)
-    Rect(w: float, h: float)
-    Point
-}
-
-fn scale(s: &mut Shape, factor: float) {
-    when s {
-        Circle(r) { *r *= factor }
-        Rect(w, h) {
-            *w *= factor
-            *h *= factor
-        }
-        Point {}
-    }
+    Circle(radius: float)
+    Empty
 }
 
 fn main() {
-    let mut s = Shape.Circle(2.0)
-    when &mut s {
-        Circle(r) { *r *= 2.0 }
-        Rect(w, h) {
-            *w *= 2.0
-            *h *= 2.0
-        }
-        Point {}
+    let mut shape = Shape.Circle(radius: 2.0)
+    when &mut shape {
+        Circle(r) { *r *= 10.0 }
+        Empty {}
     }
-    scale(&mut s, 3.0)
-    print(s)
+    print(shape)
 }
-//> Circle(12)
+//> Circle(20)
 ```
 
-- `when s` on an owned variable moves `s` into the matched bindings.
+All details: [Enums](ref-enums.md), [When](ref-when.md)
 
----
+## Types that contain themselves
 
-## Automatic recursive types (no `Box` needed)
-
-In Kraken, a struct or enum can hold itself directly — linked lists, expression trees, ASTs, and nested folders all work without manual pointer wrappers:
+Lists of nodes and trees need nothing special. In other languages, you would need a pointer or a `Box` here.
 
 ```kraken
 struct Node {
@@ -145,82 +127,49 @@ struct Node {
     next: Node?
 }
 
-enum Expr {
-    Num(int)
-    Add(Expr, Expr)
-    Times(Expr, Expr)
+enum Tree {
+    Leaf(int)
+    Branch(Tree, Tree)
 }
 
-struct Tree {
-    label: str
-    kids: [Tree]
-}
-
-fn eval(e: &Expr) -> int {
-    when e {
-        Num(n) { return n }
-        Add(a, b) { return eval(a) + eval(b) }
-        Times(a, b) { return eval(a) * eval(b) }
+fn sum(tree: &Tree) -> int {
+    return when tree {
+        Leaf(n) { n }
+        Branch(left, right) { sum(left) + sum(right) }
     }
-}
-
-fn count_nodes(t: &Tree) -> int {
-    let mut n = 1
-    for kid in &t.kids {
-        n += count_nodes(kid)
-    }
-    return n
 }
 
 fn main() {
-    // 1. Linked list via `Node?`
     let list = Node(value: 1, next: Node(value: 2, next: none))
-    let second = list.next else { return }
-
-    // 2. Recursive enum via `Expr`
-    let expr = Expr.Times(Expr.Num(2), Expr.Add(Expr.Num(3), Expr.Num(4)))
-
-    // 3. N-ary tree via `[Tree]`
-    let root = Tree(
-        label: str("root"),
-        kids: [Tree(label: str("a"), kids: []), Tree(label: str("b"), kids: [])],
-    )
-
-    print(second.value, eval(&expr), count_nodes(&root))
+    let tree = Tree.Branch(Tree.Leaf(3), Tree.Branch(Tree.Leaf(4), Tree.Leaf(5)))
+    print(list)
+    print(sum(&tree))
 }
-//> 2 14 3
+//> Node(value: 1, next: Node(value: 2, next: none))
+//> 12
 ```
 
-### How it works under the hood
+Freeing, copying and comparing also work for a list with a million nodes.
 
-- **Uniform boxing by type:** Whenever a type `T` participates in an inline recursive cycle (like `Node` via `Node?`), `T?` is stored everywhere as a single nullable owned heap pointer (`T*`, where `NULL` means `none`). Recursive enum payloads (like `Add(Expr, Expr)`) are boxed behind owned heap pointers automatically.
-- **No extra indirection when unnecessary:** If a type only recurses through a heap container (`Tree { kids: [Tree] }` or `MNode { next: [int: MNode] }`), `Tree?` stays inline with zero extra pointer hop.
-- **Stack-safe iterative cleanup:** Dropping, `.copy()`, and `==` on recursive types run **iteratively**, not recursively on the C call stack. Even a linked list or tree nested 1,000,000+ levels deep frees, copies, and compares cleanly without overflowing the stack (and `==` short-circuits at the first mismatch).
-
-### Compile-time validity checks
-
-The compiler still catches impossible recursive definitions before anything runs:
-
-1. **Infinite-size inline cycles** with no optional or enum boundary (`struct Bad { x: Bad }`):
+A struct can't contain itself without a `?`, because it would never end:
 
 ```kraken error
-struct Bad {
-    x: Bad
-}
+struct Bad { inside: Bad }
+
+fn main() {}
 ```
 
 ```text
-error: recursive struct `Bad` has infinite size (use `Bad?`, `[Bad]`, or an `enum` for indirection)
+error: recursive struct `Bad` has infinite size
+ --> main.kr:1:1
+  |
+1 | struct Bad { inside: Bad }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: break the cycle with `Bad?`, `[Bad]`, or an `enum`
 ```
 
-2. **Recursive types with no constructible base case** (`enum Loop { Wrap(Loop) }`):
+For values that point at each other in any way, as in a graph, use a [`Pool`](std-collections.md#pool).
 
-```kraken error
-enum Loop {
-    Wrap(Loop)
-}
-```
+## Next
 
-```text
-error: recursive enum `Loop` cannot be constructed (no base case)
-```
+[Optionals and Errors](optionals-and-errors.md): values that can be missing, and calls that can fail.
