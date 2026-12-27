@@ -9622,6 +9622,28 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
     }
 
     /// Only `close` can run by itself. A normal function called `close` can get any name.
+    /// `encode` and `decode` aren't in the trait, because each type has other ones. JSON still calls them.
+    #[test]
+    fn the_functions_for_json_keep_their_names() {
+        let program = |own: &str, in_impl: &str| {
+            format!(
+                "import {{ Encodable }} from \"std/json\"\nstruct S {{\n    n: int\n{own}}}\nimpl Encodable for S {{\n{in_impl}}}\nfn main() {{ print(S(n: 1).n) }}\n"
+            )
+        };
+        let encode = "    fn |encode(&self) -> int { return self.n }\n";
+        for src in [program("", encode), program(encode, "")] {
+            let reply = ask(&src, "rename", vec![("newName", "stop".into())]);
+            let reason = "`encode` has to keep this name, because JSON calls it";
+            assert_eq!(reply.get("error").get("message").as_str(), Some(reason), "{src}");
+            let (server, ..) = open(&src);
+            let lints: Vec<&str> = server.docs[URI].analysis.lints.iter().map(|l| l.message.as_str()).collect();
+            assert_eq!(lints, [""; 0], "{src}");
+        }
+        // Without the `impl`, it's a function as every other.
+        let src = program(encode, "").replace("impl Encodable for S {\n}\n", "");
+        assert!(ask(&src, "rename", vec![("newName", "stop".into())]).get("error").is_null());
+    }
+
     #[test]
     fn renaming_the_function_that_closes() {
         let asked = |src: &str, method: &str| {

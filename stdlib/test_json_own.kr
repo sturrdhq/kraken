@@ -200,6 +200,27 @@ impl Codable for Headers {
     }
 }
 
+/// The names are dates.
+struct Entry { key: Date, value: Level? }
+struct Plan { all: [Entry] }
+struct PlanIter {
+    all: &[Entry]
+    at: usize
+    fn next(&mut self) -> &Entry? {
+        if self.at == self.all.len() { return none }
+        self.at += 1
+        return &self.all[self.at - 1]
+    }
+}
+impl Codable for Plan {
+    fn encode(&self) -> ObjectOf[PlanIter] { return ObjectOf(PlanIter(all: &self.all, at: 0)) }
+    fn decode(members: Members[Date, Level?]) -> Plan {
+        let mut all: [Entry] = []
+        for member in members { all.push(Entry(key: member.key, value: member.value)) }
+        return Plan(all: all)
+    }
+}
+
 struct Streams { few: Few[Level], two: Two, headers: Headers }
 
 fn streams() {
@@ -219,6 +240,9 @@ fn streams() {
     go[Headers]("{\"a\":\"1\",\"b\":2}")
     go[Headers]("{\"a\":\"1\",}")
     go[Headers]("[]")
+    go[Plan]("{\"2026-01-02\":1,\"2025-01-02\":null}")
+    go[Plan]("{\"2026-01-02\":1,\"2025\":2}")
+    go[Plan]("{\"2026-01-02\":-1}")
 }
 
 struct Row { id: int, tags: Set[str], last: Deque[int?], by: BTreeMap[str, [Level]], more: BTreeMap[u8, Deque[Date]]? }
@@ -374,6 +398,9 @@ fn main() {
 //> ! b: expected text, found 2 (line 1, column 14)
 //> ! line 1, column 10: expected a name in double quotes
 //> ! line 1, column 1: expected an object, found a list
+//> {"2026-01-02":1,"2025-01-02":null}
+//> ! line 1, column 17: expected a date such as 2026-12-26, found `2025`
+//> ! ["2026-01-02"]: a level can't be -1 (line 1, column 15)
 //> ---- collections ----
 //> {"id":1,"tags":["a"],"last":[1,null,3],"by":{"a":[],"b":[1],"c":[2,3]},"more":{"9":[],"10":["2026-01-02"]}}
 //> {"id":1,"tags":[],"last":[],"by":{},"more":null}
