@@ -167,6 +167,7 @@ impl<'a> Crashes<'a> {
             | IrInst::ArraySwap { .. }
             | IrInst::Reserve { .. }
             | IrInst::StrSlice { checked_opt: false, .. }
+            | IrInst::PartOf { index: Some(_), .. }
             | IrInst::ListSlice { checked_opt: false, .. } => true,
             IrInst::Unary { op, val, .. } => self.check_overflow && *op == UnaryOp::Neg && matches!(ty(val), Type::Int(_)),
             IrInst::Binary { op, left, .. } => match op {
@@ -224,6 +225,7 @@ impl<'a> Crashes<'a> {
             | IrInst::TextNext { .. }
             | IrInst::LinesNext { .. }
             | IrInst::SplitNext { .. }
+            | IrInst::PartOf { index: None, .. }
             | IrInst::StrFromView { .. }
             | IrInst::StrAsView { .. }
             | IrInst::ViewAsStr { .. }

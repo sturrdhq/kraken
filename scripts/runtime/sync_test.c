@@ -8,6 +8,7 @@
  *   sync_test changes      tasks while their limit goes up and down
  *   sync_test no_threads   tasks when the system refuses new threads
  *   sync_test waits        many tasks that wait for locks and channels
+ *   sync_test crowd        thousands of tasks that all want the same lock
  *   sync_test select       waiting for several channels
  *   sync_test storm        everybody sends and takes in every way, and no value is lost
  *   sync_test bursts       a wait ends soon after a send, also while others compute (only on Linux)
@@ -25,9 +26,15 @@ static atomic_bool refuse_threads;
 static int test_pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*run)(void*), void* arg) {
     return refuse_threads ? EAGAIN : pthread_create(t, a, run, arg);
 }
+/* Counts how often a worker sleeps because it is too early for the next new task. */
+static atomic_int naps;
+static int test_nanosleep(const struct timespec* t, struct timespec* rest);
+
 #define pthread_create test_pthread_create
+#define nanosleep test_nanosleep
 #include "sync.h"
 #undef pthread_create
+#undef nanosleep
 
 #define CHECK(ok, what)                                                                  \
     do {                                                                                 \
@@ -36,6 +43,12 @@ static int test_pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*ru
             exit(1);                                                                     \
         }                                                                                \
     } while (0)
+
+static int test_nanosleep(const struct timespec* t, struct timespec* rest) {
+    CHECK(!kr_worker_here()->searching, "nobody relies on a worker that sleeps");
+    atomic_fetch_add(&naps, 1);
+    return nanosleep(t, rest);
+}
 
 #define THREADS 8
 
@@ -1016,6 +1029,1259 @@ static void waits(void) {
     }
 }
 
+/* ---- Crowd ---- */
+
+typedef enum CrowdWhat {
+    CROWD_USES,    /* has the lock once */
+    CROWD_IS_FREE, /* needs no lock */
+    CROWD_ANSWERS, /* somebody waits for it */
+    CROWD_ASKS,    /* the same, but first it waits for `n` more, one after the other */
+    CROWD_HAS_TWO, /* the same, but first it has the second lock and waits for a new one */
+} CrowdWhat;
+
+typedef struct CrowdTask {
+    CrowdWhat what;
+    int n;
+    KrChannel* answer;
+} CrowdTask;
+
+static KrMutex crowd_lock;
+static KrMutex second_lock;
+static int crowd_count;       /* needs the lock */
+static int crowd_us;          /* so long everybody works before it wants the lock */
+static int crowd_after_us;    /* and so long after it */
+static atomic_int crowd_here; /* tasks that have started and not ended */
+static atomic_int crowd_most;
+static atomic_int crowd_free;
+
+static void in_crowd(void* args);
+
+static void crowd_spawn(CrowdTask t) { kr_spawn(in_crowd, &t, sizeof(t)); }
+
+static void spin_us(int us) {
+    int64_t from = kr_time_timer_ns();
+    while (kr_time_timer_ns() - from < (int64_t)us * 1000) {}
+}
+
+/* Waits for a new task. */
+static void crowd_ask(CrowdWhat what, int n) {
+    KrChannel* answer = kr_channel_new(1, sizeof(int));
+    int v;
+    crowd_spawn((CrowdTask){.what = what, .n = n, .answer = answer});
+    CHECK(kr_channel_take(answer, &v, -1) == KR_CHANNEL_OK && v == n, "the answer");
+    channel_free(answer);
+}
+
+static void in_crowd(void* args) {
+    CrowdTask t;
+    memcpy(&t, args, sizeof(t));
+    int now = atomic_fetch_add(&crowd_here, 1) + 1;
+    for (int most = atomic_load(&crowd_most); now > most;) {
+        if (atomic_compare_exchange_weak(&crowd_most, &most, now)) break;
+    }
+    if (t.what == CROWD_USES) {
+        spin_us(crowd_us);
+        kr_mutex_lock(crowd_lock);
+        crowd_count++;
+        kr_mutex_unlock(crowd_lock);
+        atomic_fetch_sub(&crowd_here, 1);
+        spin_us(crowd_after_us);
+        atomic_fetch_add(&crowd_here, 1);
+    } else if (t.what == CROWD_ASKS && t.n > 0) {
+        crowd_ask(CROWD_ASKS, t.n - 1);
+    } else if (t.what == CROWD_HAS_TWO) {
+        kr_mutex_lock(second_lock);
+        crowd_ask(CROWD_ANSWERS, 0);
+        kr_mutex_unlock(second_lock);
+    } else if (t.what == CROWD_IS_FREE) {
+        atomic_fetch_add(&crowd_free, 1);
+    }
+    atomic_fetch_sub(&crowd_here, 1);
+    if (t.answer != NULL) CHECK(kr_channel_send(t.answer, &t.n, -1) == KR_CHANNEL_OK, "send");
+}
+
+static void other_is_free(void* args) {
+    (void)args;
+    atomic_fetch_add(&crowd_free, 1);
+}
+
+static void crowd_starts(int n) {
+    crowd_count = 0;
+    atomic_store(&crowd_most, 0);
+    atomic_store(&crowd_free, 0);
+    for (int i = 0; i < n; i++) crowd_spawn((CrowdTask){.what = CROWD_USES});
+}
+
+static void crowd_ends(int n) {
+    CHECK(kr_tasks_wait(60000) && crowd_count == n, "each had the lock once");
+}
+
+/* Somebody has the lock for long, but only once. Those who have come until then wait for it, and that must
+ * not go on until all of them have come. Returns how many there were at once. */
+static int crowd_goes_away(int after_us) {
+    kr_mutex_lock(crowd_lock);
+    crowd_us = 100;
+    crowd_after_us = after_us;
+    crowd_starts(3000);
+    while (atomic_load(&crowd_here) < 200) {}
+    kr_time_sleep_ms(2); /* so each of them gets the lock from the one before */
+    kr_mutex_unlock(crowd_lock);
+    crowd_ends(3000);
+    crowd_us = 0;
+    crowd_after_us = 0;
+    return atomic_load(&crowd_most);
+}
+
+/* A task or thread that has the lock needs a new task, which comes after all that want the lock. */
+typedef enum CrowdHolder {
+    HOLDER_WAITS,
+    HOLDER_YIELDS,
+    HOLDER_CALCULATES,
+    HOLDER_SLEEPS, /* its whole thread, if it is no task */
+    HOLDER_ASKS,
+    HOLDER_HAS_TWO,
+    HOLDER_CATCHES, /* waits in a function whose crash would be caught */
+    HOLDERS,
+} CrowdHolder;
+
+typedef struct CrowdHold {
+    CrowdHolder how;
+    int others;
+} CrowdHold;
+
+static void asks_in_catch(void* unused) {
+    (void)unused;
+    crowd_ask(CROWD_ANSWERS, 0);
+}
+
+static void has_crowd_lock(void* args) {
+    CrowdHold h;
+    memcpy(&h, args, sizeof(h));
+    kr_mutex_lock(crowd_lock);
+    crowd_starts(h.others);
+    if (h.how == HOLDER_WAITS) {
+        crowd_ask(CROWD_ANSWERS, 0);
+    } else if (h.how == HOLDER_ASKS) {
+        crowd_ask(CROWD_ASKS, 20);
+    } else if (h.how == HOLDER_HAS_TWO) {
+        crowd_ask(CROWD_HAS_TWO, 0);
+    } else if (h.how == HOLDER_CATCHES) {
+#if defined(KR_CLEANS_UP)
+        CHECK(!kr_crash_catch(asks_in_catch, NULL), "it does not crash");
+#else
+        asks_in_catch(NULL);
+#endif
+    } else {
+        crowd_spawn((CrowdTask){.what = CROWD_IS_FREE});
+        while (atomic_load(&crowd_free) == 0) {
+            if (h.how == HOLDER_YIELDS) kr_task_yield();
+            else if (h.how == HOLDER_SLEEPS) kr_task_sleep_ms(1);
+        }
+    }
+    kr_mutex_unlock(crowd_lock);
+}
+
+static void crowd_never_stands_still(void) {
+    static const int others[] = {1, 100, 2000};
+    for (int how = 0; how < HOLDERS; how++) {
+        for (int k = 0; k < 6; k++) {
+            CrowdHold h = {(CrowdHolder)how, others[k / 2]};
+            if (k % 2 == 0) kr_spawn(has_crowd_lock, &h, sizeof(h));
+            else has_crowd_lock(&h);
+            CHECK(kr_tasks_wait(60000), "nobody waits forever for a new task");
+            CHECK(crowd_count == h.others, "each had the lock once");
+        }
+    }
+}
+
+static int new_after; /* how many had the lock before all the new tasks have begun. Needs the lock */
+static atomic_int new_left;
+
+static void is_new(void* args) {
+    (void)args;
+    atomic_fetch_sub(&new_left, 1);
+}
+
+/* So many want the lock that each of them waits for long, and is given it by the one before. */
+static void has_lock_often(void* args) {
+    int times;
+    memcpy(&times, args, sizeof(times));
+    atomic_fetch_add(&crowd_here, 1);
+    for (int i = 0; i < times && atomic_load(&new_left) > 0; i++) {
+        kr_mutex_lock(crowd_lock);
+        for (int n = atomic_load(&new_left); new_after == 0 && n > 0; n--) kr_spawn(is_new, NULL, 0);
+        spin_us(times > 1 ? 10 : 0);
+        if (atomic_load(&new_left) > 0) new_after++;
+        kr_mutex_unlock(crowd_lock);
+    }
+    atomic_fetch_sub(&crowd_here, 1);
+}
+
+/* If the only worker is busy for long, the watcher starts another one. Returns whether it could do that. */
+static bool crowd_no_help(void) {
+    kr_tasks_lock();
+    bool helps = atomic_exchange(&kr_tasks.look_helps, false);
+    kr_sys_unlock(&kr_tasks.lock);
+    return helps;
+}
+
+/* With one worker. Many tasks give a lock to each other, and the first one starts `n` new tasks. Those still
+ * begin soon. Returns how many had the lock before the last of them. */
+static int crowd_lets_new_begin(int tasks, int times, int n) {
+    kr_mutex_lock(crowd_lock);
+    new_after = 0;
+    atomic_store(&new_left, n);
+    for (int i = 0; i < tasks; i++) kr_spawn(has_lock_often, &times, sizeof(times));
+    while (atomic_load(&crowd_here) < tasks) {}
+    kr_time_sleep_ms(2);
+    kr_mutex_unlock(crowd_lock);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    return new_after;
+}
+
+static int free_yields; /* how often the one with the lock had to yield, at least */
+
+/* It keeps the lock until those who do not need it have run. */
+static void waits_for_the_free(void* args) {
+    int yields = 0;
+    CrowdHold h;
+    memcpy(&h, args, sizeof(h));
+    kr_mutex_lock(crowd_lock);
+    crowd_starts(100);
+    for (int i = 0; i < h.others; i++) kr_spawn(other_is_free, NULL, 0);
+    while (atomic_load(&crowd_free) < h.others) {
+        if (h.how == HOLDER_YIELDS) kr_task_yield();
+        yields++;
+    }
+    if (kr_task_here() != NULL && h.how == HOLDER_YIELDS && yields < free_yields) free_yields = yields;
+    kr_mutex_unlock(crowd_lock);
+}
+
+/* The others go on while it calculates or yields. */
+static void crowd_lets_others_go_on(bool one) {
+    free_yields = INT_MAX;
+    for (int how = HOLDER_YIELDS; how <= HOLDER_CALCULATES; how++) {
+        for (int k = 0; k < 4; k++) {
+            CrowdHold h = {(CrowdHolder)how, 1000};
+            if (k % 2 == 1 && how == HOLDER_CALCULATES) waits_for_the_free(&h);
+            else kr_spawn(waits_for_the_free, &h, sizeof(h));
+            crowd_ends(100);
+        }
+    }
+    if (getenv("SHOW") != NULL) printf("%d yields\n", free_yields);
+#if defined(KR_CLEANS_UP)
+    /* It has a lock, so the others have every eighth turn. The 100 that want the lock do not end, and then the
+     * next one may only begin after 64 turns. */
+    int most = 1000 * 8 + 100 * 64 + 200;
+#else
+    /* Here it is like all that yield, and the 100 begin one in 10 us. Meanwhile it often is the only one. */
+    int most = 50000;
+#endif
+    CHECK(!one || free_yields <= most, "after it yields, all that are ready have their turn");
+}
+
+#if defined(KR_CLEANS_UP)
+static int begun_while_yielding;
+
+static void yields_with_lock(void* args) {
+    int others = *(int*)args;
+    kr_mutex_lock(crowd_lock);
+    for (int i = 0; i < others; i++) kr_spawn(other_is_free, NULL, 0);
+    for (int i = 0; i < 160; i++) kr_task_yield();
+    begun_while_yielding = atomic_load(&crowd_free);
+    kr_mutex_unlock(crowd_lock);
+}
+
+/* With one worker. Whoever yields with a lock goes on before all the new tasks, but not all the time. */
+static void crowd_yields_with_lock(bool show) {
+    int least = 1000;
+    for (int round = 0; round < 10; round++) {
+        /* All of a few are in the queue of the worker. Of many, some are in the list for all workers. */
+        int others = round % 2 == 0 ? 100 : 1000;
+        atomic_store(&crowd_free, 0);
+        kr_spawn(yields_with_lock, &others, sizeof(others));
+        CHECK(kr_tasks_wait(60000), "all of them end");
+        CHECK(begun_while_yielding >= 10, "the others have a turn while somebody yields with a lock");
+        if (begun_while_yielding < least) least = begun_while_yielding;
+    }
+    if (show) printf("%d new tasks began while one yielded 160 times with a lock\n", least);
+    CHECK(least <= 40, "whoever yields with a lock is back soon");
+}
+#endif
+
+#define CROWD_TASKS 4000
+static KrMutex turns_lock;
+static int turns[CROWD_TASKS]; /* needs the lock */
+static int turns_tasks;
+static int turns_begun;
+static int turns_before_last; /* the most turns that one had when the last one had its first */
+static bool turns_sleep;      /* they wait between their turns, or yield */
+
+static void takes_turns(void* args) {
+    int me;
+    memcpy(&me, (char*)args + sizeof(void*), sizeof(me));
+    bool all = false;
+    for (int i = 0; i < 30 && !all; i++) {
+        kr_mutex_lock(turns_lock);
+        spin_us(turns_sleep ? 5 : 100);
+        if (turns[me]++ == 0 && ++turns_begun == turns_tasks) {
+            for (int k = 0; k < turns_tasks; k++) {
+                if (turns[k] > turns_before_last) turns_before_last = turns[k];
+            }
+        }
+        all = turns_begun == turns_tasks;
+        kr_mutex_unlock(turns_lock);
+        if (turns_sleep) kr_task_sleep_ms(1);
+        else kr_task_yield();
+    }
+}
+
+/* Those who come back to a lock again and again do not overtake those who have not begun. */
+static int crowd_takes_turns(void) {
+    memset(turns, 0, sizeof(turns));
+    turns_tasks = turns_sleep ? CROWD_TASKS : 100;
+    turns_begun = 0;
+    turns_before_last = 0;
+    for (int i = 0; i < turns_tasks; i++) {
+        struct {
+            void* function;
+            int me;
+        } args = {&turns_lock, i};
+        kr_spawn(takes_turns, &args, sizeof(args));
+    }
+    CHECK(kr_tasks_wait(60000) && turns_begun == turns_tasks, "all of them end");
+    return turns_before_last;
+}
+
+#define CROWD_LOCKS 16
+static KrMutex crowd_locks[CROWD_LOCKS];
+static atomic_int locks_used;
+
+static void uses_one_of_many(void* args) {
+    int which;
+    memcpy(&which, args, sizeof(which));
+    kr_mutex_lock(crowd_locks[which]);
+    spin_us(20);
+    kr_mutex_unlock(crowd_locks[which]);
+    atomic_fetch_add(&locks_used, 1);
+}
+
+/* Workers take tasks from each other all the time, and hold some of them back. */
+static void crowd_with_many_locks(int n) {
+    atomic_store(&locks_used, 0);
+    for (int i = 0; i < CROWD_LOCKS; i++) crowd_locks[i] = kr_mutex_new();
+    for (int i = 0; i < n; i++) {
+        int which = i % CROWD_LOCKS;
+        kr_spawn(uses_one_of_many, &which, sizeof(which));
+    }
+    CHECK(kr_tasks_wait(60000) && atomic_load(&locks_used) == n, "no task is lost");
+    for (int i = 0; i < CROWD_LOCKS; i++) kr_mutex_drop(&crowd_locks[i]);
+}
+
+#define WOKEN_EACH 250
+static KrChannel* woken_from[CROWD_LOCKS];
+static atomic_int woken;
+
+static void is_woken(void* args) {
+    int which;
+    int v;
+    memcpy(&which, args, sizeof(which));
+    CHECK(kr_channel_take(woken_from[which], &v, -1) == KR_CHANNEL_OK, "take");
+    atomic_fetch_add(&woken, 1);
+}
+
+static void wakes_many(void* args) {
+    int which;
+    memcpy(&which, args, sizeof(which));
+    for (int i = 0; i < WOKEN_EACH; i++) {
+        CHECK(kr_channel_send(woken_from[which], &i, -1) == KR_CHANNEL_OK, "send");
+    }
+}
+
+/* So several workers have nearly as many woken tasks as they have room for, and take them from each other. */
+static void crowd_of_woken(void) {
+    atomic_store(&woken, 0);
+    for (int i = 0; i < CROWD_LOCKS; i++) woken_from[i] = kr_channel_new(1, sizeof(int));
+    for (int i = 0; i < CROWD_LOCKS * WOKEN_EACH; i++) {
+        int which = i % CROWD_LOCKS;
+        kr_spawn(is_woken, &which, sizeof(which));
+    }
+    for (int i = 0; i < CROWD_LOCKS; i++) kr_spawn(wakes_many, &i, sizeof(i));
+    CHECK(kr_tasks_wait(60000), "no woken task is lost");
+    CHECK(atomic_load(&woken) == CROWD_LOCKS * WOKEN_EACH, "each has its value");
+    for (int i = 0; i < CROWD_LOCKS; i++) channel_free(woken_from[i]);
+}
+
+static int runs_before; /* rounds in which the other one ran first */
+static atomic_bool other_waits;
+
+/* It is ready again, and in turn. */
+static void other_yields(void* args) {
+    (void)args;
+    atomic_store(&other_waits, true);
+    kr_task_yield();
+    atomic_fetch_add(&crowd_free, 1);
+}
+
+static void starts_the_other(void) {
+    atomic_store(&other_waits, false);
+    kr_spawn(other_yields, NULL, 0);
+    while (!atomic_load(&other_waits)) kr_task_yield();
+}
+
+/* Like one whose bytes come from the network just before it stops. */
+static void is_woken_early(void* args) {
+    (void)args;
+    KrWait w;
+    KrReady ready = {{NULL, NULL, 0}};
+    int free_before = atomic_load(&crowd_free);
+    starts_the_other();
+    kr_wait_start(&w);
+    CHECK(kr_wait_win(&w, 1), "nobody else wakes it up");
+    kr_wait_wake_with(&w, &ready);
+    kr_ready_end(&ready);
+    CHECK(kr_wait(&w, KR_TIME_NEVER) == 1, "it goes on");
+    if (atomic_load(&crowd_free) > free_before) runs_before++;
+}
+
+static _Atomic(KrWait*) network_waits;
+
+/* The same, but it has stopped long before. */
+static void is_woken_late(void* args) {
+    (void)args;
+    KrWait w;
+    kr_wait_start(&w);
+    atomic_store(&network_waits, &w);
+    CHECK(kr_wait(&w, KR_TIME_NEVER) == 1, "it goes on");
+    if (atomic_load(&crowd_free) > 0) runs_before++;
+}
+
+static void wakes_like_the_network(void* args) {
+    (void)args;
+    KrReady ready = {{NULL, NULL, 0}};
+    while (atomic_load(&network_waits) == NULL) kr_task_yield();
+    KrWait* w = atomic_load(&network_waits);
+    while (atomic_load(&w->task->state) != KR_TASK_WAITS) kr_task_yield();
+    atomic_store(&crowd_free, 0);
+    starts_the_other();
+    CHECK(kr_wait_win(w, 1), "nobody else wakes it up");
+    kr_wait_wake_with(w, &ready);
+    kr_ready_end(&ready);
+}
+
+/* They have to wait for their turn, like all others from the network. */
+static void crowd_woken_in_turn(void) {
+    for (int late = 0; late < 2; late++) {
+        runs_before = 0;
+        for (int round = 0; round < 40; round++) {
+            atomic_store(&network_waits, NULL);
+            kr_spawn(late ? is_woken_late : is_woken_early, NULL, 0);
+            if (late) kr_spawn(wakes_like_the_network, NULL, 0);
+            CHECK(kr_tasks_wait(60000), "all of them end");
+        }
+        if (getenv("SHOW") != NULL) printf("late %d: %d of 40 in turn\n", late, runs_before);
+        CHECK(runs_before >= 30, "it does not overtake those that are ready");
+    }
+}
+
+/* Tasks that have begun and not ended. */
+static atomic_int begun_now;
+static atomic_int begun_most;
+static atomic_bool hogs_stop;
+
+static void begins(void) {
+    int n = atomic_fetch_add(&begun_now, 1) + 1;
+    int most = atomic_load(&begun_most);
+    while (n > most && !atomic_compare_exchange_weak(&begun_most, &most, n)) {}
+}
+
+typedef struct PairHalf {
+    KrChannel* from;
+    KrChannel* to;
+    int times; /* 0: until `hogs_stop` */
+    bool starts;
+} PairHalf;
+
+static void is_half(void* args) {
+    PairHalf h;
+    memcpy(&h, args, sizeof(h));
+    begins();
+    int n = 1;
+    if (h.starts) CHECK(kr_channel_send(h.to, &n, -1) == KR_CHANNEL_OK, "the other one is there");
+    for (int i = 0; h.times == 0 || i < h.times; i++) {
+        if (kr_channel_take(h.from, &n, -1) != KR_CHANNEL_OK) break;
+        if (h.times == 0 && atomic_load(&hogs_stop)) break;
+        if (kr_channel_send(h.to, &n, -1) != KR_CHANNEL_OK) break;
+    }
+    kr_channel_close(h.to);
+    atomic_fetch_sub(&begun_now, 1);
+}
+
+static void starts_pair(KrChannel** c, int times) {
+    for (int i = 0; i < 2; i++) c[i] = kr_channel_new(2, sizeof(int));
+    for (int i = 0; i < 2; i++) {
+        PairHalf h = {c[i], c[1 - i], times, i == 0};
+        kr_spawn(is_half, &h, sizeof(h));
+    }
+}
+
+#define PAIRS 1000
+
+/* Pairs that need many turns. If all of them began at once, all would need a stack. */
+static int crowd_of_pairs(void) {
+    static KrChannel* c[PAIRS][2];
+    atomic_store(&begun_most, 0);
+    for (int i = 0; i < PAIRS; i++) starts_pair(c[i], 50);
+    CHECK(kr_tasks_wait(60000), "all pairs end");
+    for (int i = 0; i < PAIRS * 2; i++) channel_free(c[i / 2][i % 2]);
+    return atomic_load(&begun_most);
+}
+
+static KrChannel* news_wait;
+static atomic_int news_begun;
+
+static void begins_and_waits(void* args) {
+    (void)args;
+    int n;
+    atomic_fetch_add(&news_begun, 1);
+    CHECK(kr_channel_take(news_wait, &n, -1) == KR_CHANNEL_CLOSED, "it waits for the end");
+}
+
+static void ends_at_once(void* args) {
+    (void)args;
+    atomic_fetch_add(&news_begun, 1);
+}
+
+/* These pairs always have a task that is ready, and never end on their own. New ones begin all the same, also
+ * if none of them ends. Returns how many us that took for each. When the pairs have ended and nothing is left to
+ * do, five more begin, one after the other. `waits` is how often the worker thought that it was too early for
+ * one of those. How long they take says little: on a busy computer, a thread that has worked hard can wait for
+ * more than 10 ms until it runs again. */
+static int crowd_with_hogs(int n, int* waits) {
+    enum { HOGS = 32 };
+    KrChannel* c[HOGS][2];
+    atomic_store(&hogs_stop, false);
+    atomic_store(&news_begun, 0);
+    news_wait = kr_channel_new(1, sizeof(int));
+    for (int i = 0; i < HOGS; i++) starts_pair(c[i], 0);
+    kr_time_sleep_ms(2);
+    int64_t start = kr_time_timer_ns();
+    for (int i = 0; i < n; i++) kr_spawn(begins_and_waits, NULL, 0);
+    while (atomic_load(&news_begun) < n && kr_time_timer_ns() - start < 20000000000) kr_time_sleep_ms(1);
+    int64_t took = kr_time_timer_ns() - start;
+    CHECK(atomic_load(&news_begun) == n, "new tasks begin although others are always ready");
+    atomic_store(&hogs_stop, true);
+    while (atomic_load(&begun_now) > 0) kr_time_sleep_ms(1);
+    kr_time_sleep_ms(1);
+    int before = atomic_load(&naps);
+    for (int i = 1; i <= 5; i++) {
+        kr_spawn(ends_at_once, NULL, 0);
+        while (atomic_load(&news_begun) < n + i) kr_time_sleep_ms(1);
+    }
+    *waits = atomic_load(&naps) - before;
+    kr_channel_close(news_wait);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    for (int i = 0; i < HOGS * 2; i++) channel_free(c[i / 2][i % 2]);
+    channel_free(news_wait);
+    return (int)(took / n / 1000);
+}
+
+static void uses_quick_lock(void* args) {
+    (void)args;
+    begins();
+    for (int i = 0; i < 100; i++) {
+        kr_mutex_lock(crowd_lock);
+        crowd_count++;
+        kr_mutex_unlock(crowd_lock);
+    }
+    atomic_fetch_sub(&begun_now, 1);
+}
+
+/* All want the same lock, and nobody has it for long. */
+static int crowd_at_quick_lock(void) {
+    crowd_count = 0;
+    atomic_store(&begun_most, 0);
+    for (int i = 0; i < 2000; i++) kr_spawn(uses_quick_lock, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    CHECK(crowd_count == 200000, "each had the lock 100 times");
+    return atomic_load(&begun_most);
+}
+
+typedef struct Took {
+    int us;
+    int processor_us; /* of all threads together */
+} Took;
+
+static int64_t processor_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+/* The time until `n` new tasks have begun of which none can end. */
+static Took crowd_that_stays(int n) {
+    news_wait = kr_channel_new(1, sizeof(int));
+    atomic_store(&news_begun, 0);
+    int64_t start = kr_time_timer_ns();
+    int64_t processor = processor_ns();
+    for (int i = 0; i < n; i++) kr_spawn(begins_and_waits, NULL, 0);
+    while (atomic_load(&news_begun) < n && kr_time_timer_ns() - start < 20000000000) kr_time_sleep_ms(1);
+    Took took = {(int)((kr_time_timer_ns() - start) / 1000), (int)((processor_ns() - processor) / 1000)};
+    CHECK(atomic_load(&news_begun) == n, "all begin although none ends");
+    kr_channel_close(news_wait);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    channel_free(news_wait);
+    return took;
+}
+
+/* The same, but each ends at once. Returns the us for all. */
+static int crowd_that_ends(int n) {
+    int64_t start = kr_time_timer_ns();
+    for (int i = 0; i < n; i++) kr_spawn(ends_at_once, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    return (int)((kr_time_timer_ns() - start) / 1000);
+}
+
+static void calculates_and_ends(void* args) {
+    (void)args;
+    spin_us(100);
+    atomic_fetch_add(&news_begun, 1);
+}
+
+static void calculates_little(void* args) {
+    (void)args;
+    spin_us(5);
+    atomic_fetch_add(&news_begun, 1);
+}
+
+static int news_before; /* new tasks that ended while one yielded */
+
+typedef struct Yielder {
+    void (*starts)(void* args);
+    int tasks;
+    int yields;
+} Yielder;
+
+static void yields_often(void* args) {
+    Yielder y;
+    memcpy(&y, args, sizeof(y));
+    for (int i = 0; i < y.tasks; i++) kr_spawn(y.starts, NULL, 0);
+    atomic_store(&news_begun, 0);
+    for (int i = 0; i < y.yields; i++) kr_task_yield();
+    news_before = atomic_load(&news_begun);
+}
+
+/* With one worker. Returns how many new tasks ended meanwhile. */
+static int crowd_that_yields_to(Yielder y) {
+    kr_spawn(yields_often, &y, sizeof(y));
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    return news_before;
+}
+
+/* Calculates, starts ten small ones, and lets them go first. Its own time does not count as theirs. */
+static void starts_ten_each_turn(void* args) {
+    (void)args;
+    atomic_store(&news_begun, 0);
+    news_before = 0;
+    for (int i = 0; i < 20; i++) {
+        spin_us(100);
+        int before = atomic_load(&news_begun);
+        for (int k = 0; k < 10; k++) kr_spawn(ends_at_once, NULL, 0);
+        kr_task_yield();
+        int ended = atomic_load(&news_begun) - before;
+        news_before += ended < 10 ? ended : 10; /* those that are left over come later, and do not count */
+    }
+}
+
+static atomic_int late_news;
+
+static void yields_once(void* args) {
+    (void)args;
+    int before = atomic_load(&news_begun);
+    kr_task_yield();
+    atomic_fetch_add(&late_news, atomic_load(&news_begun) - before);
+}
+
+static void starts_large_ones(void* args) {
+    (void)args;
+    kr_task_yield(); /* so the worker begins to count here */
+    for (int i = 0; i < 3; i++) {
+        for (int k = 0; k < 33; k++) kr_spawn(ends_at_once, NULL, 0);
+        kr_spawn(yields_once, NULL, 0);
+        for (int k = 0; k < 40; k++) kr_spawn(calculates_and_ends, NULL, 0);
+    }
+}
+
+/* With one worker. Nobody is in turn while 33 quick ones follow each other. Then somebody is, and from then on
+ * the new ones are large. Returns how many of those ended before its turn, for three such tasks together. */
+static int crowd_yields_late(void) {
+    bool helps = crowd_no_help();
+    atomic_store(&late_news, 0);
+    kr_spawn(starts_large_ones, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    atomic_store(&kr_tasks.look_helps, helps);
+    return atomic_load(&late_news);
+}
+
+static void crowd_workers(size_t n) {
+    kr_tasks_lock();
+    kr_tasks.processors = n;
+    kr_tasks_allow();
+    kr_sys_unlock(&kr_tasks.lock);
+}
+
+enum { HELP_NEWS = 1000, HELP_YIELDERS = 40 };
+static _Atomic(KrWorker*) help_first;
+static atomic_int help_ready;
+static atomic_int help_turns[2]; /* of those that yield: at the first worker, and at another one */
+
+static void yields_beside_large(void* args) {
+    (void)args;
+    atomic_store(&help_first, kr_worker_here());
+    atomic_fetch_add(&help_ready, 1);
+    while (atomic_load(&news_begun) < HELP_NEWS / 4) {
+        atomic_fetch_add(&help_turns[kr_worker_here() != atomic_load(&help_first)], 1);
+        kr_task_yield();
+    }
+}
+
+/* All who yield are at one worker, which also begins large new ones. A second worker comes. It has new ones to
+ * begin too, but it helps with those who yield. Returns how many turns they had there. */
+static int crowd_helps_in_turn(void) {
+    atomic_store(&news_begun, 0);
+    atomic_store(&help_ready, 0);
+    for (int i = 0; i < 2; i++) atomic_store(&help_turns[i], 0);
+    while (atomic_load(&kr_tasks.awake) > 0) kr_time_sleep_ms(1); /* or both begin some of those who yield */
+    for (int i = 0; i < HELP_YIELDERS; i++) kr_spawn(yields_beside_large, NULL, 0);
+    while (atomic_load(&help_ready) < HELP_YIELDERS) kr_time_sleep_ms(1);
+    /* The second one only comes when enough new ones are there. Otherwise it soon has nothing to do. */
+    for (int i = 1; i < HELP_NEWS; i++) kr_spawn(calculates_and_ends, NULL, 0);
+    crowd_workers(2);
+    (void)crowd_no_help(); /* there shall not be a third one */
+    kr_spawn(calculates_and_ends, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    crowd_workers(1);
+    return atomic_load(&help_turns[1]);
+}
+
+/* Two that wake each other up, and each time one of them starts a new one that ends at once. */
+static void starts_and_wakes(void* args) {
+    PairHalf h;
+    memcpy(&h, args, sizeof(h));
+    int n = 1;
+    if (h.starts) CHECK(kr_channel_send(h.to, &n, -1) == KR_CHANNEL_OK, "the other one is there");
+    for (int i = 0; i < h.times && !atomic_load(&hogs_stop); i++) {
+        kr_spawn(ends_at_once, NULL, 0);
+        if (kr_channel_take(h.from, &n, -1) != KR_CHANNEL_OK) break;
+        if (kr_channel_send(h.to, &n, -1) != KR_CHANNEL_OK) break;
+    }
+    kr_channel_close(h.to);
+}
+
+/* Only counts its turns after the pair has begun. */
+static void yields_and_stops(void* args) {
+    (void)args;
+    for (int turns = 0; turns < 200;) {
+        kr_task_yield();
+        if (atomic_load(&news_begun) > 0) turns++;
+    }
+    news_before = atomic_load(&news_begun);
+    atomic_store(&hogs_stop, true);
+}
+
+/* There are always tasks of all three kinds. Those that yield have their turn too. */
+static void crowd_of_all_kinds(void) {
+    KrChannel* c[2];
+    bool helps = crowd_no_help();
+    atomic_store(&hogs_stop, false);
+    atomic_store(&news_begun, 0);
+    kr_spawn(yields_and_stops, NULL, 0);
+    for (int i = 0; i < 2; i++) c[i] = kr_channel_new(2, sizeof(int));
+    for (int i = 0; i < 2; i++) {
+        PairHalf h = {c[i], c[1 - i], 5000, i == 0};
+        kr_spawn(starts_and_wakes, &h, sizeof(h));
+    }
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    atomic_store(&kr_tasks.look_helps, helps);
+    int begun = news_before;
+    if (getenv("SHOW") != NULL) printf("%d new ones ended while one yielded 200 times beside a pair\n", begun);
+    CHECK(begun <= 300, "new tasks and woken ones do not hold up those that yield");
+    for (int i = 0; i < 2; i++) channel_free(c[i]);
+}
+
+/* Before it ends, it starts the next one. So its worker always has a new one of its own. */
+static void starts_the_next(void* args) {
+    (void)args;
+    if (atomic_fetch_add(&news_begun, 1) < 200000 && !atomic_load(&hogs_stop)) kr_spawn(starts_the_next, NULL, 0);
+}
+
+static void begins_from_outside(void* args) {
+    (void)args;
+    news_before = atomic_load(&news_begun);
+    atomic_store(&hogs_stop, true);
+}
+
+/* One worker, which always has new ones of its own. One that a thread starts begins too, because each eighth new one
+ * is from the shared list. */
+static void crowd_new_from_outside(void) {
+    bool helps = crowd_no_help();
+    atomic_store(&hogs_stop, false);
+    atomic_store(&news_begun, 0);
+    kr_spawn(starts_the_next, NULL, 0);
+    while (atomic_load(&news_begun) == 0) kr_time_sleep_ms(0);
+    kr_spawn(begins_from_outside, NULL, 0);
+    /* If the system stops this thread before the next line, it only counts fewer. */
+    int from = atomic_load(&news_begun);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    atomic_store(&kr_tasks.look_helps, helps);
+    int others = news_before - from;
+    if (getenv("SHOW") != NULL) printf("%d other new ones before the one from outside\n", others);
+    CHECK(others <= 50, "a new task from a thread begins, although a worker always has new ones of its own");
+}
+
+static KrChannel* outside_to;
+static atomic_int outside_got;
+
+static void takes_from_outside(void* args) {
+    (void)args;
+    for (int v; kr_channel_take(outside_to, &v, -1) == KR_CHANNEL_OK;) atomic_store(&outside_got, v);
+}
+
+static void sleeps_again_and_again(void* args) {
+    (void)args;
+    for (int i = 1; !atomic_load(&hogs_stop); i++) {
+        kr_task_sleep_ms(1);
+        atomic_store(&outside_got, i);
+    }
+}
+
+static void yields_until_stop(void* args) {
+    (void)args;
+    while (!atomic_load(&hogs_stop)) kr_task_yield();
+}
+
+static void outside_waits_for(int v) {
+    int64_t start = kr_time_timer_ns();
+    while (atomic_load(&outside_got) < v) {
+        CHECK(ms_since(start) < 5000, "whoever is woken from outside has a turn, although others always have one");
+        kr_time_sleep_ms(1);
+    }
+}
+
+/* With one worker, which always has something to do. A thread or the watcher wakes up a task, so that one is not
+ * in the queue of the worker. It has its turn all the same. */
+static void crowd_woken_from_outside(void) {
+    KrChannel* c[2];
+    atomic_store(&hogs_stop, false);
+    atomic_store(&outside_got, 0);
+    outside_to = kr_channel_new(1, sizeof(int));
+    starts_pair(c, 0);
+    kr_spawn(takes_from_outside, NULL, 0);
+    for (int v = 1; v <= 20; v++) {
+        kr_time_sleep_ms(1); /* now it waits */
+        CHECK(kr_channel_send(outside_to, &v, 5000) == KR_CHANNEL_OK, "send");
+        outside_waits_for(v);
+    }
+    kr_channel_close(outside_to);
+    atomic_store(&hogs_stop, true);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    for (int i = 0; i < 2; i++) channel_free(c[i]);
+    channel_free(outside_to);
+
+    atomic_store(&hogs_stop, false);
+    atomic_store(&outside_got, 0);
+    for (int i = 0; i < 3; i++) kr_spawn(yields_until_stop, NULL, 0);
+    kr_spawn(sleeps_again_and_again, NULL, 0);
+    outside_waits_for(20);
+    atomic_store(&hogs_stop, true);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+}
+
+static atomic_bool thread_has_started_one;
+
+/* Starts new tasks all the time, so its worker always has some of its own. */
+static void starts_many(void* args) {
+    (void)args;
+    for (int i = 0; i < 100; i++) kr_spawn(ends_at_once, NULL, 0);
+    atomic_store(&other_waits, true);
+    for (int turns = 0; turns < 1000 && !atomic_load(&hogs_stop);) {
+        kr_spawn(ends_at_once, NULL, 0);
+        kr_task_yield();
+        if (atomic_load(&thread_has_started_one)) turns++;
+    }
+    CHECK(atomic_load(&hogs_stop), "a task that a thread has started also has its turn");
+}
+
+static void stops_the_other(void* args) {
+    (void)args;
+    atomic_store(&hogs_stop, true);
+}
+
+/* Tasks begin when others have ended, and not all at once. */
+static void crowd_begins_later(bool one, bool show) {
+    Took stay = {INT_MAX, INT_MAX};
+    int end = INT_MAX;
+    int most_naps = 0;
+    /* Other programs can only make it slower, so the best round counts. The sanitizers look for other mistakes
+     * and are slow, so with them one round is enough. */
+#if defined(KR_TASKS_TSAN) || defined(KR_TASKS_ASAN)
+    int rounds = 1;
+#else
+    int rounds = 8;
+#endif
+    for (int round = 0; round < rounds; round++) {
+        atomic_store(&naps, 0);
+        Took took = crowd_that_stays(4000);
+        if (atomic_load(&naps) > most_naps) most_naps = atomic_load(&naps);
+        if (took.us < stay.us) stay.us = took.us;
+        if (took.processor_us < stay.processor_us) stay.processor_us = took.processor_us;
+        if (end <= 150000 && round >= 4) continue;
+        int us = crowd_that_ends(20000);
+        if (us < end) end = us;
+    }
+    if (show) printf("4000 that stay: %d us, %d of the processor. ", stay.us, stay.processor_us);
+    if (show) printf("%d naps. ", most_naps);
+    if (show) printf("20000 that end: %d us\n", end);
+    /* One in 10 us, with up to 20 workers. More of them do not take more time for each. */
+    size_t workers = atomic_load(&kr_tasks.allowed);
+    int right = 30000 / (int)(workers > 20 ? (workers + 19) / 20 : 1);
+    CHECK(stay.us >= right, "if none ends, they begin one after the other");
+#if !defined(KR_TASKS_TSAN) && !defined(KR_TASKS_ASAN)
+    CHECK(stay.processor_us <= 150000 && most_naps >= 10, "a worker sleeps until the next one may begin");
+    CHECK(end <= 150000, "if they end at once, nobody waits");
+#endif
+    if (one) {
+        /* On a busy computer, the worker can seem to be stuck. Then a second one would take tasks from it. */
+        bool helps = crowd_no_help();
+        int small = 0;
+        for (int round = 0; round < rounds && small < 1500; round++) {
+            int n = crowd_that_yields_to((Yielder){ends_at_once, 5000, 10});
+            if (n > small) small = n;
+        }
+        int ten = 0;
+        for (int round = 0; round < rounds && ten < 150; round++) {
+            kr_spawn(starts_ten_each_turn, NULL, 0);
+            CHECK(kr_tasks_wait(60000), "all of them end");
+            if (news_before > ten) ten = news_before;
+        }
+        /* These do not depend on how busy it is: a new one calculates for at least 5 or 100 us. */
+        int brief = crowd_that_yields_to((Yielder){calculates_little, 4000, 5});
+        int large = crowd_that_yields_to((Yielder){calculates_and_ends, 100, 5});
+        int late = crowd_yields_late();
+        atomic_store(&kr_tasks.look_helps, helps);
+        /* By chance, that can also happen in one of 40 rounds without such a rule. */
+        int help = 0;
+        for (int round = 0; round < 12 && help < 3; round++) help += crowd_helps_in_turn() >= 5;
+        if (show) printf("new ones that ended: %d small in 10 yields, %d of 5 us in 5, ", small, brief);
+        if (show) printf("%d large in 5\n", large);
+        if (show) printf("%d large before those who come later, help in %d rounds, ", late, help);
+        if (show) printf("%d of 10 in 20 yields\n", ten);
+#if !defined(KR_TASKS_TSAN) && !defined(KR_TASKS_ASAN)
+        CHECK(small >= 1500, "a task that yields lets new ones that end at once go first");
+        CHECK(ten >= 150, "also if it has calculated before");
+#endif
+        CHECK(brief <= 550, "but only for some time");
+        CHECK(large <= 6, "after a large one, somebody in turn is next");
+        CHECK(late <= 6, "also if they were quick before");
+        CHECK(help >= 3, "a worker with new ones helps another one with those in turn");
+        CHECK(large >= 5, "after a yield, a new one goes first");
+        crowd_of_all_kinds();
+        crowd_new_from_outside();
+        crowd_woken_from_outside();
+        /* A worker that seems to be stuck gets help after some ms. Here it has to do this on its own. */
+        helps = crowd_no_help();
+        int waits = 0;
+        for (int round = 0; round < rounds; round++) {
+            int more;
+            (void)crowd_with_hogs(1000, &more);
+            waits += more;
+        }
+        atomic_store(&kr_tasks.look_helps, helps);
+        if (show) printf("after a busy time, the worker waits %d times before the next new ones\n", waits);
+        CHECK(waits == 0, "after a busy time, the next new ones begin without waiting");
+        atomic_store(&hogs_stop, false);
+        atomic_store(&other_waits, false);
+        atomic_store(&thread_has_started_one, false);
+        kr_spawn(starts_many, NULL, 0);
+        while (!atomic_load(&other_waits)) {}
+        kr_spawn(stops_the_other, NULL, 0);
+        atomic_store(&thread_has_started_one, true);
+        CHECK(kr_tasks_wait(60000), "all of them end");
+    }
+
+    int pairs = INT_MAX;
+    int quick = INT_MAX;
+    int hogs = INT_MAX;
+    int many = INT_MAX;
+    int waits;
+    for (int round = 0; round < rounds; round++) {
+        if (pairs <= PAIRS / 2 && quick <= 1000 && hogs <= 10000 && many <= 100) break;
+        int n = crowd_of_pairs();
+        if (n < pairs) pairs = n;
+        n = crowd_at_quick_lock();
+        if (n < quick) quick = n;
+        n = crowd_with_hogs(50, &waits);
+        if (n < hogs) hogs = n;
+        n = crowd_with_hogs(1000, &waits);
+        if (n < many) many = n;
+    }
+    if (show) printf("begun together: %d in pairs, %d at a quick lock\n", pairs, quick);
+    if (show) printf("with hogs, one begins in %d us, and of many in %d us\n", hogs, many);
+#if !defined(KR_TASKS_TSAN) && !defined(KR_TASKS_ASAN)
+    CHECK(pairs <= PAIRS / 2, "pairs do not all begin at once");
+    CHECK(quick <= 1000, "those that want a quick lock do not all begin at once");
+    CHECK(many <= 100, "if none ends, new ones begin more and more often");
+#endif
+    CHECK(hogs <= 10000, "a new task does not wait long for its beginning");
+}
+
+/* A lock that is only used for a moment is not slow, also if nobody was given it and the one who has it did
+ * not wait for it. Returns how slow it seems to be, since another program can stop the thread. */
+static unsigned crowd_brief_lock(void) {
+    KrMutex own = crowd_lock;
+    crowd_lock = kr_mutex_new();
+    crowd_count = 0;
+    for (int i = 0; i < 40; i++) {
+        kr_mutex_lock(crowd_lock);
+        crowd_spawn((CrowdTask){.what = CROWD_USES});
+        while (!(atomic_load(&crowd_lock.lock->holder) & KR_LOCK_WAITED)) {}
+        spin_us(3); /* now it is in the list, and does not use that any more */
+        kr_mutex_unlock(crowd_lock);
+        CHECK(kr_tasks_wait(60000), "it has the lock");
+    }
+    CHECK(crowd_count == 40, "each had the lock once");
+    unsigned slow = crowd_lock.lock->slow;
+    kr_mutex_drop(&crowd_lock);
+    crowd_lock = own;
+    return slow;
+}
+
+#define SLOW_TURNS 2000
+
+static atomic_int slow_turns; /* of those that need no lock */
+
+static void has_slow_lock(void* args) {
+    (void)args;
+    atomic_fetch_add(&crowd_here, 1);
+    while (atomic_load(&slow_turns) < SLOW_TURNS) {
+        kr_mutex_lock(crowd_lock);
+        spin_us(100);
+        crowd_count++;
+        kr_mutex_unlock(crowd_lock);
+    }
+    atomic_fetch_sub(&crowd_here, 1);
+}
+
+static void has_turns(void* args) {
+    (void)args;
+    while (atomic_fetch_add(&slow_turns, 1) < SLOW_TURNS) kr_task_yield();
+}
+
+/* With one worker. Everybody has the lock for long, each time. Then it does not help to hurry, and the 40 that
+ * need no lock would have to wait for each of them. Returns how many had the lock while those had their
+ * turns. */
+static int crowd_slow_lock(void) {
+    kr_mutex_lock(crowd_lock);
+    crowd_count = 0;
+    atomic_store(&slow_turns, 0);
+    for (int i = 0; i < 20; i++) kr_spawn(has_slow_lock, NULL, 0);
+    while (atomic_load(&crowd_here) < 20) {}
+    kr_time_sleep_ms(2);
+    for (int i = 0; i < 40; i++) kr_spawn(has_turns, NULL, 0);
+    kr_mutex_unlock(crowd_lock);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    return crowd_count;
+}
+
+#define GIVEN_ROUNDS 10
+
+static KrChannel* given_from;
+static KrMutex given_locks[GIVEN_ROUNDS + 1]; /* a new one in each round, so it is not known to be slow */
+static atomic_int given_waits; /* in this round, it comes to the lock now */
+static atomic_int given_done;
+static atomic_int given_held; /* in this round, the other one has the lock */
+static int given_next;        /* so often it ran before the new tasks */
+static atomic_bool given_over;
+
+static void is_given_the_lock(void* args) {
+    (void)args;
+    for (int round = 1; round <= GIVEN_ROUNDS; round++) {
+        while (atomic_load(&given_held) < round) kr_task_sleep_ms(1); /* so it has waited for its turn */
+        atomic_store(&given_waits, round);
+        kr_mutex_lock(given_locks[round]);
+        if (atomic_load(&crowd_free) <= 2) given_next++;
+        kr_mutex_unlock(given_locks[round]);
+        atomic_store(&given_done, round);
+    }
+}
+
+static void is_given_a_value(void* args) {
+    (void)args;
+    int v;
+    CHECK(kr_channel_take(given_from, &v, -1) == KR_CHANNEL_OK, "take");
+}
+
+static void is_in_line(void* args) {
+    (void)args;
+    while (!atomic_load(&given_over)) {
+        atomic_fetch_add(&crowd_free, 1);
+        kr_task_yield();
+    }
+}
+
+static void gives_all(void* args) {
+    (void)args;
+    for (int round = 1; round <= GIVEN_ROUNDS; round++) {
+        kr_mutex_lock(given_locks[round]);
+        atomic_store(&given_held, round);
+        for (int i = 0; i < 5; i++) kr_spawn(is_given_a_value, NULL, 0);
+        while (atomic_load(&given_waits) < round) kr_task_sleep_ms(1);
+        kr_task_sleep_ms(3); /* now all of them wait */
+        atomic_store(&crowd_free, 0);
+        for (int i = 0; i < 20; i++) kr_spawn(other_is_free, NULL, 0);
+        for (int i = 0; i < 5; i++) CHECK(kr_channel_send(given_from, &i, -1) == KR_CHANNEL_OK, "send");
+        kr_mutex_unlock(given_locks[round]);
+        while (atomic_load(&given_done) < round) kr_task_sleep_ms(1);
+    }
+    atomic_store(&given_over, true);
+}
+
+/* With one worker. Whoever is given the lock runs before the new tasks, before those that others have woken up,
+ * and before `line` others who always wait for their turn. If it waits for its turn in between, that is so each
+ * time. Each lock was used for long once, and that alone does not make it a slow one. */
+static void crowd_gives_the_lock(int line, bool show) {
+    given_next = 0;
+    atomic_store(&given_over, false);
+    atomic_store(&given_waits, 0);
+    atomic_store(&given_done, 0);
+    atomic_store(&given_held, 0);
+    given_from = kr_channel_new(5, sizeof(int));
+    for (int i = 1; i <= GIVEN_ROUNDS; i++) given_locks[i] = kr_mutex_new();
+    kr_spawn(gives_all, NULL, 0);
+    kr_spawn(is_given_the_lock, NULL, 0);
+    for (int i = 0; i < line; i++) kr_spawn(is_in_line, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    channel_free(given_from);
+    for (int i = 1; i <= GIVEN_ROUNDS; i++) kr_mutex_drop(&given_locks[i]);
+    if (show) printf("it was given the lock and ran next %d of %d times\n", given_next, GIVEN_ROUNDS);
+    CHECK(given_next >= GIVEN_ROUNDS - 2, "whoever has been given the lock runs next");
+}
+
+static atomic_int keeps_step;
+
+static void keeps_worker(void* args) {
+    (void)args;
+    atomic_store(&keeps_step, 1);
+    while (atomic_load(&keeps_step) == 1) {}
+}
+
+/* With one worker, which is busy. A task that is given a lock counts as ready, or all workers could sleep
+ * while it is. */
+static void crowd_given_is_ready(void) {
+    CrowdTask t = {.what = CROWD_USES};
+    bool helps = crowd_no_help();
+    kr_mutex_lock(crowd_lock);
+    crowd_count = 0;
+    atomic_store(&keeps_step, 0);
+    crowd_spawn(t);
+    kr_time_sleep_ms(3);
+    kr_spawn(keeps_worker, NULL, 0);
+    while (atomic_load(&keeps_step) == 0) {}
+    kr_time_sleep_ms(2);
+    CHECK(kr_tasks_ready() == 0, "it waits for the lock");
+    kr_mutex_unlock(crowd_lock);
+    CHECK(kr_tasks_ready() == 1, "now it can run");
+    atomic_store(&keeps_step, 2);
+    crowd_ends(1);
+    atomic_store(&kr_tasks.look_helps, helps);
+}
+
+static void crowd(void) {
+    crowd_lock = kr_mutex_new();
+    second_lock = kr_mutex_new();
+    turns_lock = kr_mutex_new();
+    bool show = getenv("SHOW") != NULL;
+    for (int one = 0; one < 2; one++) {
+        /* Other programs can stop a thread for some time. On a very busy computer, that happens in two of three
+         * rounds. So the best of many counts here. */
+        int least = 3000;
+#if defined(KR_TASKS_TSAN)
+        crowd_goes_away(0); /* the lock is so slow here that everybody has to wait for it */
+        least = 0;
+#endif
+        for (int after_us = 0; after_us <= 300; after_us += 300) {
+            for (int round = 0; round < 24 && least >= 600; round++) {
+                int most = crowd_goes_away(after_us);
+                if (show) printf("one %d, after %d: at most %d at once\n", one, after_us, most);
+                if (most < least) least = most;
+            }
+            CHECK(least < 600, "those who come later do not have to wait too");
+            least = after_us == 0 && least > 0 ? 3000 : 0;
+        }
+
+        unsigned slow = KR_LOCK_SLOW_MOST;
+        for (int round = 0; round < 5 && slow > 0; round++) {
+            unsigned now = crowd_brief_lock();
+            if (now < slow) slow = now;
+        }
+        CHECK(slow < KR_LOCK_SLOW_MOST / 2u, "a lock that is only used for a moment is not slow");
+        crowd_never_stands_still();
+        crowd_lets_others_go_on(one);
+        for (int sleep = 0; sleep < 2; sleep++) {
+            turns_sleep = sleep;
+            least = 30;
+            /* Those that yield take turns with the new ones. So while there are k of them, each has every k-th of
+             * those turns: the first one has 1 + 1/2 + 1/3 and so on, about 5 with 100 tasks and 9 with 4,000. */
+            int right = sleep ? 14 : 10;
+            for (int round = 0; round < 8 && least > right; round++) {
+                int most = crowd_takes_turns();
+                if (show) printf("one %d, sleep %d: %d turns\n", one, sleep, most);
+                if (most < least) least = most;
+            }
+            CHECK(least <= right, "nobody has many turns before the last one has its first");
+        }
+        for (int round = 0; round < 5; round++) {
+            crowd_with_many_locks(3000);
+            crowd_of_woken();
+        }
+        crowd_begins_later(one, show);
+        if (one) {
+            crowd_woken_in_turn();
+            crowd_gives_the_lock(0, show);
+            crowd_gives_the_lock(20, show);
+#if defined(KR_CLEANS_UP)
+            crowd_yields_with_lock(show);
+#endif
+            crowd_given_is_ready();
+            /* It also depends on when the worker has last looked at the others. So the worst of a few rounds
+             * counts. */
+            int first = 0;
+            int all = 0;
+            bool helps = crowd_no_help();
+            for (int round = 0; round < 8; round++) {
+                int n = crowd_lets_new_begin(500, 1, 1);
+                if (n > first) first = n;
+                n = crowd_lets_new_begin(150, 100, 400);
+                if (n > all) all = n;
+            }
+            int slow = crowd_slow_lock();
+            atomic_store(&kr_tasks.look_helps, helps);
+            if (show) printf("the slow lock was used %d times in %d turns of others\n", slow, SLOW_TURNS);
+            /* 50 rounds of all 40, and in each, one or two have the lock. At the end, 20 more. */
+            CHECK(slow <= 200, "a lock that is always slow does not hold up those who do not need it");
+            if (show) printf("a new one began after %d, and 400 of them after %d\n", first, all);
+            CHECK(first <= 20, "those who are given the lock do not hold up a new task");
+            /* First, 150 tasks can hurry 4 times. From then on, every second turn is for a new one. */
+            CHECK(all <= 150 * 4 + 400 + 200, "those who take the lock again and again do not hold up others");
+        }
+
+        crowd_workers(1); /* the same with one processor */
+    }
+    kr_mutex_drop(&crowd_lock);
+    kr_mutex_drop(&second_lock);
+    kr_mutex_drop(&turns_lock);
+}
+
 /* ---- select ---- */
 
 static KrChannel* channel_with(int len) {
@@ -1477,6 +2743,8 @@ int main(int argc, char** argv) {
         no_threads();
     } else if (strcmp(mode, "waits") == 0) {
         waits();
+    } else if (strcmp(mode, "crowd") == 0) {
+        crowd();
     } else if (strcmp(mode, "select") == 0) {
         selecting();
     } else if (strcmp(mode, "storm") == 0) {
