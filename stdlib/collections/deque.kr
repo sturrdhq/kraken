@@ -104,12 +104,16 @@ pub struct Deque[T] {
 
     /// Makes sure that a slot is free.
     fn make_room(&mut self) {
-        if self.count >= self.slots.len() { double(&mut self.slots, self.head) }
+        if self.count >= self.slots.len() {
+            // Without a `&mut` to the queue itself, clang can keep `head` and `count` in registers.
+            let mut slots = replace(&mut self.slots, [])
+            double(&mut slots, self.head)
+            self.slots = slots
+        }
     }
 }
 
-/// Doubles the number of slots. The compiler never puts this function into the one that calls it, see `never_inline`. It
-/// gets no `&mut` to the queue, because then `head` and `count` would have to be in the memory for it each time.
+/// Doubles the number of slots. The compiler never puts this function into the one that calls it, see `never_inline`.
 fn double[T](slots: &mut [RingSlot[T]], head: usize) {
     let old = slots.len()
     let more: usize = old == 0 ? 4 : old
