@@ -421,6 +421,62 @@ fn c_code_that_only_c_uses_stays() {
     }
 }
 
+/// A finished program has no list of its functions for others. With C parts it has one, because C code can load a
+/// library that calls functions of the program.
+#[cfg(target_os = "macos")]
+#[test]
+fn only_a_program_with_c_shows_its_functions() {
+    let shown = |project: &Project, bin: &str| {
+        let out = Command::new("nm").arg("-gU").arg(project.0.join(bin)).output().expect("nm runs");
+        text(&out.stdout)
+    };
+    let plain = "fn twice(n: int) -> int { return 2 * n }\nfn main() {\n    print(twice(21))\n}\n";
+    let project = Project::new(&[("main.kr", plain)]);
+    for program in [plain.to_string(), with_more_functions(plain).replace("more_0(1) != 1", "more_1(1) != 2")] {
+        project.write("main.kr", &program);
+        assert_eq!(project.run(&["run", "--release", "main.kr"]), "42\n");
+        project.run(&["build", "--release", "main.kr", "-o", "plain"]);
+        assert_eq!(shown(&project, "plain"), "");
+    }
+
+    let program = r#"
+import "std/c"
+
+extern "C" from "host.h" {
+    fn load_and_ask(path: *u8, n: i32) -> i32
+}
+
+fn main() {
+    let path = c.text("./plugin.dylib") else { return }
+    print(load_and_ask(&path, 20))
+}
+"#;
+    let host = r#"#include "host.h"
+#include <dlfcn.h>
+__attribute__((used)) int host_twice(int n) { return 2 * n; }
+int load_and_ask(const char* path, int n) {
+    void* library = dlopen(path, RTLD_NOW);
+    return library != 0 ? ((int (*)(int))dlsym(library, "ask"))(n) : -1;
+}
+"#;
+    let project = Project::new(&[
+        ("kraken.toml", "[package]\nname = \"host\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"c/host.c\"]\ninclude = [\"c\"]\n"),
+        ("c/host.h", "int load_and_ask(const char* path, int n);\n"),
+        ("c/host.c", host),
+        ("plugin.c", "int host_twice(int n);\nint ask(int n) { return host_twice(n) + 1; }\n"),
+        ("src/main.kr", program),
+    ]);
+    let args = ["-dynamiclib", "-undefined", "dynamic_lookup", "plugin.c", "-o", "plugin.dylib"];
+    let made = Command::new("clang").args(args).current_dir(&project.0).status().expect("clang runs");
+    assert!(made.success());
+    for program in [program.to_string(), with_more_functions(program)] {
+        project.write("src/main.kr", &program);
+        for mode in ["--debug", "--release"] {
+            assert_eq!(project.run(&["run", mode]), "41\n", "{mode}");
+        }
+    }
+}
+
 #[test]
 fn tests_can_call_c() {
     let test = "\ntest \"C\" {\n    assert(half(3.0) == 1.5)\n    assert(TWICE(4) == 8)\n}\n";

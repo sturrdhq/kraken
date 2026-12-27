@@ -267,8 +267,20 @@ fn make_tls_library_once(
 /// For the linker in a release build, so that a program has no code that it doesn't use. The parts of a program see
 /// each other's functions, and clang keeps all of those. Debug builds go without it: on Linux, they took 4 to 9%
 /// longer with it when only the linker had something to do.
-pub(crate) const DROP_UNUSED: &str =
+const DROP_UNUSED: &str =
     if cfg!(target_os = "macos") { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" };
+
+/// On macOS, a program has a list of the names of all its functions for others, as a library has. Linux only does
+/// that when asked. This leaves the list empty. `-no_exported_symbols` does the same, but only since Xcode 14.
+const NO_NAMES: &[&str] =
+    if cfg!(target_os = "macos") { &["-Wl,-exported_symbols_list,/dev/null"] } else { &[] };
+
+/// For the linker in a release build. C code can load a library while the program runs, and that library can look
+/// for functions of the program by their names. So a program with C parts keeps the list.
+pub(crate) fn release_link_flags(c_parts: &CParts) -> Vec<&'static str> {
+    let no_names = if c_parts.is_empty() { NO_NAMES } else { &[] };
+    [&[DROP_UNUSED], no_names].concat()
+}
 
 /// For each file, so that the linker can drop single functions. On macOS it always can.
 pub(crate) const APART: &[&str] =
@@ -977,7 +989,7 @@ fn compile_sharded(
     // Final link step: invoke clang once over all cached/compiled `.o` files.
     let mut link = Command::new("clang");
     if release {
-        link.arg(DROP_UNUSED);
+        link.args(release_link_flags(c_parts));
     }
     link.arg("-o").arg(out_bin).arg(&rt_obj_path);
     if let Some(sq) = &sqlite_path {

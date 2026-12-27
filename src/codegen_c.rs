@@ -354,7 +354,7 @@ pub fn compile_c(
     #[cfg(target_os = "linux")]
     cmd.arg("-fstack-clash-protection");
     if release {
-        cmd.arg(parallel_build::DROP_UNUSED);
+        cmd.args(parallel_build::release_link_flags(c_parts));
     }
     cmd.arg("-o").arg(out_bin).arg(&c_path);
     if let Some(obj) = &sqlite_obj {
