@@ -868,11 +868,16 @@ static size_t kr_kept_count;
 static uint32_t kr_kept_start[KR_KEPT];
 static uint32_t kr_kept_end[KR_KEPT];
 static uint32_t kr_kept_size[KR_KEPT];
-/* The blocks freed last, the newest at the end. A program often needs the same few sizes again and again, for example a
- * buffer for each request. Here they are found without a look at all the others. */
-#define KR_LAST 8u
-static KrLarge kr_last[KR_LAST];
-static size_t kr_last_count;
+/* For each size below 3 MB, in units of 16 KB, the block of this size that was freed last, or NULL. A program often needs
+ * the same sizes again and again, for example a buffer for each request. Here they are found without a search. */
+#define KR_LAST 192u
+static uint8_t* kr_last[KR_LAST];
+static uint64_t kr_last_used[KR_LAST / 64u]; /* one bit for each size */
+/* What was left when a block of `kr_last` was cut, for the last few cuts. When the first part is freed, the two become one
+ * again. Without this, many sizes in turn would cut all blocks into smaller and smaller ones. */
+#define KR_RESTS 8u
+static KrLarge kr_rest[KR_RESTS];
+static size_t kr_rest_next;
 static size_t kr_kept_bytes; /* in both arrays */
 
 /* The lock is only held for a moment. A thread that sleeps until then loses far more time, so it tries again first. */
@@ -936,12 +941,11 @@ static KrLarge kr_large_cut(size_t i, size_t size) {
     return b;
 }
 
-/* Moves the oldest block out of `kr_last`. Kept blocks that lie side by side become one. If there is no place for it, the
- * caller has to give it back to the system, otherwise the pointer is NULL. The caller holds the lock. */
-KR_NOINLINE static KrLarge kr_large_settle(void) {
-    KrLarge b = kr_last[0];
-    kr_last_count--;
-    for (size_t i = 0; i < kr_last_count; i++) kr_last[i] = kr_last[i + 1u];
+/* Gives a block a place among the others. Kept blocks that lie side by side become one. If all places are taken, the
+ * smallest block loses its place, and the caller has to give it back to the system. Otherwise the pointer is NULL. The
+ * caller holds the lock. */
+KR_NOINLINE static KrLarge kr_large_settle(KrLarge b) {
+    KrLarge away = {NULL, 0};
     /* Two addresses can have the same 32 bits. */
     size_t before = kr_kept_find(kr_kept_end, kr_page(b.ptr));
     if (before < KR_KEPT && kr_kept[before].ptr + kr_kept[before].size == b.ptr) {
@@ -951,19 +955,87 @@ KR_NOINLINE static KrLarge kr_large_settle(void) {
     size_t behind = kr_kept_find(kr_kept_start, kr_page(b.ptr + b.size));
     if (behind < KR_KEPT && kr_kept[behind].ptr == b.ptr + b.size) b.size += kr_large_cut(behind, SIZE_MAX).size;
     if (kr_kept_count == KR_KEPT) {
-        kr_kept_bytes -= b.size;
-        return b;
+        uint32_t least = UINT32_MAX;
+        for (size_t i = 0; i < kr_kept_count; i++) least = kr_kept_size[i] < least ? kr_kept_size[i] : least;
+        away = b;
+        if (kr_kept[least & 255u].size < b.size) away = kr_large_cut(least & 255u, SIZE_MAX);
+        kr_kept_bytes -= away.size;
+        if (away.ptr == b.ptr) return away;
     }
     kr_kept_put(kr_kept_count++, b);
-    return (KrLarge){NULL, 0};
+    return away;
 }
 
-/* The same for all of them. */
-KR_NOINLINE static void kr_large_settle_all(void) {
-    while (kr_last_count > 0) {
-        KrLarge b = kr_large_settle();
-        if (b.ptr != NULL) munmap(b.ptr, b.size);
+/* The smallest size in `kr_last` that is not below `units`, or 0. */
+static size_t kr_last_find(size_t units) {
+    if (units >= KR_LAST) return 0;
+    size_t i = units / 64u;
+    uint64_t used = kr_last_used[i] & UINT64_MAX << units % 64u;
+    while (used == 0) {
+        if (++i == KR_LAST / 64u) return 0;
+        used = kr_last_used[i];
     }
+    return i * 64u + (size_t)__builtin_ctzll(used);
+}
+
+static uint8_t* kr_last_out(size_t units) {
+    uint8_t* p = kr_last[units];
+    kr_last[units] = NULL;
+    kr_last_used[units / 64u] &= ~((uint64_t)1 << units % 64u);
+    return p;
+}
+
+/* As with `kr_large_settle`, the caller has to give back what it returns. */
+static KrLarge kr_last_put(KrLarge b) {
+    size_t units = b.size >> 14;
+    if (units >= KR_LAST) return kr_large_settle(b);
+    KrLarge old = {kr_last[units], b.size};
+    kr_last[units] = b.ptr;
+    kr_last_used[units / 64u] |= (uint64_t)1 << units % 64u;
+    return old.ptr != NULL ? kr_large_settle(old) : old;
+}
+
+/* Keeps the rest of a block that was cut. The caller has to give back what it returns. */
+static KrLarge kr_rest_put(KrLarge rest) {
+    if (rest.size == 0) return (KrLarge){NULL, 0};
+    KrLarge* place = &kr_rest[kr_rest_next++ % KR_RESTS];
+    KrLarge old = *place;
+    *place = rest;
+    return old.ptr != NULL ? kr_large_settle(old) : old;
+}
+
+/* Takes `size` bytes of a rest, or all if it has less. */
+static size_t kr_rest_cut(KrLarge* rest, size_t size) {
+    if (size > rest->size) size = rest->size;
+    rest->size -= size;
+    rest->ptr = rest->size > 0 ? rest->ptr + size : NULL;
+    return size;
+}
+
+/* The rest that begins at `end`, or NULL. */
+static KrLarge* kr_rest_find(const uint8_t* end) {
+    for (size_t i = 0; i < KR_RESTS; i++) {
+        if (kr_rest[i].ptr == end) return &kr_rest[i];
+    }
+    return NULL;
+}
+
+/* Moves all blocks in `kr_last` and `kr_rest` to the others. Returns whether there were any. */
+KR_NOINLINE static bool kr_large_settle_all(void) {
+    bool any = false;
+    for (size_t i = 0; i < KR_RESTS; i++) {
+        KrLarge rest = kr_rest[i];
+        if (rest.ptr == NULL) continue;
+        any = true;
+        kr_rest[i] = (KrLarge){NULL, 0};
+        rest = kr_large_settle(rest);
+        if (rest.ptr != NULL) munmap(rest.ptr, rest.size);
+    }
+    for (size_t units; (units = kr_last_find(0)) != 0; any = true) {
+        KrLarge away = kr_large_settle((KrLarge){kr_last_out(units), units << 14});
+        if (away.ptr != NULL) munmap(away.ptr, away.size);
+    }
+    return any;
 }
 
 /* Keeps the block for the next large one, or gives it back to the system. */
@@ -971,9 +1043,10 @@ static void kr_large_keep(KrLarge b) {
     KrLarge away = b;
     kr_kept_wait();
     if (b.size <= KR_KEPT_BYTES - kr_kept_bytes && (b.size < KR_HUGE || kr_kept_bytes <= 3u * b.size)) {
-        away = kr_last_count == KR_LAST ? kr_large_settle() : (KrLarge){NULL, 0};
-        kr_last[kr_last_count++] = b;
         kr_kept_bytes += b.size;
+        KrLarge* rest = kr_rest_find(b.ptr + b.size);
+        if (rest != NULL) b.size += kr_rest_cut(rest, SIZE_MAX);
+        away = kr_last_put(b);
     }
     kr_unlock(&kr_kept_lock);
     if (away.ptr != NULL) munmap(away.ptr, away.size);
@@ -983,34 +1056,45 @@ static void kr_large_keep(KrLarge b) {
  * `least`. If there is none either, the pointer is NULL. */
 static KrLarge kr_large_take(size_t size, size_t least) {
     KrLarge b = {NULL, 0};
+    KrLarge away = {NULL, 0};
+    size_t units = size >> 14;
     kr_kept_wait();
-    for (size_t i = kr_last_count; i > 0; i--) {
-        if (kr_last[i - 1u].size != size) continue;
-        b = kr_last[i - 1u];
-        kr_last_count--;
-        for (; i <= kr_last_count; i++) kr_last[i - 1u] = kr_last[i];
-        break;
-    }
-    while (b.ptr == NULL) {
-        uint32_t need = size > KR_KEPT_BYTES ? UINT32_MAX : (uint32_t)(size >> 14 << 8);
+    do {
+        size_t last = kr_last_find(units);
+        uint32_t need = size > KR_KEPT_BYTES ? UINT32_MAX : (uint32_t)(units << 8);
         uint32_t best = UINT32_MAX;
         uint32_t most = 0;
-        for (size_t i = 0; i < kr_kept_count; i++) {
+        for (size_t i = 0; last != units && i < kr_kept_count; i++) {
             uint32_t k = kr_kept_size[i];
             uint32_t fits = k >= need ? k : UINT32_MAX;
             best = fits < best ? fits : best;
             most = k > most ? k : most;
         }
-        if (best == UINT32_MAX && kr_last_count > 0) {
-            kr_large_settle_all(); /* Together with others, they can be large enough. */
-            continue;
+        size_t other = last > 0 && last < best >> 8 ? last : best >> 8;
+        KrLarge* rest = NULL;
+        for (size_t i = 0; last != units && i < KR_RESTS; i++) {
+            if (kr_rest[i].size < size || kr_rest[i].size >> 14 >= other) continue;
+            rest = &kr_rest[i];
+            other = rest->size >> 14;
         }
-        if (best == UINT32_MAX) best = most;
-        if (kr_kept_count > 0 && kr_kept[best & 255u].size >= least) b = kr_large_cut(best & 255u, size);
+        if (rest != NULL) {
+            b.ptr = rest->ptr;
+            b.size = kr_rest_cut(rest, size);
+        } else if (last > 0 && last == other) {
+            b = (KrLarge){kr_last_out(last), size};
+            away = kr_rest_put((KrLarge){b.ptr + size, (last << 14) - size});
+        } else if (best != UINT32_MAX) {
+            b = kr_large_cut(best & 255u, size);
+        } else if (kr_large_settle_all()) {
+            continue; /* Together with others, they can be large enough. */
+        } else if (kr_kept_count > 0 && kr_kept[most & 255u].size >= least) {
+            b = kr_large_cut(most & 255u, size);
+        }
         break;
-    }
+    } while (true);
     kr_kept_bytes -= b.size;
     kr_unlock(&kr_kept_lock);
+    if (away.ptr != NULL) munmap(away.ptr, away.size);
     return b;
 }
 
@@ -1018,11 +1102,12 @@ static KrLarge kr_large_take(size_t size, size_t least) {
 static size_t kr_large_behind(const uint8_t* end, size_t least, size_t most) {
     size_t got = 0;
     kr_kept_wait();
-    for (;;) {
+    KrLarge* rest = kr_rest_find(end);
+    if (rest != NULL && rest->size >= least) got = kr_rest_cut(rest, most);
+    while (got == 0) {
         size_t i = kr_kept_find(kr_kept_start, kr_page(end));
         if (i < KR_KEPT && kr_kept[i].ptr == end && kr_kept[i].size >= least) got = kr_large_cut(i, most).size;
-        if (got > 0 || kr_last_count == 0) break;
-        kr_large_settle_all();
+        if (got == 0 && !kr_large_settle_all()) break;
     }
     kr_kept_bytes -= got;
     kr_unlock(&kr_kept_lock);
@@ -2539,7 +2624,7 @@ fn main() {
                     std::thread::scope(|s| {
                         let tests = [
                             "order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
-                            "large", "large-last", "large-once", "large-turn", "large-behind", "large-again", "large-zeros",
+                            "large", "large-last", "large-sizes", "large-direct", "large-once", "large-turn", "large-behind", "large-again", "large-zeros",
                         ];
                         for test in tests {
                             s.spawn(move || run(bin, &[test]));
