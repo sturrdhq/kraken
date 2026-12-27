@@ -136,7 +136,7 @@ impl<'a> FnChecker<'a> {
         });
         Diagnostic::error(format!("cannot return a borrow of local variable `{local}`"), expr.span)
             .with_code("return-local-borrow")
-            .with_label(self.vars[id].decl_span, format!("dropped when `{name}` returns"))
+            .with_label(self.vars[id].decl_span, format!("dropped when {name} returns"))
             .with_primary_label(format!("returns a borrow of `{local}`"))
             .with_some_help(owned.or(copy))
     }
