@@ -12116,7 +12116,7 @@ fn main() {
             calls.as_arr().iter().filter_map(name).collect()
         };
         let calls = ask_calls(&mut server, &push, false);
-        assert_eq!(names(&calls, "to"), ["Deque.make_room", "Deque.slot"]);
+        assert_eq!(names(&calls, "to"), ["Deque.make_room", "Deque.slot", "put_in"]);
         // `slot` is private, and called in a file that isn't open.
         let slot = calls.as_arr()[1].get("to").clone();
         let callers = names(&ask_calls(&mut server, &slot, true), "from");

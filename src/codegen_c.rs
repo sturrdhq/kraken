@@ -4,7 +4,7 @@
 //! types (`T?` and recursive enum payloads), stack-safe iterative drop/copy/eq,
 //! fast sized-free allocation, and bounds-check elision.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
@@ -100,6 +100,9 @@ enum Free {
     Byte(u64),
 }
 
+/// The type of the slots in `Deque`, see `bare_slots`.
+const RING_SLOT: &str = "std/collections::RingSlot";
+
 /// Emits a self-contained C11 translation unit from `module` (wrapping integer arithmetic).
 pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
     emit_c_with_overflow(module, registry, false)
@@ -112,7 +115,8 @@ pub fn emit_c_with_overflow(
     registry: &TypeRegistry,
     check_overflow: bool,
 ) -> String {
-    let mut cg = CGenerator::new(module, registry, check_overflow, false);
+    let slots = OnceCell::new();
+    let mut cg = CGenerator::new(module, registry, &slots, check_overflow, false);
     cg.generate();
     cg.out
 }
@@ -124,7 +128,8 @@ pub fn emit_c_tests(
     registry: &TypeRegistry,
     check_overflow: bool,
 ) -> String {
-    let mut cg = CGenerator::new(module, registry, check_overflow, true);
+    let slots = OnceCell::new();
+    let mut cg = CGenerator::new(module, registry, &slots, check_overflow, true);
     cg.generate();
     cg.out
 }
@@ -166,7 +171,8 @@ pub(crate) fn emit_c_sharded(
     runtime_header_prefix: &str,
     tasks_shard_preamble: &str,
 ) -> ShardedC {
-    let mut cg = CGenerator::new(module, registry, check_overflow, test_mode);
+    let slots = OnceCell::new();
+    let mut cg = CGenerator::new(module, registry, &slots, check_overflow, test_mode);
     cg.sharded = true;
     cg.generate_sharded(num_shards, runtime_header_prefix, tasks_shard_preamble)
 }
@@ -661,6 +667,7 @@ impl<'a> CGenerator<'a> {
     fn new(
         module: &'a IrModule,
         registry: &'a TypeRegistry,
+        slots: &'a OnceCell<Vec<IrStruct>>,
         check_overflow: bool,
         test_mode: bool,
     ) -> Self {
@@ -672,7 +679,7 @@ impl<'a> CGenerator<'a> {
         for e in &module.enums {
             enums_by_name.insert(e.name.clone(), e);
         }
-        Self {
+        let mut cg = Self {
             module,
             registry,
             checks: RefCell::default(),
@@ -721,7 +728,12 @@ impl<'a> CGenerator<'a> {
             all_value_types: Vec::new(),
             shown_types: Vec::new(),
             all_value_set: HashSet::new(),
+        };
+        for s in slots.get_or_init(|| cg.bare_slots()) {
+            cg.structs_by_name.insert(s.name.clone(), s);
         }
+        cg.layouts.take();
+        cg
     }
 
     fn all_functions(&self) -> impl Iterator<Item = &'a IrFunction> + use<'a> {
@@ -886,7 +898,8 @@ impl<'a> CGenerator<'a> {
             }
             self.out.push('\n');
             for f in &all_fns {
-                if !self.try_emit_std_runtime_fn(f) {
+                // The other parts of the program can only get copies of small functions that are not in this one.
+                if self.needs_no_system_header(f) || !self.try_emit_std_runtime_fn(f) {
                     user_fns.push(f);
                 }
             }
@@ -2013,6 +2026,89 @@ impl<'a> CGenerator<'a> {
         })
     }
 
+    /// The type `RingSlot[T]` of `Deque` holds a `T?`, and `none` is an empty slot. If `none` has no place in the bytes of
+    /// `T`, it would need more room for that: an `int?` is twice as large as an `int`. But `Deque` knows from its length
+    /// which slots are empty. So such a slot is only a `T` in C, and an empty one has any bytes. A `T` that has to be
+    /// closed is left out, because closing the list goes through all slots.
+    ///
+    /// The bodies of the functions that use the field of a slot are in `emit_slot_fn`.
+    fn bare_slots(&self) -> Vec<IrStruct> {
+        let mut slots = Vec::new();
+        for s in &self.module.structs {
+            let Some((template, args)) = self.registry.instances.get(&s.name) else { continue };
+            let [item] = args.as_slice() else { continue };
+            if template == RING_SLOT && self.layout_of(item).free == 0 && !self.needs_drop(item) {
+                slots.push(IrStruct { name: s.name.clone(), fields: vec![("value".to_string(), item.clone())] });
+            }
+        }
+        slots
+    }
+
+    /// The `T` of this type, if it is a slot of `Deque` that is only a `T` in C.
+    fn bare_slot(&self, ty: &Type) -> Option<&Type> {
+        let Type::Struct(name) = ty else { return None };
+        self.registry.instances.get(name).filter(|(template, _)| template == RING_SLOT)?;
+        let (_, item) = self.structs_by_name.get(name)?.fields.first()?;
+        (*item != self.registry.structs.get(name)?.fields.first()?.1).then_some(item)
+    }
+
+    /// For the function that makes more room in a `Deque`, which is needed so rarely. With its code inside, `push_back` is so
+    /// large that clang makes a call out of it, and that takes more time than adding a value.
+    fn never_inline(&self, name: &str) -> &'static str {
+        let is_double = self.registry.written_from.get(name).is_some_and(|from| from == "std/collections::double");
+        if is_double { "KR_NOINLINE KR_COLD " } else { "" }
+    }
+
+    /// Writes one of the functions in `deque.kr` that use the field of a slot, if this slot is only a `T` in C.
+    fn emit_slot_fn(&mut self, f: &IrFunction, name: &str) -> bool {
+        let result = Self::fn_ret_type(f);
+        let slot = match (name, f.params.first().map(|(_, _, ty)| ty)) {
+            ("put_in" | "take_out" | "look_at" | "look_at_mut", Some(Type::Ref { inner, .. })) => &**inner,
+            ("open_slots", Some(Type::Ref { inner, .. })) => match &**inner {
+                Type::List(item) => &**item,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let is_bare = self.bare_slot(slot).is_some();
+        if !is_bare && name != "put_in" {
+            return false;
+        }
+        let (result_ct, first) = (self.c_type(&result), format!("v{}", f.params[0].0));
+        let body = match name {
+            "put_in" => {
+                let Type::Struct(slot) = slot else { unreachable!() };
+                let ty = &self.structs_by_name[slot].fields[0].1;
+                let (place, value) = (format!("{first}->f_value"), format!("v{}", f.params[1].0));
+                if is_bare {
+                    format!("{place} = {value};")
+                } else if is_nullable_pointer(ty) {
+                    format!("KR_EXPECTS_EMPTY({place} == NULL); {place} = {value};")
+                } else if self.is_opt_boxed(ty) {
+                    return false;
+                } else {
+                    format!("KR_EXPECTS_EMPTY(!{}); {}", self.holds(ty, &place), self.put_some(ty, &place, &value))
+                }
+            }
+            "take_out" => format!(
+                "{result_ct} _taken; {} KR_EMPTIED(&{first}->f_value, 1); return _taken;",
+                self.put_some(&result, "_taken", &format!("{first}->f_value"))
+            ),
+            "look_at" | "look_at_mut" => format!("return &{first}->f_value;"),
+            "open_slots" => {
+                let count = format!("v{}", f.params[1].0);
+                format!(
+                    "if ({first}->cap - {first}->len < {count}) kr_fatal(\"no room for the slots\");
+    KR_EMPTIED({first}->data + {first}->len, {count});
+    {first}->len += {count};"
+                )
+            }
+            _ => unreachable!(),
+        };
+        writeln!(self.out, "{} {{\n    {body}\n}}\n", self.fn_sig_string(f)).unwrap();
+        true
+    }
+
     /// The value of `T` that means `none` in this `T?`: where it is, and what stands there. Without one, or if the `T?`
     /// is a pointer, there is a field `is_some`.
     fn sign_of_none(&self, opt: &Type) -> Option<Layout> {
@@ -3136,14 +3232,29 @@ impl<'a> CGenerator<'a> {
              \x20       l->cap = ncap;\n\
              \x20   }}\n"
         );
+        // For less than 64 bytes, or a few items of one or two bytes, memmove takes up to twice as long as a loop. Without
+        // the empty line of assembly, clang makes a call of memmove from the loop.
+        let few = match self.layout_of(elem).size {
+            0..=3 => 8,
+            size => 64usize.div_ceil(size),
+        };
+        let or_move_few = |start: &str, step: &str| {
+            format!(
+                "if (l->len - 1 - i < {few}u) {{\n\
+                 \x20       for ({start}) {{ {step}; __asm__ volatile(\"\" : : : \"memory\"); }}\n\
+                 \x20   }} else"
+            )
+        };
         let code = match op {
             ListOp::Insert => format!(
                 "void kr_list_{m}_insert({list}* l, size_t i, {ct} val, const KrAt* at) {{\n\
                  \x20   if (i > l->len) kr_panic_oob(i, l->len, at);\n\
                  \x20   kr_list_{m}_push(l, val);\n\
-                 \x20   memmove(&l->data[i] + 1, &l->data[i], (l->len - 1 - i) * sizeof({ct}));\n\
+                 \x20   if (i + 1 == l->len) return;\n\
+                 \x20   {} memmove(&l->data[i] + 1, &l->data[i], (l->len - 1 - i) * sizeof({ct}));\n\
                  \x20   l->data[i] = val;\n\
-                 }}"
+                 }}",
+                or_move_few("size_t k = l->len - 1; k > i; k--", "l->data[k] = l->data[k - 1]")
             ),
             // The item goes to the end first, so `pop` can make the optional.
             ListOp::Remove => format!(
@@ -3151,10 +3262,11 @@ impl<'a> CGenerator<'a> {
                  \x20   {list} none = {{ NULL, 0, 0 }};\n\
                  \x20   if (i >= l->len) return kr_list_{m}_pop(&none);\n\
                  \x20   {ct} val = l->data[i];\n\
-                 \x20   memmove(&l->data[i], &l->data[i] + 1, (l->len - 1 - i) * sizeof({ct}));\n\
+                 \x20   {} memmove(&l->data[i], &l->data[i] + 1, (l->len - 1 - i) * sizeof({ct}));\n\
                  \x20   l->data[l->len - 1] = val;\n\
                  \x20   return kr_list_{m}_pop(l);\n\
-                 }}"
+                 }}",
+                or_move_few("size_t k = i; k + 1 < l->len; k++", "l->data[k] = l->data[k + 1]")
             ),
             ListOp::Append => format!(
                 "void kr_list_{m}_append({list}* l, {list} other) {{\n\
@@ -6021,7 +6133,7 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{ret_ct} {}({plist})", self.linkage(), c_fn_name(&f.name))
+        format!("{}{}{ret_ct} {}({plist})", self.never_inline(&f.name), self.linkage(), c_fn_name(&f.name))
     }
 
     fn fn_decl_sig_string(&self, f: &IrFunction) -> String {
@@ -6035,7 +6147,7 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{ret_ct} {}({plist})", self.decl_linkage(), c_fn_name(&f.name))
+        format!("{}{}{ret_ct} {}({plist})", self.never_inline(&f.name), self.decl_linkage(), c_fn_name(&f.name))
     }
 
     /// The functions in C that this program calls. Each is a small one that calls the real one, see `c_code`.
@@ -8638,19 +8750,23 @@ impl<'a> CGenerator<'a> {
         let mut made = String::new();
         let mut copies = String::new();
         for part in parts {
-            let (id, ty, spec) = match part {
-                IrFormatPart::Text(text) => {
-                    let (literal, len) = (escape_c_str(text), text.len());
-                    fixed += len;
-                    room += len;
-                    write!(writes, "memcpy(at, \"{literal}\", {len}); at += {len}; ").unwrap();
-                    write!(copies, "memcpy(at, \"{literal}\", {len}); at += {len}; ").unwrap();
-                    adds.push(format!("kr_text_add({to}, kr_strview_lit(\"{literal}\", {len}u));"));
-                    continue;
-                }
-                IrFormatPart::Value(id, ty, spec) => (id, ty, *spec),
-                IrFormatPart::Item(..) => unreachable!("an item is added by `emit_show_parts`"),
+            let text = match part {
+                IrFormatPart::Text(text) => Some(text.clone()),
+                IrFormatPart::Value(_, ty, _) | IrFormatPart::Item(_, ty) => shown_by_name(behind_refs(ty)),
             };
+            if let Some(text) = text {
+                let (literal, len) = (escape_c_str(&text), text.len());
+                fixed += len;
+                room += len;
+                write!(writes, "memcpy(at, \"{literal}\", {len}); at += {len}; ").unwrap();
+                write!(copies, "memcpy(at, \"{literal}\", {len}); at += {len}; ").unwrap();
+                adds.push(format!("kr_text_add({to}, kr_strview_lit(\"{literal}\", {len}u));"));
+                continue;
+            }
+            let IrFormatPart::Value(id, ty, spec) = part else {
+                unreachable!("an item is added by `emit_show_parts`");
+            };
+            let spec = *spec;
             let (value, ty) = (value_behind(*id, ty), behind_refs(ty));
             let Some((writer, most)) = Self::format_writer(&value, ty, spec) else {
                 write!(lengths, " + {value}.len").unwrap();
@@ -8958,8 +9074,7 @@ impl<'a> CGenerator<'a> {
             Type::Ref { inner, .. } => {
                 return self.emit_show_expr(&self.behind(ty, &format!("({expr})")), inner, is_inside);
             }
-            Type::Fn(_) => return self.emit_show_text("<fn>"),
-            _ => return self.emit_show_text(&format!("<{}>", crate::names::without_modules(&ty.to_string()))),
+            _ => return self.emit_show_text(&name_in_brackets(ty)),
         };
         writeln!(self.out, "    {call};").unwrap();
     }
@@ -8996,15 +9111,12 @@ impl<'a> CGenerator<'a> {
             Type::StrView => {
                 writeln!(self.out, "    kr_print_strview({expr});").unwrap();
             }
-            Type::Fn(_) => {
-                writeln!(self.out, "    fputs(\"<fn>\", stdout);").unwrap();
-            }
             Type::Ref { inner, .. } => {
                 self.emit_print_expr(&self.behind(ty, &format!("({expr})")), inner);
             }
             _ => {
-                let name = escape_c_str(&crate::names::without_modules(&ty.to_string()));
-                writeln!(self.out, "    fputs(\"<{name}>\", stdout);").unwrap();
+                let name = escape_c_str(&name_in_brackets(ty));
+                writeln!(self.out, "    fputs(\"{name}\", stdout);").unwrap();
             }
         }
     }
@@ -9258,6 +9370,11 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         self.registry.written_from.get(&f.name).map_or(f.name.as_str(), String::as_str)
     }
 
+    /// Whether each part of the program could have this function of the library.
+    fn needs_no_system_header(&self, f: &IrFunction) -> bool {
+        ["std/collections::", "std/json::"].iter().any(|module| self.template_of(f).starts_with(module))
+    }
+
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
     /// `std/net`, `std/sqlite`, and `std/sync` functions. Returns `true` if `f` was handled.
     fn try_emit_std_runtime_fn(&mut self, f: &IrFunction) -> bool {
@@ -9269,6 +9386,10 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         if let Some(call) = in_text_h(template) {
             writeln!(self.out, "{} {{ {call}(v{}, v{}); }}\n", self.fn_sig_string(f), p(0), p(1)).unwrap();
             return true;
+        }
+        if let Some(name) = template.strip_prefix("std/collections::") {
+            let name = name.to_string();
+            return self.emit_slot_fn(f, &name);
         }
         if template == "std/json::take_copy" {
             let body = format!("KrStr made = kr_str_from_view(kr_str_as_view(v{0})); v{0}->len = 0; return made;", p(0));
@@ -11968,6 +12089,24 @@ fn behind_refs(mut ty: &Type) -> &Type {
         ty = inner;
     }
     ty
+}
+
+/// What stands for a value that has nothing to show, such as a function. None for all others. A new kind of type has to
+/// be on one of the two sides, or the compiler ends with "compiler bug" where a text shows it.
+fn shown_by_name(ty: &Type) -> Option<String> {
+    use Type::*;
+    match ty {
+        Int(_) | Float(_) | Bool | Char | Str | StrView | Ref { .. } => None,
+        Struct(_) | Enum(_) | List(_) | Array(..) | Map(..) | Optional(_) => None,
+        Fn(_) | CPtr { .. } | Range(_) | Fallible { .. } | Void | Never | Unknown | Error => Some(name_in_brackets(ty)),
+    }
+}
+
+fn name_in_brackets(ty: &Type) -> String {
+    match ty {
+        Type::Fn(_) => "<fn>".to_string(),
+        _ => format!("<{}>", crate::names::without_modules(&ty.to_string())),
+    }
 }
 
 /// The value of the variable `id`, or the one that it points at.
@@ -15022,6 +15161,132 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     #[test]
     fn equality_run() {
         run_programs(include_str!("../tests/programs/equality_run.txt"), 7);
+    }
+
+    /// The lines at the start of `main`, a value, and whether every way of showing it works. Without that, some ways are
+    /// errors, such as an optional in a text.
+    const KINDS: [(&str, &str, bool); 62] = [
+        ("let x: i8 = 7", "x", true),
+        ("let x: u8 = 7", "x", true),
+        ("let x: i128 = 7", "x", true),
+        ("let x: u128 = 7", "x", true),
+        ("let x: usize = 7", "x", true),
+        ("let x: f32 = 1.5", "x", true),
+        ("", "1.5", true),
+        ("", "'a'", true),
+        ("", "true", true),
+        ("let x = str(\"a\")", "x", true),
+        ("", "\"a\"", true),
+        ("let mut s = str(\"a\")\n let x = &mut s", "x", true),
+        ("", "double", true),
+        ("", "nothing", true),
+        ("", "Own.string", true),
+        ("", "generic[int]", true),
+        ("let x = double", "x", true),
+        ("let g = double\n let x = &g", "x", true),
+        ("let g = double\n let p = &g\n let x = &p", "x", true),
+        ("let mut g = double\n let x = &mut g", "x", true),
+        ("let x = [double]", "x", true),
+        ("let x = [double]", "x[0]", true),
+        ("let x: [fn(int) -> int; 2] = [double, double]", "x", true),
+        ("let x = [\"a\": double]", "x", true),
+        ("let x = Pair(a: double, b: none)", "x", true),
+        ("let x = Pair(a: double, b: none)", "x.a", true),
+        ("let x = Pair(a: double, b: none)", "x.b", false),
+        ("let x: (fn(int) -> int)? = double", "x", false),
+        ("let g: (fn(int) -> int)? = double\n let x = &g", "x", false),
+        ("let x: (fn(int) -> int)? = double", "(x else double)", true),
+        ("let l: [u8] = [0u8]\n let x = getenv(&l) else { return }", "x", true),
+        ("let l: [u8] = [0u8]\n let p = getenv(&l) else { return }\n let x = &p", "x", true),
+        ("let l: [u8] = [0u8]\n let p = getenv(&l) else { return }\n let x = [p]", "x", true),
+        ("let l: [u8] = [0u8]\n let x = getenv(&l)", "x", false),
+        ("let x: int? = 1", "x", false),
+        ("let x: int?? = 1", "x", false),
+        ("", "none", false),
+        ("", "fails_with()", false),
+        ("", "nothing()", false),
+        ("", "0..3", false),
+        ("", "[]", false),
+        ("", "[:]", false),
+        ("", "return", false),
+        ("", "Color.Mixed", false),
+        ("", "Own", false),
+        ("", "print", false),
+        ("", "sync", false),
+        ("let x = [1, 2]", "x", true),
+        ("let l = [1, 2]\n let x = l[..]", "x", true),
+        ("let x: [int; 0] = []", "x", true),
+        ("let x: [int?] = [1, none]", "x", true),
+        ("let x = [1: [\"a\": [1]]]", "x", true),
+        ("let x = Own(n: 1)", "x", true),
+        ("let o = Own(n: 1)\n let x = &o", "x", true),
+        ("let x = Color.Mixed(1, str(\"a\"))", "x", true),
+        ("let x = Color.Red", "x", true),
+        ("let x = Empty()", "x", true),
+        ("let x = sync.mutex(1)", "x", true),
+        ("let x = sync.mutex(double)", "x", true),
+        ("let x = sync.shared(double)", "x", true),
+        ("let x = sync.channel[fn(int) -> int](1)", "x", true),
+        ("let mut x: collections.Deque[fn(int) -> int] = collections.Deque.new()\n x.push_back(double)", "x", true),
+    ];
+
+    /// Every kind of type in every way to show it. Either it works, or it is an error in the program. The compiler itself
+    /// never ends with a panic.
+    #[test]
+    fn every_type_can_be_shown_or_is_an_error() {
+        const START: &str = "extern \"C\" from \"stdlib.h\" { fn getenv(name: *u8) -> *mut u8? }
+struct Own { n: int }
+impl Debug for Own { fn string(&self) -> str { return f\"own {self.n}\" } }
+enum Color { Red, Mixed(r: int, name: str) }
+struct Pair[T] { a: T, b: T? }
+struct Empty {}
+fn double(n: int) -> int { return n * 2 }
+fn nothing() {}
+fn fails_with() -> int fails str { fail str(\"no\") }
+fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
+";
+        const LIBRARY: &str = "import \"std/sync\"\nimport \"std/collections\"\n";
+        let good = [
+            "print(X, X)",
+            "print(f\"{X}\")",
+            "print(1, f\"a{X}b{X}\", 2)",
+            "print(f\"{X}\".len())",
+            "print((X).string())",
+            "let mut t = str(\"t\")\n t.push_str(f\"-{X}\")",
+            "print(f\"{[1]}{X}\")",
+        ];
+        let others = ["print(f\"{X:.2}\")", "print(f\"{X:05}\")", "print(f\"{X:x}\")", "print([X])", "generic(X)"];
+        // True if there is no error in it.
+        let make = |before: &str, ways: &str| {
+            // Only a few need the library, and reading it takes most of the time.
+            let needs_library = ["sync", "collections"].iter().any(|name| before.contains(name) || ways.contains(name));
+            let library = if needs_library { LIBRARY } else { "" };
+            let src = format!("--- main.kr\n{library}{START}fn main() {{\n {before}\n {ways}\n}}\n");
+            let made = std::panic::catch_unwind(|| {
+                let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+                if errors.is_empty() {
+                    let module = ir::lower(&program, &registry);
+                    ir::verify(&module).unwrap_or_else(|e| panic!("{e:?}"));
+                    emit_c(&module, &registry);
+                }
+                errors.is_empty()
+            });
+            made.unwrap_or_else(|_| panic!("the compiler ends with a panic:\n{src}"))
+        };
+        let try_all = |&(before, value, works): &(&str, &str, bool)| {
+            let with = |way: &str| way.replace('X', value);
+            if works {
+                assert!(make(before, &good.map(with).join("\n ")), "this has to work: {before} {value}");
+            } else {
+                good.iter().for_each(|way| _ = make(before, &with(way)));
+            }
+            others.iter().for_each(|way| _ = make(before, &with(way)));
+        };
+        std::thread::scope(|s| {
+            for part in KINDS.chunks(KINDS.len().div_ceil(4)) {
+                s.spawn(move || part.iter().for_each(try_all));
+            }
+        });
     }
 
     /// An own `string` of a type gives back all memory that it takes, also after a crash.
