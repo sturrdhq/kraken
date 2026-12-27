@@ -12,6 +12,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
 - **`std/random`**: random numbers for games, tests and simulations. `random.int(1, 6)`, `random.float()`, `random.bool()`, `random.shuffle(&mut cards)`, `random.shuffled([1, 2, 3])` and `random.pick(&words)`. `Random.with_seed(42)` has the same functions and gives the same numbers in each run, on every computer, for tests. A new version of Kraken can give other ones for the same seed. Keys and passwords still need `os.random_bytes`.
 - Two modules can each have a function with the name of a built-in type, such as `int`. Before, that was an error, and one of them could be called without its module.
+- In programs with 60 and more functions, small functions that call other small functions are now as fast as in a small program, if at most five are inside each other. Before, three were the limit.
 
 ## 0.3.0
 
