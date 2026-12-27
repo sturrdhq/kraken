@@ -108,3 +108,172 @@ fn text[T: Debug](x: &T) { helper(x) }
 
 fn main() { text(&Own(n: 1)) }
 //> main.kr:10:13 `helper` uses the own `string` of `Own`, not the one of `Debug`
+
+=== a_string_that_needs_more_than_the_limit_says
+--- main.kr
+trait Named { fn name(&self) -> str }
+
+struct Dog { n: int
+
+    fn bark(&self) -> int { return self.n }
+}
+
+impl Named for Dog { fn name(&self) -> str { return str("dog") } }
+
+struct Pair[A] { a: A
+
+    fn equals(&self, other: &Pair[A]) -> bool { return self.a.bark() == other.a.bark() }
+}
+
+struct Shown[A] { a: A }
+
+impl Debug for Shown[A] {
+    fn string(&self) -> str { return f"{self.a.bark()}" }
+}
+
+fn same[T: Named](x: &Pair[T], y: &Pair[T]) -> bool { return *x == *y }
+
+fn shows[T: Named](x: &Shown[T]) { print(x) }
+
+fn text[T: Named](x: &Shown[T]) -> usize { return f"{[x]}".len() }
+
+fn by_hand[T: Named](x: &Shown[T]) -> str { return x.string() }
+
+fn by_trait[T: Debug](x: &T) -> str { return x.string() }
+
+fn calls[T: Named](x: &Shown[T]) -> str { return by_trait(x) }
+
+fn main() {
+    print(same(&Pair(a: Dog(n: 7)), &Pair(a: Dog(n: 7))))
+    let x = Shown(a: Dog(n: 7))
+    shows(&x)
+    print(text(&x), by_hand(&x), calls(&x))
+}
+//> main.kr:21:62 `Pair.equals` uses `bark`, which `Named` doesn't have
+//> main.kr:23:42 `Shown.string` uses `bark`, which `Named` doesn't have
+//> main.kr:25:54 `Shown.string` uses `bark`, which `Named` doesn't have
+//> main.kr:27:54 `Shown.string` uses `bark`, which `Named` doesn't have
+//> main.kr:31:50 `Shown.string` uses `bark`, which `Named` doesn't have
+
+=== an_own_name_in_an_equals
+--- main.kr
+trait Named { fn name(&self) -> str }
+
+struct Dog { n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog { fn name(&self) -> str { return str("dog") } }
+
+fn helper[U](x: &U) { print(x.name()) }
+
+struct Pair[A] { a: A
+
+    fn equals(&self, other: &Pair[A]) -> bool {
+        helper(&self.a)
+        return true
+    }
+}
+
+struct Shown[A] { a: A }
+
+impl Debug for Shown[A] {
+    fn string(&self) -> str {
+        helper(&self.a)
+        return str("shown")
+    }
+}
+
+fn same[T: Named](x: &Pair[T], y: &Pair[T]) -> bool { return *x == *y }
+
+fn shows[T: Named](x: &Shown[T]) { print(x) }
+
+fn text[T: Named](x: &Shown[T]) -> usize { return f"{[x]}".len() }
+
+fn main() {
+    print(same(&Pair(a: Dog(n: 7)), &Pair(a: Dog(n: 7))))
+}
+//> main.kr:36:11 `helper` uses the own `name` of `Dog`, not the one of `Named`
+
+=== an_own_name_in_a_string
+--- main.kr
+trait Named { fn name(&self) -> str }
+
+struct Dog { n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog { fn name(&self) -> str { return str("dog") } }
+
+fn helper[U](x: &U) { print(x.name()) }
+
+struct Pair[A] { a: A
+
+    fn equals(&self, other: &Pair[A]) -> bool {
+        helper(&self.a)
+        return true
+    }
+}
+
+struct Shown[A] { a: A }
+
+impl Debug for Shown[A] {
+    fn string(&self) -> str {
+        helper(&self.a)
+        return str("shown")
+    }
+}
+
+fn same[T: Named](x: &Pair[T], y: &Pair[T]) -> bool { return *x == *y }
+
+fn shows[T: Named](x: &Shown[T]) { print(x) }
+
+fn text[T: Named](x: &Shown[T]) -> usize { return f"{[x]}".len() }
+
+fn main() {
+    shows(&Shown(a: Dog(n: 7)))
+}
+//> main.kr:36:5 `helper` uses the own `name` of `Dog`, not the one of `Named`
+
+=== an_own_name_in_an_f_text
+--- main.kr
+trait Named { fn name(&self) -> str }
+
+struct Dog { n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog { fn name(&self) -> str { return str("dog") } }
+
+fn helper[U](x: &U) { print(x.name()) }
+
+struct Pair[A] { a: A
+
+    fn equals(&self, other: &Pair[A]) -> bool {
+        helper(&self.a)
+        return true
+    }
+}
+
+struct Shown[A] { a: A }
+
+impl Debug for Shown[A] {
+    fn string(&self) -> str {
+        helper(&self.a)
+        return str("shown")
+    }
+}
+
+fn same[T: Named](x: &Pair[T], y: &Pair[T]) -> bool { return *x == *y }
+
+fn shows[T: Named](x: &Shown[T]) { print(x) }
+
+fn text[T: Named](x: &Shown[T]) -> usize { return f"{[x]}".len() }
+
+fn main() {
+    print(text(&Shown(a: Dog(n: 7))))
+}
+//> main.kr:36:11 `helper` uses the own `name` of `Dog`, not the one of `Named`
