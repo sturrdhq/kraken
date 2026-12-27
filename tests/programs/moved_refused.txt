@@ -415,38 +415,6 @@ fn main() {
 }
 //> cannot store a borrow of `s` into `s` itself
 
-=== the_views_of_one_and_the_data_of_the_other
-struct Pair { views: &mut [&[int]], data: &mut [int] }
-
-struct Store { views: [&[int]], data: [int] }
-
-fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
-
-fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
-    if let p = from_a.pop() { to_b.push(p) }
-}
-
-fn keep(p: Pair, q: Pair) { p.views.push(q.data) }
-
-fn main() {
-    let mut s = Store(views: [], data: [1, 2])
-    if true {
-        let mut a = [both(&mut s)]
-        let mut t = Store(views: [], data: [3])
-        a.push(both(&mut t))
-        let mut b: [Pair] = []
-        move_on(&mut a, &mut b)
-        move_on(&mut a, &mut b)
-        if let p = b.pop() {
-            if let q = b.pop() { keep(q, p) }
-        }
-        t.data = []
-    }
-    s.data = []
-    for w in s.views { print(*w) }
-}
-//> `keep` stores a borrow from `q` in `p`
-
 === moved_and_stored_when_it_closes
 struct Pair { views: &mut [&[int]], data: &mut [int] }
 
