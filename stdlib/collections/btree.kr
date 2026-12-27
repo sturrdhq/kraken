@@ -443,14 +443,15 @@ struct Node[K, V] {
     /// Splits a kid in two, and puts the key from its middle between them.
     fn split_kid(&mut self, i: usize) { self.split_kid_at(i, self.kids[i].keys.len() / 2) }
 
-    /// Splits a leaf after a key was added at `added`. If keys come in order, the next ones all go to the same side. So
-    /// the other side gets as many as it may have, because it would stay as it is.
+    /// Splits a leaf after a key was added at `added`. If keys come in order, the next ones all go to the same side, and
+    /// the other side stays as it is. So that one gets more than half of the keys. In falling order it gets `half_room`
+    /// of them, so it has no empty room.
     fn split_leaf(&mut self, i: usize, added: usize) {
         let len = self.kids[i].keys.len()
         if added + 1 == len && i + 1 == self.kids.len() {
             self.split_kid_at(i, len - 1 - least_keys())
         } else if added == 0 && i == 0 {
-            self.split_kid_at(i, least_keys())
+            self.split_kid_at(i, len - 1 - half_room())
         } else {
             self.split_kid(i)
         }
@@ -481,9 +482,8 @@ struct Node[K, V] {
 /// Takes out all values from a position on, in the same order.
 fn take_from[T](list: &mut [T], start: usize) -> [T] {
     let mut out: [T] = []
-    // More than half of a node goes to the one that stays as it is. The other one gets its full room at once.
     let count = list.len() - start
-    out.reserve(count * 2 > list.len() ? count : most_keys() + 2)
+    out.reserve(count > half_room() ? count : half_room())
     while list.len() > start { out.push(list.pop() else { break }) }
     out.reverse()
     return out
@@ -509,3 +509,6 @@ fn search_any[K](keys: &[K], key: &K) -> usize {
 fn most_keys() -> usize { return 62 }
 
 fn least_keys() -> usize { return 20 }
+
+/// The room for keys in a new node. If it needs more, the list doubles it, and that is enough for `most_keys` and one more.
+fn half_room() -> usize { return 32 }

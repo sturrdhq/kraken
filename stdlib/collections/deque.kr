@@ -89,9 +89,13 @@ pub struct Deque[T] {
     fn equals(&self, other: &Deque[T]) -> bool {
         if self.count != other.count { return false }
         for i in 0..self.count {
+            let a = look_at(&self.slots[(self.head + i) & (self.slots.len() - 1)]) else {
+                return false
+            }
+            let b = look_at(&other.slots[(other.head + i) & (other.slots.len() - 1)]) else {
+                return false
+            }
             // `==` on two references would compare their addresses.
-            let a = self.get(i) else { return false }
-            let b = other.get(i) else { return false }
             if *a != *b { return false }
         }
         return true

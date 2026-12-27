@@ -94,3 +94,60 @@ fn a_slot_is_as_large_as_its_value() {
     fs::write(dir.join("main.c"), c).unwrap();
     clang(dir, &["-fsyntax-only", "main.c"]);
 }
+
+/// Without a copy of the small functions for a slot, each part of a large program would really call them, and `==` on two
+/// queues was twice as slow.
+#[test]
+fn each_part_of_a_program_has_the_functions_for_a_slot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = &TempDir::new("parts").0;
+    // So many functions are compiled in parts. The ones that need the system are in one part, and with them were the
+    // functions for a slot.
+    let mut program = "\
+import \"std/os\"
+import { Deque } from \"std/collections\"
+fn main() {
+    let mut a: Deque[int] = Deque.new()
+    for i in 0..os.args().len() + 2 { a.push_back(i as int); a.push_front(1) }
+    a.pop_back()
+    let first = a.get_mut(0) else { return }
+    *first = f0(5)
+    print(a == a.copy(), a.pop_front())
+}
+"
+    .to_string();
+    program.extend((0..70).map(|i| format!("fn f{i}(n: int) -> int {{ return n + {i} }}\n")));
+    fs::write(dir.join("main.kr"), program).unwrap();
+    // A `clang` that keeps the C files, which are gone after the build.
+    let (bin, parts) = (dir.join("bin"), dir.join("parts"));
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&parts).unwrap();
+    let script = "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *.c) cp \"$a\" \"$PARTS\";; esac; done\nPATH=\"${PATH#*:}\"\nexec clang \"$@\"\n";
+    fs::write(bin.join("clang"), script).unwrap();
+    fs::set_permissions(bin.join("clang"), fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kraken"))
+        .args(["build", "--release", "main.kr", "-o", "program"])
+        .current_dir(dir)
+        .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+        .env("PARTS", &parts)
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let out = Command::new(dir.join("program")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "true 5\n");
+
+    for function in ["put__in", "take__out", "look__at", "look__at__mut"] {
+        let name = format!("kr_g_std_Fcollections_K_K{function}_Li64_R(");
+        let uses: Vec<String> = fs::read_dir(&parts)
+            .unwrap()
+            .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+            .filter(|c| c.contains(&name))
+            .collect();
+        assert!(!uses.is_empty(), "{function}");
+        let has_it = |c: &String| c.lines().any(|line| line.contains(&name) && line.contains(") {") && !line.starts_with(' '));
+        assert!(uses.iter().all(has_it), "{function}");
+    }
+}
