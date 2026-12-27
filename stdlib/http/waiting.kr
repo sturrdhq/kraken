@@ -91,6 +91,9 @@ struct Waiting {
 
     /// Drops silent ones until there is room for so many bytes. Returns whether there is. If it isn't enough with all of
     /// them, nobody loses anything.
+    ///
+    /// All others wait for the lock meanwhile. But each silent one makes room for at least `SMALL_BYTES`, so this never asks
+    /// more of them than fit into `size`, and those who have read are asked only once in 2 seconds.
     fn make_room(&mut self, size: usize, now: int, dropped: &mut [Load]) -> bool {
         if self.has_room(size) { return true }
         // The next one in each group, and what the groups and all together would need if those in `found` were gone.

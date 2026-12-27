@@ -1231,7 +1231,7 @@ fn main() {
 
 ### Who loses something when the web server is full (`std/http`)
 
-Answers that visitors read too slowly wait in memory, up to `max_waiting_bytes` for all together. If a new one needs room, somebody who has shown no progress loses theirs, and their connection ends. If nobody can lose something, the new one gets a `503`.
+Answers that visitors read too slowly wait in memory, up to `max_waiting_bytes` for all together. If a new one needs room, somebody who has shown no progress loses theirs, and their connection ends. If that isn't enough, nobody loses anything, and the new one gets a `503`.
 
 The server can't see for sure who reads. The system reports only in steps of up to 1 to 2 MB that there is room for more, so somebody with 40 KB/s can look silent for more than 20 seconds. So before somebody loses an answer, the server asks the system how much of it has arrived (`TcpStream.sending` in `std/net`). If that is 64 KB more than at the last look, their time starts again. This is one question for each visitor who would lose something, and only while the memory is full. It also comes in steps, of up to 100 KB on Linux and 260 KB on a Mac, so somebody who reads much more slowly can still look silent for 10 seconds. The rule therefore looks at sizes too. What waits is in 16 groups, each for sizes up to twice as large as the one before. For a new answer:
 
