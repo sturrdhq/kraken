@@ -933,7 +933,7 @@ fn main() {
 //>    |     ^^^^^^^^^^^^^^^^ called here
 //>  6 |     let mut b = [User(age: 2)]
 //>  7 |     collections.sort(&mut b)
-//>    |     ---------------- here too
+//>    |     ^^^^^^^^^^^^^^^^ here too
 //>    |
 //>   ::: <std>/collections/sort.kr:16:23
 //>    |
@@ -966,23 +966,23 @@ fn main() {
 //>   5 |     let x0 = is_sorted(&a)
 //>     |              ^^^^^^^^^ called here
 //>   6 |     let x1 = is_sorted(&a)
-//>     |              --------- here too
+//>     |              ^^^^^^^^^ here too
 //>   7 |     let x2 = is_sorted(&a)
-//>     |              --------- here too
+//>     |              ^^^^^^^^^ here too
 //>   8 |     let x3 = is_sorted(&a)
-//>     |              --------- here too
+//>     |              ^^^^^^^^^ here too
 //>   9 |     let x4 = is_sorted(&a)
-//>     |              --------- here too
+//>     |              ^^^^^^^^^ here too
 //>  10 |     let x5 = is_sorted(&a)
-//>     |              --------- here too
+//>     |              ^^^^^^^^^ here too
 //>  11 |     let x6 = is_sorted(&a)
-//>     |              --------- here too
+//>     |              ^^^^^^^^^ here too
 //>  12 |     let x7 = is_sorted(&a)
-//>     |              --------- here too
+//>     |              ^^^^^^^^^ here too
 //>  13 |     let x8 = is_sorted(&a)
-//>     |              --------- here too
+//>     |              ^^^^^^^^^ here too
 //>  14 |     let x9 = is_sorted(&a)
-//>     |              --------- here too
+//>     |              ^^^^^^^^^ here too
 //>     |
 //>    ::: <std>/collections/sort.kr:135:50
 //>     |
@@ -990,6 +990,7 @@ fn main() {
 //>     |                                                  ------- needed here
 //>     = note: 2 more calls lead to this as well
 //>     = note: in `std/collections.goes_before[User]` (`T` is `User`)
+//>     = help: only numbers, `char` and text have an order
 
 === two types that are written out together
 import "std/sync"
@@ -2060,3 +2061,168 @@ fn main() {
 //> 9 |     word(&mut "abc")
 //>   |          ^^^^^^^^^^
 //>   = help: write `let mut value = "abc"` first, and then `&mut value`, or let `word` take the value itself: `t: &str`
+
+=== a mistake in the library, through generic functions of the user
+import { sort } from "std/collections"
+struct User { age: int }
+fn order[T](xs: &mut [T]) { sort(xs) }
+fn twice[T](xs: &mut [T]) {
+    order(xs)
+    order(xs)
+}
+fn main() {
+    let mut a = [User(age: 1)]
+    order(&mut a)
+    twice(&mut a)
+}
+//> error: cannot compare `User` and `User` with `<`
+//>   --> main.kr:10:5
+//>    |
+//>  3 | fn order[T](xs: &mut [T]) { sort(xs) }
+//>    |                             ---- through this call
+//> ...
+//> 10 |     order(&mut a)
+//>    |     ^^^^^ called here
+//> 11 |     twice(&mut a)
+//>    |     ^^^^^ here too
+//>    |
+//>   ::: <std>/collections/sort.kr:16:23
+//>    |
+//> 16 |     while i < end && !(values[i] < values[i - 1]) { i += 1 }
+//>    |                       --------------------------- needed here
+//>    = note: in `std/collections.sort[User]` (`T` is `User`)
+//>    = help: `sort_by` takes a function that says which of two comes first
+
+=== a key of a BTreeMap without an order
+import { BTreeMap } from "std/collections"
+struct Point { x: int, y: int }
+fn main() {
+    let mut m: BTreeMap[Point, int] = BTreeMap.new()
+    m.insert(Point(x: 1, y: 2), 3)
+}
+//> error: cannot compare `Point` and `Point` with `<`
+//>    --> main.kr:5:7
+//>     |
+//>   5 |     m.insert(Point(x: 1, y: 2), 3)
+//>     |       ^^^^^^ called here
+//>     |
+//>    ::: <std>/collections/btree.kr:467:27
+//>     |
+//> 467 |     while i + 8 <= len && keys[i + 7] < *key { i += 8 }
+//>     |                           ------------------ needed here
+//>     = note: in `std/collections.search_ord[Point]` (`K` is `Point`)
+//>     = help: only numbers, `char` and text have an order, so a `BTreeMap` needs one of them as its key
+
+=== a search in items without an order
+import { is_sorted } from "std/collections"
+fn main() { print(is_sorted(&[true, false])) }
+//> error: cannot compare `bool` and `bool` with `<`
+//>    --> main.kr:2:19
+//>     |
+//>   2 | fn main() { print(is_sorted(&[true, false])) }
+//>     |                   ^^^^^^^^^ called here
+//>     |
+//>    ::: <std>/collections/sort.kr:135:50
+//>     |
+//> 135 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
+//>     |                                                  ------- needed here
+//>     = note: in `std/collections.goes_before[bool]` (`T` is `bool`)
+//>     = help: only numbers, `char` and text have an order
+
+=== a new value in a list that has to be changed
+struct Names {
+    list: [str]
+    fn sorted(&mut self) -> &[str] { return self.list[..] }
+}
+fn make() -> Names { return Names(list: [str("a")]) }
+fn main() {
+    let xs = [make().sorted().get(0) else ""]
+    print(xs.len())
+}
+//> error: this value is gone after this statement, but `xs` still needs it
+//>  --> main.kr:7:15
+//>   |
+//> 7 |     let xs = [make().sorted().get(0) else ""]
+//>   |         --    ^^^^^^ no variable keeps it
+//>   |         |
+//>   |         points into it
+//>   = help: keep the value in a variable first:
+//>           let mut value = make()
+//>           let xs = [value.sorted().get(0) else ""]
+
+=== formatted text in the help
+fn name(t: &mut str) { t.push('x') }
+fn main() {
+    let n = 12; let f = 1.5
+    name(&mut f"a {n}")
+    let v = f"{n:04} and {f:.2}".trim()
+    print(v)
+    name(&mut f"{{{n}}}")
+}
+//> error: cannot take `&mut` of a temporary value
+//>  --> main.kr:4:10
+//>   |
+//> 4 |     name(&mut f"a {n}")
+//>   |          ^^^^^^^^^^^^^
+//>   = help: write `let mut text = f"a {n}"` first, and then `&mut text`, or let `name` take the value itself: `t: str`
+//>
+//> error: this value is gone after this statement, but `v` still needs it
+//>  --> main.kr:5:13
+//>   |
+//> 5 |     let v = f"{n:04} and {f:.2}".trim()
+//>   |         -   ^^^^^^^^^^^^^^^^^^^^ no variable keeps it
+//>   |         |
+//>   |         points into it
+//>   = help: keep the value in a variable first:
+//>           let text = f"{n:04} and {f:.2}"
+//>           let v = text.trim()
+//>
+//> error: cannot take `&mut` of a temporary value
+//>  --> main.kr:7:10
+//>   |
+//> 7 |     name(&mut f"{{{n}}}")
+//>   |          ^^^^^^^^^^^^^^^
+//>   = help: write `let mut text = f".."` first, and then `&mut text`, or let `name` take the value itself: `t: str`
+
+=== one error for a value that moved before a loop and in it
+fn eat(s: str) { print(s) }
+fn main() {
+    let mut s = str("a")
+    eat(s)
+    let mut first = true
+    while true {
+        if first {
+            let t = s
+            print(t)
+            s = str("b")
+        }
+        first = false
+    }
+}
+//> error: `s` was already moved
+//>  --> main.kr:8:21
+//>   |
+//> 4 |     eat(s)
+//>   |         - moved here
+//> ...
+//> 8 |             let t = s
+//>   |                     ^ used here after move
+//>   = help: borrow it with `&s`, or copy it with `s.copy()`
+
+=== reserve while a pointer is in use
+fn main() {
+    let mut xs = [1, 2]
+    let p = &xs
+    xs.reserve(10)
+    print(p.len())
+}
+//> error: cannot reserve room in `xs` while it is borrowed
+//>  --> main.kr:4:5
+//>   |
+//> 3 |     let p = &xs
+//>   |             --- borrow starts here
+//> 4 |     xs.reserve(10)
+//>   |     ^^^^^^^^^^^^^^ modified here
+//> 5 |     print(p.len())
+//>   |           - borrow is still used here
+//>   = help: finish using `p` before calling `xs.reserve`

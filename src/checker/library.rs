@@ -11,6 +11,9 @@ use crate::span::{Label, LabelStyle};
 /// How many calls one error shows. The rest is only counted.
 const MAX_SHOWN: usize = 10;
 
+/// How many calls in the user's own generic functions one error shows.
+const MAX_THROUGH: usize = 3;
+
 /// The code of a comparison with types that have no order.
 const NO_ORDER: &str = "cannot-compare";
 
@@ -39,6 +42,8 @@ pub(super) struct Calls {
     by_user: Vec<(Number, Span)>,
     /// The version, and another one that calls it.
     inside: Vec<(Number, Number)>,
+    /// A version in the library, and a call of it in a generic function of the user.
+    by_generic: Vec<(Number, Span)>,
 }
 
 impl Calls {
@@ -58,22 +63,44 @@ impl Calls {
         self.inside.extend(called.into_iter().map(|version| (version, caller)));
     }
 
-    /// Every call of the user that leads to `version`, in the order of the text. Both lists have to be sorted.
-    fn leading_to(&self, version: Number) -> Vec<Span> {
-        let mut found = Vec::new();
+    /// Remembers the calls in a version of the user's own generic function that go into the library.
+    pub(super) fn add_in_generic(&mut self, caller: &str, calls: &[(Span, String)]) {
+        if !is_std(caller) {
+            let into_library = calls.iter().filter(|(_, version)| is_std(version));
+            self.by_generic.extend(into_library.map(|(span, version)| (number(version), *span)));
+        }
+    }
+
+    /// Every call of the user that leads to `version`, in the order of the text. All lists have to be sorted.
+    fn leading_to(&self, version: Number) -> Way {
+        let mut way = Way::default();
         let (mut seen, mut waiting) = (HashSet::from([version]), vec![version]);
         while let Some(at) = waiting.pop() {
-            found.extend(of(&self.by_user, at));
+            way.calls.extend(of(&self.by_user, at));
+            way.through.extend(of(&self.by_generic, at));
             waiting.extend(of(&self.inside, at).filter(|caller| seen.insert(*caller)));
         }
-        found.sort_by_key(|span| span.start);
-        found
+        way.calls.sort_by_key(|span| span.start);
+        way.through.sort_by_key(|span| span.start);
+        way.through.dedup();
+        way
     }
 
     fn sort(&mut self) {
         self.by_user.sort_unstable_by_key(|(version, _)| *version);
         self.inside.sort_unstable();
+        self.by_generic.sort_unstable_by_key(|(version, span)| (*version, span.start));
+        self.by_generic.dedup();
     }
+}
+
+/// How a mistake in the library is reached.
+#[derive(Default, Clone)]
+struct Way {
+    /// The calls in ordinary code of the user.
+    calls: Vec<Span>,
+    /// The calls of the library in the user's own generic functions.
+    through: Vec<Span>,
 }
 
 /// What the sorted list has for `version`.
@@ -101,14 +128,14 @@ impl ProgramChecker<'_> {
         let (theirs, own): (Vec<InVersion>, Vec<InVersion>) = in_versions.into_iter().partition(|v| is_theirs(&v.found));
 
         calls.sort();
-        let mut leading: HashMap<Number, Vec<Span>> = HashMap::new();
-        let mut shown: Vec<(Diagnostic, Vec<Span>)> = Vec::new();
+        let mut leading: HashMap<Number, Way> = HashMap::new();
+        let mut shown: Vec<(Diagnostic, Way)> = Vec::new();
         let mut numbers: HashMap<String, usize> = HashMap::new();
         // One call can give values to other tasks in many places. The first one says enough.
         let mut sending: HashSet<Span> = all.iter().filter(|d| is_about_tasks(d)).map(|d| d.span).collect();
         for InVersion { found, function } in theirs {
             let of_function = |function| leading.entry(function).or_insert_with(|| calls.leading_to(function)).clone();
-            let mut at = function.map(of_function).unwrap_or_default();
+            let Way { calls: mut at, through } = function.map(of_function).unwrap_or_default();
             if at.is_empty() {
                 at.extend(found.origin);
             }
@@ -117,21 +144,23 @@ impl ProgramChecker<'_> {
             }
             match numbers.get(&found.message) {
                 Some(&i) => {
-                    let calls: &mut Vec<Span> = &mut shown[i].1;
-                    at.retain(|call| !calls.contains(call));
-                    calls.extend(at);
+                    let old: &mut Way = &mut shown[i].1;
+                    at.retain(|call| !old.calls.contains(call));
+                    old.calls.extend(at);
+                    old.through.extend(through.into_iter().filter(|call| !old.through.contains(call)).collect::<Vec<_>>());
                 }
                 None if at.is_empty() => {}
                 None => {
                     numbers.insert(found.message.clone(), shown.len());
-                    shown.push((found, at));
+                    shown.push((found, Way { calls: at, through }));
                 }
             }
         }
-        for (found, mut at) in shown {
-            at.sort_by_key(|span| span.start);
-            let help = (found.code == Some(NO_ORDER)).then(|| self.takes_an_order(&calls, &at)).flatten();
-            let found = at_the_calls(found, &at);
+        for (found, mut way) in shown {
+            way.calls.sort_by_key(|span| span.start);
+            let help = (found.code == Some(NO_ORDER)).then(|| self.takes_an_order(&calls, &way));
+            let through = way.through.iter().take(MAX_THROUGH);
+            let found = through.fold(at_the_calls(found, &way.calls), |d, call| d.with_label(*call, "through this call"));
             all.push(if found.help.is_none() { found.with_some_help(help) } else { found });
         }
         for InVersion { found, .. } in own {
@@ -141,14 +170,23 @@ impl ProgramChecker<'_> {
         }
     }
 
-    /// For a call of `sort`: that `sort_by` takes the order from a function.
-    fn takes_an_order(&self, calls: &Calls, at: &[Span]) -> Option<String> {
-        let called = |(version, call): &(Number, Span)| at.contains(call).then_some(*version);
-        let called: HashSet<Number> = calls.by_user.iter().filter_map(called).collect();
+    /// What to do about items without an order. For a call of `sort`: that `sort_by` takes the order from a function.
+    fn takes_an_order(&self, calls: &Calls, way: &Way) -> String {
+        let called = |(version, call): &(Number, Span)| {
+            (way.calls.contains(call) || way.through.contains(call)).then_some(*version)
+        };
+        let called: HashSet<Number> = calls.by_user.iter().chain(&calls.by_generic).filter_map(called).collect();
         let versions = self.registry.written_from.iter().filter(|(version, _)| called.contains(&number(version)));
-        let with_order = versions.map(|(_, template)| format!("{template}_by"));
-        let first = with_order.filter(|name| self.templates.functions.contains_key(name)).min()?;
-        Some(format!("`{}` takes a function that says which of two comes first", short(&first)))
+        let templates: Vec<&String> = versions.map(|(_, template)| template).collect();
+        let with_order = templates.iter().map(|template| format!("{template}_by"));
+        if let Some(first) = with_order.filter(|name| self.templates.functions.contains_key(name)).min() {
+            return format!("`{}` takes a function that says which of two comes first", short(&first));
+        }
+        let have_order = "only numbers, `char` and text have an order";
+        match templates.iter().any(|template| template.starts_with("std/collections::BTreeMap.")) {
+            true => format!("{have_order}, so a `BTreeMap` needs one of them as its key"),
+            false => have_order.to_string(),
+        }
     }
 }
 
@@ -174,5 +212,5 @@ fn at_the_calls(mut d: Diagnostic, calls: &[Span]) -> Diagnostic {
     d.span = calls[0];
     d.origin = Some(calls[0]);
     let d = d.with_primary_label(word.map_or("called here".into(), |label| label.message));
-    calls[1..].iter().take(MAX_SHOWN - 1).fold(d, |d, call| d.with_label(*call, "here too"))
+    calls[1..].iter().take(MAX_SHOWN - 1).fold(d, |d, call| d.with_same_mistake(*call, "here too"))
 }
