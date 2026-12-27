@@ -55,6 +55,21 @@ fn largest(parts: &[Layout]) -> (usize, usize) {
     (parts.iter().map(|part| part.size).max().unwrap_or(0).next_multiple_of(align), align)
 }
 
+/// The type of `head`: the first field of a type with this alignment, which takes `width` bytes, and the gap behind it.
+/// A new value sets both at once, because clang copies a gap that was never set in pieces, which is slow.
+fn head_type(align: usize, width: usize) -> Option<&'static str> {
+    match align {
+        8.. => Some("uint64_t"),
+        4 if width < 4 => Some("uint32_t"),
+        2 => Some("uint16_t"),
+        _ => None,
+    }
+}
+
+/// In C, that the first byte of `head` is the lowest one.
+const HEAD_ORDER: &str =
+    "_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, \"the first field is the first byte of head\");";
+
 /// How C knows which case an enum has.
 enum Tag {
     /// A field of this type.
@@ -1876,16 +1891,14 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    /// The type of `head`, the tag together with the gap behind it. A new value sets both at once, because clang copies a
-    /// gap that was never set in pieces, which is slow.
     fn head_of(&self, name: &str) -> Option<&'static str> {
         let Tag::Field(ty) = &*self.tag_of(name) else { return None };
-        match self.layout_of(&Type::Enum(name.to_string())).align {
-            8.. => Some("uint64_t"),
-            4 if *ty == "uint8_t" => Some("uint32_t"),
-            2 => Some("uint16_t"),
-            _ => None,
-        }
+        head_type(self.layout_of(&Type::Enum(name.to_string())).align, if *ty == "uint8_t" { 1 } else { 4 })
+    }
+
+    /// The same for the `is_some` of a `T?` that has one.
+    fn head_of_optional(&self, opt: &Type) -> Option<&'static str> {
+        head_type(self.layout_of(opt).align, 1)
     }
 
     /// The statement that makes `value` have this case. A tag in a field comes before the values of the case, and one
@@ -1937,6 +1950,7 @@ impl<'a> CGenerator<'a> {
     /// The statement that puts `none` into `place`.
     fn put_none(&self, opt: &Type, place: &str) -> String {
         match self.sign_of_none(opt) {
+            None if self.head_of_optional(opt).is_some() => format!("{place}.head = 0;"),
             None => format!("{place}.is_some = false;"),
             Some(sign) => sign.put(place, sign.next),
         }
@@ -1945,9 +1959,16 @@ impl<'a> CGenerator<'a> {
     /// The statement after `place.val` got its value.
     fn has_value(&self, opt: &Type, place: &str) -> String {
         match self.sign_of_none(opt) {
+            None if self.head_of_optional(opt).is_some() => format!("{place}.head = 1;"),
             None => format!("{place}.is_some = true;"),
             Some(_) => format!("KR_ALWAYS({});", self.holds(opt, place)),
         }
+    }
+
+    /// A new `T?` with a field `is_some`: a value if `is_some` is true in C.
+    fn number_or_none(&self, opt: &Type, is_some: &str, value: &str) -> String {
+        let field = if self.head_of_optional(opt).is_some() { "head" } else { "is_some" };
+        format!("({}){{.{field} = {is_some}, .val = {value}}}", self.c_type(opt))
     }
 
     /// The statements that put a value into `place`.
@@ -2060,11 +2081,7 @@ impl<'a> CGenerator<'a> {
                     }
                     writeln!(self.out, "}};").unwrap();
                     if self.head_of(&e.name).is_some() {
-                        writeln!(
-                            self.out,
-                            "_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, \"the tag is the first byte of head\");"
-                        )
-                        .unwrap();
+                        writeln!(self.out, "{HEAD_ORDER}").unwrap();
                     }
                     // If one of these were wrong, a case would write over the place that says which case it is.
                     if let Tag::Inside { large, cases, place, skips } = &*tag && *cases > 1 {
@@ -2101,8 +2118,15 @@ impl<'a> CGenerator<'a> {
             ValueDefKey::Optional(inner) => {
                 let m = self.mangle(inner);
                 let ct = self.c_type(inner);
-                let has_sign = self.sign_of_none(&Type::Optional(Box::new(inner.clone()))).is_some();
-                let flag = if has_sign { "" } else { "bool is_some; " };
+                let opt = Type::Optional(Box::new(inner.clone()));
+                let flag = match (self.sign_of_none(&opt), self.head_of_optional(&opt)) {
+                    (Some(_), _) => String::new(),
+                    (None, Some(head)) => format!("union {{ bool is_some; {head} head; }}; "),
+                    (None, None) => "bool is_some; ".to_string(),
+                };
+                if flag.contains("head") {
+                    writeln!(self.out, "{HEAD_ORDER}").unwrap();
+                }
                 writeln!(
                     self.out,
                     "struct KrOpt_{m} {{ {flag}{ct} val; }};"
@@ -2540,8 +2564,9 @@ impl<'a> CGenerator<'a> {
     /// Writes what `contains` or `index_of` gives. `found` is a call of a function from `emit_find`.
     fn emit_found(&mut self, dst: LocalId, position: bool, found: &str) {
         let code = if position {
-            let ty = self.c_type(&Type::Optional(Box::new(Type::Int(IntType::Usize))));
-            format!("{{ size_t at = {found}; v{dst} = at != SIZE_MAX ? ({ty}){{true, at}} : ({ty}){{false, 0}}; }}")
+            let opt = Type::Optional(Box::new(Type::Int(IntType::Usize)));
+            let (some, none) = (self.number_or_none(&opt, "true", "at"), self.number_or_none(&opt, "false", "0"));
+            format!("{{ size_t at = {found}; v{dst} = at != SIZE_MAX ? {some} : {none}; }}")
         } else {
             format!("v{dst} = {found} != SIZE_MAX;")
         };
@@ -4662,7 +4687,7 @@ impl<'a> CGenerator<'a> {
                         &format!("{indent}    "),
                     );
                     if self.sign_of_none(ty).is_none() {
-                        writeln!(self.out, "{indent}    {dst}.is_some = true;").unwrap();
+                        writeln!(self.out, "{indent}    {}", self.has_value(ty, &dst)).unwrap();
                     }
                     writeln!(self.out, "{indent}}}").unwrap();
                 }
@@ -7060,9 +7085,9 @@ impl<'a> CGenerator<'a> {
             return;
         };
         let opt = op.sig().return_type;
-        let ty = self.c_type(&opt);
         let parsed = |number: &str, name: &str| {
-            format!("{{ {number} n = 0; bool ok = {name}({args}, &n) == KR_PARSE_OK; v{dst} = ({ty}){{ok, n}}; }}")
+            let value = self.number_or_none(&opt, "ok", "n");
+            format!("{{ {number} n = 0; bool ok = {name}({args}, &n) == KR_PARSE_OK; v{dst} = {value}; }}")
         };
         let code = match op {
             TextOp::Contains => format!("v{dst} = kr_text_contains({args});"),
@@ -7075,7 +7100,9 @@ impl<'a> CGenerator<'a> {
             TextOp::ParseInt => parsed("int64_t", "kr_parse_int"),
             TextOp::ParseFloat => parsed("double", "kr_parse_float"),
             TextOp::Find => format!(
-                "{{ size_t at = kr_text_find({args}, 0); v{dst} = at != KR_NOT_FOUND ? ({ty}){{true, at}} : ({ty}){{false, 0}}; }}"
+                "{{ size_t at = kr_text_find({args}, 0); v{dst} = at != KR_NOT_FOUND ? {} : {}; }}",
+                self.number_or_none(&opt, "true", "at"),
+                self.number_or_none(&opt, "false", "0")
             ),
             // The code points from 0xD800 to 0xDFFF are not characters.
             TextOp::CharFrom => format!(
@@ -7083,7 +7110,7 @@ impl<'a> CGenerator<'a> {
                 self.put_some(&opt, &format!("v{dst}"), &args),
                 self.put_none(&opt, &format!("v{dst}"))
             ),
-            TextOp::Bytes => format!("v{dst} = ({ty}){{ {args}.ptr, {args}.len }};"),
+            TextOp::Bytes => format!("v{dst} = ({}){{ {args}.ptr, {args}.len }};", self.c_type(&opt)),
             TextOp::FromUtf8 => format!(
                 "{{ KrStrView text = {{ {args}.data, {args}.len }}; if (kr_utf8_valid(text)) {{ {} }} else {{ {} }} }}",
                 self.put_some(&opt, &format!("v{dst}"), "kr_str_from_view(text)"),
@@ -8105,11 +8132,12 @@ impl<'a> CGenerator<'a> {
                         .unwrap();
                     }
                     IntMathOp::CheckedAdd | IntMathOp::CheckedSub | IntMathOp::CheckedMul => {
-                        let opt_ct = self.c_type(&Type::Optional(Box::new(Type::Int(*ty))));
+                        let opt = Type::Optional(Box::new(Type::Int(*ty)));
+                        let (some, none) = (self.number_or_none(&opt, "true", "_r"), self.number_or_none(&opt, "false", "0"));
                         let ovf = int_overflow_call(*op, *ty, *left, *right);
                         writeln!(
                             self.out,
-                            "    {{ {ct} _r = 0; bool _ovf = {ovf}; v{dst} = _ovf ? ({opt_ct}){{false, 0}} : ({opt_ct}){{true, _r}}; }}"
+                            "    {{ {ct} _r = 0; bool _ovf = {ovf}; v{dst} = _ovf ? {none} : {some}; }}"
                         )
                         .unwrap();
                     }
@@ -9334,18 +9362,20 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
             "std/clock::this_year" => "    return kr_time_to_date(kr_time_now_ms()).year;".to_string(),
             "std/clock::from_date" => format!(
                 "\
-    if (v{0} < 0 || v{0} > 9999 || v{1} < 1 || v{1} > 12 || v{2} < 1 || v{2} > 31) return ({ret_ct}){{ false, 0 }};
-    if (v{3} < 0 || v{3} > 23 || v{4} < 0 || v{4} > 59 || v{5} < 0 || v{5} > 59) return ({ret_ct}){{ false, 0 }};
+    if (v{0} < 0 || v{0} > 9999 || v{1} < 1 || v{1} > 12 || v{2} < 1 || v{2} > 31) return {none};
+    if (v{3} < 0 || v{3} > 23 || v{4} < 0 || v{4} > 59 || v{5} < 0 || v{5} > 59) return {none};
     const KrDate _date = {{ v{0}, (int)v{1}, (int)v{2}, (int)v{3}, (int)v{4}, (int)v{5}, 0, 0 }};
     int64_t _ms = 0;
     const bool _is_date = kr_time_from_date(&_date, &_ms);
-    return ({ret_ct}){{ _is_date, _ms }};",
+    return {date};",
                 p(0),
                 p(1),
                 p(2),
                 p(3),
                 p(4),
-                p(5)
+                p(5),
+                none = self.number_or_none(&f.return_type, "false", "0"),
+                date = self.number_or_none(&f.return_type, "_is_date", "_ms")
             ),
 
             // ---- std/math ----
