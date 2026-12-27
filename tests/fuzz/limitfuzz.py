@@ -31,11 +31,12 @@ struct Shut[T] {
 struct Around[T] { v: &T }
 impl Shape for Around[T] { fn area(&self) -> int { return self.v.area() * 3 } }
 impl Weighed for Around[T] { fn weight(&self) -> int { return self.v.area() * 4 } }
+fn passed[X: Shape](x: &X) { print(x.area()) }
 '''
 USES = {'area': 'print({}.area())', 'weight': 'print({}.weight())', '+': 'print(*{0} + *{0})', '<': 'print(*{0} < *{0})',
         # These use the function `area` too, although nobody writes it here: a value that closes, also in a list, and an `impl` without a limit.
-        'close': 'let s = Shut(v: {})', 'close all': 'let s = [Shut(v: {0}), Shut(v: {0})]', 'around': 'print(Around(v: {}).area())', 'around, weight': 'print(Around(v: {}).weight())'}
-GIVES = {'Shape': {'area', 'close', 'close all', 'around', 'around, weight'}, 'Weighed': {'weight'}}
+        'close': 'let s = Shut(v: {})', 'close all': 'let s = [Shut(v: {0}), Shut(v: {0})]', 'around': 'print(Around(v: {}).area())', 'around, weight': 'print(Around(v: {}).weight())', 'passed on': 'passed(&Around(v: {}))'}
+GIVES = {'Shape': {'area', 'close', 'close all', 'around', 'around, weight', 'passed on'}, 'Weighed': {'weight'}}
 
 
 class Program:
@@ -80,7 +81,7 @@ class Program:
                 if n > k: h(j, (vs[a], vs[b]), n - 1)
             for use, k in self.uses[i]:
                 box, x = vs[k]; area = x * 10 if box else x + 5
-                if use not in ('close', 'close all'): out.append({'area': area, 'weight': x * 100 if box else x + 6, '+': 2 * x, '<': 'false', 'around': area * 3, 'around, weight': area * 4}[use])
+                if use not in ('close', 'close all'): out.append({'area': area, 'weight': x * 100 if box else x + 6, '+': 2 * x, '<': 'false', 'around': area * 3, 'around, weight': area * 4, 'passed on': area * 3}[use])
             out.append(n)
             for use, k in self.uses[i]:
                 box, x = vs[k]; out.extend([x * 10 if box else x + 5] * {'close': 1, 'close all': 2}.get(use, 0))

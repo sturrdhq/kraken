@@ -387,7 +387,8 @@ def check_shifted(out):
 
 
 def check_arms(out):
-    """For armfuzz.py. Half of its programs have an error, and it writes more new arms than there are programs."""
+    """For armfuzz.py. Half of its programs have an error, and it writes more new arms than there are programs.
+    In 80 seeds, such an arm took something out at least 7 times for 100 programs."""
     m = re.search(
         r"^\d+ of (\d+) programs run the same with arms that never run, (\d+) have the same errors; (\d+) such arms, "
         r"(\d+) times they take something out; (\d+) problems$",
@@ -398,7 +399,7 @@ def check_arms(out):
         return ["missing summary line"]
     all_, refused, arms, take, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
-    if refused > all_ * 0.8 or arms < all_ or take < all_ * 0.1 or bad and not problems:
+    if refused > all_ * 0.8 or arms < all_ or take < all_ * 0.04 or bad and not problems:
         problems.append(m.group(0))
     return problems
 
