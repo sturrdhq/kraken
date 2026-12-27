@@ -4,6 +4,9 @@
 use super::*;
 use crate::names::module_of;
 
+/// The code of the errors for a change of a new value that nothing keeps.
+pub(super) const CHANGED_TEMPORARY: &str = "changed-temporary";
+
 impl<'a> FnChecker<'a> {
     /// The error for `let name = value`, where `value` points at something that is gone after the statement.
     pub(super) fn borrowed_temporary(&mut self, name: &Ident, mutable: bool, value: &'a Expr) -> Diagnostic {
@@ -14,7 +17,7 @@ impl<'a> FnChecker<'a> {
                 .with_help("bind the value to a variable with `let` first");
         };
         let word = if mutable { "let mut" } else { "let" };
-        let keeper = self.name_for(new, &name.name);
+        let keeper = self.name_for(new, false, &name.name);
         // Formatted text gives a `&str` by itself where one is wanted. A variable needs the `&`.
         let and = if matches!(new.kind, ExprKind::Format(_)) { "&" } else { "" };
         let lines = new.text_with(None).zip(value.text_with(Some((new.span, &format!("{and}{keeper}")))));
@@ -29,6 +32,54 @@ impl<'a> FnChecker<'a> {
             .with_primary_label("no variable keeps it")
             .with_label(name.span, "points into it")
             .with_help(help)
+    }
+
+    /// What to do instead of changing `expr`, which is a new value or a part of one. `then` says how it goes on once the
+    /// value has a name. `None` if it has one: a part of a list, like `xs[1..]`, can't change either. With `as_str`, a
+    /// `&str` has to become a `str` too.
+    pub(super) fn name_it_first(
+        &mut self,
+        expr: &'a Expr,
+        as_str: bool,
+        then: impl Fn(&str) -> String,
+    ) -> Option<String> {
+        let mut new = expr;
+        while let ExprKind::Field { object, .. } | ExprKind::Index { object, .. } = &new.kind {
+            if new.is_part() {
+                return None;
+            }
+            new = object;
+        }
+        let name = self.name_for(new, as_str, "");
+        Some(match new.text_with(None).zip(expr.text_with(Some((new.span, &name)))) {
+            Some((value, rest)) => {
+                let value = if as_str { format!("str({value})") } else { value };
+                format!("write `let mut {name} = {value}` first, and then {}", then(&rest))
+            }
+            None => "store it in a `let mut` variable first".to_string(),
+        })
+    }
+
+    /// Adds to the last error that the function can take the value itself, if it is about the argument `arg` for `&mut T`.
+    pub(super) fn or_take_the_value(&mut self, sig: &FnSig, param: usize, arg: &Expr) {
+        let (name, ty, _) = &sig.params[param];
+        let (Type::Ref { mutable: true, inner }, ExprKind::Unary { op: UnaryOp::RefMut, expr: new }) = (ty, &arg.kind) else {
+            return;
+        };
+        // A pointer into the value can't go back to the caller if the function has the value.
+        let gives = [Some(&sig.return_type), sig.error_type.as_ref()].into_iter().flatten();
+        if gives.into_iter().any(|ty| self.registry.contains_borrow(ty)) || new.is_part() {
+            return;
+        }
+        if let Some(found) = self.diagnostics.last_mut()
+            && found.code == Some(CHANGED_TEMPORARY)
+            && found.span == arg.span
+            && let Some(help) = &mut found.help
+            && !help.contains(", or let ")
+        {
+            let function = short(&sig.name);
+            *help = format!("{help}, or let `{function}` take the value itself: `{name}: {inner}`");
+        }
     }
 
     /// The part of `expr` that makes the new value which the result of `expr` points at.
@@ -116,8 +167,9 @@ impl<'a> FnChecker<'a> {
     }
 
     /// A free name for a variable that keeps the value of `new`.
-    fn name_for(&mut self, new: &'a Expr, taken: &str) -> String {
+    fn name_for(&mut self, new: &'a Expr, as_str: bool, taken: &str) -> String {
         let by_type = match self.type_of(new).0 {
+            _ if as_str => "text",
             Type::List(_) | Type::Array(..) => "list",
             Type::Map(..) => "map",
             Type::Str => "text",

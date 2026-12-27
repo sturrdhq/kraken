@@ -363,7 +363,7 @@ impl<'a> FnChecker<'a> {
             Change::Assign | Change::Mutate => Diagnostic::error("cannot assign to a temporary value", span),
             Change::Borrow => Diagnostic::error("cannot take `&mut` of a temporary value", span),
         };
-        found.with_code("changed-temporary")
+        found.with_code(CHANGED_TEMPORARY)
     }
 
     /// The error for using the optional `object` before the `none` has been handled.
