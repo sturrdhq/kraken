@@ -1003,9 +1003,12 @@ impl<'r> FromCheck<'r> {
             if !known {
                 continue;
             }
-            let possible = holders
-                .iter()
-                .any(|holder| self.registry.output_can_borrow_from(holder, &ty));
+            // A `T` can point into a field that is behind a pointer, whatever that field is.
+            let is_behind_pointer = !path.fields.is_empty() && matches!(sig.params[param].1, Type::Ref { .. });
+            let possible = holders.iter().any(|holder| {
+                self.registry.output_can_borrow_from(holder, &ty)
+                    || is_behind_pointer && self.registry.mentions_stand_in(holder)
+            });
             if !possible {
                 let refuse = match self.impossible {
                     Impossible::Refuse => true,

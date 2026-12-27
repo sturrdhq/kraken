@@ -11,13 +11,15 @@
 //! accident. The checker reports it.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, is_builtin_function, is_builtin_type};
 use crate::diagnostics::suggest_similar;
-use crate::modules::{LoadedFile, Project};
+use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::span::{Diagnostic, Span};
+use crate::stdlib;
 use crate::types::{FloatType, IntType, REPLACE};
 
 /// Stands in the place of a name that was reported here. The checker says nothing more about it.
@@ -54,6 +56,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
         for item in c_items_in(&file.program) {
             names.add_c_item(file_idx, item);
         }
+        names.add_language_traits();
         for item in &file.program.items {
             // Only tests in the opened file belong to this compilation unit.
             if file_idx > 0 && matches!(item, Item::Test(_)) {
@@ -85,6 +88,9 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
         *text = shown_names(text, |module, name| {
             let is_built_in = module == "__builtin" || module.is_empty() && REPLACE.ends_with(&format!("::{name}"));
             if is_built_in || is_c_name(module) {
+                return Some(name.to_string());
+            }
+            if module == LANGUAGE_MODULE {
                 return Some(name.to_string());
             }
             let found = project.modules.iter().position(|m| m.path == module)?;
@@ -468,6 +474,20 @@ impl Names<'_> {
         }
     }
 
+    /// Adds the traits that every file knows, such as `Debug`. A name that the file has already comes first.
+    fn add_language_traits(&mut self) {
+        let Some(module) = self.project.modules.iter().position(|m| m.path == LANGUAGE_MODULE) else {
+            return;
+        };
+        for name in LANGUAGE_TRAITS {
+            let is_taken = self.items[self.module].contains_key(name) || self.imports.contains_key(name);
+            if let Some(found) = self.items[module].get(name).filter(|_| !is_taken) {
+                let item = Imported::Item(self.full(module, name), *found);
+                self.imports.insert(name.to_string(), (item, found.span));
+            }
+        }
+    }
+
     /// Adds a C function or struct that this file declares.
     fn add_c_item(&mut self, file: usize, item: &Item) {
         let Some((name, declared)) = declared(item) else { return };
@@ -495,6 +515,15 @@ impl Names<'_> {
         let path = &self.project.modules[module].path;
         let text = &name.name;
         match self.items[module].get(text) {
+            // The library has functions that only it can use, such as `show`.
+            Some(found) if path == LANGUAGE_MODULE && found.kind == ItemKind::Fn && !self.is_in_std() => {
+                let message = format!("`{text}` can only be used in the standard library");
+                self.errors.push(
+                    Diagnostic::error(message, name.span)
+                        .with_code("only-in-std")
+                        .with_help("a `string` can give back any text, such as `return f\"{self.x}\"`"),
+                );
+            }
             Some(found) if found.is_pub => return Some((self.full(module, text), *found)),
             Some(found) => {
                 let kind = found.kind.name();
@@ -525,6 +554,19 @@ impl Names<'_> {
             }
         }
         None
+    }
+
+    /// True in the standard library, and in a copy of one of its modules, such as `collections/set.kr` next to a program.
+    /// Somebody can also open such a file itself.
+    fn is_in_std(&self) -> bool {
+        let module = &self.project.modules[self.module];
+        let name = |path: &Path| path.file_name().and_then(|name| name.to_str()).map(String::from);
+        let is_copy = |&file: &usize| {
+            let path = &self.project.files[file].path;
+            let (Some(own), Some(folder)) = (name(path), path.parent().and_then(name)) else { return false };
+            stdlib::has_module(&folder) && stdlib::files(&folder).any(|(known, _)| known == own)
+        };
+        module.path.starts_with("std/") || module.files.iter().all(is_copy)
     }
 
     // --- names ---
@@ -796,6 +838,7 @@ impl Names<'_> {
         let has_it = |file: &&LoadedFile| {
             let mut imports = file.program.imports.iter().zip(&file.imports).filter(|(_, m)| **m == Some(self.module));
             file.module == self.module
+                || self.project.modules[self.module].path == LANGUAGE_MODULE
                 || imports.any(|(import, _)| match &import.kind {
                     ImportKind::Module { .. } => true,
                     ImportKind::Names { names, .. } => names.iter().any(|n| n.name.name == name),
@@ -1367,6 +1410,7 @@ mod tests {
         all.extend(programs(include_str!("../tests/programs/constants_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/traits_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/limits_refused.txt")));
+        all.extend(programs(include_str!("../tests/programs/debug_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/self_refused.txt")));
         assert!(all.len() > 120);
         for (name, src, want) in all {

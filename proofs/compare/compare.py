@@ -1130,7 +1130,7 @@ class Gen:
         if d and g.muts and r.random() < .04: return g.choice()
         if d and g.fns and r.random() < .1: return g.reuse(d)
         if d and g.rich and g.muts and r.random() < .06: return g.taken(d)
-        if d and g.muts and r.random() < .03: return g.left(d)
+        if d and g.muts and r.random() < .06: return g.left(d)
         if d and g.rich and r.random() < .22: return g.open(d)
         if d and g.dics and r.random() < .22: return g.dic(d)
         if d and r.random() < .18: return g.lists(d)

@@ -6147,8 +6147,11 @@ pub(crate) mod tests {
     #[test]
     fn completion_after_a_dot() {
         let main = |body: &str| format!("{TYPES}fn main(u: &User, us: [User]) {{\n{body}\n}}\n");
-        assert_eq!(labels(&main("u.|")), ["name", "age", "copy"]);
-        assert_eq!(labels(&main("u.na|\nprint(1)")), ["name", "age", "copy"]);
+        assert_eq!(labels(&main("u.|")), ["name", "age", "copy", "string"]);
+        assert_eq!(
+            labels(&main("u.na|\nprint(1)")),
+            ["name", "age", "copy", "string"]
+        );
         assert_eq!(labels(&main("let s = Shape.|")), ["Circle", "Dot"]);
         assert!(labels(&main("for x in &us { print(x.|) }")).contains(&"age".to_string()));
         assert!(labels(&main("us.|")).contains(&"push".to_string()));
@@ -6199,9 +6202,9 @@ fn return_it() {}
         let main = |body: &str| format!("{types}fn main(l: &Light) {{\n{body}\n}}\n");
         assert_eq!(labels(&main("let p = Parser.|")), ["new"]);
         assert_eq!(labels(&main("let p = Light.|")), ["first", "On", "Off"]);
-        assert_eq!(labels(&main("l.|")), ["is_on", "copy"]);
+        assert_eq!(labels(&main("l.|")), ["is_on", "copy", "string"]);
         let p = "let mut p = Parser.new(\"abc\")\n";
-        let members = ["text", "pos", "next", "copy"];
+        let members = ["text", "pos", "next", "copy", "string"];
         assert_eq!(labels(&main(&format!("{p}p.|"))), members);
         assert_eq!(labels(&main(&format!("{p}if p.|"))), members);
         assert_eq!(
@@ -6300,10 +6303,14 @@ fn return_it() {}
             "print(f\"{(u.| a {us}\")",
         ] {
             let src = format!("{TYPES}fn main(u: &User, us: [User]) {{\n    {line}\n}}\n");
-            assert_eq!(labels(&src), ["name", "age", "copy"], "{line}");
+            assert_eq!(labels(&src), ["name", "age", "copy", "string"], "{line}");
             // The end of the file can be missing too.
             let end = src.find(line).expect("the line") + line.len();
-            assert_eq!(labels(&src[..end]), ["name", "age", "copy"], "{line}");
+            assert_eq!(
+                labels(&src[..end]),
+                ["name", "age", "copy", "string"],
+                "{line}"
+            );
         }
     }
 
@@ -6323,7 +6330,7 @@ fn return_it() {}
             "let a = if let u = &us[0]; true { u.| } else { 1 }",
         ] {
             let src = program(&line.replacen("||", "&&", 1));
-            assert_eq!(labels(&src), ["name", "age", "copy"], "{line}");
+            assert_eq!(labels(&src), ["name", "age", "copy", "string"], "{line}");
         }
         for (line, is_there) in [
             ("if let user = &us[0]; |", true),
@@ -6359,8 +6366,16 @@ fn return_it() {}
             "if let a = us.get(1) { print(1) } else if let u = us.get(0) { u.| }",
             "let a = if let u = us.get(0) { u.| } else { 1 }",
         ] {
-            let line = if line.contains('|') { line.to_string() } else { format!("{line}|") };
-            assert_eq!(labels(&program(&line)), ["name", "age", "copy"], "{line}");
+            let line = if line.contains('|') {
+                line.to_string()
+            } else {
+                format!("{line}|")
+            };
+            assert_eq!(
+                labels(&program(&line)),
+                ["name", "age", "copy", "string"],
+                "{line}"
+            );
         }
         for (line, is_there) in [
             ("if let user = us.get(0) { u| }", true),
@@ -6390,7 +6405,7 @@ fn return_it() {}
             "u. /* a */ na|",
         ] {
             let src = format!("{TYPES}fn main(u: &User) {{\n    {body}\n}}\n");
-            assert_eq!(labels(&src), ["name", "age", "copy"], "{body}");
+            assert_eq!(labels(&src), ["name", "age", "copy", "string"], "{body}");
         }
         for src in [
             "// The file.\n|",
@@ -8608,7 +8623,7 @@ fn main() {
         const START: &str = "struct User {\n    name: str\n    tags: [str]\n}\n\nfn f(xs: &mut [int], fixed: [int; 3], us: &[User], s: &str, n: usize) {\n    let mut own = [1]\n    ";
         let main = |line: &str| format!("{START}{line}\n}}\n");
         let read = [
-            "len", "is_empty", "contains", "index_of", "get", "slice", "copy",
+            "len", "is_empty", "contains", "index_of", "get", "slice", "copy", "string",
         ];
         for value in [
             "xs[1..]",
@@ -8648,7 +8663,11 @@ fn main() {
             "f(xs[n..2], xs[us[0].|.., xs[n..], fixed",
             "xs[(us[0]).|.. // the start",
         ] {
-            assert_eq!(labels(&main(line)), ["name", "tags", "copy"], "{line}");
+            assert_eq!(
+                labels(&main(line)),
+                ["name", "tags", "copy", "string"],
+                "{line}"
+            );
         }
         for line in ["xs[..|]", "xs[1..|]", "xs[|..]", "xs[n..|"] {
             assert!(labels(&main(line)).contains(&"n".to_string()), "{line}");
@@ -8753,9 +8772,15 @@ fn main() {
             ("Down", &["n", "left"], &["n", "next", "left"]),
         ] {
             let on = |ty: &str| labels(&format!("{DOWN}fn f(x: {ty}) {{\n    x.|\n}}\n"));
-            assert_eq!(on(&format!("&{ty}")), [shared, &["copy"]].concat(), "{ty}");
-            assert_eq!(on(&format!("&mut {ty}")), all, "{ty}");
-            assert_eq!(on(ty), [all, &["copy"]].concat(), "{ty}");
+            // An optional has no text of its own.
+            let string: &[&str] = if ty.contains('?') { &[] } else { &["string"] };
+            assert_eq!(
+                on(&format!("&{ty}")),
+                [shared, &["copy"], string].concat(),
+                "{ty}"
+            );
+            assert_eq!(on(&format!("&mut {ty}")), [all, string].concat(), "{ty}");
+            assert_eq!(on(ty), [all, &["copy"], string].concat(), "{ty}");
         }
         // Everything on the way to the value counts, and what is part of something can't be moved.
         const BAG: &str = "enum Side {\n    Left\n\n    fn turn(self) -> int { return 1 }\n    fn look(&self) -> int { return 1 }\n}\n\nstruct Lock {\n    fn close(self) {}\n    fn bump(&mut self) {}\n    fn look(&self) {}\n}\n\nstruct Bag {\n    lock: Lock\n    locks: [Lock]\n    own: [int: Lock]\n    side: Side\n}\n\nfn lock() -> Lock { return Lock() }\n";
@@ -8781,7 +8806,10 @@ fn main() {
             ("Bag", "x.side", &["turn", "look"]),
         ] {
             let found = labels(&format!("{BAG}\nfn f(x: {ty}) {{\n    {value}.|\n}}\n"));
-            let found: Vec<String> = found.into_iter().filter(|l| l != "copy").collect();
+            let found: Vec<String> = found
+                .into_iter()
+                .filter(|l| l != "copy" && l != "string")
+                .collect();
             assert_eq!(found, want, "{value} with x: {ty}");
         }
         // The compiler says what can be moved out of what.
@@ -8846,7 +8874,10 @@ fn main() {
             ("&[[int]]", "x[0]"),
         ] {
             let found = labels(&format!("fn f(x: {ty}) {{\n    {value}.|\n}}\n"));
-            let found: Vec<String> = found.into_iter().filter(|l| l != "copy").collect();
+            let found: Vec<String> = found
+                .into_iter()
+                .filter(|l| l != "copy" && l != "string")
+                .collect();
             assert_eq!(found, shared, "{value} with x: {ty}");
         }
         // They work through a pointer too.
@@ -9122,10 +9153,28 @@ fn main() {
     }
 
     #[test]
+    fn the_text_of_a_type() {
+        let src = "struct P {\n    x: int\n}\n\nimpl Debug for P {\n    fn string(&self) -> str { return f\"<{self.x}>\" }\n}\n";
+        let main =
+            |body: &str| format!("{src}\nfn main() {{\n    let p = P(x: 1)\n    {body}\n}}\n");
+        assert_eq!(labels(&main("p.|")), ["x", "copy", "string"]);
+        assert!(hover(&main("print(p.str|ing())")).contains("fn P.string(&self) -> str"));
+        assert!(hover(&main("print(5.str|ing())")).contains("string"));
+        assert!(hover(&main("print([1].str|ing())")).contains("string"));
+        let on_trait = src.replace("impl Debug", "impl De|bug");
+        assert!(
+            hover(&on_trait).contains("trait Debug"),
+            "{}",
+            hover(&on_trait)
+        );
+        assert!(labels(&main("print(5.|)")).contains(&"string".to_string()));
+    }
+
+    #[test]
     fn only_shared_pointers_offer_a_copy() {
         let on = |ty: &str| labels(&format!("{TYPES}fn main(u: {ty}) {{\n    u.|\n}}"));
-        assert_eq!(on("&User"), ["name", "age", "copy"]);
-        assert_eq!(on("&mut User"), ["name", "age"]);
+        assert_eq!(on("&User"), ["name", "age", "copy", "string"]);
+        assert_eq!(on("&mut User"), ["name", "age", "string"]);
     }
 
     #[test]
@@ -9422,7 +9471,7 @@ fn main() {
                 "\n}\n",
             ),
         ] {
-            let want = ["name", "age", "copy"];
+            let want = ["name", "age", "copy", "string"];
             let src = format!("{user}\n{function}{text}{after}");
             assert_eq!(labels(&src), want, "{text}");
             // What is below still counts.
@@ -9483,6 +9532,8 @@ fn main() {
             "contains",
             "starts_with",
             "ends_with",
+            "strip_prefix",
+            "strip_suffix",
             "find",
             "split",
             "replace",
@@ -9504,6 +9555,7 @@ fn main() {
             ("&str", "s.replace(from: \"a\", to: \"b\").|", false, true),
         ] {
             let mut found = at(ty, line);
+            assert_eq!(found.pop().as_deref(), Some("string"), "{line}");
             assert_eq!(found.last().is_some_and(|l| l == "copy"), copies, "{line}");
             found.retain(|l| l != "copy");
             let added = found.iter().filter(|l| l.starts_with("push") || *l == "reserve").count();
@@ -9517,7 +9569,7 @@ fn main() {
         assert_eq!(at("&str", "let t = str.from|"), ["from_utf8"]);
         assert_eq!(at("&str", "let c = bool.|"), [""; 0]);
         // A variable can be called `char`.
-        assert_eq!(at("&str", "let char = 'a'\n    char.|"), ["copy"]);
+        assert_eq!(at("&str", "let char = 'a'\n    char.|"), ["copy", "string"]);
 
         let hovered = |line: &str| hover(&format!("fn main(s: &str) {{\n    {line}\n}}\n"));
         for (line, want) in [
@@ -12365,7 +12417,7 @@ fn main() {
         };
         let after = |line: &str| {
             let mut found = labels_in(&mut main(line), "main.kr", (line, ""));
-            found.retain(|label| label != "copy");
+            found.retain(|label| label != "copy" && label != "string");
             found.sort();
             found
         };
@@ -13170,6 +13222,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         all.extend(programs_in(include_str!(
             "../tests/programs/limits_modules_run.txt"
         )));
+        all.extend(programs_in(include_str!("../tests/programs/debug_run.txt")));
         assert!(all.len() > 8);
         all.extend(programs_in(USED_FROM_AFAR));
         let mistakes = |files: &[(String, String)]| -> Vec<String> {
@@ -13241,8 +13294,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                                 let edits = places.map(|at| (at, new.to_string())).collect();
                                 let reply = doc.edits(edits);
                                 let after = after_edits(files, &reply);
-                                // A type always has an `==`, also without its own `equals`.
-                                let is_broken = old == "equals" || !mistakes(&after).is_empty();
+                                // A type always has an `==` and a `string`, also without its own ones.
+                                let is_broken = ["equals", "string"].contains(&old.as_str())
+                                    || !mistakes(&after).is_empty();
                                 assert!(is_broken, "{place}: {e}");
                                 refused.fetch_add(1, Relaxed);
                                 continue;
@@ -14164,10 +14218,10 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
         let shown = |body: &str| labels(&generic(body));
         assert_eq!(shown("Stack[int].|"), ["new"]);
         assert_eq!(shown("Tree[int, str].|"), ["Empty", "Leaf"]);
-        assert_eq!(shown("s.|"), ["items", "push", "map"]);
+        assert_eq!(shown("s.|"), ["items", "push", "map", "string"]);
         assert_eq!(
             shown("s.map[bool](true).|"),
-            ["items", "push", "map", "copy"]
+            ["items", "push", "map", "copy", "string"]
         );
         let inside = GENERIC.replace("self.items.push(item)", "|");
         assert!(labels(&inside).contains(&"T".to_string()));
@@ -15266,8 +15320,12 @@ fn main() {
             (places.len(), commented)
         };
         let found: Vec<(usize, usize)> = thread::scope(|scope| {
+            // Only the library itself can call the functions in the module of the language's traits.
             let parts = library_modules().chunks(5);
-            let parts = parts.map(|part| scope.spawn(|| part.iter().map(work).collect::<Vec<_>>()));
+            let parts = parts.map(|part| {
+                let can_call = |m: &&LibraryModule| m.path != crate::modules::LANGUAGE_MODULE;
+                scope.spawn(move || part.iter().filter(can_call).map(work).collect::<Vec<_>>())
+            });
             let parts: Vec<_> = parts.collect();
             parts
                 .into_iter()
@@ -15521,7 +15579,7 @@ fn main() {
         }
         let body = "let g: fn(&P) -> int = one\n    p.|";
         let found = labels(&format!("{TYPES}fn main(p: P) {{\n    {body}\n}}"));
-        assert_eq!(found, ["text", "size", "copy"]);
+        assert_eq!(found, ["text", "size", "copy", "string"]);
         let field = "struct S {\n    g: fn(&P) -> int\n    h: |\n}";
         let found = labels(&format!("{TYPES}{field}"));
         assert!(found.contains(&"P".to_string()) && !found.contains(&"from".to_string()));

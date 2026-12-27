@@ -637,6 +637,108 @@ fn main() {
 //> 6 6
 //> not a number: x
 
+=== what is left of a text without its start or end, and when over a str
+fn name() -> str { return str("a name long enough for the heap") }
+
+fn kind(m: &mut str) -> int {
+    let n = when m {
+        "show" { 1 }
+        "" { 2 }
+        _ { 3 }
+    }
+    m.push_str("!")
+    return n
+}
+
+struct User { name: str, tags: [str] }
+
+fn main() {
+    let t = str("--name=kraken")
+    let rest = t.strip_prefix("--name=") else { return }
+    print(rest, rest.strip_suffix("ken") else "none")
+    print(t.strip_prefix("x"), t.strip_suffix("x"), t.strip_prefix(""), t.strip_suffix(""))
+    print(
+        "".strip_prefix(""),
+        "".strip_suffix(""),
+        str("").strip_prefix(""),
+        "".strip_prefix("a"),
+        "a".strip_prefix("a"),
+        "a".strip_suffix("a"),
+    )
+    if let v = "żółw".strip_prefix("ż") { print(v) }
+    when name() {
+        "a name long enough for the heap" { print("new value") }
+        _ { print("other") }
+    }
+    let mut u = User(name: str("show"), tags: [str("a"), str("b")])
+    when u.name {
+        "show" { u.name = str("changed inside the arm, long enough") }
+        _ {}
+    }
+    print(u.name)
+    print(kind(&mut u.name))
+    print(u.name)
+    for tag in &u.tags {
+        when tag {
+            "b" { print("b!") }
+            _ { print("not b") }
+        }
+    }
+    when u.tags[1] {
+        "a" | "b" { u.tags.push(str("c")) }
+        _ {}
+    }
+    print(
+        when u.tags[2] {
+            "c" { "is c" }
+            _ { "no" }
+        },
+    )
+    let moved = u.name
+    when moved {
+        "x" { print(1) }
+        _ { print(moved) }
+    }
+}
+//> kraken kra
+//> none none "--name=kraken" "--name=kraken"
+//> "" "" "" none "" ""
+//> ółw
+//> new value
+//> changed inside the arm, long enough
+//> 3
+//> changed inside the arm, long enough!
+//> not b
+//> b!
+//> is c
+//> changed inside the arm, long enough!
+
+=== strip_prefix and strip_suffix borrow only from the text
+fn make() -> str { return str("a") }
+
+fn rest(t: &str) -> &str { return t.strip_prefix("a") else t }
+
+fn main() {
+    let t = str("aaab")
+    let mut left: &str? = none
+    if true {
+        let mut start = str("aa")
+        left = t.strip_prefix(&start)
+        start.push_str("x")
+    }
+    print(left, t.strip_prefix(&make()), make().strip_suffix("a"))
+    print(rest(&t), rest("b"))
+    let mut at: &str = &t
+    while at.len() > 0 {
+        let shorter = at.strip_prefix("a") else { break }
+        at = shorter
+    }
+    print(at)
+}
+//> "ab" "aab" ""
+//> aab b
+//> b
+
 === the number of parts and one part, without a list
 struct Page { text: str, by: str }
 
