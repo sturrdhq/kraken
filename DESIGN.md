@@ -1362,6 +1362,13 @@ An `extern "C"` block declares functions, structs and constants of C. Around the
 - **A macro that is used like a function** can be declared like one, with the types that fit. If there is also a function with that name, Kraken calls the function.
 - **Constants have no value here:** `const SQLITE_BUSY: i32`. It comes from the header in every build, also for a macro and for a value of an `enum`. The type can be a number, `bool` or `&str`, and the build stops if the value doesn't fit. Then it's a constant like any other: it can be an arm of a `when` or a number in an array, and costs nothing at run time. Only the length of an array, `[i32; N]`, and the value of another constant can't use it, because `kraken check` needs those and doesn't read the header.
 - **`struct sqlite3` has no fields here.** Only C knows what is in it, so a program can only have a pointer to it.
+- **A struct with fields** is a value like any other: `struct SDL_FRect { x: f32, y: f32, w: f32, h: f32 }`. A program can make one, read and change its fields, copy it, keep it in a list, and pass it with `&r` or `&mut r`.
+  - The fields can be in any order, and every field has to be there. Their places come from the header in every build, so C and Kraken use the same memory, and nothing is copied. If a name or a type is wrong or a field is missing, the message says what C has.
+  - Only clang 16 or a newer one can say which fields a struct has. With an older one, a struct with fields is an error that says this. Constants, functions and structs without fields work there.
+  - A field can be a number, a `bool`, a C pointer, an array such as `[u8; 16]`, or another struct of C. A pointer always has a `?`, because C can write null. An `enum` is an `i32`, and a `char` is a `u8`. The names can also be words of Kraken, such as `in` and `when`.
+  - Only a pointer that C gave can go into a field, never `&x`: C could use it for longer than the value lives.
+  - Whatever number C writes into a `bool`, it is `true` or `false` when Kraken reads it.
+  - Not possible yet, each with an error that says so: a struct as a parameter or result of a C function without a pointer, a `union`, bit fields, fields at odd places in a packed struct, functions in fields, arrays without a length, arrays of `bool`, and structs that have to start at a multiple of more than 16. A small C function can read those.
 - **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call. For a `&str`, use `c.text`, because C text ends with a zero byte.
 - **Null:** if C gives null for a type without a `?`, that is a panic.
 - **Kraken can't read through a C pointer.** `std/c` copies: `c.read_text(p) -> str?` for text that ends with a zero byte, `c.read_bytes(p, len) -> [u8]`, and `c.text(s) -> [u8]?` for the way to C. Two C pointers are equal if they lead to the same place.
@@ -1381,7 +1388,7 @@ frameworks = ["CoreGraphics"]  # frameworks of macOS
 
 A `.m` file is Objective-C. It is built with ARC and with clang's modules, so clang writes into the object file which frameworks it imports, and the linker takes them from there. `frameworks` is only needed for what a `.c` file or an `extern "C"` block uses. The header that Kraken reads has to be C: Objective-C in it goes between `#ifdef __OBJC__` and `#endif`. `main` always runs in the first thread of the program, also after it has waited for a task, as windows need it. On Linux, building a project with a `.m` file or a framework is an error, and `kraken check` works. C++ and Objective-C++ (`.mm`) aren't supported.
 
-A header can also be in the folder of the Kraken file. Structs of C with fields aren't there yet. A small C file in `sources` can cover them.
+A header can also be in the folder of the Kraken file.
 
 **C can call functions of Kraken.** The parameter gets the type of a function, and clang compares it with the header like everything else:
 
@@ -1407,7 +1414,7 @@ fn main() {
 - **The function can do everything that others can**, also start tasks and wait for them, on a thread that Kraken didn't start as well. A task that waits in there keeps its thread, because C has to go on in the same one. If 256 tasks do that at the same time, the others have to wait, and the program says so.
 - **What Kraken can't check here:** that C really calls a `&fn` only during the call, `longjmp` over a Kraken function, and that a thread of C has enough stack. Where C has a `...`, such as in `curl_easy_setopt`, its header says nothing about the type of the function, so that has to come from the documentation too. Everywhere else, a function that can't be compared is refused. A function for `signal` is refused, because almost nothing is allowed in there.
 
-**How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed. For the constants, clang compiles another small file with one variable for each, and the compiler reads the values from the result. Nothing of that is kept for the next build, because a header can change.
+**How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed. For the constants and the fields of structs, clang compiles another small file with one variable for each constant and struct, and the compiler reads the values and places from the result. The generated C of the program has the fields in the same places, and clang checks that again there. Nothing of that is kept for the next build, because a header can change.
 
 ## 5. Memory Model: Ownership, Borrows, Block-Depth Lifetimes, and Fast Allocation
 

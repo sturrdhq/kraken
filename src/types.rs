@@ -1380,13 +1380,32 @@ pub struct TypeRegistry {
     pub auto_close: HashSet<String>,
     /// The types with an `equals`, by the name they are declared with.
     pub own_equals: HashSet<String>,
-    /// The structs that only C knows.
+    /// The structs of C.
     pub c_structs: HashSet<String>,
+    /// Those of them that have fields in Kraken, and where C has these. `c_code::ask` fills that in, and until then it's
+    /// empty. Of the other structs, a program can only have a pointer.
+    pub c_layouts: HashMap<String, CLayout>,
     /// The functions that are written in C.
     pub c_functions: HashSet<String>,
     /// The types of function values that can be a closure with variables of its own. Such a value has a counter, see
     /// `is_counted`. Each type is here without its `from`.
     pub counted: HashSet<FnType>,
+}
+
+/// Where a struct of C has its fields, as clang says it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CLayout {
+    pub size: usize,
+    pub align: usize,
+    /// In the order of the declaration.
+    pub fields: Vec<CPlace>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CPlace {
+    pub at: usize,
+    pub size: usize,
+    pub align: usize,
 }
 
 /// `trait Shape { ... }`.

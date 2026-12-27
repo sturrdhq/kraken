@@ -18,7 +18,7 @@ use crate::modules::{LoadedFile, Project};
 use crate::names::{c_name, without_modules};
 use crate::parallel_build::clang_not_run;
 use crate::span::{Diagnostic, Span};
-use crate::types::{FloatType, FnSig, IntType, Type, TypeRegistry};
+use crate::types::{CLayout, FloatType, FnSig, IntType, Type, TypeRegistry};
 
 /// The rules for the comparison. They only count after the headers, which can break them.
 const RULES: &[&str] = &[
@@ -50,7 +50,7 @@ pub struct CFile<'a> {
     written: Vec<&'a str>,
     headers: Vec<&'a Ident>,
     pub consts: Vec<CConst<'a>>,
-    structs: Vec<&'a StructDecl>,
+    pub structs: Vec<OneStruct<'a>>,
     functions: Vec<Function<'a>>,
 }
 
@@ -58,6 +58,16 @@ pub struct CConst<'a> {
     pub decl: &'a ConstDecl,
     pub full_name: String,
     pub ty: Type,
+    pub header: &'a Ident,
+}
+
+pub struct OneStruct<'a> {
+    pub decl: &'a StructDecl,
+    pub full_name: String,
+    /// The types of its fields. Without fields, only C knows what is in it.
+    pub fields: &'a [(String, Type, Span)],
+    /// Where C has them. Empty until clang has said it.
+    layout: Option<&'a CLayout>,
     pub header: &'a Ident,
 }
 
@@ -76,6 +86,10 @@ pub enum Place {
     Header,
     Const(usize),
     Struct(usize),
+    /// A struct, and one of its fields.
+    Field(usize, usize),
+    /// A struct with everything that is in it.
+    Whole(usize),
     Function(usize),
     Param(usize, usize),
     Result(usize),
@@ -150,7 +164,12 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
                     let ty = registry.consts.get(&full_name)?.ty.clone();
                     found.consts.push(CConst { decl, full_name, ty, header: &block.header });
                 }
-                Item::Struct(s) => found.structs.push(s),
+                Item::Struct(decl) => {
+                    let full_name = c_name(at, &decl.name.name);
+                    let layout = registry.c_layouts.get(&full_name);
+                    let fields = layout.and(registry.structs.get(&full_name)).map_or(&[][..], |s| &s.fields);
+                    found.structs.push(OneStruct { decl, full_name, fields, layout, header: &block.header });
+                }
                 Item::Fn(decl) => {
                     let name = c_name(at, &decl.name.name);
                     let is_used = used.contains(name.as_str());
@@ -224,6 +243,9 @@ impl CFile<'_> {
             let params = sig.params.iter().map(|(_, ty, _)| ty);
             params.chain([&sig.return_type]).for_each(|ty| write!(key, "\n{ty:?}").unwrap());
         }
+        for (_, ty, _) in self.structs.iter().flat_map(|s| s.fields) {
+            write!(key, "\n{ty:?}").unwrap();
+        }
         key
     }
 
@@ -239,9 +261,16 @@ impl CFile<'_> {
         for rule in RULES {
             lines.add(None, &format!("#pragma clang diagnostic error \"-W{rule}\""));
         }
+        self.add_structs(&mut lines, guesses);
         for (i, s) in self.structs.iter().enumerate() {
-            let name = guesses.c_struct(&s.name.name);
-            lines.add(Some(Place::Struct(i)), &format!("typedef {name} kr_struct_{i};"));
+            if let Some(CLayout { size, align, fields }) = s.layout.filter(|_| !s.fields.is_empty()) {
+                let places = s.fields.iter().zip(fields);
+                let places = places.map(|((name, ..), place)| format!(" && __builtin_offsetof(kr_struct_{i}, {name}) == {}", place.at));
+                let places: String = places.collect();
+                // `ask` has just asked for these. They are also here because the cache looks for this text.
+                let same = format!("sizeof(kr_struct_{i}) == {size} && _Alignof(kr_struct_{i}) == {align}{places}");
+                lines.add(None, &format!("_Static_assert({same}, \"the header has changed\");"));
+            }
         }
         for (i, f) in self.functions.iter().enumerate() {
             f.add_to(&mut lines, i, guesses);
@@ -249,21 +278,32 @@ impl CFile<'_> {
         lines
     }
 
-    /// Uses the errors to find the C types that the declarations mean. False if there is nothing more to try.
-    fn improve(&self, guesses: &mut Guesses, errors: &[CError]) -> bool {
-        let mut found = false;
-        let mut structs_are_right = true;
+    /// Gives every struct a name of ours. An error there means that C doesn't know it.
+    pub fn add_structs(&self, lines: &mut Lines, guesses: &Guesses) {
+        for (i, s) in self.structs.iter().enumerate() {
+            let name = guesses.c_struct(&s.decl.name.name);
+            lines.add(Some(Place::Struct(i)), &format!("typedef {name} kr_struct_{i};"));
+        }
+    }
+
+    /// Finds the structs that need a word in front of them. Also says whether there was an error about any of them.
+    pub fn improve_words(&self, guesses: &mut Guesses, errors: &[CError]) -> (bool, bool) {
+        let (mut found, mut any) = (false, false);
         for error in errors {
-            let Some(Place::Struct(i)) = error.place else {
-                continue;
-            };
-            structs_are_right = false;
+            let Some(Place::Struct(i)) = error.place else { continue };
+            any = true;
             let word = ["struct", "union"].into_iter().find(|word| error.message.starts_with(&format!("must use '{word}'")));
             if let Some(word) = word {
-                found |= guesses.words.insert(self.structs[i].name.name.clone(), word).is_none();
+                found |= guesses.words.insert(self.structs[i].decl.name.name.clone(), word).is_none();
             }
         }
-        if !structs_are_right || errors.iter().any(|error| matches!(error.place, None | Some(Place::Header))) {
+        (found, any)
+    }
+
+    /// Uses the errors to find the C types that the declarations mean. False if there is nothing more to try.
+    fn improve(&self, guesses: &mut Guesses, errors: &[CError]) -> bool {
+        let (mut found, any) = self.improve_words(guesses, errors);
+        if any || errors.iter().any(|error| matches!(error.place, None | Some(Place::Header))) {
             return found;
         }
         let mut done = HashSet::new();
@@ -378,8 +418,8 @@ impl CFile<'_> {
         found.with_note(error.line.clone()).with_help(help)
     }
 
-    fn wrong_struct(&self, i: usize, error: &CError) -> Diagnostic {
-        let name = &self.structs[i].name;
+    pub fn wrong_struct(&self, i: usize, error: &CError) -> Diagnostic {
+        let name = &self.structs[i].decl.name;
         if error.message.starts_with("must use 'enum'") {
             return Diagnostic::error(format!("`{name}` is an `enum` in C", name = name.name), name.span)
                 .with_code("c-declaration")
@@ -604,7 +644,7 @@ impl Function<'_> {
         found = found.with_note(format!("in C: `{line}`"));
         match self.in_kraken(i, errors, &written, &plain, guesses) {
             Ok((line, structs)) => {
-                let is_new = |name: &&String| !file.structs.iter().any(|s| s.name.name == **name);
+                let is_new = |name: &&String| !file.structs.iter().any(|s| s.decl.name.name == **name);
                 let new: Vec<String> = structs.iter().filter(is_new).map(|name| format!("`struct {name}`")).collect();
                 let and = if new.is_empty() { String::new() } else { format!(", and add {} to the block", new.join(" and ")) };
                 found.with_help(format!("write `{line}`{and}"))
@@ -715,6 +755,38 @@ impl Guesses {
         self.behind(ty, 0, choice)
     }
 
+    /// The C types that a field with this Kraken type can have: the right ones, and the same ones with the other sign,
+    /// which only an `enum` can have. `structs` are those of the file.
+    pub fn types_of_field(&self, ty: &Type, structs: &[OneStruct]) -> [Vec<String>; 2] {
+        let (mut item, mut sizes) = (ty, String::new());
+        while let Type::Array(inner, len) = item {
+            write!(sizes, "[{len}]").unwrap();
+            item = inner;
+        }
+        let known = |types: &[&str]| types.iter().map(|ty| ty.to_string()).collect::<Vec<_>>();
+        let (mut right, mut other) = match item {
+            _ if item.is_c_pointer() => {
+                let changes = matches!(item, Type::Optional(inner) if matches!(**inner, Type::CPtr { mutable: true, .. }));
+                let any = if changes { "void *" } else { "const void *" };
+                let mut types: Vec<String> = (0..choices(item, false)).map(|choice| self.c_type(item, choice)).collect();
+                types.push(any.to_string());
+                (types, Vec::new())
+            }
+            Type::Struct(name) => {
+                let at = structs.iter().position(|s| s.full_name == *name);
+                (at.map(|at| format!("kr_struct_{at}")).into_iter().collect(), Vec::new())
+            }
+            // The type `char` is a number of its own in C.
+            Type::Int(IntType::U8) => (known(&["unsigned char", "char"]), Vec::new()),
+            Type::Int(IntType::I32) => (known(&["int"]), known(&["unsigned int"])),
+            item => (known(possible(item, 0)), Vec::new()),
+        };
+        for ty in right.iter_mut().chain(&mut other) {
+            write!(ty, " {sizes}").unwrap();
+        }
+        [right, other]
+    }
+
     fn behind(&self, ty: &Type, depth: usize, choice: usize) -> String {
         let ty = if let Type::Optional(inner) = ty { inner } else { ty };
         match ty {
@@ -783,11 +855,16 @@ fn has_enum(message: &str, is_param: bool) -> bool {
     c.starts_with("enum ") || c.contains("(aka 'enum ") || is_name(c) && !matches!(c, "int" | "short" | "long" | "char")
 }
 
-fn is_name(text: &str) -> bool {
+pub fn is_name(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !text.starts_with(|c: char| c.is_ascii_digit())
 }
 
 pub fn read_errors(output: &str, source: &Temporary, lines: &Lines) -> Vec<CError> {
+    read_messages(output, source, lines, &[": error: ", ": fatal error: "])
+}
+
+/// The messages of clang with one of these words in front.
+pub fn read_messages(output: &str, source: &Temporary, lines: &Lines, words: &[&str]) -> Vec<CError> {
     let own = format!("{}:", source.0.display());
     let mut errors: Vec<CError> = Vec::new();
     for line in output.lines() {
@@ -796,7 +873,7 @@ pub fn read_errors(output: &str, source: &Temporary, lines: &Lines) -> Vec<CErro
         {
             error.similar = note.split('\'').next().map(str::to_string);
         }
-        let Some((at, message)) = line.split_once(": error: ").or_else(|| line.split_once(": fatal error: ")) else {
+        let Some((at, message)) = words.iter().find_map(|word| line.split_once(word)) else {
             continue;
         };
         let number = at.strip_prefix(&own).and_then(|at| at.split(':').next()?.parse::<usize>().ok());

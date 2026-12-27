@@ -1,0 +1,198 @@
+import "std/c"
+import "std/sync"
+
+extern "C" from "structs.h" {
+    struct point { x: f32, y: f32 }
+    /// The fields can be in any order.
+    struct rect {
+        w: f32
+        h: f32
+        at: point
+    }
+    struct node { name: *u8?, value: i32, next: *mut node?, data: *mut u8? }
+    struct mixed {
+        type: i64 // a name that Kraken could use itself
+        on: bool
+        off: bool
+        big: u64
+        mood: i32
+        side: i32
+        small: i8
+        letters: [u8; 8]
+        grid: [[f32; 3]; 2]
+        corners: [point; 2]
+        names: [*u8?; 2]
+        when: usize
+        inside: rect
+    }
+    struct spread { second: u8, first: u8 }
+    struct wide { in: u8, fn: i16 }
+    struct parts { a: i32, b: u8, c: u8, d: i32 }
+
+    fn fill(m: *mut mixed)
+    fn odd(m: *mut mixed, on: i32, off: i32)
+    fn raw(m: *mixed) -> i32
+    fn area(r: *rect) -> f64
+    fn areas(all: *rect, count: usize) -> f64
+    fn grow(r: *mut rect, by: f32)
+    fn first_node() -> *mut node
+    fn link_node(n: *mut node)
+    fn spread_sum(s: *spread) -> i32
+    fn wide_sum(w: *wide) -> i32
+    fn parts_sum(p: *parts) -> i32
+}
+
+struct Player {
+    box: rect
+    lives: int
+}
+
+enum Shape {
+    Box(rect)
+    Nothing
+}
+
+trait Size {
+    fn size(&self) -> f32
+}
+
+impl Size for rect {
+    fn size(&self) -> f32 { return self.w * self.h }
+}
+
+struct Two[T] {
+    a: T
+    b: T
+}
+
+fn text(p: *u8?) -> str {
+    let p = p else { return "none" }
+    return c.read_text(p) else str("?")
+}
+
+fn square(size: f32) -> rect {
+    return rect(at: point(x: 0.0, y: 0.0), w: size, h: size)
+}
+
+fn filled() -> mixed {
+    let mut m = mixed(
+        type: 0,
+        on: false,
+        off: true,
+        big: 0,
+        mood: 0,
+        side: 0,
+        small: 0,
+        letters: [0; 8],
+        grid: [[0.0; 3]; 2],
+        corners: [point(x: 0.0, y: 0.0), point(x: 1.0, y: 1.0)],
+        names: [none, none],
+        when: 0,
+        inside: square(1.0),
+    )
+    fill(&mut m)
+    return m
+}
+
+fn odd_bools() -> mixed {
+    let mut m = filled()
+    odd(&mut m, 7, 200)
+    return m
+}
+
+fn is_same(a: &bool, b: &bool) -> bool { return *a == *b }
+
+fn flip(b: &mut bool) { *b = !*b }
+
+fn values() {
+    let mut r = rect(at: point(x: 1.0, y: 2.0), w: 3.0, h: 4.0)
+    print(r, area(&r), r.size())
+    grow(&mut r, 1.5)
+    r.at.x += 10.0
+    let at = &mut r.at
+    at.y = 0.5
+    print(r, r == r.copy(), r == square(1.0))
+
+    let m = filled()
+    print(m.on, m.off, m.big, m.mood, m.side, m.small, m.when, m.type)
+    print(m.letters, m.grid, m.corners, m.inside)
+    print(text(m.names[0]), text(m.names[1]), m.names[1] == none)
+
+    let mut n = node(name: none, value: 3, next: none, data: none)
+    link_node(&mut n)
+    print(
+        n.value,
+        text(n.name),
+        n.next == none,
+        (n.next else first_node()) == first_node(),
+        n.data == none,
+    )
+    print(
+        spread_sum(&spread(first: 1, second: 2)),
+        wide_sum(&wide(in: 3, fn: 4)),
+        parts_sum(&parts(a: 5, b: 6, c: 7, d: 8)),
+    )
+}
+
+fn places() {
+    let mut p = Player(box: square(2.0), lives: 3)
+    grow(&mut p.box, 1.0)
+    let mut list = [p.box.copy(), square(1.0)]
+    list.push(square(2.0))
+    grow(&mut list[1], 2.0)
+    list.sort_by(|a, b| b.w > a.w)
+    print(p, areas(&list, list.len()), list.contains(&p.box), list[0].w)
+    let mut m: [str: rect] = [:]
+    m["a"] = square(4.0)
+    print(m, area(&m["a"]))
+    let maybe: rect? = list.pop()
+    if let r = &maybe { print(area(r)) }
+    for shape in [Shape.Box(square(5.0)), Shape.Nothing] {
+        when shape {
+            Box(r) { print(area(r), r.at.x) }
+            Nothing { print("nothing") }
+        }
+    }
+    print(Two(a: square(1.0), b: square(2.0)))
+    let r = square(6.0)
+    let task = sync.spawn(|| area(&r))
+    print(task.wait())
+    // Each has to start at a multiple of 16.
+    let wides = [wide(in: 1, fn: 1), wide(in: 2, fn: 2), wide(in: 3, fn: 3)]
+    print(wide_sum(&wides[1]) + wide_sum(&wides[2]))
+    let one: wide? = wides[0].copy()
+    if let w = &one { print(wide_sum(w)) }
+}
+
+/// Whatever C has written, it is `true` or `false` here.
+fn bools() {
+    let mut m = odd_bools()
+    print(m.on, m.off, m.on == m.off, !m.on, m.on && m.off, m.on as int + m.off as int)
+    print(
+        is_same(&m.on, &m.off),
+        if m.off { 1 } else { 2 },
+        when m.on {
+            true { "t" }
+            false { "f" }
+        },
+        f"{m.off}",
+    )
+    let mut same = filled()
+    same.off = true
+    print(m == same, [m.on, m.off] == [true, true], [10, 20][odd_bools().on as int])
+    let mut counts: [bool: int] = [:]
+    counts[odd_bools().on] = 1
+    counts[true] = 2
+    print(counts)
+    m = odd_bools()
+    print(raw(&m))
+    flip(&mut m.on)
+    m.off = true
+    print(m.on, m.off, raw(&m))
+}
+
+fn main() {
+    values()
+    places()
+    bools()
+}

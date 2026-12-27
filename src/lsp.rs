@@ -3089,6 +3089,8 @@ impl Doc {
             "`==` uses it".to_string()
         } else if symbol.is_for_json {
             "JSON calls it".to_string()
+        } else if symbol.is_c {
+            "C has it with this name".to_string()
         } else {
             let calls_it =
                 |next: Option<SymbolId>| next == Some(id) || (next.is_none() && symbol.is_next());
@@ -10057,6 +10059,32 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         }
     }
 
+    #[test]
+    fn structs_and_constants_of_c() {
+        let block = "extern \"C\" from \"a.h\" {\n    const MOST: i32\n    /// Where it is.\n    struct Rect { dstW: f32, type: i32 }\n    fn area(r: *Rect) -> f64\n}\n";
+        let program = |rest: &str| format!("{block}fn f(r: &Rect) -> f32 {{\n    {rest}\n}}\nfn main() {{ print(MOST) }}\n");
+        let members = labels(&program("return r.|"));
+        assert!(["dstW", "type"].iter().all(|name| members.contains(&name.to_string())), "{members:?}");
+        assert!(labels(&program("return Re|")).contains(&"Rect".to_string()));
+        assert!(hover(&program("return r.dst|W")).contains("dstW: f32"));
+        assert!(hover(&program("return r.ty|pe as f32")).contains("type: i32"));
+        assert!(hover(&program("return R|ect(dstW: 1.0, type: 2).dstW")).contains("Where it is."));
+        for (old, marked) in [
+            ("dstW", program("return r.ds|tW")),
+            ("type", program("return r.t|ype as f32")),
+            ("Rect", program("return Re|ct(dstW: 1.0, type: 2).dstW")),
+            ("MOST", program("return M|OST as f32")),
+            ("area", program("return a|rea(r) as f32")),
+        ] {
+            let reply = ask(&marked, "rename", vec![("newName", "other".into())]);
+            let why = format!("`{old}` has to keep this name, because C has it with this name");
+            assert_eq!(reply.get("error").get("message").as_str(), Some(&why[..]), "{marked}");
+        }
+        // The names of parameters are only for Kraken.
+        let marked = block.replace("(r:", "(|r:") + "fn main() {}\n";
+        assert!(ask(&marked, "rename", vec![("newName", "rect".into())]).get("error").is_null());
+    }
+
     /// `encode` and `decode` aren't in the trait, because each type has other ones. JSON still calls them.
     #[test]
     fn the_functions_for_json_keep_their_names() {
@@ -14320,7 +14348,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         for word in KEYWORDS
             .iter()
             .chain(&PRIMITIVES)
-            .chain(&["void", "from", "self", "auto"])
+            .chain(&["void", "from", "self", "auto", "extern", "union"])
             .chain(&DECLARES)
         {
             assert!(has(&vscode_words, word), "VS Code: {word}");
@@ -14336,7 +14364,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         // How formatted text and text over several lines start.
         assert!(vscode.contains(r#"\\bf\""#) && nvim.contains(r#"start=/\<f"/"#));
         assert!(vscode.contains(r#"\\bf\"\"\""#) && nvim.contains(r#"start=/\<f"""/"#));
-        let words = KEYWORDS.iter().chain(&["from", "self", "auto"]);
+        let words = KEYWORDS.iter().chain(&["from", "self", "auto", "extern", "union"]);
         for word in words.chain(&DECLARES) {
             let quoted = format!("\"{word}\"");
             assert!(grammar.contains(&quoted), "Zed's grammar: {word}");
