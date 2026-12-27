@@ -6,10 +6,15 @@
 
 use super::decls::resolve_type_with_registry;
 use super::generics::{Template, type_params_of, type_to_expr, wrong_count};
+use super::limits::{has_mistake, lacks_trait};
 use super::wording::built_in_methods;
 use super::*;
 use crate::names::{IN_MODULE, module_of, name_functions, without_impls};
-use crate::types::{ImplDef, TraitDef, TraitFn, version_name};
+use crate::types::{HasTrait, ImplDef, TraitDef, TraitFn, version_name};
+use std::sync::Arc;
+
+/// What a limit is, for something else after the `:`.
+pub(super) const LIMIT_HELP: &str = "a limit is a trait, such as `T: Shape`";
 
 /// The declarations behind `TypeRegistry::traits` and `TypeRegistry::impls`.
 #[derive(Default, Clone)]
@@ -30,6 +35,7 @@ struct Difference {
     message: String,
     at: Span,
     in_trait: Span,
+    help: Option<String>,
 }
 
 /// The program with a name for every function of an `impl`, if it doesn't come from `names::join`.
@@ -171,14 +177,14 @@ impl<'p> ProgramChecker<'p> {
     /// Notes an `impl` and declares its functions. All traits, types and methods are known by now.
     pub(super) fn declare_impl(&mut self, i: &'p ImplDecl, seen_fns: &mut HashMap<String, Span>) {
         let names = i.functions.iter().map(|f| crate::names::without_impl(&f.name.name));
-        let (of_trait, owner) = (self.trait_of(i), self.owner_of(i));
+        let help = "the trait goes before `for`: `impl Shape for Circle`";
+        let (of_trait, owner) = (self.trait_named(&i.of_trait, "after `impl`", help), self.owner_of(i));
         let (Some(t), Some(owner)) = (of_trait, owner) else {
             self.traits.lost.extend(names);
             return;
         };
         let of_trait = &t.name.name;
-        let all = self.registry.impls.entry(owner.clone()).or_default();
-        if let Some(first) = all.iter().find(|other| other.of_trait == *of_trait) {
+        if let Some(first) = self.registry.impl_of(&owner, of_trait) {
             let first = first.span;
             let message = format!("there are two `impl {of_trait} for {owner}`");
             // The one next to the trait or the type belongs there, and its file may not know the other one. Then the
@@ -246,16 +252,26 @@ impl<'p> ProgramChecker<'p> {
         }
         let wrong: HashSet<String> = missing.iter().map(|f| f.name.name.clone()).collect();
         functions.extend(wrong.iter().map(|name| (name.clone(), name.clone())));
-        let def = ImplDef { of_trait: of_trait.clone(), span: i.head(), functions, wrong };
-        self.registry.impls.entry(owner).or_default().push(def);
+        // `collect_limits` reports the ones that aren't a trait.
+        let limit = |(param, written): &(usize, TypeExpr)| {
+            let t = self.traits.decls.get(written.item_name()?)?;
+            Some((*param, t.name.name.clone()))
+        };
+        let limits = i.type_limits.iter().filter_map(limit).collect();
+        let def = ImplDef { of_trait: of_trait.clone(), span: i.head(), functions, wrong, limits };
+        Arc::make_mut(self.registry.impls.entry(owner).or_default()).push(def);
         self.traits.impls.push(i);
     }
 
-    /// The trait after `impl`. Reports anything else that is written there.
-    fn trait_of(&mut self, i: &ImplDecl) -> Option<&'p TraitDecl> {
-        let at = i.of_trait.span;
-        let Some(name) = i.trait_name() else {
-            self.report(Diagnostic::error("expected the name of a trait after `impl`", at));
+    pub(super) fn trait_decl(&self, of_trait: &str) -> &'p TraitDecl {
+        self.traits.decls[of_trait]
+    }
+
+    /// The trait that is written `place`, such as after `impl`. Reports anything else that is written there.
+    pub(super) fn trait_named(&mut self, written: &TypeExpr, place: &str, help: &str) -> Option<&'p TraitDecl> {
+        let at = written.span;
+        let Some(name) = written.item_name() else {
+            self.report(Diagnostic::error(format!("expected the name of a trait {place}"), at));
             return None;
         };
         let Some(t) = self.traits.decls.get(name).copied() else {
@@ -263,7 +279,7 @@ impl<'p> ProgramChecker<'p> {
             let found = if is_type || is_builtin_type(name) {
                 Diagnostic::error(format!("`{name}` is a type, not a trait"), at)
                     .with_code("unknown-trait")
-                    .with_help("the trait goes before `for`: `impl Shape for Circle`")
+                    .with_help(help)
             } else {
                 let found = Diagnostic::error(format!("cannot find trait `{name}`"), at).with_code("unknown-trait");
                 let known = self.registry.traits.iter().map(|(name, def)| (name.as_str(), def.span));
@@ -272,7 +288,7 @@ impl<'p> ProgramChecker<'p> {
             self.report(found);
             return None;
         };
-        if !matches!(i.of_trait.kind, TypeKind::Named(_)) {
+        if matches!(written.behind_module().kind, TypeKind::Generic { .. }) {
             let found = Diagnostic::error(format!("the trait `{name}` has no type parameters"), at)
                 .with_code("type-argument-count");
             self.report(found);
@@ -360,8 +376,7 @@ impl<'p> ProgramChecker<'p> {
 
     fn check_impl(&mut self, i: &ImplDecl, t: &TraitDecl, owner: &str) -> Vec<Diagnostic> {
         let of_trait = &t.name.name;
-        let known = self.registry.impls.get(owner).into_iter().flatten();
-        let Some(def) = known.clone().find(|def| def.of_trait == *of_trait).cloned() else {
+        let Some(def) = self.registry.impl_of(owner, of_trait).cloned() else {
             return Vec::new();
         };
         let mut all = Vec::new();
@@ -376,13 +391,15 @@ impl<'p> ProgramChecker<'p> {
             let fits = own.and_then(|_| self.compare(f, of_trait, owner, name, i));
             if is_own {
                 if let (Some(own), Some(Some(other))) = (own, fits) {
+                    let here = format!("write `{} {{ ... }}` for the trait in this `impl`", signature_text(f));
+                    let help = other.help.map_or(here.clone(), |help| format!("{help}; or {here}"));
                     let message =
                         format!("`{owner}` has a function `{name}`, but it doesn't fit the trait `{of_trait}`");
                     let found = Diagnostic::error(message, i.head())
                         .with_code("impl-signature")
                         .with_label(if other.at == Span::default() { own } else { other.at }, other.message)
                         .with_label(other.in_trait, "the trait says this")
-                        .with_help(format!("write `{} {{ ... }}` for the trait in this `impl`", signature_text(f)));
+                        .with_help(help);
                     all.push(found);
                     wrong.push(name.clone());
                 }
@@ -403,13 +420,17 @@ impl<'p> ProgramChecker<'p> {
                 let message = format!("`{name}` doesn't fit the trait `{of_trait}`: {}", other.message);
                 let found = Diagnostic::error(message, if other.at == Span::default() { at } else { other.at })
                     .with_code("impl-signature")
-                    .with_label(other.in_trait, "the trait says this");
+                    .with_label(other.in_trait, "the trait says this")
+                    .with_some_help(other.help);
                 all.push(found);
                 wrong.push(name.clone());
             }
         }
-        let known = self.registry.impls.get_mut(owner).into_iter().flatten();
-        known.filter(|def| def.of_trait == *of_trait).for_each(|def| def.wrong.extend(wrong.iter().cloned()));
+        if !wrong.is_empty()
+            && let Some(def) = self.registry.impls.get_mut(owner).and_then(|of| Arc::make_mut(of).of_mut(of_trait))
+        {
+            def.wrong.extend(wrong);
+        }
         all
     }
 
@@ -432,23 +453,11 @@ impl<'p> ProgramChecker<'p> {
             owner = version_name(&owner, &types);
         }
         let sig = self.registry.functions.get(&format!("{owner}.{stored}"))?.clone();
-        let mut wanted = f.clone();
-        if f.has_self {
-            let span = f.params[0].ty.span;
-            let ty = type_to_expr(&self.type_named(&owner), span);
-            match &mut wanted.params[0].ty.kind {
-                TypeKind::Ref { inner, .. } => **inner = ty,
-                kind => *kind = ty.kind,
-            }
-        }
+        let wanted = f.with_self_type(&type_to_expr(&self.type_named(&owner), Span::default()).kind);
         let mut wanted = self.signature_of(&wanted, format!("{of_trait}.{}", f.name.name));
         let outer = std::mem::replace(&mut self.impossible, Impossible::LeaveOut);
         self.resolve_from_in(f, &mut wanted);
         self.impossible = outer;
-        let has_mistake = |sig: &FnSig| {
-            let types = sig.params.iter().map(|(_, ty, _)| ty).chain([&sig.return_type]).chain(&sig.error_type);
-            types.into_iter().any(Type::is_error)
-        };
         if has_mistake(&sig) || has_mistake(&wanted) {
             return None;
         }
@@ -459,7 +468,7 @@ impl<'p> ProgramChecker<'p> {
 
     /// `is_known` is false if a mistake after a `from` hides what the results borrow from.
     fn difference(&self, wanted: &FnSig, sig: &FnSig, is_known: bool) -> Option<Difference> {
-        let differ = |message: String, at: Span, in_trait: Span| Some(Difference { message, at, in_trait });
+        let differ = |message: String, at: Span, in_trait: Span| Some(Difference { message, at, in_trait, help: None });
         let whole = |sig: &FnSig| sig.places.name;
         let of_self = |sig: &FnSig| sig.params[0].2;
         match (wanted.has_self, sig.has_self) {
@@ -531,8 +540,24 @@ impl<'p> ProgramChecker<'p> {
             };
             return differ(format!("{message}, but the trait doesn't say that"), at, in_trait);
         }
-        None
+        // A call can name its arguments, and it uses the names of the trait.
+        let names = |sig: &FnSig| -> Vec<String> { sig.params[skip..].iter().map(|(name, ..)| name.clone()).collect() };
+        let (this, that) = (names(sig), names(wanted));
+        let i = this.iter().zip(&that).position(|(this, that)| !is_name_of(that, this))?;
+        let help = match that.iter().any(|that| is_name_of(that, &this[i])) {
+            true => format!("the trait has them in this order: `{}`", that.join(", ")),
+            false => format!("call it `{0}`, or `_{0}` if nothing uses it", that[i]),
+        };
+        let message = format!("the trait calls this parameter `{}`", that[i]);
+        let (at, in_trait) = (sig.params[skip + i].2, wanted.params[skip + i].2);
+        Some(Difference { message, at, in_trait, help: Some(help) })
     }
+}
+
+/// True if an argument with this name in a call is for the parameter `param`. A parameter that nothing uses is called
+/// `_by`, and a call still says `by: 3`.
+pub(crate) fn is_name_of(name: &str, param: &str) -> bool {
+    param == name || param.strip_prefix('_') == Some(name)
 }
 
 /// `fn area(&self) -> float`, as it is written in a trait.
@@ -544,6 +569,8 @@ fn signature_text(f: &FnDecl) -> String {
 pub(super) struct ByTrait {
     /// The name that it is stored under, at the place where it is written.
     pub(super) name: Ident,
+    /// The trait, if a type parameter has it because of a limit. Every version of the code uses the same one.
+    pub(super) of_limit: Option<String>,
 }
 
 /// None if a function is one of the type itself, or if there is none. An error without a message is about an `impl`
@@ -559,15 +586,36 @@ impl<'a> FnChecker<'a> {
         let Some(owner) = TypeRegistry::owner_name(ty) else {
             return Ok(None);
         };
+        if let Some(found) = self.of_limit(owner, name) {
+            return found;
+        }
         if built_in_methods(ty).any(|method| method == name.name) {
             return Ok(None);
         }
         self.of_impls(owner, name)
     }
 
+    /// The function that a limit has decided on, if this is a version of generic code. None if it has not.
+    fn of_limit(&self, owner: &str, name: &Ident) -> Option<Lookup> {
+        let of_trait = self.registry.by_limit.get(&name.span)?;
+        let stored = self.registry.function_of_trait(owner, of_trait, &name.name)?;
+        if self.registry.is_wrong_impl(owner, of_trait, &name.name) {
+            return Some(Err(None));
+        }
+        Some(Ok(Some(ByTrait { name: Ident::new(stored, name.span), of_limit: None })))
+    }
+
+    /// True if `owner.name` is something that the language gives the built-in type `owner`.
+    pub(super) fn is_of_language(&self, owner: &str, name: &Ident) -> bool {
+        !self.registry.by_limit.contains_key(&name.span) && is_built_in_member(owner, &name.name)
+    }
+
     /// The same for `Type.name`, where `owner` is the full name of the type. `Shape.Circle(3.0)` is the variant, also if
     /// a trait has a function with that name.
     pub(super) fn by_trait(&self, owner: &str, name: &Ident) -> Lookup {
+        if let Some(found) = self.of_limit(owner, name) {
+            return found;
+        }
         if self.is_variant(owner, &name.name) {
             return Ok(None);
         }
@@ -592,22 +640,28 @@ impl<'a> FnChecker<'a> {
 
     fn of_impls(&self, owner: &str, name: &Ident) -> Lookup {
         let registry = self.registry;
-        let Some(all) = registry.impls.get(registry.declared_name(owner)) else {
-            return Ok(None);
-        };
         let is_own = registry.functions.contains_key(&format!("{owner}.{}", name.name))
             || self.method_template(owner, &name.name).is_some();
         if is_own && !registry.is_private(&self.fn_name, owner, &name.name, true) {
             return Ok(None);
         }
-        let with_it: Vec<(&ImplDef, &TraitDef, &String)> = all
-            .iter()
+        let is_param = registry.stand_ins.contains(owner);
+        let known = registry.impls.get(registry.declared_name(owner)).into_iter();
+        let with_it: Vec<(&ImplDef, &TraitDef, &String)> = known
+            .flat_map(|all| all.with_function(&name.name))
+            .filter(|i| !is_param || self.is_limited_to(owner, &i.of_trait))
             .filter_map(|i| Some((i, registry.traits.get(&i.of_trait)?, i.functions.get(&name.name)?)))
             .collect();
-        let seen: Vec<_> = with_it.iter().filter(|(_, t, _)| t.is_seen_at(name.span)).collect();
+        let is_seen = |t: &TraitDef| is_param || t.is_seen_at(name.span);
+        let lacks = |i: &ImplDef| matches!(registry.fits_impl(owner, i, self.limits), HasTrait::No { .. });
+        let seen = with_it.iter().filter(|(_, t, _)| is_seen(t));
+        let (lacking, seen): (Vec<_>, Vec<&(&ImplDef, &TraitDef, &String)>) = seen.partition(|(i, ..)| lacks(i));
         match seen.as_slice() {
             [(i, ..)] if i.wrong.contains(&name.name) => Err(None),
-            [(_, _, stored)] => Ok(Some(ByTrait { name: Ident::new(stored.as_str(), name.span) })),
+            [(i, _, stored)] => {
+                let of_limit = is_param.then(|| i.of_trait.clone());
+                Ok(Some(ByTrait { name: Ident::new(stored.as_str(), name.span), of_limit }))
+            }
             [first, second, ..] => {
                 let place = |(_, t, _): &(&ImplDef, &TraitDef, &String)| {
                     t.functions
@@ -623,6 +677,12 @@ impl<'a> FnChecker<'a> {
                 let help = sign
                     .map(|sign| format!("say which one: `{}.{}({sign}value)`", short(&first.0.of_trait), name.name));
                 Err(Some(Box::new(found.with_some_help(help))))
+            }
+            [] if !lacking.is_empty() && !is_own => {
+                // `Pair[int]` has it only if `int` has the trait too.
+                let is_enum = registry.enums.contains_key(owner);
+                let ty = if is_enum { Type::Enum(owner.to_string()) } else { Type::Struct(owner.to_string()) };
+                Err(lacks_trait(registry, &ty, &lacking[0].0.of_trait, self.limits, name.span).map(Box::new))
             }
             [] => {
                 // The private function of the type is the better thing to report.
@@ -643,10 +703,26 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// The `impl`s for a type, or the limits of a type parameter in this function.
+    pub(super) fn impls_of(&self, owner: &str) -> impl Iterator<Item = &'a ImplDef> {
+        let registry = self.registry;
+        let is_param = registry.stand_ins.contains(owner);
+        let limits: HashSet<&str> =
+            self.limits.iter().filter(|l| l.name == owner).filter_map(|l| l.of_trait.as_deref()).collect();
+        let all = registry.impls.get(registry.declared_name(owner)).into_iter().flat_map(|all| all.iter());
+        all.filter(move |i| !is_param || limits.contains(i.of_trait.as_str()))
+    }
+
+    /// True if the type parameter `name` has this trait as a limit in the function that is checked.
+    fn is_limited_to(&self, name: &str, of_trait: &str) -> bool {
+        self.limits.iter().any(|limit| limit.of_trait.as_deref() == Some(of_trait) && limit.name == name)
+    }
+
     /// The functions that a type has because of the traits that can be used at `at`, each with the place in the trait.
     pub(super) fn functions_by_traits(&self, owner: &str, on_value: bool, at: Span) -> Vec<(&str, Span)> {
-        let all = self.registry.impls.get(self.registry.declared_name(owner)).into_iter().flatten();
-        let traits = all.filter_map(|i| self.registry.traits.get(&i.of_trait)).filter(|t| t.is_seen_at(at));
+        let is_param = self.registry.stand_ins.contains(owner);
+        let traits = self.impls_of(owner).filter_map(|i| self.registry.traits.get(&i.of_trait));
+        let traits = traits.filter(|t| is_param || t.is_seen_at(at));
         let functions = traits.flat_map(|t| &t.functions).filter(|f| f.has_self == on_value);
         functions.map(|f| (f.name.name.as_str(), f.name.span)).collect()
     }
@@ -661,73 +737,125 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
-        let registry = self.registry;
-        let (def, name) = (&registry.traits[of_trait], &member.name);
-        let problem = match def.functions.iter().find(|f| f.name.name == *name) {
+        let name = &member.name;
+        let Some(f) = self.function_of_values(of_trait, member) else {
+            self.check_args(args);
+            return ExprInfo::error();
+        };
+        if has_types {
+            self.report(Diagnostic::error(not_generic(name), member.span).with_code("not-generic"));
+            self.check_args(args);
+            return ExprInfo::error();
+        }
+        let Some(first) = args.first() else {
+            let help = format!("write the value first: `{}.{name}({}value)`", short(of_trait), f.sign);
+            let found = Diagnostic::error(format!("`{of_trait}.{name}` needs a value"), span)
+                .with_code("argument-count")
+                .with_help(help);
+            self.report(found);
+            return ExprInfo::error();
+        };
+        let (ty, _) = self.type_of(&first.value);
+        let Some((owner, stored)) = self.owner_with_trait(&ty, of_trait, name, first.span) else {
+            self.check_args(args);
+            return ExprInfo::error();
+        };
+        self.findings.names.insert(object.span, owner.clone());
+        self.findings.names.insert(member.span, stored.clone());
+        let sig = match self.method_template(&owner, &stored) {
+            Some(template) => {
+                let name = Ident::new(stored, member.span);
+                self.function_version(&template, Some(&owner), None, false, args, expected, &name)
+            }
+            None => self.registry.functions.get(&format!("{owner}.{stored}")).cloned(),
+        };
+        match sig {
+            Some(sig) => self.check_user_fn_call(&sig, None, args, span),
+            None => ExprInfo::error(),
+        }
+    }
+
+    /// Checks `Shape.area` as a value. The function type that is expected says which `impl` it is.
+    pub(super) fn check_trait_value(
+        &mut self,
+        (object, of_trait): (&Expr, &str),
+        member: &Ident,
+        expected: Option<&Type>,
+    ) -> ExprInfo {
+        let name = &member.name;
+        let Some(f) = self.function_of_values(of_trait, member) else {
+            return ExprInfo::error();
+        };
+        let mut wanted = expected;
+        while let Some(Type::Optional(inner)) = wanted {
+            wanted = Some(inner);
+        }
+        let first = match wanted {
+            Some(Type::Fn(wanted)) => wanted.params.first(),
+            _ => None,
+        };
+        let Some(first) = first.filter(|ty| !matches!(ty.behind_pointers(), Type::Unknown)) else {
+            let message = format!("cannot tell which `{name}` this is, because each type with the trait has its own");
+            let help = format!("give it a type with the value first: `let f: fn({}...) = {of_trait}.{name}`", f.sign);
+            self.report(Diagnostic::error(message, member.span).with_code("cannot-infer").with_help(help));
+            return ExprInfo::error();
+        };
+        let Some((owner, stored)) = self.owner_with_trait(first, of_trait, name, member.span) else {
+            return ExprInfo::error();
+        };
+        self.findings.names.insert(object.span, owner.clone());
+        self.findings.names.insert(member.span, stored.clone());
+        let stored = Ident::new(stored, member.span);
+        self.check_member_value(&owner, &stored, None, expected).unwrap_or_else(ExprInfo::error)
+    }
+
+    /// The function `member` of a trait, if it takes `self`. Reports anything else.
+    fn function_of_values(&mut self, of_trait: &str, member: &Ident) -> Option<&'a TraitFn> {
+        let (def, name) = (&self.registry.traits[of_trait], &member.name);
+        let found = match def.functions.iter().find(|f| f.name.name == *name) {
+            Some(f) if f.has_self => return Some(f),
+            Some(f) => Diagnostic::error(format!("`{name}` does not take `self`"), member.span)
+                .with_code("takes-no-self")
+                .with_label(f.name.span, "declared here")
+                .with_help(format!("write the type that you mean: `Type.{name}(...)`")),
             None => {
                 let message = format!("the trait `{of_trait}` has no function `{name}`");
                 let found = Diagnostic::error(message, member.span).with_code("no-such-member");
                 let known = def.functions.iter().map(|f| (f.name.name.as_str(), f.name.span));
                 or_similar(found, name, known, "declared here")
             }
-            Some(_) if has_types => Diagnostic::error(not_generic(name), member.span).with_code("not-generic"),
-            Some(f) if !f.has_self => Diagnostic::error(format!("`{name}` does not take `self`"), member.span)
-                .with_code("takes-no-self")
-                .with_label(f.name.span, "declared here")
-                .with_help(format!("write the type that you mean: `Type.{name}(...)`")),
-            Some(f) => {
-                let Some(first) = args.first() else {
-                    let help = format!("write the value first: `{}.{name}({}value)`", short(of_trait), f.sign);
-                    let found = Diagnostic::error(format!("`{of_trait}.{name}` needs a value"), span)
-                        .with_code("argument-count")
-                        .with_help(help);
-                    self.report(found);
-                    return ExprInfo::error();
-                };
-                let (ty, _) = self.type_of(&first.value);
-                let owner = TypeRegistry::owner_name(&ty).map(str::to_string);
-                let stored = owner.as_ref().and_then(|owner| registry.function_of_trait(owner, of_trait, name));
-                match (owner, stored) {
-                    _ if ty.is_error() => {
-                        self.check_args(args);
-                        return ExprInfo::error();
-                    }
-                    (Some(owner), Some(_)) if registry.is_wrong_impl(&owner, of_trait, name) => {
-                        self.check_args(args);
-                        return ExprInfo::error();
-                    }
-                    (Some(owner), Some(stored)) => {
-                        self.findings.names.insert(object.span, owner.clone());
-                        self.findings.names.insert(member.span, stored.to_string());
-                        let sig = match self.method_template(&owner, stored) {
-                            Some(template) => {
-                                let name = Ident::new(stored, member.span);
-                                self.function_version(&template, Some(&owner), None, false, args, expected, &name)
-                            }
-                            None => registry.functions.get(&format!("{owner}.{stored}")).cloned(),
-                        };
-                        return match sig {
-                            Some(sig) => self.check_user_fn_call(&sig, None, args, span),
-                            None => ExprInfo::error(),
-                        };
-                    }
-                    _ => {
-                        let ty = ty.behind_pointers();
-                        Diagnostic::error(format!("`{ty}` doesn't have the trait `{of_trait}`"), first.span)
-                            .with_code("lacks-trait")
-                            .with_label(def.span, "the trait is defined here")
-                    }
-                }
-            }
         };
-        self.report(problem);
-        self.check_args(args);
-        ExprInfo::error()
+        self.report(found);
+        None
+    }
+
+    /// The type of the value behind `ty`, and the name that it has the function `name` of a trait under. Reports a
+    /// type that doesn't have the trait.
+    fn owner_with_trait(&mut self, ty: &Type, of_trait: &str, name: &str, at: Span) -> Option<(String, String)> {
+        let registry = self.registry;
+        let value = match ty.behind_pointers() {
+            Type::StrView => &Type::Str,
+            ty => ty,
+        };
+        if registry.has_trait(value, of_trait, self.limits) != HasTrait::Yes {
+            // Without a limit, only the actual type tells, and then there is nothing to report.
+            if let Some(found) = lacks_trait(registry, value, of_trait, self.limits, at) {
+                self.report(found.with_label(registry.traits[of_trait].span, "the trait is defined here"));
+            }
+            return None;
+        }
+        let owner = TypeRegistry::owner_name(value)?;
+        let stored = registry.function_of_trait(owner, of_trait, name)?;
+        // A mistake in the `impl` is reported there.
+        (!registry.is_wrong_impl(owner, of_trait, name)).then(|| (owner.to_string(), stored.to_string()))
     }
 
     /// Notes that the name at this place means a function of an `impl`.
     pub(super) fn use_by_trait(&mut self, found: &ByTrait) {
         self.findings.names.insert(found.name.span, found.name.name.clone());
+        if let Some(of_trait) = &found.of_limit {
+            self.findings.by_limit.insert(found.name.span, of_trait.clone());
+        }
     }
 }
 

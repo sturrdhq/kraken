@@ -20,8 +20,8 @@ use crate::analysis::{
     Types, in_brackets, list_names, methods_on, params_text, results_text,
 };
 use crate::ast::{
-    ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident, Import,
-    ImportKind, Item, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
+    ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident,
+    Import, ImportKind, Item, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind, TypeLimits,
 };
 use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
 use crate::json::Json;
@@ -47,6 +47,8 @@ const QUOTES: &str = "\"\"\"";
 
 /// What the protocol calls a field in a list of completions.
 const FIELD: usize = 5;
+/// The same for a trait.
+const TRAIT: usize = 8;
 
 /// The largest message we accept, so a broken length can't use up all the memory.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
@@ -2454,6 +2456,8 @@ impl Doc {
             // An imported name only counts for its file, and `self` for its function.
             _ if s.origin.is_some() || s.name == "self" => Reach::Module,
             (Kind::Let { .. } | Kind::Binding | Kind::TypeParam, _) => Reach::Module,
+            // The parameters of a trait's functions have the same names in every `impl`.
+            (Kind::Param, _) if !s.stands_for.is_empty() => Reach::Program,
             // A call can name it, as in `connect(port: 80)`.
             (Kind::Param, Some(function)) => is_pub(function),
             (Kind::Variant, Some(parent)) => of_enum(parent),
@@ -2981,6 +2985,9 @@ impl Doc {
         let places = self.places(pos, false);
         let mut edits: Vec<(Span, String)> =
             places.iter().map(|&at| (at, name.to_string())).collect();
+        if old.kind == Kind::Param {
+            self.keep_underscores(id, pos, name, &mut edits);
+        }
         if let Some(origin) = &old.origin {
             // The other module keeps its name, so this file gives it another one with `as`.
             let is_own = name == origin.own_name();
@@ -3005,6 +3012,38 @@ impl Doc {
             ));
         }
         Ok(self.edits(edits))
+    }
+
+    /// A parameter that nothing uses can be called `_by`, where the trait and the calls have `by`. When one of them
+    /// gets a new name, the others keep what they have in front.
+    fn keep_underscores(
+        &self,
+        param: SymbolId,
+        pos: usize,
+        new: &str,
+        edits: &mut Vec<(Span, String)>,
+    ) {
+        let old = &self.analysis.symbols[param];
+        let written = |at: Span| self.text_at(at.start).at(at);
+        let here = edits
+            .iter()
+            .find(|(at, _)| at.start <= pos && pos <= at.end);
+        let here = here.map_or("", |(at, _)| written(*at));
+        let plain = match here.starts_with('_') {
+            true => new.strip_prefix('_').unwrap_or(new),
+            false => new,
+        };
+        for (at, text) in edits.iter_mut() {
+            let written = written(*at);
+            let is_own = written == here && (*at == old.span || old.uses.contains(at));
+            if !is_own {
+                *text = match written.starts_with('_') {
+                    true => format!("_{plain}"),
+                    false => plain.to_string(),
+                };
+            }
+        }
+        edits.retain(|(at, text)| written(*at) != text);
     }
 
     /// Changes to one or more files.
@@ -4003,6 +4042,11 @@ impl Doc {
                 items.retain(|i| i.get("kind").as_usize() == Some(FIELD));
             }
             items
+        } else if self.is_in_limit(start) {
+            // Only a trait can stand here, or the module it is in.
+            let mut items = self.names_at(start, snippets);
+            items.retain(|i| matches!(i.get("kind").as_usize(), Some(TRAIT | 9)));
+            items
         } else if let Some(header) = self.header_before(start) {
             self.names_in_header(header, start, snippets)
         } else {
@@ -4011,6 +4055,35 @@ impl Doc {
             items
         };
         items.into()
+    }
+
+    /// True after the `:` or a `+` in the type parameters of a declaration, as in `fn total[T: Shape + |`.
+    fn is_in_limit(&self, pos: usize) -> bool {
+        let before = &self.tokens[..self.tokens.partition_point(|t| is_before(t, pos))];
+        let Some(open) = before.iter().rposition(|t| t.kind == TokenKind::LBracket) else {
+            return false;
+        };
+        let (mut in_limit, mut names) = (false, true);
+        for token in &before[open + 1..] {
+            match &token.kind {
+                TokenKind::Colon => in_limit = true,
+                TokenKind::Comma => in_limit = false,
+                TokenKind::Ident(_) | TokenKind::Dot | TokenKind::Plus | TokenKind::Newline => {}
+                _ => names = false,
+            }
+        }
+        // `struct Pair[`, or `for geo.Pair[` in an `impl`
+        let mut words = before[..open].iter().rev().map(|t| &t.kind);
+        let last = [words.next(), words.next(), words.next(), words.next()];
+        let starts = {
+            use TokenKind::{Dot, Enum, Fn, For, Ident, Struct};
+            matches!(
+                last,
+                [Some(Ident(_)), Some(Fn | Struct | Enum | For), ..]
+                    | [Some(Ident(_)), Some(Dot), Some(Ident(_)), Some(For)]
+            )
+        };
+        in_limit && names && starts
     }
 
     /// The fields that can be written here, if this is inside the quotes of a name in the list that `fields()`
@@ -4523,6 +4596,10 @@ impl Doc {
             let added = self.analysis.methods_of_built_in(ty.target());
             let is_new = |m: &&Symbol| !methods_on(ty).any(|known| known.name == m.name);
             items.extend(self.methods_of(added.filter(is_new), Some(value), snippets));
+            for of_trait in &value.limits {
+                let functions = self.analysis.methods(*of_trait);
+                items.extend(self.methods_of(functions, Some(value), snippets));
+            }
         }
         if *ty != Ty::Unknown {
             // A `&mut` pointer can't be copied, because there can only be one. Neither can a value that
@@ -4591,7 +4668,7 @@ impl Doc {
         match s.kind {
             Kind::Struct => item(name, 22, &detail, &doc),
             Kind::Enum => item(name, 13, &detail, &doc),
-            Kind::Trait => item(name, 8, &detail, &doc),
+            Kind::Trait => item(name, TRAIT, &detail, &doc),
             Kind::Const => item(name, 21, &detail, &doc),
             _ => call_item(name, 3, &detail, &doc, &s.params, snippets),
         }
@@ -5392,12 +5469,14 @@ impl Around<'_> {
             }
             match item {
                 Item::Struct(s) => {
+                    self.limits(&s.type_limits);
                     for field in &s.fields {
                         self.declared(field.span);
                         self.ty(&field.ty);
                     }
                 }
                 Item::Enum(e) => {
+                    self.limits(&e.type_limits);
                     for variant in &e.variants {
                         self.declared(variant.span);
                         for field in &variant.fields {
@@ -5409,6 +5488,7 @@ impl Around<'_> {
                 Item::Impl(i) => {
                     self.ty(&i.of_trait);
                     self.ty(&i.ty);
+                    self.limits(&i.type_limits);
                 }
                 Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) => {
                 }
@@ -5421,6 +5501,7 @@ impl Around<'_> {
         if !self.declared(f.span) {
             return;
         }
+        self.limits(&f.type_limits);
         for param in &f.params {
             self.add(param.span);
             self.ty(&param.ty);
@@ -5432,6 +5513,10 @@ impl Around<'_> {
         self.sources(&f.return_from);
         self.sources(&f.error_from);
         self.block(&f.body);
+    }
+
+    fn limits(&mut self, limits: &TypeLimits) {
+        limits.iter().for_each(|(_, limit)| self.ty(limit));
     }
 
     fn sources(&mut self, from: &[FromPath]) {
@@ -6348,6 +6433,88 @@ fn main() {
         );
     }
 
+    /// A generic function, a type and an `impl` with limits. `LIMITED` has no mistake in it.
+    const LIMITED: &str = "\
+trait Shape {
+    fn area(&self) -> int
+    fn grow(&mut self)
+}
+trait Named { fn name(&self) -> str }
+trait Other { fn other(&self) -> int }
+struct Circle {
+    r: int
+    fn round(&self) -> int { return self.r }
+}
+impl Shape for Circle {
+    fn area(&self) -> int { return self.r }
+    fn grow(&mut self) { self.r += 1 }
+}
+struct Box1[T: Shape] {
+    v: T
+    fn inner(&self) -> int { return self.v.area() }
+}
+impl Shape for Box1[X: Shape] {
+    fn area(&self) -> int { return self.v.area() }
+    fn grow(&mut self) { self.v.grow() }
+}
+fn total[T: Shape + Named, U](x: &T, y: &U, all: &mut [T]) -> int {
+    let n = x.area()
+    for one in &mut *all { one.grow() }
+    let f: fn(&T) -> int = Shape.area
+    return n + Shape.area(x) + f(x)
+}
+";
+
+    #[test]
+    fn the_editor_knows_what_a_limited_type_can_do() {
+        let shown = |line: &str| {
+            labels(&LIMITED.replace("    let n = x", &format!("    {line}\n    let n = x")))
+        };
+        let found = shown("x.|");
+        for name in ["area", "name"] {
+            let count = found.iter().filter(|label| *label == name).count();
+            assert_eq!(count, 1, "{name}: {found:?}");
+        }
+        for name in ["round", "r", "other", "grow"] {
+            assert!(!found.contains(&name.to_string()), "{name}: {found:?}");
+        }
+        assert!(shown("all[0].|").contains(&"grow".to_string()));
+        assert!(!shown("y.|").contains(&"area".to_string()));
+        let found = labels(&LIMITED.replace("self.v.area()", "self.v.|"));
+        assert!(found.contains(&"area".to_string()), "{found:?}");
+        assert!(!found.contains(&"name".to_string()), "{found:?}");
+
+        for line in ["[T: |Shape + Named, U]", "[T: Shape + |Named, U]"] {
+            let found = labels(&LIMITED.replace("[T: Shape + Named, U]", line));
+            for name in ["Shape", "Named", "Other"] {
+                assert!(found.contains(&name.to_string()), "{line}: {found:?}");
+            }
+            for name in ["Circle", "int", "total"] {
+                assert!(!found.contains(&name.to_string()), "{line}: {found:?}");
+            }
+        }
+
+        let text = hover(&LIMITED.replace("fn total", "fn to|tal"));
+        assert!(text.contains("fn total[T: Shape + Named, U]("), "{text}");
+        let text = hover(&LIMITED.replace("[T: Shape + Named", "[T: Sh|ape + Named"));
+        assert!(text.contains("trait Shape"), "{text}");
+        let text = hover(&LIMITED.replace("n = x.area", "n = x.ar|ea"));
+        assert!(text.contains("area(&self) -> int"), "{text}");
+    }
+
+    #[test]
+    fn a_trait_and_its_limits_have_one_name() {
+        for (name, new) in [("Shape", "Figure"), ("area", "size"), ("Named", "Titled")] {
+            let want = LIMITED.replace(name, new);
+            for (at, _) in LIMITED.match_indices(name) {
+                let marked = format!("{}|{}", &LIMITED[..at], &LIMITED[at..]);
+                let reply = ask(&marked, "rename", vec![("newName", new.into())]);
+                let changes = reply.get("result").get("changes").get(URI).clone();
+                assert_eq!(edited(&marked, &changes), want, "{marked}");
+            }
+        }
+    }
+
     #[test]
     fn traits_in_the_outline() {
         let doc = read(SHAPES.to_string());
@@ -6362,6 +6529,81 @@ fn main() {
             assert!(found.contains(&name.to_string()), "{name}: {found:?}");
         }
         assert!(!found.contains(&"Circle.area".to_string()), "{found:?}");
+    }
+
+    /// A type can have a function `area` of its own and another one for the trait.
+    #[test]
+    fn a_function_of_a_trait_and_an_own_one_with_its_name() {
+        let src = "\
+trait Shape { fn <area>(&self) -> int }
+struct Sq {
+    n: int
+    fn (area)(&self) -> float { return 0.5 }
+}
+impl Shape for Sq { fn <area>(&self) -> int { return self.n } }
+impl Shape for int { fn <area>(&self) -> int { return 1 } }
+fn main() {
+    let p = Sq(n: 3)
+    print(p.(area)(), Shape.<area>(&p), 5.<area>())
+}
+";
+        let plain = |text: &str| {
+            let text = text.replace("<area>", "area").replace("(area)", "area");
+            text.replace("<size>", "size").replace("(size)", "size")
+        };
+        for (marked, new) in [("<area>", "<size>"), ("(area)", "(size)")] {
+            let want = plain(&src.replace(marked, new));
+            for (at, _) in src.match_indices(marked) {
+                let asked = format!("{}|{}", plain(&src[..at]), plain(&src[at..]));
+                let reply = ask(&asked, "rename", vec![("newName", "size".into())]);
+                let changes = reply.get("result").get("changes").get(URI).clone();
+                assert_eq!(edited(&asked, &changes), want, "{asked}");
+            }
+        }
+    }
+
+    /// An `impl` has the parameter names of its trait, or the same with `_` in front.
+    #[test]
+    fn a_parameter_of_a_trait_has_one_name() {
+        let src = "\
+trait Shape { fn grow(&mut self, <by>: int, times: int) }
+struct Sq { n: int }
+impl Shape for Sq { fn grow(&mut self, <by>: int, _times: int) { self.n += <by> } }
+struct Lazy { n: int }
+impl Shape for Lazy { fn grow(&mut self, _<by>: int, times: int) { self.n += times } }
+struct Own {
+    n: int
+    fn grow(&mut self, <by>: int, times: int) { self.n += <by> * times }
+}
+impl Shape for Own {}
+struct Other { fn grow(&self, by: int) -> int { return by } }
+fn f[T: Shape](x: &mut T) {
+    x.grow(<by>: 3, times: 1)
+    Shape.grow(x, <by>: 1, times: 1)
+}
+fn main() {
+    let mut s = Sq(n: 1)
+    s.grow(<by>: 3, times: 1)
+    let mut l = Lazy(n: 1)
+    l.grow(<by>: 3, times: 1)
+    print(Other().grow(by: 1))
+}
+";
+        let plain = |text: &str| text.replace("<by>", "by");
+        let check = |at: usize, new: &str, want: &str| {
+            let asked = format!("{}|{}", plain(&src[..at]), plain(&src[at..]));
+            let reply = ask(&asked, "rename", vec![("newName", new.into())]);
+            let changes = reply.get("result").get("changes").get(URI).clone();
+            assert_eq!(edited(&asked, &changes), want, "{asked}");
+        };
+        let all = plain(&src.replace("<by>", "step"));
+        let lazy = src.find("_<by>").expect("it is there");
+        for (at, _) in src.match_indices("<by>") {
+            check(at, if at == lazy + 1 { "_step" } else { "step" }, &all);
+        }
+        // Without the `_`, only this one changes.
+        check(lazy, "by", &plain(&src.replace("_<by>", "by")));
+        check(lazy, "step", &all.replace("_step", "step"));
     }
 
     /// The length of an array can be made of constants.
@@ -12532,6 +12774,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         )));
         all.extend(programs_in(include_str!(
             "../tests/programs/traits_modules_run.txt"
+        )));
+        all.extend(programs_in(include_str!(
+            "../tests/programs/limits_modules_run.txt"
         )));
         assert!(all.len() > 8);
         all.extend(programs_in(USED_FROM_AFAR));
