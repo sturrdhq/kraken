@@ -19,12 +19,13 @@ fn main() {
 //> true
 ```
 
-- **All fields** of the struct have to be there, in any order. When the program is built, `clang` compares them with the header. If something is wrong or missing, the message says what C has.
+- **The fields** can be in any order. When the program is built, `clang` compares them with the header. If something is wrong or missing, the message says what C has.
+- **If C has more fields** than the program needs, write [`..`](#only-some-fields) after the last one.
 - **The places** of the fields in memory come from the header too. So C and Kraken use the same memory, nothing is copied, and it costs nothing.
 - **Names** can be words of Kraken, such as `in` or `when`.
 - A struct of which only C knows the fields is declared without them: [`struct sqlite3`](ref-c.md#types).
 
-This needs `clang` 16 or newer. Everything else on these pages works with older ones too.
+This needs `clang` 16 or newer. With an older one, a struct needs a `..`, and the message says so. Everything else on these pages works with older ones too.
 
 ## Fields
 
@@ -39,6 +40,27 @@ This needs `clang` 16 or newer. Everything else on these pages works with older 
 | `const char *`, `struct node *` | `*u8?`, `*mut node?` |
 
 A pointer always has a `?`, because C can write null there. A `bool` is always `true` or `false`, whatever number C writes.
+
+## Only some fields
+
+`..` means that C has more fields. In a new value, a `..` makes all others zero:
+
+```kraken
+extern "C" from "time.h" {
+    struct tm { tm_year: i32, tm_mon: i32, tm_mday: i32, .. }
+    fn timegm(date: *mut tm) -> i64
+}
+
+fn main() {
+    let mut date = tm(tm_year: 100, tm_mday: 1, ..)
+    print(timegm(&mut date))
+    print(date)
+}
+//> 946684800
+//> tm(tm_year: 100, tm_mon: 0, tm_mday: 1, ..)
+```
+
+The compiler can't know what is in the other fields. So such a value can't be compared with `==`, and can't go to another [task](concurrency.md). Its fields can do both.
 
 ## Use it
 
@@ -95,6 +117,71 @@ fn main() {
 
 Like all of C, it can only be used in the file that declares it. A [trait](ref-traits.md) can give it functions.
 
+## Unions
+
+A `union` has all of its fields in the same place in memory. Libraries use it for events: the first number says which kind it is, and so which field is in use:
+
+```kraken project
+// file: kraken.toml
+[package]
+name = "events"
+version = "0.1.0"
+
+[c]
+sources = ["c/events.c"]
+include = ["c"]
+
+// file: c/events.h
+#include <stdbool.h>
+
+enum { KEY = 1, CLICK = 2 };
+
+typedef struct { int type; int key; } KeyEvent;
+typedef struct { int type; float x, y; } ClickEvent;
+typedef union { int type; KeyEvent key; ClickEvent click; } Event;
+
+bool next_event(Event *event);
+
+// file: c/events.c
+#include "events.h"
+
+bool next_event(Event *event) {
+    static int round = 0;
+    round++;
+    if (round == 1) event->key = (KeyEvent){KEY, 32};
+    if (round == 2) event->click = (ClickEvent){CLICK, 10, 20.5};
+    return round <= 2;
+}
+
+// file: src/main.kr
+extern "C" from "events.h" {
+    const KEY: i32
+    const CLICK: i32
+    struct KeyEvent { key: i32, .. }
+    struct ClickEvent { x: f32, y: f32, .. }
+    union Event { type: i32, key: KeyEvent, click: ClickEvent }
+    fn next_event(event: *mut Event) -> bool
+}
+
+fn main() {
+    let mut event = Event(..)
+    while next_event(&mut event) {
+        when event.type {
+            KEY { print("key", event.key.key) }
+            CLICK { print("click", event.click.x, event.click.y) }
+            _ {}
+        }
+    }
+}
+//> key 32
+//> click 10 20.5
+```
+
+- **A new one** is all zero, `Event(..)`, or gets one field, `Event(type: 1)`.
+- **Reading a field** takes the bytes as they are, as in C. Only the program can know which field is in use.
+- **`..` after the last field** means that C has more of them, as in a struct.
+- **With a pointer** in one of its fields, only C can change the fields that are in the same place. Reading them always works.
+
 ## Pointers in fields
 
 Only a pointer that came from C can go into a field. `&x` is an error, because C could use it for longer than `x` lives:
@@ -122,7 +209,6 @@ A struct with a pointer in it can't go to another [task](concurrency.md).
 Each of these is an error that says so. A small C function in [`sources`](ref-c.md#libraries-and-c-files) can read them.
 
 - a struct itself as a parameter or result of a C function, and not a pointer to it
-- a `union`, and only some of the fields
 - a function in a field
 - fields with only some bits, `int a : 3`, and packed structs
 - an array without a length, or one of `bool`

@@ -13,10 +13,9 @@ fn largest_first(a: &i32, b: &i32) -> i32 { return *b - *a }
 
 fn main() {
     let mut numbers: [i32] = [3, 1, 2]
-    let count = numbers.len()
-    qsort(&mut numbers, count, 4, |a, b| *a - *b)
+    qsort(&mut numbers, numbers.len(), 4, |a, b| *a - *b)
     print(numbers)
-    qsort(&mut numbers, count, 4, largest_first)
+    qsort(&mut numbers, numbers.len(), 4, largest_first)
     print(numbers)
 }
 //> [1, 2, 3]
@@ -67,9 +66,8 @@ extern "C" from "stdlib.h" {
 
 fn main() {
     let mut numbers: [i32] = [3, 1, 2]
-    let count = numbers.len()
     let sign: i32 = -1
-    qsort(&mut numbers, count, 4, |a, b| (*a - *b) * sign)
+    qsort(&mut numbers, numbers.len(), 4, |a, b| (*a - *b) * sign)
 }
 ```
 
@@ -121,6 +119,47 @@ fn main() {
 - **`&mut fn(..)`** lets the closure change variables. With `&fn(..)` it can only read them.
 - **While it runs,** C can't call a closure that changes variables a second time. That is a [panic](ref-panics.md).
 - **During the call** is the only time when C can use it. For a function that C keeps, `.data` is an error, because the variables may be gone by then.
+
+### Two functions with one `void *`
+
+Some C functions take two functions, but only one `void *` for both. Then one of them can be a closure with variables. The other one gets the pointer as `*mut u8` and doesn't use it:
+
+```kraken project
+// file: kraken.toml
+[package]
+name = "walk"
+version = "0.1.0"
+
+[c]
+sources = ["c/walk.c"]
+include = ["c"]
+
+// file: c/walk.h
+void walk(void (*each)(void *data, int number), void (*done)(void *data, int count),
+          void *data);
+
+// file: c/walk.c
+#include "walk.h"
+
+void walk(void (*each)(void *data, int number), void (*done)(void *data, int count),
+          void *data) {
+    for (int i = 1; i <= 3; i++) each(data, i);
+    done(data, 3);
+}
+
+// file: src/main.kr
+extern "C" from "walk.h" {
+    fn walk(each: &mut fn(each.data, i32), done: &fn(*mut u8, i32), each.data)
+}
+
+fn main() {
+    let mut sum = 0
+    walk(|number| { sum += number as int }, |_data, count| { print("numbers:", count) })
+    print("sum:", sum)
+}
+//> numbers: 3
+//> sum: 6
+```
 
 ### Buttons and other events
 

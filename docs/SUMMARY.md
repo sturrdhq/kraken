@@ -152,4 +152,5 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 - [Project File](tool-project.md) — `kraken.toml`.
 - [Formatter](tool-fmt.md) — `kraken fmt`.
 - [Linter](tool-lint.md) — `kraken lint` and its rules.
+- [Reach](tool-reach.md) — what a program and its libraries can use.
 - [Editors](tool-editors.md) — VS Code, Neovim and Zed.
