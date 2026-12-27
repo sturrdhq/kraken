@@ -911,3 +911,22 @@ fn main() {
 //> 11
 //> two two 1 10
 //> 11
+
+=== views out of a list with nothing in it are kept
+struct Line { words: &[int], own: [int] }
+
+struct Page { line: &Line, n: int }
+
+fn keep(words: &[int], all: &mut [&[int]] from words) { all.push(words) }
+
+fn main() {
+    let lines: [Line] = []
+    let mut all: [&[int]] = []
+    for line in &lines {
+        let page = Page(line: line, n: 1)
+        keep(&*line.words, &mut all)
+        keep(&*page.line.words, &mut all)
+    }
+    print(all.len())
+}
+//> 0

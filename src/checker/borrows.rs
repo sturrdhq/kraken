@@ -163,13 +163,26 @@ impl<'a> FnChecker<'a> {
         (!matches!(ty, Type::Unknown | Type::Error)).then_some(ty)
     }
 
-    /// True if each lock in the borrows of a value comes with a borrow of data that isn't locked only. After a mistake that
-    /// was reported, there can be data behind a lock that came there later than the value was taken out.
-    pub(super) fn has_data_behind_locks(&self, borrows: &[BorrowEntry]) -> bool {
+    /// True if each lock in the borrows of a value of type `held` comes with a borrow of data that isn't locked only. After a
+    /// mistake that was reported, there can be data behind a lock that came there later than the value was taken out.
+    pub(super) fn has_data_behind_locks(&self, held: &Type, borrows: &[BorrowEntry]) -> bool {
+        let aims = self.registry.direct_pointees(held);
         let leads_on = |lock: &BorrowEntry| {
             let var = &self.vars[lock.target];
-            let is_there = |e: &BorrowEntry| paths_overlap(e.path_in(&var.ty), lock.path_in_target());
-            var.holds_borrows.iter().any(|e| e.points_at_target() && is_there(e))
+            // `line.words` goes through the pointer `line`. What that one points at isn't the data behind `words`.
+            let on_the_way = |n| match n {
+                0 => vec![var.ty.clone()],
+                _ => self.registry.types_at(&var.ty, &lock.fields[..n]),
+            };
+            let on_the_way: Vec<Type> = (0..lock.fields.len()).flat_map(on_the_way).collect();
+            let is_on_the_way = |e: &BorrowEntry| {
+                on_the_way.iter().any(|ty| matches!(ty, Type::Ref { .. }) && self.could_hold(ty, e))
+            };
+            // The lock of `page.line.words` is on `page.line`, and the value comes from further behind.
+            let locked = self.registry.direct_pointees(self.locked_field(lock).as_ref().unwrap_or(&var.ty));
+            let is_direct = locked.iter().any(|(_, data)| aims.iter().any(|(_, aim)| aim == data));
+            let is_there = |e: &BorrowEntry| paths_overlap(e.path_in(&var.ty), lock.path_in_target()) && !is_on_the_way(e);
+            is_direct && var.holds_borrows.iter().any(|e| e.points_at_target() && is_there(e))
         };
         let knows_data = borrows.iter().any(BorrowEntry::points_at_target);
         knows_data || !self.diagnostics.is_empty() || !borrows.iter().any(leads_on)
