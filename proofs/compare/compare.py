@@ -857,7 +857,12 @@ class Gen:
             y = g.new_name(); b = g.leave(); return s + [('unwrap', m, x, t, y, seen(t[1]), g.branch([(y, seen(t[1]))], r.randint(1, 4), d - 1, m != 'own' and (x, t, m)), b)]
         return s + [g.when(x, t, m, lambda ys, fs: g.branch([(y, seen(u)) for y, u in zip(ys, fs)], r.randint(0, 3), d - 1, m != 'own' and (x, t, m)))]
     def left(g, d):
-        """An arm for two cases, one of them with a pointer in it. It takes nothing out, changes what the pointer leads to, and uses the enum again."""
+        """An arm for two cases, one of them with a pointer in it. It takes nothing out, changes what the pointer leads to, and uses the enum again.
+        Or an arm for one case with a `&` in it, which only copies the `&`."""
+        if g.r.random() < .5:
+            s, l = g.let(L, ('new', I), True); a, p = g.let(RL, ('borrow', 0, L, ('v', l), ()), True); g.scopes[-1].remove((p, RL)); b, y = g.let(X, ('make', 0, (p,)), True)
+            names = tuple(tuple(g.new_name() for _ in fs) for _, fs in ENUMS['X']); first = g.change(L, ('v', l), ()) * (g.r.random() < .8) + g.look([(y, X)])
+            return s + a + b + [('when', ('own', False), y, X, names, first, g.branch(list(zip(names[1], ENUMS['X'][1][1])), g.r.randint(0, 2), d - 1))]
         s, l = g.let(L, ('new', I), True); a, p = g.let(ML, ('borrow', 1, L, ('v', l), ()), True); b, y = g.let(Y, ('make', 0, (p,)), True); names = tuple(tuple(g.new_name() for _ in fs) for _, fs in ENUMS['Y'])
         body = g.change(L, ('v', l), ()) * (g.r.random() < .8) + g.look([(y, Y)])
         return s + a + b + [('when', ('own', False), y, Y, names, g.branch(list(zip(names[0], ENUMS['Y'][0][1])), g.r.randint(0, 2), d - 1), body, again(body))]
@@ -1843,7 +1848,11 @@ class Kr:
                 s.out(d, '{'); s.out(d + 1, f'let {n[4]}: {kr(n[5])} = {x} else {{', n); s.block(n[7], d + 2); s.out(d + 1, '}'); s.block(n[6], d + 1); s.out(d, '}')
             elif k == 'when':
                 s.out(d, f'when {s.opened(*n[1], n[2])} {{', n)
-                for one, b2 in written(n): s.out(d + 1, ' | '.join(v + (f"({', '.join(ys)})" if ys else '') for _, v, ys in one) + ' {', n); s.block(b2, d + 2); s.out(d + 1, '}')
+                all_ = list(written(n))
+                for one, b2 in all_:
+                    # The last arm is often `_`, if it uses nothing.
+                    rest = one is all_[-1][0] and len(all_) > 1 and all(y == '_' for _, _, ys in one for y in ys) and len(repr(b2)) % 3
+                    s.out(d + 1, '_ {' if rest else ' | '.join(v + (f"({', '.join(ys)})" if ys else '') for _, v, ys in one) + ' {', n); s.block(b2, d + 2); s.out(d + 1, '}')
                 s.out(d, '}')
     def text(s):
         pre = ''.join(t + '\n' for t in s.types); return pre + '\n'.join(s.lines) + '\n', pre.count('\n')
