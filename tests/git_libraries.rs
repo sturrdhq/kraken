@@ -41,7 +41,8 @@ n=$#
 while [ $n -gt 0 ]; do
   arg="$1"; shift; n=$((n-1))
   case "$arg" in
-    https://*) arg="file://$top/servers/${arg#https://}" ;;
+    # As on GitHub, upper and lower case don't matter.
+    https://*) arg="file://$top/servers/$(printf %s "${arg#https://}" | tr A-Z a-z)" ;;
     ssh://git@*) arg="file://$top/servers/${arg#ssh://git@}" ;;
   esac
   set -- "$@" "$arg"
@@ -781,11 +782,6 @@ fn circles_and_spellings() {
         ("src/b.kr", "import \"a/low\"\npub fn n() -> int { return low.n() }\n"),
     ]);
     // On this server, `X/B` and `x/b` are the same, as on github.com.
-    let servers = computer.0.join("servers/github.com");
-    if !servers.join("X").exists() {
-        fs::create_dir_all(servers.join("X")).expect("a folder");
-        std::os::unix::fs::symlink(servers.join("x/b"), servers.join("X/B")).expect("a link");
-    }
     computer.kraken("add").is("added github.com/x/a 1.0.0\nadded github.com/x/b 1.0.0\n");
     computer.kraken("run").is("6\n");
     // `kraken.toml` says https for `a`, so nobody else decides that.
