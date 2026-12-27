@@ -156,6 +156,22 @@ fn line_of(far: &mut str, level: int) -> &str from far {
     return far
 }
 
+/// The same for a type that contains itself, but never more than 32 levels, because the values around this one are still
+/// being written too. `add_far` writes the rest.
+// lint: allow(unused-function)
+fn near_line_of(level: int) -> &str { return LINE[0..2 + 2 * (level < 32 ? level : 32) as usize] }
+
+/// Writes the spaces after the first 32 levels.
+// lint: allow(unused-function)
+fn add_far(out: &mut str, level: int) {
+    let mut left = level - 32
+    while left > 32 {
+        out.push_str(LINE[2..])
+        left -= 32
+    }
+    if left > 0 { out.push_str(LINE[2..2 + 2 * left as usize]) }
+}
+
 /// Explicit-stack writer for values nested past the recursion threshold.
 fn write_deep(out: &mut str, value: &Json, pretty: bool, base_depth: usize) {
     let mut open: [Open] = []
@@ -222,7 +238,7 @@ fn write_between(out: &mut str, i: usize, more: bool, level: usize) {
     for _ in 0..(more ? level : level - 1) { out.push_str("  ") }
 }
 
-/// Writes a number, avoiding float formatting and temporary strings for integers and short decimals.
+/// Writes a number. JSON has nothing for the ones that aren't finite.
 fn write_num(out: &mut str, value: float) {
     if value.is_finite() { out.push_str(f"{value}") } else { out.push_str("null") }
 }
@@ -237,6 +253,18 @@ fn plain_end(_text: &str, start: usize) -> usize { return start }
 
 /// A copy that only has as much memory as it needs. Then `out` is empty, but keeps its own memory.
 fn take_copy(out: &mut str) -> str { return (*out).copy() }
+
+/// True for a value that `OmitEmpty` leaves out.
+// lint: allow(unused-function)
+fn is_blank(value: &Json) -> bool {
+    when value {
+        Null { return true }
+        Str(text) { return text.is_empty() }
+        Array(items) { return items.is_empty() }
+        Object(members) { return members.is_empty() }
+        _ { return false }
+    }
+}
 
 /// Writes one character as text.
 // lint: allow(unused-function)

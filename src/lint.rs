@@ -1703,6 +1703,10 @@ fn all() -> int fails str {
         let lints = lints(src);
         let help: Vec<&str> = lints.iter().filter_map(|l| l.help.as_deref()).collect();
         assert_eq!(help, ["call it `_by` if that's on purpose"]);
+
+        // The function in the trait can leave a parameter to the `impl`s, and those have to use its name.
+        let src = "trait Shape { fn area(&self, by: int) -> int { return 1 } }\nimpl Shape for int {}\nimpl Shape for bool { fn area(&self, by: int) -> int { return by } }\nfn main() { print(1.area(2)) }";
+        assert_eq!(found(src), [("", String::new()); 0]);
     }
 
     #[test]
@@ -2026,6 +2030,24 @@ fn all() -> int fails str {
             "let s = Shape.Dot\nlet _a = try _area(&s)",
             &[("cannot-fail", "try _area(&s)")],
         );
+    }
+
+    /// Only the compiler knows the type of the error, and that `main` can't declare `fails`.
+    #[test]
+    fn help_for_an_error_that_is_not_declared() {
+        let handle = "handle the error with `else err { ... }`";
+        let cases = [
+            ("fn f() { fail str(\"a\") }\nfn main() { f() }", Some("add `fails str` to `f`".to_string())),
+            ("fn f() { fail \"a\" }\nfn main() { f() }", Some("add `fails &str` to `f`".to_string())),
+            ("fn main() { fail \"a\" }", None),
+            ("fn g() fails int { fail 1 }\nfn main() { try g() }", Some(format!("`main` cannot declare `fails`; {handle}"))),
+            ("fn g() fails int { fail 1 }\nfn f() { try g() }\nfn main() { f() }", Some(format!("add `fails i64` to `f`, or {handle}"))),
+        ];
+        for (src, help) in cases {
+            let all = lints(src);
+            assert_eq!(all.len(), 1, "{src}: {all:?}");
+            assert_eq!((all[0].rule, &all[0].help), ("cannot-fail", &help), "{src}");
+        }
     }
 
     #[test]

@@ -8,6 +8,9 @@
  *   alloc_test keep-here   small blocks are kept while large ones come and go
  *   alloc_test keep-there  the same, but another thread frees the large ones
  *   alloc_test large     threads grow, shrink and swap blocks of many MB
+ *   alloc_test large-last  threads need the same few sizes again and again
+ *   alloc_test large-sizes  many sizes in turn, and all places are taken
+ *   alloc_test large-direct  a kept block behind another, and addresses that look the same
  *   alloc_test large-once  one block grows, and leaves little behind
  *   alloc_test large-turn  many blocks grow in turn, and leave little behind
  *   alloc_test large-behind  zeros and growing blocks take kept pages behind them
@@ -36,6 +39,7 @@
 static atomic_size_t slab_bytes;
 static atomic_long large_live;
 static atomic_long mapped_live;
+static atomic_long mapped_calls;
 
 static void* counted_malloc(size_t n) {
     /* The tests never ask for this much, so it can only be a slab. */
@@ -54,6 +58,7 @@ static void counted_free(void* p) {
 static void* counted_mmap(void* place, size_t n, int allowed, int flags, int file, off_t at) {
     void* p = mmap(place, n, allowed, flags, file, at);
     if (p != MAP_FAILED) atomic_fetch_add(&mapped_live, (long)n);
+    atomic_fetch_add(&mapped_calls, 1);
     return p;
 }
 static int counted_munmap(void* p, size_t n) {
@@ -513,17 +518,164 @@ static void* large_thread(void* arg) {
     return NULL;
 }
 
-static void large(void) {
-    pthread_t t[LARGE_THREADS];
-    long before = atomic_load(&mapped_live);
-    for (size_t i = 0; i < LARGE_THREADS; i++) t[i] = start(large_thread, (void*)(uintptr_t)(i + 1u));
-    for (size_t i = 0; i < LARGE_THREADS; i++) join(t[i]);
-    for (size_t i = 0; i < 2u; i++) kr_free(large_swap[i].ptr, large_swap[i].size);
+/* The same few sizes again and again, and a few blocks at the same time. */
+static void* large_last_thread(void* arg) {
+    uint32_t s = (uint32_t)(uintptr_t)arg * 7919u;
+    enum { HELD = 11 };
+    Large held[HELD] = {{NULL, 0, 0}};
+    for (size_t step = 0; step < 1500u * SCALE; step++) {
+        /* Sometimes only one or two of them change, sometimes all. */
+        Large* l = &held[next_random(&s) % (step / 100u % 3u == 0 ? 2u : HELD)];
+        large_check(l, l->size);
+        if (l->ptr != NULL && l->size < 8u * 16384u && next_random(&s) % 3u == 0) {
+            l->ptr = (uint8_t*)kr_xrealloc(l->ptr, l->size, l->size + 16384u);
+            large_check(l, l->size);
+            l->size += 16384u;
+            large_fill(l, 0);
+            continue;
+        }
+        kr_free(l->ptr, l->size);
+        *l = (Large){NULL, (4u + next_random(&s) % 4u) * 16384u, next_random(&s)};
+        bool zeros = next_random(&s) % 4u == 0;
+        l->ptr = (uint8_t*)(zeros ? kr_xcalloc(l->size, 1) : kr_xmalloc(l->size));
+        for (size_t i = 0; zeros && i < l->size; i += 1000u) CHECK(l->ptr[i] == 0, "large-last: byte %zu isn't 0", i);
+        large_fill(l, 0);
+    }
+    for (size_t i = 0; i < HELD; i++) {
+        large_check(&held[i], held[i].size);
+        kr_free(held[i].ptr, held[i].size);
+    }
+    return NULL;
+}
+
+/* The bytes in all kept blocks. */
+static size_t large_kept(void) {
     size_t kept = 0;
 #if defined(__APPLE__)
     for (size_t i = 0; i < KR_KEPT; i++) kept += kr_kept[i].ptr != NULL ? kr_kept[i].size : 0;
-    CHECK(kept > 0 && kept == kr_kept_bytes && kept <= KR_KEPT_BYTES, "large: %zu bytes are kept", kept);
+    for (size_t i = 0; i < KR_LAST; i++) kept += kr_last[i] != NULL ? i << 14 : 0;
+    for (size_t i = 0; i < KR_RESTS; i++) kept += kr_rest[i].size;
+    CHECK(kept > 0 && kept == kr_kept_bytes && kept <= KR_KEPT_BYTES, "%zu bytes are kept, %zu counted", kept, kr_kept_bytes);
 #endif
+    return kept;
+}
+
+/* All places are taken by small blocks. Then a program needs many sizes in turn, like a server with a buffer for each
+ * request. After a few rounds, each size has to find its own block again. */
+static void large_sizes(void) {
+#if defined(__APPLE__)
+    enum { SMALL = 600, SIZES = 64, WARM = 4, ROUNDS = 50 };
+    static uint8_t* small[SMALL];
+    static uint8_t* own[SIZES];
+    for (size_t i = 0; i < SMALL; i++) small[i] = (uint8_t*)kr_xmalloc((4u + i % 5u) * 16384u);
+    for (size_t i = 0; i < SMALL; i += 2u) kr_free(small[i], (4u + i % 5u) * 16384u);
+    CHECK(kr_kept_count == KR_KEPT, "large-sizes: only %zu places are taken", kr_kept_count);
+    for (size_t round = 0; round < ROUNDS; round++) {
+        for (size_t k = 0; k < SIZES; k++) {
+            size_t size = (5u + k) * 16384u;
+            uint8_t* p = (uint8_t*)kr_xmalloc(size);
+            CHECK(round < WARM || p == own[k], "large-sizes: round %zu, size %zu has another block", round, size);
+            own[k] = p;
+            p[0] = 1;
+            p[size - 1u] = 1;
+            kr_free(p, size);
+        }
+    }
+    large_kept();
+    /* Two blocks of one size: only one has a place of its own. The other has to stay too, and a small one goes. */
+    size_t size = 150u * 16384u;
+    uint8_t* wall = (uint8_t*)kr_xmalloc(size + 16384u);
+    uint8_t* a = (uint8_t*)kr_xmalloc(size);
+    uint8_t* wall2 = (uint8_t*)kr_xmalloc(size + 16384u);
+    uint8_t* b = (uint8_t*)kr_xmalloc(size);
+    long live = atomic_load(&mapped_live);
+    kr_free(a, size);
+    kr_free(b, size);
+    large_kept();
+    live = atomic_load(&mapped_live) - live;
+    CHECK(live < 0 && live > -(long)size, "large-sizes: %ld bytes went back to the system", -live);
+    live = atomic_load(&mapped_live);
+    a = (uint8_t*)kr_xmalloc(size);
+    b = (uint8_t*)kr_xmalloc(size);
+    CHECK(atomic_load(&mapped_live) == live, "large-sizes: a large block went away, and the small ones stayed");
+    kr_free(a, size);
+    kr_free(b, size);
+    /* A very large block that is needed again and again stays too, and small ones go for it. */
+    CHECK(kr_kept_bytes > 3u * KR_HUGE, "large-sizes: only %zu bytes are kept", kr_kept_bytes);
+    size_t before = kr_kept_bytes;
+    kr_free(kr_xmalloc(KR_HUGE), KR_HUGE);
+    CHECK(large_kept() <= before, "large-sizes: %zu bytes are kept, %zu before", kr_kept_bytes, before);
+    long calls = atomic_load(&mapped_calls);
+    for (size_t i = 0; i < 20u; i++) kr_free(kr_xmalloc(KR_HUGE), KR_HUGE);
+    calls = atomic_load(&mapped_calls) - calls;
+    CHECK(calls == 0, "large-sizes: the very large block came from the system %ld times", calls);
+    kr_free(wall, size + 16384u);
+    kr_free(wall2, size + 16384u);
+    for (size_t i = 1; i < SMALL; i += 2u) kr_free(small[i], (4u + i % 5u) * 16384u);
+    large_kept();
+#endif
+}
+
+/* Two cases that need another thread at the right moment, or addresses that are far apart, so they are built by hand. */
+static void large_direct(void) {
+#if defined(__APPLE__)
+    const size_t u = 16384;
+    /* A block whose bytes have to be 0 grows into a kept one that is full of ones. */
+    uint8_t* p = kr_map(NULL, 10u * u);
+    memset(p, 0, 6u * u);
+    memset(p + 6u * u, 255, 4u * u);
+    kr_large_keep((KrLarge){p + 6u * u, 4u * u});
+    uint8_t* q = (uint8_t*)kr_large_resize((KrLarge){p, 6u * u}, 10u * u, true);
+    CHECK(q == p, "large-direct: the block has moved");
+    for (size_t i = 0; i < 10u * u; i++) CHECK(q[i] == 0, "large-direct: byte %zu isn't 0", i);
+    /* One that can't grow there moves to another kept block, and its new bytes have to be 0 too. */
+    p = kr_map(NULL, 40u * u);
+    memset(p, 0, 6u * u);
+    memset(p + 20u * u, 255, 20u * u);
+    kr_large_keep((KrLarge){p + 20u * u, 20u * u});
+    q = (uint8_t*)kr_large_resize((KrLarge){p, 6u * u}, 20u * u, true);
+    CHECK(q == p + 20u * u, "large-direct: the block didn't move to the kept one");
+    for (size_t i = 0; i < 20u * u; i++) CHECK(q[i] == 0, "large-direct: byte %zu isn't 0 after the move", i);
+    kr_large_settle_all();
+    while (kr_kept_count > 0) kr_kept_bytes -= kr_large_cut(0, SIZE_MAX).size;
+    /* A kept block whose page number has the same lowest 32 bits as the end of ours, and one like that at the start. The
+     * thread checker doesn't allow memory that far away. */
+#if !defined(__has_feature) || !__has_feature(thread_sanitizer)
+    uint8_t* a = kr_map(NULL, 24u * u);
+    size_t apart = (size_t)1 << 44;
+    int fixed = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+    CHECK(mmap(a, 8u * u, PROT_NONE, fixed, -1, 0) == a, "large-direct: no wall in front");
+    CHECK(mmap(a + 16u * u, 8u * u, PROT_NONE, fixed, -1, 0) == a + 16u * u, "large-direct: no wall behind");
+    uint8_t* ours = a + 8u * u;
+    uint8_t* front = a + apart;
+    uint8_t* back = a + 16u * u + apart;
+    CHECK(mmap(front, 8u * u, PROT_READ | PROT_WRITE, fixed, -1, 0) == front, "large-direct: no memory in front");
+    CHECK(mmap(back, 8u * u, PROT_READ | PROT_WRITE, fixed, -1, 0) == back, "large-direct: no memory behind");
+    CHECK(kr_page(front + 8u * u) == kr_page(ours) && kr_page(back) == kr_page(ours + 8u * u), "large-direct: other bits");
+    kr_large_keep((KrLarge){front, 8u * u});
+    kr_large_settle_all();
+    kr_large_keep((KrLarge){back, 8u * u});
+    kr_large_settle_all();
+    CHECK(kr_large_behind(ours + 8u * u, 1, 8u * u) == 0, "large-direct: took a block that isn't behind");
+    kr_large_keep((KrLarge){ours, 8u * u});
+    kr_large_settle_all();
+    size_t kept = 0;
+    for (size_t i = 0; i < kr_kept_count; i++) {
+        CHECK(kr_kept[i].size == 8u * u, "large-direct: a block with %zu bytes is kept", kr_kept[i].size);
+        kept += kr_kept[i].size;
+    }
+    CHECK(kr_kept_count == 3u && kept == kr_kept_bytes, "large-direct: %zu blocks, %zu bytes", kr_kept_count, kept);
+#endif
+#endif
+}
+
+static void large(void* (*thread)(void*)) {
+    pthread_t t[LARGE_THREADS];
+    long before = atomic_load(&mapped_live);
+    for (size_t i = 0; i < LARGE_THREADS; i++) t[i] = start(thread, (void*)(uintptr_t)(i + 1u));
+    for (size_t i = 0; i < LARGE_THREADS; i++) join(t[i]);
+    for (size_t i = 0; i < 2u; i++) kr_free(large_swap[i].ptr, large_swap[i].size);
+    size_t kept = large_kept();
     long live = atomic_load(&mapped_live) - before;
     CHECK(live == (long)kept, "large: %ld bytes came from the system, %zu are kept", live, kept);
 }
@@ -653,14 +805,17 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "handoff") == 0) handoff();
     else if (strcmp(mode, "swap") == 0) swap();
     else if (strcmp(mode, "exits") == 0) exits();
-    else if (strcmp(mode, "large") == 0) large();
+    else if (strcmp(mode, "large") == 0) large(large_thread);
+    else if (strcmp(mode, "large-last") == 0) large(large_last_thread);
+    else if (strcmp(mode, "large-sizes") == 0) large_sizes();
+    else if (strcmp(mode, "large-direct") == 0) large_direct();
     else if (strcmp(mode, "large-once") == 0) large_once();
     else if (strcmp(mode, "large-turn") == 0) large_turn();
     else if (strcmp(mode, "large-behind") == 0) large_behind();
     else if (strcmp(mode, "large-again") == 0) large_again();
     else if (strcmp(mode, "large-zeros") == 0) large_zeros();
     else {
-        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-once|large-turn|large-behind|large-again|large-zeros\n");
+        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-last|large-sizes|large-direct|large-once|large-turn|large-behind|large-again|large-zeros\n");
         return 2;
     }
     return 0;

@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Program, UnaryOp};
 use crate::names::module_of;
@@ -1144,11 +1145,13 @@ pub struct TypeRegistry {
     /// The traits, by their full names.
     pub traits: HashMap<String, TraitDef>,
     /// The `impl`s for each type, by the name it is declared with, or `i64` for a built-in one.
-    pub impls: HashMap<String, Vec<ImplDef>>,
+    pub impls: HashMap<String, Arc<Impls>>,
     /// The limits of each generic function and type that has any, by the name it is declared with.
     pub limits: HashMap<String, Vec<Limit>>,
     /// The trait that a call in generic code means because of a limit, by the place of the function's name.
     pub by_limit: HashMap<Span, String>,
+    /// What `fields()` of an `impl Codable` says, by the name that the struct is declared with.
+    pub json_fields: HashMap<String, JsonFields>,
     /// Where the name of each struct, enum and trait is declared, also of generic ones.
     pub type_places: HashMap<String, Span>,
     /// The structs with an `auto fn close(self)`, by the name they are declared with.
@@ -1206,6 +1209,54 @@ pub struct ImplDef {
     pub limits: Vec<(usize, String)>,
 }
 
+/// The `impl`s for one type, in the order in which they were found.
+#[derive(Debug, Clone, Default)]
+pub struct Impls {
+    all: Vec<ImplDef>,
+    /// Where the `impl` of each trait is in `all`.
+    by_trait: HashMap<String, usize>,
+    /// Where the `impl`s are whose trait has a function with this name.
+    by_function: HashMap<String, Vec<usize>>,
+}
+
+impl Impls {
+    pub fn push(&mut self, def: ImplDef) {
+        let at = self.all.len();
+        self.by_trait.entry(def.of_trait.clone()).or_insert(at);
+        for name in def.functions.keys() {
+            self.by_function.entry(name.clone()).or_default().push(at);
+        }
+        self.all.push(def);
+    }
+
+    /// Says which names the type has these functions of the trait under.
+    pub fn store_under(&mut self, of_trait: &str, names: impl Iterator<Item = (String, String)>) {
+        let Some(&at) = self.by_trait.get(of_trait) else { return };
+        for (name, stored) in names {
+            if self.all[at].functions.insert(name.clone(), stored).is_none() {
+                self.by_function.entry(name).or_default().push(at);
+            }
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ImplDef> {
+        self.all.iter()
+    }
+
+    pub fn of(&self, of_trait: &str) -> Option<&ImplDef> {
+        self.by_trait.get(of_trait).map(|&at| &self.all[at])
+    }
+
+    pub fn of_mut(&mut self, of_trait: &str) -> Option<&mut ImplDef> {
+        self.by_trait.get(of_trait).map(|&at| &mut self.all[at])
+    }
+
+    /// The ones whose trait has a function with this name.
+    pub fn with_function(&self, name: &str) -> impl Iterator<Item = &ImplDef> {
+        self.by_function.get(name).into_iter().flatten().map(|&at| &self.all[at])
+    }
+}
+
 /// One trait that a type parameter must have: the `Shape` in `fn total[T: Shape](...)`.
 #[derive(Debug, Clone)]
 pub struct Limit {
@@ -1218,6 +1269,9 @@ pub struct Limit {
     pub at: Span,
 }
 
+/// The trait of `std/json` that a type also has without an `impl`, if JSON can read and write it.
+pub const CODABLE: &str = "std/json::Codable";
+
 /// Whether a type has a trait.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HasTrait {
@@ -1229,6 +1283,29 @@ pub enum HasTrait {
         inner: Type,
         needs: String,
     },
+}
+
+/// What `fields()` of an `impl Codable` says about a struct.
+#[derive(Debug, Clone)]
+pub struct JsonFields {
+    /// The `impl`, up to the `{`.
+    pub at: Span,
+    /// The name of the function in the program, without the type.
+    pub function: String,
+    /// Only the fields that are in the list.
+    pub fields: HashMap<String, JsonField>,
+}
+
+/// What is different about a field in JSON.
+#[derive(Debug, Clone, Default)]
+pub struct JsonField {
+    pub name: Option<String>,
+    /// Never written, but still read.
+    pub omit: bool,
+    /// Only written with a value.
+    pub omit_none: bool,
+    /// Only written if it isn't empty, and empty if it is missing.
+    pub omit_empty: bool,
 }
 
 /// See `TypeRegistry::compared`.
@@ -2412,7 +2489,10 @@ impl TypeRegistry {
             // The function can also store a new pointer in a field of it.
             held.remove(&name);
         }
-        whole.iter().for_each(|t| add_slot(t, &mut slots));
+        for t in &whole {
+            add_slot(t, &mut slots);
+            self.add_unknown_slot(t, &mut slots);
+        }
         if slots.contains(&Type::Unknown) || slots.contains(&Type::Error) {
             return None;
         }
@@ -2653,15 +2733,17 @@ impl TypeRegistry {
 
     /// True if this function of the trait has a mistake in the `impl` for `owner`.
     pub fn is_wrong_impl(&self, owner: &str, of_trait: &str, name: &str) -> bool {
-        let mut all = self.impls.get(self.declared_name(owner)).into_iter().flatten();
-        all.any(|i| i.of_trait == of_trait && i.wrong.contains(name))
+        self.impl_of(owner, of_trait).is_some_and(|i| i.wrong.contains(name))
+    }
+
+    /// The `impl` that gives the type `owner` this trait.
+    pub fn impl_of(&self, owner: &str, of_trait: &str) -> Option<&ImplDef> {
+        self.impls.get(self.declared_name(owner))?.of(of_trait)
     }
 
     /// The name that the type `owner` has the function `name` of a trait under, if it has the trait.
     pub fn function_of_trait(&self, owner: &str, of_trait: &str, name: &str) -> Option<&str> {
-        let all = self.impls.get(self.declared_name(owner))?;
-        let of = all.iter().find(|i| i.of_trait == of_trait)?;
-        of.functions.get(name).map(String::as_str)
+        self.impl_of(owner, of_trait)?.functions.get(name).map(String::as_str)
     }
 
     /// The limits of the type parameters in a function or type, by the name it is declared with.
@@ -2684,11 +2766,11 @@ impl TypeRegistry {
                 };
             }
             Type::Ref { .. } | Type::StrView => return no(),
+            _ if of_trait == CODABLE => return crate::checker::is_codable(self, ty, here),
             _ => Self::owner_name(ty),
         };
-        let all = owner.and_then(|owner| self.impls.get(self.declared_name(owner)));
-        match all.into_iter().flatten().find(|i| i.of_trait == of_trait) {
-            Some(i) => self.fits_impl(owner.unwrap_or_default(), i, here),
+        match owner.and_then(|owner| Some((owner, self.impl_of(owner, of_trait)?))) {
+            Some((owner, i)) => self.fits_impl(owner, i, here),
             None => no(),
         }
     }
@@ -2784,6 +2866,11 @@ impl TypeRegistry {
     /// True if a type parameter appears anywhere in `ty`.
     pub fn mentions_stand_in(&self, ty: &Type) -> bool {
         self.mentions_one_of(ty, &|name| self.stand_ins.contains(name))
+    }
+
+    /// The same for one that has no limit in the code that is checked now.
+    pub fn mentions_open(&self, ty: &Type) -> bool {
+        self.mentions_one_of(ty, &|name| self.stand_ins.contains(name) && !self.limited.contains(name))
     }
 
     /// True if the struct or enum that `is_one` looks for appears anywhere in `ty`.

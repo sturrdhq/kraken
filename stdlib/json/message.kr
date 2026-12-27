@@ -56,6 +56,35 @@ fn error_at(text: &str, at: usize, code: u8, what: &str) -> ParseError {
     )
 }
 
+/// The error for a type with a field that has `Omit`. If `hidden` isn't 0, the value of such a field starts there, and
+/// the mistake is in it. Then the message only says what kind of value it found, because messages end up in logs.
+// lint: allow(unused-function)
+fn error_with_omitted(text: &str, at: usize, code: u8, what: &str, hidden: usize) -> ParseError {
+    let mut error = error_at(text, at, code == 29u8 ? 22u8 : code, what)
+    if code == 29u8 { error.message.push_str(". Because of `Omit`, it is never written") }
+    // Without a path, the text isn't JSON, and the message doesn't have a value in it.
+    if hidden == 0 || error.path.is_empty() { return error }
+    error.path = path_to(text, hidden)
+    let found = when text.byte(at) else 0u8 {
+        34u8 { "text" }
+        91u8 { "a list" }
+        123u8 { "an object" }
+        102u8 | 116u8 { "`true` or `false`" }
+        110u8 { "`null`" }
+        _ { "a number" }
+    }
+    when code {
+        20u8 { error.message = f"this number doesn't fit in {what}" }
+        21u8 { error.message = str("expected a whole number") }
+        23u8 { error.message = str("a name is there twice") }
+        24u8 { error.message = f"expected one character, found {found}" }
+        25u8 { error.message = f"expected {what}, found {found}" }
+        28u8 { error.message = f"a name has to be {what}" }
+        _ {}
+    }
+    return error
+}
+
 fn starts_value(b: u8) -> bool {
     when b {
         34u8 | 45u8 | 91u8 | 102u8 | 110u8 | 116u8 | 123u8 { return true }
@@ -207,9 +236,6 @@ fn error_message(code: u8) -> &str {
         5u8 { return "expected `:`" }
         6u8 { return "expected `,` or `}`" }
         7u8 { return "more than 128 arrays and objects inside each other" }
-        8u8 { return "expected `true`" }
-        9u8 { return "expected `false`" }
-        10u8 { return "expected `null`" }
         11u8 { return "a number can't start with `0`" }
         12u8 { return "expected a digit" }
         13u8 { return "this number is too large" }

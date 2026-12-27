@@ -36,7 +36,8 @@ impl<'a> FnChecker<'a> {
         let params = op.params(&item);
         if args.len() != params.len() || args.iter().any(|a| a.name.is_some()) {
             let names: Vec<&str> = params.iter().map(|(name, _)| *name).collect();
-            self.error(
+            self.mistake(
+                "argument-form",
                 match names.len() {
                     0 => format!("`.{name}()` takes no arguments"),
                     1 => format!("`.{name}({})` expects 1 positional argument", names[0]),
@@ -103,10 +104,10 @@ impl<'a> FnChecker<'a> {
             self.report(found.with_code("read-only-borrow"));
         }
         if let Some(p) = &place {
-            self.check_place_not_locked(p, true, "make room in", span);
+            self.check_place_not_locked(p, true, "reserve room in", span);
         }
         if args.len() != 1 || args[0].name.is_some() {
-            self.error("`.reserve(n)` expects 1 positional argument", span);
+            self.mistake("argument-form", "`.reserve(n)` expects 1 positional argument", span);
             self.check_args(args);
             return ExprInfo::void();
         }
@@ -150,7 +151,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         if args.len() != 2 || args.iter().any(|arg| arg.name.is_some()) {
-            self.error("`.slice(start, end)` expects 2 positional arguments", span);
+            self.mistake("argument-form", "`.slice(start, end)` expects 2 positional arguments", span);
             return ExprInfo::error();
         }
         if let Some(p) = place {
@@ -174,7 +175,7 @@ impl<'a> FnChecker<'a> {
         let mut index = self.check_index_value(&arg.value);
         self.needs_value(&mut index, &arg.value);
         if !index.ty.is_error() && !index.ty.is_int() {
-            self.error(format!("{what} must be an integer, found `{}`", index.ty), arg.span);
+            self.mistake("operand-type", format!("{what} must be an integer, found `{}`", index.ty), arg.span);
         }
         index.ty.is_int()
     }

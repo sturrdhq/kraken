@@ -967,7 +967,7 @@ impl<'a> Printer<'a> {
         }
         match i.type_params.is_empty() {
             true => docs.push(self.type_expr(i.ty.behind_module())),
-            false => docs.extend([self.tok(), self.type_params(&i.type_params, &i.type_limits)]),
+            false => docs.extend([self.tok(), self.type_params(&i.type_params, &i.type_limits, &[])]),
         }
         docs.push(text(" "));
         docs.push(self.fields_in_braces(0, &i.functions, |_, _| Doc::Nil));
@@ -2434,6 +2434,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
+            include_str!("../tests/programs/pointer_fields_run.txt"),
         ];
         let mut all: Vec<String> = files
             .into_iter()

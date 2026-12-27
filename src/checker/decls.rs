@@ -63,6 +63,11 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) lent_by_limits: HashSet<Span>,
     /// The generic declaration that is written out or checked now. Its limits count there.
     pub(super) current: String,
+    /// The function whose limits count in the body that is checked now, if that belongs to another function (see
+    /// `check_what_is_called`).
+    pub(super) within: Option<String>,
+    /// The versions that a function with limits calls, each with the place of the call.
+    pub(super) called: Vec<(Span, String)>,
     /// True once every `impl` is declared. Until then, `early_types` has the types whose limits have to be checked.
     pub(super) impls_known: bool,
     pub(super) early_types: Vec<EarlyType>,
@@ -112,6 +117,7 @@ impl<'p> ProgramChecker<'p> {
             }
         }
         self.check_impls();
+        self.read_json_fields(program);
         self.registry.analyze_recursive_types();
         self.check_recursive_value_types(&program.items);
         self.check_top_level_array_sizes(&program.items);

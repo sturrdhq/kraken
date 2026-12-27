@@ -226,6 +226,9 @@ fn wrong_texts() {
     show[[int]]("[1 2]")
     show[int]("\"5\"")
     show[int?]("nul")
+    show[[str]?]("nope")
+    show[[int?]]("[1, null, nil]")
+    show[[int?]]("[null, n")
     show[Inner]("nul")
     show[Inner]("{\"x\": nulls, \"y\": \"\"}")
     show[Inner]("true")
@@ -369,6 +372,8 @@ fn escapes() {
 
 struct Tree { kids: [Tree] }
 
+struct Chain { id: int, next: Chain?, by: [str: Chain], leaf: Tree }
+
 fn deep_lines() {
     let mut tree = Tree(kids: [])
     for _ in 0..40 { tree = Tree(kids: [tree]) }
@@ -380,6 +385,31 @@ fn deep_lines() {
     }
     let back: Json = json.parse(&text) else { return }
     print(most, text == back.to_pretty(), json.stringify(&tree) == back.to_text())
+
+    // Every number of levels, around 32 and 64 too.
+    let mut wrong = 0
+    let mut chain = Chain(id: 0, next: none, by: [:], leaf: Tree(kids: []))
+    for i in 1..100 {
+        chain = i % 5 == 0 ?
+            Chain(
+                id: i,
+                next: none,
+                by: [str("a"): chain, str("b"): leaf(i)],
+                leaf: Tree(kids: []),
+            ) :
+            Chain(id: i, next: chain, by: [:], leaf: Tree(kids: [Tree(kids: []), Tree(kids: [])]))
+        let text = json.pretty(&chain)
+        let back: Json = json.parse(&text) else err {
+            print(i, err.to_text())
+            return
+        }
+        if text != back.to_pretty() { wrong += 1 }
+    }
+    print(wrong)
+}
+
+fn leaf(id: int) -> Chain {
+    return Chain(id: id, next: none, by: [:], leaf: Tree(kids: [Tree(kids: [])]))
 }
 
 // ---- fields with odd names, and in another order ----
@@ -714,7 +744,10 @@ fn main() {
 //> line 1, column 5: expected a value
 //> line 1, column 4: expected `,` or `]`
 //> line 1, column 1: expected a number, found "5"
-//> line 1, column 4: expected `null`, but the text ended
+//> line 1, column 1: expected a value
+//> line 1, column 1: expected a value
+//> line 1, column 11: expected a value
+//> line 1, column 8: expected a value
 //> line 1, column 1: expected a value
 //> line 1, column 7: expected a value
 //> line 1, column 1: expected an object, found true
@@ -808,6 +841,7 @@ fn main() {
 //>   2
 //> ]
 //> 162 true true
+//> 0
 //> read 1
 //> close a
 //> close b

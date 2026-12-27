@@ -1401,6 +1401,9 @@ impl<'p> ProgramChecker<'p> {
         }
         loop {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
+            if let Some(within) = &self.within {
+                checker.limits = self.registry.limits_in(within);
+            }
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
             if !checker.findings.own_loops.is_empty() {
                 let mut own_loops = OwnLoops(checker.findings.own_loops);
@@ -1468,6 +1471,13 @@ impl<'p> ProgramChecker<'p> {
     }
 
     fn use_findings(&mut self, caller: &str, kind: BodyKind, findings: Findings) {
+        if self.alone && !self.registry.limited.is_empty() {
+            self.called = findings.calls.iter().map(|(span, key)| (*span, key.clone())).collect();
+            self.called.sort_by_key(|(span, _)| span.start);
+        }
+        if self.within.is_some() {
+            return;
+        }
         if self.alone {
             self.settled_sites.extend(findings.settled_sites);
             self.open_sites.extend(findings.open_sites);
@@ -1483,6 +1493,7 @@ impl<'p> ProgramChecker<'p> {
             BodyKind::Version => {
                 let called = calls.iter().map(|(_, key)| key).chain(&findings.equals);
                 self.calls.add_inside(caller, called.map(String::as_str));
+                self.calls.add_in_generic(caller, &calls);
             }
             BodyKind::Ordinary | BodyKind::Alone => self.calls.add(caller, &calls),
         }
@@ -1631,10 +1642,12 @@ impl<'p> ProgramChecker<'p> {
         self.diagnostics.append(&mut with_borrow.in_impls);
         let missing_from = with_borrow.diagnostics.into_iter().filter(lacks_from);
         let certain = plain.diagnostics.into_iter().filter(|d| is_certain(d, stand_ins));
-        let stored = with_borrow.by_limits.into_iter().filter(|d| !plain.by_limits.contains(d));
-        let stored: Vec<Diagnostic> = stored.collect();
-        for d in missing_from.chain(stored).chain(certain).chain(plain.by_limits) {
-            if d.span != Span::default() && !self.diagnostics.contains(&d) {
+        let mut others: Vec<Diagnostic> =
+            with_borrow.by_limits.into_iter().chain(certain).chain(plain.by_limits).collect();
+        others.sort_by_key(|d| d.span.start);
+        for d in missing_from.chain(others) {
+            let is_known = self.diagnostics.iter().any(|known| known.span == d.span && known.message == d.message);
+            if d.span != Span::default() && !is_known {
                 self.diagnostics.push(d);
             }
         }
@@ -1741,6 +1754,10 @@ impl<'p> ProgramChecker<'p> {
             alone.check_impls();
             alone.in_impls = alone.diagnostics.split_off(before);
         }
+        let mut with_calls = Vec::new();
+        // Only a function with limits needs the others again.
+        let is_limited = !holds_borrow && !alone.registry.limits.is_empty();
+        let mut checked = Vec::new();
         for mut v in own {
             alone.in_versions.append(&mut v.found);
             let before = alone.diagnostics.len();
@@ -1750,9 +1767,21 @@ impl<'p> ProgramChecker<'p> {
             alone.check_function(&v.decl, &v.env);
             let found = match holds_borrow {
                 true => alone.take_stored_by_limits(before),
-                false => alone.take_certain_by_limits(&template, before),
+                false => {
+                    let params = v.env.values().filter_map(TypeRegistry::owner_name).map(str::to_string).collect();
+                    alone.take_certain_by_limits(&template, &params, before)
+                }
             };
             alone.by_limits.extend(found);
+            let called = std::mem::take(&mut alone.called);
+            if is_limited {
+                with_calls.extend((!called.is_empty()).then_some((template, called)));
+                checked.push(v);
+            }
+        }
+        if !with_calls.is_empty() {
+            alone.waiting.extend(checked.into_iter().map(|v| (v.decl.key(), v)));
+            alone.check_what_is_called(with_calls);
         }
         let in_types = std::mem::take(&mut alone.in_types).into_values().flatten();
         let found = in_types.chain(std::mem::take(&mut alone.in_versions));
@@ -1830,6 +1859,7 @@ fn lacks_from(d: &Diagnostic) -> bool {
 const CERTAIN: &[&str] = &[
     "ambiguous-method",
     "argument-count",
+    "argument-form",
     "block-borrows-local",
     "borrow-conflict",
     "cannot-construct",
@@ -1862,6 +1892,7 @@ const CERTAIN: &[&str] = &[
     "next-signature",
     "not-generic",
     "not-mutable",
+    "out-of-range",
     "points-into-moved",
     "private-field-in-constructor",
     "private-field",
@@ -1872,6 +1903,7 @@ const CERTAIN: &[&str] = &[
     "return-local-borrow",
     "self-borrow",
     "short-lived-store",
+    "take-from-fixed",
     "trait-not-imported",
     "try-borrows-local",
     "type-argument-count",
@@ -1895,6 +1927,7 @@ const CERTAIN_WITHOUT_TYPE_PARAMETERS: &[&str] = &[
     "field-count",
     "map-key-type",
     "missing-cases",
+    "operand-type",
     "outside-loop",
     "pattern-type",
     "return-in-void",
@@ -1920,14 +1953,19 @@ pub(super) fn is_certain(d: &Diagnostic, stand_ins: &HashSet<String>) -> bool {
         pointers.iter().for_each(|p| ty = ty.replace(p, ""));
         ty
     };
-    // With its module, a name is still one word: the `T` in `T::Client` isn't a type parameter.
-    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | ':');
-    let is_open = |text: &str| text.split(|c| !in_word(c)).any(|word| stand_ins.contains(word.trim_matches(':')));
     match code {
         "no-such-member" | "no-next" => d.message.split('`').nth(1).is_some_and(|ty| !stand_ins.contains(&bare(ty))),
         _ if CERTAIN.contains(&code) => true,
-        _ => CERTAIN_WITHOUT_TYPE_PARAMETERS.contains(&code) && !d.texts().any(is_open),
+        _ => CERTAIN_WITHOUT_TYPE_PARAMETERS.contains(&code) && !is_about(d, stand_ins),
     }
+}
+
+/// True if one of these type parameters appears anywhere in the diagnostic.
+pub(super) fn is_about(d: &Diagnostic, stand_ins: &HashSet<String>) -> bool {
+    // With its module, a name is still one word: the `T` in `T::Client` isn't a type parameter.
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | ':');
+    let is_one = |word: &str| stand_ins.contains(word.trim_matches(':'));
+    d.texts().any(|text| text.split(|c| !in_word(c)).any(is_one))
 }
 
 // =============================================================================
@@ -2242,10 +2280,11 @@ impl<'a> FnChecker<'a> {
 
     /// True if a generic function is checked by itself, and only the actual types tell what the type
     /// of a list or map is, as in `T(items: [none, 1])`. Its items can't be compared with each other.
+    /// A `T` with a limit is never a list or a map.
     pub(super) fn type_is_open(&self, expected: Option<&Type>) -> bool {
         self.kind == BodyKind::Alone
             && match expected {
-                Some(ty) => ty.is_error() || self.registry.mentions_stand_in(ty),
+                Some(ty) => ty.is_error() || self.registry.mentions_open(ty),
                 None => self.in_open_call,
             }
     }
@@ -2686,7 +2725,7 @@ impl<'a> FnChecker<'a> {
 
     /// Rejects a type that JSON has nothing for, and one with a field that is private here.
     fn check_json(&mut self, way: Way, ty: &Type, call: Span) {
-        if let Some(problem) = json::problem(self.registry, ty, way) {
+        if let Some(problem) = json::problem(self.registry, ty, way, self.limits) {
             let mut found = Diagnostic::error(problem.message, call).with_code("no-json").with_some_help(problem.help);
             if let Some((place, label)) = problem.label {
                 found = found.with_label(place, label);
@@ -2694,7 +2733,7 @@ impl<'a> FnChecker<'a> {
             self.report(found);
             return;
         }
-        for (owner, field) in json::private_fields(self.registry, ty) {
+        for (owner, field) in json::private_fields(self.registry, ty, way) {
             if self.registry.is_private(&self.fn_name, &owner, &field, false) {
                 let private = PrivateInJson { way, owner, field, call };
                 match self.kind {

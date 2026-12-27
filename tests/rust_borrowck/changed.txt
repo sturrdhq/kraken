@@ -471,7 +471,7 @@ fn pairs() {
             following_token = temp
             first_encounter = false
         } else {
-            let token = following_token     //= E0382 `following_token` was already moved | `following_token` may have already been moved
+            let token = following_token     //= E0382 `following_token` was already moved
             following_token = str("c")      //+
             first_encounter = true
             print(token, "again")

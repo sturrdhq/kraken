@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::*;
-use crate::checker::{bracket_types, fits_several_types};
+use crate::checker::{bracket_types, fits_several_types, is_name_of};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::span::Span;
@@ -1455,6 +1455,8 @@ pub struct Analysis {
     pub held: HashMap<SymbolId, SymbolId>,
     /// For each call of something generic, by where its name starts: what its type parameters are.
     pub filled: HashMap<usize, Types>,
+    /// Each `fields()` of an `impl Codable` in the open file: the struct, and the body of the function.
+    pub json_fields: Vec<(SymbolId, Span)>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
     /// a block are here too, with no value.
     values: Vec<(Span, Ty)>,
@@ -1539,6 +1541,7 @@ impl Analysis {
             called: walker.called,
             held: walker.held,
             filled: walker.filled,
+            json_fields: walker.json_fields,
             values: walker.values,
             globals: walker.globals,
             types: walker.types,
@@ -1671,14 +1674,14 @@ impl Analysis {
     }
 
     /// Every function that has to have the same name as this one: it can be the one of a trait, and then
-    /// there is one for each type with that trait. This one comes first.
+    /// there is one for each type with that trait. This one comes first. The same for a parameter.
     pub fn same_function(&self, id: SymbolId) -> Vec<SymbolId> {
         let mut found = vec![id];
         let mut next = 0;
         while let Some(&id) = found.get(next) {
             next += 1;
             let symbol = &self.symbols[id];
-            if symbol.kind != Kind::Method {
+            if !matches!(symbol.kind, Kind::Method | Kind::Param) {
                 continue;
             }
             let others = self.symbols.iter().enumerate();
@@ -2266,6 +2269,7 @@ struct Walker {
     /// The type parameters that can be used here, innermost last.
     type_params: Vec<SymbolId>,
     filled: HashMap<usize, Types>,
+    json_fields: Vec<(SymbolId, Span)>,
     /// The generic calls so far, by where the name starts.
     calls: HashMap<usize, GenericCall>,
     /// True once a literal decided a type parameter.
@@ -2812,20 +2816,19 @@ impl Walker {
                 .iter_mut()
                 .for_each(|(_, ty, _)| *ty = ty.fill(&types));
         }
-        // A function that the type has itself counts too.
+        // A function that the type has itself counts too, if the `impl` doesn't have one.
         for wanted in of_trait.map_or(Vec::new(), |id| self.symbols[id].children.clone()) {
             let name = &self.symbols[wanted].name;
-            let is_it = |&&id: &&SymbolId| {
+            let is_it = |&id: &SymbolId, of: Option<SymbolId>| {
                 let s = &self.symbols[id];
-                s.name == *name
-                    && s.kind == Kind::Method
-                    && (s.of_trait.is_none() || s.of_trait == of_trait)
+                s.name == *name && s.kind == Kind::Method && s.of_trait == of
             };
             let all = match parent {
                 Some(parent) => Some(&self.symbols[parent].children),
                 None => built_in_name(&ty).and_then(|name| self.built_in.get(name)),
             };
-            let found = all.and_then(|all| all.iter().find(is_it).copied());
+            let find = |of| all.and_then(|all| all.iter().find(|id| is_it(id, of)).copied());
+            let found = find(of_trait).or_else(|| find(None));
             let is_given = self.with_body.contains(&wanted);
             // The function that the type has itself can be a different one. Then the trait uses its own.
             let found = found.filter(|&id| {
@@ -2835,6 +2838,7 @@ impl Walker {
             });
             if let Some(id) = found {
                 self.symbols[id].stands_for.push(wanted);
+                self.connect_params(id, wanted);
             } else if is_given {
                 match (parent, built_in_name(&ty)) {
                     (Some(parent), _) => self.symbols[parent].children.push(wanted),
@@ -2844,6 +2848,17 @@ impl Walker {
                     }
                     (None, None) => {}
                 }
+            }
+        }
+    }
+
+    /// Connects the parameters of a function with the ones of the trait's function that it stands for. They have
+    /// the same names, because a call through the trait can use those.
+    fn connect_params(&mut self, function: SymbolId, wanted: SymbolId) {
+        let of = |id| self.params_of.get(&id).cloned().unwrap_or_default();
+        for (param, wanted) in of(function).into_iter().zip(of(wanted)) {
+            if is_name_of(&self.symbols[wanted].name, &self.symbols[param].name) {
+                self.symbols[param].stands_for.push(wanted);
             }
         }
     }
@@ -3358,6 +3373,53 @@ impl Walker {
             | Item::Impl(_) => {}
         }
         item.functions().iter().for_each(|f| self.function(f));
+        let owner = match item {
+            Item::Struct(s) => self.globals.get(&s.name.name).copied(),
+            Item::Impl(i) => self.item_of_type(&i.ty),
+            _ => None,
+        };
+        let f = item.functions().iter().find(|f| f.name.name == "fields");
+        if let (Some(owner), Some(f)) = (owner, f) {
+            self.names_in_json(owner, f);
+        }
+    }
+
+    /// The names in the list that `fields()` of an `impl Codable` returns are uses of the fields.
+    fn names_in_json(&mut self, owner: SymbolId, f: &FnDecl) {
+        let is_codable = |&wanted: &SymbolId| {
+            let of_trait = self.symbols[wanted].parent;
+            of_trait.is_some_and(|id| self.is_from(id, "std/json", "Codable"))
+        };
+        let is_it = |id: &&SymbolId| {
+            let s = &self.symbols[**id];
+            s.span == f.name.span && s.stands_for.iter().any(is_codable)
+        };
+        if !self.symbols[owner].children.iter().any(|id| is_it(&id)) {
+            return;
+        }
+        if self.file == 0 {
+            self.json_fields.push((owner, f.body.span));
+        }
+        let values = f.body.stmts.iter().filter_map(|stmt| match &stmt.kind {
+            StmtKind::Return(value) => value.as_ref(),
+            StmtKind::Expr { expr, .. } => Some(expr),
+            _ => None,
+        });
+        for value in values {
+            let ExprKind::Map(entries) = &value.kind else {
+                continue;
+            };
+            for (key, _) in entries {
+                let ExprKind::Literal(Literal::Str(name)) = &key.kind else {
+                    continue;
+                };
+                // With the quotes, but not in `"""`, and without an escape.
+                let is_plain = key.span.end - key.span.start == name.len() + 2;
+                if let Some(id) = self.member(owner, name).filter(|_| is_plain) {
+                    self.use_symbol(id, Span::new(key.span.start + 1, key.span.end - 1));
+                }
+            }
+        }
     }
 
     fn test_body(&mut self, t: &TestDecl) {
@@ -3743,7 +3805,6 @@ impl Walker {
                         "`fail` only works in a function that declares `fails`",
                         word,
                     );
-                    self.help("add `fails &str` after the function's return type");
                 }
             }
             StmtKind::Break | StmtKind::Continue => {}
@@ -4255,7 +4316,10 @@ impl Walker {
                 let mut functions = self.params_of.iter();
                 let function = functions.find(|(_, params)| params.contains(&param));
                 function.is_some_and(|(id, _)| {
-                    !self.symbols[*id].is_pub && !self.passed_on.contains(id)
+                    let function = &self.symbols[*id];
+                    // A function of a trait can be called through it anywhere.
+                    let is_only_here = !function.is_pub && function.stands_for.is_empty();
+                    is_only_here && !self.passed_on.contains(id)
                 })
             };
             let given = slice.param.filter(|&param| is_known(param));
@@ -4602,7 +4666,6 @@ impl Walker {
                         "`try` only works in a function that declares `fails`",
                         Span::new(expr.span.start, expr.span.start + 3),
                     );
-                    self.help("handle the error here with `else err { ... }`, or add `fails` to the function");
                 }
                 match ty {
                     Ty::Fails(ok, _) => *ok,
@@ -5643,8 +5706,10 @@ impl Walker {
                 .then_some(wanted)
         };
         let Some(id) = of_impl.or_else(has_limit) else {
+            self.name_args(wanted, &args[1..]);
             return Ty::Unknown;
         };
+        self.name_args(id, &args[1..]);
         self.called.push((id, name.span));
         self.result_of(id, name.span, &owner, None, &args[1..], values.to_vec())
     }
@@ -5745,7 +5810,7 @@ impl Walker {
     /// The parameter at this place of a function, if it has this name.
     fn param_called(&self, function: SymbolId, i: usize, name: &Ident) -> Option<SymbolId> {
         let id = *self.params_of.get(&function)?.get(i)?;
-        (self.symbols[id].name == name.name).then_some(id)
+        is_name_of(&name.name, &self.symbols[id].name).then_some(id)
     }
 
     fn check_count(&mut self, id: SymbolId, args: &[CallArg], span: Span) {
@@ -6415,6 +6480,10 @@ impl Walker {
             if !s.kind.is_local() || s.name == "self" {
                 continue;
             }
+            // In a trait, a parameter is there for the `impl`s, which have to use the same name.
+            if s.kind == Kind::Param && s.parent.is_some_and(|id| self.with_body.contains(&id)) {
+                continue;
+            }
             // It can be there to stay open until the end of the block, as in `let guard = m.lock()`.
             if s.reads == 0 && !self.closes(&s.ty) {
                 let (rule, message) = match s.kind {
@@ -6441,8 +6510,12 @@ impl Walker {
                     "{remove}call it `_{}` if that's on purpose",
                     s.name
                 ));
+                // A call can still say `by: 3` when the parameter is called `_by`.
+                let is_inside = |at: &Span| {
+                    s.kind != Kind::Param || s.visible.start <= at.start && at.end <= s.visible.end
+                };
                 let edits = std::iter::once(s.span)
-                    .chain(s.uses.iter().copied())
+                    .chain(s.uses.iter().copied().filter(is_inside))
                     .map(|at| (Span::new(at.start, at.start), "_".to_string()))
                     .collect();
                 self.fix(format!("Rename to `_{}`", s.name), false, edits);
@@ -6728,10 +6801,11 @@ fn fn_header(
         (&f.error_type, &f.error_from),
         to_type,
     );
-    let defaults = f.type_defaults.iter();
-    let defaults: Vec<(usize, String)> = defaults
-        .map(|(i, ty)| (*i, to_type(ty).to_string()))
-        .collect();
+    let defaults = f
+        .type_defaults
+        .iter()
+        .map(|(i, ty)| (*i, to_type(ty).to_string()));
+    let defaults: Vec<(usize, String)> = defaults.collect();
     let header = format!(
         "{}fn {name}{}({}){}",
         if f.is_auto { "auto " } else { "" },

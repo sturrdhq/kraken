@@ -443,6 +443,7 @@ fn main() {
 - **An `impl` always stands outside of the type**, in any file. The type can be from another module or built in: a struct, an enum, a number, `bool`, `char` or `str`. For a generic type it is for all versions: `impl Shape for Pair[T]`, and not for `Pair[int]` alone. Lists, maps, optionals and pointers can't have one.
 - **Only one for each pair.** Two `impl Shape for Circle` are an error, wherever they are in the program. `int` and `i64` are the same type, and so are `float` and `f64`.
 - **What the type already has counts.** If `Circle` has a function `area` with the same signature, `impl Shape for Circle {}` is enough. Writing `area` again in the `impl` is an error then.
+- **The parameters have the names from the trait,** because a call can use them: `shape.grow(by: 3)`. If the `impl` calls it `m`, or has two of them the other way round, that is an error at the `impl`. A parameter that nothing uses can be called `_by`, and the call still says `by: 3`. This is so for every function.
 - **The signature has to be the same:** `&self`, `&mut self` or `self`, the types, `fails`, and what a result can point into. An `impl` can borrow or store less than the trait says, but not more, because whoever calls it only sees the trait: with `fn put(&mut self, x: &str)` in the trait, no `impl` can keep `x`. If one should, the trait says so with `fn put(&mut self from x, x: &str)`.
 - **The trait has to be in the file of the call**, declared in the module or imported. Otherwise the error says which import is missing. So a new `impl` somewhere else never changes what a call means. Importing its whole module is enough too: after `import "shapes"`, the functions of all traits in it can be called. If that module gets another trait later, a call can become ambiguous, which is an error, but it never means another function without one.
 - **An `impl` sees what its own module sees.** It can't use the private fields of a type from another module. Its functions are as public as the trait, so they are written without `pub`.
@@ -487,6 +488,7 @@ fn latest[T: Record](first: T, lines: &[str]) -> T fails str {
 - **It can only use what the trait has,** like generic code with the limit `[Self: Record]`. A field, `+`, or `Self(..)` is an error in the trait, also if no type has it. It is compiled only for the types that use it, and calls the functions of that type directly.
 - **In an `impl`, `Self` is just a short name for its type.** `Self(day: 1)`, `Self.parse(..)` and `Self.Red` work too. Outside of a trait and an `impl` it stands for nothing.
 - **A `Self` that a function gives holds no pointer to what it was made from,** unless the trait says so. With `fn parse(line: &str) -> Self`, the line can go away afterwards, whatever type it is. So an `impl` for a type that keeps a part of the line is an error. If types should be able to do that, the trait says `-> Self from line`. Pointers that were in another `Self` before, as in `fn merge(self, other: Self) -> Self`, need no `from`.
+- **`T.fields()` with `T: Codable` is an error,** because a type also has `Codable` without an `impl`, and then it has no such function.
 - **Functions in a trait can have type parameters:** `fn write_to[W: Sink](&self, out: &mut W)`. In an `impl` they can have other names, and fewer limits, but no other ones.
 
 #### Limits (`[T: Shape]`)
@@ -511,7 +513,9 @@ impl Shape for Pair[T: Shape] {
 
 - **A limit costs nothing at run time.** Each version of `total` calls the function of its type directly, as without a limit.
 - **The error is at the call.** `total(&["a"])` says that `&str` doesn't have the trait `Shape`, and points to the limit. Nobody has to read the code of `total`.
-- **With a limit, `T` has the functions of its traits and nothing else.** A field, `+` or a function that no trait has is an error in the generic code itself, also if nobody calls it. What works for every type still works: moving, borrowing, storing, `==`, `.copy()` and printing.
+- **With a limit, `T` has the functions of its traits and nothing else.** A field, `+` or a function that no trait has is an error in the generic code itself, also if nobody calls it. What works for every type still works: moving, borrowing, storing, `==`, `.copy()` and printing. Such a `T` can't be the key of a map yet, because no trait says that.
+- **The limit goes along into functions without one.** `fn plus[U](u: U) -> U { return u + u }` can be called with a number. In `fn f[T: Shape](x: T) -> T`, the call `plus(x)` is an error, because `Shape` has no `+`. `area_of(x)` is right if `area_of` only uses `area`. So a `T: Shape` can go into a `Deque` and through `sort_by`, but not into a `Set` or through `sort`.
+- **`T: Codable`** is for every type that JSON can read and write, also without an `impl`. Only with this limit can `json.stringify` and `json.parse` be used for a `T` that has limits.
 - **Without a limit nothing changes.** `fn larger[T](a: T, b: T) -> T` can use anything, and each type that it is called with has to have it.
 - **The function always comes from the trait.** If `T` has the limit `Shape`, then `x.area()` is the one from `impl Shape`, even if the type has another function `area`, and `x.len()` is the one from the trait for a `str` too.
 - **Several traits** go with a `+`. If two of them have the same function, `Shape.area(x)` says which one is meant.
@@ -786,9 +790,43 @@ fn main() {
 - **Reading is strict.** Names have to be the same to the letter. A field that is missing is an error, unless its type is a `T?`. Then it is `none`, and so is `null`. The same name twice is an error, also in a map. Members that the struct doesn't have are skipped, but they have to be right JSON too. `7.0` is a whole number, and `7.5` isn't. A number that doesn't fit in the type is an error.
 - **A mistake** gives a `ParseError` with the place: `users[3].age: expected a number, found "x" (line 1, column 84)`. What a stranger wrote is cut after 40 characters, and control characters are shown as `\u000a`.
 - **Writing** puts the fields in the order of the struct. An empty optional is `null`, and so are `nan` and infinite numbers. The members of a map can come in another order in each run. Sorting them would cost two to three times the work. A `BTreeMap` will be the way to a fixed order, as soon as it has JSON. `json.pretty` writes the same over several lines.
-- **Private fields.** JSON shows and sets every field. So it only works where the program could also write `User(..)` itself, or in a generic function that is called from there.
+- **Private fields.** JSON shows and sets every field. So it only works where the program could also write `User(..)` itself, or in a generic function that is called from there. A private field that `fields()` names is open to every module (see below).
 - **Levels.** Text can have at most 128 arrays and objects inside each other. A struct that contains itself can be written up to 5,000 levels deep; more is a panic.
 - **What it costs.** The compiler writes a function for each type that is read or written, so nothing about the type has to be found out while the program runs. Types that never become JSON add nothing.
+
+**Other names, and fields that aren't always written.** An `impl Codable` says what is different, and only for the fields that need it:
+
+```kraken
+import { Codable, Field } from "std/json"
+
+struct Member { id: int, name: str, password: str?, nick: str?, tags: [str] }
+
+impl Codable for Member {
+    fn fields() -> [&str: [Field]] {
+        return [
+            "id": [Field.Name("user_id")],
+            "password": [Field.Omit],
+            "nick": [Field.OmitNone],
+            "tags": [Field.OmitEmpty],
+        ]
+    }
+}
+```
+
+A new `Member` with a password, but without a nick and tags, is written as `{"user_id":7,"name":"Ada"}`.
+
+| Flag | Writing | Reading |
+|---|---|---|
+| `Name("user_id")` | The name in JSON | The same name, and not the one of the field |
+| `Omit` | Never written | As every other field |
+| `OmitNone` | Left out if it is `none` | As every other field |
+| `OmitEmpty` | Left out if it is `none`, or an empty text, list or map | If it is missing, it is empty |
+
+- **The compiler reads the list**, so it has to be written out in one `return`, without variables and function calls. The program never looks into it: it is as fast as without a list, and `fields()` itself is only in the program if something calls it.
+- **0 and `false` are always written.** `OmitEmpty` on a number, a `bool`, an array or another struct is an error, because it would do nothing. So is every other flag without an effect, such as `OmitNone` for a field that isn't optional. Only a `Name` can be the name that the field has already: then the name in JSON stays when somebody renames the field. For a `Json`, `null`, `""`, `[]` and `{}` are empty.
+- **A field with `Omit` can be read**, for example a password that comes from a form. If it isn't optional, it has to be there, so a program can't read its own text again without it. When its value is wrong, the message only says what kind of value was there, never the value: `password: expected text, found a number`.
+- **Names.** Two fields can't have the same name in JSON, but they can swap their names. In the editor, a name in the list is the field: renaming the field changes it too, and the name in JSON only changes if there is no `Name`.
+- **Private fields.** `fields()` opens the private fields that it names for JSON in every module. `"email": []` is enough for that. A private field that it doesn't name is an error in other modules, so a new field can't get into JSON by accident. Only an `impl` in the module of the struct can name its private fields.
 
 ### Channels (`std/sync`)
 
@@ -987,7 +1025,7 @@ Kraken provides compile-time memory safety without a garbage collector and witho
 - **Moving a field out of a struct you own**: `let name = user.name` moves the field, and the other fields of `user` can still be used. `user` itself can't: `&user`, `user.greet()` and `let other = user` are errors until the field has a new value, as in `user.name = str("Ada")`. This works for a variable, a parameter or a `self` that isn't a pointer, fields inside fields (`app.config.name`), and a new value (`load().name`).
   - What is left closes and is freed where the whole struct would have been. If a field only moved in some branches, only what is still there is freed.
   - A struct with its own `auto fn close(self)` keeps all of its fields, because its `close` gets the whole struct. Use `replace`, or make the field an optional and use `.take()`.
-  - The new owner has the pointers that the struct had, and the struct keeps them too. So data that a moved field points at stays locked while the rest of the struct is still used.
+  - The new owner has the pointers that can lie in that field (Section 5.3: which field holds which pointer), and the struct keeps them too. So data that a moved field points at stays locked while the rest of the struct is still used.
 - **`replace(place, new)`** puts a new value in a place and gives back the old one: `let old = replace(&mut self.state, State.Idle)`. So a value can be moved out of a field, a list item or a `&mut` parameter, because something is always left there. The old value keeps the pointers it had, and the place isn't locked by it.
 - **Moving and reassigning in loops**: A loop body may move an outer variable (such as `head = Node(value: i, next: head)` or `t = Tree(n: i, kids: [t])`) as long as the variable is assigned a fresh value on every path before the next iteration.
 - **Conditional moves (drop flags)**: If an owned variable is moved inside only one branch of an `if` or `when`, it is unavailable after the branch, and Stage 4 IR emits a 1-bit drop flag so scope exit frees it only if the move branch did not execute (same as Rust).
@@ -1095,6 +1133,7 @@ Four simple compile-time rules enforce full memory safety:
 3. **Local borrow locking (non-lexical end at last use, per struct field)**:
    - Taking `&users[0]` or `&mut users[0]` locks `users` until the **last use** of that pointer in the function, then unlocks `users` automatically. Only what can still run from here counts: after `if stop { eat(users); return }`, `users` was never moved. Giving the variable a new value ends its use too (`tok = next(&mut p)` in a loop, or in every branch of an `if`), unless a `break` or `continue` could skip that.
    - Borrows track `(variable, field path)`, so non-overlapping fields of the same struct can be borrowed and mutated independently (`&u.name` while mutating `u.age`, `both(&mut u.a, &mut u.b)`, `for x in &c.items { c.total += x }`, and through `&mut` pointers `both(&mut q.a, &mut q.b)`). Paths stop at collections (`[T]`, `[T; N]`, `[K: V]`) and boxed optionals (`T?`).
+   - **Which field holds which pointer.** For a struct with several pointers, the checker also remembers in which field each one lies. With `let f = Out(lines: &mut list, text: &name)`, `f.lines.push(f.text)` works, and after `let t = f.text`, `list` can change while `t` is in use. The field is known from `Out(...)`, from `f.text = ...` and from a store through a pointer to `f`. It isn't known for what a function returns, and mostly not for what comes out of a list, an optional or an enum. Then only the types of the fields count: an `&int` can't be the pointer to a list. A call that gets `&mut f`, or a `close` that can reach it, can move pointers from one field to another, so after it they count for every field that it could reach. If two fields point at the same data, that data counts for both, and also for the fields next to them in the same struct.
    - Reassigning a `&mut` variable (`let next = &mut cur.next else { break }; cur = next`) detaches reborrows made from its old pointer value while keeping the underlying target locked, so walking down a linked list with `&mut` works in a loop.
    - Borrows used only in an `if`, ternary, or `when` condition release before the body runs (`if *first == 1 { xs.push(3) }`), unless the borrow variable is declared outside an enclosing loop and used again on the next iteration.
    ```kraken
@@ -1433,5 +1472,5 @@ These features are agreed on and scheduled in implementation order:
 - Done: methods to search, split, change, build and read text, and `char.from` (Section 3).
 - Done: between text and bytes without a loop: `bytes`, `str.from_utf8`, `extend` and `index_of` (Section 3).
 - Done: `insert`, `remove`, `append`, `truncate`, `clear` and `reverse` for lists, `next_key` for maps (Section 3), `replace` (Section 5.1), `.copy()` on a `T` in generic code (Section 5.6), and moving a field out of a struct that you own (Section 5.1).
-- Done: `trait` and `impl` (Section 4). Left for later: limits on type parameters, and traits for `print`, `==` and loops.
+- Done: `trait`, `impl` and limits on type parameters (Section 4). Left for later: traits for `print`, `==`, the keys of maps and loops.
 - Done: text over several lines, several values in one `when` arm, `else` and `when` on a pointer to an optional (Section 3), `fn main() fails str` (Section 4), and keeping a part of every item of a loop (Section 6).
