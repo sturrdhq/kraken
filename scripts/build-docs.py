@@ -302,8 +302,11 @@ def a_to_z(index: dict) -> str:
 
 
 def changelog() -> str:
-    """The programs under "Before:" are errors today, so they get a tag that check-docs.py knows."""
+    """The programs under "Before:" are errors today, so they get a tag that check-docs.py knows.
+
+    What stands under "Next" isn't in any version yet, so it isn't on the page."""
     text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    text = re.sub(r"^## Next\n.*?(?=^## |\Z)", "", text, flags=re.M | re.S)
     return re.sub(r"^(\s*Before:\n\n\s*```kraken)$", r"\1 old", text, flags=re.M)
 
 
