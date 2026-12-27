@@ -470,7 +470,8 @@ impl<'a> FnChecker<'a> {
     /// body names them, and the fields of a variable as its type lists them.
     fn in_order<'u>(&self, uses: &'u [Use<'a>]) -> Vec<&'u Use<'a>> {
         let mut all: Vec<&Use> = outermost(uses).collect();
-        let roots: Vec<VarId> = all.iter().map(|one| one.root).collect();
+        // `q.k` can come first, and `q` as a whole later. Only the second is in `all`, but the first counts for the order.
+        let roots: Vec<VarId> = uses.iter().map(|one| one.root).collect();
         all.sort_by_cached_key(|one| (roots.iter().position(|root| *root == one.root), self.field_numbers(one)));
         all
     }

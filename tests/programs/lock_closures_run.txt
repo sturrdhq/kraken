@@ -612,3 +612,50 @@ fn main() {
     print(m.with_lock(|l| (*l).copy()))
 }
 //> ["first", "a text that is long enough for the heap", "a text that is long enough for the heap"]
+
+=== closed_as_the_body_names_them_first
+import "std/sync"
+
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+struct Pair { loud: Loud, k: int }
+
+fn eat(l: Loud) {}
+
+fn eat_pair(p: Pair) {}
+
+fn see(l: &Loud) -> int { return l.n }
+
+fn see_pair(p: &Pair) -> int { return p.k }
+
+fn run(f: fn(int) -> int) { print(f(1)) }
+
+fn main() {
+    let m: sync.Mutex[[int]] = sync.mutex([])
+    let x = Loud(n: 1)
+    let p = Pair(loud: Loud(n: 2), k: 5)
+    m.update(|v| {
+        v.push(p.loud.n)
+        if v.len() > 5 {
+            eat(x)
+            eat_pair(p)
+        }
+    })
+    let y = Loud(n: 3)
+    let q = Pair(loud: Loud(n: 4), k: 5)
+    run(|n| {
+        let k = q.k + y.n + n
+        see(&y) + see_pair(&q) + k
+    })
+    print("end")
+}
+//> close 2
+//> close 1
+//> 17
+//> close 4
+//> close 3
+//> end
