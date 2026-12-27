@@ -469,6 +469,13 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::Map,
+        "get_or_insert",
+        "get_or_insert(key: K, value: V) -> &mut V",
+        true,
+        "Borrows the value for a key. If the map doesn't have the key, it gets `value` first. If the keys are `str`, a `&str` works too, and only a new key is copied.",
+    ),
+    method(
+        On::Map,
         "remove",
         "remove(key: K) -> V?",
         true,
@@ -6134,6 +6141,12 @@ impl Walker {
             self.expect(&index.value, &Ty::named("usize"));
             self.expect(&value.value, item);
         }
+        if let ("get_or_insert", Ty::Map(key_ty, value_ty), [key, value, ..]) =
+            (method.name.as_str(), &target, args)
+        {
+            self.expect(&key.value, key_ty);
+            self.expect(&value.value, value_ty);
+        }
         let bytes = || Ty::reference(false, Ty::List(Box::new(Ty::named("u8"))));
         let wanted = match (method.name.as_str(), &target) {
             ("push", Ty::List(item)) => Some((**item).clone()),
@@ -6187,6 +6200,7 @@ impl Walker {
                 Ty::opt(Ty::reference(false, *item))
             }
             ("remove", Ty::Map(_, value)) => Ty::opt(*value),
+            ("get_or_insert", Ty::Map(_, value)) => Ty::reference(true, *value),
             ("take", target @ Ty::Opt(_)) => target,
             ("slice", Ty::List(item) | Ty::Array(item, _)) => {
                 Ty::opt(Ty::reference(false, Ty::List(item)))
@@ -7720,9 +7734,14 @@ pub(crate) mod tests {
         let next = METHODS.iter().find(|m| m.name == "next_key").unwrap();
         assert_eq!(
             next.signature,
-            written("next_key", FnSig::next_key(key, item()))
+            written("next_key", FnSig::next_key(key.clone(), item()))
         );
         assert!(!next.changes);
+        let value = Type::Struct("V".to_string());
+        let inserts = METHODS.iter().find(|m| m.name == "get_or_insert").unwrap();
+        let sig = FnSig::get_or_insert(key, value, [false; 2]);
+        assert_eq!(inserts.signature, written("get_or_insert", sig));
+        assert!(inserts.changes);
     }
 
     /// The names of every loop over a map. Only a map gives a second value, so this gives each loop a

@@ -9,6 +9,7 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
 - Threads that build and free many small values at the same time get faster: trees on 8 threads need a third less processor time, with the same memory.
+- Maps have `get_or_insert`: `*counts.get_or_insert(word, 0) += 1` counts with one search, and `groups.get_or_insert(name, []).push(user)` fills lists. The value goes in only if the key is missing, and a `str` key is copied only then. `kraken lint --fix` changes the long form `m[key] = (m.get(key).copy() else 0) + 1`.
 
 ### Repaired
 

@@ -550,6 +550,17 @@ pub enum IrInst {
         key_ty: Type,
         val_ty: Type,
     },
+    /// Points `dst` at the value of `key`. If the map doesn't have the key, it gets the key and `val` first, and
+    /// otherwise `val` is dropped. For `str` keys, `key` can be a `&str` too: then only a new key is copied.
+    MapGetOrInsert {
+        dst: LocalId,
+        map: IrPlace,
+        auto_deref: bool,
+        key: LocalId,
+        val: LocalId,
+        key_ty: Type,
+        val_ty: Type,
+    },
     MapGet {
         dst: LocalId,
         map: LocalId,
@@ -1257,6 +1268,12 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*key, "key", &mut errors);
                         check_local(*val, "val", &mut errors);
                     }
+                    IrInst::MapGetOrInsert { dst, map, key, val, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_place(map, "map", &mut errors);
+                        check_local(*key, "key", &mut errors);
+                        check_local(*val, "val", &mut errors);
+                    }
                     IrInst::MapGet { dst, map, key, .. }
                     | IrInst::MapContains { dst, map, key, .. } => {
                         check_local(*dst, "dst", &mut errors);
@@ -1622,6 +1639,9 @@ fn fmt_inst(inst: &IrInst) -> String {
         } => format!("%{dst} = map_new<{key_ty}: {val_ty}>()"),
         IrInst::MapSet { map, key, val, .. } => {
             format!("map_set({}, %{key}, %{val})", fmt_place(map))
+        }
+        IrInst::MapGetOrInsert { dst, map, key, val, .. } => {
+            format!("%{dst} = map_get_or_insert({}, %{key}, %{val})", fmt_place(map))
         }
         IrInst::MapGet { dst, map, key, .. } => format!("%{dst} = map_get(%{map}, %{key})"),
         IrInst::MapContains { dst, map, key, .. } => {
@@ -6406,7 +6426,7 @@ impl<'a> FnLowerer<'a> {
 
         // Mutating list/array/map methods need a place.
         let list_op = ListOp::method(&method.name);
-        if (list_op.is_some() || matches!(method.name.as_str(), "push" | "pop" | "swap" | "reserve"))
+        if (list_op.is_some() || matches!(method.name.as_str(), "push" | "pop" | "swap" | "reserve" | "get_or_insert"))
             && let Some((place, pty, _)) = self.lower_object_place(object, lowered)
         {
             let (place, pty) = self.place_behind_pointers(place, pty);
@@ -6470,6 +6490,24 @@ impl<'a> FnLowerer<'a> {
                         at: [args[0].value.span, args[1].value.span],
                     });
                     return None;
+                }
+                (Type::Map(k_ty, v_ty), "get_or_insert") => {
+                    let key = self.lower_key_to_insert(&args[0].value, &k_ty)?;
+                    let value = self.lower_expr_move(&args[1].value, Some(&v_ty))?;
+                    let val = self.coerce_if_needed(value, &v_ty);
+                    let dst = self.new_local("_value", Type::make_ref(true, (*v_ty).clone()));
+                    self.emit(IrInst::MapGetOrInsert {
+                        dst,
+                        map: place,
+                        auto_deref: deref,
+                        key,
+                        val,
+                        key_ty: *k_ty,
+                        val_ty: *v_ty,
+                    });
+                    self.consume_temp(key);
+                    self.consume_temp(val);
+                    return Some(dst);
                 }
                 (Type::Map(k_ty, v_ty), "remove") => {
                     let kc = self.lower_map_lookup_key(&args[0].value, &k_ty)?;
@@ -7190,6 +7228,26 @@ impl<'a> FnLowerer<'a> {
             let k = self.lower_expr(expr, Some(k_ty))?;
             Some(self.coerce_if_needed(k, k_ty))
         }
+    }
+
+    /// Lowers the key of `m.get_or_insert(key, value)`. A `str` that nothing else owns, like in
+    /// `m.get_or_insert(f"{a} {b}", 0)`, stays a `str`, so a new key doesn't have to be copied. Any other one is a
+    /// `&str`.
+    fn lower_key_to_insert(&mut self, expr: &Expr, k_ty: &Type) -> Option<LocalId> {
+        if *k_ty != Type::Str {
+            let key = self.lower_expr_move(expr, Some(k_ty))?;
+            return Some(self.coerce_if_needed(key, k_ty));
+        }
+        let key = self.lower_expr(expr, None)?;
+        if self.locals[key].ty != Type::Str {
+            return Some(self.coerce_if_needed(key, &Type::StrView));
+        }
+        if self.temp_flags.contains_key(&key) {
+            return Some(key);
+        }
+        let view = self.new_local("_kview", Type::StrView);
+        self.emit(IrInst::StrAsView { dst: view, str_val: key, is_ref: false });
+        Some(view)
     }
 
     /// Lowers the target value of `[T].contains(v)` / `[T; N].contains(v)` without copying owned places.
