@@ -231,7 +231,7 @@ fn reserve(waiting: &Mutex[Waiting], size: usize, since: int?) -> Ticket? {
 }
 
 /// Gives the place back, and returns when there was progress the last time.
-fn leave(ticket: Ticket) -> int {
+fn give_back(ticket: Ticket) -> int {
     return ticket.waiting.with_lock_with(ticket.place, last_progress)
 }
 
@@ -239,6 +239,7 @@ fn leave(ticket: Ticket) -> int {
 struct New {
     load: Mutex[Load?]
     size: usize
+    moved_at: int
     now: int
 }
 
