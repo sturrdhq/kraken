@@ -8068,3 +8068,98 @@ fn main() {
     print(book.page.head.lines)
 }
 //> `note` stores a borrow from `text` in `h`
+
+=== a pointer stored behind itself, in a struct with two
+struct Text { view: &str, own: str }
+
+struct Two {
+    a: &mut Text
+    b: &mut Text
+}
+
+fn link(two: Two) { two.a.view = &two.a.own }
+
+fn main() {}
+//> cannot store a borrow of `two` into `two` itself
+
+=== one field of a struct stores what another one leads to
+struct Text { view: &str, own: str }
+
+struct Two {
+    a: &mut Text
+    b: &mut Text
+}
+
+fn link(two: Two) { two.a.view = &two.b.own }
+
+fn main() {
+    let mut p = Text(view: "", own: str("p"))
+    let mut q = Text(view: "", own: str("q"))
+    link(Two(a: &mut p, b: &mut q))
+    q.own = str("a long new text for the heap")
+    print(p.view)
+}
+//> cannot mutate `q.own` while it is mutably borrowed
+
+=== two fields of a struct lead to parts of one parameter
+struct Text { view: &str, own: str }
+
+struct Two {
+    a: &mut Text
+    b: &mut Text
+}
+
+struct Page { head: Text, foot: Text }
+
+fn link(two: Two) { two.a.view = &two.b.own }
+
+fn change(page: &mut Page) {
+    link(Two(a: &mut page.head, b: &mut page.foot))
+    page.foot.own = str("a long new text for the heap")
+    print(page.head.view)
+}
+
+fn main() {}
+//> cannot store a borrow of `page` into `page` itself
+
+=== a field with two pointers from a function
+struct Text { view: &str, own: str }
+
+struct Two {
+    a: &mut Text
+    b: &mut Text
+}
+
+struct Up { two: Two, n: int }
+
+fn made(a: &mut Text, b: &mut Text) -> Two from a, b { return Two(a: a, b: b) }
+
+fn link(up: Up) { up.two.a.view = &up.two.b.own }
+
+fn main() {
+    let mut p = Text(view: "", own: str("p"))
+    let mut q = Text(view: "", own: str("q"))
+    link(Up(two: made(&mut p, &mut q), n: 1))
+    q.own = str("a long new text for the heap")
+    print(p.view)
+}
+//> cannot mutate `q.own` while it is mutably borrowed
+
+=== a pointer goes into the other field and comes back in a second call
+struct Text { t: &str, c: str }
+
+struct K { p: &mut Text, l: &mut [&str] }
+
+fn into(x: K) { x.l.push(&x.p.c) }
+
+fn back(x: K) { x.p.t = x.l[x.l.len() - 1] }
+
+fn main() {
+    let mut q = Text(t: "t", c: str("an old text that is long enough for the heap"))
+    let mut m: [&str] = ["m"]
+    into(K(p: &mut q, l: &mut m))
+    back(K(p: &mut q, l: &mut m))
+    q.c = str("a new text that is long enough for the heap")
+    print(q.t)
+}
+//> cannot mutably borrow `q` while it is mutably borrowed

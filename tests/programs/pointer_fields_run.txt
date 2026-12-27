@@ -369,3 +369,101 @@ fn main() {
 }
 //> one
 //> text number 1 that is long enough for the heap
+
+=== a function gets a struct with a pointer that came from a parameter
+struct Parser { text: &str, copy: str, at: int }
+
+struct Items[T] {
+    parser: &mut Parser
+    level: int
+    state: &mut u8
+    last: T?
+
+    fn next(&mut self) -> T? {
+        self.parser.at += 1
+        *self.state += 1
+        return self.parser.at < 5 ? replace(&mut self.last, none) : none
+    }
+}
+
+struct Set[T] {
+    all: [T]
+
+    fn decode(items: Items[T]) -> Set[T] {
+        let mut out: [T] = []
+        for item in items { out.push(item) }
+        return Set(all: out)
+    }
+}
+
+struct Map[T] {
+    all: [T]
+
+    fn decode(items: Items[T]) -> Map[T] {
+        let mut out: [T] = []
+        let mut items = items
+        while true {
+            let item = items.next() else { break }
+            out.push(item)
+        }
+        return Map(all: out)
+    }
+}
+
+fn numbers(parser: &mut Parser) -> int {
+    let mut state: u8 = 0
+    let all = Set[int].decode(Items(parser: &mut *parser, level: 1, state: &mut state, last: 7))
+    state += 1
+    parser.copy = str("new")
+    let more = Map[int].decode(Items(parser: &mut *parser, level: 1, state: &mut state, last: 8))
+    print(state, parser.copy, parser.text)
+    return all.all.len() as int + more.all.len() as int + parser.at
+}
+
+struct Page { text: Parser, lines: [str] }
+
+struct Shelf { page: &mut Page, own: str }
+
+struct Job { shelf: &mut Shelf, state: &mut u8 }
+
+struct Outer { items: Items[int], name: &str }
+
+fn count(job: Job) -> int {
+    job.shelf.page.lines.push(str("line"))
+    *job.state += 1
+    return job.shelf.page.lines.len() as int
+}
+
+fn sum(outer: Outer) -> int {
+    outer.items.parser.at += outer.name.len() as int
+    return outer.items.parser.at
+}
+
+fn work(shelf: &mut Shelf) -> int {
+    let mut state: u8 = 0
+    let n = count(Job(shelf: &mut *shelf, state: &mut state))
+    shelf.own.push_str("!")
+    shelf.page.text.copy.push_str("?")
+    let text = &mut shelf.page.text
+    let m = sum(Outer(
+        items: Items(parser: &mut *text, level: 0, state: &mut state, last: none),
+        name: "abc",
+    ))
+    print(state, text.copy, text.at)
+    return n + m
+}
+
+fn main() {
+    let mut page = Page(text: Parser(text: "t", copy: str("c"), at: 0), lines: [])
+    let mut shelf = Shelf(page: &mut page, own: str("s"))
+    print(work(&mut shelf), work(&mut shelf), shelf.own)
+    print(page.text.copy, page.lines)
+    let mut p = Parser(text: "x", copy: str("y"), at: 1)
+    print(numbers(&mut p))
+}
+//> 1 c? 3
+//> 1 c?? 6
+//> 4 8 s!!
+//> c?? ["line", "line"]
+//> 5 new x
+//> 7
