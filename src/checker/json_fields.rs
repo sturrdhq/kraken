@@ -20,6 +20,50 @@ struct Flag<'p> {
     text: Option<(&'p str, Span)>,
 }
 
+/// The type that a list is about: the names in the list are fields or variants.
+#[derive(Clone, Copy)]
+enum Listed<'p> {
+    Struct(&'p StructDecl),
+    Enum(&'p EnumDecl),
+}
+
+impl<'p> Listed<'p> {
+    fn of(program: &'p Program, owner: &str) -> Option<Self> {
+        program.items.iter().find_map(|item| match item {
+            Item::Struct(s) if s.name.name == owner => Some(Self::Struct(s)),
+            Item::Enum(e) if e.name.name == owner => Some(Self::Enum(e)),
+            _ => None,
+        })
+    }
+
+    fn name(self) -> &'p str {
+        match self {
+            Self::Struct(s) => &s.name.name,
+            Self::Enum(e) => &e.name.name,
+        }
+    }
+
+    fn functions(self) -> &'p [FnDecl] {
+        match self {
+            Self::Struct(s) => &s.methods,
+            Self::Enum(e) => &e.methods,
+        }
+    }
+
+    /// The names that can be in the list.
+    fn names(self) -> Vec<&'p Ident> {
+        match self {
+            Self::Struct(s) => s.fields.iter().map(|field| &field.name).collect(),
+            Self::Enum(e) => e.variants.iter().map(|variant| &variant.name).collect(),
+        }
+    }
+
+    /// What such a name is.
+    fn kind(self) -> &'static str {
+        if matches!(self, Self::Struct(_)) { "field" } else { "variant" }
+    }
+}
+
 impl<'p> ProgramChecker<'p> {
     /// Notes what every `impl Codable` says about its fields, and reports what can't be right.
     pub(super) fn read_json_fields(&mut self, program: &'p Program) {
@@ -43,18 +87,16 @@ impl<'p> ProgramChecker<'p> {
             let Some(stored) = def.functions.get(FIELDS).cloned() else {
                 continue;
             };
-            let same = |s: &&'p StructDecl| s.name.name == owner;
-            let structs = program.items.iter().filter_map(|item| if let Item::Struct(s) = item { Some(s) } else { None });
-            let Some(s) = structs.into_iter().find(same) else {
+            let Some(of) = Listed::of(program, owner) else {
                 let found = Diagnostic::error(format!("`{owner}` has no fields that `fields` could say something about"), i.head())
                     .with_code("json-fields")
-                    .with_help("only a struct can have an `impl Codable` with `fields`");
+                    .with_help("only a struct or an enum can have an `impl Codable` with `fields`");
                 self.report(found);
                 continue;
             };
             let in_impl = i.functions.iter().find(|f| Some(&f.name.name) == Some(&stored));
             // `impl Codable for User {}` uses the function that `User` itself has.
-            let (f, module) = match (in_impl, s.methods.iter().find(|f| f.name.name == FIELDS)) {
+            let (f, module) = match (in_impl, of.functions().iter().find(|f| f.name.name == FIELDS)) {
                 (Some(f), _) => (f, i.module.as_str()),
                 (None, Some(f)) => (f, module_of(owner)),
                 (None, None) => continue,
@@ -62,15 +104,15 @@ impl<'p> ProgramChecker<'p> {
             if !gives_fields(f) {
                 continue;
             }
-            let fields = self.fields_in(f, s, module);
+            let fields = self.fields_in(f, of, module);
             let def = JsonFields { at: i.head(), function: f.name.name.clone(), module: module.to_string(), fields };
             self.registry.json_fields.insert(owner.to_string(), def);
         }
     }
 
-    /// Reads the list that `f` returns, for the struct `s`.
-    fn fields_in(&mut self, f: &'p FnDecl, s: &'p StructDecl, module: &str) -> HashMap<String, JsonField> {
-        let owner = &s.name.name;
+    /// Reads the list that `f` returns, for the type `of`.
+    fn fields_in(&mut self, f: &'p FnDecl, of: Listed<'p>, module: &str) -> HashMap<String, JsonField> {
+        let (owner, kind, known) = (of.name(), of.kind(), of.names());
         let mut all: HashMap<String, JsonField> = HashMap::new();
         let mut places: HashMap<&str, Span> = HashMap::new();
         let mut names: Vec<(&str, &str, Span)> = Vec::new();
@@ -95,14 +137,19 @@ impl<'p> ProgramChecker<'p> {
                 self.not_written_out(key.span);
                 continue;
             };
-            let Some(field) = s.fields.iter().find(|field| field.name.name == *name) else {
-                let found = Diagnostic::error(format!("`{owner}` has no field `{name}`"), key.span).with_code("no-such-member");
-                let known = s.fields.iter().map(|field| (field.name.name.as_str(), field.name.span));
+            let Some(place) = known.iter().position(|known| known.name == *name) else {
+                let mut found = Diagnostic::error(format!("`{owner}` has no {kind} `{name}`"), key.span).with_code("no-such-member");
+                if let Listed::Enum(e) = of
+                    && e.variants.iter().flat_map(|variant| &variant.fields).any(|field| field.name.as_ref().is_some_and(|own| own.name == *name))
+                {
+                    found = found.with_note("the list is about the variants, and a field inside of a variant always has its own name");
+                }
+                let known = known.iter().map(|known| (known.name.as_str(), known.span));
                 self.report(or_similar(found, name, known, "declared here"));
                 continue;
             };
             if let Some(first) = places.insert(name, key.span) {
-                let found = Diagnostic::error(format!("the field `{name}` is there twice"), key.span)
+                let found = Diagnostic::error(format!("the {kind} `{name}` is there twice"), key.span)
                     .with_code("duplicate-declaration")
                     .with_label(first, "the first one is here");
                 self.report(found);
@@ -111,7 +158,7 @@ impl<'p> ProgramChecker<'p> {
             if module_of(owner) != module && self.registry.private.contains_key(&format!("{owner}.{name}")) {
                 let found = Diagnostic::error(format!("field `{name}` of `{owner}` is private"), key.span)
                     .with_code("private-field")
-                    .with_label(field.name.span, "defined here without `pub`")
+                    .with_label(known[place].span, "defined here without `pub`")
                     .with_help("only an `impl` in the same module can say how it is written");
                 self.report(found);
                 continue;
@@ -125,14 +172,17 @@ impl<'p> ProgramChecker<'p> {
                 }
             };
             let flags: Vec<Flag> = items.iter().filter_map(|item| self.flag_in(item)).collect();
-            let one = self.field_with(&flags, field, &s.type_params, module);
+            let one = match of {
+                Listed::Struct(s) => self.field_with(&flags, &s.fields[place], &s.type_params, module),
+                Listed::Enum(_) => self.variant_with(&flags, known[place]),
+            };
             if let (Some(text), Some(at)) = (&one.name, flags.iter().find_map(|flag| flag.text)) {
                 debug_assert_eq!(text, at.0);
                 names.push((name, at.0, at.1));
             }
             all.insert(name.clone(), one);
         }
-        self.check_names(s, &all, &names);
+        self.check_names(of, &all, &names);
         all
     }
 
@@ -168,6 +218,25 @@ impl<'p> ProgramChecker<'p> {
             }
         };
         Some(Flag { name: &field.name, at: item.span, text })
+    }
+
+    /// The same for a variant, which can only have another name.
+    fn variant_with(&mut self, flags: &[Flag], variant: &Ident) -> JsonField {
+        for (i, flag) in flags.iter().enumerate() {
+            let is_twice = flags[..i].iter().any(|other| other.name == flag.name);
+            let why = match flag.name {
+                _ if is_twice => format!("`{}` has it already", variant.name),
+                "Name" => continue,
+                _ => "a variant is always written".to_string(),
+            };
+            let found = Diagnostic::error(format!("this `{}` does nothing", flag.name), flag.at)
+                .with_code("json-fields")
+                .with_primary_label(why)
+                .with_label(variant.span, "the variant is here");
+            self.report(found);
+        }
+        let name = flags.iter().find_map(|flag| flag.text).map(|(text, _)| text.to_string());
+        JsonField { name, omit: false, omit_none: false, omit_empty: false }
     }
 
     /// Puts the flags of one field together, and reports those that do nothing.
@@ -220,17 +289,18 @@ impl<'p> ProgramChecker<'p> {
         }
     }
 
-    /// Two fields can't have the same name in JSON.
-    fn check_names(&mut self, s: &StructDecl, all: &HashMap<String, JsonField>, names: &[(&str, &str, Span)]) {
+    /// Two fields or variants can't have the same name in JSON.
+    fn check_names(&mut self, of: Listed, all: &HashMap<String, JsonField>, names: &[(&str, &str, Span)]) {
         for (i, (field, text, at)) in names.iter().enumerate() {
-            let other = s.fields.iter().find(|other| {
-                let own = &other.name.name;
+            let known = of.names();
+            let other = known.iter().find(|other| {
+                let own = &other.name;
                 own != field && own == text && all.get(own).is_none_or(|one| one.name.is_none())
             });
-            let other = other.map(|other| other.name.span);
+            let other = other.map(|other| other.span);
             let before = || names[..i].iter().find(|(_, other, _)| other == text).map(|(_, _, at)| *at);
             if let Some(other) = other.or_else(before) {
-                let found = Diagnostic::error(format!("two fields of `{}` have the name `{text}` in JSON", s.name.name), *at)
+                let found = Diagnostic::error(format!("two {}s of `{}` have the name `{text}` in JSON", of.kind(), of.name()), *at)
                     .with_code("json-fields")
                     .with_label(other, "the other one is here");
                 self.report(found);

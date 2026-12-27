@@ -16,6 +16,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 
+use crate::VERSION;
 use crate::analysis::{
     Analysis, BUILTIN_FUNCTIONS, Kind, Method, PRIMITIVES, PROBE, Probe, Symbol, SymbolId, Ty,
     Types, in_brackets, list_names, methods_on, params_text, results_text,
@@ -50,6 +51,8 @@ const QUOTES: &str = "\"\"\"";
 
 /// What the protocol calls a field in a list of completions.
 const FIELD: usize = 5;
+/// The same for a variant.
+const VARIANT: usize = 20;
 /// The same for a trait.
 const TRAIT: usize = 8;
 
@@ -178,8 +181,7 @@ fn log_line(text: &str) -> Json {
 fn continued(file: &Path) -> Option<(Server, Vec<Json>, Vec<u8>)> {
     let (state, unread) = lsp_update::read_handover(file).ok()?;
     let (server, mut sent) = Server::from_state(&Json::parse(&state).ok()?);
-    let text = concat!("Kraken was installed again. The language server goes on as kraken ", env!("CARGO_PKG_VERSION"), ".");
-    sent.push(log_line(text));
+    sent.push(log_line(&format!("Kraken was installed again. The language server goes on as kraken {VERSION}.")));
     Some((server, sent, unread))
 }
 
@@ -1206,7 +1208,7 @@ fn capabilities() -> Json {
     ]);
     let info = Json::obj([
         ("name", "kraken".into()),
-        ("version", env!("CARGO_PKG_VERSION").into()),
+        ("version", VERSION.into()),
     ]);
     Json::obj([("capabilities", can), ("serverInfo", info)])
 }
@@ -4195,7 +4197,7 @@ impl Doc {
                     ..Probe::default()
                 };
                 items = self.members_of(&name, snippets);
-                items.retain(|i| matches!(i.get("kind").as_usize(), Some(13 | 20)));
+                items.retain(|i| matches!(i.get("kind").as_usize(), Some(13 | VARIANT)));
             }
             if self.header_before(start).is_some() {
                 // `from p.` can only be followed by a field.
@@ -4246,8 +4248,8 @@ impl Doc {
         in_limit && names && starts
     }
 
-    /// The fields that can be written here, if this is inside the quotes of a name in the list that `fields()`
-    /// of an `impl Codable` returns.
+    /// The fields or variants that can be written here, if this is inside the quotes of a name in the list that
+    /// `fields()` of an `impl Codable` returns.
     fn fields_for_json(&self, pos: usize) -> Option<Vec<Json>> {
         let is_inside = |span: Span| span.start < pos && pos < span.end;
         let mut all = self.analysis.json_fields.iter();
@@ -4280,7 +4282,10 @@ impl Doc {
         };
         let is_there = |s: &Symbol| s.uses.iter().any(is_other);
         let fields = self.analysis.members(owner).filter(|s| !is_there(s));
-        let shown = |s: &Symbol| item(&s.name, FIELD, &s.ty.to_string(), &self.doc_comment(s));
+        let shown = |s: &Symbol| match s.kind {
+            Kind::Variant => item(&s.name, VARIANT, "", &self.doc_comment(s)),
+            _ => item(&s.name, FIELD, &s.ty.to_string(), &self.doc_comment(s)),
+        };
         Some(fields.map(shown).collect())
     }
 
@@ -4721,7 +4726,7 @@ impl Doc {
                 if self.analysis.symbols[id].kind == Kind::Enum {
                     let variants = self.analysis.members(id).map(|v| {
                         let (fields, doc) = (params_text(&v.params), self.doc_comment(v));
-                        call_item(&v.name, 20, &fields, &doc, &v.params, snippets)
+                        call_item(&v.name, VARIANT, &fields, &doc, &v.params, snippets)
                     });
                     let variants: Vec<Json> = variants.collect();
                     leave_out_known(&mut items, &variants);
@@ -5999,7 +6004,7 @@ fn call_item(
 ) -> Json {
     let text = match (params.is_empty(), snippets) {
         // An empty variant is written without parentheses.
-        (true, _) if kind == 20 => name.to_string(),
+        (true, _) if kind == VARIANT => name.to_string(),
         (true, _) => format!("{name}()"),
         (false, true) => format!("{name}($0)"),
         (false, false) => name.to_string(),
@@ -14788,6 +14793,31 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             let want: Vec<_> = want.iter().map(|name| format!("\"{name}\"")).collect();
             assert_eq!(found, want, "{list}");
         }
+    }
+
+    /// For an enum, the names in that list are the variants.
+    #[test]
+    fn the_variants_in_the_list_for_json() {
+        let cache = Folder::new("json-variants");
+        let with = |list: &str| {
+            format!(
+                "import {{ Codable, Field }} from \"std/json\"\n\nenum Shape {{\n    /// It is round.\n    Circle(r: float)\n    Empty\n    Line(int)\n}}\n\nimpl Codable for Shape {{\n    fn fields() -> [&str: [Field]] {{\n        return {list}\n    }}\n}}\n\nfn main() {{ print(Shape.Circle(r: 1.0), Shape.Empty) }}\n"
+            )
+        };
+        let src = with("[\"Circle\": [Field.Name(\"Circle\")]]");
+        let files = |src: &str| with_library(&cache, &[("main.kr", src)]);
+        let reply = ask_in(&mut files(&src), "main.kr", ("return [\"", "Circle"), "rename", &[("newName", "Round")]);
+        let after = changed(&src, reply.get("result").get("changes").get(&uri("main.kr")));
+        let want = with("[\"Round\": [Field.Name(\"Circle\")]]");
+        assert_eq!(after, want.replace("    Circle(r", "    Round(r").replace("Shape.Circle(", "Shape.Round("));
+        let reply = ask_in(&mut files(&src), "main.kr", ("return [\"", "Circle"), "hover", &[]);
+        let text = reply.get("result").get("contents").get("value").clone();
+        assert!(text.as_str().unwrap_or_default().contains("It is round."), "{text}");
+
+        let src = with("[\"Circle\": [], \"\": []]");
+        let reply = ask_in(&mut files(&src), "main.kr", ("[], \"", ""), "completion", &[]);
+        let found: Vec<_> = reply.get("result").as_arr().iter().map(|i| (i.get("label").to_string(), i.get("kind").as_usize())).collect();
+        assert_eq!(found, [("\"Empty\"".to_string(), Some(VARIANT)), ("\"Line\"".to_string(), Some(VARIANT))]);
     }
 
     /// The type, the length and the modifiers of everything that has a colour.

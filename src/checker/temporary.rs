@@ -48,6 +48,10 @@ impl<'a> FnChecker<'a> {
             if new.is_part() {
                 return None;
             }
+            // `Step.Done` is a value, but `Step` is only its type.
+            if self.named_type(object).is_some() {
+                break;
+            }
             new = object;
         }
         let name = self.name_for(new, as_str, "");
@@ -183,20 +187,28 @@ impl<'a> FnChecker<'a> {
 }
 
 impl Expr {
+    /// `text`, which is this expression, with brackets if they are needed in front of a `.`.
+    fn in_brackets(&self, text: String) -> String {
+        let is_simple = matches!(
+            self.kind,
+            ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Call { .. }
+                | ExprKind::Literal(_) | ExprKind::List(_)
+        );
+        if is_simple { text } else { format!("({text})") }
+    }
+
+    /// How a short expression is written in front of a `.`.
+    pub(super) fn text_before_dot(&self) -> Option<String> {
+        self.text_with(None).map(|text| self.in_brackets(text))
+    }
+
     /// How a short expression is written, with the `(place, name)` replaced by that name, and with `..` for what is
     /// in a block or in long formatted text. `None` for one that is too long to repeat it.
     fn text_with(&self, new: Option<(Span, &str)>) -> Option<String> {
         if let Some((_, name)) = new.filter(|(span, _)| *span == self.span) {
             return Some(name.to_string());
         }
-        let object = |expr: &Expr| {
-            let is_simple = matches!(
-                expr.kind,
-                ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Call { .. }
-                    | ExprKind::Literal(_) | ExprKind::List(_)
-            );
-            expr.text_with(new).map(|text| if is_simple { text } else { format!("({text})") })
-        };
+        let object = |expr: &Expr| expr.text_with(new).map(|text| expr.in_brackets(text));
         // After a `&`, and in front of a `.` or `[`, the new name needs no `&` of its own.
         let place = |expr: &Expr| match new.filter(|(span, _)| *span == expr.span) {
             Some((_, name)) => Some(name.trim_start_matches('&').to_string()),

@@ -86,8 +86,8 @@ impl<'p> ProgramChecker<'p> {
 
     /// Notes every `encode` and `decode`, and reports what can't be right.
     pub(super) fn read_own_json(&mut self, program: &'p Program) {
-        let is_about_json = |item: &Item| matches!(item, Item::Impl(i) if i.trait_name().is_some_and(|of| !functions_of(of).is_empty()));
-        if !program.items.iter().any(is_about_json) {
+        let mut traits = program.items.iter().filter_map(|item| if let Item::Impl(i) = item { i.trait_name() } else { None });
+        if traits.all(|of| functions_of(of).is_empty()) {
             return;
         }
         let types = declared(program);
@@ -265,12 +265,13 @@ impl<'p> ProgramChecker<'p> {
         let mut ended = HashSet::new();
         for found in all {
             let Found { owner, f, way, .. } = *found;
-            let circle = [false, true].into_iter().find_map(|is_whole| {
+            let circle = [false, true].into_iter().find_map(|is_inside| {
                 let registry = &self.registry;
-                let mut search = Circle { registry, types, owner, way, is_whole, steps: Vec::new(), seen: HashSet::new(), has_other: false };
+                let (steps, seen) = (Vec::new(), HashSet::new());
+                let mut search = Circle { registry, types, owner, way, is_inside, steps, seen, has_other: false };
                 let is_found = search.goes_back_from(&found.i.ty, &ended);
                 if !is_found && !search.has_other {
-                    ended.extend(search.seen.into_iter().map(|ty| (way, is_whole, ty)));
+                    ended.extend(search.seen.into_iter().map(|ty| (way, is_inside, ty)));
                 }
                 is_found.then_some(search.steps)
             });
@@ -534,7 +535,7 @@ struct Circle<'a, 'p> {
     way: Way,
     /// True for the types that are always somewhere in the value: in an array, and in a field that can't be missing. False
     /// for the ones that are the whole value, also if it can be `none`: a `null` for `none` would be a `null` for the type.
-    is_whole: bool,
+    is_inside: bool,
     /// The way to the type that is looked at.
     steps: Vec<Step<'p>>,
     seen: HashSet<String>,
@@ -555,8 +556,8 @@ impl<'p> Circle<'_, 'p> {
     fn goes_back(&mut self, ty: &TypeExpr, ended: &HashSet<(Way, bool, String)>) -> bool {
         match &ty.kind {
             TypeKind::Ref { inner, .. } | TypeKind::Qualified { item: inner, .. } => self.goes_back(inner, ended),
-            TypeKind::Optional(inner) => !self.is_whole && self.goes_back(inner, ended),
-            TypeKind::Array { elem, len } => self.is_whole && len.get() != Some(0) && self.goes_back(elem, ended),
+            TypeKind::Optional(inner) => !self.is_inside && self.goes_back(inner, ended),
+            TypeKind::Array { elem, len } => self.is_inside && len.get() != Some(0) && self.goes_back(elem, ended),
             TypeKind::Named(name) | TypeKind::Generic { name: Ident { name, .. }, .. } => {
                 name == self.owner || self.goes_back_from(ty, ended)
             }
@@ -568,10 +569,10 @@ impl<'p> Circle<'_, 'p> {
     fn goes_back_from(&mut self, ty: &TypeExpr, ended: &HashSet<(Way, bool, String)>) -> bool {
         let Some(name) = ty.item_name() else { return false };
         let (own, declared) = (self.registry.own_json.get(name), self.types.get(name));
-        if own.is_none() && (!self.is_whole || declared.is_none_or(|of| of.fields.is_empty())) {
+        if own.is_none() && (!self.is_inside || declared.is_none_or(|of| of.fields.is_empty())) {
             return false;
         }
-        let known = (self.way, self.is_whole, fmt_type(ty));
+        let known = (self.way, self.is_inside, fmt_type(ty));
         if ended.contains(&known) {
             return false;
         }
