@@ -1,0 +1,371 @@
+// Programs that use one field of a struct while the data of another field changes, each with what it prints after `//>`. Their wrong
+// twins are in pointer_fields_refused.txt.
+=== one_field_goes_into_the_other
+struct F { a: &mut [&str], b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut e = long(2)
+    let mut list: [&str] = []
+    let f = F(a: &mut list, b: &e)
+    for _ in 0..3 { f.a.push(f.b) }
+    print(list.len(), list[2])
+    e = long(9)
+}
+//> 3 text number 2 that is long enough for the heap
+
+=== a_field_that_got_a_new_value
+struct F { a: &mut [&str], b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let e = long(2)
+    let mut list: [&str] = []
+    let mut f = F(a: &mut list, b: &d)
+    f.b = &e
+    f.a.push(f.b)
+    print(list[0])
+}
+//> text number 2 that is long enough for the heap
+
+=== a_call_with_the_whole_value
+struct V { a: &str, b: &str }
+
+fn turn(v: &mut V) {
+    let t = v.a
+    v.a = v.b
+    v.b = t
+}
+
+fn touch(p: &mut &str) { print(p.len()) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    touch(&mut v.b)
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> 46
+//> text number 1 that is long enough for the heap
+
+=== a_call_with_two_fields
+struct V { a: &str, b: &str }
+
+fn swap(p: &mut &str from q, q: &mut &str from p) {
+    let t = *p
+    *p = *q
+    *q = t
+}
+
+fn touch(p: &mut &str) { print(p.len()) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    touch(&mut v.a)
+    touch(&mut v.b)
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> 46
+//> 46
+//> text number 1 that is long enough for the heap
+
+=== through_another_variable
+struct V { a: &str, b: &str }
+
+fn swap(p: &mut &str from q, q: &mut &str from p) {
+    let t = *p
+    *p = *q
+    *q = t
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    let mut o: &str = "o"
+    swap(&mut v.a, &mut o)
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> o
+
+=== through_a_pointer
+struct V { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    let p = &mut v
+    p.b = p.a
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> text number 1 that is long enough for the heap
+
+=== by_replace
+struct V { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    let old = replace(&mut v.a, "new")
+    print(old)
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> text number 1 that is long enough for the heap
+//> new
+
+=== a_new_value_made_crosswise
+struct V { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    let w = V(a: v.b, b: v.a)
+    let x = w.b
+    e = long(9)
+    print(x)
+}
+//> text number 1 that is long enough for the heap
+
+=== in_another_item_of_a_list
+struct V { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut vs = [V(a: &d, b: &e)]
+    let w = vs.pop() else { return }
+    let x = w.a
+    e = long(9)
+    print(x)
+}
+//> text number 1 that is long enough for the heap
+
+=== only_in_the_second_round_of_a_loop
+struct V3 { a: &str, b: &str, c: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V3(a: &d, b: &d, c: &e)
+    for _ in 0..2 {
+        v.b = v.a
+        v.a = &d
+    }
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> text number 1 that is long enough for the heap
+
+=== in_one_branch
+struct V { a: &str, b: &str }
+
+fn yes() -> bool { return true }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    if yes() { v = V(a: "s", b: &e) }
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> s
+
+=== a_pointer_to_one_of_two_fields
+struct L { a: [&str], b: [&str] }
+
+fn yes() -> bool { return true }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let g = long(3)
+    let mut f = L(a: [&d], b: [&e])
+    let p = yes() ? &mut f.a : &mut f.b
+    p.push(&g)
+    let x = f.a[0]
+    e = long(9)
+    print(x)
+}
+//> text number 1 that is long enough for the heap
+
+=== by_a_method_of_a_trait_on_a_field
+struct V { a: &str, b: &str }
+
+struct T { v: V, n: &str }
+
+trait Turn { fn turned(&mut self) }
+
+impl Turn for V {
+    fn turned(&mut self) {
+        let t = self.a
+        self.a = self.b
+        self.b = t
+    }
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let e = long(2)
+    let mut g = long(3)
+    let mut t = T(v: V(a: &d, b: &e), n: &g)
+    t.v.turned()
+    let x = t.v.a
+    g = long(9)
+    print(x)
+}
+//> text number 2 that is long enough for the heap
+
+=== in_an_enum
+struct V { a: &str, b: &str }
+
+enum E { Has(v: V), Non }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let w = E.Has(V(a: &d, b: &e))
+    when w {
+        Has(v) {
+            print(v.a)
+            e = long(9)
+            print(e)
+        }
+        Non {}
+    }
+}
+//> text number 1 that is long enough for the heap
+//> text number 9 that is long enough for the heap
+
+=== by_a_generic_function
+struct P[T] { a: T, b: T }
+
+fn flip[T](p: P[T]) -> P[T] { return P[T](a: p.b, b: p.a) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let q = P[&str](a: &d, b: &e)
+    let x = q.a
+    e = long(9)
+    print(x)
+}
+//> text number 1 that is long enough for the heap
+
+=== out_of_an_optional_field
+struct V { a: &str, b: &str }
+
+struct O { v: V?, n: &str }
+
+fn touch(p: &mut &str) { print(p.len()) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let e = long(2)
+    let mut g = long(3)
+    let mut o = O(v: V(a: &d, b: &e), n: &g)
+    let mut v = o.v.take() else { return }
+    touch(&mut v.b)
+    let x = v.a
+    g = long(9)
+    print(x)
+}
+//> 46
+//> text number 1 that is long enough for the heap
+
+=== inside_its_own_type_in_a_list
+struct N { a: &str, next: [N] }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut n = N(a: &d, next: [])
+    n.next.push(N(a: &e, next: []))
+    let x = n.a
+    e = long(9)
+    print(x)
+}
+//> text number 1 that is long enough for the heap
+
+=== up_from_inside_its_own_type
+struct N { a: &str, next: [N] }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let n = N(a: &d, next: [N(a: &e, next: [])])
+    let x = n.a
+    e = long(9)
+    print(x)
+}
+//> text number 1 that is long enough for the heap
+
+=== inside_its_own_type_in_an_optional
+struct M { a: &str, next: M? }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut m = M(a: &d, next: M(a: &e, next: none))
+    print(m.next == none ? "none" : "one")
+    let x = m.a
+    e = long(9)
+    print(x)
+}
+//> one
+//> text number 1 that is long enough for the heap

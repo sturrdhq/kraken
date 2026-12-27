@@ -146,8 +146,39 @@ struct BorrowEntry {
     in_new: u8,
     /// The new value that this points at, if it points at one. `target` is then `FnChecker::new_values`.
     new_value: Option<Rc<NewValue>>,
+    /// The part of the value that holds this pointer, if that is known.
+    held_in: Option<Rc<HeldIn>>,
     mutable: bool,
     span: Span,
+}
+
+/// Where a pointer lies in a value of the type `ty`: somewhere in the field at `path`. Without it, or in a value of
+/// another type, the pointer can be anywhere in the value.
+///
+/// The type alone doesn't make this right: a pointer can move within a value, and the type of a struct can be inside
+/// itself. So a store always writes the type of the whole variable (`store_borrows_in`), whatever can move pointers makes
+/// their paths shorter first (`can_be_moved_in`), and nothing gives a path to a pointer that can be anywhere.
+#[derive(Debug, PartialEq, Eq)]
+struct HeldIn {
+    ty: Type,
+    /// Never empty.
+    path: Vec<String>,
+}
+
+impl HeldIn {
+    fn new(ty: &Type, path: Vec<String>) -> Option<Rc<Self>> {
+        (!path.is_empty()).then(|| Rc::new(Self { ty: ty.clone(), path }))
+    }
+
+    /// The field that both are in.
+    fn common(a: Option<&Rc<Self>>, b: Option<&Rc<Self>>) -> Option<Rc<Self>> {
+        let (a, b) = (a?, b?);
+        if a == b {
+            return Some(Rc::clone(a));
+        }
+        let same = a.path.iter().zip(&b.path).take_while(|(x, y)| x == y).count();
+        (a.ty == b.ty).then(|| Self::new(&a.ty, a.path[..same].to_vec())).flatten()
+    }
 }
 
 /// A value without a name. It is gone at the end of its statement.
@@ -162,7 +193,7 @@ impl BorrowEntry {
     /// The same borrow, for a pointer to the new value that has it.
     fn in_new(&self, mutable: bool, span: Span) -> Self {
         let in_new = self.in_new.saturating_add(1);
-        Self { deep: true, in_new, mutable: self.mutable && mutable, span, ..self.clone() }
+        Self { deep: true, in_new, held_in: None, mutable: self.mutable && mutable, span, ..self.clone() }
     }
 
     /// True if this points at a value without a name, or at something behind one.
@@ -177,6 +208,7 @@ impl BorrowEntry {
         if self.came_in != other.came_in {
             self.came_in = None;
         }
+        self.held_in = HeldIn::common(self.held_in.as_ref(), other.held_in.as_ref());
     }
 
     /// The same lock, for a borrow that doesn't point at this data but goes through a pointer in it.
@@ -239,9 +271,26 @@ impl BorrowEntry {
             came_in: self.came_in.clone(),
             in_new: self.in_new,
             new_value: self.new_value.clone(),
+            held_in: None,
             mutable: self.mutable && mutable,
             span,
         }
+    }
+
+    /// The fields that lead from the variable `target` to this data. Empty for data that isn't in the variable itself.
+    fn path_in_target(&self) -> &[String] {
+        if self.through || self.new_value.is_some() { &[] } else { &self.fields }
+    }
+
+    /// Where in a value of the type `ty` this pointer lies. Empty if it can be anywhere.
+    fn path_in(&self, ty: &Type) -> &[String] {
+        self.held_in.as_ref().filter(|held| held.ty == *ty).map_or(&[], |held| &held.path)
+    }
+
+    /// The same pointer, in a value of the type `ty` that keeps the value of the type `part` in its field `path`.
+    fn put_in(self, ty: &Type, path: &[String], part: &Type) -> Self {
+        let held_in = HeldIn::new(ty, [path, self.path_in(part)].concat());
+        Self { held_in, ..self }
     }
 }
 
@@ -291,7 +340,7 @@ fn same_but_for_deep(a: &BorrowEntry, b: &BorrowEntry) -> bool {
 
 /// For two entries with the same place: true if the same is known about their pointers.
 fn same_pointers(a: &BorrowEntry, b: &BorrowEntry) -> bool {
-    a.several == b.several && a.came_in == b.came_in
+    a.several == b.several && a.came_in == b.came_in && a.held_in == b.held_in
 }
 
 /// Adds a borrow, which may be the one that is already there.
@@ -542,11 +591,12 @@ impl VarInfo {
 
     /// Changes whenever something is added to the pointers in this variable, or to what is known about
     /// them. Nothing is ever taken away while a call is checked, so equal counts mean equal pointers.
-    fn known_pointers(&self) -> (usize, usize, usize, usize) {
+    fn known_pointers(&self) -> (usize, usize, usize, usize, usize) {
         let entries = || self.holds_borrows.iter().chain(self.stored.iter().map(|s| &s.entry));
         let several = entries().filter(|b| b.several).count();
         let mixed = entries().filter(|b| b.came_in.is_none()).count();
-        (self.value_depth, entries().count(), several, mixed)
+        let placed: usize = entries().filter_map(|b| b.held_in.as_ref()).map(|held| held.path.len()).sum();
+        (self.value_depth, entries().count(), several, mixed, placed)
     }
 
     /// True if closing this variable can change data that pointers made through it lead to.
@@ -871,6 +921,7 @@ impl<'a> FnChecker<'a> {
                     came_in: None,
                     in_new: 0,
                     new_value: None,
+                    held_in: None,
                     mutable: !registry.mut_ref_inner_types(&ty).is_empty(),
                     span: p.span,
                 });

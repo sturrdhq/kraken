@@ -1497,6 +1497,7 @@ impl<'a> FnChecker<'a> {
                                                                         came_in: None,
                                                                         in_new: 0,
                                                                         new_value: None,
+                                                                        held_in: None,
                                                                         mutable: true,
                                                                         span: b.span,
                                                                     },
@@ -1930,6 +1931,20 @@ impl<'a> FnChecker<'a> {
             self.report(found);
             return ExprInfo::error();
         };
+
+        // The pointers of a value itself: only those that can lie in this field.
+        if matches!(&obj.ty, Type::Struct(own) if *own == sname) && place.as_ref().is_none_or(|p| !p.through_ref) {
+            let path = std::slice::from_ref(&field.name);
+            obj.borrowed_vars.retain(|b| match b.path_in(&obj.ty) {
+                // Only the type says something. What a `b: &int` holds can't point at a `[&int]`.
+                [] => b.leads_to_new() || self.borrow_or_lock(fty, b).is_some(),
+                held_in => paths_overlap(held_in, path),
+            });
+            for b in &mut obj.borrowed_vars {
+                let rest = b.path_in(&obj.ty).get(1..).unwrap_or_default().to_vec();
+                b.held_in = HeldIn::new(fty, rest);
+            }
+        }
 
         let closer = self.registry.closes_itself(&sname).then(|| sname.clone());
         let field_place = match place {

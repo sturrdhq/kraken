@@ -1,0 +1,587 @@
+// Pointers that move from one field of a struct to another, each with the error after `//>`. Each one keeps the pointer of one field,
+// and then changes the data that this field can point at by then. The safe twins are in pointer_fields_run.txt.
+=== one_field_goes_into_the_other
+struct F { a: &mut [&str], b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut e = long(2)
+    let mut list: [&str] = []
+    let f = F(a: &mut list, b: &e)
+    f.a.push(f.b)
+    e = long(9)
+    print(list.len())
+}
+//> cannot reassign `e` while it is borrowed
+
+=== a_field_that_got_a_new_value
+struct F { a: &mut [&str], b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut list: [&str] = []
+    let mut f = F(a: &mut list, b: &d)
+    f.b = &e
+    f.a.push(f.b)
+    e = long(9)
+    print(list.len())
+}
+//> cannot reassign `e` while it is borrowed
+
+=== a_call_with_the_whole_value
+struct V { a: &str, b: &str }
+
+fn turn(v: &mut V) {
+    let t = v.a
+    v.a = v.b
+    v.b = t
+}
+
+fn touch(p: &mut &str) { print(p.len()) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    turn(&mut v)
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== a_call_with_two_fields
+struct V { a: &str, b: &str }
+
+fn swap(p: &mut &str from q, q: &mut &str from p) {
+    let t = *p
+    *p = *q
+    *q = t
+}
+
+fn touch(p: &mut &str) { print(p.len()) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    swap(&mut v.a, &mut v.b)
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== through_another_variable
+struct V { a: &str, b: &str }
+
+fn swap(p: &mut &str from q, q: &mut &str from p) {
+    let t = *p
+    *p = *q
+    *q = t
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    let mut o: &str = "o"
+    swap(&mut v.b, &mut o)
+    swap(&mut v.a, &mut o)
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== through_a_pointer
+struct V { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    let p = &mut v
+    p.a = p.b
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== by_replace
+struct V { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    let old = replace(&mut v.a, v.b)
+    print(old)
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== a_new_value_made_crosswise
+struct V { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    let w = V(a: v.b, b: v.a)
+    let x = w.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== in_another_item_of_a_list
+struct V { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut vs = [V(a: &d, b: &e)]
+    vs.push(V(a: &e, b: &d))
+    let x = vs[0].a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== in_a_loop_over_a_list
+struct V { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut vs = [V(a: &d, b: &e)]
+    for w in &mut vs { w.a = w.b }
+    let x = vs[0].a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== only_in_the_second_round_of_a_loop
+struct V3 { a: &str, b: &str, c: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V3(a: &d, b: &d, c: &e)
+    for _ in 0..2 {
+        v.a = v.b
+        v.b = v.c
+    }
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== in_one_branch
+struct V { a: &str, b: &str }
+
+fn yes() -> bool { return true }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    if yes() { v = V(a: &e, b: &d) }
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== a_pointer_to_one_of_two_fields
+struct L { a: [&str], b: [&str] }
+
+fn yes() -> bool { return true }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let e = long(2)
+    let mut g = long(3)
+    let mut f = L(a: [&d], b: [&e])
+    let p = yes() ? &mut f.a : &mut f.b
+    p.push(&g)
+    let x = f.a[0]
+    g = long(9)
+    print(x)
+}
+//> cannot reassign `g` while it is borrowed
+
+=== by_close
+struct V { a: &str, b: &str }
+
+struct Turns {
+    v: &mut V
+
+    auto fn close(self) {
+        let t = self.v.a
+        self.v.a = self.v.b
+        self.v.b = t
+    }
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    if v.a.len() > 0 { let t = Turns(v: &mut v) }
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== by_a_method_of_a_trait
+struct V { a: &str, b: &str }
+
+trait Turn { fn turned(&mut self) }
+
+impl Turn for V {
+    fn turned(&mut self) {
+        let t = self.a
+        self.a = self.b
+        self.b = t
+    }
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut v = V(a: &d, b: &e)
+    v.turned()
+    let x = v.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== by_a_method_of_a_trait_on_a_field
+struct V { a: &str, b: &str }
+
+struct T { v: V, n: &str }
+
+trait Turn { fn turned(&mut self) }
+
+impl Turn for V {
+    fn turned(&mut self) {
+        let t = self.a
+        self.a = self.b
+        self.b = t
+    }
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let g = long(3)
+    let mut t = T(v: V(a: &d, b: &e), n: &g)
+    t.v.turned()
+    let x = t.v.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== in_an_enum
+struct V { a: &str, b: &str }
+
+enum E { Has(v: V), Non }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut w = E.Has(V(a: &d, b: &e))
+    when &mut w {
+        Has(v) { v.a = v.b }
+        Non {}
+    }
+    when w {
+        Has(v) {
+            let x = v.a
+            e = long(9)
+            print(x)
+        }
+        Non {}
+    }
+}
+//> cannot reassign `e` while it is borrowed
+
+=== by_a_generic_function
+struct P[T] { a: T, b: T }
+
+fn flip[T](p: P[T]) -> P[T] { return P[T](a: p.b, b: p.a) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let q = flip(P[&str](a: &d, b: &e))
+    let x = q.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== out_of_an_optional_field
+struct V { a: &str, b: &str }
+
+struct O { v: V?, n: &str }
+
+fn touch(p: &mut &str) { print(p.len()) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut d = long(1)
+    let e = long(2)
+    let mut o = O(v: V(a: &d, b: &e), n: "n")
+    let mut v = o.v.take() else { return }
+    touch(&mut v.b)
+    let x = v.a
+    d = long(9)
+    print(x)
+}
+//> cannot reassign `d` while it is borrowed
+
+=== out_of_a_moved_optional_field
+struct V { a: &str, b: &str }
+
+struct O { v: V?, n: &str }
+
+fn touch(p: &mut &str) { print(p.len()) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut d = long(1)
+    let e = long(2)
+    let o = O(v: V(a: &d, b: &e), n: "n")
+    let w = o.v
+    let mut v = w else { return }
+    touch(&mut v.b)
+    let x = v.a
+    d = long(9)
+    print(x)
+}
+//> cannot reassign `d` while it is borrowed
+
+=== out_of_an_optional_field_by_if
+struct V { a: &str, b: &str }
+
+struct O { v: V?, n: &str }
+
+fn touch(p: &mut &str) { print(p.len()) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut d = long(1)
+    let e = long(2)
+    let o = O(v: V(a: &d, b: &e), n: "n")
+    let w = o.v
+    if let mut v = w {
+        touch(&mut v.b)
+        let x = v.a
+        d = long(9)
+        print(x)
+    }
+}
+//> cannot reassign `d` while it is borrowed
+
+=== out_of_an_optional_field_or_a_new_one
+struct V { a: &str, b: &str }
+
+struct O { v: V?, n: &str }
+
+fn touch(p: &mut &str) { print(p.len()) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut d = long(1)
+    let e = long(2)
+    let mut o = O(v: V(a: &d, b: &e), n: "n")
+    let mut v = o.v.take() else V(a: "a", b: "b")
+    touch(&mut v.b)
+    let x = v.a
+    d = long(9)
+    print(x)
+}
+//> cannot reassign `d` while it is borrowed
+
+=== out_of_an_optional_field_in_a_list
+struct V { a: &str, b: &str }
+
+struct O { v: V?, n: &str }
+
+fn touch(p: &mut &str) { print(p.len()) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut d = long(1)
+    let e = long(2)
+    let mut os = [O(v: V(a: &d, b: &e), n: "n")]
+    let mut o = os.pop() else { return }
+    let mut v = o.v.take() else { return }
+    touch(&mut v.b)
+    let x = v.a
+    d = long(9)
+    print(x)
+}
+//> cannot reassign `d` while it is borrowed
+
+=== out_of_an_optional_field_then_a_store
+struct V { a: &str, b: &str }
+
+struct O { v: V?, n: &str }
+
+fn set(p: &mut &str from s, s: &str) { *p = s }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut d = long(1)
+    let e = long(2)
+    let mut o = O(v: V(a: &d, b: &e), n: "n")
+    let mut v = o.v.take() else { return }
+    set(&mut v.b, "new")
+    let x = v.a
+    d = long(9)
+    print(x)
+}
+//> cannot reassign `d` while it is borrowed
+
+=== out_of_an_optional_field_that_got_a_new_value
+struct V { a: &str, b: &str }
+
+struct O { v: V?, n: &str }
+
+fn touch(p: &mut &str) { print(p.len()) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut d = long(1)
+    let e = long(2)
+    let mut o = O(v: none, n: "n")
+    o.v = V(a: &d, b: &e)
+    let mut v = o.v.take() else { return }
+    touch(&mut v.b)
+    let x = v.a
+    d = long(9)
+    print(x)
+}
+//> cannot reassign `d` while it is borrowed
+
+=== inside_its_own_type_in_a_list
+struct N { a: &str, next: [N] }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut ns = [N(a: &d, next: [])]
+    ns[0].next.push(N(a: &e, next: []))
+    let x = ns[0].next[0].a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== inside_its_own_type_by_a_function
+struct N { a: &str, next: [N] }
+
+fn grow(n: &mut N from s, s: &str) { n.next.push(N(a: s, next: [])) }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut n = N(a: &d, next: [])
+    grow(&mut n, &e)
+    let x = n.next[0].a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== up_from_inside_its_own_type
+struct N { a: &str, next: [N] }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut n = N(a: &d, next: [N(a: &e, next: [])])
+    n.a = n.next[0].a
+    let x = n.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed
+
+=== inside_its_own_type_in_an_optional
+struct M { a: &str, next: M? }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let d = long(1)
+    let mut e = long(2)
+    let mut m = M(a: &d, next: none)
+    m.next = M(a: &e, next: none)
+    let i = m.next.take() else { return }
+    let x = i.a
+    e = long(9)
+    print(x)
+}
+//> cannot reassign `e` while it is borrowed

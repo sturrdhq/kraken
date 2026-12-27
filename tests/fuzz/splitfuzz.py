@@ -17,6 +17,9 @@ For each project:
 The shared code also gets a few constants, and every program uses one. In half of the projects, functions of both stand in an `impl` of a
 trait. So a call finds its trait through an import, and an `impl` in work/ is for a type of shared.kr.
 
+Next to each project stand three small ones, each with two traits of the same name in two files and one type with an `impl` for each, in files
+of their own. Each call has to find the function of its trait. Then one `impl` gets a mistake, and the error has to be in its file.
+
 Usage: splitfuzz.py <kraken> <out> <seed> <count>, with one project for each of `count`."""
 import collections, concurrent.futures as cf, importlib, os, random, re, shutil, subprocess, sys
 from storefuzz import build_and_run, build_as_users_do, errors, write
@@ -73,8 +76,9 @@ def project(D, r, imports, shared, programs, qualified):
         q = qualified[file]; out = imports + ('import "shared"\n' if q else f'import {{ {", ".join(names)} }} from "shared"\n')
         for i in mine:
             t = re.sub(r'^fn go_', 'pub fn go_', programs[i], flags=re.M)
+            # Not for a variant in an arm, `{ Two { .. } Three { .. } }`, which can have the name of a type.
             # Not in a text that starts and ends in the same line, and not after a point (but after `..`) or as the name of an argument.
-            if q: t = re.sub(rf'(?<!\w)(?<!(?<!\.)\.)({"|".join(names)})\b(?!: |_)', r'shared.\1', t)
+            if q: t = re.sub(rf'(?<!\w)(?<!(?<!\.)\.)({"|".join(names)})\b(?!: |_)', lambda m: m[0] if t.startswith(' {', m.end()) and re.search(r'([{}] |^ *)$', t[:m.start()].split('\n')[-1]) else f'shared.{m[1]}', t)
             starts[i] = file, out.count('\n') + 1; out += t
         write(f'{D}/work/{file}.kr', out)
     calls = ', '.join(f'go_{i}' for i in programs)
@@ -90,6 +94,37 @@ def project_errors(K, main, starts):
         at = re.search(r'^ *(?:-->|:::) (?:.*/)?work/(one|two)\.kr:(\d+):', e, re.M); own = [i for i, (f, s) in starts.items() if at and f == at[1] and s <= int(at[2])]
         found.setdefault(own[-1] if own else None, e.split('\n')[0][7:])
     return found, '', x.returncode == 0
+
+
+def two_traits(K, D, r):
+    """Two traits with the same name in two files, and one type with an `impl` for each of them, in files of their own. A call has to find the
+    function of the right one. Then one `impl` gets a mistake, and that file needs an error."""
+    TYPES = {'int': '3', 'bool': 'true', '&str': '"abc"', '&[int]': '&[1, 2]', 'str': 'f"{n}"', '[int]': '[4, 5]'}; n = collections.Counter(); bad = []; D += '_two'; shutil.rmtree(D, ignore_errors=True); os.makedirs(D)
+    name, kind, f = r.choice(['Shape', 'Reads']), r.choice(['struct', 'struct', 'enum']), r.choice(['area', 'put']); me = r.choice(['&self', '&self', '&mut self', 'self']); same = r.random() < .6
+    params = {t: r.choices(list(TYPES), k=r.randint(1, 3)) for t in ('one', 'two')}
+    if same: params['two'] = params['one']   # then only the name of the file tells which one it is
+    sig = lambda ps, me=me, back=' -> int': f'fn {f}({", ".join([me, *(f"a{k}: {p}" for k, p in enumerate(ps))])}){back}'; number = {'one': r.randrange(100, 200), 'two': r.randrange(200, 300)}
+    for t in ('one', 'two'): write(f'{D}/{t}.kr', f'pub trait {name} {{ {sig(params[t])} }}\n')
+    write(D + '/kind.kr', 'pub struct Sq { pub n: int }\n' if kind == 'struct' else 'pub enum Sq { Has(int), Not }\n'); new = 'Sq(n: 5)' if kind == 'struct' else 'Sq.Has(5)'
+    def impl(t, text):
+        whole = r.random() < .5; return write(f'{D}/for_{t}.kr', ('import "' + t + '"\n' if whole else f'import {{ {name} }} from "{t}"\n') + f'import {{ Sq }} from "kind"\nimpl {t + "." if whole else ""}{name} for Sq {{ {text} {{ return {number[t]} }} }}\n')
+    for t in ('one', 'two'): impl(t, sig(params[t]))
+    how = {'&self': '&', '&mut self': '&mut ', 'self': ''}[me]; calls = []; want = []
+    for t in r.choices(['one', 'two'], k=4): calls.append(f'    {{ let n = 1; let mut s = {new}; print({"one." if t == "one" else ""}{name}.{f}({", ".join([how + "s", *(TYPES[p] for p in params[t])])})) }}\n'); want.append(str(number[t]))
+    # A file that imports only one of the two finds the function of that one with a point.
+    t = r.choice(['one', 'two']); point = f'    {{ let n = 1; let mut s = {new}; print(s.{f}({", ".join(TYPES[p] for p in params[t])})) }}\n'
+    write(D + '/point.kr', f'import {{ {name} }} from "{t}"\nimport {{ Sq }} from "kind"\npub fn go() {{\n{point}}}\n'); calls.append('    point.go()\n'); want.append(str(number[t]))
+    main = write(D + '/main.kr', f'import "one"\nimport "point"\nimport "for_one"\nimport "for_two"\nimport {{ {name} }} from "two"\nimport {{ Sq }} from "kind"\nfn main() {{\n' + ''.join(calls) + '}\n'); out, end = build_and_run(K, main)
+    if end or out.split() != want: return n, [f'TWO TRAITS with one name in {main}: {end or out.split()}, and it has to be {want}']
+    n['two'] = len(calls); t = r.choice(['one', 'two']); ps = list(params[t]); w = r.randrange(5); k = r.randrange(len(ps)); back = ' -> int'; mine = me
+    if w < 2: ps[k] = r.choice([x for x in ('int', 'bool', '&str', '&mut str', '&mut [int]', '&[int]', 'str') if x != params[t][k]])
+    elif w == 2: ps = ps[:k] + ps[k + 1:] if r.random() < .5 else ps + ['int']
+    elif w == 3: mine = r.choice([x for x in ('&self', '&mut self', 'self') if x != me])
+    else: back = ' -> u8'
+    file = impl(t, sig(ps, mine, back)); x = subprocess.run([K, 'check', main], capture_output=True, text=True, errors='replace')
+    if x.returncode != 1 or 'panicked' in x.stderr or "doesn't fit the trait" not in x.stderr or f'for_{t}.kr:3:' not in x.stderr: bad.append(f'ACCEPTED an `impl` in {file} that doesn\'t fit the trait in {t}.kr, or no error there: {x.stderr[:200]!r}')
+    else: n['wrong'] = 1; shutil.rmtree(D)
+    return n, bad
 
 
 def one(K, D, seed):
@@ -134,6 +169,7 @@ def one(K, D, seed):
             m = r.choice(names); write(s, re.sub(rf'^pub (struct|enum|trait|fn|const) {m}\b', rf'\1 {m}', t, flags=re.M)); x = subprocess.run([K, 'check', g], capture_output=True, text=True, errors='replace')
             if x.returncode != 1 or m not in x.stderr or 'panicked' in x.stderr: bad.append(f'{seed} ACCEPTED a use of {m}, which is not `pub`, in {g}'); break
             n['private'] += 1; write(s, t)
+    for k in range(3): more, wrong = two_traits(K, f'{D}_{k}', r); n += more; bad += [f'{seed} {x}' for x in wrong]
     return n, bad
 
 
@@ -142,4 +178,4 @@ if __name__ == '__main__':
     with cf.ThreadPoolExecutor(JOBS) as pool: results = list(pool.map(lambda s: one(K, D, s), range(SEED, SEED + COUNT)))
     n = sum((x for x, _ in results), collections.Counter()); bad = [b for _, bs in results for b in bs]
     for b in bad: print(b)
-    print(f'{n["accepted"]} programs accepted and {n["refused"]} refused in the same way in more than one file, {n["tests"]} ran in `kraken test`, {n["private"]} private names refused; {len(bad)} problems')
+    print(f'{n["accepted"]} programs accepted and {n["refused"]} refused in the same way in more than one file, {n["tests"]} ran in `kraken test`, {n["private"]} private names refused, {n["two"]} calls of two traits with one name, {n["wrong"]} wrong `impl`s in another file refused; {len(bad)} problems')

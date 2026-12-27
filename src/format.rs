@@ -2422,6 +2422,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
+            include_str!("../tests/programs/pointer_fields_run.txt"),
         ];
         let mut all: Vec<String> = files
             .into_iter()
