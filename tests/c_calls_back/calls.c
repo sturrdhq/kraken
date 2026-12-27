@@ -208,7 +208,7 @@ void watch(bool (*f)(void *, input *), void *user, void (*done)(void *)) {
     if (watching.done) watching.done(watching.user);
     watching.f = f, watching.user = user, watching.done = done;
 }
-bool send(int kind) {
+bool send_input(int kind) {
     input one = make(kind);
     return watching.f && watching.f(watching.user, &one) && one.kind == 0;
 }

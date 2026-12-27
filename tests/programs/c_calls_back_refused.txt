@@ -177,8 +177,8 @@ extern "C" from "calls.h" {
 }
 
 fn main() {}
-//> C doesn't know the type `&mut sqlite3`
-//> only C knows what is in it, so write `*mut sqlite3`
+//> `sqlite3` is a struct of C, so only a pointer to it can be used
+//> write `*mut sqlite3`, or `*sqlite3` if C only reads it
 
 === a_struct_itself
 extern "C" from "calls.h" {

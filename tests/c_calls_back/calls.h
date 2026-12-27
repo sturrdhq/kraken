@@ -62,7 +62,7 @@ float move_input(void (*f)(input *one, int *count));
 int ask_input(int (*f)(const input *one), bool has_one);
 int same_input(void (*f)(input *one, float *x));
 void watch(bool (*f)(void *user, input *one), void *user, void (*done)(void *user));
-bool send(int kind);
+bool send_input(int kind);
 
 // `once_more` calls the function that `again` has, while that still runs.
 int again(int (*f)(int depth, void *data), void *data);

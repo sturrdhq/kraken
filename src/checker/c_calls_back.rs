@@ -179,10 +179,6 @@ fn unknown_to_c(registry: &TypeRegistry, ty: &Type, span: Span) -> Diagnostic {
                 let sign = if *mutable { "*mut " } else { "*" };
                 format!("C doesn't say how many there are, so write `{sign}{item}`")
             }
-            Type::Struct(name) if registry.c_structs.contains(name) => {
-                let sign = if *mutable { "*mut " } else { "*" };
-                format!("only C knows what is in it, so write `{sign}{inner}`")
-            }
             Type::Struct(_) | Type::Enum(_) => c_help(registry, inner),
             _ => c_help(registry, ty),
         },

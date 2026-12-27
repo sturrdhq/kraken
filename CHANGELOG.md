@@ -31,6 +31,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - C macros that are a statement, such as `do { .. } while (0)`, can be declared as functions too. Before, the linker stopped with `Undefined symbols`. And mistakes in the declaration of a macro have clear messages.
 - A `bool` that C has written or given is always `true` or `false`, also if C uses another number for `true`. That includes the items of a list that C can change.
 - The C files in `sources` are also built if the program has no `extern "C"` block. Before, a mistake in them gave no error then.
+- A function that C calls can get a struct of C with fields: `watch: fn(watch.data, &SDL_Event) -> bool`, or `&fn(&point, &point) -> i32` for `qsort`. It is the struct of C itself, so nothing is copied, and with `&mut` the function can change it.
 
 ## 0.3.0
 
