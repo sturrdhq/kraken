@@ -66,7 +66,8 @@ pub fn add(project: &Manifest, typed: &str, word: Option<&str>, allowed: &Allowe
         });
         let version = version.transpose()?;
         if let Some(same) = same_library(project, &address, version.as_ref()) {
-            let From::Git(_, there) = &same.from else { unreachable!("it comes from git") };
+            // It can be written in another way there, such as without `ssh://`.
+            let From::Git(address, there) = &same.from else { unreachable!("it comes from git") };
             let help = format!("change its version there and run `kraken add`, or run `kraken update {}` for the newest one", same.name);
             return Err(wrong(format!("this library is there already: `{}` is {address} {there}", same.name), Some(help)));
         }

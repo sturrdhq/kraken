@@ -1018,6 +1018,7 @@ fn add_that_does_not_work() {
         ("add github.com/ada/none", "github.com/ada/none has no versions. A version is a tag such as `v1.4.0`"),
         ("add github.com/ada/early", "write `github.com/ada/early@1.0.0-rc.1`"),
         ("add github.com/ada/colors", "this library is there already: `colors` is github.com/ada/colors 1.0.0"),
+        ("add ssh://git@github.com/ada/colors", "this library is there already: `colors` is github.com/ada/colors 1.0.0"),
         ("add github.com/ada/colors@1.2.0", "run `kraken update colors` for the newest one"),
         ("add github.com/ada/names --as colors", "another library is called `colors` there"),
         ("add github.com/ada/names --as Colors", "another library is called `colors` there"),
