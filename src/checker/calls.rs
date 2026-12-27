@@ -43,6 +43,14 @@ impl FnChecker<'_> {
     }
 }
 
+/// The type of the value that a function which only moves puts into its first parameter, or takes as another one.
+fn moved_type(sig: &FnSig, param: usize) -> &Type {
+    match &sig.params[param].1 {
+        Type::Ref { inner, .. } if param == 0 => inner,
+        ty => ty,
+    }
+}
+
 /// How a message names a function value that is called: `f` or `route.handler`.
 fn value_name(callee: &Expr) -> Option<String> {
     match &callee.kind {
@@ -1313,9 +1321,15 @@ impl<'a> FnChecker<'a> {
         if !stores.iter().any(|u| self.registry.contains_borrow(u)) {
             return;
         }
-        let targets = self.reachable_mut_targets(&infos[param]);
+        let mut targets = self.reachable_mut_targets(&infos[param]);
         self.can_be_moved_in(&targets);
-        if !self.only_moves(sig, param) && !self.has_only_own_pointers(&sig.params[param].1, &infos[param], &targets) {
+        let only_moves = self.only_moves(sig, param);
+        if only_moves {
+            // The new value goes into the place itself, and not behind the pointers that are kept there.
+            let place = moved_type(sig, param);
+            targets.retain(|t| self.types_at_borrow(t).iter().any(|ty| self.registry.holds_inline(ty, place)));
+        }
+        if !only_moves && !self.has_only_own_pointers(&sig.params[param].1, &infos[param], &targets) {
             self.share_borrows_between(&sig.name, &sig.params[param].1, &infos[param], &targets, spans[param]);
         }
 
@@ -1513,7 +1527,7 @@ impl<'a> FnChecker<'a> {
     /// one. A value that it doesn't keep closes, and `close` could.
     fn only_moves(&self, sig: &FnSig, param: usize) -> bool {
         matches!(sig.name.as_str(), GET_OR_INSERT | REPLACE)
-            && self.registry.closing_of(sig.params[param].1.behind_pointers()) != Closing::Stores
+            && self.registry.closing_of(moved_type(sig, param)) != Closing::Stores
     }
 
     /// True if the argument is a pointer to a variable, and a call finds no pointers there but the ones in this variable. It

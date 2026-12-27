@@ -506,3 +506,26 @@ fn main() {
     }
 }
 //> cannot push into `pairs` while it is mutably borrowed
+
+=== a_view_goes_into_a_map_with_replace
+fn main() {
+    let first = [1, 2]
+    let mut x = [3, 4]
+    let mut views: [int: &[int]] = [1: &first]
+    let old = replace(&mut views[1], &x)
+    x = [5, 6, 7]
+    print(old[0], views[1][0])
+}
+//> cannot reassign `x` while it is borrowed
+
+=== a_view_goes_into_a_map_with_get_or_insert
+struct Has { views: [int: &[int]] }
+
+fn main() {
+    let mut x = [3, 4]
+    let mut all = [Has(views: [:])]
+    all[0].views.get_or_insert(1, &x)
+    x = [5, 6, 7]
+    print(all[0].views[1][0])
+}
+//> cannot reassign `x` while it is borrowed

@@ -211,3 +211,35 @@ fn main() {
 }
 //> 0 0
 //> [1, 2]
+
+=== two_that_live_for_different_times_in_one_map
+struct Service { slow: [&str], total: int }
+
+struct Sink { slow: &mut [&str], total: &mut int }
+
+fn sink(s: &mut Service) -> Sink { return Sink(slow: &mut s.slow, total: &mut s.total) }
+
+fn add(to: &mut Sink from line, line: &str) {
+    to.slow.push(line)
+    *to.total += 1
+}
+
+fn main() {
+    let line = str("a line")
+    let mut web = Service(slow: [], total: 0)
+    if true {
+        let mut mail = Service(slow: [], total: 0)
+        if true {
+            let mut sinks: [int: Sink] = [:]
+            sinks.get_or_insert(1, sink(&mut web))
+            sinks.get_or_insert(2, sink(&mut mail))
+            add(&mut sinks[2], &line)
+        }
+        print(web.slow, mail.slow)
+        print(mail.total)
+    }
+    print(web.total)
+}
+//> [] ["a line"]
+//> 1
+//> 0
