@@ -140,6 +140,24 @@ fn a_bool_from_c_is_true_or_false() {
     for mode in ["--debug", "--release"] {
         assert_eq!(project.run(&["run", mode]), include_str!("c_code/bools.txt"), "{mode}");
     }
+    // C can't change these, so nothing has to be looked at after the call.
+    let main = "extern \"C\" from \"bools.h\" {
+    fn reads(items: *bool, count: usize) -> i32
+}
+
+fn all(xs: &mut [bool]) -> i32 {
+    let count = xs.len()
+    return reads(xs, count)
+}
+
+fn main() {
+    let mut one = true
+    let mut two = [true, true, false]
+    print(reads(&mut one, 1), all(&mut two))
+}
+";
+    project.write("src/main.kr", main);
+    assert_eq!(project.run(&["run"]), "1 2\n");
 }
 
 /// A macro can be a value or a statement, and it has no types.
