@@ -34,6 +34,10 @@ struct Node { flag: bool, next: Node?, more: bool }
 
 enum Shape { Dot, Round(u8, int, u8), Named(bool, str, bool) }
 
+enum Color { Red, Green, Blue }
+enum Mark { Number(u8), Sign(bool), Empty }
+enum Form { Dot, Round(bool, int, u8), Box(u8, int, bool, int) }
+
 struct Loud {
     small: u8
     name: Says
@@ -60,6 +64,8 @@ fn main() {
     print(Node(flag: true, next: Node(flag: false, next: none, more: true), more: false))
     print([Shape.Dot, Shape.Round(1, 2, 3), Shape.Named(true, str("x"), false)])
     print(Shape.Round(1, 2, 3) == Shape.Round(1, 2, 3), Shape.Round(1, 2, 3) == Shape.Round(1, 2, 4))
+    print([Color.Red, Color.Blue], [Mark.Number(255), Mark.Sign(true), Mark.Empty])
+    print([Form.Box(1, 2, true, 4), Form.Dot, Form.Round(false, 5, 6)], Form.Box(1, 2, true, 4) == Form.Box(1, 2, true, 5))
     let loud = Loud(small: 7, name: Says(text: str("first")), mark: true, other: Says(text: str("second")))
     print(loud.mark, loud.other.text)
 }
@@ -74,6 +80,8 @@ const PRINTS: &str = r#"Mixed(a: 1, b: 2, c: true, d: 4) true false
 Node(flag: true, next: Node(flag: false, next: none, more: true), more: false)
 [Dot, Round(1, 2, 3), Named(true, "x", false)]
 true false
+[Red, Blue] [Number(255), Sign(true), Empty]
+[Box(1, 2, true, 4), Dot, Round(false, 5, 6)] false
 true second
 close loud 7
 close first
@@ -89,7 +97,10 @@ const SIZES: &[(&str, usize)] = &[
     ("KrS_Wide", 32),
     ("KrS_Node", 16),
     ("KrS_Loud", 56),
-    ("KrE_Shape", 40), // 32 in Rust
+    ("KrE_Shape", 32),
+    ("KrE_Color", 1),
+    ("KrE_Mark", 2),
+    ("KrE_Form", 24),
 ];
 
 fn succeeds(command: &mut Command) -> String {

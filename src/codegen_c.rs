@@ -32,6 +32,11 @@ use crate::types::{
     is_nullable_pointer, is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry,
 };
 
+/// The C type of the number that says which case an enum has.
+fn tag_type(cases: usize) -> &'static str {
+    if cases <= 256 { "uint8_t" } else { "int32_t" }
+}
+
 /// How a value of a type lies in memory.
 #[derive(Clone, Copy)]
 struct Layout {
@@ -1638,8 +1643,11 @@ impl<'a> CGenerator<'a> {
                 all = Layout { align: all.align.max(field.align), free: all.free.max(field.free) };
             }
         } else if let Type::Enum(name) = ty {
-            all = Layout { align: 4, free: 1 << 31 };
             let cases = self.enums_by_name.get(name).map_or(&[][..], |e| &e.variants);
+            all = match tag_type(cases.len()) {
+                "uint8_t" => Layout { align: 1, free: 256 - cases.len() as u64 },
+                _ => Layout { align: 4, free: 1 << 31 },
+            };
             for (_, field) in cases.iter().flat_map(|case| &case.fields) {
                 all.align = all.align.max(self.layout_of_field(field, Some(name)).align);
             }
@@ -1729,14 +1737,18 @@ impl<'a> CGenerator<'a> {
                 if let Some(&e) = self.enums_by_name.get(n) {
                     let has_payload = e.variants.iter().any(|v| !v.fields.is_empty());
                     writeln!(self.out, "struct {} {{", c_type_name("KrE", &e.name)).unwrap();
-                    writeln!(self.out, "    int32_t tag;").unwrap();
-                    if has_payload {
-                        writeln!(self.out, "    union {{").unwrap();
+                    let tag = tag_type(e.variants.len());
+                    if !has_payload {
+                        writeln!(self.out, "    {tag} tag;").unwrap();
+                    } else {
+                        // Each case begins with the tag, so that small values stand in the gap behind it. The cases come
+                        // before `tag`, because `{0}` only has to set the first part of a union.
+                        writeln!(self.out, "    union {{ union {{").unwrap();
                         for (vidx, v) in e.variants.iter().enumerate() {
                             if v.fields.is_empty() {
                                 continue;
                             }
-                            writeln!(self.out, "        struct {{").unwrap();
+                            writeln!(self.out, "        struct {{ {tag} _tag;").unwrap();
                             for (fidx, (_, fty)) in self.order_in_memory(&v.fields, Some(&e.name)) {
                                 let ptr = if self.registry.is_boxed_enum_field(&e.name, fty) {
                                     "*"
@@ -1752,7 +1764,7 @@ impl<'a> CGenerator<'a> {
                             }
                             writeln!(self.out, "        }} v{vidx};").unwrap();
                         }
-                        writeln!(self.out, "    }} u;").unwrap();
+                        writeln!(self.out, "    }} u; {tag} tag; }};").unwrap();
                     }
                     writeln!(self.out, "}};").unwrap();
                 }
@@ -9003,7 +9015,7 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     /* `FileKind` has the same order as `KrFsKind`. */
     _Static_assert(KR_FS_FILE == 0 && KR_FS_FOLDER == 1 && KR_FS_LINK == 2 && KR_FS_OTHER == 3, \"FileKind\");
     _res.is_ok = true;
-    _res.u.ok.f_kind.tag = (int32_t)_info.kind;
+    _res.u.ok.f_kind.tag = (uint8_t)_info.kind;
     _res.u.ok.f_size = (int64_t)_info.size;
     _res.u.ok.f_modified_ms = _info.modified_ms;
     _res.u.ok.f_mode = _info.mode;
