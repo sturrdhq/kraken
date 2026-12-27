@@ -1555,6 +1555,41 @@ extern "C" from "SDL3/SDL.h" {
       (parameters))))
 
 ================================================================================
+Names of C for other files
+================================================================================
+
+extern "C" from "SDL3/SDL.h" {
+    pub const SDL_INIT_VIDEO: u32
+    pub struct SDL_Renderer
+    pub union SDL_Event { type: u32, .. }
+    pub fn SDL_Quit()
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (extern
+    (string
+      (string_content))
+    (string
+      (string_content))
+    (constant
+      (identifier)
+      (named_type
+        (identifier)))
+    (struct
+      (identifier))
+    (union
+      (identifier)
+      (field
+        (identifier)
+        (named_type
+          (identifier))))
+    (function
+      (identifier)
+      (parameters))))
+
+================================================================================
 Functions that C calls
 ================================================================================
 

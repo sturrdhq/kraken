@@ -1349,7 +1349,12 @@ An `extern "C"` block declares functions, structs and constants of C. Around the
 | `sqlite3 **` | `*mut (*mut sqlite3?)` |
 
 - **The header is always named.** When the program is built, clang compares every declaration with it. A wrong size, sign, name or number of parameters is an error, and the message shows how to write the declaration. `kraken check` doesn't need the header, so it doesn't compare.
-- **C functions and structs only exist in the file that declares them.** They can't be `pub`, and nothing that is `pub` can have a C pointer in its signature.
+- **What C declares only exists in the file that declares it**, unless it is `pub`: `pub fn SDL_Quit()`, and the same for a `struct`, a `union` and a `const`. Then it belongs to its module like everything else: `import "sdl"`, and `sdl.SDL_Quit()` or `sdl.SDL_Event(..)`. The header is still compared only once, in the file with the block.
+  - A block can use a struct of another file: `pub fn stat(path: *u8, out: *mut files.stat) -> i32`. clang then also checks that the headers of both files mean the same struct.
+  - C can have a struct and a function with one name, such as `struct stat` and `stat()`. In Kraken they need two modules.
+  - A `pub` struct of C has no private fields, and what is `pub` needs `pub` types: if `SDL_Event` has a field `key: SDL_KeyboardEvent`, both are `pub`.
+  - Two modules can declare the same name. They call the same function of C then, but their structs are two types, also if the header is the same.
+  - A function or a field of Kraken that is `pub` can have a pointer to a `pub` struct of C, such as `*mut SDL_Window`, and no other C pointer. Often a struct with the pointer in a private field is better, because then nothing outside of the file can use it in a wrong way.
 - **A macro that is used like a function** can be declared like one, with the types that fit. It can also be a statement, such as `do { .. } while (0)`. Then it has no result. If there is also a function with that name, Kraken calls the function.
 - **Constants have no value here:** `const SQLITE_BUSY: i32`. It comes from the header in every build, also for a macro and for a value of an `enum`. The type can be a number, `bool` or `&str`, and the build stops if the value doesn't fit. Then it's a constant like any other: it can be an arm of a `when` or a number in an array, and costs nothing at run time. Only the length of an array, `[i32; N]`, and the value of another constant can't use it, because `kraken check` needs those and doesn't read the header.
 - **`struct sqlite3` has no fields here.** Only C knows what is in it, so a program can only have a pointer to it.

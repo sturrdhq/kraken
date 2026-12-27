@@ -146,7 +146,8 @@ impl ImplDecl {
     }
 }
 
-/// `extern "C" from "sqlite3.h" { ... }`. Its functions and structs can only be used in the same file.
+/// `extern "C" from "sqlite3.h" { ... }`. What is `pub` in it can be used
+/// in other files too, and the rest only in the same file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExternDecl {
     pub header: Ident,

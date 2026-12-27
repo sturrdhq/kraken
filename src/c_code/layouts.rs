@@ -10,7 +10,7 @@ use super::ask::MARK;
 use super::compare::{CError, Guesses, Lines, OneStruct, Place, is_name, kraken_type};
 use crate::ast::fmt_type;
 use crate::span::Diagnostic;
-use crate::types::{CLayout, CPlace, MAX_ARRAY_BYTES};
+use crate::types::{CLayout, CPlace, MAX_ARRAY_BYTES, Type};
 
 /// These lines come before the questions, and after the headers. A header can have macros with any name, so each name here
 /// starts with `kr_` or `__`.
@@ -105,6 +105,11 @@ fn is_type(value: &str, ty: &str) -> String {
 }
 
 impl OneStruct<'_> {
+    /// Whether clang has to say where the fields are. The file that declares it asks for that.
+    pub fn is_asked(&self) -> bool {
+        self.layout.is_some() && self.used_as.is_none()
+    }
+
     /// What the declaration says. Only a struct with fields is asked about.
     fn known(&self) -> &CLayout {
         self.layout.expect("a struct with fields")
@@ -151,14 +156,21 @@ impl OneStruct<'_> {
         }
     }
 
-    /// The condition in C that is true as long as the struct has this layout, and fields of these types.
+    /// The condition in C that is true as long as the struct has this layout, and fields of these types. For a struct of
+    /// another file, only the types of numbers are compared, because the headers here can have other names for the rest.
     pub fn is_same(&self, i: usize, layout: &CLayout, guesses: &Guesses, all: &[OneStruct]) -> String {
         let mut check = format!("sizeof(kr_struct_{i}) == {} && _Alignof(kr_struct_{i}) == {}", layout.size, layout.align);
         for ((name, ty, _), place) in self.fields.iter().zip(&layout.fields) {
-            let types = guesses.types_of_field(ty, all).concat();
-            let types = types.iter().map(|ty| is_type(&format!("((kr_struct_{i} *)0)->{name}"), ty));
-            let types = types.collect::<Vec<_>>().join(" || ");
-            write!(check, " && __builtin_offsetof(kr_struct_{i}, {name}) == {} && ({types})", place.at).unwrap();
+            write!(check, " && __builtin_offsetof(kr_struct_{i}, {name}) == {}", place.at).unwrap();
+            let mut item = ty;
+            while let Type::Array(inner, _) = item {
+                item = inner;
+            }
+            if self.used_as.is_none() || matches!(item, Type::Int(_) | Type::Float(_) | Type::Bool) {
+                let types = guesses.types_of_field(ty, all).concat();
+                let types = types.iter().map(|ty| is_type(&format!("((kr_struct_{i} *)0)->{name}"), ty));
+                write!(check, " && ({})", types.collect::<Vec<_>>().join(" || ")).unwrap();
+            }
         }
         check
     }
@@ -247,13 +259,13 @@ impl OneStruct<'_> {
         let mut ty = if let (Some(name), false) = (struct_name.or(by_itself.then_some(item)), plain.item.contains('*'))
         {
             let name = if is_name(item) { item } else { name };
-            if !all.iter().any(|s| s.decl.name.name == *name) {
+            let Some(known) = all.iter().find(|s| s.decl.name.name == *name) else {
                 let word = if kind == UNION || plain.item.starts_with("union ") { "union" } else { "struct" };
                 let own = &field.name.name;
                 return found
                     .with_help(format!("add `{word} {name}` with its fields to the block, and write `{own}: {name}`"));
-            }
-            name.to_string()
+            };
+            known.used_as.map_or(name.to_string(), fmt_type)
         } else {
             let Some(mut ty) = kraken_type(item, &plain.item, false, &mut Vec::new()) else {
                 return found.with_note("Kraken can't use this type yet").with_help(BY_HAND);

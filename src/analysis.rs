@@ -3550,7 +3550,7 @@ impl Walker {
                 for field in &s.fields {
                     let ty = self.ty(&field.ty);
                     let id = self.declare_member(&field.name, Kind::Field, field.span, ty, parent);
-                    self.symbols[id].is_pub = field.is_pub;
+                    self.symbols[id].is_pub = field.is_pub || s.c.is_some();
                 }
             }
             Item::Enum(e) => {

@@ -1307,7 +1307,7 @@ pub struct TypeRegistry {
     pub consts: HashMap<String, ConstDef>,
     /// Constants with a mistake. That was reported, so using them isn't another one.
     pub wrong_consts: HashSet<String>,
-    /// Where each file of the program starts. What C declares only exists in one file.
+    /// Where each file of the program starts. The full name of something in C has the number of its file.
     pub file_starts: Vec<usize>,
     /// The arms of each `when` with a constant of C in it. Two arms can have the same value, and only the C header
     /// tells which ones, so `c_code::ask` looks for that.
