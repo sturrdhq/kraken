@@ -361,7 +361,7 @@ impl<'a> FnChecker<'a> {
         }
         if let Some(mut sig) = self.registry.functions.get(fname).cloned() {
             if self.registry.c_functions.contains(fname) {
-                if self.closure_uses_outside(&sig, args) {
+                if self.cant_go_to_c(&sig, args) {
                     return ExprInfo::error();
                 }
                 let given = self.c_call(&sig, args);

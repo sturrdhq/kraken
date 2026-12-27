@@ -74,6 +74,15 @@ fn main() {}
 //> C can't keep a closure with `data` yet
 //> if C only calls it during this call, write `f: &fn(f.data)`
 
+=== kept_and_optional
+extern "C" from "x.h" {
+    fn a(f: (fn(f.data))?, f.data)
+}
+
+fn main() {}
+//> C can't keep a closure with `data` yet
+//> if C only calls it during this call, write `f: &fn(f.data)`
+
 === data_in_the_call
 extern "C" from "x.h" {
     fn a(f: &fn(f.data), f.data)

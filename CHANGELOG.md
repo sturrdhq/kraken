@@ -40,6 +40,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - A line of `print` goes out in one piece, with its end, also if many tasks print at the same time. Before, lines could get into each other, such as `1234512345`. This also holds for several values, for long lists, and for a type whose `string` prints something itself, which now comes before the line. Long texts of `os.eprint` stay whole in a pipe as well.
 - Checksums use the instructions that the processor has for SHA-256. A check with a library of 10 MB from git needs less than half of the cycles that it needed before, and a build where nothing changed a little less.
 - A closure in the `string` of an `impl Debug`, as in `return f"guarded {self.m.with_lock(|n| *n)}"`, works. Before, `kraken build` crashed, although `kraken check` had found no mistake.
+- A function that C can do without is `(fn(*mut u8, i32))?` in an `extern "C"` block, and a call can give `none`, as for `SDL_OpenAudioDeviceStream`.
 
 ## 0.3.0
 

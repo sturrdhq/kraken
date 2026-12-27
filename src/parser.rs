@@ -3417,7 +3417,7 @@ fn parts_of_functions(params: &mut [Param]) {
     let names: Vec<String> = params.iter().map(|param| param.name.name.clone()).collect();
     for param in params {
         let ty = match &mut param.ty.kind {
-            TypeKind::Ref { inner, .. } => &mut inner.kind,
+            TypeKind::Ref { inner, .. } | TypeKind::Optional(inner) => &mut inner.kind,
             kind => kind,
         };
         let TypeKind::Fn(f) = ty else { continue };
