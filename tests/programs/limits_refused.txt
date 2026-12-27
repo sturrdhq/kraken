@@ -992,3 +992,63 @@ fn main() {}
 //> main.kr:19:43 type mismatch: expected `&[T]`, found `[T]`
 //> main.kr:22:19 type mismatch: expected `&[T]`, found `[T]`
 //> main.kr:26:43 type mismatch: expected `&i64`, found `i64`
+
+=== functions_without_an_end
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+struct A[V] { v: V }
+
+struct B[V] { v: V }
+
+struct C[V] { v: V }
+
+// This calls itself with longer types, in three ways. That is only an error for somebody who calls it.
+fn nest[U](x: &U, n: int) {
+    if n == 0 { return }
+    nest(&A(v: n), n - 1)
+    nest(&B(v: x), n - 1)
+    nest(&C(v: x), n - 1)
+    print(n)
+}
+
+fn grow[U](x: &U, n: int) {
+    if n == 0 { return }
+    grow(&A(v: x), n - 1)
+    grow(&B(v: x), n - 1)
+    print(x.size())
+}
+
+fn right[T: Shape](x: &T) { nest(x, 1) }
+
+fn wrong[T: Shape](x: &T) { grow(x, 1) }
+
+fn main() {}
+//> main.kr:29:29 `grow` uses `size`, which `Shape` doesn't have
+
+=== a_deep_type_that_is_the_last_one
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+struct B[V] { v: V }
+
+// Goes to one deep type and stays there, so it has an end.
+fn two[U, V, K](x: &U, y: &V, k: &K, n: int) {
+    if n == 0 { return }
+    two(x, &B(v: B(v: B(v: B(v: B(v: B(v: B(v: B(v: B(v: k))))))))), k, n - 1)
+    plus(x)
+}
+
+fn plus[V](y: &V) { print(y.size()) }
+
+// This is right as long as nobody calls it: `plus` gets an int here.
+fn first[T: Shape](x: &T) { two(&1, x, x, 2) }
+
+fn second[T: Shape](x: &T) { two(x, &1, &1, 2) }
+
+fn main() {}
+//> main.kr:19:30 `two` uses `size`, which `Shape` doesn't have
