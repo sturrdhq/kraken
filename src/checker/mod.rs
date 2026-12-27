@@ -915,24 +915,34 @@ impl<'a> FnChecker<'a> {
                 // The path starts at what a pointer parameter points at. The pointers kept in any
                 // other parameter are one hop further.
                 let is_pointer = matches!(ty, Type::Ref { .. } | Type::StrView);
-                holds_borrows.push(BorrowEntry {
-                    target: checker.stand_ins.start + id,
-                    fields: if is_pointer { Vec::new() } else { vec![HOP.to_string()] },
-                    deep: !is_pointer,
-                    flat: match &ty {
-                        Type::Ref { inner, .. } => !registry.contains_borrow(inner),
-                        other => *other == Type::StrView,
-                    },
-                    from_mut_reborrow: false,
-                    through: false,
-                    several: !is_pointer && registry.keeps_several_pointers(&ty),
-                    came_in: None,
-                    in_new: 0,
-                    new_value: None,
-                    held_in: None,
-                    mutable: !registry.mut_ref_inner_types(&ty).is_empty(),
-                    span: p.span,
-                });
+                let mut places = registry.pointer_places(&ty);
+                if places.is_empty() {
+                    places.push(Vec::new());
+                }
+                for place in places {
+                    let kept: Vec<Type> = registry.types_at(&ty, if is_pointer { &[] } else { &place });
+                    let of_place = |t: &Type| if is_pointer { ty.clone() } else { t.clone() };
+                    let kept: Vec<Type> = kept.iter().map(of_place).collect();
+                    let hop = (!is_pointer).then(|| HOP.to_string());
+                    holds_borrows.push(BorrowEntry {
+                        target: checker.stand_ins.start + id,
+                        fields: place.iter().cloned().chain(hop).collect(),
+                        deep: !is_pointer,
+                        flat: match &ty {
+                            Type::Ref { inner, .. } => !registry.contains_borrow(inner),
+                            other => *other == Type::StrView,
+                        },
+                        from_mut_reborrow: false,
+                        through: false,
+                        several: !is_pointer && kept.iter().any(|t| registry.keeps_several_pointers(t)),
+                        came_in: None,
+                        in_new: 0,
+                        new_value: None,
+                        held_in: HeldIn::new(&ty, place),
+                        mutable: kept.iter().any(|t| !registry.mut_ref_inner_types(t).is_empty()),
+                        span: p.span,
+                    });
+                }
             }
             let mut closers = registry.closers(&ty);
             if decl.is_auto

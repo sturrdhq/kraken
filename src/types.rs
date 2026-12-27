@@ -2144,6 +2144,30 @@ impl TypeRegistry {
         found
     }
 
+    /// The path to each field that keeps pointers in a `ty`. In anything but a struct, pointers can't be told apart, and the
+    /// path stops there.
+    pub fn pointer_places(&self, ty: &Type) -> Vec<Vec<String>> {
+        let mut found = Vec::new();
+        self.pointer_places_in(ty, &mut Vec::new(), &mut found);
+        found
+    }
+
+    fn pointer_places_in(&self, ty: &Type, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        if !self.contains_borrow(ty) {
+            return;
+        }
+        let Some(def) = (if let Type::Struct(name) = ty { self.structs.get(name) } else { None }) else {
+            out.push(path.clone());
+            return;
+        };
+        // A recursive type can only contain itself inside a list or an optional.
+        for (name, field, _) in &def.fields {
+            path.push(name.clone());
+            self.pointer_places_in(field, path, out);
+            path.pop();
+        }
+    }
+
     /// The type of each pointer that a value of type `ty` can keep. If there can be several of one type,
     /// it is there twice, and never more often.
     pub fn pointer_leaves(&self, ty: &Type) -> Vec<Type> {
