@@ -14,7 +14,8 @@ use crate::ast::Item;
 use crate::diagnostics::why_unreadable;
 use crate::git::{Entry, Kind, MAX_ENTRIES};
 use crate::manifest::{self, Dependency, From, Manifest, Problem, SOURCES, in_file};
-use crate::releases::{self, Asked};
+use crate::reach;
+use crate::releases::{self, Asked, Built, Found};
 use crate::span::Diagnostic;
 use crate::versions::{Chosen, Release};
 use crate::{lexer, parser};
@@ -41,6 +42,8 @@ pub struct Library {
     pub words: Words,
     /// Which one it is, if it comes from git.
     pub release: Option<Release>,
+    /// What it can reach outside of a program, as `kraken.lock` says.
+    pub uses: Option<Vec<reach::Kind>>,
     pub texts: Arc<Texts>,
 }
 
@@ -92,12 +95,24 @@ pub fn of(project: &Manifest) -> Result<(Words, Vec<Library>), (String, Problem)
         return Ok(Default::default());
     }
     // First the folders, because they can need more libraries from git.
-    let Folders { own, mut opened, first, from_git } = folders(project)?;
+    let folders = folders(project)?;
+    let found = if folders.from_git.is_empty() { None } else { Some(releases::locked(project, &folders.from_git)?) };
+    Ok(join(folders, found, project.own_word()))
+}
+
+/// The same with these ones from git, for a `kraken.lock` that isn't written yet.
+pub fn with(project: &Manifest, found: Found) -> Result<(Words, Vec<Library>), (String, Problem)> {
+    Ok(join(folders(project)?, Some(found), project.own_word()))
+}
+
+fn join(folders: Folders, found: Option<Found>, own_word: Option<String>) -> (Words, Vec<Library>) {
+    let Folders { own, mut opened, first, .. } = folders;
     let mut chosen = Chosen::default();
-    if !from_git.is_empty() {
-        let found = releases::locked(project, &from_git)?;
+    let mut uses: HashMap<Release, Vec<reach::Kind>> = HashMap::new();
+    if let Some(found) = found {
         chosen = found.chosen;
-        for (release, (manifest, texts)) in found.built {
+        for Built { release, manifest, texts, uses: known } in found.built {
+            uses.extend(known.map(|known| (release.clone(), known)));
             let needs = manifest.dependencies.iter().filter_map(|one| match &one.from {
                 From::Git(address, version) => Some((one.name.clone(), Id::Git((address.key(), version.clone())))),
                 From::Folder(_) => None,
@@ -122,6 +137,12 @@ pub fn of(project: &Manifest) -> Result<(Words, Vec<Library>), (String, Problem)
             None => {
                 let Some(Opened { manifest, texts, needs }) = opened.remove(&id) else { continue };
                 let new = Some(libraries.len());
+                let path = match by {
+                    Some(by) => format!("{}/0{word}", libraries[by].path),
+                    // `tests/colors.kr` in the library `colors` is another module than that.
+                    None if own_word.as_ref() == Some(&word) => format!("{word}/0{word}"),
+                    None => word.clone(),
+                };
                 left.extend(needs.into_iter().map(|(word, id)| (new, word, id)));
                 known.insert(id.clone(), new);
                 libraries.push(Library {
@@ -129,9 +150,10 @@ pub fn of(project: &Manifest) -> Result<(Words, Vec<Library>), (String, Problem)
                     name: word.clone(),
                     version: manifest.version,
                     kraken: manifest.kraken.unwrap_or_default(),
-                    path: by.map_or(word.clone(), |by| format!("{}/0{word}", libraries[by].path)),
+                    path,
                     folder: manifest.root,
                     words: Words::new(),
+                    uses: if let Id::Git(release) = &id { uses.remove(release) } else { None },
                     release: if let Id::Git(release) = id { Some(release) } else { None },
                     texts: Arc::new(texts),
                 });
@@ -143,7 +165,7 @@ pub fn of(project: &Manifest) -> Result<(Words, Vec<Library>), (String, Problem)
             None => words.insert(word, found),
         };
     }
-    Ok((words, libraries))
+    (words, libraries)
 }
 
 fn folders(project: &Manifest) -> Result<Folders, (String, Problem)> {

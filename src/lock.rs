@@ -4,6 +4,7 @@
 //! everything else in it is a mistake.
 
 use crate::git::is_commit;
+use crate::reach::Kind;
 use crate::span::{Diagnostic, Span};
 use crate::versions::{Address, Release, Version};
 
@@ -22,8 +23,9 @@ pub struct Locked {
     pub content: Option<Content>,
     /// The tag is gone, or there never was one.
     pub is_missing: bool,
-    /// Part of the program, and not only read to find the right versions.
-    pub is_built: bool,
+    /// What it can reach outside of a program. None if it isn't part of this one, and only read to find the right
+    /// versions.
+    pub uses: Option<Vec<Kind>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +39,11 @@ impl Locked {
     pub fn release(&self) -> Release {
         (self.address.key(), self.version.clone())
     }
+
+    /// Whether it is part of the program.
+    pub fn is_built(&self) -> bool {
+        self.uses.is_some()
+    }
 }
 
 /// The text of the file for these entries, in the order of their names.
@@ -44,7 +51,7 @@ pub fn write(all: &[Locked]) -> String {
     let mut all: Vec<&Locked> = all.iter().collect();
     all.sort_by_key(|locked| locked.release());
     let mut text = format!("{START}format = {FORMAT}\n");
-    for Locked { address, version, content, is_missing, is_built } in all {
+    for Locked { address, version, content, is_missing, uses } in all {
         text += &format!("\n[[library]]\ngit = \"{address}\"\nversion = \"{version}\"\n");
         if let Some(Content { commit, checksum }) = content {
             text += &format!("commit = \"{commit}\"\nchecksum = \"sha256:{checksum}\"\n");
@@ -52,9 +59,10 @@ pub fn write(all: &[Locked]) -> String {
         if *is_missing {
             text += "missing = true\n";
         }
-        if !is_built {
-            text += "built = false\n";
-        }
+        text += &match uses {
+            Some(uses) => format!("uses = [{}]\n", uses.iter().map(|kind| format!("\"{}\"", kind.word())).collect::<Vec<_>>().join(", ")),
+            None => "built = false\n".to_string(),
+        };
     }
     text
 }
@@ -119,6 +127,7 @@ pub fn read(text: &str) -> Result<Vec<Locked>, Box<Diagnostic>> {
         let commit = value("commit");
         let checksum = value("checksum");
         let is_missing = value("missing").is_some_and(|(value, _)| value == "true");
+        let uses = value("uses");
         let is_built = value("built").is_none_or(|(value, _)| value != "false");
         let content = if is_missing && commit.is_none() && checksum.is_none() {
             None
@@ -135,7 +144,20 @@ pub fn read(text: &str) -> Result<Vec<Locked>, Box<Diagnostic>> {
         if let Some((_, span)) = own.next() {
             return Err(wrong("this line doesn't belong here", span, again));
         }
-        let locked = Locked { address, version, content, is_missing, is_built };
+        // Without this line, nobody would be asked about something new.
+        let uses = match uses {
+            Some((value, span)) if is_built => {
+                let words = value.strip_prefix('[').and_then(|value| value.strip_suffix(']'));
+                let words = words.map(|words| words.split(", ").filter(|word| !word.is_empty()));
+                let kind = |word: &str| Kind::from_word(word.strip_prefix('"')?.strip_suffix('"')?);
+                let kinds = words.and_then(|words| words.map(kind).collect::<Option<Vec<Kind>>>());
+                Some(kinds.ok_or_else(|| wrong("this isn't what a library can use", span, again))?)
+            }
+            Some((_, span)) => return Err(wrong("this line doesn't belong here", span, again)),
+            None if is_built => return Err(wrong("this library has no `uses`", header_span, again)),
+            None => None,
+        };
+        let locked = Locked { address, version, content, is_missing, uses };
         if all.iter().any(|other| other.release() == locked.release()) {
             return Err(wrong("this version is in the file twice", header_span, again));
         }
@@ -153,18 +175,18 @@ mod tests {
     use super::*;
 
     fn example() -> Vec<Locked> {
-        let one = |address: &str, version: &str, is_there: bool, is_missing, is_built| Locked {
+        let one = |address: &str, version: &str, is_there: bool, is_missing, uses: Option<&[Kind]>| Locked {
             address: Address::parse(address).expect("an address"),
             version: Version::parse(version).expect("a version"),
             content: is_there.then(|| Content { commit: "0123456789".repeat(4), checksum: "0123456789abcdef".repeat(4) }),
             is_missing,
-            is_built,
+            uses: uses.map(<[Kind]>::to_vec),
         };
         vec![
-            one("github.com/Ada/colors", "1.4.0", true, false, true),
-            one("github.com/ada/colors", "1.10.0", true, false, false),
-            one("github.com/ada/colors", "2.0.0-beta.1", false, true, false),
-            one("ssh://git@github.com/ada/text", "0.1.0", true, true, false),
+            one("github.com/Ada/colors", "1.4.0", true, false, Some(&[Kind::Files, Kind::Network])),
+            one("github.com/ada/colors", "1.10.0", true, false, None),
+            one("github.com/ada/colors", "2.0.0-beta.1", false, true, None),
+            one("ssh://git@github.com/ada/text", "0.1.0", true, true, Some(&[])),
         ]
     }
 
@@ -177,6 +199,7 @@ mod tests {
         assert_eq!(read(&text.replace('\n', "\r\n")).expect("no mistake"), example());
         assert_eq!(write(&read(&text).expect("no mistake")), text);
         assert_eq!(read(&write(&[])).expect("no mistake"), []);
+        assert!(text.contains("\nuses = [\"files\", \"net\"]\n") && text.ends_with("\nmissing = true\nuses = []\n"), "{text}");
         assert!(text.starts_with("# Written by kraken. Keep it in git, and change kraken.toml instead.\nformat = 1\n\n[[library]]\n"));
     }
 
@@ -197,6 +220,10 @@ mod tests {
             ("sha256:0", "sha256:", "a checksum is `sha256:` and 64 digits"),
             ("sha256:0", "md5:0", "a checksum is `sha256:` and 64 digits"),
             ("\nchecksum = ", "\nsum = ", "this library has no `checksum` >[[library]]<"),
+            ("uses = [\"files\", \"net\"]\n", "", "this library has no `uses` >[[library]]<"),
+            ("\"net\"]", "\"nets\"]", "this isn't what a library can use >uses = ["),
+            ("[\"files\", \"net\"]", "\"files\"", "this isn't what a library can use >uses = \"files\"<"),
+            ("built = false", "uses = []\nbuilt = false", "this line doesn't belong here >uses = []<"),
             ("built = false", "built = false\nbuilt = false", "this line doesn't belong here >built = false<"),
             ("built = false", "build = false", "this line doesn't belong here >build = false<"),
             ("format = 1\n", "format = 1\nname = \"x\"\n", "this line doesn't belong here >name = \"x\"<"),

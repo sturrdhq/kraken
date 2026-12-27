@@ -26,8 +26,48 @@ use crate::types::{FROM, FloatType, IntType, REPLACE};
 /// Stands in the place of a name that was reported here. The checker says nothing more about it.
 pub const REPORTED: &str = "<error>";
 
+/// An item with the names in it that lead somewhere: to another item, or to something built in.
+#[derive(Debug)]
+pub struct Named {
+    /// Where its file is in `Project::files`.
+    pub file: usize,
+    /// Its full name. A test has none. An `impl` has the name of its type if both are in the same module. Any other one
+    /// runs for whoever has such a value and knows the module, so it belongs to `impls_in` its module.
+    pub item: Option<String>,
+    pub is_test: bool,
+    /// Whether it is a function, or has functions with a body.
+    pub has_code: bool,
+    /// Full names, each with the place where it is written.
+    pub names: Vec<(String, Span)>,
+}
+
 /// Puts all files together. After a mistake, the program is still there for further checks.
 pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
+    join_and_note(project, None, false)
+}
+
+/// The same as `join`, with all items of the program and the names in each. `with_tests` adds the tests of every file to
+/// them, and the mistakes in those. Every name is noted where it gets its full name. The checker finds nothing without one, so there is nothing that is
+/// used and not here. What needs no name are the functions of an `impl`. So each file is in the list once more, for
+/// `impls_in` its module, with the modules that it imports.
+pub fn join_with_names(project: &Project, with_tests: bool) -> (Program, Vec<Named>, Vec<Diagnostic>) {
+    let mut noted = Vec::new();
+    let (program, errors) = join_and_note(project, Some(&mut noted), with_tests);
+    for (at, file) in project.files.iter().enumerate() {
+        let imports = file.program.imports.iter().zip(&file.imports);
+        let names = imports.filter_map(|(import, module)| Some((impls_in(project, (*module)?), import.path.span)));
+        let item = Some(impls_in(project, file.module));
+        noted.push(Named { file: at, item, is_test: false, has_code: false, names: names.collect() });
+    }
+    (program, noted, errors)
+}
+
+/// Stands for every `impl` in a module that isn't next to its type. No item can have this name.
+fn impls_in(project: &Project, module: usize) -> String {
+    format!("{}::impl", project.modules[module].path)
+}
+
+fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tests: bool) -> (Program, Vec<Diagnostic>) {
     let items: Vec<Items> = (0..project.modules.len()).map(|m| items_of(project, m)).collect();
     let mut program = Program {
         imports: Vec::new(),
@@ -53,6 +93,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
             in_length: false,
             lengths: Vec::new(),
             opened: BTreeMap::new(),
+            noted: noted.is_some().then(Vec::new),
             errors: Vec::new(),
         };
         for (import, module) in file.program.imports.iter().zip(&file.imports) {
@@ -64,14 +105,27 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
         names.add_language_traits();
         for item in &file.program.items {
             // Only tests in the opened file belong to this compilation unit.
-            if file_idx > 0 && matches!(item, Item::Test(_)) {
+            let is_test = matches!(item, Item::Test(_));
+            let is_left_out = file_idx > 0 && is_test;
+            if is_left_out && !with_tests {
                 continue;
             }
             // After this, C functions and structs are ordinary items with a name of their own.
             for part in with_c_items(std::slice::from_ref(item)) {
                 let mut part = part.clone();
                 names.item(&mut part);
-                if !is_reported(&part) {
+                if let (Some(noted), Some(own)) = (&mut noted, &mut names.noted) {
+                    let module = if file.module == 0 { "" } else { &project.modules[file.module].path };
+                    let is_here = |ty: &str| !is_builtin_type(ty) && module_of(ty) == module;
+                    let item = match &part {
+                        Item::Impl(i) if !i.type_name().is_some_and(is_here) => Some(impls_in(project, file.module)),
+                        Item::Impl(i) => i.type_name().map(String::from),
+                        _ => item_name(&part).map(|name| name.name.clone()),
+                    };
+                    let has_code = matches!(part, Item::Fn(_)) || !part.functions().is_empty();
+                    noted.push(Named { file: file_idx, item, is_test, has_code, names: std::mem::take(own) });
+                }
+                if !is_left_out && !is_reported(&part) {
                     program.items.push(part);
                 }
             }
@@ -155,7 +209,7 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
             let shown = project.modules[found].shown();
             let is_same = |m: &Module| m.path != module && m.shown() == shown && m.files.iter().any(is_item);
             Some(match way_to(module) {
-                Some(way) if project.modules.iter().any(is_same) => format!("{shown}.{name} of {way}"),
+                Some(way) if way != shown && project.modules.iter().any(is_same) => format!("{shown}.{name} of {way}"),
                 _ => format!("{shown}.{name}"),
             })
         });
@@ -169,7 +223,7 @@ pub fn shown_path(path: &str) -> &str {
 }
 
 /// The library that needs the one with this module: `colors` for `colors/0util/names`.
-fn way_to(path: &str) -> Option<&str> {
+pub fn way_to(path: &str) -> Option<&str> {
     path.rfind("/0").map(|at| shown_path(&path[..at]))
 }
 
@@ -528,10 +582,18 @@ struct Names<'a> {
     lengths: Vec<Arc<ConstLen>>,
     /// The types that stand in the brackets of `From`, each with the name of the trait for it.
     opened: BTreeMap<String, TypeExpr>,
+    /// The names in the item that is being read, if somebody wants to know them.
+    noted: Option<Vec<(String, Span)>>,
     errors: Vec<Diagnostic>,
 }
 
 impl Names<'_> {
+    fn note(&mut self, full: &str, span: Span) {
+        if let Some(noted) = &mut self.noted {
+            noted.push((full.to_string(), span));
+        }
+    }
+
     fn full(&self, module: usize, name: &str) -> String {
         if let Some(file) = self.items[module].get(name).and_then(|item| item.c_file) {
             return c_name(file, name);
@@ -779,6 +841,12 @@ impl Names<'_> {
 
     /// The full name of something that isn't a local variable.
     fn name(&mut self, name: &str, span: Span, place: Place) -> String {
+        let full = self.find_name(name, span, place);
+        self.note(&full, span);
+        full
+    }
+
+    fn find_name(&mut self, name: &str, span: Span, place: Place) -> String {
         if self.type_params.iter().any(|p| p == name) {
             return self.full(self.module, name);
         }
@@ -854,7 +922,10 @@ impl Names<'_> {
                 self.wrong_kind(&format!("{module}.{}", name.name), name.span, item, place);
                 REPORTED.to_string()
             }
-            Some((full, _)) => full,
+            Some((full, _)) => {
+                self.note(&full, name.span);
+                full
+            }
             None => REPORTED.to_string(),
         })
     }

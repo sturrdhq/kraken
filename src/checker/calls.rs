@@ -833,6 +833,10 @@ impl<'a> FnChecker<'a> {
         };
         let arg_spans: Vec<Span> = (0..sig.params.len()).map(arg_span).collect();
 
+        // What C can change through a pointer.
+        let is_in_c = self.registry.c_functions.contains(&sig.name);
+        let is_address = |ty: &Type| is_in_c && matches!(ty, Type::Ref { mutable: true, .. });
+
         let mut object_root = None;
         // The fields of one value never lead to the same data if something can change it. So `x.a.add(x.b)` can't go wrong.
         let object = receiver.as_ref().and_then(|(object, _)| field_path(object));
@@ -942,12 +946,19 @@ impl<'a> FnChecker<'a> {
 
             // Lock all borrows held by this argument for the evaluation of all subsequent arguments!
             // Catches `f(&xs[0], grow(&mut xs))`, `f(&x, consume(x))`, `swap(&mut x, &mut x)`.
-            self.hold_argument(&info);
+            if is_address(pty) {
+                self.hold_address(&info);
+            } else {
+                self.hold_argument(&info);
+            }
 
             arg_infos.push(info);
         }
 
         self.unlock_to(lock_start);
+        for i in (0..arg_infos.len()).filter(|&i| is_address(&sig.params[i].1)) {
+            self.check_address_alone(i, &arg_infos, &arg_spans, all_args(args));
+        }
         // A method that takes its object holds it like any other argument.
         if self_count == 1 && matches!(sig.params[0].1, Type::Ref { .. } | Type::StrView) {
             self.check_receiver_conflicts(sig, &arg_infos, &arg_spans, &apart);
@@ -1125,6 +1136,17 @@ impl<'a> FnChecker<'a> {
             self.waiting.push(ClosingValue::new(info));
         }
         self.lock_for_call(&info.borrowed_vars);
+    }
+
+    /// The same for a `&mut T` that goes to C. Only the address is needed until C runs, so the arguments after it can
+    /// still read the data: `fill(&mut xs, xs.len())`. But nothing may move it. `check_address_alone` does the rest.
+    fn hold_address(&mut self, info: &ExprInfo) {
+        for b in &info.borrowed_vars {
+            if matches!(self.vars[b.target].ty, Type::Ref { .. }) {
+                self.pinned.push(b.target);
+            }
+            self.lock(BorrowEntry { mutable: false, ..b.clone() }, true);
+        }
     }
 
     /// What is held now. `unlock_to` lets go of everything that comes after it.

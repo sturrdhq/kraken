@@ -1299,6 +1299,16 @@ pub struct User {
 
 ---
 
+### What a module or a library can reach (`kraken reach`)
+
+The compiler lists for each module of a program, and for each library, whether it can use files, the network, other programs, C code or environment variables, and where.
+
+- **It goes by names.** Each function and type that names something from the list has it too, through other modules as well. It counts that the code is there, not that it is called, so code can't hide by never being called in a test.
+- **Where it begins**: the parts of `std` whose code is in the runtime (`by_runtime` in `src/reach.rs`), each `extern "C"` block, and `sources`, `link` and `frameworks` in `kraken.toml`. A test compares the first with the functions of the system that the C code of the runtime calls. It fails for a function of the system that nobody has looked at.
+- **C code can do everything.** So the list only says that there is some, and where.
+- **It costs programs nothing.** The compiler makes the list, and nothing of it is in the program.
+- **When it may grow.** If a later Kraken finds more in a library than the one that wrote `kraken.lock`, each project with this library stops until somebody allows it. So for what is there already, the list only grows in a version such as 0.5.0, and not in 0.4.1, and `CHANGELOG.md` says it. The one exception is a hole through which a library reaches something without the question. That is repaired at once, and `CHANGELOG.md` says that too.
+
 ### Calling C (`extern "C"`)
 
 ```rust
@@ -1356,7 +1366,7 @@ An `extern "C"` block declares functions, structs and constants of C. Around the
   - Not possible yet, each with an error that says so: a struct as a parameter or result of a C function without a pointer, bit fields, fields at odd places in a packed struct, functions in fields, arrays without a length, arrays of `bool`, and structs that have to start at a multiple of more than 16. A small C function can read those.
 - **A union** has all of its fields in the same place: `union SDL_Event { type: u32, key: SDL_KeyboardEvent, .. }`. A new one gets one field, `SDL_Event(type: 1)`, or is all zero, `SDL_Event(..)`. Reading a field takes the bytes as they are, as in C, and only the program can know which field is in use. So `print` shows only its name, and a pointer to one field holds the whole union.
   - Kraken code can't make a pointer out of a number. If a field with a pointer is in the same place as another field, only C can change that other one, and `&mut` of it isn't possible either. Reading always works.
-- **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call. For a `&str`, use `c.text`, because C text ends with a zero byte.
+- **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call, with one difference: after a `&mut xs`, the other arguments can still read `xs`, because C only gets an address. So `memset(&mut xs, 0, xs.len())` works. They can't change it, and `f(&mut xs, &xs)` is refused, because C could then write to what the other pointer reads. For a `&str`, use `c.text`, because C text ends with a zero byte.
 - **Null:** if C gives null for a type without a `?`, that is a panic.
 - **Kraken can't read through a C pointer.** `std/c` copies: `c.read_text(p) -> str?` for text that ends with a zero byte, `c.read_bytes(p, len) -> [u8]`, and `c.text(s) -> [u8]?` for the way to C. Two C pointers are equal if they lead to the same place.
 - **A value with a C pointer in it stays in its task**, because many C libraries don't allow anything else.
@@ -1390,7 +1400,7 @@ fn bye() { print("bye") }
 fn main() {
     atexit(bye)
     let mut xs: [i32] = [3, 1, 2]
-    qsort(&mut xs, 3, 4, |a, b| *a - *b)
+    qsort(&mut xs, xs.len(), 4, |a, b| *a - *b)
 }
 ```
 
