@@ -27,6 +27,10 @@ const KEPT_HEADER: &str = include_str!("c_structs/kept.h");
 /// C keeps pointers into lists that Kraken changes.
 const KEPT: &str = include_str!("c_structs/kept.kr");
 const KEPT_OUT: &str = include_str!("c_structs/kept.txt");
+const ENDS_HEADER: &str = include_str!("c_structs/ends.h");
+/// Another task calls C while a loop waits for it, and closing a value calls C.
+const ENDS: &str = include_str!("c_structs/ends.kr");
+const ENDS_OUT: &str = include_str!("c_structs/ends.txt");
 
 /// A new folder with programs, which is removed at the end.
 struct Folder(PathBuf);
@@ -252,14 +256,20 @@ fn unions_and_unknown_fields_work_as_in_c() {
 /// With optimizations too, a loop doesn't keep an item in a register while C can look at it.
 #[test]
 fn c_and_a_loop_see_the_same_items() {
-    let folder = Folder::new(&[("kept.h", KEPT_HEADER), ("main.kr", KEPT)]);
+    let folder = Folder::new(&[("kept.h", KEPT_HEADER), ("main.kr", KEPT), ("ends.h", ENDS_HEADER), ("ends.kr", ENDS)]);
     folder.write("parts.kr", &with_more_functions(KEPT));
+    folder.write("ends_parts.kr", &with_more_functions(ENDS));
+    let folder = &folder;
     std::thread::scope(|scope| {
-        for args in [["run", "--debug", "main.kr"], ["run", "--release", "main.kr"], ["run", "--release", "parts.kr"]] {
-            let folder = &folder;
-            scope.spawn(move || assert_eq!(folder.run(&args), KEPT_OUT, "{args:?}"));
+        for mode in ["--debug", "--release"] {
+            for (file, wanted) in [("main.kr", KEPT_OUT), ("ends.kr", ENDS_OUT)] {
+                scope.spawn(move || assert_eq!(folder.run(&["run", mode, file]), wanted, "{mode} {file}"));
+            }
         }
     });
+    for (file, wanted) in [("parts.kr", KEPT_OUT), ("ends_parts.kr", ENDS_OUT)] {
+        assert_eq!(folder.run(&["run", "--release", file]), wanted, "{file}");
+    }
 }
 
 /// Each struct that isn't as in the header is named, with all of its wrong fields.
