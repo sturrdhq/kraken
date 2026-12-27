@@ -2157,6 +2157,11 @@ impl<'a> Parser<'a> {
 
     fn parse_for_stmt(&mut self) -> Result<Stmt, ()> {
         let start = self.expect(&TokenKind::For, "`for`")?.span;
+        if matches!(self.peek_kind(), TokenKind::LParen) {
+            let (message, span) = ("expected loop variable name, found `(`", self.peek().span);
+            self.error_with_help(message, span, "leave out the brackets: `for i, x in list`");
+            return Err(());
+        }
         let binding = self.expect_ident("loop variable name")?;
         let value = match self.eat(&TokenKind::Comma) {
             true => Some(self.expect_ident("value variable name")?),

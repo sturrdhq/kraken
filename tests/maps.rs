@@ -123,8 +123,18 @@ fn test_NAME(keys: u64) {
         let n = ((x >> 20) % keys) as int
         let k = key_NAME(n)
         let at = find_NAME(&pairs, &k)
-        // First it mostly fills, then it mostly empties, and so on.
-        if (x % 10) as int < ((step / 700) % 2 == 0 ? 7 : 3) {
+        if (x >> 8) % 4 == 0 {
+            // A new key gets the value. One that is there keeps its own, and what comes back can change it.
+            let made = val_NAME(n + step)
+            if (x >> 12) % 2 == 0 { m.get_or_insert(AMPk, made) } else { m.get_or_insert(key_NAME(n), made) }
+            let i = at else pairs.len()
+            if at.is_none() { pairs.push(Pair_NAME(k: key_NAME(n), v: val_NAME(n + step))) }
+            if (x >> 13) % 2 == 0 {
+                *m.get_or_insert(k, val_NAME(0)) = val_NAME(step)
+                pairs[i].v = val_NAME(step)
+            }
+            // First it mostly fills, then it mostly empties, and so on.
+        } else if (x % 10) as int < ((step / 700) % 2 == 0 ? 7 : 3) {
             m[key_NAME(n)] = val_NAME(n + step)
             let new = Pair_NAME(k: key_NAME(n), v: val_NAME(n + step))
             if at.is_some() { pairs[at else 0] = new } else { pairs.push(new) }

@@ -1,0 +1,445 @@
+// A `Pair` whose `data` can't be stored in its `views`, after a function moved it to another place. Each with the error after `//>`.
+=== moved_to_another_list
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [Pair] = []
+        move_on(&mut a, &mut b)
+        if let p = b.pop() { keep(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_and_a_written_borrow
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn keep(p: Pair) { p.views.push(&*p.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [Pair] = []
+        move_on(&mut a, &mut b)
+        if let p = b.pop() { keep(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_and_through_two_functions
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn pass(p: Pair) { keep(p) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [Pair] = []
+        move_on(&mut a, &mut b)
+        if let p = b.pop() { pass(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_and_given_back
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn same(p: Pair) -> Pair { return p }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [Pair] = []
+        move_on(&mut a, &mut b)
+        if let p = b.pop() { keep(same(p)) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_by_any_type
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on[T](from_a: &mut [T], to_b: &mut [T] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [Pair] = []
+        move_on(&mut a, &mut b)
+        if let p = b.pop() { keep(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_in_a_loop
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    for _ in 0..2 {
+        if let p = from_a.pop() { to_b.push(p) }
+    }
+}
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [Pair] = []
+        move_on(&mut a, &mut b)
+        if let p = b.pop() { keep(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_by_a_function_value
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [Pair] = []
+        let f = move_on
+        f(&mut a, &mut b)
+        if let p = b.pop() { keep(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_and_kept_by_a_function_value
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [Pair] = []
+        move_on(&mut a, &mut b)
+        let f = keep
+        if let p = b.pop() { f(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_to_an_optional
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut (Pair?) from from_a) { *to_b = from_a.pop() }
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: Pair? = none
+        move_on(&mut a, &mut b)
+        if let p = b.take() { keep(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_to_a_map
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [int: Pair] from from_a) {
+    if let p = from_a.pop() { to_b[1] = p }
+}
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [int: Pair] = [:]
+        move_on(&mut a, &mut b)
+        if let p = b.remove(1) { keep(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_to_a_struct
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+struct Keep { p: Pair? }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut Keep from from_a) { to_b.p = from_a.pop() }
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b = Keep(p: none)
+        move_on(&mut a, &mut b)
+        if let p = b.p.take() { keep(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_by_a_method
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+struct Bag {
+    list: [Pair]
+
+    fn move_on(&mut self, to_b: &mut [Pair] from self) {
+        if let p = self.list.pop() { to_b.push(p) }
+    }
+}
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut bag = Bag(list: a)
+        let mut b: [Pair] = []
+        bag.move_on(&mut b)
+        if let p = b.pop() { keep(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_by_a_trait
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+struct Bag { list: [Pair] }
+
+trait Place {
+    fn move_on(&mut self, to_b: &mut [Pair] from self)
+}
+
+impl Place for Bag {
+    fn move_on(&mut self, to_b: &mut [Pair] from self) {
+        if let p = self.list.pop() { to_b.push(p) }
+    }
+}
+
+fn move_any[P: Place](place: &mut P, to_b: &mut [Pair] from place) { place.move_on(to_b) }
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut bag = Bag(list: a)
+        let mut b: [Pair] = []
+        move_any(&mut bag, &mut b)
+        if let p = b.pop() { keep(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_twice
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [Pair] = []
+        let mut c: [Pair] = []
+        move_on(&mut a, &mut c)
+        move_on(&mut c, &mut b)
+        if let p = b.pop() { keep(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_with_its_list
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [[Pair]], to_b: &mut [Pair] from from_a) {
+    let mut list = from_a.pop() else { return }
+    if let p = list.pop() { to_b.push(p) }
+}
+
+fn keep(p: Pair) { p.views.push(p.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut lists = [a]
+        let mut b: [Pair] = []
+        move_on(&mut lists, &mut b)
+        if let p = b.pop() { keep(p) }
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== moved_and_stored_when_it_closes
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+struct Keeper {
+    p: Pair
+
+    auto fn close(self) { self.p.views.push(&*self.p.data) }
+}
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Keeper], to_b: &mut [Keeper] from from_a) {
+    if let k = from_a.pop() { to_b.push(k) }
+}
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [Keeper(p: both(&mut s))]
+        let mut b: [Keeper] = []
+        move_on(&mut a, &mut b)
+    }
+    s.data = []
+    for w in s.views { print(*w) }
+}
+//> cannot store a borrow of `s` into `s` itself
