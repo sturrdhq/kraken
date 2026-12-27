@@ -546,7 +546,8 @@ fn run_ir(path: &str) {
 }
 
 fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeRegistry, modules::Project) {
-    let (program, registry, project) = check_program(path, format);
+    let (program, mut registry, project) = check_program(path, format);
+    c_code::ask(&project, &mut registry).unwrap_or_else(|problem| stop_at_c(&problem, &project, format));
     let mut module = ir::lower(&program, &registry);
     module.sources = project.shown_sources();
     if let Err(errs) = ir::verify(&module) {
@@ -572,15 +573,17 @@ fn build_c(
     release: bool,
     format: ErrorFormat,
 ) -> c_code::CParts {
-    c_code::build(project, registry, module, release).unwrap_or_else(|problem| {
-        match format {
-            ErrorFormat::Human => {
-                eprint!("{}", problem.render(project, &ColorMode::Auto.style(io::stderr().is_terminal())));
-            }
-            ErrorFormat::Json => print_json(problem.to_json(project)),
+    c_code::build(project, registry, module, release).unwrap_or_else(|problem| stop_at_c(&problem, project, format))
+}
+
+fn stop_at_c(problem: &c_code::Problem, project: &modules::Project, format: ErrorFormat) -> ! {
+    match format {
+        ErrorFormat::Human => {
+            eprint!("{}", problem.render(project, &ColorMode::Auto.style(io::stderr().is_terminal())));
         }
-        process::exit(1);
-    })
+        ErrorFormat::Json => print_json(problem.to_json(project)),
+    }
+    process::exit(1);
 }
 
 fn run_emit_c(path: &str) {

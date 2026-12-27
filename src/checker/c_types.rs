@@ -84,6 +84,25 @@ pub(super) fn struct_without_pointer(name: &str, span: Span) -> Diagnostic {
 }
 
 impl ProgramChecker<'_> {
+    /// The type of `const SDL_INIT_VIDEO: u32`, if C can have such a constant.
+    pub(super) fn type_of_c_const(&mut self, written: &TypeExpr) -> Option<Type> {
+        let ty = self.resolve_value_type(written);
+        if ty.is_error() {
+            return None;
+        }
+        if is_plain(&ty) || ty == Type::StrView {
+            return Some(ty);
+        }
+        let help = match &ty {
+            Type::Str => "write `&str`".to_string(),
+            Type::Char => "write `u8` for a letter such as `'a'`".to_string(),
+            _ => "it can be a number, a `bool` or a `&str`".to_string(),
+        };
+        let found = Diagnostic::error(format!("a constant of C can't be a `{ty}`"), written.span);
+        self.report(found.with_code("c-type").with_help(help));
+        None
+    }
+
     /// Reports what C doesn't know in the declaration of a C function.
     pub(super) fn check_c_signature(&mut self, f: &FnDecl) {
         let Some(sig) = self.registry.functions.get(&f.key()).cloned() else {

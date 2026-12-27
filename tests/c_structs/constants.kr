@@ -1,0 +1,92 @@
+import "limits"
+
+extern "C" from "constants.h" {
+    const MOST: u64
+    const LEAST: i64
+    const LETTER: u8
+    const HELLO: &str
+    const NOTHING: &str
+    const ZERO: i32
+    const THREE: i32
+    const SMALL: i8
+    const YES: bool
+    const HALF: f32
+    const TENTH: f64
+    const NO_NUMBER: f32
+    const NEVER_ENDS: f64
+    const BELOW_ZERO: f64
+    const RED: i32
+    const GREEN: u32
+    const BLUE: i32
+    const FIXED: usize
+    const EAGAIN: i32
+}
+
+const OWN: i32 = -7
+const ALSO: bool = true
+
+struct Held { n: i32 }
+
+fn take(n: &i32) -> i32 { return *n }
+
+fn name(n: i32) -> str {
+    return when n {
+        THREE { "three" }
+        RED | BLUE { "red or blue" }
+        OWN { "own" }
+        limits.TOP { "top" }
+        4 { "four" }
+        _ { "other" }
+    }
+}
+
+fn number(o: i32?) -> int {
+    return when o {
+        none { 0 }
+        THREE { 3 }
+        _ { 1 }
+    }
+}
+
+fn text(t: str) -> int {
+    return when t {
+        HELLO { 1 }
+        limits.NAME { 2 }
+        _ { 3 }
+    }
+}
+
+fn main() {
+    print(MOST, LEAST, LETTER, ZERO, SMALL, YES, FIXED)
+    print(HELLO, HELLO.len(), NOTHING.len())
+    print(HALF, TENTH, NO_NUMBER, NEVER_ENDS, 1.0 / BELOW_ZERO)
+    print(RED, GREEN, BLUE, EAGAIN > 0)
+
+    let held = Held(n: THREE)
+    let several = [THREE, BLUE, 1]
+    let maybe: i32? = THREE
+    let add = |x: i32| x + THREE
+    print(held.n, take(&THREE), several, [THREE; 2], maybe, add(4))
+    print(1i32 << THREE, 100i32 / THREE, -THREE, ~THREE, THREE as u8, several[ZERO as int])
+    for i in 0..THREE { print(i) }
+
+    for n in [3i32, 0, -2, -7, 90, 4, 5] { print(name(n)) }
+    print(number(none), number(3), number(4), text(str(HELLO)), text("kraken"), text("x"))
+    let half = when 0.5f32 {
+        HALF { "half" }
+        _ { "no" }
+    }
+    let yes = when 1 < 2 {
+        YES { "yes" }
+        _ { "no" }
+    }
+    let also = when 1 > 2 {
+        ALSO { "yes" }
+        false { "no" }
+    }
+    let letter = when 97u8 {
+        LETTER { "a" }
+        _ { "no" }
+    }
+    print(half, yes, also, letter)
+}

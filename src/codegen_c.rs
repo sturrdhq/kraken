@@ -2028,6 +2028,7 @@ impl<'a> CGenerator<'a> {
             ConstVal::Int(mag, neg, it) => emit_int_const(*mag, *neg, *it),
             ConstVal::Float(v, ft) => emit_float_const(*v, *ft),
             ConstVal::Char(ch) => format!("((uint32_t){}u)", *ch as u32),
+            ConstVal::InC => unreachable!("clang has given the value"),
             ConstVal::Bool(b) => {
                 if *b {
                     "true".into()

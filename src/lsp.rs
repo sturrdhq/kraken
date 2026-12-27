@@ -5620,7 +5620,7 @@ impl Around<'_> {
                         if let Some(ty) = &c.ty {
                             self.ty(ty);
                         }
-                        self.expr(&c.value);
+                        c.value.iter().for_each(|value| self.expr(value));
                     }
                     continue;
                 }
