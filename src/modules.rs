@@ -11,6 +11,7 @@ use std::{fs, io};
 use crate::ast::{Ident, Import, Item, Program};
 use crate::diagnostics::{self, ColorMode, suggest_similar, why_unreadable};
 use crate::lint::Style;
+use crate::names::Named;
 use crate::libraries::{self, Library, Words};
 use crate::{checker, lexer, manifest, names, parser, stdlib};
 use crate::span::{Diagnostic, SourceFile, Span};
@@ -90,7 +91,19 @@ impl Project {
     /// Checks all files as one program, and returns that program too. The mistakes are the ones that
     /// loading didn't report. With mistakes in `errors()`, they can be a consequence of those.
     pub fn check(&self) -> (Program, TypeRegistry, Vec<Diagnostic>) {
-        let (program, mut errors) = names::join(self);
+        let (program, errors) = names::join(self);
+        self.check_joined(program, errors)
+    }
+
+    /// The same, and all items with the names in them, for `reach::lists`. `with_tests` adds the tests of every file to
+    /// them, and the mistakes in the names there.
+    pub fn check_with_names(&self, with_tests: bool) -> (Program, TypeRegistry, Vec<Named>, Vec<Diagnostic>) {
+        let (program, items, errors) = names::join_with_names(self, with_tests);
+        let (program, registry, errors) = self.check_joined(program, errors);
+        (program, registry, items, errors)
+    }
+
+    fn check_joined(&self, program: Program, mut errors: Vec<Diagnostic>) -> (Program, TypeRegistry, Vec<Diagnostic>) {
         let (registry, found) = checker::check_with_recovery(&program);
         errors.extend(found);
         checker::drop_consequences(&mut errors);

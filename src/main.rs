@@ -573,23 +573,30 @@ fn run_check(args: &[String]) {
     );
 }
 
-/// Shows what each module of a program can reach outside of it.
+/// Shows what each module of a program, and each library, can reach outside of it. A library that is opened itself is
+/// one part, as in a program that uses it.
 fn run_reach(args: &[String]) {
     let path = match args {
-        [] => open_project("reach", ErrorFormat::Human).entry,
+        [] => {
+            let project = open_project("reach", ErrorFormat::Human);
+            project.entry.clone().or_else(|| libraries::first_file(&project)).unwrap_or_default()
+        }
         _ => PathBuf::from(only_file("reach", args)),
     };
     let project = match modules::load_all(&path, &modules::Unsaved::new()) {
         Ok(project) => project,
         Err(err) => stop(Failure::unreadable(&path.display().to_string(), &err)),
     };
+    if let Some(problem) = &project.library_problem {
+        stop_at(problem, ErrorFormat::Human);
+    }
     let settings = match manifest::root_of(&path).map(manifest::load) {
         Some(Ok(manifest)) => manifest.c,
         // `kraken build` explains what is wrong in it. Without it, a header is shown as one of the system.
         _ => c_code::Settings::default(),
     };
-    match reach::of(&project, &settings, |module| project.modules[module].path.clone()) {
-        Ok(parts) => print!("{}", reach::render(&parts, &project)),
+    match reach::of(&project, &settings) {
+        Ok(lists) => print!("{}", reach::render(&lists, &project)),
         Err(mistakes) => {
             let style = ColorMode::Auto.style(io::stderr().is_terminal());
             mistakes.iter().for_each(|mistake| eprintln!("{}\n", project.render_with(mistake, &style)));

@@ -113,6 +113,11 @@ fn libraries_work() {
 }
 
 #[test]
+fn what_libraries_reach() {
+    check(include_str!("libraries/reach.txt"), 4);
+}
+
+#[test]
 fn wrong_libraries_are_refused() {
     check(include_str!("libraries/refused.txt"), 30);
 }

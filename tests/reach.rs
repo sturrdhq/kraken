@@ -55,11 +55,11 @@ fn a_whole_project() {
         ("src/report/send.kr", "import \"std/net\"\nimport \"save\"\npub fn send() -> bool {\n    let s = net.TcpStream.connect(\"localhost\", 9, 5) else _ { return false }\n    return save.old() && save.new()\n}\n"),
         ("src/save/s.kr", "import \"std/fs\"\npub fn old() -> bool { return fs.exists(\"old\") }\npub fn new() -> bool { return fs.exists(\"a\") || fs.exists(\"b\") }\n"),
     ]);
-    let want = "main    files, the network
+    let want = "main    files and the network
   files: report, in src/main.kr:3:40
   the network: report, in src/main.kr:3:40
 colors  nothing outside of the program
-report  files, the network
+report  files and the network
   files: save, in src/report/send.kr:5:17, and in 1 more place
   the network: std/net, in src/report/send.kr:4:17
 save    files

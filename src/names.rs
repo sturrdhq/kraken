@@ -43,23 +43,23 @@ pub struct Named {
 
 /// Puts all files together. After a mistake, the program is still there for further checks.
 pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
-    join_and_note(project, None)
+    join_and_note(project, None, false)
 }
 
-/// All items of a program, each with the names in it, and the mistakes in names. The tests of every file are among them.
-/// Every name is noted where it gets its full name. The checker finds nothing without one, so there is nothing that is
+/// The same as `join`, with all items of the program and the names in each. `with_tests` adds the tests of every file to
+/// them, and the mistakes in those. Every name is noted where it gets its full name. The checker finds nothing without one, so there is nothing that is
 /// used and not here. What needs no name are the functions of an `impl`. So each file is in the list once more, for
 /// `impls_in` its module, with the modules that it imports.
-pub fn names_in_items(project: &Project) -> (Vec<Named>, Vec<Diagnostic>) {
+pub fn join_with_names(project: &Project, with_tests: bool) -> (Program, Vec<Named>, Vec<Diagnostic>) {
     let mut noted = Vec::new();
-    let (_, errors) = join_and_note(project, Some(&mut noted));
+    let (program, errors) = join_and_note(project, Some(&mut noted), with_tests);
     for (at, file) in project.files.iter().enumerate() {
         let imports = file.program.imports.iter().zip(&file.imports);
         let names = imports.filter_map(|(import, module)| Some((impls_in(project, (*module)?), import.path.span)));
         let item = Some(impls_in(project, file.module));
         noted.push(Named { file: at, item, is_test: false, has_code: false, names: names.collect() });
     }
-    (noted, errors)
+    (program, noted, errors)
 }
 
 /// Stands for every `impl` in a module that isn't next to its type. No item can have this name.
@@ -67,7 +67,7 @@ fn impls_in(project: &Project, module: usize) -> String {
     format!("{}::impl", project.modules[module].path)
 }
 
-fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>) -> (Program, Vec<Diagnostic>) {
+fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>, with_tests: bool) -> (Program, Vec<Diagnostic>) {
     let items: Vec<Items> = (0..project.modules.len()).map(|m| items_of(project, m)).collect();
     let mut program = Program {
         imports: Vec::new(),
@@ -104,7 +104,7 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>) -> (Prog
         for item in &file.program.items {
             // Only tests in the opened file belong to this compilation unit.
             let is_test = matches!(item, Item::Test(_));
-            if file_idx > 0 && is_test && noted.is_none() {
+            if file_idx > 0 && is_test && !with_tests {
                 continue;
             }
             // After this, C functions and structs are ordinary items with a name of their own.
@@ -215,7 +215,7 @@ pub fn shown_path(path: &str) -> &str {
 }
 
 /// The library that needs the one with this module: `colors` for `colors/0util/names`.
-fn way_to(path: &str) -> Option<&str> {
+pub fn way_to(path: &str) -> Option<&str> {
     path.rfind("/0").map(|at| shown_path(&path[..at]))
 }
 

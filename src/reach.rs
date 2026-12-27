@@ -7,10 +7,10 @@
 //! is the same in every program.
 
 use std::collections::{HashMap, VecDeque};
-use std::fmt::Write;
 
 use crate::ast::Item;
 use crate::c_code::{self, Settings};
+use crate::libraries::Library;
 use crate::modules::{LoadedFile, Project};
 use crate::names::{self, Named, is_c_name, module_of};
 use crate::span::Diagnostic;
@@ -27,6 +27,21 @@ pub enum Kind {
 impl Kind {
     pub const ALL: [Kind; 5] = [Kind::Files, Kind::Network, Kind::Programs, Kind::C, Kind::Environment];
 
+    /// The word for it in `kraken.lock` and after `--allow`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Files => "files",
+            Kind::Network => "net",
+            Kind::Programs => "programs",
+            Kind::C => "c",
+            Kind::Environment => "env",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|kind| kind.word() == word)
+    }
+
     /// How a message calls it.
     pub fn shown(self) -> &'static str {
         match self {
@@ -39,11 +54,22 @@ impl Kind {
     }
 }
 
+/// What has a list of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// One module of the project itself.
+    Module(usize),
+    /// Everything that was opened, if that is a library.
+    Opened,
+    /// One of `Project::libraries`.
+    Library(usize),
+}
+
 /// Something outside of the program that a part can reach.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reached {
     pub kind: Kind,
-    /// What the part names for it: a module such as `std/fs`, another part, `read_file`, or a C header.
+    /// What the part names for it: a module as its `import` has it, `read_file`, or a C header.
     pub through: String,
     /// Every place where it does, in the order of the files.
     pub places: Vec<usize>,
@@ -52,8 +78,8 @@ pub struct Reached {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Part {
-    pub name: String,
+pub struct List {
+    pub part: Part,
     pub reaches: Vec<Reached>,
 }
 
@@ -148,60 +174,62 @@ fn is_bundled(file: &LoadedFile) -> bool {
     file.path.starts_with("<std>")
 }
 
-/// What each part of a program can reach. `part_of` says which part a module belongs to, and has a name for it. With
-/// mistakes in the program, there is no list, because it could have a gap.
-pub fn of(project: &Project, c: &Settings, part_of: impl Fn(usize) -> String) -> Result<Vec<Part>, Vec<Diagnostic>> {
-    let mut errors: Vec<Diagnostic> = project.errors().cloned().collect();
-    if errors.is_empty() {
-        errors = project.check().2;
-    }
-    let (items, in_names) = names::names_in_items(project);
-    // The check leaves out the tests of the other files.
-    if errors.is_empty() {
-        errors = in_names;
-    }
+/// What each part of a program can reach. With mistakes in the program, there is no list, because it could have a gap.
+pub fn of(project: &Project, c: &Settings) -> Result<Vec<List>, Vec<Diagnostic>> {
+    let errors: Vec<Diagnostic> = project.errors().cloned().collect();
     if !errors.is_empty() {
         return Err(errors);
     }
-    let graph = Graph::new(&items);
-    // The part of each file, or nothing for a file of the library.
-    let part_of_file: Vec<Option<String>> =
-        project.files.iter().map(|file| (!is_bundled(file)).then(|| part_of(file.module))).collect();
-    let owner: HashMap<&str, Option<&String>> =
-        items.iter().filter_map(|item| Some((item.item.as_deref()?, part_of_file[item.file].as_ref()))).collect();
-    let mut parts: Vec<Part> = Vec::new();
-    for name in part_of_file.iter().flatten() {
-        if parts.iter().all(|part| part.name != *name) {
-            parts.push(Part { name: name.clone(), reaches: Vec::new() });
+    let (.., items, errors) = project.check_with_names(true);
+    if errors.is_empty() { Ok(lists(project, &items, c)) } else { Err(errors) }
+}
+
+/// The same with the items from `Project::check_with_names`, if there was no mistake.
+pub fn lists(project: &Project, items: &[Named], c: &Settings) -> Vec<List> {
+    let graph = Graph::new(items);
+    // Nothing for a file of the standard library.
+    let part_of = |file: &LoadedFile| match project.modules[file.module].library {
+        _ if is_bundled(file) => None,
+        Some(library) => Some(Part::Library(library)),
+        None if project.own_name.is_some() => Some(Part::Opened),
+        None => Some(Part::Module(file.module)),
+    };
+    let parts: Vec<Option<Part>> = project.files.iter().map(part_of).collect();
+    let file_of: HashMap<&str, usize> = items.iter().filter_map(|item| Some((item.item.as_deref()?, item.file))).collect();
+    let mut lists: Vec<List> = Vec::new();
+    for part in parts.iter().flatten() {
+        if lists.iter().all(|list| list.part != *part) {
+            lists.push(List { part: *part, reaches: Vec::new() });
         }
     }
-    let mut add = |part: &String, kind: Kind, through: &str, place: usize, in_tests: bool| {
-        let Some(part) = parts.iter_mut().find(|known| known.name == *part) else { return };
+    lists.sort_by_key(|list| matches!(list.part, Part::Library(_)));
+    let mut add = |part: Part, kind: Kind, through: &str, place: usize, in_tests: bool| {
+        let Some(list) = lists.iter_mut().find(|list| list.part == part) else { return };
         let is_same = |known: &&mut Reached| known.kind == kind && known.through == through && known.in_tests == in_tests;
-        match part.reaches.iter_mut().find(is_same) {
+        match list.reaches.iter_mut().find(is_same) {
             Some(known) => known.places.push(place),
-            None => part.reaches.push(Reached { kind, through: through.to_string(), places: vec![place], in_tests }),
+            None => list.reaches.push(Reached { kind, through: through.to_string(), places: vec![place], in_tests }),
         }
     };
-    for item in &items {
-        let Some(part) = &part_of_file[item.file] else { continue };
+    for item in items {
+        let Some(part) = parts[item.file] else { continue };
         for (name, span) in &item.names {
-            let through = match owner.get(name.as_str()) {
-                // Its own items are in the list themselves.
-                Some(Some(other)) if *other == part => continue,
-                Some(Some(other)) => other,
-                // The header is in the list.
-                _ if is_c_name(module_of(name)) => continue,
-                _ => match module_of(name) {
-                    "" => name,
-                    module => module,
-                },
-            };
-            graph.kinds(name).iter().for_each(|&kind| add(part, kind, through, span.start, item.is_test));
+            let kinds = graph.kinds(name);
+            let other = file_of.get(name.as_str()).copied();
+            // What the part has itself is in its list anyway, and so is the header of a C function.
+            if kinds.is_empty() || other.is_some_and(|other| parts[other] == Some(part)) || is_c_name(module_of(name)) {
+                continue;
+            }
+            let through = other.map(|other| {
+                let (from, to) = (project.files[item.file].module, project.files[other].module);
+                project.import_path(from, to).unwrap_or_else(|| project.modules[to].shown().to_string())
+            });
+            let through = through.as_deref().unwrap_or(name);
+            kinds.iter().for_each(|&kind| add(part, kind, through, span.start, item.is_test));
         }
     }
     // The code in a header runs even if nothing calls it.
-    for (file, part) in project.files.iter().zip(&part_of_file) {
+    for (file, part) in project.files.iter().zip(&parts) {
         let Some(part) = part else { continue };
         for item in &file.program.items {
             let Item::Extern(block) = item else { continue };
@@ -210,44 +238,102 @@ pub fn of(project: &Project, c: &Settings, part_of: impl Fn(usize) -> String) ->
                 Some(path) => path.display().to_string(),
                 None => format!("{} of the system", block.header.name),
             };
-            add(part, Kind::C, &header, block.header.span.start, false);
+            add(*part, Kind::C, &header, block.header.span.start, false);
         }
     }
-    for part in &mut parts {
-        let kinds = part.kinds();
-        part.reaches.retain(|found| !found.in_tests || !kinds.contains(&found.kind));
-        part.reaches.iter_mut().for_each(|found| found.places.sort_unstable());
-        part.reaches.sort_by_key(|found| (found.in_tests, found.kind, found.places[0]));
+    for list in &mut lists {
+        let kinds = list.kinds();
+        list.reaches.retain(|found| !found.in_tests || !kinds.contains(&found.kind));
+        list.reaches.iter_mut().for_each(|found| found.places.sort_unstable());
+        list.reaches.sort_by_key(|found| (found.in_tests, found.kind, found.places[0]));
     }
-    Ok(parts)
+    lists
 }
 
 impl Part {
+    /// How a list calls it. Two libraries can have the same name if they come with different ones.
+    pub fn name(self, project: &Project) -> String {
+        let Part::Library(library) = self else {
+            let module = if let Part::Module(module) = self { module } else { 0 };
+            return project.own_name.clone().unwrap_or_else(|| project.modules[module].path.clone());
+        };
+        let Library { name, version, path, .. } = &project.libraries[library];
+        let is_double = project.libraries.iter().filter(|other| other.name == *name).count() > 1;
+        match names::way_to(path).filter(|_| is_double) {
+            Some(way) => format!("{name} {version} of {way}"),
+            None => format!("{name} {version}"),
+        }
+    }
+
+    /// A place in it. In a library, it starts at its folder: `src/names.kr:3:5`.
+    fn place(self, project: &Project, position: usize) -> String {
+        let place = project.place(position);
+        let folder = match self {
+            Part::Library(library) => &project.libraries[library].folder,
+            _ => return place,
+        };
+        place.strip_prefix(&format!("{}/", folder.display())).map(String::from).unwrap_or(place)
+    }
+}
+
+impl Reached {
+    /// `std/net, in src/report.kr:9:15`.
+    fn where_it_is(&self, part: Part, project: &Project) -> String {
+        format!("{}, in {}", self.through, part.place(project, self.places[0]))
+    }
+}
+
+impl List {
     /// What it reaches, without its tests, each kind once and in the order of `Kind::ALL`.
     pub fn kinds(&self) -> Vec<Kind> {
         let is_reached = |kind: &Kind| self.reaches.iter().any(|found| found.kind == *kind && !found.in_tests);
         Kind::ALL.into_iter().filter(is_reached).collect()
     }
-}
 
-/// The text for the terminal.
-pub fn render(parts: &[Part], project: &Project) -> String {
-    let width = parts.iter().map(|part| part.name.chars().count()).max().unwrap_or(0);
-    let mut out = String::new();
-    for part in parts {
-        let kinds: Vec<_> = part.kinds().into_iter().map(Kind::shown).collect();
-        let all = if kinds.is_empty() { "nothing outside of the program".to_string() } else { kinds.join(", ") };
-        writeln!(out, "{:width$}  {all}", part.name).unwrap();
-        for found in &part.reaches {
-            let first = project.place(found.places[0]);
+    /// The kinds that aren't in `known`, each with its first place: `the network (std/net, in src/report.kr:9:15)`. And
+    /// their words, as `--allow` takes them: `files,net`. None if there is nothing new.
+    pub fn more_than(&self, known: &[Kind], project: &Project) -> Option<(String, String)> {
+        let new: Vec<Kind> = self.kinds().into_iter().filter(|kind| !known.contains(kind)).collect();
+        let first = |kind: &Kind| self.reaches.iter().find(|found| found.kind == *kind);
+        let text = |found: &Reached| format!("{} ({})", found.kind.shown(), found.where_it_is(self.part, project));
+        let texts: Vec<String> = new.iter().filter_map(first).map(text).collect();
+        let words: Vec<&str> = new.iter().map(|kind| kind.word()).collect();
+        (!new.is_empty()).then(|| (all_of(&texts), words.join(",")))
+    }
+
+    /// One line for each kind and what it goes through.
+    pub fn lines(&self, project: &Project) -> String {
+        let line = |found: &Reached| {
+            let only = if found.in_tests { ", only in tests" } else { "" };
             let more = match found.places.len() - 1 {
                 0 => String::new(),
                 1 => ", and in 1 more place".to_string(),
                 more => format!(", and in {more} more places"),
             };
-            let only = if found.in_tests { ", only in tests" } else { "" };
-            writeln!(out, "  {}{only}: {}, in {first}{more}", found.kind.shown(), found.through).unwrap();
-        }
+            format!("  {}{only}: {}{more}\n", found.kind.shown(), found.where_it_is(self.part, project))
+        };
+        self.reaches.iter().map(line).collect()
+    }
+}
+
+/// `files`, `files and the network`, or `files, the network and C code`.
+fn all_of(texts: &[String]) -> String {
+    match texts {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+/// The text for the terminal.
+pub fn render(lists: &[List], project: &Project) -> String {
+    let names: Vec<String> = lists.iter().map(|list| list.part.name(project)).collect();
+    let width = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
+    let mut out = String::new();
+    for (list, name) in lists.iter().zip(names) {
+        let kinds: Vec<_> = list.kinds().into_iter().map(|kind| kind.shown().to_string()).collect();
+        let all = if kinds.is_empty() { "nothing outside of the program".to_string() } else { all_of(&kinds) };
+        out += &format!("{name:width$}  {all}\n{}", list.lines(project));
     }
     out
 }
@@ -268,12 +354,11 @@ mod tests {
     /// What the list says about `colors`, one line for each kind, after a check that the program is right.
     fn colors(files: &str) -> String {
         let project = project_in(files);
-        let parts = super::of(&project, &Settings::default(), |module| project.modules[module].path.clone());
-        let parts = parts.unwrap_or_else(|mistakes| {
+        let lists = super::of(&project, &Settings::default()).unwrap_or_else(|mistakes| {
             let mistakes: Vec<String> = mistakes.iter().map(|mistake| project.render(mistake)).collect();
             panic!("{}", mistakes.join("\n"))
         });
-        let colors = parts.iter().find(|part| part.name == "colors").expect("the program has it");
+        let colors = lists.iter().find(|list| list.part.name(&project) == "colors").expect("the program has it");
         let lines = colors.reaches.iter().map(|found| {
             let only = if found.in_tests { " only in tests" } else { "" };
             let places: Vec<String> = found.places.iter().map(|&place| project.place(place).replace("/no-such-folder/colors/c.kr:", "")).collect();
@@ -414,8 +499,25 @@ mod tests {
     fn a_mistake_gives_no_list() {
         for file in ["fn a() -> str { return red_file(\"x\") }", "import \"std/fs\"\ntest \"red\" { print(fs.exist(\"x\")) }", "import \"std/fz\"", "fn a( {}"] {
             let project = project_in(&format!("--- main.kr\nimport \"colors\"\nfn main() {{}}\n--- colors/c.kr\n{file}\n"));
-            assert!(super::of(&project, &Settings::default(), |_| String::new()).is_err(), "{file}");
+            assert!(super::of(&project, &Settings::default()).is_err(), "{file}");
         }
+    }
+
+    #[test]
+    fn what_is_new() {
+        let project = project_in(
+            "--- main.kr\nimport \"std/fs\"\nimport \"std/net\"\nimport \"std/os\"\nfn main() { print(fs.exists(\"x\"), os.env(\"y\")) }\n\
+             fn a(s: &net.TcpStream) {}\ntest \"b\" { let _ = os.env_all }\n",
+        );
+        let list = &super::of(&project, &Settings::default()).expect("is right")[0];
+        assert_eq!(list.kinds(), [Kind::Files, Kind::Network, Kind::Environment]);
+        let new = |known: &[Kind]| list.more_than(known, &project).map(|(text, words)| (text.replace("/no-such-folder/", ""), words));
+        assert_eq!(new(&Kind::ALL), None);
+        assert_eq!(new(&[Kind::Files, Kind::Environment]), Some(("the network (std/net, in main.kr:5:13)".into(), "net".into())));
+        let two = "files (std/fs, in main.kr:4:22) and environment variables (std/os, in main.kr:4:38)";
+        assert_eq!(new(&[Kind::Network, Kind::C]), Some((two.into(), "files,env".into())));
+        assert!(Kind::ALL.into_iter().all(|kind| Kind::from_word(kind.word()) == Some(kind)));
+        assert_eq!(Kind::from_word("network"), None);
     }
 
     /// What a function of the system, or of SQLite, stands for. Others are fine: they need something that one of
@@ -519,7 +621,7 @@ mod tests {
         }
         assert!(in_c.len() > 300, "only {} functions and types were found", in_c.len());
 
-        let (items, errors) = names::names_in_items(&project);
+        let (_, items, errors) = names::join_with_names(&project, false);
         assert!(errors.is_empty(), "{errors:?}");
         let graph = Graph::new(&items);
         // What the C code does as well, and why the list doesn't have it.
