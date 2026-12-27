@@ -174,6 +174,7 @@ impl<'a> Uses<'a> {
                 self.add_block(block, Some(number));
             }
             ExprKind::Block(block) => self.add_block(block, Some(number)),
+            ExprKind::Closure(closure) => self.add_block(&closure.body, Some(number)),
         }
     }
 }
@@ -436,6 +437,11 @@ impl<'s> Search<'s> {
                 read(expr).or_else(|| Search { until, ..*self }.in_block(block).filter(|_| !binds(name)))
             }
             ExprKind::Block(b) => block_reads(b),
+            // A `return` in it only leaves the closure, so nothing after it is left out.
+            ExprKind::Closure(closure) => {
+                let hides = closure.params.iter().any(|p| p.name.name == self.name);
+                if hides { None } else { block_reads(&closure.body) }
+            }
         }
     }
 }

@@ -524,6 +524,136 @@ c!?
     }
 }
 
+/// Lists, tasks and `catch_panic` with closures in functions with many values, and closures with many values of their own.
+/// Whatever crashes, what was made is closed once.
+#[test]
+fn many_values_beside_closures_close_once() {
+    let many = |kind: &str| (0..20).map(|i| format!("let {kind}{i} = note(\"{kind}{i}\")\n")).collect::<String>();
+    let functions = r#"import "std/sync"
+
+struct Note {
+    name: str,
+
+    pub auto fn close(self) { print("closed", self.name) }
+}
+
+fn note(name: &str) -> Note {
+    print("made", name)
+    return Note(name: f"{name}")
+}
+
+/// Crashes if `bad` is this place.
+fn step(bad: int, here: int) -> int { return [here][bad == here ? 1 : 0] }
+
+fn each(from: int, to: int, f: &mut fn(int)) {
+    let own = note("each")
+    for i in from..to { f(i) }
+    print(own.name)
+}
+
+fn lists(bad: int) -> int {
+    MANY_A
+    let mut words = [f"c{bad}", f"a{bad}", f"d{bad}", f"b{bad}"]
+    let mut seen: [str] = []
+    let mut last = note("before")
+    step(bad, 1)
+    words.sort_by(|a, b| {
+        seen.push(f"{a}{b}")
+        if seen.len() == 3 {
+            last = note("changed")
+            step(bad, 2)
+        }
+        a < b
+    })
+    let made = words.map(|w| {
+        let inner = note(f"in {w}")
+        if w.starts_with("c") { step(bad, 3) }
+        note(f"{w}!{inner.name.len()}")
+    })
+    let long = made.filter(|m| step(bad, 4) == 4 && m.name.len() > 1)
+    print(long.len(), made[0].name, words[0], last.name)
+    return made.len() as int
+}
+
+fn caught(bad: int) -> int {
+    MANY_A
+    let given = note("given")
+    print(sync.catch_panic(|| {
+        MANY_B
+        step(bad, 5)
+        f"{b0.name} {given.name}"
+    }))
+    return step(bad, 6)
+}
+
+fn task(bad: int) -> int {
+    MANY_A
+    let given = note("given")
+    let first = sync.spawn(|| {
+        MANY_B
+        step(bad, 7)
+        given.name.len() as int + b1.name.len() as int
+    })
+    print(sync.catch_panic(|| first.wait()))
+    return step(bad, 8)
+}
+
+fn rounds(bad: int, name: str) -> int {
+    let mut sum = 0
+    let mut names = [note("first")]
+    for i in 9..12 {
+        MANY_A
+        each(i, i + 1, |x| {
+            let inner = note(f"inner {a0.name}")
+            sum += step(bad, x)
+            names.push(note(f"{name} {x} {inner.name.len()}"))
+        })
+        if i == 10 { step(bad, 12) }
+    }
+    print(names.len())
+    return sum
+}
+
+"#
+    .replace("MANY_A", &many("a"))
+    .replace("MANY_B", &many("b"));
+    let main = r#"fn main() {
+    for bad in 0..13 {
+        print("--", bad, sync.catch_panic(lists, bad), sync.catch_panic(caught, bad), sync.catch_panic(task, bad))
+        print(sync.catch_panic(|| rounds(bad, f"name")))
+    }
+"#;
+    let more: String = (0..70).map(|i| format!("fn more_{i}(n: int) -> int {{ return [n, {i}][n] }}\n")).collect();
+    let calls: String = (0..70).map(|i| format!("    print(more_{i}(1))\n")).collect();
+    for (mode, src) in [
+        ("--debug", format!("{functions}{main}}}\n")),
+        ("--release", format!("{functions}{main}}}\n")),
+        ("--release", format!("{functions}{more}{main}{calls}}}\n")),
+    ] {
+        let (_, out, err) = TempDir::new("closures").run(&src, mode);
+        // One for each place from 1 to 12, and the task that crashes ends its `wait` too.
+        assert_eq!(err.matches("kraken panic: ").count(), 13, "{mode}\n{out}{err}");
+        assert_eq!(out.matches("\n-- ").count() + usize::from(out.starts_with("-- ")), 13, "{mode}\n{out}");
+        let names = |start: &str| {
+            let mut names: Vec<&str> = out.lines().filter_map(|line| line.strip_prefix(start)).collect();
+            names.sort_unstable();
+            names
+        };
+        assert!(names("made ").len() > 1000, "{mode}\n{out}");
+        assert_eq!(names("made "), names("closed "), "{mode}");
+        for place in [
+            "called by closure 1 in lists at main.kr:",
+            "called by closure 2 in lists at main.kr:",
+            "called by closure 3 in lists at main.kr:",
+            "called by closure 1 in caught at main.kr:",
+            "called by task 1 in task at main.kr:",
+            "called by closure 1 in rounds at main.kr:",
+        ] {
+            assert!(err.contains(place), "{mode}: {place}\n{err}");
+        }
+    }
+}
+
 /// The compiler makes a function of its own out of such a loop.
 #[test]
 fn many_values_in_a_loop_close_in_each_round() {

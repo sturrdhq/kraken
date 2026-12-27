@@ -87,11 +87,14 @@ impl<'a> FnChecker<'a> {
 
             ExprKind::Literal(Literal::Str(_)) => self.check_quoted(expected, expr.span),
 
+            ExprKind::Closure(closure) => self.check_closure(closure, expected, expr.span),
+
             ExprKind::Literal(lit) => self.check_literal(lit, false, expected, expr.span),
 
             ExprKind::Ident(name) => {
                 if let Some(id) = self.lookup_var(name) {
                     self.check_var_available(id, expr.span);
+                    self.note_name(id, expr.span);
                     self.variable(id)
                 } else if let Some(cdef) = self.registry.consts.get(name) {
                     ExprInfo {
@@ -757,6 +760,13 @@ impl<'a> FnChecker<'a> {
                 let mut info = self.check_place_no_lock(inner);
                 self.needs_value(&mut info, inner);
                 match info.ty.clone() {
+                    // `&mut *f` lends it on. Nothing else can be done with what a closure pointer points at.
+                    Type::Ref { mutable, inner: pointee }
+                        if matches!(&*pointee, Type::Fn(f) if f.is_closure) && self.lends_closure != Some((mutable, span)) =>
+                    {
+                        self.report(closures::has_to_be_called(mutable, &pointee, span));
+                        ExprInfo::error()
+                    }
                     Type::Ref {
                         mutable,
                         inner: pointee,
@@ -804,6 +814,7 @@ impl<'a> FnChecker<'a> {
             }
             UnaryOp::Ref | UnaryOp::RefMut => {
                 let mutable = op == UnaryOp::RefMut;
+                self.lends_closure = Some((mutable, inner.span));
                 let mut info = match pointee_expected(inner, expected) {
                     Some(ty) => {
                         let mut info = self.check_expr_full(inner, only_read(inner, Some(ty)), true, true);
@@ -925,7 +936,7 @@ impl<'a> FnChecker<'a> {
     fn compares_itself(&self, left: &Expr, right: &Expr) -> bool {
         let is_param = |e: &Expr| match &e.kind {
             ExprKind::Unary { op: UnaryOp::Deref, expr } => match &expr.kind {
-                ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|id| id < self.stand_ins.start),
+                ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|id| self.stand_in_of(id).is_some()),
                 _ => false,
             },
             _ => false,
@@ -2004,11 +2015,10 @@ impl<'a> FnChecker<'a> {
                     p.fields.push(field.name.clone());
                     // `p.a` of a parameter `p` only holds the pointers in that field.
                     if !p.through_ref
-                        && let Some(r) = p.root
-                        && r < self.stand_ins.start
+                        && let Some(data) = p.root.and_then(|r| self.stand_in_of(r))
                     {
                         for b in &mut obj.borrowed_vars {
-                            if b.target == self.stand_ins.start + r
+                            if b.target == data
                                 && b.fields.split_last().is_some_and(|(last, path)| {
                                     last == HOP && *path == before[..]
                                 })
@@ -2363,7 +2373,8 @@ impl<'a> FnChecker<'a> {
         self.keep_temp(&mut info);
         let Type::Fallible { ok, err } = info.ty else {
             let message = format!("`try` can only be used on a `fails` expression, found `{}`", info.ty);
-            self.report(Diagnostic::error(message, span).with_code("wrong-try"));
+            let help = self.wait_first(&info.ty, Some(inner), "");
+            self.report(Diagnostic::error(message, span).with_code("wrong-try").with_some_help(help));
             return ExprInfo::error();
         };
         let Some(fn_err) = self.error_type.clone() else {
@@ -2371,25 +2382,31 @@ impl<'a> FnChecker<'a> {
             self.report(found.with_code(self.code_here("wrong-try")));
             return ExprInfo::error();
         };
-        if !err.is_error() && !fn_err.is_error() && *err != fn_err {
+        self.closure_fails(&err);
+        // The type of what a closure fails with can still be open.
+        if !err.is_error() && !fn_err.is_error() && fn_err != Type::Unknown && *err != fn_err {
             self.convert_error(&err, &fn_err, span);
             // The new error is made before anything closes, and it holds nothing of the other one.
             info.err_depth = 0;
             info.err_borrows.clear();
         }
-        if info.err_depth > 0 {
+        if info.err_depth > self.result_depth() {
             let message = "cannot propagate error with `try` because it may borrow a local variable";
             let mut found = Diagnostic::error(message, span)
                 .with_code("try-borrows-local")
                 .with_help("handle the error here with `else err { ... }` instead");
-            if let Some(source) = self.short_lived_source(&info.err_borrows, 0) {
-                let label = format!("dropped when `{}` returns", self.short_name);
+            if let Some(source) = self.short_lived_source(&info.err_borrows, self.result_depth()) {
+                let label = format!("dropped when {} returns", self.this_function());
                 found = found.with_label(self.vars[source].decl_span, label);
             }
             self.report(found);
         }
         self.check_result_sources(true, &info.err_borrows, span);
-        self.leave(0, &info.err_borrows, Way::Out, span);
+        self.note_given(info.err_depth, usize::MAX, &info.err_borrows);
+        // After a `try` that worked, everything is still there.
+        let before = self.in_closure().then(|| self.snapshot_vars());
+        self.leave_with(&info.err_borrows, span);
+        before.into_iter().for_each(|before| self.restore_vars(before));
         ExprInfo {
             ty: *ok,
             value_depth: info.value_depth,
@@ -2408,7 +2425,7 @@ impl<'a> FnChecker<'a> {
             None => {}
         }
         let declared = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.error);
-        let message = format!("`try` error type `{from}` does not match `{}`'s `fails {to}`", self.short_name);
+        let message = format!("`try` error type `{from}` does not match {}'s `fails {to}`", self.this_function());
         let found = Diagnostic::error(message, span)
             .with_code("wrong-try")
             .with_label(declared, format!("declared `fails {to}` here"))
@@ -2537,6 +2554,7 @@ impl<'a> FnChecker<'a> {
                 loop_depth: None,
                 loop_stmts: None,
                 loop_cond: None,
+                is_closure: false,
             });
             if self.check_stmt(s) {
                 diverges = true;
@@ -2789,7 +2807,8 @@ impl<'a> FnChecker<'a> {
                         format!("`else` requires an optional (`T?`) or `fails` expression, found `{other}`"),
                         span,
                     )
-                    .with_code("wrong-else"),
+                    .with_code("wrong-else")
+                    .with_some_help(self.wait_first(&other, Some(inner), " else ...")),
                     Unwrap::If(_) if other == Type::Void => self.gives_nothing(inner),
                     Unwrap::If(_) if other.is_never() => {
                         Diagnostic::error("this never gives a value", inner.span).with_code("condition-type")

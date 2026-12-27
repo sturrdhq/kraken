@@ -83,7 +83,7 @@ pub fn declared_later(f: &IrFunction, blocks: &HashSet<BlockId>) -> HashSet<Loca
     for block in f.blocks.iter().filter(|block| runs(block.id) && matches!(block.term, IrTerm::Return(_))) {
         for (at, inst) in block.insts.iter().enumerate() {
             let dst = match inst {
-                IrInst::Call { dst: Some(dst), callee: IrCallee::Function(_) | IrCallee::Value(_), .. } => dst,
+                IrInst::Call { dst: Some(dst), callee, .. } if !matches!(callee, IrCallee::Text(_)) => dst,
                 IrInst::Format { dst, parts } if parts.is_empty() => dst,
                 IrInst::MakeOk { dst, .. } | IrInst::MakeErr { dst, .. } => dst,
                 _ => continue,
@@ -144,6 +144,9 @@ mod tests {
             locals: Vec::new(),
             blocks,
             loop_regions: Vec::new(),
+            closure: None,
+            starts: None,
+            with_next: false,
         }
     }
 

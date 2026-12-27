@@ -644,3 +644,63 @@ fn main() {
 //> close open
 //> close open
 //> -1
+
+=== tasks_in_closures
+import "std/sync"
+
+fn call[T](f: &fn() -> T) -> T { return f() }
+
+fn only(f: &fn()) { f() }
+
+fn change(f: &mut fn()) { f() }
+
+fn may_fail(f: &fn() -> int fails str) -> int {
+    return f() else err {
+        print("failed:", err)
+        return 0
+    }
+}
+
+fn start(f: &fn(fn() -> int) -> sync.Task[int]) -> int { return f(seven).wait() }
+
+fn start_only(f: &fn(fn())) { f(nothing) }
+
+fn seven() -> int { return 7 }
+
+fn nothing() {}
+
+fn half() -> int fails str { fail "half" }
+
+fn main() {
+    // What a closure gives is no statement, so it is the task.
+    print(call(|| sync.spawn(seven)).wait())
+    let task = call(|| { sync.spawn(seven) })
+    print(task.wait())
+    call(|| sync.spawn(nothing)).wait()
+    print(call(|| {
+        let tasks = [sync.spawn(seven), sync.spawn(seven)]
+        sync.wait_each(tasks).len()
+    }))
+    // Here nobody can wait, and nothing is lost.
+    only(|| sync.spawn(nothing))
+    change(|| { true ? sync.spawn(nothing) : sync.spawn_os(nothing) })
+    // The function itself, where a closure is wanted.
+    print(start(sync.spawn))
+    start_only(sync.spawn)
+    print(start(|f| sync.spawn(f)))
+    start_only(|f| sync.spawn(f))
+    // The error of a task becomes the one of the closure.
+    print(may_fail(|| try sync.spawn(half).wait()))
+    print(may_fail(|| {
+        let task = sync.spawn(half)
+        return task.wait() else 5
+    }))
+}
+//> 7
+//> 7
+//> 2
+//> 7
+//> 7
+//> failed: half
+//> 0
+//> 5
