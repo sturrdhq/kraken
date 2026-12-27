@@ -198,7 +198,7 @@ fn main() {
 //>   |         |
 //>   |         points into it
 //>   = help: keep the value in a variable first:
-//>           let text = f".."
+//>           let text = f"a{1}"
 //>           let t = &text
 
 === pointer into a temporary value
