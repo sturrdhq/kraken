@@ -392,6 +392,21 @@ fn behind_pointers(ty: &TypeExpr) -> &TypeExpr {
     }
 }
 
+/// The type with the values themselves instead of the pointers in it, because they are the same in JSON.
+fn without_pointers(ty: &TypeExpr) -> TypeExpr {
+    struct Remove;
+    impl Rewrite for Remove {
+        fn type_expr(&mut self, ty: &mut TypeExpr) {
+            while let TypeKind::Ref { inner, .. } = &ty.kind {
+                *ty = (**inner).clone();
+            }
+        }
+    }
+    let mut ty = ty.clone();
+    walk_type(&mut ty, &mut Remove);
+    ty
+}
+
 /// True for the same type, wherever the two are written.
 fn is_same_type(a: &TypeExpr, b: &TypeExpr) -> bool {
     let one = |name: &str| built_in_owner(name).unwrap_or(name).to_string();
@@ -410,7 +425,7 @@ fn is_same_type(a: &TypeExpr, b: &TypeExpr) -> bool {
 
 /// True if `decode` takes what `encode` gives.
 fn are_same(gives: &OwnForm, takes: &OwnForm) -> bool {
-    let is_same = |a: &TypeExpr, b: &TypeExpr| is_same_type(behind_pointers(a), behind_pointers(b));
+    let is_same = |a: &TypeExpr, b: &TypeExpr| is_same_type(&without_pointers(a), &without_pointers(b));
     match (whole(gives), whole(takes)) {
         (OwnForm::Value(a), OwnForm::Value(b)) => is_same(&a, &b),
         (OwnForm::Items(a), OwnForm::Items(b)) => is_same(&a, &b),

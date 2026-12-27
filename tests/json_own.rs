@@ -117,6 +117,12 @@ fn halves() {
     // The two halves can also be two `impl`s, with something else in each direction.
     let apart = format!("impl Encodable for Date {{\n{encode}}}\nimpl Decodable for Date {{\n{text}}}");
     assert_eq!(errors(&apart), [""; 0]);
+    // Pointers are the same in JSON as what they point at.
+    for (gives, takes) in [("[&str]", "[str]"), ("&[str: [&int; 2]]", "[str: [int; 2]]"), ("ListOf[&[int]]", "Items[int]"), ("&[str: int]", "Members[str, int]")] {
+        let both = "    fn encode(&self) -> GIVES { return self.encode() }\n    fn decode(all: TAKES) -> Date { return Date(y: 1) }\n";
+        let both = both.replace("GIVES", gives).replace("TAKES", takes);
+        assert_eq!(errors(&format!("impl Codable for Date {{\n{both}}}")), [""; 0], "{gives}");
+    }
 }
 
 /// A type that ends in itself has no JSON, a tree has.
