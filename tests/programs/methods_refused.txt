@@ -861,3 +861,113 @@ fn main() {
     print(xs[0])
 }
 //> `run` may store a borrow of `text` in `xs`, which outlives `text`
+
+=== method__of_all_of_it_with_a_field
+struct Part {
+    words: [str]
+
+    fn fill(&mut self, from: &mut Part) { self.words.push(from.words[0].copy()) }
+
+    fn read(&mut self, from: &Part) { self.words.push(from.words[0].copy()) }
+}
+
+struct Pair { a: &mut Part, b: &mut Part }
+
+struct Two {
+    a: &mut Part
+    b: &mut Part
+    n: int
+
+    fn all(&mut self, one: &mut Part) { self.a.words.push(one.words[0].copy()) }
+}
+
+fn main() {
+    let mut one = Part(words: [str("a")])
+    let mut other = Part(words: [str("b")])
+    let mut two = Two(a: &mut one, b: &mut other, n: 1)
+    two.all(two.b)
+}
+//> cannot mutably borrow `two.b` while it is borrowed
+
+=== method__with_the_data_behind_a_field
+struct Part {
+    words: [str]
+
+    fn fill(&mut self, from: &mut Part) { self.words.push(from.words[0].copy()) }
+
+    fn read(&mut self, from: &Part) { self.words.push(from.words[0].copy()) }
+}
+
+struct Pair { a: &mut Part, b: &mut Part }
+
+struct Two {
+    a: &mut Part
+    b: &mut Part
+    n: int
+
+    fn all(&mut self, one: &mut Part) { self.a.words.push(one.words[0].copy()) }
+}
+
+fn main() {
+    let mut one = Part(words: [str("a")])
+    let mut other = Part(words: [str("b")])
+    let mut two = Pair(a: &mut one, b: &mut other)
+    two.a.read(&one)
+    print(two.b.words.len())
+}
+//> cannot borrow `one` while it is mutably borrowed
+
+=== method__with_the_data_behind_its_own_field
+struct Part {
+    words: [str]
+
+    fn fill(&mut self, from: &mut Part) { self.words.push(from.words[0].copy()) }
+
+    fn read(&mut self, from: &Part) { self.words.push(from.words[0].copy()) }
+}
+
+struct Pair { a: &mut Part, b: &mut Part }
+
+struct Two {
+    a: &mut Part
+    b: &mut Part
+    n: int
+
+    fn all(&mut self, one: &mut Part) { self.a.words.push(one.words[0].copy()) }
+}
+
+fn main() {
+    let mut one = Part(words: [str("a")])
+    let mut other = Part(words: [str("b")])
+    let mut two = Pair(a: &mut one, b: &mut other)
+    two.a.read(&one)
+    two.a.words.clear()
+}
+//> cannot borrow `one` while it is mutably borrowed
+
+=== method__with_the_same_field
+struct Part {
+    words: [str]
+
+    fn fill(&mut self, from: &mut Part) { self.words.push(from.words[0].copy()) }
+
+    fn read(&mut self, from: &Part) { self.words.push(from.words[0].copy()) }
+}
+
+struct Pair { a: &mut Part, b: &mut Part }
+
+struct Two {
+    a: &mut Part
+    b: &mut Part
+    n: int
+
+    fn all(&mut self, one: &mut Part) { self.a.words.push(one.words[0].copy()) }
+}
+
+fn main() {
+    let mut one = Part(words: [str("a")])
+    let mut other = Part(words: [str("b")])
+    let mut two = Pair(a: &mut one, b: &mut other)
+    two.a.fill(two.a)
+}
+//> cannot mutably borrow `two.a` while it is borrowed

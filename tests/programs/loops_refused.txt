@@ -1600,3 +1600,96 @@ fn main() {
     print(kept)
 }
 //> cannot reassign `text` while it is borrowed
+
+=== loop__that_goes_on_after_the_change
+fn views(text: &str) -> [&str] from text { return [text, text] }
+
+fn main() {
+    let mut text = str("a text for the heap, long enough")
+    for v in views(&text) {
+        for w in views(v) {
+            print(w)
+            text = str("new")
+            break
+        }
+    }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== loop__that_goes_on_outside
+fn views(text: &str) -> [&str] from text { return [text, text] }
+
+fn main() {
+    let mut text = str("a text for the heap, long enough")
+    let v: &str = &text
+    while true {
+        for w in views(v) {
+            print(w)
+            text = str("new")
+            break
+        }
+    }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== loop__that_tests_the_condition_again
+fn is_long(v: &str) -> bool { return v.len() > 3 }
+
+fn main() {
+    let mut text = str("a text for the heap, long enough")
+    let v: &str = &text
+    while is_long(v) {
+        text = str("new")
+        if text.len() > 5 { break }
+    }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== loop__over_an_iterator_with_a_change_in_an_inner_loop
+struct Walk {
+    t: &str
+    n: int
+
+    fn next(&mut self) -> &str? from self.t {
+        self.n += 1
+        return self.n < 3 ? self.t : none
+    }
+}
+
+fn walk(t: &str) -> Walk from t { return Walk(t: t, n: 0) }
+
+fn main() {
+    let mut a = str("a text that is long enough for the heap")
+    for x in walk(&a) {
+        while true {
+            a = str("another text that is long enough for the heap")
+            break
+        }
+        print(x)
+        break
+    }
+}
+//> cannot reassign `a` while it is borrowed
+
+=== loop__over_an_iterator_with_a_change_before_the_read
+struct Walk {
+    t: &str
+    n: int
+
+    fn next(&mut self) -> &str? from self.t {
+        self.n += 1
+        return self.n < 3 ? self.t : none
+    }
+}
+
+fn walk(t: &str) -> Walk from t { return Walk(t: t, n: 0) }
+
+fn main() {
+    let mut a = str("a text that is long enough for the heap")
+    for x in walk(&a) {
+        a = str("another text that is long enough for the heap")
+        print(x)
+        break
+    }
+}
+//> cannot reassign `a` while it is borrowed

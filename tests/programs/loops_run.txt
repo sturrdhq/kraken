@@ -1268,3 +1268,43 @@ fn main() {
 //> changed before the return
 //> a long name for the heap
 //> changed before the break 0
+
+=== loop__that_ends_in_this_round
+struct View { text: &str }
+
+fn views(text: &str) -> [View] from text { return [View(text: text), View(text: text)] }
+
+fn is_long(view: &View) -> bool { return view.text.len() > 3 }
+
+fn main() {
+    let mut text = f"a long text {1}"
+    for v in views(&text) {
+        for w in views(v.text) {
+            print(w.text)
+            text = f"another long text {2}"
+            break
+        }
+        break
+    }
+    print(text)
+    let v = View(text: &text)
+    while is_long(&v) {
+        print(v.text)
+        text = f"a third long text {3}"
+        break
+    }
+    print(text)
+    let w = View(text: &text)
+    while true {
+        for x in views(w.text) {
+            print(x.text)
+            text = f"a fourth long text {4}"
+            return
+        }
+    }
+}
+//> a long text 1
+//> another long text 2
+//> another long text 2
+//> a third long text 3
+//> a third long text 3
