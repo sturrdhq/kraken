@@ -885,6 +885,39 @@ $ colors run examples/show.kr
 ! a library can't use C yet
 ! src/c.kr:1:1
 
+=== an_example_of_a_library_whose_name_is_no_word
+--- colors/kraken.toml
+[package]
+name = "my-colors"
+version = "1.4.0"
+kraken = "0.3"
+--- colors/src/c.kr
+pub fn red() -> int { return 1 }
+--- colors/examples/show.kr
+import "my-colors"
+fn main() {}
+--- colors/examples/other.kr
+import "my-paint"
+fn main() {}
+$ colors run examples/show.kr
+! `my-colors` is not a valid module name
+! help: change `name` in `kraken.toml` to `my_colors`
+$ colors run examples/other.kr
+! help: use only letters, digits, and `_`
+
+=== a_library_with_the_name_of_this_one
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 1 }
+--- paint/kraken.toml
+library paint
+--- paint/src/c.kr
+pub fn red() -> int { return 1 }
+$ colors add ../paint --as colors
+! `colors` is the name of this library itself
+! help: give it another name here: `kraken add ../paint --as my_colors`
+
 === an_example_that_uses_something_private
 --- colors/kraken.toml
 library colors

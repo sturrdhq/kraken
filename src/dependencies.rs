@@ -37,6 +37,7 @@ pub fn add(project: &Manifest, typed: &str, word: Option<&str>) -> Result<Said, 
     if let Some((why, help)) = word.and_then(manifest::wrong_word) {
         return Err(wrong(why, help));
     }
+    let by_name = |word: &str| Some(format!("give it another name here: `kraken add {typed} --as {}`", manifest::possible_word(word)));
     let mut known = Known::new();
     let (name, from, value) = if typed.starts_with(['.', '/']) {
         let folder = from_root(project, Path::new(typed)).ok_or_else(|| wrong(format!("`{typed}` can't be reached from this project"), None))?;
@@ -44,7 +45,11 @@ pub fn add(project: &Manifest, typed: &str, word: Option<&str>) -> Result<Said, 
             return Err(wrong(format!("`{typed}` is this project itself"), None));
         }
         let written = folder.to_str().filter(|path| !path.contains(['\'', '\n', '\r'])).ok_or_else(|| wrong(format!("`{typed}` can't be written there"), None))?;
-        let library = manifest::load_library(manifest::path_of(&project.root, written), word.unwrap_or("this library"))?;
+        let library = manifest::load_library(manifest::path_of(&project.root, written), word.unwrap_or(typed))?;
+        // Another name would not help here.
+        if folder.starts_with(manifest::SOURCES) {
+            return Err(wrong(format!("the library `{}` can't be inside of `{}`", word.unwrap_or(&library.name), manifest::SOURCES), None));
+        }
         // A `'` starts a text in which nothing else has a meaning.
         let quote = if written.contains(['"', '\\']) { '\'' } else { '"' };
         (library.name, From::Folder(library.root), format!("{{ path = {quote}{written}{quote} }}"))
@@ -72,20 +77,26 @@ pub fn add(project: &Manifest, typed: &str, word: Option<&str>) -> Result<Said, 
         };
         let new = releases::download(&store, &address, &version).map_err(|refused| wrong(releases::why(refused, &address, &version), None))?;
         let shown = PathBuf::from(format!("{address} {version}"));
-        let name = releases::name_of(shown, &new.1, word.unwrap_or("this library"))?;
+        let name = releases::name_of(shown, &new.1, word.unwrap_or(&address.to_string()))?;
         known.insert((address.key(), version.clone()), new);
         let value = format!("{{ git = \"{address}\", version = \"{version}\" }}");
         (name, From::Git(address, version), value)
     };
 
     let word = word.unwrap_or(&name);
-    let other_word = || Some(format!("give it another name here: `kraken add {typed} --as my_{word}`"));
+    let other_word = || by_name(word);
+    if let Some((why, _)) = manifest::wrong_word(word) {
+        return Err(wrong(why, other_word()));
+    }
     if let Some(there) = project.dependencies.iter().find(|one| one.name.eq_ignore_ascii_case(word)) {
         let is_same = there.name == word && there.from == from;
         let message = if is_same { format!("`{word}` is there already") } else { format!("another library is called `{}` there", there.name) };
         return Err(wrong(message, other_word().filter(|_| !is_same)));
     }
     let is_library = project.entry.is_none();
+    if is_library && project.name.eq_ignore_ascii_case(word) {
+        return Err(wrong(format!("`{}` is the name of this library itself", project.name), other_word()));
+    }
     let is_taken = |name: &str| name.eq_ignore_ascii_case(word) || !is_library && name.strip_suffix(".kr").is_some_and(|name| name.eq_ignore_ascii_case(word));
     let mut own = fs::read_dir(manifest::here(&project.top)).into_iter().flatten().flatten().map(|entry| entry.file_name());
     if let Some(own) = own.find(|own| own.to_str().is_some_and(is_taken)) {
@@ -163,15 +174,15 @@ pub fn news(project: &Manifest) -> Result<Said, Problem> {
     let mut said = Said::new();
     for ((word, address, now), versions) in all.iter().zip(found) {
         let versions = versions.map_err(|why| problem("library-download", &file, releases::why(why, address, now)))?;
-        let newest = |is_line: bool| versions.iter().rfind(|one| !one.is_early() && *one > now && (one.line() == now.line()) == is_line);
+        let newest = |is_line: bool| versions.iter().rfind(|one| *one > now && is_for(one, Some(now)) && (one.line() == now.line()) == is_line);
         let name = word.map_or(address.to_string(), str::to_string);
         if let Some(new) = newest(true) {
             let how = word.map_or(format!("kraken add {address}@{new}"), |word| format!("kraken update {word}"));
             said.push(format!("{name} {now}: {new} is there. `{how}` takes it"));
         }
-        // Another line can break the program, so nothing takes it by itself.
+        // Another line can break the program, so nothing takes it by itself. Behind another library, nobody can take it.
         let is_there = |new: &Version| all.iter().any(|(_, other, version)| other.key() == address.key() && version.line() == new.line());
-        if let Some(new) = newest(false).filter(|new| !is_there(new)) {
+        if let Some(new) = newest(false).filter(|new| word.is_some() && !is_there(new)) {
             said.push(format!("{name} {now}: {new} is there, with changes that can break this program"));
         }
     }
@@ -190,17 +201,30 @@ fn change(project: &Manifest, wanted: &[Dependency], edit: impl Fn(&str) -> Opti
         message,
         help: help.map(str::to_string),
     };
-    let before = fs::read_to_string(&file).map_err(|err| failed(format!("could not read `{}`: {}", file.display(), why_unreadable(&err)), None))?;
-    // The new text is read like every other one, and it has to say exactly what was wanted.
-    let is_right = |new: &Manifest| {
+    let read = || fs::read_to_string(&file).map_err(|err| failed(format!("could not read `{}`: {}", file.display(), why_unreadable(&err)), None));
+    let is_the_same = |found: &[Dependency], wanted: &[Dependency]| {
         let same = |a: &Dependency, b: &Dependency| a.name == b.name && a.from == b.from;
-        new.dependencies.len() == wanted.len() && wanted.iter().all(|one| new.dependencies.iter().any(|new| same(one, new)))
+        found.len() == wanted.len() && wanted.iter().all(|one| found.iter().any(|found| same(one, found)))
     };
-    let new = edit(&before).and_then(|text| Some((manifest::load_text(project.root.clone(), &text).ok().filter(is_right)?, text)));
-    let Some((new, text)) = new else {
-        return Err(failed(format!("`[dependencies]` in `{}` is written in a way that this command can't change", file.display()), Some(by_hand)));
+    let changed = || failed(format!("`{}` was changed in the meantime", file.display()), Some("run the command again"));
+    let before = read()?;
+    // The new text is read like every other one, and it has to say exactly what was wanted.
+    let text = edit(&before);
+    let new = text.as_ref().map(|text| manifest::load_text(project.root.clone(), text));
+    let new = match (text, new) {
+        (Some(text), Some(Ok(new))) if is_the_same(&new.dependencies, wanted) => Ok((new, text)),
+        (_, new) => Err(new.and_then(Result::err)),
     };
+    let (new, text) = new.map_err(|why| {
+        let is_changed = manifest::load_text(project.root.clone(), &before).is_ok_and(|now| !is_the_same(&now.dependencies, &project.dependencies));
+        let by_hand = || failed(format!("`[dependencies]` in `{}` is written in a way that this command can't change", file.display()), Some(by_hand));
+        if is_changed { changed() } else { why.and_then(|why| why.without_a_place(&file)).unwrap_or_else(by_hand) }
+    })?;
     let lock = releases::new_lock(&new, known)?;
+    // A download can take a while.
+    if read()? != before {
+        return Err(changed());
+    }
     let write = |text: &str| {
         let written = releases::replace(&file, text);
         written.map_err(|err| failed(format!("could not write `{}`: {}", file.display(), why_unreadable(&err)), None))
@@ -237,6 +261,11 @@ fn same_library<'a>(project: &'a Manifest, address: &Address, version: Option<&V
     })
 }
 
+/// Early versions such as 1.0.0-beta.2 are only for somebody who already has an early 1.0.0.
+fn is_for(version: &Version, now: Option<&Version>) -> bool {
+    !version.is_early() || now.is_some_and(|now| now.is_early() && now.numbers == version.numbers)
+}
+
 /// The newest finished version, or the newest in the line of the version that is used now.
 fn newest(store: &Store, address: &Address, now: Option<&Version>) -> Result<Version, String> {
     let new = store.new_folder().map_err(|err| why_unreadable(&err))?;
@@ -244,7 +273,7 @@ fn newest(store: &Store, address: &Address, now: Option<&Version>) -> Result<Ver
         git::Problem::NoTag => format!("{address} has no versions"),
         git::Problem::Other(why) => why,
     })?;
-    let fits = |one: &&Version| !one.is_early() && now.is_none_or(|now| now.line() == one.line());
+    let fits = |one: &&Version| is_for(one, now) && now.is_none_or(|now| now.line() == one.line());
     if let Some(newest) = versions.iter().rfind(fits) {
         return Ok(newest.clone());
     }

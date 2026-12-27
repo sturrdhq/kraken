@@ -946,6 +946,7 @@ fn add_update_and_remove() {
     computer.kraken("add https://github.com/Ada/Colors.git").is("added github.com/ada/colors 2.0.0\nadded github.com/ada/names 1.0.0\n`import \"colors\"` leads to it\n");
     assert_eq!(toml(), format!("{SHOP}\n[dependencies]\ncolors = {{ git = \"github.com/Ada/Colors\", version = \"2.0.0\" }}\n"));
     computer.kraken("run").is("1.0.0\n");
+    computer.publish("github.com/ada/names", "2.0.0", "", &[("src/n.kr", "")]);
     computer.kraken("update").is("github.com/ada/names 1.0.0: 1.1.0 is there. `kraken add github.com/ada/names@1.1.0` takes it\n");
     computer.kraken("remove colors").is("removed github.com/ada/colors 2.0.0\nremoved github.com/ada/names 1.0.0\n");
     assert_eq!(toml(), format!("{SHOP}\n[dependencies]\n"));
@@ -987,6 +988,15 @@ fn add_that_does_not_work() {
     computer.git("github.com/ada/empty", "init --quiet");
     computer.publish("github.com/ada/none", "1.0.0", "", &[("src/b.kr", "")]);
     computer.git("github.com/ada/none", "tag --delete v1.0.0");
+    for (folder, name) in [("dashes", "my-colors"), ("std", "std"), ("word", "fn"), ("src/inner", "inner")] {
+        computer.write(&format!("shop/{folder}/kraken.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nkraken = \"{THIS}\"\n"));
+        computer.write(&format!("shop/{folder}/src/c.kr"), "pub fn n() -> int { return 1 }\n");
+    }
+    computer.publish("github.com/ada/next", "1.0.0", "", &[("src/b.kr", "")]);
+    let next = computer.read("servers/github.com/ada/next/kraken.toml").replace(THIS, "9.0");
+    computer.write("servers/github.com/ada/next/kraken.toml", &next);
+    computer.tag("github.com/ada/next", "1.0.0");
+    computer.write("next/kraken.toml", &next);
     let (toml, lock) = (computer.read("shop/kraken.toml"), computer.lock());
     for (args, message) in [
         ("add colors", "this address has no path, write it as `github.com/ada/colors`"),
@@ -1007,6 +1017,13 @@ fn add_that_does_not_work() {
         ("add github.com/ada/names --as a/b", "a/b"),
         ("add github.com/ada/bad", "a library can't use C yet"),
         ("add github.com/ada/worse", "github.com/ada/names has no version 7.0.0, which github.com/ada/worse 1.0.0 needs"),
+        ("add github.com/ada/next", "the library `github.com/ada/next` needs Kraken 9.0"),
+        ("add ../next", "the library `../next` needs Kraken 9.0"),
+        ("add ./dashes", "give it another name here: `kraken add ./dashes --as my_colors`"),
+        ("add ./std", "give it another name here: `kraken add ./std --as my_std`"),
+        ("add ./word", "give it another name here: `kraken add ./word --as my_fn`"),
+        ("add ./src/inner", "the library `inner` can't be inside of `src`"),
+        ("add ./src/inner --as x", "the library `x` can't be inside of `src`"),
         ("add ../nothing", "`../nothing` can't be reached from this project"),
         ("add ../servers", "kraken.toml"),
         ("add .", "`.` is this project itself"),
@@ -1023,6 +1040,15 @@ fn add_that_does_not_work() {
         computer.kraken(args).says(&[message]);
         assert_eq!((computer.read("shop/kraken.toml"), computer.lock()), (toml.clone(), lock.clone()), "{args}");
     }
+    // Somebody else changes the file while git is still busy.
+    let script = computer.read("bin/git");
+    let writes = format!("n=$#\ncase \"$*\" in *' fetch '*) echo '# new' >> '{}' ;; esac\n", computer.0.join("shop/kraken.toml").display());
+    computer.write("bin/git", &script.replacen("n=$#\n", &writes, 1));
+    computer.forget_downloads();
+    computer.kraken("update colors").says(&["`kraken.toml` was changed in the meantime", "run the command again"]);
+    assert_eq!(computer.lock(), lock);
+    computer.write("bin/git", &script);
+    computer.write("shop/kraken.toml", &toml);
     // After a merge that didn't work, every command says so.
     computer.write("shop/kraken.lock", &format!("<<<<<<< HEAD\n{lock}"));
     for args in ["update", "update colors", "add github.com/ada/names", "remove colors"] {
@@ -1046,6 +1072,52 @@ fn add_that_does_not_work() {
     }
     computer.kraken("update colors").is("added github.com/ada/colors 1.2.0\nadded github.com/ada/names 1.0.0\n");
     assert_eq!(computer.read("shop/kraken.toml"), format!("{inline}{SHOP}").replace("1.0.0", "1.2.0"));
+}
+
+/// Somebody with an early version hears of the next one, others don't.
+#[test]
+fn early_versions() {
+    let computer = Computer::new("");
+    computer.write("shop/src/main.kr", "fn main() {}\n");
+    let publish = |version: &str| computer.publish("github.com/ada/early", version, "", &[("src/e.kr", "")]);
+    publish("1.0.0-beta.1");
+    computer.kraken("add github.com/ada/early@1.0.0-beta.1").is("added github.com/ada/early 1.0.0-beta.1\n`import \"early\"` leads to it\n");
+    computer.kraken("update").is("every library has its newest version\n");
+    publish("1.0.0-beta.2");
+    publish("1.1.0-beta.1");
+    computer.kraken("update").is("early 1.0.0-beta.1: 1.0.0-beta.2 is there. `kraken update early` takes it\n");
+    computer.kraken("update early").is("changed github.com/ada/early from 1.0.0-beta.1 to 1.0.0-beta.2\n");
+    computer.kraken("update early").is("early 1.0.0-beta.2 is the newest version\n");
+    publish("1.0.0");
+    computer.kraken("update early").is("changed github.com/ada/early from 1.0.0-beta.2 to 1.0.0\n");
+    computer.kraken("update").is("every library has its newest version\n");
+}
+
+/// Eight terminals at once. Whoever is too late hears of it, and no file is damaged.
+#[test]
+fn several_adds_at_once() {
+    let computer = Computer::new("");
+    computer.write("shop/src/main.kr", "fn main() {}\n");
+    let computer = &computer;
+    let names: Vec<String> = ('a'..='h').map(|name| format!("lib_{name}")).collect();
+    for name in &names {
+        computer.write(&format!("{name}/kraken.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nkraken = \"{THIS}\"\n"));
+        computer.write(&format!("{name}/src/c.kr"), "");
+    }
+    thread::scope(|scope| {
+        for name in &names {
+            scope.spawn(move || {
+                let said = computer.kraken(&format!("add ../{name}"));
+                assert!(said.code == Some(0) || said.err.contains("was changed in the meantime"), "{}", said.err);
+            });
+        }
+    });
+    for name in &names {
+        let said = computer.kraken(&format!("add ../{name}"));
+        assert!(said.code == Some(0) || said.err.contains("is there already"), "{}", said.err);
+    }
+    let toml = computer.read("shop/kraken.toml");
+    assert_eq!(toml.matches("path = ").count(), 8, "{toml}");
 }
 
 /// Folders are written from the folder of the project, also if the command runs somewhere else.
