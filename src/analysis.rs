@@ -54,6 +54,8 @@ pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 5] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum On {
     Any,
+    /// Everything that can't be `none`.
+    Value,
     Text,
     List,
     TextList,
@@ -675,6 +677,13 @@ pub const METHODS: &[Method] = &[
         false,
         "Makes a separate copy.",
     ),
+    method(
+        On::Value,
+        "string",
+        "string() -> str",
+        false,
+        "The text that `print` and `f\"{value}\"` show for this value.",
+    ),
 ];
 
 /// The built-in methods that can be called on something of this type. A module and the name of a type
@@ -702,6 +711,7 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
         Some(m.on) == on
             || (is_text_list && m.on == On::TextList)
             || (is_value && m.on == On::Any)
+            || (is_value && m.on == On::Value && on != Some(On::Optional))
             || (m.on == On::Int && matches!(on, Some(On::SignedInt | On::UnsignedInt)))
     };
     METHODS.iter().filter(fits)
@@ -6095,6 +6105,7 @@ impl Walker {
         }
         match (method.name.as_str(), target) {
             ("copy", _) => ty.copied(),
+            ("string", _) => Ty::named("str"),
             ("len", _) => Ty::named("usize"),
             ("push" | "push_str" | "swap" | "reserve", _) => Ty::Void,
             ("insert" | "append" | "extend" | "truncate" | "clear" | "reverse", Ty::List(_)) => {

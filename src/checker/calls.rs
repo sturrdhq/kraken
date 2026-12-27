@@ -2,6 +2,7 @@ use super::answers::{BorrowTypes, Leaf};
 use super::limits::STORE_BY_LIMIT;
 use super::*;
 use crate::names::module_of;
+use crate::types::STRING;
 
 /// Whether formatted text has to become a `&str` to fit the type that is expected of it.
 pub(crate) fn wants_view(mut expected: Option<&Type>) -> bool {
@@ -2039,6 +2040,13 @@ impl<'a> FnChecker<'a> {
                 return ExprInfo::error();
             }
         };
+        if method.name == STRING
+            && by_trait.is_none()
+            && types.is_none()
+            && let Some(text) = self.check_string(object, &recv, args, span, method.span)
+        {
+            return text;
+        }
         if let Some(owner) = TypeRegistry::owner_name(&recv.ty) {
             self.use_function(owner, method, &by_trait);
         }

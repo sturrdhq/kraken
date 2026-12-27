@@ -165,6 +165,8 @@ pub(super) struct Findings {
     /// The functions that a limited type is given to without a call: a `close`, and the ones of an `impl` that another
     /// limit asks for. Each has the first place that leads to it.
     pub(super) without_a_call: HashMap<String, Span>,
+    /// The calls of `string` for a type without an `impl Debug`. They become `f"{value}"`.
+    pub(super) shown: HashSet<Span>,
     /// The functions that the type has itself, in a version, although an `impl` gives it others with the same names.
     pub(super) own_names: Vec<OwnName>,
     /// JSON for types with private fields, in a version whose own module can't see them.
@@ -658,6 +660,14 @@ impl Rewrite for Findings {
                     },
                 );
                 *expr = object;
+            }
+            ExprKind::Call { callee, args } if self.shown.contains(&span) => {
+                // `value.string()` or `Debug.string(&value)`
+                let value = args.pop().map(|arg| arg.value).or_else(|| match &mut callee.kind {
+                    ExprKind::Field { object, .. } => Some(std::mem::replace(&mut **object, Expr { kind: ExprKind::Literal(Literal::None), span })),
+                    _ => None,
+                });
+                expr.kind = ExprKind::Format(value.into_iter().map(|expr| FormatPart::Value { expr, spec: None }).collect());
             }
             _ => {}
         }
@@ -1428,6 +1438,8 @@ impl<'p> ProgramChecker<'p> {
                 if self.has_new_names() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
                     self.use_findings(&f.key(), kind, findings);
+                } else if !findings.shown.is_empty() {
+                    walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut findings);
                 }
                 return decl;
             }

@@ -100,6 +100,7 @@ impl<'a> Crashes<'a> {
             let IrFormatPart::Value(_, ty, _) = part else { continue };
             for owner in self.registry.shown(ty) {
                 let string = self.registry.own_string(&owner).unwrap_or_default();
+                // The second version runs the same code.
                 found.push(format!("{owner}.{string}"));
             }
         }

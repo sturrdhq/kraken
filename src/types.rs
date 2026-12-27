@@ -696,6 +696,11 @@ impl FnSig {
         self.name == "std/os::exit"
     }
 
+    /// The `string` of a type without an `impl Debug`.
+    pub fn string_of(ty: &Type) -> Self {
+        Self::built_in("string", [("self", Type::make_ref(false, ty.clone()))], Type::Str)
+    }
+
     /// Something built in that is called like a declared function. A method has a first parameter `self`.
     fn built_in<'n>(name: &str, params: impl IntoIterator<Item = (&'n str, Type)>, return_type: Type) -> Self {
         let params = params.into_iter().map(|(name, ty)| (name.to_string(), ty, Span::default()));
@@ -1279,6 +1284,9 @@ pub struct Limit {
 pub const CODABLE: &str = "std/json::Codable";
 /// The trait of the language that says what `print(x)` and `f"{x}"` show. Every type has it, also without an `impl`.
 pub const DEBUG: &str = "std/traits::Debug";
+
+/// The name of its only function.
+pub const STRING: &str = "string";
 
 /// Whether a type has a trait.
 #[derive(Debug, Clone, PartialEq)]
@@ -2791,7 +2799,15 @@ impl TypeRegistry {
         let no = || HasTrait::No { inner: ty.clone(), needs: of_trait.to_string() };
         let owner = match ty {
             ty if ty.is_error() => return HasTrait::Open,
-            _ if of_trait == DEBUG => return HasTrait::Yes,
+            // Every type has it, except for one that can have no value.
+            _ if of_trait == DEBUG => {
+                let is_open = |name: &str| self.stand_ins.contains(name) && !self.limited.contains(name);
+                return match ty.behind_pointers() {
+                    Type::Optional(_) => no(),
+                    Type::Struct(name) if is_open(name) => HasTrait::Open,
+                    _ => HasTrait::Yes,
+                };
+            }
             Type::Struct(name) if self.stand_ins.contains(name) => {
                 let mut own = here.iter().filter(|limit| limit.name == *name).peekable();
                 let is_open = own.peek().is_none() || own.clone().any(|limit| limit.of_trait.is_none());

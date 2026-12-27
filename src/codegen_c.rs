@@ -21,7 +21,7 @@ use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst,
     IrEnum, IrFormatPart, IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm, IrVariant,
-    LocalId,
+    LocalId, Printed, SHOW,
 };
 use crate::parallel_build;
 use crate::runtime::{
@@ -2236,7 +2236,7 @@ impl<'a> CGenerator<'a> {
                 let is_used = match f.name.rsplit_once('.') {
                     Some((owner, "close")) => self.registry.closes_itself(owner),
                     Some((owner, "equals")) => self.registry.has_equals(owner),
-                    Some((owner, name)) => self.registry.own_string(owner) == Some(name),
+                    Some((owner, name)) => self.registry.own_string(owner) == Some(name.trim_end_matches(SHOW)),
                     _ => false,
                 };
                 if is_used {
@@ -8175,13 +8175,15 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    putchar('\\n');").unwrap();
             }
             IrInst::Format { dst, parts } => {
-                self.emit_format(&format!("&v{dst}"), true, parts);
+                self.emit_format(&format!("&v{dst}"), None, parts);
             }
             IrInst::AddFormat { text, parts, printed } => {
-                if parts.iter().any(|part| matches!(part, IrFormatPart::Value(_, ty, _) if is_shown_in_steps(behind_refs(ty)))) {
+                let has_steps =
+                    |part: &IrFormatPart| matches!(part, IrFormatPart::Value(_, ty, _) if is_shown_in_steps(behind_refs(ty)));
+                if parts.iter().any(has_steps) {
                     self.emit_show_parts(*text, parts, *printed);
                 } else {
-                    self.emit_format(&format!("v{text}"), false, parts);
+                    self.emit_format(&format!("v{text}"), Some(*printed), parts);
                 }
             }
             IrInst::Drop { local, flag } => {
@@ -8468,7 +8470,8 @@ impl<'a> CGenerator<'a> {
     }
 
     /// Puts the parts at the end of the text behind the pointer `to`, or makes a new text of them there.
-    fn emit_format(&mut self, to: &str, is_new: bool, parts: &[IrFormatPart]) {
+    fn emit_format(&mut self, to: &str, added: Option<Printed>, parts: &[IrFormatPart]) {
+        let is_new = added.is_none();
         if is_new && parts.is_empty() {
             writeln!(self.out, "    *{to} = (KrStr){{NULL, 0, 0}};").unwrap();
             return;
@@ -8558,9 +8561,11 @@ impl<'a> CGenerator<'a> {
             )
             .unwrap();
         }
-        if !is_new && has_texts {
+        if let Some(printed @ (Printed::Yes | Printed::If(_))) = added {
+            self.emit_show_parts(to.trim_start_matches('v').parse().expect("a variable"), parts, printed);
+        } else if !is_new && has_texts {
             writeln!(self.out, "    KrStr made;").unwrap();
-            self.emit_format("&made", true, parts);
+            self.emit_format("&made", None, parts);
             writeln!(self.out, "    kr_text_add({to}, kr_str_as_view(&made)); kr_str_drop(&made);").unwrap();
         } else {
             if fixed > 0 && adds.len() > 1 || has_texts {
@@ -8580,9 +8585,14 @@ impl<'a> CGenerator<'a> {
     }
 
     /// Adds the parts to the text behind the pointer `text` one after the other. None of them is a piece of that text.
-    fn emit_show_parts(&mut self, text: LocalId, parts: &[IrFormatPart], printed: bool) {
-        writeln!(self.out, "    {{ KrStr* to = v{text}; const bool prints = {printed}; (void)prints;").unwrap();
-        if printed {
+    fn emit_show_parts(&mut self, text: LocalId, parts: &[IrFormatPart], printed: Printed) {
+        let prints = match printed {
+            Printed::No => "false".to_string(),
+            Printed::Yes => "true".to_string(),
+            Printed::If(local) => format!("v{local}"),
+        };
+        writeln!(self.out, "    {{ KrStr* to = v{text}; const bool prints = {prints}; (void)prints;").unwrap();
+        if printed == Printed::Yes {
             writeln!(self.out, "    kr_text_reserve(to, KR_SHOW_FIRST);").unwrap();
         }
         for part in parts {
@@ -8658,7 +8668,11 @@ impl<'a> CGenerator<'a> {
             && let Some(string) = self.registry.own_string(name)
         {
             let key = format!("{name}.{string}");
-            if self.module.functions.iter().any(|f| f.name == key) {
+            let is_there = |name: &str| self.module.functions.iter().any(|f| f.name == name);
+            let second = format!("{key}{SHOW}");
+            if is_there(&second) {
+                writeln!(self.out, "    kr_show_room(to, prints);\n    {}(v, to, prints);", c_fn_name(&second)).unwrap();
+            } else if is_there(&key) {
                 writeln!(self.out, "    KrStr text = {}(v);", c_fn_name(&key)).unwrap();
                 writeln!(self.out, "    kr_show_str(to, kr_str_as_view(&text), prints);\n    kr_str_drop(&text);").unwrap();
             } else {
@@ -13967,8 +13981,11 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             }
         }
         IrInst::Format { parts, .. } | IrInst::AddFormat { parts, .. } => {
-            if let IrInst::AddFormat { text, .. } = inst {
+            if let IrInst::AddFormat { text, printed, .. } = inst {
                 on_read(*text);
+                if let Printed::If(prints) = printed {
+                    on_read(*prints);
+                }
             }
             for p in parts {
                 if let IrFormatPart::Value(v, _, _) = p {
