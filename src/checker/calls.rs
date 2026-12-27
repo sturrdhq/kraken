@@ -1556,7 +1556,7 @@ impl<'a> FnChecker<'a> {
         let has_several = self.registry.keeps_several_pointers(param_ty);
         let by_field = self.targets_by_field(param_ty, info, &direct);
         // Many targets have the same types, for example the fields of a large struct.
-        let mut known: Vec<(Vec<Type>, Option<Rc<Type>>, Rc<[Moved]>)> = Vec::new();
+        let mut known: Vec<Storable> = Vec::new();
         // Nothing is stored at a lock itself. The data behind it is in `targets` too.
         for to in targets.iter().filter(|to| !to.through) {
             // The same goes for a pointer in a field of a struct, if the function can only change `to` through that field:
@@ -1566,10 +1566,14 @@ impl<'a> FnChecker<'a> {
             let only_way = ways.next().filter(|_| ways.next().is_none()).and_then(|(field, _)| *field);
             let holders = self.types_at_borrow(to);
             let limit = self.write_limit(to.target);
-            let same = known.iter().find(|(types, came_in, _)| *types == holders && *came_in == to.came_in);
-            let moved = same.map(|(.., moved)| Rc::clone(moved)).unwrap_or_else(|| {
+            let same = known.iter().find(|other| other.holders == holders && other.came_in == to.came_in);
+            let moved = same.map(|other| Rc::clone(&other.moved)).unwrap_or_else(|| {
                 let moved = self.what_can_move(param_ty, &movable, &are_direct, &holders, to.came_in.as_deref());
-                known.push((holders.clone(), to.came_in.clone(), Rc::clone(&moved)));
+                known.push(Storable {
+                    holders: holders.clone(),
+                    came_in: to.came_in.clone(),
+                    moved: Rc::clone(&moved),
+                });
                 moved
             });
             let to_is_led = movable.iter().all(|r| r.is_new || !same_but_for_deep(&r.borrow, to));

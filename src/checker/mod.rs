@@ -1164,6 +1164,13 @@ struct Moved {
     points_back: OnceCell<bool>,
 }
 
+/// What a call can store in data of the types `holders`. `came_in` is the type that the pointer to that data had.
+struct Storable {
+    holders: Vec<Type>,
+    came_in: Option<Rc<Type>>,
+    moved: Rc<[Moved]>,
+}
+
 /// An argument of a call, or the field `path` of it, that something in the call can borrow from.
 struct Source<'s> {
     param_ty: &'s Type,
