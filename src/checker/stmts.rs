@@ -22,7 +22,7 @@ impl<'a> FnChecker<'a> {
         }
         if self.return_type != Type::Void && !self.return_type.is_error() && !diverges {
             let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
-            let message = format!("`{}` does not return a value on every path", self.short_name);
+            let message = format!("{} does not return a value on every path", self.this_function());
             let found = Diagnostic::error(message, body.span)
                 .with_code("missing-return")
                 .with_label(result, format!("must return `{}`", self.return_type));
@@ -51,6 +51,7 @@ impl<'a> FnChecker<'a> {
                 loop_depth: None,
                 loop_stmts: None,
                 loop_cond: None,
+                is_closure: false,
             });
 
             if expect_value
@@ -112,16 +113,30 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The error for returning `info`, the value of `expr`, which borrows something of this function.
-    fn returned_borrow(&self, expr: &Expr, info: &ExprInfo) -> Diagnostic {
-        let name = &self.short_name;
+    pub(super) fn returned_borrow(&self, expr: &Expr, info: &ExprInfo) -> Diagnostic {
+        let name = self.this_function();
         if matches!(expr.kind, ExprKind::Format(_)) {
             return Diagnostic::error("cannot return formatted text as `&str`", expr.span)
                 .with_code("return-formatted")
-                .with_note(format!("formatted text creates a new owned `str` that is dropped when `{name}` returns"))
+                .with_note(format!("formatted text creates a new owned `str` that is dropped when {name} returns"))
                 .with_help("change the return type to `-> str`");
         }
+        if let ExprKind::Unary { op: UnaryOp::Ref, expr: part } = &expr.kind
+            && part.is_part()
+            && matches!(&info.ty, Type::Ref { inner, .. } if **inner == Type::StrView)
+        {
+            return extra_ref(&Type::StrView, false, expr.span);
+        }
         let copy = self.can_copy_out(&info.ty).then(|| "return an owned value with `.copy()`".to_string());
-        let Some(id) = self.short_lived_source(&info.borrowed_vars, 0) else {
+        let source = self.short_lived_source(&info.borrowed_vars, self.result_depth());
+        if source.is_none() && self.registry.holds_closure(&info.ty) {
+            let ty = info.ty.in_sum().as_closure().map_or("fn(int) -> int".to_string(), |(_, f)| f.to_string());
+            return Diagnostic::error("a closure can't be given back yet", expr.span)
+                .with_code("closure-place")
+                .with_note(format!("it is gone when {name} returns"))
+                .with_help(format!("give back a function with a name, with a type like `{ty}`"));
+        }
+        let Some(id) = source else {
             return Diagnostic::error("cannot return a borrow of a local variable", expr.span)
                 .with_code("return-local-borrow")
                 .with_some_help(copy);
@@ -135,7 +150,7 @@ impl<'a> FnChecker<'a> {
         });
         Diagnostic::error(format!("cannot return a borrow of local variable `{local}`"), expr.span)
             .with_code("return-local-borrow")
-            .with_label(self.vars[id].decl_span, format!("dropped when `{name}` returns"))
+            .with_label(self.vars[id].decl_span, format!("dropped when {name} returns"))
             .with_primary_label(format!("returns a borrow of `{local}`"))
             .with_some_help(owned.or(copy))
     }
@@ -182,6 +197,10 @@ impl<'a> FnChecker<'a> {
                             .with_code("text-in-view")
                             .with_note("formatted text creates a new owned `str`")
                             .with_help("remove the `&str` annotation so `let` owns the `str`")
+                    } else if closures::is_in(value) {
+                        closures::kept(value.span)
+                    } else if self.registry.holds_closure(&final_ty) {
+                        closures::kept_function(&final_ty, value.span)
                     } else if value.behind_ref().is_some_and(Expr::is_part) {
                         extra_ref(&Type::StrView, false, value.span)
                     } else {
@@ -206,36 +225,13 @@ impl<'a> FnChecker<'a> {
 
             StmtKind::Assign { target, op, value } => self.check_assign_stmt(target, *op, value, stmt.span),
 
-            StmtKind::Return(expr_opt) => {
-                if let Some(expr) = expr_opt {
-                    let expected = self.return_type.clone();
-                    let mut info = self.check_expr(expr, Some(&expected));
-                    if expected == Type::Void {
-                        self.reject_unhandled_fallible(&info.ty, expr);
-                        let found = self.returns_nothing(expr.span);
-                        self.report(found);
-                    } else {
-                        self.needs_value(&mut info, expr);
-                        let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
-                        self.check_type_for(&expected, &mut info, expr, Wanted::Return(result));
-                        self.consume_value(&info, expr.span);
-                        if info.value_depth > 0 {
-                            let found = self.returned_borrow(expr, &info);
-                            self.report(found);
-                        }
-                        self.check_result_sources(false, &info.borrowed_vars, expr.span);
-                        self.leave(0, &info.borrowed_vars, Way::Out, expr.span);
-                        return true;
-                    }
-                } else if self.return_type != Type::Void && !self.return_type.is_error() {
-                    let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
-                    let message = format!("missing return value: expected `{}`", self.return_type);
-                    let found = Diagnostic::error(message, stmt.span)
-                        .with_code("missing-return-value")
-                        .with_label(result, format!("expected `{}` here", self.return_type));
-                    self.report(found);
-                }
-                self.leave(0, &[], Way::Out, stmt.span);
+            StmtKind::Return(value) => {
+                self.check_return(value.as_ref(), stmt.span);
+                true
+            }
+
+            StmtKind::Expr { expr, has_semi: false } if self.is_result_of_closure(stmt) => {
+                self.check_return(Some(expr), stmt.span);
                 true
             }
 
@@ -249,10 +245,11 @@ impl<'a> FnChecker<'a> {
                 };
                 let mut info = self.check_expr(expr, Some(&err_ty));
                 self.needs_value(&mut info, expr);
+                self.closure_fails(&info.ty);
                 self.check_assignable_type(&err_ty, &mut info, expr.span);
                 self.consume_value(&info, expr.span);
-                if info.value_depth > 0 {
-                    let source = self.short_lived_source(&info.borrowed_vars, 0);
+                if info.value_depth > self.result_depth() {
+                    let source = self.short_lived_source(&info.borrowed_vars, self.result_depth());
                     let what = match source {
                         Some(id) => format!("local variable `{}`", self.vars[id].name),
                         None => "a local variable".to_string(),
@@ -260,13 +257,14 @@ impl<'a> FnChecker<'a> {
                     let mut found = Diagnostic::error(format!("cannot `fail` with a borrow of {what}"), expr.span)
                         .with_code("fail-borrows-local");
                     if let Some(id) = source {
-                        let label = format!("dropped when `{}` fails", self.short_name);
+                        let label = format!("dropped when {} fails", self.this_function());
                         found = found.with_label(self.vars[id].decl_span, label);
                     }
                     self.report(found);
                 }
                 self.check_result_sources(true, &info.borrowed_vars, expr.span);
-                self.leave(0, &info.borrowed_vars, Way::Out, expr.span);
+                self.note_given(info.value_depth, &info.borrowed_vars);
+                self.leave_with(&info.borrowed_vars, expr.span);
                 true
             }
 
@@ -280,8 +278,17 @@ impl<'a> FnChecker<'a> {
                 true
             }
 
+            StmtKind::Break | StmtKind::Continue if self.leaves_closure() => {
+                let jump = if matches!(stmt.kind, StmtKind::Break) { "break" } else { "continue" };
+                let found = Diagnostic::error(format!("`{jump}` can't leave a closure"), stmt.span)
+                    .with_code("outside-loop")
+                    .with_help("`return` ends one call of the closure");
+                self.report(found);
+                true
+            }
+
             StmtKind::Break => {
-                self.leave_round(false, stmt.span);
+                self.leave_round(false, &[], stmt.span);
                 if let Some(frame) = self.loop_frames.last_mut() {
                     frame.break_states.push(self.vars.clone());
                 } else {
@@ -291,7 +298,7 @@ impl<'a> FnChecker<'a> {
             }
 
             StmtKind::Continue => {
-                self.leave_round(true, stmt.span);
+                self.leave_round(true, &[], stmt.span);
                 if let Some(frame) = self.loop_frames.last_mut() {
                     frame.continue_states.push(self.vars.clone());
                 } else {
@@ -313,8 +320,11 @@ impl<'a> FnChecker<'a> {
             }
 
             StmtKind::Expr { expr, .. } => {
+                let around = self.statement.replace(expr.span);
                 let info = self.check_expr_with_mode(expr, None, false);
+                self.statement = around;
                 self.reject_unhandled_fallible(&info.ty, expr);
+                self.reject_lost_task(&info.ty, expr.span);
                 let gives_optional = match &self.return_type {
                     Type::Fallible { ok, .. } => matches!(**ok, Type::Optional(_)),
                     ty => matches!(ty, Type::Optional(_)),
@@ -327,6 +337,45 @@ impl<'a> FnChecker<'a> {
                 info.diverges
             }
         }
+    }
+
+    /// Checks a `return`, or the value at the end of a closure.
+    fn check_return(&mut self, value: Option<&'a Expr>, span: Span) {
+        let expected = self.return_type.clone();
+        let Some(expr) = value else {
+            if expected != Type::Void && !expected.is_error() {
+                let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
+                let found = Diagnostic::error(format!("missing return value: expected `{expected}`"), span)
+                    .with_code("missing-return-value")
+                    .with_label(result, format!("expected `{expected}` here"));
+                self.report(found);
+            }
+            self.leave_with(&[], span);
+            return;
+        };
+        let mut info = self.check_expr(expr, Some(&expected));
+        if info.diverges {
+            return;
+        }
+        if expected == Type::Void {
+            self.reject_unhandled_fallible(&info.ty, expr);
+            let found = self.returns_nothing(expr.span);
+            self.report(found);
+            self.leave_with(&[], span);
+            return;
+        }
+        self.needs_value(&mut info, expr);
+        self.closure_gives(&info.ty);
+        let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
+        self.check_type_for(&expected, &mut info, expr, Wanted::Return(result));
+        self.consume_value(&info, expr.span);
+        if info.value_depth > self.result_depth() {
+            let found = self.returned_borrow(expr, &info);
+            self.report(found);
+        }
+        self.check_result_sources(false, &info.borrowed_vars, expr.span);
+        self.note_given(info.value_depth, &info.borrowed_vars);
+        self.leave_with(&info.borrowed_vars, expr.span);
     }
 
     /// The error for an assignment to `target`, a part of a new value.
@@ -470,6 +519,13 @@ impl<'a> FnChecker<'a> {
             self.report(found);
         }
 
+        // A closure has a pointer to it, so it has to be there when the closure is made.
+        if let Some(root) = place.root
+            && self.is_outside(root)
+        {
+            self.check_still_there(root, &place.fields, target.span);
+        }
+
         // Check target isn't currently borrowed.
         // Rule 7: reassigning a `&mut` variable (`cur = next`) ignores `from_mut_reborrow` locks,
         // because pointers made from `cur`'s old value already hold the underlying target locks directly.
@@ -479,6 +535,7 @@ impl<'a> FnChecker<'a> {
 
         if op == AssignOp::Assign && place.kind == PlaceKind::DirectVar {
             if let Some(root) = place.root {
+                self.note_place(&place, true, target.span);
                 self.check_not_pinned(root, target.span);
                 self.check_not_locked_path(
                     root,
@@ -642,6 +699,7 @@ impl<'a> FnChecker<'a> {
             loop_depth: Some(loop_depth),
             loop_stmts: Some(&body.stmts),
             loop_cond: Some(cond),
+            is_closure: false,
         });
 
         let mut last_end_state = entry_snap.clone();
@@ -763,6 +821,7 @@ impl<'a> FnChecker<'a> {
             loop_depth: Some(loop_depth),
             loop_stmts: Some(&body.stmts),
             loop_cond: None,
+            is_closure: false,
         });
         self.skip_spans.extend([iter.span, body.span]);
 
@@ -790,6 +849,7 @@ impl<'a> FnChecker<'a> {
                     loop_depth: None,
                     loop_stmts: None,
                     loop_cond: None,
+                    is_closure: false,
                 });
                 if self.check_stmt(s) {
                     body_div = true;
@@ -1151,6 +1211,17 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Reports a value that is thrown away, if it is or has a task that can fail. Nobody could ever see its error.
+    fn reject_lost_task(&mut self, ty: &Type, span: Span) {
+        if let Some(err) = self.registry.error_of_task_in(ty) {
+            let found = Diagnostic::error("nobody would see the error of this task", span)
+                .with_code("lost-task-error")
+                .with_note(format!("the task can fail with `{err}`, and only `wait()` gives that to somebody"))
+                .with_help("keep the task and write `try task.wait()`, or handle the error inside of the task");
+            self.report(found);
+        }
+    }
+
     /// Reports an expression that gives no value to use: its error wasn't handled, or it calls a
     /// function that returns nothing.
     pub(super) fn needs_value(&mut self, info: &mut ExprInfo, expr: &Expr) {
@@ -1227,6 +1298,7 @@ impl<'a> FnChecker<'a> {
         wanted: Wanted,
     ) -> Type {
         if is_assignable(self.registry, expected, &actual.ty) {
+            self.becomes_closure(expected, actual, span);
             return expected.clone();
         }
         let after = ExprInfo {
@@ -1243,8 +1315,8 @@ impl<'a> FnChecker<'a> {
     /// wanted there, if that is known.
     pub(super) fn merge_branch_expr_infos(
         &mut self,
-        a: ExprInfo,
-        b: ExprInfo,
+        mut a: ExprInfo,
+        mut b: ExprInfo,
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
@@ -1290,6 +1362,9 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         };
 
+        for branch in [&mut a, &mut b] {
+            self.becomes_closure(&ty, branch, span);
+        }
         let mut borrows = a.borrowed_vars;
         borrows.extend(b.borrowed_vars);
         ExprInfo {
@@ -1302,6 +1377,7 @@ impl<'a> FnChecker<'a> {
             place: None,
             diverges: false,
             beyond_depth: None,
+            gives: None,
             temp: None,
         }
     }
@@ -1427,7 +1503,7 @@ pub(super) fn is_assignable(registry: &TypeRegistry, expected: &Type, actual: &T
         (Type::CPtr { mutable: false, inner }, Type::CPtr { inner: actual, .. }) => inner == actual,
         (Type::Optional(inner), Type::CPtr { .. }) => is_assignable(registry, inner, actual),
         (Type::Optional(inner), act) if **inner == *act => true,
-        (Type::Ref { mutable: false, inner }, Type::Ref { inner: actual, .. }) => match (&**inner, &**actual) {
+        (Type::Ref { mutable: false, inner }, Type::Ref { inner: actual, .. }) if inner.as_fn().is_none() => match (&**inner, &**actual) {
             // All of a fixed array, as a `&[T]`.
             (Type::List(item), Type::Array(of, _)) => item == of,
             _ => inner == actual,
@@ -1435,7 +1511,21 @@ pub(super) fn is_assignable(registry: &TypeRegistry, expected: &Type, actual: &T
         (Type::Optional(inner), Type::Ref { .. }) if matches!(**inner, Type::Ref { mutable: false, .. }) => {
             is_assignable(registry, inner, actual)
         }
+        (Type::Optional(inner), Type::Ref { .. } | Type::Fn(_)) if inner.as_closure().is_some() => {
+            is_assignable(registry, inner, actual)
+        }
         (Type::StrView, Type::Ref { inner, .. }) => **inner == Type::Str,
+        (Type::Ref { mutable, inner }, Type::Ref { mutable: from, inner: actual }) => match (&**inner, &**actual) {
+            // A closure that changes something can't be copied, so it is no `&fn`. Behind any other pointer, there is a
+            // variable with a function.
+            (Type::Fn(expected), Type::Fn(actual)) if expected.is_closure => {
+                (*mutable || !*from || !actual.is_closure) && registry.fn_fits(expected, actual)
+            }
+            _ => !*mutable && inner == actual,
+        },
+        (Type::Ref { inner, .. }, Type::Fn(actual)) => {
+            matches!(&**inner, Type::Fn(expected) if expected.is_closure && registry.fn_fits(expected, actual))
+        }
         (Type::Fn(expected), Type::Fn(actual)) => registry.fn_fits(expected, actual),
         (Type::Optional(inner), Type::Fn(actual)) => {
             matches!(&**inner, Type::Fn(expected) if registry.fn_fits(expected, actual))

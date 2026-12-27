@@ -1011,7 +1011,7 @@ impl Names<'_> {
             | TypeKind::Array { elem: inner, .. }
             | TypeKind::Ref { inner, .. }
             | TypeKind::Optional(inner) => return self.check_shown(inner, place),
-            TypeKind::Map(k, v) => {
+            TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => {
                 self.check_shown(k, place);
                 return self.check_shown(v, place);
             }
@@ -1101,7 +1101,7 @@ impl Names<'_> {
             | TypeKind::Ref { inner, .. }
             | TypeKind::CPtr { inner, .. }
             | TypeKind::Optional(inner) => self.type_expr(inner),
-            TypeKind::Map(k, v) => {
+            TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => {
                 self.type_expr(k);
                 self.type_expr(v);
             }
@@ -1310,6 +1310,11 @@ impl Names<'_> {
                 self.block_with(block, binding.as_slice());
             }
             ExprKind::Block(block) => self.block(block),
+            ExprKind::Closure(closure) => {
+                closure.params.iter_mut().filter_map(|p| p.ty.as_mut()).for_each(|ty| self.type_expr(ty));
+                let params: Vec<Ident> = closure.params.iter().map(|p| p.name.clone()).collect();
+                self.block_with(&mut closure.body, &params);
+            }
         }
         if matches!(expr.kind, ExprKind::TypeArgs { .. }) {
             drop_brackets(expr);

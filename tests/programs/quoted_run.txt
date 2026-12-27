@@ -397,10 +397,10 @@ fn main() {
     let mut cities = ["key": str("a value that is long enough")]
     cities["key"] = cities["key"][2..]
     cities["other"] = &cities["key"]
-    print(cities)
+    print(cities.len(), cities["key"], cities["other"])
 }
 //> me that is long enough for the heap "e th" 22 first tag, which is quite long the first tag, which is quite long
-//> {"key": "value that is long enough", "other": "value that is long enough"}
+//> 2 value that is long enough value that is long enough
 
 === views in branches
 fn made(n: int) -> str { return f"m{n}" }
@@ -472,3 +472,91 @@ fn main() {
 //> b false a
 //> none true y
 //> c b nothing unknown 36
+
+=== in closures
+struct User { name: str, tags: [str] }
+
+fn conv(xs: &[str], f: &mut fn(&str) -> str) -> [str] {
+    let mut out: [str] = []
+    for x in xs { out.push(f(x)) }
+    return out
+}
+
+fn give(f: &mut fn(str, int)) {
+    for i in 0..3 { f(f"a text that is long enough for the heap {i}", i) }
+}
+
+fn pick(f: &fn() -> str) -> str { return f() }
+
+fn twice(f: &fn(str) -> str, text: &str) -> str { return f(f(text)) }
+
+fn count(xs: &[str], f: &mut fn(&str) -> str? fails str) -> int fails str {
+    let mut n = 0
+    for x in xs { if (try f(x)).is_some() { n += 1 } }
+    return n
+}
+
+fn first(xs: &[str]) -> &str {
+    // The closure gives a `str`, although this function gives a `&str`.
+    let all = conv(xs, |x| { return x })
+    print(all.len())
+    return &xs[0]
+}
+
+fn main() {
+    let xs = [str("one text that is long enough"), str("two, which is long enough too")]
+    let word: &str = "outside"
+    let mut own = str("own text that is long enough for the heap")
+    print(conv(&xs, |x| x))
+    print(conv(&xs, |x| x.starts_with("one") ? word : "short"))
+    print(conv(&xs, |x| if x.starts_with("two") { x } else { &own }))
+    // The variable outside changes in the same call that copies it.
+    print(conv(&xs, |x| {
+        own = x
+        return &own
+    }))
+    print(conv(&xs, |_| {
+        own = own[1..]
+        own[2..]
+    }))
+    let mut user = User(
+        name: "a name that is long enough",
+        tags: ["a tag that is long enough for the heap"],
+    )
+    give(|text, i| {
+        user.tags.push(&user.tags[0])
+        user.tags[0] = text[i as usize..]
+        if i == 1 { user.name = &text }
+        if i == 2 { user.tags.push(text) }
+    })
+    print(user.name, user.tags)
+    print(pick(|| &user.name), pick(|| user.name[2..6]), pick(|| pick(|| word)))
+    print(
+        twice(|t| t[1..], word),
+        twice(
+            |t| {
+                let u: &str = t.trim()
+                u
+            },
+            "  y ",
+        ),
+    )
+    let mut last: str? = none
+    let found = count(&xs, |x| {
+        let before = last.is_some()
+        last = x
+        if x.len() == 0 { fail "empty" }
+        return before ? x : none
+    }) else 9
+    print(found, last, first(&xs))
+}
+//> ["one text that is long enough", "two, which is long enough too"]
+//> ["outside", "short"]
+//> ["own text that is long enough for the heap", "two, which is long enough too"]
+//> ["one text that is long enough", "two, which is long enough too"]
+//> [", which is long enough too", " which is long enough too"]
+//> a text that is long enough for the heap 1 ["text that is long enough for the heap 2", "a tag that is long enough for the heap", "a text that is long enough for the heap 0", " text that is long enough for the heap 1", "a text that is long enough for the heap 2"]
+//> a text that is long enough for the heap 1 text outside
+//> tside y
+//> 2
+//> 1 "two, which is long enough too" one text that is long enough

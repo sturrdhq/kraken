@@ -88,6 +88,31 @@ pub struct IrFunction {
     pub locals: Vec<IrLocal>,
     pub blocks: Vec<IrBlock>,
     pub loop_regions: Vec<IrLoopRegion>,
+    /// Set if this is the body of a closure.
+    pub closure: Option<IrClosure>,
+    /// True if it belongs to the function after it: a closure, or a version of a function for a closure. The C compiler
+    /// can only merge them if they are in the same file.
+    pub with_next: bool,
+}
+
+/// What the function of a closure gets besides its parameters.
+#[derive(Debug, Clone)]
+pub struct IrClosure {
+    pub ty: FnType,
+    /// The variables outside that it uses. Each is a local here, but it lives in the function around it. The closure
+    /// only has a pointer to it.
+    pub captured: Vec<LocalId>,
+}
+
+impl IrFunction {
+    pub fn captured(&self) -> &[LocalId] {
+        self.closure.as_ref().map_or(&[], |closure| &closure.captured)
+    }
+
+    /// The locals that have a value when the function starts.
+    pub fn given(&self) -> impl Iterator<Item = LocalId> + '_ {
+        self.params.iter().map(|(id, _, _)| *id).chain(self.captured().iter().copied())
+    }
 }
 
 /// Whether a text is going to be printed. Then it is written out and emptied whenever it is long, so that a large value
@@ -269,14 +294,22 @@ const SHOWN: &str = "std/traits::shown";
 pub enum IrCallee {
     /// A declared function, by its full name.
     Function(String),
-    /// A function value.
+    /// A function value, or a closure.
     Value(LocalId),
+    /// The closure in this local, where it is known which function that is.
+    Closure { function: String, closure: LocalId },
     /// A function of text that is written in C.
     Text(TextOp),
 }
 
 #[derive(Debug, Clone)]
 pub enum IrInst {
+    /// `|x| x + n`: a pointer to a new closure. `captured` are pointers to the variables that `function` uses.
+    MakeClosure {
+        dst: LocalId,
+        function: String,
+        captured: Vec<LocalId>,
+    },
     Const {
         dst: LocalId,
         value: IrConst,
@@ -763,6 +796,7 @@ pub enum IrInst {
         dst: Option<LocalId>,
         callee: IrCallee,
         args: Vec<LocalId>,
+        at: Span,
     },
     Print {
         args: Vec<(LocalId, Type)>,
@@ -907,6 +941,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
                     let synth = t.as_fn(idx);
                     let mut lowerer = FnLowerer::new(registry, &synth);
                     lowerer.lower_fn(&synth);
+                    functions.append(&mut lowerer.closures);
                     tests.push(IrTest {
                         name: t.name.name.clone(),
                         func: lowerer.finish(),
@@ -922,6 +957,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
                 lowerer.start_text();
             }
             lowerer.lower_fn(f);
+            functions.append(&mut lowerer.closures);
             functions.push(lowerer.finish());
             if shows {
                 functions.extend(FnLowerer::lower_show(registry, f));
@@ -1194,6 +1230,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     }
                     IrInst::MakeStruct { dst, fields, .. }
                     | IrInst::MakeEnum { dst, fields, .. }
+                    | IrInst::MakeClosure { dst, captured: fields, .. }
                     | IrInst::ListInit {
                         dst,
                         elems: fields,
@@ -1321,8 +1358,8 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                             check_local(*flag, "drop_flag", &mut errors);
                         }
                     }
-                    IrInst::Call { dst, args, callee } => {
-                        if let IrCallee::Value(f) = callee {
+                    IrInst::Call { dst, args, callee, .. } => {
+                        if let IrCallee::Value(f) | IrCallee::Closure { closure: f, .. } = callee {
                             check_local(*f, "callee", &mut errors);
                         }
                         if let Some(d) = dst {
@@ -1545,6 +1582,10 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::UnwrapOk { dst, res, .. } => format!("%{dst} = unwrap_ok %{res}"),
         IrInst::UnwrapErr { dst, res, .. } => format!("%{dst} = unwrap_err %{res}"),
         IrInst::ListNew { dst, elem_ty } => format!("%{dst} = list_new<{elem_ty}>()"),
+        IrInst::MakeClosure { dst, function, captured } => {
+            let captured: Vec<String> = captured.iter().map(|id| format!("%{id}")).collect();
+            format!("%{dst} = closure `{function}`({})", captured.join(", "))
+        }
         IrInst::ListConst {
             dst,
             elem_ty,
@@ -1741,11 +1782,13 @@ fn fmt_inst(inst: &IrInst) -> String {
             dst,
             callee,
             args,
+            ..
         } => {
             let parts: Vec<String> = args.iter().map(|a| format!("%{a}")).collect();
             let callee = match callee {
                 IrCallee::Function(name) => name.clone(),
                 IrCallee::Value(f) => format!("%{f}"),
+                IrCallee::Closure { function, closure } => format!("%{closure} `{function}`"),
                 IrCallee::Text(op) => op.sig().name,
             };
             match dst {
@@ -1965,6 +2008,11 @@ struct FnLowerer<'a> {
     adds_directly: bool,
     /// Recorded innermost loop regions for loop-preheader data-pointer hoisting in codegen.
     loop_regions: Vec<IrLoopRegion>,
+    /// Set in the body of a closure.
+    closure: Option<IrClosure>,
+    /// The functions of the closures in this function, and how many there are directly in it.
+    closures: Vec<IrFunction>,
+    closure_count: usize,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -1982,13 +2030,45 @@ impl<'a> FnLowerer<'a> {
             span: decl.span,
             places: SigPlaces::default(),
         });
+        let mut lowerer = Self::empty(registry, decl.key(), sig.name.clone(), &sig.return_type, &sig.error_type);
+
+        for (pname, pty, _) in &sig.params {
+            let id = lowerer.new_local(pname, pty.clone());
+            lowerer.params.push((id, pname.clone(), pty.clone()));
+            let drop_flag = if decl.is_auto {
+                lowerer.closing_self = Some(id);
+                let flag = lowerer.new_local("_open", Type::Bool);
+                lowerer.emit(IrInst::SetFlag { flag, active: true });
+                lowerer.scopes[0].drops.push((id, Some(flag)));
+                None
+            } else {
+                lowerer.closes_param(pname, id)
+            };
+            lowerer.scopes[0].vars.insert(pname.clone(), (id, drop_flag));
+        }
+        lowerer
+    }
+
+    /// The flag that says whether a parameter still has to be freed, if it ever has to.
+    fn closes_param(&mut self, name: &str, id: LocalId) -> Option<LocalId> {
+        let ty = self.locals[id].ty.clone();
+        self.needs_drop(&ty).then(|| {
+            let flag = self.new_local(format!("_drop_{name}"), Type::Bool);
+            self.emit(IrInst::SetFlag { flag, active: true });
+            self.scopes[0].drops.push((id, Some(flag)));
+            flag
+        })
+    }
+
+    /// A function without parameters or code.
+    fn empty(registry: &'a TypeRegistry, key: String, name: String, returns: &Type, fails: &Option<Type>) -> Self {
         let mut lowerer = Self {
             registry,
-            key: decl.key(),
-            name: sig.name.clone(),
+            key,
+            name,
             params: Vec::new(),
-            return_type: sig.return_type.clone(),
-            error_type: sig.error_type.clone(),
+            return_type: returns.clone(),
+            error_type: fails.clone(),
             locals: Vec::new(),
             blocks: Vec::new(),
             cur_bb: 0,
@@ -2006,41 +2086,21 @@ impl<'a> FnLowerer<'a> {
             shown: None,
             adds_directly: false,
             loop_regions: Vec::new(),
+            closure: None,
+            closures: Vec::new(),
+            closure_count: 0,
         };
 
         let entry = lowerer.new_block();
         lowerer.cur_bb = entry;
 
-        let mut root_scope = LowerScope {
+        let root_scope = LowerScope {
             vars: HashMap::new(),
             drops: Vec::new(),
             safe_indices: Vec::new(),
             len_aliases: HashMap::new(),
             parts: HashMap::new(),
         };
-
-        for (pname, pty, _) in &sig.params {
-            let id = lowerer.new_local(pname, pty.clone());
-            lowerer.params.push((id, pname.clone(), pty.clone()));
-            let drop_flag = if decl.is_auto {
-                lowerer.closing_self = Some(id);
-                let flag = lowerer.new_local("_open", Type::Bool);
-                lowerer.emit(IrInst::SetFlag { flag, active: true });
-                root_scope.drops.push((id, Some(flag)));
-                None
-            } else if lowerer.needs_drop(pty) {
-                let fl = lowerer.new_local(format!("_drop_{pname}"), Type::Bool);
-                lowerer.emit(IrInst::SetFlag {
-                    flag: fl,
-                    active: true,
-                });
-                root_scope.drops.push((id, Some(fl)));
-                Some(fl)
-            } else {
-                None
-            };
-            root_scope.vars.insert(pname.clone(), (id, drop_flag));
-        }
 
         lowerer.scopes.push(root_scope);
         lowerer
@@ -2157,6 +2217,8 @@ impl<'a> FnLowerer<'a> {
             locals: self.locals,
             blocks: self.blocks,
             loop_regions: self.loop_regions,
+            with_next: self.closure.is_some(),
+            closure: self.closure,
         };
         reassociate_loop_carried_minmax(&mut f);
         f
@@ -2421,7 +2483,11 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_fn(&mut self, decl: &FnDecl) {
-        self.lower_block_stmts(&decl.body, None, false);
+        self.lower_body(&decl.body);
+    }
+
+    fn lower_body(&mut self, body: &Block) {
+        self.lower_block_stmts(body, None, false);
         if !self.terminated {
             self.emit_cleanups_down_to(0);
             if self.error_type.is_some() && self.return_type == Type::Void {
@@ -4000,7 +4066,7 @@ impl<'a> FnLowerer<'a> {
         let insts = &mut self.blocks[self.cur_bb].insts;
         let at = insts.len().checked_sub(2)?;
         let (dst, text, separator) = match &insts[at] {
-            IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::Split), args } => (*dst, args[0], Some(args[1])),
+            IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::Split), args, .. } => (*dst, args[0], Some(args[1])),
             IrInst::StrLines { dst, s, .. } => (*dst, *s, None),
             _ => return None,
         };
@@ -4324,6 +4390,8 @@ impl<'a> FnLowerer<'a> {
                 }
             }
 
+            ExprKind::Closure(closure) => self.lower_closure(closure, expected?.in_sum()),
+
             ExprKind::List(elems) => self.lower_list_literal(elems, expected),
             ExprKind::ArrayRepeat { value, len } => self.lower_array_repeat(value, len.checked(), expected),
             ExprKind::Map(entries) => self.lower_map_literal(entries, expected),
@@ -4383,6 +4451,16 @@ impl<'a> FnLowerer<'a> {
                 if t_term && e_term {
                     self.switch_to(merge_bb);
                     self.terminate(IrTerm::Unreachable);
+                    return None;
+                }
+
+                // Two calls without a result.
+                if t_val.is_none() && e_val.is_none() {
+                    for (end, _) in [(t_end_bb, t_term), (e_end_bb, e_term)].iter().filter(|(_, term)| !term) {
+                        self.switch_to(*end);
+                        self.terminate(IrTerm::Jump(merge_bb));
+                    }
+                    self.switch_to(merge_bb);
                     return None;
                 }
 
@@ -5859,7 +5937,9 @@ impl<'a> FnLowerer<'a> {
         if let Some(f) = known.and_then(Type::as_fn) {
             let sig = f.to_sig("");
             let mut value = self.lower_expr(callee, None)?;
-            while let Type::Ref { inner, .. } = &self.locals[value].ty {
+            while let ty @ Type::Ref { inner, .. } = &self.locals[value].ty
+                && ty.as_closure().is_none()
+            {
                 let behind = self.new_local("_deref", (**inner).clone());
                 self.emit(IrInst::LoadPlace {
                     dst: behind,
@@ -5867,7 +5947,7 @@ impl<'a> FnLowerer<'a> {
                 });
                 value = behind;
             }
-            return self.lower_call_of(IrCallee::Value(value), &sig, None, args);
+            return self.lower_call_of(IrCallee::Value(value), &sig, None, args, callee.span);
         }
 
         // 1. Enum variant constructor `Shape.Circle(3.0)`
@@ -5907,7 +5987,7 @@ impl<'a> FnLowerer<'a> {
                 .get(&format!("{tname}.{}", field.name))
                 .cloned()
         {
-            return self.lower_user_call(&sig, None, args);
+            return self.lower_user_call(&sig, None, args, callee.span);
         }
 
         // 3. `char.from(n)` and `str.from_utf8(bytes)`
@@ -5916,7 +5996,7 @@ impl<'a> FnLowerer<'a> {
             && let Some(op) = TextOp::of_type(name)
             && self.lookup_var(name).is_none()
         {
-            return self.lower_text_op(op, None, args);
+            return self.lower_text_op(op, None, args, callee.span);
         }
 
         // 4. Method call `receiver.method(args...)`
@@ -6029,7 +6109,7 @@ impl<'a> FnLowerer<'a> {
             if self.registry.c_functions.contains(fname) {
                 return self.lower_c_call(&sig, args, callee.span);
             }
-            return self.lower_user_call(&sig, None, args);
+            return self.lower_user_call(&sig, None, args, callee.span);
         }
 
         if fname == "assert" {
@@ -6086,8 +6166,9 @@ impl<'a> FnLowerer<'a> {
         sig: &FnSig,
         receiver: Option<LocalId>,
         args: &[CallArg],
+        at: Span,
     ) -> Option<LocalId> {
-        self.lower_call_of(IrCallee::Function(sig.name.clone()), sig, receiver, args)
+        self.lower_call_of(IrCallee::Function(sig.name.clone()), sig, receiver, args, at)
     }
 
     fn lower_call_of(
@@ -6096,6 +6177,7 @@ impl<'a> FnLowerer<'a> {
         sig: &FnSig,
         receiver: Option<LocalId>,
         args: &[CallArg],
+        at: Span,
     ) -> Option<LocalId> {
         let self_count = usize::from(receiver.is_some());
         let mut call_args: Vec<LocalId> = receiver.into_iter().collect();
@@ -6123,6 +6205,7 @@ impl<'a> FnLowerer<'a> {
             dst,
             callee,
             args: call_args,
+            at,
         });
         if let Some(d) = dst {
             self.register_temp(d);
@@ -6148,19 +6231,19 @@ impl<'a> FnLowerer<'a> {
         let callee = IrCallee::Function(sig.name.clone());
         let pointer = match &sig.return_type {
             Type::Void => {
-                self.emit(IrInst::Call { dst: None, callee, args });
+                self.emit(IrInst::Call { dst: None, callee, args, at });
                 return None;
             }
             pointer @ Type::CPtr { .. } => pointer.clone(),
             ty => {
                 let dst = self.new_local("_c", ty.clone());
-                self.emit(IrInst::Call { dst: Some(dst), callee, args });
+                self.emit(IrInst::Call { dst: Some(dst), callee, args, at });
                 return Some(dst);
             }
         };
         let opt_ty = Type::Optional(Box::new(pointer.clone()));
         let given = self.new_local("_c", opt_ty.clone());
-        self.emit(IrInst::Call { dst: Some(given), callee, args });
+        self.emit(IrInst::Call { dst: Some(given), callee, args, at });
         let cond = self.new_local("_c_some", Type::Bool);
         self.emit(IrInst::IsSome { dst: cond, opt: given, opt_ty: opt_ty.clone() });
         let (some_bb, none_bb) = (self.new_block(), self.new_block());
@@ -6184,6 +6267,110 @@ impl<'a> FnLowerer<'a> {
             value: IrConst::Function(name.to_string()),
         });
         Some(dst)
+    }
+
+    /// Starts the function of a closure of the type `f` in this function. `of` is ` of double` if it only calls that.
+    fn new_closure(&mut self, f: &FnType, of: &str) -> Self {
+        self.closure_count += 1;
+        let name = format!("closure {}{of} in {}", self.closure_count, self.name);
+        let mut lowerer = Self::empty(self.registry, self.key.clone(), name, &f.return_type, &f.error_type);
+        lowerer.closure = Some(IrClosure { ty: f.clone(), captured: Vec::new() });
+        lowerer
+    }
+
+    /// Ends the function of a closure, and makes the closure. `captured` are the variables here that it uses.
+    fn make_closure(&mut self, mut lowerer: Self, captured: &[LocalId], ty: Type) -> LocalId {
+        let can_change = matches!(ty, Type::Ref { mutable: true, .. });
+        let mut pointers = Vec::new();
+        for &id in captured {
+            // Always a `&mut`, because a `&` to a list or a text is no plain pointer.
+            let dst = self.new_local("_outside", Type::make_ref(true, self.locals[id].ty.clone()));
+            self.emit(IrInst::AddrOf { dst, place: IrPlace::Local(id), mutable: can_change });
+            pointers.push(dst);
+        }
+        let dst = self.new_local("_closure", ty);
+        self.emit(IrInst::MakeClosure { dst, function: lowerer.name.clone(), captured: pointers });
+        self.closures.append(&mut lowerer.closures);
+        self.closures.push(lowerer.finish());
+        dst
+    }
+
+    /// Lowers `|x| x + n`. Its body becomes a function of its own.
+    fn lower_closure(&mut self, closure: &Closure, ty: &Type) -> Option<LocalId> {
+        let (_, f) = ty.as_closure()?;
+        let mut inside = self.new_closure(f, "");
+        let mut names: Vec<&str> = Vec::new();
+        in_block(&closure.body, &mut |node| match node {
+            Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) if !names.contains(&&**name) => names.push(name),
+            _ => {}
+        });
+        let mut captured = Vec::new();
+        for name in names {
+            // The variables that it declares itself can have the same name. Then this one just stays unused.
+            let Some((id, _)) = self.lookup_var(name) else { continue };
+            if closure.params.iter().any(|p| p.name.name == *name) {
+                continue;
+            }
+            let local = inside.new_local(name, self.locals[id].ty.clone());
+            inside.scopes[0].vars.insert(name.to_string(), (local, None));
+            inside.closure.as_mut()?.captured.push(local);
+            captured.push(id);
+        }
+        for (param, ty) in closure.params.iter().zip(&f.params) {
+            let name = &param.name.name;
+            let id = inside.new_local(name, ty.clone());
+            inside.params.push((id, name.clone(), ty.clone()));
+            let flag = inside.closes_param(name, id);
+            inside.scopes[0].vars.insert(name.clone(), (id, flag));
+        }
+        inside.lower_closure_body(&closure.body);
+        Some(self.make_closure(inside, &captured, ty.clone()))
+    }
+
+    /// The value at the end of the body is what the closure gives.
+    fn lower_closure_body(&mut self, body: &Block) {
+        let mut body = body.clone();
+        if self.return_type != Type::Void
+            && let Some(last) = body.stmts.last_mut()
+            && let StmtKind::Expr { expr, has_semi: false } = &last.kind
+        {
+            last.kind = StmtKind::Return(Some(expr.clone()));
+        }
+        self.lower_body(&body);
+    }
+
+    /// Makes a closure that only calls `function`, which is a function value or a pointer to one.
+    fn closure_from_function(&mut self, function: LocalId, f: &FnType) -> LocalId {
+        let mut function = function;
+        while let Type::Ref { inner, .. } = &self.locals[function].ty {
+            let dst = self.new_local("_deref", (**inner).clone());
+            self.emit(IrInst::LoadPlace { dst, place: IrPlace::Deref(function) });
+            function = dst;
+        }
+        let known = match self.blocks[self.cur_bb].insts.last() {
+            Some(IrInst::Const { dst, value: IrConst::Function(name) }) if *dst == function => Some(name.clone()),
+            _ => None,
+        };
+        let mut inside = self.new_closure(f, &format!(" of {}", known.as_deref().unwrap_or("a function")));
+        let (callee, captured) = match known {
+            Some(name) => (IrCallee::Function(name), Vec::new()),
+            None => {
+                let local = inside.new_local("_fn", self.locals[function].ty.clone());
+                inside.closure.as_mut().unwrap().captured.push(local);
+                (IrCallee::Value(local), vec![function])
+            }
+        };
+        let mut args = Vec::new();
+        for (i, ty) in f.params.iter().enumerate() {
+            let id = inside.new_local(format!("_arg{i}"), ty.clone());
+            inside.params.push((id, format!("_arg{i}"), ty.clone()));
+            args.push(id);
+        }
+        let result = inside.fn_result_type();
+        let dst = (result != Type::Void).then(|| inside.new_local("_call", result));
+        inside.emit(IrInst::Call { dst, callee, args, at: Span::default() });
+        inside.terminate(IrTerm::Return(dst));
+        self.make_closure(inside, &captured, Type::make_ref(false, Type::Fn(Box::new(f.clone()))))
     }
 
     fn lower_method_call(
@@ -6226,7 +6413,7 @@ impl<'a> FnLowerer<'a> {
             let (place, ty, _) = self.lower_place_with_ty(object)?;
             let sig = self.registry.method(&ty, &method.name).cloned()?;
             let receiver = self.lower_receiver(&sig, object, place, ty)?;
-            return self.lower_user_call(&sig, Some(receiver), args);
+            return self.lower_user_call(&sig, Some(receiver), args, method.span);
         }
         // `text.split(",")`
         if let Some(op) = TextOp::method(&method.name)
@@ -6234,7 +6421,7 @@ impl<'a> FnLowerer<'a> {
         {
             let (place, ty, _) = self.lower_place_with_ty(object)?;
             let text = self.lower_text(op.changes(), place, ty);
-            return self.lower_text_op(op, Some(text), args);
+            return self.lower_text_op(op, Some(text), args, method.span);
         }
         if (!is_place_expr(object) || self.is_value_of_type(object)) && self.may_be_a_call(&method.name) {
             let value = self.lower_expr(object, None)?;
@@ -6243,11 +6430,11 @@ impl<'a> FnLowerer<'a> {
                 && ty.behind_pointers().is_text()
             {
                 let text = self.lower_text(op.changes(), IrPlace::Local(value), ty);
-                return self.lower_text_op(op, Some(text), args);
+                return self.lower_text_op(op, Some(text), args, method.span);
             }
             if let Some(sig) = self.registry.method(&ty, &method.name).cloned() {
                 let receiver = self.lower_receiver(&sig, object, IrPlace::Local(value), ty)?;
-                return self.lower_user_call(&sig, Some(receiver), args);
+                return self.lower_user_call(&sig, Some(receiver), args, method.span);
             }
             return self.lower_builtin_method(object, Some(value), method, args);
         }
@@ -6271,7 +6458,7 @@ impl<'a> FnLowerer<'a> {
         TextOp::method(name).is_some() || self.registry.has_method_named(name)
     }
 
-    fn lower_text_op(&mut self, op: TextOp, text: Option<LocalId>, args: &[CallArg]) -> Option<LocalId> {
+    fn lower_text_op(&mut self, op: TextOp, text: Option<LocalId>, args: &[CallArg], at: Span) -> Option<LocalId> {
         // `out.push_str(f"{x}")` needs no text of its own for `f"{x}"`.
         if let (TextOp::PushStr, Some(out), [CallArg { value, .. }]) = (op, text, args)
             && let ExprKind::Format(parts) = &value.kind
@@ -6282,14 +6469,14 @@ impl<'a> FnLowerer<'a> {
                 let made = self.lower_steps(parts, Printed::No);
                 let view = self.new_local("_sview", Type::StrView);
                 self.emit(IrInst::StrAsView { dst: view, str_val: made, is_ref: false });
-                self.emit(IrInst::Call { dst: None, callee: IrCallee::Text(op), args: vec![out, view] });
+                self.emit(IrInst::Call { dst: None, callee: IrCallee::Text(op), args: vec![out, view], at });
                 self.drop_temp_now(made);
                 return None;
             }
             self.emit(IrInst::AddFormat { text: out, parts, printed: Printed::No });
             return None;
         }
-        self.lower_call_of(IrCallee::Text(op), &op.sig(), text, args)
+        self.lower_call_of(IrCallee::Text(op), &op.sig(), text, args, at)
     }
 
     /// The text at `place` or behind its pointers, as a `&str`, or as a `&mut str` for something that `changes` it.
@@ -8514,6 +8701,16 @@ impl<'a> FnLowerer<'a> {
             }
             return val;
         }
+        let is_new = actual != *expected.in_sum() && actual.as_fn().is_some();
+        if let Some((_, wanted)) = expected.in_sum().as_closure().filter(|_| is_new) {
+            let made = match actual.as_closure() {
+                Some(_) => val,
+                None => self.closure_from_function(val, wanted),
+            };
+            let dst = self.new_local("_closure", expected.in_sum().clone());
+            self.emit(IrInst::CopyLocal { dst, src: made });
+            return self.coerce_if_needed(dst, expected);
+        }
         // A function that borrows less than its new type says.
         if let Type::Fn(_) = &actual {
             let wanted = match expected {
@@ -8829,6 +9026,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
             .iter()
             .any(|(k, v)| expr_may_mutate_var(k, var_name) || expr_may_mutate_var(v, var_name)),
         ExprKind::Block(b) => block_may_mutate_var(b, var_name),
+        ExprKind::Closure(closure) => block_may_mutate_var(&closure.body, var_name),
     }
 }
 
@@ -8954,6 +9152,7 @@ fn expr_has_loops(expr: &Expr) -> bool {
         ExprKind::List(xs) => xs.iter().any(expr_has_loops),
         ExprKind::Map(es) => es.iter().any(|(k, v)| expr_has_loops(k) || expr_has_loops(v)),
         ExprKind::Block(b) => block_has_loops(b),
+        ExprKind::Closure(closure) => block_has_loops(&closure.body),
     }
 }
 
@@ -9000,6 +9199,7 @@ fn expr_nested_stmt_count(expr: &Expr) -> usize {
             expr_nested_stmt_count(expr) + block_stmt_count(block)
         }
         ExprKind::Block(b) => block_stmt_count(b),
+        ExprKind::Closure(closure) => block_stmt_count(&closure.body),
         _ => 0,
     }
 }
@@ -9108,6 +9308,7 @@ fn expr_shadows_var(expr: &Expr, var_name: &str) -> bool {
             .iter()
             .any(|(k, v)| expr_shadows_var(k, var_name) || expr_shadows_var(v, var_name)),
         ExprKind::Block(b) => block_shadows_var(b, var_name),
+        ExprKind::Closure(closure) => block_shadows_var(&closure.body, var_name),
     }
 }
 
@@ -9203,6 +9404,7 @@ fn expr_may_assign_var(expr: &Expr, var_name: &str) -> bool {
             .iter()
             .any(|(k, v)| expr_may_assign_var(k, var_name) || expr_may_assign_var(v, var_name)),
         ExprKind::Block(b) => block_may_assign_var(b, var_name),
+        ExprKind::Closure(closure) => block_may_assign_var(&closure.body, var_name),
     }
 }
 
@@ -9378,6 +9580,8 @@ fn collect_expr_index_accesses(expr: &Expr, binding_name: &str, out: &mut Vec<Ra
             }
         }
         ExprKind::Block(b) => collect_loop_index_accesses(b, binding_name, out),
+        // Its body is a function of its own.
+        ExprKind::Closure(_) => {}
     }
 }
 
@@ -10006,6 +10210,10 @@ fn resolve_type_for_ir(
         TypeKind::Optional(inner) => {
             Type::Optional(Box::new(resolve_type_for_ir(registry, inner, _diags)))
         }
+        TypeKind::Fails { ok, err } => Type::Fallible {
+            ok: Box::new(resolve_type_for_ir(registry, ok, _diags)),
+            err: Box::new(resolve_type_for_ir(registry, err, _diags)),
+        },
         TypeKind::Fn(f) => {
             let mut part = |ty: &TypeExpr| resolve_type_for_ir(registry, ty, _diags);
             let params = f.params.iter().map(|p| part(&p.ty)).collect();

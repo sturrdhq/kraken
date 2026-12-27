@@ -72,7 +72,7 @@ More: [`sort_by`](std-collections.md#sort_by)
 import Regex from "std/regex"
 
 fn main() {
-    let email = Regex.new("[\\w.]+@[\\w.]+\\w") else err { print(err.to_text()); return }
+    let email = Regex.new("[\\w.]+@[\\w.]+\\w") else err { print(err); return }
     for found in email.matches("Write to ada@example.com or kai@example.org.") {
         print(found.text())
     }
@@ -95,7 +95,7 @@ struct Best { user: str, best: int }
 fn main() {
     let raw = "{\"name\": \"Ada\", \"scores\": [95, 100]}"
     let player: Player = json.parse(raw) else err {
-        print("invalid json:", err.to_text())
+        print("invalid json:", err)
         return
     }
 
@@ -116,7 +116,7 @@ import { Table, Toml, parse } from "std/toml"
 fn main() {
     let raw = "[server]\nhost = \"127.0.0.1\"\nport = 8080\n"
     let cfg = parse(raw) else err {
-        print("invalid toml:", err.to_text())
+        print("invalid toml:", err)
         return
     }
 
@@ -148,7 +148,7 @@ import Table from "std/csv"
 
 fn main() {
     let mut table = Table.parse("name,role\nAda,\"systems, compiler\"\n") else err {
-        print("invalid csv:", err.to_text())
+        print("invalid csv:", err)
         return
     }
 

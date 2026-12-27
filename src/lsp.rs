@@ -5851,6 +5851,7 @@ impl Around<'_> {
                 }
             }
             ExprKind::Block(block) => self.block(block),
+            ExprKind::Closure(closure) => self.block(&closure.body),
         }
     }
 }
@@ -11842,10 +11843,12 @@ fn main() {
             assert!(copy.is_some_and(|copy| copy.is_file()), "{file}");
         }
         // Only the library itself can have a function with the name of a built-in one, or a public
-        // function that takes a pointer of C.
+        // function that takes a pointer of C. And only in `std/sync` itself, the task of a function without a
+        // result is `Task[void]` instead of `sync.Task[void]`, which the checker knows.
         let allowed = [
             "cannot redefine built-in function",
             "is `pub`, but it has a C pointer in it",
+            "`void` cannot be used as a value type",
         ];
         let is_error = |p: &Json| {
             let message = p.get("message").as_str().unwrap_or_default();

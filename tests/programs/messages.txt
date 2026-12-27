@@ -1930,16 +1930,16 @@ fn main() {
     spawn1(work, c.sender)
 }
 //> error: type mismatch: expected `std/sync.Channel[i64]`, found `std/sync.Sender[i64]`
-//>  --> main.kr:7:18
-//>   |
-//> 7 |     spawn1(work, c.sender)
-//>   |                  ^^^^^^^^ expected `std/sync.Channel[i64]`, found `std/sync.Sender[i64]`
-//>   |
-//>  ::: <std>/sync/sync.kr:9:28
-//>   |
-//> 9 | pub fn spawn1[A](f: fn(A), arg: A) {}
-//>   |                            ------ parameter takes `std/sync.Channel[i64]`
-//>   = help: a channel has two ends now: the function can take `std/sync.Sender[i64]`
+//>   --> main.kr:7:18
+//>    |
+//>  7 |     spawn1(work, c.sender)
+//>    |                  ^^^^^^^^ expected `std/sync.Channel[i64]`, found `std/sync.Sender[i64]`
+//>    |
+//>   ::: <std>/sync/sync.kr:42:28
+//>    |
+//> 42 | pub fn spawn1[A](f: fn(A), arg: A) {}
+//>    |                            ------ parameter takes `std/sync.Channel[i64]`
+//>    = help: a channel has two ends now: the function can take `std/sync.Sender[i64]`
 
 === a body from before many responses could share one
 import { Response, Status, to_text } from "std/http"
@@ -2040,9 +2040,9 @@ fn main() {
 //> 11 |     spawn1(put, c)
 //>    |                 ^ expected `std/sync.Sender[i64]`, found `std/sync.Channel[i64]`
 //>    |
-//>   ::: <std>/sync/sync.kr:9:28
+//>   ::: <std>/sync/sync.kr:42:28
 //>    |
-//>  9 | pub fn spawn1[A](f: fn(A), arg: A) {}
+//> 42 | pub fn spawn1[A](f: fn(A), arg: A) {}
 //>    |                            ------ parameter takes `std/sync.Sender[i64]`
 //>    = help: a channel has two ends now: `c.sender`
 //>
@@ -2478,6 +2478,135 @@ fn main() {}
 //>   |                                                 ^^^^^^^^^
 //>   = note: the reason in there is: cannot compare `T` and `T` with `<`
 //>   = help: only numbers, `char` and text have an order
+
+=== a closure changes something for a function that only reads
+fn call(f: &fn()) { f() }
+
+fn main() {
+    let mut n = 1
+    call(|| n += 1)
+    print(n)
+}
+//> error: this closure can't change `n`
+//>  --> main.kr:5:13
+//>   |
+//> 5 |     call(|| n += 1)
+//>   |          -- ^
+//>   |          |
+//>   |          goes to a `&fn`, which may only read what is outside
+//>   = help: only a function that takes a `&mut fn(..)` lets a closure change something
+
+=== a closure gives something away
+fn call(f: &fn()) { f() }
+
+fn gone(_s: str) {}
+
+fn main() {
+    let s = str("a")
+    call(|| gone(s))
+}
+//> error: this closure can't give `s` away
+//>  --> main.kr:7:18
+//>   |
+//> 7 |     call(|| gone(s))
+//>   |          --      ^
+//>   |          |
+//>   |          can run more than once
+//>   = help: use a pointer to it, or a `.copy()`
+
+=== a closure gives a new value to something that is gone
+fn call(f: &mut fn()) { f() }
+
+fn gone(_s: str) {}
+
+fn main() {
+    let mut s = str("a")
+    gone(s)
+    call(|| s = str("new"))
+    print(s)
+}
+//> error: `s` was already moved
+//>  --> main.kr:8:13
+//>   |
+//> 7 |     gone(s)
+//>   |          - moved here
+//> 8 |     call(|| s = str("new"))
+//>   |          -- ^ gets a new value here
+//>   |          |
+//>   |          needs everything outside that it names
+//>   = help: give `s` a new value before the closure
+
+=== a closure in a variable
+fn main() {
+    let double = |x: int| x * 2
+    print(double(2))
+}
+//> error: a closure can only be an argument of a function that takes a `&fn(..)`
+//>  --> main.kr:2:18
+//>   |
+//> 2 |     let double = |x: int| x * 2
+//>   |                  ^^^^^^^^
+//>   = help: put it right into the call that uses it, or write a function with a name
+
+=== a closure is kept
+fn keep(f: &fn()) -> &fn() from f { return f }
+
+fn main() {
+    let s = str("abc")
+    let g = keep(|| print(s))
+    g()
+}
+//> error: a closure can't be kept in a variable yet
+//>  --> main.kr:5:13
+//>   |
+//> 5 |     let g = keep(|| print(s))
+//>   |             ^^^^^^^^^^^^^^^^^
+//>   = note: it is gone at the end of this statement
+//>   = help: put it right into the call that uses it, or write a function with a name
+
+=== a closure with another number of parameters
+fn apply(f: &fn(int) -> int) -> int { return f(1) }
+
+fn main() { print(apply(|a, b| a + b)) }
+//> error: this closure has 2 parameters, but it gets 1
+//>  --> main.kr:3:25
+//>   |
+//> 3 | fn main() { print(apply(|a, b| a + b)) }
+//>   |                         ^^^^^^
+//>   = help: it has to fit `fn(i64) -> i64`
+
+=== break in a closure
+fn call(f: &fn()) { f() }
+
+fn main() {
+    for i in 0..3 {
+        call(|| {
+            print(i)
+            break
+        })
+    }
+}
+//> error: `break` can't leave a closure
+//>  --> main.kr:7:13
+//>   |
+//> 7 |             break
+//>   |             ^^^^^
+//>   = help: `return` ends one call of the closure
+
+=== try in a closure
+fn call(f: &fn(int) -> int) -> int { return f(1) }
+
+fn load(n: int) -> int fails str { return n }
+
+fn sum() -> int fails str { return call(|n| try load(n)) }
+
+fn main() { print(sum() else 0) }
+//> error: cannot use `try` in this closure, because the function that calls it doesn't expect an error
+//>  --> main.kr:5:45
+//>   |
+//> 5 | fn sum() -> int fails str { return call(|n| try load(n)) }
+//>   |                                             ^^^^^^^^^^^
+//>   = help: handle the error with `else err { ... }`, or use a loop instead of the closure
 
 === an error without a text of its own
 struct Late { minutes: int }

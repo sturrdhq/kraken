@@ -6,7 +6,7 @@ use super::limits::{EarlyDefault, EarlyType};
 use super::own_names::{KnownVersion, LedTo, OwnName};
 use super::traits::Traits;
 use super::*;
-use crate::types::{SigPlaces, version_name};
+use crate::types::{SigPlaces, TASK, version_name};
 use std::collections::VecDeque;
 
 /// How to treat a source in a `from` that can't lend its borrow to the type that would keep it.
@@ -868,7 +868,7 @@ impl<'r> FromCheck<'r> {
             if from.is_empty() || sig.params[i].1.is_error() {
                 continue;
             }
-            let stores = self.registry.mut_ref_inner_types(&sig.params[i].1);
+            let stores = self.registry.stores_in(&sig.params[i].1);
             if stores.is_empty() {
                 let refuse = match self.impossible {
                     Impossible::Refuse => true,
@@ -1145,10 +1145,12 @@ pub(super) fn wrong_map_key(ty: &Type, span: Span) -> Diagnostic {
         .with_help("map keys must be an integer, `bool`, `char`, `str`, or `&str`")
 }
 
+/// Works out a type. With `is_result`, it is what a function or a task gives, so it can also be `void` or say how
+/// it fails.
 pub(super) fn resolve_type_with_registry(
     registry: &TypeRegistry,
     te: &TypeExpr,
-    allow_void: bool,
+    is_result: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Type {
     match &te.kind {
@@ -1164,7 +1166,7 @@ pub(super) fn resolve_type_with_registry(
             } else if name == "str" {
                 Type::Str
             } else if name == "void" {
-                if allow_void {
+                if is_result {
                     Type::Void
                 } else {
                     diagnostics.push(Diagnostic::error(
@@ -1198,7 +1200,7 @@ pub(super) fn resolve_type_with_registry(
         TypeKind::Generic { name, args } => {
             let args: Vec<Type> = args
                 .iter()
-                .map(|a| resolve_type_with_registry(registry, a, false, diagnostics))
+                .map(|a| resolve_type_with_registry(registry, a, name.name == TASK, diagnostics))
                 .collect();
             if name.name == REPORTED {
                 return Type::Error;
@@ -1224,6 +1226,17 @@ pub(super) fn resolve_type_with_registry(
             } else {
                 Type::Error
             }
+        }
+        TypeKind::Fails { ok, err } if is_result => Type::Fallible {
+            ok: Box::new(resolve_type_with_registry(registry, ok, true, diagnostics)),
+            err: Box::new(resolve_type_with_registry(registry, err, false, diagnostics)),
+        },
+        TypeKind::Fails { .. } => {
+            let found = Diagnostic::error(format!("`{}` is not a type of its own", fmt_type(te)), te.span)
+                .with_code("fails-in-type")
+                .with_help("only a task can have it, as in `sync.Task[int fails str]`");
+            diagnostics.push(found);
+            Type::Error
         }
         TypeKind::Qualified { module, .. } => {
             let message = format!("cannot find import `{}` in this file", module.name);

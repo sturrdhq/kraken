@@ -11,7 +11,7 @@ fn year(date: &Match) -> str { return str(date.group(1) else "") }
 
 fn main() {
     let date = Regex.new("(\\d{4})-(\\d{2})") else err {
-        print(err.to_text())
+        print(err)
         return
     }
     let text = "from 2026-05 to 2027-06"

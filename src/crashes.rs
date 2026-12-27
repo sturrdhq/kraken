@@ -71,7 +71,9 @@ impl<'a> Crashes<'a> {
         for f in module.functions.iter().filter(|f| found.calm.contains(f.name.as_str())) {
             for inst in f.blocks.iter().flat_map(|block| &block.insts) {
                 match inst {
-                    IrInst::Call { callee: IrCallee::Function(name), .. } if found.calm.contains(name.as_str()) => {
+                    IrInst::Call { callee: IrCallee::Function(name) | IrCallee::Closure { function: name, .. }, .. }
+                        if found.calm.contains(name.as_str()) =>
+                    {
                         callers.entry(name).or_default().push(&f.name);
                     }
                     IrInst::AddFormat { parts, .. } => {
@@ -180,7 +182,7 @@ impl<'a> Crashes<'a> {
         let own_equals = |ty: &Type| self.registry.compares_by_equals(ty);
         match inst {
             IrInst::Call { callee, .. } => match callee {
-                IrCallee::Function(name) => !self.calm.contains(name.as_str()),
+                IrCallee::Function(name) | IrCallee::Closure { function: name, .. } => !self.calm.contains(name.as_str()),
                 IrCallee::Value(_) => true,
                 IrCallee::Text(_) => false,
             },
@@ -238,6 +240,7 @@ impl<'a> Crashes<'a> {
             | IrInst::UnwrapOk { .. }
             | IrInst::UnwrapErr { .. }
             | IrInst::ListNew { .. }
+            | IrInst::MakeClosure { .. }
             | IrInst::ListConst { .. }
             | IrInst::ListInit { .. }
             | IrInst::ListLen { .. }

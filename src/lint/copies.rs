@@ -3,10 +3,10 @@
 use std::collections::{HashMap, HashSet};
 
 use super::lists::only_read;
-use super::repair::{Node, in_block, in_expr, root_of};
+use super::repair::root_of;
 use super::{Fix, Lint, Severity};
 use crate::analysis::{Analysis, GivenText, Kind, METHODS, On, Symbol, TextArg, Ty};
-use crate::ast::{CallArg, Expr, ExprKind, FnDecl, Item, Program, StmtKind, UnaryOp};
+use crate::ast::{CallArg, Expr, ExprKind, FnDecl, Item, Node, Program, StmtKind, UnaryOp, in_block, in_expr};
 use crate::span::Span;
 
 pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
@@ -29,6 +29,7 @@ pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
         looked_up: analysis.text_reads.iter().copied().collect(),
         copied: Vec::new(),
         read: HashSet::new(),
+        needed_by: HashMap::new(),
         borrows: HashMap::new(),
         calls: HashMap::new(),
         loops: Vec::new(),
@@ -71,6 +72,8 @@ struct Code<'a> {
     copied: Vec<(Span, Span)>,
     /// The values that something looks at without keeping a part of them.
     read: HashSet<Span>,
+    /// What needs a value, and can still need it until its own end: the call for an argument.
+    needed_by: HashMap<Span, Span>,
     /// Each `&name`, by where the name is.
     borrows: HashMap<Span, Span>,
     /// What is called and all its arguments, for each argument.
@@ -87,6 +90,12 @@ impl<'a> Code<'a> {
                 match &stmt.kind {
                     StmtKind::While { .. } => self.loops.push(stmt.span),
                     StmtKind::For { body, .. } => self.loops.push(body.span),
+                    // In `ages[&name] += years(&name)`, the key comes first and is needed last.
+                    StmtKind::Assign { target, .. } => in_expr(target, &mut |node| {
+                        if let Node::Expr(part) = node {
+                            self.needed_by.insert(part.span, stmt.span);
+                        }
+                    }),
                     _ => {}
                 }
                 return;
@@ -94,6 +103,16 @@ impl<'a> Code<'a> {
         };
         let mut read = Vec::new();
         only_read(expr, &mut read);
+        let parts: Vec<Span> = match &expr.kind {
+            ExprKind::Call { args, .. } => args.iter().map(|arg| arg.value.span).collect(),
+            ExprKind::Index { index, .. } => vec![index.span],
+            ExprKind::List(items) => items.iter().map(|item| item.span).collect(),
+            ExprKind::Map(entries) => entries.iter().flat_map(|(key, value)| [key.span, value.span]).collect(),
+            _ => Vec::new(),
+        };
+        for part in parts.iter().chain(&read) {
+            self.needed_by.entry(*part).or_insert(expr.span);
+        }
         self.read.extend(read);
         match &expr.kind {
             ExprKind::Unary { op: UnaryOp::Ref, expr: name } if matches!(name.kind, ExprKind::Ident(_)) => {
@@ -105,6 +124,8 @@ impl<'a> Code<'a> {
             ExprKind::Call { callee, args } => {
                 self.calls.extend(args.iter().map(|arg| (arg.value.span, (&**callee, &args[..]))));
             }
+            // Whoever gets it can call it more than once.
+            ExprKind::Closure(_) => self.loops.push(expr.span),
             _ => {}
         }
     }
@@ -217,8 +238,11 @@ impl<'a> Code<'a> {
         let runs_again = |body: &Span| has(*body, at) && !has(*body, symbol.span);
         // Nothing can still point into the text.
         let is_done = |used: Span| {
-            let is_gone = |borrow| self.copies.contains(borrow) || self.looked_up.contains(borrow);
-            used.start < at.end && (self.read.contains(&used) || self.borrows.get(&used).is_some_and(is_gone))
+            // `print(name, keep(&name))` reads `name` after the call in it.
+            let is_over = |value| self.needed_by.get(value).is_none_or(|by| !has(*by, at) || *value == at);
+            let is_gone = |borrow| (self.copies.contains(borrow) || self.looked_up.contains(borrow)) && is_over(borrow);
+            let is_read = self.read.contains(&used) && is_over(&used);
+            used.start < at.end && (is_read || self.borrows.get(&used).is_some_and(is_gone))
         };
         if self.loops.iter().any(runs_again) || !uses_in(symbol).all(is_done) {
             return None;
@@ -344,6 +368,15 @@ mod tests {
             let function = |ty: &str, body: &str| format!("fn greet(text: {ty}) {{ {body} }}");
             check(&function("str", body), &calls, (&function("&str", &body.replace("&text", "text")), &after));
         }
+        // Also if only a closure reads it.
+        check(
+            "fn greet(text: str) { each(|n| print(n, text)) }\n\nfn each(f: &fn(int)) { f(1); f(2) }",
+            "greet(&name); each(|_| greet(&name))",
+            (
+                "fn greet(text: &str) { each(|n| print(n, text)) }\n\nfn each(f: &fn(int)) { f(1); f(2) }",
+                "greet(&name); each(|_| greet(&name))",
+            ),
+        );
         // Two of them in one function, and a name in front of the value.
         check(
             "fn both(a: str, b: str) -> bool { return a.contains(&b) }",
@@ -367,10 +400,12 @@ mod tests {
 
     #[test]
     fn a_text_that_nothing_uses_afterwards() {
-        let function = "fn keep(text: str) -> User { return User(name: text) }";
+        let function = "fn keep(text: str) -> User { return User(name: text) }\n\n\
+                        fn each(f: &fn(str)) { for i in 0..2 { f(f\"{i}\") } }";
         let better = [
             "print(keep(&name).name)",
             "print(name); print(keep(&name).name)",
+            "print(name.len(), name == \"x\", keep(&name).name)",
             "print(keep(&name).name, keep(&name).name)",
             "for _ in 0..2 { let own = str(\"x\"); print(keep(&own).name) }",
             "user.rename(&name)",
@@ -381,6 +416,9 @@ mod tests {
             "let all: [str] = [\"x\"]; print(all.index_of(&name), name == &user.name, keep(&name).name)",
             "let mut all: [str] = [\"x\"]; all[0] = &name",
             "let mut all: [str] = []; all.push(&name)",
+            "each(|x| print(x == name)); print(keep(&name).name)",
+            "each(|x| { let own = str(\"y\"); print(x, keep(&own).name) })",
+            "each(|x: str| { print(x); print(keep(&x).name) })",
         ];
         for code in better {
             let at = code.rfind('&').expect("a pointer");
@@ -393,12 +431,23 @@ mod tests {
             "let part = name.trim(); print(keep(&name).name, part)",
             "if user.name == \"x\" { print(keep(&name).name) } else { print(name) }",
             "print(name == &user.name, keep(&user.name).name)",
+            // Something around the call still reads the text.
+            "print(name, keep(&name).name)",
+            "print(f\"{name} {keep(&name).name}\")",
+            "print(name == keep(&name).name)",
+            "print(name.contains(keep(&name).name[..1]))",
+            "let mut ages: [str: usize] = [name.copy(): 1]; ages[&name] += keep(&name).name.len()",
+            "let mut ages: [str: usize] = [:]; print(ages.get_or_insert(&name, keep(&name).name.len()))",
+            // A closure can run more than once, and a closure can't give away what is outside of it.
+            "each(|x| print(keep(&name).name, x))",
+            "each(|x| { if x == \"0\" { print(keep(&name).name) } })",
             // Here the text is only looked up.
             "let ages: [str: int] = [\"x\": 1]; print(ages.contains(&name), ages.get(&name))",
             "let mut ages: [str: int] = [name.copy(): 1]; ages[&name] += 1; print(ages[&name])",
             "let mut ages = [name.copy(): 1]; print(ages.remove(&name))",
             "let mut all = [name.copy(): [1]]; all[&name].push(2)",
             "let all = [name.copy()]; print(all.contains(&name), all.index_of(&name))",
+            "let ages: [str: int] = [\"x\": 1]; print(ages.contains(user.name == \"x\" ? &name : \"y\"))",
         ];
         needed.iter().for_each(|code| unchanged(function, code));
     }
