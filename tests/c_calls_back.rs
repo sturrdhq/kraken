@@ -615,7 +615,7 @@ fn must_be_done(flags: &[&str], main: &str, changes: &[(&str, &str)]) {
 void kr_g_____c0_K_Kcall__now(void* f) { call_now((plain)f); }
 void kr_g_____c0_K_Kcall__often(void* f, int32_t n) { call_often((plain)f, n); }
 void kr_g_____c0_K_Kon__threads(void* f, int32_t n) { on_threads((plain)f, n); }
-bool kr_g_____c0_K_Kstays__on__thread(void* f) { return stays_on_thread((plain)f); }
+uint8_t kr_g_____c0_K_Kstays__on__thread(void* f) { return stays_on_thread((plain)f); }
 int32_t kr_g_____c0_K_Krepeats(void* data, int32_t n, void* f) { return repeats(data, n, (int (*)(int, const void*))f); }
 ";
     let at = |file: &str| project.0.join(file);

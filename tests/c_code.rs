@@ -125,6 +125,9 @@ fn c_files_are_built_without_an_extern_block() {
     }
     project.write("c/store.c", "nonsense\n");
     assert!(project.build_error(&[]).contains("could not build the C file `c/store.c`"));
+    // Another file of the project doesn't need them.
+    project.write("tools/one.kr", "fn main() { print(1) }\n");
+    assert_eq!(project.run(&["run", "tools/one.kr"]), "1\n");
 }
 
 /// C has other rules than Kraken for the byte of a `bool`.
