@@ -1,0 +1,343 @@
+// Enums in JSON without own code: `"Red"` for an enum that is only names, and an object with `type` for the others.
+
+import "std/json"
+import { Codable, Field } from "std/json"
+
+enum Light {
+    Red
+    Green
+    Blue
+}
+
+struct Point {
+    x: int
+    y: int
+}
+
+enum Shape {
+    Circle(r: float)
+    Rect(at: Point, size: Point, tags: [str])
+    Num(int)
+    Pair(int, str)
+    Mix(int, name: str, bool)
+    Maybe(n: int?, note: str?)
+    Empty
+}
+
+enum Tree {
+    Leaf(int)
+    Node(kids: [Tree])
+    Two(Tree, Tree)
+}
+
+enum Got[T] {
+    One(T)
+    Many(all: [T], first: T?)
+    No
+}
+
+enum Event {
+    InputText(text: str)
+    Done
+}
+
+impl Codable for Event {
+    fn fields() -> [&str: [Field]] {
+        return ["InputText": [Field.Name("input_text")], "Done": [Field.Name("all \"done\"")]]
+    }
+}
+
+struct Lamp {
+    light: Light
+    old: Light?
+    by_name: [str: Light]
+    shapes: [Shape]
+}
+
+fn shape(text: &str) -> str {
+    let shape: Shape = json.parse(text) else err { return err.to_text() }
+    return json.stringify(&shape)
+}
+
+fn light(text: &str) -> str {
+    let light: Light = json.parse(text) else err { return err.to_text() }
+    return json.stringify(&light)
+}
+
+fn event(text: &str) -> str {
+    let event: Event = json.parse(text) else err { return err.to_text() }
+    return json.stringify(&event)
+}
+
+test "an enum that is only names is a text" {
+    assert(json.stringify(&Light.Red) == "\"Red\"")
+    assert(json.stringify(&[Light.Green, Light.Blue]) == "[\"Green\",\"Blue\"]")
+    assert(light("\"Red\"") == "\"Red\"")
+    assert(light(" \"Blue\" ") == "\"Blue\"")
+    assert(light("\"Gr\\u0065en\"") == "\"Green\"")
+}
+
+test "the object with `type` is read as well" {
+    assert(light("{\"type\":\"Green\"}") == "\"Green\"")
+    assert(light("{ \"type\" : \"Green\" }") == "\"Green\"")
+    assert(light("{\"a\":[1,{\"type\":\"Red\"}],\"type\":\"Green\",\"b\":null}") == "\"Green\"")
+    assert(shape("\"Empty\"") == "{\"type\":\"Empty\"}")
+    assert(shape("{\"type\":\"Empty\"}") == "{\"type\":\"Empty\"}")
+    assert(shape("{\"x\":1,\"type\":\"Empty\",\"y\":{\"type\":5}}") == "{\"type\":\"Empty\"}")
+}
+
+test "variants with values" {
+    assert(json.stringify(&Shape.Circle(r: 1.5)) == "{\"type\":\"Circle\",\"r\":1.5}")
+    assert(json.stringify(&Shape.Num(5)) == "{\"type\":\"Num\",\"value\":5}")
+    assert(
+        json.stringify(&Shape.Pair(5, str("a\"b"))) ==
+            "{\"type\":\"Pair\",\"value\":[5,\"a\\\"b\"]}",
+    )
+    assert(
+        json.stringify(&Shape.Mix(1, name: str("x"), true)) ==
+            "{\"type\":\"Mix\",\"value\":[1,true],\"name\":\"x\"}",
+    )
+    assert(
+        json.stringify(&Shape.Maybe(n: none, note: str(""))) ==
+            "{\"type\":\"Maybe\",\"n\":null,\"note\":\"\"}",
+    )
+    assert(json.stringify(&Shape.Empty) == "{\"type\":\"Empty\"}")
+    let rect = Shape.Rect(at: Point(x: 1, y: 2), size: Point(x: 3, y: 4), tags: [str("a")])
+    let text = json.stringify(&rect)
+    assert(
+        text ==
+            "{\"type\":\"Rect\",\"at\":{\"x\":1,\"y\":2},\"size\":{\"x\":3,\"y\":4},\"tags\":[\"a\"]}",
+    )
+    assert(shape(&text) == text)
+}
+
+test "every value comes back" {
+    let all = [
+        Shape.Circle(r: -0.5),
+        Shape.Rect(at: Point(x: 1, y: 2), size: Point(x: 3, y: 4), tags: []),
+        Shape.Num(-7),
+        Shape.Pair(1, str("ü\n")),
+        Shape.Mix(1, name: str("x"), false),
+        Shape.Maybe(n: 3, note: none),
+        Shape.Empty,
+    ]
+    let back: [Shape] = json.parse(&json.stringify(&all)) else err {
+        assert(err.to_text() == "")
+        return
+    }
+    assert(back == all)
+    let pretty: [Shape] = json.parse(&json.pretty(&all)) else err {
+        assert(err.to_text() == "")
+        return
+    }
+    assert(pretty == all)
+}
+
+test "the members can have any order, and `type` can be the last one" {
+    let wanted = "{\"type\":\"Mix\",\"value\":[1,true],\"name\":\"x\"}"
+    assert(shape("{\"type\":\"Mix\",\"name\":\"x\",\"value\":[1,true]}") == wanted)
+    assert(shape("{\"name\":\"x\",\"value\":[1,true],\"type\":\"Mix\"}") == wanted)
+    assert(shape("{\"value\":[1,true],\"type\":\"Mix\",\"name\":\"x\"}") == wanted)
+    assert(
+        shape(
+            "{\"more\":{\"type\":\"Num\"},\"value\":[1,true],\"type\":\"Mix\",\"name\":\"x\",\"z\":[]}",
+        ) ==
+            wanted,
+    )
+    assert(
+        shape(" { \"type\" : \"Mix\" , \"value\" : [ 1 , true ] , \"name\" : \"x\" } ") == wanted,
+    )
+    assert(shape("{\"typ\\u0065\":\"Mi\\u0078\",\"name\":\"x\",\"value\":[1,true]}") == wanted)
+}
+
+test "an optional value can be missing" {
+    assert(shape("{\"type\":\"Maybe\"}") == "{\"type\":\"Maybe\",\"n\":null,\"note\":null}")
+    assert(shape("\"Maybe\"") == "{\"type\":\"Maybe\",\"n\":null,\"note\":null}")
+    assert(
+        shape("{\"note\":\"a\",\"type\":\"Maybe\"}") ==
+            "{\"type\":\"Maybe\",\"n\":null,\"note\":\"a\"}",
+    )
+}
+
+test "what is wrong, and where" {
+    let names = "`Circle`, `Rect`, `Num`, `Pair`, `Mix`, `Maybe` or `Empty`"
+    assert(
+        light("\"Purple\"") ==
+            "line 1, column 1: expected `Red`, `Green` or `Blue`, found \"Purple\"",
+    )
+    assert(light("\"red\"") == "line 1, column 1: expected `Red`, `Green` or `Blue`, found \"red\"")
+    assert(light("5") == "line 1, column 1: expected `Red`, `Green` or `Blue`, found 5")
+    assert(light("null") == "line 1, column 1: expected `Red`, `Green` or `Blue`, found null")
+    assert(light("") == "line 1, column 1: expected a value, but the text ended")
+    assert(light("\"Red") == "line 1, column 5: expected `\"`, but the text ended")
+    assert(
+        light("{\"type\":\"Pink\"}") ==
+            "type: expected `Red`, `Green` or `Blue`, found \"Pink\" (line 1, column 9)",
+    )
+    assert(
+        light("{\"type\":\"Red\"") == "line 1, column 14: expected `,` or `}`, but the text ended",
+    )
+    assert(light("{\"type\":\"Red\",}") == "line 1, column 15: expected a name in double quotes")
+    assert(light("{\"type\":\"Red\",\"a\":x}") == "line 1, column 19: expected a value")
+    assert(
+        shape("{\"type\":\"Pink\",\"r\":1}") ==
+            f"type: expected {names}, found \"Pink\" (line 1, column 9)",
+    )
+    assert(
+        shape("{\"r\":1,\"type\":\"Pink\"}") ==
+            f"type: expected {names}, found \"Pink\" (line 1, column 15)",
+    )
+    assert(shape("\"Pink\"") == f"line 1, column 1: expected {names}, found \"Pink\"")
+    assert(shape("[1]") == "line 1, column 1: expected an object with a `type`, found a list")
+    assert(shape("{\"type\":5}") == "type: expected text, found 5 (line 1, column 9)")
+    assert(shape("{\"type\":null}") == "type: expected text, found null (line 1, column 9)")
+    assert(shape("{}") == "line 1, column 1: `type` is missing")
+    assert(shape("{\"r\":1.5}") == "line 1, column 1: `type` is missing")
+    assert(shape("{\"r\":1.5") == "line 1, column 9: expected `,` or `}`, but the text ended")
+    assert(shape("{\"type\":\"Circle\"}") == "line 1, column 1: `r` is missing")
+    assert(shape("\"Circle\"") == "line 1, column 1: `r` is missing")
+    assert(shape("\"Num\"") == "line 1, column 1: `value` is missing")
+    assert(
+        shape("{\"type\":\"Circle\",\"r\":\"x\"}") ==
+            "r: expected a number, found \"x\" (line 1, column 22)",
+    )
+    assert(
+        shape("{\"r\":\"x\",\"type\":\"Circle\"}") ==
+            "r: expected a number, found \"x\" (line 1, column 6)",
+    )
+    let rect = "{\"type\":\"Rect\",\"at\":{\"x\":1,\"y\":true}}"
+    assert(shape(rect) == "at.y: expected a number, found true (line 1, column 32)")
+}
+
+test "a list of values without names has all of them" {
+    assert(
+        shape("{\"type\":\"Pair\",\"value\":5}") ==
+            "value: expected a list of exactly 2 values, found 5 (line 1, column 24)",
+    )
+    assert(
+        shape("{\"type\":\"Pair\",\"value\":[5]}") ==
+            "value: expected a list of exactly 2 values (line 1, column 24)",
+    )
+    assert(
+        shape("{\"type\":\"Pair\",\"value\":[]}") ==
+            "value: expected a list of exactly 2 values (line 1, column 24)",
+    )
+    assert(
+        shape("{\"type\":\"Pair\",\"value\":[5,\"a\",1]}") ==
+            "value: expected a list of exactly 2 values (line 1, column 24)",
+    )
+    assert(
+        shape("{\"type\":\"Pair\",\"value\":[5,6]}") ==
+            "value[1]: expected text, found 6 (line 1, column 27)",
+    )
+    assert(
+        shape("{\"type\":\"Pair\",\"value\":[5,\"a\"") ==
+            "line 1, column 30: expected `,` or `]`, but the text ended",
+    )
+}
+
+test "a name that is there twice" {
+    assert(
+        shape("{\"type\":\"Circle\",\"r\":1,\"r\":2}") == "line 1, column 24: `r` is there twice",
+    )
+    assert(shape("{\"type\":\"Circle\",\"r\":1,\"type\":\"Circle\"}").contains(
+        "`type` is there twice",
+    ))
+    assert(shape("{\"type\":\"Circle\",\"type\":\"Num\",\"r\":1}").contains(
+        "`type` is there twice",
+    ))
+    assert(shape("{\"r\":1,\"type\":\"Circle\",\"type\":\"Num\"}").contains(
+        "`type` is there twice",
+    ))
+    assert(shape("{\"type\":\"Empty\",\"type\":\"Empty\"}").contains("`type` is there twice"))
+    assert(shape("{\"a\":1,\"type\":\"Empty\",\"type\":\"Empty\"}").contains(
+        "`type` is there twice",
+    ))
+    assert(light("{\"type\":\"Red\",\"a\":1,\"type\":\"Red\"}").contains("`type` is there twice"))
+}
+
+test "a variant with another name" {
+    assert(
+        json.stringify(&Event.InputText(text: str("a"))) ==
+            "{\"type\":\"input_text\",\"text\":\"a\"}",
+    )
+    assert(json.stringify(&Event.Done) == "{\"type\":\"all \\\"done\\\"\"}")
+    assert(
+        event("{\"type\":\"input_text\",\"text\":\"a\"}") ==
+            "{\"type\":\"input_text\",\"text\":\"a\"}",
+    )
+    assert(event("{\"type\":\"all \\\"done\\\"\"}") == "{\"type\":\"all \\\"done\\\"\"}")
+    assert(event("\"all \\\"done\\\"\"") == "{\"type\":\"all \\\"done\\\"\"}")
+    assert(
+        event("\"InputText\"") ==
+            "line 1, column 1: expected `input_text` or `all \\\"done\\\"`, found \"InputText\"",
+    )
+}
+
+test "an enum that contains itself" {
+    let tree = Tree.Two(Tree.Node(kids: [Tree.Leaf(1), Tree.Node(kids: [])]), Tree.Leaf(2))
+    let text = json.stringify(&tree)
+    let leaf = "{\"type\":\"Leaf\",\"value\":1}"
+    let node = f"{{\"type\":\"Node\",\"kids\":[{leaf},{{\"type\":\"Node\",\"kids\":[]}}]}}"
+    assert(text == f"{{\"type\":\"Two\",\"value\":[{node},{{\"type\":\"Leaf\",\"value\":2}}]}}")
+    let back: Tree = json.parse(&text) else err {
+        assert(err.to_text() == "")
+        return
+    }
+    assert(back == tree)
+    let pretty: Tree = json.parse(&json.pretty(&tree)) else err {
+        assert(err.to_text() == "")
+        return
+    }
+    assert(pretty == tree)
+}
+
+test "a generic enum" {
+    let all: [Got[str]] = [Got.One(str("a")), Got.Many(all: [str("b")], first: none), Got.No]
+    let text = json.stringify(&all)
+    assert(
+        text ==
+            "[{\"type\":\"One\",\"value\":\"a\"},{\"type\":\"Many\",\"all\":[\"b\"],\"first\":null},{\"type\":\"No\"}]",
+    )
+    let back: [Got[str]] = json.parse(&text) else err {
+        assert(err.to_text() == "")
+        return
+    }
+    assert(back == all)
+    let deep: Got[Got[Light]] = json.parse(
+        "{\"type\":\"One\",\"value\":{\"type\":\"One\",\"value\":\"Red\"}}",
+    ) else err {
+        assert(err.to_text() == "")
+        return
+    }
+    assert(deep == Got.One(Got.One(Light.Red)))
+}
+
+test "in a struct, a map and an optional" {
+    let text = "{\"light\":\"Red\",\"old\":null,\"by_name\":{\"a\":\"Blue\"},\"shapes\":[{\"type\":\"Num\",\"value\":1},{\"type\":\"Empty\"}]}"
+    let lamp: Lamp = json.parse(text) else err {
+        assert(err.to_text() == "")
+        return
+    }
+    assert(lamp.old == none)
+    assert(json.stringify(&lamp) == text)
+    let wrong = text.replace("\"Blue\"", "\"Pink\"")
+    let _: Lamp = json.parse(&wrong) else err {
+        assert(
+            err.to_text() ==
+                "by_name.a: expected `Red`, `Green` or `Blue`, found \"Pink\" (line 1, column 42)",
+        )
+        return
+    }
+    assert(false)
+}
+
+test "over several lines" {
+    let shapes = [Shape.Mix(1, name: str("x"), true), Shape.Empty]
+    let wanted = [
+        "[", "  {", "    \"type\": \"Mix\",", "    \"value\": [", "      1,", "      true",
+        "    ],", "    \"name\": \"x\"", "  },", "  {", "    \"type\": \"Empty\"", "  }", "]",
+    ]
+    assert(json.pretty(&shapes) == wanted.join("\n"))
+    assert(json.pretty(&Light.Red) == "\"Red\"")
+}
