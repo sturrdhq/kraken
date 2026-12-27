@@ -283,8 +283,13 @@ mod install {
     use std::thread;
 
     const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install.sh");
-    const VERSION: &str = concat!("kraken ", env!("CARGO_PKG_VERSION"));
     const UNVERIFIED: &str = "No checksum was given, so the download was not verified.\n";
+
+    /// `kraken 0.2.0 (d9cdaff0, 2026-12-27)`. What is in it is tested in `tests/version.rs`.
+    fn shown_version() -> String {
+        let said = Command::new(env!("CARGO_BIN_EXE_kraken")).arg("--version").output().expect("kraken runs");
+        String::from_utf8(said.stdout).expect("is text").trim_end().to_string()
+    }
 
     fn program(folder: &Folder, name: &str, text: &str) {
         folder.write(name, text);
@@ -380,13 +385,14 @@ mod install {
         assert_eq!((said.code, said.err.as_str()), (Some(0), ""), "{}", said.out);
 
         let bin = folder.0.join("home/.kraken/bin");
+        let version = shown_version();
         let shown = bin.display();
         let system = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
         let processor = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
         let start = format!(
             "Downloading Kraken for {system} {processor} from {url}...
 Checksum verified.
-Installed {VERSION} to {shown}/kraken
+Installed {version} to {shown}/kraken
 
 `{shown}` is not in your PATH. Add it to ~/.zshrc:
 
@@ -395,7 +401,7 @@ Installed {VERSION} to {shown}/kraken
 Then run `source ~/.zshrc` or open a new terminal.
 
 Running kraken doctor...
-  ok  {VERSION}
+  ok  {version}
 "
         );
         assert!(said.out.starts_with(&start), "{}\n--- instead of\n{start}", said.out);
@@ -494,9 +500,9 @@ Use `https://`, or set KRAKEN_INSTALL_SHA256 to verify the download.
 ",
             ),
             (
-                &[("KRAKEN_INSTALL_URL", "")],
-                "error: no public release URL is configured yet
-Set KRAKEN_INSTALL_URL to a release archive URL or local file path and run this script again.
+                &[("KRAKEN_INSTALL_URL", ""), ("KRAKEN_VERSION", "0.0.1")],
+                "error: only the newest version can be installed for now
+Run this script again without KRAKEN_VERSION.
 ",
             ),
             (
@@ -773,9 +779,10 @@ Running"
         assert!(said.err.ends_with(&end), "{}", said.err);
     }
 
-    /// The script has no address of its own yet, so this gives it one, and a `curl` that has the files.
+    /// The archives come from the website, or from GitHub as soon as the script has the name of the repository.
+    /// Here, `curl` is a script that has the files.
     #[test]
-    fn releases_on_github() {
+    fn archives_from_the_website_and_from_github() {
         let (folder, archive) = ready();
         let script = fs::read_to_string(SCRIPT).expect("is there");
         let empty = "\nKRAKEN_RELEASE_REPO=\"\"\n";
@@ -791,21 +798,26 @@ echo \"$1\" >>'{top}/asked'
 case $1 in *.sha256) cat '{top}/sum' ;; *) cat '{archive}' ;; esac >\"$out\"
 "
         );
-        let base = "https://github.com/someone/kraken/releases";
-        for (uname, version, file) in [
-            (("Linux", "x86_64"), "", "latest/download/kraken-linux-x64.tar.gz"),
-            (("Linux", "aarch64"), "0.2.0", "download/v0.2.0/kraken-linux-arm64.tar.gz"),
-            (("Darwin", "arm64"), "v0.2.0", "download/v0.2.0/kraken-macos-arm64.tar.gz"),
-            (("Darwin", "x86_64"), "latest", "latest/download/kraken-macos-x64.tar.gz"),
+        let github = "https://github.com/someone/kraken/releases";
+        let website = "https://kraken.thesunset.live/download";
+        for (script, uname, version, address) in [
+            (&*script, ("Linux", "x86_64"), "", format!("{github}/latest/download/kraken-linux-x64.tar.gz")),
+            (&*script, ("Linux", "aarch64"), "0.2.0", format!("{github}/download/v0.2.0/kraken-linux-arm64.tar.gz")),
+            (&*script, ("Darwin", "arm64"), "v0.2.0", format!("{github}/download/v0.2.0/kraken-macos-arm64.tar.gz")),
+            (&*script, ("Darwin", "x86_64"), "latest", format!("{github}/latest/download/kraken-macos-x64.tar.gz")),
+            (SCRIPT, ("Linux", "x86_64"), "", format!("{website}/kraken-linux-x64.tar.gz")),
+            (SCRIPT, ("Linux", "aarch64"), "latest", format!("{website}/kraken-linux-arm64.tar.gz")),
+            (SCRIPT, ("Darwin", "arm64"), "", format!("{website}/kraken-macos-arm64.tar.gz")),
+            (SCRIPT, ("Darwin", "x86_64"), "", format!("{website}/kraken-macos-x64.tar.gz")),
         ] {
             let path = tools(&folder, Some(uname), &NEEDED);
             program(&folder, &format!("{}/curl", path.rsplit('/').next().expect("has a name")), &curl);
             let path = format!("{path}:/usr/bin:/bin");
             let _ = fs::remove_file(folder.0.join("asked"));
-            let said = install_with(&script, &folder, &[("KRAKEN_VERSION", version), ("PATH", &path)], &[]);
+            let said = install_with(script, &folder, &[("KRAKEN_VERSION", version), ("PATH", &path)], &[]);
             assert_eq!((said.code, said.err.as_str()), (Some(0), ""), "{}", said.out);
             assert!(said.out.contains("Checksum verified."), "{}", said.out);
-            assert_eq!(folder.read("asked"), format!("{base}/{file}\n{base}/{file}.sha256\n"));
+            assert_eq!(folder.read("asked"), format!("{address}\n{address}.sha256\n"));
         }
 
         // The checksum isn't optional here.

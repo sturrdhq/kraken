@@ -1,0 +1,10 @@
+[package]
+name = "kraken-version"
+version = "0.0.0"
+edition = "2024"
+description = "The version of the compiler as text, with the commit that it was built from"
+publish = false
+
+[lib]
+path = "lib.rs"
+proc-macro = true

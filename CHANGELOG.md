@@ -1,0 +1,257 @@
+# Changelog
+
+Until Kraken 1.0, the middle number goes up with a change that breaks programs, and the last number with everything else, as Cargo does it for Rust. Each change that breaks programs is listed here with the old and the new form. The compiler has a message for the old form that says what to write, or this list says why it can't.
+
+`kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
+
+## Next
+
+What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
+
+## 0.2.1
+
+- `Deque` and `BTreeMap` are faster and need less memory: a `Deque` of a million numbers takes 9 MB instead of 17. `insert` and `remove` on a list are faster when only a few items move.
+
+### Repaired
+
+- A function or a C pointer alone in formatted text, such as `f"{handler}"`, crashed the compiler. It shows `<fn>` now, as `print` does.
+
+## 0.2.0
+
+Everything since 24 December 2026, the first day of today's language in git. Before that, there was only 0.1.0.
+
+### Changes that break programs
+
+**A channel has two ends** (26 December). `sender` puts values in, `receiver` takes them out. The receiver gets `none` as soon as the last sender is gone, so nobody has to close the channel for that.
+
+Before:
+
+```kraken
+import "std/sync"
+
+fn work(out: sync.Channel[int]) {
+    out.send(1)
+    out.close_channel()
+}
+
+fn main() {
+    let c = sync.channel[int](4)
+    sync.spawn1(work, c.clone_handle())
+    print(c.recv() else 0)
+}
+```
+
+Now:
+
+```kraken
+import "std/sync"
+
+fn work(out: sync.Sender[int]) {
+    out.send(1)
+}
+
+fn main() {
+    let c = sync.channel[int](4)
+    sync.spawn1(work, c.sender)
+    print(c.receiver.recv() else 0)
+}
+```
+
+**`try_send` and `send_timeout` fail instead of giving `false`** (26 December). The error has the value that wasn't sent, so it isn't lost.
+
+Before:
+
+```kraken
+import "std/sync"
+
+fn main() {
+    let c = sync.channel[str](1)
+    if !c.try_send(str("a")) { print("full") }
+}
+```
+
+Now:
+
+```kraken
+import "std/sync"
+
+fn main() {
+    let c = sync.channel[str](1)
+    c.sender.try_send(str("a")) else err {
+        print("full:", err.value())
+        return
+    }
+}
+```
+
+**The body of an HTTP response is a `Body`** (26 December). It was a list of bytes. Now many responses can share one file without a copy.
+
+Before:
+
+```kraken
+import "std/http"
+
+fn main() {
+    let mut r = http.Response.text(http.Status.Ok, "hello")
+    print(http.to_text(&r.body) else str(""))
+    r.body = "bye".bytes().copy()
+}
+```
+
+Now:
+
+```kraken
+import "std/http"
+
+fn main() {
+    let mut r = http.Response.text(http.Status.Ok, "hello")
+    print(http.to_text(r.body.bytes()) else str(""))
+    r.body = http.Body.Bytes(content: "bye".bytes().copy())
+}
+```
+
+**`when` on a `&mut` gives pointers to the values inside** (25 December), so an arm can change them. For the values themselves, write `when *step`.
+
+Before:
+
+```kraken
+enum Step { Go(n: int), Done }
+
+fn next(step: &mut Step) {
+    when step {
+        Go(n) { *step = n > 1 ? Step.Go(n: n - 1) : Step.Done }
+        Done {}
+    }
+}
+
+fn main() {
+    let mut step = Step.Go(n: 2)
+    next(&mut step)
+}
+```
+
+Now:
+
+```kraken
+enum Step { Go(n: int), Done }
+
+fn next(step: &mut Step) {
+    when *step {
+        Go(n) { *step = n > 1 ? Step.Go(n: n - 1) : Step.Done }
+        Done {}
+    }
+}
+
+fn main() {
+    let mut step = Step.Go(n: 2)
+    next(&mut step)
+}
+```
+
+**A variable hides a function with the same name, also in a call** (24 December), because a variable can hold a function now.
+
+Before:
+
+```kraken
+fn size() -> int { return 5 }
+
+fn main() {
+    let size = size()
+    print(size, size())
+}
+```
+
+Now:
+
+```kraken
+fn size() -> int { return 5 }
+
+fn main() {
+    let first = size()
+    print(first, size())
+}
+```
+
+**Constants have to fit** (26 December). A number that is too large for its type is an error. Before, only a part of it was left, here 44.
+
+Before:
+
+```kraken
+const LIMIT: u8 = 200 + 100
+
+fn main() { print(LIMIT) }
+```
+
+Now:
+
+```kraken
+const LIMIT: u16 = 200 + 100
+
+fn main() { print(LIMIT) }
+```
+
+### Programs that do something else now
+
+They are right in both versions, so the compiler can't say anything about them.
+
+- **A value stays in its variable if no arm of a `when` takes something out of it** (27 December). It closes at the end of its block, and no longer after the `when`. This program printed `close a`, then `1`. Now it prints `1`, then `close a`. To close the value earlier, put it and its `when` into a function of their own.
+
+  ```kraken
+  struct Log {
+      name: str
+
+      auto fn close(self) { print("close", self.name) }
+  }
+
+  enum Event { Named(int, Log), Empty }
+
+  fn main() {
+      let event = Event.Named(1, Log(name: str("a")))
+      let n = when event {
+          Named(n, _) { n }
+          Empty { 0 }
+      }
+      print(n)
+  }
+  ```
+
+- **Some values of the library look different in `print`** (27 December). A `Mutex`, `Sender`, `Receiver` or `Db` shows `Mutex(..)`, without its address in memory. A `Shared` shows the value in it. A `Set` shows `{1, 2}`, a `Deque` `[1, 2]` and a `BTreeMap` `{1: "a"}`, where all their fields were before.
+- **`trim` removes all white space of Unicode** (26 December), as in Rust. `"a\u{a0}".trim()` had 3 bytes and has 1 now.
+- **Shifting by too many bits stops a debug build** (26 December). `1 << n` with an `n` of 70 was 64, and still is in a release build.
+- **`print` shows what is in a value** (25 December). `print([1, 2])` printed `<[i64]>` and prints `[1, 2]` now.
+
+Some unsafe programs were accepted by mistake, for example one that changes a text while a loop goes over its lines. They are errors now, and each error says where the two places are.
+
+### New
+
+**27 December**
+
+- Traits can be limits: `fn show[T: Shape](shape: &T)`. They can use `Self`, and their functions can have a body.
+- With `impl Debug`, a type has a text of its own for `print` and `f"{x}"`, and every value can stand in formatted text.
+- `when` takes a `str` as well as a `&str`, and `s.strip_prefix("a")` and `s.strip_suffix("a")` give the rest of a text.
+- JSON for your own structs without extra code: `let user: User = json.parse(text) else err { ... }` and `json.stringify(&user)`. With `impl Codable`, fields get other names or are left out, or a type gets a form of its own.
+- Structs, enums and optionals are as small as in Rust, and lists need less memory.
+- After an install, the server for the editor goes on as the new version. No restart is needed.
+- On macOS, time limits use the clock that the system waits with, so nothing ends too early.
+
+**26 December**
+
+- `if let x = value { ... }`, traits with `impl Shape for Circle`, slices such as `xs[1..3]`, arms such as `A(n) | B(n)`, text over several lines with `"""`, constants as the length of an array, and `%` for decimal numbers.
+- Programs can call C functions with `extern "C"`.
+- New in the library: `std/tls`, `std/compress` and `std/c`. `std/http` has a complete server with routes and time limits.
+- A crash ends only its own task, and its message says the file, line and column.
+- Maps and sets need less memory. Decimal numbers as text are the same as in Rust.
+- `kraken run app.kr -- a b` passes arguments to the program. `kraken lint --fix` repairs invisible characters.
+
+**25 December**
+
+- The library comes with the compiler: `collections`, `crypto`, `csv`, `encoding`, `exec`, `fs`, `hash`, `http`, `json`, `markdown`, `math`, `net`, `os`, `path`, `regex`, `sqlite`, `sync`, `template`, `toml` and more.
+- Tasks with `sync.spawn`, channels, `Mutex` and `Shared`.
+- `auto fn close`, `equals` for your own types, loops over maps, text and your own types, `const`, `test`, and `{x:.2}` in formatted text.
+- `kraken new`, `kraken test`, `kraken doctor` and `kraken.toml`.
+- Errors show the places in the code and what to write.
+
+**24 December**
+
+- Methods, generics such as `Stack[T]`, `from`, modules with `import` and `pub`, formatted text such as `f"{name}"`, and functions as values.
+- Types that contain themselves need no `Box`, and there are no arenas any more.

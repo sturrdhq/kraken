@@ -3242,15 +3242,29 @@ impl<'a> CGenerator<'a> {
              \x20       l->cap = ncap;\n\
              \x20   }}\n"
         );
+        // For less than 64 bytes, or a few items of one or two bytes, memmove takes up to twice as long as a loop. Without
+        // the empty line of assembly, clang makes a call of memmove from the loop.
+        let few = match self.layout_of(elem).size {
+            0..=3 => 8,
+            size => 64usize.div_ceil(size),
+        };
+        let or_move_few = |start: &str, step: &str| {
+            format!(
+                "if (l->len - 1 - i < {few}u) {{\n\
+                 \x20       for ({start}) {{ {step}; __asm__ volatile(\"\" : : : \"memory\"); }}\n\
+                 \x20   }} else"
+            )
+        };
         let code = match op {
             ListOp::Insert => format!(
                 "void kr_list_{m}_insert({list}* l, size_t i, {ct} val, const KrAt* at) {{\n\
                  \x20   if (i > l->len) kr_panic_oob(i, l->len, at);\n\
                  \x20   kr_list_{m}_push(l, val);\n\
                  \x20   if (i + 1 == l->len) return;\n\
-                 \x20   memmove(&l->data[i] + 1, &l->data[i], (l->len - 1 - i) * sizeof({ct}));\n\
+                 \x20   {} memmove(&l->data[i] + 1, &l->data[i], (l->len - 1 - i) * sizeof({ct}));\n\
                  \x20   l->data[i] = val;\n\
-                 }}"
+                 }}",
+                or_move_few("size_t k = l->len - 1; k > i; k--", "l->data[k] = l->data[k - 1]")
             ),
             // The item goes to the end first, so `pop` can make the optional.
             ListOp::Remove => format!(
@@ -3258,10 +3272,11 @@ impl<'a> CGenerator<'a> {
                  \x20   {list} none = {{ NULL, 0, 0 }};\n\
                  \x20   if (i >= l->len) return kr_list_{m}_pop(&none);\n\
                  \x20   {ct} val = l->data[i];\n\
-                 \x20   memmove(&l->data[i], &l->data[i] + 1, (l->len - 1 - i) * sizeof({ct}));\n\
+                 \x20   {} memmove(&l->data[i], &l->data[i] + 1, (l->len - 1 - i) * sizeof({ct}));\n\
                  \x20   l->data[l->len - 1] = val;\n\
                  \x20   return kr_list_{m}_pop(l);\n\
-                 }}"
+                 }}",
+                or_move_few("size_t k = i; k + 1 < l->len; k++", "l->data[k] = l->data[k + 1]")
             ),
             ListOp::Append => format!(
                 "void kr_list_{m}_append({list}* l, {list} other) {{\n\
@@ -8745,19 +8760,23 @@ impl<'a> CGenerator<'a> {
         let mut made = String::new();
         let mut copies = String::new();
         for part in parts {
-            let (id, ty, spec) = match part {
-                IrFormatPart::Text(text) => {
-                    let (literal, len) = (escape_c_str(text), text.len());
-                    fixed += len;
-                    room += len;
-                    write!(writes, "memcpy(at, \"{literal}\", {len}); at += {len}; ").unwrap();
-                    write!(copies, "memcpy(at, \"{literal}\", {len}); at += {len}; ").unwrap();
-                    adds.push(format!("kr_text_add({to}, kr_strview_lit(\"{literal}\", {len}u));"));
-                    continue;
-                }
-                IrFormatPart::Value(id, ty, spec) => (id, ty, *spec),
-                IrFormatPart::Item(..) => unreachable!("an item is added by `emit_show_parts`"),
+            let text = match part {
+                IrFormatPart::Text(text) => Some(text.clone()),
+                IrFormatPart::Value(_, ty, _) | IrFormatPart::Item(_, ty) => shown_by_name(behind_refs(ty)),
             };
+            if let Some(text) = text {
+                let (literal, len) = (escape_c_str(&text), text.len());
+                fixed += len;
+                room += len;
+                write!(writes, "memcpy(at, \"{literal}\", {len}); at += {len}; ").unwrap();
+                write!(copies, "memcpy(at, \"{literal}\", {len}); at += {len}; ").unwrap();
+                adds.push(format!("kr_text_add({to}, kr_strview_lit(\"{literal}\", {len}u));"));
+                continue;
+            }
+            let IrFormatPart::Value(id, ty, spec) = part else {
+                unreachable!("an item is added by `emit_show_parts`");
+            };
+            let spec = *spec;
             let (value, ty) = (value_behind(*id, ty), behind_refs(ty));
             let Some((writer, most)) = Self::format_writer(&value, ty, spec) else {
                 write!(lengths, " + {value}.len").unwrap();
@@ -9065,8 +9084,7 @@ impl<'a> CGenerator<'a> {
             Type::Ref { inner, .. } => {
                 return self.emit_show_expr(&self.behind(ty, &format!("({expr})")), inner, is_inside);
             }
-            Type::Fn(_) => return self.emit_show_text("<fn>"),
-            _ => return self.emit_show_text(&format!("<{}>", crate::names::without_modules(&ty.to_string()))),
+            _ => return self.emit_show_text(&name_in_brackets(ty)),
         };
         writeln!(self.out, "    {call};").unwrap();
     }
@@ -9103,15 +9121,12 @@ impl<'a> CGenerator<'a> {
             Type::StrView => {
                 writeln!(self.out, "    kr_print_strview({expr});").unwrap();
             }
-            Type::Fn(_) => {
-                writeln!(self.out, "    fputs(\"<fn>\", stdout);").unwrap();
-            }
             Type::Ref { inner, .. } => {
                 self.emit_print_expr(&self.behind(ty, &format!("({expr})")), inner);
             }
             _ => {
-                let name = escape_c_str(&crate::names::without_modules(&ty.to_string()));
-                writeln!(self.out, "    fputs(\"<{name}>\", stdout);").unwrap();
+                let name = escape_c_str(&name_in_brackets(ty));
+                writeln!(self.out, "    fputs(\"{name}\", stdout);").unwrap();
             }
         }
     }
@@ -12015,6 +12030,24 @@ fn behind_refs(mut ty: &Type) -> &Type {
         ty = inner;
     }
     ty
+}
+
+/// What stands for a value that has nothing to show, such as a function. None for all others. A new kind of type has to
+/// be on one of the two sides, or the compiler ends with "compiler bug" where a text shows it.
+fn shown_by_name(ty: &Type) -> Option<String> {
+    use Type::*;
+    match ty {
+        Int(_) | Float(_) | Bool | Char | Str | StrView | Ref { .. } => None,
+        Struct(_) | Enum(_) | List(_) | Array(..) | Map(..) | Optional(_) => None,
+        Fn(_) | CPtr { .. } | Range(_) | Fallible { .. } | Void | Never | Unknown | Error => Some(name_in_brackets(ty)),
+    }
+}
+
+fn name_in_brackets(ty: &Type) -> String {
+    match ty {
+        Type::Fn(_) => "<fn>".to_string(),
+        _ => format!("<{}>", crate::names::without_modules(&ty.to_string())),
+    }
 }
 
 /// The value of the variable `id`, or the one that it points at.
@@ -15069,6 +15102,132 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     #[test]
     fn equality_run() {
         run_programs(include_str!("../tests/programs/equality_run.txt"), 7);
+    }
+
+    /// The lines at the start of `main`, a value, and whether every way of showing it works. Without that, some ways are
+    /// errors, such as an optional in a text.
+    const KINDS: [(&str, &str, bool); 62] = [
+        ("let x: i8 = 7", "x", true),
+        ("let x: u8 = 7", "x", true),
+        ("let x: i128 = 7", "x", true),
+        ("let x: u128 = 7", "x", true),
+        ("let x: usize = 7", "x", true),
+        ("let x: f32 = 1.5", "x", true),
+        ("", "1.5", true),
+        ("", "'a'", true),
+        ("", "true", true),
+        ("let x = str(\"a\")", "x", true),
+        ("", "\"a\"", true),
+        ("let mut s = str(\"a\")\n let x = &mut s", "x", true),
+        ("", "double", true),
+        ("", "nothing", true),
+        ("", "Own.string", true),
+        ("", "generic[int]", true),
+        ("let x = double", "x", true),
+        ("let g = double\n let x = &g", "x", true),
+        ("let g = double\n let p = &g\n let x = &p", "x", true),
+        ("let mut g = double\n let x = &mut g", "x", true),
+        ("let x = [double]", "x", true),
+        ("let x = [double]", "x[0]", true),
+        ("let x: [fn(int) -> int; 2] = [double, double]", "x", true),
+        ("let x = [\"a\": double]", "x", true),
+        ("let x = Pair(a: double, b: none)", "x", true),
+        ("let x = Pair(a: double, b: none)", "x.a", true),
+        ("let x = Pair(a: double, b: none)", "x.b", false),
+        ("let x: (fn(int) -> int)? = double", "x", false),
+        ("let g: (fn(int) -> int)? = double\n let x = &g", "x", false),
+        ("let x: (fn(int) -> int)? = double", "(x else double)", true),
+        ("let l: [u8] = [0u8]\n let x = getenv(&l) else { return }", "x", true),
+        ("let l: [u8] = [0u8]\n let p = getenv(&l) else { return }\n let x = &p", "x", true),
+        ("let l: [u8] = [0u8]\n let p = getenv(&l) else { return }\n let x = [p]", "x", true),
+        ("let l: [u8] = [0u8]\n let x = getenv(&l)", "x", false),
+        ("let x: int? = 1", "x", false),
+        ("let x: int?? = 1", "x", false),
+        ("", "none", false),
+        ("", "fails_with()", false),
+        ("", "nothing()", false),
+        ("", "0..3", false),
+        ("", "[]", false),
+        ("", "[:]", false),
+        ("", "return", false),
+        ("", "Color.Mixed", false),
+        ("", "Own", false),
+        ("", "print", false),
+        ("", "sync", false),
+        ("let x = [1, 2]", "x", true),
+        ("let l = [1, 2]\n let x = l[..]", "x", true),
+        ("let x: [int; 0] = []", "x", true),
+        ("let x: [int?] = [1, none]", "x", true),
+        ("let x = [1: [\"a\": [1]]]", "x", true),
+        ("let x = Own(n: 1)", "x", true),
+        ("let o = Own(n: 1)\n let x = &o", "x", true),
+        ("let x = Color.Mixed(1, str(\"a\"))", "x", true),
+        ("let x = Color.Red", "x", true),
+        ("let x = Empty()", "x", true),
+        ("let x = sync.mutex(1)", "x", true),
+        ("let x = sync.mutex(double)", "x", true),
+        ("let x = sync.shared(double)", "x", true),
+        ("let x = sync.channel[fn(int) -> int](1)", "x", true),
+        ("let mut x: collections.Deque[fn(int) -> int] = collections.Deque.new()\n x.push_back(double)", "x", true),
+    ];
+
+    /// Every kind of type in every way to show it. Either it works, or it is an error in the program. The compiler itself
+    /// never ends with a panic.
+    #[test]
+    fn every_type_can_be_shown_or_is_an_error() {
+        const START: &str = "extern \"C\" from \"stdlib.h\" { fn getenv(name: *u8) -> *mut u8? }
+struct Own { n: int }
+impl Debug for Own { fn string(&self) -> str { return f\"own {self.n}\" } }
+enum Color { Red, Mixed(r: int, name: str) }
+struct Pair[T] { a: T, b: T? }
+struct Empty {}
+fn double(n: int) -> int { return n * 2 }
+fn nothing() {}
+fn fails_with() -> int fails str { fail str(\"no\") }
+fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
+";
+        const LIBRARY: &str = "import \"std/sync\"\nimport \"std/collections\"\n";
+        let good = [
+            "print(X, X)",
+            "print(f\"{X}\")",
+            "print(1, f\"a{X}b{X}\", 2)",
+            "print(f\"{X}\".len())",
+            "print((X).string())",
+            "let mut t = str(\"t\")\n t.push_str(f\"-{X}\")",
+            "print(f\"{[1]}{X}\")",
+        ];
+        let others = ["print(f\"{X:.2}\")", "print(f\"{X:05}\")", "print(f\"{X:x}\")", "print([X])", "generic(X)"];
+        // True if there is no error in it.
+        let make = |before: &str, ways: &str| {
+            // Only a few need the library, and reading it takes most of the time.
+            let needs_library = ["sync", "collections"].iter().any(|name| before.contains(name) || ways.contains(name));
+            let library = if needs_library { LIBRARY } else { "" };
+            let src = format!("--- main.kr\n{library}{START}fn main() {{\n {before}\n {ways}\n}}\n");
+            let made = std::panic::catch_unwind(|| {
+                let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+                if errors.is_empty() {
+                    let module = ir::lower(&program, &registry);
+                    ir::verify(&module).unwrap_or_else(|e| panic!("{e:?}"));
+                    emit_c(&module, &registry);
+                }
+                errors.is_empty()
+            });
+            made.unwrap_or_else(|_| panic!("the compiler ends with a panic:\n{src}"))
+        };
+        let try_all = |&(before, value, works): &(&str, &str, bool)| {
+            let with = |way: &str| way.replace('X', value);
+            if works {
+                assert!(make(before, &good.map(with).join("\n ")), "this has to work: {before} {value}");
+            } else {
+                good.iter().for_each(|way| _ = make(before, &with(way)));
+            }
+            others.iter().for_each(|way| _ = make(before, &with(way)));
+        };
+        std::thread::scope(|s| {
+            for part in KINDS.chunks(KINDS.len().div_ceil(4)) {
+                s.spawn(move || part.iter().for_each(try_all));
+            }
+        });
     }
 
     /// An own `string` of a type gives back all memory that it takes, also after a crash.

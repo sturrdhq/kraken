@@ -1,36 +1,150 @@
 # Kraken Docs
 
-Sidebar navigation and page map for Kraken v0.1. Every Kraken code block in these docs is verified against the real compiler via `scripts/check-docs.py`.
+The groups and pages of the docs, in their order. `std/docs` makes the page list from this file. The start of a file's name says which part it belongs to: `ref-` for the reference, `std-` for the library, `tool-` for the tools, and everything else for the guide.
 
 ## Start
 
-- [Getting Started](getting-started.md) — build or install `kraken`, run your first program, and check your setup.
-- [A 5-Minute Tour](tour.md) — structs, borrows, errors, trees, and loops in one quick pass.
-- [For Rust, Go, and C++ Devs](for-rust-go-cpp-devs.md) — mental-model guide comparing `from`, `fails`/`else`, M:N `spawn`, and `auto fn close` to Rust, Go, and C++.
-- [Cheat Sheet](cheat-sheet.md) — quick reference for Rust, Go, and Python developers covering ownership, `from`, `else`, `when`, `auto fn close`, `const`, `test`, `std/sync`, and the CLI.
+- [Getting Started](getting-started.md) — install Kraken and run a first program.
+- [Tour](tour.md) — the whole language in a few minutes.
+- [Cheat Sheet](cheat-sheet.md) — the language on one page.
+- [For Rust, Go and C++ Developers](for-rust-go-cpp-devs.md) — what is the same and what is different.
 
-## Core Language
+## Learn the language
 
-- [Types, Text, and Collections](types-and-collections.md) — numbers, explicit casts, `str` vs `&str`, `f"..."`, lists, fixed arrays, maps, and `for`/`while` loops.
-- [Ownership and Borrowing](ownership-and-borrowing.md) — single ownership, moves, `.copy()`, `&` and `&mut`, non-lexical locks, field borrows, and block-depth lifetimes without `'a`.
-- [Where Borrows Come From (`from`)](from-clauses.md) — returning borrows, storing borrows in `&mut` parameters, and locking a single field with `from p.text`.
-- [Optionals and Error Handling](optionals-and-errors.md) — `T?`, `none`, `else`, `take()`, `fails`, `fail`, and `try`.
-- [Structs, Enums, and Recursive Types](structs-enums-and-recursion.md) — structs, tagged enums, exhaustive `when`, and recursive types without `Box`.
+- [Types and Collections](types-and-collections.md) — numbers, text, lists, maps and loops.
+- [Structs and Enums](structs-enums-and-recursion.md) — types of your own, and `when`.
+- [Optionals and Errors](optionals-and-errors.md) — values that can be missing, and calls that can fail.
+- [Ownership and Borrowing](ownership-and-borrowing.md) — who frees a value, and how to use it without owning it.
+- [Where Borrows Come From](from-clauses.md) — `from` in signatures.
+- [Methods, Iterators and Closing](methods-iterators-and-closing.md) — functions of types, traits, and cleaning up.
+- [Generics](generics.md) — code that works with any type.
+- [Function Values](function-values.md) — passing functions around.
+- [Modules and Imports](modules-and-imports.md) — programs with more than one file.
 
-## Structure and Reuse
+## Build something
 
-- [Methods, Iterators, and Automatic Closing](methods-iterators-and-closing.md) — methods inside types, custom `equals`, custom `next` iterators, and `auto fn close(self)`.
-- [Generics (`[T]`)](generics.md) — generic structs, enums, functions, and methods with type inference and monomorphization.
-- [Modules and Imports](modules-and-imports.md) — folder modules, `pub` visibility, and all import forms.
-- [Function Values](function-values.md) — storing and passing functions and methods as values.
+- [Cookbook](cookbook.md) — short programs for common tasks.
+- [Testing](testing.md) — tests next to the code.
+- [Concurrency](concurrency.md) — tasks, channels, shared values and locks.
+- [Web Apps](building-web-apps.md) — routes, JSON, templates and files.
+- [Performance](performance.md) — what makes a program fast.
 
-## Tools and Libraries
+## About Kraken
 
-- [CLI and Editor Setup](cli-and-editors.md) — `kraken run`, `build`, `check`, `fmt`, `lint`, `lsp`, and plugins for VS Code, Neovim, and Zed.
-- [Testing](testing.md) — `test` blocks, `assert`, `kraken test --filter`, `--debug` overflow checks, testing `fails`, and in-memory HTTP/SQLite tests.
-- [Standard Library](standard-library.md) — 18 bundled modules: `std/collections`, `std/path`, `std/json`, `std/markdown`, `std/http`, `std/encoding`, `std/hash`, `std/template`, `std/docs`, `std/toml`, `std/csv`, `std/os`, `std/clock`, `std/fs`, `std/exec`, `std/net`, `std/sqlite`, and `std/sync`.
-- [Concurrency Guide](concurrency.md) — worker pools with `Channel[T]`, read-only `Shared[T]`, guarded state with `Mutex[T]`, `spawn` vs `spawn_os`, `wait_all`, and compile-time send safety.
-- [Building Web Apps](building-web-apps.md) — routing, JSON APIs, safe templates and static files, and how `stdlib/website` puts it all together.
-- [Performance](performance.md) — `--release` vs `--debug`, bounds-check elision, zero-alloc `.lines()`, bounded 512 KB radix sort, borrowing, and contiguous layouts.
-- [Safety and Proofs](safety-and-proofs.md) — how Kraken guarantees memory safety without a GC or `'a`, the Lean 4 soundness proofs, and the 21 fuzzers.
-- [Status, Proofs, and Roadmap](status-and-roadmap.md) — what works in v0.1, the Lean 4 memory-safety proofs, and what is next.
+- [Safety and Proofs](safety-and-proofs.md) — how memory safety is checked and proven.
+- [Status and Roadmap](status-and-roadmap.md) — what works today and what comes next.
+- [Changelog](changelog.md) — what is new in each version, and what to change in your programs.
+
+## Look it up
+
+- [Overview](ref-overview.md) — all parts of the reference.
+- [A to Z](ref-a-to-z.md) — every name, with a link.
+- [Compiler Errors](ref-compiler-errors.md) — what each error means and how to fix it.
+
+## Basics
+
+- [Syntax](ref-syntax.md) — comments, statements, line breaks and names.
+- [Keywords](ref-keywords.md) — every word with a meaning of its own.
+- [Operators](ref-operators.md) — every operator, and which one goes first.
+- [Variables and Constants](ref-variables.md) — `let`, `let mut` and `const`.
+
+## Types
+
+- [Integers](ref-integers.md) — whole numbers.
+- [Floats](ref-floats.md) — numbers with a fraction.
+- [Booleans and Characters](ref-bool-and-char.md) — `bool` and `char`.
+- [Conversions](ref-conversions.md) — `as`.
+- [Text](ref-text.md) — `str` and `&str`.
+- [Formatted Text](ref-formatted-text.md) — `f"..."`.
+- [Lists](ref-lists.md) — `[T]`.
+- [Fixed Arrays](ref-arrays.md) — `[T; N]`.
+- [Parts of Lists](ref-list-parts.md) — `&[T]`.
+- [Maps](ref-maps.md) — `[K: V]`.
+- [Optionals](ref-optionals.md) — `T?` and `none`.
+- [Structs](ref-structs.md) — `struct`.
+- [Enums](ref-enums.md) — `enum`.
+- [Function Types](ref-function-types.md) — `fn(int) -> int`.
+- [All Methods](ref-all-methods.md) — the methods of text, lists, maps, optionals and numbers.
+
+## Control flow
+
+- [If](ref-if.md) — `if`, `else` and `if let`.
+- [When](ref-when.md) — matching values.
+- [Loops](ref-loops.md) — `for`, `while`, `break` and `continue`.
+- [Iterators](ref-iterators.md) — types that work in a loop.
+
+## Functions and errors
+
+- [Functions](ref-functions.md) — `fn`, parameters, results and `main`.
+- [Methods](ref-methods.md) — functions inside a type.
+- [Traits](ref-traits.md) — the same functions for different types.
+- [Generics](ref-generics.md) — `[T]`.
+- [Errors](ref-errors.md) — `fails`, `fail`, `try` and `else`.
+- [Panics](ref-panics.md) — what stops a program.
+- [Built-in Functions](ref-built-in-functions.md) — `print`, `str`, `assert`, `replace` and `read_file`.
+
+## Memory
+
+- [Ownership](ref-ownership.md) — moves and copies.
+- [Borrowing](ref-borrowing.md) — `&` and `&mut`.
+- [From](ref-from.md) — `from`.
+- [Automatic Closing](ref-closing.md) — `auto fn close`.
+
+## Whole programs
+
+- [Modules](ref-modules.md) — files, imports and `pub`.
+- [Tests](ref-tests.md) — `test` and `assert`.
+- [Calling C](ref-c.md) — `extern "C"`.
+- [Grammar](ref-grammar.md) — the exact syntax.
+
+## Library
+
+- [Overview](std-overview.md) — all modules by task.
+
+## Data
+
+- [collections](std-collections.md) — sorting, sets, queues, sorted maps and pools.
+- [math](std-math.md) — sine, powers, logarithms and constants.
+- [regex](std-regex.md) — patterns in text.
+
+## Files and formats
+
+- [compress](std-compress.md) — gzip, zlib and deflate.
+- [csv](std-csv.md) — tables as text.
+- [encoding](std-encoding.md) — hexadecimal and base64.
+- [fs](std-fs.md) — files and folders.
+- [json](std-json.md) — JSON.
+- [path](std-path.md) — paths.
+- [toml](std-toml.md) — TOML.
+
+## Web and network
+
+- [docs](std-docs.md) — a manual from Markdown files.
+- [http](std-http.md) — a web server.
+- [markdown](std-markdown.md) — Markdown to HTML.
+- [net](std-net.md) — TCP, UDP and Unix sockets.
+- [template](std-template.md) — values in HTML.
+- [tls](std-tls.md) — encrypted connections.
+
+## System
+
+- [c](std-c.md) — text and bytes for C.
+- [clock](std-clock.md) — time.
+- [exec](std-exec.md) — running other programs.
+- [os](std-os.md) — arguments, environment and input.
+- [sync](std-sync.md) — tasks, channels and locks.
+
+## Storage and security
+
+- [crypto](std-crypto.md) — encryption, passwords and keys.
+- [hash](std-hash.md) — SHA-256 and signatures.
+- [sqlite](std-sqlite.md) — a database.
+
+## Tools
+
+- [Overview](tool-overview.md) — what `kraken` can do.
+- [Commands](tool-cli.md) — every command and option.
+- [Project File](tool-project.md) — `kraken.toml`.
+- [Formatter](tool-fmt.md) — `kraken fmt`.
+- [Linter](tool-lint.md) — `kraken lint` and its rules.
+- [Editors](tool-editors.md) — VS Code, Neovim and Zed.

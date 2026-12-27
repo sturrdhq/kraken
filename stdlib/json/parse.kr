@@ -25,6 +25,8 @@ pub struct ParseError {
 /// - A name that is there twice is an error.
 /// - A number has to fit the type of the field. `7.0` is a whole number, and `7.5` is not.
 ///
+/// A variant of an enum is `"Red"` or `{"type": "Circle", "r": 1.5}`, with `type` anywhere in the object.
+///
 /// These are refused as well, because no type can hold them or to protect the program:
 /// - more than 128 arrays and objects inside each other
 /// - a number that is too large for a float, such as `1e999`
@@ -42,6 +44,14 @@ fn read_value[T](parser: &mut Parser, level: int) -> T? {
     return none
 }
 
+/// The same for one variant of an enum with many of them. It is the one with the number `n`, for a `V` that is `[bool; n]`.
+/// The object starts at `start`, and `form` says how its `type` was read.
+// lint: allow(unused-function, unused-parameter, unused-type-parameter)
+fn read_variant[T, V](parser: &mut Parser, level: int, start: usize, form: u8) -> T? {
+    // The compiler writes this for each variant.
+    return none
+}
+
 fn reader(text: &str) -> Parser {
     return Parser(
         text: text,
@@ -53,6 +63,8 @@ fn reader(text: &str) -> Parser {
         name_copy: str(""),
         hidden: 0,
         spare: [],
+        types: [],
+        next_type: 0,
     )
 }
 
@@ -82,6 +94,18 @@ fn is_there(text: &str, start: usize, end: usize, wanted: &str) -> bool {
     return part == wanted
 }
 
+// How an enum is written, see `variant`: only the name of the variant, or an object. In the object, `type` is the first
+// member or a later one.
+const ONLY_NAME: u8 = 0u8
+const TYPE_FIRST: u8 = 1u8
+const TYPE_LATER: u8 = 2u8
+
+struct TypeAt {
+    object: usize
+    // Where its `type` has its value. 0 if it has none.
+    at: usize
+}
+
 struct Parser {
     text: &str
     // How many bytes have been read.
@@ -99,6 +123,10 @@ struct Parser {
     hidden: usize
     // At most one empty text. `quoted_escaped` makes each text in it.
     spare: [str]
+    // Where `type` is in objects that will be read again, in their order. See `find_type`.
+    types: [TypeAt]
+    // The first of them that wasn't read again yet.
+    next_type: usize
 
     /// Reads a value and the spaces before it. `level` is how many arrays and objects are around it.
     fn value(&mut self, level: int) -> Json? {
@@ -571,6 +599,103 @@ struct Parser {
         }
         self.at += 1
         return true
+    }
+
+    /// Reads the name of a variant of an enum: a text, or the member `type` of an object. `form` says which of these it
+    /// was. After `TYPE_LATER`, the reading has to go on after the `{` again. `what` is what an enum looks like, for the
+    /// message.
+    // lint: allow(unused-function)
+    fn variant(&mut self from what, level: int, form: &mut u8, what: &str) -> &str? from self {
+        if self.next_byte() == 34u8 {
+            *form = ONLY_NAME
+        } else {
+            if !self.open(123u8, level, what) { return none }
+            *form = TYPE_FIRST
+            if !self.goes_on("\"type\":") {
+                *form = self.find_type(level + 1) else { return none }
+            }
+            self.next_byte()
+        }
+        self.name_at = self.at
+        return self.part()
+    }
+
+    /// Goes to the value of the member `type`, and says if it is the first one.
+    ///
+    /// If it is a later one, this looks through everything before it, and that is read again afterwards. So it also notes
+    /// where `type` is in the objects there. Without that, every level of a deep value would look through the rest again.
+    fn find_type(&mut self, level: int) -> u8? {
+        let object = self.at - 1
+        let mut is_first = true
+        while true {
+            let name = self.name(is_first) else { break }
+            if name == "type" { return is_first ? TYPE_FIRST : TYPE_LATER }
+            if is_first {
+                while self.next_type < self.types.len() {
+                    let known = &self.types[self.next_type]
+                    let at = known.object == object ? known.at : 0usize
+                    self.next_type += 1
+                    if at != 0 {
+                        self.at = at
+                        return TYPE_LATER
+                    }
+                }
+                self.types.clear()
+                self.next_type = 0
+            }
+            if !self.skip_and_note(level) { return none }
+            is_first = false
+        }
+        if self.err_code == 0u8 { self.wrong(object, 22u8, "type") }
+        return none
+    }
+
+    /// The same as `skip`. For each object in the value that has another first member, it notes where `type` is.
+    fn skip_and_note(&mut self, level: int) -> bool {
+        let b = self.next_byte()
+        if b != 91u8 && b != 123u8 { return self.skip(level) }
+        if !self.open(b, level, "") { return false }
+        let mut is_first = true
+        if b == 91u8 {
+            while self.more(is_first) else { return false } {
+                if !self.skip_and_note(level + 1) { return false }
+                is_first = false
+            }
+            return true
+        }
+        let object = self.at - 1
+        let place = self.types.len()
+        let mut is_known = false
+        while true {
+            let name = self.name(is_first) else { return self.err_code == 0u8 }
+            let is_type = name == "type"
+            if is_first && !is_type { self.types.push(TypeAt(object: object, at: 0)) }
+            if is_type && !is_known {
+                is_known = true
+                if !is_first { self.types[place].at = self.at }
+            }
+            if !self.skip_and_note(level + 1) { return false }
+            is_first = false
+        }
+    }
+
+    /// Goes over the rest of an object that is a variant without fields.
+    // lint: allow(unused-function)
+    fn end_variant(&mut self, form: u8, level: int) -> bool {
+        let mut is_first = form == TYPE_LATER
+        let mut has_type = !is_first
+        while true {
+            let name = self.name(is_first) else { return self.err_code == 0u8 }
+            if name == "type" {
+                if has_type {
+                    self.twice()
+                    return false
+                }
+                has_type = true
+            }
+            if !self.skip(level) { return false }
+            is_first = false
+        }
     }
 
     /// The end of the whole text.

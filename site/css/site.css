@@ -14,6 +14,14 @@
   --code: #F1F6F4;
   --grey: #4A626A;
   --line: #D3DEDB;
+  --ground: #fff;          /* behind the page */
+  --deep: #06222B;         /* panels for output, and the Lean card */
+  --edge: #06222B;         /* around a yellow block */
+  --number: #5B737A;       /* line numbers */
+  --on-block: #06222B;     /* text on yellow */
+  --on-ink: #fff;          /* text on a button in the ink colour */
+  --hover: #0E333E;        /* that button under the mouse */
+  --line-2: #C9D6D2;       /* lines on the code colour */
 
   --ink-line: #21404A;     /* lines on the ink colour */
   --ink-text: #C5DADB;     /* text on the ink colour */
@@ -28,9 +36,28 @@
   --mono: "M PLUS 1 Code", ui-monospace, Menlo, monospace;
 }
 
+/* Dark mode, for pages that load js/theme.js. Code gets the colours that it has on the ink colour. */
+[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #E9F3F1;
+  --ground: #06222B;
+  --code: #0E333E;
+  --grey: var(--ink-dim);
+  --line: #21404A;
+  --deep: #03161C;
+  --edge: transparent;
+  --number: #7FA3AA;
+  --bad-line: #4A2F33;
+  --on-ink: #06222B;
+  --hover: #fff;
+  --line-2: #26505C;
+}
+[data-theme="dark"] .logo img { content: url("../img/logo-dark.svg"); }
+[data-theme="dark"] .foot .us img { content: url("../img/mark-dark.svg"); }
+
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; scroll-behavior: smooth; }
-body { background: #fff; color: var(--ink); font-family: var(--text); font-weight: 500; font-size: 17px; line-height: 29px; }
+body { background: var(--ground); color: var(--ink); font-family: var(--text); font-weight: 500; font-size: 17px; line-height: 29px; }
 h1, h2 { font-family: var(--head); font-weight: 400; }
 h3 { font-weight: 800; }
 code, pre, kbd { font-family: var(--mono); font-weight: 500; font-size: 1em; }
@@ -41,7 +68,7 @@ button, input, textarea { font: inherit; color: inherit; border: 0; border-radiu
 button { cursor: pointer; }
 :focus-visible { outline: 3px solid var(--coral); outline-offset: 3px; border-radius: 4px; }
 [hidden] { display: none !important; }
-.skip { position: absolute; left: -999px; top: 8px; z-index: 20; background: #fff; padding: 8px 14px; }
+.skip { position: absolute; left: -999px; top: 8px; z-index: 20; background: var(--ground); padding: 8px 14px; }
 .skip:focus { left: 8px; }
 
 /* A block of memory. Yellow is alive or finished, half is on its way, empty is not started. */
@@ -51,13 +78,13 @@ button { cursor: pointer; }
 .blk.wrong { background: var(--coral); border-color: var(--coral); }
 
 /* Buttons */
-.btn { display: inline-flex; align-items: center; justify-content: center; gap: 10px; height: 48px; padding: 0 22px; border: 2px solid var(--line); border-radius: 8px; background: #fff; font-weight: 700; font-size: 16px; line-height: 24px; white-space: nowrap; text-decoration: none; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 10px; height: 48px; padding: 0 22px; border: 2px solid var(--line); border-radius: 8px; background: var(--ground); font-weight: 700; font-size: 16px; line-height: 24px; white-space: nowrap; text-decoration: none; }
 .btn:hover { border-color: var(--ink); }
-.btn.main { background: var(--ink); border-color: var(--ink); color: #fff; }
-.btn.main:hover { background: #0E333E; border-color: #0E333E; }
+.btn.main { background: var(--ink); border-color: var(--ink); color: var(--on-ink); }
+.btn.main:hover { background: var(--hover); border-color: var(--hover); }
 
 /* Top bar */
-.top { position: relative; z-index: 10; background: #fff; }
+.top { position: relative; z-index: 10; background: var(--ground); }
 .top .in { display: flex; align-items: center; justify-content: space-between; height: 80px; padding: 0 40px; border-bottom: 1px solid var(--line); }
 .top .left { display: flex; align-items: center; gap: 56px; }
 .logo img { width: auto; height: 40px; }
@@ -71,17 +98,23 @@ button { cursor: pointer; }
 .menu-btn[aria-expanded="true"]::before { transform: translateY(5px) rotate(45deg); }
 .menu-btn[aria-expanded="true"]::after { transform: translateY(-5px) rotate(-45deg); }
 
+/* The switch between light and dark. It needs js/theme.js. */
+.theme-btn { flex-shrink: 0; width: 40px; height: 40px; }
+.theme-btn::before { content: ""; display: block; width: 24px; height: 24px; margin: 0 auto; background: var(--ink); mask: url("../img/moon.svg") center / contain no-repeat; }
+[data-theme="dark"] .theme-btn::before { mask-image: url("../img/sun.svg"); }
+:root:not([data-theme]) .theme-btn { display: none; }
+
 /* Code colours, on a light ground and on the ink colour */
 .k { color: #B92D0B; font-weight: 700; }
 .y { color: #0B5F8A; }
 .s { color: #0A7355; }
 .n { color: #855600; }
 .m { color: #566E75; }
-.ink .k { color: var(--bad); }
-.ink .y { color: #8FCBEB; }
-.ink .s { color: var(--mint); }
-.ink .n { color: var(--block); }
-.ink .m { color: var(--ink-dim); }
+:is(.ink, [data-theme="dark"]) .k { color: var(--bad); }
+:is(.ink, [data-theme="dark"]) .y { color: #8FCBEB; }
+:is(.ink, [data-theme="dark"]) .s { color: var(--mint); }
+:is(.ink, [data-theme="dark"]) .n { color: var(--block); }
+:is(.ink, [data-theme="dark"]) .m { color: var(--ink-dim); }
 .ink .d { color: #8FB0B6; }
 .ink .h { color: var(--block); font-weight: 700; }
 
@@ -90,7 +123,7 @@ button { cursor: pointer; }
 .code { --no: 42px; --arm: 52px; --lh: 26px; padding: 20px 0; background: var(--code); font-size: 15px; line-height: var(--lh); white-space: normal; overflow-x: auto; }
 .code code { display: block; min-width: max-content; }
 .ln { display: grid; grid-template-columns: var(--no) var(--arm) 1fr; }
-.ln::before { content: attr(data-n); color: #5B737A; text-align: right; }
+.ln::before { content: attr(data-n); color: var(--number); text-align: right; }
 .ln.bad { background: var(--bad-line); }
 .tx { padding-right: 12px; white-space: pre; min-height: var(--lh); }
 .ink.code, .ink .code { background: #0E333E; color: var(--ink-code); }
@@ -106,9 +139,9 @@ button { cursor: pointer; }
 .ln i.lent.to::before { bottom: auto; height: calc(var(--lh) / 2); }
 .ln i.own.to::before { left: 0; bottom: auto; width: 34px; height: 26px; background: url("../img/arm-end.svg") no-repeat; }
 .ln i.from::after, .ln i.ring::after, .ln i.lent.to::after { content: ""; position: absolute; }
-.ln i.own.from::after { left: 5px; top: calc(var(--lh) / 2 - 8px); width: 16px; height: 16px; border: 2px solid var(--ink); border-radius: 4px; background: var(--block); }
-.ln i.ring::after { left: 7px; top: calc(var(--lh) / 2 - 6px); width: 12px; height: 12px; border: 3px solid var(--coral); border-radius: 50%; background: #fff; }
-.ln i.lent.from::after, .ln i.lent.to::after { left: 6px; top: calc(var(--lh) / 2 - 7px); width: 14px; height: 14px; border: 3.5px solid var(--coral); border-radius: 50%; background: #fff; }
+.ln i.own.from::after { left: 5px; top: calc(var(--lh) / 2 - 8px); width: 16px; height: 16px; border: 2px solid var(--edge); border-radius: 4px; background: var(--block); }
+.ln i.ring::after { left: 7px; top: calc(var(--lh) / 2 - 6px); width: 12px; height: 12px; border: 3px solid var(--coral); border-radius: 50%; background: var(--ground); }
+.ln i.lent.from::after, .ln i.lent.to::after { left: 6px; top: calc(var(--lh) / 2 - 7px); width: 14px; height: 14px; border: 3.5px solid var(--coral); border-radius: 50%; background: var(--ground); }
 .ink .ln i.own.from::after { border: 0; left: 6px; top: calc(var(--lh) / 2 - 7px); width: 14px; height: 14px; border-radius: 3px; }
 
 /* Footer */
@@ -133,9 +166,9 @@ button { cursor: pointer; }
   .logo img { height: 32px; }
   .menu-btn { display: block; }
   .nav { display: none; }
-  .nav.open { position: absolute; left: 0; right: 0; top: 100%; display: flex; flex-direction: column; align-items: stretch; gap: 0; padding: 6px 20px 20px; background: #fff; border-bottom: 2px solid var(--ink); }
+  .nav.open { position: absolute; left: 0; right: 0; top: 100%; display: flex; flex-direction: column; align-items: stretch; gap: 0; padding: 6px 20px 20px; background: var(--ground); border-bottom: 2px solid var(--ink); }
   .nav.open a:not(.btn), .top .in .nav.open a[aria-current] { display: flex; align-items: center; height: 52px; padding: 0; border-bottom: 1px solid var(--line); }
-  .top .in .nav.open a[aria-current]::before { content: ""; width: 16px; height: 16px; margin-right: 10px; border: 2px solid var(--ink); border-radius: 4.5px; background: var(--block); }
+  .top .in .nav.open a[aria-current]::before { content: ""; width: 16px; height: 16px; margin-right: 10px; border: 2px solid var(--edge); border-radius: 4.5px; background: var(--block); }
   .nav.open .btn { margin-top: 16px; }
 }
 
@@ -153,3 +186,6 @@ button { cursor: pointer; }
   html { scroll-behavior: auto; }
   * { transition: none !important; }
 }
+
+/* A link without an address: there is no public repository yet. */
+a[href=""], li:has(> a[href=""]) { display: none; }
