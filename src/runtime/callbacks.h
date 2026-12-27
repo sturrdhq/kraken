@@ -14,7 +14,7 @@
 #if defined(KR_CALLED_BY_C)
 
 /* From here on, the task keeps its thread. It can already be like that. */
-KR_CRASH_LINK KR_HANDOVER KrHeld kr_c_hold(void) {
+KR_CRASH_LINK KR_NO_THREAD_CHECK KrHeld kr_c_hold(void) {
     KrWorker* w = *kr_worker_place();
     if (w == NULL || w->now == NULL) return (KrHeld){NULL, NULL};
     KrHeld held = {w, w->now};
@@ -23,7 +23,7 @@ KR_CRASH_LINK KR_HANDOVER KrHeld kr_c_hold(void) {
     return held;
 }
 
-KR_CRASH_LINK KR_HANDOVER void kr_c_let_go(KrHeld held) {
+KR_CRASH_LINK KR_NO_THREAD_CHECK void kr_c_let_go(KrHeld held) {
     if (held.task == NULL) return;
     KrWorker* w = (KrWorker*)held.worker;
     w->now = (KrTask*)held.task;
