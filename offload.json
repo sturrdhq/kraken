@@ -1,0 +1,4 @@
+{
+  "mac": true,
+  "setup": "sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang libclang-rt-18-dev llvm lld build-essential pkg-config >/dev/null && curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --component clippy --default-toolchain 1.93 >/dev/null 2>&1"
+}
