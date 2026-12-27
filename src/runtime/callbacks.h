@@ -6,7 +6,7 @@
  * The C code below the function belongs to one thread: its locks and `errno` do, and it does not
  * expect to go on in another one. So a task that waits in such a function keeps its thread. For
  * that, the worker forgets its task until C is done. Then a wait looks like one of a thread that
- * has no tasks, and the watcher adds a worker if the others need one.
+ * has no tasks. Before it, the worker lets one more run in its place.
  * ============================================================================ */
 #ifndef KR_STD_CALLBACKS
 #define KR_STD_CALLBACKS
@@ -28,6 +28,21 @@ KR_CRASH_LINK KR_UNUSED void kr_c_let_go(KrHeld held) {
     KrWorker* w = (KrWorker*)held.worker;
     w->now = (KrTask*)held.task;
     w->below = NULL;
+}
+
+/* A wait is about to begin. If it keeps the thread of a task, one more worker may be awake, as if the
+ * watcher had marked this one as stuck. But that would only see it after 10 ms or 20 ms. The mark goes
+ * when the task stops. */
+KR_UNUSED static void kr_c_keeps_thread(void) {
+    KrWorker* w = *kr_worker_place();
+    if (w == NULL || w->below == NULL || atomic_load(&w->stuck)) return;
+    kr_sys_lock(&kr_tasks.lock);
+    if (!atomic_exchange(&w->stuck, true)) {
+        kr_tasks.stuck++;
+        kr_tasks_allow();
+        if (kr_tasks_need_worker() && kr_tasks_ready() > 0) kr_tasks_add_worker();
+    }
+    kr_sys_unlock(&kr_tasks.lock);
 }
 
 /* So many tasks wait in a function that C has called. */

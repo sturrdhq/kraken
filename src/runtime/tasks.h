@@ -1866,9 +1866,11 @@ KR_UNUSED static size_t kr_limits_check(void) {
 }
 
 #if defined(KR_CALLED_BY_C)
-static void kr_c_wait_starts(KrWait* w, int64_t limit); /* in callbacks.h */
+static void kr_c_keeps_thread(void); /* in callbacks.h */
+static void kr_c_wait_starts(KrWait* w, int64_t limit);
 static void kr_c_wait_ends(void);
 #else
+#define kr_c_keeps_thread() ((void)0)
 #define kr_c_wait_starts(w, limit) ((void)0)
 #define kr_c_wait_ends() ((void)0)
 #endif
@@ -1877,6 +1879,7 @@ static void kr_c_wait_ends(void);
  * limit comes first, that is KR_WAIT_TIMED_OUT. */
 KR_UNUSED static int kr_wait(KrWait* w, int64_t limit) {
     if (w->task == NULL) {
+        kr_c_keeps_thread();
         kr_sys_lock(&w->lock);
         bool in_time = true;
         kr_c_wait_starts(w, limit);
@@ -1915,6 +1918,7 @@ KR_UNUSED static void kr_task_yield(void) {
 KR_UNUSED static void kr_task_sleep_ms(int64_t ms) {
     if (ms <= 0) return;
     if (kr_task_here() == NULL) {
+        kr_c_keeps_thread();
         kr_time_sleep_ms(ms);
         return;
     }

@@ -503,26 +503,78 @@ fn main() {
 /// Builds the C code of a program and the library with one of clang's checkers, and runs it. `kraken build` makes the small
 /// C functions between both, so they are written by hand here.
 fn check_with(checker: &str, main: &str) {
+    must_be_done(&["-O1", "-g", "-fno-sanitize-recover=all", &format!("-fsanitize={checker}")], main, &[]);
+}
+
+/// Builds the C code of a program and the library with `flags`, after `changes` in the code, and runs it.
+fn must_be_done(flags: &[&str], main: &str, changes: &[(&str, &str)]) {
     let project = Project::new(&format!("{DECLARED}{main}"));
-    let (code, made, wrong) = project.kraken(&["emit-c", "src/main.kr"]);
+    let (code, mut made, wrong) = project.kraken(&["emit-c", "src/main.kr"]);
     assert_eq!(code, Some(0), "{wrong}");
+    for (from, to) in changes {
+        assert_eq!(made.matches(from).count(), 1, "{from}");
+        made = made.replace(from, to);
+    }
     let small = "
 #include \"calls.h\"
 void kr_g_____c0_K_Kcall__now(void* f) { call_now((plain)f); }
 void kr_g_____c0_K_Kcall__often(void* f, int32_t n) { call_often((plain)f, n); }
 void kr_g_____c0_K_Kon__threads(void* f, int32_t n) { on_threads((plain)f, n); }
+bool kr_g_____c0_K_Kstays__on__thread(void* f) { return stays_on_thread((plain)f); }
 int32_t kr_g_____c0_K_Krepeats(void* data, int32_t n, void* f) { return repeats(data, n, (int (*)(int, const void*))f); }
 ";
     let at = |file: &str| project.0.join(file);
     fs::write(at("main.c"), made + small).expect("the C code");
     let mut clang = Command::new("clang");
-    clang.args(["-std=c11", "-fwrapv", "-w", "-O1", "-g", "-fexceptions", "-fno-sanitize-recover=all"]);
-    clang.arg(format!("-fsanitize={checker}")).arg("-I").arg(at("c")).arg(at("main.c")).arg(at("c/calls.c"));
+    clang.args(["-std=c11", "-fwrapv", "-w", "-fexceptions"]).args(flags);
+    clang.arg("-I").arg(at("c")).arg(at("main.c")).arg(at("c/calls.c"));
     let built = clang.arg("-o").arg(at("main")).args(["-lm", "-pthread"]).output().expect("clang");
     assert!(built.status.success(), "{}", text(&built.stderr));
     let ran = Command::new(at("main")).env("ASAN_OPTIONS", "detect_leaks=0").output().expect("the program");
     let wrong = text(&ran.stderr);
-    assert!(ran.status.success() && wrong.is_empty() && text(&ran.stdout) == "done\n", "{checker}: {wrong}");
+    assert!(ran.status.success() && wrong.is_empty() && text(&ran.stdout) == "done\n", "{flags:?}: {wrong}");
+}
+
+/// A task that waits in a function which C called keeps its thread. So it starts another worker for the others. Here, there is
+/// one processor, and the watcher that would do it later only looks every 100 seconds.
+#[test]
+fn a_task_that_keeps_its_thread_starts_another_worker() {
+    let main = "
+fn asks() {
+    let numbers = sync.channel[int](1)
+    let sender = numbers.sender
+    sync.spawn(|| { sender.send(7) })
+    let got = numbers.receiver.recv() else 0
+    if got != 7 { print(\"never here\") }
+}
+
+fn sleeps() {
+    let count = sync.mutex(0)
+    sync.sleep_ms(20)
+    count.update(|n| { *n += 1 })
+}
+
+fn main() {
+    let mut tasks: [sync.Task[bool]] = []
+    for i in 0..60 {
+        tasks.push(sync.spawn(|| stays_on_thread(asks) && (i % 10 > 0 || stays_on_thread(sleeps))))
+    }
+    for stayed in sync.wait_each(tasks) {
+        if !stayed { print(\"another thread\") }
+    }
+    print(\"done\")
+}
+";
+    let changes = [
+        ("#define KR_TASKS_LOOK_MS 10\n", "#define KR_TASKS_LOOK_MS 100000\n"),
+        (
+            "#ifndef KR_PROCESSORS",
+            "#define KR_PROCESSORS\nstatic size_t kr_processors(void) { return 1; }\n#ifndef KR_PROCESSORS",
+        ),
+    ];
+    let start = std::time::Instant::now();
+    must_be_done(&["-O2"], main, &changes);
+    assert!(start.elapsed().as_secs() < 90, "the watcher did it");
 }
 
 /// The threads that C starts use the same memory, locks and tasks as the rest of the program.
