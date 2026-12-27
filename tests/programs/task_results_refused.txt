@@ -1,0 +1,372 @@
+// Programs that use a task or its result in a wrong way, each with the first error and its help after `//>`.
+=== wait_twice
+import "std/sync"
+fn n() -> int { return 1 }
+fn main() {
+    let t = sync.spawn(n)
+    print(t.wait() + t.wait())
+}
+//> `t` was already moved
+//> a task gives its result once: keep it in a variable
+
+=== wait_in_a_loop
+import "std/sync"
+
+fn n() -> int { return 1 }
+
+fn main() {
+    let t = sync.spawn(n)
+    for i in 0..3 { print(t.wait()) }
+}
+//> `t` may have already been moved
+//> a task gives its result once: keep it in a variable
+
+=== wait_after_close
+import "std/sync"
+
+fn n() -> int { return 1 }
+
+fn main() {
+    let t = sync.spawn(n)
+    t.close()
+    print(t.wait())
+}
+//> `t` was already moved
+//> a task gives its result once: keep it in a variable
+
+=== wait_for_a_pointer
+import "std/sync"
+fn n() -> int { return 1 }
+fn main() {
+    let ts = [sync.spawn(n)]
+    for t in ts { print(t.wait()) }
+}
+//> `.wait()` takes `self` by value, not a borrow
+//> `sync.wait_each(tasks)` waits for all tasks in a list
+
+=== wait_each_twice
+import "std/sync"
+
+fn n() -> int { return 1 }
+
+fn main() {
+    let tasks = [sync.spawn(n)]
+    print(sync.wait_each(tasks))
+    print(sync.wait_each(tasks))
+}
+//> `tasks` was already moved
+
+=== lost_error
+import "std/sync"
+fn save() fails str { fail str("full") }
+fn main() { sync.spawn(save) }
+//> nobody would see the error of this task
+//> keep the task and write `try task.wait()`, or handle the error inside of the task
+
+=== lost_error_of_a_thread
+import "std/sync"
+fn save() fails str { fail str("full") }
+fn main() { sync.spawn_os(save) }
+//> nobody would see the error of this task
+//> keep the task and write `try task.wait()`, or handle the error inside of the task
+
+=== error_not_handled
+import "std/sync"
+fn n() -> int fails str { return 1 }
+fn main() {
+    let t = sync.spawn(n)
+    print(t.wait())
+}
+//> unhandled error from `wait`
+//> handle the error with `else err { ... }`
+
+=== error_of_wait_each_not_handled
+import "std/sync"
+
+fn n() -> int fails str { return 1 }
+
+fn main() { print(sync.wait_each([sync.spawn(n)])) }
+//> unhandled error from `std/sync.wait_each`
+
+=== nothing_as_a_value
+import "std/sync"
+fn n() {}
+fn main() {
+    let t = sync.spawn(n)
+    let x = t.wait()
+}
+//> `wait` does not return a value
+
+=== gives_a_borrow
+import "std/sync"
+fn n() -> &str { return "a" }
+fn main() {
+    let t = sync.spawn(n)
+    print(t.wait())
+}
+//> cannot send `&str` across tasks
+
+=== type_with_a_borrow
+import "std/sync"
+fn f(t: sync.Task[&str]) {}
+fn main() {}
+//> cannot send `&str` across tasks
+
+=== wrong_type
+import "std/sync"
+fn n() -> int { return 1 }
+fn main() {
+    let t: sync.Task[str] = sync.spawn(n)
+    print(t.wait())
+}
+//> type mismatch: expected `std/sync.Task[str]`, found `std/sync.Task[i64]`
+
+=== function_with_parameters
+import "std/sync"
+
+fn show(x: int, y: int) { print(x, y) }
+
+fn main() { sync.spawn(show) }
+//> `sync.spawn` starts a function without parameters, but this one has 2 parameters
+//> `sync.spawn2(show, ..)` gives it what it needs
+
+=== function_with_a_parameter_and_a_result
+import "std/sync"
+fn n(x: int) -> int { return x }
+fn main() {
+    let t = sync.spawn(n)
+    print(t.wait())
+}
+//> `sync.spawn` starts a function without parameters, but this one has a parameter
+
+=== no_function
+import "std/sync"
+
+fn main() { sync.spawn_os(5) }
+//> `sync.spawn_os` starts a function, but this is a `i64`
+
+=== void_in_another_type
+struct Box[T] { v: T }
+fn g(b: Box[void]) {}
+fn main() {}
+//> `void` cannot be used as a value type
+
+=== fails_in_another_type
+struct Box[T] { v: T }
+
+fn g(b: Box[int fails str]) {}
+
+fn main() {}
+//> `int fails str` is not a type of its own
+//> only a task can have it, as in `sync.Task[int fails str]`
+
+=== fails_in_a_list
+fn f(t: [int fails str]) {}
+
+fn main() {}
+//> expected `]`, found `fails`
+
+=== the_hidden_forms
+import "std/sync"
+
+fn n() {}
+
+fn main() { sync.spawn_only(n) }
+//> function `spawn_only` is private to "std/sync"
+
+=== inside_of_a_task
+import "std/sync"
+
+fn n() -> int { return 1 }
+
+fn main() {
+    let t = sync.spawn(n)
+    print(t.raw)
+}
+//> field `raw` of `std/sync.Task[i64]` is private
+
+=== a_list_of_tasks_thrown_away
+import "std/sync"
+fn save() fails str { fail str("full") }
+fn all() -> [sync.Task[void fails str]] { return [sync.spawn(save)] }
+fn main() { all() }
+//> nobody would see the error of this task
+//> keep the task and write `try task.wait()`, or handle the error inside of the task
+
+=== a_task_that_a_task_gives
+import "std/sync"
+fn save() fails str { fail str("full") }
+struct Job { name: str, task: (sync.Task[void fails str])? }
+fn job() -> Job { return Job(name: str("a"), task: sync.spawn(save)) }
+fn main() { sync.spawn(job).wait() }
+//> nobody would see the error of this task
+//> keep the task and write `try task.wait()`, or handle the error inside of the task
+
+=== written_void_for_a_number
+import "std/sync"
+
+fn number() -> int { return 1 }
+
+fn main() {
+    sync.spawn[void](number)
+}
+//> type mismatch: expected `fn()`, found `fn() -> i64`
+
+=== written_as_failing
+import "std/sync"
+
+fn number() -> int { return 1 }
+
+fn main() {
+    let t = sync.spawn[int fails str](number)
+}
+//> type mismatch: expected `fn() -> i64 fails str`, found `fn() -> i64`
+
+=== two_written_types
+import "std/sync"
+
+fn number() -> int { return 1 }
+
+fn main() {
+    sync.spawn[int, int](number)
+}
+//> `std/sync.spawn` takes 1 type argument, found 2
+
+=== value_with_a_result
+import "std/sync"
+
+fn number() -> int { return 1 }
+
+fn main() {
+    let start = sync.spawn
+    start(number)
+}
+//> type mismatch: expected `fn()`, found `fn() -> i64`
+
+=== a_task_or_nothing
+import "std/sync"
+
+fn work() {}
+
+fn main() {
+    let t = true ? sync.spawn(work) : work()
+}
+//> branch types do not match: `std/sync.Task[void]` vs `void`
+
+=== no_text_for_the_error
+import "std/sync"
+
+struct Plain { n: int }
+
+struct Other { n: int }
+
+fn plain() -> int fails Plain { fail Plain(n: 1) }
+
+fn text() -> int fails str { fail str("a") }
+
+fn view() -> int fails &str { fail "a" }
+
+fn load() -> int fails str { return try sync.spawn(plain).wait() }
+
+fn main() {}
+//> `try` error type `Plain` does not match `load`'s `fails str`
+//> write `impl Debug for Plain { fn string(&self) -> str { ... } }`, which says its text
+
+=== no_from_for_the_error
+import "std/sync"
+
+struct Plain { n: int }
+
+struct Other { n: int }
+
+fn plain() -> int fails Plain { fail Plain(n: 1) }
+
+fn text() -> int fails str { fail str("a") }
+
+fn view() -> int fails &str { fail "a" }
+
+fn load() -> int fails Other { return try sync.spawn(plain).wait() }
+
+fn main() {}
+//> `try` error type `Plain` does not match `load`'s `fails Other`
+//> write `impl From[Plain] for Other { fn from(error: Plain) -> Self { ... } }`
+
+=== no_from_for_the_errors_of_a_list
+import "std/sync"
+
+struct Plain { n: int }
+
+struct Other { n: int }
+
+fn plain() -> int fails Plain { fail Plain(n: 1) }
+
+fn text() -> int fails str { fail str("a") }
+
+fn view() -> int fails &str { fail "a" }
+
+fn load() -> [int] fails Other { return try sync.wait_each([sync.spawn(plain)]) }
+
+fn main() {}
+//> `try` error type `Plain` does not match `load`'s `fails Other`
+//> write `impl From[Plain] for Other { fn from(error: Plain) -> Self { ... } }`
+
+=== a_text_of_a_task_as_a_view
+import "std/sync"
+
+struct Plain { n: int }
+
+struct Other { n: int }
+
+fn plain() -> int fails Plain { fail Plain(n: 1) }
+
+fn text() -> int fails str { fail str("a") }
+
+fn view() -> int fails &str { fail "a" }
+
+fn load() -> int fails &str { return try sync.spawn(text).wait() }
+
+fn main() {}
+//> `try` error type `str` does not match `load`'s `fails &str`
+//> write `fails str`: a `&str` would point into a text that is gone
+
+=== lost_in_a_closure
+import "std/sync"
+
+fn only(f: &fn()) { f() }
+
+fn half() -> int fails str { fail "half" }
+
+fn main() {
+    only(|| {
+        sync.spawn(half)
+        print(1)
+    })
+}
+//> nobody would see the error of this task
+//> keep the task and write `try task.wait()`, or handle the error inside of the task
+
+=== lost_at_the_end_of_a_closure
+import "std/sync"
+
+fn only(f: &fn()) { f() }
+
+fn half() -> int fails str { fail "half" }
+
+fn main() {
+    only(|| sync.spawn(half))
+}
+//> nobody would see the error of this task
+//> keep the task and write `try task.wait()`, or handle the error inside of the task
+
+=== a_closure_that_waits_twice
+import "std/sync"
+
+fn twice(f: &fn() -> int) -> int { return f() + f() }
+
+fn seven() -> int { return 7 }
+
+fn main() {
+    let task = sync.spawn(seven)
+    print(twice(|| task.wait()))
+}
+//> this closure can't give `task` away

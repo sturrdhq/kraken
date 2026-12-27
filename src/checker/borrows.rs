@@ -1128,6 +1128,9 @@ impl<'a> FnChecker<'a> {
             true => found.with_primary_label("moved in a previous loop iteration"),
             false => found.with_primary_label(used).with_label(moved_at, moved),
         };
+        if self.registry.result_of_task(ty).is_some() {
+            return found.with_help("a task gives its result once: keep it in a variable");
+        }
         found.with_help(format!("borrow it with `&{name}`{copy}"))
     }
 

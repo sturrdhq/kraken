@@ -12,6 +12,15 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **Lists**: `users.filter(|u| u.age > 17)`, and `map`, `find`, `any`, `all` and `count`. `filter` and `find` point into the list, and numbers are copied. A chain such as `users.filter(..).map(..)` makes one list, and none with a `for` loop or `.len()` after it. `users.sort_by(|a, b| a.age < b.age)` sorts the list, and `users.retain(|u| u.age > 17)` removes the others from it.
 - **Changed, can break programs: `&fn(..)` now means a closure.** A pointer to a variable that holds a function is written `&(fn(..))`, and `&mut (fn(..))` to put another function in there. Before: `fn swap(f: &mut fn(int) -> int) { *f = half }`. Now: `fn swap(f: &mut (fn(int) -> int)) { *f = half }`. For the old form, the compiler says what to write.
 
+## 0.2.5
+
+- After a crash, the message lists the functions that led there, each with file, line and column, in debug and in release: `called by receipt at src/main.kr:21:12`.
+- `sync.spawn(f)` and `sync.spawn_os(f)` give a task, and `task.wait()` gives the result of `f`: `let n = sync.spawn(count).wait()`. If `f` can fail, so does `wait`: `try task.wait()`. `sync.wait_each(tasks)` waits for a whole list and gives all results in order. The type is `sync.Task[int]`, `sync.Task[int fails str]` or, for a function without a result, `sync.Task[void]`. Programs that don't wait are the same machine code as before.
+
+### Repaired
+
+- A `? :` inside of another one, with only calls that give nothing, didn't compile: `a ? f() : b ? g() : h()`.
+
 ## 0.2.4
 
 ### New
@@ -34,7 +43,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
-- The compiler accepted some wrong programs that could read memory after it was freed. It refuses them now. If you have an older version, update. <!-- later -->
+- The compiler accepted some wrong programs that could read memory after it was freed. It refuses them now. If you have an older version, update.
 
 ## 0.2.2
 
