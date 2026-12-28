@@ -3354,7 +3354,7 @@ fn main() {
                     s.spawn(move || run(bin, &[mode]));
                 }
             });
-            let out = Command::new(&bin).arg("full").arg(dir.0.join("full.txt")).output().unwrap();
+            let out = Command::new(&bin).arg("full").arg(dir.0.join("full.txt")).output_in_time().unwrap();
             let error = String::from_utf8_lossy(&out.stderr);
             assert!(!out.status.success(), "{name}");
             assert_eq!(error, "kraken panic: can't write the output: File too large\n", "{name}");
