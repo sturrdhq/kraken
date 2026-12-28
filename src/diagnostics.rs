@@ -522,14 +522,16 @@ pub fn why(err: &io::Error) -> String {
     }
 }
 
+/// Nobody but the system stops clang with signal 9.
 pub const NO_MEMORY: &str = "most likely because there was not enough memory";
 
-/// How a program ended that a signal stopped, such as "stopped by signal 11 (SIGSEGV)". It can't say that itself. Linux sends
-/// signal 9 to a large program if the memory is full.
+/// Who stops a program of the user with signal 9.
+pub const WHO_KILLS: &str = "the system does that if there is not enough memory, and so does `kill -9`";
+
+/// How a program ended that a signal stopped, such as "stopped by signal 11 (SIGSEGV)". It can't say that itself.
 pub fn how_stopped(status: ExitStatus) -> Option<String> {
-    let signal = status.signal()?;
-    let name = ExitStatus::from_raw(signal).to_string().replacen("signal: ", "signal ", 1);
-    Some(if signal == 9 { format!("stopped by {name}, {NO_MEMORY}") } else { format!("stopped by {name}") })
+    let name = ExitStatus::from_raw(status.signal()?).to_string();
+    Some(format!("stopped by {}", name.replacen("signal: ", "signal ", 1)))
 }
 
 fn severity_name(severity: Severity) -> &'static str {

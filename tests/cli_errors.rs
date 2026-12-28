@@ -395,11 +395,12 @@ fn when_clang_is_stopped() {
     for only in ["-c", "c-header", "-include-pch", "-o program"] {
         assert_eq!(build("", &["build", "large.kr", "-o", "program"], only, kill), refused(&format!("error: {killed}")), "{only}");
     }
-    let others: [(&str, &[&str], &str); 5] = [
+    let others: [(&str, &[&str], &str); 6] = [
         ("", &["build", "app.kr"], ""),
         ("", &["run", "app.kr"], "-o"),
         ("", &["build", "app.kr", "--cpu=native"], "/dev/null"),
         ("header", &["build", "main.kr"], "-MD"),
+        ("header", &["build", "main.kr"], "-fsyntax-only"),
         ("c", &["build"], "one.c"),
     ];
     for (inside, args, only) in others {
@@ -409,10 +410,12 @@ fn when_clang_is_stopped() {
     assert_eq!((code, err), (Some(1), format!("error: could not compile tests in `tests.kr`: {killed}\n")));
 
     let script = "echo 'clang: line 2: Killed' >&2; exit 137";
+    let full = "echo 'LLVM ERROR: out of memory' >&2; exit 134";
     let linker = "echo 'clang: error: unable to execute command: Killed' >&2; exit 1";
     for (how, want) in [
         ("kill -11 $$", "`clang` was stopped by signal 11 (SIGSEGV)".to_string()),
         ("exit 1", "`clang` failed without a message (exit status: 1)".to_string()),
+        (full, format!("`clang` was stopped by signal 6 (SIGABRT), {memory}:\nLLVM ERROR: out of memory\nhelp: close other programs, then build again")),
         ("echo 'no idea' >&2; exit 1", "`clang` failed:\nno idea\n".to_string()),
         ("exit 137", killed.clone()),
         (script, killed.replace("\nhelp", ":\nclang: line 2: Killed\nhelp")),
@@ -431,9 +434,10 @@ fn when_the_program_is_stopped() {
     let main = format!("import \"std/os\"\n\n{raise}fn main() {{\n    print(\"start\")\n    let signal = os.args()[1].parse_int() else {{ return }}\n    raise(signal as i32)\n}}\n");
     let tests = format!("{raise}test \"silent\" {{ raise(9) }}\ntest \"loud\" {{\n    print(\"start\")\n    raise(9)\n}}\ntest \"panic\" {{ assert(1 == 2) }}\n");
     let folder = Folder::with(&[("main.kr", &main), ("tests.kr", &tests)]);
-    let killed = "stopped by signal 9 (SIGKILL), most likely because there was not enough memory";
+    let killed = "stopped by signal 9 (SIGKILL)";
+    let who = "the system does that if there is not enough memory, and so does `kill -9`";
     for (signal, want) in [
-        ("9", format!("error: the program was {killed}\n")),
+        ("9", format!("error: the program was {killed}\nhelp: {who}\n")),
         ("11", "error: the program was stopped by signal 11 (SIGSEGV)\n".to_string()),
         // After Ctrl+C, or if nobody reads the output any more, everybody knows.
         ("2", String::new()),
@@ -442,8 +446,8 @@ fn when_the_program_is_stopped() {
         assert_eq!(kraken(&folder.0, &["run", "main.kr", "--", signal]), (Some(1), "start\n".to_string(), want));
     }
     let (_, out, _) = kraken(&folder.0, &["test", "tests.kr"]);
-    assert_eq!(out.matches(&format!("        the test was {killed}\n")).count(), 2, "{out}");
-    assert!(out.contains(&format!("        start\n        the test was {killed}\n")), "{out}");
+    assert_eq!(out.matches(&format!("        the test was {killed}: {who}\n")).count(), 2, "{out}");
+    assert!(out.contains(&format!("        start\n        the test was {killed}: {who}\n")), "{out}");
     assert!(out.contains("assertion failed") && !out.contains("signal 6"), "{out}");
 }
 

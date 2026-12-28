@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::ast::Item;
 use crate::cpu::Cpu;
-use crate::diagnostics::{ColorMode, Failure, how_stopped, why};
+use crate::diagnostics::{ColorMode, Failure, WHO_KILLS, how_stopped, why};
 use crate::{c_code, ir, lexer, modules, parallel_build, parser, print_usage, unknown_option, unused};
 
 struct Options {
@@ -177,6 +177,7 @@ pub fn run(args: &[String]) {
                     }
                     let is_silent = stdout.trim().is_empty() && stderr.trim().is_empty();
                     match how_stopped(out.status) {
+                        Some(how) if out.status.signal() == Some(9) => println!("        the test was {how}: {WHO_KILLS}"),
                         // After a panic (6) the test has said why.
                         Some(how) if is_silent || out.status.signal() != Some(6) => println!("        the test was {how}"),
                         None if is_silent => println!("        test process exited with {}", out.status),

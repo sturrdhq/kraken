@@ -47,13 +47,19 @@ pub fn stopped(name: &str, out: &Output) -> Option<String> {
     let said = said.trim_end();
     // A script that starts the real clang, such as one for a cache, ends with 128 and the number of the signal.
     let by_script = out.status.code().filter(|code| (129..=159).contains(code)).map(|code| ExitStatus::from_raw(code - 128));
-    let how = match by_script.or(Some(out.status)).and_then(how_stopped) {
+    let status = by_script.unwrap_or(out.status);
+    // Clang starts the linker and sometimes itself once more, and says how that one ended.
+    let no_memory = ["unable to execute command: Killed", "LLVM ERROR: out of memory"];
+    let is_full = status.signal() == Some(9) || no_memory.iter().any(|text| said.contains(text));
+    let mut how = match how_stopped(status) {
         Some(how) => format!("was {how}"),
-        // Clang starts the linker and sometimes itself once more, and says how that one ended.
-        None if said.contains("unable to execute command: Killed") => format!("failed, {NO_MEMORY}"),
+        None if is_full => "failed".to_string(),
         None if said.is_empty() => format!("failed without a message ({})", out.status),
         None => return None,
     };
+    if is_full {
+        how += &format!(", {NO_MEMORY}");
+    }
     Some(if said.is_empty() { format!("`{name}` {how}") } else { format!("`{name}` {how}:\n{said}") })
 }
 
