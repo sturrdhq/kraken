@@ -824,7 +824,7 @@ impl<'a> FnChecker<'a> {
                     }
                     Type::Error => ExprInfo::error(),
                     Type::CPtr { .. } => {
-                        self.report(c_types::only_c_reads(&info.ty, span));
+                        self.report(c_types::only_c_reads(self.registry, &info.ty, span));
                         ExprInfo::error()
                     }
                     other => {

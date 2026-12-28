@@ -1,0 +1,9 @@
+extern "C" from "values.h" {
+    struct color
+    struct pair { a: i32, b: i32 }
+    fn mix(part: i32, a: color, b: *color) -> color
+    fn call(f: fn(pair))
+    fn count(a: &pair, b: [pair; 2]) -> pair?
+}
+
+fn main() {}

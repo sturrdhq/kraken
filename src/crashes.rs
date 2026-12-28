@@ -432,7 +432,7 @@ impl<'a> Crashes<'a> {
     }
 
     /// Whether a function of the program that shows one of these parts can crash.
-    pub fn can_crash_in_parts(&self, parts: &[IrFormatPart]) -> bool {
+    fn can_crash_in_parts(&self, parts: &[IrFormatPart]) -> bool {
         strings_called(self.registry, parts).iter().any(|name| !self.calm.contains(name.as_str()))
     }
 
@@ -527,6 +527,8 @@ impl<'a> Crashes<'a> {
                 _ => false,
             },
             IrInst::EqBehind { ty, .. } => own_equals(ty),
+            // If the disk is full, for example.
+            IrInst::Print { .. } | IrInst::AddFormat { printed: Printed::Yes | Printed::If(_), .. } => true,
             IrInst::AddFormat { parts, .. } => self.can_crash_in_parts(parts),
             IrInst::ListContains { elem_ty, .. } | IrInst::ArrayContains { elem_ty, .. } => own_equals(elem_ty),
             IrInst::ListChange { op, list, .. } => matches!(op, ListOp::Insert | ListOp::RemoveRange) || is_checked(list),
@@ -598,7 +600,6 @@ impl<'a> Crashes<'a> {
             | IrInst::FloatMathBinary { .. }
             | IrInst::IntAbs { .. }
             | IrInst::IntMath { .. }
-            | IrInst::Print { .. }
             | IrInst::Format { .. }
             | IrInst::Drop { .. }
             | IrInst::DropParts { .. } => false,
