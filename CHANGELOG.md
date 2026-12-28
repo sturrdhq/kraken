@@ -8,10 +8,6 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
-### Repaired
-
-- Repaired: a `&` that a function or a closure makes out of a `&mut` in a list, a map, an optional or an enum keeps the way to its data locked, also after another function has stored it. Before, a program could change the data while the `&` was still in use, and then read memory that was gone.
-
 ## 0.5.0
 
 Programs can call web services, a page can send news to its visitors bit by bit, and files can stay open for writing. Three changes break programs.
@@ -89,6 +85,7 @@ Programs can call web services, a page can send news to its visitors bit by bit,
 
 ### Repaired
 
+- **Some programs that used freed memory were accepted**, if a function or a closure made a `&` out of a `&mut`. Now the compiler refuses them.
 - **Writing into a pipe whose reader has gone is an error now**, `Broken pipe`. This goes for `fs.write_file`, `fs.append_file`, `fs.copy_file` and an open `fs.File`. Before, the program ended without a message. `print` still ends it, as in `program | head`.
 - On a Mac, a task that waits for a connection no longer sleeps on although something has arrived. This could happen if several tasks used the same connection at the same moment, for example a `TcpStream` in a `Shared`.
 - Tasks that are ready keep their place in the line, also if the thread that should run them has to sleep. Before, tasks that were ready later could go first.
