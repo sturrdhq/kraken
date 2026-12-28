@@ -91,7 +91,7 @@ struct AnswerReader {
     /// Reads as much as it can. Returns whether the answer is complete.
     fn read(&mut self) -> bool fails BadAnswer {
         let is_done = try self.go_on()
-        self.drop_input()
+        self.drop_input(is_done)
         // Nobody has asked for more, so what comes after the answer can't be for the next call.
         if is_done && !self.input.is_empty() { self.can_stay = false }
         return is_done
@@ -320,11 +320,11 @@ struct AnswerReader {
         self.left -= size
     }
 
-    /// Drops the part of the input that has been read. It waits until that is at least half of it, so each byte is moved
-    /// only a few times.
-    fn drop_input(&mut self) {
+    /// Drops the part of the input that has been read. Before the answer is complete, it waits until that is at least
+    /// half of it, so each byte is moved only a few times.
+    fn drop_input(&mut self, is_done: bool) {
         let left = self.input.len() - self.at
-        if self.at < left { return }
+        if self.at < left && !is_done { return }
         for i in 0..left { self.input[i] = self.input[self.at + i] }
         self.input.truncate(left)
         self.at = 0
