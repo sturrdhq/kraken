@@ -389,9 +389,9 @@ fn main() {
 //>  6 |     let mut seen: collections.Set[User] = collections.Set.new()
 //>    |                   ^^^^^^^^^^^^^^^^^^^^^ used here
 //>    |
-//>   ::: <std>/collections/set.kr:13:14
+//>   ::: <std>/collections/set.kr:16:14
 //>    |
-//> 13 |     values: [T: Nothing]
+//> 16 |     values: [T: Nothing]
 //>    |              - needed here in the library
 //>    = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
 //>    = note: in `Set[User]` (`T` is `User`)
