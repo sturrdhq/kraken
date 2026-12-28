@@ -1550,15 +1550,16 @@ struct Pair[T] { id: T, rating: float }
 
 struct HTTPUser { id: int, rating: float }
 
+impl Hashable for HTTPUser { fn key(&self) -> int { return self.id } }
+
 fn show(all: &[Pair[int]]) { print(all.len()) }
 
 fn main() {
     let mut a: [int: str] = [:]
-    let mut b: [int: str] = [:]
+    let mut b: [HTTPUser: str] = [:]
     let pair = Pair(id: 1, rating: 4.5)
-    let http_user = HTTPUser(id: 1, rating: 4.5)
     a[pair.id] = "a"
-    b[http_user.id] = "a"
+    b[HTTPUser(id: 1, rating: 4.5)] = "a"
     show(&[pair])
     print(a.len(), b.len())
 }
