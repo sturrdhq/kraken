@@ -15,6 +15,10 @@ use crate::ast::{Node, in_block};
 /// More lists than this in one loop aren't looked up before it.
 const MOST_ROWS: usize = 6;
 
+/// A loop that adds up whole numbers only looks up its lists if it has so many turns. Clang adds several at once and puts these
+/// sums together after the loop, and the next loop has to wait for that.
+const MANY_TURNS: u128 = 64;
+
 /// One step from a variable to a list in it.
 #[derive(Debug, Clone, PartialEq)]
 enum Step {
@@ -159,6 +163,10 @@ fn mentions<'a>(body: &'a Block, may_change: &dyn Fn(&Expr, &str) -> bool) -> Op
     (!has_closure).then_some(found)
 }
 
+fn behind_pointer(ty: &Type) -> &Type {
+    if let Type::Ref { inner, .. } = ty { inner } else { ty }
+}
+
 /// What a loop and its body say about the names in it.
 struct Around<'a> {
     /// The variable of the loop.
@@ -168,7 +176,12 @@ struct Around<'a> {
     body: &'a Block,
 }
 
-impl Around<'_> {
+impl<'a> Around<'a> {
+    fn new(counted: &Counted<'a>, body: &'a Block) -> Self {
+        let item = counted.item.as_ref().map(|item| item.name.name.as_str());
+        Around { it: &counted.binding.name, item, body }
+    }
+
     /// True if `name` is the same variable in the body as before the loop.
     fn is_from_outside(&self, name: &str) -> bool {
         name != self.it && self.item != Some(name) && !block_shadows_var(self.body, name)
@@ -208,8 +221,8 @@ impl<'a> FnLowerer<'a> {
         Some(Path { root, steps: steps.iter().map(step).collect::<Option<_>>()? })
     }
 
-    /// The type of the list at `path`, if only structs, lists and arrays lead to it, and whether its items can be changed:
-    /// not if there is a `&` on the way.
+    /// The type of what is at `path`, if only structs, lists and arrays lead to it. It can be behind a pointer. And whether it
+    /// can be changed: not if there is a `&` on the way.
     fn type_at(&self, path: &Path) -> Option<(Type, bool)> {
         let mut can_change = true;
         let mut behind = |ty: Type| match ty {
@@ -232,17 +245,13 @@ impl<'a> FnLowerer<'a> {
                 _ => return None,
             };
         }
-        let is_list = matches!(behind(ty.clone())?, Type::List(_));
-        is_list.then_some((ty, can_change))
+        behind(ty.clone())?;
+        Some((ty, can_change))
     }
 
     /// The lists that this loop can look up before it starts.
     pub(super) fn plan_rows(&mut self, counted: &Counted, body: &Block) -> Vec<Row> {
-        let around = Around {
-            it: &counted.binding.name,
-            item: counted.item.as_ref().map(|item| item.name.name.as_str()),
-            body,
-        };
+        let around = Around::new(counted, body);
         // Most loops have nothing for this.
         let mut is_possible = false;
         in_block(body, &mut |node| {
@@ -274,6 +283,7 @@ impl<'a> FnLowerer<'a> {
                 known.patterns.push(pattern);
             } else if found.len() < MOST_ROWS
                 && let Some((ty, can_change)) = self.type_at(&path)
+                && matches!(behind_pointer(&ty), Type::List(_))
             {
                 found.push(Found { path, ty, can_change, patterns: vec![pattern] });
             }
@@ -336,6 +346,35 @@ impl<'a> FnLowerer<'a> {
             is_unknown |= self.path(path.root, &place.steps[..depth], Some(around)).is_none_or(|found| !rows.contains(&found));
         }
         !(row.can_change && may_change && is_unknown)
+    }
+
+    /// Goes to `slow_bb` if the loop has too few turns to be worth the lookup of `rows` before it. `end` is the first number
+    /// after the last turn, and it is above the start here.
+    pub(super) fn check_turns(&mut self, rows: &[Row], body: &Block, counted: &Counted, (end, int): (LocalId, IntType), slow_bb: BlockId) {
+        if rows.is_empty() || !self.adds_whole_numbers(body, counted) {
+            return;
+        }
+        // With a start of at least 0, the number of turns fits into a size: a loop over numbers with 128 bits has no `rows`.
+        let start = self.not_negative(counted.start_id, int, slow_bb);
+        let end = self.as_size(end, int);
+        let turns = self.compute(BinaryOp::Sub, end, start);
+        let many = self.size(MANY_TURNS);
+        self.go_on_if(BinaryOp::GtEq, turns, many, slow_bb);
+    }
+
+    /// True for a loop like `for j in 0..n { sum += m[i][j] }` with whole numbers.
+    fn adds_whole_numbers(&self, body: &Block, counted: &Counted) -> bool {
+        let around = Around::new(counted, body);
+        let mut found = false;
+        in_block(body, &mut |node| {
+            let Node::Stmt(Stmt { kind: StmtKind::Assign { target, .. }, .. }) = node else { return };
+            // The same number in each turn, as in `self.sum += x`, and not `m[i][j] += x`.
+            found |= written(target).filter(|place| around.is_from_outside(place.root)).is_some_and(|place| {
+                let path = self.lookup_var(place.root).and_then(|(root, _)| self.path(root, &place.steps, Some(&around)));
+                path.and_then(|path| self.type_at(&path)).is_some_and(|(ty, _)| matches!(behind_pointer(&ty), Type::Int(_)))
+            });
+        });
+        found
     }
 
     /// Looks up each of `rows`. Goes to `slow_bb` if one of them isn't there, or if the loop writes into one that can be the
@@ -476,6 +515,7 @@ impl<'a> FnLowerer<'a> {
 #[cfg(test)]
 mod tests {
     use super::super::tests::lower_src;
+    use super::MANY_TURNS;
 
     /// What the loops in `body` can use.
     const AROUND: &str = "
@@ -554,6 +594,20 @@ fn f(m: &mut [[int]], b: &[[int]], c: &mut [[Cell]], t: &mut Table, d: &mut [[[i
             ("for j in 0..n { sum += m[i][j] + m[j][i] }", (1, 0)),
         ] {
             assert_eq!(found(body), want, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_sum_of_whole_numbers_needs_many_turns() {
+        for (body, is_sum) in [
+            ("for j in 0..n { sum += m[i][j] }", true),
+            ("for j in 0..n { if m[i][j] > 3 { t.at += 1 } }", true),
+            ("for j in 0..n { m[k][j] += m[i][j] }", false),
+            ("for j in 0..n { let mut sum = 1; sum += m[i][j]; m[k][j] = sum }", false),
+        ] {
+            let ir = lower_src(&AROUND.replace("BODY", body)).format_ir();
+            let f = &ir[ir.find("fn f(").expect("f")..];
+            assert_eq!(f[..f.find("\n}").expect("the end")].contains(&format!("Int({MANY_TURNS}, false, Usize)")), is_sum, "{body}");
         }
     }
 

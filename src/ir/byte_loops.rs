@@ -374,7 +374,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// `value` as a size. Goes to `slow_bb` if it is below 0.
-    fn not_negative(&mut self, value: LocalId, int: IntType, slow_bb: BlockId) -> LocalId {
+    pub(super) fn not_negative(&mut self, value: LocalId, int: IntType, slow_bb: BlockId) -> LocalId {
         if int.is_signed() {
             let zero = self.new_local("_zero", Type::Int(int));
             self.emit(IrInst::Const { dst: zero, value: IrConst::Int(0, false, int) });

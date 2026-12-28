@@ -3759,7 +3759,14 @@ impl<'a> FnLowerer<'a> {
 
     /// Lowers a loop that counts from `start_id` up to `end_id`.
     fn lower_counted_loop(&mut self, counted: Counted, body: &Block) {
-        let Counted { binding, idx_var, start_id, end_id, with_last, start, .. } = counted;
+        let is_small = !block_shadows_var(body, &counted.binding.name) && !block_has_loops(body) && block_stmt_count(body) <= 32;
+        let rows = if is_small { self.plan_rows(&counted, body) } else { Vec::new() };
+        self.lower_loop_with_rows(&counted, body, &rows);
+    }
+
+    /// The same, and the loop can look up `rows` before it starts. If it can't use them, it goes as if there were none.
+    fn lower_loop_with_rows(&mut self, counted: &Counted, body: &Block, rows: &[Row]) {
+        let &Counted { binding, idx_var, start_id, end_id, with_last, start, .. } = counted;
         let enters = if with_last { BinaryOp::LtEq } else { BinaryOp::Lt };
         let idx_ty = self.locals[idx_var].ty.clone();
         let int_t = match idx_ty {
@@ -3769,14 +3776,12 @@ impl<'a> FnLowerer<'a> {
         let binding_shadowed = block_shadows_var(body, &binding.name);
         let is_innermost = !block_has_loops(body);
         let is_small = is_innermost && !binding_shadowed && block_stmt_count(body) <= 32;
-        let rows = if is_small { self.plan_rows(&counted, body) } else { Vec::new() };
-        let version_plan = if is_small { self.plan_loop_versioning(&counted, int_t, body, &rows) } else { None };
+        let version_plan = if is_small { self.plan_loop_versioning(counted, int_t, body, rows) } else { None };
 
         if let Some(plan) = version_plan {
             let exit_bb = self.new_block();
             let guard_bb = self.new_block();
             let slow_body_bb = self.new_block();
-            let slow_step_bb = self.new_block();
 
             let enter_cmp = self.new_local("_enter", Type::Bool);
             self.emit(IrInst::Binary {
@@ -3793,7 +3798,8 @@ impl<'a> FnLowerer<'a> {
 
             self.switch_to(guard_bb);
             let after_last = if with_last { self.after_last(end_id, int_t, slow_body_bb) } else { end_id };
-            self.look_up_rows(&rows, slow_body_bb);
+            self.check_turns(rows, body, counted, (after_last, int_t), slow_body_bb);
+            self.look_up_rows(rows, slow_body_bb);
             self.emit_loop_version_guards(
                 &plan,
                 start_id,
@@ -3816,7 +3822,7 @@ impl<'a> FnLowerer<'a> {
             self.switch_to(fast_body_bb);
             let mut fast_rules = counted.rules.clone();
             fast_rules.extend(plan.fast_rules.iter().copied());
-            self.lower_range_loop_body(&counted, &fast_rules, &rows, fast_step_bb, exit_bb, body);
+            self.lower_range_loop_body(counted, &fast_rules, rows, fast_step_bb, exit_bb, body);
 
             self.switch_to(fast_step_bb);
             self.emit_range_loop_post_step((idx_var, end_id, with_last), &idx_ty, int_t, fast_body_bb, exit_bb);
@@ -3831,7 +3837,14 @@ impl<'a> FnLowerer<'a> {
             });
 
             self.switch_to(slow_body_bb);
-            self.lower_range_loop_body(&counted, &counted.rules, &[], slow_step_bb, exit_bb, body);
+            if !rows.is_empty() {
+                self.lower_loop_with_rows(counted, body, &[]);
+                self.terminate(IrTerm::Jump(exit_bb));
+                self.switch_to(exit_bb);
+                return;
+            }
+            let slow_step_bb = self.new_block();
+            self.lower_range_loop_body(counted, &counted.rules, &[], slow_step_bb, exit_bb, body);
 
             self.switch_to(slow_step_bb);
             self.emit_range_loop_post_step((idx_var, end_id, with_last), &idx_ty, int_t, slow_body_bb, exit_bb);
@@ -3852,7 +3865,7 @@ impl<'a> FnLowerer<'a> {
             self.switch_to(preheader);
             self.terminate(IrTerm::Jump(body_entry));
             self.switch_to(body_entry);
-            self.lower_range_loop_body(&counted, &counted.rules, &[], step_bb, exit_bb, body);
+            self.lower_range_loop_body(counted, &counted.rules, &[], step_bb, exit_bb, body);
             self.switch_to(step_bb);
             self.emit_range_loop_post_step((idx_var, end_id, with_last), &idx_ty, int_t, body_entry, exit_bb);
             if is_innermost {
@@ -3896,7 +3909,7 @@ impl<'a> FnLowerer<'a> {
         });
 
         self.switch_to(body_bb);
-        self.lower_range_loop_body(&counted, &counted.rules, &[], step_bb, exit_bb, body);
+        self.lower_range_loop_body(counted, &counted.rules, &[], step_bb, exit_bb, body);
 
         self.switch_to(step_bb);
         let one = self.new_local("_one", idx_ty.clone());

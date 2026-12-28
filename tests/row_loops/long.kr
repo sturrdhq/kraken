@@ -1,0 +1,96 @@
+// The same questions as in cases.kr, with 70 items in a row. A loop with only a few turns doesn't look up its lists before it starts.
+import "std/sync"
+
+struct Board {
+    rows: [[int]]
+    at: int
+
+    fn step(&mut self) { self.at = (self.at + 1) % self.rows.len() as int }
+    fn walks(&mut self) -> int {
+        let mut sum = 0
+        for j in 0..70 { sum = (sum * 3 + self.rows[self.at][j]) % 1000003; self.step() }
+        return sum
+    }
+    fn stays(&mut self) -> int {
+        let mut sum = 0
+        for j in 0..70 { sum = (sum * 3 + self.rows[self.at][j]) % 1000003 }
+        return sum
+    }
+}
+
+fn table(rows: int) -> [[int]] {
+    let mut all: [[int]] = []
+    for i in 0..rows { let mut row: [int] = []; for j in 0..70 { row.push((i * 17 + j * 7) % 23) }; all.push(row) }
+    return all
+}
+fn halves(rows: int) -> [[float]] {
+    let mut all: [[float]] = []
+    for i in 0..rows { let mut row: [float] = []; for j in 0..70 { row.push(((i * 17 + j * 7) % 23) as float * 0.1) }; all.push(row) }
+    return all
+}
+/// One number that changes with each item and its place.
+fn mark(all: &[[int]]) -> int {
+    let mut mark = all.len() as int
+    for row in all { for x in row { mark = (mark * 31 + x) % 1000003 }; mark = mark * 7 + row.len() as int }
+    return mark
+}
+
+// Each item needs the one before it, if both are the same list.
+fn from_before(m: &mut [[int]], i: int, k: int) { for j in 1..70 { m[i][j] = m[k][j - 1] + 1 } }
+fn from_after(m: &mut [[int]], i: int, k: int) { for j in 0..69 { m[i][j] = m[k][j + 1] * 2 - m[i][j] } }
+fn three(m: &mut [[int]], a: int, b: int, c: int) { for j in 2..70 { m[a][j] = (m[a][j] + m[b][j - 1] * 3 + m[c][j - 2]) % 1000 } }
+
+fn adds(m: &[[int]], i: int, n: int) -> int { let mut sum = 0; for j in 0..n { sum += m[i][j] }; return sum }
+fn writes(start: [[int]], i: int, k: int, n: int) -> int {
+    let mut m = start
+    let mut sum = 0
+    for j in 0..n { print("turn", j); sum += m[k][j]; m[i][j] = sum }
+    return mark(&m)
+}
+fn multiplies(a: &[[float]], b: &[[float]], c: &mut [[float]]) {
+    for i in 0..a.len() { for k in 0..b.len() { for j in 0..70 { c[i][j] += a[i][k] * b[k][j] } } }
+}
+fn heat(old: &[[float]], new: &mut [[float]]) {
+    for y in 1..old.len() - 1 { for x in 1..69 { new[y][x] = (old[y - 1][x] + old[y + 1][x] + old[y][x - 1] + old[y][x + 1]) * 0.25 } }
+}
+
+fn place_in_itself(m: &mut [[int]]) { for j in 0..70 { m[m[0][0] as usize % 3][j] = (j + 1) % 3 } }
+fn fives() -> [int] { let mut row: [int] = []; for _ in 0..70 { row.push(5) }; return row }
+fn new_row(m: &mut [[int]]) -> int {
+    let mut sum = 0
+    for j in 0..70 { sum = (sum * 3 + m[1][j]) % 1000003; if j == 20 { m[1] = fives() } }
+    return sum
+}
+fn row_grows(m: &mut [[int]]) -> int { let mut sum = 0; for j in 0..70 { sum += m[1][j]; m[1].push(j) }; return sum }
+fn swaps(m: &mut [[int]]) { for j in 0..70 { m[0][j] += m[2][j]; if j % 9 == 4 { m.swap(0, 1) } } }
+fn below_zero(m: &[[int]], from: int) -> int { let mut sum = 0; for j in from..30 { sum += m[1][j + 2] }; return sum }
+fn finds(m: &[[int]], what: int) -> &int? {
+    for i in 0..m.len() { for j in 0..70 { if m[i][j] == what { return &m[i][j] } } }
+    return none
+}
+
+fn main() {
+    for i in 0..3 { for k in 0..3 {
+        let mut m = table(3); from_before(&mut m, i, k); let first = mark(&m)
+        m = table(3); from_after(&mut m, i, k); let second = mark(&m)
+        m = table(3); three(&mut m, i, k, 2); print("the same list or not", i, k, first, second, mark(&m))
+    } }
+
+    let mut short = table(3)
+    while short[1].len() > 25 { short[1].pop() }
+    for i in 0..4 { print("a short list", i, sync.catch_panic(|| adds(&short, i, 70)), sync.catch_panic(|| adds(&short, i, 25))) }
+    print("a short list is written", sync.catch_panic(|| writes(short.copy(), 1, 0, 70)), sync.catch_panic(|| writes(short.copy(), 0, 1, 25)))
+    print("no turns", adds(&short, 99, 0), adds(&short, -1, 0), adds(&short, 1, -5))
+
+    let mut c = halves(5); multiplies(&halves(5), &halves(70), &mut c); print("multiplies", c[0][0], c[2][17], c[4][69])
+    c = halves(5); heat(&halves(5), &mut c); print("heat", c[1][1], c[2][17], c[3][38], c[4][69])
+
+    let mut board = Board(rows: table(3), at: 1)
+    print("a method changes the place", board.stays(), board.walks(), board.at)
+    let mut m = table(3); place_in_itself(&mut m); print("the place is in the list", mark(&m))
+    m = table(3); print("a new list", new_row(&mut m), mark(&m))
+    m = table(3); print("the list grows", row_grows(&mut m), mark(&m))
+    m = table(3); swaps(&mut m); print("lists change places", mark(&m))
+    print("starts below zero", below_zero(&table(3), -2), sync.catch_panic(|| below_zero(&table(3), -3)))
+    print("returns", finds(&m, 22), finds(&m, 230))
+}

@@ -1,0 +1,1889 @@
+all_u8 -1 none
+most_u8 -1 0 0 0
+back_u8 -1 0 0 924712
+most_u8 -1 0 1 0
+back_u8 -1 0 1 924712
+most_u8 -1 0 55 0
+back_u8 -1 0 55 924712
+most_u8 -1 0 56 0
+back_u8 -1 0 56 924712
+most_u8 -1 0 200 0
+back_u8 -1 0 200 924712
+most_u8 -1 0 255 0
+back_u8 -1 0 255 924712
+most_u8 -1 1 0 none
+back_u8 -1 1 0 none
+most_u8 -1 1 1 none
+back_u8 -1 1 1 924712
+most_u8 -1 1 55 none
+back_u8 -1 1 55 924712
+most_u8 -1 1 56 none
+back_u8 -1 1 56 924712
+most_u8 -1 1 200 none
+back_u8 -1 1 200 924712
+most_u8 -1 1 255 none
+back_u8 -1 1 255 924712
+most_u8 -1 56 0 none
+back_u8 -1 56 0 none
+most_u8 -1 56 1 none
+back_u8 -1 56 1 none
+most_u8 -1 56 55 none
+back_u8 -1 56 55 none
+most_u8 -1 56 56 none
+back_u8 -1 56 56 924712
+most_u8 -1 56 200 none
+back_u8 -1 56 200 924712
+most_u8 -1 56 255 none
+back_u8 -1 56 255 924712
+most_u8 -1 200 0 none
+back_u8 -1 200 0 none
+most_u8 -1 200 1 none
+back_u8 -1 200 1 none
+most_u8 -1 200 55 none
+back_u8 -1 200 55 none
+most_u8 -1 200 56 none
+back_u8 -1 200 56 none
+most_u8 -1 200 200 none
+back_u8 -1 200 200 924712
+most_u8 -1 200 255 none
+back_u8 -1 200 255 924712
+most_u8 -1 255 0 none
+back_u8 -1 255 0 none
+most_u8 -1 255 1 none
+back_u8 -1 255 1 none
+most_u8 -1 255 55 none
+back_u8 -1 255 55 none
+most_u8 -1 255 56 none
+back_u8 -1 255 56 none
+most_u8 -1 255 200 none
+back_u8 -1 255 200 none
+most_u8 -1 255 255 none
+back_u8 -1 255 255 924712
+all_i8 -1 -128 0 none
+all_i8 -1 -128 50 none
+all_i8 -1 -128 97 none
+all_i8 -1 -128 98 none
+all_i8 -1 -128 99 none
+all_i8 -1 -128 107 none
+all_i8 -1 -128 108 none
+all_i8 -1 -128 127 none
+all_i8 -1 -31 0 none
+all_i8 -1 -31 50 none
+all_i8 -1 -31 97 none
+all_i8 -1 -31 98 none
+all_i8 -1 -31 99 none
+all_i8 -1 -31 107 none
+all_i8 -1 -31 108 none
+all_i8 -1 -31 127 none
+all_i8 -1 -30 0 none
+all_i8 -1 -30 50 none
+all_i8 -1 -30 97 none
+all_i8 -1 -30 98 none
+all_i8 -1 -30 99 none
+all_i8 -1 -30 107 none
+all_i8 -1 -30 108 none
+all_i8 -1 -30 127 none
+all_i8 -1 -20 0 none
+all_i8 -1 -20 50 none
+all_i8 -1 -20 97 none
+all_i8 -1 -20 98 none
+all_i8 -1 -20 99 none
+all_i8 -1 -20 107 none
+all_i8 -1 -20 108 none
+all_i8 -1 -20 127 none
+all_i8 -1 0 0 924712
+all_i8 -1 0 50 none
+all_i8 -1 0 97 none
+all_i8 -1 0 98 none
+all_i8 -1 0 99 none
+all_i8 -1 0 107 none
+all_i8 -1 0 108 none
+all_i8 -1 0 127 none
+all_i8 -1 100 0 924712
+all_i8 -1 100 50 924712
+all_i8 -1 100 97 924712
+all_i8 -1 100 98 924712
+all_i8 -1 100 99 924712
+all_i8 -1 100 107 none
+all_i8 -1 100 108 none
+all_i8 -1 100 127 none
+all_u16 -1 0 none
+all_u16 -1 200 none
+all_u16 -1 201 none
+all_u16 -1 65335 none
+all_u16 -1 65336 none
+all_u16 -1 65535 none
+points -1 -1 none
+long_one -1 -1 none
+length_of_row -1 -1 none
+mix -1 -1 none
+grid -1 -1 none
+points -1 0 none
+long_one -1 0 none
+length_of_row -1 0 none
+mix -1 0 none
+grid -1 0 none
+points -1 1 none
+long_one -1 1 none
+length_of_row -1 1 none
+mix -1 1 none
+grid -1 1 none
+points -1 2 none
+long_one -1 2 none
+length_of_row -1 2 none
+mix -1 2 none
+grid -1 2 none
+points -1 3 none
+long_one -1 3 none
+length_of_row -1 3 none
+mix -1 3 none
+grid -1 3 none
+all_u8 0 141432
+most_u8 0 0 0 0
+back_u8 0 0 0 924712
+most_u8 0 0 1 0
+back_u8 0 0 1 924712
+most_u8 0 0 55 0
+back_u8 0 0 55 924712
+most_u8 0 0 56 0
+back_u8 0 0 56 924712
+most_u8 0 0 200 0
+back_u8 0 0 200 924712
+most_u8 0 0 255 0
+back_u8 0 0 255 924712
+most_u8 0 1 0 0
+back_u8 0 1 0 320751
+most_u8 0 1 1 1
+back_u8 0 1 1 924712
+most_u8 0 1 55 55
+back_u8 0 1 55 924712
+most_u8 0 1 56 56
+back_u8 0 1 56 924712
+most_u8 0 1 200 200
+back_u8 0 1 200 924712
+most_u8 0 1 255 255
+back_u8 0 1 255 924712
+most_u8 0 56 0 215079
+back_u8 0 56 0 762207
+most_u8 0 56 1 667487
+back_u8 0 56 1 366165
+most_u8 0 56 55 97444
+back_u8 0 56 55 239936
+most_u8 0 56 56 549852
+back_u8 0 56 56 924712
+most_u8 0 56 200 696409
+back_u8 0 56 200 924712
+most_u8 0 56 255 681489
+back_u8 0 56 255 924712
+most_u8 0 200 0 537896
+back_u8 0 200 0 147284
+most_u8 0 200 1 674928
+back_u8 0 200 1 751245
+most_u8 0 200 55 74632
+back_u8 0 200 55 625016
+most_u8 0 200 56 211664
+back_u8 0 200 56 309789
+most_u8 0 200 200 98813
+back_u8 0 200 200 924712
+most_u8 0 200 255 317085
+back_u8 0 200 255 924712
+most_u8 0 255 0 643221
+back_u8 0 255 0 168479
+most_u8 0 255 1 940049
+back_u8 0 255 1 772440
+most_u8 0 255 55 843002
+back_u8 0 255 55 646211
+most_u8 0 255 56 368253
+back_u8 0 255 56 330984
+most_u8 0 255 200 844778
+back_u8 0 255 200 945907
+most_u8 0 255 255 786151
+back_u8 0 255 255 924712
+all_i8 0 -128 0 none
+all_i8 0 -128 50 none
+all_i8 0 -128 97 none
+all_i8 0 -128 98 none
+all_i8 0 -128 99 none
+all_i8 0 -128 107 none
+all_i8 0 -128 108 none
+all_i8 0 -128 127 none
+all_i8 0 -31 0 none
+all_i8 0 -31 50 none
+all_i8 0 -31 97 none
+all_i8 0 -31 98 none
+all_i8 0 -31 99 none
+all_i8 0 -31 107 none
+all_i8 0 -31 108 none
+all_i8 0 -31 127 none
+all_i8 0 -30 0 none
+all_i8 0 -30 50 none
+all_i8 0 -30 97 none
+all_i8 0 -30 98 none
+all_i8 0 -30 99 none
+all_i8 0 -30 107 none
+all_i8 0 -30 108 none
+all_i8 0 -30 127 none
+all_i8 0 -20 0 596835
+all_i8 0 -20 50 261653
+all_i8 0 -20 97 513586
+all_i8 0 -20 98 543282
+all_i8 0 -20 99 none
+all_i8 0 -20 107 none
+all_i8 0 -20 108 none
+all_i8 0 -20 127 none
+all_i8 0 0 0 924712
+all_i8 0 0 50 589530
+all_i8 0 0 97 841463
+all_i8 0 0 98 871159
+all_i8 0 0 99 none
+all_i8 0 0 107 none
+all_i8 0 0 108 none
+all_i8 0 0 127 none
+all_i8 0 100 0 924712
+all_i8 0 100 50 924712
+all_i8 0 100 97 924712
+all_i8 0 100 98 924712
+all_i8 0 100 99 924712
+all_i8 0 100 107 none
+all_i8 0 100 108 none
+all_i8 0 100 127 none
+all_u16 0 0 537896
+all_u16 0 200 944215
+all_u16 0 201 none
+all_u16 0 65335 none
+all_u16 0 65336 none
+all_u16 0 65535 none
+points 0 -1 none
+long_one 0 -1 none
+length_of_row 0 -1 none
+mix 0 -1 none
+grid 0 -1 none
+points 0 0 12086
+long_one 0 0 928817
+length_of_row 0 0 668463
+mix 0 0 -533504
+grid 0 0 1290152
+points 0 1 3110
+long_one 0 1 199083
+length_of_row 0 1 none
+mix 0 1 246443
+grid 0 1 945932
+points 0 2 none
+long_one 0 2 679096
+length_of_row 0 2 752849
+mix 0 2 none
+grid 0 2 601712
+points 0 3 none
+long_one 0 3 none
+length_of_row 0 3 none
+mix 0 3 none
+grid 0 3 none
+all_u8 1 782829
+most_u8 1 0 0 0
+back_u8 1 0 0 924712
+most_u8 1 0 1 0
+back_u8 1 0 1 924712
+most_u8 1 0 55 0
+back_u8 1 0 55 924712
+most_u8 1 0 56 0
+back_u8 1 0 56 924712
+most_u8 1 0 200 0
+back_u8 1 0 200 924712
+most_u8 1 0 255 0
+back_u8 1 0 255 924712
+most_u8 1 1 0 1000
+back_u8 1 1 0 896233
+most_u8 1 1 1 1001
+back_u8 1 1 1 924712
+most_u8 1 1 55 1055
+back_u8 1 1 55 924712
+most_u8 1 1 56 1056
+back_u8 1 1 56 924712
+most_u8 1 1 200 1200
+back_u8 1 1 200 924712
+most_u8 1 1 255 1255
+back_u8 1 1 255 924712
+most_u8 1 56 0 621723
+back_u8 1 56 0 414300
+most_u8 1 56 1 74128
+back_u8 1 56 1 442779
+most_u8 1 56 55 504088
+back_u8 1 56 55 512559
+most_u8 1 56 56 956496
+back_u8 1 56 56 924712
+most_u8 1 56 200 103050
+back_u8 1 56 200 924712
+most_u8 1 56 255 88130
+back_u8 1 56 255 924712
+most_u8 1 200 0 569485
+back_u8 1 200 0 679702
+most_u8 1 200 1 706517
+back_u8 1 200 1 708181
+most_u8 1 200 55 106221
+back_u8 1 200 55 777961
+most_u8 1 200 56 243253
+back_u8 1 200 56 190111
+most_u8 1 200 200 130402
+back_u8 1 200 200 924712
+most_u8 1 200 255 348674
+back_u8 1 200 255 924712
+most_u8 1 255 0 470330
+back_u8 1 255 0 505306
+most_u8 1 255 1 767158
+back_u8 1 255 1 533785
+most_u8 1 255 55 670111
+back_u8 1 255 55 603565
+most_u8 1 255 56 195362
+back_u8 1 255 56 15715
+most_u8 1 255 200 671887
+back_u8 1 255 200 750316
+most_u8 1 255 255 613260
+back_u8 1 255 255 924712
+all_i8 1 -128 0 none
+all_i8 1 -128 50 none
+all_i8 1 -128 97 none
+all_i8 1 -128 98 none
+all_i8 1 -128 99 none
+all_i8 1 -128 107 none
+all_i8 1 -128 108 none
+all_i8 1 -128 127 none
+all_i8 1 -31 0 none
+all_i8 1 -31 50 none
+all_i8 1 -31 97 none
+all_i8 1 -31 98 none
+all_i8 1 -31 99 none
+all_i8 1 -31 107 none
+all_i8 1 -31 108 none
+all_i8 1 -31 127 none
+all_i8 1 -30 0 none
+all_i8 1 -30 50 none
+all_i8 1 -30 97 none
+all_i8 1 -30 98 none
+all_i8 1 -30 99 none
+all_i8 1 -30 107 none
+all_i8 1 -30 108 none
+all_i8 1 -30 127 none
+all_i8 1 -20 0 897401
+all_i8 1 -20 50 993931
+all_i8 1 -20 97 512952
+all_i8 1 -20 98 81661
+all_i8 1 -20 99 none
+all_i8 1 -20 107 none
+all_i8 1 -20 108 none
+all_i8 1 -20 127 none
+all_i8 1 0 0 924712
+all_i8 1 0 50 21239
+all_i8 1 0 97 540263
+all_i8 1 0 98 108972
+all_i8 1 0 99 none
+all_i8 1 0 107 none
+all_i8 1 0 108 none
+all_i8 1 0 127 none
+all_i8 1 100 0 924712
+all_i8 1 100 50 924712
+all_i8 1 100 97 924712
+all_i8 1 100 98 924712
+all_i8 1 100 99 924712
+all_i8 1 100 107 none
+all_i8 1 100 108 none
+all_i8 1 100 127 none
+all_u16 1 0 569485
+all_u16 1 200 975804
+all_u16 1 201 none
+all_u16 1 65335 none
+all_u16 1 65336 none
+all_u16 1 65535 none
+points 1 -1 none
+long_one 1 -1 none
+length_of_row 1 -1 none
+mix 1 -1 none
+grid 1 -1 none
+points 1 0 3022
+long_one 1 0 602319
+length_of_row 1 0 436791
+mix 1 0 44582
+grid 1 0 611121
+points 1 1 12510
+long_one 1 1 423570
+length_of_row 1 1 670999
+mix 1 1 617656
+grid 1 1 1657260
+points 1 2 none
+long_one 1 2 683970
+length_of_row 1 2 436791
+mix 1 2 none
+grid 1 2 703393
+points 1 3 none
+long_one 1 3 none
+length_of_row 1 3 none
+mix 1 3 none
+grid 1 3 none
+all_u8 2 424223
+most_u8 2 0 0 0
+back_u8 2 0 0 924712
+most_u8 2 0 1 0
+back_u8 2 0 1 924712
+most_u8 2 0 55 0
+back_u8 2 0 55 924712
+most_u8 2 0 56 0
+back_u8 2 0 56 924712
+most_u8 2 0 200 0
+back_u8 2 0 200 924712
+most_u8 2 0 255 0
+back_u8 2 0 255 924712
+most_u8 2 1 0 2000
+back_u8 2 1 0 none
+most_u8 2 1 1 2001
+back_u8 2 1 1 924712
+most_u8 2 1 55 2055
+back_u8 2 1 55 924712
+most_u8 2 1 56 2056
+back_u8 2 1 56 924712
+most_u8 2 1 200 2200
+back_u8 2 1 200 924712
+most_u8 2 1 255 2255
+back_u8 2 1 255 924712
+most_u8 2 56 0 28364
+back_u8 2 56 0 none
+most_u8 2 56 1 480772
+back_u8 2 56 1 none
+most_u8 2 56 55 910732
+back_u8 2 56 55 none
+most_u8 2 56 56 363137
+back_u8 2 56 56 924712
+most_u8 2 56 200 509694
+back_u8 2 56 200 924712
+most_u8 2 56 255 494774
+back_u8 2 56 255 924712
+most_u8 2 200 0 601074
+back_u8 2 200 0 none
+most_u8 2 200 1 738106
+back_u8 2 200 1 none
+most_u8 2 200 55 137810
+back_u8 2 200 55 none
+most_u8 2 200 56 274842
+back_u8 2 200 56 none
+most_u8 2 200 200 161991
+back_u8 2 200 200 924712
+most_u8 2 200 255 380263
+back_u8 2 200 255 924712
+most_u8 2 255 0 297439
+back_u8 2 255 0 none
+most_u8 2 255 1 594267
+back_u8 2 255 1 none
+most_u8 2 255 55 497220
+back_u8 2 255 55 none
+most_u8 2 255 56 22471
+back_u8 2 255 56 none
+most_u8 2 255 200 498996
+back_u8 2 255 200 none
+most_u8 2 255 255 440369
+back_u8 2 255 255 924712
+all_i8 2 -128 0 none
+all_i8 2 -128 50 none
+all_i8 2 -128 97 none
+all_i8 2 -128 98 none
+all_i8 2 -128 99 none
+all_i8 2 -128 107 none
+all_i8 2 -128 108 none
+all_i8 2 -128 127 none
+all_i8 2 -31 0 none
+all_i8 2 -31 50 none
+all_i8 2 -31 97 none
+all_i8 2 -31 98 none
+all_i8 2 -31 99 none
+all_i8 2 -31 107 none
+all_i8 2 -31 108 none
+all_i8 2 -31 127 none
+all_i8 2 -30 0 none
+all_i8 2 -30 50 none
+all_i8 2 -30 97 none
+all_i8 2 -30 98 none
+all_i8 2 -30 99 none
+all_i8 2 -30 107 none
+all_i8 2 -30 108 none
+all_i8 2 -30 127 none
+all_i8 2 -20 0 758052
+all_i8 2 -20 50 437951
+all_i8 2 -20 97 27514
+all_i8 2 -20 98 197623
+all_i8 2 -20 99 none
+all_i8 2 -20 107 none
+all_i8 2 -20 108 none
+all_i8 2 -20 127 none
+all_i8 2 0 0 924712
+all_i8 2 0 50 979764
+all_i8 2 0 97 295776
+all_i8 2 0 98 721442
+all_i8 2 0 99 none
+all_i8 2 0 107 none
+all_i8 2 0 108 none
+all_i8 2 0 127 none
+all_i8 2 100 0 924712
+all_i8 2 100 50 924712
+all_i8 2 100 97 924712
+all_i8 2 100 98 924712
+all_i8 2 100 99 924712
+all_i8 2 100 107 none
+all_i8 2 100 108 none
+all_i8 2 100 127 none
+all_u16 2 0 601074
+all_u16 2 200 7390
+all_u16 2 201 none
+all_u16 2 65335 none
+all_u16 2 65336 none
+all_u16 2 65535 none
+points 2 -1 none
+long_one 2 -1 none
+length_of_row 2 -1 none
+mix 2 -1 none
+grid 2 -1 none
+points 2 0 none
+long_one 2 0 639925
+length_of_row 2 0 330919
+mix 2 0 none
+grid 2 0 1271569
+points 2 1 none
+long_one 2 1 125777
+length_of_row 2 1 none
+mix 2 1 none
+grid 2 1 1147967
+points 2 2 none
+long_one 2 2 881804
+length_of_row 2 2 246533
+mix 2 2 none
+grid 2 2 1024365
+points 2 3 none
+long_one 2 3 none
+length_of_row 2 3 none
+mix 2 3 none
+grid 2 3 none
+all_u8 3 none
+most_u8 3 0 0 0
+back_u8 3 0 0 924712
+most_u8 3 0 1 0
+back_u8 3 0 1 924712
+most_u8 3 0 55 0
+back_u8 3 0 55 924712
+most_u8 3 0 56 0
+back_u8 3 0 56 924712
+most_u8 3 0 200 0
+back_u8 3 0 200 924712
+most_u8 3 0 255 0
+back_u8 3 0 255 924712
+most_u8 3 1 0 none
+back_u8 3 1 0 none
+most_u8 3 1 1 none
+back_u8 3 1 1 924712
+most_u8 3 1 55 none
+back_u8 3 1 55 924712
+most_u8 3 1 56 none
+back_u8 3 1 56 924712
+most_u8 3 1 200 none
+back_u8 3 1 200 924712
+most_u8 3 1 255 none
+back_u8 3 1 255 924712
+most_u8 3 56 0 none
+back_u8 3 56 0 none
+most_u8 3 56 1 none
+back_u8 3 56 1 none
+most_u8 3 56 55 none
+back_u8 3 56 55 none
+most_u8 3 56 56 none
+back_u8 3 56 56 924712
+most_u8 3 56 200 none
+back_u8 3 56 200 924712
+most_u8 3 56 255 none
+back_u8 3 56 255 924712
+most_u8 3 200 0 none
+back_u8 3 200 0 none
+most_u8 3 200 1 none
+back_u8 3 200 1 none
+most_u8 3 200 55 none
+back_u8 3 200 55 none
+most_u8 3 200 56 none
+back_u8 3 200 56 none
+most_u8 3 200 200 none
+back_u8 3 200 200 924712
+most_u8 3 200 255 none
+back_u8 3 200 255 924712
+most_u8 3 255 0 none
+back_u8 3 255 0 none
+most_u8 3 255 1 none
+back_u8 3 255 1 none
+most_u8 3 255 55 none
+back_u8 3 255 55 none
+most_u8 3 255 56 none
+back_u8 3 255 56 none
+most_u8 3 255 200 none
+back_u8 3 255 200 none
+most_u8 3 255 255 none
+back_u8 3 255 255 924712
+all_i8 3 -128 0 none
+all_i8 3 -128 50 none
+all_i8 3 -128 97 none
+all_i8 3 -128 98 none
+all_i8 3 -128 99 none
+all_i8 3 -128 107 none
+all_i8 3 -128 108 none
+all_i8 3 -128 127 none
+all_i8 3 -31 0 none
+all_i8 3 -31 50 none
+all_i8 3 -31 97 none
+all_i8 3 -31 98 none
+all_i8 3 -31 99 none
+all_i8 3 -31 107 none
+all_i8 3 -31 108 none
+all_i8 3 -31 127 none
+all_i8 3 -30 0 none
+all_i8 3 -30 50 none
+all_i8 3 -30 97 none
+all_i8 3 -30 98 none
+all_i8 3 -30 99 none
+all_i8 3 -30 107 none
+all_i8 3 -30 108 none
+all_i8 3 -30 127 none
+all_i8 3 -20 0 none
+all_i8 3 -20 50 none
+all_i8 3 -20 97 none
+all_i8 3 -20 98 none
+all_i8 3 -20 99 none
+all_i8 3 -20 107 none
+all_i8 3 -20 108 none
+all_i8 3 -20 127 none
+all_i8 3 0 0 924712
+all_i8 3 0 50 none
+all_i8 3 0 97 none
+all_i8 3 0 98 none
+all_i8 3 0 99 none
+all_i8 3 0 107 none
+all_i8 3 0 108 none
+all_i8 3 0 127 none
+all_i8 3 100 0 924712
+all_i8 3 100 50 924712
+all_i8 3 100 97 924712
+all_i8 3 100 98 924712
+all_i8 3 100 99 924712
+all_i8 3 100 107 none
+all_i8 3 100 108 none
+all_i8 3 100 127 none
+all_u16 3 0 none
+all_u16 3 200 none
+all_u16 3 201 none
+all_u16 3 65335 none
+all_u16 3 65336 none
+all_u16 3 65535 none
+points 3 -1 none
+long_one 3 -1 none
+length_of_row 3 -1 none
+mix 3 -1 none
+grid 3 -1 none
+points 3 0 none
+long_one 3 0 none
+length_of_row 3 0 none
+mix 3 0 none
+grid 3 0 none
+points 3 1 none
+long_one 3 1 none
+length_of_row 3 1 none
+mix 3 1 none
+grid 3 1 none
+points 3 2 none
+long_one 3 2 none
+length_of_row 3 2 none
+mix 3 2 none
+grid 3 2 none
+points 3 3 none
+long_one 3 3 none
+length_of_row 3 3 none
+mix 3 3 none
+grid 3 3 none
+turns_i8 0 -128 -128 0
+turns_i8 0 -128 -100 none
+turns_i8 0 -128 -99 none
+turns_i8 0 -128 -96 none
+turns_i8 0 -128 -95 none
+turns_i8 0 -128 -84 none
+turns_i8 0 -128 -83 none
+turns_i8 0 -128 0 none
+turns_i8 0 -128 27 none
+turns_i8 0 -128 28 none
+turns_i8 0 -128 127 none
+turns_i8_all 0 -128 521489
+turns_i8 0 -100 -128 0
+turns_i8 0 -100 -100 0
+turns_i8 0 -100 -99 0
+turns_i8 0 -100 -96 1026
+turns_i8 0 -100 -95 31810
+turns_i8 0 -100 -84 123031
+turns_i8 0 -100 -83 813968
+turns_i8 0 -100 0 653622
+turns_i8 0 -100 27 691657
+turns_i8 0 -100 28 441431
+turns_i8 0 -100 127 none
+turns_i8_all 0 -100 854411
+turns_i8 0 -1 -128 0
+turns_i8 0 -1 -100 0
+turns_i8 0 -1 -99 0
+turns_i8 0 -1 -96 0
+turns_i8 0 -1 -95 0
+turns_i8 0 -1 -84 0
+turns_i8 0 -1 -83 0
+turns_i8 0 -1 0 99
+turns_i8 0 -1 27 853761
+turns_i8 0 -1 28 466640
+turns_i8 0 -1 127 none
+turns_i8_all 0 -1 462416
+turns_i8 0 0 -128 0
+turns_i8 0 0 -100 0
+turns_i8 0 0 -99 0
+turns_i8 0 0 -96 0
+turns_i8 0 0 -95 0
+turns_i8 0 0 -84 0
+turns_i8 0 0 -83 0
+turns_i8 0 0 0 0
+turns_i8 0 0 27 785116
+turns_i8 0 0 28 338651
+turns_i8 0 0 127 none
+turns_i8_all 0 0 113808
+turns_i8 0 27 -128 0
+turns_i8 0 27 -100 0
+turns_i8 0 27 -99 0
+turns_i8 0 27 -96 0
+turns_i8 0 27 -95 0
+turns_i8 0 27 -84 0
+turns_i8 0 27 -83 0
+turns_i8 0 27 0 0
+turns_i8 0 27 27 0
+turns_i8 0 27 28 127
+turns_i8 0 27 127 none
+turns_i8_all 0 27 880627
+turns_i8 0 126 -128 0
+turns_i8 0 126 -100 0
+turns_i8 0 126 -99 0
+turns_i8 0 126 -96 0
+turns_i8 0 126 -95 0
+turns_i8 0 126 -84 0
+turns_i8 0 126 -83 0
+turns_i8 0 126 0 0
+turns_i8 0 126 27 0
+turns_i8 0 126 28 0
+turns_i8 0 126 127 none
+turns_i8_all 0 126 48258
+turns_i8 0 127 -128 0
+turns_i8 0 127 -100 0
+turns_i8 0 127 -99 0
+turns_i8 0 127 -96 0
+turns_i8 0 127 -95 0
+turns_i8 0 127 -84 0
+turns_i8 0 127 -83 0
+turns_i8 0 127 0 0
+turns_i8 0 127 27 0
+turns_i8 0 127 28 0
+turns_i8 0 127 127 0
+turns_i8_all 0 127 1510
+turns 0 -9223372036854775808 -9223372036854775808 0 none
+turns_sum 0 -9223372036854775808 -9223372036854775808 0 0
+turns 0 -9223372036854775808 -5 none none
+turns_sum 0 -9223372036854775808 -5 none none
+turns 0 -9223372036854775808 0 none none
+turns_sum 0 -9223372036854775808 0 none none
+turns 0 -9223372036854775808 1 none none
+turns_sum 0 -9223372036854775808 1 none none
+turns 0 -9223372036854775808 2 none none
+turns_sum 0 -9223372036854775808 2 none none
+turns 0 -9223372036854775808 4 none none
+turns_sum 0 -9223372036854775808 4 none none
+turns 0 -9223372036854775808 5 none none
+turns_sum 0 -9223372036854775808 5 none none
+turns 0 -9223372036854775808 6 none none
+turns_sum 0 -9223372036854775808 6 none none
+turns 0 -9223372036854775808 16 none none
+turns_sum 0 -9223372036854775808 16 none none
+turns 0 -9223372036854775808 17 none none
+turns_sum 0 -9223372036854775808 17 none none
+turns 0 -9223372036854775808 18 none none
+turns_sum 0 -9223372036854775808 18 none none
+turns 0 -9223372036854775808 384 none none
+turns_sum 0 -9223372036854775808 384 none none
+turns 0 -9223372036854775808 400 none none
+turns_sum 0 -9223372036854775808 400 none none
+turns 0 -9223372036854775808 401 none none
+turns_sum 0 -9223372036854775808 401 none none
+turns 0 -9223372036854775808 9223372036854775807 none none
+turns 0 -1 -9223372036854775808 0 0
+turns_sum 0 -1 -9223372036854775808 0 0
+turns 0 -1 -5 0 0
+turns_sum 0 -1 -5 0 0
+turns 0 -1 0 none none
+turns_sum 0 -1 0 none none
+turns 0 -1 1 none none
+turns_sum 0 -1 1 none none
+turns 0 -1 2 none none
+turns_sum 0 -1 2 none none
+turns 0 -1 4 none none
+turns_sum 0 -1 4 none none
+turns 0 -1 5 none none
+turns_sum 0 -1 5 none none
+turns 0 -1 6 none none
+turns_sum 0 -1 6 none none
+turns 0 -1 16 none none
+turns_sum 0 -1 16 none none
+turns 0 -1 17 none none
+turns_sum 0 -1 17 none none
+turns 0 -1 18 none none
+turns_sum 0 -1 18 none none
+turns 0 -1 384 none none
+turns_sum 0 -1 384 none none
+turns 0 -1 400 none none
+turns_sum 0 -1 400 none none
+turns 0 -1 401 none none
+turns_sum 0 -1 401 none none
+turns 0 -1 9223372036854775807 none none
+turns 0 0 -9223372036854775808 0 0
+turns_sum 0 0 -9223372036854775808 0 0
+turns 0 0 -5 0 0
+turns_sum 0 0 -5 0 0
+turns 0 0 0 0 1
+turns_sum 0 0 0 0 0
+turns 0 0 1 0 33
+turns_sum 0 0 1 0 0.25
+turns 0 0 2 1 1026
+turns_sum 0 0 2 1 2.5
+turns 0 0 4 1026 986115
+turns_sum 0 0 4 6 21
+turns 0 0 5 31810 569481
+turns_sum 0 0 5 10 41.25
+turns 0 0 6 986115 653867
+turns_sum 0 0 6 15 71.5
+turns 0 0 16 123031 232950
+turns_sum 0 0 16 120 none
+turns 0 0 17 813968 221447
+turns_sum 0 0 17 136 none
+turns 0 0 18 232950 864858
+turns_sum 0 0 18 153 none
+turns 0 0 384 71666 883111
+turns_sum 0 0 384 73536 none
+turns 0 0 400 788482 none
+turns_sum 0 0 400 79800 none
+turns 0 0 401 none none
+turns_sum 0 0 401 none none
+turns 0 0 9223372036854775807 none none
+turns 0 1 -9223372036854775808 0 0
+turns_sum 0 1 -9223372036854775808 0 0
+turns 0 1 -5 0 0
+turns_sum 0 1 -5 0 0
+turns 0 1 0 0 0
+turns_sum 0 1 0 0 0
+turns 0 1 1 0 2
+turns_sum 0 1 1 0 0
+turns 0 1 2 1 65
+turns_sum 0 1 2 1 2.25
+turns 0 1 4 1026 62594
+turns_sum 0 1 4 6 20.75
+turns 0 1 5 31810 940417
+turns_sum 0 1 5 10 41
+turns 0 1 6 986115 152847
+turns_sum 0 1 6 15 71.25
+turns 0 1 16 123031 504902
+turns_sum 0 1 16 120 none
+turns 0 1 17 813968 651935
+turns_sum 0 1 17 136 none
+turns 0 1 18 232950 209944
+turns_sum 0 1 18 153 none
+turns 0 1 384 71666 372382
+turns_sum 0 1 384 73536 none
+turns 0 1 400 788482 none
+turns_sum 0 1 400 79800 none
+turns 0 1 401 none none
+turns_sum 0 1 401 none none
+turns 0 1 9223372036854775807 none none
+turns_sum 0 1 9223372036854775807 none none
+turns 0 384 -9223372036854775808 0 0
+turns_sum 0 384 -9223372036854775808 0 0
+turns 0 384 -5 0 0
+turns_sum 0 384 -5 0 0
+turns 0 384 0 0 0
+turns_sum 0 384 0 0 0
+turns 0 384 1 0 0
+turns_sum 0 384 1 0 0
+turns 0 384 2 0 0
+turns_sum 0 384 2 0 0
+turns 0 384 4 0 0
+turns_sum 0 384 4 0 0
+turns 0 384 5 0 0
+turns_sum 0 384 5 0 0
+turns 0 384 6 0 0
+turns_sum 0 384 6 0 0
+turns 0 384 16 0 0
+turns_sum 0 384 16 0 0
+turns 0 384 17 0 0
+turns_sum 0 384 17 0 0
+turns 0 384 18 0 0
+turns_sum 0 384 18 0 0
+turns 0 384 384 0 385
+turns_sum 0 384 384 0 0
+turns 0 384 400 442044 none
+turns_sum 0 384 400 6264 none
+turns 0 384 401 none none
+turns_sum 0 384 401 none none
+turns 0 384 9223372036854775807 none none
+turns_sum 0 384 9223372036854775807 none none
+turns 0 399 -9223372036854775808 0 0
+turns_sum 0 399 -9223372036854775808 0 0
+turns 0 399 -5 0 0
+turns_sum 0 399 -5 0 0
+turns 0 399 0 0 0
+turns_sum 0 399 0 0 0
+turns 0 399 1 0 0
+turns_sum 0 399 1 0 0
+turns 0 399 2 0 0
+turns_sum 0 399 2 0 0
+turns 0 399 4 0 0
+turns_sum 0 399 4 0 0
+turns 0 399 5 0 0
+turns_sum 0 399 5 0 0
+turns 0 399 6 0 0
+turns_sum 0 399 6 0 0
+turns 0 399 16 0 0
+turns_sum 0 399 16 0 0
+turns 0 399 17 0 0
+turns_sum 0 399 17 0 0
+turns 0 399 18 0 0
+turns_sum 0 399 18 0 0
+turns 0 399 384 0 0
+turns_sum 0 399 384 0 0
+turns 0 399 400 399 none
+turns_sum 0 399 400 399 none
+turns 0 399 401 none none
+turns_sum 0 399 401 none none
+turns 0 399 9223372036854775807 none none
+turns_sum 0 399 9223372036854775807 none none
+turns 0 400 -9223372036854775808 0 0
+turns_sum 0 400 -9223372036854775808 0 0
+turns 0 400 -5 0 0
+turns_sum 0 400 -5 0 0
+turns 0 400 0 0 0
+turns_sum 0 400 0 0 0
+turns 0 400 1 0 0
+turns_sum 0 400 1 0 0
+turns 0 400 2 0 0
+turns_sum 0 400 2 0 0
+turns 0 400 4 0 0
+turns_sum 0 400 4 0 0
+turns 0 400 5 0 0
+turns_sum 0 400 5 0 0
+turns 0 400 6 0 0
+turns_sum 0 400 6 0 0
+turns 0 400 16 0 0
+turns_sum 0 400 16 0 0
+turns 0 400 17 0 0
+turns_sum 0 400 17 0 0
+turns 0 400 18 0 0
+turns_sum 0 400 18 0 0
+turns 0 400 384 0 0
+turns_sum 0 400 384 0 0
+turns 0 400 400 0 none
+turns_sum 0 400 400 0 0
+turns 0 400 401 none none
+turns_sum 0 400 401 none none
+turns 0 400 9223372036854775807 none none
+turns_sum 0 400 9223372036854775807 none none
+turns 0 9223372036854775806 -9223372036854775808 0 0
+turns_sum 0 9223372036854775806 -9223372036854775808 0 0
+turns 0 9223372036854775806 -5 0 0
+turns_sum 0 9223372036854775806 -5 0 0
+turns 0 9223372036854775806 0 0 0
+turns_sum 0 9223372036854775806 0 0 0
+turns 0 9223372036854775806 1 0 0
+turns_sum 0 9223372036854775806 1 0 0
+turns 0 9223372036854775806 2 0 0
+turns_sum 0 9223372036854775806 2 0 0
+turns 0 9223372036854775806 4 0 0
+turns_sum 0 9223372036854775806 4 0 0
+turns 0 9223372036854775806 5 0 0
+turns_sum 0 9223372036854775806 5 0 0
+turns 0 9223372036854775806 6 0 0
+turns_sum 0 9223372036854775806 6 0 0
+turns 0 9223372036854775806 16 0 0
+turns_sum 0 9223372036854775806 16 0 0
+turns 0 9223372036854775806 17 0 0
+turns_sum 0 9223372036854775806 17 0 0
+turns 0 9223372036854775806 18 0 0
+turns_sum 0 9223372036854775806 18 0 0
+turns 0 9223372036854775806 384 0 0
+turns_sum 0 9223372036854775806 384 0 0
+turns 0 9223372036854775806 400 0 0
+turns_sum 0 9223372036854775806 400 0 0
+turns 0 9223372036854775806 401 0 0
+turns_sum 0 9223372036854775806 401 0 0
+turns 0 9223372036854775806 9223372036854775807 none none
+turns_sum 0 9223372036854775806 9223372036854775807 none none
+turns 0 9223372036854775807 -9223372036854775808 0 0
+turns_sum 0 9223372036854775807 -9223372036854775808 0 0
+turns 0 9223372036854775807 -5 0 0
+turns_sum 0 9223372036854775807 -5 0 0
+turns 0 9223372036854775807 0 0 0
+turns_sum 0 9223372036854775807 0 0 0
+turns 0 9223372036854775807 1 0 0
+turns_sum 0 9223372036854775807 1 0 0
+turns 0 9223372036854775807 2 0 0
+turns_sum 0 9223372036854775807 2 0 0
+turns 0 9223372036854775807 4 0 0
+turns_sum 0 9223372036854775807 4 0 0
+turns 0 9223372036854775807 5 0 0
+turns_sum 0 9223372036854775807 5 0 0
+turns 0 9223372036854775807 6 0 0
+turns_sum 0 9223372036854775807 6 0 0
+turns 0 9223372036854775807 16 0 0
+turns_sum 0 9223372036854775807 16 0 0
+turns 0 9223372036854775807 17 0 0
+turns_sum 0 9223372036854775807 17 0 0
+turns 0 9223372036854775807 18 0 0
+turns_sum 0 9223372036854775807 18 0 0
+turns 0 9223372036854775807 384 0 0
+turns_sum 0 9223372036854775807 384 0 0
+turns 0 9223372036854775807 400 0 0
+turns_sum 0 9223372036854775807 400 0 0
+turns 0 9223372036854775807 401 0 0
+turns_sum 0 9223372036854775807 401 0 0
+turns 0 9223372036854775807 9223372036854775807 0 none
+turns_sum 0 9223372036854775807 9223372036854775807 0 0
+turns_u64 0 0 0 0
+turns_u64 0 0 4 1026
+turns_u64 0 0 5 31810
+turns_u64 0 0 9 269825
+turns_u64 0 0 10 364560
+turns_u64 0 0 21 810540
+turns_u64 0 0 22 126686
+turns_u64 0 0 400 788482
+turns_u64 0 0 18446744073709551615 none
+turns_u64 0 5 0 0
+turns_u64 0 5 4 0
+turns_u64 0 5 5 0
+turns_u64 0 5 9 154946
+turns_u64 0 5 10 803323
+turns_u64 0 5 21 577707
+turns_u64 0 5 22 908887
+turns_u64 0 5 400 95830
+turns_u64 0 5 18446744073709551615 none
+turns_u64 0 399 0 0
+turns_u64 0 399 4 0
+turns_u64 0 399 5 0
+turns_u64 0 399 9 0
+turns_u64 0 399 10 0
+turns_u64 0 399 21 0
+turns_u64 0 399 22 0
+turns_u64 0 399 400 399
+turns_u64 0 399 18446744073709551615 none
+turns_u64 0 18446744073709551614 0 0
+turns_u64 0 18446744073709551614 4 0
+turns_u64 0 18446744073709551614 5 0
+turns_u64 0 18446744073709551614 9 0
+turns_u64 0 18446744073709551614 10 0
+turns_u64 0 18446744073709551614 21 0
+turns_u64 0 18446744073709551614 22 0
+turns_u64 0 18446744073709551614 400 0
+turns_u64 0 18446744073709551614 18446744073709551615 none
+turns_u64 0 18446744073709551615 0 0
+turns_u64 0 18446744073709551615 4 0
+turns_u64 0 18446744073709551615 5 0
+turns_u64 0 18446744073709551615 9 0
+turns_u64 0 18446744073709551615 10 0
+turns_u64 0 18446744073709551615 21 0
+turns_u64 0 18446744073709551615 22 0
+turns_u64 0 18446744073709551615 400 0
+turns_u64 0 18446744073709551615 18446744073709551615 0
+turns_i8 2 -128 -128 0
+turns_i8 2 -128 -100 none
+turns_i8 2 -128 -99 none
+turns_i8 2 -128 -96 none
+turns_i8 2 -128 -95 none
+turns_i8 2 -128 -84 none
+turns_i8 2 -128 -83 none
+turns_i8 2 -128 0 none
+turns_i8 2 -128 27 none
+turns_i8 2 -128 28 none
+turns_i8 2 -128 127 none
+turns_i8_all 2 -128 804280
+turns_i8 2 -100 -128 0
+turns_i8 2 -100 -100 0
+turns_i8 2 -100 -99 2000
+turns_i8 2 -100 -96 568843
+turns_i8 2 -100 -95 636086
+turns_i8 2 -100 -84 992888
+turns_i8 2 -100 -83 781454
+turns_i8 2 -100 0 55968
+turns_i8 2 -100 27 241157
+turns_i8 2 -100 28 477973
+turns_i8 2 -100 127 none
+turns_i8_all 2 -100 42194
+turns_i8 2 -1 -128 0
+turns_i8 2 -1 -100 0
+turns_i8 2 -1 -99 0
+turns_i8 2 -1 -96 0
+turns_i8 2 -1 -95 0
+turns_i8 2 -1 -84 0
+turns_i8 2 -1 -83 0
+turns_i8 2 -1 0 2099
+turns_i8 2 -1 27 636851
+turns_i8 2 -1 28 744451
+turns_i8 2 -1 127 none
+turns_i8_all 2 -1 597215
+turns_i8 2 0 -128 0
+turns_i8 2 0 -100 0
+turns_i8 2 0 -99 0
+turns_i8 2 0 -96 0
+turns_i8 2 0 -95 0
+turns_i8 2 0 -84 0
+turns_i8 2 0 -83 0
+turns_i8 2 0 0 0
+turns_i8 2 0 27 100633
+turns_i8 2 0 28 121741
+turns_i8 2 0 127 none
+turns_i8_all 2 0 150350
+turns_i8 2 27 -128 0
+turns_i8 2 27 -100 0
+turns_i8 2 27 -99 0
+turns_i8 2 27 -96 0
+turns_i8 2 27 -95 0
+turns_i8 2 27 -84 0
+turns_i8 2 27 -83 0
+turns_i8 2 27 0 0
+turns_i8 2 27 27 0
+turns_i8 2 27 28 2127
+turns_i8 2 27 127 none
+turns_i8_all 2 27 355407
+turns_i8 2 126 -128 0
+turns_i8 2 126 -100 0
+turns_i8 2 126 -99 0
+turns_i8 2 126 -96 0
+turns_i8 2 126 -95 0
+turns_i8 2 126 -84 0
+turns_i8 2 126 -83 0
+turns_i8 2 126 0 0
+turns_i8 2 126 27 0
+turns_i8 2 126 28 0
+turns_i8 2 126 127 none
+turns_i8_all 2 126 112258
+turns_i8 2 127 -128 0
+turns_i8 2 127 -100 0
+turns_i8 2 127 -99 0
+turns_i8 2 127 -96 0
+turns_i8 2 127 -95 0
+turns_i8 2 127 -84 0
+turns_i8 2 127 -83 0
+turns_i8 2 127 0 0
+turns_i8 2 127 27 0
+turns_i8 2 127 28 0
+turns_i8 2 127 127 0
+turns_i8_all 2 127 3510
+turns 2 -9223372036854775808 -9223372036854775808 0 none
+turns_sum 2 -9223372036854775808 -9223372036854775808 0 0
+turns 2 -9223372036854775808 -5 none none
+turns_sum 2 -9223372036854775808 -5 none none
+turns 2 -9223372036854775808 0 none none
+turns_sum 2 -9223372036854775808 0 none none
+turns 2 -9223372036854775808 1 none none
+turns_sum 2 -9223372036854775808 1 none none
+turns 2 -9223372036854775808 2 none none
+turns_sum 2 -9223372036854775808 2 none none
+turns 2 -9223372036854775808 4 none none
+turns_sum 2 -9223372036854775808 4 none none
+turns 2 -9223372036854775808 5 none none
+turns_sum 2 -9223372036854775808 5 none none
+turns 2 -9223372036854775808 6 none none
+turns_sum 2 -9223372036854775808 6 none none
+turns 2 -9223372036854775808 16 none none
+turns_sum 2 -9223372036854775808 16 none none
+turns 2 -9223372036854775808 17 none none
+turns_sum 2 -9223372036854775808 17 none none
+turns 2 -9223372036854775808 18 none none
+turns_sum 2 -9223372036854775808 18 none none
+turns 2 -9223372036854775808 384 none none
+turns_sum 2 -9223372036854775808 384 none none
+turns 2 -9223372036854775808 400 none none
+turns_sum 2 -9223372036854775808 400 none none
+turns 2 -9223372036854775808 401 none none
+turns_sum 2 -9223372036854775808 401 none none
+turns 2 -9223372036854775808 9223372036854775807 none none
+turns 2 -1 -9223372036854775808 0 0
+turns_sum 2 -1 -9223372036854775808 0 0
+turns 2 -1 -5 0 0
+turns_sum 2 -1 -5 0 0
+turns 2 -1 0 none none
+turns_sum 2 -1 0 none none
+turns 2 -1 1 none none
+turns_sum 2 -1 1 none none
+turns 2 -1 2 none none
+turns_sum 2 -1 2 none none
+turns 2 -1 4 none none
+turns_sum 2 -1 4 none none
+turns 2 -1 5 none none
+turns_sum 2 -1 5 none none
+turns 2 -1 6 none none
+turns_sum 2 -1 6 none none
+turns 2 -1 16 none none
+turns_sum 2 -1 16 none none
+turns 2 -1 17 none none
+turns_sum 2 -1 17 none none
+turns 2 -1 18 none none
+turns_sum 2 -1 18 none none
+turns 2 -1 384 none none
+turns_sum 2 -1 384 none none
+turns 2 -1 400 none none
+turns_sum 2 -1 400 none none
+turns 2 -1 401 none none
+turns_sum 2 -1 401 none none
+turns 2 -1 9223372036854775807 none none
+turns 2 0 -9223372036854775808 0 0
+turns_sum 2 0 -9223372036854775808 0 0
+turns 2 0 -5 0 0
+turns_sum 2 0 -5 0 0
+turns 2 0 0 0 2001
+turns_sum 2 0 0 0 0
+turns 2 0 1 2000 64033
+turns_sum 2 0 1 2000 none
+turns 2 0 2 64001 987023
+turns_sum 2 0 2 4001 none
+turns 2 0 4 568843 590388
+turns_sum 2 0 4 8006 none
+turns 2 0 5 636086 303980
+turns_sum 2 0 5 10010 none
+turns 2 0 6 720614 425360
+turns_sum 2 0 6 12015 none
+turns 2 0 16 992888 200436
+turns_sum 2 0 16 32120 none
+turns 2 0 17 781454 215516
+turns_sum 2 0 17 34136 none
+turns 2 0 18 227019 682997
+turns_sum 2 0 18 36153 none
+turns 2 0 384 786766 53142
+turns_sum 2 0 384 841536 none
+turns 2 0 400 366552 none
+turns_sum 2 0 400 879800 none
+turns 2 0 401 none none
+turns_sum 2 0 401 none none
+turns 2 0 9223372036854775807 none none
+turns 2 1 -9223372036854775808 0 0
+turns_sum 2 1 -9223372036854775808 0 0
+turns 2 1 -5 0 0
+turns_sum 2 1 -5 0 0
+turns 2 1 0 0 0
+turns_sum 2 1 0 0 0
+turns 2 1 1 0 2002
+turns_sum 2 1 1 0 0
+turns 2 1 2 2001 64065
+turns_sum 2 1 2 2001 none
+turns 2 1 4 987023 630411
+turns_sum 2 1 4 6006 none
+turns 2 1 5 599627 544690
+turns_sum 2 1 5 8010 none
+turns 2 1 6 590388 887349
+turns_sum 2 1 6 10015 none
+turns 2 1 16 473608 374756
+turns_sum 2 1 16 30120 none
+turns 2 1 17 683822 619421
+turns_sum 2 1 17 32136 none
+turns 2 1 18 200436 204013
+turns_sum 2 1 18 34153 none
+turns 2 1 384 449509 87479
+turns_sum 2 1 384 839536 none
+turns 2 1 400 807065 none
+turns_sum 2 1 400 877800 none
+turns 2 1 401 none none
+turns_sum 2 1 401 none none
+turns 2 1 9223372036854775807 none none
+turns_sum 2 1 9223372036854775807 none none
+turns 2 384 -9223372036854775808 0 0
+turns_sum 2 384 -9223372036854775808 0 0
+turns 2 384 -5 0 0
+turns_sum 2 384 -5 0 0
+turns 2 384 0 0 0
+turns_sum 2 384 0 0 0
+turns 2 384 1 0 0
+turns_sum 2 384 1 0 0
+turns 2 384 2 0 0
+turns_sum 2 384 2 0 0
+turns 2 384 4 0 0
+turns_sum 2 384 4 0 0
+turns 2 384 5 0 0
+turns_sum 2 384 5 0 0
+turns 2 384 6 0 0
+turns_sum 2 384 6 0 0
+turns 2 384 16 0 0
+turns_sum 2 384 16 0 0
+turns 2 384 17 0 0
+turns_sum 2 384 17 0 0
+turns 2 384 18 0 0
+turns_sum 2 384 18 0 0
+turns 2 384 384 0 2385
+turns_sum 2 384 384 0 0
+turns 2 384 400 311898 none
+turns_sum 2 384 400 38264 none
+turns 2 384 401 none none
+turns_sum 2 384 401 none none
+turns 2 384 9223372036854775807 none none
+turns_sum 2 384 9223372036854775807 none none
+turns 2 399 -9223372036854775808 0 0
+turns_sum 2 399 -9223372036854775808 0 0
+turns 2 399 -5 0 0
+turns_sum 2 399 -5 0 0
+turns 2 399 0 0 0
+turns_sum 2 399 0 0 0
+turns 2 399 1 0 0
+turns_sum 2 399 1 0 0
+turns 2 399 2 0 0
+turns_sum 2 399 2 0 0
+turns 2 399 4 0 0
+turns_sum 2 399 4 0 0
+turns 2 399 5 0 0
+turns_sum 2 399 5 0 0
+turns 2 399 6 0 0
+turns_sum 2 399 6 0 0
+turns 2 399 16 0 0
+turns_sum 2 399 16 0 0
+turns 2 399 17 0 0
+turns_sum 2 399 17 0 0
+turns 2 399 18 0 0
+turns_sum 2 399 18 0 0
+turns 2 399 384 0 0
+turns_sum 2 399 384 0 0
+turns 2 399 400 2399 none
+turns_sum 2 399 400 2399 none
+turns 2 399 401 none none
+turns_sum 2 399 401 none none
+turns 2 399 9223372036854775807 none none
+turns_sum 2 399 9223372036854775807 none none
+turns 2 400 -9223372036854775808 0 0
+turns_sum 2 400 -9223372036854775808 0 0
+turns 2 400 -5 0 0
+turns_sum 2 400 -5 0 0
+turns 2 400 0 0 0
+turns_sum 2 400 0 0 0
+turns 2 400 1 0 0
+turns_sum 2 400 1 0 0
+turns 2 400 2 0 0
+turns_sum 2 400 2 0 0
+turns 2 400 4 0 0
+turns_sum 2 400 4 0 0
+turns 2 400 5 0 0
+turns_sum 2 400 5 0 0
+turns 2 400 6 0 0
+turns_sum 2 400 6 0 0
+turns 2 400 16 0 0
+turns_sum 2 400 16 0 0
+turns 2 400 17 0 0
+turns_sum 2 400 17 0 0
+turns 2 400 18 0 0
+turns_sum 2 400 18 0 0
+turns 2 400 384 0 0
+turns_sum 2 400 384 0 0
+turns 2 400 400 0 none
+turns_sum 2 400 400 0 0
+turns 2 400 401 none none
+turns_sum 2 400 401 none none
+turns 2 400 9223372036854775807 none none
+turns_sum 2 400 9223372036854775807 none none
+turns 2 9223372036854775806 -9223372036854775808 0 0
+turns_sum 2 9223372036854775806 -9223372036854775808 0 0
+turns 2 9223372036854775806 -5 0 0
+turns_sum 2 9223372036854775806 -5 0 0
+turns 2 9223372036854775806 0 0 0
+turns_sum 2 9223372036854775806 0 0 0
+turns 2 9223372036854775806 1 0 0
+turns_sum 2 9223372036854775806 1 0 0
+turns 2 9223372036854775806 2 0 0
+turns_sum 2 9223372036854775806 2 0 0
+turns 2 9223372036854775806 4 0 0
+turns_sum 2 9223372036854775806 4 0 0
+turns 2 9223372036854775806 5 0 0
+turns_sum 2 9223372036854775806 5 0 0
+turns 2 9223372036854775806 6 0 0
+turns_sum 2 9223372036854775806 6 0 0
+turns 2 9223372036854775806 16 0 0
+turns_sum 2 9223372036854775806 16 0 0
+turns 2 9223372036854775806 17 0 0
+turns_sum 2 9223372036854775806 17 0 0
+turns 2 9223372036854775806 18 0 0
+turns_sum 2 9223372036854775806 18 0 0
+turns 2 9223372036854775806 384 0 0
+turns_sum 2 9223372036854775806 384 0 0
+turns 2 9223372036854775806 400 0 0
+turns_sum 2 9223372036854775806 400 0 0
+turns 2 9223372036854775806 401 0 0
+turns_sum 2 9223372036854775806 401 0 0
+turns 2 9223372036854775806 9223372036854775807 none none
+turns_sum 2 9223372036854775806 9223372036854775807 none none
+turns 2 9223372036854775807 -9223372036854775808 0 0
+turns_sum 2 9223372036854775807 -9223372036854775808 0 0
+turns 2 9223372036854775807 -5 0 0
+turns_sum 2 9223372036854775807 -5 0 0
+turns 2 9223372036854775807 0 0 0
+turns_sum 2 9223372036854775807 0 0 0
+turns 2 9223372036854775807 1 0 0
+turns_sum 2 9223372036854775807 1 0 0
+turns 2 9223372036854775807 2 0 0
+turns_sum 2 9223372036854775807 2 0 0
+turns 2 9223372036854775807 4 0 0
+turns_sum 2 9223372036854775807 4 0 0
+turns 2 9223372036854775807 5 0 0
+turns_sum 2 9223372036854775807 5 0 0
+turns 2 9223372036854775807 6 0 0
+turns_sum 2 9223372036854775807 6 0 0
+turns 2 9223372036854775807 16 0 0
+turns_sum 2 9223372036854775807 16 0 0
+turns 2 9223372036854775807 17 0 0
+turns_sum 2 9223372036854775807 17 0 0
+turns 2 9223372036854775807 18 0 0
+turns_sum 2 9223372036854775807 18 0 0
+turns 2 9223372036854775807 384 0 0
+turns_sum 2 9223372036854775807 384 0 0
+turns 2 9223372036854775807 400 0 0
+turns_sum 2 9223372036854775807 400 0 0
+turns 2 9223372036854775807 401 0 0
+turns_sum 2 9223372036854775807 401 0 0
+turns 2 9223372036854775807 9223372036854775807 0 none
+turns_sum 2 9223372036854775807 9223372036854775807 0 0
+turns_u64 2 0 0 0
+turns_u64 2 0 4 568843
+turns_u64 2 0 5 636086
+turns_u64 2 0 9 739258
+turns_u64 2 0 10 918941
+turns_u64 2 0 21 106641
+turns_u64 2 0 22 307883
+turns_u64 2 0 400 366552
+turns_u64 2 0 18446744073709551615 none
+turns_u64 2 5 0 0
+turns_u64 2 5 4 0
+turns_u64 2 5 5 0
+turns_u64 2 5 9 722763
+turns_u64 2 5 10 407596
+turns_u64 2 5 21 447561
+turns_u64 2 5 22 876373
+turns_u64 2 5 400 285
+turns_u64 2 5 18446744073709551615 none
+turns_u64 2 399 0 0
+turns_u64 2 399 4 0
+turns_u64 2 399 5 0
+turns_u64 2 399 9 0
+turns_u64 2 399 10 0
+turns_u64 2 399 21 0
+turns_u64 2 399 22 0
+turns_u64 2 399 400 2399
+turns_u64 2 399 18446744073709551615 none
+turns_u64 2 18446744073709551614 0 0
+turns_u64 2 18446744073709551614 4 0
+turns_u64 2 18446744073709551614 5 0
+turns_u64 2 18446744073709551614 9 0
+turns_u64 2 18446744073709551614 10 0
+turns_u64 2 18446744073709551614 21 0
+turns_u64 2 18446744073709551614 22 0
+turns_u64 2 18446744073709551614 400 0
+turns_u64 2 18446744073709551614 18446744073709551615 none
+turns_u64 2 18446744073709551615 0 0
+turns_u64 2 18446744073709551615 4 0
+turns_u64 2 18446744073709551615 5 0
+turns_u64 2 18446744073709551615 9 0
+turns_u64 2 18446744073709551615 10 0
+turns_u64 2 18446744073709551615 21 0
+turns_u64 2 18446744073709551615 22 0
+turns_u64 2 18446744073709551615 400 0
+turns_u64 2 18446744073709551615 18446744073709551615 0
+turns_i8 3 -128 -128 0
+turns_i8 3 -128 -100 none
+turns_i8 3 -128 -99 none
+turns_i8 3 -128 -96 none
+turns_i8 3 -128 -95 none
+turns_i8 3 -128 -84 none
+turns_i8 3 -128 -83 none
+turns_i8 3 -128 0 none
+turns_i8 3 -128 27 none
+turns_i8 3 -128 28 none
+turns_i8 3 -128 127 none
+turns_i8_all 3 -128 none
+turns_i8 3 -100 -128 0
+turns_i8 3 -100 -100 0
+turns_i8 3 -100 -99 none
+turns_i8 3 -100 -96 none
+turns_i8 3 -100 -95 none
+turns_i8 3 -100 -84 none
+turns_i8 3 -100 -83 none
+turns_i8 3 -100 0 none
+turns_i8 3 -100 27 none
+turns_i8 3 -100 28 none
+turns_i8 3 -100 127 none
+turns_i8_all 3 -100 none
+turns_i8 3 -1 -128 0
+turns_i8 3 -1 -100 0
+turns_i8 3 -1 -99 0
+turns_i8 3 -1 -96 0
+turns_i8 3 -1 -95 0
+turns_i8 3 -1 -84 0
+turns_i8 3 -1 -83 0
+turns_i8 3 -1 0 none
+turns_i8 3 -1 27 none
+turns_i8 3 -1 28 none
+turns_i8 3 -1 127 none
+turns_i8_all 3 -1 none
+turns_i8 3 0 -128 0
+turns_i8 3 0 -100 0
+turns_i8 3 0 -99 0
+turns_i8 3 0 -96 0
+turns_i8 3 0 -95 0
+turns_i8 3 0 -84 0
+turns_i8 3 0 -83 0
+turns_i8 3 0 0 0
+turns_i8 3 0 27 none
+turns_i8 3 0 28 none
+turns_i8 3 0 127 none
+turns_i8_all 3 0 none
+turns_i8 3 27 -128 0
+turns_i8 3 27 -100 0
+turns_i8 3 27 -99 0
+turns_i8 3 27 -96 0
+turns_i8 3 27 -95 0
+turns_i8 3 27 -84 0
+turns_i8 3 27 -83 0
+turns_i8 3 27 0 0
+turns_i8 3 27 27 0
+turns_i8 3 27 28 none
+turns_i8 3 27 127 none
+turns_i8_all 3 27 none
+turns_i8 3 126 -128 0
+turns_i8 3 126 -100 0
+turns_i8 3 126 -99 0
+turns_i8 3 126 -96 0
+turns_i8 3 126 -95 0
+turns_i8 3 126 -84 0
+turns_i8 3 126 -83 0
+turns_i8 3 126 0 0
+turns_i8 3 126 27 0
+turns_i8 3 126 28 0
+turns_i8 3 126 127 none
+turns_i8_all 3 126 none
+turns_i8 3 127 -128 0
+turns_i8 3 127 -100 0
+turns_i8 3 127 -99 0
+turns_i8 3 127 -96 0
+turns_i8 3 127 -95 0
+turns_i8 3 127 -84 0
+turns_i8 3 127 -83 0
+turns_i8 3 127 0 0
+turns_i8 3 127 27 0
+turns_i8 3 127 28 0
+turns_i8 3 127 127 0
+turns_i8_all 3 127 none
+turns 3 -9223372036854775808 -9223372036854775808 0 none
+turns_sum 3 -9223372036854775808 -9223372036854775808 0 0
+turns 3 -9223372036854775808 -5 none none
+turns_sum 3 -9223372036854775808 -5 none none
+turns 3 -9223372036854775808 0 none none
+turns_sum 3 -9223372036854775808 0 none none
+turns 3 -9223372036854775808 1 none none
+turns_sum 3 -9223372036854775808 1 none none
+turns 3 -9223372036854775808 2 none none
+turns_sum 3 -9223372036854775808 2 none none
+turns 3 -9223372036854775808 4 none none
+turns_sum 3 -9223372036854775808 4 none none
+turns 3 -9223372036854775808 5 none none
+turns_sum 3 -9223372036854775808 5 none none
+turns 3 -9223372036854775808 6 none none
+turns_sum 3 -9223372036854775808 6 none none
+turns 3 -9223372036854775808 16 none none
+turns_sum 3 -9223372036854775808 16 none none
+turns 3 -9223372036854775808 17 none none
+turns_sum 3 -9223372036854775808 17 none none
+turns 3 -9223372036854775808 18 none none
+turns_sum 3 -9223372036854775808 18 none none
+turns 3 -9223372036854775808 384 none none
+turns_sum 3 -9223372036854775808 384 none none
+turns 3 -9223372036854775808 400 none none
+turns_sum 3 -9223372036854775808 400 none none
+turns 3 -9223372036854775808 401 none none
+turns_sum 3 -9223372036854775808 401 none none
+turns 3 -9223372036854775808 9223372036854775807 none none
+turns 3 -1 -9223372036854775808 0 0
+turns_sum 3 -1 -9223372036854775808 0 0
+turns 3 -1 -5 0 0
+turns_sum 3 -1 -5 0 0
+turns 3 -1 0 none none
+turns_sum 3 -1 0 none none
+turns 3 -1 1 none none
+turns_sum 3 -1 1 none none
+turns 3 -1 2 none none
+turns_sum 3 -1 2 none none
+turns 3 -1 4 none none
+turns_sum 3 -1 4 none none
+turns 3 -1 5 none none
+turns_sum 3 -1 5 none none
+turns 3 -1 6 none none
+turns_sum 3 -1 6 none none
+turns 3 -1 16 none none
+turns_sum 3 -1 16 none none
+turns 3 -1 17 none none
+turns_sum 3 -1 17 none none
+turns 3 -1 18 none none
+turns_sum 3 -1 18 none none
+turns 3 -1 384 none none
+turns_sum 3 -1 384 none none
+turns 3 -1 400 none none
+turns_sum 3 -1 400 none none
+turns 3 -1 401 none none
+turns_sum 3 -1 401 none none
+turns 3 -1 9223372036854775807 none none
+turns 3 0 -9223372036854775808 0 0
+turns_sum 3 0 -9223372036854775808 0 0
+turns 3 0 -5 0 0
+turns_sum 3 0 -5 0 0
+turns 3 0 0 0 none
+turns_sum 3 0 0 0 0
+turns 3 0 1 none none
+turns_sum 3 0 1 none none
+turns 3 0 2 none none
+turns_sum 3 0 2 none none
+turns 3 0 4 none none
+turns_sum 3 0 4 none none
+turns 3 0 5 none none
+turns_sum 3 0 5 none none
+turns 3 0 6 none none
+turns_sum 3 0 6 none none
+turns 3 0 16 none none
+turns_sum 3 0 16 none none
+turns 3 0 17 none none
+turns_sum 3 0 17 none none
+turns 3 0 18 none none
+turns_sum 3 0 18 none none
+turns 3 0 384 none none
+turns_sum 3 0 384 none none
+turns 3 0 400 none none
+turns_sum 3 0 400 none none
+turns 3 0 401 none none
+turns_sum 3 0 401 none none
+turns 3 0 9223372036854775807 none none
+turns 3 1 -9223372036854775808 0 0
+turns_sum 3 1 -9223372036854775808 0 0
+turns 3 1 -5 0 0
+turns_sum 3 1 -5 0 0
+turns 3 1 0 0 0
+turns_sum 3 1 0 0 0
+turns 3 1 1 0 none
+turns_sum 3 1 1 0 0
+turns 3 1 2 none none
+turns_sum 3 1 2 none none
+turns 3 1 4 none none
+turns_sum 3 1 4 none none
+turns 3 1 5 none none
+turns_sum 3 1 5 none none
+turns 3 1 6 none none
+turns_sum 3 1 6 none none
+turns 3 1 16 none none
+turns_sum 3 1 16 none none
+turns 3 1 17 none none
+turns_sum 3 1 17 none none
+turns 3 1 18 none none
+turns_sum 3 1 18 none none
+turns 3 1 384 none none
+turns_sum 3 1 384 none none
+turns 3 1 400 none none
+turns_sum 3 1 400 none none
+turns 3 1 401 none none
+turns_sum 3 1 401 none none
+turns 3 1 9223372036854775807 none none
+turns_sum 3 1 9223372036854775807 none none
+turns 3 384 -9223372036854775808 0 0
+turns_sum 3 384 -9223372036854775808 0 0
+turns 3 384 -5 0 0
+turns_sum 3 384 -5 0 0
+turns 3 384 0 0 0
+turns_sum 3 384 0 0 0
+turns 3 384 1 0 0
+turns_sum 3 384 1 0 0
+turns 3 384 2 0 0
+turns_sum 3 384 2 0 0
+turns 3 384 4 0 0
+turns_sum 3 384 4 0 0
+turns 3 384 5 0 0
+turns_sum 3 384 5 0 0
+turns 3 384 6 0 0
+turns_sum 3 384 6 0 0
+turns 3 384 16 0 0
+turns_sum 3 384 16 0 0
+turns 3 384 17 0 0
+turns_sum 3 384 17 0 0
+turns 3 384 18 0 0
+turns_sum 3 384 18 0 0
+turns 3 384 384 0 none
+turns_sum 3 384 384 0 0
+turns 3 384 400 none none
+turns_sum 3 384 400 none none
+turns 3 384 401 none none
+turns_sum 3 384 401 none none
+turns 3 384 9223372036854775807 none none
+turns_sum 3 384 9223372036854775807 none none
+turns 3 399 -9223372036854775808 0 0
+turns_sum 3 399 -9223372036854775808 0 0
+turns 3 399 -5 0 0
+turns_sum 3 399 -5 0 0
+turns 3 399 0 0 0
+turns_sum 3 399 0 0 0
+turns 3 399 1 0 0
+turns_sum 3 399 1 0 0
+turns 3 399 2 0 0
+turns_sum 3 399 2 0 0
+turns 3 399 4 0 0
+turns_sum 3 399 4 0 0
+turns 3 399 5 0 0
+turns_sum 3 399 5 0 0
+turns 3 399 6 0 0
+turns_sum 3 399 6 0 0
+turns 3 399 16 0 0
+turns_sum 3 399 16 0 0
+turns 3 399 17 0 0
+turns_sum 3 399 17 0 0
+turns 3 399 18 0 0
+turns_sum 3 399 18 0 0
+turns 3 399 384 0 0
+turns_sum 3 399 384 0 0
+turns 3 399 400 none none
+turns_sum 3 399 400 none none
+turns 3 399 401 none none
+turns_sum 3 399 401 none none
+turns 3 399 9223372036854775807 none none
+turns_sum 3 399 9223372036854775807 none none
+turns 3 400 -9223372036854775808 0 0
+turns_sum 3 400 -9223372036854775808 0 0
+turns 3 400 -5 0 0
+turns_sum 3 400 -5 0 0
+turns 3 400 0 0 0
+turns_sum 3 400 0 0 0
+turns 3 400 1 0 0
+turns_sum 3 400 1 0 0
+turns 3 400 2 0 0
+turns_sum 3 400 2 0 0
+turns 3 400 4 0 0
+turns_sum 3 400 4 0 0
+turns 3 400 5 0 0
+turns_sum 3 400 5 0 0
+turns 3 400 6 0 0
+turns_sum 3 400 6 0 0
+turns 3 400 16 0 0
+turns_sum 3 400 16 0 0
+turns 3 400 17 0 0
+turns_sum 3 400 17 0 0
+turns 3 400 18 0 0
+turns_sum 3 400 18 0 0
+turns 3 400 384 0 0
+turns_sum 3 400 384 0 0
+turns 3 400 400 0 none
+turns_sum 3 400 400 0 0
+turns 3 400 401 none none
+turns_sum 3 400 401 none none
+turns 3 400 9223372036854775807 none none
+turns_sum 3 400 9223372036854775807 none none
+turns 3 9223372036854775806 -9223372036854775808 0 0
+turns_sum 3 9223372036854775806 -9223372036854775808 0 0
+turns 3 9223372036854775806 -5 0 0
+turns_sum 3 9223372036854775806 -5 0 0
+turns 3 9223372036854775806 0 0 0
+turns_sum 3 9223372036854775806 0 0 0
+turns 3 9223372036854775806 1 0 0
+turns_sum 3 9223372036854775806 1 0 0
+turns 3 9223372036854775806 2 0 0
+turns_sum 3 9223372036854775806 2 0 0
+turns 3 9223372036854775806 4 0 0
+turns_sum 3 9223372036854775806 4 0 0
+turns 3 9223372036854775806 5 0 0
+turns_sum 3 9223372036854775806 5 0 0
+turns 3 9223372036854775806 6 0 0
+turns_sum 3 9223372036854775806 6 0 0
+turns 3 9223372036854775806 16 0 0
+turns_sum 3 9223372036854775806 16 0 0
+turns 3 9223372036854775806 17 0 0
+turns_sum 3 9223372036854775806 17 0 0
+turns 3 9223372036854775806 18 0 0
+turns_sum 3 9223372036854775806 18 0 0
+turns 3 9223372036854775806 384 0 0
+turns_sum 3 9223372036854775806 384 0 0
+turns 3 9223372036854775806 400 0 0
+turns_sum 3 9223372036854775806 400 0 0
+turns 3 9223372036854775806 401 0 0
+turns_sum 3 9223372036854775806 401 0 0
+turns 3 9223372036854775806 9223372036854775807 none none
+turns_sum 3 9223372036854775806 9223372036854775807 none none
+turns 3 9223372036854775807 -9223372036854775808 0 0
+turns_sum 3 9223372036854775807 -9223372036854775808 0 0
+turns 3 9223372036854775807 -5 0 0
+turns_sum 3 9223372036854775807 -5 0 0
+turns 3 9223372036854775807 0 0 0
+turns_sum 3 9223372036854775807 0 0 0
+turns 3 9223372036854775807 1 0 0
+turns_sum 3 9223372036854775807 1 0 0
+turns 3 9223372036854775807 2 0 0
+turns_sum 3 9223372036854775807 2 0 0
+turns 3 9223372036854775807 4 0 0
+turns_sum 3 9223372036854775807 4 0 0
+turns 3 9223372036854775807 5 0 0
+turns_sum 3 9223372036854775807 5 0 0
+turns 3 9223372036854775807 6 0 0
+turns_sum 3 9223372036854775807 6 0 0
+turns 3 9223372036854775807 16 0 0
+turns_sum 3 9223372036854775807 16 0 0
+turns 3 9223372036854775807 17 0 0
+turns_sum 3 9223372036854775807 17 0 0
+turns 3 9223372036854775807 18 0 0
+turns_sum 3 9223372036854775807 18 0 0
+turns 3 9223372036854775807 384 0 0
+turns_sum 3 9223372036854775807 384 0 0
+turns 3 9223372036854775807 400 0 0
+turns_sum 3 9223372036854775807 400 0 0
+turns 3 9223372036854775807 401 0 0
+turns_sum 3 9223372036854775807 401 0 0
+turns 3 9223372036854775807 9223372036854775807 0 none
+turns_sum 3 9223372036854775807 9223372036854775807 0 0
+turns_u64 3 0 0 0
+turns_u64 3 0 4 none
+turns_u64 3 0 5 none
+turns_u64 3 0 9 none
+turns_u64 3 0 10 none
+turns_u64 3 0 21 none
+turns_u64 3 0 22 none
+turns_u64 3 0 400 none
+turns_u64 3 0 18446744073709551615 none
+turns_u64 3 5 0 0
+turns_u64 3 5 4 0
+turns_u64 3 5 5 0
+turns_u64 3 5 9 none
+turns_u64 3 5 10 none
+turns_u64 3 5 21 none
+turns_u64 3 5 22 none
+turns_u64 3 5 400 none
+turns_u64 3 5 18446744073709551615 none
+turns_u64 3 399 0 0
+turns_u64 3 399 4 0
+turns_u64 3 399 5 0
+turns_u64 3 399 9 0
+turns_u64 3 399 10 0
+turns_u64 3 399 21 0
+turns_u64 3 399 22 0
+turns_u64 3 399 400 none
+turns_u64 3 399 18446744073709551615 none
+turns_u64 3 18446744073709551614 0 0
+turns_u64 3 18446744073709551614 4 0
+turns_u64 3 18446744073709551614 5 0
+turns_u64 3 18446744073709551614 9 0
+turns_u64 3 18446744073709551614 10 0
+turns_u64 3 18446744073709551614 21 0
+turns_u64 3 18446744073709551614 22 0
+turns_u64 3 18446744073709551614 400 0
+turns_u64 3 18446744073709551614 18446744073709551615 none
+turns_u64 3 18446744073709551615 0 0
+turns_u64 3 18446744073709551615 4 0
+turns_u64 3 18446744073709551615 5 0
+turns_u64 3 18446744073709551615 9 0
+turns_u64 3 18446744073709551615 10 0
+turns_u64 3 18446744073709551615 21 0
+turns_u64 3 18446744073709551615 22 0
+turns_u64 3 18446744073709551615 400 0
+turns_u64 3 18446744073709551615 18446744073709551615 0
+734388 none
