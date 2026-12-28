@@ -20924,6 +20924,10 @@ fn main() {
         ];
 
         for (label, flags) in modes {
+            // ThreadSanitizer can't start in an emulator, see `is_emulated` in src/runtime.rs.
+            if *label == "tsan" && std::env::var_os("KRAKEN_EMULATED").is_some_and(|value| !value.is_empty()) {
+                continue;
+            }
             let bin = std::env::temp_dir().join(format!(
                 "kraken_sync_{label}_{}_{id}",
                 std::process::id()
@@ -20933,9 +20937,6 @@ fn main() {
             #[cfg(target_os = "linux")]
             cmd.arg("-lpthread");
             let cc = cmd.output().expect("clang failed");
-            if *label == "tsan" && !cc.status.success() {
-                continue;
-            }
             assert!(
                 cc.status.success(),
                 "{label} clang failed:\n{}",
@@ -20944,12 +20945,6 @@ fn main() {
             let run = Command::new(&bin).output().expect("binary failed");
             let _ = fs::remove_file(&bin);
             let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
-            if *label == "tsan"
-                && !run.status.success()
-                && String::from_utf8_lossy(&run.stderr).contains("FATAL: ThreadSanitizer")
-            {
-                continue;
-            }
             assert!(
                 run.status.success(),
                 "{label} runtime failed:\n{}",
