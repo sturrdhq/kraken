@@ -1,5 +1,5 @@
 import { Docs } from "docs"
-import { Method, Request, Response, Router, Status, percent_encode, to_bytes, to_text } from "http"
+import { Method, Request, Response, Router, Status, percent_encode, to_bytes } from "http"
 import { Json, Member } from "std/json"
 import "path"
 import { Values, fill } from "template"
@@ -208,7 +208,7 @@ pub struct Website[S] {
 
 fn read_text[S](hooks: &Hooks[S], state: &mut S, name: &str) -> str fails str {
     let bytes = hooks.read_file(state, name) else { fail f"{name} is missing" }
-    return to_text(&bytes) else { fail f"{name} isn't valid UTF-8" }
+    return str.from_utf8(bytes) else _ { fail f"{name} isn't valid UTF-8" }
 }
 
 fn make_router(first_page: &str) -> Router[Place] fails str {

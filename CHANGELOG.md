@@ -9,9 +9,11 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
 - **Several bytes as one number**: `data.read_u32_le(at)` reads 4 bytes of a `[u8]` or `[u8; N]` from `at` on, and `data.write_u64_be(at, n)` writes 8. The number is a `u16`, `u32` or `u64`, and `_le` (the smallest part first) or `_be` (the largest part first) is always in the name. If the bytes go past the end, the program stops: `list index out of bounds: 8 bytes at index 5, len 10`. In a loop such as `while end - at >= 8 { …; at += 8 }` or `for i in 0..n { … data.read_u32_le(i * 4) … }`, that is checked once before the loop and not for each number, so the loop is about as fast as in Rust.
+- **`str.from_utf8(bytes)`** takes over a list that you own, without copying it: `let text = str.from_utf8(bytes) else err { .. }`. Bytes that aren't valid UTF-8 come back in the error. With a `&[u8]` it copies and gives a `str?`, as before. The check for UTF-8 is faster too, for texts from about 40 bytes on.
 - A function that C calls can get a struct with fields or a union of C: `watch: fn(watch.data, &SDL_Event) -> bool`, or `&fn(&point, &point) -> i32` for `qsort`. It is the one of C itself, so nothing is copied, and with `&mut` the function can change it.
 - On a Mac, a server with TLS, or a program that only trusts its own certificates, starts faster and needs less memory: it no longer loads the part of macOS that checks certificates.
 - On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
+- A program only gets the library for TLS, and the frameworks of macOS for certificates, if a function that needs them can run. Before, a function for HTTPS that nothing calls was enough, for example in a library.
 
 ## 0.4.1
 

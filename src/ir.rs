@@ -6389,6 +6389,9 @@ impl<'a> FnLowerer<'a> {
             && let Some(op) = TextOp::of_type(name)
             && self.lookup_var(name).is_none()
         {
+            let known = self.registry.expr_types.get(&self.key);
+            let given = args.first().and_then(|arg| known?.get(&arg.value.span));
+            let op = given.map_or(op, |given| op.for_argument(given));
             return self.lower_text_op(op, None, args, callee.span);
         }
 
@@ -6586,13 +6589,7 @@ impl<'a> FnLowerer<'a> {
             self.consume_temp(a);
         }
 
-        let ret_ty = match &sig.error_type {
-            Some(err_ty) => Type::Fallible {
-                ok: Box::new(sig.return_type.clone()),
-                err: Box::new(err_ty.clone()),
-            },
-            None => sig.return_type.clone(),
-        };
+        let ret_ty = sig.result();
         let dst = if ret_ty == Type::Void {
             None
         } else {

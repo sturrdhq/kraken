@@ -142,6 +142,14 @@ impl<'a> FnChecker<'a> {
             {
                 let sig = op.sig();
                 if sig.name == format!("{name}.{}", field.name) && types.is_none() {
+                    // `str.from_utf8(bytes)` takes over a list of its own, and copies from a `&[u8]`.
+                    if op == TextOp::FromUtf8
+                        && let [CallArg { value, .. }] = args
+                    {
+                        let given = self.type_of(value).0;
+                        self.findings.expr_types.insert(value.span, given.clone());
+                        return self.check_user_fn_call(&op.for_argument(&given).sig(), None, args, span);
+                    }
                     return self.check_user_fn_call(&sig, None, args, span);
                 }
                 let message = format!("`{name}` only has the function `{}({})`", sig.name, sig.params[0].0);
