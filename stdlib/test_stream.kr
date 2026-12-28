@@ -12,12 +12,12 @@ struct App {
     ends: Sender[str]
 }
 
-/// Three parts, and there is time between them.
 fn value_of(count: &Mutex[int]) -> int {
     let value: int = count.with_lock(|count| *count)
     return value
 }
 
+/// Three parts, and there is time between them.
 fn parts(app: &App, _request: &Request) -> Response {
     let runs = app.runs.clone_handle()
     return Response.stream("text/plain", |conn| {
