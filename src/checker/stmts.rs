@@ -612,7 +612,7 @@ impl<'a> FnChecker<'a> {
             let mut found = self.cannot_change(Change::Assign, Some(&place), target.span);
             if matches!(target.kind, ExprKind::Ident(_))
                 && !matches!(target_info.ty, Type::Ref { mutable: true, .. })
-                && let Some((help, change)) = place.root.and_then(|id| self.needs_source(id, target, true))
+                && let Some((help, change)) = place.root.and_then(|id| self.needs_source(id, Some(target), true))
             {
                 (found.help, found.change, has_help) = (Some(help), change, true);
             }
@@ -918,8 +918,7 @@ impl<'a> FnChecker<'a> {
             && matches!(iter_info.ty.behind_pointers(), Type::List(_) | Type::Array(..) | Type::Map(..))
         {
             let first = names.first().copied().filter(|_| names.len() == 2);
-            let reads = self.has_read_inside(iter, Some(&iter_info.ty), iter_info.place.as_ref());
-            self.taken_from.insert(item.span, TakenFrom { value: iter, reads, body, origin: Origin::Loop(first) });
+            self.taken_from.insert(item.span, TakenFrom { value: iter, body, origin: Origin::Loop(first) });
         }
 
         self.push_scope();
