@@ -161,6 +161,9 @@ struct BorrowEntry {
     new_value: Option<Rc<NewValue>>,
     /// The part of the value that holds this pointer, if that is known.
     held_in: Option<Rc<HeldIn>>,
+    /// True if it is known that no `&` in the value points at this data or goes through it, so only a `&mut` does. For a
+    /// lock, only what goes through it counts. See `what_can_move`.
+    only_mut: bool,
     mutable: bool,
     span: Span,
 }
@@ -222,6 +225,7 @@ impl BorrowEntry {
             self.came_in = None;
         }
         self.held_in = HeldIn::common(self.held_in.as_ref(), other.held_in.as_ref());
+        self.only_mut &= other.only_mut;
     }
 
     /// The same lock, for a borrow that doesn't point at this data but goes through a pointer in it.
@@ -236,7 +240,7 @@ impl BorrowEntry {
     /// The lock that a `&` needs that goes through this data, or through what this locks.
     fn view(&self) -> Self {
         let lock = if self.is_way_to_other_data() { self.clone() } else { self.clone().lock_only() };
-        Self { mutable: false, several: false, ..lock }
+        Self { mutable: false, several: false, only_mut: false, ..lock }
     }
 
     /// The same borrow, kept in some other data. Then it is no longer the reborrow of a variable.
@@ -291,6 +295,7 @@ impl BorrowEntry {
             in_new: self.in_new,
             new_value: self.new_value.clone(),
             held_in: None,
+            only_mut: false,
             mutable: self.mutable && mutable,
             span,
         }
@@ -359,7 +364,7 @@ fn same_but_for_deep(a: &BorrowEntry, b: &BorrowEntry) -> bool {
 
 /// For two entries with the same place: true if the same is known about their pointers.
 fn same_pointers(a: &BorrowEntry, b: &BorrowEntry) -> bool {
-    a.several == b.several && a.came_in == b.came_in && a.held_in == b.held_in
+    a.several == b.several && a.came_in == b.came_in && a.held_in == b.held_in && a.only_mut == b.only_mut
 }
 
 /// Adds a borrow, which may be the one that is already there.
@@ -386,6 +391,12 @@ fn combine_borrows(list: &mut Vec<BorrowEntry>, more: Vec<BorrowEntry>) {
         list[..before].iter_mut().for_each(|old| mark_two_pointers(old, &mut entry));
         push_borrow_unique(list, entry);
     }
+}
+
+/// The entries of a pointer, for new pointers to what is behind it. Each of those can be a `&`.
+fn for_new_pointers(mut borrows: Vec<BorrowEntry>) -> Vec<BorrowEntry> {
+    borrows.iter_mut().for_each(|b| b.only_mut = false);
+    borrows
 }
 
 fn dedup_borrows(list: &mut Vec<BorrowEntry>) {
@@ -1207,7 +1218,7 @@ struct Moved {
     is_new: bool,
     /// True if only what is behind it can be stored, so that it only locks the way to that.
     only_lock: bool,
-    /// True for the lock of a `&` next to a mutable entry for the same data, which is in the list too.
+    /// True for the lock that a `&` needs, next to the mutable entry for the same data.
     is_view: bool,
     /// See `could_point_back`. Most of them are never asked.
     points_back: OnceCell<bool>,

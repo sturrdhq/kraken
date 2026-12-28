@@ -17700,7 +17700,7 @@ fn main() {
 
     #[test]
     fn stored_views_of_data_behind_a_mut_run() {
-        run_programs(include_str!("../tests/programs/stored_views_run.txt"), 24);
+        run_programs(include_str!("../tests/programs/stored_views_run.txt"), 26);
     }
 
     #[test]

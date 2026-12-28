@@ -1,5 +1,14 @@
-use super::answers::Leaf;
 use super::*;
+
+/// What a `&` can do with the data of an entry.
+pub(super) enum View {
+    /// No `&` leads there.
+    None,
+    /// One can point at the data itself, and none goes further.
+    ToData,
+    /// One can go through a `&mut` that is kept there.
+    Through,
+}
 
 /// The label of the place that still needs a borrow.
 pub(super) const STILL_USED: &str = "borrow is still used here";
@@ -221,35 +230,67 @@ impl<'a> FnChecker<'a> {
         knows_data || !is_final || !borrows.iter().any(leads_on)
     }
 
-    /// Gives each `&` in a value of the type `ty` a lock of its own for everything that can change on the way to its data.
-    /// See `what_can_move`.
+    /// Works out for every mutable entry of a value of the type `ty` whether a `&` in there goes through it, and gives that
+    /// `&` a lock of its own. See `what_can_move`.
     pub(super) fn add_views(&self, ty: &Type, borrows: &mut Vec<BorrowEntry>) {
-        while let Some(b) = self.lacks_view(ty, borrows) {
-            let view = b.view();
-            if std::env::var("KR_SHOW").is_ok() { eprintln!("SHOW view for {ty}: {} {:?} by {}", self.vars[b.target].name, b, std::backtrace::Backtrace::force_capture().to_string().lines().filter(|l| l.contains("src/checker")).skip(1).take(3).collect::<String>()); }
-            borrows.push(view);
+        for at in 0..borrows.len() {
+            match self.view_in(ty, &borrows[at]) {
+                Some(View::Through) => {
+                    let lock = borrows[at].view();
+                    push_borrow_unique(borrows, lock);
+                }
+                Some(View::None) => borrows[at].only_mut = true,
+                Some(View::ToData) | None => {}
+            }
         }
     }
 
-    /// The first of `borrows`, in a value of the type `ty`, that a `&` in there can go through without a lock of its own.
-    pub(super) fn lacks_view<'b>(&self, ty: &Type, borrows: &'b [BorrowEntry]) -> Option<&'b BorrowEntry> {
-        borrows.iter().filter(|b| b.mutable).find(|b| {
-            let is_view = |other: &BorrowEntry| {
-                !other.mutable && other.is_way_to_other_data() && other.target == b.target && other.fields == b.fields
-            };
-            !borrows.iter().any(is_view) && self.is_on_the_way(&self.registry.types_at(ty, b.path_in(ty)), b)
-        })
+    /// The same for a value that is made from another one, as when a `&mut` becomes a `&`.
+    pub(super) fn add_new_views(&self, ty: &Type, borrows: &mut Vec<BorrowEntry>) {
+        borrows.iter_mut().for_each(|b| b.only_mut = false);
+        self.add_views(ty, borrows);
     }
 
-    /// True if a `&` kept in data of one of the types `holders` can go through what `b` can change. A parameter's data is
-    /// locked through the parameter itself.
-    pub(super) fn is_on_the_way(&self, holders: &[Type], b: &BorrowEntry) -> bool {
-        if !b.mutable || self.stand_in_param(b.target).is_some() {
-            return false;
+    /// What a `&` in a value of the type `ty` can do with the data of the entry `b`. `None` if nothing has to be worked out.
+    fn view_in(&self, ty: &Type, b: &BorrowEntry) -> Option<View> {
+        if !b.mutable || b.only_mut {
+            return None;
+        }
+        match b.path_in(ty) {
+            [] => self.view_kept_in(std::slice::from_ref(ty), b),
+            path => self.view_kept_in(&self.registry.types_at(ty, path), b),
+        }
+    }
+
+    /// The same for a `&` that is kept in data of one of the types `holders`. A parameter's data is locked through the
+    /// parameter itself.
+    pub(super) fn view_kept_in(&self, holders: &[Type], b: &BorrowEntry) -> Option<View> {
+        if self.stand_in_param(b.target).is_some() {
+            return None;
         }
         let types = self.borrow_types(b);
-        let goes = |leaf: &Leaf| leaf.is_shared && self.goes_beyond(*leaf, &types);
-        holders.iter().any(|holder| self.leaves_of(holder).iter().any(goes))
+        let mut found = View::None;
+        for holder in holders {
+            for leaf in self.leaves_of(holder).iter().filter(|leaf| leaf.is_shared) {
+                if self.goes_beyond(*leaf, &types) {
+                    return Some(View::Through);
+                }
+                if b.points_at_target() && self.fits(*leaf, &types) {
+                    found = View::ToData;
+                }
+            }
+        }
+        Some(found)
+    }
+
+    /// A mistake in this checker: an entry that a `&` goes through, without a lock of its own.
+    fn lacks_view<'b>(&self, ty: &Type, borrows: &'b [BorrowEntry]) -> Option<&'b BorrowEntry> {
+        borrows.iter().find(|b| {
+            let is_lock = |other: &BorrowEntry| {
+                !other.mutable && other.is_way_to_other_data() && other.target == b.target && other.fields == b.fields
+            };
+            matches!(self.view_in(ty, b), Some(View::Through)) && !borrows.iter().any(is_lock)
+        })
     }
 
     /// How long the variable, or the new value, lives that `b` points at.
@@ -274,6 +315,7 @@ impl<'a> FnChecker<'a> {
             in_new: u8::from(self.registry.closing_of(&info.ty).changes()),
             new_value: Some(Rc::new(NewValue { ty: info.ty.clone(), depth: self.block_depth + 1 })),
             held_in: None,
+            only_mut: false,
             // Nothing else can point at it, so it needs no lock.
             mutable: false,
             span,
@@ -992,6 +1034,7 @@ impl<'a> FnChecker<'a> {
                         in_new: 0,
                         new_value: None,
                         held_in: None,
+                        only_mut: false,
                         mutable,
                         span,
                     },
@@ -1013,6 +1056,7 @@ impl<'a> FnChecker<'a> {
                         in_new: 0,
                         new_value: None,
                         held_in: None,
+                        only_mut: false,
                         mutable,
                         span,
                     },
@@ -1041,6 +1085,7 @@ impl<'a> FnChecker<'a> {
                         in_new: 0,
                         new_value: None,
                         held_in: None,
+                        only_mut: false,
                         mutable,
                         span,
                     },
@@ -1492,6 +1537,7 @@ impl<'a> FnChecker<'a> {
                 in_new: 0,
                 new_value: None,
                 held_in: None,
+                only_mut: false,
                 mutable: true,
                 span: Span::default(),
             });

@@ -1581,6 +1581,7 @@ impl<'a> FnChecker<'a> {
                                                                         in_new: 0,
                                                                         new_value: None,
                                                                         held_in: None,
+                                                                        only_mut: false,
                                                                         mutable: true,
                                                                         span: b.span,
                                                                     },
@@ -1644,6 +1645,7 @@ impl<'a> FnChecker<'a> {
                                                     let message = format!("`{}` is `{}` before the `|` and `{bind_ty}` here", b.name, first.ty);
                                                     self.report(Diagnostic::error(message, b.span).with_code("pattern-type"));
                                                 }
+                                                self.add_views(&bind_ty, &mut bind_borrows);
                                                 let var = &mut self.vars[known];
                                                 var.value_depth = var.value_depth.max(bind_depth);
                                                 var.write_depth = var.write_depth.min(bind_write_depth);

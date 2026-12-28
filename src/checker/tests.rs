@@ -297,7 +297,7 @@ fn the_way_to_a_kept_pointer_stays_as_it_is() {
 #[test]
 fn stored_views_lock_the_way_to_their_data() {
     let all = programs(include_str!("../../tests/programs/stored_views_refused.txt"));
-    assert!(all.len() > 65, "{}", all.len());
+    assert!(all.len() > 68, "{}", all.len());
     for (name, src, want) in all {
         assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
     }

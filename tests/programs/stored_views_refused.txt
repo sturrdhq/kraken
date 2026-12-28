@@ -1840,3 +1840,95 @@ fn main() {
     print(kept[0])
 }
 //> cannot mutate `items` while it is borrowed
+
+=== a closure gives the list that has the `&mut`, and it changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn f(g: &mut fn() -> &mut [&mut [int]]) -> &[int] {
+    let x = g()
+    return &*x[0]
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut h = [&mut data]
+    let mut spare = [5]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: f(|| &mut h))
+        put(&mut t)
+    }
+    *h[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `h` while it is borrowed
+
+=== a closure gives the struct that has the `&mut`, and it changes
+struct Way { w: &mut [int], n: int }
+
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn f(g: &mut fn() -> &mut Way) -> &[int] {
+    let x = g()
+    return &*x.w
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut h = Way(w: &mut data, n: 1)
+    let mut spare = [5]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: f(|| &mut h))
+        put(&mut t)
+    }
+    *h.w = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `h.w` while it is borrowed
+
+=== a struct given by value has a `&` to a `&mut` to the data, and it changes
+struct Kept { v: &[int], m: (&mut str)? }
+
+struct Far { w: &mut &mut [int] }
+
+struct Sink { a: &mut [Kept], b: &&mut &mut [int] }
+
+struct Two { a: &mut [&[int]], b: &mut &[int] }
+
+fn far(w: &mut &mut [int]) -> Far { return Far(w: w) }
+
+fn sink(p: Sink) { p.a.push(Kept(v: &***p.b, m: none)) }
+
+fn first(l: &mut [Kept]) -> &mut &[int] { return &mut l[0].v }
+
+fn put(t: &mut Two) {
+    let v = *t.b
+    t.a.push(v)
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut way = far(&mut ways[0])
+        let mut list: [Kept] = []
+        sink(Sink(a: &mut list, b: &mut way.w))
+        let mut t = Two(a: &mut kept, b: first(&mut list))
+        put(&mut t)
+    }
+    *ways[0] = [7, 8, 9, 10]
+    print(kept[0])
+}
+//> cannot mutate `ways` while it is borrowed
