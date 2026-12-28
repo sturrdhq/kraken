@@ -158,11 +158,13 @@ fn main() {
 }
 //> `&Job` doesn't have the trait `Equatable`
 
-=== a_pointer_to_a_type_without_a_limit
+=== a_pointer_to_a_type_without_this_limit
+trait Shape { fn area(&self) -> int }
+
 fn same[T: Equatable](a: T, b: T) -> bool { return a == b }
 
-fn go[T](a: &T, b: &T) -> bool { return same(a, b) }
+fn go[T: Shape](a: &T, b: &T) -> bool { return same(a, b) }
 
-fn main() { print(go(&1, &2)) }
-//> `T` doesn't have the trait `Equatable`
-//> add it to the limits: `T: Equatable`
+fn main() {}
+//> `&T` doesn't have the trait `Equatable`
+//> add it to the limits: `T: Shape + Equatable`
