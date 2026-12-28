@@ -1866,13 +1866,14 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
     if (isnan(v) || v <= 0.0) return 0; if (v >= 0x1p128) return KR_U128_MAX; return (kr_u128)v;
 }
 #if defined(__aarch64__)
-#define KR_KNOWS_ZEROS true
+#define KR_IS_KNOWN_MINUS_ZERO(x) (__builtin_constant_p(x) && (x) == 0 && signbit(x))
+#define KR_KNOWS_ZEROS(a, b) (!KR_IS_KNOWN_MINUS_ZERO(a) && !KR_IS_KNOWN_MINUS_ZERO(b))
 #else
-#define KR_KNOWS_ZEROS false
+#define KR_KNOWS_ZEROS(a, b) false
 #endif
 #define KR_MIN_MAX(name, type, bits, op, c_name)                              \
     KR_UNUSED static inline type name(type a, type b) {                       \
-        if (KR_KNOWS_ZEROS || a != b) return c_name(a, b);                    \
+        if (KR_KNOWS_ZEROS(a, b) || a != b) return c_name(a, b);              \
         bits x, y;                                                            \
         memcpy(&x, &a, sizeof(x));                                            \
         memcpy(&y, &b, sizeof(y));                                            \
@@ -2211,7 +2212,7 @@ mod tests {
         let different: Vec<_> = copies.keys().filter(|name| runtime.get(*name) != copies.get(*name)).collect();
         assert!(different.is_empty(), "not the same as in the runtime: {different:?}");
         let min_and_max = |c: &'static str| {
-            let start = c.find("#if defined(__aarch64__)\n#define KR_KNOWS_ZEROS").expect("the start of the macro");
+            let start = c.find("#if defined(__aarch64__)\n#define KR_IS_KNOWN_MINUS_ZERO").expect("the start of the macro");
             let end = c[start..].find("\nKR_MIN_MAX(").expect("its first use");
             &c[start..start + end]
         };
