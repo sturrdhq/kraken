@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,7 +17,7 @@ use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::c_code::CParts;
 use crate::cache::{self, Needed};
 use crate::calls::{self, Caller, Known, Pieces, Table, functions_in, only_used};
-use crate::clang::clang;
+use crate::clang::{self, clang};
 use crate::closure_versions::names_in;
 use crate::cpu::Cpu;
 use crate::c_reach::ReachesC;
@@ -260,12 +259,10 @@ pub(crate) fn clang_version_string() -> Result<&'static str, String> {
         let out = clang()
             .arg("--version")
             .output()
-            .map_err(|e| format!("failed to invoke `clang --version`: {e}"))?;
+            .map_err(|err| clang::not_run("clang", &err))?;
         if !out.status.success() {
-            return Err(format!(
-                "`clang --version` failed:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
+            let failed = || format!("`clang --version` failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            return Err(clang::stopped("clang", &out).unwrap_or_else(failed));
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     });
@@ -331,18 +328,12 @@ pub(crate) fn cached_sqlite_object(
         .arg(&src_path)
         .arg("-o")
         .arg(&tmp_obj);
-    let out = cmd.output();
+    let done = clang::run(&mut cmd);
     needed.add_if_gone(&src_path);
     let _ = fs::remove_file(&src_path);
-
-    let out = out.map_err(|e| {
+    if let Err(err) = done {
         let _ = fs::remove_file(&tmp_obj);
-        format!("failed to invoke `clang` for SQLite: {e}")
-    })?;
-    if !out.status.success() {
-        let _ = fs::remove_file(&tmp_obj);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`clang` failed compiling SQLite:\n{stderr}"));
+        return Err(format!("could not compile SQLite: {err}"));
     }
 
     if let Err(err) = fs::rename(&tmp_obj, &obj_path) {
@@ -485,7 +476,7 @@ fn compile_c_once(
         if release {
             cmd.args(calls::DESCRIBE);
         }
-        run_clang(cmd.args([parallel_build::SHOWS_CALLS, "-c"]).arg(&c_path).arg("-o").arg(&object))?;
+        clang::run(cmd.args([parallel_build::SHOWS_CALLS, "-c"]).arg(&c_path).arg("-o").arg(&object))?;
         // With `-O3`, the linker on macOS would put equal functions together, and the list could show the name of the
         // wrong one.
         cmd = clang();
@@ -529,22 +520,13 @@ fn compile_c_once(
         }
     }
 
-    run_clang(&mut cmd)?;
+    clang::run(&mut cmd)?;
     if let Some(table) = table {
         table.finish(out_bin);
     }
     // clang does this itself if it makes the program from the C code in one step.
     if cfg!(target_os = "macos") && !release && calls_object.is_some() {
         parallel_build::keep_debug_info(out_bin)?;
-    }
-    Ok(())
-}
-
-fn run_clang(clang: &mut Command) -> Result<(), String> {
-    let output = clang.output().map_err(|e| format!("failed to invoke `clang`: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("`clang` failed:\n{stderr}"));
     }
     Ok(())
 }
@@ -17363,6 +17345,7 @@ pub(crate) mod tests {
     use crate::ast::Program;
     use crate::limit::InTime;
     use crate::{checker, ir, lexer, parser};
+    use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);

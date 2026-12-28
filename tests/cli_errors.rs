@@ -1,8 +1,12 @@
 //! What `kraken` says when a command can't do its work: a wrong command line, files that can't be read or
-//! written, and a missing `clang`.
+//! written, a missing `clang`, and a `clang` or a program that was stopped.
 
+mod common;
+
+use common::limit::InTime;
 use std::env;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -349,6 +353,98 @@ help: run `kraken doctor` for instructions on installing `clang`";
     let (code, out, err) = without(&["test", "tests.kr"]);
     assert_eq!((code, err), (Some(1), format!("error: could not compile tests in `tests.kr`: {problem}\n")));
     assert!(out.starts_with("\n0 passed, 0 failed, 1 file failed to compile ("), "{out}");
+}
+
+/// Linux stops a large program with signal 9 if the memory is full, and clang can't say anything then.
+#[test]
+fn when_clang_is_stopped() {
+    // Only a program in at least four parts gets a header that is compiled once for all of them.
+    let functions = (0..200).map(|i| format!("fn f{i}(x: int) -> int {{ return x + {i} }}\n"));
+    let calls = (0..200).map(|i| format!("    print(f{i}(1))\n"));
+    let large = format!("{}fn main() {{\n{}}}\n", functions.collect::<String>(), calls.collect::<String>());
+    let real = String::from_utf8(Command::new("sh").args(["-c", "command -v clang"]).output().unwrap().stdout).unwrap();
+    // It does what `HOW` says if `ONLY` is one of its arguments.
+    let fake = format!("#!/bin/sh\ncase \"$*\" in *\"$ONLY\"*) eval \"$HOW\";; esac\nexec {} \"$@\"\n", real.trim());
+    let folder = Folder::with(&[
+        ("app.kr", "fn main() { print(1) }\n"),
+        ("large.kr", &large),
+        ("tests.kr", "test \"adds\" { assert(1 + 1 == 2) }\n"),
+        ("header/main.kr", "extern \"C\" from \"math.h\" {\n    fn cbrt(x: f64) -> f64\n}\n\nfn main() { print(cbrt(8.0)) }\n"),
+        ("c/main.kr", "fn main() { print(1) }\n"),
+        ("c/one.c", "int one(void) { return 1; }\n"),
+        ("c/kraken.toml", "[package]\nname = \"n\"\nversion = \"0.1.0\"\nentry = \"main.kr\"\n\n[c]\nsources = [\"one.c\"]\n"),
+        ("bin/clang", &fake),
+    ]);
+    let clang = folder.0.join("bin/clang");
+    fs::set_permissions(&clang, PermissionsExt::from_mode(0o755)).unwrap();
+    // Linux doesn't start it while a process of another test has it open. This waits until none has.
+    Command::new(&clang).env("ONLY", "nothing").arg("--version").output_in_time().expect("clang");
+    let path = format!("{}:{}", folder.0.join("bin").display(), env::var("PATH").unwrap());
+    let build = |inside: &str, args: &[&str], only: &str, how: &str| {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let cache = folder.0.join(format!("cache{}", COUNT.fetch_add(1, Ordering::Relaxed)));
+        let mut command = command(&folder.0.join(inside), args);
+        command.env("PATH", &path).env("XDG_CACHE_HOME", cache).env("ONLY", only).env("HOW", how);
+        said(command)
+    };
+
+    let memory = "most likely because there was not enough memory";
+    let killed = format!("`clang` was stopped by signal 9 (SIGKILL), {memory}\nhelp: close other programs, then build again");
+    let kill = "kill -9 $$";
+    // The first one, the header of all parts, one part, or only the last step.
+    for only in ["-c", "c-header", "-include-pch", "-o program"] {
+        assert_eq!(build("", &["build", "large.kr", "-o", "program"], only, kill), refused(&format!("error: {killed}")), "{only}");
+    }
+    let others: [(&str, &[&str], &str); 5] = [
+        ("", &["build", "app.kr"], ""),
+        ("", &["run", "app.kr"], "-o"),
+        ("", &["build", "app.kr", "--cpu=native"], "/dev/null"),
+        ("header", &["build", "main.kr"], "-MD"),
+        ("c", &["build"], "one.c"),
+    ];
+    for (inside, args, only) in others {
+        assert_eq!(build(inside, args, only, kill), refused(&format!("error: {killed}")), "{inside} {args:?}");
+    }
+    let (code, _, err) = build("", &["test", "tests.kr"], "-o", kill);
+    assert_eq!((code, err), (Some(1), format!("error: could not compile tests in `tests.kr`: {killed}\n")));
+
+    let script = "echo 'clang: line 2: Killed' >&2; exit 137";
+    let linker = "echo 'clang: error: unable to execute command: Killed' >&2; exit 1";
+    for (how, want) in [
+        ("kill -11 $$", "`clang` was stopped by signal 11 (SIGSEGV)".to_string()),
+        ("exit 1", "`clang` failed without a message (exit status: 1)".to_string()),
+        ("echo 'no idea' >&2; exit 1", "`clang` failed:\nno idea\n".to_string()),
+        ("exit 137", killed.clone()),
+        (script, killed.replace("\nhelp", ":\nclang: line 2: Killed\nhelp")),
+        (linker, format!("`clang` failed, {memory}:\nclang: error: unable to execute command: Killed\nhelp: close other programs, then build again")),
+    ] {
+        for file in ["app.kr", "large.kr"] {
+            assert_eq!(build("", &["build", file], "-o", how), refused(&format!("error: {want}")), "{how} {file}");
+        }
+    }
+}
+
+/// Without this, `kraken run` ended without a word, and a shell can't say it either.
+#[test]
+fn when_the_program_is_stopped() {
+    let raise = "extern \"C\" from \"signal.h\" {\n    fn raise(signal: i32) -> i32\n}\n\n";
+    let main = format!("import \"std/os\"\n\n{raise}fn main() {{\n    print(\"start\")\n    let signal = os.args()[1].parse_int() else {{ return }}\n    raise(signal as i32)\n}}\n");
+    let tests = format!("{raise}test \"silent\" {{ raise(9) }}\ntest \"loud\" {{\n    print(\"start\")\n    raise(9)\n}}\ntest \"panic\" {{ assert(1 == 2) }}\n");
+    let folder = Folder::with(&[("main.kr", &main), ("tests.kr", &tests)]);
+    let killed = "stopped by signal 9 (SIGKILL), most likely because there was not enough memory";
+    for (signal, want) in [
+        ("9", format!("error: the program was {killed}\n")),
+        ("11", "error: the program was stopped by signal 11 (SIGSEGV)\n".to_string()),
+        // After Ctrl+C, or if nobody reads the output any more, everybody knows.
+        ("2", String::new()),
+        ("13", String::new()),
+    ] {
+        assert_eq!(kraken(&folder.0, &["run", "main.kr", "--", signal]), (Some(1), "start\n".to_string(), want));
+    }
+    let (_, out, _) = kraken(&folder.0, &["test", "tests.kr"]);
+    assert_eq!(out.matches(&format!("        the test was {killed}\n")).count(), 2, "{out}");
+    assert!(out.contains(&format!("        start\n        the test was {killed}\n")), "{out}");
+    assert!(out.contains("assertion failed") && !out.contains("signal 6"), "{out}");
 }
 
 #[test]

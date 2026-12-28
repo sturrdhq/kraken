@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::io;
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
 
 use crate::json::Json;
 use crate::lint::{Severity, Style};
@@ -518,6 +520,16 @@ pub fn why(err: &io::Error) -> String {
         Some((text, _)) => text.to_string(),
         None => text,
     }
+}
+
+pub const NO_MEMORY: &str = "most likely because there was not enough memory";
+
+/// How a program ended that a signal stopped, such as "stopped by signal 11 (SIGSEGV)". It can't say that itself. Linux sends
+/// signal 9 to a large program if the memory is full.
+pub fn how_stopped(status: ExitStatus) -> Option<String> {
+    let signal = status.signal()?;
+    let name = ExitStatus::from_raw(signal).to_string().replacen("signal: ", "signal ", 1);
+    Some(if signal == 9 { format!("stopped by {name}, {NO_MEMORY}") } else { format!("stopped by {name}") })
 }
 
 fn severity_name(severity: Severity) -> &'static str {

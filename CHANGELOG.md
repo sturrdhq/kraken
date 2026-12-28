@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **If clang is stopped, Kraken says why.** Linux stops large programs when the memory is full, and before, a build then ended with "`clang` failed:" and an empty line. Now the error names the signal and says that there was most likely not enough memory. `kraken run` says the same about your program, and `kraken test` about a test.
+
 ## 0.5.0
 
 Programs can call web services, a page can send news to its visitors bit by bit, and files can stay open for writing. Three changes break programs.

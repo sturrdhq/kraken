@@ -1,12 +1,16 @@
-//! Starts clang.
+//! Starts clang, and says why it failed.
 //!
 //! On macOS, `/usr/bin/clang` is only a small program that looks for the real clang and its headers. That takes longer
 //! than the start of clang itself, and it happens again for each file. So if nothing special is set, this does the same
 //! once, and then starts the real one.
 
+use std::io;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Output};
 use std::sync::OnceLock;
+
+use crate::diagnostics::{NO_MEMORY, how_stopped, why};
 
 /// A command that runs `clang`.
 pub fn clang() -> Command {
@@ -15,6 +19,42 @@ pub fn clang() -> Command {
         Some(real) => real.command(),
         None => Command::new("clang"),
     }
+}
+
+/// Runs clang, or another tool that a build needs. The error says what went wrong.
+pub fn run(tool: &mut Command) -> Result<(), String> {
+    let name = Path::new(tool.get_program()).file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let out = tool.output().map_err(|err| not_run(&name, &err))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(stopped(&name, &out).unwrap_or_else(|| format!("`{name}` failed:\n{}", String::from_utf8_lossy(&out.stderr))))
+}
+
+pub fn not_run(name: &str, err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::NotFound => format!("could not run `{name}`: command not found"),
+        _ => format!("could not run `{name}`: {}", why(err)),
+    }
+}
+
+/// Why a tool failed, if its own messages don't say it: a signal stopped it, or it wrote nothing.
+pub fn stopped(name: &str, out: &Output) -> Option<String> {
+    if out.status.success() {
+        return None;
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    let said = said.trim_end();
+    // A script that starts the real clang, such as one for a cache, ends with 128 and the number of the signal.
+    let by_script = out.status.code().filter(|code| (129..=159).contains(code)).map(|code| ExitStatus::from_raw(code - 128));
+    let how = match by_script.or(Some(out.status)).and_then(how_stopped) {
+        Some(how) => format!("was {how}"),
+        // Clang starts the linker and sometimes itself once more, and says how that one ended.
+        None if said.contains("unable to execute command: Killed") => format!("failed, {NO_MEMORY}"),
+        None if said.is_empty() => format!("failed without a message ({})", out.status),
+        None => return None,
+    };
+    Some(if said.is_empty() { format!("`{name}` {how}") } else { format!("`{name}` {how}:\n{said}") })
 }
 
 /// The clang that belongs to the developer tools of the Mac, and its headers.

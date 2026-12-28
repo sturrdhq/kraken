@@ -60,12 +60,13 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::thread;
 
 use crate::cpu::Cpu;
-use crate::diagnostics::{ColorMode, ErrorFormat, Failure, suggest_similar, to_json, why};
+use crate::diagnostics::{ColorMode, ErrorFormat, Failure, how_stopped, suggest_similar, to_json, why};
 use crate::json::Json;
 use crate::lint::Severity;
 use crate::manifest::Manifest;
@@ -1008,6 +1009,11 @@ fn run_exec(args: &[String], for_program: &[String]) {
         Ok(status) => {
             if let Some(why) = cpu.why_stopped(status) {
                 stop(why);
+            }
+            // After a panic (6) the program has said why. With Ctrl+C (2), or if nobody reads the output any more (13), a shell
+            // says nothing either.
+            if let Some(how) = how_stopped(status).filter(|_| !matches!(status.signal(), Some(2 | 6 | 13))) {
+                stop(Failure::new("stopped", format!("the program was {how}")));
             }
             process::exit(status.code().unwrap_or(1));
         }
