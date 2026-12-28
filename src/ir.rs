@@ -4723,6 +4723,22 @@ impl<'a> FnLowerer<'a> {
         self.lower_expr_inner(expr, expected, in_value_pos, false)
     }
 
+    fn lower_usize(&mut self, number: usize) -> LocalId {
+        let dst = self.new_local("_z", Type::Int(IntType::Usize));
+        self.emit(IrInst::Const { dst, value: IrConst::Int(number as u128, false, IntType::Usize) });
+        dst
+    }
+
+    /// The position that `get(i)`, `first()` or `last()` of an array with `len` items wants. In an empty one, there is none
+    /// at 0 either.
+    fn lower_position_in_array(&mut self, method: &Ident, args: &[CallArg], len: usize) -> Option<LocalId> {
+        match method.name.as_str() {
+            "first" => Some(self.lower_usize(0)),
+            "last" => Some(self.lower_usize(len.saturating_sub(1))),
+            _ => self.lower_index_value(&args[0].value),
+        }
+    }
+
     /// Lowers the index in `xs[index]` or `xs.remove(index)`. It can have any integer type. In
     /// `xs[last else 0]`, that is the type of `last`.
     fn lower_index_value(&mut self, index: &Expr) -> Option<LocalId> {
@@ -8254,9 +8270,9 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        // Place-based read methods (`.get`, `.slice`, `.len`, `.is_empty`) on fixed arrays must borrow the
+        // Place-based read methods (`.get`, `.first`, `.last`, `.slice`, `.len`, `.is_empty`) on fixed arrays must borrow the
         // original storage directly (never copy a stack array by value before taking `&arr->data[i]`).
-        if matches!(method.name.as_str(), "get" | "slice" | "len" | "is_empty")
+        if matches!(method.name.as_str(), "get" | "first" | "last" | "slice" | "len" | "is_empty")
             && is_place_expr(object)
             && let Some((place, pty, _)) = self.lower_place_with_ty(object)
         {
@@ -8313,7 +8329,7 @@ impl<'a> FnLowerer<'a> {
                         return Some(dst);
                     }
                     "slice" => return self.lower_slice(place, pty, args),
-                    "get" => {
+                    "get" | "first" | "last" => {
                         let arr_ptr = if ref_depth == 0 {
                             let p = self.new_local(
                                 "_arr_ptr",
@@ -8345,7 +8361,7 @@ impl<'a> FnLowerer<'a> {
                             }
                             cur
                         };
-                        let idx = self.lower_index_value(&args[0].value)?;
+                        let idx = self.lower_position_in_array(method, args, len)?;
                         let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                         let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
                         self.emit(IrInst::ArrayGet {
@@ -8738,8 +8754,20 @@ impl<'a> FnLowerer<'a> {
                     });
                     Some(dst)
                 }
-                "get" => {
-                    let idx = self.lower_index_value(&args[0].value)?;
+                "get" | "first" | "last" => {
+                    let idx = match method.name.as_str() {
+                        "first" => self.lower_usize(0),
+                        // For an empty list, this is the largest number there is, which is no position.
+                        "last" => {
+                            let left = self.new_local("_llen", Type::Int(IntType::Usize));
+                            self.emit(IrInst::ListLen { dst: left, list: recv, elem_ty: *elem_ty.clone(), is_ref });
+                            let right = self.lower_usize(1);
+                            let dst = self.new_local("_last", Type::Int(IntType::Usize));
+                            self.emit(IrInst::IntMath { dst, left, right, op: IntMathOp::WrappingSub, ty: IntType::Usize });
+                            dst
+                        }
+                        _ => self.lower_index_value(&args[0].value)?,
+                    };
                     let ref_ty = if *elem_ty == Type::Str {
                         Type::StrView
                     } else {
@@ -8809,7 +8837,7 @@ impl<'a> FnLowerer<'a> {
                     });
                     Some(dst)
                 }
-                "get" => {
+                "get" | "first" | "last" => {
                     let arr_ptr = if is_ref {
                         recv
                     } else {
@@ -8827,7 +8855,7 @@ impl<'a> FnLowerer<'a> {
                         });
                         p
                     };
-                    let idx = self.lower_index_value(&args[0].value)?;
+                    let idx = self.lower_position_in_array(method, args, len)?;
                     let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                     let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
                     self.emit(IrInst::ArrayGet {
@@ -10450,7 +10478,8 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
             let keeps_length = |name: &str| {
                 matches!(
                     name,
-                    "len" | "is_empty" | "get" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes" | "text"
+                    "len" | "is_empty" | "get" | "first" | "last" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes"
+                        | "text"
                 ) || NumberOp::method(name).is_some()
             };
             if let ExprKind::Field { object, field } = &callee.kind

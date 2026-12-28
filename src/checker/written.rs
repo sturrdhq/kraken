@@ -29,7 +29,7 @@ fn is_one(expr: &Expr) -> bool {
 }
 
 /// True if a `.` behind this counts for all of it.
-fn is_one_with_dot(expr: &Expr) -> bool {
+pub(super) fn is_one_with_dot(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Literal(literal) => !matches!(literal, Literal::Int { .. } | Literal::Float { .. }),
         ExprKind::Format(_) | ExprKind::Ident(_) | ExprKind::List(_) | ExprKind::ArrayRepeat { .. } | ExprKind::Map(_) => true,

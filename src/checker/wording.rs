@@ -255,10 +255,12 @@ pub(super) enum Wanted {
     Here,
     Param(Span),
     Return(Span),
+    /// Behind `else`, with the end of what stands before it.
+    Else(usize),
 }
 
 /// `c` or `self.jobs`, as it is written in the program.
-fn simple_place(expr: &Expr) -> Option<String> {
+pub(super) fn simple_place(expr: &Expr) -> Option<String> {
     match &expr.kind {
         ExprKind::Ident(name) => Some(name.clone()),
         ExprKind::Field { object, field } => Some(format!("{}.{}", simple_place(object)?, field.name)),
@@ -328,8 +330,11 @@ impl<'a> FnChecker<'a> {
             let help = if is_one { format!("write {better}") } else { format!("only a `char` and a `u8` have {better}") };
             return found.with_help(help);
         }
-        let built_in = built_in_methods(ty).map(|name| (name, Span::default()));
-        let found = or_similar(found, name, built_in.chain(own), "defined here");
+        let known: Vec<Known> = built_in_methods(ty).map(|name| (name, Span::default())).chain(own).collect();
+        if let Some(end) = analysis::name_of_end(name, |other| known.iter().any(|(known, _)| *known == other)) {
+            return found.with_help(format!("did you mean `{end}`?"));
+        }
+        let found = or_similar(found, name, known, "defined here");
         let found = self.with_trait_for(found, ty, method);
         let found = match name.as_str() {
             _ if found.help.is_some() => found,
@@ -850,7 +855,7 @@ impl<'a> FnChecker<'a> {
         let types = format!("expected `{expected}`, found `{}`", actual.ty);
         let mut found = Diagnostic::error(format!("type mismatch: {types}"), span).with_code("type-mismatch");
         let (place, label) = match wanted {
-            Wanted::Here => (Span::default(), String::new()),
+            Wanted::Here | Wanted::Else(_) => (Span::default(), String::new()),
             Wanted::Param(span) => (span, format!("parameter takes `{expected}`")),
             Wanted::Return(span) => (span, format!("return type is `{expected}`")),
         };
@@ -992,7 +997,7 @@ impl<'a> FnChecker<'a> {
             let text = value.and_then(Expr::text_before_dot).unwrap_or_default();
             return Some(format!("the text can be missing, so it isn't copied by itself: use `{text}.copy()`"));
         }
-        if c_types::is_kept_by_c(expected, &actual.ty, matches!(wanted, Wanted::Here)) {
+        if c_types::is_kept_by_c(expected, &actual.ty, matches!(wanted, Wanted::Here | Wanted::Else(_))) {
             return Some("only a pointer that C gave can be here, because C could use it for longer than the value lives".into());
         }
         if let Some(help) = self.c_conversion(expected, &actual.ty) {

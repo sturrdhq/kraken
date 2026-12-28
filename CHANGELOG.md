@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### New
+
+- **`first()` and `last()` for lists**, parts of lists and fixed arrays: `if let newest = names.last() { print(newest) }`. Like `get`, they give a pointer to the item, or `none` if the list is empty. For a number, write `xs.last().copy() else 0`. `xs[-1]` now has a help that shows both ways to the last item, and so does `xs.last() else 0`.
+
 ### Faster
 
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.

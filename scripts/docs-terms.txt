@@ -98,7 +98,8 @@ names iter, into_iter, iter_mut, for_each, forEach -> ref-loops.html#collections
 names enumerate -> ref-loops.html#count-the-items
 names collect, fold, reduce -> ref-lists.html#with-a-function
 names sort, sorted, sort_unstable, sort_by_key -> std-collections.html#sort
-names first, last -> ref-lists.html#read-and-change-an-item
+names front, head -> ref-lists.html#first
+names back, end, peek -> ref-lists.html#last
 names HashMap, Map -> ref-maps.html
 names insert, put, set -> ref-maps.html#read-and-write-an-entry
 names contains_key, containsKey, has_key, has -> ref-maps.html#contains

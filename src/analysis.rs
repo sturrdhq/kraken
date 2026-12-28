@@ -88,6 +88,17 @@ pub struct Method {
     pub changes: bool,
 }
 
+/// What the first or the last item is called here, for a `name` from another language or from another type: a list has
+/// `first` and `last`, and a `Deque` has `front` and `back`.
+pub fn name_of_end(name: &str, is_known: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let names = match name {
+        "first" | "front" | "head" | "begin" => ["first", "front"],
+        "last" | "back" | "end" | "peek" => ["last", "back"],
+        _ => return None,
+    };
+    names.into_iter().find(|other| *other != name && is_known(other))
+}
+
 const fn method(
     on: On,
     name: &'static str,
@@ -390,6 +401,20 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::List,
+        "first",
+        "first() -> &T?",
+        false,
+        "Borrows the first item, or `none` if the list is empty.",
+    ),
+    method(
+        On::List,
+        "last",
+        "last() -> &T?",
+        false,
+        "Borrows the last item, or `none` if the list is empty.",
+    ),
+    method(
+        On::List,
         "slice",
         "slice(start: usize, end: usize) -> &[T]?",
         false,
@@ -497,6 +522,20 @@ pub const METHODS: &[Method] = &[
         "get(index: usize) -> &T?",
         false,
         "Borrows an item, or `none` if it's out of range.",
+    ),
+    method(
+        On::Array,
+        "first",
+        "first() -> &T?",
+        false,
+        "Borrows the first item, or `none` if the array is empty.",
+    ),
+    method(
+        On::Array,
+        "last",
+        "last() -> &T?",
+        false,
+        "Borrows the last item, or `none` if the array is empty.",
     ),
     method(
         On::Array,
@@ -7481,7 +7520,8 @@ impl Walker {
             }
             ("pop" | "remove", Ty::List(item)) => Ty::opt(*item),
             ("next_key", Ty::Map(key, _)) => Ty::opt(Ty::reference(false, *key)),
-            ("get", Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item)) => {
+            ("get", Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item))
+            | ("first" | "last", Ty::List(item) | Ty::Array(item, _)) => {
                 Ty::opt(Ty::reference(false, *item))
             }
             ("remove", Ty::Map(_, value)) => Ty::opt(*value),
@@ -7632,7 +7672,10 @@ impl Walker {
         {
             known.extend(self.function_names(parent, true));
         }
-        self.suggest(&method.name, &known);
+        match name_of_end(&method.name, |other| known.iter().any(|known| known == other)) {
+            Some(end) => self.help(format!("did you mean `{end}`?")),
+            None => self.suggest(&method.name, &known),
+        }
     }
 
     // --- when ---
@@ -9313,7 +9356,7 @@ pub(crate) mod tests {
             let Some(op) = ListOp::method(m.name) else {
                 // The checker handles these by itself.
                 let own = [
-                    "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
+                    "len", "is_empty", "contains", "index_of", "push", "pop", "get", "first", "last", "slice",
                     "swap", "reserve", "retain",
                 ];
                 assert!(own.contains(&m.name), "{}", m.name);

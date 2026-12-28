@@ -2175,3 +2175,75 @@ fn main() {
 //>    |                ^^^^^^^^^
 //>    = help: the `*` reads the value, and a pointer to it is needed here, so leave out the `*`:
 //>                pair.two = pair.one
+
+=== a position from the end
+fn main() {
+    let names = [str("Ada"), str("Grace")]
+    print(names[-1])
+}
+//>
+//=
+fn main() {
+    let names = [str("Ada"), str("Grace")]
+    if names.last() != none { print(names[names.len() - 1]) }
+}
+
+=== a position further from the end
+struct Team { points: [int; 3] }
+
+fn main() {
+    let mut team = Team(points: [1, 2, 3])
+    team.points[-2] = 5
+    print(team.points)
+}
+//>
+//=
+struct Team { points: [int; 3] }
+
+fn main() {
+    let mut team = Team(points: [1, 2, 3])
+    team.points[team.points.len() - 2] = 5
+    print(team.points)
+}
+
+=== the last item, as Rust and C++ call it elsewhere
+fn main() {
+    let names = [str("Ada"), str("Grace")]
+    print(names.back())
+}
+//>
+//=
+fn main() {
+    let names = [str("Ada"), str("Grace")]
+    print(names.last())
+}
+
+=== the first item of a Deque
+import { Deque } from "std/collections"
+
+fn main() {
+    let mut queue: Deque[int] = Deque.new()
+    queue.push_back(1)
+    print(queue.first())
+}
+//>
+//=
+import { Deque } from "std/collections"
+
+fn main() {
+    let mut queue: Deque[int] = Deque.new()
+    queue.push_back(1)
+    print(queue.front())
+}
+
+=== a number for the last item of an empty list
+fn main() {
+    let xs = [10, 20]
+    print(xs.last() else 0)
+}
+//>
+//=
+fn main() {
+    let xs = [10, 20]
+    print(xs.last().copy() else 0)
+}
