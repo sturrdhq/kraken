@@ -150,6 +150,7 @@ search date, time, timestamp, now -> std-clock.html
 search input, stdin, readline, command line, argv, arguments -> std-os.html
 search stderr -> std-os.html#eprint
 search graceful shutdown, stop a server, sigterm, ctrl c -> building-web-apps.html#stop-the-server
+search stdout, buffer, buffered, bufwriter, bufio, print fast, fast output -> std-os.html#print-a-lot
 search shell, subprocess, run a program, command -> std-exec.html
 search web server, rest, api, router, routes -> std-http.html
 search socket, tcp, udp -> std-net.html

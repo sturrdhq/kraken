@@ -58,6 +58,22 @@ The same goes for [`split`](ref-text.md#split), and for one part or the number o
 
 Each `text.split(",")[i]` starts at the front again. To use several parts, keep the list: `let parts = text.split(",")`.
 
+## Print many lines
+
+Each `print` is a call to the system. [`os.output`](std-os.md#print-a-lot) collects thousands of lines for one call:
+
+```kraken
+import "std/os"
+
+fn main() {
+    let mut out = os.output()
+    for n in 1..4 { out.write_str(f"{n}\n") }
+}
+//> 1
+//> 2
+//> 3
+```
+
 ## Index in a loop
 
 Each `xs[i]` checks that `i` is in the list. If the loop goes up to the length, the compiler sees that this is always so, and leaves the check out:

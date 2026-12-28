@@ -190,6 +190,32 @@ fn main() {
 
 More: [`std/os`](std-os.md), [`std/path`](std-path.md)
 
+## Print a lot, fast
+
+```kraken
+import "std/os"
+
+struct User { name: str, age: int }
+
+fn table(out: &mut os.Writer, users: &[User]) {
+    for user in users { out.write_str(f"{user.name}\t{user.age}\n") }
+}
+
+fn main() fails str {
+    let mut out = os.output()
+    out.write_str("name\tage\n")
+    table(&mut out, &[User(name: "Ada", age: 36), User(name: "Alan", age: 41)])
+    try out.flush()
+}
+//> name	age
+//> Ada	36
+//> Alan	41
+```
+
+`flush` at the end says if something couldn't be written, such as on a full disk.
+
+More: [Print a lot](std-os.md#print-a-lot)
+
 ## Run another program
 
 ```kraken
