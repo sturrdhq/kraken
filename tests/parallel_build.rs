@@ -889,6 +889,29 @@ pub fn is_same(a: &str, b: &str) -> bool { return make(a) == make(b) }
     }
 }
 
+/// Adds and prints a text of each length. Short ones are copied in another way, and a program in parts has code of its own for it.
+#[test]
+fn short_texts_in_a_small_and_a_large_program() {
+    let dir = TempDir::new("short_texts");
+    let letters = "abcdefghijklmnopqrstuvwxyz";
+    let program = format!(
+        "fn main() {{\n    let letters = \"{letters}\"\n    let mut all = str(\"\")\n    for len in 0..21 {{\n        \
+         let piece = letters[0..len as usize]\n        all.push_str(piece)\n        all.push('|')\n        print(piece)\n    }}\n    print(all)\n}}\n"
+    );
+    let pieces: Vec<&str> = (0..21).map(|len| &letters[..len]).collect();
+    let wanted = format!("{}\n{}|\n", pieces.join("\n"), pieces.join("|"));
+    for functions in [0, 80] {
+        let many: String = (0..functions).map(|i| format!("fn pad_{i}(x: int) -> int {{ return x + {i} }}\n")).collect();
+        let path = dir.path().join("short.kr");
+        fs::write(&path, format!("{program}\n{many}")).expect("write short.kr");
+        for flag in ["--debug", "--release"] {
+            let bin = dir.path().join(format!("short_{functions}_{}", flag.trim_start_matches('-')));
+            build_with_args(&dir.tmp_dir(), &path, &bin, &[flag]);
+            assert_eq!(run_bin(&bin, &[]), wanted, "{functions} {flag}");
+        }
+    }
+}
+
 /// The same program as in `bytes_run.txt`, but with so many functions that it is built in parts.
 #[test]
 fn numbers_in_bytes_in_a_large_program() {

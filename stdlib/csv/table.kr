@@ -77,7 +77,7 @@ pub struct Table {
     pub fn to_text_with(&self, delimiter: Delimiter) -> str {
         let mut out = str("")
         let between = delimiter.to_byte()
-        let special = special_bytes(between)
+        let special = Special.new(between)
         write_row(&mut out, &self.columns, between, &special)
         for row in &self.rows { write_row(&mut out, row, between, &special) }
         return out

@@ -66,7 +66,7 @@ let ratio: f64 = 0.5
     only the ones of ASCII count, because `é` has two bytes. `is_letter()` looks at one `char`, and words in some languages also have signs
     that aren't letters. If the program has a trait with a function of the same name for `char` or `u8`, that one is used. Only a program
     that calls `is_letter()` for a `char` has the table of all letters, which takes 3.9 KB.
-- **No implicit conversions**: Different widths, signed/unsigned types, and floats never mix silently (`u8 + i32` is a compile error). Use explicit `as` casts (`b as i32`, `count as f64`). Optional `?` types are disallowed directly after `as` so `x as int ? a : b` always parses unambiguously as `(x as int) ? a : b`. From a decimal number to a whole one, `as` cuts off the decimals, NaN gives 0, and a number that doesn't fit gives the nearest limit, as in Rust. On ARM that is a single instruction: clang promises this result from version 14 on, with `-fno-strict-float-cast-overflow`. With an older clang and on x86-64, the program checks the limits itself. There, clang can then do several numbers of a list at once, which it can't with that flag.
+- **No implicit conversions**: Different widths, signed/unsigned types, and floats never mix silently (`u8 + i32` is a compile error). Use explicit `as` casts (`b as i32`, `count as f64`). Optional `?` types are disallowed directly after `as` so `x as int ? a : b` always parses unambiguously as `(x as int) ? a : b`. From a decimal number to a whole one, `as` cuts off the decimals, NaN gives 0, and a number that doesn't fit gives the nearest limit, as in Rust. On ARM that is a single instruction: clang promises this result from version 14 on (Apple's from 15 on), with `-fno-strict-float-cast-overflow`. With an older clang and on x86-64, the program checks the limits itself. There, clang can then do several numbers of a list at once, which it can't with that flag.
 - **Built-in numeric constants**:
   - `.min`, `.max` on every integer and float type (`u8.max`, `i32.min`, `i128.max`, `int.max`, `f32.max`)
   - `.inf`, `-.inf`, `.nan` on `f32` and `f64` / `float`
@@ -1014,7 +1014,7 @@ Three ways to handle a call that can fail:
   block comes right after the first one: `for x in load() else err { print(err); [] } { .. }`.
 - `kraken lint` suggests `else 0` for `else _ { 0 }`.
 
-It costs nothing at run time: the C code is the one of a `match` in Rust.
+It costs no more than an `if` with a value: the C code is the one of a `match` in Rust. Only a large struct as the value, such as one of 4 KB, takes longer than there, as in an `if`, because a function first fills its large variables with zeros.
 
 #### `try` with another type of error
 

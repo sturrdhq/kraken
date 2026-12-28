@@ -28,6 +28,10 @@ fn give(work: Work) -> &mut Node { return work.at }
 fn keep(all: &mut [&Node] from at, at: &Node) { all.push(&at.kids[0]) }
 fn nothing(both: Both) { }
 fn nothing_perhaps(p: &mut Perhaps) { }
+fn no_node(at: &Node) -> (&Node)? { return none }
+fn bad_node(at: &Node) -> &Node fails int { fail 1 }
+fn no_int() -> int? { return none }
+fn no_mut(at: &mut Node) -> (&mut Node)? { return none }
 '''
 # What stands in the block, and the pointer that leaves it.
 WAYS = {
@@ -74,14 +78,24 @@ VALUES = {
     'item of a list': 'let mut all: [&Node] = []\nall.push(if yes {\nBLOCK\n} else { &other })\nlet v = all[0]',
     'assigned': 'let mut v = &other\nv = if yes {\nBLOCK\n} else { &other }',
     'an optional': 'let o: (&Node)? = if yes {\nBLOCK\n} else { none }\nlet v = o else { return }',
+    'after else': 'let v = no_node(&other) else {\nBLOCK\n}',
+    'after else, with an error': 'let v = bad_node(&other) else e {\nprint(e)\nBLOCK\n}',
+    'after else, not used at once': 'let v = look(bad_node(&other) else _ {\nBLOCK\n})',
+    'after else, assigned': 'let mut v = &other\nv = no_node(&other) else {\nBLOCK\n}',
+    'after else in else': 'let v = no_node(&other) else { bad_node(&other) else _ {\nBLOCK\n} }',
+    'an if after else': 'let v = no_node(&other) else { if yes {\nBLOCK\n} else { &other } }',
 }
 # The same, and a function gets the `&mut` afterwards. It keeps nothing, but its types say that it could.
 KEPT = {
+    'and a function could keep it, after else': 'let m = no_mut(&mut other) else {\nBLOCK\n}\nlet mut all: [&Node] = [&more]\nnothing(Both(all: &mut all, at: m))\nlet v = all[0]',
     'and a function could keep it': 'let m = if yes {\nBLOCK\n} else { &mut other }\nlet mut all: [&Node] = [&more]\nnothing(Both(all: &mut all, at: m))\nlet v = all[0]',
     'and it could stay in a struct': 'let m = if yes {\nBLOCK\n} else { &mut other }\nlet mut p = Perhaps(found: &more, at: m)\nnothing_perhaps(&mut p)\nlet v = p.found',
 }
 # The pointer goes to a variable outside, and JUMP leaves the block.
 LOOPS = {
+    'after else, goes on': 'no_int() else {\nBLOCK\n}',
+    'after else with a value': 'let n = no_int() else {\nBLOCK\n3\n}\nprint(n)',
+    'after else in a loop': 'for i in 0..2 {\nlet n = no_int() else {\nBLOCK\ni\n}\nif n == 0 { JUMP }\n}',
     'for': 'for i in 0..2 {\nif i == 0 {\nBLOCK\nJUMP\n}\n}',
     'for, else': 'let o: int? = none\nfor i in 0..2 {\nlet n = o else {\nBLOCK\nJUMP\n}\n}',
     'for, when': 'for i in 0..2 {\nwhen i {\n0 {\nBLOCK\nJUMP\n}\n_ { }\n}\n}',
