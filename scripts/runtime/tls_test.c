@@ -308,6 +308,28 @@ static void echo(KrTls* t, size_t len) {
     kr_str_drop(&out);
 }
 
+/* What arrives goes behind what is in the list, also if there is just enough room, or one byte less. */
+static void rooms(KrTls* t) {
+    KrStrView before = lit("seventeen letters");
+    uint8_t out[100];
+    memset(out, 'x', sizeof(out));
+    for (size_t room = 99; room <= 101; room++) {
+        KrStr in = {NULL, 0, 0};
+        kr_text_reserve(&in, before.len + room);
+        size_t cap = in.cap;
+        CHECK(cap == before.len + room, "the room");
+        kr_text_add(&in, before);
+        IS(kr_tls_write(t, (KrStrView){out, sizeof(out)}, 20000), 0, "write");
+        size_t n;
+        IS(kr_tls_read(t, &in, sizeof(out), 20000, &n), 0, "read");
+        CHECK(n == sizeof(out) && in.len == before.len + n, "all of it");
+        CHECK(memcmp(in.ptr, before.ptr, before.len) == 0, "what was there");
+        CHECK(memcmp(in.ptr + before.len, out, n) == 0, "what has arrived");
+        CHECK(room < n || in.cap == cap, "there was enough room");
+        kr_str_drop(&in);
+    }
+}
+
 static void talks(void) {
     SSL_CTX* with = settings(HOSTS, 10, NULL, NULL);
     for (int version = TLS1_3_VERSION; version >= TLS1_2_VERSION; version--) {
@@ -326,6 +348,7 @@ static void talks(void) {
         IS(kr_tls_read(t, &got, 0, 30, &n), EINVAL, "0 bytes");
         echo(t, 1);
         echo(t, 5);
+        rooms(t);
         echo(t, 1000000);
         CHECK(t->ahead.cap == 0, "an idle connection keeps nothing");
         kr_tls_finish(&t, 20000);
