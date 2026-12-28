@@ -549,7 +549,7 @@ enum Wire {
         return false
     }
 
-    /// Reads what the server sends next. A large body goes straight to its place.
+    /// Reads what the server sends next, at most `READ_BYTES`. A large body goes straight to its place.
     fn receive(&mut self, reader: &mut AnswerReader, ends_at: int) fails BadAnswer {
         // A read without any time left still gets what is there. So a server that never stops sending could go on for as
         // long as it likes.
@@ -559,7 +559,8 @@ enum Wire {
         reader.has_read = true
         let straight = reader.straight()
         let into = straight > 0 ? &mut reader.body : &mut reader.input
-        let size = self.read(into, straight > 0 ? straight : 65536, left) else err {
+        let most = straight > 0 && straight < READ_BYTES ? straight : READ_BYTES
+        let size = self.read(into, most, left) else err {
             fail BadAnswer.Broken(err)
         }
         if straight > 0 { reader.add_body(size) }

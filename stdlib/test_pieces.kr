@@ -177,6 +177,44 @@ fn lines() fails str {
     print("not expected", nothing)
 }
 
+/// With a large `most`, the bytes go straight to the list of the caller. What was in it stays, also after an error, and the
+/// other functions go on where this has stopped.
+fn straight() fails str {
+    let events = try Script.start(in_chunks(&["data: 1\r\r", "!ab", "!\nrest\n"]))
+    let mut answer = events.call().open() else err { fail f"{err}" }
+    // The event ends with `\r`. If a `\n` came now, it would belong to it, but there is something else in between.
+    let event = answer.next_event() else err { fail f"{err}" }
+    print("straight:", event.is_some())
+    events.go.send(true)
+    let mut bytes: [u8] = [1, 2]
+    let size = answer.read(&mut bytes, 65536) else err { fail f"{err}" }
+    print(" ", size, bytes)
+    events.go.send(true)
+    for _ in 0..3 {
+        let line = answer.next_line() else err { fail f"{err}" }
+        print(" ", line)
+    }
+    let mut long = str("")
+    while long.len() < 100000 { long.push_str("0123456789") }
+    let cut = try Script.start([f"HTTP/1.1 200 OK\r\nContent-Length: 100001\r\n\r\n{long}"])
+    let bad = try Script.start([
+        str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        str("!3\r\nabc\r\nno\r\n"),
+    ])
+    for server in [&cut, &bad] {
+        let mut answer = server.call().open() else err { fail f"{err}" }
+        bytes = [7]
+        server.go.send(true)
+        while true {
+            let size = answer.read(&mut bytes, 65536) else err {
+                print(" ", bytes.len(), "bytes, then", without_port(&f"{err}"))
+                break
+            }
+            if size == 0 { fail "this isn't the end of the answer" }
+        }
+    }
+}
+
 /// Shows what `save` leaves behind in the folder.
 fn save(title: &str, call: &Call, folder: &str, name: &str) fails str {
     print(f"{title}: {result_of(call, &f"{folder}/{name}").split(folder).join("FOLDER")}")
@@ -227,7 +265,7 @@ fn as_text() {
 
 fn main() {
     as_text()
-    for part in [events, time, lines, files] {
+    for part in [events, time, lines, straight, files] {
         part() else err {
             print("failed:", err)
             return
@@ -280,6 +318,13 @@ fn main() {
 //>   ["the rest"]
 //>   {"a":1} and then 23 bytes
 //>   `most` has to be at least 1
+//> straight: true
+//>   2 [1, 2, 97, 98]
+//>   ""
+//>   "rest"
+//>   none
+//>   100001 bytes, then the answer of 127.0.0.1:PORT can't be used: the connection ended in the middle of it
+//>   1 bytes, then the answer of 127.0.0.1:PORT can't be used: the size of a chunk is wrong
 //> all of it: saved
 //>   file has 1100000 bytes `line 10000`
 //> the same: true

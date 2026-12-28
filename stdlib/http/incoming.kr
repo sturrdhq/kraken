@@ -56,7 +56,16 @@ pub struct Incoming {
     pub fn read(&mut self, into: &mut [u8], most: usize) -> usize fails CallError {
         if most == 0 { fail CallError.WrongCall(str("`most` has to be at least 1")) }
         try self.check_failed()
-        if self.lines.size() == 0 && !(try self.fill()) { return 0 }
+        if self.lines.size() == 0 {
+            if most >= READ_BYTES {
+                // No more than that arrives at once, so all of it can go straight to the end of `into`.
+                let before = into.len()
+                self.lines.skips_newline = false
+                let _is_there = try self.receive(into)
+                return into.len() - before
+            }
+            if !(try self.fill()) { return 0 }
+        }
         return self.lines.take(into, most)
     }
 
@@ -109,13 +118,27 @@ pub struct Incoming {
         fail CallError.TooLarge(self.place.copy(), self.most)
     }
 
-    /// Waits until more has arrived. Returns false at the end of the answer.
+    /// Waits until more has arrived, for `lines`. Returns false at the end of the answer.
     fn fill(&mut self) -> bool fails CallError {
+        let mut bytes: [u8] = []
+        let is_there = try self.receive(&mut bytes)
+        self.lines.add(&mut bytes)
+        return is_there
+    }
+
+    /// Waits until more has arrived, and adds it to the end of `into`, at most `READ_BYTES`. Returns false at the end of the
+    /// answer.
+    fn receive(&mut self, into: &mut [u8]) -> bool fails CallError {
         let ends_at = self.limit_ms < 0 ? -1 : now_ms() + self.limit_ms
-        while true {
-            // It comes back only if nothing goes wrong.
+        let before = into.len()
+        while into.len() == before {
+            // The connection comes back only if nothing goes wrong.
             let mut talk = self.talk.take() else { return false }
+            // While it waits, the list of the caller is the body of the reader. So nothing has to be copied.
+            talk.reader.body = replace(into, [])
             talk.wire.receive(&mut talk.reader, ends_at) else err {
+                *into = replace(&mut talk.reader.body, [])
+                into.truncate(before)
                 self.has_failed = true
                 if ends_at >= 0 && left_ms(ends_at) == 0 {
                     fail CallError.TooSlow(self.place.copy(), self.limit_ms)
@@ -125,14 +148,13 @@ pub struct Incoming {
                     Broken(reason) { fail CallError.Broken(self.place.copy(), reason) }
                 }
             }
-            let has_more = !talk.reader.body.is_empty()
-            self.lines.add(&mut talk.reader.body)
+            *into = replace(&mut talk.reader.body, [])
             if talk.reader.is_done() {
                 talk.end(&self.headers)
             } else {
                 self.talk = talk
             }
-            if has_more { return true }
         }
+        return true
     }
 }
