@@ -143,7 +143,8 @@ pub struct Writer {
     pub fn flush(&mut self) fails str {}
 
     /// Writes what is collected (also runs automatically at end of scope). If that fails, or an earlier write has, and no
-    /// `flush` has told it, there is a message on standard error, and the program doesn't end with exit code 0.
+    /// `flush` has told it, there is a message on standard error, and the program doesn't end with exit code 0. As for
+    /// `print`, it is no reason for a message if nobody reads the output any more, as with `| head`.
     pub auto fn close(self) {}
 }
 
