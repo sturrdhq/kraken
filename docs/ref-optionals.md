@@ -33,7 +33,7 @@ fn main() {
 ```
 
 ```text
-error: cannot apply `+` to `i64?` and `i64`
+error: cannot apply `+` to `int?` and `int`
 ```
 
 ## else

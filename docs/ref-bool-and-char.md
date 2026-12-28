@@ -20,7 +20,7 @@ fn main() {
 ```
 
 ```text
-error: `if` condition must be `bool`, found `i64`
+error: `if` condition must be `bool`, found `int`
 ```
 
 `&&`, `||` and `!` are on the page about [operators](ref-operators.md#logic).

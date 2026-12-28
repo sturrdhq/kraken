@@ -148,7 +148,7 @@ fn main() {
 ```
 
 ```text
-error: `when` on `i64` is not exhaustive
+error: `when` on `int` is not exhaustive
   = help: add a `_` arm to match the rest
 ```
 
