@@ -10,7 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ## 0.4.2
 
-Only two security repairs. Nothing else is different from 0.4.1.
+Repairs, two of them for security.
 
 ### Repaired
 
