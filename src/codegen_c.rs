@@ -609,6 +609,14 @@ fn many_to_close(guards: &[Guard]) -> bool {
     guards.iter().map(|guard| guard.parts.as_ref().map_or(1, Vec::len)).sum::<usize>() > MANY_TO_CLOSE
 }
 
+/// What a function that starts a task needs if the task can't start, see `CGenerator::unstarted`.
+#[derive(Default)]
+struct Unstarted {
+    closes: String, // a function
+    before: String,
+    after: &'static str,
+}
+
 /// What the guards of a function need in C.
 #[derive(Default)]
 struct Guards {
@@ -812,6 +820,10 @@ struct CGenerator<'a> {
     same_keys: HashSet<Type>,
     hashed_keys: HashSet<Type>,
     has_word_keys: bool,
+    /// The types whose `key` gives something that has to be closed, with the function for that.
+    ended_keys: HashSet<Type>,
+    /// Whether there is a function already that frees the new table of a map after a crash.
+    has_new_tables: bool,
     number_ops: Vec<NumberOp>,
     map_set: HashSet<(Type, Type)>,
     optionals: Vec<Type>,
@@ -966,6 +978,8 @@ impl<'a> CGenerator<'a> {
             same_keys: HashSet::new(),
             hashed_keys: HashSet::new(),
             has_word_keys: false,
+            ended_keys: HashSet::new(),
+            has_new_tables: false,
             number_ops: Vec::new(),
             map_set: HashSet::new(),
             optionals: Vec::new(),
@@ -3091,11 +3105,13 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
         } else {
-            // Freeing a value that closes itself calls its `close`, comparing one can call its `equals`, and showing one its `string`.
+            // Freeing a value that closes itself calls its `close`, comparing one can call its `equals`, showing one its `string`,
+            // and a map the `key` of its keys.
             for f in &self.module.functions {
                 let is_used = match f.name.rsplit_once('.') {
                     Some((owner, "close")) => self.registry.closes_itself(owner),
                     Some((owner, "equals")) => self.registry.has_equals(owner),
+                    Some(_) if self.registry.is_own_key(&f.name) => true,
                     Some((owner, name)) => self.registry.own_string(owner) == Some(name.trim_end_matches(SHOW)),
                     _ => false,
                 };
@@ -4283,6 +4299,7 @@ impl<'a> CGenerator<'a> {
              }}"
         )
         .unwrap();
+        let (new_table, new_is_used) = self.emit_new_table_guard(k);
         // `grow` moves all entries to a new table. If there also is a new key, it gives the slot of the key, which is
         // already marked.
         writeln!(
@@ -4290,6 +4307,7 @@ impl<'a> CGenerator<'a> {
             "KR_UNUSED KR_NOINLINE static size_t {keys}_grow(void* map, size_t entry, size_t cap, bool add, {key} new_key) {{\n\
              \x20   KrMapAny m = kr_map_read(map);\n\
              \x20   uint8_t* entries = (uint8_t*)kr_map_table(cap, entry);\n\
+             {new_table}\
              \x20   uint8_t* marks = entries + cap * entry;\n\
              \x20   uint64_t salt = kr_map_salt(marks, cap);\n\
              \x20   uint64_t counts = 0;\n\
@@ -4309,6 +4327,7 @@ impl<'a> CGenerator<'a> {
              \x20           marks[to] = (uint8_t)(hash >> 57);\n\
              \x20       }}\n\
              \x20       if (!more) {{\n\
+             {new_is_used}\
              \x20           kr_map_free(m.entries, m.cap, entry);\n\
              \x20           kr_map_write(map, offsetof(KrMapAny, cap), cap);\n\
              \x20           kr_map_write(map, offsetof(KrMapAny, len), m.len + add);\n\
@@ -11621,6 +11640,36 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
         self.emit_catch(f, &fields, "", (format!("{call};"), format!("_c->result = {call};")));
     }
 
+    /// If a task can't start because all others wait for each other, the start is a panic. Nobody else owns what was meant
+    /// for the task then, so the function that starts it closes that: the `owned` parts of its struct `a`, which is of the C
+    /// type `args`, and the block for the result. A thread always starts, or the program ends.
+    fn unstarted(&self, cname: &str, args: &str, owned: &[(String, &Type)], has_join: bool, is_thread: bool) -> Unstarted {
+        let mut drops: Vec<String> = Vec::new();
+        for (part, ty) in owned {
+            match self.is_counted(ty) {
+                true => drops.push(format!("    kr_closure_drop((uintptr_t){part});\n")),
+                false => drops.extend(self.emit_drop_call(ty, &format!("&{part}")).map(|drop| format!("    {drop};\n"))),
+            }
+        }
+        if has_join {
+            drops.push("    kr_free(a->join, sizeof(*a->join));\n".to_string());
+        }
+        if drops.is_empty() || is_thread {
+            return Unstarted::default();
+        }
+        Unstarted {
+            closes: format!(
+                "KR_UNUSED static inline void _kr_unstarted_{cname}({args}** at) {{
+    {args}* a = *at;
+    if (KR_LIKELY(a == NULL)) return;
+{}}}\n",
+                drops.concat()
+            ),
+            before: format!("    __attribute__((cleanup(_kr_unstarted_{cname}))) {args}* unstarted = &a;\n"),
+            after: "    unstarted = NULL;\n",
+        }
+    }
+
     /// Writes a function that starts a task with its parameters. They wait in a struct until the task runs. If it gives a
     /// task, the result goes into a block that the task and whoever waits for it share.
     fn emit_start(&mut self, f: &IrFunction, start: &IrStart) {
@@ -11659,6 +11708,10 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
             gives = format!("    return ({}){{ .f_raw = (size_t)(uintptr_t)a.join }};\n", self.c_type(&f.return_type));
         }
         let sig = self.fn_sig_string(f);
+        let owned: Vec<(String, &Type)> =
+            f.params.iter().enumerate().map(|(i, (_, _, ty))| (format!("a->a{i}"), ty)).collect();
+        let has_join = f.return_type != Type::Void;
+        let unstarted = self.unstarted(&cname, &format!("_KrStart_{cname}"), &owned, has_join, start.way == IrWay::Thread);
         if fields.is_empty() {
             let run = format!("KR_UNUSED static void _kr_run_{cname}(void* _raw) {{\n    (void)_raw;\n{runs}}}");
             writeln!(self.out, "{run}\n{sig} {{\n    {kr_spawn}(_kr_run_{cname}, NULL, 0);\n}}\n").unwrap();
@@ -11671,12 +11724,15 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
     _KrStart_{cname} a;
     memcpy(&a, _raw, sizeof(a));
 {runs}}}
-{sig} {{
+{}{sig} {{
     _KrStart_{cname} a = {{ {} }};
-    {kr_spawn}(_kr_run_{cname}, &a, sizeof(a){and_join});
-{gives}}}\n",
+{}    {kr_spawn}(_kr_run_{cname}, &a, sizeof(a){and_join});
+{}{gives}}}\n",
             fields.join(" "),
+            unstarted.closes,
             values.join(", "),
+            unstarted.before,
+            unstarted.after,
         )
         .unwrap();
     }
@@ -11983,15 +12039,21 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             )
             .unwrap();
 
+            let part = |i: usize| if i == 0 { "a->fn".to_string() } else { format!("a->a{i}") };
+            let owned: Vec<(String, &Type)> = f.params.iter().enumerate().map(|(i, (_, _, ty))| (part(i), ty)).collect();
+            let unstarted = self.unstarted(&cname, &args_struct, &owned, false, spawn_fn == "kr_spawn_os");
             let init_vals: Vec<String> = (0..f.params.len()).map(|i| format!("v{}", p(i))).collect();
             writeln!(
                 self.out,
-                "{} {{\n\
-                 \x20   {args_struct} _a = {{ {} }};\n\
-                 \x20   {spawn_fn}({tramp_fn}, &_a, sizeof(_a));\n\
-                 }}\n",
+                "{}{} {{\n\
+                 \x20   {args_struct} a = {{ {} }};\n\
+                 {}\x20   {spawn_fn}({tramp_fn}, &a, sizeof(a));\n\
+                 {}}}\n",
+                unstarted.closes,
                 self.fn_sig_string(f),
-                init_vals.join(", ")
+                init_vals.join(", "),
+                unstarted.before,
+                unstarted.after
             )
             .unwrap();
             return true;
@@ -12012,6 +12074,9 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
                 _ => call,
             };
             let drop_result = self.emit_drop_call(&elem_ty, "&a.join->result").map(|d| format!("        {d};\n"));
+            let owned = [("a->fn".to_string(), &f.params[0].2)];
+            let unstarted =
+                self.unstarted(&cname, &format!("_KrSpawnArgs_{cname}"), &owned, true, template == "std/sync::spawn_os");
             writeln!(
                 self.out,
                 "typedef struct _KrSpawnArgs_{cname} {{ KrTaskOf_{m}* join; {fn_ct} fn; }} _KrSpawnArgs_{cname};
@@ -12025,14 +12090,17 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
 {}        kr_free(a.join, sizeof(*a.join));
     }}
 }}
-{} {{
+{}{} {{
     _KrSpawnArgs_{cname} a = {{ (KrTaskOf_{m}*)kr_join_new(sizeof(KrTaskOf_{m})), v{} }};
-    {kr_spawn}(_kr_spawn_tramp_{cname}, &a, sizeof(a){and_join});
-    return ({ret_ct}){{ .f_raw = (size_t)(uintptr_t)a.join }};
+{}    {kr_spawn}(_kr_spawn_tramp_{cname}, &a, sizeof(a){and_join});
+{}    return ({ret_ct}){{ .f_raw = (size_t)(uintptr_t)a.join }};
 }}\n",
                 drop_result.unwrap_or_default(),
+                unstarted.closes,
                 self.fn_sig_string(f),
                 p(0),
+                unstarted.before,
+                unstarted.after,
             )
             .unwrap();
             return true;
@@ -13672,7 +13740,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     KrTaskOf_{m}* _t = (KrTaskOf_{m}*)(uintptr_t)v{}.f_raw;
 {declare}    bool _done = kr_join_wait(&_t->join);
 {take}    kr_free(_t, sizeof(*_t));
-    if (!_done) kr_panic(\"the task that this waits for has crashed\");{give}",
+    if (!_done) kr_join_panic();{give}",
                     p(0)
                 )
             }

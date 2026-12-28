@@ -15,7 +15,7 @@ error: `Own` cannot be used as a map key
 51 | fn by_own(_names: &[Own: str]) {}
    |                     ^^^
    = note: only C knows everything that is in a `number`
-   = help: use a number for each `Own` instead: `[int: str]`
+   = help: say what counts, for example only `a`: `impl Hashable for Own { fn key(&self) -> int { return self.a } }`
 
 error: `partly` has more fields in C
   --> main.kr:21:13

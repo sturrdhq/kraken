@@ -5,10 +5,12 @@ use super::Fix;
 use crate::analysis::{Analysis, Kind, Len, Symbol, SymbolId, Ty, methods_on};
 use crate::ast::{
     BinaryOp, Block, CallArg, ElseBranch, Expr, ExprKind, FnDecl, Import, ImportKind,
-    Item, Node, Program, StmtKind, TypeKind, UnaryOp, in_block, in_expr,
+    Item, Node, Program, StmtKind, TypeExpr, TypeKind, UnaryOp, in_block, in_expr,
 };
+use crate::names::without_modules;
 use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
+use crate::types::HASHABLE;
 
 /// An error can have several answers, such as `try` and `else`. The best one is the first.
 pub struct Repair<'a> {
@@ -83,6 +85,12 @@ impl<'a> Repair<'a> {
     fn function_at(&self, at: Span) -> Option<&'a FnDecl> {
         let mut functions = self.program.items.iter().flat_map(Item::written_functions);
         functions.find(|f| has(f.span, at))
+    }
+
+    /// True for the `key` in an `impl Hashable`. A map only calls it with a `&`, and it can't fail.
+    fn is_key(&self, function: &FnDecl) -> bool {
+        let is_around = |item: &Item| matches!(item, Item::Impl(i) if has(i.span, function.span) && names_trait(&i.of_trait, HASHABLE));
+        self.program.items.iter().any(is_around)
     }
 
     fn token_after(&self, pos: usize) -> Option<&'a Token> {
@@ -498,7 +506,7 @@ impl<'a> Repair<'a> {
     /// also needs a `from`, which only the author can choose.
     fn declare_fails(&self, value: Span, error: &Ty) -> Option<(&'a str, (Span, String))> {
         let function = self.function_at(value).filter(|f| f.error_type.is_none())?;
-        if is_equals(function) || is_next(function) {
+        if is_equals(function) || is_next(function) || self.is_key(function) {
             return None;
         }
         let is_main = function.name.name == "main"
@@ -935,7 +943,7 @@ impl<'a> Repair<'a> {
         let function = self.function_at(at);
         self.is_behind(place, is_itself)?;
         if name == "self" {
-            let function = function.filter(|f| !is_equals(f))?;
+            let function = function.filter(|f| !is_equals(f) && !self.is_key(f))?;
             let mut header = self
                 .tokens
                 .iter()
@@ -1053,6 +1061,11 @@ fn mut_after(amp: &Token) -> Option<(Span, String)> {
     let is_amp = matches!(amp.kind, TokenKind::Amp | TokenKind::AmpAmp);
     let at = amp.span.start + 1;
     is_amp.then(|| (Span::new(at, at), "mut ".to_string()))
+}
+
+/// Whether a file writes this trait of the language here.
+fn names_trait(written: &TypeExpr, of_language: &str) -> bool {
+    matches!(&written.kind, TypeKind::Named(name) if *name == without_modules(of_language))
 }
 
 /// True for the method that `==` calls. It only does that if both sides are a `&`, and it can't fail.
@@ -1960,6 +1973,10 @@ mod tests {
             let titles: Vec<&String> = answers.iter().map(|(title, _)| title).collect();
             assert_eq!(titles, [HANDLE], "{method}");
         }
+        // The same goes for the `key` that a map calls.
+        let key = "struct A { n: int }\nimpl Hashable for A {\n    fn key(&self) -> int { quiet(); return self.n }\n}\nfn main() {}";
+        let answers_in_key = answers(&format!("{START}{key}"));
+        assert_eq!(answers_in_key.iter().map(|(title, _)| title).collect::<Vec<_>>(), [HANDLE]);
         gives(
             "struct A {\n    n: int\n    fn next(&mut self) -> int { return risky(1) }\n}\nfn main() {}",
             "Add `fails str` to `next` and use `try`",
@@ -2280,6 +2297,7 @@ mod tests {
             "struct A { xs: [int]\n fn eat(self) { grow(&self.xs) } }",
             "struct A { n: int\n fn equals(&self, o: &A) -> bool { self.n = 1; return self.n == o.n } }",
             "struct A { n: int\n fn equals(&self, o: &A) -> bool { o.n = 1; return self.n == o.n } }",
+            "struct A { n: int }\nimpl Hashable for A { fn key(&self) -> int { self.n = 1; return self.n } }",
             "fn f(us: &mut [&User]) { us[0].age = 1 }",
             "fn f(us: &[&User]) { us[0].age = 1 }",
             "struct Q { r: &[[int]] }\nfn f(q: Q) { grow(&q.r[0]) }",

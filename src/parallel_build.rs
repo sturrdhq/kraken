@@ -25,7 +25,7 @@ use crate::calls::{self, Known, Pieces, Table};
 use crate::c_code::CParts;
 use crate::codegen_c::{self, SHOW_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name};
 use crate::cpu::Cpu;
-use crate::diagnostics::{Failure, NO_MEMORY, why};
+use crate::diagnostics::{AT_LIMIT, Failure, NO_MEMORY, why};
 use crate::ir::IrModule;
 use crate::placement::{self, Program, with_declared};
 use crate::runtime::{KRAKEN_CALLS_C, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
@@ -97,6 +97,10 @@ pub(crate) fn explain(message: String) -> Failure {
     }
     if message.contains(NO_MEMORY) {
         return Failure::new("no-memory", message).with_help("close other programs, then build again");
+    }
+    if message.contains(AT_LIMIT) {
+        let help = "make the program smaller, or build it where there is no such limit, such as on your own computer";
+        return Failure::new("no-memory", message).with_help(help);
     }
     let Err(err) = Command::new("clang").arg("--version").output() else {
         return Failure::new("build-failed", message);
@@ -1195,6 +1199,7 @@ typedef struct KrAt {
 extern KrHashKeys kr_hash_keys;
 
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic(const char* msg);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_quiet(void);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at);
@@ -1286,6 +1291,7 @@ KR_CALM extern void kr_rt_stack_guard_start(void);
 KR_CALM extern void kr_rt_stack_guard_end(void);
 
 #define kr_panic kr_rt_panic
+#define kr_panic_quiet kr_rt_panic_quiet
 #define kr_panic_at kr_rt_panic_at
 #define kr_panic_oob kr_rt_panic_oob
 #define kr_panic_array_oob kr_rt_panic_array_oob
@@ -1925,6 +1931,7 @@ extern void kr_rt_stack_guard_back(void);
 /// `KRAKEN_TEXT_H`, and `SHOW_HELPERS` once from `runtime.o`.
 static KR_RUNTIME_EXPORTS_C: &str = r#"
 _Noreturn void kr_rt_panic(const char* msg) { kr_panic(msg); }
+_Noreturn void kr_rt_panic_quiet(void) { kr_panic_quiet(); }
 _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at) { kr_panic_at(msg, at); }
 _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_oob(idx, len, at); }
 _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_array_oob(idx, len, at); }
