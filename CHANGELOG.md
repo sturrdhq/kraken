@@ -24,7 +24,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`parse_int` is faster for long numbers**, because it reads up to 8 digits at once: 13 digits take 5.4 ns instead of 10.8 on Linux (10.1 in Rust), and 19 digits 7.8 instead of 19. Short numbers take as long as before.
 - **`join` is two to three times as fast** on x86-64 and on the Mac: 1,000 short words take 1.3 ns each instead of 3.5 on Linux (2.0 in Rust). On Linux with ARM, it takes about a third less time.
 - **`checked_add` and `checked_mul` are faster on x86-64**: in a loop on Linux with an AMD processor, `checked_mul` of an `int` takes about a third of the time, and `checked_add` about two thirds, both as in Rust.
-- **`/` and `%` of `u128` and `i128` are faster if the divisor is written in the program**, as in `a * b % 1000000007`, with the same results: 5 to 39 % less time on Linux with an AMD processor, and 23 to 73 % less on an ARM server. On ARM, most divisions by other numbers are faster too. `*` of `i128` finds an overflow in less time.
+- **`/` and `%` of `u128` and `i128` are faster if the divisor is written in the program**, as in `a * b % 1000000007`, with the same results, on x86-64 and on ARM. On ARM, most divisions by other numbers are faster too. `*` of `i128` finds an overflow in less time. The first build of a program with many different calculations of this kind takes a little longer.
 
 ### Repaired
 
