@@ -289,6 +289,12 @@ static void many(void) {
 #else
     const int n = 60000;
 #endif
+    /* In KB. ThreadSanitizer itself needed up to 32.5 MB more on a Mac. The other builds find memory that is lost. */
+#if defined(KR_TASKS_TSAN)
+    const long most = 80000;
+#else
+    const long most = 20000;
+#endif
     kr_tasks_limit(100);
     long before = 0;
     for (int round = 0; round < 3; round++) {
@@ -301,7 +307,7 @@ static void many(void) {
         used.ru_maxrss /= 1024;
 #endif
         if (round == 0) before = used.ru_maxrss;
-        else CHECK(used.ru_maxrss < before + 20000, "the memory is used again");
+        else CHECK(used.ru_maxrss < before + most, "the memory is used again");
     }
 }
 

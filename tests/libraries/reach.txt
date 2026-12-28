@@ -140,3 +140,4 @@ $ shop reach
 main          files
   files: std/fs, in src/main.kr:4:65, and in 1 more place
 colors 1.4.0  nothing outside of the program
+  files, only in tests: read_file, in src/color.kr:4:42

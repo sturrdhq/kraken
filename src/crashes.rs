@@ -13,7 +13,7 @@ use crate::ir::{
     Printed,
 };
 use crate::names::module_of;
-use crate::types::{ListOp, Type, TypeRegistry};
+use crate::types::{ListOp, StructDef, Type, TypeRegistry};
 
 /// Modules of the library whose functions are written in C. Their bodies in Kraken are empty.
 const IN_C: [&str; 9] = ["clock", "compress", "exec", "fs", "net", "os", "sqlite", "sync", "tls"];
@@ -68,9 +68,11 @@ pub struct Crashes<'a> {
 
 /// True if the program can start a task or catch a crash, so that a crash doesn't have to end everything.
 pub fn starts_tasks(module: &IrModule, registry: &TypeRegistry) -> bool {
+    let has_tls = has_tls(module, registry);
     let starts = |name: &str| {
         let template = template_of(registry, name);
-        let in_net = template.starts_with("std/net::") || template.starts_with("std/tls::");
+        let module = module_of(template);
+        let in_net = module == "std/net" || has_tls && module == "std/tls";
         template.starts_with("std/sync::spawn")
             || template.starts_with("std/sync::catch_panic")
             || in_net && [".park", ".park_with", ".park_writing_with"].iter().any(|end| template.ends_with(end))
@@ -94,6 +96,27 @@ pub fn template_of<'a>(registry: &'a TypeRegistry, name: &'a str) -> &'a str {
 pub fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
     let module = module_of(template_of(registry, name)).strip_prefix("std/");
     module.is_some_and(|module| IN_C.contains(&module))
+}
+
+/// Whether the program can have a TLS connection. The library for that has 2 MB. A type that can hold a connection isn't
+/// enough for it: closing one is a function of `std/tls` too, and it is always there.
+///
+/// `TlsStream`, `TlsServer` and `Trust` have private fields, so only a function of `std/tls` can make the first one. If
+/// all that are left take one of them, none of these can ever run.
+pub fn has_tls(module: &IrModule, registry: &TypeRegistry) -> bool {
+    let needs_one = |(_, _, ty): &(LocalId, String, Type)| {
+        // A list or an optional can be empty, so they don't show that there is a value.
+        let ty = match ty {
+            Type::Ref { inner, .. } => inner,
+            ty => ty,
+        };
+        let Type::Struct(name) = ty else {
+            return false;
+        };
+        let has_private = |s: &StructDef| s.fields.iter().any(|(field, ..)| registry.private.contains_key(&format!("{name}.{field}")));
+        module_of(name) == "std/tls" && registry.structs.get(name).is_some_and(has_private)
+    };
+    module.functions.iter().any(|f| module_of(&f.name) == "std/tls" && !f.params.iter().any(needs_one))
 }
 
 /// The functions that C calls and that can wait, each with whether C keeps it.
