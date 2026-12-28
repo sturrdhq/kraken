@@ -1,4 +1,5 @@
 // Answers that are read while the server still writes them, and files.
+import "http"
 import { Call, Event } from "http"
 import "std/fs"
 import "std/net"
@@ -188,7 +189,7 @@ fn save(title: &str, call: &Call, folder: &str, name: &str) fails str {
 }
 
 fn result_of(call: &Call, path: &str) -> str {
-    call.save(path) else err { return without_port(&f"{err}") }
+    http.save(call, path) else err { return without_port(&f"{err}") }
     return str("saved")
 }
 

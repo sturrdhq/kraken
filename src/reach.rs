@@ -617,6 +617,24 @@ mod tests {
         }
     }
 
+    /// Otherwise each library that calls a web service would need `--allow files`.
+    #[test]
+    fn a_call_reaches_only_the_network() {
+        let calls = [
+            "http.get(\"x\")",
+            "http.Call.post(\"x\").bearer(\"key\").json(&5).max_bytes(5usize).send()",
+            "http.Call.get(\"x\").read_json[int]()",
+            "http.Call.get(\"x\").open()",
+            "(try http.Call.get(\"x\").open()).next_event()",
+        ];
+        for call in calls {
+            let found = colors_with(&format!("import \"std/http\"\nfn a() fails http.CallError {{ let _x = try {call} }}"), "");
+            assert!(found.starts_with("the network: std/http ") && !found.contains('\n'), "{call}: {found}");
+        }
+        let save = "import \"std/http\"\nfn a() fails http.CallError { try http.save(&http.Call.get(\"x\"), \"y\") }";
+        assert_eq!(colors_with(save, ""), "files: std/http 2:46\nthe network: std/http 2:46 2:57");
+    }
+
     #[test]
     fn a_mistake_gives_no_list() {
         for file in ["fn a() -> str { return red_file(\"x\") }", "import \"std/fs\"\ntest \"red\" { print(fs.exist(\"x\")) }", "import \"std/fz\"", "fn a( {}"] {
@@ -740,12 +758,13 @@ mod tests {
         sqlite3_initialize sqlite3_last_insert_rowid sqlite3_mutex_enter sqlite3_mutex_leave sqlite3_reset
         SSL_CTX_add0_chain_cert SSL_CTX_check_private_key SSL_CTX_free SSL_CTX_get0_certificate SSL_CTX_get0_param
         SSL_CTX_get_cert_store SSL_CTX_new SSL_CTX_set_alpn_select_cb SSL_CTX_set_cert_verify_callback SSL_CTX_set_custom_verify
-        SSL_CTX_set_min_proto_version SSL_CTX_set_mode SSL_CTX_set_session_cache_mode
+        SSL_CTX_set_default_read_buffer_len SSL_CTX_set_min_proto_version SSL_CTX_set_mode SSL_CTX_set_read_ahead
+        SSL_CTX_set_session_cache_mode
         SSL_CTX_set_tlsext_servername_arg SSL_CTX_set_tlsext_servername_callback SSL_CTX_set_verify
         SSL_CTX_use_certificate SSL_CTX_use_PrivateKey SSL_free SSL_get0_alpn_selected SSL_get0_param
         SSL_get0_peer_certificates SSL_get_error SSL_get_rbio SSL_get_servername SSL_get_verify_result SSL_new
         SSL_peek SSL_set1_host SSL_set_accept_state SSL_set_alpn_protos SSL_set_bio SSL_set_connect_state
-        SSL_set_SSL_CTX SSL_set_tlsext_host_name SSL_shutdown stderr stdin stdout strchr strcmp strerror_r strlen
+        SSL_set_default_read_buffer_len SSL_set_SSL_CTX SSL_set_tlsext_host_name SSL_shutdown stderr stdin stdout strchr strcmp strerror_r strlen
         strncmp strrchr strstr syscall sysconf sysctlbyname tan tanf tanh TLS_client_method TLS_server_method waitid waitpid
         write X509_free X509_get_ext_d2i X509_get_issuer_name X509_get_subject_name X509_NAME_get0_der X509_STORE_add_cert
         X509_STORE_CTX_free X509_STORE_CTX_get0_cert X509_STORE_CTX_get0_param X509_STORE_CTX_get0_untrusted

@@ -1,0 +1,43 @@
+import "std/fs"
+import "std/random"
+
+/// How large a file can get, if the call doesn't say something else.
+const MOST_SAVED: usize = 1000000000
+
+// This isn't a function of `Call`. `kraken reach` counts a type with all of its functions, so each program and each library
+// that makes a call would reach files.
+
+/// Loads an answer into a file, without holding all of it in memory, such as
+/// `http.save(&Call.get(address), "model.bin")`. Until everything is there, it goes to another file next to it. So there is
+/// never half a file with this name. It can have 1 GB, and `max_bytes` changes that.
+pub fn save(call: &Call, path: &str) fails CallError {
+    let mut incoming = try call.open()
+    incoming.most = call.has_most ? call.most : MOST_SAVED
+    let part = f"{path}.{random.int(0, 1000000000)}.part"
+    fs.write_file(&part, "") else err { fail CallError.NotSaved(str(path), err) }
+    write_to(&mut incoming, &part, path) else err {
+        fs.remove(&part) else _ { fail err }
+        fail err
+    }
+    fs.rename(&part, path) else err {
+        let reason = CallError.NotSaved(str(path), err)
+        fs.remove(&part) else _ { fail reason }
+        fail reason
+    }
+}
+
+/// Writes all of the answer to the file `part`. `path` is the name for messages.
+fn write_to(incoming: &mut Incoming, part: &str, path: &str) fails CallError {
+    let mut total = 0usize
+    let mut bytes: [u8] = []
+    let mut is_there = true
+    while is_there {
+        is_there = (try incoming.read(&mut bytes, 65536)) > 0
+        // Opening the file takes time, so this waits for some more.
+        if is_there && bytes.len() < 1048576 { continue }
+        total += bytes.len()
+        try incoming.check_size(total)
+        fs.append_bytes(part, &bytes) else err { fail CallError.NotSaved(str(path), err) }
+        bytes.clear()
+    }
+}

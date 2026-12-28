@@ -1,7 +1,8 @@
 // Which connection a call gets. The server answers with the number of the connection and of the call on it, and the path
 // says what it does wrong. This tests the library in the compiler: only there, connections are kept.
-import { Answer, Call } from "std/http"
 import "std/fs"
+import "std/http"
+import { Answer, Call } from "std/http"
 import "std/net"
 import "std/sync"
 import { Mutex } from "std/sync"
@@ -300,7 +301,7 @@ fn in_pieces() fails str {
     while (read.read(&mut bytes, 7) else err { fail f"{err}" }) > 0 {}
     show("chunks", &ok)
     let folder = try fs.make_temp_dir()
-    ok.save(&f"{folder}/file") else err { fail f"{err}" }
+    http.save(&ok, &f"{folder}/file") else err { fail f"{err}" }
     try fs.remove_all(&folder)
     show("saved", &ok)
     let _error = Call.get(&server.address("not-found")).open() else err {

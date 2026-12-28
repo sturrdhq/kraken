@@ -1,16 +1,11 @@
 import "std/compress"
 import "std/encoding"
-import "std/fs"
 import "std/json"
 import "std/net"
-import "std/random"
 import { TlsStream, Trust } from "std/tls"
 
 /// How much of a redirect is read, so that its connection can be used again.
 const MOST_SKIPPED: usize = 65536
-
-/// How large a file can get, if the call doesn't say something else.
-const MOST_SAVED: usize = 1000000000
 
 const NO_LIMIT: usize = 9223372036854775807
 
@@ -226,24 +221,6 @@ pub struct Call {
             fail CallError.Status(answer)
         }
         return Incoming.new(talk, self)
-    }
-
-    /// Loads the answer into a file, without holding all of it in memory. Until everything is there, it goes to another
-    /// file next to it. So there is never half a file with this name. It can have 1 GB, and `max_bytes` changes that.
-    pub fn save(&self, path: &str) fails CallError {
-        let most = self.has_most ? self.most : MOST_SAVED
-        let mut incoming = try self.open()
-        let part = f"{path}.{random.int(0, 1000000000)}.part"
-        fs.write_file(&part, "") else err { fail CallError.NotSaved(str(path), err) }
-        incoming.write_to(&part, path, most) else err {
-            fs.remove(&part) else _ { fail err }
-            fail err
-        }
-        fs.rename(&part, path) else err {
-            let reason = CallError.NotSaved(str(path), err)
-            fs.remove(&part) else _ { fail reason }
-            fail reason
-        }
     }
 
     /// Sends the call, and reads the answer as JSON.
