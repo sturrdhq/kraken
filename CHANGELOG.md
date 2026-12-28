@@ -18,7 +18,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **What a library can reach** is in `kraken.lock`: files, the network, other programs, C code or environment variables. `kraken add` shows it with the place in the code. If a new version of a library wants something that the old one didn't, `kraken add` and `kraken update` stop and change nothing until you say yes: `kraken update colors --allow net`. Every build compares the code with the lock again.
 - `kraken reach` shows for each module of a program whether it can use files, the network, other programs, C code or environment variables, and where: `the network: std/net, in src/report.kr:9:15`. It follows the code through other modules, and counts code that nobody calls too. The C files, libraries and frameworks in `kraken.toml` are in the list as well, with their place there.
 - Files in `examples/` and `tests/` of a library can import it by its own name, also `tests/colors.kr` in the library `colors`. Renaming something in the editor changes them too. A library called `my-colors` is `my_colors` in `import`.
-- **`kraken = "0.4"`** in `[package]` also works in a program: an older Kraken then stops with a message that says which one is needed.
+- **`kraken = "0.4"`** in `[package]` also works in a program. From 0.4.0 on, a Kraken that is too old then stops with a message that says which one is needed. 0.3.0 stops too, but only says that it doesn't know the key `kraken`.
 
 ### C
 
