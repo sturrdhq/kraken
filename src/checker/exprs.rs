@@ -2807,8 +2807,8 @@ impl<'a> FnChecker<'a> {
 
         self.keep_temp(&mut info);
         // In `f() else 0`, the `else` could also be about the optional that `f` gives.
-        let is_about_both = !has_err_binding
-            && matches!(&info.ty, Type::Fallible { ok, .. } if matches!(**ok, Type::Optional(_)));
+        let is_about_both =
+            !has_err_binding && matches!(&info.ty, Type::Fallible { ok, .. } if matches!(**ok, Type::Optional(_)));
         if !is_about_both && self.is_error_nothing(&info.ty, span) {
             return (info, None, false);
         }

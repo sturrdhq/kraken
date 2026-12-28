@@ -41,7 +41,10 @@ fn note_uses(ty: &TypeExpr, here: Use, param: &str, found: &mut Vec<Use>) {
             note_uses(ok, here, param, found);
             note_uses(err, Use::Error, param, found);
         }
-        TypeKind::Ref { inner, .. } | TypeKind::Optional(inner) | TypeKind::List(inner) | TypeKind::Array { elem: inner, .. } => {
+        TypeKind::Ref { inner, .. }
+        | TypeKind::Optional(inner)
+        | TypeKind::List(inner)
+        | TypeKind::Array { elem: inner, .. } => {
             note_uses(inner, Use::Value, param, found);
         }
         _ if mentions(ty, &|name| name == param) => found.push(Use::Value),
@@ -164,8 +167,9 @@ impl Rewrite for Nothing {
         if !self.handled.contains(&expr.span) {
             return;
         }
-        if let ExprKind::Try(inner) | ExprKind::ElseValue { expr: inner, .. } | ExprKind::ElseBlock { expr: inner, .. } =
-            &mut expr.kind
+        if let ExprKind::Try(inner)
+        | ExprKind::ElseValue { expr: inner, .. }
+        | ExprKind::ElseBlock { expr: inner, .. } = &mut expr.kind
         {
             let nothing = Expr { kind: ExprKind::Literal(Literal::None), span: expr.span };
             *expr = std::mem::replace(&mut **inner, nothing);
@@ -239,7 +243,9 @@ impl<'a> FnChecker<'a> {
     /// type `ty` is all there is.
     pub(super) fn is_error_nothing(&mut self, ty: &Type, span: Span) -> bool {
         if let Type::Fallible { err, .. } = ty {
-            if self.kind == BodyKind::Alone && matches!(&**err, Type::Struct(name) if self.registry.stand_ins.contains(name)) {
+            if self.kind == BodyKind::Alone
+                && matches!(&**err, Type::Struct(name) if self.registry.stand_ins.contains(name))
+            {
                 self.findings.open_errors.insert(span);
             }
             return false;
@@ -252,7 +258,12 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Reads the types in the brackets of a call. `void` is right for what can be nothing: `each[void](none)`.
-    pub(super) fn written_types_for(&mut self, of: Template, written: &[TypeExpr], are_results: bool) -> Option<Vec<Type>> {
+    pub(super) fn written_types_for(
+        &mut self,
+        of: Template,
+        written: &[TypeExpr],
+        are_results: bool,
+    ) -> Option<Vec<Type>> {
         if are_results {
             return self.written_types_of(written, true);
         }
@@ -361,7 +372,11 @@ impl<'a> FnChecker<'a> {
         let is_error = !can_fail && uses_of(of.decl, param).contains(&Use::Error);
         let name = &of.decl.name.name;
         let blanks = vec!["..."; of.decl.type_params.len()].join(", ");
-        let label = if is_error { "can't fail, so there is no type for it" } else { "gives nothing, so there is no type for it" };
+        let label = if is_error {
+            "can't fail, so there is no type for it"
+        } else {
+            "gives nothing, so there is no type for it"
+        };
         let value = uses_of(of.decl, param).contains(&Use::Value) && !is_std(&of.decl.key());
         let note = value.then(|| format!("`{param}` is also the type of a value in `{name}`, so it can't be nothing"));
         let mut one = Diagnostic::error(format!("cannot infer type parameter `{param}` for `{name}`"), call)

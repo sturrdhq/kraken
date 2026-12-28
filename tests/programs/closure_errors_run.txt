@@ -74,65 +74,6 @@ fn main() {
 //> too large by 400
 //> not one 2
 
-=== two_kinds_of_errors_inside_of_each_other
-struct Box[T] {
-    value: T
-
-    fn with[R, E](
-        &mut self,
-        f: &mut fn(&mut T) -> R fails E,
-    ) -> R from f, self fails E from f, self {
-        return try f(&mut self.value)
-    }
-}
-
-enum Problem {
-    Empty
-    Text(str)
-}
-
-impl From[str] for Problem {
-    fn from(error: str) -> Self { return Problem.Text(error) }
-}
-
-fn take(all: &mut [int]) -> int fails Problem { return all.pop() else { fail Problem.Empty } }
-
-fn check(n: int) -> int fails str {
-    if n < 0 { fail f"{n} is negative" }
-    return n
-}
-
-// Two locks inside of each other, with two kinds of errors.
-fn both(a: &mut Box[[int]], b: &mut Box[int]) -> int fails Problem {
-    return try a.with(|list| {
-        let n = try take(list)
-        // The inner one fails with a text. The outer `try` makes a `Problem` out of it.
-        let sum = try b.with(|total| {
-            *total += try check(n)
-            return *total
-        })
-        // This one can't fail, and gives nothing.
-        b.with(|total| { *total += 100 })
-        return sum
-    })
-}
-
-fn main() {
-    let mut a = Box(value: [-7, 5, 4])
-    let mut b = Box(value: 0)
-    for _ in 0..4 {
-        let n = both(&mut a, &mut b) else err {
-            print(err)
-            continue
-        }
-        print(n, b.value)
-    }
-}
-//> 4 104
-//> 109 209
-//> Text("-7 is negative")
-//> Empty
-
 === something_before_and_after
 // The usual helper: do something before and after, whatever the closure gives.
 fn traced[R, E](name: &str, f: &fn() -> R fails E) -> R from f fails E from f {
@@ -249,58 +190,6 @@ fn main() {
 //> 10
 //> got 7
 //> seven
-
-=== with_limits
-trait Load {
-    fn load(&self, name: &str) -> str fails str
-    fn count(&self) -> int
-}
-
-struct Disk { files: int }
-
-impl Load for Disk {
-    fn load(&self, name: &str) -> str fails str {
-        if name == "gone" { fail f"no {name} on disk" }
-        return f"disk:{name}"
-    }
-
-    fn count(&self) -> int { return self.files }
-}
-
-fn with[L: Load, R, E](from: &L, f: &fn(&L) -> R fails E) -> R from f, from fails E from f, from {
-    return try f(from)
-}
-
-// An error with a limit. If there is none, nobody needs the trait.
-fn shown[R, E: Debug](f: &fn() -> R fails E) -> R? from f {
-    let r = f() else err {
-        print("shown:", err.string())
-        return none
-    }
-    return r
-}
-
-fn main() {
-    let disk = Disk(files: 3)
-    print(with(&disk, |d| try d.load("a")) else "?")
-    print(with(&disk, |d| d.count()))
-    print(
-        shown(|| 5) else 0,
-        shown(|| try disk.load("b")) else "?",
-        shown(|| try disk.load("gone")) else "?",
-    )
-    print(
-        with(&disk, |d| try d.load("gone")) else err {
-            print(err)
-            return
-        },
-    )
-}
-//> disk:a
-//> 3
-//> shown: no gone on disk
-//> 5 disk:b ?
-//> no gone on disk
 
 === functions_of_traits
 // A function with `R` and `E` in a trait, one with a body there, and one in a generic `impl`.

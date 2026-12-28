@@ -2405,7 +2405,12 @@ impl Arg {
         };
         let is_param = |ty: &Ty| matches!(ty, Ty::Named(name) if name == param);
         f.results.iter().any(|(word, ty, _)| {
-            is_param(ty) && if *word == "fails" { self.never_fails } else { gives_nothing }
+            is_param(ty)
+                && if *word == "fails" {
+                    self.never_fails
+                } else {
+                    gives_nothing
+                }
         })
     }
 
@@ -2592,9 +2597,14 @@ impl GenericCall {
         let mut all = types.clone();
         for param in &self.params {
             let of_param = Types::from([(param.clone(), Ty::Unknown)]);
-            let mut telling = self.args.iter().filter(|arg| arg.written.fill(&of_param) != arg.written).peekable();
+            let mut telling = self
+                .args
+                .iter()
+                .filter(|arg| arg.written.fill(&of_param) != arg.written)
+                .peekable();
             let is_nothing = telling.peek().is_some() && telling.all(|arg| arg.says_nothing(param));
-            all.entry(param.clone()).or_insert(if is_nothing { Ty::Void } else { Ty::Unknown });
+            all.entry(param.clone())
+                .or_insert(if is_nothing { Ty::Void } else { Ty::Unknown });
         }
         all
     }
@@ -7432,13 +7442,27 @@ fn arguments(
 fn never_fails(body: &Block) -> bool {
     let (mut leaves, mut inside) = (Vec::new(), Vec::new());
     in_block(body, &mut |node| match node {
-        Node::Stmt(Stmt { kind: StmtKind::Fail(_), span }) | Node::Expr(Expr { kind: ExprKind::Try(_), span }) => {
+        Node::Stmt(Stmt {
+            kind: StmtKind::Fail(_),
+            span,
+        })
+        | Node::Expr(Expr {
+            kind: ExprKind::Try(_),
+            span,
+        }) => {
             leaves.push(*span);
         }
-        Node::Expr(Expr { kind: ExprKind::Closure(_), span }) => inside.push(*span),
+        Node::Expr(Expr {
+            kind: ExprKind::Closure(_),
+            span,
+        }) => inside.push(*span),
         _ => {}
     });
-    leaves.iter().all(|at| inside.iter().any(|closure| closure.start <= at.start && at.end <= closure.end))
+    leaves.iter().all(|at| {
+        inside
+            .iter()
+            .any(|closure| closure.start <= at.start && at.end <= closure.end)
+    })
 }
 
 /// `Stack[int]`, or just `User` for a type that isn't generic.

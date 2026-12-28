@@ -1601,7 +1601,8 @@ impl<'p> ProgramChecker<'p> {
                 let found: Vec<Diagnostic> = found.into_iter().map(name_the_iterator).collect();
                 let found = match (kind, self.origin) {
                     (BodyKind::Version, Some(origin)) if env.values().any(|ty| *ty == Type::Void) => {
-                        let template = self.registry.written_from.get(&f.key()).and_then(|t| self.templates.functions.get(t));
+                        let template =
+                            self.registry.written_from.get(&f.key()).and_then(|t| self.templates.functions.get(t));
                         nothing::explain(found, template.map_or(f, |t| t.decl), env, origin.span)
                     }
                     _ => found,
@@ -2381,13 +2382,16 @@ impl<'a> FnChecker<'a> {
                 self.fit(&wanted.ty, &ty, params, found);
             }
         }
-        let known: Option<Vec<Type>> = wanted.params.iter().map(|p| self.filled_in_call(&p.ty, params, found)).collect();
+        let known: Option<Vec<Type>> =
+            wanted.params.iter().map(|p| self.filled_in_call(&p.ty, params, found)).collect();
         let Some(known) = known else { return };
         let result = wanted.return_type.as_ref().map_or(Type::Void, |_| Type::Unknown);
-        if matches!(&wanted.return_type, Some(TypeExpr { kind: TypeKind::Named(name), .. }) if self.open_results.contains(name)) {
+        if matches!(&wanted.return_type, Some(TypeExpr { kind: TypeKind::Named(name), .. }) if self.open_results.contains(name))
+        {
             self.can_give_nothing.insert(closure.body.span);
         }
-        let error = wanted.error_type.as_ref().map(|ty| self.filled_in_call(ty, params, found).unwrap_or(Type::Unknown));
+        let error =
+            wanted.error_type.as_ref().map(|ty| self.filled_in_call(ty, params, found).unwrap_or(Type::Unknown));
         let f = FnType::from_written(wanted, known, result, error);
         let f = Type::Fn(Box::new(f));
         let expected = match borrowed {
