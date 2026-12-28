@@ -987,7 +987,7 @@ impl<'a> FnChecker<'a> {
             return self.check_user_fn_call(&FnSig::string_of(value), None, args, span);
         }
         if self.compares_by_language(of_trait, &ty) {
-            return self.check_two_equal(&ty, None, args, span);
+            return self.check_two_equal(value_behind(&ty), None, args, span);
         }
         let Some((owner, stored)) = self.owner_with_trait(&ty, of_trait, name, first.span) else {
             self.check_args(args);
@@ -1130,20 +1130,22 @@ impl<'a> FnChecker<'a> {
         if let Some(place) = &recv.place {
             self.check_place_not_locked(place, false, "use", object.span);
         }
-        Some(self.check_two_equal(&recv.ty, Some(&recv.ty), args, span))
+        // A `T` that is a `&str` looks the same here as a pointer to a `T` that is a `str`. The argument tells which it is.
+        let other = args.last().map_or_else(|| recv.ty.clone(), |arg| self.type_of(&arg.value).0);
+        Some(self.check_two_equal(value_behind(&other), Some(&recv.ty), args, span))
     }
 
     /// Checks the arguments of `a.equals(b)` or `Equatable.equals(a, b)` for two values that `==` compares by itself.
-    /// `ty` is the type of the first one, and `recv` is the same for a method.
+    /// `ty` is their type, and `recv` is what `a` is in a method.
     fn check_two_equal(&mut self, ty: &Type, recv: Option<&Type>, args: &'a [CallArg], span: Span) -> ExprInfo {
         let names = if recv.is_some() { &["other"][..] } else { &["self", "other"] };
-        let sig = FnSig::equals_of(ty.behind_pointers(), names);
+        let sig = FnSig::equals_of(ty, names);
         let mut pointers: Vec<usize> = recv.iter().map(|ty| pointers_of(ty)).collect();
         for arg in args {
             let (ty, _) = self.type_of(&arg.value);
             pointers.push(pointers_of(&ty));
         }
-        for owner in self.registry.compared(ty.behind_pointers()).by_equals {
+        for owner in self.registry.compared(ty).by_equals {
             self.use_by_itself(&owner, EQUALS, span);
         }
         self.findings.compared.insert(span, pointers);
@@ -1186,7 +1188,9 @@ impl<'a> FnChecker<'a> {
             return None;
         }
         let owner = TypeRegistry::owner_name(value)?;
-        let stored = registry.function_of_trait(owner, of_trait, name)?;
+        // An `equals` that the type has itself counts without an `impl Equatable`.
+        let own = || (of_trait == EQUATABLE && registry.has_equals(owner)).then_some(EQUALS);
+        let stored = registry.function_of_trait(owner, of_trait, name).or_else(own)?;
         // A mistake in the `impl` is reported there.
         (!registry.is_wrong_impl(owner, of_trait, name)).then(|| (owner.to_string(), stored.to_string()))
     }
@@ -1226,6 +1230,11 @@ fn wrong_equatable(of_trait: &str, owner: &str, i: &ImplDecl) -> Option<Diagnost
             .with_note("otherwise two modules could each give one type another rule for `==`")
             .with_help(format!("write it next to the type `{}`", short(owner)))
     })
+}
+
+/// The type of the value that an argument for `&Self` points at. A `&str` is a pointer to a `str` here.
+fn value_behind(ty: &Type) -> &Type {
+    if *ty == Type::StrView { &Type::Str } else { ty.behind_pointers() }
 }
 
 /// How many pointers are in front of a value.

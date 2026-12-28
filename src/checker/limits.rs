@@ -13,7 +13,7 @@ use super::own_names::LimitedBody;
 use super::traits::LIMIT_HELP;
 use super::*;
 use crate::names::{is_std, name_in_trait, owner_of_impl, without_impl};
-use crate::types::{HasTrait, ImplDef, Limit};
+use crate::types::{EQUATABLE, HasTrait, ImplDef, Limit};
 use std::sync::Arc;
 
 /// The codes of mistakes that say nothing about the limits, although the message has a `T` in it: every type can be
@@ -650,6 +650,9 @@ pub(super) fn lacks_trait(
                 None => found,
             });
         }
+    }
+    if needs == EQUATABLE && !is_param && registry.compared(&inner).has_function {
+        found = found.with_note("there is a function in it, and functions cannot be compared");
     }
     let help = match &inner {
         Type::Struct(param) if registry.stand_ins.contains(param) => one_more(param, &needs, here),

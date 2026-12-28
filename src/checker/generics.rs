@@ -768,13 +768,13 @@ impl Rewrite for Findings {
                     _ => None,
                 };
                 let both = first.into_iter().chain(args.drain(..).map(|arg| arg.value));
-                let mut both = both.zip(&self.compared[&span]).map(|(value, pointers)| {
+                let both = both.zip(&self.compared[&span]).map(|(value, pointers)| {
                     (0..*pointers).fold(Box::new(value), |expr, n| {
                         let span = expr.span.shown().hidden(n + 1);
                         Box::new(Expr { kind: ExprKind::Unary { op: UnaryOp::Deref, expr }, span })
                     })
                 });
-                if let (Some(left), Some(right)) = (both.next(), both.next()) {
+                if let Ok([left, right]) = <[Box<Expr>; 2]>::try_from(both.collect::<Vec<_>>()) {
                     expr.kind = ExprKind::Binary { left, op: BinaryOp::Eq, right };
                 }
             }
