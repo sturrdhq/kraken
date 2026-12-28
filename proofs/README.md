@@ -610,6 +610,15 @@ Five rules for parts of lists, and for loops that keep parts of items, were swit
 Six parts of the rule that a `&[u8]` or a `&u8` can point into a text were switched off in a copy of the compiler at `324ac9d`.
 `bytefuzz.py` finds each of them within 40 programs.
 
+`compare.py` has a fixed table of structs. `structs.py` makes them at random, with up to three layers of `&mut`, list and struct
+around the data, and takes the same arguments:
+
+    python3 compare/structs.py ../target/debug/kraken .lake/build/bin/compare /tmp/structs 1 100
+
+Each of these 100 tables has 30 programs. In each one a function stores a pointer to data that its parameter leads to, and the
+program then changes this data and reads the pointer. The proven checker also refuses some programs in which the change or the reading
+is missing. Nothing can go wrong there, so they are only counted.
+
 ## Files
 
 | File | What it has |
