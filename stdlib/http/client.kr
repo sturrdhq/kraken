@@ -211,8 +211,12 @@ pub struct Call {
         // Then nobody wants to unpack it themselves, or to get only a part of the packed body.
         let unpacks = self.headers.get("accept-encoding").is_none() &&
             self.headers.get("range").is_none()
-        let talk = try self.start(self.most, unpacks, ends_at)
-        return try self.accept(try self.finish(talk, unpacks, ends_at))
+        let mut reader = self.new_reader(self.most)
+        let mut address = self.address.copy()
+        let wire = try self.start(&mut reader, &mut address, unpacks, ends_at)
+        let answer = try self.finish(wire, &mut reader, &address, unpacks, ends_at)
+        if self.takes_every_status || answer.status / 100 == 2 { return answer }
+        fail CallError.Status(answer)
     }
 
     /// Sends the call, and returns when the answer begins. So you can read a long one while the server still writes it,
@@ -220,13 +224,17 @@ pub struct Call {
     /// wait for more. `max_bytes` counts for one line or one event, and not for the whole answer.
     pub fn open(&self) -> Incoming fails CallError {
         let ends_at = self.end_of_time()
-        let mut talk = try self.start(NO_LIMIT, false, ends_at)
-        if !self.takes_every_status && talk.reader.status / 100 != 2 {
+        let mut reader = self.new_reader(NO_LIMIT)
+        let mut address = self.address.copy()
+        let wire = try self.start(&mut reader, &mut address, false, ends_at)
+        if !self.takes_every_status && reader.status / 100 != 2 {
             // The whole answer is a part of the error.
-            talk.reader.most = self.most
-            let answer = try self.finish(talk, false, ends_at)
+            reader.most = self.most
+            let answer = try self.finish(wire, &mut reader, &address, false, ends_at)
             fail CallError.Status(answer)
         }
+        let trust = if let own = &self.own_trust { own.clone_handle() } else { none }
+        let talk = Talk(wire: wire, reader: reader, address: address, own_trust: trust)
         return Incoming.new(talk, self)
     }
 
@@ -239,20 +247,32 @@ pub struct Call {
 
     fn end_of_time(&self) -> int { return self.limit_ms < 0 ? -1 : now_ms() + self.limit_ms }
 
-    /// Sends the call and follows redirects, until the headers of the last answer are there.
-    fn start(&self, most: usize, unpacks: bool, ends_at: int) -> Talk fails CallError {
+    fn new_reader(&self, most: usize) -> AnswerReader {
+        return AnswerReader.new(self.method == Method.Head, false, most)
+    }
+
+    /// Sends the call and follows redirects, until `reader` has the headers of the last answer. Starting TLS needs the most
+    /// of a task's stack. So the large values of a call are only in the function that calls this one, and never move.
+    fn start(
+        &self,
+        reader: &mut AnswerReader,
+        address: &mut Address,
+        unpacks: bool,
+        ends_at: int,
+    ) -> Wire fails CallError {
         if let wrong = &self.wrong { fail CallError.WrongCall(wrong.copy()) }
-        let mut address = self.address.copy()
+        let most = reader.most
         let mut keeps_headers = true
         let mut count = 0
         while true {
-            let talk = try self.ask(&address, keeps_headers, most, unpacks, ends_at)
-            let next = (try self.next_address(&talk.reader, &address, count)) else { return talk }
+            let wire = try self.ask(reader, address, keeps_headers, unpacks, ends_at)
+            let next = (try self.next_address(reader, address, count)) else { return wire }
             // Only so that the connection can be used again. Nobody gets to see the body of a redirect.
-            talk.skip_rest(ends_at)
+            self.skip_rest(wire, reader, address, ends_at)
+            *reader = self.new_reader(most)
             // Headers that were left out once don't come back, also not on the way back to the first server.
-            keeps_headers = keeps_headers && next.can_have_headers_of(&address)
-            address = next
+            keeps_headers = keeps_headers && next.can_have_headers_of(address)
+            *address = next
             count += 1
         }
     }
@@ -290,39 +310,39 @@ pub struct Call {
     /// Sends it to one address, over a connection that is there already, or over a new one.
     fn ask(
         &self,
+        reader: &mut AnswerReader,
         address: &Address,
         keeps_headers: bool,
-        most: usize,
         unpacks: bool,
         ends_at: int,
-    ) -> Talk fails CallError {
+    ) -> Wire fails CallError {
         let head = self.head_for(address, keeps_headers, unpacks)
-        let kept = try self.ask_kept(address, &head, most, ends_at)
-        if let talk = kept { return talk }
-        // Starting a TLS connection needs the most of a task's stack, so not much else is on it by then.
+        let kept = try self.ask_kept(reader, address, &head, ends_at)
+        if let wire = kept { return wire }
         let mut wire = try self.connect(address, ends_at)
-        let mut reader = AnswerReader.new(self.method == Method.Head, false, most)
-        try self.begin(&mut wire, &mut reader, address, &head, ends_at)
-        return self.talk(wire, reader, address)
+        try self.begin(&mut wire, reader, address, &head, ends_at)
+        return wire
     }
 
     /// Returns `none` if a new connection is needed. The server can close an old one at any moment, also while the call is
     /// on its way.
     fn ask_kept(
         &self,
+        reader: &mut AnswerReader,
         address: &Address,
         head: &[u8],
-        most: usize,
         ends_at: int,
-    ) -> Talk? fails CallError {
+    ) -> Wire? fails CallError {
         let mut wire = take_kept(address, &self.own_trust) else { return none }
-        let mut reader = AnswerReader.new(self.method == Method.Head, false, most)
-        self.begin(&mut wire, &mut reader, address, head, ends_at) else err {
+        self.begin(&mut wire, reader, address, head, ends_at) else err {
             if reader.has_started() { fail err }
             when err {
                 Broken(host, reason) {
                     // Doing one of the others twice makes no difference. This is a rule of HTTP.
-                    if self.method != Method.Post && self.method != Method.Patch { return none }
+                    if self.method != Method.Post && self.method != Method.Patch {
+                        *reader = self.new_reader(reader.most)
+                        return none
+                    }
                     fail CallError.Broken(
                         host,
                         f"{reason}, and the server may have received the call already",
@@ -331,12 +351,7 @@ pub struct Call {
                 _ { fail err }
             }
         }
-        return self.talk(wire, reader, address)
-    }
-
-    fn talk(&self, wire: Wire, reader: AnswerReader, address: &Address) -> Talk {
-        let trust = if let own = &self.own_trust { own.clone_handle() } else { none }
-        return Talk(wire: wire, reader: reader, address: address.copy(), own_trust: trust)
+        return wire
     }
 
     /// Sends it over this connection, and reads until the headers of the answer are there.
@@ -439,34 +454,39 @@ pub struct Call {
     }
 
     /// Reads the rest of the answer, and unpacks the body if the server has packed it for us.
-    fn finish(&self, talk: Talk, unpacks: bool, ends_at: int) -> Answer fails CallError {
-        let mut talk = talk
-        while !talk.reader.is_done() {
-            talk.wire.receive(&mut talk.reader, ends_at) else err {
-                if ends_at >= 0 && left_ms(ends_at) == 0 { fail self.too_slow(&talk.address) }
+    fn finish(
+        &self,
+        wire: Wire,
+        reader: &mut AnswerReader,
+        address: &Address,
+        unpacks: bool,
+        ends_at: int,
+    ) -> Answer fails CallError {
+        let mut wire = wire
+        while !reader.is_done() {
+            wire.receive(reader, ends_at) else err {
+                if ends_at >= 0 && left_ms(ends_at) == 0 { fail self.too_slow(address) }
                 when err {
-                    TooLarge { fail self.too_large(&talk.address) }
-                    Broken(text) { fail CallError.Broken(talk.address.place(), text) }
+                    TooLarge { fail self.too_large(address) }
+                    Broken(text) { fail CallError.Broken(address.place(), text) }
                 }
             }
         }
-        let reader = &mut talk.reader
+        if reader.can_stay { keep_open(wire, address, &self.own_trust, &reader.headers) }
         let mut answer = Answer(
             status: reader.status,
             headers: replace(&mut reader.headers, Headers.new()),
             body: replace(&mut reader.body, []),
-            address: talk.address.full(),
+            address: address.full(),
             reason: replace(&mut reader.reason, str("")),
         )
-        let place = talk.address.place()
-        talk.end(&answer.headers)
         if !unpacks || answer.body.is_empty() { return answer }
         let coding = (answer.headers.get("content-encoding") else "").to_lower()
         if coding != "gzip" && coding != "x-gzip" { return answer }
         answer.body = compress.gunzip(&answer.body, self.most) else err {
             // The runtime has only this text for it.
-            if err == "Larger than allowed" { fail CallError.TooLarge(place, self.most) }
-            fail CallError.Broken(place, f"it can't be unpacked: {err}")
+            if err == "Larger than allowed" { fail self.too_large(address) }
+            fail CallError.Broken(address.place(), f"it can't be unpacked: {err}")
         }
         // They were about the packed body.
         answer.headers.remove("content-encoding")
@@ -474,13 +494,19 @@ pub struct Call {
         return answer
     }
 
-    fn accept(&self, answer: Answer) -> Answer fails CallError {
-        if self.takes_every_status || answer.status / 100 == 2 { return answer }
-        fail CallError.Status(answer)
+    /// Reads the rest of an answer, if it is small, and keeps the connection.
+    fn skip_rest(&self, wire: Wire, reader: &mut AnswerReader, address: &Address, ends_at: int) {
+        let mut wire = wire
+        if reader.left > MOST_SKIPPED { return }
+        reader.most = reader.body.len() + MOST_SKIPPED
+        while !reader.is_done() {
+            wire.receive(reader, ends_at) else _ { return }
+        }
+        if reader.can_stay { keep_open(wire, address, &self.own_trust, &reader.headers) }
     }
 }
 
-/// A call whose answer has begun.
+/// A call whose answer has begun, for `Incoming`.
 struct Talk {
     wire: Wire
     reader: AnswerReader
@@ -492,18 +518,6 @@ struct Talk {
     fn end(self, headers: &Headers) {
         if !self.reader.is_done() || !self.reader.can_stay { return }
         keep_open(self.wire, &self.address, &self.own_trust, headers)
-    }
-
-    /// Reads the rest, if it is small, and keeps the connection.
-    fn skip_rest(self, ends_at: int) {
-        let mut talk = self
-        if talk.reader.left > MOST_SKIPPED { return }
-        talk.reader.most = talk.reader.body.len() + MOST_SKIPPED
-        while !talk.reader.is_done() {
-            talk.wire.receive(&mut talk.reader, ends_at) else _ { return }
-        }
-        let headers = replace(&mut talk.reader.headers, Headers.new())
-        talk.end(&headers)
     }
 }
 
