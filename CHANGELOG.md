@@ -62,7 +62,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ## 0.4.2
 
-Repairs, two of them for security, and printing is faster and loses nothing.
+Repairs, two of them for security. A long text prints faster, and `print` loses nothing any more.
 
 ### Also new
 
