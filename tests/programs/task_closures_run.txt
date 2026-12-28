@@ -1443,3 +1443,39 @@ fn main() {
 //> later
 //> 5 8
 //> 7 is odd
+
+=== an_error_in_quotes_and_one_that_is_built
+import "std/sync"
+
+fn main() {
+    let lock = sync.mutex(0)
+    let same = lock.share()
+    let next = |limit: int| {
+        while true {
+            let n = lock.with_lock(|n| {
+                *n += 1
+                return *n
+            })
+            if n == 4 { fail "four" }
+            if n > limit { fail f"{n} is over {limit}" }
+            if n % 2 == 0 { return n }
+        }
+    }
+    for limit in [9, 9, 5, 5] {
+        let n = next(limit) else why {
+            print(why)
+            continue
+        }
+        print(n)
+    }
+    let task = sync.spawn(|| {
+        if same.with_lock(|n| *n) == 0 { return "nothing" }
+        return f"{same.with_lock(|n| *n)} in the end"
+    })
+    print(task.wait())
+}
+//> 2
+//> four
+//> 6 is over 5
+//> 7 is over 5
+//> 7 in the end

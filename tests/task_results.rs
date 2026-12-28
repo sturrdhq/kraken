@@ -13,7 +13,7 @@ fn a_task_gives_its_result() {
 
 #[test]
 fn a_closure_takes_what_it_uses_into_its_task() {
-    must_run(include_str!("programs/task_closures_run.txt"), 23);
+    must_run(include_str!("programs/task_closures_run.txt"), 25);
 }
 
 #[test]
