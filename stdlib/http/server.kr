@@ -477,8 +477,9 @@ struct Reading[A] {
     place: Storage
     // When they must have read something, in nanoseconds.
     ends_at: int
-    // How much had arrived when that was noticed the last time.
-    from: usize
+    // How much had arrived when that was noticed the last time. It is below 0 while the system still has a lot of an
+    // earlier answer.
+    from: int
     // The same for the limit for all answers together. This one also counts in the first moment.
     shown: usize
     // In the first moment, the system takes more by itself, although nobody reads. So what goes out until the first
@@ -696,7 +697,7 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
                 visitor: half.visitor,
                 place: place,
                 ends_at: now + limit_ms * 1000000,
-                from: from,
+                from: from as int,
                 shown: from,
                 looks_at: now + moving_ms / 4 * 1000000,
                 moves_until: now + moving_ms * 1000000,
@@ -777,7 +778,7 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
         // What has arrived counts, and not what has gone out. If the memory for connections is short, Linux makes the
         // room of each one smaller than what waits in it. Then nothing goes out until somebody has read up to 2 MB.
         let on_the_way = stream.sending().unconfirmed() else 0
-        let arrived = on_the_way < sent ? sent - on_the_way : 0
+        let arrived = sent as int - on_the_way as int
         let moment = is_first ? Moment.First : is_moving ? Moment.Early : Moment.Later
         let place = keep(waiting, load, stream.sending(), moment, ticket, moved, none, now)
         reading.place = place else { return }
@@ -787,7 +788,7 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
             // On a computer that is too busy, this look can come late. What has gone out until now counts for nothing, so
             // the visitor still gets all the time after it.
             if !is_moving { reading.ends_at += now - reading.moves_until }
-        } else if arrived >= reading.from + PART_BYTES {
+        } else if arrived - reading.from >= PART_BYTES as int {
             reading.from = arrived
             reading.ends_at = now + limit_ms * 1000000
         }

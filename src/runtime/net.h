@@ -1018,6 +1018,9 @@ KR_UNUSED static void kr_net_pace_sent(KrNetPace* pace, size_t len) {
 }
 
 KR_UNUSED static void kr_net_pace_tried(KrNetPace* pace, int fd) {
+    /* If this program is late, the other side still gets all the time after the early try. */
+    int64_t late = kr_time_timer_ns() - pace->early;
+    pace->limit = pace->limit > KR_TIME_NEVER - late ? KR_TIME_NEVER : pace->limit + late;
     pace->early = KR_TIME_NEVER;
     pace->since = 0;
     pace->waiting = kr_net_unconfirmed(fd);
@@ -1032,7 +1035,8 @@ KR_UNUSED static bool kr_net_pace_goes_on(KrNetPace* pace, int fd) {
         return true;
     }
     int64_t waiting = pace->waiting < 0 ? -1 : kr_net_unconfirmed(fd);
-    if (waiting < 0 || pace->waiting + (int64_t)pace->since - waiting < (int64_t)pace->part) return false;
+    int64_t arrived = pace->waiting + (int64_t)pace->since - waiting;
+    if (waiting < 0 || arrived < 0 || (size_t)arrived < pace->part) return false;
     pace->since = 0;
     kr_net_pace_start(pace);
     return true;

@@ -4895,6 +4895,42 @@ def steady_visitor(program, is_late=False, less_room=False):
     return server.stop() or problem
 
 
+def two_slow_answers(program):
+    """Somebody asks for two large responses at once and reads slowly, but never stops. The system takes all that is left of
+    the first one, so the second one begins long before anybody has read the first. The limit is 1 second, and 2 MB take
+    2.5 seconds. So the bytes of the first one must not count as if they were still missing from the second."""
+    server = RunningServer(program, write=1000)
+    sizes = [2_000_000, 3_000_000]
+    wants = [some_bytes(size) for size in sizes]
+    problem = "the computer is too busy for this test"
+    for _ in range(20):
+        with server.connect() as visitor:
+            visitor.sendall(b"".join(f"GET /large/{size} HTTP/1.1\r\nhost: a\r\n\r\n".encode() for size in sizes))
+            got, start, longest = bytearray(), time.monotonic(), 0
+            last = start
+            try:
+                while len(got) < sum(sizes) and (part := visitor.recv(20_000)):
+                    got += part
+                    time.sleep(max(0, start + len(got) / 800_000 - time.monotonic()))
+                    now = time.monotonic()
+                    longest, last = max(longest, now - last), now
+                visitor.shutdown(socket.SHUT_WR)
+                while part := visitor.recv(65536):
+                    got += part
+            except OSError:
+                pass
+        _, _, rest = got.partition(b"\r\n\r\n")
+        second = rest[sizes[0]:].partition(b"\r\n\r\n")[2]
+        if rest[:sizes[0]] == wants[0] and second == wants[1]:
+            problem = None
+            break
+        # Otherwise this program was too slow itself.
+        if longest < 0.3:
+            problem = f"somebody who reads two answers slowly got only {len(got)} bytes"
+            break
+    return server.stop() or problem
+
+
 def stuck_visitors(program):
     """Visitors who begin a request and then send nothing must not keep the others out, however many they are. Here only
     5 tasks can live at once, so that a few visitors are enough on every computer."""
@@ -5910,6 +5946,7 @@ def main():
             if sys.platform == "linux":
                 name = f"steady visitor with less room ({kind})"
                 jobs[name] = pool.submit(steady_visitor, program, False, True)
+            jobs[f"two slow answers ({kind})"] = pool.submit(two_slow_answers, program)
             jobs[f"stuck visitors ({kind})"] = pool.submit(stuck_visitors, program)
             jobs[f"unread replies ({kind})"] = pool.submit(unread_replies, program)
             jobs[f"limit for waiting answers ({kind})"] = pool.submit(waiting_limit, program)
