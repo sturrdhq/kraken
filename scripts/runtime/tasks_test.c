@@ -18,6 +18,7 @@
  *   tasks_test quiet       nothing runs while all tasks wait
  *   tasks_test order       tasks that have begun go on before new ones start, but nobody waits forever
  *   tasks_test put_back    the tasks of a worker that has to sleep go before the shared ones
+ *   tasks_test stolen      whatever a worker takes from another one does not wait beside a free processor
  *   tasks_test news        whoever has got news goes before those that yield, and nobody waits forever
  *   tasks_test reuse       a new task gets the stack of one that has just been woken up
  *   tasks_test visitors    a server that stops waits only for what belongs to its visitors
@@ -1726,6 +1727,48 @@ static void put_back(void) {
     CHECK(middle <= 64, "nobody waits forever at the end of the list");
 }
 
+/* ---- What a worker takes from another one ---- */
+
+static KrWorker lends; /* nobody else knows it, so for the others its tasks are in no queue */
+
+/* Three tasks are ready there when all other workers have gone to sleep. This one takes two of them. Its own task
+ * does not end before one of the two has run. */
+static void takes_two(void* args) {
+    KrKind kind;
+    memcpy(&kind, args, sizeof(kind));
+    KrWorker* w = kr_worker_here();
+    for (int i = 0; i < 3; i++) {
+        KrWait* wait = atomic_load(&back_waits[i]);
+        while (atomic_load(&wait->task->state) != KR_TASK_WAITS) sched_yield();
+        CHECK(kr_wait_win(wait, 7), "nobody else wakes it");
+        atomic_store(&wait->task->state, KR_TASK_RUNS);
+        CHECK(kr_queue_push(&lends.ready[kind], wait->task), "there is room");
+    }
+    while (atomic_load(&kr_tasks.awake) > 1) sched_yield();
+    KrTask* t = kr_worker_steal(w, &lends, kind);
+    CHECK(t != NULL && kr_queue_len(&lends.ready[kind]) == 1, "it takes half of them");
+    /* Not longer: after KR_TASKS_IDLE_MS a worker that sleeps ends, and then somebody looks anyway. */
+    int64_t end = kr_time_timer_ns() + (int64_t)KR_TASKS_IDLE_MS / 2 * 1000000;
+    while (atomic_load(&ended) == 0 && kr_time_timer_ns() < end) sched_yield();
+    CHECK(atomic_load(&ended) == 1, "another worker wakes up for the second one");
+    kr_task_ready_on(w, t, kind);
+    kr_task_ready_on(w, kr_queue_pop(&lends.ready[kind]), kind);
+    atomic_fetch_add(&ended, 1);
+}
+
+static void stolen(void) {
+    workers_for(2);
+    const KrKind kinds[] = {KR_FIRST, KR_IN_TURN, KR_YIELDED};
+    for (int round = 0; round < 60; round++) {
+        atomic_store(&back_next, 0);
+        for (int i = 0; i < 3; i++) kr_spawn(waits_its_turn, &i, sizeof(i));
+        wait_for(&arrived, 3);
+        atomic_store(&arrived, 0);
+        kr_spawn(takes_two, &kinds[round % 3], sizeof(kinds[0]));
+        all_end(4);
+    }
+}
+
 /* ---- Mistakes ---- */
 
 static int raced;
@@ -1919,6 +1962,8 @@ int main(int argc, char** argv) {
         order();
     } else if (strcmp(mode, "put_back") == 0) {
         put_back();
+    } else if (strcmp(mode, "stolen") == 0) {
+        stolen();
     } else if (strcmp(mode, "news") == 0) {
         news();
     } else if (strcmp(mode, "reuse") == 0) {
