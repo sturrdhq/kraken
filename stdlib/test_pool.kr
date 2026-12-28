@@ -36,7 +36,13 @@ enum Line {
     Plain(net.TcpStream)
     Safe(TlsStream)
 
+    /// Returns 0 at the end of the connection, and also when the test is over.
     fn read(&mut self, into: &mut [u8]) -> usize {
+        // This ends with `net.stop()`, and a read alone doesn't.
+        when self {
+            Plain(stream) { stream.wait(20000) else _ { return 0 } }
+            Safe(stream) { stream.wait(20000) else _ { return 0 } }
+        }
         return when self {
             Plain(stream) { stream.read(into, 65536, 20000) else 0 }
             Safe(stream) { stream.read(into, 65536, 20000) else 0 }
