@@ -1,0 +1,37 @@
+error: `tadd` is different in "wrong_shapes.h"
+ --> wrong_shapes.kr:5:16
+  |
+5 |     fn tadd(a: shapes.two, b: shapes.two) -> shapes.two
+  |                ^^^^^^^^^^     ----------     ---------- C gives `pair`
+  |                |              |
+  |                |              C has `pair`
+  |                C has `pair`
+  = note: in C: `pair tadd(pair, pair)`
+  = help: write `fn tadd(a: pair, b: pair) -> pair`, and add `struct pair { .. }` to the block
+
+error: `first` is different in "wrong_shapes.h"
+ --> wrong_shapes.kr:6:17
+  |
+6 |     fn first(l: shapes.big) -> i32
+  |                 ^^^^^^^^^^ C has `list`
+  = note: in C: `int32_t first(list)`
+  = help: write `fn first(l: list) -> i32`, and add `struct list { .. }` to the block
+
+error: `of` is different in "wrong_shapes.h"
+ --> wrong_shapes.kr:7:22
+  |
+7 |     fn of(n: i32) -> shapes.big
+  |                      ^^^^^^^^^^ C gives `list`
+  = note: in C: `list of(int32_t)`
+  = help: write `fn of(n: i32) -> list`, and add `struct list { .. }` to the block
+
+error: `total` is different in "wrong_shapes.h"
+ --> wrong_shapes.kr:8:17
+  |
+8 |     fn total(t: shapes.big, s: shapes.plain) -> i64
+  |                 ^^^^^^^^^^     ------------ C has `int32_t`
+  |                 |
+  |                 C has `double`
+  = note: in C: `int64_t total(double, int32_t)`
+  = help: write `fn total(t: f64, s: i32) -> i64`
+

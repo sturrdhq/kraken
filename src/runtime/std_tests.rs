@@ -900,6 +900,7 @@ fn text_and_bytes_give_the_right_answers() {
                     s.spawn(move || println!("{}", run(bin, &["sha256"])));
                     s.spawn(move || println!("{}", run(bin, &["locale"])));
                     s.spawn(move || run(bin, &["room"]));
+                    s.spawn(move || run(bin, &["utf8"]));
                     s.spawn(move || run(bin, &["threads"]));
                 });
             });
@@ -1835,7 +1836,7 @@ fn arguments_environment_input_and_exit_codes_work() {
             let got = outcome(command("exit").arg(code), b"");
             assert_eq!(
                 got,
-                (Some(wanted), "printed".into(), "error".into()),
+                (Some(wanted), "printed".into(), "error\n".into()),
                 "exit {code}"
             );
         }
@@ -2198,7 +2199,7 @@ fn the_tls_library_works() {
 fn encrypted_connections_work() {
     let dir = &TempDir::new("tls");
     let mut all = vec!["talks", "refuses", "limits", "pieces", "task_pieces"];
-    all.extend(["many", "system", "texts"]);
+    all.extend(["many", "system", "texts", "alerts"]);
     all.extend(["serve_talks", "serve_hosts", "serve_alpn", "serve_certs"]);
     all.extend(["serve_refuses", "serve_pieces", "serve_stops", "serve_many"]);
     all.extend(["park_starts", "park_many", "park_stops", "files", "waits_outside"]);
@@ -2231,6 +2232,7 @@ fn encrypted_connections_work() {
             "serve_stops",
             "park_starts",
             "shared_ends",
+            "alerts",
         ],
     );
 }

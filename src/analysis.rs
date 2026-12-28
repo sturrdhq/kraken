@@ -1246,6 +1246,10 @@ impl Ty {
                 if params.contains(name) && !found.contains_key(name) && actual.is_known() {
                     found.insert(name.clone(), actual.settled());
                 }
+                // `*T` and `*mut tm`. Another pointer behind one is in parentheses, and stays unknown.
+                if let (Some(param), Some(ty)) = (name.strip_prefix('*'), actual.behind_c_pointer()) {
+                    Ty::named(param).fit(&Ty::named(ty), params, found);
+                }
             }
             (Ty::Ref { inner, .. }, Ty::Ref { inner: t, .. }) => inner.fit(t, params, found),
             (Ty::Opt(inner), Ty::Opt(t)) => inner.fit(t, params, found),
@@ -1318,6 +1322,13 @@ impl Ty {
             Ty::Opt(inner) => inner.is_c_pointer(),
             _ => false,
         }
+    }
+
+    /// The name in `*tm` and `*mut tm`.
+    fn behind_c_pointer(&self) -> Option<&str> {
+        let Ty::Named(name) = self else { return None };
+        let inner = name.strip_prefix('*')?;
+        Some(inner.strip_prefix("mut ").unwrap_or(inner)).filter(|inner| !inner.starts_with('('))
     }
 
     /// Looks through `&` and `&mut`.

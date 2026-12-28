@@ -162,6 +162,32 @@ fn main() fails str {
 - Store passwords with [`crypto.argon2id`](std-crypto.md#passwords), and never as they are.
 - Sign what a cookie says with [`hmac_sha256`](std-hash.md#sign-a-value), so nobody can change it.
 
+## Stop the server
+
+With Ctrl+C, or when the system asks the program to end, the server takes no new visitors. The others still get their answers. Then `listen` returns, and the program can clean up:
+
+```kraken check
+import { Request, Response, Server, ServerConfig, Status } from "std/http"
+
+fn home(_request: &Request) -> Response {
+    return Response.text(Status.Ok, "Hello\n")
+}
+
+fn main() fails str {
+    let mut config = ServerConfig.standard()
+    config.shutdown_timeout_ms = 8000
+    let mut server = Server.with_config(config)
+    try server.get("/", home)
+    try server.listen("127.0.0.1", 8080)
+    print("All visitors have their answers.")
+}
+```
+
+- **The time for this** is `shutdown_timeout_ms`, normally 5 seconds. If it isn't enough, `listen` fails, and the program ends with an error.
+- **A task that a page starts**, such as one that sends a mail, can finish too. The same time counts for it.
+- **A connection that stays open**, as with [`Response.stream`](std-http.md#send-an-answer-bit-by-bit), has to end by itself. Its `wait` gives `Stopped` at once, so it can say goodbye.
+- **A host** often waits only 10 to 30 seconds before it ends the program for good. So choose a shorter time than your host does.
+
 ## Go online
 
 ```sh

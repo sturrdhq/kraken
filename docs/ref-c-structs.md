@@ -117,6 +117,64 @@ fn main() {
 
 Like all of C, it can only be used in the file that declares it, unless it is [`pub`](ref-c.md#use-it-in-other-files). A [trait](ref-traits.md) can give it functions.
 
+## Without a pointer
+
+Some C functions take a struct itself, or give one back. Then there is no `*` in the declaration:
+
+```kraken
+extern "C" from "stdlib.h" {
+    struct div_t { quot: i32, rem: i32 }
+    fn div(a: i32, b: i32) -> div_t
+}
+
+fn main() {
+    let parts = div(17, 5)
+    print(parts.quot, parts.rem)
+}
+//> 3 2
+```
+
+C gets a copy, so the value can be used again after the call, without a `.copy()`. Libraries for games do this for places and colours. This program draws a circle with [raylib](https://www.raylib.com), where the mouse is:
+
+```kraken check
+import "std/c"
+
+extern "C" from "raylib.h" {
+    struct Vector2 { x: f32, y: f32 }
+    struct Color { r: u8, g: u8, b: u8, a: u8 }
+    fn InitWindow(width: i32, height: i32, title: *u8)
+    fn SetTargetFPS(frames: i32)
+    fn WindowShouldClose() -> bool
+    fn GetMousePosition() -> Vector2
+    fn BeginDrawing()
+    fn ClearBackground(color: Color)
+    fn DrawCircleV(center: Vector2, radius: f32, color: Color)
+    fn EndDrawing()
+    fn CloseWindow()
+}
+
+fn main() {
+    let title = c.text("Follow the mouse") else { return }
+    let white = Color(r: 255, g: 255, b: 255, a: 255)
+    let red = Color(r: 230, g: 60, b: 50, a: 255)
+    InitWindow(800, 450, &title)
+    SetTargetFPS(60)
+    while !WindowShouldClose() {
+        let mouse = GetMousePosition()
+        BeginDrawing()
+        ClearBackground(white)
+        DrawCircleV(mouse, 20.0, red)
+        EndDrawing()
+    }
+    CloseWindow()
+}
+```
+
+In `kraken.toml`, it needs `link = ["raylib"]` under [`[c]`](ref-c.md#libraries-and-c-files), and the folders of the library if `clang` doesn't find them.
+
+- **To let C change your value**, give it a pointer with `&mut`, as in [Use it](#use-it).
+- **If C gives a pointer to a struct**, copy the struct with [`c.read`](std-c.md#structs-and-numbers).
+
 ## Unions
 
 A `union` has all of its fields in the same place in memory. Libraries use it for events: the first number says which kind it is, and so which field is in use:
@@ -208,7 +266,6 @@ A struct with a pointer in it can't go to another [task](concurrency.md).
 
 Each of these is an error that says so. A small C function in [`sources`](ref-c.md#libraries-and-c-files) can read them.
 
-- a struct itself as a parameter or result of a C function, and not a pointer to it
 - a function in a field
 - fields with only some bits, `int a : 3`, and packed structs
 - an array without a length, or one of `bool`
