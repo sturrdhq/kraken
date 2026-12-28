@@ -327,6 +327,25 @@ fn truncate(&mut self, len: int)
 
 Keeps the first `len` items and frees the others.
 
+### remove_range
+
+```api
+fn remove_range(&mut self, start: int, end: int)
+```
+
+Removes the items from `start` to just before `end`, and moves the ones after them down. A range outside the list is a [panic](ref-panics.md), as with [`xs[start..end]`](ref-list-parts.md).
+
+For several items in a row, this is much faster than a loop with [`remove`](#remove), because the rest moves only once. To drop what you have read from the start of a buffer, write `buffer.remove_range(0, used)`.
+
+```kraken body
+let mut xs = [1, 2, 3, 4, 5]
+xs.remove_range(1, 3)
+print(xs)
+//> [1, 4, 5]
+```
+
+It takes two positions with a comma, not a range: `xs.remove_range(1..3)` is an error.
+
 ### clear
 
 ```api
