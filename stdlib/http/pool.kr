@@ -1,0 +1,132 @@
+import "std/clock"
+import "std/sync"
+import { Mutex } from "std/sync"
+import { Trust } from "std/tls"
+
+/// Many servers close a connection after 60 or 75 seconds without a call.
+const KEPT_MS: int = 50000
+
+/// As many as many programs open at once, so that a second round of calls doesn't have to open them again. It's less if
+/// the system allows only a few open files, see `new_pool`.
+const MOST_KEPT: usize = 1000
+
+/// The connections that wait for the next call. All parts of the program share them, also its libraries. So nothing of
+/// one call can stay with a connection: only one whose answer has been read to its end gets here.
+struct Pool {
+    // The one that was used last is at the end.
+    kept: [Kept]
+    most: usize
+
+    /// Takes out the connection to this server that was used last. If the first one is too old, it also takes out all
+    /// that are.
+    fn take(&mut self, place: &Address, trust: &(Trust?), now: int) -> Picked {
+        let mut picked = Picked(wire: none, old: [])
+        if self.kept.len() > 0 && self.kept[0].ends_at <= now {
+            let mut all = replace(&mut self.kept, [])
+            all.reverse()
+            while true {
+                let kept = all.pop() else { break }
+                if kept.ends_at <= now { picked.old.push(kept) } else { self.kept.push(kept) }
+            }
+        }
+        // Mostly it's the last one, so this doesn't look at all of them.
+        let mut i = self.kept.len()
+        while i > 0 {
+            i -= 1
+            if self.kept[i].ends_at <= now || !self.kept[i].is_for(place, trust) { continue }
+            let kept = self.kept.remove(i) else { break }
+            picked.wire = kept.wire
+            break
+        }
+        return picked
+    }
+
+    /// Returns the one that has waited longest, if there are too many.
+    fn add(&mut self, kept: Kept) -> Kept? {
+        self.kept.push(kept)
+        return self.kept.len() > self.most ? self.kept.remove(0) : none
+    }
+}
+
+struct Kept {
+    wire: Wire
+    place: Address
+    // The list that has checked the server, or `none` for the one of the system. This handle holds on to it, so another
+    // list can't get the same place in memory.
+    trust: Trust?
+    ends_at: int
+
+    fn is_for(&self, place: &Address, trust: &(Trust?)) -> bool {
+        if !self.place.is_same_server(place) { return false }
+        let own = &self.trust else { return trust.is_none() }
+        let other = trust else { return false }
+        return own.is_same(other)
+    }
+}
+
+/// Closing a connection takes time, so the old ones are closed after the lock.
+struct Picked {
+    wire: Wire?
+    old: [Kept]
+}
+
+/// Returns the connections of the whole program. The compiler writes this function: it calls `make` only once, and then
+/// always gives the same. The code here only counts if this folder is a part of a program. Then nothing is kept.
+fn the_pool(make: fn() -> Mutex[Pool]) -> Mutex[Pool] { return make() }
+
+/// Returns how many files and connections the system allows this program. The compiler writes this function too.
+fn most_files() -> usize { return 4000 }
+
+/// At most a quarter of them wait for a call, so that the rest of the program can always open some.
+fn new_pool() -> Mutex[Pool] {
+    let quarter = most_files() / 4
+    return sync.mutex(Pool(kept: [], most: quarter < MOST_KEPT ? quarter : MOST_KEPT))
+}
+
+fn now_ms() -> int { return clock.monotonic_ns() / 1000000 }
+
+/// Returns a connection to this server that is still open.
+fn take_kept(place: &Address, trust: &(Trust?)) -> Wire? {
+    let pool = the_pool(new_pool)
+    while true {
+        let mut picked: Picked = pool.with_lock(|all| all.take(place, trust, now_ms()))
+        let wire = picked.wire.take() else { return none }
+        if wire.is_quiet() { return wire }
+    }
+}
+
+/// Keeps a connection for the next call. `answer` is what the server has just sent, all of it.
+fn keep_open(wire: Wire, place: &Address, trust: &(Trust?), answer: &Headers) {
+    let limit_ms = kept_ms(answer)
+    if limit_ms <= 0 { return }
+    let own = if let list = trust { list.clone_handle() } else { none }
+    let mut here = place.copy()
+    // They can have a key in them, and only the server counts.
+    here.path = str("")
+    here.query = str("")
+    let kept = Kept(wire: wire, place: here, trust: own, ends_at: now_ms() + limit_ms)
+    let _old: Kept? = the_pool(new_pool).with_lock_with(kept, |all, kept| all.add(kept))
+}
+
+/// How long the server keeps the connection. Some say it, such as `Keep-Alive: timeout=5`.
+fn kept_ms(answer: &Headers) -> int {
+    let mut most = KEPT_MS
+    for word in answer.words("keep-alive") {
+        if !word.starts_with("timeout=") { continue }
+        // One second less, because the next call needs some time to get there.
+        let seconds = word[8..word.len()].parse_int() else 0
+        // A very large negative number has no room as milliseconds.
+        if seconds <= 0 { return 0 }
+        if seconds < 60 && seconds * 1000 - 1000 < most { most = seconds * 1000 - 1000 }
+    }
+    return most
+}
+
+/// Whether a login counts for the connection and not for one call. Then nobody else may use it.
+fn logs_in_connection(headers: &Headers, name: &str) -> bool {
+    for value in headers.all(name) {
+        let small = value.to_lower()
+        if small.contains("ntlm") || small.contains("negotiate") { return true }
+    }
+    return false
+}
