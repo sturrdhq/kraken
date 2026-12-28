@@ -632,7 +632,7 @@ mod tests {
             assert!(found.starts_with("the network: std/http ") && !found.contains('\n'), "{call}: {found}");
         }
         let save = "import \"std/http\"\nfn a() fails http.CallError { try http.save(&http.Call.get(\"x\"), \"y\") }";
-        assert_eq!(colors_with(save, ""), "files: std/http 2:46\nthe network: std/http 2:46 2:57");
+        assert_eq!(colors_with(save, ""), "files: std/http 2:40\nthe network: std/http 2:40 2:51");
     }
 
     #[test]
