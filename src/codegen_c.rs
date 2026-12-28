@@ -10761,7 +10761,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
 
     /// Whether each part of the program could have this function of the library.
     fn needs_no_system_header(&self, f: &IrFunction) -> bool {
-        let of_library = ["std/collections::", "std/json::", RANDOM_STEP, RANDOM_INSIDE];
+        let of_library = ["std/collections::", "std/json::", RANDOM_STEP, RANDOM_INSIDE, HIDDEN[0], HIDDEN[1]];
         of_library.iter().any(|name| self.template_of(f).starts_with(name))
     }
 
@@ -11069,6 +11069,10 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             ),
 
             RANDOM_STEP => "    return kr_random_step();".to_string(),
+            // Nothing for the processor to do, but clang has to expect any other number after it.
+            name if HIDDEN.contains(&name) => {
+                format!("    __asm__(\"\" : \"+r\"(v{0}));\n    return v{0};", p(0))
+            }
             // `below(.., i + 1)` is the upper half of some number of 64 bits times `i + 1`, so it is always below `i + 1`, and
             // never above the last item. clang can't know that. As a promise to clang, lists of 4 to 6 items took 30 %
             // longer than with a check. Without `-O`, `swap` checks it, with a message.
@@ -12594,6 +12598,8 @@ fn escape(name: &str) -> String {
 const RANDOM_STEP: &str = "std/random::step";
 /// The function of the library that checks the place for `shuffle`.
 const RANDOM_INSIDE: &str = "std/random::inside";
+/// The functions of the library that hide a number from clang, so that it makes no jump that depends on a secret.
+const HIDDEN: [&str; 2] = ["std/crypto::hidden", "std/hash::hidden"];
 
 /// The function of `runtime/text.h` that a function of the library stands for.
 fn in_text_h(template: &str) -> Option<&'static str> {
