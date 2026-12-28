@@ -213,3 +213,127 @@ fn no_path_of_this_computer() {
     assert_eq!(out, "Color(code: 7) Color(name: \"red\", parts: [1, 2, 3])\n14 600\n-1\n", "{err}");
     assert!(!err.contains("Sanitizer") && !err.contains("runtime error"), "{err}");
 }
+
+/// `kraken docs` knows the public names of the libraries that a project uses, with the comments above them.
+#[test]
+fn docs_of_libraries() {
+    let case = "--- colors/kraken.toml
+library colors
+--- colors/src/color.kr
+/// Mixes colours. They are never wrong.
+
+/// The most that a part can be.
+pub const MOST = 255
+
+const HIDDEN = 1
+
+/// A colour.
+///
+/// # Example
+///
+///     let c = Color(red: 1)
+pub struct Color {
+    /// From 0 | 1 on.
+    pub red: int
+    secret: int
+
+    /// Both at once.
+    pub fn mix(&self, other: &Color) -> Color { return Color(red: self.red + other.red, secret: self.hidden()) }
+
+    fn hidden(&self) -> int { return self.secret + HIDDEN }
+}
+
+pub enum Problem { Missing(name: str), Broken }
+
+/// What stands around it.
+pub const AROUND: &str = \"( a  b, ) // c\"
+
+/// The help.
+pub const HELP = \"\"\"
+    one ( two
+    ```
+    \"\"\"
+
+/// A point.
+pub struct Point { pub x: int, pub y: int }
+
+/// Makes one.
+///
+/// ```
+/// # not a heading
+pub fn make[T](
+    // the first one, with ( and {
+    red: int /* one */, // é
+    parts: &[T], /* all, */
+) -> Color? {
+    return none
+}
+--- colors/src/names/names.kr
+/// Finds \u{1b}[31ma name.\u{7}
+pub fn find(name: &str) -> int { return 1 }
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = \"../colors\" }
+--- shop/src/main.kr
+fn main() {}
+--- http/kraken.toml
+library http
+--- http/src/http.kr
+/// My own.
+pub fn get(address: &str) -> str { return str(address) }
+--- next_to_std/kraken.toml
+program next_to_std
+[dependencies]
+http = { path = \"../http\" }
+--- next_to_std/src/main.kr
+fn main() {}
+--- broken/kraken.toml
+program broken
+[dependencies]
+colors = { path = \"../nowhere\" }
+--- broken/src/main.kr
+fn main() {}
+$ ";
+    let (folder, _) = set_up(case);
+    let docs = |inside: &str, name: &str| folder.kraken(inside, &format!("docs {name}"));
+    let end = "\n\nFrom colors. A whole page: `kraken docs --page colors`\n";
+    let color = "## colors.Color\n\n```kraken\nstruct Color\n```\n\nA colour.\n\n**Example**\n\n    let c = Color(red: 1)\n\n\
+                 | Field | Meaning |\n| :--- | :--- |\n| `red: int` | From 0 \\| 1 on. |\n\n\
+                 The methods of `Color`:\n\n```kraken\nfn mix(&self, other: &Color) -> Color\n```";
+    assert_eq!(docs("shop", "Color"), (Some(0), format!("{color}{end}"), String::new()));
+    let make = "## colors.make\n\n```kraken\nfn make[T](red: int, parts: &[T]) -> Color?\n```\n\nMakes one.\n\n\
+                ```\n# not a heading\n```";
+    assert_eq!(docs("shop/src", "colors.make").1, format!("{make}{end}"));
+    assert!(docs("shop", "MOST").1.starts_with("## colors.MOST\n\n```kraken\nconst MOST = 255\n```\n\nThe most"));
+    assert!(docs("shop", "Problem").1.contains("\n| `Missing(name: str)` |  |\n| `Broken` |  |\n"));
+    assert!(docs("shop", "AROUND").1.contains("\nconst AROUND: &str = \"( a  b, ) // c\"\n```\n\nWhat stands around it.\n"));
+    assert!(docs("shop", "HELP").1.contains("\nconst HELP = \"\"\"...\n```\n\nThe help.\n"));
+    // The comment of a type isn't about what stands on the same line.
+    let point = docs("shop", "Point").1;
+    assert!(point.contains("\nA point.\n") && point.contains("\n| `x: int` |  |\n| `y: int` |  |\n"), "{point}");
+    let find = docs("shop", "names.find").1;
+    assert!(find.starts_with("## colors/names.find\n") && find.contains("\nFinds \u{fffd}[31ma name.\u{fffd}\n"), "{find:?}");
+    assert!(docs("shop", "--page").1.ends_with("\n- `colors`: Mixes colours.\n- `colors/names`\n"));
+    for private in ["HIDDEN", "colors.Color.hidden"] {
+        assert_eq!(docs("shop", private).0, Some(1), "{private}");
+    }
+    // If a library can't be read, the rest is there, and every answer says it.
+    let left_out = "\nThe libraries of this project can't be read, `kraken check` says why.\n";
+    for (name, start) in [("parse_int", "## str.parse_int\n"), ("--page", "To see a page: ")] {
+        let (code, found, err) = docs("broken", name);
+        let is_right = found.starts_with(start) && found.ends_with(left_out);
+        assert!(code == Some(0) && is_right && err.is_empty(), "{found}{err}");
+    }
+    // A library with the name of a module in `std/`.
+    let headings = |name: &str| {
+        let found = docs("next_to_std", name).1;
+        found.lines().filter(|line| line.starts_with('#')).map(str::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(headings("http.get"), ["## http.get", "## std/http.get"]);
+    assert_eq!(headings("std/http.get"), ["## std/http.get"]);
+    assert_eq!(headings("std/http.Call.get"), ["## std/http.Call.get"]);
+    assert_eq!([&headings("--page http")[0], &headings("--page std/http")[0]], ["# http", "# std/http"]);
+    let (code, _, err) = docs("broken", "colors.Color.mix");
+    assert!(code == Some(1) && err.ends_with("The libraries of this project can't be read, `kraken check` says why\n"), "{err}");
+}

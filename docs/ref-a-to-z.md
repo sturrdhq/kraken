@@ -141,6 +141,8 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`char.from`](ref-bool-and-char.md#charfrom) | The character with a certain number, or none if there is no such character. |
 | [`chdir`](std-os.md#chdir) | `std/os` · Changes the current working directory for the entire process. |
 | [`.checked_add`](ref-integers.md#checked_add) | The result, or none if it doesn't fit. |
+| [`.checked_mul`](ref-integers.md#checked_add) | The result, or none if it doesn't fit. |
+| [`.checked_sub`](ref-integers.md#checked_add) | The result, or none if it doesn't fit. |
 | [`chmod`](std-fs.md#chmod) | `std/fs` · Sets Unix permission bits on `path` (up to `0o7777`, such as `0o755`), following symbolic links. |
 | [`.clamp`](ref-all-methods.md#clamp) |  |
 | [`clamp`](std-math.md#clamp) | `std/math` · Clamps `x` to the range `[lo, hi]`. |
@@ -584,11 +586,16 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`read_stdin_bytes_max`](std-os.md#read_stdin_bytes_max) | `std/os` · Reads all remaining standard input as raw bytes, up to `max` bytes. |
 | [`read_stdin_max`](std-os.md#read_stdin_max) | `std/os` · Reads all remaining standard input as UTF-8 text, up to `max` bytes. |
 | [`read_text`](std-c.md#read_text) | `std/c` · Copies a text that C made. |
+| [`.read_u16_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
 | [`read_u16_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`.read_u16_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
 | [`read_u16_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`.read_u32_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
 | [`read_u32_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
 | [`.read_u32_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`.read_u64_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
 | [`read_u64_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
+| [`.read_u64_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
 | [`read_u64_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
 | [`real_path`](std-fs.md#real_path) | `std/fs` · Returns the canonical absolute path of `path`, resolving symbolic links. |
 | [`Receiver`](std-sync.md#receiver) | `std/sync` · The end of a channel that values come out of. |
@@ -665,6 +672,8 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | :--- | :--- |
 | [`SameSite`](std-http.md#samesite) | `std/http` · Which requests that start on another website get a cookie. |
 | [`.saturating_add`](ref-integers.md#saturating_add) | The result, or the largest or smallest value of the type if it doesn't fit. |
+| [`.saturating_mul`](ref-integers.md#saturating_add) | The result, or the largest or smallest value of the type if it doesn't fit. |
+| [`.saturating_sub`](ref-integers.md#saturating_add) | The result, or the largest or smallest value of the type if it doesn't fit. |
 | [`Self`](ref-traits.md#self) | Self is the type that an impl is for. |
 | [`self`](ref-methods.md#self) | The first parameter says how the method uses the value. |
 | [`Sender`](std-sync.md#sender) | `std/sync` · The end of a channel that values go into. |
@@ -978,13 +987,20 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`when`](ref-when.md) | matching values. |
 | [`while`](ref-loops.md#while) | while true runs until a break or return. |
 | [`.wrapping_add`](ref-integers.md#wrapping_add) | The result, which wraps around if it doesn't fit. |
+| [`.wrapping_mul`](ref-integers.md#wrapping_add) | The result, which wraps around if it doesn't fit. |
+| [`.wrapping_sub`](ref-integers.md#wrapping_add) | The result, which wraps around if it doesn't fit. |
 | [`write_bytes`](std-fs.md#write_bytes) | `std/fs` · Creates or replaces the file at `path` with raw `data` bytes. |
 | [`write_file`](std-fs.md#write_file) | `std/fs` · Creates or replaces the file at `path` with `text`. |
+| [`.write_u16_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 | [`write_u16_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`.write_u16_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 | [`write_u16_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`.write_u32_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 | [`write_u32_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 | [`.write_u32_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`.write_u64_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 | [`write_u64_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`.write_u64_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 | [`write_u64_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 | [`Writer`](std-os.md#writer) | `std/os` · Collects text and bytes, and writes them in large pieces: when it is full, at `flush`, at the end of its scope, and when the program ends, also through `exit` or a panic. |
 | [`Writer.close`](std-os.md#writerclose) | `std/os` · Writes what is collected (also runs automatically at end of scope). |
