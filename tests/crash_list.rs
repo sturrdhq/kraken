@@ -913,7 +913,10 @@ fn check(xs: &[int], n: int) fails Error {
 
 fn main() {
     let xs = [1, 2, 3]
-    @main@check(&xs, 2) else err { print(err.text, err.line) }
+    @main@check(&xs, 2) else err {
+        print(err.text, err.line)
+        return
+    }
 }
 "#;
     let wanted = "kraken panic: list index out of bounds: index 7, len 3
@@ -921,8 +924,7 @@ fn main() {
      in down
      called by down at @down@
      called by check at @list@
-     called by check at @check@
-     called by check at @check@
+     called by check at @check@ (2 times)
      called by main at @main@
 ";
     check(program, wanted);

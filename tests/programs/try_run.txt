@@ -812,7 +812,7 @@ fn main() {
 //> 2 no bus
 //> 3 rounds, 2 minutes late
 
-=== a_result_is_handed_on_as_it_is
+=== a_result_is_handed_on_and_one_function_crashes
 --- main.kr
 import "std/sync"
 
