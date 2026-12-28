@@ -1974,7 +1974,9 @@ KR_UNUSED static bool kr_tls_has(KrTls* t, bool must_ask) {
 /* Like `kr_net_wait`. A part of a message, or a message of TLS itself, isn't something to read yet. */
 KR_UNUSED static int kr_tls_wait_to_read(KrTls* t, int64_t timeout_ms) {
     int64_t limit = kr_time_limit(timeout_ms);
-    bool waited = false;
+    /* A limit of 0 is the question whether something is there now. The report in events.h can be a moment old, so this
+     * asks the system itself, and only once. */
+    bool waited = timeout_ms == 0;
     while (!kr_tls_has(t, waited)) {
         /* Waiting for something that is already there doesn't look at the clock. */
         int err = waited && kr_time_left(limit) == 0 ? ETIMEDOUT : kr_net_wait_by(t->fd, limit);

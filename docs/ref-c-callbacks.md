@@ -146,6 +146,7 @@ fn main() {
 
 - **`step.data`** stands in both places where C has the `void *`: in the type of the function, and as a parameter of the C function. The call leaves it out.
 - **`&mut fn(..)`** lets the closure change variables. With `&fn(..)` it can only read them.
+- **With a `?`,** as in `step: (&mut fn(step.data, i32))?`, a call can give [`none`](#if-c-can-do-without-it). Then C gets a null for the function and for its data.
 - **While it runs,** C can't call a closure that changes variables a second time. That is a [panic](ref-panics.md).
 - **During the call** is the only time when C can use it, because of the `&`. For later, see [If C keeps the closure](#if-c-keeps-the-closure).
 
@@ -394,7 +395,7 @@ fn main() {
 Two things are a [panic](ref-panics.md):
 
 - C gives null for a type without a `?`.
-- C gives the same address for two parameters, and one of them is a `&mut`. That also counts for a struct and one of its own fields.
+- C gives the same memory for two parameters, and one of them is a `&mut`. That also counts for a struct and one of its own fields.
 
 ### Structs and unions
 
@@ -502,4 +503,3 @@ A function for `signal` or `sigaction` is an error, because almost nothing is al
 
 - A struct itself, without a pointer, as a parameter or as the result: `fn(div_t)`. Write a small C function that gives a pointer to it.
 - A function in a [struct of C](ref-c-structs.md), and one that C gives back. Write a small C function for it.
-- A `?` after a function with a `&`. Leave out the `&`: `(fn(i32))?`. But with `.data` and no `.free`, each call then keeps its closure for good, because Kraken can't know when C is done with it. So only do that for a few calls, or write a small C function.
