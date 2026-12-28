@@ -6540,7 +6540,7 @@ impl<'a> FnLowerer<'a> {
             let wanted = &sig.params[*i].1;
             let is_none = matches!(arg.value.kind, ExprKind::Literal(Literal::None));
             values[*i] = Some(if let CParam::Function { data: at } = kind {
-                let given = match wanted.as_closure() {
+                let given = match wanted.in_sum().as_closure() {
                     Some(_) => {
                         let (way, value) = self.lower_closure_for_c(&arg.value, wanted, *at)?;
                         KeptForC { way, value, free: None }
@@ -6569,7 +6569,7 @@ impl<'a> FnLowerer<'a> {
         let args = values.into_iter().collect::<Option<Vec<LocalId>>>()?;
         // From here on, C has what it keeps.
         for i in 0..parts.len() {
-            if let Some(given) = kept.get(&i).filter(|_| sig.params[i].1.as_closure().is_none()) {
+            if let Some(given) = kept.get(&i).filter(|_| sig.params[i].1.in_sum().as_closure().is_none()) {
                 self.consume_temp(given.value);
             }
         }
@@ -6626,22 +6626,33 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Lowers a closure for C, which gets the address of a function and the closure itself. C gives the closure back to that
-    /// function as the parameter `data`, and there it is called.
+    /// function as the parameter `data`, and there it is called. For a `none`, C gets a null for both.
     fn lower_closure_for_c(&mut self, function: &Expr, wanted: &Type, data: usize) -> Option<(LocalId, LocalId)> {
-        let (mutable, f) = wanted.as_closure()?;
+        let (mutable, f) = wanted.in_sum().as_closure()?;
         let own = f.without_data(data);
         let of = |mutable| Type::make_ref(mutable, Type::Fn(Box::new(own.clone())));
-        let given = self.lower_expr(function, Some(&of(mutable)))?;
-        // C can want one that changes something, and get one that only reads.
-        let can_change = |ty: &Type| matches!(ty, Type::Ref { mutable: true, .. });
         let known = self.registry.expr_types.get(&self.key).and_then(|types| types.get(&function.span));
+        // A variable can be `none`. What is made right here can't be, except for `none` itself.
+        let is_optional = |ty: &Type| matches!(ty, Type::Optional(_));
+        let may_be_none = is_optional(wanted)
+            && match &function.kind {
+                ExprKind::Closure(_) => false,
+                ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|(id, _)| is_optional(&self.locals[id].ty)),
+                _ => known.is_none_or(is_optional),
+            };
+        let own_type = if may_be_none { Type::Optional(Box::new(of(mutable))) } else { of(mutable) };
+        let given = self.lower_expr(function, Some(&own_type))?;
+        // C can want one that changes something, and get one that only reads.
+        let can_change = |ty: &Type| matches!(ty.in_sum(), Type::Ref { mutable: true, .. });
         let ty = of(mutable && can_change(&self.locals[given].ty) && known.is_none_or(can_change));
         // Which code it runs is known if it is made right here.
         let made = |me: &Self, closure| match me.blocks[me.cur_bb].insts.last() {
             Some(IrInst::MakeClosure { dst, function, .. }) if *dst == closure => Some(function.clone()),
             _ => None,
         };
-        let closure = if made(self, given).is_some() { given } else { self.coerce_if_needed(given, &ty) };
+        let optional = Some(self.locals[given].ty.clone()).filter(is_optional);
+        let is_ready = optional.is_some() || made(self, given).is_some();
+        let closure = if is_ready { given } else { self.coerce_if_needed(given, &ty) };
         let made = made(self, closure);
         let way = match &made {
             Some(function) => format!("{function}{FOR_C}"),
@@ -6655,9 +6666,8 @@ impl<'a> FnLowerer<'a> {
             made.map_or(IrCallee::Value(closure), |function| IrCallee::Closure { function, closure })
         });
         let address = Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() }));
-        let dst = self.new_local("_fn", address);
-        self.emit(IrInst::Const { dst, value: IrConst::Function(way) });
-        Some((dst, closure))
+        let unless_none = optional.as_ref().map(|ty| (closure, ty));
+        Some((self.addresses_for_c(vec![(way, address)], unless_none).pop()?, closure))
     }
 
     /// Adds the function `name` that C calls. `callee` tells what it calls, and takes that out of the parameters if it is one.
