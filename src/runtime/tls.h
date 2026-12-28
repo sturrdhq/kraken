@@ -1877,11 +1877,11 @@ KR_UNUSED static int kr_tls_write_some_now(KrTls* t, KrStrView first, KrStrView 
  * start with the byte after `sent`, with this or with `kr_tls_write_parts`. Both leave out what is
  * encrypted already. With another text they return EINVAL, and nothing more can be written.
  *
- * Returns EBUSY if another task is writing. */
+ * Returns KR_ERR_WRITING if another task is writing. */
 KR_UNUSED static int kr_tls_write_some(KrTls* t, KrStrView first, KrStrView rest, size_t* sent) {
     *sent = 0;
     KrMutex turn = {&t->turn};
-    if (!kr_mutex_try(turn)) return EBUSY;
+    if (!kr_mutex_try(turn)) return KR_ERR_WRITING;
     int err = kr_tls_write_some_now(t, first, rest, sent);
     if (err != 0) kr_tls_stop_writing(t, err);
     else if (t->kept == 0) kr_tls_out_done(t);
@@ -1938,9 +1938,9 @@ KR_UNUSED static int kr_tls_end_writing(KrTls* t, int64_t timeout_ms) {
  * goes away. */
 KR_UNUSED static void kr_tls_finish(KrTls** at, int64_t timeout_ms) {
     KrTls* t = *at;
-    int64_t limit = kr_time_limit(timeout_ms);
     *at = NULL;
     if (t == NULL || atomic_fetch_sub(&t->users, 1) != 1) return;
+    int64_t limit = kr_time_limit(timeout_ms);
     if (!t->closed) {
         kr_tls_goodbye(t, limit);
         kr_net_finish_by(&t->fd, limit);
@@ -1961,9 +1961,10 @@ typedef struct KrTlsNote {
     _Alignas(16) uint8_t args[];
 } KrTlsNote;
 
-/* Whether reading would give something, find the end, or fail. */
-KR_UNUSED static bool kr_tls_has(KrTls* t) {
-    KrTlsTry now = {0};
+/* Whether reading would give something, find the end, or fail. `must_ask` is for somebody who has waited: outside of a
+ * task, the report doesn't get to events.h. */
+KR_UNUSED static bool kr_tls_has(KrTls* t, bool must_ask) {
+    KrTlsTry now = {.must_ask = must_ask};
     uint8_t first;
     if (!kr_tls_start(t, &now)) return true;
     kr_tls_end(t, &now, SSL_peek(t->ssl, &first, 1));
@@ -1973,12 +1974,16 @@ KR_UNUSED static bool kr_tls_has(KrTls* t) {
 /* Like `kr_net_wait`. A part of a message, or a message of TLS itself, isn't something to read yet. */
 KR_UNUSED static int kr_tls_wait_to_read(KrTls* t, int64_t timeout_ms) {
     int64_t limit = kr_time_limit(timeout_ms);
-    int err = 0;
-    while (err == 0 && !kr_tls_has(t)) {
-        /* Reading has just said that nothing is there. Asking the system once more would only cost time. */
-        err = timeout_ms == 0 ? ETIMEDOUT : kr_net_wait_by(t->fd, limit);
+    /* A limit of 0 is the question whether something is there now. The report in events.h can be a moment old, so this
+     * asks the system itself, and only once. */
+    bool waited = timeout_ms == 0;
+    while (!kr_tls_has(t, waited)) {
+        /* Waiting for something that is already there doesn't look at the clock. */
+        int err = waited && kr_time_left(limit) == 0 ? ETIMEDOUT : kr_net_wait_by(t->fd, limit);
+        if (err != 0) return err;
+        waited = true;
     }
-    return err;
+    return 0;
 }
 
 /* Like `kr_net_end`. The other side takes that for a cut. */
@@ -1993,7 +1998,7 @@ KR_UNUSED static void kr_tls_wakes(void* args) {
     kr_sys_unlock(&t->lock);
     if (closed) {
         why = EBADF;
-    } else if (why == 0 && n->what == KR_POLL_IN && !kr_tls_has(t)) {
+    } else if (why == 0 && n->what == KR_POLL_IN && !kr_tls_has(t, false)) {
         /* That was only a part of a message, or a message of TLS itself. The limit stays the
          * same, so nobody can stay for ever by sending a little at a time.
          *
@@ -2026,7 +2031,7 @@ KR_UNUSED static int kr_tls_park_by(KrTls* t, unsigned what, int64_t timeout_ms,
     memcpy(n->args, args, size);
     KrNoteLooks looks = KR_NOTE_LOOKS;
     /* AWS-LC can already have something that the system does not know about any more. */
-    if (what == KR_POLL_IN) looks = kr_tls_has(t) ? KR_NOTE_SURE : KR_NOTE_TRIES;
+    if (what == KR_POLL_IN) looks = kr_tls_has(t, false) ? KR_NOTE_SURE : KR_NOTE_TRIES;
     int err = kr_net_park_by(t->fd, what, n->limit, looks, kr_tls_wakes, n, all);
     if (err != 0) atomic_fetch_sub(&t->users, 1); /* the caller still has one */
     kr_free(n, all);

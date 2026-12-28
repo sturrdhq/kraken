@@ -156,6 +156,7 @@ fn wrong_calls() fails str {
     show("password", &Call.get("https://ada:pw@a.b/"), &server)
     show("password with a slash", &Call.get("https://ada:p/w@a.b/"), &server)
     show("password with a mark", &Call.get("https://ada:p?w@a.b/"), &server)
+    show("only a password", &Call.get("https://:1/2@a.b/"), &server)
     show("password with a hash", &Call.get("https://ada:p#w@a.b/"), &server)
     show("user", &Call.get("https://a.b/").basic("a:b", "c"), &server)
     // Ends the server, which still waits for its one call.
@@ -483,6 +484,7 @@ fn main() {
 //> password: error: an address can't have a name or a password before the host. Use `basic(user, password)`
 //> password with a slash: error: the host has a wrong character or a wrong port
 //> password with a mark: error: the host has a wrong character or a wrong port
+//> only a password: error: the host has a wrong character or a wrong port
 //> password with a hash: error: the host has a wrong character or a wrong port
 //> user: error: the name for `basic` can't have a `:` in it
 //> nothing comes back: error: the answer of 127.0.0.1:PORT can't be used: the connection ended before it came
