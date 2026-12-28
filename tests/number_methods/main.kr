@@ -1,0 +1,188 @@
+// A number has methods that change it, because of an `impl` for it. In each function the loop would be right with the first
+// number, and one that the method made is too large. The test also runs this with `y += 2` in place of `y.step()`.
+import "std/sync"
+
+trait Bump {
+    fn step(&mut self)
+    fn twice(&mut self) { self.step(); self.step() }
+    // Nothing changes with these two.
+    fn look(&self) -> int
+    fn give(self) -> int
+    // The name of a method that lists have.
+    fn swap(&mut self)
+}
+impl Bump for int {
+    fn step(&mut self) { *self += 2 }
+    fn look(&self) -> int { return *self }
+    fn give(self) -> int { return self }
+    fn swap(&mut self) { *self += 2 }
+}
+impl Bump for usize {
+    fn step(&mut self) { *self += 2 }
+    fn look(&self) -> int { return *self as int }
+    fn give(self) -> int { return self as int }
+    fn swap(&mut self) { *self += 2 }
+}
+impl Bump for u8 {
+    fn step(&mut self) { *self += 2 }
+    fn look(&self) -> int { return *self as int }
+    fn give(self) -> int { return self as int }
+    fn swap(&mut self) { *self += 2 }
+}
+
+struct Reader {
+    data: [int]
+    at: int
+
+    fn reads(&mut self) -> int {
+        let mut sum = 0
+        for j in 0..3 { sum = sum * 10 + self.data[self.at + j]; self.at.step() }
+        return sum
+    }
+}
+
+fn reads(m: &[int], start: int) -> int {
+    let mut y = start
+    let mut sum = 0
+    for j in 0..3 { sum = sum * 10 + m[y + j]; y.step() }
+    return sum
+}
+fn writes(start: [int]) -> int {
+    let mut m = start
+    let mut y = 0
+    for j in 0..3 { m[y + j] = 7; y.step() }
+    return m[0]
+}
+fn in_an_array() -> int {
+    let m = [1, 2, 3, 4, 5]
+    let mut y = 0
+    let mut sum = 0
+    for j in 0..3 { sum = sum * 10 + m[y + j]; y.step() }
+    return sum
+}
+fn from_a_u8(m: &[int]) -> int {
+    let mut y: u8 = 0
+    let mut sum = 0
+    for j in 0u8..3 { sum = sum * 10 + m[y + j]; y.step() }
+    return sum
+}
+fn only_sometimes(m: &[int]) -> int {
+    let mut y = 0
+    let mut sum = 0
+    for j in 0..3 {
+        when j {
+            0 { sum = 0 }
+            _ { if sum > 0 { y.step() } }
+        }
+        sum = sum * 10 + m[y + j]
+    }
+    return sum
+}
+fn in_a_generic_one[T: Bump](m: &[T]) -> int {
+    let mut y = 0
+    let mut sum = 0
+    for j in 0..3 { sum = sum * 10 + m[y + j].look(); y.step() }
+    return sum
+}
+fn in_a_closure(m: &[int]) -> int? {
+    return sync.catch_panic(|| {
+        let mut y = 0
+        let mut sum = 0
+        for j in 0..3 { sum = sum * 10 + m[y + j]; y.step() }
+        return sum
+    })
+}
+fn behind_a_pointer(m: &[int], p: &mut int) -> int {
+    let mut sum = 0
+    for j in 0..3 { sum = sum * 10 + m[*p + j]; p.step() }
+    return sum
+}
+fn while_it_is_smaller(m: &[int]) -> int {
+    let mut end = 5
+    let mut sum = 0
+    let mut j = 0
+    while j < end { sum += m[j]; j += 1; if j == 2 { end.step() } }
+    return sum
+}
+
+// Several bytes at once: a start that moves, a place that moves, and an end that moves.
+fn many_reads(data: &[u8]) -> u64 {
+    let mut from = 0
+    let mut sum = 0u64
+    for k in 0..3 { sum = sum * 3 + data.read_u32_le(from + k * 4) as u64; from.step() }
+    return sum
+}
+fn many_writes(start: [u8]) -> u8 {
+    let mut data = start
+    let mut from = 0
+    for k in 0..3 { data.write_u32_le(from + k * 4, 0x41424344); from.step() }
+    return data[0]
+}
+fn window_moves(data: &[u8]) -> u64 {
+    let mut at: usize = 0
+    let mut sum = 0u64
+    while at + 4 <= data.len() { at.step(); sum = sum * 3 + data.read_u32_le(at) as u64; at += 4 }
+    return sum
+}
+fn window_moves_and_writes(start: [u8]) -> u8 {
+    let mut data = start
+    let mut at: usize = 0
+    while at + 4 <= data.len() { at.step(); data.write_u32_le(at, 0x41424344); at += 4 }
+    return data[0]
+}
+fn window_end(data: &[u8]) -> u64 {
+    let mut end = data.len()
+    let mut at: usize = 0
+    let mut sum = 0u64
+    while at + 4 <= end { sum = sum * 3 + data.read_u32_le(at) as u64; if at == 4 { end.step(); end.step() }; at += 4 }
+    return sum
+}
+
+fn method_of_the_trait(m: &[int]) -> int {
+    let mut y = 0
+    let mut sum = 0
+    for j in 0..2 { sum = sum * 10 + m[y + j]; y.twice() }
+    return sum
+}
+fn name_of_another_method(m: &[int]) -> int {
+    let mut y = 0
+    let mut sum = 0
+    for j in 0..3 { sum = sum * 10 + m[y + j]; y.swap() }
+    return sum
+}
+fn named_with_the_trait(m: &[int]) -> int {
+    let mut y = 0
+    let mut sum = 0
+    for j in 0..3 { sum = sum * 10 + m[y + j]; Bump.step(&mut y) }
+    return sum
+}
+fn only_read(m: &[int]) -> int {
+    let y = 1
+    let mut sum = 0
+    for j in 0..3 { sum = sum * 10 + m[y + j] + (y.look() - y.give()) * y.abs() }
+    return sum
+}
+
+fn main() {
+    let m = [1, 2, 3, 4, 5]
+    let bytes = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    print("reads", sync.catch_panic(|| reads(&m, 0)), sync.catch_panic(|| reads(&[1, 2, 3, 4, 5, 6, 7], 0)))
+    print("writes", sync.catch_panic(|| writes(m.copy())))
+    print("in an array", sync.catch_panic(|| in_an_array()))
+    print("from a u8", sync.catch_panic(|| from_a_u8(&m)))
+    print("only sometimes", sync.catch_panic(|| only_sometimes(&m)))
+    print("in a generic one", sync.catch_panic(|| in_a_generic_one(&m)))
+    print("in a closure", in_a_closure(&m))
+    print("behind a pointer", sync.catch_panic(|| { let mut y = 0; return behind_a_pointer(&m, &mut y) }))
+    print("while it is smaller", sync.catch_panic(|| while_it_is_smaller(&m)))
+    print("in a field", sync.catch_panic(|| { let mut r = Reader(data: [1, 2, 3, 4, 5], at: 0); return r.reads() }))
+    print("many reads", sync.catch_panic(|| many_reads(&bytes)))
+    print("many writes", sync.catch_panic(|| many_writes(bytes.copy())))
+    print("window moves", sync.catch_panic(|| window_moves(bytes[..10])))
+    print("window moves and writes", sync.catch_panic(|| window_moves_and_writes(bytes[..10].copy())))
+    print("window end", sync.catch_panic(|| window_end(bytes[..12])))
+    print("method of the trait", sync.catch_panic(|| method_of_the_trait(&m)))
+    print("name of another method", sync.catch_panic(|| name_of_another_method(&m)))
+    print("named with the trait", sync.catch_panic(|| named_with_the_trait(&m)))
+    print("only read", sync.catch_panic(|| only_read(&m)))
+}

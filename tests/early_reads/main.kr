@@ -1,0 +1,130 @@
+// Clang may read everything that a `&` points to as long as the function runs, also where the program doesn't. So each function in
+// here frees something while it has a `&`, and then reads the rest only behind an `if` that isn't true.
+import "std/os"
+import "std/sync"
+import { Mutex, Receiver, Shared } from "std/sync"
+
+struct Node { value: int, name: str, next: Node? }
+
+fn chain(n: int) -> Node? {
+    let mut first: Node? = none
+    for i in 0..n { first = Node(value: i, name: f"node {i}", next: first) }
+    return first
+}
+
+/// The rest of the chain is freed, and then the value itself is there still.
+fn cut(node: &mut Node, reads: bool) -> int {
+    node.next = none
+    if reads { return node.value + node.name.len() as int }
+    return 1
+}
+
+/// What the `&mut` points to is a place, and the value in it is freed.
+fn empty(place: &mut (Node?), reads: bool) -> int {
+    *place = none
+    if reads { return place.is_some() ? 1 : 2 }
+    return 3
+}
+
+/// The value is moved out through the `&mut`, and freed at the end of the function.
+fn takes_out(place: &mut (Node?), reads: bool) -> int {
+    let node = place.take() else { return -1 }
+    let sum = node.value
+    if reads { return sum + (place.is_some() ? 1 : 0) }
+    return sum
+}
+
+struct Room {
+    names: [str]
+    size: int
+
+    fn clear(&mut self, reads: bool) -> int {
+        self.names = []
+        if reads { return self.size + self.names.len() as int }
+        return 0
+    }
+
+    fn how_many(&self, reads: bool) -> int {
+        return reads ? self.size + self.names.len() as int : 0
+    }
+
+    auto fn close(self) { print("closes", self.how_many(true)) }
+}
+
+/// Another owner of the same value lets go while this function still has it.
+fn with_other_owner(value: &Room, other: Shared[Room], reads: bool) -> int {
+    other.close()
+    if reads { return value.size }
+    return value.names.len() as int
+}
+
+fn with_other_lock(names: &mut [str], other: Mutex[int], reads: bool) -> int {
+    names.clear()
+    other.close()
+    if reads { return names.len() as int }
+    return 5
+}
+
+/// Waits with a `&` to a value on its own stack, until another task ends the channel.
+fn waits(from: &Receiver[int], place: &mut Room, reads: bool) -> int {
+    let mut sum = 0
+    while true {
+        let n = from.recv() else { break }
+        sum += n
+        if reads { sum += place.size }
+    }
+    place.names.push("late")
+    return sum + (reads ? place.size : 0)
+}
+
+struct Nothing {}
+
+struct Empty { a: Nothing, b: Nothing }
+
+/// Values without anything in them, in places that are empty or gone.
+fn has_nothing(one: &Nothing, both: &mut Empty, all: &mut [Nothing], reads: bool) -> int {
+    all.clear()
+    if reads { both.a = Nothing() }
+    return all.len() as int + (*one == both.b ? 1 : 0)
+}
+
+fn crashes(room: &mut Room, reads: bool) -> int {
+    room.names = []
+    if room.size > 3 { room.names[room.size as usize] = "g" }
+    return reads ? room.size : 0
+}
+
+fn main() {
+    let reads = os.args().len() > 5
+    let mut nodes = chain(4)
+    if let some_node = &mut nodes { print(cut(some_node, reads)) }
+    print(takes_out(&mut nodes, reads), takes_out(&mut nodes, reads), empty(&mut nodes, reads))
+    let mut room = Room(names: ["a", "b"], size: 2)
+    print(room.clear(reads), room.how_many(reads))
+    let first = sync.shared(Room(names: ["c", "d", "e"], size: 3))
+    let second = first.share()
+    print(with_other_owner(first.get(), second, reads))
+    let names = sync.mutex([str("x"), str("y")])
+    let count = sync.mutex(1)
+    print(names.with_lock(|all| with_other_lock(all, count, reads)))
+    let numbers = sync.channel[int](2)
+    let theirs = numbers.receiver
+    let task = sync.spawn(|| {
+        let mut own = Room(names: [], size: 9)
+        return waits(&theirs, &mut own, reads)
+    })
+    for i in 0..5 { numbers.sender.send(i) }
+    numbers.sender.close()
+    print(task.wait())
+    let mut all = [Nothing(), Nothing()]
+    let named = ["x": Nothing()]
+    let mut both = Empty(a: Nothing(), b: Nothing())
+    print(has_nothing(&named["x"], &mut both, &mut all, reads))
+    print(
+        sync.catch_panic(|| {
+            let mut large = Room(names: ["f"], size: 4)
+            return crashes(&mut large, reads)
+        }) ==
+            none,
+    )
+}

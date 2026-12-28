@@ -719,7 +719,9 @@ impl<'a> FnChecker<'a> {
         }
 
         self.unlock_to(lock_start);
-        let _ = span;
+        if let Some(kt) = k_ty.as_ref().filter(|_| !entries.is_empty()) {
+            self.check_key(kt, span);
+        }
         ExprInfo {
             ty: Type::Map(
                 Box::new(k_ty.unwrap_or(Type::Error)),
@@ -1124,9 +1126,7 @@ impl<'a> FnChecker<'a> {
                         self.report(found);
                         return ExprInfo::error();
                     }
-                    for owner in compared.by_equals {
-                        self.use_by_itself(&owner, "equals", span);
-                    }
+                    self.use_compared(compared, span);
                 }
                 ExprInfo::primitive(Type::Bool)
             }
@@ -2028,7 +2028,7 @@ impl<'a> FnChecker<'a> {
             self.check_assignable_type(&Type::StrView, &mut ki, span);
             self.lookup_key_borrows(&given, Some(&ki), span)
         } else {
-            let mut ki = self.check_expr(key_expr, Some(k_ty));
+            let mut ki = self.check_expr(key_expr, Some(&item_expected(key_expr, k_ty)));
             self.needs_value(&mut ki, key_expr);
             let given = ki.clone();
             // The map only reads this key, so a `&Point` is enough to look for a `Point`. A `K` can also be an `int`.
@@ -2036,7 +2036,7 @@ impl<'a> FnChecker<'a> {
             if is_param || !k_ty.is_made_of_keys() || !matches!(&ki.ty, Type::Ref { inner, .. } if **inner == *k_ty) {
                 self.check_assignable_type(k_ty, &mut ki, span);
             }
-            self.check_key_by_limit(k_ty, span);
+            self.check_key(k_ty, span);
             self.lookup_key_borrows(&given, Some(&ki), span)
         }
     }

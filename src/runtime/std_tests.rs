@@ -385,6 +385,18 @@ fn int_cases(cases: &mut Cases, random: &mut Random) {
             add(&format!("-000{}", (edge + near).unsigned_abs()));
         }
     }
+    // Several digits are read at once, so there is a wrong one at each place of each length.
+    for len in 1..=20 {
+        for at in 0..len {
+            for wrong in "/:0 -+٣\u{0}\u{7f}\u{80}\u{ff}".chars() {
+                let mut text: Vec<char> = (0..len).map(|_| random.pick(&['0', '1', '8', '9'])).collect();
+                text[at] = wrong;
+                add(&text.iter().collect::<String>());
+                text[0] = '-';
+                add(&text.into_iter().collect::<String>());
+            }
+        }
+    }
     for _ in 0..20_000 {
         let n = random.next() >> random.below(64);
         add(&n.to_string());
@@ -751,6 +763,7 @@ fn decoded(data: Option<&[u8]>) -> Vec<u8> {
 fn bytes_cases(cases: &mut Cases, random: &mut Random) {
     let mut inputs = vec![(0..=255).collect::<Vec<u8>>()];
     inputs.extend((0..6000).map(|_| random.bytes(40)));
+    inputs.extend((0..600).map(|_| random.bytes(300)));
     for data in &inputs {
         let text = hex(data);
         cases.add('h', data, b"", b"", text.clone().into_bytes());
@@ -886,6 +899,7 @@ fn text_and_bytes_give_the_right_answers() {
                     s.spawn(move || run(bin, &["next"]));
                     s.spawn(move || run(bin, &["html"]));
                     s.spawn(move || run(bin, &["add"]));
+                    s.spawn(move || run(bin, &["bytes"]));
                     s.spawn(move || run(bin, &["threads"]));
                 });
             });
@@ -1584,6 +1598,8 @@ fn connections_work() {
         "share",
         "handles",
         "wait",
+        "late",
+        "now",
         "ends",
         "busy",
         "lookups",
@@ -2214,7 +2230,7 @@ fn encrypted_connections_work() {
     all.extend(["many", "system", "texts", "alerts"]);
     all.extend(["serve_talks", "serve_hosts", "serve_alpn", "serve_certs"]);
     all.extend(["serve_refuses", "serve_pieces", "serve_stops", "serve_many"]);
-    all.extend(["park_starts", "park_many", "park_stops", "files", "waits_outside"]);
+    all.extend(["park_starts", "park_many", "park_stops", "files", "waits_outside", "late", "now"]);
     all.extend(["shared_both_ways", "shared_writers", "shared_ends"]);
     all.extend(["shared_keys", "gathers", "parts", "some"]);
     if cfg!(target_os = "macos") {

@@ -5,7 +5,7 @@ use crate::arm_numbers::{self, Covered, NO_LETTERS, Order};
 use crate::ast::*;
 use crate::c_results::write_straight;
 use crate::joined::join;
-use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, stmts_read, wants_view};
+use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, only_reads, reads, stmts_read, wants_view};
 use crate::handed_on::hand_on;
 use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
@@ -3929,6 +3929,37 @@ impl<'a> FnLowerer<'a> {
         self.switch_to(exit_bb);
     }
 
+    /// True if `stmts` can give the variable `name` another value: with `name = ..`, with `&mut name`, or with a method that
+    /// takes `&mut self`. A number can have one too, from an `impl` for it.
+    fn may_change(&self, stmts: &[Stmt], name: &str) -> bool {
+        let is_in_it = |place: &Expr| root_name(place) == Some(name);
+        let mut found = false;
+        let mut look = |node: Node| {
+            found |= match node {
+                Node::Stmt(Stmt { kind: StmtKind::Assign { target, .. }, .. }) => is_in_it(target),
+                Node::Stmt(_) => false,
+                Node::Expr(expr) => match &expr.kind {
+                    ExprKind::Unary { op: UnaryOp::RefMut, expr } => is_in_it(expr),
+                    ExprKind::Call { callee, .. } => {
+                        method_of(callee).is_some_and(|(object, method)| is_in_it(object) && self.method_may_change(object, method))
+                    }
+                    _ => false,
+                },
+            };
+        };
+        stmts.iter().for_each(|stmt| in_stmt(stmt, &mut look));
+        found
+    }
+
+    /// True if the method `name` can change `object`, whatever it is called.
+    fn method_may_change(&self, object: &Expr, name: &str) -> bool {
+        let Some(ty) = self.place_type(object) else { return true };
+        match self.registry.method(&ty, name) {
+            Some(sig) => !sig.has_self || matches!(sig.params.first(), Some((_, Type::Ref { mutable: true, .. }, _))),
+            None => !only_reads(&ty, name),
+        }
+    }
+
     fn resolve_len_expr(&self, expr: &Expr) -> Option<(String, LocalId)> {
         if let ExprKind::Call { callee, args } = &expr.kind
             && args.is_empty()
@@ -4044,7 +4075,7 @@ impl<'a> FnLowerer<'a> {
                     };
                     if self.locals[base_local].ty != idx_ty
                         || block_shadows_var(body, base_name)
-                        || block_may_assign_var(body, base_name)
+                        || self.may_change(&body.stmts, base_name)
                     {
                         continue;
                     }
@@ -5584,11 +5615,11 @@ impl<'a> FnLowerer<'a> {
             key_ty: kt.clone(),
             val_ty: vt.clone(),
         });
+        // Adding an entry can crash in a `key`. Then the map and the entries that aren't in it yet still have to be closed.
+        self.register_temp(dst);
         for (ki, vi) in lowered {
             let kc = self.coerce_if_needed(ki, &kt);
             let vc = self.coerce_if_needed(vi, &vt);
-            self.consume_temp(kc);
-            self.consume_temp(vc);
             self.emit(IrInst::MapSet {
                 map: IrPlace::Local(dst),
                 auto_deref: false,
@@ -5597,8 +5628,9 @@ impl<'a> FnLowerer<'a> {
                 key_ty: kt.clone(),
                 val_ty: vt.clone(),
             });
+            self.consume_temp(kc);
+            self.consume_temp(vc);
         }
-        self.register_temp(dst);
         Some(dst)
     }
 
@@ -8980,7 +9012,7 @@ impl<'a> FnLowerer<'a> {
             self.emit(IrInst::AddrOf { dst: k, place, mutable: false });
             Some(k)
         } else {
-            let k = self.lower_expr(expr, Some(k_ty))?;
+            let k = self.lower_expr(expr, Some(&item_expected(expr, k_ty)))?;
             if k_ty.is_made_of_keys() && matches!(&self.locals[k].ty, Type::Ref { inner, .. } if **inner == *k_ty) {
                 return Some(k);
             }
@@ -8989,12 +9021,15 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Lowers the key of `m.get_or_insert(key, value)`. A `str` that nothing else owns, like in
-    /// `m.get_or_insert(f"{a} {b}", 0)`, stays a `str`, so a new key doesn't have to be copied. Any other one is a
-    /// `&str`.
+    /// `m.get_or_insert(f"{a} {b}", 0)`, or that nothing reads after this, stays a `str`, so a new key doesn't have to be
+    /// copied. Any other one is a `&str`.
     fn lower_key_to_insert(&mut self, expr: &Expr, k_ty: &Type) -> Option<LocalId> {
         if *k_ty != Type::Str {
             let key = self.lower_expr_move(expr, Some(k_ty))?;
             return Some(self.coerce_if_needed(key, k_ty));
+        }
+        if self.registry.last_texts.get(&self.key).is_some_and(|last| last.contains(&expr.span)) {
+            return self.lower_expr_move(expr, Some(k_ty));
         }
         let key = self.lower_expr(expr, None)?;
         if self.locals[key].ty != Type::Str {
@@ -10445,7 +10480,8 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
                 expr_may_mutate_var(object, var_name) || expr_may_mutate_var(index, var_name)
             }
         }
-        // Whitelisted: read-only/in-place methods that never change length or buffer.
+        // Whitelisted: read-only/in-place methods that never change length or buffer. The names are enough here: an `impl`
+        // can't be for a list, and by now a method that a text has from a trait is called `Trait@module::name`.
         ExprKind::Call { callee, args } => {
             let keeps_length = |name: &str| {
                 matches!(
@@ -10809,99 +10845,23 @@ fn expr_shadows_var(expr: &Expr, var_name: &str) -> bool {
     }
 }
 
-/// Conservatively returns `true` if `block` may reassign or mutably borrow scalar `var_name`.
-fn block_may_assign_var(block: &Block, var_name: &str) -> bool {
-    block.stmts.iter().any(|s| stmt_may_assign_var(s, var_name))
-}
-
-fn stmt_may_assign_var(stmt: &Stmt, var_name: &str) -> bool {
-    match &stmt.kind {
-        StmtKind::Let { value, .. } => expr_may_assign_var(value, var_name),
-        StmtKind::Assign { target, value, .. } => {
-            unwrap_derefs_ident(target) == Some(var_name)
-                || expr_may_assign_var(target, var_name)
-                || expr_may_assign_var(value, var_name)
-        }
-        StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => {
-            expr_may_assign_var(e, var_name)
-        }
-        StmtKind::While { cond, body } => {
-            expr_may_assign_var(cond, var_name) || block_may_assign_var(body, var_name)
-        }
-        StmtKind::For { iter, body, .. } => {
-            expr_may_assign_var(iter, var_name) || block_may_assign_var(body, var_name)
-        }
-        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => false,
+/// The variable that a place is in: `a` for `a`, `*a`, `a.b` and `a[i]`.
+fn root_name(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(name),
+        ExprKind::Unary { op: UnaryOp::Deref, expr: inner }
+        | ExprKind::Field { object: inner, .. }
+        | ExprKind::Index { object: inner, .. } => root_name(inner),
+        _ => None,
     }
 }
 
-fn expr_may_assign_var(expr: &Expr, var_name: &str) -> bool {
-    match &expr.kind {
-        ExprKind::Ident(_) | ExprKind::Literal(_) => false,
-        ExprKind::Unary {
-            op: UnaryOp::RefMut,
-            expr: inner,
-        } => unwrap_derefs_ident(inner) == Some(var_name) || expr_may_assign_var(inner, var_name),
-        ExprKind::Unary { expr: e, .. }
-        | ExprKind::Cast { expr: e, .. }
-        | ExprKind::Field { object: e, .. }
-        | ExprKind::TypeArgs { object: e, .. }
-        | ExprKind::Try(e)
-        | ExprKind::ArrayRepeat { value: e, .. } => expr_may_assign_var(e, var_name),
-        ExprKind::Format(parts) => parts.iter().any(|p| match p {
-            FormatPart::Text(_) => false,
-            FormatPart::Value { expr: e, .. } => expr_may_assign_var(e, var_name),
-        }),
-        ExprKind::Range { start, end, .. } => start.iter().chain(end).any(|e| expr_may_assign_var(e, var_name)),
-        ExprKind::Binary { left, right, .. }
-        | ExprKind::Index {
-            object: left,
-            index: right,
-        }
-        | ExprKind::ElseValue {
-            expr: left,
-            fallback: right,
-        } => expr_may_assign_var(left, var_name) || expr_may_assign_var(right, var_name),
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            expr_may_assign_var(cond, var_name)
-                || expr_may_assign_var(then_expr, var_name)
-                || expr_may_assign_var(else_expr, var_name)
-        }
-        ExprKind::Call { callee, args } => {
-            expr_may_assign_var(callee, var_name)
-                || args.iter().any(|a| expr_may_assign_var(&a.value, var_name))
-        }
-        ExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            expr_may_assign_var(cond, var_name)
-                || block_may_assign_var(then_branch, var_name)
-                || match else_branch.as_deref() {
-                    Some(ElseBranch::Block(b)) => block_may_assign_var(b, var_name),
-                    Some(ElseBranch::If(e)) => expr_may_assign_var(e, var_name),
-                    None => false,
-                }
-        }
-        ExprKind::When { scrutinee, arms } => {
-            expr_may_assign_var(scrutinee, var_name)
-                || arms.iter().any(|a| block_may_assign_var(&a.body, var_name))
-        }
-        ExprKind::Let { value, .. } => expr_may_assign_var(value, var_name),
-        ExprKind::ElseBlock { expr, block, .. } => {
-            expr_may_assign_var(expr, var_name) || block_may_assign_var(block, var_name)
-        }
-        ExprKind::List(xs) => xs.iter().any(|x| expr_may_assign_var(x, var_name)),
-        ExprKind::Map(es) => es
-            .iter()
-            .any(|(k, v)| expr_may_assign_var(k, var_name) || expr_may_assign_var(v, var_name)),
-        ExprKind::Block(b) => block_may_assign_var(b, var_name),
-        ExprKind::Closure(closure) => block_may_assign_var(&closure.body, var_name),
+/// The object and the name of a method in a call of it, also with types behind the name, as in `x.read[int]()`.
+fn method_of(callee: &Expr) -> Option<(&Expr, &str)> {
+    match &callee.kind {
+        ExprKind::Field { object, field } => Some((object, &field.name)),
+        ExprKind::TypeArgs { object, .. } | ExprKind::Index { object, .. } => method_of(object),
+        _ => None,
     }
 }
 
@@ -12017,6 +11977,26 @@ fn bad(xs: &[int]) -> int {
                     "{label}: static alias was NOT invalidated (missing runtime guard or checked fallback):\n{bad_text}"
                 );
             }
+        }
+    }
+
+    /// `y` in `xs[y + i]` can change through a method, if the method takes `&mut self`.
+    #[test]
+    fn a_method_can_change_a_number() {
+        let checks_before = |call: &str| {
+            let src = format!(
+                "trait Step {{\n    fn step(&mut self)\n    fn look(&self) -> int\n    fn give(self) -> int\n}}\nimpl Step for int {{\n    \
+                 fn step(&mut self) {{ *self += 2 }}\n    fn look(&self) -> int {{ return *self }}\n    fn give(self) -> int {{ return self }}\n}}\n\
+                 fn f(xs: &[int], n: int) -> int {{\n    let mut y = n\n    let mut sum = 0\n    for i in 0..3 {{\n        sum += xs[y + i]\n        \
+                 {call}\n    }}\n    y += 1\n    return sum + y\n}}\nfn main() {{ print(f(&[1, 2, 3], 0)) }}\n"
+            );
+            lower_src(&src).format_ir().contains("/*unchecked*/")
+        };
+        for call in ["sum += 1", "sum += y.look()", "sum += y.give()", "sum += y.abs().min(y)", "sum += y.max(3)"] {
+            assert!(checks_before(call), "`{call}` changes nothing");
+        }
+        for call in ["y += 2", "y.step()", "if sum > 3 { y.step() }", "Step.step(&mut y)"] {
+            assert!(!checks_before(call), "`{call}` changes `y`");
         }
     }
 
