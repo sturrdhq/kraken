@@ -1143,8 +1143,12 @@ impl Drop for Turn {
 
 /// Runs the program and returns its exit code, output and errors.
 fn outcome(command: &mut Command, input: &[u8]) -> (Option<i32>, String, String) {
+    outcome_within(LIMIT, command, input)
+}
+
+fn outcome_within(limit: Duration, command: &mut Command, input: &[u8]) -> (Option<i32>, String, String) {
     let _turn = Turn::wait();
-    let out = command.output_within(LIMIT, input).unwrap();
+    let out = command.output_within(limit, input).unwrap();
     let text = |bytes| String::from_utf8(bytes).unwrap();
     (out.status.code(), text(out.stdout), text(out.stderr))
 }
@@ -1868,7 +1872,8 @@ fn sqlite_object(name: &str, flags: &[&str]) -> String {
             .arg(&source)
             .arg("-o")
             .arg(&new);
-        let result = outcome(&mut command, b"");
+        // Nothing else takes this long: 168 seconds next to all other tests on four processors.
+        let result = outcome_within(3 * LIMIT, &mut command, b"");
         assert_eq!(
             result,
             (Some(0), String::new(), String::new()),
