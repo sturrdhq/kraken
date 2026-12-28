@@ -24,7 +24,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`Response.take_over(protocol, run)`** in `std/http`: a page can leave HTTP, such as for a WebSocket. The server answers with `101 Switching Protocols`, and `run` gets the `Connection`. A request that didn't ask for this protocol gets a 426, and above `ServerConfig.max_taken_connections`, normally 10,000, it is a 503. For `kraken reach`, this function is the network.
 - Changed: `Response` and `ServerConfig` have a new field each. A program that writes `Response(status: ..)` with all fields has to use `Response.new(status)` and set the others after it, and one that writes `ServerConfig(..)` uses `ServerConfig.standard()`.
 - If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
-- **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time for long data. Signing and verifying with Ed25519 take 7 to 8% less.
+- **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 8% less, and verifying about 12%.
 
 ## 0.4.1
 
