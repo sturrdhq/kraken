@@ -1455,7 +1455,7 @@ fn bad() {
     }
 
     #[test]
-    fn rejects_missing_return_non_diverging_else_and_bad_break() {
+    fn rejects_missing_return_else_without_a_value_and_bad_break() {
         check_err(
             "fn bad(flag: bool) -> int {\n  if flag { return 1 }\n}\n",
         "does not return a value on every path",

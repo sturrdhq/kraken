@@ -4498,6 +4498,33 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
         assert_eq!(&src[cond.span.start - start..cond.span.end - start], "let x = f(1)");
     }
 
+    /// The value in front of the block of an `if`, `while`, `for` or `when` can have an `else` with a block of its own.
+    #[test]
+    fn an_else_in_front_of_a_block() {
+        let tree = |body: &str| parse_src(&format!("fn main() {{\n{body}\n}}")).format_tree();
+        for (short, long) in [
+            ("if f() else { 0 } == 0 { g() }", "if (f() else { 0 }) == 0 { g() }"),
+            ("if f() else _ { 0 } == 0 { g() } else { h() }", "if (f() else _ { 0 }) == 0 { g() } else { h() }"),
+            ("while f() else { break } { g() }", "while (f() else { break }) { g() }"),
+            ("for x in f() else err { g({ 1 }); [] } { h(x) }", "for x in (f() else err { g({ 1 }); [] }) { h(x) }"),
+            ("when f() else err { g(err) } { 1 { } _ { } }", "when (f() else err { g(err) }) { 1 { } _ { } }"),
+            // Only one block: it belongs to the `if`, and `b` is a value.
+            ("if a else b { g() }", "if (a else b) { g() }"),
+            ("if a else b { g() }\n{ h() }", "if (a else b) { g() }\n{ h() }"),
+            ("if a else b { g() } else { h() }", "if (a else b) { g() } else { h() }"),
+            ("while a else b { if c { g() } }", "while (a else b) { if c { g() } }"),
+        ] {
+            assert_eq!(tree(short), tree(long), "{short}");
+        }
+        for (body, word) in [("if f() else err { 0 } == 0 { g() }", "if"), ("while f() else err { 0 } == 0 { g() }", "while")] {
+            let src = format!("fn main() {{ {body} }}");
+            let (_, errors) = parse_with_recovery(&lexer::lex(&src).expect("lexes"));
+            assert_eq!(errors[0].message, format!("expected the end of the `{word}`, found `==`"));
+            let help = format!("if `err` is the error, put it in parentheses: `{word} (... else err {{ ... }}) == ...`");
+            assert_eq!(errors[0].help.as_deref(), Some(&help[..]));
+        }
+    }
+
     #[test]
     fn if_with_a_variable_and_a_mistake() {
         for (body, want) in [
