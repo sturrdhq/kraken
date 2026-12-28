@@ -6,7 +6,6 @@ use std::path::Path;
 use super::{Fix, Lint, Severity};
 use crate::analysis::{Analysis, Comparison};
 use crate::manifest;
-use crate::span::Span;
 
 /// The first Kraken where `==` between two pointers compares the values.
 const SINCE: &str = "0.7";

@@ -1,4 +1,5 @@
 use super::generics::is_known;
+use super::wording::same_place_instead;
 use super::*;
 use crate::arm_numbers::{self, Seen};
 use crate::names::{module_of, without_modules};
