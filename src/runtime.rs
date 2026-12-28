@@ -2549,8 +2549,7 @@ static _Thread_local KrLine kr_line;
 KR_UNUSED KR_NOINLINE static int kr_line_out(struct iovec* parts, int count, bool ends) {
     KrLine* line = &kr_line;
     if (!line->holds) {
-        kr_writers_here();
-        flockfile(stdout);
+        kr_writers_lock(stdout);
     }
     if (KR_C_PRINTED) fflush(stdout);
     int fd = KR_STDOUT_FD, err = 0;
@@ -2631,8 +2630,7 @@ KR_UNUSED KR_NOINLINE static void kr_print_error(KrStrView text) {
         parts[0] = (struct iovec){line, text.len + 1u};
     }
     line[is_short ? text.len : 0] = '\n';
-    kr_writers_here();
-    flockfile(stderr);
+    kr_writers_lock(stderr);
     (void)kr_out_all(STDERR_FILENO, parts, is_short ? 1 : 2);
     funlockfile(stderr);
 }
