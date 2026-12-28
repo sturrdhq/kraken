@@ -117,11 +117,16 @@ fn answer(entries: &[Entry<'_>], asked: &str) -> Result<String, Failure> {
     let name = name.strip_prefix("std/").unwrap_or(name);
     let name = name.strip_prefix('.').filter(|rest| rest.starts_with(char::is_alphabetic)).unwrap_or(name);
     let mut found = find(entries, name);
-    // For `String.split` or `text.split`, the method is enough.
+    // For `String.split` or `text.split`, the method is enough. `fs.read` is the one of `fs.File`.
     if found.is_empty()
-        && let Some((_, method)) = name.rsplit_once('.').filter(|(_, method)| !method.is_empty())
+        && let Some((owner, method)) = name.rsplit_once('.').filter(|(_, method)| !method.is_empty())
     {
         found = find(entries, method);
+        let owner = format!("{}.", owner.to_lowercase());
+        let is_inside = |entry: &&Entry| entry.name.as_ref().is_some_and(|name| name.to_lowercase().starts_with(&owner));
+        if found.iter().any(is_inside) {
+            found.retain(is_inside);
+        }
     }
     if found.is_empty() {
         return Err(nothing(entries, asked, name));
@@ -159,6 +164,11 @@ fn find<'e, 't>(entries: &'e [Entry<'t>], name: &str) -> Vec<&'e Entry<'t>> {
     let of_words = terms().filter(|(term, _)| term.to_lowercase() == lower).map(|(_, place)| place).chain(places);
     let of_words = of_words.filter_map(|place| entries.iter().find(|entry| entry.is_at(place)));
     let mut called: Vec<&Entry> = entries.iter().filter(|entry| entry.is_called(name)).collect();
+    // `sha512` is a function and `Sha512` a type.
+    let is_same = |own: &String| own.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+    if called.iter().any(|entry| entry.name.as_ref().is_some_and(is_same)) {
+        called.retain(|entry| entry.name.as_ref().is_none_or(is_same));
+    }
     called.sort_by_key(|entry| match entry {
         Entry { name: Some(_), .. } => 0,
         _ if entry.is_page() => 1,
@@ -518,7 +528,9 @@ fn parse_int(&self) -> int?
             assert_eq!(docs(same), found, "{same}");
         }
         assert_eq!(first_lines("split"), ["## str.split", "## regex.Regex.split"]);
-        assert_eq!(first_lines("std/fs.read"), ["## fs.read"]);
+        assert_eq!(first_lines("std/fs.read"), ["## fs.File.read"]);
+        assert_eq!(first_lines("sha512"), ["## crypto.sha512"]);
+        assert_eq!(first_lines("Sha512"), ["## crypto.Sha512"]);
     }
 
     #[test]
