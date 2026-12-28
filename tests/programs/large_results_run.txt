@@ -1,0 +1,470 @@
+// Values that don't fit in registers, on their way from a function into a variable. The output is after `//>`.
+=== replaced_while_the_function_reads_it
+struct User { name: str, id: int, seen: int, more: int }
+
+fn next(old: &User) -> User {
+    let mut new = User(name: f"{old.name}+", id: old.seen, seen: old.id, more: 0)
+    new.more = old.more + old.id
+    return new
+}
+
+fn turned(old: User) -> User { return User(name: old.name, id: old.seen, seen: old.id, more: old.more) }
+
+fn both(a: &User, b: &User) -> User { return User(name: f"{a.name}{b.name}", id: b.seen, seen: a.id, more: a.more - b.more) }
+
+fn main() {
+    let mut user = User(name: "a", id: 1, seen: 2, more: 3)
+    user = next(&user)
+    print(user)
+    user = turned(user)
+    print(user)
+    user = both(&user, &next(&user))
+    print(user)
+    for _ in 0..3 { user = next(&user) }
+    print(user)
+    let seen = &user
+    let other = next(seen)
+    print(seen, other)
+}
+//> User(name: "a+", id: 2, seen: 1, more: 4)
+//> User(name: "a+", id: 1, seen: 2, more: 4)
+//> User(name: "a+a++", id: 1, seen: 1, more: -1)
+//> User(name: "a+a+++++", id: 1, seen: 1, more: 2)
+//> User(name: "a+a+++++", id: 1, seen: 1, more: 2) User(name: "a+a++++++", id: 1, seen: 1, more: 3)
+
+=== only_numbers
+struct Place { x: int, y: int, z: int }
+
+fn at(n: int) -> Place { return Place(x: n, y: n * 2, z: n * 3) }
+
+fn turn(p: Place) -> Place { return Place(x: p.y, y: p.z, z: p.x) }
+
+fn turn_there(p: &Place) -> Place { return Place(x: p.y, y: p.z, z: p.x) }
+
+fn main() {
+    let mut p = at(1)
+    for i in 0..4 {
+        p = turn(p)
+        let q = turn_there(&p)
+        p = turn_there(&p)
+        print(i, p, q)
+    }
+    let mut a = at(1)
+    let mut b = at(10)
+    for _ in 0..3 {
+        let c = a
+        a = b
+        b = turn(c)
+    }
+    print(a, b)
+}
+//> 0 Place(x: 3, y: 1, z: 2) Place(x: 3, y: 1, z: 2)
+//> 1 Place(x: 2, y: 3, z: 1) Place(x: 2, y: 3, z: 1)
+//> 2 Place(x: 1, y: 2, z: 3) Place(x: 1, y: 2, z: 3)
+//> 3 Place(x: 3, y: 1, z: 2) Place(x: 3, y: 1, z: 2)
+//> Place(x: 20, y: 30, z: 10) Place(x: 3, y: 1, z: 2)
+
+=== a_copied_array_stays_apart
+fn table(n: int) -> [int; 6] { return [n, n + 1, n + 2, n + 3, n + 4, n + 5] }
+
+fn first(all: &[int; 6]) -> int { return all[0] }
+
+fn main() {
+    let a = table(1)
+    let seen = &a
+    let mut b = a
+    b[0] = 50
+    print(first(seen), b[0], a[0])
+    let mut c = b
+    let old = c
+    c[1] = 60
+    print(old[1], c[1], b[1])
+    for i in 0..2 {
+        let mut d = table(i)
+        let e = d
+        d[0] += 7
+        print(d[0], e[0])
+    }
+}
+//> 1 50 1
+//> 2 60 2
+//> 7 0
+//> 8 1
+
+=== chosen_and_failed
+struct User { name: str, id: int, seen: int }
+
+fn load(id: int) -> User { return User(name: f"user {id}", id: id, seen: 0) }
+
+fn read(id: int) -> User fails str {
+    if id > 2 { fail f"no {id}" }
+    return load(id)
+}
+
+fn maybe(id: int) -> User? {
+    if id == 1 { return none }
+    return load(id)
+}
+
+fn twice(id: int) -> User fails str {
+    let mut user = try read(id)
+    user.seen += 1
+    let other = try read(id + 1)
+    if other.id == 2 { return other }
+    return user
+}
+
+fn main() {
+    for id in 0..4 {
+        let user = id % 2 == 0 ? load(id) : load(id + 10)
+        print(user.name, user.id)
+        let found = maybe(id) else {
+            print("none")
+            continue
+        }
+        print(found.name)
+        let last = twice(id) else why {
+            print("failed:", why)
+            continue
+        }
+        print(last)
+    }
+}
+//> user 0 0
+//> user 0
+//> User(name: "user 0", id: 0, seen: 1)
+//> user 11 11
+//> none
+//> user 2 2
+//> user 2
+//> failed: no 3
+//> user 13 13
+//> user 3
+//> failed: no 3
+
+=== closed_once_and_in_order
+struct Loud {
+    name: str
+    size: usize
+
+    auto fn close(self) { print("closes", self.name) }
+}
+
+struct Two { first: Loud, second: Loud, count: int }
+
+fn make(name: &str) -> Loud { return Loud(name: str(name), size: name.len()) }
+
+fn two(n: int) -> Two { return Two(first: make(f"a{n}"), second: make(f"b{n}"), count: n) }
+
+fn longer(old: &Loud) -> Loud { return make(f"{old.name}{old.name}") }
+
+fn keep(all: &mut [Loud], one: Loud) { all.push(one) }
+
+fn pass(one: Loud) -> Loud { return one }
+
+fn main() {
+    let mut a = make("x")
+    a = longer(&a)
+    print("replaced", a.size)
+    make("nobody")
+    let _ = make("unused")
+    let mut kept: [Loud] = []
+    for i in 0..3 {
+        let one = make(f"round {i}")
+        let seen = &one
+        print("in", seen.name)
+        if i == 1 { continue }
+        keep(&mut kept, one)
+        print("kept", kept.len())
+    }
+    let parts = two(1)
+    let first = parts.first
+    print("has", first.name, parts.count)
+    let through = pass(pass(make("through")))
+    print("end", through.name)
+}
+//> closes x
+//> replaced 2
+//> closes nobody
+//> in round 0
+//> kept 1
+//> in round 1
+//> closes round 1
+//> in round 2
+//> kept 2
+//> has a1 1
+//> end through
+//> closes through
+//> closes a1
+//> closes b1
+//> closes round 0
+//> closes round 2
+//> closes unused
+//> closes xx
+
+=== closures_and_tasks
+import "std/sync"
+
+struct User { name: str, id: int, seen: int }
+
+fn load(id: int) -> User { return User(name: f"user {id}", id: id, seen: 0) }
+
+fn times(n: int, run: &mut fn(int)) { for i in 0..n { run(i) } }
+
+fn main() {
+    let mut user = load(1)
+    times(3, |i| {
+        let old = user.id
+        user = load(i + 1)
+        user.seen = old
+    })
+    print(user)
+    let make = |id: int| {
+        let mut new = load(id)
+        new.seen = user.id
+        return new
+    }
+    let made = make(4)
+    print(made)
+    let task = sync.spawn(|| load(5))
+    let other = sync.spawn(|| {
+        let mut one = load(6)
+        one.seen += made.id
+        return one
+    })
+    print(task.wait(), other.wait())
+}
+//> User(name: "user 3", id: 3, seen: 2)
+//> User(name: "user 4", id: 4, seen: 3)
+//> User(name: "user 5", id: 5, seen: 0) User(name: "user 6", id: 6, seen: 4)
+
+=== deep_calls
+struct Big { a: [int; 16], name: str, depth: int }
+
+fn deep(n: int) -> Big {
+    if n == 0 { return Big(a: [7; 16], name: "end", depth: 0) }
+    let mut big = deep(n - 1)
+    big.a[n % 16] += n
+    big.depth += 1
+    return big
+}
+
+fn main() {
+    let big = deep(5000)
+    print(big.name, big.depth, big.a[0], big.a[15])
+}
+//> end 5000 781255 780943
+
+=== a_copy_changes_while_a_pointer_leads_to_the_old_one
+fn main() {
+    let v: [int; 4] = [1, 2, 3, 4]
+    let q = &v
+    let mut w = v
+    w[1] = 99
+    print("element, by number:", q[1], w[1])
+
+    let v2: [int; 4] = [1, 2, 3, 4]
+    let q2 = &v2
+    let mut w2 = v2
+    let i = q2.len() - 2
+    w2[i] = 99
+    print("element, by variable:", q2[2], w2[2])
+
+    let v3: [int; 4] = [1, 2, 3, 4]
+    let q3 = &v3
+    let mut w3 = v3
+    w3[1] += 97
+    print("element, added:", q3[1], w3[1])
+
+    let v4: [int; 4] = [1, 2, 3, 4]
+    let q4 = &v4
+    let mut w4 = v4
+    for x in &mut w4 { *x += 1 }
+    print("loop:", q4[1], w4[1])
+
+    let v5: [[int; 2]; 2] = [[1, 2], [3, 4]]
+    let q5 = &v5
+    let mut w5 = v5
+    w5[1][0] = 99
+    print("inner:", q5[1][0], w5[1][0])
+
+    let v6: [int; 4]? = [1, 2, 3, 4]
+    let q6 = &v6
+    let mut w6 = v6
+    w6 = none
+    print("maybe:", q6.is_some(), w6.is_some())
+
+    let v7: [int; 4] = [1, 2, 3, 4]
+    let q7 = &v7
+    let mut w7 = v7
+    w7.swap(0, 3)
+    print("swap:", q7[0], w7[0])
+}
+//> element, by number: 2 99
+//> element, by variable: 3 99
+//> element, added: 2 99
+//> loop: 2 3
+//> inner: 3 99
+//> maybe: true false
+//> swap: 1 4
+
+=== each_rule_for_joining
+// Each function goes wrong if one certain rule for joining two variables is missing.
+import "std/sync"
+
+struct Loud {
+    name: str
+    auto fn close(self) { print("closes", self.name) }
+}
+
+fn four(n: int) -> [int; 4] {
+    if n > 100 { return four(n - 100) }
+    return [n, n + 1, n + 2, n + 3]
+}
+
+fn changed(xs: [int; 4], n: int) -> int {
+    let mut own = xs
+    own[0] = n
+    own[3] += own[0]
+    if n > 100 { return changed(own, n - 100) }
+    return own[3]
+}
+
+fn loud(n: int) -> Loud { return Loud(name: f"loud {n}") }
+
+fn first_is_still_read(v: [int; 4]) {
+    let mut x = v
+    x[0] = 5
+    x[2] = v[2] + 50
+    print("1", v[0], v[1], v[2], x[0], x[1], x[2])
+}
+
+fn second_is_still_read() {
+    let mut keep = four(0)
+    for i in 1..4 {
+        let next = four(i * 10)
+        print("2", keep[0], keep[3])
+        keep = next
+    }
+    print("2", keep[0], keep[3])
+}
+
+fn a_choice_while_a_pointer_leads_there(n: int) {
+    let mut a = four(1)
+    let q = &a
+    let t = n > 1 ? four(5) : four(6)
+    print("10", q[0], q[3])
+    a = t
+    print("10", a[0], a[3])
+}
+
+fn a_pointer_sees_the_argument(n: int) {
+    let v = four(n)
+    let q = &v
+    let x = changed(v, 70)
+    print("5", q[0], q[3], x)
+}
+
+fn a_pointer_sees_a_choice(n: int) {
+    let v = n > 1 ? four(5) : four(6)
+    let q = &v
+    let mut w = v
+    w[1] = 99
+    print("3", q[0], q[1], w[1])
+}
+
+fn moved_with_one_between(n: int) -> int {
+    let a = loud(1)
+    let b = loud(2)
+    let c = a
+    let d = loud(3)
+    let e = b
+    print("4", c.name, d.name, e.name)
+    return [1, 2][n]
+}
+
+fn argument_twice(n: int) {
+    let v = four(n)
+    print("6", changed(v, 1), changed(v, 2), v[0], v[3])
+    let mut w = v
+    for i in 0..3 {
+        print("6", changed(w, i), w[0], w[3])
+        w[3] += changed(w, 9)
+    }
+    print("6", w[0], w[3], v[3])
+}
+
+fn replaced_in_a_loop(n: int) {
+    let mut a = loud(10)
+    let mut b = loud(20)
+    for i in 0..3 {
+        let t = a
+        a = b
+        b = t
+        if i == n { a = loud(30 + i) }
+        print("9", a.name, b.name)
+    }
+}
+
+fn maybe_moved(n: int) -> int {
+    let a = loud(40)
+    let mut b = loud(41)
+    if n > 0 { b = a }
+    print("9", b.name)
+    return [1, 2][n * 2]
+}
+
+fn main() {
+    first_is_still_read(four(1))
+    second_is_still_read()
+    a_choice_while_a_pointer_leads_there(1)
+    a_choice_while_a_pointer_leads_there(2)
+    a_pointer_sees_the_argument(3)
+    a_pointer_sees_a_choice(1)
+    argument_twice(4)
+    replaced_in_a_loop(1)
+    print(maybe_moved(0))
+    print(moved_with_one_between(1))
+    print(sync.catch_panic(moved_with_one_between, 2) else -1)
+    print(sync.catch_panic(maybe_moved, 1) else -1)
+}
+//> 1 1 2 3 5 2 53
+//> 2 0 3
+//> 2 10 13
+//> 2 20 23
+//> 2 30 33
+//> 10 1 4
+//> 10 6 9
+//> 10 1 4
+//> 10 5 8
+//> 5 3 6 76
+//> 3 6 7 99
+//> 6 8 9 4 7
+//> 6 7 4 7
+//> 6 24 4 23
+//> 6 57 4 55
+//> 6 4 119 7
+//> 9 loud 20 loud 10
+//> closes loud 10
+//> 9 loud 31 loud 20
+//> 9 loud 20 loud 31
+//> closes loud 31
+//> closes loud 20
+//> 9 loud 41
+//> closes loud 41
+//> closes loud 40
+//> 1
+//> 4 loud 1 loud 3 loud 2
+//> closes loud 2
+//> closes loud 3
+//> closes loud 1
+//> 2
+//> 4 loud 1 loud 3 loud 2
+//> closes loud 2
+//> closes loud 3
+//> closes loud 1
+//> -1
+//> closes loud 41
+//> 9 loud 40
+//> closes loud 40
+//> -1

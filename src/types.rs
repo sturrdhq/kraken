@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -1373,8 +1374,9 @@ pub fn item_expected(value: &Expr, item: &Type) -> Type {
 }
 
 /// The type that `made` should have in `&made`, where the pointer should have the type `expected`:
-/// `[int]` for the `[]` in `count(&[])`. A place such as `&user.name` already has a type.
-pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
+/// `[int]` for the `[]` in `count(&[])`. A place such as `&user.name` already has a type. Behind the `&` of a `&fn(..)`,
+/// there is a function that is a value like any other.
+pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<Cow<'t, Type>> {
     let is_place = match &made.kind {
         ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } => true,
         ExprKind::Unary { op, .. } => *op == UnaryOp::Deref,
@@ -1385,7 +1387,12 @@ pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<&
         ty = inner;
     }
     match ty {
-        Type::Ref { inner, .. } => Some(inner),
+        Type::Ref { inner, .. } => Some(match &**inner {
+            Type::Fn(f) if f.is_closure => {
+                Cow::Owned(Type::Fn(Box::new(FnType { is_closure: false, ..(**f).clone() })))
+            }
+            inner => Cow::Borrowed(inner),
+        }),
         _ => None,
     }
 }
@@ -1588,6 +1595,8 @@ pub struct TypeRegistry {
     /// Loops, `when` bindings and `else` in generic code where the type of the item doesn't depend on
     /// a type parameter, so they work as they do in ordinary code.
     pub settled_sites: HashSet<Span>,
+    /// Every `try` and `else` in a generic function whose error is a type parameter. In a version, that can be nothing.
+    pub open_errors: HashSet<Span>,
     /// The other ones, where the item always comes as a pointer.
     pub pointer_sites: HashSet<Span>,
     /// The type of every `if`, `when` and `? :` that gives a value, and of every function value that is
@@ -1647,6 +1656,9 @@ const IN_REGISTERS: usize = 16;
 
 /// Whether a function in C gets the address for a larger result like a first argument. On ARM it has a register of its own.
 pub const RESULT_BY_ADDRESS: bool = cfg!(target_arch = "x86_64");
+/// Whether a function of the program gets the address of a value that is too large for registers. On x86-64, C copies the
+/// value onto the stack for each call. On ARM it gives an address by itself, and four `f64` go in registers.
+pub const ARGUMENT_BY_ADDRESS: bool = cfg!(target_arch = "x86_64");
 
 /// How a struct of C goes from the program to the small function that calls C, or back. In which registers it is depends
 /// on the type of each field: two `f32` can be in two of them, and an `f32` with an `i32` is in one.
@@ -3569,6 +3581,11 @@ impl TypeRegistry {
         self.functions.keys().any(named)
     }
 
+    pub fn are_in_one_file(&self, a: Span, b: Span) -> bool {
+        let file = |at: Span| self.file_starts.partition_point(|start| *start <= at.start);
+        file(a) == file(b)
+    }
+
     /// True if only the module of `owner` can use this field or method of it, and `user` is a function
     /// of another one.
     pub fn is_private(&self, user: &str, owner: &str, member: &str, is_fn: bool) -> bool {
@@ -3916,6 +3933,11 @@ impl TypeRegistry {
     /// Whether the program calls this C function itself, and gets a struct that is too large for registers.
     pub fn gives_in_memory(&self, function: &str) -> bool {
         self.calls_itself(function) && self.is_large_in_c(&self.functions[function].return_type)
+    }
+
+    /// Whether a value of this type is too large for registers. Then a copy of it goes through memory.
+    pub fn is_large(&self, ty: &Type) -> bool {
+        self.estimated_type_size(ty).is_some_and(|size| size > IN_REGISTERS)
     }
 
     /// Whether this is a struct of C that is too large for registers, apart from one with only decimal numbers on ARM.

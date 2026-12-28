@@ -415,7 +415,8 @@ fn with_errors(
         let closest = closest.filter(|_| from_fix.is_none());
         let found = closest.map(|i| advice.remove(i));
         let repairs = repair.for_error(&diag);
-        let change = change_of(&diag);
+        // A repair knows more about the program around it, and has better words.
+        let change = change_of(&diag).filter(|_| repairs.is_empty());
         let mut lint = Lint::error("error", diag);
         if let Some(found) = found {
             lint.rule = found.rule;
@@ -2700,6 +2701,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closures_refused.txt"),
             include_str!("../tests/programs/stored_closures_refused.txt"),
+            include_str!("../tests/programs/closure_errors_refused.txt"),
             include_str!("../tests/programs/list_functions_refused.txt"),
             include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
@@ -2891,6 +2893,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
@@ -3089,6 +3092,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
@@ -3657,6 +3661,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closures_refused.txt"),
             include_str!("../tests/programs/stored_closures_refused.txt"),
+            include_str!("../tests/programs/closure_errors_refused.txt"),
             include_str!("../tests/programs/list_functions_refused.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),

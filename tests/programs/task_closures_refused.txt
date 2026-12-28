@@ -659,7 +659,7 @@ fn main() {
     go(&mut n)
 }
 //> this closure can't take `*n` along
-//> make a copy first: `let own = n.copy()`
+//> make a copy first: `let own = (*n).copy()`
 
 === branches_give_other_types
 import "std/sync"

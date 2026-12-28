@@ -533,8 +533,8 @@ fn main() {
     print(apart(|i| Gaps(a: 1, b: i, c: true), |i| Gaps(a: 1, b: i, c: false)))
     print(apart(|i| Shape.Circle(i), |i| Shape.Circle(i + 1)), apart(|i| Shape.Box(i, 1), |i| Shape.Box(i, 2)))
     print(apart(|i| Shape.Text(f"{i}"), |i| Shape.Text(f"{i}!")), apart(|i| Shape.Circle(i), |i| Shape.Box(i, 0)))
-    let nothing: int? = none
-    print(apart(|_| nothing, |i| i), apart(|i| i, |_| nothing), apart(|i| [i, 1, 2], |i| [i, 1, 3]))
+    print(apart[int?](|_| none, |i| i), apart[int?](|i| i, |_| none), apart[int?](|i| i, |i| i + 1))
+    print(apart[[int; 3]](|i| [i, 1, 2], |i| [i, 1, 3]), apart[[int; 3]](|i| [i, 1, 2], |i| [i, 0, 2]))
     print(apart(|i| Deep(at: Place(x: i, y: 0), more: [none, 1, none]), |i| Deep(at: Place(x: i, y: 0), more: [none, 1, 0])))
     print(apart(|i| Deep(at: Place(x: i, y: 0), more: [none, 1, i]), |i| Deep(at: Place(x: i, y: 0), more: [none, 2, i])))
 }
@@ -545,5 +545,6 @@ fn main() {
 //> 3000 3000
 //> 3000 3000
 //> 3000 3000 3000
+//> 3000 3000
 //> 3000
 //> 3000

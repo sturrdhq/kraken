@@ -8226,6 +8226,28 @@ fn main() {
 }
 //> cannot match on `s` while it is mutably borrowed
 
+=== a_store_that_the_signature_allows_of_a_borrow_that_lives_shorter
+struct Thing { n: &u64, k: int }
+
+struct Whole { xs: [&u64], t: &Thing }
+
+fn pick(w: &mut Whole) -> &mut &Thing { return &mut w.t }
+
+fn put(to: &mut &Thing from t, t: &Thing) { *to = t }
+
+fn main() {
+    let a: u64 = 5
+    let first = Thing(n: &a, k: 1)
+    let mut w = Whole(xs: [], t: &first)
+    if a > 1 {
+        let thing = Thing(n: &a, k: 2)
+        put(pick(&mut w), &thing)
+    }
+    let d = &w
+    print(d.t.k)
+}
+//> `put` may store a shorter-lived borrow into `w`
+
 === a_key_behind_a_pointer_that_changes_before_the_map_reads_it
 fn change(key: &mut str) -> int {
     *key = f"{key.len()} is how long the old text was, which is gone now"

@@ -2,6 +2,7 @@
 
 use super::wording::short;
 use crate::ast::{TypeExpr, TypeKind};
+use crate::names::module_of;
 use crate::span::{Diagnostic, Span};
 use crate::token::TokenKind;
 use crate::types::{NoKey, Type, TypeRegistry, WhyNoKey};
@@ -14,10 +15,21 @@ const IN_SET: &str = "std/collections::Nothing";
 pub(super) fn check_map_keys(registry: &TypeRegistry, ty: &Type, written: &TypeExpr, diagnostics: &mut Vec<Diagnostic>) {
     let mut found = Vec::new();
     wrong_keys_in(registry, ty, Some(written), written.span, &mut found);
-    diagnostics.extend(found.into_iter().map(|(key, value, at)| wrong_map_key(registry, &key, Some(&value), at)));
+    diagnostics.extend(found.into_iter().map(|wrong| {
+        wrong_map_key(registry, &wrong.key, value_to_show(&wrong.value, wrong.value_at), wrong.at)
+    }));
 }
 
-fn wrong_keys_in(registry: &TypeRegistry, ty: &Type, written: Option<&TypeExpr>, at: Span, found: &mut Vec<(Type, Type, Span)>) {
+/// A map in a type whose key can't be one.
+struct WrongKey {
+    key: Type,
+    value: Type,
+    at: Span,
+    /// Where the type of the values is written, if it is.
+    value_at: Option<Span>,
+}
+
+fn wrong_keys_in(registry: &TypeRegistry, ty: &Type, written: Option<&TypeExpr>, at: Span, found: &mut Vec<WrongKey>) {
     let at = written.map_or(at, |written| written.span);
     let kind = written.map(|written| &written.kind);
     let mut go = |ty: &Type, written: Option<&TypeExpr>| wrong_keys_in(registry, ty, written, at, found);
@@ -27,7 +39,12 @@ fn wrong_keys_in(registry: &TypeRegistry, ty: &Type, written: Option<&TypeExpr>,
             go(key, parts.map(|parts| parts.0));
             go(value, parts.map(|parts| parts.1));
             if key.is_made_of_keys() && registry.no_key(key).is_some() {
-                found.push(((**key).clone(), (**value).clone(), parts.map_or(at, |parts| parts.0.span)));
+                found.push(WrongKey {
+                    key: (**key).clone(),
+                    value: (**value).clone(),
+                    at: parts.map_or(at, |parts| parts.0.span),
+                    value_at: parts.map(|parts| parts.1.span),
+                });
             }
         }
         Type::List(inner) => go(inner, if let Some(TypeKind::List(inner)) = kind { Some(inner) } else { None }),
@@ -46,10 +63,10 @@ fn wrong_keys_in(registry: &TypeRegistry, ty: &Type, written: Option<&TypeExpr>,
 /// The mistake of a map with keys of the type `ty`. `value` is what the map keeps for each of them, where that is known.
 pub(super) fn wrong_map_key(registry: &TypeRegistry, ty: &Type, value: Option<&Type>, span: Span) -> Diagnostic {
     let is_set = matches!(value, Some(Type::Struct(name)) if name == IN_SET);
-    // A type that is written without its module is from this one, so its fields can be used here.
-    let is_from_here = is_set || matches!(ty, Type::Struct(name) if short(name).len() == span.end - span.start);
+    // The place of a set is in the library.
+    let at = if is_set { Span::default() } else { span };
     let found = registry.no_key(ty).unwrap_or(NoKey { ty: ty.clone(), why: WhyNoKey::Kind, fields: Vec::new() });
-    let instead = key_instead(registry, ty, found.why, is_from_here);
+    let instead = key_instead(registry, ty, found.why, at);
     let (what, place) = if is_set { ("in a set", "value") } else { ("as a map key", "key") };
     let help = instead.map(|Instead { what, key, code }| {
         let form = match value {
@@ -67,6 +84,15 @@ pub(super) fn wrong_map_key(registry: &TypeRegistry, ty: &Type, value: Option<&T
         error = error.with_label(last.at, format!("`{}` {is} a `{}`", way.join("."), last.ty));
     }
     error.with_note(why_no_key(&found)).with_some_help(help)
+}
+
+/// The type of the values of a map for the help above, or None if it can't be repeated: another module can have another name for
+/// it here. `written` is where it is written.
+pub(super) fn value_to_show(ty: &Type, written: Option<Span>) -> Option<&Type> {
+    let text = ty.to_string();
+    let is_same = |written: Span| !written.is_hidden() && written.end - written.start == text.replace("::", ".").len();
+    let is_set = matches!(ty, Type::Struct(name) if name == IN_SET);
+    (is_set || !text.contains("::") || written.is_some_and(is_same)).then_some(ty)
 }
 
 /// What can be the key instead.
@@ -98,8 +124,9 @@ fn why_no_key(found: &NoKey) -> String {
     }
 }
 
-/// What can be the key instead of a value of the type `ty`. `is_from_here` is true if that can be a field without `pub`.
-fn key_instead(registry: &TypeRegistry, ty: &Type, why: WhyNoKey, is_from_here: bool) -> Option<Instead> {
+/// What can be the key instead of a value of the type `ty`. That can only be a field without `pub` in the file of the type itself.
+/// `at` is where the key is written.
+fn key_instead(registry: &TypeRegistry, ty: &Type, why: WhyNoKey, at: Span) -> Option<Instead> {
     let instead = |what: &str, key: &str, code: Option<&str>| {
         Some(Instead { what: what.to_string(), key: key.to_string(), code: code.map(str::to_string) })
     };
@@ -111,7 +138,9 @@ fn key_instead(registry: &TypeRegistry, ty: &Type, why: WhyNoKey, is_from_here: 
             let field = registry.structs.get(name).and_then(|def| {
                 let is_only = def.fields.len() == 1;
                 let fits = |(field, ty, _): &&(String, Type, Span)| {
-                    let is_private = !is_from_here && registry.private.contains_key(&format!("{}.{field}", registry.declared_name(name)));
+                    let declared = registry.declared_name(name);
+                    let place = registry.private.get(&format!("{declared}.{field}"));
+                    let is_private = place.is_some_and(|place| !module_of(declared).is_empty() && !registry.are_in_one_file(*place, at));
                     (is_only || field == "id") && is_key(ty) && !is_private
                 };
                 def.fields.iter().find(fits)
@@ -136,7 +165,7 @@ fn key_instead(registry: &TypeRegistry, ty: &Type, why: WhyNoKey, is_from_here: 
         Type::Map(..) => instead("a name or a number for each map", "str", None),
         Type::Fn(_) => instead("a name for each function", "str", None),
         Type::Ref { inner, .. } if is_key(inner) => instead("the value itself", &inner.to_string(), None),
-        Type::Ref { inner, .. } | Type::Optional(inner) => key_instead(registry, inner, why, is_from_here),
+        Type::Ref { inner, .. } | Type::Optional(inner) => key_instead(registry, inner, why, at),
         _ => None,
     }
 }
@@ -166,12 +195,17 @@ fn says_everything(registry: &TypeRegistry, ty: &Type, depth: usize) -> bool {
 
 /// A name for a variable with a value of this type: `http_user` for `HttpUser`.
 fn variable_for(name: &str) -> String {
+    let name = name.split('[').next().unwrap_or(name);
     let mut out = String::new();
-    for c in name.chars() {
-        if c.is_ascii_uppercase() && out.ends_with(|before: char| before.is_ascii_lowercase()) {
+    let mut before = '_';
+    for (i, c) in name.char_indices() {
+        // `HTTPUser` has two words, too.
+        let starts_word = !before.is_ascii_uppercase() || name[i + c.len_utf8()..].starts_with(|next: char| next.is_ascii_lowercase());
+        if c.is_ascii_uppercase() && before != '_' && starts_word {
             out.push('_');
         }
         out.push(c.to_ascii_lowercase());
+        before = c;
     }
     let is_word = TokenKind::keyword(&out).is_some();
     if is_word || out.is_empty() { "it".to_string() } else { out }

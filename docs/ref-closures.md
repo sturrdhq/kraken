@@ -174,6 +174,32 @@ fn main() {
 //> `x` is not a number
 ```
 
+A function can also take closures of every kind, and pass on whatever error they have. `R` stands for the result and `E` for the error:
+
+```kraken
+fn twice[R, E](f: &fn() -> R fails E) -> R from f fails E from f {
+    try f()
+    return try f()
+}
+
+fn number(text: &str) -> int fails str {
+    return text.parse_int() else { fail f"`{text}` is not a number" }
+}
+
+fn main() {
+    print(twice(|| 5))
+    twice(|| print("hi"))
+    let n = twice(|| try number("x")) else err { print(err); return }
+    print(n)
+}
+//> 5
+//> hi
+//> hi
+//> `x` is not a number
+```
+
+If the closure can't fail, the call can't fail either, so `twice(|| 5)` needs no `else`. If it gives nothing, the call gives nothing. The locks of a [`Mutex`](std-sync.md#change-a-value-from-several-tasks) and [`catch_panic`](ref-panics.md#go-on-after-a-panic) work like this too.
+
 ## Cost
 
 - **Used during a call:** nothing is copied and no memory is needed. The compiler writes a version of the function for each closure, so it is mostly as fast as a loop written by hand.
