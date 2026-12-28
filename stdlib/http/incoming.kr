@@ -107,7 +107,7 @@ pub struct Incoming {
         while is_there {
             is_there = (try self.read(&mut bytes, 65536)) > 0
             // Opening the file takes time, so this waits for some more.
-            if is_there && bytes.len() < 262144 { continue }
+            if is_there && bytes.len() < 1048576 { continue }
             total += bytes.len()
             try self.check_size(total)
             fs.append_bytes(part, &bytes) else err { fail CallError.NotSaved(str(path), err) }
