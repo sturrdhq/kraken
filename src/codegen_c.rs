@@ -338,8 +338,11 @@ pub(crate) fn cached_sqlite_object(
 pub(crate) fn c_flags(werror: bool) -> Vec<&'static str> {
     // `-ffp-contract=off`: by default, clang makes one instruction out of `a * b + c` on ARM and rounds only
     // once. That gives another number than on x86-64, and than in Rust.
-    // `-fno-strict-float-cast-overflow`: see `KR_FLOAT_TO` in runtime.rs.
-    let mut flags = vec!["-std=c11", "-fwrapv", "-ffp-contract=off", "-fno-strict-float-cast-overflow", "-DKR_CASTS_FIT"];
+    let mut flags = vec!["-std=c11", "-fwrapv", "-ffp-contract=off"];
+    // See `KR_FLOAT_TO` in runtime.rs. On x86-64, a loop over a list would take up to three times as long with it.
+    if cfg!(target_arch = "aarch64") {
+        flags.extend(["-fno-strict-float-cast-overflow", "-DKR_CASTS_FIT"]);
+    }
     flags.extend(["-Wall", "-Wextra"]);
     flags.extend_from_slice(if werror {
         &["-Werror"]
@@ -8466,9 +8469,7 @@ impl<'a> CGenerator<'a> {
                     if it.bits() == 128 {
                         writeln!(self.out, "    v{dst} = kr_f64_to_{name}((double){v});").unwrap();
                     } else {
-                        let is_plain = it.is_signed() && (it.bits() == 64 || *src_ty == Type::Float(FloatType::F64));
-                        let checked = if is_plain { "" } else { "_CHECKED" };
-                        writeln!(self.out, "    v{dst} = KR_FLOAT_TO{checked}({name}, {ct}, {v});").unwrap();
+                        writeln!(self.out, "    v{dst} = KR_FLOAT_TO({name}, {ct}, {v});").unwrap();
                     }
                 } else {
                     let ct = self.c_type(to);
