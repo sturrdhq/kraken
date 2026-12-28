@@ -11662,6 +11662,16 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     return _res;",
                 p(0)
             ),
+            "std/net::TcpStream.clone_handle" => format!(
+                "\
+    {ret_ct} _out;
+    _out.f_fd = kr_net_share((int)v{0}->f_fd);
+    _out.f_peer_ip = kr_str_clone(v{0}->f_peer_ip);
+    _out.f_peer_port = v{0}->f_peer_port;
+    return _out;",
+                p(0)
+            ),
+            "std/net::TcpStream.shutdown" => format!("    kr_net_end((int)v{}->f_fd);", p(0)),
             "std/net::TcpStream.close_now" | "std/net::UnixStream.close_now" => format!(
                 "\
     if (v{0}->f_fd >= 0) {{
@@ -12859,6 +12869,10 @@ fn std_tls_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<
         "TlsStream.shutdown_write" => {
             fallible_unit(ret_ct, &format!("{closed} ? EBADF : kr_tls_end_writing({}, v{})", own("KrTls"), p(1)))
         }
+        "TlsStream.wait" => {
+            fallible_unit(ret_ct, &format!("{closed} ? EBADF : kr_tls_wait_to_read({}, v{})", own("KrTls"), p(1)))
+        }
+        "TlsStream.shutdown" => format!("    if (!({closed})) kr_tls_end_all({});", own("KrTls")),
         "TlsStream.clone_handle" => {
             another("KrTls", "kr_tls_share")
                 + &format!(
