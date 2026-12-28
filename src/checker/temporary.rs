@@ -72,7 +72,7 @@ impl<'a> FnChecker<'a> {
         };
         // A pointer into the value can't go back to the caller if the function has the value.
         let gives = [Some(&sig.return_type), sig.error_type.as_ref()].into_iter().flatten();
-        if gives.into_iter().any(|ty| self.registry.contains_borrow(ty)) || new.is_part() {
+        if gives.into_iter().any(|ty| self.contains_borrow(ty)) || new.is_part() {
             return;
         }
         if let Some(found) = self.diagnostics.last_mut()
@@ -127,7 +127,7 @@ impl<'a> FnChecker<'a> {
         let (ty, _) = self.type_of(expr);
         let ty = if let Type::Optional(inner) = &ty { inner } else { &ty };
         let is_new = !matches!(ty, Type::Ref { .. } | Type::StrView | Type::Error);
-        if is_new && !self.registry.contains_borrow(ty) {
+        if is_new && !self.contains_borrow(ty) {
             return Some(expr);
         }
         self.temporary_in(expr).or(is_new.then_some(expr))

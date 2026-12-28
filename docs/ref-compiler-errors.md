@@ -3225,7 +3225,7 @@ Mistakes in [`kraken.toml`](tool-project.md).
 | `invalid-version` | ``invalid package version `1`: expected `major.minor.patch` `` | Write three numbers, such as `0.1.0` |
 | `entry-file` | ``entry file `start.kr` does not exist`` | Name a `.kr` file inside the project |
 | `wrong-value` | `` `link` needs only the name of a library`` | Write `"z"`, and not `"libz.so"` |
-| `needs-newer-kraken` | ``the library `colors` needs Kraken 0.6, and this is Kraken 0.5.1`` | Install a newer Kraken |
+| `needs-newer-kraken` | ``the library `colors` needs Kraken 0.7, and this is Kraken 0.6.0`` | Install a newer Kraken |
 | `only-on-a-mac` | `` `mac/looks.m` is Objective-C, which can only be built on a Mac`` | Build it there. `kraken check` works everywhere |
 
 And with [libraries](libraries.md):

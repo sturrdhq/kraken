@@ -2612,15 +2612,16 @@ impl<'a> CGenerator<'a> {
     }
 
     /// For the function that makes more room in a `Deque`, which is needed so rarely. With its code inside, `push_back` is so
-    /// large that clang makes a call out of it, and that takes more time than adding a value. Also for the function that makes
-    /// the text of an error for a `try`: without it, every `try` would have a copy.
+    /// large that clang makes a call out of it, and that takes more time than adding a value. The same goes for the way to
+    /// the next node of a `BTreeMap`, which would be a part of `next`. Also for the function that makes the text of an error
+    /// for a `try`: without it, every `try` would have a copy.
     fn never_inline(&self, name: &str) -> &'static str {
         // Without this, it would depend on the cuts between the parts whether each point of the curve gets a copy of it.
         if self.sharded && name == "std/crypto::fe_times" {
             return "KR_NOINLINE ";
         }
         match self.registry.written_from.get(name).map(String::as_str) {
-            Some("std/collections::double") => "KR_NOINLINE KR_COLD ",
+            Some("std/collections::double" | "std/collections::next_above") => "KR_NOINLINE KR_COLD ",
             Some(TEXT_OF) => "KR_NOINLINE ",
             _ => "",
         }
@@ -2630,6 +2631,14 @@ impl<'a> CGenerator<'a> {
     /// did that must not be gone.
     fn keeps_caller(&self, f: &IrFunction) -> &'static str {
         if f.starts_task() || crate::crashes::is_in_c(self.registry, &f.name) { "KR_KEEPS_CALLER " } else { "" }
+    }
+
+    /// Writes the function in `btree.kr` that says if a key is a text. Kraken has no way to ask that about a `K`.
+    fn emit_is_text(&mut self, f: &IrFunction) {
+        let (key, _, ty) = &f.params[0];
+        // In several lines, or the other parts of a large program would get no copy of it.
+        let is_text = ty.behind_pointers().is_text();
+        writeln!(self.out, "{} {{\n    (void)v{key};\n    return {is_text};\n}}\n", self.fn_sig_string(f)).unwrap();
     }
 
     /// Writes one of the functions in `deque.kr` that use the field of a slot, if this slot is only a `T` in C.
@@ -11586,7 +11595,11 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     /// task, the result goes into a block that the task and whoever waits for it share.
     fn emit_start(&mut self, f: &IrFunction, start: &IrStart) {
         let cname = c_fn_name(&f.name);
-        let kr_spawn = if start.way == IrWay::Thread { "kr_spawn_os" } else { "kr_spawn" };
+        let (kr_spawn, and_join) = match (start.way == IrWay::Thread, f.return_type == Type::Void) {
+            (true, _) => ("kr_spawn_os", ""),
+            (false, true) => ("kr_spawn", ""),
+            (false, false) => ("kr_spawn_join", ", &a.join->join.state"),
+        };
         let mut fields: Vec<String> =
             f.params.iter().enumerate().map(|(i, (_, _, ty))| format!("{} a{i};", self.c_type(ty))).collect();
         let call = self.call_in_start(f, "a.");
@@ -11630,7 +11643,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
 {runs}}}
 {sig} {{
     _KrStart_{cname} a = {{ {} }};
-    {kr_spawn}(_kr_run_{cname}, &a, sizeof(a));
+    {kr_spawn}(_kr_run_{cname}, &a, sizeof(a){and_join});
 {gives}}}\n",
             fields.join(" "),
             values.join(", "),
@@ -11858,6 +11871,10 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             writeln!(self.out, "{} {{ {call}({}); }}\n", self.fn_sig_string(f), values.join(", ")).unwrap();
             return true;
         }
+        if template == "std/collections::is_text" {
+            self.emit_is_text(f);
+            return true;
+        }
         if let Some(name) = template.strip_prefix("std/collections::") {
             let name = name.to_string();
             return self.emit_slot_fn(f, &name);
@@ -11954,7 +11971,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         if matches!(template, "std/sync::spawn" | "std/sync::spawn_os") {
             let elem_ty = self.sync_owner_elem_type(f, true).expect("the result of a task");
             let (cname, m) = (c_fn_name(&f.name), self.mangle(&elem_ty));
-            let kr_spawn = if template == "std/sync::spawn" { "kr_spawn" } else { "kr_spawn_os" };
+            let (kr_spawn, and_join) =
+                if template == "std/sync::spawn" { ("kr_spawn_join", ", &a.join->join.state") } else { ("kr_spawn_os", "") };
             let fn_ct = self.c_type(&f.params[0].2);
             let result = if elem_ty == Type::Void { "" } else { "a.join->result = " };
             let call = self.call_of_value(&f.params[0].2, "a.fn", &[], result);
@@ -11979,7 +11997,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
 }}
 {} {{
     _KrSpawnArgs_{cname} a = {{ (KrTaskOf_{m}*)kr_join_new(sizeof(KrTaskOf_{m})), v{} }};
-    {kr_spawn}(_kr_spawn_tramp_{cname}, &a, sizeof(a));
+    {kr_spawn}(_kr_spawn_tramp_{cname}, &a, sizeof(a){and_join});
     return ({ret_ct}){{ .f_raw = (size_t)(uintptr_t)a.join }};
 }}\n",
                 drop_result.unwrap_or_default(),
