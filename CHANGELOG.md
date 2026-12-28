@@ -8,6 +8,9 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- A program that knows the types of `std/tls` but never makes a connection, a server or a list of certificates no longer has the library for TLS in it.
+- The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
+
 ## 0.4.0
 
 ### Libraries

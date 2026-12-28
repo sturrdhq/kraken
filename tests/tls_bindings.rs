@@ -526,3 +526,104 @@ fn only_programs_with_tls_have_it() {
     ));
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The library for TLS has 2 MB. A program only gets it if it can make a connection, a list of certificates or a server.
+/// Knowing the types isn't enough, also if it could close or read a connection that is never there.
+#[test]
+fn only_programs_with_tls_have_the_library() {
+    let dir = temp_dir("library");
+    let without = r#"
+import { TcpListener, TcpStream, WakeReason } from "std/net"
+import "std/sync"
+import { TlsServer, TlsStream, Trust } from "std/tls"
+
+enum Wire {
+    Plain(TcpStream)
+    Secure(TlsStream)
+}
+
+struct Connection {
+    wire: Wire
+
+    fn send(&mut self, text: &str) fails str {
+        when &mut self.wire {
+            Plain(stream) { try stream.write_str(text, 1000) }
+            Secure(stream) { try stream.write_str(text, 1000) }
+        }
+    }
+
+    fn wait(self) fails str {
+        when self.wire {
+            Plain(stream) { try stream.park(10, plain_again) }
+            Secure(stream) { try stream.park(10, secure_again) }
+        }
+    }
+}
+
+/// A function of this program, also if it belongs to a type of the library.
+trait Named {
+    fn name() -> str
+}
+
+impl Named for TlsStream {
+    fn name() -> str { return "a stream" }
+}
+
+struct Pool { all: [TlsStream], by_name: [str: TlsStream], trust: Trust?, server: TlsServer? }
+
+fn plain_again(stream: TcpStream, _reason: WakeReason) { print("again") }
+
+fn secure_again(stream: TlsStream, _reason: WakeReason) { print(stream.protocol()) }
+
+fn serve(server: &TlsServer, stream: TcpStream) -> TlsStream fails str {
+    return try server.clone_handle().accept(stream, 1000)
+}
+
+fn main() fails str {
+    let pool = Pool(all: [], by_name: [:], trust: none, server: none)
+    print(pool.all.len(), pool.by_name.len(), pool.trust.is_some())
+    let listener = try TcpListener.bind("127.0.0.1", 0)
+    let _client = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
+    let stream = try listener.accept(1000)
+    if let server = pool.server {
+        let _stream = try serve(server, stream)
+        return
+    }
+    print(TlsStream.name())
+    let mut connection = Connection(wire: Wire.Plain(stream))
+    try connection.send("hi")
+    try connection.wait()
+    let _done = sync.wait_all(10000)
+}
+"#;
+    let with = [
+        // The certificate is written by hand, so `new` is the first function of `std/tls`.
+        ("server", "TlsServer.new(&[TlsCert(chain: str(\"x\"), key: str(\"x\"))], \"\")", "The text is not a valid certificate\n"),
+        ("trust", "Trust.from_pem(\"x\")", "The text is not a valid certificate\n"),
+        ("client", "[TlsStream.connect][0](\"127.0.0.1\", 1, 1000)", "Connection refused\n"),
+    ];
+    let with = with.map(|(name, call, said)| {
+        let import = "import { TlsCert, TlsServer, TlsStream, Trust } from \"std/tls\"";
+        (name, format!("{import}\n\nfn main() {{\n    let _made = {call} else err {{ print(err); return }}\n}}\n"), said, true)
+    });
+    // The compiler builds a large program in several parts.
+    let many: String = (0..70).map(|i| format!("fn f{i}(n: int) -> int {{\n    return n * {i}\n}}\n")).collect();
+    let calls: String = (0..70).map(|i| format!("    sum += f{i}(1)\n")).collect();
+    let main = format!("{many}\nfn main() fails str {{\n    let mut sum = 0\n{calls}    assert(sum == 2415)\n");
+    let large = without.replace("fn main() fails str {\n", &main);
+    assert_ne!(large, without);
+    let without = [("types", without), ("large", &large)].map(|(name, src)| (name, src.to_string(), "0 0 false\na stream\nagain\n", false));
+    for (name, src, said, has_library) in with.into_iter().chain(without) {
+        for mode in ["--debug", "--release"] {
+            let built = kraken(&["build", mode, "main.kr", "-o", name], &src, &dir);
+            assert!(built.status.success(), "{name}: {}", String::from_utf8_lossy(&built.stderr));
+            let program = fs::read(dir.join(name)).unwrap();
+            // A message that only this library has.
+            let is_there = program.windows(7).any(|text| text == b"AWS-LC ");
+            assert_eq!(is_there, has_library, "{name} {mode}: {} bytes", program.len());
+            let out = Command::new(dir.join(name)).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), said, "{name} {mode}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
