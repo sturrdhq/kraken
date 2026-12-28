@@ -209,3 +209,13 @@ fn f(b: &[u8], other: &[int]) {
     print(b.index_of(other))
 }
 //> type mismatch: expected `&[u8]`, found `&[i64]`
+=== formatted text as bytes
+fn f(out: &mut [u8], n: int) {
+    out.extend(f"{n}\r\n")
+}
+//> type mismatch: expected `&[u8]`, found `str`
+=== an optional compared with a text in quotes
+fn f(b: &[u8]?) {
+    print(b == "GET")
+}
+//> cannot compare `&[u8]?` and `&[u8]` with `==`

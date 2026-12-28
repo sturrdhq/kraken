@@ -192,7 +192,7 @@ impl Expr {
         let is_simple = matches!(
             self.kind,
             ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Call { .. }
-                | ExprKind::Literal(_) | ExprKind::List(_)
+                | ExprKind::Literal(_) | ExprKind::List(_) | ExprKind::Format(_)
         );
         if is_simple { text } else { format!("({text})") }
     }
