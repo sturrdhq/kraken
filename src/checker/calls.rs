@@ -1426,7 +1426,8 @@ impl<'a> FnChecker<'a> {
                 // The same is true for the lock that comes with a `&mut`.
                 let can_change = borrow.mutable && fits.clone().any(|leaf| !leaf.is_shared);
                 let is_mut = can_change && borrow.points_at_target();
-                let is_view = !can_change || is_lent || fits.any(|leaf| leaf.is_shared);
+                let has_view = is_lent || fits.any(|leaf| leaf.is_shared);
+                let is_view = !can_change || has_view;
                 let kept_by = is_new.then_some(b.target);
                 let is_mut = is_new && is_mut;
                 if is_new {
@@ -1448,9 +1449,10 @@ impl<'a> FnChecker<'a> {
                         seen.kept_by = seen.kept_by.or(kept_by);
                         seen.is_mut |= is_mut;
                         seen.is_view |= is_view;
+                        seen.has_view |= has_view;
                         seen.is_new |= is_new;
                     }
-                    None => out.push(Reached { borrow, kept_by, is_mut, is_view, depth, is_new }),
+                    None => out.push(Reached { borrow, kept_by, is_mut, is_view, has_view, depth, is_new }),
                 }
             }
         }
@@ -1737,7 +1739,7 @@ impl<'a> FnChecker<'a> {
             // call that got a `&mut` and gave a `&` back is mutable too. What goes through that `&` only has to keep the
             // way as it is.
             let may_go_through = *is_direct || !borrow.mutable || keeps_mut;
-            let with_lock = may_go_through || reached.is_view;
+            let with_lock = may_go_through || reached.has_view;
             // A lock on the way to the data holds nothing that has to live long enough: that data has a borrow of its own.
             let only_lock = !holders.iter().any(|holder| self.could_hold(holder, borrow));
             let entry = if only_lock {
@@ -1773,7 +1775,7 @@ impl<'a> FnChecker<'a> {
             for behind in movable.iter_mut().filter(|r| r.kept_by.is_some()) {
                 mark_two_pointers(&mut behind.borrow, &mut borrow);
             }
-            movable.push(Reached { borrow, kept_by: None, is_mut: false, is_view: true, depth, is_new: true });
+            movable.push(Reached { borrow, kept_by: None, is_mut: false, is_view: true, has_view: true, depth, is_new: true });
         }
         let is_direct = |b: &BorrowEntry| direct.iter().any(|own| same_borrow_entry(own, b));
         let are_direct: Vec<bool> = movable.iter().map(|r| is_direct(&r.borrow)).collect();
