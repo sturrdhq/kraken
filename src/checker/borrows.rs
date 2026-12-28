@@ -1589,7 +1589,10 @@ fn action_words(action: &str, label: &str) -> (&'static str, String) {
         "mutate" => ("modified here", "modifying"),
         // `push into` is the method `push`, and `reserve room in` is `reserve`.
         _ => {
-            let method = action.split(' ').next().unwrap_or(action);
+            let method = match action {
+                "remove a range from" => "remove_range",
+                _ => action.split(' ').next().unwrap_or(action),
+            };
             return ("modified here", format!("calling `{label}.{method}`"));
         }
     };

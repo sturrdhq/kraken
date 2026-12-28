@@ -35,6 +35,53 @@ fn main() fails str {
 - Sockets [close by themselves](ref-closing.md).
 - In a [task](concurrency.md), waiting only stops that task.
 
+## Read and write at the same time
+
+`clone_handle` gives another task a handle for the same connection. So one can wait for what arrives while the other one writes:
+
+```kraken
+import "std/net"
+import "std/sync"
+
+fn echo(listener: net.TcpListener) {
+    let mut stream = listener.accept(5000) else _ { return }
+    while true {
+        let mut bytes: [u8] = []
+        let size = stream.read(&mut bytes, 1024, 5000) else _ { return }
+        if size == 0 { return }
+        stream.write_all(&bytes, 5000) else _ { return }
+    }
+}
+
+fn read_all(stream: net.TcpStream) -> str {
+    let mut stream = stream
+    let mut bytes: [u8] = []
+    while true {
+        let size = stream.read(&mut bytes, 1024, 5000) else _ { break }
+        if size == 0 { break }
+    }
+    return str.from_utf8(bytes) else _ { return str("") }
+}
+
+fn main() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    let port = listener.port()
+    sync.spawn(|| echo(listener))
+
+    let mut stream = try net.TcpStream.connect("127.0.0.1", port, 5000)
+    let reader = stream.clone_handle()
+    let answer = sync.spawn(|| read_all(reader))
+    for word in ["one ", "two ", "three"] { try stream.write_str(word, 5000) }
+    try stream.shutdown_write()
+    print(answer.wait())
+}
+//> one two three
+```
+
+- **Any number of tasks can write.** What one `write_all` sends stays together, and the next one waits for it.
+- **Only one should read,** because whoever reads first gets the next bytes.
+- **The connection closes** with its last handle. [`shutdown`](#tcpstreamshutdown) ends it at once for all of them.
+
 ## Stop cleanly
 
 [`stop_on_signals`](#stop_on_signals) lets a server finish after Ctrl+C: every waiting `accept` ends with an error, and [`stopping`](#stopping) is `true`.
@@ -51,6 +98,7 @@ Everything in `std/net`:
 | [`TcpListener`](#tcplistener) | A listening TCP socket. |
 | [`WakeReason`](#wakereason) | Why a parked connection resumed. |
 | [`TcpStream`](#tcpstream) | A connected TCP stream. |
+| [`Sending`](#sending) | What a connection still has to send, from `TcpStream.sending`. |
 | [`UnixListener`](#unixlistener) | A listening Unix domain socket for local inter-process connections. |
 | [`UnixStream`](#unixstream) | A connected Unix domain stream socket. |
 | [`Datagram`](#datagram) | A received UDP datagram and the address of its sender. |
@@ -145,7 +193,7 @@ Why a parked connection resumed.
 | `Ready` | Data arrived, the peer closed the connection, or an error is ready to read. After `park_writing_with`, there is room to write, or an error that `write_some` returns. |
 | `TimedOut` | None of this happened before `timeout_ms` elapsed. |
 | `Stopped` | Graceful shutdown was requested via `stop()` or `stop_on_signals()`. |
-| `Closed` | The socket was closed before any event arrived. |
+| `Closed` | The socket was closed before any event arrived, or the system had no room to wait for one, such as with too many open files. Either way, let go of the connection. |
 
 ## TcpStream
 
@@ -231,6 +279,14 @@ after these.
 It also fails while another handle writes, with the error `Another handle is writing`. That sends nothing, and the
 connection is still good. After any other error it is of no more use.
 
+### TcpStream.sending
+
+```api
+fn sending(&self) -> Sending
+```
+
+Tells how much of what was sent hasn't arrived yet, also later, while the stream is parked.
+
 ### TcpStream.shutdown_write
 
 ```api
@@ -243,24 +299,51 @@ If another task is writing on a cloned handle, waits for that write to finish.
 ### TcpStream.park
 
 ```api
-fn park(self, timeout_ms: int, handler: fn(TcpStream, WakeReason)) fails str
+fn park(self, timeout_ms: int, handler: fn(TcpStream, WakeReason))
 ```
 
 Parks an idle connection without holding a task stack while waiting.
 Process any data already read before calling this; the runtime only watches for unread data.
-Moves `self` into the runtime; if `park` succeeds, `handler(stream, reason)` runs exactly once
-in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+Moves `self` into the runtime, and `handler(stream, reason)` runs exactly once in a new task
+(`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
 
 ### TcpStream.park_with
 
 ```api
-fn park_with[A](self, timeout_ms: int, state: A, handler: fn(TcpStream, A, WakeReason)) fails str
+fn park_with[A](self, timeout_ms: int, state: A, handler: fn(TcpStream, A, WakeReason))
 ```
 
 Parks an idle connection with one extra owned value `state` (which cannot contain borrows).
 Process any data already read before calling this; the runtime only watches for unread data.
-Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
-runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+Moves `self` and `state` into the runtime, and `handler(stream, state, reason)` runs exactly once
+in a new task (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+
+### TcpStream.park_writing_with
+
+```api
+fn park_writing_with[A](self, timeout_ms: int, state: A, handler: fn(TcpStream, A, WakeReason))
+```
+
+Parks a connection until there is room to write, without holding a task stack while waiting. Use it when
+`write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime, and
+`handler(stream, state, reason)` runs exactly once in a new task (`sync.wait_all` waits for it). Pass a negative
+`timeout_ms` for no limit.
+
+The system only reports room after the other side has read a lot. So after `TimedOut`, try `write_some` once
+more before you give up.
+
+After `stop()` it always resumes at once with `Stopped`, so send the rest with `write_parts` and a short limit
+then, instead of parking again.
+
+### TcpStream.clone_handle
+
+```api
+fn clone_handle(&self) -> TcpStream
+```
+
+Returns another handle to the same TCP connection so one task can read while others write. Two that write at
+once wait for each other. Only one of them should read, because whoever reads first gets the next bytes.
+The connection stays open until the last handle is closed. `shutdown` ends it for all of them.
 
 ### TcpStream.shutdown
 
@@ -291,6 +374,24 @@ auto fn close(self)
 ```
 
 Releases this handle (also runs automatically at end of scope). The last one closes the connection.
+
+## Sending
+
+```api
+struct Sending
+```
+
+What a connection still has to send, from `TcpStream.sending`. It doesn't keep the connection open, and is of no use
+after it has been closed.
+
+### Sending.unconfirmed
+
+```api
+fn unconfirmed(&self) -> usize?
+```
+
+How many bytes the other side hasn't confirmed yet, or `none` if the system can't tell. If nothing is being sent and
+this gets smaller, the other side reads. The system knows that much sooner than there is room to write again.
 
 ## UnixListener
 
@@ -396,24 +497,40 @@ Half-closes the write side of the connection (reading still works).
 ### UnixStream.park
 
 ```api
-fn park(self, timeout_ms: int, handler: fn(UnixStream, WakeReason)) fails str
+fn park(self, timeout_ms: int, handler: fn(UnixStream, WakeReason))
 ```
 
 Parks an idle connection without holding a task stack while waiting.
 Process any data already read before calling this; the runtime only watches for unread data.
-Moves `self` into the runtime; if `park` succeeds, `handler(stream, reason)` runs exactly once
-in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+Moves `self` into the runtime, and `handler(stream, reason)` runs exactly once in a new task
+(`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
 
 ### UnixStream.park_with
 
 ```api
-fn park_with[A](self, timeout_ms: int, state: A, handler: fn(UnixStream, A, WakeReason)) fails str
+fn park_with[A](self, timeout_ms: int, state: A, handler: fn(UnixStream, A, WakeReason))
 ```
 
 Parks an idle connection with one extra owned value `state` (which cannot contain borrows).
 Process any data already read before calling this; the runtime only watches for unread data.
-Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
-runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+Moves `self` and `state` into the runtime, and `handler(stream, state, reason)` runs exactly once
+in a new task (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+
+### UnixStream.close_now
+
+```api
+fn close_now(&mut self, timeout_ms: int)
+```
+
+Drains and closes the connection immediately, waiting up to `timeout_ms`.
+
+### UnixStream.close
+
+```api
+auto fn close(self)
+```
+
+Closes the connection and frees its resources (also runs automatically at end of scope).
 
 ## Datagram
 

@@ -276,6 +276,14 @@ fn fe_mul_a24(a: &[u64; 5]) -> [u64; 5] {
     return [r0, r1, r2, r3, r4]
 }
 
+// `fe_mul` and `fe_sq` multiply limbs by 19 and 38 in 64 bits, because that is one multiplication instead of two. It
+// always fits:
+// - `fe_mul`, `fe_sq`, `fe_mul_a24` and `fe_reduce` give limbs of at most 2^51 + 855, and the constants are below 2^51.
+//   The last carry of `fe_mul` is the largest: less than 2^57, times 19, so at most 855 more in the second limb.
+// - `fe_add` doesn't carry, but at most three such limbs are added before the next multiplication: `z + z + c` in
+//   `ge_madd`. So a limb that is multiplied is at most 3 * (2^51 + 855), which is less than 2^53.
+// - 38 times that is less than 2^58. The sums of five products are less than 2^112 and fit into 128 bits.
+// Whoever adds more limbs before a multiplication has to check this again. `tests/crypto_limbs.rs` tries the largest.
 fn fe_mul(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
     let a0 = a[0] as u128
     let a1 = a[1] as u128
@@ -289,10 +297,10 @@ fn fe_mul(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
     let b3 = b[3] as u128
     let b4 = b[4] as u128
 
-    let b1_19 = b1.wrapping_mul(19)
-    let b2_19 = b2.wrapping_mul(19)
-    let b3_19 = b3.wrapping_mul(19)
-    let b4_19 = b4.wrapping_mul(19)
+    let b1_19 = (b[1] * 19) as u128
+    let b2_19 = (b[2] * 19) as u128
+    let b3_19 = (b[3] * 19) as u128
+    let b4_19 = (b[4] * 19) as u128
 
     let t0 = a0
         .wrapping_mul(b0)
@@ -348,13 +356,13 @@ fn fe_sq(a: &[u64; 5]) -> [u64; 5] {
     let a3 = a[3] as u128
     let a4 = a[4] as u128
 
-    let a0_2 = a0.wrapping_mul(2)
-    let a1_2 = a1.wrapping_mul(2)
-    let a1_38 = a1.wrapping_mul(38)
-    let a2_38 = a2.wrapping_mul(38)
-    let a3_19 = a3.wrapping_mul(19)
-    let a3_38 = a3.wrapping_mul(38)
-    let a4_19 = a4.wrapping_mul(19)
+    let a0_2 = (a[0] * 2) as u128
+    let a1_2 = (a[1] * 2) as u128
+    let a1_38 = (a[1] * 38) as u128
+    let a2_38 = (a[2] * 38) as u128
+    let a3_19 = (a[3] * 19) as u128
+    let a3_38 = (a[3] * 38) as u128
+    let a4_19 = (a[4] * 19) as u128
 
     let t0 = a0
         .wrapping_mul(a0)

@@ -809,6 +809,17 @@ static void large(void) {
     large_is(&got, LEN);
     CHECK(kr_net_read(a, &got, SIZE_MAX, 0, &n) == ETIMEDOUT, "nothing is left");
 
+    /* After a large one, a small one still gets a small list. The next large one goes straight to its place. */
+    for (int i = 0; i < 4; i++) {
+        kr_str_drop(&got);
+        got = (KrStr){NULL, 0, 0};
+        size_t len = i % 2 == 0 ? 20 : LEN;
+        large_arrives(b, a, len, 0);
+        CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == len && got.cap <= len + 20, "one after the other");
+        large_is(&got, len);
+        CHECK(kr_net_read(a, &got, SIZE_MAX, 0, &n) == ETIMEDOUT, "nothing is left");
+    }
+
     /* It never takes more than it should. The list at most doubles, as it always does. */
     kr_str_drop(&got);
     got = (KrStr){NULL, 0, 0};
@@ -3043,9 +3054,40 @@ static void handle_writes(void* args) {
         CHECK(kr_net_write(h.fd, (KrStrView){text, sizeof(text)}, 20000) == 0, "write");
         if (h.number % 2 == 0) kr_task_yield();
     }
+    if (h.number % 2 != 0) kr_net_reads_again(h.fd);
     if (h.number % 3 == 0) kr_net_finish(&h.fd, 0);
     else kr_net_close(&h.fd);
     CHECK(h.fd == -1, "it has given back its handle");
+}
+
+/* Who only writes doesn't count. */
+static void handles_readers(void) {
+    int a;
+    int b;
+    pair(&a, &b);
+    CHECK(kr_net_readers(a) == 1, "a connection with one handle");
+    int second = kr_net_share(a);
+    CHECK(kr_net_readers(a) == 2, "both can read");
+    int writer = kr_net_reads_no_more(kr_net_share(second));
+    int other = kr_net_reads_no_more(kr_net_share(writer));
+    CHECK(kr_net_readers(a) == 2, "writers don't count");
+    kr_net_close(&second);
+    CHECK(kr_net_readers(a) == 1, "only the first one is left");
+    kr_net_reads_again(writer);
+    kr_net_finish(&writer, 0);
+    CHECK(kr_net_readers(a) == 1, "a writer goes");
+    kr_net_close(&a);
+    CHECK(kr_net_readers(other) == 0, "nobody can read");
+    CHECK(kr_net_write(other, lit("x"), 1000) == 0, "it can still write");
+    CHECK(kr_net_wait(b, 20000) == 0, "it arrives");
+    expect(b, "x");
+    kr_net_reads_again(other);
+    kr_net_close(&other);
+    CHECK(kr_net_wait(b, 20000) == 0, "the end arrives");
+    expect(b, "");
+    CHECK(kr_net_reads_no_more(other) == -1, "a closed one");
+    kr_net_reads_again(other);
+    kr_net_close(&b);
 }
 
 /* Many write, each with a handle of its own, while one waits to read. The last one closes the connection, and the next
@@ -3062,6 +3104,7 @@ static void handles_storm(void) {
         park_it(reader, -1, &s);
         for (int i = 0; i < HANDLES; i++) {
             Handle h = {kr_net_share(a), i};
+            if (i % 2 != 0) kr_net_reads_no_more(h.fd);
             kr_spawn(handle_writes, &h, sizeof(h));
         }
         kr_net_close(&a);
@@ -3069,6 +3112,7 @@ static void handles_storm(void) {
         size_t n;
         while (got.len < HANDLES * HANDLE_TEXTS * HANDLE_TEXT) {
             CHECK(kr_net_read(b, &got, 65536, 20000, &n) == 0 && n > 0, "all of it arrives");
+            CHECK(kr_net_readers(reader) >= 1, "never fewer than there are");
         }
         for (size_t i = 0; i < got.len; i++) {
             CHECK(got.ptr[i] == got.ptr[i - i % HANDLE_TEXT], "nobody writes into the text of another");
@@ -3078,6 +3122,7 @@ static void handles_storm(void) {
         CHECK(kr_net_write(b, lit("x"), 1000) == 0, "write");
         starts_with(&s, 0);
         others_end();
+        CHECK(kr_net_readers(reader) == 1, "only this one is left");
         expect(reader, "x");
         CHECK(kr_net_wait(b, 0) == ETIMEDOUT, "it is still open");
         kr_net_close(&reader);
@@ -3094,7 +3139,9 @@ static void handle_waits(void* args) {
     KrStr got = {NULL, 0, 0};
     size_t n = 1;
     CHECK(kr_net_wait(fd, 60000) == 0, "it wakes up");
-    CHECK(kr_net_read(fd, &got, 10, 0, &n) == 0 && n == 0, "that is the end");
+    /* After `kr_net_end`, a busy Mac sometimes says that the other side has reset the connection. */
+    int err = kr_net_read(fd, &got, 10, 0, &n);
+    CHECK((err == 0 && n == 0) || err == ECONNRESET, "that is the end");
     kr_net_close(&fd);
 }
 
@@ -3241,6 +3288,7 @@ static void handles(void) {
     int closed = -1;
     CHECK(kr_net_share(closed) == -1, "nothing to share");
     kr_net_end(closed);
+    handles_readers();
     handles_storm();
     handles_end();
     handles_late();

@@ -552,13 +552,23 @@ fn park_to_try[A](stream: TcpStream, timeout_ms: int, state: A, handler: fn(TcpS
 
 /// One more handle of `stream`, as nothing but the number of the connection. `stream_of` has to give it back, or the
 /// connection never closes. It is for whoever keeps one for a long time, because a whole stream also has the address.
+/// It doesn't count in `readers_of`.
 fn number_of(stream: &TcpStream) -> int { return -1 }
 
-/// How many handles this connection has. If it is only this one, nobody else can make another.
-fn handles_of(stream: &TcpStream) -> int { return 1 }
+/// How many handles of this connection can read. If it is only this one, nobody else can make another.
+fn readers_of(stream: &TcpStream) -> int { return 1 }
+
+/// The caller promises that `stream`, which `clone_handle` has made, never reads. So `readers_of` doesn't count it.
+/// Returns what `reads_again` needs. That has to run before the stream is closed, or a reader is missing in the number.
+fn reads_no_more(stream: &TcpStream) -> int { return -1 }
+
+fn reads_again(number: int) {}
 
 /// The handle that `number_of` has made, without the address.
-fn stream_of(number: int) -> TcpStream { return TcpStream(fd: number, peer_ip: str(""), peer_port: 0) }
+fn stream_of(number: int) -> TcpStream {
+    reads_again(number)
+    return TcpStream(fd: number, peer_ip: str(""), peer_port: 0)
+}
 
 /// A connected TCP stream. Closed automatically when it goes out of scope.
 /// Two tasks can share one connection via `clone_handle` (one reading and one writing).
@@ -609,6 +619,9 @@ pub struct TcpStream {
     pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
         return 0
     }
+
+    /// Tells how much of what was sent hasn't arrived yet, also later, while the stream is parked.
+    pub fn sending(&self) -> Sending { return Sending(fd: self.fd) }
 
     /// Half-closes the write side of the TCP connection (reading still works).
     /// If another task is writing on a cloned handle, waits for that write to finish.
@@ -670,6 +683,21 @@ pub struct TcpStream {
     /// Releases this handle (also runs automatically at end of scope). The last one closes the connection.
     pub auto fn close(self) {}
 }
+
+/// What a connection still has to send, from `TcpStream.sending`. It doesn't keep the connection open, and is of no use
+/// after it has been closed.
+pub struct Sending {
+    fd: int
+
+    /// How many bytes the other side hasn't confirmed yet, or `none` if the system can't tell. If nothing is being sent and
+    /// this gets smaller, the other side reads. The system knows that much sooner than there is room to write again.
+    pub fn unconfirmed(&self) -> usize? {
+        let left = unconfirmed_bytes(self.fd)
+        return left < 0 ? none : left as usize
+    }
+}
+
+fn unconfirmed_bytes(_fd: int) -> int { return -1 }
 
 /// A listening Unix domain socket for local inter-process connections.
 /// Closed automatically when it goes out of scope (the socket file stays on disk).
@@ -1566,6 +1594,9 @@ pub struct Trust {
     pub fn clone_handle(&self) -> Trust {
         return Trust(raw: 0)
     }
+
+    /// Whether both are handles of the same list. Two lists with the same certificates in them are not the same.
+    pub fn is_same(&self, other: &Trust) -> bool { return self.raw == other.raw }
 
     /// Releases this handle (also runs automatically at end of scope).
     /// Existing connections keep their own reference until they close.

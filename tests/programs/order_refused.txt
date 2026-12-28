@@ -770,6 +770,19 @@ fn main() {
 }
 //> cannot modify `ws` while a temporary value in this statement still borrows it
 
+=== closes_after_a_change_remove_range
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn num(v: &V) -> int { return 1 }
+struct W { s: str }
+fn main() {
+    let mut ws = [W(s: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), W(s: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))]
+    ws.remove_range(0, num(&V(v: &ws[1].s)))
+    print(ws.len())
+}
+//> cannot modify `ws` while a temporary value in this statement still borrows it
+
 === closes_after_a_change_swap
 struct W { s: str }
 struct VW { w: &W

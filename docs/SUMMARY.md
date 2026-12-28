@@ -28,6 +28,7 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 - [Testing](testing.md) — tests next to the code.
 - [Concurrency](concurrency.md) — tasks, channels, shared values and locks.
 - [Web Apps](building-web-apps.md) — routes, JSON, templates and files.
+- [Web Services](web-services.md) — load an address, and use the API of another service.
 - [Performance](performance.md) — what makes a program fast.
 
 ## About Kraken
@@ -60,6 +61,7 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 - [Lists](ref-lists.md) — `[T]`.
 - [Fixed Arrays](ref-arrays.md) — `[T; N]`.
 - [Parts of Lists](ref-list-parts.md) — `&[T]`.
+- [Bytes](ref-bytes.md) — `[u8]`, and the text and numbers in it.
 - [Maps](ref-maps.md) — `[K: V]`.
 - [Optionals](ref-optionals.md) — `T?` and `none`.
 - [Structs](ref-structs.md) — `struct`.
@@ -126,7 +128,7 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 ## Web and network
 
 - [docs](std-docs.md) — a manual from Markdown files.
-- [http](std-http.md) — a web server.
+- [http](std-http.md) — a web server, and calls to web services.
 - [markdown](std-markdown.md) — Markdown to HTML.
 - [net](std-net.md) — TCP, UDP and Unix sockets.
 - [template](std-template.md) — values in HTML.

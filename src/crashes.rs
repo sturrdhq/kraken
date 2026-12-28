@@ -529,7 +529,7 @@ impl<'a> Crashes<'a> {
             IrInst::EqBehind { ty, .. } => own_equals(ty),
             IrInst::AddFormat { parts, .. } => self.can_crash_in_parts(parts),
             IrInst::ListContains { elem_ty, .. } | IrInst::ArrayContains { elem_ty, .. } => own_equals(elem_ty),
-            IrInst::ListChange { op, list, .. } => *op == ListOp::Insert || is_checked(list),
+            IrInst::ListChange { op, list, .. } => matches!(op, ListOp::Insert | ListOp::RemoveRange) || is_checked(list),
             IrInst::ReadNumber { data, bounds_elided, .. } | IrInst::WriteNumber { data, bounds_elided, .. } => {
                 !bounds_elided || is_checked(data)
             }
