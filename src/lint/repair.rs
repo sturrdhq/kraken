@@ -1297,6 +1297,23 @@ mod tests {
     /// Until 0.5, a connection could refuse to wait.
     #[test]
     fn a_parked_connection_needs_no_else() {
+        // With the modules that it imports.
+        let lints = |src: &str| {
+            let project = crate::modules::tests::project_in(&format!("--- main.kr\n{src}"));
+            let main = &project.files[0].program;
+            let analysis = Analysis::of_project(&project, main, |f| f.module == 0);
+            let mut lints = crate::lint::check_project(&project, &analysis);
+            lints.retain(|l| l.severity == Severity::Error);
+            lints
+        };
+        let messages =
+            |src: &str| -> Vec<String> { lints(src).into_iter().map(|l| l.message).collect() };
+        let answers = |src: &str| -> Vec<(String, String)> {
+            let fixes = lints(src).into_iter().filter_map(|l| l.fix);
+            fixes
+                .map(|fix| (fix.title, apply(src, fix.edits)))
+                .collect()
+        };
         const START: &str = "import \"std/http\"\nimport { TcpStream, WakeReason } from \"std/net\"\nfn woke(stream: TcpStream, n: int, reason: WakeReason) {}\nfn quiet(conn: http.Connection, reason: WakeReason) {}\n";
         let cases = [
             (
@@ -1319,11 +1336,8 @@ mod tests {
             let [before, after] =
                 [before, after].map(|code| format!("{START}{code}\nfn main() {{}}"));
             assert_eq!(answers(&before), [(title.to_string(), after.clone())]);
-            assert_eq!(errors(&after), [""; 0]);
-            let error = lints(&before)
-                .into_iter()
-                .find(|l| l.severity == Severity::Error);
-            let error = error.expect("the old form is refused");
+            assert_eq!(messages(&after), [""; 0]);
+            let error = lints(&before).remove(0);
             assert!(error.fix.is_some_and(|fix| fix.safe), "{before}");
             let help = error.help.unwrap_or_default();
             assert!(
