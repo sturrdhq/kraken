@@ -813,6 +813,7 @@ fn main() {
 //> 3 rounds, 2 minutes late
 
 === two_kinds_of_errors_out_of_closures_inside_of_each_other
+--- main.kr
 struct Box[T] {
     value: T
 
@@ -872,6 +873,7 @@ fn main() {
 //> Empty
 
 === no_trait_is_needed_for_no_error
+--- main.kr
 trait Load {
     fn load(&self, name: &str) -> str fails str
     fn count(&self) -> int
