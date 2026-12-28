@@ -1221,3 +1221,126 @@ fn main() {
 }
 //> [1, 2] U(a: 1, b: ["x", none]) U(a: 1, b: ["x", none]) <fn> B('c') {"a": A}
 //> A U(a: 1, b: ["x", none]) ["x"] U(a: 1, b: ["x", none])
+
+=== both_sides_of_and_and_or_only_if_nothing_can_happen
+fn says(x: bool, name: &str) -> bool {
+    print(name)
+    return x
+}
+
+// The right side is a number, and the answers of all rows are the bits of the result.
+fn all_rows(f: fn(bool, bool, bool) -> bool) -> int {
+    let mut rows = 0
+    for n in 0..8 { rows = rows * 2 + (f(n & 4 != 0, n & 2 != 0, n & 1 != 0) ? 1 : 0) }
+    return rows
+}
+
+fn main() {
+    let xs = [5, 6]
+    for i in 0..4 { print(i < 2 && xs[i] == 6, i != 0 && 6 / i > 2, i >= 2 || xs[i] == 5, i == 0 || 6 % i == 0) }
+    print(false && says(true, "never"), true || says(true, "never"), true && says(false, "once"))
+    let top = int.max
+    let low = int.min
+    print(top < 0 && top + 1 > 0, top > 0 || top * 2 > 0, low > 0 && -low > 0, low < 0 || low - 1 > 0)
+    let none_there: int? = none
+    print(none_there != none && (none_there else 9) > 3, none_there == none || (none_there else 9) > 10)
+    print(all_rows(|a, b, c| (a && b) || c), all_rows(|a, b, c| a && (b || !c)), all_rows(|a, b, c| !(a || b) && c))
+    print(all_rows(|a, b, c| a || b || c), all_rows(|a, b, c| a && b && c), all_rows(|a, b, c| (a || b) && (b || c)))
+    let x = 0.0 / 0.0
+    print(x == x || x > 1.0, x < 1.0 && x > 0.0, x != x && !(x < 1.0))
+    let mut near = 0
+    for c in "a7Z_é" {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' { near += 1 }
+        while near > 0 && near < 2 { near += 1 }
+    }
+    print(near)
+}
+//> false false true true
+//> true true false true
+//> false true true true
+//> false false true true
+//> once
+//> false true false
+//> false true false true
+//> false true
+//> 87 11 64
+//> 127 1 55
+//> false false true
+//> 4
+
+=== the_right_side_of_and_and_or_waits_if_something_can_happen
+// Numbers of 32 bits, because on x86-64 one of 64 bits always waits.
+struct Pair { x: i32, on: bool }
+
+struct Deep { inside: Pair }
+
+fn say(name: &str) -> bool {
+    print(name)
+    return true
+}
+
+fn takes(text: str) -> bool { return text.len() > 3 }
+
+fn optional(n: int?) -> bool { return n != none && (n else say_and_give()) == 3 }
+
+fn say_and_give() -> int {
+    print("not reached")
+    return 3
+}
+
+fn field(p: &Pair, n: i32) -> bool { return n > 0 && p.x == n }
+
+fn deep(p: &Deep, n: i32) -> bool { return n > 0 && p.inside.on }
+
+fn pointer(p: &i32, n: i32) -> bool { return n > 0 && *p == n }
+
+fn item(xs: &[i32], is_there: bool) -> bool { return is_there && xs[0] == 3 }
+
+fn letter(text: &str, is_there: bool) -> bool { return !is_there || text[1..].starts_with("k") }
+
+fn divides(a: i32, b: i32) -> bool { return b != 0 && a / b == 2 }
+
+fn rest(a: i32, b: i32) -> bool { return b == 0 || a % b == 1 }
+
+fn sum(a: i32, b: i32) -> bool { return a < 1000 && a + b > 5 }
+
+fn less(a: u32, b: u32) -> bool { return a >= b && a - b > 5 }
+
+fn times(a: i32) -> bool { return a < 1000 && a * a > 5 }
+
+fn minus(a: i32) -> bool { return a > -1000 && -a > 5 }
+
+fn shifted(a: i32, by: i32) -> bool { return by >= 0 && by < 32 && a << by == 8 }
+
+fn smaller(a: i32) -> bool { return a >= 0 && a < 256 && a as u8 == 7 }
+
+fn moved(text: str, gives: bool) -> bool { return gives && takes(text) }
+
+fn main() {
+    print(optional(none), optional(3), optional(4))
+    print(field(&Pair(x: 1, on: true), 1), field(&Pair(x: 1, on: true), 0))
+    print(deep(&Deep(inside: Pair(x: 1, on: true)), 1), deep(&Deep(inside: Pair(x: 1, on: true)), 0))
+    print(pointer(&4, 4), pointer(&4, -4))
+    print(item(&[3, 1], true), item(&[1, 3], true), item(&[], false))
+    print(letter("ok", true), letter("", false), letter("oh", true))
+    print(divides(4, 2), divides(4, 0), divides(i32.min, 0))
+    print(rest(5, 2), rest(5, 0), rest(i32.min, 0))
+    print(sum(3, 4), sum(i32.max, 1), less(9, 3), less(3, 9), times(3), times(i32.max), minus(-9), minus(i32.min))
+    print(shifted(1, 3), shifted(1, 32), shifted(1, -1), smaller(7), smaller(263), smaller(-1))
+    print(moved("long enough".copy(), true), moved("long enough".copy(), false))
+    print(false && say("never"), true || say("never"), true && say("once"), false || say("twice"))
+}
+//> false true false
+//> true false
+//> true false
+//> true false
+//> true false false
+//> true true false
+//> true false false
+//> true true true
+//> true false true false true false true false
+//> true false false true false false
+//> true false
+//> once
+//> twice
+//> false true true true

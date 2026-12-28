@@ -2233,6 +2233,8 @@ struct FnLowerer<'a> {
     /// Tracks drop flags for owned temporary locals so unconsumed temporaries are always freed
     /// at statement/branch exit or early divergence (`try` / `return` / `fail` / `break` / `continue`).
     temp_flags: HashMap<LocalId, LocalId>,
+    /// Set for an `&&` or `||` that is faster with a branch: inside another one that has one, or see `counts_bytes`.
+    needs_branch: bool,
     /// The block of the `let .. else` that is being lowered.
     let_else: Option<Span>,
     /// The start of a method's object, like `mk()` in `mk().leaf.get()`, once it was worked out.
@@ -2325,6 +2327,7 @@ impl<'a> FnLowerer<'a> {
             left: Vec::new(),
             loops: Vec::new(),
             temp_flags: HashMap::new(),
+            needs_branch: false,
             let_else: None,
             lowered: Vec::new(),
             closing_self: None,
@@ -2907,6 +2910,7 @@ impl<'a> FnLowerer<'a> {
     /// `rest` is what comes after it in the same block.
     fn lower_stmt(&mut self, stmt: &Stmt, rest: &[Stmt]) {
         self.invalidate_len_aliases_for_stmt(stmt);
+        self.needs_branch = self.counts_bytes_later(stmt, rest);
         match &stmt.kind {
             StmtKind::Let {
                 mutable,
@@ -5800,7 +5804,16 @@ impl<'a> FnLowerer<'a> {
     ) -> Option<LocalId> {
         // Short-circuiting `&&` and `||`.
         if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            let needs_branch = std::mem::take(&mut self.needs_branch) || self.steps_of_both(left, right, true, &mut Vec::new()).is_none();
+            self.needs_branch = needs_branch && is_logic(left);
             let l = self.lower_expr(left, Some(&Type::Bool))?;
+            if !needs_branch {
+                let r = self.lower_expr(right, Some(&Type::Bool))?;
+                let dst = self.new_local("_logic", Type::Bool);
+                let op = if op == BinaryOp::And { BinaryOp::BitAnd } else { BinaryOp::BitOr };
+                self.emit(IrInst::Binary { dst, op, left: l, right: r, at: Span::default() });
+                return Some(dst);
+            }
             let rhs_bb = self.new_block();
             let short_bb = self.new_block();
             let merge_bb = self.new_block();
@@ -5829,6 +5842,7 @@ impl<'a> FnLowerer<'a> {
 
             self.switch_to(rhs_bb);
             self.push_scope();
+            self.needs_branch = is_logic(right);
             if let Some(r) = self.lower_expr(right, Some(&Type::Bool)) {
                 self.emit(IrInst::CopyLocal { dst, src: r });
                 self.pop_scope();
@@ -5836,6 +5850,7 @@ impl<'a> FnLowerer<'a> {
             } else {
                 self.pop_scope();
             }
+            self.needs_branch = false;
             self.switch_to(merge_bb);
             return Some(dst);
         }
@@ -5872,6 +5887,106 @@ impl<'a> FnLowerer<'a> {
             (l, r)
         };
         Some(self.lower_binary_op(l, op, r, operator_between(left, right)))
+    }
+
+    /// How many steps it takes to calculate both sides of an `&&` or `||` without a branch. `None` if the right side can crash
+    /// or do something, or costs too much when the left one was already enough. Clang moves what the right side needs behind
+    /// the branch too, and then it can't work on many items of a list at once (a step of life: 104 -> 21 M cycles).
+    ///
+    /// The limits are measured: `x == 77 && (y == 5 || z == 7)` takes 1.7 times as long without a branch if `x` is hardly ever 77.
+    fn steps_of_both<'e>(&self, left: &'e Expr, right: &'e Expr, is_first: bool, variables: &mut Vec<&'e str>) -> Option<usize> {
+        let first = self.steps(left, is_first, variables)?;
+        let known = variables.len();
+        let second = self.steps(right, false, variables)?;
+        (second <= 2 && first + second <= 5 && variables.len() <= known + 1).then_some(first + second)
+    }
+
+    /// The same for one part of the condition. The first one is always calculated, so it can be anything.
+    fn steps<'e>(&self, expr: &'e Expr, is_first: bool, variables: &mut Vec<&'e str>) -> Option<usize> {
+        use BinaryOp::{And, BitAnd, BitOr, BitXor, Eq, Gt, GtEq, Lt, LtEq, NotEq, Or};
+        match &expr.kind {
+            ExprKind::Binary { left, op: And | Or, right } => return self.steps_of_both(left, right, is_first, variables),
+            ExprKind::Binary { left, op: Eq | NotEq | Lt | LtEq | Gt | GtEq | BitAnd | BitOr | BitXor, right } => {
+                return Some(1 + self.steps(left, is_first, variables)? + self.steps(right, is_first, variables)?);
+            }
+            ExprKind::Unary { op: UnaryOp::Not, expr } => return self.steps(expr, is_first, variables),
+            ExprKind::Literal(Literal::Int { .. } | Literal::Float { .. } | Literal::Char(_) | Literal::Bool(_)) => return Some(0),
+            ExprKind::Ident(name) => match self.lookup_var(name) {
+                // x86-64 has no instruction that compares two pairs of 64-bit numbers. Clang takes six others and expects
+                // them to be fast, but then counting such numbers takes twice as long as with a branch.
+                Some((id, _)) if cfg!(target_arch = "x86_64") && matches!(self.locals[id].ty, Type::Int(int) if int.bits() >= 64) => {
+                    return None;
+                }
+                Some((id, _)) if matches!(self.locals[id].ty, Type::Bool | Type::Char | Type::Int(_) | Type::Float(_)) => {
+                    if !variables.contains(&name.as_str()) {
+                        variables.push(name);
+                    }
+                    return Some(0);
+                }
+                // Comparing two texts or lists is a call.
+                None => {
+                    use ConstVal::{Bool, Char, Float, Int};
+                    let value = self.registry.consts.get(name).map(|def| &def.value);
+                    if matches!(value, Some(Int(..) | Float(..) | Char(_) | Bool(_))) {
+                        return Some(0);
+                    }
+                }
+                _ => {}
+            },
+            _ if is_untyped_num(expr) => return Some(0),
+            _ => {}
+        }
+        is_first.then_some(0)
+    }
+
+    /// Whether `sums` only add to numbers of 64 bits, and `cond` compares bytes: `if x >= 1 && y < 50 { count += 1 }` with
+    /// two `u8`. Without a branch, clang does that for many items of a list at once. x86-64 has no fast way to make each byte
+    /// 8 times as wide, so it takes 1.2 to 1.8 times as long as with a branch. With a `u16` it is faster without one.
+    fn counts_bytes(&self, cond: &Expr, sums: &[Stmt]) -> bool {
+        let bits_of = |expr: &Expr| match &expr.kind {
+            ExprKind::Ident(name) => match self.locals[self.lookup_var(name)?.0].ty {
+                Type::Int(int) => Some(int.bits()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let is_wide_sum = |stmt: &Stmt| match &stmt.kind {
+            StmtKind::Assign { target, op: AssignOp::AddAssign | AssignOp::SubAssign, .. } => bits_of(target) >= Some(64),
+            _ => false,
+        };
+        if cfg!(not(target_arch = "x86_64")) || !is_logic(cond) || sums.is_empty() || !sums.iter().all(is_wide_sum) {
+            return false;
+        }
+        let mut open = vec![cond];
+        while let Some(expr) = open.pop() {
+            match &expr.kind {
+                ExprKind::Binary { left, right, .. } => open.extend([&**left, &**right]),
+                ExprKind::Unary { expr, .. } => open.push(expr),
+                _ if bits_of(expr) == Some(8) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// The same for a condition that isn't in the `if` itself: `count += (x >= 1 && y < 50) ? 1 : 0`, or `let hit = x >= 1 && y < 50`
+    /// with `if hit { count += 1 }` as the next statement.
+    fn counts_bytes_later(&self, stmt: &Stmt, rest: &[Stmt]) -> bool {
+        match (&stmt.kind, rest) {
+            (StmtKind::Assign { value, .. }, _) => match &value.kind {
+                ExprKind::Ternary { cond, .. } | ExprKind::Cast { expr: cond, .. } => {
+                    self.counts_bytes(cond, std::slice::from_ref(stmt))
+                }
+                _ => false,
+            },
+            (StmtKind::Let { name, value, .. }, [Stmt { kind: StmtKind::Expr { expr, .. }, .. }, ..]) => match &expr.kind {
+                ExprKind::If { cond, then_branch, else_branch: None } => {
+                    matches!(&cond.kind, ExprKind::Ident(hit) if *hit == name.name) && self.counts_bytes(value, &then_branch.stmts)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// Like `lower_binary`, for `==` and `!=` in a program that has an `equals`. The `equals` gets
@@ -6019,6 +6134,7 @@ impl<'a> FnLowerer<'a> {
             self.pop_scope();
             ((value, self.terminated, self.cur_bb), of_else, self.new_block())
         } else {
+            self.needs_branch = else_branch.is_none() && self.counts_bytes(cond, &then_branch.stmts);
             let Some(c) = self.lower_expr(cond, Some(&Type::Bool)) else {
                 self.pop_scope();
                 return None;
@@ -10916,6 +11032,15 @@ fn collect_expr_index_accesses(expr: &Expr, binding_name: &str, out: &mut Vec<Ra
         ExprKind::Block(b) => collect_loop_index_accesses(b, binding_name, out),
         // Its body is a function of its own.
         ExprKind::Closure(_) => {}
+    }
+}
+
+/// True for `a && b`, `a || b` and `!(a && b)`.
+fn is_logic(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Binary { op, .. } => matches!(op, BinaryOp::And | BinaryOp::Or),
+        ExprKind::Unary { op: UnaryOp::Not, expr } => is_logic(expr),
+        _ => false,
     }
 }
 
