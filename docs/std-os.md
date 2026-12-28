@@ -73,7 +73,10 @@ Everything in `std/os`:
 | [`flush`](#flush) | Flushes buffered standard output immediately. |
 | [`random_bytes`](#random_bytes) | Returns `len` cryptographically secure random bytes from the operating system. |
 | [`exit`](#exit) | Flushes output and exits the process with `code` (0..255; out-of-range values exit with 255). |
+| [`output`](#output) | Returns a writer for standard output that collects what it gets, which is much faster than many calls of `print`. |
+| [`errors`](#errors) | Returns a writer for standard error that collects what it gets, see `output`. |
 | [`EnvVar`](#envvar) | A single environment variable name and value. |
+| [`Writer`](#writer) | Collects text and bytes, and writes them in large pieces: when it is full, at `flush`, at the end of its scope, and when the program ends, also through `exit` or a panic. |
 
 ## Functions
 
@@ -230,6 +233,26 @@ fn exit(code: int)
 
 Flushes output and exits the process with `code` (0..255; out-of-range values exit with 255).
 
+### output
+
+```api
+fn output() -> Writer
+```
+
+Returns a writer for standard output that collects what it gets, which is much faster than many calls of `print`.
+```api
+let mut out = os.output()
+for n in 0..400000 { out.write_str(f"{n}\n") }
+```
+
+### errors
+
+```api
+fn errors() -> Writer
+```
+
+Returns a writer for standard error that collects what it gets, see `output`.
+
 ## EnvVar
 
 ```api
@@ -242,3 +265,52 @@ A single environment variable name and value.
 | :--- | :--- |
 | `name: str` | The variable name. |
 | `value: str` | The variable value. |
+
+## Writer
+
+```api
+struct Writer
+```
+
+Collects text and bytes, and writes them in large pieces: when it is full, at `flush`, at the end of its scope, and when
+the program ends, also through `exit` or a panic. If somebody stops the program from outside, such as with
+ctrl-C or `kill`, what is still collected is lost.
+
+When it is full, it only writes whole lines, so lines of several tasks don't mix, unless one is longer than 64 KB.
+`print`, `eprint` and `read_line` first write what the same task has collected, so everything comes in the right order.
+C code that writes by itself doesn't do that, so call `flush` before it.
+
+### Writer.write_str
+
+```api
+fn write_str(&mut self, text: &str)
+```
+
+Adds `text`. It can't tell an error, such as a full disk, but the next `flush` does.
+
+### Writer.write_all
+
+```api
+fn write_all(&mut self, data: &[u8])
+```
+
+Adds all bytes of `data`, which don't have to be text. It can't tell an error, but the next `flush` does.
+
+### Writer.flush
+
+```api
+fn flush(&mut self) fails str
+```
+
+Writes what is collected now. Fails with the first error since the writer was made. After an error, nothing more
+is written, and every `flush` fails.
+
+### Writer.close
+
+```api
+auto fn close(self)
+```
+
+Writes what is collected (also runs automatically at end of scope). If that fails, or an earlier write has, and no
+`flush` has told it, there is a message on standard error, and the program doesn't end with exit code 0. As for
+`print`, it is no reason for a message if nobody reads the output any more, as with `| head`.
