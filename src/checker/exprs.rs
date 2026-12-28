@@ -1319,6 +1319,7 @@ impl<'a> FnChecker<'a> {
         dedup_borrows(&mut holds);
         self.define_var(name, ty, mutable, depth, write_depth, holds);
         self.first_values.insert(name.span, value);
+        self.taken_from.insert(name.span, TakenFrom { value, body: block, origin: Origin::IfLet });
 
         let (info, diverges) = self.check_block(block, expected, expect_value);
         if !diverges {
@@ -1677,6 +1678,8 @@ impl<'a> FnChecker<'a> {
                                                 bind_write_depth,
                                                 bind_borrows,
                                             );
+                                            let from = TakenFrom { value: scrutinee, body: &arm.body, origin: Origin::When };
+                                            self.taken_from.insert(b.span, from);
                                         }
                                     }
                                 } else {

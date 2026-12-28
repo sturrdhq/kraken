@@ -874,7 +874,7 @@ fn main() {
 //> ...
 //> 7 | fn given(user: User) { older(user) }
 //>   |                              ^^^^ expected `&mut User`, found `User`
-//>   = help: the function changes `user`, so write `&mut` in front. For that, `user` has to be in a variable that can change: `let mut user = user`
+//>   = help: `user` is a parameter, so it can't change. Take `user: &mut User` to change the value of whoever calls, or write `let mut user = user` first to change only this one
 //>
 //> error: type mismatch: expected `&User`, found `User`
 //>   --> main.kr:10:22
@@ -905,11 +905,16 @@ fn given(user: User) {
 }
 
 fn main() {
-    let mut value = User(name: "ada", age: 1)
-    older(&mut value)
-    twice(&mut value)
+    let value = User(name: "ada", age: 1)
     let one: &User = &value
     print(one.age)
+    change()
+}
+
+fn change() {
+    let mut value = User(name: "ben", age: 2)
+    older(&mut value)
+    twice(&mut value)
     given(value)
 }
 
@@ -1383,8 +1388,11 @@ fn main() {
     let door = Door(id: 1)
     take(door)
     let house = House(door: Door(id: 2))
+    look(&house.door)
     take(house.door)
 }
+
+fn look(door: &Door) { print(door.id) }
 
 === a struct for many types as a key
 struct Pair[T] { id: T, name: str }
@@ -1419,9 +1427,543 @@ struct HTTPUser { id: int, name: str }
 fn main() {
     let mut a: [int: str] = [:]
     let mut b: [int: str] = [:]
-    let pair = Pair(id: 1, name: "a")
+    let pair: Pair[int] = Pair(id: 1, name: "a")
     let http_user = HTTPUser(id: 1, name: "a")
     a[pair.id] = "a"
     b[http_user.id] = "a"
     print(a.len(), b.len())
 }
+
+=== a new value for what a pointer leads to
+struct User { name: str, age: int }
+
+struct Held { place: &mut int }
+
+fn set(user: &mut User, other: User) { user = other }
+
+fn reset(n: &mut int) { n = 0 }
+
+fn rename(name: &mut str) { name = "ben" }
+
+fn put(held: &mut Held, n: int) { held.place = n }
+
+fn main() {
+    let mut ada = User(name: "ada", age: 1)
+    let mut ben = User(name: "ben", age: 2)
+    set(&mut ada, ben.copy())
+    let mut pointer = &mut ada
+    pointer = ben
+    rename(&mut ben.name)
+    let mut n = 1
+    reset(&mut n)
+    let mut held = Held(place: &mut n)
+    put(&mut held, 5)
+    let count = &mut n
+    count += 1
+    let mut xs = [1, 2]
+    for x in &mut xs { x = 5 }
+    for x in &mut xs { x = *x * 2 }
+    for x in &mut xs { x += 1 }
+    print(ben.name, n, xs)
+}
+//> error: type mismatch: expected `&mut User`, found `User`
+//>  --> main.kr:5:47
+//>   |
+//> 5 | fn set(user: &mut User, other: User) { user = other }
+//>   |                                               ^^^^^
+//>   = help: to change what `user` points at, write a `*` in front:
+//>               fn set(user: &mut User, other: User) { *user = other }
+//>
+//> error: type mismatch: expected `&mut int`, found `int`
+//>  --> main.kr:7:29
+//>   |
+//> 7 | fn reset(n: &mut int) { n = 0 }
+//>   |                             ^
+//>   = help: to change what `n` points at, write a `*` in front:
+//>               fn reset(n: &mut int) { *n = 0 }
+//>
+//> error: type mismatch: expected `&mut str`, found `&str`
+//>  --> main.kr:9:36
+//>   |
+//> 9 | fn rename(name: &mut str) { name = "ben" }
+//>   |                                    ^^^^^
+//>   = help: to change what `name` points at, write a `*` in front:
+//>               fn rename(name: &mut str) { *name = "ben" }
+//>
+//> error: type mismatch: expected `&mut int`, found `int`
+//>   --> main.kr:11:48
+//>    |
+//> 11 | fn put(held: &mut Held, n: int) { held.place = n }
+//>    |                                                ^
+//>    = help: to change what `held.place` points at, write a `*` in front:
+//>                fn put(held: &mut Held, n: int) { *held.place = n }
+//>
+//> error: type mismatch: expected `&mut User`, found `User`
+//>   --> main.kr:18:15
+//>    |
+//> 18 |     pointer = ben
+//>    |               ^^^
+//>    = help: to change what `pointer` points at, write a `*` in front, and give it a copy:
+//>                *pointer = ben.copy()
+//>
+//> error: cannot apply `+=` to `&mut int` and `int`
+//>   --> main.kr:25:5
+//>    |
+//> 25 |     count += 1
+//>    |     ^^^^^^^^^^
+//>    = help: to change what `count` points at, write a `*` in front:
+//>                *count += 1
+//>
+//> error: type mismatch: expected `&mut int`, found `int`
+//>   --> main.kr:27:28
+//>    |
+//> 27 |     for x in &mut xs { x = 5 }
+//>    |                            ^
+//>    = help: to change what `x` points at, write a `*` in front:
+//>                for x in &mut xs { *x = 5 }
+//>
+//> error: type mismatch: expected `&mut int`, found `int`
+//>   --> main.kr:28:28
+//>    |
+//> 28 |     for x in &mut xs { x = *x * 2 }
+//>    |                            ^^^^^^
+//>    = help: to change what `x` points at, write a `*` in front:
+//>                for x in &mut xs { *x = *x * 2 }
+//>
+//> error: cannot apply `+=` to `&mut int` and `int`
+//>   --> main.kr:29:24
+//>    |
+//> 29 |     for x in &mut xs { x += 1 }
+//>    |                        ^^^^^^
+//>    = help: to change what `x` points at, write a `*` in front:
+//>                for x in &mut xs { *x += 1 }
+
+=== changing the values of a loop
+struct User { name: str, age: int }
+
+struct Team { users: [User] }
+
+fn grow(n: &mut int) { *n += 1 }
+
+fn older(user: &mut User) { user.age += 1 }
+
+fn main() {
+    let mut xs = [1, 2]
+    for x in xs { grow(x) }
+    for x in &xs { grow(x) }
+    for x in xs { grow(&x) }
+    for i, x in xs { grow(x) }
+    for x in xs { x = 5 }
+    for x in xs { x += 1 }
+    let mut ages = ["ada": 1]
+    for name, age in ages { grow(age) }
+    let mut team = Team(users: [User(name: "ada", age: 1)])
+    for user in team.users { older(user) }
+    for user in &team.users { grow(user.age) }
+    for user in team.users { user = User(name: "ben", age: 2) }
+    let ys = [1, 2]
+    for y in ys { grow(y) }
+    let mut best: User? = User(name: "ada", age: 1)
+    if let user = best { older(user) }
+    print(xs, ages, team, ys, best)
+}
+//> error: type mismatch: expected `&mut int`, found `int`
+//>   --> main.kr:11:24
+//>    |
+//>  5 | fn grow(n: &mut int) { *n += 1 }
+//>    |         ----------- parameter takes `&mut int`
+//> ...
+//> 11 |     for x in xs { grow(x) }
+//>    |                        ^ expected `&mut int`, found `int`
+//>    = help: to change the values in `xs`, loop with `for x in &mut xs`:
+//>                for x in &mut xs { grow(x) }
+//>
+//> error: type mismatch: expected `&mut int`, found `int`
+//>   --> main.kr:12:25
+//>    |
+//>  5 | fn grow(n: &mut int) { *n += 1 }
+//>    |         ----------- parameter takes `&mut int`
+//> ...
+//> 12 |     for x in &xs { grow(x) }
+//>    |                         ^ expected `&mut int`, found `int`
+//>    = help: to change the values in `xs`, loop with `for x in &mut xs`:
+//>                for x in &mut xs { grow(x) }
+//>
+//> error: type mismatch: expected `&mut int`, found `&int`
+//>   --> main.kr:13:24
+//>    |
+//>  5 | fn grow(n: &mut int) { *n += 1 }
+//>    |         ----------- parameter takes `&mut int`
+//> ...
+//> 13 |     for x in xs { grow(&x) }
+//>    |                        ^^ expected `&mut int`, found `&int`
+//>    = help: to change the values in `xs`, loop with `for x in &mut xs`:
+//>                for x in &mut xs { grow(x) }
+//>
+//> error: type mismatch: expected `&mut int`, found `int`
+//>   --> main.kr:14:27
+//>    |
+//>  5 | fn grow(n: &mut int) { *n += 1 }
+//>    |         ----------- parameter takes `&mut int`
+//> ...
+//> 14 |     for i, x in xs { grow(x) }
+//>    |                           ^ expected `&mut int`, found `int`
+//>    = help: to change the values in `xs`, loop with `for i, x in &mut xs`:
+//>                for i, x in &mut xs { grow(x) }
+//>
+//> error: cannot assign to `x` because it is not mutable
+//>   --> main.kr:15:19
+//>    |
+//> 15 |     for x in xs { x = 5 }
+//>    |         -         ^
+//>    |         |
+//>    |         declared without `mut`
+//>    = help: to change the values in `xs`, loop with `for x in &mut xs`:
+//>                for x in &mut xs { *x = 5 }
+//>
+//> error: cannot assign to `x` because it is not mutable
+//>   --> main.kr:16:19
+//>    |
+//> 16 |     for x in xs { x += 1 }
+//>    |         -         ^
+//>    |         |
+//>    |         declared without `mut`
+//>    = help: to change the values in `xs`, loop with `for x in &mut xs`:
+//>                for x in &mut xs { *x += 1 }
+//>
+//> error: type mismatch: expected `&mut int`, found `int`
+//>   --> main.kr:18:34
+//>    |
+//>  5 | fn grow(n: &mut int) { *n += 1 }
+//>    |         ----------- parameter takes `&mut int`
+//> ...
+//> 18 |     for name, age in ages { grow(age) }
+//>    |                                  ^^^ expected `&mut int`, found `int`
+//>    = help: to change the values in `ages`, loop with `for name, age in &mut ages`:
+//>                for name, age in &mut ages { grow(age) }
+//>
+//> error: type mismatch: expected `&mut User`, found `&User`
+//>   --> main.kr:20:36
+//>    |
+//>  7 | fn older(user: &mut User) { user.age += 1 }
+//>    |          --------------- parameter takes `&mut User`
+//> ...
+//> 20 |     for user in team.users { older(user) }
+//>    |                                    ^^^^ expected `&mut User`, found `&User`
+//>    = help: to change the values in `team.users`, loop with `for user in &mut team.users`:
+//>                for user in &mut team.users { older(user) }
+//>
+//> error: type mismatch: expected `&mut int`, found `int`
+//>   --> main.kr:21:36
+//>    |
+//>  5 | fn grow(n: &mut int) { *n += 1 }
+//>    |         ----------- parameter takes `&mut int`
+//> ...
+//> 21 |     for user in &team.users { grow(user.age) }
+//>    |                                    ^^^^^^^^ expected `&mut int`, found `int`
+//>    = help: to change the values in `team.users`, loop with `for user in &mut team.users`:
+//>                for user in &mut team.users { grow(&mut user.age) }
+//>
+//> error: cannot assign to `user` because it is not mutable
+//>   --> main.kr:22:30
+//>    |
+//> 22 |     for user in team.users { user = User(name: "ben", age: 2) }
+//>    |         ----                 ^^^^
+//>    |         |
+//>    |         declared without `mut`
+//>    = help: to change the values in `team.users`, loop with `for user in &mut team.users`:
+//>                for user in &mut team.users { *user = User(name: "ben", age: 2) }
+//>
+//> error: type mismatch: expected `&mut int`, found `int`
+//>   --> main.kr:24:24
+//>    |
+//>  5 | fn grow(n: &mut int) { *n += 1 }
+//>    |         ----------- parameter takes `&mut int`
+//> ...
+//> 24 |     for y in ys { grow(y) }
+//>    |                        ^ expected `&mut int`, found `int`
+//>    = help: to change the values in `ys`, loop with `for y in &mut ys`, and make `ys` with `let mut`:
+//>                let mut ys = [1, 2]
+//>                for y in &mut ys { grow(y) }
+//>
+//> error: type mismatch: expected `&mut User`, found `User`
+//>   --> main.kr:26:32
+//>    |
+//>  7 | fn older(user: &mut User) { user.age += 1 }
+//>    |          --------------- parameter takes `&mut User`
+//> ...
+//> 26 |     if let user = best { older(user) }
+//>    |                                ^^^^ expected `&mut User`, found `User`
+//>    = help: to change what is in `best`, write `if let user = &mut best`:
+//>                if let user = &mut best { older(user) }
+//>
+//> error: `best` may have already been moved
+//>   --> main.kr:27:31
+//>    |
+//> 26 |     if let user = best { older(user) }
+//>    |                   ---- may be moved here
+//> 27 |     print(xs, ages, team, ys, best)
+//>    |                               ^^^^ used here
+//>    = help: borrow it with `&best`, or copy it with `best.copy()`
+
+=== a value of a loop that is used again
+fn grow(n: &mut int) { *n += 1 }
+
+fn main() {
+    let mut xs = [1, 2]
+    for x in xs {
+        grow(x)
+        print(x)
+    }
+    let mut most: int? = 5
+    if let n = most {
+        grow(n)
+        print(n)
+    }
+    print(xs, most)
+}
+//> error: type mismatch: expected `&mut int`, found `int`
+//>  --> main.kr:6:14
+//>   |
+//> 1 | fn grow(n: &mut int) { *n += 1 }
+//>   |         ----------- parameter takes `&mut int`
+//> ...
+//> 6 |         grow(x)
+//>   |              ^ expected `&mut int`, found `int`
+//>   = help: to change the values in `xs`, loop with `for x in &mut xs`. Then `x` is a `&mut int`, and `*x` is its value. To change only a copy, write `let mut x = x` first
+//>
+//> error: type mismatch: expected `&mut int`, found `int`
+//>   --> main.kr:11:14
+//>    |
+//>  1 | fn grow(n: &mut int) { *n += 1 }
+//>    |         ----------- parameter takes `&mut int`
+//> ...
+//> 11 |         grow(n)
+//>    |              ^ expected `&mut int`, found `int`
+//>    = help: to change what is in `most`, write `if let n = &mut most`. Then `n` is a `&mut int`, and `*n` is its value. To change only a copy, write `let mut n = n` first
+//=
+fn grow(n: &mut int) { *n += 1 }
+
+fn main() {
+    let mut xs = [1, 2]
+    for x in &mut xs {
+        grow(x)
+        print(*x)
+    }
+    for x in xs {
+        let mut x = x
+        grow(&mut x)
+        print(x)
+    }
+    let mut most: int? = 5
+    if let n = &mut most {
+        grow(n)
+        print(*n)
+    }
+    if let n = most {
+        let mut n = n
+        grow(&mut n)
+        print(n)
+    }
+    print(xs, most)
+}
+
+=== changing what a when goes over
+enum Shape { Dot, Circle(r: int) }
+
+fn grow(n: &mut int) { *n += 1 }
+
+fn main() {
+    let mut shape = Shape.Circle(r: 1)
+    when shape {
+        Circle(r) { grow(r) }
+        Dot {}
+    }
+    print(shape)
+}
+//> error: type mismatch: expected `&mut int`, found `int`
+//>  --> main.kr:8:26
+//>   |
+//> 3 | fn grow(n: &mut int) { *n += 1 }
+//>   |         ----------- parameter takes `&mut int`
+//> ...
+//> 8 |         Circle(r) { grow(r) }
+//>   |                          ^ expected `&mut int`, found `int`
+//>   = help: to change what is in `shape`, write `when &mut shape`. Then `r` is a `&mut int`, and `*r` is its value. To change only a copy, write `let mut r = r` first
+//=
+enum Shape { Dot, Circle(r: int) }
+
+fn grow(n: &mut int) { *n += 1 }
+
+fn main() {
+    let mut shape = Shape.Circle(r: 1)
+    when &mut shape {
+        Circle(r) {
+            grow(r)
+            print(*r)
+        }
+        Dot {}
+    }
+    when shape {
+        Circle(r) {
+            let mut r = r
+            grow(&mut r)
+        }
+        Dot {}
+    }
+    print(shape)
+}
+
+=== a parameter where a &mut is needed
+struct User { name: str, age: int }
+
+fn older(user: &mut User) { user.age += 1 }
+
+fn birthday(user: User) { older(user) }
+
+fn main() { birthday(User(name: "ada", age: 1)) }
+//> error: type mismatch: expected `&mut User`, found `User`
+//>  --> main.kr:5:33
+//>   |
+//> 3 | fn older(user: &mut User) { user.age += 1 }
+//>   |          --------------- parameter takes `&mut User`
+//> 4 |
+//> 5 | fn birthday(user: User) { older(user) }
+//>   |                                 ^^^^ expected `&mut User`, found `User`
+//>   = help: `user` is a parameter, so it can't change. Take `user: &mut User` to change the value of whoever calls, or write `let mut user = user` first to change only this one
+//=
+struct User { name: str, age: int }
+
+fn older(user: &mut User) { user.age += 1 }
+
+fn birthday(user: &mut User) { older(user) }
+
+fn older_copy(user: User) {
+    let mut user = user
+    older(&mut user)
+    print(user.age)
+}
+
+fn main() {
+    let mut ada = User(name: "ada", age: 1)
+    birthday(&mut ada)
+    older_copy(ada)
+}
+
+=== a &mut where a value is kept
+struct User { name: str, age: int }
+
+struct Team { lead: User, users: [User] }
+
+fn first(team: &mut Team) -> User { return &mut team.users[0] }
+
+fn main() {
+    let mut team = Team(lead: User(name: "ada", age: 1), users: [User(name: "ben", age: 2)])
+    let mut lead: User = &mut team.lead
+    lead.age = 5
+    let mut age: int = &mut team.lead.age
+    age += 1
+    print(team, first(&mut team).name, age)
+}
+//> error: type mismatch: expected `User`, found `&mut User`
+//>  --> main.kr:5:44
+//>   |
+//> 5 | fn first(team: &mut Team) -> User { return &mut team.users[0] }
+//>   |                              ----          ^^^^^^^^^^^^^^^^^^ expected `User`, found `&mut User`
+//>   |                              |
+//>   |                              return type is `User`
+//>   = help: the type `User` is a value of its own, and `&mut` points at `team.users[0]` itself. For a copy, give back `team.users[0].copy()`, or make the result a `&mut User` if whoever calls has to change `team.users[0]` itself
+//>
+//> error: type mismatch: expected `User`, found `&mut User`
+//>  --> main.kr:9:26
+//>   |
+//> 9 |     let mut lead: User = &mut team.lead
+//>   |                          ^^^^^^^^^^^^^^
+//>   = help: the type `User` is a value of its own, and `&mut` points at `team.lead` itself. For a copy, write `team.lead.copy()`, or use the type `&mut User` here to change `team.lead` itself
+//>
+//> error: type mismatch: expected `int`, found `&mut int`
+//>   --> main.kr:11:24
+//>    |
+//> 11 |     let mut age: int = &mut team.lead.age
+//>    |                        ^^^^^^^^^^^^^^^^^^
+//>    = help: the type `int` is a value of its own, and `&mut` points at `team.lead.age` itself. For a copy, write `team.lead.age`, or use the type `&mut int` here to change `team.lead.age` itself
+//>
+//> error: cannot borrow `team` more than once in the same call when one borrow is `&mut`
+//>   --> main.kr:13:23
+//>    |
+//> 13 |     print(team, first(&mut team).name, age)
+//>    |           ----        ^^^^^^^^^ second borrow here
+//>    |           |
+//>    |           first borrow here
+//=
+struct User { name: str, age: int }
+
+struct Team { lead: User, users: [User] }
+
+fn first(team: &mut Team) -> &mut User { return &mut team.users[0] }
+
+fn first_copy(team: &mut Team) -> User { return team.users[0].copy() }
+
+fn main() {
+    let mut team = Team(lead: User(name: "ada", age: 1), users: [User(name: "ben", age: 2)])
+    let lead: &mut User = &mut team.lead
+    lead.age = 5
+    let mut other = team.lead.copy()
+    other.age = 6
+    let age: &mut int = &mut team.lead.age
+    *age += 1
+    let mut own = team.lead.age
+    own += 1
+    first(&mut team).age = 7
+    print(first_copy(&mut team).name, team, other, own)
+}
+
+=== a star where a pointer is needed
+struct Pair { one: &str, two: &str }
+
+struct User { name: str, age: int }
+
+fn show(user: &User, times: int) { print(user.name, times) }
+
+fn sum(xs: &[int]) -> int { return xs[0] }
+
+fn main() {
+    let ada = User(name: "ada", age: 1)
+    show(*ada, 2)
+    print(sum(*[1, 2]))
+    let maybe: &User? = *ada
+    let mut pair = Pair(one: "a", two: "b")
+    pair.two = *pair.one
+    print(pair.two, maybe == none)
+}
+//> error: cannot use `*` on `ada`, because it isn't a pointer
+//>   --> main.kr:11:10
+//>    |
+//> 11 |     show(*ada, 2)
+//>    |          ^^^^
+//>    = help: `ada` is the `User` itself, and a `&User` points at it, so write a `&` and not a `*`:
+//>                show(&ada, 2)
+//>
+//> error: cannot use `*` on `[1, 2]`, because it isn't a pointer
+//>   --> main.kr:12:15
+//>    |
+//> 12 |     print(sum(*[1, 2]))
+//>    |               ^^^^^^^
+//>    = help: `[1, 2]` is the `[int]` itself, and a `&[int]` points at it, so write a `&` and not a `*`:
+//>                print(sum(&[1, 2]))
+//>
+//> error: cannot use `*` on `ada`, because it isn't a pointer
+//>   --> main.kr:13:25
+//>    |
+//> 13 |     let maybe: &User? = *ada
+//>    |                         ^^^^
+//>    = help: `ada` is the `User` itself, and a `&User?` points at it, so write a `&` and not a `*`:
+//>                let maybe: &User? = &ada
+//>
+//> error: type mismatch: expected `&str`, found `str`
+//>   --> main.kr:15:16
+//>    |
+//> 15 |     pair.two = *pair.one
+//>    |                ^^^^^^^^^
+//>    = help: the `*` reads the value, and a pointer to it is needed here, so leave out the `*`:
+//>                pair.two = pair.one

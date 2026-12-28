@@ -631,7 +631,7 @@ fn main() {
 fn call(f: &(fn(int) -> int)) -> int { return f(1) }
 
 fn main() { print(call(|x| x + 1)) }
-//> expected `&(fn(i64) -> i64)`, found a closure
+//> expected `&(fn(int) -> int)`, found a closure
 //> give the closure a name first, such as `let f = |x: int| x > 0`, and write `&f` here
 
 === a_closure_in_a_function_that_the_trait_does_not_have
