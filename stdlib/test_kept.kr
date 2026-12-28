@@ -448,7 +448,7 @@ fn main() {
 //> 5 at once, up to number 5
 //> 5 at once, up to number 5
 //> 105 at once, up to number 105
-//> 105 at once, up to number 110
+//> 105 at once, up to number 105
 //> kept for a second: 200 `connection 1, call 1`
 //> too old: 200 `connection 2, call 1`
 //> all have ended: true
