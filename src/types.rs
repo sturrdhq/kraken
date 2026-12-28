@@ -3912,7 +3912,8 @@ impl TypeRegistry {
         Some(Conversion::From { owner: owner.to_string(), function: stored.to_string(), of_trait })
     }
 
-    /// Whether `ty` has the trait `of_trait` in a function with the limits `here`. A pointer to a type with it doesn't.
+    /// Whether `ty` has the trait `of_trait` in a function with the limits `here`. A pointer to a type with it doesn't,
+    /// except for `Equatable`: `==` compares what two pointers lead to.
     pub fn has_trait(&self, ty: &Type, of_trait: &str, here: &[Limit]) -> HasTrait {
         let no = || HasTrait::No { inner: ty.clone(), needs: of_trait.to_string() };
         let owner = match ty {
@@ -3936,9 +3937,8 @@ impl TypeRegistry {
                     false => no(),
                 };
             }
-            // `==` has compared the addresses of two pointers since before there was this trait.
-            Type::Ref { .. } => return no(),
             _ if of_trait == EQUATABLE => return self.is_equatable(ty, here),
+            Type::Ref { .. } => return no(),
             _ if of_trait == HASHABLE => return self.is_hashable(ty, here),
             Type::StrView => return no(),
             _ if [CODABLE, ENCODABLE, DECODABLE].contains(&of_trait) => {
