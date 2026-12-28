@@ -810,8 +810,7 @@ struct CGenerator<'a> {
     has_word_keys: bool,
     /// The types whose `key` gives something that has to be closed, with the function for that.
     ended_keys: HashSet<Type>,
-    /// The maps with a function that closes a new entry after a crash, and whether there is one for a new table.
-    lost_entries: HashSet<(Type, Type)>,
+    /// Whether there is a function already that frees the new table of a map after a crash.
     has_new_tables: bool,
     number_ops: Vec<NumberOp>,
     map_set: HashSet<(Type, Type)>,
@@ -967,7 +966,6 @@ impl<'a> CGenerator<'a> {
             hashed_keys: HashSet::new(),
             has_word_keys: false,
             ended_keys: HashSet::new(),
-            lost_entries: HashSet::new(),
             has_new_tables: false,
             number_ops: Vec::new(),
             map_set: HashSet::new(),
@@ -4427,11 +4425,9 @@ impl<'a> CGenerator<'a> {
             none if none.is_empty() => none,
             drop => format!(" else {{\n{drop}    }}"),
         };
-        let (guard, done) = self.emit_lost_entry(k, v, "own");
         writeln!(
             self.out,
             "KR_UNUSED static inline {val}* {prefix}_get_or_insert({map}* m, {lookup} key{own}, {val} val) {{\n\
-             {guard}\
              \x20   KrMapFound found = {{ KR_MAP_NOWHERE, 0 }};\n\
              \x20   if (KR_LIKELY(m->cap != 0)) {{\n\
              \x20       {find}\n\
@@ -4440,7 +4436,6 @@ impl<'a> CGenerator<'a> {
              \x20       found.slot = {keys}_add(m, sizeof({entry}), key, found.hash);\n\
              \x20       m->entries[found.slot].key = {store_key};\n\
              \x20       {set_val}\n\
-             {done}\
              \x20   }}{drop}\n\
              \x20   return &{entry_val};\n\
              }}"
@@ -4550,13 +4545,10 @@ impl<'a> CGenerator<'a> {
             format!("    if (put.old) {{ {drop_key}{drop_val}}}\n")
         };
 
-        let (guard, done) = self.emit_lost_entry(k, v, "&key");
         writeln!(
             self.out,
             "{link}void {prefix}_set({map}* m, {key} key, {val} val) {{\n\
-             {guard}\
              \x20   KrMapPut put = {keys}_put(m, sizeof({entry}), {key_view});\n\
-             {done}\
              \x20   size_t i = put.slot;\n\
              {drop_old}\
              \x20   m->entries[i].key = key;\n\

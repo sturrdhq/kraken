@@ -74,32 +74,10 @@ impl CGenerator<'_> {
         }
     }
 
-    /// Whether looking for a key of type `k` can crash in the middle, and something has to be freed then. Without tasks, a
-    /// crash ends the program.
+    /// Whether looking for a key of type `k` can crash and the program goes on after it. The caller of a map function still owns
+    /// the key and the value then, so only what the function made itself has to be freed.
     fn can_crash_on(&self, k: &Type) -> bool {
         self.crashes.is_some() && !self.registry.by_key(k).is_empty()
-    }
-
-    /// C code for a function that gets a new key at `key` and its value in `val`: it closes both if a `key` crashes, until the
-    /// second code runs.
-    pub(super) fn emit_lost_entry(&mut self, k: &Type, v: &Type, key: &str) -> (String, String) {
-        let drops = [self.emit_drop_call(k, "lost->key"), self.emit_drop_call(v, "lost->val")];
-        if !self.can_crash_on(k) || drops.iter().all(Option::is_none) {
-            return (String::new(), String::new());
-        }
-        let MapNames { prefix, key: key_ct, val, .. } = self.map_names(k, v);
-        if self.lost_entries.insert((k.clone(), v.clone())) {
-            let drops: Vec<String> = drops.into_iter().flatten().collect();
-            writeln!(
-                self.out,
-                "typedef struct {{ {key_ct}* key; {val}* val; }} {prefix}_Lost;\n\
-                 KR_UNUSED static inline void {prefix}_lost({prefix}_Lost* lost) {{ if (lost->key != NULL) {{ {}; }} }}",
-                drops.join("; ")
-            )
-            .unwrap();
-        }
-        let guard = format!("    __attribute__((cleanup({prefix}_lost))) {prefix}_Lost lost = {{ {key}, &val }};\n");
-        (guard, "    lost.key = NULL;\n".to_string())
     }
 
     /// C code for the function that makes a map larger: it frees the new table if a `key` crashes, until the second code runs.
