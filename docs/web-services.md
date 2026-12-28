@@ -94,10 +94,10 @@ Printed, an error says what happened: `404 Not Found from https://api.example.co
 
 To send a call again, look at the [error](std-http.md#callerror) first:
 
-| Error | The service has |
+| Error | To send it again |
 | :--- | :--- |
-| `WrongCall`, `NoSuchHost`, `NotConnected`, `NotTrusted` | not received it, so it is safe to send it again |
-| All others | maybe done it already, so don't send a payment twice |
+| `WrongCall`, `NoSuchHost`, `NotConnected`, `NotTrusted` | Safe, because the service hasn't received it |
+| All others | The service may have done it already, so don't send a payment twice |
 
 ## Limits
 

@@ -187,7 +187,7 @@ docsIndex.catch(() => {})   // the pages work without it
   const whole = text => {
     if (/^\s*\/\/ file:/m.test(text)) return null
     // These only work on somebody's own computer: C functions, files, other programs and the network.
-    if (/\bextern\b|^import .*"std\/(exec|fs|net|tls)"|\.listen\(/m.test(text)) return null
+    if (/\bextern\b|^import .*"std\/(exec|fs|net|tls)"|\.listen\(|\bhttp\.get\(|\bCall\.\w+\(/m.test(text)) return null
     if (/^fn main\b/m.test(text)) return text
     if (/^(pub |fn |struct |enum |import |const |test |extern )/m.test(text)) return null
     return `fn main() {\n${text.replace(/^(?=.)/gm, '    ')}\n}\n`
