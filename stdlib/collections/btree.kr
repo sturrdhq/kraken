@@ -347,10 +347,12 @@ struct Start[K, V] {
 /// It gets a copy of the nodes and not a `&mut` to the iterator, so that clang can keep the iterator in registers.
 /// The compiler never puts this function into `next`, see `never_inline`. With it, `next` would be too large to become part
 /// of a loop: 2.8 ns instead of 1.1 for a key.
-fn next_above[K, V](nodes: Nodes[K, V], above_at: usize, until: usize, end: &K?) -> Step[
-    K,
-    V,
-]? from nodes {
+fn next_above[K, V](
+    nodes: Nodes[K, V],
+    above_at: usize,
+    until: usize,
+    end: &K?,
+) -> Step[K, V]? from nodes {
     let leaf = nodes.leaf
     let len = leaf.keys.len()
     // The range ends in this leaf, so nothing further up is part of it.
