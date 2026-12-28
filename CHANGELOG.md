@@ -12,6 +12,10 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.
 
+### Repaired
+
+- **The list of functions after a crash is complete in large release builds.** Since 0.4.0, functions could be missing in it, and some had no line: `called by closure 1 in main`, where `called by table at src/main.kr:21:12` belonged before it. It happened in programs so large that Kraken compiles them in several C files, when clang didn't put a small function into the one that calls it. `--debug` was right. If a call can't be found, the list now shows `...` there.
+
 ## 0.6.0
 
 Structs and enums can be keys of maps, an error can be ignored or handled on the spot, letters and bytes are easier to compare, and errors say why and show the line to write. Large values, small tasks, sorting and encryption are faster. A few programs need a small change: the first part says which.
