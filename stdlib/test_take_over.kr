@@ -1,0 +1,463 @@
+import {
+    Connection,
+    Method,
+    Request,
+    Response,
+    Server,
+    ServerConfig,
+    ServerWith,
+    Status,
+} from "http"
+import "std/exec"
+import "std/net"
+import { WakeReason } from "std/net"
+import "std/os"
+import "std/sync"
+import { Mutex } from "std/sync"
+
+/// What the pages share.
+struct App {
+    // How often a function has got a connection.
+    runs: Mutex[int]
+    // `keeper` puts its connection here, so that it stays open without a task.
+    kept: Mutex[[Connection]]
+}
+
+fn value_of(count: &Mutex[int]) -> int {
+    let value: int = count.with_lock(|count| *count)
+    return value
+}
+
+fn new_app() -> App { return App(runs: sync.mutex(0), kept: sync.mutex([])) }
+
+fn echo(app: &App, _request: &Request) -> Response {
+    let runs = app.runs.clone_handle()
+    return Response.take_over("Echo", |conn| {
+        runs.update(|count| *count += 1)
+        talk(conn)
+    })
+}
+
+/// Sends back what it gets, in the task of the page.
+fn talk(conn: Connection) {
+    let mut conn = conn
+    while conn.wait(60000) == WakeReason.Ready {
+        let mut data: [u8] = []
+        let size = conn.read(&mut data, 100000, 0) else _ { return }
+        if size == 0 { return }
+        conn.write_all(&data, 10000) else _ { return }
+    }
+    conn.write_str("bye from a task", 1000) else _ { return }
+}
+
+/// The same without a task between two messages.
+fn quiet(_app: &App, _request: &Request) -> Response {
+    return Response.take_over("echo", |conn| next_message(conn, WakeReason.Ready))
+}
+
+fn next_message(conn: Connection, reason: WakeReason) {
+    let mut conn = conn
+    if reason == WakeReason.Stopped {
+        conn.write_str("bye without a task", 1000) else _ { return }
+        return
+    }
+    while conn.wait(0) == WakeReason.Ready {
+        let mut data: [u8] = []
+        let size = conn.read(&mut data, 100000, 0) else _ { return }
+        if size == 0 { return }
+        conn.write_all(&data, 10000) else _ { return }
+    }
+    conn.park(-1, next_message) else _ { return }
+}
+
+/// Keeps a second handle, although the function ends at once.
+fn keeper(app: &App, _request: &Request) -> Response {
+    let kept = app.kept.clone_handle()
+    return Response.take_over("echo", |conn| {
+        let second: Connection = conn.clone_handle()
+        kept.update_with(second, |all, one| all.push(one))
+    })
+}
+
+/// Closes it, and keeps what is left of it.
+fn closer(app: &App, _request: &Request) -> Response {
+    let kept = app.kept.clone_handle()
+    return Response.take_over("echo", |conn| {
+        let mut conn: Connection = conn
+        conn.close_now(100)
+        kept.update_with(conn, |all, one| all.push(one))
+    })
+}
+
+fn crasher(_app: &App, _request: &Request) -> Response {
+    return Response.take_over("echo", |conn| {
+        let list = [1, 2, 3]
+        print(list[conn.peer_port() as usize])
+    })
+}
+
+/// It asks for another protocol by itself, and needs nothing from the server but the right header.
+fn newer(_app: &App, _request: &Request) -> Response {
+    let mut response = Response.text(Status.UpgradeRequired, "newer\n")
+    response.headers.set("Upgrade", "websocket") else _ { return response }
+    return response
+}
+
+/// These two make no sense.
+fn only_the_status(_app: &App, _request: &Request) -> Response {
+    return Response.new(Status.SwitchingProtocols)
+}
+
+fn another_status(app: &App, request: &Request) -> Response {
+    let mut response = echo(app, request)
+    response.status = Status.Ok
+    return response
+}
+
+fn hello(_app: &App, _request: &Request) -> Response { return Response.text(Status.Ok, "hello\n") }
+
+fn new_server(config: ServerConfig, app: App) -> ServerWith[App] fails str {
+    let mut server = ServerWith.with_config(app, config)
+    try server.get("/", hello)
+    try server.get("/echo", echo)
+    try server.post("/echo", echo)
+    try server.get("/quiet", quiet)
+    try server.get("/keeper", keeper)
+    try server.get("/closer", closer)
+    try server.get("/crasher", crasher)
+    try server.get("/newer", newer)
+    try server.get("/status", only_the_status)
+    try server.get("/another", another_status)
+    return server
+}
+
+/// Somebody who visits the server, and sees each byte.
+struct Visitor {
+    stream: net.TcpStream
+    got: [u8]
+
+    fn new(port: u16) -> Visitor fails str {
+        return Visitor(stream: try net.TcpStream.connect("127.0.0.1", port, 5000), got: [])
+    }
+
+    fn send(&mut self, text: &str) fails str { try self.stream.write_str(text, 5000) }
+
+    /// Returns the next `size` bytes, or fewer if the connection ends before.
+    fn take(&mut self, size: usize) -> str fails str {
+        while self.got.len() < size {
+            if (try self.stream.read(&mut self.got, 100000, 5000)) == 0 { break }
+        }
+        let end = size < self.got.len() ? size : self.got.len()
+        let text = str.from_utf8(self.got[0..end]) else str("no text")
+        self.got = self.got[end..self.got.len()].copy()
+        return text
+    }
+
+    /// Returns the next response on one line, without its date.
+    fn response(&mut self) -> str fails str {
+        let mut head = str("")
+        while !head.ends_with("\r\n\r\n") {
+            let next = try self.take(1)
+            if next.is_empty() { return f"{head}and then the end" }
+            head.push_str(&next)
+        }
+        let mut lines: [str] = []
+        let mut size = 0
+        for line in head.split("\r\n") {
+            if line.is_empty() || line.starts_with("date: ") { continue }
+            if line.starts_with("x-") || line.starts_with("content-type") { continue }
+            if line.starts_with("content-length: ") {
+                size = line[16..line.len()].parse_int() else 0
+                continue
+            }
+            lines.push(str(line))
+        }
+        return f"{lines.join(" | ")}{size > 0 ? " > " : ""}{(try self.take(size as usize)).trim()}"
+    }
+
+    /// Whether nothing arrives for a while, and the connection stays open.
+    fn hears_nothing(&self, ms: int) -> bool {
+        self.stream.wait(ms) else _ { return true }
+        return false
+    }
+}
+
+const ASKS: &str = "host: a\r\nconnection: keep-alive, Upgrade\r\nupgrade: h2c, ECHO\r\n\r\n"
+
+fn enter(port: u16, path: &str) -> Visitor fails str {
+    let mut visitor = try Visitor.new(port)
+    try visitor.send(&f"GET {path} HTTP/1.1\r\n{ASKS}")
+    let answer = try visitor.response()
+    if !answer.starts_with("HTTP/1.1 101 ") { fail answer }
+    return visitor
+}
+
+/// The same, but it waits for a place, because one can come back a moment after its visitor has left.
+fn enter_soon(port: u16, path: &str) -> Visitor fails str {
+    for _ in 0..500 {
+        let visitor = enter(port, path) else err {
+            if !err.starts_with("HTTP/1.1 503 ") { fail err }
+            sync.sleep_ms(10)
+            continue
+        }
+        return visitor
+    }
+    fail str("no place got free")
+}
+
+fn what_comes_next_belongs_to_the_function(port: u16) fails str {
+    // Two requests and the first bytes of the other protocol, all at once.
+    let mut visitor = try Visitor.new(port)
+    try visitor.send(&f"GET / HTTP/1.1\r\nhost: a\r\n\r\nGET /echo HTTP/1.1\r\n{ASKS}early")
+    print(try visitor.response())
+    print(try visitor.response())
+    print(try visitor.take(5))
+    try visitor.send("later")
+    print(try visitor.take(5))
+    // No request ever had so much.
+    let mut large = str("")
+    for i in 0..30000 { large.push_str(&f"{i} ") }
+    try visitor.send(&large)
+    print((try visitor.take(large.len())) == large)
+    try visitor.stream.shutdown_write()
+    print((try visitor.take(1)).is_empty())
+
+    let mut second = try Visitor.new(port)
+    try second.send(&f"POST /echo HTTP/1.1\r\ncontent-length: 4\r\n{ASKS}body{large}")
+    print(try second.response())
+    print((try second.take(large.len())) == large)
+}
+
+/// After each of them, the connection is still good for a normal request, as long as the request allows that.
+fn wrong_requests_get_426(port: u16, app: &App) fails str {
+    let before = value_of(&app.runs)
+    let mut visitor = try Visitor.new(port)
+    for headers in [
+        "", "connection: Upgrade\r\nupgrade: websocket\r\n",
+        "connection: Upgrade\r\nupgrade: echo/2, echoes\r\n", "upgrade: echo\r\n",
+        "connection: Upgrade\r\n",
+    ] {
+        try visitor.send(&f"GET /echo HTTP/1.1\r\nhost: a\r\n{headers}\r\n")
+        print(try visitor.response())
+    }
+    try visitor.send("GET /echo HTTP/1.1\r\nhost: a\r\nconnection: close, Upgrade\r\n\r\n")
+    print(try visitor.response())
+    print((try visitor.take(1)).is_empty())
+    let mut head = try Visitor.new(port)
+    try head.send(&f"HEAD /echo HTTP/1.1\r\n{ASKS}")
+    print((try head.take(12)).slice(9, 12) else "")
+    let mut old = try Visitor.new(port)
+    try old.send(&f"GET /echo HTTP/1.0\r\n{ASKS}")
+    print(try old.response())
+    print(value_of(&app.runs) == before)
+}
+
+/// The header `upgrade` is only for the next one who gets it, so `connection` has to name it.
+fn other_pages_can_ask_for_it(port: u16) fails str {
+    let mut visitor = try Visitor.new(port)
+    try visitor.send("GET /newer HTTP/1.1\r\nhost: a\r\n\r\n")
+    print(try visitor.response())
+    try visitor.send("GET /newer HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n")
+    print(try visitor.response())
+}
+
+fn a_wrong_page_gets_500(port: u16) fails str {
+    for path in ["/status", "/another"] {
+        let mut visitor = try Visitor.new(port)
+        try visitor.send(&f"GET {path} HTTP/1.1\r\n{ASKS}")
+        print(try visitor.response())
+    }
+}
+
+/// Returns how many can come in. It tries again if there are too few, see `enter_soon`.
+fn free_places(port: u16, wanted: usize) -> usize fails str {
+    let mut found = 0usize
+    for _ in 0..100 {
+        let mut inside: [Visitor] = []
+        // One more than there should be is enough to see a mistake.
+        while inside.len() <= wanted {
+            let one = enter(port, "/quiet") else _ { break }
+            inside.push(one)
+        }
+        found = inside.len()
+        if found == wanted { break }
+        inside = []
+        sync.sleep_ms(10)
+    }
+    return found
+}
+
+/// There are 3 places. Each one counts until the last handle of its connection is gone, also without a task.
+fn only_so_many_at_once(port: u16, app: &App) fails str {
+    let mut closed = try enter_soon(port, "/closer")
+    print((try closed.take(1)).is_empty())
+    print(try free_places(port, 3))
+    let first = try enter_soon(port, "/echo")
+    let second = try enter_soon(port, "/keeper")
+    print(try free_places(port, 1))
+    let mut third = try enter_soon(port, "/quiet")
+    // It is parked again after this, and still has its place.
+    try third.send("x")
+    print(try third.take(1))
+    let mut fourth = try Visitor.new(port)
+    try fourth.send(&f"GET /echo HTTP/1.1\r\n{ASKS}")
+    print(try fourth.response())
+    print((try fourth.take(1)).is_empty())
+    // There is still room for normal pages.
+    fourth = try Visitor.new(port)
+    try fourth.send("GET / HTTP/1.1\r\nhost: a\r\n\r\n")
+    print(try fourth.response())
+    print(second.hears_nothing(20))
+    app.kept.update(|all| all.clear())
+    print(try free_places(port, 1))
+    print(first.hears_nothing(0), third.hears_nothing(0))
+    let mut last = second
+    print((try last.take(1)).is_empty())
+}
+
+/// The server closes a silent connection after 200 ms, and each one after 5 requests. None of that counts here.
+fn the_limits_of_the_server_are_over(port: u16) fails str {
+    let mut visitors = [try enter_soon(port, "/echo"), try enter_soon(port, "/quiet")]
+    for i in 0..2 {
+        print(visitors[i].hears_nothing(500))
+        for number in 0..10 {
+            try visitors[i].send(&f"{number}")
+            print_if_wrong(&(try visitors[i].take(1)), &f"{number}")
+        }
+    }
+}
+
+fn print_if_wrong(got: &str, wanted: &str) {
+    if got != wanted { print("wrong:", got, "instead of", wanted) }
+}
+
+/// Returns what they hear when the server stops.
+fn both_hear_of_the_end(port: u16) -> str fails str {
+    let mut visitors = [try enter_soon(port, "/echo"), try enter_soon(port, "/quiet")]
+    try net.stop()
+    return f"{try visitors[0].take(100)}, {try visitors[1].take(100)}"
+}
+
+fn visit_all(port: u16, app: &App, crashes: bool) fails str {
+    if crashes {
+        try crash(port)
+        return
+    }
+    try what_comes_next_belongs_to_the_function(port)
+    try wrong_requests_get_426(port, app)
+    try other_pages_can_ask_for_it(port)
+    try only_so_many_at_once(port, app)
+    try the_limits_of_the_server_are_over(port)
+    print(try both_hear_of_the_end(port))
+}
+
+/// A crash only closes its own connection. The program ends with 1, so this is in another process.
+fn crash(port: u16) fails str {
+    try a_wrong_page_gets_500(port)
+    let mut visitor = try enter_soon(port, "/crasher")
+    print((try visitor.take(1)).is_empty())
+    print(try free_places(port, 3))
+    try net.stop()
+}
+
+fn visit(port: u16, app: App, crashes: bool) {
+    visit_all(port, &app, crashes) else err {
+        print("failed:", err)
+        net.stop() else _ { return }
+        return
+    }
+}
+
+fn small_config() -> ServerConfig {
+    let mut config = ServerConfig.standard()
+    config.max_taken_connections = 3
+    config.read_timeout_ms = 200
+    config.max_requests_per_conn = 10
+    return config
+}
+
+fn without_a_server() fails str {
+    let app = new_app()
+    let runs = app.runs.clone_handle()
+    let server = try new_server(ServerConfig.standard(), app)
+    let mut request = try Request.new(Method.Get, "/echo")
+    let response = server.handle(&mut request)
+    print(response.status, response.headers.get("upgrade") else "", value_of(&runs))
+    let text = str.from_utf8(&response.to_bytes(&request)) else str("")
+    print(text.replace("\r\n", "|"))
+    let mut config = ServerConfig.standard()
+    config.max_taken_connections = -1
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    Server.with_config(config).listen_on(listener) else err {
+        print(err)
+        return
+    }
+}
+
+fn main() fails str {
+    let args = os.args()
+    let app = new_app()
+    let mine = App(runs: app.runs.clone_handle(), kept: app.kept.clone_handle())
+    let server = try new_server(small_config(), app)
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    let port = listener.port()
+    let crashes = args.len() > 1
+    if !crashes {
+        try without_a_server()
+        let out = try exec.run(&args[0], &["crash"], 60000)
+        print(f"{out.stdout}exit {out.code}, {out.stderr.contains("list index out of bounds")}")
+        print(out.stderr.contains("the status `SwitchingProtocols` only works with"))
+        print(out.stderr.contains("`Response.take_over` needs the status `SwitchingProtocols`"))
+    }
+    // The server waits for this task when it stops.
+    sync.spawn3(visit, port, mine, crashes)
+    try server.listen_on(listener)
+    print("the server has ended")
+}
+
+//> SwitchingProtocols Echo 0
+//> HTTP/1.1 101 Switching Protocols|upgrade: Echo|connection: Upgrade||
+//> `max_taken_connections` can't be less than 0
+//> HTTP/1.1 500 Internal Server Error | connection: close > 500 Internal Server Error
+//> HTTP/1.1 500 Internal Server Error | connection: close > 500 Internal Server Error
+//> true
+//> 3
+//> the server has ended
+//> exit 1, true
+//> true
+//> true
+//> HTTP/1.1 200 OK | connection: keep-alive > hello
+//> HTTP/1.1 101 Switching Protocols | upgrade: Echo | connection: Upgrade
+//> early
+//> later
+//> true
+//> true
+//> HTTP/1.1 101 Switching Protocols | upgrade: Echo | connection: Upgrade
+//> true
+//> HTTP/1.1 426 Upgrade Required | upgrade: Echo | connection: Upgrade, keep-alive > 426 Upgrade Required
+//> HTTP/1.1 426 Upgrade Required | upgrade: Echo | connection: Upgrade, keep-alive > 426 Upgrade Required
+//> HTTP/1.1 426 Upgrade Required | upgrade: Echo | connection: Upgrade, keep-alive > 426 Upgrade Required
+//> HTTP/1.1 426 Upgrade Required | upgrade: Echo | connection: Upgrade, keep-alive > 426 Upgrade Required
+//> HTTP/1.1 426 Upgrade Required | upgrade: Echo | connection: Upgrade, keep-alive > 426 Upgrade Required
+//> HTTP/1.1 426 Upgrade Required | upgrade: Echo | connection: Upgrade, close > 426 Upgrade Required
+//> true
+//> 426
+//> HTTP/1.1 426 Upgrade Required | upgrade: Echo | connection: Upgrade, keep-alive > 426 Upgrade Required
+//> true
+//> HTTP/1.1 426 Upgrade Required | upgrade: websocket | connection: Upgrade, keep-alive > newer
+//> HTTP/1.1 426 Upgrade Required | upgrade: websocket | connection: Upgrade, close > newer
+//> true
+//> 3
+//> 1
+//> x
+//> HTTP/1.1 503 Service Unavailable | connection: close > 503 Service Unavailable
+//> true
+//> HTTP/1.1 200 OK | connection: keep-alive > hello
+//> true
+//> 1
+//> true true
+//> true
+//> true
+//> true
+//> bye from a task, bye without a task
+//> the server has ended
