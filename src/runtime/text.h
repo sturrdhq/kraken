@@ -377,6 +377,7 @@ KR_UNUSED static inline void kr_text_reserve(KrStr* b, size_t extra) {
     }
 }
 
+#if defined(__APPLE__)
 /* Copies `len` bytes, 1 to 16. The first and the last ones may overlap, so there is no loop, and nothing outside is read or
  * written. It is a function of its own, because it stands behind every `push_str`: in each of those places, it would make a
  * program with many of them 20 % larger. */
@@ -402,14 +403,18 @@ KR_UNUSED KR_NOINLINE static void kr_text_copy_few(uint8_t* to, const uint8_t* f
         to[len - 1u] = last;
     }
 }
+#endif
 
-/* For a text that isn't empty. Most pieces are short, and for those `memcpy` takes twice as long, or longer. */
+/* For a text that isn't empty. Most pieces are short, and for a word the `memcpy` of macOS takes twice as long. The one of Linux is
+ * fast for them too: with this, a program with many `push_str` would take 60 % longer there on ARM and get 6 to 8 % larger. */
 KR_UNUSED static inline void kr_text_copy(uint8_t* to, KrStrView s) {
+#if defined(__APPLE__)
     if (!KR_FIXED(s.len) && s.len <= 16u) {
         kr_text_copy_few(to, s.ptr, s.len);
-    } else {
-        memcpy(to, s.ptr, s.len);
+        return;
     }
+#endif
+    memcpy(to, s.ptr, s.len);
 }
 
 /* Adds text to the end. The text must not point into `b`. */
