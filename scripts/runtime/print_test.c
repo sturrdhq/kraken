@@ -3,7 +3,7 @@
  *   print_test one       each line up to 64 KB is one call, and no byte of a longer one is wrong
  *   print_test waits     nothing is lost if the pipe is full and never waits
  *   print_test signals   nothing is lost if signals interrupt the calls
- *   print_test ends      what C code printed comes first, and an output that is closed stops nothing
+ *   print_test ends      what C code printed comes first, and an output that is gone stops nothing
  *   print_test full FILE a file with a limit: the program ends with the reason
  */
 #include "kraken_rt.h"
@@ -173,6 +173,12 @@ static void ends(void) {
     close(out[0]);
     for (size_t most = 10; most < MOST; most *= 5u) print_line(50, most, most);
     check_lock("nobody reads the pipe");
+    int window = posix_openpt(O_RDWR | O_NOCTTY);
+    CHECK(window >= 0 && grantpt(window) == 0 && unlockpt(window) == 0, "a terminal");
+    output_is(open(ptsname(window), O_RDWR | O_NOCTTY));
+    close(window);
+    for (size_t most = 10; most < MOST; most *= 5u) print_line(50, most, most);
+    check_lock("the terminal is gone");
     close(STDOUT_FILENO);
     for (size_t most = 10; most < MOST; most *= 5u) print_line(50, most, most);
     check_lock("there is no output");

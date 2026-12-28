@@ -31,7 +31,7 @@ typedef struct KrWriter {
     size_t sent;              /* so many bytes are out already, but still in the text */
     int fd;
     int err;                  /* the first error. After it, nothing more is written */
-    bool told;                /* the program knows about the error */
+    bool told;                /* the program knows about the error, or nobody could read the output any more */
     bool held;                /* the end of the program has the lock */
     struct KrWriter* before;
     struct KrWriter* next;
@@ -102,9 +102,14 @@ KR_UNUSED static bool kr_writer_is_std(const KrWriter* w) { return w->fd == STDO
 KR_UNUSED static void kr_writer_send(KrWriter* w, size_t to, KrStrView more) {
     if (to == w->sent && more.len == 0) return;
     struct iovec parts[2] = {{w->text + w->sent, to - w->sent}, {(uint8_t*)(uintptr_t)more.ptr, more.len}};
-    int err = w->err != 0 ? w->err : kr_out_all(w->fd, parts, 2);
-    /* For `print` too, it is no error if there never was an output. */
-    w->err = err == EBADF && kr_writer_is_std(w) ? 0 : err;
+    if (w->err == 0) {
+        w->err = kr_out_all(w->fd, parts, 2);
+        if (w->err != 0 && kr_writer_is_std(w) && kr_out_is_gone(w->fd, w->err)) {
+            /* As for `print`, that is no reason for a message, and no error at all if there never was an output. */
+            if (w->err == EBADF) w->err = 0;
+            else w->told = true;
+        }
+    }
     w->sent = to;
 }
 
@@ -181,10 +186,8 @@ KR_UNUSED static inline void kr_writer_add(KrWriter* w, KrStrView data) {
     }
 }
 
-/* An error that no `flush` has told must not get lost. One message is enough for all writers. If only nobody reads the pipe
- * any more, as with `| head -1`, that is no reason for one, as with `print`. */
+/* An error that no `flush` has told must not get lost. One message is enough for all writers. */
 KR_UNUSED KR_COLD static void kr_writers_complain(int err) {
-    if (err == EPIPE) return;
     if (atomic_exchange(&kr_writers.failed, true)) return;
     KrStr why = kr_err_text(err);
     KrStr all = {NULL, 0, 0};
@@ -195,14 +198,17 @@ KR_UNUSED KR_COLD static void kr_writers_complain(int err) {
     kr_str_drop(&why);
 }
 
-KR_UNUSED static int kr_writer_flush(KrWriter* w) {
+/* Hands over all. Returns the error, or only one that nobody knows about. */
+KR_UNUSED static int kr_writer_empty(KrWriter* w, bool only_new) {
     kr_writer_hold(w);
     kr_writer_hand_over(w, w->used, (KrStrView){NULL, 0});
-    int err = w->err;
+    int err = only_new && w->told ? 0 : w->err;
     if (err != 0) w->told = true;
     kr_writer_let_go(w);
     return err;
 }
+
+KR_UNUSED static int kr_writer_flush(KrWriter* w) { return kr_writer_empty(w, false); }
 
 /* ---- All writers ---- */
 
@@ -300,9 +306,8 @@ KR_UNUSED static KrWriter* kr_writer_open(int fd) {
 }
 
 KR_UNUSED static void kr_writer_close(KrWriter* w) {
-    bool told = w->told;
-    int err = kr_writer_flush(w);
-    if (err != 0 && !told) kr_writers_complain(err);
+    int err = kr_writer_empty(w, true);
+    if (err != 0) kr_writers_complain(err);
     pthread_mutex_lock(&kr_writers.lock);
     if (w->before != NULL) w->before->next = w->next;
     else kr_writers.first = w->next;

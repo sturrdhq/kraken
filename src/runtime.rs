@@ -24,6 +24,7 @@ pub static KRAKEN_RUNTIME_H: &str = concat!(
 #include <unistd.h>
 #include <errno.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <time.h>
 #if defined(__linux__)
@@ -2473,6 +2474,8 @@ KR_UNUSED KR_NOINLINE KR_COMPACT static int kr_out_all(int fd, struct iovec* par
             if (poll(&room, 1, -1) > 0 && (room.revents & POLLNVAL) != 0) nanosleep(&moment, NULL);
         } else if (n < 0 && errno != EINTR) {
             return errno;
+        } else if (n == 0) {
+            return EIO; /* no system does this, but it would never end */
         }
         for (size_t done = n > 0 ? (size_t)n : 0; done > 0;) {
             size_t part = done < parts->iov_len ? done : parts->iov_len;
@@ -2485,6 +2488,14 @@ KR_UNUSED KR_NOINLINE KR_COMPACT static int kr_out_all(int fd, struct iovec* par
             }
         }
     }
+}
+
+/* Whether nobody can read what this output gets: the other end of the pipe is closed, the window of the terminal is gone,
+ * or the program never had an output. Then the program goes on. */
+KR_UNUSED KR_NOINLINE KR_COLD static bool kr_out_is_gone(int fd, int err) {
+    struct stat file;
+    if (err == EIO) return fstat(fd, &file) == 0 && S_ISCHR(file.st_mode);
+    return err == EPIPE || err == ECONNRESET || err == EBADF;
 }
 
 /* Such as a disk that is full. */
@@ -2538,7 +2549,7 @@ KR_UNUSED KR_NOINLINE static int kr_line_out(struct iovec* parts, int count, boo
     } else { /* C code has made `stdout` something else, such as a text in memory */
         for (int i = 0; i < count; i++) fwrite(parts[i].iov_base, 1, parts[i].iov_len, stdout);
     }
-    if (err == EPIPE || err == EBADF) err = 0; /* nobody reads it, or there never was an output: the program goes on */
+    if (KR_UNLIKELY(err != 0) && kr_out_is_gone(fd, err)) err = 0;
     line->holds = !ends && err == 0;
     if (!line->holds) funlockfile(stdout);
     return err;
