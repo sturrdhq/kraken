@@ -76,7 +76,7 @@ def run(kraken, f, seconds=20):
     finally: os.remove(f + '.kr')
     if c.returncode: return 'CRASH emit-c ' + c.stderr[-300:], ''
     open(f + '.c', 'w').write(c.stdout)
-    c = subprocess.run(['/usr/bin/clang', '-std=c11', '-include', TRACK, *QUIET, '-fwrapv', '-O1', '-fsanitize=address,undefined', '-o', f + '.bin', f + '.c', '-lm'], capture_output=True, text=True)
+    c = subprocess.run(['/usr/bin/clang', '-std=c11', '-include', TRACK, *QUIET, *(['-fexceptions'] if 'needs the flag -fexceptions' in c.stdout else []), '-fwrapv', '-O1', '-fsanitize=address,undefined', '-o', f + '.bin', f + '.c', '-lm'], capture_output=True, text=True)
     if c.returncode: return 'C ERROR ' + c.stderr[:300], ''
     try: c = subprocess.run([f + '.bin'], capture_output=True, text=True, timeout=seconds, env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0:symbolize=0'})
     except subprocess.TimeoutExpired: return 'endless loop', ''

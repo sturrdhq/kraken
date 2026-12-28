@@ -266,7 +266,8 @@ impl<'a> CFn<'a> {
                 self.calls += usize::from(!is_head && is_called && word.starts_with("kr_"));
             }
         }
-        if is_head || line.starts_with("KR_UNUSED ") {
+        // The lines with `#` only give a parameter its name.
+        if is_head || line.starts_with("KR_UNUSED ") || line.starts_with('#') {
             return;
         }
         self.size += if has_facts { size_with_facts(line) } else { line.len().saturating_sub(long + calls::size_of_marks(line)) };

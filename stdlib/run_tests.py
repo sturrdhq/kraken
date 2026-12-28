@@ -4220,12 +4220,18 @@ def real_website(docs_program, program):
         todo = found
     missing = [name for name in [*(f"/docs/{name}" for name in pages), "/playground.html", "/search"] if name not in seen]
     problems += [f"no page has a link to {name}" for name in missing]
-    with open(os.path.join(ROOT, "site", "js", "playground.js")) as f:
-        asked = re.findall(r"ask\('([^']*)'\)", f.read())
-    calls = [program_bytes(f"/{address}", {"file": "moved.kr", "code": "fn main() {}\n"}) for address in asked]
-    answers, problem = website_answers(program, files, pages, calls)
-    if problem or len(asked) != 2 or any(answer[0][0] != 200 for answer in answers):
-        problems.append(f"the playground asks for {asked}, and gets {answers}: {problem}")
+    # Where the scripts send a program to, such as `editor.run('api/run', ..)`, seen from a page that has the script. In
+    # editor.js itself, the address is always a variable.
+    scripts = [("playground.js", "/playground.html", 2), ("docs.js", f"/docs/{next(iter(pages))}", 1), ("editor.js", "/", 0)]
+    for script, page, count in scripts:
+        with open(os.path.join(ROOT, "site", "js", script)) as f:
+            names = re.findall(r"\b(?:ask|run)\(\s*['\"`]([^'\"`]*)", f.read())
+        asked = sorted({urllib.parse.urljoin(page, name) for name in names})
+        calls = [program_bytes(address, {"file": "moved.kr", "code": "fn main() {}\n"}) for address in asked]
+        answers, problem = website_answers(program, files, pages, calls) if calls else ([], None)
+        got = [answer[0][0] for answer in answers]
+        if problem or len(asked) != count or any(status != 200 for status in got):
+            problems.append(f"{script} sends programs to {asked}, not to {count} addresses that work: {problem or got}")
     return "\n".join(problems) or None
 
 

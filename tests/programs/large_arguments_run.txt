@@ -1,0 +1,571 @@
+// Values that don't fit in registers, as arguments. A function gets the address of one, and may count on it as its own. The
+// output is after `//>`.
+=== the_caller_keeps_its_own
+struct Place { x: int, y: int, z: int }
+
+fn sum(p: Place) -> int { return p.x + p.y * 10 + p.z * 100 }
+
+fn raised(p: Place) -> Place {
+    let mut q = p
+    q.x += 5
+    q.y = q.x
+    return q
+}
+
+fn last(items: [int; 4]) -> int {
+    let mut own = items
+    own[0] = own[3] * 2
+    own[3] = own[0] + 1
+    return own[3]
+}
+
+fn two(a: [int; 4], b: [int; 4]) -> int {
+    let mut c = a
+    c[1] = b[0] + 50
+    return c[1] + a[1] + b[1]
+}
+
+fn main() {
+    let p = Place(x: 1, y: 2, z: 3)
+    let look = &p
+    print(sum(raised(Place(x: look.x, y: look.y, z: look.z))), look.x, look.y)
+    print(sum(p))
+    let mut a: [int; 4] = [1, 2, 3, 4]
+    let seen = &a
+    print(last(a), last(a), seen[0], seen[3])
+    print(two(a, a), a)
+    for i in 0..3 {
+        a[1] = last(a) + i
+        print(last(a), a)
+    }
+    print(last([7, 8, 9, 10]), last(a))
+}
+//> 366 1 2
+//> 321
+//> 9 9 1 4
+//> 55 [1, 2, 3, 4]
+//> 9 [1, 9, 3, 4]
+//> 9 [1, 10, 3, 4]
+//> 9 [1, 11, 3, 4]
+//> 21 9
+
+=== it_gets_what_is_replaced
+struct User { name: str, id: int, seen: int, more: int }
+
+fn next(old: User) -> User { return User(name: f"{old.name}+", id: old.seen, seen: old.id, more: old.more + 1) }
+
+fn turned(old: User) -> User { return User(name: old.name, id: old.more, seen: old.id, more: old.seen) }
+
+fn joined(a: User, b: User) -> User { return User(name: f"{b.name}{a.name}", id: b.id, seen: a.id, more: a.seen + b.more) }
+
+fn count(user: User, left: int) -> int {
+    if left == 0 { return user.name.len() as int }
+    return count(next(user), left - 1) + 1
+}
+
+fn main() {
+    let mut user = User(name: "a", id: 1, seen: 2, more: 3)
+    user = next(user)
+    print(user)
+    user = turned(user)
+    print(user)
+    for _ in 0..3 { user = next(turned(user)) }
+    print(user)
+    user = joined(user, User(name: "b", id: 7, seen: 8, more: 9))
+    print(user)
+    print(count(user, 40))
+}
+//> User(name: "a+", id: 2, seen: 1, more: 4)
+//> User(name: "a+", id: 4, seen: 2, more: 1)
+//> User(name: "a++++", id: 4, seen: 2, more: 4)
+//> User(name: "ba++++", id: 7, seen: 4, more: 11)
+//> 86
+
+=== out_of_fields_lists_and_maybe
+struct User { name: str, id: int, seen: int, more: int }
+
+struct Team { first: User, second: User?, all: [User] }
+
+fn make(id: int) -> User { return User(name: f"u{id}", id: id, seen: id * 2, more: id * 3) }
+
+fn sum(user: User) -> int { return user.id + user.seen + user.more }
+
+fn sum_of(user: User?) -> int {
+    let there = user else { return -1 }
+    return sum(there)
+}
+
+fn sum_all(users: [User]) -> int {
+    let mut all = 0
+    let mut rest = users
+    while true {
+        let user = rest.pop() else { return all }
+        all += sum(user)
+    }
+    return all
+}
+
+fn tried(id: int) -> User fails str {
+    if id < 0 { fail f"{id} is too small" }
+    return make(id)
+}
+
+fn both(a: int, b: int) -> int fails str { return sum(try tried(a)) + sum(try tried(b)) }
+
+fn main() {
+    let team = Team(first: make(1), second: make(2), all: [make(3), make(4)])
+    print(sum(team.first), sum_of(team.second), sum_all(team.all))
+    print(sum_of(none), sum_of(make(5)))
+    let mut users = [make(6), make(7), make(8)]
+    let last = users.pop() else { return }
+    print(sum(last), users.len())
+    let good = both(1, 2) else -1
+    print(good)
+    let bad = both(1, -2) else why {
+        print(why)
+        return
+    }
+    print(bad)
+}
+//> 6 12 42
+//> -1 30
+//> 48 2
+//> 18
+//> -2 is too small
+
+=== function_values_and_closures
+struct Place { x: int, y: int, z: int }
+
+struct User { name: str, id: int, seen: int, more: int }
+
+fn sum(p: Place) -> int { return p.x + p.y + p.z }
+
+fn mixed(p: Place) -> int { return p.x * 100 + p.y * 10 + p.z }
+
+fn use_it(f: fn(Place) -> int, p: Place) -> int { return f(p) + f(Place(x: 1, y: 1, z: 1)) }
+
+fn with(f: &mut fn(User), id: int) { f(User(name: f"u{id}", id: id, seen: 0, more: 0)) }
+
+fn main() {
+    let p = Place(x: 1, y: 2, z: 3)
+    print(use_it(sum, p), use_it(mixed, Place(x: 4, y: 5, z: 6)))
+    let add = 1000
+    print(use_it(|p| p.x + add, Place(x: 7, y: 8, z: 9)))
+    let mut names: [str] = []
+    with(|user| names.push(user.name), 3)
+    with(|user| names.push(f"{user.name}!"), 4)
+    print(names)
+    let mut rows = [[3, 1, 1], [1, 9, 2], [2, 5, 3]]
+    rows.sort_by(|a, b| a[0] < b[0])
+    print(rows)
+    rows.retain(|row| row[1] > 1)
+    print(rows)
+    let kept: [fn(Place) -> int] = [sum, mixed, |p| p.z - add]
+    for f in kept { print(f(Place(x: 1, y: 2, z: 3))) }
+}
+//> 9 567
+//> 2008
+//> ["u3", "u4!"]
+//> [[1, 9, 2], [2, 5, 3], [3, 1, 1]]
+//> [[1, 9, 2], [2, 5, 3]]
+//> 6
+//> 123
+//> -997
+
+=== tasks_and_caught_panics
+import "std/sync"
+
+struct User { name: str, id: int, seen: int, more: int }
+
+fn make(id: int) -> User { return User(name: f"u{id}", id: id, seen: id * 2, more: id * 3) }
+
+fn length(user: User) -> int { return user.name.len() as int + user.more }
+
+fn send(user: User, to: sync.Sender[int]) { to.send(length(user)) }
+
+fn show(user: User) { assert(user.more == user.id * 3 && user.name.len() == 2) }
+
+fn risky(user: User) -> int {
+    let items = [1, 2, 3]
+    return items[user.id]
+}
+
+fn renamed(user: User) -> User {
+    assert(user.id != 9, "nine")
+    return User(name: f"{user.name}?", id: user.id, seen: user.more, more: user.seen)
+}
+
+fn main() {
+    let one = sync.spawn(|| length(make(10)))
+    let user = make(20)
+    let two = sync.spawn(|| length(user))
+    print(one.wait(), two.wait())
+    let c = sync.channel[int](4)
+    for i in 1..4 {
+        let user = make(i)
+        let to = c.sender.clone_handle()
+        sync.spawn(|| send(user, to))
+        sync.spawn1(show, make(i + 4))
+    }
+    sync.wait_all(-1)
+    let mut all = 0
+    for _ in 0..3 { all += c.receiver.recv() else 0 }
+    print(all)
+    print(sync.catch_panic(|| risky(make(2))), sync.catch_panic(|| risky(make(3))))
+    print(sync.catch_panic(renamed, make(8)), sync.catch_panic(renamed, make(9)))
+}
+//> 33 63
+//> 24
+//> 3 none
+//> User(name: "u8?", id: 8, seen: 24, more: 16) none
+
+=== methods_that_the_language_calls
+struct File {
+    name: str
+    id: int
+    seen: int
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+struct Key {
+    a: int
+    b: int
+    c: int
+
+    fn moved(self, by: Key) -> Key { return Key(a: self.a + by.a, b: self.b + by.b, c: self.c + by.c) }
+
+    pub fn equals(&self, other: &Key) -> bool { return self.a == other.a }
+}
+
+impl Debug for Key {
+    fn string(&self) -> str { return f"<{self.a} {self.b} {self.c}>" }
+}
+
+fn open(name: &str) -> File { return File(name: str(name), id: 1, seen: 2) }
+
+fn take(file: File) { print("take", file.name) }
+
+fn pass(file: File) -> File { return file }
+
+fn first(a: File, b: File) -> File {
+    print("first", a.name, b.name)
+    return a
+}
+
+fn hold(files: [File]) -> int { return files.len() as int }
+
+fn main() {
+    take(open("one"))
+    let two = pass(open("two"))
+    take(two)
+    let mut file = open("three")
+    file = pass(file)
+    file = first(file, open("four"))
+    file = first(open("five"), file)
+    print(hold([open("six"), open("seven")]))
+    let key = Key(a: 1, b: 2, c: 3)
+    print(key.moved(Key(a: 1, b: 1, c: 1)), Key(a: 1, b: 0, c: 0) == Key(a: 1, b: 5, c: 5))
+    print("end", file.name)
+}
+//> take one
+//> close one
+//> take two
+//> close two
+//> first three four
+//> close four
+//> first five three
+//> close three
+//> close six
+//> close seven
+//> 2
+//> <2 3 4> true
+//> end five
+//> close five
+
+=== versions_of_a_generic_function
+struct Pair[T] { a: T, b: T }
+
+struct Place { x: int, y: int, z: int }
+
+fn swap[T](p: Pair[T]) -> Pair[T] { return Pair(a: p.b, b: p.a) }
+
+fn apply[A, B](value: A, f: fn(A) -> B) -> B { return f(value) }
+
+fn main() {
+    let places = swap(Pair(a: Place(x: 1, y: 2, z: 3), b: Place(x: 4, y: 5, z: 6)))
+    print(places.a, places.b.z)
+    let names = swap(swap(Pair(a: str("a"), b: str("b"))))
+    print(names)
+    print(swap(Pair(a: 1, b: 2)))
+    print(apply(places, |p: Pair[Place]| p.a.x + p.b.y))
+    print(apply(names, |p: Pair[str]| f"{p.b}{p.a}"))
+}
+//> Place(x: 4, y: 5, z: 6) 3
+//> Pair(a: "a", b: "b")
+//> Pair(a: 2, b: 1)
+//> 6
+//> ba
+
+=== many_values_and_names_like_ours
+import "std/sync"
+
+enum Shape {
+    Dot(int)
+    Line(int, int, int)
+    Pair(str, int)
+}
+
+struct Odd { v0: int, v1: int, v2: str, p0: int }
+
+struct Note {
+    name: str
+    auto fn close(self) { print("closed", self.name) }
+}
+
+fn odd(x: Odd, y: Shape) -> int {
+    let n = x.v0 + x.v1 * 2 + x.p0
+    when y {
+        Dot(v0) { return n + v0 }
+        Line(v0, v1, v2) { return n + v0 + v1 + v2 }
+        Pair(v1, v0) { return n + v0 + v1.len() as int }
+    }
+}
+
+fn many(which: int, given: Note, other: Note) -> Note {
+    let a0 = Note(name: "a0")
+    let a1 = Note(name: "a1")
+    let a2 = Note(name: "a2")
+    let a3 = Note(name: "a3")
+    let a4 = Note(name: "a4")
+    let a5 = Note(name: "a5")
+    let a6 = Note(name: "a6")
+    let a7 = Note(name: "a7")
+    let a8 = Note(name: "a8")
+    let a9 = Note(name: "a9")
+    let a10 = Note(name: "a10")
+    let a11 = Note(name: "a11")
+    let a12 = Note(name: "a12")
+    let a13 = Note(name: "a13")
+    let a14 = Note(name: "a14")
+    let a15 = Note(name: "a15")
+    let a16 = Note(name: "a16")
+    let a17 = Note(name: "a17")
+    let a18 = Note(name: "a18")
+    let a19 = Note(name: "a19")
+    let a20 = Note(name: "a20")
+    let a21 = Note(name: "a21")
+    let a22 = Note(name: "a22")
+    let a23 = Note(name: "a23")
+    let a24 = Note(name: "a24")
+    let a25 = Note(name: "a25")
+    let a26 = Note(name: "a26")
+    let a27 = Note(name: "a27")
+    let a28 = Note(name: "a28")
+    let a29 = Note(name: "a29")
+    let a30 = Note(name: "a30")
+    let a31 = Note(name: "a31")
+    let a32 = Note(name: "a32")
+    let a33 = Note(name: "a33")
+    let a34 = Note(name: "a34")
+    let a35 = Note(name: "a35")
+    let a36 = Note(name: "a36")
+    let a37 = Note(name: "a37")
+    let a38 = Note(name: "a38")
+    let a39 = Note(name: "a39")
+    let list = [which]
+    if which == 0 { return a3 }
+    if which == 1 { return given }
+    print(list[which - 2])
+    return other
+}
+
+fn show(which: int) {
+    let note = many(which, Note(name: "given"), Note(name: "other"))
+    print("got", note.name)
+}
+
+fn main() {
+    let ways: [[fn(int) -> int; 3]] = [[|x| x, |x| x + 1, |x| x + 2], [|x| x * 2, |x| x, |x| x]]
+    let mut mine = ways
+    mine.retain(|three| three[0](5) == 10)
+    print(mine.len(), odd(Odd(v0: 1, v1: 2, v2: "a", p0: 3), Shape.Line(1, 2, 3)), odd(Odd(v0: 1, v1: 2, v2: "a", p0: 3), Shape.Pair("abc", 3)))
+    for i in 0..4 { print(sync.catch_panic(|| show(i))) }
+}
+//> 1 14 14
+//> closed a39
+//> closed a38
+//> closed a37
+//> closed a36
+//> closed a35
+//> closed a34
+//> closed a33
+//> closed a32
+//> closed a31
+//> closed a30
+//> closed a29
+//> closed a28
+//> closed a27
+//> closed a26
+//> closed a25
+//> closed a24
+//> closed a23
+//> closed a22
+//> closed a21
+//> closed a20
+//> closed a19
+//> closed a18
+//> closed a17
+//> closed a16
+//> closed a15
+//> closed a14
+//> closed a13
+//> closed a12
+//> closed a11
+//> closed a10
+//> closed a9
+//> closed a8
+//> closed a7
+//> closed a6
+//> closed a5
+//> closed a4
+//> closed a2
+//> closed a1
+//> closed a0
+//> closed other
+//> closed given
+//> got a3
+//> closed a3
+//> true
+//> closed a39
+//> closed a38
+//> closed a37
+//> closed a36
+//> closed a35
+//> closed a34
+//> closed a33
+//> closed a32
+//> closed a31
+//> closed a30
+//> closed a29
+//> closed a28
+//> closed a27
+//> closed a26
+//> closed a25
+//> closed a24
+//> closed a23
+//> closed a22
+//> closed a21
+//> closed a20
+//> closed a19
+//> closed a18
+//> closed a17
+//> closed a16
+//> closed a15
+//> closed a14
+//> closed a13
+//> closed a12
+//> closed a11
+//> closed a10
+//> closed a9
+//> closed a8
+//> closed a7
+//> closed a6
+//> closed a5
+//> closed a4
+//> closed a3
+//> closed a2
+//> closed a1
+//> closed a0
+//> closed other
+//> got given
+//> closed given
+//> true
+//> 2
+//> closed a39
+//> closed a38
+//> closed a37
+//> closed a36
+//> closed a35
+//> closed a34
+//> closed a33
+//> closed a32
+//> closed a31
+//> closed a30
+//> closed a29
+//> closed a28
+//> closed a27
+//> closed a26
+//> closed a25
+//> closed a24
+//> closed a23
+//> closed a22
+//> closed a21
+//> closed a20
+//> closed a19
+//> closed a18
+//> closed a17
+//> closed a16
+//> closed a15
+//> closed a14
+//> closed a13
+//> closed a12
+//> closed a11
+//> closed a10
+//> closed a9
+//> closed a8
+//> closed a7
+//> closed a6
+//> closed a5
+//> closed a4
+//> closed a3
+//> closed a2
+//> closed a1
+//> closed a0
+//> closed given
+//> got other
+//> closed other
+//> true
+//> closed a39
+//> closed a38
+//> closed a37
+//> closed a36
+//> closed a35
+//> closed a34
+//> closed a33
+//> closed a32
+//> closed a31
+//> closed a30
+//> closed a29
+//> closed a28
+//> closed a27
+//> closed a26
+//> closed a25
+//> closed a24
+//> closed a23
+//> closed a22
+//> closed a21
+//> closed a20
+//> closed a19
+//> closed a18
+//> closed a17
+//> closed a16
+//> closed a15
+//> closed a14
+//> closed a13
+//> closed a12
+//> closed a11
+//> closed a10
+//> closed a9
+//> closed a8
+//> closed a7
+//> closed a6
+//> closed a5
+//> closed a4
+//> closed a3
+//> closed a2
+//> closed a1
+//> closed a0
+//> closed other
+//> closed given
+//> false

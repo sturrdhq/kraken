@@ -9,18 +9,40 @@ pub fn chacha20_poly1305_seal(
     plaintext: &[u8],
 ) -> [u8] {
     let base = chacha20_init_state(key, nonce)
-    let otk_block = chacha20_block(&base, 0u32)
+    let len = plaintext.len()
+    let mut out: [u8] = []
+    out.reserve(len + 16)
+    out.extend(plaintext)
+    let mut poly = if len <= 64 {
+        chacha20_xor_words(&mut out, 0, len, &chacha20_block(&base, 1), 0)
+        Poly1305.new(&chacha20_block(&base, 0))
+    } else {
+        let mut first = [0u64; 64]
+        chacha20_first(&base, &mut first, len)
+        chacha20_xor_words(&mut out, 0, len > FIRST_LEN ? FIRST_LEN : len, &first, 8)
+        Poly1305.new(&first)
+    }
+    poly.update_padded(aad, 0, aad.len())
 
-    let mut poly = Poly1305.from_chacha_otk(&otk_block)
-    poly.update_padded(aad, aad.len())
+    if len <= FIRST_LEN {
+        poly.update_padded(&out, 0, len)
+    } else {
+        // The tag needs each part again, so it must still be in the fast memory of the processor.
+        let mut from = 0usize
+        let mut pos = FIRST_LEN
+        let mut counter = 8u32
+        while from < len {
+            let end = len - pos > 8192 ? pos + 8192 : len
+            chacha20_xor(&base, counter, &mut out, pos, end)
+            poly.update_padded(&out, from, end)
+            counter = counter.wrapping_add(128)
+            from = end
+            pos = end
+        }
+    }
 
-    let mut out = plaintext.copy()
-    let pt_len = out.len()
-    chacha20_seal_and_mac(&base, 1u32, &mut out, pt_len, &mut poly)
-
-    poly.block_u64s(aad.len() as u64, pt_len as u64)
-    let tag = poly.finish()
-    for i in 0usize..16 { out.push(tag[i]) }
+    poly.block(aad.len() as u64, len as u64)
+    out.extend(&poly.finish())
     return out
 }
 
@@ -39,16 +61,30 @@ pub fn chacha20_poly1305_open(
     let ct_len = total_len - 16
 
     let base = chacha20_init_state(key, nonce)
-    let otk_block = chacha20_block(&base, 0u32)
-
-    let expected_tag = poly1305_aead_tag(&otk_block, aad, ciphertext_and_tag, ct_len)
-    if !ct_eq_fixed16_at(&expected_tag, ciphertext_and_tag, ct_len) {
+    // The tag has to be right before anything is decrypted, but both need the first blocks.
+    let mut first = [0u64; 64]
+    let mut poly = if ct_len > 64 {
+        chacha20_first(&base, &mut first, ct_len)
+        Poly1305.new(&first)
+    } else {
+        Poly1305.new(&chacha20_block(&base, 0))
+    }
+    poly.update_padded(aad, 0, aad.len())
+    poly.update_padded(ciphertext_and_tag, 0, ct_len)
+    poly.block(aad.len() as u64, ct_len as u64)
+    if !ct_eq_fixed16_at(&poly.finish(), ciphertext_and_tag, ct_len) {
         fail str("chacha20_poly1305_open: authentication tag mismatch")
     }
 
     let mut out = ciphertext_and_tag.copy()
     out.truncate(ct_len)
-    chacha20_xor_in_place(&base, 1u32, &mut out, ct_len)
+    if ct_len <= 64 {
+        chacha20_xor_words(&mut out, 0, ct_len, &chacha20_block(&base, 1), 0)
+        return out
+    }
+    let pos = ct_len > FIRST_LEN ? FIRST_LEN : ct_len
+    chacha20_xor_words(&mut out, 0, pos, &first, 8)
+    chacha20_xor(&base, 8u32, &mut out, pos, ct_len)
     return out
 }
 
@@ -73,7 +109,8 @@ fn chacha20_init_state(key: &[u8; 32], nonce: &[u8; 12]) -> [u32; 16] {
     ]
 }
 
-fn chacha20_block(base: &[u32; 16], counter: u32) -> [u32; 16] {
+/// One block of the key stream, eight bytes in each number.
+fn chacha20_block(base: &[u32; 16], counter: u32) -> [u64; 8] {
     let mut x0 = base[0]
     let mut x1 = base[1]
     let mut x2 = base[2]
@@ -198,565 +235,157 @@ fn chacha20_block(base: &[u32; 16], counter: u32) -> [u32; 16] {
     }
 
     return [
-        x0.wrapping_add(base[0]),
-        x1.wrapping_add(base[1]),
-        x2.wrapping_add(base[2]),
-        x3.wrapping_add(base[3]),
-        x4.wrapping_add(base[4]),
-        x5.wrapping_add(base[5]),
-        x6.wrapping_add(base[6]),
-        x7.wrapping_add(base[7]),
-        x8.wrapping_add(base[8]),
-        x9.wrapping_add(base[9]),
-        x10.wrapping_add(base[10]),
-        x11.wrapping_add(base[11]),
-        x12.wrapping_add(counter),
-        x13.wrapping_add(base[13]),
-        x14.wrapping_add(base[14]),
-        x15.wrapping_add(base[15]),
+        both(x0.wrapping_add(base[0]), x1.wrapping_add(base[1])),
+        both(x2.wrapping_add(base[2]), x3.wrapping_add(base[3])),
+        both(x4.wrapping_add(base[4]), x5.wrapping_add(base[5])),
+        both(x6.wrapping_add(base[6]), x7.wrapping_add(base[7])),
+        both(x8.wrapping_add(base[8]), x9.wrapping_add(base[9])),
+        both(x10.wrapping_add(base[10]), x11.wrapping_add(base[11])),
+        both(x12.wrapping_add(counter), x13.wrapping_add(base[13])),
+        both(x14.wrapping_add(base[14]), x15.wrapping_add(base[15])),
     ]
 }
 
-fn chacha20_seal_and_mac(
-    base: &[u32; 16],
-    start_counter: u32,
-    buf: &mut [u8],
-    len: usize,
-    poly: &mut Poly1305,
-) {
-    let b0 = base[0]
-    let b1 = base[1]
-    let b2 = base[2]
-    let b3 = base[3]
-    let b4 = base[4]
-    let b5 = base[5]
-    let b6 = base[6]
-    let b7 = base[7]
-    let b8 = base[8]
-    let b9 = base[9]
-    let b10 = base[10]
-    let b11 = base[11]
-    let b13 = base[13]
-    let b14 = base[14]
-    let b15 = base[15]
+fn both(low: u32, high: u32) -> u64 { return (low as u64) | (high as u64 << 32) }
 
-    let mut counter = start_counter
-    let mut pos = 0usize
-    let mut blk = [0u8; 64]
+/// Of the first eight blocks of the key stream, one is for the tag, and the other seven are for so many bytes of the text.
+const FIRST_LEN: usize = 448
 
-    while len - pos >= 64 {
-        let mut x0 = b0
-        let mut x1 = b1
-        let mut x2 = b2
-        let mut x3 = b3
-        let mut x4 = b4
-        let mut x5 = b5
-        let mut x6 = b6
-        let mut x7 = b7
-        let mut x8 = b8
-        let mut x9 = b9
-        let mut x10 = b10
-        let mut x11 = b11
-        let mut x12 = counter
-        let mut x13 = b13
-        let mut x14 = b14
-        let mut x15 = b15
-
-        for _ in 0usize..10 {
-            x0 = x0.wrapping_add(x4)
-            let mut t = x12 ^ x0
-            x12 = (t << 16) | (t >> 16)
-            x8 = x8.wrapping_add(x12)
-            t = x4 ^ x8
-            x4 = (t << 12) | (t >> 20)
-            x0 = x0.wrapping_add(x4)
-            t = x12 ^ x0
-            x12 = (t << 8) | (t >> 24)
-            x8 = x8.wrapping_add(x12)
-            t = x4 ^ x8
-            x4 = (t << 7) | (t >> 25)
-
-            x1 = x1.wrapping_add(x5)
-            t = x13 ^ x1
-            x13 = (t << 16) | (t >> 16)
-            x9 = x9.wrapping_add(x13)
-            t = x5 ^ x9
-            x5 = (t << 12) | (t >> 20)
-            x1 = x1.wrapping_add(x5)
-            t = x13 ^ x1
-            x13 = (t << 8) | (t >> 24)
-            x9 = x9.wrapping_add(x13)
-            t = x5 ^ x9
-            x5 = (t << 7) | (t >> 25)
-
-            x2 = x2.wrapping_add(x6)
-            t = x14 ^ x2
-            x14 = (t << 16) | (t >> 16)
-            x10 = x10.wrapping_add(x14)
-            t = x6 ^ x10
-            x6 = (t << 12) | (t >> 20)
-            x2 = x2.wrapping_add(x6)
-            t = x14 ^ x2
-            x14 = (t << 8) | (t >> 24)
-            x10 = x10.wrapping_add(x14)
-            t = x6 ^ x10
-            x6 = (t << 7) | (t >> 25)
-
-            x3 = x3.wrapping_add(x7)
-            t = x15 ^ x3
-            x15 = (t << 16) | (t >> 16)
-            x11 = x11.wrapping_add(x15)
-            t = x7 ^ x11
-            x7 = (t << 12) | (t >> 20)
-            x3 = x3.wrapping_add(x7)
-            t = x15 ^ x3
-            x15 = (t << 8) | (t >> 24)
-            x11 = x11.wrapping_add(x15)
-            t = x7 ^ x11
-            x7 = (t << 7) | (t >> 25)
-
-            x0 = x0.wrapping_add(x5)
-            t = x15 ^ x0
-            x15 = (t << 16) | (t >> 16)
-            x10 = x10.wrapping_add(x15)
-            t = x5 ^ x10
-            x5 = (t << 12) | (t >> 20)
-            x0 = x0.wrapping_add(x5)
-            t = x15 ^ x0
-            x15 = (t << 8) | (t >> 24)
-            x10 = x10.wrapping_add(x15)
-            t = x5 ^ x10
-            x5 = (t << 7) | (t >> 25)
-
-            x1 = x1.wrapping_add(x6)
-            t = x12 ^ x1
-            x12 = (t << 16) | (t >> 16)
-            x11 = x11.wrapping_add(x12)
-            t = x6 ^ x11
-            x6 = (t << 12) | (t >> 20)
-            x1 = x1.wrapping_add(x6)
-            t = x12 ^ x1
-            x12 = (t << 8) | (t >> 24)
-            x11 = x11.wrapping_add(x12)
-            t = x6 ^ x11
-            x6 = (t << 7) | (t >> 25)
-
-            x2 = x2.wrapping_add(x7)
-            t = x13 ^ x2
-            x13 = (t << 16) | (t >> 16)
-            x8 = x8.wrapping_add(x13)
-            t = x7 ^ x8
-            x7 = (t << 12) | (t >> 20)
-            x2 = x2.wrapping_add(x7)
-            t = x13 ^ x2
-            x13 = (t << 8) | (t >> 24)
-            x8 = x8.wrapping_add(x13)
-            t = x7 ^ x8
-            x7 = (t << 7) | (t >> 25)
-
-            x3 = x3.wrapping_add(x4)
-            t = x14 ^ x3
-            x14 = (t << 16) | (t >> 16)
-            x9 = x9.wrapping_add(x14)
-            t = x4 ^ x9
-            x4 = (t << 12) | (t >> 20)
-            x3 = x3.wrapping_add(x4)
-            t = x14 ^ x3
-            x14 = (t << 8) | (t >> 24)
-            x9 = x9.wrapping_add(x14)
-            t = x4 ^ x9
-            x4 = (t << 7) | (t >> 25)
-        }
-
-        let k0 = (x0.wrapping_add(b0) as u64) | (x1.wrapping_add(b1) as u64 << 32)
-        let k1 = (x2.wrapping_add(b2) as u64) | (x3.wrapping_add(b3) as u64 << 32)
-        let k2 = (x4.wrapping_add(b4) as u64) | (x5.wrapping_add(b5) as u64 << 32)
-        let k3 = (x6.wrapping_add(b6) as u64) | (x7.wrapping_add(b7) as u64 << 32)
-        let k4 = (x8.wrapping_add(b8) as u64) | (x9.wrapping_add(b9) as u64 << 32)
-        let k5 = (x10.wrapping_add(b10) as u64) | (x11.wrapping_add(b11) as u64 << 32)
-        let k6 = (x12.wrapping_add(counter) as u64) | (x13.wrapping_add(b13) as u64 << 32)
-        let k7 = (x14.wrapping_add(b14) as u64) | (x15.wrapping_add(b15) as u64 << 32)
-        counter = counter.wrapping_add(1)
-
-        let c0 = buf.read_u64_le(pos) ^ k0
-        let c1 = buf.read_u64_le(pos + 8) ^ k1
-        let c2 = buf.read_u64_le(pos + 16) ^ k2
-        let c3 = buf.read_u64_le(pos + 24) ^ k3
-        let c4 = buf.read_u64_le(pos + 32) ^ k4
-        let c5 = buf.read_u64_le(pos + 40) ^ k5
-        let c6 = buf.read_u64_le(pos + 48) ^ k6
-        let c7 = buf.read_u64_le(pos + 56) ^ k7
-
-        buf.write_u64_le(pos, c0)
-        buf.write_u64_le(pos + 8, c1)
-        buf.write_u64_le(pos + 16, c2)
-        buf.write_u64_le(pos + 24, c3)
-        buf.write_u64_le(pos + 32, c4)
-        buf.write_u64_le(pos + 40, c5)
-        buf.write_u64_le(pos + 48, c6)
-        buf.write_u64_le(pos + 56, c7)
-
-        poly.block_u64s(c0, c1)
-        poly.block_u64s(c2, c3)
-        poly.block_u64s(c4, c5)
-        poly.block_u64s(c6, c7)
-
-        pos += 64
+/// Encrypts or decrypts the bytes of `buf` from `from` to `to` with the key stream from `key[at]` on.
+fn chacha20_xor_words(buf: &mut [u8], from: usize, to: usize, key: &[u64], at: usize) {
+    let mut pos = from
+    let mut i = at
+    while to - pos >= 8 {
+        let now = buf.read_u64_le(pos)
+        buf.write_u64_le(pos, now ^ key[i])
+        pos += 8
+        i += 1
     }
+    for k in 0..to - pos { buf[pos + k] ^= (key[i] >> (k as u64 * 8)) as u8 }
+}
 
-    let rem = len - pos
-    if rem > 0 {
-        let ks = chacha20_block(base, counter)
-        for k in 0..rem {
-            let w = ks[k / 4]
-            let c = buf[pos + k] ^ (w >> ((k as u32 % 4) * 8)) as u8
-            buf[pos + k] = c
-            blk[k] = c
-        }
-        for k in rem..64 { blk[k] = 0u8 }
-        let mut rpos = 0usize
-        while rpos < rem {
-            poly.block_u64s(blk.read_u64_le(rpos), blk.read_u64_le(rpos + 8))
-            rpos += 16
-        }
+/// Encrypts or decrypts the bytes of `buf` from `from` to `to`. `counter` is the number of the first block.
+fn chacha20_xor(base: &[u32; 16], counter: u32, buf: &mut [u8], from: usize, to: usize) {
+    // One block that is left over is faster alone.
+    let rest = (to - from) % 512
+    let end = rest > 64 ? to : to - rest
+    if end > from { chacha20_xor_many(base, counter, buf, from, end) }
+    if end < to {
+        let last = counter.wrapping_add(((end - from) / 64) as u32)
+        chacha20_xor_words(buf, end, to, &chacha20_block(base, last), 0)
     }
 }
 
-fn chacha20_xor_in_place(base: &[u32; 16], start_counter: u32, buf: &mut [u8], len: usize) {
-    let b0 = base[0]
-    let b1 = base[1]
-    let b2 = base[2]
-    let b3 = base[3]
-    let b4 = base[4]
-    let b5 = base[5]
-    let b6 = base[6]
-    let b7 = base[7]
-    let b8 = base[8]
-    let b9 = base[9]
-    let b10 = base[10]
-    let b11 = base[11]
-    let b13 = base[13]
-    let b14 = base[14]
-    let b15 = base[15]
+// In `std/crypto`, the compiler replaces the bodies of the next three with code that works out many blocks side by side, see
+// `CHACHA20_FIRST` in `codegen_c.rs`. It gives the same. In a copy of this folder under another name, these bodies count.
 
-    let mut counter = start_counter
-    let mut pos = 0usize
-
-    while len - pos >= 64 {
-        let mut x0 = b0
-        let mut x1 = b1
-        let mut x2 = b2
-        let mut x3 = b3
-        let mut x4 = b4
-        let mut x5 = b5
-        let mut x6 = b6
-        let mut x7 = b7
-        let mut x8 = b8
-        let mut x9 = b9
-        let mut x10 = b10
-        let mut x11 = b11
-        let mut x12 = counter
-        let mut x13 = b13
-        let mut x14 = b14
-        let mut x15 = b15
-
-        for _ in 0usize..10 {
-            x0 = x0.wrapping_add(x4)
-            let mut t = x12 ^ x0
-            x12 = (t << 16) | (t >> 16)
-            x8 = x8.wrapping_add(x12)
-            t = x4 ^ x8
-            x4 = (t << 12) | (t >> 20)
-            x0 = x0.wrapping_add(x4)
-            t = x12 ^ x0
-            x12 = (t << 8) | (t >> 24)
-            x8 = x8.wrapping_add(x12)
-            t = x4 ^ x8
-            x4 = (t << 7) | (t >> 25)
-
-            x1 = x1.wrapping_add(x5)
-            t = x13 ^ x1
-            x13 = (t << 16) | (t >> 16)
-            x9 = x9.wrapping_add(x13)
-            t = x5 ^ x9
-            x5 = (t << 12) | (t >> 20)
-            x1 = x1.wrapping_add(x5)
-            t = x13 ^ x1
-            x13 = (t << 8) | (t >> 24)
-            x9 = x9.wrapping_add(x13)
-            t = x5 ^ x9
-            x5 = (t << 7) | (t >> 25)
-
-            x2 = x2.wrapping_add(x6)
-            t = x14 ^ x2
-            x14 = (t << 16) | (t >> 16)
-            x10 = x10.wrapping_add(x14)
-            t = x6 ^ x10
-            x6 = (t << 12) | (t >> 20)
-            x2 = x2.wrapping_add(x6)
-            t = x14 ^ x2
-            x14 = (t << 8) | (t >> 24)
-            x10 = x10.wrapping_add(x14)
-            t = x6 ^ x10
-            x6 = (t << 7) | (t >> 25)
-
-            x3 = x3.wrapping_add(x7)
-            t = x15 ^ x3
-            x15 = (t << 16) | (t >> 16)
-            x11 = x11.wrapping_add(x15)
-            t = x7 ^ x11
-            x7 = (t << 12) | (t >> 20)
-            x3 = x3.wrapping_add(x7)
-            t = x15 ^ x3
-            x15 = (t << 8) | (t >> 24)
-            x11 = x11.wrapping_add(x15)
-            t = x7 ^ x11
-            x7 = (t << 7) | (t >> 25)
-
-            x0 = x0.wrapping_add(x5)
-            t = x15 ^ x0
-            x15 = (t << 16) | (t >> 16)
-            x10 = x10.wrapping_add(x15)
-            t = x5 ^ x10
-            x5 = (t << 12) | (t >> 20)
-            x0 = x0.wrapping_add(x5)
-            t = x15 ^ x0
-            x15 = (t << 8) | (t >> 24)
-            x10 = x10.wrapping_add(x15)
-            t = x5 ^ x10
-            x5 = (t << 7) | (t >> 25)
-
-            x1 = x1.wrapping_add(x6)
-            t = x12 ^ x1
-            x12 = (t << 16) | (t >> 16)
-            x11 = x11.wrapping_add(x12)
-            t = x6 ^ x11
-            x6 = (t << 12) | (t >> 20)
-            x1 = x1.wrapping_add(x6)
-            t = x12 ^ x1
-            x12 = (t << 8) | (t >> 24)
-            x11 = x11.wrapping_add(x12)
-            t = x6 ^ x11
-            x6 = (t << 7) | (t >> 25)
-
-            x2 = x2.wrapping_add(x7)
-            t = x13 ^ x2
-            x13 = (t << 16) | (t >> 16)
-            x8 = x8.wrapping_add(x13)
-            t = x7 ^ x8
-            x7 = (t << 12) | (t >> 20)
-            x2 = x2.wrapping_add(x7)
-            t = x13 ^ x2
-            x13 = (t << 8) | (t >> 24)
-            x8 = x8.wrapping_add(x13)
-            t = x7 ^ x8
-            x7 = (t << 7) | (t >> 25)
-
-            x3 = x3.wrapping_add(x4)
-            t = x14 ^ x3
-            x14 = (t << 16) | (t >> 16)
-            x9 = x9.wrapping_add(x14)
-            t = x4 ^ x9
-            x4 = (t << 12) | (t >> 20)
-            x3 = x3.wrapping_add(x4)
-            t = x14 ^ x3
-            x14 = (t << 8) | (t >> 24)
-            x9 = x9.wrapping_add(x14)
-            t = x4 ^ x9
-            x4 = (t << 7) | (t >> 25)
-        }
-
-        let k0 = (x0.wrapping_add(b0) as u64) | (x1.wrapping_add(b1) as u64 << 32)
-        let k1 = (x2.wrapping_add(b2) as u64) | (x3.wrapping_add(b3) as u64 << 32)
-        let k2 = (x4.wrapping_add(b4) as u64) | (x5.wrapping_add(b5) as u64 << 32)
-        let k3 = (x6.wrapping_add(b6) as u64) | (x7.wrapping_add(b7) as u64 << 32)
-        let k4 = (x8.wrapping_add(b8) as u64) | (x9.wrapping_add(b9) as u64 << 32)
-        let k5 = (x10.wrapping_add(b10) as u64) | (x11.wrapping_add(b11) as u64 << 32)
-        let k6 = (x12.wrapping_add(counter) as u64) | (x13.wrapping_add(b13) as u64 << 32)
-        let k7 = (x14.wrapping_add(b14) as u64) | (x15.wrapping_add(b15) as u64 << 32)
-        counter = counter.wrapping_add(1)
-
-        let p0 = buf.read_u64_le(pos) ^ k0
-        let p1 = buf.read_u64_le(pos + 8) ^ k1
-        let p2 = buf.read_u64_le(pos + 16) ^ k2
-        let p3 = buf.read_u64_le(pos + 24) ^ k3
-        let p4 = buf.read_u64_le(pos + 32) ^ k4
-        let p5 = buf.read_u64_le(pos + 40) ^ k5
-        let p6 = buf.read_u64_le(pos + 48) ^ k6
-        let p7 = buf.read_u64_le(pos + 56) ^ k7
-
-        buf.write_u64_le(pos, p0)
-        buf.write_u64_le(pos + 8, p1)
-        buf.write_u64_le(pos + 16, p2)
-        buf.write_u64_le(pos + 24, p3)
-        buf.write_u64_le(pos + 32, p4)
-        buf.write_u64_le(pos + 40, p5)
-        buf.write_u64_le(pos + 48, p6)
-        buf.write_u64_le(pos + 56, p7)
-        pos += 64
-    }
-
-    let rem = len - pos
-    if rem > 0 {
-        let ks = chacha20_block(base, counter)
-        for k in 0..rem {
-            let w = ks[k / 4]
-            buf[pos + k] ^= (w >> ((k as u32 % 4) * 8)) as u8
-        }
+/// The first block of the key stream, which is for the tag, and enough of the next seven for `len` bytes.
+fn chacha20_first(base: &[u32; 16], key: &mut [u64; 64], _len: usize) {
+    for i in 0usize..8 {
+        let block = chacha20_block(base, i as u32)
+        for k in 0usize..8 { key[i * 8 + k] = block[k] }
     }
 }
 
-const POLY_M44: u64 = 0xfff_ffff_ffffu64
-const POLY_M42: u64 = 0x3ff_ffff_ffffu64
+/// The same as `chacha20_xor`, but slower if one block is left over.
+fn chacha20_xor_many(base: &[u32; 16], counter: u32, buf: &mut [u8], from: usize, to: usize) {
+    let mut pos = from
+    let mut number = counter
+    while pos < to {
+        let end = to - pos > 64 ? pos + 64 : to
+        chacha20_xor_words(buf, pos, end, &chacha20_block(base, number), 0)
+        number = number.wrapping_add(1)
+        pos = end
+    }
+}
 
+/// Adds the full blocks from `from` to `to`, a multiple of 128 bytes. False if the processor can't do it faster than
+/// `Poly1305.block`: then nothing has happened.
+fn poly1305_many(_poly: &mut Poly1305, _data: &[u8], _from: usize, _to: usize) -> bool {
+    return false
+}
+
+/// RFC 8439, Section 2.5. `h` is the sum so far: a number of 130 bits, and a little more until `finish`. Its first two parts
+/// have 64 bits each. A step is `h = (h + block) * r` without whole multiples of `2^130 - 5`.
 struct Poly1305 {
-    r0: u64
-    r1: u64
-    r2: u64
-    s1: u64
-    s2: u64
-    h0: u64
-    h1: u64
-    h2: u64
-    pad0: u64
-    pad1: u64
+    r: [u64; 2]
+    h: [u64; 3]
+    pad: [u64; 2]
 
-    fn from_chacha_otk(otk: &[u32; 16]) -> Poly1305 {
-        let t0 = ((otk[0] as u64) | (otk[1] as u64 << 32)) & 0x0fff_fffc_0fff_ffffu64
-        let t1 = ((otk[2] as u64) | (otk[3] as u64 << 32)) & 0x0fff_fffc_0fff_fffcu64
-        let r0 = t0 & POLY_M44
-        let r1 = ((t0 >> 44) | (t1 << 20)) & POLY_M44
-        let r2 = (t1 >> 24) & POLY_M42
-        let pad0 = (otk[4] as u64) | (otk[5] as u64 << 32)
-        let pad1 = (otk[6] as u64) | (otk[7] as u64 << 32)
+    /// With the first block of the key stream.
+    fn new(key: &[u64]) -> Poly1305 {
         return Poly1305(
-            r0: r0,
-            r1: r1,
-            r2: r2,
-            s1: r1.wrapping_mul(20),
-            s2: r2.wrapping_mul(20),
-            h0: 0,
-            h1: 0,
-            h2: 0,
-            pad0: pad0,
-            pad1: pad1,
+            r: [key[0] & 0x0fff_fffc_0fff_ffffu64, key[1] & 0x0fff_fffc_0fff_fffcu64],
+            h: [0, 0, 0],
+            pad: [key[2], key[3]],
         )
     }
 
-    fn block_u64s(&mut self, lo: u64, hi: u64) {
-        let h0 = self.h0.wrapping_add(lo & POLY_M44)
-        let h1 = self.h1.wrapping_add(((lo >> 44) | (hi << 20)) & POLY_M44)
-        let h2 = self.h2.wrapping_add((hi >> 24) | (1u64 << 40))
+    fn block(&mut self, low: u64, high: u64) {
+        // `r1` is a multiple of 4, so this is `r1 * 5 / 4`. What goes over 2^130 comes back in at the bottom, five times.
+        let s1 = (self.r[1] + (self.r[1] >> 2)) as u128
+        let r0 = self.r[0] as u128
+        let r1 = self.r[1] as u128
+        let sum0 = (self.h[0] as u128).wrapping_add(low as u128)
+        let sum1 = (self.h[1] as u128).wrapping_add(high as u128).wrapping_add(sum0 >> 64)
+        let h0 = (sum0 as u64) as u128
+        let h1 = (sum1 as u64) as u128
+        let h2 = self.h[2].wrapping_add(1).wrapping_add((sum1 >> 64) as u64)
 
-        let r0 = self.r0 as u128
-        let r1 = self.r1 as u128
-        let r2 = self.r2 as u128
-        let s1 = self.s1 as u128
-        let s2 = self.s2 as u128
-        let w0 = h0 as u128
-        let w1 = h1 as u128
-        let w2 = h2 as u128
-
-        let d0 = w0
-            .wrapping_mul(r0)
-            .wrapping_add(w1.wrapping_mul(s2))
-            .wrapping_add(w2.wrapping_mul(s1))
-        let d1 = w0
+        let d0 = h0.wrapping_mul(r0).wrapping_add(h1.wrapping_mul(s1))
+        let d1 = h0
             .wrapping_mul(r1)
-            .wrapping_add(w1.wrapping_mul(r0))
-            .wrapping_add(w2.wrapping_mul(s2))
-        let d2 = w0
-            .wrapping_mul(r2)
-            .wrapping_add(w1.wrapping_mul(r1))
-            .wrapping_add(w2.wrapping_mul(r0))
+            .wrapping_add(h1.wrapping_mul(r0))
+            .wrapping_add(h2.wrapping_mul(s1 as u64) as u128)
+            .wrapping_add(d0 >> 64)
+        let d2 = h2.wrapping_mul(self.r[0]).wrapping_add((d1 >> 64) as u64)
 
-        let c0 = d0 >> 44
-        let mut nh0 = (d0 as u64) & POLY_M44
-        let d1c = d1.wrapping_add(c0)
-        let c1 = d1c >> 44
-        let mut nh1 = (d1c as u64) & POLY_M44
-        let d2c = d2.wrapping_add(c1)
-        let c2 = (d2c >> 42) as u64
-        let nh2 = (d2c as u64) & POLY_M42
-
-        nh0 = nh0.wrapping_add(c2.wrapping_mul(5))
-        let c3 = nh0 >> 44
-        nh0 &= POLY_M44
-        nh1 = nh1.wrapping_add(c3)
-
-        self.h0 = nh0
-        self.h1 = nh1
-        self.h2 = nh2
+        // `d2` starts at 2^128, so all but its lowest two bits go over 2^130.
+        let over = (d2 >> 2).wrapping_add(d2 & ~3u64)
+        let end0 = ((d0 as u64) as u128).wrapping_add(over as u128)
+        let end1 = ((d1 as u64) as u128).wrapping_add(end0 >> 64)
+        self.h[0] = end0 as u64
+        self.h[1] = end1 as u64
+        self.h[2] = (d2 & 3).wrapping_add((end1 >> 64) as u64)
     }
 
-    fn update_padded(&mut self, data: &[u8], len: usize) {
-        let mut pos = 0usize
-        while len - pos >= 16 {
-            let lo = data.read_u64_le(pos)
-            let hi = data.read_u64_le(pos + 8)
-            self.block_u64s(lo, hi)
+    /// Adds the bytes from `from` to `to`, and zeros after them up to a full block.
+    fn update_padded(&mut self, data: &[u8], from: usize, to: usize) {
+        let mut pos = from
+        // With fewer, it takes longer to prepare for many at once than that saves.
+        if to - from >= 384 {
+            let end = to - (to - from) % 128
+            if poly1305_many(self, data, from, end) { pos = end }
+        }
+        while to - pos >= 16 {
+            self.block(data.read_u64_le(pos), data.read_u64_le(pos + 8))
             pos += 16
         }
-        let rem = len - pos
-        if rem > 0 {
-            let mut tail = [0u8; 16]
-            for i in 0..rem { tail[i] = data[pos + i] }
-            let lo = tail.read_u64_le(0)
-            let hi = tail.read_u64_le(8)
-            self.block_u64s(lo, hi)
+        if pos == to { return }
+        let mut low = 0u64
+        let mut high = 0u64
+        for k in 0..to - pos {
+            let byte = data[pos + k] as u64
+            if k < 8 { low |= byte << (k as u64 * 8) } else { high |= byte << (k as u64 * 8 - 64) }
         }
+        self.block(low, high)
     }
 
     fn finish(&self) -> [u8; 16] {
-        let mut h0 = self.h0
-        let mut h1 = self.h1
-        let mut h2 = self.h2
+        // `h` is less than two times `2^130 - 5`. If `h + 5` reaches 2^130, the result is `h - (2^130 - 5)`, which has the same
+        // lowest 128 bits as `h + 5`. Both ways take the same time.
+        let g0 = (self.h[0] as u128).wrapping_add(5)
+        let g1 = (self.h[1] as u128).wrapping_add(g0 >> 64)
+        let g2 = self.h[2].wrapping_add((g1 >> 64) as u64)
+        let mask = hidden(0u64.wrapping_sub(g2 >> 2))
+        let h0 = (self.h[0] & ~mask) | (g0 as u64 & mask)
+        let h1 = (self.h[1] & ~mask) | (g1 as u64 & mask)
 
-        let mut c = h1 >> 44
-        h1 &= POLY_M44
-        h2 = h2.wrapping_add(c)
-        c = h2 >> 42
-        h2 &= POLY_M42
-        h0 = h0.wrapping_add(c.wrapping_mul(5))
-        c = h0 >> 44
-        h0 &= POLY_M44
-        h1 = h1.wrapping_add(c)
-        c = h1 >> 44
-        h1 &= POLY_M44
-        h2 = h2.wrapping_add(c)
-
-        // Constant-time conditional subtraction of p = 2^130 - 5.
-        let mut g0 = h0.wrapping_add(5)
-        c = g0 >> 44
-        g0 &= POLY_M44
-        let mut g1 = h1.wrapping_add(c)
-        c = g1 >> 44
-        g1 &= POLY_M44
-        let g2 = h2.wrapping_add(c).wrapping_sub(1u64 << 42)
-
-        let mask = hidden((g2 >> 63).wrapping_sub(1))
-        h0 = (h0 & ~mask) | (g0 & mask)
-        h1 = (h1 & ~mask) | (g1 & mask)
-        h2 = (h2 & ~mask) | (g2 & mask)
-
-        let f0 = ((h0 | (h1 << 44)) as u128).wrapping_add(self.pad0 as u128)
-        let f1 = (((h1 >> 20) | (h2 << 24)) as u128)
-            .wrapping_add(self.pad1 as u128)
-            .wrapping_add(f0 >> 64)
-        let out0 = f0 as u64
-        let out1 = f1 as u64
-
+        let end0 = (h0 as u128).wrapping_add(self.pad[0] as u128)
+        let end1 = (h1 as u128).wrapping_add(self.pad[1] as u128).wrapping_add(end0 >> 64)
         let mut tag = [0u8; 16]
-        tag.write_u64_le(0, out0)
-        tag.write_u64_le(8, out1)
+        tag.write_u64_le(0, end0 as u64)
+        tag.write_u64_le(8, end1 as u64)
         return tag
     }
-}
-
-fn poly1305_aead_tag(otk: &[u32; 16], aad: &[u8], ct: &[u8], ct_len: usize) -> [u8; 16] {
-    let mut poly = Poly1305.from_chacha_otk(otk)
-    poly.update_padded(aad, aad.len())
-    poly.update_padded(ct, ct_len)
-    poly.block_u64s(aad.len() as u64, ct_len as u64)
-    return poly.finish()
 }

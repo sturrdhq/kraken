@@ -1607,6 +1607,21 @@ fn text(&self) -> str?
 
 Returns the body as text, or `none` if it isn't valid UTF-8.
 
+### Request.json
+
+```api
+fn json[T = json.Json](&self) -> T fails json.ParseError
+```
+
+Reads the body as JSON, into the type that the result goes to. See `json.parse`.
+
+```api
+let question: Question = request.json() else { return Response.error(Status.BadRequest) }
+```
+
+The error says what is wrong and where, also if the body isn't text. It doesn't matter which
+`Content-Type` the request has.
+
 ### Request.cookie
 
 ```api

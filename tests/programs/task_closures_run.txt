@@ -1392,3 +1392,54 @@ fn main() {
 //> close 52
 //> close 53
 //> 159
+
+=== results_and_errors_that_can_be_nothing
+import "std/sync"
+
+fn in_a_task[R, E](f: fn() -> R fails E) -> R fails E {
+    let task: sync.Task[R fails E] = sync.spawn(|| try f())
+    return try task.wait()
+}
+
+// The task has the same results as the function.
+fn later[R, E](f: fn() -> R fails E) -> sync.Task[R fails E] { return sync.spawn(|| try f()) }
+
+fn odd(n: int) -> int fails str {
+    if n % 2 == 1 { fail f"{n} is odd" }
+    return n
+}
+
+fn task_fails() {
+    in_a_task(|| {
+        let _ = try odd(3)
+    }) else err {
+        print("task:", err)
+        return
+    }
+    print("never")
+}
+
+fn main() {
+    print(in_a_task(|| 5), in_a_task(|| try odd(6)) else 0)
+    in_a_task(|| print("in a task"))
+    task_fails()
+    let five = later(|| 5)
+    let said = later(|| print("later"))
+    let maybe = later(|| try odd(7))
+    // Here the type says that it can fail, although it never does.
+    let sure: sync.Task[int fails str] = later(|| 8)
+    said.wait()
+    print(five.wait(), sure.wait() else 0)
+    print(
+        maybe.wait() else err {
+            print(err)
+            return
+        },
+    )
+}
+//> 5 6
+//> in a task
+//> task: 3 is odd
+//> later
+//> 5 8
+//> 7 is odd

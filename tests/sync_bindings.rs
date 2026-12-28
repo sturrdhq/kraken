@@ -412,13 +412,13 @@ fn main() {
             "`&mut [i64]` can't be changed inside `catch_panic`",
         ),
         (
-            "catch_panic_can_fail",
+            "catch_panic_passes_on_the_error",
             r#"
 import "std/sync"
 fn risky(n: int) fails str { if n == 0 { fail str("zero") } }
 fn main() { print(sync.catch_panic(risky, 0)) }
 "#,
-            "`catch_panic` can't take a function that can fail",
+            "unhandled error from `std/sync.catch_panic`",
         ),
         (
             "catch_panic_borrow_escape",

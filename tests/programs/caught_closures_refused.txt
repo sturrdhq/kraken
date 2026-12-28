@@ -77,8 +77,8 @@ fn save() fails str { fail str("full") }
 fn main() {
     sync.catch_panic(|| try save())
 }
-//> the closure of `catch_panic` can't fail
-//> handle the failure in the closure, for example with `else err { .. }`
+//> unhandled error from `std/sync.catch_panic`
+//> handle the error with `else err { ... }`
 
 === field_of_closer
 import "std/sync"
@@ -306,3 +306,249 @@ fn main() {
 }
 //> `s` was already moved
 //> give the closure a copy, made before it: `let own = s.copy()`
+
+=== a_value_hides_the_error
+import "std/sync"
+
+fn half(n: int) -> int { return n / 2 }
+
+fn parsed(text: &str) -> int fails str {
+    return text.parse_int() else { fail f"{text} is no number" }
+}
+
+fn check(n: int) fails str {
+    if n < 0 { fail "below" }
+}
+
+fn main() { print(sync.catch_panic(|| try parsed("1")) else -1) }
+//> ambiguous `else` on `i64? fails str`
+//> handle the error first with `else err { ... }`
+
+=== an_error_points_in
+import "std/sync"
+
+fn half(n: int) -> int { return n / 2 }
+
+fn parsed(text: &str) -> int fails str {
+    return text.parse_int() else { fail f"{text} is no number" }
+}
+
+fn check(n: int) fails str {
+    if n < 0 { fail "below" }
+}
+
+struct Bad { at: &str }
+
+fn main() {
+    let own = str("own")
+    let found = sync.catch_panic(|| {
+        let mine = own
+        if mine.len() > 2 { fail Bad(at: &mine) }
+        1
+    }) else err {
+        print(err.at)
+        return
+    }
+    print(found else 0)
+}
+//> cannot `fail` with a borrow of local variable `mine`
+
+=== another_error
+import "std/sync"
+
+fn half(n: int) -> int { return n / 2 }
+
+fn parsed(text: &str) -> int fails str {
+    return text.parse_int() else { fail f"{text} is no number" }
+}
+
+fn check(n: int) fails str {
+    if n < 0 { fail "below" }
+}
+
+fn run() -> int? fails int { return try sync.catch_panic(|| try parsed("1")) }
+
+fn main() { print((run() else _ { return }).is_none()) }
+//> `try` error type `str` does not match `run`'s `fails i64`
+//> handle the error here with `else err { ... }`
+
+=== changed_while_the_error_points_there
+import "std/sync"
+
+fn half(n: int) -> int { return n / 2 }
+
+fn parsed(text: &str) -> int fails str {
+    return text.parse_int() else { fail f"{text} is no number" }
+}
+
+fn check(n: int) fails str {
+    if n < 0 { fail "below" }
+}
+
+struct Bad { at: &str }
+
+fn first(text: &str) -> int fails Bad from text { fail Bad(at: text) }
+
+fn main() {
+    let mut own = str("own")
+    let found = sync.catch_panic(|| try first(&own)) else err {
+        own.push_str("more")
+        print(err.at)
+        return
+    }
+    print(found else 0)
+}
+//> cannot mutably borrow `own` while it is borrowed
+//> finish using `err` before mutably borrowing `own`
+
+=== else_without_an_error
+import "std/sync"
+
+fn half(n: int) -> int { return n / 2 }
+
+fn parsed(text: &str) -> int fails str {
+    return text.parse_int() else { fail f"{text} is no number" }
+}
+
+fn check(n: int) fails str {
+    if n < 0 { fail "below" }
+}
+
+fn main() {
+    let is_well = sync.catch_panic(|| print(1)) else err {
+        print(err)
+        return
+    }
+    print(is_well)
+}
+//> `else` requires an optional (`T?`) or `fails` expression, found `bool`
+
+=== the_error_lives_longer
+import "std/sync"
+
+fn half(n: int) -> int { return n / 2 }
+
+fn parsed(text: &str) -> int fails str {
+    return text.parse_int() else { fail f"{text} is no number" }
+}
+
+fn check(n: int) fails str {
+    if n < 0 { fail "below" }
+}
+
+struct Bad { at: &str }
+
+fn first(text: &str) -> int fails Bad from text { fail Bad(at: text) }
+
+fn main() {
+    let mut kept: &str = "a"
+    if kept.len() == 1 {
+        let own = str("own")
+        let _ = sync.catch_panic(|| try first(&own)) else err {
+            kept = err.at
+            none
+        }
+    }
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+//> store owned data in `kept` instead of borrows
+
+=== the_function_form_points_there
+import "std/sync"
+
+fn half(n: int) -> int { return n / 2 }
+
+fn parsed(text: &str) -> int fails str {
+    return text.parse_int() else { fail f"{text} is no number" }
+}
+
+fn check(n: int) fails str {
+    if n < 0 { fail "below" }
+}
+
+struct Bad { at: &str }
+
+fn first(text: &str) -> int fails Bad from text { fail Bad(at: text) }
+
+fn main() {
+    let mut own = str("own")
+    let found = sync.catch_panic(first, &own) else err {
+        own.push_str("more")
+        print(err.at)
+        return
+    }
+    print(found else 0)
+}
+//> cannot mutably borrow `own` while it is borrowed
+//> finish using `err` before mutably borrowing `own`
+
+=== try_without_an_error
+import "std/sync"
+
+fn half(n: int) -> int { return n / 2 }
+
+fn parsed(text: &str) -> int fails str {
+    return text.parse_int() else { fail f"{text} is no number" }
+}
+
+fn check(n: int) fails str {
+    if n < 0 { fail "below" }
+}
+
+fn run() -> int? fails str { return try sync.catch_panic(|| half(1)) }
+
+fn main() { print((run() else _ { return }).is_none()) }
+//> `try` can only be used on a `fails` expression, found `i64?`
+
+=== try_without_an_error_of_a_function
+import "std/sync"
+
+fn half(n: int) -> int { return n / 2 }
+
+fn parsed(text: &str) -> int fails str {
+    return text.parse_int() else { fail f"{text} is no number" }
+}
+
+fn check(n: int) fails str {
+    if n < 0 { fail "below" }
+}
+
+fn run() -> int? fails str { return try sync.catch_panic(half, 1) }
+
+fn main() { print((run() else _ { return }).is_none()) }
+//> `try` can only be used on a `fails` expression, found `i64?`
+
+=== unhandled
+import "std/sync"
+
+fn half(n: int) -> int { return n / 2 }
+
+fn parsed(text: &str) -> int fails str {
+    return text.parse_int() else { fail f"{text} is no number" }
+}
+
+fn check(n: int) fails str {
+    if n < 0 { fail "below" }
+}
+
+fn main() { print(sync.catch_panic(|| try parsed("1")).is_none()) }
+//> unhandled error from `std/sync.catch_panic`
+//> handle the error with `else err { ... }`
+
+=== unhandled_function
+import "std/sync"
+
+fn half(n: int) -> int { return n / 2 }
+
+fn parsed(text: &str) -> int fails str {
+    return text.parse_int() else { fail f"{text} is no number" }
+}
+
+fn check(n: int) fails str {
+    if n < 0 { fail "below" }
+}
+
+fn main() { print(sync.catch_panic(check, 1)) }
+//> unhandled error from `std/sync.catch_panic`
+//> handle the error with `else err { ... }`
