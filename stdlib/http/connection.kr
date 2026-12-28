@@ -272,14 +272,15 @@ struct Leaving {
     // Gets the response, this, the request and whether that came with HTTP/1.0. Returns the response with this in it
     // again, or what the visitor gets instead.
     check: fn(Response, Leaving, &Request, bool) -> Response
-    leave: fn(Leaver)
+    leave: fn(Leaver, fn(Connection))
+    run: fn(Connection)
 
     fn after_upgrade(run: fn(Connection)) -> Leaving {
-        return Leaving(check: check_upgrade, leave: |visitor| visitor.start(&run))
+        return Leaving(check: check_upgrade, leave: hand_over, run: run)
     }
 
     fn for_stream(run: fn(Connection)) -> Leaving {
-        return Leaving(check: check_stream, leave: |visitor| visitor.start(&run))
+        return Leaving(check: check_stream, leave: hand_over, run: run)
     }
 }
 
@@ -292,24 +293,19 @@ struct Leaver {
     reader: RequestReader
     waiting: Mutex[Waiting]
     config: ServerConfig
+}
 
-    /// Sends the start of the response and calls `run`, or says that there is no room.
-    fn start(self, run: &fn(Connection)) {
-        let conn = self.connection() else { return }
-        run(conn)
+/// Sends the start of the response, and starts a task that calls `run`. Or tells the visitor that there is no room.
+fn hand_over(visitor: Leaver, run: fn(Connection)) {
+    let mut stream = visitor.stream
+    let place = take_place(visitor.waiting, visitor.config.max_taken_connections) else {
+        refuse(stream, &visitor.config)
+        return
     }
-
-    /// Returns `none` if there is no room, or if the visitor has left. The rest of the request and of this is freed
-    /// here, because `run` can go on for days.
-    fn connection(self) -> Connection? {
-        let mut stream = self.stream
-        let place = take_place(self.waiting, self.config.max_taken_connections) else {
-            refuse(stream, &self.config)
-            return none
-        }
-        stream.write_all(&self.start, self.config.write_timeout_ms) else _ { return none }
-        return Connection.with_place(stream, self.reader.rest(), place)
-    }
+    stream.write_all(&visitor.start, visitor.config.write_timeout_ms) else _ { return }
+    // `run` can go on for days. In this task, the functions that have read the request would keep up to 4 KB of the
+    // stack for all that time.
+    sync.spawn1(run, Connection.with_place(stream, visitor.reader.rest(), place))
 }
 
 /// Returns `response` with `leaving` in it, or what the visitor gets if the connection can't change to what it wants.
@@ -355,7 +351,7 @@ fn check_stream(
     return response
 }
 
-fn end_after_start(visitor: Leaver) {
+fn end_after_start(visitor: Leaver, _run: fn(Connection)) {
     let mut stream = visitor.stream
     stream.write_all(&visitor.start, visitor.config.write_timeout_ms) else _ { return }
     stream.shutdown_write() else _ { return }

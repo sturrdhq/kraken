@@ -479,8 +479,8 @@ enum Next {
     // A large answer has its ticket already.
     // `silent_since` is there if the visitor hasn't read anything since then.
     RestOfAnswer(unsent: Unsent, ticket: Ticket?, silent_since: int?)
-    // `leave` does the rest, beginning with `start`.
-    Leave(leave: fn(Leaver), start: [u8])
+    // `leaving` does the rest, beginning with `start`.
+    Leave(leaving: Leaving, start: [u8])
     // The visitor has got the last response, and still has to read it.
     End
     Nothing
@@ -662,9 +662,10 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             )
             stream.park_writing_with(moving_ms, reading, go_on_with_answer[A]) else _ { return }
         }
-        Leave(leave, start) {
-            // A panic in it ends only this task, and that closes the connection.
-            leave(leaver(stream, half, start))
+        Leave(leaving, start) {
+            // A panic in what comes then ends only its task, and that closes the connection.
+            let leave = leaving.leave
+            leave(leaver(stream, half, start), leaving.run)
         }
         End {
             stream.shutdown_write() else _ { return }
@@ -844,7 +845,7 @@ fn answer_all[A](
             half.visitor.count != config.max_requests_per_conn &&
             !net.stopping()
         let mut start = response.start(keep_open, date.text_for(&response, config))
-        if let leaving = response.then.take() { return Next.Leave(leaving.leave, start) }
+        if let leaving = response.then.take() { return Next.Leave(leaving, start) }
         let mut ticket: Ticket? = none
         if !is_head && response.is_large() {
             // All that `keep` counts later. With less, an answer could end in the middle.
