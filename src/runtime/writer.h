@@ -144,6 +144,13 @@ KR_UNUSED static void kr_writer_hand_over(KrWriter* w, size_t len, KrStrView mor
     atomic_store_explicit(&w->len, w->used, memory_order_release);
 }
 
+/* `memory_order_release` has to stay. On ARM Linux it costs up to 2 ns for a very short text, but without it another
+ * thread can see the new length before the text. In a test in which one hands over all the time, wrong bytes came out
+ * within seconds. A `BufWriter` in Rust doesn't need it: nobody else can read its text, so that is lost if the program
+ * ends in the middle. A barrier (`dmb ishst`) and a plain store cost about the same, and a fence much more.
+ *
+ * It is enough, also when the text starts at 0 again: whoever reads the text has the lock, and the owner needs that lock
+ * to move the text or to make the length smaller. */
 KR_UNUSED static inline void kr_writer_copy(KrWriter* w, KrStrView data) {
     if (data.len > 0) memcpy(w->text + w->used, data.ptr, data.len);
     w->used += data.len;
