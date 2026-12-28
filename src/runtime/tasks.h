@@ -304,7 +304,6 @@ typedef struct KrWorker {
     bool shared_next;     /* the next one in turn is one of the shared ones */
     bool shared_last;     /* that was so for the last one */
     unsigned others;      /* so many in KR_IN_TURN went since the last one in KR_YIELDED */
-    unsigned others_most; /* after so many, one in KR_YIELDED is next */
     unsigned yields;      /* so many of those have gone here */
     unsigned holder_yields; /* so often a task with a lock has yielded here */
     uintptr_t low;   /* its own stack */
@@ -1601,7 +1600,7 @@ KR_UNUSED static KrTask* kr_worker_next_shared(KrWorker* w) {
 KR_UNUSED static KrTask* kr_worker_next_in_turn(KrWorker* w) {
     unsigned yielded = kr_queue_len(&w->ready[KR_YIELDED]);
     bool only_others = yielded == 0 && atomic_load(&kr_tasks.shared[KR_YIELDED].len) == 0;
-    if (only_others || w->others < w->others_most) {
+    if (only_others || (size_t)w->others * (yielded > 0 ? yielded : 1u) <= kr_queue_len(&w->ready[KR_IN_TURN])) {
         KrTask* t = w->shared_next ? kr_worker_next_shared(w) : NULL;
         if (t == NULL) t = kr_worker_next_of(w, KR_IN_TURN);
         w->others = only_others ? 0 : w->others + 1u;
@@ -1613,8 +1612,6 @@ KR_UNUSED static KrTask* kr_worker_next_in_turn(KrWorker* w) {
     else kr_worker_takes(w, KR_YIELDED);
     if (t == NULL) return kr_worker_next_of(w, KR_IN_TURN); /* somebody else has taken it */
     w->others = 0;
-    unsigned others = kr_queue_len(&w->ready[KR_IN_TURN]);
-    w->others_most = others < yielded || yielded == 0 ? 1u : others / yielded + 1u; /* a division takes long */
     return t;
 }
 
@@ -1792,7 +1789,6 @@ KR_UNUSED static void* kr_worker_run(void* worker) {
     w->random = (uint32_t)(w - kr_workers) + 1u;
     w->new_large = kr_ticks_in_us(KR_NEW_LARGE_US);
     w->others_wait = kr_quick_ticks_to_wait();
-    w->others_most = 1;
     w->new_long = kr_ticks_in_us(KR_NEW_FOLLOW_US);
 #if defined(KR_TASKS_TSAN)
     w->fiber = __tsan_get_current_fiber();
