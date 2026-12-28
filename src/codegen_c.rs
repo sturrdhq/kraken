@@ -9461,7 +9461,7 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::Print { args } => {
                 if args.is_empty() {
-                    writeln!(self.out, "    putchar('\\n');").unwrap();
+                    writeln!(self.out, "    kr_print_text(NULL, 0, '\\n');").unwrap();
                 }
                 for (i, (id, ty)) in args.iter().enumerate() {
                     let after = if i + 1 < args.len() { " " } else { "\\n" };
@@ -11031,13 +11031,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 self.put_none(&Type::Optional(Box::new(Type::Str)), "_res.u.ok")
             ),
             "std/os::eprint" => format!(
-                "\
-    KrStr _buf = {{ NULL, 0, 0 }};
-    kr_text_reserve(&_buf, v{0}.len + 1u);
-    kr_text_add(&_buf, v{0});
-    _buf.ptr[_buf.len++] = '\\n';
-    kr_os_write_error(kr_str_as_view(&_buf));
-    kr_str_drop(&_buf);",
+                "    kr_print_error(v{});",
                 p(0)
             ),
             "std/os::flush" => "    fflush(stdout);".to_string(),
@@ -13100,20 +13094,21 @@ KR_UNUSED static inline unsigned kr_shift_wide(kr_u128 bits, const KrAt* at) {
 /// What the functions that show a value are made of. They add it to the text `to`. If that text is going to be
 /// printed, they write it out and empty it whenever it is long, so that a large value never is in memory as a text.
 pub(crate) static SHOW_HELPERS: &str = r#"
-#define KR_SHOW_MOST 4096u
+#define KR_SHOW_MOST 65536u
 
 /* Writes this part of a line, and empties it. Nothing waits or prints until the end of the line, so the thread stays the
    same, and `kr_print_text` gives the output back. */
 KR_UNUSED KR_NOINLINE static void kr_show_out(KrStr* to) {
-    if (!kr_line.holds) flockfile(stdout);
-    kr_line.holds = true;
-    if (to->len > 0) fwrite(to->ptr, 1, to->len, stdout);
+    struct iovec part = {to->ptr, to->len};
     to->len = 0;
+    int err = kr_line_out(&part, 1, false);
+    if (err != 0) kr_out_failed(err);
 }
 
 /* For the case that a function of the program crashes in the middle of the line. The next one starts on a line of its own. */
 KR_UNUSED KR_NOINLINE static void kr_show_stop(void) {
-    if (kr_line.holds) kr_print_text(NULL, 0, '\n');
+    struct iovec part = {(char[]){'\n'}, 1};
+    if (kr_line.holds) (void)kr_line_out(&part, 1, true);
 }
 
 KR_UNUSED static inline void kr_show_crashed(const bool* crashes) {
@@ -13134,9 +13129,11 @@ KR_UNUSED KR_NOINLINE static void kr_show_text(KrStr* to, const char* text, size
 }
 
 KR_UNUSED static void kr_show_str(KrStr* to, KrStrView s, bool prints) {
-    if (prints && KR_UNLIKELY(s.len >= KR_SHOW_MOST)) {
-        kr_show_out(to);
-        fwrite(s.ptr, 1, s.len, stdout);
+    if (prints && KR_UNLIKELY(to->len + s.len > KR_SHOW_MOST)) {
+        struct iovec parts[2] = {{to->ptr, to->len}, {(uint8_t*)(uintptr_t)s.ptr, s.len}};
+        to->len = 0;
+        int err = kr_line_out(parts, 2, false);
+        if (err != 0) kr_out_failed(err);
         return;
     }
     kr_text_add(to, s);

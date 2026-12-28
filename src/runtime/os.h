@@ -286,15 +286,6 @@ KR_UNUSED static int kr_os_read_stdin_text(size_t max, KrStr* out) {
     return err;
 }
 
-/* Writes to the error output in one piece, so lines from different threads do not
- * mix. A pipe can take a long text in several parts, so the others wait until it is
- * written, as for the message of a crash. There is nothing useful to do if it fails. */
-KR_UNUSED static void kr_os_write_error(KrStrView text) {
-    flockfile(stderr);
-    (void)kr_sys_write_all(STDERR_FILENO, text);
-    funlockfile(stderr);
-}
-
 /* Writes out printed text and ends the program. The system only keeps the last 8
  * bits of a code, so 256 would look like success. Codes that do not fit are 255. */
 KR_UNUSED static _Noreturn void kr_os_exit(int64_t code) {

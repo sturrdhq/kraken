@@ -22,8 +22,12 @@ pub static KRAKEN_RUNTIME_H: &str = concat!(
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#if defined(__linux__)
 #include <errno.h>
+#include <poll.h>
+#include <sys/uio.h>
+#include <time.h>
+#if defined(__linux__)
+#include <stdio_ext.h>
 #include <sys/random.h>
 #endif
 
@@ -58,6 +62,15 @@ typedef unsigned __int128 kr_u128;
 #define KR_CALM
 #define KR_LIKELY(x) (x)
 #define KR_UNLIKELY(x) (x)
+#endif
+/* For code where the size counts and the time doesn't. */
+#if defined(__has_attribute)
+#if __has_attribute(minsize)
+#define KR_COMPACT __attribute__((minsize))
+#endif
+#endif
+#if !defined(KR_COMPACT)
+#define KR_COMPACT
 #endif
 /* Two calls of such a function never become one. So each has a place of its own for the list of functions. */
 #if defined(__has_attribute)
@@ -2415,36 +2428,174 @@ KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) {
 /* ---- Printing ----
  *
  * A line goes out in one piece, also if other threads print at the same time. So a thread keeps the values of a line until
- * it is complete. If it gets too long for that, the thread holds the output until the end of the line. All values are ready
- * before the first one is printed, so there is only one such line at a time. */
+ * it is complete, and then hands it to the system with one call. The C library isn't asked to do that: on macOS it sends a
+ * text line by line, and it loses something if a signal comes or if the file never waits. All values are ready before the
+ * first one is printed, so a thread has only one such line at a time, and a long text can stay where it is. A line of more
+ * than KR_LINE_MOST bytes can need several calls. Then the thread holds the output from the first one to the last. */
+
+#define KR_OUT_MOST ((size_t)1 << 30) /* macOS refuses more than 2 GB at once */
+#define KR_LINE_MOST 65536u
+#define KR_LINE_TEXTS 4 /* so many long texts can stay where they are */
+
+/* Hands all parts to the system, together if it takes them all, and changes `parts` for that. Returns 0 or why it can't.
+ * The file can be one that never waits, such as a pipe that another program has set up like that. Then this waits. */
+KR_UNUSED KR_NOINLINE KR_COMPACT static int kr_out_all(int fd, struct iovec* parts, int count) {
+    for (;;) {
+        while (count > 0 && parts->iov_len == 0) {
+            parts++;
+            count--;
+        }
+        if (count == 0) return 0;
+        size_t all = 0;
+        for (int i = 0; i < count; i++) all += parts[i].iov_len;
+        size_t first = parts->iov_len < KR_OUT_MOST ? parts->iov_len : KR_OUT_MOST;
+        bool one = count == 1 || all > KR_OUT_MOST;
+        ssize_t n = one ? write(fd, parts->iov_base, first) : writev(fd, parts, count);
+        if (KR_LIKELY(n == (ssize_t)all)) return 0;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd room = {fd, POLLOUT, 0};
+            /* A few files can't be asked. */
+            struct timespec moment = {0, 1000000};
+            if (poll(&room, 1, -1) > 0 && (room.revents & POLLNVAL) != 0) nanosleep(&moment, NULL);
+        } else if (n < 0 && errno != EINTR) {
+            return errno;
+        }
+        for (size_t done = n > 0 ? (size_t)n : 0; done > 0;) {
+            size_t part = done < parts->iov_len ? done : parts->iov_len;
+            parts->iov_base = (uint8_t*)parts->iov_base + part;
+            parts->iov_len -= part;
+            done -= part;
+            if (parts->iov_len == 0) {
+                parts++;
+                count--;
+            }
+        }
+    }
+}
+
+/* Such as a disk that is full. */
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_out_failed(int err) {
+    char why[128] = "";
+    char message[192];
+#if defined(__GLIBC__) && defined(__USE_GNU)
+    snprintf(message, sizeof(message), "can't write the output: %s", strerror_r(err, why, sizeof(why)));
+#else
+    if (strerror_r(err, why, sizeof(why)) != 0) snprintf(why, sizeof(why), "error %d", err);
+    snprintf(message, sizeof(message), "can't write the output: %s", why);
+#endif
+    kr_panic(message);
+}
+
 typedef struct {
-    size_t len;
-    bool holds;
+    size_t len;    /* of what is in `text`, or in `more` */
+    size_t from;   /* what comes before this is in `parts` */
+    uint8_t* more; /* NULL, or room for KR_LINE_MOST bytes, if `text` is too small. It is freed at the end of the line. */
+    int count;
+    bool holds;    /* a part of the line is out, so the thread holds the output until the end of the line */
+    struct iovec parts[2 * KR_LINE_TEXTS + 2];
     uint8_t text[512];
 } KrLine;
 
 static _Thread_local KrLine kr_line;
 
-/* Adds a value to the line, and `after`: a space, or the end of the line. */
+/* KR_C_PRINTED: C code has printed something that the C library still has. */
+#if defined(__APPLE__)
+#define KR_C_PRINTED (stdout->_p != stdout->_bf._base)
+#define KR_STDOUT_FD (stdout->_file) /* `fileno` would lock the file again */
+#elif defined(__GLIBC__)
+#define KR_C_PRINTED (__fpending(stdout) != 0)
+#define KR_STDOUT_FD fileno(stdout)
+#else
+#define KR_C_PRINTED true
+#define KR_STDOUT_FD fileno(stdout)
+#endif
+
+/* Prints these parts of a line. Returns 0 or why it can't. Then the thread doesn't hold the output anymore. */
+KR_UNUSED KR_NOINLINE static int kr_line_out(struct iovec* parts, int count, bool ends) {
+    KrLine* line = &kr_line;
+    if (!line->holds) flockfile(stdout);
+    if (KR_C_PRINTED) fflush(stdout);
+    int fd = KR_STDOUT_FD, err = 0;
+    if (fd >= 0) {
+        err = kr_out_all(fd, parts, count);
+    } else { /* C code has made `stdout` something else, such as a text in memory */
+        for (int i = 0; i < count; i++) fwrite(parts[i].iov_base, 1, parts[i].iov_len, stdout);
+    }
+    if (err == EPIPE || err == EBADF) err = 0; /* nobody reads it, or there never was an output: the program goes on */
+    line->holds = !ends && err == 0;
+    if (!line->holds) funlockfile(stdout);
+    return err;
+}
+
+/* What is in the buffer since the last long text becomes one of the parts. */
+KR_UNUSED static inline void kr_line_part(KrLine* line) {
+    uint8_t* buffer = line->more != NULL ? line->more : line->text;
+    line->parts[line->count++] = (struct iovec){buffer + line->from, line->len - line->from};
+    line->from = line->len;
+}
+
+KR_UNUSED KR_NOINLINE static void kr_line_send(KrLine* line, bool ends) {
+    kr_line_part(line);
+    int err = kr_line_out(line->parts, line->count, ends);
+    line->len = line->from = 0;
+    line->count = 0;
+    if (KR_UNLIKELY(line->more != NULL) && (ends || err != 0)) {
+        free(line->more);
+        line->more = NULL;
+    }
+    if (KR_UNLIKELY(err != 0)) kr_out_failed(err);
+}
+
+/* Makes room for `len` bytes and one more. Returns true if the text stays where it is and only got a place in the line. */
+KR_UNUSED KR_NOINLINE KR_COMPACT static bool kr_line_long(KrLine* line, const uint8_t* text, size_t len) {
+    for (;;) {
+        size_t room = (line->more != NULL ? KR_LINE_MOST : sizeof(line->text)) - line->len;
+        if (len < room) return false;
+        if (len >= KR_FMT_MOST && room > 0 && line->count < 2 * KR_LINE_TEXTS) {
+            kr_line_part(line);
+            line->parts[line->count++] = (struct iovec){(uint8_t*)(uintptr_t)text, len};
+            return true;
+        }
+        uint8_t* more = line->more == NULL ? (uint8_t*)malloc(KR_LINE_MOST) : NULL;
+        if (more != NULL) {
+            kr_line_part(line);
+            line->more = more;
+            line->len = line->from = 0;
+        } else {
+            kr_line_send(line, false);
+        }
+    }
+}
+
+/* Adds a value to the line, and `after`: a space, or the end of the line. A text of KR_FMT_MOST bytes or more has to stay
+ * where it is until the end of the line. */
 KR_UNUSED KR_NOINLINE static void kr_print_text(const uint8_t* text, size_t len, char after) {
     KrLine* line = &kr_line;
-    if (KR_UNLIKELY(len >= sizeof(line->text) - line->len)) {
-        if (!line->holds) flockfile(stdout);
-        line->holds = true;
-        if (line->len > 0) fwrite(line->text, 1, line->len, stdout);
-        fwrite(text, 1, len, stdout);
-        line->len = len = 0;
+    uint8_t* buffer = line->text;
+    if (KR_UNLIKELY(line->more != NULL || len >= sizeof(line->text) - line->len)) {
+        if (kr_line_long(line, text, len)) len = 0;
+        if (line->more != NULL) buffer = line->more;
     }
-    if (len > 0) memcpy(line->text + line->len, text, len);
+    if (len > 0) memcpy(buffer + line->len, text, len);
     line->len += len;
-    line->text[line->len++] = (uint8_t)after;
-    if (after != '\n') return;
-    fwrite(line->text, 1, line->len, stdout);
-    line->len = 0;
-    if (KR_UNLIKELY(line->holds)) {
-        line->holds = false;
-        funlockfile(stdout);
+    buffer[line->len++] = (uint8_t)after;
+    if (after == '\n') kr_line_send(line, true);
+}
+
+/* Writes a line to the error output, in one piece too. The others wait until all of it is written, as for the message of a
+ * crash. If it fails, nobody could read a message about that. */
+KR_UNUSED KR_NOINLINE static void kr_print_error(KrStrView text) {
+    uint8_t line[512];
+    struct iovec parts[2] = {{(uint8_t*)(uintptr_t)text.ptr, text.len}, {line, 1}};
+    bool is_short = text.len < sizeof(line); /* then one part is faster for the system than two */
+    if (is_short) {
+        if (text.len > 0) memcpy(line, text.ptr, text.len);
+        parts[0] = (struct iovec){line, text.len + 1u};
     }
+    line[is_short ? text.len : 0] = '\n';
+    flockfile(stderr);
+    (void)kr_out_all(STDERR_FILENO, parts, is_short ? 1 : 2);
+    funlockfile(stderr);
 }
 
 KR_UNUSED static void kr_print_u64(uint64_t v, char after) {
@@ -2946,6 +3097,24 @@ fn main() {
             assert_eq!(run(bin, &["vectors"]), expected);
             assert_ne!(run(bin, &["key"]), run(bin, &["key"]), "two runs used the same keys");
             run(bin, &["attack"]);
+        }
+    }
+
+    #[test]
+    fn a_line_is_one_write_and_nothing_of_it_is_lost() {
+        let dir = TempDir::new("print");
+        for (name, flags) in [("print_fast", &["-O3"][..]), ("print_checked", SANITIZE)] {
+            let bin = dir.build(name, include_str!("../scripts/runtime/print_test.c"), flags);
+            std::thread::scope(|s| {
+                for mode in ["one", "waits", "signals", "ends"] {
+                    let bin = &bin;
+                    s.spawn(move || run(bin, &[mode]));
+                }
+            });
+            let out = Command::new(&bin).arg("full").arg(dir.0.join("full.txt")).output().unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{name}");
+            assert_eq!(error, "kraken panic: can't write the output: File too large\n", "{name}");
         }
     }
 

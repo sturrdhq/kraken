@@ -1417,6 +1417,21 @@ KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_room(size_t mor
 KR_CALM extern bool kr_rt_can_have(size_t bytes);
 KR_NOINLINE extern size_t kr_rt_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at);
 
+/* If the disk is full, for example, these crash. */
+extern void kr_rt_print_u64(uint64_t v, char after);
+extern void kr_rt_print_i64(int64_t v, char after);
+extern void kr_rt_print_u128(kr_u128 v, char after);
+extern void kr_rt_print_i128(kr_i128 v, char after);
+extern void kr_rt_print_f32(float v, char after);
+extern void kr_rt_print_f64(double v, char after);
+extern void kr_rt_print_char(uint32_t v, char after);
+extern void kr_rt_print_bool(bool v, char after);
+extern void kr_rt_print_text(const uint8_t* text, size_t len, char after);
+extern void kr_rt_show_out(KrStr* to);
+extern void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints);
+extern void kr_rt_show_str(KrStr* to, KrStrView s, bool prints);
+extern void kr_rt_show_quoted(KrStr* to, KrStrView s, bool prints);
+
 /* None of the following crashes, or only in a way that ends the whole program. */
 KR_NOINLINE KR_COLD KR_CALM extern _Noreturn void kr_rt_fatal(const char* msg);
 
@@ -1451,22 +1466,10 @@ KR_CALM extern size_t kr_rt_utf8_encode(uint32_t cp, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_f32(float v, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_f64(double v, uint8_t* out);
 
-KR_CALM extern void kr_rt_print_u64(uint64_t v, char after);
-KR_CALM extern void kr_rt_print_i64(int64_t v, char after);
-KR_CALM extern void kr_rt_print_u128(kr_u128 v, char after);
-KR_CALM extern void kr_rt_print_i128(kr_i128 v, char after);
-KR_CALM extern void kr_rt_print_f32(float v, char after);
-KR_CALM extern void kr_rt_print_f64(double v, char after);
-KR_CALM extern void kr_rt_print_char(uint32_t v, char after);
-KR_CALM extern void kr_rt_print_bool(bool v, char after);
-KR_CALM extern void kr_rt_print_text(const uint8_t* text, size_t len, char after);
-KR_CALM extern void kr_rt_show_out(KrStr* to);
 KR_CALM extern void kr_rt_show_stop(void);
 KR_CALM extern void kr_rt_show_start(KrStr* to);
-KR_CALM extern void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints);
-KR_CALM extern void kr_rt_show_str(KrStr* to, KrStrView s, bool prints);
-KR_CALM extern void kr_rt_show_quoted(KrStr* to, KrStrView s, bool prints);
 KR_CALM extern void kr_rt_show_quoted_char(KrStr* to, uint32_t c);
+KR_CALM extern void kr_rt_print_error(KrStrView text);
 
 KR_CALM extern KrStrView kr_rt_strview_trim_wide(KrStrView s);
 KR_CALM extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
@@ -1522,6 +1525,7 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_print_char kr_rt_print_char
 #define kr_print_bool kr_rt_print_bool
 #define kr_print_text kr_rt_print_text
+#define kr_print_error kr_rt_print_error
 #define kr_show_out kr_rt_show_out
 #define kr_show_stop kr_rt_show_stop
 #define kr_show_start kr_rt_show_start
@@ -1529,7 +1533,7 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_show_str kr_rt_show_str
 #define kr_show_quoted kr_rt_show_quoted
 #define kr_show_quoted_char kr_rt_show_quoted_char
-#define KR_SHOW_MOST 4096u
+#define KR_SHOW_MOST 65536u
 #define kr_strview_trim_wide kr_rt_strview_trim_wide
 #define kr_text_find kr_rt_text_find
 #define kr_text_plain_end kr_rt_text_plain_end
@@ -2018,6 +2022,7 @@ void kr_rt_print_f64(double v, char after) { kr_print_f64(v, after); }
 void kr_rt_print_char(uint32_t v, char after) { kr_print_char(v, after); }
 void kr_rt_print_bool(bool v, char after) { kr_print_bool(v, after); }
 void kr_rt_print_text(const uint8_t* text, size_t len, char after) { kr_print_text(text, len, after); }
+void kr_rt_print_error(KrStrView text) { kr_print_error(text); }
 void kr_rt_show_out(KrStr* to) { kr_show_out(to); }
 void kr_rt_show_stop(void) { kr_show_stop(); }
 void kr_rt_show_start(KrStr* to) { kr_show_start(to); }
