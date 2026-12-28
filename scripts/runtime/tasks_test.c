@@ -985,22 +985,48 @@ static void memory(void) {
     CHECK(kr_tasks_wait(STUCK_MS) && atomic_load(&chains) == 0, "nobody is left");
 }
 
-/* Uses much, gives it back and waits. What it still has on its stack stays as it is. */
-static void shrinks_and_waits(void* args) {
+/* ---- Work on the stack of the worker ---- */
+
+typedef struct Below {
+    unsigned times;
+    uintptr_t at;
+    double half;
+} Below;
+
+static void needs_much(void* args) {
+    Below* b = (Below*)args;
+    b->at = (uintptr_t)__builtin_frame_address(0);
+    CHECK(b->at % 16 == 0, "a stack as the system wants it");
+    CHECK(deep(900) == 901, "about 4 MB of the stack");
+    b->half = (double)b->times / 2.0;
+    b->times++;
+}
+
+/* Lets the worker do what needs much, and waits. Its own stack stays small. */
+static void calls_below(void* args) {
     volatile unsigned mine[1000];
     for (unsigned i = 0; i < 1000; i++) mine[i] = i * *(unsigned*)args;
-    CHECK(deep(900) == 901, "about 4 MB of the stack");
-    kr_task_shrink();
-    for (unsigned i = 0; i < 1000; i++) CHECK(mine[i] == i * *(unsigned*)args, "what it uses is still there");
-    gate_wait();
-    CHECK(deep(900) == 901, "and it can use as much again");
-    kr_task_shrink();
-    for (unsigned i = 0; i < 1000; i++) CHECK(mine[i] == i * *(unsigned*)args, "what it uses is still there");
+    double before = (double)*(unsigned*)args / 3.0;
+    for (unsigned round = 0; round < 3; round++) {
+        Below b = {*(unsigned*)args + round, 0, 0.0};
+        kr_task_call_below(needs_much, &b);
+        CHECK(b.times == *(unsigned*)args + round + 1u, "it ran once");
+        CHECK(b.half == (double)(*(unsigned*)args + round) / 2.0 && before == (double)*(unsigned*)args / 3.0, "numbers");
+        for (unsigned i = 0; i < 1000; i++) CHECK(mine[i] == i * *(unsigned*)args, "what it uses is still there");
+#if !defined(KR_TASKS_TSAN)
+        uintptr_t low = (uintptr_t)kr_task_here()->low;
+        CHECK(b.at < low || b.at >= low + KR_TASK_STACK, "not on the stack of the task");
+#endif
+        if (round == 1) gate_wait();
+        else kr_task_yield();
+    }
     atomic_fetch_add(&ended, 1);
 }
 
-static void shrinks(void) {
-    kr_task_shrink(); /* does nothing outside of a task */
+static void below(void) {
+    Below b = {7, 0, 0.0};
+    kr_task_call_below(needs_much, &b); /* outside of a task, it is a normal call */
+    CHECK(b.times == 8, "it ran once");
     const int n = 100;
 #if defined(__linux__)
     size_t before = memory_now();
@@ -1008,11 +1034,11 @@ static void shrinks(void) {
     for (int round = 0; round < 3; round++) {
         for (int i = 0; i < n; i++) {
             unsigned times = (unsigned)i + 1u;
-            kr_spawn(shrinks_and_waits, &times, sizeof(times));
+            kr_spawn(calls_below, &times, sizeof(times));
         }
         wait_for(&arrived, n);
 #if defined(__linux__)
-        CHECK(SLOW || memory_now() < before + ((size_t)n << 16), "they gave it back, and still run");
+        CHECK(SLOW || memory_now() < before + ((size_t)n << 15) + ((size_t)sysconf(_SC_NPROCESSORS_ONLN) << 23), "tasks stay small");
 #endif
         gate_open();
         all_end(n);
@@ -1578,8 +1604,8 @@ int main(int argc, char** argv) {
         own_threads();
     } else if (strcmp(mode, "memory") == 0) {
         memory();
-    } else if (strcmp(mode, "shrinks") == 0) {
-        shrinks();
+    } else if (strcmp(mode, "below") == 0) {
+        below();
     } else if (strcmp(mode, "parked") == 0) {
         parked();
     } else if (strcmp(mode, "running") == 0) {

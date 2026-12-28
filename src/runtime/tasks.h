@@ -774,6 +774,28 @@ KR_UNUSED static void* kr_switch_prepare(uint8_t* top, void (*main)(void)) {
     return memcpy(top - sizeof(saved), saved, sizeof(saved));
 }
 
+/* Calls `run(args)` on another stack. `sp` is a multiple of 16. */
+KR_NO_SANITIZER __attribute__((naked, noinline, unused)) static void
+kr_call_on(void* args KR_UNUSED, void (*run)(void* args) KR_UNUSED, void* sp KR_UNUSED) {
+#if defined(__aarch64__)
+    __asm__("stp x29, x30, [sp, #-16]!\n"
+            "mov x29, sp\n"
+            "mov sp, x2\n"
+            "blr x1\n"
+            "mov sp, x29\n"
+            "ldp x29, x30, [sp], #16\n"
+            "ret\n");
+#else
+    __asm__("pushq %rbp\n"
+            "movq %rsp, %rbp\n"
+            "movq %rdx, %rsp\n"
+            "callq *%rsi\n"
+            "movq %rbp, %rsp\n"
+            "popq %rbp\n"
+            "retq\n");
+#endif
+}
+
 /* ---- Queues ---- */
 
 /* Only for the worker itself. Returns false if the queue is full. */
@@ -1254,6 +1276,54 @@ KR_HANDOVER static void kr_task_stop(KrTask* t, KrTaskStop why) {
 #endif
     kr_switch(&t->sp, w->sp);
     kr_task_on(*kr_worker_place(), t);
+}
+
+typedef struct KrBelow {
+    void (*run)(void* args);
+    void* args;
+    KrWorker* worker;
+    KrTask* task;
+} KrBelow;
+
+KR_HANDOVER static void kr_task_run_below(void* below) {
+    KrBelow* b = (KrBelow*)below;
+#if defined(KR_TASKS_ASAN)
+    __sanitizer_finish_switch_fiber(NULL, NULL, NULL);
+#endif
+    b->run(b->args);
+#if defined(KR_TASKS_ASAN)
+    __sanitizer_start_switch_fiber(NULL, b->task->low, KR_TASK_STACK);
+#endif
+}
+
+/* Calls `run(args)` on the stack of the worker, which nobody uses while this task runs. That is for work that needs a lot
+ * of stack for a moment, such as the start of a TLS connection. A task keeps what it has used of its own stack, also while
+ * it waits, and with 1,000 connections that would be many MB. Giving it back to the system takes more time than this, also
+ * because the task needs new pages later.
+ *
+ * `run` can't wait and can't call Kraken code, because then another task could get this thread. */
+KR_HANDOVER static void kr_task_call_below(void (*run)(void* args), void* args) {
+    KrTask* t = kr_task_here();
+#if defined(KR_TASKS_TSAN)
+    /* For ThreadSanitizer, a task and its worker are two threads, and may not use the same memory. */
+    t = NULL;
+#endif
+    if (t == NULL) {
+        run(args);
+        return;
+    }
+    KrWorker* w = *kr_worker_place();
+    KrBelow b = {run, args, w, t};
+    kr_stack_guard_use(w->low, w->high);
+#if defined(KR_TASKS_ASAN)
+    void* fake = NULL;
+    __sanitizer_start_switch_fiber(&fake, w->asan_low, w->asan_size);
+#endif
+    kr_call_on(&b, kr_task_run_below, (void*)((uintptr_t)w->sp & ~(uintptr_t)15));
+#if defined(KR_TASKS_ASAN)
+    __sanitizer_finish_switch_fiber(fake, NULL, NULL);
+#endif
+    kr_stack_guard_use((uintptr_t)t->low, (uintptr_t)t->low + KR_TASK_STACK);
 }
 
 /* A crash only gets as far as this. */
@@ -1923,19 +1993,6 @@ KR_UNUSED static int kr_wait(KrWait* w, int64_t limit) {
     /* After the limit, it is not in the list any more. */
     if (limit != KR_TIME_NEVER && won != KR_WAIT_TIMED_OUT) kr_limits_remove(w);
     return won;
-}
-
-/* Gives back what this task has used of its stack before, and doesn't use any more. Some work needs a lot
- * of it once, such as the start of a TLS connection, and after that a task can wait for a long time. */
-KR_UNUSED KR_NOINLINE static void kr_task_shrink(void) {
-#if defined(__linux__)
-    KrTask* t = kr_task_here();
-    if (t == NULL) return;
-    uintptr_t low = (uintptr_t)t->low;
-    /* The system needs the start of a page. The call below can use a little of the stack itself. */
-    uintptr_t end = ((uintptr_t)__builtin_frame_address(0) - 512u) & ~((uintptr_t)sysconf(_SC_PAGESIZE) - 1u);
-    if (end > low && end - low < KR_TASK_STACK) (void)madvise(t->low, end - low, MADV_DONTNEED);
-#endif
 }
 
 /* Lets others go first, if there are any. */
