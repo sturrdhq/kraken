@@ -823,6 +823,7 @@ struct Error {
 
 struct Loud {
     name: str
+
     auto fn close(self) { print("closes", self.name) }
 }
 
@@ -903,6 +904,7 @@ fn changed(n: int) -> User fails Error {
 
 struct Store {
     most: int
+
     fn get(&self, n: int) -> User fails Error { return try read(n > self.most ? -n : n) }
 }
 
@@ -962,7 +964,7 @@ fn main() {
         return try store.get(n)
     }
     for n in [2, 9] {
-        let user = inside(n) else err {
+        let user: User = inside(n) else err {
             print("closure fails:", err.message, err.line)
             continue
         }
