@@ -241,32 +241,48 @@ error: `keep_text` is different in "calls.h"
    = note: in C: `void keep_text(void (*)(const char *), const char *, void (*)(const char *))`
    = help: write `fn keep_text(f: fn(*u8), p2: *u8, p3: fn(*u8))`
 
-error: "calls.h" doesn't say which parameters `casts` has
-  --> src/main.kr:34:8
+error: `send_inputs` is different in "calls.h"
+  --> src/main.kr:36:39
    |
-34 |     fn casts(f: fn(i64), n: i32)
+36 |     fn send_inputs(f: &mut fn(f.data, &spot) -> bool, f.data) -> i32
+   |                                       ^^^^^ C gives `const input *`
+   = note: in C: `int send_inputs(bool (*)(void *, const input *), void *)`
+   = help: write `fn send_inputs(f: &mut fn(f.data, &input) -> bool, f.data) -> i32`
+
+error: `move_input` is different in "calls.h"
+  --> src/main.kr:37:38
+   |
+37 |     fn move_input(f: &fn(&mut input, &mut input)) -> f32
+   |                                      ^^^^^^^^^^ C gives `int *`
+   = note: in C: `float move_input(void (*)(input *, int *))`
+   = help: write `fn move_input(f: &fn(&mut input, &mut i32)) -> f32`
+
+error: "calls.h" doesn't say which parameters `casts` has
+  --> src/main.kr:38:8
+   |
+38 |     fn casts(f: fn(i64), n: i32)
    |        ^^^^^
    = note: one of them is a function that C calls, so its type has to be compared
    = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
 
 error: `calls_twice` is different in "calls.h"
-  --> src/main.kr:35:26
+  --> src/main.kr:39:26
    |
-35 |     fn calls_twice(f: fn(i64), n: i32)
+39 |     fn calls_twice(f: fn(i64), n: i32)
    |                          ^^^ C gives `int`
 
 error: `asks` is different in "calls.h"
-  --> src/main.kr:36:20
+  --> src/main.kr:40:20
    |
-36 |     fn asks(f: (fn(i64) -> i32)?, n: i32) -> i32
+40 |     fn asks(f: (fn(i64) -> i32)?, n: i32) -> i32
    |                    ^^^ C gives `int`
    = note: in C: `int asks(int (*)(int), int)`
    = help: write `fn asks(f: (fn(i32) -> i32)?, n: i32) -> i32`
 
 error: `opens` is different in "calls.h"
-  --> src/main.kr:37:34
+  --> src/main.kr:41:34
    |
-37 |     fn opens(volume: *f32, fill: *mut u8?, user: *mut u8?) -> *mut room?
+41 |     fn opens(volume: *f32, fill: *mut u8?, user: *mut u8?) -> *mut room?
    |                                  ^^^^^^^^ C has `void (*)(void *, struct room *, int)`
    = note: in C: `room *opens(const float *, void (*)(void *, room *, int), void *)`
    = help: write `fn opens(volume: *f32, fill: fn(*mut u8, *mut room, i32), user: *mut u8?) -> *mut room?`. If it can be null, write `fill: (fn(*mut u8, *mut room, i32))?`
