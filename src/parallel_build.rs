@@ -600,6 +600,16 @@ const MAX_SHARED_FN: usize = 800;
 /// more calls would nearly always be for nothing.
 const MAX_SHARED_CALLS: usize = 8;
 
+/// The same for a function that only calculates, without a jump or a call. Its code is long in C and short for the
+/// processor: `fe_mul` of `std/crypto` has 6,600 bytes, and clang still puts it into the function that calls it.
+const MAX_SHARED_CALCULATION: usize = 8000;
+
+/// True if the function only calculates, from its start to its end.
+fn is_calculation(function: &str) -> bool {
+    let body = function.split_once('\n').map_or("", |(_, body)| body);
+    !body.contains("goto ") && !body.contains("KR_UNLIKELY(") && number_of_calls(function) == 0
+}
+
 /// The bytes of C in a function that clang makes code from. What only declares a variable or tells clang what is always
 /// true doesn't count, and neither do the marks in front of calls. A long name counts like a short one: the ones of the
 /// library often have more than 40 bytes.
@@ -757,7 +767,8 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
             size += function.size;
             // A variable that is `static` in a function must not exist twice.
             let body = &function.text[function.text.find('{').unwrap_or(0)..];
-            if size > MAX_SHARED_FN || function.text.contains("KR_NOINLINE") || body.contains("static ") {
+            let most = if names.is_empty() && is_calculation(function.text) { MAX_SHARED_CALCULATION } else { MAX_SHARED_FN };
+            if size > most || function.text.contains("KR_NOINLINE") || body.contains("static ") {
                 return None;
             }
             for word in generated_names(function.text).filter(|word| own[first.file].contains(word)) {
@@ -2632,7 +2643,7 @@ fn main() {
             "int kr_fn_table(int v0) {\n    static const int _kr_aconst_0[1] = { 1 };\n    return _kr_aconst_0[v0];\n}\n",
             "static int kr_total;\nint kr_fn_state(int v0) {\n    return kr_total += v0;\n}\n",
             "int kr_fn_count(int v0) {\n    static int count = 0;\n    return count += v0;\n}\n",
-            &format!("int kr_fn_large(int v0) {{\n{}    return v0;\n}}\n", "    v0 = v0 * 3 + 1;\n".repeat(60)),
+            &format!("int kr_fn_large(int v0) {{\n    if (v0 < 3) goto bb1;\n{}bb1:;\n    return v0;\n}}\n", "    v0 = v0 * 3 + 1;\n".repeat(60)),
             "KR_NOINLINE int kr_fn_cold(int v0) {\n    return v0;\n}\n",
             // A static function that cannot be read, because of the bracket before its name.
             "__attribute__((unused)) static int kr_odd(int v0) {\n    return v0;\n}\n",
@@ -2648,6 +2659,25 @@ fn main() {
         let copy = "extern inline __attribute__((gnu_inline)) ";
         let (start, rest) = start.split_at(start.len() - 1);
         assert_eq!(files[1], format!("{start}{copy}{last}{step}{twice}{copy}{small}{rest}{caller}"));
+    }
+
+    #[test]
+    fn a_long_calculation_is_copied() {
+        let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+        let step = "    v0 = v0 * 3 + 1;\n";
+        let is_copied = |lines: &str| {
+            let header = "extern int kr_fn_sum(int v0);\nextern int kr_fn_caller(int v0);\n";
+            let first = format!("{start}int kr_fn_sum(int v0) {{\n{lines}    return v0;\n}}\n");
+            let files = with_copies_to_inline(header, &[&first, &format!("{start}int kr_fn_caller(int v0) {{\n    return kr_fn_sum(v0);\n}}\n")]);
+            files[1].contains("gnu_inline)) int kr_fn_sum(")
+        };
+        // It has more than `MAX_SHARED_FN`.
+        let long = step.repeat(MAX_SHARED_FN / step.len() + 1);
+        assert!(is_copied(&long));
+        assert!(!is_copied(&format!("    if (v0 < 3) goto bb1;\n{long}bb1:;\n")));
+        assert!(!is_copied(&format!("{long}    v0 = kr_fn_other(v0);\n")));
+        assert!(!is_copied(&format!("{long}    if (KR_UNLIKELY(v0 > 9)) v0 = 3;\n")));
+        assert!(!is_copied(&step.repeat(MAX_SHARED_CALCULATION / step.len() + 1)));
     }
 
     #[test]
