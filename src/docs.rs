@@ -620,7 +620,9 @@ fn parse_int(&self) -> int?
         for name in asked {
             let answer = answer(&entries, &name).unwrap_or_else(|_| panic!("nothing for `{name}`"));
             assert!(answer.len() <= 6000, "{} letters for `{name}`", answer.len());
-            assert!(!answer.contains(".md)") && !answer.contains("```api"), "{name}: {answer}");
+            // An example in the code of `docs.Docs` has a link.
+            let has_link = answer.split("```").step_by(2).any(|text| text.contains(".md)"));
+            assert!(!has_link && !answer.contains("```api"), "{name}: {answer}");
         }
     }
 
