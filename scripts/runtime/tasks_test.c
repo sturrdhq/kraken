@@ -18,6 +18,7 @@
  *   tasks_test quiet       nothing runs while all tasks wait
  *   tasks_test order       tasks that have begun go on before new ones start, but nobody waits forever
  *   tasks_test reuse       a new task gets the stack of one that has just been woken up
+ *   tasks_test visitors    a server that stops waits only for what belongs to its visitors
  *   tasks_test race        a mistake that ThreadSanitizer has to find
  *   tasks_test leak        a mistake that LeakSanitizer has to find
  *   tasks_test panic WHAT  mistakes that have to end the program with a message
@@ -1465,6 +1466,87 @@ static void panics(const char* what) {
     kr_tasks_wait(-1);
 }
 
+/* ---- visitors ---- */
+
+/* A task that serves visitors, and all that comes from it, belong together. */
+static atomic_int served;
+static atomic_bool may_end;
+
+static void served_ends(void* args) {
+    (void)args;
+    kr_task_sleep_ms(20);
+    CHECK(kr_serves_here(), "it belongs to them");
+    atomic_fetch_add(&served, 1);
+}
+
+static void served_thread(void* args) {
+    CHECK(kr_serves_here(), "a thread belongs to them too");
+    kr_spawn(served_ends, NULL, 0);
+    served_ends(args);
+}
+
+static void served_task(void* args) {
+    int depth;
+    memcpy(&depth, args, sizeof(depth));
+    CHECK(kr_serves_here(), "it belongs to them");
+    if (depth > 0) {
+        depth--;
+        kr_spawn(served_task, &depth, sizeof(depth));
+    } else {
+        kr_spawn_os(served_thread, NULL, 0);
+    }
+    served_ends(NULL);
+}
+
+static void serves(void* args) {
+    CHECK(!kr_serves_here(), "not yet");
+    kr_task_serves();
+    kr_task_serves(); /* once more changes nothing */
+    CHECK(kr_serves_here(), "now it does");
+    kr_spawn(served_task, args, sizeof(int));
+}
+
+static void never_ends(void* args) {
+    (void)args;
+    CHECK(!kr_serves_here(), "it belongs to `main`");
+    while (!atomic_load(&may_end)) kr_task_sleep_ms(1);
+}
+
+static void serves_soon(void* args) {
+    int spins;
+    memcpy(&spins, args, sizeof(spins));
+    for (volatile int i = 0; i < spins; i++) {}
+    kr_task_serves();
+    for (volatile int i = 0; i < 200; i++) {}
+    atomic_fetch_add(&served, 1);
+}
+
+static void visitors(void) {
+    CHECK(!kr_serves_here(), "`main` doesn't");
+    CHECK(kr_tasks_wait_for(true, 0), "there are none");
+    kr_spawn(never_ends, NULL, 0);
+    kr_spawn_os(never_ends, NULL, 0);
+    for (int round = 1; round <= 3; round++) {
+        int depth = 3;
+        kr_spawn(serves, &depth, sizeof(depth));
+        /* It counts in `left` until it says so itself. */
+        while (atomic_load(&served) < 6 * (round - 1) + 1) kr_task_sleep_ms(1);
+        CHECK(kr_tasks_wait_for(true, STUCK_MS), "all that belong to them end");
+        CHECK(atomic_load(&served) == 6 * round, "it has waited for all of them");
+        CHECK(!kr_tasks_wait(0), "the others go on");
+    }
+    atomic_store(&may_end, true);
+    CHECK(kr_tasks_wait(STUCK_MS), "now all of them end");
+    /* A task moves from one counter to the other. Whoever waits for all never sees both empty in between. */
+    for (int i = 0; i < 20000; i++) {
+        atomic_store(&served, 0);
+        const int spins = i % 400;
+        kr_spawn(serves_soon, &spins, sizeof(spins));
+        while (!kr_tasks_wait(0)) {}
+        CHECK(atomic_load(&served) == 1, "it has waited");
+    }
+}
+
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
     /* "net_storm" is "storm", while one of the threads waits for connections. */
@@ -1510,6 +1592,8 @@ int main(int argc, char** argv) {
         order();
     } else if (strcmp(mode, "reuse") == 0) {
         reuse();
+    } else if (strcmp(mode, "visitors") == 0) {
+        visitors();
     } else if (strcmp(mode, "race") == 0) {
         for (int i = 0; i < 2; i++) kr_spawn(races, NULL, 0);
         kr_tasks_wait(-1);

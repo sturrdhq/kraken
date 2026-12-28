@@ -352,14 +352,15 @@ fn permissions() fails str {
     try fs.remove_all(&folder)
 }
 
-/// A pipe or a device never becomes a file. Nobody listens at this address, so the errors also show that nothing is sent.
+/// A pipe or a device never becomes a file, and a file needs a folder. Nobody listens at this address, so the errors also
+/// show that nothing is sent.
 fn not_files() fails str {
     let folder = try fs.make_temp_dir()
     let pipe = f"{folder}/pipe"
     print("made a pipe:", (try exec.run("mkfifo", &[pipe.copy()], 10000)).code)
     try fs.symlink("pipe", &f"{folder}/link")
     let call = Call.get("http://127.0.0.1:1/")
-    for name in ["pipe", "link", "."] {
+    for name in ["pipe", "link", ".", "nowhere/new", "nowhere/", "pipe/new"] {
         print(f"{name}:", result_of(&call, &f"{folder}/{name}").split(&folder).join("FOLDER"))
     }
     print(
@@ -482,5 +483,8 @@ fn main() {
 //> pipe: can't write `FOLDER/pipe`: it isn't a normal file
 //> link: can't write `FOLDER/link`: it isn't a normal file
 //> .: can't write `FOLDER/.`: Is a directory
+//> nowhere/new: can't write `FOLDER/nowhere/new`: No such file or directory
+//> nowhere/: can't write `FOLDER/nowhere/`: No such file or directory
+//> pipe/new: can't write `FOLDER/pipe/new`: Not a directory
 //>   still a pipe: true ["link", "pipe"]
 //> all have ended: true

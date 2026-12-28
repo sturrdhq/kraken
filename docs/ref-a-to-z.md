@@ -161,7 +161,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Connection.peer_ip`](std-http.md#connectionpeer_ip) | `std/http` · The address of the other side, such as `127.0.0.1`. |
 | [`Connection.peer_port`](std-http.md#connectionpeer_port) | `std/http` · The port of the other side. |
 | [`Connection.read`](std-http.md#connectionread) | `std/http` · Adds the next bytes to the end of `buf`, at most `max`, and returns how many. |
-| [`Connection.share`](std-http.md#connectionshare) | `std/http` · Returns another handle for the same connection, so that one task can read while others write. |
+| [`Connection.share`](std-http.md#connectionshare) | `std/http` · Returns another handle for the same connection that can do the same as this one, also read. |
 | [`Connection.shutdown`](std-http.md#connectionshutdown) | `std/http` · Ends the connection at once for all handles and in both directions, such as for somebody who is too slow. |
 | [`Connection.shutdown_write`](std-http.md#connectionshutdown_write) | `std/http` · Says that no more will be written. |
 | [`Connection.wait`](std-http.md#connectionwait) | `std/http` · Waits up to `timeout_ms` (negative for no limit) until there is something to read, and returns why it ended. |
@@ -169,6 +169,19 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Connection.write_parts`](std-http.md#connectionwrite_parts) | `std/http` · Writes `first` and then `rest`. |
 | [`Connection.write_some`](std-http.md#connectionwrite_some) | `std/http` · Writes as much of both as there is room for, and never waits. |
 | [`Connection.write_str`](std-http.md#connectionwrite_str) | `std/http` · Writes all of `text` within `timeout_ms`. |
+| [`Connection.writer`](std-http.md#connectionwriter) | `std/http` · Returns a handle for the same connection that can only write, for all tasks that send something while this one reads. |
+| [`ConnectionWriter`](std-http.md#connectionwriter-1) | `std/http` · A handle of a `Connection` that can only write, from `Connection.writer`. |
+| [`ConnectionWriter.close_now`](std-http.md#connectionwriterclose_now) | `std/http` · Gives back this handle now. |
+| [`ConnectionWriter.park_writing_with`](std-http.md#connectionwriterpark_writing_with) | `std/http` · Lets this handle wait without a task until there is room to write. |
+| [`ConnectionWriter.peer_ip`](std-http.md#connectionwriterpeer_ip) | `std/http` · See `Connection.peer_ip`. |
+| [`ConnectionWriter.peer_port`](std-http.md#connectionwriterpeer_port) | `std/http` · The port of the other side. |
+| [`ConnectionWriter.share`](std-http.md#connectionwritershare) | `std/http` · Returns one more handle that can only write. |
+| [`ConnectionWriter.shutdown`](std-http.md#connectionwritershutdown) | `std/http` · Ends the connection at once for all handles, also for the one that reads. |
+| [`ConnectionWriter.shutdown_write`](std-http.md#connectionwritershutdown_write) | `std/http` · Says that no more will be written, by none of the handles. |
+| [`ConnectionWriter.write_all`](std-http.md#connectionwriterwrite_all) | `std/http` · Writes all of `data` within `timeout_ms` (negative for no limit). |
+| [`ConnectionWriter.write_parts`](std-http.md#connectionwriterwrite_parts) | `std/http` · Writes `first` and then `rest`. |
+| [`ConnectionWriter.write_some`](std-http.md#connectionwriterwrite_some) | `std/http` · Writes as much of both as there is room for, and never waits. |
+| [`ConnectionWriter.write_str`](std-http.md#connectionwriterwrite_str) | `std/http` · Writes all of `text` within `timeout_ms`. |
 | [`const`](ref-variables.md#const) | A constant is a value that the compiler works out while it builds the program. |
 | [`constant_time_eq`](std-crypto.md#constant_time_eq) | `std/crypto` · Compares two byte slices in constant time with respect to their contents. |
 | [`constant_time_eq`](std-hash.md#constant_time_eq) | `std/hash` · Returns whether the bytes are the same. |
