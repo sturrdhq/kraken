@@ -314,6 +314,16 @@ fn a_call_can_make_a_pointer_to_a_part() {
     }
 }
 
+/// A variable of a branch is gone when the branches are put together, and what the value points at stays locked.
+#[test]
+fn the_value_of_a_branch_forgets_its_variables() {
+    let all = programs(include_str!("../../tests/programs/branch_values_refused.txt"));
+    assert!(all.len() > 6, "{}", all.len());
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
 /// Something that may not have run, and pointers made after their target was checked.
 #[test]
 fn parts_that_run_sometimes_or_later_are_checked() {

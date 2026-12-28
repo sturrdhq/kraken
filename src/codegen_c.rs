@@ -17708,6 +17708,11 @@ fn main() {
         run_programs(include_str!("../tests/programs/pointers_to_parts_run.txt"), 31);
     }
 
+    #[test]
+    fn values_of_branches_run() {
+        run_programs(include_str!("../tests/programs/branch_values_run.txt"), 5);
+    }
+
     /// Ordinary programs in which a function gets several pointers in one struct.
     #[test]
     fn structs_with_pointers_run() {

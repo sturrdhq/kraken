@@ -52,7 +52,7 @@ impl<'a> FnChecker<'a> {
     // -------------------------------------------------------------------------
 
     pub(super) fn check_expr(&mut self, expr: &'a Expr, expected: Option<&Type>) -> ExprInfo {
-        self.check_expr_full(expr, expected, true, false)
+        self.check_expr_with_mode(expr, expected, true)
     }
 
     pub(super) fn check_expr_with_mode(
@@ -61,7 +61,16 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         in_value_pos: bool,
     ) -> ExprInfo {
-        self.check_expr_full(expr, expected, in_value_pos, false)
+        let info = self.check_expr_full(expr, expected, in_value_pos, false);
+        debug_assert!(!self.names_gone(&info), "a value names a variable that is gone: {info:?}");
+        info
+    }
+
+    /// Whether `info` has an entry for a variable of a block that has ended. See `ExprInfo::leave_block`.
+    fn names_gone(&self, info: &ExprInfo) -> bool {
+        let given = info.gives.iter().flat_map(|gives| &gives.borrows);
+        let mut all = info.borrowed_vars.iter().chain(&info.err_borrows).chain(given);
+        all.any(|b| self.vars.get(b.target).is_none_or(|var| var.gone))
     }
 
     /// Evaluates a place sub-expression (`x`, `p.a`, `p.a[i]`, `*q`) without eagerly checking
@@ -236,7 +245,7 @@ impl<'a> FnChecker<'a> {
                 let after_else = self.snapshot_vars();
 
                 self.merge_two_branches(base_len, after_then, t.diverges, after_else, e.diverges);
-                self.merge_branch_expr_infos(t, e, expected, expr.span).leave_branch(base_len)
+                self.merge_branch_expr_infos(t, e, expected, expr.span)
             }
 
             ExprKind::If {
@@ -1255,7 +1264,6 @@ impl<'a> FnChecker<'a> {
         }
         self.follow_as_str(&mut then_info, &else_info.ty, || Values::of(value_of(then_branch)));
         self.merge_branch_expr_infos(then_info, else_info, expected, span)
-            .leave_branch(base_len)
     }
 
     /// The variable of `if let x = value { .. }`, if that is the condition. It gets what `x` gets in
@@ -1319,7 +1327,7 @@ impl<'a> FnChecker<'a> {
             self.leave(first_var, &info.borrowed_vars, Way::End, block.span);
         }
         self.pop_scope();
-        (info, diverges)
+        (info.leave_block(first_var), diverges)
     }
 
     pub(super) fn check_when_expr(
@@ -1696,6 +1704,7 @@ impl<'a> FnChecker<'a> {
             arm_states.push((self.snapshot_vars(), arm_div));
 
             if expect_value && !arm_div {
+                let arm_info = arm_info.leave_block(first_var);
                 merged_info = Some(match merged_info {
                     None => arm_info,
                     Some(mut prev) => {
@@ -1762,13 +1771,12 @@ impl<'a> FnChecker<'a> {
         }
 
         let all_diverge = arm_states.iter().all(|(_, d)| *d);
-        let base_len = snap.len();
         self.merge_many_branches(snap, arm_states);
 
         if all_diverge {
             ExprInfo::never()
         } else if expect_value {
-            merged_info.unwrap_or_else(ExprInfo::void).leave_branch(base_len)
+            merged_info.unwrap_or_else(ExprInfo::void)
         } else {
             ExprInfo::void()
         }
@@ -2617,7 +2625,7 @@ impl<'a> FnChecker<'a> {
         let info = check(self);
         let after = self.snapshot_vars();
         self.merge_two_branches(base_len, before, false, after, info.diverges);
-        info.leave_branch(base_len)
+        info
     }
 
     pub(super) fn check_else_block(
