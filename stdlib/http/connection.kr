@@ -38,6 +38,7 @@ pub struct Connection {
     /// The address of the other side, such as `127.0.0.1`. Behind a proxy, this is the address of the proxy.
     pub fn peer_ip(&self) -> &str { return &self.stream.peer_ip }
 
+    /// The port of the other side.
     pub fn peer_port(&self) -> u16 { return self.stream.peer_port }
 
     /// Waits up to `timeout_ms` (negative for no limit) until there is something to read, and returns why it ended:
