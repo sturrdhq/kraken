@@ -89,8 +89,14 @@ fn it_can_be_closed() fails str {
     let mut ends = try connect("early")
     let conn = &mut ends.conn
     conn.close_now(100)
-    print(conn.wait(-1), conn.wait(100), next(conn, 100), try all(&mut ends.other))
-    //> Closed Closed an error
+    let rest = try all(&mut ends.other)
+    print(conn.wait(-1), conn.wait(100), next(conn, 100), rest.len())
+    //> Closed Closed an error 0
+
+    let mut closed = (try connect("")).other
+    closed.close_now(100)
+    print(Connection.new(closed, []).wait(-1))
+    //> Closed
 }
 
 /// Reads one byte each time and waits again. If each time went one step deeper, this would need too much stack.
@@ -122,20 +128,20 @@ fn it_waits_without_a_task() fails str {
 fn answer(conn: Connection, reason: WakeReason) {
     let mut conn = conn
     let text = next(&mut conn, 100)
-    conn.write_str(&f"{reason}: {text}", 5000) else _ { return }
+    conn.write_str(&f"{reason}: {text}, {conn.wait(1)}", 5000) else _ { return }
 }
 
 fn it_waits_without_a_state() fails str {
     let mut ends = try connect("early")
     try ends.conn.park(5000, answer)
     print(try all(&mut ends.other))
-    //> Ready: early
+    //> Ready: early, TimedOut
 
     let mut ends = try connect("")
     try ends.conn.park(5000, answer)
     try ends.other.write_str("late", 5000)
     print(try all(&mut ends.other))
-    //> Ready: late
+    //> Ready: late, TimedOut
 
     let mut ends = try connect("")
     let word = str("a closure")
@@ -147,30 +153,44 @@ fn it_waits_without_a_state() fails str {
     //> a closure, TimedOut
 }
 
-fn write_again(conn: Connection, done: Sender[str], reason: WakeReason) {
-    let mut conn = conn
-    let text = next(&mut conn, 100)
-    let _ = done.send(f"{reason}, and still {text}")
+struct Woken {
+    conn: Connection
+    reason: WakeReason
 }
 
-/// The early bytes stay there while a connection waits until it can write.
+fn give_back(conn: Connection, to: Sender[Woken], reason: WakeReason) {
+    let _ = to.send(Woken(conn: conn, reason: reason))
+}
+
+/// The early bytes stay there while a connection waits until it can write, and they don't end that wait.
 fn it_waits_until_it_can_write() fails str {
     let mut ends = try connect("early")
     let block = [120u8; 65536]
     let mut sent = 0usize
-    while true {
-        let size = try ends.conn.write_some(&block, &[])
-        if size == 0 { break }
-        sent += size
+    // The system can take a little more after a moment, although nobody reads. So this goes on until it doesn't.
+    let mut before = 1usize
+    while sent != before {
+        before = sent
+        while true {
+            let size = try ends.conn.write_some(&block, &[])
+            if size == 0 { break }
+            sent += size
+        }
+        sync.sleep_ms(100)
     }
-    let done = sync.channel[str](1)
-    try ends.conn.park_writing_with(5000, done.sender, write_again)
+    let back = sync.channel[Woken](1)
+    try ends.conn.park_writing_with(20, back.sender.clone_handle(), give_back)
+    let woken = back.receiver.recv() else { fail str("nothing came back") }
+    print(woken.reason)
+    //> TimedOut
+    try woken.conn.park_writing_with(5000, back.sender.clone_handle(), give_back)
     let mut data: [u8] = []
     while data.len() < sent {
         if (try ends.other.read(&mut data, 1000000, 5000)) == 0 { break }
     }
-    print(data.len() == sent, done.receiver.recv() else str("nothing"))
-    //> true Ready, and still early
+    let mut woken = back.receiver.recv() else { fail str("nothing came back") }
+    print(data.len() == sent, woken.reason, next(&mut woken.conn, 100))
+    //> true Ready early
 }
 
 /// Whoever still has something to read gets that first, and hears of the end after it.
@@ -198,7 +218,7 @@ fn it_hears_of_the_end() fails str {
     //> parked: Stopped
     try parked_early.conn.park(-1, answer)
     print(try all(&mut parked_early.other))
-    //> Ready: hi
+    //> Ready: hi, Stopped
     silent.conn.close_now(100)
     print(silent.conn.wait(-1))
     //> Closed

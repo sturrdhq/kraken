@@ -23,8 +23,9 @@ import { WakeReason } from "std/net"
 /// needs less than 1 KB for each. The connection closes when it goes out of scope.
 pub struct Connection {
     stream: net.TcpStream
-    // What has arrived early, and how much of it `read` has given already. It is empty as soon as all of it is given.
+    // What has arrived early. It is empty as soon as `read` has given all of it.
     early: [u8]
+    // How much of it `read` has given already.
     given: usize
     is_closed: bool
 
@@ -62,11 +63,8 @@ pub struct Connection {
         let size = left < max ? left : max
         buf.extend(self.early[self.given..self.given + size])
         self.given += size
-        if size == left {
-            // This gives the memory back too.
-            self.early = []
-            self.given = 0
-        }
+        // This gives the memory back too.
+        if size == left { self.early = [] }
         return size
     }
 
@@ -106,7 +104,6 @@ pub struct Connection {
     pub fn close_now(&mut self, timeout_ms: int) {
         self.stream.close_now(timeout_ms)
         self.early = []
-        self.given = 0
         self.is_closed = true
     }
 
