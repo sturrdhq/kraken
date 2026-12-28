@@ -1722,35 +1722,33 @@ KR_UNUSED static size_t kr_utf8_valid_up_to(const uint8_t* p, size_t len) {
         if (b < 0x80u) {
             /* Most text is ASCII, so this looks at 8 bytes at a time, and after 64 of them at 32. Going over to 32 earlier
              * makes a text with an umlaut here and there slower. */
-            uint64_t word;
-            if (len - i >= 96) {
-                size_t start = i;
+            if (len - i >= 8) {
+                uint64_t word;
+                if (len - i >= 96) {
+                    size_t start = i;
+                    do {
+                        memcpy(&word, p + i, 8);
+                        if ((word & marks) != 0) goto found;
+                        i += 8;
+                    } while (i - start < 64);
+                    i = kr_ascii_until(p, i, len);
+                    continue;
+                }
                 do {
-                    memcpy(&word, p + i, sizeof(word));
+                    memcpy(&word, p + i, 8);
                     if ((word & marks) != 0) goto found;
-                    i += sizeof(word);
-                } while (i - start < 64);
-                i = kr_ascii_until(p, i, len);
+                    i += 8;
+                } while (len - i >= 8);
+                if (i == len) return len;
+                /* Fewer than 8 are left, so look at the last 8, although some of them were checked before. */
+                memcpy(&word, p + len - 8, 8);
+                if ((word & marks) == 0) return len;
+                i = len - 8;
+            found:
+                i += (size_t)__builtin_ctzll(word & marks) >> 3;
                 continue;
             }
-            while (len - i >= sizeof(word)) {
-                memcpy(&word, p + i, sizeof(word));
-                if ((word & marks) != 0) goto found;
-                i += sizeof(word);
-            }
-            if (i == len) return len;
-            if (len < sizeof(word)) {
-                do i++;
-                while (i < len && p[i] < 0x80u);
-                continue;
-            }
-            /* Fewer than 8 are left, so look at the last 8, although some of them were checked before. */
-            memcpy(&word, p + len - sizeof(word), sizeof(word));
-            if ((word & marks) == 0) return len;
             while (i < len && p[i] < 0x80u) i++;
-            continue;
-        found:
-            i += (size_t)__builtin_ctzll(word & marks) >> 3;
             continue;
         }
         if (b >= 0xC2u && b <= 0xDFu) {
