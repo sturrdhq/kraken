@@ -35,6 +35,53 @@ fn main() fails str {
 - Sockets [close by themselves](ref-closing.md).
 - In a [task](concurrency.md), waiting only stops that task.
 
+## Read and write at the same time
+
+`clone_handle` gives another task a handle for the same connection. So one can wait for what arrives while the other one writes:
+
+```kraken
+import "std/net"
+import "std/sync"
+
+fn echo(listener: net.TcpListener) {
+    let mut stream = listener.accept(5000) else _ { return }
+    while true {
+        let mut bytes: [u8] = []
+        let size = stream.read(&mut bytes, 1024, 5000) else _ { return }
+        if size == 0 { return }
+        stream.write_all(&bytes, 5000) else _ { return }
+    }
+}
+
+fn read_all(stream: net.TcpStream) -> str {
+    let mut stream = stream
+    let mut bytes: [u8] = []
+    while true {
+        let size = stream.read(&mut bytes, 1024, 5000) else _ { break }
+        if size == 0 { break }
+    }
+    return str.from_utf8(bytes) else _ { return str("") }
+}
+
+fn main() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    let port = listener.port()
+    sync.spawn(|| echo(listener))
+
+    let mut stream = try net.TcpStream.connect("127.0.0.1", port, 5000)
+    let reader = stream.clone_handle()
+    let answer = sync.spawn(|| read_all(reader))
+    for word in ["one ", "two ", "three"] { try stream.write_str(word, 5000) }
+    try stream.shutdown_write()
+    print(answer.wait())
+}
+//> one two three
+```
+
+- **Any number of tasks can write.** What one `write_all` sends stays together, and the next one waits for it.
+- **Only one should read,** because whoever reads first gets the next bytes.
+- **The connection closes** with its last handle. [`shutdown`](#tcpstreamshutdown) ends it at once for all of them.
+
 ## Stop cleanly
 
 [`stop_on_signals`](#stop_on_signals) lets a server finish after Ctrl+C: every waiting `accept` ends with an error, and [`stopping`](#stopping) is `true`.
@@ -271,6 +318,33 @@ Process any data already read before calling this; the runtime only watches for 
 Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
 runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
 
+### TcpStream.park_writing_with
+
+```api
+fn park_writing_with[A](self, timeout_ms: int, state: A, handler: fn(TcpStream, A, WakeReason)) fails str
+```
+
+Parks a connection until there is room to write, without holding a task stack while waiting. Use it when
+`write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime. If
+`park_writing_with` succeeds, `handler(stream, state, reason)` runs exactly once in a new task (and
+`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+
+The system only reports room after the other side has read a lot. So after `TimedOut`, try `write_some` once
+more before you give up.
+
+After `stop()` it always resumes at once with `Stopped`, so send the rest with `write_parts` and a short limit
+then, instead of parking again.
+
+### TcpStream.clone_handle
+
+```api
+fn clone_handle(&self) -> TcpStream
+```
+
+Returns another handle to the same TCP connection so one task can read while others write. Two that write at
+once wait for each other. Only one of them should read, because whoever reads first gets the next bytes.
+The connection stays open until the last handle is closed. `shutdown` ends it for all of them.
+
 ### TcpStream.shutdown
 
 ```api
@@ -441,6 +515,22 @@ Parks an idle connection with one extra owned value `state` (which cannot contai
 Process any data already read before calling this; the runtime only watches for unread data.
 Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
 runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+
+### UnixStream.close_now
+
+```api
+fn close_now(&mut self, timeout_ms: int)
+```
+
+Drains and closes the connection immediately, waiting up to `timeout_ms`.
+
+### UnixStream.close
+
+```api
+auto fn close(self)
+```
+
+Closes the connection and frees its resources (also runs automatically at end of scope).
 
 ## Datagram
 

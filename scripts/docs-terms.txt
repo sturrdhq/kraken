@@ -109,6 +109,8 @@ search remove callback, remove listener, unregister, unsubscribe -> ref-c-callba
 search list comprehension, where, select items, collect -> ref-lists.html#with-a-function
 search template, type parameter, generic -> ref-generics.html
 Debug = ref-traits.html#debug
+read_u16_le read_u16_be read_u32_be read_u64_le read_u64_be = ref-bytes.html#read_u32_le
+write_u16_le write_u16_be write_u32_be write_u64_le write_u64_be = ref-bytes.html#write_u32_le
 search tostring, to string, stringer, display, repr, print a struct, custom print, __str__, fmt -> ref-traits.html#debug
 search trait bound, bounds, constraint, constraints, type constraint, where clause, concept -> ref-traits.html#in-generic-code
 search serialize, deserialize, serialise, serde, marshal, unmarshal, json tag, encode json, decode json -> std-json.html
@@ -144,7 +146,12 @@ search input, stdin, readline, command line, argv, arguments -> std-os.html
 search stderr -> std-os.html#eprint
 search shell, subprocess, run a program, command -> std-exec.html
 search web server, rest, api, router, routes -> std-http.html
-search websocket, socket, tcp, udp -> std-net.html
+search socket, tcp, udp -> std-net.html
+search websocket, upgrade, 101 -> std-http.html#websockets-and-other-protocols
+search server-sent events, sse, eventsource, streaming, chunked -> std-http.html#send-an-answer-bit-by-bit
+search fetch, requests, axios, curl, reqwest, http client, api client, download, call an api, rest client -> web-services.html
+search retry, status code, 404 -> web-services.html#if-it-doesnt-work
+search endian, little endian, big endian, byte order, network order, struct.unpack, dataview, from_le_bytes, to_be_bytes, binary format -> ref-bytes.html#numbers
 search https, ssl, certificate -> std-tls.html
 search database, sql, db -> std-sqlite.html
 search password, encrypt, encryption, sign -> std-crypto.html
