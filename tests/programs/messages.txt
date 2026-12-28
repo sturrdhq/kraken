@@ -911,6 +911,27 @@ fn main() {
 //>   |           ---- called here
 //>   = note: in `less[User]` (`T` is `User`)
 
+=== generic code with a closure that gives nothing and can't fail
+fn run[R, E](f: fn() -> R fails E) -> R fails E {
+    let _ = f() + 1
+    return try f()
+}
+fn main() {
+    run(|| print("a"))
+}
+//> error: `run` only works with a function that gives a value and can fail
+//>  --> main.kr:6:5
+//>   |
+//> 2 |     let _ = f() + 1
+//>   |             --- it needs that here
+//> ...
+//> 6 |     run(|| print("a"))
+//>   |     ^^^
+//>   |     |
+//>   |     this one gives nothing and can't fail
+//>   |     called here
+//>   = note: in `run[void]` (`E` is nothing, `R` is nothing)
+
 === one mistake at two places in generic code
 fn both[T](a: &T, b: &T) -> bool { return *a < *b || *b < *a }
 struct User { age: int }
