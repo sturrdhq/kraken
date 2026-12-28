@@ -198,9 +198,9 @@ fn sort[T](values: &mut [T])
 Sorts a list in place, from small to large. Works for every type that has `<`: numbers, `char`,
 `str` and `&str`. `nan` goes to the end.
 
-It never needs more than about n log n steps, whatever the order of the values. It is quicksort,
-with sorting networks and insertion sort for short parts and heapsort for a part that quicksort
-keeps splitting badly.
+It never needs more than about n log n steps, whatever the order of the values. Numbers and `char`
+are sorted by their digits (radix sort) where that is faster, which needs at most 512 KB more
+memory. Everything else is quicksort, and needs no more.
 
 ### sort_by
 
