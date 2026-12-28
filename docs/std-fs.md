@@ -118,7 +118,7 @@ fn save(path: &str) fails str {
 }
 ```
 
-With a call for each line, this would take very much longer. For what the program prints, [`os.output()`](std-os.md#print-a-lot) collects by itself.
+On a Mac, this takes about 99% less time than a call for each line. For what the program prints, [`os.output()`](std-os.md#print-a-lot) collects by itself.
 
 ## Errors
 

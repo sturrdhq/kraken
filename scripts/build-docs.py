@@ -25,13 +25,13 @@ ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
 MARK = "## Reference\n"
 
-# The website shows no measured numbers, because nobody gets the same ones on another computer. So it says "faster", or
-# "much faster" from two times on. Limits such as `at most 100 ms` and facts such as `16 bytes at a time` are fine.
+# The website shows no measured times, because nobody gets the same ones on another computer. It says how many percent
+# less or more than in the version before, and on what kind of computer. Limits such as `at most 100 ms` and facts such
+# as `16 bytes at a time` are fine.
 COUNT = r"(?:\d[\d.,]*|two|three|four|five|six|seven|eight|nine|ten|several|many)"
 MEASURED = re.compile("|".join([
     r"\d ?(?:ns|µs|us|cycles|[KMG]i?B/s)\b",
     r"(?<!at most )(?<!at least )(?<!after )(?<!every )(?<![\d.,])\d[\d.,]* ?ms\b",
-    r"\d ?(?:%|percent\b)",
     r"\d[^.;:]{0,20} instead of (?:about )?\d",
     rf"\b{COUNT} times (?:as|faster|slower|less|more|longer)\b|\btwice as\b",
     r"\bhalf (?:of )?the (?:time|memory|cycles)\b|\bhalf as (?:long|fast|much)\b|\b(?:third|quarter|fifth|tenth|twentieth)s? (?:of the (?:time|memory)|less|more|longer|faster)\b",
@@ -344,7 +344,7 @@ def measured_numbers() -> list[str]:
                 in_code = not in_code
             elif not in_code and (hit := MEASURED.search(re.sub(r"`[^`]*`", "``", line))):
                 found.append(f"{path.relative_to(ROOT)}:{number}: `{hit[0].strip()}` is a measured number, and the website shows none. "
-                             "Say it in words, such as `faster`, or `much faster` from two times on")
+                             "Say it in percent of the version before, such as `takes about 45% less time on Linux with x86-64`")
     return found
 
 
