@@ -9834,6 +9834,8 @@ impl<'a> CGenerator<'a> {
             }
             // Written at its place, and `clang` is told that a list with items has memory. Otherwise it also compares the
             // pointer with NULL, and a loop that reads both ends takes 20% longer. Inside of `_get`, telling it doesn't help.
+            // It is true for items without fields too: in C, every type has a byte (`_dummy`, `_empty`), and a struct of C with
+            // nothing in it is an error. So a list with items never asks for 0 bytes, the only time `kr_xmalloc` gives NULL.
             IrInst::ListEnd { dst, list, last, elem_ty, is_ref } => {
                 let (data, len) = match self.func.hoisted_bufs.get(list).filter(|hb| !hb.is_str && hb.is_ref == *is_ref) {
                     Some(hb) => (hb.ptr_name.clone(), hb.len_name.clone()),

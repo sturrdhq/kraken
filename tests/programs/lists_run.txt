@@ -991,6 +991,43 @@ fn main() {
 //> 1 3 3
 //> true false 'y' 2.5
 //> true
+=== first_and_last_of_items_without_fields
+struct Nothing {}
+
+fn ends(xs: &[Nothing]) -> str { return f"{xs.len()} {xs.first() != none} {xs.last() != none}" }
+
+fn grown(n: int) -> [Nothing] {
+    let mut all: [Nothing] = []
+    all.reserve(8)
+    for _ in 0..n { all.push(Nothing()) }
+    return all
+}
+
+fn main() {
+    print(ends(&grown(0)), ends(&grown(1)), ends(&grown(20)))
+    let three = [Nothing(), Nothing(), Nothing()]
+    let fixed: [Nothing; 3] = [Nothing(), Nothing(), Nothing()]
+    print(ends(&three), ends(three[1..]), ends(three[3..]), ends(three[..1]))
+    print(ends(&fixed), ends(fixed[1..]), ends(fixed[3..]), fixed.last() != none)
+    let mut all = three.copy()
+    all.extend(&three)
+    all.pop()
+    let copy = all.copy()
+    all.clear()
+    print(ends(&copy), ends(&all))
+    let empty: [[int; 0]] = [[], []]
+    print(
+        empty.first() != none,
+        empty.last() != none,
+        empty[..1].last() != none,
+        empty[2..].last() != none,
+    )
+}
+//> 0 false false 1 true true 20 true true
+//> 3 true true 2 true true 0 false false 1 true true
+//> 3 true true 2 true true 0 false false true
+//> 5 true true 0 false false
+//> true true true false
 === first_and_last_point_into_the_list
 struct User { name: str, age: int, tags: [str] }
 
