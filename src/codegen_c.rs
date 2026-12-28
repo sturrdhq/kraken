@@ -1053,7 +1053,7 @@ impl<'a> CGenerator<'a> {
 
     /// Whether the program calls `is_letter()` for a `char`. Only then it gets the table of all letters.
     fn asks_for_letters(&self) -> bool {
-        let is_question = |i: &IrInst| matches!(i, IrInst::Is { pred: Pred::Char(LetterOp::IsLetter), .. });
+        let is_question = |i: &IrInst| matches!(i, IrInst::Is { pred: Pred::Char(LetterOp::Letter), .. });
         self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts).any(is_question)
     }
 
@@ -9915,12 +9915,12 @@ impl<'a> CGenerator<'a> {
                     Pred::Inf => format!("(isinf(v{val}) != 0)"),
                     Pred::Finite => format!("(isfinite(v{val}) != 0)"),
                     // `|` and one comparison each, so that clang can look at many of them at once.
-                    Pred::Byte(LetterOp::IsDigit) => format!("(uint8_t)(v{val} - 48u) < 10u"),
-                    Pred::Byte(LetterOp::IsLetter) => format!("(uint8_t)((v{val} | 32u) - 97u) < 26u"),
-                    Pred::Byte(LetterOp::IsSpace) => format!("(v{val} == 32u) | ((uint8_t)(v{val} - 9u) < 5u)"),
-                    Pred::Char(LetterOp::IsDigit) => format!("v{val} - 48u < 10u"),
-                    Pred::Char(LetterOp::IsLetter) => format!("kr_is_letter(v{val})"),
-                    Pred::Char(LetterOp::IsSpace) => format!("kr_is_space(v{val})"),
+                    Pred::Byte(LetterOp::Digit) => format!("(uint8_t)(v{val} - 48u) < 10u"),
+                    Pred::Byte(LetterOp::Letter) => format!("(uint8_t)((v{val} | 32u) - 97u) < 26u"),
+                    Pred::Byte(LetterOp::Space) => format!("(v{val} == 32u) | ((uint8_t)(v{val} - 9u) < 5u)"),
+                    Pred::Char(LetterOp::Digit) => format!("v{val} - 48u < 10u"),
+                    Pred::Char(LetterOp::Letter) => format!("kr_is_letter(v{val})"),
+                    Pred::Char(LetterOp::Space) => format!("kr_is_space(v{val})"),
                 };
                 writeln!(self.out, "    v{dst} = {call};").unwrap();
             }

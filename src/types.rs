@@ -735,19 +735,19 @@ impl TextOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LetterOp {
     /// 0 to 9
-    IsDigit,
+    Digit,
     /// What Unicode calls alphabetic. For a `u8`, a to z and A to Z.
-    IsLetter,
+    Letter,
     /// The white space that `trim` takes away. For a `u8` only the one of ASCII.
-    IsSpace,
+    Space,
 }
 
 impl LetterOp {
     pub fn method(name: &str) -> Option<Self> {
         match name {
-            "is_digit" => Some(Self::IsDigit),
-            "is_letter" => Some(Self::IsLetter),
-            "is_space" => Some(Self::IsSpace),
+            "is_digit" => Some(Self::Digit),
+            "is_letter" => Some(Self::Letter),
+            "is_space" => Some(Self::Space),
             _ => None,
         }
     }
