@@ -4334,6 +4334,22 @@ def build(kraken, path, out, flags):
     return None if code == 0 else f"clang: {err[:2000]}"
 
 
+# In these modules, the compiler puts C code of its own in the place of some functions, but only if a program asks for `std/csv`
+# and not for the `csv` next to it.
+HAS_C_CODE = re.compile(r'^(import|\}) .*"(collections|csv|docs|markdown)"$', re.M)
+
+
+def with_library(path, folder):
+    """Makes a copy that imports `std/csv` instead of `csv`, or returns None if that makes no difference."""
+    text = open(path).read()
+    if not HAS_C_CODE.search(text):
+        return None
+    copy = os.path.join(folder, f"library_{os.path.basename(path)}")
+    with open(copy, "w") as f:
+        f.write(re.sub(r'^((?:import|\}) [^"]*)"(?!std/)', r'\1"std/', text, flags=re.M))
+    return copy
+
+
 def example(kraken, path, folder, mode, flags):
     program = os.path.join(folder, f"{os.path.basename(path)[:-3]}-{mode}")
     problem = build(kraken, path, program, flags)
@@ -5774,6 +5790,9 @@ def main():
                 programs[name] = os.path.join(folder, name)
                 source = os.path.join(HERE, f"fuzz_{driver}.kr")
                 builds[name] = pool.submit(build, kraken, source, programs[name], flags)
+            if copy := with_library(source, folder):
+                programs[f"{driver}-library"] = os.path.join(folder, f"{driver}-library")
+                builds[f"{driver}-library"] = pool.submit(build, kraken, copy, programs[f"{driver}-library"], SANITIZED)
         source = run_calls.copy_of_http(HERE, folder)
         jobs["format of fuzz_calls.txt"] = pool.submit(run_calls.is_tidy, kraken, source)
         for mode, flags in modes.items():
@@ -5789,13 +5808,15 @@ def main():
             for mode, flags in modes.items():
                 name = f"{os.path.basename(path)} ({mode})"
                 jobs[name] = pool.submit(example, kraken, path, folder, mode, flags)
+            if copy := with_library(path, folder):
+                jobs[f"{os.path.basename(path)} (library)"] = pool.submit(example, kraken, copy, folder, "sanitized", SANITIZED)
         for name, code, want in sections(os.path.join(HERE, "refused.txt")):
             jobs[f"refused {name}"] = pool.submit(refused, kraken, folder, name, code, want)
         jobs |= {f"build {name}": job for name, job in builds.items()}
         concurrent.futures.wait(builds.values())
         # A program that couldn't be built counts as a failure. The others are still tested.
         tested = {
-            d: [p for mode in ("sanitized", "fast", "debug") if os.path.exists(p := programs[f"{d}-{mode}"])]
+            d: [p for mode in ("sanitized", "fast", "debug", "library") if os.path.exists(p := programs.get(f"{d}-{mode}", ""))]
             for d in [*DRIVERS, "calls"]
         }
         regexes = [*tested["regex"], *(programs[name] for name in OTHER_REGEXES)]
