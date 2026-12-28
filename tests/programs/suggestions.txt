@@ -136,9 +136,9 @@ fn main() {
 struct Mark { points: float?, of: int }
 
 fn main() {
-    let mark = Mark(points: none, of: 10)
-    let mut names: [str: str] = [:]
-    names[f"{mark}"] = "new"
+    let marks = [Mark(points: none, of: 10)]
+    let mut names: [int: str] = [:]
+    names[marks.len() as int - 1] = "new"
     print(names.len())
 }
 

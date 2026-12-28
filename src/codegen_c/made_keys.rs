@@ -11,6 +11,10 @@ use super::*;
 /// With more words than this, SipHash makes the hash out of all of them.
 const MOST_WORDS: usize = 16;
 
+/// With more fields than this, a part that is made of others gets its own function. An enum has the fields of all of its
+/// variants in the code, and without a limit, three enums inside each other with 40 variants each were 11 MB of C.
+const MOST_FIELDS: usize = 64;
+
 /// C code that fills the words of a key. `bits` is how many are in use.
 #[derive(Default)]
 struct Words {
@@ -19,6 +23,7 @@ struct Words {
     /// Fields that have a function of their own for their hash.
     calls: Vec<Type>,
     texts: usize,
+    fields: usize,
 }
 
 impl Words {
@@ -27,7 +32,7 @@ impl Words {
     }
 
     fn is_too_long(&self) -> bool {
-        self.count() > MOST_WORDS
+        self.count() > MOST_WORDS || self.fields > MOST_FIELDS
     }
 
     /// Adds a number with `width` bits: 8, 16, 32 or 64. It never lies in two words.
@@ -36,6 +41,7 @@ impl Words {
         let (word, shift) = (self.bits / 64, self.bits % 64);
         writeln!(self.code, "    w[{word}] |= (uint64_t){value} << {shift};").unwrap();
         self.bits += width;
+        self.fields += 1;
     }
 }
 

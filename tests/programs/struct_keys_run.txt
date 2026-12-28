@@ -70,7 +70,10 @@ fn main() {
     points[user("Ada", 1)] += 5
     let ada = user("Ada", 1)
     print(points[ada], points[&ada], points.get(ada).copy() else 0, points.contains(ada), ada.name)
-    print(points[user("a name that is longer than a few letters", 1)], points.contains(user("Ad", 1)))
+    print(
+        points[user("a name that is longer than a few letters", 1)],
+        points.contains(user("Ad", 1)),
+    )
     points[ada] = 1
     print(points.len(), points.remove(user("Ada", 1)) else 0, points.len())
     let copy = points.copy()
@@ -93,7 +96,13 @@ fn main() {
     m[Two(a: "a", b: "bc")] = 2
     m[Two(a: "", b: "abc")] = 3
     m[Two(a: "abc", b: "")] = 4
-    print(m.len(), m[Two(a: "ab", b: "c")], m[Two(a: "a", b: "bc")], m[Two(a: "", b: "abc")], m[Two(a: "abc", b: "")])
+    print(
+        m.len(),
+        m[Two(a: "ab", b: "c")],
+        m[Two(a: "a", b: "bc")],
+        m[Two(a: "", b: "abc")],
+        m[Two(a: "abc", b: "")],
+    )
 }
 //> 4 1 2 3 4
 
@@ -111,7 +120,12 @@ fn main() {
         *count.get_or_insert(Word(text: word, line: i / 3), 0) += 1
         i += 1
     }
-    print(count.len(), count[Word(text: "one", line: 0)], count[Word(text: "one", line: 1)], count[Word(text: "two", line: 1)])
+    print(
+        count.len(),
+        count[Word(text: "one", line: 0)],
+        count[Word(text: "one", line: 1)],
+        count[Word(text: "two", line: 1)],
+    )
 }
 //> 5 2 1 1
 
@@ -136,8 +150,19 @@ fn main() {
     names[Shape.Circle(r: 0)] = "c0"
     names[Shape.Named("x")] = "x"
     names[Shape.Named("")] = "no name"
-    print(names[Shape.Circle(r: 1)], names[Shape.Box(w: 1, h: 0)], names[Shape.Box(w: 0, h: 1)], names[Shape.Circle(r: 0)])
-    print(names[Shape.Named("x")], names[Shape.Named("")], names[Shape.Empty], names.len(), names.contains(Shape.Named("y")))
+    print(
+        names[Shape.Circle(r: 1)],
+        names[Shape.Box(w: 1, h: 0)],
+        names[Shape.Box(w: 0, h: 1)],
+        names[Shape.Circle(r: 0)],
+    )
+    print(
+        names[Shape.Named("x")],
+        names[Shape.Named("")],
+        names[Shape.Empty],
+        names.len(),
+        names.contains(Shape.Named("y")),
+    )
     print(names.remove(Shape.Named("x")) else str("?"), names.len())
 }
 //> 2 1 false 2
@@ -175,7 +200,13 @@ fn main() {
     m[range(1u8, 2u8, false, "a", 'b')] = 2
     m[range(2u8, 1u8, true, "a", 'b')] = 3
     m[range(1u8, 2u8, true, "a", 'é')] = 4
-    print(m[range(1u8, 2u8, true, "a", 'b')], m[range(1u8, 2u8, false, "a", 'b')], m[range(2u8, 1u8, true, "a", 'b')], m[range(1u8, 2u8, true, "a", 'é')], m.len())
+    print(
+        m[range(1u8, 2u8, true, "a", 'b')],
+        m[range(1u8, 2u8, false, "a", 'b')],
+        m[range(2u8, 1u8, true, "a", 'b')],
+        m[range(1u8, 2u8, true, "a", 'é')],
+        m.len(),
+    )
 
     let mut points: Counter[Pair[int, int]] = Counter(count: [:])
     let mut names: Counter[Pair[str, int]] = Counter(count: [:])
@@ -183,7 +214,12 @@ fn main() {
         points.add(Pair(a: i % 2, b: i % 3))
         names.add(Pair(a: i % 2 == 0 ? "even" : "odd", b: 0))
     }
-    print(points.count.len(), points.of(&Pair(a: 0, b: 0)), points.of(&Pair(a: 1, b: 9)), names.of(&Pair(a: "odd", b: 0)))
+    print(
+        points.count.len(),
+        points.of(&Pair(a: 0, b: 0)),
+        points.of(&Pair(a: 1, b: 9)),
+        names.of(&Pair(a: "odd", b: 0)),
+    )
 }
 //> 1 2 3 4 4
 //> 6 2 0 5
@@ -321,7 +357,16 @@ struct All {
 }
 
 fn all(n: int) -> All {
-    return All(a: (n % 100) as i8, b: n as u16, c: -n as i32, d: n as u64, e: (n as i128) << 70, f: n % 2 == 0, g: 'x', h: 3)
+    return All(
+        a: (n % 100) as i8,
+        b: n as u16,
+        c: -n as i32,
+        d: n as u64,
+        e: (n as i128) << 70,
+        f: n % 2 == 0,
+        g: 'x',
+        h: 3,
+    )
 }
 
 fn main() {
@@ -361,14 +406,22 @@ struct Person {
     at: Point
 }
 
-fn find(people: &[Point: str], at: &Point) -> &str from people { return people.get(at) else "nobody" }
+fn find(people: &[Point: str], at: &Point) -> &str from people {
+    return people.get(at) else "nobody"
+}
 
 fn main() {
     let ada = Person(name: "Ada", at: Point(x: 1, y: 1))
     let mut people: [Point: str] = [:]
     people[ada.at.copy()] = "Ada"
     let points = [Point(x: 0, y: 0), Point(x: 1, y: 1)]
-    print(people[ada.at], people.contains(points[0]), people.contains(points[1]), find(&people, &ada.at), find(&people, &points[0]))
+    print(
+        people[ada.at],
+        people.contains(points[0]),
+        people.contains(points[1]),
+        find(&people, &ada.at),
+        find(&people, &points[0]),
+    )
     for point in &points { print(people.contains(point), people.contains(*point)) }
 }
 //> Ada false true Ada nobody

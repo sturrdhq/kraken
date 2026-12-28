@@ -8822,7 +8822,7 @@ pub(crate) mod tests {
             }
         }
         // Loops over a `T` or one of its fields. That can be anything.
-        assert!(checked > 200 && open == 3, "{checked} and {open}");
+        assert!(checked > 200 && open == 2, "{checked} and {open}");
         assert!(uncalled < checked / 2, "{uncalled} and {checked}");
     }
 
