@@ -12,6 +12,10 @@ use crate::types::{
     pointee_expected, version_name,
 };
 
+mod byte_loops;
+
+use byte_loops::ScaledReq;
+
 pub type LocalId = usize;
 
 /// What `index_of` gives.
@@ -2061,6 +2065,10 @@ enum SafeIndexKind {
     AddConst(u128),
     /// `xs[base + i]` or `xs[i + base]` is safe for loop-invariant local `base`.
     AddLocal(LocalId),
+    /// So many bytes from `i` on are in `xs`.
+    Window { bytes: u128 },
+    /// The `reach` bytes from `base + i * step` on are in `xs`.
+    Scaled { base: Option<LocalId>, step: u128, reach: u128 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3117,48 +3125,9 @@ impl<'a> FnLowerer<'a> {
             }
 
             StmtKind::While { cond, body } => {
-                let cond_bb = self.new_block();
-                let body_bb = self.new_block();
-                let exit_bb = self.new_block();
-
-                self.terminate(IrTerm::Jump(cond_bb));
-
-                self.switch_to(cond_bb);
-                self.push_scope();
-                let Some(c) = self.lower_expr(cond, Some(&Type::Bool)) else {
-                    self.pop_scope();
-                    self.switch_to(exit_bb);
-                    return;
-                };
-                self.pop_scope();
-                let is_endless = cond.is_true();
-                self.terminate(if is_endless {
-                    IrTerm::Jump(body_bb)
-                } else {
-                    IrTerm::Branch {
-                        cond: c,
-                        then_bb: body_bb,
-                        else_bb: exit_bb,
-                    }
-                });
-
-                self.switch_to(body_bb);
-                let scope_idx = self.scopes.len();
-                self.loops.push(LoopTargets {
-                    continue_bb: cond_bb,
-                    break_bb: exit_bb,
-                    scope_idx,
-                    is_left: false,
-                });
-                self.lower_block_stmts(body, None, false);
-                let is_left = self.loops.pop().is_some_and(|l| l.is_left);
-                if !self.terminated {
-                    self.terminate(IrTerm::Jump(cond_bb));
-                }
-
-                self.switch_to(exit_bb);
-                if is_endless && !is_left {
-                    self.terminate(IrTerm::Unreachable);
+                if !self.lower_window_loop(cond, body) {
+                    let exit_bb = self.new_block();
+                    self.lower_plain_while(cond, body, exit_bb);
                 }
             }
 
@@ -3174,6 +3143,52 @@ impl<'a> FnLowerer<'a> {
                 let _ = self.lower_expr_with_mode(expr, None, false);
                 self.pop_scope();
             }
+        }
+    }
+
+    /// A `while` with a check for everything in it.
+    fn lower_plain_while(&mut self, cond: &Expr, body: &Block, exit_bb: BlockId) {
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+
+        self.terminate(IrTerm::Jump(cond_bb));
+
+        self.switch_to(cond_bb);
+        self.push_scope();
+        let Some(c) = self.lower_expr(cond, Some(&Type::Bool)) else {
+            self.pop_scope();
+            self.switch_to(exit_bb);
+            return;
+        };
+        self.pop_scope();
+        let is_endless = cond.is_true();
+        self.terminate(if is_endless {
+            IrTerm::Jump(body_bb)
+        } else {
+            IrTerm::Branch {
+                cond: c,
+                then_bb: body_bb,
+                else_bb: exit_bb,
+            }
+        });
+
+        self.switch_to(body_bb);
+        let scope_idx = self.scopes.len();
+        self.loops.push(LoopTargets {
+            continue_bb: cond_bb,
+            break_bb: exit_bb,
+            scope_idx,
+            is_left: false,
+        });
+        self.lower_block_stmts(body, None, false);
+        let is_left = self.loops.pop().is_some_and(|l| l.is_left);
+        if !self.terminated {
+            self.terminate(IrTerm::Jump(cond_bb));
+        }
+
+        self.switch_to(exit_bb);
+        if is_endless && !is_left {
+            self.terminate(IrTerm::Unreachable);
         }
     }
 
@@ -3756,7 +3771,8 @@ impl<'a> FnLowerer<'a> {
         collect_loop_index_accesses(body, &counted.binding.name, &mut raw_accesses);
         // In the body, this name is the item and not what it was before the loop.
         raw_accesses.retain(|access| item_name != Some(access.var_name.as_str()));
-        if raw_accesses.is_empty() {
+        let scaled = self.scaled_reqs(counted, int_t, body);
+        if raw_accesses.is_empty() && scaled.is_empty() {
             return None;
         }
 
@@ -3883,7 +3899,7 @@ impl<'a> FnLowerer<'a> {
                 || !r.add_consts.is_empty()
                 || !r.add_locals.is_empty()
         });
-        if reqs.is_empty() {
+        if reqs.is_empty() && scaled.is_empty() {
             return None;
         }
 
@@ -3938,8 +3954,11 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
+        fast_rules.extend(Self::scaled_rules(idx_var, &scaled));
+
         Some(LoopVersionPlan {
             reqs,
+            scaled,
             min_start,
             fast_rules,
         })
@@ -3998,6 +4017,8 @@ impl<'a> FnLowerer<'a> {
             });
             eu
         };
+
+        self.check_scaled(&plan.scaled, int_t, end_usize, slow_bb);
 
         let int_max = int_type_max_u128(int_t).unwrap_or(u64::MAX as u128);
         let needs_type_max_guard = int_max < (u64::MAX as u128);
@@ -5471,7 +5492,7 @@ impl<'a> FnLowerer<'a> {
                 *len >= op.bytes() && *value <= (len - op.bytes()) as u128
             }
             _ => false,
-        };
+        } || place_root_local(&data).is_some_and(|id| self.is_checked_before(id, first, op.bytes()));
         let number = Type::Int(op.number);
         if !op.writes {
             let dst = self.new_local("_number", number);
@@ -8775,7 +8796,7 @@ impl<'a> FnLowerer<'a> {
                 let elided = match (place_root_local(&base), pat) {
                     (Some(lid), Some(p)) => self.is_bounds_elided(lid, p),
                     _ => false,
-                };
+                } || place_root_local(&base).is_some_and(|lid| self.is_checked_before(lid, index, 1));
                 Some((
                     IrPlace::Index {
                         base: Box::new(base),
@@ -8802,7 +8823,8 @@ impl<'a> FnLowerer<'a> {
                         || match (place_root_local(&base), pat) {
                             (Some(lid), Some(p)) => self.is_bounds_elided(lid, p),
                             _ => false,
-                        });
+                        }
+                        || place_root_local(&base).is_some_and(|lid| self.is_checked_before(lid, index, 1)));
                 Some((
                     IrPlace::Index {
                         base: Box::new(base),
@@ -9851,6 +9873,7 @@ struct VersionReq {
 
 struct LoopVersionPlan {
     reqs: Vec<VersionReq>,
+    scaled: Vec<ScaledReq>,
     min_start: u128,
     fast_rules: Vec<SafeIndexRule>,
 }
