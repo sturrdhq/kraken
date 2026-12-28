@@ -839,3 +839,61 @@ fn main() {
 }
 //> 1
 //> [1, 2, 3]
+
+=== a function puts the `&mut` of one struct in the `&` of the next, read
+struct Fm { a: &mut [&[int]], b: &[&mut [int]], c: &mut [&mut [int]] }
+
+fn turn(v: &mut [Fm]) {
+    let x = v.pop() else { return }
+    let y = v.pop() else { return }
+    v.push(Fm(a: x.a, b: x.c, c: y.c))
+}
+
+fn take(x: &mut Fm) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut one = [1, 2, 3]
+    let mut two = [4, 5, 6]
+    let mut six = [7, 8, 9]
+    let ot = [&mut six]
+    let mut m: [&[int]] = []
+    let mut l = [&mut one]
+    if true {
+        let mut n: [&[int]] = []
+        let mut k = [&mut two]
+        let mut v = [Fm(a: &mut n, b: &ot, c: &mut k), Fm(a: &mut m, b: &ot, c: &mut l)]
+        turn(&mut v)
+        take(&mut v[0])
+    }
+    print(l.len())
+    print(m[0])
+}
+//> 1
+//> [1, 2, 3]
+
+=== a struct with a `&` made from one out of a list, read
+struct F { a: &mut [&[int]], c: &mut [&mut [int]] }
+
+struct V { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn give(v: &mut [F]) -> V? from v {
+    let x = v.pop() else { return none }
+    return V(a: x.a, b: x.c)
+}
+
+fn look(v: &mut V) { v.a.push(&*v.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut m: [&[int]] = []
+    let mut l = [&mut far]
+    if true {
+        let mut v = [F(a: &mut m, c: &mut l)]
+        let mut w = give(&mut v) else { return }
+        look(&mut w)
+    }
+    print(l.len())
+    if m.len() > 0 { print(m[0]) }
+}
+//> 1
+//> [1, 2, 3]
