@@ -1159,7 +1159,11 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Takes back the last error at `span` with one of these codes, because another one says more about the same mistake.
+    /// Where a generic function is checked by itself, that other one can be left out, because it has a `T` in it.
     fn take_back(&mut self, span: Span, codes: &[&str]) {
+        if self.kind == BodyKind::Alone {
+            return;
+        }
         let is_it = |d: &Diagnostic| d.span == span && d.code.is_some_and(|code| codes.contains(&code));
         if let Some(i) = self.diagnostics.iter().rposition(is_it) {
             self.diagnostics.remove(i);

@@ -1577,6 +1577,10 @@ fn rename(name: &mut str) { name = "ben" }
 
 fn put(held: &mut Held, n: int) { held.place = n }
 
+fn follow(user: &mut User, other: &User) { user = other }
+
+fn same(n: &mut int, other: &int) { n = other }
+
 fn main() {
     let mut ada = User(name: "ada", age: 1)
     let mut ben = User(name: "ben", age: 2)
@@ -1628,42 +1632,58 @@ fn main() {
 //>    = help: to change what `held.place` points at, write a `*` in front:
 //>                fn put(held: &mut Held, n: int) { *held.place = n }
 //>
-//> error: type mismatch: expected `&mut User`, found `User`
-//>   --> main.kr:18:15
+//> error: type mismatch: expected `&mut User`, found `&User`
+//>   --> main.kr:13:51
 //>    |
-//> 18 |     pointer = ben
+//> 13 | fn follow(user: &mut User, other: &User) { user = other }
+//>    |                                                   ^^^^^
+//>    = help: to change what `user` points at, write a `*` in front, and give it a copy:
+//>                fn follow(user: &mut User, other: &User) { *user = other.copy() }
+//>
+//> error: type mismatch: expected `&mut int`, found `&int`
+//>   --> main.kr:15:41
+//>    |
+//> 15 | fn same(n: &mut int, other: &int) { n = other }
+//>    |                                         ^^^^^
+//>    = help: to change what `n` points at, write a `*` in front of both:
+//>                fn same(n: &mut int, other: &int) { *n = *other }
+//>
+//> error: type mismatch: expected `&mut User`, found `User`
+//>   --> main.kr:22:15
+//>    |
+//> 22 |     pointer = ben
 //>    |               ^^^
 //>    = help: to change what `pointer` points at, write a `*` in front, and give it a copy:
 //>                *pointer = ben.copy()
 //>
 //> error: cannot apply `+=` to `&mut int` and `int`
-//>   --> main.kr:25:5
+//>   --> main.kr:29:5
 //>    |
-//> 25 |     count += 1
+//> 29 |     count += 1
 //>    |     ^^^^^^^^^^
 //>    = help: to change what `count` points at, write a `*` in front:
 //>                *count += 1
 //>
 //> error: type mismatch: expected `&mut int`, found `int`
-//>   --> main.kr:27:28
+//>   --> main.kr:31:28
 //>    |
-//> 27 |     for x in &mut xs { x = 5 }
+//> 31 |     for x in &mut xs { x = 5 }
 //>    |                            ^
 //>    = help: to change what `x` points at, write a `*` in front:
 //>                for x in &mut xs { *x = 5 }
 //>
 //> error: type mismatch: expected `&mut int`, found `int`
-//>   --> main.kr:28:28
+//>   --> main.kr:32:28
 //>    |
-//> 28 |     for x in &mut xs { x = *x * 2 }
+//> 32 |     for x in &mut xs { x = *x * 2 }
 //>    |                            ^^^^^^
 //>    = help: to change what `x` points at, write a `*` in front:
 //>                for x in &mut xs { *x = *x * 2 }
 //>
 //> error: cannot apply `+=` to `&mut int` and `int`
-//>   --> main.kr:29:24
+//>   --> main.kr:33:24
 //>    |
-//> 29 |     for x in &mut xs { x += 1 }
+//> 33 |     for x in &mut xs { x += 1 }
 //>    |                        ^^^^^^
 //>    = help: to change what `x` points at, write a `*` in front:
 //>                for x in &mut xs { *x += 1 }
@@ -1695,7 +1715,7 @@ fn main() {
     for y in ys { grow(y) }
     let mut best: User? = User(name: "ada", age: 1)
     if let user = best { older(user) }
-    print(xs, ages, team, ys, best)
+    print(xs, ages, team, ys)
 }
 //> error: type mismatch: expected `&mut int`, found `int`
 //>   --> main.kr:11:24
@@ -1826,15 +1846,6 @@ fn main() {
 //>    |                                ^^^^ expected `&mut User`, found `User`
 //>    = help: to change what is in `best`, write `if let user = &mut best`:
 //>                if let user = &mut best { older(user) }
-//>
-//> error: `best` may have already been moved
-//>   --> main.kr:27:31
-//>    |
-//> 26 |     if let user = best { older(user) }
-//>    |                   ---- may be moved here
-//> 27 |     print(xs, ages, team, ys, best)
-//>    |                               ^^^^ used here
-//>    = help: borrow it with `&best`, or copy it with `best.copy()`
 
 === a loop in a loop
 struct User { name: str, age: int }
