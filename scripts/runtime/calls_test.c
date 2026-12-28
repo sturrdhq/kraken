@@ -103,13 +103,18 @@ static const char* shown(void) {
     return out;
 }
 
-static void begin(KrCallList* l, const uint8_t* table, uint32_t length, bool has_place) {
+static void begin_full(KrCallList* l, const uint8_t* table, uint32_t length, bool has_place, bool is_full) {
     memset(l, 0xaa, sizeof(*l));
     l->table = table;
     l->size = length;
     l->has_place = has_place;
+    l->is_full = is_full;
     l->now.times = 0;
     l->shown = l->waiting = l->used = 0;
+}
+
+static void begin(KrCallList* l, const uint8_t* table, uint32_t length, bool has_place) {
+    begin_full(l, table, length, has_place, false);
 }
 
 static uint32_t below(uint32_t limit) {
@@ -171,8 +176,21 @@ int main(int argc, char** argv) {
     kr_calls_at(&l, AT(1, 72), true);
     kr_calls_finish(&l);
     expect("a call right after another one", "  --> a.kr:7:1\n     in left\n     called by both at a.kr:20:2\n");
+    /* A call that the table doesn't know. Clang can have put other functions around it, so lines can be missing. */
     begin(&l, bytes, size, false);
+    kr_calls_at(&l, AT(2, 30), true);
+    kr_calls_at(&l, AT(0, 30), true);
     kr_calls_at(&l, AT(3, 5), true);
+    kr_calls_finish(&l);
+    expect("calls that aren't known",
+           "  --> a.kr:4:12\n     in down\n     ...\n     called by main\n     ...\n");
+    /* If the stack is full, the first one is where that was, and not after a call. */
+    begin_full(&l, bytes, size, false, true);
+    kr_calls_at(&l, AT(0, 30), true);
+    kr_calls_at(&l, AT(1, 30), true);
+    kr_calls_finish(&l);
+    expect("a full stack in something like memcpy", "     in main\n     ...\n     called by both\n");
+    begin(&l, bytes, size, false);
     kr_calls_at(&l, AT(0, 0), true); /* one byte before the first function */
     if (kr_calls_at(&l, AT(0, 110), true) != KR_UNKNOWN) failed = printf("code between two functions\n");
     kr_calls_at(&l, AT(4, 1), true);
@@ -226,7 +244,7 @@ int main(int argc, char** argv) {
             uint32_t at = below(some);
             table[at] = (uint8_t)below(256);
         }
-        begin(&l, table, some, below(2) > 0);
+        begin_full(&l, table, some, below(2) > 0, below(2) > 0);
         for (uint32_t left = below(12); left > 0; left--) {
             uintptr_t pc = (uintptr_t)table + FIRST + below(500);
             kr_calls_at(&l, pc, below(4) > 0);

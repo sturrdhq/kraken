@@ -15,6 +15,10 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`Set` is faster in two places**: `Set.of` takes 7 ns for each value instead of 15, for a list of 300,000 numbers on a Mac. And `a.union(&b)` copies the larger one of both and adds the smaller one, whichever comes first: a set with 3,000 numbers and one with 300,000 take 0.14 ms instead of 5.4.
 - **`std/path` is faster**: on Linux, `path.clean` takes 25 ns instead of 48 for a path that is clean already (Rust: 62), and it is faster for all others too. On a Mac, `path.extension` takes 4 ns instead of 29, `path.stem` 8 instead of 30, and `path.basename` 6 instead of 17.
 
+### Repaired
+
+- **The list of functions after a crash is complete in large release builds.** Since 0.4.0, functions could be missing in it, and some had no line: `called by closure 1 in main`, where `called by table at src/main.kr:21:12` belonged before it. It happened in programs so large that Kraken compiles them in several C files, when clang didn't put a small function into the one that calls it. `--debug` was right. If a call can't be found, the list now shows `...` there.
+
 ## 0.6.0
 
 Structs and enums can be keys of maps, an error can be ignored or handled on the spot, letters and bytes are easier to compare, and errors say why and show the line to write. Large values, small tasks, sorting and encryption are faster. A few programs need a small change: the first part says which.
@@ -23,7 +27,7 @@ Structs and enums can be keys of maps, an error can be ignored or handled on the
 
 **A `&str` can point into bytes**, because of `bytes.text()`. So a function that gets both a `[u8]` and a text, and gives back a `&str` without a `from`, counts as if the result could come from the bytes. The same goes for a method of a struct that has both. This only matters if the bytes change while the result is still used. None of the 1,301 programs of our tests, docs, library and examples was affected.
 Before:
-```kraken
+```kraken old
 struct Parser {
     text: &str
     buffer: [u8]
