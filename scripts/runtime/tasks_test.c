@@ -1444,7 +1444,10 @@ static void order(void) {
 static atomic_bool busy_over;
 static atomic_int busy_us; /* so long is one turn */
 static atomic_int yield_turns;
-static atomic_int yield_all; /* so many tasks have had three turns */
+static atomic_bool yield_counts; /* from now on */
+static atomic_int yield_all;     /* so many tasks have had three turns since then */
+static atomic_int yield_tasks;   /* of so many */
+static atomic_int yield_needed;  /* so many turns there were until all had three */
 static atomic_int hand_turns;
 static atomic_int news_before; /* so many turns there were when the news came */
 static int news_waits[NEWS_ROUNDS];
@@ -1457,11 +1460,23 @@ static void busy_turn(atomic_int* turns) {
 
 static void busy_yields(void* args) {
     (void)args;
-    for (int n = 0; !atomic_load(&busy_over); n++) {
+    for (int n = 0; !atomic_load(&busy_over);) {
         busy_turn(&yield_turns);
-        if (n == 2) atomic_fetch_add(&yield_all, 1);
+        if (atomic_load(&yield_counts) && ++n == 3) {
+            int all = atomic_fetch_add(&yield_all, 1) + 1;
+            if (all == atomic_load(&yield_tasks)) atomic_store(&yield_needed, atomic_load(&yield_turns));
+        }
         kr_task_yield();
     }
+    atomic_fetch_add(&ended, 1);
+}
+
+/* There is only one worker, so nobody has a turn during this. If the main thread did it, the system could stop it in
+ * the middle, and the others would go on. */
+static void yields_count_now(void* args) {
+    (void)args;
+    atomic_store(&yield_turns, 0);
+    atomic_store(&yield_counts, true);
     atomic_fetch_add(&ended, 1);
 }
 
@@ -1535,7 +1550,10 @@ static void busy(int yields, int pairs, int us, int* middle) {
     CHECK(pairs <= 8, "room for all pairs");
     atomic_store(&busy_over, false);
     atomic_store(&busy_us, us);
+    atomic_store(&yield_counts, false);
     atomic_store(&yield_all, 0);
+    atomic_store(&yield_tasks, yields);
+    atomic_store(&yield_needed, 0);
     atomic_store(&yield_turns, 0);
     atomic_store(&hand_turns, 0);
     if (middle != NULL) kr_spawn(waits_for_news, NULL, 0);
@@ -1547,7 +1565,9 @@ static void busy(int yields, int pairs, int us, int* middle) {
         }
     }
     bool from_start = yields > (int)KR_QUEUE_SIZE;
-    if (!from_start) {
+    if (from_start) {
+        kr_spawn(yields_count_now, NULL, 0);
+    } else {
         kr_time_sleep_ms(20);
         atomic_store(&yield_turns, 0);
         atomic_store(&hand_turns, 0);
@@ -1564,11 +1584,11 @@ static void busy(int yields, int pairs, int us, int* middle) {
         qsort(news_waits, NEWS_ROUNDS, sizeof(int), by_size);
         *middle = news_waits[NEWS_ROUNDS / 2];
     } else if (from_start) {
-        while (atomic_load(&yield_all) < yields) kr_time_sleep_ms(1);
+        while (atomic_load(&yield_needed) == 0) kr_time_sleep_ms(1);
     } else {
         while (atomic_load(&yield_turns) + atomic_load(&hand_turns) < 20000) kr_time_sleep_ms(1);
     }
-    int y = atomic_load(&yield_turns);
+    int y = atomic_load(from_start ? &yield_needed : &yield_turns);
     int h = atomic_load(&hand_turns);
     if (getenv("SHOW") != NULL) {
         printf("%d that yield, %d pairs: %d and %d turns", yields, pairs, y, h);
@@ -1576,7 +1596,7 @@ static void busy(int yields, int pairs, int us, int* middle) {
         printf("\n");
     }
     atomic_store(&busy_over, true);
-    all_end(yields + 2 * pairs + (middle != NULL ? 1 : 0));
+    all_end(yields + 2 * pairs + (middle != NULL ? 1 : 0) + (from_start ? 1 : 0));
     atomic_store(&yield_turns, y);
     atomic_store(&hand_turns, h);
 }
