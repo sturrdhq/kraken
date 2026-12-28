@@ -36,7 +36,7 @@ What comes with the next version. Each branch adds its line here, and the headin
   try server.listen("127.0.0.1", 8080u16)
   queue.wait()
   ```
-- Changed: `park`, `park_with` and `park_writing_with` of `TcpStream`, `UnixStream` and `TlsStream` can't fail any more. The function always runs exactly once, and if the connection was closed before or the system has no room to wait, it gets `WakeReason.Closed`. Before, what it should get was lost then. `stream.park_with(5000, state, go_on) else _ { return }` and `try stream.park(5000, go_on)` become `stream.park_with(5000, state, go_on)` and `stream.park(5000, go_on)`. `kraken lint --fix` does it.
+- Changed: `park`, `park_with` and `park_writing_with` of `TcpStream`, `UnixStream` and `TlsStream` can't fail any more. The function always runs exactly once, and if the connection was closed before or the system has no room to wait, it gets `WakeReason.Closed`. Before, what it should get was lost then. `stream.park_with(5000, state, go_on) else _ { return }` and `try stream.park(5000, go_on)` become `stream.park_with(5000, state, go_on)` and `stream.park(5000, go_on)`. `kraken lint --fix` does it. It leaves an `else` alone that does more than leaving, because the function has to do that now, when it gets `Closed`.
 - If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
 
 ## 0.4.1

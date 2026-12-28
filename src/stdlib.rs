@@ -554,6 +554,9 @@ fn park_to_try[A](stream: TcpStream, timeout_ms: int, state: A, handler: fn(TcpS
 /// connection never closes. It is for whoever keeps one for a long time, because a whole stream also has the address.
 fn number_of(stream: &TcpStream) -> int { return -1 }
 
+/// How many handles this connection has. If it is only this one, nobody else can make another.
+fn handles_of(stream: &TcpStream) -> int { return 1 }
+
 /// The handle that `number_of` has made, without the address.
 fn stream_of(number: int) -> TcpStream { return TcpStream(fd: number, peer_ip: str(""), peer_port: 0) }
 

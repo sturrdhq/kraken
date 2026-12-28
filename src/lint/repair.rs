@@ -32,7 +32,7 @@ impl<'a> Repair<'a> {
                 return self.handle_error(error);
             }
             Some("ambiguous-else") => return self.handle_first(error),
-            Some("wrong-try" | "wrong-else") if cannot_fail_now(error) => {
+            Some("wrong-try" | "wrong-else" | "no-value") if cannot_fail_now(error) => {
                 self.leave_out(error.span)
             }
             Some("wrong-try" | "wrong-fail") => return self.allow_failing(error),
@@ -416,25 +416,47 @@ impl<'a> Repair<'a> {
         fixes
     }
 
-    /// `else { .. }` or `try` for a call that could fail in an older version of Kraken.
+    /// `else { .. }`, `try` or `let _ =` for a call that could fail in an older version of Kraken.
     fn leave_out(&self, whole: Span) -> Option<Fix> {
+        let mut before = None;
+        self.each_around(whole, &mut |node| {
+            if let Node::Stmt(stmt) = node
+                && let StmtKind::Let { name, value, .. } = &stmt.kind
+                && (name.name.as_str(), value.span) == ("_", whole)
+            {
+                before = Some(Span::new(stmt.span.start, whole.start));
+            }
+        });
+        if let Some(gone) = before {
+            return Some(Fix {
+                title: "Remove the `let _ =`".to_string(),
+                safe: true,
+                edits: vec![(gone, String::new())],
+            });
+        }
         let is_either = |e: &Expr| {
             matches!(
                 e.kind,
                 ExprKind::Try(_) | ExprKind::ElseBlock { .. } | ExprKind::ElseValue { .. }
             )
         };
-        let (word, gone) = match &self.expr_at(whole, is_either)?.kind {
-            ExprKind::Try(call) => ("try", Span::new(whole.start, call.span.start)),
-            ExprKind::ElseBlock { expr: call, .. } | ExprKind::ElseValue { expr: call, .. } => {
-                ("else", Span::new(call.span.end, whole.end))
-            }
+        let after = |call: &Expr| Span::new(call.span.end, whole.end);
+        let (word, gone, only_leaves) = match &self.expr_at(whole, is_either)?.kind {
+            ExprKind::Try(call) => ("try", Span::new(whole.start, call.span.start), true),
+            ExprKind::ElseBlock {
+                expr: call, block, ..
+            } => ("else", after(call), only_leaves(block)),
+            ExprKind::ElseValue {
+                expr: call,
+                fallback,
+            } => ("else", after(call), does_nothing(fallback)),
             _ => return None,
         };
         Some(Fix {
             title: format!("Remove the `{word}`"),
-            // Somebody should read a comment before it goes.
-            safe: !self.src[gone.start..gone.end].contains("//"),
+            // Somebody should read a comment before it goes. What the block does besides leaving, the handler has to do
+            // now, and nobody can move that there without them.
+            safe: only_leaves && !self.src[gone.start..gone.end].contains("//"),
             edits: vec![(gone, String::new())],
         })
     }
@@ -1105,6 +1127,31 @@ fn joins(kind: &TokenKind) -> bool {
     )
 }
 
+/// Whether there is nothing in it but `return`, `continue`, `break` or `fail`.
+fn only_leaves(block: &Block) -> bool {
+    block.stmts.iter().all(|stmt| match &stmt.kind {
+        StmtKind::Return(value) => value.as_ref().is_none_or(does_nothing),
+        StmtKind::Fail(value) => does_nothing(value),
+        StmtKind::Break | StmtKind::Continue => true,
+        _ => false,
+    })
+}
+
+/// Whether nobody misses this value. A call could do anything, apart from the one that makes a `str`.
+fn does_nothing(value: &Expr) -> bool {
+    let mut is_quiet = true;
+    in_expr(value, &mut |node| {
+        let Node::Expr(expr) = node else {
+            is_quiet = false;
+            return;
+        };
+        if let ExprKind::Call { callee, .. } = &expr.kind {
+            is_quiet &= matches!(&callee.kind, ExprKind::Ident(name) if name == "str");
+        }
+    });
+    is_quiet
+}
+
 /// The checker says this only for what has changed.
 fn cannot_fail_now(error: &Diagnostic) -> bool {
     let help = error.help.as_deref();
@@ -1322,7 +1369,7 @@ mod tests {
                 "Remove the `else`",
             ),
             (
-                "fn f(s: TcpStream) {\n    s.park_writing_with[int](\n        5,\n        1,\n        woke,\n    ) else err {\n        print(err)\n        return\n    }\n    print(1)\n}",
+                "fn f(s: TcpStream) {\n    s.park_writing_with[int](\n        5,\n        1,\n        woke,\n    ) else err {\n        return\n    }\n    print(1)\n}",
                 "fn f(s: TcpStream) {\n    s.park_writing_with[int](\n        5,\n        1,\n        woke,\n    )\n    print(1)\n}",
                 "Remove the `else`",
             ),
@@ -1330,6 +1377,11 @@ mod tests {
                 "fn f(c: http.Connection) fails str { try c.park(5, quiet) }",
                 "fn f(c: http.Connection) fails str { c.park(5, quiet) }",
                 "Remove the `try`",
+            ),
+            (
+                "fn f(c: http.Connection) { let _ = c.park(5, quiet) }",
+                "fn f(c: http.Connection) { c.park(5, quiet) }",
+                "Remove the `let _ =`",
             ),
         ];
         for (before, after, title) in cases {
@@ -1345,16 +1397,36 @@ mod tests {
                 "{help}"
             );
         }
-        // Somebody should read this first.
-        let comment = format!(
-            "{START}fn f(c: http.Connection) {{\n    c.park(5, quiet) else _ {{\n        // They have left.\n        return\n    }}\n}}\nfn main() {{}}"
-        );
-        let fixes: Vec<bool> = lints(&comment)
-            .into_iter()
-            .filter_map(|l| l.fix)
-            .map(|fix| fix.safe)
-            .collect();
-        assert_eq!(fixes, [false]);
+        let is_safe = |code: &str| {
+            let src = format!("{START}{code}\nfn main() {{}}");
+            let fixes = lints(&src).into_iter().filter_map(|l| l.fix);
+            fixes.map(|fix| fix.safe).collect::<Vec<bool>>()
+        };
+        let with = |block: &str| {
+            is_safe(&format!(
+                "fn f(c: http.Connection, n: int) -> int fails str {{\n    while true {{ c.park(5, quiet) else err {{ {block} }} }}\n    return n\n}}"
+            ))
+        };
+        for leaves in [
+            "return n",
+            "break",
+            "continue",
+            "fail err",
+            "fail str(\"no\")",
+            "fail f\"no: {err}\"",
+        ] {
+            assert_eq!(with(leaves), [true], "{leaves}");
+        }
+        // Somebody has to read these first, because the handler has to do the same now.
+        for does in [
+            "print(err)\n return n",
+            "let m = n\n return m",
+            "return err.len() as int",
+            "if n > 1 { return n } else { return 1 }",
+            "// They have left.\n return n",
+        ] {
+            assert_eq!(with(does), [false], "{does}");
+        }
         // A function of somebody else with this name has never changed.
         let own = "struct Car {\n    n: int\n    fn park(&self) { print(self.n) }\n}\nfn f(c: &Car) { c.park() else _ { return } }\nfn main() {}";
         assert_eq!(answers(own), []);

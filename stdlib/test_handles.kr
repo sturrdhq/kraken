@@ -175,6 +175,31 @@ fn early_bytes_belong_to_all() fails str {
     print(others.conn.wait(0), last.wait(0), next_of(&mut last), last.wait(0))
 }
 
+/// Tells `to` how much it has left for the other handle.
+fn leaves_some(conn: Connection, leaves: Leaves, reason: WakeReason) {
+    let mut conn = conn
+    let mut data: [u8] = []
+    if leaves.takes > 0 {
+        let _ = conn.read(&mut data, leaves.takes, 0) else _ { return }
+    }
+    let _ = leaves.to.send(f"{reason} {data.len()}")
+}
+
+struct Leaves { takes: usize, to: Sender[str] }
+
+/// What the woken handle doesn't read is for the others. So nobody may read it before the handler does.
+fn the_others_get_the_rest() fails str {
+    let told = sync.channel[str](1)
+    for takes in [0usize, 2] {
+        let mut ends = try connect()
+        let mut second = ends.conn.clone_handle()
+        ends.conn.park_with(5000, Leaves(takes: takes, to: told.sender.clone_handle()), leaves_some)
+        try ends.other.write_str("hello", 5000)
+        let how = told.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+        print(how, next_of(&mut second), second.wait(0))
+    }
+}
+
 /// Nobody has to look at the time for a limit of 0. The answer is the same as from `wait`.
 fn a_limit_of_nothing_is_no_wait() fails str {
     let mut ends = try connect()
@@ -480,6 +505,7 @@ fn main() fails str {
     try closing_one_wakes_nobody()
     try the_last_one_closes_it()
     try early_bytes_belong_to_all()
+    try the_others_get_the_rest()
     try a_limit_of_nothing_is_no_wait()
     try room_only_wakes_the_writer()
     try nobody_sleeps_through_it()
@@ -506,6 +532,8 @@ fn main() fails str {
 //> Ready rly TimedOut TimedOut
 //> Ready later
 //> Closed Ready early TimedOut
+//> Ready 0 hello TimedOut
+//> Ready 2 llo TimedOut
 //> Ready
 //> TimedOut Ready TimedOut Ready hello
 //> true true
