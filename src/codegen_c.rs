@@ -740,6 +740,8 @@ struct CGenerator<'a> {
     written_first: HashSet<LocalId>,
     /// Whether the function that is being written has a struct `kr_own`.
     has_struct: bool,
+    /// The calls whose result a function gives back as it is, see `handed_on_at`.
+    handed_on: HashSet<(BlockId, usize)>,
     /// The locals of this function that are declared where they get their value.
     declared_later: HashSet<LocalId>,
     /// The structs of C that are copied in pieces on their way from one call to the next, see `emit_copies`.
@@ -936,6 +938,7 @@ impl<'a> CGenerator<'a> {
             empty_at_first: HashSet::new(),
             written_first: HashSet::new(),
             has_struct: false,
+            handed_on: HashSet::new(),
             declared_later: HashSet::new(),
             in_pieces: HashSet::new(),
             on_the_way: HashSet::new(),
@@ -8157,6 +8160,8 @@ impl<'a> CGenerator<'a> {
         self.out.push_str(&guards.before);
         let kept = self.declare_kept(&cname);
         self.has_struct = !guards.in_struct.is_empty();
+        self.handed_on = f.blocks.iter().filter_map(|bb| self.handed_on_at(bb)).collect();
+        let all_calls = if self.handed_on.is_empty() { "" } else { "KR_NO_JUMPS " };
         let outside = f.captured();
 
         let use_noalias_worker = !fn_hoists.is_empty();
@@ -8196,14 +8201,14 @@ impl<'a> CGenerator<'a> {
             };
             writeln!(
                 self.out,
-                "KR_UNUSED static inline {ret_ct} {cname}__noalias({plist}) {{"
+                "{all_calls}KR_UNUSED static inline {ret_ct} {cname}__noalias({plist}) {{"
             )
             .unwrap();
             for name in &void_names {
                 writeln!(self.out, "    (void){name};").unwrap();
             }
         } else {
-            writeln!(self.out, "{} {{", self.fn_sig_string(f)).unwrap();
+            writeln!(self.out, "{all_calls}{} {{", self.fn_sig_string(f)).unwrap();
             for (id, _, _) in &f.params {
                 if !live_locals[*id] {
                     writeln!(self.out, "    (void)v{id};").unwrap();
@@ -8613,10 +8618,33 @@ impl<'a> CGenerator<'a> {
         self.free_kept((bb.id, bb.insts.len()));
         match failing {
             Some((_, value)) => writeln!(self.out, "    return {value};").unwrap(),
+            None if self.handed_on.iter().any(|(id, _)| *id == bb.id) => {}
             None => self.emit_term(f, bb, next_bb),
         }
         self.folded_exprs.clear();
         self.const_ints.clear();
+    }
+
+    /// The call at the end of a block, if the function gives back its result as it is, and nothing else happens after it.
+    /// Then C can say `return f(..);`, and the result goes right to where the caller wants it. Only for results that can be
+    /// an error: clang does the same with any other value by itself.
+    fn handed_on_at(&self, bb: &IrBlock) -> Option<(BlockId, usize)> {
+        let IrTerm::Return(Some(result)) = bb.term else { return None };
+        let can_fail = matches!(self.local_type(result), Type::Fallible { .. });
+        if !can_fail || self.has_struct || !self.declared_later.contains(&result) {
+            return None;
+        }
+        let is_call = |inst: &IrInst| matches!(inst, IrInst::Call { dst: Some(dst), .. } if *dst == result);
+        let at = bb.insts.iter().rposition(is_call)?;
+        let is_plain = match &bb.insts[at] {
+            IrInst::Call { callee: IrCallee::Function(name), .. } => !self.registry.c_functions.contains(name),
+            IrInst::Call { callee: IrCallee::Closure { .. }, .. } => true,
+            _ => false,
+        };
+        let is_nothing = |i: usize| self.active_drop_actions.get(&(bb.id, i)) == Some(&DropAction::Skip);
+        let frees = |i: usize| self.kept.freed.get(&(bb.id, i)).is_some_and(|slots| !slots.is_empty());
+        let is_last = (at + 1..bb.insts.len()).all(is_nothing) && !(at + 1..=bb.insts.len()).any(frees);
+        (is_plain && is_last).then_some((bb.id, at))
     }
 
     /// If a block ends by failing: where the result is made, and the result in one piece. With a local for it, clang would
@@ -10193,6 +10221,7 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    KrHeld held{number} = kr_c_hold();").unwrap();
                 }
                 match dst {
+                    Some(_) if self.handed_on.contains(&self.here) => writeln!(self.out, "    return {call};").unwrap(),
                     Some(d) if self.declared_later.contains(d) => {
                         writeln!(self.out, "    KR_UNUSED {} v{d} = {call};", self.declared_type(f, *d)).unwrap();
                     }
@@ -17732,6 +17761,51 @@ fn main() {
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(!out.status.success() && err.contains(want), "{line}: {err}");
         }
+    }
+
+    /// `return f(..);` in C writes the result right to where the caller wants it. With a variable, clang copies it.
+    #[test]
+    fn a_result_with_the_same_type_is_handed_on() {
+        let start = "struct User { id: int, name: str, tags: [str] }\nstruct Error { text: str, line: int }\n\
+                     fn read(n: int) -> User fails Error { return User(id: n, name: f\"{n}\", tags: []) }\n\
+                     fn check(n: int) fails Error { if n > 2 { fail Error(text: str(\"large\"), line: n) } }\n\
+                     fn make(n: int) -> User { return User(id: n, name: f\"{n}\", tags: []) }\n";
+        let c_of = |f: &str| {
+            let src = format!("{start}{f}\nfn main() {{}}\n");
+            let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+            let registry = checker::check(&program).unwrap_or_else(|e| panic!("{f}: {e:?}"));
+            let c = emit_c(&ir::lower(&program, &registry), &registry);
+            let at = c.rfind(" kr_fn_f(").expect("the function");
+            let start = c[..at].rfind('\n').map_or(0, |end| end + 1);
+            c[start..].split("\n}\n").next().unwrap_or("").to_string()
+        };
+        let handed_on = [
+            "fn f(n: int) -> User fails Error { return try read(n) }",
+            "fn f(n: int) -> User fails Error { let user = try read(n); return user }",
+            "fn f(n: int) -> User fails Error { let user = read(n) else err { fail err }; return user }",
+            "fn f(n: int) fails Error { try check(n) }",
+            "fn f(n: int) fails Error { if n > 1 { try check(n) } }",
+        ];
+        for f in handed_on {
+            let c = c_of(f);
+            let is_direct = c.starts_with("KR_NO_JUMPS ") && c.contains("    return /*@1*/kr_fn_");
+            assert!(is_direct && !c.contains(".u."), "{f}:\n{c}");
+        }
+        // The list has to be closed first. But the result stays in one piece.
+        let c = c_of("fn f(n: int) -> User fails Error { let xs = [n]; return try read(xs[0]) }");
+        assert!(c.contains(" = /*@1*/kr_fn_read(") && !c.contains(".u.") && !c.contains("KR_NO_JUMPS"), "{c}");
+        // These need the value or the error itself, or can't fail at all.
+        let others = [
+            "fn f(n: int) -> User? fails Error { return try read(n) }",
+            "fn f(n: int) -> int fails Error { let user = try read(n); return user.id }",
+            "fn f(n: int) -> User fails Error { let mut user = try read(n); user.id += 1; return user }",
+            "fn f(n: int) -> User fails Error { let user = read(n) else { return try read(n + 1) }; return user }",
+        ];
+        for f in others {
+            let c = c_of(f);
+            assert!(c.contains(".u.ok"), "{f}:\n{c}");
+        }
+        assert!(!c_of("fn f(n: int) -> User { return make(n) }").contains("KR_NO_JUMPS"));
     }
 
     #[test]
