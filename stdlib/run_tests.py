@@ -4295,10 +4295,15 @@ def libraries(kraken, path, c_source):
 def who_loses_first(kraken, folder):
     """The rule for the memory of waiting data, with fixed times. `waiting_limit` tests the whole server."""
     copy = os.path.join(folder, "who-loses-first")
-    shutil.copytree(HERE, copy)
+    run_calls.copy_files(HERE, copy)
     path = os.path.join(copy, "http", "waiting.kr")
+    shutil.copy(os.path.join(HERE, "http", "waiting.kr"), path)
+    with open(os.path.join(HERE, "http", "server.kr")) as server:
+        part = re.search(r"^const PART_BYTES: usize = \d+$", server.read(), re.M)[0]
     with open(os.path.join(HERE, "waiting_tests.txt")) as tests, open(path, "a") as code:
-        code.write(tests.read())
+        code.write(tests.read() + part + "\n")
+    with open(os.path.join(copy, "main.kr"), "w") as main:
+        main.write('import "http"\n\nfn main() {}\n')
     code, text, err = run([kraken, "test", path])
     return None if code == 0 and "16 passed, 0 failed" in text + err else text + err
 

@@ -744,6 +744,8 @@ impl Names<'_> {
             let message = format!("the name of the C {kind} `{text}` is already used in this {place}");
             Diagnostic::error(message, name.span).with_label(earlier, "also used here")
         } else if is_built_in(text) {
+            // The uses of it aren't reported again.
+            self.imports.insert(text.clone(), (Imported::Wrong, name.span));
             Diagnostic::error(format!("the C {kind} `{text}` has the name of something built in"), name.span)
         } else {
             let found = Imported::Item(c_name(self.file, text), declared);
@@ -751,8 +753,13 @@ impl Names<'_> {
             return;
         };
         if earlier.is_none() {
-            let does = if declared.kind == ItemKind::Const { "gives" } else { "calls" };
-            problem = problem.with_help(format!("write a small C function with another name that {does} it"));
+            problem = problem.with_help(match declared.kind {
+                ItemKind::Struct => {
+                    format!("give it another name in a header of your own: `typedef {text} my_{text};`")
+                }
+                ItemKind::Const => "write a small C function with another name that gives it".to_string(),
+                _ => "write a small C function with another name that calls it".to_string(),
+            });
         }
         if let Some(other) = of_c {
             // C has other names for structs than for functions: `struct stat` and `stat()`.
@@ -770,8 +777,9 @@ impl Names<'_> {
         let Module { path, library, .. } = &self.project.modules[module];
         let written = self.project.import_path(self.module, module);
         let written = written.as_deref().unwrap_or(path);
-        // Nobody should change a library of somebody else.
-        let can_change = library.is_none() || *library == self.project.modules[self.module].library;
+        // Nobody should change a library of somebody else, or the standard library.
+        let is_own = library.is_none() || *library == self.project.modules[self.module].library;
+        let can_change = is_own && !path.starts_with("std/");
         let text = &name.name;
         let private_c = || {
             let files = self.project.modules[module].files.iter();
@@ -780,7 +788,7 @@ impl Names<'_> {
         };
         match self.items[module].get(text).copied().or_else(private_c) {
             // The library has functions that only it can use, such as `show`.
-            Some(found) if path == LANGUAGE_MODULE && found.kind == ItemKind::Fn && !self.is_in_std() => {
+            Some(found) if path == LANGUAGE_MODULE && found.kind == ItemKind::Fn && !self.is_like_std() => {
                 let message = format!("`{text}` can only be used in the standard library");
                 self.errors.push(
                     Diagnostic::error(message, name.span)
@@ -791,6 +799,10 @@ impl Names<'_> {
             Some(found) if found.is_pub => {
                 let full = if found.kind == ItemKind::Fn { self.full_fn(module, text) } else { self.full(module, text) };
                 return Some((full, found));
+            }
+            // The modules of the library share functions that nobody else sees.
+            Some(found) if found.kind == ItemKind::Fn && path.starts_with("std/") && self.is_in_std() => {
+                return Some((self.full_fn(module, text), found));
             }
             Some(found) => {
                 let kind = found.kind.name();
@@ -826,14 +838,27 @@ impl Names<'_> {
     }
 
     /// True in the standard library, and in a copy of one of its modules, such as `collections/set.kr` next to a program.
-    /// Somebody can also open such a file itself.
+    /// Somebody can also open such a file itself. This opens the private functions of the library, so a name says nothing:
+    /// only the same text is a copy. Otherwise a program could have its own `net/net.kr` and use them.
     fn is_in_std(&self) -> bool {
+        self.is_copy_of_std(|copy, own, source| copy == (own, source))
+    }
+
+    /// The same, but the text can be another one, so that somebody can change such a file and try it. This is only for what
+    /// does no harm anywhere: a trait with type parameters, and functions such as `show`, which the checker only allows in
+    /// the `string` of an `impl Debug`.
+    fn is_like_std(&self) -> bool {
+        self.is_copy_of_std(|(known, _), own, _| known == own)
+    }
+
+    /// `is_same` gets a file of the library, and the name and the text of one in this module.
+    fn is_copy_of_std(&self, is_same: impl Fn((&str, &str), &str, &str) -> bool) -> bool {
         let module = &self.project.modules[self.module];
         let name = |path: &Path| path.file_name().and_then(|name| name.to_str()).map(String::from);
         let is_copy = |&file: &usize| {
-            let path = &self.project.files[file].path;
+            let LoadedFile { path, source, .. } = &self.project.files[file];
             let (Some(own), Some(folder)) = (name(path), path.parent().and_then(name)) else { return false };
-            stdlib::has_module(&folder) && stdlib::files(&folder).any(|(known, _)| known == own)
+            stdlib::has_module(&folder) && stdlib::files(&folder).any(|copy| is_same(copy, &own, &source.src))
         };
         module.path.starts_with("std/") || module.library.is_none() && module.files.iter().all(is_copy)
     }
@@ -1072,7 +1097,7 @@ impl Names<'_> {
             }
             Item::Extern(_) => {}
             Item::Trait(t) => {
-                if let Some(first) = t.type_params.first().filter(|_| !self.is_in_std()) {
+                if let Some(first) = t.type_params.first().filter(|_| !self.is_like_std()) {
                     self.errors.push(Diagnostic::error("a trait can't have type parameters yet", first.span));
                 }
                 self.in_trait = true;
@@ -1863,6 +1888,39 @@ mod tests {
                 errors = project.check().2;
             }
             assert_eq!(found(&project, &errors).join("\n"), want, "{name}");
+        }
+    }
+
+    /// Only the text says that a file is one of the library and can use its private functions, and never its name.
+    #[test]
+    fn the_name_of_a_file_opens_nothing_private() {
+        let main = |module: &str| format!("--- main.kr\nimport \"{module}\"\n\nfn main() {{}}\n");
+        let of_program = |module: &str, file: &str, src: &str| {
+            let project = project_in(&format!("{}--- {module}/{file}\n{src}\n", main(module)));
+            found(&project, &project.check().2)
+        };
+        for (module, file) in [("net", "net.kr"), ("http", "connection.kr"), ("mine", "net.kr")] {
+            let src = "import { stream_of, TcpStream } from \"std/net\"\n\npub fn steal() -> TcpStream { return stream_of(3) }";
+            let want = format!("{module}/{file}:1:10 function `stream_of` is private to \"std/net\"");
+            assert_eq!(of_program(module, file, src), [want]);
+        }
+
+        // Somebody can still open the files of the library themselves, and change what needs nothing private.
+        for (module, needs_private) in [("http", true), ("traits", false), ("collections", false)] {
+            let mistakes = |more: &str| {
+                // `std/http` needs `path`, and finds it next to itself.
+                let needed = ["path"].into_iter().filter(|_| module == "http");
+                let files = [module].into_iter().chain(needed).flat_map(|module| {
+                    stdlib::files(module).map(move |(file, src)| format!("--- {module}/{file}\n{src}{more}"))
+                });
+                // `project_in` takes the end of the line before each `---` away.
+                let project = project_in(&(main(module) + &files.collect::<Vec<_>>().join("\n")));
+                let errors: Vec<String> = project.errors().map(|e| e.message.clone()).collect();
+                assert_eq!(errors, [""; 0], "{module}");
+                found(&project, &project.check().2)
+            };
+            assert_eq!(mistakes(""), [""; 0], "{module}");
+            assert_eq!(!mistakes("// changed\n").is_empty(), needs_private, "{module}");
         }
     }
 

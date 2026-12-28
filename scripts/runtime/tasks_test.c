@@ -1001,7 +1001,9 @@ static void shrinks_and_waits(void* args) {
 static void shrinks(void) {
     kr_task_shrink(); /* does nothing outside of a task */
     const int n = 100;
+#if defined(__linux__)
     size_t before = memory_now();
+#endif
     for (int round = 0; round < 3; round++) {
         for (int i = 0; i < n; i++) {
             unsigned times = (unsigned)i + 1u;

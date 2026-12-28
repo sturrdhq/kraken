@@ -1,0 +1,9 @@
+extern "C" from "shapes.h" {
+    pub struct vec2 { x: f32, y: f32 }
+    pub struct two { a: i32, b: i64 }
+    pub struct big { all: [i64; 5], on: bool }
+    pub struct plain { n: i32 }
+
+    pub fn vadd(a: vec2, b: vec2) -> vec2
+    pub fn where() -> *mut big
+}

@@ -1,0 +1,36 @@
+import "std/c"
+import "std/clock"
+
+extern "C" from "read.h" {
+    struct event { kind: i32, .. }
+    struct packed { tag: u8, .. }
+    struct entry { on: bool, name: *u8? }
+    fn next() -> *mut event
+    fn odd() -> *packed
+    fn inside() -> *f64
+    fn one() -> *entry
+    fn flag() -> *bool
+    fn names() -> *(*u8?)
+}
+
+extern "C" from "time.h" {
+    struct tm { tm_hour: i32, tm_year: i32, .. }
+    fn time(p: *mut i64?) -> i64
+    fn gmtime(t: *i64) -> *mut tm?
+}
+
+/// Pointers that C gives, and what is behind them. A packed struct can have a number in an odd place.
+fn main() {
+    let e = next()
+    let first = c.read(e)
+    next()
+    print(first.kind, c.read(e).kind, c.read(odd()).tag, c.read(inside()))
+    let it = c.read(one())
+    if let name = it.name { print(it.on, it.on as int, c.read_text(name)) }
+    print(c.read(flag()), c.read(flag()) as int)
+    if let name = c.read(names()) { print(c.read_text(name)) }
+    let now = time(none)
+    if let t = gmtime(&now) {
+        print(c.read(t).tm_year > 100, c.read(t).tm_hour as int == clock.now_ms() / 3600000 % 24)
+    }
+}
