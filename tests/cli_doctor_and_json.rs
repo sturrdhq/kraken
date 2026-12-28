@@ -1,5 +1,8 @@
 //! `kraken doctor`, `kraken --version`, `--error-format=json`, and programs that are nested very deeply.
 
+mod common;
+
+use common::limit::InTime;
 use std::env;
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
@@ -230,13 +233,8 @@ fn doctor_with(script: &str) -> Said {
     let folder = Folder::with(&[("clang", &format!("#!/bin/sh\n{script}\n"))]);
     let script = folder.0.join("clang");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("can be started");
-    // Linux refuses to start a file while another test is just starting a program and still has it open.
-    for _ in 0..50 {
-        if !Command::new(&script).arg("--version").output().is_err_and(|err| err.raw_os_error() == Some(26)) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    // Linux doesn't start it while a process of another test has it open. This waits until none has.
+    Command::new(&script).arg("--version").output_in_time().expect("can be started");
     doctor(Some(&folder.0))
 }
 

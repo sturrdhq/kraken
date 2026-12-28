@@ -481,6 +481,11 @@ impl<'a> Table<'a> {
     }
 
     /// Writes the table into the finished program again, now with only the functions that are in it, and where they start.
+    ///
+    /// Linux doesn't start a program that anything has open for writing ("Text file busy"). If another thread starts clang
+    /// during this, that process has the program open too, until clang begins. No command of Kraken has such a thread now.
+    /// If one ever builds and starts programs in several threads, this has to lock the file while it writes, and then
+    /// wait for that lock with a second handle, as `write_script` does in the tests of `lsp_update.rs`.
     pub fn finish(&self, program: &Path) -> Option<()> {
         self.write_into(program, SECTION, cfg!(target_os = "macos"))
     }
