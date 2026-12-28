@@ -770,8 +770,9 @@ impl Names<'_> {
         let Module { path, library, .. } = &self.project.modules[module];
         let written = self.project.import_path(self.module, module);
         let written = written.as_deref().unwrap_or(path);
-        // Nobody should change a library of somebody else.
-        let can_change = library.is_none() || *library == self.project.modules[self.module].library;
+        // Nobody should change a library of somebody else, or the standard library.
+        let is_own = library.is_none() || *library == self.project.modules[self.module].library;
+        let can_change = is_own && !path.starts_with("std/");
         let text = &name.name;
         let private_c = || {
             let files = self.project.modules[module].files.iter();
@@ -830,14 +831,16 @@ impl Names<'_> {
     }
 
     /// True in the standard library, and in a copy of one of its modules, such as `collections/set.kr` next to a program.
-    /// Somebody can also open such a file itself.
+    /// Somebody can also open such a file itself. A name says nothing: only the same text is a copy. Otherwise a program
+    /// could have its own `net/net.kr`, and use what the library keeps to itself.
     fn is_in_std(&self) -> bool {
         let module = &self.project.modules[self.module];
         let name = |path: &Path| path.file_name().and_then(|name| name.to_str()).map(String::from);
         let is_copy = |&file: &usize| {
-            let path = &self.project.files[file].path;
+            let LoadedFile { path, source, .. } = &self.project.files[file];
             let (Some(own), Some(folder)) = (name(path), path.parent().and_then(name)) else { return false };
-            stdlib::has_module(&folder) && stdlib::files(&folder).any(|(known, _)| known == own)
+            stdlib::has_module(&folder)
+                && stdlib::files(&folder).any(|copy| copy == (own.as_str(), source.src.as_str()))
         };
         module.path.starts_with("std/") || module.library.is_none() && module.files.iter().all(is_copy)
     }
@@ -1867,6 +1870,41 @@ mod tests {
                 errors = project.check().2;
             }
             assert_eq!(found(&project, &errors).join("\n"), want, "{name}");
+        }
+    }
+
+    /// Only the text says that a file is one of the library, and never its name.
+    #[test]
+    fn the_name_of_a_file_opens_nothing() {
+        let main = |module: &str| format!("--- main.kr\nimport \"{module}\"\n\nfn main() {{}}\n");
+        let of_program = |module: &str, file: &str, src: &str| {
+            let project = project_in(&format!("{}--- {module}/{file}\n{src}\n", main(module)));
+            found(&project, &project.check().2)
+        };
+        for (module, file) in [("net", "net.kr"), ("http", "connection.kr"), ("mine", "net.kr")] {
+            let src = "import { stream_of, TcpStream } from \"std/net\"\n\npub fn steal() -> TcpStream { return stream_of(3) }";
+            let want = format!("{module}/{file}:1:10 function `stream_of` is private to \"std/net\"");
+            assert_eq!(of_program(module, file, src), [want]);
+        }
+        let src = "import { text_of } from \"std/traits\"\n\npub trait Into2[T] { fn into2(self) -> T }";
+        let want = [
+            "collections/set.kr:1:10 `text_of` can only be used in the standard library",
+            "collections/set.kr:3:17 a trait can't have type parameters yet",
+        ];
+        assert_eq!(of_program("collections", "set.kr", src), want);
+
+        // Somebody can still open the files of the library themselves.
+        for module in ["http", "traits"] {
+            let files = |more: &str| -> String {
+                stdlib::files(module).map(|(file, src)| format!("--- {module}/{file}\n{src}{more}\n")).collect()
+            };
+            let mistakes = |more: &str| {
+                let project = project_in(&(main(module) + &files(more)));
+                assert!(project.errors().next().is_none(), "{module}");
+                found(&project, &project.check().2)
+            };
+            assert_eq!(mistakes(""), [""; 0], "{module}");
+            assert!(!mistakes("\n// changed").is_empty(), "{module}");
         }
     }
 
