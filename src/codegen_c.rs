@@ -9832,8 +9832,8 @@ impl<'a> CGenerator<'a> {
                     .unwrap();
                 }
             }
-            // Written at its place and not with `_get`: then `clang` sees that the pointer isn't NULL, and compares only once.
-            // A loop that reads both ends takes 20% longer with `_get`.
+            // Written at its place, and `clang` is told that a list with items has memory. Otherwise it also compares the
+            // pointer with NULL, and a loop that reads both ends takes 20% longer. Inside of `_get`, telling it doesn't help.
             IrInst::ListEnd { dst, list, last, elem_ty, is_ref } => {
                 let (data, len) = match self.func.hoisted_bufs.get(list).filter(|hb| !hb.is_str && hb.is_ref == *is_ref) {
                     Some(hb) => (hb.ptr_name.clone(), hb.len_name.clone()),
@@ -9854,7 +9854,7 @@ impl<'a> CGenerator<'a> {
                     let some = self.put_some(&opt, &format!("v{dst}"), &self.ref_to(elem_ty, &item));
                     (some, self.put_none(&opt, &format!("v{dst}")))
                 };
-                writeln!(self.out, "    if ({len} > 0) {{ {some} }} else {{ {none} }}").unwrap();
+                writeln!(self.out, "    if ({len} > 0) {{ KR_ALWAYS({data} != NULL); {some} }} else {{ {none} }}").unwrap();
             }
             IrInst::ListContains {
                 dst,
