@@ -10,7 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - `kraken reach` shows C code also for a module that uses the `pub` functions, structs or constants of C from another module. In 0.4.0, the C code is missing for such a module. Libraries can't use C, so none could hide something this way.
 - The editor shows it at once when a library can reach more than `kraken.lock` says. Before, only `kraken add` and a build did.
-- `kraken reach` also counts code that only a test uses, and there is a note when a folder in `examples/` or `tests/` has the name of the library.
+- `kraken reach` also shows a `test` that uses nothing but a built-in function such as `read_file`. And there is a note when a folder in `examples/` or `tests/` has the name of the library.
 - The list of functions after a crash says `Point.string`, and no longer `Point.string$show`.
 
 ## 0.4.0
