@@ -34,6 +34,7 @@ In the folder of a library, `kraken reach` shows the list that programs will see
 
 - **Code counts when it is there**, also if nobody calls it. So the list can show more than what really happens, and code can't hide by never running in a test.
 - **It follows the code** through other modules and libraries.
+- **C code of another module** counts too. If `sdl.kr` declares [`pub` functions of C](ref-c.md#use-it-in-other-files) and `draw.kr` uses one, both have C code. The line for `draw` then names the other module: `C code: sdl, in src/draw.kr:3:26`.
 - **Tests** have a line of their own: `files, only in tests`. The tests of a library don't run in your program.
 - **Not on the list** is what every program can do: print, read its input and its arguments, ask for the time, and end.
 
