@@ -51,6 +51,7 @@ Everything in `std/net`:
 | [`TcpListener`](#tcplistener) | A listening TCP socket. |
 | [`WakeReason`](#wakereason) | Why a parked connection resumed. |
 | [`TcpStream`](#tcpstream) | A connected TCP stream. |
+| [`Sending`](#sending) | What a connection still has to send, from `TcpStream.sending`. |
 | [`UnixListener`](#unixlistener) | A listening Unix domain socket for local inter-process connections. |
 | [`UnixStream`](#unixstream) | A connected Unix domain stream socket. |
 | [`Datagram`](#datagram) | A received UDP datagram and the address of its sender. |
@@ -231,6 +232,14 @@ after these.
 It also fails while another handle writes, with the error `Another handle is writing`. That sends nothing, and the
 connection is still good. After any other error it is of no more use.
 
+### TcpStream.sending
+
+```api
+fn sending(&self) -> Sending
+```
+
+Tells how much of what was sent hasn't arrived yet, also later, while the stream is parked.
+
 ### TcpStream.shutdown_write
 
 ```api
@@ -291,6 +300,24 @@ auto fn close(self)
 ```
 
 Releases this handle (also runs automatically at end of scope). The last one closes the connection.
+
+## Sending
+
+```api
+struct Sending
+```
+
+What a connection still has to send, from `TcpStream.sending`. It doesn't keep the connection open, and is of no use
+after it has been closed.
+
+### Sending.unconfirmed
+
+```api
+fn unconfirmed(&self) -> usize?
+```
+
+How many bytes the other side hasn't confirmed yet, or `none` if the system can't tell. If nothing is being sent and
+this gets smaller, the other side reads. The system knows that much sooner than there is room to write again.
 
 ## UnixListener
 

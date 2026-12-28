@@ -664,6 +664,8 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Sender.send`](std-sync.md#sendersend) | `std/sync` · Sends `val`, waiting while there is no room. |
 | [`Sender.send_timeout`](std-sync.md#sendersend_timeout) | `std/sync` · Sends `val`, waiting up to `timeout_ms` for room (negative for no limit). |
 | [`Sender.try_send`](std-sync.md#sendertry_send) | `std/sync` · Sends `val` if there is room now. |
+| [`Sending`](std-net.md#sending) | `std/net` · What a connection still has to send, from `TcpStream.sending`. |
+| [`Sending.unconfirmed`](std-net.md#sendingunconfirmed) | `std/net` · How many bytes the other side hasn't confirmed yet, or `none` if the system can't tell. |
 | [`serve`](std-http.md#serve) | `std/http` · Answers all requests with one function, until the program is asked to stop. |
 | [`serve_with`](std-http.md#serve_with) | `std/http` · Does the same as `serve` with another configuration. |
 | [`Server`](std-http.md#server) | `std/http` · A server with a function for each kind of page. |
@@ -827,6 +829,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TcpStream.park`](std-net.md#tcpstreampark) | `std/net` · Parks an idle connection without holding a task stack while waiting. |
 | [`TcpStream.park_with`](std-net.md#tcpstreampark_with) | `std/net` · Parks an idle connection with one extra owned value `state` (which cannot contain borrows). |
 | [`TcpStream.read`](std-net.md#tcpstreamread) | `std/net` · Reads up to `max` bytes into `buf`, waiting up to `timeout_ms`. |
+| [`TcpStream.sending`](std-net.md#tcpstreamsending) | `std/net` · Tells how much of what was sent hasn't arrived yet, also later, while the stream is parked. |
 | [`TcpStream.shutdown`](std-net.md#tcpstreamshutdown) | `std/net` · Ends the connection at once for all handles and in both directions. |
 | [`TcpStream.shutdown_write`](std-net.md#tcpstreamshutdown_write) | `std/net` · Half-closes the write side of the TCP connection (reading still works). |
 | [`TcpStream.wait`](std-net.md#tcpstreamwait) | `std/net` · Waits up to `timeout_ms` (negative for no limit) until data is readable, EOF arrives, or graceful shutdown is requested via `stop()` / `stop_on_signals()`. |
