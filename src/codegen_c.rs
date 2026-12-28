@@ -17704,7 +17704,23 @@ fn main() {
 
     #[test]
     fn stored_views_of_data_behind_a_mut_run() {
-        run_programs(include_str!("../tests/programs/stored_views_run.txt"), 26);
+        run_programs(include_str!("../tests/programs/stored_views_run.txt"), 41);
+    }
+
+    #[test]
+    fn pointers_to_parts_run() {
+        run_programs(include_str!("../tests/programs/pointers_to_parts_run.txt"), 31);
+    }
+
+    #[test]
+    fn values_of_branches_run() {
+        run_programs(include_str!("../tests/programs/branch_values_run.txt"), 7);
+    }
+
+    /// Ordinary programs in which a function gets several pointers in one struct.
+    #[test]
+    fn structs_with_pointers_run() {
+        run_programs(include_str!("../tests/programs/structs_with_pointers_run.txt"), 13);
     }
 
     #[test]

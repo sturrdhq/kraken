@@ -85,13 +85,14 @@ Programs can call web services, a page can send news to its visitors bit by bit,
 
 ### Repaired
 
-- **Some programs that used freed memory were accepted**, if a function or a closure made a `&` out of a `&mut`. Now the compiler refuses them.
+- **Some programs that used freed memory were accepted**, if a function or a closure made a `&` out of a `&mut`, or if a function moved a pointer to a part of the same data, as in `*at = &at.kids[0]` for a tree. Now the compiler refuses them.
 - **Writing into a pipe whose reader has gone is an error now**, `Broken pipe`. This goes for `fs.write_file`, `fs.append_file`, `fs.copy_file` and an open `fs.File`. Before, the program ended without a message. `print` still ends it, as in `program | head`.
 - On a Mac, a task that waits for a connection no longer sleeps on although something has arrived. This could happen if several tasks used the same connection at the same moment, for example a `TcpStream` in a `Shared`.
 - Tasks that are ready keep their place in the line, also if the thread that should run them has to sleep. Before, tasks that were ready later could go first.
 - A task that is ready no longer waits behind another one although a processor is free. This could happen, very rarely, if a thread took over tasks from another one in the moment when a third one went to sleep.
 - If a task has collected the start of a line with `os.output()`, and the program panics while `print` shows the rest of it, for example in the `string` function of a value, the line of another task no longer gets between the two.
 - On Linux with ARM, `min` and `max` of `0.0` and `-0.0` gave the wrong one of the two if both numbers were known when the program was built, as in `(-0.0).max(0.0)`. Only the sign of the zero was wrong. With clang 14 to 18, one rare case is left: a loop in which all numbers are known.
+- A server of `std/http` on a computer that is very busy could cut off a large answer although the visitor was reading. That happened if the server got no turn for most of `write_timeout_ms`, just after it had sent the first part.
 
 ## 0.4.3
 
