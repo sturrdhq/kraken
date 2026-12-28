@@ -245,6 +245,16 @@ fn waits(place: &Place, port: u16, trust: &Trust) fails str {
     // The others are already decrypted, so the system knows nothing about them.
     print("inside:", reason(&tls, 0), try tls.read(&mut buf, 100, 5000))
     print("silent:", reason(&tls, 20))
+    // The server sends it back while this thread waits, which is no task.
+    let mut sender = tls.clone_handle()
+    sync.spawn(|| {
+        sync.sleep_ms(100)
+        sender.write_str("later", 5000) else err {
+            print("write:", err)
+            return
+        }
+    })
+    print("later:", reason(&tls, 5000), try tls.read(&mut buf, 100, 0))
     let ending = tls.clone_handle()
     let waiting = sync.spawn(|| {
         let mut rest: [u8] = []
@@ -309,8 +319,9 @@ fn main() {
         "before: ready 1",
         "inside: ready 5",
         "silent: timed out",
+        "later: ready 5",
         "ended: ready, reading fails",
-        "server: http/1.1: 0 bytes, then The connection was cut off before its end",
+        "server: http/1.1: 5 bytes, then The connection was cut off before its end",
         "read: 1",
         "parked: ready, 5 bytes",
         "server: http/1.1: 0 bytes, then the end",
