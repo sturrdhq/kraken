@@ -10778,6 +10778,28 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             let name = name.to_string();
             return self.emit_slot_fn(f, &name);
         }
+        if template == "std/http::the_pool" {
+            // Kraken has no variables outside of functions, and this is the only thing that the library needs one for.
+            let ty = &f.params[0].2;
+            let make = self.own_value(ty, "v0") + "    " + &self.call_of_value(ty, "v0", &[], "pool = ");
+            let make = make.replace("v0", &format!("v{}", p(0)));
+            writeln!(
+                self.out,
+                "{} {{\n\
+                 \x20   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;\n\
+                 \x20   static {ret_ct} pool;\n\
+                 \x20   kr_sys_lock(&lock);\n\
+                 \x20   if (pool.f_raw == 0) {{ {make} }}\n\
+                 \x20   {ret_ct} out = pool;\n\
+                 \x20   kr_shared_keep((void*)(uintptr_t)out.f_raw);\n\
+                 \x20   kr_sys_unlock(&lock);\n\
+                 \x20   return out;\n\
+                 }}\n",
+                self.fn_sig_string(f)
+            )
+            .unwrap();
+            return true;
+        }
         if template == "std/json::take_copy" {
             let body = format!("KrStr made = kr_str_from_view(kr_str_as_view(v{0})); v{0}->len = 0; return made;", p(0));
             writeln!(self.out, "{} {{ {body} }}\n", self.fn_sig_string(f)).unwrap();

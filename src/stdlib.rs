@@ -1526,6 +1526,9 @@ pub struct Trust {
         return Trust(raw: 0)
     }
 
+    /// Whether both are handles of the same list. Two lists with the same certificates in them are not the same.
+    pub fn is_same(&self, other: &Trust) -> bool { return self.raw == other.raw }
+
     /// Releases this handle (also runs automatically at end of scope).
     /// Existing connections keep their own reference until they close.
     pub auto fn close(self) {}
