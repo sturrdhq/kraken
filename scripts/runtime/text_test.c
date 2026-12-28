@@ -339,13 +339,11 @@ static void speed(void) {
     printf("%-34s %8.0f ns each (%g)\n", "parse_float 3.14159265", (now() - start) * 1e3, sum);
 }
 
-#if defined(KR_SHA256_FAST)
 static uint32_t next_number(void) {
     static uint32_t x = 1;
     x = x * 1664525u + 1013904223u;
     return x ^ x >> 13;
 }
-#endif
 
 static void sha256(void) {
 #if defined(KR_SHA256_FAST)
@@ -558,6 +556,79 @@ static void next(void) {
     munmap(memory, 3 * page);
 }
 
+/* What `kr_text_add_html` has to give, one byte at a time. */
+static size_t simple_html(uint8_t* out, const uint8_t* p, size_t len) {
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        const char* now = p[i] == '&' ? "&amp;" : p[i] == '<' ? "&lt;" : p[i] == '>' ? "&gt;" : p[i] == '"' ? "&quot;" : p[i] == '\'' ? "&#39;" : p[i] == 0 ? "\xEF\xBF\xBD" : NULL;
+        if (now == NULL) {
+            out[n++] = p[i];
+        } else {
+            memcpy(out + n, now, strlen(now));
+            n += strlen(now);
+        }
+    }
+    return n;
+}
+
+static void html_by(const uint8_t* p, size_t len, size_t before, size_t room, bool old) {
+    static uint8_t want[6 * 700 + 32];
+    KrStr b = {NULL, 0, 0};
+    if (before + room > 0) kr_text_reserve(&b, before + room);
+    for (size_t i = 0; i < before; i++) b.ptr[i] = want[i] = (uint8_t)('a' + i % 26u);
+    b.len = before;
+    size_t n = before + simple_html(want + before, p, len);
+    if (old) kr_text_add_html_by(&b, (KrStrView){p, len}, false);
+    else kr_text_add_html(&b, (KrStrView){p, len});
+    CHECK(b.len == n && b.len <= b.cap, "as long as it has to be");
+    CHECK(n == 0 || memcmp(b.ptr, want, n) == 0, "the text for HTML, behind what was there");
+    kr_str_drop(&b);
+}
+
+static void html_of(const uint8_t* p, size_t len, size_t before, size_t room) {
+    html_by(p, len, before, room, false);
+    html_by(p, len, before, room, true); /* the way for old processors */
+}
+
+static void html(void) {
+    /* As in `next`: a look before or behind the text stops the test. The address checker finds what is written behind the room. */
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t* memory = (uint8_t*)mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(memory != MAP_FAILED, "memory for the texts");
+    CHECK(mprotect(memory, page, PROT_NONE) == 0 && mprotect(memory + 2 * page, page, PROT_NONE) == 0, "pages that nobody can read");
+    static const uint8_t bytes[6] = {'&', '<', '>', '"', '\'', 0};
+    for (size_t len = 0; len <= 210; len++) {
+        for (size_t side = 0; side < 2; side++) {
+            uint8_t* p = side == 0 ? memory + page : memory + 2 * page - len;
+            /* One at each place, and one that directly follows it. All other bytes come up too, but none of the six. */
+            for (size_t at = 0; at <= len; at++) {
+                for (size_t i = 0; i < len; i++) {
+                    p[i] = (uint8_t)(i * 7u + len + at);
+                    if (memchr(bytes, p[i], 6) != NULL) p[i] = 'x';
+                }
+                if (at < len) p[at] = bytes[at % 6u];
+                if (at + 1u < len && at % 2u == 0) p[at + 1u] = bytes[(at / 2u) % 6u];
+                html_of(p, len, at % 3u * 9u, at % 40u);
+            }
+            /* From none to all of them. */
+            for (uint32_t often = 0; often <= 16; often++) {
+                for (size_t i = 0; i < len; i++) p[i] = next_number() % 16u < often ? bytes[next_number() % 6u] : (uint8_t)('g' + i % 20u);
+                html_of(p, len, often, len);
+            }
+        }
+    }
+    /* Long ones, with a quiet part between two that have many. */
+    for (size_t i = 0; i < 3000; i++) {
+        size_t len = 300u + next_number() % 400u;
+        size_t from = next_number() % len;
+        size_t to = from + next_number() % 300u;
+        uint8_t* p = memory + 2 * page - len;
+        for (size_t k = 0; k < len; k++) p[k] = (k < from || k >= to) && next_number() % 3u == 0 ? bytes[next_number() % 6u] : (uint8_t)('g' + k % 20u);
+        html_of(p, len, i % 7u, i % 900u);
+    }
+    munmap(memory, 3 * page);
+}
+
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "cases") == 0) cases();
@@ -566,11 +637,12 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "sha256") == 0) sha256();
     else if (strcmp(mode, "utf8") == 0) utf8();
     else if (strcmp(mode, "next") == 0) next();
+    else if (strcmp(mode, "html") == 0) html();
     else if (strcmp(mode, "room") == 0) room();
     else if (strcmp(mode, "locale") == 0) locale();
     else if (strcmp(mode, "speed") == 0) speed();
     else {
-        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|utf8|next|room|locale|speed\n");
+        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|utf8|next|html|room|locale|speed\n");
         return 2;
     }
     return 0;

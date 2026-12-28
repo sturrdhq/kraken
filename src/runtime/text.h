@@ -548,6 +548,126 @@ KR_UNUSED static void kr_text_add_quoted(KrStr* b, KrStrView s) {
     b->len = (size_t)(at - b->ptr);
 }
 
+typedef struct {
+    char text[7];
+    uint8_t len;
+} KrInstead;
+
+#if defined(KR_UTF8_FAST)
+/* It copies 16 bytes while it looks at them, and then goes through all that it has found there. To look again after each one
+ * would take up to five times as long. */
+KR_UTF8_CODE KR_NOINLINE static void kr_text_add_replaced(KrStr* b, KrStrView s, const uint8_t* from, const KrInstead* with) {
+    typedef uint64_t Both __attribute__((vector_size(16)));
+    const size_t more = 24u; /* so many bytes can be written too much */
+    KrBytes16 table = kr_utf8_load(from);
+    const uint8_t* y = s.ptr;
+    const uint8_t* end = y + s.len;
+    size_t left = s.len;
+    kr_text_reserve(b, left + left / 8u + more);
+    uint8_t* at = b->ptr + b->len;
+    int plain = 0; /* so many blocks had nothing */
+    while (left > 0) {
+        size_t step = left < 16u ? left : 16u;
+        KrBytes16 bytes;
+        if (left >= 16u) {
+            bytes = kr_utf8_load(y);
+        } else {
+            uint64_t first = left >= 8u ? kr_text_8(y) : kr_text_last(end, s.len, left);
+            uint64_t last = left > 8u ? kr_text_last(end, s.len, left - 8u) : 0;
+            bytes = (KrBytes16)(Both){first, last};
+        }
+        memcpy(at, &bytes, 16);
+        uint64_t marks = kr_text_marks((KrSixteen)kr_text_one_of(bytes, table));
+        if (left < 16u) marks &= ((uint64_t)1 << (left << KR_TEXT_SHIFT)) - 1u; /* what stands behind the text doesn't count */
+        if (marks != 0) {
+            size_t len = (size_t)(at - b->ptr);
+            if (KR_UNLIKELY(b->cap - len < 16u * 5u + left + more)) {
+                size_t extra = 0;
+                for (uint64_t m = marks; m != 0; m &= m - 1u) extra += 5u;
+                if (b->cap - len < extra + left + more) {
+                    b->len = len;
+                    kr_text_reserve(b, extra + left + more);
+                    at = b->ptr + len;
+                }
+            }
+            /* The pieces are copied with 16 bytes too, so near the end they come from here. */
+            uint8_t near[48];
+            const uint8_t* p = y;
+            if (left < 32u) {
+                memcpy(near, &bytes, 16);
+                if (left > 16u) memcpy(near + left - 16u, end - 16, 16);
+                p = near;
+            }
+            size_t done = 0;
+            do {
+                size_t n = (size_t)__builtin_ctzll(marks) >> KR_TEXT_SHIFT;
+                const KrInstead* now = &with[p[n] & 15u];
+                memcpy(at, p + done, 16);
+                at += n - done;
+                memcpy(at, now, 8);
+                at += now->len;
+                done = n + 1u;
+                marks &= marks - 1u;
+            } while (marks != 0);
+            memcpy(at, p + done, 16);
+            at -= done;
+        }
+        at += step;
+        y += step;
+        left -= step;
+        plain = marks == 0 ? plain + 1 : 0;
+        if (plain != 4) continue;
+        /* Nothing is near, so it looks at 64 bytes in one round. */
+        for (; left >= 64u; y += 64, at += 64, left -= 64u) {
+            KrBytes16 marked = {0};
+            memcpy(at, y, 64);
+            for (size_t k = 0; k < 64u; k += 16u) marked |= kr_text_one_of(kr_utf8_load(y + k), table);
+            if (!kr_utf8_none(marked)) break;
+        }
+    }
+    b->len = (size_t)(at - b->ptr);
+}
+#endif
+
+/* `fast` is false for processors without the instruction, and in the test. */
+KR_UNUSED static void kr_text_add_html_by(KrStr* b, KrStrView s, bool fast) {
+    /* The bytes stand at the place of their lower half, as for `kr_text_next_of`, and what comes instead at the same place. */
+    static const uint8_t table[16] = {[2] = '"', [6] = '&', [7] = '\'', [12] = '<', [14] = '>'};
+    static const KrInstead with[16] = {
+        [0] = {"\xEF\xBF\xBD", 3}, /* U+FFFD, because HTML can't have a zero byte */
+        [2] = {"&quot;", 6},
+        [6] = {"&amp;", 5},
+        [7] = {"&#39;", 5},
+        [12] = {"&lt;", 4},
+        [14] = {"&gt;", 4},
+    };
+    if (s.len == 0) return;
+#if defined(KR_UTF8_FAST)
+    if (fast) {
+        kr_text_add_replaced(b, s, table, with);
+        return;
+    }
+#endif
+    (void)fast;
+    for (size_t start = 0;;) {
+        size_t i = kr_text_next_of_simple(s, start, table);
+        kr_text_add(b, (KrStrView){s.ptr + start, i - start});
+        if (i == s.len) return;
+        const KrInstead* now = &with[s.ptr[i] & 15u];
+        kr_text_add(b, (KrStrView){(const uint8_t*)now->text, now->len});
+        start = i + 1u;
+    }
+}
+
+/* Adds a text so that HTML shows it as it is. The same as `add_escaped` in stdlib/markdown/text.kr. */
+KR_UNUSED static void kr_text_add_html(KrStr* b, KrStrView s) {
+#if defined(KR_UTF8_FAST)
+    kr_text_add_html_by(b, s, kr_utf8_can());
+#else
+    kr_text_add_html_by(b, s, false);
+#endif
+}
+
 /* ---- Values at the end of a text ----
  *
  * If there is room for the longest one, the value is written into its place at once. Otherwise the text would

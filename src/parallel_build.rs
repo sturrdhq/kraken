@@ -1274,6 +1274,7 @@ KR_CALM extern KrStrView kr_rt_strview_trim_wide(KrStrView s);
 KR_CALM extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
 KR_CALM extern size_t kr_rt_text_plain_end(KrStrView s, size_t start);
 KR_CALM extern size_t kr_rt_text_next_of(KrStrView s, size_t start, const void* table);
+KR_CALM extern void kr_rt_text_add_html(KrStr* b, KrStrView s);
 KR_CALM extern void kr_rt_text_add_quoted(KrStr* b, KrStrView s);
 KR_CALM extern bool kr_rt_split_next(KrSplit* it, KrStrView* part);
 KR_CALM extern bool kr_rt_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part);
@@ -1395,6 +1396,7 @@ KR_INLINE void kr_short_free(void* ptr, size_t size) {
 #define kr_text_find kr_rt_text_find
 #define kr_text_plain_end kr_rt_text_plain_end
 #define kr_text_next_of kr_rt_text_next_of
+#define kr_text_add_html kr_rt_text_add_html
 #define kr_text_add_quoted kr_rt_text_add_quoted
 #define kr_split_next kr_rt_split_next
 #define kr_split_part kr_rt_split_part
@@ -1910,6 +1912,7 @@ KrStrView kr_rt_strview_trim_wide(KrStrView s) { return kr_strview_trim_wide(s);
 size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from) { return kr_text_find(s, needle, from); }
 size_t kr_rt_text_plain_end(KrStrView s, size_t start) { return kr_text_plain_end(s, start); }
 size_t kr_rt_text_next_of(KrStrView s, size_t start, const void* table) { return kr_text_next_of(s, start, table); }
+void kr_rt_text_add_html(KrStr* b, KrStrView s) { kr_text_add_html(b, s); }
 void kr_rt_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted(b, s); }
 bool kr_rt_split_next(KrSplit* it, KrStrView* part) { return kr_split_next(it, part); }
 bool kr_rt_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part) { return kr_split_part(s, separator, at, part); }

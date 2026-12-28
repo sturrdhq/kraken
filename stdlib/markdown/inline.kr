@@ -168,17 +168,17 @@ struct Inline {
             if last < self.at { return none }
         }
         let mut end = self.at
-        let mut seen = 0u8
+        let mut changes = false
         while end < self.text.len() {
             let byte = self.text.byte(end) else 0u8
-            seen |= ESCAPED[byte] | (byte == 10u8) as u8
+            if ESCAPES[byte & 15] == byte || byte == 10u8 { changes = true }
             if byte as char != '`' {
                 end += 1
                 continue
             }
             let found = count(self.text, end, '`')
             if found == size {
-                if seen != 0 { *is_safe = false }
+                if changes { *is_safe = false }
                 return end
             }
             end += found

@@ -13440,6 +13440,7 @@ fn in_text_h(template: &str) -> Option<&'static str> {
         "std/json::plain_end" => "return kr_text_plain_end",
         "std/json::write_text" => "kr_text_add_quoted",
         "std/markdown::next_of" => "return kr_text_next_of",
+        "std/markdown::add_escaped" => "kr_text_add_html",
         _ => return None,
     })
 }

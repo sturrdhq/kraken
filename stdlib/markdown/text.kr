@@ -8,37 +8,23 @@ pub fn escape_html(text: &str) -> str {
     return out
 }
 
-// For each byte: 0 if HTML shows it as it is, or else its place in `SAFE`.
-const ESCAPED: [u8; 256] = [
-    6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 4, 0, 0, 0, 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 3, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-]
-
-// What to write for a byte. HTML can't have a zero byte.
-const SAFE: [&str; 7] = ["", "&amp;", "&lt;", "&gt;", "&quot;", "&#39;", "\u{fffd}"]
-
-// The bytes with a place in `SAFE`, for `next_of`.
+// The bytes that HTML doesn't show as they are, for `next_of`. It can't have a zero byte.
 const ESCAPES: [u8; 16] = [0, 0, 0x22, 0, 0, 0, 0x26, 0x27, 0, 0, 0, 0, 0x3c, 0, 0x3e, 0]
 
+// What to write for them, at the same places.
+const SAFE: [&str; 16] = [
+    "\u{fffd}", "", "&quot;", "", "", "", "&amp;", "&#39;", "", "", "", "", "&lt;", "", "&gt;", "",
+]
+
+/// Adds a text so that HTML shows it as it is. The C code of the compiler takes the place of this body. It copies 16 bytes
+/// while it looks at them.
 fn add_escaped(out: &mut str, text: &str) {
     let mut start = 0usize
     while true {
         let i = next_of(text, start, &ESCAPES)
         out.push_str(text[start..i])
-        start = i
-        // Often one directly follows another, as in `">`.
-        while true {
-            let place = ESCAPED[(text.byte(start) else { return })]
-            if place == 0 { break }
-            out.push_str(SAFE[place])
-            start += 1
-        }
+        out.push_str(SAFE[(text.byte(i) else { return }) & 15])
+        start = i + 1
     }
 }
 
