@@ -241,7 +241,9 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static _Noreturn void kr_fatal(const char*
 typedef struct KrAt {
     const char* file;
     unsigned line;
-    unsigned col;
+    unsigned col : 30;
+    /* Which numbers of the check can be negative: 1 for the index or the start of a part, 2 for the end of a part. */
+    unsigned below : 2;
 } KrAt;
 
 /* Crashes with a message about a failed check. `at` can be NULL. */
@@ -250,7 +252,7 @@ typedef struct KrAt {
     if (KR_C_PRINTED) fflush(stdout); \
     flockfile(stderr); \
     if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
-    else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (at)->col); \
+    else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (unsigned)(at)->col); \
     kr_calls_show((at) != NULL); \
     funlockfile(stderr); \
     kr_show_cut(); \
@@ -261,18 +263,28 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_at(const
     KR_PANIC_SHOW(at, "%s", msg);
 }
 
+/* `n` came from a number that can be negative, if `is_signed`. Then this makes it positive, and returns the sign to show. */
+KR_UNUSED static inline const char* kr_sign(size_t* n, bool is_signed) {
+    if (!is_signed || *n <= SIZE_MAX / 2u) return "";
+    *n = 0u - *n;
+    return "-";
+}
+#define KR_BELOW(at, which) ((at) != NULL && ((at)->below & (which)) != 0u)
+
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_oob(size_t idx, size_t len, const KrAt* at) {
-    KR_PANIC_SHOW(at, "list index out of bounds: index %zu, len %zu", idx, len);
+    const char* sign = kr_sign(&idx, KR_BELOW(at, 1u));
+    KR_PANIC_SHOW(at, "list index out of bounds: index %s%zu, len %zu", sign, idx, len);
 }
 
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_array_oob(size_t idx, size_t len, const KrAt* at) {
-    KR_PANIC_SHOW(at, "array index out of bounds: index %zu, len %zu", idx, len);
+    const char* sign = kr_sign(&idx, KR_BELOW(at, 1u));
+    KR_PANIC_SHOW(at, "array index out of bounds: index %s%zu, len %zu", sign, idx, len);
 }
 
 /* `bytes` bytes from `idx` on are too many. `below` says that `idx` was a number that can be negative. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_bytes(const char* of, size_t bytes, size_t idx, bool below, size_t len, const KrAt* at) {
-    below = below && idx > SIZE_MAX / 2u;
-    KR_PANIC_SHOW(at, "%s index out of bounds: %zu bytes at index %s%zu, len %zu", of, bytes, below ? "-" : "", below ? 0u - idx : idx, len);
+    const char* sign = kr_sign(&idx, below);
+    KR_PANIC_SHOW(at, "%s index out of bounds: %zu bytes at index %s%zu, len %zu", of, bytes, sign, idx, len);
 }
 
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_room(size_t more, const char* one, const char* many, const KrAt* at) {
@@ -306,7 +318,10 @@ KR_UNUSED KR_NOINLINE static size_t kr_room(size_t len, size_t cap, size_t more,
 }
 
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {
-    KR_PANIC_SHOW(at, "list part out of bounds: %zu..%zu, len %zu", from, to, len);
+    if (from <= len && to <= len) KR_PANIC_SHOW(at, "list part starts at %zu, but ends at %zu", from, to);
+    const char* sign_from = kr_sign(&from, KR_BELOW(at, 1u));
+    const char* sign_to = kr_sign(&to, KR_BELOW(at, 2u));
+    KR_PANIC_SHOW(at, "list part out of bounds: %s%zu..%s%zu, len %zu", sign_from, from, sign_to, to, len);
 }
 
 #if defined(KR_TASKS)
@@ -1757,10 +1772,27 @@ KR_UNUSED static inline KrOpt_strview kr_strview_slice_opt(KrStrView s, size_t s
     return out;
 }
 
+/* `from..to` isn't a part of the text `s`: it's too long, it's the wrong way round, or it cuts a character in two. */
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_text_part(KrStrView s, size_t from, size_t to, const KrAt* at) {
+    if (from > s.len || to > s.len) {
+        const char* sign_from = kr_sign(&from, KR_BELOW(at, 1u));
+        const char* sign_to = kr_sign(&to, KR_BELOW(at, 2u));
+        KR_PANIC_SHOW(at, "text part out of bounds: %s%zu..%s%zu, len %zu", sign_from, from, sign_to, to, s.len);
+    }
+    if (from > to) KR_PANIC_SHOW(at, "text part starts at %zu, but ends at %zu", from, to);
+    bool is_start = !kr_is_utf8_boundary(s.ptr, s.len, from);
+    size_t first = is_start ? from : to;
+    size_t end = first;
+    while (!kr_is_utf8_boundary(s.ptr, s.len, first)) first--;
+    while (!kr_is_utf8_boundary(s.ptr, s.len, end)) end++;
+    KR_PANIC_SHOW(at, "text part %zu..%zu %s in the middle of `%.*s` (bytes %zu..%zu)", from, to, is_start ? "starts" : "ends",
+        (int)(end - first), (const char*)s.ptr + first, first, end);
+}
+
 KR_UNUSED static inline KrStrView kr_strview_slice_checked(KrStrView s, size_t start, size_t end, const KrAt* at) {
     KrOpt_strview o = kr_strview_slice_opt(s, start, end);
     if (o.val.len == SIZE_MAX) {
-        kr_panic_at("string slice out of bounds or not on UTF-8 character boundary", at);
+        kr_panic_text_part(s, start, end, at);
     }
     return o.val;
 }
@@ -3041,7 +3073,9 @@ pub const KR_AT_TYPE: &str = "\
 typedef struct KrAt {
     const char* file;
     unsigned line;
-    unsigned col;
+    unsigned col : 30;
+    /* Which numbers of the check can be negative: 1 for the index or the start of a part, 2 for the end of a part. */
+    unsigned below : 2;
 } KrAt;
 ";
 

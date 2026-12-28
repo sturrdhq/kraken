@@ -8,6 +8,11 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Easier to write
+
+- **A program that stops says more clearly why.** `xs[i]` with an `i` of -1 now says `index -1` and not `index 18446744073709551615`. A part of a text says whether it is out of bounds, the wrong way round, or cuts a character in two, with its numbers: "text part 0..2 ends in the middle of `é` (bytes 1..3)". `xs[2..1]` says that it starts at 2, but ends at 1. And `assert(a > 3)` shows its condition: `assertion failed: a > 3`. A program that runs without a mistake does nothing more than before.
+- **`kraken lint` finds a function that always calls itself**, as in `fn len(&self) -> usize { return self.len() }`. Such a function never returns, and a release build could run forever without a word.
+
 ### Faster
 
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.

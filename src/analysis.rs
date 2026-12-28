@@ -1848,6 +1848,8 @@ pub struct Analysis {
     /// Each call of a function from the program, and where its name is written. There is no name when a
     /// loop calls `next` or `==` calls `equals`. Then it's what the loop goes over, or the comparison.
     pub called: Vec<(SymbolId, Span)>,
+    /// Each call of `os.exit`, which ends the program.
+    pub exits: Vec<Span>,
     /// The function that a variable stands for, if it can't be another one.
     pub held: HashMap<SymbolId, SymbolId>,
     /// For each call of something generic, by where its name starts: what its type parameters are.
@@ -1951,6 +1953,7 @@ impl Analysis {
             unresolved_args: walker.unresolved_args,
             loops: walker.loops,
             called: walker.called,
+            exits: walker.exits,
             held: walker.held,
             filled: walker.filled,
             taken_over: walker.taken_over,
@@ -2805,6 +2808,7 @@ struct Walker {
     unresolved_args: Vec<(SymbolId, Ident)>,
     loops: Vec<(Option<SymbolId>, Span)>,
     called: Vec<(SymbolId, Span)>,
+    exits: Vec<Span>,
     held: HashMap<SymbolId, SymbolId>,
     /// Names that can't be left out, because something is written after them or in place of them.
     needed: HashSet<SymbolId>,
@@ -5444,6 +5448,7 @@ impl Walker {
                 }
                 if self.is_exit(callee) {
                     self.function.ends.push(expr.span);
+                    self.exits.push(expr.span);
                 }
                 ty
             }
