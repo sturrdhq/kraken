@@ -9,6 +9,8 @@ use crate::ast::{Node, in_block};
 /// Where a variable gets its value from, if that is a part of something else.
 pub(super) struct TakenFrom<'a> {
     pub(super) value: &'a Expr,
+    /// Whether there is a `&` after the variable at its front, as in `held.users` with `users: &[User]`.
+    pub(super) reads: bool,
     /// Everything that can use the variable.
     pub(super) body: &'a Block,
     pub(super) origin: Origin<'a>,
@@ -196,11 +198,29 @@ impl FnChecker<'_> {
             Wanted::Return(_) => ("give back", format!("make the result a `{ty}` if whoever calls has to change {name} itself")),
             _ => ("write", format!("use the type `{ty}` here to change {name} itself")),
         };
-        let start = format!("the type `{expected}` is a value of its own, and `&mut` points at {name} itself");
+        let start = format!("`{expected}` is a value of its own, and `&mut` points at {name} itself");
         match copy {
             Some(copy) => format!("{start}. For a copy, {gives} {copy}, or {original}"),
             None => format!("{start}. So {original}"),
         }
+    }
+
+    /// Whether there is a `&` between the variable at the front of `value` and the value. `ty` is the type of `value`.
+    pub(super) fn has_read_inside(&self, value: &Expr, ty: Option<&Type>, place: Option<&PlaceInfo>) -> bool {
+        let is_read = |ty: &Type| matches!(ty, Type::Ref { mutable: false, .. });
+        let is_last = ty.is_some_and(is_read) && value.behind_ref().is_none() && !matches!(value.kind, ExprKind::Ident(_));
+        let root = simple_root(value).and_then(|name| self.lookup_var(name));
+        is_last || (place.is_some_and(|place| place.through_immutable_ref) && !root.is_some_and(|id| is_read(&self.vars[id].ty)))
+    }
+
+    /// Whether the variable `id` is a `&` that no `&mut` in a loop, an `if let` or a `when` can replace.
+    fn is_from_read(&self, id: VarId) -> bool {
+        if !matches!(self.vars[id].ty, Type::Ref { mutable: false, .. }) {
+            return false;
+        }
+        let Some(TakenFrom { value, reads, .. }) = self.taken_from.get(&self.vars[id].decl_span) else { return true };
+        let root = simple_root(value.behind_ref().unwrap_or(value)).and_then(|name| self.lookup_var(name));
+        *reads || root.is_none_or(|root| root == id || self.is_from_read(root))
     }
 
     /// How to change what a loop, an `if let` or a `when` takes the variable `id` from, with `value` as a pointer into it, or
@@ -208,7 +228,7 @@ impl FnChecker<'_> {
     pub(super) fn needs_source(&self, id: VarId, value: &Expr, is_target: bool) -> Option<(String, Edits)> {
         let var = &self.vars[id];
         let name = &var.name;
-        let TakenFrom { value: whole, body, origin } = self.taken_from.get(&var.decl_span)?;
+        let TakenFrom { value: whole, reads, body, origin } = self.taken_from.get(&var.decl_span)?;
         let from = whole.behind_ref().unwrap_or(whole);
         let text = from.text_before_dot()?;
         let root = self.lookup_var(simple_root(from)?).filter(|root| *root != id)?;
@@ -216,10 +236,15 @@ impl FnChecker<'_> {
         let is_all = matches!(from.kind, ExprKind::Ident(_));
         let is_own = !matches!(var.ty, Type::Ref { .. });
         let own = if is_own { format!(". To change only a copy, write `let mut {name} = {name}` first") } else { String::new() };
-        if matches!(source.ty, Type::Ref { mutable: false, .. }) {
-            let help = format!("`{name}` comes from `{text}`, and `{}` is a `{}`, so nothing in it can be changed{own}", source.name, source.ty);
+        if *reads || self.is_from_read(root) {
+            let help = format!("`{name}` comes from `{text}`, and a `&` can only be read, so nothing in it can be changed{own}");
             return Some((help, Vec::new()));
         }
+        // In a loop in a loop, the outer one has to change too.
+        let outer = match source.ty {
+            Type::Ref { mutable: false, .. } => Some(self.needs_source(root, whole, false)?),
+            _ => None,
+        };
         // A loop or a `when` over a `&mut` needs no other sign.
         let sign = match is_all && matches!(source.ty, Type::Ref { .. }) {
             true if matches!(origin, Origin::IfLet) => "&mut *",
@@ -243,8 +268,12 @@ impl FnChecker<'_> {
             };
             return Some((format!("to change {what} `{text}`, take `{}: {ty}`{how}{own}", source.name), Vec::new()));
         }
-        let mut help = format!("to change {what} `{text}`, {how}");
-        let mut change = Vec::new();
+        let (mut help, mut change) = match &outer {
+            Some((help, change)) if sign.is_empty() => (help.clone(), change.clone()),
+            Some((help, change)) => (format!("{help}, and {how}"), change.clone()),
+            None => (format!("to change {what} `{text}`, {how}"), Vec::new()),
+        };
+        let is_outer_sure = outer.is_none() || !change.is_empty();
         if !source.is_mut && !matches!(source.ty, Type::Ref { .. }) {
             if !self.first_values.contains_key(&source.decl_span) {
                 return None;
@@ -259,17 +288,20 @@ impl FnChecker<'_> {
                 others += usize::from(*used == source.name);
             }
         });
-        let is_sure = uses == 1 && others == 0 && !matches!(origin, Origin::When) && self.env.is_empty();
+        let is_sure = is_outer_sure && uses == 1 && others == 0 && !matches!(origin, Origin::When) && self.env.is_empty();
         if !is_sure || self.is_only_read_here(root) || whole.span.is_hidden() || value.span.is_hidden() {
             let ty = Type::make_ref(true, var.ty.behind_pointers().clone());
             let is_plain = self.registry.is_auto_copy(var.ty.behind_pointers());
             let read = if is_plain { format!(", and `*{name}` is its value") } else { String::new() };
             return Some((format!("{help}. Then `{name}` is a `{ty}`{read}{own}"), Vec::new()));
         }
-        change.extend(match whole.behind_ref() {
-            Some(from) => with_sign(whole.span, from, sign),
-            None => in_front(whole, sign),
-        });
+        // The outer one has already made a `&mut` of everything but an `if let row`.
+        if outer.is_none() || sign == "&mut *" {
+            change.extend(match whole.behind_ref() {
+                Some(from) => with_sign(whole.span, from, sign),
+                None => in_front(whole, sign),
+            });
+        }
         match (value.behind_ref(), &value.behind_ref().unwrap_or(value).kind) {
             _ if is_target => change.extend(in_front(value, "*")),
             (None, ExprKind::Ident(_)) => {}

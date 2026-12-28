@@ -1706,6 +1706,71 @@ fn main() {
 //>    |                               ^^^^ used here
 //>    = help: borrow it with `&best`, or copy it with `best.copy()`
 
+=== a loop in a loop
+struct User { name: str, age: int }
+
+struct Team { users: [User], best: User? }
+
+enum Shape { Dot, Circle(r: int) }
+
+fn grow(n: &mut int) { *n += 1 }
+
+fn older(user: &mut User) { user.age += 1 }
+
+fn main() {
+    let mut grid = [[1, 2], [3]]
+    for row in grid { for x in row { grow(x) } }
+    let mut teams = [Team(users: [User(name: "ada", age: 1)], best: none)]
+    for team in teams { for user in team.users { older(user) } }
+    for team in teams { if let user = team.best { older(user) } }
+    let mut all: [User?] = [none]
+    for one in all { if let user = one { older(user) } }
+    print(grid, teams, all)
+}
+//> error: type mismatch: expected `&mut int`, found `int`
+//>   --> main.kr:13:43
+//>    |
+//>  7 | fn grow(n: &mut int) { *n += 1 }
+//>    |         ----------- parameter takes `&mut int`
+//> ...
+//> 13 |     for row in grid { for x in row { grow(x) } }
+//>    |                                           ^ expected `&mut int`, found `int`
+//>    = help: to change the values in `grid`, loop with `for row in &mut grid`:
+//>                for row in &mut grid { for x in row { grow(x) } }
+//>
+//> error: type mismatch: expected `&mut User`, found `&User`
+//>   --> main.kr:15:56
+//>    |
+//>  9 | fn older(user: &mut User) { user.age += 1 }
+//>    |          --------------- parameter takes `&mut User`
+//> ...
+//> 15 |     for team in teams { for user in team.users { older(user) } }
+//>    |                                                        ^^^^ expected `&mut User`, found `&User`
+//>    = help: to change the values in `teams`, loop with `for team in &mut teams`, and loop with `for user in &mut team.users`:
+//>                for team in &mut teams { for user in &mut team.users { older(user) } }
+//>
+//> error: type mismatch: expected `&mut User`, found `&User`
+//>   --> main.kr:16:57
+//>    |
+//>  9 | fn older(user: &mut User) { user.age += 1 }
+//>    |          --------------- parameter takes `&mut User`
+//> ...
+//> 16 |     for team in teams { if let user = team.best { older(user) } }
+//>    |                                                         ^^^^ expected `&mut User`, found `&User`
+//>    = help: to change the values in `teams`, loop with `for team in &mut teams`, and write `if let user = &mut team.best`:
+//>                for team in &mut teams { if let user = &mut team.best { older(user) } }
+//>
+//> error: type mismatch: expected `&mut User`, found `&User`
+//>   --> main.kr:18:48
+//>    |
+//>  9 | fn older(user: &mut User) { user.age += 1 }
+//>    |          --------------- parameter takes `&mut User`
+//> ...
+//> 18 |     for one in all { if let user = one { older(user) } }
+//>    |                                                ^^^^ expected `&mut User`, found `&User`
+//>    = help: to change the values in `all`, loop with `for one in &mut all`, and write `if let user = &mut *one`:
+//>                for one in &mut all { if let user = &mut *one { older(user) } }
+
 === a value of a loop that is used again
 fn grow(n: &mut int) { *n += 1 }
 
@@ -1872,21 +1937,21 @@ fn main() {
 //>   |                              ----          ^^^^^^^^^^^^^^^^^^ expected `User`, found `&mut User`
 //>   |                              |
 //>   |                              return type is `User`
-//>   = help: the type `User` is a value of its own, and `&mut` points at `team.users[0]` itself. For a copy, give back `team.users[0].copy()`, or make the result a `&mut User` if whoever calls has to change `team.users[0]` itself
+//>   = help: `User` is a value of its own, and `&mut` points at `team.users[0]` itself. For a copy, give back `team.users[0].copy()`, or make the result a `&mut User` if whoever calls has to change `team.users[0]` itself
 //>
 //> error: type mismatch: expected `User`, found `&mut User`
 //>  --> main.kr:9:26
 //>   |
 //> 9 |     let mut lead: User = &mut team.lead
 //>   |                          ^^^^^^^^^^^^^^
-//>   = help: the type `User` is a value of its own, and `&mut` points at `team.lead` itself. For a copy, write `team.lead.copy()`, or use the type `&mut User` here to change `team.lead` itself
+//>   = help: `User` is a value of its own, and `&mut` points at `team.lead` itself. For a copy, write `team.lead.copy()`, or use the type `&mut User` here to change `team.lead` itself
 //>
 //> error: type mismatch: expected `int`, found `&mut int`
 //>   --> main.kr:11:24
 //>    |
 //> 11 |     let mut age: int = &mut team.lead.age
 //>    |                        ^^^^^^^^^^^^^^^^^^
-//>    = help: the type `int` is a value of its own, and `&mut` points at `team.lead.age` itself. For a copy, write `team.lead.age`, or use the type `&mut int` here to change `team.lead.age` itself
+//>    = help: `int` is a value of its own, and `&mut` points at `team.lead.age` itself. For a copy, write `team.lead.age`, or use the type `&mut int` here to change `team.lead.age` itself
 //>
 //> error: cannot borrow `team` more than once in the same call when one borrow is `&mut`
 //>   --> main.kr:13:23
