@@ -4883,6 +4883,10 @@ impl Walker {
             Some(StmtKind::Expr {
                 expr,
                 has_semi: false,
+            }) if self.can_end_without_value(expr) => (Ty::Void, 0),
+            Some(StmtKind::Expr {
+                expr,
+                has_semi: false,
             }) => (self.type_of_value(expr), 0),
             _ => (Ty::Void, 0),
         };
@@ -4901,6 +4905,29 @@ impl Walker {
             results: vec![("->", gives, String::new())],
             is_closure: false,
         })
+    }
+
+    /// True if a way through this has no value, as in `load() else err { print(err) }` or `if ok { 1 } else { print(2) }`. At the
+    /// end of a closure, that is a statement, and the closure gives nothing.
+    fn can_end_without_value(&self, last: &Expr) -> bool {
+        let has_none = |block: &Block| match block.stmts.last().map(|stmt| &stmt.kind) {
+            _ if block_exits(block, &self.function.ends) => false,
+            Some(StmtKind::Expr { expr, has_semi: false }) => self.type_of_value(expr) == Ty::Void,
+            _ => true,
+        };
+        match &last.kind {
+            ExprKind::ElseBlock { block, .. } => has_none(block),
+            ExprKind::If { then_branch, else_branch, .. } => {
+                has_none(then_branch)
+                    || match else_branch.as_deref() {
+                        Some(ElseBranch::If(nested)) => self.can_end_without_value(nested),
+                        Some(ElseBranch::Block(block)) => has_none(block),
+                        None => true,
+                    }
+            }
+            ExprKind::When { arms, .. } => arms.iter().any(|arm| has_none(&arm.body)),
+            _ => false,
+        }
     }
 
     fn report_slices(&mut self) {
@@ -5219,14 +5246,16 @@ impl Walker {
                 self.type_expr(ty);
                 self.ty(ty)
             }
-            ExprKind::Range { start, end, .. } => {
-                let start = start.as_ref().map(|start| self.expr(start));
+            ExprKind::Range { start: first, end, .. } => {
+                let start = first.as_ref().map(|start| self.expr(start));
                 let end = end.as_ref().map(|end| match &start {
                     Some(start) => self.expr_like(end, start),
                     None => self.expr(end),
                 });
                 let ty = match (start, end) {
                     (Some(Ty::AnyInt), Some(end)) => end,
+                    // `'a'..end`, where the letter is a `u8`.
+                    (_, Some(end)) if end == Ty::named("u8") && first.as_deref().is_some_and(is_letter) => end,
                     (Some(ty), _) | (None, Some(ty)) => ty,
                     (None, None) => Ty::named("usize"),
                 };
@@ -5412,7 +5441,12 @@ impl Walker {
         let result = std::mem::replace(&mut function.result, known.gives);
         let error = std::mem::replace(&mut function.error, Ty::Unknown);
         let returned = self.returned.replace(Ty::Unknown);
-        let last = self.block(&closure.body, true);
+        let mut last = self.block(&closure.body, true);
+        if let Some(Stmt { kind: StmtKind::Expr { expr, has_semi: false }, .. }) = closure.body.stmts.last()
+            && self.can_end_without_value(expr)
+        {
+            last = Ty::Void;
+        }
         let given = std::mem::replace(&mut self.returned, returned).unwrap_or(Ty::Unknown);
         let function = &mut self.function;
         (function.returns_value, function.can_fail) = outside;
