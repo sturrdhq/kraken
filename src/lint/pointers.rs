@@ -1,4 +1,4 @@
-//! `==` between two pointers, in a project that was written before Kraken 0.6. There it asked whether both lead to the
+//! `==` between two pointers, in a project that was written before Kraken 0.7. There it asked whether both lead to the
 //! same place in memory, and now it compares the values.
 
 use std::path::Path;
@@ -10,7 +10,7 @@ use crate::manifest;
 use crate::span::Span;
 
 /// The first Kraken where `==` between two pointers compares the values.
-const SINCE: &str = "0.6";
+const SINCE: &str = "0.7";
 
 /// `path` is the open file, whose `kraken.toml` says what it was written for.
 pub fn advice(src: &str, path: &Path, analysis: &Analysis) -> Vec<Lint> {

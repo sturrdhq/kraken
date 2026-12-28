@@ -8,6 +8,24 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Changes that break programs
+
+**`==` between two pointers compares the values**, as in Rust, and no longer the places in memory. So `&a == &b` is true if `a == b` is, with the `equals` of the type if it has one. The same goes for `!=`, for pointers in a list, a struct or a map, for `contains` and `index_of`, and in code for many types. To ask whether two pointers lead to the same place, write `same_place(a, b)`. In an `equals`, `self == other` would call itself, so it is an error that shows the new form.
+Before:
+```kraken
+struct User {
+    id: int
+    fn equals(&self, other: &User) -> bool { return self == other || self.id == other.id }
+}
+```
+Now:
+```kraken
+struct User {
+    id: int
+    fn equals(&self, other: &User) -> bool { return same_place(self, other) || self.id == other.id }
+}
+```
+
 ### New
 
 - **A type can say what counts when it is a key**: with `impl Hashable for User { fn key(&self) -> int { return self.id } }`, two users with the same `id` are the same key of a map or in a `Set`, whatever the other fields are. So a struct with a `float` or a list can be a key too. `key` can give a number, a text, a pointer to a field as in `-> &str`, or a small struct with some of the fields. In generic code, `[T: Hashable]` takes every type that can be a key. `==` stays as it is. A `Set` keeps the value that was there first, and `union` and `intersection` keep the one of the set that they are called on.
@@ -55,22 +73,6 @@ fn two(parser: &mut Parser) -> bool {
 ```
 
 - Changed: for a parameter of the type `&(fn(int) -> int)`, a pointer to a variable that holds a function, a closure needs a name first: `let f = |x: int| x + 1`, and then `call(&f)`. Before, `call(&|x| x + 1)` worked there. The common type `&fn(int) -> int` takes a closure as before, without a `&`.
-
-**`==` between two pointers compares the values**, as in Rust, and no longer the places in memory. So `&a == &b` is true if `a == b` is, with the `equals` of the type if it has one. The same goes for `!=`, for pointers in a list, a struct or a map, for `contains` and `index_of`, and in code for many types. To ask whether two pointers lead to the same place, write `same_place(a, b)`. In an `equals`, `self == other` would call itself, so it is an error that shows the new form.
-Before:
-```kraken
-struct User {
-    id: int
-    fn equals(&self, other: &User) -> bool { return self == other || self.id == other.id }
-}
-```
-Now:
-```kraken
-struct User {
-    id: int
-    fn equals(&self, other: &User) -> bool { return same_place(self, other) || self.id == other.id }
-}
-```
 
 ### Easier to write
 

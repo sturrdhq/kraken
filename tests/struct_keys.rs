@@ -103,7 +103,7 @@ fn main() {
 ";
     let now = code.replace("a == b || !(a != b)", "same_place(a, b) || !(!same_place(a, b))");
     let now = now.replace("&ada == &ada", "same_place(&ada, &ada)");
-    for (needed, want, prints) in [("0.5", &*now, "false true\n"), ("0.6", code, "true true\n"), ("", code, "true true\n")] {
+    for (needed, want, prints) in [("0.6", &*now, "false true\n"), ("0.7", code, "true true\n"), ("", code, "true true\n")] {
         let source = Source::new("older", code);
         let needed = if needed.is_empty() { String::new() } else { format!("kraken = \"{needed}\"\n") };
         let toml = format!("[package]\nname = \"older\"\nversion = \"0.1.0\"\nentry = \"main.kr\"\n{needed}");
@@ -113,7 +113,7 @@ fn main() {
         source.kraken(&["lint", "--fix"]);
         assert_eq!(fs::read_to_string(source.0.join("main.kr")).expect("the program"), want, "{needed}");
         // This compiler can be older than the version that the project names.
-        if needed != "kraken = \"0.6\"\n" {
+        if needed != "kraken = \"0.7\"\n" {
             assert_eq!(text(&source.kraken(&["run"]).stdout), prints);
         }
     }
