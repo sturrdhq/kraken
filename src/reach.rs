@@ -258,7 +258,8 @@ pub fn lists(project: &Project, items: &[Named], c: &Settings) -> Vec<List> {
                 let (from, to) = (project.files[item.file].module, project.files[other].module);
                 project.import_path(from, to).unwrap_or_else(|| project.modules[to].shown().to_string())
             });
-            let through = through.as_deref().unwrap_or(name);
+            // Nobody has to import `std/http` for `T.take_over`.
+            let through = through.as_deref().unwrap_or(if function.is_some() { module_of(name) } else { name });
             kinds.iter().for_each(|&kind| add(part, kind, through, span.start, item.is_test));
         }
     }
