@@ -2535,6 +2535,9 @@ pub static KRAKEN_FS_H: &str = include_str!("runtime/fs.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_OS_H: &str = include_str!("runtime/os.h");
 
+/// `os.output()` and `os.errors()`. Goes after `KRAKEN_SYNC_H`, if the program has that.
+pub static KRAKEN_WRITER_H: &str = include_str!("runtime/writer.h");
+
 /// `std/time`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_CLOCK_H: &str = include_str!("runtime/clock.h");
@@ -2619,6 +2622,7 @@ mod tests {
                 ("sys.h", KRAKEN_SYS_H),
                 ("fs.h", KRAKEN_FS_H),
                 ("os.h", KRAKEN_OS_H),
+                ("writer.h", KRAKEN_WRITER_H),
                 ("clock.h", KRAKEN_CLOCK_H),
                 ("exec.h", KRAKEN_EXEC_H),
                 ("sync.h", KRAKEN_SYNC_H),

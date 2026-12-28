@@ -34,7 +34,7 @@ use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
-    KRAKEN_TEXT_H, KRAKEN_TLS_H,
+    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H,
 };
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
@@ -941,6 +941,11 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/os::")
     }
 
+    /// Whether the program collects output, see `runtime/writer.h`.
+    fn uses_writers(&self) -> bool {
+        self.uses_std_module("std/os::Writer.")
+    }
+
     fn uses_std_clock(&self) -> bool {
         self.uses_std_module("std/clock::") || self.uses_std_module("std/uuid::next_time")
     }
@@ -1201,6 +1206,9 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str(KRAKEN_SYNC_H);
                 self.emit_sync_box_defs();
             }
+            if self.uses_writers() {
+                self.out.push_str(KRAKEN_WRITER_H);
+            }
             if uses_net {
                 self.out.push_str(KRAKEN_NET_H);
             }
@@ -1391,6 +1399,9 @@ impl<'a> CGenerator<'a> {
         }
         if uses_sync {
             self.out.push_str(KRAKEN_SYNC_H);
+        }
+        if self.uses_writers() {
+            self.out.push_str(KRAKEN_WRITER_H);
         }
         if uses_net {
             self.out.push_str(KRAKEN_NET_H);
@@ -11048,6 +11059,22 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 p(0)
             ),
             "std/os::exit" => format!("    kr_os_exit(v{});", p(0)),
+            "std/os::output" | "std/os::errors" => {
+                let fd = if template.ends_with("output") { "STDOUT_FILENO" } else { "STDERR_FILENO" };
+                format!("    return ({ret_ct}){{ .f_raw = (size_t)(uintptr_t)kr_writer_open({fd}) }};")
+            }
+            "std/os::Writer.write_str" => {
+                format!("    kr_writer_add((KrWriter*)(uintptr_t)v{}->f_raw, v{});", p(0), p(1))
+            }
+            "std/os::Writer.write_all" => format!(
+                "    kr_writer_add((KrWriter*)(uintptr_t)v{0}->f_raw, (KrStrView){{ v{1}.data, v{1}.len }});",
+                p(0),
+                p(1)
+            ),
+            "std/os::Writer.flush" => {
+                fallible_unit(&ret_ct, &format!("kr_writer_flush((KrWriter*)(uintptr_t)v{}->f_raw)", p(0)))
+            }
+            "std/os::Writer.close" => format!("    kr_writer_close((KrWriter*)(uintptr_t)v{}.f_raw);", p(0)),
 
             // ---- std/c ----
             "std/c::read_text" => format!(

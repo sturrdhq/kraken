@@ -6,7 +6,7 @@ mod pure {
     include!(concat!(env!("OUT_DIR"), "/stdlib_files.rs"));
 }
 
-static STD_OS_KR: &str = r#"/// Command-line arguments, environment variables, working directory, machine info, standard input, stderr, random bytes, and process exit.
+static STD_OS_KR: &str = r#"/// Command-line arguments, environment variables, working directory, machine info, standard input, collected output, stderr, random bytes, and process exit.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// Returns the command-line arguments passed to this program, starting with the program name.
@@ -107,6 +107,46 @@ pub fn random_bytes(len: usize) -> [u8] {
 
 /// Flushes output and exits the process with `code` (0..255; out-of-range values exit with 255).
 pub fn exit(code: int) {}
+
+/// Returns a writer for standard output that collects what it gets, which is much faster than many calls of `print`.
+/// ```
+/// let mut out = os.output()
+/// for n in 0..400000 { out.write_str(&f"{n}\n") }
+/// ```
+pub fn output() -> Writer {
+    return Writer(raw: 0)
+}
+
+/// Returns a writer for standard error that collects what it gets, see `output`.
+pub fn errors() -> Writer {
+    return Writer(raw: 0)
+}
+
+/// Collects text and bytes, and writes them in large pieces: when it is full, at `flush`, and at the end of its scope.
+///
+/// When it is full, it only writes whole lines, so lines of several tasks don't mix, unless one is longer than 8 KB.
+/// A program that you start in between writes before what is still collected. Call `flush` first to avoid that.
+pub struct Writer {
+    raw: usize
+
+    /// Adds `text`. It can't tell an error, such as a full disk, but the next `flush` does.
+    pub fn write_str(&mut self, text: &str) {}
+
+    /// Adds all bytes of `data`, which don't have to be text. It can't tell an error, but the next `flush` does.
+    pub fn write_all(&mut self, data: &[u8]) {}
+
+    /// Writes what is collected now. Fails with the first error since the writer was made. After an error, nothing more
+    /// is written, and every `flush` fails.
+    pub fn flush(&mut self) fails str {}
+
+    /// Writes what is collected (also runs automatically at end of scope). If that fails, or an earlier write has, and no
+    /// `flush` has told it, there is a message on standard error, and the program doesn't end with exit code 0.
+    pub auto fn close(self) {}
+}
+
+impl Debug for Writer {
+    fn string(&self) -> str { return f"Writer(..)" }
+}
 "#;
 
 static STD_C_KR: &str = r#"/// Texts and bytes for functions that are written in C, which `extern "C"` declares.
