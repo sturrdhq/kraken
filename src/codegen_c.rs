@@ -37,7 +37,7 @@ use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_LETTERS_H, KRAKEN_LETTERS_TABLE_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
-    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc,
+    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc, sixteen_h,
 };
 use crate::span::Span;
 use crate::start_values::{Place, declared_later, written_before_read};
@@ -771,6 +771,8 @@ struct CGenerator<'a> {
     called_again_by_c: HashSet<&'a str>,
     /// The functions that C calls with a closure that C can free while it runs.
     freed_while_it_runs: HashSet<&'a str>,
+    /// The functions that can have a `&` to a value of C. `None` if these can be all.
+    gets_from_c: Option<HashSet<String>>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
@@ -936,6 +938,7 @@ impl<'a> CGenerator<'a> {
             in_unions: registry.structs_in_unions(),
             called_again_by_c: crashes::called_again_by_c(module, registry, &waits_in_c),
             freed_while_it_runs: crashes::freed_while_it_runs(module, registry),
+            gets_from_c: crashes::gets_from_c(module, registry),
             waits_in_c,
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
@@ -1312,6 +1315,7 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str(KRAKEN_COMPRESS_H);
             }
             if uses_bytes {
+                self.out.push_str(sixteen_h());
                 self.out.push_str(KRAKEN_BYTES_H);
             }
             if uses_crypto {
@@ -3446,23 +3450,25 @@ impl<'a> CGenerator<'a> {
              \x20       if (KR_UNLIKELY(l->data[i].len > SIZE_MAX - total)) kr_fatal(\"out of memory\");\n\
              \x20       total += l->data[i].len;\n\
              \x20   }}\n\
+             \x20   /* A short separator is one write of 8 bytes, and the next item covers what is too much. */\n\
+             \x20   uint64_t short_sep = 0;\n\
              \x20   if (l->len > 1u && sep.len > 0) {{\n\
              \x20       size_t seps = l->len - 1u;\n\
              \x20       if (KR_UNLIKELY(seps > (SIZE_MAX - total) / sep.len)) kr_fatal(\"out of memory\");\n\
              \x20       total += seps * sep.len;\n\
+             \x20       if (sep.len <= 8u) short_sep = kr_short_text(sep.ptr, sep.len);\n\
              \x20   }}\n\
              \x20   if (total == 0) return (KrStr){{ NULL, 0, 0 }};\n\
              \x20   uint8_t* buf = (uint8_t*)kr_xmalloc(total);\n\
-             \x20   size_t pos = 0;\n\
+             \x20   uint8_t* to = buf;\n\
+             \x20   uint8_t* end = buf + total;\n\
              \x20   for (size_t i = 0; i < l->len; i++) {{\n\
              \x20       if (i > 0 && sep.len > 0) {{\n\
-             \x20           memcpy(buf + pos, sep.ptr, sep.len);\n\
-             \x20           pos += sep.len;\n\
+             \x20           if (KR_LIKELY(sep.len <= 8u && end - to >= 8)) memcpy(to, &short_sep, 8);\n\
+             \x20           else kr_put_text(to, sep.ptr, sep.len);\n\
+             \x20           to += sep.len;\n\
              \x20       }}\n\
-             \x20       if (l->data[i].len > 0) {{\n\
-             \x20           memcpy(buf + pos, l->data[i].ptr, l->data[i].len);\n\
-             \x20           pos += l->data[i].len;\n\
-             \x20       }}\n\
+             \x20       to = kr_put_text(to, l->data[i].ptr, l->data[i].len);\n\
              \x20   }}\n\
              \x20   return (KrStr){{ buf, total, total }};\n\
              }}\n"
@@ -7108,12 +7114,32 @@ impl<'a> CGenerator<'a> {
         if self.is_given_by_address(ty) { format!("&{value}") } else { value.to_string() }
     }
 
-    /// A parameter of `f` in C. Nobody else has the value behind an address, and the function keeps no pointer to it.
+    /// A parameter of `f` in C. If it is the address of a large value, nobody else has that value, and the function keeps no
+    /// pointer to it.
+    ///
+    /// `static 1` tells clang that everything a `&` points to can be read as long as the function runs, as rustc does with
+    /// `dereferenceable`. So it may read a neighbour in an array before it knows whether the program needs it, and an `if`
+    /// becomes a calculation without a guess: a search on a board of 7 x 6 takes 164 instead of 392 M cycles (Rust: 205),
+    /// together with the settings for loops in `parallel_build::FAST`.
+    ///
+    /// This is true for every `&` of Kraken, because a borrow lasts until the call is over, and nothing else can free or
+    /// change the value until then. A task can't have a `&` from outside, and what a `Mutex` or `Shared` holds isn't in the
+    /// value itself. (Rust leaves it out for an `UnsafeCell`, which is.) It isn't true for what C gives to a function that it
+    /// calls: that can be null, and C can free it before the function is done.
     fn param(&self, f: &IrFunction, id: LocalId, ty: &Type) -> String {
-        if f.is_called_by_c() || !self.is_given_by_address(ty) {
+        if !f.is_called_by_c() && self.is_given_by_address(ty) {
+            return format!("{} KR_ITS_OWN p{id}", self.c_type(ty));
+        }
+        let Type::Ref { mutable, inner } = ty else {
+            return format!("{} v{id}", self.param_type(f, ty));
+        };
+        let is_c_struct = matches!(&**inner, Type::Struct(name) if self.registry.c_structs.contains(name));
+        let is_from_c = is_c_struct || self.gets_from_c.as_ref().is_none_or(|names| names.contains(&f.name));
+        if is_from_c || ty.as_closure().is_some() || is_view(ty) {
             return format!("{} v{id}", self.param_type(f, ty));
         }
-        format!("{} KR_ITS_OWN p{id}", self.c_type(ty))
+        let to = self.c_type(inner);
+        if *mutable { format!("{to} v{id}[restrict static 1]") } else { format!("{to} const v{id}[static 1]") }
     }
 
     /// In the code of `f`, which starts at `start`: makes `v3` stand for the value behind the address `p3`, and `v5` for the
@@ -10307,11 +10333,12 @@ impl<'a> CGenerator<'a> {
                             (IntMathOp::SaturatingMul, false) => format!("({ct}){max_c}"),
                             _ => unreachable!(),
                         };
-                        writeln!(
-                            self.out,
-                            "    {{ {ct} _r = 0; v{dst} = {ovf} ? {clamp} : _r; }}"
-                        )
-                        .unwrap();
+                        if *op == IntMathOp::SaturatingMul && matches!(ty, IntType::I128 | IntType::U128) {
+                            // The empty `__asm__` keeps the jump, see `asks_for_overflow`.
+                            writeln!(self.out, "    {{ {ct} _r = 0; if (KR_UNLIKELY({ovf})) {{ __asm__(\"\"); _r = {clamp}; }} v{dst} = _r; }}").unwrap();
+                        } else {
+                            writeln!(self.out, "    {{ {ct} _r = 0; v{dst} = {ovf} ? {clamp} : _r; }}").unwrap();
+                        }
                     }
                 }
             }
@@ -11247,7 +11274,10 @@ impl<'a> CGenerator<'a> {
                 then_bb,
                 else_bb,
             } => {
-                let c = self.val_expr(*cond);
+                let mut c = self.val_expr(*cond);
+                if asks_for_overflow(bb, *cond) {
+                    c = format!("KR_LIKELY({c})");
+                }
                 let t = self.target_label(*then_bb);
                 let e = self.target_label(*else_bb);
                 if then_bb == else_bb {
@@ -14802,6 +14832,18 @@ fn int_bounds(it: IntType) -> (&'static str, &'static str) {
         IntType::U128 => ("0", "KR_U128_MAX"),
         IntType::Usize => ("0", "SIZE_MAX"),
     }
+}
+
+/// Whether `cond`, at the end of `bb`, says that a `checked_add`, `checked_sub` or `checked_mul` right before had room for its
+/// result. That is nearly always so. If clang knows it, it makes a jump, and the next step of a loop doesn't wait for the
+/// check. Rust does the same.
+fn asks_for_overflow(bb: &IrBlock, cond: LocalId) -> bool {
+    let mut before = bb.insts.iter().rev();
+    let Some(IrInst::IsSome { dst, opt, .. }) = before.next() else { return false };
+    *dst == cond
+        && before.any(|inst| {
+            matches!(inst, IrInst::IntMath { dst, op: IntMathOp::CheckedAdd | IntMathOp::CheckedSub | IntMathOp::CheckedMul, .. } if dst == opt)
+        })
 }
 
 fn int_overflow_call(op: IntMathOp, ty: IntType, left: LocalId, right: LocalId) -> String {
@@ -18516,6 +18558,36 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
                 assert!(c.contains("#define KR_STOP_TIME 1"));
             }
         }
+    }
+
+    /// Base64 and hex take 16 bytes at a time in every program, also in one that is compiled in parts. Without what they need
+    /// for it, they would take one after the other, which gives the same results.
+    #[test]
+    fn a_large_program_has_the_fast_base64_too() {
+        let src = "--- main.kr\nimport \"std/encoding\"\nfn main() {\n print(encoding.encode_base64(\"abc\".bytes()))\n}\n";
+        let (program, registry, errors) = crate::modules::tests::project_in(src).check();
+        assert!(errors.is_empty(), "{errors:?}");
+        let module = ir::lower(&program, &registry);
+        let parts = emit_c_sharded(&module, &registry, false, false, true, "", "");
+        for c in [emit_c(&module, &registry), parts.std_main_shard.expect("has std/encoding")] {
+            let fast = c.find("#define KR_UTF8_FAST 1").expect("the fast way");
+            assert!(fast < c.find("#ifndef KR_STD_BYTES").expect("std/encoding"));
+        }
+    }
+
+    /// See `asks_for_overflow`. Another function that gives a `T?` gets no hint.
+    #[test]
+    fn clang_knows_that_a_checked_result_is_nearly_always_there() {
+        let has_hint = |body: &str| {
+            let src = format!("--- main.kr\nfn some(a: int) -> int? {{ return if a > 3 {{ a }} else {{ none }} }}\nfn main() {{\n let mut a = 5\n for i in 0..9 {{ {body} }}\n print(a)\n}}\n");
+            let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+            assert!(errors.is_empty(), "{errors:?}");
+            emit_c(&ir::lower(&program, &registry), &registry).contains("(bool)(KR_LIKELY(")
+        };
+        for op in ["add", "sub", "mul"] {
+            assert!(has_hint(&format!("a = a.checked_{op}(i) else 7")), "{op}");
+        }
+        assert!(!has_hint("a = some(a + i) else 7"));
     }
 
     /// The state for random numbers is only in programs with `std/random`. With tasks, `kr_random_place` looks it up again
