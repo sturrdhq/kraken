@@ -25,6 +25,8 @@ What comes with the next version. Each branch adds its line here, and the headin
 - Changed: `Response` and `ServerConfig` have a new field each. A program that writes `Response(status: ..)` with all fields has to use `Response.new(status)` and set the others after it, and one that writes `ServerConfig(..)` uses `ServerConfig.standard()`.
 - If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
 - A task that has got something new, such as a request, goes before all tasks that call `sync.yield_now`, and it no longer waits for up to 64 turns if all threads are busy. On one processor of a server with Linux, next to a task that yields every 4 ms, a visitor waits 2 instead of 58 ms.
+- A server on one processor is as fast after every start. Before, about half of the starts on Linux had a third less messages through, because one thread heard everything and gave it to the other: 171,000 instead of 260,000 a second with 50 visitors who ask again at once.
+- If a thread has to sleep while tasks wait for it, they keep their place before those that were ready later.
 
 ## 0.4.1
 
