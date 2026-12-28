@@ -12,6 +12,8 @@ fn hears_late(ms: int) -> int? {
     return net.stopping_ms()
 }
 
+fn ask(_n: int) -> int? { return net.stopping_ms() }
+
 fn signal() fails str {
     let out = try exec.run("/bin/kill", &["-TERM", &f"{os.pid()}"], 10000)
     if out.code != 0 { fail f"kill: {out.stderr}" }
@@ -44,7 +46,7 @@ fn check() fails str {
         let ms = found else { fail "no time in a task" }
         print("in a task:", ms >= second && ms <= since(before))
     }
-    let caught = sync.catch_panic(|| net.stopping_ms()) else { fail "a panic" }
+    let caught = sync.catch_panic(ask, 0) else { fail "a panic" }
     print("inside of catch_panic:", caught.is_some())
 }
 
