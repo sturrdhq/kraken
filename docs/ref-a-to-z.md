@@ -47,6 +47,9 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`.abs`](ref-all-methods.md#abs) |  |
 | [`acos`](std-math.md#acos) | `std/math` · Computes the arccosine of `x` (result in radians). |
 | [`.all`](ref-lists.md#all) | Whether f says yes to every item. |
+| [`Answer`](std-http.md#answer) | `std/http` · What a server has sent back, all of it. |
+| [`Answer.json`](std-http.md#answerjson) | `std/http` · Reads the body as JSON. |
+| [`Answer.text`](std-http.md#answertext) | `std/http` · Returns the body as text. |
 | [`.any`](ref-lists.md#any) | Whether f says yes to at least one item. |
 | [`.append`](ref-lists.md#append) | Moves all items of another list to the end of this one. |
 | [`append_bytes`](std-fs.md#append_bytes) | `std/fs` · Appends raw `data` bytes to the file at `path`, creating it if it does not exist. |
@@ -101,6 +104,31 @@ Every keyword, operator, type, function and method, with a link to where it is e
 
 | Name | What it is |
 | :--- | :--- |
+| [`Call`](std-http.md#call) | `std/http` · A call to a server. |
+| [`Call.any_status`](std-http.md#callany_status) | `std/http` · Returns every answer, also one such as 404 or 500, or a redirect that isn't followed. |
+| [`Call.basic`](std-http.md#callbasic) | `std/http` · Sends a name and a password. |
+| [`Call.bearer`](std-http.md#callbearer) | `std/http` · Sends a token, as most services want their keys: `Authorization: Bearer <token>`. |
+| [`Call.body`](std-http.md#callbody) | `std/http` · Sends these bytes. |
+| [`Call.delete`](std-http.md#calldelete) | `std/http` · . |
+| [`Call.form`](std-http.md#callform) | `std/http` · Adds a field of a form, as a browser sends it. |
+| [`Call.get`](std-http.md#callget) | `std/http` · . |
+| [`Call.head`](std-http.md#callhead) | `std/http` · . |
+| [`Call.header`](std-http.md#callheader) | `std/http` · Sets a header. |
+| [`Call.json`](std-http.md#calljson) | `std/http` · Sends a value as JSON. |
+| [`Call.max_bytes`](std-http.md#callmax_bytes) | `std/http` · How large the body of the answer can be, also after it is unpacked. |
+| [`Call.new`](std-http.md#callnew) | `std/http` · . |
+| [`Call.part`](std-http.md#callpart) | `std/http` · Adds one part to the path: `.part("a/b")` adds `/a%2Fb`. |
+| [`Call.patch`](std-http.md#callpatch) | `std/http` · . |
+| [`Call.post`](std-http.md#callpost) | `std/http` · . |
+| [`Call.put`](std-http.md#callput) | `std/http` · . |
+| [`Call.query`](std-http.md#callquery) | `std/http` · Adds a name and a value after the `?` of the address. |
+| [`Call.read_json`](std-http.md#callread_json) | `std/http` · Sends the call, and reads the answer as JSON. |
+| [`Call.redirects`](std-http.md#callredirects) | `std/http` · Follows at most so many redirects. |
+| [`Call.send`](std-http.md#callsend) | `std/http` · Sends the call, and waits for the whole answer. |
+| [`Call.timeout_ms`](std-http.md#calltimeout_ms) | `std/http` · How long all of it can take, with redirects. |
+| [`Call.trust`](std-http.md#calltrust) | `std/http` · Trusts these certificates, and not those of the system. |
+| [`CallError`](std-http.md#callerror) | `std/http` · Why a call didn't work. |
+| [`CallError.is_status`](std-http.md#callerroris_status) | `std/http` · Whether the server has answered with this status, such as 404. |
 | [`catch_panic`](std-sync.md#catch_panic) | `std/sync` · Runs a function and returns its result, or `none` if it had a panic, such as for an index that is too large. |
 | [`cbrt`](std-math.md#cbrt) | `std/math` · Computes the cube root of `x`. |
 | [`.ceil`](ref-floats.md#ceil) | The next whole number above, as a float. |
@@ -289,6 +317,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | Name | What it is |
 | :--- | :--- |
 | [`.get`](ref-all-methods.md#get) |  |
+| [`get`](std-http.md#get) | `std/http` · Loads an address, such as `http.get("https://example.com")`. |
 | [`.get_or_insert`](ref-maps.md#get_or_insert) | A &mut to the value of this key. |
 | [`gunzip`](std-compress.md#gunzip) | `std/compress` · Decompresses gzip data (RFC 1952), returning at most `max_bytes` bytes. |
 | [`gzip`](std-compress.md#gzip) | `std/compress` · Compresses `data` into gzip format (RFC 1952) at the default level (`DEFAULT_LEVEL`, 6). |

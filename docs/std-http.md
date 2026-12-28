@@ -234,6 +234,7 @@ Everything in `std/http`:
 | :--- | :--- |
 | [`to_bytes`](#to_bytes) | Returns the bytes of a text. |
 | [`to_text`](#to_text) | Returns the text that these bytes are, or `none` if they aren't valid UTF-8. |
+| [`get`](#get) | Loads an address, such as `http.get("https://example.com")`. |
 | [`parse_form`](#parse_form) | Reads a form that was sent as `multipart/form-data`, which is the way to send files. |
 | [`mime_type`](#mime_type) | Returns what kind of file this is, for the `Content-Type` header. |
 | [`serve`](#serve) | Answers all requests with one function, until the program is asked to stop. |
@@ -241,6 +242,9 @@ Everything in `std/http`:
 | [`parse_query`](#parse_query) | Reads the part of an address after the `?`, or a form that a browser sent as `application/x-www-form-urlencoded`. |
 | [`percent_decode`](#percent_decode) | Replaces each `%` and the two digits after it by the byte that they stand for: `a%20b` becomes `a b`. |
 | [`percent_encode`](#percent_encode) | Makes a text safe for one part of a path, or for a name or value after the `?`: `a b/c` becomes `a%20b%2Fc`. |
+| [`Call`](#call) | A call to a server. |
+| [`Answer`](#answer) | What a server has sent back, all of it. |
+| [`CallError`](#callerror) | Why a call didn't work. |
 | [`Connection`](#connection) | A connection that has left HTTP, such as for WebSockets. |
 | [`SameSite`](#samesite) | Which requests that start on another website get a cookie. |
 | [`Cookie`](#cookie) | A cookie for the browser to keep, see `Response.set_cookie`. |
@@ -282,6 +286,14 @@ fn to_text(bytes: &[u8]) -> str?
 ```
 
 Returns the text that these bytes are, or `none` if they aren't valid UTF-8.
+
+### get
+
+```api
+fn get(address: &str) -> Answer fails CallError
+```
+
+Loads an address, such as `http.get("https://example.com")`. See `Call` for everything else.
 
 ### parse_form
 
@@ -373,6 +385,267 @@ fn percent_encode(text: &str) -> str
 
 Makes a text safe for one part of a path, or for a name or value after the `?`: `a b/c` becomes
 `a%20b%2Fc`.
+
+## Call
+
+```api
+struct Call
+```
+
+A call to a server. It is made first, and then sent:
+
+```api
+let question = Question(text: str("How are you?"))
+let reply: Reply = try Call.post("https://api.example.com/ask")
+    .bearer(&key)
+    .json(&question)
+    .read_json()
+```
+
+- A call ends after 60 seconds, and an answer can have 10 MB. See `timeout_ms` and `max_bytes`.
+- An answer such as 404 or 500 is an error, `CallError.Status`, with the whole answer in it. See `any_status`.
+- `GET` and `HEAD` follow up to 10 redirects. To another server, no headers go along that you have set, apart from
+  `accept`, `accept-language` and `user-agent`.
+- If something is wrong with the address or a header, `send` says so, and nothing is sent.
+
+### Call.new
+
+```api
+fn new(method: Method, address: &str) -> Call
+```
+
+
+
+### Call.get
+
+```api
+fn get(address: &str) -> Call
+```
+
+
+
+### Call.head
+
+```api
+fn head(address: &str) -> Call
+```
+
+
+
+### Call.post
+
+```api
+fn post(address: &str) -> Call
+```
+
+
+
+### Call.put
+
+```api
+fn put(address: &str) -> Call
+```
+
+
+
+### Call.patch
+
+```api
+fn patch(address: &str) -> Call
+```
+
+
+
+### Call.delete
+
+```api
+fn delete(address: &str) -> Call
+```
+
+
+
+### Call.part
+
+```api
+fn part(self, text: &str) -> Call
+```
+
+Adds one part to the path: `.part("a/b")` adds `/a%2Fb`. Use it for every value that isn't your own, such as a
+name that a visitor has typed. Then the value can't lead to another place, as `../admin` could.
+
+### Call.query
+
+```api
+fn query(self, name: &str, value: &str) -> Call
+```
+
+Adds a name and a value after the `?` of the address. Both can have any text in them.
+
+### Call.header
+
+```api
+fn header(self, name: &str, value: &str) -> Call
+```
+
+Sets a header. If there is one with this name already, it is replaced.
+
+### Call.bearer
+
+```api
+fn bearer(self, token: &str) -> Call
+```
+
+Sends a token, as most services want their keys: `Authorization: Bearer <token>`.
+
+### Call.basic
+
+```api
+fn basic(self, user: &str, password: &str) -> Call
+```
+
+Sends a name and a password.
+
+### Call.json
+
+```api
+fn json[T](self, value: &T) -> Call
+```
+
+Sends a value as JSON.
+
+### Call.form
+
+```api
+fn form(self, name: &str, value: &str) -> Call
+```
+
+Adds a field of a form, as a browser sends it. Each field needs its own `form`.
+
+### Call.body
+
+```api
+fn body(self, content_type: &str, content: [u8]) -> Call
+```
+
+Sends these bytes. If you have already set a `content-type` with `header`, that one counts.
+
+### Call.timeout_ms
+
+```api
+fn timeout_ms(self, ms: int) -> Call
+```
+
+How long all of it can take, with redirects. It is 60 seconds if you say nothing, and a negative number means no
+limit.
+
+### Call.max_bytes
+
+```api
+fn max_bytes(self, count: usize) -> Call
+```
+
+How large the body of the answer can be, also after it is unpacked. It is 10 MB if you say nothing.
+
+### Call.trust
+
+```api
+fn trust(self, trust: &Trust) -> Call
+```
+
+Trusts these certificates, and not those of the system. This is for servers of your own.
+
+### Call.redirects
+
+```api
+fn redirects(self, most: int) -> Call
+```
+
+Follows at most so many redirects. One more is the error `CallError.Moved`.
+
+### Call.any_status
+
+```api
+fn any_status(self) -> Call
+```
+
+Returns every answer, also one such as 404 or 500, or a redirect that isn't followed.
+
+### Call.send
+
+```api
+fn send(&self) -> Answer fails CallError
+```
+
+Sends the call, and waits for the whole answer. The same call can be sent again.
+
+### Call.read_json
+
+```api
+fn read_json[T](&self) -> T fails CallError
+```
+
+Sends the call, and reads the answer as JSON.
+
+## Answer
+
+```api
+struct Answer
+```
+
+What a server has sent back, all of it.
+
+| Field | Meaning |
+| :--- | :--- |
+| `status: int` | The number, such as 200. Some services have numbers of their own, such as 529. |
+| `headers: Headers` |  |
+| `body: [u8]` |  |
+| `address: str` | Where it came from, after all redirects. |
+
+### Answer.text
+
+```api
+fn text(&self) -> str
+```
+
+Returns the body as text. Each byte that can't be a part of UTF-8 becomes a `�`.
+
+### Answer.json
+
+```api
+fn json[T](&self) -> T fails CallError
+```
+
+Reads the body as JSON.
+
+## CallError
+
+```api
+enum CallError
+```
+
+Why a call didn't work. With `WrongCall`, `NoSuchHost`, `NotConnected` and `NotTrusted`, the server has not
+received it. So then it is safe to send it again, also if it pays something. With all others it isn't.
+
+| Variant | Meaning |
+| :--- | :--- |
+| `WrongCall(reason: str)` | Something is wrong with the call itself, such as a line end in a header. |
+| `NoSuchHost(host: str)` |  |
+| `NotConnected(host: str, reason: str)` |  |
+| `NotTrusted(host: str, reason: str)` | The certificate of the server isn't good. |
+| `TooSlow(host: str, limit_ms: int)` | It took longer than `timeout_ms`. |
+| `TooLarge(host: str, limit: usize)` | The answer has more than `max_bytes`. |
+| `Broken(host: str, reason: str)` | The connection ended too early, or the answer breaks the rules of HTTP. |
+| `Moved(address: str, reason: str)` | The server sends us to another address, and the call can't just follow. |
+| `Status(Answer)` | The server has answered, but not with a status from 200 to 299. |
+| `NotJson(json.ParseError)` | The answer isn't the JSON that was expected. |
+
+### CallError.is_status
+
+```api
+fn is_status(&self, status: int) -> bool
+```
+
+Whether the server has answered with this status, such as 404.
 
 ## Connection
 
