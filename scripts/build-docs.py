@@ -172,7 +172,7 @@ def terms_of(text: str) -> dict[str, str]:
     """`<!-- -->` isn't Markdown here, so the names that a page explains are in `scripts/docs-terms.txt`."""
     out = {}
     for line in text.splitlines():
-        if line.strip() and not line.startswith(("#", "search ")):
+        if line.strip() and not line.startswith(("#", "search ", "names ", "values ")):
             names, place = line.rsplit(" = ", 1)
             for name in names.split():
                 out[name] = place.strip()
@@ -181,7 +181,7 @@ def terms_of(text: str) -> dict[str, str]:
 
 def words_of(text: str) -> list[list[str]]:
     """Other words for something, for the search: the words and the place."""
-    return [line[7:].rsplit(" -> ", 1) for line in text.splitlines() if line.startswith("search ")]
+    return [line.split(" ", 1)[1].rsplit(" -> ", 1) for line in text.splitlines() if line.startswith(("search ", "names ", "values "))]
 
 
 TYPES = {"ref-text": "Text", "ref-lists": "Lists", "ref-bytes": "Bytes", "ref-maps": "Maps", "ref-optionals": "Optionals",
