@@ -370,6 +370,7 @@ fn when_clang_is_stopped() {
         ("large.kr", &large),
         ("tests.kr", "test \"adds\" { assert(1 + 1 == 2) }\n"),
         ("header/main.kr", "extern \"C\" from \"math.h\" {\n    fn cbrt(x: f64) -> f64\n}\n\nfn main() { print(cbrt(8.0)) }\n"),
+        ("header/wrong.kr", "extern \"C\" from \"math.h\" {\n    fn cbrt(x: f64, y: f64) -> f64\n}\n\nfn main() { print(1) }\n"),
         ("c/main.kr", "fn main() { print(1) }\n"),
         ("c/one.c", "int one(void) { return 1; }\n"),
         ("c/kraken.toml", "[package]\nname = \"n\"\nversion = \"0.1.0\"\nentry = \"main.kr\"\n\n[c]\nsources = [\"one.c\"]\n"),
@@ -400,7 +401,7 @@ fn when_clang_is_stopped() {
         ("", &["run", "app.kr"], "-o"),
         ("", &["build", "app.kr", "--cpu=native"], "/dev/null"),
         ("header", &["build", "main.kr"], "-MD"),
-        ("header", &["build", "main.kr"], "-fsyntax-only"),
+        ("header", &["build", "wrong.kr"], "-fsyntax-only"),
         ("c", &["build"], "one.c"),
     ];
     for (inside, args, only) in others {
