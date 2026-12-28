@@ -693,6 +693,8 @@ KR_UNUSED static int kr_net_wait(int fd, int64_t timeout_ms) {
  * cannot be on the stack of a task: there can be tens of thousands that wait, and each one
  * would keep this memory. So every worker has one. A task does not stop while it uses it. */
 #define KR_NET_PART ((size_t)16384)
+/* Many send 16 KB with a few bytes before them, such as the head of a message. One read takes both. */
+#define KR_NET_MOST (KR_NET_PART + 1024u)
 
 #if defined(__linux__)
 #define KR_NET_FILES ((size_t)0)
@@ -713,7 +715,7 @@ KR_UNUSED static ssize_t kr_net_read_local(int fd, uint8_t* part, size_t most) {
         memset(&m, 0, sizeof(m));
         m.msg_iov = &to;
         m.msg_iovlen = 1;
-        m.msg_control = part + KR_NET_PART;
+        m.msg_control = part + KR_NET_MOST;
         m.msg_controllen = (socklen_t)KR_NET_FILES;
         ssize_t n = recvmsg(fd, &m, 0);
         if (n < 0 && errno == EINTR) continue;
@@ -734,85 +736,98 @@ KR_UNUSED static ssize_t kr_net_read_local(int fd, uint8_t* part, size_t most) {
 }
 #endif
 
-static _Alignas(16) uint8_t kr_net_parts[KR_THREADS_MOST][KR_NET_PART + KR_NET_FILES];
+static _Alignas(16) uint8_t kr_net_parts[KR_THREADS_MOST][KR_NET_MOST + KR_NET_FILES];
 
 /* The first read asks for no more than this, unless the list has room for more. */
 KR_UNUSED static size_t kr_net_part_of(size_t most) {
-    size_t part = KR_NET_PART < KR_SYS_MOST ? KR_NET_PART : KR_SYS_MOST;
+    size_t part = KR_NET_MOST < KR_SYS_MOST ? KR_NET_MOST : KR_SYS_MOST;
     return most < part ? most : part;
 }
 
-/* `to` can be NULL. Then it forgets what it reads. */
-KR_UNUSED static ssize_t kr_net_take_with(int fd, KrStr* to, size_t most, uint8_t* part) {
+/* How many bytes have arrived and wait for the next read, at most `most`. */
+KR_UNUSED static size_t kr_net_arrived(int fd, size_t most) {
+    int n = 0;
+    if (ioctl(fd, FIONREAD, &n) != 0 || n <= 0) return 0;
+    return (size_t)n < most ? (size_t)n : most;
+}
+
+/* `to` can be NULL. Then it forgets what it reads. `more` is how many bytes are wanted after these. If this read gives
+ * all it can, `more` becomes the number of those that have arrived, and the list gets the room for them too. */
+KR_UNUSED static ssize_t kr_net_take_with(int fd, KrStr* to, size_t most, size_t* more, uint8_t* part) {
 #if defined(__linux__)
     ssize_t n = kr_sys_read(fd, part, most);
 #else
     ssize_t n = kr_poll_is_local(fd) ? kr_net_read_local(fd, part, most) : kr_sys_read(fd, part, most);
 #endif
-    if (n > 0 && to != NULL) kr_text_add(to, (KrStrView){part, (size_t)n});
+    if (n <= 0 || to == NULL) return n;
+    if (KR_UNLIKELY(*more > 0 && (size_t)n == most)) {
+        *more = kr_net_arrived(fd, *more);
+        kr_text_reserve(to, (size_t)n + *more + 1u);
+    }
+    kr_text_add(to, (KrStrView){part, (size_t)n});
     return n;
 }
 
 /* For threads that are not workers. */
-KR_UNUSED KR_NOINLINE static ssize_t kr_net_take_alone(int fd, KrStr* to, size_t most) {
-    _Alignas(16) uint8_t part[KR_NET_PART + KR_NET_FILES];
-    return kr_net_take_with(fd, to, most, part);
+KR_UNUSED KR_NOINLINE static ssize_t kr_net_take_alone(int fd, KrStr* to, size_t most, size_t* more) {
+    _Alignas(16) uint8_t part[KR_NET_MOST + KR_NET_FILES];
+    return kr_net_take_with(fd, to, most, more, part);
 }
 
-/* Like `read`, but adds it to `to`. If that is NULL, it forgets what it reads. `most` is at
- * most KR_NET_PART. */
-KR_UNUSED static ssize_t kr_net_take(int fd, KrStr* to, size_t most) {
+/* `kr_net_take_with` with the memory of this worker. `most` is at most KR_NET_MOST. */
+KR_UNUSED static ssize_t kr_net_take_more(int fd, KrStr* to, size_t most, size_t* more) {
     KrWorker* w = kr_worker_here();
-    if (w == NULL) return kr_net_take_alone(fd, to, most);
+    if (w == NULL) return kr_net_take_alone(fd, to, most, more);
     uint8_t* part = kr_net_parts[w - kr_workers];
     kr_order_take(part);
-    ssize_t n = kr_net_take_with(fd, to, most, part);
+    ssize_t n = kr_net_take_with(fd, to, most, more, part);
     kr_order_give(part);
     return n;
 }
 
-/* A read has given all it was asked for, and `most` more bytes are wanted. This takes those that have already arrived.
- * It asks how many there are, so the list grows only with what is there. The other side can't make it larger by only
- * saying that a lot will come. Returns how many it has got, and adds how many it has asked for to `asked`. */
-KR_UNUSED KR_NOINLINE static size_t kr_net_take_rest(int fd, KrStr* to, size_t most, size_t* asked) {
-    int arrived = 0;
-    if (ioctl(fd, FIONREAD, &arrived) != 0 || arrived <= 0) return 0;
-    /* It asks for one more byte, and that shows whether anything is left. */
-    size_t want = (size_t)arrived < most ? (size_t)arrived + 1u : most;
-    if (want > KR_SYS_MOST) want = KR_SYS_MOST;
-    kr_text_reserve(to, want);
-    ssize_t n = kr_sys_read(fd, to->ptr + to->len, want);
-    /* Somebody else with a handle can have been faster. Nothing else can go wrong as long as there are bytes. */
-    if (n <= 0) return 0;
-    to->len += (size_t)n;
-    *asked += want;
-    return (size_t)n;
+/* Like `read`, but adds it to `to`. If that is NULL, it forgets what it reads. `most` is at most KR_NET_MOST. */
+KR_UNUSED static ssize_t kr_net_take(int fd, KrStr* to, size_t most) {
+    size_t more = 0;
+    return kr_net_take_more(fd, to, most, &more);
 }
 
 /* Takes what has arrived, at most `most` bytes. If it returns less than `asked`, nothing is left.
  *
  * Most messages are small. Nobody knows that before, so they go through the memory of the worker, and the list gets
- * just the room it needs. That is a copy, so what comes after the first 16 KB goes straight to the list, and so does
- * everything if the list has the room already. */
+ * just the room it needs. That is a copy, so what comes after the first 17 KB goes straight to the list, and so does
+ * everything if the list has the room already. The list only grows with what is there, so the other side can't make it
+ * larger by only saying that a lot will come. */
 KR_UNUSED static ssize_t kr_net_take_all(int fd, KrStr* to, size_t most, size_t* asked) {
     /* Only `kr_net_take` takes care of files that come with the bytes. */
     bool is_plain = KR_NET_FILES == 0 || !kr_poll_is_local(fd);
     size_t room = to->cap - to->len;
     size_t want = kr_net_part_of(most);
+    size_t more;
     ssize_t n;
     if (KR_LIKELY(room < want) || !is_plain) {
-        n = kr_net_take(fd, to, want);
+        more = is_plain ? most - want : 0;
+        n = kr_net_take_more(fd, to, want, &more);
     } else {
         want = most < room ? most : room;
         if (want > KR_SYS_MOST) want = KR_SYS_MOST;
+        more = most - want;
         n = kr_sys_read(fd, to->ptr + to->len, want);
         if (n > 0) to->len += (size_t)n;
+        if (n > 0 && (size_t)n == want && more > 0) more = kr_net_arrived(fd, more);
     }
     *asked = want;
-    if (n > 0 && KR_UNLIKELY((size_t)n == want) && want < most && is_plain) {
-        n += (ssize_t)kr_net_take_rest(fd, to, most - want, asked);
-    }
-    return n;
+    if (KR_LIKELY(n <= 0 || (size_t)n < want || want == most || !is_plain)) return n;
+    /* One more than there is, if so many are wanted. That shows whether anything is left, also if there is nothing. */
+    size_t rest = more < most - want ? more + 1u : more;
+    if (rest > KR_SYS_MOST) rest = KR_SYS_MOST;
+    *asked += rest;
+    if (more == 0) return n;
+    kr_text_reserve(to, rest);
+    ssize_t got = kr_sys_read(fd, to->ptr + to->len, rest);
+    /* Somebody else with a handle can have been faster. Nothing else can go wrong as long as there are bytes. */
+    if (got <= 0) return n;
+    to->len += (size_t)got;
+    return n + got;
 }
 
 /* Adds what has arrived to `to`, at most `most` bytes. It waits for the first byte,

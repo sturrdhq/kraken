@@ -166,7 +166,7 @@ pub struct Connection {
     /// Pass a negative `timeout_ms` for no limit.
     ///
     /// If `read` hasn't given all bytes that arrived early, the handler starts at once. With `Closed`, the handler runs
-    /// too, for what it has to clean up. If there is no other handle, up to 16 KB can have been read when the handler
+    /// too, for what it has to clean up. If there is no other handle, up to 64 KB can have been read when the handler
     /// starts, and `read` gives them first.
     ///
     /// Before a handler parks again, it can go on for as long as `conn.wait(0) == WakeReason.Ready`. Then what has
@@ -220,8 +220,10 @@ impl Debug for Connection {
     fn string(&self) -> str { return f"Connection({self.peer_ip()}, port {self.peer_port()})" }
 }
 
-// The most that `net.TcpStream.read` gives at once.
-const FIRST_BYTES: usize = 16384
+// The most that a parked connection reads before its handler starts.
+const FIRST_BYTES: usize = 65536
+// Copying so many costs less than giving up a list that has room for the next message.
+const FEW_BYTES: usize = 2048
 // 31 years. A longer limit is as good as none, and in nanoseconds it wouldn't fit into an `int`.
 const LONGEST_MS: int = 1000000000000
 
@@ -278,6 +280,10 @@ struct Early {
     fn give(&mut self, buf: &mut [u8], max: usize) -> usize {
         let left = self.data.len() - self.given
         let size = left < max ? left : max
+        if buf.is_empty() && size == self.data.len() && size >= FEW_BYTES {
+            *buf = replace(&mut self.data, [])
+            return size
+        }
         buf.extend(self.data[self.given..self.given + size])
         self.given += size
         if size == left {
