@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- A function that C calls can get a struct with fields or a union of C: `watch: fn(watch.data, &SDL_Event) -> bool`, or `&fn(&point, &point) -> i32` for `qsort`. It is the one of C itself, so nothing is copied, and with `&mut` the function can change it.
+
 ## 0.4.1
 
 ### Also new
@@ -30,7 +32,6 @@ What comes with the next version. Each branch adds its line here, and the headin
 - If an import in `examples/` or `tests/` of a library isn't found because a folder there has the name of the library, the error says so.
 - The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
 - The list of functions after a crash says `Point.string`, and no longer `Point.string$show`.
-- A function that C calls can get a struct with fields or a union of C: `watch: fn(watch.data, &SDL_Event) -> bool`, or `&fn(&point, &point) -> i32` for `qsort`. It is the one of C itself, so nothing is copied, and with `&mut` the function can change it.
 
 ## 0.4.0
 
