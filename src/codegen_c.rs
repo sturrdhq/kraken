@@ -14093,7 +14093,7 @@ fn call_in_start(f: &IrFunction, from: &str) -> String {
 
 /// Reads the character that starts at `*pos`, and moves `*pos` to the byte after it. Text is always
 /// valid UTF-8. Even so, this never reads past the end of it.
-const TEXT_NEXT: &str = "KR_UNUSED static inline bool kr_text_next(KrStrView s, size_t* pos, uint32_t* ch) {
+const TEXT_NEXT: &str = "KR_UNUSED KR_INLINE bool kr_text_next(KrStrView s, size_t* pos, uint32_t* ch) {
     if (*pos >= s.len) return false;
     uint32_t c = s.ptr[(*pos)++];
     if (c >= 0x80u) {
