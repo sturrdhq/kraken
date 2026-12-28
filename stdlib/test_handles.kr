@@ -1,0 +1,337 @@
+import { Connection } from "http"
+import "std/net"
+import { WakeReason } from "std/net"
+import "std/sync"
+import { Sender } from "std/sync"
+
+/// Both ends of a new connection. Only one of them is a `Connection`.
+struct Ends {
+    conn: Connection
+    other: net.TcpStream
+}
+
+fn connect() -> Ends fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    let other = try net.TcpStream.connect("127.0.0.1", listener.port(), 5000)
+    let stream = try listener.accept(5000)
+    return Ends(conn: Connection.new(stream, []), other: other)
+}
+
+/// The next bytes that arrive, as a text.
+fn next(stream: &mut net.TcpStream) -> str {
+    let mut data: [u8] = []
+    let size = stream.read(&mut data, 100, 5000) else _ { return str("an error") }
+    return size == 0 ? str("the end") : str.from_utf8(&data) else str("no text")
+}
+
+/// Returns `end` after the end or an error, and otherwise what arrived.
+fn next_of(conn: &mut Connection) -> str {
+    let mut data: [u8] = []
+    let size = conn.read(&mut data, 100, 5000) else _ { return str("end") }
+    return size == 0 ? str("end") : str.from_utf8(&data) else str("no text")
+}
+
+fn can_write(conn: &mut Connection, text: &str) -> bool {
+    conn.write_str(text, 5000) else _ { return false }
+    return true
+}
+
+fn can_write_some(conn: &mut Connection, text: &str) -> bool {
+    let _ = conn.write_some(text.bytes(), &[]) else _ { return false }
+    return true
+}
+
+fn is_silent(stream: &net.TcpStream) -> bool {
+    stream.wait(50) else _ { return true }
+    return false
+}
+
+/// Writes until the system takes nothing more, also after a pause. Returns how many bytes that were.
+fn fill(conn: &mut Connection) -> usize fails str {
+    let block = [120u8; 65536]
+    let mut sent = 0usize
+    let mut before = 1usize
+    while sent != before {
+        before = sent
+        while true {
+            let size = try conn.write_some(&block, &[])
+            if size == 0 { break }
+            sent += size
+        }
+        sync.sleep_ms(100)
+    }
+    return sent
+}
+
+fn read_all(other: &mut net.TcpStream, size: usize) -> [u8] fails str {
+    let mut data: [u8] = []
+    while data.len() < size {
+        if (try other.read(&mut data, 1000000, 5000)) == 0 { break }
+    }
+    return data
+}
+
+fn one_reads_while_another_writes() fails str {
+    let mut ends = try connect()
+    let mut writer = ends.conn.clone_handle()
+    let mut reader = ends.conn
+    let reading = sync.spawn(|| {
+        let mut words: [str] = []
+        while words.len() < 2 && reader.wait(5000) == WakeReason.Ready {
+            words.push(next_of(&mut reader))
+        }
+        return words
+    })
+    try writer.write_str("from here", 5000)
+    print(next(&mut ends.other))
+    try ends.other.write_str("one", 5000)
+    sync.sleep_ms(20)
+    try writer.write_str("again", 5000)
+    print(next(&mut ends.other))
+    try ends.other.write_str("two", 5000)
+    print(reading.wait(), writer.peer_ip())
+}
+
+fn the_last_one_closes_it() fails str {
+    let mut ends = try connect()
+    let mut second = ends.conn.clone_handle()
+    let mut third = second.clone_handle()
+    ends.conn.close_now(100)
+    ends.conn.close_now(100)
+    let of_a_closed_one = ends.conn.clone_handle()
+    of_a_closed_one.shutdown()
+    print(ends.conn.wait(-1), of_a_closed_one.wait(-1))
+    try second.write_str("still open", 5000)
+    print(next(&mut ends.other))
+    second.close_now(100)
+    print(is_silent(&ends.other))
+    try third.write_str("the last word", 5000)
+    print(next(&mut ends.other))
+    third.close_now(100)
+    print(next(&mut ends.other))
+}
+
+struct Woken {
+    name: str
+    conn: Connection
+    reason: WakeReason
+}
+
+struct Who {
+    name: str
+    to: Sender[Woken]
+}
+
+fn report(conn: Connection, who: Who, reason: WakeReason) {
+    let _ = who.to.send(Woken(name: who.name, conn: conn, reason: reason))
+}
+
+/// One handle waits to read and another one to write, both without a task. The other side reads, and only the one who
+/// wants to write wakes up.
+fn room_only_wakes_the_writer() fails str {
+    let mut ends = try connect()
+    let sent = try fill(&mut ends.conn)
+    let woken = sync.channel[Woken](2)
+    let writer = ends.conn.clone_handle()
+    try ends.conn.park_with(5000, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
+    try writer.park_writing_with(
+        5000,
+        Who(name: str("writer"), to: woken.sender.clone_handle()),
+        report,
+    )
+    print(
+        woken.receiver.recv_timeout(100).is_none(),
+        (try read_all(&mut ends.other, sent)).len() == sent,
+    )
+    let mut first = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+    print(
+        first.name,
+        first.reason,
+        can_write_some(&mut first.conn, "there is room"),
+        next(&mut ends.other),
+    )
+    print(woken.receiver.recv_timeout(100).is_none())
+    try ends.other.write_str("hello", 5000)
+    let mut second = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+    print(second.name, second.reason, next_of(&mut second.conn))
+}
+
+/// The same, but now the other side writes. macOS then finds a little more room for us too. So the writer can wake up,
+/// but only if there really is room.
+fn bytes_only_wake_the_reader() fails str {
+    let mut ends = try connect()
+    let mut sent = try fill(&mut ends.conn)
+    let woken = sync.channel[Woken](2)
+    let writer = ends.conn.clone_handle()
+    try ends.conn.park_with(5000, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
+    try writer.park_writing_with(
+        5000,
+        Who(name: str("writer"), to: woken.sender.clone_handle()),
+        report,
+    )
+    try ends.other.write_str("hello", 5000)
+    let mut has_read = false
+    while true {
+        let mut found = woken.receiver.recv_timeout(has_read ? 200 : 5000) else { break }
+        if found.name == "reader" {
+            print(found.reason, next_of(&mut found.conn))
+            has_read = true
+            continue
+        }
+        let more = try fill(&mut found.conn)
+        if more == 0 { print("the writer woke up without room") }
+        sent += more
+        try found.conn.park_writing_with(
+            5000,
+            Who(name: str("writer"), to: woken.sender.clone_handle()),
+            report,
+        )
+    }
+    print((try read_all(&mut ends.other, sent)).len() == sent)
+    let last = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+    print(last.name, last.reason)
+}
+
+/// It ends for everybody who waits, in every way in which one can wait.
+fn one_can_end_it_for_all() fails str {
+    let mut ends = try connect()
+    let _ = try fill(&mut ends.conn)
+    let ending = ends.conn.clone_handle()
+    let woken = sync.channel[Woken](2)
+    let writer = ends.conn.clone_handle()
+    let parked = ends.conn.clone_handle()
+    try parked.park_with(-1, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
+    try writer.park_writing_with(
+        -1,
+        Who(name: str("writer"), to: woken.sender.clone_handle()),
+        report,
+    )
+    let mut limited = ends.conn.clone_handle()
+    let waiting = sync.spawn(|| f"{limited.wait(5000)} {next_of(&mut limited)}")
+    let mut endless = ends.conn.clone_handle()
+    let without_limit = sync.spawn(|| f"{endless.wait(-1)} {next_of(&mut endless)}")
+    let mut writes = ends.conn.clone_handle()
+    let writing = sync.spawn(|| can_write(&mut writes, "more"))
+    sync.sleep_ms(50)
+    ending.shutdown()
+    print(waiting.wait(), "|", without_limit.wait(), "|", writing.wait())
+    for _ in 0..2 {
+        let found = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+        let mut conn = found.conn
+        if found.name == "reader" { print(found.reason, next_of(&mut conn)) }
+        if found.name == "writer" {
+            print(found.reason)
+            print(can_write_some(&mut conn, "x"))
+        }
+    }
+}
+
+fn write_letter(conn: Connection, letter: u8) {
+    let mut conn = conn
+    let text = [letter; 300000]
+    for _ in 0..4 {
+        conn.write_parts(text[0..100000], text[100000..300000], 65536, 5000) else _ { return }
+    }
+}
+
+/// Each text goes out in one piece, although four tasks write at once.
+fn texts_never_get_mixed() fails str {
+    let mut ends = try connect()
+    for letter in [97u8, 98u8, 99u8, 100u8] {
+        sync.spawn2(write_letter, ends.conn.clone_handle(), letter)
+    }
+    ends.conn.close_now(0)
+    let data = try read_all(&mut ends.other, 100000000)
+    let mut pieces = 0
+    let mut at = 0usize
+    while at < data.len() {
+        let mut end = at
+        while end < data.len() && data[end] == data[at] { end += 1 }
+        if (end - at) % 300000 != 0 { break }
+        pieces += ((end - at) / 300000) as int
+        at = end
+    }
+    print(data.len(), pieces)
+}
+
+/// Half of a text may be out. So nothing more can follow, also not from another handle.
+fn after_a_failed_write_nothing_follows() fails str {
+    let mut ends = try connect()
+    let mut second = ends.conn.clone_handle()
+    let mut third = ends.conn.clone_handle()
+    let writing = sync.spawn(|| {
+        let mut text: [u8] = []
+        for _ in 0..200 { text.extend(&[120u8; 100000]) }
+        second.write_all(&text, 300) else _ { return false }
+        return true
+    })
+    sync.sleep_ms(100)
+    print(can_write_some(&mut third, "in between"), writing.wait())
+    let mut data: [u8] = []
+    let _ = try ends.other.read(&mut data, 1000000, 5000)
+    print(can_write(&mut third, "after it"), can_write_some(&mut third, "after it"))
+}
+
+fn one_can_say_that_no_more_comes() fails str {
+    let mut ends = try connect()
+    let mut second = ends.conn.clone_handle()
+    try ends.conn.write_str("all", 5000)
+    try second.shutdown_write(5000)
+    print(next(&mut ends.other), next(&mut ends.other))
+    print(can_write(&mut ends.conn, "more"))
+    try ends.other.write_str("an answer", 5000)
+    print(ends.conn.wait(5000), next_of(&mut ends.conn))
+}
+
+/// Many tasks take their first handle from the same one at the same time.
+fn handles_can_be_made_at_once() fails str {
+    for _ in 0..20 {
+        let mut ends = try connect()
+        let shared = sync.shared(ends.conn)
+        let mut tasks: [sync.Task[void]] = []
+        for _ in 0..8 {
+            let own = shared.clone_handle()
+            tasks.push(sync.spawn(|| {
+                let mut conn = own.get().clone_handle()
+                conn.write_str("x", 5000) else _ { return }
+            }))
+        }
+        sync.wait_each(tasks)
+        let got = try read_all(&mut ends.other, 8)
+        if got.len() != 8 { print("lost some", got.len()) }
+        if !is_silent(&ends.other) { print("closed too early") }
+    }
+    print("all there")
+}
+
+fn the_end_of_the_program_wakes_both() fails str {
+    let mut ends = try connect()
+    let _ = try fill(&mut ends.conn)
+    let woken = sync.channel[Woken](2)
+    let writer = ends.conn.clone_handle()
+    try ends.conn.park_with(-1, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
+    try writer.park_writing_with(
+        -1,
+        Who(name: str("writer"), to: woken.sender.clone_handle()),
+        report,
+    )
+    try net.stop()
+    for _ in 0..2 {
+        let found = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+        print(found.reason)
+    }
+}
+
+fn main() fails str {
+    try one_reads_while_another_writes()
+    try the_last_one_closes_it()
+    try room_only_wakes_the_writer()
+    try bytes_only_wake_the_reader()
+    try one_can_end_it_for_all()
+    try texts_never_get_mixed()
+    try after_a_failed_write_nothing_follows()
+    try one_can_say_that_no_more_comes()
+    try handles_can_be_made_at_once()
+    try the_end_of_the_program_wakes_both()
+    print(sync.wait_all(5000))
+}

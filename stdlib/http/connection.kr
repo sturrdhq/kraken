@@ -44,7 +44,7 @@ pub struct Connection {
     /// - `Ready`: something is there, or the other side has ended the connection. Then `read` returns `0`.
     /// - `TimedOut`: nothing has arrived.
     /// - `Stopped`: the program should stop, and nothing is there to read. This is the moment to say goodbye.
-    /// - `Closed`: `close_now` has closed this connection, or the system can't wait for it.
+    /// - `Closed`: this handle has been given back with `close_now`, or the system can't wait for it.
     pub fn wait(&self, timeout_ms: int) -> WakeReason {
         if self.has_early() { return WakeReason.Ready }
         if self.is_closed { return WakeReason.Closed }
@@ -68,7 +68,8 @@ pub struct Connection {
         return size
     }
 
-    /// Writes all of `data` within `timeout_ms` (negative for no limit).
+    /// Writes all of `data` within `timeout_ms` (negative for no limit). If another handle is writing, this first waits
+    /// for its end.
     pub fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str {
         try self.stream.write_all(data, timeout_ms)
     }
@@ -100,7 +101,26 @@ pub struct Connection {
         try self.stream.shutdown_write()
     }
 
-    /// Closes the connection now, and waits up to `timeout_ms` until the other side has got everything.
+    /// Returns another handle for the same connection, so that one task can read while others write. Two that write at
+    /// once wait for each other. The connection stays open until the last handle is gone.
+    ///
+    /// Bytes that arrived early stay with this handle. So this one should do the reading.
+    pub fn clone_handle(&self) -> Connection {
+        return Connection(
+            stream: self.stream.clone_handle(),
+            early: [],
+            given: 0,
+            is_closed: self.is_closed,
+        )
+    }
+
+    /// Ends the connection at once for all handles and in both directions, such as for somebody who is too slow. Whoever
+    /// waits on it wakes up with `Ready`, as if the other side had left: `read` returns `0` or fails, on Linux after the
+    /// bytes that were already there. What was written before still goes out.
+    pub fn shutdown(&self) { self.stream.shutdown() }
+
+    /// Gives back this handle now. If it is the last one, this closes the connection, and waits up to `timeout_ms` until
+    /// the other side has got everything.
     pub fn close_now(&mut self, timeout_ms: int) {
         self.stream.close_now(timeout_ms)
         self.early = []

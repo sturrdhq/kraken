@@ -65,6 +65,8 @@ typedef struct KrPollFile {
     unsigned version;    /* another one after each opening and closing of this number */
     atomic_ullong state; /* see below */
     atomic_bool local;   /* a Unix socket */
+    /* What several handles for one connection share, see `kr_net_share`. NULL if there is only one. */
+    _Atomic(void*) shared;
 } KrPollFile;
 
 /* The upper half of `state` is how many changes the system has reported. The lower half is
@@ -177,6 +179,7 @@ KR_UNUSED static KrPollFile* kr_poll_file(int fd) {
             kr_mutex_start(&part[i].lock);
             atomic_init(&part[i].state, KR_POLL_NEW);
             atomic_init(&part[i].local, false);
+            atomic_init(&part[i].shared, NULL);
         }
         atomic_store(&kr_poll_all.parts[fd / KR_POLL_PART], part);
     }
