@@ -160,6 +160,8 @@ To send a call again, look at the [error](std-http.md#callerror) first:
 | Size of the answer | 10 MB, or 1 GB with `http.save` | `.max_bytes(1000000)` |
 | Redirects, for `get` and `head` | 10 | `.redirects(0)` |
 
+**In a page of your own server,** give a call less time than the server has to stop, which is [`shutdown_timeout_ms`](building-web-apps.md#stop-the-server) and normally 5 seconds. Otherwise, a stop during a call can take all of that time, and the program ends with exit code 1.
+
 The certificate of an `https://` address is always checked. For a server of your own with a certificate of its own, use [`.trust(..)`](std-http.md#calltrust).
 
 ## Connections
