@@ -2204,7 +2204,9 @@ static void crowd_begins_later(bool one, bool show) {
  * at most. This needs no second thread: the two would have to run at the same time, and on a busy computer they hardly
  * ever do. */
 static int64_t crowd_lock_held(KrLock* l, int64_t ns) {
-    KrLockWait w = {.who = 1u, .since = kr_time_timer_ns()};
+    /* It can't give the lock back. So it never seems to wait for long enough to be given it, also if the system stops
+     * this thread. */
+    KrLockWait w = {.who = 1u, .since = kr_time_timer_ns() + 60000000000};
     kr_wait_start(&w.wait);
     kr_mutex_lock(crowd_lock);
     kr_sys_lock(&l->lock);
@@ -2230,6 +2232,7 @@ static void crowd_brief_lock(void) {
     crowd_lock = kr_mutex_new();
     KrLock* l = crowd_lock.lock;
     crowd_count = 0;
+    l->slow = KR_LOCK_SLOW_MOST;
     for (int i = 0; i < BRIEF_ROUNDS; i++) {
         kr_mutex_lock(crowd_lock);
         int64_t before = kr_time_timer_ns();
@@ -2237,10 +2240,14 @@ static void crowd_brief_lock(void) {
         while (!(atomic_load(&l->holder) & KR_LOCK_WAITED)) sched_yield();
         kr_sys_lock(&l->lock); /* whoever waits has this while it notes the time */
         int64_t from = atomic_load(&l->from);
+        unsigned slow = l->slow;
         kr_sys_unlock(&l->lock);
         CHECK(from >= before && from <= kr_time_timer_ns(), "the time of a lock counts from when somebody waits");
         kr_mutex_unlock(crowd_lock);
+        bool was_brief = kr_time_timer_ns() - from <= KR_LOCK_SLOW_NS;
         CHECK(kr_tasks_wait(60000), "it has the lock");
+        /* Also not after the other one has woken up, taken the lock and given it back. */
+        if (was_brief) CHECK(l->slow == (slow > 0 ? slow - 1u : 0u), "a brief use of a lock with a waiter is not slow");
     }
     CHECK(crowd_count == BRIEF_ROUNDS, "each had the lock once");
 
