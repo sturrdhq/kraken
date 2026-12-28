@@ -332,7 +332,10 @@ fn both_hear_of_the_end(port: u16) -> str fails str {
 }
 
 fn visit_all(port: u16, app: &App, crashes: bool) fails str {
-    if crashes { return try crash(port) }
+    if crashes {
+        try crash(port)
+        return
+    }
     try what_comes_next_belongs_to_the_function(port)
     try wrong_requests_get_426(port, app)
     try other_pages_can_ask_for_it(port)
