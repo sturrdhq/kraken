@@ -9,6 +9,7 @@
 
 use super::tests::{SANITIZE, TempDir, kraken_to_c, run, thread_sanitizer};
 use super::*;
+use crate::limit::{InTime, LIMIT, Watch};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
@@ -125,28 +126,10 @@ impl Cases {
                 input.extend(text);
             }
         }
-        let mut child = Command::new(bin)
-            .arg("cases")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        // The program may stop early, so a failed write is not the real problem.
-        let writer = std::thread::spawn(move || drop(stdin.write_all(&input)));
-        let mut stderr = child.stderr.take().unwrap();
-        let errors = std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            text
-        });
-        let mut out = Vec::new();
-        child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
-        writer.join().unwrap();
-        let errors = errors.join().unwrap();
+        let out = Command::new(bin).arg("cases").output_within(LIMIT, &input).unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr);
         let mut answers = Vec::new();
-        let mut rest = &out[..];
+        let mut rest = &out.stdout[..];
         while let Some((len, tail)) = rest.split_first_chunk::<4>() {
             let len = u32::from_le_bytes(*len) as usize;
             answers.push(tail[..len].to_vec());
@@ -154,7 +137,7 @@ impl Cases {
         }
         let at = self.0.get(answers.len()).map(show).unwrap_or_default();
         assert!(
-            child.wait().unwrap().success(),
+            out.status.success(),
             "stopped (KRAKEN_TEST_SEED={seed}) at {at}\n{errors}"
         );
         assert_eq!(answers.len(), self.0.len(), "{errors}");
@@ -917,11 +900,8 @@ fn text_and_bytes_give_the_right_answers() {
 
 /// Compares the lines that a program writes with the right ones.
 fn check_lines(bin: &PathBuf, args: &[String], right: impl Iterator<Item = String>) {
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut command = Command::new(bin);
+    let (mut child, _watch) = command.args(args).stdout(Stdio::piped()).spawn_within(LIMIT).unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     for right in right {
         let line = lines
@@ -1004,7 +984,7 @@ fn count_bits(parts: &[u32]) -> i32 {
 fn every_power_of_ten_is_right() {
     let dir = &TempDir::new("powers");
     let bin = dir.build("powers", FLOAT_TEST, SANITIZE);
-    let out = Command::new(&bin).arg("powers").output().unwrap();
+    let out = Command::new(&bin).arg("powers").output_in_time().unwrap();
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     assert_eq!(text.lines().count(), 667);
@@ -1084,7 +1064,7 @@ fn sizes_that_do_not_fit_end_in_a_panic() {
     let dir = TempDir::new("huge");
     let bin = dir.build("huge", TEXT_TEST, &["-O3"]);
     for what in ["hex", "base64", "add"] {
-        let out = Command::new(&bin).args(["huge", what]).output().unwrap();
+        let out = Command::new(&bin).args(["huge", what]).output_in_time().unwrap();
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
             "kraken panic: out of memory\n",
@@ -1163,15 +1143,12 @@ impl Drop for Turn {
 
 /// Runs the program and returns its exit code, output and errors.
 fn outcome(command: &mut Command, input: &[u8]) -> (Option<i32>, String, String) {
+    outcome_within(LIMIT, command, input)
+}
+
+fn outcome_within(limit: Duration, command: &mut Command, input: &[u8]) -> (Option<i32>, String, String) {
     let _turn = Turn::wait();
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = command.output_within(limit, input).unwrap();
     let text = |bytes| String::from_utf8(bytes).unwrap();
     (out.status.code(), text(out.stdout), text(out.stderr))
 }
@@ -1480,7 +1457,7 @@ fn a_program_with_tasks_has_to_say_so() {
     let out = Command::new("clang")
         .args(["-std=c11", "-fsyntax-only"])
         .arg(&path)
-        .output();
+        .output_in_time();
     let errors = String::from_utf8(out.unwrap().stderr).unwrap();
     assert!(errors.contains("needs `#define KR_TASKS 1`"), "{errors}");
 }
@@ -1561,6 +1538,7 @@ fn connections_work() {
         "parts",
         "closing",
         "stop",
+        "stop_time",
         "echo",
         "interrupts",
         "many",
@@ -1593,7 +1571,7 @@ fn connections_work() {
     std::thread::scope(|s| {
         s.spawn(|| check_modes(dir, "net_fast", NET_TEST, &["-O3"], all));
         s.spawn(|| check_modes(dir, "net_checked", NET_TEST, SANITIZE, all));
-        s.spawn(|| check_modes(dir, "net_steps", NET_TEST, steps, &all[1..6]));
+        s.spawn(|| check_modes(dir, "net_steps", NET_TEST, steps, &all[1..7]));
         s.spawn(|| check_threads(dir, "net_threads", NET_TEST, all));
     });
     // Alone, because on macOS it can reach other listeners with the same port.
@@ -1603,16 +1581,18 @@ fn connections_work() {
 /// `net_test serve`, which sends every line back.
 struct Server {
     child: Child,
+    _watch: Watch,
     out: BufReader<ChildStdout>,
     port: u16,
 }
 
 impl Server {
     fn start(command: &mut Command) -> Self {
-        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        let (mut child, watch) = command.stdout(Stdio::piped()).spawn_within(LIMIT).unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
         let mut server = Server {
             child,
+            _watch: watch,
             out,
             port: 0,
         };
@@ -1810,11 +1790,9 @@ fn arguments_environment_input_and_exit_codes_work() {
         }
 
         // The question has to be on the screen before the program waits for input.
-        let mut child = command("ask")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut ask = command("ask");
+        let ask = ask.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let (mut child, _watch) = ask.spawn_within(LIMIT).unwrap();
         let mut out = child.stdout.take().unwrap();
         let (send, question) = std::sync::mpsc::channel();
         let answer = std::thread::spawn(move || {
@@ -1865,7 +1843,7 @@ fn kept_folder(name: &str) -> PathBuf {
 /// Compiles SQLite, or returns the object file from an earlier run. That is in Cargo's
 /// folder, because it takes about 15 seconds of processor time, or 35 with checks.
 fn sqlite_object(name: &str, flags: &[&str]) -> String {
-    let clang = Command::new("clang").arg("--version").output().unwrap();
+    let clang = Command::new("clang").arg("--version").output_in_time().unwrap();
     let mut hash = DefaultHasher::new();
     (
         sqlite::SOURCE,
@@ -1896,7 +1874,8 @@ fn sqlite_object(name: &str, flags: &[&str]) -> String {
             .arg(&source)
             .arg("-o")
             .arg(&new);
-        let result = outcome(&mut command, b"");
+        // Nothing else takes this long: 168 seconds next to all other tests on four processors.
+        let result = outcome_within(3 * LIMIT, &mut command, b"");
         assert_eq!(
             result,
             (Some(0), String::new(), String::new()),
@@ -2099,7 +2078,7 @@ fn awslc_folder(name: &str, flags: &[&str]) -> PathBuf {
     // Each build already uses all processors.
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap();
-    let clang = Command::new("clang").arg("--version").output().unwrap();
+    let clang = Command::new("clang").arg("--version").output_in_time().unwrap();
     let platform = &awslc::this_platform();
     let mut hash = DefaultHasher::new();
     let key = awslc::key(platform);

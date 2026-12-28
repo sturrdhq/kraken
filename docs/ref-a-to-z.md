@@ -786,6 +786,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`stop`](std-net.md#stop) | `std/net` · Signals all waiting `TcpListener.accept`, `UnixListener.accept`, `wait`, `UdpSocket.recv_from_or_stop`, and parked connections in this process to stop. |
 | [`stop_on_signals`](std-net.md#stop_on_signals) | `std/net` · Installs SIGTERM/SIGINT handlers that wake `TcpListener.accept`, `UnixListener.accept`, `wait`, `UdpSocket.recv_from_or_stop`, and parked connections with a stop event. |
 | [`stopping`](std-net.md#stopping) | `std/net` · Returns `true` if a graceful stop has been requested. |
+| [`stopping_ms`](std-net.md#stopping_ms) | `std/net` · How many milliseconds ago a graceful stop was requested, or `none` as long as `stopping()` is `false`. |
 | [`str`](ref-text.md#str-and-str) | A function that only reads text should take a &str, because &name and "hi" both fit. |
 | [`str.from_utf8`](ref-text.md#strfrom_utf8) | Text from bytes, if they are valid UTF-8. |
 | [`stringify`](std-json.md#stringify) | `std/json` · Writes a value as JSON: a struct, a list, a map, text, a number, or a `Json`. |
