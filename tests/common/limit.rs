@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -89,6 +89,8 @@ impl InTime for Command {
         let ran = start.elapsed();
         if problem.is_some() {
             stop(child.id());
+            // `stop` needs two other programs. If the system can't start any more, this one still ends.
+            let _ = child.kill();
             read_until(Instant::now() + AFTER_STOP);
             child.wait()?;
         }
@@ -157,7 +159,8 @@ impl Drop for Guard {
 }
 
 /// Tells a shell which programs are running. There is one for the whole test run. When that ends in any way, the shell
-/// can't read any more, and stops the ones that are left.
+/// can't read any more, and stops the ones that are left. If the shell is gone, only that is missing, and no test
+/// fails.
 fn tell(line: &str) {
     static SHELL: OnceLock<Mutex<Child>> = OnceLock::new();
     let start = || {
@@ -165,9 +168,8 @@ fn tell(line: &str) {
         shell.args(["-c", STOP_THE_REST]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
         Mutex::new(shell.process_group(0).spawn().expect("sh"))
     };
-    let mut shell = SHELL.get_or_init(start).lock().expect("nobody panics with it");
-    let to = shell.stdin.as_mut().expect("a pipe");
-    to.write_all(line.as_bytes()).expect("the shell reads until the end");
+    let mut shell = SHELL.get_or_init(start).lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = shell.stdin.as_mut().expect("a pipe").write_all(line.as_bytes());
 }
 
 const STOP_THE_REST: &str = "
