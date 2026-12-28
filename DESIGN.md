@@ -206,6 +206,7 @@ struct Tree {
   | `xs.append(others)` | Moves all items of the list `others` to the end of `xs`. |
   | `xs.extend(&others)` | Adds a copy of each item of a `&[T]`, so it also takes a part, such as `others[1..]`. |
   | `xs.truncate(n)` | Keeps the first `n` items. |
+  | `xs.remove_range(a, b)` | Removes the items from `a` to just before `b`, and moves the ones after them in one go. A range outside of the list stops the program, as in `xs[a..b]`. |
   | `xs.clear()` | Removes all items. |
   | `xs.reverse()`, `xs.swap(i, j)` | Turns the order around, or swaps two items. |
   | `xs.contains(item)`, `xs.index_of(item) -> usize?` | Whether an item is there, and the position of the first one. They also work on a `[T; N]` and a `&[T]`. |
@@ -2006,6 +2007,6 @@ These features are agreed on and scheduled in implementation order:
 - Done: values moved out of a `&mut` parameter don't lock it (Section 4), and a method can get a view that `self` only points at, such as `self.step(self.text[0..1])`.
 - Done: methods to search, split, change, build and read text, and `char.from` (Section 3).
 - Done: between text and bytes without a loop: `bytes`, `str.from_utf8`, `extend` and `index_of` (Section 3).
-- Done: `insert`, `remove`, `append`, `truncate`, `clear` and `reverse` for lists, `next_key` for maps (Section 3), `replace` (Section 5.1), `.copy()` on a `T` in generic code (Section 5.6), and moving a field out of a struct that you own (Section 5.1).
+- Done: `insert`, `remove`, `append`, `truncate`, `remove_range`, `clear` and `reverse` for lists, `next_key` for maps (Section 3), `replace` (Section 5.1), `.copy()` on a `T` in generic code (Section 5.6), and moving a field out of a struct that you own (Section 5.1).
 - Done: `trait`, `impl` and limits on type parameters (Section 4). Left for later: traits for `print`, `==`, the keys of maps and loops.
 - Done: text over several lines, several values in one `when` arm, `else` and `when` on a pointer to an optional (Section 3), `fn main() fails str` (Section 4), and keeping a part of every item of a loop (Section 6).
