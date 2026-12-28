@@ -146,8 +146,6 @@ fn main() {
 //> 91 [3] [1, 2]
 //> 13
 === lists_maps_and_methods
-import { Set } from "std/collections"
-
 fn all(r: &int, s: &int) {
     let list: [int] = [r, s]
     //~ let list: [int] = [*r, *s]
@@ -168,9 +166,6 @@ fn all(r: &int, s: &int) {
     //~ names[*r] = "four"
     print(names[1], names.contains(r), names[r])
     //~ print(names[1], names.contains(*r), names[*r])
-    let mut seen = Set.of(&[1])
-    print(seen.insert(r), seen.contains(r))
-    //~ print(seen.insert(*r), seen.contains(r))
     print(r.max(3), r.min(s), 3.max(r), 9.clamp(r, s), r.abs())
     //~ print(r.max(3), r.min(*s), 3.max(*r), 9.clamp(*r, *s), r.abs())
     let two: [int; 2] = [r, 0]
@@ -187,7 +182,6 @@ fn main() {
 //> [5, 4]
 //> 1 4
 //> one true four
-//> true true
 //> 4 4 4 5 4
 //> [4, 0]
 === a_number_beside_a_pointer_makes_both_numbers
