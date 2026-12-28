@@ -1,5 +1,8 @@
 //! `kraken lsp` goes on as the new program after `kraken` was installed again, without losing what isn't saved.
 
+mod common;
+
+use common::limit::{InTime, LIMIT, Watch};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -15,6 +18,7 @@ const KRAKEN: &str = env!("CARGO_BIN_EXE_kraken");
 struct Editor {
     folder: PathBuf,
     server: Child,
+    _watch: Watch,
     input: ChildStdin,
     messages: Receiver<String>,
 }
@@ -28,7 +32,7 @@ impl Editor {
         let mut server = Command::new(folder.join("kraken"));
         // The texts that go to the new program are in here for a moment.
         let server = server.arg("lsp").env("TMPDIR", &folder).stdin(Stdio::piped()).stdout(Stdio::piped());
-        let mut server = server.spawn().expect("starts the server");
+        let (mut server, watch) = server.spawn_within(LIMIT).expect("starts the server");
         let input = server.stdin.take().expect("a pipe");
         let mut output = BufReader::new(server.stdout.take().expect("a pipe"));
         let (sender, messages) = mpsc::channel();
@@ -47,7 +51,7 @@ impl Editor {
                 line.clear();
             }
         });
-        let mut editor = Editor { folder, server, input, messages };
+        let mut editor = Editor { folder, server, _watch: watch, input, messages };
         editor.send(r#"{"id":1,"method":"initialize","params":{"capabilities":{}}}"#);
         // The program has to run before another one can take its place.
         editor.wait_for("\"id\":1,");
