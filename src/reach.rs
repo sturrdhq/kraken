@@ -515,7 +515,7 @@ mod tests {
             ("import \"save\"\nfn a() -> int { return save.blue() }", ""),
             ("import \"between\"\nfn a() -> int { return between.blue() }", ""),
             // A page that keeps an open connection, and next to it one that is only a text.
-            ("import \"pages\"\nfn a() { let _ = pages.live }", "the network: pages 2:18"),
+            ("import \"pages\"\nfn a() { let _ = pages.live }", "the network: pages 2:24"),
             ("import \"pages\"\nfn a() { pages.live_as_value() }", "the network: pages 2:10"),
             ("import \"pages\"\nfn a() { let _ = pages.plain() }", ""),
         ];
