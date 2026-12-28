@@ -117,6 +117,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Call.json`](std-http.md#calljson) | `std/http` · Sends a value as JSON. |
 | [`Call.max_bytes`](std-http.md#callmax_bytes) | `std/http` · How large the body of the answer can be, also after it is unpacked. |
 | [`Call.new`](std-http.md#callnew) | `std/http` · A call with any method. |
+| [`Call.open`](std-http.md#callopen) | `std/http` · Sends the call, and returns when the answer begins. |
 | [`Call.part`](std-http.md#callpart) | `std/http` · Adds one part to the path: `.part("a/b")` adds `/a%2Fb`. |
 | [`Call.patch`](std-http.md#callpatch) | `std/http` · Changes a part of what is at this address. |
 | [`Call.post`](std-http.md#callpost) | `std/http` · Sends something to this address, such as a form or a question. |
@@ -268,6 +269,9 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`errors`](std-os.md#errors) | `std/os` · Returns a writer for standard error that collects what it gets, see `output`. |
 | [`escape`](std-regex.md#escape) | `std/regex` · Returns a pattern that finds exactly this text, so characters such as `.` have no meaning in it. |
 | [`escape_html`](std-markdown.md#escape_html) | `std/markdown` · Writes text so that HTML shows it as it is. |
+| [`Event`](std-http.md#event) | `std/http` · One message of a stream of events, the format `text/event-stream`. |
+| [`Event.new`](std-http.md#eventnew) | `std/http` · . |
+| [`Event.to_text`](std-http.md#eventto_text) | `std/http` · Returns what a server has to send for this event. |
 | [`exists`](std-fs.md#exists) | `std/fs` · Returns `true` if `path` exists (following symbolic links). |
 | [`exit`](std-os.md#exit) | `std/os` · Flushes output and exits the process with `code` (0..255; out-of-range values exit with 255). |
 | [`exp`](std-math.md#exp) | `std/math` · Computes `e^x`. |
@@ -365,6 +369,10 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`impl`](ref-traits.md) | the same functions for different types. |
 | [`import`](ref-modules.md#imports) | Imports stand at the top of a file and count for that file only. |
 | [`in`](ref-loops.md#for) |  |
+| [`Incoming`](std-http.md#incoming) | `std/http` · An answer that is still coming, from `Call.open` |
+| [`Incoming.next_event`](std-http.md#incomingnext_event) | `std/http` · Returns the next event of a stream with the type `text/event-stream`, or `none` at the end of the answer. |
+| [`Incoming.next_line`](std-http.md#incomingnext_line) | `std/http` · Returns the next line without its end, or `none` at the end of the answer. |
+| [`Incoming.read`](std-http.md#incomingread) | `std/http` · Adds the next bytes of the answer to the end of `into`, at most `most`, and returns how many. |
 | [`.index_of`](ref-lists.md#index_of) | The position of the first equal item, or none. |
 | [`inflate`](std-compress.md#inflate) | `std/compress` · Decompresses raw deflate data (RFC 1951, no header or checksum), returning at most `max_bytes` bytes. |
 | [`.insert`](ref-lists.md#insert) | Puts an item at a position and moves the ones after it up. |
@@ -665,6 +673,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | :--- | :--- |
 | [`SameSite`](std-http.md#samesite) | `std/http` · Which requests that start on another website get a cookie. |
 | [`.saturating_add`](ref-integers.md#saturating_add) | The result, or the largest or smallest value of the type if it doesn't fit. |
+| [`save`](std-http.md#save) | `std/http` · Loads an answer into a file, without holding all of it in memory, such as `http.save(&Call.get(address), "model.bin")`. |
 | [`Self`](ref-traits.md#self) | Self is the type that an impl is for. |
 | [`self`](ref-methods.md#self) | The first parameter says how the method uses the value. |
 | [`Sender`](std-sync.md#sender) | `std/sync` · The end of a channel that values go into. |
