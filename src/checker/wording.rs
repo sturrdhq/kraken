@@ -315,7 +315,7 @@ impl<'a> FnChecker<'a> {
     /// `value.field`, where the type of the value has no such field.
     pub(super) fn no_field(&self, ty: &Type, field: &Ident) -> Diagnostic {
         if let Type::CPtr { .. } = ty {
-            return c_types::only_c_reads(ty, field.span);
+            return c_types::only_c_reads(self.registry, ty, field.span);
         }
         let name = &field.name;
         let found =
@@ -649,6 +649,31 @@ impl<'a> FnChecker<'a> {
             false => ("", ""),
         };
         Some(format!("wait for the task: `{before}{text}.wait(){after}`"))
+    }
+
+    /// The help for `stream.park(..) else { .. }`, `try stream.park(..)` or `let _ = stream.park(..)`. Until 0.5, a
+    /// connection could refuse to wait.
+    pub(super) fn parks_always(&mut self, call: &'a Expr, word: &str) -> Option<String> {
+        let ExprKind::Call { callee, .. } = &call.kind else {
+            return None;
+        };
+        let callee = bracket_types(callee).map_or(&**callee, |(callee, _)| callee);
+        let ExprKind::Field { object, field } = &callee.kind else {
+            return None;
+        };
+        let name = &field.name;
+        if !matches!(name.as_str(), "park" | "park_with" | "park_writing_with") {
+            return None;
+        }
+        let object = self.type_of(object).0;
+        let owner = self.registry.declared_name(TypeRegistry::named(&object)?);
+        let is_connection = ["std/net::TcpStream", "std/net::UnixStream", "std/tls::TlsStream", "std/http::Connection"];
+        is_connection.contains(&owner).then(|| {
+            format!(
+                "`{name}` can't fail any more, leave out the `{word}`. If the connection can't wait, the handler gets \
+                 `Closed`, so it has to clean up"
+            )
+        })
     }
 
     /// The same as `form_since_change`, for a value that had the right type before the change.

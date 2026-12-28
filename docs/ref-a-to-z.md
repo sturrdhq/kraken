@@ -265,6 +265,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`EnvVar`](std-os.md#envvar) | `std/os` · A single environment variable name and value. |
 | [`eprint`](std-os.md#eprint) | `std/os` · Writes `text` followed by a newline to standard error. |
 | [`equals`](ref-methods.md#equals) | == compares every field. |
+| [`errors`](std-os.md#errors) | `std/os` · Returns a writer for standard error that collects what it gets, see `output`. |
 | [`escape`](std-regex.md#escape) | `std/regex` · Returns a pattern that finds exactly this text, so characters such as `.` have no meaning in it. |
 | [`escape_html`](std-markdown.md#escape_html) | `std/markdown` · Writes text so that HTML shows it as it is. |
 | [`exists`](std-fs.md#exists) | `std/fs` · Returns `true` if `path` exists (following symbolic links). |
@@ -493,6 +494,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`ObjectOf`](std-json.md#objectof) | `std/json` · The same for a type that is an object in JSON. |
 | [`open`](std-fs.md#open) | `std/fs` · Opens the file at `path` to read it in pieces. |
 | [`Output`](std-exec.md#output) | `std/exec` · The captured result of running a child process. |
+| [`output`](std-os.md#output) | `std/os` · Returns a writer for standard output that collects what it gets, which is much faster than many calls of `print`. |
 
 ## P
 
@@ -569,6 +571,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Random.shuffled`](std-random.md#randomshuffled) | `std/random` · Gives a list back in a random order: `let cards = dice.shuffled([1, 2, 3])`. |
 | [`Random.with_seed`](std-random.md#randomwith_seed) | `std/random` · Two with the same seed give the same numbers, on every computer. |
 | [`random_bytes`](std-os.md#random_bytes) | `std/os` · Returns `len` cryptographically secure random bytes from the operating system. |
+| [`read`](std-c.md#read) | `std/c` · Copies the value that `p` points to, such as a struct of C or a number. |
 | [`read_bytes`](std-c.md#read_bytes) | `std/c` · Copies `len` bytes that start at `p`. |
 | [`read_bytes`](std-fs.md#read_bytes) | `std/fs` · Reads an entire file as raw bytes, with the same limits as `read_file`. |
 | [`read_file`](ref-built-in-functions.md#read_file) | The text in a file. |
@@ -783,6 +786,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`stop`](std-net.md#stop) | `std/net` · Signals all waiting `TcpListener.accept`, `UnixListener.accept`, `wait`, `UdpSocket.recv_from_or_stop`, and parked connections in this process to stop. |
 | [`stop_on_signals`](std-net.md#stop_on_signals) | `std/net` · Installs SIGTERM/SIGINT handlers that wake `TcpListener.accept`, `UnixListener.accept`, `wait`, `UdpSocket.recv_from_or_stop`, and parked connections with a stop event. |
 | [`stopping`](std-net.md#stopping) | `std/net` · Returns `true` if a graceful stop has been requested. |
+| [`stopping_ms`](std-net.md#stopping_ms) | `std/net` · How many milliseconds ago a graceful stop was requested, or `none` as long as `stopping()` is `false`. |
 | [`str`](ref-text.md#str-and-str) | A function that only reads text should take a &str, because &name and "hi" both fit. |
 | [`str.from_utf8`](ref-text.md#strfrom_utf8) | Text from bytes, if they are valid UTF-8. |
 | [`stringify`](std-json.md#stringify) | `std/json` · Writes a value as JSON: a struct, a list, a map, text, a number, or a `Json`. |
@@ -903,6 +907,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Trust.clone_handle`](std-tls.md#trustclone_handle) | `std/tls` · Returns another handle to the same trust store so multiple tasks can share it. |
 | [`Trust.close`](std-tls.md#trustclose) | `std/tls` · Releases this handle (also runs automatically at end of scope). |
 | [`Trust.from_pem`](std-tls.md#trustfrom_pem) | `std/tls` · Trusts only the PEM-encoded certificates in `pem` and certificates signed by them (including self-signed or leaf certificates directly). |
+| [`Trust.is_same`](std-tls.md#trustis_same) | `std/tls` · Whether both are handles of the same list. |
 | [`Trust.system`](std-tls.md#trustsystem) | `std/tls` · Returns the operating system's trusted certificate authorities (the default used by `TlsStream.connect`). |
 | [`try`](ref-errors.md#try) | try gives the result, or passes the error on to the caller. |
 
@@ -981,6 +986,11 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`.write_u32_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 | [`write_u64_be`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
 | [`write_u64_le`](ref-bytes.md#write_u32_le) | Writes the number over the bytes that are there. |
+| [`Writer`](std-os.md#writer) | `std/os` · Collects text and bytes, and writes them in large pieces: when it is full, at `flush`, at the end of its scope, and when the program ends, also through `exit` or a panic. |
+| [`Writer.close`](std-os.md#writerclose) | `std/os` · Writes what is collected (also runs automatically at end of scope). |
+| [`Writer.flush`](std-os.md#writerflush) | `std/os` · Writes what is collected now. |
+| [`Writer.write_all`](std-os.md#writerwrite_all) | `std/os` · Adds all bytes of `data`, which don't have to be text. |
+| [`Writer.write_str`](std-os.md#writerwrite_str) | `std/os` · Adds `text`. |
 
 ## X
 

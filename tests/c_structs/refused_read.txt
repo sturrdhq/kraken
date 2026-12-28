@@ -1,0 +1,66 @@
+error: `*mut event` is a pointer of C, so the value has to be copied first
+  --> main.kr:12:11
+   |
+12 |     print(*next(), next().kind)
+   |           ^^^^^^^
+   = help: write `c.read(p)` with the pointer itself, so without a `*`, and `import "std/c"`
+
+error: `*mut event` is a pointer of C, so the value has to be copied first
+  --> main.kr:12:27
+   |
+12 |     print(*next(), next().kind)
+   |                           ^^^^
+   = help: write `c.read(p)` with the pointer itself, so without a `*`, and `import "std/c"`
+
+error: only C can read what `*mut hidden` points to
+  --> main.kr:13:24
+   |
+13 |     print(none_known().kind)
+   |                        ^^^^
+   = help: write the fields that you need in the `extern` block, such as `struct hidden { .. }`, or pass it to a C function
+
+error: type mismatch: expected `*event`, found `&event`
+  --> main.kr:15:18
+   |
+15 |     print(c.read(&e).kind)
+   |                  ^^ expected `*event`, found `&event`
+   |
+  ::: <std>/c/c.kr:24:16
+   |
+24 | pub fn read[T](p: *T) -> T {
+   |                ----- parameter takes `*event`
+   = help: only a pointer that C gave can be here, because C could use it for longer than the value lives
+
+error: type mismatch: expected `*event`, found `*event?`
+  --> main.kr:17:18
+   |
+17 |     print(c.read(p).kind)
+   |                  ^ expected `*event`, found `*event?`
+   |
+  ::: <std>/c/c.kr:24:16
+   |
+24 | pub fn read[T](p: *T) -> T {
+   |                ----- parameter takes `*event`
+   = help: it can be `none`, so use `else` first to get the pointer
+
+error: C could have null in place of this `*u8`
+  --> main.kr:18:23
+   |
+18 |     print(c.read_text(c.read(names())))
+   |                       ^^^^^^
+   = help: write `*(*u8?)` where the pointer comes from, and null is `none`
+
+error: `hidden` is a struct of C, so only a pointer to it can be used
+  --> main.kr:19:5
+   |
+19 |     c.read(none_known())
+   |     ^^^^^^ called here
+   |
+  ::: <std>/c/c.kr:24:26
+   |
+24 | pub fn read[T](p: *T) -> T {
+   |                          - needed here
+   = note: with fields in the `extern` block it is also a value, such as `struct hidden { .. }`
+   = note: in `std/c.read[hidden]` (`T` is `hidden`)
+   = help: write `*mut hidden`, or `*hidden` if C only reads it
+

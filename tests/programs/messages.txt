@@ -1458,6 +1458,7 @@ fn main() {}
 //>   |
 //> 3 |     fn a(text: &str, list: &[u8], one: &mut S, all: [i32]) -> char
 //>   |                                             ^
+//>   = note: with fields in the `extern` block it is also a value, such as `struct S { .. }`
 //>   = help: write `*mut S`, or `*S` if C only reads it
 //>
 //> error: C doesn't know the type `str`
@@ -1564,6 +1565,7 @@ fn main() { let s = S() }
 //>   |
 //> 3 |     fn make() -> S
 //>   |                  ^
+//>   = note: with fields in the `extern` block it is also a value, such as `struct S { .. }`
 //>   = help: write `*mut S`, or `*S` if C only reads it
 //>
 //> error: `S` is a struct of C, so only a pointer to it can be used
@@ -1571,6 +1573,7 @@ fn main() { let s = S() }
 //>   |
 //> 5 | struct Holder { s: S, all: [S], p: *mut S }
 //>   |                    ^
+//>   = note: with fields in the `extern` block it is also a value, such as `struct S { .. }`
 //>   = help: write `*mut S`, or `*S` if C only reads it
 //>
 //> error: `S` is a struct of C, so only a pointer to it can be used
@@ -1578,6 +1581,7 @@ fn main() { let s = S() }
 //>   |
 //> 5 | struct Holder { s: S, all: [S], p: *mut S }
 //>   |                             ^
+//>   = note: with fields in the `extern` block it is also a value, such as `struct S { .. }`
 //>   = help: write `*mut S`, or `*S` if C only reads it
 //>
 //> error: `S` is a struct of C, so only a pointer to it can be used
@@ -1585,6 +1589,7 @@ fn main() { let s = S() }
 //>   |
 //> 6 | fn take(s: &S) {}
 //>   |             ^
+//>   = note: with fields in the `extern` block it is also a value, such as `struct S { .. }`
 //>   = help: write `*mut S`, or `*S` if C only reads it
 
 === arguments for C
@@ -1745,14 +1750,14 @@ fn main() {
 //>    |
 //> 11 |     print(s.x, *s)
 //>    |             ^
-//>    = help: pass it to a C function that gives the value
+//>    = help: write the fields that you need in the `extern` block, such as `struct S { .. }`, or pass it to a C function
 //>
 //> error: only C can read what `*mut S` points to
 //>   --> main.kr:11:16
 //>    |
 //> 11 |     print(s.x, *s)
 //>    |                ^^
-//>    = help: pass it to a C function that gives the value
+//>    = help: write the fields that you need in the `extern` block, such as `struct S { .. }`, or pass it to a C function
 //>
 //> error: `*mut S` cannot be used as a map key
 //>   --> main.kr:12:14
