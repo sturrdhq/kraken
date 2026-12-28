@@ -108,8 +108,8 @@ pub fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
 /// has functions that this program doesn't use.
 ///
 /// `close`, `equals` and the functions of an `impl Debug` and `impl Hashable` count without looking for a value of their
-/// type, because the C code calls these where the program only drops, compares or shows one, or looks for a key. Without a `main` and without tests, everything
-/// counts.
+/// type, because the C code calls these where the program only drops, compares or shows one, or looks for a key. Without a
+/// `main` and without tests, everything counts.
 pub fn tls_that_runs<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashSet<&'m str> {
     let is_tls = |name: &&str| module_of(name) == "std/tls";
     if !module.functions.iter().any(|f| is_tls(&&f.name[..])) {
