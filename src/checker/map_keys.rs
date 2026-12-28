@@ -67,7 +67,7 @@ pub(super) fn wrong_map_key(registry: &TypeRegistry, ty: &Type, value: Option<&T
     let at = if is_set { Span::default() } else { span };
     let found = registry.no_key(ty).unwrap_or(NoKey { ty: ty.clone(), why: WhyNoKey::Kind, fields: Vec::new() });
     let write = impl_to_write(registry, ty, at).filter(|_| found.why != WhyNoKey::Limit);
-    let instead = key_instead(registry, ty, found.why, at).filter(|_| write.is_none());
+    let instead = key_instead(registry, ty, found.why, at, None).filter(|_| write.is_none());
     let (what, place) = if is_set { ("in a set", "value") } else { ("as a map key", "key") };
     let help = instead.map(|Instead { what, key, code }| {
         let form = match value {
@@ -103,9 +103,18 @@ fn impl_to_write(registry: &TypeRegistry, ty: &Type, at: Span) -> Option<String>
     key_to_write(registry, ty).filter(|_| is_here)
 }
 
-/// The `key` of a struct for its field `id`, or for the first field that can be a key. None for a union of C, where nobody
-/// knows which field has a value.
+/// The help with an `impl Hashable` for the struct `ty`, if one of its fields can be the key.
 pub(super) fn key_to_write(registry: &TypeRegistry, ty: &Type) -> Option<String> {
+    let (field, function) = key_of_field(registry, ty)?;
+    // Only an `id` surely tells two values apart. Another field is just one of those that can count.
+    let example = if field == "id" { String::new() } else { format!(", for example only `{field}`") };
+    let name = short(TypeRegistry::named(ty)?);
+    Some(format!("say what counts{example}: `impl Hashable for {name} {{ {function} }}`"))
+}
+
+/// The `key` of a struct for its field `id`, or for the first field that can be a key, and the name of this field. None for a
+/// union of C, where nobody knows which field has a value.
+pub(super) fn key_of_field<'r>(registry: &'r TypeRegistry, ty: &Type) -> Option<(&'r str, String)> {
     let Type::Struct(name) = ty else { return None };
     if registry.is_c_union(name) {
         return None;
@@ -119,10 +128,7 @@ pub(super) fn key_to_write(registry: &TypeRegistry, ty: &Type) -> Option<String>
         ty if ty.is_made_of_keys() => (format!("&{}", short(&ty.to_string())), format!("&self.{field}")),
         ty => (ty.to_string(), format!("self.{field}")),
     };
-    // Only an `id` surely tells two values apart. Another field is just one of those that can count.
-    let example = if field == "id" { String::new() } else { format!(", for example only `{field}`") };
-    let name = short(name);
-    Some(format!("say what counts{example}: `impl Hashable for {name} {{ fn key(&self) -> {gives} {{ return {value} }} }}`"))
+    Some((field, format!("fn key(&self) -> {gives} {{ return {value} }}")))
 }
 
 /// The type of the values of a map for the help above, or None if it can't be repeated: another module can have another name for
@@ -156,7 +162,9 @@ pub(super) fn why_no_key(found: &NoKey) -> String {
         (_, Type::Float(_)) => {
             "decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again".into()
         }
-        (_, Type::List(_)) => "a list can't be a key or a part of one, but an array such as `[int; 3]` can".into(),
+        (_, ty) if matches!(ty.behind_pointers(), Type::List(_)) => {
+            "a list can't be a key or a part of one, but an array such as `[int; 3]` can".into()
+        }
         (_, Type::Map(..)) => "a map has no order, so two maps with the same entries can look different".into(),
         (_, Type::Fn(_)) => "there is no way to tell whether two functions do the same".into(),
         (_, Type::Ref { .. }) => "a key can't be a pointer or have one inside, except for `&str`".into(),
@@ -165,16 +173,15 @@ pub(super) fn why_no_key(found: &NoKey) -> String {
 }
 
 /// What can be the key instead of a value of the type `ty`. That can only be a field without `pub` in the file of the type itself.
-/// `at` is where the key is written.
-pub(super) fn key_instead(registry: &TypeRegistry, ty: &Type, why: WhyNoKey, at: Span) -> Option<Instead> {
-    let instead = |what: &str, key: &str, code: Option<&str>| {
-        Some(Instead { what: what.to_string(), key: key.to_string(), code: code.map(str::to_string) })
-    };
+/// `at` is where the key is written, and `value` is the code that gives the value there. Without it, the code gets a name that fits.
+pub(super) fn key_instead(registry: &TypeRegistry, ty: &Type, why: WhyNoKey, at: Span, value: Option<&str>) -> Option<Instead> {
+    let instead = |what: &str, key: &str, code: Option<String>| Some(Instead { what: what.to_string(), key: key.to_string(), code });
     let is_key = |ty: &Type| !ty.is_error() && registry.no_key(ty).is_none();
     match ty {
         _ if why == WhyNoKey::Limit => None,
         Type::Struct(name) | Type::Enum(name) => {
-            let (each, value) = (format!("each `{}`", short(name)), variable_for(short(name)));
+            let each = format!("each `{}`", short(name));
+            let value = value.map_or_else(|| variable_for(short(name)), str::to_string);
             let field = registry.structs.get(name).and_then(|def| {
                 let is_only = def.fields.len() == 1;
                 let fits = |(field, ty, _): &&(String, Type, Span)| {
@@ -197,15 +204,19 @@ pub(super) fn key_instead(registry: &TypeRegistry, ty: &Type, why: WhyNoKey, at:
                 Instead { what: format!("a number for {each}"), key: "int".into(), code: None }
             })
         }
-        Type::Float(_) => instead("a whole number, such as hundredths,", "int", Some("(x * 100.0).round() as int")),
+        Type::Float(_) => {
+            let code = format!("({} * 100.0).round() as int", value.unwrap_or("x"));
+            instead("a whole number, such as hundredths,", "int", Some(code))
+        }
         Type::List(_) | Type::Array(..) => {
-            let text = says_everything(registry, ty, 0).then(|| instead("the text of the list", "str", Some("f\"{list}\"")));
+            let code = || format!("f\"{{{}}}\"", value.unwrap_or("list"));
+            let text = says_everything(registry, ty, 0).then(|| instead("the text of the list", "str", Some(code())));
             text.unwrap_or_else(|| instead("a number for each list", "int", None))
         }
         Type::Map(..) => instead("a name or a number for each map", "str", None),
         Type::Fn(_) => instead("a name for each function", "str", None),
         Type::Ref { inner, .. } if is_key(inner) => instead("the value itself", &inner.to_string(), None),
-        Type::Ref { inner, .. } | Type::Optional(inner) => key_instead(registry, inner, why, at),
+        Type::Ref { inner, .. } | Type::Optional(inner) => key_instead(registry, inner, why, at, value),
         _ => None,
     }
 }

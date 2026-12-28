@@ -4,7 +4,7 @@
 //! takes what `key` gives in place of the value, to find its place and to compare it with others. See
 //! `TypeRegistry::own_key`.
 
-use super::map_keys::{Instead, key_instead, why_no_key, with_way};
+use super::map_keys::{Instead, key_instead, key_of_field, why_no_key, with_way};
 use super::*;
 use crate::names::without_impl;
 use crate::types::{Compared, EQUALS, HASHABLE, KEY, NoKey, OwnKey, WhyNoKey};
@@ -57,7 +57,7 @@ impl ProgramChecker<'_> {
             let ty = traits::type_named(&self.registry, &owner);
             let Some(found) = self.registry.no_key(&ty) else { continue };
             let error = match &own.gives {
-                Some(gives) => self.wrong_result(&found, gives),
+                Some(gives) => self.wrong_result(&ty, &found, gives),
                 None => self.wrong_field(&owner, &ty, &found, own.at),
             };
             self.report(error);
@@ -67,14 +67,27 @@ impl ProgramChecker<'_> {
         }
     }
 
-    /// The error for a `key` that gives something that can't be a key.
-    fn wrong_result(&self, found: &NoKey, gives: &TypeExpr) -> Diagnostic {
+    /// The error for the `key` of the type `owner`, which gives something that can't be a key.
+    fn wrong_result(&self, owner: &Type, found: &NoKey, gives: &TypeExpr) -> Diagnostic {
         let given = found.fields.first().map_or(&found.ty, |first| &first.ty);
         let error = Diagnostic::error(format!("`key` can't give a `{given}`"), gives.span).with_code("own-key");
-        let help = key_instead(&self.registry, given, found.why, gives.span).map(|Instead { what, key, code }| {
-            let code = code.map_or(String::new(), |code| format!(", with `{code}`"));
-            format!("give {what} instead: `-> {key}`{code}")
-        });
+        let help = match found.why {
+            WhyNoKey::KeyGivesItself => Some(match key_of_field(&self.registry, owner) {
+                Some((field, function)) => format!("give what counts, for example only `{field}`: `{function}`"),
+                None => "give a number or a text that is in it".to_string(),
+            }),
+            _ => {
+                // Most often, `key` gives a field. Without one of this type, nobody knows the code for the value.
+                let fields = TypeRegistry::named(owner).and_then(|name| self.registry.structs.get(name)).map(|def| &def.fields);
+                let field = fields.and_then(|all| all.iter().find(|(_, ty, _)| ty == given.behind_pointers()));
+                let value = field.map(|(field, ..)| format!("self.{field}"));
+                let instead = key_instead(&self.registry, given, found.why, gives.span, value.as_deref());
+                instead.map(|Instead { what, key, code }| {
+                    let code = code.filter(|_| value.is_some()).map_or(String::new(), |code| format!(", with `{code}`"));
+                    format!("give {what} instead: `-> {key}`{code}")
+                })
+            }
+        };
         with_way(error, found, 1).with_note(why_no_key(found)).with_some_help(help)
     }
 

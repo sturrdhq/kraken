@@ -10,7 +10,7 @@ use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
 use crate::docs;
 use crate::names::{IN_MODULE, c_name, module_of};
-use crate::types::{EQUALS, EQUATABLE, IntType, LetterOp, SigPlaces, TraitDef, built_in_members};
+use crate::types::{EQUALS, EQUATABLE, IntType, KEY, LetterOp, SigPlaces, TraitDef, built_in_members};
 
 /// A name that can be used, and where it is declared. Something built in has no place.
 pub(super) type Known<'n> = (&'n str, Span);
@@ -339,6 +339,9 @@ impl<'a> FnChecker<'a> {
                 found.with_some_help(copy.map(|copy| format!("write `{copy}`")))
             }
             EQUALS if !self.registry.compared(ty).has_function => found.with_help("compare the two with `==`"),
+            KEY if owner.is_some_and(|owner| self.registry.keyed.contains(owner)) => {
+                found.with_help("only a map can use its `key`, because each type gives something else there")
+            }
             // A file collects nothing that `flush` could write.
             "flush" if owner.is_some_and(|owner| self.registry.declared_name(owner) == "std/fs::File") => {
                 found.with_help("a `File` writes at once; `sync()` waits until everything is on the disk")
