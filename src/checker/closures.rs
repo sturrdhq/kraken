@@ -133,7 +133,7 @@ struct Outside {
     short_name: String,
     condition_at: Option<usize>,
     let_else: Option<(Span, usize)>,
-    call_before_else: Option<(Span, bool)>,
+    call_before_else: Option<(Span, After)>,
     statement: Option<Span>,
 }
 

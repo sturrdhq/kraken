@@ -650,6 +650,15 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Adds to `found` why the call in `expr` can't fail, if that is because of the function that it gets.
+    pub(super) fn why_no_error(&self, expr: &Expr, found: Diagnostic) -> Diagnostic {
+        let (name, _) = self.call_in(expr);
+        match name.and_then(|(name, at)| Some((name, self.cannot_fail_because.get(&at)?))) {
+            Some((name, at)) => found.with_label(*at, format!("can't fail, so `{name}` can't fail either")),
+            None => found,
+        }
+    }
+
     /// The error for leaving out what happens if `expr` fails.
     pub(super) fn unhandled_error(&self, ty: &Type, err: &Type, expr: &Expr) -> Diagnostic {
         let (name, places) = self.call_in(expr);

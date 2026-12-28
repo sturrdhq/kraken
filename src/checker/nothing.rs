@@ -8,11 +8,11 @@
 //! `try f()` becomes `f()`, `let r = f()` becomes a statement, and `return r` becomes `return`. The later stages never see
 //! that there was something.
 
-use super::generics::{Rewrite, Substitute, Template, fn_type_of, mentions, walk_type};
+use super::generics::{RUNS_ONCE, Rewrite, Substitute, Template, fn_type_of, mentions, walk_type};
 use super::limits::shown_name;
 use super::*;
 use crate::names::is_std;
-use crate::types::TASK;
+use crate::types::{TASK, version_name};
 
 /// What a type parameter is in a signature. As a value, it always needs a type.
 #[derive(Clone, Copy, PartialEq)]
@@ -62,14 +62,15 @@ fn uses_of(f: &FnDecl, param: &str) -> Vec<Use> {
 }
 
 /// True if the type parameter `param` of this function can be nothing: everywhere in the signature, it is only what a
-/// function gives, or only what one fails with. The functions of the library that are written in C aren't ready for it.
+/// function gives, or only what one fails with. Most functions of the library that get one are written in C, and they aren't
+/// ready for it.
 fn can_be_nothing(f: &FnDecl, param: &str) -> bool {
     let uses = uses_of(f, param);
     let is_limited = f.type_limits.iter().any(|(i, _)| f.type_params[*i].name == param);
     // Then that one counts if nothing else decides the type.
     let has_default = f.type_defaults.iter().any(|(i, _)| f.type_params[*i].name == param);
     let first = uses.first().copied().filter(|first| uses.iter().all(|one| one == first));
-    !is_std(&f.key())
+    (!is_std(&f.key()) || RUNS_ONCE.contains(&&f.key()[..]))
         && !has_default
         && match first {
             Some(Use::Error) => true,
@@ -77,6 +78,13 @@ fn can_be_nothing(f: &FnDecl, param: &str) -> bool {
             Some(Use::Result) => !is_limited,
             Some(Use::Value) | None => false,
         }
+}
+
+/// True if the types in brackets can end after the first `count`, because the others are only errors: the closure says what
+/// it fails with. So `count.with_lock[int](..)` is enough.
+pub(super) fn can_end_after(f: &FnDecl, count: usize) -> bool {
+    let is_error = |p: &Ident| can_be_nothing(f, &p.name) && uses_of(f, &p.name).contains(&Use::Error);
+    count > 0 && count < f.type_params.len() && f.type_params[count..].iter().all(is_error)
 }
 
 /// True if a function of the type `actual`, which is given for `written`, says that `param` is nothing.
@@ -99,6 +107,16 @@ fn says_nothing(written: &TypeExpr, actual: &Type, param: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// The name of the version of `f` with these `types`. Errors at the end that are nothing aren't in it, so that a list of
+/// calls says `with_lock[i64]` and not `with_lock[i64, void]`. If the owner is not a version, and no other type is left,
+/// they stay, because without them it would be the name of `f` itself.
+pub(super) fn name_of_version(name: &str, f: &FnDecl, types: &[Type], is_of_version: bool) -> String {
+    let from_the_end = types.iter().rev().zip(f.type_params.iter().rev());
+    let is_no_error = |(ty, p): &(&Type, &Ident)| **ty == Type::Void && uses_of(f, &p.name).contains(&Use::Error);
+    let shown = &types[..types.len() - from_the_end.take_while(is_no_error).count()];
+    version_name(name, if is_of_version || !shown.is_empty() { shown } else { types })
 }
 
 pub(super) fn is_void(ty: &TypeExpr) -> bool {
@@ -329,9 +347,35 @@ impl<'a> FnChecker<'a> {
             }
             found.insert(param.to_string(), Type::Void);
             let telling = args.iter().find(|(written, _)| mentions(written, &|name| name == param));
-            if let Some((_, arg)) = telling.filter(|_| uses_of(of.decl, param).contains(&Use::Result)) {
-                self.gives_nothing_because.insert(call, start_of(arg));
+            if let Some((_, arg)) = telling {
+                let is_error = uses_of(of.decl, param).contains(&Use::Error);
+                let because = if is_error { &mut self.cannot_fail_because } else { &mut self.gives_nothing_because };
+                because.insert(call, start_of(arg));
             }
+        }
+    }
+
+    /// `fail "not found"` in a closure gives a `&str`. That becomes a `str` if nothing else can come out: from a lock, which
+    /// no pointer leaves, and after `try` in a function that fails with a `str`. Then the closure can also build the text.
+    pub(super) fn own_the_error(
+        &self,
+        template: &str,
+        found: &mut HashMap<String, Type>,
+        args: &[(&TypeExpr, &'a Expr)],
+        call: Span,
+    ) {
+        let decl = self.templates.functions[template].decl;
+        let Some(TypeExpr { kind: TypeKind::Named(error), .. }) = &decl.error_type else { return };
+        let is_open = decl.type_params.iter().any(|p| p.name == *error);
+        let is_tried = matches!(self.call_before_else, Some((name, After::Try)) if name == call);
+        let has_to_be_owned = RUNS_ONCE.contains(&template) || is_tried && self.error_type == Some(Type::Str);
+        let mut telling = args.iter().filter(|(written, _)| mentions(written, &|name| name == error));
+        if is_open
+            && has_to_be_owned
+            && found.get(error) == Some(&Type::StrView)
+            && telling.all(|(_, arg)| matches!(arg.kind, ExprKind::Closure(_)))
+        {
+            found.insert(error.clone(), Type::Str);
         }
     }
 

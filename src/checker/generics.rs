@@ -1381,7 +1381,7 @@ impl<'p> ProgramChecker<'p> {
         let mut decl = t.decl.clone();
         decl.type_params = Vec::new();
         decl.type_limits = Vec::new();
-        decl.name.name = version_name(name, &args);
+        decl.name.name = nothing::name_of_version(name, t.decl, &args, !owner_args.is_empty());
         decl.owner = owner;
         let key = decl.key();
         if self.registry.functions.contains_key(&key) {
@@ -2531,7 +2531,7 @@ impl<'a> FnChecker<'a> {
     /// What follows the call with this name.
     fn what_follows(&self, name: Span, can_fail: bool) -> Before {
         match self.call_before_else {
-            Some((call, true)) if call == name && can_fail => Before::OnlyElse,
+            Some((call, After::Else)) if call == name && can_fail => Before::OnlyElse,
             Some((call, _)) if call == name => Before::TryOrElse,
             _ => Before::Nothing,
         }
@@ -2924,8 +2924,11 @@ impl<'a> FnChecker<'a> {
     ) -> Option<FnSig> {
         let t = self.templates.functions[template];
         let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
-        let types = if let Some(written) = written {
-            if let Some(problem) = wrong_count(&name.name, own.len(), written.len()) {
+        let mut in_brackets = Vec::new();
+        if let Some(written) = written {
+            if !nothing::can_end_after(t.decl, written.len())
+                && let Some(problem) = wrong_count(&name.name, own.len(), written.len())
+            {
                 self.report(Diagnostic::error(problem, name.span).with_code("type-argument-count"));
                 self.check_args(args);
                 return None;
@@ -2935,9 +2938,10 @@ impl<'a> FnChecker<'a> {
                 self.check_args(args);
                 return None;
             };
-            types
-        } else if own.is_empty() {
-            Vec::new()
+            in_brackets = types;
+        }
+        let types = if in_brackets.len() == own.len() {
+            in_brackets
         } else {
             let owner_args = owner.and_then(|o| self.registry.instances.get(o));
             let owner_args = owner_args.map(|(_, args)| args.clone()).unwrap_or_default();
@@ -2948,6 +2952,7 @@ impl<'a> FnChecker<'a> {
             {
                 found.insert(SELF.to_string(), type_named(self.registry, owner));
             }
+            found.extend(own.iter().cloned().zip(in_brackets));
             let pairs: Vec<(&TypeExpr, &'a Expr)> = t
                 .decl
                 .params
@@ -2962,6 +2967,7 @@ impl<'a> FnChecker<'a> {
             self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected, before);
             self.open_results = around;
             self.fill_with_nothing(t, &mut found, &pairs, name.span);
+            self.own_the_error(template, &mut found, &pairs, name.span);
             if !self.add_defaults(t, &mut found) {
                 self.check_args(args);
                 return None;
@@ -3020,14 +3026,21 @@ impl<'a> FnChecker<'a> {
     ) -> Option<FnSig> {
         let t = self.templates.functions[template];
         let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
-        let types = if let Some(written) = written {
-            if let Some(problem) = wrong_count(&name.name, own.len(), written.len()) {
+        let mut in_brackets = Vec::new();
+        if let Some(written) = written {
+            if !nothing::can_end_after(t.decl, written.len())
+                && let Some(problem) = wrong_count(&name.name, own.len(), written.len())
+            {
                 self.report(Diagnostic::error(problem, name.span).with_code("type-argument-count"));
                 return None;
             }
-            self.written_types_for(t, written, starts_task(template))?
+            in_brackets = self.written_types_for(t, written, starts_task(template))?;
+        }
+        let types = if in_brackets.len() == own.len() {
+            in_brackets
         } else {
             let mut found = self.solve_from_type(t.decl, &own, expected);
+            found.extend(own.iter().cloned().zip(in_brackets));
             self.fill_from_type(t.decl, &mut found, expected);
             if !self.add_defaults(t, &mut found) {
                 return None;
@@ -3074,7 +3087,9 @@ impl<'a> FnChecker<'a> {
         name: &Ident,
         origin: Origin,
     ) -> Option<FnSig> {
-        let full = version_name(&name.name, &types);
+        let is_of_version = owner.is_some_and(|owner| self.registry.instances.contains_key(owner));
+        let decl = self.templates.functions[template].decl;
+        let full = nothing::name_of_version(&name.name, decl, &types, is_of_version);
         let key = match owner {
             Some(owner) => format!("{owner}.{full}"),
             None => full.clone(),
@@ -3144,16 +3159,19 @@ impl<'a> FnChecker<'a> {
                     self.report(found);
                 }
             }
-            "std/sync::Mutex.with_lock" | "std/sync::Mutex.with_lock_with" => {
-                if let Some(ret_ty) = args.last()
-                    && !ret_ty.is_error()
-                    && !self.registry.mentions_stand_in(ret_ty)
-                    && self.registry.contains_borrow(ret_ty)
-                {
-                    let found = Diagnostic::error(format!("cannot return `{ret_ty}` from a mutex lock"), call)
+            template if RUNS_ONCE.contains(&template) => {
+                // The last type is what the closure fails with. `update` has no result before it.
+                let has_result = template.contains(".with_lock");
+                let kinds = [(has_result, 2, "return"), (true, 1, "fail with")];
+                for (_, from_end, does) in kinds.into_iter().filter(|(is_there, ..)| *is_there) {
+                    let Some(ty) = args.len().checked_sub(from_end).map(|at| &args[at]) else { continue };
+                    if ty.is_error() || self.registry.mentions_stand_in(ty) || !self.registry.contains_borrow(ty) {
+                        continue;
+                    }
+                    let found = Diagnostic::error(format!("cannot {does} `{ty}` from a mutex lock"), call)
                         .with_code("borrow-out-of-lock")
-                        .with_note(format!("`{ret_ty}` contains a borrow that would outlive the lock"))
-                        .with_help("return owned data without borrows instead");
+                        .with_note(format!("`{ty}` contains a borrow that would outlive the lock"))
+                        .with_help(format!("{does} owned data without borrows instead"));
                     self.report(found);
                 }
             }

@@ -1352,28 +1352,52 @@ pub struct Mutex[T] {
     }
 
     /// Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks: `users.update(|all| all.push(user))`.
-    pub fn update(&self, f: &mut fn(&mut T)) {
-        f(self.enter())
+    ///
+    /// If `f` can fail, so can this: `try users.update(|all| { all.push(try read_user()) })`. An error frees the lock too,
+    /// and what `f` has changed by then stays changed.
+    pub fn update[E](&self, f: &mut fn(&mut T) fails E) fails E from f, self {
+        f(self.enter()) else err {
+            self.leave()
+            fail err
+        }
         self.leave()
     }
 
-    /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, and unlocks.
-    pub fn update_with[A](&self, arg: A, f: &mut fn(&mut T, A)) {
-        f(self.enter(), arg)
+    /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, and unlocks. If `f` can fail, so can
+    /// this, as with `update`.
+    pub fn update_with[A, E](&self, arg: A, f: &mut fn(&mut T, A) fails E) fails E from f, arg, self {
+        f(self.enter(), arg) else err {
+            self.leave()
+            fail err
+        }
         self.leave()
     }
 
     /// Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result:
     /// `users.with_lock(|all| all.len())`. The result can't point into the value.
-    pub fn with_lock[R](&self, f: &mut fn(&mut T) -> R) -> R from f, self {
-        let result = f(self.enter())
+    ///
+    /// If `f` can fail, so can this: `let id = try db.with_lock(|db| try add_user(db, name))`. An error frees the lock too,
+    /// and what `f` has changed by then stays changed.
+    pub fn with_lock[R, E](&self, f: &mut fn(&mut T) -> R fails E) -> R from f, self fails E from f, self {
+        let result = f(self.enter()) else err {
+            self.leave()
+            fail err
+        }
         self.leave()
         return result
     }
 
-    /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, unlocks, and returns its result.
-    pub fn with_lock_with[A, R](&self, arg: A, f: &mut fn(&mut T, A) -> R) -> R from f, arg, self {
-        let result = f(self.enter(), arg)
+    /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, unlocks, and returns its result. If
+    /// `f` can fail, so can this, as with `with_lock`.
+    pub fn with_lock_with[A, R, E](
+        &self,
+        arg: A,
+        f: &mut fn(&mut T, A) -> R fails E,
+    ) -> R from f, arg, self fails E from f, arg, self {
+        let result = f(self.enter(), arg) else err {
+            self.leave()
+            fail err
+        }
         self.leave()
         return result
     }
