@@ -11977,6 +11977,13 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 poly = p(0),
                 text = p(1)
             ),
+            PBKDF2_ROUNDS => format!(
+                "    kr_pbkdf2_sha256(v{key}->f_inner.f_state.data, v{key}->f_outer.f_state.data, v{}->data, v{}->data, v{});",
+                p(1),
+                p(2),
+                p(3),
+                key = p(0)
+            ),
             ARGON2_BLOCKS => format!(
                 "    kr_argon2_mix_blocks(v{mem}->data[0].data, v{mem}->len, v{}, v{}, v{}, v{});",
                 p(1),
@@ -13538,6 +13545,7 @@ const CHACHA20_FIRST: &str = "std/crypto::chacha20_first";
 const CHACHA20_MANY: &str = "std/crypto::chacha20_xor_many";
 const POLY1305_MANY: &str = "std/crypto::poly1305_many";
 const ARGON2_BLOCKS: &str = "std/crypto::argon2_mix_blocks";
+const PBKDF2_ROUNDS: &str = "std/crypto::pbkdf2_rounds";
 /// The functions of the library that hide a number from clang, so that it makes no jump that depends on a secret.
 const HIDDEN: [&str; 2] = ["std/crypto::hidden", "std/hash::hidden"];
 

@@ -119,20 +119,26 @@ pub fn pbkdf2_hmac_sha256(
         let mut u = keyed.sign(&first)
         let mut bytes = u
 
-        let mut it = 1u32
-        while it < iterations {
-            let mut text = keyed.inner.copy()
-            text.update(&u)
-            u = keyed.sign(&text)
-            for i in 0usize..32 { bytes[i] ^= u[i] }
-            it += 1
-        }
+        if iterations > 1 { pbkdf2_rounds(&keyed, &mut u, &mut bytes, iterations - 1) }
 
         let rem = out_len - out.len()
         let take = rem < 32 ? rem : 32
         for j in 0..take { out.push(bytes[j]) }
     }
     return out
+}
+
+/// Hashes `last` `count` more times, and adds each hash to `sum` with `^`.
+///
+/// In `std/crypto`, the compiler replaces this body with faster code, see `PBKDF2_ROUNDS` in `codegen_c.rs`. It gives the
+/// same. In a copy of this folder under another name, this body counts.
+fn pbkdf2_rounds(keyed: &KeyedSha256, last: &mut [u8; 32], sum: &mut [u8; 32], count: u32) {
+    for _ in 0..count {
+        let mut text = keyed.inner.copy()
+        text.update(last)
+        *last = keyed.sign(&text)
+        for i in 0usize..32 { sum[i] ^= last[i] }
+    }
 }
 
 /// HMAC-SHA256 with a key that is already worked in, so it takes no more time for each text.

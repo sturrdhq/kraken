@@ -4,6 +4,7 @@ import {
     argon2id,
     chacha20_poly1305_open,
     chacha20_poly1305_seal,
+    pbkdf2_hmac_sha256,
 } from "crypto"
 import "std/crypto"
 
@@ -47,6 +48,11 @@ fn passwords() fails str {
                 if one != other { wrong += 1 }
             }
         }
+    }
+    for rounds in 1u32..40 {
+        let one = try crypto.pbkdf2_hmac_sha256(password, salt, rounds, 70)
+        let other = try pbkdf2_hmac_sha256(password, salt, rounds, 70)
+        if one != other { wrong += 1 }
     }
     print(f"passwords: {wrong} wrong")
 }
