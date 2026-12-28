@@ -1273,6 +1273,7 @@ fn many_tasks_share_a_few_threads() {
         "order",
         "news",
         "put_back",
+        "stolen",
         // The same, while one of the threads waits for connections.
         "net_storm",
         "net_wakes",
