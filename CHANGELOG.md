@@ -18,6 +18,9 @@ What comes with the next version. Each branch adds its line here, and the headin
 - A test can have a panic on purpose: if `sync.catch_panic` in the test catches it, the test doesn't fail any more, as in `assert(!sync.catch_panic(|| check(-1)))`. A panic that nobody catches still fails the test, also in a task or in the function of a visitor of `std/http`. The exit code of a program is still not 0 after any panic.
 - `f"{value}"` is faster for a type with its own `string`: it takes the text that `string` made, and only copies it if it has room to spare. For a `Uuid`, that is 17 instead of 20 ns on Linux.
 - **Linter and editor**: code after a `while true` is no longer "this code can never run" if the `break` is inside an expression, as in `all.push(next() else { break })`.
+### Repaired
+
+- A place of the type `u128` or `i128` that doesn't fit into 64 bits is no longer taken for another one: with `n` as 2^64, `list[n]` read and changed the first item and `list.get(n)` gave it. Now `list[n]` stops the program, and `list.get(n)` gives `none`. It was the same with arrays, `text.lines()[n]` and `text.split(..)[n]`.
 
 ## 0.4.0
 
