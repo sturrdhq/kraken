@@ -133,6 +133,11 @@ through in one form:
 - `execve` once, for the start of the program. Otherwise a thread could start the program
   again and outlive a sandbox that was killed, or use memory that no limit counts.
 
+The sandbox itself reads the exact CPU time that the program and its threads have used, at least
+every 50 ms, and more often close to the limit. Linux's own limit (`RLIMIT_CPU`) is the second
+line, because it only estimates that time. For `clang` in the compile stage, there is only the
+limit of Linux, and the 10 s.
+
 All threads of a job share its limits for memory and CPU time, and a job has the lowest
 priority, so many threads don't take the processor from the server. On the real server, a
 program could have between 839 and 1,642 waiting tasks at once before its memory was full.
