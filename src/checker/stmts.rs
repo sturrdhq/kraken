@@ -918,7 +918,8 @@ impl<'a> FnChecker<'a> {
             && matches!(iter_info.ty.behind_pointers(), Type::List(_) | Type::Array(..) | Type::Map(..))
         {
             let first = names.first().copied().filter(|_| names.len() == 2);
-            self.taken_from.insert(item.span, TakenFrom { value: iter, body, origin: Origin::Loop(first) });
+            let reads = self.has_read_inside(iter, Some(&iter_info.ty), iter_info.place.as_ref());
+            self.taken_from.insert(item.span, TakenFrom { value: iter, reads, body, origin: Origin::Loop(first) });
         }
 
         self.push_scope();
