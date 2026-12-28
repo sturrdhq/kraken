@@ -77,6 +77,7 @@ fn two(parser: &mut Parser) -> bool {
 - `A(_, x) | B(_, x) { .. }` closes its values in the same order as two separate arms, so `x` first. Before, the value of the `_` closed first if the second pattern matched.
 - If a computer is short of memory for connections, a server of `std/http` could cut off a large answer although the visitor was reading, and `write_parts` of `std/net` could give up too early. Now it counts what has arrived at the other side. So nobody has to read 2 MB within `write_timeout_ms` any more. 500 KB are enough.
 - After a borrow that doesn't live long enough is stored, as in `r = &c` where `c` ends first, Kraken no longer adds errors that only follow from it, such as `cannot borrow a temporary value` at a later `&r`. The program is still refused, with the one error that says what is wrong, as in Rust. Some safe programs that were refused that way are accepted now, such as a call that may store borrows from a short-lived value into a list that can only hold what that value points to.
+- **`kraken fmt` never breaks a type while the parameters can still break.** If only the result was too long for the line, as in `) -> [[float; 4]] fails [[int; 4]] {`, it cut the line inside of the type. Now each parameter gets a line of its own there too. Without parameters, `()` stays on its line.
 
 ## 0.5.1
 
