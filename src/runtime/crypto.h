@@ -523,8 +523,8 @@ KR_UNUSED static void kr_argon2_mix_blocks(uint64_t* blocks, size_t len, size_t 
 /* ---- SHA-512 ----
  *
  * ARM processors of Apple and newer ones of others have instructions for it, and work out two of the 80 rounds at once with
- * them. On x86-64, the 80 numbers that the text gives are worked out for four blocks at once: 135 nanoseconds for a block
- * instead of 203 on an AMD, and 176 instead of 230 on an Intel. For all others, the code in `stdlib/crypto` is as fast as
+ * them. On x86-64, the 80 numbers that the text gives are worked out for four blocks at once: 141 nanoseconds for a block
+ * instead of 169 on an AMD, and 225 instead of 306 on an Intel. For all others, the code in `stdlib/crypto` is as fast as
  * it goes. */
 
 typedef uint64_t KrPair __attribute__((vector_size(16)));

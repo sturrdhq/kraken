@@ -61,6 +61,7 @@ fn two(parser: &mut Parser) -> bool {
 - **`std/csv` is faster with long values and many quotes**: it looks at 16 bytes at once for the next special one.
 - **Short texts are put together faster on the Mac**: `push_str` with up to 16 letters, and `f".."` with short pieces, need 15 to 50 % less time.
 - `x as int` and the other conversions from a decimal number to a whole one are faster, with the same results. On ARM each one up to 64 bits is only a few instructions now, for an `int` a single one, as in Rust. In a loop over a list they take between half and a twentieth of the time. On x86-64, only the ones to `i128` and `u128` are faster, and the others stay as they were.
+- **`std/crypto` is faster**, with the same results: on Linux with an AMD processor, `chacha20_poly1305_seal` takes 0.52 ms for 1 MB instead of 1.52 (Rust: 0.88), and 44 % less time for 200 bytes. `argon2id` takes 57 % less, `pbkdf2_hmac_sha256` with 1,000 rounds 35 % less, and SHA-512 of 1 MB 16 % less. On an ARM server, SHA-512 takes about 40 % less for texts of any length. On x86-64, a program that uses all of `std/crypto` is 11 KB larger.
 
 ### Repaired
 

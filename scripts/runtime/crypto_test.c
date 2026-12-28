@@ -207,8 +207,28 @@ static void check_poly1305(const char* name, Poly1305* poly1305) {
     }
 }
 
+/* With r = 1, the result is the sum of all blocks, so each number and each carry at the end can be reached exactly. */
+static void check_carries(const char* name, Poly1305* poly1305) {
+    static const uint8_t last[] = {0, 1, 5, 0xf0, 0xf6, 0xfb, 0xff};
+    for (size_t i = 0; i < 7u * 7u * 16u; i++) {
+        static uint8_t text[2 * 128];
+        const size_t count = i % 2u + 1u, at = i / 49u % (count * 8u) * 16u;
+        memset(text, 0, sizeof(text));
+        memset(text + at, 0xff, 16);
+        text[at] = last[i % 7u], text[at + 8] = last[i / 7u % 7u];
+        const uint64_t r[2] = {1, 0};
+        uint64_t h[3] = {0, 0, 0};
+        uint32_t want[17] = {0}, got[17];
+        simple_poly1305(want, r, text, count * 8u);
+        poly1305(h, r, text, count);
+        to_bytes(got, h, 3);
+        smallest(want), smallest(got);
+        CHECK(memcmp(want, got, sizeof(want)) == 0, name);
+    }
+}
+
 static void check(const char* name, Chacha20* chacha20, Poly1305* poly1305, Argon2* argon2) {
-    if (poly1305 != NULL) check_poly1305(name, poly1305);
+    if (poly1305 != NULL) check_poly1305(name, poly1305), check_carries(name, poly1305);
     enum { MOST = 5 * 512, ROOM = 64 };
     for (size_t i = 0; i < 3000; i++) {
         uint32_t start[16];
