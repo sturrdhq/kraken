@@ -68,6 +68,42 @@ print(total, name)
 //> 3 ADA LOVELACE
 ```
 
+At the start of a line, an operator doesn't go on with the line before. The line is then a value of its own that nothing uses, and that is an [error](ref-compiler-errors.md#unused-value). So put the operator at the end:
+
+```kraken body error
+let total = 1
+    - 2
+print(total)
+```
+
+```text
+error: this line does nothing
+  = help: to go on with the line before, put the `-` at its end:
+              let total = 1 -
+                  2
+```
+
+## Lines that do nothing
+
+A line that is only a value has to be used. `count == 1`, `x + 1` or a name on a line of its own is an error, because it does nothing. A call is fine, also with `try`, `else` or `? :` around it:
+
+```kraken
+fn log(text: &str) -> int {
+    print(text)
+    return text.len() as int
+}
+
+fn main() {
+    log("start")
+    let count = "12".parse_int() else 0
+    count > 10 ? log("many") : log("few")
+}
+//> start
+//> many
+```
+
+The last line of a [closure](ref-closures.md), or of a block that gives a value, is its result. A function needs a `return` for that.
+
 ## Blocks
 
 Code between `{` and `}` is a block. A variable exists until the end of the block it is in, and then its value is [freed](ref-ownership.md).

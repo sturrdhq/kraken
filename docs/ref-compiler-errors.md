@@ -322,6 +322,23 @@ error: `log` does not return a value
 
 **Fix:** Call it on a line of its own.
 
+### unused-value
+
+A line is only a value, and [nothing uses it](ref-syntax.md#lines-that-do-nothing).
+
+```kraken body error
+let mut count = 0
+count == 1
+print(count)
+```
+
+```text
+error: nothing uses this comparison
+  = help: to give `count` a new value, write `=` instead of `==`
+```
+
+**Fix:** Do what the message says for this line. Often a `return` is missing, or an operator such as `||` or `-` has to go to the end of the line before.
+
 ### range-value
 
 A range only works in a `for` loop and as an index.
