@@ -10496,11 +10496,10 @@ impl<'a> CGenerator<'a> {
             .and_then(|(_, args)| args.first().cloned())
     }
 
-    /// Emits `park(self, timeout_ms, handler)` or `park_with(self, timeout_ms, state, handler)`, or for `writing` the
-    /// same as `park_with` until there is room to write. Before it comes the function that starts the new task, which
-    /// gives everything to the handler.
-    fn emit_park(&mut self, f: &IrFunction, tls: bool, writing: bool) {
-        let ret_ct = self.c_type(&Self::fn_ret_type(f));
+    /// Emits `park(self, timeout_ms, handler)` or `park_with(self, timeout_ms, state, handler)`, or one of the others that are
+    /// like `park_with`. `way` is the end of the name of the function in C. Before it comes the function that starts the new
+    /// task, which gives everything to the handler.
+    fn emit_park(&mut self, f: &IrFunction, tls: bool, way: &str) {
         let cname = c_fn_name(&f.name);
         let (Some((stream, _, stream_ty)), Some((handler, _, handler_ty))) = (f.params.first(), f.params.last()) else {
             unreachable!("`park` has a stream and a handler");
@@ -10526,14 +10525,13 @@ impl<'a> CGenerator<'a> {
         let drops = drops.join(";\n        ");
         args.push("_reason".to_string());
         let call = self.call_of_value(handler_ty, "_a.handler", &args, "");
-        let to_write = if writing { "_to_write" } else { "" };
         let (closed, start, keep) = if tls {
             // The handle in the arguments is still an owner, also when somebody has closed the connection.
-            (format!("v{stream}.f_raw == 0"), format!("kr_tls_park{to_write}((KrTls*)(uintptr_t)v{stream}.f_raw"), "")
+            (format!("v{stream}.f_raw == 0"), format!("kr_tls_park{way}((KrTls*)(uintptr_t)v{stream}.f_raw"), "")
         } else {
             let keep = "    /* Its number can already belong to something else, so the stream must not close it again. */\n    \
-                        if (_reason.tag == 3) _a.stream.f_fd = -1;\n";
-            (format!("v{stream}.f_fd < 0"), format!("kr_net_park{to_write}((int)v{stream}.f_fd"), keep)
+                        if (_a.why == EBADF) _a.stream.f_fd = -1;\n";
+            (format!("v{stream}.f_fd < 0"), format!("kr_net_park{way}((int)v{stream}.f_fd"), keep)
         };
         writeln!(
             self.out,
@@ -10552,14 +10550,9 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
 }}
 {sig} {{
     _KrParkArgs_{cname} _a = {{ 0, v{handler}, v{stream}{value} }};
-    int _err = {closed} ? EBADF : {start}, v{timeout}, _kr_park_tramp_{cname}, &_a, sizeof(_a));
-    if (_err != 0) {{
-        {drops};
-    }}
-    {ret_ct} _res;
-    _res.is_ok = _err == 0;
-    _res.err = _err == 0 ? (KrStr){{ NULL, 0, 0 }} : kr_err_text(_err);
-    return _res;
+    _a.why = {closed} ? EBADF : {start}, v{timeout}, _kr_park_tramp_{cname}, &_a, sizeof(_a));
+    /* The system has no room for it, or the connection was closed before. The handler still has to run once. */
+    if (_a.why != 0) kr_note_spawn(_kr_park_tramp_{cname}, &_a, sizeof(_a));
 }}
 ",
             own = self.own_value(handler_ty, "_a.handler"),
@@ -11064,6 +11057,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             template,
             "std/net::TcpStream.park"
                 | "std/net::TcpStream.park_with"
+                | "std/net::park_to_try"
                 | "std/net::TcpStream.park_writing_with"
                 | "std/net::UnixStream.park"
                 | "std/net::UnixStream.park_with"
@@ -11071,7 +11065,12 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 | "std/tls::TlsStream.park_with"
                 | "std/tls::TlsStream.park_writing_with"
         ) {
-            self.emit_park(f, template.starts_with("std/tls::"), template.ends_with(".park_writing_with"));
+            let way = match template {
+                "std/net::park_to_try" => "_to_try",
+                _ if template.ends_with(".park_writing_with") => "_to_write",
+                _ => "",
+            };
+            self.emit_park(f, template.starts_with("std/tls::"), way);
             return true;
         }
 
@@ -11342,7 +11341,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             "std/fs::open" => fallible_fd(&ret_ct, &format!("kr_fs_open_read(v{}, &_fd)", p(0))),
             "std/fs::File.read" => {
                 let call = format!("kr_fs_read_next((int)v{}->f_fd, &_tmp, v{}, &_got)", p(0), p(2));
-                read_piece(&ret_ct, p(0), p(1), &call)
+                read_piece(&ret_ct, p(0), p(1), "size_t", &call)
             }
             "std/fs::File.close" => format!("    int _fd = (int)v{}.f_fd;\n    kr_sys_close(&_fd);", p(0)),
             "std/fs::write_file" => format!(
@@ -11729,7 +11728,11 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             ),
             "std/net::TcpStream.read" | "std/net::UnixStream.read" => {
                 let call = format!("kr_net_read((int)v{}->f_fd, &_tmp, v{}, v{}, &_got)", p(0), p(2), p(3));
-                read_piece(&ret_ct, p(0), p(1), &call)
+                read_piece(&ret_ct, p(0), p(1), "size_t", &call)
+            }
+            "std/net::read_now" => {
+                let call = format!("kr_net_read_now((int)v{}->f_fd, &_tmp, v{}, &_got)", p(0), p(2));
+                read_piece(&ret_ct, p(0), p(1), "int64_t", &call)
             }
             "std/net::TcpStream.write_all" | "std/net::UnixStream.write_all" => format!(
                 "\
@@ -11801,6 +11804,8 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     return _res;",
                 p(0)
             ),
+            "std/net::handles_of" => format!("    return kr_net_handles((int)v{}->f_fd);", p(0)),
+            "std/net::number_of" => format!("    return kr_net_share((int)v{}->f_fd);", p(0)),
             "std/net::TcpStream.clone_handle" => format!(
                 "\
     {ret_ct} _out;
@@ -13126,7 +13131,7 @@ fn two_texts(first: usize, rest: usize) -> String {
 
 /// Reads from the open file or connection `v{from}` to the end of the list `v{to}`: `call` adds the bytes to `_tmp` and
 /// writes their number to `_got`.
-fn read_piece(ret_ct: &str, from: usize, to: usize, call: &str) -> String {
+fn read_piece(ret_ct: &str, from: usize, to: usize, size: &str, call: &str) -> String {
     format!(
         "\
     {ret_ct} _res;
@@ -13136,7 +13141,7 @@ fn read_piece(ret_ct: &str, from: usize, to: usize, call: &str) -> String {
         return _res;
     }}
     KrStr _tmp = {{ v{to}->data, v{to}->len, v{to}->cap }};
-    size_t _got = 0;
+    {size} _got = 0;
     int _err = {call};
     v{to}->data = _tmp.ptr;
     v{to}->len = _tmp.len;

@@ -326,6 +326,12 @@ KR_UNUSED static KrNetShared* kr_net_shared(int fd) {
     return f == NULL ? NULL : (KrNetShared*)atomic_load_explicit(&f->shared, memory_order_acquire);
 }
 
+/* How many handles there are. If there is only one, nobody but its owner can make another. */
+KR_UNUSED static int kr_net_handles(int fd) {
+    KrNetShared* s = kr_net_shared(fd);
+    return s == NULL ? 1 : atomic_load(&s->handles);
+}
+
 /* Returns the number for another handle, which ends with `kr_net_close` or `kr_net_finish` too. That is -1, as for a
  * closed connection, if this one is closed, or if its number is larger than events.h can handle. */
 KR_UNUSED static int kr_net_share(int fd) {
@@ -796,6 +802,23 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
     }
 }
 
+/* The same without waiting. `got` is -1 if nothing is there. The error of `kr_net_read` for that looks like the one of a
+ * connection that has broken down. */
+KR_UNUSED static int kr_net_read_now(int fd, KrStr* to, size_t most, int64_t* got) {
+    if (most == 0) return EINVAL; /* 0 bytes would look like the end */
+    size_t room = KR_NET_PART < KR_SYS_MOST ? KR_NET_PART : KR_SYS_MOST;
+    if (most > room) most = room;
+    KrNetSeen seen = kr_net_seen(fd, false);
+    ssize_t n;
+    do n = kr_net_take(fd, to, most);
+    while (n < 0 && errno == EINTR);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return errno;
+    if (n < 0) kr_poll_has_read(fd, seen.state[0], SIZE_MAX);
+    else if (n > 0 && (size_t)n < most) kr_poll_has_read(fd, seen.state[0], (size_t)n);
+    *got = n;
+    return 0;
+}
+
 /* How long a write may take. The time starts again after `part` bytes.
  *
  * Linux only reports room when a third of all is free. Until the other side has taken so much, the
@@ -1046,7 +1069,14 @@ KR_UNUSED static int kr_net_park(int fd, int64_t timeout_ms, void (*run)(void* a
     return kr_net_park_by(fd, KR_POLL_IN, kr_time_limit(timeout_ms), KR_NOTE_LOOKS, run, args, size);
 }
 
-/* The same for a visitor who does not read, after `kr_net_write_some` found no more room. 0 means
+/* The same for a `run` that first reads without waiting, and parks again if nothing is there. So it needs one call to
+ * the system less. */
+KR_UNUSED static int kr_net_park_to_try(int fd, int64_t timeout_ms, void (*run)(void* args), const void* args,
+                                        size_t size) {
+    return kr_net_park_by(fd, KR_POLL_IN, kr_time_limit(timeout_ms), KR_NOTE_TRIES, run, args, size);
+}
+
+/* The same as `kr_net_park` for a visitor who does not read, after `kr_net_write_some` found no more room. 0 means
  * that there is room now, or an error. If the other side only says that it sends nothing more, that
  * is no reason, because it can still read.
  *

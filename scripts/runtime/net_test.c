@@ -1337,6 +1337,65 @@ static void park_closes(void) {
     }
 }
 
+/* Here the task looks itself, so a late report starts it too. */
+static void park_to_try(void) {
+    int a;
+    int b;
+    atomic_int s;
+    pair(&a, &b);
+    const int64_t limits[] = {-1, 60000};
+    for (int i = 0; i < 2; i++) {
+        Parked p = {77, a, &s, kr_str_from_view(lit("arguments"))};
+        atomic_store(&s, 0);
+        CHECK(kr_net_park_to_try(a, limits[i], parked_starts, &p, sizeof(p)) == 0, "park");
+        waits(&s);
+        kr_poll_event(a, KR_POLL_IN, 5, NULL);
+        starts_with(&s, 0);
+    }
+    Parked p = {77, a, &s, kr_str_from_view(lit("arguments"))};
+    atomic_store(&s, 0);
+    CHECK(kr_net_park_to_try(a, 50, parked_starts, &p, sizeof(p)) == 0, "park");
+    starts_with(&s, ETIMEDOUT);
+    CHECK(kr_net_write(b, lit("x"), 1000) == 0 && kr_net_wait(a, 10000) == 0, "it has arrived");
+    p = (Parked){77, a, &s, kr_str_from_view(lit("arguments"))};
+    atomic_store(&s, 0);
+    CHECK(kr_net_park_to_try(a, 60000, parked_starts, &p, sizeof(p)) == 0, "park");
+    starts_with(&s, 0);
+    expect(a, "x");
+    kr_net_close(&a);
+    kr_net_close(&b);
+}
+
+/* It says apart that nothing is there, that nothing comes any more, and that the connection has broken down. */
+static void read_now(void) {
+    int a;
+    int b;
+    int64_t n = 0;
+    KrStr got = {NULL, 0, 0};
+    pair(&a, &b);
+    CHECK(kr_net_read_now(a, &got, 100, &n) == 0 && n == -1 && got.len == 0, "nothing is there");
+    CHECK(kr_net_write(b, lit("hello"), 1000) == 0 && kr_net_wait(a, 10000) == 0, "it has arrived");
+    CHECK(kr_net_read_now(a, &got, 2, &n) == 0 && n == 2, "a part");
+    CHECK(kr_net_read_now(a, &got, 100, &n) == 0 && n == 3, "the rest");
+    CHECK(kr_strview_eq(view(&got), lit("hello")), "all of it");
+    CHECK(kr_net_read_now(a, &got, 100, &n) == 0 && n == -1, "nothing is left");
+    /* What it has learned must not hide what comes next. */
+    CHECK(kr_net_write(b, lit("more"), 1000) == 0 && kr_net_wait(a, 10000) == 0, "it has arrived");
+    CHECK(kr_net_read_now(a, &got, SIZE_MAX, &n) == 0 && n == 4, "more");
+    CHECK(kr_net_end_writing(b) == 0 && kr_net_wait(a, 10000) == 0, "the end");
+    for (int i = 0; i < 2; i++) CHECK(kr_net_read_now(a, &got, 100, &n) == 0 && n == 0, "nothing comes any more");
+    kr_net_close(&a);
+    kr_net_close(&b);
+    pair(&a, &b);
+    cut(&b);
+    CHECK(kr_net_wait(a, 10000) == 0, "it is broken");
+    CHECK(kr_net_read_now(a, &got, 100, &n) == ECONNRESET, "it says so");
+    kr_net_close(&a);
+    CHECK(kr_net_read_now(-1, &got, 100, &n) == EBADF, "no connection");
+    CHECK(kr_net_read_now(-1, &got, 0, &n) == EINVAL, "read nothing");
+    kr_str_drop(&got);
+}
+
 /* After an error, everything still belongs to the caller, and nobody waits for it. */
 static void park_errors(void) {
     atomic_int s;
@@ -1344,9 +1403,11 @@ static void park_errors(void) {
     int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     CHECK(fd >= 0 && close(fd) == 0, "a number without a file");
     const int bad[] = {-1, fd, INT_MAX};
+    /* The last one could be open. There is only no place for it. */
+    const int why[] = {EBADF, EBADF, EMFILE};
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         Parked p = {77, bad[i], &s, kr_str_from_view(lit("arguments"))};
-        CHECK(kr_net_park(bad[i], 1000, parked_starts, &p, sizeof(p)) == EBADF, "no connection");
+        CHECK(kr_net_park(bad[i], 1000, parked_starts, &p, sizeof(p)) == why[i], "no connection");
         CHECK(p.why == 77 && kr_strview_eq(view(&p.own), lit("arguments")), "the arguments are still here");
         kr_str_drop(&p.own);
     }
@@ -1633,6 +1694,69 @@ static void park_full(void) {
     kr_tasks_limit(KR_TASKS_MOST_SAFE);
 }
 
+/* What `park` in Kraken does if the system refuses: the handler still starts, with the reason. */
+typedef struct Refused {
+    int why;
+    int fd;
+    size_t number;
+} Refused;
+
+#define REFUSED 40
+static atomic_int refused_why[REFUSED];    /* what each handler has got */
+static atomic_int refused_starts[REFUSED]; /* how often it ran */
+static atomic_int refused_back;            /* how many are back from `park` */
+static atomic_int refused_early;           /* handlers that ran while there was no place for them */
+
+static void refused_starts_now(void* args) {
+    Refused* r = (Refused*)args;
+    atomic_store(&refused_why[r->number], r->why);
+    atomic_fetch_add(&refused_starts[r->number], 1);
+}
+
+static void refused_parks(void* args) {
+    Refused r = *(Refused*)args;
+    r.why = kr_net_park(r.fd, 1000, refused_starts_now, &r, sizeof(r));
+    CHECK(r.why != 0, "refused");
+    kr_note_spawn(refused_starts_now, &r, sizeof(r));
+    /* This one still has a place, and nobody took its time. */
+    atomic_fetch_add(&refused_back, 1);
+    if (kr_tasks.most == 1) {
+        kr_task_sleep_ms(1);
+        if (atomic_load(&refused_starts[r.number]) != 0) atomic_fetch_add(&refused_early, 1);
+    }
+}
+
+/* There are fewer places than tasks, and each task needs a second one for its handler. If it kept its own while it waits
+ * for that, all would wait for each other. */
+static void park_refused(void) {
+    const int bad[] = {-1, INT_MAX};
+    const int why[] = {EBADF, EMFILE};
+    const size_t most[] = {1, 2, 7};
+    for (size_t k = 0; k < sizeof(most) / sizeof(most[0]); k++) {
+        kr_tasks_limit(most[k]);
+        for (size_t i = 0; i < REFUSED; i++) {
+            atomic_store(&refused_why[i], 0);
+            atomic_store(&refused_starts[i], 0);
+        }
+        atomic_store(&refused_back, 0);
+        for (size_t i = 0; i < REFUSED; i++) {
+            Refused r = {0, bad[i % 2], i};
+            kr_spawn(refused_parks, &r, sizeof(r));
+        }
+        CHECK(kr_tasks_wait(180000), "all of them end");
+        CHECK(atomic_load(&refused_back) == REFUSED && atomic_load(&refused_early) == 0, "nobody keeps two places");
+        for (size_t i = 0; i < REFUSED; i++) {
+            CHECK(atomic_load(&refused_starts[i]) == 1, "exactly once");
+            CHECK(atomic_load(&refused_why[i]) == why[i % 2], "the reason");
+        }
+    }
+    kr_tasks_limit(KR_TASKS_MOST_SAFE);
+    /* Outside of a task it works too. */
+    Refused r = {EBADF, -1, 0};
+    kr_note_spawn(refused_starts_now, &r, sizeof(r));
+    CHECK(kr_tasks_wait(180000) && atomic_load(&refused_starts[0]) == 2, "from a thread");
+}
+
 /* The point of all this: visitors who say nothing need almost no memory. If all of them
  * then say something at once, they need only a few stacks. */
 #define QUIET 1000
@@ -1714,6 +1838,8 @@ static void park_stopped(void) {
 static void park(void) {
     park_reasons();
     park_late_reports();
+    park_to_try();
+    read_now();
     park_closes();
     CHECK(kr_tasks_wait(180000), "all of them end");
     park_errors();
@@ -1722,6 +1848,7 @@ static void park(void) {
     park_quiet();
     park_lowered();
     park_full();
+    park_refused();
     park_crowd(1);
     park_crowd(5);
     park_storm();

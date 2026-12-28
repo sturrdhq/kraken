@@ -78,7 +78,10 @@ pub fn starts_tasks(module: &IrModule, registry: &TypeRegistry, has_tls: bool) -
         let in_net = module == "std/net" || has_tls && module == "std/tls";
         template.starts_with("std/sync::spawn")
             || template.starts_with("std/sync::catch_panic")
-            || in_net && [".park", ".park_with", ".park_writing_with"].iter().any(|end| template.ends_with(end))
+            || in_net
+                && [".park", ".park_with", "::park_to_try", ".park_writing_with"]
+                    .iter()
+                    .any(|end| template.ends_with(end))
     };
     if module.functions.iter().any(IrFunction::starts_task) {
         return true;

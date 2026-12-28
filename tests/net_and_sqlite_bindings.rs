@@ -607,21 +607,19 @@ fn tcp() fails str {
 
     let mut out = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
     let there = try listener.accept(1000)
-    try there.park_with(5000, Visitor(name: str("ann"), said: said.sender.clone_handle()), answer)
+    there.park_with(5000, Visitor(name: str("ann"), said: said.sender.clone_handle()), answer)
     try out.write_str("hello", 1000)
     print(sync.wait_all(5000), said.receiver.recv() else str("nothing"))
 
     let quiet = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
     let there2 = try listener.accept(1000)
-    try there2.park(30, woke)
+    there2.park(30, woke)
     print(sync.wait_all(5000))
 
     let mut gone = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
     gone.close_now(0)
-    gone.park_with(5000, Visitor(name: str("bob"), said: said.sender), answer) else err {
-        print("not parked:", err)
-        return
-    }
+    gone.park_with(5000, Visitor(name: str("bob"), said: said.sender), answer)
+    print(sync.wait_all(5000), said.receiver.recv() else str("nothing"))
 }
 
 fn unix(path: &str) fails str {
@@ -629,7 +627,7 @@ fn unix(path: &str) fails str {
     let said = sync.channel[str](4)
     let mut out = try UnixStream.connect(path, 1000)
     let there = try listener.accept(1000)
-    try there.park_with(5000, said.sender, answer_unix)
+    there.park_with(5000, said.sender, answer_unix)
     try out.write_str("hi", 1000)
     try out.wait(1000)
     let mut buf: [u8] = []
@@ -662,7 +660,7 @@ fn stops() fails str {
     let listener = try TcpListener.bind("127.0.0.1", 0)
     let quiet = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
     let there = try listener.accept(1000)
-    try there.park(-1, woke)
+    there.park(-1, woke)
     let socket = try UdpSocket.bind("", 0)
     try net.stop()
     print(sync.wait_all(5000))
@@ -693,7 +691,7 @@ true ann: ready, 5 bytes
 woke: timed out 127.0.0.1
 true
 visitor gone: bob
-not parked: Bad file descriptor
+true bob: closed, Bad file descriptor
 unix answer: 2 [104, 105]
 unix: ready, 2 bytes
 second bind: Address already in use
@@ -773,10 +771,7 @@ fn send(stream: TcpStream, reply: Reply) {
         if sent == 0 {
             let timeout_ms = reply.timeout_ms
             let _ = said.send(str("no room"))
-            stream.park_writing_with(timeout_ms, reply, go_on) else err {
-                let _ = said.send(f"not parked: {err}")
-                return
-            }
+            stream.park_writing_with(timeout_ms, reply, go_on)
             return
         }
         reply.at += sent
@@ -838,10 +833,7 @@ fn closed(listener: &TcpListener, said: &Sender[str]) fails str {
     out.close_now(0)
     refused(&mut out)
     let reply = Reply(text: [], at: 0, timeout_ms: 0, said: said.clone_handle())
-    out.park_writing_with(100, reply, go_on) else err {
-        print(err)
-        return
-    }
+    out.park_writing_with(100, reply, go_on)
 }
 
 fn work() fails str {
@@ -869,6 +861,7 @@ fn work() fails str {
 
     print("a closed connection")
     try closed(&listener, &said.sender)
+    show_end(&said.receiver)
 
     print("a program that stops")
     let waits = try visitor(&listener, &said.sender, -1)
@@ -899,7 +892,7 @@ a closed connection
 nothing to send: 0
 Bad file descriptor
 reply gone
-Bad file descriptor
+closed true
 a program that stops
 reply gone
 stopped true
@@ -926,8 +919,8 @@ fn woke(stream: TcpStream, held: Held, reason: WakeReason) {}
 fn woke_unix(stream: UnixStream, held: &str, reason: WakeReason) {}
 
 fn leave(tcp: TcpStream, unix: UnixStream, name: &str) fails str {
-    try tcp.park_with(1000, Held(text: name), woke)
-    try unix.park_with(1000, name, woke_unix)
+    tcp.park_with(1000, Held(text: name), woke)
+    unix.park_with(1000, name, woke_unix)
 }
 
 struct Page {
@@ -937,7 +930,7 @@ struct Page {
 fn go_on(stream: TcpStream, page: Page, reason: WakeReason) {}
 
 fn send(stream: TcpStream, name: &str) fails str {
-    try stream.park_writing_with(1000, Page(lines: [name]), go_on)
+    stream.park_writing_with(1000, Page(lines: [name]), go_on)
 }
 
 fn main() {}

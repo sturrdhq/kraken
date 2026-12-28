@@ -138,7 +138,7 @@ fn woke(stream: TlsStream, out: Sender[str], reason: WakeReason) {
     let mut stream = stream
     let ready = when reason { Ready { true } _ { false } }
     if !ready {
-        let _ = out.send(when reason { Stopped { str("stopped") } _ { str("something else") } })
+        let _ = out.send(when reason { Stopped { str("stopped") } Closed { str("closed") } _ { str("something else") } })
         return
     }
     let mut buf: [u8] = []
@@ -274,19 +274,26 @@ fn parked(place: &Place, port: u16, trust: &Trust) fails str {
     let mut buf: [u8] = []
     // One byte of "hello ", so the others are already decrypted.
     print("read:", try tls.read(&mut buf, 1, 5000))
-    try tls.park_with(5000, out.sender.clone_handle(), woke)
+    tls.park_with(5000, out.sender.clone_handle(), woke)
     print("parked:", out.receiver.recv_timeout(10000) else str("nothing"))
     print("server:", place.heard())
 
     let mut quiet = try enter(place, port, trust)
     let mut rest: [u8] = []
     print("read:", try quiet.read(&mut rest, 100, 5000))
-    try quiet.park(50, woke_alone)
+    quiet.park(50, woke_alone)
+    print("server:", place.heard())
+
+    let mut gone = try enter(place, port, trust)
+    print("read:", try gone.read(&mut rest, 100, 5000))
+    gone.close_now(1000)
+    gone.park_with(-1, out.sender.clone_handle(), woke)
+    print("parked:", out.receiver.recv_timeout(10000) else str("nothing"))
     print("server:", place.heard())
 
     let mut last = try enter(place, port, trust)
     print("read:", try last.read(&mut rest, 100, 5000))
-    try last.park_with(-1, out.sender, woke)
+    last.park_with(-1, out.sender, woke)
     try net.stop()
     print("parked:", out.receiver.recv_timeout(10000) else str("nothing"))
     print("server:", place.heard())
@@ -327,6 +334,9 @@ fn main() {
         "server: http/1.1: 0 bytes, then the end",
         "read: 6",
         "alone: timed out",
+        "server: http/1.1: 0 bytes, then the end",
+        "read: 6",
+        "parked: closed",
         "server: http/1.1: 0 bytes, then the end",
         "read: 6",
         "parked: stopped",
@@ -425,10 +435,7 @@ fn send(stream: TlsStream, reply: Reply) {
         if sent == 0 {
             let timeout_ms = reply.timeout_ms
             let _ = said.send(str("no room"))
-            stream.park_writing_with(timeout_ms, reply, go_on) else err {
-                let _ = said.send(f"not parked: {err}")
-                return
-            }
+            stream.park_writing_with(timeout_ms, reply, go_on)
             return
         }
         reply.at += sent
@@ -521,13 +528,13 @@ import { TlsStream } from "std/tls"
 fn woke(stream: TlsStream, held: &str, reason: WakeReason) {}
 
 fn leave(stream: TlsStream, name: &str) fails str {
-    try stream.park_with(1000, name, woke)
+    stream.park_with(1000, name, woke)
 }
 
 fn go_on(stream: TlsStream, held: [&str], reason: WakeReason) {}
 
 fn send(stream: TlsStream, name: &str) fails str {
-    try stream.park_writing_with(1000, [name], go_on)
+    stream.park_writing_with(1000, [name], go_on)
 }
 
 fn main() {}
@@ -599,8 +606,8 @@ struct Connection {
 
     fn wait(self) fails str {
         when self.wire {
-            Plain(stream) { try stream.park(10, plain_again) }
-            Secure(stream) { try stream.park(10, secure_again) }
+            Plain(stream) { stream.park(10, plain_again) }
+            Secure(stream) { stream.park(10, secure_again) }
         }
     }
 }

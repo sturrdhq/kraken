@@ -888,7 +888,7 @@ does that without a task.
 ### Connection.park
 
 ```api
-fn park(self, timeout_ms: int, handler: fn(Connection, WakeReason)) fails str
+fn park(self, timeout_ms: int, handler: fn(Connection, WakeReason))
 ```
 
 Does the same as `park_with` without a `state`.
@@ -896,14 +896,16 @@ Does the same as `park_with` without a `state`.
 ### Connection.park_with
 
 ```api
-fn park_with[A](self, timeout_ms: int, state: A, handler: fn(Connection, A, WakeReason)) fails str
+fn park_with[A](self, timeout_ms: int, state: A, handler: fn(Connection, A, WakeReason))
 ```
 
 Lets the connection wait without a task until there is something to read. Then `handler(connection, state,
 reason)` runs exactly once in a new task, and `reason` is what `wait` would return. `sync.wait_all` waits for it.
 Pass a negative `timeout_ms` for no limit.
 
-If `read` hasn't given all bytes that arrived early, the handler starts at once.
+If `read` hasn't given all bytes that arrived early, the handler starts at once. With `Closed`, the handler runs
+too, for what it has to clean up. If there is no other handle, up to 16 KB can have been read when the handler
+starts, and `read` gives them first.
 
 Before a handler parks again, it can go on for as long as `conn.wait(0) == WakeReason.Ready`. Then what has
 arrived in the meantime needs no new task.
@@ -911,7 +913,7 @@ arrived in the meantime needs no new task.
 ### Connection.park_writing_with
 
 ```api
-fn park_writing_with[A](self, timeout_ms: int, state: A, handler: fn(Connection, A, WakeReason)) fails str
+fn park_writing_with[A](self, timeout_ms: int, state: A, handler: fn(Connection, A, WakeReason))
 ```
 
 Lets the connection wait without a task until there is room to write. See `net.TcpStream.park_writing_with`.

@@ -179,6 +179,14 @@ impl<'a> FnChecker<'a> {
                 let mut val_info = self.check_expr(value, annotated.as_ref());
                 self.named_closure = around_closure;
                 self.let_else = around;
+                if val_info.ty == Type::Void
+                    && name.name == "_"
+                    && let Some(help) = self.parks_always(value, "let _ =")
+                {
+                    let found = self.gives_nothing(value).with_help(help);
+                    self.report(found);
+                    val_info.ty = Type::Error;
+                }
                 self.needs_value(&mut val_info, value);
 
                 let final_ty = if let Some(exp) = &annotated {
