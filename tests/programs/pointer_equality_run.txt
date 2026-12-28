@@ -106,7 +106,9 @@ fn main() {
     let (o, p) = (Old(n: 1, note: "o"), Old(n: 1, note: "p"))
     print(&o == &p, o == p, &o != &p)
     let one: (&User)? = &a
-    print(one == &b, one == &c)
+    let same: (&User)? = &b
+    let other: (&User)? = &c
+    print(one == same, one == other)
     print(first_same([&c, &a], &b), first_same([&c], &b))
 }
 //> true false true true
