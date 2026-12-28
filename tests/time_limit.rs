@@ -6,6 +6,7 @@ use common::limit::InTime;
 use std::env;
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -128,6 +129,27 @@ fn a_program_that_ends_in_time_gives_its_output() {
     let out = shell("echo done").output_within(Duration::from_secs(60), long.as_bytes()).expect("sh");
     assert!(out.status.success() && out.stdout == b"done\n");
     assert!(Command::new("/no/such/program").output_in_time().is_err());
+}
+
+/// Linux doesn't start a program that anything still has open for writing, such as a process that another test starts.
+#[test]
+fn a_program_that_is_still_open_starts_a_moment_later() {
+    let program = env::temp_dir().join(format!("kraken_time_limit_open_{}", std::process::id()));
+    fs::write(&program, "#!/bin/sh\necho started\n").expect("a script");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("can run");
+    let open = fs::OpenOptions::new().append(true).open(&program).expect("the script");
+    let writes = Duration::from_millis(300);
+    let other = thread::spawn(move || {
+        thread::sleep(writes);
+        drop(open);
+    });
+    let start = Instant::now();
+    let out = Command::new(&program).output_in_time();
+    let took = start.elapsed();
+    other.join().expect("it only waits");
+    fs::remove_file(&program).expect("the script");
+    assert_eq!(out.expect("it starts").stdout, b"started\n");
+    assert!(took >= writes || !cfg!(target_os = "linux"), "{took:?}");
 }
 
 #[test]

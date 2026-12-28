@@ -19519,7 +19519,7 @@ beta-long-str gamma-long-str alpha-long-str\n\
         compile_c(&c_src, &bin, release, true, &CParts::default(), &Cpu::default(), None)
             .unwrap_or_else(|e| panic!("clang -Wall -Wextra -Werror failed:\n{e}\n--- C ---\n{c_src}"));
 
-        let out = Command::new(&bin).output().expect("failed to execute native Kraken binary");
+        let out = Command::new(&bin).output_in_time().expect("failed to execute native Kraken binary");
         let _ = fs::remove_file(&bin);
         let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
         out
