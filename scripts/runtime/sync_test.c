@@ -2547,7 +2547,7 @@ static void crowd_taken_have_a_turn(void) {
     atomic_store(&kr_tasks.look_helps, helps);
 }
 
-enum { WOKEN_PAIRS = 32, WOKEN_WORKERS = 4, WOKEN_ROUNDS = 10 };
+enum { WOKEN_PAIRS = 32, WOKEN_WORKERS = 4, WOKEN_SEEN = 10, WOKEN_ROUNDS = 1000 };
 static atomic_int woken_state;   /* 1: the large one runs, 2: all pairs are awake, 3: the large one has looked */
 static atomic_bool woken_waited; /* the one behind it did not begin while it ran */
 static atomic_int woken_rounds;  /* so often, one was behind it when all pairs were awake */
@@ -2565,9 +2565,19 @@ static void is_large_beside_woken(void* args) {
     atomic_store(&hogs_stop, true);
 }
 
+/* So many workers may be awake, and the watcher does not help. It sets `allowed` again each time that it looks, so a
+ * test must not write to that itself. */
+static void crowd_only_workers(size_t n) {
+    crowd_workers(n);
+    (void)crowd_no_help();
+}
+
 /* One worker has a large task, and has taken a small one that comes after it. All the others always have woken tasks,
  * so none of them searches, and there are no other new ones. The small one begins all the same, and long before the
- * large one ends. The others only come when all pairs are awake, or they would search first. */
+ * large one ends. The others only come when all pairs are awake, or they would search first.
+ *
+ * On a busy computer, the watcher can still wake another worker too early, and that one takes the small one. So this
+ * goes on until the case has come up a few times. */
 static void crowd_taken_beside_woken(void) {
     static KrChannel* c[WOKEN_PAIRS][2];
     bool helps = crowd_no_help();
@@ -2575,6 +2585,7 @@ static void crowd_taken_beside_woken(void) {
     atomic_store(&woken_waited, false);
     atomic_store(&woken_rounds, 0);
     for (int round = 0; round < WOKEN_ROUNDS; round++) {
+        if (atomic_load(&woken_rounds) == WOKEN_SEEN || atomic_load(&woken_waited)) break;
         atomic_store(&hogs_stop, false);
         atomic_store(&taken_all, 0);
         atomic_store(&woken_state, 0);
@@ -2589,7 +2600,7 @@ static void crowd_taken_beside_woken(void) {
         }
         while (atomic_load(&begun_now) < before + 2 * WOKEN_PAIRS) kr_time_sleep_ms(0);
         /* Only one worker may be awake now. The others sleep when they find nothing. */
-        atomic_store(&kr_tasks.allowed, 1);
+        crowd_only_workers(1);
         atomic_store(&taken_go, false);
         atomic_store(&taken_ready, 0);
         kr_spawn(holds_a_worker, NULL, 0);
@@ -2603,7 +2614,7 @@ static void crowd_taken_beside_woken(void) {
         for (int i = 0; i < WOKEN_PAIRS; i++) (void)kr_channel_send(c[i][0], &first, -1);
         atomic_store(&woken_state, 2);
         while (atomic_load(&woken_state) == 2) {}
-        atomic_store(&kr_tasks.allowed, WOKEN_WORKERS);
+        crowd_only_workers(WOKEN_WORKERS);
         kr_tasks_look(); /* whoever finds a task wakes the next one */
         CHECK(kr_tasks_wait(60000), "all of them end");
         for (int i = 0; i < WOKEN_PAIRS; i++) {
