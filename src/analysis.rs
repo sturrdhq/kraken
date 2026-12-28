@@ -972,8 +972,8 @@ fn is_bytes(ty: &Ty) -> bool {
 }
 
 /// True for something that a search in bytes takes as several of them.
-fn is_text_or_bytes(ty: &Ty) -> bool {
-    is_bytes(ty.target()) || matches!(ty.target(), Ty::Named(name) if name == "str")
+fn is_text_or_list(ty: &Ty) -> bool {
+    matches!(ty.target(), Ty::List(_) | Ty::Array(..)) || matches!(ty.target(), Ty::Named(name) if name == "str")
 }
 
 /// What each type parameter stands for: `T` is `int`.
@@ -6870,7 +6870,7 @@ impl Walker {
             ("push", Ty::List(item)) => Some((**item).clone()),
             ("append", Ty::List(_)) => Some(target.clone()),
             ("extend", Ty::List(_)) => Some(Ty::reference(false, target.clone())),
-            ("contains" | "index_of", ty) if is_bytes(ty) && matches!(&actual[..], [(given, _)] if is_text_or_bytes(given)) => {
+            ("contains" | "index_of", ty) if is_bytes(ty) && matches!(&actual[..], [(given, _)] if is_text_or_list(given)) => {
                 Some(bytes())
             }
             ("contains" | "index_of", Ty::List(item) | Ty::Array(item, _)) => {

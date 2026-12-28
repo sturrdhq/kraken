@@ -151,11 +151,12 @@ fn main() {
     // 0 and bytes above 127 are bytes like all others.
     let odd = [0u8, 200, 0, 255, 200]
     print(
-        odd.index_of(&[0u8, 255]),
-        odd.contains(&[255u8, 200, 0]),
-        odd.ends_with(&[200u8]),
+        odd.index_of(&[0, 255]),
+        odd.contains(&[0xFF, 0xC8, 0]),
+        odd.ends_with(&[200]),
         odd[..] > "zz",
     )
+    print(odd.contains(&[]), odd.split(&[0xFF, 0xC8]).len(), odd.contains(&odd))
 }
 //> true false true true false
 //> 17 none 0 4 4
@@ -165,6 +166,7 @@ fn main() {
 //> true 4 true
 //> true 4
 //> 2 false true false
+//> true 2 true
 === parts of bytes
 struct Table { rows: [u8] }
 

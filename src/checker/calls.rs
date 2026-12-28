@@ -3140,8 +3140,9 @@ impl<'a> FnChecker<'a> {
         if let ExprKind::Literal(lit) = &value.kind {
             return matches!(lit, Literal::Str(_));
         }
+        // The numbers in `bytes.contains(&[0xFF, 0xD8])` only become bytes when the argument is checked.
         let (ty, _) = self.type_of(value);
-        is_bytes(ty.behind_pointers()) || ty.behind_pointers().is_text()
+        matches!(ty.behind_pointers(), Type::List(_) | Type::Array(..)) || ty.behind_pointers().is_text()
     }
 
     /// Checks `[T].contains(value)` and `[T; N].contains(value)`.

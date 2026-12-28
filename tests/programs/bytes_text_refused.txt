@@ -199,3 +199,13 @@ fn f() -> &[u8] {
     return own.trim()
 }
 //> cannot return a borrow of local variable `own`
+=== a number that is not a byte in a search
+fn f(b: &[u8]) {
+    print(b.contains(&[1, 300]))
+}
+//> integer literal `300` does not fit in `u8`
+=== other numbers in a search
+fn f(b: &[u8], other: &[int]) {
+    print(b.index_of(other))
+}
+//> type mismatch: expected `&[u8]`, found `&[i64]`
