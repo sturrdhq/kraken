@@ -538,40 +538,53 @@ mod tests {
     #[test]
     fn a_program_that_does_not_end() {
         let folder = std::env::temp_dir();
+        // What has to work gets a lot of time, because on a busy computer `sh` alone can need a second to start. Only what has
+        // to be stopped gets a short limit.
         let short = Duration::from_millis(300);
-        let run = |script: &str, most, longest| run_for(sh(script), &folder, b"in\n", most, short, longest);
+        let run_within = |script: &str, most, silent, longest| run_for(sh(script), &folder, b"in\n", most, silent, longest);
+        let run = |script: &str, most| run_within(script, most, LONGEST, LONGEST);
         let from_git = |why: &str| Err(Failed { why: why.to_string(), is_from_git: true });
         let stopped = |why: &str| Err(Failed { why: why.to_string(), is_from_git: false });
-        assert_eq!(run("cat; echo out; echo no >&2", 100, LONGEST), Ok(b"in\nout\n".to_vec()));
-        assert_eq!(run("echo 'fatal: no\u{1b}[2J \u{202e}such' >&2; exit 3", 100, LONGEST), from_git("fatal: no[2J such"));
-        let said = run("echo 'Warning: x\nHost key verification failed.\nfatal: no' >&2; exit 3", 1000, LONGEST);
+        assert_eq!(run("cat; echo out; echo no >&2", 100), Ok(b"in\nout\n".to_vec()));
+        assert_eq!(run("echo 'fatal: no\u{1b}[2J \u{202e}such' >&2; exit 3", 100), from_git("fatal: no[2J such"));
+        let said = run("echo 'Warning: x\nHost key verification failed.\nfatal: no' >&2; exit 3", 1000);
         assert_eq!(said, from_git("Host key verification failed.\n  fatal: no"));
         // ssh says why, and git only that it didn't work.
         let ssh = "kex_exchange_identification: read: Connection reset by peer";
         let git = "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.";
-        let said = run(&format!("echo 'progress\n{ssh}\nConnection reset by 10.0.0.1 port 22\n{git}' >&2; exit 128"), 1000, LONGEST);
+        let said = run(&format!("echo 'progress\n{ssh}\nConnection reset by 10.0.0.1 port 22\n{git}' >&2; exit 128"), 1000);
         assert_eq!(said, from_git(&format!("{ssh}\n  Connection reset by 10.0.0.1 port 22\n  fatal: Could not read from remote repository.")));
-        assert_eq!(run("sleep 30", 100, LONGEST), stopped("nothing came for 0 seconds"));
-        assert_eq!(run("while :; do echo .; sleep 0.05; done", 1_000_000, short * 2), stopped("it took more than 0 minutes"));
-        assert_eq!(run("yes", 1000, LONGEST), stopped("it is too large"));
-        assert_eq!(run("kill -9 $$", 1000, LONGEST), from_git("git was stopped by signal 9"));
+        assert_eq!(run_within("sleep 30", 100, short, LONGEST), stopped("nothing came for 0 seconds"));
+        assert_eq!(run_within("while :; do echo .; sleep 0.05; done", 1_000_000, LONGEST, short * 2), stopped("it took more than 0 minutes"));
+        assert_eq!(run("yes", 1000), stopped("it is too large"));
+        assert_eq!(run("kill -9 $$", 1000), from_git("git was stopped by signal 9"));
 
         // Everything that it started is stopped too.
         let file = folder.join(format!("kraken_git_{}", std::process::id()));
-        let script = format!("(sleep 1; echo x > '{}') & sleep 30", file.display());
-        assert!(run(&script, 100, LONGEST).is_err());
-        thread::sleep(Duration::from_millis(1200));
-        assert!(!file.exists());
+        let script = format!("(while :; do echo x >> '{}'; sleep 0.05; done) & sleep 60", file.display());
+        // With the shortest limit it may be stopped before it has started anything.
+        let has_started = [1, 4, 16, 64].iter().any(|&times| {
+            let why = format!("nothing came for {} seconds", (short * times).as_secs());
+            assert_eq!(run_within(&script, 100, short * times, LONGEST), stopped(&why));
+            file.exists()
+        });
+        assert!(has_started);
+        thread::sleep(short);
+        let size = || std::fs::metadata(&file).expect("the file").len();
+        let before = size();
+        thread::sleep(short * 2);
+        assert_eq!(size(), before);
+        std::fs::remove_file(&file).expect("the file");
         // A helper that goes on and keeps the pipes open doesn't hold anything up, also with a session of its own. Everything
         // from the program itself is there.
         let start = Instant::now();
-        assert_eq!(run("sleep 30 & echo x", 100, LONGEST), Ok(b"x\n".to_vec()));
-        let own = "perl -MPOSIX -e 'exit if fork; POSIX::setsid(); sleep 30'";
-        assert_eq!(run(&format!("{own}; echo x"), 100, LONGEST), Ok(b"x\n".to_vec()));
-        assert_eq!(run(&format!("{own}; echo 'fatal: x' >&2; exit 1"), 100, LONGEST), from_git("fatal: x"));
-        assert_eq!(run(&format!("{own}; sleep 30"), 100, LONGEST), stopped("nothing came for 0 seconds"));
-        let long = run(&format!("{own}; head -c 5000000 /dev/zero"), 5_000_000, LONGEST).expect("works");
+        assert_eq!(run("sleep 60 & echo x", 100), Ok(b"x\n".to_vec()));
+        let own = "perl -MPOSIX -e 'exit if fork; POSIX::setsid(); sleep 60'";
+        assert_eq!(run(&format!("{own}; echo x"), 100), Ok(b"x\n".to_vec()));
+        assert_eq!(run(&format!("{own}; echo 'fatal: x' >&2; exit 1"), 100), from_git("fatal: x"));
+        assert_eq!(run_within(&format!("{own}; sleep 60"), 100, short, LONGEST), stopped("nothing came for 0 seconds"));
+        let long = run(&format!("{own}; head -c 5000000 /dev/zero"), 5_000_000).expect("works");
         assert_eq!(long.len(), 5_000_000);
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(start.elapsed() < Duration::from_secs(55));
     }
 }

@@ -12,6 +12,8 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::clang::run;
+
 /// The files of the release that are needed, unchanged.
 pub static SOURCE: &[u8] = include_bytes!("awslc/source.tar.gz");
 
@@ -190,20 +192,6 @@ pub fn build(platform: &str, dir: &Path, extra: &[&str], out: &Path) -> Result<(
     std::fs::rename(&made, out)
         .or_else(|_| std::fs::copy(&made, out).map(|_| ()))
         .map_err(|e| format!("cannot write `{}`: {e}", out.display()))
-}
-
-fn run(command: &mut Command) -> Result<(), String> {
-    let name = command.get_program().to_string_lossy().into_owned();
-    let out = command
-        .output()
-        .map_err(|e| format!("cannot start `{name}`: {e}"))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    Err(format!(
-        "`{name}` failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    ))
 }
 
 // ---- Unpacking ----
