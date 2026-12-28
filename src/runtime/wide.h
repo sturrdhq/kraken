@@ -34,6 +34,16 @@ KR_UNUSED static inline kr_u128 kr_wide_known(kr_u128 a, uint64_t by, uint64_t t
         *rest = low % by;
         return low / by;
     }
+#if defined(__x86_64__)
+    /* The instruction is faster if its result has at most 32 bits, as in `a * small % by`. For a very large `by`, the question
+     * alone costs more than that. */
+    if (up > 0 && high < by >> 32) {
+        uint64_t all;
+        __asm__("divq %4" : "=a"(all), "=d"(left) : "a"(low), "d"(high), "r"(by) : "cc");
+        *rest = left;
+        return all;
+    }
+#endif
     /* The rest of a division is below `by`, and so is the upper half of the product of two of them. */
     if (high >= by) {
         first = high / by;
@@ -42,16 +52,6 @@ KR_UNUSED static inline kr_u128 kr_wide_known(kr_u128 a, uint64_t by, uint64_t t
     high = high << up | (low >> 1 >> (63 - up));
     low <<= up;
     by <<= up;
-#if defined(__x86_64__)
-    /* The instruction is faster if its result has at most 32 bits, as in `a * small % by`. For a very large `by`, the question
-     * alone costs more than that. */
-    if (up > 0 && high < by >> 32) {
-        uint64_t second;
-        __asm__("divq %4" : "=a"(second), "=d"(left) : "a"(low), "d"(high), "r"(by) : "cc");
-        *rest = left >> up;
-        return (kr_u128)first << 64 | second;
-    }
-#endif
     const uint64_t second = kr_wide_turned(high, low, by, turned, &left);
     *rest = left >> up;
     return (kr_u128)first << 64 | second;
