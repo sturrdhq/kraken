@@ -333,6 +333,8 @@ $ ";
     assert_eq!(headings("http.get"), ["## http.get", "## std/http.get"]);
     assert_eq!(headings("std/http.get"), ["## std/http.get"]);
     assert_eq!(headings("std/http.Call.get"), ["## std/http.Call.get"]);
+    let wrong = docs("next_to_std", "std/http.zzzzzz").2;
+    assert_eq!(wrong, "error: the docs have no `zzzzzz` for `std/http`\nhelp: `kraken docs std/http` shows what is there\n");
     assert_eq!([&headings("--page http")[0], &headings("--page std/http")[0]], ["# http", "# std/http"]);
     let (code, _, err) = docs("broken", "colors.Color.mix");
     assert!(code == Some(1) && err.ends_with("The libraries of this project can't be read, `kraken check` says why\n"), "{err}");

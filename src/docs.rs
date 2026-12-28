@@ -29,6 +29,9 @@ const OWN_TYPES: [(&str, &str); 7] = [
     ("ref-floats", "float"),
 ];
 
+/// Almost every type has these two, so the docs explain them only once.
+const EVERYWHERE: [(&str, &str); 2] = [("copy", "ref-ownership.html#copy"), ("string", "ref-traits.html#debug")];
+
 /// About as many letters as an answer has at most. Only a whole page can have more.
 const MOST: usize = 4500;
 /// So many entries are shown in full. If there are more, each one gets a line.
@@ -169,7 +172,8 @@ fn look_up<'e, 't>(entries: &'e [Entry<'t>], asked: &str) -> Result<(Vec<&'e Ent
         return look_up(entries, if is_std { asked.split('(').next().unwrap_or(asked) } else { short });
     }
     if let Some((owner, member)) = name.rsplit_once('.').filter(|(owner, member)| !owner.is_empty() && !member.is_empty()) {
-        return member_of(entries, owner, member, &has(member)).map_err(|failure| failure.unwrap_or_else(|| nothing(entries, asked, name)));
+        let found = member_of(entries, owner, member, &has(member), is_std);
+        return found.map_err(|failure| failure.unwrap_or_else(|| nothing(entries, asked, name)));
     }
     if let Some((first, _)) = name.split_once(' ') {
         let found = has(first);
@@ -187,7 +191,12 @@ fn member_of<'e, 't>(
     owner: &str,
     member: &str,
     all: &[&'e Entry<'t>],
+    is_std: bool,
 ) -> Result<(Vec<&'e Entry<'t>>, String), Option<Failure>> {
+    let everywhere = || {
+        let place = EVERYWHERE.iter().find(|(name, _)| *name == member).map(|(_, place)| *place);
+        place.and_then(|place| entries.iter().find(|entry| entry.is_at(place))).map(|entry| (vec![entry], String::new()))
+    };
     let is_for_owner = |place: &str| OWN_TYPES.iter().find(|(page, _)| place.split('#').next() == Some(&format!("{page}.html")));
     let other_name = || {
         let mut places = words().filter(|(kind, names, _)| *kind == "names" && names.split(", ").any(|n| n == owner));
@@ -195,9 +204,15 @@ fn member_of<'e, 't>(
     };
     // `Vec` is a list, and `HashMap` a map.
     if let Some((page, own)) = OWN_TYPES.iter().find(|(_, own)| own.eq_ignore_ascii_case(owner)).or_else(other_name) {
-        let called = |name: &str| entries.iter().filter(|e| e.name.is_some()).find(|e| e.names().any(|n| *n == format!("{own}.{name}")));
+        // A `[u8]` is a list too.
+        let owns: &[&str] = if *own == "bytes" { &["bytes", "list"] } else { &[own] };
+        let of_own = |own: &str, name: &str| entries.iter().find(|e| e.names().any(|n| *n == format!("{own}.{name}")));
+        let called = |name: &str| owns.iter().find_map(|own| of_own(own, name));
         if let Some(found) = called(member) {
             return Ok((vec![found], String::new()));
+        }
+        if let Some(found) = everywhere() {
+            return Ok(found);
         }
         // Not without capital letters, because `String` isn't what somebody means who asks for `str.string`.
         let lines = || words().filter(|(kind, names, _)| *kind != "search" && names.split(", ").any(|n| n == member));
@@ -211,9 +226,14 @@ fn member_of<'e, 't>(
         if !found.is_empty() {
             return Ok((found, format!("The docs have no `{member}` for `{owner}`. What to use in Kraken:\n\n")));
         }
-        return Err(Some(no_member(entries, owner, member, &[format!("{own}.")], !all.is_empty())));
+        let starts: Vec<String> = owns.iter().map(|own| format!("{own}.")).collect();
+        return Err(Some(no_member(entries, owner, member, &starts, !all.is_empty())));
     }
-    let starts = starts_in(entries, owner);
+    let mut starts = starts_in(entries, owner);
+    // Next to a library called `http`, the names of the other one start with `std/`.
+    let is_taken = is_std && starts.iter().any(|start| start.starts_with("std/"));
+    starts.retain(|start| !is_taken || start.starts_with("std/"));
+    let owner = if is_taken { format!("std/{owner}") } else { owner.to_string() };
     if starts.is_empty() {
         // For `text.split`, the method is enough, because `text` is a variable.
         return if all.is_empty() { Err(None) } else { Ok((all.to_vec(), String::new())) };
@@ -221,7 +241,13 @@ fn member_of<'e, 't>(
     // `fs.read` is the one of `fs.File`.
     let is_inside = |entry: &&&Entry| entry.names().any(|name| starts.iter().any(|start| name.starts_with(start)));
     let inside: Vec<&Entry> = all.iter().filter(is_inside).copied().collect();
-    if inside.is_empty() { Err(Some(no_member(entries, owner, member, &starts, !all.is_empty()))) } else { Ok((inside, String::new())) }
+    if !inside.is_empty() {
+        return Ok((inside, String::new()));
+    }
+    // A module such as `http` is no type.
+    let is_type = owner.rsplit(['.', '/']).next().is_some_and(|last| last.starts_with(char::is_uppercase));
+    let everywhere = if is_type { everywhere() } else { None };
+    everywhere.ok_or_else(|| Some(no_member(entries, &owner, member, &starts, !all.is_empty())))
 }
 
 /// How the names of everything in a type or a module start: `http.Call.` for `Call`. Nothing does for a variable such as
@@ -630,6 +656,7 @@ fn link(text: &str) -> Option<(&str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::{METHODS, On};
     use crate::json::Json;
 
     fn docs(asked: &str) -> String {
@@ -711,7 +738,7 @@ fn parse_int(&self) -> int?
         for (asked, expected) in [
             ("http.Call.port", "error: the docs have no `port` for `http.Call`\nhelp: similar names: `http.Call.part`, `http.Call.post`. `kraken docs port` shows what has this name\n"),
             ("http.Request.from", "error: the docs have no `from` for `http.Request`\nhelp: similar names: `http.Request.form`. `kraken docs from` shows what has this name\n"),
-            ("str.string", "error: the docs have no `string` for `str`\nhelp: `kraken docs string` shows what has this name\n"),
+            ("str.port", "error: the docs have no `port` for `str`\nhelp: `kraken docs port` shows what has this name\n"),
             ("Call.zzzzzz", "error: the docs have no `zzzzzz` for `Call`\nhelp: `kraken docs Call` shows what is there\n"),
         ] {
             assert_eq!(failure(asked), expected);
@@ -728,6 +755,35 @@ fn parse_int(&self) -> int?
         assert_eq!(first_lines("Vec.push"), ["## list.push"]);
         assert_eq!(first_lines("xs.push")[0], "## list.push");
         assert_eq!(first_lines("text.split"), first_lines("split"));
+    }
+
+    /// Everything that the compiler knows for a built-in type is there. If a method is new, it needs an entry.
+    #[test]
+    fn every_built_in_method_has_an_answer() {
+        let mut count = 0;
+        for method in METHODS {
+            let owners: &[&str] = match method.on {
+                On::Any | On::Value => &["str", "list", "bytes", "map", "int", "float", "http.Headers"],
+                On::Text | On::StrType => &["str"],
+                On::List | On::Array | On::Items => &["list", "bytes"],
+                On::TextList => &["list"],
+                On::Bytes => &["bytes"],
+                On::Map => &["map"],
+                On::Optional => &["optional"],
+                On::Float => &["float"],
+                On::Int | On::SignedInt | On::UnsignedInt => &["int"],
+                On::CharType => &["char"],
+            };
+            for owner in owners {
+                let asked = format!("{owner}.{}", method.name);
+                assert!(!docs(&asked).starts_with("The docs have no"), "{asked}");
+                count += 1;
+            }
+        }
+        assert!(count > 130, "{count}");
+        for (asked, first) in [("bytes.push", "list.push"), ("int.copy", ".copy()"), ("http.Headers.copy", ".copy()"), ("str.string", "Debug")] {
+            assert_eq!(first_lines(asked)[0], format!("## {first}"));
+        }
     }
 
     #[test]
