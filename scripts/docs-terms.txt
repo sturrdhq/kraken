@@ -96,6 +96,9 @@ search match, switch, case, pattern matching -> ref-when.html
 search ternary, conditional, elif, else if -> ref-if.html
 search enumerate, index and value, loop with index, loop counter -> ref-loops.html#count-the-items
 search foreach, loop, for each, iterate -> ref-loops.html
+search park, idle connection, idle connections, many connections, epoll, kqueue -> std-net.html#many-silent-connections
+search chars, runes, characters, code points -> ref-loops.html#collections
+search split_whitespace, fields, words, tokenize -> ref-text.html#split
 search target-cpu, march, native, avx, simd, cpu -> tool-cli.html#for-one-processor
 search iterator, generator -> ref-iterators.html
 search lambda, closure, anonymous function, arrow function, capture, move closure, fnmut -> ref-closures.html
