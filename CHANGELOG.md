@@ -32,6 +32,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`join` is faster with short words**: on Linux, 1,000 words of up to 12 letters take about 65% less time with x86-64, and 35% less with ARM. Joining only two texts takes about 17% more time on ARM.
 - **`checked_add` and `checked_mul` are faster on x86-64**: in a loop on Linux with an AMD processor, `checked_mul` of an `int` takes about 65% less time, and `checked_add` 35% less.
 - **Writing CSV with short values in quotes is faster**, such as `4"` or `a, b`. Values in quotes with 9 to 15 letters take slightly longer than before.
+- **Dropping a value that contains itself is faster**, such as a tree or a `Json`. So reading a JSON text of an unknown shape takes less time too, above all for short messages and for files with many numbers.
 
 ### Repaired
 
@@ -42,6 +43,11 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **A busy program could say "timed out" although everything had come in time**: bytes, a new connection or a message that came before the limit, while the program was held up for a moment. Now it looks once more after the limit before it gives up. This holds for `std/net`, for servers and calls of `std/http`, and for encrypted connections. An encrypted message of 16 KB or more could also be missed when a program only asked whether something is there, without waiting.
 - **A program whose tasks all wait for each other ends with a message.** At most 65,536 tasks can be open at the same time (16,384 on many Linux systems), or as many as `sync.set_task_limit` allows. If all of them waited for the end of another one, or to start one more, as in a recursion that starts a task at each level, the program stood still without a word. Now that is a panic with the line that wanted to start one more, and `sync.catch_panic` can catch it: `too many tasks: 65536 are open, and each of them waits for another one to end. Start fewer at the same time, or allow more with sync.set_task_limit`. As long as one of them can go on, because it calculates, sleeps, or waits for a channel, a lock or a connection, nothing changes: whoever wants to start one more waits until a place is free.
 - **A crash in a long chain of tasks keeps its message visible.** If each task waits for the next one and the last one crashes, all of them crash. Now only the first 8 of them say `the task that this waits for has crashed`, and the last of those says that the others do so without a message. Before, 1,000 tasks printed that line 1,000 times after the message that says why.
+
+### Changes that break programs
+
+- **Fields of a type that contains itself now close in the order in which they are written**, and items of a list from first to last, as the documentation promises. In `struct Tree { kids: [Tree], file: File }`, `file` closed before all the `kids`, and now it closes after them. Before, the lists, maps and optionals with more values of the same type came after all other fields, and the last of them came first. This only matters if you wrote a `close` for something inside, and one has to come before another. What is more than 24 levels deep still closes in the old order. Each value closes once, however deep it is.
+
 
 ## 0.6.0
 
