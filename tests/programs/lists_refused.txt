@@ -734,7 +734,7 @@ fn main() {
     xs.push(str("b"))
     print(last)
 }
-//> cannot call `.push()` on `xs` while it is borrowed by `last`
+//> cannot push into `xs` while it is borrowed
 
 === list_moves_while_its_first_item_is_borrowed
 fn eat(xs: [str]) {}
@@ -745,7 +745,7 @@ fn main() {
     eat(xs)
     print(first)
 }
-//> cannot move `xs` while it is borrowed by `first`
+//> cannot move `xs` while it is borrowed
 
 === last_item_of_a_list_that_is_gone
 fn last_word() -> &str? {
@@ -754,7 +754,7 @@ fn last_word() -> &str? {
 }
 
 fn main() { print(last_word()) }
-//> a borrow
+//> cannot return a borrow of local variable `words`
 
 === change_through_last
 fn main() {
@@ -762,7 +762,7 @@ fn main() {
     let last = xs.last() else { return }
     *last = 2
 }
-//> read-only
+//> cannot assign through a read-only `&` borrow
 
 === last_of_a_map
 fn main() { let ages = ["Ada": 36]

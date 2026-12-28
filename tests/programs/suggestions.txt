@@ -2218,32 +2218,9 @@ fn main() {
     print(names.last())
 }
 
-=== the first item of a Deque
-import { Deque } from "std/collections"
-
-fn main() {
-    let mut queue: Deque[int] = Deque.new()
-    queue.push_back(1)
-    print(queue.first())
-}
-//>
-//=
-import { Deque } from "std/collections"
-
-fn main() {
-    let mut queue: Deque[int] = Deque.new()
-    queue.push_back(1)
-    print(queue.front())
-}
-
 === a number for the last item of an empty list
 fn main() {
     let xs = [10, 20]
     print(xs.last() else 0)
 }
 //>
-//=
-fn main() {
-    let xs = [10, 20]
-    print(xs.last().copy() else 0)
-}

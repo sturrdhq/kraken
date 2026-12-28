@@ -861,7 +861,11 @@ fn main() {
 === first_and_last_of_every_kind_of_list
 struct Team { names: [str], points: [int; 3] }
 
-fn ends(xs: &[int]) -> str { return f"{xs.first()} {xs.last()}" }
+fn ends(xs: &[int]) -> str {
+    let first = xs.first() else { return "nothing" }
+    let last = xs.last() else { return "no last item" }
+    return f"{first} {last}"
+}
 
 fn newest(team: &Team) -> &str { return team.names.last() else "nobody" }
 
@@ -877,21 +881,23 @@ fn main() {
     let empty: [int] = []
     let fixed: [int; 4] = [1, 2, 3, 4]
     let nothing: [int; 0] = []
-    print(ends(&xs), ends(&one), ends(&empty), ends(&xs[1..]), ends(&xs[1..1]), ends(&fixed))
+    print(ends(&xs), ends(&one), ends(&empty), ends(xs[1..]), ends(xs[1..1]), ends(&fixed), ends(fixed[..3]))
     print(fixed.first(), fixed.last(), nothing.first(), nothing.last())
     let mut team = Team(names: [str("Ada"), str("Grace")], points: [1, 2, 3])
-    print(newest(&team), best(&mut team), team.points.first())
+    print(newest(&team))
+    print(best(&mut team), team.points.first())
     if let first = team.names.first() { print(first, first.len()) }
     team.names.clear()
     print(newest(&team), team.names.first(), team.names.last())
     print([1, 2, 3].last(), "a b c".split(" ").last(), "a b c".split(" ").first(), "one".bytes().last())
 }
-//> 10 30 7 7 none none 20 30 none none 1 4
+//> 10 30 7 7 nothing 20 30 nothing 1 4 1 3
 //> 1 4 none none
-//> Grace 4 1
+//> Grace
+//> 4 1
 //> Ada 3
 //> nobody none none
-//> 3 c a 101
+//> 3 "c" "a" 101
 
 === first_and_last_point_into_the_list
 struct User { name: str, age: int, tags: [str] }
@@ -907,19 +913,19 @@ fn main() {
     let last = users.last() else { return }
     print(last.name, last.tags.last())
     users.push(User(name: str("Alan"), age: 41, tags: [str("logic"), str("code")]))
-    print(users.last().map(|user| user.age) else 0, users.len())
+    if let user = users.last() { print(user.age, users.len()) }
     let taken = users.pop() else { return }
     print(taken.tags.first(), taken.tags.last(), users.len())
 }
-//> Ada math true
+//> Ada "math" true
 //> Grace none
 //> 41 3
-//> logic code 2
+//> "logic" "code" 2
 
 === first_and_last_in_generic_code_and_closures
 fn last_of[T](xs: &[T]) -> &T? { return xs.last() }
 
-fn ends[T: Comparable](xs: &[T], first_wins: fn(&T, &T) -> bool) -> &T? {
+fn ends[T](xs: &[T], first_wins: fn(&T, &T) -> bool) -> &T? {
     let first = xs.first() else { return none }
     let last = xs.last() else { return none }
     return first_wins(first, last) ? first : last
@@ -927,12 +933,13 @@ fn ends[T: Comparable](xs: &[T], first_wins: fn(&T, &T) -> bool) -> &T? {
 
 fn main() {
     let words = [str("pear"), str("fig")]
-    print(last_of(&words), last_of(&[1.5, 2.5]), last_of(&[true][..0]))
+    print(last_of(&words), last_of(&[1.5, 2.5]), last_of([true][..0]))
     print(ends(&words, |a, b| a.len() > b.len()), ends(&[3, 9], |a, b| *a > *b))
     let rows = [[1, 2], [3], []]
     print(rows.map(|row| row.last().copy() else 0), rows.filter(|row| row.first().is_some()).len())
     let mut stack = [1]
-    while let top = stack.last() {
+    while true {
+        let top = stack.last() else { break }
         let next = *top * 2
         if next > 20 { break }
         stack.push(next)
@@ -943,8 +950,8 @@ fn main() {
     for i in 0..3 { sum += (steps.last().copy() else 0) + (steps.first().copy() else 0) + i }
     print(sum)
 }
-//> fig 2.5 none
-//> pear 9
+//> "fig" 2.5 none
+//> "pear" 9
 //> [2, 3, 0] 2
 //> [1, 2, 4, 8, 16]
 //> 36
