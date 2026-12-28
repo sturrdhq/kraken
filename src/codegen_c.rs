@@ -10518,11 +10518,6 @@ impl<'a> CGenerator<'a> {
             args.push("_a.state".to_string());
             value = format!(", v{state}");
         }
-        // If nothing starts, the connection, the value and the handler still belong to this function. The last one closes
-        // first, as everywhere: the value can stand for something that needs the connection.
-        let owned = [f.params.last(), state, f.params.first()].into_iter().flatten();
-        let drops: Vec<String> = owned.filter_map(|(id, _, ty)| self.emit_drop_call(ty, &format!("&v{id}"))).collect();
-        let drops = drops.join(";\n        ");
         args.push("_reason".to_string());
         let call = self.call_of_value(handler_ty, "_a.handler", &args, "");
         let (closed, start, keep) = if tls {
