@@ -94,7 +94,7 @@ fn main() {
 | :--- | :--- |
 | A field is missing, or is `null` | An error. For a `T?`, it is `none` |
 | A name that the struct doesn't have | It is skipped |
-| The same name twice | An error |
+| The same name twice | An error for a field of the struct, and in a map. A [`Json`](#json-without-a-struct) takes it |
 | `7.0` for an `int` | It is 7. For `7.5`, there is an error |
 | A number that doesn't fit, such as 300 for a `u8` | An error |
 
@@ -365,6 +365,8 @@ fn main() {
 //> line 1, column 2: expected a name in double quotes, but the text ended
 ```
 
+If a name is there twice, a `Json` has both, and `get` gives the last one. To refuse such a text, read it into a struct or a map.
+
 To write JSON piece by piece, make the values yourself:
 
 ```kraken
@@ -420,10 +422,11 @@ type, it is a `Json`. The value has to be the whole text.
 let team: Team = try json.parse(text)
 ```
 
-It follows RFC 8259, so there are no comments and no comma after the last value. For a struct:
+It follows RFC 8259, so there are no comments and no comma after the last value. If a name is there twice, a
+`Json` has both, and in a map that is an error. For a struct:
 - Names have to be the same as those of the fields. Other names are skipped.
 - A field that is missing is an error, unless it is a `T?`. Then it is `none`, and so is `null`.
-- A name that is there twice is an error.
+- A field that is there twice is an error.
 - A number has to fit the type of the field. `7.0` is a whole number, and `7.5` is not.
 
 A variant of an enum is `"Red"` or `{"type": "Circle", "r": 1.5}`, with `type` anywhere in the object.
