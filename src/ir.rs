@@ -7,8 +7,8 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, SigPlaces, TEXT_OF,
-    TextOp, Type, TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
+    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, NumberOp, REPLACE, SigPlaces,
+    TEXT_OF, TextOp, Type, TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
     pointee_expected, version_name,
 };
 
@@ -610,6 +610,28 @@ pub enum IrInst {
         elem_ty: Type,
         /// For `i` and for `j`.
         at: [Span; 2],
+    },
+    /// `data.read_u32_le(index)`, where `data` is a `[u8]` or `[u8; N]`.
+    ReadNumber {
+        dst: LocalId,
+        op: NumberOp,
+        data: IrPlace,
+        auto_deref: bool,
+        data_ty: Type,
+        index: LocalId,
+        bounds_elided: bool,
+        at: Span,
+    },
+    /// `data.write_u32_le(index, val)`.
+    WriteNumber {
+        op: NumberOp,
+        data: IrPlace,
+        auto_deref: bool,
+        data_ty: Type,
+        index: LocalId,
+        val: LocalId,
+        bounds_elided: bool,
+        at: Span,
     },
     ArrayInit {
         dst: LocalId,
@@ -1433,6 +1455,12 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_place(object, "place", &mut errors);
                         check_local(*more, "more", &mut errors);
                     }
+                    IrInst::ReadNumber { dst: value, data, index, .. }
+                    | IrInst::WriteNumber { val: value, data, index, .. } => {
+                        check_place(data, "data", &mut errors);
+                        check_local(*index, "index", &mut errors);
+                        check_local(*value, "value", &mut errors);
+                    }
                     IrInst::ListSwap {
                         list: place, i, j, ..
                     }
@@ -1774,6 +1802,12 @@ fn fmt_inst(inst: &IrInst) -> String {
         }
         IrInst::ListJoin { dst, list, sep, .. } => {
             format!("%{dst} = list_join(%{list}, %{sep})")
+        }
+        IrInst::ReadNumber { dst, op, data, index, .. } => {
+            format!("%{dst} = {}({}, %{index})", op.name(), fmt_place(data))
+        }
+        IrInst::WriteNumber { op, data, index, val, .. } => {
+            format!("{}({}, %{index}, %{val})", op.name(), fmt_place(data))
         }
         IrInst::ListSwap { list, i, j, .. } => {
             format!("list_swap({}, %{i}, %{j})", fmt_place(list))
@@ -5421,6 +5455,35 @@ impl<'a> FnLowerer<'a> {
         val
     }
 
+    /// `data.read_u32_le(at)` and `data.write_u32_le(at, n)`.
+    fn lower_number_op(
+        &mut self,
+        op: NumberOp,
+        data: IrPlace,
+        auto_deref: bool,
+        data_ty: Type,
+        args: &[CallArg],
+    ) -> Option<LocalId> {
+        let (first, at) = (&args[0].value, args[0].value.span);
+        let index = self.lower_index_value(first)?;
+        let bounds_elided = match (&data_ty, &first.kind) {
+            (Type::Array(_, len), ExprKind::Literal(Literal::Int { value, .. })) => {
+                *len >= op.bytes() && *value <= (len - op.bytes()) as u128
+            }
+            _ => false,
+        };
+        let number = Type::Int(op.number);
+        if !op.writes {
+            let dst = self.new_local("_number", number);
+            self.emit(IrInst::ReadNumber { dst, op, data, auto_deref, data_ty, index, bounds_elided, at });
+            return Some(dst);
+        }
+        let given = self.lower_expr(&args[1].value, Some(&number))?;
+        let val = self.coerce_if_needed(given, &number);
+        self.emit(IrInst::WriteNumber { op, data, auto_deref, data_ty, index, val, bounds_elided, at });
+        None
+    }
+
     /// Like `value_behind_pointers`, for a place.
     fn place_behind_pointers(&mut self, mut place: IrPlace, mut ty: Type) -> (IrPlace, Type) {
         while let Type::Ref { inner, .. } = &ty
@@ -7503,6 +7566,14 @@ impl<'a> FnLowerer<'a> {
 
         if let Some(op) = ItemsOp::method(&method.name) {
             return self.lower_on_list(op, method.span, object, lowered, args);
+        }
+
+        if let Some(op) = NumberOp::method(&method.name)
+            && let Some((data, data_ty, _)) = self.lower_object_place(object, lowered)
+        {
+            let (data, ty) = self.place_behind_pointers(data, data_ty);
+            let (data_ty, auto_deref) = unwrap_ref_type(&ty);
+            return self.lower_number_op(op, data, auto_deref, data_ty, args);
         }
 
         // Mutating list/array/map methods need a place.
@@ -9698,11 +9769,14 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
         }
         // Whitelisted: read-only/in-place methods that never change length or buffer.
         ExprKind::Call { callee, args } => {
-            if let ExprKind::Field { object, field } = &callee.kind
-                && matches!(
-                    field.name.as_str(),
+            let keeps_length = |name: &str| {
+                matches!(
+                    name,
                     "len" | "is_empty" | "get" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes"
-                )
+                ) || NumberOp::method(name).is_some()
+            };
+            if let ExprKind::Field { object, field } = &callee.kind
+                && keeps_length(&field.name)
                 && unwrap_derefs_ident(object) == Some(var_name)
             {
                 return args.iter().any(|a| expr_may_mutate_var(&a.value, var_name));
@@ -10386,7 +10460,7 @@ fn reassociate_loop_carried_minmax(f: &mut IrFunction) {
                             written_containers.insert(root);
                         }
                     }
-                    IrInst::ArraySwap { arr, .. } => {
+                    IrInst::ArraySwap { arr, .. } | IrInst::WriteNumber { data: arr, .. } => {
                         if let Some(root) = ir_place_local_root(arr) {
                             written_containers.insert(root);
                         }

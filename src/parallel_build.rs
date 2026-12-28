@@ -1411,6 +1411,7 @@ KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic(const char* msg
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_bytes(const char* of, size_t bytes, size_t idx, bool below, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at);
@@ -1486,6 +1487,7 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_panic_at kr_rt_panic_at
 #define kr_panic_oob kr_rt_panic_oob
 #define kr_panic_array_oob kr_rt_panic_array_oob
+#define kr_panic_bytes kr_rt_panic_bytes
 #define kr_panic_assert kr_rt_panic_assert
 #define kr_panic_part kr_rt_panic_part
 #define kr_panic_room kr_rt_panic_room
@@ -1968,6 +1970,7 @@ _Noreturn void kr_rt_panic(const char* msg) { kr_panic(msg); }
 _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at) { kr_panic_at(msg, at); }
 _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_oob(idx, len, at); }
 _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_array_oob(idx, len, at); }
+_Noreturn void kr_rt_panic_bytes(const char* of, size_t bytes, size_t idx, bool below, size_t len, const KrAt* at) { kr_panic_bytes(of, bytes, idx, below, len, at); }
 _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at) { kr_panic_assert(msg, at); }
 _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at) { kr_panic_part(from, to, len, at); }
 _Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at) { kr_panic_room(more, one, many, at); }
