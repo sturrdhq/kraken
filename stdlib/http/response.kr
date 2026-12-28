@@ -132,8 +132,12 @@ pub struct Response {
     /// When the server stops, `wait` returns `Stopped`. What you still do then, such as waiting for the answer to a
     /// goodbye, has to take less time than `ServerConfig.shutdown_timeout_ms`, or `listen` fails.
     ///
-    /// While `run` waits, it keeps its task, which needs 12 to 21 KB. For many connections that are silent most of the
-    /// time, use `Connection.park_with`, which needs less than 1 KB for each.
+    /// When the last handle is gone, the server says that no more comes, and closes the connection when the visitor has
+    /// left, at the latest after a second. So they get all that was written, also if they have sent something that nobody
+    /// has read.
+    ///
+    /// While `run` waits, it keeps its task, which needs about 12 KB, and more if its functions keep much on the stack. For
+    /// many connections that are silent most of the time, use `Connection.park_with`, which needs less than 1 KB for each.
     pub fn take_over(protocol: &str, run: fn(Connection)) -> Response {
         let slash = protocol.find("/") else protocol.len()
         let version = protocol.slice(slash + 1, protocol.len()) else "1"
@@ -163,8 +167,9 @@ pub struct Response {
     /// Nobody knows before how long the answer is. So a visitor can't see whether it was complete or the connection broke.
     /// Say it at the end of the content if that matters.
     ///
-    /// Limits, panics, memory and the end of the server are the same as for `take_over`, and these connections have a
-    /// place in `ServerConfig.max_taken_connections` too. For a HEAD request, the visitor only gets the start.
+    /// Limits, panics, memory, the end of the connection and the end of the server are the same as for `take_over`, and
+    /// these connections have a place in `ServerConfig.max_taken_connections` too. For a HEAD request, the visitor only
+    /// gets the start. What is in `body` of this response is never sent.
     pub fn stream(kind: &str, run: fn(Connection)) -> Response {
         assert(
             !kind.is_empty() && !has_control(kind),

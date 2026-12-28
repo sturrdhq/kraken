@@ -22,8 +22,10 @@ import { Mutex, Shared } from "std/sync"
 /// }
 /// ```
 ///
-/// A task that waits needs 12 to 21 KB. For many connections that are silent most of the time, use `park_with`, which
-/// needs less than 1 KB for each. The connection closes when its last handle goes out of scope.
+/// A task that waits needs about 12 KB, and more if its functions keep much on the stack. For many connections that are
+/// silent most of the time, use `park_with`, which needs less than 1 KB for each. The connection closes when its last
+/// handle goes out of scope. One from the server does that in two steps, so that the other side still gets all that was
+/// written, see `Response.take_over`.
 pub struct Connection {
     stream: net.TcpStream
     common: Common
@@ -144,7 +146,8 @@ pub struct Connection {
     pub fn shutdown(&self) { self.stream.shutdown() }
 
     /// Gives back this handle now. If it is the last one, this closes the connection, and waits up to `timeout_ms` until
-    /// the other side has got everything.
+    /// the other side has got everything. For a connection from the server, it doesn't have to wait, because the server
+    /// does that without a task.
     pub fn close_now(&mut self, timeout_ms: int) {
         self.stream.close_now(timeout_ms)
         self.common = Common(early: none, place: none)
@@ -214,18 +217,33 @@ struct Common {
 /// A place among the connections that can be taken over. It goes back when the last handle is gone.
 struct TakenPlace {
     waiting: Mutex[Waiting]
+    // One more handle, so that the connection is still open then.
+    stream: net.TcpStream
 
-    auto fn close(self) { self.waiting.update(|waiting| waiting.taken -= 1) }
+    /// If the server closed the connection while there is something that nobody has read, the system would take the end
+    /// of what was written away from the visitor. So this only says that no more comes, and then waits for them to leave.
+    auto fn close(self) {
+        self.waiting.update(|waiting| waiting.taken -= 1)
+        let mut stream = self.stream.clone_handle()
+        stream.shutdown_write() else _ { return }
+        let mut ignored: [u8] = []
+        // Most have left already, or do it soon.
+        let is_there = (stream.read(&mut ignored, READ_BYTES, 0) else 1) > 0
+        if !is_there { return }
+        let ends_at = clock.monotonic_ns() + LAST_MS * 1000000
+        stream.park_with(LAST_MS, ends_at, leave) else _ { return }
+    }
 }
 
 /// Returns `none` if there are `most` already.
-fn take_place(waiting: Mutex[Waiting], most: int) -> Shared[TakenPlace]? {
+fn take_place(stream: &net.TcpStream, waiting: Mutex[Waiting], most: int) -> Shared[TakenPlace]? {
     let has_room: bool = waiting.with_lock(|waiting| {
         if waiting.taken >= most { return false }
         waiting.taken += 1
         return true
     })
-    return has_room ? sync.shared(TakenPlace(waiting: waiting)) : none
+    if !has_room { return none }
+    return sync.shared(TakenPlace(waiting: waiting, stream: stream.clone_handle()))
 }
 
 struct Early {
@@ -298,7 +316,7 @@ struct Leaver {
 /// Sends the start of the response, and starts a task that calls `run`. Or tells the visitor that there is no room.
 fn hand_over(visitor: Leaver, run: fn(Connection)) {
     let mut stream = visitor.stream
-    let place = take_place(visitor.waiting, visitor.config.max_taken_connections) else {
+    let place = take_place(&stream, visitor.waiting, visitor.config.max_taken_connections) else {
         refuse(stream, &visitor.config)
         return
     }
