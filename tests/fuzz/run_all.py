@@ -849,7 +849,7 @@ def main():
         ),
         (
             "leaveblock",
-            [py, os.path.join(FUZZ_DIR, "leaveblock.py"), kraken, os.path.join(tmp, "leave")] + ["--quick"] * args.quick,
+            [py, os.path.join(FUZZ_DIR, "leaveblock.py"), kraken, os.path.join(tmp, "leave")] + [f"--quick={seed}"] * args.quick,
             lambda out: [],
         ),
         (
