@@ -592,18 +592,18 @@ fn bytes_follow_the_rules_of_text() {
 #[test]
 fn text_of_bytes_follows_the_rules_of_text() {
     let (refused, fine) = programs_with_texts();
-    let refused = translated(&refused, with_text);
-    assert!(refused.len() > 1, "{}", refused.len());
-    for (name, src, want, errs) in &refused {
-        if errs.first().map(|found| &found.message) != Some(want) { println!("REFUSED {name}: want {want}\n   got {:?}\n{src}\n", errs.first().map(|e| &e.message)); }
+    let mut refused = translated(&refused, with_text);
+    // `.text()` repairs a `str` where a `&str` belongs.
+    refused.retain(|(_, _, want, _)| !want.starts_with("type mismatch"));
+    assert!(refused.len() > 400, "{}", refused.len());
+    for (name, src, _, errs) in refused {
+        assert!(!errs.is_empty(), "{name}: this program must be refused:\n{src}");
     }
-    println!("REFUSED ALL {}", refused.len());
     let fine = translated(&fine, with_text);
-    println!("FINE ALL {}", fine.len());
+    assert!(fine.len() > 80, "{}", fine.len());
     for (name, src, _, errs) in fine {
-        if !errs.is_empty() { println!("FINE {name}: {errs:?}\n{src}"); }
+        assert!(errs.is_empty(), "{name}: {errs:?}\n{src}");
     }
-    panic!("look");
 }
 
 /// Loops over maps, text and types with their own `next`.
