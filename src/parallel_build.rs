@@ -1199,6 +1199,7 @@ typedef struct KrAt {
 extern KrHashKeys kr_hash_keys;
 
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic(const char* msg);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_quiet(void);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at);
@@ -1290,6 +1291,7 @@ KR_CALM extern void kr_rt_stack_guard_start(void);
 KR_CALM extern void kr_rt_stack_guard_end(void);
 
 #define kr_panic kr_rt_panic
+#define kr_panic_quiet kr_rt_panic_quiet
 #define kr_panic_at kr_rt_panic_at
 #define kr_panic_oob kr_rt_panic_oob
 #define kr_panic_array_oob kr_rt_panic_array_oob
@@ -1929,6 +1931,7 @@ extern void kr_rt_stack_guard_back(void);
 /// `KRAKEN_TEXT_H`, and `SHOW_HELPERS` once from `runtime.o`.
 static KR_RUNTIME_EXPORTS_C: &str = r#"
 _Noreturn void kr_rt_panic(const char* msg) { kr_panic(msg); }
+_Noreturn void kr_rt_panic_quiet(void) { kr_panic_quiet(); }
 _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at) { kr_panic_at(msg, at); }
 _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_oob(idx, len, at); }
 _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_array_oob(idx, len, at); }
