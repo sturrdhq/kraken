@@ -306,6 +306,7 @@ typedef struct KrWorker {
     bool shared_last;     /* that was so for the last one */
     unsigned others;      /* so many in KR_IN_TURN went since the last one in KR_YIELDED */
     unsigned others_most; /* after so many, one in KR_YIELDED is next */
+    unsigned yields;      /* so many of those have gone here */
     unsigned holder_yields; /* so often a task with a lock has yielded here */
     uintptr_t low;   /* its own stack */
     uintptr_t high;
@@ -1584,7 +1585,10 @@ KR_UNUSED static KrTask* kr_worker_next_in_turn(KrWorker* w) {
         w->others = only_others ? 0 : w->others + 1u;
         if (t != NULL || only_others) return t;
     }
-    KrTask* t = kr_worker_next_of(w, KR_YIELDED);
+    /* If there are too many for the queue here, the others also get their turns. */
+    KrTask* t = ++w->yields % 8u == 0 ? kr_shared_pop_tasks(w, KR_YIELDED) : NULL;
+    if (t == NULL) t = kr_worker_next_of(w, KR_YIELDED);
+    else kr_worker_takes(w, KR_YIELDED);
     if (t == NULL) return kr_worker_next_of(w, KR_IN_TURN); /* somebody else has taken it */
     w->others = 0;
     w->others_most = yielded == 0 ? 1u : kr_queue_len(&w->ready[KR_IN_TURN]) / yielded + 1u;
@@ -1698,7 +1702,6 @@ KR_UNUSED static bool kr_worker_begins_new(KrWorker* w) {
 /* Now and then a worker calls this before it looks at its own tasks. Otherwise the others could wait
  * forever. */
 KR_UNUSED KR_NOINLINE static KrTask* kr_worker_look_around(KrWorker* w) {
-    if (w->turns % 128u == 0) return kr_shared_pop_tasks(w, KR_YIELDED);
     if (w->turns % 16u == 0) return kr_shared_pop_tasks(w, KR_IN_TURN);
     KrTask* t = kr_shared_pop_tasks(w, KR_FIRST);
     if (t == NULL && kr_queue_is_empty(&w->ready[KR_FIRST])) {

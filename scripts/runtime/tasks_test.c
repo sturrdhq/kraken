@@ -1002,7 +1002,9 @@ static void shrinks_and_waits(void* args) {
 static void shrinks(void) {
     kr_task_shrink(); /* does nothing outside of a task */
     const int n = 100;
+#if defined(__linux__)
     size_t before = memory_now();
+#endif
     for (int round = 0; round < 3; round++) {
         for (int i = 0; i < n; i++) {
             unsigned times = (unsigned)i + 1u;
@@ -1404,6 +1406,7 @@ static void order(void) {
 static atomic_bool busy_over;
 static atomic_int busy_us; /* so long is one turn */
 static atomic_int yield_turns;
+static atomic_int yield_all; /* so many tasks have had three turns */
 static atomic_int hand_turns;
 static atomic_int news_before; /* so many turns there were when the news came */
 static int news_waits[NEWS_ROUNDS];
@@ -1416,8 +1419,9 @@ static void busy_turn(atomic_int* turns) {
 
 static void busy_yields(void* args) {
     (void)args;
-    while (!atomic_load(&busy_over)) {
+    for (int n = 0; !atomic_load(&busy_over); n++) {
         busy_turn(&yield_turns);
+        if (n == 2) atomic_fetch_add(&yield_all, 1);
         kr_task_yield();
     }
     atomic_fetch_add(&ended, 1);
@@ -1493,6 +1497,9 @@ static void busy(int yields, int pairs, int us, int* middle) {
     CHECK(pairs <= 8, "room for all pairs");
     atomic_store(&busy_over, false);
     atomic_store(&busy_us, us);
+    atomic_store(&yield_all, 0);
+    atomic_store(&yield_turns, 0);
+    atomic_store(&hand_turns, 0);
     if (middle != NULL) kr_spawn(waits_for_news, NULL, 0);
     for (int i = 0; i < yields; i++) kr_spawn(busy_yields, NULL, 0);
     for (int i = 0; i < pairs; i++) {
@@ -1501,9 +1508,12 @@ static void busy(int yields, int pairs, int us, int* middle) {
             kr_spawn(busy_hands, &h, sizeof(h));
         }
     }
-    kr_time_sleep_ms(20);
-    atomic_store(&yield_turns, 0);
-    atomic_store(&hand_turns, 0);
+    bool from_start = yields > (int)KR_QUEUE_SIZE;
+    if (!from_start) {
+        kr_time_sleep_ms(20);
+        atomic_store(&yield_turns, 0);
+        atomic_store(&hand_turns, 0);
+    }
     if (middle != NULL) {
         for (int i = 0; i < NEWS_ROUNDS; i++) {
             KrWait* w;
@@ -1515,6 +1525,8 @@ static void busy(int yields, int pairs, int us, int* middle) {
         }
         qsort(news_waits, NEWS_ROUNDS, sizeof(int), by_size);
         *middle = news_waits[NEWS_ROUNDS / 2];
+    } else if (from_start) {
+        while (atomic_load(&yield_all) < yields) kr_time_sleep_ms(1);
     } else {
         while (atomic_load(&yield_turns) + atomic_load(&hand_turns) < 20000) kr_time_sleep_ms(1);
     }
@@ -1548,6 +1560,10 @@ static void news(void) {
     busy(32, 1, 0, NULL);
     CHECK(atomic_load(&yield_turns) > 20000 / 4, "many that yield get their turns");
     CHECK(atomic_load(&hand_turns) > 20000 / 4, "the others get every second one");
+    /* More than the queue of a worker has room for. */
+    const int many = 3 * (int)KR_QUEUE_SIZE;
+    busy(many, 0, 0, NULL);
+    CHECK(atomic_load(&yield_turns) < 120 * many, "each of many that yield gets its turns");
 }
 
 /* ---- Mistakes ---- */
