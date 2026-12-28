@@ -137,6 +137,13 @@ struct Outside {
     statement: Option<Span>,
 }
 
+/// Whether the type `found` of what leaves a closure becomes a `str` because of `ty`, which leaves it in another place: first
+/// `fail "not found"` and then `fail f"no {name}"`. A `&str` is copied into a `str` by itself, and the other way round the text
+/// would be gone.
+fn becomes_own_text(found: &Type, ty: &Type) -> bool {
+    *found == Type::StrView && *ty == Type::Str
+}
+
 /// How messages call a closure.
 const CLOSURE: &str = "this closure";
 
@@ -614,7 +621,7 @@ impl<'a> FnChecker<'a> {
     /// Writes down the type of what a closure gives, for a generic function that works out its types from that.
     pub(super) fn closure_gives(&mut self, ty: &Type) {
         if let Some(closure) = self.closures.last_mut()
-            && !closure.gives.as_ref().is_some_and(is_known)
+            && !closure.gives.as_ref().is_some_and(|gives| is_known(gives) && !becomes_own_text(gives, ty))
             // The type of `[]` is worth a message, if it stays like that. After a mistake there is no type, but a value.
             && (is_known(ty) || closure.can_give_nothing && !ty.is_never())
         {
@@ -696,7 +703,7 @@ impl<'a> FnChecker<'a> {
     pub(super) fn closure_fails(&mut self, ty: &Type) {
         if let Some(closure) = self.closures.last_mut() {
             closure.can_fail = true;
-            if closure.fails.is_none() && is_known(ty) {
+            if closure.fails.as_ref().is_none_or(|fails| becomes_own_text(fails, ty)) && is_known(ty) {
                 closure.fails = Some(ty.clone());
             }
         }
