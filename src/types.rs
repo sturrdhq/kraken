@@ -552,6 +552,16 @@ impl FromSource {
     }
 }
 
+/// A `&[u8]`, which a text in quotes can be.
+pub fn bytes_view() -> Type {
+    Type::make_ref(false, Type::List(Box::new(Type::Int(IntType::U8))))
+}
+
+/// True for `[u8]` and `[u8; N]`.
+pub fn is_bytes(ty: &Type) -> bool {
+    matches!(ty, Type::List(item) | Type::Array(item, _) if **item == Type::Int(IntType::U8))
+}
+
 /// The functions of text that are written in C. They are checked and called like declared ones, with
 /// the signature that `sig` gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -579,6 +589,13 @@ pub enum TextOp {
     FromUtf8,
     /// `str.from_utf8(bytes)` with a list that is given away. Its memory becomes the text.
     TakeUtf8,
+    /// `trim` for bytes. The one for text also knows the white space that isn't ASCII.
+    TrimBytes,
+    /// `lines` for bytes.
+    LinesOfBytes,
+    /// The opposite of `Bytes`, for what the IR does with bytes as with text. The result can have bytes that aren't text, so
+    /// no program gets it.
+    OfBytes,
 }
 
 impl TextOp {
@@ -602,6 +619,46 @@ impl TextOp {
             "bytes" => Self::Bytes,
             _ => return None,
         })
+    }
+
+    /// The method `name` of a `[u8]`, `[u8; N]` or `&[u8]`.
+    pub fn of_bytes(name: &str) -> Option<Self> {
+        Some(match name {
+            "contains" => Self::Contains,
+            "index_of" => Self::Find,
+            "starts_with" => Self::StartsWith,
+            "ends_with" => Self::EndsWith,
+            "split" => Self::Split,
+            "trim" => Self::TrimBytes,
+            "lines" => Self::LinesOfBytes,
+            _ => return None,
+        })
+    }
+
+    /// Whether a list has a method with this name too, which takes one item: `bytes.contains(0)`.
+    pub fn can_take_item(self) -> bool {
+        matches!(self, Self::Contains | Self::Find)
+    }
+
+    /// `sig` for bytes: every text in it is a `&[u8]`.
+    pub fn sig_of_bytes(self) -> FnSig {
+        fn of_bytes(ty: Type) -> Type {
+            match ty {
+                Type::StrView => bytes_view(),
+                Type::Ref { mutable: false, inner } if *inner == Type::Str => bytes_view(),
+                Type::List(item) => Type::List(Box::new(of_bytes(*item))),
+                Type::Optional(inner) => Type::Optional(Box::new(of_bytes(*inner))),
+                ty => ty,
+            }
+        }
+        let sig = self.sig();
+        let name = match self {
+            Self::Find => "[u8].index_of".to_string(),
+            _ => sig.name.replace("str.", "[u8]."),
+        };
+        let renamed = |name: String| if name == "text" { "bytes".to_string() } else { name };
+        let params = sig.params.into_iter().map(|(name, ty, default)| (renamed(name), of_bytes(ty), default)).collect();
+        FnSig { name, params, return_type: of_bytes(sig.return_type), ..self.sig() }
     }
 
     /// The one function that is written after the name of the type itself, like `char.from`.
@@ -649,11 +706,14 @@ impl TextOp {
             Self::ParseInt => ("str.parse_int", vec![], opt(Type::Int(IntType::I64))),
             Self::ParseFloat => ("str.parse_float", vec![], opt(Type::Float(FloatType::F64))),
             Self::Bytes => ("str.bytes", vec![], bytes),
+            Self::TrimBytes => ("str.trim", vec![], Type::StrView),
+            Self::LinesOfBytes => ("str.lines", vec![], list(Type::StrView)),
+            Self::OfBytes => ("text_of_bytes", vec![("bytes", bytes)], Type::StrView),
             Self::CharFrom => ("char.from", vec![("n", Type::Int(IntType::U32))], opt(Type::Char)),
             Self::FromUtf8 => ("str.from_utf8", vec![("bytes", bytes)], opt(Type::Str)),
             Self::TakeUtf8 => ("str.from_utf8", vec![("bytes", own_bytes.clone())], Type::Str),
         };
-        let has_self = !matches!(self, Self::CharFrom | Self::FromUtf8 | Self::TakeUtf8);
+        let has_self = !matches!(self, Self::OfBytes | Self::CharFrom | Self::FromUtf8 | Self::TakeUtf8);
         let itself = has_self.then(|| ("self", Type::make_ref(self.changes(), Type::Str)));
         let mut sig = FnSig::built_in(name, itself.into_iter().chain(params), return_type);
         // Bytes that aren't text come back.

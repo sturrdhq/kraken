@@ -2896,6 +2896,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
             include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
         ];
         // The programs of the tests use nearly everything, so each one gets more to remove.
@@ -3092,6 +3093,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
             include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files

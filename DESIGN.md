@@ -58,6 +58,9 @@ let ratio: f64 = 0.5
     that is written there. `let c = 'a'` is a `char`, and `c as u8` still says that it becomes a number. `'é'` has 2 bytes, so it is an
     error there. It costs nothing: the C code has the number. `kraken lint` takes an `as u8` away that isn't needed any more.
   - **String literals**: `"hello"` is a `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). Where a `str` is needed, it is a `str` of its own: `User(name: "Ada")`. See [A `&str` where a `str` is needed](#a-str-where-a-str-is-needed).
+    Where a `&[u8]` is needed, it is the bytes of the text: `line.starts_with("GET")`, `line[..3] == "GET"`, `out.extend("\r\n")`,
+    `when method { "GET" { .. } _ { .. } }`. Like a letter for a `u8`, that only counts for text that is written there. The bytes of a
+    variable `name` are `name.bytes()`. It costs nothing: the bytes are already in the program.
   - A letter can be asked what it is, as a `char` and as a `u8`: `c.is_digit()` (0 to 9), `c.is_letter()` and `c.is_space()`. For a `char`,
     letters are the ones of all languages (what Unicode calls alphabetic, as in Rust), and white space is what `trim` takes away. For a `u8`,
     only the ones of ASCII count, because `é` has two bytes. `is_letter()` looks at one `char`, and words in some languages also have signs
@@ -239,6 +242,17 @@ struct Tree {
   | `xs.clear()` | Removes all items. |
   | `xs.reverse()`, `xs.swap(i, j)` | Turns the order around, or swaps two items. |
   | `xs.contains(item)`, `xs.index_of(item) -> usize?` | Whether an item is there, and the position of the first one. They also work on a `[T; N]` and a `&[T]`. |
+
+  Bytes, so a `[u8]`, a `[u8; N]` and a `&[u8]`, have some methods of text too. They work the same as there, but give bytes:
+
+  | Method | What it gives |
+  | :--- | :--- |
+  | `b.contains("GET")`, `b.index_of("\r\n") -> usize?` | The same as above for several bytes. The argument decides: `b.index_of(',')` looks for one byte. |
+  | `b.starts_with(bytes)`, `b.ends_with(bytes)` | `bool` |
+  | `b.split(separator) -> [&[u8]]`, `b.lines() -> [&[u8]]` | All parts, without copying the bytes. A loop over them, `.len()` and `[i]` make no list. |
+  | `b.trim() -> &[u8]` | The bytes without white space at both ends. Only that of ASCII counts, because the bytes don't have to be text. |
+
+  Two `&[u8]` can also be compared with `<`, as two texts can.
 
   - `extend` is checked like `fn extend[T](xs: &mut [T] from others, others: &[T])`, so a list can't be added to itself: write `xs.extend(&xs.copy())`. Items that close by themselves can't be copied, so for those there is only `append`.
   - For items without memory of their own, `extend` and `copy` copy all of them at once. For a list of bytes, `index_of` and `contains` use the fast search of the C library.

@@ -1314,8 +1314,9 @@ impl<'a> FnChecker<'a> {
 
     /// The same for a `value` that is written there.
     pub(super) fn check_value_type(&mut self, expected: &Type, actual: &mut ExprInfo, value: &Expr) -> Type {
-        let letter = Some(value).filter(|value| one_letter(expected, value).is_some());
-        self.check_type(expected, actual, letter, value.span, Wanted::Here)
+        let is_short = one_letter(expected, value).is_some() || one_letter_text(expected, value).is_some();
+        let named = is_short || is_bytes(expected) || *expected == bytes_view();
+        self.check_type(expected, actual, named.then_some(value), value.span, Wanted::Here)
     }
 
     /// The same for a `value` that has to have the type of a parameter or of the result.

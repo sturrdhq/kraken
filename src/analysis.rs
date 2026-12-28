@@ -348,7 +348,8 @@ pub const METHODS: &[Method] = &[
         "contains",
         "contains(value: T) -> bool",
         false,
-        "True when the list holds this item. If the items are `str`, a `&str` works too.",
+        "True when the list holds this item. If the items are `str`, a `&str` works too. In a `[u8]`, it can also be \
+         several bytes: `contains(\"GET\")`.",
     ),
     method(
         On::List,
@@ -356,7 +357,7 @@ pub const METHODS: &[Method] = &[
         "index_of(value: T) -> usize?",
         false,
         "The position of the first item that is equal to this one, or `none`. If the items are `str`, a \
-         `&str` works too.",
+         `&str` works too. For `u8`, it can also be several bytes: `index_of(\"\\r\\n\")`.",
     ),
     method(
         On::TextList,
@@ -478,7 +479,8 @@ pub const METHODS: &[Method] = &[
         "contains",
         "contains(value: T) -> bool",
         false,
-        "True when the array holds this item. If the items are `str`, a `&str` works too.",
+        "True when the array holds this item. If the items are `str`, a `&str` works too. In a `[u8; N]`, it can also be \
+         several bytes: `contains(\"GET\")`.",
     ),
     method(
         On::Array,
@@ -486,7 +488,7 @@ pub const METHODS: &[Method] = &[
         "index_of(value: T) -> usize?",
         false,
         "The position of the first item that is equal to this one, or `none`. If the items are `str`, a \
-         `&str` works too.",
+         `&str` works too. For `u8`, it can also be several bytes: `index_of(\"\\r\\n\")`.",
     ),
     method(
         On::Array,
@@ -508,6 +510,41 @@ pub const METHODS: &[Method] = &[
         "swap(i: usize, j: usize)",
         true,
         "Swaps two items. Stops the program if either is out of range.",
+    ),
+    method(
+        On::Bytes,
+        "starts_with",
+        "starts_with(bytes: &[u8]) -> bool",
+        false,
+        "True if these bytes start with the other ones: `line.starts_with(\"GET\")`.",
+    ),
+    method(
+        On::Bytes,
+        "ends_with",
+        "ends_with(bytes: &[u8]) -> bool",
+        false,
+        "True if these bytes end with the other ones.",
+    ),
+    method(
+        On::Bytes,
+        "split",
+        "split(separator: &[u8]) -> [&[u8]]",
+        false,
+        "The parts between the separators, without copying them: `line.split(\",\")`.",
+    ),
+    method(
+        On::Bytes,
+        "trim",
+        "trim() -> &[u8]",
+        false,
+        "The bytes without the white space of ASCII at both ends: spaces, tabs and line ends.",
+    ),
+    method(
+        On::Bytes,
+        "lines",
+        "lines() -> [&[u8]]",
+        false,
+        "The bytes split into lines, without copying them.",
     ),
     method(
         On::Bytes,
@@ -932,6 +969,11 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
 /// True for `[u8]` and `[u8; N]`.
 fn is_bytes(ty: &Ty) -> bool {
     matches!(ty, Ty::List(item) | Ty::Array(item, _) if **item == Ty::named("u8"))
+}
+
+/// True for something that a search in bytes takes as several of them.
+fn is_text_or_bytes(ty: &Ty) -> bool {
+    is_bytes(ty.target()) || matches!(ty.target(), Ty::Named(name) if name == "str")
 }
 
 /// What each type parameter stands for: `T` is `int`.
@@ -6817,9 +6859,13 @@ impl Walker {
             ("push", Ty::List(item)) => Some((**item).clone()),
             ("append", Ty::List(_)) => Some(target.clone()),
             ("extend", Ty::List(_)) => Some(Ty::reference(false, target.clone())),
+            ("contains" | "index_of", ty) if is_bytes(ty) && matches!(&actual[..], [(given, _)] if is_text_or_bytes(given)) => {
+                Some(bytes())
+            }
             ("contains" | "index_of", Ty::List(item) | Ty::Array(item, _)) => {
                 Some((**item).clone())
             }
+            ("split" | "starts_with" | "ends_with", ty) if is_bytes(ty) => Some(bytes()),
             ("join", Ty::List(_)) => Some(Ty::view()),
             ("get" | "swap" | "slice", Ty::List(_) | Ty::Array(..)) => Some(Ty::named("usize")),
             ("remove" | "remove_range" | "truncate", Ty::List(_)) | ("reserve", _) => Some(Ty::named("usize")),
@@ -6881,7 +6927,9 @@ impl Walker {
                 Ty::opt(Ty::reference(false, Ty::List(item)))
             }
             ("slice" | "strip_prefix" | "strip_suffix", _) => Ty::opt(Ty::view()),
+            ("trim", ty) if is_bytes(&ty) => bytes(),
             ("trim", _) => Ty::view(),
+            ("lines" | "split", ty) if is_bytes(&ty) => Ty::List(Box::new(bytes())),
             ("lines" | "split", _) => Ty::List(Box::new(Ty::view())),
             ("replace" | "to_lower" | "to_upper" | "join", _) => Ty::named("str"),
             ("byte", _) => Ty::opt(Ty::named("u8")),
@@ -8459,6 +8507,7 @@ pub(crate) mod tests {
             let op = match m.on {
                 On::Text => TextOp::method(m.name),
                 On::CharType => TextOp::of_type("char"),
+                On::Bytes if NumberOp::method(m.name).is_none() => TextOp::of_bytes(m.name),
                 On::StrType if m.signature == FROM_OWN_BYTES.signature => Some(TextOp::TakeUtf8),
                 On::StrType => TextOp::of_type("str"),
                 _ => continue,
@@ -8469,7 +8518,7 @@ pub(crate) mod tests {
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;
             };
-            let sig = op.sig();
+            let sig = if m.on == On::Bytes { op.sig_of_bytes() } else { op.sig() };
             let params = sig.params.iter().filter(|p| p.0 != "self");
             let params: Vec<String> = params.map(|p| format!("{}: {}", p.0, p.1)).collect();
             let result = sig.result().to_string();
@@ -8483,7 +8532,7 @@ pub(crate) mod tests {
             assert_eq!(m.changes, op.changes(), "{}", m.name);
             found += 1;
         }
-        assert_eq!(found, 18);
+        assert_eq!(found, 23);
     }
 
     /// The new methods of lists and maps, and `replace`, have the same names and types in the compiler.
@@ -8533,10 +8582,10 @@ pub(crate) mod tests {
         let sig = FnSig::get_or_insert(key, value, [false; 2]);
         assert_eq!(inserts.signature, written("get_or_insert", sig));
         assert!(inserts.changes);
-        let on_bytes: Vec<_> = METHODS.iter().filter(|m| m.on == On::Bytes).collect();
-        assert_eq!(on_bytes.len(), 12);
-        for m in on_bytes {
-            let op = NumberOp::method(m.name).unwrap();
+        let on_bytes = METHODS.iter().filter(|m| m.on == On::Bytes);
+        let numbers: Vec<_> = on_bytes.filter_map(|m| Some((m, NumberOp::method(m.name)?))).collect();
+        assert_eq!(numbers.len(), 12);
+        for (m, op) in numbers {
             let number = op.number.as_str();
             let rest = if op.writes { format!(", number: {number})") } else { format!(") -> {number}") };
             assert_eq!(m.signature, format!("{}(at: usize{rest}", op.name()));
@@ -8606,6 +8655,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
             include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
@@ -8913,6 +8963,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
             include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let files = files.into_iter().flat_map(programs);
@@ -9665,6 +9716,7 @@ fn main() {
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
             include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -10063,6 +10115,7 @@ fn main() {
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
             include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),

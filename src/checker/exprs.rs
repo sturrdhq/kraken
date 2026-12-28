@@ -1032,6 +1032,10 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
         self.fit_numbers(left, &mut l, &r.ty);
+        // `"GET" == line[..3]`
+        if r.ty == bytes_view() && matches!(left.kind, ExprKind::Literal(Literal::Str(_))) {
+            l = self.check_quoted(Some(&r.ty), left.span);
+        }
 
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
@@ -1105,7 +1109,7 @@ impl<'a> FnChecker<'a> {
                 ExprInfo::primitive(Type::Bool)
             }
             BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
-                let same = l.ty == r.ty && (l.ty.is_numeric() || l.ty == Type::Char);
+                let same = l.ty == r.ty && (l.ty.is_numeric() || l.ty == Type::Char || l.ty == bytes_view());
                 let both_text = l.ty.is_text() && r.ty.is_text();
                 if !same && !both_text {
                     let message = format!("cannot compare `{}` and `{}` with `{}`", l.ty, r.ty, op.as_str());
@@ -1434,7 +1438,7 @@ impl<'a> FnChecker<'a> {
                         } else {
                             let lit_info = self.check_literal(lit, *neg, Some(pat_target), *pspan);
                             // A `when` only compares a text, so a `str` needs no `&` here.
-                            let is_text = lit_info.ty == Type::StrView && *pat_target == Type::Str;
+                            let is_text = lit_info.ty == Type::StrView && (*pat_target == Type::Str || is_bytes(pat_target));
                             if !lit_info.ty.is_error() && lit_info.ty != *pat_target && !is_text {
                                 let message = format!(
                                     "pattern type `{}` does not match `when` scrutinee `{}`",

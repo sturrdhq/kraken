@@ -9,7 +9,7 @@ use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
     CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, REPLACE,
-    SigPlaces, TEXT_OF, TextOp, Type, TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
+    SigPlaces, TEXT_OF, TextOp, Type, TypeRegistry, bytes_view, has_unknown_ty, is_bytes, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
     pointee_expected, version_name,
 };
 
@@ -2143,6 +2143,8 @@ struct TextParts {
     text: LocalId,
     /// None for `lines`.
     separator: Option<LocalId>,
+    /// Whether the parts are a `&[u8]`, and not a `&str`.
+    of_bytes: bool,
 }
 
 /// A loop that counts up, as in `for i in 0..n`.
@@ -4524,6 +4526,7 @@ impl<'a> FnLowerer<'a> {
         if self.terminated || dst != list {
             return None;
         }
+        let of_bytes = matches!(&self.locals[list].ty, Type::List(part) if **part == bytes_view());
         let is_fixed = |separator| {
             let before = at.checked_sub(1).map(|before| &insts[before]);
             matches!(before, Some(IrInst::Const { dst, .. }) if *dst == separator)
@@ -4532,13 +4535,13 @@ impl<'a> FnLowerer<'a> {
             insts[at] = IrInst::StrFromView { dst: list, view: separator };
             self.locals[list].ty = Type::Str;
             let copy = self.lower_text_view_from_val(list);
-            return Some(TextParts { text, separator: Some(copy) });
+            return Some(TextParts { text, separator: Some(copy), of_bytes });
         }
         insts.truncate(at);
         self.locals[list].ty = Type::StrView;
         self.temp_flags.remove(&list);
         self.scopes.last_mut()?.drops.pop();
-        Some(TextParts { text: self.lower_text_view_from_val(text), separator })
+        Some(TextParts { text: self.lower_text_view_from_val(text), separator, of_bytes })
     }
 
     /// Lowers `for part in text.split(",")` and `for line in text.lines()`, which need no list.
@@ -4551,8 +4554,8 @@ impl<'a> FnLowerer<'a> {
         let next = |me: &mut Self| {
             let found = me.new_local("_found", Type::Bool);
             me.emit(match parts {
-                TextParts { text, separator: Some(separator) } => IrInst::SplitNext { found, part, pos, text, separator },
-                TextParts { text, separator: None } => IrInst::LinesNext { found, line: part, pos, text },
+                TextParts { text, separator: Some(separator), .. } => IrInst::SplitNext { found, part, pos, text, separator },
+                TextParts { text, separator: None, .. } => IrInst::LinesNext { found, line: part, pos, text },
             });
             found
         };
@@ -4560,6 +4563,7 @@ impl<'a> FnLowerer<'a> {
             if let Some(count) = count {
                 me.name_number(names[0], count);
             }
+            let part = if parts.of_bytes { me.lower_as_bytes(part) } else { part };
             me.name_local(name, part);
         });
     }
@@ -4773,6 +4777,10 @@ impl<'a> FnLowerer<'a> {
                 Some(Type::Str) => {
                     let view = self.lower_literal(lit, false, None);
                     Some(self.lower_own_text(view))
+                }
+                Some(ty) if ty == bytes_view() => {
+                    let text = self.lower_literal(lit, false, None);
+                    Some(self.lower_as_bytes(text))
                 }
                 Some(ty) => {
                     let dst = self.new_local("_quoted", ty);
@@ -5927,6 +5935,8 @@ impl<'a> FnLowerer<'a> {
         let (l, r) = match (&self.locals[l].ty, &self.locals[r].ty) {
             (Type::Str, Type::StrView) => (self.view_of_text(l), r),
             (Type::StrView, Type::Str) => (l, self.view_of_text(r)),
+            // Bytes are compared as text is, also with `<`.
+            (a, b) if *a == bytes_view() && a == b => (self.lower_bytes_as_text(l), self.lower_bytes_as_text(r)),
             _ => (l, r),
         };
         let dst = self.new_local("_bin", out_ty);
@@ -6393,6 +6403,16 @@ impl<'a> FnLowerer<'a> {
         match self.locals[id].ty.behind_pointers() {
             Type::Str if self.locals[id].ty == Type::Str => return self.view_of_text(id),
             Type::Str => return self.coerce_if_needed(id, &Type::StrView),
+            ty if is_bytes(ty) => {
+                let ty = self.locals[id].ty.clone();
+                if !matches!(ty, Type::Ref { .. }) {
+                    let pointer = self.new_local("_when_ref", Type::make_ref(false, ty));
+                    self.emit(IrInst::AddrOf { dst: pointer, place: IrPlace::Local(id), mutable: false });
+                    id = pointer;
+                }
+                let id = self.value_behind_pointers(id);
+                return self.lower_bytes_as_text(id);
+            }
             ty if is_const_scalar_elem_ty(ty) => {}
             _ => return id,
         }
@@ -6435,6 +6455,7 @@ impl<'a> FnLowerer<'a> {
     fn optional_to_compare(&mut self, opt: LocalId, inner: Type) -> LocalId {
         let compared = match inner.behind_pointers() {
             Type::Str => Type::StrView,
+            ty if is_bytes(ty) => Type::StrView,
             ty if is_const_scalar_elem_ty(ty) => ty.clone(),
             _ => return opt,
         };
@@ -7463,6 +7484,11 @@ impl<'a> FnLowerer<'a> {
             let text = self.lower_text(op.changes(), place, ty);
             return self.lower_text_op(op, Some(text), args, method.span);
         }
+        // `line.split(",")` for bytes
+        if let Some(op) = self.place_type(object).and_then(|ty| self.bytes_op(&method.name, &ty, args)) {
+            let (place, ty, _) = self.lower_place_with_ty(object)?;
+            return self.lower_bytes_op(op, object, (place, ty), args, method.span);
+        }
         if (!is_place_expr(object) || self.is_value_of_type(object)) && self.may_be_a_call(&method.name) {
             let value = self.lower_expr(object, None)?;
             let ty = self.locals[value].ty.clone();
@@ -7471,6 +7497,9 @@ impl<'a> FnLowerer<'a> {
             {
                 let text = self.lower_text(op.changes(), IrPlace::Local(value), ty);
                 return self.lower_text_op(op, Some(text), args, method.span);
+            }
+            if let Some(op) = self.bytes_op(&method.name, &ty, args) {
+                return self.lower_bytes_op(op, object, (IrPlace::Local(value), ty), args, method.span);
             }
             if let Some(sig) = self.registry.method(&ty, &method.name).cloned() {
                 let receiver = self.lower_receiver(&sig, object, IrPlace::Local(value), ty)?;
@@ -7495,7 +7524,7 @@ impl<'a> FnLowerer<'a> {
 
     /// True if a method with this name can be a call of a function, declared or for text.
     fn may_be_a_call(&self, name: &str) -> bool {
-        TextOp::method(name).is_some() || self.registry.has_method_named(name)
+        TextOp::method(name).is_some() || TextOp::of_bytes(name).is_some() || self.registry.has_method_named(name)
     }
 
     fn lower_text_op(&mut self, op: TextOp, text: Option<LocalId>, args: &[CallArg], at: Span) -> Option<LocalId> {
@@ -7517,6 +7546,62 @@ impl<'a> FnLowerer<'a> {
             return None;
         }
         self.lower_call_of(IrCallee::Text(op), &op.sig(), text, args, at)
+    }
+
+    /// Bytes as if they were a `&str`, for everything that works the same for both.
+    fn lower_bytes_as_text(&mut self, bytes: LocalId) -> LocalId {
+        let bytes = self.coerce_if_needed(bytes, &bytes_view());
+        let dst = self.new_local("_bytes_text", Type::StrView);
+        self.emit(IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::OfBytes), args: vec![bytes], at: Span::default() });
+        dst
+    }
+
+    /// `line.split(",")` and the other functions of text for the bytes at `place`.
+    fn lower_bytes_op(&mut self, op: TextOp, object: &Expr, (place, ty): (IrPlace, Type), args: &[CallArg], at: Span) -> Option<LocalId> {
+        let sig = op.sig_of_bytes();
+        let bytes = self.lower_receiver(&sig, object, place, ty)?;
+        let mut call_args = vec![self.lower_bytes_as_text(bytes)];
+        for CallArg { value, .. } in args {
+            call_args.push(match &value.kind {
+                ExprKind::Literal(lit @ Literal::Str(_)) => self.lower_literal(lit, false, None),
+                _ => {
+                    let given = self.lower_expr(value, Some(&bytes_view()))?;
+                    self.lower_bytes_as_text(given)
+                }
+            });
+        }
+        let result = sig.result();
+        let dst = match op {
+            TextOp::TrimBytes => self.new_local("_trim", Type::StrView),
+            _ => self.new_local("_call", result),
+        };
+        if op == TextOp::LinesOfBytes {
+            self.emit(IrInst::StrLines { dst, s: call_args[0], is_owned: false, is_ref: false });
+        } else {
+            self.emit(IrInst::Call { dst: Some(dst), callee: IrCallee::Text(op), args: call_args, at });
+        }
+        if op == TextOp::TrimBytes {
+            return Some(self.lower_as_bytes(dst));
+        }
+        self.register_temp(dst);
+        Some(dst)
+    }
+
+    /// The function of text that this is for bytes of the type `ty`.
+    fn bytes_op(&self, name: &str, ty: &Type, args: &[CallArg]) -> Option<TextOp> {
+        let op = TextOp::of_bytes(name).filter(|_| is_bytes(ty.behind_pointers()))?;
+        let is_several = |arg: &CallArg| {
+            let known = self.registry.expr_types.get(&self.key);
+            known.and_then(|types| types.get(&arg.value.span)) == Some(&bytes_view())
+        };
+        (!op.can_take_item() || args.first().is_some_and(is_several)).then_some(op)
+    }
+
+    /// The bytes of the `&str` in `text`.
+    fn lower_as_bytes(&mut self, text: LocalId) -> LocalId {
+        let dst = self.new_local("_bytes", bytes_view());
+        self.emit(IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::Bytes), args: vec![text], at: Span::default() });
+        dst
     }
 
     /// The text at `place` or behind its pointers, as a `&str`, or as a `&mut str` for something that `changes` it.
@@ -8410,7 +8495,7 @@ impl<'a> FnLowerer<'a> {
                     let parts = self.take_back_parts(recv, false);
                     let dst = self.new_local("_llen", Type::Int(IntType::Usize));
                     self.emit(match parts {
-                        Some(TextParts { text, separator }) => {
+                        Some(TextParts { text, separator, .. }) => {
                             IrInst::PartOf { dst, text, separator, index: None, at: Span::default() }
                         }
                         None => IrInst::ListLen { dst, list: recv, elem_ty: *elem_ty, is_ref },
@@ -9082,12 +9167,13 @@ impl<'a> FnLowerer<'a> {
         match cur_ty.clone() {
             Type::List(elem_ty) => {
                 if let IrPlace::Local(list) = base
-                    && let Some(TextParts { text, separator }) = self.take_back_parts(list, !is_plain(index))
+                    && let Some(TextParts { text, separator, of_bytes }) = self.take_back_parts(list, !is_plain(index))
                 {
                     let index_value = self.lower_index_value(index)?;
                     let dst = self.new_local("_part", Type::StrView);
                     self.emit(IrInst::PartOf { dst, text, separator, index: Some(index_value), at: index.span });
-                    return Some((IrPlace::Local(dst), Type::StrView, false));
+                    let dst = if of_bytes { self.lower_as_bytes(dst) } else { dst };
+                    return Some((IrPlace::Local(dst), self.locals[dst].ty.clone(), false));
                 }
                 let pat = self.extract_index_pattern(index);
                 let idx = self.lower_index_value(index)?;

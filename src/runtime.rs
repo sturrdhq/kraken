@@ -1705,6 +1705,13 @@ KR_UNUSED KR_NOINLINE static KrStrView kr_strview_trim_wide(KrStrView s) {
     return s;
 }
 
+/* `trim` for bytes, where only the white space of ASCII counts. */
+KR_UNUSED static inline KrStrView kr_bytes_trim(KrStrView s) {
+    while (s.len > 0 && kr_is_ascii_space(s.ptr[0])) s.ptr++, s.len--;
+    while (s.len > 0 && kr_is_ascii_space(s.ptr[s.len - 1])) s.len--;
+    return s;
+}
+
 KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     size_t start = 0;
     size_t end = s.len;

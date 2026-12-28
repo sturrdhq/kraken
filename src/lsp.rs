@@ -6854,6 +6854,23 @@ fn main() {
     }
 
     #[test]
+    fn bytes_have_methods_of_text() {
+        let of_text = ["starts_with", "ends_with", "split", "trim", "lines"];
+        for ty in ["&[u8]", "[u8; 4]", "&mut [u8]"] {
+            let all = labels(&format!("fn f(x: {ty}) {{\n    x.|\n}}\n"));
+            assert!(of_text.iter().all(|name| all.contains(&name.to_string())), "{ty}: {all:?}");
+            assert_eq!(all.iter().filter(|name| *name == "contains" || *name == "index_of").count(), 2, "{ty}: {all:?}");
+        }
+        let all = labels("fn f(x: &[int]) {\n    x.|\n}\n");
+        assert!(!of_text.iter().any(|name| all.contains(&name.to_string())), "{all:?}");
+        let types = "fn f(x: &[u8]) {\n    let parts = x.split(\",\")\n    let trimmed = x.trim()\n    let at = x.index_of(\"ab\")\n    print(parts, trimmed, at)\n}\n";
+        for (name, ty) in [("parts", "[&[u8]]"), ("trimmed", "&[u8]"), ("at", "usize?")] {
+            let shown = hover(&types.replacen(&format!("let {name}"), &format!("let |{name}"), 1));
+            assert!(shown.contains(&format!("{name}: {ty}")), "{shown}");
+        }
+    }
+
+    #[test]
     fn a_function_of_a_trait_has_one_name() {
         let places = SHAPES.match_indices("area(").map(|(at, _)| at);
         let of_other =
@@ -8526,6 +8543,7 @@ fn main() {
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
             include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all = crate::analysis::tests::library();
@@ -9621,6 +9639,7 @@ fn main() {
             include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/letters_run.txt"),
             include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),

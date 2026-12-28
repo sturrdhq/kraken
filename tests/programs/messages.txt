@@ -3108,3 +3108,38 @@ fn main() {
 //>   |
 //> 4 |     print("a".is_digit(), c.is_digit(1))
 //>   |                           ^^^^^^^^^^^^^
+
+=== bytes: what a text can do and they can't
+fn cut(line: &[u8], name: &str) {
+    print(line.find("GET"), line.split(','))
+    print(line.starts_with(name), line == name)
+}
+
+fn main() {}
+//> error: `find` needs a closure or a function, found `&str`
+//>  --> main.kr:2:21
+//>   |
+//> 2 |     print(line.find("GET"), line.split(','))
+//>   |                     ^^^^^
+//>   = help: `find` looks for an item with a closure: `find(|x| ..)`. The place of a value is `index_of(..)`
+//>
+//> error: type mismatch: expected `&[u8]`, found `char`
+//>  --> main.kr:2:40
+//>   |
+//> 2 |     print(line.find("GET"), line.split(','))
+//>   |                                        ^^^
+//>   = help: in double quotes it is a text: `","`
+//>
+//> error: type mismatch: expected `&[u8]`, found `&str`
+//>  --> main.kr:3:28
+//>   |
+//> 3 |     print(line.starts_with(name), line == name)
+//>   |                            ^^^^
+//>   = help: the bytes of a text are `name.bytes()`
+//>
+//> error: cannot compare `&[u8]` and `&str` with `==`
+//>  --> main.kr:3:35
+//>   |
+//> 3 |     print(line.starts_with(name), line == name)
+//>   |                                   ^^^^^^^^^^^^
+//>   = help: the bytes of a text are `name.bytes()`

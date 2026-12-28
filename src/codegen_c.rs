@@ -40,7 +40,7 @@ use crate::runtime::{
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
 use crate::types::{
-    CLayout, CPlace, ConstVal, FloatType, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, TEXT_OF, TextOp, Type, TypeRegistry,
+    CLayout, CPlace, ConstVal, FloatType, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, TEXT_OF, TextOp, Type, TypeRegistry, bytes_view,
     is_nullable_pointer, is_shown_in_steps, is_view,
 };
 
@@ -1395,7 +1395,7 @@ impl<'a> CGenerator<'a> {
             | IrInst::SplitNext { .. }
             | IrInst::PartOf { separator: Some(_), .. } => true,
             IrInst::Call { callee: IrCallee::Text(op), .. } => {
-                !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8 | TextOp::TakeUtf8)
+                !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8 | TextOp::TakeUtf8 | TextOp::TrimBytes | TextOp::OfBytes)
             }
             _ => false,
         };
@@ -1508,13 +1508,13 @@ impl<'a> CGenerator<'a> {
             }
             for bb in &f.blocks {
                 for inst in &bb.insts {
-                    self.collect_inst_types(inst);
+                    self.collect_inst_types(f, inst);
                 }
             }
         }
     }
 
-    fn collect_inst_types(&mut self, inst: &IrInst) {
+    fn collect_inst_types(&mut self, f: &IrFunction, inst: &IrInst) {
         match inst {
             IrInst::MakeSome { opt_ty, .. }
             | IrInst::MakeNone { opt_ty, .. }
@@ -1575,12 +1575,13 @@ impl<'a> CGenerator<'a> {
                     self.maps_with_get_or_insert.push(map);
                 }
             }
-            IrInst::StrLines { .. } => {
+            IrInst::StrLines { dst, .. } if !has_bytes(&f.locals[*dst].ty) => {
                 self.register_type(&Type::List(Box::new(Type::StrView)));
             }
             IrInst::StrByte { .. } => {
                 self.register_type(&Type::Optional(Box::new(Type::Int(IntType::U8))));
             }
+            IrInst::Call { dst: Some(dst), callee: IrCallee::Text(_), .. } if has_bytes(&f.locals[*dst].ty) => {}
             IrInst::Call { callee: IrCallee::Text(op), .. } => self.register_type(&op.sig().result()),
             IrInst::StrSlice { .. } => {
                 self.register_type(&Type::Optional(Box::new(Type::StrView)));
@@ -2918,8 +2919,7 @@ impl<'a> CGenerator<'a> {
             if self.list_set.contains(&Type::StrView) {
                 writeln!(self.out, "extern KrList_strview kr_strview_lines(KrStrView s);").unwrap();
             }
-            let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
-            if insts.any(|inst| matches!(inst, IrInst::Call { callee: IrCallee::Text(TextOp::Split), .. })) {
+            if self.splits_text() {
                 writeln!(
                     self.out,
                     "extern KrList_strview kr_strview_split(KrStrView s, KrStrView separator);"
@@ -3007,7 +3007,7 @@ impl<'a> CGenerator<'a> {
         {
             match inst {
                 IrInst::TextNext { .. } => has_text_next = true,
-                IrInst::LinesNext { .. } | IrInst::PartOf { separator: None, .. } => has_lines_next = true,
+                IrInst::StrLines { .. } | IrInst::LinesNext { .. } | IrInst::PartOf { separator: None, .. } => has_lines_next = true,
                 IrInst::ListContains { elem_ty, .. } => {
                     if !list_contains.contains(elem_ty) {
                         list_contains.push(elem_ty.clone());
@@ -3043,6 +3043,16 @@ impl<'a> CGenerator<'a> {
         self.out.push('\n');
     }
 
+    /// Whether the program has a list of the parts of `text.split(",")`. The one for bytes is made where it is needed.
+    fn splits_text(&self) -> bool {
+        self.all_functions().any(|f| {
+            f.blocks.iter().flat_map(|b| &b.insts).any(|inst| match inst {
+                IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::Split), .. } => !has_bytes(&f.locals[*dst].ty),
+                _ => false,
+            })
+        })
+    }
+
     /// The functions that count parts or find one, if the program needs them.
     fn emit_parts_helpers(&mut self) {
         let insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
@@ -3060,8 +3070,7 @@ impl<'a> CGenerator<'a> {
         if self.list_set.contains(&Type::StrView) {
             self.emit_str_lines_helper();
         }
-        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
-        if insts.any(|inst| matches!(inst, IrInst::Call { callee: IrCallee::Text(TextOp::Split), .. })) {
+        if self.splits_text() {
             self.out.push_str(TEXT_SPLIT_EXTERN);
         }
 
@@ -3146,7 +3155,7 @@ impl<'a> CGenerator<'a> {
 
         let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let has_lines_next =
-            insts.any(|inst| matches!(inst, IrInst::LinesNext { .. } | IrInst::PartOf { separator: None, .. }));
+            insts.any(|inst| matches!(inst, IrInst::StrLines { .. } | IrInst::LinesNext { .. } | IrInst::PartOf { separator: None, .. }));
         if has_lines_next || self.list_set.contains(&Type::StrView) {
             self.out.push_str(LINES_NEXT);
         }
@@ -3156,8 +3165,7 @@ impl<'a> CGenerator<'a> {
         if self.list_set.contains(&Type::StrView) {
             self.emit_str_lines_helper();
         }
-        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
-        if insts.any(|inst| matches!(inst, IrInst::Call { callee: IrCallee::Text(TextOp::Split), .. })) {
+        if self.splits_text() {
             self.out.push_str(TEXT_SPLIT);
         }
 
@@ -8332,6 +8340,13 @@ impl<'a> CGenerator<'a> {
         format!("kr_bytes_at({start}, {len}, {}, {idx}, {below}, \"{of}\", {})", op.bytes(), self.at(at))
     }
 
+    /// Puts the parts that `next` gives into the list `dst` of `&[u8]`.
+    fn list_of_bytes(&self, dst: LocalId, start: &str, next: &str) -> String {
+        let (item, ct) = (self.mangle(&bytes_view()), self.c_type(&bytes_view()));
+        let add = format!("kr_list_{item}_push(&v{dst}, ({ct}){{ part.ptr, part.len }});");
+        format!("{{ v{dst} = kr_list_{item}_new(); {start}; KrStrView part = {{NULL, 0}}; while ({next}) {add} }}")
+    }
+
     /// Calls a function of `runtime/text.h`. The ones that can fail give an optional here.
     fn emit_text_op(&mut self, dst: Option<LocalId>, op: TextOp, args: &[LocalId]) {
         let parts: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
@@ -8341,6 +8356,10 @@ impl<'a> CGenerator<'a> {
             writeln!(self.out, "    {name}({args});").unwrap();
             return;
         };
+        if op == TextOp::OfBytes {
+            writeln!(self.out, "    v{dst} = (KrStrView){{ {args}.data, {args}.len }};").unwrap();
+            return;
+        }
         let opt = op.sig().return_type;
         // What is left if the second text is at the start or the end of the first one.
         let stripped = |fits: &str, start: &str| {
@@ -8359,7 +8378,12 @@ impl<'a> CGenerator<'a> {
             // C has no pointer after a null one.
             TextOp::StripPrefix => stripped("kr_text_starts_with", &format!("{1}.len ? {0}.ptr + {1}.len : {0}.ptr", parts[0], parts[1])),
             TextOp::StripSuffix => stripped("kr_text_ends_with", &format!("{}.ptr", parts[0])),
+            TextOp::Split if has_bytes(self.local_type(dst)) => {
+                self.list_of_bytes(dst, &format!("KrSplit parts = kr_text_split({args})"), "kr_split_next(&parts, &part)")
+            }
             TextOp::Split => format!("v{dst} = kr_strview_split({args});"),
+            TextOp::TrimBytes => format!("v{dst} = kr_bytes_trim({args});"),
+            TextOp::LinesOfBytes | TextOp::OfBytes => unreachable!("they are done elsewhere"),
             TextOp::Replace => format!("v{dst} = kr_text_replace({args});"),
             TextOp::ToLower => format!("v{dst} = kr_text_to_lower({args});"),
             TextOp::ToUpper => format!("v{dst} = kr_text_to_upper({args});"),
@@ -9269,7 +9293,12 @@ impl<'a> CGenerator<'a> {
                 is_ref,
             } => {
                 let vw = str_to_view_expr(*s, *is_owned, *is_ref);
-                writeln!(self.out, "    v{dst} = kr_strview_lines({vw});").unwrap();
+                if has_bytes(self.local_type(*dst)) {
+                    let list = self.list_of_bytes(*dst, "size_t pos = 0", &format!("kr_lines_next({vw}, &pos, &part)"));
+                    writeln!(self.out, "    {list}").unwrap();
+                } else {
+                    writeln!(self.out, "    v{dst} = kr_strview_lines({vw});").unwrap();
+                }
             }
             IrInst::StrByte {
                 dst,
@@ -13506,6 +13535,11 @@ fn parts_helper(of_lines: bool, counts: bool) -> String {
     )
 }
 
+/// Whether this is a list of `&[u8]`, such as the parts of `bytes.split(",")`.
+fn has_bytes(ty: &Type) -> bool {
+    matches!(ty, Type::List(item) if **item == bytes_view())
+}
+
 /// The parts point into `s`, never into `separator`.
 const TEXT_SPLIT: &str = "KR_UNUSED static KrList_strview kr_strview_split(KrStrView s, KrStrView separator) {
     KrList_strview out = kr_list_strview_new();
@@ -16810,7 +16844,12 @@ fn main() {
 
     #[test]
     fn ranges_in_arms_and_loops_run() {
-        run_programs(include_str!("../tests/programs/ranges_run.txt"), 7);
+        run_programs(include_str!("../tests/programs/ranges_run.txt"), 6);
+    }
+
+    #[test]
+    fn bytes_do_what_text_can_do() {
+        run_programs(include_str!("../tests/programs/bytes_text_run.txt"), 4);
     }
 
     #[test]

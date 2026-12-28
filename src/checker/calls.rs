@@ -2533,6 +2533,16 @@ impl<'a> FnChecker<'a> {
         {
             return self.check_user_fn_call(&op.sig(), Some((object, recv)), args, span);
         }
+        if is_bytes(recv.ty.behind_pointers())
+            && let Some(op) = TextOp::of_bytes(&method.name)
+            && (!op.can_take_item() || self.is_several_bytes(args))
+        {
+            if op.can_take_item() {
+                // The IR has to know which of the two methods it is.
+                self.findings.expr_types.insert(args[0].value.span, bytes_view());
+            }
+            return self.check_user_fn_call(&op.sig_of_bytes(), Some((object, recv)), args, span);
+        }
 
         let (base_ty, deref_place) = self.auto_deref_place(&recv, object.span);
         let can_mutate_recv = deref_place
@@ -3121,6 +3131,16 @@ impl<'a> FnChecker<'a> {
         }
         self.unlock_to(lock_start);
         if diverges { ExprInfo::never() } else { ExprInfo::primitive(ty.clone()) }
+    }
+
+    /// Whether `bytes.contains(..)` is about several bytes, as in `bytes.contains("GET")`, and not about one of them.
+    fn is_several_bytes(&mut self, args: &'a [CallArg]) -> bool {
+        let [CallArg { value, .. }] = args else { return false };
+        if let ExprKind::Literal(lit) = &value.kind {
+            return matches!(lit, Literal::Str(_));
+        }
+        let (ty, _) = self.type_of(value);
+        is_bytes(ty.behind_pointers()) || ty.behind_pointers().is_text()
     }
 
     /// Checks `[T].contains(value)` and `[T; N].contains(value)`.
