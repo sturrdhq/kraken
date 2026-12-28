@@ -460,3 +460,158 @@ impl Debug for Log {
         assert!(out.status.success() && shown.contains(&format!("{} passed, 0 failed", bodies.len())), "{mode}:\n{shown}");
     }
 }
+
+/// A test can have a panic on purpose, if it catches it itself. Any other panic is still a mistake.
+#[test]
+fn a_caught_panic_does_not_fail_a_test() {
+    let dir = TempDir::new("caught_panics");
+    let caught = r#"import "std/sync"
+import "std/clock"
+
+struct Loud {
+    name: str
+    seen: sync.Mutex[int]
+    auto fn close(self) { self.seen.update(|n| *n += 1) }
+}
+
+fn third(xs: [int]) -> int { return xs[2] }
+
+fn nothing(xs: [int]) { print(xs[2]) }
+
+pub fn half(n: int) -> int {
+    assert(n % 2 == 0)
+    return n / 2
+}
+
+test "panics as it should" {
+    assert(!sync.catch_panic(|| assert(false)))
+    assert(sync.catch_panic(|| half(3)).is_none())
+    assert((sync.catch_panic(|| half(4)) else 0) == 2)
+}
+
+test "with a value" {
+    assert(sync.catch_panic(third, [1, 2]).is_none())
+    assert(!sync.catch_panic(nothing, [1]))
+    assert((sync.catch_panic(third, [1, 2, 3]) else 0) == 3)
+}
+
+test "closes all" {
+    let seen = sync.mutex(0)
+    let handle = seen.clone_handle()
+    let _ = sync.catch_panic(|| {
+        let a = Loud(name: "a", seen: handle)
+        let xs = [1]
+        print(xs[a.name.len()])
+    })
+    assert(seen.with_lock(|n| *n) == 1)
+}
+
+test "one in another" {
+    let outer = sync.catch_panic(|| {
+        let inner = sync.catch_panic(|| half(1))
+        assert(inner.is_none())
+        return half(8)
+    })
+    assert((outer else 0) == 4)
+}
+
+test "caught in a task" {
+    let task = sync.spawn(|| sync.catch_panic(|| half(5)) else -1)
+    assert(task.wait() == -1)
+}
+
+test "in many tasks" {
+    let mut tasks: [sync.Task[int]] = []
+    for i in 0..200 { tasks.push(sync.spawn(|| sync.catch_panic(|| half(i)) else -1)) }
+    let mut odd = 0
+    for n in sync.wait_each(tasks) { if n == -1 { odd += 1 } }
+    assert(odd == 100)
+}
+
+test "fails: a task that nobody catches" {
+    let task = sync.spawn(|| { let xs = [1]; print(xs[task_index()]) })
+    clock.sleep_ms(20)
+}
+
+test "fails: a task inside of a catch" {
+    let _ = sync.catch_panic(|| {
+        sync.spawn(|| half(3))
+        clock.sleep_ms(20)
+    })
+}
+
+test "fails: caught, and then a wrong assert" {
+    assert(sync.catch_panic(|| half(3)).is_none())
+    assert(half(4) == 3)
+}
+
+test "fails: wait for a panic" {
+    let task = sync.spawn(|| half(3))
+    assert(sync.catch_panic(|| task.wait()).is_none())
+}
+
+test "fails: with a lock" {
+    let m = sync.mutex(1)
+    let _ = sync.catch_panic(|| m.update(|v| { assert(*v == 2) }))
+}
+
+fn task_index() -> int { return 7 }
+"#;
+    // `std/http` answers with `500` after such a panic, but nobody expected it.
+    let served = r#"import "std/http"
+import "std/net"
+import "std/sync"
+
+fn first(_: &http.Request) -> http.Response {
+    let xs = [1]
+    return http.Response.text(http.Status.Ok, &f"{xs[2]}")
+}
+
+fn visit(port: u16) -> str fails str {
+    let mut stream = try net.TcpStream.connect("127.0.0.1", port, 5000)
+    try stream.write_str("GET / HTTP/1.0\r\n\r\n", 5000)
+    let mut bytes: [u8] = []
+    while (try stream.read(&mut bytes, 4096, 10000)) > 0 {}
+    try net.stop()
+    let mut answer = str("")
+    for byte in &bytes { answer.push(byte as char) }
+    return answer
+}
+
+fn serve() -> str fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    let port = listener.port()
+    let visitor = sync.spawn(|| visit(port) else "")
+    let mut server = http.Server.new()
+    try server.get("/", first)
+    try server.listen_on(listener)
+    return visitor.wait()
+}
+
+test "fails: a panic in the function of a visitor" {
+    let answer = serve() else ""
+    assert(answer.starts_with("HTTP/1.1 500"))
+}
+"#;
+    // With this many functions, the C code is in several files.
+    let more: String = (0..70).map(|i| format!("fn more_{i}(n: int) -> int {{ return n * {i} }}\n")).collect();
+    let sum: Vec<String> = (0..70).map(|i| format!("more_{i}(1)")).collect();
+    dir.write("caught.kr", caught);
+    dir.write("served.kr", served);
+    dir.write("large.kr", &format!("{caught}\n{more}\ntest \"more\" {{ assert({} == 2415) }}\n", sum.join(" + ")));
+    for mode in ["--debug", "--release"] {
+        let out = run_kraken(&dir.path, &["test", mode, "."]);
+        let shown = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        let wrong = |line: &&str| match line.trim_start().split_once("  ") {
+            Some(("PASS", test)) => test.contains(":: fails: "),
+            Some(("FAIL", test)) => !test.contains(":: fails: "),
+            _ => false,
+        };
+        assert_eq!(shown.lines().filter(wrong).collect::<Vec<_>>(), [""; 0], "{mode}:\n{shown}");
+        assert!(shown.contains("13 passed, 11 failed"), "{mode}:\n{shown}");
+    }
+    // Outside of tests, nothing has changed.
+    let program = "import \"std/sync\"\n\nfn main() { print(sync.catch_panic(|| assert(false))) }\n";
+    let out = run_kraken(&dir.path, &["run", dir.write("main.kr", program).to_str().unwrap()]);
+    assert_eq!((out.status.code(), &out.stdout[..]), (Some(1), &b"false\n"[..]));
+}

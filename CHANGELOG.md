@@ -9,6 +9,7 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
 - Changing a list directly in a `test` block works, with `clear`, `append`, `extend`, `insert`, `remove`, `truncate` and `reverse`, and so does a loop over `lines()`. Before, `kraken test` stopped with a message of clang such as `call to undeclared function 'kr_list_i64_truncate'`, if no function of the program did the same.
+- A test can have a panic on purpose: if `sync.catch_panic` in the test catches it, the test doesn't fail any more, as in `assert(!sync.catch_panic(|| check(-1)))`. A panic that nobody catches still fails the test, also in a task or in the function of a visitor of `std/http`. The exit code of a program is still not 0 after any panic.
 
 ## 0.4.0
 
