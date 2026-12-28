@@ -47,6 +47,7 @@ impl<'a> Repair<'a> {
             }
             Some("read-only-borrow") => self.make_mutable(error.span),
             Some("borrowed-temporary") => self.keep_value(error),
+            Some("closure-ref") => self.without_ref(error.span),
             _ => remove_import(self.program, error),
         };
         fix.into_iter().collect()
@@ -414,6 +415,25 @@ impl<'a> Repair<'a> {
             fixes.push(self.else_block(whole, inner, &last));
         }
         fixes
+    }
+
+    /// `|x| x + 1` for `&|x| x + 1`.
+    fn without_ref(&self, at: Span) -> Option<Fix> {
+        let first = self.tokens.partition_point(|t| t.span.start < at.start);
+        let of_borrow = |t: &&Token| matches!(t.kind, TokenKind::Amp | TokenKind::Mut);
+        let mut edits = Vec::new();
+        for token in self.tokens[first..].iter().take_while(of_borrow) {
+            // A comment in between stays.
+            let has_space =
+                token.kind == TokenKind::Mut && self.src[token.span.end..].starts_with(' ');
+            let end = token.span.end + usize::from(has_space);
+            edits.push((Span::new(token.span.start, end), String::new()));
+        }
+        (!edits.is_empty()).then(|| Fix {
+            title: "Remove the `&`".to_string(),
+            safe: true,
+            edits,
+        })
     }
 
     /// `else { .. }`, `try` or `let _ =` for a call that could fail in an older version of Kraken.
@@ -1253,7 +1273,7 @@ mod tests {
             .collect()
     }
 
-    const ALL: [&str; 14] = [
+    const ALL: [&str; 18] = [
         include_str!("../../tests/programs/order_run.txt"),
         include_str!("../../tests/programs/methods_run.txt"),
         include_str!("../../tests/programs/values_run.txt"),
@@ -1267,6 +1287,10 @@ mod tests {
         include_str!("../../tests/programs/slices_run.txt"),
         include_str!("../../tests/programs/patterns_run.txt"),
         include_str!("../../tests/programs/optional_run.txt"),
+        include_str!("../../tests/programs/else_run.txt"),
+        include_str!("../../tests/programs/letters_run.txt"),
+        include_str!("../../tests/programs/ranges_run.txt"),
+        include_str!("../../tests/programs/bytes_text_run.txt"),
         include_str!("../../tests/programs/fields_run.txt"),
     ];
 
@@ -1445,6 +1469,8 @@ mod tests {
         };
         let (repaired, failed) = repair_all(places, " fails ", "Handle the error");
         assert!(repaired > 15, "{repaired}");
+        // An `else` without a name that comes after it is for the `none` then, and the message says so.
+        let failed: Vec<String> = failed.into_iter().filter(|text| !text.contains("ambiguous `else`")).collect();
         assert_eq!(failed, [""; 0]);
     }
 
@@ -1479,11 +1505,12 @@ mod tests {
         };
         let (repaired, failed) = repair_all(places, "`when` on", "Add ");
         assert!(repaired > 15, "{repaired}");
-        // Nobody can make up a pointer, or a value that does something when it closes. In the last two,
-        // nothing says what type is needed.
+        // Nobody can make up a pointer, or a value that does something when it closes, or what a function returns in a new
+        // arm. In the last two, nothing says what type is needed.
         let is_known = |text: &String| {
             let reasons = [
                 "vs `void`",
+                "does not return a value on every path",
                 "does not produce a value",
                 "t_as_bool_and_number",
             ];

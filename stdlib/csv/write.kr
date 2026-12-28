@@ -10,19 +10,21 @@ pub fn to_text(rows: &[[str]]) -> str { return to_text_with(rows, Delimiter.Comm
 /// Does the same as `to_text` with something else between the values.
 pub fn to_text_with(rows: &[[str]], delimiter: Delimiter) -> str {
     let mut out = str("")
-    for row in rows { write_row(&mut out, row, delimiter.to_text()) }
+    let between = delimiter.to_byte()
+    let special = Special.new(between)
+    for row in rows { write_row(&mut out, row, between, &special) }
     return out
 }
 
-fn write_row(out: &mut str, row: &[str], between: &str) {
+fn write_row(out: &mut str, row: &[str], between: u8, special: &Special) {
     if row.is_empty() { return }
     // Without quotes, this would be an empty line, and many programs skip those.
-    let is_empty = row.len() == 1 && row[0].is_empty()
+    if row.len() == 1 && row[0].is_empty() { out.push_str("\"\"") }
     for i in 0..row.len() {
-        if i > 0 { out.push_str(between) }
-        if is_empty || needs_quotes(&row[i], between) {
+        if i > 0 { out.push(between as char) }
+        if needs_quotes(&row[i], special) {
             out.push('"')
-            out.push_str(&row[i].replace("\"", "\"\""))
+            add_doubled(out, &row[i])
             out.push('"')
         } else {
             out.push_str(&row[i])
@@ -31,11 +33,26 @@ fn write_row(out: &mut str, row: &[str], between: &str) {
     out.push_str("\r\n")
 }
 
-fn needs_quotes(value: &str, between: &str) -> bool {
-    let special = between.byte(0) else 0
-    for i in 0..value.len() {
-        let byte = value.byte(i) else 0
-        if byte == special || byte == 0x22 || byte == 0x0A || byte == 0x0D { return true }
+/// Adds a text with each `"` twice. The C code of the compiler takes the place of this body. It copies 16 bytes while it
+/// looks at them.
+fn add_doubled(out: &mut str, text: &str) {
+    let mut start = 0usize
+    let mut quote = next_quote(text, 0)
+    while quote < text.len() {
+        out.push_str(text[start..quote + 1])
+        start = quote
+        quote = next_quote(text, quote + 1)
+    }
+    out.push_str(text[start..text.len()])
+}
+
+fn needs_quotes(value: &str, special: &Special) -> bool {
+    if value.len() > SHORT {
+        if next_of(value, 0, &special.places) < value.len() { return true }
+    } else {
+        for byte in value.bytes() {
+            if special.is_one[byte as usize] { return true }
+        }
     }
     // `parse` leaves this mark out at the start of a file.
     return value.starts_with("\u{feff}")

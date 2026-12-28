@@ -813,7 +813,7 @@ fn main() {
     let date = Date(year: 2023, month: 2, day: 30)
     print(DateTime(date: date, time: none, offset: none).to_text())
 }
-//> cannot construct `toml.DateTime` here because field `date` is private
+//> cannot construct `toml.DateTime` here because field `parts` is private
 
 === toml_table_changed_while_borrowed
 import { Table, Toml } from "toml"

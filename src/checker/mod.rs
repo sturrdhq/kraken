@@ -6,8 +6,8 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    CLayout, Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, ListOp, MAX_ARRAY_BYTES,
-    NumberOp, REPLACE, StructDef, TextOp, Type, TypeRegistry, UnionChange, UnionStep, VariantDef, has_unknown_ty, is_view,
+    CLayout, Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, LetterOp, ListOp,
+    MAX_ARRAY_BYTES, NumberOp, REPLACE, StructDef, TextOp, Type, TypeRegistry, UnionChange, UnionStep, VariantDef, bytes_view, has_unknown_ty, is_bytes, is_view,
     item_expected, pointee_expected,
 };
 
@@ -30,6 +30,7 @@ mod json_own;
 mod library;
 mod limits;
 mod lists;
+mod nothing;
 mod own_names;
 mod quoted;
 mod stmts;
@@ -39,12 +40,14 @@ mod traits;
 mod uses;
 mod wording;
 #[cfg(test)]
+mod stored_views;
+#[cfg(test)]
 pub(crate) mod tests;
 
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
 use decls::wrong_map_key;
-pub(crate) use exprs::duplicate_arm;
+use exprs::After;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
@@ -59,8 +62,9 @@ pub(crate) use traits::is_name_of;
 pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
-    BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of,
-    is_built_in_member, listed, or_in_docs, or_similar, short, takes_no_self, takes_self,
+    BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_compare, how_to_fit,
+    in_module_of, is_built_in_member, letter_too_large, listed, one_letter, one_letter_text, or_in_docs, or_similar,
+    short, takes_no_self, takes_self,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
@@ -89,17 +93,13 @@ pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>)
 
 /// Leaves out the mistakes that mention a type that couldn't be worked out. Its cause is in the list
 /// too, and says more. Also leaves out the same mistake at the same place, because some types are worked
-/// out twice. If a function stores a pointer where it can't, what its caller would do wrong because of that isn't
-/// a mistake of its own. Never leaves the list empty.
+/// out twice. Never leaves the list empty.
 pub fn drop_consequences(diagnostics: &mut Vec<Diagnostic>) {
     let mut seen = HashSet::new();
     diagnostics.retain(|d| seen.insert((d.span, d.message.clone())));
     let is_cause = |d: &Diagnostic| !d.mentions(REPORTED);
     if diagnostics.iter().any(is_cause) {
         diagnostics.retain(is_cause);
-    }
-    if diagnostics.iter().any(|d| d.code == Some("self-borrow")) {
-        diagnostics.retain(|d| d.labels.iter().all(|label| label.message != borrows::COULD_HAVE_KEPT));
     }
 }
 
@@ -212,6 +212,15 @@ struct NewValue {
     ty: Type,
     /// How long it lives: one level less than the block it is made in.
     depth: usize,
+}
+
+/// The `from` that a function could have, see `FnChecker::note_choices`.
+struct Choices {
+    /// The function, without its type and module.
+    name: String,
+    ty: Type,
+    /// For each source, what the result would borrow from.
+    from: Vec<(String, Vec<BorrowEntry>)>,
 }
 
 impl BorrowEntry {
@@ -862,6 +871,8 @@ struct FnChecker<'a> {
     vars: Vec<VarInfo>,
     /// The value in every `let` so far, by the place of the variable's name.
     first_values: HashMap<Span, &'a Expr>,
+    /// What a result could borrow from if its function had a `from`, by the place of the call.
+    choices: HashMap<Span, Choices>,
     /// Stack of lexical scopes mapping variable name -> `VarId`.
     scopes: Vec<HashMap<String, VarId>>,
     /// The first variable of each of those scopes.
@@ -896,9 +907,8 @@ struct FnChecker<'a> {
     path_goes_on: bool,
     /// The next expression is only read, so its text isn't copied: see `check_read`.
     only_reads: bool,
-    /// The name in the call that is being checked, if it stands right before `try` or `else`. True for an `else` without
-    /// a name for the error.
-    call_before_else: Option<(Span, bool)>,
+    /// The name in the call that is being checked, if it is the value of a `try` or stands right before an `else`.
+    call_before_else: Option<(Span, After)>,
     /// The expression that is a statement of its own right now, so nothing uses its value.
     statement: Option<Span>,
     /// What is closing right now, for error messages.
@@ -953,6 +963,17 @@ struct FnChecker<'a> {
     closing: HashSet<Type>,
     /// The type of each argument that was looked at to work out a type parameter.
     probed: HashMap<Span, (Type, bool)>,
+    /// The type parameters of the function that is called right now that a closure can make nothing, see `nothing`.
+    open_results: Vec<String>,
+    /// The bodies of the closures that can give nothing, although nobody has said yet what they give.
+    can_give_nothing: HashSet<Span>,
+    /// The function that a call gets and that gives nothing, so that the call gives nothing either. The key is the place
+    /// of the name in front of the brackets.
+    gives_nothing_because: HashMap<Span, Span>,
+    /// The same for one that can't fail.
+    cannot_fail_because: HashMap<Span, Span>,
+    /// Whether this is a version of a generic function where one of the types is nothing.
+    has_nothing: bool,
     /// Where the signature of the function in each call is, for calls that can fail or that give nothing.
     callees: HashMap<Span, crate::types::SigPlaces>,
     /// True inside the arguments of a call that can't be checked itself.
@@ -995,6 +1016,7 @@ impl<'a> FnChecker<'a> {
             reported_len: 0,
             vars: Vec::new(),
             first_values: HashMap::new(),
+            choices: HashMap::new(),
             scopes: vec![HashMap::new()],
             scope_starts: vec![0],
             held_outside: Vec::new(),
@@ -1028,6 +1050,11 @@ impl<'a> FnChecker<'a> {
             two_names: false,
             closing: HashSet::new(),
             probed: HashMap::new(),
+            open_results: Vec::new(),
+            can_give_nothing: HashSet::new(),
+            gives_nothing_because: HashMap::new(),
+            cannot_fail_because: HashMap::new(),
+            has_nothing: env.values().any(|ty| *ty == Type::Void),
             callees: HashMap::new(),
             in_open_call: false,
             guessed: false,
@@ -1204,7 +1231,10 @@ impl<'a> FnChecker<'a> {
     fn pop_scope(&mut self) {
         self.scopes.pop();
         let first = self.scope_starts.pop().unwrap_or(0);
-        leave_out_from(&mut self.vars, first);
+        // Most blocks have no variable of their own, and then nothing can name one.
+        if first < self.vars.len() {
+            leave_out_from(&mut self.vars, first);
+        }
         for v in self.vars.iter_mut().skip(first) {
             v.holds_borrows.clear();
             v.shadowed = true;
@@ -1317,8 +1347,10 @@ struct ErrMeta {
 /// Leaves only the first `len` of `vars`, a list of all variables or a copy of one, because the others are gone. No entry
 /// can name one of those any more: the next variables get the same ids. Whatever shortens such a list goes through here.
 fn cut_vars(vars: &mut Vec<VarInfo>, len: usize) {
-    vars.truncate(len);
-    leave_out_from(vars, len);
+    if vars.len() > len {
+        vars.truncate(len);
+        leave_out_from(vars, len);
+    }
 }
 
 /// Leaves out what the variables hold of those from `first` on, which are gone. See `ExprInfo::leave_block`.
@@ -1396,6 +1428,11 @@ fn is_untyped_numeric_literal(expr: &Expr) -> bool {
     }
 }
 
+/// True for a number without a type, and for a letter such as `'a'`, which can also be a `u8`: `'a' <= b`.
+fn takes_other_type(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::Literal(Literal::Char(_))) || is_untyped_numeric_literal(expr)
+}
+
 /// True if the type of the index `expr` has to be worked out from its parts: it has branches, as in
 /// `xs[yes ? 0 : n]`, or a number before something else, as in `xs[1 + n]`.
 pub fn index_has_parts(expr: &Expr) -> bool {
@@ -1422,7 +1459,7 @@ fn numbers_of<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) -> bool {
         return numbers_of(then_expr, out) && numbers_of(else_expr, out);
     }
     out.push(expr);
-    is_untyped_numeric_literal(expr)
+    takes_other_type(expr)
 }
 
 /// `dst` is as it was left by one of two ways to get here, and `src` as it was left by the other.

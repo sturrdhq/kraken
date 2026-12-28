@@ -1193,10 +1193,7 @@ pub(super) fn resolve_type_with_registry(
                 if is_result {
                     Type::Void
                 } else {
-                    diagnostics.push(Diagnostic::error(
-                        "`void` cannot be used as a value type",
-                        te.span,
-                    ));
+                    diagnostics.push(Diagnostic::error(nothing::VOID_AS_VALUE, te.span));
                     Type::Error
                 }
             } else if name == REPORTED {

@@ -171,6 +171,25 @@ fn main() {
 //>   |                 ^^
 //>   = help: store owned data in `xs` instead of borrows
 
+=== a shorter life, borrowed afterwards
+fn main() {
+    let a = 1
+    let mut r = &a
+    if true { let c = 2; r = &c }
+    let d = &r
+    print(d)
+}
+//> error: cannot assign a shorter-lived borrow into `r`
+//>  --> main.kr:4:30
+//>   |
+//> 3 |     let mut r = &a
+//>   |             - `r` outlives the borrowed value
+//> 4 |     if true { let c = 2; r = &c }
+//>   |                   -          ^^
+//>   |                   |
+//>   |                   dropped before `r`
+//>   = help: store owned data in `r` instead of borrows
+
 === borrow of a temporary value
 fn make() -> str { return str("a") }
 fn main() {
@@ -2016,7 +2035,7 @@ fn main() {
 //>    |
 //> 10 |     let old: [u8] = r.body
 //>    |                     ^^^^^^
-//>    = help: many responses can share a body now, and `.bytes().copy()` gives what is in it
+//>    = help: many responses can share a body now: `r.body.bytes().copy()`
 //>
 //> error: type mismatch: expected `std/http.Body`, found `&[u8]`
 //>   --> main.kr:11:14
@@ -2854,3 +2873,399 @@ fn main() {
 //> 5 |     print(last)
 //>   |           ---- borrow is still used here
 //>   = help: finish using `last` before calling `xs.remove_range`
+
+=== a result without a from could point into bytes
+fn write(out: &mut [u8], line: &str) -> &str {
+    out.extend(line.bytes())
+    return line[1..]
+}
+
+fn main() {
+    let mut out: [u8] = []
+    let line = str("abc")
+    let rest = write(&mut out, &line)
+    out.push(10)
+    print(rest)
+}
+//> error: cannot push into `out` while it is mutably borrowed
+//>   --> main.kr:10:5
+//>    |
+//>  9 |     let rest = write(&mut out, &line)
+//>    |                ---------------------- mutable borrow starts here
+//> 10 |     out.push(10)
+//>    |     ^^^^^^^^^^^^ modified here
+//> 11 |     print(rest)
+//>    |           ---- borrow is still used here
+//>    = note: without a `from`, the result of `write` can point into `out`
+//>    = help: finish using `rest` before calling `out.push`, or write `-> &str from line` if the result of `write` only comes from there
+
+=== the bytes again in the same call as a result without a from
+fn read(out: &mut [u8], line: &str) -> &str {
+    out.push(65)
+    return line.trim()
+}
+
+fn show(text: &str, bytes: &[u8]) { print(text, bytes.len()) }
+
+fn main() {
+    let mut out: [u8] = []
+    let word = read(&mut out, "four five")
+    show(word, &out)
+}
+//> error: cannot borrow `out` more than once in the same call when one borrow is `&mut`
+//>   --> main.kr:11:16
+//>    |
+//> 10 |     let word = read(&mut out, "four five")
+//>    |                --------------------------- first borrow here
+//> 11 |     show(word, &out)
+//>    |                ^^^^ second borrow here
+//>    = note: without a `from`, the result of `read` can point into `out`
+//>    = help: write `-> &str from line` if the result of `read` only comes from there
+
+=== a method after a result without a from
+fn read(out: &mut [u8], line: &str) -> &str {
+    out.push(65)
+    return line[1..]
+}
+
+fn main() {
+    let mut out: [u8] = []
+    let word = read(&mut out, "four five").trim()
+    out.push(1)
+    print(word)
+}
+//> error: cannot push into `out` while it is mutably borrowed
+//>   --> main.kr:9:5
+//>    |
+//>  8 |     let word = read(&mut out, "four five").trim()
+//>    |                ---------------------------------- mutable borrow starts here
+//>  9 |     out.push(1)
+//>    |     ^^^^^^^^^^^ modified here
+//> 10 |     print(word)
+//>    |           ---- borrow is still used here
+//>    = note: without a `from`, the result of `read` can point into `out`
+//>    = help: finish using `word` before calling `out.push`, or write `-> &str from line` if the result of `read` only comes from there
+
+=== a parser with a text and a buffer of its own
+struct Parser {
+    text: &str
+    buffer: [u8]
+
+    fn word(&mut self) -> &str {
+        self.buffer.push(1)
+        return self.text[..1]
+    }
+}
+
+fn main() {
+    let line = str("abc")
+    let mut p = Parser(text: &line, buffer: [])
+    let a = p.word()
+    let b = p.word()
+    print(a, b)
+}
+//> error: cannot mutably borrow `p` while it is mutably borrowed
+//>   --> main.kr:15:13
+//>    |
+//> 14 |     let a = p.word()
+//>    |             -------- mutable borrow starts here
+//> 15 |     let b = p.word()
+//>    |             ^ mutably borrowed here
+//> 16 |     print(a, b)
+//>    |           - borrow is still used here
+//>    = note: without a `from`, the result of `word` can point into `p`
+//>    = help: finish using `a` before mutably borrowing `p`, or write `-> &str from self.text` if the result of `word` only comes from there
+
+=== an error that nobody handles, in a call without a value
+fn save() fails str { fail str("full") }
+fn main() { save() }
+//> error: unhandled error from `save`
+//>  --> main.kr:2:13
+//>   |
+//> 1 | fn save() fails str { fail str("full") }
+//>   |                 --- can fail with `str`
+//> 2 | fn main() { save() }
+//>   |             ^^^^^^ error is not handled here
+//>   = help: handle the error with `else err { ... }`, or write `else _ {}` if it doesn't matter
+
+=== an error put in _
+fn save() fails str { fail str("full") }
+fn main() { let _ = save() }
+//> error: unhandled error from `save`
+//>  --> main.kr:2:21
+//>   |
+//> 1 | fn save() fails str { fail str("full") }
+//>   |                 --- can fail with `str`
+//> 2 | fn main() { let _ = save() }
+//>   |                     ^^^^^^ error is not handled here
+//>   = help: handle the error with `else err { ... }`, or write `else _ {}` if it doesn't matter
+
+=== a block after else that hides the error
+fn save() fails str { fail str("full") }
+fn main() {
+    save() else { print("not saved") }
+}
+//> error: this block goes on, but doesn't say that there was an error
+//>  --> main.kr:3:17
+//>   |
+//> 3 |     save() else { print("not saved") }
+//>   |                 ^^^^^^^^^^^^^^^^^^^^^^
+//>   = help: write `else err { ... }` to use the error, or `else _ { ... }` if it doesn't matter
+
+=== a block after else without a value
+fn load() -> int fails str { return 7 }
+fn main() {
+    let n = load() else err { print(err) }
+    print(n)
+}
+//> error: this block has to give a value of type `i64`, or leave
+//>  --> main.kr:3:29
+//>   |
+//> 3 |     let n = load() else err { print(err) }
+//>   |                             ^^^^^^^^^^^^^^
+//>   = help: write the value in its last line, such as `else err { ...; 0 }`, or leave with `return`, `fail`, `break` or `continue`
+
+=== a block after else whose last line ends with a semicolon
+fn load() -> int fails str { return 7 }
+fn main() {
+    let n = load() else err { print(err); 0; }
+    print(n)
+}
+//> error: this block has to give a value of type `i64`, or leave
+//>  --> main.kr:3:29
+//>   |
+//> 3 |     let n = load() else err { print(err); 0; }
+//>   |                             ^^^^^^^^^^^^^^^^^^
+//>   = help: if the last line is the value, leave out the `;` after it
+
+=== a block after else with the wrong type
+fn load() -> int fails str { return 7 }
+fn main() {
+    let n = load() else _ { "none" }
+    print(n)
+}
+//> error: type mismatch: expected `i64`, found `&str`
+//>  --> main.kr:3:29
+//>   |
+//> 3 |     let n = load() else _ { "none" }
+//>   |                             ^^^^^^
+
+=== an error with a name in a condition
+fn load() -> int fails str { return 7 }
+fn main() {
+    if load() else err { print(err); 7 } == 7 { print("yes") }
+}
+//> error: expected the end of the `if`, found `==`
+//>  --> main.kr:3:42
+//>   |
+//> 3 |     if load() else err { print(err); 7 } == 7 { print("yes") }
+//>   |                                          ^^
+//>   = help: if `err` is the error, put it in parentheses: `if (... else err { ... }) == ...`
+
+=== a letter that is too large for a u8
+fn is_e(b: u8) -> bool { return b == 'é' }
+fn main() { print(is_e(1)) }
+//> error: `'é'` has 2 bytes, so it doesn't fit in a `u8`
+//>  --> main.kr:1:38
+//>   |
+//> 1 | fn is_e(b: u8) -> bool { return b == 'é' }
+//>   |                                      ^^^
+
+=== a letter in double quotes where a u8 is needed
+fn main() {
+    let sep: u8 = ","
+    print(sep)
+}
+//> error: type mismatch: expected `u8`, found `&str`
+//>  --> main.kr:2:19
+//>   |
+//> 2 |     let sep: u8 = ","
+//>   |                   ^^^
+//>   = help: a single letter is written `','`
+
+=== a letter and a number for the same arm
+fn main() {
+    let b = 97u8
+    when b {
+        97 { print(1) }
+        'a' { print(2) }
+        _ { print(3) }
+    }
+}
+//> error: duplicate `when` arm: `'a'` is `97`, and so is an earlier arm
+//>  --> main.kr:5:9
+//>   |
+//> 4 |         97 { print(1) }
+//>   |         -- first arm here
+//> 5 |         'a' { print(2) }
+//>   |         ^^^
+
+=== a char where a u8 is needed
+fn main() {
+    let c = 'a'
+    let mut out = [1u8]
+    out.push(c)
+    print(out, out[0] == c)
+}
+//> error: type mismatch: expected `u8`, found `char`
+//>  --> main.kr:4:14
+//>   |
+//> 4 |     out.push(c)
+//>   |              ^
+//>   = help: convert explicitly with `as u8`
+//>
+//> error: cannot compare `u8` and `char` with `==`
+//>  --> main.kr:5:16
+//>   |
+//> 5 |     print(out, out[0] == c)
+//>   |                ^^^^^^^^^^^
+//>   = help: convert one side explicitly with `as`
+
+=== a range: two arms have it all
+fn f(x: int) -> int {
+    return when x {
+        0..=5 { 1 }
+        6..=9 { 2 }
+        3..=7 { 3 }
+        _ { 4 }
+    }
+}
+
+fn main() {}
+//> error: earlier arms already cover `3..=7`, so this one never runs
+//>  --> main.kr:5:9
+//>   |
+//> 3 |         0..=5 { 1 }
+//>   |         ----- one of them
+//> 4 |         6..=9 { 2 }
+//>   |         ----- one of them
+//> 5 |         3..=7 { 3 }
+//>   |         ^^^^^
+
+=== a range: one byte is missing
+fn f(x: u8) -> int {
+    return when x {
+        0..=100 { 1 }
+        102..=255 { 2 }
+    }
+}
+
+fn main() {}
+//> error: `when` on `u8` is not exhaustive
+//>  --> main.kr:2:12
+//>   |
+//> 2 |     return when x {
+//>   |            ^^^^^^^^ missing `101`
+//>   = help: add a `_` arm to match the rest
+
+=== a range: letters without the end in a loop
+fn f(a: char, z: char) {
+    for c in a..z { print(c) }
+}
+
+fn main() {}
+//> error: `..` leaves out the end, so `z` isn't in `a..z`
+//>  --> main.kr:2:14
+//>   |
+//> 2 |     for c in a..z { print(c) }
+//>   |              ^^^^
+//>   = help: write `a..=z`
+
+=== a range: the wrong way round
+fn f(x: int) -> int {
+    return when x {
+        9..=0 { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> error: there is nothing in the range `9..=0`
+//>  --> main.kr:3:9
+//>   |
+//> 3 |         9..=0 { 1 }
+//>   |         ^^^^^
+//>   = help: the smaller end comes first: `0..=9`
+
+=== a range: none is missing
+fn f(x: u8?) -> int {
+    return when x {
+        0..=255 { 1 }
+    }
+}
+
+fn main() {}
+//> error: `when` on `u8?` is not exhaustive
+//>  --> main.kr:2:12
+//>   |
+//> 2 |     return when x {
+//>   |            ^^^^^^^^ missing `none`
+//>   = help: add a `_` arm to match the rest
+
+=== names of other languages for the kind of a letter
+fn main() {
+    let c = 'a'
+    print(c.isalpha(), c.is_alphanumeric())
+    print("a".is_digit(), c.is_digit(1))
+}
+//> error: `char` has no method `isalpha`
+//>  --> main.kr:3:13
+//>   |
+//> 3 |     print(c.isalpha(), c.is_alphanumeric())
+//>   |             ^^^^^^^
+//>   = help: write `is_letter()`
+//>
+//> error: `char` has no method `is_alphanumeric`
+//>  --> main.kr:3:26
+//>   |
+//> 3 |     print(c.isalpha(), c.is_alphanumeric())
+//>   |                          ^^^^^^^^^^^^^^^
+//>   = help: write `is_letter() || is_digit()`
+//>
+//> error: `&str` has no method `is_digit`
+//>  --> main.kr:4:15
+//>   |
+//> 4 |     print("a".is_digit(), c.is_digit(1))
+//>   |               ^^^^^^^^
+//>   = help: only a `char` and a `u8` have `is_digit()`
+//>
+//> error: `.is_digit()` takes no arguments
+//>  --> main.kr:4:27
+//>   |
+//> 4 |     print("a".is_digit(), c.is_digit(1))
+//>   |                           ^^^^^^^^^^^^^
+
+=== bytes: what a text can do and they can't
+fn cut(line: &[u8], name: &str) {
+    print(line.find("GET"), line.split(','))
+    print(line.starts_with(name), line == name)
+}
+
+fn main() {}
+//> error: `find` needs a closure or a function, found `&str`
+//>  --> main.kr:2:21
+//>   |
+//> 2 |     print(line.find("GET"), line.split(','))
+//>   |                     ^^^^^
+//>   = help: `find` looks for an item with a closure: `find(|x| ..)`. The place of a value is `index_of(..)`
+//>
+//> error: type mismatch: expected `&[u8]`, found `char`
+//>  --> main.kr:2:40
+//>   |
+//> 2 |     print(line.find("GET"), line.split(','))
+//>   |                                        ^^^
+//>   = help: in double quotes it is a text: `","`
+//>
+//> error: type mismatch: expected `&[u8]`, found `&str`
+//>  --> main.kr:3:28
+//>   |
+//> 3 |     print(line.starts_with(name), line == name)
+//>   |                            ^^^^
+//>   = help: the bytes of a text are `name.bytes()`
+//>
+//> error: cannot compare `&[u8]` and `&str` with `==`
+//>  --> main.kr:3:35
+//>   |
+//> 3 |     print(line.starts_with(name), line == name)
+//>   |                                   ^^^^^^^^^^^^
+//>   = help: the bytes of a text are `name.bytes()`

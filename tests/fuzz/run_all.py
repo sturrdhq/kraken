@@ -104,6 +104,7 @@ USUAL = {
     "closefuzz": (RESULTS, 1, 0.5),
     "takefuzz2": (SOME, 40, 0.2),
     "movefuzz": (SOME, 1, 0.8),
+    "copyfuzz": (SOME, 1, 0.8),
     "iterfuzz": (SOME, 40, 0.15),
     "eqfuzz": (SOME, 12, 0.8),
     "mixfuzz": (SOME, 80, 0.03),
@@ -133,6 +134,7 @@ USUAL = {
     "viewfuzz": (SOME, 40, 0),
     "jumpfuzz": (SOME, 60, 0.3),
     "letfuzz": (SOME, 60, 0.3),
+    "elsefuzz": (SOME, 60, 0.3),
     "shiftfuzz": (SOME, 480, 0.3),
     "traitfuzz": (SOME, 440, 0.2),
     "limitfuzz": (SOME, 1, 1),
@@ -143,6 +145,9 @@ USUAL = {
     # In the long run, the compiler is too careful with some of the generated programs.
     "movedpointer": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 0.8),
     "leaveblock": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 1),
+    "hiddenpointer": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 1),
+    # The programs that are right without the mistakes.
+    "declfuzz": (SOME, 1, 0.1),
     "taskfuzz": (SOME, 30, 0.3),
     "heldfuzz": (SOME, 20, 0.5),
     # Most of its programs are wrong, and both compilers refuse them.
@@ -671,6 +676,11 @@ def main():
             check_tried,
         ),
         (
+            "copyfuzz",
+            [py, os.path.join(FUZZ_DIR, "copyfuzz.py"), kraken, os.path.join(tmp, "copy"), str(seed), str(cnt(100, 15))],
+            check_tried,
+        ),
+        (
             "iterfuzz",
             [py, os.path.join(FUZZ_DIR, "iterfuzz.py"), kraken, os.path.join(tmp, "iter"), str(seed), str(cnt(12, 3))],
             check_tried,
@@ -797,6 +807,11 @@ def main():
             check_lets,
         ),
         (
+            "elsefuzz",
+            [py, os.path.join(FUZZ_DIR, "elsefuzz.py"), kraken, os.path.join(tmp, "else"), str(seed), str(cnt(12, 2))],
+            check_lets,
+        ),
+        (
             "shiftfuzz",
             [py, os.path.join(FUZZ_DIR, "shiftfuzz.py"), kraken, os.path.join(tmp, "shift"), str(seed), str(cnt(6, 1))],
             check_shifted,
@@ -848,7 +863,17 @@ def main():
         ),
         (
             "leaveblock",
-            [py, os.path.join(FUZZ_DIR, "leaveblock.py"), kraken, os.path.join(tmp, "leave")] + ["--quick"] * args.quick,
+            [py, os.path.join(FUZZ_DIR, "leaveblock.py"), kraken, os.path.join(tmp, "leave")] + [f"--quick={seed}"] * args.quick,
+            lambda out: [],
+        ),
+        (
+            "hiddenpointer",
+            [py, os.path.join(FUZZ_DIR, "hiddenpointer.py"), kraken, os.path.join(tmp, "hidden")] + [f"--quick={seed}"] * args.quick,
+            lambda out: [],
+        ),
+        (
+            "declfuzz",
+            [py, os.path.join(FUZZ_DIR, "declfuzz.py"), kraken, os.path.join(tmp, "decl"), str(seed), str(cnt(400, 60))],
             lambda out: [],
         ),
         (
@@ -965,7 +990,8 @@ def main():
                     print(" ", p)
             sys.exit(1)
 
-        print(f"\nAll {len(suite) + len(two_stage)} fuzzers passed.")
+        without = "" if args.proof else ", without the comparison with the Lean proof (--proof)"
+        print(f"\nAll {len(suite) + len(two_stage)} fuzzers passed{without}.")
     finally:
         if not args.keep_temp and not failed:
             shutil.rmtree(tmp, ignore_errors=True)

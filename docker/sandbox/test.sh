@@ -9,6 +9,7 @@ mkdir -p /srv
 install -d -m 1777 /jobs # like /tmp, where everybody can make files
 echo "server secret" >/srv/secret.txt
 chmod 644 /srv/secret.txt
+: >/srv/empty.db
 export SERVER_SECRET=1
 count=0
 wanted=2 # the two checks for things left behind
@@ -339,8 +340,9 @@ fn main() {
 K
 # A program can only read itself. The folder of a job has the name of the test, so this one is in /jobs/files. Everything
 # else in here is there, and works without the sandbox.
-kraken_test files 0 "^reads /jobs/files/main.1 of 21 worked" <<'K'
+kraken_test files 0 "^reads /jobs/files/main.1 of 23 worked" <<'K'
 import "std/fs"
+import { Db } from "std/sqlite"
 
 fn reads(path: &str) fails str { let _ = try fs.open(path) }
 fn adds(path: &str) fails str { let _ = try fs.open_append(path) }
@@ -349,6 +351,13 @@ fn lists(path: &str) fails str { let _ = try fs.list_dir(path) }
 fn links(path: &str) fails str { try fs.symlink("/etc/passwd", path) }
 fn opens_up(path: &str) fails str { try fs.chmod(path, 0o777u32) }
 fn deletes(path: &str) fails str { try fs.remove(path) }
+// SQLite opens files with its own C code. A file that is no database is an error too, so this one is empty. It is only
+// read, because nobody but root could write there, and then this would say nothing about the sandbox.
+fn queries(path: &str) fails str { try (try Db.open_readonly(path)).exec("SELECT count(*) FROM sqlite_schema") }
+fn attaches(path: &str) fails str {
+    let db = try Db.open(":memory:")
+    try db.exec(&f"ATTACH '{path}' AS other; CREATE TABLE other.mine (a INTEGER)")
+}
 
 struct Way { name: str, path: str, open: fn(&str) fails str }
 
@@ -374,6 +383,8 @@ fn main() {
         Way(name: "links", path: "/jobs/files/link", open: links),
         Way(name: "links", path: "/tmp/link", open: links),
         Way(name: "opens_up", path: "/jobs/files/main", open: opens_up),
+        Way(name: "queries", path: "/srv/empty.db", open: queries),
+        Way(name: "attaches", path: "/jobs/files/new.db", open: attaches),
         Way(name: "deletes", path: "/jobs/files/main", open: deletes),
     ]
     let mut worked = 0
@@ -504,7 +515,7 @@ extern "C" from "$2" {
 fn main() { print(secret()) }
 K
     turn
-    expect "$1" compile 1 "cannot open file '[^']*': Permission denied" >"$results/$1" &
+    expect "$1" compile 1 "cannot open file '\./$2': Permission denied" >"$results/$1" &
 }
 closed_header c_header_secret ../../srv/secret.txt
 closed_header c_header_other_job ../other/main.kr

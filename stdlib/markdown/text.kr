@@ -1,29 +1,40 @@
 /// Writes text so that HTML shows it as it is. It is safe between tags and in quotes.
 pub fn escape_html(text: &str) -> str {
+    if next_of(text, 0, &ESCAPES) == text.len() { return str(text) }
     let mut out = str("")
     add_escaped(&mut out, text)
     return out
 }
 
+// The bytes that HTML doesn't show as they are, for `next_of`. It can't have a zero byte.
+const ESCAPES: [u8; 16] = [0, 0, 0x22, 0, 0, 0, 0x26, 0x27, 0, 0, 0, 0, 0x3c, 0, 0x3e, 0]
+
+// What to write for them, at the same places.
+const SAFE: [&str; 16] = [
+    "\u{fffd}", "", "&quot;", "", "", "", "&amp;", "&#39;", "", "", "", "", "&lt;", "", "&gt;", "",
+]
+
+/// Adds a text so that HTML shows it as it is. The C code of the compiler takes the place of this body. It copies 16 bytes
+/// while it looks at them.
 fn add_escaped(out: &mut str, text: &str) {
     let mut start = 0usize
-    for i in 0..text.len() {
-        let safe = when at(text, i) {
-            "&" { "&amp;" }
-            "<" { "&lt;" }
-            ">" { "&gt;" }
-            "\"" { "&quot;" }
-            "'" { "&#39;" }
-            // HTML can't have a zero byte.
-            "\0" { "\u{fffd}" }
-            _ { "" }
-        }
-        if safe.is_empty() { continue }
+    while true {
+        let i = next_of(text, start, &ESCAPES)
         out.push_str(text[start..i])
-        out.push_str(safe)
+        out.push_str(SAFE[(text.byte(i) else { return }) & 15])
         start = i + 1
     }
-    out.push_str(text[start..text.len()])
+}
+
+/// Returns the first place from `start` on that has one of the bytes in `table`, or the end of the text. Each byte stands
+/// at the place of its lower half there, so no two can have the same one. Place 0 has 0 or, without the zero byte, 255.
+/// The C code of the compiler takes the place of this body. It looks at 16 bytes at once.
+fn next_of(text: &str, start: usize, table: &[u8; 16]) -> usize {
+    for i in start..text.len() {
+        let byte = text.byte(i) else { break }
+        if table[byte & 15] == byte { return i }
+    }
+    return text.len()
 }
 
 /// Writes Markdown text where only `\*` and `&copy;` have a meaning, such as the title of a link.
@@ -49,12 +60,12 @@ fn add_simple(out: &mut str, text: &str) {
     add_escaped(out, text[start..text.len()])
 }
 
-/// Returns the byte at `i` as text. It is empty at the end, and for a character that is longer than one
-/// byte.
-fn at(text: &str, i: usize) -> &str { return text.slice(i, i + 1) else "" }
+/// Returns the byte at `i` as a character, and `\0` at the end. So this is only right for ASCII: a longer
+/// character has several bytes, which are all above `\u{7f}`.
+fn at(text: &str, i: usize) -> char { return (text.byte(i) else 0u8) as char }
 
 /// Returns how many times `c` is there from `i` on.
-fn count(text: &str, i: usize, c: &str) -> usize {
+fn count(text: &str, i: usize, c: char) -> usize {
     let mut end = i
     while at(text, end) == c { end += 1 }
     return end - i
@@ -63,21 +74,21 @@ fn count(text: &str, i: usize, c: &str) -> usize {
 /// Returns the first place from `i` on that isn't a space or a tab.
 fn after_spaces(text: &str, i: usize) -> usize {
     let mut end = i
-    while at(text, end) == " " || at(text, end) == "\t" { end += 1 }
+    while at(text, end) == ' ' || at(text, end) == '\t' { end += 1 }
     return end
 }
 
 /// Tells if there is a backslash at `i` that gives the next character its plain meaning.
 fn is_escape(text: &str, i: usize) -> bool {
-    return at(text, i) == "\\" && is_ascii_punctuation(at(text, i + 1))
+    return at(text, i) == '\\' && is_ascii_punctuation(at(text, i + 1))
 }
 
 /// Returns the length of a name for a character, such as `&copy;` or `&#169;`, or 0 if there is none
 /// at `i`. HTML has the same names, so they are written as they are.
 fn entity_length(text: &str, i: usize) -> usize {
-    if at(text, i) != "&" { return 0 }
-    let numbered = at(text, i + 1) == "#"
-    let hex = numbered && (at(text, i + 2) == "x" || at(text, i + 2) == "X")
+    if at(text, i) != '&' { return 0 }
+    let numbered = at(text, i + 1) == '#'
+    let hex = numbered && (at(text, i + 2) == 'x' || at(text, i + 2) == 'X')
     let start = i + (hex ? 3 : numbered ? 2 : 1)
     if !numbered && !is_letter(at(text, start)) { return 0 }
     let most: usize = hex ? 6 : numbered ? 7 : 31
@@ -87,93 +98,93 @@ fn entity_length(text: &str, i: usize) -> usize {
         if !is_digit(c) && !(hex && is_hex_letter(c)) && !(!numbered && is_letter(c)) { break }
         end += 1
     }
-    return end > start && at(text, end) == ";" ? end + 1 - i : 0
+    return end > start && at(text, end) == ';' ? end + 1 - i : 0
 }
 
 /// Tells if there is nothing but spaces in a text. `trim` would also take away line ends.
 fn is_blank(text: &str) -> bool { return after_spaces(text, 0) == text.len() }
 
-fn is_control(c: &str) -> bool { return c != "" && (c < " " || c == "\u{7f}") }
+fn is_control(c: char) -> bool { return c < ' ' || c == '\u{7f}' }
 
-fn is_digit(c: &str) -> bool { return c >= "0" && c <= "9" }
+fn is_digit(c: char) -> bool { return c >= '0' && c <= '9' }
 
-fn is_letter(c: &str) -> bool { return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") }
+fn is_letter(c: char) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
 
-fn is_hex_letter(c: &str) -> bool { return (c >= "a" && c <= "f") || (c >= "A" && c <= "F") }
+fn is_hex_letter(c: char) -> bool { return (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
 
-fn is_ascii_punctuation(c: &str) -> bool {
-    return c >= "!" && c <= "~" && !is_digit(c) && !is_letter(c)
+fn is_ascii_punctuation(c: char) -> bool {
+    return c >= '!' && c <= '~' && !is_digit(c) && !is_letter(c)
 }
 
-/// Tells if `c` is a space of any kind. The start and the end of a text count as one.
-fn is_space(c: &str) -> bool {
-    if c < "\u{80}" { return c <= " " && (c == "" || c == " " || within(c, "\t", "\r")) }
-    return (c == "\u{a0}" ||
-        c == "\u{1680}" ||
-        within(c, "\u{2000}", "\u{200a}") ||
-        c == "\u{2028}" ||
-        c == "\u{2029}" ||
-        c == "\u{202f}" ||
-        c == "\u{205f}" ||
-        c == "\u{3000}")
+/// Tells if `c` is a space of any kind.
+fn is_space(c: char) -> bool {
+    if c < '\u{80}' { return c == ' ' || within(c, '\t', '\r') }
+    return (c == '\u{a0}' ||
+        c == '\u{1680}' ||
+        within(c, '\u{2000}', '\u{200a}') ||
+        c == '\u{2028}' ||
+        c == '\u{2029}' ||
+        c == '\u{202f}' ||
+        c == '\u{205f}' ||
+        c == '\u{3000}')
 }
 
 /// Tells if `c` is punctuation or a symbol. Outside ASCII, this knows the common ones: Latin,
 /// typographic, Chinese and Japanese punctuation, currencies, arrows, mathematics and emoji.
-fn is_punctuation(c: &str) -> bool {
-    if c < "\u{80}" { return is_ascii_punctuation(c) }
-    if c <= "\u{bf}" {
-        let is_letter_or_number = (c == "\u{aa}" ||
-            c == "\u{b2}" ||
-            c == "\u{b3}" ||
-            c == "\u{b5}" ||
-            c == "\u{b9}" ||
-            c == "\u{ba}" ||
-            within(c, "\u{bc}", "\u{be}"))
+fn is_punctuation(c: char) -> bool {
+    if c < '\u{80}' { return is_ascii_punctuation(c) }
+    if c <= '\u{bf}' {
+        let is_letter_or_number = (c == '\u{aa}' ||
+            c == '\u{b2}' ||
+            c == '\u{b3}' ||
+            c == '\u{b5}' ||
+            c == '\u{b9}' ||
+            c == '\u{ba}' ||
+            within(c, '\u{bc}', '\u{be}'))
         // The other two are a space and a hyphen that is not shown.
-        return c >= "\u{a1}" && c != "\u{ad}" && !is_letter_or_number
+        return c >= '\u{a1}' && c != '\u{ad}' && !is_letter_or_number
     }
-    return (c == "\u{d7}" ||
-        c == "\u{f7}" ||
-        within(c, "\u{2010}", "\u{2027}") ||
-        within(c, "\u{2030}", "\u{205e}") ||
-        within(c, "\u{20a0}", "\u{20cf}") ||
-        within(c, "\u{2190}", "\u{245f}") ||
-        within(c, "\u{2500}", "\u{2775}") ||
-        within(c, "\u{2794}", "\u{2bff}") ||
-        within(c, "\u{3001}", "\u{3003}") ||
-        within(c, "\u{3008}", "\u{3020}") ||
-        c == "\u{3030}" ||
-        c == "\u{30fb}" ||
-        within(c, "\u{ff01}", "\u{ff0f}") ||
-        within(c, "\u{ff1a}", "\u{ff20}") ||
-        within(c, "\u{ff3b}", "\u{ff40}") ||
-        within(c, "\u{ff5b}", "\u{ff65}") ||
-        within(c, "\u{1f000}", "\u{1faff}"))
+    return (c == '\u{d7}' ||
+        c == '\u{f7}' ||
+        within(c, '\u{2010}', '\u{2027}') ||
+        within(c, '\u{2030}', '\u{205e}') ||
+        within(c, '\u{20a0}', '\u{20cf}') ||
+        within(c, '\u{2190}', '\u{245f}') ||
+        within(c, '\u{2500}', '\u{2775}') ||
+        within(c, '\u{2794}', '\u{2bff}') ||
+        within(c, '\u{3001}', '\u{3003}') ||
+        within(c, '\u{3008}', '\u{3020}') ||
+        c == '\u{3030}' ||
+        c == '\u{30fb}' ||
+        within(c, '\u{ff01}', '\u{ff0f}') ||
+        within(c, '\u{ff1a}', '\u{ff20}') ||
+        within(c, '\u{ff3b}', '\u{ff40}') ||
+        within(c, '\u{ff5b}', '\u{ff65}') ||
+        within(c, '\u{1f000}', '\u{1faff}'))
 }
 
-fn within(c: &str, first: &str, last: &str) -> bool { return c >= first && c <= last }
+fn within(c: char, first: char, last: char) -> bool { return c >= first && c <= last }
 
-fn character_before(text: &str, end: usize) -> &str {
-    let mut start = end
-    while start > 0 {
-        start -= 1
-        if text.slice(start, end).is_some() { break }
-    }
-    return text[start..end]
+/// Returns the character that ends at `end`. The start of the text counts as a line end.
+fn character_before(text: &str, end: usize) -> char {
+    if end == 0 { return '\n' }
+    let mut start = end - 1
+    while (text.byte(start) else 0u8) & 0xc0u8 == 0x80u8 { start -= 1 }
+    return character_after(text, start)
 }
 
-fn character_after(text: &str, start: usize) -> &str {
-    if start == text.len() { return "" }
-    let mut end = start + 1
-    while text.slice(start, end).is_none() { end += 1 }
-    return text[start..end]
+/// Returns the character that starts at `start`. The end of the text counts as a line end.
+fn character_after(text: &str, start: usize) -> char {
+    let c = at(text, start)
+    if c < '\u{80}' { return start < text.len() ? c : '\n' }
+    for c in text[start..text.len()] { return c }
+    return '\n'
 }
 
 /// Adds the character for a name such as `&amp;` or `&#169;`. Names that are used less are added as they
 /// are.
 fn add_entity(out: &mut str, name: &str) {
-    if at(name, 1) == "#" {
+    if at(name, 1) == '#' {
         // HTML shows this sign for numbers without a character.
         out.push(numbered_character(name) else '\u{fffd}')
         return
@@ -206,7 +217,7 @@ fn add_entity(out: &mut str, name: &str) {
 
 /// Returns the character for a name such as `&#169;` or `&#xa9;`.
 fn numbered_character(name: &str) -> char? {
-    let hex = at(name, 2) == "x" || at(name, 2) == "X"
+    let hex = at(name, 2) == 'x' || at(name, 2) == 'X'
     let start: usize = hex ? 3 : 2
     let base: u32 = hex ? 16 : 10
     let mut code: u32 = 0
@@ -233,11 +244,11 @@ fn is_ascii_space(text: &str, i: usize) -> bool {
 /// `start`.
 fn before_spaces(text: &str, start: usize, end: usize) -> usize {
     let mut last = end
-    while last > start && (at(text, last - 1) == " " || at(text, last - 1) == "\t") { last -= 1 }
+    while last > start && (at(text, last - 1) == ' ' || at(text, last - 1) == '\t') { last -= 1 }
     return last
 }
 
-fn digit_value(c: &str) -> int {
-    let code = (c.byte(0) else 0) as int
-    return c <= "9" ? code - 48 : c <= "F" ? code - 55 : code - 87
+fn digit_value(c: char) -> int {
+    let code = c as int
+    return c <= '9' ? code - 48 : c <= 'F' ? code - 55 : code - 87
 }

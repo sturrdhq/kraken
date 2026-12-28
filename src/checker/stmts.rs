@@ -180,7 +180,8 @@ impl<'a> FnChecker<'a> {
                 ty,
                 value,
             } => {
-                let annotated = ty.as_ref().map(|t| self.resolve_value_type(t));
+                let ty = ty.as_ref().filter(|ty| !(self.has_nothing && nothing::is_void(ty)));
+                let annotated = ty.map(|t| self.resolve_value_type(t));
                 let of_let = value.let_else_block().map(|block| (block.span, self.temp_count));
                 let around = std::mem::replace(&mut self.let_else, of_let);
                 let of_closure = matches!(value.kind, ExprKind::Closure(_)).then(|| name.name.clone());
@@ -188,6 +189,12 @@ impl<'a> FnChecker<'a> {
                 let mut val_info = self.check_expr(value, annotated.as_ref());
                 self.named_closure = around_closure;
                 self.let_else = around;
+                if self.has_nothing && val_info.ty == Type::Void && annotated.is_none() {
+                    self.findings.nothing.lets.insert(value.span);
+                    // It stays in this round, so that the places with its name are found.
+                    self.define_var(name, Type::Void, *mutable, 0, self.block_depth, Vec::new());
+                    return false;
+                }
                 if val_info.ty == Type::Void
                     && name.name == "_"
                     && let Some(help) = self.parks_always(value, "let _ =")
@@ -199,7 +206,7 @@ impl<'a> FnChecker<'a> {
                 self.needs_value(&mut val_info, value);
 
                 let final_ty = if let Some(exp) = &annotated {
-                    self.check_assignable_type(exp, &mut val_info, value.span)
+                    self.check_value_type(exp, &mut val_info, value)
                 } else {
                     self.finalize_inferred_type(&val_info.ty, value.span)
                 };
@@ -265,6 +272,13 @@ impl<'a> FnChecker<'a> {
                 let mut info = self.check_expr(expr, Some(&err_ty));
                 self.needs_value(&mut info, expr);
                 self.closure_fails(&info.ty);
+                if err_ty == Type::Unknown && !info.ty.is_error() && !generics::is_known(&info.ty) {
+                    let found = Diagnostic::error("nothing says what type this error has", expr.span)
+                        .with_code("closure-gives")
+                        .with_help("give the value a name with a type first, such as `let y: int? = none`");
+                    self.report(found);
+                    return true;
+                }
                 self.check_assignable_type(&err_ty, &mut info, expr.span);
                 self.consume_value(&info, expr.span);
                 if info.value_depth > self.result_depth() {
@@ -385,6 +399,10 @@ impl<'a> FnChecker<'a> {
             self.reject_unhandled_fallible(&info.ty, expr);
             info.ty = (**ok).clone();
         }
+        if self.has_nothing && info.ty == Type::Void && expected == Type::Void {
+            self.findings.nothing.returns.insert(span);
+            return;
+        }
         // In the last line, a `return` without a value says that the closure gives nothing.
         let is_statement = self.closures.last().is_some_and(|c| c.result == Some(span) && c.gives == Some(Type::Void));
         if self.gives_nothing_yet() && (info.ty == Type::Void || is_statement) {
@@ -401,7 +419,9 @@ impl<'a> FnChecker<'a> {
         }
         self.needs_value(&mut info, expr);
         // For a closure that owns what it uses, `with_results` says that.
-        if expected == Type::Unknown && !self.gives_nothing_yet() && !info.ty.is_error() && !generics::is_known(&info.ty) {
+        let owns = self.closures.last().is_some_and(|c| c.owns.is_some());
+        if expected == Type::Unknown && !owns && !info.ty.is_error() && !generics::is_known(&info.ty) {
+            self.closure_gives(&info.ty);
             let found = Diagnostic::error("nothing says what type this closure gives", expr.span)
                 .with_code("closure-gives")
                 .with_help("give the value a name with a type first, such as `let y: int? = none`");
@@ -435,6 +455,15 @@ impl<'a> FnChecker<'a> {
         value: &'a Expr,
         span: Span,
     ) -> bool {
+        if self.has_nothing
+            && op == AssignOp::Assign
+            && matches!(&target.kind, ExprKind::Ident(name) if self.lookup_var(name).is_some_and(|id| self.vars[id].ty == Type::Void))
+        {
+            let info = self.check_expr(value, None);
+            self.reject_unhandled_fallible(&info.ty, value);
+            self.findings.nothing.lets.insert(value.span);
+            return info.diverges;
+        }
         // Special handling for map index assignment `m[k] = v` so key move, depth, and borrow are checked!
         if op == AssignOp::Assign
             && let ExprKind::Index { object, index } = &target.kind
@@ -463,7 +492,7 @@ impl<'a> FnChecker<'a> {
                 let lock_start = self.push_two_phase_read_locks(&place, span);
                 let mut k_info = self.check_expr(index, Some(&k_ty));
                 self.needs_value(&mut k_info, index);
-                self.check_assignable_type(&k_ty, &mut k_info, index.span);
+                self.check_value_type(&k_ty, &mut k_info, index);
                 self.check_key_by_limit(&k_ty, index.span);
                 self.consume_value(&k_info, index.span);
 
@@ -475,7 +504,7 @@ impl<'a> FnChecker<'a> {
 
                 let mut v_info = self.check_expr(value, Some(&v_ty));
                 self.needs_value(&mut v_info, value);
-                self.check_assignable_type(&v_ty, &mut v_info, value.span);
+                self.check_value_type(&v_ty, &mut v_info, value);
                 // Consume value while target/key locks are still active so `m[k] = m` is rejected.
                 self.consume_value(&v_info, value.span);
                 self.unlock_to(k_lock_start);
@@ -622,7 +651,7 @@ impl<'a> FnChecker<'a> {
         self.needs_value(&mut val_info, value);
 
         if op == AssignOp::Assign {
-            self.check_assignable_type(&target_info.ty, &mut val_info, value.span);
+            self.check_value_type(&target_info.ty, &mut val_info, value);
             // Consume RHS while target locks are still active so `n.next = n` is rejected.
             self.consume_value(&val_info, value.span);
             self.unlock_to(lock_start);
@@ -661,7 +690,9 @@ impl<'a> FnChecker<'a> {
                     dedup_borrows(&mut new_borrows);
                     self.check_replaced(root, &new_borrows, value.span);
                     self.bring_back(root, &[]);
-                    self.vars[root].value_depth = val_info.value_depth;
+                    // After a shorter-lived borrow, `root` lives as long as it is declared: the error above says enough,
+                    // and a later `&root` is not a temporary value.
+                    self.vars[root].value_depth = val_info.value_depth.min(target_max_depth);
                     if !self.registry.mut_ref_inner_types(&target_info.ty).is_empty() {
                         self.vars[root].write_depth = val_info.write_depth.min(target_max_depth);
                     }
@@ -825,7 +856,9 @@ impl<'a> FnChecker<'a> {
 
     pub(super) fn check_for_stmt(&mut self, names: &[&Ident], iter: &'a Expr, body: &'a Block) -> bool {
         let mut iter_info = match &iter.kind {
-            ExprKind::Range { start, end } => self.check_range(start.as_deref(), end.as_deref(), iter.span),
+            ExprKind::Range { start: Some(start), end: Some(end), with_last } => {
+                self.check_counted(start, end, *with_last, iter.span)
+            }
             _ => self.check_place_no_lock(iter),
         };
         self.needs_value(&mut iter_info, iter);
@@ -1328,6 +1361,13 @@ impl<'a> FnChecker<'a> {
     /// about the value: it isn't moved or borrowed either.
     pub(super) fn check_assignable_type(&mut self, expected: &Type, actual: &mut ExprInfo, span: Span) -> Type {
         self.check_type(expected, actual, None, span, Wanted::Here)
+    }
+
+    /// The same for a `value` that is written there.
+    pub(super) fn check_value_type(&mut self, expected: &Type, actual: &mut ExprInfo, value: &Expr) -> Type {
+        let is_short = one_letter(expected, value).is_some() || one_letter_text(expected, value).is_some();
+        let named = is_short || is_bytes(expected) || *expected == bytes_view();
+        self.check_type(expected, actual, named.then_some(value), value.span, Wanted::Here)
     }
 
     /// The same for a `value` that has to have the type of a parameter or of the result.

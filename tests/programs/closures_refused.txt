@@ -400,7 +400,7 @@ fn main() { print(give(|x| x + y)) }
 fn give[T](f: &fn() -> T) -> T { return f() }
 
 fn main() { print(give(|| { let _ = 1 })) }
-//> this closure has to give a value
+//> `give` does not return a value
 
 === a_pointer_to_a_part_that_is_a_pointer_already
 fn conv[T, R](x: T, f: &fn(&T) -> R) -> R from f { return f(&x) }
@@ -626,3 +626,57 @@ fn main() {
     }
 }
 //> cannot push into `xs` while it is borrowed
+
+=== a_closure_for_a_pointer_to_a_function
+fn call(f: &(fn(int) -> int)) -> int { return f(1) }
+
+fn main() { print(call(|x| x + 1)) }
+//> expected `&(fn(i64) -> i64)`, found a closure
+//> give the closure a name first, such as `let f = |x: int| x > 0`, and write `&f` here
+
+=== a_closure_in_a_function_that_the_trait_does_not_have
+trait Named {
+    fn name(&self) -> int
+}
+
+struct List { items: [&int] }
+
+struct User { id: int }
+
+fn call(f: &mut fn()) { f() }
+
+fn each(f: &mut fn(int)) { f(1) }
+
+impl Named for User {
+    fn name(&self) -> int { return self.id }
+
+    fn list(&self, to: &mut List, other: &User) -> &int {
+        let items = &mut to.items
+        call(|| items.push(&other.id))
+        each(|n| to.items.push(&self.id))
+        return &self.id
+    }
+}
+
+fn main() {
+    print(User(id: 1).name())
+}
+//> the trait `Named` has no function `list`
+
+=== a_closure_in_a_function_for_a_trait_that_does_not_exist
+struct List { items: [&int] }
+
+fn call(f: &mut fn()) { f() }
+
+fn each(f: &mut fn(int) -> &int) -> int { return *f(1) }
+
+impl Missing for List {
+    fn add(&mut self from n, n: &int) {
+        call(|| self.items.push(n))
+        print(each(|x| if x > 0 { n } else { self.items[0] }))
+        call(|| call(|| self.items.push(n)))
+    }
+}
+
+fn main() { }
+//> cannot find trait `Missing`

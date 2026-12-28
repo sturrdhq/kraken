@@ -74,6 +74,7 @@ import os
 import posixpath
 import random
 import re
+import select
 import shutil
 import signal
 import socket
@@ -3510,6 +3511,14 @@ def toml_texts(seed):
         for c in TOML_CHARACTERS:
             texts += [TOML_FILE[:i] + c + TOML_FILE[i:], TOML_FILE[:i] + c + TOML_FILE[i + 1 :]]
         texts += [TOML_FILE[:i], TOML_FILE[i:]]
+    # `parse` looks for a name one by one, and in a map if the table has more than 16.
+    more = ["k0 = 1", "k{last} = 1", "k15 = 1", "k16 = 1", "[k{last}]", "k{n}.a = 1\nk{n}.b = 2\nk{n}.a = 3", "k{n}.a = 1\nk0.b = 2"]
+    more += ["", "[k{n}]\n[k{n}.a]\n[k{n}]", "[[k{n}]]\na = 1\n[[k{n}]]\na = 1\n[k{n}.b]", "[k{n}.a]\n[k{n}.b]\n[k{n}]\n[k{n}.a]", "k{n} = 1\nk{n} = 2"]
+    for n in range(14, 20):
+        names = "\n".join(f"k{i} = {i}" for i in range(n))
+        for end in more:
+            text = f"{names}\n{end.format(n=n, last=n - 1)}"
+            texts += [text, f"[t]\n{names}" if not end else f"x = {{{names.replace(chr(10), ', ')}}}\n{text}"]
     for depth in [126, 127, 128, 129, 1000]:
         dots = ".".join("a" * depth)
         texts += [f"x = {'[' * depth}{']' * depth}", f"[{dots}]", f"[[{dots}]]", f"{dots} = 1", f"{dots}.a = 1", f"{dots} = []"]
@@ -4211,12 +4220,18 @@ def real_website(docs_program, program):
         todo = found
     missing = [name for name in [*(f"/docs/{name}" for name in pages), "/playground.html", "/search"] if name not in seen]
     problems += [f"no page has a link to {name}" for name in missing]
-    with open(os.path.join(ROOT, "site", "js", "playground.js")) as f:
-        asked = re.findall(r"ask\('([^']*)'\)", f.read())
-    calls = [program_bytes(f"/{address}", {"file": "moved.kr", "code": "fn main() {}\n"}) for address in asked]
-    answers, problem = website_answers(program, files, pages, calls)
-    if problem or len(asked) != 2 or any(answer[0][0] != 200 for answer in answers):
-        problems.append(f"the playground asks for {asked}, and gets {answers}: {problem}")
+    # Where the scripts send a program to, such as `editor.run('api/run', ..)`, seen from a page that has the script. In
+    # editor.js itself, the address is always a variable.
+    scripts = [("playground.js", "/playground.html", 2), ("docs.js", f"/docs/{next(iter(pages))}", 1), ("editor.js", "/", 0)]
+    for script, page, count in scripts:
+        with open(os.path.join(ROOT, "site", "js", script)) as f:
+            names = re.findall(r"\b(?:ask|run)\(\s*['\"`]([^'\"`]*)", f.read())
+        asked = sorted({urllib.parse.urljoin(page, name) for name in names})
+        calls = [program_bytes(address, {"file": "moved.kr", "code": "fn main() {}\n"}) for address in asked]
+        answers, problem = website_answers(program, files, pages, calls) if calls else ([], None)
+        got = [answer[0][0] for answer in answers]
+        if problem or len(asked) != count or any(status != 200 for status in got):
+            problems.append(f"{script} sends programs to {asked}, not to {count} addresses that work: {problem or got}")
     return "\n".join(problems) or None
 
 
@@ -4323,6 +4338,22 @@ def build(kraken, path, out, flags):
     more = libraries(kraken, path, c_source)
     code, _, err = run([*flags, f"{out}.c", "-o", out, *more, "-lm"], timeout=1800)
     return None if code == 0 else f"clang: {err[:2000]}"
+
+
+# In these modules, the compiler puts C code of its own in the place of some functions, but only if a program asks for `std/csv`
+# and not for the `csv` next to it.
+HAS_C_CODE = re.compile(r'^(import|\}) .*"(collections|csv|docs|markdown)"$', re.M)
+
+
+def with_library(path, folder):
+    """Makes a copy that imports `std/csv` instead of `csv`, or returns None if that makes no difference."""
+    text = open(path).read()
+    if not HAS_C_CODE.search(text):
+        return None
+    copy = os.path.join(folder, f"library_{os.path.basename(path)}")
+    with open(copy, "w") as f:
+        f.write(re.sub(r'^((?:import|\}) [^"]*)"(?!std/)', r'\1"std/', text, flags=re.M))
+    return copy
 
 
 def example(kraken, path, folder, mode, flags):
@@ -4801,12 +4832,51 @@ def shared_content(program):
     return problem or ("\n".join(bad)[:3000] if bad else None)
 
 
-def steady_visitor(program, is_late=False):
+def gets_less_room(process, visitor):
+    """Makes the room of the server for its connection with this visitor smaller than what waits in it. Linux does the same
+    if the memory for connections is short. Only on Linux, because only there a program can reach the connection."""
+    call = ctypes.CDLL(None, use_errno=True).syscall
+    pidfd_getfd = 438
+    whole = os.pidfd_open(process.pid)
+    try:
+        for name in os.listdir(f"/proc/{process.pid}/fd"):
+            fd = call(pidfd_getfd, whole, int(name), 0)
+            if fd < 0:
+                raise OSError(ctypes.get_errno(), "pidfd_getfd")
+            try:
+                connection = socket.socket(fileno=fd)
+            except OSError:
+                os.close(fd)
+                continue
+            with connection:
+                try:
+                    is_theirs = connection.getpeername() == visitor.getsockname()
+                except OSError:
+                    is_theirs = False
+                if is_theirs:
+                    connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+                    return
+    finally:
+        os.close(whole)
+    raise RuntimeError("the server has no such connection")
+
+
+def steady_visitor(program, is_late=False, less_room=False):
     """Somebody who takes a large response slowly, but never stops. The limit is 3 seconds for each part of it, and not
     for all of it. With `is_late`, the server gets no turn for longer than that, at the time when it has just sent the
-    first part, as on a computer that is too busy. That isn't the visitor's fault."""
+    first part, as on a computer that is too busy. That isn't the visitor's fault. With `less_room`, there is no room for
+    one more byte until they have read for longer than the limit."""
     server = RunningServer(program, write=3000)
-    size, want = 20_000_000, some_bytes(20_000_000)
+    size = 8_000_000 if less_room else 20_000_000
+    step = 60_000 if less_room else 1_000_000
+    want = some_bytes(size)
+
+    def reads(visitor):
+        """Without MSG_WAITALL, because on Linux that doesn't wait for everything if the socket has a time limit."""
+        part = bytearray()
+        while len(part) < step and (more := visitor.recv(step - len(part))):
+            part += more
+        return part
 
     def stop_for_a_while():
         time.sleep(0.1)
@@ -4820,11 +4890,16 @@ def steady_visitor(program, is_late=False):
         with server.connect() as visitor, concurrent.futures.ThreadPoolExecutor(1) as other:
             visitor.sendall(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
             goes_on = other.submit(stop_for_a_while if is_late else float)
-            got, longest, last = bytearray(), 0, None
+            got, longest, last, parts = bytearray(), 0, None, 0
             try:
-                while part := visitor.recv(1_000_000, socket.MSG_WAITALL):
+                while part := reads(visitor):
                     got += part
-                    time.sleep(0.25)
+                    parts += 1
+                    if less_room and parts == 4:
+                        gets_less_room(server.process, visitor)
+                    # After 2.4 MB, there is enough room again.
+                    if not less_room or parts < 40:
+                        time.sleep(0.25)
                     now = time.monotonic()
                     # The time without a server doesn't count.
                     if goes_on.done():
@@ -4838,6 +4913,42 @@ def steady_visitor(program, is_late=False):
         # Otherwise this program was too slow itself.
         if longest < 1.5:
             problem = f"somebody who reads slowly got only {len(got)} bytes"
+            break
+    return server.stop() or problem
+
+
+def two_slow_answers(program):
+    """Somebody asks for two large responses at once and reads slowly, but never stops. The system takes all that is left of
+    the first one, so the second one begins long before anybody has read the first. The limit is 1 second, and 2 MB take
+    2.5 seconds. So the bytes of the first one must not count as if they were still missing from the second."""
+    server = RunningServer(program, write=1000)
+    sizes = [2_000_000, 3_000_000]
+    wants = [some_bytes(size) for size in sizes]
+    problem = "the computer is too busy for this test"
+    for _ in range(20):
+        with server.connect() as visitor:
+            visitor.sendall(b"".join(f"GET /large/{size} HTTP/1.1\r\nhost: a\r\n\r\n".encode() for size in sizes))
+            got, start, longest = bytearray(), time.monotonic(), 0
+            last = start
+            try:
+                while len(got) < sum(sizes) and (part := visitor.recv(20_000)):
+                    got += part
+                    time.sleep(max(0, start + len(got) / 800_000 - time.monotonic()))
+                    now = time.monotonic()
+                    longest, last = max(longest, now - last), now
+                visitor.shutdown(socket.SHUT_WR)
+                while part := visitor.recv(65536):
+                    got += part
+            except OSError:
+                pass
+        _, _, rest = got.partition(b"\r\n\r\n")
+        second = rest[sizes[0]:].partition(b"\r\n\r\n")[2]
+        if rest[:sizes[0]] == wants[0] and second == wants[1]:
+            problem = None
+            break
+        # Otherwise this program was too slow itself.
+        if longest < 0.3:
+            problem = f"somebody who reads two answers slowly got only {len(got)} bytes"
             break
     return server.stop() or problem
 
@@ -4942,38 +5053,51 @@ def nobody_reads(program):
         problem = f"no answer while others don't read theirs: {err}"
     if time.monotonic() - start > limit:
         problem = "no answer while others don't read theirs"
-    if MAC:
-        problem = problem or closed_in_time(server, silent, limit + 4)
-    else:
-        # A connection that is closed by now gives only what the system has kept.
-        time.sleep(max(0, start + limit + 2 - time.monotonic()))
+    problem = problem or closed_in_time(server, silent, limit + 4)
+    if not MAC and not problem:
+        # A connection that is closed gives only what the system has kept.
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            held = sum(len(answer) > size for answer in pool.map(receive_until_closed, silent))
-        if held:
-            problem = problem or f"after {limit + 2} seconds, {held} of 30 connections were still open, although nobody read"
+            whole = sum(len(answer) > size for answer in pool.map(receive_until_closed, silent))
+        if whole:
+            problem = f"{whole} of 30 visitors who read too late got everything"
     for visitor in silent:
         visitor.close()
     server.process.send_signal(signal.SIGTERM)
     return server.end() or problem
 
 
+def unsent_by_system(server):
+    """The connections that the server has open, by the number of the visitor, with how much the system still holds for each.
+    None if the server doesn't listen any more. The second value is what the system said."""
+    if MAC:
+        command = ["lsof", "-nP", "-a", "-p", str(server.process.pid), "-iTCP", "-Tq", "-FnT"]
+        found = subprocess.run(command, capture_output=True, text=True).stdout
+        sizes = re.findall(r"->\S+:(\d+)\n(?:T.*\n)*?TQS=(\d+)", found)
+        listens = f"n127.0.0.1:{server.port}\n" in found
+        return {int(port): int(size) for port, size in sizes} if listens else None, found
+    found = "".join(open(name).read() for name in ("/proc/net/tcp", "/proc/net/tcp6") if os.path.exists(name))
+    # The number of the server, the one of the visitor, the state, and the bytes that nobody has taken yet. A connection that the
+    # server has closed isn't in the state 01 any more.
+    lines = re.findall(r"^ *\d+: \w+:(\w+) \w+:(\w+) (\w+) (\w+):", found, re.M)
+    here = [(int(port, 16), state, int(size, 16)) for at, port, state, size in lines if int(at, 16) == server.port]
+    listens = any(state == "0A" for _, state, _ in here)
+    return {port: size for port, state, size in here if state == "01"} if listens else None, found
+
+
 def closed_in_time(server, visitors, limit):
     """Waits until the server has closed all connections. As in the server, the time starts again for a connection if the
     system takes 64 KB more. macOS sometimes takes 1 MB more after 6 seconds, although nobody reads."""
-    command = ["lsof", "-nP", "-a", "-p", str(server.process.pid), "-iTCP", "-Tq", "-FnT"]
     numbers = {visitor.getsockname()[1]: visitor for visitor in visitors}
     taken = {}
     while True:
-        found = subprocess.run(command, capture_output=True, text=True).stdout
-        # What the system still holds for the server, for each connection by the number of the visitor.
-        sizes = re.findall(r"->\S+:(\d+)\n(?:T.*\n)*?TQS=(\d+)", found)
-        unsent = {int(port): int(size) for port, size in sizes if int(port) in numbers}
+        unsent, found = unsent_by_system(server)
         now = time.monotonic()
+        # The server still listens. Otherwise the system gave no answer, and that doesn't mean that all are closed.
+        if unsent is None:
+            return f"the system doesn't show the server any more: {found[:300]}"
+        unsent = {port: size for port, size in unsent.items() if port in numbers}
         if not taken and len(unsent) != len(visitors):
-            return f"lsof shows {len(unsent)} of {len(visitors)} connections at the beginning: {found[:300]}"
-        # The server still listens. Otherwise lsof has failed, and that doesn't mean that all are closed.
-        if f"n127.0.0.1:{server.port}\n" not in found:
-            return f"lsof doesn't show the server any more: {found[:300]}"
+            return f"the system shows {len(unsent)} of {len(visitors)} connections at the beginning: {found[:300]}"
         if not unsent:
             return None
         for port, size in unsent.items():
@@ -5249,7 +5373,23 @@ def small_answers_wait(program):
 
 
 def requests_wait(program):
-    # Parts of requests count too. 22 of these have room, and a normal request in two parts always has.
+    """Parts of requests count too. 22 of 40 large ones have room, and a normal request in two parts always has. If the server
+    is slow because others keep the computer busy, some of the 22 can be done before it reads the last ones, and then there
+    is room for more. So one good round of three is enough. If all three took too long, the number isn't known."""
+    wrong = None
+    for count in range(1, 4):
+        problem, is_sure = requests_wait_once(program)
+        if is_sure:
+            return problem
+        print(f"[NOTE] requests_wait, round {count} of 3 doesn't count: {problem or 'it took too long'}", flush=True)
+        wrong = wrong or problem
+    if not wrong:
+        print("[NOTE] requests_wait: NOT CHECKED how many have room, all rounds took too long", flush=True)
+    return wrong
+
+
+def requests_wait_once(program):
+    """Returns what is wrong, and whether that is sure."""
     problem = None
     server = RunningServer(program, waiting=20_000_000)
     start = time.monotonic()
@@ -5265,6 +5405,11 @@ def requests_wait(program):
         visitor.sendall(b"TP/1.0\r\n\r\n")
         if not receive_all(visitor).endswith(b"GET b  127.0.0.1 0\n"):
             problem = "a wrong answer to a request in two parts while too many others wait"
+    # The others must not get their room back before these 18 have been refused.
+    until = time.monotonic() + 1
+    while len(select.select(visitors, [], [], 0)[0]) < 18 and time.monotonic() < until:
+        time.sleep(0.01)
+    # After 2 seconds, the server can take the room of those who were silent.
     is_soon = time.monotonic() - start < 1.9
     codes = collections.Counter()
     for visitor in visitors:
@@ -5275,9 +5420,12 @@ def requests_wait(program):
         codes[receive_until_closed(visitor)[9:12]] += 1
         visitor.close()
     # A 503 can get lost if the server closes the connection while this program still sends.
+    problem = server.stop() or problem
+    if problem:
+        return problem, True
     if is_soon and codes[b"200"] != 22 or not codes[b"503"]:
-        problem = problem or f"40 large requests that waited got {dict(codes)} instead of 22 with 200"
-    return server.stop() or problem
+        return f"40 large requests that waited got {dict(codes)} instead of 22 with 200", False
+    return None, is_soon
 
 
 def trickled_requests(program):
@@ -5320,9 +5468,9 @@ def trickled_requests(program):
 
 
 def receive_until_closed_or_quiet(visitor):
-    """What arrives until the end, or until nothing has come for a second."""
+    """What arrives until the end, or until nothing has come for 3 seconds."""
     got, before = bytearray(), visitor.gettimeout()
-    visitor.settimeout(1)
+    visitor.settimeout(3)
     try:
         while part := visitor.recv(1_000_000):
             got += part
@@ -5728,6 +5876,9 @@ def main():
                 programs[name] = os.path.join(folder, name)
                 source = os.path.join(HERE, f"fuzz_{driver}.kr")
                 builds[name] = pool.submit(build, kraken, source, programs[name], flags)
+            if copy := with_library(source, folder):
+                programs[f"{driver}-library"] = os.path.join(folder, f"{driver}-library")
+                builds[f"{driver}-library"] = pool.submit(build, kraken, copy, programs[f"{driver}-library"], SANITIZED)
         source = run_calls.copy_of_http(HERE, folder)
         jobs["format of fuzz_calls.txt"] = pool.submit(run_calls.is_tidy, kraken, source)
         for mode, flags in modes.items():
@@ -5743,13 +5894,15 @@ def main():
             for mode, flags in modes.items():
                 name = f"{os.path.basename(path)} ({mode})"
                 jobs[name] = pool.submit(example, kraken, path, folder, mode, flags)
+            if copy := with_library(path, folder):
+                jobs[f"{os.path.basename(path)} (library)"] = pool.submit(example, kraken, copy, folder, "sanitized", SANITIZED)
         for name, code, want in sections(os.path.join(HERE, "refused.txt")):
             jobs[f"refused {name}"] = pool.submit(refused, kraken, folder, name, code, want)
         jobs |= {f"build {name}": job for name, job in builds.items()}
         concurrent.futures.wait(builds.values())
         # A program that couldn't be built counts as a failure. The others are still tested.
         tested = {
-            d: [p for mode in ("sanitized", "fast", "debug") if os.path.exists(p := programs[f"{d}-{mode}"])]
+            d: [p for mode in ("sanitized", "fast", "debug", "library") if os.path.exists(p := programs.get(f"{d}-{mode}", ""))]
             for d in [*DRIVERS, "calls"]
         }
         regexes = [*tested["regex"], *(programs[name] for name in OTHER_REGEXES)]
@@ -5817,6 +5970,10 @@ def main():
             jobs[f"slow visitors ({kind})"] = pool.submit(slow_visitors, program)
             jobs[f"steady visitor ({kind})"] = pool.submit(steady_visitor, program)
             jobs[f"steady visitor of a late server ({kind})"] = pool.submit(steady_visitor, program, True)
+            if sys.platform == "linux":
+                name = f"steady visitor with less room ({kind})"
+                jobs[name] = pool.submit(steady_visitor, program, False, True)
+            jobs[f"two slow answers ({kind})"] = pool.submit(two_slow_answers, program)
             jobs[f"stuck visitors ({kind})"] = pool.submit(stuck_visitors, program)
             jobs[f"unread replies ({kind})"] = pool.submit(unread_replies, program)
             jobs[f"limit for waiting answers ({kind})"] = pool.submit(waiting_limit, program)

@@ -273,7 +273,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`encode_base64`](std-encoding.md#encode_base64) | `std/encoding` · Returns the bytes as base64 text, with `=` at the end if it is needed. |
 | [`encode_base64_url`](std-encoding.md#encode_base64_url) | `std/encoding` · Returns the bytes as base64 text for addresses and names of files. |
 | [`encode_hex`](std-encoding.md#encode_hex) | `std/encoding` · Returns two hexadecimal digits for each byte, with small letters. |
-| [`.ends_with`](ref-text.md#ends_with) | Whether it ends with text. |
+| [`.ends_with`](ref-all-methods.md#ends_with) |  |
 | [`Entry`](std-collections.md#entry) | `std/collections` · A key of a `BTreeMap` and its value. |
 | [`Entry`](std-toml.md#entry) | `std/toml` · A name and its value in a table. |
 | [`enum`](ref-enums.md) | `enum`. |
@@ -393,21 +393,24 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Incoming.next_event`](std-http.md#incomingnext_event) | `std/http` · Returns the next event of a stream with the type `text/event-stream`, or `none` at the end of the answer. |
 | [`Incoming.next_line`](std-http.md#incomingnext_line) | `std/http` · Returns the next line without its end, or `none` at the end of the answer. |
 | [`Incoming.read`](std-http.md#incomingread) | `std/http` · Adds the next bytes of the answer to the end of `into`, at most `most`, and returns how many. |
-| [`.index_of`](ref-lists.md#index_of) | The position of the first equal item, or none. |
+| [`.index_of`](ref-all-methods.md#index_of) |  |
 | [`inflate`](std-compress.md#inflate) | `std/compress` · Decompresses raw deflate data (RFC 1951, no header or checksum), returning at most `max_bytes` bytes. |
 | [`.insert`](ref-lists.md#insert) | Puts an item at a position and moves the ones after it up. |
 | [`int`](ref-integers.md#types) |  |
 | [`int`](std-random.md#int) | `std/random` · A whole number from `low` to `high`. |
 | [`is_absolute`](std-path.md#is_absolute) | `std/path` · Whether the path starts with `/`. |
+| [`.is_digit`](ref-bool-and-char.md#is_digit) | Whether it is one of 0 to 9. |
 | [`is_dir`](std-fs.md#is_dir) | `std/fs` · Returns `true` if `path` exists and is a directory. |
 | [`.is_empty`](ref-all-methods.md#is_empty) |  |
 | [`is_file`](std-fs.md#is_file) | `std/fs` · Returns `true` if `path` exists and is a regular file. |
 | [`.is_finite`](ref-floats.md#is_finite) | Whether it is a normal number, so neither infinity nor nan. |
 | [`.is_inf`](ref-floats.md#is_inf) | Whether it is infinity, with either sign. |
+| [`.is_letter`](ref-bool-and-char.md#is_letter) | Whether it is a letter: of any language for a char, and only a to z and A to Z for a u8. |
 | [`.is_nan`](ref-floats.md#is_nan) | Whether it is nan. |
 | [`.is_none`](ref-optionals.md#is_none) | Whether it is none. |
 | [`.is_some`](ref-optionals.md#is_some) | Whether there is a value. |
 | [`is_sorted`](std-collections.md#is_sorted) | `std/collections` · True if no value is smaller than the one before it. |
+| [`.is_space`](ref-bool-and-char.md#is_space) | Whether it is white space, such as a space, a tab or a new line. |
 | [`isize`](ref-integers.md#types) |  |
 | [`iso_text`](std-clock.md#iso_text) | `std/clock` · Formats `unix_ms` as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.sssZ`). |
 | [`Items`](std-json.md#items) | `std/json` · The items of a list in JSON, for a `decode` that puts them into its type one after the other. |
@@ -449,7 +452,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`let`](ref-variables.md#let) | let name = value makes a variable. |
 | [`Limits`](std-http.md#limits) | `std/http` · How large a request can be. |
 | [`Limits.standard`](std-http.md#limitsstandard) | `std/http` · 8 KiB for the first line, 100 headers with 32 KiB, and a body of 1 MiB. |
-| [`.lines`](ref-text.md#lines) | The lines, without their line ends. |
+| [`.lines`](ref-all-methods.md#lines) |  |
 | [`list_dir`](std-fs.md#list_dir) | `std/fs` · Returns the sorted entry names in the directory at `path` (excluding `.` and `..`). |
 | [`ListOf`](std-json.md#listof) | `std/json` · What `encode` gives for a type that is a list in JSON: everything that a loop over `values` gives. |
 | [`ln`](std-math.md#ln) | `std/math` · Computes the natural logarithm of `x`. |
@@ -654,6 +657,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Request.cookie`](std-http.md#requestcookie) | `std/http` · Returns the value of the first cookie with this name. |
 | [`Request.cookies`](std-http.md#requestcookies) | `std/http` · Returns all cookies in the order they were sent. |
 | [`Request.form`](std-http.md#requestform) | `std/http` · Reads a form with files in it, which a browser sends as `multipart/form-data`. |
+| [`Request.json`](std-http.md#requestjson) | `std/http` · Reads the body as JSON, into the type that the result goes to. |
 | [`Request.new`](std-http.md#requestnew) | `std/http` · Makes a request for a test. |
 | [`Request.param`](std-http.md#requestparam) | `std/http` · Returns the part of the path that has this name in the route, such as `id` for `/users/:id`. |
 | [`Request.query`](std-http.md#requestquery) | `std/http` · Returns the names and values after the `?`, or `none` if they can't be read. |
@@ -796,10 +800,10 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`spawn_os1`](std-sync.md#spawn_os1) | `std/sync` · Runs `f(arg)` on its own dedicated OS thread, moving `arg` into the thread. |
 | [`spawn_os2`](std-sync.md#spawn_os2) | `std/sync` · Runs `f(a, b)` on its own dedicated OS thread, moving `a` and `b` into the thread. |
 | [`spawn_os3`](std-sync.md#spawn_os3) | `std/sync` · Runs `f(a, b, c)` on its own dedicated OS thread, moving `a`, `b`, and `c` into the thread. |
-| [`.split`](ref-text.md#split) | The parts between each separator. |
+| [`.split`](ref-all-methods.md#split) |  |
 | [`.sqrt`](ref-floats.md#sqrt) | The square root. |
 | [`SQRT_2`](std-math.md#sqrt_2) | `std/math` · Square root of 2. |
-| [`.starts_with`](ref-text.md#starts_with) | Whether it begins with text. |
+| [`.starts_with`](ref-all-methods.md#starts_with) |  |
 | [`Status`](std-http.md#status) | `std/http` · How a request went. |
 | [`Status.code`](std-http.md#statuscode) | `std/http` · Returns the number, such as 404. |
 | [`Status.reason`](std-http.md#statusreason) | `std/http` · Returns the name from the HTTP standard, such as `Not Found`. |
@@ -887,6 +891,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TcpStream.write_some`](std-net.md#tcpstreamwrite_some) | `std/net` · Sends as much of `first` and then of `rest` as there is room for right now, and never waits. |
 | [`TcpStream.write_str`](std-net.md#tcpstreamwrite_str) | `std/net` · Writes all bytes of `text` within `timeout_ms`. |
 | [`test`](ref-tests.md) | `test` and `assert`. |
+| [`.text`](ref-bytes.md#text-1) | The same bytes as text, without copying them, or none if they aren't valid UTF-8. |
 | [`text`](std-c.md#text-1) | `std/c` · Returns `s` with the zero byte after it that ends every text in C. |
 | [`Time`](std-toml.md#time) | `std/toml` · A time of day. |
 | [`TlsCert`](std-tls.md#tlscert) | `std/tls` · A PEM-encoded certificate chain and matching unencrypted private key for a TLS server. |
@@ -935,7 +940,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Toml.get`](std-toml.md#tomlget) | `std/toml` · Returns the value with this name, or `none` if this isn't a table or it has no such name. |
 | [`Toml.to_text`](std-toml.md#tomlto_text) | `std/toml` · Writes the value on one line, such as `[1, 2]` or `{ name = "Ada" }`. |
 | [`trait`](ref-traits.md) | the same functions for different types. |
-| [`.trim`](ref-text.md#trim) | The text without white space at both ends. |
+| [`.trim`](ref-all-methods.md#trim) |  |
 | [`true`](ref-bool-and-char.md#bool) | The two values are true and false. |
 | [`.trunc`](ref-floats.md#trunc) | The number without the part after the point. |
 | [`trunc`](std-math.md#trunc) | `std/math` · Returns the integer part of `x`, truncating toward zero. |

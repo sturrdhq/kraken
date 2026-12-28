@@ -6,15 +6,12 @@ const page = document.body
 const code = $('code'), paint = document.querySelector('.paint'), result = $('result')
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
 const small = matchMedia('(max-width: 899px)')
-const short = t => t.replace(/\n+$/, '')   // the editor leaves out the line break at the end of the file
+const { short } = editor
 
 const words = {
   idle: 'Ready', loading: 'Loading...', running: 'Running...', ok: 'Done', error: 'Compile error', crash: 'Runtime error',
 }
 const say = {
-  nothing: 'Ran cleanly with zero output.',
-  slow: 'Stopped: this took too long to finish.',
-  cut: 'Output got cut off — that was a lot of text.',
   busy: "Playground's busy right now. Give it a sec and try again.",
   down: "Can't reach the playground server. Check your connection.",
   fix: 'Fix the syntax error first, then hit Format again.',
@@ -45,19 +42,11 @@ const draw = () => {
   }).join('')
 }
 
-const type = text => {
-  // execCommand keeps undo working; setRangeText is for browsers without it.
-  if (!document.execCommand('insertText', false, text)) {
-    code.setRangeText(text, code.selectionStart, code.selectionEnd, 'end')
-    code.dispatchEvent(new Event('input'))
-  }
-}
-
 // Replaces the whole program. Undo brings the old one back, but not for a long one: with undo, 1,000 lines take
 // seconds and 5,000 lines freeze the page.
 const replace = text => {
   if (small.matches || text.split('\n').length > 300) { code.value = text; edited() }
-  else { code.focus(); code.select(); type(text) }
+  else { code.focus(); code.select(); editor.type(code, text) }
 }
 
 // Keeps the program while the tab is open. Some browsers refuse that, for example in a
@@ -83,31 +72,7 @@ const edited = () => {
   draw()
 }
 
-let leaving = false   // Escape, then Tab, moves on to the next control
-code.addEventListener('keydown', e => {
-  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') return
-  if (e.key === 'Escape') { leaving = true; return }
-  const { selectionStart: from, selectionEnd: to, value } = code
-  const start = value.lastIndexOf('\n', from - 1) + 1
-  if (e.key === 'Tab' && !leaving) {
-    e.preventDefault()
-    if (from === to && !e.shiftKey) type(' '.repeat(4 - (from - start) % 4))
-    else {
-      const old = value.slice(start, to)
-      const text = e.shiftKey ? old.replace(/^ {1,4}/gm, '') : old.replace(/^(?=.)/gm, '    ')
-      if (text === old) return
-      code.setSelectionRange(start, to)
-      type(text)
-      if (from !== to) code.setSelectionRange(start, start + text.length)
-    }
-  }
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-    e.preventDefault()
-    const indent = value.slice(start, from).match(/^ */)[0]
-    type('\n' + indent + (value[from - 1] === '{' ? '    ' : ''))
-  }
-  leaving = false
-})
+editor.keys(code)
 code.addEventListener('input', edited)
 document.addEventListener('selectionchange', () => { if (document.activeElement === code) draw() })
 
@@ -142,23 +107,6 @@ const point = error => {
   draw()
 }
 
-// Returns the answer, or null after telling the visitor what went wrong.
-const ask = async address => {
-  try {
-    const answer = await fetch(address, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file: $('file').textContent, code: short(code.value) + '\n' }),
-    })
-    if (answer.status === 429 || answer.status === 503) { show('idle', line(say.busy)); return null }
-    if (!answer.ok) throw new Error(answer.status)
-    return await answer.json()
-  } catch {
-    show('idle', line(say.down))
-    return null
-  }
-}
-
 let busy = false
 const alone = work => async () => {
   if (busy) return
@@ -172,21 +120,20 @@ const run = alone(async () => {
   show('running', '')
   pane('output')
   const sent = code.value
-  const r = await ask('api/run')
-  if (!r) return
-  if (r.result === 'compile_error') {
-    const error = r.error || ''
-    show('error', `<pre>${kraken.error(error.trimEnd())}</pre>`)
-    if (code.value === sent) point(error)
-  } else if (r.result === 'runtime_error') show('crash', text(r.output) + text(r.error))
-  else if (r.result === 'timeout') show('crash', text(r.output) + line(say.slow))
-  else show('ok', text(r.output) + (r.cut ? line(say.cut) : r.output ? '' : line(say.nothing)))
+  const r = await editor.run('api/run', $('file').textContent, sent)
+  if (r.state === 'error') {
+    show('error', `<pre>${kraken.error(r.error)}</pre>`)
+    if (code.value === sent) point(r.error)
+  } else show(r.state, text(r.output) + text(r.error) + (r.note && line(r.note)))
 })
 
 const format = alone(async () => {
   const sent = code.value
-  const r = await ask('api/fmt')
-  if (!r) return pane('output')
+  const r = await editor.ask('api/fmt', $('file').textContent, sent)
+  if (r.trouble) {
+    show('idle', line(r.trouble))
+    return pane('output')
+  }
   if (code.value !== sent) return
   if (r.error) {
     $('format').textContent = 'Fix syntax'
@@ -380,8 +327,6 @@ if (!isMac) {
   document.querySelector('#run kbd').textContent = 'Ctrl ↵'
   result.innerHTML = result.innerHTML.replace('⌘↵', 'Ctrl+↵')
 }
-// iPhones zoom in when a small text field gets the focus; this stops that and still allows pinching.
-if (/iPhone|iPod/.test(navigator.platform)) document.querySelector('[name="viewport"]').content += ', maximum-scale=1'
 
 const hint = result.innerHTML
 code.classList.add('live')

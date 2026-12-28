@@ -1,0 +1,56 @@
+=== a_borrow_of_a_closure
+fn call(n: int, f: &fn(int) -> int) -> int { return f(n) }
+
+fn main() {
+    let more = 5
+    print(call(1, &|x| x + more))
+}
+//> a closure is passed without `&`
+//> leave it out: `call(1, |x| x + more)`
+
+=== a_changing_borrow_of_a_closure
+fn call(f: &mut fn(int)) { f(1) }
+
+fn main() {
+    let mut n = 5
+    call(&mut |x| n += x)
+    print(n)
+}
+//> a closure is passed without `&mut`
+//> leave it out: `call(|x| n += x)`
+
+=== a_borrow_of_a_closure_with_any_result
+fn call[R, E](f: &fn(int) -> R fails E) -> R from f fails E from f { return try f(1) }
+
+fn main() { print(call(&|x| x + 1)) }
+//> a closure is passed without `&`
+//> leave it out: `call(|x| x + 1)`
+
+=== a_borrow_of_a_long_closure
+fn call(f: &fn(int) -> int) -> int { return f(1) }
+
+fn main() {
+    print(call(&|x| {
+        print("called")
+        return x + 1
+    }))
+}
+//> a closure is passed without `&`
+//> leave it out: `|x| ..`
+
+=== a_borrow_of_a_closure_in_a_method
+fn main() {
+    let mut xs = [3, 1]
+    xs.retain(&|x| x > 1)
+    print(xs)
+}
+//> a closure is passed without `&`
+//> leave it out: `xs.retain(|x| x > 1)`
+
+=== a_borrow_of_a_closure_in_a_variable
+fn main() {
+    let f = &|x: int| x + 1
+    print(f(1))
+}
+//> a closure is passed without `&`
+//> leave it out: `|x: int| x + 1`

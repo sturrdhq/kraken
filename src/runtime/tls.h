@@ -1748,12 +1748,20 @@ KR_UNUSED static void kr_tls_stop_writing(KrTls* t, int err) {
     t->kept = 0;
 }
 
-/* `kr_tls_wait` for a write. It also returns 0 when it is time for the early try, see KrNetPace. */
+/* `kr_tls_wait` for a write. It also returns 0 when it is time for the early try or when the limit starts
+ * again, see KrNetPace. */
 KR_UNUSED static int kr_tls_wait_to_write(KrTls* t, KrTlsTry* now, KrNetPace* pace) {
-    int64_t until = kr_net_pace_next(pace);
+    int64_t until = kr_net_pace_next(pace, t->fd);
+    bool ends = until == pace->limit;
     int err = kr_tls_wait(t, now, until);
-    if (err != ETIMEDOUT || until == pace->limit) return err;
-    now->must_ask = true;
+    if (err == ETIMEDOUT) {
+        if (ends && !kr_net_pace_goes_on(pace, t->fd)) return err;
+        ends = false;
+        now->must_ask = true;
+    } else if (err != 0) {
+        return err;
+    }
+    if (!ends) now->last = false;
     return 0;
 }
 

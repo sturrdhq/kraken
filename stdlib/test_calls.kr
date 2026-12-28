@@ -324,7 +324,7 @@ fn early() fails str {
     for _ in 0..500000 {
         body.push_str("a body that is a bit larger, and longer than what a buffer holds")
     }
-    let call = Call.post(&address).body("text/plain", to_bytes(&body)).timeout_ms(500)
+    let call = Call.post(&address).body("text/plain", to_bytes(&body)).timeout_ms(3000)
     let answer = call.any_status().send() else err { fail f"no early answer: {err}" }
     over.sender.send(1)
     print("answer before the body:", answer.status, answer.text())

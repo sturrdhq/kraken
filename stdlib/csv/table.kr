@@ -76,9 +76,10 @@ pub struct Table {
     /// Writes a file with something else between the values.
     pub fn to_text_with(&self, delimiter: Delimiter) -> str {
         let mut out = str("")
-        let between = delimiter.to_text()
-        write_row(&mut out, &self.columns, between)
-        for row in &self.rows { write_row(&mut out, row, between) }
+        let between = delimiter.to_byte()
+        let special = Special.new(between)
+        write_row(&mut out, &self.columns, between, &special)
+        for row in &self.rows { write_row(&mut out, row, between, &special) }
         return out
     }
 }
@@ -86,13 +87,11 @@ pub struct Table {
 /// Says which columns have the same name, if there are any. The name isn't in it, because it can have line
 /// ends in it.
 fn same_names(columns: &[str]) -> str? {
-    let mut found: [str: usize] = [:]
+    let mut found: [&str: usize] = [:]
+    found.reserve(columns.len())
     for i in 0..columns.len() {
-        let other = found.get(&columns[i]) else {
-            found[columns[i].copy()] = i
-            continue
-        }
-        return f"columns {*other + 1} and {i + 1} have the same name"
+        let first = *found.get_or_insert(&columns[i], i)
+        if first != i { return f"columns {first + 1} and {i + 1} have the same name" }
     }
     return none
 }

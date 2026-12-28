@@ -129,7 +129,7 @@ fn time() fails str {
     let listener = try net.TcpListener.bind("127.0.0.1", 0)
     let port = listener.port()
     sync.spawn1(drip, listener)
-    let mut answer = Call.get(&f"http://127.0.0.1:{port}/").timeout_ms(1000).open() else err {
+    let mut answer = Call.get(&f"http://127.0.0.1:{port}/").timeout_ms(3000).open() else err {
         fail f"{err}"
     }
     while true {
@@ -147,7 +147,7 @@ fn drip(listener: net.TcpListener) {
     let _size = stream.read(&mut asked, 65536, 20000) else _ { return }
     stream.write_str("HTTP/1.1 200 OK\r\n\r\n", 1000) else _ { return }
     for i in 0..4 {
-        sync.sleep_ms(400)
+        sync.sleep_ms(800)
         stream.write_str(&f"{i}\n", 1000) else _ { return }
     }
     // Now nothing more comes.
@@ -423,7 +423,7 @@ fn main() {
 //> time: 1
 //> time: 2
 //> time: 3
-//> time: 127.0.0.1:PORT took longer than 1 second. `timeout_ms` changes the limit
+//> time: 127.0.0.1:PORT took longer than 3 seconds. `timeout_ms` changes the limit
 //> lines: 200 31
 //>   ["{\"a\":1}"]
 //>   ["{\"a\":2}"]

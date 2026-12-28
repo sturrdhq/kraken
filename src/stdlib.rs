@@ -719,9 +719,10 @@ pub struct TcpStream {
     /// Shares the same concurrency and error behavior as `write_all`.
     pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {}
 
-    /// Sends `first` and then `rest`. The time starts again after every `part` bytes, so a slow reader has enough time.
-    /// `timeout_ms` must be enough for about 2 MB, however small `part` is, because the system only reports in large
-    /// steps what the other side has read. Fails if `part` is `0`.
+    /// Sends `first` and then `rest`. The time starts again after every `part` bytes, so a slow reader has
+    /// enough time.
+    /// `timeout_ms` must be enough for about 500 KB, however small `part` is, because the system of the other side can
+    /// report in steps what has been read. Fails if `part` is `0`.
     /// Shares the same concurrency and error behavior as `write_all`.
     pub fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str {}
 
@@ -1189,6 +1190,9 @@ pub fn spawn_os3[A, B, C](f: fn(A, B, C), a: A, b: B, c: C) {}
 /// let answer = sync.catch_panic(|| answer_to(&request)) else { return }
 /// ```
 ///
+/// An error isn't a panic: if the closure can fail, so can this call, with the same error. Handle that first, and then the
+/// `none`: `(try sync.catch_panic(|| try answer_to(&request))) else { return }`.
+///
 /// The closure can use what is around it, but not change it, because that could be half changed after a panic. A
 /// function with one parameter gets its value after it: `sync.catch_panic(f, value)`.
 ///
@@ -1197,12 +1201,12 @@ pub fn spawn_os3[A, B, C](f: fn(A, B, C), a: A, b: B, c: C) {}
 /// because the value in it can be half changed.
 ///
 /// In a `test`, a panic on purpose doesn't make the test fail: `assert(!sync.catch_panic(|| check(-1)))`.
-pub fn catch_panic[T, R](f: fn(T) -> R, value: T) -> R? {
+pub fn catch_panic[T, R, E](f: fn(T) -> R fails E, value: T) -> R? fails E {
     return none
 }
 
 /// `catch_panic` for a function without a result.
-fn catch_panic_only[T](f: fn(T), value: T) -> bool {
+fn catch_panic_only[T, E](f: fn(T) fails E, value: T) -> bool fails E {
     return false
 }
 
@@ -1433,28 +1437,52 @@ pub struct Mutex[T] {
     }
 
     /// Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks: `users.update(|all| all.push(user))`.
-    pub fn update(&self, f: &mut fn(&mut T)) {
-        f(self.enter())
+    ///
+    /// If `f` can fail, so can this: `try users.update(|all| { all.push(try read_user()) })`. An error frees the lock too,
+    /// and what `f` has changed by then stays changed.
+    pub fn update[E](&self, f: &mut fn(&mut T) fails E) fails E from f, self {
+        f(self.enter()) else err {
+            self.leave()
+            fail err
+        }
         self.leave()
     }
 
-    /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, and unlocks.
-    pub fn update_with[A](&self, arg: A, f: &mut fn(&mut T, A)) {
-        f(self.enter(), arg)
+    /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, and unlocks. If `f` can fail, so can
+    /// this, as with `update`.
+    pub fn update_with[A, E](&self, arg: A, f: &mut fn(&mut T, A) fails E) fails E from f, arg, self {
+        f(self.enter(), arg) else err {
+            self.leave()
+            fail err
+        }
         self.leave()
     }
 
     /// Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result:
     /// `users.with_lock(|all| all.len())`. The result can't point into the value.
-    pub fn with_lock[R](&self, f: &mut fn(&mut T) -> R) -> R from f, self {
-        let result = f(self.enter())
+    ///
+    /// If `f` can fail, so can this: `let id = try db.with_lock(|db| try add_user(db, name))`. An error frees the lock too,
+    /// and what `f` has changed by then stays changed.
+    pub fn with_lock[R, E](&self, f: &mut fn(&mut T) -> R fails E) -> R from f, self fails E from f, self {
+        let result = f(self.enter()) else err {
+            self.leave()
+            fail err
+        }
         self.leave()
         return result
     }
 
-    /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, unlocks, and returns its result.
-    pub fn with_lock_with[A, R](&self, arg: A, f: &mut fn(&mut T, A) -> R) -> R from f, arg, self {
-        let result = f(self.enter(), arg)
+    /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, unlocks, and returns its result. If
+    /// `f` can fail, so can this, as with `with_lock`.
+    pub fn with_lock_with[A, R, E](
+        &self,
+        arg: A,
+        f: &mut fn(&mut T, A) -> R fails E,
+    ) -> R from f, arg, self fails E from f, arg, self {
+        let result = f(self.enter(), arg) else err {
+            self.leave()
+            fail err
+        }
         self.leave()
         return result
     }
@@ -1840,8 +1868,8 @@ pub struct TlsStream {
 
     /// Encrypts and sends `first` and then `rest`. The time starts again after every `part` bytes, so a slow reader has
     /// enough time.
-    /// `timeout_ms` must be enough for about 2 MB, however small `part` is, because the system only reports in large
-    /// steps what the other side has read. Fails if `part` is `0`.
+    /// `timeout_ms` must be enough for about 500 KB, however small `part` is, because the system of the other side can
+    /// report in steps what has been read. Fails if `part` is `0`.
     /// Shares the same concurrency and error behavior as `write_all`.
     pub fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str {}
 
@@ -2232,5 +2260,46 @@ mod tests {
             assert!(file.ends_with(".kr"));
             assert!(!src.is_empty());
         }
+    }
+
+    /// Why several tasks can use a library type that keeps an address in `raw`. For the compiler that is only a number, so
+    /// it lets every task have such a value, although it refuses a C pointer there. A new type has to get its reason here.
+    const FOR_ALL_TASKS: [(&str, &str); 11] = [
+        ("os.Writer", "each change needs `&mut`; the end of the program, and a `print` of a task that had it before, take its lock"),
+        ("sqlite.Db", "SQLite is open in the mode with a lock for each call, and the owners are counted with an atomic"),
+        ("sqlite.Stmt", "a new row needs `&mut`; reading one takes the lock of SQLite, which converts a value only once"),
+        ("sync.Mutex", "that is what it is for: the value is only there for the owner of the lock"),
+        ("sync.Receiver", "the channel has a lock, and its ends are counted with atomics"),
+        ("sync.Sender", "the channel has a lock, and its ends are counted with atomics"),
+        ("sync.Shared", "nobody can change the value, and the owners are counted with an atomic"),
+        ("sync.Task", "there is one owner, and one atomic decides whether they or the task free the result"),
+        ("tls.TlsServer", "a lock is around the certificates of now, and each connection keeps its own"),
+        ("tls.TlsStream", "one lock is around AWS-LC and all that changes, another gives the turns for writing; `protocol` reads without \
+          it what the handshake has left, so look at that if early data is ever switched on"),
+        ("tls.Trust", "it doesn't change, except for the parts that are made ready later, under a lock"),
+    ];
+
+    #[test]
+    fn each_address_has_a_reason_for_all_tasks() {
+        let mut found = Vec::new();
+        for &(module, _, src) in pure::FILES.iter().chain(RUNTIME_FILES.iter()) {
+            let mut name = "";
+            for line in src.lines() {
+                if let Some(rest) = line.strip_prefix("pub struct ").or_else(|| line.strip_prefix("struct ")) {
+                    name = rest.split([' ', '[', '{']).next().unwrap();
+                }
+                if line.trim().trim_end_matches(',') == "raw: usize" {
+                    found.push(format!("{module}.{name}"));
+                }
+            }
+        }
+        found.sort_unstable();
+        assert_eq!(found, FOR_ALL_TASKS.map(|(name, _)| name), "why can several tasks use it?");
+        // The generated code makes an address of this field only, so no other one can be forgotten above.
+        let casts = include_str!("codegen_c.rs").split("(uintptr_t)v").skip(1);
+        let values = casts.map(|cast| cast.split(|c: char| !c.is_alphanumeric() && !"_{}->.".contains(c)).next().unwrap());
+        let fields: Vec<&str> = values.filter_map(|value| Some(value.split_once("f_")?.1)).collect();
+        assert!(fields.len() > 40, "{}", fields.len());
+        assert!(fields.iter().all(|field| *field == "raw"), "{fields:?}");
     }
 }
