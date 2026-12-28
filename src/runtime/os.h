@@ -214,6 +214,7 @@ KR_UNUSED static int kr_os_read_line(size_t max, bool* got, KrStr* out) {
     int c;
     *out = line;
     *got = false;
+    kr_writers_here();
     fflush(stdout); /* so a question without a line break is on the screen */
     flockfile(stdin);
     for (;;) {
@@ -251,6 +252,7 @@ KR_UNUSED static int kr_os_read_stdin(size_t max, KrStr* out) {
     KrStr got = {NULL, 0, 0};
     int err = 0;
     *out = got;
+    kr_writers_here();
     fflush(stdout);
     flockfile(stdin);
     while (err == 0) {
@@ -290,6 +292,7 @@ KR_UNUSED static int kr_os_read_stdin_text(size_t max, KrStr* out) {
  * mix. A pipe can take a long text in several parts, so the others wait until it is
  * written, as for the message of a crash. There is nothing useful to do if it fails. */
 KR_UNUSED static void kr_os_write_error(KrStrView text) {
+    kr_writers_here();
     flockfile(stderr);
     (void)kr_sys_write_all(STDERR_FILENO, text);
     funlockfile(stderr);

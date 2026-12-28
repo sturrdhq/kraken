@@ -124,7 +124,7 @@ pub fn errors() -> Writer {
 
 /// Collects text and bytes, and writes them in large pieces: when it is full, at `flush`, and at the end of its scope.
 ///
-/// When it is full, it only writes whole lines, so lines of several tasks don't mix, unless one is longer than 8 KB.
+/// When it is full, it only writes whole lines, so lines of several tasks don't mix, unless one is longer than 64 KB.
 /// A program that you start in between writes before what is still collected. Call `flush` first to avoid that.
 pub struct Writer {
     raw: usize

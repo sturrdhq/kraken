@@ -394,10 +394,13 @@ fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool, cpu: &Cpu
     flags
 }
 
-fn build_runtime_c(uses_tasks: bool, cleans_up: bool) -> String {
+fn build_runtime_c(uses_tasks: bool, cleans_up: bool, uses_writers: bool) -> String {
     let mut src = String::with_capacity(KRAKEN_RUNTIME_H.len() + KRAKEN_TEXT_H.len() + 4096);
     if uses_tasks {
         src.push_str("#define KR_TASKS 1\n");
+    }
+    if uses_writers {
+        src.push_str(codegen_c::USES_WRITERS);
     }
     if cleans_up {
         // `kr_crash` is in the piece with the tasks.
@@ -895,7 +898,7 @@ fn compile_sharded_once(
     let rt_flags = runtime_compile_flags(release, werror, sharded.cleans_up, cpu);
 
     // Prepare runtime.o lookup.
-    let runtime_c = build_runtime_c(sharded.uses_tasks, sharded.cleans_up);
+    let runtime_c = build_runtime_c(sharded.uses_tasks, sharded.cleans_up, sharded.uses_writers);
     let rt_hash = runtime_object_key(version, &rt_flags, cpu, &runtime_c);
     let rt_obj_path = cache_root.join(format!("runtime-{rt_hash}.o"));
     let runtime_cached = cache::has(&rt_obj_path);
@@ -1263,7 +1266,8 @@ fn compile_sharded_once(
 /// float formatter, SipHash, Two-Way search, BigInt float parser) lives once in
 /// `runtime.o`, keeping every shard free of heavy POSIX headers (`<pthread.h>`,
 /// `<signal.h>`, `<sys/mman.h>`, `<unistd.h>`).
-static KR_SHARED_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
+static KR_SHARED_RUNTIME_H: &str = concat!(
+    r#"#define _POSIX_C_SOURCE 200809L
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
 #elif defined(__linux__) && !defined(_GNU_SOURCE)
@@ -1951,7 +1955,9 @@ KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
     *out = (int64_t)(negative ? 0u - value : value);
     return KR_PARSE_OK;
 }
-"#;
+"#,
+    include_str!("runtime/writer_hooks.h"),
+);
 
 /// Preamble injected into `std_main.c` when `KR_TASKS` (`std/net`) is enabled.
 static KR_TASKS_SHARD_PREAMBLE: &str = r#"#include <errno.h>
@@ -2057,7 +2063,7 @@ mod tests {
 
     #[test]
     fn runtime_c_exports_hash_keys_cleanly() {
-        let rt = build_runtime_c(false, false);
+        let rt = build_runtime_c(false, false, false);
         assert!(
             rt.contains("extern KrHashKeys kr_hash_keys;\nKrHashKeys kr_hash_keys;"),
             "expected kr_hash_keys export in runtime.c"

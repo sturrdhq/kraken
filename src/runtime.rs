@@ -123,7 +123,17 @@ typedef unsigned __int128 kr_u128;
 #define KR_CRASH_LINK static
 #endif
 KR_CRASH_LINK _Noreturn void kr_crash(void);
-#else
+#endif
+
+"#,
+    include_str!("runtime/writer_hooks.h"),
+    r#"
+#if !defined(KR_CLEANS_UP) && defined(KR_WRITERS)
+KR_UNUSED KR_COLD static _Noreturn void kr_crash(void) {
+    kr_writers_crash(false);
+    abort();
+}
+#elif !defined(KR_CLEANS_UP)
 #define kr_crash abort
 #endif
 
@@ -138,6 +148,7 @@ extern void kr_calls_list_overflow(const void* context, uintptr_t stack_end) KR_
 
 /* The lock keeps the messages of two threads apart. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_panic_show(const char* msg) {
+    kr_writers_here();
     fflush(stdout);
     flockfile(stderr);
     fprintf(stderr, "kraken panic: %s\n", msg);
@@ -153,6 +164,7 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic(const ch
 /* Like `kr_panic`, but always ends the whole program. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static _Noreturn void kr_fatal(const char* msg) {
     kr_panic_show(msg);
+    kr_writers_crash(false);
     abort();
 }
 
@@ -165,6 +177,7 @@ typedef struct KrAt {
 
 /* Crashes with a message about a failed check. `at` can be NULL. */
 #define KR_PANIC_SHOW(at, format, ...) do { \
+    kr_writers_here(); \
     fflush(stdout); \
     flockfile(stderr); \
     if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
@@ -329,6 +342,7 @@ static void kr_on_bad_access(int sig, siginfo_t* info, void* context) {
         static atomic_flag reported = ATOMIC_FLAG_INIT;
         static const char msg[] = "kraken panic: stack overflow\n";
         while (atomic_flag_test_and_set(&reported)) pause(); /* another thread is ending it */
+        kr_writers_crash(true);
         ssize_t n = write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)n;
 #if defined(KR_SHOWS_CALLS)
@@ -2429,7 +2443,10 @@ static _Thread_local KrLine kr_line;
 KR_UNUSED KR_NOINLINE static void kr_print_text(const uint8_t* text, size_t len, char after) {
     KrLine* line = &kr_line;
     if (KR_UNLIKELY(len >= sizeof(line->text) - line->len)) {
-        if (!line->holds) flockfile(stdout);
+        if (!line->holds) {
+            kr_writers_here();
+            flockfile(stdout);
+        }
         line->holds = true;
         if (line->len > 0) fwrite(line->text, 1, line->len, stdout);
         fwrite(text, 1, len, stdout);
@@ -2439,6 +2456,7 @@ KR_UNUSED KR_NOINLINE static void kr_print_text(const uint8_t* text, size_t len,
     line->len += len;
     line->text[line->len++] = (uint8_t)after;
     if (after != '\n') return;
+    if (!line->holds) kr_writers_here();
     fwrite(line->text, 1, line->len, stdout);
     line->len = 0;
     if (KR_UNLIKELY(line->holds)) {
