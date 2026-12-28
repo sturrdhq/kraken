@@ -6,52 +6,29 @@
 //! as in `half(&count)`: there it is one sign too many.
 //!
 //! The checker looks at `n` there as if it was `*n`, and notes the place in `Findings::stars`. When it is done with the
-//! function, it writes each of these signs into it. So what comes after the checker only ever sees `*n`, and the program is
-//! the same as the one with the signs.
+//! function, it writes each `*` into it. So what comes after the checker only ever sees `*n`, and the program is the same as
+//! the one with the signs.
+//!
+//! Only `m.get("b") else 0` can't be written that way. It has the type of the number in `Findings::expr_types`, and
+//! `coerce_if_needed` in ir.rs reads the number.
 
 use super::quoted::Values;
 use super::written::is_place;
 use super::*;
 
-/// The signs that are written into a function in front of its numbers. See `Findings`.
-#[derive(Default)]
-pub(super) struct Signs {
-    /// How many `*` are in front of each of these expressions.
-    pub stars: HashMap<Span, usize>,
-    /// The `0` in `m.get("b") else 0`. All of that is `*(m.get("b") else &0)`.
-    pub lent: HashMap<Span, usize>,
-}
-
-impl Signs {
-    pub(super) fn is_empty(&self) -> bool {
-        self.stars.is_empty() && self.lent.is_empty()
-    }
-
-    /// Writes the signs of `expr` in front of it.
-    pub(super) fn write(&self, expr: &mut Expr) {
-        let span = expr.span;
-        if let Some(count) = self.stars.get(&span) {
-            with_signs(expr, UnaryOp::Deref, *count, span);
-        }
-        if let Some(count) = self.lent.get(&span) {
-            with_signs(expr, UnaryOp::Ref, *count, span);
-        }
-    }
-}
-
-/// The place of the first of `count` signs in front of what is at `span`, which is also the one of the whole expression.
-pub(super) fn first_sign(span: Span, op: UnaryOp, count: usize) -> Span {
+/// The place of the first of `count` `*` in front of what is at `span`, which is also the one of the whole expression.
+pub(super) fn first_star(span: Span, count: usize) -> Span {
     /// The numbers below are for the calls of `equals`, `filter` and others that the checker writes in another way.
-    const SIGNS: usize = 16;
-    span.shown().hidden(SIGNS + 2 * count + usize::from(op == UnaryOp::Ref))
+    const STARS: usize = 16;
+    span.shown().hidden(STARS + count)
 }
 
-/// Writes `count` times the sign `op` in front of `expr`, which was written at `span`.
-pub(super) fn with_signs(expr: &mut Expr, op: UnaryOp, count: usize, span: Span) {
+/// Writes `count` times a `*` in front of `expr`, which was written at `span`.
+pub(super) fn with_stars(expr: &mut Expr, count: usize, span: Span) {
     for n in 1..=count {
         let nothing = Expr { kind: ExprKind::Literal(Literal::None), span };
         let inner = Box::new(std::mem::replace(expr, nothing));
-        *expr = Expr { kind: ExprKind::Unary { op, expr: inner }, span: first_sign(span, op, n) };
+        *expr = Expr { kind: ExprKind::Unary { op: UnaryOp::Deref, expr: inner }, span: first_star(span, n) };
     }
 }
 
@@ -113,10 +90,10 @@ impl<'a> FnChecker<'a> {
         let span = expr.span;
         if is_lent(expr) || !is_read(number) {
             // It can have been checked with another type before, to find out which version of a function to call.
-            self.findings.signs.stars.remove(&span);
+            self.findings.stars.remove(&span);
             return;
         }
-        self.findings.signs.stars.insert(span, count_pointers(&info.ty));
+        self.findings.stars.insert(span, count_pointers(&info.ty));
         self.open_temp(info, true);
         *info = self.behind_pointers(info, span);
     }
@@ -135,25 +112,22 @@ impl<'a> FnChecker<'a> {
         }
         self.findings.expr_types.extend(branches.into_iter().map(|place| (place, number.clone())));
         for place in others {
-            self.findings.signs.stars.insert(place, count);
+            self.findings.stars.insert(place, count);
         }
         *ty = number;
         true
     }
 
     /// For `value else fallback` at `span`, where `value` is a pointer to a number and the fallback is a number: all of it is
-    /// a number then. `unwrapped` is the value without the `else`. True if it did.
-    pub(super) fn follow_fallback(&mut self, unwrapped: &mut ExprInfo, fallback: &Type, last: &Expr, span: Span) -> bool {
+    /// a number then. `unwrapped` is the value without the `else`.
+    pub(super) fn follow_fallback(&mut self, unwrapped: &mut ExprInfo, fallback: &Type, span: Span) {
         let number = number_behind(&unwrapped.ty).filter(|number| *number == fallback && !can_change(&unwrapped.ty));
         let Some(number) = number.cloned() else {
-            self.findings.signs.lent.remove(&last.span);
-            return false;
+            self.findings.expr_types.remove(&span);
+            return;
         };
-        let count = count_pointers(&unwrapped.ty);
-        self.findings.signs.lent.insert(last.span, count);
-        self.findings.signs.stars.insert(span, count);
+        self.findings.expr_types.insert(span, number.clone());
         *unwrapped = ExprInfo { diverges: unwrapped.diverges, ..ExprInfo::primitive(number) };
-        true
     }
 
     /// The help for `best = 5` or `best += 1` after `let mut best = &xs[0]`: a `given` number goes where a pointer to one is.

@@ -14,7 +14,7 @@
 use super::calls::results;
 use super::closures::{Around, GivenAway, Gives, head_of};
 use super::generics::is_known;
-use super::numbers::{first_sign, with_signs};
+use super::numbers::{first_star, with_stars};
 use super::*;
 use crate::ast::Taken;
 use crate::types::{SigPlaces, TASK};
@@ -65,10 +65,10 @@ impl<'a> Use<'a> {
         self.steps.last().unwrap().0
     }
 
-    /// The place as it is after the checker has written its signs.
+    /// The place as it is after the checker has written each `*`.
     fn with_stars(&self) -> Expr {
         let mut place = self.place().clone();
-        with_signs(&mut place, UnaryOp::Deref, self.stars, self.place().span);
+        with_stars(&mut place, self.stars, self.place().span);
         place
     }
 
@@ -571,9 +571,9 @@ impl<'a> FnChecker<'a> {
         }
         // `n + 1` takes the number along, like `*n + 1`.
         let place = found.place();
-        if let Some(stars) = self.findings.signs.stars.get(&place.span) {
+        if let Some(stars) = self.findings.stars.get(&place.span) {
             found.path.extend(std::iter::repeat_n(POINTER.to_string(), *stars));
-            found.steps.push((place, first_sign(place.span, UnaryOp::Deref, *stars), found.path.len()));
+            found.steps.push((place, first_star(place.span, *stars), found.path.len()));
             found.stars = *stars;
             found.ty = found.ty.behind_pointers().clone();
         }

@@ -5075,7 +5075,10 @@ impl<'a> FnLowerer<'a> {
             }
 
             ExprKind::ElseValue { expr: inner, fallback } => {
-                self.lower_else_value(inner, fallback, expected)
+                // The checker notes the type if the value is a pointer to a number, and the fallback a number.
+                let types = self.registry.expr_types.get(&self.key);
+                let number = types.and_then(|types| types.get(&expr.span)).cloned();
+                self.lower_else_value(inner, fallback, number.as_ref().or(expected))
             }
 
             ExprKind::ElseBlock {
@@ -10205,6 +10208,15 @@ impl<'a> FnLowerer<'a> {
                 let _ = self.coerce_if_needed(sub_id, &sub_ty);
             }
             return val;
+        }
+        // `m.get("b") else 0` is a number. See `follow_fallback` in the checker.
+        if let Type::Ref { inner, .. } = &actual
+            && actual.behind_pointers() == expected.in_sum()
+            && matches!(expected.in_sum(), Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char)
+        {
+            let dst = self.new_local("_deref", (**inner).clone());
+            self.emit(IrInst::LoadPlace { dst, place: IrPlace::Deref(val) });
+            return self.coerce_if_needed(dst, expected);
         }
         let is_new = actual != *expected.in_sum() && actual.as_fn().is_some();
         if let Some((_, wanted)) = expected.in_sum().as_closure().filter(|_| is_new) {

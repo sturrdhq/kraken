@@ -2766,7 +2766,7 @@ impl<'a> FnChecker<'a> {
             }
             let mut fb = me.check_expr(fallback, fb_expected);
             me.reject_unhandled_fallible(&fb.ty, fallback);
-            me.follow_fallback(&mut unwrapped, &fb.ty, fallback, span);
+            me.follow_fallback(&mut unwrapped, &fb.ty, span);
             me.check_value_type(&unwrapped.ty, &mut fb, fallback);
             me.consume_value(&fb, fallback.span);
             fb
@@ -2878,11 +2878,10 @@ impl<'a> FnChecker<'a> {
             }
             return unwrapped;
         };
-        let pointer = unwrapped.ty.clone();
-        let is_read = self.follow_fallback(&mut unwrapped, &other.ty, last, span);
+        self.follow_fallback(&mut unwrapped, &other.ty, span);
         self.check_assignable_type(&unwrapped.ty, &mut other, last.span);
         let info = self.merge_branch_expr_infos(unwrapped, other, expected, span);
-        self.findings.expr_types.insert(span, if is_read { pointer } else { info.ty.clone() });
+        self.findings.expr_types.insert(span, info.ty.clone());
         info
     }
 

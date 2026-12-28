@@ -16,7 +16,7 @@ use super::limits::EarlyDefault;
 use super::nothing::{self, Nothing};
 use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
-use super::numbers::{Signs, becomes_number, number_behind};
+use super::numbers::{becomes_number, number_behind, with_stars};
 use super::taken::TakenAlong;
 use super::traits::type_named;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl, without_modules};
@@ -180,8 +180,8 @@ pub(super) struct Findings {
     pub(super) expr_types: HashMap<Span, Type>,
     /// Every expression with a `&str` that is copied, because a `str` is needed there.
     pub(super) text_copies: HashSet<Span>,
-    /// The `*` in front of each `&int` that is read, because an `int` is needed there.
-    pub(super) signs: Signs,
+    /// The pointers that are read because a number is needed there, and how many `*` that takes. See `numbers`.
+    pub(super) stars: HashMap<Span, usize>,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
     /// Every `word` in `m.get_or_insert(word, 0)` that nothing reads after that, so the map can have its text.
@@ -791,7 +791,10 @@ impl Rewrite for Findings {
             }
             _ => {}
         }
-        self.signs.write(expr);
+        if let Some(count) = self.stars.get(&expr.span) {
+            let span = expr.span;
+            with_stars(expr, *count, span);
+        }
     }
 }
 
@@ -1661,7 +1664,7 @@ impl<'p> ProgramChecker<'p> {
                 } else if !(findings.shown.is_empty()
                     && findings.compared.is_empty()
                     && findings.taken.is_empty()
-                    && findings.signs.is_empty())
+                    && findings.stars.is_empty())
                 {
                     walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut findings);
                 }
