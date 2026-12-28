@@ -1,5 +1,6 @@
 import "std/fs"
-import { make_private } from "std/fs"
+import { FileKind, make_private } from "std/fs"
+import { dirname } from "std/path"
 import "std/random"
 
 /// How large a file can get, if the call doesn't say something else.
@@ -15,7 +16,7 @@ const MOST_SAVED: usize = 1000000000
 /// A file that is there already gets the new content and keeps its permissions. If `path` is a link, that is the file it
 /// points to. What isn't a file, such as `/dev/null`, is an error.
 pub fn save(call: &Call, path: &str) fails CallError {
-    // Before the call, so that nothing is sent if there is no place for the answer.
+    // Before the call, so that nothing is sent if the folder doesn't exist, or if something else has this name.
     let mut place = Target.find(path) else err { fail CallError.NotSaved(str(path), err) }
     let mut incoming = try call.open()
     incoming.most = call.has_most ? call.most : MOST_SAVED
@@ -55,6 +56,7 @@ struct Target {
             mode = info.mode & 0o777
         }
         let part = f"{file}.{random.int(0, 1000000000)}.part"
+        if (try fs.metadata(dirname(&part))).kind != FileKind.Dir { fail str("Not a directory") }
         return Target(file: file, part: part, mode: mode)
     }
 
