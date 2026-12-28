@@ -12,6 +12,7 @@ mod closures_here;
 mod codegen_c;
 mod cpu;
 mod crashes;
+mod cuts;
 mod dependencies;
 mod diagnostics;
 mod doctor;
