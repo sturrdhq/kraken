@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **`kraken docs` finds more names without their type**: `kraken docs from_utf8` shows `str.from_utf8`. The fields of structs, the variants of enums and the short names of errors are there too, such as `handle_signals`, `NotTrusted` and `needs-newer-kraken`. For a typing mistake, only the beginning of a name or one word of it, it suggests the nearest ones: `from_utf` and `utf8` lead to `str.from_utf8`.
+
 ## 0.5.0
 
 Programs can call web services, a page can send news to its visitors bit by bit, and files can stay open for writing. Three changes break programs.

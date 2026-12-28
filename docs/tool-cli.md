@@ -39,6 +39,7 @@ Makes a folder with `kraken.toml`, `src/main.kr` and `.gitignore`. The name can 
 kraken docs split          # one entry, or several with this name
 kraken docs http.Call      # a type and its methods
 kraken docs type-mismatch  # an error of the compiler
+kraken docs parse_         # only the beginning: it suggests the names that fit
 kraken docs HashMap        # a name from another language
 kraken docs                # the cheat sheet
 ```

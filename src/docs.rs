@@ -62,6 +62,11 @@ impl Entry<'_> {
         self.level == 1
     }
 
+    /// `http` is the page `std-http`.
+    fn short_page(&self) -> Option<&str> {
+        ["std-", "ref-", "tool-"].iter().find_map(|part| self.page.strip_prefix(part))
+    }
+
     fn names(&self) -> impl Iterator<Item = &String> {
         self.name.iter().chain(&self.also)
     }
@@ -81,9 +86,7 @@ impl Entry<'_> {
             let start = name.len().checked_sub(wanted.len() + 1);
             start.is_some_and(|at| name.is_char_boundary(at) && name[at..].starts_with(['.', '/']) && is_it(&name[at + 1..]))
         };
-        // `http` is the page `std-http`.
-        let short = ["std-", "ref-", "tool-"].iter().find_map(|part| self.page.strip_prefix(part));
-        let of_page = self.is_page() && (is_it(self.page) || short.is_some_and(is_it));
+        let of_page = self.is_page() && (is_it(self.page) || self.short_page().is_some_and(is_it));
         is_it(&self.title) || of_page || self.names().any(|name| is_it(name) || is_end(name))
     }
 }
@@ -129,7 +132,10 @@ pub fn instead_of(name: &str, is_variable: bool) -> Option<String> {
 }
 
 fn answer(entries: &[Entry<'_>], asked: &str) -> Result<String, Failure> {
-    let (found, note) = look_up(entries, asked)?;
+    let (found, note) = match look_up(entries, asked) {
+        Ok(found) => found,
+        Err(failure) => return in_a_table(entries, asked).ok_or(failure),
+    };
     if found.len() > IN_FULL {
         let lines = found.iter().map(|entry| entry.line());
         let example = found[0].address();
@@ -150,6 +156,61 @@ fn answer(entries: &[Entry<'_>], asked: &str) -> Result<String, Failure> {
     pages.dedup();
     out.push_str(&format!("From {}. A whole page: `kraken docs --page {}`\n", pages.join(", "), pages[0]));
     Ok(out)
+}
+
+/// A row of a table that explains one name: a field of a struct, a variant of an enum or an error of the compiler. These
+/// have no heading of their own.
+struct Row<'e, 't> {
+    entry: &'e Entry<'t>,
+    name: &'t str,
+    /// The cells, such as `` `handle_signals: bool` `` and what it means.
+    cells: Vec<&'t str>,
+}
+
+impl Row<'_, '_> {
+    /// `http.ServerConfig.handle_signals`, or only `invalid-toml`.
+    fn whole_name(&self) -> String {
+        self.entry.name.as_ref().map_or(self.name.to_string(), |owner| format!("{owner}.{}", self.name))
+    }
+}
+
+fn rows<'e, 't>(entries: &'e [Entry<'t>]) -> impl Iterator<Item = Row<'e, 't>> {
+    let is_type = |name: &String| name.rsplit('.').next().is_some_and(|last| last.starts_with(char::is_uppercase));
+    let has_names = move |entry: &&Entry| entry.name.as_ref().map_or(entry.page == "ref-compiler-errors", is_type);
+    entries.iter().filter(has_names).flat_map(|entry| {
+        // The first part is what the type looks like in a program.
+        let lines = entry.own.split("```").step_by(2).flat_map(str::lines);
+        lines.filter_map(move |line| {
+            let inside = line.strip_prefix("| `")?;
+            let len = inside.find(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').filter(|len| *len > 0)?;
+            let is_name = inside[len..].starts_with(['`', ':', '(']);
+            let cells = line.trim_matches('|').split(" | ").map(str::trim).collect();
+            is_name.then_some(Row { entry, name: &inside[..len], cells })
+        })
+    })
+}
+
+/// What the tables say about a name that has no entry, one line for each. Only for `text.name` may it belong to any type,
+/// because `text` is a variable.
+fn in_a_table(entries: &[Entry], asked: &str) -> Option<String> {
+    let name = asked.trim().trim_matches('`');
+    let name = name.strip_prefix("std/").unwrap_or(name).split('(').next().unwrap_or(name);
+    let (owner, last) = name.rsplit_once('.').unwrap_or(("", name));
+    let mut found: Vec<Row> = rows(entries).filter(|row| row.name.eq_ignore_ascii_case(last)).collect();
+    if found.iter().any(|row| row.name == last) {
+        found.retain(|row| row.name == last);
+    }
+    if !owner.is_empty() && (own_type(owner).is_some() || !starts_in(entries, owner).is_empty()) {
+        let is_owner = |name: &String| name.strip_suffix(owner).is_some_and(|rest| rest.is_empty() || rest.ends_with(['.', '/']));
+        found.retain(|row| row.entry.names().any(is_owner));
+    }
+    let lines = found.iter().map(|row| {
+        let about: Vec<String> = row.cells.iter().map(|cell| without_links(cell).trim_end_matches('.').to_string()).collect();
+        format!("- In `{}`: {}\n", row.entry.address(), about.join(". "))
+    });
+    let lines: String = lines.collect();
+    let example = found.first()?.entry.address();
+    Some(format!("## {last}\n\n{lines}\n`kraken docs {example}` shows everything around it.\n"))
 }
 
 /// The entries for a name, and what to say above them if none of them is exactly what was asked for.
@@ -329,7 +390,8 @@ fn starts_in(entries: &[Entry], owner: &str) -> Vec<String> {
 /// The error for a name that a type or a module doesn't have, although the docs know the type.
 fn no_member(entries: &[Entry], owner: &str, member: &str, starts: &[String], has_others: bool) -> Failure {
     let inside = |name: &&String| starts.iter().any(|start| name.starts_with(start));
-    let known: Vec<&str> = entries.iter().flat_map(|e| e.names()).filter(inside).map(String::as_str).collect();
+    let of_tables: Vec<String> = rows(entries).map(|row| row.whole_name()).collect();
+    let known: Vec<&str> = entries.iter().flat_map(|e| e.names()).chain(&of_tables).filter(inside).map(String::as_str).collect();
     let end = |name: &'_ str| name.rsplit('.').next().unwrap_or_default().to_string();
     let ends: Vec<String> = known.iter().map(|name| end(name)).collect();
     let whole = |found: String| known.iter().find(|name| end(name) == found).map_or(found.clone(), |name| name.to_string());
@@ -377,27 +439,68 @@ fn find<'e, 't>(entries: &'e [Entry<'t>], name: &str) -> Vec<&'e Entry<'t>> {
     whole.into_iter().chain(of_words).chain(called).filter(|entry| seen.insert((entry.page, &entry.slug))).collect()
 }
 
-/// At most three of the `known` names that look like this one.
+/// At most five of the `known` names that look like this one. First those that begin like it, such as `from_utf8` for
+/// `from_utf`, or have a word that does, such as the same one for `utf`. Then those with a few other letters.
 fn similar(name: &str, known: &[&str]) -> Vec<String> {
-    let mut similar: Vec<String> = Vec::new();
-    while similar.len() < 3 {
-        let left = known.iter().copied().filter(|name| !similar.iter().any(|s| s.eq_ignore_ascii_case(name)));
+    let is_new = |found: &[String], name: &str| !found.iter().any(|other| other.eq_ignore_ascii_case(name));
+    let mut close: Vec<String> = Vec::new();
+    while close.len() < 3 {
+        let left = known.iter().copied().filter(|name| is_new(&close, name));
         let Some(next) = suggest_similar(name, left) else { break };
-        similar.push(next);
+        close.push(next);
     }
-    similar
+    let wanted = name.to_lowercase();
+    let begins = |known: &&str| {
+        // Headings with several words would only be in the way, and with less than three letters, almost everything fits.
+        if wanted.chars().count() < 3 || known.contains(' ') || known.contains('.') != wanted.contains('.') {
+            return None;
+        }
+        let known = known.to_lowercase();
+        let has_word = || known.match_indices(['_', '-']).any(|(at, _)| known[at + 1..].starts_with(&wanted));
+        if known.starts_with(&wanted) { Some(0) } else { has_word().then_some(1) }
+    };
+    let mut starts: Vec<(i32, usize, &str)> = known.iter().filter_map(|name| Some((begins(name)?, name.len(), *name))).collect();
+    starts.sort_unstable();
+    let mut found: Vec<String> = Vec::new();
+    for (_, _, name) in starts {
+        if found.len() + close.len().min(1) < 5 && is_new(&found, name) {
+            found.push(name.to_string());
+        }
+    }
+    for name in close {
+        if found.len() < 5 && is_new(&found, &name) {
+            found.push(name);
+        }
+    }
+    found
 }
 
 fn nothing(entries: &[Entry], asked: &str, name: &str) -> Failure {
     let words = words().flat_map(|(_, names, _)| names.split(", "));
     let mut known: Vec<&str> = words.chain(terms().map(|(term, _)| term)).collect();
+    let end = |name: &'_ str| name.rsplit(['.', '/']).next().unwrap_or(name).len();
     for entry in entries {
         known.push(&entry.title);
-        known.extend(entry.names().map(|name| name.rsplit('.').next().unwrap_or(name)));
+        known.extend(entry.short_page().filter(|_| entry.is_page()));
+        known.extend(entry.names().map(|name| &name[name.len() - end(name)..]));
         known.extend(entry.names().map(String::as_str));
     }
+    known.extend(rows(entries).map(|row| row.name));
+    // If only one entry has the name, its whole name says more: `str.from_utf8`.
+    let whole = |found: String| {
+        let is_it = |name: &String| name[name.len() - end(name)..] == found;
+        let names = entries.iter().flat_map(|entry| entry.names().cloned());
+        let mut all = names.chain(rows(entries).map(|row| row.whole_name())).filter(is_it);
+        all.next().filter(|_| all.next().is_none()).unwrap_or(found)
+    };
+    let mut names: Vec<String> = Vec::new();
+    for name in similar(name, &known).into_iter().map(whole) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
     let found = Failure::new("unknown-name", format!("the docs have nothing called `{asked}`"));
-    found.with_help(match &similar(name, &known)[..] {
+    found.with_help(match &names[..] {
         [] => "`kraken docs --page` lists all pages".to_string(),
         names => format!("similar names: `{}`", names.join("`, `")),
     })
@@ -546,12 +649,15 @@ fn headings<'t>(page: &'t str, text: &'t str, module: Option<String>, is_own: bo
         let is_code = own.starts_with("```api\n");
         let name = match (&module, own_type) {
             (Some(module), _) if is_reference && is_code => Some(format!("{module}.{title}")),
-            (_, Some(own_type)) if level == 3 && is_code && !title.contains('.') => Some(format!("{own_type}.{title}")),
+            // `str.from_utf8` and `char.from` have their type in the heading, because they are called like this.
+            (None, _) if is_code && title.contains('.') => Some(title.clone()),
+            (_, Some(own_type)) if level == 3 && is_code => Some(format!("{own_type}.{title}")),
             _ => None,
         };
         let owner = name.as_ref().and_then(|name| name.rsplit_once('.')).map_or("", |(owner, _)| owner);
         let functions = signature(own).unwrap_or_default().lines().filter_map(|line| line.strip_prefix("fn ")?.split(['(', '[']).next());
-        let functions = functions.map(|function| format!("{owner}.{function}")).filter(|function| name.as_ref() != Some(function));
+        let whole = |name: &str| if name.contains('.') { name.to_string() } else { format!("{owner}.{name}") };
+        let functions = functions.map(whole).filter(|function| name.as_ref() != Some(function));
         let also = if name.is_some() { functions.collect() } else { Vec::new() };
         Entry { page, slug, title, name, also, is_own, level, text: text[end..whole_end].trim(), own }
     };
@@ -748,6 +854,26 @@ fn parse_int(&self) -> int?
         assert_eq!(first_lines("Sha512"), ["## crypto.Sha512"]);
     }
 
+    /// Not only methods, but also functions that are called with their type in front.
+    #[test]
+    fn a_function_without_its_type() {
+        assert_eq!(first_lines("from_utf8")[0], "## str.from_utf8");
+        assert_eq!(docs("from_utf8"), docs("str.from_utf8"));
+        assert!(first_lines("from").contains(&"## char.from".to_string()));
+    }
+
+    #[test]
+    fn a_name_in_a_table() {
+        let one = "## handle_signals\n\n- In `http.ServerConfig`: `handle_signals: bool`. Whether the server stops cleanly after Ctrl+C, and when the system asks the program to end\n\n`kraken docs http.ServerConfig` shows everything around it.\n";
+        for asked in ["handle_signals", "ServerConfig.handle_signals", "http.ServerConfig.handle_signals", "config.handle_signals"] {
+            assert_eq!(docs(asked), one, "{asked}");
+        }
+        assert!(run(&["http.Call.handle_signals".to_string()]).is_err());
+        let error = docs("needs-newer-kraken");
+        assert!(error.starts_with("## needs-newer-kraken\n\n- In `ref-compiler-errors#the-project-file`: "), "{error}");
+        assert!(error.contains("Install a newer Kraken\n"), "{error}");
+    }
+
     #[test]
     fn a_type_with_the_first_lines_of_its_methods() {
         let found = docs("http.Call");
@@ -780,8 +906,20 @@ fn parse_int(&self) -> int?
     #[test]
     fn nothing_found() {
         let failure = |asked: &str| run(&[asked.to_string()]).expect_err("there is no such name").render();
-        let expected = "error: the docs have nothing called `splitt`\nhelp: similar names: `split`, `splitn`, `splice`\n";
-        assert_eq!(failure("splitt"), expected);
+        for (asked, similar) in [
+            ("splitt", "`split`, `splitn`, `splice`"),
+            // If only one thing has the name, the whole name is there.
+            ("from_utf9", "`str.from_utf8`"),
+            // Only the beginning, or one word of it.
+            ("from_utf", "`str.from_utf8`"),
+            ("utf8", "`str.from_utf8`"),
+            ("try_se", "`sync.Sender.try_send`"),
+            ("read_u", "`bytes.read_u16_be`, `bytes.read_u16_le`, `bytes.read_u32_be`, `bytes.read_u32_le`, `read`"),
+            ("handle_sig", "`http.ServerConfig.handle_signals`"),
+            ("std/htp", "`http`"),
+        ] {
+            assert_eq!(failure(asked), format!("error: the docs have nothing called `{asked}`\nhelp: similar names: {similar}\n"));
+        }
         assert_eq!(
             failure("qqqqqqqq"),
             "error: the docs have nothing called `qqqqqqqq`\nhelp: `kraken docs --page` lists all pages\n"
@@ -800,6 +938,7 @@ fn parse_int(&self) -> int?
         for (asked, expected) in [
             ("http.Call.port", "error: the docs have no `port` for `http.Call`\nhelp: similar names: `http.Call.part`, `http.Call.post`. `kraken docs port` shows what has this name\n"),
             ("http.Request.from", "error: the docs have no `from` for `http.Request`\nhelp: similar names: `http.Request.form`. `kraken docs from` shows what has this name\n"),
+            ("str.from_ut", "error: the docs have no `from_ut` for `str`\nhelp: similar names: `str.from_utf8`\n"),
             ("str.port", "error: the docs have no `port` for `str`\nhelp: `kraken docs port` shows what has this name\n"),
             ("Call.zzzzzz", "error: the docs have no `zzzzzz` for `Call`\nhelp: `kraken docs Call` shows what is there\n"),
         ] {
