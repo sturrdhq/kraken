@@ -15724,8 +15724,8 @@ fn main() {
             )
         };
         for (line, wanted) in [
-            ("fs.|", &["open", "File", "read_file"][..]),
-            ("file.|", &["read"]),
+            ("fs.|", &["open", "create", "open_append", "File", "read_file"][..]),
+            ("file.|", &["read", "write_all", "write_str", "truncate", "sync"]),
             ("Json.|", &["Int", "BigInt", "Num", "from_digits"]),
             ("big.|", &["digits"]),
         ] {
