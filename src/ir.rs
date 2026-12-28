@@ -5938,8 +5938,8 @@ impl<'a> FnLowerer<'a> {
             return Some((self.lower_expr(expr, expected)?, false));
         }
         let (place, ty, _) = self.lower_place_with_ty(expr)?;
-        // Copying a `&[T]` doesn't copy the items, so `equals` still gets the items themselves.
-        let by_equals = !is_view(&ty) && self.registry.compares_by_equals(&ty);
+        // Copying a pointer doesn't copy the value, so `equals` still gets the value itself.
+        let by_equals = !matches!(ty, Type::Ref { .. }) && self.registry.compares_by_equals(&ty);
         if let (IrPlace::Local(id), false) = (&place, by_equals) {
             return Some((*id, false));
         }
