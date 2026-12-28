@@ -163,6 +163,8 @@ struct CFn<'a> {
     has_one_caller: bool,
     /// That function is in a recursion.
     keeps_frame: bool,
+    /// If it is static, clang puts it into its caller however large it is. With several calls, only if it is small.
+    has_one_call: bool,
 }
 
 /// A name of this length and a shorter one count the same.
@@ -206,6 +208,7 @@ impl<'a> CFn<'a> {
             stays_alone: false,
             has_one_caller: false,
             keeps_frame: false,
+            has_one_call: false,
         };
         // Where each block starts, and the lines of each loop: between the start of a block and a jump back to it.
         let mut blocks: HashMap<&str, usize> = HashMap::new();
@@ -445,8 +448,10 @@ impl<'a> Placement<'a> {
     fn move_to_callers(&mut self) {
         // The only function that calls each one. `None` for the ones that more functions call, and if something else names it.
         let mut callers: HashMap<&str, Option<usize>> = HashMap::new();
+        let mut calls: HashMap<&str, usize> = HashMap::new();
         for (at, f) in self.functions.iter().enumerate() {
             for name in f.used().iter().filter(|name| self.declared.contains_key(name.text)) {
+                *calls.entry(name.text).or_default() += 1;
                 callers.entry(name.text).and_modify(|caller| *caller = caller.filter(|by| *by == at)).or_insert(Some(at));
             }
         }
@@ -460,6 +465,7 @@ impl<'a> Placement<'a> {
             let caller = callers.get(f.name).copied().flatten();
             f.has_one_caller = caller.is_some();
             f.keeps_frame = caller.is_some_and(|by| is_recursive[by]);
+            f.has_one_call = calls.get(f.name) == Some(&1);
         }
         let statics: HashSet<(usize, &str)> = self.functions.iter().filter(|f| f.is_static).map(|f| (f.file, f.name)).collect();
         let of_file = |name: &str, file: usize| {
@@ -658,7 +664,7 @@ impl<'a> Placement<'a> {
         }
         let is_static = |f: &CFn| {
             let can_be = |at: &usize| files[*at] == 1 || (f.has_one_caller && !is_missing[*at]);
-            f.is_static || (!f.keeps_frame && self.declared.get(f.name).is_some_and(can_be))
+            f.is_static || (!(f.keeps_frame && f.has_one_call) && self.declared.get(f.name).is_some_and(can_be))
         };
 
         let write = |(at, file): (usize, &CFile)| {
@@ -1116,7 +1122,7 @@ mod tests {
         assert_eq!(files.places_of("one"), [(0, true), (1, true)]);
         assert!(made[1].contains("gnu_inline)) int kr_fn_caller(") && !made[1].contains("gnu_inline)) int kr_fn_one("), "{}", made[1]);
         assert!(!made[2].contains("kr_fn_one"), "{}", made[2]);
-        // A second call, or something else that names it.
+        // Something else names it.
         files.others = "kr_fn_one".to_string();
         assert_eq!(files.places_of("one"), [(0, false)]);
         assert!(files.placed()[1].contains("gnu_inline)) int kr_fn_one("));
@@ -1141,6 +1147,10 @@ mod tests {
         }
         let files = Files::new(&[&[("one", large())], &[("down", down("other")), main()], &[("other", large())]]);
         assert_eq!(files.places_of("one"), [(1, true)]);
+        // With two calls it doesn't move either, but where it is alone in a file with its caller, it's static.
+        let twice = || ("down", down("down") + &call("one"));
+        assert_eq!(Files::new(&[&[("one", large())], &[twice(), main()]]).places_of("one"), [(0, false)]);
+        assert_eq!(Files::new(&[&[("one", large()), twice()], &[main()]]).places_of("one"), [(0, true)]);
     }
 
     #[test]
