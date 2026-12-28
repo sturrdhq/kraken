@@ -107,7 +107,7 @@ kraken run src/main.kr
 kraken run src/main.kr -- input.txt --verbose
 ```
 
-Builds the program in a temporary folder and runs it. Everything after `--` goes to the program, which reads it with [`os.args`](std-os.md#args). The exit code is the one of the program. The options are the same as for `build`, without `-o`.
+Builds the program in a temporary folder and runs it. Everything after `--` goes to the program, which reads it with [`os.args`](std-os.md#args). The exit code is the one of the program. If the system stops the program, for example because the memory is full, an [error](ref-compiler-errors.md#stopped) says so. The options are the same as for `build`, without `-o`.
 
 ## kraken build
 
@@ -129,7 +129,7 @@ Makes one file that runs without `kraken`. In a project it is `target/<name>`. A
 | `--overflow=wrap` | Always wraps around |
 | `--error-format=json` | [Errors as JSON](#errors-as-json) |
 
-Building needs `clang`. `kraken doctor` says how to get it.
+Building needs `clang`. `kraken doctor` says how to get it. If there isn't enough memory for `clang`, the [error](ref-compiler-errors.md#no-memory) says so.
 
 ### For one processor
 
