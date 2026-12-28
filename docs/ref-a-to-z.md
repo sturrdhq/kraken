@@ -270,7 +270,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`escape`](std-regex.md#escape) | `std/regex` · Returns a pattern that finds exactly this text, so characters such as `.` have no meaning in it. |
 | [`escape_html`](std-markdown.md#escape_html) | `std/markdown` · Writes text so that HTML shows it as it is. |
 | [`Event`](std-http.md#event) | `std/http` · One message of a stream of events, the format `text/event-stream`. |
-| [`Event.new`](std-http.md#eventnew) | `std/http` · . |
+| [`Event.new`](std-http.md#eventnew) | `std/http` · Makes an event with this text, the name `message` and no id. |
 | [`Event.to_text`](std-http.md#eventto_text) | `std/http` · Returns what a server has to send for this event. |
 | [`exists`](std-fs.md#exists) | `std/fs` · Returns `true` if `path` exists (following symbolic links). |
 | [`exit`](std-os.md#exit) | `std/os` · Flushes output and exits the process with `code` (0..255; out-of-range values exit with 255). |
