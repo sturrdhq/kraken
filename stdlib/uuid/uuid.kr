@@ -102,10 +102,7 @@ pub fn parse(text: &str) -> Uuid fails str {
     for i in 12..16 { digits[i] = bytes[i + 2] }
     for i in 16..20 { digits[i] = bytes[i + 3] }
     for i in 20..32 { digits[i] = bytes[i + 4] }
-    let mut wrong = (bytes[8] ^ '-' as u8) |
-        (bytes[13] ^ '-' as u8) |
-        (bytes[18] ^ '-' as u8) |
-        (bytes[23] ^ '-' as u8)
+    let mut wrong = (bytes[8] ^ '-') | (bytes[13] ^ '-') | (bytes[18] ^ '-') | (bytes[23] ^ '-')
     if wrong != 0 { fail what_is_wrong(text) }
     for i in 0..32 {
         digits[i] = value_of(digits[i])
@@ -129,8 +126,8 @@ fn eight_digits(number: u64) -> u64 {
 
 /// The number that a hexadecimal digit stands for, or 255.
 fn value_of(digit: u8) -> u8 {
-    let number = digit.wrapping_sub('0' as u8)
-    let letter = (digit | 0x20).wrapping_sub('a' as u8)
+    let number = digit.wrapping_sub('0')
+    let letter = (digit | 0x20).wrapping_sub('a')
     return if number < 10 { number } else if letter < 6 { letter + 10 } else { 255 }
 }
 

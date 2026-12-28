@@ -47,6 +47,8 @@ fn main() {
 - `name: &str` means that `greet` only reads the text. It doesn't get to keep it.
 - `f"..."` puts values into a text.
 
+On the website, you can try the examples on the page: click in the code, change it and press Run.
+
 ## Run it
 
 ```sh

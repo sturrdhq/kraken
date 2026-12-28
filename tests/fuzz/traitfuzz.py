@@ -30,7 +30,7 @@ Some calls go through a generic function that takes every type with the trait. I
 
 Usage: traitfuzz.py <kraken> <out> <seed> <count> [-v] [-m]. With `-v`, it says which versions had another answer. With `-m`, the functions
 become methods of their type instead, without a trait."""
-import bisect, collections, concurrent.futures as cf, os, random, re, sys
+import bisect, collections, concurrent.futures as cf, functools, os, random, re, sys
 
 import jumpfuzz, letfuzz, shiftfuzz
 from ask import ask
@@ -467,11 +467,12 @@ def compare_parts(again, first, second):
     """For two versions of a program that printed something else. Gives the parts, each after a line such as `@7`, that really differ, and
     those that only have an order of their own: maps and sets have another order in each run, so a loop over one that leaves out the second
     item can print another item each time. `again` runs the first version once more. A part has an order of its own only if the first version
-    also prints something else for it in one of 20 runs, and prints every line of the second version in some run."""
+    also prints something else for it in one of 20 runs, and prints every line of the second version at least as often in some run."""
     def parts(out): _, *x = re.split(r'^@(\w+)$', out, flags=re.M); return {i: sorted(t.split('\n')) for i, t in zip(x[::2], x[1::2])}
     second = parts(second); seen = [parts(first)]; differ = {i for i in {*seen[0], *second} if seen[0].get(i) != second.get(i)}
     while len(seen) <= 20 and any(all(x.get(i) != second.get(i) for x in seen) for i in differ): seen.append(parts(again()))
-    own = {i for i in differ if i in second and any(x.get(i) != seen[0].get(i) for x in seen) and {l for x in seen for l in x.get(i, [])} >= set(second[i])}
+    def most(i): return functools.reduce(lambda a, b: a | b, (collections.Counter(x.get(i, [])) for x in seen))
+    own = {i for i in differ if i in second and any(x.get(i) != seen[0].get(i) for x in seen) and collections.Counter(second[i]) <= most(i)}
     return differ - own, own
 
 

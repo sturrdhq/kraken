@@ -338,3 +338,59 @@ fn main() {
 //> close 8
 //> close 9
 //> false
+
+=== joined_arms_close_like_separate_ones
+import "std/sync"
+
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum Two {
+    A(str, Log)
+    B(Log, Log)
+    Empty
+}
+
+fn log(name: &str) -> Log { return Log(name: name.copy()) }
+
+fn b() -> Two { return Two.B(log("first"), log("second")) }
+
+fn joined(two: Two) {
+    when two {
+        A(_, x) | B(_, x) {
+            print("arm", x.name)
+            assert(x.name.len() == 0)
+        }
+        _ { print("other") }
+    }
+}
+
+fn apart(two: Two) {
+    when two {
+        A(_, x) {
+            print("arm", x.name)
+            assert(x.name.len() == 0)
+        }
+        B(_, x) {
+            print("arm", x.name)
+            assert(x.name.len() == 0)
+        }
+        _ { print("other") }
+    }
+}
+
+fn main() {
+    print(sync.catch_panic(|| { joined(b()) }))
+    print(sync.catch_panic(|| { apart(b()) }))
+}
+//> arm second
+//> close second
+//> close first
+//> false
+//> arm second
+//> close second
+//> close first
+//> false

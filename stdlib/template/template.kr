@@ -26,8 +26,13 @@ pub struct Values {
 /// It fails if a place has no value or a value has no place, so a wrong name can't go unnoticed. A `{{`
 /// in a value stays as it is.
 pub fn fill(template: &str, values: &Values) -> str fails str {
+    let mut size = template.len()
+    for _, value in &values.items { size += value.len() }
     let mut out = str("")
-    let mut found: [str: bool] = [:]
+    out.reserve(size)
+    // The names that are in the template.
+    let mut found: [&str: bool] = [:]
+    found.reserve(values.items.len())
     let mut at = 0usize
     while true {
         let rest = template[at..template.len()]
@@ -45,14 +50,14 @@ pub fn fill(template: &str, values: &Values) -> str fails str {
             fail f"line {line_number(template, at + start)}: `{{{{{name}}}}}` has no value"
         }
         out.push_str(value)
-        found[str(name)] = true
+        found[name] = true
         at += start + name.len() + 4
     }
+    if found.len() == values.items.len() { return out }
     let mut missing: [str] = []
     for name, _ in &values.items {
         if !found.contains(name) { missing.push(name.copy()) }
     }
-    if missing.is_empty() { return out }
     sort(&mut missing)
     fail f"the template has no `{{{{{missing[0]}}}}}`"
 }

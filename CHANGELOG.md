@@ -11,7 +11,55 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Faster
 
 - **`return try f()`** hands on the result of `f` in one piece if both functions have the same types. Before, the value or the error was copied out of it and into a new one. Three such functions in a row take 14 cycles on a Mac instead of 80, and a recursion needs 32 bytes of stack a level instead of 272. The same goes for `let x = try f()` right before `return x`, and for `try f()` at the end of a function that gives back nothing.
-- **Large values are copied less often**: a struct, an array, an enum or an optional of more than 16 bytes goes straight from a function into its variable. One that comes out of a `T?`, a result or an enum stays where it is, if nothing else needs that place any more, as in `let user = find(id) else { .. }` or `when shape { Circle(c) { .. } }`. On Linux with x86-64, a function also gets such an argument without a copy. There, with an AMD processor and a struct of 72 bytes, `let user = try load()` takes 2.9 ns instead of 12.0 (Rust: 7.8), and reading a request in `std/http` takes 12% less time. Programs don't need more memory for it.
+- **Large values are copied less often**: a struct, an array, an enum or an optional of more than 16 bytes goes straight from a function into its variable. One that comes out of a `T?`, a result or an enum stays where it is, if nothing else needs that place any more, as in `let user = find(id) else { .. }` or `when shape { Circle(c) { .. } }`. On Linux with x86-64, a function also gets such an argument without a copy. There, with an AMD processor and a struct of 72 bytes, `let user = try load()` takes 2.9 ns instead of 12.1 (Rust: 7.9). Programs don't need more memory for it.
+- **Markdown pages are made two to nine times as fast**, and `escape_html` is two to fifty times as fast. Pages inside a template and a manual with `std/docs` gain from it too. The results are the same.
+- **`std/csv` is faster with long values and many quotes**: it looks at 16 bytes at once for the next special one.
+### Repaired
+
+- `A(_, x) | B(_, x) { .. }` closes its values in the same order as two separate arms, so `x` first. Before, the value of the `_` closed first if the second pattern matched.
+- **`kraken docs` finds more names without their type**: `kraken docs from_utf8` shows `str.from_utf8`. The fields of structs, the variants of enums and the short names of errors are there too, such as `handle_signals`, `NotTrusted` and `needs-newer-kraken`. For a typing mistake, only the beginning of a name or one word of it, it suggests the nearest ones: `from_utf` and `utf8` lead to `str.from_utf8`.
+- **A block after `else` can go on**: `save() else err { print(err) }` and `let n = load() else err { print(err); 0 }`. Its last line is the value then, as in an `if`. Before, it had to leave with `return`, `fail`, `break` or `continue`. If the call can fail, the block has to name the error, or say with `else _ { .. }` that it doesn't matter. In front of a block, `if load() else { 0 } == 0 { .. }` now compares the result, as in a `let`. `kraken lint` suggests `else 0` for `else _ { 0 }`.
+- **A letter fits a `u8`**: `if b == '0'`, `n = n * 10 + (b - '0') as int`, `out.push('\n')` and `when b { '+' | '-' { .. } _ { .. } }` need no `as u8` any more. It works wherever a `u8` is needed, and only for a letter that is written there. One with more bytes, such as `'é'`, is an error. `kraken lint --fix` takes the old `as u8` away. If you write `"a"` where a letter is needed, the message shows `'a'`.
+- **Ranges with their end**: `'0'..='9'` and `200..300` can be an arm of a `when`, also with `|`. `for i in 1..=n`, `for c in 'a'..='z'` and `xs[1..=3]` work too. `..` still leaves out the end, and between two letters it is an error that shows `..=`. If the arms have every value of the type, such as `0..=127` and `128..=255` for a `u8`, no `_` is needed.
+- **Bytes are as easy as text**: text in quotes fits a `&[u8]`, so `line[..3] == "GET"`, `out.extend("\r\n")` and `when method { "GET" { .. } _ { .. } }` need no `.bytes()`. Bytes also have `starts_with`, `ends_with`, `split`, `lines` and `trim`, and `contains` and `index_of` take one byte or several: `line.index_of(',')`, `line.index_of("\r\n")`. Two `&[u8]` can be compared with `<`. All of them are as fast as for text.
+- **`is_digit()`, `is_letter()` and `is_space()`** for a `char` and a `u8`. For a `char`, the letters and white space of all languages count, and for a `u8` only the ones of ASCII. If your program has a trait with one of these names for `char` or `u8`, yours is still used.
+- **`bytes.text()`** looks at bytes as text without copying them, and gives `none` if they aren't valid UTF-8: `let name = data[..n].text() else { return }`. It works for a `[u8]`, a `[u8; N]` and parts of them.
+- If a value is still borrowed because the function that gave the borrow has no `from`, the error message says which `from` would help.
+- `x as int` and the other conversions from a decimal number to a whole one are faster, with the same results. On ARM each one up to 64 bits is only a few instructions now, for an `int` a single one, as in Rust. In a loop over a list they take between half and a twentieth of the time. On x86-64, only the ones to `i128` and `u128` are faster, and the others stay as they were.
+### Changes that break programs
+**A `&str` can point into bytes**, because of `bytes.text()`. So a function that gets both a `[u8]` and a text, and gives back a `&str` without a `from`, counts as if the result could come from the bytes. The same goes for a method of a struct that has both. This only matters if the bytes change while the result is still used. None of the 1,301 programs of our tests, docs, library and examples was affected.
+Before:
+```kraken
+struct Parser {
+    text: &str
+    buffer: [u8]
+    fn word(&mut self) -> &str {
+        self.buffer.push(1)
+        return self.text[..1]
+    }
+}
+fn two(parser: &mut Parser) -> bool {
+    let first = parser.word()
+    let second = parser.word()
+    return first == second
+}
+```
+Now:
+```kraken
+struct Parser {
+    text: &str
+    buffer: [u8]
+    fn word(&mut self) -> &str from self.text {
+        self.buffer.push(1)
+        return self.text[..1]
+    }
+}
+fn two(parser: &mut Parser) -> bool {
+    let first = parser.word()
+    let second = parser.word()
+    return first == second
+}
+```
 
 ## 0.5.1
 

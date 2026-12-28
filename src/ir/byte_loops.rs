@@ -329,7 +329,7 @@ impl<'a> FnLowerer<'a> {
         }
 
         self.switch_to(step_bb);
-        self.emit_range_loop_post_step(round, &Type::Int(IntType::Usize), IntType::Usize, rounds, body_bb, exit_bb);
+        self.emit_range_loop_post_step((round, rounds, false), &Type::Int(IntType::Usize), IntType::Usize, body_bb, exit_bb);
         self.loop_regions.push(IrLoopRegion {
             preheader,
             body_blocks: (first_block..self.blocks.len()).collect(),

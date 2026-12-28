@@ -15,7 +15,8 @@ The designs are on Glassine board `m20utsgz91fa`.
 | `js/theme.js` | Light and dark, on every page. The dark colours are in `css/site.css`. A page follows the computer's setting until somebody uses the button in the top bar |
 | `js/site.js` | The menu button and the tabs |
 | `js/code.js` | Colours for Kraken code and compiler errors |
-| `js/docs.js` | The docs pages: links from code to the reference, Copy and Run, and the lists at both sides |
+| `js/editor.js` | Changing Kraken code in a text area, and running it on the server. The docs and the playground use it |
+| `js/docs.js` | The docs pages: links from code to the reference, the examples with Edit, Copy and Run, and the lists at both sides |
 | `js/docs-search.js` | The search on the docs pages |
 | `js/docs-index.json` | What those two know: every heading, keyword, type and library function, with its place. `scripts/build-docs.py` makes it |
 | `js/playground.js` | The playground |
@@ -51,7 +52,10 @@ Ordinary HTML without classes: `h1` to `h4`, `p`, `ul`, `ol`, `table` with `thea
 
 The CSS and `js/docs.js` do the rest:
 
-- Kraken programs get colours, line numbers, and the buttons Copy and Run. Lines that start with `//>` become the output panel under the program.
+- Kraken programs get colours, line numbers, and the buttons Edit, Copy and Run. Lines that start with `//>` become the output panel under the program.
+- A click in a program changes it right there, and Run shows the result under it. Command or Ctrl and a click follows a link to the reference instead. Reset brings back what the page says.
+- A program without `fn main` runs inside one that the page adds. Errors still get the line numbers of the page.
+- Programs with several files, C functions, files, other programs or the network can't run on the server, so they only have Copy.
 - A `text` block that starts with `error` right after a program joins that program, and the line it points at is marked.
 - Words in a program link to their place in the reference. Under the program is a row with the most important ones.
 - A block with the word `api` is the signature of a function or type.
@@ -104,9 +108,9 @@ Run and Format both send `{ "file": "moved.kr", "code": "..." }`. The file name 
 
 `stdlib/website/pages.kr` makes the search page and the error pages, such as the one for 404. They use the same `css/docs.css`, in the part at its end. That part depends on the HTML there, so change both together.
 
-The playground page uses addresses without a slash in front (`api/run`, `css/site.css`), so the site also works in a subfolder. Serve the page as `/playground` or `/playground.html`. With a slash at the end, `/playground/`, the browser would look for `/playground/api/run`, so redirect that to `/playground`.
+The playground page uses addresses without a slash in front (`api/run`, `css/site.css`), and the docs pages use `../api/run`, so the site also works in a subfolder. Serve the page as `/playground` or `/playground.html`. With a slash at the end, `/playground/`, the browser would look for `/playground/api/run`, so redirect that to `/playground`.
 
-When Run or Format fails, status 429 or 503 shows "Playground's busy right now." Any other failure shows "Can't reach the playground server."
+When Run or Format fails, status 429 or 503 shows "The server is busy right now." Status 413 says that the program is too large, and any other failure shows "Can't reach the server."
 
 ### Share links
 

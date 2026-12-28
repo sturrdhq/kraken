@@ -26,14 +26,17 @@ pub struct Heading {
 pub fn render(text: &str) -> Page {
     let reader = Reader.read(text)
     let mut page = Page(html: str(""), headings: [])
+    // `add_escaped` asks for up to 24 bytes more than it needs.
+    page.html.reserve(text.len() + text.len() / 2 + 24)
     let room = text.len() > 100000 ? text.len() : 100000
     let mut writer = Writer(
         page: &mut page,
-        links: &reader.links,
-        room: room,
+        blocks: &reader.blocks,
+        text: &reader.text,
+        inline: Inline.new(&reader.links, room),
         slugs: [:],
         empty_cells: 0,
     )
-    writer.write_blocks(&reader.blocks, 0, false)
+    writer.write_blocks(0, false)
     return page
 }

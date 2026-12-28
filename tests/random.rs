@@ -175,9 +175,8 @@ fn main() {
 /// changed its thread is enough. If no task does that in one run, the program runs again.
 #[test]
 fn tasks_never_share_a_state() {
-    if std::thread::available_parallelism().map_or(1, |n| n.get()) == 1 {
-        return;
-    }
+    let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
+    assert!(processors > 1, "with one processor, tasks don't change their thread, so this test would find nothing");
     let folder = Folder::new("tasks");
     let right = clang_with_threads(&folder.0, "right", "kr_random_moved");
     let wrong = clang_with_threads(&folder.0, "wrong", "0");
@@ -248,8 +247,7 @@ fn the_thread_checker_reports_nothing_when_tasks_take_numbers() {
         assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
         program
     };
-    // It can't start in an emulator, see `is_emulated` in src/runtime.rs.
-    if std::env::var_os("KRAKEN_EMULATED").is_some_and(|value| !value.is_empty()) {
+    if common::is_emulated() {
         return;
     }
     let file = folder.0.join("main.kr");

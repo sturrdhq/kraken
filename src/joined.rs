@@ -635,7 +635,7 @@ fn each_local(inst: &mut IrInst, on: &mut impl FnMut(&mut LocalId)) {
         | IrInst::Cast { dst, val, .. }
         | IrInst::MakeSome { dst, val, .. }
         | IrInst::ArrayRepeat { dst, val, .. }
-        | IrInst::FloatPred { dst, val, .. }
+        | IrInst::Is { dst, val, .. }
         | IrInst::FloatMathUnary { dst, val, .. }
         | IrInst::IntAbs { dst, val, .. }
         | IrInst::EnumTag { dst, scrutinee: val, .. }

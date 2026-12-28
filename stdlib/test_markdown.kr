@@ -25,6 +25,22 @@ fn repeated(piece: &str, times: int) -> str {
 
 fn how_many(text: &str, piece: &str) -> usize { return text.split(piece).len() - 1 }
 
+/// Puts a piece at each place of a text with 140 letters. The search for special characters looks at 8, 16 or 64 at
+/// once, so it could miss one at the edge of those.
+fn at_each_place(piece: &str, shown: &str, escaped: &str) {
+    let mut wrong = 0
+    for place in 0..141 {
+        for letter in ["a", "é", "日"] {
+            let before = repeated(letter, place)
+            let after = repeated("b", 140 - place)
+            let text = f"{before}{piece}{after}"
+            if render(&text).html != f"<p>{before}{shown}{after}</p>\n" { wrong += 1 }
+            if escape_html(&text) != f"{before}{escaped}{after}" { wrong += 1 }
+        }
+    }
+    print(shown, wrong)
+}
+
 fn main() {
     print("- a page")
     let page = render(
@@ -83,6 +99,10 @@ fn main() {
         )
     }
 
+    print("- tabs and rules in lists that are inside each other")
+    print(render("- a\n\t- b\n\t\t- c\n\n\t\t\td\n  \t  e\n\n-\t\tf\n").html)
+    print(render("- - - a\n\n- * - -\n\n- - -\n").html)
+
     print("- no limit for bold text")
     let bold = render(f"{repeated("*", 1000)}a{repeated("*", 1000)}")
     print(how_many(&bold.html, "<strong>"), how_many(&bold.html, "</strong>"))
@@ -96,6 +116,23 @@ fn main() {
     print(how_many(&wide.html, "<td>"), how_many(&wide.html, "<td>b</td>"))
     let last = wide.html.find("<th>c") else 0
     print(wide.html[last..wide.html.len()])
+
+    print("- two carriage returns at the end of a line")
+    print(render("    a\r\r\n    b\r\r\n\n").html == "<pre><code>a\r\nb\r\n</code></pre>\n")
+    print("- a special character at each place")
+    at_each_place("&", "&amp;", "&amp;")
+    at_each_place("<", "&lt;", "&lt;")
+    at_each_place("x>", "x&gt;", "x&gt;")
+    at_each_place("x\"", "x&quot;", "x&quot;")
+    at_each_place("'", "&#39;", "&#39;")
+    at_each_place("\0", "\u{fffd}", "\u{fffd}")
+    at_each_place("!", "!", "!")
+    at_each_place("=", "=", "=")
+    at_each_place("^", "^", "^")
+    at_each_place("]", "]", "]")
+    at_each_place("![c](/d)", "<img src=\"/d\" alt=\"c\">", "![c](/d)")
+    at_each_place("`c`", "<code>c</code>", "`c`")
+    at_each_place("\\*", "*", "\\*")
 }
 
 //> - a page
@@ -144,6 +181,54 @@ fn main() {
 //> - quotes and lists stop at 100 levels
 //> 100 0 0
 //> 0 100 100
+//> - tabs and rules in lists that are inside each other
+//> <ul>
+//> <li>
+//> <p>a</p>
+//> <ul>
+//> <li>b
+//> <ul>
+//> <li>
+//> <p>c</p>
+//> <p>d
+//> e</p>
+//> </li>
+//> </ul>
+//> </li>
+//> </ul>
+//> </li>
+//> <li>
+//> <pre><code>  f
+//> </code></pre>
+//> </li>
+//> </ul>
+//>
+//> <ul>
+//> <li>
+//> <ul>
+//> <li>
+//> <ul>
+//> <li>a</li>
+//> </ul>
+//> </li>
+//> </ul>
+//> </li>
+//> <li>
+//> <ul>
+//> <li>
+//> <ul>
+//> <li>
+//> <ul>
+//> <li></li>
+//> </ul>
+//> </li>
+//> </ul>
+//> </li>
+//> </ul>
+//> </li>
+//> </ul>
+//> <hr>
+//>
 //> - no limit for bold text
 //> 500 500
 //> - no limit for tables, but for empty cells
@@ -164,3 +249,19 @@ fn main() {
 //> </tbody>
 //> </table>
 //>
+//> - two carriage returns at the end of a line
+//> true
+//> - a special character at each place
+//> &amp; 0
+//> &lt; 0
+//> x&gt; 0
+//> x&quot; 0
+//> &#39; 0
+//> � 0
+//> ! 0
+//> = 0
+//> ^ 0
+//> ] 0
+//> <img src="/d" alt="c"> 0
+//> <code>c</code> 0
+//> * 0
