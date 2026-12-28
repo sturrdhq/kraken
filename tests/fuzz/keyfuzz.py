@@ -18,6 +18,11 @@ INTS = {'i8': (-128, 127), 'u8': (0, 255), 'i16': (-2**15, 2**15 - 1), 'u16': (0
 TEXTS = ['', 'a', 'b', 'ab', 'ba', 'a longer text that does not fit into a word', 'a longer text that does not fit into a wore', 'é', ' ']
 
 
+def is_copied(t):
+    """True if a loop gives a value of this type and not a pointer to it."""
+    return t[0] in ('int', 'bool', 'char') or t[0] == 'opt' and is_copied(t[1])
+
+
 class Program:
     def __init__(self, r): self.r, self.types, self.n = r, [], 0
 
@@ -116,7 +121,7 @@ def program(seed):
             5 {{ if m.contains(&key) {{ m[key] += 3 }} }}
             6 {{
                 let mut sum = 0
-                for other, value in m {{ if *other == key {{ sum += value * 1000 }} else {{ sum += value }} }}
+                for other, value in m {{ if {'other' if is_copied(t) else '*other'} == key {{ sum += value * 1000 }} else {{ sum += value }} }}
                 print(sum)
             }}
             _ {{
