@@ -256,6 +256,7 @@ pub fn make[T](
     return none
 }
 --- colors/src/names/names.kr
+/// Finds \u{1b}[31ma name.\u{7}
 pub fn find(name: &str) -> int { return 1 }
 --- shop/kraken.toml
 program shop
@@ -282,7 +283,8 @@ $ ";
     assert_eq!(docs("shop/src", "colors.make").1, format!("{make}{end}"));
     assert!(docs("shop", "MOST").1.starts_with("## colors.MOST\n\n```kraken\nconst MOST = 255\n```\n\nThe most"));
     assert!(docs("shop", "Problem").1.contains("\n| `Missing(name: str)` |  |\n| `Broken` |  |\n"));
-    assert!(docs("shop", "names.find").1.starts_with("## colors/names.find\n"));
+    let find = docs("shop", "names.find").1;
+    assert!(find.starts_with("## colors/names.find\n") && find.contains("\nFinds \u{fffd}[31ma name.\u{fffd}\n"), "{find:?}");
     assert!(docs("shop", "--page").1.ends_with("\n- `colors`: Mixes colours.\n- `colors/names`\n"));
     for private in ["HIDDEN", "colors.Color.hidden"] {
         assert_eq!(docs("shop", private).0, Some(1), "{private}");

@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use crate::ast::{FnDecl, Item};
+use crate::diagnostics::shown;
 use crate::lsp::comment_at_the_start;
 use crate::modules::{self, LoadedFile, Module, Unsaved};
 use crate::span::Span;
@@ -65,7 +66,9 @@ fn page(name: &str, files: &[&LoadedFile]) -> String {
         }
     }
     let gap = if about.is_empty() { "" } else { "\n\n" };
-    format!("# {name}\n\n{about}{gap}## Reference\n\n{plain}{types}")
+    let page = format!("# {name}\n\n{about}{gap}## Reference\n\n{plain}{types}");
+    // A library can't change the colours of the terminal or hide something, as in the messages of the compiler.
+    page.chars().map(|c| if matches!(c, '\n' | '\t') { c.to_string() } else { shown(c) }).collect()
 }
 
 fn entry(level: &str, name: &str, code: &str, about: &str) -> String {
