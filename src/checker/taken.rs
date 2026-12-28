@@ -109,7 +109,7 @@ impl<'a> FnChecker<'a> {
         }
         if around.leads_to.is_pointer() {
             let place = closure.body.stmts.last().map_or(at, |stmt| stmt.span);
-            let ty = if self.registry.contains_borrow(&f.return_type) {
+            let ty = if self.contains_borrow(&f.return_type) {
                 &f.return_type
             } else {
                 f.error_type.as_ref().unwrap_or(&f.return_type)
@@ -589,7 +589,7 @@ impl<'a> FnChecker<'a> {
     fn unsafe_to_send(&self, ty: &Type) -> Option<&'static str> {
         let found = generics::wrong_to_send(self.registry, std::slice::from_ref(ty), Span::default());
         found.first().map(|_| match self.registry.only_unknown_parts(ty) {
-            _ if self.registry.contains_borrow(ty) => POINTS,
+            _ if self.contains_borrow(ty) => POINTS,
             Some(_) => UNKNOWN,
             None => "has a C pointer in it",
         })
@@ -642,7 +642,7 @@ impl<'a> FnChecker<'a> {
             }
         }
         let own = own(ty);
-        (own != *ty && !self.registry.contains_borrow(&own)).then(|| format!("make it a `{own}`: a text of its own is `str(\"..\")`"))
+        (own != *ty && !self.contains_borrow(&own)).then(|| format!("make it a `{own}`: a text of its own is `str(\"..\")`"))
     }
 }
 

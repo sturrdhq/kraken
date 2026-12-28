@@ -16,6 +16,8 @@
  *   net_test room         visitors who don't read, without a task until there is room to write
  *   net_test pollers      who waits for connections, with few visitors and with many
  *   net_test order        those who wait in a task do not go before those who have parked
+ *   net_test late         what comes just before the limit
+ *   net_test now          a limit of 0 asks the system only once
  *   net_test turns        with one processor, visitors who come back do not overtake the others. Only by hand and
  *                         without other programs: the system decides that too, and then it fails by chance
  *   net_test quick        visitors who need no lock do not wait for many others who do
@@ -46,19 +48,10 @@ static atomic_size_t sys_most = KR_SYS_MOST;
 #undef KR_SYS_MOST
 #define KR_SYS_MOST atomic_load(&sys_most)
 
+#include "looked.h"
 #include "sys.h"
 #include "clock.h"
-#include <poll.h>
 #include <sched.h>
-
-/* How often the runtime asks `poll`, see `wait_asks`. */
-static atomic_int polls;
-
-static int counted_poll(struct pollfd* p, nfds_t n, int ms) {
-    atomic_fetch_add(&polls, 1);
-    return poll(p, n, ms);
-}
-#define poll(p, n, ms) counted_poll(p, n, ms)
 
 /* Whoever comes to this place in tasks.h first stops there until `may_go_on`. */
 static atomic_int pause_at;
@@ -85,8 +78,8 @@ static int test_getaddrinfo(const char* host, const char* port, const struct add
 
 /* How often the runtime sends. */
 static atomic_int sends;
-#define send(fd, data, len, flags) (atomic_fetch_add(&sends, 1), send(fd, data, len, flags))
-#define sendmsg(fd, message, flags) (atomic_fetch_add(&sends, 1), sendmsg(fd, message, flags))
+#define send(fd, data, len, flags) (atomic_fetch_add(&sends, 1), looked(fd, send(fd, data, len, flags)))
+#define sendmsg(fd, message, flags) (atomic_fetch_add(&sends, 1), looked(fd, sendmsg(fd, message, flags)))
 
 #include "net.h"
 #include "most_memory.h"
@@ -2639,7 +2632,7 @@ static Pollers pollers_now(void) {
 static int stacks_kept(void) {
     int n = 0;
     for (size_t i = 0; i < atomic_load(&kr_tasks.slots); i++) {
-        n += *(uint8_t* volatile*)&kr_workers[i].spare != NULL;
+        n += *(KrTask* volatile*)&kr_workers[i].spare != NULL;
     }
     return n;
 }
@@ -3553,6 +3546,27 @@ static void wait_writes(void* args) {
     atomic_store(&wait_wrote, true);
 }
 
+/* From now on the system reports nothing that arrives at `fd`. Nothing may be there yet. */
+static void no_reports(int fd) {
+    /* It has to have been asked for reports before. On a busy computer, a short wait can end without that. */
+    for (bool asked = false; !asked;) {
+        CHECK(kr_net_wait(fd, 1) == ETIMEDOUT, "nothing yet");
+        KrPollFile* f = kr_poll_known(fd);
+        if (f == NULL) continue;
+        kr_sys_lock(&f->lock);
+        asked = (f->asked & KR_POLL_IN) != 0;
+        kr_sys_unlock(&f->lock);
+    }
+#if defined(__linux__)
+    struct epoll_event e = {0, {0}};
+    CHECK(epoll_ctl(atomic_load(&kr_poll_all.fd), EPOLL_CTL_DEL, fd, &e) == 0, "no reports");
+#else
+    struct kevent e;
+    EV_SET(&e, fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    CHECK(kr_poll_tell(atomic_load(&kr_poll_all.fd), &e, 1) == 0, "no reports");
+#endif
+}
+
 /* It says that there is something only if that is true, and always if it is. */
 static void wait_true(void* args) {
     (void)args;
@@ -3581,14 +3595,7 @@ static void wait_true(void* args) {
     kr_task_sleep_ms(50); /* until the other one does not use `a` any more */
 
     /* The report comes later than the limit: here it never comes. */
-#if defined(__linux__)
-    struct epoll_event e = {0, {0}};
-    CHECK(epoll_ctl(atomic_load(&kr_poll_all.fd), EPOLL_CTL_DEL, a, &e) == 0, "no reports");
-#else
-    struct kevent e;
-    EV_SET(&e, a, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-    CHECK(kr_poll_tell(atomic_load(&kr_poll_all.fd), &e, 1) == 0, "no reports");
-#endif
+    no_reports(a);
     int64_t limit = 200;
     for (int err = ETIMEDOUT; err != 0; limit *= 2) {
         char c;
@@ -3705,6 +3712,224 @@ static void wait_for_request(void* args) {
     CHECK(kr_net_wait(fd, -1) == KR_ERR_STOPPED, "and then it stops");
     kr_str_drop(&got);
     atomic_fetch_add(&wait_ended, 1);
+}
+
+/* ---- late ---- */
+
+#define LATE_MS 100
+
+static struct {
+    int fd;    /* where it comes */
+    int from;  /* who sends it */
+    int port;  /* not 0 if `fd` waits for visitors. Then `from` is the next one. */
+    int64_t limit;        /* maybe a bit before the real one, never after it */
+    _Atomic int64_t came; /* when, or 0 */
+} late;
+
+/* This also runs in the middle of net.h, so nothing here may use the runtime. */
+static void late_comes(void) {
+    if (late.port != 0) {
+        struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons((uint16_t)late.port)};
+        to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        late.from = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(late.from >= 0 && connect(late.from, (struct sockaddr*)&to, sizeof(to)) == 0, "connect");
+    } else {
+        CHECK(send(late.from, "x", 1, 0) == 1, "send");
+    }
+    atomic_store(&late.came, is_there_by(late.fd, late.limit));
+}
+
+/* The thread stops until the limit is over, and just before that it comes. */
+static void late_stops(void) {
+    late_comes();
+    while (kr_time_timer_ns() < late.limit + 50000000) usleep(5000);
+}
+
+static void late_sends(void* args) {
+    (void)args;
+    kr_task_sleep_ms(20);
+    late_comes();
+}
+
+static int late_wait(int fd) { return kr_net_wait(fd, LATE_MS); }
+
+static int late_read(int fd) {
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    int err = kr_net_read(fd, &got, 100, LATE_MS, &n);
+    CHECK(err != 0 || n == 1, "one byte");
+    kr_str_drop(&got);
+    return err;
+}
+
+static int late_accept(int fd) {
+    int visitor;
+    KrNetAddress from;
+    int err = kr_net_accept(fd, LATE_MS, &visitor, &from);
+    if (err == 0) kr_net_close(&visitor);
+    return err;
+}
+
+static int late_message(int fd) {
+    KrStr got;
+    KrNetAddress from;
+    int err = kr_net_udp_recv_from(fd, 100, LATE_MS, false, &got, &from);
+    if (err == 0) kr_str_drop(&got);
+    return err;
+}
+
+static int late_park(int fd) {
+    atomic_int started;
+    park_it(fd, LATE_MS, &started);
+    while (atomic_load(&started) == 0) kr_task_sleep_ms(1);
+    return atomic_load(&started) - 1000;
+}
+
+/* With `stops`, it comes right after a look that has found nothing. Without, it comes while somebody waits, and the
+ * system doesn't report it. */
+static void late_try(int (*asks)(int fd), bool stops) {
+    for (int err = ETIMEDOUT; err != 0;) {
+        atomic_store(&late.came, 0);
+        late.limit = kr_time_timer_ns() + (int64_t)LATE_MS * 1000000;
+        kr_poll_event(late.fd, KR_POLL_IN, 5, NULL); /* so that it looks before it waits */
+        if (stops) {
+            look_then = late_stops;
+            atomic_store(&look_at, late.fd);
+        } else {
+            kr_spawn(late_sends, NULL, 0);
+        }
+        err = asks(late.fd);
+        CHECK(!stops || atomic_load(&late.came) != 0, "it looks");
+        while (atomic_load(&late.came) == 0) kr_task_sleep_ms(1);
+        /* On a busy computer it can really come too late. Then this tries again. */
+        CHECK(err == 0 || (err == ETIMEDOUT && atomic_load(&late.came) > late.limit), "it was in time");
+        /* What nobody has taken. */
+        struct pollfd p = {late.fd, POLLIN, 0};
+        char c;
+        if (poll(&p, 1, err == 0 ? 0 : 20000) == 1) {
+            if (late.port != 0) close(accept(late.fd, NULL, NULL));
+            else CHECK(recv(late.fd, &c, 1, 0) == 1, "read");
+        }
+        if (late.port != 0) close(late.from);
+    }
+}
+
+static void late_all(int (*const* asks)(int fd), size_t len, bool stops) {
+    CHECK(kr_net_wait(late.fd, 1) == ETIMEDOUT, "nothing yet");
+    if (!stops) no_reports(late.fd);
+    for (size_t i = 0; i < len; i++) late_try(asks[i], stops);
+    kr_net_close(&late.fd);
+}
+
+static void late_in_task(void* args) {
+    (void)args;
+    int (*const of_bytes[])(int) = {late_wait, late_read, late_park};
+    int (*const of_visitors[])(int) = {late_wait, late_accept};
+    int (*const of_messages[])(int) = {late_wait, late_message};
+    for (int stops = 0; stops < 2; stops++) {
+        late.port = 0;
+        pair(&late.fd, &late.from);
+        late_all(of_bytes, 3, stops == 1);
+        kr_net_close(&late.from);
+
+        KrNetAddress own;
+        CHECK(kr_net_udp_bind(lit("127.0.0.1"), 0, &late.fd) == 0 && kr_net_own_address(late.fd, &own) == 0, "udp");
+        struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(own.port)};
+        to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        late.from = socket(AF_INET, SOCK_DGRAM, 0);
+        CHECK(late.from >= 0 && connect(late.from, (struct sockaddr*)&to, sizeof(to)) == 0, "udp");
+        late_all(of_messages, 2, stops == 1);
+        close(late.from);
+
+        uint16_t port;
+        late.fd = listen_on("127.0.0.1", &port);
+        late.port = port;
+        late_all(of_visitors, 2, stops == 1);
+    }
+}
+
+static void local_pair(int* a, int* b) {
+    CHECK(gap_ends(a, b), "socketpair");
+    CHECK(kr_net_prepare(*a, AF_UNIX) == 0 && kr_net_prepare(*b, AF_UNIX) == 0, "prepare");
+}
+
+/* Room that came before the limit counts, for one part and for everything. */
+static void gap_in_task(void* args) {
+    (void)args;
+    static const uint8_t data[1000];
+    for (int how = 0; how < 6;) {
+        int fd;
+        gap.reads = how < 4;
+        if (how < 2) pair(&fd, &gap.from);
+        else local_pair(&fd, &gap.from);
+        gap_closes(fd);
+        size_t part = how % 2 == 1 ? 65536 : SIZE_MAX;
+        gap_starts(fd, LATE_MS);
+        errno = kr_net_write_parts(fd, (KrStrView){data, sizeof(data)}, (KrStrView){NULL, 0}, part, LATE_MS);
+        bool again;
+        CHECK(gap_ended(errno, &again), "there was room in time");
+        if (!again) how++;
+        kr_net_close(&fd);
+        kr_net_close(&gap.from);
+    }
+}
+
+/* What has come before the limit counts, also if the system reports it later, or if the thread had to stop for a while
+ * and only then looks at the clock. A busy server would send visitors away who were in time. */
+static void lates(void) {
+    kr_spawn(late_in_task, NULL, 0);
+    CHECK(kr_tasks_wait(120000), "it ends");
+    kr_spawn(gap_in_task, NULL, 0);
+    CHECK(kr_tasks_wait(120000), "it ends");
+}
+
+/* With a limit of 0, the first look begins after the limit. So it is the last one too. This also counts for every
+ * connection that a program closes. */
+static void now_in_task(void* args) {
+    (void)args;
+    int a, b, own, visitor;
+    uint16_t port;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    KrNetAddress from;
+    for (int waited = 0; waited < 2; waited++) {
+        pair(&a, &b);
+        CHECK(kr_net_udp_bind(lit("127.0.0.1"), 0, &own) == 0, "udp");
+        int listener = listen_on("127.0.0.1", &port);
+        if (waited) CHECK(kr_net_wait(a, 1) == ETIMEDOUT && kr_net_wait(listener, 1) == ETIMEDOUT, "nothing yet");
+        for (int again = 0; again < 2; again++) {
+            now_starts();
+            CHECK(kr_net_read(a, &got, 100, 0, &n) == ETIMEDOUT, "nothing to read");
+            now_ends("read", 1);
+            now_starts();
+            CHECK(kr_net_accept(listener, 0, &visitor, &from) == ETIMEDOUT, "no visitor");
+            now_ends("accept", 1);
+            now_starts();
+            CHECK(kr_net_udp_recv_from(own, 100, 0, false, &got, &from) == ETIMEDOUT, "no message");
+            now_ends("udp", 1);
+        }
+        kr_net_close(&a);
+        kr_net_close(&b);
+        local_pair(&a, &b);
+        gap_closes(b);
+        now_starts();
+        CHECK(kr_net_write(b, lit("x"), 0) == ETIMEDOUT, "no room");
+        now_ends("write", 1);
+        kr_net_close(&a);
+        kr_net_close(&b);
+        pair(&a, &b);
+        now_starts();
+        kr_net_finish(&a, 0);
+        now_ends("close", 1);
+        kr_net_close(&b);
+        kr_net_close(&own);
+        kr_net_close(&listener);
+    }
+}
+
+static void asks_now(void) {
+    kr_spawn(now_in_task, NULL, 0);
+    CHECK(kr_tasks_wait(20000), "it ends");
 }
 
 static void waiting(void) {
@@ -4595,6 +4820,8 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "share") == 0) share();
     else if (strcmp(mode, "handles") == 0) handles();
     else if (strcmp(mode, "wait") == 0) waiting();
+    else if (strcmp(mode, "late") == 0) lates();
+    else if (strcmp(mode, "now") == 0) asks_now();
     else if (strcmp(mode, "ends") == 0) ends();
     else if (strcmp(mode, "udp") == 0) udp();
     else if (strcmp(mode, "unix") == 0) unix_sockets();
