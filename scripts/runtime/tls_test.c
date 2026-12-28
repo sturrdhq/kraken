@@ -1,6 +1,7 @@
 /* Tests for `std/tls`. The other side is a server in this program, which uses AWS-LC directly on
  * threads of its own, or bytes that are wrong on purpose. */
 #define KR_TASKS 1
+#define KR_TLS_SYSTEM
 #include "kraken_rt.h"
 #include "text.h"
 #include "sys.h"
@@ -691,7 +692,7 @@ static void system_refuses(void) {
     for (int i = 0; i < 3; i++) {
         /* Without a limit and outside tasks, macOS is asked on this thread. */
         int fd = start(&s, with, ECHOES);
-        int err = kr_tls_client(&fd, lit("kraken.test"), lit(""), NULL, i == 0 ? -1 : 60000, &t);
+        int err = kr_tls_client_system(&fd, lit("kraken.test"), kr_time_limit(i == 0 ? -1 : 60000), &t);
 #if defined(__linux__)
         if (err == KR_ERR_TLS_NO_LIST) err = KR_ERR_TLS_ISSUER; /* a small system */
 #endif
@@ -707,7 +708,7 @@ static void system_task(void* args) {
     int fd;
     KrTls* t;
     memcpy(&fd, args, sizeof(fd));
-    IS(kr_tls_client(&fd, lit("kraken.test"), lit(""), NULL, 60000, &t), KR_ERR_TLS_ISSUER, "refused");
+    IS(kr_tls_client_system(&fd, lit("kraken.test"), kr_time_limit(60000), &t), KR_ERR_TLS_ISSUER, "refused");
     atomic_fetch_add(&many_done, 1);
 }
 
@@ -732,7 +733,7 @@ static void system_late(void) {
         Server s;
         KrTls* t;
         int fd = start(&s, with, ECHOES);
-        int err = kr_tls_client(&fd, lit("kraken.test"), lit(""), NULL, ms, &t);
+        int err = kr_tls_client_system(&fd, lit("kraken.test"), kr_time_limit(ms), &t);
         CHECK(err == ETIMEDOUT || err == KR_ERR_TLS_ISSUER, "too late, or refused");
         ended(&s);
     }
@@ -779,13 +780,13 @@ static void list(const char* mode) {
         Server s;
         KrTls* t;
         fd = start(&s, with, ECHOES);
-        IS(kr_tls_client(&fd, lit("kraken.test"), lit(""), NULL, 20000, &t), want, mode);
+        IS(kr_tls_client_system(&fd, lit("kraken.test"), kr_time_limit(20000), &t), want, mode);
         if (t != NULL) echo(t, 100);
         kr_tls_finish(&t, 20000);
         ended(&s);
         fd = start(&s, with, ECHOES);
         if (want == 0) {
-            IS(kr_tls_client(&fd, lit("kraken.example"), lit(""), NULL, 20000, &t), KR_ERR_TLS_HOST, "host");
+            IS(kr_tls_client_system(&fd, lit("kraken.example"), kr_time_limit(20000), &t), KR_ERR_TLS_HOST, "host");
         }
         kr_net_close(&fd);
         ended(&s);

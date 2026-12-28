@@ -1217,6 +1217,9 @@ fn compile_sharded_once(
     if let Some(tls) = &tls_path {
         // After the files that use it, because the linker only takes what is missing at that moment.
         link.arg(tls).args(awslc::LINK);
+        if sharded.asks_system {
+            link.args(awslc::LINK_SYSTEM);
+        }
     }
     c_parts.link(&mut link);
     link.arg("-lm");
@@ -2581,6 +2584,7 @@ fn main() {
             runtime::KRAKEN_CLOCK_H,
             runtime::KRAKEN_SYNC_H,
             runtime::KRAKEN_NET_H,
+            awslc::ASKS_SYSTEM,
             runtime::KRAKEN_TLS_H,
             "int main(void) {\n    KrTlsTrust* trust = NULL;\n    if (kr_tls_trust_system(&trust) == 0) ",
             "kr_tls_trust_drop(&trust);\n    puts(\"asked\");\n    return 0;\n}\n",

@@ -2128,7 +2128,7 @@ fn awslc_flags(name: &str, flags: &[&str]) -> Vec<String> {
         format!("-I{}", folder.join("include").display()),
         folder.join("libawslc.a").display().to_string(),
     ];
-    all.extend(awslc::LINK.iter().map(|flag| flag.to_string()));
+    all.extend([awslc::LINK, awslc::LINK_SYSTEM].concat().iter().map(|flag| flag.to_string()));
     all
 }
 
@@ -2230,6 +2230,7 @@ fn the_declarations_of_aws_lc_are_right() {
         writeln!(test, "#include <openssl/{part}.h>").unwrap();
     }
     test += "#define KR_TASKS 1\n";
+    test += awslc::ASKS_SYSTEM;
     for part in ["kraken_rt", "text", "sys", "clock", "sync", "net", "tls"] {
         writeln!(test, "#include \"{part}.h\"").unwrap();
     }

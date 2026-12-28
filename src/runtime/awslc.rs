@@ -19,13 +19,23 @@ pub static SOURCE: &[u8] = include_bytes!("awslc/source.tar.gz");
 pub static FILES: &str = include_str!("awslc/files.txt");
 
 /// For the command that links the program, on this system. On Linux the library has to come after
-/// the program's own file, because the linker only takes what is missing at that moment. macOS
-/// decides itself about certificates. `tls.h` loads the framework for that when it needs it.
+/// the program's own file, because the linker only takes what is missing at that moment.
 pub const LINK: &[&str] = if cfg!(target_os = "macos") {
     &["-Wl,-dead_strip"]
 } else {
     &["-Wl,--gc-sections", "-lpthread"]
 };
+
+/// For a program that can ask whom this computer trusts, too. macOS decides itself about that, and loading
+/// these takes longer than the rest of a small program.
+pub const LINK_SYSTEM: &[&str] = if cfg!(target_os = "macos") {
+    &["-framework", "Security", "-framework", "CoreFoundation"]
+} else {
+    &[]
+};
+
+/// In front of `KRAKEN_TLS_H` for such a program.
+pub const ASKS_SYSTEM: &str = "#define KR_TLS_SYSTEM\n";
 
 /// For all files. The names are relative, so the result does not depend on the folder.
 const FLAGS: &[&str] = &[
