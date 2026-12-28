@@ -1,0 +1,59 @@
+//! Structs, enums, optionals and arrays as keys of maps.
+
+mod common;
+
+use common::{Source, blocks_left, must_be_refused, must_run, programs, wrong_ones};
+
+const RUN: &str = concat!(include_str!("programs/struct_keys_run.txt"), "\n", include_str!("programs/struct_keys_library_run.txt"));
+
+#[test]
+fn keys_made_of_others_are_found_again() {
+    must_run(RUN, 19);
+}
+
+#[test]
+fn the_error_says_which_field_is_no_key() {
+    must_be_refused(include_str!("programs/struct_keys_refused.txt"), 17);
+}
+
+/// A map owns its keys, and the ones that it doesn't keep are closed as well.
+#[test]
+fn every_key_is_freed_once() {
+    let wrong = wrong_ones(&programs(RUN), |_, code, want| {
+        let (printed, blocks) = blocks_left(code);
+        (blocks != 0 || printed.lines().ne(want.iter().copied()))
+            .then(|| format!("{blocks} blocks stay, and it printed {printed}"))
+    });
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// From 60 functions on, a program is compiled in several parts, and the functions of a map are only in one of them.
+#[test]
+fn large_programs_find_their_keys_too() {
+    let more: String = (0..70).map(|i| format!("fn more{i}(n: int) -> int {{ return n * {i} + 1 }}\n")).collect();
+    let calls: String = (0..70).map(|i| format!("    sum += more{i}(sum % 7)\n")).collect();
+    let more = format!("{more}\nfn all_of_them() -> int {{\n    let mut sum = 1\n{calls}    return sum\n}}\n\nfn main() {{\n");
+    let large = RUN.replace("fn main() {\n", &format!("{more}    if all_of_them() == 0 {{ print(\"no\") }}\n"));
+    must_run(&large, 19);
+}
+
+/// The hash of an enum has the fields of all of its variants in the code. Enums inside each other must not multiply that.
+#[test]
+fn enums_inside_enums_need_little_code() {
+    let one = |name: &str, inner: &str| {
+        let variants: String = (0..40).map(|i| format!("    V{i}({inner}, u8)\n")).collect();
+        format!("enum {name} {{\n{variants}}}\n\n")
+    };
+    let code = one("C", "u8") + &one("B", "C") + &one("A", "B") + "fn main() {
+    let mut names: [A: str] = [:]
+    for i in 0u8..200u8 {
+        let c = if i % 2 == 0 { C.V1(i, 5) } else { C.V39(i, 5) }
+        names[A.V7(B.V8(c, 1), i % 4)] = f\"{i}\"
+    }
+    print(names.len(), names[A.V7(B.V8(C.V39(101, 5), 1), 1)], names.contains(A.V7(B.V8(C.V1(101, 5), 1), 1)))
+}
+";
+    must_run(&format!("=== nested\n{code}//> 200 101 false\n"), 0);
+    let made = Source::new("nested", &code).kraken(&["emit-c"]);
+    assert!(made.status.success() && made.stdout.len() < 1_500_000, "{} bytes", made.stdout.len());
+}

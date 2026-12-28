@@ -50,7 +50,7 @@ pub(crate) mod tests;
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
 use lending::{Origin, TakenFrom};
-use map_keys::{value_to_show, wrong_map_key};
+use map_keys::{check_map_keys, value_to_show, wrong_map_key};
 use exprs::After;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
@@ -1178,6 +1178,7 @@ impl<'a> FnChecker<'a> {
     fn resolve_value_type(&mut self, te: &TypeExpr) -> Type {
         let ty = resolve_type_with_registry(self.registry, te, false, &mut self.diagnostics);
         check_array_size_limits(self.registry, &ty, te.span, &mut self.diagnostics);
+        check_map_keys(self.registry, &ty, te, &mut self.diagnostics);
         // One version of generic code can't have more mistakes here than the code by itself.
         let impossible = match self.kind {
             BodyKind::Ordinary => Impossible::Refuse,
