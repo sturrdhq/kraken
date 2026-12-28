@@ -183,6 +183,13 @@ fn simple_place(expr: &Expr) -> Option<String> {
     }
 }
 
+/// Whether this is a call of `str.from_utf8`. With a list of its own it can fail, and with a `&` it gives a `str?`.
+fn takes_bytes(expr: &Expr) -> bool {
+    let ExprKind::Call { callee, .. } = &expr.kind else { return false };
+    let ExprKind::Field { object, field } = &callee.kind else { return false };
+    field.name == "from_utf8" && matches!(&object.kind, ExprKind::Ident(name) if name == "str")
+}
+
 impl<'a> FnChecker<'a> {
     /// The methods of a struct or enum that can be called here on a value, or else the functions that
     /// can be called on the type itself.
@@ -558,6 +565,7 @@ impl<'a> FnChecker<'a> {
             Some(own) if own == err => {
                 "use `try ...` to pass the error to the caller, or `else err { ... }` to handle it here".to_string()
             }
+            _ if takes_bytes(expr) => format!("{handle}, or borrow the list with `&` to get a `str?`"),
             None if self.fn_name != "main" && !self.is_test() && !self.in_closure() => {
                 format!("{handle}, or add `fails {err}` to `{}` and use `try`", self.short_name)
             }
