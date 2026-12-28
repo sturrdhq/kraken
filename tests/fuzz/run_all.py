@@ -121,6 +121,7 @@ USUAL = {
     "bytefuzz": (SOME, 1, 0.5),
     "fillfuzz": (SOME, 40, 0.5),
     "crashfuzz": (SOME, 1, 1),
+    "blockfuzz": (r"^(?P<done>\d+) of (?P<all>\d+) programs accepted, ", 1, 0.9),
     # These five and deepfuzz have a limit for the safe programs in their own check.
     "storefuzz": (SOME, 80, 0),
     "deepfuzz": (SOME, 40, 0),
@@ -316,6 +317,19 @@ def check_crashes(out):
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ ", l)]
     if ran != count or not tried:
         problems.append(f"{ran} of {count} programs ran, with {tried} checks that failed on purpose")
+    return problems
+
+
+def check_blocks(out):
+    """For blockfuzz. A run without functions that keep a block, or without checks that fail, tests nothing."""
+    m = re.search(r"^(\d+) of \d+ programs accepted, (\d+) functions that keep a block, (\d+) checks failed on purpose; (\d+) programs with a problem$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    ran, keep, tried, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ /", l)]
+    # Usually it is 4 to 5 for each program.
+    if keep < ran * 2 or not tried:
+        problems.append(f"only {keep} functions in {ran} programs keep a block, and {tried} checks failed on purpose")
     return problems
 
 
@@ -729,6 +743,11 @@ def main():
             "crashfuzz",
             [py, os.path.join(FUZZ_DIR, "crashfuzz.py"), kraken, os.path.join(tmp, "crash"), str(seed), str(cnt(12, 3))],
             check_crashes,
+        ),
+        (
+            "blockfuzz",
+            [py, os.path.join(FUZZ_DIR, "blockfuzz.py"), kraken, os.path.join(tmp, "block"), str(seed), str(cnt(60, 12))],
+            check_blocks,
         ),
         (
             "storefuzz",

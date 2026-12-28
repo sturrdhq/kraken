@@ -1925,6 +1925,7 @@ mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
 
+    use crate::limit::InTime;
     use crate::placement::generated_names;
     use crate::runtime::{
         KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H,
@@ -2361,7 +2362,7 @@ fn main() {
                 all_start_at_a_multiple_of_64(&names);
             }
         }
-        let out = Command::new(out_bin).output().unwrap();
+        let out = Command::new(out_bin).output_in_time().unwrap();
         assert!(out.status.success());
         (stats, String::from_utf8(out.stdout).unwrap())
     }
@@ -2487,7 +2488,7 @@ fn main() {
         let call = "__attribute__((constructor)) static void use_tls(void) {\n    \
                     printf(\"%s %d\\n\", OpenSSL_version(0), TLS_method() != NULL);\n    fflush(stdout);\n}\n";
         let run = |bin: &Path| {
-            let out = Command::new(bin).output().unwrap();
+            let out = Command::new(bin).output_in_time().unwrap();
             assert!(out.status.success());
             String::from_utf8(out.stdout).unwrap()
         };

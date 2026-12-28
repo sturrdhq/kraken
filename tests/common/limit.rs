@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 /// How long a program can run if the test says nothing else. That is a lot, so that no test fails on a busy computer.
 pub const LIMIT: Duration = Duration::from_secs(600);
 
+/// How long to wait until a new program can be started, see `start`.
+const BUSY: Duration = Duration::from_secs(10);
+
 /// How long to wait for the end of a program that was stopped.
 const AFTER_STOP: Duration = Duration::from_secs(5);
 
@@ -133,10 +136,25 @@ enum Read {
 }
 
 /// Starts a program in a group of its own, so that everything in it can be stopped at once.
+///
+/// Linux refuses that with "Text file busy" while anything has the program open for writing. The test itself has closed
+/// it. But if another test started clang while it was open, that process has it too, until clang begins a moment later.
+/// So this tries again, as `go test` does.
 fn start(command: &mut Command) -> io::Result<(Child, Guard)> {
-    let child = command.process_group(0).spawn()?;
-    let guard = Guard::of(child.id());
-    Ok((child, guard))
+    command.process_group(0);
+    let start = Instant::now();
+    loop {
+        match command.spawn() {
+            Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy && start.elapsed() < BUSY => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(err) => return Err(err),
+            Ok(child) => {
+                let guard = Guard::of(child.id());
+                return Ok((child, guard));
+            }
+        }
+    }
 }
 
 /// While this is there, the program is stopped when the whole test run ends, for example after Ctrl+C. That doesn't

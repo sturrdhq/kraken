@@ -268,6 +268,12 @@ def build(f, b, how):
     q = subprocess.run([KRAKEN, 'build', f, '-o', b, *BUILDS[how]], capture_output=True, text=True, errors='replace', env=env)
     return f'C ERROR {q.stderr[:300]}' if q.returncode else ''
 
+def prepare(kraken, out):
+    """For `build`: the compiler, and the folder for the programs."""
+    global KRAKEN, OUT
+    KRAKEN, OUT = kraken, out; os.makedirs(OUT + '/bin', exist_ok=True)
+    open(OUT + '/bin/clang', 'w').write(f'#!/bin/sh\nexec "{sys.executable}" "{HERE}/crashhooks.py" "$@"\n'); os.chmod(OUT + '/bin/clang', 0o755)
+
 def go(b, n):
     try: return subprocess.run([b], capture_output=True, text=True, errors='replace', timeout=60, env={**os.environ, 'KR_FAIL_AT': str(n)})
     except subprocess.TimeoutExpired: return None
@@ -315,10 +321,9 @@ def one(seed):
     return bads, tried, ends, kind
 
 def main():
-    global KRAKEN, OUT, ONLY
-    KRAKEN, OUT = map(os.path.abspath, sys.argv[1:3]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); os.makedirs(OUT + '/bin', exist_ok=True)
+    global ONLY
+    prepare(*map(os.path.abspath, sys.argv[1:3])); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4])
     ONLY = sys.argv[sys.argv.index('-only') + 1] if '-only' in sys.argv else ''
-    open(OUT + '/bin/clang', 'w').write(f'#!/bin/sh\nexec "{sys.executable}" "{HERE}/crashhooks.py" "$@"\n'); os.chmod(OUT + '/bin/clang', 0o755)
     tried = ends = bad = 0; kinds = Counter()
     with cf.ThreadPoolExecutor(JOBS) as ex:
         for seed, (bads, t, e, kind) in zip(range(SEED, SEED + COUNT), ex.map(one, range(SEED, SEED + COUNT))):

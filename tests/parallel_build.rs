@@ -1,3 +1,6 @@
+mod common;
+
+use common::limit::InTime;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1030,13 +1033,8 @@ fn the_folder_is_emptied_while_a_library_is_compiled() {
         fs::create_dir(path("bin")).unwrap();
         fs::write(path("bin/clang"), script).unwrap();
         fs::set_permissions(path("bin/clang"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        // Linux refuses to start a file while another test is just starting a program and still has it open.
-        for _ in 0..50 {
-            if !Command::new(path("bin/clang")).arg("--version").output().is_err_and(|e| e.raw_os_error() == Some(26)) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        // Linux doesn't start it while a process of another test has it open. This waits until none has.
+        Command::new(path("bin/clang")).arg("--version").output_in_time().expect("clang");
         let out = Command::new(kraken_bin())
             .current_dir(dir.path())
             .env("PATH", format!("{}:{}", path("bin").display(), env::var("PATH").unwrap()))
