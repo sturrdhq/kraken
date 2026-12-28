@@ -13,6 +13,7 @@ TYPES = '''struct Node { items: [int], kids: [Node] }
 struct Work { at: &mut Node }
 struct Deep { work: &mut Work }
 struct Look { at: &Node }
+struct Best { at: &Node, total: usize }
 struct Perhaps { found: &Node, at: (&mut Node)? }
 struct Both { all: &mut [&Node], at: &mut Node }
 enum Way {
@@ -53,6 +54,8 @@ WAYS = {
     'a struct, to read': ('let w = Work(at: &mut tree)', '&w.at.kids[0]'),
     'kept in a list': ('let q = &mut tree\nlet mut l: [&Node] = []\nkeep(&mut l, q)', 'l[0]'),
     'a result to read': ('let q = &mut tree', 'look(q)'),
+    'changed before': ('let q = &mut tree\nlet r = &mut q.kids\nr.push(Node(items: [4], kids: []))\nlet n = r.len()', '&mut r[n - 1]'),
+    'changed before, to read': ('let q = &mut tree\nlet r = &mut q.items\nr.push(4)\nlet n = r.len()\nq.items[n - 1] += 1', '&*q'),
 }
 QUICK = 4
 # The block has a value. BLOCK is what stands in it, with the pointer at its end.
@@ -91,6 +94,7 @@ LOOPS = {
 # The variable outside, what stands at the end of the block, and the pointer afterwards.
 PLACES = {
     'a variable': ('let mut v: &Node = &other', 'v = POINTER', ''),
+    'a new struct': ('let mut best = Best(at: &other, total: 0)', 'best = Best(at: POINTER, total: more.items.len())', 'let v = best.at'),
     'a field': ('let mut kept = Look(at: &other)', 'kept.at = POINTER', 'let v = kept.at'),
     'a list': ('let mut all: [&Node] = [&other]', 'all.push(POINTER)', 'let v = all[all.len() - 1]'),
 }
@@ -110,9 +114,10 @@ def programs(quick):
             yield from both(f'{way}, {form}', text.replace('BLOCK', f'{block}\n{pointer}'))
         for loop, text in LOOPS.items():
             for jump in ('break', 'continue') if 'JUMP' in text else ('',):
-                # Where the block can run again, a list or a field would still hold the first `&mut`.
+                # Where the block can run again, a list or a field would still hold the first `&mut`. The first two places
+                # get a whole new value instead.
                 again = jump == 'continue' or ' in a ' in loop
-                for place, (before, store, after) in list(PLACES.items())[:1 if again else None]:
+                for place, (before, store, after) in list(PLACES.items())[:2 if again else None]:
                     inside = block + '\n' + store.replace('POINTER', pointer)
                     yield from both(f'{way}, to {place}, {loop} {jump}', f'{before}\n{text.replace("BLOCK", inside).replace("JUMP", jump)}\n{after}')
 
