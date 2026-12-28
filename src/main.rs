@@ -23,6 +23,9 @@ mod json;
 mod kept_branches;
 mod lexer;
 mod libraries;
+#[cfg(test)]
+#[path = "../tests/common/limit.rs"]
+mod limit;
 mod lint;
 mod lock;
 mod lsp;

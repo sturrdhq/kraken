@@ -17201,6 +17201,7 @@ fn closure_key(f: &FnType) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::ast::Program;
+    use crate::limit::InTime;
     use crate::{checker, ir, lexer, parser};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17281,7 +17282,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        let out = cmd.output().expect("failed to execute native Kraken binary");
+        let out = cmd.output_in_time().expect("failed to execute native Kraken binary");
         let _ = fs::remove_file(&bin);
         out
     }
