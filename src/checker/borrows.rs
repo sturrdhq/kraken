@@ -202,8 +202,13 @@ impl<'a> FnChecker<'a> {
         if b.fields.is_empty() || !b.is_way_to_other_data() {
             return None;
         }
-        let ty = self.registry.types_at(self.ty_of_target(b), &b.fields).pop()?;
-        (!matches!(ty, Type::Unknown | Type::Error)).then_some(ty)
+        self.known_type_at(self.ty_of_target(b), &b.fields)
+    }
+
+    /// The type of the data at `path` in a value of type `whole`, if it is known.
+    pub(super) fn known_type_at(&self, whole: &Type, path: &[String]) -> Option<Type> {
+        let types = self.types_at(whole, path);
+        types.last().filter(|ty| !matches!(ty, Type::Unknown | Type::Error)).cloned()
     }
 
     /// True if each lock in the borrows of a value of type `held` comes with a borrow of data that isn't locked only. The same
@@ -281,7 +286,7 @@ impl<'a> FnChecker<'a> {
         }
         match b.path_in(ty) {
             [] => self.view_kept_in(std::slice::from_ref(ty), b),
-            path => self.view_kept_in(&self.registry.types_at(ty, path), b),
+            path => self.view_kept_in(&self.types_at(ty, path), b),
         }
     }
 
@@ -291,14 +296,14 @@ impl<'a> FnChecker<'a> {
         if self.stand_in_param(b.target).is_some() {
             return None;
         }
-        let types = self.borrow_types(b);
+        let data = self.data_at(b);
         let mut found = View::None;
         for holder in holders {
             for leaf in self.leaves_of(holder).iter().filter(|leaf| leaf.is_shared) {
                 // The data of a lock is behind the pointer that the lock is about. So a `&` to that data goes through it as
                 // well: `&w.items` through `w`.
-                let is_there = self.fits(*leaf, &types);
-                if self.goes_beyond(*leaf, &types) || is_there && !b.points_at_target() {
+                let is_there = self.fits(*leaf, &data);
+                if self.goes_beyond(*leaf, &data) || is_there && !b.points_at_target() {
                     return Some(View::Through);
                 }
                 if is_there {
@@ -333,7 +338,7 @@ impl<'a> FnChecker<'a> {
             target: self.new_values,
             fields: Vec::new(),
             deep: true,
-            flat: !self.registry.contains_borrow(&info.ty),
+            flat: !self.contains_borrow(&info.ty),
             from_mut_reborrow: false,
             through: false,
             several: false,
@@ -352,28 +357,6 @@ impl<'a> FnChecker<'a> {
         info.borrowed_vars.iter().map(|b| b.in_new(mutable, span)).chain([itself]).collect()
     }
 
-    /// The types of the data at a borrow.
-    pub(super) fn types_at_borrow(&self, b: &BorrowEntry) -> Vec<Type> {
-        match self.stand_in_param(b.target) {
-            // Any type can be further in, and `Unknown` fits everything.
-            Some(_) if hops(&b.fields) >= MAX_HOPS => vec![Type::Unknown],
-            Some(param) => self.registry.types_at(self.param_ty(param), &b.fields),
-            None => {
-                if let Some(field) = self.locked_field(b) {
-                    return vec![field];
-                }
-                let whole = self.ty_of_target(b);
-                let mut found = self.registry.types_at(whole, &b.fields);
-                if matches!(whole, Type::Ref { .. } | Type::StrView)
-                    || found.contains(&Type::Unknown)
-                {
-                    found.push(whole.clone());
-                }
-                found
-            }
-        }
-    }
-
     /// What a pointer kept in a `holder` has to keep locked at `b`: the data itself if it can point
     /// at it, or only a lock if it can point at something behind a `&mut` kept there.
     pub(super) fn borrow_or_lock(&self, holder: &Type, b: &BorrowEntry) -> Option<BorrowEntry> {
@@ -389,41 +372,6 @@ impl<'a> FnChecker<'a> {
             return Some(b.clone());
         }
         holders.iter().any(|holder| self.could_go_through(holder, b)).then(|| b.clone().lock_only())
-    }
-
-    /// True if a pointer kept in a `holder` could point at something behind a `&mut` in the data that `b`
-    /// describes.
-    pub(super) fn could_go_through(&self, holder: &Type, b: &BorrowEntry) -> bool {
-        let mut types = self.types_at_borrow(b);
-        while let Some(ty) = types.pop() {
-            if self.leads_into(holder, &ty) {
-                return true;
-            }
-            if let Type::Ref { inner, .. } = ty {
-                types.push(*inner);
-            }
-        }
-        false
-    }
-
-    /// True if a pointer kept in a `holder` could point at the data that `b` describes.
-    pub(super) fn could_hold(&self, holder: &Type, b: &BorrowEntry) -> bool {
-        if self.stand_in_param(b.target).is_some() {
-            let types = self.types_at_borrow(b);
-            return types.iter().any(|t| self.points_into(holder, t));
-        }
-        // `b` can also stand for the data behind this variable, if it is a pointer.
-        let field = self.locked_field(b);
-        let mut ty = field.as_ref().unwrap_or_else(|| self.ty_of_target(b));
-        loop {
-            if self.points_into(holder, ty) {
-                return true;
-            }
-            match ty {
-                Type::Ref { inner, .. } => ty = inner,
-                _ => return false,
-            }
-        }
     }
 
     /// Finds a borrow that would leave a variable's or a parameter's data pointing into itself, if
@@ -536,7 +484,7 @@ impl<'a> FnChecker<'a> {
             return;
         }
         let (name, ty, param_span) = &sig.params[target];
-        let stores = self.registry.stores_in(ty);
+        let stores = self.stores_in(ty);
         for b in borrows {
             let Some(source) = self.stand_in_param(b.target).filter(|source| !self.is_of_closure(*source)) else {
                 continue;
@@ -546,7 +494,7 @@ impl<'a> FnChecker<'a> {
                 || sig.store_sources(target).iter().any(|f| f.covers(source, &b.fields))
                 || !stores
                     .iter()
-                    .any(|u| self.registry.output_can_borrow_from(u, source_ty));
+                    .any(|u| self.output_can_borrow_from(u, source_ty));
             if !allowed {
                 let written = match (name.as_str(), sig.has_self && target == 0) {
                     (_, true) if matches!(ty, Type::Ref { .. }) => "&mut self".to_string(),
@@ -582,7 +530,7 @@ impl<'a> FnChecker<'a> {
             return;
         };
         let holders = match what {
-            Gives::Stored(param) => self.registry.stores_in(&sig.params[param].1),
+            Gives::Stored(param) => self.stores_in(&sig.params[param].1),
             _ => sig.type_of(what).cloned().into_iter().collect(),
         };
         let sources = sig.sources_of(what);
@@ -597,7 +545,7 @@ impl<'a> FnChecker<'a> {
             hops(&b.fields) == 0
                 && b.points_at_target()
                 && covering.peek().is_some()
-                && covering.all(|s| self.registry.is_taken_out(&sig, what, s))
+                && covering.all(|s| self.is_taken_out(&sig, what, s))
                 && holders.iter().any(|holder| self.could_hold(holder, b))
         };
         let Some(b) = borrows.iter().find(points_into) else {
@@ -623,7 +571,7 @@ impl<'a> FnChecker<'a> {
             note.push_str(&format!(" unless `from` names `{part}`"));
             let lends = |s: &&FromSource| {
                 let types = self.registry.types_at(&sig.params[s.param].1, &s.fields);
-                types.iter().any(|t| holders.iter().any(|holder| self.registry.output_can_borrow_from(holder, t)))
+                types.iter().any(|t| holders.iter().any(|holder| self.output_can_borrow_from(holder, t)))
             };
             let listed = sources.iter().filter(lends).map(|s| sig.source_name(s.param, &s.fields));
             let mut listed: Vec<String> = listed.filter(|s| *s != owner).collect();
@@ -658,7 +606,7 @@ impl<'a> FnChecker<'a> {
         let used: Vec<(usize, &BorrowEntry)> = borrows
             .iter()
             .filter_map(|b| Some((self.stand_in_param(b.target)?, b)))
-            .filter(|&(i, _)| self.registry.output_can_borrow_from(ty, &sig.params[i].1))
+            .filter(|&(i, _)| self.output_can_borrow_from(ty, &sig.params[i].1))
             .collect();
         let missing = |&&(i, b): &&(usize, &BorrowEntry)| {
             !allowed.iter().any(|f| f.covers(i, &b.fields))
@@ -1285,10 +1233,12 @@ impl<'a> FnChecker<'a> {
         if hops(&b.fields) >= MAX_HOPS {
             return Some(further);
         }
-        let holders = self.registry.types_at(self.param_ty(param), &b.fields);
-        let mut held = holders.iter().flat_map(|t| self.registry.direct_pointees(t));
-        let (first_mutable, _) = held.next()?;
-        further.mutable = b.mutable && (first_mutable || held.any(|(mutable, _)| mutable));
+        let holders = self.types_at(self.param_ty(param), &b.fields);
+        let held: Vec<_> = holders.iter().map(|t| self.direct_pointees(t)).collect();
+        if held.iter().all(|pointees| pointees.is_empty()) {
+            return None;
+        }
+        further.mutable = b.mutable && held.iter().any(|pointees| pointees.iter().any(|(mutable, _)| *mutable));
         further.fields.push(HOP.to_string());
         Some(further)
     }
@@ -1315,7 +1265,7 @@ impl<'a> FnChecker<'a> {
         let Some(place) = &info.place else {
             return;
         };
-        if info.ty.is_error() || !self.registry.contains_borrow(&info.ty) {
+        if info.ty.is_error() || !self.contains_borrow(&info.ty) {
             info.value_depth = 0;
             info.write_depth = usize::MAX;
             info.borrowed_vars.clear();
@@ -1648,7 +1598,7 @@ impl<'a> FnChecker<'a> {
     ) -> Diagnostic {
         let mut found = found;
         if let Some(target) = target {
-            let VarInfo { name, decl_span, .. } = &self.vars[target];
+            let VarInfo { name, decl_span, .. } = &*self.vars[target];
             found = found.with_label(*decl_span, format!("`{name}` outlives the borrowed value"));
             if let Some(source) = self.short_lived_source(&val.borrowed_vars, depth) {
                 found = found.with_label(self.vars[source].decl_span, format!("dropped before `{name}`"));
@@ -1675,7 +1625,7 @@ impl<'a> FnChecker<'a> {
     pub(super) fn can_copy_out(&self, ty: &Type) -> bool {
         match ty {
             Type::StrView => true,
-            Type::Ref { inner, .. } => self.registry.can_explicit_copy(inner) && !self.registry.contains_borrow(inner),
+            Type::Ref { inner, .. } => self.registry.can_explicit_copy(inner) && !self.contains_borrow(inner),
             _ => false,
         }
     }
@@ -1703,7 +1653,7 @@ impl<'a> FnChecker<'a> {
             let found = self.explain_short_life(found, target, min_write_depth, val);
             self.report(found);
         }
-        if val.ty.is_error() || !self.registry.contains_borrow(&val.ty) {
+        if val.ty.is_error() || !self.contains_borrow(&val.ty) {
             return;
         }
 
