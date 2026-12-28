@@ -139,6 +139,8 @@ USUAL = {
     "armfuzz": (SOME, 440, 0.2),
     "rustfuzz": (SOME, 25, 0.9),
     "canstore": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 1),
+    # In the long run, the compiler is too careful with some of the generated programs.
+    "movedpointer": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 0.8),
     "taskfuzz": (SOME, 30, 0.3),
     "heldfuzz": (SOME, 20, 0.5),
     # Most of its programs are wrong, and both compilers refuse them.
@@ -830,6 +832,11 @@ def main():
         (
             "canstore",
             [py, os.path.join(FUZZ_DIR, "canstore.py"), kraken, os.path.join(tmp, "canstore")],
+            lambda out: [],
+        ),
+        (
+            "movedpointer",
+            [py, os.path.join(FUZZ_DIR, "movedpointer.py"), kraken, os.path.join(tmp, "moved")] + ["--quick"] * args.quick,
             lambda out: [],
         ),
         (
