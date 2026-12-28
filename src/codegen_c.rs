@@ -11754,8 +11754,10 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     return _res;",
                 p(0)
             ),
-            "std/net::handles_of" => format!("    return kr_net_handles((int)v{}->f_fd);", p(0)),
-            "std/net::number_of" => format!("    return kr_net_share((int)v{}->f_fd);", p(0)),
+            "std/net::readers_of" => format!("    return kr_net_readers((int)v{}->f_fd);", p(0)),
+            "std/net::number_of" => format!("    return kr_net_reads_no_more(kr_net_share((int)v{}->f_fd));", p(0)),
+            "std/net::reads_no_more" => format!("    return kr_net_reads_no_more((int)v{}->f_fd);", p(0)),
+            "std/net::reads_again" => format!("    kr_net_reads_again((int)v{});", p(0)),
             "std/net::TcpStream.clone_handle" => format!(
                 "\
     {ret_ct} _out;

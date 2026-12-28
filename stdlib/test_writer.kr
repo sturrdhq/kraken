@@ -1,0 +1,346 @@
+import { Connection, ConnectionWriter, Request, Response, ServerConfig, ServerWith } from "http"
+import "std/exec"
+import "std/net"
+import { WakeReason } from "std/net"
+import "std/os"
+import "std/sync"
+import { Mutex, Sender } from "std/sync"
+
+/// Both ends of a new connection. Only one of them is a `Connection`.
+struct Ends {
+    conn: Connection
+    other: net.TcpStream
+}
+
+fn connect() -> Ends fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    let other = try net.TcpStream.connect("127.0.0.1", listener.port(), 5000)
+    return Ends(conn: Connection.new(try listener.accept(5000), []), other: other)
+}
+
+/// The next bytes that arrive, as a text.
+fn next(stream: &mut net.TcpStream) -> str {
+    let mut data: [u8] = []
+    let size = stream.read(&mut data, 100, 5000) else _ { return str("an error") }
+    return size == 0 ? str("the end") : str.from_utf8(&data) else str("no text")
+}
+
+fn next_of(conn: &mut Connection) -> str {
+    let mut data: [u8] = []
+    let size = conn.read(&mut data, 100, 5000) else _ { return str("the end") }
+    return size == 0 ? str("the end") : str.from_utf8(&data) else str("no text")
+}
+
+fn can_write(writer: &mut ConnectionWriter) -> bool {
+    writer.write_str("x", 100) else _ { return false }
+    return true
+}
+
+/// Writes again and again until that fails. Returns whether it did so within 5 seconds.
+fn hears_of_the_end(writer: &mut ConnectionWriter) -> bool {
+    for _ in 0..500 {
+        if !can_write(writer) { return true }
+        sync.sleep_ms(10)
+    }
+    return false
+}
+
+fn others_write_while_one_reads() fails str {
+    let mut ends = try connect()
+    let writer = ends.conn.writer()
+    let second = writer.clone_handle()
+    print(writer.peer_ip(), writer.peer_port() == ends.conn.peer_port())
+    let writing = sync.spawn(|| {
+        let mut writer = second
+        writer.write_all("one".bytes(), 5000) else _ { return false }
+        writer.write_parts("tw".bytes(), "o".bytes(), 100, 5000) else _ { return false }
+        return true
+    })
+    print(writing.wait())
+    let mut writer = writer
+    print(try writer.write_some("th".bytes(), "ree".bytes()))
+    try ends.other.write_str("an answer", 5000)
+    print(next_of(&mut ends.conn))
+    writer.close_now(0)
+    print(can_write(&mut writer))
+    try ends.conn.write_str(".", 5000)
+    ends.conn.close_now(0)
+    let mut data: [u8] = []
+    while (try ends.other.read(&mut data, 100, 5000)) > 0 {}
+    print(str.from_utf8(&data) else "no text")
+}
+
+/// The connection stays open for as long as somebody can write.
+fn it_can_outlive_the_reader() fails str {
+    let mut ends = try connect()
+    let mut writer = ends.conn.writer()
+    let mut second = writer.clone_handle()
+    ends.conn.close_now(0)
+    try writer.write_str("nobody reads", 5000)
+    print(next(&mut ends.other))
+    writer.close_now(0)
+    try second.write_str("but this comes", 5000)
+    print(next(&mut ends.other))
+    second.close_now(0)
+    print(next(&mut ends.other))
+
+    // The other side leaves, and something is there that nobody has read.
+    let mut ends = try connect()
+    let mut writer = ends.conn.writer()
+    ends.conn.close_now(0)
+    try ends.other.write_str("nobody reads this", 5000)
+    ends.other.close_now(0)
+    print(hears_of_the_end(&mut writer))
+}
+
+struct Woken { conn: Connection, reason: WakeReason }
+
+fn report(conn: Connection, to: Sender[Woken], reason: WakeReason) {
+    let _ = to.send(Woken(conn: conn, reason: reason))
+}
+
+/// Writers come and go, and the number of those who can read stays right. So with a second reader, what the first one
+/// doesn't read is still there.
+fn no_reader_is_forgotten() fails str {
+    let back = sync.channel[Woken](1)
+    for closes_with in 0..3 {
+        let mut ends = try connect()
+        let mut second = ends.conn.clone_handle()
+        let mut writers = [ends.conn.writer(), second.writer()]
+        writers.push(writers[1].clone_handle())
+        if closes_with == 0 { writers.clear() }
+        if closes_with == 1 { for i in 0..3 { writers[i].close_now(0) } }
+        ends.conn.park_with(5000, back.sender.clone_handle(), report)
+        try ends.other.write_str("hello", 5000)
+        let woken = back.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+        // It has read nothing, and goes.
+        let reason = woken.reason
+        let mut first = woken.conn
+        first.close_now(0)
+        print(reason, next_of(&mut second), second.wait(0))
+        // Now only this one can read.
+        try ends.other.write_str("again", 5000)
+        second.park_with(5000, back.sender.clone_handle(), report)
+        let mut woken = back.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+        print(woken.reason, next_of(&mut woken.conn), woken.conn.wait(0))
+    }
+}
+
+/// With a writer next to it, a connection still reads before the handler starts. Linux shows that: if a connection closes
+/// and there is something that nobody has read, the other side gets an error and not the end.
+fn a_writer_does_not_count_as_a_reader() fails str {
+    let mut ends = try connect()
+    let back = sync.channel[Woken](1)
+    let mut writer = ends.conn.writer()
+    ends.conn.park_with(5000, back.sender.clone_handle(), report)
+    try ends.other.write_str("hello", 5000)
+    let mut woken = back.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+    writer.close_now(0)
+    woken.conn.close_now(0)
+    print(next(&mut ends.other))
+}
+
+struct Rest { left: usize, done: Sender[usize] }
+
+/// Writes for as long as there is room, and parks for the rest.
+fn write_rest(writer: ConnectionWriter, rest: Rest, reason: WakeReason) {
+    let mut writer = writer
+    let mut rest = rest
+    if reason != WakeReason.Ready {
+        print("wrong:", reason)
+        return
+    }
+    let block = [120u8; 65536]
+    while rest.left > 0 {
+        let size = rest.left < block.len() ? rest.left : block.len()
+        let sent = writer.write_some(block[0..size], &[]) else err {
+            print("wrong:", err)
+            return
+        }
+        if sent == 0 {
+            writer.park_writing_with(5000, rest, write_rest)
+            return
+        }
+        rest.left -= sent
+    }
+    let _ = rest.done.send(rest.left)
+}
+
+fn it_waits_for_room_without_a_task() fails str {
+    let mut ends = try connect()
+    let done = sync.channel[usize](1)
+    let size: usize = 20000000
+    ends.conn.writer().park_writing_with(5000, Rest(left: size, done: done.sender), write_rest)
+    let mut got: usize = 0
+    while got < size {
+        let mut data: [u8] = []
+        let more = try ends.other.read(&mut data, 1000000, 5000)
+        if more == 0 { break }
+        got += more
+    }
+    print(got, done.receiver.recv_timeout(5000) else 1)
+    // The reader still has the connection.
+    try ends.other.write_str("thanks", 5000)
+    print(next_of(&mut ends.conn))
+
+    let mut closed = ends.conn.writer()
+    closed.close_now(0)
+    let reasons = sync.channel[str](1)
+    closed.park_writing_with(5000, reasons.sender, |_writer, to, reason| {
+        let _ = to.send(f"{reason}")
+    })
+    print(reasons.receiver.recv_timeout(5000) else "nothing")
+}
+
+fn it_can_end_it_for_all() fails str {
+    let ends = try connect()
+    let back = sync.channel[Woken](1)
+    let writer = ends.conn.writer()
+    let mut other_writer = ends.conn.writer()
+    ends.conn.park_with(-1, back.sender.clone_handle(), report)
+    writer.shutdown()
+    let mut woken = back.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+    print(woken.reason, next_of(&mut woken.conn), hears_of_the_end(&mut other_writer))
+
+    let mut ends = try connect()
+    let mut writer = ends.conn.writer()
+    try writer.write_str("the last word", 5000)
+    try writer.shutdown_write(5000)
+    print(next(&mut ends.other), next(&mut ends.other))
+    try ends.other.write_str("an answer", 5000)
+    print(next_of(&mut ends.conn))
+}
+
+/// What the pages share. The two lists keep a connection open, each with another kind of handle.
+struct App {
+    writers: Mutex[[ConnectionWriter]]
+    readers: Mutex[[Connection]]
+}
+
+/// Answers without a task, until the program should stop.
+fn answer(conn: Connection, reason: WakeReason) {
+    let mut conn = conn
+    if reason == WakeReason.Stopped {
+        conn.write_str("bye", 1000) else _ { return }
+        return
+    }
+    let mut data: [u8] = []
+    let size = conn.read(&mut data, 100, 0) else _ { return }
+    if size == 0 { return }
+    conn.write_all(&data, 5000) else _ { return }
+    conn.park(-1, answer)
+}
+
+fn with_a_writer(app: &App, _request: &Request) -> Response {
+    let writers = app.writers.clone_handle()
+    return Response.take_over("echo", |conn| {
+        writers.update_with(conn.writer(), |all, one| all.push(one))
+        conn.park(-1, answer)
+    })
+}
+
+fn with_a_reader(app: &App, _request: &Request) -> Response {
+    let readers = app.readers.clone_handle()
+    return Response.take_over("echo", |conn| {
+        readers.update_with(conn.clone_handle(), |all, one| all.push(one))
+        conn.park(-1, answer)
+    })
+}
+
+/// Asks for a connection, and waits for the first answer on it.
+fn enter(port: u16, path: &str) -> net.TcpStream fails str {
+    let mut stream = try net.TcpStream.connect("127.0.0.1", port, 5000)
+    let head = "connection: upgrade\r\nupgrade: echo"
+    try stream.write_str(&f"GET {path} HTTP/1.1\r\nhost: a\r\n{head}\r\n\r\nhello", 5000)
+    let mut text = str("")
+    while !text.ends_with("\r\n\r\nhello") {
+        if text.ends_with("the end") || text.ends_with("an error") { fail text }
+        text.push_str(&next(&mut stream))
+    }
+    return stream
+}
+
+/// Another task sends something, before the server stops and after it.
+fn send_all(app: &App, text: &str) {
+    app.writers.update(|all| {
+        for i in 0..all.len() { all[i].write_str(text, 5000) else _ { continue } }
+    })
+    app.readers.update(|all| {
+        for i in 0..all.len() { all[i].write_str(text, 5000) else _ { continue } }
+    })
+}
+
+fn visit(port: u16, app: &App, path: &str) -> [str] fails str {
+    let mut visitor = try enter(port, path)
+    send_all(app, "news")
+    let mut texts = [next(&mut visitor)]
+    try net.stop()
+    texts.push(next(&mut visitor))
+    send_all(app, "one more")
+    texts.push(next(&mut visitor))
+    app.writers.update(|all| all.clear())
+    app.readers.update(|all| all.clear())
+    texts.push(next(&mut visitor))
+    return texts
+}
+
+/// The server stops while somebody else still has a handle. It is the same for both kinds.
+fn a_server_stops(path: &str) fails str {
+    let app = App(writers: sync.mutex([]), readers: sync.mutex([]))
+    let mine = App(writers: app.writers.clone_handle(), readers: app.readers.clone_handle())
+    let mut config = ServerConfig.standard()
+    config.shutdown_timeout_ms = 5000
+    let mut server = ServerWith.with_config(app, config)
+    try server.get("/writer", with_a_writer)
+    try server.get("/reader", with_a_reader)
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    let port = listener.port()
+    let path = str(path)
+    let visiting = sync.spawn(|| visit(port, &mine, &path) else err { return [err] })
+    try server.listen_on(listener)
+    print(visiting.wait())
+}
+
+fn main() fails str {
+    let args = os.args()
+    if args.len() > 1 {
+        try a_server_stops(&args[1])
+        return
+    }
+    try others_write_while_one_reads()
+    try it_can_outlive_the_reader()
+    try no_reader_is_forgotten()
+    try a_writer_does_not_count_as_a_reader()
+    try it_waits_for_room_without_a_task()
+    try it_can_end_it_for_all()
+    for path in ["/writer", "/reader"] {
+        let out = try exec.run(&args[0], &[path], 60000)
+        print(f"{path} {out.stdout.trim()} exit {out.code}{out.stderr}")
+    }
+}
+
+//> 127.0.0.1 true
+//> true
+//> 5
+//> an answer
+//> false
+//> onetwothree.
+//> nobody reads
+//> but this comes
+//> the end
+//> true
+//> Ready hello TimedOut
+//> Ready again TimedOut
+//> Ready hello TimedOut
+//> Ready again TimedOut
+//> Ready hello TimedOut
+//> Ready again TimedOut
+//> the end
+//> 20000000 0
+//> thanks
+//> Closed
+//> Ready the end true
+//> the last word the end
+//> an answer
+//> /writer ["news", "bye", "one more", "the end"] exit 0
+//> /reader ["news", "bye", "one more", "the end"] exit 0

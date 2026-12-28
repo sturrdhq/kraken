@@ -1,6 +1,15 @@
 import "std/clock"
 import "std/net"
-import { WakeReason, handles_of, number_of, park_to_try, read_now, stream_of } from "std/net"
+import {
+    WakeReason,
+    number_of,
+    park_to_try,
+    read_now,
+    readers_of,
+    reads_again,
+    reads_no_more,
+    stream_of,
+} from "std/net"
 import "std/sync"
 import { Mutex, Shared } from "std/sync"
 
@@ -140,10 +149,26 @@ pub struct Connection {
         try self.stream.shutdown_write()
     }
 
-    /// Returns another handle for the same connection, so that one task can read while others write. Two that write at
-    /// once wait for each other. The connection stays open until the last handle is gone.
+    /// Returns a handle for the same connection that can only write, for all tasks that send something while this one
+    /// reads. It is what most programs need, see `ConnectionWriter`.
+    pub fn writer(&self) -> ConnectionWriter {
+        let place = if let place = &self.common.place { place.clone_handle() } else { none }
+        let conn = Connection(
+            stream: self.stream.clone_handle(),
+            common: Common(early: none, place: place),
+            is_closed: self.is_closed,
+        )
+        return ConnectionWriter(
+            reads_not: ReadsNot(number: reads_no_more(&conn.stream)),
+            conn: conn,
+        )
+    }
+
+    /// Returns another handle for the same connection that can do the same as this one, also read. If the other task only
+    /// writes, use `writer` instead: then `park` wakes up faster, and nobody can take bytes from the reader by mistake.
     ///
-    /// Only one of them should read, because whoever reads first gets the next bytes, also those that arrived early.
+    /// Two that write at once wait for each other. The connection stays open until the last handle is gone. Only one of
+    /// them should read, because whoever reads first gets the next bytes, also those that arrived early.
     pub fn clone_handle(&self) -> Connection {
         let early = if let early = &self.common.early { early.clone_handle() } else { none }
         let place = if let place = &self.common.place { place.clone_handle() } else { none }
@@ -181,8 +206,8 @@ pub struct Connection {
     /// Pass a negative `timeout_ms` for no limit.
     ///
     /// If `read` hasn't given all bytes that arrived early, the handler starts at once. With `Closed`, the handler runs
-    /// too, for what it has to clean up. If there is no other handle, up to 16 KB can have been read when the handler
-    /// starts, and `read` gives them first.
+    /// too, for what it has to clean up. If there is no other handle that can read, up to 16 KB can have been read when
+    /// the handler starts, and `read` gives them first. That is faster, so for tasks that only write, use `writer`.
     ///
     /// Before a handler parks again, it can go on for as long as `conn.wait(0) == WakeReason.Ready`. Then what has
     /// arrived in the meantime needs no new task.
@@ -204,9 +229,8 @@ pub struct Connection {
             state: state,
             handler: handler,
         )
-        // Who reads first gets the bytes. So if there are other handles, nobody may read before the handler does.
-        let own = parked.common.place.is_some() ? 2 : 1
-        if handles_of(&self.stream) > own {
+        // Who reads first gets the bytes. So if somebody else can read, nothing may be read before the handler starts.
+        if readers_of(&self.stream) > 1 {
             self.stream.park_with(timeout_ms, parked, wake[A])
         } else {
             park_to_try(self.stream, timeout_ms, parked, wake_to_read[A])
@@ -235,6 +259,110 @@ impl Debug for Connection {
     fn string(&self) -> str { return f"Connection({self.peer_ip()}, port {self.peer_port()})" }
 }
 
+/// A handle of a `Connection` that can only write, from `Connection.writer`. One task reads, and others send whenever they
+/// have something:
+///
+/// ```kraken
+/// let writer = conn.writer()
+/// sync.spawn(|| send_news(writer))
+/// ```
+///
+/// Two that write at once wait for each other. The connection stays open until all handles are gone, also those that only
+/// write. So a writer can go on after the reader has ended, and nobody reads what the other side still sends. `write_all`
+/// fails as soon as the system knows that the other side has left. Often that is only the second time.
+pub struct ConnectionWriter {
+    // This has to end before `conn`, see `net.reads_no_more`. Fields end in this order.
+    reads_not: ReadsNot?
+    conn: Connection
+
+    /// See `Connection.peer_ip`.
+    pub fn peer_ip(&self) -> &str { return self.conn.peer_ip() }
+
+    /// The port of the other side.
+    pub fn peer_port(&self) -> u16 { return self.conn.peer_port() }
+
+    /// Writes all of `data` within `timeout_ms` (negative for no limit). See `Connection.write_all`.
+    pub fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str {
+        try self.conn.write_all(data, timeout_ms)
+    }
+
+    /// Writes all of `text` within `timeout_ms`. See `Connection.write_all`.
+    pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {
+        try self.conn.write_str(text, timeout_ms)
+    }
+
+    /// Writes `first` and then `rest`. See `Connection.write_parts`.
+    pub fn write_parts(
+        &mut self,
+        first: &[u8],
+        rest: &[u8],
+        part: usize,
+        timeout_ms: int,
+    ) fails str {
+        try self.conn.write_parts(first, rest, part, timeout_ms)
+    }
+
+    /// Writes as much of both as there is room for, and never waits. See `Connection.write_some`.
+    pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
+        return try self.conn.write_some(first, rest)
+    }
+
+    /// Says that no more will be written, by none of the handles. See `Connection.shutdown_write`.
+    pub fn shutdown_write(&mut self, timeout_ms: int) fails str {
+        try self.conn.shutdown_write(timeout_ms)
+    }
+
+    /// Returns one more handle that can only write.
+    pub fn clone_handle(&self) -> ConnectionWriter { return self.conn.writer() }
+
+    /// Ends the connection at once for all handles, also for the one that reads. See `Connection.shutdown`.
+    pub fn shutdown(&self) { self.conn.shutdown() }
+
+    /// Gives back this handle now. See `Connection.close_now`.
+    pub fn close_now(&mut self, timeout_ms: int) {
+        self.reads_not = none
+        self.conn.close_now(timeout_ms)
+    }
+
+    /// Lets this handle wait without a task until there is room to write. Then `handler(writer, state, reason)` runs
+    /// exactly once in a new task. See `Connection.park_writing_with`.
+    pub fn park_writing_with[A](
+        self,
+        timeout_ms: int,
+        state: A,
+        handler: fn(ConnectionWriter, A, WakeReason),
+    ) {
+        let parked = ParkedWriter(reads_not: self.reads_not, state: state, handler: handler)
+        self.conn.park_writing_with(timeout_ms, parked, wake_writer[A])
+    }
+}
+
+impl Debug for ConnectionWriter {
+    fn string(&self) -> str {
+        return f"ConnectionWriter({self.peer_ip()}, port {self.peer_port()})"
+    }
+}
+
+struct ReadsNot {
+    number: int
+
+    auto fn close(self) { reads_again(self.number) }
+}
+
+struct ParkedWriter[A] {
+    reads_not: ReadsNot?
+    state: A
+    handler: fn(ConnectionWriter, A, WakeReason)
+}
+
+fn wake_writer[A](conn: Connection, parked: ParkedWriter[A], reason: WakeReason) {
+    (parked.handler)(
+        ConnectionWriter(reads_not: parked.reads_not, conn: conn),
+        parked.state,
+        reason,
+    )
+}
+
 // The most that `net.TcpStream.read` gives at once.
 const FIRST_BYTES: usize = 16384
 // 31 years. A longer limit is as good as none, and in nanoseconds it wouldn't fit into an `int`.
@@ -254,7 +382,7 @@ struct Common {
 /// A place among the connections that can be taken over. It goes back when the last handle is gone.
 struct TakenPlace {
     waiting: Mutex[Waiting]
-    // One more handle, so that the connection is still open then. See `net.number_of`.
+    // One more handle that doesn't read, so that the connection is still open then. See `net.number_of`.
     number: int
 
     /// If the server closed the connection while there is something that nobody has read, the system would take the end

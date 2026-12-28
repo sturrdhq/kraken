@@ -314,6 +314,7 @@ KR_UNUSED static int kr_net_again(int fd, short events, int64_t limit, bool stop
 
 typedef struct KrNetShared {
     atomic_int handles;
+    atomic_int readers; /* those of them that can read, or a few more for a moment, but never less */
     KrLock turn; /* for writing. One text has to end before the next one starts */
     int failed;  /* why writing does not work any more, or 0. For the one who has the turn */
 } KrNetShared;
@@ -323,10 +324,23 @@ KR_UNUSED static KrNetShared* kr_net_shared(int fd) {
     return f == NULL ? NULL : (KrNetShared*)atomic_load_explicit(&f->shared, memory_order_acquire);
 }
 
-/* How many handles there are. If there is only one, nobody but its owner can make another. */
-KR_UNUSED static int kr_net_handles(int fd) {
+/* How many handles can read. If this is the only one, nobody but its owner can make another. */
+KR_UNUSED static int kr_net_readers(int fd) {
     KrNetShared* s = kr_net_shared(fd);
-    return s == NULL ? 1 : atomic_load(&s->handles);
+    return s == NULL ? 1 : atomic_load(&s->readers);
+}
+
+/* A handle that has been made with `kr_net_share` only writes from now on. Before it is given back, it has to count as
+ * a reader again, because `kr_net_let_go` takes one away. */
+KR_UNUSED static int kr_net_reads_no_more(int fd) {
+    KrNetShared* s = kr_net_shared(fd);
+    if (s != NULL) atomic_fetch_sub(&s->readers, 1);
+    return fd;
+}
+
+KR_UNUSED static void kr_net_reads_again(int fd) {
+    KrNetShared* s = kr_net_shared(fd);
+    if (s != NULL) atomic_fetch_add(&s->readers, 1);
 }
 
 /* Returns the number for another handle, which ends with `kr_net_close` or `kr_net_finish` too. That is -1, as for a
@@ -342,12 +356,15 @@ KR_UNUSED static int kr_net_share(int fd) {
             s = (KrNetShared*)kr_xmalloc(sizeof(KrNetShared));
             memset(s, 0, sizeof(*s));
             atomic_init(&s->handles, 1);
+            atomic_init(&s->readers, 1);
             kr_mutex_start(&s->turn.lock);
             atomic_store_explicit(&f->shared, s, memory_order_release);
         }
         kr_sys_unlock(&f->lock);
     }
-    atomic_fetch_add_explicit(&s->handles, 1, memory_order_relaxed); /* the caller has one, so it can't go away */
+    /* The caller has a handle, so it can't go away. */
+    atomic_fetch_add(&s->readers, 1);
+    atomic_fetch_add_explicit(&s->handles, 1, memory_order_relaxed);
     return fd;
 }
 
@@ -355,6 +372,7 @@ KR_UNUSED static int kr_net_share(int fd) {
 KR_UNUSED static bool kr_net_let_go(int* fd) {
     KrNetShared* s = kr_net_shared(*fd);
     if (s == NULL) return false;
+    atomic_fetch_sub(&s->readers, 1);
     if (atomic_fetch_sub(&s->handles, 1) > 1) {
         *fd = -1;
         return true;
