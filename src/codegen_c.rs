@@ -7183,11 +7183,13 @@ impl<'a> CGenerator<'a> {
                         None => break,
                     }
                 }
-                let can_end = match &insts[last] {
-                    IrInst::CopyLocal { .. } | IrInst::StorePlace { .. } | IrInst::LoadPlace { .. } => true,
-                    IrInst::Call { callee: IrCallee::Function(_), .. } => true,
-                    _ => false,
-                };
+                let can_end = matches!(
+                    &insts[last],
+                    IrInst::CopyLocal { .. }
+                        | IrInst::StorePlace { .. }
+                        | IrInst::LoadPlace { .. }
+                        | IrInst::Call { callee: IrCallee::Function(_), .. }
+                );
                 if !can_end {
                     continue;
                 }
