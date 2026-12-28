@@ -25,14 +25,14 @@ fn repeated(piece: &str, times: int) -> str {
 
 fn how_many(text: &str, piece: &str) -> usize { return text.split(piece).len() - 1 }
 
-/// Puts a piece at each place of a text with 40 letters. The search for special characters looks at 16 at once, so
-/// it could miss one at the edge of those.
+/// Puts a piece at each place of a text with 140 letters. The search for special characters looks at 8, 16 or 64 at
+/// once, so it could miss one at the edge of those.
 fn at_each_place(piece: &str, shown: &str, escaped: &str) {
     let mut wrong = 0
-    for place in 0..41 {
+    for place in 0..141 {
         for letter in ["a", "é", "日"] {
             let before = repeated(letter, place)
-            let after = repeated("b", 40 - place)
+            let after = repeated("b", 140 - place)
             let text = f"{before}{piece}{after}"
             if render(&text).html != f"<p>{before}{shown}{after}</p>\n" { wrong += 1 }
             if escape_html(&text) != f"{before}{escaped}{after}" { wrong += 1 }
