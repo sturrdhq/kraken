@@ -45,6 +45,7 @@ pub struct Call {
     // The first thing that is wrong with it.
     wrong: str?
 
+    /// A call with any method. The functions below are shorter for the usual ones.
     pub fn new(method: Method, address: &str) -> Call {
         let place = Address.parse(address, false) else err {
             let mut call = Call.to(method, Address.nowhere())
@@ -71,16 +72,22 @@ pub struct Call {
         )
     }
 
+    /// Asks for what is at this address.
     pub fn get(address: &str) -> Call { return Call.new(Method.Get, address) }
 
+    /// Asks only for the status and the headers, without the body.
     pub fn head(address: &str) -> Call { return Call.new(Method.Head, address) }
 
+    /// Sends something to this address, such as a form or a question. Set it with `json`, `form` or `body`.
     pub fn post(address: &str) -> Call { return Call.new(Method.Post, address) }
 
+    /// Puts something at this address, and replaces what is there.
     pub fn put(address: &str) -> Call { return Call.new(Method.Put, address) }
 
+    /// Changes a part of what is at this address.
     pub fn patch(address: &str) -> Call { return Call.new(Method.Patch, address) }
 
+    /// Deletes what is at this address.
     pub fn delete(address: &str) -> Call { return Call.new(Method.Delete, address) }
 
     /// Adds one part to the path: `.part("a/b")` adds `/a%2Fb`. Use it for every value that isn't your own, such as a
@@ -521,8 +528,6 @@ enum Wire {
 
     /// Whether the connection is still open, and nothing has arrived that nobody has asked for.
     fn is_quiet(&self) -> bool {
-        // Then waiting ends at once, and says nothing about the connection.
-        if net.stopping() { return false }
         when self {
             Plain(stream) { stream.wait(0) else _ { return true } }
             Safe(stream) { stream.wait(0) else _ { return true } }
@@ -570,7 +575,9 @@ fn left_ms(ends_at: int) -> int {
 pub struct Answer {
     /// The number, such as 200. Some services have numbers of their own, such as 529.
     pub status: int
+    /// The headers that the server has sent.
     pub headers: Headers
+    /// The body as bytes. See `text` and `json`.
     pub body: [u8]
     /// Where it came from, after all redirects.
     pub address: str
@@ -591,7 +598,9 @@ pub struct Answer {
 pub enum CallError {
     /// Something is wrong with the call itself, such as a line end in a header.
     WrongCall(reason: str)
+    /// There is no server with this name, or the name can't be looked up.
     NoSuchHost(host: str)
+    /// The server can't be reached, for example because nothing listens there.
     NotConnected(host: str, reason: str)
     /// The certificate of the server isn't good.
     NotTrusted(host: str, reason: str)
