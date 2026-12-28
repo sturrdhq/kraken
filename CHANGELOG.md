@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Faster
+
+- **The first build of a program with 60 functions or more is shorter**: Kraken only compiles the copies, comparisons and drops of types that the program needs, and the program's files no longer wait until SQLite and the runtime are compiled.
+
 ## 0.5.0
 
 Programs can call web services, a page can send news to its visitors bit by bit, and files can stay open for writing. Three changes break programs.
@@ -121,7 +125,6 @@ Repairs, two of them for security. A long text prints faster, and `print` loses 
 - If a value crashes while `print` shows it, such as the last one of a list, everything before it is printed now, and then a line break. Before, up to 4 KB were missing, and with a short list the whole line.
 - If a program closes a `TcpStream` while something from the other side is still unread, the other side now gets everything that was written before. Until now, a part of it could be lost. The web server of `std/http` already did this right.
 - If a TLS connection fails, or the program closes it while something is still unread, the other side is told that it has ended. Before, a Mac at the other end could miss that and go on waiting until its own time limit.
-- **The first build of a program with 60 functions or more is shorter**: Kraken only compiles the copies, comparisons and drops of types that the program needs, and the program's files no longer wait until SQLite is compiled.
 
 ## 0.4.1
 
