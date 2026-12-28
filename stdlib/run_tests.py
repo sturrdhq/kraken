@@ -4270,8 +4270,10 @@ def build_checked(kraken, folder, out):
 
 def tidy(kraken, command):
     code, out, err = run([kraken, *command, HERE])
+    # The files here still say `clone_handle`, until all of them change to `share` at once.
+    tips = [tip for tip in (out + err).split("\n\n") if "rule: old-name" not in tip]
     # `kraken lint` also ends with 0 when it only has warnings.
-    return None if code == 0 and "warning" not in out + err else out + err
+    return None if code == 0 and "warning:" not in "\n\n".join(tips) else out + err
 
 
 LIBRARIES = threading.Lock()

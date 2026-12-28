@@ -155,7 +155,7 @@ fn it_has_the_first_bytes() fails str {
     try ends.other.write_str("abcde", 5000)
     let mut woken = back.receiver.recv() else { fail str("nothing came back") }
     print(woken.reason, next(&mut woken.conn, 2), woken.conn.wait(0))
-    let mut second = woken.conn.clone_handle()
+    let mut second = woken.conn.share()
     print(next(&mut second, 1), next(&mut woken.conn, 1), second.wait(0))
     woken.conn.park_with(5000, back.sender.clone_handle(), give_back)
     let mut woken = back.receiver.recv() else { fail str("nothing came back") }
@@ -262,7 +262,7 @@ fn two_can_read_at_once() fails str {
     let mut wrong = 0
     for i in 0..100 {
         let mut ends = try connect("")
-        let mut reader = ends.conn.clone_handle()
+        let mut reader = ends.conn.share()
         let has_limit = i % 2 == 0
         ends.conn.park_with(has_limit ? 5 : -1, back.sender.clone_handle(), give_back)
         try ends.other.write_str("one", 5000)
