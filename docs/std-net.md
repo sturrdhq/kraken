@@ -141,6 +141,7 @@ Everything in `std/net`:
 | [`stop_on_signals`](#stop_on_signals) | Installs SIGTERM/SIGINT handlers that wake `TcpListener.accept`, `UnixListener.accept`, `wait`, `UdpSocket.recv_from_or_stop`, and parked connections with a stop event. |
 | [`stop`](#stop) | Signals all waiting `TcpListener.accept`, `UnixListener.accept`, `wait`, `UdpSocket.recv_from_or_stop`, and parked connections in this process to stop. |
 | [`stopping`](#stopping) | Returns `true` if a graceful stop has been requested. |
+| [`stopping_ms`](#stopping_ms) | How many milliseconds ago a graceful stop was requested, or `none` as long as `stopping()` is `false`. |
 | [`TcpListener`](#tcplistener) | A listening TCP socket. |
 | [`WakeReason`](#wakereason) | Why a parked connection resumed. |
 | [`TcpStream`](#tcpstream) | A connected TCP stream. |
@@ -177,6 +178,16 @@ fn stopping() -> bool
 ```
 
 Returns `true` if a graceful stop has been requested.
+
+### stopping_ms
+
+```api
+fn stopping_ms() -> int?
+```
+
+How many milliseconds ago a graceful stop was requested, or `none` as long as `stopping()` is `false`.
+Only the first request counts, also if others follow. A task that hears of the stop late can use this
+to count its time limit from the stop itself.
 
 ## TcpListener
 
