@@ -39,6 +39,8 @@ enum AnswerStage {
 /// three things that real servers do it isn't: a line before the body can end with `\n` alone, the same length can
 /// come twice, and a header can have other bytes than UTF-8.
 struct AnswerReader {
+    // Whether anything has been read for it.
+    has_read: bool
     input: [u8]
     // Where the next line or part of the body starts in `input`, and how many bytes of an incomplete line have been
     // checked already.
@@ -70,6 +72,7 @@ struct AnswerReader {
 
     fn new(is_head: bool, wants_switch: bool, most: usize) -> AnswerReader {
         return AnswerReader(
+            has_read: false,
             input: [],
             at: 0,
             checked: 0,
