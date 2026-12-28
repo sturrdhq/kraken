@@ -2,10 +2,12 @@
 pub struct Event {
     /// `message`, if the server has given it no name.
     pub name: str
+    /// The text. If it has several lines, there is a `\n` between them.
     pub data: str
     /// The last id that the server has sent, also with an event before this one. It can be empty.
     pub id: str
 
+    /// Makes an event with this text, the name `message` and no id.
     pub fn new(data: &str) -> Event {
         return Event(name: str("message"), data: str(data), id: str(""))
     }
