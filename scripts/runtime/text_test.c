@@ -578,7 +578,7 @@ static void html_by(const uint8_t* p, size_t len, size_t before, size_t room, bo
     for (size_t i = 0; i < before; i++) b.ptr[i] = want[i] = (uint8_t)('a' + i % 26u);
     b.len = before;
     size_t n = before + simple_html(want + before, p, len);
-    if (old) kr_text_add_replaced_simple(&b, (KrStrView){p, len}, kr_text_not_in_html, kr_text_in_html);
+    if (old) kr_text_change_simple(&b, (KrStrView){p, len}, kr_text_not_in_html, kr_text_in_html);
     else kr_text_add_html(&b, (KrStrView){p, len});
     CHECK(b.len == n && b.len <= b.cap, "as long as it has to be");
     CHECK(n == 0 || memcmp(b.ptr, want, n) == 0, "the text for HTML, behind what was there");
