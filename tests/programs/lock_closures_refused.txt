@@ -641,7 +641,7 @@ fn main() {
     m.update(|n| { if *n == 1 { fail "one" } })
 }
 //> unhandled error from `update`
-//> handle the error with `else err { ... }`, or write `else _ {}` if it doesn't matter
+//> say what happens if it fails:
 
 === no_error_to_handle
 import "std/sync"

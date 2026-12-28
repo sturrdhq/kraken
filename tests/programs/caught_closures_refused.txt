@@ -78,7 +78,7 @@ fn main() {
     sync.catch_panic(|| try save())
 }
 //> unhandled error from `std/sync.catch_panic`
-//> handle the error with `else err { ... }`
+//> say what happens if it fails:
 
 === field_of_closer
 import "std/sync"
@@ -551,4 +551,4 @@ fn check(n: int) fails str {
 
 fn main() { print(sync.catch_panic(check, 1)) }
 //> unhandled error from `std/sync.catch_panic`
-//> handle the error with `else err { ... }`
+//> say what happens if it fails:
