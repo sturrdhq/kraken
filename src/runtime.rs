@@ -1721,6 +1721,167 @@ static inline size_t kr_ascii_until(const uint8_t* p, size_t i, size_t len) {
     return i;
 }
 
+/* How many bytes the character at `i` has, where a byte that isn't ASCII is. 0 if it isn't valid UTF-8. */
+static inline size_t kr_utf8_size(const uint8_t* p, size_t i, size_t len) {
+    uint8_t b = p[i];
+    if (b >= 0xC2u && b <= 0xDFu) return len - i >= 2 && (p[i + 1] & 0xC0u) == 0x80u ? 2 : 0;
+    /* The second byte has a smaller range after some first bytes. That rules
+     * out codes that are too long, surrogates, and codes above 10FFFF. */
+    size_t extra;
+    uint8_t low = 0x80u;
+    uint8_t high = 0xBFu;
+    if (b >= 0xE0u && b <= 0xEFu) {
+        extra = 2;
+        if (b == 0xE0u) low = 0xA0u;
+        if (b == 0xEDu) high = 0x9Fu;
+    } else if (b >= 0xF0u && b <= 0xF4u) {
+        extra = 3;
+        if (b == 0xF0u) low = 0x90u;
+        if (b == 0xF4u) high = 0x8Fu;
+    } else {
+        return 0;
+    }
+    if (len - i <= extra) return 0;
+    if (p[i + 1] < low || p[i + 1] > high) return 0;
+    for (size_t k = 2; k <= extra; k++) {
+        if ((p[i + k] & 0xC0u) != 0x80u) return 0;
+    }
+    return extra + 1u;
+}
+
+/* ---- The check for UTF-8, 16 bytes at a time ----
+ *
+ * This is the way of John Keiser and Daniel Lemire ("Validating UTF-8 in less than one instruction per byte", 2020). Each byte
+ * is looked at together with the one before it: three tables, for the two halves of the first byte and the upper half of the
+ * second one, say which mistakes are possible. A mistake that is possible in all three is one. The third and fourth byte of a
+ * character are the only ones that follow another byte of that kind, so there the bit for that has to be set. */
+#if defined(__aarch64__) || defined(__x86_64__)
+#define KR_UTF8_FAST 1
+typedef uint8_t KrBytes16 __attribute__((vector_size(16)));
+
+#if defined(__aarch64__)
+#define KR_UTF8_CODE KR_UNUSED
+
+static inline bool kr_utf8_can(void) { return true; }
+
+KR_UTF8_CODE static inline KrBytes16 kr_utf8_pick(KrBytes16 table, KrBytes16 at) {
+    KrBytes16 out;
+    __asm__("tbl %0.16b, {%1.16b}, %2.16b" : "=w"(out) : "w"(table), "w"(at));
+    return out;
+}
+#else
+#include <cpuid.h>
+#define KR_UTF8_CODE KR_UNUSED __attribute__((target("ssse3")))
+typedef char KrChars16 __attribute__((vector_size(16)));
+
+/* Nearly every x86-64 processor since 2006 has the instruction for the tables. */
+static inline bool kr_utf8_can(void) {
+    static int can; /* 0 until somebody has looked, then 1 for no and 2 for yes */
+    int known = __atomic_load_n(&can, __ATOMIC_RELAXED);
+    if (KR_UNLIKELY(known == 0)) {
+        unsigned a, b, c, d;
+        known = __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSSE3) != 0 ? 2 : 1;
+        __atomic_store_n(&can, known, __ATOMIC_RELAXED);
+    }
+    return known == 2;
+}
+
+KR_UTF8_CODE static inline KrBytes16 kr_utf8_pick(KrBytes16 table, KrBytes16 at) {
+    return (KrBytes16)__builtin_ia32_pshufb128((KrChars16)table, (KrChars16)at);
+}
+#endif
+
+KR_UTF8_CODE static inline KrBytes16 kr_utf8_load(const uint8_t* p) {
+    KrBytes16 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+/* Whether one of the bits is set that `bits` has in each byte. */
+KR_UTF8_CODE static inline bool kr_utf8_any(KrBytes16 v, uint64_t bits) {
+    uint64_t w[2];
+    memcpy(w, &v, sizeof(w));
+    return ((w[0] | w[1]) & bits) != 0;
+}
+
+/* Not 0 where a byte of `now` doesn't fit to the ones before it. `before` has the 16 bytes in front of `now`. */
+KR_UTF8_CODE static inline KrBytes16 kr_utf8_mistakes(KrBytes16 before, KrBytes16 now) {
+    enum {
+        CUT = 1,        /* a first byte, and no other one after it */
+        ALONE = 2,      /* an ASCII byte, and one of the others after it */
+        LONG_3 = 4,     /* E0 80..9F */
+        HIGH = 8,       /* F4 90..BF, F5..FF 90..BF */
+        SURROGATE = 16, /* ED A0..BF */
+        LONG_2 = 32,    /* C0, C1 */
+        LONG_4 = 64,    /* F0 80..8F, and F5..FF 80..8F */
+        TWICE = 128,    /* two of the others in a row, which is right for the third and fourth byte */
+        ANY = CUT | ALONE | TWICE,
+        OVER = ANY | HIGH | LONG_4
+    };
+    const KrBytes16 first_high = {ALONE, ALONE, ALONE, ALONE, ALONE, ALONE, ALONE, ALONE, TWICE, TWICE, TWICE, TWICE,
+                                  CUT | LONG_2, CUT, CUT | LONG_3 | SURROGATE, CUT | HIGH | LONG_4};
+    const KrBytes16 first_low = {ANY | LONG_2 | LONG_3 | LONG_4, ANY | LONG_2, ANY, ANY, ANY | HIGH, OVER, OVER, OVER,
+                                 OVER, OVER, OVER, OVER, OVER, OVER | SURROGATE, OVER, OVER};
+    const KrBytes16 second_high = {CUT, CUT, CUT, CUT, CUT, CUT, CUT, CUT, ALONE | TWICE | LONG_2 | LONG_3 | LONG_4,
+                                   ALONE | TWICE | LONG_2 | LONG_3 | HIGH, ALONE | TWICE | LONG_2 | SURROGATE | HIGH,
+                                   ALONE | TWICE | LONG_2 | SURROGATE | HIGH, CUT, CUT, CUT, CUT};
+    KrBytes16 one = __builtin_shufflevector(before, now, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30);
+    KrBytes16 two = __builtin_shufflevector(before, now, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29);
+    KrBytes16 three = __builtin_shufflevector(before, now, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28);
+    KrBytes16 found = kr_utf8_pick(first_high, one >> 4) & kr_utf8_pick(first_low, one & 15) & kr_utf8_pick(second_high, now >> 4);
+    KrBytes16 third_or_fourth = (KrBytes16)(two >= 0xE0) | (KrBytes16)(three >= 0xF0);
+    return found ^ (third_or_fourth & TWICE);
+}
+
+/* Goes on with the check at `i`, where a character starts, and gives the same as `kr_utf8_valid_up_to`. The whole text has at
+ * least 16 bytes. */
+KR_UTF8_CODE KR_NOINLINE static size_t kr_utf8_fast(const uint8_t* p, size_t i, size_t len) {
+    const uint64_t marks = UINT64_C(0x8080808080808080);
+    KrBytes16 before = {0};
+    for (; len - i >= 64; i += 64) {
+        KrBytes16 a = kr_utf8_load(p + i);
+        KrBytes16 b = kr_utf8_load(p + i + 16);
+        KrBytes16 c = kr_utf8_load(p + i + 32);
+        KrBytes16 d = kr_utf8_load(p + i + 48);
+        KrBytes16 found;
+        if (kr_utf8_any(a | b | c | d, marks)) {
+            found = kr_utf8_mistakes(before, a) | kr_utf8_mistakes(a, b) | kr_utf8_mistakes(b, c) | kr_utf8_mistakes(c, d);
+        } else {
+            /* Only ASCII, so the one possible mistake is a character in front of it that was cut off. */
+            const KrBytes16 most = {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xEF, 0xDF, 0xBF};
+            found = (KrBytes16)(before > most);
+        }
+        if (kr_utf8_any(found, UINT64_MAX)) goto back;
+        before = d;
+    }
+    for (; len - i >= 16; i += 16) {
+        KrBytes16 now = kr_utf8_load(p + i);
+        if (kr_utf8_any(kr_utf8_mistakes(before, now), UINT64_MAX)) goto back;
+        before = now;
+    }
+    /* The last 16 bytes of the text, moved so that they begin at `i`, with zeros after the end. The zeros show a last character
+     * that was cut off. A copy of less than 16 bytes would take longer than all of this. */
+    static const uint8_t places[32] = {0,   1,   2,   3,   4,   5,   6,   7,   8,   9,   10,  11,  12,  13,  14,  15,
+                                       255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
+    KrBytes16 last = kr_utf8_pick(kr_utf8_load(p + len - 16), kr_utf8_load(places + 16 - (len - i)));
+    if (!kr_utf8_any(kr_utf8_mistakes(before, last), UINT64_MAX)) return len;
+back:
+    /* The mistake is in the next 64 bytes, or in a last character in front of them that goes on there. */
+    for (size_t k = 1; k <= 3 && k <= i && p[i - k] >= 0x80u; k++) {
+        if (p[i - k] >= 0xC0u) {
+            i -= k;
+            break;
+        }
+    }
+    while (i < len) {
+        size_t size = p[i] < 0x80u ? 1 : kr_utf8_size(p, i, len);
+        if (size == 0) break;
+        i += size;
+    }
+    return i;
+}
+#endif
+
 /* The offset of the first byte that is not part of valid UTF-8, or `len`. */
 KR_UNUSED static size_t kr_utf8_valid_up_to(const uint8_t* p, size_t len) {
     const uint64_t marks = UINT64_C(0x8080808080808080);
@@ -1762,30 +1923,16 @@ KR_UNUSED static size_t kr_utf8_valid_up_to(const uint8_t* p, size_t len) {
         if (b >= 0xC2u && b <= 0xDFu) {
             if (len - i < 2 || (p[i + 1] & 0xC0u) != 0x80u) return i;
             i += 2;
-            continue;
-        }
-        /* The second byte has a smaller range after some first bytes. That rules
-         * out codes that are too long, surrogates, and codes above 10FFFF. */
-        size_t extra;
-        uint8_t low = 0x80u;
-        uint8_t high = 0xBFu;
-        if (b >= 0xE0u && b <= 0xEFu) {
-            extra = 2;
-            if (b == 0xE0u) low = 0xA0u;
-            if (b == 0xEDu) high = 0x9Fu;
-        } else if (b >= 0xF0u && b <= 0xF4u) {
-            extra = 3;
-            if (b == 0xF0u) low = 0x90u;
-            if (b == 0xF4u) high = 0x8Fu;
         } else {
-            return i;
+            size_t size = kr_utf8_size(p, i, len);
+            if (size == 0) return i;
+            i += size;
         }
-        if (len - i <= extra) return i;
-        if (p[i + 1] < low || p[i + 1] > high) return i;
-        for (size_t k = 2; k <= extra; k++) {
-            if ((p[i + k] & 0xC0u) != 0x80u) return i;
-        }
-        i += extra + 1u;
+#if defined(KR_UTF8_FAST)
+        /* For a single umlaut in a short text, the loop here is faster. So the other way needs two such characters in a row, or
+         * a longer text. It does all of the rest, so that this function doesn't have to keep anything for later. */
+        if (len >= 16 && len - i >= 8 && (p[i] >= 0x80u || len - i >= 128) && kr_utf8_can()) return kr_utf8_fast(p, i, len);
+#endif
     }
     return len;
 }

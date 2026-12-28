@@ -348,6 +348,7 @@ let port = "8080".parse_int() else 80     // 8080
 let at = "a=1".find("=") else 0           // 1
 ```
 
+- **The check for valid UTF-8** looks at 8 or 32 bytes of ASCII at a time. After the first other character it goes on with 16 bytes at a time, with the tables of Keiser and Lemire (2020), if the next one isn't ASCII either or if at least 128 bytes are left. So one umlaut in a short text costs nothing extra. On ARM and x86-64, the processor has an instruction for the tables. An x86-64 processor without it, from before about 2006, checks one character after the other.
 - **They follow the rules for declared functions.** `s.split(",")` is checked like `fn split(&self, separator: &str) -> [&str]`, so the parts keep `s` locked, but not the separator.
 - **`split` and `lines` only make a list if somebody needs it.** `for part in s.split(",")`, `s.split(",").len()`, `s.split(",")[1]` and a variable that is only used in one `for` go from part to part and take no memory. For `parts[1]` and `parts[2]`, keep the list in a variable: each `s.split(",")[i]` starts at the front.
 - **Bytes point into the text:** `s.bytes()` keeps `s` locked, like any other pointer to it. So wherever a rule asks what a `&[u8]` or a `&u8` can point at, the answer includes text: `fn tail(s: &str) -> &[u8]` borrows from `s`.
