@@ -233,6 +233,12 @@ impl BorrowEntry {
         }
     }
 
+    /// The lock that a `&` needs that goes through this data, or through what this locks.
+    fn view(&self) -> Self {
+        let lock = if self.is_way_to_other_data() { self.clone() } else { self.clone().lock_only() };
+        Self { mutable: false, several: false, ..lock }
+    }
+
     /// The same borrow, kept in some other data. Then it is no longer the reborrow of a variable.
     fn kept(&self) -> Self {
         Self {
@@ -362,15 +368,6 @@ fn push_borrow_unique(list: &mut Vec<BorrowEntry>, entry: BorrowEntry) {
         Some(e) => e.add_pointers(&entry),
         None => list.push(entry),
     }
-}
-
-/// Gives a `&` that goes through a `&mut` a lock of its own for each one on the way there. A lock that is mutable can also
-/// belong to a `&mut` next to it, and so it doesn't always go along when the `&` is stored somewhere else
-/// (`what_can_move`). This one does: the way to the data has to stay as it is.
-fn add_reading_locks(borrows: &mut Vec<BorrowEntry>) {
-    let locks = borrows.iter().filter(|b| b.mutable && b.is_way_to_other_data());
-    let reading: Vec<BorrowEntry> = locks.map(|b| BorrowEntry { mutable: false, several: false, ..b.clone() }).collect();
-    reading.into_iter().for_each(|b| push_borrow_unique(borrows, b));
 }
 
 /// Marks two `&mut` pointers that have the same place. They must go to separate parts of the data there,
@@ -1129,9 +1126,10 @@ impl<'a> FnChecker<'a> {
         is_mut: bool,
         value_depth: usize,
         write_depth: usize,
-        holds_borrows: Vec<BorrowEntry>,
+        mut holds_borrows: Vec<BorrowEntry>,
     ) -> VarId {
         let Ident { name, span } = name.clone();
+        self.add_views(&ty, &mut holds_borrows);
         if let Some(old_id) = self.lookup_var(&name)
             && self.vars[old_id].declared_depth == self.block_depth
         {
@@ -1209,6 +1207,8 @@ struct Moved {
     is_new: bool,
     /// True if only what is behind it can be stored, so that it only locks the way to that.
     only_lock: bool,
+    /// True for the lock of a `&` next to a mutable entry for the same data, which is in the list too.
+    is_view: bool,
     /// See `could_point_back`. Most of them are never asked.
     points_back: OnceCell<bool>,
 }

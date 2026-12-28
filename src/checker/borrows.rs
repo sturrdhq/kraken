@@ -1,3 +1,4 @@
+use super::answers::Leaf;
 use super::*;
 
 /// The label of the place that still needs a borrow.
@@ -218,6 +219,37 @@ impl<'a> FnChecker<'a> {
         let knows_data = borrows.iter().any(BorrowEntry::points_at_target);
         let is_final = self.diagnostics.is_empty() && self.needs.is_empty();
         knows_data || !is_final || !borrows.iter().any(leads_on)
+    }
+
+    /// Gives each `&` in a value of the type `ty` a lock of its own for everything that can change on the way to its data.
+    /// See `what_can_move`.
+    pub(super) fn add_views(&self, ty: &Type, borrows: &mut Vec<BorrowEntry>) {
+        while let Some(b) = self.lacks_view(ty, borrows) {
+            let view = b.view();
+            if std::env::var("KR_SHOW").is_ok() { eprintln!("SHOW view for {ty}: {} {:?} by {}", self.vars[b.target].name, b, std::backtrace::Backtrace::force_capture().to_string().lines().filter(|l| l.contains("src/checker")).skip(1).take(3).collect::<String>()); }
+            borrows.push(view);
+        }
+    }
+
+    /// The first of `borrows`, in a value of the type `ty`, that a `&` in there can go through without a lock of its own.
+    pub(super) fn lacks_view<'b>(&self, ty: &Type, borrows: &'b [BorrowEntry]) -> Option<&'b BorrowEntry> {
+        borrows.iter().filter(|b| b.mutable).find(|b| {
+            let is_view = |other: &BorrowEntry| {
+                !other.mutable && other.is_way_to_other_data() && other.target == b.target && other.fields == b.fields
+            };
+            !borrows.iter().any(is_view) && self.is_on_the_way(&self.registry.types_at(ty, b.path_in(ty)), b)
+        })
+    }
+
+    /// True if a `&` kept in data of one of the types `holders` can go through what `b` can change. A parameter's data is
+    /// locked through the parameter itself.
+    pub(super) fn is_on_the_way(&self, holders: &[Type], b: &BorrowEntry) -> bool {
+        if !b.mutable || self.stand_in_param(b.target).is_some() {
+            return false;
+        }
+        let types = self.borrow_types(b);
+        let goes = |leaf: &Leaf| leaf.is_shared && self.goes_beyond(*leaf, &types);
+        holders.iter().any(|holder| self.leaves_of(holder).iter().any(goes))
     }
 
     /// How long the variable, or the new value, lives that `b` points at.
@@ -1108,6 +1140,7 @@ impl<'a> FnChecker<'a> {
             return out;
         }
         let var = &self.vars[b.target];
+        debug_assert!(self.lacks_view(&var.ty, &var.holds_borrows).is_none(), "a `&` in `{}` without its own lock: {var:?}", var.name);
         let is_there = |e: &&BorrowEntry| paths_overlap(e.path_in(&var.ty), b.path_in_target());
         // Nothing can be changed through a `&`, whatever pointers are kept behind it.
         let held = var.holds_borrows.iter().filter(is_there);

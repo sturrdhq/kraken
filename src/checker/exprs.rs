@@ -315,6 +315,10 @@ impl<'a> FnChecker<'a> {
         }
         self.open_temp(&mut info, as_place);
         self.copy_text_if_needed(&mut info, expected.filter(|_| !only_reads), expr);
+        // A place isn't a value yet: these are the borrows on the way to it.
+        if !as_place {
+            self.add_views(&info.ty, &mut info.borrowed_vars);
+        }
         info
     }
 
