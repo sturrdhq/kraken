@@ -171,7 +171,7 @@ def main():
         for s, what, why in pool.map(one, [(kraken, out, seed + i) for i in range(count)]):
             found[what] = found.get(what, 0) + 1
             if what != 'same' and found[what] <= 5: print(f'{what} seed {s}: {why}')
-    print(found); print(f'tried {count}, accepted {count - found.get("refused", 0)}'); sys.exit(found.get('same', 0) != count)
+    print(f'{found.get("same", 0)} of {count} programs give the answers of a map in Python: {found}'); sys.exit(found.get('same', 0) != count)
 
 
 if __name__ == '__main__': main()

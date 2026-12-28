@@ -1688,6 +1688,8 @@ impl<'r> Code<'r> {
                 match &**key {
                     Type::Str => self.line("write_text(out, key)"),
                     Type::StrView => self.line("write_text(out, *key)"),
+                    // These write the quotes themselves.
+                    key @ (Type::Struct(_) | Type::Enum(_)) => self.write_key(key, "(*key)"),
                     key => {
                         self.add("\"");
                         self.write(key, "(*key)", 0);

@@ -162,3 +162,14 @@ fn main() {
     print(m.contains(1), m.contains("a"))
 }
 //> type mismatch
+
+=== json_has_no_name_for_a_point
+import "std/json"
+
+struct Point { x: int, y: int }
+
+fn main() {
+    let m: [Point: int] = [Point(x: 1, y: 2): 3]
+    print(json.stringify(&m))
+}
+//> names in JSON are text

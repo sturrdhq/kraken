@@ -428,3 +428,35 @@ fn main() {
     print(m.len(), m[Gap(a: 1, b: 2, c: 3)], sum > 0)
 }
 //> 1 200 true
+
+=== names_in_json
+import "std/json"
+import Codable from "std/json"
+
+enum Color { Red, Green }
+
+struct Day { month: int, day: int }
+
+impl Codable for Day {
+    fn encode(&self) -> str { return f"{self.month}/{self.day}" }
+
+    fn decode(text: &str) -> Day fails str {
+        let at = text.find("/") else { fail f"`{text}` is no day" }
+        return Day(month: text[..at].parse_int() else 0, day: text[at + 1..].parse_int() else 0)
+    }
+}
+
+struct Plan { colors: [Color: int], days: [Day: [str]] }
+
+fn main() {
+    let plan = Plan(colors: [Color.Green: 2, Color.Red: 1], days: [Day(month: 5, day: 17): ["party"]])
+    let text = json.stringify(&plan)
+    print(text)
+    let again: Plan = json.parse(&text) else err { print(err); return }
+    print(again == plan, again.days[Day(month: 5, day: 17)], again.colors[Color.Red])
+    let wrong: [Day: int] = json.parse("{\"5/17\": 1, \"May\": 2}") else err { print(err); return }
+    print(wrong.len())
+}
+//> {"colors":{"Green":2,"Red":1},"days":{"5/17":["party"]}}
+//> true ["party"] 1
+//> `May` is no day
