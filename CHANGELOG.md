@@ -12,7 +12,58 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **Errors out of a lock and out of `catch_panic`**: `with_lock`, `with_lock_with`, `update`, `update_with` and `sync.catch_panic` pass on the error of their closure too: `let left = m.with_lock(|n| try take(n)) else err { .. }`. An error isn't a panic. So `catch_panic` gives the error, or the value, or `none` after a panic: `(try sync.catch_panic(|| try answer_to(&request))) else { .. }`.
 - **`request.json()`** in `std/http` reads the body of a request into a type of your own: `let question: Question = request.json() else err { .. }`. The error says what is wrong and where, also if the body isn't text.
 - **A `&` before a closure**, as in `call(&|x| x + 1)`, gets a message that shows the call without it, and `kraken lint --fix` takes it away. Before, there was an error in the C code. A closure that is called at once, such as `(|| 5)()`, and one that gives a closure without a type, such as `|| |x| x + 1`, no longer crash the compiler.
-- **Changed, can break programs:** for a parameter of the type `&(fn(int) -> int)`, a pointer to a variable that holds a function, a closure needs a name first: `let f = |x: int| x + 1`, and then `call(&f)`. Before, `call(&|x| x + 1)` worked there. The common type `&fn(int) -> int` takes a closure as before, without a `&`.
+- **Markdown pages are made two to nine times as fast**, and `escape_html` is two to fifty times as fast. Pages inside a template and a manual with `std/docs` gain from it too. The results are the same.
+- **`std/csv` is faster with long values and many quotes**: it looks at 16 bytes at once for the next special one.
+### Repaired
+
+- `A(_, x) | B(_, x) { .. }` closes its values in the same order as two separate arms, so `x` first. Before, the value of the `_` closed first if the second pattern matched.
+- **`kraken docs` finds more names without their type**: `kraken docs from_utf8` shows `str.from_utf8`. The fields of structs, the variants of enums and the short names of errors are there too, such as `handle_signals`, `NotTrusted` and `needs-newer-kraken`. For a typing mistake, only the beginning of a name or one word of it, it suggests the nearest ones: `from_utf` and `utf8` lead to `str.from_utf8`.
+- **A block after `else` can go on**: `save() else err { print(err) }` and `let n = load() else err { print(err); 0 }`. Its last line is the value then, as in an `if`. Before, it had to leave with `return`, `fail`, `break` or `continue`. If the call can fail, the block has to name the error, or say with `else _ { .. }` that it doesn't matter. In front of a block, `if load() else { 0 } == 0 { .. }` now compares the result, as in a `let`. `kraken lint` suggests `else 0` for `else _ { 0 }`.
+- **A letter fits a `u8`**: `if b == '0'`, `n = n * 10 + (b - '0') as int`, `out.push('\n')` and `when b { '+' | '-' { .. } _ { .. } }` need no `as u8` any more. It works wherever a `u8` is needed, and only for a letter that is written there. One with more bytes, such as `'é'`, is an error. `kraken lint --fix` takes the old `as u8` away. If you write `"a"` where a letter is needed, the message shows `'a'`.
+- **Ranges with their end**: `'0'..='9'` and `200..300` can be an arm of a `when`, also with `|`. `for i in 1..=n`, `for c in 'a'..='z'` and `xs[1..=3]` work too. `..` still leaves out the end, and between two letters it is an error that shows `..=`. If the arms have every value of the type, such as `0..=127` and `128..=255` for a `u8`, no `_` is needed.
+- **Bytes are as easy as text**: text in quotes fits a `&[u8]`, so `line[..3] == "GET"`, `out.extend("\r\n")` and `when method { "GET" { .. } _ { .. } }` need no `.bytes()`. Bytes also have `starts_with`, `ends_with`, `split`, `lines` and `trim`, and `contains` and `index_of` take one byte or several: `line.index_of(',')`, `line.index_of("\r\n")`. Two `&[u8]` can be compared with `<`. All of them are as fast as for text.
+- **`is_digit()`, `is_letter()` and `is_space()`** for a `char` and a `u8`. For a `char`, the letters and white space of all languages count, and for a `u8` only the ones of ASCII. If your program has a trait with one of these names for `char` or `u8`, yours is still used.
+- **`bytes.text()`** looks at bytes as text without copying them, and gives `none` if they aren't valid UTF-8: `let name = data[..n].text() else { return }`. It works for a `[u8]`, a `[u8; N]` and parts of them.
+- If a value is still borrowed because the function that gave the borrow has no `from`, the error message says which `from` would help.
+- `x as int` and the other conversions from a decimal number to a whole one are faster, with the same results. On ARM each one up to 64 bits is only a few instructions now, for an `int` a single one, as in Rust. In a loop over a list they take between half and a twentieth of the time. On x86-64, only the ones to `i128` and `u128` are faster, and the others stay as they were.
+### Changes that break programs
+
+- Changed: for a parameter of the type `&(fn(int) -> int)`, a pointer to a variable that holds a function, a closure needs a name first: `let f = |x: int| x + 1`, and then `call(&f)`. Before, `call(&|x| x + 1)` worked there. The common type `&fn(int) -> int` takes a closure as before, without a `&`.
+
+**A `&str` can point into bytes**, because of `bytes.text()`. So a function that gets both a `[u8]` and a text, and gives back a `&str` without a `from`, counts as if the result could come from the bytes. The same goes for a method of a struct that has both. This only matters if the bytes change while the result is still used. None of the 1,301 programs of our tests, docs, library and examples was affected.
+Before:
+```kraken
+struct Parser {
+    text: &str
+    buffer: [u8]
+    fn word(&mut self) -> &str {
+        self.buffer.push(1)
+        return self.text[..1]
+    }
+}
+fn two(parser: &mut Parser) -> bool {
+    let first = parser.word()
+    let second = parser.word()
+    return first == second
+}
+```
+Now:
+```kraken
+struct Parser {
+    text: &str
+    buffer: [u8]
+    fn word(&mut self) -> &str from self.text {
+        self.buffer.push(1)
+        return self.text[..1]
+    }
+}
+fn two(parser: &mut Parser) -> bool {
+    let first = parser.word()
+    let second = parser.word()
+    return first == second
+}
+```
+- If a computer is short of memory for connections, a server of `std/http` could cut off a large answer although the visitor was reading, and `write_parts` of `std/net` could give up too early. Now it counts what has arrived at the other side. So nobody has to read 2 MB within `write_timeout_ms` any more. 500 KB are enough.
 
 ## 0.5.1
 

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+use crate::arm_numbers::{self, Covered, NO_LETTERS, Order};
 use crate::ast::*;
 use crate::c_results::write_straight;
 use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, stmts_read, wants_view};
@@ -8,8 +9,8 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, NumberOp, REPLACE, RESULT_BY_ADDRESS,
-    SigPlaces, TEXT_OF, TextOp, Type, TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
+    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, REPLACE, RESULT_BY_ADDRESS,
+    SigPlaces, TEXT_OF, TextOp, Type, TypeRegistry, bytes_view, has_unknown_ty, is_bytes, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
     pointee_expected, version_name,
 };
 
@@ -228,10 +229,14 @@ pub enum IrConst {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FloatPred {
+pub enum Pred {
     Nan,
     Inf,
     Finite,
+    /// What kind of letter a `u8` is.
+    Byte(LetterOp),
+    /// The same for a `char`.
+    Char(LetterOp),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -855,10 +860,11 @@ pub enum IrInst {
         src_ty: Type,
         dst_ty: Type,
     },
-    FloatPred {
+    /// Asks a number or a letter what kind it is.
+    Is {
         dst: LocalId,
         val: LocalId,
-        pred: FloatPred,
+        pred: Pred,
     },
     FloatMathUnary {
         dst: LocalId,
@@ -962,11 +968,33 @@ pub enum IrTerm {
     },
     SwitchTag {
         scrutinee: LocalId,
-        cases: Vec<(i128, BlockId)>,
+        cases: Vec<(Case, BlockId)>,
         default_bb: BlockId,
     },
     Return(Option<LocalId>),
     Unreachable,
+}
+
+/// The numbers of one `case`, with the last one. If two ranges of a switch have a number in common, the first one counts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Case {
+    pub first: i128,
+    pub last: i128,
+}
+
+impl Case {
+    fn one(number: i128) -> Self {
+        Self { first: number, last: number }
+    }
+}
+
+impl std::fmt::Display for Case {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.first == self.last {
+            true => write!(f, "{}", self.first),
+            false => write!(f, "{}..={}", self.first, self.last),
+        }
+    }
 }
 
 /// Lowers a validated Kraken AST and its `TypeRegistry` into backend-independent `kIR`.
@@ -1291,7 +1319,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     | IrInst::StrLines { dst, s: src, .. }
                     | IrInst::ReadFile { dst, path: src }
                     | IrInst::CloneVal { dst, src, .. }
-                    | IrInst::FloatPred { dst, val: src, .. }
+                    | IrInst::Is { dst, val: src, .. }
                     | IrInst::FloatMathUnary { dst, val: src, .. }
                     | IrInst::IntAbs { dst, val: src, .. } => {
                         check_local(*dst, "dst", &mut errors);
@@ -1948,7 +1976,7 @@ fn fmt_inst(inst: &IrInst) -> String {
         }
         IrInst::ReadFile { dst, path } => format!("%{dst} = read_file(%{path})"),
         IrInst::CloneVal { dst, src, .. } => format!("%{dst} = clone(%{src})"),
-        IrInst::FloatPred { dst, val, pred } => format!("%{dst} = {pred:?}(%{val})"),
+        IrInst::Is { dst, val, pred } => format!("%{dst} = {pred:?}(%{val})"),
         IrInst::FloatMathUnary { dst, val, op, .. } => format!("%{dst} = {op:?}(%{val})"),
         IrInst::FloatMathBinary {
             dst,
@@ -2122,6 +2150,8 @@ struct TextParts {
     text: LocalId,
     /// None for `lines`.
     separator: Option<LocalId>,
+    /// Whether the parts are a `&[u8]`, and not a `&str`.
+    of_bytes: bool,
 }
 
 /// A loop that counts up, as in `for i in 0..n`.
@@ -2131,11 +2161,24 @@ struct Counted<'a> {
     idx_var: LocalId,
     start_id: LocalId,
     end_id: LocalId,
+    /// Whether the loop also runs for `end_id` itself, as in `for i in 1..=n`.
+    with_last: bool,
     /// The first number, if it is known.
     start: Option<u128>,
     rules: Vec<SafeIndexRule>,
     /// The second variable in `for i, x in list`.
     item: Option<ListItem<'a>>,
+    /// Which letters `for c in 'a'..='z'` goes over. Its `idx_var` has their numbers.
+    letters: Option<Letters>,
+}
+
+/// No letter has a number from 0xd800 to 0xdfff.
+#[derive(Clone, Copy, PartialEq)]
+enum Letters {
+    /// All of them are on one side of that gap.
+    OneSide,
+    /// There can be some on both sides. The numbers after the gap are 0x800 smaller, so that they follow the ones before.
+    All,
 }
 
 /// The variable of a loop that is an item of a list or an array.
@@ -3220,7 +3263,8 @@ impl<'a> FnLowerer<'a> {
 
         // Case 1: Integer range `for i in start..end` (with static bounds-check elision,
         // offset elision `i - k`, and innermost-loop bounds-check versioning).
-        if let ExprKind::Range { start, end } = &iter.kind {
+        if let ExprKind::Range { start, end, with_last } = &iter.kind {
+            let mut with_last = *with_last;
             let (Some(start), Some(end)) = (start, end) else {
                 unreachable!("only an index can leave out an end of its range");
             };
@@ -3256,6 +3300,16 @@ impl<'a> FnLowerer<'a> {
                 (s_id, e_id)
             };
 
+            let is_letter = self.locals[start_id].ty == Type::Char;
+            let mut end_id = end_id;
+            if with_last && let Some(next) = self.after_known(end, &self.locals[end_id].ty.clone(), start) {
+                end_id = next;
+                with_last = false;
+            }
+            let start_id = if is_letter { self.number_of_letter(start_id, !with_last) } else { start_id };
+            let end_id = if is_letter { self.number_of_letter(end_id, !with_last) } else { end_id };
+            let letters = is_letter.then_some(if with_last { Letters::All } else { Letters::OneSide });
+
             let idx_ty = self.locals[start_id].ty.clone();
             let int_t = match idx_ty {
                 Type::Int(it) => it,
@@ -3272,7 +3326,10 @@ impl<'a> FnLowerer<'a> {
             if let Some(s_val) = start_const_nonneg
                 && !binding_shadowed
             {
-                if let Some((lname, id)) = self.resolve_len_expr(end)
+                // `1..=xs.len()` is the same loop as `1..xs.len() + 1`.
+                let after_len = if with_last { self.resolve_len_expr(end) } else { self.resolve_len_plus_one_expr(end) };
+                if !with_last
+                    && let Some((lname, id)) = self.resolve_len_expr(end)
                     && !block_shadows_var(body, &lname)
                 {
                     let is_fixed_arr =
@@ -3286,7 +3343,7 @@ impl<'a> FnLowerer<'a> {
                     }
                 } else if s_val >= 1
                     && int_t == IntType::Usize
-                    && let Some((lname, id)) = self.resolve_len_plus_one_expr(end)
+                    && let Some((lname, id)) = after_len
                     && !block_shadows_var(body, &lname)
                 {
                     let is_fixed_arr =
@@ -3304,7 +3361,9 @@ impl<'a> FnLowerer<'a> {
                 }
             }
 
-            let counted = Counted { binding, idx_var, start_id, end_id, start: start_const_nonneg, rules: static_rules, item: None };
+            let start = start_const_nonneg;
+            let rules = static_rules;
+            let counted = Counted { binding, idx_var, start_id, end_id, with_last, start, rules, item: None, letters };
             self.lower_counted_loop(counted, body);
             self.pop_scope();
             return;
@@ -3412,7 +3471,7 @@ impl<'a> FnLowerer<'a> {
             self.emit(IrInst::CopyLocal { dst: idx_var, src: start_id });
             let rules = self.rule_for_whole_list(iter, &names, idx_var, body);
             let counted =
-                Counted { binding, idx_var, start_id, end_id: len_local, start: Some(0), rules, item: Some(item) };
+                Counted { binding, idx_var, start_id, end_id: len_local, with_last: false, start: Some(0), rules, item: Some(item), letters: None };
             self.lower_counted_loop(counted, body);
             self.pop_scope();
             return;
@@ -3584,9 +3643,108 @@ impl<'a> FnLowerer<'a> {
         vec![SafeIndexRule { idx_var, list_local: list, kind: SafeIndexKind::Direct { max_sub: 0 } }]
     }
 
+    /// The number after the end of `start..=end`, if the end is known and isn't the largest one of its type. Then the loop
+    /// is the same as `start..end + 1`. A range of letters can't go over the gap between them.
+    fn after_known(&mut self, end: &Expr, ty: &Type, start: &Expr) -> Option<LocalId> {
+        let order = self.known_order(end, ty)?;
+        if order == arm_numbers::all_of(ty)?.1 {
+            return None;
+        }
+        let value = if *ty == Type::Char {
+            if order >= NO_LETTERS.0 && self.known_order(start, ty).is_none_or(|start| start < NO_LETTERS.0) {
+                return None;
+            }
+            IrConst::Int(order + 1, false, IntType::U32)
+        } else {
+            const_of(order + 1, ty)
+        };
+        let ty = if *ty == Type::Char { Type::Int(IntType::U32) } else { ty.clone() };
+        let next = self.new_local("_end", ty);
+        self.emit(IrInst::Const { dst: next, value });
+        Some(next)
+    }
+
+    /// The value of a literal or a constant.
+    fn known_order(&self, expr: &Expr, ty: &Type) -> Option<Order> {
+        match &expr.kind {
+            ExprKind::Literal(literal) => arm_numbers::order_of(false, literal, ty),
+            ExprKind::Unary { op: UnaryOp::Neg, expr } => match &expr.kind {
+                ExprKind::Literal(literal) => arm_numbers::order_of(true, literal, ty),
+                _ => None,
+            },
+            ExprKind::Ident(name) if self.lookup_var(name).is_none() => {
+                let (neg, literal) = self.registry.consts.get(name)?.value.as_literal()?;
+                arm_numbers::order_of(neg, &literal, ty)
+            }
+            _ => None,
+        }
+    }
+
+    /// The number of a letter for `Counted::idx_var`, see `Letters`.
+    fn number_of_letter(&mut self, letter: LocalId, on_one_side: bool) -> LocalId {
+        let u32_ty = Type::Int(IntType::U32);
+        if self.locals[letter].ty == u32_ty {
+            return letter;
+        }
+        let number = self.new_local("_number", u32_ty);
+        self.emit(IrInst::Cast { dst: number, val: letter, to: Type::Int(IntType::U32) });
+        if on_one_side { number } else { self.move_gap(number, NO_LETTERS.1 + 1, BinaryOp::Sub) }
+    }
+
+    /// The letter with a number of a loop, as a variable with this name.
+    fn letter_with_number(&mut self, name: &str, number: LocalId, letters: Letters) -> LocalId {
+        let number = match letters {
+            Letters::OneSide => number,
+            Letters::All => self.move_gap(number, NO_LETTERS.0, BinaryOp::Add),
+        };
+        let letter = self.new_local(name, Type::Char);
+        self.emit(IrInst::Cast { dst: letter, val: number, to: Type::Char });
+        letter
+    }
+
+    /// Adds the size of the gap between the letters to `number`, or takes it away, if `number` is `from` or larger.
+    fn move_gap(&mut self, number: LocalId, from: Order, change: BinaryOp) -> LocalId {
+        let ty = Type::Int(IntType::U32);
+        let constant = |me: &mut Self, value| {
+            let id = me.new_local("_gap", Type::Int(IntType::U32));
+            me.emit(IrInst::Const { dst: id, value: IrConst::Int(value, false, IntType::U32) });
+            id
+        };
+        let (from, size) = (constant(self, from), constant(self, NO_LETTERS.1 + 1 - NO_LETTERS.0));
+        let after = self.new_local("_after_gap", Type::Bool);
+        self.emit(IrInst::Binary { dst: after, op: BinaryOp::GtEq, left: number, right: from, at: Span::default() });
+        let is_after = self.new_local("_is_after", ty.clone());
+        self.emit(IrInst::Cast { dst: is_after, val: after, to: ty.clone() });
+        let by = self.new_local("_by", ty.clone());
+        self.emit(IrInst::Binary { dst: by, op: BinaryOp::Mul, left: is_after, right: size, at: Span::default() });
+        let moved = self.new_local("_number", ty);
+        self.emit(IrInst::Binary { dst: moved, op: change, left: number, right: by, at: Span::default() });
+        moved
+    }
+
+    /// The number after `last`. Goes to `slow_bb` if there is none.
+    fn after_last(&mut self, last: LocalId, int_t: IntType, slow_bb: BlockId) -> LocalId {
+        let ty = Type::Int(int_t);
+        let largest = self.new_local("_gmax", ty.clone());
+        self.emit(IrInst::Const { dst: largest, value: IrConst::Int(int_t.max_unsigned(), false, int_t) });
+        let ok = self.new_local("_gok", Type::Bool);
+        self.emit(IrInst::Binary { dst: ok, op: BinaryOp::Lt, left: last, right: largest, at: Span::default() });
+        self.emit_guard_check(ok, slow_bb);
+        self.plus_one(last, &ty, int_t)
+    }
+
+    fn plus_one(&mut self, number: LocalId, ty: &Type, int_t: IntType) -> LocalId {
+        let one = self.new_local("_one", ty.clone());
+        self.emit(IrInst::Const { dst: one, value: IrConst::Int(1, false, int_t) });
+        let next = self.new_local("_next", ty.clone());
+        self.emit(IrInst::Binary { dst: next, op: BinaryOp::Add, left: number, right: one, at: Span::default() });
+        next
+    }
+
     /// Lowers a loop that counts from `start_id` up to `end_id`.
     fn lower_counted_loop(&mut self, counted: Counted, body: &Block) {
-        let Counted { binding, idx_var, start_id, end_id, start, .. } = counted;
+        let Counted { binding, idx_var, start_id, end_id, with_last, start, .. } = counted;
+        let enters = if with_last { BinaryOp::LtEq } else { BinaryOp::Lt };
         let idx_ty = self.locals[idx_var].ty.clone();
         let int_t = match idx_ty {
             Type::Int(it) => it,
@@ -3612,7 +3770,7 @@ impl<'a> FnLowerer<'a> {
             let enter_cmp = self.new_local("_enter", Type::Bool);
             self.emit(IrInst::Binary {
                 dst: enter_cmp,
-                op: BinaryOp::Lt,
+                op: enters,
                 left: idx_var,
                 right: end_id,                    at: Span::default(),
             });
@@ -3623,10 +3781,11 @@ impl<'a> FnLowerer<'a> {
             });
 
             self.switch_to(guard_bb);
+            let after_last = if with_last { self.after_last(end_id, int_t, slow_body_bb) } else { end_id };
             self.emit_loop_version_guards(
                 &plan,
                 start_id,
-                end_id,
+                after_last,
                 int_t,
                 start,
                 slow_body_bb,
@@ -3648,7 +3807,7 @@ impl<'a> FnLowerer<'a> {
             self.lower_range_loop_body(&counted, &fast_rules, fast_step_bb, exit_bb, body);
 
             self.switch_to(fast_step_bb);
-            self.emit_range_loop_post_step(idx_var, &idx_ty, int_t, end_id, fast_body_bb, exit_bb);
+            self.emit_range_loop_post_step((idx_var, end_id, with_last), &idx_ty, int_t, fast_body_bb, exit_bb);
             let fast_blocks_end = self.blocks.len();
             self.loop_regions.push(IrLoopRegion {
                 preheader: fast_preheader_bb,
@@ -3663,8 +3822,31 @@ impl<'a> FnLowerer<'a> {
             self.lower_range_loop_body(&counted, &counted.rules, slow_step_bb, exit_bb, body);
 
             self.switch_to(slow_step_bb);
-            self.emit_range_loop_post_step(idx_var, &idx_ty, int_t, end_id, slow_body_bb, exit_bb);
+            self.emit_range_loop_post_step((idx_var, end_id, with_last), &idx_ty, int_t, slow_body_bb, exit_bb);
 
+            self.switch_to(exit_bb);
+            return;
+        }
+
+        if with_last {
+            // The question comes after the body: `i < n` before the next round would never be false for the largest `n`.
+            let (exit_bb, preheader) = (self.new_block(), self.new_block());
+            let enter = self.new_local("_enter", Type::Bool);
+            self.emit(IrInst::Binary { dst: enter, op: enters, left: idx_var, right: end_id, at: Span::default() });
+            self.terminate(IrTerm::Branch { cond: enter, then_bb: preheader, else_bb: exit_bb });
+
+            let blocks_start = self.blocks.len();
+            let (body_entry, step_bb) = (self.new_block(), self.new_block());
+            self.switch_to(preheader);
+            self.terminate(IrTerm::Jump(body_entry));
+            self.switch_to(body_entry);
+            self.lower_range_loop_body(&counted, &counted.rules, step_bb, exit_bb, body);
+            self.switch_to(step_bb);
+            self.emit_range_loop_post_step((idx_var, end_id, with_last), &idx_ty, int_t, body_entry, exit_bb);
+            if is_innermost {
+                let body_blocks = (blocks_start..self.blocks.len()).collect();
+                self.loop_regions.push(IrLoopRegion { preheader, body_blocks, body_entry, step_bb, exit_bb, idx_local: idx_var });
+            }
             self.switch_to(exit_bb);
             return;
         }
@@ -4224,6 +4406,10 @@ impl<'a> FnLowerer<'a> {
         if let Some(item) = &counted.item {
             self.bind_item(item, counted.idx_var);
         }
+        if let Some(letters) = counted.letters {
+            let letter = self.letter_with_number(&counted.binding.name, counted.idx_var, letters);
+            self.scopes.last_mut().unwrap().vars.insert(counted.binding.name.clone(), (letter, None));
+        }
         self.loops.push(LoopTargets {
             continue_bb: step_bb,
             break_bb: exit_bb,
@@ -4240,13 +4426,18 @@ impl<'a> FnLowerer<'a> {
 
     fn emit_range_loop_post_step(
         &mut self,
-        idx_var: LocalId,
+        (idx_var, end_id, with_last): (LocalId, LocalId, bool),
         idx_ty: &Type,
         int_t: IntType,
-        end_id: LocalId,
         body_bb: BlockId,
         exit_bb: BlockId,
     ) {
+        let cmp = self.new_local("_cmp", Type::Bool);
+        let ask = IrInst::Binary { dst: cmp, op: BinaryOp::Lt, left: idx_var, right: end_id, at: Span::default() };
+        if with_last {
+            // Before the next number, which can be too large for the type.
+            self.emit(ask.clone());
+        }
         let one = self.new_local("_one", idx_ty.clone());
         self.emit(IrInst::Const {
             dst: one,
@@ -4263,13 +4454,9 @@ impl<'a> FnLowerer<'a> {
             dst: idx_var,
             src: next,
         });
-        let cmp = self.new_local("_cmp", Type::Bool);
-        self.emit(IrInst::Binary {
-            dst: cmp,
-            op: BinaryOp::Lt,
-            left: idx_var,
-            right: end_id,            at: Span::default(),
-        });
+        if !with_last {
+            self.emit(ask);
+        }
         self.terminate(IrTerm::Branch {
             cond: cmp,
             then_bb: body_bb,
@@ -4360,6 +4547,7 @@ impl<'a> FnLowerer<'a> {
         if self.terminated || dst != list {
             return None;
         }
+        let of_bytes = matches!(&self.locals[list].ty, Type::List(part) if **part == bytes_view());
         let is_fixed = |separator| {
             let before = at.checked_sub(1).map(|before| &insts[before]);
             matches!(before, Some(IrInst::Const { dst, .. }) if *dst == separator)
@@ -4368,13 +4556,13 @@ impl<'a> FnLowerer<'a> {
             insts[at] = IrInst::StrFromView { dst: list, view: separator };
             self.locals[list].ty = Type::Str;
             let copy = self.lower_text_view_from_val(list);
-            return Some(TextParts { text, separator: Some(copy) });
+            return Some(TextParts { text, separator: Some(copy), of_bytes });
         }
         insts.truncate(at);
         self.locals[list].ty = Type::StrView;
         self.temp_flags.remove(&list);
         self.scopes.last_mut()?.drops.pop();
-        Some(TextParts { text: self.lower_text_view_from_val(text), separator })
+        Some(TextParts { text: self.lower_text_view_from_val(text), separator, of_bytes })
     }
 
     /// Lowers `for part in text.split(",")` and `for line in text.lines()`, which need no list.
@@ -4387,8 +4575,8 @@ impl<'a> FnLowerer<'a> {
         let next = |me: &mut Self| {
             let found = me.new_local("_found", Type::Bool);
             me.emit(match parts {
-                TextParts { text, separator: Some(separator) } => IrInst::SplitNext { found, part, pos, text, separator },
-                TextParts { text, separator: None } => IrInst::LinesNext { found, line: part, pos, text },
+                TextParts { text, separator: Some(separator), .. } => IrInst::SplitNext { found, part, pos, text, separator },
+                TextParts { text, separator: None, .. } => IrInst::LinesNext { found, line: part, pos, text },
             });
             found
         };
@@ -4396,6 +4584,7 @@ impl<'a> FnLowerer<'a> {
             if let Some(count) = count {
                 me.name_number(names[0], count);
             }
+            let part = if parts.of_bytes { me.lower_as_bytes(part) } else { part };
             me.name_local(name, part);
         });
     }
@@ -4610,12 +4799,21 @@ impl<'a> FnLowerer<'a> {
                     let view = self.lower_literal(lit, false, None);
                     Some(self.lower_own_text(view))
                 }
+                Some(ty) if ty == bytes_view() => {
+                    let text = self.lower_literal(lit, false, None);
+                    Some(self.lower_as_bytes(text))
+                }
                 Some(ty) => {
                     let dst = self.new_local("_quoted", ty);
                     self.emit(IrInst::Const { dst, value: IrConst::StrViewPlace(text.clone()) });
                     Some(dst)
                 }
             },
+            // The checker knows if the letter is a `u8`.
+            ExprKind::Literal(lit @ Literal::Char(_)) => {
+                let ty = self.type_of_quoted(expr);
+                Some(self.lower_literal(lit, false, ty.as_ref()))
+            }
             ExprKind::Literal(lit) => Some(self.lower_literal(lit, false, expected)),
 
             ExprKind::Ident(name) => {
@@ -4867,7 +5065,11 @@ impl<'a> FnLowerer<'a> {
                 expr: inner,
                 binding,
                 block,
-            } => self.lower_else_block(inner, binding.as_ref(), block),
+            } => {
+                let types = self.registry.expr_types.get(&self.key);
+                let going_on = types.and_then(|types| types.get(&expr.span)).cloned();
+                self.lower_else_block(inner, binding.as_ref(), block, going_on)
+            }
 
             ExprKind::Block(block) => {
                 let v = self.lower_block_stmts(block, expected, in_value_pos);
@@ -4932,7 +5134,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// The type that the checker found for the text in quotes `expr`, if it isn't a `&str`: a `str` in `return "none"`,
-    /// or a `&&str`.
+    /// or a `&&str`. For a letter in quotes, a `u8` if it isn't a `char`.
     fn type_of_quoted(&self, expr: &Expr) -> Option<Type> {
         self.registry.expr_types.get(&self.key)?.get(&expr.span).cloned()
     }
@@ -4979,6 +5181,14 @@ impl<'a> FnLowerer<'a> {
                 self.emit(IrInst::Const {
                     dst,
                     value: IrConst::Float(v, ft),
+                });
+                dst
+            }
+            Literal::Char(c) if unwrapped == Some(&Type::Int(IntType::U8)) => {
+                let dst = self.new_local("_i", Type::Int(IntType::U8));
+                self.emit(IrInst::Const {
+                    dst,
+                    value: IrConst::Int(*c as u128, false, IntType::U8),
                 });
                 dst
             }
@@ -5048,6 +5258,9 @@ impl<'a> FnLowerer<'a> {
                 };
                 Some((Type::Float(ft), IrConst::Float(ft.of_literal(*value, *single, neg), ft)))
             }
+            Literal::Char(c) if expected == Some(&Type::Int(IntType::U8)) => {
+                Some((Type::Int(IntType::U8), IrConst::Int(*c as u128, false, IntType::U8)))
+            }
             Literal::Char(c) => Some((Type::Char, IrConst::Char(*c))),
             Literal::Str(s) => Some((Type::StrView, IrConst::StrView(s.clone()))),
             Literal::Bool(b) => Some((Type::Bool, IrConst::Bool(*b))),
@@ -5079,6 +5292,9 @@ impl<'a> FnLowerer<'a> {
         }
         match &expr.kind {
             ExprKind::Literal(Literal::Str(_)) if self.type_of_quoted(expr).is_some() => None,
+            ExprKind::Literal(lit @ Literal::Char(_)) => {
+                self.eval_scalar_literal(lit, false, self.type_of_quoted(expr).as_ref())
+            }
             ExprKind::Literal(lit) => self.eval_scalar_literal(lit, false, expected),
             ExprKind::Unary {
                 op: UnaryOp::Neg,
@@ -5740,6 +5956,8 @@ impl<'a> FnLowerer<'a> {
         let (l, r) = match (&self.locals[l].ty, &self.locals[r].ty) {
             (Type::Str, Type::StrView) => (self.view_of_text(l), r),
             (Type::StrView, Type::Str) => (l, self.view_of_text(r)),
+            // Bytes are compared as text is, also with `<`.
+            (a, b) if *a == bytes_view() && a == b => (self.lower_bytes_as_text(l), self.lower_bytes_as_text(r)),
             _ => (l, r),
         };
         let dst = self.new_local("_bin", out_ty);
@@ -5890,6 +6108,7 @@ impl<'a> FnLowerer<'a> {
         let scr_id = self.behind_optional_pointer(scr_id);
         let has_values = || arms.iter().flat_map(WhenArm::patterns).any(|p| match p {
             Pattern::Literal { lit, .. } => *lit != Literal::None,
+            Pattern::Range { .. } => true,
             _ => p.constant().is_some_and(|name| self.registry.consts.contains_key(name)),
         });
         let scr_id = match self.locals[scr_id].ty.clone() {
@@ -5960,18 +6179,19 @@ impl<'a> FnLowerer<'a> {
 
             let mut cases = Vec::new();
             let mut default_bb = unreachable_bb;
+            let mut covered = Covered::default();
             for ((pattern, value), &bb) in
                 arms.iter().flat_map(WhenArm::patterns).zip(&values).zip(entries.iter().flatten())
             {
-                if let Some((neg, literal)) = value {
-                    let key = match literal {
-                        Literal::Int { value, .. } if *neg => -(*value as i128),
-                        Literal::Int { value, .. } => *value as i128,
-                        Literal::Bool(b) => i128::from(*b),
-                        Literal::Char(c) => *c as i128,
-                        _ => 0,
-                    };
-                    cases.push((key, bb));
+                if let Some(ends) = arm_numbers::ends_of(pattern, &scr_ty, consts) {
+                    if !covered.add(ends, pattern.span()).is_empty() {
+                        let [first, last] = [ends.0, ends.1].map(|order| arm_numbers::as_number(order, &scr_ty));
+                        cases.push((Case { first, last }, bb));
+                    }
+                    continue;
+                }
+                if let Some((_, Literal::Bool(value))) = value {
+                    cases.push((Case::one(i128::from(*value)), bb));
                     continue;
                 }
                 match pattern {
@@ -5985,11 +6205,19 @@ impl<'a> FnLowerer<'a> {
                             && let Some(edef) = self.registry.enums.get(ename)
                             && let Some(vidx) = edef.variants.iter().position(|v| v.name == name.name)
                         {
-                            cases.push((vidx as i128, bb));
+                            cases.push((Case::one(vidx as i128), bb));
                         }
                     }
-                    Pattern::Literal { .. } => unreachable!("it has a value"),
+                    Pattern::Literal { .. } | Pattern::Range { .. } => unreachable!("it has a value"),
                 }
+            }
+            if default_bb == unreachable_bb
+                && covered.is_all(&scr_ty)
+                && let Some(&(_, last)) = cases.last()
+            {
+                // Nothing else is left after the other arms, so the last one needs no question.
+                cases.retain(|(_, bb)| *bb != last);
+                default_bb = last;
             }
             self.terminate(IrTerm::SwitchTag {
                 scrutinee: tag_local,
@@ -6040,6 +6268,7 @@ impl<'a> FnLowerer<'a> {
                         });
                         self.switch_to(next_test_bb);
                     }
+                    (Pattern::Range { .. }, None) => self.lower_range_test(pattern, scr_id, arm_bb),
                     (_, None) => self.terminate(IrTerm::Jump(arm_bb)),
                 }
             }
@@ -6058,33 +6287,52 @@ impl<'a> FnLowerer<'a> {
 
             // The names in `A(n) | B(n)` are the same variables, filled in differently for each side. A
             // `_` only stands for a value in one of them, so its flag is off when another one matches.
-            let mut fields: Vec<Vec<BoundField>> = Vec::new();
+            let mut variables: Vec<(&str, Type, bool)> = Vec::new();
+            // The variables close in the reverse of the order in which they are made, also in a crash. So each `_` goes
+            // between the names of its own side: `A(_, n) | B(_, n)` closes `n` before the `_`, like two separate arms.
+            let mut order: Vec<usize> = Vec::new();
+            let mut sides = Vec::new();
             for pattern in arm.patterns() {
                 let Pattern::Variant { name, bindings, .. } = pattern else { continue };
                 let Some(edef) = enum_name.as_ref().and_then(|n| self.registry.enums.get(n)) else { continue };
                 let Some(variant) = edef.variants.iter().position(|v| v.name == name.name) else { continue };
-                let mut bound = Vec::new();
+                let (known, mut next) = (variables.len(), 0);
+                let mut side = Vec::new();
                 for (field, (b, (_, ty, _))) in bindings.iter().zip(&edef.variants[variant].fields).enumerate() {
                     if leaves && b.name == "_" {
                         continue;
                     }
                     let is_borrowed = is_ref && (is_mut_ref || !self.registry.copies_item(ty, b.span));
-                    let known = self.scopes.last().unwrap().vars.get(&b.name).filter(|_| b.name != "_" && !fields.is_empty());
-                    let (local, flag) = known.copied().unwrap_or_else(|| {
+                    let number = variables[..known].iter().position(|(name, ..)| *name == b.name && b.name != "_");
+                    let number = number.unwrap_or_else(|| {
                         let bind_ty = if is_borrowed { Type::make_ref(is_mut_ref, ty.clone()) } else { ty.clone() };
-                        let local = self.new_local(&b.name, bind_ty.clone());
-                        let flag = (!is_borrowed && self.needs_drop(&bind_ty)).then(|| self.new_local(format!("_drop_{}", b.name), Type::Bool));
-                        let scope = self.scopes.last_mut().unwrap();
-                        scope.vars.insert(b.name.clone(), (local, flag));
-                        if flag.is_some() {
-                            scope.drops.push((local, flag));
-                        }
-                        (local, flag)
+                        let closes = !is_borrowed && self.needs_drop(&bind_ty);
+                        variables.push((&b.name, bind_ty, closes));
+                        order.insert(next, variables.len() - 1);
+                        variables.len() - 1
                     });
-                    bound.push(BoundField { variant, field, ty: ty.clone(), is_borrowed, local, flag });
+                    next = order.iter().take_while(|other| **other != number).count() + 1;
+                    side.push((variant, field, ty, is_borrowed, number));
                 }
-                fields.push(bound);
+                sides.push(side);
             }
+            let mut made = vec![(0, None); variables.len()];
+            for number in order {
+                let (name, ty, closes) = &variables[number];
+                let local = self.new_local(*name, ty.clone());
+                let flag = closes.then(|| self.new_local(format!("_drop_{name}"), Type::Bool));
+                let scope = self.scopes.last_mut().unwrap();
+                scope.vars.insert(name.to_string(), (local, flag));
+                if flag.is_some() {
+                    scope.drops.push((local, flag));
+                }
+                made[number] = (local, flag);
+            }
+            let bound = |(variant, field, ty, is_borrowed, number): (usize, usize, &Type, bool, usize)| {
+                let (local, flag) = made[number];
+                BoundField { variant, field, ty: ty.clone(), is_borrowed, local, flag }
+            };
+            let fields: Vec<Vec<BoundField>> = sides.into_iter().map(|side| side.into_iter().map(bound).collect()).collect();
             let flags: Vec<LocalId> = fields.iter().flatten().filter_map(|f| f.flag).collect();
             for (side, &entry) in fields.iter().zip(entries) {
                 self.switch_to(entry);
@@ -6195,6 +6443,16 @@ impl<'a> FnLowerer<'a> {
         match self.locals[id].ty.behind_pointers() {
             Type::Str if self.locals[id].ty == Type::Str => return self.view_of_text(id),
             Type::Str => return self.coerce_if_needed(id, &Type::StrView),
+            ty if is_bytes(ty) => {
+                let ty = self.locals[id].ty.clone();
+                if !matches!(ty, Type::Ref { .. }) {
+                    let pointer = self.new_local("_when_ref", Type::make_ref(false, ty));
+                    self.emit(IrInst::AddrOf { dst: pointer, place: IrPlace::Local(id), mutable: false });
+                    id = pointer;
+                }
+                let id = self.value_behind_pointers(id);
+                return self.lower_bytes_as_text(id);
+            }
             ty if is_const_scalar_elem_ty(ty) => {}
             _ => return id,
         }
@@ -6206,10 +6464,38 @@ impl<'a> FnLowerer<'a> {
         id
     }
 
+    /// Goes to `arm_bb` if the optional `opt` has a value in the range of `pattern`.
+    fn lower_range_test(&mut self, pattern: &Pattern, opt: LocalId, arm_bb: BlockId) {
+        let opt_ty = self.locals[opt].ty.clone();
+        let ty = opt_ty.compared_in_when().clone();
+        let ends = arm_numbers::ends_of(pattern, &ty, &self.registry.consts);
+        let (Some((first, last)), Some((smallest, largest))) = (ends, arm_numbers::all_of(&ty)) else { return };
+        let (some_bb, next_bb) = (self.new_block(), self.new_block());
+        let is_some = self.new_local("_is_some", Type::Bool);
+        self.emit(IrInst::IsSome { dst: is_some, opt, opt_ty: opt_ty.clone() });
+        self.terminate(IrTerm::Branch { cond: is_some, then_bb: some_bb, else_bb: next_bb });
+        self.switch_to(some_bb);
+        let value = self.new_local("_when_value", ty.clone());
+        self.emit(IrInst::UnwrapSome { dst: value, opt, opt_ty });
+        let tests = [(BinaryOp::GtEq, first, smallest), (BinaryOp::LtEq, last, largest)];
+        for (op, end, _) in tests.into_iter().filter(|(_, end, of_type)| end != of_type) {
+            let end_id = self.new_local("_end", ty.clone());
+            self.emit(IrInst::Const { dst: end_id, value: const_of(end, &ty) });
+            let cond = self.new_local("_in_range", Type::Bool);
+            self.emit(IrInst::Binary { dst: cond, op, left: value, right: end_id, at: Span::default() });
+            let inside_bb = self.new_block();
+            self.terminate(IrTerm::Branch { cond, then_bb: inside_bb, else_bb: next_bb });
+            self.switch_to(inside_bb);
+        }
+        self.terminate(IrTerm::Jump(arm_bb));
+        self.switch_to(next_bb);
+    }
+
     /// The same for an optional: a `&str?` for a `str?`, and an `int?` for a `&int?`.
     fn optional_to_compare(&mut self, opt: LocalId, inner: Type) -> LocalId {
         let compared = match inner.behind_pointers() {
             Type::Str => Type::StrView,
+            ty if is_bytes(ty) => Type::StrView,
             ty if is_const_scalar_elem_ty(ty) => ty.clone(),
             _ => return opt,
         };
@@ -7280,6 +7566,11 @@ impl<'a> FnLowerer<'a> {
             let text = self.lower_text(op.changes(), place, ty);
             return self.lower_text_op(op, Some(text), args, method.span);
         }
+        // `line.split(",")` for bytes
+        if let Some(op) = self.place_type(object).and_then(|ty| self.bytes_op(&method.name, &ty, args)) {
+            let (place, ty, _) = self.lower_place_with_ty(object)?;
+            return self.lower_bytes_op(op, object, (place, ty), args, method.span);
+        }
         if (!is_place_expr(object) || self.is_value_of_type(object)) && self.may_be_a_call(&method.name) {
             let value = self.lower_expr(object, None)?;
             let ty = self.locals[value].ty.clone();
@@ -7288,6 +7579,9 @@ impl<'a> FnLowerer<'a> {
             {
                 let text = self.lower_text(op.changes(), IrPlace::Local(value), ty);
                 return self.lower_text_op(op, Some(text), args, method.span);
+            }
+            if let Some(op) = self.bytes_op(&method.name, &ty, args) {
+                return self.lower_bytes_op(op, object, (IrPlace::Local(value), ty), args, method.span);
             }
             if let Some(sig) = self.registry.method(&ty, &method.name).cloned() {
                 let receiver = self.lower_receiver(&sig, object, IrPlace::Local(value), ty)?;
@@ -7312,7 +7606,7 @@ impl<'a> FnLowerer<'a> {
 
     /// True if a method with this name can be a call of a function, declared or for text.
     fn may_be_a_call(&self, name: &str) -> bool {
-        TextOp::method(name).is_some() || self.registry.has_method_named(name)
+        TextOp::method(name).is_some() || TextOp::of_bytes(name).is_some() || self.registry.has_method_named(name)
     }
 
     fn lower_text_op(&mut self, op: TextOp, text: Option<LocalId>, args: &[CallArg], at: Span) -> Option<LocalId> {
@@ -7334,6 +7628,65 @@ impl<'a> FnLowerer<'a> {
             return None;
         }
         self.lower_call_of(IrCallee::Text(op), &op.sig(), text, args, at)
+    }
+
+    /// Bytes as if they were a `&str`, for everything that works the same for both.
+    fn lower_bytes_as_text(&mut self, bytes: LocalId) -> LocalId {
+        let bytes = self.coerce_if_needed(bytes, &bytes_view());
+        let dst = self.new_local("_bytes_text", Type::StrView);
+        self.emit(IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::AsText), args: vec![bytes], at: Span::default() });
+        dst
+    }
+
+    /// `line.split(",")` and the other functions of text for the bytes at `place`.
+    fn lower_bytes_op(&mut self, op: TextOp, object: &Expr, (place, ty): (IrPlace, Type), args: &[CallArg], at: Span) -> Option<LocalId> {
+        let sig = op.sig_of_bytes();
+        let bytes = self.lower_receiver(&sig, object, place, ty)?;
+        if op == TextOp::OfBytes {
+            return self.lower_text_op(op, Some(bytes), args, at);
+        }
+        let mut call_args = vec![self.lower_bytes_as_text(bytes)];
+        for CallArg { value, .. } in args {
+            call_args.push(match &value.kind {
+                ExprKind::Literal(lit @ Literal::Str(_)) => self.lower_literal(lit, false, None),
+                _ => {
+                    let given = self.lower_expr(value, Some(&bytes_view()))?;
+                    self.lower_bytes_as_text(given)
+                }
+            });
+        }
+        let result = sig.result();
+        let dst = match op {
+            TextOp::TrimBytes => self.new_local("_trim", Type::StrView),
+            _ => self.new_local("_call", result),
+        };
+        if op == TextOp::LinesOfBytes {
+            self.emit(IrInst::StrLines { dst, s: call_args[0], is_owned: false, is_ref: false });
+        } else {
+            self.emit(IrInst::Call { dst: Some(dst), callee: IrCallee::Text(op), args: call_args, at });
+        }
+        if op == TextOp::TrimBytes {
+            return Some(self.lower_as_bytes(dst));
+        }
+        self.register_temp(dst);
+        Some(dst)
+    }
+
+    /// The function of text that this is for bytes of the type `ty`.
+    fn bytes_op(&self, name: &str, ty: &Type, args: &[CallArg]) -> Option<TextOp> {
+        let op = TextOp::of_bytes(name).filter(|_| is_bytes(ty.behind_pointers()))?;
+        let is_several = |arg: &CallArg| {
+            let known = self.registry.expr_types.get(&self.key);
+            known.and_then(|types| types.get(&arg.value.span)) == Some(&bytes_view())
+        };
+        (!op.can_take_item() || args.first().is_some_and(is_several)).then_some(op)
+    }
+
+    /// The bytes of the `&str` in `text`.
+    fn lower_as_bytes(&mut self, text: LocalId) -> LocalId {
+        let dst = self.new_local("_bytes", bytes_view());
+        self.emit(IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::Bytes), args: vec![text], at: Span::default() });
+        dst
     }
 
     /// The text at `place` or behind its pointers, as a `&str`, or as a `&mut str` for something that `changes` it.
@@ -7997,6 +8350,19 @@ impl<'a> FnLowerer<'a> {
 
         let recv = self.value_behind_pointers(recv);
         let (base_ty, is_ref) = unwrap_ref_type(&self.locals[recv].ty);
+        if let Some(op) = LetterOp::method(&method.name)
+            && LetterOp::is_for(&base_ty)
+        {
+            let pred = if base_ty == Type::Char { Pred::Char(op) } else { Pred::Byte(op) };
+            let mut val = recv;
+            if is_ref {
+                val = self.new_local("_deref", base_ty);
+                self.emit(IrInst::LoadPlace { dst: val, place: IrPlace::Deref(recv) });
+            }
+            let dst = self.new_local("_is", Type::Bool);
+            self.emit(IrInst::Is { dst, val, pred });
+            return Some(dst);
+        }
         match base_ty {
             Type::Float(ft) => {
                 let recv = if is_ref {
@@ -8012,12 +8378,12 @@ impl<'a> FnLowerer<'a> {
                 match method.name.as_str() {
                     "is_nan" | "is_inf" | "is_finite" => {
                         let pred = match method.name.as_str() {
-                            "is_nan" => FloatPred::Nan,
-                            "is_inf" => FloatPred::Inf,
-                            _ => FloatPred::Finite,
+                            "is_nan" => Pred::Nan,
+                            "is_inf" => Pred::Inf,
+                            _ => Pred::Finite,
                         };
                         let dst = self.new_local("_fpred", Type::Bool);
-                        self.emit(IrInst::FloatPred {
+                        self.emit(IrInst::Is {
                             dst,
                             val: recv,
                             pred,
@@ -8214,7 +8580,7 @@ impl<'a> FnLowerer<'a> {
                     let parts = self.take_back_parts(recv, false);
                     let dst = self.new_local("_llen", Type::Int(IntType::Usize));
                     self.emit(match parts {
-                        Some(TextParts { text, separator }) => {
+                        Some(TextParts { text, separator, .. }) => {
                             IrInst::PartOf { dst, text, separator, index: None, at: Span::default() }
                         }
                         None => IrInst::ListLen { dst, list: recv, elem_ty: *elem_ty, is_ref },
@@ -8651,14 +9017,14 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_index(&mut self, object: &Expr, index: &Expr) -> Option<LocalId> {
-        if let ExprKind::Range { start, end } = &index.kind {
+        if let ExprKind::Range { start, end, with_last } = &index.kind {
             let (place, ty, _) = self.lower_place_with_ty(object)?;
             let (place, ty) = self.place_behind_pointers(place, ty);
             if matches!(unwrap_ref_type(&ty).0, Type::List(_) | Type::Array(..)) {
                 let list = self.view_of_list(place, ty);
                 let start = self.lower_range_start(start.as_deref())?;
                 let end = match end {
-                    Some(end) => Some(self.lower_index_value(end)?),
+                    Some(end) => Some(self.lower_range_end(end, *with_last)?),
                     None => None,
                 };
                 let dst = self.new_local("_part", self.locals[list].ty.clone());
@@ -8671,7 +9037,7 @@ impl<'a> FnLowerer<'a> {
             let is_owned = base == Type::Str;
             let a = self.lower_range_start(start.as_deref())?;
             let b = match end {
-                Some(end) => self.lower_index_value(end)?,
+                Some(end) => self.lower_range_end(end, *with_last)?,
                 None => {
                     let len = self.new_local("_slen", Type::Int(IntType::Usize));
                     self.emit(IrInst::StrLen { dst: len, s, is_owned, is_ref });
@@ -8713,6 +9079,36 @@ impl<'a> FnLowerer<'a> {
         let dst = self.new_local("_slice", Type::Optional(Box::new(self.locals[list].ty.clone())));
         self.emit(IrInst::ListSlice { dst, list, start, end, checked_opt: true, at: Span::default() });
         Some(dst)
+    }
+
+    /// The position after a range in an index. If that is too large for a `usize`, it is the largest one, which no list
+    /// and no text can have.
+    fn lower_range_end(&mut self, end: &Expr, with_last: bool) -> Option<LocalId> {
+        let usize_ty = Type::Int(IntType::Usize);
+        if with_last
+            && let ExprKind::Literal(Literal::Int { value, .. }) = end.kind
+            && value < u128::from(u64::MAX)
+        {
+            let after = self.new_local("_end", usize_ty);
+            self.emit(IrInst::Const { dst: after, value: IrConst::Int(value + 1, false, IntType::Usize) });
+            return Some(after);
+        }
+        let end = self.lower_index_value(end)?;
+        if !with_last {
+            return Some(end);
+        }
+        // Nothing is left of a negative one: it is as large as the numbers that don't fit.
+        let last = self.new_local("_last", usize_ty.clone());
+        self.emit(IrInst::Cast { dst: last, val: end, to: usize_ty.clone() });
+        let largest = self.new_local("_largest", usize_ty.clone());
+        self.emit(IrInst::Const { dst: largest, value: IrConst::Int(u128::from(u64::MAX), false, IntType::Usize) });
+        let fits = self.new_local("_fits", Type::Bool);
+        self.emit(IrInst::Binary { dst: fits, op: BinaryOp::NotEq, left: last, right: largest, at: Span::default() });
+        let one = self.new_local("_one", usize_ty.clone());
+        self.emit(IrInst::Cast { dst: one, val: fits, to: usize_ty.clone() });
+        let after = self.new_local("_end", usize_ty);
+        self.emit(IrInst::Binary { dst: after, op: BinaryOp::Add, left: last, right: one, at: Span::default() });
+        Some(after)
     }
 
     /// The first position of a range in an index: `xs[..3]` starts at 0.
@@ -8856,12 +9252,13 @@ impl<'a> FnLowerer<'a> {
         match cur_ty.clone() {
             Type::List(elem_ty) => {
                 if let IrPlace::Local(list) = base
-                    && let Some(TextParts { text, separator }) = self.take_back_parts(list, !is_plain(index))
+                    && let Some(TextParts { text, separator, of_bytes }) = self.take_back_parts(list, !is_plain(index))
                 {
                     let index_value = self.lower_index_value(index)?;
                     let dst = self.new_local("_part", Type::StrView);
                     self.emit(IrInst::PartOf { dst, text, separator, index: Some(index_value), at: index.span });
-                    return Some((IrPlace::Local(dst), Type::StrView, false));
+                    let dst = if of_bytes { self.lower_as_bytes(dst) } else { dst };
+                    return Some((IrPlace::Local(dst), self.locals[dst].ty.clone(), false));
                 }
                 let pat = self.extract_index_pattern(index);
                 let idx = self.lower_index_value(index)?;
@@ -9291,23 +9688,53 @@ impl<'a> FnLowerer<'a> {
         self.pop_scope();
     }
 
+    /// `going_on` is the type that the block gives, or `void` if nobody needs a value. It is `None` if the block leaves.
     fn lower_else_block(
         &mut self,
         inner: &Expr,
         binding: Option<&Ident>,
         block: &Block,
+        going_on: Option<Type>,
     ) -> Option<LocalId> {
         let closes = self.let_else == Some(block.span);
         let empty = self.flag_of_variable(inner, |name| block_reads(block, name));
-        self.lower_or_else(inner, binding, closes, |me| {
+        let ty = going_on.clone().filter(|ty| *ty != Type::Void);
+        let mut of_else = None;
+        let found = self.lower_or_else(inner, binding, closes, |me| {
             if let Some(flag) = empty {
                 me.emit(IrInst::SetFlag { flag, active: true });
             }
-            me.lower_block_stmts(block, None, false);
-            if !me.terminated {
+            let value = me.lower_block_stmts(block, ty.as_ref(), ty.is_some());
+            if going_on.is_some() {
+                of_else = Some((value, me.terminated, me.cur_bb));
+            } else if !me.terminated {
                 me.terminate(IrTerm::Unreachable);
             }
-        })
+        });
+        let Some((other, is_over, end)) = of_else else {
+            return found;
+        };
+        let merge_bb = self.new_block();
+        let dst = ty.map(|ty| self.new_local("_else_val", ty));
+        let goes_to_merge = |me: &mut Self, value: Option<LocalId>| {
+            if let (Some(dst), Some(value)) = (dst, value) {
+                let ty = me.locals[dst].ty.clone();
+                let value = me.coerce_if_needed(value, &ty);
+                me.consume_temp(value);
+                me.emit(IrInst::CopyLocal { dst, src: value });
+            }
+            me.terminate(IrTerm::Jump(merge_bb));
+        };
+        goes_to_merge(self, found);
+        if !is_over {
+            self.switch_to(end);
+            goes_to_merge(self, other);
+        }
+        self.switch_to(merge_bb);
+        if let Some(dst) = dst {
+            self.register_temp(dst);
+        }
+        dst
     }
 
     /// The value in `inner`, which can be `none` or an error. Then `other` comes in its place, with the error in
@@ -9866,7 +10293,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
             let keeps_length = |name: &str| {
                 matches!(
                     name,
-                    "len" | "is_empty" | "get" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes"
+                    "len" | "is_empty" | "get" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes" | "text"
                 ) || NumberOp::method(name).is_some()
             };
             if let ExprKind::Field { object, field } = &callee.kind
@@ -9883,7 +10310,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
         | ExprKind::Field { object: inner, .. }
         | ExprKind::TypeArgs { object: inner, .. }
         | ExprKind::Try(inner) => expr_may_mutate_var(inner, var_name),
-        ExprKind::Range { start, end } => start.iter().chain(end).any(|e| expr_may_mutate_var(e, var_name)),
+        ExprKind::Range { start, end, .. } => start.iter().chain(end).any(|e| expr_may_mutate_var(e, var_name)),
         ExprKind::Binary { left, right, .. }
         | ExprKind::ElseValue {
             expr: left,
@@ -9970,6 +10397,19 @@ fn place_root_local(place: &IrPlace) -> Option<LocalId> {
     }
 }
 
+/// The whole number or letter that has this place among the values of `ty`.
+fn const_of(order: Order, ty: &Type) -> IrConst {
+    match ty {
+        Type::Char => IrConst::Char(char::from_u32(order as u32).expect("a letter is at each end")),
+        Type::Int(int) if int.is_signed() => {
+            let number = arm_numbers::as_number(order, ty);
+            IrConst::Int(number.unsigned_abs(), number < 0, *int)
+        }
+        Type::Int(int) => IrConst::Int(order, false, *int),
+        _ => unreachable!("only whole numbers and letters have ranges"),
+    }
+}
+
 fn int_type_max_u128(it: IntType) -> Option<u128> {
     match it {
         IntType::I8 => Some(i8::MAX as u128),
@@ -10013,7 +10453,7 @@ fn expr_has_loops(expr: &Expr) -> bool {
         | ExprKind::TypeArgs { object: e, .. }
         | ExprKind::Try(e)
         | ExprKind::ArrayRepeat { value: e, .. } => expr_has_loops(e),
-        ExprKind::Range { start, end } => start.iter().chain(end).any(|e| expr_has_loops(e)),
+        ExprKind::Range { start, end, .. } => start.iter().chain(end).any(|e| expr_has_loops(e)),
         ExprKind::Binary { left, right, .. }
         | ExprKind::Index {
             object: left,
@@ -10150,7 +10590,7 @@ fn expr_shadows_var(expr: &Expr, var_name: &str) -> bool {
         | ExprKind::TypeArgs { object: e, .. }
         | ExprKind::Try(e)
         | ExprKind::ArrayRepeat { value: e, .. } => expr_shadows_var(e, var_name),
-        ExprKind::Range { start, end } => start.iter().chain(end).any(|e| expr_shadows_var(e, var_name)),
+        ExprKind::Range { start, end, .. } => start.iter().chain(end).any(|e| expr_shadows_var(e, var_name)),
         ExprKind::Binary { left, right, .. }
         | ExprKind::Index {
             object: left,
@@ -10255,7 +10695,7 @@ fn expr_may_assign_var(expr: &Expr, var_name: &str) -> bool {
             FormatPart::Text(_) => false,
             FormatPart::Value { expr: e, .. } => expr_may_assign_var(e, var_name),
         }),
-        ExprKind::Range { start, end } => start.iter().chain(end).any(|e| expr_may_assign_var(e, var_name)),
+        ExprKind::Range { start, end, .. } => start.iter().chain(end).any(|e| expr_may_assign_var(e, var_name)),
         ExprKind::Binary { left, right, .. }
         | ExprKind::Index {
             object: left,
@@ -10424,7 +10864,7 @@ fn collect_expr_index_accesses(expr: &Expr, binding_name: &str, out: &mut Vec<Ra
         | ExprKind::ArrayRepeat { value: e, .. } => {
             collect_expr_index_accesses(e, binding_name, out);
         }
-        ExprKind::Range { start, end } => start.iter().chain(end).for_each(|e| {
+        ExprKind::Range { start, end, .. } => start.iter().chain(end).for_each(|e| {
             collect_expr_index_accesses(e, binding_name, out);
         }),
         ExprKind::Binary { left, right, .. }

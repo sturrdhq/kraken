@@ -764,6 +764,21 @@ error: cannot find constant `Red`
 
 **Fix:** Use a value or a [constant](ref-when.md#constants) of the same type, or a variant of the enum. For all other values, write `_`. A name never makes a new variable there.
 
+### letter-range
+
+A range between two letters without its end. `'a'..'z'` would leave out the `z`, and nobody means that.
+
+```kraken body error
+for c in 'a'..'z' { print(c) }
+```
+
+```text
+error: `..` leaves out the end, so `'z'` isn't in `'a'..'z'`
+  = help: write `'a'..='z'`
+```
+
+**Fix:** Write `..=`, which has the end in it.
+
 ### pattern-names
 
 In an arm with `|`, every side has to name the same values.
@@ -845,7 +860,7 @@ error: this is always `none`
 
 ### wrong-else
 
-`else` is used on a value that is always there, or its block doesn't leave.
+`else` is used on a value that is always there, its block hides an error, or its block goes on without a value.
 
 ```kraken body error
 let n = 5 else 0
@@ -856,7 +871,22 @@ print(n)
 error: `else` requires an optional (`T?`) or `fails` expression, found `i64`
 ```
 
-**Fix:** Remove the `else`, or end the block with `return`, `fail`, `break` or `continue`.
+A block that goes on has to say that there was an error:
+
+```kraken error
+fn save() fails str { fail "disk full" }
+
+fn main() {
+    save() else { print("not saved") }
+}
+```
+
+```text
+error: this block goes on, but doesn't say that there was an error
+  = help: write `else err { ... }` to use the error, or `else _ { ... }` if it doesn't matter
+```
+
+**Fix:** Remove the `else`, or name the error with `else err { ... }` or `else _ { ... }`. If a value is needed, write it in the last line of the block, or leave with `return`, `fail`, `break` or `continue`.
 
 ### ambiguous-else
 
@@ -3155,7 +3185,7 @@ Mistakes in [`kraken.toml`](tool-project.md).
 | `invalid-version` | ``invalid package version `1`: expected `major.minor.patch` `` | Write three numbers, such as `0.1.0` |
 | `entry-file` | ``entry file `start.kr` does not exist`` | Name a `.kr` file inside the project |
 | `wrong-value` | `` `link` needs only the name of a library`` | Write `"z"`, and not `"libz.so"` |
-| `needs-newer-kraken` | ``the library `colors` needs Kraken 0.6, and this is Kraken 0.5.0`` | Install a newer Kraken |
+| `needs-newer-kraken` | ``the library `colors` needs Kraken 0.6, and this is Kraken 0.5.1`` | Install a newer Kraken |
 | `only-on-a-mac` | `` `mac/looks.m` is Objective-C, which can only be built on a Mac`` | Build it there. `kraken check` works everywhere |
 
 And with [libraries](libraries.md):
@@ -3173,6 +3203,32 @@ And with [libraries](libraries.md):
 | `wrong-lock` | ``there is no `kraken.lock`, which says what each library has to be`` | Run [`kraken add`](tool-cli.md#kraken-add) |
 | `library-reach` | ``example.com/ada/colors 1.5.0 wants something new: the network`` | Look at the place that it names, and then accept it with [`--allow`](tool-reach.md#when-a-library-wants-something-new) |
 | `library-reach` | `` `kraken.lock` doesn't say that `settings` 1.0.0 can reach files `` | Take `kraken.lock` from git again if somebody changed it. If not, run [`kraken add`](tool-reach.md#when-a-library-wants-something-new), which asks |
+
+## When the system stops something
+
+A program that the system stops can't say anything itself, so Kraken does it.
+
+### no-memory
+
+`clang` was stopped while it built the program. Linux does that when the memory is full.
+
+```text
+error: `clang` was stopped by signal 9 (SIGKILL), most likely because there was not enough memory
+help: close other programs, then build again
+```
+
+**Fix:** Close other programs, or build on a computer with more memory.
+
+### stopped
+
+Your program was stopped during [`kraken run`](tool-cli.md#kraken-run).
+
+```text
+error: the program was stopped by signal 9 (SIGKILL)
+help: the system does that if there is not enough memory, and so does `kill -9`
+```
+
+**Fix:** With signal 9, the program probably needs too much memory. Signal 11 (SIGSEGV) means that it used memory that isn't its own. That is mostly a mistake in [C code](ref-c.md).
 
 ## More errors
 

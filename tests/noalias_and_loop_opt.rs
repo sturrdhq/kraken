@@ -186,6 +186,21 @@ fn main() {
         "list index out of bounds: index 3, len 3",
     );
 
+    // The same for loops that have their end, also if that is the largest number.
+    for (loop_, n, printed, panic) in [
+        ("for i in 0..=n { print(xs[i]) }", "3", "10\n20\n30\n", "list index out of bounds: index 3, len 3"),
+        ("for i in 0..=n { print(xs[i]) }", "usize.max", "10\n20\n30\n", "list index out of bounds: index 3, len 3"),
+        ("for i in 1..=n { print(xs[i - 1]) }", "4", "10\n20\n30\n", "list index out of bounds: index 3, len 3"),
+        ("for i in 2..=n { print(xs[i - 2 + 1]) }", "4", "20\n30\n", "list index out of bounds: index 3, len 3"),
+        ("print(xs[1..=n])", "3", "", "list part out of bounds: 1..4, len 3"),
+        ("print(xs[1..=n])", "usize.max", "", "list part out of bounds: 1..18446744073709551615, len 3"),
+    ] {
+        let program = |n: &str| {
+            format!("fn print_n(xs: &[int], n: usize) {{\n    {loop_}\n}}\nfn main() {{\n    let xs = [10, 20, 30]\n    print_n(&xs, {n})\n}}\n")
+        };
+        assert_panics_both_modes("version_with_end", &program(n), printed, panic);
+    }
+
     // Offset `xs[i - 1]` with `end > xs.len() + 1`: must print 0..2 then panic on index 3.
     assert_panics_both_modes(
         "version_sub_oob",

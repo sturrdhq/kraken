@@ -1536,7 +1536,7 @@ impl<'a> Printer<'a> {
                 text(" "),
                 self.type_expr(ty),
             ]),
-            ExprKind::Range { start, end } => {
+            ExprKind::Range { start, end, .. } => {
                 let start = start.as_ref().map(|start| self.expr(start));
                 let dots = self.tok();
                 let end = end.as_ref().map(|end| self.expr(end));
@@ -1664,6 +1664,11 @@ impl<'a> Printer<'a> {
             Pattern::Literal { neg, .. } => {
                 let sign = if *neg { self.tok() } else { Doc::Nil };
                 concat(vec![sign, self.tok()])
+            }
+            Pattern::Range { start, end, .. } => {
+                let start = self.pattern(start);
+                let dots = self.tok();
+                concat(vec![start, dots, self.pattern(end)])
             }
             Pattern::Variant {
                 module,
@@ -2301,6 +2306,10 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/parts_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
@@ -2526,6 +2535,10 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/pointer_fields_run.txt"),
         ];
@@ -2740,6 +2753,10 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);
         let mut all: Vec<String> = programs.map(|(_, src, _)| src).collect();

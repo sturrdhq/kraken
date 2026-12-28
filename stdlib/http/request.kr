@@ -58,8 +58,8 @@ pub struct Request {
     /// The error says what is wrong and where, also if the body isn't text. It doesn't matter which
     /// `Content-Type` the request has.
     pub fn json[T = json.Json](&self) -> T fails json.ParseError {
-        let text = self.text() else { fail not_text(&self.body) }
-        return try json.parse(&text)
+        let text = self.body.text() else { fail not_text(&self.body) }
+        return try json.parse(text)
     }
 
     /// Returns the value of the first cookie with this name.

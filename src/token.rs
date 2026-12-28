@@ -149,6 +149,7 @@ pub enum TokenKind {
     // Multi-character operators
     Arrow,     // ->
     DotDot,    // ..
+    DotDotEq,  // ..=
     LtLtEq,    // <<=
     GtGtEq,    // >>=
     LtLt,      // <<
@@ -319,6 +320,7 @@ impl fmt::Display for TokenKind {
             Self::FEnd => write!(f, "fend"),
             Self::Arrow => write!(f, "->"),
             Self::DotDot => write!(f, ".."),
+            Self::DotDotEq => write!(f, "..="),
             Self::LtLtEq => write!(f, "<<="),
             Self::GtGtEq => write!(f, ">>="),
             Self::LtLt => write!(f, "<<"),

@@ -1229,6 +1229,12 @@ KR_CALM extern bool kr_rt_c_printed(void);
 KR_CALM extern KrStrView kr_rt_strview_trim_wide(KrStrView s);
 KR_CALM extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
 KR_CALM extern size_t kr_rt_text_plain_end(KrStrView s, size_t start);
+KR_CALM extern size_t kr_rt_text_next_of(KrStrView s, size_t start, const void* table);
+KR_CALM extern void kr_rt_text_add_doubled(KrStr* b, KrStrView s);
+KR_CALM extern void kr_rt_text_add_html(KrStr* b, KrStrView s);
+#if defined(__APPLE__)
+KR_CALM extern void kr_rt_text_copy_few(uint8_t* to, const uint8_t* from, size_t len);
+#endif
 KR_CALM extern void kr_rt_text_add_quoted(KrStr* b, KrStrView s);
 KR_CALM extern bool kr_rt_split_next(KrSplit* it, KrStrView* part);
 KR_CALM extern bool kr_rt_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part);
@@ -1349,6 +1355,12 @@ KR_INLINE void kr_short_free(void* ptr, size_t size) {
 #define kr_strview_trim_wide kr_rt_strview_trim_wide
 #define kr_text_find kr_rt_text_find
 #define kr_text_plain_end kr_rt_text_plain_end
+#define kr_text_next_of kr_rt_text_next_of
+#define kr_text_add_doubled kr_rt_text_add_doubled
+#define kr_text_add_html kr_rt_text_add_html
+#if defined(__APPLE__)
+#define kr_text_copy_few kr_rt_text_copy_few
+#endif
 #define kr_text_add_quoted kr_rt_text_add_quoted
 #define kr_split_next kr_rt_split_next
 #define kr_split_part kr_rt_split_part
@@ -1461,8 +1473,21 @@ KR_UNUSED static inline KrStrView kr_strview_slice_checked(KrStrView s, size_t s
     }
     return o.val;
 }
+/* White space as `trim` takes it away: what Unicode calls White_Space. */
+KR_UNUSED static inline bool kr_is_space(uint32_t c) {
+    if (c < 0x80u) return (c == ' ') | (c - '\t' < 5u);
+    return c == 0x85u || c == 0xA0u || c == 0x1680u || c - 0x2000u <= 0xAu || c == 0x2028u || c == 0x2029u
+        || c == 0x202Fu || c == 0x205Fu || c == 0x3000u;
+}
+
 KR_UNUSED static inline bool kr_is_ascii_space(uint8_t b) {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';
+}
+/* `trim` for bytes, where only the white space of ASCII counts. */
+KR_UNUSED static inline KrStrView kr_bytes_trim(KrStrView s) {
+    while (s.len > 0 && kr_is_ascii_space(s.ptr[0])) s.ptr++, s.len--;
+    while (s.len > 0 && kr_is_ascii_space(s.ptr[s.len - 1])) s.len--;
+    return s;
 }
 KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     size_t start = 0;
@@ -1576,6 +1601,10 @@ KR_UNUSED static inline bool kr_mul_ovf_i128(kr_i128 a, kr_i128 b, kr_i128* out)
     kr_u128 limit = neg ? ((kr_u128)1 << 127) : (((kr_u128)1 << 127) - 1);
     return ub > limit / ua;
 }
+#if defined(KR_CASTS_FIT) && __clang_major__ >= (defined(__apple_build_version__) ? 15 : 14)
+#define KR_FLOAT_TO(name, type, v) ((type)(v))
+#else
+#define KR_FLOAT_TO(name, type, v) kr_f64_to_##name((double)(v))
 KR_UNUSED static inline int8_t kr_f64_to_i8(double v) {
     if (isnan(v)) return 0; if (v <= -128.0) return INT8_MIN; if (v >= 127.0) return INT8_MAX; return (int8_t)v;
 }
@@ -1590,9 +1619,6 @@ KR_UNUSED static inline int64_t kr_f64_to_i64(double v) {
 }
 KR_UNUSED static inline ptrdiff_t kr_f64_to_isize(double v) {
     return sizeof(ptrdiff_t) == 8 ? (ptrdiff_t)kr_f64_to_i64(v) : (ptrdiff_t)kr_f64_to_i32(v);
-}
-KR_UNUSED static inline kr_i128 kr_f64_to_i128(double v) {
-    if (isnan(v)) return 0; if (v <= -0x1p127) return KR_I128_MIN; if (v >= 0x1p127) return KR_I128_MAX; return (kr_i128)v;
 }
 KR_UNUSED static inline uint8_t kr_f64_to_u8(double v) {
     if (isnan(v) || v <= 0.0) return 0; if (v >= 255.0) return UINT8_MAX; return (uint8_t)v;
@@ -1609,8 +1635,20 @@ KR_UNUSED static inline uint64_t kr_f64_to_u64(double v) {
 KR_UNUSED static inline size_t kr_f64_to_usize(double v) {
     return sizeof(size_t) == 8 ? (size_t)kr_f64_to_u64(v) : (size_t)kr_f64_to_u32(v);
 }
+#endif
+KR_UNUSED static inline kr_u128 kr_f64_moved(double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return (kr_u128)((bits & 0xFFFFFFFFFFFFFu) | 0x10000000000000u) << ((bits >> 52 & 0x7FFu) - 1075u);
+}
+KR_UNUSED static inline kr_i128 kr_f64_to_i128(double v) {
+    if (KR_LIKELY(v > -0x1p63 && v < 0x1p63)) return (int64_t)v;
+    if (isnan(v)) return 0; if (v <= -0x1p127) return KR_I128_MIN; if (v >= 0x1p127) return KR_I128_MAX;
+    return v < 0.0 ? -(kr_i128)kr_f64_moved(v) : (kr_i128)kr_f64_moved(v);
+}
 KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
-    if (isnan(v) || v <= 0.0) return 0; if (v >= 0x1p128) return KR_U128_MAX; return (kr_u128)v;
+    if (KR_LIKELY(v >= 0.0 && v < 0x1p64)) return (uint64_t)v;
+    if (isnan(v) || v <= 0.0) return 0; if (v >= 0x1p128) return KR_U128_MAX; return kr_f64_moved(v);
 }
 #if defined(__aarch64__)
 #define KR_IS_KNOWN_MINUS_ZERO(x) (__builtin_constant_p(x) && (x) == 0 && signbit(x))
@@ -1692,10 +1730,19 @@ KR_UNUSED static inline void kr_text_reserve(KrStr* b, size_t extra) {
         b->cap = ncap;
     }
 }
+KR_UNUSED static inline void kr_text_copy(uint8_t* to, KrStrView s) {
+#if defined(__APPLE__)
+    if (!KR_FIXED(s.len) && s.len <= 16u) {
+        kr_text_copy_few(to, s.ptr, s.len);
+        return;
+    }
+#endif
+    memcpy(to, s.ptr, s.len);
+}
 KR_UNUSED static inline void kr_text_add(KrStr* b, KrStrView s) {
     if (s.len == 0) return;
     kr_text_reserve(b, s.len);
-    memcpy(b->ptr + b->len, s.ptr, s.len);
+    kr_text_copy(b->ptr + b->len, s);
     b->len += s.len;
 }
 KR_UNUSED static inline void kr_text_add_char(KrStr* b, uint32_t c) {
@@ -1711,7 +1758,7 @@ KR_UNUSED static inline void kr_text_add_char(KrStr* b, uint32_t c) {
 }
 KR_UNUSED static inline uint8_t* kr_text_write(uint8_t* at, KrStrView s) {
     if (s.len == 0) return at;
-    memcpy(at, s.ptr, s.len);
+    kr_text_copy(at, s);
     return at + s.len;
 }
 #define KR_TEXT_ADD(name, type)                                               \
@@ -1863,6 +1910,12 @@ void kr_rt_show_quoted_char(KrStr* to, uint32_t c) { kr_show_quoted_char(to, c);
 KrStrView kr_rt_strview_trim_wide(KrStrView s) { return kr_strview_trim_wide(s); }
 size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from) { return kr_text_find(s, needle, from); }
 size_t kr_rt_text_plain_end(KrStrView s, size_t start) { return kr_text_plain_end(s, start); }
+size_t kr_rt_text_next_of(KrStrView s, size_t start, const void* table) { return kr_text_next_of(s, start, table); }
+void kr_rt_text_add_doubled(KrStr* b, KrStrView s) { kr_text_add_doubled(b, s); }
+void kr_rt_text_add_html(KrStr* b, KrStrView s) { kr_text_add_html(b, s); }
+#if defined(__APPLE__)
+void kr_rt_text_copy_few(uint8_t* to, const uint8_t* from, size_t len) { kr_text_copy_few(to, from, len); }
+#endif
 void kr_rt_text_add_quoted(KrStr* b, KrStrView s) { kr_text_add_quoted(b, s); }
 bool kr_rt_split_next(KrSplit* it, KrStrView* part) { return kr_split_next(it, part); }
 bool kr_rt_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part) { return kr_split_part(s, separator, at, part); }
@@ -1995,11 +2048,12 @@ mod tests {
         };
         assert_eq!(min_and_max(KR_SHARED_RUNTIME_H), min_and_max(KRAKEN_RUNTIME_H));
         let defines = |c: &'static str| {
-            let is_one = |line: &&str| ["#define KR_FIXED(", "#define KR_INLINE "].iter().any(|start| line.starts_with(start));
+            let starts = ["#define KR_FIXED(", "#define KR_INLINE ", "#define KR_FLOAT_TO(", "#if defined(KR_CASTS_FIT)"];
+            let is_one = |line: &&str| starts.iter().any(|start| line.starts_with(start));
             c.lines().filter(is_one).collect::<Vec<_>>()
         };
         assert_eq!(defines(KR_SHARED_RUNTIME_H), defines(KRAKEN_RUNTIME_H));
-        assert_eq!(defines(KR_SHARED_RUNTIME_H).len(), 4);
+        assert_eq!(defines(KR_SHARED_RUNTIME_H).len(), 7);
 
         // All that writes C code, and the C code that goes into the parts as it is. `std_main.c` has the last ones.
         let mut writers = vec![

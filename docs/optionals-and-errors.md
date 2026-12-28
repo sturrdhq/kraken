@@ -28,7 +28,7 @@ fn main() {
 //> 36
 ```
 
-After the `else`, `ada` is a `&User` without the `?`. That is why the block has to leave: with `return`, `fail`, `break` or `continue`.
+After the `else`, `ada` is a `&User` without the `?`. So the block has two ways to end: it leaves with `return`, `fail`, `break` or `continue`, or its last line is the value to use.
 
 You can also give another value:
 
@@ -101,8 +101,40 @@ There are three ways to call such a function:
 | Way | What happens on an error |
 | :--- | :--- |
 | `try half(n)` | Your function ends with the same error, or with [one made out of it](ref-errors.md#to-another-type-of-error) |
-| `half(n) else err { ... }` | The block runs, and `err` is the error |
+| `half(n) else err { ... }` | The block runs, and `err` is the error. It leaves, or its last line is the value |
 | `half(n) else 0` | You get another value |
+
+## Go on after an error
+
+A block after `else` doesn't have to leave. If it goes on, its last line is the value. A call without a result needs no value:
+
+```kraken
+fn save(name: &str) fails str {
+    if name == "" { fail "no name" }
+}
+
+fn load(ok: bool) -> int fails str {
+    if !ok { fail "no file" }
+    return 7
+}
+
+fn main() {
+    save("") else err { print("not saved:", err) }
+
+    let count = load(false) else err {
+        print("not loaded:", err)
+        0
+    }
+    print(count)
+
+    save("") else _ {}
+}
+//> not saved: no name
+//> not loaded: no file
+//> 0
+```
+
+A block that goes on has to give the error a name, as in `else err { ... }`. If the error doesn't matter, write `else _ { ... }`. So you can see each place where a program drops an error. `load(false) else 0` needs no name, because the value that comes instead stands right there.
 
 ## Errors with more than a text
 
@@ -156,7 +188,7 @@ fn show(id: int) fails str {
 
 fn main() {
     for id in [1, 0, -1] {
-        show(id) else err { print("error:", err); continue }
+        show(id) else err { print("error:", err) }
     }
 }
 //> Ada

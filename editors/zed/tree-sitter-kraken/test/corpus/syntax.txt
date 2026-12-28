@@ -1915,3 +1915,87 @@ fn main() {
           (identifier)
           (arguments
             (identifier)))))))
+
+================================================================================
+Ranges with their end
+================================================================================
+
+fn main() {
+    for i in 1..=n { print(xs[..=i], xs[1..=2]) }
+    when c {
+        '0'..='9' | 'a'..='f' { print(1) }
+        -5..=-1 | LOW..300 { print(2) }
+        http.OK..=299 {}
+        _ {}
+    }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (for
+        (identifier)
+        (range
+          (number)
+          (identifier))
+        (block
+          (expression_statement
+            (call
+              (identifier)
+              (arguments
+                (index
+                  (identifier)
+                  (range
+                    (identifier)))
+                (index
+                  (identifier)
+                  (range
+                    (number)
+                    (number))))))))
+      (expression_statement
+        (when
+          (identifier)
+          (arm
+            (range_pattern
+              (character)
+              (character))
+            (range_pattern
+              (character)
+              (character))
+            (block
+              (expression_statement
+                (call
+                  (identifier)
+                  (arguments
+                    (number))))))
+          (arm
+            (range_pattern
+              (negative_number
+                (number))
+              (negative_number
+                (number)))
+            (range_pattern
+              (variant_pattern
+                (identifier))
+              (number))
+            (block
+              (expression_statement
+                (call
+                  (identifier)
+                  (arguments
+                    (number))))))
+          (arm
+            (range_pattern
+              (variant_pattern
+                (identifier)
+                (identifier))
+              (number))
+            (block))
+          (arm
+            (variant_pattern
+              (identifier))
+            (block)))))))

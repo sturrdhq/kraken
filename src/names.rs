@@ -1599,7 +1599,7 @@ impl Names<'_> {
                 self.expr(a);
                 self.expr(b);
             }
-            ExprKind::Range { start, end } => start.iter_mut().chain(end).for_each(|e| self.expr(e)),
+            ExprKind::Range { start, end, .. } => start.iter_mut().chain(end).for_each(|e| self.expr(e)),
             ExprKind::Cast { expr: e, ty } => {
                 self.expr(e);
                 self.type_expr(ty);
@@ -1846,6 +1846,11 @@ impl Names<'_> {
 
     /// Replaces the enum in a pattern such as `http.Status.Ok`, and returns the new variables.
     fn pattern(&mut self, pattern: &mut Pattern) -> Vec<Ident> {
+        if let Pattern::Range { start, end, .. } = pattern {
+            let mut names = self.pattern(start);
+            names.append(&mut self.pattern(end));
+            return names;
+        }
         let Pattern::Variant {
             module,
             qualifier,

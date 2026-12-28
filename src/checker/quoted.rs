@@ -3,17 +3,21 @@
 //! There, `"Ada"` is `str("Ada")` and `word` is `str(word)`: a text of its own. Where the type isn't known, as in
 //! `let x = "Ada"`, and where the text is only read, as in `name == "Ada"`, it stays a `&str`.
 //!
+//! Where a `&[u8]` is needed, `"GET "` is the bytes of this text: `line.starts_with("GET ")`. Only a text in quotes is, and a
+//! variable needs `name.bytes()`.
+//!
 //! The checker decides that for each text. It writes down the texts in quotes that aren't a `&str` in
 //! `Findings::expr_types`, and every other expression whose text is copied in `Findings::text_copies`. The IR reads it
 //! there, so the two always agree.
 
 use super::*;
 
-/// The type of a text in quotes where `expected` is needed: a `&str`, unless that has to be a `str`, or a pointer to a
-/// `&str` as in `line.split(" ").get(0) else "none"`. The text is in the program, so such a pointer is always good.
+/// The type of a text in quotes where `expected` is needed: a `&str`, unless that has to be a `str`, a `&[u8]`, or a pointer
+/// to a `&str` as in `line.split(" ").get(0) else "none"`. The text is in the program, so such a pointer is always good.
 fn quoted_type(expected: Option<&Type>) -> Type {
     match expected.map(Type::in_sum) {
         Some(Type::Str) => Type::Str,
+        Some(ty) if *ty == bytes_view() => bytes_view(),
         Some(Type::Ref { mutable: false, inner }) if **inner == Type::StrView => Type::make_ref(false, Type::StrView),
         _ => Type::StrView,
     }
@@ -94,7 +98,7 @@ pub(super) fn known_so_far<'t>(ty: &'t Type, next: Option<&Expr>) -> Option<&'t 
 
 /// The type to expect of a value that is only read.
 fn only_read<'t>(expr: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
-    expected.filter(|_| quoted_type(expected) == Type::StrView || !is_open(expr))
+    expected.filter(|_| [Type::StrView, bytes_view()].contains(&quoted_type(expected)) || !is_open(expr))
 }
 
 /// Whether a value of the type `ty` points to a text: a `&str`, also behind more pointers, and a `&mut str`.
@@ -124,7 +128,7 @@ pub(crate) fn has_only_quoted(expr: &Expr) -> bool {
 /// Whether `expr` can be a `wanted` if each text in quotes in it becomes a `str` where that needs one.
 pub(super) fn quoted_fits(expr: &Expr, wanted: &Type) -> bool {
     match (&expr.kind, wanted.in_sum()) {
-        (ExprKind::Literal(Literal::Str(_)), ty) => matches!(ty, Type::Str | Type::StrView),
+        (ExprKind::Literal(Literal::Str(_)), ty) => matches!(ty, Type::Str | Type::StrView) || *ty == bytes_view(),
         (ExprKind::List(items), Type::List(item) | Type::Array(item, _)) => items.iter().all(|e| quoted_fits(e, item)),
         (ExprKind::Map(entries), Type::Map(k, v)) => entries.iter().all(|(a, b)| quoted_fits(a, k) && quoted_fits(b, v)),
         _ => false,

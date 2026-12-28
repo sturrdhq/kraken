@@ -395,7 +395,7 @@ fn str.from_utf8(bytes: &[u8]) -> str?
 fn str.from_utf8(bytes: [u8]) -> str fails [u8]
 ```
 
-Text from bytes, if they are valid UTF-8. There are two forms:
+Text from bytes, if they are valid UTF-8. To only look at the bytes as text, without a copy, use [`data.text()`](ref-bytes.md#text-1). Here, you get a `str` of its own, and there are two forms:
 
 - **With a `&`,** it copies the bytes. If they aren't valid UTF-8, you get `none`.
 - **With a list that you own,** it takes the list over, so you can't use the list after that. If the bytes aren't valid UTF-8, the error is the list, so nothing is lost.
@@ -417,7 +417,7 @@ print(other)
 //> not a text: [72, 255]
 ```
 
-Take the second form if you don't need the bytes any more, for example after reading a file or a message. For a long text, that saves a copy and the memory for it.
+Take the form with your own list if you don't need the bytes any more, for example after reading a file or a message. For a long text, that saves a copy and the memory for it.
 
 An array such as `[u8; 4]` needs the `&`, and a part of a list such as `bytes[..4]` is borrowed already. So both are always copied.
 

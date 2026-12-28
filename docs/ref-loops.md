@@ -15,6 +15,7 @@ for name in ["Ada", "Grace"] {
 | Loop | Each round gives |
 | :--- | :--- |
 | `for i in 0..n` | The next number, up to `n - 1` |
+| `for i in 1..=n` | The next number, up to `n` |
 | `for x in &list`, `for x in list` | A `&T`, or a copy for small values such as `int` |
 | `for x in &mut list` | A `&mut T` |
 | [`for i, x in list`](#count-the-items) | The number of the item, from 0, and the item |
@@ -28,7 +29,7 @@ for name in ["Ada", "Grace"] {
 
 ## Ranges
 
-`a..b` goes from `a` to `b - 1`. If `b` isn't larger than `a`, there are no rounds. The number has the type of the two ends.
+`a..b` goes from `a` to `b - 1`. If `b` isn't larger than `a`, there are no rounds. The number has the type of the two ends. `a..=b` has `b` in it too.
 
 ```kraken body
 let mut sum = 0
@@ -36,11 +37,17 @@ for i in 1..5 { sum += i }
 print(sum)
 
 for i in 0..3 { print(i) }
+for c in 'a'..='c' { print(c) }
 //> 10
 //> 0
 //> 1
 //> 2
+//> a
+//> b
+//> c
 ```
+
+Between two letters, only `..=` is allowed, because `'a'..'z'` would leave out the `z`.
 
 There is no form for other steps or for going down. Use `while`, or calculate inside the loop: `let i = n - 1 - k`.
 

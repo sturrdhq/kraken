@@ -98,7 +98,7 @@ The text in a file. It does the same as [`fs.read_file`](std-fs.md#read_file).
 
 ## char.from and str.from_utf8
 
-[`char.from`](ref-bool-and-char.md#charfrom) makes a character from a number, and [`str.from_utf8`](ref-text.md#strfrom_utf8) makes text from bytes. It copies them, or takes over a list that you own.
+[`char.from`](ref-bool-and-char.md#charfrom) makes a character from a number, and [`str.from_utf8`](ref-text.md#strfrom_utf8) makes text from bytes. It copies them, or takes over a list that you own. [`data.text()`](ref-bytes.md#text-1) looks at them without a copy.
 
 ## Your own function with the same name
 

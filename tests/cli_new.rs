@@ -77,13 +77,8 @@ fn kraken(folder: &Path, args: &[&str]) -> Said {
     said(Command::new(env!("CARGO_BIN_EXE_kraken")).args(args).current_dir(folder))
 }
 
-/// Not every computer has every tool, such as the container of `scripts/linux-test.sh`.
 fn has(tool: &str) -> bool {
-    let there = Command::new(tool).arg("--version").output().is_ok();
-    if !there {
-        eprintln!("`{tool}` is missing here");
-    }
-    there
+    Command::new(tool).arg("--version").output().is_ok()
 }
 
 fn all_well(out: &str) -> Said {
@@ -140,9 +135,7 @@ Next steps:
 /// Nothing that a build makes is something to commit.
 #[test]
 fn git_ignores_what_a_build_makes() {
-    if !has("git") {
-        return;
-    }
+    assert!(has("git"), "this test needs git");
     let folder = Folder::new();
     // A name that is in the .gitignore as well must not hide anything.
     for name in ["main", "target", "src"] {
@@ -758,9 +751,7 @@ Running"
 
     #[test]
     fn downloads() {
-        if !has("curl") && !has("wget") {
-            return;
-        }
+        assert!(has("curl") || has("wget"), "this test needs curl or wget");
         let (folder, archive) = ready();
         let sum = checksum(&archive);
         let address = serve(vec![("/kraken.tar.gz", fs::read(&archive).expect("is there"))]);
