@@ -1589,7 +1589,7 @@ KR_UNUSED static inline bool kr_mul_ovf_i128(kr_i128 a, kr_i128 b, kr_i128* out)
     kr_u128 limit = neg ? ((kr_u128)1 << 127) : (((kr_u128)1 << 127) - 1);
     return ub > limit / ua;
 }
-#if defined(KR_CASTS_FIT) && __clang_major__ >= 14
+#if defined(KR_CASTS_FIT) && __clang_major__ >= (defined(__apple_build_version__) ? 15 : 14)
 #define KR_FLOAT_TO(name, type, v) ((type)(v))
 #else
 #define KR_FLOAT_TO(name, type, v) kr_f64_to_##name((double)(v))
