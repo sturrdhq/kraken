@@ -111,13 +111,12 @@ fn sc_half(k: &[u64; 4]) -> Halved {
         let mut t = t0
         u256_add(&mut t, &t1)
         sc_shorter(&mut best, &mut size, &r, &t, !negative)
-        // t0 + t1 has the sign of the larger one.
+        // t0 + t1 has the sign of t1, which is never smaller than t0: t1 = t0' + q * t1' with t0 = t1' and q >= 1.
         r = r0
         u256_add(&mut r, &r1)
-        let t0_is_larger = u256_less(&t1, &t0)
-        t = t0_is_larger ? t0 : t1
-        u256_sub(&mut t, t0_is_larger ? &t1 : &t0)
-        sc_shorter(&mut best, &mut size, &r, &t, t0_is_larger ? !negative : negative)
+        t = t1
+        u256_sub(&mut t, &t0)
+        sc_shorter(&mut best, &mut size, &r, &t, negative)
     }
     return best
 }

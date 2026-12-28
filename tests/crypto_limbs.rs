@@ -173,6 +173,20 @@ fn is_row(what: &str, row: &[[u64; 5]; 3], point: &GeP3) -> bool {
     return sums && is_same(what, &row[2], &fe_add(&both, &both))
 }
 
+/// Whether the digits are zero or odd, small enough, and give `n` again.
+fn is_naf_of(n: &[u64; 4], width: u64) -> bool {
+    let digits = wnaf_digits(n, width)
+    let mut all = [0u64; 4]
+    for j in 0usize..256 {
+        let digit = digits[255 - j] as i64
+        u256_double(&mut all)
+        if digit > 0 { u256_add(&mut all, &[digit as u64, 0u64, 0u64, 0u64]) }
+        if digit < 0 { u256_sub(&mut all, &[-digit as u64, 0u64, 0u64, 0u64]) }
+        if digit != 0 && (digit % 2 == 0 || digit.abs() >= 1 << (width - 1) as i64) { return false }
+    }
+    return all == *n
+}
+
 pub fn wrong_in_verify() -> int {
     let mut bytes = [0x66u8; 32]
     bytes[0] = 0x58
@@ -216,9 +230,20 @@ pub fn wrong_in_verify() -> int {
         let k = sc_reduce(&wide)
         numbers.push([k.read_u64_le(0), k.read_u64_le(8), k.read_u64_le(16), k.read_u64_le(24)])
     }
+    // Carries that go through a whole limb. No signature of a test gets there by chance.
+    let full = 0xffff_ffff_ffff_ffffu64
+    let carries: [[u64; 4]; 4] = [[full, 0u64, 0u64, 0u64], [full, full, 0u64, 0u64], [full - 14, full, full, 0u64], [full - 100, full, 0u64, 0u64]]
+    for n in carries {
+        if !is_naf_of(&n, 5u64) || !is_naf_of(&n, 8u64) { print("digits of", n); wrong += 1 }
+    }
     let mut long = 0
     for at, k in numbers {
         let half = sc_half(&k)
+        // [k]B - [k]B is zero, and [k]B - [k + 1]B isn't. For L - 1 and L - 2, d has 252 bits.
+        let mut more = k
+        u256_add(&mut more, &[1u64, 0u64, 0u64, 0u64])
+        if !ge_verify_vartime(&bytes_of(&k), &base, &ge_p3_zero(), &bytes_of(&k)) { print("refused", at); wrong += 1 }
+        if ge_verify_vartime(&bytes_of(&more), &base, &ge_p3_zero(), &bytes_of(&k)) { print("accepted", at); wrong += 1 }
         if (half.c[0] & 1u64) == 0u64 { print("even", at); wrong += 1 }
         let times_c = slow_times(&bytes_of(&half.c), &point)
         let times_d = slow_times(&bytes_of(&half.d), &point)
