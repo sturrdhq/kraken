@@ -8836,7 +8836,7 @@ fn main() {
             let has = |name: &str| found.iter().any(|l| l == name);
             assert_eq!((has("pop"), has("remove")), (takes, takes), "{value}");
             for name in [
-                "push", "insert", "append", "extend", "clear", "reverse", "truncate",
+                "push", "insert", "append", "extend", "clear", "reverse", "truncate", "remove_range",
             ] {
                 assert_eq!(has(name), !is_new, "{value}.{name}");
             }
@@ -8908,7 +8908,7 @@ fn main() {
         let array = labels("fn f(xs: &mut [int; 2]) {\n    xs.|\n}\n");
         assert!(array.contains(&"swap".to_string()), "{array:?}");
         for name in [
-            "insert", "remove", "append", "extend", "truncate", "reserve", "clear", "reverse",
+            "insert", "remove", "append", "extend", "truncate", "remove_range", "reserve", "clear", "reverse",
         ] {
             assert!(!array.contains(&name.to_string()), "{name}");
         }
@@ -9098,7 +9098,7 @@ fn main() {
                 &[
                     "len", "is_empty", "filter", "map", "find", "any", "all", "count", "retain", "sort_by",
                     "contains", "index_of", "push", "pop", "get", "slice", "swap", "insert", "remove", "append",
-                    "extend", "truncate", "reserve", "clear", "reverse",
+                    "extend", "truncate", "remove_range", "reserve", "clear", "reverse",
                 ],
             ),
             (

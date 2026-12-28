@@ -435,6 +435,13 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::List,
+        "remove_range",
+        "remove_range(start: usize, end: usize)",
+        true,
+        "Removes the items from `start` to just before `end`. A range outside of the list stops the program.",
+    ),
+    method(
+        On::List,
         "reserve",
         "reserve(n: usize)",
         true,
@@ -6577,7 +6584,7 @@ impl Walker {
             }
             ("join", Ty::List(_)) => Some(Ty::view()),
             ("get" | "swap" | "slice", Ty::List(_) | Ty::Array(..)) => Some(Ty::named("usize")),
-            ("remove" | "truncate", Ty::List(_)) | ("reserve", _) => Some(Ty::named("usize")),
+            ("remove" | "remove_range" | "truncate", Ty::List(_)) | ("reserve", _) => Some(Ty::named("usize")),
             ("next_key", Ty::Map(..)) => Some(Ty::reference(true, Ty::named("usize"))),
             ("get" | "contains" | "remove", Ty::Map(key, _)) => Some((**key).clone()),
             ("push", _) if is_text => Some(Ty::named("char")),
@@ -6617,7 +6624,7 @@ impl Walker {
             ("string", _) => Ty::named("str"),
             ("len", _) => Ty::named("usize"),
             ("push" | "push_str" | "swap" | "reserve", _) => Ty::Void,
-            ("insert" | "append" | "extend" | "truncate" | "clear" | "reverse", Ty::List(_)) => {
+            ("insert" | "append" | "extend" | "truncate" | "remove_range" | "clear" | "reverse", Ty::List(_)) => {
                 Ty::Void
             }
             ("pop" | "remove", Ty::List(item)) => Ty::opt(*item),

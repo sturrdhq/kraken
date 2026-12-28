@@ -25,7 +25,7 @@ impl<'a> FnChecker<'a> {
         if let Some(p) = &place {
             let verb = match op {
                 ListOp::Insert => "insert into",
-                ListOp::Remove => "remove from",
+                ListOp::Remove | ListOp::RemoveRange => "remove from",
                 ListOp::Append | ListOp::Extend => "append to",
                 ListOp::Truncate => "truncate",
                 ListOp::Clear => "clear",
@@ -36,15 +36,17 @@ impl<'a> FnChecker<'a> {
         let params = op.params(&item);
         if args.len() != params.len() || args.iter().any(|a| a.name.is_some()) {
             let names: Vec<&str> = params.iter().map(|(name, _)| *name).collect();
-            self.mistake(
-                "argument-form",
-                match names.len() {
-                    0 => format!("`.{name}()` takes no arguments"),
-                    1 => format!("`.{name}({})` expects 1 positional argument", names[0]),
-                    n => format!("`.{name}({})` expects {n} positional arguments", names.join(", ")),
-                },
-                span,
-            );
+            let message = match names.len() {
+                0 => format!("`.{name}()` takes no arguments"),
+                1 => format!("`.{name}({})` expects 1 positional argument", names[0]),
+                n => format!("`.{name}({})` expects {n} positional arguments", names.join(", ")),
+            };
+            let found = Diagnostic::error(message, span).with_code("argument-form");
+            if let (ListOp::RemoveRange, [CallArg { value: Expr { kind: ExprKind::Range { .. }, .. }, .. }]) = (op, args) {
+                self.report(found.with_help("write a comma in place of the `..`"));
+                return ExprInfo::void();
+            }
+            self.report(found);
             self.check_args(args);
             return if op == ListOp::Remove { ExprInfo::error() } else { ExprInfo::void() };
         }
@@ -78,7 +80,7 @@ impl<'a> FnChecker<'a> {
         if let Some((ty, value, at)) = stored {
             self.record_place_write(&place, ty, &value, at, name);
         }
-        if matches!(op, ListOp::Truncate | ListOp::Clear) {
+        if matches!(op, ListOp::Truncate | ListOp::RemoveRange | ListOp::Clear) {
             let own = (place.kind == PlaceKind::DirectVar && !place.through_ref).then_some(place.root).flatten();
             self.close_replaced(&ExprInfo { place: Some(place), ..recv }, &item);
             if op == ListOp::Clear

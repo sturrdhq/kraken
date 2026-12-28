@@ -3882,6 +3882,23 @@ impl<'a> CGenerator<'a> {
                      {drops}}}"
                 )
             }
+            // The list ends in front of them while the items go away, from the first one to the last.
+            ListOp::RemoveRange => {
+                let drop = self.emit_drop_call(elem, "&l->data[i]");
+                let drops = drop.map_or(String::new(), |drop| {
+                    format!("\x20   l->len = from;\n\x20   for (size_t i = from; i < to; i++) {drop};\n")
+                });
+                format!(
+                    "void kr_list_{m}_remove_range({list}* l, size_t from, size_t to, const KrAt* at) {{\n\
+                     \x20   size_t len = l->len;\n\
+                     \x20   if (KR_UNLIKELY(from > to || to > len)) kr_panic_part(from, to, len, at);\n\
+                     \x20   if (from == to) return;\n\
+                     {drops}\
+                     \x20   if (to < len) memmove(&l->data[from], &l->data[to], (len - to) * sizeof({ct}));\n\
+                     \x20   l->len = len - (to - from);\n\
+                     }}"
+                )
+            }
             ListOp::Reverse => format!(
                 "void kr_list_{m}_reverse({list}* l) {{\n\
                  \x20   for (size_t i = 0; i < l->len / 2; i++) {{\n\
@@ -8738,6 +8755,7 @@ impl<'a> CGenerator<'a> {
                     ListOp::Append => format!("append({lp}, v{})", args[0]),
                     ListOp::Extend => format!("extend({lp}, v{})", args[0]),
                     ListOp::Truncate => format!("truncate({lp}, {})", position(0)),
+                    ListOp::RemoveRange => format!("remove_range({lp}, {}, {}, {})", position(0), position(1), self.at(*at)),
                     ListOp::Clear => format!("truncate({lp}, 0)"),
                     ListOp::Reverse => format!("reverse({lp})"),
                 };
@@ -16731,6 +16749,11 @@ fn main() {
             ("xs.remove(0)", "index 1, len 0"),
             ("xs.clear()", "index 0, len 0"),
             ("xs.truncate(1)", "index 1, len 1"),
+            ("xs.remove_range(0, 1)", "index 1, len 0"),
+            ("xs.remove_range(0, 3)", "list part out of bounds: 0..3, len 2"),
+            ("xs.remove_range(2, 1)", "list part out of bounds: 2..1, len 2"),
+            ("xs.remove_range(before, 1)", "list part out of bounds: 18446744073709551615..1, len 2"),
+            ("xs.remove_range(3, 3)", "list part out of bounds: 3..3, len 2"),
             ("replace(&mut xs, [])", "index 0, len 0"),
         ];
         for (line, want) in lines {

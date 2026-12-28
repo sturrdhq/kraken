@@ -2760,3 +2760,16 @@ fn main() {}
 //> 7 |     print(page.users.value())
 //>   |                      ^^^^^
 //>   = help: only a function that has the lock can read the value: `page.users.with_lock(|value| ..)`
+
+=== a range where two positions belong
+fn main() {
+    let mut xs = [1, 2, 3]
+    xs.remove_range(0..2)
+    print(xs)
+}
+//> error: `.remove_range(start, end)` expects 2 positional arguments
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     xs.remove_range(0..2)
+//>   |     ^^^^^^^^^^^^^^^^^^^^^
+//>   = help: write a comma in place of the `..`

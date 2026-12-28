@@ -292,8 +292,7 @@ pub struct RequestReader {
     fn drop_input(&mut self) {
         let left = self.input.len() - self.at
         if self.at < left { return }
-        for i in 0..left { self.input[i] = self.input[self.at + i] }
-        self.input.truncate(left)
+        self.input.remove_range(0, self.at)
         self.at = 0
     }
 
