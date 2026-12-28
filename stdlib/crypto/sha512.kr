@@ -62,12 +62,9 @@ pub struct Sha512 {
             pos = need
         }
 
-        if n - pos >= 128 {
-            let mut w = [0u64; 80]
-            while n - pos >= 128 {
-                sha512_compress(&mut self.state, data[pos..pos + 128], &mut w)
-                pos += 128
-            }
+        while n - pos >= 128 {
+            sha512_compress(&mut self.state, data[pos..pos + 128])
+            pos += 128
         }
 
         let rem = n - pos
@@ -132,20 +129,27 @@ const SHA512_K: [u64; 80] = [
 ]
 
 fn sha512_compress_block(state: &mut [u64; 8], block: &[u8; 128]) {
-    let mut w = [0u64; 80]
-    sha512_compress(state, block[..], &mut w)
+    sha512_compress(state, block[..])
 }
 
-/// Works on the 128 bytes of `data`. `w` is only room for the words.
-fn sha512_compress(state: &mut [u64; 8], data: &[u8], w: &mut [u64; 80]) {
-    for i in 0usize..16 { w[i] = data.read_u64_be(i * 8) }
-    for i in 16usize..80 {
-        let x = w[i - 15]
-        let y = w[i - 2]
-        let s0 = ((x >> 1) | (x << 63)) ^ ((x >> 8) | (x << 56)) ^ (x >> 7)
-        let s1 = ((y >> 19) | (y << 45)) ^ ((y >> 61) | (y << 3)) ^ (y >> 6)
-        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1)
-    }
+/// Works on the 128 bytes of `data`.
+fn sha512_compress(state: &mut [u64; 8], data: &[u8]) {
+    let mut w0 = data.read_u64_be(0)
+    let mut w1 = data.read_u64_be(8)
+    let mut w2 = data.read_u64_be(16)
+    let mut w3 = data.read_u64_be(24)
+    let mut w4 = data.read_u64_be(32)
+    let mut w5 = data.read_u64_be(40)
+    let mut w6 = data.read_u64_be(48)
+    let mut w7 = data.read_u64_be(56)
+    let mut w8 = data.read_u64_be(64)
+    let mut w9 = data.read_u64_be(72)
+    let mut w10 = data.read_u64_be(80)
+    let mut w11 = data.read_u64_be(88)
+    let mut w12 = data.read_u64_be(96)
+    let mut w13 = data.read_u64_be(104)
+    let mut w14 = data.read_u64_be(112)
+    let mut w15 = data.read_u64_be(120)
 
     let mut a = state[0]
     let mut b = state[1]
@@ -156,121 +160,58 @@ fn sha512_compress(state: &mut [u64; 8], data: &[u8], w: &mut [u64; 80]) {
     let mut g = state[6]
     let mut h = state[7]
 
-    let mut i = 0usize
-    while i < 80 {
-        // Round i + 0
-        let mut t1 = h
-            .wrapping_add(
-                ((e >> 14) | (e << 50)) ^ ((e >> 18) | (e << 46)) ^ ((e >> 41) | (e << 23)),
-            )
-            .wrapping_add((e & f) ^ (~e & g))
-            .wrapping_add(SHA512_K[i])
-            .wrapping_add(w[i])
-        let mut t2 = (((a >> 28) | (a << 36)) ^
-            ((a >> 34) | (a << 30)) ^
-            ((a >> 39) | (a << 25))).wrapping_add((a & b) ^ (a & c) ^ (b & c))
-        d = d.wrapping_add(t1)
-        h = t1.wrapping_add(t2)
+    sha512_round(a, b, c, &mut d, e, f, g, &mut h, SHA512_K[0].wrapping_add(w0))
+    sha512_round(h, a, b, &mut c, d, e, f, &mut g, SHA512_K[1].wrapping_add(w1))
+    sha512_round(g, h, a, &mut b, c, d, e, &mut f, SHA512_K[2].wrapping_add(w2))
+    sha512_round(f, g, h, &mut a, b, c, d, &mut e, SHA512_K[3].wrapping_add(w3))
+    sha512_round(e, f, g, &mut h, a, b, c, &mut d, SHA512_K[4].wrapping_add(w4))
+    sha512_round(d, e, f, &mut g, h, a, b, &mut c, SHA512_K[5].wrapping_add(w5))
+    sha512_round(c, d, e, &mut f, g, h, a, &mut b, SHA512_K[6].wrapping_add(w6))
+    sha512_round(b, c, d, &mut e, f, g, h, &mut a, SHA512_K[7].wrapping_add(w7))
+    sha512_round(a, b, c, &mut d, e, f, g, &mut h, SHA512_K[8].wrapping_add(w8))
+    sha512_round(h, a, b, &mut c, d, e, f, &mut g, SHA512_K[9].wrapping_add(w9))
+    sha512_round(g, h, a, &mut b, c, d, e, &mut f, SHA512_K[10].wrapping_add(w10))
+    sha512_round(f, g, h, &mut a, b, c, d, &mut e, SHA512_K[11].wrapping_add(w11))
+    sha512_round(e, f, g, &mut h, a, b, c, &mut d, SHA512_K[12].wrapping_add(w12))
+    sha512_round(d, e, f, &mut g, h, a, b, &mut c, SHA512_K[13].wrapping_add(w13))
+    sha512_round(c, d, e, &mut f, g, h, a, &mut b, SHA512_K[14].wrapping_add(w14))
+    sha512_round(b, c, d, &mut e, f, g, h, &mut a, SHA512_K[15].wrapping_add(w15))
 
-        // Round i + 1
-        t1 = g
-            .wrapping_add(
-                ((d >> 14) | (d << 50)) ^ ((d >> 18) | (d << 46)) ^ ((d >> 41) | (d << 23)),
-            )
-            .wrapping_add((d & e) ^ (~d & f))
-            .wrapping_add(SHA512_K[i + 1])
-            .wrapping_add(w[i + 1])
-        t2 = (((h >> 28) | (h << 36)) ^
-            ((h >> 34) | (h << 30)) ^
-            ((h >> 39) | (h << 25))).wrapping_add((h & a) ^ (h & b) ^ (a & b))
-        c = c.wrapping_add(t1)
-        g = t1.wrapping_add(t2)
-
-        // Round i + 2
-        t1 = f
-            .wrapping_add(
-                ((c >> 14) | (c << 50)) ^ ((c >> 18) | (c << 46)) ^ ((c >> 41) | (c << 23)),
-            )
-            .wrapping_add((c & d) ^ (~c & e))
-            .wrapping_add(SHA512_K[i + 2])
-            .wrapping_add(w[i + 2])
-        t2 = (((g >> 28) | (g << 36)) ^
-            ((g >> 34) | (g << 30)) ^
-            ((g >> 39) | (g << 25))).wrapping_add((g & h) ^ (g & a) ^ (h & a))
-        b = b.wrapping_add(t1)
-        f = t1.wrapping_add(t2)
-
-        // Round i + 3
-        t1 = e
-            .wrapping_add(
-                ((b >> 14) | (b << 50)) ^ ((b >> 18) | (b << 46)) ^ ((b >> 41) | (b << 23)),
-            )
-            .wrapping_add((b & c) ^ (~b & d))
-            .wrapping_add(SHA512_K[i + 3])
-            .wrapping_add(w[i + 3])
-        t2 = (((f >> 28) | (f << 36)) ^
-            ((f >> 34) | (f << 30)) ^
-            ((f >> 39) | (f << 25))).wrapping_add((f & g) ^ (f & h) ^ (g & h))
-        a = a.wrapping_add(t1)
-        e = t1.wrapping_add(t2)
-
-        // Round i + 4
-        t1 = d
-            .wrapping_add(
-                ((a >> 14) | (a << 50)) ^ ((a >> 18) | (a << 46)) ^ ((a >> 41) | (a << 23)),
-            )
-            .wrapping_add((a & b) ^ (~a & c))
-            .wrapping_add(SHA512_K[i + 4])
-            .wrapping_add(w[i + 4])
-        t2 = (((e >> 28) | (e << 36)) ^
-            ((e >> 34) | (e << 30)) ^
-            ((e >> 39) | (e << 25))).wrapping_add((e & f) ^ (e & g) ^ (f & g))
-        h = h.wrapping_add(t1)
-        d = t1.wrapping_add(t2)
-
-        // Round i + 5
-        t1 = c
-            .wrapping_add(
-                ((h >> 14) | (h << 50)) ^ ((h >> 18) | (h << 46)) ^ ((h >> 41) | (h << 23)),
-            )
-            .wrapping_add((h & a) ^ (~h & b))
-            .wrapping_add(SHA512_K[i + 5])
-            .wrapping_add(w[i + 5])
-        t2 = (((d >> 28) | (d << 36)) ^
-            ((d >> 34) | (d << 30)) ^
-            ((d >> 39) | (d << 25))).wrapping_add((d & e) ^ (d & f) ^ (e & f))
-        g = g.wrapping_add(t1)
-        c = t1.wrapping_add(t2)
-
-        // Round i + 6
-        t1 = b
-            .wrapping_add(
-                ((g >> 14) | (g << 50)) ^ ((g >> 18) | (g << 46)) ^ ((g >> 41) | (g << 23)),
-            )
-            .wrapping_add((g & h) ^ (~g & a))
-            .wrapping_add(SHA512_K[i + 6])
-            .wrapping_add(w[i + 6])
-        t2 = (((c >> 28) | (c << 36)) ^
-            ((c >> 34) | (c << 30)) ^
-            ((c >> 39) | (c << 25))).wrapping_add((c & d) ^ (c & e) ^ (d & e))
-        f = f.wrapping_add(t1)
-        b = t1.wrapping_add(t2)
-
-        // Round i + 7
-        t1 = a
-            .wrapping_add(
-                ((f >> 14) | (f << 50)) ^ ((f >> 18) | (f << 46)) ^ ((f >> 41) | (f << 23)),
-            )
-            .wrapping_add((f & g) ^ (~f & h))
-            .wrapping_add(SHA512_K[i + 7])
-            .wrapping_add(w[i + 7])
-        t2 = (((b >> 28) | (b << 36)) ^
-            ((b >> 34) | (b << 30)) ^
-            ((b >> 39) | (b << 25))).wrapping_add((b & c) ^ (b & d) ^ (c & d))
-        e = e.wrapping_add(t1)
-        a = t1.wrapping_add(t2)
-
-        i += 8
+    // Each of the 80 words only needs the 16 before it, so these are enough. With all 80 in memory first, this takes a
+    // third longer.
+    for t in 1usize..5 {
+        w0 = sha512_next_word(w0, w1, w9, w14)
+        sha512_round(a, b, c, &mut d, e, f, g, &mut h, SHA512_K[t * 16].wrapping_add(w0))
+        w1 = sha512_next_word(w1, w2, w10, w15)
+        sha512_round(h, a, b, &mut c, d, e, f, &mut g, SHA512_K[t * 16 + 1].wrapping_add(w1))
+        w2 = sha512_next_word(w2, w3, w11, w0)
+        sha512_round(g, h, a, &mut b, c, d, e, &mut f, SHA512_K[t * 16 + 2].wrapping_add(w2))
+        w3 = sha512_next_word(w3, w4, w12, w1)
+        sha512_round(f, g, h, &mut a, b, c, d, &mut e, SHA512_K[t * 16 + 3].wrapping_add(w3))
+        w4 = sha512_next_word(w4, w5, w13, w2)
+        sha512_round(e, f, g, &mut h, a, b, c, &mut d, SHA512_K[t * 16 + 4].wrapping_add(w4))
+        w5 = sha512_next_word(w5, w6, w14, w3)
+        sha512_round(d, e, f, &mut g, h, a, b, &mut c, SHA512_K[t * 16 + 5].wrapping_add(w5))
+        w6 = sha512_next_word(w6, w7, w15, w4)
+        sha512_round(c, d, e, &mut f, g, h, a, &mut b, SHA512_K[t * 16 + 6].wrapping_add(w6))
+        w7 = sha512_next_word(w7, w8, w0, w5)
+        sha512_round(b, c, d, &mut e, f, g, h, &mut a, SHA512_K[t * 16 + 7].wrapping_add(w7))
+        w8 = sha512_next_word(w8, w9, w1, w6)
+        sha512_round(a, b, c, &mut d, e, f, g, &mut h, SHA512_K[t * 16 + 8].wrapping_add(w8))
+        w9 = sha512_next_word(w9, w10, w2, w7)
+        sha512_round(h, a, b, &mut c, d, e, f, &mut g, SHA512_K[t * 16 + 9].wrapping_add(w9))
+        w10 = sha512_next_word(w10, w11, w3, w8)
+        sha512_round(g, h, a, &mut b, c, d, e, &mut f, SHA512_K[t * 16 + 10].wrapping_add(w10))
+        w11 = sha512_next_word(w11, w12, w4, w9)
+        sha512_round(f, g, h, &mut a, b, c, d, &mut e, SHA512_K[t * 16 + 11].wrapping_add(w11))
+        w12 = sha512_next_word(w12, w13, w5, w10)
+        sha512_round(e, f, g, &mut h, a, b, c, &mut d, SHA512_K[t * 16 + 12].wrapping_add(w12))
+        w13 = sha512_next_word(w13, w14, w6, w11)
+        sha512_round(d, e, f, &mut g, h, a, b, &mut c, SHA512_K[t * 16 + 13].wrapping_add(w13))
+        w14 = sha512_next_word(w14, w15, w7, w12)
+        sha512_round(c, d, e, &mut f, g, h, a, &mut b, SHA512_K[t * 16 + 14].wrapping_add(w14))
+        w15 = sha512_next_word(w15, w0, w8, w13)
+        sha512_round(b, c, d, &mut e, f, g, h, &mut a, SHA512_K[t * 16 + 15].wrapping_add(w15))
     }
 
     state[0] = state[0].wrapping_add(a)
@@ -281,4 +222,31 @@ fn sha512_compress(state: &mut [u64; 8], data: &[u8], w: &mut [u64; 80]) {
     state[5] = state[5].wrapping_add(f)
     state[6] = state[6].wrapping_add(g)
     state[7] = state[7].wrapping_add(h)
+}
+
+/// One of the 80 rounds of SHA-512. The eight values change their places after each, so the caller names them in
+/// another order instead of moving them.
+fn sha512_round(
+    a: u64,
+    b: u64,
+    c: u64,
+    d: &mut u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: &mut u64,
+    word: u64,
+) {
+    let s1 = ((e >> 14) | (e << 50)) ^ ((e >> 18) | (e << 46)) ^ ((e >> 41) | (e << 23))
+    let t1 = (*h).wrapping_add(s1).wrapping_add(g ^ (e & (f ^ g))).wrapping_add(word)
+    let s0 = ((a >> 28) | (a << 36)) ^ ((a >> 34) | (a << 30)) ^ ((a >> 39) | (a << 25))
+    *d = (*d).wrapping_add(t1)
+    *h = t1.wrapping_add(s0).wrapping_add((a & b) | (c & (a | b)))
+}
+
+/// The word that comes 16 after `w0`, from the ones that come 0, 1, 9 and 14 after it.
+fn sha512_next_word(w0: u64, w1: u64, w9: u64, w14: u64) -> u64 {
+    let s0 = ((w1 >> 1) | (w1 << 63)) ^ ((w1 >> 8) | (w1 << 56)) ^ (w1 >> 7)
+    let s1 = ((w14 >> 19) | (w14 << 45)) ^ ((w14 >> 61) | (w14 << 3)) ^ (w14 >> 6)
+    return w0.wrapping_add(s0).wrapping_add(w9).wrapping_add(s1)
 }
