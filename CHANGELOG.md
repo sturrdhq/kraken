@@ -13,6 +13,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Repaired
 
 - `A(_, x) | B(_, x) { .. }` closes its values in the same order as two separate arms, so `x` first. Before, the value of the `_` closed first if the second pattern matched.
+- **`kraken docs` finds more names without their type**: `kraken docs from_utf8` shows `str.from_utf8`. The fields of structs, the variants of enums and the short names of errors are there too, such as `handle_signals`, `NotTrusted` and `needs-newer-kraken`. For a typing mistake, only the beginning of a name or one word of it, it suggests the nearest ones: `from_utf` and `utf8` lead to `str.from_utf8`.
 
 ## 0.5.1
 
