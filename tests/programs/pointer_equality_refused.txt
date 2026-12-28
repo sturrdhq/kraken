@@ -50,3 +50,97 @@ fn main() {
     print(1)
 }
 //> `same_place` is built in, so it can only be called
+
+=== a_star_too_many_on_the_left
+struct Job { id: int }
+
+fn is_in(jobs: &[&Job], what: &Job) -> bool {
+    for job in jobs {
+        if *job == what { return true }
+    }
+    return false
+}
+
+fn main() {
+    let job = Job(id: 1)
+    print(is_in(&[&job], &job))
+}
+//> cannot compare `Job` and `&Job` with `==`
+//> leave out the `*`: `job == what`
+
+=== a_star_too_many_on_the_right
+struct Job { id: int }
+
+fn is_in(jobs: &[&Job], what: &Job) -> bool {
+    for job in jobs {
+        if what != *job { return true }
+    }
+    return false
+}
+
+fn main() {
+    let job = Job(id: 1)
+    print(is_in(&[&job], &job))
+}
+//> cannot compare `&Job` and `Job` with `!=`
+//> leave out the `*`: `what != job`
+
+=== a_sign_too_many
+struct Job { id: int }
+
+fn is_in(jobs: &[&Job], what: &Job) -> bool {
+    for job in jobs {
+        if job == &what { return true }
+    }
+    return false
+}
+
+fn main() {
+    let job = Job(id: 1)
+    print(is_in(&[&job], &job))
+}
+//> cannot compare `&Job` and `&&Job` with `==`
+//> leave out the `&`: `job == what`
+
+=== a_sign_too_many_after_an_item
+struct Job { id: int }
+
+fn is_in(jobs: &[&Job], what: &Job) -> bool {
+    for job in jobs {
+        if jobs[0] == &what { return true }
+    }
+    return false
+}
+
+fn main() {
+    let job = Job(id: 1)
+    print(is_in(&[&job], &job))
+}
+//> cannot compare `&Job` and `&&Job` with `==`
+//> leave out the `&`: `jobs[0] == what`
+
+=== a_value_and_a_pointer_to_it
+struct Point { x: int }
+
+fn main() {
+    let a = Point(x: 1)
+    let mut b = Point(x: 1)
+    let p = &a
+    print(a == p)
+    b.x += 1
+}
+//> cannot compare `Point` and `&Point` with `==`
+//> write `a == *p`
+
+=== a_pointer_that_can_change_it
+struct Point { x: int }
+
+fn main() {
+    let a = Point(x: 1)
+    let mut b = Point(x: 1)
+    let p = &a
+    print(p == &mut b)
+    b.x += 1
+}
+//> cannot compare `&Point` and `&mut Point` with `==`
+//> compare the values: `*p == b`

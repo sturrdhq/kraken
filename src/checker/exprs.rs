@@ -1,5 +1,5 @@
 use super::generics::is_known;
-use super::wording::same_place_instead;
+use super::wording::{how_to_meet, same_place_instead};
 use super::*;
 use crate::arm_numbers::{self, Seen};
 use crate::names::{module_of, without_modules};
@@ -1100,9 +1100,9 @@ impl<'a> FnChecker<'a> {
                     || matches!((&l.ty, &r.ty), (Type::Optional(inner), Type::Optional(_)) if **inner == Type::Unknown);
                 if !compat {
                     let message = format!("cannot compare `{}` and `{}` with `{}`", l.ty, r.ty, op.as_str());
-                    let found = Diagnostic::error(message, span)
-                        .with_code("cannot-compare")
-                        .with_some_help(how_to_compare(&l.ty, left, &r.ty, right));
+                    let help = how_to_compare(&l.ty, left, &r.ty, right);
+                    let help = help.or_else(|| how_to_meet(&l.ty, left, op.as_str(), &r.ty, right));
+                    let found = Diagnostic::error(message, span).with_code("cannot-compare").with_some_help(help);
                     self.report(found);
                     return ExprInfo::error();
                 }

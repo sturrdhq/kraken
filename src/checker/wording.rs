@@ -110,6 +110,50 @@ pub(super) fn how_to_compare(a_ty: &Type, a: &Expr, b_ty: &Type, b: &Expr) -> Op
     letter.or_else(text).or_else(whole).or_else(|| how_to_fit(a_ty, b_ty).map(str::to_string))
 }
 
+/// The help for `a == b`, if one side is a pointer to what the other side is, or if only one of the pointers can change its value.
+/// Mostly there is a `*` or a `&` too many.
+pub(super) fn how_to_meet(a_ty: &Type, a: &Expr, op: &str, b_ty: &Type, b: &Expr) -> Option<String> {
+    let behind = |mut ty: &Type| {
+        let mut pointers = 0_u32;
+        while let Type::Ref { inner, .. } = ty
+            && !is_view(ty)
+        {
+            (ty, pointers) = (&**inner, pointers + 1);
+        }
+        (pointers, ty.clone())
+    };
+    // The sign in front of a side, and the rest of it.
+    let parts = |side: &Expr| match &side.kind {
+        ExprKind::Unary { op: UnaryOp::Ref, expr } => Some(("&", expr.text_before_dot()?)),
+        ExprKind::Unary { op: UnaryOp::RefMut, expr } => Some(("&mut", expr.text_before_dot()?)),
+        ExprKind::Unary { op: UnaryOp::Deref, expr } => Some(("*", expr.text_before_dot()?)),
+        _ => Some(("", side.text_before_dot()?)),
+    };
+    let whole = |(sign, rest): &(&str, String)| if *sign == "&mut" { format!("&mut {rest}") } else { format!("{sign}{rest}") };
+    let ((a_pointers, a_value), (b_pointers, b_value)) = (behind(a_ty), behind(b_ty));
+    if a_value != b_value {
+        return None;
+    }
+    let (left, right) = (parts(a)?, parts(b)?);
+    // The value behind the pointer that a side is.
+    let value = |side: &(&str, String)| if side.0.starts_with('&') { side.1.clone() } else { format!("*{}", whole(side)) };
+    if a_pointers == b_pointers {
+        return Some(format!("compare the values: `{} {op} {}`", value(&left), value(&right)));
+    }
+    let left_is_deeper = a_pointers > b_pointers;
+    let (deep, other) = if left_is_deeper { (&left, &right) } else { (&right, &left) };
+    let in_order = |deep: String, other: String| match left_is_deeper {
+        true => format!("`{deep} {op} {other}`"),
+        false => format!("`{other} {op} {deep}`"),
+    };
+    Some(match (deep.0, other.0) {
+        _ if a_pointers.abs_diff(b_pointers) > 1 => return None,
+        (_, "*") => format!("leave out the `*`: {}", in_order(whole(deep), other.1.clone())),
+        (sign @ ("&" | "&mut"), _) => format!("leave out the `{sign}`: {}", in_order(deep.1.clone(), whole(other))),
+        _ => format!("write {}", in_order(value(deep), whole(other))),
+    })
+}
+
 /// The help for a text where its bytes are needed.
 fn text_as_bytes(needed: &Type, actual: &Type, value: &Expr) -> Option<String> {
     let is_list = matches!(needed, Type::List(_)) && is_bytes(needed);
