@@ -824,7 +824,7 @@ impl<'a> FnChecker<'a> {
                     }
                     Type::Error => ExprInfo::error(),
                     Type::CPtr { .. } => {
-                        self.report(c_types::only_c_reads(&info.ty, span));
+                        self.report(c_types::only_c_reads(self.registry, &info.ty, span));
                         ExprInfo::error()
                     }
                     other => {
@@ -2484,7 +2484,7 @@ impl<'a> FnChecker<'a> {
         self.keep_temp(&mut info);
         let Type::Fallible { ok, err } = info.ty else {
             let message = format!("`try` can only be used on a `fails` expression, found `{}`", info.ty);
-            let help = self.wait_first(&info.ty, Some(inner), "");
+            let help = self.wait_first(&info.ty, Some(inner), "").or_else(|| self.parks_always(inner, "try"));
             self.report(Diagnostic::error(message, span).with_code("wrong-try").with_some_help(help));
             return ExprInfo::error();
         };
@@ -2919,7 +2919,9 @@ impl<'a> FnChecker<'a> {
                         span,
                     )
                     .with_code("wrong-else")
-                    .with_some_help(self.wait_first(&other, Some(inner), " else ...")),
+                    .with_some_help(
+                        self.wait_first(&other, Some(inner), " else ...").or_else(|| self.parks_always(inner, "else")),
+                    ),
                     Unwrap::If(_) if other == Type::Void => self.gives_nothing(inner),
                     Unwrap::If(_) if other.is_never() => {
                         Diagnostic::error("this never gives a value", inner.span).with_code("condition-type")

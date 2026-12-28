@@ -14,8 +14,12 @@ use crate::types::{CLayout, CPlace, MAX_ARRAY_BYTES, Type};
 
 /// These lines come before the questions, and after the headers. A header can have macros with any name, so each name here
 /// starts with `kr_` or `__`.
-pub const RULES: &[&str] =
-    &["struct kr_type { int kr_n; };", "#pragma clang diagnostic warning \"-Wincompatible-pointer-types\"", SHOW];
+pub const RULES: &[&str] = &[
+    "struct kr_type { int kr_n; };",
+    "#pragma clang diagnostic warning \"-Wincompatible-pointer-types\"",
+    "#pragma clang diagnostic warning \"-Wincompatible-function-pointer-types\"",
+    SHOW,
+];
 
 /// clang calls a function like this one for each field that it shows, and says in a note which field that is. It also shows
 /// the fields of parts without a name. An older clang can't do that, and then no field is shown.
@@ -48,6 +52,8 @@ pub struct Texts {
     types: HashMap<(usize, usize), [String; 2]>,
     /// The names of all fields that a struct has in C.
     names: HashMap<usize, Vec<String>>,
+    /// The types of functions, without other names for types.
+    pub functions: HashMap<usize, String>,
 }
 
 impl Texts {
@@ -55,13 +61,16 @@ impl Texts {
         let mut texts = Texts::default();
         for warning in warnings {
             let text = &warning.message;
+            let types = text.split_once("with an expression of type '").map(|(_, types)| {
+                let types = types.strip_suffix("')").or_else(|| types.strip_suffix('\'')).unwrap_or(types);
+                types.split_once("' (aka '").unwrap_or((types, types))
+            });
             match warning.place {
                 Some(Place::Field(i, k)) => {
-                    let Some((_, types)) = text.split_once("with an expression of type '") else { continue };
-                    let types = types.strip_suffix("')").or_else(|| types.strip_suffix('\'')).unwrap_or(types);
-                    let (written, plain) = types.split_once("' (aka '").unwrap_or((types, types));
+                    let Some((written, plain)) = types else { continue };
                     texts.types.entry((i, k)).or_insert_with(|| [written.to_string(), plain.to_string()]);
                 }
+                Some(Place::ByName(i)) => texts.functions.extend(types.map(|(_, plain)| (i, plain.to_string()))),
                 Some(Place::Whole(i)) if text.starts_with("(\"") => {
                     let name = text.split("\", \"").nth(3).and_then(|name| name.split('"').next());
                     texts.names.entry(i).or_default().extend(name.map(str::to_string));

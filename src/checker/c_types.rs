@@ -78,16 +78,28 @@ pub(super) fn pointer_type(
 }
 
 /// `*p` or `p.field`, where `p` is a C pointer.
-pub(super) fn only_c_reads(ty: &Type, span: Span) -> Diagnostic {
-    Diagnostic::error(format!("only C can read what `{ty}` points to"), span)
-        .with_code("c-pointer-read")
-        .with_help("pass it to a C function that gives the value")
+pub(super) fn only_c_reads(registry: &TypeRegistry, ty: &Type, span: Span) -> Diagnostic {
+    let (message, help) = match ty {
+        Type::CPtr { inner, .. } if matches!(**inner, Type::Struct(_)) && !registry.is_c_value(inner) => (
+            format!("only C can read what `{ty}` points to"),
+            format!(
+                "write the fields that you need in the `extern` block, such as `struct {inner} {{ .. }}`, or pass it to a \
+                 C function"
+            ),
+        ),
+        _ => (
+            format!("`{ty}` is a pointer of C, so the value has to be copied first"),
+            "write `c.read(p)` with the pointer itself, so without a `*`, and `import \"std/c\"`".to_string(),
+        ),
+    };
+    Diagnostic::error(message, span).with_code("c-pointer-read").with_help(help)
 }
 
 /// The mistake of using a struct of C by itself.
 pub(super) fn struct_without_pointer(name: &str, span: Span) -> Diagnostic {
     Diagnostic::error(format!("`{name}` is a struct of C, so only a pointer to it can be used"), span)
         .with_code("c-struct-value")
+        .with_note(format!("with fields in the `extern` block it is also a value, such as `struct {name} {{ .. }}`"))
         .with_help(format!("write `*mut {name}`, or `*{name}` if C only reads it"))
 }
 
@@ -120,7 +132,8 @@ impl ProgramChecker<'_> {
         let written = f.params.iter().map(|param| &param.ty).chain(&f.return_type);
         let types = sig.params.iter().map(|(_, ty, _)| ty).chain(f.return_type.is_some().then_some(&sig.return_type));
         for (i, (written, ty)) in written.zip(types).enumerate() {
-            let is_known = ty.is_error() || is_plain(ty) || c_pointer(ty).is_some() || written.is_c_part();
+            let is_known = ty.is_error() || is_plain(ty) || c_pointer(ty).is_some() || self.registry.is_c_value(ty);
+            let is_known = is_known || written.is_c_part();
             if is_known || i < sig.params.len() && self.check_c_calls_back(&f.name, written, ty) {
                 continue;
             }
@@ -150,7 +163,9 @@ pub(super) fn c_help(registry: &TypeRegistry, ty: &Type) -> String {
         Type::Void => "leave out the `->`".to_string(),
         Type::Optional(_) => "only a pointer or a function can be `none` in C".to_string(),
         Type::Struct(name) if registry.is_c_value(ty) => {
-            format!("a function of C can't take or give the struct itself here yet, only a pointer such as `*{name}`")
+            format!(
+                "a function that C calls can't take or give the struct itself yet, only a pointer such as `*{name}`"
+            )
         }
         Type::Struct(_) | Type::Enum(_) => {
             "declare the struct in the `extern` block, and use a pointer to it".to_string()
