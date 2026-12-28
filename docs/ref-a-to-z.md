@@ -47,6 +47,9 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`.abs`](ref-all-methods.md#abs) |  |
 | [`acos`](std-math.md#acos) | `std/math` · Computes the arccosine of `x` (result in radians). |
 | [`.all`](ref-lists.md#all) | Whether f says yes to every item. |
+| [`Answer`](std-http.md#answer) | `std/http` · What a server has sent back, all of it. |
+| [`Answer.json`](std-http.md#answerjson) | `std/http` · Reads the body as JSON. |
+| [`Answer.text`](std-http.md#answertext) | `std/http` · Returns the body as text. |
 | [`.any`](ref-lists.md#any) | Whether f says yes to at least one item. |
 | [`.append`](ref-lists.md#append) | Moves all items of another list to the end of this one. |
 | [`append_bytes`](std-fs.md#append_bytes) | `std/fs` · Appends raw `data` bytes to the file at `path`, creating it if it does not exist. |
@@ -101,6 +104,31 @@ Every keyword, operator, type, function and method, with a link to where it is e
 
 | Name | What it is |
 | :--- | :--- |
+| [`Call`](std-http.md#call) | `std/http` · A call to a server. |
+| [`Call.any_status`](std-http.md#callany_status) | `std/http` · Returns every answer, also one such as 404 or 500, or a redirect that isn't followed. |
+| [`Call.basic`](std-http.md#callbasic) | `std/http` · Sends a name and a password. |
+| [`Call.bearer`](std-http.md#callbearer) | `std/http` · Sends a token, as most services want their keys: `Authorization: Bearer <token>`. |
+| [`Call.body`](std-http.md#callbody) | `std/http` · Sends these bytes. |
+| [`Call.delete`](std-http.md#calldelete) | `std/http` · Deletes what is at this address. |
+| [`Call.form`](std-http.md#callform) | `std/http` · Adds a field of a form, as a browser sends it. |
+| [`Call.get`](std-http.md#callget) | `std/http` · Asks for what is at this address. |
+| [`Call.head`](std-http.md#callhead) | `std/http` · Asks only for the status and the headers, without the body. |
+| [`Call.header`](std-http.md#callheader) | `std/http` · Sets a header. |
+| [`Call.json`](std-http.md#calljson) | `std/http` · Sends a value as JSON. |
+| [`Call.max_bytes`](std-http.md#callmax_bytes) | `std/http` · How large the body of the answer can be, also after it is unpacked. |
+| [`Call.new`](std-http.md#callnew) | `std/http` · A call with any method. |
+| [`Call.part`](std-http.md#callpart) | `std/http` · Adds one part to the path: `.part("a/b")` adds `/a%2Fb`. |
+| [`Call.patch`](std-http.md#callpatch) | `std/http` · Changes a part of what is at this address. |
+| [`Call.post`](std-http.md#callpost) | `std/http` · Sends something to this address, such as a form or a question. |
+| [`Call.put`](std-http.md#callput) | `std/http` · Puts something at this address, and replaces what is there. |
+| [`Call.query`](std-http.md#callquery) | `std/http` · Adds a name and a value after the `?` of the address. |
+| [`Call.read_json`](std-http.md#callread_json) | `std/http` · Sends the call, and reads the answer as JSON. |
+| [`Call.redirects`](std-http.md#callredirects) | `std/http` · Follows at most so many redirects. |
+| [`Call.send`](std-http.md#callsend) | `std/http` · Sends the call, and waits for the whole answer. |
+| [`Call.timeout_ms`](std-http.md#calltimeout_ms) | `std/http` · How long all of it can take, with redirects. |
+| [`Call.trust`](std-http.md#calltrust) | `std/http` · Trusts these certificates, and not those of the system. |
+| [`CallError`](std-http.md#callerror) | `std/http` · Why a call didn't work. |
+| [`CallError.is_status`](std-http.md#callerroris_status) | `std/http` · Whether the server has answered with this status, such as 404. |
 | [`catch_panic`](std-sync.md#catch_panic) | `std/sync` · Runs a function and returns its result, or `none` if it had a panic, such as for an index that is too large. |
 | [`cbrt`](std-math.md#cbrt) | `std/math` · Computes the cube root of `x`. |
 | [`.ceil`](ref-floats.md#ceil) | The next whole number above, as a float. |
@@ -122,7 +150,8 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Codable`](std-json.md#codable) | `std/json` · How a type becomes JSON, where the names or some of the fields are different from the struct. |
 | [`Codable.fields`](std-json.md#codablefields) | `std/json` · What is different, by the name of the field. |
 | [`Connection`](std-http.md#connection) | `std/http` · A connection that has left HTTP, such as for WebSockets. |
-| [`Connection.close_now`](std-http.md#connectionclose_now) | `std/http` · Closes the connection now, and waits up to `timeout_ms` until the other side has got everything. |
+| [`Connection.clone_handle`](std-http.md#connectionclone_handle) | `std/http` · Returns another handle for the same connection, so that one task can read while others write. |
+| [`Connection.close_now`](std-http.md#connectionclose_now) | `std/http` · Gives back this handle now. |
 | [`Connection.new`](std-http.md#connectionnew) | `std/http` · `input` is what somebody has already read from `stream`, but not used. |
 | [`Connection.park`](std-http.md#connectionpark) | `std/http` · Does the same as `park_with` without a `state`. |
 | [`Connection.park_with`](std-http.md#connectionpark_with) | `std/http` · Lets the connection wait without a task until there is something to read. |
@@ -130,12 +159,13 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Connection.peer_ip`](std-http.md#connectionpeer_ip) | `std/http` · The address of the other side, such as `127.0.0.1`. |
 | [`Connection.peer_port`](std-http.md#connectionpeer_port) | `std/http` · The port of the other side. |
 | [`Connection.read`](std-http.md#connectionread) | `std/http` · Adds the next bytes to the end of `buf`, at most `max`, and returns how many. |
+| [`Connection.shutdown`](std-http.md#connectionshutdown) | `std/http` · Ends the connection at once for all handles and in both directions, such as for somebody who is too slow. |
 | [`Connection.shutdown_write`](std-http.md#connectionshutdown_write) | `std/http` · Says that no more will be written. |
 | [`Connection.wait`](std-http.md#connectionwait) | `std/http` · Waits up to `timeout_ms` (negative for no limit) until there is something to read, and returns why it ended. |
 | [`Connection.write_all`](std-http.md#connectionwrite_all) | `std/http` · Writes all of `data` within `timeout_ms` (negative for no limit). |
-| [`Connection.write_parts`](std-http.md#connectionwrite_parts) | `std/http` · See `net.TcpStream.write_parts`. |
-| [`Connection.write_some`](std-http.md#connectionwrite_some) | `std/http` · See `net.TcpStream.write_some`. |
-| [`Connection.write_str`](std-http.md#connectionwrite_str) | `std/http` · Writes all of `text` within `timeout_ms` (negative for no limit). |
+| [`Connection.write_parts`](std-http.md#connectionwrite_parts) | `std/http` · Writes `first` and then `rest`. |
+| [`Connection.write_some`](std-http.md#connectionwrite_some) | `std/http` · Writes as much of both as there is room for, and never waits. |
+| [`Connection.write_str`](std-http.md#connectionwrite_str) | `std/http` · Writes all of `text` within `timeout_ms`. |
 | [`const`](ref-variables.md#const) | A constant is a value that the compiler works out while it builds the program. |
 | [`constant_time_eq`](std-crypto.md#constant_time_eq) | `std/crypto` · Compares two byte slices in constant time with respect to their contents. |
 | [`constant_time_eq`](std-hash.md#constant_time_eq) | `std/hash` · Returns whether the bytes are the same. |
@@ -287,6 +317,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | Name | What it is |
 | :--- | :--- |
 | [`.get`](ref-all-methods.md#get) |  |
+| [`get`](std-http.md#get) | `std/http` · Loads an address, such as `http.get("https://example.com")`. |
 | [`.get_or_insert`](ref-maps.md#get_or_insert) | A &mut to the value of this key. |
 | [`gunzip`](std-compress.md#gunzip) | `std/compress` · Decompresses gzip data (RFC 1952), returning at most `max_bytes` bytes. |
 | [`gzip`](std-compress.md#gzip) | `std/compress` · Compresses `data` into gzip format (RFC 1952) at the default level (`DEFAULT_LEVEL`, 6). |
@@ -602,6 +633,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Response.redirect`](std-http.md#responseredirect) | `std/http` · Sends the browser to another address. |
 | [`Response.set_cookie`](std-http.md#responseset_cookie) | `std/http` · Gives a cookie to the browser. |
 | [`Response.shared_file`](std-http.md#responseshared_file) | `std/http` · Like `file`, but all responses use the same bytes, and `file` needs a copy for each. |
+| [`Response.take_over`](std-http.md#responsetake_over) | `std/http` · Leaves HTTP, such as for a WebSocket: the server says that both sides speak `protocol` from now on, and then `run` gets the connection. |
 | [`Response.text`](std-http.md#responsetext) | `std/http` · A response with plain text. |
 | [`Response.to_bytes`](std-http.md#responseto_bytes) | `std/http` · Returns the bytes to send as the answer to `request`. |
 | [`Response.wrong_method`](std-http.md#responsewrong_method) | `std/http` · The error for a path that exists, but only for these methods. |
@@ -787,10 +819,13 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TcpListener.close_now`](std-net.md#tcplistenerclose_now) | `std/net` · Closes the listening socket immediately (safe to call more than once). |
 | [`TcpListener.port`](std-net.md#tcplistenerport) | `std/net` · Returns the local port this listener is bound to (useful after binding port `0`). |
 | [`TcpStream`](std-net.md#tcpstream) | `std/net` · A connected TCP stream. |
+| [`TcpStream.close`](std-net.md#tcpstreamclose) | `std/net` · Releases this handle (also runs automatically at end of scope). |
+| [`TcpStream.close_now`](std-net.md#tcpstreamclose_now) | `std/net` · Releases this handle immediately (safe to call more than once). |
 | [`TcpStream.connect`](std-net.md#tcpstreamconnect) | `std/net` · Connects to `host` and `port` within `timeout_ms` (negative for no limit). |
 | [`TcpStream.park`](std-net.md#tcpstreampark) | `std/net` · Parks an idle connection without holding a task stack while waiting. |
 | [`TcpStream.park_with`](std-net.md#tcpstreampark_with) | `std/net` · Parks an idle connection with one extra owned value `state` (which cannot contain borrows). |
 | [`TcpStream.read`](std-net.md#tcpstreamread) | `std/net` · Reads up to `max` bytes into `buf`, waiting up to `timeout_ms`. |
+| [`TcpStream.shutdown`](std-net.md#tcpstreamshutdown) | `std/net` · Ends the connection at once for all handles and in both directions. |
 | [`TcpStream.shutdown_write`](std-net.md#tcpstreamshutdown_write) | `std/net` · Half-closes the write side of the TCP connection (reading still works). |
 | [`TcpStream.wait`](std-net.md#tcpstreamwait) | `std/net` · Waits up to `timeout_ms` (negative for no limit) until data is readable, EOF arrives, or graceful shutdown is requested via `stop()` / `stop_on_signals()`. |
 | [`TcpStream.write_all`](std-net.md#tcpstreamwrite_all) | `std/net` · Writes all bytes of `data` within `timeout_ms`. |
@@ -816,8 +851,10 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`TlsStream.park_with`](std-tls.md#tlsstreampark_with) | `std/tls` · Parks an idle TLS connection with one extra owned value `state` (which cannot contain borrows). |
 | [`TlsStream.protocol`](std-tls.md#tlsstreamprotocol) | `std/tls` · Returns the ALPN protocol negotiated during the handshake, or `""` if none was chosen. |
 | [`TlsStream.read`](std-tls.md#tlsstreamread) | `std/tls` · Reads up to `max` decrypted bytes into `buf`, waiting up to `timeout_ms` (negative for no limit). |
+| [`TlsStream.shutdown`](std-tls.md#tlsstreamshutdown) | `std/tls` · Ends the connection at once for all handles and in both directions, without a `close_notify`. |
 | [`TlsStream.shutdown_write`](std-tls.md#tlsstreamshutdown_write) | `std/tls` · Sends a TLS `close_notify` alert within `timeout_ms` so the peer knows no more data will be sent. |
 | [`TlsStream.upgrade`](std-tls.md#tlsstreamupgrade) | `std/tls` · Upgrades an already-open `TcpStream` to client TLS (for protocols such as PostgreSQL or SMTP STARTTLS). |
+| [`TlsStream.wait`](std-tls.md#tlsstreamwait) | `std/tls` · Waits up to `timeout_ms` (negative for no limit) until `read` has something to give, or the other side has ended the connection. |
 | [`TlsStream.write_all`](std-tls.md#tlsstreamwrite_all) | `std/tls` · Encrypts and writes all bytes of `data` within `timeout_ms` (negative for no limit). |
 | [`TlsStream.write_parts`](std-tls.md#tlsstreamwrite_parts) | `std/tls` · Encrypts and sends `first` and then `rest`. |
 | [`TlsStream.write_some`](std-tls.md#tlsstreamwrite_some) | `std/tls` · Encrypts and sends as much of `first` and then of `rest` as there is room for right now, and never waits. |

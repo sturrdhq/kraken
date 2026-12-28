@@ -1,4 +1,4 @@
-import Shared from "std/sync"
+import { Shared } from "std/sync"
 
 /// The content of a response.
 pub enum Body {
@@ -28,9 +28,17 @@ pub struct Response {
     pub body: Body
     // Closes the connection after this response, also if the other side could use it again.
     pub close: bool
+    // What happens with the connection after this response, instead of the next request.
+    then: Leaving?
 
     pub fn new(status: Status) -> Response {
-        return Response(status: status, headers: Headers.new(), body: Body.Bytes([]), close: false)
+        return Response(
+            status: status,
+            headers: Headers.new(),
+            body: Body.Bytes([]),
+            close: false,
+            then: none,
+        )
     }
 
     pub fn text(status: Status, body: &str) -> Response {
@@ -94,6 +102,51 @@ pub struct Response {
         return response
     }
 
+    /// Leaves HTTP, such as for a WebSocket: the server says that both sides speak `protocol` from now on, and then `run`
+    /// gets the connection.
+    ///
+    ///     fn echo(_request: &Request) -> Response { return Response.take_over("echo", talk) }
+    ///
+    ///     fn talk(conn: Connection) {
+    ///         let mut conn = conn
+    ///         // `Ready`: there is something to read. The others: a minute of silence, or the server stops.
+    ///         while conn.wait(60000) == WakeReason.Ready {
+    ///             let mut data: [u8] = []
+    ///             let size = conn.read(&mut data, 4096, 0) else _ { return }
+    ///             if size == 0 { return }
+    ///             conn.write_all(&data, 10000) else _ { return }
+    ///         }
+    ///         conn.write_str("bye\n", 1000) else _ { return }
+    ///     }
+    ///
+    /// If the request didn't ask for this protocol, the visitor gets `426 Upgrade Required` and `run` isn't called. If
+    /// too many connections are taken over already, it is `503 Service Unavailable`, see
+    /// `ServerConfig.max_taken_connections`.
+    ///
+    /// A panic in `run` ends only this visitor. If you have made more handles with `Connection.clone_handle`, the
+    /// connection stays open until the last one is gone or calls `shutdown`.
+    ///
+    /// The limits of the server don't count for the connection any more. So give each wait a time, because a visitor who
+    /// is gone doesn't always say so.
+    ///
+    /// When the server stops, `wait` returns `Stopped`. What you still do then, such as waiting for the answer to a
+    /// goodbye, has to take less time than `ServerConfig.shutdown_timeout_ms`, or `listen` fails.
+    ///
+    /// While `run` waits, it keeps its task, which needs 12 to 21 KB. For many connections that are silent most of the
+    /// time, use `Connection.park_with`, which needs less than 1 KB for each.
+    pub fn take_over(protocol: &str, run: fn(Connection)) -> Response {
+        let slash = protocol.find("/") else protocol.len()
+        let version = protocol.slice(slash + 1, protocol.len()) else "1"
+        assert(
+            is_token(protocol[0..slash]) && is_token(version),
+            "`Response.take_over` needs the name of a protocol, such as `websocket`",
+        )
+        let mut response = Response.new(Status.SwitchingProtocols)
+        response.headers.items.push(Header(name: str("upgrade"), value: str(protocol)))
+        response.then = Leaving.after_upgrade(run)
+        return response
+    }
+
     /// Gives a cookie to the browser. It fails if the cookie has a wrong character in it or if browsers would
     /// ignore it, see `Cookie.to_text`.
     pub fn set_cookie(&mut self, cookie: &Cookie) fails str {
@@ -132,6 +185,7 @@ pub struct Response {
             headers: Headers.new(),
             body: Body.Bytes(body),
             close: false,
+            then: none,
         )
         response.headers.items.push(Header(name: str("content-type"), value: str(kind)))
         // Without this, a browser can decide that a text is a page, and run a script in it.
@@ -146,9 +200,11 @@ pub struct Response {
         return out
     }
 
-    /// These two never have a body, and a length would confuse some programs.
+    /// These never have a body, and a length would confuse some programs.
     fn has_body(&self) -> bool {
-        return self.status != Status.NoContent && self.status != Status.NotModified
+        return self.status != Status.NoContent &&
+            self.status != Status.NotModified &&
+            self.status != Status.SwitchingProtocols
     }
 
     /// Whether it has so many bytes of its own that the server first looks if there is room for them.
@@ -159,6 +215,17 @@ pub struct Response {
         }
     }
 
+    /// The header `upgrade` is only for the next one who gets this, and that has to be said in `connection` too.
+    fn last_header(&self, has_upgrade: bool, keep_open: bool) -> &str {
+        if self.status == Status.SwitchingProtocols { return "connection: Upgrade\r\n\r\n" }
+        if has_upgrade {
+            return keep_open ?
+                "connection: Upgrade, keep-alive\r\n\r\n" :
+                "connection: Upgrade, close\r\n\r\n"
+        }
+        return keep_open ? "connection: keep-alive\r\n\r\n" : "connection: close\r\n\r\n"
+    }
+
     /// Returns everything before the body. If `date` isn't empty, it is added as a header.
     fn start(&self, keep_open: bool, date: &str) -> [u8] {
         let mut out: [u8] = []
@@ -167,8 +234,10 @@ pub struct Response {
         add_text(&mut out, " ")
         add_text(&mut out, self.status.reason())
         add_text(&mut out, "\r\n")
+        let mut has_upgrade = false
         for header in &self.headers.items {
             if is_written_by_us(&header.name) { continue }
+            if header.name == "upgrade" { has_upgrade = true }
             add_header(&mut out, &header.name, &header.value)
         }
         if !date.is_empty() { add_header(&mut out, "date", date) }
@@ -177,8 +246,7 @@ pub struct Response {
             add_number(&mut out, self.body.len())
             add_text(&mut out, "\r\n")
         }
-        add_header(&mut out, "connection", keep_open ? "keep-alive" : "close")
-        add_text(&mut out, "\r\n")
+        add_text(&mut out, self.last_header(has_upgrade, keep_open))
         return out
     }
 }

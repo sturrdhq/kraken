@@ -28,6 +28,14 @@ pub(super) fn or_similar<'n>(
     let Some(better) = suggest_similar(short(name), known.keys().copied()) else {
         return found;
     };
+    // Without the order of the bytes, nobody can say which one was meant.
+    let is_order = |end: &&str| ["le", "be"].contains(end);
+    let start = better.rsplit_once('_').filter(|(_, end)| is_order(end) && name.rsplit('_').next().is_none_or(|end| !is_order(&end)));
+    if let Some((start, _)) = start
+        && [format!("{start}_le"), format!("{start}_be")].iter().all(|name| known.contains_key(name.as_str()))
+    {
+        return found.with_help(format!("did you mean `{start}_le` or `{start}_be`?"));
+    }
     let declared = known[better.as_str()];
     found.with_label(declared, label).with_help(format!("did you mean `{better}`?"))
 }
@@ -96,6 +104,8 @@ pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> 
     let on: &[On] = match ty.behind_pointers() {
         Type::Str | Type::StrView => &[On::Text],
         Type::List(item) if item.is_text() => &[On::List, On::TextList],
+        Type::List(item) if **item == Type::Int(IntType::U8) => &[On::List, On::Bytes],
+        Type::Array(item, _) if **item == Type::Int(IntType::U8) => &[On::Array, On::Bytes],
         Type::List(_) => &[On::List],
         Type::Array(..) => &[On::Array],
         Type::Map(..) => &[On::Map],

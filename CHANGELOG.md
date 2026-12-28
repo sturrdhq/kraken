@@ -8,11 +8,22 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Several bytes as one number**: `data.read_u32_le(at)` reads 4 bytes of a `[u8]` or `[u8; N]` from `at` on, and `data.write_u64_be(at, n)` writes 8. The number is a `u16`, `u32` or `u64`, and `_le` (the smallest part first) or `_be` (the largest part first) is always in the name. If the bytes go past the end, the program stops: `list index out of bounds: 8 bytes at index 5, len 10`. In a loop such as `while end - at >= 8 { …; at += 8 }` or `for i in 0..n { … data.read_u32_le(i * 4) … }`, that is checked once before the loop and not for each number, so the loop is about as fast as in Rust.
 - **`str.from_utf8(bytes)`** takes over a list that you own, without copying it: `let text = str.from_utf8(bytes) else err { .. }`. Bytes that aren't valid UTF-8 come back in the error. With a `&[u8]` it copies and gives a `str?`, as before. The check for UTF-8 is faster too, for texts from about 40 bytes on.
 - A function that C calls can get a struct with fields or a union of C: `watch: fn(watch.data, &SDL_Event) -> bool`, or `&fn(&point, &point) -> i32` for `qsort`. It is the one of C itself, so nothing is copied, and with `&mut` the function can change it.
+- A function that C only calls during the call can also be left out: `row: (&mut fn(row.data, i32) -> i32)?`. For `none`, C gets a null for the function and for its data, as `sqlite3_exec` wants it.
 - On a Mac, a server with TLS, or a program that only trusts its own certificates, starts faster and needs less memory: it no longer loads the part of macOS that checks certificates.
 - On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
+- Programs can call web services: `http.get(address)` loads an address, and `http.Call` does everything else, such as `Call.post(address).bearer(&key).json(&question).read_json()`. Certificates are always checked, an answer such as 404 is an error with the whole answer in it, and each call has a limit for its time and its size.
+- On Linux, a server or a program with many TLS connections at once needs about half as much memory.
 - A program only gets the library for TLS, and the frameworks of macOS for certificates, if a function that needs them can run. Before, a function for HTTPS that nothing calls was enough, for example in a library.
+- **`TcpStream.clone_handle()`** gives another handle for the same connection, so that one task can read while others write. It needs no second file of the system. `shutdown()` ends the connection for all handles at once. `TlsStream` has `shutdown()` and `wait(timeout_ms)` now too.
+- On a Mac, a task that waits for a connection no longer sleeps on although something has arrived. This could happen if several tasks used the same connection at the same moment, for example a `TcpStream` in a `Shared`.
+- A connection that is parked with a limit of 0 starts its task at once. Before, it took about 18 µs until the timer saw it.
+- On Linux with x86-64, a change in one place of a program can no longer make a loop in another function up to 10% slower or faster. That happened because the loop was then at another place in memory. Programs don't get faster by this on average, and their code gets about 2% larger. This was measured on processors from AMD, not on Intel.
+- **`Response.take_over(protocol, run)`** in `std/http`: a page can leave HTTP, such as for a WebSocket. The server answers with `101 Switching Protocols`, and `run` gets the `Connection`. A request that didn't ask for this protocol gets a 426, and above `ServerConfig.max_taken_connections`, normally 10,000, it is a 503. For `kraken reach`, this function is the network.
+- Changed: `Response` and `ServerConfig` have a new field each. A program that writes `Response(status: ..)` with all fields has to use `Response.new(status)` and set the others after it, and one that writes `ServerConfig(..)` uses `ServerConfig.standard()`.
+- If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
 - **C functions that take or give a struct itself**: `fn div(a: i32, b: i32) -> div_t`, and `DrawCircleV(ball.at, 10.0, red)`. C gets a copy, so `ball.at` stays where it is.
 - **`c.read(p)`** in `std/c` copies what a pointer of C points to: `c.read(localtime(&now)).tm_hour`.
 

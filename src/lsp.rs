@@ -9118,6 +9118,19 @@ fn main() {
                 ],
             ),
             (
+                "[u8; 4]",
+                &[
+                    "filter", "map", "find", "any", "all", "count", "len", "is_empty", "contains", "index_of", "get",
+                    "slice", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be", "read_u64_le", "read_u64_be",
+                ],
+                &[
+                    "filter", "map", "find", "any", "all", "count", "sort_by", "len", "is_empty", "contains", "index_of",
+                    "get", "slice", "swap", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be", "read_u64_le",
+                    "read_u64_be", "write_u16_le", "write_u16_be", "write_u32_le", "write_u32_be", "write_u64_le",
+                    "write_u64_be",
+                ],
+            ),
+            (
                 "[int: int]",
                 &["len", "is_empty", "contains", "get", "next_key"],
                 &[
@@ -11815,7 +11828,7 @@ fn main() { print(\"net/http\") }
                 "net/http: net/http/status.kr",
                 "net/http: net/http/get.kr",
                 "web: web.kr",
-                "std/http: http/bytes.kr",
+                "std/http: http/address.kr",
                 "std/http: http/mime.kr",
                 "std/clock: clock/clock.kr",
             ]
@@ -14188,7 +14201,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
 
     #[test]
     fn importing_a_missing_name() {
-        let http = "pub struct Client { pub a: int }\npub enum Status { Ok }\npub fn get() -> int { return 1 }\nstruct Hidden {}\n";
+        let http = "pub struct Client { pub a: int }\npub enum Status { Ok }\npub fn ask() -> int { return 1 }\nstruct Hidden {}\n";
         let with = |main: &str| fixes(&[("main.kr", main), ("net/http/a.kr", http)], "main.kr");
         let one = |main: &str, title: &str, want: &str| {
             assert_eq!(
@@ -14198,27 +14211,27 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             );
         };
         let client = "Import `Client` from \"net/http\"";
-        let get = "Import `get` from \"net/http\"";
+        let ask = "Import `ask` from \"net/http\"";
         // It goes before the first item and its comment, but after a comment about the file.
         one(
-            "fn main() { get() }\n",
-            get,
-            "import get from \"net/http\"\n\nfn main() { get() }\n",
+            "fn main() { ask() }\n",
+            ask,
+            "import ask from \"net/http\"\n\nfn main() { ask() }\n",
         );
         one(
-            "// About main.\nfn main() { get() }\n",
-            get,
-            "import get from \"net/http\"\n\n// About main.\nfn main() { get() }\n",
+            "// About main.\nfn main() { ask() }\n",
+            ask,
+            "import ask from \"net/http\"\n\n// About main.\nfn main() { ask() }\n",
         );
         one(
-            "// The file.\n\n// About main.\nfn main() { get() }\n",
-            get,
-            "// The file.\n\nimport get from \"net/http\"\n\n// About main.\nfn main() { get() }\n",
+            "// The file.\n\n// About main.\nfn main() { ask() }\n",
+            ask,
+            "// The file.\n\nimport ask from \"net/http\"\n\n// About main.\nfn main() { ask() }\n",
         );
         one(
-            "/* The\n\nfile. */\nfn main() { get() }\n",
-            get,
-            "import get from \"net/http\"\n\n/* The\n\nfile. */\nfn main() { get() }\n",
+            "/* The\n\nfile. */\nfn main() { ask() }\n",
+            ask,
+            "import ask from \"net/http\"\n\n/* The\n\nfile. */\nfn main() { ask() }\n",
         );
         // It goes after the last import, and into the braces of one from the same module.
         let two = [
@@ -14240,12 +14253,12 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                 "import \"b\"; import Client from \"net/http\" /* why */\n",
             ),
             (
-                "import \"b\"\nimport get from \"net/http\"\n",
-                "import \"b\"\nimport { get, Client } from \"net/http\"\n",
+                "import \"b\"\nimport ask from \"net/http\"\n",
+                "import \"b\"\nimport { ask, Client } from \"net/http\"\n",
             ),
             (
-                "import \"b\"\nimport { get as load, } from \"net/http\"\n",
-                "import \"b\"\nimport { get as load, Client, } from \"net/http\"\n",
+                "import \"b\"\nimport { ask as load, } from \"net/http\"\n",
+                "import \"b\"\nimport { ask as load, Client, } from \"net/http\"\n",
             ),
         ] {
             // This isn't formatted, so nothing else changes.
@@ -14270,24 +14283,24 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         let main =
             |import: &str, code: &str| format!("import {import}\n\nfn main() {{ {code} }}\n");
         assert_eq!(
-            titles(&main("\"net/http\"", "get()")),
-            ["Change to `http.get`", get]
+            titles(&main("\"net/http\"", "ask()")),
+            ["Change to `http.ask`", ask]
         );
         assert_eq!(
-            titles(&main("\"net/http\" as web", "get()")),
-            ["Change to `web.get`", get]
+            titles(&main("\"net/http\" as web", "ask()")),
+            ["Change to `web.ask`", ask]
         );
         assert_eq!(
-            titles(&main("\"net/http\" as web", "http.get()")),
+            titles(&main("\"net/http\" as web", "http.ask()")),
             ["Change to `web`"]
         );
         assert_eq!(
-            titles(&main("get as load from \"net/http\"", "get()")),
+            titles(&main("ask as load from \"net/http\"", "ask()")),
             ["Change to `load`"]
         );
         // Only what can be used there is offered.
         let status = "Import `Status` from \"net/http\"";
-        assert_eq!(titles("fn main() { http.get() }"), ["Import \"net/http\""]);
+        assert_eq!(titles("fn main() { http.ask() }"), ["Import \"net/http\""]);
         assert_eq!(
             titles("fn main() { let s = Status.Ok }"),
             [status, "Import `Status` from \"std/http\""]
@@ -14297,7 +14310,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             titles("fn f(a: http.Client) {}\nfn main() {}"),
             ["Import \"net/http\""]
         );
-        assert_eq!(titles("fn main() { let f = get }"), [get]);
+        assert_eq!(titles("fn main() { let f = ask }"), [ask]);
         let when = "fn f() { when http.of() { Status.Ok {} } }\nfn main() {}";
         let found =
             titles(&format!("import \"net/http\"\n{when}").replace("http.of()", "http.Status.Ok"));
@@ -14306,12 +14319,12 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             "fn main() { http.nope() }",
             "fn main() { Hidden() }",
             "fn main() { nope() }",
-            "fn f(a: get) {}\nfn main() {}",
-            "fn main() { get.x() }",
+            "fn f(a: ask) {}\nfn main() {}",
+            "fn main() { ask.x() }",
             // A variable hides the function, also if it were imported.
-            "fn main() { let get = 1; get() }",
-            "fn f(a: &int) -> &int from get { return a }\nfn main() {}",
-            "import \"net/http\"\nfn main() { http.Status.get() }",
+            "fn main() { let ask = 1; ask() }",
+            "fn f(a: &int) -> &int from ask { return a }\nfn main() {}",
+            "import \"net/http\"\nfn main() { http.Status.ask() }",
         ] {
             let found = titles(nothing);
             assert!(
@@ -14324,7 +14337,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
     /// What is offered has to work, so there is nothing for these.
     #[test]
     fn imports_that_would_not_help() {
-        let net = "pub struct Client { pub a: int }\npub fn get() -> int { return 1 }\n";
+        let net = "pub struct Client { pub a: int }\npub fn ask() -> int { return 1 }\n";
         let foo = "pub struct Bar { pub x: int }\npub struct foo { pub x: int }\n";
         let titles = |main: &str| -> Vec<String> {
             let files = [("main.kr", main), ("net/http.kr", net), ("foo.kr", foo)];
@@ -14335,8 +14348,8 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         };
         for main in [
             // A function isn't a type.
-            "fn f(_x: net.get) {}\nfn main() {}",
-            "fn main() { net.get.new() }",
+            "fn f(_x: net.ask) {}\nfn main() {}",
+            "fn main() { net.ask.new() }",
             "fn main() { when 1 { net.Client {} } }",
             "fn main() { when 1 { Client.Ok {} } }",
             "fn f(_x: Client.Client) {}\nfn main() {}",
@@ -14345,9 +14358,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             "fn foo() {}\nfn f(_x: foo) {}\nfn main() { foo() }",
             "fn foo() {}\nfn f(_x: foo.Bar) {}\nfn main() { foo() }",
             "import Bar from \"foo\"\nfn foo(_b: Bar) {}\nfn f(_x: foo) {}\nfn main() {}",
-            "import get as foo from \"net\"\nfn f(_x: foo) {}\nfn main() { foo() }",
+            "import ask as foo from \"net\"\nfn f(_x: foo) {}\nfn main() { foo() }",
             // Nothing is called on the function itself.
-            "fn main() {\n    get\n        .foo()\n}",
+            "fn main() {\n    ask\n        .foo()\n}",
         ] {
             assert_eq!(titles(main), Vec::<String>::new(), "{main}");
         }
@@ -14366,11 +14379,11 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         let import = "import Client from \"net\"\n\n";
         one(main, &format!("{import}{main}"));
         // The `.` is on the next line.
-        let main = "fn main() {\n    net\n        // why\n        .get()\n}";
+        let main = "fn main() {\n    net\n        // why\n        .ask()\n}";
         one(main, &format!("import \"net\"\n\n{main}"));
         // Signs of a comment that are inside another one.
-        let get = "import get from \"net\"\n\n";
-        let code = "fn main() { print(get()) }";
+        let ask = "import ask from \"net\"\n\n";
+        let code = "fn main() { print(ask()) }";
         for (above, below) in [
             ("// Note: */ closes a comment\n/* All\n\nof it */\n", ""),
             ("// Paths like /*\n\n", ""),
@@ -14379,8 +14392,8 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             ("\u{FEFF}\r\n", "// c\r\n"),
         ] {
             let want = match above.starts_with("// Note") {
-                true => format!("{get}{above}{code}"),
-                false => format!("{above}{get}{below}{code}"),
+                true => format!("{ask}{above}{code}"),
+                false => format!("{above}{ask}{below}{code}"),
             };
             one(&format!("{above}{below}{code}"), &want);
         }
@@ -14388,7 +14401,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
 
     #[test]
     fn importing_from_the_right_module() {
-        let get = "pub fn get() -> int { return 1 }";
+        let ask = "pub fn ask() -> int { return 1 }";
         let titles = |files: &[(&str, &str)], path: &str| -> Vec<String> {
             fixes(files, path)
                 .into_iter()
@@ -14396,9 +14409,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                 .collect()
         };
         // Two modules have it, and neither is better.
-        let main = ("main.kr", "fn main() { get() }");
-        let files = [main, ("b.kr", get), ("a/a.kr", get), ("a/my-lib/c.kr", get)];
-        let want = ["Import `get` from \"a\"", "Import `get` from \"b\""];
+        let main = ("main.kr", "fn main() { ask() }");
+        let files = [main, ("b.kr", ask), ("a/a.kr", ask), ("a/my-lib/c.kr", ask)];
+        let want = ["Import `ask` from \"a\"", "Import `ask` from \"b\""];
         assert_eq!(titles(&files, "main.kr"), want);
         let server = opened(&files);
         let preferred = |server: &Server| -> Vec<Option<bool>> {
@@ -14411,18 +14424,18 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         assert_eq!(preferred(&opened(&files[..2])), [Some(true)]);
         // `b` needs `a`, so `a` can't import it. `main` is never offered.
         let files = [
-            ("main.kr", "pub fn go() {}\npub fn get() {}\nfn main() {}"),
-            ("a.kr", "pub fn x() { get(); go() }"),
-            ("b.kr", "import \"a\"\npub fn get() { a.x() }"),
-            ("c.kr", "import \"b\"\npub fn get() { b.get() }"),
-            ("d.kr", get),
+            ("main.kr", "pub fn go() {}\npub fn ask() {}\nfn main() {}"),
+            ("a.kr", "pub fn x() { ask(); go() }"),
+            ("b.kr", "import \"a\"\npub fn ask() { a.x() }"),
+            ("c.kr", "import \"b\"\npub fn ask() { b.ask() }"),
+            ("d.kr", ask),
         ];
-        assert_eq!(titles(&files, "a.kr"), ["Import `get` from \"d\""]);
+        assert_eq!(titles(&files, "a.kr"), ["Import `ask` from \"d\""]);
         // Another file of the same module doesn't need an import.
         let files = [
             main,
-            ("a/a.kr", get),
-            ("a/b.kr", "fn f() -> int { return get() }"),
+            ("a/a.kr", ask),
+            ("a/b.kr", "fn f() -> int { return ask() }"),
         ];
         assert!(
             !titles(&files, "a/b.kr")
@@ -14430,7 +14443,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                 .any(|t| t.starts_with("Import"))
         );
         // A file that isn't saved has no program around it.
-        let doc = Doc::new("untitled:1", "fn main() { get() }".to_string());
+        let doc = Doc::new("untitled:1", "fn main() { ask() }".to_string());
         let all = doc.range(Span::new(0, 19));
         assert_eq!(
             doc.code_actions(&all, &Json::Null, &OpenFiles::default())

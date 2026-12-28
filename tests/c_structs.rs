@@ -334,6 +334,50 @@ fn functions_with_structs_are_called_by_their_name() {
     }
 }
 
+/// If only the next call or a variable needs what C gives, eight such results share a place on the stack. Each level of
+/// `deep` needs room for its two variables and for a few copies.
+#[test]
+fn results_that_are_soon_used_share_their_place() {
+    let header = "#pragma once\n#include <stdint.h>\ntypedef struct { int64_t all[40]; } block;\n\
+        typedef struct { int64_t n; block b; } holder;\n\
+        block turn(block b);\nint64_t sum(block b);\nint64_t here(void);\n";
+    let source = "#include \"deep.h\"\nblock turn(block b) { b.all[1] += b.all[0]; return b; }\n\
+        int64_t sum(block b) { return b.all[1] - b.all[0]; }\n\
+        int64_t here(void) { return (int64_t)(intptr_t)__builtin_frame_address(0); }\n";
+    let program = r#"extern "C" from "deep.h" {
+    struct block { all: [i64; 40] }
+    struct holder { n: i64, b: block }
+    fn turn(b: block) -> block
+    fn sum(b: block) -> i64
+    fn here() -> i64
+}
+
+fn deep(n: i64, top: i64) -> i64 {
+    if n == 0 { return top - here() }
+    let mut a = block(all: [n; 40])
+    let mut h = holder(n: n, b: block(all: [n + 1; 40]))
+    a = turn(a)
+    a = turn(turn(a))
+    h.b = turn(h.b)
+    h.b = turn(turn(h.b))
+    let mut t = sum(turn(a.copy()))
+    t += sum(turn(turn(h.b.copy())))
+    let second = turn(a.copy()).all[1]
+    let last = sum(turn(a.copy()))
+    let used = deep(n - 1, top)
+    if t + second + last + a.all[1] + h.b.all[1] != 26 * n + 9 {
+        print("wrong", n, t, second, last)
+    }
+    return used
+}
+
+fn main() { print((deep(20, 0) - deep(10, 0)) / 10 < 2600) }
+"#;
+    let toml = "[package]\nname = \"deep\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"deep.c\"]\ninclude = [\".\"]\n";
+    let files = [("kraken.toml", toml), ("deep.h", header), ("deep.c", source), ("src/main.kr", program)];
+    assert_eq!(Folder::new(&files).run(&["run", "--release", "src/main.kr"]), "true\n");
+}
+
 /// A header that changes can make a function one that has to go through a small one.
 #[test]
 fn a_function_that_moves_into_the_header_is_seen() {

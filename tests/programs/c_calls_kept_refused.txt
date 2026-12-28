@@ -74,14 +74,23 @@ extern "C" from "x.h" {
 fn main() { a(none) }
 //> type mismatch: expected `fn()`, found `_?`
 
-=== one_during_the_call_or_none
+=== an_optional_function_from_c
 extern "C" from "x.h" {
-    fn a(f: (&fn(i32) -> i32)?)
+    fn a() -> (&fn(i32) -> i32)?
 }
 
 fn main() {}
 //> C doesn't know the type `(&fn(i32) -> i32)?`
-//> leave out the `&`: `(fn(i32) -> i32)?`
+//> C can't give a function to Kraken yet
+
+=== a_function_from_c
+extern "C" from "x.h" {
+    fn a() -> &fn(i32) -> i32
+}
+
+fn main() {}
+//> C doesn't know the type `&fn(i32) -> i32`
+//> C can't give a function to Kraken yet
 
 === no_data_for_one_that_c_keeps
 extern "C" from "x.h" {
