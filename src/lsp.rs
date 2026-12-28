@@ -18,8 +18,8 @@ use std::thread;
 
 use crate::VERSION;
 use crate::analysis::{
-    Analysis, BUILTIN_FUNCTIONS, Kind, Method, PRIMITIVES, PROBE, Probe, Symbol, SymbolId, Ty,
-    Types, in_brackets, list_names, methods_on, params_text, results_text,
+    Analysis, BUILTIN_FUNCTIONS, FROM_OWN_BYTES, Kind, METHODS, Method, On, PRIMITIVES, PROBE, Probe,
+    Symbol, SymbolId, Ty, Types, in_brackets, list_names, methods_on, params_text, results_text,
 };
 use crate::ast::{
     ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident,
@@ -3618,6 +3618,9 @@ impl Doc {
             {
                 return hover_text(&format!("{number}.{name}: {number}"), &doc);
             }
+            if self.analysis.taken_over.contains(&self.tokens[i].span.start) {
+                return hover_text(FROM_OWN_BYTES.signature, FROM_OWN_BYTES.doc);
+            }
             return methods_on(&ty)
                 .find(|m| m.name == name)
                 .map_or(Json::Null, |m| hover_text(m.signature, m.doc));
@@ -5116,31 +5119,20 @@ impl Doc {
         let Some(signature) = signature else {
             return Json::Null;
         };
-        let Signature {
-            head,
-            params: labels,
-            end,
-            doc,
-        } = signature;
         // An argument with a name belongs to the parameter with that name, wherever it is.
         let mut active = commas;
         if let Some(name) = self.argument_name(open, commas) {
             let named = |label: &String| label.split_once(':').is_some_and(|(n, _)| n == name);
-            active = labels.iter().position(named).unwrap_or(commas);
+            active = signature.params.iter().position(named).unwrap_or(commas);
         }
-        let label = format!("{head}({}){end}", labels.join(", "));
-        let labels = labels.into_iter().map(|l| Json::obj([("label", l.into())]));
-        let mut signature = vec![
-            ("label".to_string(), label.into()),
-            ("parameters".to_string(), labels.collect::<Vec<_>>().into()),
-        ];
-        if !doc.is_empty() {
-            signature.push(("documentation".to_string(), markdown(&doc)));
-        }
-        let signature = Json::Obj(signature);
+        // `str.from_utf8` has two forms, and the argument decides.
+        let two_forms = METHODS.iter().any(|m| m.on == On::StrType && signature.head == m.name && signature.doc == m.doc);
+        let other = two_forms.then(|| built_in_signature(FROM_OWN_BYTES.signature, FROM_OWN_BYTES.doc)).flatten();
+        let chosen = usize::from(self.analysis.taken_over.contains(&self.tokens[open - 1].span.start));
+        let signatures: Vec<Json> = [Some(signature), other].into_iter().flatten().map(signature_json).collect();
         Json::obj([
-            ("signatures", vec![signature].into()),
-            ("activeSignature", 0.into()),
+            ("signatures", signatures.into()),
+            ("activeSignature", chosen.into()),
             ("activeParameter", active.into()),
         ])
     }
@@ -5301,15 +5293,7 @@ impl Doc {
                 let function = BUILTIN_FUNCTIONS.iter().find(|b| b.0 == name)?;
                 (function.1, function.2)
             };
-            let (head, rest) = signature.split_once('(')?;
-            let (params, end) = rest.split_once(')')?;
-            let params = params.split(", ").filter(|p| !p.is_empty());
-            return Some(Signature {
-                head: head.into(),
-                params: params.map(String::from).collect(),
-                end: end.into(),
-                doc: doc.into(),
-            });
+            return built_in_signature(signature, doc);
         };
         let filled = self.analysis.filled.get(&span.start);
         if after_dot && receiver.is_none() && filled.is_none() {
@@ -5588,6 +5572,28 @@ struct Signature {
     params: Vec<String>,
     end: String,
     doc: String,
+}
+
+/// The parts of `push(item: T)`, as a built-in function is written in `METHODS`.
+fn built_in_signature(signature: &str, doc: &str) -> Option<Signature> {
+    let (head, rest) = signature.split_once('(')?;
+    let (params, end) = rest.split_once(')')?;
+    let params = params.split(", ").filter(|p| !p.is_empty());
+    Some(Signature { head: head.into(), params: params.map(String::from).collect(), end: end.into(), doc: doc.into() })
+}
+
+fn signature_json(signature: Signature) -> Json {
+    let Signature { head, params, end, doc } = signature;
+    let label = format!("{head}({}){end}", params.join(", "));
+    let params = params.into_iter().map(|param| Json::obj([("label", param.into())]));
+    let mut all = vec![
+        ("label".to_string(), label.into()),
+        ("parameters".to_string(), params.collect::<Vec<_>>().into()),
+    ];
+    if !doc.is_empty() {
+        all.push(("documentation".to_string(), markdown(&doc)));
+    }
+    Json::Obj(all)
 }
 
 fn markdown(text: &str) -> Json {
@@ -6221,7 +6227,6 @@ fn call_item(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::analysis::METHODS;
     use crate::ast::Import;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -9915,6 +9920,12 @@ fn main() {
                 "\nfrom_utf8(bytes: &[u8]) -> str?\n",
             ),
             (
+                "let b = [97u8]\n    let t = str.from_u|tf8(b) else \"\"",
+                "\nfrom_utf8(bytes: [u8]) -> str fails [u8]\n",
+            ),
+            ("let b = [97u8]\n    let a| = str.from_utf8(b) else \"\"", "\nlet a: str\n"),
+            ("let b = [97u8]\n    let a| = str.from_utf8(b)", "\nlet a: str fails [u8]\n"),
+            (
                 "let xs| = [97]\n    let t = str.from_utf8(&xs)",
                 "\nlet xs: [int]\n",
             ),
@@ -9964,6 +9975,19 @@ fn main() {
         assert_eq!(help("str.from(|"), (String::new(), None));
         let from_utf8 = "from_utf8(bytes: &[u8]) -> str?";
         assert_eq!(help("str.from_utf8(|"), (from_utf8.into(), Some(0)));
+        // Both forms are there, and the one that fits the argument is chosen.
+        let chosen = |body: &str| {
+            let src = format!("fn main() {{\n    let b = [97u8]\n    {body}\n}}");
+            let result = ask(&src, "signatureHelp", Vec::new()).get("result").clone();
+            let forms = result.get("signatures").as_arr().iter();
+            let labels: Vec<String> = forms.map(|s| s.get("label").as_str().unwrap().to_string()).collect();
+            assert_eq!(labels, ["from_utf8(bytes: &[u8]) -> str?", "from_utf8(bytes: [u8]) -> str fails [u8]"], "{body}");
+            result.get("activeSignature").as_usize().unwrap()
+        };
+        assert_eq!(chosen("let t = str.from_utf8(|"), 0);
+        assert_eq!(chosen("let t = str.from_utf8(&b|)"), 0);
+        assert_eq!(chosen("let t = str.from_utf8(b|) else \"\""), 1);
+        assert_eq!(chosen("let t = str.from_utf8(b[..1]|) else \"\""), 0);
         assert_eq!(help("xs.extend(|"), ("extend(items: &[T])".into(), Some(0)));
         let index_of = "index_of(value: T) -> usize?";
         assert_eq!(help("print(xs.index_of(|))"), (index_of.into(), Some(0)));
