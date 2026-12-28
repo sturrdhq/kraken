@@ -429,7 +429,7 @@ fn main() { let b = Stack[int] }
 //> cannot find variable `Stack`
 
 === struct_as_map_key
-struct User { a: int }
+struct User { a: float }
 
 struct Dict[K] { m: [K: int] }
 
@@ -484,7 +484,7 @@ fn main() { print(f[Big[int]]()) }
 //> fixed array `[int; 300000]` is too large for the stack (2400000 bytes, limit is 2097152)
 
 === used_type_bad_map_key
-struct U { a: int }
+struct U { a: float }
 
 struct D[K] { m: [K: int] }
 

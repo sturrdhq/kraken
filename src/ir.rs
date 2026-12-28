@@ -8848,8 +8848,26 @@ impl<'a> FnLowerer<'a> {
             } else {
                 Some(self.coerce_if_needed(k, &Type::StrView))
             }
+        } else if k_ty.is_made_of_keys() && is_place_expr(expr) {
+            // A pointer to the key where it is, so nothing is copied.
+            let (place, ty, _) = self.lower_place_with_ty(expr)?;
+            if matches!(ty, Type::Ref { .. }) {
+                let k = self.new_local("_key", ty);
+                self.emit(IrInst::LoadPlace { dst: k, place });
+                return Some(k);
+            }
+            if ty != *k_ty {
+                let k = self.lower_expr(expr, Some(k_ty))?;
+                return Some(self.coerce_if_needed(k, k_ty));
+            }
+            let k = self.new_local("_key", Type::make_ref(false, ty));
+            self.emit(IrInst::AddrOf { dst: k, place, mutable: false });
+            Some(k)
         } else {
             let k = self.lower_expr(expr, Some(k_ty))?;
+            if k_ty.is_made_of_keys() && matches!(&self.locals[k].ty, Type::Ref { inner, .. } if **inner == *k_ty) {
+                return Some(k);
+            }
             Some(self.coerce_if_needed(k, k_ty))
         }
     }

@@ -5858,8 +5858,29 @@ impl Walker {
                     let found = if self.is_reading { &mut self.text_reads } else { &mut self.text_copies };
                     found.push(expr.span);
                 }
+                self.expect_behind(text, ty);
             }
+            ExprKind::Unary { op: UnaryOp::RefMut, expr: made } => self.expect_behind(made, ty),
             ExprKind::Cast { expr: letter, ty: to } if !self.decides_param => self.check_letter_cast(expr, letter, to, ty),
+            _ => {}
+        }
+    }
+
+    /// Like `expect` for `made` in `&made`, where the pointer should have the type `ty`. A place such as `&user.name`
+    /// already has a type, as in `types::pointee_expected`.
+    fn expect_behind(&mut self, made: &Expr, ty: &Ty) {
+        let is_place = matches!(
+            made.kind,
+            ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
+        );
+        let ty = match ty {
+            Ty::Opt(inner) => inner,
+            other => other,
+        };
+        match ty {
+            _ if is_place => {}
+            Ty::Ref { inner, .. } => self.expect(made, inner),
+            Ty::Unknown => self.expect(made, ty),
             _ => {}
         }
     }
@@ -9384,6 +9405,7 @@ pub(crate) mod tests {
         const MORE: &str = "struct Id { n: int }\nenum Kind { A, B }\nstruct Each[T] {\n    all: &[T]\n    i: usize\n    fn next(&mut self) -> &T? from self.all { return none }\n}\nstruct Own[T] {\n    all: [T]\n    fn next(&mut self) -> T? { return self.all.pop() }\n}\nstruct Pairs[K, V] {\n    all: [K: V]\n    fn next(&mut self) -> Own[V]? { return none }\n}\nfn all[T](xs: &[T], own: Own[T], each: &mut Each[T]) {\n    for x in xs {}\n    for x in own {}\n    for x in each {}\n}\nfn main() {\n    let mut ids: [int: Id] = [:]\n    let mut kinds: [&str: [str]] = [:]\n    let mut nested: [str: [int: bool]] = [:]\n    for k, v in &ids {}\n    for k, v in &mut ids {}\n    for k in &ids {}\n    for k, v in &kinds {}\n    for k, v in &mut kinds { for x in v {} }\n    for k, v in &mut nested { for a, b in v {} for c in k {} }\n    for k, v in &nested { for a, b in v {} }\n    for c in \"abc\" {}\n    let s = str(\"abc\")\n    for c in &s {}\n    for c in s.trim() {}\n    for x in Own(all: [1]) {}\n    for x in Own[str](all: []) { for c in &x {} }\n    let p = Pairs[str, int](all: [:])\n    for own in p { for x in own {} }\n    let xs = [Id(n: 1)]\n    let mut each = Each(all: &xs, i: 0)\n    for x in &mut each {}\n    for x in each {}\n    for k, v in ids {}\n    all(&[1], Own(all: [1]), &mut Each(all: &[1], i: 0))\n}\n";
         let files = [
             include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -9684,6 +9706,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -9713,6 +9736,7 @@ pub(crate) mod tests {
             ("generics", GENERICS),
             ("expected types", EXPECTED),
             ("open", OPEN),
+            ("behind a `&`", BEHIND_A_POINTER),
         ] {
             all.push((name.to_string(), src.to_string()));
         }
@@ -10484,6 +10508,7 @@ fn main() {
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -10690,7 +10715,7 @@ fn main() {
                 }
             }
         }
-        assert_eq!(checked, 1532);
+        assert_eq!(checked, 1546);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",
@@ -10895,6 +10920,7 @@ fn main() {
         let files = [
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/struct_keys_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/moved_run.txt"),
@@ -11181,6 +11207,27 @@ fn nested[T](h: &T) -> int {
             ]
         );
     }
+
+    /// A key made in a call, behind a `&`: its texts are `str` there, because the map has such keys.
+    const BEHIND_A_POINTER: &str = r#"struct Pair[A, B] { a: A, b: B }
+
+struct Counter[K] {
+    count: [K: int]
+
+    fn of(&self, key: &K) -> int { return self.count.get(*key).copy() else 0 }
+}
+
+fn look(pair: &Pair[str, u8], maybe: (&Pair[u8, i8])?) { print(pair.a, pair.b, maybe == none) }
+
+fn main() {
+    let names: Counter[Pair[str, int]] = Counter(count: [Pair(a: "even", b: 0): 1])
+    print(names.of(&Pair(a: "odd", b: 0)), names.of(&Pair(a: "even", b: 0)))
+    look(&Pair(a: "a", b: 1), &Pair(a: 1, b: 2))
+    let known = Pair(a: "x", b: 1)
+    let own: Counter[Pair[&str, int]] = Counter(count: [known.copy(): 2])
+    print(own.of(&known), own.of(&Pair(a: "x", b: 1)))
+}
+"#;
 
     /// Generic calls in every place where the type of the result can be expected.
     pub(crate) const EXPECTED: &str = r#"struct Box[T] {
