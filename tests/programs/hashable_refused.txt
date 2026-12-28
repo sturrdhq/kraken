@@ -1,0 +1,248 @@
+=== a_key_with_a_decimal_number
+struct User { id: int, name: str, score: float }
+
+fn main() {
+    let mut m: [User: str] = [:]
+    m[User(id: 1, name: "Ada", score: 1.5)] = "first"
+}
+//> `User` cannot be used as a map key
+
+=== key_gives_a_struct_that_is_no_key
+struct Place { x: float, y: float }
+
+struct Home { at: Place, id: int }
+
+impl Hashable for Home {
+    fn key(&self) -> &Place { return &self.at }
+}
+
+fn main() {
+    let m: [Home: str] = [:]
+    print(m.len())
+}
+//> `key` can't give a `Place`
+
+=== key_gives_a_decimal_number
+struct Temp { c: float }
+
+impl Hashable for Temp {
+    fn key(&self) -> float { return self.c }
+}
+
+fn main() {}
+//> `key` can't give a `float`
+
+=== key_gives_a_list
+struct List { xs: [int] }
+
+impl Hashable for List {
+    fn key(&self) -> &[int] { return &self.xs }
+}
+
+fn main() {}
+//> `key` can't give a `&[int]`
+
+=== keys_that_give_each_other
+struct A { id: int }
+
+impl Hashable for A {
+    fn key(&self) -> B { return B(id: 1) }
+}
+
+struct B { id: int }
+
+impl Hashable for B {
+    fn key(&self) -> A { return A(id: 1) }
+}
+
+fn main() {}
+//> `key` can't give a `B`
+
+=== a_key_that_gives_itself
+struct A { id: int }
+
+impl Hashable for A {
+    fn key(&self) -> &Self { return self }
+}
+
+fn main() {}
+//> `key` can't give a `A`
+
+=== an_empty_impl_with_a_decimal_number
+struct Place { x: float, y: float, name: str }
+
+impl Hashable for Place {}
+
+fn main() {}
+//> an empty `impl Hashable` says that all fields count, but `x` can't
+
+=== an_empty_impl_with_an_own_equals
+struct Own {
+    id: int
+
+    fn equals(&self, other: &Own) -> bool { return self.id == other.id }
+}
+
+impl Hashable for Own {}
+
+fn main() {}
+//> an empty `impl Hashable` says that all fields count, but the `equals` of `Own` may look at only some
+
+=== an_empty_impl_and_a_key_in_the_type
+struct Has {
+    id: int
+
+    fn key(&self) -> int { return self.id }
+}
+
+impl Hashable for Has {}
+
+fn main() {}
+//> `Has` has a function `key`, but this `impl` doesn't say whether that counts
+
+=== an_own_equals_and_no_key
+struct User { id: int, name: str }
+
+impl Equatable for User {
+    fn equals(&self, other: &User) -> bool { return self.id == other.id }
+}
+
+fn main() {
+    let m = [User(id: 1, name: "a"): 1]
+    print(m.len())
+}
+//> `User` cannot be used as a map key
+
+=== key_changes_the_value
+struct A { id: int }
+
+impl Hashable for A {
+    fn key(&mut self) -> int { return self.id }
+}
+
+fn main() {}
+//> `key` only looks at the value, so it takes `&self`
+
+=== key_takes_more
+struct B { id: int }
+
+impl Hashable for B {
+    fn key(&self, n: int) -> int { return self.id + n }
+}
+
+fn main() {}
+//> `key` takes nothing but `&self`
+
+=== key_without_a_value
+struct C { id: int }
+
+impl Hashable for C {
+    fn key() -> int { return 1 }
+}
+
+fn main() {}
+//> `key` has to take `&self`
+
+=== key_can_not_fail
+struct D { id: int }
+
+impl Hashable for D {
+    fn key(&self) -> int fails str { fail "no" }
+}
+
+fn main() {}
+//> `key` can't fail
+
+=== key_gives_nothing
+struct E { id: int }
+
+impl Hashable for E {
+    fn key(&self) {}
+}
+
+fn main() {}
+//> `key` has to give what counts
+
+=== another_function_in_the_impl
+struct F { id: int }
+
+impl Hashable for F {
+    fn kye(&self) -> int { return self.id }
+}
+
+fn main() {}
+//> the trait `Hashable` has no function `kye`
+
+=== a_key_for_a_number
+impl Hashable for int {
+    fn key(&self) -> int { return 1 }
+}
+
+fn main() {}
+//> `int` already has the trait `Hashable`
+
+=== a_key_for_a_decimal_number
+impl Hashable for float {
+    fn key(&self) -> int { return self.round() as int }
+}
+
+fn main() {}
+//> `float` can't have the trait `Hashable`
+
+=== two_impls
+struct G { id: int, name: str }
+
+impl Hashable for G {
+    fn key(&self) -> int { return self.id }
+}
+
+impl Hashable for G {
+    fn key(&self) -> &str { return &self.name }
+}
+
+fn main() {}
+//> `G` already has the trait `Hashable`
+
+=== a_limit_that_allows_no_key
+trait Shape { fn area(&self) -> int }
+
+fn one[T: Shape](item: T) -> int {
+    let m: [T: int] = [item: 1]
+    return m.len() as int
+}
+
+fn main() {}
+//> `T` cannot be used as a map key
+
+=== a_type_that_is_no_key_where_a_key_is_needed
+fn count[T: Hashable](item: &T) -> int {
+    let m: [&T: int] = [item: 1]
+    return m.len() as int
+}
+
+fn main() { print(count(&1.5)) }
+//> `float` can't be a key, so it doesn't have the trait `Hashable`
+
+=== a_struct_that_is_no_key_where_a_key_is_needed
+struct User { id: int, score: float }
+
+fn count[T: Hashable](item: T) -> int {
+    let m: [T: int] = [item: 1]
+    return m.len() as int
+}
+
+fn main() { print(count(User(id: 1, score: 1.0))) }
+//> `User` can't be a key, so it doesn't have the trait `Hashable`
+
+=== a_pointer_to_the_key_stays
+struct User { name: str, score: float }
+
+impl Hashable for User {
+    fn key(&self) -> &str { return &self.name }
+}
+
+fn main() {
+    let mut m: [User: int] = [User(name: "a", score: 0.5): 1]
+    for user, _ in &m { m.remove(user) }
+}
+//> cannot remove from `m` while it is borrowed
