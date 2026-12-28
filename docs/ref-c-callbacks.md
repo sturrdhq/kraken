@@ -1,6 +1,6 @@
 # C Calls Kraken
 
-Some C functions take a function and call it, such as `qsort`, which asks it how to sort. That can be a function of Kraken.
+Some C functions take a function and call it, such as `qsort`, which asks it how to sort. That can be a function of Kraken. It is often named a callback.
 
 ## Syntax
 

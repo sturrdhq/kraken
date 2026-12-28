@@ -133,7 +133,7 @@ fn main() {
     let ids = sync.channel[int](8)
     let mut tasks: [sync.Task[int]] = []
     for i in 0..20 {
-        let sender = ids.sender.clone_handle()
+        let sender = ids.sender.share()
         tasks.push(sync.spawn(|| {
             let mut count = 0
             clicks(|id| {

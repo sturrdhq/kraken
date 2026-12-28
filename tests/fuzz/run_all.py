@@ -115,15 +115,18 @@ USUAL = {
     "lockfuzz": (SOME, 80, 0.07),
     "keepfuzz": (SOME, 40, 0.1),
     "slicefuzz": (SOME, 14, 0.8),
+    "shufflefuzz": (SOME, 1, 0.9),
     "optfuzz": (SOME, 80, 0.2),
     "whenfuzz": (SOME, 40, 0.25),
     "choicefuzz": (SOME, 40, 0.2),
     "bytefuzz": (SOME, 1, 0.5),
     "fillfuzz": (SOME, 40, 0.5),
     "crashfuzz": (SOME, 1, 1),
+    "blockfuzz": (r"^(?P<done>\d+) of (?P<all>\d+) programs accepted, ", 1, 0.9),
     # These five and deepfuzz have a limit for the safe programs in their own check.
     "storefuzz": (SOME, 80, 0),
     "deepfuzz": (SOME, 40, 0),
+    "chainfuzz": (SOME, 60, 0.15),
     "forfuzz": (SOME, 60, 0),
     "newfuzz": (SOME, 80, 0),
     "libfuzz": (SOME, 80, 0),
@@ -136,6 +139,10 @@ USUAL = {
     "ownfuzz": (SOME, 1, 1),
     "armfuzz": (SOME, 440, 0.2),
     "rustfuzz": (SOME, 25, 0.9),
+    "canstore": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 1),
+    # In the long run, the compiler is too careful with some of the generated programs.
+    "movedpointer": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 0.8),
+    "leaveblock": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 1),
     "taskfuzz": (SOME, 30, 0.3),
     "heldfuzz": (SOME, 20, 0.5),
     # Most of its programs are wrong, and both compilers refuse them.
@@ -319,6 +326,19 @@ def check_crashes(out):
     return problems
 
 
+def check_blocks(out):
+    """For blockfuzz. A run without functions that keep a block, or without checks that fail, tests nothing."""
+    m = re.search(r"^(\d+) of \d+ programs accepted, (\d+) functions that keep a block, (\d+) checks failed on purpose; (\d+) programs with a problem$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    ran, keep, tried, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ /", l)]
+    # Usually it is 4 to 5 for each program.
+    if keep < ran * 2 or not tried:
+        problems.append(f"only {keep} functions in {ran} programs keep a block, and {tried} checks failed on purpose")
+    return problems
+
+
 def check_stored(out, least=0.8):
     """For forfuzz.py, newfuzz.py and libfuzz.py, which write a wrong program and one or more safe ones for each choice."""
     m = re.search(r"^(\d+) of (\d+) safe programs accepted, and (\d+) wrong ones refused where .*; (\d+) programs with a problem$", out, re.M)
@@ -368,14 +388,14 @@ def check_lets(out):
 
 
 def check_split(out):
-    """For splitfuzz.py. Each project has 24 programs, and at least a third of them are right."""
+    """For splitfuzz.py. Each project has 24 programs, and at least a third of them are right. Few of them print something else in each run."""
     m = re.search(r"^(\d+) programs accepted and (\d+) refused in the same way in more than one file, (\d+) ran in `kraken test`, (\d+) private names refused, "
-        r"(\d+) calls of two traits with one name, (\d+) wrong `impl`s in another file refused; (\d+) problems$", out, re.M)
+        r"(\d+) calls of two traits with one name, (\d+) wrong `impl`s in another file refused, (\d+) programs with an order of their own; (\d+) problems$", out, re.M)
     if not m:
         return ["missing summary line"]
-    accepted, refused, tests, private, two, wrong, bad = map(int, m.groups())
+    accepted, refused, tests, private, two, wrong, own, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
-    if accepted * 3 < accepted + refused or not tests or not private or not two or not wrong or bad and not problems:
+    if accepted * 3 < accepted + refused or not tests or not private or not two or not wrong or own > 3 + accepted // 20 or bad and not problems:
         problems.append(m.group(0))
     return problems
 
@@ -453,7 +473,7 @@ def check_own(out):
 
 
 def check_deep(out):
-    """For deepfuzz.py, which writes a safe and a wrong program for each choice. A bit more than half of the safe ones are accepted."""
+    """For deepfuzz.py, which writes a safe and a wrong program for each choice. About two thirds of the safe ones are accepted."""
     return check_stored(out, least=0.3)
 
 
@@ -701,6 +721,12 @@ def main():
             check_tried,
         ),
         (
+            # 300 are more than one round over all programs.
+            "shufflefuzz",
+            [py, os.path.join(FUZZ_DIR, "shufflefuzz.py"), kraken, os.path.join(tmp, "shuffle"), str(seed), str(cnt(300, 20))],
+            check_tried,
+        ),
+        (
             "optfuzz",
             [py, os.path.join(FUZZ_DIR, "optfuzz.py"), kraken, os.path.join(tmp, "opt"), str(seed), str(cnt(20, 5))],
             check_tried,
@@ -731,14 +757,24 @@ def main():
             check_crashes,
         ),
         (
+            "blockfuzz",
+            [py, os.path.join(FUZZ_DIR, "blockfuzz.py"), kraken, os.path.join(tmp, "block"), str(seed), str(cnt(60, 12))],
+            check_blocks,
+        ),
+        (
             "storefuzz",
             [py, os.path.join(FUZZ_DIR, "storefuzz.py"), kraken, os.path.join(tmp, "store"), str(seed), str(cnt(4, 1))],
             check_stores,
         ),
         (
             "deepfuzz",
-            [py, os.path.join(FUZZ_DIR, "deepfuzz.py"), kraken, os.path.join(tmp, "deep"), str(seed), str(cnt(20, 2))],
+            [py, os.path.join(FUZZ_DIR, "deepfuzz.py"), kraken, os.path.join(tmp, "deep"), str(seed), str(cnt(20, 4))],
             check_deep,
+        ),
+        (
+            "chainfuzz",
+            [py, os.path.join(FUZZ_DIR, "chainfuzz.py"), kraken, os.path.join(tmp, "chain"), str(seed), str(cnt(100, 15))],
+            check_tried,
         ),
         (
             "forfuzz",
@@ -799,6 +835,21 @@ def main():
             "rustfuzz",
             [py, os.path.join(FUZZ_DIR, "rustfuzz.py"), kraken, os.path.join(tmp, "rust"), str(seed), str(cnt(12, 2))],
             check_rust,
+        ),
+        (
+            "canstore",
+            [py, os.path.join(FUZZ_DIR, "canstore.py"), kraken, os.path.join(tmp, "canstore")],
+            lambda out: [],
+        ),
+        (
+            "movedpointer",
+            [py, os.path.join(FUZZ_DIR, "movedpointer.py"), kraken, os.path.join(tmp, "moved")] + ["--quick"] * args.quick,
+            lambda out: [],
+        ),
+        (
+            "leaveblock",
+            [py, os.path.join(FUZZ_DIR, "leaveblock.py"), kraken, os.path.join(tmp, "leave")] + ["--quick"] * args.quick,
+            lambda out: [],
         ),
         (
             "taskfuzz",
@@ -876,7 +927,9 @@ def main():
         for name, cmd, checker in suite:
             rc, out, err, dt = run_cmd(cmd)
             # The number of programs comes after the seed.
-            probs = check_output_for_failures(name, rc, out, err, checker, int(cmd[cmd.index(str(seed)) + 1]))
+            # A test without a seed always has the same programs.
+            count = int(cmd[cmd.index(str(seed)) + 1]) if str(seed) in cmd else 1
+            probs = check_output_for_failures(name, rc, out, err, checker, count)
             status = "FAIL" if probs else "PASS"
             summary = next((l.strip() for l in reversed(out.splitlines()) if l.strip()), "")
             print(f"[{status}] {name:12s} ({dt:5.1f}s)  {summary[:100]}", flush=True)

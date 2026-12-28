@@ -617,3 +617,23 @@ fn other_programs_have_nothing_of_it() {
     let with = emitted("import \"std/os\"\n\nfn main() {\n    let mut out = os.output()\n    out.write_str(\"a\")\n}\n");
     assert!(with.contains("define KR_WRITERS") && with.contains("KrWriter"));
 }
+
+/// A file collects nothing, so `flush` could do nothing there.
+#[test]
+fn flush_on_a_file_says_what_there_is() {
+    let code = r#"import "std/fs"
+
+fn end(file: &mut fs.File) fails str { try file.flush() }
+
+fn main() fails str {
+    let mut file = try fs.create("x")
+    try file.flush()
+    try end(&mut file)
+}
+"#;
+    let out = Source::new("flush", code).kraken(&["check"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("error: `std/fs.File` has no method `flush`"), "{said}");
+    let help = "= help: a `File` writes at once; `sync()` waits until everything is on the disk";
+    assert_eq!(said.matches(help).count(), 2, "{said}");
+}

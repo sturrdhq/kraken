@@ -118,7 +118,96 @@ fn main() {
 
 - **`wait`** pauses here for a second. It ends earlier if the visitor leaves or the server stops, and then it gives another reason than `TimedOut`.
 - **The answer ends** when the function returns.
-- **In the browser,** `new EventSource("/ticks").onmessage = (event) => console.log(event.data)` gets each `data:` line.
+- **In the browser,** these are server-sent events (SSE): `new EventSource("/ticks").onmessage = (event) => console.log(event.data)` gets each `data:` line.
+
+If the function needs what all pages share, such as a database, put that into a [`Shared`](std-sync.md#shared-1) in `main`. The page takes a handle of it along, because the function still runs when the page has returned:
+
+```kraken check
+import { Connection, Request, Response, ServerWith } from "std/http"
+import "std/sync"
+import { Shared } from "std/sync"
+
+struct App { name: str }
+
+fn news(app: &Shared[App], _request: &Request) -> Response {
+    let app = app.share()
+    return Response.stream("text/event-stream", |conn| tell(app.get(), conn))
+}
+
+fn tell(app: &App, conn: Connection) {
+    let mut conn = conn
+    conn.write_str(&f"data: {app.name}\n\n", 5000) else _ { return }
+}
+
+fn main() fails str {
+    let mut server = ServerWith.new(sync.shared(App(name: "Kraken News")))
+    try server.get("/news", news)
+    try server.listen("127.0.0.1", 8080)
+}
+```
+
+This works for a WebSocket too.
+
+## Send to all visitors
+
+For live news or a chat, the program keeps a list of who is there. [`conn.writer()`](#connectionwriter) gives a handle for that, which can only write:
+
+```kraken check
+import { Connection, ConnectionWriter, Request, Response, ServerWith, Status } from "std/http"
+import "std/sync"
+import { Mutex } from "std/sync"
+
+struct Room {
+    last: int
+    visitors: [int: ConnectionWriter]
+}
+
+fn events(room: &Mutex[Room], _request: &Request) -> Response {
+    let room = room.share()
+    return Response.stream("text/event-stream", |conn| stay(&room, conn))
+}
+
+fn stay(room: &Mutex[Room], conn: Connection) {
+    let id = room.with_lock_with(conn.writer(), |all, writer| {
+        all.last += 1
+        all.visitors[all.last] = writer
+        return all.last
+    })
+    let mut conn = conn
+    let _ = conn.wait(-1)
+    room.update(|all| all.visitors.remove(id))
+}
+
+fn say(room: &Mutex[Room], request: &Request) -> Response {
+    let text = request.text() else ""
+    let message = f"data: {text.lines().join(" ")}\n\n"
+    let mut writers: [ConnectionWriter] = []
+    room.update(|all| {
+        for _, writer in all.visitors { writers.push(writer.share()) }
+    })
+    for writer in &mut writers {
+        writer.write_str(&message, 1000) else _ {
+            writer.shutdown()
+            continue
+        }
+    }
+    return Response.text(Status.Ok, "sent\n")
+}
+
+fn main() fails str {
+    let mut server = ServerWith.new(Mutex.new(Room(last: 0, visitors: [:])))
+    try server.get("/events", events)
+    try server.post("/say", say)
+    try server.listen("127.0.0.1", 8080)
+}
+```
+
+- **`stay`** runs until the visitor leaves or the server stops. Then it takes the writer out of the list. Without that, the connection would stay open.
+- **`say`** makes its own list of handles first, and sends after that. So a slow visitor doesn't keep others from joining.
+- **`shutdown`** ends the connection of a visitor who was too slow. After an error, nobody can write to it any more, so they would stay in the list and never get news again. Now `wait` in `stay` returns, and an `EventSource` in the browser connects again by itself. It misses what was sent in between.
+- **In a chat,** the function of [`take_over`](#websockets-and-other-protocols) reads what its visitor writes, and the list keeps the writers. If most visitors are silent, use [`park`](#connectionpark) in place of `wait`.
+
+[`conn.share()`](#connectionshare) gives a second handle that can read too. Most programs don't need that.
 
 ## WebSockets and other protocols
 
@@ -325,6 +414,7 @@ Everything in `std/http`:
 | [`Answer`](#answer) | What a server has sent back, all of it. |
 | [`CallError`](#callerror) | Why a call didn't work. |
 | [`Connection`](#connection) | A connection that has left HTTP, such as for WebSockets. |
+| [`ConnectionWriter`](#connectionwriter-1) | A handle of a `Connection` that can only write, from `Connection.writer`. |
 | [`SameSite`](#samesite) | Which requests that start on another website get a cookie. |
 | [`Cookie`](#cookie) | A cookie for the browser to keep, see `Response.set_cookie`. |
 | [`Event`](#event) | One message of a stream of events, the format `text/event-stream`. |
@@ -879,16 +969,26 @@ Says that no more will be written. Reading still works. `timeout_ms` is for an e
 has to send something for that. If another handle is writing, this first waits for its end, which can take
 longer than `timeout_ms`.
 
+### Connection.writer
+
+```api
+fn writer(&self) -> ConnectionWriter
+```
+
+Returns a handle for the same connection that can only write, for all tasks that send something while this one
+reads. It is what most programs need, see `ConnectionWriter`.
+
 ### Connection.share
 
 ```api
 fn share(&self) -> Connection
 ```
 
-Returns another handle for the same connection, so that one task can read while others write. Two that write at
-once wait for each other. The connection stays open until the last handle is gone.
+Returns another handle for the same connection that can do the same as this one, also read. If the other task only
+writes, use `writer` instead: then `park` wakes up faster, and nobody can take bytes from the reader by mistake.
 
-Only one of them should read, because whoever reads first gets the next bytes, also those that arrived early.
+Two that write at once wait for each other. The connection stays open until the last handle is gone. Only one of
+them should read, because whoever reads first gets the next bytes, also those that arrived early.
 
 ### Connection.shutdown
 
@@ -932,8 +1032,8 @@ reason)` runs exactly once in a new task, and `reason` is what `wait` would retu
 Pass a negative `timeout_ms` for no limit.
 
 If `read` hasn't given all bytes that arrived early, the handler starts at once. With `Closed`, the handler runs
-too, for what it has to clean up. If there is no other handle, up to 16 KB can have been read when the handler
-starts, and `read` gives them first.
+too, for what it has to clean up. If there is no other handle that can read, up to 64 KB can have been read when
+the handler starts, and `read` gives them first. That is faster, so for tasks that only write, use `writer`.
 
 Before a handler parks again, it can go on for as long as `conn.wait(0) == WakeReason.Ready`. Then what has
 arrived in the meantime needs no new task.
@@ -945,6 +1045,113 @@ fn park_writing_with[A](self, timeout_ms: int, state: A, handler: fn(Connection,
 ```
 
 Lets the connection wait without a task until there is room to write. See `net.TcpStream.park_writing_with`.
+
+## ConnectionWriter
+
+```api
+struct ConnectionWriter
+```
+
+A handle of a `Connection` that can only write, from `Connection.writer`. One task reads, and others send whenever they
+have something:
+
+```api
+let writer = conn.writer()
+sync.spawn(|| send_news(writer))
+```
+
+Two that write at once wait for each other. The connection stays open until all handles are gone, also those that only
+write. So a writer can go on after the reader has ended, and nobody reads what the other side still sends. `write_all`
+fails as soon as the system knows that the other side has left. Often that is only the second time.
+
+### ConnectionWriter.peer_ip
+
+```api
+fn peer_ip(&self) -> &str
+```
+
+See `Connection.peer_ip`.
+
+### ConnectionWriter.peer_port
+
+```api
+fn peer_port(&self) -> u16
+```
+
+The port of the other side.
+
+### ConnectionWriter.write_all
+
+```api
+fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str
+```
+
+Writes all of `data` within `timeout_ms` (negative for no limit). See `Connection.write_all`.
+
+### ConnectionWriter.write_str
+
+```api
+fn write_str(&mut self, text: &str, timeout_ms: int) fails str
+```
+
+Writes all of `text` within `timeout_ms`. See `Connection.write_all`.
+
+### ConnectionWriter.write_parts
+
+```api
+fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str
+```
+
+Writes `first` and then `rest`. See `Connection.write_parts`.
+
+### ConnectionWriter.write_some
+
+```api
+fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str
+```
+
+Writes as much of both as there is room for, and never waits. See `Connection.write_some`.
+
+### ConnectionWriter.shutdown_write
+
+```api
+fn shutdown_write(&mut self, timeout_ms: int) fails str
+```
+
+Says that no more will be written, by none of the handles. See `Connection.shutdown_write`.
+
+### ConnectionWriter.share
+
+```api
+fn share(&self) -> ConnectionWriter
+```
+
+Returns one more handle that can only write.
+
+### ConnectionWriter.shutdown
+
+```api
+fn shutdown(&self)
+```
+
+Ends the connection at once for all handles, also for the one that reads. See `Connection.shutdown`.
+
+### ConnectionWriter.close_now
+
+```api
+fn close_now(&mut self, timeout_ms: int)
+```
+
+Gives back this handle now. See `Connection.close_now`.
+
+### ConnectionWriter.park_writing_with
+
+```api
+fn park_writing_with[A](self, timeout_ms: int, state: A, handler: fn(ConnectionWriter, A, WakeReason))
+```
+
+Lets this handle wait without a task until there is room to write. Then `handler(writer, state, reason)` runs
+exactly once in a new task. See `Connection.park_writing_with`.
 
 ## SameSite
 
@@ -1650,8 +1857,8 @@ If the request didn't ask for this protocol, the visitor gets `426 Upgrade Requi
 too many connections are taken over already, it is `503 Service Unavailable`, see
 `ServerConfig.max_taken_connections`.
 
-A panic in `run` ends only this visitor. If you have made more handles with `Connection.share`, the
-connection stays open until the last one is gone or calls `shutdown`.
+A panic in `run` ends only this visitor. If you have made more handles with `Connection.share` or
+`Connection.writer`, the connection stays open until the last one is gone or calls `shutdown`.
 
 The limits of the server don't count for the connection any more. So give each wait a time, because a visitor who
 is gone doesn't always say so.
@@ -1943,11 +2150,25 @@ fn listen(self, host: &str, port: u16) fails str
 ```
 
 Answers requests until the program is asked to stop. Then it takes no new visitors, gives the others
-`shutdown_timeout_ms` to finish, and returns. It fails if it can't use the port, or if this time wasn't
-enough.
+`shutdown_timeout_ms` to finish, and returns. A task that a page has started gets this time too, such as one that
+sends a mail. It fails if it can't use the port, or if this time wasn't enough.
+
+It doesn't wait for a task that `main` has started, because that may never end. When `main` returns, the program
+ends, also in the middle of such a task. So if one has to finish its work, such as a queue, wait for it:
+
+```api
+let queue = sync.spawn(|| work_on(from))
+let mut server = ServerWith.new(jobs.sender)
+try server.listen("127.0.0.1", 8080u16)
+queue.wait()
+```
+
+Here the pages send their jobs with `jobs.sender`. After `listen`, the server and all it has are gone, so
+`from.recv()` returns `none` as soon as the last job is done, and the queue can end. For a time limit, call
+`sync.wait_all(5000)` instead, but that also waits for a task that never ends.
 
 With the host `127.0.0.1`, only programs on the same computer can reach it, and with an empty one,
-everybody can. Call it from `main` and not from a task, because it waits for all tasks to end.
+everybody can. Call it from `main` and not from a task, because it waits for other tasks to end.
 
 ### Server.listen_on
 

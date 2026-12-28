@@ -506,6 +506,7 @@ impl<'p> ProgramChecker<'p> {
             error_type,
             error_from: None,
             gives_held: Vec::new(),
+            is_closure: false,
             span: f.span,
             places: SigPlaces {
                 name: f.name.span,
@@ -873,6 +874,7 @@ impl<'r> FromCheck<'r> {
             error_type: f.error_type.as_ref().map(resolve),
             error_from: None,
             gives_held: Vec::new(),
+            is_closure: false,
             span: te.span,
             places: SigPlaces::default(),
         };

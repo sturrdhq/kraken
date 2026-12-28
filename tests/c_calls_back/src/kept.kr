@@ -130,7 +130,7 @@ fn main() {
     print(event(2), event(2))
     // C frees it twice while it runs, because it had it twice.
     let itself = sync.mutex[(fn(i32) -> i32)?](none)
-    let place = itself.clone_handle()
+    let place = itself.share()
     let often = noisy("often")
     let f = |n: i32| {
         on_event(place.with_lock(|f| *f))

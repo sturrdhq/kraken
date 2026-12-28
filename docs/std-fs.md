@@ -67,9 +67,81 @@ fn main() fails str {
 //> 5
 ```
 
+## Keep a file open
+
+`append_file` opens the file again each time. [`open_append`](#open_append) opens it once, for example for a log. It can read what is there, and it adds to the end:
+
+```kraken
+import "std/fs"
+
+fn main() fails str {
+    let folder = try fs.make_temp_dir()
+    let path = f"{folder}/news.log"
+    let mut log = try fs.open_append(&path)
+    for n in 1..4 { try log.write_str(&f"line {n}\n") }
+    try log.truncate(14)     // keeps the first 14 bytes, which are two lines
+    try log.write_str("the end\n")
+    print(try fs.read_file(&path))
+    try fs.remove_all(&folder)
+}
+//> line 1
+//> line 2
+//> the end
+//>
+```
+
+- **Each write goes to the end** that the file has at that moment. So two programs can write to the same log, and neither overwrites the other.
+- **Read first, then write.** After a write, [`read`](#fileread) goes on at the end of the file.
+- **After `write_str`, the text is safe** if the program crashes. Only [`sync`](#filesync), the `fsync` of C and Python, also makes it safe if the computer loses its power. It takes milliseconds, so call it when something is complete, and not after each line. On a Mac, it does more than `fsync` in C, which can leave the data in the memory of the disk.
+- **An error comes from the call that writes.** If the file is a pipe and its reader has gone, that is `Broken pipe`.
+
+[`create`](#create) keeps a file open too, but it starts with an empty file and can only write.
+
+### Many short lines
+
+Each `write_str` is a call to the system, and nothing is collected in between. So put short lines into a text first:
+
+```kraken check
+import "std/fs"
+
+fn save(path: &str) fails str {
+    let mut file = try fs.create(path)
+    let mut lines = str("")
+    for n in 0..200000 {
+        lines.push_str(&f"line {n}\n")
+        if lines.len() > 65536 {
+            try file.write_str(&lines)
+            lines = str("")
+        }
+    }
+    try file.write_str(&lines)
+}
+```
+
+On a Mac, these 200,000 lines take about 4 ms, and about 770 ms with a call for each line. For what the program prints, [`os.output()`](std-os.md#print-a-lot) collects by itself.
+
 ## Errors
 
-Every function that touches the disk can fail, and the error says what went wrong and for which path. `exists`, `is_file` and `is_dir` give `false` instead.
+Every function that touches the disk can fail. The error says what went wrong, but not for which path. If somebody has to know that, put the path in front:
+
+```kraken
+import "std/fs"
+
+fn load(path: &str) -> str fails str {
+    return fs.read_file(path) else err { fail f"{path}: {err}" }
+}
+
+fn main() {
+    let text = load("missing.txt") else err {
+        print(err)
+        return
+    }
+    print(text)
+}
+//> missing.txt: No such file or directory
+```
+
+`exists`, `is_file` and `is_dir` don't fail. They give `false` instead.
 
 ## Reference
 
@@ -80,6 +152,8 @@ Everything in `std/fs`:
 | [`read_file`](#read_file) | Reads an entire UTF-8 text file. |
 | [`read_bytes`](#read_bytes) | Reads an entire file as raw bytes, with the same limits as `read_file`. |
 | [`open`](#open) | Opens the file at `path` to read it in pieces. |
+| [`create`](#create) | Creates the file at `path` for writing, and keeps it open. |
+| [`open_append`](#open_append) | Opens the file at `path` for reading and for adding to its end, and creates it if it does not exist. |
 | [`write_file`](#write_file) | Creates or replaces the file at `path` with `text`. |
 | [`write_bytes`](#write_bytes) | Creates or replaces the file at `path` with raw `data` bytes. |
 | [`append_file`](#append_file) | Appends `text` to the file at `path`, creating it if it does not exist. |
@@ -103,7 +177,7 @@ Everything in `std/fs`:
 | [`rename`](#rename) | Moves or renames `from` to `to`. |
 | [`FileKind`](#filekind) | The kind of entry at a filesystem path. |
 | [`FileInfo`](#fileinfo) | Metadata about a file, directory, or symbolic link. |
-| [`File`](#file) | A file that is open for reading. |
+| [`File`](#file) | An open file, from `open` (for reading), `create` (for writing) or `open_append` (for both). |
 
 ## Functions
 
@@ -147,6 +221,52 @@ fn count_lines(path: &str) -> int fails str {
         part.clear()
     }
     return lines
+}
+```
+
+### create
+
+```api
+fn create(path: &str) -> File fails str
+```
+
+Creates the file at `path` for writing, and keeps it open. If it exists, everything in it is removed.
+To write everything at once, use `write_file`.
+
+### open_append
+
+```api
+fn open_append(path: &str) -> File fails str
+```
+
+Opens the file at `path` for reading and for adding to its end, and creates it if it does not exist.
+Nothing in it is removed. If the program may write to the file but not read it, only `read` fails.
+
+```api
+import "std/fs"
+
+/// A log in which a line only counts with its line break. If the computer stopped while the last one was written, its
+/// first part is cut off here.
+fn open_log(path: &str) -> fs.File fails str {
+    let mut file = try fs.open_append(path)
+    let mut part: [u8] = []
+    let mut size = 0usize
+    let mut whole = 0usize
+    while (try file.read(&mut part, 65536)) > 0 {
+        for byte in part {
+            size += 1
+            if byte == 10 { whole = size }
+        }
+        part.clear()
+    }
+    if whole < size { try file.truncate(whole) }
+    return file
+}
+
+fn main() fails str {
+    let mut log = try open_log("news.log")
+    try log.write_str("started\n")
+    try log.sync()
 }
 ```
 
@@ -361,7 +481,8 @@ Metadata about a file, directory, or symbolic link.
 struct File
 ```
 
-A file that is open for reading. Closed automatically when it goes out of scope.
+An open file, from `open` (for reading), `create` (for writing) or `open_append` (for both).
+Closed automatically when it goes out of scope.
 
 ### File.read
 
@@ -373,6 +494,45 @@ Adds the next bytes of the file to the end of `buf`, at most `max`, and returns 
 That can be fewer than `max`, also before the end of the file. It returns `0` only at the end.
 A piece of a text can end in the middle of a character. Fails if `max` is `0`.
 
+Reading starts at the beginning of the file. After a write, it goes on at the end, because both share one place.
+
+### File.write_all
+
+```api
+fn write_all(&mut self, data: &[u8]) fails str
+```
+
+Writes all bytes of `data` to the end of the file. This is always the end that the file has at this moment, also
+after `truncate`, or if another program writes to it too.
+Each call goes to the system, so for many small pieces it is faster to join some of them first.
+After an error, such as a full disk, part of `data` may be in the file. `truncate` can cut that off.
+
+### File.write_str
+
+```api
+fn write_str(&mut self, text: &str) fails str
+```
+
+Writes all bytes of `text` to the end of the file. The same as `write_all` otherwise.
+
+### File.truncate
+
+```api
+fn truncate(&mut self, size: usize) fails str
+```
+
+Cuts off the end, so that the file has `size` bytes. If it has fewer, zeros are added.
+
+### File.sync
+
+```api
+fn sync(&mut self) fails str
+```
+
+Waits until everything that was written to the file is on the disk. Without this, the system does it a little later:
+the data survives if the program ends or crashes, but not if the computer loses its power.
+It takes milliseconds, so call it when something is complete and not after each line.
+
 ### File.close
 
 ```api
@@ -380,3 +540,4 @@ auto fn close(self)
 ```
 
 Closes the file (also runs automatically at end of scope).
+An error that the system only reports now is lost. `sync` reports it.

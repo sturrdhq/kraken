@@ -290,6 +290,178 @@ static void fs_pieces(void) {
     kr_str_drop(&all);
 }
 
+static void fs_holds(const char* path, const char* wanted) {
+    KrStr got;
+    CHECK(kr_fs_read(lit(path), SIZE_MAX, &got) == 0 && is(got, wanted), wanted);
+    kr_str_drop(&got);
+}
+
+/* Waits for the end of `pid`. This test also runs with a signal every millisecond. */
+static int how_it_ends(pid_t pid) {
+    int status;
+    pid_t ended;
+    do ended = waitpid(pid, &status, 0);
+    while (ended < 0 && errno == EINTR);
+    CHECK(ended == pid, "waitpid");
+    return status;
+}
+
+static void ends_well(pid_t pid, const char* what) {
+    int status = how_it_ends(pid);
+    if (status == 0) return;
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    fprintf(stderr, "FAILED: %s (code %d, signal %d)\n", what, code, WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    exit(1);
+}
+
+/* Another process that waits for `pipe`, takes the first `len` bytes, and leaves. They can come in parts, because this test
+ * also runs with writes of 7 bytes. If a signal interrupts whoever opens the other end, there is an end here before anything
+ * has come. The code says what went wrong: 1 a read, 2 an end too early, 3 more than `len` bytes. */
+static pid_t takes_from_pipe(size_t len) {
+    pid_t pid = fork();
+    if (pid != 0) return pid;
+    char text[8];
+    size_t all = 0;
+    int fd = open("pipe", O_RDONLY);
+    while (all < len) {
+        ssize_t n = read(fd, text + all, sizeof(text) - all);
+        if (n < 0) _exit(1);
+        if (n == 0 && all > 0) _exit(2);
+        if (n == 0) kr_time_sleep_ms(1);
+        all += (size_t)n;
+    }
+    _exit(all == len ? 0 : 3);
+}
+
+static void fs_open_files(void) {
+    int fd;
+    int other;
+    bool can_signal = false;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    CHECK(kr_fs_create(lit("o"), &fd, &can_signal) == 0 && fd >= 0, "create");
+    CHECK(kr_fs_write_more(fd, false, lit("one")) == 0 && kr_fs_write_more(fd, false, lit("")) == 0, "write");
+    CHECK(kr_fs_write_more(fd, false, lit(" two three")) == 0 && kr_fs_sync(fd) == 0, "write and sync");
+    fs_holds("o", "one two three");
+    CHECK(kr_fs_resize(fd, 3) == 0 && kr_fs_write_more(fd, false, lit("!")) == 0, "cut");
+    fs_holds("o", "one!"); /* no hole where the rest was */
+    CHECK(kr_fs_write(lit("o"), lit("new")) == 0 && kr_fs_write_more(fd, false, lit("er")) == 0, "somebody replaces it");
+    fs_holds("o", "newer");
+    CHECK(kr_fs_read_next(fd, &got, 9, &n) == KR_ERR_ONLY_WRITES && n == 0 && got.len == 0, "it only writes");
+    CHECK(kr_fs_resize(fd, SIZE_MAX) == EFBIG, "too large");
+    fs_holds("o", "newer");
+    CHECK(kr_fs_create(lit("o"), &other, &can_signal) == 0, "create it again");
+    fs_holds("o", "");
+    CHECK(kr_fs_write_more(fd, false, lit("a")) == 0 && kr_fs_write_more(other, false, lit("b")) == 0, "both write");
+    CHECK(kr_fs_write_more(fd, false, lit("c")) == 0, "and the first again");
+    fs_holds("o", "abc");
+    kr_sys_close(&other);
+    kr_sys_close(&fd);
+
+    /* For both. */
+    CHECK(kr_fs_open_append(lit("o"), &fd, &can_signal) == 0, "open");
+    CHECK(kr_fs_read_next(fd, &got, 2, &n) == 0 && n == 2 && is(got, "ab"), "it reads from the start");
+    CHECK(kr_fs_write_more(fd, false, lit("de")) == 0, "it writes at the end");
+    CHECK(kr_fs_read_next(fd, &got, 9, &n) == 0 && n == 0, "and goes on reading there");
+    fs_holds("o", "abcde");
+    CHECK(kr_fs_resize(fd, 7) == 0 && kr_fs_read_next(fd, &got, 9, &n) == 0 && n == 2, "it can also grow");
+    CHECK(memcmp(got.ptr, "ab\0\0", 4) == 0, "with zeros");
+    kr_sys_close(&fd);
+    CHECK(kr_fs_open_append(lit("o2"), &fd, &can_signal) == 0 && kr_fs_write_more(fd, false, lit("x")) == 0, "a new one");
+    kr_sys_close(&fd);
+    fs_holds("o2", "x");
+
+    CHECK(kr_fs_open_read(lit("o2"), &fd) == 0, "open");
+    CHECK(kr_fs_write_more(fd, false, lit("y")) == KR_ERR_ONLY_READS, "it only reads");
+    CHECK(kr_fs_resize(fd, 0) == KR_ERR_ONLY_READS, "it only reads");
+    CHECK(kr_fs_write_more(fd, false, lit("")) == 0 && kr_fs_sync(fd) == 0, "nothing to do");
+    kr_sys_close(&fd);
+    fs_holds("o2", "x");
+    CHECK(kr_fs_write_more(fd, false, lit("y")) == EBADF && kr_fs_resize(fd, 0) == EBADF, "it is closed");
+    CHECK(kr_fs_sync(fd) == EBADF, "it is closed");
+
+    if (geteuid() != 0) { /* that one may do everything */
+        CHECK(kr_fs_chmod(lit("o2"), 0200) == 0, "chmod");
+        CHECK(kr_fs_open_append(lit("o2"), &fd, &can_signal) == 0 && kr_fs_write_more(fd, false, lit("z")) == 0, "it may only write");
+        CHECK(kr_fs_read_next(fd, &got, 9, &n) == KR_ERR_ONLY_WRITES, "and not read");
+        kr_sys_close(&fd);
+        CHECK(kr_fs_chmod(lit("o2"), 0400) == 0, "chmod");
+        fs_holds("o2", "xz");
+        CHECK(kr_fs_open_append(lit("o2"), &fd, &can_signal) == EACCES && fd == -1, "it may not write");
+        CHECK(kr_fs_create(lit("o2"), &fd, &can_signal) == EACCES && fd == -1, "it may not write");
+    }
+    CHECK(kr_fs_open_append(lit("."), &fd, &can_signal) == EISDIR && fd == -1, "a folder");
+    CHECK(kr_fs_create(lit("."), &fd, &can_signal) == EISDIR && fd == -1, "a folder");
+    CHECK(kr_fs_create(lit("missing/o"), &fd, &can_signal) == ENOENT && fd == -1, "no folder");
+
+    /* If it could read too, it would wait forever here for a reader that has gone. */
+    int reader;
+    CHECK(mkfifo("pipe", 0600) == 0 && (reader = open("pipe", O_RDONLY | O_NONBLOCK)) >= 0, "a pipe");
+    CHECK(kr_fs_open_append(lit("pipe"), &fd, &can_signal) == 0, "a pipe");
+    CHECK(kr_fs_write_more(fd, can_signal, lit("hi")) == 0, "into a pipe");
+    CHECK((fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY, "it only writes");
+    got.len = 0;
+    CHECK(kr_fs_read_next(reader, &got, 9, &n) == 0 && is(got, "hi"), "out of the pipe");
+    /* A full pipe that never waits: this waits until there is room. */
+    CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0, "never wait");
+    KrStr large = {NULL, 0, 0};
+    kr_text_reserve(&large, 1 << 20);
+    memset(large.ptr, 'x', large.len = 1 << 20);
+    pid_t pid = fork();
+    if (pid == 0) _exit(kr_fs_write_more(fd, can_signal, kr_str_as_view(&large)));
+    kr_sys_close(&fd);
+    CHECK(fcntl(reader, F_SETFL, 0) == 0, "wait");
+    size_t all = 0;
+    for (got.len = 0; kr_fs_read_next(reader, &got, 65536, &n) == 0 && n > 0; got.len = 0) all += n;
+    ends_well(pid, "all of it goes through a full pipe");
+    CHECK(all == large.len, "all of it goes through a full pipe");
+    kr_str_drop(&large);
+    close(reader);
+    /* Whoever waits at the other end gets all of it, and no end before that. */
+    pid = takes_from_pipe(2);
+    kr_time_sleep_ms(50); /* then it waits */
+    CHECK(kr_fs_open_append(lit("pipe"), &fd, &can_signal) == 0, "somebody waits for the pipe");
+    CHECK(kr_fs_write_more(fd, can_signal, lit("hi")) == 0, "somebody waits for the pipe");
+    ends_well(pid, "somebody waits for the pipe");
+    /* That one has gone now. This is an error, and the signal for it does not end the program. */
+    CHECK(kr_fs_write_more(fd, can_signal, lit("hi")) == EPIPE, "nobody reads the pipe");
+    CHECK(kr_fs_write_more(fd, can_signal, lit("hi")) == EPIPE, "nobody reads the pipe, again");
+    /* The same for the output of the program. But whatever else writes to it still gets the signal. */
+    pid = fork();
+    if (pid == 0) {
+        int ends[2];
+        if (pipe(ends) != 0 || dup2(ends[1], 1) != 1) _exit(1);
+        if (kr_fs_open_append(lit("/dev/stdout"), &other, &can_signal) != 0 || !can_signal) _exit(2);
+        if (kr_fs_write_more(other, can_signal, lit("hi")) != 0) _exit(3);
+        close(ends[0]);
+        if (kr_fs_write_more(other, can_signal, lit("hi")) != EPIPE) _exit(4);
+        _exit(write(1, "hi", 2) == 2 ? 5 : 6);
+    }
+    int status = how_it_ends(pid);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE, "the output of the program");
+    /* A reader that only takes the start of it. The pipe is closed in between, so nothing old is in it. */
+    kr_sys_close(&fd);
+    kr_text_reserve(&large, 1 << 20);
+    memset(large.ptr, 'x', large.len = 1 << 20);
+    CHECK(kr_fs_write(lit("o"), kr_str_as_view(&large)) == 0, "a large file");
+    for (int way = 0; way < 3; way++) {
+        pid = takes_from_pipe(8);
+        int err = way == 0   ? kr_fs_write(lit("pipe"), kr_str_as_view(&large))
+                  : way == 1 ? kr_fs_append(lit("pipe"), kr_str_as_view(&large))
+                             : kr_fs_copy_file(lit("o"), lit("pipe"));
+        CHECK(err == EPIPE, "the reader goes away");
+        ends_well(pid, way == 0 ? "the reader of write" : way == 1 ? "the reader of append" : "the reader of copy_file");
+    }
+    kr_str_drop(&large);
+#if defined(__linux__)
+    CHECK(kr_fs_create(lit("/dev/full"), &fd, &can_signal) == 0, "a full disk");
+    CHECK(kr_fs_write_more(fd, false, lit("x")) == ENOSPC, "a full disk");
+    kr_sys_close(&fd);
+#endif
+    kr_str_drop(&got);
+    CHECK(kr_fs_remove(lit("o")) == 0 && kr_fs_remove(lit("o2")) == 0 && kr_fs_remove(lit("pipe")) == 0, "remove");
+}
+
 static void fs_whole(void) {
     KrStr got;
     CHECK(kr_fs_write(lit("w"), lit("caf\xc3\xa9")) == 0, "write");
@@ -330,6 +502,7 @@ static void fs_whole(void) {
 static void fs_names(void) {
     KrStrView bad = kr_strview_lit("file\0.png", 9);
     int number;
+    bool can_signal;
     KrStr got;
     KrStrs names;
     KrFsInfo info;
@@ -343,7 +516,8 @@ static void fs_names(void) {
         kr_fs_copy_file(bad, lit("x")),   kr_fs_remove_all(bad),
         kr_fs_chmod(bad, 0700),           kr_fs_read_link(bad, &got),
         kr_fs_symlink(bad, lit("x")),     kr_fs_symlink(lit("x"), bad),
-        kr_fs_open_read(bad, &number),
+        kr_fs_open_read(bad, &number),    kr_fs_create(bad, &number, &can_signal),
+        kr_fs_open_append(bad, &number, &can_signal),
     };
     for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); i++) {
         CHECK(results[i] == KR_ERR_ZERO_BYTE, "a zero byte in a name");
@@ -661,7 +835,7 @@ static void temp_folders(void) {
 static void errors(void) {
     static const int numbers[] = {ENOENT, EACCES, 99999, KR_ERR_ZERO_BYTE, KR_ERR_NOT_TEXT,
                                   KR_ERR_TOO_LARGE, KR_ERR_STOPPED, KR_ERR_NO_ADDRESS,
-                                  KR_ERR_SAME_FILE};
+                                  KR_ERR_SAME_FILE, KR_ERR_ONLY_READS, KR_ERR_ONLY_WRITES};
     KrStr text = kr_err_text(ENOENT);
     CHECK(is(text, "No such file or directory"), "text of an error");
     kr_str_drop(&text);
@@ -676,6 +850,7 @@ static void fs(void) {
     int before = open_files();
     fs_files();
     fs_pieces();
+    fs_open_files();
     fs_whole();
     fs_folders();
     fs_names();
@@ -1182,6 +1357,13 @@ static void exec_clean(void) {
     signal(SIGINT, SIG_DFL);
     signal(SIGPIPE, SIG_DFL);
     pthread_sigmask(SIG_SETMASK, &before, NULL);
+    /* Now the signal would end this program, if `kr_exec` did not look at the setting each time. */
+    KrStrView much = {calloc(1, 1u << 20), 1u << 20};
+    CHECK(much.ptr != NULL, "memory");
+    d = run("no-input", NULL, much, EXEC_LIMIT_MS, SIZE_MAX);
+    CHECK(ended_with(&d, 0, 0) && is(d.out, "fine"), "SIGPIPE was set back to normal");
+    kr_exec_done_drop(&d);
+    free((void*)(uintptr_t)much.ptr);
 }
 
 static void exec_all(void) {

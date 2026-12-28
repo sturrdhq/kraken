@@ -705,6 +705,7 @@ fn open_type(params: Vec<(String, Type)>, result: Type) -> FnType {
         error_type,
         error_from: None,
         gives_held: Vec::new(),
+        is_closure: false,
         span: Span::default(),
         places: SigPlaces::default(),
     })

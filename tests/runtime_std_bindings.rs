@@ -531,27 +531,209 @@ fn main() {
 "#;
     let want = "4 5\nmax 0: Invalid argument\n\">one two three\"\n13 13 0\n73400320 73400320\n73400320 73400320\n\
         missing.txt No such file or directory\n. Is a directory\ndone\n";
+    runs_with_few_files(&dir, src, want);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Runs a program in `dir`, where it can only have a few files open. Then it does so again with checks: nothing is read or
+/// written outside its place, and each block has the size that it was made with.
+fn runs_with_few_files(dir: &Path, src: &str, want: &str) {
     let run = |program: &Path| {
         let few = format!("ulimit -n 64; exec '{}'", program.display());
-        let out = Command::new("sh").args(["-c", &few]).current_dir(&dir).output().unwrap();
+        let out = Command::new("sh").args(["-c", &few]).current_dir(dir).output().unwrap();
         let errors = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{}: {errors}", program.display());
         assert_eq!(String::from_utf8_lossy(&out.stdout), want);
     };
-    run(&build_program(&dir, src));
+    run(&build_program(dir, src));
 
-    // Nothing is read or written outside its place, and each block has the size that it was made with.
-    fs::write(dir.join("app.c"), emit_c_output(&dir, src)).unwrap();
+    fs::write(dir.join("app.c"), emit_c_output(dir, src)).unwrap();
     for flags in [
         &["-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"][..],
         &["-DKR_CHECK_ALLOC_SIZE"],
     ] {
         let mut clang = Command::new("clang");
-        clang.args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "app.c", "-lm"]);
-        let out = clang.args(["-o", "checked"]).args(flags).current_dir(&dir).output().unwrap();
+        clang.args(["-std=c11", "-fwrapv", "-fexceptions", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "app.c", "-lm"]);
+        let out = clang.args(["-o", "checked"]).args(flags).current_dir(dir).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         run(&dir.join("checked"));
     }
+}
+
+/// `fs.create`, `fs.open_append` and what an open file can do.
+#[test]
+fn std_fs_files_open_for_writing() {
+    let dir = temp_dir("open_files");
+    fs::write(dir.join("given.txt"), "one\ntwo\nhal").unwrap();
+    let src = r#"
+import "std/fs"
+import { File } from "std/fs"
+import "std/sync"
+
+/// Reads all lines of a log, cuts off a last one without its line break, and keeps the file open.
+struct Log {
+    file: File
+    lines: [str]
+
+    fn open(path: &str) -> Log fails str {
+        let mut file = try fs.open_append(path)
+        let mut all: [u8] = []
+        while (try file.read(&mut all, 5)) > 0 {}
+        let mut lines: [str] = []
+        let mut start = 0usize
+        for i in 0..all.len() {
+            if all[i] == 10 {
+                lines.push(str.from_utf8(all[start..i]) else str("?"))
+                start = i + 1
+            }
+        }
+        if start < all.len() { try file.truncate(start) }
+        return Log(file: file, lines: lines)
+    }
+
+    fn add(&mut self, line: str) fails str {
+        try self.file.write_str(&f"{line}\n")
+        self.lines.push(line)
+    }
+}
+
+fn logs() fails str {
+    let mut log = try Log.open("given.txt")
+    print(log.lines)
+    try log.add(str("three"))
+    try log.file.sync()
+    print(try fs.read_file("given.txt"))
+    let mut again = try Log.open("given.txt")
+    try again.add(str("four"))
+    try log.add(str("five"))
+    print((try Log.open("given.txt")).lines)
+    let empty = try Log.open("new.txt")
+    print(empty.lines, fs.exists("new.txt"))
+}
+
+fn places() fails str {
+    let mut file = try fs.create("places.txt")
+    try file.write_all(&[97, 98, 99, 100])
+    try file.truncate(2)
+    try file.write_str("é")
+    file.close()
+    print(try fs.read_file("places.txt"))
+
+    let mut both = try fs.open_append("places.txt")
+    let mut part: [u8] = []
+    let first = try both.read(&mut part, 1)
+    try both.write_str("end")
+    let rest = try both.read(&mut part, 100)
+    print("read", first, "write, read", rest, try fs.read_file("places.txt"))
+    try both.truncate(0)
+    print((try fs.read_file("places.txt")).len())
+}
+
+fn show(what: &str, fails_with: str?) { print(what, fails_with else str("no error")) }
+
+fn write_to(file: &mut File) -> str? {
+    file.write_str("x") else err { return err }
+    return none
+}
+
+fn cut(file: &mut File) -> str? {
+    file.truncate(0) else err { return err }
+    return none
+}
+
+fn read_from(file: &mut File) -> str? {
+    let mut part: [u8] = []
+    let count = file.read(&mut part, 9) else err { return err }
+    assert(count == part.len())
+    return none
+}
+
+fn wrong_use() fails str {
+    let mut reads = try fs.open("given.txt")
+    show("write to one from open:", write_to(&mut reads))
+    show("cut one from open:", cut(&mut reads))
+    let mut writes = try fs.create("places.txt")
+    show("read one from create:", read_from(&mut writes))
+    try fs.chmod("places.txt", 0o200)
+    let mut only = try fs.open_append("places.txt")
+    show("write to one that nobody may read:", write_to(&mut only))
+    let _ = fs.create("no/folder.txt") else err {
+        print("create:", err)
+        let _ = fs.open_append(".") else err {
+            print("open_append:", err)
+            return
+        }
+        return
+    }
+}
+
+fn many() fails str {
+    let shared = sync.mutex(try fs.create("many.txt"))
+    let mut tasks: [sync.Task[void]] = []
+    for who in 0..8 {
+        let file = shared.share()
+        tasks.push(sync.spawn(|| {
+            for i in 0..50 {
+                file.update(|file| {
+                    file.write_str(&f"{who} {i}\n") else err {
+                        print(err)
+                        return
+                    }
+                })
+            }
+        }))
+    }
+    sync.wait_each(tasks)
+    let text = try fs.read_file("many.txt")
+    let mut next = [0, 0, 0, 0, 0, 0, 0, 0]
+    for line in text.trim().split("\n") {
+        let parts = line.split(" ")
+        let who = parts[0].parse_int() else -1
+        assert((parts[1].parse_int() else -1) == next[who])
+        next[who] += 1
+    }
+    print(next)
+    // Each one is closed again, because only a few can be open.
+    for _ in 0..500 {
+        let mut file = try fs.open_append("many.txt")
+        try file.write_all(&[33])
+    }
+    print((try fs.read_file("many.txt")).len() - text.len())
+}
+
+/// Whoever read the pipe has gone. That must not end the program.
+fn into_a_pipe() fails str {
+    let waits = sync.spawn_os(|| try fs.open("pipe"))
+    let mut pipe = try fs.open_append("pipe")
+    let mut reader = try waits.wait()
+    show("somebody reads the pipe:", write_to(&mut pipe))
+    let mut part: [u8] = []
+    print(try reader.read(&mut part, 9))
+    reader.close()
+    show("nobody reads the pipe:", write_to(&mut pipe))
+    show("and again:", write_to(&mut pipe))
+}
+
+fn main() fails str {
+    try logs()
+    try places()
+    try into_a_pipe()
+    try wrong_use()
+    try many()
+    for name in ["places.txt", "new.txt", "many.txt"] { try fs.remove(name) }
+    try fs.write_file("given.txt", "one\ntwo\nhal")
+}
+"#;
+    let want = "[\"one\", \"two\"]\none\ntwo\nthree\n\n[\"one\", \"two\", \"three\", \"four\", \"five\"]\n[] true\n\
+        abé\nread 1 write, read 0 abéend\n0\n\
+        somebody reads the pipe: no error\n1\nnobody reads the pipe: Broken pipe\nand again: Broken pipe\n\
+        write to one from open: The file is only open for reading\ncut one from open: The file is only open for reading\n\
+        read one from create: The file is only open for writing\nwrite to one that nobody may read: no error\n\
+        create: No such file or directory\nopen_append: Is a directory\n\
+        [50, 50, 50, 50, 50, 50, 50, 50]\n500\n";
+    let made = Command::new("mkfifo").arg(dir.join("pipe")).status().expect("mkfifo");
+    assert!(made.success());
+    runs_with_few_files(&dir, src, want);
     let _ = fs::remove_dir_all(&dir);
 }
 

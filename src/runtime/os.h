@@ -22,8 +22,9 @@ KR_UNUSED static void kr_os_start(int argc, char** argv) {
     kr_os_argv = argv;
 }
 
-/* The arguments, starting with the program's own name. */
-KR_UNUSED static int kr_os_args(KrStrs* out) {
+/* The arguments, starting with the program's own name. Not part of `main`, where it runs only once: there it can take a
+ * register away from the loops, so that they read a value from memory again in every step. */
+KR_UNUSED KR_NOINLINE static int kr_os_args(KrStrs* out) {
     *out = (KrStrs){NULL, 0, 0};
     for (int i = 0; i < kr_os_argc; i++) {
         KrStr text;
@@ -93,7 +94,7 @@ KR_UNUSED static int kr_os_env_all(KrStrs* names, KrStrs* values) {
         KrStrView name = kr_strview_lit(all[i].text, all[i].name);
         if (names->len > 0 && kr_strview_eq(kr_str_as_view(&names->data[names->len - 1u]), name)) continue;
         KrStr value;
-        err = kr_utf8_valid(name) ? kr_sys_text(all[i].text + all[i].name + 1, &value) : KR_ERR_NOT_TEXT;
+        err = kr_utf8_name_is_valid(name.ptr, name.len) ? kr_sys_text(all[i].text + all[i].name + 1, &value) : KR_ERR_NOT_TEXT;
         if (err != 0) break;
         kr_strs_add(names, kr_str_from_view(name));
         kr_strs_add(values, value);

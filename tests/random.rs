@@ -1,5 +1,8 @@
 //! `std/random` in whole programs. What the numbers are like is tested in `stdlib/test_random.kr`.
 
+mod common;
+
+use common::limit::InTime;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -204,6 +207,80 @@ fn tasks_never_share_a_state() {
         let is_found = |_| Command::new(&program).output().unwrap().status.code() == Some(99);
         assert!((0..50).any(is_found), "{name}: the wrong runtime isn't found");
     }
+}
+
+/// Many tasks that take a number, let others run, and take one again.
+const NUMBERS_IN_TURNS: &str = r#"import "std/random"
+import "std/sync"
+
+fn take(id: int) -> int {
+    let mut wrong = 0
+    for i in 0..40 {
+        let first = random.int(1, 6)
+        if (i + id) % 4 == 0 { sync.sleep_ms(1) } else { sync.yield_now() }
+        let second = random.int(1, 6)
+        if first < 1 || first > 6 || second < 1 || second > 6 { wrong += 1 }
+    }
+    return wrong
+}
+
+fn main() {
+    let mut tasks: [sync.Task[int]] = []
+    for id in 0..60 { tasks.push(sync.spawn(|| take(id))) }
+    let mut wrong = 0
+    for count in sync.wait_each(tasks) { wrong += count }
+    print(wrong)
+}
+"#;
+
+/// For ThreadSanitizer each task is a thread, so it must not look at the state that all tasks of a thread use, see
+/// `kr_random_here`. The second program has a runtime where it does look. It has to report that, or this test would find
+/// nothing.
+#[test]
+fn the_thread_checker_reports_nothing_when_tasks_take_numbers() {
+    let folder = Folder::new("checker");
+    let build = |name: &str, source: &str| {
+        let (file, program) = (folder.0.join(format!("{name}.c")), folder.0.join(name));
+        std::fs::write(&file, source).unwrap();
+        let mut clang = Command::new("clang");
+        clang.args(["-std=gnu11", "-fwrapv", "-fexceptions", "-w", "-O1", "-g", "-fsanitize=thread", "-o"]);
+        let out = clang.arg(&program).arg(&file).args(["-lpthread", "-lm"]).output_in_time().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        program
+    };
+    // It can't start in an emulator, see `is_emulated` in src/runtime.rs.
+    if std::env::var_os("KRAKEN_EMULATED").is_some_and(|value| !value.is_empty()) {
+        return;
+    }
+    let file = folder.0.join("main.kr");
+    std::fs::write(&file, NUMBERS_IN_TURNS).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kraken")).arg("emit-c").arg(&file).output_in_time().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let source = String::from_utf8(out.stdout).unwrap();
+
+    // All tasks have ended before the program does, so it needn't wait a second for late reports.
+    let start = |program: &Path| {
+        Command::new(program).env("TSAN_OPTIONS", "atexit_sleep_ms=0").output_in_time().unwrap()
+    };
+    let right = build("right", &source);
+    for _ in 0..3 {
+        let out = start(&right);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!((String::from_utf8_lossy(&out.stdout).as_ref(), said.as_ref()), ("0\n", ""));
+    }
+
+    let mut looks = source;
+    for function in ["KrRandomState* kr_random_here(void) {", "uint64_t kr_random_step(void) {"] {
+        let marked = format!("__attribute__((no_sanitize(\"thread\"))) static inline {function}");
+        assert!(looks.contains(&marked), "random.h has changed, and this test doesn't find: {marked}");
+        looks = looks.replace(&marked, &format!("static inline {function}"));
+    }
+    let looks = build("looks", &looks);
+    let is_reported = |_| {
+        let out = start(&looks);
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("data race")
+    };
+    assert!((0..20).any(is_reported), "the runtime without the mark isn't found");
 }
 
 #[test]

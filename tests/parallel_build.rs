@@ -1,3 +1,6 @@
+mod common;
+
+use common::limit::InTime;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,10 +36,10 @@ impl TempDir {
         self.0.join("tmp")
     }
 
-    /// Read-only copy of any pre-existing `sqlite3-*.o` from the ambient cache into this test's
-    /// private cache so SQLite integration tests don't spend minutes recompiling the 9.8 MB
-    /// amalgamation from scratch while still keeping the global cache completely untouched.
-    fn seed_sqlite_cache(&self) {
+    /// Read-only copy of any pre-existing `sqlite3-*.o` and `libawslc-*.a` from the ambient cache into this
+    /// test's private cache so integration tests don't spend minutes recompiling the 9.8 MB amalgamation of
+    /// SQLite from scratch while still keeping the global cache completely untouched.
+    fn seed_libraries(&self) {
         let src_dir = usual_cache();
         let Ok(entries) = fs::read_dir(&src_dir) else {
             return;
@@ -48,7 +51,7 @@ impl TempDir {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
-            if s.starts_with("sqlite3-") && s.ends_with(".o") {
+            if (s.starts_with("sqlite3-") && s.ends_with(".o")) || (s.starts_with("libawslc-") && s.ends_with(".a")) {
                 let _ = fs::copy(entry.path(), dst_dir.join(&name));
             }
         }
@@ -375,7 +378,7 @@ fn sharded_build_overflow_modes() {
 #[test]
 fn sharded_build_std_os_clock_fs_exec_sqlite_and_net() {
     let dir = TempDir::new("std_all");
-    dir.seed_sqlite_cache();
+    dir.seed_libraries();
     let mut src = String::from(
         r#"import "std/os"
 import "std/clock"
@@ -647,7 +650,7 @@ fn dot_prod(a: &[int], b: &[int]) -> int {
     let ch = Channel[int].new(8)
     let mu = Mutex[int].new(0)
     for k in 1..5 {
-        sync.spawn3(worker, ch.sender.clone_handle(), mu.clone_handle(), k)
+        sync.spawn3(worker, ch.sender.share(), mu.share(), k)
     }
     let mut ch_sum = 0
     for _ in 0..4 {
@@ -886,6 +889,51 @@ fn a_type_with_its_own_string_in_a_large_program() {
     }
 }
 
+/// Here, the code of a module is in a file of its own, which only knows the headers that this module asks for. In a small
+/// program, they can come from somewhere else. The cache only has finished libraries, because it would
+/// still have a file that was right once.
+#[test]
+fn every_module_builds_in_a_large_program() {
+    let many: String = (0..80).map(|i| format!("fn pad_{i}(x: int) -> int {{ return x + {i} }}\n")).collect();
+    let calls = [
+        ("clock", "print(clock.monotonic_ns() > 0)"),
+        ("compress", "print(compress.gzip(&[]).len() > 0)"),
+        ("encoding", "print(encoding.encode_hex(&[1]) == \"01\")"),
+        ("exec", "print((try exec.run(\"true\", &[], 9000)).code == 0)"),
+        ("fs", "print(!fs.exists(\"no such file\"))"),
+        ("hash", "print(hash.sha256(&[]).len() == 32)"),
+        ("math", "print(math.sin(0.0) == 0.0)"),
+        ("net", "print((try net.TcpListener.bind(\"127.0.0.1\", 0)).port() > 0)"),
+        ("os", "print(os.pid() > 0)"),
+        ("os", "let mut out = os.output()\nout.write_str(\"true\\n\")\n"),
+        ("random", "print(random.float() < 1.0)"),
+        ("sqlite", "print(sqlite.fts5_quote(\"hi\").len() == 4)"),
+        ("sync", "print(sync.spawn(|| 1).wait() == 1)"),
+        ("tls", "let _ = tls.Trust.from_pem(\"no certificate\") else err {\n    print(err.len() > 0)\n    return\n}"),
+    ];
+    let build = |(module, call): (&str, &str)| {
+        let dir = TempDir::new(module);
+        let path = dir.path().join("main.kr");
+        let bin = dir.path().join("program");
+        let src = |functions: &str| format!("import \"std/{module}\"\n\n{functions}\nfn main() fails str {{ {call} }}\n");
+        if ["sqlite", "tls"].contains(&module) {
+            // The usual cache has the library after this. Making it only for this test would take long.
+            fs::write(&path, src("")).unwrap();
+            let out = Command::new(kraken_bin()).args(["build", "--debug"]).arg(&path).arg("-o").arg(&bin).output().unwrap();
+            assert!(out.status.success(), "{module}: {}", String::from_utf8_lossy(&out.stderr));
+            dir.seed_libraries();
+        }
+        fs::write(&path, src(&many)).unwrap();
+        build_with_args(&dir.tmp_dir(), &path, &bin, &["--debug"]);
+        assert_eq!(run_bin(&bin, &[]), "true\n", "{module}");
+    };
+    std::thread::scope(|s| {
+        for some in calls.chunks(calls.len().div_ceil(3)) {
+            s.spawn(move || some.iter().copied().for_each(build));
+        }
+    });
+}
+
 /// Libraries can come with the compiler, in `lib/kraken` next to its `bin` folder.
 #[test]
 fn a_finished_library_is_not_made_again() {
@@ -985,13 +1033,8 @@ fn the_folder_is_emptied_while_a_library_is_compiled() {
         fs::create_dir(path("bin")).unwrap();
         fs::write(path("bin/clang"), script).unwrap();
         fs::set_permissions(path("bin/clang"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        // Linux refuses to start a file while another test is just starting a program and still has it open.
-        for _ in 0..50 {
-            if !Command::new(path("bin/clang")).arg("--version").output().is_err_and(|e| e.raw_os_error() == Some(26)) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        // Linux doesn't start it while a process of another test has it open. This waits until none has.
+        Command::new(path("bin/clang")).arg("--version").output_in_time().expect("clang");
         let out = Command::new(kraken_bin())
             .current_dir(dir.path())
             .env("PATH", format!("{}:{}", path("bin").display(), env::var("PATH").unwrap()))

@@ -675,9 +675,9 @@ mod tests {
             "open" | "openat" | "creat" | "fopen" | "freopen" | "stat" | "lstat" | "fstatat" | "statx" | "statfs" | "access"
             | "faccessat" | "opendir" | "fdopendir" | "readdir" | "scandir" | "glob" | "ftw" | "nftw" | "realpath" | "readlink"
             | "readlinkat" | "chmod" | "fchmod" | "chown" | "fchown" | "lchown" | "chdir" | "fchdir" | "chroot" | "flock"
-            | "truncate" | "ftruncate" | "mkdir" | "mkdirat" | "mkdtemp" | "mkstemp" | "tmpfile" | "mkfifo" | "mknod" | "rmdir"
-            | "remove" | "rename" | "renameat" | "link" | "linkat" | "symlink" | "symlinkat" | "unlink" | "unlinkat" | "utime"
-            | "utimes" | "utimensat" | "futimens" | "copyfile" | "clonefile" | "sqlite3_open" | "sqlite3_open_v2"
+            | "truncate" | "ftruncate" | "fsync" | "mkdir" | "mkdirat" | "mkdtemp" | "mkstemp" | "tmpfile" | "mkfifo" | "mknod"
+            | "rmdir" | "remove" | "rename" | "renameat" | "link" | "linkat" | "symlink" | "symlinkat" | "unlink" | "unlinkat"
+            | "utime" | "utimes" | "utimensat" | "futimens" | "copyfile" | "clonefile" | "sqlite3_open" | "sqlite3_open_v2"
             | "sqlite3_exec" | "sqlite3_prepare_v2" | "sqlite3_prepare_v3" | "sqlite3_step" | "sqlite3_load_extension"
             | "X509_STORE_load_locations" => {
                 Kind::Files

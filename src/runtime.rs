@@ -47,6 +47,9 @@ typedef unsigned __int128 kr_u128;
 #if defined(__GNUC__) || defined(__clang__)
 #define KR_UNUSED __attribute__((unused))
 #define KR_NOINLINE __attribute__((noinline))
+/* For small helpers in loops, too. `clang` keeps a helper as a call if it takes the loop for one that hardly ever runs, as
+ * after many `if`s in a long function. Then the place in the text goes through memory in every step: 1251 ns for a
+ * text of 1000 bytes instead of 294. Measure before you use it: the slice of a text got slower with it in loops that were good. */
 #define KR_INLINE static inline __attribute__((always_inline))
 #define KR_COLD __attribute__((cold))
 #define KR_HIDDEN __attribute__((visibility("hidden")))
@@ -156,8 +159,15 @@ KR_UNUSED KR_COLD static _Noreturn void kr_crash(void) {
    `has_place` says that the message has the place of the crash already. */
 KR_COLD static void kr_calls_show(bool has_place);
 #if defined(KR_SHOWS_CALLS)
-extern void kr_calls_list(bool has_place, uintptr_t stack_end) KR_HIDDEN;
-extern void kr_calls_list_overflow(const void* context, uintptr_t stack_end) KR_HIDDEN;
+/* The stack in use ends at `high`, or 0 if that isn't known. While a task does something on the stack of its worker, the
+   functions that led there are on its own stack, from `above_low` to `above_high`. */
+typedef struct KrCallStacks {
+    uintptr_t high;
+    uintptr_t above_low;
+    uintptr_t above_high;
+} KrCallStacks;
+extern void kr_calls_list(bool has_place, KrCallStacks stacks) KR_HIDDEN;
+extern void kr_calls_list_overflow(const void* context, KrCallStacks stacks) KR_HIDDEN;
 #endif
 
 /* KR_C_PRINTED: C code has printed something that the C library still has. */
@@ -330,6 +340,8 @@ KR_UNUSED static void kr_stack_guard_start(void) {}
 KR_UNUSED static void kr_stack_guard_end(void) {}
 #if defined(KR_TASKS)
 KR_UNUSED static void kr_stack_guard_use(uintptr_t low, uintptr_t high) { (void)low; (void)high; }
+KR_UNUSED static void kr_stack_guard_below(uintptr_t low, uintptr_t high) { (void)low; (void)high; }
+KR_UNUSED static void kr_stack_guard_back(void) {}
 KR_UNUSED static void kr_stack_guard_own(uintptr_t* low, uintptr_t* high) { *low = *high = 0; }
 #endif
 
@@ -352,6 +364,8 @@ KR_UNUSED static void kr_stack_guard_own(uintptr_t* low, uintptr_t* high) { *low
 typedef struct KrStackGuard {
     uintptr_t low; /* this thread's stack, or 0 if not known */
     uintptr_t high;
+    uintptr_t above_low; /* that of the task, while it does something on the stack of its worker */
+    uintptr_t above_high;
     void* own;     /* the stack for the handler */
     size_t own_size;
 } KrStackGuard;
@@ -390,7 +404,7 @@ static void kr_on_bad_access(int sig, siginfo_t* info, void* context) {
         ssize_t n = write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)n;
 #if defined(KR_SHOWS_CALLS)
-        kr_calls_list_overflow(context, g->high);
+        kr_calls_list_overflow(context, (KrCallStacks){g->high, g->above_low, g->above_high});
 #endif
         abort();
     }
@@ -498,6 +512,18 @@ KR_UNUSED static void kr_stack_guard_use(uintptr_t low, uintptr_t high) {
     atomic_signal_fence(memory_order_seq_cst);
 }
 
+/* The same around something that a task does on the stack of its worker. */
+KR_UNUSED static void kr_stack_guard_below(uintptr_t low, uintptr_t high) {
+    kr_stack_guard.above_low = kr_stack_guard.low;
+    kr_stack_guard.above_high = kr_stack_guard.high;
+    kr_stack_guard_use(low, high);
+}
+
+KR_UNUSED static void kr_stack_guard_back(void) {
+    kr_stack_guard_use(kr_stack_guard.above_low, kr_stack_guard.above_high);
+    kr_stack_guard.above_low = kr_stack_guard.above_high = 0;
+}
+
 KR_UNUSED static void kr_stack_guard_own(uintptr_t* low, uintptr_t* high) {
     *low = kr_stack_guard.low;
     *high = kr_stack_guard.high;
@@ -528,9 +554,10 @@ KR_COLD static void kr_calls_show(bool has_place) {
 #if !defined(KR_SHOWS_CALLS)
     (void)has_place;
 #elif defined(KR_HAS_STACK_GUARD)
-    kr_calls_list(has_place, kr_stack_guard.high);
+    const KrStackGuard* g = &kr_stack_guard;
+    kr_calls_list(has_place, (KrCallStacks){g->high, g->above_low, g->above_high});
 #else
-    kr_calls_list(has_place, 0);
+    kr_calls_list(has_place, (KrCallStacks){0, 0, 0});
 #endif
 }
 
@@ -1762,16 +1789,23 @@ KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     return out;
 }
 
-/* How far the text is ASCII from `i` on, in steps of 32 bytes. */
-static inline size_t kr_ascii_until(const uint8_t* p, size_t i, size_t len) {
-    while (len - i >= 32) {
-        uint64_t w[4];
-        memcpy(w, p + i, sizeof(w));
-        if (((w[0] | w[1] | w[2] | w[3]) & UINT64_C(0x8080808080808080)) != 0) break;
-        i += sizeof(w);
-    }
-    return i;
+#define KR_UTF8_MARKS UINT64_C(0x8080808080808080)
+
+static inline uint64_t kr_utf8_word(const uint8_t* p) {
+    uint64_t w;
+    memcpy(&w, p, sizeof(w));
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    w = __builtin_bswap64(w); /* the first byte is always the lowest */
+#endif
+    return w;
 }
+
+/* Not 0 if one of the next 32 bytes isn't ASCII. */
+static inline uint64_t kr_utf8_marks_32(const uint8_t* p) {
+    return (kr_utf8_word(p) | kr_utf8_word(p + 8) | kr_utf8_word(p + 16) | kr_utf8_word(p + 24)) & KR_UTF8_MARKS;
+}
+
+static inline uint64_t kr_utf8_marks_64(const uint8_t* p) { return kr_utf8_marks_32(p) | kr_utf8_marks_32(p + 32); }
 
 /* How many bytes the character at `i` has, where a byte that isn't ASCII is. 0 if it isn't valid UTF-8. */
 static inline size_t kr_utf8_size(const uint8_t* p, size_t i, size_t len) {
@@ -1799,6 +1833,25 @@ static inline size_t kr_utf8_size(const uint8_t* p, size_t i, size_t len) {
         if ((p[i + k] & 0xC0u) != 0x80u) return 0;
     }
     return extra + 1u;
+}
+
+/* Whether the text is valid UTF-8 from `i` on, where a character starts. One character after the other, for a processor that
+ * can't do more, and for names. */
+KR_UNUSED static bool kr_utf8_simple(const uint8_t* p, size_t i, size_t len) {
+    while (i < len) {
+        if (p[i] >= 0x80u) {
+            size_t size = kr_utf8_size(p, i, len);
+            if (size == 0) return false;
+            i += size;
+        } else if (len - i >= 8) {
+            /* The lowest mark is that of the first byte that isn't ASCII. */
+            uint64_t marks = kr_utf8_word(p + i) & KR_UTF8_MARKS;
+            i += marks == 0 ? 8 : (size_t)__builtin_ctzll(marks) / 8;
+        } else {
+            i++;
+        }
+    }
+    return true;
 }
 
 /* ---- The check for UTF-8, 16 bytes at a time ----
@@ -1885,10 +1938,50 @@ KR_UTF8_CODE static inline KrBytes16 kr_utf8_mistakes(KrBytes16 before, KrBytes1
     return found ^ (third_or_fourth & TWICE);
 }
 
-/* Goes on with the check at `i`, where a character starts, and gives the same as `kr_utf8_valid_up_to`. The whole text has at
- * least 16 bytes. */
-KR_UTF8_CODE KR_NOINLINE static size_t kr_utf8_fast(const uint8_t* p, size_t i, size_t len) {
-    const uint64_t marks = UINT64_C(0x8080808080808080);
+/* Not 0 if `last` ends in the middle of a character. */
+KR_UTF8_CODE static inline KrBytes16 kr_utf8_cut(KrBytes16 last) {
+    const KrBytes16 most = {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xEF, 0xDF, 0xBF};
+    return (KrBytes16)(last > most);
+}
+
+KR_UTF8_CODE static inline bool kr_utf8_none(KrBytes16 mistakes) { return !kr_utf8_any(mistakes, UINT64_MAX); }
+
+/* The bytes from `i` on, fewer than 16, with zeros behind them. The text has at least 16. These are its last 16 bytes, moved to
+ * the front. A copy of so few bytes would take longer. */
+KR_UTF8_CODE static inline KrBytes16 kr_utf8_rest(const uint8_t* p, size_t i, size_t len) {
+    static const uint8_t places[32] = {0,   1,   2,   3,   4,   5,   6,   7,   8,   9,   10,  11,  12,  13,  14,  15,
+                                       255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
+    return kr_utf8_pick(kr_utf8_load(p + len - 16), kr_utf8_load(places + 16 - (len - i)));
+}
+
+/* Most texts are short, and each has another length. A loop would end after another number of turns each time, and a processor
+ * that has guessed wrong loses as much time as the check of a short text takes. So up to 64 bytes there is no loop, and the
+ * same is done for all lengths. A text that ends in zeros shows a last character that was cut off. */
+
+/* Up to 15 bytes, with zeros behind them. */
+KR_UTF8_CODE KR_NOINLINE static bool kr_utf8_to_15(uint64_t low, uint64_t high) {
+    typedef uint64_t Words __attribute__((vector_size(16)));
+    return kr_utf8_none(kr_utf8_mistakes((KrBytes16){0}, (KrBytes16)(Words){low, high}));
+}
+
+/* 16 to 31 bytes: the first 16, and the rest. */
+KR_UTF8_CODE KR_NOINLINE static bool kr_utf8_to_31(const uint8_t* p, size_t len) {
+    KrBytes16 a = kr_utf8_load(p);
+    return kr_utf8_none(kr_utf8_mistakes((KrBytes16){0}, a) | kr_utf8_mistakes(a, kr_utf8_rest(p, 16, len)));
+}
+
+/* 32 to 64 bytes: always four times 16. Some bytes are looked at twice. */
+KR_UTF8_CODE KR_NOINLINE static bool kr_utf8_to_64(const uint8_t* p, size_t len) {
+    const uint8_t* third = p + (len > 48 ? 32 : 16);
+    KrBytes16 a = kr_utf8_load(p);
+    KrBytes16 last = kr_utf8_load(p + len - 16);
+    return kr_utf8_none(kr_utf8_mistakes((KrBytes16){0}, a) | kr_utf8_mistakes(a, kr_utf8_load(p + 16)) |
+                        kr_utf8_mistakes(kr_utf8_load(third - 16), kr_utf8_load(third)) |
+                        kr_utf8_mistakes(kr_utf8_load(p + len - 32), last) | kr_utf8_cut(last));
+}
+
+/* More than 64 bytes. The first `i` of them are ASCII. */
+KR_UTF8_CODE KR_NOINLINE static bool kr_utf8_from_65(const uint8_t* p, size_t i, size_t len) {
     KrBytes16 before = {0};
     for (; len - i >= 64; i += 64) {
         KrBytes16 a = kr_utf8_load(p + i);
@@ -1896,101 +1989,83 @@ KR_UTF8_CODE KR_NOINLINE static size_t kr_utf8_fast(const uint8_t* p, size_t i, 
         KrBytes16 c = kr_utf8_load(p + i + 32);
         KrBytes16 d = kr_utf8_load(p + i + 48);
         KrBytes16 found;
-        if (kr_utf8_any(a | b | c | d, marks)) {
+        if (kr_utf8_any(a | b | c | d, KR_UTF8_MARKS)) {
             found = kr_utf8_mistakes(before, a) | kr_utf8_mistakes(a, b) | kr_utf8_mistakes(b, c) | kr_utf8_mistakes(c, d);
         } else {
             /* Only ASCII, so the one possible mistake is a character in front of it that was cut off. */
-            const KrBytes16 most = {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xEF, 0xDF, 0xBF};
-            found = (KrBytes16)(before > most);
+            found = kr_utf8_cut(before);
         }
-        if (kr_utf8_any(found, UINT64_MAX)) goto back;
+        if (!kr_utf8_none(found)) return false;
         before = d;
     }
     for (; len - i >= 16; i += 16) {
         KrBytes16 now = kr_utf8_load(p + i);
-        if (kr_utf8_any(kr_utf8_mistakes(before, now), UINT64_MAX)) goto back;
+        if (!kr_utf8_none(kr_utf8_mistakes(before, now))) return false;
         before = now;
     }
-    /* The last 16 bytes of the text, moved so that they begin at `i`, with zeros after the end. The zeros show a last character
-     * that was cut off. A copy of less than 16 bytes would take longer than all of this. */
-    static const uint8_t places[32] = {0,   1,   2,   3,   4,   5,   6,   7,   8,   9,   10,  11,  12,  13,  14,  15,
-                                       255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
-    KrBytes16 last = kr_utf8_pick(kr_utf8_load(p + len - 16), kr_utf8_load(places + 16 - (len - i)));
-    if (!kr_utf8_any(kr_utf8_mistakes(before, last), UINT64_MAX)) return len;
-back:
-    /* The mistake is in the next 64 bytes, or in a last character in front of them that goes on there. */
-    for (size_t k = 1; k <= 3 && k <= i && p[i - k] >= 0x80u; k++) {
-        if (p[i - k] >= 0xC0u) {
-            i -= k;
-            break;
-        }
-    }
-    while (i < len) {
-        size_t size = p[i] < 0x80u ? 1 : kr_utf8_size(p, i, len);
-        if (size == 0) break;
-        i += size;
-    }
-    return i;
+    return kr_utf8_none(kr_utf8_mistakes(before, kr_utf8_rest(p, i, len)));
 }
 #endif
 
-/* The offset of the first byte that is not part of valid UTF-8, or `len`. */
-KR_UNUSED static size_t kr_utf8_valid_up_to(const uint8_t* p, size_t len) {
-    const uint64_t marks = UINT64_C(0x8080808080808080);
+/* Whether the bytes are valid UTF-8. Most text is ASCII, so this looks for that first. */
+KR_UNUSED static inline __attribute__((always_inline)) bool kr_utf8_check(const uint8_t* p, size_t len, bool tables) {
     size_t i = 0;
-    while (i < len) {
-        uint8_t b = p[i];
-        if (b < 0x80u) {
-            /* Most text is ASCII, so this looks at 8 bytes at a time, and after 64 of them at 32. Going over to 32 earlier
-             * makes a text with an umlaut here and there slower. */
-            if (len - i >= 8) {
-                uint64_t word;
-                if (len - i >= 96) {
-                    size_t start = i;
-                    do {
-                        memcpy(&word, p + i, 8);
-                        if ((word & marks) != 0) goto found;
-                        i += 8;
-                    } while (i - start < 64);
-                    i = kr_ascii_until(p, i, len);
-                    continue;
-                }
-                do {
-                    memcpy(&word, p + i, 8);
-                    if ((word & marks) != 0) goto found;
-                    i += 8;
-                } while (len - i >= 8);
-                if (i == len) return len;
-                /* Fewer than 8 are left, so look at the last 8, although some of them were checked before. */
-                memcpy(&word, p + len - 8, 8);
-                if ((word & marks) == 0) return len;
-                i = len - 8;
-            found:
-                i += (size_t)__builtin_ctzll(word & marks) >> 3;
-                continue;
-            }
-            while (i < len && p[i] < 0x80u) i++;
-            continue;
-        }
-        if (b >= 0xC2u && b <= 0xDFu) {
-            if (len - i < 2 || (p[i + 1] & 0xC0u) != 0x80u) return i;
-            i += 2;
+    if (len < 16) {
+        /* The whole text in two numbers. Their parts overlap, so no loop has to count what is left. */
+        uint64_t low;
+        uint64_t high = 0;
+        if (len >= 8) {
+            low = kr_utf8_word(p);
+            high = kr_utf8_word(p + len - 8);
+            if (((low | high) & KR_UTF8_MARKS) == 0) return true;
+            high = high >> 1 >> (8 * (16 - len) - 1); /* in two steps, because a shift by 64 isn't allowed */
+        } else if (len >= 4) {
+            uint32_t first;
+            uint32_t last;
+            memcpy(&first, p, 4);
+            memcpy(&last, p + len - 4, 4);
+            if (((first | last) & UINT32_C(0x80808080)) == 0) return true;
+            low = first | (uint64_t)last << 8 * (len - 4);
         } else {
-            size_t size = kr_utf8_size(p, i, len);
-            if (size == 0) return i;
-            i += size;
+            if (len == 0) return true;
+            uint64_t middle = p[len / 2];
+            uint64_t last = p[len - 1];
+            low = p[0];
+            if ((low | middle | last) < 0x80u) return true;
+            low |= middle << 8 * (len / 2) | last << 8 * (len - 1);
         }
 #if defined(KR_UTF8_FAST)
-        /* For a single umlaut in a short text, the loop here is faster. So the other way needs two such characters in a row, or
-         * a longer text. It does all of the rest, so that this function doesn't have to keep anything for later. */
-        if (len >= 16 && len - i >= 8 && (p[i] >= 0x80u || len - i >= 128) && kr_utf8_can()) return kr_utf8_fast(p, i, len);
+        if (tables && kr_utf8_can()) return kr_utf8_to_15(low, high);
+#endif
+    } else if (len < 32) {
+        uint64_t all = kr_utf8_word(p) | kr_utf8_word(p + 8) | kr_utf8_word(p + len - 16) | kr_utf8_word(p + len - 8);
+        if ((all & KR_UTF8_MARKS) == 0) return true;
+#if defined(KR_UTF8_FAST)
+        if (tables && kr_utf8_can()) return kr_utf8_to_31(p, len);
+#endif
+    } else if (len <= 64) {
+        if ((kr_utf8_marks_32(p) | kr_utf8_marks_32(p + len - 32)) == 0) return true;
+#if defined(KR_UTF8_FAST)
+        if (tables && kr_utf8_can()) return kr_utf8_to_64(p, len);
+#endif
+    } else {
+        while (len - i >= 64 && kr_utf8_marks_64(p + i) == 0) i += 64;
+        if (len - i < 64 && kr_utf8_marks_64(p + len - 64) == 0) return true;
+#if defined(KR_UTF8_FAST)
+        if (tables && kr_utf8_can()) return kr_utf8_from_65(p, i, len);
 #endif
     }
-    return len;
+    return kr_utf8_simple(p, i, len);
 }
 
+KR_UNUSED static bool kr_utf8_is_valid(const uint8_t* p, size_t len) { return kr_utf8_check(p, len, true); }
+
+/* The same for names and paths from the system. They are short and mostly ASCII, and a program that checks only such texts, as
+ * those of its arguments, doesn't need the tables. */
+KR_UNUSED static bool kr_utf8_name_is_valid(const uint8_t* p, size_t len) { return kr_utf8_check(p, len, false); }
+
 KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
-    return kr_utf8_valid_up_to(s.ptr, s.len) == s.len;
+    return kr_utf8_is_valid(s.ptr, s.len);
 }
 
 KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
@@ -2446,15 +2521,22 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
  *   `isnan` first, then `signbit` if a == b        16 / 17 / 15
  *   `a < b`, then `b < a`, each with a jump        5.6 / 95 / 101
  *   no jumps: masks, choices, or both orders       37 to 103 / 6.4 to 15 / 17 to 22
- * `__builtin_fminimum_num` of clang 20 and 21 gives the wrong zero. */
+ * `__builtin_fminimum_num` of clang 20 and 21 gives the wrong zero.
+ *
+ * On ARM the processor knows it, but clang 14 to 18 don't: if they know both numbers while they build, they
+ * calculate the result themselves and take the first zero. clang 19 to 21 are right. So a -0.0 that is known goes
+ * the long way. One case is left: a loop whose numbers are all known. clang writes out its rounds one after the
+ * other, from about 9 rounds on only after it has answered `__builtin_constant_p`. Always going the long way would be
+ * right there too, but the larger of each pair then takes 1.25 times as long, and `x.max(0.0).min(1.0)` 2.8 times. */
 #if defined(__aarch64__)
-#define KR_KNOWS_ZEROS true
+#define KR_IS_KNOWN_MINUS_ZERO(x) (__builtin_constant_p(x) && (x) == 0 && signbit(x))
+#define KR_KNOWS_ZEROS(a, b) (!KR_IS_KNOWN_MINUS_ZERO(a) && !KR_IS_KNOWN_MINUS_ZERO(b))
 #else
-#define KR_KNOWS_ZEROS false
+#define KR_KNOWS_ZEROS(a, b) false
 #endif
 #define KR_MIN_MAX(name, type, bits, op, c_name)                              \
     KR_UNUSED static inline type name(type a, type b) {                       \
-        if (KR_KNOWS_ZEROS || a != b) return c_name(a, b);                    \
+        if (KR_KNOWS_ZEROS(a, b) || a != b) return c_name(a, b);              \
         bits x, y;                                                            \
         memcpy(&x, &a, sizeof(x));                                            \
         memcpy(&y, &b, sizeof(y));                                            \
@@ -3023,6 +3105,7 @@ mod tests {
                 ("tls.h", KRAKEN_TLS_H),
                 ("compress.h", KRAKEN_COMPRESS_H),
                 ("calls.c", KRAKEN_CALLS_C),
+                ("most_memory.h", include_str!("../scripts/runtime/most_memory.h")),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }
@@ -3058,12 +3141,24 @@ mod tests {
         }
     }
 
-    /// The flags for ThreadSanitizer. It cannot start under some emulators, such as
-    /// amd64 Docker on an Apple silicon Mac. Only skip it if an empty program fails too.
+    /// Whether these tests run in an emulator, such as amd64 Docker on an Apple silicon Mac. ThreadSanitizer can't start
+    /// there, and signals get lost. Only there may a test leave something out: nobody sees what a test prints if it passes.
+    /// `scripts/linux-test.sh` sets the variable.
+    fn is_emulated() -> bool {
+        std::env::var_os("KRAKEN_EMULATED").is_some_and(|value| !value.is_empty())
+    }
+
+    /// The flags for ThreadSanitizer, or `None` in an emulator. Anywhere else, the test fails if it can't start.
     pub(super) fn thread_sanitizer(dir: &TempDir) -> Option<&'static [&'static str]> {
+        if is_emulated() {
+            return None;
+        }
         let threads: &[&str] = &["-O1", "-g", "-fsanitize=thread"];
         let empty = dir.build("empty", "int main(void) { return 0; }\n", threads);
-        Command::new(&empty).output_in_time().unwrap().status.success().then_some(threads)
+        let out = Command::new(&empty).output_in_time().unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "ThreadSanitizer can't start, so this test would find nothing: {errors}");
+        Some(threads)
     }
 
     pub(super) fn run(bin: &PathBuf, args: &[&str]) -> String {
@@ -3136,9 +3231,7 @@ mod tests {
             &[],
         );
         let loses_signals = run_crash(&lost, &[], 8192).0.is_none();
-        if loses_signals {
-            eprintln!("skipped `sent`, because this system loses signals");
-        }
+        assert!(!loses_signals || is_emulated(), "this system loses signals");
 
         let large = largest_stack(32768);
         std::thread::scope(|s| {
@@ -3372,7 +3465,7 @@ fn main() {
 
         match thread_sanitizer(&dir) {
             Some(threads) => builds.push(("alloc_threads", threads)),
-            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+            None => eprintln!("left out ThreadSanitizer, because this is an emulator"),
         }
 
         std::thread::scope(|s| {

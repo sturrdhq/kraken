@@ -963,36 +963,36 @@ fn main() {
     let x11 = is_sorted(&a)
 }
 //> error: cannot compare `User` and `User` with `<`
-//>    --> main.kr:5:14
-//>     |
-//>   5 |     let x0 = is_sorted(&a)
-//>     |              ^^^^^^^^^ called here
-//>   6 |     let x1 = is_sorted(&a)
-//>     |              ^^^^^^^^^ here too
-//>   7 |     let x2 = is_sorted(&a)
-//>     |              ^^^^^^^^^ here too
-//>   8 |     let x3 = is_sorted(&a)
-//>     |              ^^^^^^^^^ here too
-//>   9 |     let x4 = is_sorted(&a)
-//>     |              ^^^^^^^^^ here too
-//>  10 |     let x5 = is_sorted(&a)
-//>     |              ^^^^^^^^^ here too
-//>  11 |     let x6 = is_sorted(&a)
-//>     |              ^^^^^^^^^ here too
-//>  12 |     let x7 = is_sorted(&a)
-//>     |              ^^^^^^^^^ here too
-//>  13 |     let x8 = is_sorted(&a)
-//>     |              ^^^^^^^^^ here too
-//>  14 |     let x9 = is_sorted(&a)
-//>     |              ^^^^^^^^^ here too
-//>     |
-//>    ::: <std>/collections/sort.kr:135:50
-//>     |
-//> 135 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
-//>     |                                                  ------- needed here
-//>     = note: 2 more calls lead to this as well
-//>     = note: in `std/collections.goes_before[User]` (`T` is `User`)
-//>     = help: only numbers, `char` and text have an order
+//>   --> main.kr:5:14
+//>    |
+//>  5 |     let x0 = is_sorted(&a)
+//>    |              ^^^^^^^^^ called here
+//>  6 |     let x1 = is_sorted(&a)
+//>    |              ^^^^^^^^^ here too
+//>  7 |     let x2 = is_sorted(&a)
+//>    |              ^^^^^^^^^ here too
+//>  8 |     let x3 = is_sorted(&a)
+//>    |              ^^^^^^^^^ here too
+//>  9 |     let x4 = is_sorted(&a)
+//>    |              ^^^^^^^^^ here too
+//> 10 |     let x5 = is_sorted(&a)
+//>    |              ^^^^^^^^^ here too
+//> 11 |     let x6 = is_sorted(&a)
+//>    |              ^^^^^^^^^ here too
+//> 12 |     let x7 = is_sorted(&a)
+//>    |              ^^^^^^^^^ here too
+//> 13 |     let x8 = is_sorted(&a)
+//>    |              ^^^^^^^^^ here too
+//> 14 |     let x9 = is_sorted(&a)
+//>    |              ^^^^^^^^^ here too
+//>    |
+//>   ::: <std>/collections/sort.kr:70:50
+//>    |
+//> 70 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
+//>    |                                                  ------- needed here
+//>    = note: 2 more calls lead to this as well
+//>    = note: in `std/collections.goes_before[User]` (`T` is `User`)
+//>    = help: only numbers, `char` and text have an order
 
 === two types that are written out together
 import "std/sync"
@@ -2348,17 +2348,17 @@ fn main() {
 import { is_sorted } from "std/collections"
 fn main() { print(is_sorted(&[true, false])) }
 //> error: cannot compare `bool` and `bool` with `<`
-//>    --> main.kr:2:19
-//>     |
-//>   2 | fn main() { print(is_sorted(&[true, false])) }
-//>     |                   ^^^^^^^^^ called here
-//>     |
-//>    ::: <std>/collections/sort.kr:135:50
-//>     |
-//> 135 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
-//>     |                                                  ------- needed here
-//>     = note: in `std/collections.goes_before[bool]` (`T` is `bool`)
-//>     = help: only numbers, `char` and text have an order
+//>   --> main.kr:2:19
+//>    |
+//>  2 | fn main() { print(is_sorted(&[true, false])) }
+//>    |                   ^^^^^^^^^ called here
+//>    |
+//>   ::: <std>/collections/sort.kr:70:50
+//>    |
+//> 70 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
+//>    |                                                  ------- needed here
+//>    = note: in `std/collections.goes_before[bool]` (`T` is `bool`)
+//>    = help: only numbers, `char` and text have an order
 
 === a new value in a list that has to be changed
 struct Names {

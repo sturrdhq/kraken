@@ -826,6 +826,8 @@ pub struct FnSig {
     /// The results that hold only what the values of the type `Self` that went in already held. For a function of a
     /// trait that gives a `Self` without a `from` (see `ProgramChecker::settle_self`).
     pub gives_held: Vec<Gives>,
+    /// True for the call of a closure that uses something from outside.
+    pub is_closure: bool,
     pub span: Span,
     pub places: SigPlaces,
 }
@@ -874,6 +876,7 @@ impl FnSig {
             error_type: None,
             error_from: None,
             gives_held: Vec::new(),
+            is_closure: false,
             span: Span::default(),
             places: SigPlaces::default(),
         }
@@ -1118,6 +1121,7 @@ impl FnType {
             error_type,
             error_from: of_result(&f.error_from),
             gives_held: Vec::new(),
+            is_closure: false,
             span: Span::default(),
             places: SigPlaces::default(),
         });
@@ -1137,6 +1141,7 @@ impl FnType {
             error_type: self.error_type.clone(),
             error_from: self.error_from.clone(),
             gives_held: Vec::new(),
+            is_closure: false,
             span: Span::default(),
             places: SigPlaces::default(),
         }
@@ -2116,6 +2121,33 @@ impl TypeRegistry {
         left.collect()
     }
 
+    /// True if nothing but memory is given back when a value of type `ty` goes away. Otherwise a `close` runs, and that can
+    /// look at other values. Every kind of type is listed here, because a wrong `true` can lead to a read of freed memory.
+    pub fn only_frees(&self, ty: &Type) -> bool {
+        self.only_frees_inner(ty, &mut HashSet::new())
+    }
+
+    fn only_frees_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Int(_) | Type::Float(_) | Type::Char | Type::Bool | Type::Void | Type::Never | Type::Range(_) => true,
+            Type::Str | Type::StrView | Type::Ref { .. } | Type::CPtr { .. } => true,
+            Type::List(item) | Type::Array(item, _) | Type::Optional(item) => self.only_frees_inner(item, visited),
+            Type::Map(a, b) | Type::Fallible { ok: a, err: b } => {
+                self.only_frees_inner(a, visited) && self.only_frees_inner(b, visited)
+            }
+            // A closure that is kept can hold anything.
+            Type::Fn(f) => !self.is_counted(f),
+            Type::Struct(name) | Type::Enum(name) => {
+                let is_known = self.structs.contains_key(name) || self.enums.contains_key(name);
+                let is_new = visited.insert(name.clone());
+                is_known
+                    && !self.closes_itself(name)
+                    && (!is_new || self.parts_of(name).all(|ty| self.only_frees_inner(ty, visited)))
+            }
+            Type::Unknown | Type::Error => false,
+        }
+    }
+
     /// What a value of type `ty` does with its pointers when it goes away.
     pub fn closing_of(&self, ty: &Type) -> Closing {
         // Most values hold no pointers, and looking for one is quicker than listing what closes.
@@ -2761,17 +2793,13 @@ impl TypeRegistry {
     /// `whole`, next to its own `&mut` pointers. If the `holder` always has a `&mut` to all the data
     /// behind that pointer, there can't be a `&` to it as well.
     pub fn view_beside(&self, holder: &Type, whole: &Type, sources: &[Type]) -> bool {
-        let pointees = self.aims(holder).into_iter();
-        let views: Vec<Type> = pointees.filter(|(mutable, _)| !mutable).map(|(_, t)| t).collect();
+        let views = self.views_in(holder);
         if views.is_empty() {
             return false;
         }
         let mut owned = Vec::new();
         self.sure_mut_pointees(holder, &mut owned, &mut HashSet::new());
-        let is_owned = |t: &Type| {
-            let places = |s| self.places_of(t, s, &mut HashMap::new());
-            owned.contains(t) && sources.iter().map(places).sum::<usize>() == 1
-        };
+        let is_owned = |t: &Type| self.is_owned(t, &owned, sources);
         if is_owned(whole) {
             return false;
         }
@@ -2782,6 +2810,34 @@ impl TypeRegistry {
             let fits = slots.iter().any(unsure) || views.iter().any(|v| unsure(v) || slots.contains(v));
             *mutable && fits && !is_owned(behind)
         })
+    }
+
+    /// True if a `holder` made from pointers to `sources` can keep a `&` to `whole` itself, or to a part of it. As for
+    /// `view_beside`, not if the `holder` always has a `&mut` to all of it.
+    pub fn view_of(&self, holder: &Type, whole: &Type, sources: &[Type]) -> bool {
+        let views = self.views_in(holder);
+        if views.is_empty() {
+            return false;
+        }
+        let mut owned = Vec::new();
+        self.sure_mut_pointees(holder, &mut owned, &mut HashSet::new());
+        let mut slots = HashSet::new();
+        self.inline_slots(whole, &mut slots, &mut HashSet::new());
+        let unsure = |t: &Type| matches!(t, Type::Unknown | Type::Error);
+        let fits = slots.iter().any(unsure) || views.iter().any(|v| unsure(v) || slots.contains(v));
+        fits && !self.is_owned(whole, &owned, sources)
+    }
+
+    /// What the `&` pointers point at that a value of type `holder` leads to.
+    fn views_in(&self, holder: &Type) -> Vec<Type> {
+        let pointees = self.aims(holder).into_iter();
+        pointees.filter(|(mutable, _)| !mutable).map(|(_, t)| t).collect()
+    }
+
+    /// True if `ty` is one of the `owned`, and there is only one of them in the `sources`.
+    fn is_owned(&self, ty: &Type, owned: &[Type], sources: &[Type]) -> bool {
+        let places = |s| self.places_of(ty, s, &mut HashMap::new());
+        owned.contains(ty) && sources.iter().map(places).sum::<usize>() == 1
     }
 
     /// What the `&mut` pointers point at that every value of type `ty` has.
@@ -2886,6 +2942,73 @@ impl TypeRegistry {
         let mut out = self.direct_pointees(holder);
         add_text(&mut out);
         out
+    }
+
+    /// The same for every pointer that is further in, behind any number of pointers.
+    pub fn aims_further_in(&self, holders: &[Type]) -> Vec<(bool, Type)> {
+        let mut out: Vec<(bool, Type)> = Vec::new();
+        let mut waiting = holders.to_vec();
+        while let Some(holder) = waiting.pop() {
+            for found in self.direct_pointees(&holder) {
+                if !out.contains(&found) {
+                    waiting.push(found.1.clone());
+                    out.push(found);
+                }
+            }
+        }
+        add_text(&mut out);
+        out
+    }
+
+    /// True if it is known that a function can't keep a `&` to data that only a `&mut` leads to, when it gets a `&mut` to a
+    /// `data`: it can't take that `&mut` out of its place.
+    ///
+    /// Through a `w: &mut Work`, a function gets to the `&mut` pointers in there only for as long as `w` is lent. A `&` that it
+    /// keeps for longer needs a pointer on the way to the data that is a `&`, or a `&mut` that can come free. Nothing comes
+    /// free if each `&mut` lies in the field of a struct or in a fixed array, and no `&` leads to one: the function would need
+    /// something to put in its place. It has nothing: a `&mut` to a new value or to a variable doesn't live long enough, and
+    /// one of another argument needs a `from` (`can_keep_views`). If Kraken ever allows `&mut` of a constant or of an empty
+    /// list, this no longer holds. The same goes for a function without variables of its own, a `fn() -> &mut [int]`: it has
+    /// no `&mut` to give only because there are no global variables, nothing that is never closed can be made on purpose, and a
+    /// kept closure can't give out what it owns.
+    ///
+    /// An optional, a list, a map or an enum can be left empty, or shorter. What comes free from there can take the place of
+    /// others, and those of still others. So with a single one of them, nothing is known.
+    pub fn keeps_each_mut(&self, data: &Type) -> bool {
+        self.has_no_free_mut(data, true)
+    }
+
+    /// True if a value of type `ty` can hold a `&mut`, or lead to one.
+    pub fn leads_to_mut(&self, ty: &Type) -> bool {
+        !self.has_no_free_mut(ty, false)
+    }
+
+    /// True if no `&mut` that `ty` leads to can come free, where `is_fixed` says that one in `ty` itself can't.
+    fn has_no_free_mut(&self, ty: &Type, is_fixed: bool) -> bool {
+        let mut seen = HashSet::new();
+        // Each type, and whether a `&mut` in there has a fixed place.
+        let mut waiting = vec![(ty.clone(), is_fixed)];
+        while let Some((ty, is_fixed)) = waiting.pop() {
+            if !seen.insert((ty.clone(), is_fixed)) {
+                continue;
+            }
+            let is_fixed = match &ty {
+                Type::Unknown | Type::Error => return false,
+                Type::Fn(f) if f.is_closure => return false,
+                Type::Struct(name) if !self.structs.contains_key(name) || self.stand_ins.contains(name) => return false,
+                Type::Enum(name) if !self.enums.contains_key(name) => return false,
+                Type::Ref { mutable: true, .. } if !is_fixed => return false,
+                Type::Ref { mutable, inner } => {
+                    waiting.push(((**inner).clone(), *mutable));
+                    continue;
+                }
+                Type::Struct(_) | Type::Array(..) => is_fixed,
+                _ => false,
+            };
+            let add = &mut |part: &Type, _: &mut HashSet<String>| waiting.push((part.clone(), is_fixed));
+            self.for_each_part(&ty, &mut HashSet::new(), add);
+        }
+        true
     }
 
     fn direct_pointees_rec(

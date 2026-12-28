@@ -20,11 +20,12 @@ A request can have 448 KB, 32 KB of headers, and 15 seconds to arrive. The JSON 
 ## Running a program
 
 1. **No C.** A program with the word `extern` anywhere, also in a comment, is refused before the compiler starts (`has_extern` in `runner.kr`). So a program can only do what Kraken and its library allow. That is only as good as the borrow checker: with a mistake in it, a program could do anything also without this word. So don't rely on this step. The sandbox has to hold alone.
+   - A visitor sends the text of one file, and the server only writes `main.kr`. So there is no `kraken.toml`, and with it no `[c]` with C files and no `[dependencies]` from the internet. The compiler never runs anything of the program while it builds it.
 2. **Two at a time.** Others wait up to 10 seconds, and then get `503`. One visitor can have 2 programs that run or wait, and all together 20.
 3. **The sandbox** (`docker/sandbox/sandbox.c`) assumes that step 1 has failed and the program does what it wants:
    - Each job has a Linux user of its own, and everything of that user is killed at the end.
    - **Files:** Landlock. The program can read itself, `libc` and `libm`, and write nothing. The compiler can read `/usr`, and write only in the folder of the job.
-   - **System calls:** seccomp has a list of what is allowed. There is no network, no new process, and `execve` works once.
+   - **System calls:** seccomp has a list of what is allowed. There is no network, no new process, and `execve` works once. So `http.get`, `std/net`, `std/tls` and `std/exec` only give an error.
    - **Threads:** up to 63, only in the form that `pthread_create` uses. Tasks need them.
    - **Limits:** 5 seconds, 3 seconds of processor time, 384 MB and 256 KB of output for the program. 10 seconds and 1 GB for the compiler.
 4. **If a part of the sandbox can't be set up, nothing runs.** The visitor gets a `500`, and the reason is only in the log.

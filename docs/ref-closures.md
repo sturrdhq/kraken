@@ -1,6 +1,6 @@
 # Closures
 
-A closure is a function without a name, written right where it is needed. It can use the variables around it.
+A closure is a function without a name, written right where it is needed. It can use the variables around it. Other languages call it a lambda or an anonymous function.
 
 ## Syntax
 

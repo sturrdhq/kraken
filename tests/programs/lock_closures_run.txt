@@ -135,7 +135,7 @@ fn main() {
     let list: [str] = []
     let m = sync.mutex(list)
     let text = str("from a task")
-    let own = m.clone_handle()
+    let own = m.share()
     sync.spawn(|| own.update(|v| v.push(text))).wait()
     print(m.with_lock(|v| v.join(",")))
     let more = str("caught")
@@ -606,7 +606,7 @@ fn adds(m: sync.Mutex[[str]], a: str) -> fn() {
 
 fn main() {
     let m = sync.mutex([str("first")])
-    let add = adds(m.clone_handle(), str("a text that is long enough for the heap"))
+    let add = adds(m.share(), str("a text that is long enough for the heap"))
     add()
     add()
     print(m.with_lock(|l| (*l).copy()))

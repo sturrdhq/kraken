@@ -1,4 +1,5 @@
 use super::answers::{BorrowTypes, Leaf};
+use super::borrows::View;
 use super::c_structs::ZERO_REST;
 use super::limits::STORE_BY_LIMIT;
 use super::own_names::Used;
@@ -552,6 +553,8 @@ impl<'a> FnChecker<'a> {
                     in_new: 0,
                     new_value: None,
                     held_in: None,
+                    only_mut: false,
+                    assumed: None,
                     mutable: false,
                     span,
                 });
@@ -699,7 +702,8 @@ impl<'a> FnChecker<'a> {
         {
             if args.iter().all(|a| a.name.is_none()) {
                 self.findings.expr_types.insert(callee.span, ty.clone());
-                let sig = f.to_sig(&name.unwrap_or_else(|| ty.to_string()));
+                let mut sig = f.to_sig(&name.unwrap_or_else(|| ty.to_string()));
+                sig.is_closure = ty.behind_pointers_to_closure().is_some() || !value.borrowed_vars.is_empty();
                 if let Some((mutable, f)) = ty.behind_pointers_to_closure() {
                     let sig = with_closure(sig, Type::make_ref(mutable, Type::Fn(Box::new(f.clone()))));
                     return self.check_user_fn_call(&sig, Some((callee, value.clone())), args, span);
@@ -941,6 +945,8 @@ impl<'a> FnChecker<'a> {
                             in_new: 0,
                             new_value: None,
                             held_in: None,
+                            only_mut: false,
+                            assumed: None,
                             mutable: p_mut,
                             span: arg.value.span,
                         },
@@ -1226,10 +1232,10 @@ impl<'a> FnChecker<'a> {
     ) -> Option<(usize, Vec<BorrowEntry>)> {
         let Source { param_ty, path, info, is_taken, .. } = *source;
         // The function can also give the closure itself back.
-        if let Some(gives) = info.gives.as_ref().filter(|_| !self.registry.holds_closure(holder)) {
-            let several = self.registry.keeps_several_pointers(holder);
-            let of = |b: &BorrowEntry| BorrowEntry { several: b.several || several, ..b.clone() };
-            return Some((gives.depth, gives.borrows.iter().map(of).collect()));
+        if let Some(gives) = info.gives.as_ref().filter(|_| !self.registry.holds_closure(holder))
+            && let Some((_, f)) = param_ty.as_closure()
+        {
+            return self.borrows_given(holder, gives, f, span);
         }
         let at_path = self.registry.types_at(param_ty, path);
         let possible = |t: &Type| {
@@ -1285,6 +1291,10 @@ impl<'a> FnChecker<'a> {
         // its data has to stay locked.
         let is_beside = |types: &[Type]| types.iter().any(|t| self.registry.view_beside(holder, t, sources));
         let view = |b: &BorrowEntry| BorrowEntry { mutable: false, several: false, ..b.clone() };
+        // If the result has a `&mut` to all of it, there is no `&` to it as well.
+        let is_only_mut = |types: &[Type]| !types.iter().any(|t| self.registry.view_of(holder, t, sources)) && !is_beside(types);
+        let only_mut = is_only_mut(&direct);
+        borrows.iter_mut().for_each(|b| b.only_mut = only_mut);
         if is_beside(&direct) {
             let views: Vec<BorrowEntry> = borrows.iter().map(view).collect();
             borrows.extend(views);
@@ -1293,9 +1303,10 @@ impl<'a> FnChecker<'a> {
             let types = self.types_at_borrow(borrow);
             let mut borrow = borrow.clone();
             borrow.several |= types.iter().any(|t| self.can_split(t, holder));
-            let Some(kept) = self.borrow_or_lock(holder, &borrow) else {
+            let Some(mut kept) = self.borrow_or_lock(holder, &borrow) else {
                 continue;
             };
+            kept.only_mut = is_only_mut(&types);
             borrows.extend(is_beside(&types).then(|| view(&kept)));
             borrows.push(kept);
         }
@@ -1307,7 +1318,33 @@ impl<'a> FnChecker<'a> {
             let came_in = came_in.clone();
             push_borrow_unique(&mut out, BorrowEntry { deep: true, came_in, held_in: None, span, ..b });
         }
+        self.add_views(holder, &mut out);
         Some((depth, out))
+    }
+
+    /// The same for an argument that is a new closure of the type `f`. For the function, it is as if it had the values that the
+    /// closure `gives`, and more than once.
+    fn borrows_given(&self, holder: &Type, gives: &closures::Gives, f: &FnType, span: Span) -> Option<(usize, Vec<BorrowEntry>)> {
+        let value = ExprInfo {
+            value_depth: gives.depth,
+            write_depth: gives.write_depth,
+            borrowed_vars: gives.borrows.clone(),
+            ..ExprInfo::error()
+        };
+        let mut found: Option<(usize, Vec<BorrowEntry>)> = None;
+        for ty in [Some(&f.return_type), f.error_type.as_ref()].into_iter().flatten() {
+            let source = Source { param_ty: ty, path: &[], info: &value, is_taken: false, reach: OnceCell::new() };
+            // Without the types of all sources, no `&mut` in the result counts as the only pointer to its data.
+            if let Some((depth, borrows)) = self.borrows_through(holder, &source, &[], span) {
+                let (known_depth, known) = found.get_or_insert_default();
+                *known_depth = depth.max(*known_depth);
+                borrows.into_iter().for_each(|b| push_borrow_unique(known, b));
+            }
+        }
+        if let Some((_, borrows)) = found.as_mut().filter(|_| self.registry.keeps_several_pointers(holder)) {
+            borrows.iter_mut().for_each(|b| b.several = true);
+        }
+        found
     }
 
     /// True if a pointer kept in a `holder` could point at a value with pointers in it, somewhere on the way
@@ -1381,7 +1418,11 @@ impl<'a> FnChecker<'a> {
             let mut shared = own_leaves.iter().filter(|leaf| leaf.is_shared);
             !b.through && (!b.mutable || shared.any(|leaf| self.fits(*leaf, &types)))
         };
-        let mut waiting: Vec<(BorrowEntry, bool)> = start.iter().map(|b| (b.clone(), is_lent(b))).collect();
+        let first = |b: &BorrowEntry| {
+            let only_mut = b.only_mut || matches!(self.view_kept_in(std::slice::from_ref(param), b), Some(View::None));
+            (BorrowEntry { only_mut: only_mut && b.mutable, ..b.clone() }, is_lent(b))
+        };
+        let mut waiting: Vec<(BorrowEntry, bool)> = start.iter().map(first).collect();
         while let Some((b, is_lent)) = waiting.pop() {
             let depth = self.vars[b.target].value_depth;
             let of_caller = self.stand_in_param(b.target);
@@ -1393,6 +1434,8 @@ impl<'a> FnChecker<'a> {
             let led: Option<Vec<_>> = holders.iter().map(|t| self.leaves_reached(param, t)).collect();
             for (i, mut borrow) in self.content_of(&b).into_iter().enumerate() {
                 borrow.deep = true;
+                // Whoever goes through a `&` can make a `&` to everything behind it.
+                borrow.only_mut &= b.only_mut && !is_lent;
                 let known = out.iter().position(|r| same_borrow_entry(&r.borrow, &borrow));
                 if known.is_none() {
                     types.push(self.borrow_types(&borrow));
@@ -1417,7 +1460,8 @@ impl<'a> FnChecker<'a> {
                 // The same is true for the lock that comes with a `&mut`.
                 let can_change = borrow.mutable && fits.clone().any(|leaf| !leaf.is_shared);
                 let is_mut = can_change && borrow.points_at_target();
-                let is_view = !can_change || is_lent || fits.any(|leaf| leaf.is_shared);
+                let has_view = is_lent || fits.any(|leaf| leaf.is_shared);
+                let is_view = !can_change || has_view;
                 let kept_by = is_new.then_some(b.target);
                 let is_mut = is_new && is_mut;
                 if is_new {
@@ -1439,9 +1483,10 @@ impl<'a> FnChecker<'a> {
                         seen.kept_by = seen.kept_by.or(kept_by);
                         seen.is_mut |= is_mut;
                         seen.is_view |= is_view;
+                        seen.has_view |= has_view;
                         seen.is_new |= is_new;
                     }
-                    None => out.push(Reached { borrow, kept_by, is_mut, is_view, depth, is_new }),
+                    None => out.push(Reached { borrow, kept_by, is_mut, is_view, has_view, depth, is_new }),
                 }
             }
         }
@@ -1485,8 +1530,9 @@ impl<'a> FnChecker<'a> {
         if !stores.iter().any(|u| self.registry.contains_borrow(u)) {
             return;
         }
+        let keeps_views = self.can_keep_views(sig, param).then_some(span);
         let mut targets = self.reachable_mut_targets(&infos[param]);
-        self.can_be_moved_in(&targets);
+        self.can_be_moved_in(&targets, keeps_views);
         let only_moves = self.only_moves(sig, param);
         if only_moves {
             // The new value goes into the place itself, and not behind the pointers that are kept there.
@@ -1494,7 +1540,7 @@ impl<'a> FnChecker<'a> {
             targets.retain(|t| self.types_at_borrow(t).iter().any(|ty| self.registry.holds_inline(ty, place)));
         }
         if !only_moves && !self.has_only_own_pointers(&sig.params[param].1, &infos[param], &targets) {
-            self.share_borrows_between(&sig.name, &sig.params[param].1, &infos[param], &targets, spans[param]);
+            self.share_borrows_between(&sig.name, &sig.params[param].1, &infos[param], &targets, keeps_views, spans[param]);
         }
 
         let limits = targets.iter().map(|t| self.write_limit(t.target));
@@ -1544,10 +1590,29 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// A call or a `close` can move the pointers in the data at `targets`, but only within that data.
-    pub(super) fn can_be_moved_in(&mut self, targets: &[BorrowEntry]) {
+    /// True if a function could keep a `&` to data that only a `&mut` in this argument leads to, going by the types. See
+    /// `what_can_move`.
+    fn can_keep_views(&self, sig: &FnSig, param: usize) -> bool {
+        let Type::Ref { mutable: true, inner } = &sig.params[param].1 else { return true };
+        // A closure can have a `&mut` from outside, and put it in the place of one here.
+        if sig.is_closure {
+            return true;
+        }
+        // A `&mut` of another argument can take the place of one here.
+        let gets_mut = |source: &FromSource| source.param != param && self.registry.leads_to_mut(&sig.params[source.param].1);
+        !self.registry.keeps_each_mut(inner) || sig.store_sources(param).iter().any(gets_mut)
+    }
+
+    /// A call or a `close` can move the pointers in the data at `targets`, but only within that data. It can also make each of
+    /// them a pointer to a part of what it points at, as in `at = &at.kids[0]`. So all are `deep` after it: otherwise a name
+    /// that comes next would be looked for in the whole data, and `&at.items` would only lock the `items` of the first node.
+    /// The types can't rule that out, as in a tree a part has the type of the whole. `keeps_views` is the call, if it could
+    /// keep a `&` to everything it got to.
+    pub(super) fn can_be_moved_in(&mut self, targets: &[BorrowEntry], keeps_views: Option<Span>) {
         for to in targets {
             if self.stand_in_param(to.target).is_some() {
+                // The same for what this function has stored behind its parameter.
+                self.vars[to.target].stored.can_be_parts(&to.fields);
                 continue;
             }
             let var = &self.vars[to.target];
@@ -1562,9 +1627,18 @@ impl<'a> FnChecker<'a> {
                 left.map_or_else(|| Some(Rc::clone(held)), |at| HeldIn::new(&var.ty, held.path[..at].to_vec()))
             };
             let after: Vec<_> = var.holds_borrows.iter().map(held_after).collect();
-            for (b, held_in) in self.vars[to.target].holds_borrows.iter_mut().zip(after) {
-                b.held_in = held_in;
+            let before = std::mem::take(&mut self.vars[to.target].holds_borrows);
+            for (b, held_in) in before.into_iter().zip(after) {
+                push_borrow_unique(&mut self.vars[to.target].holds_borrows, BorrowEntry { held_in, deep: true, ..b });
             }
+            // A `&` in another field can now be made out of one that was there, or out of a `&mut` that was taken out.
+            let mut borrows = std::mem::take(&mut self.vars[to.target].holds_borrows);
+            let ty = &self.vars[to.target].ty;
+            match keeps_views {
+                Some(call) => self.add_views_after(ty, &mut borrows, call),
+                None => self.add_views(ty, &mut borrows),
+            }
+            self.vars[to.target].holds_borrows = borrows;
         }
     }
 
@@ -1698,6 +1772,20 @@ impl<'a> FnChecker<'a> {
 
     /// Which borrows of `movable` a call can store in data of the types `holders`. `came_in` is the type that the pointer to
     /// that data had, if it is known.
+    ///
+    /// This has to be true for every mutable entry of a value: either no `&` in there leads to its data (`only_mut`), or each
+    /// `&` that goes through that data has a lock of its own next to it, which isn't mutable. `add_views` sees to it where a
+    /// value is made (`check_expr_full`), gets another type (`check_type`, a branch) or a name (`define_var`), and where a call
+    /// gives, stores or moves it (`borrows_through`, `can_be_moved_in`, and here). A new pointer starts without `only_mut`,
+    /// and what lies behind a `&` loses it (`data_behind`). So no `&` loses the way to its data: a lock that isn't mutable
+    /// always goes along, and only a mutable one can stay behind. A debug build checks every variable that a call can reach,
+    /// in `content_of`.
+    ///
+    /// A function may not make a `&` out of a `&mut` that its parameter leads to, and keep it there. Its own check refuses that
+    /// (`could_point_back`), but it only knows types and short paths. So the caller doesn't count on it. If `keeps_views` is
+    /// there, each `&` that has a place in `holders` could lead to everything that the call got to: it gets the data and the
+    /// locks on the way (`assumed`). They go along with the `&` like all others. Only the variable itself may still be used
+    /// when it holds one to its own data (`live_holder`), as nearly each type with a `&` and a `&mut` could.
     fn what_can_move(
         &self,
         param_ty: &Type,
@@ -1705,6 +1793,7 @@ impl<'a> FnChecker<'a> {
         are_direct: &[bool],
         holders: &[Type],
         came_in: Option<&Type>,
+        keeps_views: Option<Span>,
     ) -> Rc<[Moved]> {
         let kept = holders.iter().flat_map(|holder| self.registry.direct_pointees(holder));
         let (muts, views): (Vec<_>, Vec<_>) = kept.partition(|(mutable, _)| *mutable);
@@ -1716,26 +1805,60 @@ impl<'a> FnChecker<'a> {
             })
         };
         let can_store = can_store_with(param_ty) && came_in.is_none_or(can_store_with);
-        let moved = movable.iter().zip(are_direct).enumerate().filter_map(|(from, (reached, is_direct))| {
+        let moved = |(from, (reached, is_direct)): (usize, (&Reached, &bool))| {
             let borrow = &reached.borrow;
+            // A lock on the way to the data holds nothing that has to live long enough: that data has a borrow of its own.
+            let only_lock = !holders.iter().any(|holder| self.could_hold(holder, borrow));
+            // A `&` that the check of the function should have refused.
+            let assumed = || {
+                let is_known_here = self.stand_in_param(borrow.target).is_none();
+                let call = keeps_views.filter(|_| is_known_here && can_store && keeps_view)?;
+                let entry = self.borrow_or_lock_in(holders, borrow)?;
+                let entry = BorrowEntry { mutable: false, several: false, only_mut: false, assumed: Some(call), ..entry };
+                Some(Moved { from, entry, is_new: false, only_lock, is_view: true, points_back: OnceCell::new() })
+            };
             // A function can't keep a view of data that its parameter can still change. So a `&mut` behind the parameter
             // can only end up where a `&mut` fits.
             if reached.is_new && !is_direct && !reached.is_view && !keeps_mut {
-                return None;
+                return assumed();
             }
             let is_new = reached.is_new && can_store && (borrow.mutable || keeps_view);
-            let with_lock = *is_direct || !borrow.mutable || keeps_mut;
-            // A lock on the way to the data holds nothing that has to live long enough: that data has a borrow of its own.
-            let only_lock = !holders.iter().any(|holder| self.could_hold(holder, borrow));
+            // The same for a lock on the way there. But `mutable` alone doesn't say that a `&mut` is kept: the result of a
+            // call that got a `&mut` and gave a `&` back is mutable too. What goes through that `&` only has to keep the
+            // way as it is.
+            let may_go_through = *is_direct || !borrow.mutable || keeps_mut;
+            if only_lock && is_new && !may_go_through && !reached.has_view {
+                return assumed();
+            }
             let entry = if only_lock {
                 let mut locks = holders.iter().filter_map(|holder| self.borrow_or_lock(holder, borrow));
-                locks.next().filter(|_| is_new && with_lock)?
+                let lock = locks.next().filter(|_| is_new)?;
+                BorrowEntry { mutable: lock.mutable && may_go_through, ..lock }
             } else {
                 borrow.clone()
             };
-            Some(Moved { from, entry, is_new, only_lock, points_back: OnceCell::new() })
-        });
-        moved.collect()
+            Some(Moved { from, entry, is_new, only_lock, is_view: false, points_back: OnceCell::new() })
+        };
+        let mut all: Vec<Moved> = Vec::new();
+        for mut moved in movable.iter().zip(are_direct).enumerate().filter_map(moved) {
+            let entry = &mut moved.entry;
+            // It can also be a pointer to a part of the same data (`can_be_moved_in`).
+            entry.deep = true;
+            // What the function gets by value, and not behind a pointer, can still become a `&` there.
+            entry.only_mut &= !are_direct[moved.from];
+            let assumed = keeps_views.filter(|_| entry.only_mut);
+            let has_none = entry.only_mut && (assumed.is_none());
+            match self.view_kept_in(holders, entry).filter(|_| entry.mutable && !has_none) {
+                Some(View::Through) => {
+                    let entry = BorrowEntry { assumed, ..entry.view() };
+                    all.push(Moved { entry, only_lock: true, is_view: true, points_back: OnceCell::new(), ..moved });
+                }
+                Some(View::None) => entry.only_mut = true,
+                Some(View::ToData) | None => {}
+            }
+            all.push(moved);
+        }
+        all.into()
     }
 
     /// One argument can hold several pointers, like `Reader(text: &s, words: &mut xs)`. The function
@@ -1746,6 +1869,7 @@ impl<'a> FnChecker<'a> {
         param_ty: &Type,
         info: &ExprInfo,
         targets: &[BorrowEntry],
+        keeps_views: Option<Span>,
         span: Span,
     ) {
         let own = self.argument_data(param_ty, &[], info);
@@ -1759,7 +1883,7 @@ impl<'a> FnChecker<'a> {
             for behind in movable.iter_mut().filter(|r| r.kept_by.is_some()) {
                 mark_two_pointers(&mut behind.borrow, &mut borrow);
             }
-            movable.push(Reached { borrow, kept_by: None, is_mut: false, is_view: true, depth, is_new: true });
+            movable.push(Reached { borrow, kept_by: None, is_mut: false, is_view: true, has_view: true, depth, is_new: true });
         }
         let is_direct = |b: &BorrowEntry| direct.iter().any(|own| same_borrow_entry(own, b));
         let are_direct: Vec<bool> = movable.iter().map(|r| is_direct(&r.borrow)).collect();
@@ -1784,7 +1908,7 @@ impl<'a> FnChecker<'a> {
             let limit = self.write_limit(to.target);
             let same = known.iter().find(|other| other.holders == holders && other.came_in == to.came_in);
             let moved = same.map(|other| Rc::clone(&other.moved)).unwrap_or_else(|| {
-                let moved = self.what_can_move(param_ty, &movable, &are_direct, &holders, to.came_in.as_deref());
+                let moved = self.what_can_move(param_ty, &movable, &are_direct, &holders, to.came_in.as_deref(), keeps_views);
                 known.push(Storable {
                     holders: holders.clone(),
                     came_in: to.came_in.clone(),
@@ -1796,7 +1920,7 @@ impl<'a> FnChecker<'a> {
             // One that the function gets to is enough.
             let mut ways_to_it = movable.iter().filter(|r| same_but_for_deep(&r.borrow, to)).peekable();
             let to_is_led = ways_to_it.peek().is_none() || ways_to_it.any(|r| r.is_new);
-            for Moved { from, entry: b, is_new, only_lock, points_back } in moved.iter() {
+            for Moved { from, entry: b, is_new, only_lock, is_view, points_back } in moved.iter() {
                 let (Reached { borrow, depth, .. }, is_direct) = (&movable[*from], are_direct[*from]);
                 if is_direct && only_way.is_some() && self.pointer_field(param_ty, borrow) == only_way {
                     continue;
@@ -1806,6 +1930,10 @@ impl<'a> FnChecker<'a> {
                 // A value that closes by itself has no call to point at.
                 let span = if self.closing_now.is_some() { b.span } else { span };
                 if b.target == to.target {
+                    if b.assumed.is_some() && self.stand_in_param(b.target).is_none() {
+                        push_borrow_unique(&mut self.vars[to.target].holds_borrows, b.kept());
+                        continue;
+                    }
                     // Two separate parts of one variable look unrelated in the function itself. A pointer
                     // into an item and one that goes through the item have the same path here.
                     let two_ways = || {
@@ -1813,7 +1941,8 @@ impl<'a> FnChecker<'a> {
                             && borrow.is_way_to_other_data() != to.is_way_to_other_data()
                             && holders.iter().any(|holder| self.registry.can_store_own(param_ty, holder))
                     };
-                    let several = b.several || to.several || b.mutable != to.mutable || two_ways();
+                    let is_mutable = b.mutable || *is_view;
+                    let several = b.several || to.several || is_mutable != to.mutable || two_ways();
                     if self.stand_in_param(b.target).is_none() {
                         let led = is_new && to_is_led;
                         if !paths_overlap(&b.fields, &to.fields) || led && (several || b.fields != to.fields) {
@@ -2111,7 +2240,7 @@ impl<'a> FnChecker<'a> {
                 let (path, deep) = place.after_pointer();
                 self.sub_borrow(b, path, deep, true, true, span)
             };
-            push_borrow_unique(&mut out, kept_in.lock_only());
+            push_borrow_unique(&mut out, BorrowEntry { only_mut: false, ..kept_in.lock_only() });
         }
         out
     }
@@ -2136,7 +2265,7 @@ impl<'a> FnChecker<'a> {
             && !prev.through_ref
             && let Some(r) = prev.root
         {
-            let ref_targets = obj.borrowed_vars.clone();
+            let ref_targets = for_new_pointers(obj.borrowed_vars.clone());
             let place = PlaceInfo {
                 root: Some(r),
                 kind: PlaceKind::ThroughDeref,
@@ -2196,6 +2325,7 @@ impl<'a> FnChecker<'a> {
             (obj.borrowed_vars.clone(), obj.value_depth, obj.write_depth)
         };
 
+        let ref_targets = for_new_pointers(ref_targets);
         let passed = match prev_place {
             Some(prev) if mutable => self.pointers_passed(prev, span),
             _ => Vec::new(),

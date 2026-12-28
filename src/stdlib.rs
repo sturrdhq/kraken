@@ -388,18 +388,40 @@ pub fn read_bytes(path: &str) -> [u8] fails str {
     return []
 }
 
-/// A file that is open for reading. Closed automatically when it goes out of scope.
+/// An open file, from `open` (for reading), `create` (for writing) or `open_append` (for both).
+/// Closed automatically when it goes out of scope.
 pub struct File {
     fd: int
+    can_signal: bool
 
     /// Adds the next bytes of the file to the end of `buf`, at most `max`, and returns how many.
     /// That can be fewer than `max`, also before the end of the file. It returns `0` only at the end.
     /// A piece of a text can end in the middle of a character. Fails if `max` is `0`.
+    ///
+    /// Reading starts at the beginning of the file. After a write, it goes on at the end, because both share one place.
     pub fn read(&mut self, buf: &mut [u8], max: usize) -> usize fails str {
         return 0
     }
 
+    /// Writes all bytes of `data` to the end of the file. This is always the end that the file has at this moment, also
+    /// after `truncate`, or if another program writes to it too.
+    /// Each call goes to the system, so for many small pieces it is faster to join some of them first.
+    /// After an error, such as a full disk, part of `data` may be in the file. `truncate` can cut that off.
+    pub fn write_all(&mut self, data: &[u8]) fails str {}
+
+    /// Writes all bytes of `text` to the end of the file. The same as `write_all` otherwise.
+    pub fn write_str(&mut self, text: &str) fails str {}
+
+    /// Cuts off the end, so that the file has `size` bytes. If it has fewer, zeros are added.
+    pub fn truncate(&mut self, size: usize) fails str {}
+
+    /// Waits until everything that was written to the file is on the disk. Without this, the system does it a little later:
+    /// the data survives if the program ends or crashes, but not if the computer loses its power.
+    /// It takes milliseconds, so call it when something is complete and not after each line.
+    pub fn sync(&mut self) fails str {}
+
     /// Closes the file (also runs automatically at end of scope).
+    /// An error that the system only reports now is lost. `sync` reports it.
     pub auto fn close(self) {}
 }
 
@@ -422,7 +444,47 @@ pub struct File {
 /// }
 /// ```
 pub fn open(path: &str) -> File fails str {
-    return File(fd: -1)
+    return File(fd: -1, can_signal: false)
+}
+
+/// Creates the file at `path` for writing, and keeps it open. If it exists, everything in it is removed.
+/// To write everything at once, use `write_file`.
+pub fn create(path: &str) -> File fails str {
+    return File(fd: -1, can_signal: false)
+}
+
+/// Opens the file at `path` for reading and for adding to its end, and creates it if it does not exist.
+/// Nothing in it is removed. If the program may write to the file but not read it, only `read` fails.
+///
+/// ```kraken
+/// import "std/fs"
+///
+/// /// A log in which a line only counts with its line break. If the computer stopped while the last one was written, its
+/// /// first part is cut off here.
+/// fn open_log(path: &str) -> fs.File fails str {
+///     let mut file = try fs.open_append(path)
+///     let mut part: [u8] = []
+///     let mut size = 0usize
+///     let mut whole = 0usize
+///     while (try file.read(&mut part, 65536)) > 0 {
+///         for byte in part {
+///             size += 1
+///             if byte == 10 { whole = size }
+///         }
+///         part.clear()
+///     }
+///     if whole < size { try file.truncate(whole) }
+///     return file
+/// }
+///
+/// fn main() fails str {
+///     let mut log = try open_log("news.log")
+///     try log.write_str("started\n")
+///     try log.sync()
+/// }
+/// ```
+pub fn open_append(path: &str) -> File fails str {
+    return File(fd: -1, can_signal: false)
 }
 
 /// Creates or replaces the file at `path` with `text`.
@@ -605,13 +667,23 @@ fn park_to_try[A](stream: TcpStream, timeout_ms: int, state: A, handler: fn(TcpS
 
 /// One more handle of `stream`, as nothing but the number of the connection. `stream_of` has to give it back, or the
 /// connection never closes. It is for whoever keeps one for a long time, because a whole stream also has the address.
+/// It doesn't count in `readers_of`.
 fn number_of(stream: &TcpStream) -> int { return -1 }
 
-/// How many handles this connection has. If it is only this one, nobody else can make another.
-fn handles_of(stream: &TcpStream) -> int { return 1 }
+/// How many handles of this connection can read. If it is only this one, nobody else can make another.
+fn readers_of(stream: &TcpStream) -> int { return 1 }
+
+/// The caller promises that `stream`, which `share` has made, never reads. So `readers_of` doesn't count it.
+/// Returns what `reads_again` needs. That has to run before the stream is closed, or a reader is missing in the number.
+fn reads_no_more(stream: &TcpStream) -> int { return -1 }
+
+fn reads_again(number: int) {}
 
 /// The handle that `number_of` has made, without the address.
-fn stream_of(number: int) -> TcpStream { return TcpStream(fd: number, peer_ip: str(""), peer_port: 0) }
+fn stream_of(number: int) -> TcpStream {
+    reads_again(number)
+    return TcpStream(fd: number, peer_ip: str(""), peer_port: 0)
+}
 
 /// A connected TCP stream. Closed automatically when it goes out of scope.
 /// Two tasks can share one connection via `share` (one reading and one writing).
@@ -1146,6 +1218,15 @@ pub fn sleep_ms(ms: int) {}
 /// Waits up to `timeout_ms` (negative for no limit) until all spawned tasks and OS threads finish.
 /// Returns `true` if all tasks finished before the timeout.
 pub fn wait_all(timeout_ms: int) -> bool {
+    return true
+}
+
+/// From now on, this task belongs to the visitors of a server, and so does every task that it starts, and every one that comes
+/// from those.
+fn serve_visitors() {}
+
+/// `wait_all` only for the tasks that belong to the visitors of a server.
+fn wait_for_visitors(timeout_ms: int) -> bool {
     return true
 }
 

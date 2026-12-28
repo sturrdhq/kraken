@@ -21,7 +21,7 @@ fn value_of(count: &Mutex[int]) -> int {
 
 /// Three parts, and there is time between them.
 fn parts(app: &App, _request: &Request) -> Response {
-    let runs = app.runs.clone_handle()
+    let runs = app.runs.share()
     return Response.stream("text/plain", |conn| {
         runs.update(|count| *count += 1)
         let mut conn = conn
@@ -51,7 +51,7 @@ fn write_much(conn: Connection) {
 
 /// News until the visitor leaves or the server stops.
 fn ticks(app: &App, _request: &Request) -> Response {
-    let ends = app.ends.clone_handle()
+    let ends = app.ends.share()
     let mut response = Response.stream("text/event-stream", |conn| {
         let mut conn = conn
         let mut reason = WakeReason.TimedOut
@@ -243,7 +243,7 @@ fn main() fails str {
     }
     let ends = sync.channel[str](10)
     let runs = sync.mutex(0)
-    let mine = App(runs: runs.clone_handle(), ends: ends.sender.clone_handle())
+    let mine = App(runs: runs.share(), ends: ends.sender.share())
     let mut config = ServerConfig.standard()
     config.max_taken_connections = 1
     let mut server = ServerWith.with_config(App(runs: runs, ends: ends.sender), config)
@@ -266,6 +266,7 @@ fn main() fails str {
     let ended: Receiver[str]? = if crashes { none } else { ends.receiver }
     sync.spawn3(visit, port, mine, ended)
     try server.listen_on(listener)
+    if !sync.wait_all(5000) { fail str("the visitor goes on") }
     print("the server has ended")
 }
 

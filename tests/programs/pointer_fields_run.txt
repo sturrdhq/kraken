@@ -991,3 +991,251 @@ fn main() {
 //> [4, 5, 6, 0]
 //> [1, 1] 0
 //> one [] 1
+
+=== a view through a `&mut` that a call gave back as a `&`
+struct Pair {
+    a: &mut [&[int]]
+    b: &[&mut [int]]
+
+    fn keep(&mut self) { self.a.push(&*self.b[0]) }
+}
+
+struct Outer { p: Pair }
+
+enum Kind { Both(a: &mut [&[int]], b: &[&mut [int]]) }
+
+trait Takes { fn go(&mut self) }
+
+impl Takes for Pair {
+    fn go(&mut self) { take(self) }
+}
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn pair(a: &mut [&[int]], b: &mut [&mut [int]]) -> Pair from a, b { return Pair(a: a, b: b) }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn same(x: &mut Pair) -> &mut Pair from x { return x }
+
+fn deep(o: &mut Outer) { o.p.a.push(&*o.p.b[0]) }
+
+fn run[T: Takes](x: &mut T) { x.go() }
+
+fn call(f: &mut fn()) { f() }
+
+fn of_enum(x: &mut Kind) {
+    when x {
+        Both(a, b) { a.push(&*b[0]) }
+    }
+}
+
+fn in_calls() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    if true {
+        let mut x = pair(&mut kept, &mut items)
+        take(&mut x)
+        take(same(&mut x))
+        x.keep()
+        run(&mut x)
+        call(|| { take(&mut x) })
+        let mut xs = [x]
+        for y in &mut xs { take(y) }
+    }
+    // The way there can still be read, and change once nothing leads there any more.
+    print(items.len(), items[0], kept.len(), kept[0])
+    *items[0] = [10]
+    print(far)
+}
+
+fn in_a_struct() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    if true {
+        let mut o = Outer(p: Pair(a: &mut kept, b: conv(&mut items)))
+        deep(&mut o)
+    }
+    print(items[0], kept[0])
+    *items[0] = [10]
+    print(far)
+}
+
+fn in_an_enum() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    if true {
+        let mut kind = Kind.Both(a: &mut kept, b: conv(&mut items))
+        of_enum(&mut kind)
+    }
+    print(items[0], kept[0])
+    *items[0] = [10]
+    print(far)
+}
+
+fn in_an_optional() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    if true {
+        let mut maybe: Pair? = Pair(a: &mut kept, b: conv(&mut items))
+        if let y = &mut maybe { take(y) }
+    }
+    print(items[0], kept[0])
+    *items[0] = [10]
+    print(far)
+}
+
+fn main() {
+    in_calls()
+    in_a_struct()
+    in_an_enum()
+    in_an_optional()
+    // Another list can change at any time.
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut x = Pair(a: &mut kept, b: conv(&mut items))
+    take(&mut x)
+    *others[0] = [7, 8, 9]
+    print(kept[0], others[0])
+}
+//> 1 [1, 2, 3] 6 [1, 2, 3]
+//> [10]
+//> [1, 2, 3] [1, 2, 3]
+//> [10]
+//> [1, 2, 3] [1, 2, 3]
+//> [10]
+//> [1, 2, 3] [1, 2, 3]
+//> [10]
+//> [1, 2, 3] [7, 8, 9]
+
+=== a parser with a second one, whose text is a list behind a `&mut`
+struct Parser {
+    src: &[&mut [int]]
+    out: &mut [&[int]]
+    at: int
+
+    fn sub(&mut self) -> Parser { return Parser(src: self.src, out: &mut *self.out, at: self.at) }
+
+    fn word(&mut self) {
+        self.out.push(&*self.src[0])
+        self.at += 1
+    }
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut items = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut p = Parser(src: &items, out: &mut kept, at: 0)
+        for i in 0..2 {
+            let mut q = p.sub()
+            q.word()
+            let mut r = q.sub()
+            r.word()
+            q.word()
+            p.word()
+        }
+    }
+    print(items.len(), kept.len(), kept[7])
+}
+//> 1 8 [1, 2, 3]
+
+=== a parser that made another one is still in use
+struct Out { views: [&[int]], errors: [str] }
+
+struct Parser {
+    src: &[int]
+    out: &mut Out
+
+    fn sub(&mut self) -> Parser { return Parser(src: self.src, out: &mut *self.out) }
+
+    fn word(&mut self) {
+        self.out.views.push(self.src[0..2])
+        self.out.errors.push(str("e"))
+    }
+}
+
+fn word_of(p: &mut Parser) { p.word() }
+
+fn main() {
+    let mut numbers = [1, 2, 3]
+    let mut out = Out(views: [], errors: [])
+    if true {
+        let mut p = Parser(src: &numbers, out: &mut out)
+        let mut q = p.sub()
+        q.word()
+        word_of(&mut q)
+        p.word()
+        word_of(&mut p)
+        p.out.errors.clear()
+    }
+    print(out.views, out.errors)
+}
+//> [[1, 2], [1, 2], [1, 2], [1, 2]] []
+
+=== a part that looks into the struct it came from
+struct Both {
+    own: [&mut [int]]
+    out: &mut [&[int]]
+
+    fn part(&mut self) -> Part { return Part(src: &self.own, out: &mut *self.out) }
+}
+
+struct Part {
+    src: &[&mut [int]]
+    out: &mut [&[int]]
+
+    fn word(&mut self) { self.out.push(&*self.src[0]) }
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut both = Both(own: [&mut far], out: &mut kept)
+    if true {
+        let mut part = both.part()
+        part.word()
+    }
+    print(both.own.len(), both.out[0])
+}
+//> 1 [1, 2, 3]
+
+=== the same, and the list changes later
+struct Both {
+    items: &mut [&mut [int]]
+    out: &mut [&[int]]
+
+    fn part(&mut self) -> Part { return Part(src: &*self.items, out: &mut *self.out) }
+}
+
+struct Part {
+    src: &[&mut [int]]
+    out: &mut [&[int]]
+
+    fn word(&mut self) { self.out.push(&*self.src[0]) }
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    if true {
+        let mut both = Both(items: &mut items, out: &mut kept)
+        if true {
+            let mut part = both.part()
+            part.word()
+        }
+    }
+    print(items.len())
+    print(kept[0])
+}
+//> 1
+//> [1, 2, 3]

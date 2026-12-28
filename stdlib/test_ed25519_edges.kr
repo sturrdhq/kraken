@@ -1,0 +1,355 @@
+// ed25519_verify with points of small order in A and R, and with encodings that are not the only one of their point. The
+// answers come from a check in Python that calculates [s]B - [k]A and compares its bytes with R, as ed25519.kr did before
+// it used scalars of half the length. Some are accepted: a point of order 8 can cancel out.
+import { ed25519_verify } from "std/crypto"
+import { decode_hex } from "std/encoding"
+
+fn fixed32(bytes: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32]
+    for i in 0usize..32 { out[i] = bytes[i] }
+    return out
+}
+
+fn fixed64(bytes: &[u8]) -> [u8; 64] {
+    let mut out = [0u8; 64]
+    for i in 0usize..64 { out[i] = bytes[i] }
+    return out
+}
+
+/// What the case is, the key, the message, the two halves of the signature, and whether it is accepted.
+fn check(what: &str, key: &str, msg: &str, r: &str, s: &str, accepted: bool) {
+    let key = fixed32(&(decode_hex(key) else { return }))
+    let both = decode_hex(&f"{r}{s}") else { return }
+    let sig = fixed64(&both)
+    let msg = decode_hex(msg) else { return }
+    let got = ed25519_verify(&key, &msg, &sig)
+    print(what, got == accepted ? "right" : "WRONG", got)
+}
+
+fn main() {
+    check(
+        "A has a part of order 8",
+        "a706270adaeef256694e10ce933d834dcc1684889a4eb0e9a0ebe37025231e05",
+        "d1",
+        "41fb4b46a97574bb72cc417856e9646c1e902abcd6e1f2819b92c10eb545a84b",
+        "2752c155fc68166cc020c3d749a6b50b75f07bbc276568916305734376fa6b04",
+        false,
+    )
+    check(
+        "S is random",
+        "aafde54ac3d54f21aff343fc105c3f221fef35c9de92b8d31c3f4139f0eb5d3d",
+        "",
+        "ac3734660239c850644e9dd93dfc70d9f6b8d88fca111c5b9ff7b83e89a5149c",
+        "b5bd37b410ff66b77004d2931d8a1a4f96505506890b09d9e012fbb53293cd0b",
+        false,
+    )
+    check(
+        "S is S + L",
+        "c4cba39eefa50244e45f82b5d624926ae5697c1f65fd5530d4e8c0486bac2ce0",
+        "169d1ded0f9e75fb9f31ac7a3fa75083b5cf9a84d9d31fcefc0c7f0640085593",
+        "20f7be4a7fa6c13ad4ff53eeaaf08cfd541df0ee4372b564eaed1e8e19c9f0f9",
+        "a54f6ac505aa31e027117737d41dbdff12ac377eaf9125f159c852af1bd50e15",
+        false,
+    )
+    check(
+        "R has one",
+        "630f4d401cfe2331664ef016a41a7d3e04fe6c20be0427b8247aeaa0d37c4fd1",
+        "6bfe2a78f5ffeab6da65f1ed5fcaa9f567d1bafc2c0097fa668eae8beef54140",
+        "f3c7d4bb7c3bcf16698f2f80915d0db510a93ae818564717da560e446bd901ed",
+        "8b2d0ac0345251b24203ca7e54086d6ea8b0dc0e7f79decaf89c32681b502008",
+        false,
+    )
+    check(
+        "signed",
+        "3aa4d1ee9f767c5e9350f9a8f4dbe13d7d14b06124b4ffde957e7a8d377ff4bc",
+        "",
+        "01007be88f8eb4e2f3b56ede544da4577d1b4dd615b6d15882c8fb5cedff37b0",
+        "e4b74739834feb8d5b4db7d5c2d46875b86c32f0eaa838558b9900e0b0a6ce08",
+        true,
+    )
+    check(
+        "A has a small order",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "8f",
+        "1708a7cabef9f9a9cd19e8a7d9f34a5f0cbb8550dac771861a2fc77254a6c9c9",
+        "fc93aed830449fab8723b52ef21c11f6cf94f506d067195a5bddb6d8b62b0405",
+        false,
+    )
+    check(
+        "A has a part of order 8",
+        "01720b6c4045fa51a0a9bd5696637aec1b87316a295579d274f16118ae690898",
+        "18",
+        "3d25be11a45c057656d4b8190ecc2608c5f46931879e8e063bbedad0c393889f",
+        "031123519fda286ffe0dbd5e94beb1c512b18df95cda8bdcd42a537faaedbc0f",
+        true,
+    )
+    check(
+        "A and R have one",
+        "7a6fa81dd160ba2bafc7f1425d4fc1aa3f234cc033461d57fd095462984ab282",
+        "",
+        "8f914a8a60e2a8a2885e3487db5462397c14df0a3d54a9de1926f349dbcb6700",
+        "a704fcf26cb64f510ff844ec98347607b81af3ea15651013dfbaa246c1cb8d0e",
+        false,
+    )
+    check(
+        "A has a small order",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "ea7870ae60fc6af9beb379ec34636740b99a986310bdb84aefc272f29dd41ad1",
+        "1e525835857e7d82a8000ceebeb79fcdaad4c93fe5bfdf47ca76d067f5d66bc4",
+        "fe877176c175166d6f17a7fa970b09ad4e08dfe0fba2931ec411bcafde02f90b",
+        false,
+    )
+    check(
+        "signed",
+        "7fc7cd37569dfecb990907156fc76804a1ef66dec0cba15d92dd9f8d0026b9a0",
+        "51",
+        "947199607e082508cf86e81359f899a5a4695f975e92279c465aec09c0a64514",
+        "0346450d1e55a0ffb575ed13b43696bb7770a0fd74f0117a500ebbb90704c606",
+        true,
+    )
+    check(
+        "signed",
+        "72463a41ad905f05a9db3d817a61e4b6d0dcac7c10257334018f51d69a0d5434",
+        "4ecb9eb7533c46efefa6948a48610aaf0dce0d8e72839865d7139fe300ff4541",
+        "36b6704bb1b0a2faab922480c8dbf9ede9f06b58b87341bd207aa35d1e5cdd8c",
+        "9722eb3f440d9bce069fc986a7bf0baa0cd74fe710a5ff614181ce950123d40e",
+        true,
+    )
+    check(
+        "A and R have one",
+        "99efbee6dcc9da0a6eeee7d2bd57d66e9d46dcd8f399ad9ae62b2fb251c7500c",
+        "",
+        "7e3ebfd44f88fcc4a475397096e11336ae15c8980f6ed1175320968f1d7ea2c2",
+        "47e3069b1997a12683d1f0442405c3370e5d0f6140083f646802b56a4d8ad80a",
+        false,
+    )
+    check(
+        "A has a small order",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "",
+        "17762871d89fd2bca7caeb73f465e283865b7766ef5e598679d3275934b2446d",
+        "7422bf2b86b1d3b8880d258449268e07b2c7fb2d365b8e500739028a82c1a104",
+        true,
+    )
+    check(
+        "A has a part of order 8",
+        "a883ea844290e66615a93ffd652c3f027ab03510da58b4513f7fcba3ec7a0914",
+        "82b0171e125c09594f08717987f5d4e86b0aae7f7cd5f51e10573b8e12abd984",
+        "597dc851788535485e4bbbda99bcf04df4c302e4f0e84f3d0b1d67fbd6a8a9ba",
+        "d90297db766290a70e09ab5693c9950b0682e01ca194cde667ebb9014559b00c",
+        true,
+    )
+    check(
+        "S is S + L",
+        "84c76559dd39790f504dc86f0462305915e9af78cca0870f0ab56e0dc0a47ca0",
+        "d046de39166e182b24553353fba6be6e580c9b818772c38f9f1eeb549d0c9c52",
+        "a6478a4e207af333c76bc38e51a69d76b1bb1d134a85a016eb59533f85001f1b",
+        "6917d3cd27ad14930f3a880032f5ee4fe8a353c094b60827e008a6fcbb7a611a",
+        false,
+    )
+    check(
+        "S is random",
+        "2a52cdebfa619b8606ee1cc9ea880fca2a47af20e0d3b6b3e64086b8b7bcd992",
+        "",
+        "f49c55b3d0d7d27b2961c2f65eacbe558af7da8868668a6d790ada9732c62577",
+        "2c764dd7e3aee9aaefb9adc3f09ae18ba4d145843cdfbc352edca76cf9e5440b",
+        false,
+    )
+    check(
+        "R has a changed bit",
+        "fece10b2ba1e7c3dfb85af7eac1c86b54953cde0afb3001ffed66aec256f316b",
+        "d7",
+        "26f73e4ac9fe450841dc0e0caf6f9687e09df7e684e8b2622ff41dafcd99225f",
+        "9de6b84249da64546a3e302510729a2d459be754f6924e73f0d851e4c3e83c02",
+        false,
+    )
+    check(
+        "R has a changed bit",
+        "efd81ab7128c616917705b514746f921ae99e21938be904575e2a64f4471e58c",
+        "3d",
+        "1adc43528dee67e8c15592efc8062c845f95c85caf158b53eae794447dc8d3bf",
+        "bcaf22f301bfd90de50059794410099deb9c90fff31ca86c6a4348e5f8c8e608",
+        false,
+    )
+    check(
+        "A has a part of order 8",
+        "ad4dfa79b77d9c6f1cacb04138b80b37f9b432cc1cca800c0c67306bce0a5426",
+        "",
+        "4f7987eebb3c011d97cafbf731a7859bc92203c12e4c47ca956d0c87b5fadbc5",
+        "3842bfc8a72494813a49f5e1f91b3cd368440648f6a211ac22e5b3c9e4ba0606",
+        false,
+    )
+    check(
+        "A has a part of order 8",
+        "1a64ad637fe3860279e40e571d3d641e3805c53d239002377fc57170fb9002f0",
+        "17a7bca2f600468461026e9513a04b8a60d1ec3c84cbc97e657af9d1fb06a00d",
+        "edde3a11530e1f2057a1b675e13170dc88abb2585a0e87d92668b68e6e08b9fb",
+        "bc12aa35f12544cb130d58abd30fa2828b40bf79e8abee4c650cd9fea5ffac0e",
+        true,
+    )
+    check(
+        "R has one",
+        "73207288e18fb8a172d786d962d917b1ed08d0da97ae8d1c4072c7b0109a5ec9",
+        "",
+        "a58c2b1fa5e67d1d7586cf1b50416efb9a68ee1835ba0d7cf6a35bb53d84a625",
+        "2ef672ba3c6663138daea5b7a75266b49a6120bca1362b090cc07dcf5975ab02",
+        false,
+    )
+    check(
+        "A and R have one",
+        "239dbc6c59933bd27f72ee2abf28497eecd4b212793bfea9e327e29db02f7a8f",
+        "",
+        "52fdc09c2c8fd7c6d3edd179233c929f2a2d613b80117f7921c383c689e6899b",
+        "59f79362afc842a5289083091a65158691a95a6529ed46251da047bf6a4c1d04",
+        true,
+    )
+    check(
+        "A has a small order",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "92",
+        "26aabc35848b8ced4e1358a75276ee88f4eeefecdb3697b6263a7c518a1dc5d0",
+        "680292a2ce634922d01fe6c18952af11008ab70c178a27ab27fff82b0c2f3c0b",
+        true,
+    )
+    check(
+        "A has a small order",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "aa",
+        "b1dec032a491e4746c881a89b945ec6090b0ff44758d2a45de1a8951fde3b0e7",
+        "78d0efa3fecf544fd8767893a651ab1cc7ed5b5fb24d86371e8a332ea7b64d03",
+        true,
+    )
+    check(
+        "A and R have one",
+        "febeedc425e57921227fc428b2b1df0272693d56699ab2564fda70568d9ed89c",
+        "8c622ff2cd41da0bd09fa79cbba3e21c5032bc6aae503c341a03ca48b75fa0f1",
+        "719ec315882f33825da8b5f75e10b39438a57a2eb338772d84bad7c69eb4b393",
+        "04df511b589236305dc0cc5c5a636ecbcea8595ae488e6155c2b5b3cfc3d700e",
+        true,
+    )
+    check(
+        "A and R have one",
+        "2ca44179d9602acf572e26387bae43093a941cc1c889c7263556adf095a2bbea",
+        "",
+        "91c07c12cbd6cc509494c5ee447d5ba7201112d9cb9894579800044f17a22345",
+        "13e0788db0a062601dec29d0b01782a94a387f7841c4cbaebc781c07fc173c0a",
+        true,
+    )
+    check(
+        "R: y = p",
+        "50e023b260e329b8752e63431e97a7e9380086832ebf92dc395137f755c53b70",
+        "78",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "5e91b19fc26934bbfb4378ef15d24e93ce1cf7ceb5d08009ad12557c946b3f04",
+        false,
+    )
+    check(
+        "A: y = p",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "78",
+        "50e023b260e329b8752e63431e97a7e9380086832ebf92dc395137f755c53b70",
+        "5e91b19fc26934bbfb4378ef15d24e93ce1cf7ceb5d08009ad12557c946b3f04",
+        false,
+    )
+    check(
+        "R: y = p + 1",
+        "50e023b260e329b8752e63431e97a7e9380086832ebf92dc395137f755c53b70",
+        "78",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "232989afbc656fddc04a091fa732133f0689c54e590c5bb6224adfcbf4b49a01",
+        false,
+    )
+    check(
+        "A: y = p + 1",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "78",
+        "50e023b260e329b8752e63431e97a7e9380086832ebf92dc395137f755c53b70",
+        "232989afbc656fddc04a091fa732133f0689c54e590c5bb6224adfcbf4b49a01",
+        false,
+    )
+    check(
+        "R: y = 2^255 - 1",
+        "50e023b260e329b8752e63431e97a7e9380086832ebf92dc395137f755c53b70",
+        "78",
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "2f845e1d2763169226fa093d5574e898bbf475e715fc11fe9ab3f117100c920c",
+        false,
+    )
+    check(
+        "A: y = 2^255 - 1",
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "78",
+        "50e023b260e329b8752e63431e97a7e9380086832ebf92dc395137f755c53b70",
+        "2f845e1d2763169226fa093d5574e898bbf475e715fc11fe9ab3f117100c920c",
+        false,
+    )
+    check(
+        "R: x = 0 with the sign bit",
+        "50e023b260e329b8752e63431e97a7e9380086832ebf92dc395137f755c53b70",
+        "78",
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "7f210237a3106a158e8079b7c1cd4dae19a085cb61776549aae86595a2183c0d",
+        false,
+    )
+    check(
+        "A: x = 0 with the sign bit",
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "78",
+        "50e023b260e329b8752e63431e97a7e9380086832ebf92dc395137f755c53b70",
+        "7f210237a3106a158e8079b7c1cd4dae19a085cb61776549aae86595a2183c0d",
+        false,
+    )
+    check(
+        "R: y = -1 with the sign bit",
+        "50e023b260e329b8752e63431e97a7e9380086832ebf92dc395137f755c53b70",
+        "78",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "bb3095a614cec64241a062c6038b1769a8bd64d2b38ddf905546e51607ae4303",
+        false,
+    )
+    check(
+        "A: y = -1 with the sign bit",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "78",
+        "50e023b260e329b8752e63431e97a7e9380086832ebf92dc395137f755c53b70",
+        "bb3095a614cec64241a062c6038b1769a8bd64d2b38ddf905546e51607ae4303",
+        false,
+    )
+}
+
+//> A has a part of order 8 right false
+//> S is random right false
+//> S is S + L right false
+//> R has one right false
+//> signed right true
+//> A has a small order right false
+//> A has a part of order 8 right true
+//> A and R have one right false
+//> A has a small order right false
+//> signed right true
+//> signed right true
+//> A and R have one right false
+//> A has a small order right true
+//> A has a part of order 8 right true
+//> S is S + L right false
+//> S is random right false
+//> R has a changed bit right false
+//> R has a changed bit right false
+//> A has a part of order 8 right false
+//> A has a part of order 8 right true
+//> R has one right false
+//> A and R have one right true
+//> A has a small order right true
+//> A has a small order right true
+//> A and R have one right true
+//> A and R have one right true
+//> R: y = p right false
+//> A: y = p right false
+//> R: y = p + 1 right false
+//> A: y = p + 1 right false
+//> R: y = 2^255 - 1 right false
+//> A: y = 2^255 - 1 right false
+//> R: x = 0 with the sign bit right false
+//> A: x = 0 with the sign bit right false
+//> R: y = -1 with the sign bit right false
+//> A: y = -1 with the sign bit right false

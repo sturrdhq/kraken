@@ -17,7 +17,11 @@
  *   tasks_test turns       tasks that take turns do not keep the watcher busy
  *   tasks_test quiet       nothing runs while all tasks wait
  *   tasks_test order       tasks that have begun go on before new ones start, but nobody waits forever
+ *   tasks_test put_back    when a worker has to sleep, its tasks and the shared ones keep their order
+ *   tasks_test stolen      whatever a worker takes from another one does not wait beside a free processor
+ *   tasks_test news        whoever has got news goes before those that yield, and nobody waits forever
  *   tasks_test reuse       a new task gets the stack of one that has just been woken up
+ *   tasks_test visitors    a server that stops waits only for what belongs to its visitors
  *   tasks_test race        a mistake that ThreadSanitizer has to find
  *   tasks_test leak        a mistake that LeakSanitizer has to find
  *   tasks_test panic WHAT  mistakes that have to end the program with a message
@@ -28,6 +32,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <unwind.h>
 
 /* Counts how often a thread wakes up the watcher. */
 static atomic_int signals;
@@ -984,22 +989,57 @@ static void memory(void) {
     CHECK(kr_tasks_wait(STUCK_MS) && atomic_load(&chains) == 0, "nobody is left");
 }
 
-/* Uses much, gives it back and waits. What it still has on its stack stays as it is. */
-static void shrinks_and_waits(void* args) {
+/* ---- Work on the stack of the worker ---- */
+
+typedef struct Below {
+    unsigned times;
+    uintptr_t at;
+    double half;
+    uintptr_t caller; /* a function on the stack of the task, or 0 */
+    bool found;
+} Below;
+
+static _Unwind_Reason_Code looks_for_caller(struct _Unwind_Context* at, void* args) {
+    Below* b = (Below*)args;
+    if ((uintptr_t)_Unwind_GetRegionStart(at) == b->caller) b->found = true;
+    return _URC_NO_REASON;
+}
+
+static void needs_much(void* args) {
+    Below* b = (Below*)args;
+    /* That is how a crash finds the functions that led to it. */
+    _Unwind_Backtrace(looks_for_caller, b);
+    CHECK(b->found || b->caller == 0, "the way back leads to the stack of the task");
+    b->at = (uintptr_t)__builtin_frame_address(0);
+    CHECK(b->at % 16 == 0, "a stack as the system wants it");
+    CHECK(deep(900) == 901, "about 4 MB of the stack");
+    b->half = (double)b->times / 2.0;
+    b->times++;
+}
+
+/* Lets the worker do what needs much, and waits. Its own stack stays small. */
+static void calls_below(void* args) {
     volatile unsigned mine[1000];
     for (unsigned i = 0; i < 1000; i++) mine[i] = i * *(unsigned*)args;
-    CHECK(deep(900) == 901, "about 4 MB of the stack");
-    kr_task_shrink();
-    for (unsigned i = 0; i < 1000; i++) CHECK(mine[i] == i * *(unsigned*)args, "what it uses is still there");
-    gate_wait();
-    CHECK(deep(900) == 901, "and it can use as much again");
-    kr_task_shrink();
-    for (unsigned i = 0; i < 1000; i++) CHECK(mine[i] == i * *(unsigned*)args, "what it uses is still there");
+    double before = (double)*(unsigned*)args / 3.0;
+    for (unsigned round = 0; round < 3; round++) {
+        Below b = {.times = *(unsigned*)args + round, .caller = (uintptr_t)calls_below};
+        kr_task_call_below(needs_much, &b);
+        CHECK(b.times == *(unsigned*)args + round + 1u, "it ran once");
+        CHECK(b.half == (double)(*(unsigned*)args + round) / 2.0 && before == (double)*(unsigned*)args / 3.0, "numbers");
+        for (unsigned i = 0; i < 1000; i++) CHECK(mine[i] == i * *(unsigned*)args, "what it uses is still there");
+        uintptr_t low = (uintptr_t)kr_task_here()->low;
+        CHECK(b.at < low || b.at >= low + KR_TASK_STACK, "not on the stack of the task");
+        if (round == 1) gate_wait();
+        else kr_task_yield();
+    }
     atomic_fetch_add(&ended, 1);
 }
 
-static void shrinks(void) {
-    kr_task_shrink(); /* does nothing outside of a task */
+static void below(void) {
+    Below b = {.times = 7};
+    kr_task_call_below(needs_much, &b); /* outside of a task, it is a normal call */
+    CHECK(b.times == 8, "it ran once");
     const int n = 100;
 #if defined(__linux__)
     size_t before = memory_now();
@@ -1007,11 +1047,11 @@ static void shrinks(void) {
     for (int round = 0; round < 3; round++) {
         for (int i = 0; i < n; i++) {
             unsigned times = (unsigned)i + 1u;
-            kr_spawn(shrinks_and_waits, &times, sizeof(times));
+            kr_spawn(calls_below, &times, sizeof(times));
         }
         wait_for(&arrived, n);
 #if defined(__linux__)
-        CHECK(SLOW || memory_now() < before + ((size_t)n << 16), "they gave it back, and still run");
+        CHECK(SLOW || memory_now() < before + ((size_t)n << 15) + ((size_t)sysconf(_SC_NPROCESSORS_ONLN) << 23), "tasks stay small");
 #endif
         gate_open();
         all_end(n);
@@ -1398,6 +1438,444 @@ static void order(void) {
     kr_channel_free(back);
 }
 
+/* ---- Others go first ---- */
+
+#define NEWS_ROUNDS 41
+
+static atomic_bool busy_over;
+static atomic_int busy_us; /* so long is one turn */
+static atomic_int yield_turns;
+static atomic_bool yield_counts; /* from now on */
+static atomic_int yield_all;     /* so many tasks have had three turns since then */
+static atomic_int yield_tasks;   /* of so many */
+static atomic_int yield_needed;  /* so many turns there were until all had three */
+static atomic_int hand_turns;
+static atomic_int news_before; /* so many turns there were when the news came */
+static int news_waits[NEWS_ROUNDS];
+
+static void busy_turn(atomic_int* turns) {
+    int64_t until = kr_time_timer_ns() + (int64_t)atomic_load(&busy_us) * 1000;
+    while (kr_time_timer_ns() < until) {}
+    atomic_fetch_add(turns, 1);
+}
+
+static void busy_yields(void* args) {
+    (void)args;
+    for (int n = 0; !atomic_load(&busy_over);) {
+        busy_turn(&yield_turns);
+        if (atomic_load(&yield_counts) && ++n == 3) {
+            int all = atomic_fetch_add(&yield_all, 1) + 1;
+            if (all == atomic_load(&yield_tasks)) atomic_store(&yield_needed, atomic_load(&yield_turns));
+        }
+        kr_task_yield();
+    }
+    atomic_fetch_add(&ended, 1);
+}
+
+/* There is only one worker, so nobody has a turn during this. If the main thread did it, the system could stop it in
+ * the middle, and the others would go on. */
+static void yields_count_now(void* args) {
+    (void)args;
+    atomic_store(&yield_turns, 0);
+    atomic_store(&yield_counts, true);
+    atomic_fetch_add(&ended, 1);
+}
+
+typedef struct Pair {
+    _Atomic(KrWait*) waits[2];
+} Pair;
+
+typedef struct Half {
+    Pair* pair;
+    int me;
+} Half;
+
+/* As if a connection had news for it. */
+static void wake_in_turn(KrWait* w) {
+    KrReady ready = {{NULL, NULL, 0}};
+    kr_wait_wake_with(w, &ready);
+    kr_ready_end(&ready);
+}
+
+/* Two of them wake each other, so one of them always has something to do. */
+static void busy_hands(void* args) {
+    Half h;
+    memcpy(&h, args, sizeof(h));
+    _Atomic(KrWait*)* others = &h.pair->waits[1 - h.me];
+    bool goes = h.me == 0;
+    while (goes && atomic_load(others) == NULL) kr_task_yield();
+    for (;; goes = true) {
+        KrWait* other = NULL;
+        if (goes) {
+            busy_turn(&hand_turns);
+            bool over = atomic_load(&busy_over);
+            other = atomic_exchange(others, NULL);
+            CHECK(kr_wait_win(other, over ? 8 : 7), "nobody else wakes it");
+            if (over) {
+                wake_in_turn(other);
+                break;
+            }
+        }
+        KrWait w;
+        kr_wait_start(&w);
+        atomic_store(&h.pair->waits[h.me], &w);
+        if (goes) wake_in_turn(other);
+        if (kr_wait(&w, KR_TIME_NEVER) != 7) break;
+    }
+    atomic_fetch_add(&ended, 1);
+}
+
+static _Atomic(KrWait*) news_wait;
+
+static void waits_for_news(void* args) {
+    (void)args;
+    for (int i = 0; i < NEWS_ROUNDS; i++) {
+        KrWait w;
+        kr_wait_start(&w);
+        atomic_store(&news_wait, &w);
+        kr_wait(&w, KR_TIME_NEVER);
+        news_waits[i] = atomic_load(&yield_turns) + atomic_load(&hand_turns) - atomic_load(&news_before);
+        atomic_store(&news_before, -1);
+    }
+    atomic_fetch_add(&ended, 1);
+}
+
+static int by_size(const void* a, const void* b) {
+    return *(const int*)a - *(const int*)b;
+}
+
+/* So many tasks that yield, and so many pairs that don't, are busy on one worker. If `middle` isn't NULL, this
+ * thread has news for another task again and again, and `middle` gets how many turns that one waited. */
+static void busy(int yields, int pairs, int us, int* middle) {
+    Pair all[8] = {0};
+    CHECK(pairs <= 8, "room for all pairs");
+    atomic_store(&busy_over, false);
+    atomic_store(&busy_us, us);
+    atomic_store(&yield_counts, false);
+    atomic_store(&yield_all, 0);
+    atomic_store(&yield_tasks, yields);
+    atomic_store(&yield_needed, 0);
+    atomic_store(&yield_turns, 0);
+    atomic_store(&hand_turns, 0);
+    if (middle != NULL) kr_spawn(waits_for_news, NULL, 0);
+    for (int i = 0; i < yields; i++) kr_spawn(busy_yields, NULL, 0);
+    for (int i = 0; i < pairs; i++) {
+        for (int me = 0; me < 2; me++) {
+            Half h = {&all[i], me};
+            kr_spawn(busy_hands, &h, sizeof(h));
+        }
+    }
+    bool from_start = yields > (int)KR_QUEUE_SIZE;
+    if (from_start) {
+        kr_spawn(yields_count_now, NULL, 0);
+    } else {
+        kr_time_sleep_ms(20);
+        atomic_store(&yield_turns, 0);
+        atomic_store(&hand_turns, 0);
+    }
+    if (middle != NULL) {
+        for (int i = 0; i < NEWS_ROUNDS; i++) {
+            KrWait* w;
+            while ((w = atomic_exchange(&news_wait, NULL)) == NULL) kr_time_sleep_ms(1);
+            CHECK(kr_wait_win(w, 7), "nobody else wakes it");
+            atomic_store(&news_before, atomic_load(&yield_turns) + atomic_load(&hand_turns));
+            wake_in_turn(w);
+            while (atomic_load(&news_before) >= 0) kr_time_sleep_ms(1);
+        }
+        qsort(news_waits, NEWS_ROUNDS, sizeof(int), by_size);
+        *middle = news_waits[NEWS_ROUNDS / 2];
+    } else if (from_start) {
+        while (atomic_load(&yield_needed) == 0) kr_time_sleep_ms(1);
+    } else {
+        while (atomic_load(&yield_turns) + atomic_load(&hand_turns) < 20000) kr_time_sleep_ms(1);
+    }
+    int y = atomic_load(from_start ? &yield_needed : &yield_turns);
+    int h = atomic_load(&hand_turns);
+    if (getenv("SHOW") != NULL) {
+        printf("%d that yield, %d pairs: %d and %d turns", yields, pairs, y, h);
+        if (middle != NULL) printf(", news waited for %d, at most %d", *middle, news_waits[NEWS_ROUNDS - 1]);
+        printf("\n");
+    }
+    atomic_store(&busy_over, true);
+    all_end(yields + 2 * pairs + (middle != NULL ? 1 : 0) + (from_start ? 1 : 0));
+    atomic_store(&yield_turns, y);
+    atomic_store(&hand_turns, h);
+}
+
+static void news(void) {
+    one_worker();
+    atomic_store(&kr_tasks.look_helps, false);
+    int middle;
+    /* Whoever has got news is next, before all who let others go first. */
+    busy(64, 0, 100, &middle);
+    CHECK(middle <= 3, "news go before 64 that yield");
+    /* Without a yield, the shared ones are next after every second long turn. */
+    busy(0, 8, 100, &middle);
+    CHECK(middle <= 4, "news don't wait for 16 turns");
+    /* But those that yield still get their turns, and the others at least every second one. */
+    busy(1, 4, 0, NULL);
+    CHECK(atomic_load(&yield_turns) > 20000 / 12, "one that yields gets its turn next to many");
+    CHECK(atomic_load(&hand_turns) > atomic_load(&yield_turns), "it lets the others go first");
+    busy(32, 1, 0, NULL);
+    CHECK(atomic_load(&yield_turns) > 20000 / 4, "many that yield get their turns");
+    CHECK(atomic_load(&hand_turns) > 20000 / 4, "the others get every second one");
+    /* More than the queue of a worker has room for. */
+    const int many = 3 * (int)KR_QUEUE_SIZE;
+    busy(many, 0, 0, NULL);
+    CHECK(atomic_load(&yield_turns) < 120 * many, "each of many that yield gets its turns");
+}
+
+/* ---- What a worker gives back ---- */
+
+#define BACK 32 /* so many are ready on the worker, and after them so many in the shared list */
+
+static _Atomic(KrWait*) back_waits[2 * BACK];
+static int back_order[2 * BACK];
+static atomic_int back_next;
+static atomic_int back_step; /* 1: those on the worker are ready, 2: the others too */
+
+static void wakes_one(int i) {
+    KrWait* w = atomic_load(&back_waits[i]);
+    KrReady ready = {{NULL, NULL, 0}};
+    CHECK(kr_wait_win(w, 7), "nobody else wakes it");
+    kr_wait_wake_with(w, &ready);
+    kr_ready_end(&ready);
+}
+
+static void waits_its_turn(void* args) {
+    int me;
+    memcpy(&me, args, sizeof(me));
+    KrWait w;
+    kr_wait_start(&w);
+    atomic_store(&back_waits[me], &w);
+    atomic_fetch_add(&arrived, 1);
+    kr_wait(&w, KR_TIME_NEVER);
+    back_order[atomic_fetch_add(&back_next, 1)] = me;
+    atomic_fetch_add(&ended, 1);
+}
+
+static void wakes_them_here(void* args) {
+    (void)args;
+    for (int i = 0; i < BACK; i++) wakes_one(i);
+    atomic_store(&back_step, 1);
+    while (atomic_load(&back_step) != 2) sched_yield();
+    atomic_fetch_add(&ended, 1);
+}
+
+static void workers_for(size_t processors) {
+    kr_tasks_lock();
+    kr_tasks.processors = processors;
+    kr_tasks_allow();
+    kr_sys_unlock(&kr_tasks.lock);
+}
+
+/* The same, and the watcher helps nobody. Each `kr_tasks_allow` lets it help again. */
+static void workers_alone(size_t processors) {
+    kr_tasks_lock();
+    kr_tasks.processors = processors;
+    kr_tasks_allow();
+    atomic_store(&kr_tasks.look_helps, false);
+    kr_sys_unlock(&kr_tasks.lock);
+}
+
+static void* changes_room(void* unused) {
+    while (atomic_load(&back_step) != 3) {
+        workers_for(2);
+        kr_time_sleep_ms(1);
+        workers_for(1);
+        kr_time_sleep_ms(1);
+    }
+    return unused;
+}
+
+#define PART 8
+
+/* The first eight are ready on this worker, then eight in the shared list, then eight on this worker again. After that,
+ * the worker has to sleep. */
+static void readies_three_parts(void* args) {
+    KrKind kind;
+    memcpy(&kind, args, sizeof(kind));
+    for (int i = 0; i < 3 * PART; i++) {
+        KrWait* w = atomic_load(&back_waits[i]);
+        while (atomic_load(&w->task->state) != KR_TASK_WAITS) sched_yield();
+        CHECK(kr_wait_win(w, 7), "nobody else wakes it");
+        atomic_store(&w->task->state, KR_TASK_RUNS);
+        kr_task_ready_on(i / PART == 1 ? NULL : kr_worker_here(), w->task, kind);
+    }
+    workers_alone(0);
+    atomic_store(&back_step, 1);
+    atomic_fetch_add(&ended, 1);
+}
+
+static void three_parts(KrKind kind) {
+    workers_alone(1);
+    atomic_store(&back_next, 0);
+    atomic_store(&back_step, 0);
+    for (int i = 0; i < 3 * PART; i++) kr_spawn(waits_its_turn, &i, sizeof(i));
+    wait_for(&arrived, 3 * PART);
+    atomic_store(&arrived, 0);
+    kr_spawn(readies_three_parts, &kind, sizeof(kind));
+    while (atomic_load(&back_step) != 1 || atomic_load(&kr_tasks.awake) > 0) kr_time_sleep_ms(1);
+    CHECK(atomic_load(&back_next) == 0, "nobody has had a turn yet");
+    workers_alone(1);
+    kr_tasks_look();
+    all_end(3 * PART + 1);
+    int wrong = 0;
+    for (int i = 0; i < 3 * PART; i++) {
+        for (int k = i + 1; k < 3 * PART; k++) wrong += back_order[i] / PART > back_order[k] / PART;
+    }
+    if (getenv("SHOW") != NULL) printf("three parts: %d of %d wrong\n", wrong, 3 * PART * PART);
+    /* Now and then a worker takes from the shared list although it has tasks of its own. */
+    CHECK(wrong < PART * PART / 2, "whoever was ready first goes first, on the worker and in the shared list");
+}
+
+#define EACH_TURNS 20
+
+typedef struct Each {
+    int me;
+    KrKind kind; /* it is always ready again at once, in this queue */
+} Each;
+
+static atomic_int each_turns;
+static atomic_int each_longest;
+
+static void sleeps_each_turn(void* args) {
+    Each e;
+    memcpy(&e, args, sizeof(e));
+    waits_its_turn(&e.me);
+    for (int i = 0, last = 0; i < EACH_TURNS; i++) {
+        int now = atomic_fetch_add(&each_turns, 1);
+        if (i > 0 && now - last > atomic_load(&each_longest)) atomic_store(&each_longest, now - last);
+        last = now;
+        workers_alone(0); /* so its worker has to sleep after this turn */
+        if (i == EACH_TURNS - 1) break;
+        if (e.kind == KR_YIELDED) {
+            kr_task_yield();
+            continue;
+        }
+        KrWait w;
+        kr_wait_start(&w);
+        CHECK(kr_wait_win(&w, 7), "nobody else wakes it");
+        if (e.kind == KR_FIRST) kr_wait_wake(&w);
+        else wake_in_turn(&w);
+        kr_wait(&w, KR_TIME_NEVER);
+    }
+}
+
+/* So many tasks are always ready, and the only worker has to sleep after each turn. */
+static void after_each_turn(int tasks, KrKind kind) {
+    workers_alone(1);
+    atomic_store(&back_next, 0);
+    atomic_store(&each_turns, 0);
+    atomic_store(&each_longest, 0);
+    for (int i = 0; i < tasks; i++) {
+        Each e = {i, kind};
+        kr_spawn(sleeps_each_turn, &e, sizeof(e));
+    }
+    wait_for(&arrived, tasks);
+    atomic_store(&arrived, 0);
+    while (atomic_load(&kr_tasks.awake) > 0) kr_time_sleep_ms(1);
+    workers_alone(0);
+    for (int i = 0; i < tasks; i++) wakes_one(i);
+    for (int turn = 0; turn < tasks * EACH_TURNS; turn++) {
+        workers_alone(1);
+        kr_tasks_look();
+        while (atomic_load(&each_turns) == turn || atomic_load(&kr_tasks.awake) > 0) sched_yield();
+    }
+    all_end(tasks);
+    workers_alone(1);
+    int longest = atomic_load(&each_longest);
+    if (getenv("SHOW") != NULL) printf("%d tasks, kind %d: one waited for %d turns\n", tasks, (int)kind, longest);
+    CHECK(longest <= tasks, "everybody has a turn before the first one has another");
+}
+
+/* A worker that has to sleep gives its tasks to the others. They were ready first, so they also go first. */
+static void put_back(void) {
+    workers_alone(1);
+    for (int round = 0; round < 20; round++) {
+        atomic_store(&back_next, 0);
+        atomic_store(&back_step, 0);
+        for (int i = 0; i < 2 * BACK; i++) kr_spawn(waits_its_turn, &i, sizeof(i));
+        wait_for(&arrived, 2 * BACK);
+        atomic_store(&arrived, 0);
+        kr_spawn(wakes_them_here, NULL, 0);
+        while (atomic_load(&back_step) != 1) kr_time_sleep_ms(1);
+        workers_alone(0); /* so this worker has to sleep after its task */
+        for (int i = BACK; i < 2 * BACK; i++) wakes_one(i);
+        atomic_store(&back_step, 2);
+        while (atomic_load(&kr_tasks.awake) > 0) kr_time_sleep_ms(1);
+        CHECK(atomic_load(&back_next) == 0, "nobody has had a turn yet");
+        workers_alone(1);
+        kr_tasks_look();
+        all_end(2 * BACK + 1);
+        int wrong = 0;
+        for (int i = 0, late = 0; i < 2 * BACK; i++) {
+            if (back_order[i] >= BACK) late++;
+            else wrong += late;
+        }
+        if (getenv("SHOW") != NULL) printf("%d of %d pairs are in the wrong order\n", wrong, BACK * BACK);
+        /* Now and then a worker takes from the shared list although it has tasks of its own. */
+        CHECK(wrong < BACK * BACK / 2, "those that were ready first go first");
+    }
+    const KrKind kinds[] = {KR_FIRST, KR_IN_TURN, KR_YIELDED};
+    for (int round = 0; round < 10; round++) three_parts(KR_NEW);
+    for (int i = 0; i < 3; i++) {
+        for (int round = 0; round < 10; round++) three_parts(kinds[i]);
+        for (int tasks = 2; tasks <= 10; tasks++) after_each_turn(tasks, kinds[i]);
+    }
+    /* A second worker wakes up and has to sleep again all the time, with tasks that are always ready. Those in
+     * the shared list still get their turns. */
+    pthread_t changes;
+    CHECK(pthread_create(&changes, NULL, changes_room, NULL) == 0, "start a thread");
+    int middle;
+    busy(0, 8, 20, &middle);
+    atomic_store(&back_step, 3);
+    pthread_join(changes, NULL);
+    CHECK(middle <= 64, "nobody waits forever at the end of the list");
+}
+
+/* ---- What a worker takes from another one ---- */
+
+static KrWorker lends; /* nobody else knows it, so for the others its tasks are in no queue */
+
+/* Three tasks are ready there when all other workers have gone to sleep. This one takes two of them. Its own task
+ * does not end before one of the two has run. */
+static void takes_two(void* args) {
+    KrKind kind;
+    memcpy(&kind, args, sizeof(kind));
+    KrWorker* w = kr_worker_here();
+    for (int i = 0; i < 3; i++) {
+        KrWait* wait = atomic_load(&back_waits[i]);
+        while (atomic_load(&wait->task->state) != KR_TASK_WAITS) sched_yield();
+        CHECK(kr_wait_win(wait, 7), "nobody else wakes it");
+        atomic_store(&wait->task->state, KR_TASK_RUNS);
+        CHECK(kr_queue_push(&lends.ready[kind], wait->task), "there is room");
+    }
+    while (atomic_load(&kr_tasks.awake) > 1) sched_yield();
+    KrTask* t = kr_worker_steal(w, &lends, kind);
+    CHECK(t != NULL && kr_queue_len(&lends.ready[kind]) == 1, "it takes half of them");
+    /* Not longer: after KR_TASKS_IDLE_MS a worker that sleeps ends, and then somebody looks anyway. */
+    int64_t end = kr_time_timer_ns() + (int64_t)KR_TASKS_IDLE_MS / 2 * 1000000;
+    while (atomic_load(&ended) == 0 && kr_time_timer_ns() < end) sched_yield();
+    CHECK(atomic_load(&ended) == 1, "another worker wakes up for the second one");
+    kr_task_ready_on(w, t, kind);
+    kr_task_ready_on(w, kr_queue_pop(&lends.ready[kind]), kind);
+    atomic_fetch_add(&ended, 1);
+}
+
+static void stolen(void) {
+    workers_for(2);
+    const KrKind kinds[] = {KR_FIRST, KR_IN_TURN, KR_YIELDED};
+    for (int round = 0; round < 60; round++) {
+        atomic_store(&back_next, 0);
+        for (int i = 0; i < 3; i++) kr_spawn(waits_its_turn, &i, sizeof(i));
+        wait_for(&arrived, 3);
+        atomic_store(&arrived, 0);
+        kr_spawn(takes_two, &kinds[round % 3], sizeof(kinds[0]));
+        all_end(4);
+    }
+}
+
 /* ---- Mistakes ---- */
 
 static int raced;
@@ -1465,6 +1943,87 @@ static void panics(const char* what) {
     kr_tasks_wait(-1);
 }
 
+/* ---- visitors ---- */
+
+/* A task that serves visitors, and all that comes from it, belong together. */
+static atomic_int served;
+static atomic_bool may_end;
+
+static void served_ends(void* args) {
+    (void)args;
+    kr_task_sleep_ms(20);
+    CHECK(kr_serves_here(), "it belongs to them");
+    atomic_fetch_add(&served, 1);
+}
+
+static void served_thread(void* args) {
+    CHECK(kr_serves_here(), "a thread belongs to them too");
+    kr_spawn(served_ends, NULL, 0);
+    served_ends(args);
+}
+
+static void served_task(void* args) {
+    int depth;
+    memcpy(&depth, args, sizeof(depth));
+    CHECK(kr_serves_here(), "it belongs to them");
+    if (depth > 0) {
+        depth--;
+        kr_spawn(served_task, &depth, sizeof(depth));
+    } else {
+        kr_spawn_os(served_thread, NULL, 0);
+    }
+    served_ends(NULL);
+}
+
+static void serves(void* args) {
+    CHECK(!kr_serves_here(), "not yet");
+    kr_task_serves();
+    kr_task_serves(); /* once more changes nothing */
+    CHECK(kr_serves_here(), "now it does");
+    kr_spawn(served_task, args, sizeof(int));
+}
+
+static void never_ends(void* args) {
+    (void)args;
+    CHECK(!kr_serves_here(), "it belongs to `main`");
+    while (!atomic_load(&may_end)) kr_task_sleep_ms(1);
+}
+
+static void serves_soon(void* args) {
+    int spins;
+    memcpy(&spins, args, sizeof(spins));
+    for (volatile int i = 0; i < spins; i++) {}
+    kr_task_serves();
+    for (volatile int i = 0; i < 200; i++) {}
+    atomic_fetch_add(&served, 1);
+}
+
+static void visitors(void) {
+    CHECK(!kr_serves_here(), "`main` doesn't");
+    CHECK(kr_tasks_wait_for(true, 0), "there are none");
+    kr_spawn(never_ends, NULL, 0);
+    kr_spawn_os(never_ends, NULL, 0);
+    for (int round = 1; round <= 3; round++) {
+        int depth = 3;
+        kr_spawn(serves, &depth, sizeof(depth));
+        /* It counts in `left` until it says so itself. */
+        while (atomic_load(&served) < 6 * (round - 1) + 1) kr_task_sleep_ms(1);
+        CHECK(kr_tasks_wait_for(true, STUCK_MS), "all that belong to them end");
+        CHECK(atomic_load(&served) == 6 * round, "it has waited for all of them");
+        CHECK(!kr_tasks_wait(0), "the others go on");
+    }
+    atomic_store(&may_end, true);
+    CHECK(kr_tasks_wait(STUCK_MS), "now all of them end");
+    /* A task moves from one counter to the other. Whoever waits for all never sees both empty in between. */
+    for (int i = 0; i < 20000; i++) {
+        atomic_store(&served, 0);
+        const int spins = i % 400;
+        kr_spawn(serves_soon, &spins, sizeof(spins));
+        while (!kr_tasks_wait(0)) {}
+        CHECK(atomic_load(&served) == 1, "it has waited");
+    }
+}
+
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
     /* "net_storm" is "storm", while one of the threads waits for connections. */
@@ -1496,8 +2055,8 @@ int main(int argc, char** argv) {
         own_threads();
     } else if (strcmp(mode, "memory") == 0) {
         memory();
-    } else if (strcmp(mode, "shrinks") == 0) {
-        shrinks();
+    } else if (strcmp(mode, "below") == 0) {
+        below();
     } else if (strcmp(mode, "parked") == 0) {
         parked();
     } else if (strcmp(mode, "running") == 0) {
@@ -1508,8 +2067,16 @@ int main(int argc, char** argv) {
         quiet();
     } else if (strcmp(mode, "order") == 0) {
         order();
+    } else if (strcmp(mode, "put_back") == 0) {
+        put_back();
+    } else if (strcmp(mode, "stolen") == 0) {
+        stolen();
+    } else if (strcmp(mode, "news") == 0) {
+        news();
     } else if (strcmp(mode, "reuse") == 0) {
         reuse();
+    } else if (strcmp(mode, "visitors") == 0) {
+        visitors();
     } else if (strcmp(mode, "race") == 0) {
         for (int i = 0; i < 2; i++) kr_spawn(races, NULL, 0);
         kr_tasks_wait(-1);

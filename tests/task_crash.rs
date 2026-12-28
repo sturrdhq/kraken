@@ -282,6 +282,16 @@ impl TempDir {
         Self(dir)
     }
 
+    fn c_code(&self, src: &str) -> String {
+        fs::write(self.0.join("main.kr"), src).expect("a new file");
+        let out = Command::new(env!("CARGO_BIN_EXE_kraken"))
+            .args(["emit-c", "main.kr"])
+            .current_dir(&self.0)
+            .output()
+            .expect("kraken runs");
+        String::from_utf8(out.stdout).expect("UTF-8")
+    }
+
     /// Builds `src` and runs it. Gives the exit code, if it wasn't stopped, and what it wrote.
     fn run(&self, src: &str, mode: &str) -> (Option<i32>, String, String) {
         fs::write(self.0.join("main.kr"), src).expect("a new file");
@@ -521,6 +531,93 @@ c!?
     for mode in ["--debug", "--release"] {
         let (code, out, err) = TempDir::new("enums").run(&src, mode);
         assert_eq!((code, out.as_str()), (Some(0), wanted), "{mode}\n{err}");
+    }
+}
+
+/// After a crash, values close in the same order in a function with few and with many of them. In each function here a
+/// list changes in place, and a value behind it still reads that list in its `close`, or shows in which order they close.
+#[test]
+fn what_a_close_reads_is_still_there_with_many_values() {
+    let start = r#"import { Shared, catch_panic, shared } from "std/sync"
+
+struct Note {
+    name: str
+    pub auto fn close(self) { print("closed", self.name) }
+}
+
+struct Last {
+    of: &[str]
+    pub auto fn close(self) { print("last", self.of) }
+}
+
+struct Text {
+    of: &str
+    pub auto fn close(self) { print("last", [self.of]) }
+}
+
+struct Quiet {
+    n: int
+    pub auto fn close(self) {}
+}
+
+enum Way { One(Last), Two(int, Last), No }
+
+struct Pack[T] { n: int, what: T }
+
+fn note(name: &str) -> Note { return Note(name: f"{name}") }
+
+fn check(n: int) { assert(n != 0, "stop") }
+"#;
+    let reads = [
+        ("itself", "let last = Last(of: &words)"),
+        ("in_enum", "let last = Way.Two(1, Last(of: &words))"),
+        ("in_optional", "let last: Last? = Last(of: &words)"),
+        ("in_list", "let last = [Last(of: &words)]"),
+        ("in_array", "let last: [Last; 1] = [Last(of: &words)]"),
+        ("in_map", "let last = [1: Last(of: &words)]"),
+        ("in_generic", "let last = Pack(n: 1, what: [Pack(n: 2, what: Way.One(Last(of: &words)))])"),
+        ("in_text", "let mut text = str(\"first\"); text.push_str(&f\" word {n}\"); let last = Text(of: &text)"),
+        (
+            "between",
+            "let quiet = Quiet(n: n); let mut more: [str] = []; more.push(f\"first word {n}\"); let last = Last(of: &more)",
+        ),
+        ("in_a_loop", "for _ in 0..1 { let last = Last(of: &words); check(n - 1); print(last.of) }"),
+    ];
+    // What the list holds closes something itself.
+    let holds = [
+        ("closures", "[fn(int) -> int]", "|x| x + inside.name.len() as int"),
+        ("handles", "[Shared[Note]]", "shared(inside)"),
+        ("notes", "[Note]", "inside"),
+    ];
+    let program = |many: usize| {
+        let values: String = (0..many).map(|i| format!("    let a{i} = [{i}, n]\n")).collect();
+        let used: String = (0..many).map(|i| format!("    print(a{i}.len())\n")).collect();
+        let mut src = start.to_string();
+        for (name, last) in reads {
+            src += &format!(
+                "fn {name}(n: int) {{\n{values}    let mut words: [str] = []\n    words.push(f\"first word {{n}}\")\n    \
+                 {last}\n    check(n - 1)\n{used}}}\n"
+            );
+        }
+        for (name, ty, item) in holds {
+            src += &format!(
+                "fn {name}(n: int) {{\n{values}    let first = note(\"first\")\n    let mut all: {ty} = []\n    \
+                 let inside = note(\"inside\")\n    all.push({item})\n    let end = note(\"end\")\n    check(n - 1)\n{used}    \
+                 print(all.len(), first.name, end.name)\n}}\n"
+            );
+        }
+        let names = reads.iter().map(|(name, _)| name).chain(holds.iter().map(|(name, ..)| name));
+        let calls: String = names.map(|name| format!("    print(\"{name}\", catch_panic(|| {name}(1)))\n")).collect();
+        format!("{src}fn main() {{\n{calls}}}\n")
+    };
+    let read = reads.map(|(name, _)| format!("last [\"first word 1\"]\n{name} false\n")).concat();
+    let held = holds.map(|(name, ..)| format!("closed end\nclosed inside\nclosed first\n{name} false\n")).concat();
+    for mode in ["--debug", "--release"] {
+        for many in [1, 24] {
+            let (code, out, err) = TempDir::new("late").run(&program(many), mode);
+            assert_eq!(code, Some(1), "{mode} {many}\n{out}{err}");
+            assert_eq!(out, format!("{read}{held}"), "{mode} {many}");
+        }
     }
 }
 
@@ -971,6 +1068,64 @@ fn main() {{
     }
 }
 
+/// Each of these loops is a function of its own in C, and so is what is left of the function around them. All three have
+/// many values, and a list that changes in place between them.
+#[test]
+fn many_values_in_two_loops_and_around_them() {
+    let many = |kind: &str| -> String {
+        let note = |i: usize| format!("let {kind}{i} = note(\"{kind}{i}\")\n");
+        let list = format!("let mut {kind}s: [int] = []\n{kind}s.push(n)\n");
+        (0..10).map(note).chain([list]).chain((10..20).map(note)).collect()
+    };
+    let lengths = |kind: &str| -> String { (0..20).map(|i| format!("{kind}{i}.name.len() as int + ")).collect() };
+    let src = format!(
+        r#"{START}
+fn check(n: int) {{ assert(n != 2, "two") }}
+
+fn go(n: int, m: int) {{
+    let mut xs: [int] = []
+    for i in 0..3 {{ xs.push(i) }}
+    {}
+    let mut sum = 0
+    for x in xs {{
+        {}
+        check(x + n)
+        sum += x + {} bs.len() as int
+    }}
+    for x in xs {{
+        {}
+        check(x + m)
+        sum += x + {} cs.len() as int
+    }}
+    print("sum", sum + {} aas.len() as int)
+}}
+
+fn main() {{
+    print(sync.catch_panic(|| go(0, 3)))
+    print(sync.catch_panic(|| go(3, 0)))
+    print(sync.catch_panic(|| go(3, 3)))
+}}
+"#,
+        many("aa"),
+        many("b"),
+        lengths("b"),
+        many("c"),
+        lengths("c"),
+        lengths("aa"),
+    );
+    let closed = |kind: &str| -> String { (0..20).rev().map(|i| format!("closed {kind}{i}\n")).collect() };
+    let (a, b, c) = (closed("aa"), closed("b").repeat(3), closed("c").repeat(3));
+    // 10 names with one digit and 10 with two: 50 letters in a round of a loop, and 70 around them.
+    let sum = 6 * (50 + 1) + 2 * 3 + 70 + 1;
+    let dir = TempDir::new("loops");
+    assert_eq!(dir.c_code(&src).matches(" kr_own;").count(), 3);
+    for mode in ["--debug", "--release"] {
+        let (code, out, err) = dir.run(&src, mode);
+        assert_eq!(code, Some(1), "{mode}\n{out}{err}");
+        assert_eq!(out, format!("{b}{a}false\n{b}{c}{a}false\n{b}{c}sum {sum}\n{a}true\n"), "{mode}");
+    }
+}
+
 #[test]
 fn a_crash_closes_what_a_thread_owns() {
     check_all("--release", "sync.spawn_os1", 0);
@@ -1115,7 +1270,7 @@ fn main() {
     let shared = sync.shared(site)
     let out = sync.channel[str](1)
     for i in 0usize..4 {
-        sync.spawn3(visitor, shared.clone_handle(), out.sender.clone_handle(), i)
+        sync.spawn3(visitor, shared.share(), out.sender.share(), i)
         // The task closes the rest after it sends.
         assert(sync.wait_all(60000))
         print(out.receiver.recv() else str("closed"))
@@ -1247,19 +1402,39 @@ fn main() {
     assert_eq!(out, "closing 1\n2\nclosing 9\n");
 }
 
+/// A loop that writes to a list is faster if the list isn't in the struct for many values. Beside values with a `close`, it
+/// has to close behind the ones that came after it and before the others, as it does without a crash.
+#[test]
+fn a_list_beside_a_close_has_a_guard_of_its_own() {
+    let dir = TempDir::new("beside");
+    let values: String = (0..24).map(|i| format!("    let a{i} = [{i}, n]\n")).collect();
+    let used: String = (0..24).map(|i| format!("    print(a{i}.len())\n")).collect();
+    let (own, list) = ("    let own = note(\"own\")\n", "    let mut all: [int] = []\n    for i in 0..n { all.push(i) }\n");
+    let last = "    let last = note(\"last\")\n    print(last.name)\n";
+    // In C, what is declared first closes last.
+    let list_and_struct = [
+        (format!("{list}{own}"), "LS"),
+        (format!("{own}{list}"), "SL"),
+        (format!("{own}{list}{last}"), "SLS"),
+    ];
+    for (body, order) in list_and_struct {
+        let main = "fn main() { print(sync.catch_panic(|| work(1))) }\n";
+        let src = format!("{START}fn work(n: int) {{\n{values}{body}{used}    print(own.name, all.len())\n}}\n{main}");
+        let c = dir.c_code(&src);
+        let work = c.split("\n}\n").find(|function| function.contains(" kr_own;")).expect("the guard for many values");
+        let guards = work.lines().filter(|line| line.contains("__attribute__((cleanup("));
+        let found: String = guards.map(|line| if line.contains("KrGuard_L_i64 g") { 'L' } else { 'S' }).collect();
+        assert_eq!(found, order, "{body}");
+    }
+}
+
 /// Without `spawn`, nothing in the C code is there for crashes.
 #[test]
 fn a_program_without_tasks_has_no_code_for_it() {
     let dir = TempDir::new("plain");
     let src = format!("{START}fn main() {{\n    let a = note(\"a\")\n    print(item(1))\n}}\n");
     for (src, has) in [(src.clone(), false), (src.replace("print(item(1))", "sync.spawn1(eat, a)"), true)] {
-        fs::write(dir.0.join("main.kr"), src).expect("a new file");
-        let out = Command::new(env!("CARGO_BIN_EXE_kraken"))
-            .args(["emit-c", "main.kr"])
-            .current_dir(&dir.0)
-            .output()
-            .expect("kraken runs");
-        let c = String::from_utf8(out.stdout).expect("UTF-8");
+        let c = dir.c_code(&src);
         assert_eq!(c.contains("cleanup(kr_guard_"), has);
         assert_eq!(c.contains("#define KR_CLEANS_UP 1\n"), has);
     }

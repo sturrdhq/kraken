@@ -337,7 +337,7 @@ KR_UNUSED static bool kr_split_next(KrSplit* it, KrStrView* part) {
 
 /* The same without a `KrSplit`: `*at` is where the next part starts. After the last one it is `KR_NOT_FOUND`. `*part` has to
  * be the part before, except for the first one. */
-KR_UNUSED static inline bool kr_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part) {
+KR_UNUSED KR_INLINE bool kr_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part) {
     size_t from = *at;
     if (from == KR_NOT_FOUND) return false;
     size_t last = from == 0 ? 0 : part->len;

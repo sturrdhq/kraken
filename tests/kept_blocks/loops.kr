@@ -1,0 +1,122 @@
+struct Item { value: int, next: Item? }
+
+fn list(n: int) -> Item? { return n > 0 ? Item(value: n, next: list(n - 1)) : none }
+
+fn sum(at: &(Item?)) -> int {
+    let item = at else { return 0 }
+    return item.value + sum(&item.next)
+}
+
+// The block is there when the loop starts, and it is needed after it.
+fn after(at: Item?, xs: &mut [int]) -> Item? {
+    let mut item = at else { return none }
+    for i in 0..xs.len() { xs[i] = xs[i] * 3 + item.value }
+    item.value += xs[0]
+    return item
+}
+
+// One way needs it, the one with the loop doesn't.
+fn one_way(at: Item?, xs: &mut [int]) -> Item? {
+    let mut item = at else { return none }
+    if item.value % 2 == 0 {
+        for i in 0..xs.len() { xs[i] = xs[i] * 5 + 1 }
+        return none
+    }
+    item.value += 7
+    return item
+}
+
+// The loop on one way, and the block after both.
+fn both(at: Item?, xs: &mut [int]) -> Item? {
+    let mut item = at else { return none }
+    if item.value % 2 == 0 {
+        for i in 0..xs.len() { xs[i] = xs[i] + i as int }
+    } else {
+        item.value *= 2
+    }
+    item.next = both(item.next, xs)
+    return item
+}
+
+// Taken in a loop, with a loop over a list inside it.
+fn inside(at: Item?, xs: &mut [int]) -> Item? {
+    let mut rest = at
+    let mut done: Item? = none
+    while true {
+        let mut item = rest else { break }
+        rest = item.next
+        for i in 0..xs.len() { xs[i] = xs[i] % 1000 + item.value }
+        item.next = done
+        done = item
+    }
+    return done
+}
+
+fn one(at: Item?, xs: &mut [int], ys: &[int], go: bool) -> Item? {
+    let mut item = at else { return none }
+    if go {
+        for y in ys { xs[0] += y }
+        return none
+    }
+    item.value += 7
+    return item
+}
+
+fn two(at: Item?, xs: &mut [int], n: usize, go: bool) -> Item? {
+    let mut item = at else { return none }
+    if go {
+        for i in 0..n { xs[i] = xs[i] * 5 + 1 }
+        return none
+    }
+    item.value += 7
+    return item
+}
+
+fn three(at: Item?, xs: &mut [int], n: usize) -> Item? {
+    let mut item = at else { return none }
+    let mut i: usize = 0
+    if item.value == 3 {
+        while i < n {
+            xs[i] = xs[i] * 5 + 1
+            i += 1
+        }
+        return none
+    }
+    item.value += 7
+    return item
+}
+
+fn four(at: Item?, xs: &mut [int], n: usize) -> Item? {
+    let mut item = at else { return none }
+    let mut i: usize = 0
+    if item.value != 3 {
+        item.value += 7
+        return item
+    }
+    while i < n {
+        xs[i] = xs[i] * 5 + 1
+        i += 1
+    }
+    return none
+}
+
+fn main() {
+    let mut xs = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let mut all = list(12)
+    for n in 0..5 {
+        all = inside(both(after(all, &mut xs), &mut xs), &mut xs)
+        print(sum(&all), xs)
+        all = one_way(all, &mut xs)
+        print(sum(&all), xs)
+        if all == none { all = list(5 + n as int) }
+    }
+    let ys = [4, 5, 6]
+    for n in 0..4 {
+        print(
+            one(list(3), &mut xs, &ys, n % 2 == 0) == none,
+            two(list(3), &mut xs, 9, n % 2 == 0) == none,
+        )
+        print(three(list(3 + n % 2), &mut xs, 9) == none, four(list(3 + n % 2), &mut xs, 9) == none)
+    }
+    print(xs)
+}

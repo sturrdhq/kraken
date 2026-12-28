@@ -161,7 +161,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Connection.peer_ip`](std-http.md#connectionpeer_ip) | `std/http` · The address of the other side, such as `127.0.0.1`. |
 | [`Connection.peer_port`](std-http.md#connectionpeer_port) | `std/http` · The port of the other side. |
 | [`Connection.read`](std-http.md#connectionread) | `std/http` · Adds the next bytes to the end of `buf`, at most `max`, and returns how many. |
-| [`Connection.share`](std-http.md#connectionshare) | `std/http` · Returns another handle for the same connection, so that one task can read while others write. |
+| [`Connection.share`](std-http.md#connectionshare) | `std/http` · Returns another handle for the same connection that can do the same as this one, also read. |
 | [`Connection.shutdown`](std-http.md#connectionshutdown) | `std/http` · Ends the connection at once for all handles and in both directions, such as for somebody who is too slow. |
 | [`Connection.shutdown_write`](std-http.md#connectionshutdown_write) | `std/http` · Says that no more will be written. |
 | [`Connection.wait`](std-http.md#connectionwait) | `std/http` · Waits up to `timeout_ms` (negative for no limit) until there is something to read, and returns why it ended. |
@@ -169,6 +169,19 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Connection.write_parts`](std-http.md#connectionwrite_parts) | `std/http` · Writes `first` and then `rest`. |
 | [`Connection.write_some`](std-http.md#connectionwrite_some) | `std/http` · Writes as much of both as there is room for, and never waits. |
 | [`Connection.write_str`](std-http.md#connectionwrite_str) | `std/http` · Writes all of `text` within `timeout_ms`. |
+| [`Connection.writer`](std-http.md#connectionwriter) | `std/http` · Returns a handle for the same connection that can only write, for all tasks that send something while this one reads. |
+| [`ConnectionWriter`](std-http.md#connectionwriter-1) | `std/http` · A handle of a `Connection` that can only write, from `Connection.writer`. |
+| [`ConnectionWriter.close_now`](std-http.md#connectionwriterclose_now) | `std/http` · Gives back this handle now. |
+| [`ConnectionWriter.park_writing_with`](std-http.md#connectionwriterpark_writing_with) | `std/http` · Lets this handle wait without a task until there is room to write. |
+| [`ConnectionWriter.peer_ip`](std-http.md#connectionwriterpeer_ip) | `std/http` · See `Connection.peer_ip`. |
+| [`ConnectionWriter.peer_port`](std-http.md#connectionwriterpeer_port) | `std/http` · The port of the other side. |
+| [`ConnectionWriter.share`](std-http.md#connectionwritershare) | `std/http` · Returns one more handle that can only write. |
+| [`ConnectionWriter.shutdown`](std-http.md#connectionwritershutdown) | `std/http` · Ends the connection at once for all handles, also for the one that reads. |
+| [`ConnectionWriter.shutdown_write`](std-http.md#connectionwritershutdown_write) | `std/http` · Says that no more will be written, by none of the handles. |
+| [`ConnectionWriter.write_all`](std-http.md#connectionwriterwrite_all) | `std/http` · Writes all of `data` within `timeout_ms` (negative for no limit). |
+| [`ConnectionWriter.write_parts`](std-http.md#connectionwriterwrite_parts) | `std/http` · Writes `first` and then `rest`. |
+| [`ConnectionWriter.write_some`](std-http.md#connectionwriterwrite_some) | `std/http` · Writes as much of both as there is room for, and never waits. |
+| [`ConnectionWriter.write_str`](std-http.md#connectionwriterwrite_str) | `std/http` · Writes all of `text` within `timeout_ms`. |
 | [`const`](ref-variables.md#const) | A constant is a value that the compiler works out while it builds the program. |
 | [`constant_time_eq`](std-crypto.md#constant_time_eq) | `std/crypto` · Compares two byte slices in constant time with respect to their contents. |
 | [`constant_time_eq`](std-hash.md#constant_time_eq) | `std/hash` · Returns whether the bytes are the same. |
@@ -184,6 +197,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`cosh`](std-math.md#cosh) | `std/math` · Computes the hyperbolic cosine of `x`. |
 | [`.count`](ref-lists.md#count) | How many items f says yes to. |
 | [`cpu_count`](std-os.md#cpu_count) | `std/os` · Returns the number of CPU cores available to this process (at least 1), respecting Linux CPU affinity and cgroup CPU limits (rounded down). |
+| [`create`](std-fs.md#create) | `std/fs` · Creates the file at `path` for writing, and keeps it open. |
 | [`cwd`](std-os.md#cwd) | `std/os` · Returns the current working directory as an absolute path. |
 
 ## D
@@ -295,9 +309,13 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`fails`](ref-errors.md#syntax) |  |
 | [`false`](ref-bool-and-char.md#bool) | The two values are true and false. |
 | [`Field`](std-json.md#field) | `std/json` · What is different about a field in JSON. |
-| [`File`](std-fs.md#file) | `std/fs` · A file that is open for reading. |
+| [`File`](std-fs.md#file) | `std/fs` · An open file, from `open` (for reading), `create` (for writing) or `open_append` (for both). |
 | [`File.close`](std-fs.md#fileclose) | `std/fs` · Closes the file (also runs automatically at end of scope). |
 | [`File.read`](std-fs.md#fileread) | `std/fs` · Adds the next bytes of the file to the end of `buf`, at most `max`, and returns how many. |
+| [`File.sync`](std-fs.md#filesync) | `std/fs` · Waits until everything that was written to the file is on the disk. |
+| [`File.truncate`](std-fs.md#filetruncate) | `std/fs` · Cuts off the end, so that the file has `size` bytes. |
+| [`File.write_all`](std-fs.md#filewrite_all) | `std/fs` · Writes all bytes of `data` to the end of the file. |
+| [`File.write_str`](std-fs.md#filewrite_str) | `std/fs` · Writes all bytes of `text` to the end of the file. |
 | [`FileInfo`](std-fs.md#fileinfo) | `std/fs` · Metadata about a file, directory, or symbolic link. |
 | [`FileKind`](std-fs.md#filekind) | `std/fs` · The kind of entry at a filesystem path. |
 | [`fill`](std-template.md#fill) | `std/template` · Puts the values into the places of a template. |
@@ -503,6 +521,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | :--- | :--- |
 | [`ObjectOf`](std-json.md#objectof) | `std/json` · The same for a type that is an object in JSON. |
 | [`open`](std-fs.md#open) | `std/fs` · Opens the file at `path` to read it in pieces. |
+| [`open_append`](std-fs.md#open_append) | `std/fs` · Opens the file at `path` for reading and for adding to its end, and creates it if it does not exist. |
 | [`Output`](std-exec.md#output) | `std/exec` · The captured result of running a child process. |
 | [`output`](std-os.md#output) | `std/os` · Returns a writer for standard output that collects what it gets, which is much faster than many calls of `print`. |
 

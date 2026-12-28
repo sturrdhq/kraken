@@ -13,44 +13,103 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`request.json()`** in `std/http` reads the body of a request into a type of your own: `let question: Question = request.json() else err { .. }`. The error says what is wrong and where, also if the body isn't text.
 - **A `&` before a closure**, as in `call(&|x| x + 1)`, gets a message that shows the call without it, and `kraken lint --fix` takes it away. Before, there was an error in the C code. A closure that is called at once, such as `(|| 5)()`, and one that gives a closure without a type, such as `|| |x| x + 1`, no longer crash the compiler.
 - **Changed, can break programs:** for a parameter of the type `&(fn(int) -> int)`, a pointer to a variable that holds a function, a closure needs a name first: `let f = |x: int| x + 1`, and then `call(&f)`. Before, `call(&|x| x + 1)` worked there. The common type `&fn(int) -> int` takes a closure as before, without a `&`.
-- **`kraken docs split`** shows what the docs say about one name, without the internet: a method, a type with its methods, an error of the compiler, or a name from another language such as `HashMap`. `kraken docs` alone shows the language on one page. In a project, it also knows the public names of its libraries, with the `///` comments above them. If a program uses a name that Kraken doesn't have, such as `text.chars()`, the error names the entry with what to use: `kraken docs chars`.
-- **Several bytes as one number**: `data.read_u32_le(at)` reads 4 bytes of a `[u8]` or `[u8; N]` from `at` on, and `data.write_u64_be(at, n)` writes 8. The number is a `u16`, `u32` or `u64`, and `_le` (the smallest part first) or `_be` (the largest part first) is always in the name. If the bytes go past the end, the program stops: `list index out of bounds: 8 bytes at index 5, len 10`. In a loop such as `while end - at >= 8 { …; at += 8 }` or `for i in 0..n { … data.read_u32_le(i * 4) … }`, that is checked once before the loop and not for each number, so the loop is about as fast as in Rust.
-- **`str.from_utf8(bytes)`** takes over a list that you own, without copying it: `let text = str.from_utf8(bytes) else err { .. }`. Bytes that aren't valid UTF-8 come back in the error. With a `&[u8]` it copies and gives a `str?`, as before.
-- **Checking whether bytes are valid UTF-8** is faster, above all if the text isn't English: 1 MB of Chinese takes 0.11 ms instead of about 0.5, and 1 MB of German 0.1 instead of 0.2. It looks at 16 bytes at a time. `str.from_utf8`, `read_file`, `std/fs`, `std/os` and `std/sqlite` use it.
-- **`xs.remove_range(a, b)`** removes the items of a list from `a` to just before `b`. It moves the ones after them in one go, so it is faster than a loop, for example to drop what has been read from the start of a buffer. A range outside of the list stops the program, as in `xs[a..b]`.
+
+## 0.5.0
+
+Programs can call web services, a page can send news to its visitors bit by bit, and files can stay open for writing. Three changes break programs.
+
+### Changes that break programs
+
+- Changed: `park`, `park_with` and `park_writing_with` of `TcpStream`, `UnixStream` and `TlsStream` can't fail any more. The function always runs exactly once, and if the connection was closed before or the system has no room to wait, it gets `WakeReason.Closed`. Before, what it should get was lost then. `stream.park_with(5000, state, go_on) else _ { return }` and `try stream.park(5000, go_on)` become `stream.park_with(5000, state, go_on)` and `stream.park(5000, go_on)`. `kraken lint --fix` does it. It leaves an `else` alone that does more than leaving, because the function has to do that now, when it gets `Closed`.
+- Changed: a server of `std/http` that has to stop waits only for its visitors and for the tasks that its pages have started, such as one that sends a mail. Before, a task of `main` that never ends, such as one that cleans up once a minute, kept it for the whole `shutdown_timeout_ms`, and the program ended with an error. A task of `main` that has to finish its work, such as a queue, now ends together with `main`, unless you wait for it:
+
+  ```kraken
+  // Before:
+  sync.spawn(|| work_on(jobs))
+  try server.listen("127.0.0.1", 8080u16)
+
+  // Now:
+  let queue = sync.spawn(|| work_on(jobs))
+  try server.listen("127.0.0.1", 8080u16)
+  queue.wait()
+  ```
+- Changed: `Response` and `ServerConfig` have a new field each. A program that writes `Response(status: ..)` with all fields has to use `Response.new(status)` and set the others after it, and one that writes `ServerConfig(..)` uses `ServerConfig.standard()`.
+
+### Calls to web services
+
+- **Programs can call web services**: `http.get(address)` loads an address, and `http.Call` does everything else, such as `Call.post(address).bearer(&key).json(&question).read_json()`. Certificates are always checked, an answer such as 404 is an error with the whole answer in it, and each call has a limit for its time and its size.
+- **The answer of a web service** can be read in pieces, while it arrives: `call.open()` gives an `http.Incoming` with `read`, `next_line`, and `next_event` for services that send events. `http.save(&call, path)` loads an answer into a file. Both need the same small amount of memory for any size.
+- **Calls to web services** use a connection again: it stays open for the next call to the same server. There is nothing to set up for that.
+
+### Web server and connections
+
+- **`Response.stream(type, run)`** in `std/http`: a page can send its answer bit by bit, such as news for a browser with `text/event-stream`. `run` gets the `Connection` and writes until it returns. `kraken reach` counts it as the network too.
+- **`Response.take_over(protocol, run)`** in `std/http`: a page can leave HTTP, such as for a WebSocket. The server answers with `101 Switching Protocols`, and `run` gets the `Connection`. A request that didn't ask for this protocol gets a 426, and if `max_taken_connections` of the `ServerConfig` are open already, normally 10,000, it gets a 503. `kraken reach` counts this function as the network.
+- **`Connection.writer()`** in `std/http` gives a handle that can only write, a `ConnectionWriter`, for tasks that send something while another one reads, such as in a chat. Nobody can take bytes from the reader by mistake, and a parked connection wakes up faster than with a second handle from `share()`, which can read too.
+- **`TcpStream.share()`** gives another handle for the same connection, so that one task can read while others write. It needs no second file of the system. `shutdown()` ends the connection for all handles at once. `TlsStream` has `shutdown()` and `wait(timeout_ms)` now too.
+- `TcpStream.sending()` in `std/net`: `stream.sending().unconfirmed()` is how much of what was sent hasn't arrived yet. It also works while the stream waits without a task, after `park`.
 - **`net.stopping_ms()`** in `std/net` says how many milliseconds ago the program was asked to stop, or `none` if nobody has asked. So a task that hears of it late can still count its time limit from the stop itself.
-- `TcpStream.sending()` in `std/net`: `stream.sending().unconfirmed()` is how much of what was sent hasn't arrived yet, also while the stream is parked.
-- **Web server**: when the memory for waiting answers is full, a slow download isn't cut off any more just because others come again and again and read nothing. After 2 seconds without progress, a visitor only loses their answer to a new one of about the same size, or if all silent ones together need at least as much memory as the new ones. In all other cases it takes 10 seconds. Before that, the server asks the system whether more of the answer has arrived, so somebody who reads slowly keeps theirs: in the tests, with 20 KB a second and more on Linux, and 45 KB on a Mac. `DESIGN.md` says what this can't prevent. The old rule was in all versions since 0.2.0.
+- `Trust.is_same(&other)` in `std/tls` says whether two handles belong to the same list of certificates.
+- **Web server**: when the memory for waiting answers is full, a slow download isn't cut off any more just because others come again and again and read nothing. A visitor whose download makes no progress for 10 seconds can lose their answer to a new one. After 2 seconds, that only happens if the new answer has about the same size, or if all visitors who read nothing need at least as much memory together as the new ones. Before that, the server asks the system whether more of the answer has arrived, so somebody who reads slowly keeps theirs: in the tests, with 20 KB a second and more on Linux, and 45 KB on a Mac. The old rule was in all versions since 0.2.0.
+- If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
+
+### C
+
+- **C functions that take or give a struct itself**: `fn div(a: i32, b: i32) -> div_t`, and `DrawCircleV(ball.at, 10.0, red)`. C gets a copy, so `ball.at` stays where it is.
 - A function that C calls can get a struct with fields or a union of C: `watch: fn(watch.data, &SDL_Event) -> bool`, or `&fn(&point, &point) -> i32` for `qsort`. It is the one of C itself, so nothing is copied, and with `&mut` the function can change it.
 - A function that C only calls during the call can also be left out: `row: (&mut fn(row.data, i32) -> i32)?`. For `none`, C gets a null for the function and for its data, as `sqlite3_exec` wants it.
+- **`c.read(p)`** in `std/c` copies what a pointer of C points to: `c.read(localtime(&now)).tm_hour`.
+
+### Also new
+
+- **`kraken docs split`** shows what the docs say about one name, without the internet: a method, a type with its methods, an error of the compiler, or a name from another language such as `HashMap`. `kraken docs` alone shows the language on one page. In a project, it also knows the public names of its libraries, with the `///` comments above them. If a program uses a name that Kraken doesn't have, such as `text.chars()`, the error names the entry with what to use: `kraken docs chars`.
+- **`share()` is the new name of `clone_handle()`**, on every type of the library that has it: `sender.share()`, `count.share()` for a `Mutex`, and `trust.share()`. The old name stays valid and is the same function. `kraken lint` gives a tip, and `kraken lint --fix` changes it. If you have a trait of your own with a function called `share` for one of these types, `count.share()` now means the one of the library.
+- **A file can stay open for writing**: `fs.create(path)` makes one, and `fs.open_append(path)` opens one to read it and to add to its end. A `fs.File` has `write_all`, `write_str`, `truncate` to cut off its end, and `sync`, which waits until everything is on the disk. Every write goes to the end of the file. For many small pieces, this is several times faster than `fs.append_file`, which opens the file each time.
+- **Several bytes as one number**: `data.read_u32_le(at)` reads 4 bytes of a `[u8]` or `[u8; N]` from `at` on, and `data.write_u64_be(at, n)` writes 8. The number is a `u16`, `u32` or `u64`, and `_le` (the smallest part first) or `_be` (the largest part first) is always in the name. If the bytes go past the end, the program stops: `list index out of bounds: 8 bytes at index 5, len 10`. In a loop such as `while end - at >= 8 { …; at += 8 }` or `for i in 0..n { … data.read_u32_le(i * 4) … }`, that is checked once before the loop and not for each number, so the loop is about as fast as in Rust.
+- **`str.from_utf8(bytes)`** takes over a list that you own, without copying it: `let text = str.from_utf8(bytes) else err { .. }`. Bytes that aren't valid UTF-8 come back in the error. With a `&[u8]` it copies and gives a `str?`, as before.
+- **`xs.remove_range(a, b)`** removes the items of a list from `a` to just before `b`. It moves the ones after them in one go, so it is faster than a loop, for example to drop what has been read from the start of a buffer. A range outside of the list stops the program, as in `xs[a..b]`.
+
+### Faster
+
+- **A loop over the letters of a text is as fast in a long function as in a short one.** Before, `for c in text` could be 4 times slower if it came after many `if`s: on Linux 1,250 ns for 1,000 bytes, and now 300 (Rust: 240). In programs with fewer than 60 functions, a loop over `text.split(" ")` in a long function takes up to 21% less time too. In larger programs it stays as it was.
+- **`collections.sort_by` is up to 20 times faster**: it uses the sort that the method `list.sort_by` has. On Linux, a million structs in random order take 45 ms instead of 180 (Rust: 27), a million that are in order already 1.5 instead of 29, and 300,000 texts 30 instead of 70 (Rust: 25). The program gets larger, by about 3 KB for each type that is sorted. With a closure, `list.sort_by(|a, b| ..)` is faster still, because no function is called for each comparison.
+- **Large programs run about as fast as small ones.** From about 60 functions on, a program is compiled in several parts at the same time, and some loops took up to twice as long there as the same code in a small program. Now each part gets what it needs for its loops. Of the eight programs that we measured on Linux, seven now take at most 5% longer there than on their own, and one about 10%. `--debug` is the same as before.
+- **Trees and linked lists**, which are built with `T?`, change faster: a function that takes a value out, such as `let mut node = at else { .. }`, and later puts one back, such as `node.next = insert(node.next, x)`, uses the same block of memory again. Before, it freed one and took a new one at every level. Changing a list in the middle takes 30% less time on a Mac and 43% less on Linux with an AMD processor. Inserting into a tree takes 26% less on the Mac, but only 9% less on the AMD processor. The same goes for an enum that holds itself. A block that the function may not need again is freed as before.
+- On Linux, a server with one or two processors answers more requests. On one processor with 50 visitors who ask again at once, it answers 244,000 a second instead of 179,000 on an AMD processor, and 138,000 instead of 90,000 on an Intel. On two processors with 4 visitors, it answers 449,000 instead of 291,000, and 199,000 instead of 147,000. With 50 visitors, it's 7 to 19% more. Before, one thread took in all requests and passed them on to the others.
+- A task that has something new to do, such as a request to answer, goes before all tasks that let others go first with `sync.yield_now`. Before, up to 64 other tasks could have their turn first if all threads were busy. On Linux with one processor, next to a task that calls `yield_now` every 4 ms, a visitor waits 2 ms instead of 58.
+- Reading much at once needs less processor time: about a quarter less for an upload of 64 KB, and a third to a half less for one of 1 MB. `read` of `TcpStream` and `UnixStream` gives everything that has arrived, up to `max`, and no longer at most 16 KB. So a task that keeps its list for the next message needs more memory: about 70 KB instead of 31 after a message of 64 KB. Only a `UnixStream` on a Mac still gives about 17 KB at most.
+- Reading a lot of data over TLS, such as a large download, takes less processor time.
+- **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 38% less on a Mac and 30% less on Linux with an AMD processor. Verifying takes about 40% less on the Mac and a third less on Linux. A program that signs is about 33 KB larger, because it has a table for that.
+- **Checking whether bytes are valid UTF-8** is faster, above all if the text isn't English: on Linux with x86-64, 1 MB of Chinese takes 0.10 ms instead of 0.43, and 1 MB of German 0.10 instead of 0.15. It looks at 16 bytes at a time. Short texts got faster as well, in all five languages we measured: making a `str` out of each word takes 10.3 ns instead of 11.1 in English and 15.9 instead of 22.6 in Chinese, on ARM Linux. `str.from_utf8`, `read_file`, `std/fs`, `std/os` and `std/sqlite` use it.
+- **Shorter builds after a new function**: in a program with 60 functions or more, a new or renamed function only compiles the C files again that use it. Before, it was all of them: for the server of the playground 0.8 instead of 2.9 seconds.
+- On Linux with x86-64, a change in one place of a program hardly makes a loop in another function slower or faster any more. That happened because the loop was then at another place in memory. In our tests it was up to 15%, and now it is about 2%. Programs don't get faster by this on average, and their code gets about 2% larger. This was measured on processors from AMD, not on Intel.
 - On a Mac, a server with TLS, or a program that only trusts its own certificates, starts faster and needs less memory: it no longer loads the part of macOS that checks certificates.
 - On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
-- Programs can call web services: `http.get(address)` loads an address, and `http.Call` does everything else, such as `Call.post(address).bearer(&key).json(&question).read_json()`. Certificates are always checked, an answer such as 404 is an error with the whole answer in it, and each call has a limit for its time and its size.
-- A connection stays open for the next call to the same server, so most calls don't have to open one. There is nothing to set up for that.
-- An answer can be read in pieces, while it arrives: `call.open()` gives an `http.Incoming` with `read`, `next_line`, and `next_event` for services that send events. `http.save(&call, path)` loads an answer into a file. Both need the same small amount of memory for any size.
-- `Trust.is_same(&other)` in `std/tls` says whether two handles belong to the same list of certificates.
-- **`TcpStream.clone_handle()`** gives another handle for the same connection, so that one task can read while others write. It needs no second file of the system. `shutdown()` ends the connection for all handles at once. `TlsStream` has `shutdown()` and `wait(timeout_ms)` now too.
-- A connection that is parked with a limit of 0 starts its task at once. Before, it took about 18 µs until the timer saw it.
-- On Linux, a server or a program with many TLS connections at once needs about half as much memory.
+- On Linux, many TLS connections at once need less memory: a program that makes 1,000 calls to web services at the same moment needs 20 MB instead of 43, and a server with 1,000 waiting connections needs 117 MB instead of 136. Both also take 2 to 4% less processor time.
 - A program only gets the library for TLS, and the frameworks of macOS for certificates, if a function that needs them can run. Before, a function for HTTPS that nothing calls was enough, for example in a library.
+- `stream.park(0, go_on)`, which lets a connection wait without a task, starts `go_on` at once if the time limit is 0. Before, it took about 18 µs until the timer saw it.
+
+### Repaired
+
+- **Some programs that used freed memory were accepted**, if a function or a closure made a `&` out of a `&mut`, or if a function moved a pointer to a part of the same data, as in `*at = &at.kids[0]` for a tree. Now the compiler refuses them.
+- **Writing into a pipe whose reader has gone is an error now**, `Broken pipe`. This goes for `fs.write_file`, `fs.append_file`, `fs.copy_file` and an open `fs.File`. Before, the program ended without a message. `print` still ends it, as in `program | head`.
 - On a Mac, a task that waits for a connection no longer sleeps on although something has arrived. This could happen if several tasks used the same connection at the same moment, for example a `TcpStream` in a `Shared`.
-- On Linux with x86-64, a change in one place of a program can no longer make a loop in another function up to 10% slower or faster. That happened because the loop was then at another place in memory. Programs don't get faster by this on average, and their code gets about 2% larger. This was measured on processors from AMD, not on Intel.
-- **`Response.take_over(protocol, run)`** in `std/http`: a page can leave HTTP, such as for a WebSocket. The server answers with `101 Switching Protocols`, and `run` gets the `Connection`. A request that didn't ask for this protocol gets a 426, and above `ServerConfig.max_taken_connections`, normally 10,000, it is a 503. For `kraken reach`, this function is the network.
-- **`Response.stream(type, run)`** in `std/http`: a page can send its answer bit by bit, such as news for a browser with `text/event-stream`. `run` gets the `Connection` and writes until it returns. It counts as the network for `kraken reach` too.
-- Changed: `Response` and `ServerConfig` have a new field each. A program that writes `Response(status: ..)` with all fields has to use `Response.new(status)` and set the others after it, and one that writes `ServerConfig(..)` uses `ServerConfig.standard()`.
-- Changed: `park`, `park_with` and `park_writing_with` of `TcpStream`, `UnixStream` and `TlsStream` can't fail any more. The function always runs exactly once, and if the connection was closed before or the system has no room to wait, it gets `WakeReason.Closed`. Before, what it should get was lost then. `stream.park_with(5000, state, go_on) else _ { return }` and `try stream.park(5000, go_on)` become `stream.park_with(5000, state, go_on)` and `stream.park(5000, go_on)`. `kraken lint --fix` does it. It leaves an `else` alone that does more than leaving, because the function has to do that now, when it gets `Closed`.
-- If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
-- Reading a lot of data over TLS, such as a large download, takes less processor time.
-- **Shorter builds after a new function**: in a program with 60 functions or more, a new or renamed function only compiles the C files again that use it. Before, it was all of them: for the server of the playground 0.8 instead of 2.9 seconds.
-- **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 38% less, with a table of points that makes a program that signs about 33 KB larger. Verifying takes about 12% less.
-- **C functions that take or give a struct itself**: `fn div(a: i32, b: i32) -> div_t`, and `DrawCircleV(ball.at, 10.0, red)`. C gets a copy, so `ball.at` stays where it is.
-- **`c.read(p)`** in `std/c` copies what a pointer of C points to: `c.read(localtime(&now)).tm_hour`.
-- **`share()` is the new name of `clone_handle()`**, on every type of the library that has it: `sender.share()`, `count.share()` for a `Mutex`, and `trust.share()`. The old name stays valid and is the same function. `kraken lint` gives a tip, and `kraken lint --fix` changes it. If you have a trait of your own with a function called `share` for one of these types, `count.share()` now means the one of the library
-- If a task has collected the start of a line with `os.output()`, and a value crashes while `print` shows the rest of it, the line of another task no longer gets between the two.
+- Tasks that are ready keep their place in the line, also if the thread that should run them has to sleep. Before, tasks that were ready later could go first.
+- A task that is ready no longer waits behind another one although a processor is free. This could happen, very rarely, if a thread took over tasks from another one in the moment when a third one went to sleep.
+- If a task has collected the start of a line with `os.output()`, and the program panics while `print` shows the rest of it, for example in the `string` function of a value, the line of another task no longer gets between the two.
+- On Linux with ARM, `min` and `max` of `0.0` and `-0.0` gave the wrong one of the two if both numbers were known when the program was built, as in `(-0.0).max(0.0)`. Only the sign of the zero was wrong. With clang 14 to 18, one rare case is left: a loop in which all numbers are known.
+- A server of `std/http` on a computer that is very busy could cut off a large answer although the visitor was reading. That happened if the server got no turn for most of `write_timeout_ms`, just after it had sent the first part.
+
+## 0.4.3
+
+### Repaired
+
+- **A program that used freed memory was accepted.** A function can get a `&mut` and give a `&` back: `fn view(h: &mut [&mut [int]]) -> &[&mut [int]] from h`. If a struct kept that `&`, and another function stored something in it that lies behind it, the list could still be changed, although the stored `&` led through it. The compiler now says `cannot mutate … while it is borrowed`, or `cannot store a borrow of … into … itself` if both are fields of one value. It only knows what a function says about its parameters, so it also refuses this if the function gets the struct as a `&mut` and stores nothing: let a function that only reads take it as a `&`.
+- **After a panic that was caught or only ended a task, a `close` could read a list, a map or a text that was already freed**, if the function had more than 16 values to close; now everything closes in the same order as without a panic.
 
 ## 0.4.2
 
-Repairs, two of them for security, and printing is faster and loses nothing.
+Repairs, two of them for security. A long text prints faster, and `print` loses nothing any more.
 
 ### Also new
 

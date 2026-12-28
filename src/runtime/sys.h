@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -32,6 +33,8 @@
 #define KR_ERR_NO_ADDRESS (-5) /* no address was found for the name of a computer */
 #define KR_ERR_SAME_FILE (-6)  /* a file cannot be copied onto itself */
 #define KR_ERR_WRITING (-7)    /* another handle for this connection is writing */
+#define KR_ERR_ONLY_READS (-8)  /* the file was opened only for reading */
+#define KR_ERR_ONLY_WRITES (-9) /* the file was opened only for writing */
 
 /* The kinds of error a program may want to tell apart. */
 typedef enum KrErrKind {
@@ -103,6 +106,10 @@ KR_UNUSED static KrStr kr_err_text(int err) {
         text = "Both names are the same file";
     } else if (err == KR_ERR_WRITING) {
         text = "Another handle is writing";
+    } else if (err == KR_ERR_ONLY_READS) {
+        text = "The file is only open for reading";
+    } else if (err == KR_ERR_ONLY_WRITES) {
+        text = "The file is only open for writing";
     } else {
 #if defined(__GLIBC__) && defined(__USE_GNU)
         text = strerror_r(err, buf, sizeof(buf));
@@ -126,11 +133,11 @@ KR_UNUSED static int kr_sys_name(KrStrView s, KrStr* out) {
     return 0;
 }
 
-/* Text from the system. */
+/* Text from the system, such as a path or an argument. */
 KR_UNUSED static int kr_sys_text(const char* s, KrStr* out) {
     KrStrView v = kr_strview_lit(s, strlen(s));
     *out = (KrStr){NULL, 0, 0};
-    if (!kr_utf8_valid(v)) return KR_ERR_NOT_TEXT;
+    if (!kr_utf8_name_is_valid(v.ptr, v.len)) return KR_ERR_NOT_TEXT;
     *out = kr_str_from_view(v);
     return 0;
 }
@@ -262,6 +269,73 @@ KR_UNUSED static int kr_sys_write_all(int fd, KrStrView data) {
 KR_UNUSED static void kr_sys_close(int* fd) {
     if (*fd >= 0) close(*fd);
     *fd = -1;
+}
+
+/* ---- A pipe that nobody reads any more ----
+ *
+ * Writing to it is an error, and it also sends SIGPIPE, which ends the program. Between
+ * `kr_sys_hold_sigpipe` and `kr_sys_let_sigpipe`, it is only an error.
+ *
+ * On Linux, the signal goes to the thread that writes. So the first call gives the program a
+ * function for this signal. It does nothing if its thread is between the two, and otherwise ends
+ * the program, as without it. To block the signal for each write would take three calls to the
+ * system. On macOS, any thread can get the signal, but a pipe can leave it out. That is not for
+ * ever, because a pipe such as /dev/stdout is also that of `print`. */
+#if defined(__linux__)
+static _Thread_local volatile sig_atomic_t kr_sys_holds_sigpipe;
+
+KR_UNUSED static void kr_sys_on_sigpipe(int sig) {
+    if (kr_sys_holds_sigpipe) return;
+    signal(sig, SIG_DFL);
+    raise(sig); /* it comes when this function ends */
+}
+
+/* What the program has set itself for this signal stays. */
+KR_UNUSED static void kr_sys_catch_sigpipe(void) {
+    struct sigaction act;
+    if (sigaction(SIGPIPE, NULL, &act) != 0 || (act.sa_flags & SA_SIGINFO) != 0 || act.sa_handler != SIG_DFL) return;
+    memset(&act, 0, sizeof(act));
+    act.sa_handler = kr_sys_on_sigpipe;
+    act.sa_flags = SA_RESTART | SA_ONSTACK;
+    sigemptyset(&act.sa_mask);
+    sigaction(SIGPIPE, &act, NULL);
+}
+#endif
+
+/* Whether a write to this file can send the signal at all. On Linux, asking would take longer than
+ * holding it back. */
+KR_UNUSED static bool kr_sys_can_signal(int fd) {
+#if defined(__linux__)
+    (void)fd;
+    return true;
+#else
+    struct stat st;
+    return fstat(fd, &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode));
+#endif
+}
+
+/* Returns whether `kr_sys_let_sigpipe` has something to do. */
+KR_UNUSED static bool kr_sys_hold_sigpipe(int fd, bool can_signal) {
+    if (!can_signal) return false;
+#if defined(__linux__)
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    (void)fd;
+    pthread_once(&once, kr_sys_catch_sigpipe);
+    kr_sys_holds_sigpipe = 1;
+    return true;
+#else
+    return fcntl(fd, F_GETNOSIGPIPE) == 0 && fcntl(fd, F_SETNOSIGPIPE, 1) == 0;
+#endif
+}
+
+KR_UNUSED static void kr_sys_let_sigpipe(int fd, bool held) {
+    if (!held) return;
+#if defined(__linux__)
+    (void)fd;
+    kr_sys_holds_sigpipe = 0;
+#else
+    (void)fcntl(fd, F_SETNOSIGPIPE, 0);
+#endif
 }
 
 /* From now on, reading and writing return EAGAIN instead of waiting. */
