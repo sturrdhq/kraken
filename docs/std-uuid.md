@@ -133,8 +133,8 @@ All ids that one program makes are in the right order, also within the same mill
 clock of the computer goes back, they count on from the last one until the clock is there again. Two programs can make
 ids in the same millisecond. Their order is then by chance, but 62 random bits keep them different.
 
-There is room for 4,096 ids in a millisecond. A program that makes more of them runs ahead of the clock: 2,000,000 ids
-from 4 tasks took 0.3 seconds on Linux, and the time in the last one was 0.2 seconds too late.
+There is room for 4,096 ids in a millisecond. A program that makes more of them runs ahead of the clock: after a
+second with 8,192 ids in each millisecond, the time in the newest one is a second too late.
 
 Everybody who sees the id can read when it was made. Use `v4` where that is a problem.
 

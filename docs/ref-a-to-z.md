@@ -230,7 +230,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`decode_base64`](std-encoding.md#decode_base64) | `std/encoding` · Returns the bytes that a text from `encode_base64` stands for. |
 | [`decode_base64_url`](std-encoding.md#decode_base64_url) | `std/encoding` · Returns the bytes that a text from `encode_base64_url` stands for. |
 | [`decode_hex`](std-encoding.md#decode_hex) | `std/encoding` · Returns the bytes that these hexadecimal digits stand for. |
-| [`DEFAULT_LEVEL`](std-compress.md#default_level) | `std/compress` · Default compression level (6), balancing speed and compressed size (about 7 ms per MB). |
+| [`DEFAULT_LEVEL`](std-compress.md#default_level) | `std/compress` · Default compression level (6), balancing speed and compressed size. |
 | [`deflate`](std-compress.md#deflate) | `std/compress` · Compresses `data` into raw deflate format (RFC 1951, no header or checksum, as inside ZIP files) at the default level (`DEFAULT_LEVEL`, 6). |
 | [`deflate_level`](std-compress.md#deflate_level) | `std/compress` · Compresses `data` into raw deflate format (RFC 1951, no header or checksum, as inside ZIP files) at `level` (from `1` fastest to `12` smallest). |
 | [`Delimiter`](std-csv.md#delimiter) | `std/csv` · What is between two values in a row. |

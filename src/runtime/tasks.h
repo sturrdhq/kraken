@@ -302,6 +302,8 @@ typedef struct KrWorker {
     bool new_may;    /* a new one may begin, because one has ended */
     unsigned news;   /* so many new ones have begun here */
     unsigned refills; /* so often there was none left in KR_TAKEN */
+    atomic_size_t join_waits; /* so often a task here has begun to wait for the end of another one */
+    atomic_size_t join_ends;  /* so often a task that ended here had one that waited for it */
     unsigned newer;        /* so many of them began before the oldest one, since that last had its turn */
     int64_t oldest_at;     /* `new_since` at that time */
     int64_t oldest_waits;  /* so many ticks */
@@ -1353,6 +1355,11 @@ KR_UNUSED static bool kr_place_wait(KrSpawnWait* w) {
     return false;
 }
 
+/* Whether a task that has a place itself waits there, and no thread, or a task that has not started. */
+KR_UNUSED static inline bool kr_spawn_has_place(const KrSpawnWait* w) {
+    return kr_spawn_in_c(w) || (w->wait.task != NULL && w->wait.task->low != NULL);
+}
+
 /* Gives the free places to those who have waited the longest. The caller holds the lock,
  * and wakes them up after that. */
 KR_UNUSED static KrSpawnWait* kr_spawn_admit(void) {
@@ -1362,7 +1369,7 @@ KR_UNUSED static KrSpawnWait* kr_spawn_admit(void) {
     while (p->spawn_first != NULL && kr_place_take() > 0) {
         last = p->spawn_first;
         p->spawn_first = last->next;
-        if (kr_spawn_in_c(last) || (last->wait.task != NULL && last->wait.task->low != NULL)) p->waiting--;
+        if (kr_spawn_has_place(last)) p->waiting--;
         kr_wait_win(&last->wait, 1);
     }
     if (p->spawn_first == NULL) atomic_store(&p->full, false);
@@ -1379,14 +1386,55 @@ KR_UNUSED static void kr_spawn_wake(KrSpawnWait* w) {
     }
 }
 
-/* The caller holds the lock. If a place is free here, a task has just ended, and gives it to somebody
- * as soon as it has the lock. */
-KR_UNUSED static void kr_spawn_check(void) {
-    size_t live = atomic_load(&kr_tasks.live);
-    if (live > 0 && kr_tasks.waiting == live && live >= atomic_load(&kr_tasks.most)) {
-        kr_fatal("too many tasks: all of them wait to start another one");
-    }
+/* How many tasks wait for the end of another one. That can be too many while others run, but never so many that it
+ * looks as if nobody could go on, if the caller has read `live` before this. The order matters: first `live`, then
+ * all waits, then all ends. If a wait is seen, but not its end, the task that has ended still has its place in that
+ * `live`, because it counts the end before it gives the place back. And it does not wait itself, or the same goes for
+ * the one that it waited for. So there is always one in `live` that is not in the sum. */
+KR_UNUSED static size_t kr_tasks_in_join(void) {
+    size_t slots = atomic_load(&kr_tasks.slots);
+    size_t waits = 0;
+    size_t ends = 0;
+    for (size_t i = 0; i < slots; i++) waits += atomic_load(&kr_workers[i].join_waits);
+    for (size_t i = 0; i < slots; i++) ends += atomic_load(&kr_workers[i].join_ends);
+    return waits > ends ? waits - ends : 0;
 }
+
+/* What `kr_wait` gives in `spawn` if no place can ever become free. */
+#define KR_SPAWN_NEVER 2
+
+/* The caller holds the lock. If each task that has a place waits for one, or for the end of another task, none of them
+ * can go on. Then the one that has waited the longest for a place gets none. The caller wakes it up after that. If a
+ * place is free here, a task has just ended, and gives it to somebody as soon as it has the lock. */
+KR_UNUSED static KrSpawnWait* kr_spawn_check(void) {
+    KrTasks* p = &kr_tasks;
+    if (KR_LIKELY(p->waiting == 0)) return NULL;
+    size_t live = atomic_load(&p->live); /* before the counters, see `kr_tasks_in_join` */
+    if (live < atomic_load(&p->most)) return NULL;
+    if (p->waiting < live && p->waiting + kr_tasks_in_join() < live) return NULL;
+    KrSpawnWait* before = NULL;
+    KrSpawnWait* w = p->spawn_first;
+    while (!kr_spawn_has_place(w)) {
+        before = w;
+        w = w->next;
+    }
+    if (before == NULL) p->spawn_first = w->next;
+    else before->next = w->next;
+    if (p->spawn_last == w) p->spawn_last = before;
+    if (p->spawn_first == NULL) atomic_store(&p->full, false);
+    p->waiting--;
+    w->next = NULL;
+    kr_wait_win(&w->wait, KR_SPAWN_NEVER);
+    return w;
+}
+
+/* Counts one more in a counter that only this worker changes. That is so frequent that it must not cost anything. */
+KR_UNUSED static inline void kr_join_count(atomic_size_t* counter) {
+    atomic_store_explicit(counter, atomic_load_explicit(counter, memory_order_relaxed) + 1u, memory_order_release);
+}
+
+/* This task ends, and another one has waited for that. Its place is still taken. */
+KR_UNUSED static void kr_task_was_joined(void) { kr_join_count(&kr_worker_here()->join_ends); }
 
 /* Counts one more in `serving` or in `left`. */
 KR_UNUSED static void kr_tasks_began(bool serves) {
@@ -1549,7 +1597,6 @@ KR_UNUSED static void kr_task_clean_up(KrWorker* w, KrTask* t) {
         kr_sys_lock(&p->lock);
         if (too_many) kr_tasks_allow();
         KrSpawnWait* next = kr_spawn_admit();
-        kr_spawn_check();
         kr_sys_unlock(&p->lock);
         kr_spawn_wake(next);
     }
@@ -1707,6 +1754,13 @@ KR_UNUSED static void kr_worker_stop_searching(KrWorker* w) {
 KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
     KrTasks* p = &kr_tasks;
     kr_sys_lock(&p->lock);
+    /* If no task can go on, each worker comes here. The last one sees what all others have counted. */
+    KrSpawnWait* never = kr_spawn_check();
+    if (KR_UNLIKELY(never != NULL)) {
+        kr_sys_unlock(&p->lock);
+        kr_spawn_wake(never);
+        return true;
+    }
     /* If too many are awake, it can have tasks left. Those that were ready before the shared ones go to the front of
      * the list, all others to its end. With long turns, a worker may have to sleep after each one. If all went to the
      * front, those at the end would never have a turn. If all went to the end, some could go round forever, because
@@ -2527,6 +2581,21 @@ KR_UNUSED static KrTask* kr_task_start(KrWorker* w, KrTask* t) {
     return started;
 }
 
+/* All tasks that are open wait for each other, so this one can never start another. */
+KR_UNUSED KR_NOINLINE KR_COLD KR_KEEPS_CALLER static _Noreturn void kr_spawn_never(bool serves) {
+    char message[200];
+    /* After the limit was lowered, more can be open than it allows. */
+    size_t open = atomic_load(&kr_tasks.live);
+    char who[80];
+    if (open == 1) snprintf(who, sizeof(who), "1 is open, and it waits");
+    else snprintf(who, sizeof(who), "%zu are open, and each of them waits", open);
+    snprintf(message, sizeof(message),
+             "too many tasks: %s for another one to end. Start fewer at the same time, or allow more with "
+             "`sync.set_task_limit`", who);
+    kr_tasks_ended(serves);
+    kr_panic(message);
+}
+
 /* Runs `run` with a copy of these bytes in a new task. The bytes are the arguments that
  * move into the task, so the task drops them. If too many tasks have not ended yet, this
  * waits for one of them. So a server that gets too many visitors accepts them more
@@ -2541,13 +2610,15 @@ KR_INLINE void kr_spawn_with(void (*run)(void* args), const void* args, size_t s
         kr_wait_start(&w.wait);
         kr_sys_lock(&p->lock);
         bool has_place = kr_place_wait(&w);
+        KrSpawnWait* never = NULL;
         if (!has_place && (kr_spawn_in_c(&w) || w.wait.task != NULL)) {
             p->waiting++;
-            kr_spawn_check();
+            never = kr_spawn_check();
         }
         kr_sys_unlock(&p->lock);
+        kr_spawn_wake(never); /* this can be `w` */
         if (has_place) kr_wait_end(&w.wait);
-        else kr_wait(&w.wait, KR_TIME_NEVER);
+        else if (kr_wait(&w.wait, KR_TIME_NEVER) == KR_SPAWN_NEVER) kr_spawn_never(serves);
     }
     KrWorker* w = kr_worker_here(); /* not earlier, see there */
     KrTask* t = kr_task_fresh(w, serves, run, args, size);
@@ -2564,10 +2635,11 @@ KR_UNUSED static void kr_spawn_join(void (*run)(void* args), const void* args, s
     kr_spawn_with(run, args, size, join);
 }
 
-/* This task is about to wait for the end of `t`. If `t` is one of the last new ones here, it goes first. It can have
- * begun long ago, or be gone already, so only its address counts. */
+/* This task waits for the end of `t` from now on, which has a place as well. If `t` is one of the last new ones here,
+ * it goes first. It can have begun long ago, or be gone already, so only its address counts. */
 KR_UNUSED static void kr_task_awaits(KrTask* t) {
     KrWorker* w = kr_worker_here();
+    kr_join_count(&w->join_waits);
     if (atomic_load_explicit(&w->runs_oldest, memory_order_relaxed)) {
         atomic_store_explicit(&w->oldest_joins, true, memory_order_relaxed);
     }
