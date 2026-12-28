@@ -18127,7 +18127,7 @@ fn main() {
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn a_function_that_gives_a_part_of_its_argument_on_makes_no_jump() {
-        let start = "struct User { id: int, name: str, tags: [str] }\nenum Kind {\n    One(User)\n    Nobody\n}\n\
+        let start = "struct User { id: int, name: str, tags: [str] }\n\
                      fn make(n: int) -> User { return User(id: n, name: f\"{n}\", tags: []) }\n\
                      fn age(user: User, n: int) -> int { return user.id + n }\n";
         let makes_none = |f: &str| {
@@ -18139,7 +18139,6 @@ fn main() {
             c[..at].rsplit('\n').next().is_some_and(|line| line.starts_with("KR_NO_JUMPS "))
         };
         assert!(makes_none("fn f(o: User?) -> int { let user = o else { return 0 }; return age(user, 1) }"));
-        assert!(makes_none("fn f(o: Kind) -> int { return when o { One(user) { age(user, 1) } Nobody { 0 } } }"));
         assert!(!makes_none("fn f(user: User) -> int { return age(user, 1) }"));
         assert!(!makes_none("fn f(user: User, n: int) -> int { return n == 0 ? age(user, 1) : f(user, n - 1) }"));
         assert!(!makes_none("fn f(n: int) -> int { let user = make(n); return age(user, 1) }"));

@@ -1006,4 +1006,18 @@ fn main() {
      called by main at @main@
 ";
     check(program, wanted);
+    // `when` copies the argument first, so the other function gets the address of a variable of this one.
+    let changes = [
+        ("fn first(", "enum Kind {\n    One(Big)\n    Nobody\n}\n\nfn first("),
+        ("big: Big?", "big: Kind"),
+        ("fn(Big?", "fn(Kind"),
+        ("    let found = big else { return 0 }\n    return @out_of@f(found, n)", "    return when big { One(found) { @out_of@f(found, n) } Nobody { 0 } }"),
+        ("big.is_some() ? n : 0", "when big { One(found) { found.a + n } Nobody { 0 } }"),
+        ("big.copy()", "Kind.One(big.copy())"),
+    ];
+    let with_when = changes.iter().fold(program.to_string(), |program, (from, to)| {
+        assert!(program.contains(from), "{from}");
+        program.replace(from, to)
+    });
+    check(&with_when, wanted);
 }
