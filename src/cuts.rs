@@ -2,11 +2,13 @@
 //!
 //! Clang compiles a file again if anything in it changes. So a change must not move the cuts, or a new function would
 //! change all files behind it. Whether there is a cut between two functions only depends on the functions near it: every
-//! gap gets a score from the names, and one with the highest score far and wide is a cut.
+//! gap gets a score from the names, and one with the highest score far and wide is a cut. A file that is still long is
+//! cut again at its best gap, so that a change seldom builds a long file.
 
 use std::ops::Range;
 
-/// How many functions on both sides a gap is compared with. There are about twice as many between two cuts.
+/// How many functions on both sides a gap is compared with. A file has half of it at least, and twice of it at most where
+/// the starts of source files leave a gap for a cut.
 ///
 /// More files make the next build shorter, but each one reads the header again. So a very large program has larger files.
 fn reach(functions: usize) -> usize {
@@ -33,7 +35,31 @@ pub fn files(functions: &[(&str, usize)]) -> Vec<Range<usize>> {
     let mut starts = vec![0];
     starts.extend((few..functions.len().saturating_sub(few)).filter(is_cut));
     let ends = starts[1..].iter().copied().chain([functions.len()]);
-    starts.iter().copied().zip(ends).map(|(start, end)| start..end).collect()
+    let mut files = Vec::new();
+    for (start, end) in starts.iter().copied().zip(ends) {
+        cut_again(&scores, start..end, reach, &mut files);
+    }
+    files
+}
+
+/// Cuts a file with more than twice the reach at its best gap that leaves half the reach on both sides, and those parts
+/// again if they are still too long. It only looks at the names in the file, so a new function still changes one file in
+/// most cases. As in the first cut, no cut is within the reach behind the start of a source file.
+fn cut_again(scores: &[(bool, u64)], file: Range<usize>, reach: usize, files: &mut Vec<Range<usize>>) {
+    let least = reach / 2;
+    let can_cut = |at: &usize| {
+        let before = &scores[at.saturating_sub(reach).max(file.start)..*at];
+        scores[*at].0 || !before.iter().any(|score| score.0)
+    };
+    // Of two with the same score, the first one is the cut.
+    let best = (file.start + least..=file.end.saturating_sub(least)).rev().filter(can_cut).max_by_key(|at| scores[*at]);
+    match best {
+        Some(at) if file.len() > reach * 2 => {
+            cut_again(scores, file.start..at, reach, files);
+            cut_again(scores, at..file.end, reach, files);
+        }
+        _ => files.push(file),
+    }
 }
 
 /// The score of the gap in front of a function. The start of a source file comes first, because its functions call each
@@ -82,11 +108,11 @@ mod tests {
             let files = cut(&program);
             assert_eq!(files.concat(), program);
             let reach = reach(count);
-            assert!(files.iter().all(|file| file.len() <= reach * 6), "{count}: {:?}", files.iter().map(Vec::len).max());
+            assert!(files.iter().all(|file| file.len() <= reach * 2), "{count}: {:?}", files.iter().map(Vec::len).max());
             assert!(count < 60 || files.len() >= 2, "{count}");
             assert!(count < 60 || files.iter().all(|file| file.len() >= reach / 2), "{count}");
-            // About one file for 33, 65 and 97 functions.
-            assert!(files.len() <= 3 + count / (reach * 3 / 2), "{count}: {}", files.len());
+            // Not fewer than the reach in a file on average.
+            assert!(files.len() <= 3 + count / reach, "{count}: {}", files.len());
         }
     }
 
@@ -102,7 +128,9 @@ mod tests {
             changed.push(cut(&more).iter().filter(|file| !before.contains(file)).count());
         }
         let all: usize = changed.iter().sum();
-        assert!(changed.iter().all(|count| (1..=3).contains(count)), "{changed:?}");
+        // 4 only once in 601: the new function is a cut, and the file in front of it gets so long that it is cut again.
+        assert!(changed.iter().all(|count| (1..=4).contains(count)), "{changed:?}");
+        assert!(changed.iter().filter(|count| **count > 2).count() <= 3, "{changed:?}");
         assert!(all < program.len() * 3 / 2, "{all}");
     }
 
