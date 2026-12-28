@@ -946,6 +946,9 @@ KR_UNUSED static void kr_net_left(KrStrView* first, KrStrView* rest, size_t done
     if (rest->len > most - first->len) rest->len = most - first->len;
 }
 
+/* A small head and its small content go out as one text, because this copy costs less than `sendmsg`. */
+#define KR_NET_SMALL ((size_t)1024)
+
 /* Sends as much of both texts as there is room for, like `send`. One of them can be empty. */
 KR_UNUSED static ssize_t kr_net_send(int fd, KrStrView first, KrStrView rest) {
 #if defined(__linux__)
@@ -956,6 +959,16 @@ KR_UNUSED static ssize_t kr_net_send(int fd, KrStrView first, KrStrView rest) {
     /* For a single text, the system has less to do with `send`. */
     if (rest.len == 0) return send(fd, first.ptr, first.len, flags);
     if (first.len == 0) return send(fd, rest.ptr, rest.len, flags);
+    KrWorker* w = kr_worker_here();
+    if (w != NULL && first.len <= KR_NET_SMALL && rest.len <= KR_NET_SMALL - first.len) {
+        uint8_t* one = kr_net_parts[w - kr_workers];
+        kr_order_take(one);
+        memcpy(one, first.ptr, first.len);
+        memcpy(one + first.len, rest.ptr, rest.len);
+        ssize_t n = send(fd, one, first.len + rest.len, flags);
+        kr_order_give(one);
+        return n;
+    }
     struct iovec both[2] = {{(void*)(uintptr_t)first.ptr, first.len}, {(void*)(uintptr_t)rest.ptr, rest.len}};
     struct msghdr message = {.msg_iov = both, .msg_iovlen = 2};
     return sendmsg(fd, &message, flags);
