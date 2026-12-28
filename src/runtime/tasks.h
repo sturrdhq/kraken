@@ -2115,6 +2115,18 @@ KR_UNUSED static void kr_limits_remove(KrWait* w) {
     kr_sys_unlock(&l->lock);
 }
 
+/* `free` alone would keep the memory for this program, because other blocks lie around these. So the system
+ * first gets all whole pages in it. */
+KR_UNUSED static void kr_limits_free(void* block, size_t size) {
+#if defined(__linux__)
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    uintptr_t from = ((uintptr_t)block + page - 1u) & ~(page - 1u);
+    uintptr_t to = ((uintptr_t)block + size) & ~(page - 1u);
+    if (from < to) madvise((void*)from, to - from, MADV_DONTNEED);
+#endif
+    kr_free(block, size);
+}
+
 /* Ends the waits whose limit has passed. Returns how many. */
 KR_UNUSED static size_t kr_limits_check(void) {
     int64_t now = kr_time_timer_ns();
@@ -2150,8 +2162,10 @@ KR_UNUSED static size_t kr_limits_check(void) {
         }
         kr_limits_note_first(l, now);
         kr_sys_unlock(&l->lock);
-        kr_free(heap, room * sizeof(KrLimit));
-        kr_free(slots, room * sizeof(size_t));
+        if (room > 0) {
+            kr_limits_free(heap, room * sizeof(KrLimit));
+            kr_limits_free(slots, room * sizeof(size_t));
+        }
         while (won != NULL) {
             KrWait* next = won->next; /* it is gone after this */
             kr_wait_wake_with(won, &ready);
