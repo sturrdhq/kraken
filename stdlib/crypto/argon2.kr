@@ -63,12 +63,12 @@ pub fn argon2id(
     for i in 0usize..64 { seed72[i] = h0[i] }
     for lane in 0..lanes {
         let base = lane * lane_len
-        store_le32_72(&mut seed72, 68, lane as u32)
+        seed72.write_u32_le(68, lane as u32)
 
-        store_le32_72(&mut seed72, 64, 0u32)
+        seed72.write_u32_le(64, 0u32)
         argon2_h_prime_1024(&seed72, &mut mem[base])
 
-        store_le32_72(&mut seed72, 64, 1u32)
+        seed72.write_u32_le(64, 1u32)
         argon2_h_prime_1024(&seed72, &mut mem[base + 1])
     }
 
@@ -166,26 +166,8 @@ pub fn argon2id(
     }
 
     let mut final_bytes = [0u8; 1024]
-    for k in 0usize..128 {
-        let w = final_blk[k]
-        let off = k * 8
-        final_bytes[off] = w as u8
-        final_bytes[off + 1] = (w >> 8) as u8
-        final_bytes[off + 2] = (w >> 16) as u8
-        final_bytes[off + 3] = (w >> 24) as u8
-        final_bytes[off + 4] = (w >> 32) as u8
-        final_bytes[off + 5] = (w >> 40) as u8
-        final_bytes[off + 6] = (w >> 48) as u8
-        final_bytes[off + 7] = (w >> 56) as u8
-    }
+    for k in 0usize..128 { final_bytes.write_u64_le(k * 8, final_blk[k]) }
     return argon2_h_prime_bytes(&final_bytes, out_len)
-}
-
-fn store_le32_72(buf: &mut [u8; 72], off: usize, val: u32) {
-    buf[off] = val as u8
-    buf[off + 1] = (val >> 8) as u8
-    buf[off + 2] = (val >> 16) as u8
-    buf[off + 3] = (val >> 24) as u8
 }
 
 fn argon2_xor_blocks(
@@ -351,13 +333,13 @@ fn argon2_h_prime_1024(seed72: &[u8; 72], out: &mut [u64; 128]) {
     // r = ceil(1024 / 32) - 2 = 30 intermediate 32-byte slices, then 64 bytes from V_31.
     for step in 0usize..30 {
         let base = step * 4
-        out[base] = load_le64_64(&v, 0)
-        out[base + 1] = load_le64_64(&v, 8)
-        out[base + 2] = load_le64_64(&v, 16)
-        out[base + 3] = load_le64_64(&v, 24)
+        out[base] = v.read_u64_le(0)
+        out[base + 1] = v.read_u64_le(8)
+        out[base + 2] = v.read_u64_le(16)
+        out[base + 3] = v.read_u64_le(24)
         v = blake2b_fixed64(&v, 64)
     }
-    for j in 0usize..8 { out[120 + j] = load_le64_64(&v, j * 8) }
+    for j in 0usize..8 { out[120 + j] = v.read_u64_le(j * 8) }
 }
 
 /// Computes Argon2 H'(out_len, data1024) for arbitrary `out_len >= 4`.
@@ -389,17 +371,6 @@ fn argon2_h_prime_bytes(data: &[u8; 1024], out_len: usize) -> [u8] {
     let last = blake2b_fixed64(&v, tail_len)
     for i in 0..tail_len { out.push(last[i]) }
     return out
-}
-
-fn load_le64_64(buf: &[u8; 64], off: usize) -> u64 {
-    return (buf[off] as u64) |
-        (buf[off + 1] as u64 << 8) |
-        (buf[off + 2] as u64 << 16) |
-        (buf[off + 3] as u64 << 24) |
-        (buf[off + 4] as u64 << 32) |
-        (buf[off + 5] as u64 << 40) |
-        (buf[off + 6] as u64 << 48) |
-        (buf[off + 7] as u64 << 56)
 }
 
 fn blake2b_fixed64(data: &[u8; 64], out_len: usize) -> [u8; 64] {
@@ -495,18 +466,7 @@ struct Blake2b {
         blake2b_compress_block(&mut self.h, &self.buf, self.t_lo, self.t_hi, true)
 
         let mut out = [0u8; 64]
-        for i in 0usize..8 {
-            let w = self.h[i]
-            let off = i * 8
-            out[off] = w as u8
-            out[off + 1] = (w >> 8) as u8
-            out[off + 2] = (w >> 16) as u8
-            out[off + 3] = (w >> 24) as u8
-            out[off + 4] = (w >> 32) as u8
-            out[off + 5] = (w >> 40) as u8
-            out[off + 6] = (w >> 48) as u8
-            out[off + 7] = (w >> 56) as u8
-        }
+        for i in 0usize..8 { out.write_u64_le(i * 8, self.h[i]) }
         return out
     }
 }
@@ -532,17 +492,7 @@ fn blake2b_g(a: &mut u64, b: &mut u64, c: &mut u64, d: &mut u64, x: u64, y: u64)
 
 fn blake2b_compress_block(h: &mut [u64; 8], block: &[u8; 128], t_lo: u64, t_hi: u64, last: bool) {
     let mut m = [0u64; 16]
-    for i in 0usize..16 {
-        let j = i * 8
-        m[i] = (block[j] as u64) |
-            (block[j + 1] as u64 << 8) |
-            (block[j + 2] as u64 << 16) |
-            (block[j + 3] as u64 << 24) |
-            (block[j + 4] as u64 << 32) |
-            (block[j + 5] as u64 << 40) |
-            (block[j + 6] as u64 << 48) |
-            (block[j + 7] as u64 << 56)
-    }
+    for i in 0usize..16 { m[i] = block.read_u64_le(i * 8) }
 
     let mut v0 = h[0]
     let mut v1 = h[1]
