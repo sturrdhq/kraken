@@ -1,0 +1,150 @@
+=== a_written_pointer_is_one_sign_too_many
+fn half(x: int) -> int { return x / 2 }
+
+fn main() {
+    let count = 4
+    print(half(&count))
+}
+//> type mismatch: expected `int`, found `&int`
+=== another_kind_of_number_is_converted
+fn wide(x: float) -> float { return x }
+
+fn show(r: &int) { print(wide(r)) }
+
+fn main() { show(&4) }
+//> type mismatch: expected `float`, found `&int`
+//> write `r as float`
+=== a_smaller_number_is_converted
+fn show(r: &int) {
+    let a: i32 = r
+    print(a)
+}
+
+fn main() { show(&4) }
+//> type mismatch: expected `i32`, found `&int`
+//> write `r as i32`
+=== two_kinds_of_numbers
+fn show(r: &int, f: &float) { print(r + f) }
+
+fn main() { show(&4, &1.5) }
+//> cannot apply `+` to `int` and `float`
+//> convert one side explicitly with `as`
+=== a_number_that_can_be_missing
+fn find(m: &[str: int]) -> int? { return m.get("a") }
+
+fn main() { print(find(&["a": 1])) }
+//> type mismatch: expected `int?`, found `&int?`
+//> the number can be missing, so it isn't copied by itself: use `m.get("a").copy()`
+=== a_bool_that_can_be_missing
+fn find(m: &[str: bool]) -> bool? {
+    let on = m.get("a")
+    return on
+}
+
+fn main() { print(find(&["a": true])) }
+//> type mismatch: expected `bool?`, found `&bool?`
+//> the value can be missing, so it isn't copied by itself: use `on.copy()`
+=== a_list_of_pointers_is_no_list_of_numbers
+fn sum(xs: &[int]) -> int { return xs.len() as int }
+
+fn main() {
+    let a = 4
+    let all = [&a]
+    print(sum(&all))
+}
+//> type mismatch: expected `&[int]`, found `&[&int]`
+=== to_change_the_number_takes_a_star
+fn next(n: &mut int) { n += 1 }
+
+fn main() {
+    let mut a = 1
+    next(&mut a)
+    print(a)
+}
+//> cannot apply `+=` to `&mut int` and `int`
+//> to change what `n` points at, write a `*` in front:
+=== a_new_value_takes_a_star
+fn set(n: &mut int, other: &int) { n = other }
+
+fn main() {
+    let mut a = 1
+    set(&mut a, &5)
+    print(a)
+}
+//> type mismatch: expected `&mut int`, found `&int`
+//> to change what `n` points at, write a `*` in front:
+=== a_pointer_that_should_be_a_number
+fn main() {
+    let xs = [3, 1, 2]
+    let mut best = &xs[0]
+    best = 5
+    print(best)
+}
+//> type mismatch: expected `&int`, found `int`
+//> `best` only points at a value. For a value of its own, make it with `let mut best: int = xs[0]`
+=== a_pointer_that_should_count
+fn main() {
+    let xs = [3, 1, 2]
+    let mut best = &xs[0]
+    best += 1
+    print(best)
+}
+//> cannot apply `+=` to `&int` and `int`
+//> `best` only points at a value. For a value of its own, make it with `let mut best: int = xs[0]`
+=== a_pointer_or_a_number
+fn main() {
+    let xs = [3, 1, 2]
+    let mut best = &xs[0]
+    for x in &xs {
+        if x > best { best = x }
+    }
+    print(best)
+}
+//> type mismatch: expected `&int`, found `int`
+//> to let `best` point at `x`, write `&x`. For a number of its own, make it with `let mut best: int = xs[0]`
+=== the_number_from_before
+fn next(n: &mut int) -> int {
+    let old = n
+    *n += 1
+    return old
+}
+
+fn main() {
+    let mut a = 1
+    print(next(&mut a))
+}
+//> `n` was already moved
+//> `old` has the pointer now. To keep only the value from before, write `let old: int = n`
+=== a_kept_closure_takes_no_pointer
+fn later(r: &int) -> fn() -> &int { return || r }
+
+fn main() {
+    let a = 4
+    let f = later(&a)
+    print(f())
+}
+//> this closure can't take `r` along
+=== code_for_all_types_says_which_one
+struct Point { x: int }
+
+fn out[T](a: &T) -> T { return a }
+
+fn main() {
+    print(out(&4))
+    print(out(&Point(x: 1)))
+}
+//> type mismatch: expected `Point`, found `&Point`
+//> `a` is only borrowed here, so give a copy of it:
+=== a_number_that_changes_while_it_is_read
+fn main() {
+    let mut xs = [1, 2]
+    let first = &xs[0]
+    xs.push(first)
+    print(xs)
+}
+//> cannot push into `xs` while it is borrowed
+=== a_text_is_no_number
+fn show(r: &int, name: &str) { print(r + name) }
+
+fn main() { show(&4, "a") }
+//> cannot apply `+` to `int` and `&str`

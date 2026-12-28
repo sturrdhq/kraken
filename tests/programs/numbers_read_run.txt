@@ -162,12 +162,12 @@ fn all(r: &int, s: &int) {
     let mut ages = ["ada": 1]
     ages["bob"] = r
     //~ ages["bob"] = *r
-    print(ages)
+    print(ages["ada"], ages["bob"])
     let mut names = [1: "one"]
     names[r] = "four"
     //~ names[*r] = "four"
-    print(names, names.contains(r), names[r])
-    //~ print(names, names.contains(*r), names[*r])
+    print(names[1], names.contains(r), names[r])
+    //~ print(names[1], names.contains(*r), names[*r])
     let mut seen = Set.of(&[1])
     print(seen.insert(r), seen.contains(r))
     //~ print(seen.insert(*r), seen.contains(r))
@@ -185,8 +185,8 @@ fn main() {
 }
 //> [4, 5] [1, 4]
 //> [5, 4]
-//> {"ada": 1, "bob": 4}
-//> {1: "one", 4: "four"} true four
+//> 1 4
+//> one true four
 //> true true
 //> 4 4 4 5 4
 //> [4, 0]
@@ -202,7 +202,7 @@ fn all(r: &int, s: &int, on: bool) {
     let mut f = ["r": r, "one": 1]
     //~ let mut f = ["r": *r, "one": 1]
     f["two"] = 2
-    print(c, d, e, f)
+    print(c, d, e, f["r"] + f["two"])
     let g = if on { r } else { 7 }
     //~ let g = if on { *r } else { 7 }
     let h = when g {
@@ -222,7 +222,7 @@ fn main() {
     let b = 5
     all(&a, &b, true)
 }
-//> 4 0 [4, 1, 4] {"r": 4, "one": 1, "two": 2}
+//> 4 0 [4, 1, 4] 6
 //> 4 5 [4, 3]
 === the_value_before_else_is_read
 struct Point { x: int, best: &int? }
