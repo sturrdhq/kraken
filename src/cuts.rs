@@ -2,8 +2,9 @@
 //!
 //! Clang compiles a file again if anything in it changes. So a change must not move the cuts, or a new function would
 //! change all files behind it. Whether there is a cut between two functions only depends on the functions near it: every
-//! gap gets a score from the names, and one with the highest score far and wide is a cut. A file that is still long is
-//! cut again at its best gap, so that a change seldom builds a long file.
+//! gap gets a score from the names, and one with the highest score far and wide is a cut. In a build with `--release`, a
+//! file that is still long is cut again at its best gap, so that a change seldom builds a long file. In `--debug`, clang
+//! is quick enough for a long file, and more files would make the first build longer.
 
 use std::ops::Range;
 
@@ -19,8 +20,9 @@ fn reach(functions: usize) -> usize {
     }
 }
 
-/// The functions of a program, each with its source file, as one range for each C file.
-pub fn files(functions: &[(&str, usize)]) -> Vec<Range<usize>> {
+/// The functions of a program, each with its source file, as one range for each C file. With `again`, long files are cut
+/// once more.
+pub fn files(functions: &[(&str, usize)], again: bool) -> Vec<Range<usize>> {
     let reach = reach(functions.len());
     let scores: Vec<(bool, u64)> = (0..functions.len()).map(|at| score(functions, at)).collect();
     // Of two with the same score, the first one is the cut.
@@ -37,7 +39,10 @@ pub fn files(functions: &[(&str, usize)]) -> Vec<Range<usize>> {
     let ends = starts[1..].iter().copied().chain([functions.len()]);
     let mut files = Vec::new();
     for (start, end) in starts.iter().copied().zip(ends) {
-        cut_again(&scores, start..end, reach, &mut files);
+        match again {
+            true => cut_again(&scores, start..end, reach, &mut files),
+            false => files.push(start..end),
+        }
     }
     files
 }
@@ -96,55 +101,65 @@ mod tests {
         functions
     }
 
-    fn cut(program: &[(String, usize)]) -> Vec<Vec<(String, usize)>> {
+    fn cut(program: &[(String, usize)], again: bool) -> Vec<Vec<(String, usize)>> {
         let functions: Vec<(&str, usize)> = program.iter().map(|(name, source)| (&name[..], *source)).collect();
-        files(&functions).into_iter().map(|range| program[range].to_vec()).collect()
+        files(&functions, again).into_iter().map(|range| program[range].to_vec()).collect()
     }
 
     #[test]
     fn every_function_is_in_one_file_and_none_is_very_large() {
-        for count in [0, 1, 7, 8, 16, 17, 60, 99, 400, 699, 700, 1399, 1400, 3000, 9000] {
+        let counts = [0, 1, 7, 8, 16, 17, 60, 99, 400, 699, 700, 1399, 1400, 3000, 9000];
+        for (count, again) in counts.into_iter().flat_map(|count| [(count, false), (count, true)]) {
             let program = program(count);
-            let files = cut(&program);
+            let files = cut(&program, again);
             assert_eq!(files.concat(), program);
             let reach = reach(count);
-            assert!(files.iter().all(|file| file.len() <= reach * 2), "{count}: {:?}", files.iter().map(Vec::len).max());
-            assert!(count < 60 || files.len() >= 2, "{count}");
-            assert!(count < 60 || files.iter().all(|file| file.len() >= reach / 2), "{count}");
-            // Not fewer than the reach in a file on average.
-            assert!(files.len() <= 3 + count / reach, "{count}: {}", files.len());
+            let (longest, most) = match again {
+                // Not fewer than the reach in a file on average.
+                true => (reach * 2, 3 + count / reach),
+                // About one file for 33, 65 and 97 functions.
+                false => (reach * 6, 3 + count / (reach * 3 / 2)),
+            };
+            let at = format!("{count} {again}");
+            assert!(files.iter().all(|file| file.len() <= longest), "{at}: {:?}", files.iter().map(Vec::len).max());
+            assert!(count < 60 || files.len() >= 2, "{at}");
+            assert!(count < 60 || files.iter().all(|file| file.len() >= reach / 2), "{at}");
+            assert!(files.len() <= most, "{at}: {}", files.len());
         }
     }
 
     #[test]
     fn a_new_function_changes_two_files_at_most_nearly_always() {
         let program = program(600);
-        let before = cut(&program);
-        let mut changed = Vec::new();
-        for at in 0..=program.len() {
-            let mut more = program.clone();
-            let source = program[at.min(program.len() - 1)].1;
-            more.insert(at, (format!("brand_new_{at}"), source));
-            changed.push(cut(&more).iter().filter(|file| !before.contains(file)).count());
+        for again in [false, true] {
+            let before = cut(&program, again);
+            let mut changed = Vec::new();
+            for at in 0..=program.len() {
+                let mut more = program.clone();
+                let source = program[at.min(program.len() - 1)].1;
+                more.insert(at, (format!("brand_new_{at}"), source));
+                changed.push(cut(&more, again).iter().filter(|file| !before.contains(file)).count());
+            }
+            let all: usize = changed.iter().sum();
+            // 4 only once in 601: the new function is a cut, and the file in front of it gets so long that it is cut again.
+            let most = if again { 4 } else { 3 };
+            assert!(changed.iter().all(|count| (1..=most).contains(count)), "{again} {changed:?}");
+            assert!(changed.iter().filter(|count| **count > 2).count() <= 3, "{again} {changed:?}");
+            assert!(all < program.len() * 3 / 2, "{again} {all}");
         }
-        let all: usize = changed.iter().sum();
-        // 4 only once in 601: the new function is a cut, and the file in front of it gets so long that it is cut again.
-        assert!(changed.iter().all(|count| (1..=4).contains(count)), "{changed:?}");
-        assert!(changed.iter().filter(|count| **count > 2).count() <= 3, "{changed:?}");
-        assert!(all < program.len() * 3 / 2, "{all}");
     }
 
     #[test]
     fn no_cut_is_right_after_the_start_of_a_source_file() {
-        for first in 1..104 {
+        for (first, again) in (1..104).flat_map(|first| [(first, false), (first, true)]) {
             let functions: Vec<(String, usize)> =
                 (0..120).map(|i| (format!("work{i}"), usize::from(i >= first))).collect();
-            let files = cut(&functions);
+            let files = cut(&functions, again);
             let together = &functions[first..first + 16];
-            assert!(files.iter().any(|file| file.windows(16).any(|some| some == together)), "{first}");
+            assert!(files.iter().any(|file| file.windows(16).any(|some| some == together)), "{first} {again}");
             // Only close to the start and the end of the program, there is no cut in front of them.
             let is_first = files.iter().any(|file| file[0] == together[0]);
-            assert_eq!(is_first, first >= 8, "{first}");
+            assert_eq!(is_first, first >= 8, "{first} {again}");
         }
     }
 }

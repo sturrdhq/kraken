@@ -152,6 +152,7 @@ fn build_native_with_stats(
         registry,
         check_overflow,
         test_mode,
+        release,
         KR_SHARED_RUNTIME_H,
         KR_TASKS_SHARD_PREAMBLE,
     );
@@ -2616,7 +2617,7 @@ fn main() {
         src += "fn main() { print(f0(1) + f69(2)) }\n";
         let (module, reg) = lowered(&src);
         for release in [false, true] {
-            let mut sharded = emit_c_sharded(&module, &reg, false, false, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
+            let mut sharded = emit_c_sharded(&module, &reg, false, false, true, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
             sharded.shared_header.insert_str(0, header);
             sharded.uses_tls = true;
             sharded.helpers_shard.push_str(call);
@@ -2631,7 +2632,7 @@ fn main() {
     /// The shared header and the parts of a program, as clang gets them.
     fn header_and_parts(src: &str) -> (String, Vec<String>) {
         let (module, reg) = lowered(src);
-        let c = emit_c_sharded(&module, &reg, false, false, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
+        let c = emit_c_sharded(&module, &reg, false, false, true, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
         let parts: Vec<&str> = c.user_shards.iter().map(String::as_str).collect();
         let others: Vec<&str> = [&c.helpers_shard[..], &c.checks_shard].into_iter().chain(c.std_main_shard.as_deref()).collect();
         let program =
@@ -2701,7 +2702,7 @@ fn main() {
             src += "fn main() { print(f0(&[1], 1)) }\n";
             let (mut module, reg) = lowered(&src);
             crate::closure_versions::write_out(&mut module);
-            let c = emit_c_sharded(&module, &reg, false, false, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
+            let c = emit_c_sharded(&module, &reg, false, false, true, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
             (c.shared_header, c.user_shards)
         };
         let (header, parts) = program("each(xs, |x| t += x * k)");

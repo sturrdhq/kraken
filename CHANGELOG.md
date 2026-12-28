@@ -11,7 +11,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Faster
 
 - **The first build of a program with 60 functions or more is shorter**: Kraken only compiles the copies, comparisons and drops of types that the program needs, and the program's files no longer wait until SQLite and the runtime are compiled.
-- **A build after a change in a large program is shorter**: a long C file is cut once more, so a changed function builds less code again.
+- **A build with `--release` after a change in a large program is shorter**: a long C file is cut once more, so a changed function builds less code again.
 
 ## 0.5.0
 
