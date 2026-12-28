@@ -56,6 +56,8 @@ struct Symbol {
     addr: u64,
     /// Belongs to a section, so it isn't only a name for something in another file.
     defined: bool,
+    /// The program works without it. Then its address is 0.
+    weak: bool,
     /// How long it is, for a function in an ELF file. Everything else has a 0 here.
     len: u64,
 }
@@ -196,12 +198,12 @@ impl Binary {
                 let mut entries = Reader::new(&data, at);
                 for _ in 0..count {
                     let name = texts.checked_add(entries.u32()? as usize)?;
-                    let (kind, _, _, addr) = (entries.u8()?, entries.u8()?, entries.u16()?, entries.u64()?);
+                    let (kind, _, more, addr) = (entries.u8()?, entries.u8()?, entries.u16()?, entries.u64()?);
                     let name = text_at(&data, name)?;
                     let name = name.strip_prefix('_').unwrap_or(name).to_string();
                     // 0xe0: an entry for debuggers. 0x0e: it is in a section.
                     let defined = kind & 0xe0 == 0 && kind & 0x0e == 0x0e;
-                    symbols.push(Symbol { name, addr, defined, len: 0 });
+                    symbols.push(Symbol { name, addr, defined, weak: more & 0x40 != 0, len: 0 });
                 }
             }
             commands.at = start.checked_add(size)?;
@@ -276,13 +278,14 @@ impl Binary {
             let mut entries = Reader::new(&data, bytes.start);
             while entries.at < bytes.end {
                 let name = texts.checked_add(entries.u32()? as usize)?;
-                let (kind, _, section) = (entries.u8()? & 15, entries.u8()?, entries.u16()?);
+                let (kind, _, section) = (entries.u8()?, entries.u8()?, entries.u16()?);
+                let (weak, kind) = (kind >> 4 == 2, kind & 15);
                 let (value, len) = (entries.u64()?, entries.u64()?);
                 // From 0xff00 on, it isn't the number of a section.
                 let defined = section != 0 && section < 0xff00;
                 let start = if defined && is_object { sections.get(section as usize)?.addr } else { 0 };
                 let (name, addr) = (text_at(&data, name)?.to_string(), start.wrapping_add(value));
-                symbols.push(Symbol { name, addr, defined, len: if kind == FUNCTION { len } else { 0 } });
+                symbols.push(Symbol { name, addr, defined, weak, len: if kind == FUNCTION { len } else { 0 } });
             }
         }
         // The addresses in an object file are only in these lists.
@@ -319,6 +322,11 @@ impl Binary {
             found.entry(&symbol.name).and_modify(|addr| *addr = addr.filter(|addr| *addr == symbol.addr)).or_insert(Some(symbol.addr));
         }
         found.into_iter().filter_map(|(name, addr)| Some((name, addr?))).collect()
+    }
+
+    /// The names of what an object file needs from others.
+    pub fn needed(&self) -> HashSet<&str> {
+        self.symbols.iter().filter(|symbol| !symbol.defined && !symbol.weak).map(|symbol| &symbol.name[..]).collect()
     }
 
     /// Where something is in the file and in memory.

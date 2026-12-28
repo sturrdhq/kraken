@@ -900,6 +900,7 @@ fn text_and_bytes_give_the_right_answers() {
                     s.spawn(move || println!("{}", run(bin, &["sha256"])));
                     s.spawn(move || println!("{}", run(bin, &["locale"])));
                     s.spawn(move || run(bin, &["room"]));
+                    s.spawn(move || run(bin, &["utf8"]));
                     s.spawn(move || run(bin, &["threads"]));
                 });
             });
@@ -1836,7 +1837,7 @@ fn arguments_environment_input_and_exit_codes_work() {
             let got = outcome(command("exit").arg(code), b"");
             assert_eq!(
                 got,
-                (Some(wanted), "printed".into(), "error".into()),
+                (Some(wanted), "printed".into(), "error\n".into()),
                 "exit {code}"
             );
         }

@@ -522,9 +522,8 @@ FILES = "address answer bytes cookie form headers method reader request status t
 ERROR_ANSWER = "Response.error(self.status.copy()).write(false, false)"
 
 
-def copy_of_http(here, folder):
-    """Copies a part of the library, with the test program in the folder `http`. Returns the place of the program."""
-    source = os.path.join(folder, "calls-source")
+def copy_files(here, source):
+    """Copies the part of `http` that needs nothing private of `std/net` into the folder `http` in `source`."""
     os.makedirs(os.path.join(source, "http"), exist_ok=True)
     for name in FILES.split():
         with open(os.path.join(here, "http", f"{name}.kr")) as f:
@@ -534,6 +533,12 @@ def copy_of_http(here, folder):
             text = text.replace(ERROR_ANSWER, "[]")
         with open(os.path.join(source, "http", f"{name}.kr"), "w") as f:
             f.write(text)
+
+
+def copy_of_http(here, folder):
+    """Copies a part of the library, with the test program in the folder `http`. Returns the place of the program."""
+    source = os.path.join(folder, "calls-source")
+    copy_files(here, source)
     shutil.copy(os.path.join(here, "fuzz_calls.txt"), os.path.join(source, "http", "fuzz_calls.kr"))
     program = os.path.join(source, "main.kr")
     with open(program, "w") as f:

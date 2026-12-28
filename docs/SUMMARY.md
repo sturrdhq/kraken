@@ -136,10 +136,10 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 
 ## System
 
-- [c](std-c.md) — text and bytes for C.
+- [c](std-c.md) — text, bytes and structs for C.
 - [clock](std-clock.md) — time.
 - [exec](std-exec.md) — running other programs.
-- [os](std-os.md) — arguments, environment and input.
+- [os](std-os.md) — arguments, environment, input and fast output.
 - [sync](std-sync.md) — tasks, channels and locks.
 
 ## Storage and security

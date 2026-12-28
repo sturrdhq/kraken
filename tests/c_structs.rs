@@ -1,5 +1,6 @@
 //! Constants and structs of C: the values and the places of the fields come from the header, in every build.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -23,14 +24,40 @@ const STRUCTS_OUT: &str = include_str!("c_structs/structs.txt");
 const UNIONS_HEADER: &str = include_str!("c_structs/unions.h");
 const UNIONS: &str = include_str!("c_structs/unions.kr");
 const UNIONS_OUT: &str = include_str!("c_structs/unions.txt");
+const VALUES_HEADER: &str = include_str!("c_structs/values.h");
+/// Structs as arguments and results of C functions.
+const VALUES: &str = include_str!("c_structs/values.kr");
+const VALUES_OUT: &str = include_str!("c_structs/values.txt");
+const READ_HEADER: &str = include_str!("c_structs/read.h");
+const READ: &str = include_str!("c_structs/read.kr");
+const READ_OUT: &str = include_str!("c_structs/read.txt");
 const KEPT_HEADER: &str = include_str!("c_structs/kept.h");
 /// C keeps pointers into lists that Kraken changes.
 const KEPT: &str = include_str!("c_structs/kept.kr");
 const KEPT_OUT: &str = include_str!("c_structs/kept.txt");
+/// Two Kraken files use the structs of one of them.
+const SHAPES: [(&str, &str); 3] = [
+    ("shapes.h", include_str!("c_structs/shapes.h")),
+    ("shapes.kr", include_str!("c_structs/shapes.kr")),
+    ("main.kr", include_str!("c_structs/uses_shapes.kr")),
+];
+const SHAPES_OUT: &str = include_str!("c_structs/uses_shapes.txt");
+const WRONG_SHAPES_HEADER: &str = include_str!("c_structs/wrong_shapes.h");
+const WRONG_SHAPES: &str = include_str!("c_structs/wrong_shapes.kr");
+const WRONG_SHAPES_OUT: &str = include_str!("c_structs/wrong_shapes.txt");
 const ENDS_HEADER: &str = include_str!("c_structs/ends.h");
 /// Another task calls C while a loop waits for it, and closing a value calls C.
 const ENDS: &str = include_str!("c_structs/ends.kr");
 const ENDS_OUT: &str = include_str!("c_structs/ends.txt");
+
+/// Functions in a C file, and what `calls.h` says about them. The first ones are called by their name.
+const CALLS: [(&str, &str); 4] = [
+    ("kraken.toml", include_str!("c_structs/calls/kraken.toml")),
+    ("calls.h", include_str!("c_structs/calls/calls.h")),
+    ("calls.c", include_str!("c_structs/calls/calls.c")),
+    ("src/main.kr", include_str!("c_structs/calls/src/main.kr")),
+];
+const CALLS_OUT: &str = include_str!("c_structs/calls/out.txt");
 
 /// A new folder with programs, which is removed at the end.
 struct Folder(PathBuf);
@@ -46,7 +73,9 @@ impl Folder {
     }
 
     fn write(&self, path: &str, text: &str) {
-        fs::write(self.0.join(path), text).expect("a new file");
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().expect("a folder")).expect("a new folder");
+        fs::write(path, text).expect("a new file");
     }
 
     fn kraken(&self, args: &[&str]) -> Output {
@@ -253,6 +282,149 @@ fn unions_and_unknown_fields_work_as_in_c() {
     assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
 }
 
+#[test]
+fn structs_go_to_c_and_back_by_themselves() {
+    let folder = Folder::new(&[("values.h", VALUES_HEADER), ("main.kr", VALUES)]);
+    folder.write("parts.kr", &with_more_functions(VALUES));
+    std::thread::scope(|scope| {
+        for args in [["run", "--debug", "main.kr"], ["run", "--release", "main.kr"], ["run", "--release", "parts.kr"]] {
+            let folder = &folder;
+            scope.spawn(move || assert_eq!(folder.run(&args), VALUES_OUT, "{args:?}"));
+        }
+    });
+    assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
+}
+
+/// A program calls a C function that takes or gives a struct by its name if clang does the same for both, and through a
+/// small one if not. A comment in the header divides them.
+#[test]
+fn functions_with_structs_are_called_by_their_name() {
+    let folder = Folder::new(&CALLS);
+    let (_, program) = CALLS[3];
+    folder.write("src/parts.kr", &with_more_functions(program));
+    std::thread::scope(|scope| {
+        for args in [
+            ["run", "--debug", "src/main.kr"],
+            ["run", "--release", "src/main.kr"],
+            ["run", "--release", "src/parts.kr"],
+        ] {
+            let folder = &folder;
+            scope.spawn(move || assert_eq!(folder.run(&args), CALLS_OUT, "{args:?}"));
+        }
+    });
+    let made = folder.run(&["emit-c", "src/main.kr"]);
+    let by_name: BTreeSet<&str> =
+        made.split("KR_C_NAME(\"").skip(1).filter_map(|rest| Some(rest.split_once('"')?.0)).collect();
+    let (_, first) = CALLS[1].1.split_once("// Each of these").expect("the first functions");
+    let (first, _) = first.split_once("// These only").expect("the others");
+    let names = first.lines().filter_map(|line| line.split_once('(')?.0.rsplit([' ', '*']).next());
+    assert_eq!(by_name, names.chain(["div"]).collect());
+
+    // The header is compared with each declaration, also if nothing calls the function.
+    for (declared, wrong) in [
+        ("fn nothing(b: big)", "fn nothing(b: point)"),
+        ("fn make(a: i64) -> big", "fn make(a: f64) -> big"),
+        ("fn kept() -> big", "fn kept() -> quad"),
+    ] {
+        let name = declared[3..].split('(').next().expect("a name");
+        let (block, _) = program.split_once("struct Scene").expect("the end of the block");
+        folder.write("src/wrong.kr", &(block.replace(declared, wrong) + "fn main() {}\n"));
+        let said = folder.error(&["build", "src/wrong.kr"]);
+        assert!(said.contains(&format!("`{name}` is different in \"calls.h\"")), "{said}");
+    }
+}
+
+/// If only the next call or a variable needs what C gives, eight such results share a place on the stack. Each level of
+/// `deep` needs room for its two variables and for a few copies.
+#[test]
+fn results_that_are_soon_used_share_their_place() {
+    let header = "#pragma once\n#include <stdint.h>\ntypedef struct { int64_t all[40]; } block;\n\
+        typedef struct { int64_t n; block b; } holder;\n\
+        block turn(block b);\nint64_t sum(block b);\nint64_t here(void);\n";
+    let source = "#include \"deep.h\"\nblock turn(block b) { b.all[1] += b.all[0]; return b; }\n\
+        int64_t sum(block b) { return b.all[1] - b.all[0]; }\n\
+        int64_t here(void) { return (int64_t)(intptr_t)__builtin_frame_address(0); }\n";
+    let program = r#"extern "C" from "deep.h" {
+    struct block { all: [i64; 40] }
+    struct holder { n: i64, b: block }
+    fn turn(b: block) -> block
+    fn sum(b: block) -> i64
+    fn here() -> i64
+}
+
+fn deep(n: i64, top: i64) -> i64 {
+    if n == 0 { return top - here() }
+    let mut a = block(all: [n; 40])
+    let mut h = holder(n: n, b: block(all: [n + 1; 40]))
+    a = turn(a)
+    a = turn(turn(a))
+    h.b = turn(h.b)
+    h.b = turn(turn(h.b))
+    let mut t = sum(turn(a.copy()))
+    t += sum(turn(turn(h.b.copy())))
+    let second = turn(a.copy()).all[1]
+    let last = sum(turn(a.copy()))
+    let used = deep(n - 1, top)
+    if t + second + last + a.all[1] + h.b.all[1] != 26 * n + 9 {
+        print("wrong", n, t, second, last)
+    }
+    return used
+}
+
+fn main() { print((deep(20, 0) - deep(10, 0)) / 10 < 2600) }
+"#;
+    let toml = "[package]\nname = \"deep\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"deep.c\"]\ninclude = [\".\"]\n";
+    let files = [("kraken.toml", toml), ("deep.h", header), ("deep.c", source), ("src/main.kr", program)];
+    assert_eq!(Folder::new(&files).run(&["run", "--release", "src/main.kr"]), "true\n");
+}
+
+/// A header that changes can make a function one that has to go through a small one.
+#[test]
+fn a_function_that_moves_into_the_header_is_seen() {
+    let program = "extern \"C\" from \"n.h\" {\n    struct three { a: i64, b: i64, c: i64 }\n    fn first(t: three) -> i64\n}\n\n\
+                   fn main() { print(first(three(a: 1, b: 2, c: 3))) }\n";
+    let start = "#include <stdint.h>\ntypedef struct { int64_t a, b, c; } three;\n";
+    let folder = Folder::new(&[
+        (
+            "kraken.toml",
+            "[package]\nname = \"n\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"n.c\"]\ninclude = [\".\"]\n",
+        ),
+        ("n.h", &format!("{start}int64_t first(three t);\n")),
+        ("n.c", "#include \"n.h\"\n#ifndef IN_HEADER\nint64_t first(three t) { return t.a; }\n#endif\n"),
+        ("src/main.kr", program),
+    ]);
+    let is_by_name = || folder.run(&["emit-c", "src/main.kr"]).contains("KR_C_NAME(\"first\")");
+    assert_eq!(folder.run(&["run", "src/main.kr"]), "1\n");
+    assert!(is_by_name());
+    folder.write("n.h", &format!("{start}#define IN_HEADER\nstatic int64_t first(three t) {{ return t.b; }}\n"));
+    assert_eq!(folder.run(&["run", "src/main.kr"]), "2\n");
+    assert!(!is_by_name());
+    folder.write("n.h", &format!("{start}int64_t first(three t);\n"));
+    assert_eq!(folder.run(&["run", "src/main.kr"]), "1\n");
+    assert!(is_by_name());
+}
+
+/// The file with the function has another small C file than the one with the struct.
+#[test]
+fn structs_of_another_file_go_to_c_by_themselves() {
+    let folder = Folder::new(&SHAPES);
+    folder.write("wrong_shapes.h", WRONG_SHAPES_HEADER);
+    folder.write("wrong_shapes.kr", WRONG_SHAPES);
+    for kind in ["--debug", "--release"] {
+        assert_eq!(folder.run(&["run", kind, "main.kr"]), SHAPES_OUT, "{kind}");
+    }
+    assert_eq!(folder.error(&["build", "wrong_shapes.kr"]), WRONG_SHAPES_OUT);
+}
+
+#[test]
+fn values_behind_pointers_of_c_can_be_copied() {
+    let folder = Folder::new(&[("read.h", READ_HEADER), ("main.kr", READ)]);
+    for mode in ["--debug", "--release"] {
+        assert_eq!(folder.run(&["run", mode, "main.kr"]), READ_OUT, "{mode}");
+    }
+    assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
+}
+
 /// With optimizations too, a loop doesn't keep an item in a register while C can look at it.
 #[test]
 fn c_and_a_loop_see_the_same_items() {
@@ -288,6 +460,10 @@ fn wrong_structs_say_what_c_has() {
         ("unions.h", UNIONS_HEADER, refused!("wrong_unions")),
         ("unions.h", UNIONS_HEADER, refused!("refused_unions")),
         ("unions.h", UNIONS_HEADER, refused!("refused_pointers")),
+        ("values.h", VALUES_HEADER, refused!("wrong_values")),
+        ("values.h", VALUES_HEADER, refused!("refused_values")),
+        ("values.h", VALUES_HEADER, refused!("refused_copies")),
+        ("read.h", READ_HEADER, refused!("refused_read")),
     ] {
         let folder = Folder::new(&[(name, header), ("main.kr", program)]);
         assert_eq!(folder.error(&["build", "main.kr"]), want);

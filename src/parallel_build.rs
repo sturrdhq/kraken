@@ -401,16 +401,20 @@ fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool, cpu: &Cpu
     flags
 }
 
-fn build_runtime_c(uses_tasks: bool, cleans_up: bool) -> String {
+fn build_runtime_c(uses_tasks: bool, cleans_up: bool, uses_writers: bool) -> String {
     let mut src = String::with_capacity(KRAKEN_RUNTIME_H.len() + KRAKEN_TEXT_H.len() + 4096);
     if uses_tasks {
         src.push_str("#define KR_TASKS 1\n");
+    }
+    if uses_writers {
+        src.push_str(codegen_c::USES_WRITERS);
     }
     if cleans_up {
         // `kr_crash` is in the piece with the tasks.
         src.push_str(codegen_c::CLEANS_UP);
         src.push_str("#define KR_CRASH_LINK extern\n");
     }
+    src.push_str(codegen_c::SHOWS);
     // Export `kr_hash_keys` with external linkage so `kr_hash_u64` stays inlineable in shards
     // while sharing the single OS-randomized hash key initialized in `runtime.o`.
     let rt_body = KRAKEN_RUNTIME_H.replacen(
@@ -914,7 +918,7 @@ fn compile_sharded_once(
     let rt_flags = runtime_compile_flags(release, werror, sharded.cleans_up, cpu);
 
     // Prepare runtime.o lookup.
-    let runtime_c = build_runtime_c(sharded.uses_tasks, sharded.cleans_up);
+    let runtime_c = build_runtime_c(sharded.uses_tasks, sharded.cleans_up, sharded.uses_writers);
     let rt_hash = runtime_object_key(version, &rt_flags, cpu, &runtime_c);
     let rt_obj_path = cache_root.join(format!("runtime-{rt_hash}.o"));
     let runtime_cached = cache::has(&rt_obj_path);
@@ -1285,7 +1289,8 @@ fn compile_sharded_once(
 /// float formatter, SipHash, Two-Way search, BigInt float parser) lives once in
 /// `runtime.o`, keeping every shard free of heavy POSIX headers (`<pthread.h>`,
 /// `<signal.h>`, `<sys/mman.h>`, `<unistd.h>`).
-static KR_SHARED_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
+static KR_SHARED_RUNTIME_H: &str = concat!(
+    r#"#define _POSIX_C_SOURCE 200809L
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
 #elif defined(__linux__) && !defined(_GNU_SOURCE)
@@ -1383,6 +1388,10 @@ typedef struct KrStr {
     size_t len;
     size_t cap;
 } KrStr;
+typedef struct KrShown {
+    KrStr* text;
+    struct KrShown* outer;
+} KrShown;
 
 /* `none` is the length SIZE_MAX, because an empty text has the pointer NULL. */
 typedef struct KrOpt_strview {
@@ -1440,6 +1449,21 @@ KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_room(size_t mor
 KR_CALM extern bool kr_rt_can_have(size_t bytes);
 KR_NOINLINE extern size_t kr_rt_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at);
 
+/* If the disk is full, for example, these crash. */
+extern void kr_rt_print_u64(uint64_t v, char after);
+extern void kr_rt_print_i64(int64_t v, char after);
+extern void kr_rt_print_u128(kr_u128 v, char after);
+extern void kr_rt_print_i128(kr_i128 v, char after);
+extern void kr_rt_print_f32(float v, char after);
+extern void kr_rt_print_f64(double v, char after);
+extern void kr_rt_print_char(uint32_t v, char after);
+extern void kr_rt_print_bool(bool v, char after);
+extern void kr_rt_print_text(const uint8_t* text, size_t len, char after);
+extern void kr_rt_show_out(KrStr* to);
+extern void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints);
+extern void kr_rt_show_str(KrStr* to, KrStrView s, bool prints);
+extern void kr_rt_show_quoted(KrStr* to, KrStrView s, bool prints);
+
 /* None of the following crashes, or only in a way that ends the whole program. */
 KR_NOINLINE KR_COLD KR_CALM extern _Noreturn void kr_rt_fatal(const char* msg);
 
@@ -1474,22 +1498,14 @@ KR_CALM extern size_t kr_rt_utf8_encode(uint32_t cp, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_f32(float v, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_f64(double v, uint8_t* out);
 
-KR_CALM extern void kr_rt_print_u64(uint64_t v, char after);
-KR_CALM extern void kr_rt_print_i64(int64_t v, char after);
-KR_CALM extern void kr_rt_print_u128(kr_u128 v, char after);
-KR_CALM extern void kr_rt_print_i128(kr_i128 v, char after);
-KR_CALM extern void kr_rt_print_f32(float v, char after);
-KR_CALM extern void kr_rt_print_f64(double v, char after);
-KR_CALM extern void kr_rt_print_char(uint32_t v, char after);
-KR_CALM extern void kr_rt_print_bool(bool v, char after);
-KR_CALM extern void kr_rt_print_text(const uint8_t* text, size_t len, char after);
-KR_CALM extern void kr_rt_show_out(KrStr* to);
-KR_CALM extern void kr_rt_show_stop(void);
-KR_CALM extern void kr_rt_show_start(KrStr* to);
-KR_CALM extern void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints);
-KR_CALM extern void kr_rt_show_str(KrStr* to, KrStrView s, bool prints);
-KR_CALM extern void kr_rt_show_quoted(KrStr* to, KrStrView s, bool prints);
+KR_CALM extern void kr_rt_show_start(KrShown* shown, KrStr* to);
+KR_CALM extern void kr_rt_show_end(const KrShown* shown);
 KR_CALM extern void kr_rt_show_quoted_char(KrStr* to, uint32_t c);
+KR_CALM extern void kr_rt_print_error(KrStrView text);
+struct iovec;
+KR_CALM extern int kr_rt_out_all(int fd, struct iovec* parts, int count);
+KR_CALM extern bool kr_rt_out_is_gone(int fd, int err);
+KR_CALM extern bool kr_rt_c_printed(void);
 
 KR_CALM extern KrStrView kr_rt_strview_trim_wide(KrStrView s);
 KR_CALM extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
@@ -1546,14 +1562,18 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_print_char kr_rt_print_char
 #define kr_print_bool kr_rt_print_bool
 #define kr_print_text kr_rt_print_text
+#define kr_print_error kr_rt_print_error
+#define kr_out_all kr_rt_out_all
+#define kr_out_is_gone kr_rt_out_is_gone
+#define KR_C_PRINTED kr_rt_c_printed()
 #define kr_show_out kr_rt_show_out
-#define kr_show_stop kr_rt_show_stop
+#define kr_show_end kr_rt_show_end
 #define kr_show_start kr_rt_show_start
 #define kr_show_text kr_rt_show_text
 #define kr_show_str kr_rt_show_str
 #define kr_show_quoted kr_rt_show_quoted
 #define kr_show_quoted_char kr_rt_show_quoted_char
-#define KR_SHOW_MOST 4096u
+#define KR_SHOW_MOST 65536u
 #define kr_strview_trim_wide kr_rt_strview_trim_wide
 #define kr_text_find kr_rt_text_find
 #define kr_text_plain_end kr_rt_text_plain_end
@@ -1867,9 +1887,6 @@ KR_UNUSED static inline void kr_show_own(KrStr* to, KrStr text, bool prints) {
     kr_show_str(to, kr_str_as_view(&text), prints);
     kr_str_drop(&text);
 }
-KR_UNUSED static inline void kr_show_crashed(const bool* crashes) {
-    if (KR_UNLIKELY(*crashes)) kr_show_stop();
-}
 KR_UNUSED static inline bool kr_text_contains(KrStrView s, KrStrView needle) {
     return kr_text_find(s, needle, 0) != KR_NOT_FOUND;
 }
@@ -1983,7 +2000,9 @@ KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
     *out = (int64_t)(negative ? 0u - value : value);
     return KR_PARSE_OK;
 }
-"#;
+"#,
+    include_str!("runtime/writer_hooks.h"),
+);
 
 /// Preamble injected into `std_main.c` when `KR_TASKS` (`std/net`) is enabled.
 static KR_TASKS_SHARD_PREAMBLE: &str = r#"#include <errno.h>
@@ -2051,9 +2070,13 @@ void kr_rt_print_f64(double v, char after) { kr_print_f64(v, after); }
 void kr_rt_print_char(uint32_t v, char after) { kr_print_char(v, after); }
 void kr_rt_print_bool(bool v, char after) { kr_print_bool(v, after); }
 void kr_rt_print_text(const uint8_t* text, size_t len, char after) { kr_print_text(text, len, after); }
+void kr_rt_print_error(KrStrView text) { kr_print_error(text); }
+int kr_rt_out_all(int fd, struct iovec* parts, int count) { return kr_out_all(fd, parts, count); }
+bool kr_rt_out_is_gone(int fd, int err) { return kr_out_is_gone(fd, err); }
+bool kr_rt_c_printed(void) { return KR_C_PRINTED; }
 void kr_rt_show_out(KrStr* to) { kr_show_out(to); }
-void kr_rt_show_stop(void) { kr_show_stop(); }
-void kr_rt_show_start(KrStr* to) { kr_show_start(to); }
+void kr_rt_show_start(KrShown* shown, KrStr* to) { kr_show_start(shown, to); }
+void kr_rt_show_end(const KrShown* shown) { kr_show_end(shown); }
 void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints) { kr_show_text(to, text, len, prints); }
 void kr_rt_show_str(KrStr* to, KrStrView s, bool prints) { kr_show_str(to, s, prints); }
 void kr_rt_show_quoted(KrStr* to, KrStrView s, bool prints) { kr_show_quoted(to, s, prints); }
@@ -2085,11 +2108,12 @@ mod tests {
     use crate::runtime::{
         KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H,
         KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
+        KRAKEN_WRITER_H,
     };
 
     #[test]
     fn runtime_c_exports_hash_keys_cleanly() {
-        let rt = build_runtime_c(false, false);
+        let rt = build_runtime_c(false, false, false);
         assert!(
             rt.contains("extern KrHashKeys kr_hash_keys;\nKrHashKeys kr_hash_keys;"),
             "expected kr_hash_keys export in runtime.c"
@@ -2182,6 +2206,7 @@ mod tests {
         let std = [
             KRAKEN_MAP_H, KRAKEN_BYTES_H, KRAKEN_SYS_H, KRAKEN_FS_H, KRAKEN_OS_H, KRAKEN_CLOCK_H, KRAKEN_EXEC_H,
             KRAKEN_SYNC_H, KRAKEN_NET_H, KRAKEN_TLS_H, KRAKEN_SQLITE_H, KRAKEN_COMPRESS_H, KRAKEN_RANDOM_H,
+            KRAKEN_WRITER_H,
         ];
         writers.extend(std);
         let has: HashSet<&str> = generated_names(KR_SHARED_RUNTIME_H).chain(generated_names(KR_TASKS_SHARD_PREAMBLE)).collect();
@@ -2193,6 +2218,11 @@ mod tests {
             "kr_fmt_eight_digits",
             "kr_fmt_sixteen_digits",
             "kr_show_escape",
+            "kr_line_out",
+            "kr_out_failed",
+            "kr_show_cut",
+            "kr_shown_here",
+            "kr_crash",
         ];
         let names: HashSet<&str> = writers.iter().flat_map(|text| generated_names(text)).collect();
         // Names such as `kr_max_{ty}`: what is before the `{` and after the `}`.
