@@ -3930,7 +3930,7 @@ impl Doc {
                     depth = depth.saturating_sub(1);
                 }
                 TokenKind::LBrace if depth == 0 => return false,
-                TokenKind::DotDot if depth == 0 => return true,
+                TokenKind::DotDot | TokenKind::DotDotEq if depth == 0 => return true,
                 _ => {}
             }
         }
@@ -5000,7 +5000,8 @@ impl Doc {
             items.extend(self.methods_of(self.analysis.methods(id), Some(value), snippets));
         } else {
             let added = self.analysis.methods_of_built_in(ty.target());
-            let is_new = |m: &&Symbol| !methods_on(ty).any(|known| known.name == m.name);
+            // One of the program is used instead of a built-in one for letters.
+            let is_new = |m: &&Symbol| !methods_on(ty).any(|known| known.name == m.name && known.on != On::Letter);
             items.extend(self.methods_of(added.filter(is_new), Some(value), snippets));
             for of_trait in &value.limits {
                 let functions = self.analysis.methods(*of_trait);
@@ -5017,6 +5018,7 @@ impl Doc {
                 _ if value.is_new && m.changes && !m.signature.contains("->") => false,
                 "copy" => !is_mut && can_copy(&ty.copied()),
                 "extend" => can_copy(ty.target()),
+                _ if m.on == On::Letter => self.analysis.method_of(ty, m.name).is_none(),
                 _ => true,
             };
             let methods = methods_on(ty).filter(can_run);
@@ -6034,7 +6036,7 @@ impl Around<'_> {
                 self.expr(left);
                 self.expr(right);
             }
-            ExprKind::Range { start, end } => start.iter().chain(end).for_each(|e| self.expr(e)),
+            ExprKind::Range { start, end, .. } => start.iter().chain(end).for_each(|e| self.expr(e)),
             ExprKind::Index { object, index } => {
                 self.expr(object);
                 self.expr(index);
@@ -6825,6 +6827,48 @@ fn main() {
     print(c.area(2), Shape.area(&c, 3), p.area(4), n.area(by: 5), Other().area(), 5.area(1))
 }
 ";
+
+    /// A `char` and a `u8` have `is_letter`, unless the program has one of its own for them.
+    #[test]
+    fn the_kind_of_a_letter() {
+        let kinds = |before: &str, ty: &str| -> Vec<String> {
+            let all = labels(&format!("{before}fn f(x: {ty}) {{\n    x.|\n}}\n"));
+            all.into_iter().filter(|name| name.starts_with("is_")).collect()
+        };
+        for ty in ["char", "u8", "&char", "&mut u8"] {
+            assert_eq!(kinds("", ty), ["is_digit", "is_letter", "is_space"], "{ty}");
+        }
+        for ty in ["int", "u16", "bool"] {
+            assert_eq!(kinds("", ty), [""; 0], "{ty}");
+        }
+        let own = "trait Kind {\n    /// Mine.\n    fn is_letter(self) -> str\n}\nimpl Kind for char {\n    fn is_letter(self) -> str { return \"\" }\n}\n";
+        let mut names = kinds(own, "char");
+        names.sort();
+        assert_eq!(names, ["is_digit", "is_letter", "is_space"]);
+        assert_eq!(kinds(own, "u8"), ["is_digit", "is_letter", "is_space"]);
+        let call = "fn f(c: char, b: u8) { print(c.is_letter(), b.is_letter()) }\n";
+        let on = |before: &str, at: &str| hover(&format!("{before}{}", call.replace(at, &format!("{}|{}", &at[..4], &at[4..]))));
+        assert!(on("", "c.is_letter").contains("True for a letter of any language"));
+        assert!(on(own, "c.is_letter").contains("-> str"));
+        assert!(on(own, "b.is_letter").contains("True for a letter of any language"));
+    }
+
+    #[test]
+    fn bytes_have_methods_of_text() {
+        let of_text = ["starts_with", "ends_with", "split", "trim", "lines"];
+        for ty in ["&[u8]", "[u8; 4]", "&mut [u8]"] {
+            let all = labels(&format!("fn f(x: {ty}) {{\n    x.|\n}}\n"));
+            assert!(of_text.iter().all(|name| all.contains(&name.to_string())), "{ty}: {all:?}");
+            assert_eq!(all.iter().filter(|name| *name == "contains" || *name == "index_of").count(), 2, "{ty}: {all:?}");
+        }
+        let all = labels("fn f(x: &[int]) {\n    x.|\n}\n");
+        assert!(!of_text.iter().any(|name| all.contains(&name.to_string())), "{all:?}");
+        let types = "fn f(x: &[u8]) {\n    let parts = x.split(\",\")\n    let trimmed = x.trim()\n    let at = x.index_of(\"ab\")\n    print(parts, trimmed, at)\n}\n";
+        for (name, ty) in [("parts", "[&[u8]]"), ("trimmed", "&[u8]"), ("at", "usize?")] {
+            let shown = hover(&types.replacen(&format!("let {name}"), &format!("let |{name}"), 1));
+            assert!(shown.contains(&format!("{name}: {ty}")), "{shown}");
+        }
+    }
 
     #[test]
     fn a_function_of_a_trait_has_one_name() {
@@ -8496,6 +8540,10 @@ fn main() {
             include_str!("../tests/programs/quoted_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all = crate::analysis::tests::library();
@@ -9589,6 +9637,10 @@ fn main() {
             include_str!("../tests/programs/quoted_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
@@ -10381,6 +10433,17 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             let sent = open(&program(right)).2;
             assert_eq!(sent[0].get("params").get("diagnostics").to_string(), "[]", "{right}");
         }
+        // What a pointer of C points to.
+        let block_with_pointers =
+            block_with_more.replace("}\n}", "}\n    fn next() -> *mut Event\n    fn last() -> *Key?\n}");
+        let program = |rest: &str| {
+            format!(
+                "import \"std/c\"\n{block_with_pointers}fn main() {{\n    let key = last() else {{ return }}\n    {rest}\n}}\n"
+            )
+        };
+        let members = labels(&program("print(c.read(next()).|)"));
+        assert!(["kind", "key"].iter().all(|name| members.contains(&name.to_string())), "{members:?}");
+        assert!(hover(&program("print(c.read(key).do|wn)")).contains("down: bool"));
         // The names of parameters are only for Kraken.
         let marked = block.replace("(r:", "(|r:") + "fn main() {}\n";
         assert!(ask(&marked, "rename", vec![("newName", "rect".into())]).get("error").is_null());

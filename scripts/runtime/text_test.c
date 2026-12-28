@@ -5,6 +5,7 @@
  *   text_test threads  many threads use every function at the same time
  *   text_test huge X   sizes that do not fit must end in a panic (X: hex, base64, add)
  *   text_test sha256   the processor's instructions give the same hashes as the plain way
+ *   text_test utf8     the check for UTF-8 finds the same place as a simple one
  *   text_test room     a text made of a list keeps only little room for more
  *   text_test locale   numbers must not depend on the system's language settings
  *   text_test speed    how fast each function is (not part of the tests)
@@ -16,6 +17,7 @@
 #include "bytes.h"
 #include <locale.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <time.h>
 
 #define CHECK(ok, what)                                                        \
@@ -370,6 +372,97 @@ static void sha256(void) {
 #endif
 }
 
+/* The offset of the first byte that isn't part of valid UTF-8, or `len`. This works out each character and looks whether
+ * its number can be written like that. */
+static size_t simple_utf8(const uint8_t* p, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        size_t size = p[i] < 0x80u ? 1 : (p[i] & 0xE0u) == 0xC0u ? 2 : (p[i] & 0xF0u) == 0xE0u ? 3 : (p[i] & 0xF8u) == 0xF0u ? 4 : 0;
+        if (size == 0 || size > len - i) return i;
+        uint32_t c = size == 1 ? p[i] : p[i] & (0x7Fu >> size);
+        for (size_t k = 1; k < size; k++) {
+            if ((p[i + k] & 0xC0u) != 0x80u) return i;
+            c = c << 6 | (p[i + k] & 0x3Fu);
+        }
+        static const uint32_t least[] = {0, 0, 0x80, 0x800, 0x10000};
+        if (c < least[size] || c > 0x10FFFFu || (c >= 0xD800u && c <= 0xDFFFu)) return i;
+        i += size;
+    }
+    return len;
+}
+
+static void same_place(const uint8_t* p, size_t len) {
+    size_t want = simple_utf8(p, len);
+    size_t got = kr_utf8_valid_up_to(p, len);
+    if (got != want) {
+        fprintf(stderr, "FAILED: %zu bytes, the first wrong one is at %zu and not at %zu:", len, want, got);
+        for (size_t i = want < 20 ? 0 : want - 20; i < len && i < want + 20; i++) fprintf(stderr, " %02X", p[i]);
+        fprintf(stderr, "\n");
+        exit(1);
+    }
+}
+
+static void utf8(void) {
+    /* The text ends where the memory ends that the program can read, so a look behind it stops the test. */
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t* memory = (uint8_t*)mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(memory != MAP_FAILED, "memory for the texts");
+    CHECK(mprotect(memory, page, PROT_NONE) == 0 && mprotect(memory + 2 * page, page, PROT_NONE) == 0, "pages that nobody can read");
+    uint8_t* start = memory + page;
+    uint8_t* end = memory + 2 * page;
+    static const char* const parts[] = {"a", "\u00FC", "\u4E2D", "\U0001F600", "a\U0001F600", "ab\u00FCcd ", "\u0436\u0438 ",
+                                        "\u07FF\u0800\uD7FF\uE000\uFFFF\U00010000\U0010FFFF\x7F"};
+    static const uint8_t odd[] = {0x00, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF,
+                                  0xE0, 0xE1, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xFF};
+    /* Each length, also in the middle of a character, and one wrong byte at each place. */
+    for (size_t part = 0; part < sizeof(parts) / sizeof(*parts); part++) {
+        size_t size = strlen(parts[part]);
+        /* Only ASCII after a place, which can be in the middle of a character. */
+        for (size_t cut = 0; cut <= 300; cut++) {
+            uint8_t* p = end - 300;
+            for (size_t i = 0; i < 300; i++) p[i] = i < cut ? (uint8_t)parts[part][i % size] : 'x';
+            same_place(p, 300);
+        }
+        for (size_t len = 0; len <= 210; len++) {
+            for (size_t ascii = 0; ascii < 2; ascii++) {
+                uint8_t* p = end - len;
+                size_t before = ascii == 0 || len < 70 ? 0 : 70;
+                for (size_t i = 0; i < len; i++) p[i] = i < before ? 'x' : (uint8_t)parts[part][(i - before) % size];
+                same_place(p, len);
+                if (len % 7u != 0 && len > 40) continue;
+                for (size_t i = 0; i < len; i++) {
+                    uint8_t old = p[i];
+                    for (size_t k = 0; k < sizeof(odd); k++) {
+                        p[i] = odd[k];
+                        same_place(p, len);
+                    }
+                    p[i] = old;
+                }
+                memmove(start, p, len);
+                same_place(start, len);
+            }
+        }
+    }
+    /* Each pair of first bytes, with others behind it, in a short text and across the edges of the blocks in a long one. */
+    static const size_t places[] = {1, 28, 29, 30, 31, 77, 78, 79};
+    for (uint32_t pair = 0; pair < 65536u; pair++) {
+        for (uint32_t rest = 0; rest < 9; rest++) {
+            static const uint8_t others[] = {0x41, 0x80, 0xBF};
+            const uint8_t four[4] = {(uint8_t)(pair >> 8), (uint8_t)pair, others[rest / 3], others[rest % 3]};
+            memset(end - 12, 'x', 12);
+            memcpy(end - 7, four, 4);
+            same_place(end - 12, 12);
+            uint8_t* p = end - 100;
+            memset(p, 'x', 100);
+            memcpy(p, "\u00FC\u00FC", 4);
+            size_t at = places[(pair * 9u + rest) % 8u] + 4;
+            memcpy(p + at, four, 4);
+            same_place(p, 100);
+        }
+    }
+    munmap(memory, 3 * page);
+}
+
 /* How much room a text has after it took over a list with `len` bytes and room for `cap`. */
 static size_t room_after(size_t len, size_t cap) {
     KrStr s = {(uint8_t*)kr_xmalloc(cap), len, cap};
@@ -407,11 +500,12 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "threads") == 0) threads();
     else if (strcmp(mode, "huge") == 0 && argc > 2) huge(argv[2]);
     else if (strcmp(mode, "sha256") == 0) sha256();
+    else if (strcmp(mode, "utf8") == 0) utf8();
     else if (strcmp(mode, "room") == 0) room();
     else if (strcmp(mode, "locale") == 0) locale();
     else if (strcmp(mode, "speed") == 0) speed();
     else {
-        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|room|locale|speed\n");
+        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|utf8|room|locale|speed\n");
         return 2;
     }
     return 0;

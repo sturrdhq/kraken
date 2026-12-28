@@ -76,6 +76,8 @@ struct Waiting {
     free: usize
     // How many connections are taken over. It is here because a lock of its own would make every server larger.
     taken: int
+    // Until when the server says nothing more about visitors that it can't take.
+    quiet_until: int
 
     fn new(most: usize) -> Waiting {
         let mut starts: [Entry] = []
@@ -85,7 +87,15 @@ struct Waiting {
             starts.push(Entry.new(load, 0, i))
             rings.push(Ring(bytes: 0, silent: 0, new: 0, mark: i))
         }
-        return Waiting(most: most, bytes: 0, entries: starts, rings: rings, free: 0, taken: 0)
+        return Waiting(
+            most: most,
+            bytes: 0,
+            entries: starts,
+            rings: rings,
+            free: 0,
+            taken: 0,
+            quiet_until: 0,
+        )
     }
 
     /// Drops silent ones until there is room for so many bytes. Returns how much those in other groups have lost for it, or

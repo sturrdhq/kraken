@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::arm_numbers::Ends;
 use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Literal, Program, TypeExpr, UnaryOp};
 use crate::names::module_of;
 use crate::span::{Diagnostic, Span};
@@ -313,6 +314,15 @@ impl Type {
         ty
     }
 
+    /// The type of the items in arrays, also in arrays of arrays: `T` for `[[T; 2]; 3]`, and `T` for `T`.
+    pub fn in_arrays(&self) -> &Type {
+        let mut ty = self;
+        while let Type::Array(inner, _) = ty {
+            ty = inner;
+        }
+        ty
+    }
+
     /// The values that something with this result gives: `int` and `str` for `int fails str`, and nothing for `void`.
     pub fn results(&self) -> impl Iterator<Item = &Type> {
         let (ok, err) = match self {
@@ -559,6 +569,16 @@ impl FromSource {
     }
 }
 
+/// A `&[u8]`, which a text in quotes can be.
+pub fn bytes_view() -> Type {
+    Type::make_ref(false, Type::List(Box::new(Type::Int(IntType::U8))))
+}
+
+/// True for `[u8]` and `[u8; N]`.
+pub fn is_bytes(ty: &Type) -> bool {
+    matches!(ty, Type::List(item) | Type::Array(item, _) if **item == Type::Int(IntType::U8))
+}
+
 /// The functions of text that are written in C. They are checked and called like declared ones, with
 /// the signature that `sig` gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -588,6 +608,13 @@ pub enum TextOp {
     FromUtf8,
     /// `str.from_utf8(bytes)` with a list that is given away. Its memory becomes the text.
     TakeUtf8,
+    /// `trim` for bytes. The one for text also knows the white space that isn't ASCII.
+    TrimBytes,
+    /// `lines` for bytes.
+    LinesOfBytes,
+    /// The opposite of `Bytes`, for what the IR does with bytes as with text. The result can have bytes that aren't text, so
+    /// no program gets it.
+    AsText,
 }
 
 impl TextOp {
@@ -613,9 +640,48 @@ impl TextOp {
         })
     }
 
-    /// The method `name` of a `[u8]`, a `[u8; N]` or a pointer to one.
+    /// The method `name` of a `[u8]`, `[u8; N]` or `&[u8]`.
     pub fn of_bytes(name: &str) -> Option<Self> {
-        (name == "text").then_some(Self::OfBytes)
+        Some(match name {
+            "contains" => Self::Contains,
+            "index_of" => Self::Find,
+            "starts_with" => Self::StartsWith,
+            "ends_with" => Self::EndsWith,
+            "split" => Self::Split,
+            "trim" => Self::TrimBytes,
+            "lines" => Self::LinesOfBytes,
+            "text" => Self::OfBytes,
+            _ => return None,
+        })
+    }
+
+    /// Whether a list has a method with this name too, which takes one item: `bytes.contains(0)`.
+    pub fn can_take_item(self) -> bool {
+        matches!(self, Self::Contains | Self::Find)
+    }
+
+    /// `sig` for bytes: every text in it is a `&[u8]`.
+    pub fn sig_of_bytes(self) -> FnSig {
+        fn of_bytes(ty: Type) -> Type {
+            match ty {
+                Type::StrView => bytes_view(),
+                Type::Ref { mutable: false, inner } if *inner == Type::Str => bytes_view(),
+                Type::List(item) => Type::List(Box::new(of_bytes(*item))),
+                Type::Optional(inner) => Type::Optional(Box::new(of_bytes(*inner))),
+                ty => ty,
+            }
+        }
+        if self == Self::OfBytes {
+            return self.sig();
+        }
+        let sig = self.sig();
+        let name = match self {
+            Self::Find => "[u8].index_of".to_string(),
+            _ => sig.name.replace("str.", "[u8]."),
+        };
+        let renamed = |name: String| if name == "text" { "bytes".to_string() } else { name };
+        let params = sig.params.into_iter().map(|(name, ty, default)| (renamed(name), of_bytes(ty), default)).collect();
+        FnSig { name, params, return_type: of_bytes(sig.return_type), ..self.sig() }
     }
 
     /// The one function that is written after the name of the type itself, like `char.from`.
@@ -664,17 +730,60 @@ impl TextOp {
             Self::ParseFloat => ("str.parse_float", vec![], opt(Type::Float(FloatType::F64))),
             Self::Bytes => ("str.bytes", vec![], bytes),
             Self::OfBytes => ("[u8].text", vec![], opt(Type::StrView)),
+            Self::TrimBytes => ("str.trim", vec![], Type::StrView),
+            Self::LinesOfBytes => ("str.lines", vec![], list(Type::StrView)),
+            Self::AsText => ("text_of_bytes", vec![("bytes", bytes)], Type::StrView),
             Self::CharFrom => ("char.from", vec![("n", Type::Int(IntType::U32))], opt(Type::Char)),
             Self::FromUtf8 => ("str.from_utf8", vec![("bytes", bytes)], opt(Type::Str)),
             Self::TakeUtf8 => ("str.from_utf8", vec![("bytes", own_bytes.clone())], Type::Str),
         };
-        let has_self = !matches!(self, Self::CharFrom | Self::FromUtf8 | Self::TakeUtf8);
+        let has_self = !matches!(self, Self::AsText | Self::CharFrom | Self::FromUtf8 | Self::TakeUtf8);
         let data = if self == Self::OfBytes { own_bytes.clone() } else { Type::Str };
         let itself = has_self.then(|| ("self", Type::make_ref(self.changes(), data)));
         let mut sig = FnSig::built_in(name, itself.into_iter().chain(params), return_type);
         // Bytes that aren't text come back.
         sig.error_type = (self == Self::TakeUtf8).then_some(own_bytes);
         sig
+    }
+}
+
+/// The methods of a letter that ask what kind it is. A `char` and a `u8` have them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LetterOp {
+    /// 0 to 9
+    IsDigit,
+    /// What Unicode calls alphabetic. For a `u8`, a to z and A to Z.
+    IsLetter,
+    /// The white space that `trim` takes away. For a `u8` only the one of ASCII.
+    IsSpace,
+}
+
+impl LetterOp {
+    pub fn method(name: &str) -> Option<Self> {
+        match name {
+            "is_digit" => Some(Self::IsDigit),
+            "is_letter" => Some(Self::IsLetter),
+            "is_space" => Some(Self::IsSpace),
+            _ => None,
+        }
+    }
+
+    /// Whether a value of this type has these methods.
+    pub fn is_for(ty: &Type) -> bool {
+        matches!(ty, Type::Char | Type::Int(IntType::U8))
+    }
+
+    /// What to write for a method of another language, such as `isalpha`.
+    pub fn instead_of(name: &str) -> Option<&'static str> {
+        let short = name.to_lowercase().replace('_', "");
+        let kind = short.strip_prefix("is")?;
+        Some(match kind.strip_prefix("ascii").unwrap_or(kind) {
+            "digit" | "numeric" | "number" => "`is_digit()`",
+            "alpha" | "alphabetic" | "letter" => "`is_letter()`",
+            "whitespace" | "space" | "blank" => "`is_space()`",
+            "alnum" | "alphanumeric" => "`is_letter() || is_digit()`",
+            _ => return None,
+        })
     }
 }
 
@@ -1329,8 +1438,10 @@ pub struct ConstArm {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArmValue {
-    /// Written so that equal values are the same text, see `literal_value`.
-    Known(String),
+    /// Written so that equal values are the same text, see `literal_value`. The name of the constant comes after it.
+    Known(String, Option<String>),
+    /// The whole numbers or letters that the arm stands for, and how it is written.
+    Numbers(Ends, String),
     /// The full name of a constant of C.
     InC(String),
 }
@@ -1481,11 +1592,30 @@ pub struct TypeRegistry {
     pub c_layouts: HashMap<String, CLayout>,
     /// The functions that are written in C.
     pub c_functions: HashSet<String>,
+    /// Those of them that take or give a struct, and that clang says a program can call by their name in C.
+    pub c_by_name: HashSet<String>,
     /// What each parameter of a C function is, if one of them is a `clicked.data`.
     pub c_params: HashMap<String, Vec<CParam>>,
     /// The types of function values that can be a closure with variables of its own. Such a value has a counter, see
     /// `is_counted`. Each type is here without its `from`.
     pub counted: HashSet<FnType>,
+}
+
+/// The largest struct that a function can get in registers. With only decimal numbers, it can be twice as large on ARM.
+const IN_REGISTERS: usize = 16;
+
+/// Whether a function in C gets the address for a larger result like a first argument. On ARM it has a register of its own.
+pub const RESULT_BY_ADDRESS: bool = cfg!(target_arch = "x86_64");
+
+/// How a struct of C goes from the program to the small function that calls C, or back. In which registers it is depends
+/// on the type of each field: two `f32` can be in two of them, and an `f32` with an `i32` is in one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CWay {
+    /// Both know everything about it.
+    Itself,
+    /// As this many numbers of 8 bytes, because the program doesn't know all of its fields.
+    Words(usize),
+    Pointer,
 }
 
 /// Where a struct of C has its fields, as clang says it.
@@ -3527,7 +3657,6 @@ impl TypeRegistry {
         self.is_auto_copy(ty) && !self.pointer_sites.contains(&site)
     }
 
-    /// Whether a value of this type has a pointer of C in it, also behind a `&`.
     /// The structs of C that a union has as a field, or in one.
     pub fn structs_in_unions(&self) -> HashSet<String> {
         let mut found = HashSet::new();
@@ -3542,6 +3671,87 @@ impl TypeRegistry {
             Type::Struct(name) if !found.insert(name.clone()) => {}
             part => self.add_c_structs(part, found),
         });
+    }
+
+    /// How an argument that is the struct `name` goes to the small function in C.
+    pub fn way_to_c(&self, name: &str) -> CWay {
+        let size = self.c_layouts[name].size;
+        match self.is_all_known(name) {
+            true if size <= IN_REGISTERS || size <= 2 * IN_REGISTERS && self.is_all_float(name) => CWay::Itself,
+            false if size <= IN_REGISTERS => CWay::Words(size.div_ceil(8)),
+            // This way it's only copied once.
+            _ => CWay::Pointer,
+        }
+    }
+
+    /// The same for a result. One that is larger than four vectors is always in memory, and the one who calls says where.
+    pub fn way_from_c(&self, name: &str) -> CWay {
+        let size = self.c_layouts[name].size;
+        if size > 4 * IN_REGISTERS || self.is_all_known(name) { CWay::Itself } else { CWay::Words(size.div_ceil(8)) }
+    }
+
+    /// Whether the program calls this C function itself, and not through a small one that knows the header. Then a struct
+    /// isn't copied for the small one. For that, clang has to pass the struct in Kraken just like the one in C.
+    pub fn calls_itself(&self, function: &str) -> bool {
+        let sig = self.functions.get(function).filter(|_| self.c_by_name.contains(function));
+        sig.is_some_and(|sig| {
+            let mut types = sig.params.iter().map(|(_, ty, _)| ty).chain([&sig.return_type]);
+            types.all(
+                |ty| !matches!(ty, Type::Struct(name) if self.c_layouts[name].size == 0 || !self.is_all_known(name)),
+            )
+        })
+    }
+
+    /// Whether the program calls this C function itself, and gets a struct that is too large for registers.
+    pub fn gives_in_memory(&self, function: &str) -> bool {
+        self.calls_itself(function) && self.is_large_in_c(&self.functions[function].return_type)
+    }
+
+    /// Whether this is a struct of C that is too large for registers, apart from one with only decimal numbers on ARM.
+    pub fn is_large_in_c(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Struct(name) if self.c_layouts[name].size > IN_REGISTERS)
+    }
+
+    /// Whether a C function on ARM gets the address of a copy if a program gives it this struct. Four `f64` go in registers.
+    pub fn goes_by_address(&self, name: &str) -> bool {
+        let size = self.c_layouts[name].size;
+        size > 2 * IN_REGISTERS || size > IN_REGISTERS && !(self.is_all_float(name) && self.smallest_part(name) == 8)
+    }
+
+    /// The size of the smallest number in a struct of C.
+    pub fn smallest_part(&self, name: &str) -> usize {
+        let fields = self.structs[name].fields.iter().zip(&self.c_layouts[name].fields);
+        let sizes = fields.map(|((_, ty, _), place)| match ty.in_arrays() {
+            Type::Struct(inner) => self.smallest_part(inner),
+            _ => place.align,
+        });
+        sizes.min().unwrap_or(1)
+    }
+
+    /// Whether everything in a struct is an `f32` or an `f64`.
+    fn is_all_float(&self, name: &str) -> bool {
+        self.structs[name].fields.iter().all(|(_, ty, _)| match ty.in_arrays() {
+            Type::Struct(inner) => self.is_all_float(inner),
+            ty => matches!(ty, Type::Float(_)),
+        })
+    }
+
+    /// Whether a struct of C has only what its fields in Kraken say, so that both have the same type for clang.
+    fn is_all_known(&self, name: &str) -> bool {
+        let layout = &self.c_layouts[name];
+        let mut order: Vec<_> = self.structs[name].fields.iter().zip(&layout.fields).collect();
+        order.sort_by_key(|(_, place)| place.at);
+        let (mut end, mut align) = (0usize, 1);
+        let has_no_gap = order.into_iter().all(|((_, ty, _), place)| {
+            let is_next = place.at == end.next_multiple_of(place.align);
+            (end, align) = (place.at + place.size, align.max(place.align));
+            is_next && !matches!(ty.in_arrays(), Type::Struct(inner) if !self.is_all_known(inner))
+        });
+        !layout.is_union
+            && !layout.has_more
+            && has_no_gap
+            && layout.align == align
+            && layout.size == end.next_multiple_of(align)
     }
 
     pub fn is_c_union(&self, name: &str) -> bool {
@@ -3561,6 +3771,7 @@ impl TypeRegistry {
         self.c_layouts.get(name).is_some_and(|c| c.is_union || c.has_more)
     }
 
+    /// Whether a value of this type has a pointer of C in it, also behind a `&`.
     pub fn holds_c_pointer(&self, ty: &Type) -> bool {
         let mut unknown = None;
         self.finds_c_pointer(ty, &mut HashSet::new(), &mut unknown) || unknown.is_some()

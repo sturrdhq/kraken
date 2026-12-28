@@ -1,7 +1,11 @@
 //! A line goes out in one piece, with its end, also if many tasks print at the same time.
 
+use std::io::Read;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 /// A folder that is removed when the test ends.
 struct Folder(PathBuf);
@@ -97,16 +101,63 @@ fn slow(k: int) {
     print(all)
 }
 
-fn weak(k: int) {
+/// Shows itself with a `print`, which crashes too.
+struct Talks { all: [Weak] }
+
+impl Debug for Talks {
+    fn string(&self) -> str {
+        print("inside", self.all)
+        return str("never")
+    }
+}
+
+/// `count` of them, and only the last one crashes.
+fn weak_ones(count: int) -> [Weak] {
     let mut all: [Weak] = []
-    for i in 0..2000 { all.push(Weak(n: i == 1999 ? 2 : 0)) }
-    let _ = sync.catch_panic(|| shown(&all))
+    for i in 0..count { all.push(Weak(n: i == count - 1 ? 2 : 0)) }
+    return all
+}
+
+fn weak(k: int) {
+    let all = weak_ones([3, 2000, 9000, 20000][k % 4])
+    let _ = sync.catch_panic(|| { print("weak", k, all, "end") })
+    print("after", k)
+    let talks = Talks(all: weak_ones(3))
+    let _ = sync.catch_panic(|| { print("outside", k, talks, "end") })
     print("after", k)
 }
 
-fn shown(all: &[Weak]) -> int {
-    print(all)
-    return 1
+/// Lines of all sizes. Each one has to be one write.
+fn sizes() {
+    let mut plain: [Plain] = []
+    for i in 0..100 {
+        let text = many("line\n", i * i)
+        print(i, text, "end")
+        print(f"{text}{i}")
+        plain.push(Plain(n: i, name: text.copy()))
+        if i < 40 { print(plain, i) }
+        print(text, text, i, text, 0.5, text, text, true, text)
+    }
+}
+
+/// How many lines can't be written.
+fn caught(k: int) -> int {
+    let long = many("x", 5000)
+    let quiet = [Quiet(n: k), Quiet(n: k)]
+    let mut failed = 0
+    for i in 0..100 {
+        if !sync.catch_panic(|| { print("line", k, long, i) }) { failed += 1 }
+        if !sync.catch_panic(|| { print("list", quiet, long, i) }) { failed += 1 }
+    }
+    return failed
+}
+
+fn full() {
+    let mut all: [sync.Task[int]] = []
+    for k in 0..8 { all.push(sync.spawn(|| caught(k))) }
+    let mut failed = 0
+    for one in sync.wait_each(all) { failed += one }
+    os.eprint(f"{failed} failed")
 }
 
 fn errors(k: int) {
@@ -116,6 +167,18 @@ fn errors(k: int) {
 
 fn main() {
     let args = os.args()
+    if args[1] == "sizes" {
+        sizes()
+        return
+    }
+    if args[1] == "full" {
+        full()
+        return
+    }
+    if args[1] == "crash" {
+        print("before")
+        print("weak", 0, weak_ones(args[2].parse_int() else 1), "end")
+    }
     let work = when str(args[1]) {
         "values" { values }
         "long" { long }
@@ -170,6 +233,84 @@ fn check(way: &str, program: &Path, what: &str, tasks: usize, expected: impl Fn(
     assert!(wanted.is_empty(), "{way}, {what}: {} different lines are missing", wanted.len());
 }
 
+/// What `sizes` prints.
+fn sizes() -> Vec<String> {
+    let mut plain: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
+    for i in 0..100 {
+        let text = "line\n".repeat(i * i);
+        lines.push(format!("{i} {text} end\n"));
+        lines.push(format!("{text}{i}\n"));
+        plain.push(format!("Plain(n: {i}, name: \"{}\")", text.replace('\n', "\\n")));
+        if i < 40 {
+            lines.push(format!("[{}] {i}\n", plain.join(", ")));
+        }
+        lines.push(format!("{text} {text} {i} {text} 0.5 {text} {text} true {text}\n"));
+    }
+    lines
+}
+
+/// A socket keeps the writes apart. On macOS it only takes such large ones after this.
+fn has_room(socket: &UnixDatagram) {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+    }
+    let (level, names) = if cfg!(target_os = "macos") { (0xffff, [0x1001, 0x1002]) } else { (1, [7, 8]) };
+    for name in names {
+        // SAFETY: the system only reads the number, and only during the call.
+        assert_eq!(unsafe { setsockopt(socket.as_raw_fd(), level, name, &(1 << 20), 4) }, 0);
+    }
+}
+
+fn check_writes(way: &str, program: &Path) {
+    let (ours, theirs) = UnixDatagram::pair().unwrap();
+    for end in [&ours, &theirs] {
+        has_room(end);
+    }
+    let mut child = Command::new(program).arg("sizes").stdout(Stdio::from(OwnedFd::from(theirs))).spawn().unwrap();
+    ours.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut buffer = vec![0; 1 << 20];
+    for line in sizes() {
+        let (mut read, mut writes) = (Vec::new(), 0);
+        while read.len() < line.len() {
+            let n = ours.recv(&mut buffer).unwrap();
+            read.extend_from_slice(&buffer[..n]);
+            writes += 1;
+        }
+        assert!(read == line.as_bytes(), "{way}: a line of {} bytes is wrong", line.len());
+        assert!(writes == 1 || line.len() > 65536, "{way}: {writes} writes for {} bytes", line.len());
+    }
+    assert!(child.wait().unwrap().success(), "{way}");
+}
+
+/// The reader is slow, and the output never waits for it.
+fn check_slow_reader(way: &str, program: &Path) {
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    theirs.set_nonblocking(true).unwrap();
+    let output = Stdio::from(OwnedFd::from(theirs));
+    let mut child = Command::new(program).arg("sizes").stdout(output).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let mut read = Vec::new();
+    ours.read_to_end(&mut read).unwrap();
+    assert!(child.wait().unwrap().success(), "{way}");
+    let wanted = sizes().concat();
+    assert!(read == wanted.as_bytes(), "{way}: {} of {} bytes", read.len(), wanted.len());
+}
+
+/// A file with a limit, as a disk that is full. Each `print` that doesn't fit crashes, and the others can go on.
+fn check_full(way: &str, program: &Path, file: &Path) {
+    let shell = format!("trap '' XFSZ; ulimit -f 1000; exec '{}' full >'{}'", program.display(), file.display());
+    let out = Command::new("sh").args(["-c", &shell]).output().unwrap();
+    let errors = String::from_utf8_lossy(&out.stderr);
+    let printed = std::fs::read(file).unwrap().iter().filter(|c| **c == b'\n').count();
+    let failed = 1600 - printed;
+    assert!((50..250).contains(&printed), "{way}: {printed} lines");
+    assert!(errors.contains(&format!("{failed} failed\n")), "{way}: {printed} lines, {errors:.500}");
+    let message = "kraken panic: can't write the output: File too large\n";
+    assert_eq!(errors.matches(message).count(), failed, "{way}");
+}
+
 fn check_all(way: &str, more: &str, options: &[&str]) {
     let folder = Folder(std::env::temp_dir().join(format!("kraken_print_{way}_{}", std::process::id())));
     std::fs::create_dir_all(&folder.0).unwrap();
@@ -200,14 +341,31 @@ fn check_all(way: &str, more: &str, options: &[&str]) {
     check(way, &program, "loud", 20, |k| vec![(1000, "inside".to_string()), (1, list(1000, &format!("loud {k}")))]);
     check(way, &program, "slow", 20, |k| vec![(1, list(1000, &format!("slow {k}")))]);
 
-    // After a crash in the middle of a line, the others can print, and on lines of their own.
+    // A crash in the middle of a line: all that came before is there, and what comes next is on a line of its own.
+    let cut = |count: usize| format!("[{}", "weak 7, ".repeat(count - 1));
     let out = run(&program, "weak", 20, 1);
-    assert_eq!(String::from_utf8_lossy(&out.stderr).matches("kraken panic: list index").count(), 20, "{way}");
-    let lines = counted(&out.stdout);
-    let (after, cut): (Vec<_>, Vec<_>) = lines.iter().partition(|(_, line)| line.starts_with("after "));
-    assert_eq!(after.len(), 20, "{way}, weak: {} lines", lines.len());
-    assert!(cut.iter().all(|(_, line)| list(2000, "weak 7").starts_with(line.as_str())), "{way}, weak");
-    assert_eq!(cut.iter().map(|(count, _)| count).sum::<usize>(), 20, "{way}, weak");
+    assert_eq!(String::from_utf8_lossy(&out.stderr).matches("kraken panic: list index").count(), 40, "{way}");
+    let mut wanted = vec![(20, format!("inside {}", cut(3)))];
+    for k in 0..20 {
+        wanted.push((1, format!("weak {k} {}", cut([3, 2000, 9000, 20000][k % 4]))));
+        wanted.extend([(2, format!("after {k}")), (1, format!("outside {k} "))]);
+    }
+    wanted.sort_by(|a, b| a.1.cmp(&b.1));
+    let found = counted(&out.stdout);
+    let different = found.iter().filter(|line| !wanted.contains(line)).map(|(count, line)| (count, line.len()));
+    assert!(found == wanted, "{way}, weak: {:?}", different.collect::<Vec<_>>());
+    for count in [3, 20000] {
+        let out = Command::new(&program).args(["crash", &count.to_string()]).output().unwrap();
+        assert!(
+            out.stdout == format!("before\nweak 0 {}\n", cut(count)).as_bytes(),
+            "{way}, crash: {} bytes",
+            out.stdout.len()
+        );
+    }
+
+    check_writes(way, &program);
+    check_slow_reader(way, &program);
+    check_full(way, &program, &folder.0.join("full.txt"));
 
     let found = counted(&run(&program, "errors", 20, 0).stderr);
     let wanted: Vec<_> = (0..10).map(|k| (10, k.to_string().repeat(200_000))).collect();

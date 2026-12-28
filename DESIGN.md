@@ -53,8 +53,19 @@ let ratio: f64 = 0.5
 - **Literals**:
   - Integers: decimal (`1_000_000`), hex (`0xFF`), binary (`0b1010_0101`), octal (`0o755`), with optional type suffix (`255u8`, `100i32`). Untyped integer literals adapt to the expected integer type (`let b: u8 = 255`) or default to `i64` (`int`). In `2..name.len()` and `(hex ? 3 : 2) + n` the other side gives the type.
   - Floats: `3.14`, `1e-5`, optional suffix (`1.0f32`). Untyped floats default to `f64` (`float`).
-  - Characters: `'a'`, `'\n'`, `'🦀'` (single quotes, distinct from `"str"` and `u8`).
+  - Characters: `'a'`, `'\n'`, `'🦀'` (single quotes, distinct from `"str"`). A letter that is one byte is a `u8` where one is needed, as a
+    number is: `b == '0'`, `b - '0'`, `out.push('\n')`, `let sep: u8 = ','`, `when b { '+' | '-' { .. } _ { .. } }`. That only counts for a letter
+    that is written there. `let c = 'a'` is a `char`, and `c as u8` still says that it becomes a number. `'é'` has 2 bytes, so it is an
+    error there. It costs nothing: the C code has the number. `kraken lint` takes an `as u8` away that isn't needed any more.
   - **String literals**: `"hello"` is a `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). Where a `str` is needed, it is a `str` of its own: `User(name: "Ada")`. See [A `&str` where a `str` is needed](#a-str-where-a-str-is-needed).
+    Where a `&[u8]` is needed, it is the bytes of the text: `line.starts_with("GET")`, `line[..3] == "GET"`, `out.extend("\r\n")`,
+    `when method { "GET" { .. } _ { .. } }`. Like a letter for a `u8`, that only counts for text that is written there. The bytes of a
+    variable `name` are `name.bytes()`. It costs nothing: the bytes are already in the program.
+  - A letter can be asked what it is, as a `char` and as a `u8`: `c.is_digit()` (0 to 9), `c.is_letter()` and `c.is_space()`. For a `char`,
+    letters are the ones of all languages (what Unicode calls alphabetic, as in Rust), and white space is what `trim` takes away. For a `u8`,
+    only the ones of ASCII count, because `é` has two bytes. `is_letter()` looks at one `char`, and words in some languages also have signs
+    that aren't letters. If the program has a trait with a function of the same name for `char` or `u8`, that one is used. Only a program
+    that calls `is_letter()` for a `char` has the table of all letters, which takes 3.9 KB.
 - **No implicit conversions**: Different widths, signed/unsigned types, and floats never mix silently (`u8 + i32` is a compile error). Use explicit `as` casts (`b as i32`, `count as f64`). Optional `?` types are disallowed directly after `as` so `x as int ? a : b` always parses unambiguously as `(x as int) ? a : b`.
 - **Built-in numeric constants**:
   - `.min`, `.max` on every integer and float type (`u8.max`, `i32.min`, `i128.max`, `int.max`, `f32.max`)
@@ -80,7 +91,7 @@ let ratio: f64 = 0.5
   - Pointer equality (`&a == &b` / `pa == pb` on other `&T` or `&mut T` types) compares memory addresses; dereference (`*pa == *pb`) to compare the pointed-to values.
 - Boolean: `&&`, `||`, `!`
 - Ternary: `cond ? then_expr : else_expr` (right-associative; both branches must match type; short-circuiting)
-- Range: `0..5` (half-open: `0, 1, 2, 3, 4`)
+- Range: `0..5` leaves out its end (`0, 1, 2, 3, 4`), and `0..=5` has it. Both work in a `for`, in an index such as `xs[1..=3]` and in an arm of a `when`. Between two letters only `..=` is allowed, because in `'0'..'9'` the `9` would be missing without a word.
 
 ---
 
@@ -144,6 +155,27 @@ when key {
     _ {}
 }
 ```
+
+An arm can be a range, for whole numbers and letters:
+
+```kraken
+let kind = when byte {
+    '0'..='9' { "digit" }
+    'a'..='z' | 'A'..='Z' | '_' { "letter" }
+    _ { "something else" }
+}
+let what = when status {
+    200..300 { "fine" }
+    404 { "not found" }
+    400..=499 { "their mistake" }
+    _ { "our mistake" }
+}
+```
+
+- The first arm that fits counts, so `404` can come before `400..=499`. An arm that never runs, because the ones before it have all of its values, is an error. So is a range without a value in it, such as `9..=0`.
+- Each end is a value or a constant, but not one of C, whose value the compiler doesn't have here.
+- If the arms have every value of the type, there is no `_` to write: `0..=127 { .. } 128..=255 { .. }` for a `u8`. If only a few are missing, the message names them.
+- In C, a range is two comparisons in the order of the arms, and single values that follow each other are a `switch`. `case 48 ... 57` was up to 7 times slower: with comparisons, clang can look at many bytes of a list at once.
 
 The name has to be a constant that exists. A wrong name is an error, and never a new variable that takes every value. Over an enum, a name is a variant of it.
 
@@ -211,6 +243,17 @@ struct Tree {
   | `xs.reverse()`, `xs.swap(i, j)` | Turns the order around, or swaps two items. |
   | `xs.contains(item)`, `xs.index_of(item) -> usize?` | Whether an item is there, and the position of the first one. They also work on a `[T; N]` and a `&[T]`. |
 
+  Bytes, so a `[u8]`, a `[u8; N]` and a `&[u8]`, have some methods of text too. They work the same as there, but give bytes:
+
+  | Method | What it gives |
+  | :--- | :--- |
+  | `b.contains("GET")`, `b.index_of("\r\n") -> usize?` | The same as above for several bytes. The argument decides: `b.index_of(',')` looks for one byte. |
+  | `b.starts_with(bytes)`, `b.ends_with(bytes)` | `bool` |
+  | `b.split(separator) -> [&[u8]]`, `b.lines() -> [&[u8]]` | All parts, without copying the bytes. A loop over them, `.len()` and `[i]` make no list. |
+  | `b.trim() -> &[u8]` | The bytes without white space at both ends. Only that of ASCII counts, because the bytes don't have to be text. |
+
+  Two `&[u8]` can also be compared with `<`, as two texts can.
+
   - `extend` is checked like `fn extend[T](xs: &mut [T] from others, others: &[T])`, so a list can't be added to itself: write `xs.extend(&xs.copy())`. Items that close by themselves can't be copied, so for those there is only `append`.
   - For items without memory of their own, `extend` and `copy` copy all of them at once. For a list of bytes, `index_of` and `contains` use the fast search of the C library.
 
@@ -265,7 +308,7 @@ struct Tree {
 
 ### Owned `str` vs Zero-Copy `&str` View
 - **`str`**: Owns its UTF-8 bytes and frees them automatically when the owning variable's block ends. Borrows cleanly as `&str` via `&s`.
-- **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, parts such as `s[0..5]`, `s[5..]` and `s[..5]`, or `&owned_str`).
+- **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, parts such as `s[0..5]`, `s[0..=4]`, `s[5..]` and `s[..5]`, or `&owned_str`).
 - **Safety**: Protected by lexical block-depth tracking (Section 5.3) — a `&str` can never outlive the `str` whose bytes it points into.
 
 ### A `&str` Where a `str` Is Needed
@@ -348,6 +391,7 @@ let port = "8080".parse_int() else 80     // 8080
 let at = "a=1".find("=") else 0           // 1
 ```
 
+- **The check for valid UTF-8** looks at 8 or 32 bytes of ASCII at a time. After the first other character it goes on with 16 bytes at a time, with the tables of Keiser and Lemire (2020), if the next one isn't ASCII either or if at least 128 bytes are left. So one umlaut in a short text costs nothing extra. On ARM and x86-64, the processor has an instruction for the tables. An x86-64 processor without it, from before about 2006, checks one character after the other.
 - **They follow the rules for declared functions.** `s.split(",")` is checked like `fn split(&self, separator: &str) -> [&str]`, so the parts keep `s` locked, but not the separator.
 - **`split` and `lines` only make a list if somebody needs it.** `for part in s.split(",")`, `s.split(",").len()`, `s.split(",")[1]` and a variable that is only used in one `for` go from part to part and take no memory. For `parts[1]` and `parts[2]`, keep the list in a variable: each `s.split(",")[i]` starts at the front.
 - **Bytes point into the text:** `s.bytes()` keeps `s` locked, like any other pointer to it. So wherever a rule asks what a `&[u8]` or a `&u8` can point at, the answer includes text: `fn tail(s: &str) -> &[u8]` borrows from `s`.
@@ -613,7 +657,7 @@ fn main() {
 ```
 
 - **It counts wherever the value is shown:** in a list, a map, an optional, a field of another type, and in generic code.
-- **No text is made in between.** The parts of `return f"..."` go right into the text that `print` or `f"..."` is making. This also works behind an `if`, `when`, or a ternary. If a `string` makes its text in another way, such as with `push_str`, that text is made first and then copied. Large values are printed in pieces, so a list with a million values is never in memory as a text. If a `string` crashes in the middle of a `print`, the pieces before it are shown, but not the last up to 4 KB. A line below that size isn't shown at all.
+- **No text is made in between.** The parts of `return f"..."` go right into the text that `print` or `f"..."` is making. This also works behind an `if`, `when`, or a ternary. If a `string` makes its text in another way, such as with `push_str`, that text is made first and then copied. Large values are printed in pieces, so a list with a million values is never in memory as a text. If a `string` crashes in the middle of a `print`, everything before it is printed, and then a line break. A line below that size isn't shown at all.
 - **Every type has `string()`,** also without an `impl`: `x.string()` is the same text as `f"{x}"`. An optional doesn't, like in `f"..."`. A function `string` that a type has without an `impl` has nothing to do with `print`.
 - **`T: Debug`** is for every type. A `T` with other limits can be printed too, as every value can.
 - **Numbers, `bool`, `char`, texts, lists and maps** can't have an own `impl Debug`: `` `int` already has the trait `Debug` ``.
@@ -931,21 +975,44 @@ fn area(s: &Shape) -> float fails &str {
 ```
 
 Three ways to handle a call that can fail:
-1. **Handle inline** (block must exit via `return`, `fail`, `break`, or `continue`):
+1. **Handle inline.** The block leaves with `return`, `fail`, `break` or `continue`, or its last line is the value:
    ```kraken
    let a = area(&s) else err {
        print("error:", err)
        return
    }
+   let b = area(&s) else err {
+       print("error:", err)
+       0.0
+   }
+   save(&s) else err { print("not saved:", err) }
    ```
 2. **Fallback value**:
    ```kraken
-   let b = area(&s) else 0.0
+   let c = area(&s) else 0.0
    ```
 3. **Propagate upward** (inside a function whose signature also `fails`):
    ```kraken
-   let c = try area(&s)
+   let d = try area(&s)
    ```
+
+**A block after `else` that goes on:**
+
+- **It is like an `if` with two branches.** The last line is the value, with the same type as the call gives. If nobody needs a value,
+  as in `save(&s) else err { .. }` alone on a line, or at the end of a closure, the block doesn't have to give one.
+- **It has to name the error.** `save() else { }` is refused: write `else err { .. }`, or `else _ {}` if the error doesn't matter. So a
+  program shows each place that drops an error, and nobody has to search for them. This is only for `fails`. After a `T?` there is
+  no error to name, and `else 0.0` needs no name either, because the value that comes in its place stands right there.
+- **The error ends with the block.** `else err { err }` moves it out, for a `fails str`. A pointer to it can't get out.
+- **After it, both ways count.** The value can point at everything that one of the two ways points at. What the block or the call moved
+  is gone, unless it got a new value on the way.
+- **`T? fails E`** can do both in one line: `let n = find() else err { print(err); none } else 5`.
+- **In front of a block,** `if load() else { 0 } == 0 { .. }` compares the result, as `let` does. `if a else b { .. }` is the value `b`, so
+  an error with a name needs parentheses there: `if (load() else err { print(err); 0 }) == 0 { .. }`. They can be left out if the
+  block comes right after the first one: `for x in load() else err { print(err); [] } { .. }`.
+- `kraken lint` suggests `else 0` for `else _ { 0 }`.
+
+It costs nothing at run time: the C code is the one of a `match` in Rust.
 
 #### `try` with another type of error
 
@@ -1393,15 +1460,16 @@ An `extern "C"` block declares functions, structs and constants of C. Around the
   - A field can be a number, a `bool`, a C pointer, an array such as `[u8; 16]`, or another struct of C. A pointer always has a `?`, because C can write null. An `enum` is an `i32`, and a `char` is a `u8`. The names can also be words of Kraken, such as `in` and `when`.
   - Only a pointer that C gave can go into a field, never `&x`: C could use it for longer than the value lives.
   - Whatever number C writes into a `bool`, it is `true` or `false` when Kraken reads it.
-  - Not possible yet, each with an error that says so: a struct as a parameter or result of a C function without a pointer, bit fields, fields at odd places in a packed struct, functions in fields, arrays without a length, arrays of `bool`, and structs that have to start at a multiple of more than 16. A small C function can read those.
+  - A C function can also take and give the struct itself: `fn div(a: i32, b: i32) -> div_t`. C gets a copy, so the value stays usable without `.copy()`: `add(ball.at, ball.at)`. Everywhere else it moves like other structs. A function that C calls can only have pointers to structs.
+  - Not possible yet, each with an error that says so: bit fields, fields at odd places in a packed struct, functions in fields, arrays without a length, arrays of `bool`, and structs that have to start at a multiple of more than 16. A small C function can read those.
 - **A union** has all of its fields in the same place: `union SDL_Event { type: u32, key: SDL_KeyboardEvent, .. }`. A new one gets one field, `SDL_Event(type: 1)`, or is all zero, `SDL_Event(..)`. Reading a field takes the bytes as they are, as in C, and only the program can know which field is in use. So `print` shows only its name, and a pointer to one field holds the whole union.
   - Kraken code can't make a pointer out of a number. If a field with a pointer is in the same place as another field, only C can change that other one, and `&mut` of it isn't possible either. Reading always works.
 - **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call, with one difference: after a `&mut xs`, the other arguments can still read `xs`, because C only gets an address. So `memset(&mut xs, 0, xs.len())` works. They can't change it, and `f(&mut xs, &xs)` is refused, because C could then write to what the other pointer reads. For a `&str`, use `c.text`, because C text ends with a zero byte.
 - **Null:** if C gives null for a type without a `?`, that is a panic.
 - **A `bool` is always `true` or `false`**, also if C uses another number for `true`. After a call, a `&mut bool` that C got is made one of the two. If C got a `&mut` to a list or an array of `bool`, Kraken looks at all its items after each call, because it can't know which ones C has changed. That takes about 10 ns for 1,000 items, and 12 µs for a million. If C only changes one of them, `&mut xs[i]` costs 1 ns. For a very large list where C changes a few, take a `[u8]`. All other types, and lists that C can only read, cost nothing.
-- **Kraken can't read through a C pointer.** `std/c` copies: `c.read_text(p) -> str?` for text that ends with a zero byte, `c.read_bytes(p, len) -> [u8]`, and `c.text(s) -> [u8]?` for the way to C. Two C pointers are equal if they lead to the same place.
+- **Kraken can't read through a C pointer.** `std/c` copies: `c.read_text(p) -> str?` for text that ends with a zero byte, `c.read_bytes(p, len) -> [u8]`, `c.read(p) -> T` for a number or a struct with fields, and `c.text(s) -> [u8]?` for the way to C. `c.read(e).kind` costs what `e->kind` costs in C: clang only reads the fields that are used. Two C pointers are equal if they lead to the same place.
 - **A value with a C pointer in it stays in its task**, because many C libraries don't allow anything else.
-- **What Kraken can't check:** that the C code itself is right, that a pointer in a union is the field that C has filled, that a pointer still leads to something, that `read_text` and `read_bytes` don't read too far, and that C doesn't keep a pointer to a Kraken value after the call.
+- **What Kraken can't check:** that the C code itself is right, that a pointer in a union is the field that C has filled, that a pointer still leads to something, that `read`, `read_text` and `read_bytes` don't read too far, and that C doesn't keep a pointer to a Kraken value after the call.
 
 The libraries and C files come from `kraken.toml`:
 
@@ -1491,6 +1559,26 @@ fn main() {
 - **What Kraken can't check here:** that C really calls a `&fn` or a `&mut fn` only during the call and on the same thread, `longjmp` over a Kraken function, and that a thread of C has enough stack. Where C has a `...`, such as in `curl_easy_setopt`, its header says nothing about the type of the function, so that has to come from the documentation too. Everywhere else, a function that can't be compared is refused. A function for `signal` is refused, because almost nothing is allowed in there.
 
 **How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed. For the constants and the fields of structs, clang compiles another small file with one variable for each constant and struct, and the compiler reads the values and places from the result. The generated C of the program has the fields in the same places, and clang checks that again there. The answers stay in the cache until a file changes that clang has read for them. If a header changes during a build, the build stops and says so, because the program and its C functions must have the same numbers and places.
+
+**Functions that take or give a struct itself** are called by their name in C, without the small function, because a struct would be copied once more for that. The generated C declares them with its own struct, and `__asm__("name")` gives the name for the linker. The small function is still compiled, so a wrong declaration is refused as before. In the same run as for the fields, clang says for each of these functions what its exact type is, whether the linker knows it by this name, and whether its code is in the header. The program only calls it directly if every number has exactly the type in C, every struct has only fields that the program knows, and the result is no `bool`. All others go through the small function: macros, code in the header, an `__asm__` name, other ways of passing arguments, `...`, weak functions, functions that C calls, and structs with `..` or a union. There a struct goes in registers if it fits. Which ones depends on the type of each field, so one with parts that the program doesn't know goes as numbers of 8 bytes, and a large one with a pointer.
+
+C may change the copy of a struct that it gets. On x86-64, that copy is always on the stack. On ARM, the function gets the address of a large struct. So the program gives it a variable itself if nothing reads the old value afterwards, as in `draw(turn(ball))` and `ball = turn(ball)`, and no pointer leads to the variable. Otherwise the program makes a copy.
+
+A result is written right into the variable of `let b = turn(a)`. In `a = turn(a)`, and in `let b = turn(a)` with `a = b` at the end of the loop, clang would copy it once more, also in a C program. On x86-64, the address for the result goes to C like a first argument, so the compiler gives it the address of `a`, under the same conditions. On ARM, only clang can write such a call, so this copy stays there. In exchange, `a` itself is the argument. Clang would also split such a struct into its fields and write them back one by one. So the program copies it in pieces of 16 bytes, up to 1,024 bytes on a Mac and up to 512 on Linux. If the program changes a field between two calls, clang does better by itself up to 128 bytes, so then there are no pieces.
+
+Each variable of a C function keeps its own place on the stack until the function ends. A result that only the next step reads, as in `ball = turn(ball)`, `game.ball = turn(game.ball)` or `draw(turn(ball))`, therefore gets a block of its own in the generated C, and so does the copy of a field for such a call. Many such calls in one function then share one place, as in Rust: with eight calls and 512 bytes, one level of a recursion takes 1,056 bytes on a Mac, and 1,056 in Rust.
+
+Two things only matter on x86-64. An argument has to be at a multiple of 8 there. An item with only `f32` or other small numbers can be anywhere, as far as clang knows, so it would copy the item to a better place first. The memory of a list always starts at a multiple of 16, so the compiler tells clang that the item is at a multiple of 8, if the size of the struct is one too. It doesn't do that for a `&[T]`, which can lead to an array in a struct. And the variables with a struct of more than 256 bytes start at a multiple of 64, because clang copies them up to 30% slower to other places. That takes up to 63 bytes of stack for each variable. A list needs no more memory for it.
+
+**What it costs:** fields, `&x` and constants cost nothing. Calls with a struct itself were measured with structs from 16 to 1,600 bytes, in four forms: `v = f(v)`, the same with a field that changes before each call, `items[i] = f(items[i])`, and `let r = f(v)` where `v` stays and one of its fields changes. For 32 bytes on a Mac with ARM, in cycles, Rust first: 3.3 and 3.3 as an argument, 3.3 and 3.3 as a result, 18.6 and 18.6 for `v = f(v)`. On Linux with x86-64, in nanoseconds: 6.6 and 5.9, 1.5 and 1.0, 12.0 and 9.8. On Linux with ARM, `v = f(v)` takes 7.3 and 7.3.
+
+Rust was more than 5% faster in these cases, Rust first:
+
+- On a Mac with 1,024 bytes: 86 and 92 cycles for `v = f(v)`, 128 and 141 for an item of a list.
+- On Linux with x86-64 and 200 bytes, if a field changes between two calls: 14.8 and 16.5 ns, or 11.9 and 12.8, depending on the field. With 128 bytes, Rust takes 10.1 or 11.6 ns from one run to the next, and Kraken 11.6.
+- On Linux with ARM, for `let r = f(v)` where `v` stays: 4.6 and 5.3 ns with 96 bytes, 10.9 and 12.0 with eight `f32`, 17.6 and 18.7 with sixteen. With 96 bytes, the loop has no more instructions than in Rust, and in a trial in C, other places on the stack didn't make it faster. The reason isn't known.
+
+Structs with `..` or a union still go through the small function, and every other call does too. That takes about 1 cycle more than in Rust on a Mac, and nothing on Linux. In a loop that takes 100 million events of 128 bytes out of a queue of C and reads their fields, that is 7.1 cycles for each event against 6.9 in Rust.
 
 ## 5. Memory Model: Ownership, Borrows, Block-Depth Lifetimes, and Fast Allocation
 
@@ -1761,7 +1849,8 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 
 | Loop | What each round gives |
 | --- | --- |
-| `for i in 0..n` | the next number |
+| `for i in 0..n`, `for i in 1..=n` | the next number. With `..=`, `n` is the last one |
+| `for c in 'a'..='z'` | the next letter, as a `char` |
 | `for x in &list`, `for x in list` | a `&T`, or a copy if `T` is a small value like `int` |
 | `for x in &mut list` | a `&mut T` |
 | `for i, x in list` | the number of the item, from 0, and the item |
@@ -1771,6 +1860,7 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 | `for c in &text`, `for c in "abc"` | the next character, as a `char` |
 | `for x in walk`, `for x in &mut walk` | what `walk.next()` gives, until that is `none` |
 
+- **`for b in 0u8..=255` ends,** although no `u8` comes after 255: the loop asks after each round whether that was the last one. This costs nothing. `1..=n` is as fast as `1..n + 1`, and in many loops faster than `1..=n` in Rust, which keeps a flag for it. If the end is a number that is written there, the C code is the same as for `1..n + 1`. For `xs[i]`, one check in front of the loop is enough, as with `..`.
 - **The collection stays locked while the loop runs.** Nothing can be added to a map or removed from it inside its own loop.
 - **The items of a `&mut` loop can be kept.** Each round gives a pointer to another item, so `for x in &mut xs { kept.push(x) }` is fine, and `xs` stays locked for as long as `kept` is used. A part of each item works too: `kept.push(&mut x.name)`. Within one round, `x` or the same part of it can only be kept once.
 - **Map entries come in random order,** see Section 3.
@@ -1983,6 +2073,26 @@ AWS-LC has 2 MB, and closing a `TlsStream` needs it. So a type that could hold o
 On macOS, the system itself decides about certificates, and that needs two frameworks. Loading them takes longer than the rest of a small program. So only a program where `TlsStream.connect` or `Trust.system` can run is linked with them (`asks_system` in the same file). A new function of `std/tls` that asks the system has to be added there. If it is missing, `clang` refuses the program, because `tls.h` then leaves out the code for it.
 
 A library can have functions that a program doesn't use, so `tls_that_runs` first follows the calls from `main`, or from the tests. A function also counts if something that runs only names it, as a value or in a closure. `close`, `equals` and the function of an `impl Debug` always count, because the C code calls these where the program only drops, compares or shows a value. They count even if the program never has a value of their type. So a `close` that makes a connection is enough to get the library, but one that only closes a `TlsStream` isn't. **New C code that calls a function of the program by its name has to be added there.** If it is missing, the program ends with a message when it gets to the function that was left out.
+
+### Why AWS-LC isn't compiled for size
+
+A program with TLS has about 3.4 MB on Linux with x86-64, and one in Rust with rustls and ring about 3.0. Three ways to make it smaller were measured on 2026-12-28 with a small program, and none of them is used:
+
+| Way | Linux x86-64 | Why not |
+| --- | --- | --- |
+| as it is, `-O3` | 3.39 MB | |
+| `-Os` | 2.98 MB | It can put a key at risk, see below. The time is almost the same. |
+| `-Os`, without the tables for unwinding | 2.83 MB | After a stack overflow inside of AWS-LC, the list of functions is empty on Linux. |
+| `-O3`, without AVX-512 | 2.66 MB | 1,000 MB take a server 280 ms of processor time instead of 119, and a client 323 instead of 191. |
+
+- **The risk of `-Os`:** code that calculates with a key must not have a branch that depends on it, or somebody can measure the time and find out the key. With `-Os`, clang 15 to 18 once made such a branch out of code that had none (CVE-2024-37880, in the reference code of Kyber). AWS-LC has other code there, and valgrind found no such place in it with clang 18 on x86-64. But users compile it with any clang from 14 on, also for ARM, and its makers only test `-O3` for most of it.
+- **`-Os` only for files that never see a key** saves too little. On a Mac with ARM, `-Os` saves 420 KB, and 342 of them are in `crypto/fipsmodule/bcm.c`, which has all ciphers and curves in it. Everything in `ssl` saves 22 KB, `x509` 14, `asn1` 3, `bio`, `err` and `obj` together 3.
+
+### The one value that belongs to the whole program
+
+Kraken has no variables outside of functions. But calls with `std/http` use a connection again that an earlier call has opened, also if another part of the program made that call. So the compiler writes one function of the library itself, `the_pool` in `stdlib/http/pool.kr`: it makes the list of connections with the first call, and gives a handle of the same one each time. No program can reach it, and nothing else in the library works like that.
+
+A connection that waits is also an open file for the system. So at most a quarter of the files that the system allows wait there, and never more than 1,000. Otherwise a program that calls many servers one after another could have none left for anything else.
 
 ### A program for one processor (`--cpu`)
 

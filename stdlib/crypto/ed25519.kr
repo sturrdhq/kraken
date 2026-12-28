@@ -60,7 +60,9 @@ pub fn x25519_checked(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] fails str
     let shared = x25519(scalar, point)
     let mut acc = 0u8
     for i in 0usize..32 { acc |= shared[i] }
-    if acc == 0 { fail str("x25519_checked: shared secret is all zeros (low-order point)") }
+    if hidden(acc as u64) == 0 {
+        fail str("x25519_checked: shared secret is all zeros (low-order point)")
+    }
     return shared
 }
 
@@ -248,7 +250,7 @@ fn fe_sub(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
 fn fe_neg(a: &[u64; 5]) -> [u64; 5] { return fe_sub(&FE_ZERO, a) }
 
 fn fe_cswap(a: &mut [u64; 5], b: &mut [u64; 5], swap: u64) {
-    let mask = 0u64.wrapping_sub(swap)
+    let mask = hidden(0u64.wrapping_sub(swap))
     for i in 0usize..5 {
         let t = mask & (a[i] ^ b[i])
         a[i] ^= t
@@ -276,6 +278,14 @@ fn fe_mul_a24(a: &[u64; 5]) -> [u64; 5] {
     return [r0, r1, r2, r3, r4]
 }
 
+// `fe_mul` and `fe_sq` multiply limbs by 19 and 38 in 64 bits, because that is one multiplication instead of two. It
+// always fits:
+// - `fe_mul`, `fe_sq`, `fe_mul_a24` and `fe_reduce` give limbs of at most 2^51 + 855, and the constants are below 2^51.
+//   The last carry of `fe_mul` is the largest: less than 2^57, times 19, so at most 855 more in the second limb.
+// - `fe_add` doesn't carry, but at most three such limbs are added before the next multiplication: `z + z + c` in
+//   `ge_madd`. So a limb that is multiplied is at most 3 * (2^51 + 855), which is less than 2^53.
+// - 38 times that is less than 2^58. The sums of five products are less than 2^112 and fit into 128 bits.
+// Whoever adds more limbs before a multiplication has to check this again. `tests/crypto_limbs.rs` tries the largest.
 fn fe_mul(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
     let a0 = a[0] as u128
     let a1 = a[1] as u128
@@ -289,10 +299,10 @@ fn fe_mul(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
     let b3 = b[3] as u128
     let b4 = b[4] as u128
 
-    let b1_19 = b1.wrapping_mul(19)
-    let b2_19 = b2.wrapping_mul(19)
-    let b3_19 = b3.wrapping_mul(19)
-    let b4_19 = b4.wrapping_mul(19)
+    let b1_19 = (b[1] * 19) as u128
+    let b2_19 = (b[2] * 19) as u128
+    let b3_19 = (b[3] * 19) as u128
+    let b4_19 = (b[4] * 19) as u128
 
     let t0 = a0
         .wrapping_mul(b0)
@@ -348,13 +358,13 @@ fn fe_sq(a: &[u64; 5]) -> [u64; 5] {
     let a3 = a[3] as u128
     let a4 = a[4] as u128
 
-    let a0_2 = a0.wrapping_mul(2)
-    let a1_2 = a1.wrapping_mul(2)
-    let a1_38 = a1.wrapping_mul(38)
-    let a2_38 = a2.wrapping_mul(38)
-    let a3_19 = a3.wrapping_mul(19)
-    let a3_38 = a3.wrapping_mul(38)
-    let a4_19 = a4.wrapping_mul(19)
+    let a0_2 = (a[0] * 2) as u128
+    let a1_2 = (a[1] * 2) as u128
+    let a1_38 = (a[1] * 38) as u128
+    let a2_38 = (a[2] * 38) as u128
+    let a3_19 = (a[3] * 19) as u128
+    let a3_38 = (a[3] * 38) as u128
+    let a4_19 = (a[4] * 19) as u128
 
     let t0 = a0
         .wrapping_mul(a0)
@@ -471,7 +481,7 @@ fn fe_to_bytes(a: &[u64; 5]) -> [u8; 32] {
     q = r1.wrapping_add(q) >> 51
     q = r2.wrapping_add(q) >> 51
     q = r3.wrapping_add(q) >> 51
-    q = r4.wrapping_add(q) >> 51
+    q = hidden(r4.wrapping_add(q) >> 51)
 
     r0 = r0.wrapping_add(q.wrapping_mul(19))
     let c0 = r0 >> 51
@@ -602,7 +612,7 @@ fn sc_reduce_limbs8(x: &[u64; 8]) -> [u8; 32] {
     let d3 = s3 as u64
     let borrow = (s3 >> 127) as u64
 
-    let mask = 0u64.wrapping_sub(borrow)
+    let mask = hidden(0u64.wrapping_sub(borrow))
     let a0 = (d0 as u128).wrapping_add((SC_L0 & mask) as u128)
     let a1 = (d1 as u128).wrapping_add((SC_L1 & mask) as u128).wrapping_add(a0 >> 64)
     let a2 = (d2 as u128).wrapping_add((SC_L2 & mask) as u128).wrapping_add(a1 >> 64)
@@ -850,27 +860,34 @@ fn ge_frombytes_vartime(s: &[u8; 32]) -> GeP3? {
     return GeP3(x: x, y: y, z: FE_ONE, t: fe_mul(&x, &y))
 }
 
+/// All ones if both numbers are the same, and 0 if not, without a jump.
+fn ct_mask_eq(a: u64, b: u64) -> u64 {
+    let diff = a ^ b
+    return hidden((diff | 0u64.wrapping_sub(diff)) >> 63).wrapping_sub(1)
+}
+
 fn select_comb_point(
     ypx_tbl: &[[u64; 5]; 15],
     ymx_tbl: &[[u64; 5]; 15],
     xy2d_tbl: &[[u64; 5]; 15],
     idx: u64,
 ) -> GePrecomp {
-    let mut ypx = FE_ONE
-    let mut ymx = FE_ONE
+    let mut ypx = FE_ZERO
+    let mut ymx = FE_ZERO
     let mut xy2d = FE_ZERO
     for m in 0usize..15 {
-        let target = (m + 1) as u64
         // Constant-time equality mask: all-1s when idx == target, 0 otherwise.
-        let diff = idx ^ target
-        let is_zero = ((diff | 0u64.wrapping_sub(diff)) >> 63) ^ 1u64
-        let mask = 0u64.wrapping_sub(is_zero)
+        let mask = ct_mask_eq(idx, (m + 1) as u64)
         for k in 0usize..5 {
-            ypx[k] = (ypx[k] & ~mask) | (ypx_tbl[m][k] & mask)
-            ymx[k] = (ymx[k] & ~mask) | (ymx_tbl[m][k] & mask)
-            xy2d[k] = (xy2d[k] & ~mask) | (xy2d_tbl[m][k] & mask)
+            ypx[k] |= ypx_tbl[m][k] & mask
+            ymx[k] |= ymx_tbl[m][k] & mask
+            xy2d[k] |= xy2d_tbl[m][k] & mask
         }
     }
+    // For 0 it's the neutral point: y + x and y - x are 1.
+    let one = ct_mask_eq(idx, 0) & 1
+    ypx[0] |= one
+    ymx[0] |= one
     return GePrecomp(ypx: ypx, ymx: ymx, xy2d: xy2d)
 }
 

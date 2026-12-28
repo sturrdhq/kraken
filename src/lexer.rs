@@ -286,7 +286,8 @@ impl<'a> Lexer<'a> {
                 b'.' => {
                     self.pos += 1;
                     if self.eat_byte(b'.') {
-                        self.push(TokenKind::DotDot, start, self.pos);
+                        let kind = if self.eat_byte(b'=') { TokenKind::DotDotEq } else { TokenKind::DotDot };
+                        self.push(kind, start, self.pos);
                     } else {
                         self.push(TokenKind::Dot, start, self.pos);
                     }
@@ -1185,12 +1186,13 @@ mod tests {
 
     #[test]
     fn all_operators_and_punctuation() {
-        let src = "-> .. <<= >>= << >> == != <= >= && || += -= *= /= %= &= |= ^= + - * / % & | ^ ~ = ! < > ? . , : ; ( ) { } [ ]";
+        let src = "-> .. ..= <<= >>= << >> == != <= >= && || += -= *= /= %= &= |= ^= + - * / % & | ^ ~ = ! < > ? . , : ; ( ) { } [ ]";
         assert_eq!(
             kinds(src),
             vec![
                 TokenKind::Arrow,
                 TokenKind::DotDot,
+                TokenKind::DotDotEq,
                 TokenKind::LtLtEq,
                 TokenKind::GtGtEq,
                 TokenKind::LtLt,

@@ -232,7 +232,10 @@ impl<'a> FnChecker<'a> {
         let Some(function) = info.ty.as_fn() else {
             let found = Diagnostic::error(format!("`{name}` needs a closure or a function, found `{}`", info.ty), f.span)
                 .with_code("type-mismatch")
-                .with_help(format!("write `{name}(|x| ..)`"));
+                .with_help(match name {
+                    "find" => "`find` looks for an item with a closure: `find(|x| ..)`. The place of a value is `index_of(..)`".into(),
+                    _ => format!("write `{name}(|x| ..)`"),
+                });
             self.report(found);
             return Type::Error;
         };
