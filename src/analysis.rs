@@ -8505,6 +8505,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
@@ -8809,6 +8810,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let files = files.into_iter().flat_map(programs);
@@ -9558,6 +9560,7 @@ fn main() {
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -9953,6 +9956,7 @@ fn main() {
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),

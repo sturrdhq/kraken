@@ -326,6 +326,15 @@ fn arms_with_several_values_and_pointers_to_optionals_are_checked() {
 }
 
 #[test]
+fn blocks_after_else_that_go_on_are_checked() {
+    let all = programs(include_str!("../../tests/programs/else_refused.txt"));
+    assert!(all.len() > 39);
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
+#[test]
 fn changes_to_lists_and_places_are_checked() {
     let all = programs(include_str!("../../tests/programs/lists_refused.txt"));
     assert!(all.len() > 73);
@@ -1453,7 +1462,7 @@ fn bad() {
     );
     check_err(
         "fn bad(x: int?) {\n  let y = x else { print(1) }\n  print(y)\n}\n",
-        "must exit with `return`, `fail`, `break`, or `continue`",
+        "this block has to give a value of type `i64`, or leave",
     );
     check_err("fn bad() { break }\n", "only be used inside a loop");
 }

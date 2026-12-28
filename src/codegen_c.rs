@@ -16753,6 +16753,11 @@ fn main() {
     }
 
     #[test]
+    fn blocks_after_else_that_go_on_run() {
+        run_programs(include_str!("../tests/programs/else_run.txt"), 37);
+    }
+
+    #[test]
     fn if_with_a_variable_runs() {
         run_programs(include_str!("../tests/programs/if_let_run.txt"), 15);
         // The `xs` in the block has another length.

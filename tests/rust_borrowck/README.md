@@ -20,6 +20,9 @@ has something else in its place that asks the same of the borrow checker:
 them. Their names have the folder in front. It asks which `impl` fits a trait, which function a call means, what is
 private, and what a call through a trait borrows and moves.
 
+`let_else.txt` has the programs of the folder `let-else` that fit, and those of the other folders with a `match` in which
+one way goes on with another value. In Kraken, that is a block after `else`: `load() else err { print(err); 0 }`.
+
 `cargo test --test rust_borrowck` checks them all. `cargo test --test rust_borrowck -- --ignored` also runs the programs
 without a mistake and compares what they print.
 
@@ -58,6 +61,7 @@ Rust refuses, and Kraken accepts (`//?`). All of these programs ran with Address
 - Most in `nll.txt`: a function borrows something, returns the pointer on one way, and uses the thing itself on the
   other. Rust counts it as borrowed on both ways. The tests of Rust call that a known bug, and Polonius, its newer
   checker, accepts most of these programs.
+- In `let_else.txt`, a block after `else` that goes on. Its last line is the value then. Rust wants a `match` for that.
 - `v[v.len() - 1] = 1`: Kraken reads the index before the list changes. Rust accepts that for an array and refuses it
   for a `Vec`.
 - A `&mut` given to a generic function, or to a `for`: Kraken borrows it only for the call or the loop, and Rust moves
