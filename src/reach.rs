@@ -482,6 +482,15 @@ mod tests {
             ("fn a[T](x: T) -> T { return T.take_over(\"x\", |conn| {}) }", "the network: std/http 1:29"),
             ("fn a[T](x: T) { let f = T.take_over }", "the network: std/http 1:25"),
             (
+                "import { Response } from \"std/http\"\nfn a[T = Response]() -> T { return T.take_over(\"x\", |conn| {}) }",
+                "the network: std/http 2:36",
+            ),
+            (
+                "import { Response } from \"std/http\"\nfn a[T]() -> T { return T.take_over(\"x\", |conn| {}) }\n\
+                 fn b() -> Response { return a[Response]() }",
+                "the network: std/http 2:25",
+            ),
+            (
                 "struct Red[T] { x: T\n fn a(&self) -> T { return T.take_over(\"x\", |conn| {}) } }",
                 "the network: std/http 2:28",
             ),
