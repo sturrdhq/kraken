@@ -1612,11 +1612,16 @@ impl<'a> FnChecker<'a> {
         !self.registry.keeps_each_mut(inner) || sig.store_sources(param).iter().any(gets_mut)
     }
 
-    /// A call or a `close` can move the pointers in the data at `targets`, but only within that data. `keeps_views` is the
-    /// call, if it could keep a `&` to everything it got to.
+    /// A call or a `close` can move the pointers in the data at `targets`, but only within that data. It can also make each of
+    /// them a pointer to a part of what it points at, as in `at = &at.kids[0]`. So all are `deep` after it: otherwise a name
+    /// that comes next would be looked for in the whole data, and `&at.items` would only lock the `items` of the first node.
+    /// The types can't rule that out, as in a tree a part has the type of the whole. `keeps_views` is the call, if it could
+    /// keep a `&` to everything it got to.
     pub(super) fn can_be_moved_in(&mut self, targets: &[BorrowEntry], keeps_views: Option<Span>) {
         for to in targets {
             if self.stand_in_param(to.target).is_some() {
+                // The same for what this function has stored behind its parameter.
+                self.vars[to.target].stored.can_be_parts(&to.fields);
                 continue;
             }
             let var = &self.vars[to.target];
@@ -1631,8 +1636,9 @@ impl<'a> FnChecker<'a> {
                 left.map_or_else(|| Some(Rc::clone(held)), |at| HeldIn::new(&var.ty, held.path[..at].to_vec()))
             };
             let after: Vec<_> = var.holds_borrows.iter().map(held_after).collect();
-            for (b, held_in) in self.vars[to.target].holds_borrows.iter_mut().zip(after) {
-                b.held_in = held_in;
+            let before = std::mem::take(&mut self.vars[to.target].holds_borrows);
+            for (b, held_in) in before.into_iter().zip(after) {
+                push_borrow_unique(&mut self.vars[to.target].holds_borrows, BorrowEntry { held_in, deep: true, ..b });
             }
             // A `&` in another field can now be made out of one that was there, or out of a `&mut` that was taken out.
             let mut borrows = std::mem::take(&mut self.vars[to.target].holds_borrows);
@@ -1845,6 +1851,8 @@ impl<'a> FnChecker<'a> {
         let mut all: Vec<Moved> = Vec::new();
         for mut moved in movable.iter().zip(are_direct).enumerate().filter_map(moved) {
             let entry = &mut moved.entry;
+            // It can also be a pointer to a part of the same data (`can_be_moved_in`).
+            entry.deep = true;
             // What the function gets by value, and not behind a pointer, can still become a `&` there.
             entry.only_mut &= !are_direct[moved.from];
             let assumed = keeps_views.filter(|_| entry.only_mut);

@@ -303,6 +303,17 @@ fn stored_views_lock_the_way_to_their_data() {
     }
 }
 
+/// A function can turn a pointer into one to a part of the same data. A field of that part can have the name of a field of
+/// the whole, and in a tree the part has the same type.
+#[test]
+fn a_call_can_make_a_pointer_to_a_part() {
+    let all = programs(include_str!("../../tests/programs/pointers_to_parts_refused.txt"));
+    assert!(all.len() > 31, "{}", all.len());
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
 /// Something that may not have run, and pointers made after their target was checked.
 #[test]
 fn parts_that_run_sometimes_or_later_are_checked() {

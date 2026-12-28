@@ -89,13 +89,17 @@ pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>)
 
 /// Leaves out the mistakes that mention a type that couldn't be worked out. Its cause is in the list
 /// too, and says more. Also leaves out the same mistake at the same place, because some types are worked
-/// out twice. Never leaves the list empty.
+/// out twice. If a function stores a pointer where it can't, what its caller would do wrong because of that isn't
+/// a mistake of its own. Never leaves the list empty.
 pub fn drop_consequences(diagnostics: &mut Vec<Diagnostic>) {
     let mut seen = HashSet::new();
     diagnostics.retain(|d| seen.insert((d.span, d.message.clone())));
     let is_cause = |d: &Diagnostic| !d.mentions(REPORTED);
     if diagnostics.iter().any(is_cause) {
         diagnostics.retain(is_cause);
+    }
+    if diagnostics.iter().any(|d| d.code == Some("self-borrow")) {
+        diagnostics.retain(|d| d.labels.iter().all(|label| label.message != borrows::COULD_HAVE_KEPT));
     }
 }
 
@@ -138,7 +142,9 @@ struct BorrowEntry {
     /// Inline struct field path from `target` (`[]` = whole variable).
     /// Stops at the first collection (`[T]`, `[T; N]`, `[K: V]`), optional unwrap, or indirect deref.
     fields: Vec<String>,
-    /// True once the path crossed a collection/array element, optional/enum payload, or indirect deref.
+    /// True once the path crossed a collection/array element, optional/enum payload, or indirect deref. Also after a call
+    /// that could make this a pointer to a part of the data at the path. Only without it, the names that follow are fields of
+    /// the data at the path.
     deep: bool,
     /// True when the pointee of this borrow cannot hold any borrows (`!contains_borrow(pointee_ty)`).
     flat: bool,
@@ -747,6 +753,14 @@ impl Stored {
             self.places.len() - 1
         });
         &mut self.places[at].1
+    }
+
+    /// After a call that could change the pointers at `path`: each can point at a part of its data now.
+    fn can_be_parts(&mut self, path: &[String]) {
+        for (_, entries) in self.places.iter_mut().filter(|(at, _)| paths_overlap(at, path)) {
+            let before = std::mem::take(entries);
+            before.into_iter().for_each(|b| push_borrow_unique(entries, BorrowEntry { deep: true, ..b }));
+        }
     }
 
     /// Adds those of `other` that point at a variable below `end`.

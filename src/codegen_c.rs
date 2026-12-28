@@ -17703,6 +17703,11 @@ fn main() {
         run_programs(include_str!("../tests/programs/stored_views_run.txt"), 41);
     }
 
+    #[test]
+    fn pointers_to_parts_run() {
+        run_programs(include_str!("../tests/programs/pointers_to_parts_run.txt"), 31);
+    }
+
     /// Ordinary programs in which a function gets several pointers in one struct.
     #[test]
     fn structs_with_pointers_run() {

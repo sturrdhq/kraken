@@ -612,7 +612,7 @@ fn main() {
     *ways[0] = [7, 8, 9, 10]
     print(kept[0])
 }
-//> cannot mutate `ways` while it is borrowed
+//> cannot use `ways` while it is mutably borrowed
 
 === the same, and it is moved on from a list, and it changes
 struct Move {
