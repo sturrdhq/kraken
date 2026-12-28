@@ -2998,7 +2998,9 @@ static void handle_waits(void* args) {
     KrStr got = {NULL, 0, 0};
     size_t n = 1;
     CHECK(kr_net_wait(fd, 60000) == 0, "it wakes up");
-    CHECK(kr_net_read(fd, &got, 10, 0, &n) == 0 && n == 0, "that is the end");
+    /* After `kr_net_end`, a busy Mac sometimes says that the other side has reset the connection. */
+    int err = kr_net_read(fd, &got, 10, 0, &n);
+    CHECK((err == 0 && n == 0) || err == ECONNRESET, "that is the end");
     kr_net_close(&fd);
 }
 

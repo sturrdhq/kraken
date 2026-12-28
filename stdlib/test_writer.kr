@@ -140,6 +140,10 @@ fn a_writer_does_not_count_as_a_reader() fails str {
     print(next(&mut ends.other))
 }
 
+fn tell(_writer: ConnectionWriter, to: Sender[str], reason: WakeReason) {
+    let _ = to.send(f"{reason}")
+}
+
 struct Rest { left: usize, done: Sender[usize] }
 
 /// Writes for as long as there is room, and parks for the rest.
@@ -186,9 +190,7 @@ fn it_waits_for_room_without_a_task() fails str {
     let mut closed = ends.conn.writer()
     closed.close_now(0)
     let reasons = sync.channel[str](1)
-    closed.park_writing_with(5000, reasons.sender, |_writer, to, reason| {
-        let _ = to.send(f"{reason}")
-    })
+    closed.park_writing_with(5000, reasons.sender, tell)
     print(reasons.receiver.recv_timeout(5000) else "nothing")
 }
 
@@ -234,6 +236,7 @@ fn answer(conn: Connection, reason: WakeReason) {
 fn with_a_writer(app: &App, _request: &Request) -> Response {
     let writers = app.writers.clone_handle()
     return Response.take_over("echo", |conn| {
+        let conn: Connection = conn
         writers.update_with(conn.writer(), |all, one| all.push(one))
         conn.park(-1, answer)
     })
@@ -242,6 +245,7 @@ fn with_a_writer(app: &App, _request: &Request) -> Response {
 fn with_a_reader(app: &App, _request: &Request) -> Response {
     let readers = app.readers.clone_handle()
     return Response.take_over("echo", |conn| {
+        let conn: Connection = conn
         readers.update_with(conn.clone_handle(), |all, one| all.push(one))
         conn.park(-1, answer)
     })
