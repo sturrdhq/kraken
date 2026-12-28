@@ -1196,9 +1196,9 @@ impl Rewritten<'_> {
         }
         let is_known = self.file.structs.iter().any(|s| s.layout.is_some() && s.decl.name.name == written)
             || self.values.iter().any(|(own, _)| own == written);
-        // The second one is for a struct of another file, which the headers here don't know.
-        let is_other = |error: &CError| ["incompatible type '", "incomplete "].iter().any(|text| error.message.contains(text));
-        let is_struct = is_known || error.is_some_and(|error| is_other(error));
+        // clang says `incomplete` for a struct of another file that the headers here don't know.
+        let has = |text| error.is_some_and(|error| error.message.contains(text));
+        let is_struct = is_known || has("incompatible type '") || has("incomplete ");
         if let Some((name, word)) = struct_itself(written, plain, is_struct) {
             if !self.values.iter().any(|(own, _)| *own == name) {
                 self.values.push((name.clone(), word));
