@@ -809,13 +809,16 @@ static void limits_order(void) {
             if (at.limit < first) first = at.limit;
             n++;
         }
-        CHECK(l->len == n && atomic_load(&l->first) == first, "the first one is known");
+        CHECK(l->len == n, "the length");
+        if (n > 0) CHECK(atomic_load(&l->first) == first, "the first one is known");
+        else CHECK(l->room <= KR_LIMITS_KEPT || first != atomic_load(&l->first), "a large one will be freed");
         for (size_t i = 2; i <= n; i++) CHECK(l->heap[i].limit >= l->heap[i / 2].limit, "in order");
         kr_sys_unlock(&l->lock);
     }
 }
 
-#define SPREAD 3200
+/* About 110 for each list. */
+#define SPREAD 7040
 static _Atomic(KrWait*) spread_waits[SPREAD];
 
 static void spread_task(void* args) {
@@ -828,15 +831,13 @@ static void spread_task(void* args) {
     atomic_fetch_add(&ended, 1);
 }
 
-/* If most tasks used the same list, they would wait for its lock. */
-static void limits_spread(void) {
+/* All of them wait at the same time. */
+static void spread_start(void) {
     for (int i = 0; i < SPREAD; i++) kr_spawn(spread_task, &i, sizeof(i));
     while (limits_left() < SPREAD) kr_time_sleep_ms(1);
-    for (size_t i = 0; i < KR_LIMITS_LISTS; i++) {
-        kr_sys_lock(&kr_limits[i].lock);
-        CHECK(kr_limits[i].len < 3u * SPREAD / KR_LIMITS_LISTS, "the lists have about the same length");
-        kr_sys_unlock(&kr_limits[i].lock);
-    }
+}
+
+static void spread_end(void) {
     for (int i = 0; i < SPREAD; i++) {
         KrWait* w = atomic_load(&spread_waits[i]);
         CHECK(kr_wait_win(w, 1), "nobody else has won");
@@ -844,6 +845,78 @@ static void limits_spread(void) {
     }
     all_end(SPREAD);
     CHECK(limits_left() == 0, "none are left");
+}
+
+/* If most tasks used the same list, they would wait for its lock. */
+static void limits_spread(void) {
+    spread_start();
+    for (size_t i = 0; i < KR_LIMITS_LISTS; i++) {
+        kr_sys_lock(&kr_limits[i].lock);
+        CHECK(kr_limits[i].len < 3u * SPREAD / KR_LIMITS_LISTS, "the lists have about the same length");
+        kr_sys_unlock(&kr_limits[i].lock);
+    }
+    spread_end();
+}
+
+static size_t limits_room(size_t most) {
+    size_t room = 0;
+    for (size_t i = 0; i < KR_LIMITS_LISTS; i++) {
+        kr_sys_lock(&kr_limits[i].lock);
+        if (kr_limits[i].room > most) room += kr_limits[i].room;
+        kr_sys_unlock(&kr_limits[i].lock);
+    }
+    return room;
+}
+
+/* So many limits come into one list, and go when the watcher sleeps. */
+static void limits_fill(size_t n) {
+    static KrWait waits[KR_LIMITS_KEPT];
+    for (size_t i = 0; i < n; i++) {
+        waits[i].limit = kr_time_limit(600000);
+        kr_limits_add(&waits[i]);
+    }
+    /* With a poll that is open, it never sleeps for long. */
+    int64_t start = kr_time_timer_ns();
+    while (kr_time_left(atomic_load(&kr_tasks.watcher_until)) < 500000000000 && ms_since(start) < 200) {
+        kr_time_sleep_ms(1);
+    }
+    for (size_t i = 0; i < n; i++) kr_limits_remove(&waits[i]);
+}
+
+/* Many tasks wait at the same time, and later none. Then the lists give their memory back, but not while
+ * they get empty and full again all the time. */
+static void limits_memory(void) {
+    size_t before = 0;
+    int64_t empties = 0;
+    for (int round = 0; round < 6; round++) {
+        spread_start();
+        size_t room = limits_room(KR_LIMITS_KEPT);
+        CHECK(room >= SPREAD, "they had to grow for this");
+        /* On a very busy computer, a list can be empty for that long here. */
+        if (round > 0 && ms_since(empties) < KR_LIMITS_EMPTY_MS) CHECK(room >= before, "nothing was freed");
+        before = room;
+        empties = kr_time_timer_ns();
+        spread_end();
+    }
+    /* All of them had 10 minutes, but the watcher comes much sooner. */
+    while (limits_room(KR_LIMITS_KEPT) > 0) {
+        CHECK(ms_since(empties) < STUCK_MS, "they are freed");
+        kr_time_sleep_ms(1);
+    }
+    CHECK(ms_since(empties) >= KR_LIMITS_EMPTY_MS, "but not at once");
+    while (kr_limits_first() != KR_TIME_NEVER) kr_time_sleep_ms(1);
+    /* A small list keeps its memory, and nobody comes by for it. */
+    KrLimits* l = kr_limits_of(NULL);
+    limits_fill(KR_LIMITS_KEPT - 1);
+    CHECK(l->room == KR_LIMITS_KEPT && kr_limits_first() == KR_TIME_NEVER, "it stays");
+    /* One more, and nobody else wakes up the watcher. */
+    limits_fill(KR_LIMITS_KEPT);
+    CHECK(kr_time_left(kr_limits_first()) <= (int64_t)KR_LIMITS_EMPTY_MS * 1000000, "it goes");
+    for (int64_t start = kr_time_timer_ns(); limits_room(KR_LIMITS_KEPT) > 0; kr_time_sleep_ms(1)) {
+        CHECK(ms_since(start) < STUCK_MS, "the watcher has to come");
+    }
+    spread_start();
+    spread_end();
 }
 
 /* 256 neighbours use most of the 64 lists, whatever their size, with a stack and without one. */
@@ -866,9 +939,10 @@ static void limits(void) {
     int64_t start = kr_time_timer_ns();
     kr_task_sleep_ms(20);
     CHECK(ms_since(start) >= 20, "on the main thread");
-    kr_tasks_limit(5000);
+    kr_tasks_limit(8000);
     limits_order();
     limits_spread();
+    limits_memory();
     const int n = 3000;
     uint32_t x = 1;
     for (int i = 0; i < n; i++) {
@@ -877,7 +951,7 @@ static void limits(void) {
         kr_spawn(sleeps, &ms, sizeof(ms));
     }
     all_end(n);
-    CHECK(limits_left() == 0 && kr_limits_first() == KR_TIME_NEVER, "none are left");
+    CHECK(limits_left() == 0, "none are left");
 
     /* A wait that is shorter than all others is not late. */
     atomic_store(&long_wait, NULL);
