@@ -337,7 +337,8 @@ pub(crate) const APART: &[&str] =
 /// than 1%. In small ones it can be 4% bigger.
 /// `-falign-functions=64`: each function starts at a new part of 64 bytes, which is how much a processor with x86-64 loads
 /// at once. Without that, a change anywhere in a program moves all functions behind it, and the same loop can then take
-/// up to 10% longer. The code gets 1 to 4% bigger.
+/// up to 10% longer. The program gets 1 to 6% bigger, most of all one with many short functions. With 32, a program that
+/// calls itself all the time (`trees`) still depends on it: 7.5% between the best and the worst order, and 2.2% with 64.
 pub(crate) const FAST: &[&str] = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
     &["-O3", "-fno-math-errno", "-mno-outline", "-falign-functions=64"]
 } else {
@@ -1055,6 +1056,15 @@ typedef unsigned __int128 kr_u128;
 #if !defined(KR_NOMERGE)
 #define KR_NOMERGE
 #endif
+/* A parameter that leads to a value that is the function's own. It keeps no pointer to it. */
+#if defined(__has_attribute)
+#if __has_attribute(noescape)
+#define KR_ITS_OWN * restrict __attribute__((noescape))
+#endif
+#endif
+#if !defined(KR_ITS_OWN)
+#define KR_ITS_OWN * restrict
+#endif
 #if defined(__has_attribute)
 #if __has_attribute(not_tail_called)
 #define KR_KEEPS_CALLER __attribute__((not_tail_called))
@@ -1062,6 +1072,16 @@ typedef unsigned __int128 kr_u128;
 #endif
 #if !defined(KR_KEEPS_CALLER)
 #define KR_KEEPS_CALLER
+#endif
+/* In such a function, no call becomes a jump. It gives back the result of another one as it is, or gives a part of its own
+   argument on, and would be missing in the message of a crash. */
+#if defined(__has_attribute)
+#if __has_attribute(disable_tail_calls)
+#define KR_NO_JUMPS __attribute__((disable_tail_calls))
+#endif
+#endif
+#if !defined(KR_NO_JUMPS)
+#define KR_NO_JUMPS
 #endif
 /* These tell the compiler what is always true and what never runs, so that it can leave out a test. */
 #if defined(__OPTIMIZE__) && defined(__GNUC__)

@@ -1580,6 +1580,7 @@ impl Names<'_> {
     }
 
     fn expr(&mut self, expr: &mut Expr) {
+        self.without_ref(expr, None);
         let span = expr.span;
         match &mut expr.kind {
             ExprKind::Literal(_) => {}
@@ -1630,7 +1631,10 @@ impl Names<'_> {
             ExprKind::Call { callee, args } => {
                 self.callee(callee);
                 // The names of the arguments belong to what is called.
-                args.iter_mut().for_each(|a| self.expr(&mut a.value));
+                for arg in args {
+                    self.without_ref(&mut arg.value, Some(span));
+                    self.expr(&mut arg.value);
+                }
             }
             ExprKind::List(items) => items.iter_mut().for_each(|e| self.expr(e)),
             ExprKind::ArrayRepeat { value, len } => {
@@ -1717,6 +1721,34 @@ impl Names<'_> {
         if matches!(expr.kind, ExprKind::TypeArgs { .. }) {
             drop_brackets(expr);
         }
+    }
+
+    /// Reports a `&` before a closure, and leaves it out for the checker. `call` is the call that gets the closure.
+    fn without_ref(&mut self, expr: &mut Expr, call: Option<Span>) {
+        let ExprKind::Unary { op: op @ (UnaryOp::Ref | UnaryOp::RefMut), expr: inner } = &mut expr.kind else { return };
+        let ExprKind::Closure(closure) = &inner.kind else { return };
+        let file = &self.project.files[self.file];
+        let text = |from: usize, to: usize| &file.source.src[from - file.start..to - file.start];
+        let own = inner.span;
+        // In `(&|x| x + 1)`, the whole starts at the parenthesis.
+        let start = expr.span.start + text(expr.span.start, own.start).find('&').unwrap_or(0);
+        let body = if closure.is_block { closure.body.span } else { closure.body.stmts[0].span };
+        let head = text(own.start, body.start).trim_end();
+
+        let fits = |code: &String| code.len() <= 60 && !code.contains('\n');
+        let whole = call.map(|call| format!("{}{}", text(call.start, start), text(own.start, call.end)));
+        let code = whole.filter(fits).or_else(|| Some(text(own.start, own.end).to_string()).filter(fits));
+        let code = code.unwrap_or_else(|| format!("{head} .."));
+        let sign = if *op == UnaryOp::RefMut { "&mut" } else { "&" };
+        let found = Diagnostic::error(
+            format!("a closure is passed without `{sign}`"),
+            Span::new(start, own.start + head.len()),
+        )
+        .with_code("closure-ref")
+        .with_help(format!("leave it out: `{code}`"));
+        self.errors.push(found);
+        let nothing = Expr { kind: ExprKind::Ident(REPORTED.to_string()), span: own };
+        *expr = std::mem::replace(&mut **inner, nothing);
     }
 
     /// Goes through what is called: a function, or a value such as `handlers[0]`.

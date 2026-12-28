@@ -116,6 +116,33 @@ fn main() {
 
 The value is locked while the closure runs. It can use, change and [give away](ref-closures.md#in-a-lock) what is around it.
 
+If the closure can fail, so can the call:
+
+```kraken
+import "std/sync"
+
+fn take(left: &mut int) -> int fails str {
+    if *left == 0 { fail "none left" }
+    *left -= 1
+    return *left
+}
+
+fn main() {
+    let seats = sync.mutex(1)
+    for _ in 0..2 {
+        let left = seats.with_lock(|n| try take(n)) else err {
+            print("error:", err)
+            continue
+        }
+        print(left, "left")
+    }
+}
+//> 0 left
+//> error: none left
+```
+
+An error frees the lock too. What the closure has changed before the error stays changed.
+
 ## share
 
 `share()` gives another handle for the same thing, so that another task can use it too. Nothing is copied. These have it:
@@ -267,7 +294,7 @@ Runs `f(a, b, c)` on its own dedicated OS thread, moving `a`, `b`, and `c` into 
 ### catch_panic
 
 ```api
-fn catch_panic[T, R](f: fn(T) -> R, value: T) -> R?
+fn catch_panic[T, R, E](f: fn(T) -> R fails E, value: T) -> R? fails E
 ```
 
 Runs a function and returns its result, or `none` if it had a panic, such as for an index that is too large. If it has
@@ -276,6 +303,9 @@ no result, this returns a `bool` instead: `true` if there was no panic.
 ```api
 let answer = sync.catch_panic(|| answer_to(&request)) else { return }
 ```
+
+An error isn't a panic: if the closure can fail, so can this call, with the same error. Handle that first, and then the
+`none`: `(try sync.catch_panic(|| try answer_to(&request))) else { return }`.
 
 The closure can use what is around it, but not change it, because that could be half changed after a panic. A
 function with one parameter gets its value after it: `sync.catch_panic(f, value)`.
@@ -569,35 +599,43 @@ Creates a new mutex guarding `val`.
 ### Mutex.update
 
 ```api
-fn update(&self, f: &mut fn(&mut T))
+fn update[E](&self, f: &mut fn(&mut T) fails E) fails E from f, self
 ```
 
 Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks: `users.update(|all| all.push(user))`.
 
+If `f` can fail, so can this: `try users.update(|all| { all.push(try read_user()) })`. An error frees the lock too,
+and what `f` has changed by then stays changed.
+
 ### Mutex.update_with
 
 ```api
-fn update_with[A](&self, arg: A, f: &mut fn(&mut T, A))
+fn update_with[A, E](&self, arg: A, f: &mut fn(&mut T, A) fails E) fails E from f, arg, self
 ```
 
-Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, and unlocks.
+Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, and unlocks. If `f` can fail, so can
+this, as with `update`.
 
 ### Mutex.with_lock
 
 ```api
-fn with_lock[R](&self, f: &mut fn(&mut T) -> R) -> R from f, self
+fn with_lock[R, E](&self, f: &mut fn(&mut T) -> R fails E) -> R from f, self fails E from f, self
 ```
 
 Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result:
 `users.with_lock(|all| all.len())`. The result can't point into the value.
 
+If `f` can fail, so can this: `let id = try db.with_lock(|db| try add_user(db, name))`. An error frees the lock too,
+and what `f` has changed by then stays changed.
+
 ### Mutex.with_lock_with
 
 ```api
-fn with_lock_with[A, R](&self, arg: A, f: &mut fn(&mut T, A) -> R) -> R from f, arg, self
+fn with_lock_with[A, R, E](&self, arg: A, f: &mut fn(&mut T, A) -> R fails E) -> R from f, arg, self fails E from f, arg, self
 ```
 
-Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, unlocks, and returns its result.
+Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, unlocks, and returns its result. If
+`f` can fail, so can this, as with `with_lock`.
 
 ### Mutex.set
 

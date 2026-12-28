@@ -60,6 +60,27 @@ fn main() {
 //> none
 ```
 
+An error isn't a panic. If the closure can fail, `catch_panic` gives its error, or the value, or `none` after a panic. Handle the error first, and then the `none`:
+
+```kraken
+import "std/sync"
+
+fn part(xs: &[int], text: &str) -> int fails str {
+    let i = text.parse_int() else { fail f"`{text}` is not a number" }
+    return xs[i]
+}
+
+fn main() fails str {
+    let xs = [10, 20]
+    let n = (try sync.catch_panic(|| try part(&xs, "1"))) else {
+        print("there was a panic")
+        return
+    }
+    print(n)
+}
+//> 20
+```
+
 A server does this for you: [`std/http`](std-http.md) answers with `500` and goes on. For mistakes that you expect, use [errors](ref-errors.md) instead.
 
 ## In a task

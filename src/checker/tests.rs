@@ -100,6 +100,17 @@ fn closures_are_checked() {
 }
 
 #[test]
+fn a_closure_that_cannot_fail_makes_a_call_that_cannot_fail() {
+    let all = programs(include_str!("../../tests/programs/closure_errors_refused.txt"));
+    assert!(all.len() > 25);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
+#[test]
 fn list_functions_are_checked() {
     let all = programs(include_str!("../../tests/programs/list_functions_refused.txt"));
     assert!(all.len() > 25);
@@ -633,7 +644,7 @@ fn with_text(src: &str) -> Option<(String, Vec<Diagnostic>)> {
 }
 
 /// Programs that are refused, and ones that are fine. In most of them, a `&str` points into a `str`.
-fn programs_with_texts() -> ([&'static str; 17], [&'static str; 12]) {
+fn programs_with_texts() -> ([&'static str; 18], [&'static str; 12]) {
     let refused = [
         include_str!("../../tests/programs/borrows_refused.txt"),
         include_str!("../../tests/programs/closing_refused.txt"),
@@ -650,6 +661,7 @@ fn programs_with_texts() -> ([&'static str; 17], [&'static str; 12]) {
         include_str!("../../tests/programs/pointer_fields_refused.txt"),
         include_str!("../../tests/programs/slices_refused.txt"),
         include_str!("../../tests/programs/stored_closures_refused.txt"),
+        include_str!("../../tests/programs/closure_errors_refused.txt"),
         include_str!("../../tests/programs/taken_refused.txt"),
         include_str!("../../tests/programs/moved_refused.txt"),
     ];

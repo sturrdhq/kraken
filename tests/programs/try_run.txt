@@ -811,3 +811,441 @@ fn main() {
 //> 10 train: 7 minutes late
 //> 2 no bus
 //> 3 rounds, 2 minutes late
+
+=== a_result_is_handed_on_and_one_function_crashes
+--- main.kr
+import "std/sync"
+
+struct Error {
+    message: str
+    line: int
+}
+
+struct Loud {
+    name: str
+
+    auto fn close(self) { print("closes", self.name) }
+}
+
+struct User {
+    name: str
+    tags: [str]
+    age: int
+}
+
+fn read(n: int) -> User fails Error {
+    if n < 0 { fail Error(message: f"no user {n}", line: n) }
+    return User(name: f"user {n}", tags: [f"tag {n}"], age: n)
+}
+
+fn check(n: int) fails Error {
+    print("checks", n)
+    if n < 0 { fail Error(message: f"wrong {n}", line: n) }
+}
+
+fn plain(n: int) -> User fails Error { return try read(n) }
+
+fn named(n: int) -> User fails Error {
+    let user = try plain(n)
+    return user
+}
+
+fn with_values(n: int) -> User fails Error {
+    let first = Loud(name: f"first {n}")
+    let second = Loud(name: f"second {n}")
+    if n == 3 { return try named(n) }
+    let third = Loud(name: "third")
+    return try read(n + third.name.len() as int)
+}
+
+fn takes(n: int, loud: Loud) -> User fails Error {
+    print("has", loud.name)
+    return try with_values(n)
+}
+
+fn gives_away(n: int) -> User fails Error {
+    let loud = Loud(name: "given")
+    let other = Loud(name: "other")
+    if n == 5 { print("keeps", loud.name) } else { return try takes(n, loud) }
+    return try takes(n, other)
+}
+
+fn last(n: int) fails Error {
+    let loud = Loud(name: "last")
+    try check(n)
+}
+
+fn in_branches(n: int) fails Error {
+    if n > 10 {
+        let loud = Loud(name: "large")
+        try check(n)
+    } else if n > 5 {
+        try last(n)
+    } else {
+        try check(-n)
+    }
+}
+
+fn in_loop(n: int) -> User fails Error {
+    for i in 0..n {
+        let loud = Loud(name: f"round {i}")
+        if i == 2 { return try read(i) }
+    }
+    return try read(-n)
+}
+
+fn again(n: int) -> User fails Error { return n > 0 ? try again(n - 1) : try read(n) }
+
+fn changed(n: int) -> User fails Error {
+    let mut user = try read(n)
+    user.age += 1
+    return user
+}
+
+struct Store {
+    most: int
+
+    fn get(&self, n: int) -> User fails Error { return try read(n > self.most ? -n : n) }
+}
+
+fn first[T](xs: [T]) -> T fails Error {
+    let mut rest = xs
+    let x = rest.pop() else { fail Error(message: str("empty"), line: 0) }
+    return x
+}
+
+fn first_of[T](xs: [T]) -> T fails Error { return try first(xs) }
+
+// lint: allow(unused-function)
+fn crashes(n: int) -> User fails Error {
+    let xs = [1, 2, 3]
+    return User(name: f"{xs[n]}", tags: [], age: n)
+}
+
+fn over_a_crash(n: int) -> User fails Error {
+    let loud = Loud(name: "closed after the crash")
+    return try crashes(n)
+}
+
+fn show(name: &str, way: fn(int) -> User fails Error, n: int) {
+    let user = way(n) else err {
+        print(name, "fails:", err.message, err.line)
+        return
+    }
+    print(name, user.name, user.tags, user.age)
+}
+
+fn say(name: &str, way: fn(int) fails Error, n: int) {
+    way(n) else err {
+        print(name, "fails:", err.message, err.line)
+        return
+    }
+    print(name, "is fine")
+}
+
+fn print_error(name: &str, err: &Error) { print(name, "fails:", err.message, err.line) }
+
+fn main() {
+    for n in [-9, 1, 3, 5] {
+        show("plain", plain, n)
+        show("named", named, n)
+        show("with values", with_values, n)
+        show("gives away", gives_away, n)
+        show("in a loop", in_loop, n)
+        show("again", again, n)
+        show("changed", changed, n)
+    }
+    for n in [-9, 1, 7, 11] {
+        say("last", last, n)
+        say("in branches", in_branches, n)
+    }
+    let store = Store(most: 5)
+    let limit = 3
+    let inside = |n: int| {
+        if n > limit { fail Error(message: str("too many"), line: n) }
+        return try store.get(n)
+    }
+    for n in [2, 9] {
+        let user: User = inside(n) else err {
+            print_error("closure", &err)
+            continue
+        }
+        print("closure", user.name, user.age)
+    }
+    let text = first_of([str("a"), str("b")]) else err { return }
+    print(text)
+    print(sync.catch_panic(|| show("crash", over_a_crash, 7)))
+    let fine = over_a_crash(1) else err { return }
+    print(fine.name)
+    let empty: [int] = []
+    let number = first_of(empty) else err {
+        print("no first one:", err.message)
+        return
+    }
+    print(number)
+}
+//> plain fails: no user -9 -9
+//> named fails: no user -9 -9
+//> closes third
+//> closes second -9
+//> closes first -9
+//> with values fails: no user -4 -4
+//> has given
+//> closes third
+//> closes second -9
+//> closes first -9
+//> closes given
+//> closes other
+//> gives away fails: no user -4 -4
+//> in a loop user 9 ["tag 9"] 9
+//> again fails: no user -9 -9
+//> changed fails: no user -9 -9
+//> plain user 1 ["tag 1"] 1
+//> named user 1 ["tag 1"] 1
+//> closes third
+//> closes second 1
+//> closes first 1
+//> with values user 6 ["tag 6"] 6
+//> has given
+//> closes third
+//> closes second 1
+//> closes first 1
+//> closes given
+//> closes other
+//> gives away user 6 ["tag 6"] 6
+//> closes round 0
+//> in a loop fails: no user -1 -1
+//> again user 0 ["tag 0"] 0
+//> changed user 1 ["tag 1"] 2
+//> plain user 3 ["tag 3"] 3
+//> named user 3 ["tag 3"] 3
+//> closes second 3
+//> closes first 3
+//> with values user 3 ["tag 3"] 3
+//> has given
+//> closes second 3
+//> closes first 3
+//> closes given
+//> closes other
+//> gives away user 3 ["tag 3"] 3
+//> closes round 0
+//> closes round 1
+//> closes round 2
+//> in a loop user 2 ["tag 2"] 2
+//> again user 0 ["tag 0"] 0
+//> changed user 3 ["tag 3"] 4
+//> plain user 5 ["tag 5"] 5
+//> named user 5 ["tag 5"] 5
+//> closes third
+//> closes second 5
+//> closes first 5
+//> with values user 10 ["tag 10"] 10
+//> keeps given
+//> has other
+//> closes third
+//> closes second 5
+//> closes first 5
+//> closes other
+//> closes given
+//> gives away user 10 ["tag 10"] 10
+//> closes round 0
+//> closes round 1
+//> closes round 2
+//> in a loop user 2 ["tag 2"] 2
+//> again user 0 ["tag 0"] 0
+//> changed user 5 ["tag 5"] 6
+//> checks -9
+//> closes last
+//> last fails: wrong -9 -9
+//> checks 9
+//> in branches is fine
+//> checks 1
+//> closes last
+//> last is fine
+//> checks -1
+//> in branches fails: wrong -1 -1
+//> checks 7
+//> closes last
+//> last is fine
+//> checks 7
+//> closes last
+//> in branches is fine
+//> checks 11
+//> closes last
+//> last is fine
+//> checks 11
+//> closes large
+//> in branches is fine
+//> closure user 2 2
+//> closure fails: too many 9
+//> b
+//> closes closed after the crash
+//> false
+//> closes closed after the crash
+//> 2
+//> no first one: empty
+
+=== a_loop_after_a_function_that_hands_on_a_result
+--- main.kr
+// The loop in `add` is a function of its own in C, and is written first. It has blocks with the same numbers as `other`.
+fn small(n: int) -> int fails int {
+    if n < 0 { fail n }
+    return n * 2
+}
+
+fn other(n: int) -> int fails int {
+    if n == 50 { return 3 }
+    return try small(n)
+}
+
+fn add(xs: &mut [int], n: int) -> int {
+    for i in 0..xs.len() { xs[i] += n }
+    return sum(xs)
+}
+
+fn sum(xs: &[int]) -> int {
+    let mut sum = 0
+    for x in xs { sum += x }
+    return sum
+}
+
+fn checked(n: int) fails int {
+    if n == 50 { return }
+    try other(n)
+}
+
+fn add_until(xs: &mut [int], n: int) -> int fails int {
+    for round in 0..n {
+        for i in 0..xs.len() { xs[i] += n }
+        if xs[0] > 20 { return try other(xs[0] - 30) }
+    }
+    return try small(n)
+}
+
+fn main() {
+    let mut xs = [1, 2, 3]
+    print(add(&mut xs, other(1) else 0), xs)
+    for n in [1, 5, 7] {
+        let sum = add_until(&mut xs, n) else err {
+            print("fails", err)
+            return
+        }
+        print(sum, xs)
+    }
+}
+//> 12 [3, 4, 5]
+//> 2 [4, 5, 6]
+//> fails -6
+
+=== two_kinds_of_errors_out_of_closures_inside_of_each_other
+--- main.kr
+struct Box[T] {
+    value: T
+
+    fn with[R, E](
+        &mut self,
+        f: &mut fn(&mut T) -> R fails E,
+    ) -> R from f, self fails E from f, self {
+        return try f(&mut self.value)
+    }
+}
+
+enum Problem {
+    Empty
+    Text(str)
+}
+
+impl From[str] for Problem {
+    fn from(error: str) -> Self { return Problem.Text(error) }
+}
+
+fn take(all: &mut [int]) -> int fails Problem { return all.pop() else { fail Problem.Empty } }
+
+fn check(n: int) -> int fails str {
+    if n < 0 { fail f"{n} is negative" }
+    return n
+}
+
+// Two locks inside of each other, with two kinds of errors.
+fn both(a: &mut Box[[int]], b: &mut Box[int]) -> int fails Problem {
+    return try a.with(|list| {
+        let n = try take(list)
+        // The inner one fails with a text. The outer `try` makes a `Problem` out of it.
+        let sum = try b.with(|total| {
+            *total += try check(n)
+            return *total
+        })
+        // This one can't fail, and gives nothing.
+        b.with(|total| { *total += 100 })
+        return sum
+    })
+}
+
+fn main() {
+    let mut a = Box(value: [-7, 5, 4])
+    let mut b = Box(value: 0)
+    for _ in 0..4 {
+        let n = both(&mut a, &mut b) else err {
+            print(err)
+            continue
+        }
+        print(n, b.value)
+    }
+}
+//> 4 104
+//> 109 209
+//> Text("-7 is negative")
+//> Empty
+
+=== no_trait_is_needed_for_no_error
+--- main.kr
+trait Load {
+    fn load(&self, name: &str) -> str fails str
+    fn count(&self) -> int
+}
+
+struct Disk { files: int }
+
+impl Load for Disk {
+    fn load(&self, name: &str) -> str fails str {
+        if name == "gone" { fail f"no {name} on disk" }
+        return f"disk:{name}"
+    }
+
+    fn count(&self) -> int { return self.files }
+}
+
+fn with[L: Load, R, E](from: &L, f: &fn(&L) -> R fails E) -> R from f, from fails E from f, from {
+    return try f(from)
+}
+
+// An error with a limit. If there is none, nobody needs the trait.
+fn shown[R, E: Debug](f: &fn() -> R fails E) -> R? from f {
+    let r = f() else err {
+        print("shown:", err.string())
+        return none
+    }
+    return r
+}
+
+fn main() {
+    let disk = Disk(files: 3)
+    print(with(&disk, |d| try d.load("a")) else "?")
+    print(with(&disk, |d| d.count()))
+    print(
+        shown(|| 5) else 0,
+        shown(|| try disk.load("b")) else "?",
+        shown(|| try disk.load("gone")) else "?",
+    )
+    print(
+        with(&disk, |d| try d.load("gone")) else err {
+            print(err)
+            return
+        },
+    )
+}
+//> disk:a
+//> 3
+//> shown: no gone on disk
+//> 5 disk:b ?
+//> no gone on disk

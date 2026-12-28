@@ -53,6 +53,10 @@ pub(super) struct Around {
     pub(super) gone: Vec<Span>,
     /// Whether it is called once, right where it stands, so that its parameters are ordinary variables.
     is_here: bool,
+    /// Whether it can give nothing, as long as nobody has said what it gives.
+    can_give_nothing: bool,
+    /// Whether it has a `try` or a `fail` that leaves it, also if the type of the error is still open.
+    can_fail: bool,
 }
 
 impl Around {
@@ -83,6 +87,8 @@ impl Around {
             refilled: Vec::new(),
             gone: Vec::new(),
             is_here: false,
+            can_give_nothing: false,
+            can_fail: false,
         }
     }
 }
@@ -127,7 +133,7 @@ struct Outside {
     short_name: String,
     condition_at: Option<usize>,
     let_else: Option<(Span, usize)>,
-    call_before_else: Option<(Span, bool)>,
+    call_before_else: Option<(Span, After)>,
     statement: Option<Span>,
 }
 
@@ -378,7 +384,8 @@ impl<'a> FnChecker<'a> {
         let once = owns == Some(Runs::Once) || owns.is_none() && self.runs_once.contains(&closure.body.span);
         let gone = if owns.is_some() || once { self.moved_places(first_var) } else { Vec::new() };
         let around = Around::new(closure, first_var, data_depth, self.loop_frames.len(), head);
-        self.closures.push(Around { can_change, owns, once, gone, ..around });
+        let can_give_nothing = owns.is_some() || self.can_give_nothing.contains(&closure.body.span);
+        self.closures.push(Around { can_change, owns, once, gone, can_give_nothing, ..around });
 
         self.check_closure_rounds(closure, &wanted);
 
@@ -389,10 +396,11 @@ impl<'a> FnChecker<'a> {
         self.pop_scope();
         let mut f = wanted;
         if f.return_type == Type::Unknown {
-            f.return_type = around.gives.clone().unwrap_or(Type::Unknown);
+            let open = if can_give_nothing && owns.is_none() { Type::Void } else { Type::Unknown };
+            f.return_type = around.gives.clone().unwrap_or(open);
         }
         if f.error_type == Some(Type::Unknown) {
-            f.error_type = around.fails.clone().or(f.error_type);
+            f.error_type = around.fails.clone().or(f.error_type).filter(|_| around.can_fail);
         }
         (f, around)
     }
@@ -597,10 +605,10 @@ impl<'a> FnChecker<'a> {
         self.return_type != Type::Void && !(self.gives_nothing_yet() && closure.gives == Some(Type::Void))
     }
 
-    /// True in the body of a closure that owns what it uses, as long as nothing says what it gives. Then that can be
-    /// nothing at all.
+    /// True in the body of a closure that owns what it uses, or whose result can be nothing in the call that it is for, as
+    /// long as nobody says what it gives. Then that can be nothing at all.
     pub(super) fn gives_nothing_yet(&self) -> bool {
-        self.return_type == Type::Unknown && self.closures.last().is_some_and(|c| c.owns.is_some())
+        self.return_type == Type::Unknown && self.closures.last().is_some_and(|c| c.can_give_nothing)
     }
 
     /// Writes down the type of what a closure gives, for a generic function that works out its types from that.
@@ -608,7 +616,7 @@ impl<'a> FnChecker<'a> {
         if let Some(closure) = self.closures.last_mut()
             && !closure.gives.as_ref().is_some_and(is_known)
             // The type of `[]` is worth a message, if it stays like that. After a mistake there is no type, but a value.
-            && (is_known(ty) || closure.owns.is_some() && !ty.is_never())
+            && (is_known(ty) || closure.can_give_nothing && !ty.is_never())
         {
             closure.gives = Some(ty.clone());
         }
@@ -686,11 +694,11 @@ impl<'a> FnChecker<'a> {
 
     /// The same for the error it fails with.
     pub(super) fn closure_fails(&mut self, ty: &Type) {
-        if let Some(closure) = self.closures.last_mut()
-            && closure.fails.is_none()
-            && is_known(ty)
-        {
-            closure.fails = Some(ty.clone());
+        if let Some(closure) = self.closures.last_mut() {
+            closure.can_fail = true;
+            if closure.fails.is_none() && is_known(ty) {
+                closure.fails = Some(ty.clone());
+            }
         }
     }
 

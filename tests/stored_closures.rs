@@ -10,14 +10,35 @@ const RUN_SYNC: &str = include_str!("programs/stored_closures_sync_run.txt");
 
 #[test]
 fn a_closure_can_be_kept() {
-    must_run(RUN, 48);
+    must_run(RUN, 50);
     must_run(RUN_SYNC, 10);
 }
 
 #[test]
 fn wrong_closures_are_refused() {
-    must_be_refused(include_str!("programs/stored_closures_refused.txt"), 31);
+    must_be_refused(include_str!("programs/stored_closures_refused.txt"), 33);
     must_be_refused(include_str!("programs/stored_closures_sync_refused.txt"), 1);
+    must_be_refused(include_str!("programs/closure_refs_refused.txt"), 5);
+}
+
+/// `kraken lint --fix` writes `call(|x| x + 1)` for `call(&|x| x + 1)`, and the comments stay.
+#[test]
+fn a_borrow_of_a_closure_can_be_repaired() {
+    let mut all: Vec<(String, String)> = programs(include_str!("programs/closure_refs_refused.txt"))
+        .into_iter()
+        .map(|(_, code, _)| (code.clone(), code.replace("&mut |", "|").replace("&|", "|")))
+        .collect();
+    let program =
+        |f: &str| format!("fn call(f: &fn(int) -> int) -> int {{ return f(1) }}\n\nfn main() {{ print(call({f})) }}\n");
+    all.push((program("(&|x| x + 1)"), program("(|x| x + 1)")));
+    all.push((program("&/* a */ |x| x + 1"), program("/* a */ |x| x + 1")));
+    for (before, after) in all {
+        let source = Source::new("closure_ref", &before);
+        let said = source.kraken(&["lint", "--fix"]);
+        assert!(text(&said.stdout).starts_with("fixed 1 problem\n"), "{before}\n{said:?}");
+        let now = std::fs::read_to_string(source.0.join("main.kr")).expect("the program");
+        assert_eq!(now, after);
+    }
 }
 
 /// Each copy of a closure counts, so one copy too many stays in memory, and one too few is read after it is gone.
