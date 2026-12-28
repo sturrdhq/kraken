@@ -6,7 +6,8 @@ import { Trust } from "std/tls"
 /// Many servers close a connection after 60 or 75 seconds without a call.
 const KEPT_MS: int = 50000
 
-const MOST_KEPT: usize = 100
+/// As many as many programs open at once, so that a second round of calls doesn't have to open them again.
+const MOST_KEPT: usize = 1000
 
 /// The connections that wait for the next call. All parts of the program share them, also its libraries. So nothing of
 /// one call can stay with a connection: only one whose answer has been read to its end gets here.
@@ -14,20 +15,26 @@ struct Pool {
     // The one that was used last is at the end.
     kept: [Kept]
 
-    /// Takes out the connection to this server that was used last, and all that are too old.
+    /// Takes out the connection to this server that was used last. If the first one is too old, it also takes out all
+    /// that are.
     fn take(&mut self, place: &Address, trust: &(Trust?), now: int) -> Picked {
         let mut picked = Picked(wire: none, old: [])
+        if self.kept.len() > 0 && self.kept[0].ends_at <= now {
+            let mut all = replace(&mut self.kept, [])
+            all.reverse()
+            while true {
+                let kept = all.pop() else { break }
+                if kept.ends_at <= now { picked.old.push(kept) } else { self.kept.push(kept) }
+            }
+        }
+        // Mostly it's the last one, so this doesn't look at all of them.
         let mut i = self.kept.len()
         while i > 0 {
             i -= 1
-            let is_old = self.kept[i].ends_at <= now
-            if !is_old && (picked.wire.is_some() || !self.kept[i].is_for(place, trust)) { continue }
+            if self.kept[i].ends_at <= now || !self.kept[i].is_for(place, trust) { continue }
             let kept = self.kept.remove(i) else { break }
-            if is_old {
-                picked.old.push(kept)
-            } else {
-                picked.wire = kept.wire
-            }
+            picked.wire = kept.wire
+            break
         }
         return picked
     }
