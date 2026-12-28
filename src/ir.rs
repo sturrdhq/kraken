@@ -2,13 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::ast::*;
+use crate::c_results::write_straight;
 use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, stmts_read, wants_view};
 use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    CParam, CWay, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, SigPlaces, TEXT_OF,
-    TextOp, Type, TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
+    CParam, CWay, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, RESULT_BY_ADDRESS,
+    SigPlaces, TEXT_OF, TextOp, Type, TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
     pointee_expected, version_name,
 };
 
@@ -1046,7 +1047,11 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         }
     }
     keep_used_shows(registry, &mut functions, &tests);
-    let functions = with_ways_from_c(functions);
+    let mut functions = with_ways_from_c(functions);
+    if RESULT_BY_ADDRESS {
+        let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
+        all.for_each(|f| write_straight(f, |name| registry.gives_in_memory(name)));
+    }
 
     IrModule {
         structs,

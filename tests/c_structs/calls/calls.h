@@ -54,6 +54,8 @@ int64_t weak_one(big b) __attribute__((weak));
 int64_t used_early(big b);
 static inline int64_t uses_it(big b) { return used_early(b); }
 int64_t kr_panic(big b);
+// The program has an `i32` and a `u8` for these numbers.
+int64_t widened(big b, int64_t n, unsigned m);
 #ifdef __x86_64__
 int64_t other_way(big b, int64_t n) __attribute__((ms_abi));
 #else

@@ -14,9 +14,12 @@ use crate::types::{CLayout, CPlace, MAX_ARRAY_BYTES, Type};
 
 /// These lines come before the questions, and after the headers. A header can have macros with any name, so each name here
 /// starts with `kr_` or `__`.
-pub const RULES: &[&str] =
-    &["struct kr_type { int kr_n; };", "#pragma clang diagnostic warning \"-Wincompatible-pointer-types\"",
-      "#pragma clang diagnostic warning \"-Wincompatible-function-pointer-types\"", SHOW];
+pub const RULES: &[&str] = &[
+    "struct kr_type { int kr_n; };",
+    "#pragma clang diagnostic warning \"-Wincompatible-pointer-types\"",
+    "#pragma clang diagnostic warning \"-Wincompatible-function-pointer-types\"",
+    SHOW,
+];
 
 /// clang calls a function like this one for each field that it shows, and says in a note which field that is. It also shows
 /// the fields of parts without a name. An older clang can't do that, and then no field is shown.

@@ -39,8 +39,8 @@ use crate::runtime::{
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
 use crate::types::{
-    CLayout, CPlace, CWay, ConstVal, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
-    is_shown_in_steps, is_view,
+    CLayout, CPlace, CWay, ConstVal, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, RESULT_BY_ADDRESS, TEXT_OF,
+    TextOp, Type, TypeRegistry, is_nullable_pointer, is_shown_in_steps, is_view,
 };
 
 /// How a value of a type lies in memory.
@@ -6910,6 +6910,10 @@ impl<'a> CGenerator<'a> {
                 let types = types.collect::<Vec<_>>().join(", ");
                 writeln!(self.out, "KR_CALM {result} {c_name}{IN_PLACE}({types}) KR_C_NAME(\"{name}\");").unwrap();
             }
+            if RESULT_BY_ADDRESS && self.registry.gives_in_memory(&sig.name) {
+                let types: String = sig.params.iter().map(|(_, ty, _)| format!(", {}", self.c_type(ty))).collect();
+                writeln!(self.out, "KR_CALM void {c_name}{INTO}({result}*{types}) KR_C_NAME(\"{name}\");").unwrap();
+            }
         }
         for sig in functions {
             // The small function knows the real type of a function pointer.
@@ -6983,13 +6987,14 @@ impl<'a> CGenerator<'a> {
     /// The locals that get a struct from a C function which writes it into the memory of the caller.
     fn structs_from_c(&self, f: &IrFunction) -> HashSet<LocalId> {
         let insts = f.blocks.iter().flat_map(|block| &block.insts);
-        let in_memory = |ty: &Type| matches!(ty, Type::Struct(name) if self.registry.c_layouts[name].size > 16);
-        insts.filter_map(|inst| match inst {
-            IrInst::Call { dst: Some(dst), callee: IrCallee::Function(name), .. } if self.registry.calls_itself(name) => {
-                Some(*dst).filter(|dst| in_memory(&f.locals[*dst].ty))
-            }
-            _ => None,
-        }).collect()
+        insts
+            .filter_map(|inst| match inst {
+                IrInst::Call { dst, callee: IrCallee::Function(name), .. } if self.registry.gives_in_memory(name) => {
+                    *dst
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The locals that only one instruction reads, in the same block behind the one that writes them.
@@ -7025,7 +7030,9 @@ impl<'a> CGenerator<'a> {
             visit_term_reads(&block.term, &mut |id| *reads.entry(id).or_insert(0) += 1);
             open.values_mut().for_each(|is_written| *is_written = false);
         }
-        found.retain(|id| writes.get(id) == Some(&1) && reads.get(id) == Some(&1) && !f.given().any(|given| given == *id));
+        found.retain(|id| {
+            writes.get(id) == Some(&1) && reads.get(id) == Some(&1) && !f.given().any(|given| given == *id)
+        });
         found
     }
 
@@ -7047,13 +7054,16 @@ impl<'a> CGenerator<'a> {
         if self.in_pieces.is_empty() {
             return found;
         }
-        let is_one = |id: &LocalId| matches!(&f.locals[*id].ty, Type::Struct(name) if self.in_pieces.contains(&name[..]));
+        let is_one =
+            |id: &LocalId| matches!(&f.locals[*id].ty, Type::Struct(name) if self.in_pieces.contains(&name[..]));
         let (mut copies, mut changed) = (Vec::new(), HashSet::new());
         for inst in f.blocks.iter().flat_map(|block| &block.insts) {
             match inst {
                 IrInst::StorePlace { place: IrPlace::Local(dst), val } if is_one(dst) => copies.push((*dst, *val)),
                 IrInst::StorePlace { place, .. } => changed.extend(place_root_local_cg(place)),
-                IrInst::Call { dst, callee: IrCallee::Function(name), args, .. } if self.registry.calls_itself(name) => {
+                IrInst::Call { dst, callee: IrCallee::Function(name), args, .. }
+                    if self.registry.calls_itself(name) =>
+                {
                     found.extend(args.iter().chain(dst).copied().filter(is_one));
                 }
                 IrInst::CopyLocal { dst, src } if is_one(dst) => copies.push((*dst, *src)),
@@ -9633,7 +9643,8 @@ impl<'a> CGenerator<'a> {
                     _ => None,
                 };
                 let itself = in_c.is_some_and(|sig| self.registry.calls_itself(&sig.name));
-                let mut by_address = args.iter().filter(|arg| itself && self.goes_by_address(self.local_type(**arg))).peekable();
+                let mut by_address =
+                    args.iter().filter(|arg| itself && self.goes_by_address(self.local_type(**arg))).peekable();
                 let in_place = by_address.peek().is_some() && by_address.all(|arg| self.given_away.contains(arg));
                 let value = |a: &LocalId| match is_c {
                     true if in_place && self.given_away.contains(a) => format!("&v{a}"),
@@ -9641,8 +9652,16 @@ impl<'a> CGenerator<'a> {
                     false => self.val_expr(*a),
                 };
                 let mut parts: Vec<String> = args.iter().map(value).collect();
+                let into = dst.filter(|dst| {
+                    let gives = |name| RESULT_BY_ADDRESS && self.registry.gives_in_memory(name);
+                    callee.function().is_some_and(gives) && !self.declared_later.contains(dst)
+                });
+                if let Some(dst) = into {
+                    parts.insert(0, format!("&v{dst}"));
+                }
                 let callee = match callee {
                     IrCallee::Function(name) if in_place => c_fn_name(name) + IN_PLACE,
+                    IrCallee::Function(name) if into.is_some() => c_fn_name(name) + INTO,
                     IrCallee::Function(name) => c_fn_name(name),
                     IrCallee::Closure { function, closure } => {
                         let ty = self.local_type(*closure);
@@ -9676,7 +9695,8 @@ impl<'a> CGenerator<'a> {
                     return;
                 }
                 let call = format!("{}{callee}({})", self.call_at(*at), parts.join(", "));
-                let in_words = in_c.filter(|sig| !itself && matches!(self.way_from_c(&sig.return_type), CWay::Words(_)));
+                let in_words =
+                    in_c.filter(|sig| !itself && matches!(self.way_from_c(&sig.return_type), CWay::Words(_)));
                 let call = match in_words {
                     Some(sig) => format!("kr_of_words_{}({call})", self.c_type(&sig.return_type)),
                     None => call,
@@ -9690,8 +9710,8 @@ impl<'a> CGenerator<'a> {
                     Some(d) if self.declared_later.contains(d) => {
                         writeln!(self.out, "    KR_UNUSED {} v{d} = {call};", self.local_c_type(f, *d)).unwrap();
                     }
-                    Some(d) => writeln!(self.out, "    v{d} = {call};").unwrap(),
-                    None => writeln!(self.out, "    {call};").unwrap(),
+                    Some(d) if into.is_none() => writeln!(self.out, "    v{d} = {call};").unwrap(),
+                    _ => writeln!(self.out, "    {call};").unwrap(),
                 }
                 if held {
                     writeln!(self.out, "    kr_c_let_go(held{number});").unwrap();
@@ -13593,11 +13613,14 @@ const C_NAMES: &str = "#define KR_C_TEXT(x) #x
 /// What the name of a C function ends in if the address of a value goes to it, and not one of a copy.
 const IN_PLACE: &str = "_in_place";
 
+/// What the name of a C function ends in if it gets the address for its result like a first argument.
+const INTO: &str = "_into";
+
 /// The largest struct that is better in registers, field by field, if the program changes a field.
 const MOST_IN_FIELDS: usize = 128;
 
 /// The largest struct that is copied in pieces.
-const MOST_IN_PIECES: usize = 256;
+const MOST_IN_PIECES: usize = 1024;
 
 const C_PIECES: &str = "typedef uint64_t KrPiece2x8 __attribute__((vector_size(16), aligned(1), may_alias));
 typedef uint32_t KrPiece4x4 __attribute__((vector_size(16), aligned(1), may_alias));

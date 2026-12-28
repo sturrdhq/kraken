@@ -303,9 +303,11 @@ fn functions_with_structs_are_called_by_their_name() {
     let (_, program) = CALLS[3];
     folder.write("src/parts.kr", &with_more_functions(program));
     std::thread::scope(|scope| {
-        for args in
-            [["run", "--debug", "src/main.kr"], ["run", "--release", "src/main.kr"], ["run", "--release", "src/parts.kr"]]
-        {
+        for args in [
+            ["run", "--debug", "src/main.kr"],
+            ["run", "--release", "src/main.kr"],
+            ["run", "--release", "src/parts.kr"],
+        ] {
             let folder = &folder;
             scope.spawn(move || assert_eq!(folder.run(&args), CALLS_OUT, "{args:?}"));
         }
@@ -321,7 +323,7 @@ fn functions_with_structs_are_called_by_their_name() {
     // The header is compared with each declaration, also if nothing calls the function.
     for (declared, wrong) in [
         ("fn nothing(b: big)", "fn nothing(b: point)"),
-        ("fn make(a: i64) -> big", "fn make(a: i32) -> big"),
+        ("fn make(a: i64) -> big", "fn make(a: f64) -> big"),
         ("fn kept() -> big", "fn kept() -> quad"),
     ] {
         let name = declared[3..].split('(').next().expect("a name");
@@ -339,7 +341,10 @@ fn a_function_that_moves_into_the_header_is_seen() {
                    fn main() { print(first(three(a: 1, b: 2, c: 3))) }\n";
     let start = "#include <stdint.h>\ntypedef struct { int64_t a, b, c; } three;\n";
     let folder = Folder::new(&[
-        ("kraken.toml", "[package]\nname = \"n\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"n.c\"]\ninclude = [\".\"]\n"),
+        (
+            "kraken.toml",
+            "[package]\nname = \"n\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"n.c\"]\ninclude = [\".\"]\n",
+        ),
         ("n.h", &format!("{start}int64_t first(three t);\n")),
         ("n.c", "#include \"n.h\"\n#ifndef IN_HEADER\nint64_t first(three t) { return t.a; }\n#endif\n"),
         ("src/main.kr", program),

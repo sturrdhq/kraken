@@ -309,7 +309,14 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
                     let params = sig.params.iter().zip(&decl.params);
                     let callbacks = params.map(|((_, ty, _), written)| Callback::new(ty, &written.ty)).collect();
                     let is_called_itself = registry.calls_itself(&name);
-                    found.functions.push(Function { decl, sig, header: &block.header, is_used, is_called_itself, callbacks });
+                    found.functions.push(Function {
+                        decl,
+                        sig,
+                        header: &block.header,
+                        is_used,
+                        is_called_itself,
+                        callbacks,
+                    });
                 }
                 _ => {}
             }
@@ -1230,7 +1237,9 @@ impl Function<'_> {
             } else {
                 new.type_at(Place::Param(i, k), written, plain, own.map(|param| &param.ty))?
             };
-            if own.is_some_and(|param| matches!(self.sig.params[order[k]].1, Type::Struct(_)) && fmt_type(&param.ty) != ty) {
+            if own.is_some_and(|param| {
+                matches!(self.sig.params[order[k]].1, Type::Struct(_)) && fmt_type(&param.ty) != ty
+            }) {
                 new.other_structs.push(order[k]);
             }
             let name = match own.filter(|param| !param.ty.is_c_part()) {

@@ -30,4 +30,5 @@ double take_precise(precise p) { return p.x; }
 int64_t weak_one(big b) { return b.a + 17; }
 int64_t used_early(big b) { return b.a + 18; }
 int64_t kr_panic(big b) { return b.a + 19; }
+int64_t widened(big b, int64_t n, unsigned m) { return b.a * 10000 + n * 1000 + m; }
 int64_t other_way(big b, int64_t n) { return b.a * 100 + n; }

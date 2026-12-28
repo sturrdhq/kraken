@@ -41,6 +41,7 @@ extern "C" from "calls.h" {
     fn weak_one(b: big) -> i64
     fn used_early(b: big) -> i64
     fn kr_panic(b: big) -> i64
+    fn widened(b: big, n: i32, m: u8) -> i64
     fn other_way(b: big, n: i64) -> i64
 }
 
@@ -139,6 +140,7 @@ fn main() {
         weak_one(b),
         used_early(b),
         kr_panic(b),
+        widened(b, -3i32, 250u8),
         other_way(b, 5),
     )
 }

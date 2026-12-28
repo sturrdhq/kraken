@@ -209,9 +209,27 @@ mod tests {
         ]));
     }
 
+    /// Local 0 is a struct that C gives.
+    #[test]
+    fn a_struct_from_c_is_declared_at_the_call() {
+        let is_later =
+            |blocks| declared_later(&function(blocks), &HashSet::from([0, 1, 2, 3]), &HashSet::from([0])).contains(&0);
+        let call = || {
+            let callee = IrCallee::Function("g".to_string());
+            IrInst::Call { dst: Some(0), callee, args: Vec::new(), at: Span::default() }
+        };
+        let read = || IrInst::CopyLocal { dst: 2, src: 0 };
+        let out = || (vec![], IrTerm::Return(None));
+        assert!(is_later(vec![(vec![call(), read(), read()], IrTerm::Jump(1)), out()]), "read in the same block");
+        assert!(!is_later(vec![(vec![call()], IrTerm::Jump(1)), (vec![read()], IrTerm::Return(None))]), "in the next");
+        assert!(!is_later(vec![(vec![read(), call()], IrTerm::Jump(0))]), "in the next round");
+        assert!(!is_later(vec![(vec![call(), read(), call()], IrTerm::Jump(1)), out()]), "two calls");
+    }
+
     #[test]
     fn a_value_for_the_way_out_is_declared_there() {
-        let is_later = |blocks| declared_later(&function(blocks), &HashSet::from([0, 1, 2, 3]), &HashSet::new()).contains(&0);
+        let is_later =
+            |blocks| declared_later(&function(blocks), &HashSet::from([0, 1, 2, 3]), &HashSet::new()).contains(&0);
         let callee = || IrCallee::Function("g".to_string());
         let call = || IrInst::Call { dst: Some(0), callee: callee(), args: Vec::new(), at: Span::default() };
         let fail = || IrInst::MakeErr { dst: 0, err: 2, res_ty: Type::Void };

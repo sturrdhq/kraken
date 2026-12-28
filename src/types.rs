@@ -1420,6 +1420,9 @@ pub struct TypeRegistry {
 /// The largest struct that a function can get in registers. With only decimal numbers, it can be twice as large on ARM.
 const IN_REGISTERS: usize = 16;
 
+/// Whether a function in C gets the address for a larger result like a first argument. On ARM it has a register of its own.
+pub const RESULT_BY_ADDRESS: bool = cfg!(target_arch = "x86_64");
+
 /// How a struct of C goes from the program to the small function that calls C, or back. In which registers it is depends
 /// on the type of each field: two `f32` can be in two of them, and an `f32` with an `i32` is in one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -3506,8 +3509,16 @@ impl TypeRegistry {
         let sig = self.functions.get(function).filter(|_| self.c_by_name.contains(function));
         sig.is_some_and(|sig| {
             let mut types = sig.params.iter().map(|(_, ty, _)| ty).chain([&sig.return_type]);
-            types.all(|ty| !matches!(ty, Type::Struct(name) if self.c_layouts[name].size == 0 || !self.is_all_known(name)))
+            types.all(
+                |ty| !matches!(ty, Type::Struct(name) if self.c_layouts[name].size == 0 || !self.is_all_known(name)),
+            )
         })
+    }
+
+    /// Whether the program calls this C function itself, and gets a struct that is too large for registers.
+    pub fn gives_in_memory(&self, function: &str) -> bool {
+        let is_large = |ty: &Type| matches!(ty, Type::Struct(name) if self.c_layouts[name].size > IN_REGISTERS);
+        self.calls_itself(function) && is_large(&self.functions[function].return_type)
     }
 
     /// Whether a C function on ARM gets the address of a copy if a program gives it this struct. Four `f64` go in registers.

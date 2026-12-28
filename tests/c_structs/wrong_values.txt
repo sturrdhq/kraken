@@ -66,7 +66,9 @@ error: `count` is different in "values.h"
   --> main.kr:12:17
    |
 12 |     fn count(a: pair, b: vec2) -> i32
-   |                 ^^^^ C has `vec2`
+   |                 ^^^^     ---- C has `pair`
+   |                 |
+   |                 C has `vec2`
    = note: in C: `int count(vec2, pair)`
    = help: write `fn count(a: vec2, b: pair) -> i32`
 
