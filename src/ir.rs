@@ -6953,7 +6953,7 @@ impl<'a> FnLowerer<'a> {
         if fname == "assert" {
             return self.lower_assert_call(args);
         }
-        match fname {
+        match fname.as_str() {
             REPLACE | "replace" => self.lower_replace(args),
             SAME_PLACE | "same_place" => self.lower_same_place(args),
             _ => None,

@@ -1868,9 +1868,8 @@ pub struct Analysis {
     pub lists: Vec<(Span, &'static str)>,
     /// What the calls in the open file give to each parameter with the type `str`.
     pub text_args: Vec<TextArg>,
-    /// Each `==` and `!=` between two pointers in the open file: the whole comparison and both sides. Not for text and
-    /// parts of lists.
-    pub compared_pointers: Vec<(BinaryOp, Span, [Span; 2])>,
+    /// Each `==`, `!=`, `contains` and `index_of` in the open file, without those that only meet numbers and text.
+    pub comparisons: Vec<Comparison>,
     /// Each `&name` in the open file where a `str` is needed, so the text is copied.
     pub text_copies: Vec<Span>,
     /// Each `&name` that is only read although it stands for a `str`: `name == &other`, `ages.get(&name)`.
@@ -1968,7 +1967,7 @@ impl Analysis {
             lists: walker.lists,
             text_args: walker.text_args,
             text_copies: walker.text_copies,
-            compared_pointers: walker.compared_pointers,
+            comparisons: walker.comparisons,
             text_reads: walker.text_reads,
             task_closures: walker.task_closures,
             numbers: walker.numbers,
@@ -2257,6 +2256,17 @@ impl Analysis {
             None
         });
         is_open.get()
+    }
+
+    /// True if comparing two values of this type meets a pointer, where only the place in memory counted before Kraken 0.7.
+    /// A type with an `equals` decides by itself what counts.
+    pub fn compares_a_pointer(&self, ty: &Ty) -> bool {
+        let mut found = false;
+        self.each_part(ty, &mut Vec::new(), &mut |part| {
+            found |= is_place(part);
+            !found && self.method_of(part, "equals").is_none()
+        });
+        found
     }
 
     /// Calls `look` for this type and for everything that a value of it leads to: its items, its
@@ -2589,8 +2599,19 @@ struct GenericCall {
     result: Ty,
 }
 
-/// The type whose `equals` decides whether two of these are the same. Two pointers are the same if
-/// their addresses are, but a `&[T]` compares its items.
+/// Something that compares two values.
+#[derive(Debug, Clone)]
+pub struct Comparison {
+    /// `==`, `!=`, `contains` or `index_of`.
+    pub op: &'static str,
+    pub span: Span,
+    /// The two sides, if both are pointers themselves. Not for text and parts of lists.
+    pub sides: Option<[Span; 2]>,
+    /// The type of the values.
+    pub ty: Ty,
+}
+
+/// The type whose `equals` decides whether two of these are the same.
 fn compared(ty: &Ty) -> Option<&Ty> {
     match ty {
         Ty::List(item) | Ty::Array(item, _) | Ty::Opt(item) => compared(item),
@@ -2599,7 +2620,7 @@ fn compared(ty: &Ty) -> Option<&Ty> {
     }
 }
 
-/// True for a pointer where `==` compared the places before Kraken 0.6: not for a `&str` and a `&[T]`.
+/// True for a pointer where `==` compared the places before Kraken 0.7: not for a `&str` and a `&[T]`.
 fn is_place(ty: &Ty) -> bool {
     let Ty::Ref { mutable, inner } = ty else { return false };
     *mutable || **inner != Ty::named("str") && !matches!(**inner, Ty::List(_))
@@ -2840,7 +2861,7 @@ struct Walker {
     lists: Vec<(Span, &'static str)>,
     text_args: Vec<TextArg>,
     text_copies: Vec<Span>,
-    compared_pointers: Vec<(BinaryOp, Span, [Span; 2])>,
+    comparisons: Vec<Comparison>,
     text_reads: Vec<Span>,
     task_closures: Vec<Span>,
     /// True in `expect_to_read`.
@@ -6074,6 +6095,14 @@ impl Walker {
         }
     }
 
+    /// Notes that `op` at `span` compares two values of the type `ty`.
+    fn compare(&mut self, op: &'static str, span: Span, sides: Option<[Span; 2]>, ty: &Ty) {
+        let is_simple = |ty: &Ty| matches!(ty, Ty::Named(name) if PRIMITIVES.contains(&name.as_str())) || *ty == Ty::view();
+        if self.file == 0 && !is_simple(ty) {
+            self.comparisons.push(Comparison { op, span, sides, ty: ty.clone() });
+        }
+    }
+
     fn binary(&mut self, whole: &Expr, left: &Expr, op: BinaryOp, right: &Expr) -> Ty {
         let a = self.expr(left);
         let b = if matches!(op, BinaryOp::And | BinaryOp::Or) {
@@ -6109,12 +6138,11 @@ impl Walker {
             }
         }
         if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
-            if self.file == 0 && [&a, &b].into_iter().all(is_place) {
-                self.compared_pointers.push((op, whole.span, [left.span, right.span]));
-            }
             // `a == none` only looks at whether there is a value.
             let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
             if !is_none(left) && !is_none(right) {
+                let sides = [&a, &b].into_iter().all(is_place).then_some([left.span, right.span]);
+                self.compare(op.as_str(), whole.span, sides, if a.decides() { &a } else { &b });
                 let mut types = [&a, &b].into_iter().filter_map(compared);
                 let equals = types.find_map(|ty| self.method_of(ty, "equals"));
                 self.called.extend(equals.map(|id| (id, whole.span)));
@@ -7485,9 +7513,11 @@ impl Walker {
         }
         if matches!(&method.name[..], "contains" | "index_of")
             && let Ty::List(item) | Ty::Array(item, _) = &target
-            && let Some(id) = compared(item).and_then(|ty| self.method_of(ty, "equals"))
         {
-            self.called.push((id, method.span));
+            let name = if method.name == "contains" { "contains" } else { "index_of" };
+            self.compare(name, method.span, None, &target);
+            let equals = compared(item).and_then(|ty| self.method_of(ty, "equals"));
+            self.called.extend(equals.map(|id| (id, method.span)));
         }
         if let Some(item) = of_item {
             return self.result_of_item_fn(item, (whole.span, object.span), &method.name, args, &actual);

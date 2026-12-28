@@ -10,7 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Changes that break programs
 
-**`==` between two pointers compares the values**, as in Rust, and no longer the places in memory. So `&a == &b` is true if `a == b` is, with the `equals` of the type if it has one. The same goes for `!=`, for pointers in a list, a struct or a map, for `contains` and `index_of`, and in code for many types. To ask whether two pointers lead to the same place, write `same_place(a, b)`. In an `equals`, `self == other` would call itself, so it is an error that shows the new form.
+**`==` between two pointers compares the values**, as in Rust, and no longer the places in memory. So `&a == &b` is true if `a == b` is, with the `equals` of the type if it has one. The same goes for `!=`, for pointers in a list, a struct or a map, for `contains` and `index_of`, and in code for many types. To ask whether two pointers lead to the same place, write `same_place(a, b)`. In an `equals`, `self == other` would call itself, so it is an error that shows the new form. In a project whose `kraken.toml` names a Kraken before 0.7, `kraken lint` shows each place that means something else now, also where the pointers are inside other values: `a.next == b.next`, two lists of the type `[&User]`, or `all.contains(&user)`.
 Before:
 ```kraken
 struct User {
@@ -33,6 +33,7 @@ struct User {
 
 ### Faster
 
+- Comparing two arrays of numbers with `==` is one step and no longer a loop, and two structs of more than 64 bytes are compared where they are, without a copy.
 - `counts.get_or_insert(word, 0)` puts the text of `word` into the map without a copy, if nothing reads `word` after that.
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.
 

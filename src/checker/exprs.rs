@@ -1116,7 +1116,9 @@ impl<'a> FnChecker<'a> {
                     if compared.has_function {
                         let message =
                             format!("cannot compare `{}` with `{}`: functions cannot be compared", l.ty, op.as_str());
-                        self.report(Diagnostic::error(message, span).with_code("cannot-compare"));
+                        let is_pointer = matches!(l.ty, Type::Ref { .. }) && !is_view(&l.ty);
+                        let help = same_place_instead(left, right).filter(|_| is_pointer);
+                        self.report(Diagnostic::error(message, span).with_code("cannot-compare").with_some_help(help));
                         return ExprInfo::error();
                     }
                     if self.compares_itself(left, right) {

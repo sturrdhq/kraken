@@ -3583,7 +3583,14 @@ impl TypeRegistry {
         !self.own_equals.is_empty() && !self.compared(ty).by_equals.is_empty()
     }
 
-    /// The same with the `key` of the keys of a map too.
+    /// Whether the function that compares two values of type `ty` gets their addresses. An `equals` needs them. For a large value, a
+    /// copy would take longer than most comparisons, because the first field that is different ends them.
+    pub fn is_compared_by_address(&self, ty: &Type) -> bool {
+        const LARGE: usize = 64;
+        self.compares_by_equals(ty) || self.estimated_type_size(ty).is_some_and(|size| size > LARGE)
+    }
+
+    /// True if comparing two values of type `ty` can call an `equals`, or the `key` of the keys of a map.
     pub fn compares_by_function(&self, ty: &Type) -> bool {
         if self.own_equals.is_empty() && self.own_keys.is_empty() {
             return false;

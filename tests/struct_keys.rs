@@ -86,6 +86,51 @@ fn enums_inside_enums_need_little_code() {
     assert!(made.status.success() && made.stdout.len() < 1_500_000, "{} bytes", made.stdout.len());
 }
 
+/// Pointers can also be inside the values that are compared. Then there is no short form for the old meaning, so it is only said.
+#[test]
+fn older_projects_hear_about_pointers_inside_other_values() {
+    let code = "struct User { id: int }
+
+struct Node { id: int, next: &User? }
+
+struct Own {
+    next: &User
+
+    fn equals(&self, other: &Own) -> bool { return self.next.id == other.next.id }
+}
+
+fn count(a: &Node, b: &Node, all: &[&User], one: &User, ids: &[int]) -> int {
+    let mut found = 0
+    if *a == *b { found += 1 }
+    if a.next == b.next { found += 1 }
+    if all.contains(&one) { found += 1 }
+    if all.index_of(&one) != none { found += 1 }
+    if all == all[..1] { found += 1 }
+    if a.next == none || ids == ids[..1] || ids.contains(&5) { found += 100 }
+    return found
+}
+
+fn main() {
+    let ada = User(id: 1)
+    let ben = User(id: 1)
+    let a = Node(id: 1, next: &ada)
+    let b = Node(id: 1, next: &ben)
+    print(count(&a, &b, &[&ada], &ben, &[1, 2]), Own(next: &ada) == Own(next: &ben))
+}
+";
+    let source = Source::new("inside", code);
+    fs::write(source.0.join("kraken.toml"), "[package]\nname = \"inside\"\nversion = \"0.1.0\"\nentry = \"main.kr\"\nkraken = \"0.6\"\n")
+        .expect("the kraken.toml");
+    let said = text(&source.kraken(&["lint"]).stdout);
+    assert_eq!(said.matches("= rule: pointer-equality").count(), 5, "{said}");
+    for what in ["`==` compares the values behind the pointers in a `Node`", "`contains` compares the values behind the pointers in a `[&User]`"] {
+        assert!(said.contains(what), "{said}");
+    }
+    source.kraken(&["lint", "--fix"]);
+    assert_eq!(fs::read_to_string(source.0.join("main.kr")).expect("the program"), code);
+    assert_eq!(text(&source.kraken(&["run"]).stdout), "5 true\n");
+}
+
 /// `==` between two pointers asked for the same place before Kraken 0.7. In a project from then, `kraken lint --fix` writes
 /// what keeps this meaning. In one that names 0.7, or none, the values are what somebody wants.
 #[test]
@@ -97,7 +142,8 @@ fn is_it(a: &User, b: &User, name: &str, items: &[int]) -> bool {
 }
 
 fn main() {
-    let (ada, ben) = (User(id: 1), User(id: 1))
+    let ada = User(id: 1)
+    let ben = User(id: 1)
     print(is_it(&ada, &ben, \"ben\", &[1]), &ada == &ada)
 }
 ";

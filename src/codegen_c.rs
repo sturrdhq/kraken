@@ -3397,7 +3397,7 @@ impl<'a> CGenerator<'a> {
         let equal = match elem {
             Type::Str => "kr_strview_eq(kr_str_as_view(&xs->data[i]), val)".to_string(),
             Type::StrView => "kr_strview_eq(xs->data[i], val)".to_string(),
-            _ if needs_eq_helper(elem) && self.registry.compares_by_equals(elem) => {
+            _ if needs_eq_helper(elem) && self.registry.is_compared_by_address(elem) => {
                 format!("kr_eq_{}(&xs->data[i], val)", self.mangle(elem))
             }
             _ => self.emit_eq_expr(elem, "xs->data[i]", "(*val)"),
@@ -3644,7 +3644,7 @@ impl<'a> CGenerator<'a> {
             view if is_view(view) => {
                 self.emit_eq_expr(behind_refs(view), &self.behind(view, a), &self.behind(view, b))
             }
-            t if needs_eq_helper(t) && self.registry.compares_by_equals(t) => {
+            t if needs_eq_helper(t) && self.registry.is_compared_by_address(t) => {
                 format!("kr_eq_{}(&{a}, &{b})", self.mangle(t))
             }
             t if needs_eq_helper(t) => format!("kr_eq_{}({a}, {b})", self.mangle(t)),
@@ -6277,7 +6277,7 @@ impl<'a> CGenerator<'a> {
             if !needs_eq_helper(ty) {
                 continue;
             }
-            let by_pointer = self.registry.compares_by_equals(ty);
+            let by_pointer = self.registry.is_compared_by_address(ty);
             writeln!(
                 self.out,
                 "{} {{\n\
@@ -6868,7 +6868,7 @@ impl<'a> CGenerator<'a> {
     fn eq_helper_sig(&self, ty: &Type) -> String {
         let (m, ct) = (self.mangle(ty), self.c_type(ty));
         let link = self.linkage();
-        if self.registry.compares_by_equals(ty) {
+        if self.registry.is_compared_by_address(ty) {
             return format!("{link}bool kr_eq_{m}({ct} const* a, {ct} const* b)");
         }
         format!("{link}bool kr_eq_{m}({ct} a, {ct} b)")
@@ -6877,7 +6877,7 @@ impl<'a> CGenerator<'a> {
     fn eq_helper_decl_sig(&self, ty: &Type) -> String {
         let (m, ct) = (self.mangle(ty), self.c_type(ty));
         let decl = self.decl_linkage();
-        if self.registry.compares_by_equals(ty) {
+        if self.registry.is_compared_by_address(ty) {
             return format!("{decl}bool kr_eq_{m}({ct} const* a, {ct} const* b)");
         }
         format!("{decl}bool kr_eq_{m}({ct} a, {ct} b)")
@@ -6895,8 +6895,7 @@ impl<'a> CGenerator<'a> {
 
     fn emit_eq_helper(&mut self, ty: &Type) {
         writeln!(self.out, "{} {{", self.eq_helper_sig(ty)).unwrap();
-        // With an `equals` somewhere inside, the helper gets pointers.
-        let (a, b) = if self.registry.compares_by_equals(ty) { ("(*a)", "(*b)") } else { ("a", "b") };
+        let (a, b) = if self.registry.is_compared_by_address(ty) { ("(*a)", "(*b)") } else { ("a", "b") };
         match ty {
             Type::Struct(name) | Type::Enum(name) if self.registry.has_equals(name) => {
                 writeln!(self.out, "    return {};", self.equals_call(name, "a", "b")).unwrap();
@@ -6977,6 +6976,10 @@ impl<'a> CGenerator<'a> {
                      \x20   return true;"
                 )
                 .unwrap();
+            }
+            // For a few bytes, clang turns this into one or two loads. In a loop that ends early, it would compare one by one.
+            Type::Array(elem, len) if *len > 0 && is_plain(elem) => {
+                writeln!(self.out, "    return memcmp({a}.data, {b}.data, sizeof({a}.data)) == 0;").unwrap();
             }
             Type::Array(elem, len) => {
                 if *len == 0 {

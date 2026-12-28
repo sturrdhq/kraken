@@ -22,6 +22,7 @@ fn main() {
     print(&a == &b)
 }
 //> cannot compare `&Button` with `==`: functions cannot be compared
+//> to ask whether both are the same value in memory, write `same_place(&a, &b)`
 
 === the_same_place_needs_pointers
 struct Point { x: int }
