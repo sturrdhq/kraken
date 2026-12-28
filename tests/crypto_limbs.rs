@@ -54,11 +54,11 @@ pub fn wrong_ones() -> int {
     }
     let mut wrong = 0
     for a in &numbers {
-        wrong += check("a square", &fe_sq(a), &slow_mul(a, a))
-        wrong += check("121665 times", &fe_mul_a24(a), &slow_mul(a, &[121665, 0, 0, 0, 0]))
+        wrong += check("a square", &fe_sq(&a), &slow_mul(&a, &a))
+        wrong += check("121665 times", &fe_mul_a24(&a), &slow_mul(&a, &[121665, 0, 0, 0, 0]))
         for b in &numbers {
-            wrong += check("a product", &fe_mul(a, b), &slow_mul(a, b))
-            wrong += check("a difference", &fe_sub(a, b), &fe_reduce(fe_add(a, &slow_mul(b, &fe_neg(&FE_ONE)))))
+            wrong += check("a product", &fe_mul(&a, &b), &slow_mul(&a, &b))
+            wrong += check("a difference", &fe_sub(&a, &b), &fe_reduce(fe_add(&a, &slow_mul(&b, &fe_neg(&FE_ONE)))))
         }
     }
     return wrong
