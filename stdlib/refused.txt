@@ -937,7 +937,16 @@ import Deque from "collections"
 fn main() {
     let mut a = Deque[int].new()
     a.push_back(1)
-    print(a.first(), a.last())
+    print(a.first())
 }
 //> `Deque[int]` has no method `first`
+
+=== deque_has_back_and_not_last
+import Deque from "collections"
+
+fn main() {
+    let mut a = Deque[int].new()
+    a.push_back(1)
+    print(a.last())
+}
 //> `Deque[int]` has no method `last`
