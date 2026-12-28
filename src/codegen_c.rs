@@ -3438,23 +3438,25 @@ impl<'a> CGenerator<'a> {
              \x20       if (KR_UNLIKELY(l->data[i].len > SIZE_MAX - total)) kr_fatal(\"out of memory\");\n\
              \x20       total += l->data[i].len;\n\
              \x20   }}\n\
+             \x20   /* A short separator is one write of 8 bytes, and the next item covers what is too much. */\n\
+             \x20   uint64_t short_sep = 0;\n\
              \x20   if (l->len > 1u && sep.len > 0) {{\n\
              \x20       size_t seps = l->len - 1u;\n\
              \x20       if (KR_UNLIKELY(seps > (SIZE_MAX - total) / sep.len)) kr_fatal(\"out of memory\");\n\
              \x20       total += seps * sep.len;\n\
+             \x20       if (sep.len <= 8u) short_sep = kr_short_text(sep.ptr, sep.len);\n\
              \x20   }}\n\
              \x20   if (total == 0) return (KrStr){{ NULL, 0, 0 }};\n\
              \x20   uint8_t* buf = (uint8_t*)kr_xmalloc(total);\n\
-             \x20   size_t pos = 0;\n\
+             \x20   uint8_t* to = buf;\n\
+             \x20   uint8_t* end = buf + total;\n\
              \x20   for (size_t i = 0; i < l->len; i++) {{\n\
              \x20       if (i > 0 && sep.len > 0) {{\n\
-             \x20           memcpy(buf + pos, sep.ptr, sep.len);\n\
-             \x20           pos += sep.len;\n\
+             \x20           if (KR_LIKELY(sep.len <= 8u && end - to >= 8)) memcpy(to, &short_sep, 8);\n\
+             \x20           else kr_put_text(to, sep.ptr, sep.len);\n\
+             \x20           to += sep.len;\n\
              \x20       }}\n\
-             \x20       if (l->data[i].len > 0) {{\n\
-             \x20           memcpy(buf + pos, l->data[i].ptr, l->data[i].len);\n\
-             \x20           pos += l->data[i].len;\n\
-             \x20       }}\n\
+             \x20       to = kr_put_text(to, l->data[i].ptr, l->data[i].len);\n\
              \x20   }}\n\
              \x20   return (KrStr){{ buf, total, total }};\n\
              }}\n"

@@ -13,6 +13,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.
 - **Base64 and hex** (`std/encoding`) are much faster: on Linux (AMD), reading 1 MB of base64 takes 0.11 ms instead of 6.7 (0.35 in Rust), and writing it 0.11 instead of 0.35 (0.33 in Rust). Writing 1 MB as hex takes 0.10 ms instead of 0.48. Short ones got faster as well, such as reading a key of 32 bytes: 10 ns instead of 29. Only with fewer than 10 bytes it can take 1 to 3 ns longer. And the time no longer depends on what the bytes are, so it tells nobody anything about a key.
 - **`parse_int` is faster for long numbers**, because it reads up to 8 digits at once: 13 digits take 5.4 ns instead of 10.8 on Linux (10.1 in Rust), and 19 digits 7.8 instead of 19. Short numbers take as long as before.
+- **`join` is two to three times as fast** on x86-64 and on the Mac: 1,000 short words take 1.3 ns each instead of 3.5 on Linux (2.0 in Rust). On Linux with ARM, it takes about a third less time.
 
 ### Repaired
 

@@ -1629,6 +1629,57 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_assert(K
     KR_PANIC_SHOW(at, "assertion failed%s%.*s", len > 0 ? ": " : "", len, len > 0 ? (const char*)msg.ptr : "");
 }
 
+/* A text of 1 to 8 bytes in one number, with zeros behind it. */
+KR_UNUSED static inline uint64_t kr_short_text(const uint8_t* from, size_t len) {
+    if (len < 4u) return from[0] | (uint64_t)from[len / 2u] << (len / 2u * 8u) | (uint64_t)from[len - 1u] << (len * 8u - 8u);
+    uint32_t first;
+    uint32_t last;
+    memcpy(&first, from, 4);
+    memcpy(&last, from + len - 4, 4);
+    return first | (uint64_t)last << (len * 8u - 32u);
+}
+
+/* Copies a text to `to`, where there is room for it, and returns the place after it. Up to 32 bytes, it copies the first half
+ * and the last half, and the two can overlap. That takes about 1.5 ns, and a call of `memcpy` 3 to 5. Only on ARM with Linux,
+ * `memcpy` is as fast for one length and much faster if each text has another one. */
+KR_UNUSED static inline uint8_t* kr_put_text(uint8_t* to, const uint8_t* from, size_t len) {
+#if defined(__aarch64__) && !defined(__APPLE__)
+    if (len > 0) memcpy(to, from, len);
+#else
+    if (len > 32u) {
+        memcpy(to, from, len);
+    } else if (len >= 16u) {
+        kr_u128 first;
+        kr_u128 last;
+        memcpy(&first, from, 16);
+        memcpy(&last, from + len - 16, 16);
+        memcpy(to, &first, 16);
+        memcpy(to + len - 16, &last, 16);
+    } else if (len >= 8u) {
+        uint64_t first;
+        uint64_t last;
+        memcpy(&first, from, 8);
+        memcpy(&last, from + len - 8, 8);
+        memcpy(to, &first, 8);
+        memcpy(to + len - 8, &last, 8);
+    } else if (len >= 4u) {
+        uint32_t first;
+        uint32_t last;
+        memcpy(&first, from, 4);
+        memcpy(&last, from + len - 4, 4);
+        memcpy(to, &first, 4);
+        memcpy(to + len - 4, &last, 4);
+    } else if (len > 0) {
+        uint8_t middle = from[len / 2u];
+        uint8_t last = from[len - 1u];
+        to[0] = from[0];
+        to[len / 2u] = middle;
+        to[len - 1u] = last;
+    }
+#endif
+    return to + len;
+}
+
 KR_UNUSED static inline KrStr kr_str_from_view(KrStrView v) {
     KrStr s;
     s.len = v.len;
