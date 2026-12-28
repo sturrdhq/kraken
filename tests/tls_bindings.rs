@@ -529,6 +529,9 @@ fn only_programs_with_tls_have_it() {
 
 /// The library for TLS has 2 MB. A program only gets it if it can make a connection, a list of certificates or a server.
 /// Knowing the types isn't enough, also if it could close or read a connection that is never there.
+///
+/// On a Mac, loading the parts of macOS that check certificates takes longer than the rest of a small program. A program
+/// only gets them if it can ask whom this computer trusts.
 #[test]
 fn only_programs_with_tls_have_the_library() {
     let dir = temp_dir("library");
@@ -600,18 +603,38 @@ fn main() fails str {
         // The certificate is written by hand, so `new` is the first function of `std/tls`.
         ("server", "TlsServer.new(&[TlsCert(chain: str(\"x\"), key: str(\"x\"))], \"\")", "The text is not a valid certificate\n"),
         ("trust", "Trust.from_pem(\"x\")", "The list of trusted certificates is not valid\n"),
+        ("own_list", "own_list()", "The list of trusted certificates is not valid\n"),
         ("client", "[TlsStream.connect][0](\"127.0.0.1\", 1, 1000)", "Connection refused\n"),
+        ("system", "maybe()", "not asked\n"),
+        ("large_system", "maybe()", "not asked\n"),
     ];
-    let with = with.map(|(name, call, said)| {
-        let import = "import { TlsCert, TlsServer, TlsStream, Trust } from \"std/tls\"";
-        (name, format!("{import}\n\nfn main() {{\n    let _made = {call} else err {{ print(err); return }}\n}}\n"), said, true)
-    });
+    let own_list = "fn own_list() -> TlsStream fails str {
+    let trust = try Trust.from_pem(\"x\")
+    if os.args().len() < 5 { return try TlsStream.connect_with(\"127.0.0.1\", 1, \"\", &trust, 1000) }
+    return try TlsStream.upgrade(try TcpStream.connect(\"127.0.0.1\", 1, 1000), \"a\", \"\", &trust, 1000)
+}";
+    let maybe = "fn maybe() -> Trust fails str {
+    if os.args().len() < 5 { fail \"not asked\" }
+    return try Trust.system()
+}";
     // The compiler builds a large program in several parts.
     let many: String = (0..70).map(|i| format!("fn f{i}(n: int) -> int {{\n    return n * {i}\n}}\n")).collect();
     let calls: String = (0..70).map(|i| format!("    sum += f{i}(1)\n")).collect();
     let main = format!("{many}\nfn main() fails str {{\n    let mut sum = 0\n{calls}    assert(sum == 2415)\n");
     let large = without.replace("fn main() fails str {\n", &main);
     assert_ne!(large, without);
+    let with = with.map(|(name, call, said)| {
+        let import = "import { TcpStream } from \"std/net\"\nimport \"std/os\"\nimport { TlsCert, TlsServer, TlsStream, Trust } from \"std/tls\"";
+        let more = match name {
+            "own_list" => own_list.to_string(),
+            "system" => maybe.to_string(),
+            "large_system" => format!("{maybe}\n\n{many}\nfn sum() -> int {{\n    let mut sum = 0\n{calls}    return sum\n}}"),
+            _ => String::new(),
+        };
+        let sum = if name == "large_system" { "    assert(sum() == 2415)\n" } else { "" };
+        let main = format!("fn main() {{\n{sum}    let _made = {call} else err {{ print(err); return }}\n}}\n");
+        (name, format!("{import}\n\n{more}\n\n{main}"), said, true)
+    });
     let without = [("types", without), ("large", &large)].map(|(name, src)| (name, src.to_string(), "0 0 false\na stream\nagain\n", false));
     for (name, src, said, has_library) in with.into_iter().chain(without) {
         for mode in ["--debug", "--release"] {
@@ -621,6 +644,9 @@ fn main() fails str {
             // A message that only this library has.
             let is_there = program.windows(7).any(|text| text == b"AWS-LC ");
             assert_eq!(is_there, has_library, "{name} {mode}: {} bytes", program.len());
+            let asks_macos = program.windows(20).any(|text| text == b"/Security.framework/");
+            let can_ask = cfg!(target_os = "macos") && ["client", "system", "large_system"].contains(&name);
+            assert_eq!(asks_macos, can_ask, "{name} {mode}");
             let out = Command::new(dir.join(name)).output().unwrap();
             assert_eq!(String::from_utf8_lossy(&out.stdout), said, "{name} {mode}: {}", String::from_utf8_lossy(&out.stderr));
         }

@@ -614,19 +614,21 @@ mod tests {
         __stdinp __stdoutp __swbuf _exit _longjmp _setjmp _tlv_atexit abort acos arc4random_buf asin
         ASN1_STRING_get0_data ASN1_STRING_length atan atan2 atan2f BIO_clear_retry_flags BIO_free BIO_get_data
         BIO_get_new_index BIO_meth_new BIO_meth_set_ctrl BIO_meth_set_read BIO_meth_set_write BIO_new BIO_new_mem_buf
-        BIO_set_data BIO_set_init BIO_set_retry_read BIO_set_retry_write calloc cbrt clearerr clock_gettime
+        BIO_set_data BIO_set_init BIO_set_retry_read BIO_set_retry_write calloc cbrt CFArrayAppendValue
+        CFArrayCreateMutable CFDataCreate CFErrorGetCode CFRelease CFStringCreateWithCString clearerr clock_gettime
         clock_gettime_nsec_np close closedir cos cosf cosh CRYPTO_BUFFER_data CRYPTO_BUFFER_len dup2 d2i_X509 epoll_create1
         epoll_ctl epoll_wait ERR_clear_error ERR_get_error ERR_peek_last_error eventfd EVP_PKEY_free exit exp exp2
         expf fclose fcntl ferror fflush fgetc flockfile fmod fprintf fread free freeaddrinfo fseek fstat ftell
         funlockfile fwrite GENERAL_NAME_get0_value GENERAL_NAMES_free getauxval getc_unlocked getcwd gethostname
         getpeername getpid getrandom getrlimit getsockname getsockopt htonl htons hypot hypotf in6addr_any inet_ntop
-        inet_pton ioctl kevent kqueue log log10 log2 logf lseek mach_task_self_ mach_vm_remap
+        inet_pton ioctl kCFTypeArrayCallBacks kevent kqueue log log10 log2 logf lseek mach_task_self_ mach_vm_remap
         madvise malloc memchr memcmp mmap mprotect munmap nanosleep nextafter ntohs OPENSSL_sk_num OPENSSL_sk_value
         pause PEM_read_bio_PrivateKey PEM_read_bio_X509 pipe pipe2 poll posix_spawn_file_actions_addchdir_np
         posix_spawn_file_actions_addclosefrom_np posix_spawn_file_actions_adddup2 posix_spawn_file_actions_destroy
         posix_spawn_file_actions_init posix_spawnattr_destroy posix_spawnattr_init posix_spawnattr_setflags
         posix_spawnattr_setpgroup posix_spawnattr_setsigdefault posix_spawnattr_setsigmask pow powf qsort raise read
-        realloc recv rewind sched_getaffinity sched_yield send setpgid setrlimit
+        realloc recv rewind sched_getaffinity sched_yield SecCertificateCreateWithData SecPolicyCreateSSL
+        SecTrustCreateWithCertificates SecTrustEvaluateWithError SecTrustSetNetworkFetchAllowed send setpgid setrlimit
         setsockopt setvbuf shutdown sigaction sigaddset sigaltstack sigdelset sigemptyset sigfillset sigismember
         signal sigpending sigprocmask sigtimedwait sin sinf sinh snprintf sqlite3_bind_blob64 sqlite3_bind_double
         sqlite3_bind_int64 sqlite3_bind_null sqlite3_bind_parameter_count sqlite3_bind_parameter_index
@@ -663,16 +665,9 @@ mod tests {
 
     /// What the runtime needs to know about the system. These functions only read files with a fixed name, and most of
     /// them only on Linux: how much memory and how many processors a container may use, how many stacks the system
-    /// allows, random bytes from the system, and the list of certificates. On a Mac, the last one loads the part of macOS
-    /// that checks certificates.
-    const ABOUT_THE_SYSTEM: [&str; 6] = [
-        "kr_sys_memory",
-        "kr_os_cpu_count",
-        "kr_tasks_most_normal",
-        "kr_random_bytes",
-        "kr_tls_trust_list",
-        if cfg!(target_os = "macos") { "kr_mac_load" } else { "kr_tls_trust_list" },
-    ];
+    /// allows, random bytes from the system, and the list of certificates.
+    const ABOUT_THE_SYSTEM: [&str; 5] =
+        ["kr_sys_memory", "kr_os_cpu_count", "kr_tasks_most_normal", "kr_random_bytes", "kr_tls_trust_list"];
 
     fn kinds_in_c(uses: &HashMap<String, HashSet<String>>, function: &str) -> BTreeSet<Kind> {
         let mut seen = HashSet::from([function]);
