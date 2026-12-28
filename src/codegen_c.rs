@@ -16940,13 +16940,11 @@ fn main() {
             } else {
                 emit_program(&module, &reg, false, in_test).0
             };
-            // The names of the functions of the program itself come from `c_fn_name`, and closures are named after `main`.
-            let is_method = |name: &str| name.strip_prefix("kr_m").is_some_and(|name| name.starts_with(|c: char| c.is_ascii_digit()));
-            let is_own = |name: &str| is_method(name) || ["kr_fn_", "kr_g_", "kr_test_"].iter().any(|start| name.starts_with(start));
             let starts = code.lines().filter(|line| line.ends_with('{') && line.starts_with(|c: char| c.is_alphabetic()));
             let words = starts.flat_map(|line| line.split_inclusive('(').filter_map(|part| part.strip_suffix('(')));
             let names = words.filter_map(|part| part.rsplit(|c: char| !c.is_alphanumeric() && c != '_').next());
-            names.filter(|name| name.starts_with("kr_") && !is_own(name)).map(str::to_string).collect()
+            // `kr_fn_main` and its loops, sorts and closures have another name in a test.
+            names.filter(|name| name.starts_with("kr_") && !name.contains("main")).map(str::to_string).collect()
         };
         let test = src.replacen("fn main() {", "test \"main\" {", 1);
         if test == src {
