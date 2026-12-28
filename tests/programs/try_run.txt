@@ -943,6 +943,8 @@ fn say(name: &str, way: fn(int) fails Error, n: int) {
     print(name, "is fine")
 }
 
+fn print_error(name: &str, err: &Error) { print(name, "fails:", err.message, err.line) }
+
 fn main() {
     for n in [-9, 1, 3, 5] {
         show("plain", plain, n)
@@ -965,7 +967,7 @@ fn main() {
     }
     for n in [2, 9] {
         let user: User = inside(n) else err {
-            print("closure fails:", err.message, err.line)
+            print_error("closure", &err)
             continue
         }
         print("closure", user.name, user.age)
