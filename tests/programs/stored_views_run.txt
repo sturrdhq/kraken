@@ -1,0 +1,1797 @@
+=== a `&` that a function made out of a `&mut` in a list, and it changes before
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    *ways[0] = [7, 8, 9, 10]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: view(&mut *ways[0]))
+        put(&mut t)
+    }
+    print(kept[0])
+}
+//> [7, 8, 9, 10]
+
+=== a `&` that a function made out of a `&mut` in a list, and it changes when the list is gone
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    if true {
+        let mut kept: [&[int]] = []
+        if true {
+            let mut t = Two(a: &mut kept, b: view(&mut *ways[0]))
+            put(&mut t)
+        }
+        print(kept[0])
+    }
+    *ways[0] = [7, 8, 9, 10]
+}
+//> [1, 2, 3]
+
+=== the same out of a map, and it changes when the list is gone
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways: [int: &mut [int]] = [:]
+    ways[1] = &mut data
+    if true {
+        let mut kept: [&[int]] = []
+        if true {
+            let mut t = Two(a: &mut kept, b: view(&mut *ways[1]))
+            put(&mut t)
+        }
+        print(kept[0])
+    }
+    *ways[1] = [7, 8, 9, 10]
+}
+//> [1, 2, 3]
+
+=== the same out of a field of an item, and it changes when the list is gone
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+struct Has { w: &mut [int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [Has(w: &mut data)]
+    if true {
+        let mut kept: [&[int]] = []
+        if true {
+            let mut t = Two(a: &mut kept, b: view(&mut *ways[0].w))
+            put(&mut t)
+        }
+        print(kept[0])
+    }
+    *ways[0].w = [7, 8, 9, 10]
+}
+//> [1, 2, 3]
+
+=== the same out of an optional, and it changes when the list is gone
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways: &mut [int]? = &mut data
+    if true {
+        let mut kept: [&[int]] = []
+        if true {
+            if let m = &mut ways {
+                let mut t = Two(a: &mut kept, b: view(&mut *m))
+                put(&mut t)
+            }
+        }
+        print(kept[0])
+    }
+    if let m = &mut ways { *m = [7, 8, 9, 10] }
+}
+//> [1, 2, 3]
+
+=== the same out of an enum, and it changes when the list is gone
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+enum Way {
+    To(&mut [int])
+    Nothing
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = Way.To(&mut data)
+    if true {
+        let mut kept: [&[int]] = []
+        if true {
+            when &mut ways {
+                To(m) {
+                    let mut t = Two(a: &mut kept, b: view(&mut **m))
+                    put(&mut t)
+                }
+                Nothing {}
+            }
+        }
+        print(kept[0])
+    }
+    when &mut ways {
+        To(m) { **m = [7, 8, 9, 10] }
+        Nothing {}
+    }
+}
+//> [1, 2, 3]
+
+=== the same out of a list that a function got, and it changes when the list is gone
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn go(ways: &mut [&mut [int]]) {
+    if true {
+        let mut kept: [&[int]] = []
+        if true {
+            let mut t = Two(a: &mut kept, b: view(&mut *ways[0]))
+            put(&mut t)
+        }
+        print(kept[0])
+    }
+    *ways[0] = [7, 8, 9, 10]
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut far = [&mut data]
+    go(&mut far)
+}
+//> [1, 2, 3]
+
+=== the same, and a function makes the struct, and it changes when the list is gone
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn two_mut(a: &mut [&[int]], b: &mut [int]) -> Two { return Two(a: a, b: b) }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    if true {
+        let mut kept: [&[int]] = []
+        if true {
+            let mut t = two_mut(&mut kept, &mut *ways[0])
+            put(&mut t)
+        }
+        print(kept[0])
+    }
+    *ways[0] = [7, 8, 9, 10]
+}
+//> [1, 2, 3]
+
+=== the same, and it is packed next to a `&mut`, and it changes when the list is gone
+struct Both {
+    a: &mut [&[int]]
+    b: &[int]
+    m: &mut [int]
+}
+
+struct Pair {
+    b: &[int]
+    m: &mut [int]
+}
+
+fn put_both(t: &mut Both) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn pack(v: &[int], m: &mut [int]) -> Pair { return Pair(b: v, m: m) }
+
+fn main() {
+    let mut other = [5]
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    if true {
+        let mut kept: [&[int]] = []
+        if true {
+            let p = pack(view(&mut *ways[0]), &mut other)
+            let mut t = Both(a: &mut kept, b: p.b, m: p.m)
+            put_both(&mut t)
+        }
+        print(kept[0])
+    }
+    *ways[0] = [7, 8, 9, 10]
+}
+//> [1, 2, 3]
+
+=== the same, and that function keeps a `&mut` too, and it changes before
+struct Pair {
+    b: &[int]
+    m: &mut [int]
+}
+
+struct Mixed {
+    a: &mut [Pair]
+    m: &mut [int]
+    o: &mut [int]
+}
+
+struct Out {
+    a: &mut [&[int]]
+    from: &mut [Pair]
+}
+
+fn move_out(t: &mut Out) {
+    let v = t.from[0].b
+    t.a.push(v)
+}
+
+fn put_pair(t: Mixed) { t.a.push(Pair(b: &*t.m, m: t.o)) }
+
+fn main() {
+    let mut other = [5]
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    *ways[0] = [7, 8, 9, 10]
+    let mut first: [Pair] = []
+    let mut kept: [&[int]] = []
+    if true {
+        put_pair(Mixed(a: &mut first, m: &mut *ways[0], o: &mut other))
+        let mut t = Out(a: &mut kept, from: &mut first)
+        move_out(&mut t)
+    }
+    print(kept[0])
+}
+//> [7, 8, 9, 10]
+
+=== the same, and that function keeps a `&mut` too, and it changes when the list is gone
+struct Pair {
+    b: &[int]
+    m: &mut [int]
+}
+
+struct Mixed {
+    a: &mut [Pair]
+    m: &mut [int]
+    o: &mut [int]
+}
+
+struct Out {
+    a: &mut [&[int]]
+    from: &mut [Pair]
+}
+
+fn move_out(t: &mut Out) {
+    let v = t.from[0].b
+    t.a.push(v)
+}
+
+fn put_pair(t: Mixed) { t.a.push(Pair(b: &*t.m, m: t.o)) }
+
+fn main() {
+    let mut other = [5]
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    if true {
+        let mut first: [Pair] = []
+        let mut kept: [&[int]] = []
+        if true {
+            put_pair(Mixed(a: &mut first, m: &mut *ways[0], o: &mut other))
+            let mut t = Out(a: &mut kept, from: &mut first)
+            move_out(&mut t)
+        }
+        print(kept[0])
+    }
+    *ways[0] = [7, 8, 9, 10]
+}
+//> [1, 2, 3]
+
+=== the same, and it is moved on from a list, and it changes when the list is gone
+struct Move {
+    a: &mut [&[int]]
+    from: &mut [&[int]]
+}
+
+fn move_on(t: &mut Move) {
+    let v = t.from[0]
+    t.a.push(v)
+}
+
+fn store(a: &mut [&[int]] from b, b: &mut [int]) { a.push(b) }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    if true {
+        let mut first: [&[int]] = []
+        let mut kept: [&[int]] = []
+        if true {
+            store(&mut first, &mut *ways[0])
+            let mut t = Move(a: &mut kept, from: &mut first)
+            move_on(&mut t)
+        }
+        print(kept[0])
+    }
+    *ways[0] = [7, 8, 9, 10]
+}
+//> [1, 2, 3]
+
+=== the same, and it is one of two, and it changes when the list is gone
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn main() {
+    let empty = [0]
+    let mut other = [5]
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    if true {
+        let mut kept: [&[int]] = []
+        if true {
+            let v = if other.len() > 9 { &empty } else { &mut *ways[0] }
+            let mut t = Two(a: &mut kept, b: v)
+            put(&mut t)
+        }
+        print(kept[0])
+    }
+    *ways[0] = [7, 8, 9, 10]
+}
+//> [1, 2, 3]
+
+=== the same, and a closure gives the `&mut`, and it changes when the list is gone
+struct Two {
+    a: &mut [&[int]]
+    b: &[int]
+}
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn pick_mut(f: &mut fn() -> &mut [int]) -> &[int] { return f() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    if true {
+        let mut kept: [&[int]] = []
+        if true {
+            let mut t = Two(a: &mut kept, b: pick_mut(|| &mut *ways[0]))
+            put(&mut t)
+        }
+        print(kept[0])
+    }
+    *ways[0] = [7, 8, 9, 10]
+}
+//> [1, 2, 3]
+
+=== the same, and a function stores what a closure gives, and it changes when the list is gone
+struct Move {
+    a: &mut [&[int]]
+    from: &mut [&[int]]
+}
+
+fn move_on(t: &mut Move) {
+    let v = t.from[0]
+    t.a.push(v)
+}
+
+fn store_from(a: &mut [&[int]] from f, f: &mut fn() -> &mut [int]) { a.push(f()) }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    if true {
+        let mut first: [&[int]] = []
+        let mut kept: [&[int]] = []
+        if true {
+            store_from(&mut first, || &mut *ways[0])
+            let mut t = Move(a: &mut kept, from: &mut first)
+            move_on(&mut t)
+        }
+        print(kept[0])
+    }
+    *ways[0] = [7, 8, 9, 10]
+}
+//> [1, 2, 3]
+
+=== the same, next to a `&mut`, and nothing changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn pick(f: &mut fn() -> &[int]) -> &[int] { return f() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = pick(|| &*ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+
+    print(kept[0])
+}
+//> [1, 2, 3]
+
+=== the same, for any type, and nothing changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn pick[T](f: &mut fn() -> T) -> T { return f() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = pick(|| view(ways[0]))
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+
+    print(kept[0])
+}
+//> [1, 2, 3]
+
+=== a closure that changes something makes the `&`, and nothing changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+fn pick(b: &mut [int], f: &fn(&mut [int]) -> &[int]) -> &[int] { return f(b) }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = pick(ways[0], |b| view(b))
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+
+    print(kept[0])
+}
+//> [1, 2, 3]
+
+=== a closure gives the `&mut` of a loop, and nothing changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn pick(f: &mut fn() -> &mut [int]) -> &[int] { return f() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut all: [&[int]] = []
+        for w in &mut ways { all.push(pick(|| &mut **w)) }
+        let q = all[0]
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+
+    print(kept[0])
+}
+//> [1, 2, 3]
+
+=== the same, called by a method, and nothing changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn view(p: &mut [int]) -> &[int] { return p }
+
+struct Kept {
+    f: fn(&mut [int]) -> &[int]
+
+    fn run(&self, b: &mut [int]) -> &[int] from b { return self.f(b) }
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let s = Kept(f: |b| view(b))
+        let q = s.run(ways[0])
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+
+    print(kept[0])
+}
+//> [1, 2, 3]
+
+=== a function of a trait gives a `&` through its own field, and nothing changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+struct See { p: &mut [int] }
+
+trait Looks { fn see(&mut self) -> &[int] from self }
+
+impl Looks for See {
+    fn see(&mut self) -> &[int] from self { return &*self.p }
+}
+
+fn pick[T: Looks](t: &mut T) -> &[int] from t { return t.see() }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut s = See(p: &mut *ways[0])
+        let q = pick(&mut s)
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+
+    print(kept[0])
+}
+//> [1, 2, 3]
+
+=== a closure gives the `&mut` in a struct, and nothing changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+struct See { p: &mut [int] }
+
+fn pick(f: &mut fn() -> See) -> See { return f() }
+
+fn look(s: See) -> &[int] from s { return s.p }
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let q = look(pick(|| See(p: &mut *ways[0])))
+        let mut t = Two(a: &mut kept, b: q)
+        put(&mut t)
+    }
+
+    print(kept[0])
+}
+//> [1, 2, 3]
+
+=== a `&` through a `&` to the list with the `&mut`, and nothing changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn first(b: &[&mut [int]]) -> &[int] { return &*b[0] }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut items = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: first(conv(&mut items)))
+        put(&mut t)
+    }
+
+    print(kept[0])
+}
+//> [1, 2, 3]
+
+=== a function makes a second `&` in the same struct, and nothing changes
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+struct S { b: &[&mut [int]], c: &[int] }
+
+fn part(s: &mut S) { s.c = &*s.b[0] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn main() {
+    let empty = [0]
+    let mut far = [1, 2, 3]
+    let mut items = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut s = S(b: conv(&mut items), c: &empty)
+        part(&mut s)
+        let v = s.c
+        let mut t = Two(a: &mut kept, b: v)
+        put(&mut t)
+    }
+
+    print(kept[0], empty[0])
+}
+//> [1, 2, 3] 0
+
+=== a function puts it next to a `&mut`, and nothing changes
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+struct Keep { v: &[int], m: (&mut str)? }
+
+struct X { a: &mut [Keep], b: &[&mut [int]] }
+
+fn take(x: &mut X) { x.a.push(Keep(v: &*x.b[0], m: none)) }
+
+struct Out { a: &mut [&[int]], from: &mut [Keep] }
+
+fn move_out(t: &mut Out) {
+    let v = t.from[0].v
+    t.a.push(v)
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut items = [&mut far]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut ks: [Keep] = []
+        let mut x = X(a: &mut ks, b: conv(&mut items))
+        take(&mut x)
+        let mut t = Out(a: &mut kept, from: &mut ks)
+        move_out(&mut t)
+    }
+
+    print(kept[0])
+}
+//> [1, 2, 3]
+
+=== a closure gives the struct that has the `&mut`, and nothing changes
+struct Way { w: &mut [int], n: int }
+
+struct Two { a: &mut [&[int]], b: &[int] }
+
+fn put(t: &mut Two) {
+    let v = t.b
+    t.a.push(v)
+}
+
+fn f(g: &mut fn() -> &mut Way) -> &[int] {
+    let x = g()
+    return &*x.w
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut h = Way(w: &mut data, n: 1)
+    let mut spare = [5]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut t = Two(a: &mut kept, b: f(|| &mut h))
+        put(&mut t)
+    }
+    print(kept[0])
+}
+//> [1, 2, 3]
+
+=== a struct given by value has a `&` to a `&mut` to the data, and nothing changes
+struct Kept { v: &[int], m: (&mut str)? }
+
+struct Far { w: &mut &mut [int] }
+
+struct Sink { a: &mut [Kept], b: &&mut &mut [int] }
+
+struct Two { a: &mut [&[int]], b: &mut &[int] }
+
+fn far(w: &mut &mut [int]) -> Far { return Far(w: w) }
+
+fn sink(p: Sink) { p.a.push(Kept(v: &***p.b, m: none)) }
+
+fn first(l: &mut [Kept]) -> &mut &[int] { return &mut l[0].v }
+
+fn put(t: &mut Two) {
+    let v = *t.b
+    t.a.push(v)
+}
+
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut ways = [&mut data]
+    let mut kept: [&[int]] = []
+    if true {
+        let mut way = far(&mut ways[0])
+        let mut list: [Kept] = []
+        sink(Sink(a: &mut list, b: &mut way.w))
+        let mut t = Two(a: &mut kept, b: first(&mut list))
+        put(&mut t)
+    }
+    print(kept[0])
+}
+//> [1, 2, 3]
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`, and nothing changes: a field
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+
+        let mut z13 = X15(a: &mut x12, b: &mut w10.f0)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    **w10.f0[0] = [7, 8, 9]
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`, and nothing changes: a `let` with a type
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let v: &[&mut &mut [int]] = &mut w10.f0
+        let mut z13 = X15(a: &mut x12, b: v)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    **w10.f0[0] = [7, 8, 9]
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`, and nothing changes: an argument
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+
+        let mut z13 = X15(a: &mut x12, b: same(&mut w10.f0))
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    **w10.f0[0] = [7, 8, 9]
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`, and nothing changes: an assignment
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let mut v: &[&mut &mut [int]] = &other
+        v = &mut w10.f0
+        let mut z13 = X15(a: &mut x12, b: v)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    **w10.f0[0] = [7, 8, 9]
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`, and nothing changes: an item of a list
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let mut vs: [&[&mut &mut [int]]] = []
+        vs.push(&mut w10.f0)
+        let mut z13 = X15(a: &mut x12, b: vs[0])
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    **w10.f0[0] = [7, 8, 9]
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`, and nothing changes: a value of a map
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let mut m: [int: &[&mut &mut [int]]] = [:]
+        m[1] = &mut w10.f0
+        let mut z13 = X15(a: &mut x12, b: m[1])
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    **w10.f0[0] = [7, 8, 9]
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`, and nothing changes: an optional
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let o: (&[&mut &mut [int]])? = &mut w10.f0
+        let v = o else { return }
+        let mut z13 = X15(a: &mut x12, b: v)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    **w10.f0[0] = [7, 8, 9]
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`, and nothing changes: a value of an enum
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let e = Maybe.One(v: &mut w10.f0)
+        let v = when e {
+            One(x) { x }
+            No { return }
+        }
+        let mut z13 = X15(a: &mut x12, b: v)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    **w10.f0[0] = [7, 8, 9]
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`, and nothing changes: one side of an `if`
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let v: &[&mut &mut [int]] = if yes { &mut w10.f0 } else { &other }
+        let mut z13 = X15(a: &mut x12, b: v)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    **w10.f0[0] = [7, 8, 9]
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, becomes a `&`, and nothing changes: what a closure gives
+struct Own { f0: [&mut &mut [int]], f1: int }
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct Has { v: &[&mut &mut [int]] }
+
+enum Maybe { One(v: &[&mut &mut [int]]), No }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same(v: &[&mut &mut [int]]) -> &[&mut &mut [int]] { return v }
+
+fn back(w: &mut Own) -> &[&mut &mut [int]] { return &mut w.f0 }
+
+fn back_or(w: &mut Own, yes: bool) -> &[&mut &mut [int]] fails str {
+    if !yes { fail str("no") }
+    return &mut w.f0
+}
+
+fn call(f: &mut fn() -> &[&mut &mut [int]]) -> &[&mut &mut [int]] { return f() }
+
+fn main() {
+    let yes = true
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1)
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        let v = call(|| &mut w10.f0)
+        let mut z13 = X15(a: &mut x12, b: v)
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    **w10.f0[0] = [7, 8, 9]
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, and a `&` from `for v in &mut`, and nothing changes
+struct Own {
+    f0: [&mut &mut [int]]
+    f1: int
+    g: [[&mut &mut [int]]]
+    o: ([&mut &mut [int]])?
+    m: [int: [&mut &mut [int]]]
+    e: May
+    a: [&mut &mut [int]; 1]
+
+    fn view(&self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn view_mut(&mut self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn pointer(&mut self) -> &mut [&mut &mut [int]] { return &mut self.f0 }
+}
+
+struct Out { w: &mut Own, n: int }
+
+enum May {
+    A(f0: [&mut &mut [int]])
+    B
+}
+
+trait Look { fn look(&self) -> &[&mut &mut [int]] }
+
+impl Look for Own {
+    fn look(&self) -> &[&mut &mut [int]] { return &self.f0 }
+}
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct XI { a: &mut [R], b: &&mut &mut [int] }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn firsti(p: &mut XI) { p.a.push(R(f0: &**p.b, f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same[T](v: &T) -> &T { return v }
+
+fn either[T](a: &T, b: &T, yes: bool) -> &T from a, b { return yes ? a : b }
+
+fn looks[T: Look](v: &T) -> &[&mut &mut [int]] { return v.look() }
+
+fn call(f: &mut fn() -> &[&mut &mut [int]]) -> &[&mut &mut [int]] { return f() }
+
+fn call1(f: &fn(&Own) -> &[&mut &mut [int]], w: &Own) -> &[&mut &mut [int]] from f, w {
+    return f(w)
+}
+
+fn field(w: &Own) -> &[&mut &mut [int]] { return &w.f0 }
+
+fn main() {
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let mut a6: [int] = [14]
+    let mut a7: &mut [int] = &mut a6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [], f1: 1, g: [[&mut d7]], o: none, m: [:], e: May.B, a: [&mut a7])
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        for v in &mut w10.g {
+            let mut z13 = X15(a: &mut x12, b: v)
+            first(&mut z13)
+        }
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    **w10.g[0][0] = [7, 8, 9]
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, and a `&` from `if let v = &mut`, and nothing changes
+struct Own {
+    f0: [&mut &mut [int]]
+    f1: int
+    g: [[&mut &mut [int]]]
+    o: ([&mut &mut [int]])?
+    m: [int: [&mut &mut [int]]]
+    e: May
+    a: [&mut &mut [int]; 1]
+
+    fn view(&self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn view_mut(&mut self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn pointer(&mut self) -> &mut [&mut &mut [int]] { return &mut self.f0 }
+}
+
+struct Out { w: &mut Own, n: int }
+
+enum May {
+    A(f0: [&mut &mut [int]])
+    B
+}
+
+trait Look { fn look(&self) -> &[&mut &mut [int]] }
+
+impl Look for Own {
+    fn look(&self) -> &[&mut &mut [int]] { return &self.f0 }
+}
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct XI { a: &mut [R], b: &&mut &mut [int] }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn firsti(p: &mut XI) { p.a.push(R(f0: &**p.b, f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same[T](v: &T) -> &T { return v }
+
+fn either[T](a: &T, b: &T, yes: bool) -> &T from a, b { return yes ? a : b }
+
+fn looks[T: Look](v: &T) -> &[&mut &mut [int]] { return v.look() }
+
+fn call(f: &mut fn() -> &[&mut &mut [int]]) -> &[&mut &mut [int]] { return f() }
+
+fn call1(f: &fn(&Own) -> &[&mut &mut [int]], w: &Own) -> &[&mut &mut [int]] from f, w {
+    return f(w)
+}
+
+fn field(w: &Own) -> &[&mut &mut [int]] { return &w.f0 }
+
+fn main() {
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let mut a6: [int] = [14]
+    let mut a7: &mut [int] = &mut a6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [], f1: 1, g: [], o: [&mut d7], m: [:], e: May.B, a: [&mut a7])
+    let mut s0 = Out(w: &mut d9, n: 1)
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        if let v = &mut s0.w.o {
+            let mut z13 = X15(a: &mut x12, b: v)
+            first(&mut z13)
+        }
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    if let z = &mut s0.w.o { **z[0] = [7, 8, 9] }
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, and a `&` from `when &mut`, and nothing changes
+struct Own {
+    f0: [&mut &mut [int]]
+    f1: int
+    g: [[&mut &mut [int]]]
+    o: ([&mut &mut [int]])?
+    m: [int: [&mut &mut [int]]]
+    e: May
+    a: [&mut &mut [int]; 1]
+
+    fn view(&self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn view_mut(&mut self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn pointer(&mut self) -> &mut [&mut &mut [int]] { return &mut self.f0 }
+}
+
+struct Out { w: &mut Own, n: int }
+
+enum May {
+    A(f0: [&mut &mut [int]])
+    B
+}
+
+trait Look { fn look(&self) -> &[&mut &mut [int]] }
+
+impl Look for Own {
+    fn look(&self) -> &[&mut &mut [int]] { return &self.f0 }
+}
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct XI { a: &mut [R], b: &&mut &mut [int] }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn firsti(p: &mut XI) { p.a.push(R(f0: &**p.b, f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same[T](v: &T) -> &T { return v }
+
+fn either[T](a: &T, b: &T, yes: bool) -> &T from a, b { return yes ? a : b }
+
+fn looks[T: Look](v: &T) -> &[&mut &mut [int]] { return v.look() }
+
+fn call(f: &mut fn() -> &[&mut &mut [int]]) -> &[&mut &mut [int]] { return f() }
+
+fn call1(f: &fn(&Own) -> &[&mut &mut [int]], w: &Own) -> &[&mut &mut [int]] from f, w {
+    return f(w)
+}
+
+fn field(w: &Own) -> &[&mut &mut [int]] { return &w.f0 }
+
+fn main() {
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let mut a6: [int] = [14]
+    let mut a7: &mut [int] = &mut a6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(
+        f0: [],
+        f1: 1,
+        g: [],
+        o: none,
+        m: [:],
+        e: May.A(f0: [&mut d7]),
+        a: [&mut a7],
+    )
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+        when &mut w10.e {
+            A(v) {
+                let mut z13 = X15(a: &mut x12, b: v)
+                first(&mut z13)
+            }
+            B {}
+        }
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    when &mut w10.e {
+        A(z) { **z[0] = [7, 8, 9] }
+        B {}
+    }
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, and a `&` from a function for any type, and nothing changes
+struct Own {
+    f0: [&mut &mut [int]]
+    f1: int
+    g: [[&mut &mut [int]]]
+    o: ([&mut &mut [int]])?
+    m: [int: [&mut &mut [int]]]
+    e: May
+    a: [&mut &mut [int]; 1]
+
+    fn view(&self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn view_mut(&mut self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn pointer(&mut self) -> &mut [&mut &mut [int]] { return &mut self.f0 }
+}
+
+struct Out { w: &mut Own, n: int }
+
+enum May {
+    A(f0: [&mut &mut [int]])
+    B
+}
+
+trait Look { fn look(&self) -> &[&mut &mut [int]] }
+
+impl Look for Own {
+    fn look(&self) -> &[&mut &mut [int]] { return &self.f0 }
+}
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct XI { a: &mut [R], b: &&mut &mut [int] }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn firsti(p: &mut XI) { p.a.push(R(f0: &**p.b, f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same[T](v: &T) -> &T { return v }
+
+fn either[T](a: &T, b: &T, yes: bool) -> &T from a, b { return yes ? a : b }
+
+fn looks[T: Look](v: &T) -> &[&mut &mut [int]] { return v.look() }
+
+fn call(f: &mut fn() -> &[&mut &mut [int]]) -> &[&mut &mut [int]] { return f() }
+
+fn call1(f: &fn(&Own) -> &[&mut &mut [int]], w: &Own) -> &[&mut &mut [int]] from f, w {
+    return f(w)
+}
+
+fn field(w: &Own) -> &[&mut &mut [int]] { return &w.f0 }
+
+fn main() {
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let mut a6: [int] = [14]
+    let mut a7: &mut [int] = &mut a6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1, g: [], o: none, m: [:], e: May.B, a: [&mut a7])
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+
+        let mut z13 = X15(a: &mut x12, b: same(&mut w10.f0))
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    **w10.f0[0] = [7, 8, 9]
+}
+//> [12, 12]
+
+=== a `&mut` to a field, through a `&mut`, and a `&` from a closure, and nothing changes
+struct Own {
+    f0: [&mut &mut [int]]
+    f1: int
+    g: [[&mut &mut [int]]]
+    o: ([&mut &mut [int]])?
+    m: [int: [&mut &mut [int]]]
+    e: May
+    a: [&mut &mut [int]; 1]
+
+    fn view(&self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn view_mut(&mut self) -> &[&mut &mut [int]] { return &self.f0 }
+
+    fn pointer(&mut self) -> &mut [&mut &mut [int]] { return &mut self.f0 }
+}
+
+struct Out { w: &mut Own, n: int }
+
+enum May {
+    A(f0: [&mut &mut [int]])
+    B
+}
+
+trait Look { fn look(&self) -> &[&mut &mut [int]] }
+
+impl Look for Own {
+    fn look(&self) -> &[&mut &mut [int]] { return &self.f0 }
+}
+
+struct R { f0: &&mut [int], f1: (&mut str)? }
+
+struct End { f0: &mut [&[int]], f1: &&mut [int] }
+
+struct X15 { a: &mut [R], b: &[&mut &mut [int]] }
+
+struct XI { a: &mut [R], b: &&mut &mut [int] }
+
+fn first(p: &mut X15) { p.a.push(R(f0: &*p.b[0], f1: none)) }
+
+fn firsti(p: &mut XI) { p.a.push(R(f0: &**p.b, f1: none)) }
+
+fn last(p: &mut End) {
+    let v = &**p.f1
+    p.f0.push(v)
+}
+
+fn same[T](v: &T) -> &T { return v }
+
+fn either[T](a: &T, b: &T, yes: bool) -> &T from a, b { return yes ? a : b }
+
+fn looks[T: Look](v: &T) -> &[&mut &mut [int]] { return v.look() }
+
+fn call(f: &mut fn() -> &[&mut &mut [int]]) -> &[&mut &mut [int]] { return f() }
+
+fn call1(f: &fn(&Own) -> &[&mut &mut [int]], w: &Own) -> &[&mut &mut [int]] from f, w {
+    return f(w)
+}
+
+fn field(w: &Own) -> &[&mut &mut [int]] { return &w.f0 }
+
+fn main() {
+    let mut d6: [int] = [12, 12]
+    let mut d7: &mut [int] = &mut d6
+    let mut e6: [int] = [13, 13]
+    let mut e7: &mut [int] = &mut e6
+    let mut a6: [int] = [14]
+    let mut a7: &mut [int] = &mut a6
+    let other: [&mut &mut [int]] = [&mut e7]
+    let mut d9: Own = Own(f0: [&mut d7], f1: 1, g: [], o: none, m: [:], e: May.B, a: [&mut a7])
+    let mut w10: &mut Own = &mut d9
+    let mut kept: [&[int]] = []
+    if true {
+        let mut x12: [R] = []
+
+        let mut z13 = X15(a: &mut x12, b: call(|| &mut w10.f0))
+        first(&mut z13)
+        let mut t21 = End(f0: &mut kept, f1: x12[0].f0)
+        last(&mut t21)
+    }
+    print(kept[0])
+    **w10.f0[0] = [7, 8, 9]
+}
+//> [12, 12]

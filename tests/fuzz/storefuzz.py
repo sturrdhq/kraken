@@ -240,6 +240,7 @@ def is_sure(c, kind):
     """Does the compiler have to accept this safe program? It is stricter than it has to be for the others, and may accept them later."""
     points, two, part = DATA[c['data']][2][c['way']][1], c['use'] == 'two parameters', c['where'] == 'part'
     if 'mut' in c['in a'] or 'mut' in c['in b'][c['cut b']:] or c['place'] == 'btree': return False
+    if c['place'] == 'deque' and c['in b'].count('mut') > 1: return False   # `push_back` can't take a `&mut` that leads to another one
     if not part and (c['where'] == 'all' or 'mut' in c['around'] or gets_pointer(c)): return False
     if kind == 'number': return c['number'] != 'views' or c['view'] and not (part and (two or c['from h']))
     if points == '&int' and 'map' in [c['store'], *c['in a']]: return False   # it could point to a key of that map

@@ -95,11 +95,20 @@ impl<'a> FnChecker<'a> {
 
         self.skip_spans.pop();
         self.pop_scope();
+        debug_assert!(self.all_are_there(), "a variable or a lock names a variable that isn't there any more");
         if diverges {
             (ExprInfo::never(), true)
         } else {
-            (tail_info, false)
+            (tail_info.leave_block(first_var), false)
         }
+    }
+
+    /// Whether everything that the variables hold, that is locked, that waits for the rest of a call or that still has to be
+    /// closed has its variable. Without that, another one could get the same id, and nobody would notice.
+    fn all_are_there(&self) -> bool {
+        let locks = self.scoped_locks.iter().map(|lock| &lock.entry);
+        let values = self.waiting.iter().chain(self.open_temps.iter().map(|temp| &temp.value));
+        all_are_there(&self.vars) && locks.chain(values.flat_map(|value| &value.borrows)).all(|b| is_there(&self.vars, b))
     }
 
     /// Reports that the value of a block leads to something that goes away with it, such as the variable `source`.
@@ -764,7 +773,7 @@ impl<'a> FnChecker<'a> {
             }
             // Capture state right after condition evaluates (the loop can exit here when `cond` is false).
             let mut cond_end = self.snapshot_vars();
-            cond_end.truncate(entry_len);
+            cut_vars(&mut cond_end, entry_len);
             last_cond_state = cond_end;
 
             self.start_round();
@@ -776,9 +785,9 @@ impl<'a> FnChecker<'a> {
             self.skip_spans.truncate(skipped);
             let mut frame = self.loop_frames.pop().unwrap();
             let mut body_end = self.snapshot_vars();
-            body_end.truncate(entry_len);
-            for b in &mut frame.break_states {
-                b.truncate(entry_len);
+            cut_vars(&mut body_end, entry_len);
+            for state in frame.break_states.iter_mut().chain(&mut frame.continue_states) {
+                cut_vars(state, entry_len);
             }
             all_break_states.extend(frame.break_states);
 
@@ -789,8 +798,7 @@ impl<'a> FnChecker<'a> {
                 last_end_state = body_end;
             }
             for cont in &frame.continue_states {
-                let n = cont.len().min(entry_len);
-                merge_into_var_state(&mut next_entry, &cont[..n]);
+                merge_into_var_state(&mut next_entry, cont);
             }
 
             if var_states_equiv(&iter_entry, &next_entry) {
@@ -902,9 +910,9 @@ impl<'a> FnChecker<'a> {
 
             let mut frame = self.loop_frames.pop().unwrap();
             let mut body_end = self.snapshot_vars();
-            body_end.truncate(entry_len);
+            cut_vars(&mut body_end, entry_len);
             for state in frame.break_states.iter_mut().chain(&mut frame.continue_states) {
-                state.truncate(entry_len);
+                cut_vars(state, entry_len);
             }
             // The names stand for other items in the next round.
             let items = entry_len - names.len()..entry_len;
@@ -949,6 +957,7 @@ impl<'a> FnChecker<'a> {
     /// Makes every pointer into the `items` of a loop a pointer into what the loop goes over. That stays
     /// locked, but the next items are other data than the last ones, so their names are free again.
     fn leave_items(&self, state: &mut [VarInfo], items: std::ops::Range<VarId>) {
+        debug_assert!(all_are_there(state), "a copy of the variables names one that isn't there any more");
         let (outside, inside) = state.split_at_mut(items.start);
         let is_in_item = |b: &BorrowEntry| items.contains(&b.target) && !b.points_at_target();
         // What the item points at, reached the same way as `b`.
@@ -968,6 +977,7 @@ impl<'a> FnChecker<'a> {
             for b in in_item.iter().flat_map(all_behind) {
                 push_borrow_unique(&mut var.holds_borrows, b);
             }
+            self.add_views(&var.ty, &mut var.holds_borrows);
             for (_, entries) in &mut var.stored.places {
                 let (in_item, others) = std::mem::take(entries).into_iter().partition(is_in_item);
                 *entries = others;
@@ -1179,6 +1189,8 @@ impl<'a> FnChecker<'a> {
                             in_new: 0,
                             new_value: None,
                             held_in: None,
+                            only_mut: false,
+                            assumed: None,
                             mutable: true,
                             span,
                         },
@@ -1333,9 +1345,9 @@ impl<'a> FnChecker<'a> {
     ) -> Type {
         if is_assignable(self.registry, expected, &actual.ty) {
             self.becomes_closure(expected, actual, span);
-            // A `&mut` that goes where a `&` is wanted.
-            if *expected != actual.ty && self.registry.mut_ref_inner_types(expected).is_empty() {
-                add_reading_locks(&mut actual.borrowed_vars);
+            // A `&mut` can become a `&` here.
+            if *expected != actual.ty {
+                self.add_new_views(expected, &mut actual.borrowed_vars);
             }
             return expected.clone();
         }
@@ -1409,8 +1421,8 @@ impl<'a> FnChecker<'a> {
             self.becomes_closure(&ty, branch, span);
         }
         for branch in [&mut a, &mut b] {
-            if branch.ty != ty && self.registry.mut_ref_inner_types(&ty).is_empty() {
-                add_reading_locks(&mut branch.borrowed_vars);
+            if branch.ty != ty {
+                self.add_new_views(&ty, &mut branch.borrowed_vars);
             }
         }
         let mut borrows = a.borrowed_vars;
@@ -1448,18 +1460,15 @@ impl<'a> FnChecker<'a> {
         self.vars.clone()
     }
 
-    /// Restores variable state to `snap`, safely truncating dead inner-scope vars
-    /// and stripping any invalid borrow entries that pointed past `snap.len()`.
+    /// Makes the variables what they are in `snap`. The ones that came later are gone.
     pub(super) fn restore_vars(&mut self, snap: Vec<VarInfo>) {
         let n = snap.len().min(self.vars.len());
         self.vars.truncate(n);
         for (dst, src) in self.vars.iter_mut().zip(snap) {
             *dst = src;
         }
-        for v in &mut self.vars {
-            v.holds_borrows.retain(|b| b.target < n);
-            v.stored.keep_below(n);
-        }
+        cut_vars(&mut self.vars, n);
+        debug_assert!(self.all_are_there(), "a lock names a variable that isn't there any more");
     }
 
     pub(super) fn merge_two_branches(
@@ -1470,20 +1479,20 @@ impl<'a> FnChecker<'a> {
         mut after_else: Vec<VarInfo>,
         else_div: bool,
     ) {
+        cut_vars(&mut after_then, base_len);
+        cut_vars(&mut after_else, base_len);
         if then_div && !else_div {
-            after_else.truncate(base_len);
             self.restore_vars(after_else);
             return;
         }
         if else_div && !then_div {
-            after_then.truncate(base_len);
             self.restore_vars(after_then);
             return;
         }
         if then_div && else_div {
             return;
         }
-        self.vars.truncate(base_len);
+        cut_vars(&mut self.vars, base_len);
         let n = self.vars.len().min(after_then.len()).min(after_else.len());
         for i in 0..n {
             let t = &after_then[i];
@@ -1494,17 +1503,16 @@ impl<'a> FnChecker<'a> {
             self.vars[i].write_depth = t.write_depth.min(e.write_depth);
             let mut borrows = t.holds_borrows.clone();
             borrows.extend(e.holds_borrows.iter().cloned());
-            borrows.retain(|b| b.target < n);
             dedup_borrows(&mut borrows);
             self.vars[i].holds_borrows = borrows;
             let mut stored = t.stored.clone();
-            stored.keep_below(n);
             stored.add_all(&e.stored, n);
             self.vars[i].stored = stored;
         }
     }
 
-    pub(super) fn merge_many_branches(&mut self, snap: Vec<VarInfo>, states: Vec<(Vec<VarInfo>, bool)>) {
+    pub(super) fn merge_many_branches(&mut self, snap: Vec<VarInfo>, mut states: Vec<(Vec<VarInfo>, bool)>) {
+        states.iter_mut().for_each(|(state, _)| cut_vars(state, snap.len()));
         let live: Vec<&Vec<VarInfo>> = states
             .iter()
             .filter(|(_, div)| !*div)
@@ -1528,9 +1536,7 @@ impl<'a> FnChecker<'a> {
                 borrows.extend(other[i].holds_borrows.iter().cloned());
                 stored.add_all(&other[i].stored, base_len);
             }
-            stored.keep_below(base_len);
             self.vars[i].stored = stored;
-            borrows.retain(|b| b.target < base_len);
             dedup_borrows(&mut borrows);
             self.vars[i].value_depth = depth;
             self.vars[i].write_depth = wdepth;
