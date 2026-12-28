@@ -393,6 +393,7 @@ static size_t simple_utf8(const uint8_t* p, size_t len) {
 static void same_answer(const uint8_t* p, size_t len) {
     size_t want = simple_utf8(p, len);
     CHECK(kr_utf8_simple(p, 0, len) == (want == len), "the way for old processors");
+    CHECK(kr_utf8_name_is_valid(p, len) == (want == len), "the way for names");
     if (kr_utf8_is_valid(p, len) != (want == len)) {
         if (want == len) fprintf(stderr, "FAILED: %zu bytes that are right:", len);
         else fprintf(stderr, "FAILED: %zu bytes, and nobody notices that the one at %zu is wrong:", len, want);

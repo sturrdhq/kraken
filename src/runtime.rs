@@ -1765,6 +1765,9 @@ KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
 static inline uint64_t kr_utf8_word(const uint8_t* p) {
     uint64_t w;
     memcpy(&w, p, sizeof(w));
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    w = __builtin_bswap64(w); /* the first byte is always the lowest */
+#endif
     return w;
 }
 
@@ -1807,16 +1810,22 @@ static inline size_t kr_utf8_size(const uint8_t* p, size_t i, size_t len) {
 }
 
 /* Whether the text is valid UTF-8 from `i` on, where a character starts. One character after the other, for a processor that
- * can't do more, and for texts that are always short. */
+ * can't do more, and for names. */
 KR_UNUSED static bool kr_utf8_simple(const uint8_t* p, size_t i, size_t len) {
-    while (true) {
-        i = kr_ascii_until(p, i, len);
-        while (i < len && p[i] < 0x80u) i++;
-        if (i == len) return true;
-        size_t size = kr_utf8_size(p, i, len);
-        if (size == 0) return false;
-        i += size;
+    while (i < len) {
+        if (p[i] >= 0x80u) {
+            size_t size = kr_utf8_size(p, i, len);
+            if (size == 0) return false;
+            i += size;
+        } else if (len - i >= 8) {
+            /* The lowest mark is that of the first byte that isn't ASCII. */
+            uint64_t marks = kr_utf8_word(p + i) & KR_UTF8_MARKS;
+            i += marks == 0 ? 8 : (size_t)__builtin_ctzll(marks) / 8;
+        } else {
+            i++;
+        }
     }
+    return true;
 }
 
 /* ---- The check for UTF-8, 16 bytes at a time ----
@@ -1973,7 +1982,7 @@ KR_UTF8_CODE KR_NOINLINE static bool kr_utf8_from_65(const uint8_t* p, size_t i,
 #endif
 
 /* Whether the bytes are valid UTF-8. Most text is ASCII, so this looks for that first. */
-KR_UNUSED static bool kr_utf8_is_valid(const uint8_t* p, size_t len) {
+KR_UNUSED static inline __attribute__((always_inline)) bool kr_utf8_check(const uint8_t* p, size_t len, bool tables) {
     size_t i = 0;
     if (len < 16) {
         /* The whole text in two numbers. Their parts overlap, so no loop has to count what is left. */
@@ -2000,23 +2009,29 @@ KR_UNUSED static bool kr_utf8_is_valid(const uint8_t* p, size_t len) {
             low |= middle << 8 * (len / 2) | last << 8 * (len - 1);
         }
 #if defined(KR_UTF8_FAST)
-        if (kr_utf8_can()) return kr_utf8_to_15(low, high);
+        if (tables && kr_utf8_can()) return kr_utf8_to_15(low, high);
 #endif
     } else if (len < 32) {
         uint64_t all = kr_utf8_word(p) | kr_utf8_word(p + 8) | kr_utf8_word(p + len - 16) | kr_utf8_word(p + len - 8);
         if ((all & KR_UTF8_MARKS) == 0) return true;
 #if defined(KR_UTF8_FAST)
-        if (kr_utf8_can()) return kr_utf8_to_31(p, len);
+        if (tables && kr_utf8_can()) return kr_utf8_to_31(p, len);
 #endif
     } else {
         i = kr_ascii_until(p, 0, len);
         if (len - i < 32 && kr_ascii_32(p + len - 32)) return true;
 #if defined(KR_UTF8_FAST)
-        if (kr_utf8_can()) return len <= 64 ? kr_utf8_to_64(p, len) : kr_utf8_from_65(p, i, len);
+        if (tables && kr_utf8_can()) return len <= 64 ? kr_utf8_to_64(p, len) : kr_utf8_from_65(p, i, len);
 #endif
     }
     return kr_utf8_simple(p, i, len);
 }
+
+KR_UNUSED static bool kr_utf8_is_valid(const uint8_t* p, size_t len) { return kr_utf8_check(p, len, true); }
+
+/* The same for names and paths from the system. They are short and mostly ASCII, and a program that checks only such texts, as
+ * those of its arguments, doesn't need the tables. */
+KR_UNUSED static bool kr_utf8_name_is_valid(const uint8_t* p, size_t len) { return kr_utf8_check(p, len, false); }
 
 KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
     return kr_utf8_is_valid(s.ptr, s.len);
