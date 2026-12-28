@@ -1285,7 +1285,7 @@ mod tests {
             .collect()
     }
 
-    const ALL: [&str; 19] = [
+    const ALL: [&str; 21] = [
         include_str!("../../tests/programs/order_run.txt"),
         include_str!("../../tests/programs/methods_run.txt"),
         include_str!("../../tests/programs/values_run.txt"),

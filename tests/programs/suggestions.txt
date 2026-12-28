@@ -44,7 +44,7 @@ fn main() {
 //> 4 |     let mut names: [HttpUser: str] = [:]
 //>   |                     ^^^^^^^^
 //>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
-//>   = help: use the `id` of each `HttpUser` instead: `[str: str]`, with `http_user.id` as the key
+//>   = help: say what counts: `impl Hashable for HttpUser { fn key(&self) -> &str { return &self.id } }`
 //=
 struct HttpUser { id: str, rating: float }
 
@@ -73,7 +73,7 @@ fn main() {
 //> 8 |     let mut names: [Key: str] = [:]
 //>   |                     ^^^
 //>   = note: `Key` has its own `equals`, and a map can't know which fields that looks at
-//>   = help: use the `text` of each `Key` instead: `[str: str]`, with `key.text` as the key
+//>   = help: say what counts, for example only `text`: `impl Hashable for Key { fn key(&self) -> &str { return &self.text } }`
 //=
 struct Key {
     text: str
@@ -133,7 +133,7 @@ fn main() {
 //> 4 |     let mut names: [Mark: str] = [:]
 //>   |                     ^^^^
 //>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
-//>   = help: use a number for each `Mark` instead: `[int: str]`
+//>   = help: say what counts, for example only `of`: `impl Hashable for Mark { fn key(&self) -> int { return self.of } }`
 //=
 struct Mark { points: float?, of: int }
 
@@ -163,7 +163,7 @@ fn main() {
 //> 6 |     let mut names: [Page: str] = [:]
 //>   |                     ^^^^
 //>   = note: a list can't be a key or a part of one, but an array such as `[int; 3]` can
-//>   = help: use the text of each `Page` instead: `[str: str]`, with `f"{page}"` as the key
+//>   = help: say what counts, for example only `path`: `impl Hashable for Page { fn key(&self) -> &str { return &self.path } }`
 //=
 struct Tags { all: [str] }
 
@@ -220,7 +220,7 @@ fn main() {
 //> 4 |     let mut names: [Job: str] = [:]
 //>   |                     ^^^
 //>   = note: there is no way to tell whether two functions do the same
-//>   = help: use a number for each `Job` instead: `[int: str]`
+//>   = help: say what counts, for example only `name`: `impl Hashable for Job { fn key(&self) -> &str { return &self.name } }`
 //=
 struct Job { run: fn(), name: str }
 
@@ -395,7 +395,7 @@ fn main() {
 //>    |              - needed here in the library
 //>    = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
 //>    = note: in `Set[User]` (`T` is `User`)
-//>    = help: use the `id` of each `User` instead: `Set[str]`, with `user.id` as the value
+//>    = help: say what counts: `impl Hashable for User { fn key(&self) -> &str { return &self.id } }`
 //=
 import { Set } from "std/collections"
 
@@ -1536,7 +1536,7 @@ fn main() {
 //> 7 |     let b: [HTTPUser: str] = [:]
 //>   |             ^^^^^^^^
 //>   = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
-//>   = help: use the `id` of each `HTTPUser` instead: `[int: str]`, with `http_user.id` as the key
+//>   = help: say what counts: `impl Hashable for HTTPUser { fn key(&self) -> int { return self.id } }`
 //=
 struct Pair[T] { id: T, rating: float }
 

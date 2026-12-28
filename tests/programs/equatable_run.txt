@@ -22,7 +22,8 @@ fn main() {
         ["x": a.copy()] == ["x": b.copy()],
     )
     let one: User? = a
-    print(one == b, one == none)
+    let other: User? = b
+    print(one == other, one == none)
 }
 //> true false false true false
 //> true true 1
