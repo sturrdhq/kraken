@@ -567,7 +567,7 @@ fn main() {
         return
     }
 }
-//> cannot fail with `&[i64]` from a mutex lock
+//> cannot fail with `&[int]` from a mutex lock
 
 === the_result_and_the_error_point_in
 import "std/sync"
@@ -616,7 +616,7 @@ fn go(m: &sync.Mutex[int]) -> int fails str {
 fn main() {
     print(go(&sync.mutex(1)) else 0)
 }
-//> `try` error type `i64` does not match `go`'s `fails str`
+//> `try` error type `int` does not match `go`'s `fails str`
 //> make a text of it: `else err { fail f"{err}" }`
 
 === two_kinds_of_errors
@@ -631,7 +631,7 @@ fn main() {
     }) else 0
     print(n)
 }
-//> type mismatch: expected `i64`, found `&str`
+//> type mismatch: expected `int`, found `&str`
 
 === nobody_handles_the_error
 import "std/sync"
@@ -665,7 +665,7 @@ fn go(m: &sync.Mutex[int]) -> int fails str {
 fn main() {
     print(go(&sync.mutex(1)) else 0)
 }
-//> `try` can only be used on a `fails` expression, found `i64`
+//> `try` can only be used on a `fails` expression, found `int`
 
 === nothing_is_no_value
 import "std/sync"

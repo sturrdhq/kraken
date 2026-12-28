@@ -321,7 +321,7 @@ fn check(n: int) fails str {
 }
 
 fn main() { print(sync.catch_panic(|| try parsed("1")) else -1) }
-//> ambiguous `else` on `i64? fails str`
+//> ambiguous `else` on `int? fails str`
 //> handle the error first with `else err { ... }`
 
 === an_error_points_in
@@ -369,7 +369,7 @@ fn check(n: int) fails str {
 fn run() -> int? fails int { return try sync.catch_panic(|| try parsed("1")) }
 
 fn main() { print((run() else _ { return }).is_none()) }
-//> `try` error type `str` does not match `run`'s `fails i64`
+//> `try` error type `str` does not match `run`'s `fails int`
 //> handle the error here with `else err { ... }`
 
 === changed_while_the_error_points_there
@@ -499,7 +499,7 @@ fn check(n: int) fails str {
 fn run() -> int? fails str { return try sync.catch_panic(|| half(1)) }
 
 fn main() { print((run() else _ { return }).is_none()) }
-//> `try` can only be used on a `fails` expression, found `i64?`
+//> `try` can only be used on a `fails` expression, found `int?`
 
 === try_without_an_error_of_a_function
 import "std/sync"
@@ -517,7 +517,7 @@ fn check(n: int) fails str {
 fn run() -> int? fails str { return try sync.catch_panic(half, 1) }
 
 fn main() { print((run() else _ { return }).is_none()) }
-//> `try` can only be used on a `fails` expression, found `i64?`
+//> `try` can only be used on a `fails` expression, found `int?`
 
 === unhandled
 import "std/sync"
