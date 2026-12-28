@@ -213,3 +213,83 @@ fn no_path_of_this_computer() {
     assert_eq!(out, "Color(code: 7) Color(name: \"red\", parts: [1, 2, 3])\n14 600\n-1\n", "{err}");
     assert!(!err.contains("Sanitizer") && !err.contains("runtime error"), "{err}");
 }
+
+/// `kraken docs` knows the public names of the libraries that a project uses, with the comments above them.
+#[test]
+fn docs_of_libraries() {
+    let case = "--- colors/kraken.toml
+library colors
+--- colors/src/color.kr
+/// Mixes colours. They are never wrong.
+
+/// The most that a part can be.
+pub const MOST = 255
+
+const HIDDEN = 1
+
+/// A colour.
+///
+/// # Example
+///
+///     let c = Color(red: 1)
+pub struct Color {
+    /// From 0 | 1 on.
+    pub red: int
+    secret: int
+
+    /// Both at once.
+    pub fn mix(&self, other: &Color) -> Color { return Color(red: self.red + other.red, secret: self.hidden()) }
+
+    fn hidden(&self) -> int { return self.secret + HIDDEN }
+}
+
+pub enum Problem { Missing(name: str), Broken }
+
+/// Makes one.
+///
+/// ```
+/// # not a heading
+pub fn make[T](
+    red: int,
+    parts: &[T],
+) -> Color? {
+    return none
+}
+--- colors/src/names/names.kr
+pub fn find(name: &str) -> int { return 1 }
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = \"../colors\" }
+--- shop/src/main.kr
+fn main() {}
+--- broken/kraken.toml
+program broken
+[dependencies]
+colors = { path = \"../nowhere\" }
+--- broken/src/main.kr
+fn main() {}
+$ ";
+    let (folder, _) = set_up(case);
+    let docs = |inside: &str, name: &str| folder.kraken(inside, &format!("docs {name}"));
+    let end = "\n\nFrom colors. A whole page: `kraken docs --page colors`\n";
+    let color = "## colors.Color\n\n```kraken\nstruct Color\n```\n\nA colour.\n\n**Example**\n\n    let c = Color(red: 1)\n\n\
+                 | Field | Meaning |\n| :--- | :--- |\n| `red: int` | From 0 \\| 1 on. |\n\n\
+                 The methods of `Color`:\n\n```kraken\nfn mix(&self, other: &Color) -> Color\n```";
+    assert_eq!(docs("shop", "Color"), (Some(0), format!("{color}{end}"), String::new()));
+    let make = "## colors.make\n\n```kraken\nfn make[T](red: int, parts: &[T]) -> Color?\n```\n\nMakes one.\n\n\
+                ```\n# not a heading\n```";
+    assert_eq!(docs("shop/src", "colors.make").1, format!("{make}{end}"));
+    assert!(docs("shop", "MOST").1.starts_with("## colors.MOST\n\n```kraken\nconst MOST = 255\n```\n\nThe most"));
+    assert!(docs("shop", "Problem").1.contains("\n| `Missing(name: str)` |  |\n| `Broken` |  |\n"));
+    assert!(docs("shop", "names.find").1.starts_with("## colors/names.find\n"));
+    assert!(docs("shop", "--page").1.ends_with("\n- `colors`: Mixes colours.\n- `colors/names`\n"));
+    for private in ["HIDDEN", "colors.Color.hidden"] {
+        assert_eq!(docs("shop", private).0, Some(1), "{private}");
+    }
+    // If a library can't be read, the rest is there, and only a name that nobody knows says it.
+    let (code, found, err) = docs("broken", "parse_int");
+    assert!(code == Some(0) && found.starts_with("## str.parse_int\n") && err.is_empty(), "{found}{err}");
+    let (code, _, err) = docs("broken", "colors.Color.mix");
+    assert!(code == Some(1) && err.ends_with("The libraries of this project can't be read, `kraken check` says why\n"), "{err}");
+}
