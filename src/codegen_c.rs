@@ -3663,6 +3663,8 @@ impl<'a> CGenerator<'a> {
                 format!("kr_eq_{}(&{a}, &{b})", self.mangle(t))
             }
             t if needs_eq_helper(t) => format!("kr_eq_{}({a}, {b})", self.mangle(t)),
+            // Functions can't be compared, so nothing calls the code that this is for.
+            Type::Ref { .. } if matches!(behind_refs(ty), Type::Fn(_)) => format!("{a} == {b}"),
             Type::Ref { inner, .. } => self.emit_eq_expr(inner, &format!("(*{a})"), &format!("(*{b})")),
             _ => format!("{a} == {b}"),
         }
