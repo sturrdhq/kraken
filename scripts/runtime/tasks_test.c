@@ -825,6 +825,8 @@ static void limits_order(void) {
 /* About 110 for each list. */
 #define SPREAD 7040
 static _Atomic(KrWait*) spread_waits[SPREAD];
+/* Whether each task also waits for 5 ms at the end, in the same list as before. */
+static atomic_bool spread_sleeps;
 
 static void spread_task(void* args) {
     int i;
@@ -833,6 +835,7 @@ static void spread_task(void* args) {
     kr_wait_start(&w);
     atomic_store(&spread_waits[i], &w);
     CHECK(kr_wait(&w, kr_time_limit(600000)) == 1, "woken up before its limit");
+    if (atomic_load(&spread_sleeps)) kr_task_sleep_ms(5);
     atomic_fetch_add(&ended, 1);
 }
 
@@ -886,17 +889,17 @@ static void limits_memory(void) {
         before = room;
         spread_end();
     }
-    /* Now each list has a few with a short limit. */
-    const int n = 3000;
+    /* Now the last limit in each list is a short one. */
+    spread_start();
+    atomic_store(&spread_sleeps, true);
     int64_t start = kr_time_timer_ns();
-    int ms = 5;
-    for (int i = 0; i < n; i++) kr_spawn(sleeps, &ms, sizeof(ms));
+    spread_end();
+    atomic_store(&spread_sleeps, false);
     while (limits_room(KR_LIMITS_KEPT) > 0) {
         CHECK(ms_since(start) < STUCK_MS, "they are freed");
         kr_time_sleep_ms(1);
     }
     CHECK(ms_since(start) >= 1000, "but not at once");
-    all_end(n);
     /* A small list keeps its memory, and nobody comes by for it. */
     static KrWait few[KR_LIMITS_KEPT - 1];
     for (size_t i = 0; i < KR_LIMITS_KEPT - 1; i++) {
