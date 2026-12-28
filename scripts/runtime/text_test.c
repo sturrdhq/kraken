@@ -7,6 +7,7 @@
  *   text_test sha256   the processor's instructions give the same hashes as the plain way
  *   text_test utf8     the check for UTF-8 finds the same place as a simple one
  *   text_test next     the next of a few bytes is the same one as with a simple loop
+ *   text_test add      a piece of each length is copied whole, and nothing outside of it is read or written
  *   text_test room     a text made of a list keeps only little room for more
  *   text_test locale   numbers must not depend on the system's language settings
  *   text_test speed    how fast each function is (not part of the tests)
@@ -651,6 +652,44 @@ static void html(void) {
     munmap(memory, 3 * page);
 }
 
+static void add(void) {
+    /* The piece ends or starts where the memory ends that the program can read, and so does the place for it. */
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t* memory = (uint8_t*)mmap(NULL, 5 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(memory != MAP_FAILED, "memory for the texts");
+    for (size_t i = 0; i < 5; i += 2) CHECK(mprotect(memory + i * page, page, PROT_NONE) == 0, "pages that nobody can read");
+    for (size_t len = 0; len <= 100; len++) {
+        for (int side = 0; side < 4; side++) {
+            uint8_t* from = side % 2 == 0 ? memory + page : memory + 2 * page - len;
+            uint8_t* to = side < 2 ? memory + 3 * page : memory + 4 * page - len;
+            for (size_t i = 0; i < len; i++) from[i] = (uint8_t)(i * 37u + len);
+            memset(memory + 3 * page, 0xAA, page);
+            CHECK(kr_text_write(to, (KrStrView){from, len}) == to + len, "the place after it");
+            CHECK(memcmp(to, from, len) == 0, "each byte");
+            for (uint8_t* p = memory + 3 * page; p < memory + 4 * page; p++) CHECK((p >= to && p < to + len) || *p == 0xAA, "nothing else");
+        }
+    }
+    munmap(memory, 5 * page);
+    /* One after the other, so that the room grows at every length. */
+    char want[4096];
+    for (size_t first = 0; first <= 40; first++) {
+        KrStr all = {NULL, 0, 0};
+        size_t n = 0;
+        kr_text_add(&all, (KrStrView){NULL, 0});
+        CHECK(all.ptr == NULL && all.cap == 0, "nothing needs no memory");
+        for (size_t i = 0; i < 60; i++) {
+            char piece[40];
+            size_t len = (first + i * 7u) % 41u;
+            for (size_t k = 0; k < len; k++) want[n + k] = piece[k] = (char)('a' + (i + k) % 26u);
+            kr_text_add(&all, (KrStrView){(const uint8_t*)piece, len});
+            kr_text_add(&all, (KrStrView){NULL, 0});
+            n += len;
+            CHECK(all.len == n && all.len <= all.cap && (n == 0 || memcmp(all.ptr, want, n) == 0), "all of them");
+        }
+        kr_str_drop(&all);
+    }
+}
+
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "cases") == 0) cases();
@@ -660,11 +699,12 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "utf8") == 0) utf8();
     else if (strcmp(mode, "next") == 0) next();
     else if (strcmp(mode, "html") == 0) html();
+    else if (strcmp(mode, "add") == 0) add();
     else if (strcmp(mode, "room") == 0) room();
     else if (strcmp(mode, "locale") == 0) locale();
     else if (strcmp(mode, "speed") == 0) speed();
     else {
-        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|utf8|next|html|room|locale|speed\n");
+        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|utf8|next|html|add|room|locale|speed\n");
         return 2;
     }
     return 0;

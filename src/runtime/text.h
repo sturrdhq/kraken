@@ -463,11 +463,51 @@ KR_UNUSED static inline void kr_text_reserve(KrStr* b, size_t extra) {
     }
 }
 
+#if defined(__APPLE__)
+/* Copies `len` bytes, 1 to 16. The first and the last ones may overlap, so there is no loop, and nothing outside is read or
+ * written. It is a function of its own, because it stands behind every `push_str`: in each of those places, it would make a
+ * program with many of them 20 % larger. */
+KR_UNUSED KR_NOINLINE static void kr_text_copy_few(uint8_t* to, const uint8_t* from, size_t len) {
+    if (len >= 8u) {
+        uint64_t first = kr_text_8(from);
+        uint64_t last = kr_text_8(from + len - 8u);
+        memcpy(to, &first, 8);
+        memcpy(to + len - 8u, &last, 8);
+    } else if (len >= 4u) {
+        uint32_t first;
+        uint32_t last;
+        memcpy(&first, from, 4);
+        memcpy(&last, from + len - 4u, 4);
+        memcpy(to, &first, 4);
+        memcpy(to + len - 4u, &last, 4);
+    } else {
+        uint8_t first = from[0];
+        uint8_t middle = from[len / 2u];
+        uint8_t last = from[len - 1u];
+        to[0] = first;
+        to[len / 2u] = middle;
+        to[len - 1u] = last;
+    }
+}
+#endif
+
+/* For a text that isn't empty. Most pieces are short, and for a word the `memcpy` of macOS takes twice as long. The one of Linux is
+ * fast for them too: with this, a program with many `push_str` would take 60 % longer there on ARM and get 6 to 8 % larger. */
+KR_UNUSED static inline void kr_text_copy(uint8_t* to, KrStrView s) {
+#if defined(__APPLE__)
+    if (!KR_FIXED(s.len) && s.len <= 16u) {
+        kr_text_copy_few(to, s.ptr, s.len);
+        return;
+    }
+#endif
+    memcpy(to, s.ptr, s.len);
+}
+
 /* Adds text to the end. The text must not point into `b`. */
 KR_UNUSED static inline void kr_text_add(KrStr* b, KrStrView s) {
     if (s.len == 0) return;
     kr_text_reserve(b, s.len);
-    memcpy(b->ptr + b->len, s.ptr, s.len);
+    kr_text_copy(b->ptr + b->len, s);
     b->len += s.len;
 }
 
@@ -487,7 +527,7 @@ KR_UNUSED static inline void kr_text_add_char(KrStr* b, uint32_t c) {
 /* Writes a text at `at`, where there is room for it, and returns the place after it. */
 KR_UNUSED static inline uint8_t* kr_text_write(uint8_t* at, KrStrView s) {
     if (s.len == 0) return at;
-    memcpy(at, s.ptr, s.len);
+    kr_text_copy(at, s);
     return at + s.len;
 }
 
