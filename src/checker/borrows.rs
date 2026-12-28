@@ -10,9 +10,6 @@ pub(super) enum View {
     Through,
 }
 
-/// The label at a call, if only the types say that it could have made a `&` out of a `&mut`.
-pub(super) const COULD_HAVE_KEPT: &str = "this call could have kept a `&` to it";
-
 /// The label of the place that still needs a borrow.
 pub(super) const STILL_USED: &str = "borrow is still used here";
 
@@ -891,7 +888,7 @@ impl<'a> FnChecker<'a> {
             return found.with_note(note);
         }
         let call = lock.entry.assumed.filter(|call| *call != Span::default() && *call != span);
-        let found = found.with_label(call.unwrap_or_default(), COULD_HAVE_KEPT);
+        let found = found.with_label(call.unwrap_or_default(), "this call could have kept a `&` to it");
         let Some((id, next)) = lock.holder.and_then(|holder| self.next_read_through(holder, target)) else {
             return found;
         };

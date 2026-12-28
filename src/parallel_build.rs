@@ -7,6 +7,7 @@
 //! in parallel and cached by content SHA-256. In a release build, each of them also gets copies of the small
 //! functions it calls from the others, so the compiler can inline those (see `placement.rs`).
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -14,17 +15,17 @@ use std::iter;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::cache::{self, Needed};
-use crate::clang::clang;
+use crate::clang::{self, clang};
 use crate::calls::{self, Known, Pieces, Table};
 use crate::c_code::CParts;
 use crate::codegen_c::{self, SHOW_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name};
 use crate::cpu::Cpu;
-use crate::diagnostics::{Failure, why};
+use crate::diagnostics::{Failure, NO_MEMORY, why};
 use crate::ir::IrModule;
 use crate::placement::{self, Program, with_declared};
 use crate::runtime::{KRAKEN_CALLS_C, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
@@ -94,6 +95,9 @@ pub(crate) fn explain(message: String) -> Failure {
         let help = "free some space, then build again (`kraken doctor` shows the size of the cache)";
         return Failure::new("disk-full", format!("the disk is full\n{message}")).with_help(help);
     }
+    if message.contains(NO_MEMORY) {
+        return Failure::new("no-memory", message).with_help("close other programs, then build again");
+    }
     let Err(err) = Command::new("clang").arg("--version").output() else {
         return Failure::new("build-failed", message);
     };
@@ -105,10 +109,7 @@ pub(crate) fn explain(message: String) -> Failure {
 }
 
 pub(crate) fn clang_not_run(err: &io::Error) -> String {
-    match err.kind() {
-        io::ErrorKind::NotFound => "could not run `clang`: command not found".to_string(),
-        _ => format!("could not run `clang`: {}", why(err)),
-    }
+    clang::not_run("clang", err)
 }
 
 pub(crate) fn not_written(path: &Path, err: &io::Error) -> String {
@@ -151,6 +152,7 @@ fn build_native_with_stats(
         registry,
         check_overflow,
         test_mode,
+        release,
         KR_SHARED_RUNTIME_H,
         KR_TASKS_SHARD_PREAMBLE,
     );
@@ -349,9 +351,7 @@ pub(crate) const DEBUG: &str = "-gdwarf-4";
 pub(crate) fn keep_debug_info(program: &Path) -> Result<(), String> {
     let mut to = program.as_os_str().to_owned();
     to.push(".dSYM");
-    let out = Command::new("dsymutil").arg(program).arg("-o").arg(to).output();
-    let out = out.map_err(|err| format!("could not run `dsymutil`: {}", why(&err)))?;
-    if out.status.success() { Ok(()) } else { Err(format!("`dsymutil` failed:\n{}", String::from_utf8_lossy(&out.stderr))) }
+    clang::run(Command::new("dsymutil").arg(program).arg("-o").arg(to))
 }
 
 /// For a program where a crash closes what its task owned.
@@ -477,15 +477,7 @@ fn compile_c_to_cached_obj(
     }
     cmd.arg("-c").arg(src_path).arg("-o").arg(&tmp_obj);
 
-    let out = cmd.output().map_err(|e| {
-        let _ = fs::remove_file(&tmp_obj);
-        clang_not_run(&e)
-    })?;
-    if !out.status.success() {
-        let _ = fs::remove_file(&tmp_obj);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`clang` failed:\n{stderr}"));
-    }
+    clang::run(&mut cmd).inspect_err(|_| _ = fs::remove_file(&tmp_obj))?;
 
     if let Err(err) = fs::rename(&tmp_obj, final_obj) {
         let _ = fs::remove_file(&tmp_obj);
@@ -499,14 +491,35 @@ fn compile_c_to_cached_obj(
     Ok(())
 }
 
-struct CompileJob<'f> {
+struct CompileJob {
     src_path: PathBuf,
     obj_path: PathBuf,
-    flags: Vec<&'f str>,
-    include_dir: Option<PathBuf>,
-    pch_path: Option<PathBuf>,
+    /// It is compiled with the compiled shared header.
+    needs_header: bool,
     label: String,
     weight: usize,
+}
+
+/// Runs all of `work`, on as many cores as there are, and starts it in this order. After an error nothing new starts, and
+/// the first error comes back.
+fn all_at_once(work: &[Box<dyn Fn() -> Result<(), String> + Sync + '_>]) -> Result<(), String> {
+    let first_err: OnceLock<String> = OnceLock::new();
+    let next = AtomicUsize::new(0);
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    std::thread::scope(|s| {
+        for _ in 0..cores.min(work.len()) {
+            s.spawn(|| {
+                while first_err.get().is_none()
+                    && let Some(job) = work.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    if let Err(err) = job() {
+                        let _ = first_err.set(err);
+                    }
+                }
+            });
+        }
+    });
+    first_err.into_inner().map_or(Ok(()), Err)
 }
 
 /// The time of every shared header. Clang refuses a compiled header if its source has another time than before. With
@@ -554,6 +567,17 @@ fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), Strin
     }
 }
 
+/// Says that there is no compiled header if the work that makes it panics, so the files that wait for it give up and
+/// the build ends.
+struct NoHeaderAtPanic<'a>(&'a OnceLock<Option<PathBuf>>);
+
+impl Drop for NoHeaderAtPanic<'_> {
+    fn drop(&mut self) {
+        // Without a panic, the header is set already, and this changes nothing.
+        let _ = self.0.set(None);
+    }
+}
+
 fn ensure_cached_pch(
     pch_dir: &Path,
     header_hash_hex: &str,
@@ -586,17 +610,7 @@ fn ensure_cached_pch(
         .arg(&cached_h)
         .arg("-o")
         .arg(&tmp_pch);
-    let out = cmd.output().map_err(|e| {
-        let _ = fs::remove_file(&tmp_pch);
-        clang_not_run(&e)
-    })?;
-    if !out.status.success() {
-        let _ = fs::remove_file(&tmp_pch);
-        return Err(format!(
-            "`clang` failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
+    clang::run(&mut cmd).inspect_err(|_| _ = fs::remove_file(&tmp_pch))?;
 
     let renamed = fs::rename(&tmp_pch, &cached_pch);
     needed.add(&cached_pch);
@@ -608,6 +622,78 @@ fn ensure_cached_pch(
     }
     cache::wrote(&cached_pch);
     Ok(cached_pch)
+}
+
+/// A generated file, cut into its functions, each with its name, and the lines between them. A function starts with a
+/// line that ends in `) {`, and ends with the first `}` that is not indented.
+fn functions_and_lines(c: &str) -> impl Iterator<Item = (Option<&str>, &str)> {
+    let mut rest = c;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let line_end = rest.find('\n').unwrap_or(rest.len());
+        let line = &rest[..line_end];
+        let starts = line.ends_with(") {") && line.starts_with(|ch: char| ch.is_ascii_alphabetic());
+        let end = if starts { rest[line_end..].find("\n}\n").map(|len| line_end + len + 3) } else { None };
+        let (piece, after) = rest.split_at(end.unwrap_or((line_end + 1).min(rest.len())));
+        rest = after;
+        Some((end.map(|_| name_in_head(line)), piece))
+    })
+}
+
+/// The name of the function that starts or is declared in this line: the word before the first `(`.
+fn name_in_head(line: &str) -> &str {
+    let before = &line[..line.find('(').unwrap_or(0)];
+    before.rsplit([' ', '*']).next().unwrap_or("")
+}
+
+/// The name of the function that this line only declares, or nothing.
+fn declared_in(line: &str) -> &str {
+    let is_one = line.ends_with(";\n") && line.starts_with(|ch: char| ch.is_ascii_alphabetic()) && !line.contains(['=', '{']);
+    if is_one { name_in_head(line) } else { "" }
+}
+
+/// The words that start with `kr_`, like all of Kraken's functions. This looks through all C code of a program, so it is
+/// much faster than `generated_names`.
+fn names_of_functions(c: &str) -> impl Iterator<Item = &str> {
+    let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let bytes = c.as_bytes();
+    c.match_indices("kr_").filter(move |(at, _)| *at == 0 || !is_word(&bytes[at - 1])).map(move |(at, _)| {
+        let len = bytes[at..].iter().position(|byte| !is_word(byte));
+        &c[at..len.map_or(c.len(), |len| at + len)]
+    })
+}
+
+/// The file with the helpers, without the functions that nothing needs. There is a copy, a comparison and a drop for each
+/// type of the program, and most programs use about a third of them. `others` is all other code that can call one. A
+/// function with any other name than Kraken's own, like `main`, always stays.
+fn only_needed_helpers(header: &str, helpers: &str, others: &[&str]) -> String {
+    let mut functions: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut open: Vec<&str> = others.iter().flat_map(|c| names_of_functions(c)).collect();
+    for (name, text) in [header, helpers].into_iter().flat_map(functions_and_lines) {
+        match name {
+            Some(name) if name.starts_with("kr_") && !text.contains("__attribute__((constructor))") => {
+                functions.entry(name).or_default().push(text);
+            }
+            Some(_) => open.extend(names_of_functions(text)),
+            // A declaration is no use of the function.
+            None => {
+                let declared = declared_in(text);
+                open.extend(names_of_functions(text).filter(|name| *name != declared));
+            }
+        }
+    }
+    let mut needed: HashSet<&str> = HashSet::new();
+    while let Some(name) = open.pop() {
+        if let Some(texts) = functions.get(name)
+            && needed.insert(name)
+        {
+            open.extend(texts.iter().flat_map(|text| names_of_functions(text)));
+        }
+    }
+    let is_needed = |name: &str| needed.contains(name) || !functions.contains_key(name);
+    functions_and_lines(helpers).filter(|(name, text)| is_needed(name.unwrap_or_else(|| declared_in(text)))).map(|(_, text)| text).collect()
 }
 
 /// Says if a file doesn't need the compiled shared header.
@@ -695,7 +781,10 @@ fn compile_sharded_once(
     let shared_prefix_hash = header_hasher.finalize();
     let shared_prefix_hex = bytes_to_hex(&shared_prefix_hash);
 
-    let mut fn_shards: Vec<&str> = vec![&sharded.helpers_shard];
+    let mut others: Vec<&str> = vec![&runtime_c, &sharded.checks_shard];
+    others.extend(sharded.std_main_shard.iter().chain(&sharded.user_shards).map(String::as_str));
+    let helpers = only_needed_helpers(&sharded.shared_header, &sharded.helpers_shard, &others);
+    let mut fn_shards: Vec<&str> = vec![&helpers];
     fn_shards.extend(sharded.user_shards.iter().map(String::as_str));
     let fn_shards: Vec<String> = if release {
         // What a file has from others is part of the key in the cache, so it is compiled again if that changes.
@@ -779,206 +868,79 @@ fn compile_sharded_once(
         && non_std_uncached > 0
         && (cached_pch_candidate.is_file() || non_std_uncached >= 4);
 
-    // Prepare temporary source files before entering parallel phase.
-    let mut rt_src_path: Option<PathBuf> = None;
-    let mut separate_jobs: Vec<CompileJob> = Vec::new();
-    let mut shard_jobs: Vec<CompileJob> = Vec::new();
+    // This compiles its own files on all cores, so nothing else runs beside it.
+    let tls_path = if sharded.uses_tls { Some(cached_tls_library(&cache_root, needed)?) } else { None };
 
+    // The files of the program, those that take longest first.
+    let mut jobs: Vec<CompileJob> = Vec::new();
+    let mut rt_src_path: Option<PathBuf> = None;
     if let Some(dir) = &build_dir {
         if !uncached_shards.is_empty() && (!want_pch || sharded.std_main_shard.is_some()) {
             let header_path = dir.join("kr_shared.h");
             fs::write(&header_path, &sharded.shared_header).map_err(|e| not_written(&header_path, &e))?;
         }
-
         if !runtime_cached {
             let p = dir.join("runtime.c");
             fs::write(&p, &runtime_c)
                 .map_err(|e| not_written(&p, &e))?;
             rt_src_path = Some(p);
         }
-
         for (_idx, label, src, obj_path) in uncached_shards {
             let src_path = dir.join(format!("{label}.c"));
             fs::write(&src_path, src)
                 .map_err(|e| not_written(&src_path, &e))?;
-            let job = CompileJob {
-                src_path,
-                obj_path,
-                flags: shard_flags.clone(),
-                include_dir: Some(dir.clone()),
-                pch_path: None,
-                label: label.clone(),
-                weight: src.len(),
-            };
-            if is_separate(&label) {
-                separate_jobs.push(job);
+            let needs_header = want_pch && !is_separate(&label);
+            // Per byte the helpers take 4 times as long as the other files (p1000: 68,000 instructions against 17,000),
+            // because clang puts the small functions of the header into them. Weighed by bytes, they started last.
+            let weight = if label == "helpers" { src.len() * 4 } else { src.len() };
+            jobs.push(CompileJob { src_path, obj_path, needs_header, label, weight });
+        }
+    }
+    jobs.sort_by_key(|job| std::cmp::Reverse(job.weight));
+
+    // Everything that clang has to make, in the order in which it starts. The files of the program wait for the compiled
+    // header, but not for SQLite, which takes more than 10 seconds the first time.
+    let header: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let sqlite_path: OnceLock<PathBuf> = OnceLock::new();
+    let compress_path: OnceLock<PathBuf> = OnceLock::new();
+    let mut work: Vec<Box<dyn Fn() -> Result<(), String> + Sync + '_>> = Vec::new();
+    if want_pch {
+        // The first one, so no file can wait for it before it has started.
+        work.push(Box::new(|| {
+            let no_header = NoHeaderAtPanic(&header);
+            let made = ensure_cached_pch(&pch_cache_dir, &shared_prefix_hex, &sharded.shared_header, &shard_flags, needed);
+            let _ = header.set(made.as_ref().ok().cloned());
+            drop(no_header);
+            made.map(drop)
+        }));
+    }
+    if sharded.uses_sqlite {
+        work.push(Box::new(|| codegen_c::cached_sqlite_object(release, &[], needed).map(|path| drop(sqlite_path.set(path)))));
+    }
+    if sharded.uses_compress {
+        work.push(Box::new(|| cached_compress_object(&cache_root, needed).map(|path| drop(compress_path.set(path)))));
+    }
+    if let Some(source) = &rt_src_path {
+        work.push(Box::new(|| compile_c_to_cached_obj(source, None, None, &rt_flags, &rt_obj_path, "runtime", needed)));
+    }
+    for job in &jobs {
+        let header = &header;
+        let (include_dir, shard_flags) = (build_dir.as_deref(), &shard_flags);
+        work.push(Box::new(move || {
+            let header = if job.needs_header {
+                // If there is none, its own error is the one to show.
+                let Some(header) = header.wait() else { return Ok(()) };
+                Some(header.as_path())
             } else {
-                shard_jobs.push(job);
-            }
-        }
+                None
+            };
+            compile_c_to_cached_obj(&job.src_path, include_dir, header, shard_flags, &job.obj_path, &job.label, needed)
+        }));
     }
-
-    // Phase 1: Build PCH (if needed) IN PARALLEL with `runtime.o`, `sqlite3.o`, libdeflate, AWS-LC, and the separate files!
-    let sqlite_obj: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
-    let tls_library: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
-    let compress_obj: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
-    let rt_res: Mutex<Option<Result<(), String>>> = Mutex::new(None);
-    let separate_err: Mutex<Option<String>> = Mutex::new(None);
-    let pch_res: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
-
-    let need_phase1 = want_pch
-        || rt_src_path.is_some()
-        || sharded.uses_sqlite
-        || sharded.uses_tls
-        || sharded.uses_compress
-        || !separate_jobs.is_empty();
-
-    if need_phase1 {
-        std::thread::scope(|s| {
-            if want_pch {
-                let pch_dir_ref = &pch_cache_dir;
-                let hex_ref = &shared_prefix_hex;
-                let hdr_ref = &sharded.shared_header;
-                let flags_ref = &shard_flags;
-                let slot = &pch_res;
-                s.spawn(move || {
-                    let res = ensure_cached_pch(pch_dir_ref, hex_ref, hdr_ref, flags_ref, needed);
-                    *slot.lock().unwrap() = Some(res);
-                });
-            }
-            if let Some(rt_src) = rt_src_path.as_deref() {
-                let rt_obj_ref = &rt_obj_path;
-                let rt_flags_ref = &rt_flags;
-                let slot = &rt_res;
-                s.spawn(move || {
-                    let res = compile_c_to_cached_obj(
-                        rt_src,
-                        None,
-                        None,
-                        rt_flags_ref,
-                        rt_obj_ref,
-                        "runtime",
-                        needed,
-                    );
-                    *slot.lock().unwrap() = Some(res);
-                });
-            }
-            if sharded.uses_sqlite {
-                let slot = &sqlite_obj;
-                s.spawn(move || {
-                    let res = codegen_c::cached_sqlite_object(release, &[], needed);
-                    *slot.lock().unwrap() = Some(res);
-                });
-            }
-            if sharded.uses_tls {
-                let slot = &tls_library;
-                let cache_ref = &cache_root;
-                s.spawn(move || {
-                    let res = cached_tls_library(cache_ref, needed);
-                    *slot.lock().unwrap() = Some(res);
-                });
-            }
-            if sharded.uses_compress {
-                let slot = &compress_obj;
-                let cache_ref = &cache_root;
-                s.spawn(move || {
-                    let res = cached_compress_object(cache_ref, needed);
-                    *slot.lock().unwrap() = Some(res);
-                });
-            }
-            for job in &separate_jobs {
-                let slot = &separate_err;
-                s.spawn(move || {
-                    let res = compile_c_to_cached_obj(
-                        &job.src_path,
-                        job.include_dir.as_deref(),
-                        None,
-                        &job.flags,
-                        &job.obj_path,
-                        &job.label,
-                        needed,
-                    );
-                    if let Err(err) = res {
-                        *slot.lock().unwrap() = Some(err);
-                    }
-                });
-            }
-        });
-    }
-
-    if let Some(Err(e)) = rt_res.into_inner().unwrap() {
-        return Err(e);
-    }
-    if let Some(e) = separate_err.into_inner().unwrap() {
-        return Err(e);
-    }
-    let sqlite_path = match sqlite_obj.into_inner().unwrap() {
-        Some(Ok(p)) => Some(p),
-        Some(Err(e)) => return Err(e),
-        None => None,
-    };
-    let tls_path = tls_library.into_inner().unwrap().transpose()?;
-    let compress_path = compress_obj.into_inner().unwrap().transpose()?;
+    all_at_once(&work)?;
+    drop(work);
+    let (sqlite_path, compress_path) = (sqlite_path.into_inner(), compress_path.into_inner());
     [&sqlite_path, &tls_path, &compress_path].into_iter().flatten().for_each(|path| needed.add(path));
-    let pch_path = match pch_res.into_inner().unwrap() {
-        Some(Ok(p)) => Some(p),
-        Some(Err(e)) => return Err(e),
-        None => None,
-    };
-
-    // Phase 2: Compile all remaining user/helper shards in parallel (LPT: largest first).
-    if let Some(pch) = &pch_path {
-        for job in &mut shard_jobs {
-            job.pch_path = Some(pch.clone());
-        }
-    }
-    shard_jobs.sort_by(|a, b| b.weight.cmp(&a.weight));
-
-    let first_err: Mutex<Option<String>> = Mutex::new(None);
-    let next_job = AtomicUsize::new(0);
-    let max_workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 16);
-    let worker_count = shard_jobs.len().min(max_workers);
-
-    if worker_count > 0 {
-        std::thread::scope(|s| {
-            for _ in 0..worker_count {
-                let jobs_ref = &shard_jobs;
-                let next_ref = &next_job;
-                let err_ref = &first_err;
-                s.spawn(move || loop {
-                    if err_ref.lock().unwrap().is_some() {
-                        break;
-                    }
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(job) = jobs_ref.get(idx) else {
-                        break;
-                    };
-                    if let Err(err) = compile_c_to_cached_obj(
-                        &job.src_path,
-                        job.include_dir.as_deref(),
-                        job.pch_path.as_deref(),
-                        &job.flags,
-                        &job.obj_path,
-                        &job.label,
-                        needed,
-                    ) {
-                        let mut guard = err_ref.lock().unwrap();
-                        if guard.is_none() {
-                            *guard = Some(err);
-                        }
-                        break;
-                    }
-                });
-            }
-        });
-    }
-
-    if let Some(err) = first_err.into_inner().unwrap() {
-        return Err(err);
-    }
 
     // Final link step: invoke clang once over all cached/compiled `.o` files.
     let mut link = clang();
@@ -1020,15 +982,9 @@ fn compile_sharded_once(
         }
     }
 
-    let out = link
-        .output()
-        .map_err(|e| clang_not_run(&e));
+    let done = clang::run(&mut link);
     let _ = fs::remove_file(&table);
-    let out = out?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`clang` failed:\n{stderr}"));
-    }
+    done?;
     if let Some(calls) = calls {
         calls.finish(out_bin);
     }
@@ -2321,6 +2277,105 @@ fn main() {
     }
 
     #[test]
+    fn only_the_helpers_that_something_needs_stay() {
+        let header = "typedef struct { int n; } KrS_a;\n\
+            extern void kr_drop_a(KrS_a* v) __attribute__((nothrow));\n\
+            extern void kr_drop_b(KrS_a* v);\n\
+            extern int kr_eq_a(KrS_a a);\n\
+            KR_UNUSED static inline void kr_list_a_drop(KrS_a* v) {\n    kr_drop_a(v);\n}\n\
+            KR_UNUSED static inline void kr_list_b_drop(KrS_a* v) {\n    kr_drop_b(v);\n}\n\
+            #define KR_SHOW(v) kr_show_a(v)\n";
+        let kept = [
+            "#include \"kr_shared.h\"\n",
+            // A list in the program needs it, through a function in the header.
+            "void kr_drop_a(KrS_a* v) {\n    kr_step(v);\n}\n",
+            "KR_UNUSED static void kr_step(KrS_a* v);\n",
+            "KR_UNUSED static void kr_step(KrS_a* v) {\n    v->n = 0;\n}\n",
+            // A macro can be used anywhere.
+            "void kr_show_a(KrS_a* v) {\n    puts(\"a\");\n}\n",
+            // Only a table has it.
+            "int kr_in_table(int v) {\n    return v;\n}\n",
+            "static int (*const kr_table[])(int) = { kr_in_table };\n",
+            // Two versions for two systems.
+            "#ifdef __linux__\n",
+            "int kr_system(void) {\n    return 1;\n}\n",
+            "#else\n",
+            "int kr_system(void) {\n    return 2;\n}\n",
+            "#endif\n",
+            // Nobody calls these by name.
+            "__attribute__((constructor)) static void kr_start(void) {\n    kr_at_start();\n}\n",
+            "void kr_at_start(void) {\n    puts(\"start\");\n}\n",
+            "int main(void) {\n    return kr_in_main();\n}\n",
+            "int kr_in_main(void) {\n    return 0;\n}\n",
+        ];
+        let gone = [
+            "void kr_drop_b(KrS_a* v) {\n    kr_only_b(v);\n}\n",
+            "static void kr_only_b(KrS_a* v);\n",
+            "static void kr_only_b(KrS_a* v) {\n    kr_drop_b(v);\n}\n",
+            "int kr_eq_a(KrS_a a) {\n    return kr_eq_a(a);\n}\n",
+        ];
+        let helpers = [&kept[..5], &gone[..2], &kept[5..11], &gone[2..], &kept[11..]].concat().concat();
+        let user = "int kr_fn_f(KrS_a* v) {\n    kr_list_a_drop(v);\n    return kr_system();\n}\n";
+        assert_eq!(only_needed_helpers(header, &helpers, &[user]), kept.concat());
+        assert_eq!(only_needed_helpers(header, &helpers, &[user, "int kr_fn_g(KrS_a a) {\n    return kr_eq_a(a);\n}\n"]).len(), kept.concat().len() + gone[3].len());
+    }
+
+    /// Kinds of types with the code that makes one, and ways to use a type. Each `#` is another number, so every type is
+    /// used in only one way, and each of its helpers has only one place that needs it.
+    const KINDS: [(&str, &str, &str); 10] = [
+        ("struct T# { name: str }", "T#", r#"T#(name: "a#".copy())"#),
+        ("struct I# { name: str }\nstruct T# { one: I#, two: I# }", "T#", r#"T#(one: I#(name: "a#".copy()), two: I#(name: "b".copy()))"#),
+        ("enum T# { No, Yes(name: str), Both(str, int) }", "T#", r#"T#.Yes(name: "a#".copy())"#),
+        ("struct I# { name: str }\nstruct T# { all: [I#] }", "T#", r#"T#(all: [I#(name: "a#".copy())])"#),
+        ("struct I# { name: str }\nstruct T# { one: I#? }", "T#", r#"T#(one: I#(name: "a#".copy()))"#),
+        ("struct I# { name: str }\nstruct T# { both: [I#; 2] }", "T#", r#"T#(both: [I#(name: "a#".copy()), I#(name: "b".copy())])"#),
+        ("struct I# { name: str }\nstruct T# { all: [str: I#] }", "T#", r#"T#(all: ["k".copy(): I#(name: "a#".copy())])"#),
+        ("struct T# { name: str, next: T#? }", "T#", r#"T#(name: "a#".copy(), next: T#(name: "b".copy(), next: none))"#),
+        ("enum T# { Leaf(str), Two(T#, T#) }", "T#", r#"T#.Two(T#.Leaf("a#".copy()), T#.Leaf("b".copy()))"#),
+        ("struct B#[V] { value: V }", "B#[str]", r#"B#(value: "a#".copy())"#),
+    ];
+    const WAYS: [&str; 13] = [
+        "let v = make#()\n    return 1",
+        "let v = make#()\n    let c = v.copy()\n    return 1",
+        "return make#() == make#() ? 1 : 0",
+        "let v = [make#(), make#()]\n    return v.copy().len() as int - 1",
+        "return [make#()] == [make#()] ? 1 : 0",
+        "return [make#()].contains(&make#()) ? 1 : 0",
+        "return f\"{make#()}\".contains(\"a#\") ? 1 : 0",
+        "let v = [\"k\".copy(): make#()]\n    return v.copy().len() as int",
+        "return [\"k\".copy(): make#()] == [\"k\".copy(): make#()] ? 1 : 0",
+        "let v: TYPE? = make#()\n    return v.copy() == none ? 0 : 1",
+        "let v = make#()\n    let f = || v == make#()\n    return f() ? 1 : 0",
+        "let mut v = [make#(), make#()]\n    v.clear()\n    return 1",
+        "let mut v = make#()\n    v = make#()\n    return 1",
+    ];
+
+    #[test]
+    fn every_helper_that_a_program_needs_is_there() {
+        let dir = env::temp_dir().join(format!("kraken_par_helpers_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cases: Vec<_> = WAYS.iter().flat_map(|way| KINDS.iter().map(move |kind| (kind, way))).collect();
+        let program = |some: &[(&(&str, &str, &str), &&str)]| {
+            let functions = some.iter().enumerate().map(|(n, ((types, name, make), way))| {
+                let c = format!("{types}\nfn make#() -> {name} {{ return {make} }}\nfn use#() -> int {{\n    {way}\n}}\n");
+                c.replace("TYPE", name).replace('#', &n.to_string())
+            });
+            let calls = (0..some.len()).map(|n| format!("    n += use{n}()\n"));
+            functions.chain(["fn main() {\n    let mut n = 0\n".to_string()]).chain(calls).chain(["    print(n)\n}\n".to_string()]).collect::<String>()
+        };
+        // In parts, and a few of each in one file.
+        let some: Vec<_> = cases.iter().copied().step_by(7).collect();
+        for (name, cases, in_parts) in [("large", &cases, true), ("small", &some, false)] {
+            for release in [false, true] {
+                let (stats, out) = build_and_run(&program(cases), &dir.join(name), release, &dir.join("cache"));
+                assert_eq!((stats.sharded, out), (in_parts, format!("{}\n", cases.len())), "{name} {release}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_deleted_header_is_written_again() {
         let dir = env::temp_dir().join(format!("kraken_par_header_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2545,7 +2600,7 @@ fn main() {
         src += "fn main() { print(f0(1) + f69(2)) }\n";
         let (module, reg) = lowered(&src);
         for release in [false, true] {
-            let mut sharded = emit_c_sharded(&module, &reg, false, false, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
+            let mut sharded = emit_c_sharded(&module, &reg, false, false, true, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
             sharded.shared_header.insert_str(0, header);
             sharded.uses_tls = true;
             sharded.helpers_shard.push_str(call);
@@ -2560,7 +2615,7 @@ fn main() {
     /// The shared header and the parts of a program, as clang gets them.
     fn header_and_parts(src: &str) -> (String, Vec<String>) {
         let (module, reg) = lowered(src);
-        let c = emit_c_sharded(&module, &reg, false, false, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
+        let c = emit_c_sharded(&module, &reg, false, false, true, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
         let parts: Vec<&str> = c.user_shards.iter().map(String::as_str).collect();
         let others: Vec<&str> = [&c.helpers_shard[..], &c.checks_shard].into_iter().chain(c.std_main_shard.as_deref()).collect();
         let program =
@@ -2630,7 +2685,7 @@ fn main() {
             src += "fn main() { print(f0(&[1], 1)) }\n";
             let (mut module, reg) = lowered(&src);
             crate::closure_versions::write_out(&mut module);
-            let c = emit_c_sharded(&module, &reg, false, false, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
+            let c = emit_c_sharded(&module, &reg, false, false, true, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
             (c.shared_header, c.user_shards)
         };
         let (header, parts) = program("each(xs, |x| t += x * k)");

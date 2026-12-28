@@ -33,7 +33,7 @@ use crate::parallel_build::{APART, clang_not_run, explain, not_written};
 use crate::sha256::Sha256;
 use crate::span::Diagnostic;
 use crate::types::TypeRegistry;
-use crate::{cache, ir};
+use crate::{cache, clang, ir};
 
 pub use ask::ask;
 
@@ -457,6 +457,9 @@ impl Object {
         let started = SystemTime::now();
         let done = clang.arg("-c").arg(source).arg("-o").arg(&object.0).output().map_err(|err| clang_not_run(&err))?;
         let said = String::from_utf8_lossy(&done.stderr).into_owned();
+        if let Some(why) = clang::stopped("clang", &done) {
+            return Err(why);
+        }
         if !done.status.success() {
             return Ok(Err(said));
         }
