@@ -42,7 +42,7 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
 
     fe_cswap(&mut x2, &mut x3, swap)
     fe_cswap(&mut z2, &mut z3, swap)
-    return fe_to_bytes(&fe_mul(&x2, &fe_invert(&z2)))
+    return fe_to_bytes(&fe_times(&x2, &fe_invert(&z2)))
 }
 
 /// Derives the 32-byte RFC 7748 X25519 public key from a 32-byte secret key.
@@ -60,7 +60,9 @@ pub fn x25519_checked(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] fails str
     let shared = x25519(scalar, point)
     let mut acc = 0u8
     for i in 0usize..32 { acc |= shared[i] }
-    if acc == 0 { fail str("x25519_checked: shared secret is all zeros (low-order point)") }
+    if hidden(acc as u64) == 0 {
+        fail str("x25519_checked: shared secret is all zeros (low-order point)")
+    }
     return shared
 }
 
@@ -248,7 +250,7 @@ fn fe_sub(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
 fn fe_neg(a: &[u64; 5]) -> [u64; 5] { return fe_sub(&FE_ZERO, a) }
 
 fn fe_cswap(a: &mut [u64; 5], b: &mut [u64; 5], swap: u64) {
-    let mask = 0u64.wrapping_sub(swap)
+    let mask = hidden(0u64.wrapping_sub(swap))
     for i in 0usize..5 {
         let t = mask & (a[i] ^ b[i])
         a[i] ^= t
@@ -276,6 +278,14 @@ fn fe_mul_a24(a: &[u64; 5]) -> [u64; 5] {
     return [r0, r1, r2, r3, r4]
 }
 
+// `fe_mul` and `fe_sq` multiply limbs by 19 and 38 in 64 bits, because that is one multiplication instead of two. It
+// always fits:
+// - `fe_mul`, `fe_sq`, `fe_mul_a24` and `fe_reduce` give limbs of at most 2^51 + 855, and the constants are below 2^51.
+//   The last carry of `fe_mul` is the largest: less than 2^57, times 19, so at most 855 more in the second limb.
+// - `fe_add` doesn't carry, but at most three such limbs are added before the next multiplication: `z + z + c` in
+//   `ge_madd`. So a limb that is multiplied is at most 3 * (2^51 + 855), which is less than 2^53.
+// - 38 times that is less than 2^58. The sums of five products are less than 2^112 and fit into 128 bits.
+// Whoever adds more limbs before a multiplication has to check this again. `tests/crypto_limbs.rs` tries the largest.
 fn fe_mul(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
     let a0 = a[0] as u128
     let a1 = a[1] as u128
@@ -289,10 +299,10 @@ fn fe_mul(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
     let b3 = b[3] as u128
     let b4 = b[4] as u128
 
-    let b1_19 = b1.wrapping_mul(19)
-    let b2_19 = b2.wrapping_mul(19)
-    let b3_19 = b3.wrapping_mul(19)
-    let b4_19 = b4.wrapping_mul(19)
+    let b1_19 = (b[1] * 19) as u128
+    let b2_19 = (b[2] * 19) as u128
+    let b3_19 = (b[3] * 19) as u128
+    let b4_19 = (b[4] * 19) as u128
 
     let t0 = a0
         .wrapping_mul(b0)
@@ -341,6 +351,12 @@ fn fe_mul(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
     return [r0, r1, r2, r3, r4]
 }
 
+/// `fe_mul` for a call outside of a loop. In a large program it stays a call: with its code in all 30 places, the program
+/// would be 65 KB larger.
+fn fe_times(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
+    return fe_mul(a, b)
+}
+
 fn fe_sq(a: &[u64; 5]) -> [u64; 5] {
     let a0 = a[0] as u128
     let a1 = a[1] as u128
@@ -348,13 +364,13 @@ fn fe_sq(a: &[u64; 5]) -> [u64; 5] {
     let a3 = a[3] as u128
     let a4 = a[4] as u128
 
-    let a0_2 = a0.wrapping_mul(2)
-    let a1_2 = a1.wrapping_mul(2)
-    let a1_38 = a1.wrapping_mul(38)
-    let a2_38 = a2.wrapping_mul(38)
-    let a3_19 = a3.wrapping_mul(19)
-    let a3_38 = a3.wrapping_mul(38)
-    let a4_19 = a4.wrapping_mul(19)
+    let a0_2 = (a[0] * 2) as u128
+    let a1_2 = (a[1] * 2) as u128
+    let a1_38 = (a[1] * 38) as u128
+    let a2_38 = (a[2] * 38) as u128
+    let a3_19 = (a[3] * 19) as u128
+    let a3_38 = (a[3] * 38) as u128
+    let a4_19 = (a[4] * 19) as u128
 
     let t0 = a0
         .wrapping_mul(a0)
@@ -402,31 +418,31 @@ fn fe_sq_n(a: &[u64; 5], n: usize) -> [u64; 5] {
 fn fe_pow22501(z: &[u64; 5], t0_out: &mut [u64; 5]) -> [u64; 5] {
     let z2 = fe_sq(z)
     let z8 = fe_sq_n(&z2, 2)
-    let z9 = fe_mul(&z8, z)
-    let z11 = fe_mul(&z9, &z2)
+    let z9 = fe_times(&z8, z)
+    let z11 = fe_times(&z9, &z2)
     *t0_out = z11
     let z22 = fe_sq(&z11)
-    let z_5_0 = fe_mul(&z22, &z9)
+    let z_5_0 = fe_times(&z22, &z9)
 
-    let z_10_0 = fe_mul(&fe_sq_n(&z_5_0, 5), &z_5_0)
-    let z_20_0 = fe_mul(&fe_sq_n(&z_10_0, 10), &z_10_0)
-    let z_40_0 = fe_mul(&fe_sq_n(&z_20_0, 20), &z_20_0)
-    let z_50_0 = fe_mul(&fe_sq_n(&z_40_0, 10), &z_10_0)
-    let z_100_0 = fe_mul(&fe_sq_n(&z_50_0, 50), &z_50_0)
-    let z_200_0 = fe_mul(&fe_sq_n(&z_100_0, 100), &z_100_0)
-    return fe_mul(&fe_sq_n(&z_200_0, 50), &z_50_0)
+    let z_10_0 = fe_times(&fe_sq_n(&z_5_0, 5), &z_5_0)
+    let z_20_0 = fe_times(&fe_sq_n(&z_10_0, 10), &z_10_0)
+    let z_40_0 = fe_times(&fe_sq_n(&z_20_0, 20), &z_20_0)
+    let z_50_0 = fe_times(&fe_sq_n(&z_40_0, 10), &z_10_0)
+    let z_100_0 = fe_times(&fe_sq_n(&z_50_0, 50), &z_50_0)
+    let z_200_0 = fe_times(&fe_sq_n(&z_100_0, 100), &z_100_0)
+    return fe_times(&fe_sq_n(&z_200_0, 50), &z_50_0)
 }
 
 fn fe_invert(z: &[u64; 5]) -> [u64; 5] {
     let mut t0 = FE_ZERO
     let t6 = fe_pow22501(z, &mut t0)
-    return fe_mul(&fe_sq_n(&t6, 5), &t0)
+    return fe_times(&fe_sq_n(&t6, 5), &t0)
 }
 
 fn fe_pow22523(z: &[u64; 5]) -> [u64; 5] {
     let mut t0 = FE_ZERO
     let t6 = fe_pow22501(z, &mut t0)
-    return fe_mul(&fe_sq_n(&t6, 2), z)
+    return fe_times(&fe_sq_n(&t6, 2), z)
 }
 
 fn fe_from_bytes(bytes: &[u8; 32]) -> [u64; 5] {
@@ -471,7 +487,7 @@ fn fe_to_bytes(a: &[u64; 5]) -> [u8; 32] {
     q = r1.wrapping_add(q) >> 51
     q = r2.wrapping_add(q) >> 51
     q = r3.wrapping_add(q) >> 51
-    q = r4.wrapping_add(q) >> 51
+    q = hidden(r4.wrapping_add(q) >> 51)
 
     r0 = r0.wrapping_add(q.wrapping_mul(19))
     let c0 = r0 >> 51
@@ -602,7 +618,7 @@ fn sc_reduce_limbs8(x: &[u64; 8]) -> [u8; 32] {
     let d3 = s3 as u64
     let borrow = (s3 >> 127) as u64
 
-    let mask = 0u64.wrapping_sub(borrow)
+    let mask = hidden(0u64.wrapping_sub(borrow))
     let a0 = (d0 as u128).wrapping_add((SC_L0 & mask) as u128)
     let a1 = (d1 as u128).wrapping_add((SC_L1 & mask) as u128).wrapping_add(a0 >> 64)
     let a2 = (d2 as u128).wrapping_add((SC_L2 & mask) as u128).wrapping_add(a1 >> 64)
@@ -720,20 +736,20 @@ fn ge_p3_to_cached(p: &GeP3) -> GeCached {
         ypx: fe_add(&p.y, &p.x),
         ymx: fe_sub(&p.y, &p.x),
         z: p.z,
-        t2d: fe_mul(&p.t, &FE_2D),
+        t2d: fe_times(&p.t, &FE_2D),
     )
 }
 
 fn ge_p1p1_to_p2(p: &GeP1P1) -> GeP2 {
-    return GeP2(x: fe_mul(&p.x, &p.t), y: fe_mul(&p.y, &p.z), z: fe_mul(&p.z, &p.t))
+    return GeP2(x: fe_times(&p.x, &p.t), y: fe_times(&p.y, &p.z), z: fe_times(&p.z, &p.t))
 }
 
 fn ge_p1p1_to_p3(p: &GeP1P1) -> GeP3 {
     return GeP3(
-        x: fe_mul(&p.x, &p.t),
-        y: fe_mul(&p.y, &p.z),
-        z: fe_mul(&p.z, &p.t),
-        t: fe_mul(&p.x, &p.y),
+        x: fe_times(&p.x, &p.t),
+        y: fe_times(&p.y, &p.z),
+        z: fe_times(&p.z, &p.t),
+        t: fe_times(&p.x, &p.y),
     )
 }
 
@@ -768,9 +784,9 @@ fn ge_p3_dbl(p: &GeP3) -> GeP1P1 {
 fn ge_madd(p: &GeP3, q: &GePrecomp) -> GeP1P1 {
     let ypx = fe_add(&p.y, &p.x)
     let ymx = fe_sub(&p.y, &p.x)
-    let a = fe_mul(&ypx, &q.ypx)
-    let b = fe_mul(&ymx, &q.ymx)
-    let c = fe_mul(&q.xy2d, &p.t)
+    let a = fe_times(&ypx, &q.ypx)
+    let b = fe_times(&ymx, &q.ymx)
+    let c = fe_times(&q.xy2d, &p.t)
     let d = fe_add(&p.z, &p.z)
     return GeP1P1(x: fe_sub(&a, &b), y: fe_add(&a, &b), z: fe_add(&d, &c), t: fe_sub(&d, &c))
 }
@@ -778,9 +794,9 @@ fn ge_madd(p: &GeP3, q: &GePrecomp) -> GeP1P1 {
 fn ge_msub(p: &GeP3, q: &GePrecomp) -> GeP1P1 {
     let ypx = fe_add(&p.y, &p.x)
     let ymx = fe_sub(&p.y, &p.x)
-    let a = fe_mul(&ypx, &q.ymx)
-    let b = fe_mul(&ymx, &q.ypx)
-    let c = fe_mul(&q.xy2d, &p.t)
+    let a = fe_times(&ypx, &q.ymx)
+    let b = fe_times(&ymx, &q.ypx)
+    let c = fe_times(&q.xy2d, &p.t)
     let d = fe_add(&p.z, &p.z)
     return GeP1P1(x: fe_sub(&a, &b), y: fe_add(&a, &b), z: fe_sub(&d, &c), t: fe_add(&d, &c))
 }
@@ -788,10 +804,10 @@ fn ge_msub(p: &GeP3, q: &GePrecomp) -> GeP1P1 {
 fn ge_add(p: &GeP3, q: &GeCached) -> GeP1P1 {
     let ypx = fe_add(&p.y, &p.x)
     let ymx = fe_sub(&p.y, &p.x)
-    let a = fe_mul(&ypx, &q.ypx)
-    let b = fe_mul(&ymx, &q.ymx)
-    let c = fe_mul(&q.t2d, &p.t)
-    let zz = fe_mul(&p.z, &q.z)
+    let a = fe_times(&ypx, &q.ypx)
+    let b = fe_times(&ymx, &q.ymx)
+    let c = fe_times(&q.t2d, &p.t)
+    let zz = fe_times(&p.z, &q.z)
     let d = fe_add(&zz, &zz)
     return GeP1P1(x: fe_sub(&a, &b), y: fe_add(&a, &b), z: fe_add(&d, &c), t: fe_sub(&d, &c))
 }
@@ -799,18 +815,18 @@ fn ge_add(p: &GeP3, q: &GeCached) -> GeP1P1 {
 fn ge_sub(p: &GeP3, q: &GeCached) -> GeP1P1 {
     let ypx = fe_add(&p.y, &p.x)
     let ymx = fe_sub(&p.y, &p.x)
-    let a = fe_mul(&ypx, &q.ymx)
-    let b = fe_mul(&ymx, &q.ypx)
-    let c = fe_mul(&q.t2d, &p.t)
-    let zz = fe_mul(&p.z, &q.z)
+    let a = fe_times(&ypx, &q.ymx)
+    let b = fe_times(&ymx, &q.ypx)
+    let c = fe_times(&q.t2d, &p.t)
+    let zz = fe_times(&p.z, &q.z)
     let d = fe_add(&zz, &zz)
     return GeP1P1(x: fe_sub(&a, &b), y: fe_add(&a, &b), z: fe_sub(&d, &c), t: fe_add(&d, &c))
 }
 
 fn ge_p3_to_bytes(p: &GeP3) -> [u8; 32] {
     let recip = fe_invert(&p.z)
-    let x = fe_mul(&p.x, &recip)
-    let y = fe_mul(&p.y, &recip)
+    let x = fe_times(&p.x, &recip)
+    let y = fe_times(&p.y, &recip)
     let mut s = fe_to_bytes(&y)
     s[31] |= fe_is_negative(&x) << 7
     return s
@@ -818,8 +834,8 @@ fn ge_p3_to_bytes(p: &GeP3) -> [u8; 32] {
 
 fn ge_p2_to_bytes(p: &GeP2) -> [u8; 32] {
     let recip = fe_invert(&p.z)
-    let x = fe_mul(&p.x, &recip)
-    let y = fe_mul(&p.y, &recip)
+    let x = fe_times(&p.x, &recip)
+    let y = fe_times(&p.y, &recip)
     let mut s = fe_to_bytes(&y)
     s[31] |= fe_is_negative(&x) << 7
     return s
@@ -831,23 +847,29 @@ fn ge_frombytes_vartime(s: &[u8; 32]) -> GeP3? {
     let y = fe_from_bytes(s)
     let y2 = fe_sq(&y)
     let u = fe_sub(&y2, &FE_ONE)
-    let v = fe_add(&fe_mul(&y2, &FE_D), &FE_ONE)
+    let v = fe_add(&fe_times(&y2, &FE_D), &FE_ONE)
 
-    let v3 = fe_mul(&fe_sq(&v), &v)
-    let v7 = fe_mul(&fe_sq(&v3), &v)
-    let mut x = fe_mul(&fe_mul(&u, &v3), &fe_pow22523(&fe_mul(&u, &v7)))
+    let v3 = fe_times(&fe_sq(&v), &v)
+    let v7 = fe_times(&fe_sq(&v3), &v)
+    let mut x = fe_times(&fe_times(&u, &v3), &fe_pow22523(&fe_times(&u, &v7)))
 
-    let vx2 = fe_mul(&v, &fe_sq(&x))
+    let vx2 = fe_times(&v, &fe_sq(&x))
     let check_pos = fe_sub(&vx2, &u)
     if !fe_is_zero(&check_pos) {
         let check_neg = fe_add(&vx2, &u)
         if !fe_is_zero(&check_neg) { return none }
-        x = fe_mul(&x, &FE_SQRT_M1)
+        x = fe_times(&x, &FE_SQRT_M1)
     }
 
     if fe_is_zero(&x) && sign == 1u8 { return none }
     if fe_is_negative(&x) != sign { x = fe_neg(&x) }
-    return GeP3(x: x, y: y, z: FE_ONE, t: fe_mul(&x, &y))
+    return GeP3(x: x, y: y, z: FE_ONE, t: fe_times(&x, &y))
+}
+
+/// All ones if both numbers are the same, and 0 if not, without a jump.
+fn ct_mask_eq(a: u64, b: u64) -> u64 {
+    let diff = a ^ b
+    return hidden((diff | 0u64.wrapping_sub(diff)) >> 63).wrapping_sub(1)
 }
 
 fn select_comb_point(
@@ -856,21 +878,22 @@ fn select_comb_point(
     xy2d_tbl: &[[u64; 5]; 15],
     idx: u64,
 ) -> GePrecomp {
-    let mut ypx = FE_ONE
-    let mut ymx = FE_ONE
+    let mut ypx = FE_ZERO
+    let mut ymx = FE_ZERO
     let mut xy2d = FE_ZERO
     for m in 0usize..15 {
-        let target = (m + 1) as u64
         // Constant-time equality mask: all-1s when idx == target, 0 otherwise.
-        let diff = idx ^ target
-        let is_zero = ((diff | 0u64.wrapping_sub(diff)) >> 63) ^ 1u64
-        let mask = 0u64.wrapping_sub(is_zero)
+        let mask = ct_mask_eq(idx, (m + 1) as u64)
         for k in 0usize..5 {
-            ypx[k] = (ypx[k] & ~mask) | (ypx_tbl[m][k] & mask)
-            ymx[k] = (ymx[k] & ~mask) | (ymx_tbl[m][k] & mask)
-            xy2d[k] = (xy2d[k] & ~mask) | (xy2d_tbl[m][k] & mask)
+            ypx[k] |= ypx_tbl[m][k] & mask
+            ymx[k] |= ymx_tbl[m][k] & mask
+            xy2d[k] |= xy2d_tbl[m][k] & mask
         }
     }
+    // For 0 it's the neutral point: y + x and y - x are 1.
+    let one = ct_mask_eq(idx, 0) & 1
+    ypx[0] |= one
+    ymx[0] |= one
     return GePrecomp(ypx: ypx, ymx: ymx, xy2d: xy2d)
 }
 

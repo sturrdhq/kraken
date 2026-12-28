@@ -1,10 +1,15 @@
 //! What the tests about JSON share: a folder with a program in it.
 
+#[path = "../common/limit.rs"]
+mod limit;
+
 use std::fmt::Write;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use limit::InTime;
 
 /// A folder with a program, which is removed in the end.
 pub struct Folder(PathBuf);
@@ -25,7 +30,7 @@ impl Folder {
 
     pub fn kraken(&self, args: &[&str]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_kraken"));
-        command.args(args).current_dir(&self.0).output().expect("kraken runs")
+        command.args(args).current_dir(&self.0).output_in_time().expect("kraken runs")
     }
 
     /// The errors of `kraken check main.kr`, each with its labels and its help behind it.
@@ -55,7 +60,7 @@ impl Folder {
     pub fn output(&self, how: &str) -> (String, String) {
         let built = self.kraken(&["build", "main.kr", how, "-o", "program"]);
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-        let out = Command::new(self.0.join("program")).output().expect("the program runs");
+        let out = Command::new(self.0.join("program")).output_in_time().expect("the program runs");
         let text = |bytes| String::from_utf8(bytes).expect("text");
         (text(out.stdout), text(out.stderr))
     }

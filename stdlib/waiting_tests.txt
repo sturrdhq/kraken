@@ -1,6 +1,14 @@
 
 // `run_tests.py` adds this to a copy of `http/waiting.kr`. The times are fixed, so no clock decides who loses something.
 
+/// The real one is in `server.kr`, which uses private functions of `std/net`, so a copy can't have it. No load here has an
+/// answer.
+struct Unsent {
+    sent: usize
+
+    fn own_size(&self) -> usize { return self.sent }
+}
+
 /// Another load comes in, whose last progress was at `moved_ms`.
 fn comes(waiting: &mut Waiting, size: usize, moved_ms: int, now_ms: int) -> Entered {
     let load = Load(reader: RequestReader.new(Limits.standard()), unsent: none)

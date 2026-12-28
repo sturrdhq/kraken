@@ -88,8 +88,7 @@ error: `by_value` is different in "store.h"
 14 |     fn by_value(e: *entry) -> i32
    |                    ^^^^^^ C has `struct entry`
    = note: in C: `int by_value(struct entry)`
-   = note: Kraken can't use it yet, because of the type `struct entry`
-   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+   = help: write `fn by_value(e: entry) -> i32`, and add `struct entry { .. }` to the block
 
 error: `each` is different in "store.h"
   --> src/main.kr:15:16

@@ -22,8 +22,13 @@ pub static KRAKEN_RUNTIME_H: &str = concat!(
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#if defined(__linux__)
 #include <errno.h>
+#include <poll.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <time.h>
+#if defined(__linux__)
+#include <stdio_ext.h>
 #include <sys/random.h>
 #endif
 
@@ -58,6 +63,15 @@ typedef unsigned __int128 kr_u128;
 #define KR_CALM
 #define KR_LIKELY(x) (x)
 #define KR_UNLIKELY(x) (x)
+#endif
+/* For code where the size counts and the time doesn't. */
+#if defined(__has_attribute)
+#if __has_attribute(minsize)
+#define KR_COMPACT __attribute__((minsize))
+#endif
+#endif
+#if !defined(KR_COMPACT)
+#define KR_COMPACT
 #endif
 /* Two calls of such a function never become one. So each has a place of its own for the list of functions. */
 #if defined(__has_attribute)
@@ -123,7 +137,17 @@ typedef unsigned __int128 kr_u128;
 #define KR_CRASH_LINK static
 #endif
 KR_CRASH_LINK _Noreturn void kr_crash(void);
-#else
+#endif
+
+"#,
+    include_str!("runtime/writer_hooks.h"),
+    r#"
+#if !defined(KR_CLEANS_UP) && defined(KR_WRITERS)
+KR_UNUSED KR_COLD static _Noreturn void kr_crash(void) {
+    kr_writers_crash(false);
+    abort();
+}
+#elif !defined(KR_CLEANS_UP)
 #define kr_crash abort
 #endif
 
@@ -136,13 +160,35 @@ extern void kr_calls_list(bool has_place, uintptr_t stack_end) KR_HIDDEN;
 extern void kr_calls_list_overflow(const void* context, uintptr_t stack_end) KR_HIDDEN;
 #endif
 
+/* KR_C_PRINTED: C code has printed something that the C library still has. */
+#if defined(__APPLE__)
+#define KR_C_PRINTED (stdout->_p != stdout->_bf._base)
+#define KR_STDOUT_FD (stdout->_file) /* `fileno` would lock the file again */
+#elif defined(__GLIBC__)
+#define KR_C_PRINTED (__fpending(stdout) != 0)
+#define KR_STDOUT_FD fileno(stdout)
+#else
+#define KR_C_PRINTED true
+#define KR_STDOUT_FD fileno(stdout)
+#endif
+
+/* A crash can come while the task makes a line, when a value shows itself. Then this prints what the line has so far, see
+   `kr_show_start`. It comes after the message, because it waits if another task prints and nobody reads the output. */
+#if defined(KR_SHOWS)
+KR_COLD static void kr_show_cut(void);
+#else
+#define kr_show_cut() ((void)0)
+#endif
+
 /* The lock keeps the messages of two threads apart. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_panic_show(const char* msg) {
-    fflush(stdout);
+    kr_writers_here();
+    if (KR_C_PRINTED) fflush(stdout); /* it would wait for a task that prints, even if there is nothing */
     flockfile(stderr);
     fprintf(stderr, "kraken panic: %s\n", msg);
     kr_calls_show(false);
     funlockfile(stderr);
+    kr_show_cut();
 }
 
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic(const char* msg) {
@@ -153,6 +199,7 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic(const ch
 /* Like `kr_panic`, but always ends the whole program. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static _Noreturn void kr_fatal(const char* msg) {
     kr_panic_show(msg);
+    kr_writers_crash(false);
     abort();
 }
 
@@ -165,12 +212,14 @@ typedef struct KrAt {
 
 /* Crashes with a message about a failed check. `at` can be NULL. */
 #define KR_PANIC_SHOW(at, format, ...) do { \
-    fflush(stdout); \
+    kr_writers_here(); \
+    if (KR_C_PRINTED) fflush(stdout); \
     flockfile(stderr); \
     if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
     else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (at)->col); \
     kr_calls_show((at) != NULL); \
     funlockfile(stderr); \
+    kr_show_cut(); \
     kr_crash(); \
 } while (0)
 
@@ -335,6 +384,7 @@ static void kr_on_bad_access(int sig, siginfo_t* info, void* context) {
         static atomic_flag reported = ATOMIC_FLAG_INIT;
         static const char msg[] = "kraken panic: stack overflow\n";
         while (atomic_flag_test_and_set(&reported)) pause(); /* another thread is ending it */
+        kr_writers_crash(true);
         ssize_t n = write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)n;
 #if defined(KR_SHOWS_CALLS)
@@ -1721,6 +1771,167 @@ static inline size_t kr_ascii_until(const uint8_t* p, size_t i, size_t len) {
     return i;
 }
 
+/* How many bytes the character at `i` has, where a byte that isn't ASCII is. 0 if it isn't valid UTF-8. */
+static inline size_t kr_utf8_size(const uint8_t* p, size_t i, size_t len) {
+    uint8_t b = p[i];
+    if (b >= 0xC2u && b <= 0xDFu) return len - i >= 2 && (p[i + 1] & 0xC0u) == 0x80u ? 2 : 0;
+    /* The second byte has a smaller range after some first bytes. That rules
+     * out codes that are too long, surrogates, and codes above 10FFFF. */
+    size_t extra;
+    uint8_t low = 0x80u;
+    uint8_t high = 0xBFu;
+    if (b >= 0xE0u && b <= 0xEFu) {
+        extra = 2;
+        if (b == 0xE0u) low = 0xA0u;
+        if (b == 0xEDu) high = 0x9Fu;
+    } else if (b >= 0xF0u && b <= 0xF4u) {
+        extra = 3;
+        if (b == 0xF0u) low = 0x90u;
+        if (b == 0xF4u) high = 0x8Fu;
+    } else {
+        return 0;
+    }
+    if (len - i <= extra) return 0;
+    if (p[i + 1] < low || p[i + 1] > high) return 0;
+    for (size_t k = 2; k <= extra; k++) {
+        if ((p[i + k] & 0xC0u) != 0x80u) return 0;
+    }
+    return extra + 1u;
+}
+
+/* ---- The check for UTF-8, 16 bytes at a time ----
+ *
+ * This is the way of John Keiser and Daniel Lemire ("Validating UTF-8 in less than one instruction per byte", 2020). Each byte
+ * is looked at together with the one before it: three tables, for the two halves of the first byte and the upper half of the
+ * second one, say which mistakes are possible. A mistake that is possible in all three is one. The third and fourth byte of a
+ * character are the only ones that follow another byte of that kind, so there the bit for that has to be set. */
+#if defined(__aarch64__) || defined(__x86_64__)
+#define KR_UTF8_FAST 1
+typedef uint8_t KrBytes16 __attribute__((vector_size(16)));
+
+#if defined(__aarch64__)
+#define KR_UTF8_CODE KR_UNUSED
+
+static inline bool kr_utf8_can(void) { return true; }
+
+KR_UTF8_CODE static inline KrBytes16 kr_utf8_pick(KrBytes16 table, KrBytes16 at) {
+    KrBytes16 out;
+    __asm__("tbl %0.16b, {%1.16b}, %2.16b" : "=w"(out) : "w"(table), "w"(at));
+    return out;
+}
+#else
+#include <cpuid.h>
+#define KR_UTF8_CODE KR_UNUSED __attribute__((target("ssse3")))
+typedef char KrChars16 __attribute__((vector_size(16)));
+
+/* Nearly every x86-64 processor since 2006 has the instruction for the tables. */
+static inline bool kr_utf8_can(void) {
+    static int can; /* 0 until somebody has looked, then 1 for no and 2 for yes */
+    int known = __atomic_load_n(&can, __ATOMIC_RELAXED);
+    if (KR_UNLIKELY(known == 0)) {
+        unsigned a, b, c, d;
+        known = __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSSE3) != 0 ? 2 : 1;
+        __atomic_store_n(&can, known, __ATOMIC_RELAXED);
+    }
+    return known == 2;
+}
+
+KR_UTF8_CODE static inline KrBytes16 kr_utf8_pick(KrBytes16 table, KrBytes16 at) {
+    return (KrBytes16)__builtin_ia32_pshufb128((KrChars16)table, (KrChars16)at);
+}
+#endif
+
+KR_UTF8_CODE static inline KrBytes16 kr_utf8_load(const uint8_t* p) {
+    KrBytes16 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+/* Whether one of the bits is set that `bits` has in each byte. */
+KR_UTF8_CODE static inline bool kr_utf8_any(KrBytes16 v, uint64_t bits) {
+    uint64_t w[2];
+    memcpy(w, &v, sizeof(w));
+    return ((w[0] | w[1]) & bits) != 0;
+}
+
+/* Not 0 where a byte of `now` doesn't fit to the ones before it. `before` has the 16 bytes in front of `now`. */
+KR_UTF8_CODE static inline KrBytes16 kr_utf8_mistakes(KrBytes16 before, KrBytes16 now) {
+    enum {
+        CUT = 1,        /* a first byte, and no other one after it */
+        ALONE = 2,      /* an ASCII byte, and one of the others after it */
+        LONG_3 = 4,     /* E0 80..9F */
+        HIGH = 8,       /* F4 90..BF, F5..FF 90..BF */
+        SURROGATE = 16, /* ED A0..BF */
+        LONG_2 = 32,    /* C0, C1 */
+        LONG_4 = 64,    /* F0 80..8F, and F5..FF 80..8F */
+        TWICE = 128,    /* two of the others in a row, which is right for the third and fourth byte */
+        ANY = CUT | ALONE | TWICE,
+        OVER = ANY | HIGH | LONG_4
+    };
+    const KrBytes16 first_high = {ALONE, ALONE, ALONE, ALONE, ALONE, ALONE, ALONE, ALONE, TWICE, TWICE, TWICE, TWICE,
+                                  CUT | LONG_2, CUT, CUT | LONG_3 | SURROGATE, CUT | HIGH | LONG_4};
+    const KrBytes16 first_low = {ANY | LONG_2 | LONG_3 | LONG_4, ANY | LONG_2, ANY, ANY, ANY | HIGH, OVER, OVER, OVER,
+                                 OVER, OVER, OVER, OVER, OVER, OVER | SURROGATE, OVER, OVER};
+    const KrBytes16 second_high = {CUT, CUT, CUT, CUT, CUT, CUT, CUT, CUT, ALONE | TWICE | LONG_2 | LONG_3 | LONG_4,
+                                   ALONE | TWICE | LONG_2 | LONG_3 | HIGH, ALONE | TWICE | LONG_2 | SURROGATE | HIGH,
+                                   ALONE | TWICE | LONG_2 | SURROGATE | HIGH, CUT, CUT, CUT, CUT};
+    KrBytes16 one = __builtin_shufflevector(before, now, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30);
+    KrBytes16 two = __builtin_shufflevector(before, now, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29);
+    KrBytes16 three = __builtin_shufflevector(before, now, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28);
+    KrBytes16 found = kr_utf8_pick(first_high, one >> 4) & kr_utf8_pick(first_low, one & 15) & kr_utf8_pick(second_high, now >> 4);
+    KrBytes16 third_or_fourth = (KrBytes16)(two >= 0xE0) | (KrBytes16)(three >= 0xF0);
+    return found ^ (third_or_fourth & TWICE);
+}
+
+/* Goes on with the check at `i`, where a character starts, and gives the same as `kr_utf8_valid_up_to`. The whole text has at
+ * least 16 bytes. */
+KR_UTF8_CODE KR_NOINLINE static size_t kr_utf8_fast(const uint8_t* p, size_t i, size_t len) {
+    const uint64_t marks = UINT64_C(0x8080808080808080);
+    KrBytes16 before = {0};
+    for (; len - i >= 64; i += 64) {
+        KrBytes16 a = kr_utf8_load(p + i);
+        KrBytes16 b = kr_utf8_load(p + i + 16);
+        KrBytes16 c = kr_utf8_load(p + i + 32);
+        KrBytes16 d = kr_utf8_load(p + i + 48);
+        KrBytes16 found;
+        if (kr_utf8_any(a | b | c | d, marks)) {
+            found = kr_utf8_mistakes(before, a) | kr_utf8_mistakes(a, b) | kr_utf8_mistakes(b, c) | kr_utf8_mistakes(c, d);
+        } else {
+            /* Only ASCII, so the one possible mistake is a character in front of it that was cut off. */
+            const KrBytes16 most = {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xEF, 0xDF, 0xBF};
+            found = (KrBytes16)(before > most);
+        }
+        if (kr_utf8_any(found, UINT64_MAX)) goto back;
+        before = d;
+    }
+    for (; len - i >= 16; i += 16) {
+        KrBytes16 now = kr_utf8_load(p + i);
+        if (kr_utf8_any(kr_utf8_mistakes(before, now), UINT64_MAX)) goto back;
+        before = now;
+    }
+    /* The last 16 bytes of the text, moved so that they begin at `i`, with zeros after the end. The zeros show a last character
+     * that was cut off. A copy of less than 16 bytes would take longer than all of this. */
+    static const uint8_t places[32] = {0,   1,   2,   3,   4,   5,   6,   7,   8,   9,   10,  11,  12,  13,  14,  15,
+                                       255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
+    KrBytes16 last = kr_utf8_pick(kr_utf8_load(p + len - 16), kr_utf8_load(places + 16 - (len - i)));
+    if (!kr_utf8_any(kr_utf8_mistakes(before, last), UINT64_MAX)) return len;
+back:
+    /* The mistake is in the next 64 bytes, or in a last character in front of them that goes on there. */
+    for (size_t k = 1; k <= 3 && k <= i && p[i - k] >= 0x80u; k++) {
+        if (p[i - k] >= 0xC0u) {
+            i -= k;
+            break;
+        }
+    }
+    while (i < len) {
+        size_t size = p[i] < 0x80u ? 1 : kr_utf8_size(p, i, len);
+        if (size == 0) break;
+        i += size;
+    }
+    return i;
+}
+#endif
+
 /* The offset of the first byte that is not part of valid UTF-8, or `len`. */
 KR_UNUSED static size_t kr_utf8_valid_up_to(const uint8_t* p, size_t len) {
     const uint64_t marks = UINT64_C(0x8080808080808080);
@@ -1762,30 +1973,16 @@ KR_UNUSED static size_t kr_utf8_valid_up_to(const uint8_t* p, size_t len) {
         if (b >= 0xC2u && b <= 0xDFu) {
             if (len - i < 2 || (p[i + 1] & 0xC0u) != 0x80u) return i;
             i += 2;
-            continue;
-        }
-        /* The second byte has a smaller range after some first bytes. That rules
-         * out codes that are too long, surrogates, and codes above 10FFFF. */
-        size_t extra;
-        uint8_t low = 0x80u;
-        uint8_t high = 0xBFu;
-        if (b >= 0xE0u && b <= 0xEFu) {
-            extra = 2;
-            if (b == 0xE0u) low = 0xA0u;
-            if (b == 0xEDu) high = 0x9Fu;
-        } else if (b >= 0xF0u && b <= 0xF4u) {
-            extra = 3;
-            if (b == 0xF0u) low = 0x90u;
-            if (b == 0xF4u) high = 0x8Fu;
         } else {
-            return i;
+            size_t size = kr_utf8_size(p, i, len);
+            if (size == 0) return i;
+            i += size;
         }
-        if (len - i <= extra) return i;
-        if (p[i + 1] < low || p[i + 1] > high) return i;
-        for (size_t k = 2; k <= extra; k++) {
-            if ((p[i + k] & 0xC0u) != 0x80u) return i;
-        }
-        i += extra + 1u;
+#if defined(KR_UTF8_FAST)
+        /* For a single umlaut in a short text, the loop here is faster. So the other way needs two such characters in a row, or
+         * a longer text. It does all of the rest, so that this function doesn't have to keep anything for later. */
+        if (len >= 16 && len - i >= 8 && (p[i] >= 0x80u || len - i >= 128) && kr_utf8_can()) return kr_utf8_fast(p, i, len);
+#endif
     }
     return len;
 }
@@ -2469,36 +2666,174 @@ KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) {
 /* ---- Printing ----
  *
  * A line goes out in one piece, also if other threads print at the same time. So a thread keeps the values of a line until
- * it is complete. If it gets too long for that, the thread holds the output until the end of the line. All values are ready
- * before the first one is printed, so there is only one such line at a time. */
+ * it is complete, and then hands it to the system with one call. The C library isn't asked to do that: on macOS it sends a
+ * text line by line, and it loses something if a signal comes or if the file never waits. All values are ready before the
+ * first one is printed, so a thread has only one such line at a time, and a long text can stay where it is. A line of more
+ * than KR_LINE_MOST bytes can need several calls. Then the thread holds the output from the first one to the last. */
+
+#define KR_OUT_MOST ((size_t)1 << 30) /* macOS refuses more than 2 GB at once */
+#define KR_LINE_MOST 65536u
+#define KR_LINE_TEXTS 4 /* so many long texts can stay where they are */
+
+/* Hands all parts to the system, together if it takes them all, and changes `parts` for that. Returns 0 or why it can't.
+ * The file can be one that never waits, such as a pipe that another program has set up like that. Then this waits. */
+KR_UNUSED KR_NOINLINE KR_COMPACT static int kr_out_all(int fd, struct iovec* parts, int count) {
+    for (;;) {
+        while (count > 0 && parts->iov_len == 0) {
+            parts++;
+            count--;
+        }
+        if (count == 0) return 0;
+        size_t all = 0;
+        for (int i = 0; i < count; i++) all += parts[i].iov_len;
+        size_t first = parts->iov_len < KR_OUT_MOST ? parts->iov_len : KR_OUT_MOST;
+        bool one = count == 1 || all > KR_OUT_MOST;
+        ssize_t n = one ? write(fd, parts->iov_base, first) : writev(fd, parts, count);
+        if (KR_LIKELY(n == (ssize_t)all)) return 0;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd room = {fd, POLLOUT, 0};
+            /* A few files can't be asked. */
+            struct timespec moment = {0, 1000000};
+            if (poll(&room, 1, -1) > 0 && (room.revents & POLLNVAL) != 0) nanosleep(&moment, NULL);
+        } else if (n < 0 && errno != EINTR) {
+            return errno;
+        } else if (n == 0) {
+            return EIO; /* no system does this, but it would never end */
+        }
+        for (size_t done = n > 0 ? (size_t)n : 0; done > 0;) {
+            size_t part = done < parts->iov_len ? done : parts->iov_len;
+            parts->iov_base = (uint8_t*)parts->iov_base + part;
+            parts->iov_len -= part;
+            done -= part;
+            if (parts->iov_len == 0) {
+                parts++;
+                count--;
+            }
+        }
+    }
+}
+
+/* Whether nobody can read what this output gets: the other end of the pipe is closed, the window of the terminal is gone,
+ * or the program never had an output. Then the program goes on. */
+KR_UNUSED KR_NOINLINE KR_COLD static bool kr_out_is_gone(int fd, int err) {
+    struct stat file;
+    if (err == EIO) return fstat(fd, &file) == 0 && S_ISCHR(file.st_mode);
+    return err == EPIPE || err == ECONNRESET || err == EBADF;
+}
+
+/* Such as a disk that is full. */
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_out_failed(int err) {
+    char why[128] = "";
+    char message[192];
+#if defined(__GLIBC__) && defined(__USE_GNU)
+    snprintf(message, sizeof(message), "can't write the output: %s", strerror_r(err, why, sizeof(why)));
+#else
+    if (strerror_r(err, why, sizeof(why)) != 0) snprintf(why, sizeof(why), "error %d", err);
+    snprintf(message, sizeof(message), "can't write the output: %s", why);
+#endif
+    kr_panic(message);
+}
+
 typedef struct {
-    size_t len;
-    bool holds;
+    size_t len;    /* of what is in `text`, or in `more` */
+    size_t from;   /* what comes before this is in `parts` */
+    uint8_t* more; /* NULL, or room for KR_LINE_MOST bytes, if `text` is too small. It is freed at the end of the line. */
+    int count;
+    bool holds;    /* a part of the line is out, so the thread holds the output until the end of the line */
+    struct iovec parts[2 * KR_LINE_TEXTS + 2];
     uint8_t text[512];
 } KrLine;
 
 static _Thread_local KrLine kr_line;
 
-/* Adds a value to the line, and `after`: a space, or the end of the line. */
+/* Prints these parts of a line. Returns 0 or why it can't. Then the thread doesn't hold the output anymore. */
+KR_UNUSED KR_NOINLINE static int kr_line_out(struct iovec* parts, int count, bool ends) {
+    KrLine* line = &kr_line;
+    if (!line->holds) {
+        kr_writers_lock(stdout);
+    }
+    if (KR_C_PRINTED) fflush(stdout);
+    int fd = KR_STDOUT_FD, err = 0;
+    if (fd >= 0) {
+        err = kr_out_all(fd, parts, count);
+    } else { /* C code has made `stdout` something else, such as a text in memory */
+        for (int i = 0; i < count; i++) fwrite(parts[i].iov_base, 1, parts[i].iov_len, stdout);
+    }
+    if (KR_UNLIKELY(err != 0) && kr_out_is_gone(fd, err)) err = 0;
+    line->holds = !ends && err == 0;
+    if (!line->holds) funlockfile(stdout);
+    return err;
+}
+
+/* What is in the buffer since the last long text becomes one of the parts. */
+KR_UNUSED static inline void kr_line_part(KrLine* line) {
+    uint8_t* buffer = line->more != NULL ? line->more : line->text;
+    line->parts[line->count++] = (struct iovec){buffer + line->from, line->len - line->from};
+    line->from = line->len;
+}
+
+KR_UNUSED KR_NOINLINE static void kr_line_send(KrLine* line, bool ends) {
+    kr_line_part(line);
+    int err = kr_line_out(line->parts, line->count, ends);
+    line->len = line->from = 0;
+    line->count = 0;
+    if (KR_UNLIKELY(line->more != NULL) && (ends || err != 0)) {
+        free(line->more);
+        line->more = NULL;
+    }
+    if (KR_UNLIKELY(err != 0)) kr_out_failed(err);
+}
+
+/* Makes room for `len` bytes and one more. Returns true if the text stays where it is and only got a place in the line. */
+KR_UNUSED KR_NOINLINE KR_COMPACT static bool kr_line_long(KrLine* line, const uint8_t* text, size_t len) {
+    for (;;) {
+        size_t room = (line->more != NULL ? KR_LINE_MOST : sizeof(line->text)) - line->len;
+        if (len < room) return false;
+        if (len >= KR_FMT_MOST && room > 0 && line->count < 2 * KR_LINE_TEXTS) {
+            kr_line_part(line);
+            line->parts[line->count++] = (struct iovec){(uint8_t*)(uintptr_t)text, len};
+            return true;
+        }
+        uint8_t* more = line->more == NULL ? (uint8_t*)malloc(KR_LINE_MOST) : NULL;
+        if (more != NULL) {
+            kr_line_part(line);
+            line->more = more;
+            line->len = line->from = 0;
+        } else {
+            kr_line_send(line, false);
+        }
+    }
+}
+
+/* Adds a value to the line, and `after`: a space, or the end of the line. A text of KR_FMT_MOST bytes or more has to stay
+ * where it is until the end of the line. */
 KR_UNUSED KR_NOINLINE static void kr_print_text(const uint8_t* text, size_t len, char after) {
     KrLine* line = &kr_line;
-    if (KR_UNLIKELY(len >= sizeof(line->text) - line->len)) {
-        if (!line->holds) flockfile(stdout);
-        line->holds = true;
-        if (line->len > 0) fwrite(line->text, 1, line->len, stdout);
-        fwrite(text, 1, len, stdout);
-        line->len = len = 0;
+    uint8_t* buffer = line->text;
+    if (KR_UNLIKELY(line->more != NULL || len >= sizeof(line->text) - line->len)) {
+        if (kr_line_long(line, text, len)) len = 0;
+        if (line->more != NULL) buffer = line->more;
     }
-    if (len > 0) memcpy(line->text + line->len, text, len);
+    if (len > 0) memcpy(buffer + line->len, text, len);
     line->len += len;
-    line->text[line->len++] = (uint8_t)after;
-    if (after != '\n') return;
-    fwrite(line->text, 1, line->len, stdout);
-    line->len = 0;
-    if (KR_UNLIKELY(line->holds)) {
-        line->holds = false;
-        funlockfile(stdout);
+    buffer[line->len++] = (uint8_t)after;
+    if (after == '\n') kr_line_send(line, true);
+}
+
+/* Writes a line to the error output, in one piece too. The others wait until all of it is written, as for the message of a
+ * crash. If it fails, nobody could read a message about that. */
+KR_UNUSED KR_NOINLINE static void kr_print_error(KrStrView text) {
+    uint8_t line[512];
+    struct iovec parts[2] = {{(uint8_t*)(uintptr_t)text.ptr, text.len}, {line, 1}};
+    bool is_short = text.len < sizeof(line); /* then one part is faster for the system than two */
+    if (is_short) {
+        if (text.len > 0) memcpy(line, text.ptr, text.len);
+        parts[0] = (struct iovec){line, text.len + 1u};
     }
+    line[is_short ? text.len : 0] = '\n';
+    kr_writers_lock(stderr);
+    (void)kr_out_all(STDERR_FILENO, parts, is_short ? 1 : 2);
+    funlockfile(stderr);
 }
 
 KR_UNUSED static void kr_print_u64(uint64_t v, char after) {
@@ -2589,6 +2924,9 @@ pub static KRAKEN_FS_H: &str = include_str!("runtime/fs.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_OS_H: &str = include_str!("runtime/os.h");
 
+/// `os.output()` and `os.errors()`. Goes after `KRAKEN_SYNC_H`, if the program has that.
+pub static KRAKEN_WRITER_H: &str = include_str!("runtime/writer.h");
+
 /// `std/time`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_CLOCK_H: &str = include_str!("runtime/clock.h");
@@ -2643,6 +2981,7 @@ mod std_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limit::InTime;
     use std::fs;
     use std::hash::{DefaultHasher, Hasher};
     use std::os::unix::process::ExitStatusExt;
@@ -2673,6 +3012,7 @@ mod tests {
                 ("sys.h", KRAKEN_SYS_H),
                 ("fs.h", KRAKEN_FS_H),
                 ("os.h", KRAKEN_OS_H),
+                ("writer.h", KRAKEN_WRITER_H),
                 ("clock.h", KRAKEN_CLOCK_H),
                 ("exec.h", KRAKEN_EXEC_H),
                 ("sync.h", KRAKEN_SYNC_H),
@@ -2699,7 +3039,7 @@ mod tests {
                 .arg(&c_path)
                 .args(flags) // on Linux, a library has to come after what needs it
                 .arg("-lm")
-                .output()
+                .output_in_time()
                 .expect("clang failed to start");
             assert!(
                 out.status.success(),
@@ -2721,11 +3061,11 @@ mod tests {
     pub(super) fn thread_sanitizer(dir: &TempDir) -> Option<&'static [&'static str]> {
         let threads: &[&str] = &["-O1", "-g", "-fsanitize=thread"];
         let empty = dir.build("empty", "int main(void) { return 0; }\n", threads);
-        Command::new(&empty).output().unwrap().status.success().then_some(threads)
+        Command::new(&empty).output_in_time().unwrap().status.success().then_some(threads)
     }
 
     pub(super) fn run(bin: &PathBuf, args: &[&str]) -> String {
-        let out = Command::new(bin).args(args).output().unwrap();
+        let out = Command::new(bin).args(args).output_in_time().unwrap();
         assert!(
             out.status.success(),
             "{} {args:?} failed:\n{}",
@@ -2749,7 +3089,7 @@ mod tests {
 
     /// The largest stack in KB, up to `wanted`, that this system lets a program ask for.
     fn largest_stack(wanted: u32) -> u32 {
-        let out = Command::new("/bin/sh").args(["-c", "ulimit -H -s"]).output().unwrap();
+        let out = Command::new("/bin/sh").args(["-c", "ulimit -H -s"]).output_in_time().unwrap();
         // It is a number or `unlimited`.
         let most = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(wanted);
         if most < wanted {
@@ -2765,7 +3105,7 @@ mod tests {
             .args(["-c", &format!("ulimit -s {stack_kb} && exec \"$0\" \"$@\"")])
             .arg(bin)
             .args(args)
-            .output()
+            .output_in_time()
             .unwrap();
         (out.status.signal(), String::from_utf8_lossy(&out.stderr).into_owned())
     }
@@ -2933,7 +3273,7 @@ fn main() {
         fs::write(dir.0.join("cut_off.txt"), &"caf\u{e9}".as_bytes()[..4]).unwrap();
         for (name, flags) in [("read_fast", &["-O3"][..]), ("read_checked", SANITIZE)] {
             let bin = dir.build(name, &source, flags);
-            let out = Command::new(&bin).current_dir(&dir.0).output().unwrap();
+            let out = Command::new(&bin).current_dir(&dir.0).output_in_time().unwrap();
             assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{name}");
             assert_eq!(
                 String::from_utf8(out.stdout).unwrap(),
@@ -3000,6 +3340,24 @@ fn main() {
             assert_eq!(run(bin, &["vectors"]), expected);
             assert_ne!(run(bin, &["key"]), run(bin, &["key"]), "two runs used the same keys");
             run(bin, &["attack"]);
+        }
+    }
+
+    #[test]
+    fn a_line_is_one_write_and_nothing_of_it_is_lost() {
+        let dir = TempDir::new("print");
+        for (name, flags) in [("print_fast", &["-O3"][..]), ("print_checked", SANITIZE)] {
+            let bin = dir.build(name, include_str!("../scripts/runtime/print_test.c"), flags);
+            std::thread::scope(|s| {
+                for mode in ["one", "waits", "signals", "ends"] {
+                    let bin = &bin;
+                    s.spawn(move || run(bin, &[mode]));
+                }
+            });
+            let out = Command::new(&bin).arg("full").arg(dir.0.join("full.txt")).output_in_time().unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{name}");
+            assert_eq!(error, "kraken panic: can't write the output: File too large\n", "{name}");
         }
     }
 

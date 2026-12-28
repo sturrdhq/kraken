@@ -292,10 +292,12 @@ fn main() {
     }
     print(bad(1), slow(1))
 }
+//> first 1 [a long enough name: half of a long enough name 20, 
 //> false
 //> false
 //> false
 //> false
+//> {"key": 
 //> false
 //> a long enough name: half of a long enough name 100 a text of its own 100
 

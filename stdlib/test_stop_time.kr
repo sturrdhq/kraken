@@ -1,0 +1,67 @@
+import "std/clock"
+import "std/exec"
+import "std/net"
+import "std/os"
+import "std/sync"
+
+fn since(start: int) -> int { return (clock.monotonic_ns() - start) / 1000000 }
+
+/// Waits like a task that has to wait long for its turn, and says how long the stop is ago then.
+fn hears_late(ms: int) -> int? {
+    sync.sleep_ms(ms)
+    return net.stopping_ms()
+}
+
+fn ask(_n: int) -> int? { return net.stopping_ms() }
+
+fn signal() fails str {
+    let out = try exec.run("/bin/kill", &["-TERM", &f"{os.pid()}"], 10000)
+    if out.code != 0 { fail f"kill: {out.stderr}" }
+    let start = clock.monotonic_ns()
+    while !net.stopping() {
+        if since(start) > 10000 { fail "the signal didn't arrive" }
+        sync.sleep_ms(1)
+    }
+}
+
+fn check() fails str {
+    print("not yet:", net.stopping_ms())
+    try net.stop_on_signals()
+    print("still not:", net.stopping_ms())
+
+    let before = clock.monotonic_ns()
+    try signal()
+    let first = net.stopping_ms() else { fail "stopping, but without a time" }
+    print("after the signal:", 0 <= first && first <= since(before))
+
+    // Another request changes nothing.
+    sync.sleep_ms(30)
+    try net.stop()
+    let second = net.stopping_ms() else { fail "no time" }
+    print("the first one counts:", second >= first + 30)
+
+    let mut tasks: [sync.Task[int?]] = []
+    for ms in [0, 20, 40] { tasks.push(sync.spawn(|| hears_late(ms))) }
+    for found in sync.wait_each(tasks) {
+        let ms = found else { fail "no time in a task" }
+        print("in a task:", ms >= second && ms <= since(before))
+    }
+    let caught = sync.catch_panic(ask, 0) else { fail "a panic" }
+    print("inside of catch_panic:", caught.is_some())
+}
+
+fn main() {
+    check() else err {
+        print("failed:", err)
+        return
+    }
+}
+
+//> not yet: none
+//> still not: none
+//> after the signal: true
+//> the first one counts: true
+//> in a task: true
+//> in a task: true
+//> in a task: true
+//> inside of catch_panic: true

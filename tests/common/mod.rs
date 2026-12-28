@@ -3,12 +3,16 @@
 // Not every test needs all of it.
 #![allow(dead_code)]
 
+pub mod limit;
+
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+
+use limit::InTime;
 
 /// A program in a file of its own.
 pub struct Source(pub PathBuf);
@@ -25,7 +29,7 @@ impl Source {
 
     pub fn kraken(&self, args: &[&str]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_kraken"));
-        command.current_dir(&self.0).args(args).arg("main.kr").output().expect("run kraken")
+        command.current_dir(&self.0).args(args).arg("main.kr").output_in_time().expect("run kraken")
     }
 }
 
@@ -117,9 +121,9 @@ pub fn blocks_left(code: &str) -> (String, i64) {
         "-fno-sanitize-recover=all",
     ]);
     clang.args(["-DKR_PLAIN_MALLOC", "-include"]).arg(at("count.h")).arg(at("main.c"));
-    let built = clang.arg("-o").arg(at("main")).args(["-lm", "-pthread"]).output().expect("clang");
+    let built = clang.arg("-o").arg(at("main")).args(["-lm", "-pthread"]).output_in_time().expect("clang");
     assert!(built.status.success(), "{}", text(&built.stderr));
-    let ran = Command::new(at("main")).env("ASAN_OPTIONS", "detect_leaks=0").output().expect("the program");
+    let ran = Command::new(at("main")).env("ASAN_OPTIONS", "detect_leaks=0").output_in_time().expect("the program");
     let said = text(&ran.stderr);
     let blocks = said.lines().last().and_then(|line| line.parse().ok());
     (text(&ran.stdout), blocks.unwrap_or_else(|| panic!("no number of blocks:\n{said}")))

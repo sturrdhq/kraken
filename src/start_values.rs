@@ -77,12 +77,18 @@ pub fn written_before_read(f: &IrFunction, blocks: &HashSet<BlockId>, wanted: &H
 /// The locals that get their value in a block that leaves the function, and that only the rest of this block reads: what a
 /// call gives, a text that starts empty, and the result of a function that can fail. They can be declared at this place.
 /// At the start of the function, clang would write zeros into them each time, also if this block never runs.
-pub fn declared_later(f: &IrFunction, blocks: &HashSet<BlockId>) -> HashSet<LocalId> {
+///
+/// The structs `from_c` are results too large for registers. Then it doesn't matter where the block goes: C writes such a
+/// result right into a variable that is declared there, and otherwise clang copies it once more.
+pub fn declared_later(f: &IrFunction, blocks: &HashSet<BlockId>, from_c: &HashSet<LocalId>) -> HashSet<LocalId> {
     let runs = |id: BlockId| id == 0 || blocks.contains(&id);
     let mut found: HashMap<LocalId, (BlockId, usize)> = HashMap::new();
-    for block in f.blocks.iter().filter(|block| runs(block.id) && matches!(block.term, IrTerm::Return(_))) {
+    for block in f.blocks.iter().filter(|block| runs(block.id)) {
+        let leaves = matches!(block.term, IrTerm::Return(_));
         for (at, inst) in block.insts.iter().enumerate() {
             let dst = match inst {
+                IrInst::Call { dst: Some(dst), .. } if from_c.contains(dst) => dst,
+                _ if !leaves => continue,
                 IrInst::Call { dst: Some(dst), callee, .. } if !matches!(callee, IrCallee::Text(_)) => dst,
                 IrInst::Format { dst, parts } if parts.is_empty() => dst,
                 IrInst::MakeOk { dst, .. } | IrInst::MakeErr { dst, .. } => dst,
@@ -147,6 +153,7 @@ mod tests {
             closure: None,
             starts: None,
             with_next: false,
+            declared_at: None,
         }
     }
 
@@ -203,9 +210,27 @@ mod tests {
         ]));
     }
 
+    /// Local 0 is a struct that C gives.
+    #[test]
+    fn a_struct_from_c_is_declared_at_the_call() {
+        let is_later =
+            |blocks| declared_later(&function(blocks), &HashSet::from([0, 1, 2, 3]), &HashSet::from([0])).contains(&0);
+        let call = || {
+            let callee = IrCallee::Function("g".to_string());
+            IrInst::Call { dst: Some(0), callee, args: Vec::new(), at: Span::default() }
+        };
+        let read = || IrInst::CopyLocal { dst: 2, src: 0 };
+        let out = || (vec![], IrTerm::Return(None));
+        assert!(is_later(vec![(vec![call(), read(), read()], IrTerm::Jump(1)), out()]), "read in the same block");
+        assert!(!is_later(vec![(vec![call()], IrTerm::Jump(1)), (vec![read()], IrTerm::Return(None))]), "in the next");
+        assert!(!is_later(vec![(vec![read(), call()], IrTerm::Jump(0))]), "in the next round");
+        assert!(!is_later(vec![(vec![call(), read(), call()], IrTerm::Jump(1)), out()]), "two calls");
+    }
+
     #[test]
     fn a_value_for_the_way_out_is_declared_there() {
-        let is_later = |blocks| declared_later(&function(blocks), &HashSet::from([0, 1, 2, 3])).contains(&0);
+        let is_later =
+            |blocks| declared_later(&function(blocks), &HashSet::from([0, 1, 2, 3]), &HashSet::new()).contains(&0);
         let callee = || IrCallee::Function("g".to_string());
         let call = || IrInst::Call { dst: Some(0), callee: callee(), args: Vec::new(), at: Span::default() };
         let fail = || IrInst::MakeErr { dst: 0, err: 2, res_ty: Type::Void };

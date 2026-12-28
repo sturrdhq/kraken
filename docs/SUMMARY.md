@@ -6,7 +6,7 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 
 - [Getting Started](getting-started.md) — install Kraken and run a first program.
 - [Tour](tour.md) — the whole language in a few minutes.
-- [Cheat Sheet](cheat-sheet.md) — the language on one page.
+- [Cheat Sheet](cheat-sheet.md) — the language on one page, and what is different from Rust and Go.
 - [For Rust, Go and C++ Developers](for-rust-go-cpp-devs.md) — what is the same and what is different.
 
 ## Learn the language
@@ -136,10 +136,10 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 
 ## System
 
-- [c](std-c.md) — text and bytes for C.
+- [c](std-c.md) — text, bytes and structs for C.
 - [clock](std-clock.md) — time.
 - [exec](std-exec.md) — running other programs.
-- [os](std-os.md) — arguments, environment and input.
+- [os](std-os.md) — arguments, environment, input and fast output.
 - [sync](std-sync.md) — tasks, channels and locks.
 
 ## Storage and security
