@@ -29,6 +29,7 @@ Everything in `std/c`:
 | [`text`](#text-1) | Returns `s` with the zero byte after it that ends every text in C. |
 | [`read_text`](#read_text) | Copies a text that C made. |
 | [`read_bytes`](#read_bytes) | Copies `len` bytes that start at `p`. |
+| [`read`](#read) | Copies the value that `p` points to, such as a struct of C or a number. |
 
 ## Functions
 
@@ -56,3 +57,11 @@ fn read_bytes(p: *u8, len: usize) -> [u8]
 ```
 
 Copies `len` bytes that start at `p`.
+
+### read
+
+```api
+fn read[T](p: *T) -> T
+```
+
+Copies the value that `p` points to, such as a struct of C or a number.

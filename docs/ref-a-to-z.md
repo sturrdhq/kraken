@@ -569,6 +569,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Random.shuffled`](std-random.md#randomshuffled) | `std/random` · Gives a list back in a random order: `let cards = dice.shuffled([1, 2, 3])`. |
 | [`Random.with_seed`](std-random.md#randomwith_seed) | `std/random` · Two with the same seed give the same numbers, on every computer. |
 | [`random_bytes`](std-os.md#random_bytes) | `std/os` · Returns `len` cryptographically secure random bytes from the operating system. |
+| [`read`](std-c.md#read) | `std/c` · Copies the value that `p` points to, such as a struct of C or a number. |
 | [`read_bytes`](std-c.md#read_bytes) | `std/c` · Copies `len` bytes that start at `p`. |
 | [`read_bytes`](std-fs.md#read_bytes) | `std/fs` · Reads an entire file as raw bytes, with the same limits as `read_file`. |
 | [`read_file`](ref-built-in-functions.md#read_file) | The text in a file. |
