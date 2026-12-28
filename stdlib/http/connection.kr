@@ -295,23 +295,21 @@ struct Leaver {
 
     /// Sends the start of the response and calls `run`, or says that there is no room.
     fn start(self, run: &fn(Connection)) {
+        let conn = self.connection() else { return }
+        run(conn)
+    }
+
+    /// Returns `none` if there is no room, or if the visitor has left. The rest of the request and of this is freed
+    /// here, because `run` can go on for days.
+    fn connection(self) -> Connection? {
         let mut stream = self.stream
         let place = take_place(self.waiting, self.config.max_taken_connections) else {
             refuse(stream, &self.config)
-            return
+            return none
         }
-        stream.write_all(&self.start, self.config.write_timeout_ms) else _ { return }
-        run(connection_of(stream, self.reader, place))
+        stream.write_all(&self.start, self.config.write_timeout_ms) else _ { return none }
+        return Connection.with_place(stream, self.reader.rest(), place)
     }
-}
-
-/// The reader is freed here, because the function that gets the connection can run for days.
-fn connection_of(
-    stream: net.TcpStream,
-    reader: RequestReader,
-    place: Shared[TakenPlace],
-) -> Connection {
-    return Connection.with_place(stream, reader.rest(), place)
 }
 
 /// Returns `response` with `leaving` in it, or what the visitor gets if the connection can't change to what it wants.

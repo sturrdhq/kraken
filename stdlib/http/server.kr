@@ -30,8 +30,9 @@ pub struct ServerConfig {
     // How many requests can come over one connection. 0 is for any number.
     pub max_requests_per_conn: int
     // How many connections can be taken over at once, see `Response.take_over` and `stream`. The next visitor gets a
-    // 503. 0 is for none. The ones that wait without a task count too. Each one with a task also counts for the limit of
-    // tasks, which is 16384 on many Linux computers. If they took all of them, nobody would get a normal page.
+    // 503, and that connection ends. 0 is for none. The ones that wait without a task count too. Each one with a task
+    // also counts for the limit of tasks, which is 16384 on many Linux computers. If they took all of them, nobody
+    // would get a normal page.
     pub max_taken_connections: int
     // Whether the server stops cleanly after Ctrl+C, and when the system asks the program to end.
     pub handle_signals: bool
