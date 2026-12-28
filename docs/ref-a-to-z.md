@@ -128,7 +128,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Connection.park_with`](std-http.md#connectionpark_with) | `std/http` · Lets the connection wait without a task until there is something to read. |
 | [`Connection.park_writing_with`](std-http.md#connectionpark_writing_with) | `std/http` · Lets the connection wait without a task until there is room to write. |
 | [`Connection.peer_ip`](std-http.md#connectionpeer_ip) | `std/http` · The address of the other side, such as `127.0.0.1`. |
-| [`Connection.peer_port`](std-http.md#connectionpeer_port) | `std/http` · . |
+| [`Connection.peer_port`](std-http.md#connectionpeer_port) | `std/http` · The port of the other side. |
 | [`Connection.read`](std-http.md#connectionread) | `std/http` · Adds the next bytes to the end of `buf`, at most `max`, and returns how many. |
 | [`Connection.shutdown_write`](std-http.md#connectionshutdown_write) | `std/http` · Says that no more will be written. |
 | [`Connection.wait`](std-http.md#connectionwait) | `std/http` · Waits up to `timeout_ms` (negative for no limit) until there is something to read, and returns why it ended. |
