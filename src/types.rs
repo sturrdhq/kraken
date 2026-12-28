@@ -1637,6 +1637,8 @@ pub struct TypeRegistry {
     pub text_copies: HashMap<String, HashSet<Span>>,
     /// Every `p.a` that moves the field out of `p`, by function and place.
     pub moved_fields: HashMap<String, HashSet<Span>>,
+    /// Every `word` in `m.get_or_insert(word, 0)` that nothing reads after that, by function and place.
+    pub last_texts: HashMap<String, HashSet<Span>>,
     /// The program with every version written out, if it has anything generic.
     pub expanded: Option<Program>,
     /// The fields and methods without `pub`, `User.id` and `User.rename()`, with the places of their names.

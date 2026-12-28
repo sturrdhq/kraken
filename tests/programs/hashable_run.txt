@@ -365,3 +365,136 @@ fn main() {
     print(done + stopped, done > 0, stopped > 80)
 }
 //> 150 true true
+
+=== a_set_keeps_the_value_that_was_there_first
+import { Set } from "std/collections"
+import { Equatable, Hashable } from "std/traits"
+
+struct User {
+    id: int
+    name: str
+}
+
+impl Hashable for User {
+    fn key(&self) -> int { return self.id }
+}
+
+impl Equatable for User {
+    fn equals(&self, other: &User) -> bool { return self.id == other.id }
+}
+
+fn user(id: int, name: &str) -> User { return User(id: id, name: name) }
+
+/// The names, in the order of the ids.
+fn names(set: &Set[User]) -> str {
+    let mut out: [str] = []
+    for id in 0..10 {
+        for one in set.iter() {
+            if one.id == id { out.push(f"{id} {one.name}") }
+        }
+    }
+    return out.join(", ")
+}
+
+fn main() {
+    let mut set: Set[User] = Set.new()
+    print(set.insert(user(1, "old")), set.insert(user(1, "new")), set.len(), names(&set))
+    print(names(&Set.of(&[user(1, "first"), user(1, "second"), user(1, "third")])))
+
+    let a = Set.of(&[user(1, "a"), user(2, "a")])
+    let same = Set.of(&[user(2, "b"), user(3, "b")])
+    let larger = Set.of(&[user(2, "c"), user(3, "c"), user(4, "c")])
+    print(names(&a.union(&same)), "|", names(&a.union(&larger)), "|", names(&larger.union(&a)))
+    print(names(&a.intersection(&same)), "|", names(&a.intersection(&larger)), "|", names(&larger.intersection(&a)))
+    print(names(&a.difference(&same)), "|", names(&larger.difference(&a)))
+    print(a.contains(&user(2, "other")), a == Set.of(&[user(2, "x"), user(1, "y")]))
+
+    print(set.remove(&user(1, "other")), set.insert(user(1, "new")), names(&set))
+
+    // The key of a map is the newest one, except in `get_or_insert`.
+    let mut ages: [User: int] = [user(1, "old"): 1]
+    ages[user(1, "new")] = 2
+    *ages.get_or_insert(user(1, "newest"), 0) += 1
+    for one, age in &ages { print(one.name, age) }
+}
+//> true false 1 1 old
+//> 1 first
+//> 1 a, 2 a, 3 b | 1 a, 2 a, 3 c, 4 c | 1 a, 2 c, 3 c, 4 c
+//> 2 a | 2 a | 2 c
+//> 1 a | 3 c, 4 c
+//> true true
+//> true true 1 new
+//> new 3
+
+=== a_text_that_nothing_reads_later_goes_into_the_map
+struct Row { name: str, n: int }
+
+fn count(words: &[str]) -> [str: int] {
+    let mut out: [str: int] = [:]
+    for word in words {
+        let low = word.to_lower()
+        *out.get_or_insert(low, 0) += 1
+    }
+    return out
+}
+
+fn put(m: &mut [str: usize], name: str) -> usize {
+    let before = m.len()
+    m.get_or_insert(name, 0)
+    return m.len() - before
+}
+
+fn main() {
+    let counts = count(&["A long word that is on the heap", "a LONG word that is on the heap", "b"])
+    print(counts["a long word that is on the heap"], counts["b"], counts.len())
+
+    let mut m: [str: usize] = [:]
+    print(put(&mut m, f"{"first"} text that is long enough for the heap"), put(&mut m, f"{"first"} text that is long enough for the heap"))
+
+    // Read later: in the value, in the next statement, through a pointer.
+    let a = f"{"a"} text that is long enough for the heap"
+    m.get_or_insert(a, a.len())
+    let b = f"{"b"} text that is long enough for the heap"
+    m.get_or_insert(b, 1)
+    print(b)
+    let c = f"{"c"} text that is long enough for the heap"
+    let view: &str = &c
+    m.get_or_insert(c, 2)
+    print(view)
+
+    // A variable from outside the loop, which gets a new text each time, and one that doesn't.
+    let mut d = f"{"d"} text that is long enough for the heap"
+    let e = f"{"e"} text that is long enough for the heap"
+    for i in 0..3 {
+        m.get_or_insert(d, i)
+        d = f"{i} is a text that is long enough for the heap"
+        *m.get_or_insert(e, 0) += i
+    }
+
+    // Only on one way.
+    for i in 0..4 {
+        let f = f"{i % 2} is another text, long enough for the heap"
+        if i > 0 { m.get_or_insert(f, i) } else { print(f) }
+    }
+    let row = Row(name: f"{"r"} text that is long enough for the heap", n: 3)
+    m.get_or_insert(row.name, 7)
+    print(row.name, row.n)
+
+    // In a closure, which can run again.
+    let g = f"{"g"} text that is long enough for the heap"
+    let mut add = || { *m.get_or_insert(g, 0) += 1 }
+    add()
+    add()
+
+    let mut all: [str] = []
+    for name, n in &m { all.push(f"{name[..1]} {n}") }
+    all.sort()
+    print(all.join(", "))
+}
+//> 2 1 2
+//> 1 0
+//> b text that is long enough for the heap
+//> c text that is long enough for the heap
+//> 0 is another text, long enough for the heap
+//> r text that is long enough for the heap 3
+//> x
