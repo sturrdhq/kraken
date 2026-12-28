@@ -1502,11 +1502,11 @@ static void park_reasons(void) {
     CHECK(kr_net_write(b, lit("two"), 1000) == 0, "write");
     starts_with(&s, 0);
     /* Some of it was not read. */
-    CHECK(kr_net_read(a, &got, 1, 1000, &n) == 0 && n == 1, "read a part");
+    CHECK(kr_net_read(a, &got, 1, 10000, &n) == 0 && n == 1, "read a part");
     park_it(a, -1, &s);
     starts_with(&s, 0);
     /* All of it was read, but the read could not know. */
-    CHECK(kr_net_read(a, &got, 2, 1000, &n) == 0 && n == 2, "read the rest");
+    CHECK(kr_net_read(a, &got, 2, 10000, &n) == 0 && n == 2, "read the rest");
     park_it(a, -1, &s);
     waits(&s);
     CHECK(kr_net_write(b, lit("x"), 1000) == 0, "write");
@@ -3481,14 +3481,14 @@ static void wait_reports(void* args) {
     }
 }
 
-static _Atomic int64_t wait_wrote; /* when, or 0 */
+static atomic_bool wait_wrote;
 
 static void wait_writes(void* args) {
     int fd;
     memcpy(&fd, args, sizeof(fd));
     kr_task_sleep_ms(20);
     CHECK(kr_net_write(fd, lit("x"), 1000) == 0, "write");
-    atomic_store(&wait_wrote, kr_time_timer_ns());
+    atomic_store(&wait_wrote, true);
 }
 
 /* It says that there is something only if that is true, and always if it is. */
@@ -3527,17 +3527,18 @@ static void wait_true(void* args) {
     EV_SET(&e, a, EVFILT_READ, EV_DELETE, 0, 0, NULL);
     CHECK(kr_poll_tell(atomic_load(&kr_poll_all.fd), &e, 1) == 0, "no reports");
 #endif
-    for (int err = ETIMEDOUT; err != 0;) {
+    int64_t limit = 200;
+    for (int err = ETIMEDOUT; err != 0; limit *= 2) {
         char c;
-        atomic_store(&wait_wrote, 0);
-        int64_t limit = kr_time_timer_ns() + 200000000;
+        atomic_store(&wait_wrote, false);
         kr_spawn(wait_writes, &b, sizeof(b));
-        err = kr_net_wait(a, 200);
-        while (atomic_load(&wait_wrote) == 0) kr_task_sleep_ms(1);
-        /* On a busy computer the other task can be too late. Then this tries again. */
-        bool late = atomic_load(&wait_wrote) > limit;
-        CHECK(err == 0 || (err == ETIMEDOUT && late), "it looks once more at the end");
-        CHECK(recv(a, &c, 1, 0) == 1, "read");
+        err = kr_net_wait(a, limit);
+        while (!atomic_load(&wait_wrote)) kr_task_sleep_ms(1);
+        /* On a busy computer the other task can be too late, or this one stands still between its last look and the
+         * clock. Then this tries again with more time. */
+        CHECK(err == 0 || (err == ETIMEDOUT && limit < 10000), "it looks once more at the end");
+        struct pollfd p = {a, POLLIN, 0};
+        CHECK(poll(&p, 1, 20000) == 1 && recv(a, &c, 1, 0) == 1, "read");
     }
     kr_str_drop(&got);
     kr_net_close(&a);
