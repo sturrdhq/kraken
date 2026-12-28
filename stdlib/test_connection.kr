@@ -212,6 +212,49 @@ fn it_never_wakes_for_nothing() fails str {
     print(wrong, "wrong")
 }
 
+/// Who gets less than it asked for can think that nothing more is there. That is so for a message of any size, although a
+/// part of it has been read before the handler starts.
+fn less_means_that_nothing_is_left() fails str {
+    let back = sync.channel[Woken](1)
+    let block = [120u8; 90000]
+    let sizes: [usize] = [16383, 16384, 16385, 20000, 65536, 65550, 90000]
+    for size in sizes {
+        let mut ends = try connect("")
+        try ends.other.write_all(block[0..size], 5000)
+        // On macOS, the bytes can come in several parts.
+        sync.sleep_ms(20)
+        ends.conn.park_with(5000, back.sender.clone_handle(), give_back)
+        let mut woken = back.receiver.recv() else { fail str("nothing came back") }
+        let mut got: usize = 0
+        let mut asks_for: usize = 4096
+        while true {
+            let mut data: [u8] = []
+            let more = try woken.conn.read(&mut data, asks_for, 0)
+            got += more
+            if more < asks_for { break }
+            asks_for = 16384
+        }
+        print(size, got, woken.conn.wait(0))
+    }
+}
+
+/// The other side resets the connection after a full first read. The error isn't lost when the next one goes on.
+fn it_keeps_an_error_after_a_full_read() fails str {
+    let plain = try after_leaving(false)
+    let mut ends = try connect("")
+    try ends.other.write_all(&[120u8; 16384], 5000)
+    sync.sleep_ms(20)
+    let back = sync.channel[Woken](1)
+    ends.conn.park_with(5000, back.sender.clone_handle(), give_back)
+    let mut woken = back.receiver.recv() else { fail str("nothing came back") }
+    try woken.conn.write_str("never read", 5000)
+    try ends.other.wait(5000)
+    ends.other.close_now(0)
+    sync.sleep_ms(20)
+    print(next(&mut woken.conn, 4096).len(), next(&mut woken.conn, 16384).len())
+    print(plain == f"{next(&mut woken.conn, 100)}, {next(&mut woken.conn, 100)}")
+}
+
 /// Another handle reads at the same time. Whoever reads first gets the bytes, and the other one can wake up for nothing.
 /// But none get lost.
 fn two_can_read_at_once() fails str {
@@ -332,6 +375,8 @@ fn main() fails str {
     try it_waits_without_a_state()
     try it_has_the_first_bytes()
     try it_keeps_an_error()
+    try less_means_that_nothing_is_left()
+    try it_keeps_an_error_after_a_full_read()
     try it_never_wakes_for_nothing()
     try two_can_read_at_once()
     try it_waits_until_it_can_write()
@@ -366,6 +411,16 @@ fn main() fails str {
 //> Ready the end the end
 //> Ready
 //> Ready
+//> true
+//> 16383 16383 TimedOut
+//> 16384 16384 TimedOut
+//> 16385 16385 TimedOut
+//> 20000 20000 TimedOut
+//> 65536 65536 TimedOut
+//> 65550 65550 TimedOut
+//> 90000 90000 TimedOut
+//> Ready
+//> 4096 12288
 //> true
 //> 0 wrong
 //> 0 wrong
