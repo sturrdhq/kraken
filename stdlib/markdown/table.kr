@@ -31,10 +31,12 @@ fn read_sides(line: &str) -> [Side]? {
 struct Cells {
     line: &str
     at: usize
+    // If the last cell has a `\|` in it.
+    has_escape: bool
 
     fn read(line: &str) -> Cells {
         let row = without_spaces(line)
-        return Cells(line: row, at: at(row, 0) == '|' ? 1 : 0)
+        return Cells(line: row, at: at(row, 0) == '|' ? 1 : 0, has_escape: false)
     }
 
     /// Returns the next cell. It ends at a `|`, but not at one that is written as `\|`, also inside code.
@@ -42,16 +44,18 @@ struct Cells {
         if self.at >= self.line.len() { return none }
         let start = self.at
         let mut end = start
-        while end < self.line.len() && (at(self.line, end) != '|' || is_escaped(self.line, end)) {
+        self.has_escape = false
+        while end < self.line.len() {
+            if at(self.line, end) == '|' {
+                if end == 0 || at(self.line, end - 1) != '\\' { break }
+                self.has_escape = true
+            }
             end += 1
         }
         self.at = end + 1
         return without_spaces(self.line[start..end])
     }
 }
-
-/// Tells if there is a backslash before the `|` at `i`.
-fn is_escaped(line: &str, i: usize) -> bool { return i > 0 && at(line, i - 1) == '\\' }
 
 fn count_cells(line: &str) -> usize {
     let mut cells = 0usize

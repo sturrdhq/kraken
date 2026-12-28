@@ -26,13 +26,13 @@ pub struct Heading {
 pub fn render(text: &str) -> Page {
     let reader = Reader.read(text)
     let mut page = Page(html: str(""), headings: [])
+    page.html.reserve(text.len() + text.len() / 2)
     let room = text.len() > 100000 ? text.len() : 100000
     let mut writer = Writer(
         page: &mut page,
         blocks: &reader.blocks,
         text: &reader.text,
-        links: &reader.links,
-        room: room,
+        inline: Inline.new(&reader.links, room),
         slugs: [:],
         empty_cells: 0,
     )

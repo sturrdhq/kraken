@@ -3,9 +3,7 @@ struct Writer {
     blocks: &[Block]
     // The text of all blocks.
     text: &str
-    // The links on the page that have a name, and how many bytes of those can still be used.
-    links: &[str: Link]
-    room: usize
+    inline: Inline
     // The slugs that are taken, and the last number that was put after each.
     slugs: [str: int]
     // How many cells were added to rows that are too short.
@@ -87,17 +85,16 @@ struct Writer {
         }
     }
 
-    fn write_heading(&mut self, level: int, text: &str) {
-        let inline = Inline.read(text, self.links, self.room)
-        self.room = inline.room
-        let plain = inline.plain()
+    fn write_heading(&mut self from text, level: int, text: &str) {
+        self.inline.read(text, next_special(text, 0))
+        let plain = self.inline.plain()
         let slug = self.new_slug(&plain)
         self.start_line()
-        self.add(f"<h{level} id=\"")
+        self.page.html.push_str(&f"<h{level} id=\"")
         add_escaped(&mut self.page.html, &slug)
         self.add("\">")
-        inline.write(&mut self.page.html)
-        self.add(f"</h{level}>\n")
+        self.inline.write(&mut self.page.html)
+        self.page.html.push_str(&f"</h{level}>\n")
         self.page.headings.push(Heading(level: level, text: plain, slug: slug))
     }
 
@@ -109,21 +106,29 @@ struct Writer {
             if is_space(c) {
                 slug.push('-')
             } else if c == '-' || c == '_' || !(is_punctuation(c) || is_control(c)) {
-                slug.push(c)
+                slug.push(within(c, 'A', 'Z') ? (c as u8 + 32u8) as char : c)
             }
         }
-        slug = slug.to_lower()
         if slug.is_empty() { slug = str("section") }
-        let start = slug.copy()
-        while self.slugs.contains(&slug) {
-            self.slugs[start.copy()] += 1
-            slug = f"{start}-{self.slugs[&start]}"
+        let used = self.slugs.get_or_insert(&slug, -1)
+        if *used < 0 {
+            *used = 0
+            return slug
         }
-        self.slugs[slug.copy()] = 0
-        return slug
+        let mut number = *used
+        while true {
+            number += 1
+            let numbered = f"{slug}-{number}"
+            let used = self.slugs.get_or_insert(&numbered, -1)
+            if *used < 0 {
+                *used = 0
+                self.slugs[slug] = number
+                return numbered
+            }
+        }
     }
 
-    fn write_table(&mut self, sides: &[Side], text: &str) {
+    fn write_table(&mut self from text, sides: &[Side], text: &str) {
         self.start_line()
         self.add("<table>\n<thead>\n")
         let mut row = 0
@@ -153,8 +158,8 @@ struct Writer {
                 )
                 if let cell = cell {
                     // Here, `\|` is just a `|`, also in code.
-                    if cell.contains("\\|") {
-                        self.write_text(&cell.replace("\\|", "|"))
+                    if cells.has_escape {
+                        self.write_changed(&cell.replace("\\|", "|"))
                     } else {
                         self.write_text(cell)
                     }
@@ -167,10 +172,22 @@ struct Writer {
         self.add(row > 1 ? "</tbody>\n</table>\n" : "</table>\n")
     }
 
-    fn write_text(&mut self, text: &str) {
-        let inline = Inline.read(text, self.links, self.room)
-        self.room = inline.room
+    fn write_text(&mut self from text, text: &str) {
+        let first = next_special(text, 0)
+        if first == text.len() {
+            add_escaped(&mut self.page.html, text)
+            return
+        }
+        self.inline.read(text, first)
+        self.inline.write(&mut self.page.html)
+    }
+
+    /// The same for a text that isn't in `text` like this, so `inline` can't keep it.
+    fn write_changed(&mut self, text: &str) {
+        let mut inline = Inline.new(self.inline.links, self.inline.room)
+        inline.read(text, next_special(text, 0))
         inline.write(&mut self.page.html)
+        self.inline.room = inline.room
     }
 
     /// Goes to a new line, unless this is the start of one.

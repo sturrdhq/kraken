@@ -1,15 +1,22 @@
-/// A piece of a paragraph, heading or table cell.
+/// A piece of a paragraph, heading or table cell. It is small, because there can be one for each letter.
 enum Piece {
-    Text(text: &str)
+    Text(start: usize, end: usize)
+    // A `[` or `![` that is no link so far.
+    Bracket(image: bool)
     // The name of a character, such as `&copy;`.
     Entity(name: &str)
-    Code(text: str)
+    // A line end in it is shown as a space.
+    Code(text: &str)
     Break(hard: bool)
-    Tag(html: str)
-    // The start of an image with everything up to its description, and the rest of it. What is between
-    // them is the description, which has no tags.
-    Image(html: str)
-    ImageEnd(html: str)
+    // What is between `<` and `>`. It is a link and its text.
+    Address(address: &str)
+    Mail(address: &str)
+    // The number is its place in `Inline.targets`.
+    Link(i: usize)
+    LinkEnd
+    // What is between these two is the description of an image, which has no tags.
+    Image(i: usize)
+    ImageEnd(i: usize)
     // Its place in `Inline.runs`.
     Run(i: usize)
 }
@@ -34,9 +41,11 @@ struct Run {
     left: usize
     can_open: bool
     can_close: bool
-    // The tags that they became, from the inside out. It is `true` for bold and `false` for italic.
-    closed: [bool]
-    opened: [bool]
+    // How many tags they became. `Inline.is_bold` has a place for each `*` from `first` on: the tags that end
+    // text are at the front of it, and those that begin text are at the back, each in the order of the page.
+    first: usize
+    closed: usize
+    opened: usize
     // The runs next to it that can still get a meaning. It is -1 if there is none.
     before: int
     after: int
@@ -53,8 +62,13 @@ struct Bracket {
     run: int
 }
 
+// Up to this many backticks in a row, `Inline.last_ticks` has a place of its own for each number.
+const FEW_TICKS: usize = 8
+
 /// Reads bold and italic text, code, links and images. It follows the method that the CommonMark
 /// specification describes, which looks at each character only a few times.
+///
+/// There is one for the whole page, so that its lists only get their memory once.
 struct Inline {
     text: &str
     // The links on the page that have a name, and how many bytes of those can still be used. Without a
@@ -63,68 +77,114 @@ struct Inline {
     room: usize
     at: usize
     pieces: [Piece]
+    targets: [Target]
     runs: [Run]
+    is_bold: [bool]
     last_run: int
     brackets: [Bracket]
     // How many of the first brackets can't be a link any more, because there is a link inside.
     without_link: usize
-    // For each number of backticks: the last place that has exactly that many.
-    last_ticks: [usize: usize]
+    // For each number of backticks: the last place that has exactly that many. It is only known after a
+    // search that found nothing. Without this, each search could go to the end of the text.
+    knows_ticks: bool
+    last_ticks: [usize; FEW_TICKS + 1]
+    more_ticks: [usize: usize]
 
-    fn read(text: &str, links: &[str: Link], room: usize) -> Inline {
-        let mut inline = Inline(
-            text: text,
+    fn new(links: &[str: Link], room: usize) -> Inline {
+        return Inline(
+            text: "",
             links: links,
             room: room,
             at: 0,
             pieces: [],
+            targets: [],
             runs: [],
+            is_bold: [],
             last_run: -1,
             brackets: [],
             without_link: 0,
-            last_ticks: [:],
+            knows_ticks: false,
+            last_ticks: [0; FEW_TICKS + 1],
+            more_ticks: [:],
         )
-        inline.find_ticks()
+    }
+
+    /// Reads a text. `first` is its first special character.
+    fn read(&mut self from text, text: &str, first: usize) {
+        self.text = text
+        self.at = first
+        self.pieces.clear()
+        self.targets.clear()
+        self.runs.clear()
+        self.is_bold.clear()
+        self.last_run = -1
+        self.brackets.clear()
+        self.without_link = 0
+        self.knows_ticks = false
         let mut start = 0usize
         while true {
-            let mut here = inline.at
-            while true {
-                let byte = text.byte(here) else { break }
-                if SPECIAL[byte] == 1 { break }
-                here += 1
-            }
+            let here = next_special(text, self.at)
             if here == text.len() { break }
-            inline.at = here
-            // A `!` only starts an image.
-            if at(text, here) == '!' && at(text, here + 1) != '[' {
-                inline.at += 1
-                continue
-            }
+            self.at = here
             // Spaces at the end of a line are not shown.
             let mut end = here
             if at(text, here) == '\n' {
                 while end > start && at(text, end - 1) == ' ' { end -= 1 }
             }
-            inline.push_text(start, end)
-            inline.read_special(here - end)
-            start = inline.at
+            self.push_text(start, end)
+            self.read_special(here - end)
+            start = self.at
         }
-        inline.push_text(start, text.len())
-        inline.finish_runs(-1)
-        return inline
+        self.push_text(start, text.len())
+        self.finish_runs(-1)
     }
 
+    /// Finds the last place for each number of backticks, from here on.
     fn find_ticks(&mut self) {
-        let mut i = 0usize
+        self.knows_ticks = true
+        self.last_ticks = [0; FEW_TICKS + 1]
+        if !self.more_ticks.is_empty() { self.more_ticks = [:] }
+        let mut i = next_tick(self.text, self.at)
         while i < self.text.len() {
             let size = count(self.text, i, '`')
-            if size > 0 { self.last_ticks[size] = i }
-            i += size + 1
+            if size <= FEW_TICKS { self.last_ticks[size] = i } else { self.more_ticks[size] = i }
+            i = next_tick(self.text, i + size)
         }
+    }
+
+    /// Returns where the next `size` backticks are, or none if there are none.
+    fn closing_ticks(&mut self, size: usize) -> usize? {
+        if self.knows_ticks {
+            let last = size <= FEW_TICKS ?
+                self.last_ticks[size] :
+                *(self.more_ticks.get(size) else &0)
+            if last < self.at { return none }
+        }
+        let mut end = next_tick(self.text, self.at)
+        while end < self.text.len() {
+            let found = count(self.text, end, '`')
+            if found == size { return end }
+            end = next_tick(self.text, end + found)
+        }
+        self.find_ticks()
+        return none
     }
 
     fn push_text(&mut self, start: usize, end: usize) {
-        if end > start { self.pieces.push(Piece.Text(self.text[start..end])) }
+        if end == start { return }
+        let last = self.pieces.len()
+        if last > 0 {
+            when &mut self.pieces[last - 1] {
+                Text(_, old_end) {
+                    if *old_end == start {
+                        *old_end = end
+                        return
+                    }
+                }
+                _ {}
+            }
+        }
+        self.pieces.push(Piece.Text(start, end))
     }
 
     /// Reads what a special character stands for. `spaces` is how many spaces there are before it.
@@ -165,8 +225,10 @@ struct Inline {
                         piece: self.pieces.len(),
                         run: self.last_run,
                     ))
+                    self.pieces.push(Piece.Bracket(c == '!'))
+                } else {
+                    self.push_text(here, self.at)
                 }
-                self.push_text(here, self.at)
             }
         }
     }
@@ -176,24 +238,17 @@ struct Inline {
         let start = self.at
         let size = count(self.text, start, '`')
         self.at += size
-        // After an escaped backtick, there can be a number of them that is nowhere else.
-        if *(self.last_ticks.get(size) else &0) <= start {
+        let end = self.closing_ticks(size) else {
             self.push_text(start, self.at)
             return
         }
-        let mut end = self.at
-        while true {
-            let ticks = count(self.text, end, '`')
-            if ticks == size { break }
-            end += ticks + 1
-        }
-        let inside = self.text[self.at..end]
+        let mut code = self.text[self.at..end]
         self.at = end + size
-        let mut code = inside.replace("\n", " ")
         // One space on both sides is not part of the code, so that code can start with a backtick.
-        let only_spaces = code.replace(" ", "").is_empty()
-        if code.starts_with(" ") && code.ends_with(" ") && !only_spaces {
-            code = code[1..code.len() - 1].copy()
+        if is_shown_as_space(code, 0) && is_shown_as_space(code, code.len() - 1) {
+            let mut i = 0usize
+            while is_shown_as_space(code, i) { i += 1 }
+            if i < code.len() { code = code[1..code.len() - 1] }
         }
         self.pieces.push(Piece.Code(code))
     }
@@ -214,13 +269,7 @@ struct Inline {
             self.at = start
             return
         }
-        let mut html = str("<a href=\"")
-        if is_mail { html.push_str("mailto:") }
-        add_escaped(&mut html, address)
-        html.push_str("\">")
-        self.pieces.push(Piece.Tag(html))
-        self.pieces.push(Piece.Text(address))
-        self.pieces.push(Piece.Tag(str("</a>")))
+        self.pieces.push(is_mail ? Piece.Mail(address) : Piece.Address(address))
         self.without_link = self.brackets.len()
         self.at = end + 1
     }
@@ -245,11 +294,13 @@ struct Inline {
             left: size,
             can_open: begins && (mark == '*' || !ends || is_punctuation(before)),
             can_close: ends && (mark == '*' || !begins || is_punctuation(after)),
-            closed: [],
-            opened: [],
+            first: self.is_bold.len(),
+            closed: 0,
+            opened: 0,
             before: self.last_run,
             after: -1,
         ))
+        for _ in 0..size { self.is_bold.push(false) }
         if self.last_run >= 0 { self.runs[self.last_run as usize].after = i as int }
         self.last_run = i as int
         self.pieces.push(Piece.Run(i))
@@ -298,10 +349,14 @@ struct Inline {
     /// Makes the text between two runs bold or italic. Returns the run to go on with.
     fn join_runs(&mut self, open: usize, close: usize) -> int {
         let bold = self.runs[open].left >= 2 && self.runs[close].left >= 2
-        self.runs[open].left -= bold ? 2 : 1
-        self.runs[close].left -= bold ? 2 : 1
-        self.runs[open].opened.push(bold)
-        self.runs[close].closed.push(bold)
+        let begin = &mut self.runs[open]
+        begin.left -= bold ? 2 : 1
+        begin.opened += 1
+        self.is_bold[begin.first + begin.size - begin.opened] = bold
+        let end = &mut self.runs[close]
+        end.left -= bold ? 2 : 1
+        self.is_bold[end.first + end.closed] = bold
+        end.closed += 1
         while self.runs[close].before != open as int {
             self.remove_run(self.runs[close].before as usize)
         }
@@ -336,19 +391,15 @@ struct Inline {
         }
         self.at = found.end
         self.finish_runs(bracket.run)
-        let mut html = str(bracket.image ? "<img src=\"" : "<a href=\"")
-        add_url(&mut html, &found.url)
+        let i = self.targets.len()
+        self.targets.push(found)
         if bracket.image {
-            html.push_str("\" alt=\"")
-            let mut end = str("")
-            add_title(&mut end, &found.title)
-            self.pieces[bracket.piece] = Piece.Image(html)
-            self.pieces.push(Piece.ImageEnd(end))
+            self.pieces[bracket.piece] = Piece.Image(i)
+            self.pieces.push(Piece.ImageEnd(i))
             return
         }
-        add_title(&mut html, &found.title)
-        self.pieces[bracket.piece] = Piece.Tag(html)
-        self.pieces.push(Piece.Tag(str("</a>")))
+        self.pieces[bracket.piece] = Piece.Link(i)
+        self.pieces.push(Piece.LinkEnd)
         self.without_link = self.brackets.len()
     }
 
@@ -366,10 +417,9 @@ struct Inline {
             return none
         }
         let link = self.links.get(&plain_label(name)) else { return none }
-        let size = link.url.len() + link.title.len()
-        if size > self.room { return none }
-        self.room -= size
-        return Target(url: link.url.copy(), title: link.title.copy(), end: after)
+        if link.size > self.room { return none }
+        self.room -= link.size
+        return Target(url: &link.url, title: &link.title, end: after)
     }
 
     /// Returns the text without any tags.
@@ -381,11 +431,15 @@ struct Inline {
 
     fn add_plain(&self, out: &mut str, piece: &Piece) {
         when piece {
-            Text(text) { out.push_str(text) }
+            Text(start, end) { out.push_str(self.text[start..end]) }
+            Bracket(image) { out.push_str(image ? "![" : "[") }
             Entity(name) { add_entity(out, name) }
-            Code(text) { out.push_str(text) }
+            Code(text) { out.push_str(&text.replace("\n", " ")) }
             Break(_) { out.push(' ') }
-            Tag(_) {}
+            Address(address) { out.push_str(address) }
+            Mail(address) { out.push_str(address) }
+            Link(_) {}
+            LinkEnd {}
             Image(_) {}
             ImageEnd(_) {}
             Run(i) {
@@ -399,13 +453,17 @@ struct Inline {
         let mut images = 0
         for piece in &self.pieces {
             when piece {
-                Image(html) {
-                    if images == 0 { out.push_str(html) }
+                Image(i) {
+                    if images == 0 {
+                        out.push_str("<img src=\"")
+                        add_url(out, self.targets[i].url)
+                        out.push_str("\" alt=\"")
+                    }
                     images += 1
                 }
-                ImageEnd(html) {
+                ImageEnd(i) {
                     images -= 1
-                    if images == 0 { out.push_str(html) }
+                    if images == 0 { add_title(out, self.targets[i].title) }
                 }
                 _ {
                     if images == 0 {
@@ -422,25 +480,63 @@ struct Inline {
 
     fn write_piece(&self, out: &mut str, piece: &Piece) {
         when piece {
-            Text(text) { add_escaped(out, text) }
+            Text(start, end) { add_escaped(out, self.text[start..end]) }
+            Bracket(image) { out.push_str(image ? "![" : "[") }
             Entity(name) { out.push_str(name) }
             Code(text) {
                 out.push_str("<code>")
-                add_escaped(out, text)
+                if text.contains("\n") {
+                    add_escaped(out, &text.replace("\n", " "))
+                } else {
+                    add_escaped(out, text)
+                }
                 out.push_str("</code>")
             }
             Break(hard) { out.push_str(hard ? "<br>\n" : "\n") }
-            Tag(html) { out.push_str(html) }
+            Address(address) { add_address(out, "<a href=\"", address) }
+            Mail(address) { add_address(out, "<a href=\"mailto:", address) }
+            Link(i) {
+                out.push_str("<a href=\"")
+                add_url(out, self.targets[i].url)
+                add_title(out, self.targets[i].title)
+            }
+            LinkEnd { out.push_str("</a>") }
             Image(_) {}
             ImageEnd(_) {}
             Run(i) {
                 let run = &self.runs[i]
-                for bold in &run.closed { out.push_str(bold ? "</strong>" : "</em>") }
+                let end = run.first + run.size
+                for k in run.first..run.first + run.closed {
+                    out.push_str(self.is_bold[k] ? "</strong>" : "</em>")
+                }
                 for _ in 0..run.left { out.push(run.mark) }
-                for k in 0..run.opened.len() {
-                    out.push_str(run.opened[run.opened.len() - 1 - k] ? "<strong>" : "<em>")
+                for k in end - run.opened..end {
+                    out.push_str(self.is_bold[k] ? "<strong>" : "<em>")
                 }
             }
         }
     }
+}
+
+/// Returns the first character from `start` on that can have a meaning, or the end of the text.
+fn next_special(text: &str, start: usize) -> usize {
+    let mut i = start
+    while true {
+        let byte = text.byte(i) else { break }
+        // A `!` only starts an image.
+        if SPECIAL[byte] == 1 && (byte as char != '!' || at(text, i + 1) == '[') { break }
+        i += 1
+    }
+    return i
+}
+
+/// Returns the first backtick from `start` on, or the end of the text.
+fn next_tick(text: &str, start: usize) -> usize {
+    let mut i = start
+    while (text.byte(i) else { return text.len() }) as char != '`' { i += 1 }
+    return i
+}
+
+fn is_shown_as_space(code: &str, i: usize) -> bool {
+    return at(code, i) == ' ' || at(code, i) == '\n'
 }
