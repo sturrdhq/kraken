@@ -1648,6 +1648,15 @@ static void workers_for(size_t processors) {
     kr_sys_unlock(&kr_tasks.lock);
 }
 
+/* The same, and the watcher helps nobody. Each `kr_tasks_allow` lets it help again. */
+static void workers_alone(size_t processors) {
+    kr_tasks_lock();
+    kr_tasks.processors = processors;
+    kr_tasks_allow();
+    atomic_store(&kr_tasks.look_helps, false);
+    kr_sys_unlock(&kr_tasks.lock);
+}
+
 static void* changes_room(void* unused) {
     while (atomic_load(&back_step) != 3) {
         workers_for(2);
@@ -1660,8 +1669,7 @@ static void* changes_room(void* unused) {
 
 /* A worker that has to sleep gives its tasks to the others. They were ready first, so they also go first. */
 static void put_back(void) {
-    one_worker();
-    atomic_store(&kr_tasks.look_helps, false);
+    workers_alone(1);
     for (int round = 0; round < 20; round++) {
         atomic_store(&back_next, 0);
         atomic_store(&back_step, 0);
@@ -1670,12 +1678,12 @@ static void put_back(void) {
         atomic_store(&arrived, 0);
         kr_spawn(wakes_them_here, NULL, 0);
         while (atomic_load(&back_step) != 1) kr_time_sleep_ms(1);
-        workers_for(0); /* so this worker has to sleep after its task */
+        workers_alone(0); /* so this worker has to sleep after its task */
         for (int i = BACK; i < 2 * BACK; i++) wakes_one(i);
         atomic_store(&back_step, 2);
         while (atomic_load(&kr_tasks.awake) > 0) kr_time_sleep_ms(1);
         CHECK(atomic_load(&back_next) == 0, "nobody has had a turn yet");
-        one_worker();
+        workers_alone(1);
         kr_tasks_look();
         all_end(2 * BACK + 1);
         int wrong = 0;
