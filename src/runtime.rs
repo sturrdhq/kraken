@@ -1637,6 +1637,57 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_assert(K
     KR_PANIC_SHOW(at, "assertion failed%s%.*s", len > 0 ? ": " : "", len, len > 0 ? (const char*)msg.ptr : "");
 }
 
+/* A text of 1 to 8 bytes in one number, with zeros behind it. */
+KR_UNUSED static inline uint64_t kr_short_text(const uint8_t* from, size_t len) {
+    if (len < 4u) return from[0] | (uint64_t)from[len / 2u] << (len / 2u * 8u) | (uint64_t)from[len - 1u] << (len * 8u - 8u);
+    uint32_t first;
+    uint32_t last;
+    memcpy(&first, from, 4);
+    memcpy(&last, from + len - 4, 4);
+    return first | (uint64_t)last << (len * 8u - 32u);
+}
+
+/* Copies a text to `to`, where there is room for it, and returns the place after it. Up to 32 bytes, it copies the first half
+ * and the last half, and the two can overlap. That takes about 1.5 ns, and a call of `memcpy` 3 to 5. Only on ARM with Linux,
+ * `memcpy` is as fast for one length and much faster if each text has another one. */
+KR_UNUSED static inline uint8_t* kr_put_text(uint8_t* to, const uint8_t* from, size_t len) {
+#if defined(__aarch64__) && !defined(__APPLE__)
+    if (len > 0) memcpy(to, from, len);
+#else
+    if (len > 32u) {
+        memcpy(to, from, len);
+    } else if (len >= 16u) {
+        kr_u128 first;
+        kr_u128 last;
+        memcpy(&first, from, 16);
+        memcpy(&last, from + len - 16, 16);
+        memcpy(to, &first, 16);
+        memcpy(to + len - 16, &last, 16);
+    } else if (len >= 8u) {
+        uint64_t first;
+        uint64_t last;
+        memcpy(&first, from, 8);
+        memcpy(&last, from + len - 8, 8);
+        memcpy(to, &first, 8);
+        memcpy(to + len - 8, &last, 8);
+    } else if (len >= 4u) {
+        uint32_t first;
+        uint32_t last;
+        memcpy(&first, from, 4);
+        memcpy(&last, from + len - 4, 4);
+        memcpy(to, &first, 4);
+        memcpy(to + len - 4, &last, 4);
+    } else if (len > 0) {
+        uint8_t middle = from[len / 2u];
+        uint8_t last = from[len - 1u];
+        to[0] = from[0];
+        to[len / 2u] = middle;
+        to[len - 1u] = last;
+    }
+#endif
+    return to + len;
+}
+
 KR_UNUSED static inline KrStr kr_str_from_view(KrStrView v) {
     KrStr s;
     s.len = v.len;
@@ -1845,16 +1896,10 @@ KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     return out;
 }
 
+"#,
+    include_str!("runtime/sixteen.h"),
+    r#"
 #define KR_UTF8_MARKS UINT64_C(0x8080808080808080)
-
-static inline uint64_t kr_utf8_word(const uint8_t* p) {
-    uint64_t w;
-    memcpy(&w, p, sizeof(w));
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    w = __builtin_bswap64(w); /* the first byte is always the lowest */
-#endif
-    return w;
-}
 
 /* Not 0 if one of the next 32 bytes isn't ASCII. */
 static inline uint64_t kr_utf8_marks_32(const uint8_t* p) {
@@ -1916,55 +1961,7 @@ KR_UNUSED static bool kr_utf8_simple(const uint8_t* p, size_t i, size_t len) {
  * is looked at together with the one before it: three tables, for the two halves of the first byte and the upper half of the
  * second one, say which mistakes are possible. A mistake that is possible in all three is one. The third and fourth byte of a
  * character are the only ones that follow another byte of that kind, so there the bit for that has to be set. */
-#if defined(__aarch64__) || defined(__x86_64__)
-#define KR_UTF8_FAST 1
-typedef uint8_t KrBytes16 __attribute__((vector_size(16)));
-
-#if defined(__aarch64__)
-#define KR_UTF8_CODE KR_UNUSED
-
-static inline bool kr_utf8_can(void) { return true; }
-
-KR_UTF8_CODE static inline KrBytes16 kr_utf8_pick(KrBytes16 table, KrBytes16 at) {
-    KrBytes16 out;
-    __asm__("tbl %0.16b, {%1.16b}, %2.16b" : "=w"(out) : "w"(table), "w"(at));
-    return out;
-}
-#else
-#include <cpuid.h>
-#define KR_UTF8_CODE KR_UNUSED __attribute__((target("ssse3")))
-typedef char KrChars16 __attribute__((vector_size(16)));
-
-/* Nearly every x86-64 processor since 2006 has the instruction for the tables. */
-static inline bool kr_utf8_can(void) {
-    static int can; /* 0 until somebody has looked, then 1 for no and 2 for yes */
-    int known = __atomic_load_n(&can, __ATOMIC_RELAXED);
-    if (KR_UNLIKELY(known == 0)) {
-        unsigned a, b, c, d;
-        known = __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSSE3) != 0 ? 2 : 1;
-        __atomic_store_n(&can, known, __ATOMIC_RELAXED);
-    }
-    return known == 2;
-}
-
-KR_UTF8_CODE static inline KrBytes16 kr_utf8_pick(KrBytes16 table, KrBytes16 at) {
-    return (KrBytes16)__builtin_ia32_pshufb128((KrChars16)table, (KrChars16)at);
-}
-#endif
-
-KR_UTF8_CODE static inline KrBytes16 kr_utf8_load(const uint8_t* p) {
-    KrBytes16 v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-/* Whether one of the bits is set that `bits` has in each byte. */
-KR_UTF8_CODE static inline bool kr_utf8_any(KrBytes16 v, uint64_t bits) {
-    uint64_t w[2];
-    memcpy(w, &v, sizeof(w));
-    return ((w[0] | w[1]) & bits) != 0;
-}
-
+#if defined(KR_UTF8_FAST)
 /* Not 0 where a byte of `now` doesn't fit to the ones before it. `before` has the 16 bytes in front of `now`. */
 KR_UTF8_CODE static inline KrBytes16 kr_utf8_mistakes(KrBytes16 before, KrBytes16 now) {
     enum {
@@ -1998,16 +1995,6 @@ KR_UTF8_CODE static inline KrBytes16 kr_utf8_mistakes(KrBytes16 before, KrBytes1
 KR_UTF8_CODE static inline KrBytes16 kr_utf8_cut(KrBytes16 last) {
     const KrBytes16 most = {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xEF, 0xDF, 0xBF};
     return (KrBytes16)(last > most);
-}
-
-KR_UTF8_CODE static inline bool kr_utf8_none(KrBytes16 mistakes) { return !kr_utf8_any(mistakes, UINT64_MAX); }
-
-/* The bytes from `i` on, fewer than 16, with zeros behind them. The text has at least 16. These are its last 16 bytes, moved to
- * the front. A copy of so few bytes would take longer. */
-KR_UTF8_CODE static inline KrBytes16 kr_utf8_rest(const uint8_t* p, size_t i, size_t len) {
-    static const uint8_t places[32] = {0,   1,   2,   3,   4,   5,   6,   7,   8,   9,   10,  11,  12,  13,  14,  15,
-                                       255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
-    return kr_utf8_pick(kr_utf8_load(p + len - 16), kr_utf8_load(places + 16 - (len - i)));
 }
 
 /* Most texts are short, and each has another length. A loop would end after another number of turns each time, and a processor
@@ -3072,6 +3059,13 @@ pub static KRAKEN_RANDOM_H: &str = include_str!("runtime/random.h");
 /// The table of a map. Needs `KRAKEN_RUNTIME_H` before it. Only programs with a map get it.
 pub static KRAKEN_MAP_H: &str = include_str!("runtime/map.h");
 
+/// 16 bytes at once, which `KRAKEN_BYTES_H` needs. It is a piece of `KRAKEN_RUNTIME_H`, so the compiler has it only once.
+pub fn sixteen_h() -> &'static str {
+    let from = KRAKEN_RUNTIME_H.find("/* ---- 16 bytes at once ----").expect("in the runtime");
+    let len = KRAKEN_RUNTIME_H[from..].find("/* ---- */").expect("the end of it");
+    &KRAKEN_RUNTIME_H[from..from + len]
+}
+
 /// `std/bytes`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_BYTES_H: &str = include_str!("runtime/bytes.h");
@@ -3193,6 +3187,7 @@ mod tests {
                 ("compress.h", KRAKEN_COMPRESS_H),
                 ("calls.c", KRAKEN_CALLS_C),
                 ("most_memory.h", include_str!("../scripts/runtime/most_memory.h")),
+                ("looked.h", include_str!("../scripts/runtime/looked.h")),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }

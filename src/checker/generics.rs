@@ -181,6 +181,8 @@ pub(super) struct Findings {
     pub(super) text_copies: HashSet<Span>,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
+    /// Every `word` in `m.get_or_insert(word, 0)` that nothing reads after that, so the map can have its text.
+    pub(super) last_texts: HashSet<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
     pub(super) by_limit: HashMap<Span, (String, String)>,
     /// The calls of a function that a type parameter has because of a limit, if the `from` of the trait says that the
@@ -192,6 +194,9 @@ pub(super) struct Findings {
     pub(super) without_a_call: HashMap<String, Span>,
     /// The calls of `string` for a type without an `impl Debug`. They become `f"{value}"`.
     pub(super) shown: HashSet<Span>,
+    /// The calls of `equals` for a type without one, in a version. They become `==`. With how many pointers are in front
+    /// of each of the two values.
+    pub(super) compared: HashMap<Span, Vec<usize>>,
     /// The functions that the type has itself, in a version, although an `impl` gives it others with the same names.
     pub(super) own_names: Vec<OwnName>,
     /// JSON for types with private fields, in a version whose own module can't see them.
@@ -756,6 +761,24 @@ impl Rewrite for Findings {
                 });
                 expr.kind =
                     ExprKind::Format(value.into_iter().map(|expr| FormatPart::Value { expr, spec: None }).collect());
+            }
+            ExprKind::Call { callee, args } if self.compared.contains_key(&span) => {
+                // `a.equals(b)` or `Equatable.equals(a, b)`
+                let nothing = || Expr { kind: ExprKind::Literal(Literal::None), span };
+                let first = match &mut callee.kind {
+                    ExprKind::Field { object, .. } if args.len() == 1 => Some(std::mem::replace(&mut **object, nothing())),
+                    _ => None,
+                };
+                let both = first.into_iter().chain(args.drain(..).map(|arg| arg.value));
+                let both = both.zip(&self.compared[&span]).map(|(value, pointers)| {
+                    (0..*pointers).fold(Box::new(value), |expr, n| {
+                        let span = expr.span.shown().hidden(n + 1);
+                        Box::new(Expr { kind: ExprKind::Unary { op: UnaryOp::Deref, expr }, span })
+                    })
+                });
+                if let Ok([left, right]) = <[Box<Expr>; 2]>::try_from(both.collect::<Vec<_>>()) {
+                    expr.kind = ExprKind::Binary { left, op: BinaryOp::Eq, right };
+                }
             }
             ExprKind::Closure(closure) => {
                 if let Some(along) = self.taken.get(&span) {
@@ -1618,6 +1641,7 @@ impl<'p> ProgramChecker<'p> {
                 self.registry.union_changes.append(&mut findings.union_changes);
                 self.registry.text_copies.insert(f.key(), std::mem::take(&mut findings.text_copies));
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
+                self.registry.last_texts.insert(f.key(), std::mem::take(&mut findings.last_texts));
                 if kind != BodyKind::Alone {
                     let counted = findings.counted.iter().filter_map(Type::as_fn).map(FnType::without_from);
                     self.registry.counted.extend(counted);
@@ -1625,7 +1649,7 @@ impl<'p> ProgramChecker<'p> {
                 if self.has_new_names() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
                     self.use_findings(&f.key(), kind, findings);
-                } else if !findings.shown.is_empty() || !findings.taken.is_empty() {
+                } else if !(findings.shown.is_empty() && findings.compared.is_empty() && findings.taken.is_empty()) {
                     walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut findings);
                 }
                 return decl;
@@ -1952,8 +1976,7 @@ impl<'p> ProgramChecker<'p> {
                 continue;
             };
             let origin = Origin::mention(Span::default());
-            let limited = alone.limited_in(name);
-            alone.registry.limit(limited);
+            alone.limit_as_in(name);
             let (owner, args) = match (t.origin, name.rsplit_once('.')) {
                 (TemplateOrigin::Trait, Some((of_trait, _))) => {
                     (Some(of_trait.to_string()), of_owner.into_iter().chain(own).collect())
@@ -1962,7 +1985,7 @@ impl<'p> ProgramChecker<'p> {
             };
             alone.write_out_function(name, owner, args, origin, Impossible::RefuseIfCertain);
         }
-        alone.registry.limit(HashSet::new());
+        alone.registry.limit(HashSet::new(), HashSet::new());
         alone.settle_new_types();
         let mut own: Vec<Version> = std::mem::take(&mut alone.waiting).into_values().collect();
         own.sort_by_key(|v| v.decl.span.start);
@@ -1988,8 +2011,7 @@ impl<'p> ProgramChecker<'p> {
             alone.in_versions.append(&mut v.found);
             let before = alone.diagnostics.len();
             let template = alone.registry.written_from.get(&v.decl.key()).cloned().unwrap_or_default();
-            let limited = alone.limited_in(&template);
-            alone.registry.limit(limited);
+            alone.limit_as_in(&template);
             alone.check_function(&v.decl, &v.env);
             let found = match holds_borrow {
                 true => alone.take_stored_by_limits(before),

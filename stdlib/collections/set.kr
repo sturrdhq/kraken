@@ -8,13 +8,16 @@ import { show, show_item, shown } from "std/traits"
 ///
 /// A loop gives the values in a random order that changes from run to run. `a == b` is true if both
 /// sets have the same values.
+///
+/// Two values can be equal and still differ, if their type says with `Hashable` what counts. A set keeps the one that was
+/// there first.
 pub struct Set[T] {
     // The values are the keys of a map. What the map keeps for each of them takes no memory.
     values: [T: Nothing]
 
     pub fn new() -> Set[T] { return Set(values: [:]) }
 
-    /// Makes a set with a copy of each value in a list. Values that are in the list twice are kept once.
+    /// Makes a set with a copy of each value in a list. Of equal values, the first one is kept.
     pub fn of(values: &[T]) -> Set[T] {
         let mut out: Set[T] = Set.new()
         // If no value came twice in the first eighth, this gets room for all others at once. Each one that did takes some of it
@@ -39,10 +42,10 @@ pub struct Set[T] {
     /// Goes over all values: `for x in set.iter() { ... }`.
     pub fn iter(&self) -> &[T: Nothing] { return &self.values }
 
-    /// Adds a value. Returns false if it was already there.
+    /// Adds a value. If an equal one is already there, that one stays, and this returns false.
     pub fn insert(&mut self from value, value: T) -> bool {
         let before = self.values.len()
-        self.values[value] = Nothing()
+        self.values.get_or_insert(value, Nothing())
         return self.values.len() > before
     }
 
@@ -51,18 +54,20 @@ pub struct Set[T] {
 
     pub fn clear(&mut self) { self.values = [:] }
 
-    /// The values that are in either set.
+    /// The values that are in either set. Of two equal values, the one of this set is kept.
     pub fn union(&self, other: &Set[T]) -> Set[T] from self, other {
-        // The smaller one goes into a copy of the larger one.
-        let is_smaller = self.len() < other.len()
-        let large = is_smaller ? other : self
-        let small = is_smaller ? self : other
-        let mut out = large.copy()
-        for value in small.iter() { out.insert(value.copy()) }
+        // The smaller one goes into a copy of the larger one, and the values of this set always win.
+        if self.len() < other.len() {
+            let mut out = other.copy()
+            for value in self.iter() { out.values[value.copy()] = Nothing() }
+            return out
+        }
+        let mut out = self.copy()
+        for value in other.iter() { out.insert(value.copy()) }
         return out
     }
 
-    /// The values that are in both sets. This looks at every value of this set, so it is faster to
+    /// The values that are in both sets, as this set has them. This looks at every value of this set, so it is faster to
     /// start from the smaller one.
     pub fn intersection(&self, other: &Set[T]) -> Set[T] { return self.filtered(other, true) }
 

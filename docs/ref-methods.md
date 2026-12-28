@@ -76,6 +76,8 @@ fn main() {
 - `*self == *other` inside it is an error, because it would call itself forever.
 - `self == other` inside it asks if both are the same value in memory, which is a quick first check for large values.
 - It needs no `pub`. `==` works in every module.
+- `impl Equatable for Name` with the same function does the same. [Generic code](ref-traits.md#equatable) can then ask for it with `[T: Equatable]`.
+- A type with its own rule can't be the key of a map by itself. An [`impl Hashable`](ref-traits.md#hashable) says what counts there.
 
 ## Methods with a special meaning
 

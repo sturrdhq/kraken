@@ -1,0 +1,39 @@
+// C can free a value as soon as the program lets it, also while a function still has a `&` to it. So nothing may read that value
+// earlier than the program does.
+import "std/os"
+
+extern "C" from "gives.h" {
+    fn gives(f: &fn(&i32))
+    fn gives_with(f: &fn(f.data, &mut i32), f.data)
+    fn takes_back()
+}
+
+fn must_read() -> bool { return os.args().len() > 5 }
+
+fn once(number: &i32) {
+    let reads = must_read()
+    takes_back()
+    print(reads ? *number : 1)
+}
+
+/// C doesn't call this one itself.
+fn deeper(number: &i32, reads: bool) -> i32 {
+    takes_back()
+    return reads ? *number : 2
+}
+
+fn deeper_still(number: &mut i32, reads: bool) -> i32 { return deeper(number, reads) + 1 }
+
+fn passes_on(f: &fn(&mut i32)) { gives_with(f) }
+
+fn main() {
+    let reads = must_read()
+    gives(once)
+    gives(|number| print(deeper(number, must_read())))
+    gives_with(|number| print(deeper_still(number, reads)))
+    passes_on(|number| {
+        takes_back()
+        print(reads ? *number : 4)
+    })
+    passes_on(|number| print(deeper_still(number, reads) + 2))
+}

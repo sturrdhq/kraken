@@ -164,7 +164,7 @@ fn main() {
 What a `T` with a limit can do:
 
 - It has the functions of its traits. A field, `+`, `<` or any other function is an error in the generic code itself, also if nobody calls it.
-- What works for every type still works: moving, borrowing, storing, `==`, `.copy()` and printing. It can't be the key of a map.
+- What works for every type still works: moving, borrowing, storing, `==`, `.copy()` and printing. To be the key of a map, it needs the limit [`Hashable`](#hashable).
 - It can go to another generic function if that one needs no more than the limit says. A function without a limit, such as `fn double[U](u: U) -> U { return u + u }`, needs a `+`, so it is refused.
 - `x.area()` is always the function of the trait, also if the type has another one with that name.
 - A pointer doesn't have the traits of its value. In `total(&[&circle])`, `T` would be `&Circle`.
@@ -453,6 +453,82 @@ error: `string` shows `self`, so it calls itself forever
 
 A type without an `impl Debug` can have a function `string` of its own. `print` doesn't use that one.
 
+## Equatable
+
+The trait `Equatable` says when two values are equal. Without an `impl`, `==` compares every field. Every file knows it without an import.
+
+```kraken
+struct User { id: int, name: str }
+
+impl Equatable for User {
+    fn equals(&self, other: &User) -> bool { return self.id == other.id }
+}
+
+fn position[T: Equatable](items: &[T], wanted: &T) -> int? {
+    for i, item in items {
+        if item.equals(wanted) { return i as int }
+    }
+    return none
+}
+
+fn main() {
+    let ada = User(id: 1, name: "Ada")
+    let ben = User(id: 2, name: "Ben")
+    let renamed = User(id: 2, name: "Benjamin")
+    print(ben == renamed, ben == ada)
+    print(position(&[ada, ben], &renamed), position(&[1, 2], &5))
+}
+//> true false
+//> 1 none
+```
+
+- `==`, `!=`, [`contains`](ref-lists.md#contains) and [`index_of`](ref-lists.md#index_of) use it, also for values inside of lists, maps, optionals and other structs.
+- The limit `[T: Equatable]` takes every type that `==` can compare, also without an `impl`. In that code, `a.equals(b)` compares two of them, and so does `==`.
+- A function [`equals`](ref-methods.md#equals) in the type itself does the same as the `impl`. A type can only have one of the two.
+- Only a struct or an enum can have an `impl`. Numbers, text, lists and maps have their rule already.
+
+## Hashable
+
+The trait `Hashable` says what counts of a value when it is the [key of a map](ref-maps.md#which-types-can-be-keys) or in a [`Set`](std-collections.md#set). Without an `impl`, every field counts. Its function `key` gives what counts instead:
+
+```kraken
+import { Set } from "std/collections"
+
+struct Song { title: str, artist: str, seconds: float }
+
+struct SongKey { title: &str, artist: &str }
+
+impl Hashable for Song {
+    fn key(&self) -> SongKey { return SongKey(title: &self.title, artist: &self.artist) }
+}
+
+fn count_each[T: Hashable](items: [T]) -> [T: int] {
+    let mut counts: [T: int] = [:]
+    for item in items { *counts.get_or_insert(item.copy(), 0) += 1 }
+    return counts
+}
+
+fn main() {
+    let studio = Song(title: "One", artist: "Ada", seconds: 181.5)
+    let live = Song(title: "One", artist: "Ada", seconds: 240.0)
+    let mut heard: Set[Song] = Set.new()
+    print(heard.insert(studio.copy()), heard.insert(live.copy()))
+    print(count_each([studio, live]).len(), count_each([5, 5, 7])[5])
+}
+//> true false
+//> 1 2
+```
+
+- `key` can give a number, a `bool`, a `char`, a text, a pointer to a field as in `-> &str`, or a small struct with some of the fields. It can't give a `float` or a list, because [those can't be keys](ref-maps.md#which-types-can-be-keys).
+- Each type gives something else there, so the trait itself has no function in it. An `impl` with another function than `key` is an error.
+- `key` can also make a new text, as in `return self.name.to_lower()`. That happens at each search in the map, so it is slower.
+- An empty `impl Hashable for Point {}` says that every field counts, and is an error if one of them can't. So if somebody adds such a field later, the error is at the type.
+- The limit `[T: Hashable]` takes every type that can be a key, also without an `impl`. Only with it can a `T` with a limit be the key of a map. For both traits, write `[T: Equatable + Hashable]`.
+- `==` doesn't change. If it should follow the same rule, write an `impl Equatable` too.
+- The `impl` has to stand in the file of the type, and the same goes for `Equatable`.
+
+Two keys can be the same and still differ in the other fields. `map[key] = value` puts the new key into the map, and [`get_or_insert`](ref-maps.md#get_or_insert) keeps the old one. A `Set` keeps the value that was there first.
+
 ## In other modules
 
 A trait has to be in the file of the call: declared in its module, or [imported](ref-modules.md#imports). Importing the module of the trait is enough too.
@@ -537,4 +613,4 @@ fn main() {
 ## Not there yet
 
 - Type parameters for a trait of your own, such as `trait Into[T]`. Only [`From`](ref-errors.md#to-another-type-of-error) of the library has one
-- Traits that change `==`, `<`, the keys of a map, and loops. For `==` and loops, there are [`equals`](ref-methods.md#equals) and [`next`](ref-iterators.md)
+- Traits that change `<` and loops. For loops, there is [`next`](ref-iterators.md)

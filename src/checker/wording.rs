@@ -10,7 +10,7 @@ use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
 use crate::docs;
 use crate::names::{IN_MODULE, c_name, module_of};
-use crate::types::{IntType, LetterOp, SigPlaces, TraitDef, built_in_members};
+use crate::types::{EQUALS, EQUATABLE, IntType, KEY, LetterOp, SigPlaces, TraitDef, built_in_members};
 
 /// A name that can be used, and where it is declared. Something built in has no place.
 pub(super) type Known<'n> = (&'n str, Span);
@@ -338,6 +338,10 @@ impl<'a> FnChecker<'a> {
                 let copy = simple_place(object).and_then(|place| self.copy_of(ty, &place));
                 found.with_some_help(copy.map(|copy| format!("write `{copy}`")))
             }
+            EQUALS if !self.registry.compared(ty).has_function => found.with_help("compare the two with `==`"),
+            KEY if owner.is_some_and(|owner| self.registry.keyed.contains(owner)) => {
+                found.with_help("only a map can use its `key`, because each type gives something else there")
+            }
             // A file collects nothing that `flush` could write.
             "flush" if owner.is_some_and(|owner| self.registry.declared_name(owner) == "std/fs::File") => {
                 found.with_help("a `File` writes at once; `sync()` waits until everything is on the disk")
@@ -411,6 +415,10 @@ impl<'a> FnChecker<'a> {
         let Some((name, def)) = traits.filter(|(_, t)| has_it(t)).min_by_key(|(name, _)| *name) else {
             return found;
         };
+        // `==` needs no `impl`, and a number can't have one.
+        if name == EQUATABLE && !self.registry.compared(ty.behind_pointers()).has_function {
+            return found.with_help("two values are compared with `==`");
+        }
         let help = format!("the trait `{name}` has it, but there is no `impl {} for {}`", short(name), short(owner));
         found.with_label(def.span, "the trait is defined here").with_help(help)
     }
@@ -809,6 +817,14 @@ impl<'a> FnChecker<'a> {
         let Some(id) = self.lookup_var(name).filter(|_| !self.in_closure()) else { return false };
         let is_pointer = matches!(self.vars[id].ty, Type::Ref { .. } | Type::StrView);
         !is_pointer && self.is_last_used_at(id, value.span)
+    }
+
+    /// Notes that the map in `m.get_or_insert(word, 0)` can have the text of `word` itself, because nothing reads it after that.
+    pub(super) fn give_last_text(&mut self, key: &Expr) {
+        let ExprKind::Ident(name) = &key.kind else { return };
+        if self.lookup_var(name).is_some_and(|id| self.vars[id].ty == Type::Str) && self.is_last_use(key) {
+            self.findings.last_texts.insert(key.span);
+        }
     }
 
     /// What to do with a `&x` or `&mut x` where an `x` of the type `expected` itself is needed.

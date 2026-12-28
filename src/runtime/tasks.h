@@ -2178,11 +2178,17 @@ KR_UNUSED static void* kr_worker_run(void* worker) {
  * Each list is a heap: the limit at `n` is never later than those at `2n` and `2n + 1`. So
  * the first one is the earliest. The limits are in the heap itself. A KrWait is on the
  * stack of its task, and the processor may not have seen that memory for a long time, so
- * putting the heap in order must not touch it. */
+ * putting the heap in order must not touch it.
+ *
+ * A list that had many limits gives its memory back when it is empty for a second after the last one of
+ * them. Not at once: on a server, a list can get empty and full again many times in a second. */
 
 #define KR_LIMITS_BITS 6u
 #define KR_LIMITS_LISTS (1u << KR_LIMITS_BITS)
 #define KR_LIMITS_MANY 8u
+/* With room for this many (2 KB) or less, a list keeps its memory. */
+#define KR_LIMITS_KEPT 64u
+#define KR_LIMITS_EMPTY_NS 1000000000
 
 typedef struct KrLimit {
     int64_t limit;
@@ -2198,7 +2204,7 @@ typedef struct KrLimits {
     size_t used;   /* how many slots have ever been used, counted from 1 */
     size_t free;   /* the first free slot, or 0 */
     size_t room;
-    atomic_llong first; /* the earliest limit */
+    atomic_llong first; /* the earliest limit, or when an empty list gives its memory back */
 } KrLimits;
 
 static KrLimits kr_limits[KR_LIMITS_LISTS];
@@ -2258,8 +2264,12 @@ KR_UNUSED static KrWait* kr_limits_take(KrLimits* l, size_t at) {
     return x.wait;
 }
 
-KR_UNUSED static void kr_limits_note_first(KrLimits* l) {
-    int64_t first = l->len > 0 ? l->heap[1].limit : KR_TIME_NEVER;
+/* `last` is the limit that was just taken out. The watcher comes by for it, or earlier. So it hears about a
+ * list that is empty now without a signal, and nobody has to ask for the time. */
+KR_UNUSED static void kr_limits_note_first(KrLimits* l, int64_t last) {
+    int64_t first = KR_TIME_NEVER;
+    if (l->len > 0) first = l->heap[1].limit;
+    else if (l->room > KR_LIMITS_KEPT && last < first - KR_LIMITS_EMPTY_NS) first = last + KR_LIMITS_EMPTY_NS;
     if (first != atomic_load(&l->first)) atomic_store(&l->first, first);
 }
 
@@ -2281,7 +2291,7 @@ KR_UNUSED static void kr_limits_add(KrWait* w) {
         w->slot = ++l->used;
     }
     kr_limits_place(l, (KrLimit){w->limit, w, w->slot}, ++l->len);
-    kr_limits_note_first(l);
+    kr_limits_note_first(l, KR_TIME_NEVER);
     kr_sys_unlock(&l->lock);
     /* The watcher may sleep for longer than this. */
     if (w->limit < atomic_load(&kr_tasks.watcher_until)) {
@@ -2296,9 +2306,21 @@ KR_UNUSED static void kr_limits_remove(KrWait* w) {
     kr_sys_lock(&l->lock);
     if (w->slot != 0) {
         kr_limits_take(l, l->slots[w->slot]);
-        kr_limits_note_first(l);
+        kr_limits_note_first(l, w->limit);
     }
     kr_sys_unlock(&l->lock);
+}
+
+/* `free` alone would keep the memory for this program, because other blocks lie around these. So the system
+ * first gets all whole pages in it. */
+KR_UNUSED static void kr_limits_free(void* block, size_t size) {
+#if defined(__linux__)
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    uintptr_t from = ((uintptr_t)block + page - 1u) & ~(page - 1u);
+    uintptr_t to = ((uintptr_t)block + size) & ~(page - 1u);
+    if (from < to) madvise((void*)from, to - from, MADV_DONTNEED);
+#endif
+    kr_free(block, size);
 }
 
 /* Ends the waits whose limit has passed. Returns how many. */
@@ -2313,7 +2335,19 @@ KR_UNUSED static size_t kr_limits_check(void) {
         KrLimits* l = &kr_limits[i];
         if (atomic_load(&l->first) > now) continue;
         KrWait* won = NULL;
+        KrLimit* heap = NULL;
+        size_t* slots = NULL;
+        size_t room = 0;
         kr_sys_lock(&l->lock);
+        if (l->len == 0 && atomic_load(&l->first) <= now) {
+            /* It is still empty. Others wait for the lock, so the memory is freed after it. */
+            heap = l->heap;
+            slots = l->slots;
+            room = l->room;
+            l->heap = NULL;
+            l->slots = NULL;
+            l->room = l->used = l->free = 0;
+        }
         while (l->len > 0 && l->heap[1].limit <= now) {
             KrWait* w = kr_limits_take(l, 1);
             /* If somebody else has won, the waiter needs this lock before it can go on. So
@@ -2322,8 +2356,12 @@ KR_UNUSED static size_t kr_limits_check(void) {
             w->next = won;
             won = w;
         }
-        kr_limits_note_first(l);
+        kr_limits_note_first(l, now);
         kr_sys_unlock(&l->lock);
+        if (room > 0) {
+            kr_limits_free(heap, room * sizeof(KrLimit));
+            kr_limits_free(slots, room * sizeof(size_t));
+        }
         while (won != NULL) {
             KrWait* next = won->next; /* it is gone after this */
             kr_wait_wake_with(won, &ready);
