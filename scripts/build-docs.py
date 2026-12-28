@@ -7,7 +7,8 @@
 - `docs/changelog.md`, from `CHANGELOG.md`
 - `site/js/docs-index.json`, for the search and for the links in code examples
 
-Run it after a change in docs/ or in the standard library. `--check` only says whether something is old.
+Run it after a change in docs/ or in the standard library. `--check` only says whether something is old, or whether
+the website would show a measured number, see MEASURED.
 """
 
 from __future__ import annotations
@@ -23,6 +24,20 @@ from std_source import Item, Module, modules  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
 MARK = "## Reference\n"
+
+# The website shows no measured numbers, because nobody gets the same ones on another computer. So it says "faster", or
+# "much faster" from two times on. Limits such as `at most 100 ms` and facts such as `16 bytes at a time` are fine.
+COUNT = r"(?:\d[\d.,]*|two|three|four|five|six|seven|eight|nine|ten|several|many)"
+MEASURED = re.compile("|".join([
+    r"\d ?(?:ns|µs|us|cycles|[KMG]i?B/s)\b",
+    r"(?<!at most )(?<!at least )(?<!after )(?<!every )(?<![\d.,])\d[\d.,]* ?ms\b",
+    r"\d ?(?:%|percent\b)",
+    r"\d[^.;:]{0,20} instead of (?:about )?\d",
+    rf"\b{COUNT} times (?:as|faster|slower|less|more|longer)\b|\btwice as\b",
+    r"\bhalf (?:of )?the (?:time|memory|cycles)\b|\bhalf as (?:long|fast|much)\b|\b(?:third|quarter|fifth|tenth|twentieth)s? (?:of the (?:time|memory)|less|more|longer|faster)\b",
+    r"\bRust(?: with \w+)?: \d|\d in Rust\b",
+    r"\b(?:fast|faster|slow|slower|long|longer|less|more|much)\b[^.;:]{0,20}\b(?:as|than) (?:in )?Rust\b",
+]))
 KEYWORDS = "as break continue else enum fail fails false fn for if import in let mut none pub return struct true try when while".split()
 
 
@@ -317,6 +332,22 @@ def changelog() -> str:
     return re.sub(r"^(\s*Before:\n\n\s*```kraken)$", r"\1 old", text, flags=re.M)
 
 
+def measured_numbers() -> list[str]:
+    """The lines of the changelog, also those under "Next", and of the docs that have a measured number in their text."""
+    found = []
+    for path in [ROOT / "CHANGELOG.md", *sorted(DOCS.glob("*.md"))]:
+        if path.name == "changelog.md":  # the same as CHANGELOG.md
+            continue
+        in_code = False
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if line.lstrip().startswith("```"):
+                in_code = not in_code
+            elif not in_code and (hit := MEASURED.search(re.sub(r"`[^`]*`", "``", line))):
+                found.append(f"{path.relative_to(ROOT)}:{number}: `{hit[0].strip()}` is a measured number, and the website shows none. "
+                             "Say it in words, such as `faster`, or `much faster` from two times on")
+    return found
+
+
 def main() -> int:
     check = "--check" in sys.argv
     mods, old, problems = modules(), [], []
@@ -339,6 +370,9 @@ def main() -> int:
     put(DOCS / "changelog.md", changelog())
     if not (DOCS / "ref-a-to-z.md").exists() and not check:
         (DOCS / "ref-a-to-z.md").write_text("# A to Z\n", encoding="utf-8")
+    measured = measured_numbers()
+    for p in measured:
+        print("error:", p)
     if check and old:                    # the index needs the pages as they should be
         print("error: run scripts/build-docs.py, because these are old:", ", ".join(old))
         return 1
@@ -355,7 +389,7 @@ def main() -> int:
         print("error: run scripts/build-docs.py, because these are old:", ", ".join(old))
         return 1
     print(f"{len(index['entries'])} entries, {len(index['terms'])} terms, {len(index['std'])} names in the library;", "wrote" if old else "nothing new", ", ".join(old))
-    return 1 if problems else 0
+    return 1 if problems or measured else 0
 
 
 if __name__ == "__main__":
