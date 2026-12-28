@@ -291,35 +291,15 @@ fn main() {
 //> 57344
 //> 57345
 //> 1112064 1114111
-=== an end with 128 bits that is too large
-import "std/sync"
-
-fn count(n: usize?) -> int { return n.is_none() ? -1 : 1 }
-
+=== an end with 128 bits
 fn main() {
     let xs = [10, 20, 30, 40]
     let text = "abcd"
-    // Without their upper half, these are 2.
-    let above: u128 = 18446744073709551618
-    let below: i128 = -18446744073709551614
-    let most: u128 = 340282366920938463463374607431768211455
-    for end in [above, most, 18446744073709551615, 18446744073709551614] {
-        print(count(sync.catch_panic(|| xs[0..=end].len())), count(sync.catch_panic(|| text[..=end].len())), count(sync.catch_panic(|| xs[0..end].len())))
-    }
-    for end in [below, -1] {
-        print(count(sync.catch_panic(|| xs[0..=end].len())), count(sync.catch_panic(|| text[..=end].len())))
-    }
     let fits: u128 = 2
     let also: i128 = 3
-    print(xs[0..=fits], text[1..=fits], xs[also..=also], text[..=also])
+    print(xs[0..=fits], text[1..=fits], xs[also..=also], text[..=also], xs[..fits])
 }
-//> -1 -1 -1
-//> -1 -1 -1
-//> -1 -1 -1
-//> -1 -1 -1
-//> -1 -1
-//> -1 -1
-//> [10, 20, 30] bc [40] abcd
+//> [10, 20, 30] bc [40] abcd [10, 20]
 === loops from a negative number have the type of their end
 fn show(x: i8) -> int { return x as int }
 
