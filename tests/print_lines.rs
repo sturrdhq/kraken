@@ -247,7 +247,9 @@ fn has_room(socket: &UnixDatagram) {
 
 fn check_writes(way: &str, program: &Path) {
     let (ours, theirs) = UnixDatagram::pair().unwrap();
-    [&ours, &theirs].map(has_room);
+    for end in [&ours, &theirs] {
+        has_room(end);
+    }
     let mut child = Command::new(program).arg("sizes").stdout(Stdio::from(OwnedFd::from(theirs))).spawn().unwrap();
     ours.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut buffer = vec![0; 1 << 20];

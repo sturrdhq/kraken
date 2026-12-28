@@ -8,7 +8,7 @@ use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -293,7 +293,7 @@ fn an_end_in_the_middle_of_writing_leaves_only_whole_lines() {
 }
 
 /// Runs the program with a file that can't get larger than 10 or 20 KB, depending on the shell.
-fn with_a_full_disk(program: &PathBuf, args: &str) -> (Option<i32>, String, String) {
+fn with_a_full_disk(program: &Path, args: &str) -> (Option<i32>, String, String) {
     let file = program.with_extension(format!("{}.txt", args.replace(' ', "-")));
     let script = format!("trap '' XFSZ; ulimit -f 20; exec {} {args} > {}", program.display(), file.display());
     let out = Command::new("sh").args(["-c", &script]).output().expect("run a shell");
