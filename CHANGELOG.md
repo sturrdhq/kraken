@@ -12,6 +12,8 @@ What comes with the next version. Each branch adds its line here, and the headin
 - The editor shows it at once when a library can reach more than `kraken.lock` says. Before, only `kraken add` and a build did.
 - `kraken reach` also shows a `test` that uses nothing but a built-in function such as `read_file`. And there is a note when a folder in `examples/` or `tests/` has the name of the library.
 - The list of functions after a crash says `Point.string`, and no longer `Point.string$show`.
+- A program that knows the types of `std/tls` but never makes a connection, a server or a list of certificates no longer has the library for TLS in it. Its first build takes seconds less, too.
+- The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
 
 ## 0.4.0
 
