@@ -16,6 +16,7 @@ use super::limits::EarlyDefault;
 use super::nothing::{self, Nothing};
 use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
+use super::numbers::{Signs, becomes_number, number_behind};
 use super::taken::TakenAlong;
 use super::traits::type_named;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl, without_modules};
@@ -179,6 +180,8 @@ pub(super) struct Findings {
     pub(super) expr_types: HashMap<Span, Type>,
     /// Every expression with a `&str` that is copied, because a `str` is needed there.
     pub(super) text_copies: HashSet<Span>,
+    /// The `*` in front of each `&int` that is read, because an `int` is needed there.
+    pub(super) signs: Signs,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
     /// Every `word` in `m.get_or_insert(word, 0)` that nothing reads after that, so the map can have its text.
@@ -788,6 +791,7 @@ impl Rewrite for Findings {
             }
             _ => {}
         }
+        self.signs.write(expr);
     }
 }
 
@@ -1067,6 +1071,11 @@ fn is_known_result(ty: &Type) -> bool {
         Type::Fallible { ok, err } => is_known_result(ok) && is_known(err),
         ty => is_known(ty),
     }
+}
+
+/// Whether an `actual` is copied where `wanted` is needed: a `&str` for a `str`, or a `&int` for an `int`.
+fn is_read_as(wanted: &Type, actual: &Type) -> bool {
+    becomes_str(wanted, actual) || becomes_number(wanted, actual)
 }
 
 /// Literals fit several types, so they only decide a type parameter when nothing else does.
@@ -1649,7 +1658,11 @@ impl<'p> ProgramChecker<'p> {
                 if self.has_new_names() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
                     self.use_findings(&f.key(), kind, findings);
-                } else if !(findings.shown.is_empty() && findings.compared.is_empty() && findings.taken.is_empty()) {
+                } else if !(findings.shown.is_empty()
+                    && findings.compared.is_empty()
+                    && findings.taken.is_empty()
+                    && findings.signs.is_empty())
+                {
                     walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut findings);
                 }
                 return decl;
@@ -2359,6 +2372,7 @@ impl<'a> FnChecker<'a> {
                 self.fit(result, inside_optional(result, expected), params, found);
             }
         }
+        self.numbers_are_values(params, found, args);
         // What one closure gives can be what the next one takes.
         let mut before = usize::MAX;
         while before != found.len() && params.iter().any(|p| !found.contains_key(p)) {
@@ -2368,6 +2382,26 @@ impl<'a> FnChecker<'a> {
                     ExprKind::Closure(closure) => self.solve_with_closure(params, found, written, arg, closure),
                     _ => self.solve_with_function(params, found, written, arg),
                 }
+            }
+        }
+    }
+
+    /// In `first(n, 1)` with `n: &int`, `T` is `int`: one of the arguments is a number, and the pointer to one can be read. A list
+    /// of pointers can't, so with `find(&pointers, 1)`, `T` stays what it is.
+    fn numbers_are_values(&mut self, params: &[String], found: &mut HashMap<String, Type>, args: &[(&TypeExpr, &'a Expr)]) {
+        for (written, arg) in args {
+            let TypeKind::Named(name) = &written.kind else { continue };
+            let Some(number) = found.get(name).filter(|_| params.contains(name)).and_then(number_behind).cloned() else {
+                continue;
+            };
+            let is_part = |(written, _): &(&TypeExpr, &Expr)| {
+                !matches!(written.kind, TypeKind::Named(_)) && mentions(written, &|other: &str| other == name)
+            };
+            if args.iter().any(is_part) || number_behind(&self.type_of(arg).0).is_some() {
+                continue;
+            }
+            if self.type_if(arg, Some(&number)).0 == number {
+                found.insert(name.clone(), number);
             }
         }
     }
@@ -2501,13 +2535,13 @@ impl<'a> FnChecker<'a> {
             self.solve(params, found, args, result, expected);
             return;
         };
-        // With `copied`, a `&str` fits a `str` too.
+        // With `copied`, a `&str` fits a `str` too, and a `&int` an `int`.
         let fits = |me: &Self, found: &HashMap<String, Type>, copied: bool| {
             let ty = match me.filled_in_call(result, params, found) {
                 Some(Type::Optional(inner)) if before != Before::Nothing => Some(*inner),
                 ty => ty,
             };
-            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty) || copied && becomes_str(expected, &ty))
+            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty) || copied && is_read_as(expected, &ty))
         };
         if before != Before::Nothing {
             let guessed = self.guessed;
@@ -2545,7 +2579,7 @@ impl<'a> FnChecker<'a> {
                         return true;
                     }
                     has_copies = true;
-                    becomes_str(&wanted, &actual)
+                    is_read_as(&wanted, &actual)
                 })
             }
         });

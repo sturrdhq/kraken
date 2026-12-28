@@ -34,6 +34,7 @@ mod limits;
 mod lists;
 mod map_keys;
 mod nothing;
+mod numbers;
 mod own_names;
 mod quoted;
 mod stmts;
@@ -953,6 +954,8 @@ struct FnChecker<'a> {
     path_goes_on: bool,
     /// The next expression is only read, so its text isn't copied: see `check_read`.
     only_reads: bool,
+    /// The next expression has to be a number, so a pointer to one is read: see `check_number`.
+    needs_number: bool,
     /// The name in the call that is being checked, if it is the value of a `try` or stands right before an `else`.
     call_before_else: Option<(Span, After)>,
     /// The expression that is a statement of its own right now, so nothing uses its value.
@@ -1080,6 +1083,7 @@ impl<'a> FnChecker<'a> {
             pinned: Vec::new(),
             path_goes_on: false,
             only_reads: false,
+            needs_number: false,
             call_before_else: None,
             statement: None,
             closing_now: None,

@@ -10,6 +10,7 @@
 //! `Findings::expr_types`, and every other expression whose text is copied in `Findings::text_copies`. The IR reads it
 //! there, so the two always agree.
 
+use super::numbers::is_lent;
 use super::*;
 
 /// The type of a text in quotes where `expected` is needed: a `&str`, unless that has to be a `str`, a `&[u8]`, or a pointer
@@ -28,9 +29,11 @@ fn quoted_type(expected: Option<&Type>) -> Type {
 pub(super) struct Values {
     /// The texts in quotes.
     quoted: Vec<Span>,
-    others: Vec<Span>,
+    pub others: Vec<Span>,
     /// The `? :`, `if` and `when` around them.
-    branches: Vec<Span>,
+    pub branches: Vec<Span>,
+    /// Whether one of the others has a `&` in front.
+    pub has_lent: bool,
 }
 
 impl Values {
@@ -63,7 +66,10 @@ impl Values {
                 arms.iter().for_each(|arm| self.add_block(&arm.body));
             }
             ExprKind::Block(block) => self.add_block(block),
-            _ => self.others.push(expr.span),
+            _ => {
+                self.has_lent |= is_lent(expr);
+                self.others.push(expr.span);
+            }
         }
     }
 
@@ -175,12 +181,12 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Makes the values from `before` a `str` if the one after them is a `str`, as in `known ? "none" : name` and
-    /// `["none", name]`. `ty` is their type so far. True if they did.
-    pub(super) fn follow_str(&mut self, ty: &mut Type, next: &Type, before: impl FnOnce() -> Values) -> bool {
+    /// `["none", name]`. `ty` is their type so far. True if they did. The same goes for numbers: see `follow_number`.
+    pub(super) fn follow_next(&mut self, ty: &mut Type, next: &Type, before: impl FnOnce() -> Values) -> bool {
         if *ty != Type::StrView || *next.in_sum() != Type::Str {
-            return false;
+            return self.follow_number(ty, next, before);
         }
-        let Values { quoted, others, branches } = before();
+        let Values { quoted, others, branches, .. } = before();
         let places = quoted.into_iter().chain(branches);
         self.findings.expr_types.extend(places.map(|place| (place, Type::Str)));
         self.findings.text_copies.extend(others);
@@ -188,10 +194,10 @@ impl<'a> FnChecker<'a> {
         true
     }
 
-    /// The same for a value: a `str` of its own doesn't point to anything.
-    pub(super) fn follow_as_str(&mut self, info: &mut ExprInfo, next: &Type, before: impl FnOnce() -> Values) {
-        if self.follow_str(&mut info.ty, next, before) {
-            *info = ExprInfo { diverges: info.diverges, ..ExprInfo::primitive(Type::Str) };
+    /// The same for a value: a `str` of its own and a number don't point to anything.
+    pub(super) fn follow_as_value(&mut self, info: &mut ExprInfo, next: &Type, before: impl FnOnce() -> Values) {
+        if self.follow_next(&mut info.ty, next, before) {
+            *info = ExprInfo { diverges: info.diverges, ..ExprInfo::primitive(info.ty.clone()) };
         }
     }
 }
