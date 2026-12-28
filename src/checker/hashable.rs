@@ -7,7 +7,8 @@
 use super::map_keys::{Instead, key_instead, why_no_key, with_way};
 use super::*;
 use crate::names::without_impl;
-use crate::types::{Compared, HASHABLE, KEY, NoKey, OwnKey, WhyNoKey, behind_reads};
+use crate::types::{Compared, EQUALS, HASHABLE, KEY, NoKey, OwnKey, WhyNoKey};
+use std::collections::BTreeSet;
 
 /// Whether an `impl` of this trait can have the function `name`, although the trait itself doesn't say so.
 pub(super) fn is_key(of_trait: &str, name: &str) -> bool {
