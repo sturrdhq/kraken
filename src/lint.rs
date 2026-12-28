@@ -198,15 +198,15 @@ fn without_lines(mut tokens: Vec<Token>) -> Vec<Token> {
 
 /// True if a module is the one of the opened file, or needs it.
 pub fn leads_back(project: &Project, module: usize) -> bool {
-    leads_to(project, module, 0)
+    leads_to(project, module, |other| other == 0)
 }
 
-/// True if a module is this other one, or needs it.
-fn leads_to(project: &Project, module: usize, other: usize) -> bool {
+/// True if a module is one of these others, or needs one of them.
+pub fn leads_to(project: &Project, module: usize, is_there: impl Fn(usize) -> bool) -> bool {
     let mut seen = vec![false; project.modules.len()];
     let mut left = vec![module];
     while let Some(module) = left.pop() {
-        if module == other {
+        if is_there(module) {
             return true;
         }
         if !std::mem::replace(&mut seen[module], true) {
@@ -246,7 +246,7 @@ fn two_impls(project: &Project, error: &Diagnostic) -> Option<Lint> {
     let first = error.labels.iter().find(|l| l.span != error.span)?;
     let (one, other) = (module(error.span), module(first.span));
     let file = &project.files[0];
-    let needs = |import: usize, module: usize| leads_to(project, import, module);
+    let needs = |import: usize, module: usize| leads_to(project, import, |other| other == module);
     if file
         .imports
         .iter()
