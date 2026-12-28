@@ -19,6 +19,14 @@ pub enum Body {
     pub fn is_empty(&self) -> bool { return self.bytes().is_empty() }
 }
 
+/// What happens with the connection after the start of a response, instead of the next request.
+enum Then {
+    /// See `Response.take_over`.
+    Upgrade(run: fn(Connection))
+    /// See `Response.stream`.
+    Stream(run: fn(Connection))
+}
+
 /// What a server sends back. `to_bytes` adds the headers that say how long it is and whether the
 /// connection stays open, and ignores such headers in `headers`.
 ///
@@ -29,8 +37,8 @@ pub struct Response {
     pub body: Body
     // Closes the connection after this response, also if the other side could use it again.
     pub close: bool
-    // What happens with the connection after this response, instead of the next request.
-    then: (fn(Connection))?
+    // Who gets the connection after the start of this response.
+    then: Then?
 
     pub fn new(status: Status) -> Response {
         return Response(
@@ -144,7 +152,35 @@ pub struct Response {
         )
         let mut response = Response.new(Status.SwitchingProtocols)
         response.headers.items.push(Header(name: str("upgrade"), value: str(protocol)))
-        response.then = run
+        response.then = Then.Upgrade(run)
+        return response
+    }
+
+    /// Sends an answer bit by bit, such as news for a browser that come when they happen. The visitor gets the start of
+    /// the response at once, and `run` writes the rest. The answer ends when `run` returns.
+    ///
+    ///     fn ticks(_request: &Request) -> Response { return Response.stream("text/event-stream", tick) }
+    ///
+    ///     fn tick(conn: Connection) {
+    ///         let mut conn = conn
+    ///         // `Ready` would mean that the visitor has left, because they have nothing more to say.
+    ///         while conn.wait(1000) == WakeReason.TimedOut {
+    ///             conn.write_str("data: tick\n\n", 5000) else _ { return }
+    ///         }
+    ///     }
+    ///
+    /// Nobody knows before how long the answer is. So a visitor can't see whether it was complete or the connection broke.
+    /// Say it at the end of the content if that matters.
+    ///
+    /// Limits, panics, memory and the end of the server are the same as for `take_over`, and these connections have a
+    /// place in `ServerConfig.max_taken_connections` too. For a HEAD request, the visitor only gets the start.
+    pub fn stream(kind: &str, run: fn(Connection)) -> Response {
+        assert(
+            !kind.is_empty() && !has_control(kind),
+            "`Response.stream` needs a type, such as `text/event-stream`",
+        )
+        let mut response = Response.with_type(Status.Ok, kind, [])
+        response.then = Then.Stream(run)
         return response
     }
 
@@ -173,7 +209,10 @@ pub struct Response {
     }
 
     /// Whether the connection can be used again after this response to `request`.
-    pub fn keeps_open(&self, request: &Request) -> bool { return request.keep_alive && !self.close }
+    pub fn keeps_open(&self, request: &Request) -> bool {
+        // The end of the connection is the only end that a stream has.
+        return request.keep_alive && !self.close && !self.is_stream()
+    }
 
     /// Returns the bytes to send as the answer to `request`.
     pub fn to_bytes(&self, request: &Request) -> [u8] {
@@ -201,6 +240,14 @@ pub struct Response {
         return out
     }
 
+    fn is_stream(&self) -> bool {
+        let then = &self.then else { return false }
+        when then {
+            Upgrade(_) { return false }
+            Stream(_) { return true }
+        }
+    }
+
     /// These never have a body, and a length would confuse some programs.
     fn has_body(&self) -> bool {
         return self.status != Status.NoContent &&
@@ -208,9 +255,16 @@ pub struct Response {
             self.status != Status.SwitchingProtocols
     }
 
-    /// Returns what the visitor gets if the connection can't change to what this response wants, or this response if it
-    /// can. `is_old` says if the request came with HTTP/1.0.
+    /// Returns what the visitor gets if this request can't have this response, or this response if it can. `is_old` says
+    /// if the request came with HTTP/1.0.
     fn checked(self, request: &Request, is_old: bool) -> Response {
+        if self.is_stream() && self.has_body() { return self }
+        if self.is_stream() {
+            os.eprint(
+                f"a response with the status {self.status.code()} has no content, so it can't be a stream",
+            )
+            return Response.error(Status.InternalServerError)
+        }
         if self.status != Status.SwitchingProtocols || self.then.is_none() {
             os.eprint("the status `SwitchingProtocols` and `Response.take_over` only work together")
             return Response.error(Status.InternalServerError)
@@ -252,7 +306,7 @@ pub struct Response {
             add_header(&mut out, &header.name, &header.value)
         }
         if !date.is_empty() { add_header(&mut out, "date", date) }
-        if self.has_body() {
+        if self.has_body() && !self.is_stream() {
             add_text(&mut out, "content-length: ")
             add_number(&mut out, self.body.len())
             add_text(&mut out, "\r\n")

@@ -29,7 +29,7 @@ pub struct ServerConfig {
     pub shutdown_timeout_ms: int
     // How many requests can come over one connection. 0 is for any number.
     pub max_requests_per_conn: int
-    // How many connections can be taken over at once, see `Response.take_over`. The next visitor who wants that gets a
+    // How many connections can be taken over at once, see `Response.take_over` and `stream`. The next visitor gets a
     // 503. 0 is for none. The ones that wait without a task count too. Each one with a task also counts for the limit of
     // tasks, which is 16384 on many Linux computers. If they took all of them, nobody would get a normal page.
     pub max_taken_connections: int
@@ -839,7 +839,13 @@ fn answer_all[A](
             half.visitor.count != config.max_requests_per_conn &&
             !net.stopping()
         let mut start = response.start(keep_open, date.text_for(&response, config))
-        if let run = response.then.take() {
+        // Only a stream gets here after a HEAD, and then the start is all.
+        if is_head { response.then = none }
+        if let then = response.then.take() {
+            let run = when then {
+                Upgrade(run) { run }
+                Stream(run) { run }
+            }
             if let place = take_place(&site.taken, config.max_taken_connections) {
                 stream.write_all(&start, config.write_timeout_ms) else _ { return Next.Nothing }
                 return Next.TakenOver(run, place)
