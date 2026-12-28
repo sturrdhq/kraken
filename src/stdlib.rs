@@ -1288,6 +1288,7 @@ fn wait_each_only_or_fail[E](tasks: [Task[void fails E]]) fails E {
 }
 
 /// Sets how many tasks can be open at the same time, at least 1. One more `spawn` waits until one of them has ended.
+/// If each of them waits for another one to end, that `spawn` is a panic.
 ///
 /// Without this, it is 65,536 on macOS. On Linux it is a quarter of `vm.max_map_count`, but at least 16,384 and at
 /// most 65,536.
