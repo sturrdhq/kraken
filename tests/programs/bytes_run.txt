@@ -431,3 +431,71 @@ fn main() {
     print(es)
 }
 //> [B(a: [108, 111, 110, 103], b: "x")]
+
+=== numbers_in_bytes
+--- main.kr
+// Each number is put together by hand too, at every place, in a list, an array, a part of a list and a field.
+struct Packet { head: [u8; 24], body: [u8] }
+
+const TABLE: [u8; 8] = [0x01, 0x82, 0x03, 0x84, 0x05, 0x86, 0x07, 0x88]
+
+fn by_hand(data: &[u8], at: usize, size: usize, big_first: bool) -> u64 {
+    let mut n = 0u64
+    for i in 0..size { n = n << 8 | data[at + (big_first ? i : size - 1 - i)] as u64 }
+    return n
+}
+
+fn read_all(data: &[u8], at: int) {
+    let from = at as usize
+    let room = data.len() - from
+    if room >= 2 {
+        assert(data.read_u16_le(at) as u64 == by_hand(data, from, 2, false))
+        assert(data.read_u16_be(at) as u64 == by_hand(data, from, 2, true))
+    }
+    if room >= 4 {
+        assert(data.read_u32_le(at) as u64 == by_hand(data, from, 4, false))
+        assert(data.read_u32_be(at) as u64 == by_hand(data, from, 4, true))
+    }
+    if room >= 8 {
+        assert(data.read_u64_le(at) == by_hand(data, from, 8, false))
+        assert(data.read_u64_be(at) == by_hand(data, from, 8, true))
+    }
+}
+
+fn write_all(data: &mut [u8], at: usize, n: u64) {
+    data.write_u64_le(at, n)
+    assert(by_hand(data, at, 8, false) == n)
+    data.write_u64_be(at, n)
+    assert(by_hand(data, at, 8, true) == n)
+    data.write_u32_le(at + 1, n as u32)
+    assert(by_hand(data, at + 1, 4, false) == n & 0xffff_ffff)
+    data.write_u32_be(at + 1, n as u32)
+    assert(by_hand(data, at + 1, 4, true) == n & 0xffff_ffff)
+    data.write_u16_le(at + 6, n as u16)
+    assert(by_hand(data, at + 6, 2, false) == n & 0xffff)
+    data.write_u16_be(at + 6, n as u16)
+    assert(by_hand(data, at + 6, 2, true) == n & 0xffff)
+}
+
+fn main() {
+    let mut data: [u8] = []
+    for i in 0..24 { data.push((i * 37 + 200) as u8) }
+    let mut packet = Packet(head: [7u8; 24], body: data.copy())
+    for at in 0..25 { read_all(&data, at) }
+    for at in 0usize..17 {
+        write_all(&mut data, at, 0xfedc_ba98_7654_3210)
+        packet.head.write_u64_le(at, 0x8000_0000_0000_0001)
+        write_all(&mut packet.body, at, at as u64)
+        read_all(&packet.head, at as int)
+    }
+    // Nothing next to the bytes changes.
+    let mut row = [255u8; 12]
+    row.write_u64_be(2, 0)
+    print(row, TABLE.read_u16_be(1), TABLE.read_u32_le(4) as i32, TABLE[3..].read_u32_be(1))
+    print(f"{TABLE.read_u64_le(0):x} {TABLE.read_u64_be(0):x}")
+    packet.head.write_u32_be(packet.body.len() - 4, packet.head.read_u32_le(20))
+    print(packet.head[20..], packet.body.len())
+}
+//> [255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255] 33283 -2012772859 92669832
+//> 8807860584038201 182038405860788
+//> [128, 0, 0, 0] 24

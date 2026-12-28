@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Several bytes as one number**: `data.read_u32_le(at)` reads 4 bytes of a `[u8]` or `[u8; N]` from `at` on, and `data.write_u64_be(at, n)` writes 8. The number is a `u16`, `u32` or `u64`, and `_le` (the smallest part first) or `_be` (the largest part first) is always in the name. If the bytes go past the end, the program stops: `list index out of bounds: 8 bytes at index 5, len 10`.
+
 ## 0.4.0
 
 ### Libraries
