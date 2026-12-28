@@ -183,7 +183,9 @@ typedef struct KrTask {
     size_t size;
     uint8_t* low; /* the lowest byte of its stack, or NULL if it has not started */
     atomic_int state;
-    bool is_note;         /* waits for a connection before it starts, see events.h */
+    /* Only for whoever has the task just now, because the two share a byte. */
+    bool is_note : 1;     /* waits for a connection before it starts, see events.h */
+    bool goes_first : 1;  /* was ready before all in the shared list, see `kr_worker_sleep` */
     atomic_bool hurries;  /* it was just given a lock, see KR_GIVEN */
     atomic_uchar hurried; /* how often, since it was last in KR_IN_TURN */
     bool serves;          /* belongs to the visitors of a server, see `kr_serves_here` */
@@ -902,6 +904,7 @@ KR_UNUSED KR_NOINLINE static KrTask* kr_shared_pop_some(KrWorker* w, KrKind kind
     size_t taken = 0;
     while (list->first != NULL && taken < part) {
         KrTask* next = list->first->next;
+        list->first->goes_first = true;
         if (taken > 0 && !kr_queue_push(&w->ready[kind], list->first)) break;
         list->first = next;
         taken++;
@@ -1044,6 +1047,12 @@ KR_UNUSED static void kr_tasks_look(void) {
     kr_sys_unlock(&kr_tasks.lock);
 }
 
+/* Puts it into the queue of the worker that runs this code, if there is room. */
+KR_UNUSED static bool kr_task_ready_here(KrWorker* w, KrTask* t, KrKind kind) {
+    t->goes_first = atomic_load_explicit(&kr_tasks.shared[kind].len, memory_order_relaxed) == 0;
+    return kr_queue_push(&w->ready[kind], t);
+}
+
 /* `w` is the worker that runs this code, or NULL. */
 KR_UNUSED static void kr_task_ready_on(KrWorker* w, KrTask* t, KrKind kind) {
     if (kind == KR_IN_TURN || kind == KR_YIELDED) atomic_store_explicit(&t->hurried, 0, memory_order_relaxed);
@@ -1052,7 +1061,7 @@ KR_UNUSED static void kr_task_ready_on(KrWorker* w, KrTask* t, KrKind kind) {
         atomic_fetch_add_explicit(&t->hurried, 1u, memory_order_relaxed);
         kind = KR_GIVEN;
     }
-    if (w == NULL || kind == KR_GIVEN || !kr_queue_push(&w->ready[kind], t)) {
+    if (w == NULL || kind == KR_GIVEN || !kr_task_ready_here(w, t, kind)) {
         kr_sys_lock(&kr_tasks.lock);
         kr_list_push_task(&kr_tasks.shared[kind], t);
         kr_sys_unlock(&kr_tasks.lock);
@@ -1064,7 +1073,7 @@ KR_UNUSED static void kr_task_ready_on(KrWorker* w, KrTask* t, KrKind kind) {
 KR_UNUSED static void kr_ready_add(KrReady* r, KrTask* t) {
     KrWorker* w = kr_worker_here();
     atomic_store_explicit(&t->hurried, 0, memory_order_relaxed);
-    if (w != NULL && kr_queue_push(&w->ready[KR_IN_TURN], t)) kr_tasks_look();
+    if (w != NULL && kr_task_ready_here(w, t, KR_IN_TURN)) kr_tasks_look();
     else kr_list_push_task(&r->list, t);
 }
 
@@ -1585,13 +1594,19 @@ KR_UNUSED static void kr_worker_stop_searching(KrWorker* w) {
 KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
     KrTasks* p = &kr_tasks;
     kr_sys_lock(&p->lock);
-    /* If too many are awake, it can have tasks left. They were ready before those in the shared list, so they
-     * go to its front. */
+    /* If too many are awake, it can have tasks left. Those that were ready before the shared ones go to the front of
+     * the list, all others to its end. With long turns, a worker may have to sleep after each one. If all went to the
+     * front, those at the end would never have a turn. If all went to the end, some could go round forever, because
+     * whoever wakes up takes several and does one. This way, if there is one worker, nobody waits for more than one
+     * turn of each other task. With several it can be a few times as many, because they may give back in any order. */
     for (int kind = 0; kind < KR_QUEUES; kind++) {
         KrTaskList mine = {NULL, NULL, 0};
-        for (KrTask* t; (t = kr_queue_pop(&w->ready[kind])) != NULL;) kr_list_push_task(&mine, t);
-        if (mine.first == NULL) continue;
         KrTaskList* to = &p->shared[kind];
+        for (KrTask* t; (t = kr_queue_pop(&w->ready[kind])) != NULL;) {
+            kr_order_take(t);
+            kr_list_push_task(t->goes_first || to->first == NULL ? &mine : to, t);
+        }
+        if (mine.first == NULL) continue;
         mine.last->next = to->first;
         if (to->first == NULL) to->last = mine.last;
         to->first = mine.first;
