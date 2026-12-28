@@ -65,8 +65,7 @@ pub struct Sha512 {
         if n - pos >= 128 {
             let mut w = [0u64; 80]
             while n - pos >= 128 {
-                for i in 0usize..16 { w[i] = data.read_u64_be(pos + i * 8) }
-                sha512_compress_words(&mut self.state, &mut w)
+                sha512_compress(&mut self.state, data[pos..pos + 128], &mut w)
                 pos += 128
             }
         }
@@ -134,11 +133,12 @@ const SHA512_K: [u64; 80] = [
 
 fn sha512_compress_block(state: &mut [u64; 8], block: &[u8; 128]) {
     let mut w = [0u64; 80]
-    for i in 0usize..16 { w[i] = block.read_u64_be(i * 8) }
-    sha512_compress_words(state, &mut w)
+    sha512_compress(state, block[..], &mut w)
 }
 
-fn sha512_compress_words(state: &mut [u64; 8], w: &mut [u64; 80]) {
+/// Works on the 128 bytes of `data`. `w` is only room for the words.
+fn sha512_compress(state: &mut [u64; 8], data: &[u8], w: &mut [u64; 80]) {
+    for i in 0usize..16 { w[i] = data.read_u64_be(i * 8) }
     for i in 16usize..80 {
         let x = w[i - 15]
         let y = w[i - 2]
