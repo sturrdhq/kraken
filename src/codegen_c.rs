@@ -13886,6 +13886,8 @@ KR_UNUSED KR_NOINLINE static void kr_show_start(KrShown* shown, KrStr* to) {
 
 KR_UNUSED KR_NOINLINE static void kr_show_end(const KrShown* shown) { *kr_shown_here() = shown->outer; }
 
+KR_UNUSED KR_COLD KR_NOINLINE static bool kr_show_is_open(void) { return *kr_shown_here() != NULL; }
+
 /* The task crashes. The next line starts on a line of its own. */
 KR_COLD KR_NOINLINE static void kr_show_cut(void) {
     KrShown** here = kr_shown_here();
@@ -13893,7 +13895,7 @@ KR_COLD KR_NOINLINE static void kr_show_cut(void) {
     *here = NULL;
     for (; shown != NULL; shown = shown->outer) {
         struct iovec parts[2] = {{shown->text->ptr, shown->text->len}, {(char[]){'\n'}, 1}};
-        if (shown->text->len > 0 || kr_line.holds) (void)kr_line_out(parts, 2, true);
+        if (shown->text->len > 0 || kr_line.holds || kr_writers_in_line()) (void)kr_line_out(parts, 2, true);
     }
 }
 
