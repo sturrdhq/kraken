@@ -1958,6 +1958,20 @@ On macOS, the system itself decides about certificates, and that needs two frame
 
 A library can have functions that a program doesn't use, so `tls_that_runs` first follows the calls from `main`, or from the tests. A function also counts if something that runs only names it, as a value or in a closure. `close`, `equals` and the function of an `impl Debug` always count, because the C code calls these where the program only drops, compares or shows a value. They count even if the program never has a value of their type. So a `close` that makes a connection is enough to get the library, but one that only closes a `TlsStream` isn't. **New C code that calls a function of the program by its name has to be added there.** If it is missing, the program ends with a message when it gets to the function that was left out.
 
+### Why AWS-LC isn't compiled for size
+
+A program with TLS has about 3.4 MB on Linux with x86-64, and one in Rust with rustls and ring about 3.0. Three ways to make it smaller were measured on 2026-12-28 with a small program, and none of them is used:
+
+| Way | Linux x86-64 | Why not |
+| --- | --- | --- |
+| as it is, `-O3` | 3.39 MB | |
+| `-Os` | 2.98 MB | It can put a key at risk, see below. The time is almost the same. |
+| `-Os`, without the tables for unwinding | 2.83 MB | After a stack overflow inside of AWS-LC, the list of functions is empty on Linux. |
+| `-O3`, without AVX-512 | 2.66 MB | 1,000 MB take a server 280 ms of processor time instead of 119, and a client 323 instead of 191. |
+
+- **The risk of `-Os`:** code that calculates with a key must not have a branch that depends on it, or somebody can measure the time and find out the key. With `-Os`, clang 15 to 18 once made such a branch out of code that had none (CVE-2024-37880, in the reference code of Kyber). AWS-LC has other code there, and valgrind found no such place in it with clang 18 on x86-64. But users compile it with any clang from 14 on, also for ARM, and its makers only test `-O3` for most of it.
+- **`-Os` only for files that never see a key** saves too little. On a Mac with ARM, `-Os` saves 420 KB, and 342 of them are in `crypto/fipsmodule/bcm.c`, which has all ciphers and curves in it. Everything in `ssl` saves 22 KB, `x509` 14, `asn1` 3, `bio`, `err` and `obj` together 3.
+
 ### The one value that belongs to the whole program
 
 Kraken has no variables outside of functions. But calls with `std/http` use a connection again that an earlier call has opened, also if another part of the program made that call. So the compiler writes one function of the library itself, `the_pool` in `stdlib/http/pool.kr`: it makes the list of connections with the first call, and gives a handle of the same one each time. No program can reach it, and nothing else in the library works like that.
