@@ -1591,7 +1591,8 @@ KR_UNUSED static KrTask* kr_worker_next_in_turn(KrWorker* w) {
     else kr_worker_takes(w, KR_YIELDED);
     if (t == NULL) return kr_worker_next_of(w, KR_IN_TURN); /* somebody else has taken it */
     w->others = 0;
-    w->others_most = yielded == 0 ? 1u : kr_queue_len(&w->ready[KR_IN_TURN]) / yielded + 1u;
+    unsigned others = kr_queue_len(&w->ready[KR_IN_TURN]);
+    w->others_most = others < yielded || yielded == 0 ? 1u : others / yielded + 1u; /* a division takes long */
     return t;
 }
 
