@@ -45,6 +45,20 @@ fn main() {
 
 They can be combined in any way. A pointer such as `&str` can be written, but not read.
 
+The names in an object are text. So the key of a map has to be a text, a whole number of up to 64 bits, an enum without values, or a type that is a text in JSON, such as a [`Uuid`](std-uuid.md):
+
+```kraken
+import "std/json"
+
+enum Color { Red, Green }
+
+fn main() {
+    let stock: [Color: int] = [Color.Green: 2]
+    print(json.stringify(&stock))
+}
+//> {"Green":2}
+```
+
 Functions can't have JSON. The compiler says which field is the problem.
 
 ## Enums

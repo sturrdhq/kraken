@@ -344,7 +344,11 @@ let x = divide(10.0, 0.0)<mark>.unwrap_or(</mark>0.0<mark>)</mark>;</code></pre>
 <span class="d">   |</span>          --- moved here
 <span class="d">13 |</span>     print(kai.age)
 <span class="d">   |</span>           <span class="k">^^^ used here after move</span>
-<span class="d">   =</span> <span class="h">help</span>: borrow it with `&amp;kai`, or copy it with `kai.copy()`
+<span class="d">   =</span> <span class="h">note</span>: each `User` has one owner at a time, and
+     since then that isn't `kai` any more
+<span class="d">   =</span> <span class="h">help</span>: write `&amp;kai` there if it only has to be
+     read, or give a copy away:
+               save(kai.copy())
 
 1 error, 0 warnings</code></pre>
         <p>You handed <code>kai</code> to <code>save()</code>, so <code>main</code> doesn't own it anymore. Caught before a single line runs.</p>

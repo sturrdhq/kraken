@@ -28,7 +28,7 @@ impl Fit {
 }
 
 /// The text of a literal such as `"5"`, if it is written on one line and exactly like that.
-fn plain_text(value: &Expr) -> Option<&str> {
+pub(super) fn plain_text(value: &Expr) -> Option<&str> {
     let ExprKind::Literal(Literal::Str(text)) = &value.kind else { return None };
     let written: usize = text.chars().map(|c| if matches!(c, '\n' | '\t' | '\r' | '\\' | '"' | '\0') { 2 } else { c.len_utf8() }).sum();
     (value.span.end - value.span.start == written + 2).then_some(text)
@@ -169,22 +169,21 @@ fn one_text(left: &Expr, right: &Expr, whole: Option<&Expr>) -> Option<Edits> {
     let mut change = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         let (is_first, is_last) = (i == 0, i + 1 == parts.len());
-        if !is_first {
-            change.push((Span::new(parts[i - 1].span.end, part.span.start), String::new()));
-        }
         let Span { start, end, .. } = part.span;
+        // The `+` before it goes too.
+        let from = if is_first { start } else { parts[i - 1].span.end };
         let is_formatted = matches!(part.kind, ExprKind::Format(_));
         if is_formatted || matches!(part.kind, ExprKind::Literal(Literal::Str(_))) {
             if !is_formatted {
                 plain_text(part).filter(|text| !text.contains(['{', '}']))?;
             }
-            let opening = Span::new(start, start + 1 + usize::from(is_formatted));
+            let opening = Span::new(from, start + 1 + usize::from(is_formatted));
             change.push((opening, if is_first { "f\"" } else { "" }.to_string()));
             if !is_last {
                 change.push((Span::new(end - 1, end), String::new()));
             }
         } else {
-            change.push((at(start), if is_first { "f\"{" } else { "{" }.to_string()));
+            change.push((Span::new(from, start), if is_first { "f\"{" } else { "{" }.to_string()));
             change.push((at(end), if is_last { "}\"" } else { "}" }.to_string()));
         }
     }
@@ -233,8 +232,15 @@ impl FnChecker<'_> {
                 let help = "`as` makes a 1 of `true` and a 0 of `false`";
                 Some(Fit::new(help, behind(value, "", &format!(" as {expected}"))))
             }
-            (Type::Int(_), Type::Char) => {
+            (Type::Int(to), Type::Char)
+                if *to == IntType::U8 || matches!(&value.kind, ExprKind::Literal(Literal::Char(c)) if !c.is_ascii_digit()) =>
+            {
                 Some(Fit::new("each letter has a number, and `as` gives it", behind(value, "", &format!(" as {expected}"))))
+            }
+            (Type::Int(_), Type::Char) => {
+                let text = value.text_before_dot().unwrap_or("c".into());
+                let help = format!("each letter has a number, and `{text} as {expected}` gives it: for `'5'` it is 53. To get the 5, write `{text} as {expected} - '0' as {expected}`");
+                Some(Fit::new(help, Vec::new()))
             }
             (Type::Char, Type::Int(IntType::U8)) => {
                 Some(Fit::new("a `u8` is the number of a letter, and `as char` gives the letter", behind(value, "", " as char")))
@@ -320,12 +326,13 @@ impl FnChecker<'_> {
             let help = "an index is a whole number, and `as int` leaves out what is after the point";
             return Fit::new(help, behind(value, "", " as int")).on(found);
         }
+        // Such as the `usize?` of `index_of`. An `else 0` would take the first item if there is none.
+        if matches!(ty, Type::Optional(inner) if inner.is_int()) {
+            let help = format!("{} can be `none`, and then there is no such item. Ask first, with `if let i = ... {{ ... }}`", name_of(value));
+            return found.with_help(help);
+        }
         match self.to_fit(&Type::Int(IntType::I64), ty, value, Wanted::Here) {
             Some(fit) => fit.on(found),
-            // Such as the `usize?` of `index_of`.
-            None if matches!(ty, Type::Optional(inner) if inner.is_int()) => {
-                Fit::new(format!("{} can be `none`, so say what to use then", name_of(value)), around(value, "", " else 0")).on(found)
-            }
             None => found,
         }
     }

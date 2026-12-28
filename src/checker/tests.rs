@@ -39,8 +39,9 @@ pub(crate) fn programs(file: &str) -> Vec<(&str, String, String)> {
         let want: Vec<String> = want.iter().map(line).collect();
         (name, code.join("\n"), want.join("\n"))
     };
-    // Code can have a `===` too.
-    file.split("\n=== ").skip(1).map(program).collect()
+    // Code can have a `===` too, and some files start with the first program.
+    let parts = file.split("\n=== ").enumerate();
+    parts.filter_map(|(i, part)| if i == 0 { part.strip_prefix("=== ") } else { Some(part) }).map(program).collect()
 }
 
 /// Every way we know to hide where a borrow comes from: through a method, a `from` that
@@ -3788,11 +3789,6 @@ fn main() { print(1) }";
 fn suggestions_can_be_compiled() {
     let all = programs(include_str!("../../tests/programs/suggestions.txt"));
     assert!(all.len() > 17);
-    let compiles = |name: &str, src: &str| {
-        let (program, registry, errors) = project_in(&format!("--- main.kr\n{src}")).check();
-        assert!(errors.is_empty(), "{name}: {:?}\n{src}", errors.iter().map(|e| &e.message).collect::<Vec<_>>());
-        crate::codegen_c::tests::must_compile(&program, &registry);
-    };
     for (name, src, want) in all {
         let (src, after) = src.split_once("\n//=\n").map_or((src.as_str(), None), |(src, after)| (src, Some(after)));
         let project = project_in(&format!("--- main.kr\n{src}"));
@@ -3806,25 +3802,37 @@ fn suggestions_can_be_compiled() {
             compiles(name, &with_changes(src, &errors));
             continue;
         };
-        compiles(name, after);
-        for help in errors.iter().filter_map(|error| error.help.as_ref()) {
-            let (code, text): (Vec<&str>, Vec<&str>) = help.lines().partition(|line| line.starts_with("    "));
-            let text = text.join("\n");
-            let in_text = text.split('`').skip(1).step_by(2);
-            let missing = code.into_iter().map(str::trim).chain(in_text).find(|part| part.split("...").any(|part| !after.contains(part.trim())));
-            assert_eq!(missing, None, "{name}: this isn't in the program that does what the help says");
-        }
+        follows(name, after, &errors);
+    }
+}
+
+fn compiles(name: &str, src: &str) {
+    let (program, registry, errors) = project_in(&format!("--- main.kr\n{src}")).check();
+    assert!(errors.is_empty(), "{name}: {:?}\n{src}", errors.iter().map(|e| &e.message).collect::<Vec<_>>());
+    crate::codegen_c::tests::must_compile(&program, &registry);
+}
+
+/// Compiles the program that somebody writes after reading `errors`. All code from their helps has to be in it.
+fn follows(name: &str, after: &str, errors: &[Diagnostic]) {
+    compiles(name, after);
+    for help in errors.iter().filter_map(|error| error.help.as_ref()) {
+        let (code, text): (Vec<&str>, Vec<&str>) = help.lines().partition(|line| line.starts_with("    "));
+        let text = text.join("\n");
+        let in_text = text.split('`').skip(1).step_by(2);
+        let missing = code.into_iter().map(str::trim).chain(in_text).find(|part| part.split("...").any(|part| !after.contains(part.trim())));
+        assert_eq!(missing, None, "{name}: this isn't in the program that does what the help says");
     }
 }
 
 /// Mistakes of people who come from another language. Each program is repaired by copying the lines that the messages show,
-/// until it compiles.
+/// until it compiles. Where one of them says it in words, the file has the program that somebody would write then.
 #[test]
 fn slips_lead_to_a_program() {
     let all = programs(include_str!("../../tests/programs/slips.txt"));
     assert!(all.len() > 8);
     for (name, src, want) in all {
-        let (mut src, mut said) = (src, Vec::new());
+        let (src, after) = src.split_once("\n//=\n").map_or((src.as_str(), None), |(src, after)| (src, Some(after)));
+        let (mut src, mut said) = (src.to_string(), Vec::new());
         loop {
             let project = project_in(&format!("--- main.kr\n{src}"));
             let mut errors: Vec<Diagnostic> = project.errors().cloned().collect();
@@ -3837,6 +3845,10 @@ fn slips_lead_to_a_program() {
                 errors = found;
             }
             said.extend(errors.iter().map(|error| project.render(error)));
+            if let Some(after) = after {
+                follows(name, after, &errors);
+                break;
+            }
             let copied = with_shown_lines(&src, &errors);
             assert!(copied != src, "{name}: nothing to copy\n{}", said.join("\n\n"));
             src = copied;

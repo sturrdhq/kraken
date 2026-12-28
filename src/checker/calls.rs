@@ -2664,6 +2664,7 @@ impl<'a> FnChecker<'a> {
                     };
                 }
                 "is_some" | "is_none" => {
+                    self.asks_for_none(object);
                     if !args.is_empty() {
                         self.mistake("argument-form", format!("`.{}()` takes no arguments", method.name), span);
                     }

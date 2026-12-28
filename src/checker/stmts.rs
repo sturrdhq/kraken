@@ -1497,6 +1497,14 @@ impl<'a> FnChecker<'a> {
         {
             self.take_back(span, &[CHANGED_TEMPORARY, "not-mutable", "read-only-borrow"]);
         }
+        // `&mut user` for the `user` of a loop, which is a `&User`: that it can't change is the whole mistake.
+        if self.kind != BodyKind::Alone
+            && let (Type::Ref { mutable: true, inner: wanted }, Type::Ref { mutable: true, inner: given }) = (expected, &actual.ty)
+            && matches!(&**given, Type::Ref { mutable: false, inner } if inner == wanted)
+            && self.diagnostics.iter().any(|d| d.span == span && d.code == Some("not-mutable"))
+        {
+            return Type::Error;
+        }
         let found = self.wrong_type(expected, &actual, value, span, wanted);
         self.report(found);
         Type::Error

@@ -1,3 +1,4 @@
+use super::wording::NEEDS_MUT;
 use super::*;
 
 /// What a `&` can do with the data of an entry.
@@ -1395,12 +1396,12 @@ impl<'a> FnChecker<'a> {
         // The whole name moved there, and not something that has it.
         let is_name = !moved_at.is_hidden() && moved_at.end - moved_at.start == name.len();
         if let Some(new) = self.changing_owner(moved_at).filter(|_| is_name) {
-            let root = name.split('.').next().and_then(|root| self.lookup_var(root)).map(|id| &self.vars[id]);
-            let make = match root.filter(|root| !root.is_mut && !matches!(root.ty, Type::Ref { .. })) {
-                Some(root) => format!(", and make `{}` with `let mut`", root.name),
-                None => String::new(),
+            let make = self.and_let_mut(name);
+            // A loop over an iterator changes it, and nobody wrote the variable that has it then.
+            let itself = match new == generics::ITERATOR {
+                true => format!("this loop changes `{name}`. To go on with `{name}` after it, write `&mut {name}` there{make}"),
+                false => format!("to change `{name}` itself through `{new}`, write `&mut {name}` there{make}"),
             };
-            let itself = format!("to change `{name}` itself through `{new}`, write `&mut {name}` there{make}");
             return found.with_help(match self.registry.can_explicit_copy(ty) {
                 true => format!("{itself}. To change only a copy, write `{name}.copy()` there"),
                 false => itself,
@@ -1413,10 +1414,39 @@ impl<'a> FnChecker<'a> {
         found.with_help(format!("borrow it with `&{name}`{copy}"))
     }
 
-    /// The variable that was made with `let mut` from the value at `moved_at`. It can stand for a copy, or for the value itself.
+    /// The variable made from the value at `moved_at`, if it changes: it has its `mut`, or an error says that the `mut` is
+    /// missing. It can stand for a copy, or for the value itself.
     fn changing_owner(&self, moved_at: Span) -> Option<&str> {
         let (place, _) = self.first_values.iter().find(|(_, value)| value.span == moved_at)?;
-        self.vars.iter().find(|var| var.is_mut && var.decl_span == *place).map(|var| var.name.as_str())
+        let needs_mut = |d: &Diagnostic| d.labels.iter().any(|label| label.span == *place && label.message == NEEDS_MUT);
+        let owner = self.vars.iter().find(|var| var.decl_span == *place)?;
+        (owner.is_mut || self.diagnostics.iter().any(needs_mut)).then_some(owner.name.as_str())
+    }
+
+    /// What `&mut name` needs as well, if the variable at its start was made without `mut`.
+    fn and_let_mut(&self, name: &str) -> String {
+        let root = name.split('.').next().and_then(|root| self.lookup_var(root)).map(|id| &self.vars[id]);
+        match root.filter(|root| !root.is_mut && !matches!(root.ty, Type::Ref { .. })) {
+            Some(root) => format!(", and make `{}` with `let mut`", root.name),
+            None => String::new(),
+        }
+    }
+
+    /// What to write for a variable made at `decl_span` without its `mut`, if a `ty` moved into it and is used again. Then a copy
+    /// can be meant, or the value itself.
+    pub(super) fn copy_or_itself(&self, new: &str, ty: &Type, decl_span: Span) -> Option<String> {
+        let value = self.first_values.get(&decl_span)?;
+        let name = value.text_before_dot()?;
+        let is_moved = |d: &Diagnostic| {
+            matches!(d.code, Some("use-after-move" | "use-after-conditional-move")) && d.labels.iter().any(|label| label.span == value.span)
+        };
+        if !self.diagnostics.iter().any(is_moved) || !self.registry.can_explicit_copy(ty) {
+            return None;
+        }
+        let make = self.and_let_mut(&name);
+        Some(format!(
+            "to change `{name}` itself through `{new}`, write `&mut {name}` there{make}. To change only a copy, write `let mut` and `{name}.copy()`"
+        ))
     }
 
     /// What helps if a closure took `name` at `moved_at`, and it is used at `span` after that. This is outside of the

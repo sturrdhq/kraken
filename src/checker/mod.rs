@@ -887,6 +887,10 @@ struct FnChecker<'a> {
     first_values: HashMap<Span, &'a Expr>,
     /// The names of the variables that were made with a type, as in `let n: int = 1`.
     with_type: HashSet<Span>,
+    /// The names of the variables that were compared with `none`, as in `if n != none`.
+    asked_for_none: HashSet<Span>,
+    /// The value in the last `if let` or in front of the last `else`.
+    unwraps: Option<Span>,
     /// The longest calculation such as `a + b + c` that the checker is in.
     sum: Option<&'a Expr>,
     /// The type of the statement that was checked last, if it was an expression.
@@ -1043,6 +1047,8 @@ impl<'a> FnChecker<'a> {
             vars: Vec::new(),
             first_values: HashMap::new(),
             with_type: HashSet::new(),
+            asked_for_none: HashSet::new(),
+            unwraps: None,
             sum: None,
             last_type: Type::Void,
             open_ends: HashMap::new(),
@@ -1160,7 +1166,9 @@ impl<'a> FnChecker<'a> {
         match self.same_error(&diagnostic.message, diagnostic.span) {
             None => self.diagnostics.push(diagnostic),
             // Two checks can find one mistake, and only one of them can know what to do about it.
-            Some(i) if self.diagnostics[i].help.is_none() => self.diagnostics[i].help = diagnostic.help,
+            Some(i) if self.diagnostics[i].help.is_none() => {
+                (self.diagnostics[i].help, self.diagnostics[i].change) = (diagnostic.help, diagnostic.change);
+            }
             Some(_) => {}
         }
     }

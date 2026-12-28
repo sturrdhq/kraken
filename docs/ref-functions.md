@@ -71,7 +71,8 @@ fn main() { print(sign(0)) }
 ```
 
 ```text
-error: `sign` does not return a value on every path
+error: `sign` can finish without returning a value
+  = help: add a `return` with a value of type `int` after the `if`
 ```
 
 The last line of a function isn't its result by itself. It always needs the word `return`.

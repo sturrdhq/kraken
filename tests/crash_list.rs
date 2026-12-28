@@ -1021,3 +1021,135 @@ fn main() {
     });
     check(&with_when, wanted);
 }
+
+/// It also gives the whole argument on. On x86-64, that call can become a jump, so that it needs no stack. The one with the
+/// part comes back.
+#[test]
+fn a_function_that_gives_its_argument_on_and_a_part_of_it_is_in_the_list() {
+    let program = r#"struct Big { a: int, b: int, c: int, d: int }
+
+fn first(big: Big, n: int) -> int {
+    let xs = [1, 2, 3]
+    return xs[@index@big.a + n]
+}
+
+fn second(big: Big, n: int) -> int { return big.b + n }
+
+fn out_of(big: Big?, n: int, f: fn(Big, int) -> int) -> int {
+    if n > 0 { return out_of(big, n - 1, f) }
+    let found = big else { return 0 }
+    return @out_of@f(found, n)
+}
+
+fn other(big: Big?, n: int, f: fn(Big, int) -> int) -> int { return big.is_some() ? n : 0 }
+
+fn main() {
+    let big = Big(a: 7, b: 1, c: 2, d: 3)
+    let ways: [fn(Big, int) -> int] = [second, first]
+    let around: [fn(Big?, int, fn(Big, int) -> int) -> int] = [out_of, out_of, other]
+    let mut at = 0
+    while at < 3 {
+        let f = around[at]
+        let way = ways[at % 2]
+        print(@main@f(big.copy(), at == 0 ? DEEP : 0, way))
+        at += 1
+    }
+}
+"#;
+    let wanted = "kraken panic: list index out of bounds: index 7, len 3
+  --> @index@
+     in first
+     called by out_of at @out_of@
+     called by main at @main@
+";
+    // Without a jump, 50 million calls would need more stack than there is.
+    let (program, wanted) = with_places(program, wanted);
+    let folder = Folder::new();
+    for mode in MODES {
+        let deep = if cfg!(target_arch = "x86_64") && mode == "--release" { "50000000" } else { "50" };
+        folder.write("main.kr", &program.replace("DEEP", deep));
+        assert_eq!(folder.run(mode, "main.kr"), wanted, "{mode}");
+    }
+}
+
+/// A large program is compiled in several C files, with copies of small functions in the files that call them. If clang
+/// doesn't put such a copy into its caller, it says nothing about the calls of it, and from 0.4.0 to 0.5.1, functions were
+/// missing in the list for that. Also with a function in a variable, and with C code of the program that calls back.
+#[test]
+fn a_large_program_has_a_complete_list() {
+    const COUNT: usize = 10;
+    let mut program = String::from(
+        r#"import "std/sync"
+
+extern "C" from "twice.h" {
+    fn twice(f: &fn(i32) -> i32, x: i32) -> i32
+}
+
+fn item(xs: &[int], n: int) -> int {
+    print("item", n)
+    print(xs.len())
+    print(n * 3, xs.is_empty())
+    return xs[@index@n]
+}
+"#,
+    );
+    for i in 0..COUNT {
+        program += &format!(
+            "fn row{i}(xs: &[int], n: int) -> int {{
+    return item(xs, n) + @row{i}@item(xs, n + 1) * {i} - item(xs, n / 2) + item(xs, n % 3) * item(xs, 1) + item(xs, 0) * item(xs, 2)
+}}
+fn table{i}(xs: &[int], n: int) -> int {{
+    let mut sum = 0
+    for i in 0..n {{ sum += @table{i}@row{i}(xs, i) }}
+    for i in 0..n {{ sum -= row{}(xs, i) }}
+    return sum
+}}
+",
+            (i + 1) % COUNT
+        );
+    }
+    program += "fn value(n: int) -> int {
+    let ways: [fn(&[int], int) -> int] = [row0, row1, row2]
+    return @value@ways[n](&[1, 2, 3], n + 1) - ways[0](&[4, 5, 6], 0)
+}
+fn through_c(n: int) -> int {
+    return @through_c@twice(|x| (@back@row3(&[1, 2, 3], x as int) - row4(&[1, 2, 3], 0)) as i32, 1) as int + n
+}
+";
+    for i in 0..80 {
+        program += &format!("fn pad{i}(x: int) -> int {{ return x * {i} + 1 }}\n");
+    }
+    program += "fn main() {\n    let xs = [5, 6, 7, 8]\n";
+    for i in 0..COUNT {
+        program += &format!("    print(@main{i}@sync.catch_panic(|| @closure{i}@table{i}(&xs, 5)) else -1)\n");
+    }
+    // Without the `* 2`, clang can jump to `value`, and then nothing remembers the closure.
+    program += "    print(@main_value@sync.catch_panic(|| @closure_value@value(1) * 2) else -1)\n";
+    let pads: Vec<String> = (0..80).map(|i| format!("pad{i}(1)")).collect();
+    program += &format!("    print({})\n    print(@main_c@through_c(4))\n}}\n", pads.join(" + "));
+
+    let list = |len: usize, calls: &str| {
+        let calls: String = calls.split(", ").map(|call| format!("     called by {call}\n")).collect();
+        format!("kraken panic: list index out of bounds: index {len}, len {len}\n  --> @index@\n     in item\n{calls}")
+    };
+    let mut wanted = String::new();
+    for i in 0..COUNT {
+        let closure = i + 1;
+        wanted += &list(4, &format!(
+            "row{i} at @row{i}@, table{i} at @table{i}@, closure {closure} in main at @closure{i}@, main at @main{i}@"
+        ));
+    }
+    wanted += &list(3, "row1 at @row1@, value at @value@, closure 11 in main at @closure_value@, main at @main_value@");
+    wanted += &list(3, "row3 at @row3@, closure 1 in through_c at @back@, C code, through_c at @through_c@, main at @main_c@");
+
+    let folder = Folder::new();
+    let (program, wanted) = with_places(&program, &wanted);
+    folder.write("main.kr", &program);
+    let manifest = "[package]\nname = \"lists\"\nversion = \"0.1.0\"\nentry = \"main.kr\"\n\n[c]\nsources = [\"c/twice.c\"]\ninclude = [\"c\"]\n";
+    folder.write("kraken.toml", manifest);
+    folder.write("c/twice.h", "int twice(int (*f)(int x), int x);\n");
+    folder.write("c/twice.c", "#include \"twice.h\"\n\nint twice(int (*f)(int x), int x) { return f(x) + f(x + 1); }\n");
+    for mode in MODES {
+        assert_eq!(folder.run(mode, "main.kr"), wanted, "{mode}");
+    }
+}
