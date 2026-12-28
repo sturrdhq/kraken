@@ -76,9 +76,10 @@ pub struct Table {
     /// Writes a file with something else between the values.
     pub fn to_text_with(&self, delimiter: Delimiter) -> str {
         let mut out = str("")
-        let between = delimiter.to_text()
-        write_row(&mut out, &self.columns, between)
-        for row in &self.rows { write_row(&mut out, row, between) }
+        let between = delimiter.to_byte()
+        let special = special_bytes(between)
+        write_row(&mut out, &self.columns, between, &special)
+        for row in &self.rows { write_row(&mut out, row, between, &special) }
         return out
     }
 }
