@@ -189,6 +189,7 @@ More: [Concurrency](concurrency.md), [`std/sync`](std-sync.md)
 
 | Command | What it does |
 | :--- | :--- |
+| `kraken docs split` | Looks something up, here `split`. `kraken docs` shows this page |
 | `kraken new shop` | Makes a project |
 | `kraken run main.kr` | Builds and runs |
 | `kraken build main.kr -o app` | Builds a program to keep |
