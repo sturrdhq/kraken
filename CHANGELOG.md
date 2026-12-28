@@ -69,6 +69,13 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **A loop over the letters of a text is as fast in a long function as in a short one.** Before, `for c in text` could be 4 times slower if it came after many `if`s: on Linux 1,250 ns for 1,000 bytes, and now 300 (Rust: 240). In programs with fewer than 60 functions, a loop over `text.split(" ")` in a long function takes up to 21% less time too. In larger programs it stays as it was.
 - **`collections.sort_by` is up to 20 times faster**: it uses the sort that the method `list.sort_by` has. On Linux, a million structs in random order take 45 ms instead of 180 (Rust: 27), a million that are in order already 1.5 instead of 29, and 300,000 texts 30 instead of 70 (Rust: 25). The program gets larger, by about 3 KB for each type that is sorted. With a closure, `list.sort_by(|a, b| ..)` is faster still, because no function is called for each comparison.
 
+## 0.4.3
+
+### Repaired
+
+- **A program that used freed memory was accepted.** A function can get a `&mut` and give a `&` back: `fn view(h: &mut [&mut [int]]) -> &[&mut [int]] from h`. If a struct kept that `&`, and another function stored something in it that lies behind it, the list could still be changed, although the stored `&` led through it. The compiler now says `cannot mutate … while it is borrowed`, or `cannot store a borrow of … into … itself` if both are fields of one value. It only knows what a function says about its parameters, so it also refuses this if the function gets the struct as a `&mut` and stores nothing: let a function that only reads take it as a `&`.
+- **After a panic that was caught or only ended a task, a `close` could read a list, a map or a text that was already freed**, if the function had more than 16 values to close; now everything closes in the same order as without a panic.
+
 ## 0.4.2
 
 Repairs, two of them for security. A long text prints faster, and `print` loses nothing any more.
