@@ -7,7 +7,27 @@ pub struct DateTime {
     parts: [Parts]
 
     fn new(date: Date?, time: Time?, offset: int?) -> DateTime {
-        return DateTime(parts: [Parts(date: date, time: time, offset: offset)])
+        let mut parts = Parts(
+            date: Date(year: 0, month: 0, day: 0),
+            time: Time(hour: 0, minute: 0, second: 0, nanosecond: 0),
+            offset: 0i16,
+            has_date: false,
+            has_time: false,
+            has_offset: false,
+        )
+        if let date = date {
+            parts.date = date
+            parts.has_date = true
+        }
+        if let time = time {
+            parts.time = time
+            parts.has_time = true
+        }
+        if let offset = offset {
+            parts.offset = offset as i16
+            parts.has_offset = true
+        }
+        return DateTime(parts: [parts])
     }
 
     /// Reads a date, a time or both, or returns `none` if this isn't one that exists, such as 30 February.
@@ -35,18 +55,24 @@ pub struct DateTime {
     }
 
     pub fn date(&self) -> &Date? {
-        let date = self.parts[0].date else { return none }
-        return date
+        let parts = &self.parts[0]
+        if !parts.has_date { return none }
+        return &parts.date
     }
 
     pub fn time(&self) -> &Time? {
-        let time = self.parts[0].time else { return none }
-        return time
+        let parts = &self.parts[0]
+        if !parts.has_time { return none }
+        return &parts.time
     }
 
     /// Returns how many minutes the time is ahead of UTC, such as 120 for `+02:00`. It is negative west of
     /// Greenwich.
-    pub fn offset(&self) -> int? { return self.parts[0].offset }
+    pub fn offset(&self) -> int? {
+        let parts = &self.parts[0]
+        if !parts.has_offset { return none }
+        return parts.offset as int
+    }
 
     pub fn to_text(&self) -> str {
         let mut out = str("")
@@ -55,15 +81,13 @@ pub struct DateTime {
     }
 
     fn write(&self, out: &mut str) {
-        let parts = &self.parts[0]
-        if parts.date.is_some() {
-            let date = parts.date else { return }
+        if let date = self.date() {
             push_digits(out, date.year, 1000)
             out.push('-')
             push_digits(out, date.month, 10)
             out.push('-')
             push_digits(out, date.day, 10)
-            if parts.time.is_some() { out.push('T') }
+            if self.time().is_some() { out.push('T') }
         }
         let time = self.time() else { return }
         push_digits(out, time.hour, 10)
@@ -82,7 +106,7 @@ pub struct DateTime {
             out.push('.')
             push_digits(out, fraction, first)
         }
-        let offset = parts.offset else { return }
+        let offset = self.offset() else { return }
         if offset == 0 {
             out.push('Z')
             return
@@ -99,10 +123,14 @@ impl Debug for DateTime {
     fn string(&self) -> str { return self.to_text() }
 }
 
+/// The ones that aren't there are 0. With `Date?`, `Time?` and `int?` this would need 88 bytes and not 64.
 struct Parts {
-    date: Date?
-    time: Time?
-    offset: int?
+    date: Date
+    time: Time
+    offset: i16
+    has_date: bool
+    has_time: bool
+    has_offset: bool
 }
 
 pub struct Date {

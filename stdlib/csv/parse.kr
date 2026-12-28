@@ -64,8 +64,9 @@ struct Parser {
     special: [bool; 256]
     // How many bytes have been read.
     at: usize
-    // How many values the last row had. Nearly always the next one has the same number.
+    // How many values the last two rows had. If that is the same number, nearly always the next one has it too.
     width: usize
+    before: usize
 
     fn new(text: &str, delimiter: Delimiter) -> Parser {
         let mark = "\u{feff}"
@@ -78,6 +79,7 @@ struct Parser {
             special: special_bytes(between),
             at: 0,
             width: 0,
+            before: 0,
         )
     }
 
@@ -86,7 +88,8 @@ struct Parser {
     /// Reads a row and the end of its line.
     fn row(&mut self) -> [str] fails ParseError {
         let mut values: [str] = []
-        values.reserve(self.width)
+        // A row can also be much shorter than the one before it. Then it gets no memory for a long one.
+        if self.width == self.before { values.reserve(self.width) }
         while true {
             values.push(self.next() == QUOTE ? try self.quoted() : try self.plain())
             let byte = self.next()
@@ -95,6 +98,7 @@ struct Parser {
                 continue
             }
             if self.skip_line_end() || self.is_done() {
+                self.before = self.width
                 self.width = values.len()
                 return values
             }
