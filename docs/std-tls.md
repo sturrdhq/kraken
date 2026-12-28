@@ -309,6 +309,32 @@ Process any data already read before calling this; buffered decrypted bytes insi
 Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
 runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
 
+### TlsStream.park_writing_with
+
+```api
+fn park_writing_with[A](self, timeout_ms: int, state: A, handler: fn(TlsStream, A, WakeReason)) fails str
+```
+
+Parks a connection until there is room to write, without holding a task stack while waiting. Use it when
+`write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime. If
+`park_writing_with` succeeds, `handler(stream, state, reason)` runs exactly once in a new task (and
+`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+
+The system only reports room after the other side has read a lot. So after `TimedOut`, try `write_some` once
+more before you give up.
+
+After `stop()` it always resumes at once with `Stopped`, so send the rest with `write_parts` and a short limit
+then, instead of parking again.
+
+### TlsStream.clone_handle
+
+```api
+fn clone_handle(&self) -> TlsStream
+```
+
+Returns another handle to the same TLS connection so one task can read while another writes.
+The connection stays open until the last handle is closed. `shutdown` ends it for all of them.
+
 ### TlsStream.shutdown
 
 ```api

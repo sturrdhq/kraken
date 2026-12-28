@@ -85,7 +85,7 @@ def signature(lines: list[str], at: int) -> tuple[str, int]:
 
 
 def end_of_block(lines: list[str], at: int, indent: str) -> int:
-    """The line of the `}` that closes the block which starts in this line."""
+    """The line of the `}` that closes the block of a function or type. `at` is the line with its `{`."""
     if lines[at].rstrip().endswith("}") or "{" not in "".join(lines[at:at + 12]):
         return at
     for i in range(at, len(lines)):
@@ -112,7 +112,7 @@ def read_items(text: str) -> list[Item]:
             item.parts = read_parts(lines, i + 1, end, name, kind)
             i = end
         elif kind == "fn":
-            i = max(after - 1, end_of_block(lines, i, ""))
+            i = end_of_block(lines, after - 1, "")
         i += 1
     return items
 
@@ -126,18 +126,17 @@ def read_parts(lines: list[str], start: int, end: int, owner: str, kind: str) ->
         if m and m.group(1) == "    ":
             head, after = signature(lines, i)
             parts.append(Item("fn", m.group(3), head, comment_above(lines, i), owner))
-            i = max(after - 1, end_of_block(lines, i, "    "))
+            i = end_of_block(lines, after - 1, "    ")
         elif kind == "trait" and (f := re.match(r"^    fn (\w+)", line)):   # as public as the trait
             head, after = signature(lines, i)
             parts.append(Item("fn", f.group(1), head, comment_above(lines, i), owner))
             i = max(after - 1, end_of_block(lines, i, "    ") if "{" in lines[after - 1] else 0)
         elif re.match(r"^    fn |^    auto fn ", line):
             name = re.match(r"^    (?:auto )?fn (\w+)", line).group(1)
-            if name in ("equals", "next"):   # these work everywhere, also without a `pub`
-                head, _ = signature(lines, i)
-                if name == "next":
-                    parts.append(Item("fn", name, head, comment_above(lines, i), owner))
-            i = end_of_block(lines, i, "    ")
+            head, after = signature(lines, i)
+            if name == "next":   # it works everywhere, also without a `pub`
+                parts.append(Item("fn", name, head, comment_above(lines, i), owner))
+            i = end_of_block(lines, after - 1, "    ")
         elif kind == "struct" and (f := re.match(r"^    pub (\w+): (.+?),?$", line)):
             parts.append(Item("field", f.group(1), f"{f.group(1)}: {f.group(2)}", comment_above(lines, i), owner))
         elif kind == "enum" and (v := re.match(r"^    ([A-Z]\w*)(\(.*\))?(?:\s*//.*)?$", line)):

@@ -1,6 +1,6 @@
 # std/http
 
-A web server for HTTP/1.1, and everything around it: routes, cookies, forms and files.
+A web server for HTTP/1.1, calls to other servers, and everything around both: routes, cookies, forms and files.
 
 ## A server
 
@@ -72,6 +72,84 @@ fn main() fails str {
 ```
 
 Text from visitors has to go through [`escape_html`](std-markdown.md#escape_html) or a [template](std-template.md) before it is put into HTML.
+
+## Call a web service
+
+```kraken check
+import "std/http"
+
+fn main() {
+    let page = http.get("https://example.com") else err {
+        print("It didn't work:", err)
+        return
+    }
+    print(page.status, page.text())
+}
+```
+
+[`Call`](#call) does everything else, such as sending JSON with a key. [Web Services](web-services.md) shows how.
+
+## Send an answer bit by bit
+
+With [`Response.stream`](#responsestream), a page can send news when they happen. The browser gets the start of the answer at once, and the function writes the rest:
+
+```kraken check
+import { Connection, Request, Response, Server } from "std/http"
+import WakeReason from "std/net"
+import "std/os"
+
+fn ticks(_request: &Request) -> Response {
+    return Response.stream("text/event-stream", tick)
+}
+
+fn tick(conn: Connection) {
+    let mut conn = conn
+    while conn.wait(1000) == WakeReason.TimedOut {
+        conn.write_str("data: tick\n\n", 5000) else _ { return }
+    }
+}
+
+fn main() {
+    let mut server = Server.new()
+    server.get("/ticks", ticks) else err { os.eprint(&err); os.exit(1) }
+    server.listen("127.0.0.1", 8080) else err { os.eprint(&err); os.exit(1) }
+}
+```
+
+- **`wait`** pauses here for a second. It ends earlier if the visitor leaves or the server stops, and then it gives another reason than `TimedOut`.
+- **The answer ends** when the function returns.
+- **In the browser,** `new EventSource("/ticks").onmessage = (event) => console.log(event.data)` gets each `data:` line.
+
+## WebSockets and other protocols
+
+[`Response.take_over`](#responsetake_over) leaves HTTP. The server agrees to the other protocol, and the function gets the [`Connection`](#connection):
+
+```kraken check
+import { Connection, Request, Response } from "std/http"
+import WakeReason from "std/net"
+
+fn echo(_request: &Request) -> Response {
+    return Response.take_over("echo", talk)
+}
+
+fn talk(conn: Connection) {
+    let mut conn = conn
+    while conn.wait(60000) == WakeReason.Ready {
+        let mut data: [u8] = []
+        let size = conn.read(&mut data, 4096, 0) else _ { return }
+        if size == 0 { return }
+        conn.write_all(&data, 10000) else _ { return }
+    }
+}
+```
+
+`std/http` only does the change to the other protocol. What both sides send after that is up to you. For a WebSocket, that is also the header `sec-websocket-accept`, which the page has to set.
+
+For this and for `stream`:
+
+- **Give each wait a time.** The limits of the server don't count any more, and a visitor who is gone doesn't always say so.
+- **A connection keeps its task,** which needs about 12 KB while it waits. For many silent ones, [`park_with`](#connectionpark_with) needs less than 1 KB for each.
+- **At most 10,000** can be open at once. The next visitor gets a 503. `max_taken_connections` in [`ServerConfig`](#serverconfig) changes that.
 
 ## Addresses
 
@@ -598,7 +676,7 @@ What a server has sent back, all of it.
 | :--- | :--- |
 | `status: int` | The number, such as 200. Some services have numbers of their own, such as 529. |
 | `headers: Headers` | The headers that the server has sent. |
-| `body: [u8]` | The body as bytes. See `text` and `json`. |
+| `body: [u8]` | The body as bytes, already unpacked if it came as gzip. See `text` and `json`. |
 | `address: str` | Where it came from, after all redirects. |
 
 ### Answer.text
@@ -671,8 +749,10 @@ fn echo(conn: Connection) {
 }
 ```
 
-A task that waits needs 12 to 21 KB. For many connections that are silent most of the time, use `park_with`, which
-needs less than 1 KB for each. The connection closes when its last handle goes out of scope.
+A task that waits needs about 12 KB, and more if its functions keep much on the stack. For many connections that are
+silent most of the time, use `park_with`, which needs less than 1 KB for each. The connection closes when its last
+handle goes out of scope. One from the server does that in two steps, so that the other side still gets all that was
+written, see `Response.take_over`.
 
 ### Connection.new
 
@@ -800,7 +880,8 @@ fn close_now(&mut self, timeout_ms: int)
 ```
 
 Gives back this handle now. If it is the last one, this closes the connection, and waits up to `timeout_ms` until
-the other side has got everything.
+the other side has got everything. For a connection from the server, it doesn't have to wait, because the server
+does that without a task.
 
 ### Connection.park
 
@@ -1464,8 +1545,40 @@ is gone doesn't always say so.
 When the server stops, `wait` returns `Stopped`. What you still do then, such as waiting for the answer to a
 goodbye, has to take less time than `ServerConfig.shutdown_timeout_ms`, or `listen` fails.
 
-While `run` waits, it keeps its task, which needs 12 to 21 KB. For many connections that are silent most of the
-time, use `Connection.park_with`, which needs less than 1 KB for each.
+When the last handle is gone, the server says that no more comes, and closes the connection when the visitor has
+left, at the latest after a second. So they get all that was written, also if they have sent something that nobody
+has read.
+
+While `run` waits, it keeps its task, which needs about 12 KB, and more if its functions keep much on the stack. For
+many connections that are silent most of the time, use `Connection.park_with`, which needs less than 1 KB for each.
+
+### Response.stream
+
+```api
+fn stream(kind: &str, run: fn(Connection)) -> Response
+```
+
+Sends an answer bit by bit, such as news for a browser that come when they happen. The visitor gets the start of
+the response at once, and `run` writes the rest. The answer ends when `run` returns.
+
+```api
+fn ticks(_request: &Request) -> Response { return Response.stream("text/event-stream", tick) }
+
+fn tick(conn: Connection) {
+    let mut conn = conn
+    // `Ready` would mean that the visitor has left, because they have nothing more to say.
+    while conn.wait(1000) == WakeReason.TimedOut {
+        conn.write_str("data: tick\n\n", 5000) else _ { return }
+    }
+}
+```
+
+Nobody knows before how long the answer is. So a visitor can't see whether it was complete or the connection broke.
+Say it at the end of the content if that matters.
+
+Limits, panics, memory, the end of the connection and the end of the server are the same as for `take_over`, and
+these connections have a place in `ServerConfig.max_taken_connections` too. For a HEAD request, the visitor only
+gets the start. What is in `body` of this response is never sent.
 
 ### Response.set_cookie
 
@@ -1581,10 +1694,10 @@ The times are in milliseconds, and one day at most.
 | `limits: Limits` | How large a request can be. |
 | `read_timeout_ms: int` | How long a request can take to arrive. A connection without a request is closed after the same time. |
 | `write_timeout_ms: int` | How long it can take to send a response. For a large one, the time starts again and again while the visitor reads. But the system can wait until the other side has read 1 to 2 MB before it says so. So this has to be long enough for about 2 MB. A visitor who is slower than that can be cut off in the middle of a large response. |
-| `max_waiting_bytes: usize` | How many bytes can wait in the whole server: the parts of requests that have arrived, and responses whose visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress for at least 2 seconds. It begins with the size that needs the most memory together, for example many large responses, and there with the longest time without progress. Less than 64 KB isn't progress. If nobody is that silent, a new request becomes a 503, and so does a new response of more than 64 KB. A smaller one that has to wait ends in the middle then. The system reports only in steps of up to 1 to 2 MB what somebody has read, so a very slow visitor can look silent too. What `Response.shared_file` sends doesn't count, because it is in memory only once. |
+| `max_waiting_bytes: usize` | How many bytes can wait in the whole server: the parts of requests that have arrived, and responses whose visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress. 2 seconds are enough for that if theirs has about the size of the new one, or if all who are that silent need at least as much memory as the new ones of its size. For all others it takes 10 seconds. Those who have never read go before those who have. It begins with the size that needs the most memory together, for example many large responses, and there with the longest time without progress. Less than 64 KB isn't progress. If nobody can lose something, a new request becomes a 503, and so does a new response of more than 64 KB. A smaller one that has to wait ends in the middle then.  The system reports only in steps how much has arrived. So those who read less than about 20 KB a second, or 45 KB on a Mac, can look silent for 10 seconds, and with less than about 100 KB a second for 2 seconds. Somebody who fills the memory on purpose with several sizes can still cut off such a slow download. What `Response.shared_file` sends can't be lost like that and doesn't count, because it is in memory only once. |
 | `shutdown_timeout_ms: int` | How much time the visitors who are being served still have when the server has to stop. It is always at least 100 ms. |
 | `max_requests_per_conn: int` | How many requests can come over one connection. 0 is for any number. |
-| `max_taken_connections: int` | How many connections can be taken over at once, see `Response.take_over`. The next visitor who wants that gets a 503. 0 is for none. The ones that wait without a task count too. Each one with a task also counts for the limit of tasks, which is 16384 on many Linux computers. If they took all of them, nobody would get a normal page. |
+| `max_taken_connections: int` | How many connections can be taken over at once, see `Response.take_over` and `stream`. The next visitor gets a 503, and that connection ends. 0 is for none. The ones that wait without a task count too. Each one with a task also counts for the limit of tasks, which is 16384 on many Linux computers. If they took all of them, nobody would get a normal page. |
 | `handle_signals: bool` | Whether the server stops cleanly after Ctrl+C, and when the system asks the program to end. |
 | `add_date_header: bool` | Whether each response gets the header `Date`, if it doesn't have it yet. |
 

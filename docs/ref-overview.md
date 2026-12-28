@@ -33,6 +33,7 @@ Each page has the syntax, the rules, examples and the mistakes that the compiler
 | [Lists](ref-lists.md) | `[T]` |
 | [Fixed Arrays](ref-arrays.md) | `[T; 4]` |
 | [Parts of Lists](ref-list-parts.md) | `&[T]`, `xs[1..3]` |
+| [Bytes](ref-bytes.md) | `[u8]`, and the text and numbers in it |
 | [Maps](ref-maps.md) | `[K: V]` |
 | [Optionals](ref-optionals.md) | `T?` and `none` |
 | [Structs](ref-structs.md) | `struct User { name: str }` |

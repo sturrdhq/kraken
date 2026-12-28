@@ -14,6 +14,8 @@ print(xs[1..3], xs[2..], xs[..1], xs[..].len())
 
 A range outside the list is a [panic](ref-panics.md). [`xs.slice(a, b)`](ref-lists.md#slice) gives `none` instead.
 
+To take a part out of the list, use [`xs.remove_range(a, b)`](ref-lists.md#remove_range).
+
 ## As a parameter
 
 A function that only reads a list should take a `&[T]`. Then all of these fit:
