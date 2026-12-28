@@ -91,7 +91,7 @@ fn two(parser: &mut Parser) -> bool {
 
 ### Repaired
 
-- **Memory after many tasks have waited at once**: for each task that sleeps or waits with a time limit, a program needs about 40 bytes in a list. These lists never got smaller. Now a large one gives its memory back when it has been empty for a second after its last limit.
+- **Memory after many tasks have waited at once**: for each task that sleeps or waits with a time limit, a program needs about 40 bytes in a list. These lists never got smaller. Now a large one is freed when it has been empty for a second after its last limit. On Linux the memory goes back to the system. On macOS the program keeps it and can use it again for something else.
 - If a mistake is in generic code, and a type there is nothing, the note says so: "`E` is nothing" instead of "`E` is `void`".
 - **A method that puts something into a variant without fields**, called directly on it as in `Light.Red.turn()`, never freed it: memory stayed until the end of the program, and a file or connection in it stayed open. Now it is freed or closed at the end of the statement, as in Rust.
 - **A memory error with a `&mut str` as the key of a map** is refused now: in `m[key].push(change(key))` and `m[key][change(key)]`, the map looked for the key after the call, and read freed memory if the call had changed the text. This was possible since 0.2.0 at least. Now `m[key]` follows the same rule as `m[*key]`: the key can't change in the same statement. So `m[key] += change(key)` is refused too. Write `let n = change(key)` before it.
