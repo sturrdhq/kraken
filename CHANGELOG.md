@@ -46,6 +46,22 @@ fn two(parser: &mut Parser) -> bool {
 
 - Changed: for a parameter of the type `&(fn(int) -> int)`, a pointer to a variable that holds a function, a closure needs a name first: `let f = |x: int| x + 1`, and then `call(&f)`. Before, `call(&|x| x + 1)` worked there. The common type `&fn(int) -> int` takes a closure as before, without a `&`.
 
+**`==` between two pointers compares the values**, as in Rust, and no longer the places in memory. So `&a == &b` is true if `a == b` is, with the `equals` of the type if it has one. The same goes for `!=`, for pointers in a list, a struct or a map, for `contains` and `index_of`, and in code for many types. To ask whether two pointers lead to the same place, write `same_place(a, b)`. In an `equals`, `self == other` would call itself, so it is an error that shows the new form.
+Before:
+```kraken
+struct User {
+    id: int
+    fn equals(&self, other: &User) -> bool { return self == other || self.id == other.id }
+}
+```
+Now:
+```kraken
+struct User {
+    id: int
+    fn equals(&self, other: &User) -> bool { return same_place(self, other) || self.id == other.id }
+}
+```
+
 ### Easier to write
 
 - **Structs and enums can be keys of maps**: `let mut names: [Point: str] = [:]`, `names[Point(x: 1, y: 2)] = "home"`, and `Set[Point]`. There is nothing to write for it: two keys are the same if all of their fields are the same, as with `==`. The fields can be integers, `bool`, `char`, text, and other structs, enums, optionals and arrays of these. `int?` and `[u8; 4]` can be keys by themselves too, and a `Uuid`. Looking for a key only reads it. If a field can't be part of a key, such as a `float` or a list, the error names it.
