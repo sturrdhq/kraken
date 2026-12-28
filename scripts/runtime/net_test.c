@@ -597,7 +597,8 @@ static void parts_pace(void) {
         CHECK(next == p.early || kr_time_left(p.early) == 0 || p.early == KR_TIME_NEVER, "first the early try");
         kr_time_sleep_ms(21); /* a tenth, and a little more */
         kr_net_pace_sent(&p, 99);
-        CHECK(kr_net_pace_next(&p, -1) == p.limit, "then only the last one");
+        next = kr_net_pace_next(&p, -1);
+        CHECK(next == p.limit, "then only the last one");
         CHECK(!kr_net_pace_goes_on(&p, -1), "nobody knows what has arrived");
         first = p.limit;
         kr_net_pace_sent(&p, 99);
@@ -613,9 +614,32 @@ static void parts_pace(void) {
     CHECK(!kr_net_pace_goes_on(&p, -1), "only once");
     p = kr_net_pace(100, 20);
     kr_time_sleep_ms(21);
-    CHECK(kr_net_pace_next(&p, -1) == p.limit && p.limit > kr_time_timer_ns(), "the same for one who waits first");
+    int64_t next = kr_net_pace_next(&p, -1);
+    CHECK(next == p.limit && p.limit > kr_time_timer_ns(), "the same for one who waits first");
     p = kr_net_pace(SIZE_MAX, 20);
     CHECK(!kr_net_pace_goes_on(&p, -1), "never with one limit for everything");
+
+    /* If the early try is late, but not later than the limit, the other side still gets all the time after it. */
+    p = kr_net_pace(100, 1000);
+    first = p.limit;
+    kr_time_sleep_ms(130);
+    kr_net_pace_next(&p, -1);
+    CHECK(p.limit - first >= 29 * 1000000ll, "100 ms were for the early try, and the rest does not count");
+
+    /* A part so large that it is no int64_t. Somebody who reads nothing gets the time only once. */
+    int a;
+    int b;
+    pair(&a, &b);
+    static const size_t large[] = {(size_t)INT64_MAX, (size_t)1 << 63, SIZE_MAX - 1};
+    for (size_t i = 0; i < sizeof(large) / sizeof(large[0]); i++) {
+        p = kr_net_pace(large[i], 20);
+        kr_time_sleep_ms(3);
+        kr_net_pace_next(&p, a);
+        CHECK(p.waiting == 0, "everything has arrived");
+        CHECK(!kr_net_pace_goes_on(&p, a), "less than a part");
+    }
+    kr_sys_close(&a);
+    kr_sys_close(&b);
 }
 
 /* Somebody who takes less than the whole room within 500 ms, but more than a part. macOS says only after each 340 KB

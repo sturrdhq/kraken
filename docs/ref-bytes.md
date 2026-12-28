@@ -36,7 +36,7 @@ fn main() {
     print(data[..3].text(), [0xFFu8, 1].text())
 }
 //> GET
-//> GET none
+//> "GET" none
 ```
 
 For a `str` of its own, use [`str.from_utf8`](ref-text.md#strfrom_utf8).

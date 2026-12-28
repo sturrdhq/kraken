@@ -4,7 +4,9 @@ use std::fmt::Write;
 use crate::arm_numbers::{self, Covered, NO_LETTERS, Order};
 use crate::ast::*;
 use crate::c_results::write_straight;
+use crate::joined::join;
 use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, stmts_read, wants_view};
+use crate::handed_on::hand_on;
 use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
@@ -1104,6 +1106,12 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
     }
     keep_used_shows(registry, &mut functions, &tests);
     let mut functions = with_ways_from_c(functions);
+    let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
+    all.for_each(|f| {
+        hand_on(f);
+        join(f, registry);
+    });
+
     if RESULT_BY_ADDRESS {
         let all = functions.iter_mut().chain(tests.iter_mut().map(|test| &mut test.func));
         all.for_each(|f| write_straight(f, |name| registry.gives_in_memory(name)));
@@ -3273,10 +3281,8 @@ impl<'a> FnLowerer<'a> {
                 _ => None,
             };
 
-            let (start_id, end_id) = if matches!(
-                start.kind,
-                ExprKind::Literal(Literal::Int { suffix: None, .. })
-            ) {
+            // Also for `-3..n`.
+            let (start_id, end_id) = if is_untyped_num(start) {
                 let Some(e_id) = self.lower_expr(end, None) else {
                     self.pop_scope();
                     return;
@@ -9093,9 +9099,19 @@ impl<'a> FnLowerer<'a> {
             self.emit(IrInst::Const { dst: after, value: IrConst::Int(value + 1, false, IntType::Usize) });
             return Some(after);
         }
-        let end = self.lower_index_value(end)?;
+        let mut end = self.lower_index_value(end)?;
         if !with_last {
             return Some(end);
+        }
+        // A number with 128 bits that doesn't fit becomes the largest `usize`. The cast alone would only leave out its upper half.
+        if let Type::Int(IntType::I128 | IntType::U128) = self.locals[end].ty {
+            let ty = IntType::U128;
+            let wide = self.new_local("_wide", Type::Int(ty));
+            self.emit(IrInst::Cast { dst: wide, val: end, to: Type::Int(ty) });
+            let largest = self.new_local("_largest", Type::Int(ty));
+            self.emit(IrInst::Const { dst: largest, value: IrConst::Int(u128::from(u64::MAX), false, ty) });
+            end = self.new_local("_end", Type::Int(ty));
+            self.emit(IrInst::IntMath { dst: end, left: wide, right: largest, op: IntMathOp::Min, ty });
         }
         // Nothing is left of a negative one: it is as large as the numbers that don't fit.
         let last = self.new_local("_last", usize_ty.clone());

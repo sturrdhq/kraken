@@ -10539,7 +10539,8 @@ fn main() {
                     // Inside the compiler, a loop over letters counts their numbers, and the parts of bytes are texts.
                     let is_kept_as = matches!((&ours[..], &real[..]), ("char", "u32") | ("&[u8]", "&str") | ("[&[u8]]", "[&str]"));
                     let is_loop_or_part = ["loops over letters", "parts of bytes"].contains(&&name[..]);
-                    if !is_same(&ours, &real) && !(is_loop_or_part && is_kept_as) {
+                    let is_right = is_same(&ours, &real) || is_loop_or_part && is_kept_as;
+                    if !is_right {
                         wrong
                             .lock()
                             .unwrap()

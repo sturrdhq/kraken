@@ -1620,6 +1620,9 @@ const IN_REGISTERS: usize = 16;
 
 /// Whether a function in C gets the address for a larger result like a first argument. On ARM it has a register of its own.
 pub const RESULT_BY_ADDRESS: bool = cfg!(target_arch = "x86_64");
+/// Whether a function of the program gets the address of a value that is too large for registers. On x86-64, C copies the
+/// value onto the stack for each call. On ARM it gives an address by itself, and four `f64` go in registers.
+pub const ARGUMENT_BY_ADDRESS: bool = cfg!(target_arch = "x86_64");
 
 /// How a struct of C goes from the program to the small function that calls C, or back. In which registers it is depends
 /// on the type of each field: two `f32` can be in two of them, and an `f32` with an `i32` is in one.
@@ -3837,6 +3840,11 @@ impl TypeRegistry {
     /// Whether the program calls this C function itself, and gets a struct that is too large for registers.
     pub fn gives_in_memory(&self, function: &str) -> bool {
         self.calls_itself(function) && self.is_large_in_c(&self.functions[function].return_type)
+    }
+
+    /// Whether a value of this type is too large for registers. Then a copy of it goes through memory.
+    pub fn is_large(&self, ty: &Type) -> bool {
+        self.estimated_type_size(ty).is_some_and(|size| size > IN_REGISTERS)
     }
 
     /// Whether this is a struct of C that is too large for registers, apart from one with only decimal numbers on ARM.
