@@ -6887,9 +6887,32 @@ impl<'a> CGenerator<'a> {
         let (m, ct) = (self.mangle(ty), self.c_type(ty));
         let decl = self.decl_linkage();
         if self.registry.is_compared_by_address(ty) {
-            return format!("{decl}bool kr_eq_{m}({ct} const* a, {ct} const* b)");
+            // In another file, clang can't see that `a == b` and then `a != b` ask the same thing.
+            let pure = if self.sharded && self.only_reads(ty, &mut Vec::new()) { " __attribute__((__pure__))" } else { "" };
+            return format!("{decl}bool kr_eq_{m}({ct} const* a, {ct} const* b){pure}");
         }
         format!("{decl}bool kr_eq_{m}({ct} a, {ct} b)")
+    }
+
+    /// Whether comparing two values of type `ty` changes nothing at all. An `equals` can do anything, and a value that contains
+    /// itself needs memory for the way through it. `seen` are the types around this one.
+    fn only_reads(&self, ty: &Type, seen: &mut Vec<Type>) -> bool {
+        match ty {
+            Type::Int(_) | Type::Float(_) | Type::Char | Type::Bool | Type::Str | Type::StrView | Type::CPtr { .. } => return true,
+            Type::Struct(name) | Type::Enum(name) if self.registry.has_equals(name) => return false,
+            _ if seen.contains(ty) => return false,
+            _ => seen.push(ty.clone()),
+        }
+        let reads = match ty {
+            Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) | Type::Ref { inner, .. } => self.only_reads(inner, seen),
+            Type::Struct(name) => self
+                .structs_by_name
+                .get(name)
+                .is_some_and(|s| s.fields.iter().all(|(_, field)| self.only_reads(field, seen))),
+            _ => false,
+        };
+        seen.pop();
+        reads
     }
 
     /// Calls the `equals` of the type `name` with two pointers.
@@ -18754,6 +18777,32 @@ fn main() {
                 });
             }
         });
+    }
+
+    /// Clang calls a pure function once where a program asks the same thing twice. That is only right if it changes nothing.
+    #[test]
+    fn only_comparisons_that_just_read_are_pure() {
+        let src = "struct Plain { all: [int; 9] }\n\
+                   struct Texts { all: [int; 9], name: str, more: [Plain?], other: &Plain }\n\
+                   struct Own { all: [int; 9], n: int\n    fn equals(&self, other: &Own) -> bool { print(self.n); return self.n == other.n }\n}\n\
+                   struct Around { all: [int; 9], own: [Own] }\n\
+                   struct Mapped { all: [int; 9], by: [str: int] }\n\
+                   struct Tree { all: [int; 9], below: [Tree] }\n\
+                   fn same[T](a: &T) -> bool { return *a == a.copy() }\n\
+                   fn main() {\n    let all = [1; 9]\n    let plain = Plain(all: all)\n    let own = Own(all: all, n: 1)\n    \
+                   print(same(&Texts(all: all, name: \"a\", more: [], other: &plain)), same(&Around(all: all, own: [own])))\n    \
+                   print(same(&Mapped(all: all, by: [\"a\": 1])), same(&Tree(all: all, below: [])))\n}\n";
+        let program = parser::parse(&lexer::lex(src).unwrap()).unwrap();
+        let registry = checker::check(&program).unwrap_or_else(|found| panic!("{found:?}"));
+        let parts = emit_c_sharded(&ir::lower(&program, &registry), &registry, false, false, true, "", "");
+        let is_pure = |name: &str| {
+            let start = format!("extern bool kr_eq_S_{name}(");
+            let line = parts.shared_header.lines().find(|line| line.starts_with(&start)).unwrap_or_else(|| panic!("no {start}"));
+            assert!(line.contains("const* a"), "{line}");
+            line.contains("__pure__")
+        };
+        assert!(["Plain", "Texts"].iter().all(|name| is_pure(name)));
+        assert!(!["Own", "Around", "Mapped", "Tree"].iter().any(|name| is_pure(name)));
     }
 
     /// A branch would keep clang from working on many items of a list at once.
