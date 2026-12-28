@@ -109,18 +109,18 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Call.basic`](std-http.md#callbasic) | `std/http` · Sends a name and a password. |
 | [`Call.bearer`](std-http.md#callbearer) | `std/http` · Sends a token, as most services want their keys: `Authorization: Bearer <token>`. |
 | [`Call.body`](std-http.md#callbody) | `std/http` · Sends these bytes. |
-| [`Call.delete`](std-http.md#calldelete) | `std/http` · . |
+| [`Call.delete`](std-http.md#calldelete) | `std/http` · Deletes what is at this address. |
 | [`Call.form`](std-http.md#callform) | `std/http` · Adds a field of a form, as a browser sends it. |
-| [`Call.get`](std-http.md#callget) | `std/http` · . |
-| [`Call.head`](std-http.md#callhead) | `std/http` · . |
+| [`Call.get`](std-http.md#callget) | `std/http` · Asks for what is at this address. |
+| [`Call.head`](std-http.md#callhead) | `std/http` · Asks only for the status and the headers, without the body. |
 | [`Call.header`](std-http.md#callheader) | `std/http` · Sets a header. |
 | [`Call.json`](std-http.md#calljson) | `std/http` · Sends a value as JSON. |
 | [`Call.max_bytes`](std-http.md#callmax_bytes) | `std/http` · How large the body of the answer can be, also after it is unpacked. |
-| [`Call.new`](std-http.md#callnew) | `std/http` · . |
+| [`Call.new`](std-http.md#callnew) | `std/http` · A call with any method. |
 | [`Call.part`](std-http.md#callpart) | `std/http` · Adds one part to the path: `.part("a/b")` adds `/a%2Fb`. |
-| [`Call.patch`](std-http.md#callpatch) | `std/http` · . |
-| [`Call.post`](std-http.md#callpost) | `std/http` · . |
-| [`Call.put`](std-http.md#callput) | `std/http` · . |
+| [`Call.patch`](std-http.md#callpatch) | `std/http` · Changes a part of what is at this address. |
+| [`Call.post`](std-http.md#callpost) | `std/http` · Sends something to this address, such as a form or a question. |
+| [`Call.put`](std-http.md#callput) | `std/http` · Puts something at this address, and replaces what is there. |
 | [`Call.query`](std-http.md#callquery) | `std/http` · Adds a name and a value after the `?` of the address. |
 | [`Call.read_json`](std-http.md#callread_json) | `std/http` · Sends the call, and reads the answer as JSON. |
 | [`Call.redirects`](std-http.md#callredirects) | `std/http` · Follows at most so many redirects. |
