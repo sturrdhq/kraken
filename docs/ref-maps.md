@@ -62,7 +62,7 @@ print(count["a"], count["b"])
 
 **Looking for a key only reads it.** `names[here]` and `names.get(here)` don't move `here`. `names[here] = "home"` takes the key, so write `names[here.copy()] = "home"` to go on using it.
 
-A map with `str` keys can be searched with a `&str`, which needs no copy. Only adding a new key takes a `str`.
+A map with `str` keys can be searched with a `&str`, which needs no copy. `ages[word] += 1` needs none either, because it only changes a value that is there. Only what can add an entry takes a `str`: `ages[word.copy()] = 36`, or [`get_or_insert`](#get_or_insert).
 
 ## Go over a map
 
@@ -125,13 +125,13 @@ A `&mut` to the value of this key. If the key isn't there, it is added with `val
 ```kraken body
 let mut groups: [str: [str]] = [:]
 for name in ["Ada", "Alan", "Grace"] {
-    groups.get_or_insert(name[0..1], []).push(name)
+    groups.get_or_insert(name[0..1].copy(), []).push(name.copy())
 }
 print(groups["A"], groups["G"])
 //> ["Ada", "Alan"] ["Grace"]
 ```
 
-- With `str` keys, it takes a `&str`. The text is only copied if the key is new.
+- With `str` keys, write `word.copy()` for a text from a variable. The copy is only made if the key is new.
 - `value` is worked out every time, also if the key is there. If that is a lot of work, use [`get`](#get) first.
 - The map can't change while the result is in use, as with every [`&mut`](ref-borrowing.md).
 

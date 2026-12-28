@@ -9,7 +9,8 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | Rust | Kraken |
 | :--- | :--- |
 | `String`, `&str` | `str`, `&str` |
-| `name.to_string()`, `"hi".into()` | [Nothing](ref-text.md#where-a-str-is-needed): a `&str` becomes a `str` where one is needed |
+| `"hi".to_string()`, `"hi".into()` | [Nothing](ref-text.md#where-a-str-is-needed): text in quotes becomes a `str` where one is needed |
+| `name.to_string()`, `name.into()` | `name.copy()` |
 | `Vec<T>`, `&[T]` | `[T]`, `&[T]` |
 | `HashMap<K, V>` | `[K: V]` |
 | `Option<T>` | `T?` |
