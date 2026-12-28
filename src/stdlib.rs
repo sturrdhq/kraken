@@ -580,7 +580,10 @@ pub struct TcpStream {
 
     /// Sends as much of `first` and then of `rest` as there is room for right now, and never waits. Returns how many
     /// bytes of both together that was, or `0` if there is no room. The next write must go on with exactly the bytes
-    /// after these. Only one task may write at a time, and after an error the connection is of no more use.
+    /// after these.
+    ///
+    /// It also fails while another handle writes. That sends nothing, and the connection is still good. After any other
+    /// error it is of no more use.
     pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
         return 0
     }
@@ -622,7 +625,8 @@ pub struct TcpStream {
         handler: fn(TcpStream, A, WakeReason),
     ) fails str {}
 
-    /// Returns another handle to the same TCP connection so one task can read while another writes.
+    /// Returns another handle to the same TCP connection so one task can read while others write. Two that write at
+    /// once wait for each other. Only one of them should read, because whoever reads first gets the next bytes.
     /// The connection stays open until the last handle is closed. `shutdown` ends it for all of them.
     pub fn clone_handle(&self) -> TcpStream {
         return TcpStream(fd: -1, peer_ip: str(""), peer_port: 0)
@@ -1654,8 +1658,10 @@ pub struct TlsStream {
     /// Encrypts and sends as much of `first` and then of `rest` as there is room for right now, and never waits.
     /// Returns how many bytes of both together that was, or `0` if there is no room. The next write must go on with
     /// exactly the bytes after these, and with at least 32768 of them, or all that are left. So many can be encrypted
-    /// already, and with fewer it fails. Only one task may write at a time, and after an error the connection is of no
-    /// more use.
+    /// already, and with fewer it fails.
+    ///
+    /// It also fails while another handle writes. That sends nothing, and the connection is still good. After any other
+    /// error it is of no more use.
     pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
         return 0
     }

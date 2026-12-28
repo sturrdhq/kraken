@@ -118,6 +118,18 @@ fn one_reads_while_another_writes() fails str {
     print(reading.wait(), writer.peer_ip())
 }
 
+/// Somebody who waits doesn't hear that another handle is gone.
+fn closing_one_wakes_nobody() fails str {
+    let mut ends = try connect()
+    let waits = ends.conn.clone_handle()
+    let waiting = sync.spawn(|| wait_and_read(&waits, 60000))
+    sync.sleep_ms(50)
+    ends.conn.close_now(100)
+    sync.sleep_ms(50)
+    try ends.other.write_str("still here", 5000)
+    print(waiting.wait())
+}
+
 fn the_last_one_closes_it() fails str {
     let mut ends = try connect()
     let mut second = ends.conn.clone_handle()
@@ -394,6 +406,7 @@ fn the_end_of_the_program_wakes_both() fails str {
 
 fn main() fails str {
     try one_reads_while_another_writes()
+    try closing_one_wakes_nobody()
     try the_last_one_closes_it()
     try early_bytes_belong_to_all()
     try a_limit_of_nothing_is_no_wait()
@@ -411,6 +424,7 @@ fn main() fails str {
 //> from here
 //> again
 //> ["one", "two"] 127.0.0.1
+//> Ready still here
 //> Closed Closed
 //> still open
 //> true
