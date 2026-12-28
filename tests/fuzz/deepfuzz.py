@@ -15,6 +15,10 @@ function that says which fields it takes the pointers from, or its `&` comes fro
 
     fn conv(b: &mut Sx[&mut [int]]) -> &Sx[&mut [int]] from b { return b }
 
+The function may also get a `&mut` that is itself in a list, a map, a struct or an optional, or that leads into one:
+
+    let w = &mut (*h).b[0]; let q = conv(&mut **w)      // or conv(h.b[0])
+
 In place of an H there can also be two variables of their own, one for each field.
 
 Some make a second FM out of a `&mut` to the first one, use it, and then use the first one again:
@@ -122,7 +126,22 @@ PLACES = {
     'deep pointer': ('W', 'W(h: Sx(v: &mut h0))', '&mut *hs.h.v'),
     'two variables': ('', '', ''),   # no H at all: `ha` and `hb`
 }
-NAMES = re.compile(r'\b(FM|FG|H|W|R|Out|make|conv|again|take|outer|all|may|two|view|see|fill|pass|same|put|go)\b')
+# How the function that makes the `&` out of a `&mut` does it. BEFORE is what it gets, AFTER what it gives, STEPS and LAST go from `b` to it.
+CONVS = {
+    'function': ('fn conv(b: &mut (BEFORE)) -> (&(AFTER))MAYBE from b { STEPS; return LAST }\n', 'let q = conv(GIVEN)LEAVE'),
+    'two functions': ('fn see0(b: &mut (BEFORE)) -> (&(AFTER))MAYBE from b { STEPS; return LAST }\nfn conv(b: &mut (BEFORE)) -> (&(AFTER))MAYBE from b { return see0(b) }\n',
+                      'let q = conv(GIVEN)LEAVE'),
+    'gives a &mut': ('fn conv(b: &mut (BEFORE)) -> (&mut (AFTER))MAYBE from b { STEPS_MUT; return LAST }\n', 'let q0 = conv(GIVEN)LEAVE; let q = &*q0'),
+    'method': ('struct See {\n    p: &mut (BEFORE)\n    fn see0(&mut self) -> (&(AFTER))MAYBE from self { let b = &*self.p; STEPS; return LAST }\n}\n',
+               'let mut s = See(p: GIVEN); let q = s.see0()LEAVE'),
+    'method that ends it': ('struct See {\n    p: &mut (BEFORE)\n    fn see0(self) -> (&(AFTER))MAYBE from self { let b = self.p; STEPS; return LAST }\n}\n',
+                            'let q = See(p: GIVEN).see0()LEAVE'),
+    'in a struct': ('struct Got { v: &(AFTER) }\nfn conv(b: &mut (BEFORE)) -> GotMAYBE from b { STEPS; return Got(v: LAST) }\n', 'let g = conv(GIVEN)LEAVE; let q = g.v'),
+    'in a list': ('fn conv(b: &mut (BEFORE)) -> [&(AFTER)]MAYBE from b { STEPS; return [LAST] }\n', 'let g = conv(GIVEN)LEAVE; let q = g[0]'),
+    'generic': ('fn conv[T](b: &mut T) -> &T from b { return b }\n', 'let q = conv(GIVEN)'),   # only if there is nothing to go through
+}
+PLACE = {'mut': '(*P)', 'struct': 'P.v', 'second': 'P.v', 'list': 'P[0]', 'map': 'P[1]'}   # the way through a layer without a pointer to it
+NAMES = re.compile(r'\b(FM|FG|H|W|R|Out|See|see0|Got|make|conv|again|take|outer|all|may|two|view|see|fill|pass|same|put|go)\b')
 
 
 def pick(r):
@@ -142,6 +161,10 @@ def pick(r):
     # The FM is made where it is used, or in a function that says which fields it takes the pointers from, or takes them from all of the H.
     # Or a function makes a `&` out of a `&mut`, and the FM gets that. Or a struct with two `&mut` gives the FM back.
     c['make'] = r.choices(['here', 'variable', 'fields', 'all', 'changed', 'looked'], [2, 2, 3, 1, 3, 2 * ('X' in {**USES, **VIEWS}[c['use']][1])])[0]
+    # The caller goes through so many layers itself, and gives the function what it finds there.
+    c['through'] = r.choice([0, 0, c['lent'], c['lent'], r.randint(0, c['lent'])]); c['given'] = r.choice(['pointer', 'again', 'place', 'itself'])
+    c['conv'] = r.choice(['function', 'function', *(k for k in CONVS if k != 'generic' or c['through'] == c['lent'])])
+    if c['given'] == 'itself' and (c['make'] == 'looked' or c['make'] == 'changed' and 'method' in c['conv']): c['given'] = 'place'   # a struct can't take it out of there
     c['place'] = r.choices(list(PLACES), [2, 4, 2, 2, 2, 2, 1, 1, 4])[0]
     if c['place'] == 'two variables' or c['make'] == 'looked': c['third'] = ''
     return c
@@ -162,6 +185,18 @@ def way(layers, p, name, ref='&', out='return'):
     lines = []
     for n, l in enumerate(layers): lines.append(f'let {name}{n} = ' + LAYERS[l][2].replace('REF', ref).replace('OUT', out).replace('P', p)); p = f'{name}{n}'
     return lines, p
+
+
+def given(layers, how, start):
+    """The lines that go from `start` through `layers`, and a `&mut` to what is after them."""
+    if how in ('place', 'itself') and not LEAVES & {*layers}:
+        # A `&mut` that is in there can also be given as it is, without a `&mut` before it.
+        if how == 'itself' and layers[-1:] == ['mut']: layers, ref = layers[:-1], ''
+        else: ref = '&mut '
+        for l in layers: start = PLACE[l].replace('P', start)
+        return [], ref + start
+    lines, last = way(layers, 'w', 'w', ref='&mut ')
+    return [f'let w = &mut {start}', *lines], last if how in ('pointer', 'itself') else f'&mut *{last}'
 
 
 def program(c, kind, i):
@@ -188,21 +223,26 @@ def program(c, kind, i):
     apart = c['place'] == 'two variables'; ha, hb = ('ha', 'ob' if beside else 'hb') if apart else ('h.a', 'o.b' if beside else 'h.b')
     b, own, value = f'let b = &{hb}', ', o' if beside else '', f'FM(a: &mut {ha}, b: Q{f", c: {third[1]} h.c" if third else ""})'
     leaves = LEAVES & {*layers[:lent]}; maybe, leave = ('?', ' else { return }') if leaves else ('', ''); mut = 'mut ' * (c['make'] in ('changed', 'looked'))
+    through = c['through']; inside = LEAVES & {*layers[through:lent]}; maybe_in, leave_in = ('?', ' else { return }') if inside else ('', '')
     if c['make'] == 'looked':
         # The data changes and the pointer is read while the struct with the two `&mut` is still there.
-        there, q = way(layers[:lent], 'b', 'm', out='return none' if leaves else 'return'); there = ''.join(l + '; ' for l in there)
-        S += f'struct FG {{\n    a: {TA}\n    b: &mut ({whole})\n    fn look(&mut self) -> FM{maybe} from self {{ let b = &*self.b; {there}return FM(a: &mut *self.a, b: {q}) }}\n}}\n'
-        end, q = way(layers, 'c', 'c', ref='&mut '); found, k = way(layers[kept:], 'k', 'k')
-        made = [f'let mut g = FG(a: &mut {ha}, b: &mut {hb})', f'if true {{ let x = g.look(){leave}; {use.replace("X", "x")} }}', f'let c = &mut {("hb" if apart else "h.b") if beside else "*g.b"}', *end,
+        steps, g = given(layers[:through], c['given'], hb); there, q = way(layers[through:lent], 'b', 'm', out='return none' if inside else 'return'); there = ''.join(l + '; ' for l in there)
+        S += f'struct FG {{\n    a: {TA}\n    b: &mut ({type_of(layers[through:])})\n    fn look(&mut self) -> FM{maybe_in} from self {{ let b = &*self.b; {there}return FM(a: &mut *self.a, b: {q}) }}\n}}\n'
+        end, q = way(layers if beside else layers[through:], 'c', 'c', ref='&mut '); found, k = way(layers[kept:], 'k', 'k')
+        made = [*steps, f'let mut g = FG(a: &mut {ha}, b: {g})', f'if true {{ let x = g.look(){leave_in}; {use.replace("X", "x")} }}', f'let c = &mut {("hb" if apart else "h.b") if beside else "*g.b"}', *end,
                 f'*{q} = [7, 8, 9]', 'let k = ' + get.replace('A', '(*g.a)'), *found, f'print({k})']
     elif c['make'] == 'changed' or apart and c['make'] in ('fields', 'all') and 'X' in use:
-        there, q = way(layers[:lent], 'b', 'm', out='return none' if leaves else 'return'); there = ''.join(l + '; ' for l in there)
+        steps, g = given(layers[:through], c['given'], hb); there, q = way(layers[through:lent], 'b', 'm', out='return none' if inside else 'return'); there = ''.join(l + '; ' for l in there)
         if c['make'] == 'changed':
-            S += f'fn conv(b: &mut ({whole})) -> ({TB}){maybe} from b {{ {there}return {q} }}\n'; value = value.replace('Q', 'q'); q = 'q'; made = [f'let q = conv(&mut {hb}){leave}']
+            by_mut, _ = way(layers[through:lent], 'b', 'm', ref='&mut ', out='return none' if inside else 'return'); by_mut = ''.join(l + '; ' for l in by_mut)
+            text, call = (t.replace('BEFORE', type_of(layers[through:])).replace('AFTER', type_of(layers[lent:])).replace('STEPS_MUT; ', by_mut).replace('STEPS; ', there).replace('LAST', q)
+                          .replace('GIVEN', g).replace('LEAVE', leave_in).replace('MAYBE', maybe_in) for t in CONVS[c['conv']])
+            S += text; value = value.replace('Q', 'q'); q = 'q'; made = [*steps, *call.split('; ')]
             if 'X' in use: made.append(f'let x = {value}'); value = 'x'
             made.append(use.replace('X', value).replace('QA', f'&mut {ha}').replace('QB', q).replace('[V]', f'[{V}]'))
         else:
-            S += f'fn make(a: {TA}, b: &mut ({whole})) -> FM{maybe} from a, b {{ {there}return FM(a: a, b: {q}) }}\n'; made = [f'let x = make(&mut ha, &mut {hb}){leave}', use.replace('X', 'x')]
+            S += f'fn make(a: {TA}, b: &mut ({type_of(layers[through:])})) -> FM{maybe_in} from a, b {{ {there}return FM(a: a, b: {q}) }}\n'
+            made = [*steps, f'let x = make(&mut ha, {g}){leave_in}', use.replace('X', 'x')]
     elif c['make'] in ('fields', 'all') and 'X' in use:
         there, q = way(layers[:lent], 'b', 'm', out='return none' if leaves else 'return')
         fields = ('h' if third or c['make'] == 'all' else 'h.a') + own if beside else 'h' if third or c['make'] == 'all' else 'h.a, h.b'
@@ -243,6 +283,7 @@ def program(c, kind, i):
 
 def is_sure(c):
     """Does the compiler have to accept the program beside it? It is stricter than it has to be for the others, and may accept them later."""
+    if c['make'] == 'changed' and c['conv'] not in ('function', 'two functions', 'generic'): return False
     if c['use'] in VIEWS or c['use'] == 'two parameters': return True   # these say in their first line which pointer is stored
     # For the others, the FM is all that the compiler knows. It refuses more if a pointer in there could lead to an H in some other way.
     # That is also so if the `&` in there was made out of a `&mut`.
