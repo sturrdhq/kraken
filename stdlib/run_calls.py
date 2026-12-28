@@ -620,7 +620,7 @@ def write_calls(folder, seed):
 
 # What `answer.kr` and `address.kr` need. The other files of `http` use private functions of `std/net`, and nobody else
 # gets those, not even a copy of the library with one more file.
-FILES = "address answer bytes cookie form headers method reader request status target url"
+FILES = "address answer bytes cookie events form headers method reader request status target url"
 # The only thing in these files that needs one of the others.
 ERROR_ANSWER = "Response.error(self.status.copy()).write(false, false)"
 
