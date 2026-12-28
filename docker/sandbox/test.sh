@@ -576,7 +576,7 @@ new_job slow_to_compile < <(big_source 16000)
 wanted=$((wanted + 1))
 # At the CPU limit only clang is killed, and then kraken reports an error.
 turn
-expect slow_to_compile compile "1|124" "clang. .*limit for memory or processor time|after 10 seconds" \
+expect slow_to_compile compile "1|124" "clang. .*limit for processor time|after 10 seconds" \
     >"$results/slow_to_compile" &
 wait
 new_job too_big_to_compile < <(big_source 60000)

@@ -4,6 +4,7 @@
 //! than the start of clang itself, and it happens again for each file. So if nothing special is set, this does the same
 //! once, and then starts the real one.
 
+use std::ffi::c_int;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -49,35 +50,65 @@ pub fn stopped(name: &str, out: &Output) -> Option<String> {
     let by_script = out.status.code().filter(|code| (129..=159).contains(code)).map(|code| ExitStatus::from_raw(code - 128));
     let status = by_script.unwrap_or(out.status);
     // Clang starts the linker and sometimes itself once more, and says how that one ended.
-    let no_memory = ["unable to execute command: Killed", "LLVM ERROR: out of memory"];
-    let is_full = status.signal() == Some(9) || no_memory.iter().any(|text| said.contains(text));
+    let is_killed = status.signal() == Some(9) || said.contains("unable to execute command: Killed");
+    let reason = match status.signal() {
+        Some(24) => Some(format!("{AT_LIMIT} processor time")), // SIGXCPU, only for this
+        Some(25) => Some(format!("{AT_LIMIT} the size of a file")), // SIGXFSZ, only for this
+        _ if is_killed && used_its_time() => Some(format!("{AT_LIMIT} processor time")),
+        _ if is_killed => Some(NO_MEMORY.to_string()),
+        _ if !said.contains("LLVM ERROR: out of memory") => None,
+        _ if has_memory_limit() => Some(format!("{AT_LIMIT} memory")),
+        _ => Some(NO_MEMORY.to_string()),
+    };
     let mut how = match how_stopped(status) {
         Some(how) => format!("was {how}"),
-        None if is_full => "failed".to_string(),
+        None if reason.is_some() => "failed".to_string(),
         None if said.is_empty() => format!("failed without a message ({})", out.status),
         None => return None,
     };
-    if is_full {
-        how += &format!(", {}", if has_limit() { AT_LIMIT } else { NO_MEMORY });
+    if let Some(reason) = reason {
+        how += &format!(", {reason}");
     }
     Some(if said.is_empty() { format!("`{name}` {how}") } else { format!("`{name}` {how}:\n{said}") })
 }
 
-/// Says if this process, and so also clang, only gets so much memory or processor time.
-fn has_limit() -> bool {
+/// The limit that this process has, and so also clang. The numbers of the limits are those of the system.
+fn limit(what: c_int) -> Option<u64> {
     unsafe extern "C" {
         /// Writes the limit that counts, and the highest one that is allowed.
-        fn getrlimit(what: std::ffi::c_int, to: *mut [u64; 2]) -> std::ffi::c_int;
+        fn getrlimit(what: c_int, to: *mut [u64; 2]) -> c_int;
     }
-    const CPU: std::ffi::c_int = 0;
-    const MEMORY: std::ffi::c_int = if cfg!(target_os = "macos") { 5 } else { 9 };
-    [CPU, MEMORY].into_iter().any(|what| {
-        let mut limit = [u64::MAX; 2];
-        // SAFETY: `struct rlimit` is two numbers of 64 bits on all systems that Kraken runs on.
-        let known = unsafe { getrlimit(what, &mut limit) } == 0;
-        // "No limit" is the largest `u64` on Linux, and the largest `i64` on a Mac.
-        known && limit[0] < i64::MAX as u64
-    })
+    let mut limit = [u64::MAX; 2];
+    // SAFETY: `struct rlimit` is two numbers of 64 bits on all systems that Kraken runs on.
+    let known = unsafe { getrlimit(what, &mut limit) } == 0;
+    // "No limit" is the largest `u64` on Linux, and the largest `i64` on a Mac.
+    (known && limit[0] < i64::MAX as u64).then_some(limit[0])
+}
+
+/// Says if the memory of clang has a limit that the system keeps to. A Mac knows the limit, but doesn't keep to it.
+fn has_memory_limit() -> bool {
+    const MEMORY: c_int = 9;
+    cfg!(target_os = "linux") && limit(MEMORY).is_some()
+}
+
+/// Says if clang has used up the processor time that it gets. Linux then stops it with signal 9, which can also have
+/// other reasons. This counts the time of all clangs together, because the system doesn't know that of the last one.
+fn used_its_time() -> bool {
+    unsafe extern "C" {
+        /// Writes what the processes that this one has started and that have ended used together.
+        fn getrusage(who: c_int, to: *mut [i64; 34]) -> c_int;
+    }
+    const TIME: c_int = 0;
+    const CHILDREN: c_int = -1;
+    let Some(seconds) = limit(TIME) else { return false };
+    let mut used = [0; 34];
+    // SAFETY: `struct rusage` is at most 34 numbers of 64 bits: 18, and musl has room for 16 more.
+    let known = unsafe { getrusage(CHILDREN, &mut used) } == 0;
+    // It starts with the seconds and microseconds of the program, and then those of the system for it. A Mac only
+    // writes the lower half of the microseconds.
+    let micros = |at: usize| used[at] as f64 * 1e6 + f64::from(used[at + 1] as i32);
+    // Linux measures the time for the limit less exactly than this one, so a tenth can be missing.
+    known && micros(0) + micros(2) >= seconds as f64 * 1e6 * 0.9
 }
 
 /// The clang that belongs to the developer tools of the Mac, and its headers.

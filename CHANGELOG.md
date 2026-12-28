@@ -14,7 +14,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
-- **If `clang` reaches a limit**, as in the playground or with `ulimit`, the message says so, and that a smaller program helps. Before, it said to close other programs, which made no difference there.
+- **If `clang` reaches a limit** for processor time, memory or the size of a file, as in the playground or with `ulimit`, the message says which one, and that a smaller program helps. Before, it said to close other programs, which made no difference there.
 - **The list of functions after a crash is complete in large release builds.** Since 0.4.0, functions could be missing in it, and some had no line: `called by closure 1 in main`, where `called by table at src/main.kr:21:12` belonged before it. It happened in programs so large that Kraken compiles them in several C files, when clang didn't put a small function into the one that calls it. `--debug` was right. If a call can't be found, the list now shows `...` there.
 
 ## 0.6.0
