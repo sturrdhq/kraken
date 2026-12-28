@@ -58,6 +58,16 @@ enum Line {
             Safe(stream) { stream.write_str(text, 20000) else _ { return } }
         }
     }
+
+    /// Waits until the other side has all of it. On a Mac that can be a few milliseconds after the write has returned.
+    fn wait_until_there(&self) {
+        // Nothing here needs it for TLS, and that can't tell.
+        let sending = when self {
+            Plain(stream) { stream.sending() }
+            Safe(_) { return }
+        }
+        while (sending.unconfirmed() else 0) > 0 { sync.sleep_ms(1) }
+    }
 }
 
 /// The test waits for what the server counts, so it doesn't matter how fast this computer is.
@@ -189,6 +199,7 @@ fn serve(accepted: Accepted, number: int, server: Server) {
         if what.starts_with("/more-later") {
             sync.sleep_ms(30)
             line.write(&secret)
+            line.wait_until_there()
             server.rests.update(|n| *n += 1)
             // `net.stop()` ends the read, and then the connection is closed, but not this.
             if what == "/more-later-and-waits" { sync.sleep_ms(1500) }
