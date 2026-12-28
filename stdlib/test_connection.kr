@@ -1,6 +1,8 @@
 import { Connection } from "http"
+import "std/exec"
 import "std/net"
 import { WakeReason } from "std/net"
+import "std/os"
 import "std/sync"
 import { Sender } from "std/sync"
 
@@ -38,7 +40,7 @@ fn early_bytes_come_first() fails str {
     let conn = &mut ends.conn
     print(conn.wait(0), conn.wait(-1))
     print(next(conn, 2), conn.wait(0), next(conn, 2), next(conn, 100))
-    print(conn.wait(20))
+    print(conn.wait(0), conn.wait(20))
     try ends.other.write_str("more", 5000)
     print(conn.wait(5000), next(conn, 100))
     print(
@@ -198,7 +200,34 @@ fn it_hears_of_the_end() fails str {
     print(silent.conn.wait(-1))
 }
 
+/// The first wait of a program needs two more files, so that the end of the program can wake it up. Here none is left.
+/// That is no time limit, because nobody has waited.
+fn without_files() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    let conn = Connection.new(try net.TcpStream.connect("127.0.0.1", listener.port(), 5000), [])
+    let mut open: [net.TcpListener] = []
+    while true {
+        let one = net.TcpListener.bind("127.0.0.1", 0u16) else _ { break }
+        open.push(one)
+    }
+    print(open.len() > 5, conn.wait(60000), conn.wait(60000), conn.wait(-1))
+    open = []
+    print(conn.wait(20))
+}
+
+fn an_error_is_no_time_limit(program: &str) fails str {
+    let args = [str("-c"), str("ulimit -n 30; exec \"$0\" few"), str(program)]
+    let out = try exec.run("/bin/sh", &args, 60000)
+    print(f"{out.stdout}exit {out.code}")
+}
+
 fn main() fails str {
+    let args = os.args()
+    if args.len() > 1 {
+        try without_files()
+        return
+    }
+    try an_error_is_no_time_limit(&args[0])
     try early_bytes_come_first()
     try the_end_comes_after_them()
     try nothing_can_be_asked_for()
@@ -211,9 +240,12 @@ fn main() fails str {
     print(sync.wait_all(5000))
 }
 
+//> true Closed Closed Closed
+//> TimedOut
+//> exit 0
 //> Ready Ready
 //> he Ready ll o
-//> TimedOut
+//> TimedOut TimedOut
 //> Ready more
 //> 127.0.0.1 true true
 //> last  words Ready the end

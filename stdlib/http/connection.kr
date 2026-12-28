@@ -1,3 +1,4 @@
+import "std/clock"
 import "std/net"
 import { WakeReason } from "std/net"
 
@@ -19,7 +20,7 @@ import { WakeReason } from "std/net"
 /// }
 /// ```
 ///
-/// A task that waits needs 12 to 17 KB. For many connections that are silent most of the time, use `park_with`, which
+/// A task that waits needs 12 to 21 KB. For many connections that are silent most of the time, use `park_with`, which
 /// needs less than 1 KB for each. The connection closes when it goes out of scope.
 pub struct Connection {
     stream: net.TcpStream
@@ -42,15 +43,20 @@ pub struct Connection {
     /// Waits up to `timeout_ms` (negative for no limit) until there is something to read, and returns why it ended:
     ///
     /// - `Ready`: something is there, or the other side has ended the connection. Then `read` returns `0`.
-    /// - `TimedOut`: nothing has arrived.
+    /// - `TimedOut`: nothing has arrived in that time.
     /// - `Stopped`: the program should stop, and nothing is there to read. This is the moment to say goodbye.
     /// - `Closed`: this handle has been given back with `close_now`, or the system can't wait for it.
     pub fn wait(&self, timeout_ms: int) -> WakeReason {
-        if self.has_early() { return WakeReason.Ready }
         if self.is_closed { return WakeReason.Closed }
+        if self.has_early() { return WakeReason.Ready }
+        let start = timeout_ms > 0 ? clock.monotonic_ns() : 0
         self.stream.wait(timeout_ms) else _ {
             if net.stopping() { return WakeReason.Stopped }
-            return timeout_ms < 0 ? WakeReason.Closed : WakeReason.TimedOut
+            if timeout_ms <= 0 { return timeout_ms < 0 ? WakeReason.Closed : WakeReason.TimedOut }
+            // Another error comes at once, such as too many open files. As `TimedOut`, it would let a loop that sends
+            // something after each limit run without a pause.
+            let ms = (clock.monotonic_ns() - start) / 1000000
+            return ms < timeout_ms ? WakeReason.Closed : WakeReason.TimedOut
         }
         return WakeReason.Ready
     }
@@ -137,6 +143,9 @@ pub struct Connection {
     /// Pass a negative `timeout_ms` for no limit.
     ///
     /// If `read` hasn't given all bytes that arrived early, the handler starts at once.
+    ///
+    /// Before a handler parks again, it can go on for as long as `conn.wait(0) == WakeReason.Ready`. Then what has
+    /// arrived in the meantime needs no new task.
     pub fn park_with[A](
         self,
         timeout_ms: int,
