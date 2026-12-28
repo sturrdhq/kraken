@@ -8890,7 +8890,7 @@ impl<'a> FnLowerer<'a> {
             self.emit(IrInst::AddrOf { dst: k, place, mutable: false });
             Some(k)
         } else {
-            let k = self.lower_expr(expr, Some(k_ty))?;
+            let k = self.lower_expr(expr, Some(&item_expected(expr, k_ty)))?;
             if k_ty.is_made_of_keys() && matches!(&self.locals[k].ty, Type::Ref { inner, .. } if **inner == *k_ty) {
                 return Some(k);
             }
