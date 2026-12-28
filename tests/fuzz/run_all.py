@@ -104,6 +104,7 @@ USUAL = {
     "closefuzz": (RESULTS, 1, 0.5),
     "takefuzz2": (SOME, 40, 0.2),
     "movefuzz": (SOME, 1, 0.8),
+    "copyfuzz": (SOME, 1, 0.8),
     "iterfuzz": (SOME, 40, 0.15),
     "eqfuzz": (SOME, 12, 0.8),
     "mixfuzz": (SOME, 80, 0.03),
@@ -668,6 +669,11 @@ def main():
         (
             "movefuzz",
             [py, os.path.join(FUZZ_DIR, "movefuzz.py"), kraken, os.path.join(tmp, "move"), str(seed), str(cnt(150, 25))],
+            check_tried,
+        ),
+        (
+            "copyfuzz",
+            [py, os.path.join(FUZZ_DIR, "copyfuzz.py"), kraken, os.path.join(tmp, "copy"), str(seed), str(cnt(100, 15))],
             check_tried,
         ),
         (

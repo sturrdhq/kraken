@@ -21,6 +21,7 @@ mod format;
 mod git;
 mod handed_on;
 mod ir;
+mod joined;
 mod json;
 mod kept_blocks;
 mod kept_branches;

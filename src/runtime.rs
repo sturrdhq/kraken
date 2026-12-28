@@ -85,6 +85,15 @@ typedef unsigned __int128 kr_u128;
 #if !defined(KR_NOMERGE)
 #define KR_NOMERGE
 #endif
+/* A parameter that leads to a value that is the function's own. It keeps no pointer to it. */
+#if defined(__has_attribute)
+#if __has_attribute(noescape)
+#define KR_ITS_OWN * restrict __attribute__((noescape))
+#endif
+#endif
+#if !defined(KR_ITS_OWN)
+#define KR_ITS_OWN * restrict
+#endif
 /* A call of such a function never becomes a jump, also not if it is the last thing that a function does. So the function
    that called it is still there for the message of a crash. */
 #if defined(__has_attribute)

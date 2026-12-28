@@ -6,7 +6,7 @@
 //! function takes. A crash leaves the function, and nothing reads a local after that unless it has to be closed. Those
 //! aren't asked for here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::codegen_c::{term_targets, visit_inst_defs, visit_inst_reads, visit_term_reads};
 use crate::ir::{BlockId, IrCallee, IrFunction, IrInst, IrTerm, LocalId};
@@ -74,20 +74,38 @@ pub fn written_before_read(f: &IrFunction, blocks: &HashSet<BlockId>, wanted: &H
     found
 }
 
+/// Where a block is in the C code.
+#[derive(Clone, Copy)]
+pub struct Place {
+    /// The braces around it: those of a loop, if there are any.
+    pub braces: Option<usize>,
+    pub order: (BlockId, usize),
+}
+
 /// The locals that get their value in a block that leaves the function, and that only the rest of this block reads: what a
 /// call gives, a text that starts empty, and the result of a function that can fail. They can be declared at this place.
 /// At the start of the function, clang would write zeros into them each time, also if this block never runs.
 ///
 /// The structs `from_c` are results too large for registers. Then it doesn't matter where the block goes: C writes such a
 /// result right into a variable that is declared there, and otherwise clang copies it once more.
-pub fn declared_later(f: &IrFunction, blocks: &HashSet<BlockId>, from_c: &HashSet<LocalId>) -> HashSet<LocalId> {
+///
+/// The variables in `large` get such a result from a function of the program. Other blocks can read these too, if they come
+/// later in the C code and see what is declared at the call.
+pub fn declared_later(
+    f: &IrFunction,
+    blocks: &HashSet<BlockId>,
+    from_c: &HashSet<LocalId>,
+    large: &HashSet<LocalId>,
+    inside: &BTreeMap<LocalId, LocalId>,
+    place: impl Fn(BlockId) -> Place,
+) -> HashSet<LocalId> {
     let runs = |id: BlockId| id == 0 || blocks.contains(&id);
     let mut found: HashMap<LocalId, (BlockId, usize)> = HashMap::new();
     for block in f.blocks.iter().filter(|block| runs(block.id)) {
         let leaves = matches!(block.term, IrTerm::Return(_));
         for (at, inst) in block.insts.iter().enumerate() {
             let dst = match inst {
-                IrInst::Call { dst: Some(dst), .. } if from_c.contains(dst) => dst,
+                IrInst::Call { dst: Some(dst), .. } if from_c.contains(dst) || large.contains(dst) => dst,
                 _ if !leaves => continue,
                 IrInst::Call { dst: Some(dst), callee, .. } if !matches!(callee, IrCallee::Text(_)) => dst,
                 IrInst::Format { dst, parts } if parts.is_empty() => dst,
@@ -102,6 +120,13 @@ pub fn declared_later(f: &IrFunction, blocks: &HashSet<BlockId>, from_c: &HashSe
         return HashSet::new();
     }
     let mut others = HashSet::new();
+    // Who reads a value that stays in another variable reads that one.
+    let outermost = |local| std::iter::successors(Some(local), |inner| inside.get(inner).copied()).last().unwrap_or(local);
+    // Whether what is declared in the block `from` is there in another block.
+    let is_seen = |local: LocalId, from: BlockId, to: BlockId| {
+        let (from, to) = (place(from), place(to));
+        large.contains(&local) && to.order > from.order && (from.braces.is_none() || from.braces == to.braces)
+    };
     for block in f.blocks.iter().filter(|block| runs(block.id)) {
         for (at, inst) in block.insts.iter().enumerate() {
             let here = (block.id, at);
@@ -111,13 +136,16 @@ pub fn declared_later(f: &IrFunction, blocks: &HashSet<BlockId>, from_c: &HashSe
                 }
             });
             visit_inst_reads(inst, &mut |local| {
-                if found.get(&local).is_some_and(|&(id, call)| id != block.id || at <= call) {
+                let local = outermost(local);
+                let is_before = |(id, call)| if id == block.id { at <= call } else { !is_seen(local, id, block.id) };
+                if found.get(&local).is_some_and(|&call| is_before(call)) {
                     others.insert(local);
                 }
             });
         }
         visit_term_reads(&block.term, &mut |local| {
-            if found.get(&local).is_some_and(|&(id, _)| id != block.id) {
+            let local = outermost(local);
+            if found.get(&local).is_some_and(|&(id, _)| id != block.id && !is_seen(local, id, block.id)) {
                 others.insert(local);
             }
         });
@@ -210,11 +238,35 @@ mod tests {
         ]));
     }
 
+    /// Whether local 0 is declared where it gets its value. The blocks from 2 on are in the braces of a loop.
+    fn later(blocks: Vec<(Vec<IrInst>, IrTerm)>, from_c: &[LocalId], large: &[LocalId]) -> bool {
+        let set = |locals: &[LocalId]| locals.iter().copied().collect::<HashSet<_>>();
+        let place = |id| Place { braces: (id >= 2).then_some(0), order: (id, 0) };
+        declared_later(&function(blocks), &set(&[0, 1, 2, 3]), &set(from_c), &set(large), &BTreeMap::new(), place).contains(&0)
+    }
+
+    /// Local 0 is a struct that a function of the program gives.
+    #[test]
+    fn a_large_result_is_declared_at_the_call() {
+        let callee = || IrCallee::Function("g".to_string());
+        let call = || IrInst::Call { dst: Some(0), callee: callee(), args: Vec::new(), at: Span::default() };
+        let is_later = |blocks| later(blocks, &[], &[0]);
+        let out = || (vec![], IrTerm::Return(None));
+        assert!(is_later(vec![(vec![call(), borrow()], IrTerm::Jump(1)), (vec![read()], IrTerm::Jump(0))]), "a loop");
+        assert!(is_later(vec![(vec![call()], IrTerm::Jump(2)), out(), (vec![read()], IrTerm::Jump(1))]), "in a loop");
+        let in_loop = |last| vec![(vec![], IrTerm::Jump(2)), out(), (vec![call()], IrTerm::Jump(3)), last];
+        assert!(is_later(in_loop((vec![read()], IrTerm::Jump(2)))), "inside of the same loop");
+        let after = vec![(vec![], IrTerm::Jump(2)), (vec![read()], IrTerm::Return(None)), (vec![call()], IrTerm::Jump(1))];
+        assert!(!is_later(after), "after the loop");
+        assert!(!is_later(vec![(vec![read()], IrTerm::Jump(1)), (vec![call()], IrTerm::Jump(0))]), "earlier in the code");
+        assert!(!is_later(vec![(vec![call(), read(), call()], IrTerm::Jump(1)), out()]), "two calls");
+    }
+
     /// Local 0 is a struct that C gives.
     #[test]
     fn a_struct_from_c_is_declared_at_the_call() {
         let is_later =
-            |blocks| declared_later(&function(blocks), &HashSet::from([0, 1, 2, 3]), &HashSet::from([0])).contains(&0);
+            |blocks| later(blocks, &[0], &[]);
         let call = || {
             let callee = IrCallee::Function("g".to_string());
             IrInst::Call { dst: Some(0), callee, args: Vec::new(), at: Span::default() }
@@ -230,7 +282,7 @@ mod tests {
     #[test]
     fn a_value_for_the_way_out_is_declared_there() {
         let is_later =
-            |blocks| declared_later(&function(blocks), &HashSet::from([0, 1, 2, 3]), &HashSet::new()).contains(&0);
+            |blocks| later(blocks, &[], &[]);
         let callee = || IrCallee::Function("g".to_string());
         let call = || IrInst::Call { dst: Some(0), callee: callee(), args: Vec::new(), at: Span::default() };
         let fail = || IrInst::MakeErr { dst: 0, err: 2, res_ty: Type::Void };

@@ -29,6 +29,7 @@ use crate::ir::{
     IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrTerm, IrVariant, IrWay, LocalId,
     Printed, SHOW, is_way_from_c,
 };
+use crate::joined::{given_for_good, stays_inside, taken};
 use crate::kept_blocks::{Blocks, Kept, kept_blocks};
 use crate::kept_branches::kept_branches;
 use crate::names::{module_of, outermost, without_modules};
@@ -39,9 +40,9 @@ use crate::runtime::{
     KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc,
 };
 use crate::span::Span;
-use crate::start_values::{declared_later, written_before_read};
+use crate::start_values::{Place, declared_later, written_before_read};
 use crate::types::{
-    CLayout, CPlace, CWay, ConstVal, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, NumberOp, RESULT_BY_ADDRESS,
+    ARGUMENT_BY_ADDRESS, CLayout, CPlace, CWay, ConstVal, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, NumberOp, RESULT_BY_ADDRESS,
     TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer, is_shown_in_steps, is_view,
 };
 
@@ -708,6 +709,10 @@ struct OfFunction<'a> {
     handed_on: HashSet<(BlockId, usize)>,
     /// The locals of this function that are declared where they get their value.
     declared_later: HashSet<LocalId>,
+    /// The arguments that a function of the program gets itself, and not a copy, see `joined`.
+    given_for_good: HashSet<(BlockId, usize, LocalId)>,
+    /// The locals of this function that are only a name for a part of another one, see `joined::stays_inside`.
+    inside: BTreeMap<LocalId, LocalId>,
     /// The locals of this function that hold a struct of C which is copied in pieces.
     on_the_way: HashSet<LocalId>,
     /// The arguments in this function that C can get itself, see `structs_given_away`.
@@ -1289,8 +1294,11 @@ impl<'a> CGenerator<'a> {
             self.out.push('\n');
             for f in &all_fns {
                 // The other parts of the program can only get copies of small functions that are not in this one.
+                let start = self.out.len();
                 if self.needs_no_system_header(f) || !self.try_emit_std_runtime_fn(f) {
                     user_fns.push(f);
+                } else {
+                    self.name_values(f, start);
                 }
             }
             self.emit_c_main_if_present();
@@ -2031,7 +2039,9 @@ impl<'a> CGenerator<'a> {
             let Type::Fn(f) = ty else {
                 continue;
             };
-            let mut params: Vec<String> = f.params.iter().map(|ty| self.c_type(ty)).collect();
+            // `noescape` belongs to the type of a function, so it has to be here too.
+            let param = |ty| self.c_type(ty) + if self.is_given_by_address(ty) { " KR_ITS_OWN" } else { "" };
+            let mut params: Vec<String> = f.params.iter().map(param).collect();
             if f.is_closure {
                 let name = self.c_type(ty);
                 if closures.insert(name.clone()) {
@@ -3511,7 +3521,10 @@ impl<'a> CGenerator<'a> {
         writeln!(out.inside, "    __builtin_memset(&kr_own, 0, {});", flags.len() + 1).unwrap();
         out.in_struct = values.into_iter().chain(flags).collect();
         for id in &out.in_struct {
-            if given.contains(id) {
+            if given.contains(id) && self.is_given_by_address(&f.locals[*id].ty) {
+                // From here on, the name stands for the value in the struct, and not for the one behind the address.
+                writeln!(out.inside, "#undef v{id}\n    kr_own.v{id} = *p{id};").unwrap();
+            } else if given.contains(id) {
                 writeln!(out.inside, "    kr_own.v{id} = v{id};").unwrap();
             } else if f.locals[*id].ty != Type::Bool && !self.func.written_first.contains(id) {
                 writeln!(out.inside, "    kr_own.v{id} = ({}){{0}};", self.local_c_type(f, *id)).unwrap();
@@ -6507,7 +6520,8 @@ impl<'a> CGenerator<'a> {
             Type::Struct(name) if self.registry.closes_itself(name) => {
                 // `close` frees the fields as well.
                 let key = format!("{name}.close");
-                let call = format!("{}(*v)", c_fn_name(&key));
+                let itself = if self.is_given_by_address(ty) { "v" } else { "*v" };
+                let call = format!("{}({itself})", c_fn_name(&key));
                 let error = self.registry.functions[&key].error_type.clone();
                 let result = error.map(|err| Type::Fallible { ok: Box::new(Type::Void), err: Box::new(err) });
                 if self.crashes.is_some() {
@@ -6977,7 +6991,7 @@ impl<'a> CGenerator<'a> {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
         let mut params = self.closure_param(f);
         for (id, _, ty) in &f.params {
-            params.push(format!("{} v{id}", self.param_type(f, ty)));
+            params.push(self.param(f, *id, ty));
         }
         let plist = if params.is_empty() {
             "void".to_string()
@@ -6988,6 +7002,75 @@ impl<'a> CGenerator<'a> {
         let hint = if is_short_closure(f) { "inline " } else { "" };
         let (never_inline, keeps_caller) = (self.never_inline(&f.name), self.keeps_caller(f));
         format!("{never_inline}{keeps_caller}{linkage}{hint}{ret_ct} {}({plist})", c_fn_name(&f.name))
+    }
+
+    /// Where the value is that `inst` takes out of an enum, an optional or a result, if it has no block of memory of its own.
+    fn taken_from(&self, inst: &IrInst) -> String {
+        match inst {
+            IrInst::EnumField { scrutinee, variant_idx, field_idx, is_ref, .. } => {
+                format!("v{scrutinee}{}u.c{variant_idx}.f{field_idx}", if *is_ref { "->" } else { "." })
+            }
+            IrInst::UnwrapSome { opt, .. } => format!("v{opt}.val"),
+            IrInst::UnwrapOk { res, .. } => format!("v{res}.u.ok"),
+            IrInst::UnwrapErr { res, res_ty: Type::Fallible { ok, .. }, .. } if **ok == Type::Void => format!("v{res}.err"),
+            IrInst::UnwrapErr { res, .. } => format!("v{res}.u.err"),
+            _ => unreachable!("this takes nothing out of a value"),
+        }
+    }
+
+    /// Whether a function of the program gets the address of a value of this type, and not the value. All of them do this in
+    /// the same way, so that a function value can be any of them.
+    fn is_given_by_address(&self, ty: &Type) -> bool {
+        ARGUMENT_BY_ADDRESS && self.registry.is_large(ty)
+    }
+
+    /// `value` as an argument of this type for a function of the program. It is a place in memory that nothing needs after
+    /// the call.
+    fn given(&self, ty: &Type, value: &str) -> String {
+        if self.is_given_by_address(ty) { format!("&{value}") } else { value.to_string() }
+    }
+
+    /// A parameter of `f` in C. Nobody else has the value behind an address, and the function keeps no pointer to it.
+    fn param(&self, f: &IrFunction, id: LocalId, ty: &Type) -> String {
+        if f.is_called_by_c() || !self.is_given_by_address(ty) {
+            return format!("{} v{id}", self.param_type(f, ty));
+        }
+        format!("{} KR_ITS_OWN p{id}", self.c_type(ty))
+    }
+
+    /// In the code of `f`, which starts at `start`: makes `v3` stand for the value behind the address `p3`, and `v5` for the
+    /// part of another variable where its value is.
+    fn name_values(&mut self, f: &IrFunction, start: usize) {
+        if f.is_called_by_c() {
+            return;
+        }
+        let by_address = f.params.iter().filter(|(_, _, ty)| self.is_given_by_address(ty));
+        let mut places: Vec<(LocalId, String)> = by_address.map(|(id, _, _)| (*id, format!("*p{id}"))).collect();
+        if !self.func.inside.is_empty() {
+            let insts = f.blocks.iter().flat_map(|block| &block.insts);
+            places.extend(insts.filter_map(|inst| taken(inst).filter(|(id, _)| self.func.inside.contains_key(id)).map(|(id, _)| (id, self.taken_from(inst)))));
+        }
+        if places.is_empty() {
+            return;
+        }
+        let names: String = places.iter().map(|(id, place)| format!("#define v{id} ({place})\n")).collect();
+        let ends: String = places.iter().map(|(id, _)| format!("#undef v{id}\n")).collect();
+        let code = self.out.split_off(start);
+        // The version of it with `restrict` pointers comes first, and has the same parameters.
+        let (own, other) = (self.fn_sig_string(f), format!(" {}{NOALIAS}(", c_fn_name(&f.name)));
+        let mut is_inside = false;
+        for line in code.split_inclusive('\n') {
+            // All of it is inside of the body, because another part of the program can get a copy of the function.
+            if is_inside && line == "}\n" {
+                self.out.push_str(&ends);
+                is_inside = false;
+            }
+            self.out.push_str(line);
+            if line.ends_with(") {\n") && (line.contains(&own) || line.contains(&other)) {
+                self.out.push_str(&names);
+                is_inside = true;
+            }
+        }
     }
 
     /// The C type of a parameter of `f`. If C calls it, a `bool` is only a byte there, because C could give any number.
@@ -7025,7 +7108,7 @@ impl<'a> CGenerator<'a> {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
         let mut params = self.closure_param(f);
         for (id, _, ty) in &f.params {
-            params.push(format!("{} v{id}", self.param_type(f, ty)));
+            params.push(self.param(f, *id, ty));
         }
         let plist = if params.is_empty() {
             "void".to_string()
@@ -7173,6 +7256,16 @@ impl<'a> CGenerator<'a> {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The locals that get a value from a function of the program which writes it into the memory of the caller.
+    fn large_results(&self, f: &IrFunction) -> HashSet<LocalId> {
+        let insts = f.blocks.iter().flat_map(|block| &block.insts);
+        let results = insts.filter_map(|inst| match inst {
+            IrInst::Call { dst, callee: IrCallee::Function(name), .. } if !self.registry.c_by_name.contains(name) => *dst,
+            _ => None,
+        });
+        results.filter(|id| self.registry.is_large(&f.locals[*id].ty)).collect()
     }
 
     /// The arguments that a C function on ARM can get itself, and not a copy. It may change them, so nothing can read their
@@ -7341,10 +7434,22 @@ impl<'a> CGenerator<'a> {
     /// The type of a local where it is declared. clang copies a large struct with `rep movsq` to the place for the
     /// arguments, and that takes up to 30% longer if the place doesn't start at a multiple of 64. With one such variable,
     /// clang starts that place at a multiple of 64 too. It takes up to 63 bytes of stack for each variable.
+    ///
+    /// Two fields of 8 bytes are often copied at once, which is slower if they don't start at a multiple of 16. clang does
+    /// this by itself for a struct that starts as zero, but not for one that is declared with its value. But a variable with
+    /// an alignment of its own can't be in the place for the result from the start, so what the function returns gets none.
     fn declared_type(&self, f: &IrFunction, id: LocalId) -> String {
         let ty = self.local_c_type(f, id);
         let is_long = || self.size_in_c(self.local_type(id)) > MOST_ANYWHERE;
-        if self.func.by_value.contains(&id) && is_long() { format!("_Alignas(64) {ty}") } else { ty }
+        let is_struct = || matches!(&f.locals[id].ty, Type::Struct(_)) && self.registry.is_large(&f.locals[id].ty);
+        let is_returned = || f.blocks.iter().any(|block| matches!(block.term, IrTerm::Return(Some(result)) if result == id));
+        if self.func.by_value.contains(&id) && is_long() {
+            format!("_Alignas(64) {ty}")
+        } else if self.func.declared_later.contains(&id) && is_struct() && !is_returned() {
+            format!("_Alignas(16) {ty}")
+        } else {
+            ty
+        }
     }
 
     fn size_in_c(&self, ty: &Type) -> usize {
@@ -7623,12 +7728,17 @@ impl<'a> CGenerator<'a> {
             }
             let ty = &f.locals[closure].ty;
             let (_, takes) = ty.as_closure().expect("a closure");
-            let item_at = |at: &str| match &takes.params[0] {
+            let value_at = |at: &str| match &takes.params[0] {
                 Type::StrView if *item == Type::Str => format!("kr_str_as_view({at})"),
                 Type::Ref { .. } if takes.params[0] != *item => self.ref_to(item, &format!("*({at})")),
                 // The closure closes what it gets, and the list keeps its own.
                 ty if self.registry.counts_copies(ty) => self.emit_clone_expr(ty, &format!("*({at})")),
                 _ => format!("*({at})"),
+            };
+            // The closure can change what it gets.
+            let item_at = |at: &str| match &takes.params[0] {
+                ty if self.is_given_by_address(ty) => format!("({}[1]){{{}}}", self.c_type(ty), value_at(at)),
+                _ => value_at(at),
             };
             let (a, b) = (item_at("a"), item_at("b"));
             let code = function.as_ref().map_or("f->code".to_string(), |name| c_fn_name(name));
@@ -7821,7 +7931,7 @@ impl<'a> CGenerator<'a> {
             let done = if guards.in_struct.is_empty() { "" } else { "kr_own.done = true; " };
             writeln!(self.out, "    {done}return;").unwrap();
         }
-        writeln!(self.out, "}}\n{}", guards.after()).unwrap();
+        writeln!(self.out, "{}}}\n", guards.after()).unwrap();
 
         self.func.active_exit_bb = None;
         self.func.hoisted_bufs = saved_hoisted;
@@ -7837,6 +7947,7 @@ impl<'a> CGenerator<'a> {
             ..OfFunction::default()
         };
         self.emit_code_of(f);
+        self.name_values(f, start);
         self.func = OfFunction::default();
         let uses = functions_in(&self.out[start..]);
         match self.callers.get_mut(before) {
@@ -7995,7 +8106,34 @@ impl<'a> CGenerator<'a> {
         }
 
         let guards = self.crashes.as_ref().map_or(Vec::new(), |crashes| crashes.guards(f));
-        self.func.declared_later = declared_later(f, &targeted_bbs, &self.structs_from_c(f));
+        // Each loop with braces of its own is written right after the block before it.
+        let mut in_braces: HashMap<BlockId, Place> = HashMap::new();
+        for (at, region) in loop_hoists.iter().map(|lh| &lh.region).enumerate() {
+            let own = [region.preheader].into_iter().chain(region.body_blocks.iter().copied());
+            let place = |(n, id)| (id, Place { braces: Some(at), order: (region.preheader, n) });
+            in_braces.extend(own.enumerate().map(place));
+        }
+        let place = |id| in_braces.get(&id).copied().unwrap_or(Place { braces: None, order: (id, 0) });
+        let (from_c, large) = (self.structs_from_c(f), self.large_results(f));
+        self.func.on_the_way = self.structs_on_the_way(f);
+        self.func.by_value = self.structs_by_value(f);
+        // A loop that is a function of its own has variables of its own, and C functions get their structs in another way.
+        let is_elsewhere = |id: &LocalId| {
+            let in_loop = |outline: &LoopOutlinePlan| {
+                [&outline.local_vars, &outline.live_ins, &outline.live_outs].iter().any(|ids| ids.contains(id))
+            };
+            self.func.on_the_way.contains(id)
+                || self.func.by_value.contains(id)
+                || self.func.hoisted_bufs.contains_key(id)
+                || loop_outlines.iter().flatten().any(in_loop)
+        };
+        let mut inside = stays_inside(f, self.registry);
+        inside.retain(|id, outer| !is_elsewhere(id) && !is_elsewhere(outer));
+        let inside = inside;
+        // What a crash has to close needs its place from the start of the function on, and then the place around it too.
+        let is_guarded = |id: &LocalId| guards.iter().any(|guard| guard.local == *id);
+        let not_guarded = inside.iter().filter(|(id, _)| !is_guarded(id)).map(|(id, outer)| (*id, *outer)).collect();
+        self.func.declared_later = declared_later(f, &targeted_bbs, &from_c, &large, &not_guarded, place);
         self.func.declared_later.retain(|id| {
             !param_ids.contains(id)
                 && !hoisted_alias_ids.contains(id)
@@ -8003,6 +8141,12 @@ impl<'a> CGenerator<'a> {
                 && !guards.iter().any(|guard| guard.local == *id)
                 && !loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(id))
         });
+        let is_in_struct = many_to_close(&guards);
+        let outermost = |id: LocalId| std::iter::successors(Some(id), |inner| inside.get(inner).copied()).last();
+        let is_possible = |id: &LocalId| {
+            !is_guarded(id) || !is_in_struct && !outermost(*id).is_some_and(|outer| self.func.declared_later.contains(&outer))
+        };
+        self.func.inside = inside.iter().filter(|(id, _)| is_possible(id)).map(|(id, outer)| (*id, *outer)).collect();
         // The values of a loop that is a function of its own are guarded there.
         let (loop_guards, guards): (Vec<Guard>, Vec<Guard>) = guards.into_iter().partition(|guard| {
             loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(&guard.local))
@@ -8015,9 +8159,8 @@ impl<'a> CGenerator<'a> {
             HashSet::new()
         };
 
-        self.func.on_the_way = self.structs_on_the_way(f);
         self.func.given_away = self.structs_given_away(f);
-        self.func.by_value = self.structs_by_value(f);
+        self.func.given_for_good = if ARGUMENT_BY_ADDRESS { given_for_good(f, self.registry) } else { HashSet::new() };
         let can_move = |id: &LocalId| {
             !param_ids.contains(id)
                 && !hoisted_alias_ids.contains(id)
@@ -8177,7 +8320,7 @@ impl<'a> CGenerator<'a> {
                     void_names.push(pn);
                     void_names.push(ln);
                 } else {
-                    params.push(format!("{} v{pid}", self.c_param_type(pty)));
+                    params.push(self.param(f, *pid, pty));
                     void_names.push(format!("v{pid}"));
                 }
             }
@@ -8188,7 +8331,7 @@ impl<'a> CGenerator<'a> {
             };
             writeln!(
                 self.out,
-                "{all_calls}KR_UNUSED static inline {ret_ct} {cname}__noalias({plist}) {{"
+                "{all_calls}KR_UNUSED static inline {ret_ct} {cname}{NOALIAS}({plist}) {{"
             )
             .unwrap();
             for name in &void_names {
@@ -8230,6 +8373,7 @@ impl<'a> CGenerator<'a> {
                 || guards.in_struct.contains(&loc.id)
                 || (use_noalias_worker && hoisted_alias_ids.contains(&loc.id))
                 || self.func.declared_later.contains(&loc.id)
+                || self.func.inside.contains_key(&loc.id)
             {
                 continue;
             }
@@ -8405,7 +8549,7 @@ impl<'a> CGenerator<'a> {
             let body = self.out.split_off(start);
             with_outside(&body, outside, &mut self.out);
         }
-        writeln!(self.out, "}}\n{}", guards.after()).unwrap();
+        writeln!(self.out, "{}}}\n", guards.after()).unwrap();
         self.func.has_struct = false;
 
         if use_noalias_worker {
@@ -8415,23 +8559,23 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str(&dispatch);
             }
             let mut call_args = Vec::new();
-            for (pid, _, _) in &f.params {
+            for (pid, _, ty) in &f.params {
                 if let Some(h) = fn_hoist_map.get(pid) {
                     let list = self.fields_of(*pid, h.is_ref);
                     let (data_field, _) = self.hoist_ptr_type(h);
                     call_args.push(format!("{list}{data_field}"));
                     call_args.push(format!("{list}len"));
                 } else {
-                    call_args.push(format!("v{pid}"));
+                    call_args.push(if self.is_given_by_address(ty) { format!("p{pid}") } else { format!("v{pid}") });
                 }
             }
             let ret_ty = Self::fn_ret_type(f);
             if matches!(ret_ty, Type::Void | Type::Never) {
-                writeln!(self.out, "    {cname}__noalias({});", call_args.join(", ")).unwrap();
+                writeln!(self.out, "    {cname}{NOALIAS}({});", call_args.join(", ")).unwrap();
             } else {
                 writeln!(
                     self.out,
-                    "    return {cname}__noalias({});",
+                    "    return {cname}{NOALIAS}({});",
                     call_args.join(", ")
                 )
                 .unwrap();
@@ -8982,6 +9126,9 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_inst(&mut self, f: &IrFunction, inst: &IrInst) {
+        if taken(inst).is_some_and(|(dst, _)| self.func.inside.contains_key(&dst)) {
+            return;
+        }
         match inst {
             IrInst::Const { dst, value: IrConst::StrViewPlace(text) } => {
                 let id = self.list_const_counter;
@@ -9216,29 +9363,15 @@ impl<'a> CGenerator<'a> {
                 let value = if *is_ref { format!("(*v{scrutinee})") } else { format!("v{scrutinee}") };
                 writeln!(self.out, "    v{dst} = {};", self.tag(enum_name, &value)).unwrap();
             }
-            IrInst::EnumField {
-                dst,
-                scrutinee,
-                enum_name,
-                variant_idx,
-                field_idx,
-                is_ref,
-                borrow_field,
-                ..
-            } => {
-                let acc = if *is_ref { "->" } else { "." };
+            IrInst::EnumField { dst, enum_name, variant_idx, field_idx, borrow_field, .. } => {
+                let mut field = self.taken_from(inst);
                 if let Some(fty) = self.boxed_field(enum_name, *variant_idx, *field_idx).cloned().as_ref() {
                     if *borrow_field {
-                        writeln!(
-                            self.out,
-                            "    v{dst} = v{scrutinee}{acc}u.c{variant_idx}.f{field_idx};"
-                        )
-                        .unwrap();
+                        writeln!(self.out, "    v{dst} = {field};").unwrap();
                     } else {
-                        self.take_from_block(fty, &format!("v{scrutinee}{acc}u.c{variant_idx}.f{field_idx}"), *dst);
+                        self.take_from_block(fty, &field, *dst);
                     }
                 } else {
-                    let mut field = format!("v{scrutinee}{acc}u.c{variant_idx}.f{field_idx}");
                     if *borrow_field {
                         field = match self.local_type(*dst) {
                             view if is_view(view) => self.ref_to(behind_refs(view), &field),
@@ -9284,7 +9417,7 @@ impl<'a> CGenerator<'a> {
                     };
                     self.take_from_block(inner, &format!("v{opt}"), *dst);
                 } else {
-                    writeln!(self.out, "    v{dst} = v{opt}.val;").unwrap();
+                    writeln!(self.out, "    v{dst} = {};", self.taken_from(inst)).unwrap();
                 }
             }
             IrInst::UnwrapSomeRef {
@@ -9335,15 +9468,8 @@ impl<'a> CGenerator<'a> {
             IrInst::IsOk { dst, res, .. } => {
                 writeln!(self.out, "    v{dst} = v{res}.is_ok;").unwrap();
             }
-            IrInst::UnwrapOk { dst, res, .. } => {
-                writeln!(self.out, "    v{dst} = v{res}.u.ok;").unwrap();
-            }
-            IrInst::UnwrapErr { dst, res, res_ty } => {
-                if matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void) {
-                    writeln!(self.out, "    v{dst} = v{res}.err;").unwrap();
-                } else {
-                    writeln!(self.out, "    v{dst} = v{res}.u.err;").unwrap();
-                }
+            IrInst::UnwrapOk { dst, .. } | IrInst::UnwrapErr { dst, .. } => {
+                writeln!(self.out, "    v{dst} = {};", self.taken_from(inst)).unwrap();
             }
             IrInst::ListNew { dst, elem_ty } => {
                 let m = self.mangle(elem_ty);
@@ -10136,6 +10262,11 @@ impl<'a> CGenerator<'a> {
                         format!("&own{block}_{at_inst}_{k}")
                     }
                     true => self.c_argument(*a, itself),
+                    false if self.is_given_by_address(self.local_type(*a)) => {
+                        let (ty, value) = (self.c_type(self.local_type(*a)), self.val_expr(*a));
+                        let is_itself = value == format!("v{a}") && self.func.given_for_good.contains(&(block, at_inst, *a));
+                        if is_itself { format!("&{value}") } else { format!("({ty}[1]){{{value}}}") }
+                    }
                     false => self.val_expr(*a),
                 };
                 let mut parts: Vec<String> = args.iter().enumerate().map(value).collect();
@@ -11133,13 +11264,13 @@ impl<'a> CGenerator<'a> {
         let reason_ct = self.c_type(handler_fn.params.last().expect("the handler of `park` gets a reason"));
 
         let (mut field, mut value) = (String::new(), String::new());
-        let mut args = vec!["_a.stream".to_string()];
+        let mut args = vec![self.given(stream_ty, "_a.stream")];
         if let Some((state, _, ty)) = state {
             field = format!("    {} state;\n", self.c_type(ty));
-            args.push("_a.state".to_string());
+            args.push(self.given(ty, "_a.state"));
             value = format!(", v{state}");
         }
-        args.push("_reason".to_string());
+        args.push(self.given(handler_fn.params.last().expect("a reason"), "_reason"));
         let call = self.call_of_value(handler_ty, "_a.handler", &args, "");
         let (closed, start, keep) = if tls {
             // The handle in the arguments is still an owner, also when somebody has closed the connection.
@@ -11258,10 +11389,23 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
         .unwrap();
     }
 
+    /// The call in a function with `starts`, in C. Its parameters are in `from` as `a0`, `a1` and so on.
+    fn call_in_start(&self, f: &IrFunction, from: &str) -> String {
+        let given = f.params.iter().enumerate().map(|(i, (_, _, ty))| self.given(ty, &format!("{from}a{i}")));
+        let given: Vec<String> = given.collect();
+        let mut insts = f.blocks.iter().flat_map(|block| &block.insts);
+        let called = insts.find_map(|inst| match inst {
+            IrInst::Call { callee: IrCallee::Function(name) | IrCallee::Closure { function: name, .. }, .. } => Some(c_fn_name(name)),
+            IrInst::Call { callee: IrCallee::Value(_), .. } => Some(format!("{from}a0->code")),
+            _ => None,
+        });
+        format!("{}({})", called.expect("a function with `starts` calls something"), given.join(", "))
+    }
+
     /// Writes the function of `sync.catch_panic(|| ..)`. It gets the closure, and then what goes to it.
     fn emit_caught_closure(&mut self, f: &IrFunction) {
         let fields: Vec<(String, LocalId)> = f.params.iter().enumerate().map(|(i, (id, _, _))| (format!("a{i}"), *id)).collect();
-        let call = call_in_start(f, "_c->");
+        let call = self.call_in_start(f, "_c->");
         self.emit_catch(f, &fields, "", (format!("{call};"), format!("_c->result = {call};")));
     }
 
@@ -11272,7 +11416,7 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
         let kr_spawn = if start.way == IrWay::Thread { "kr_spawn_os" } else { "kr_spawn" };
         let mut fields: Vec<String> =
             f.params.iter().enumerate().map(|(i, (_, _, ty))| format!("{} a{i};", self.c_type(ty))).collect();
-        let call = call_in_start(f, "a.");
+        let call = self.call_in_start(f, "a.");
         let mut values: Vec<String> = f.params.iter().map(|(id, _, _)| format!("v{id}")).collect();
         let ty = &start.result;
         let mut runs = match self.emit_drop_call(ty, "&unused") {
@@ -11435,7 +11579,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         }
         let has_edge = self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in(f, &[0]));
         let closure = f.params.iter().find(|(_, _, ty)| ty.as_closure().is_some());
-        let given = closure.iter().map(|(id, _, _)| id).chain(args).map(|id| format!("v{id}"));
+        let argument = |id: &LocalId| self.given(&f.locals[*id].ty, &format!("v{id}"));
+        let given = closure.iter().map(|(id, _, _)| format!("v{id}")).chain(args.iter().map(argument));
         let given: Vec<String> = given.collect();
         let (code, name) = match callee.function() {
             Some(name) => (String::new(), c_fn_name(name)),
@@ -11471,7 +11616,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         let (call, own, end) = match kept {
             Some((id, _, ty)) => {
                 let value = format!("(uintptr_t)v{id}");
-                let args: Vec<String> = args.iter().map(|id| format!("v{id}")).collect();
+                let args: Vec<String> = args.iter().map(argument).collect();
                 let put = if put.is_empty() { String::new() } else { "result = ".to_string() };
                 let call = match callee.function() {
                     Some(name) => {
@@ -11531,7 +11676,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             // that means nothing.
             let unused: String = f.params.iter().map(|param| format!("(void)v{}; ", param.0)).collect();
             let body = "kr_fatal(\"std/tls was left out of this program, which is a mistake in Kraken\");";
-            writeln!(self.out, "{} {{ {unused}{body} }}\n", self.fn_sig_string(f)).unwrap();
+            writeln!(self.out, "{} {{\n    {unused}{body}\n}}\n", self.fn_sig_string(f)).unwrap();
             return true;
         }
         if let Some(call) = in_text_h(template) {
@@ -11602,7 +11747,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             }
             writeln!(self.out, "}} {args_struct};").unwrap();
 
-            let call_args: Vec<String> = (1..f.params.len()).map(|i| format!("_a.a{i}")).collect();
+            let given = |i: usize| self.given(&f.params[i].2, &format!("_a.a{i}"));
+            let call_args: Vec<String> = (1..f.params.len()).map(given).collect();
             writeln!(
                 self.out,
                 "KR_UNUSED static void {tramp_fn}(void* _raw) {{\n\
@@ -11694,7 +11840,8 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
         if template == "std/sync::catch_panic_only" || template == "std/sync::catch_panic" {
             let fields = [("fn", p(0)), ("value", p(1))].map(|(name, id)| (name.to_string(), id));
             let (ty, function) = (&f.params[0].2, format!("v{}", p(0)));
-            let call = |to: &str| self.call_of_value(ty, "_c->fn", &["_c->value".to_string()], to);
+            let value = self.given(&f.params[1].2, "_c->value");
+            let call = |to: &str| self.call_of_value(ty, "_c->fn", std::slice::from_ref(&value), to);
             let calls = (call(""), call("_c->result = "));
             self.emit_catch(f, &fields, &self.own_value(ty, &function), calls);
             return true;
@@ -14085,18 +14232,6 @@ KR_UNUSED static void kr_show_quoted_char(KrStr* to, uint32_t c) {
 }
 "#;
 
-/// The call in a function with `starts`, in C. Its parameters are in `from` as `a0`, `a1` and so on.
-fn call_in_start(f: &IrFunction, from: &str) -> String {
-    let given: Vec<String> = (0..f.params.len()).map(|i| format!("{from}a{i}")).collect();
-    let mut insts = f.blocks.iter().flat_map(|block| &block.insts);
-    let called = insts.find_map(|inst| match inst {
-        IrInst::Call { callee: IrCallee::Function(name) | IrCallee::Closure { function: name, .. }, .. } => Some(c_fn_name(name)),
-        IrInst::Call { callee: IrCallee::Value(_), .. } => Some(format!("{from}a0->code")),
-        _ => None,
-    });
-    format!("{}({})", called.expect("a function with `starts` calls something"), given.join(", "))
-}
-
 /// Reads the character that starts at `*pos`, and moves `*pos` to the byte after it. Text is always
 /// valid UTF-8. Even so, this never reads past the end of it.
 const TEXT_NEXT: &str = "KR_UNUSED KR_INLINE bool kr_text_next(KrStrView s, size_t* pos, uint32_t* ch) {
@@ -14263,6 +14398,9 @@ fn copy(inst: &IrInst) -> Option<LocalId> {
 
 /// What the name of a C function ends in if it gets the address for its result like a first argument.
 const INTO: &str = "_into";
+
+/// The end of the name of the version of a function that gets `restrict` pointers to the items of its parameters.
+pub const NOALIAS: &str = "__noalias";
 
 /// The largest struct that is better in registers, field by field, if the program changes a field.
 const MOST_IN_FIELDS: usize = 128;
@@ -16766,7 +16904,7 @@ fn update_const_ints_for_inst(
     }
 }
 
-fn visit_place_reads(place: &IrPlace, on_read: &mut impl FnMut(LocalId)) {
+pub fn visit_place_reads(place: &IrPlace, on_read: &mut impl FnMut(LocalId)) {
     match place {
         IrPlace::Local(id) | IrPlace::Deref(id) => on_read(*id),
         IrPlace::Const(_) => {}
