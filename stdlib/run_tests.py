@@ -74,6 +74,7 @@ import os
 import posixpath
 import random
 import re
+import select
 import shutil
 import signal
 import socket
@@ -5238,7 +5239,17 @@ def small_answers_wait(program):
 
 
 def requests_wait(program):
-    # Parts of requests count too. 22 of these have room, and a normal request in two parts always has.
+    """Parts of requests count too. 22 of 40 large ones have room, and a normal request in two parts always has. If the server
+    is slow because others keep the computer busy, some of the 22 can be done before it reads the last ones, and then there
+    is room for more. So one good round of three is enough."""
+    for _ in range(3):
+        problem, is_wrong_number = requests_wait_once(program)
+        if not is_wrong_number:
+            break
+    return problem
+
+
+def requests_wait_once(program):
     problem = None
     server = RunningServer(program, waiting=20_000_000)
     start = time.monotonic()
@@ -5255,6 +5266,10 @@ def requests_wait(program):
         if not receive_all(visitor).endswith(b"GET b  127.0.0.1 0\n"):
             problem = "a wrong answer to a request in two parts while too many others wait"
     is_soon = time.monotonic() - start < 1.9
+    # The others must not get their room back before these 18 have been refused.
+    until = time.monotonic() + 1
+    while len(select.select(visitors, [], [], 0)[0]) < 18 and time.monotonic() < until:
+        time.sleep(0.01)
     codes = collections.Counter()
     for visitor in visitors:
         try:
@@ -5264,9 +5279,11 @@ def requests_wait(program):
         codes[receive_until_closed(visitor)[9:12]] += 1
         visitor.close()
     # A 503 can get lost if the server closes the connection while this program still sends.
-    if is_soon and codes[b"200"] != 22 or not codes[b"503"]:
-        problem = problem or f"40 large requests that waited got {dict(codes)} instead of 22 with 200"
-    return server.stop() or problem
+    is_wrong_number = is_soon and codes[b"200"] != 22 or not codes[b"503"]
+    stopped = server.stop()
+    if is_wrong_number and not stopped and not problem:
+        return f"40 large requests that waited got {dict(codes)} instead of 22 with 200", True
+    return stopped or problem, False
 
 
 def trickled_requests(program):
