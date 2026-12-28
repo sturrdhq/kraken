@@ -553,7 +553,7 @@ fn runs_with_few_files(dir: &Path, src: &str, want: &str) {
         &["-DKR_CHECK_ALLOC_SIZE"],
     ] {
         let mut clang = Command::new("clang");
-        clang.args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "app.c", "-lm"]);
+        clang.args(["-std=c11", "-fwrapv", "-fexceptions", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "app.c", "-lm"]);
         let out = clang.args(["-o", "checked"]).args(flags).current_dir(dir).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         run(&dir.join("checked"));

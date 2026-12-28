@@ -287,6 +287,15 @@ static void fs_holds(const char* path, const char* wanted) {
     kr_str_drop(&got);
 }
 
+/* Waits for the end of `pid`. This test also runs with a signal every millisecond. */
+static bool ends_well(pid_t pid) {
+    int status;
+    pid_t ended;
+    do ended = waitpid(pid, &status, 0);
+    while (ended < 0 && errno == EINTR);
+    return ended == pid && status == 0;
+}
+
 static void fs_open_files(void) {
     int fd;
     int other;
@@ -365,8 +374,7 @@ static void fs_open_files(void) {
     CHECK(fcntl(reader, F_SETFL, 0) == 0, "wait");
     size_t all = 0;
     for (got.len = 0; kr_fs_read_next(reader, &got, 65536, &n) == 0 && n > 0; got.len = 0) all += n;
-    int status;
-    CHECK(waitpid(pid, &status, 0) == pid && status == 0 && all == large.len, "all of it goes through a full pipe");
+    CHECK(ends_well(pid) && all == large.len, "all of it goes through a full pipe");
     kr_str_drop(&large);
     close(reader);
     /* Whoever waits at the other end gets all of it, and no end before that. */
@@ -376,11 +384,9 @@ static void fs_open_files(void) {
         char text[8];
         _exit(read(reader, text, sizeof(text)) == 2 ? 0 : 1);
     }
-    usleep(50000);
-    alarm(20); /* without a reader, `open` waits forever */
+    kr_time_sleep_ms(50); /* then it waits */
     CHECK(kr_fs_open_append(lit("pipe"), &fd) == 0 && kr_fs_write_more(fd, lit("hi")) == 0, "somebody waits for the pipe");
-    alarm(0);
-    CHECK(waitpid(pid, &status, 0) == pid && status == 0, "somebody waits for the pipe");
+    CHECK(ends_well(pid), "somebody waits for the pipe");
     kr_sys_close(&fd);
 #if defined(__linux__)
     CHECK(kr_fs_create(lit("/dev/full"), &fd) == 0, "a full disk");
