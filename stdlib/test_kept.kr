@@ -427,7 +427,11 @@ fn starts_again() fails str {
     let args = os.args()
     let command = "ulimit -n 128 && exec \"$0\" few"
     let out = try exec.run("/bin/sh", &["-c", command, &args[0]], 60000)
-    print(f"with few files: {out.code}\n{out.stdout}{out.stderr}".trim())
+    if out.code != 0 || out.stderr != "" {
+        // On one line, because the check only shows the first line that differs.
+        fail f"with few files: {out.code} {out.stdout}{out.stderr}".replace("\n", " | ")
+    }
+    print(f"with few files: 0\n{out.stdout}".trim())
 }
 
 /// This has to be the first part, because old ones are only closed when the one that has waited longest is old.
