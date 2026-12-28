@@ -126,6 +126,7 @@ USUAL = {
     # These five and deepfuzz have a limit for the safe programs in their own check.
     "storefuzz": (SOME, 80, 0),
     "deepfuzz": (SOME, 40, 0),
+    "chainfuzz": (SOME, 60, 0.15),
     "forfuzz": (SOME, 60, 0),
     "newfuzz": (SOME, 80, 0),
     "libfuzz": (SOME, 80, 0),
@@ -768,6 +769,11 @@ def main():
             "deepfuzz",
             [py, os.path.join(FUZZ_DIR, "deepfuzz.py"), kraken, os.path.join(tmp, "deep"), str(seed), str(cnt(20, 4))],
             check_deep,
+        ),
+        (
+            "chainfuzz",
+            [py, os.path.join(FUZZ_DIR, "chainfuzz.py"), kraken, os.path.join(tmp, "chain"), str(seed), str(cnt(100, 15))],
+            check_tried,
         ),
         (
             "forfuzz",
