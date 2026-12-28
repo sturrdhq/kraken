@@ -1,5 +1,6 @@
 //! Specialized O(n) bounded-memory radix sort emitter for `std/collections::sort`
-//! on primitive integer and IEEE-754 float lists.
+//! on primitive integer and IEEE-754 float lists, and a sort for lists of texts
+//! (`c_code/sort_texts.h`), which takes the place of the whole body.
 //!
 //! Only activates for monomorphizations of the standard library's
 //! `collections::sort[T]` on eligible primitive types (`i8`, `u8`, `i16`, `u16`,
@@ -39,6 +40,8 @@ pub enum RadixKind {
     Usize,
     F32,
     F64,
+    Str,
+    StrView,
 }
 
 impl RadixKind {
@@ -56,6 +59,8 @@ impl RadixKind {
             Type::Int(IntType::Usize) => Some(Self::Usize),
             Type::Float(FloatType::F32) => Some(Self::F32),
             Type::Float(FloatType::F64) => Some(Self::F64),
+            Type::Str => Some(Self::Str),
+            Type::StrView => Some(Self::StrView),
             _ => None,
         }
     }
@@ -74,6 +79,8 @@ impl RadixKind {
             Self::Usize => "usize",
             Self::F32 => "f32",
             Self::F64 => "f64",
+            Self::Str => "str",
+            Self::StrView => "&str",
         }
     }
 
@@ -91,7 +98,13 @@ impl RadixKind {
             Self::Usize => "kr_radix_sort_usize",
             Self::F32 => "kr_radix_sort_f32",
             Self::F64 => "kr_radix_sort_f64",
+            Self::Str => "kr_sort_texts_str",
+            Self::StrView => "kr_sort_texts_view",
         }
+    }
+
+    fn is_text(self) -> bool {
+        matches!(self, Self::Str | Self::StrView)
     }
 }
 
@@ -211,10 +224,12 @@ pub fn dispatch_stmt(
 ) -> Option<String> {
     let kind = eligible_kind(module, registry, f)?;
     let param_id = f.params[0].0;
-    Some(format!(
-        "    if ({}(v{param_id})) return;\n",
-        kind.helper_name()
-    ))
+    let name = kind.helper_name();
+    Some(if kind.is_text() {
+        format!("    {name}(v{param_id}->data, v{param_id}->len);\n    return;\n")
+    } else {
+        format!("    if ({name}(v{param_id})) return;\n")
+    })
 }
 
 /// Emits static C11 radix sort helpers only for primitive types that actually
@@ -229,6 +244,15 @@ pub fn emit_helpers(out: &mut String, module: &IrModule, registry: &TypeRegistry
             kinds.push(kind);
         }
     }
+    for (kind, item, end) in [(RadixKind::Str, "KrStr", "str"), (RadixKind::StrView, "KrStrView", "view")] {
+        if seen.contains(&kind) {
+            // Without the comment for the readers of the template.
+            let code = include_str!("c_code/sort_texts.h").split_once("*/\n").expect("a comment").1;
+            let code = code.replace("_X", &format!("_{end}"));
+            writeln!(out, "typedef {item} ITEM_{end};\n{code}").unwrap();
+        }
+    }
+    kinds.retain(|kind| !kind.is_text());
     if kinds.is_empty() {
         return;
     }
@@ -269,6 +293,7 @@ pub fn emit_helpers(out: &mut String, module: &IrModule, registry: &TypeRegistry
             RadixKind::Usize => emit_ptr_sized_int_radix(out, "usize", "size_t", false),
             RadixKind::F32 => emit_float_sort(out, "f32", "float", "u32", "uint32_t", 4),
             RadixKind::F64 => emit_float_sort(out, "f64", "double", "u64", "uint64_t", 8),
+            RadixKind::Str | RadixKind::StrView => {}
         }
     }
 }

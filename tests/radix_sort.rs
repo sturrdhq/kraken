@@ -904,6 +904,82 @@ fn main() {
         !c_src.contains("kr_radix_sort_"),
         "radix sort helpers must not be emitted when only non-radix types are sorted"
     );
+    assert!(c_src.contains("kr_sort_texts_str(v0->data") && c_src.contains("kr_sort_texts_view(v0->data"));
+}
+
+#[test]
+fn texts_in_any_order() {
+    let source = r#"
+import { sort } from "std/collections"
+import { Random } from "std/random"
+
+/// A text with one letter more than the last, so that many texts begin in the same way.
+fn some_text(random: &mut Random, letters: &[char], same: usize, most: int) -> str {
+    let mut text = str("")
+    for _ in 0..same { text.push('x') }
+    for _ in 0..random.int(0, most) { text.push(letters[random.int(0, letters.len() as int - 1) as usize]) }
+    return text
+}
+
+/// The same for the same texts, whatever their order.
+fn sum(texts: &[str]) -> u64 {
+    let mut all = 0u64
+    for text in texts {
+        let mut one = 1469598103934665603u64
+        for byte in text.bytes() { one = (one ^ (byte as u64)).wrapping_mul(1099511628211u64) }
+        all = all.wrapping_add(one.wrapping_mul(one | 1u64))
+    }
+    return all
+}
+
+fn check(texts: [str]) {
+    let mut texts = texts
+    let before = sum(&texts)
+    {
+        let mut views: [&str] = []
+        for text in &texts { views.push(text) }
+        sort(&mut views)
+        for i in 1..views.len() { assert(!(views[i] < views[i - 1])) }
+    }
+    sort(&mut texts)
+    for i in 1..texts.len() { assert(!(texts[i] < texts[i - 1])) }
+    assert(sum(&texts) == before)
+    sort(&mut texts)
+    assert(sum(&texts) == before)
+    texts.reverse()
+    sort(&mut texts)
+    for i in 1..texts.len() { assert(!(texts[i] < texts[i - 1])) }
+    assert(sum(&texts) == before)
+}
+
+fn main() {
+    let mut random = Random.with_seed(7)
+    let kinds: [[char]] = [['a'], ['a', '\0'], ['a', 'b', 'c'], ['a', 'é', 'z', '🦀', '\u{7f}']]
+    for size in [0, 1, 2, 3, 7, 20, 31, 32, 33, 34, 63, 64, 65, 200, 1000, 5000] {
+        for letters in &kinds {
+            for same in [0usize, 5, 8, 39, 70] {
+                for most in [1, 9, 40] {
+                    if size > 200 && same == 5 { continue }
+                    let mut texts: [str] = []
+                    for _ in 0..size { texts.push(some_text(&mut random, letters, same, most)) }
+                    check(texts)
+                }
+            }
+        }
+    }
+    // Few different ones, and a list that is in order except for its end.
+    let mut few: [str] = []
+    for i in 0..3000 { few.push(f"/users/somebody/projects/{i * 7919 % 12}") }
+    check(few)
+    let mut tail: [str] = []
+    for i in 0..3000 { tail.push(f"name-{(i < 2990 ? i : i * 7919 % 3000) + 10000}") }
+    check(tail)
+    print("texts-ok")
+}
+"#;
+    let (out, c_src) = run_all_modes("texts", source);
+    assert_eq!(out.trim(), "texts-ok");
+    assert!(!c_src.contains("kr_radix_sort_"));
 }
 
 #[test]
@@ -1263,4 +1339,15 @@ static void kr_test_radix_free(void* p, size_t sz) {
         ],
     );
     assert_eq!(san_out.trim(), "bounded-512kb-ok");
+}
+
+#[test]
+fn texts_in_all_three_ways() {
+    let dir = TempDir::new("texts_check");
+    dir.write("sort_texts.h", include_str!("../src/c_code/sort_texts.h"));
+    // For the address checker, short texts are read in another way than in a program.
+    let checked = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-DKR_SANITIZER_ACTIVE"];
+    for (label, flags) in [("checked", &checked[..]), ("fast", &["-O3"])] {
+        assert_eq!(compile_and_run_c(&dir.path, label, include_str!("sorting/check.c"), flags), "right\n", "{label}");
+    }
 }
