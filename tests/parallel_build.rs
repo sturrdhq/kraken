@@ -854,7 +854,7 @@ fn main() {
 fn numbers_in_bytes_in_a_large_program() {
     let dir = TempDir::new("numbers_in_bytes");
     let programs = include_str!("programs/bytes_run.txt");
-    let (_, program) = programs.split_once("=== numbers_in_bytes\n--- main.kr\n").expect("the program");
+    let (_, program) = programs.split_once("=== numbers_in_bytes\n").expect("the program");
     let program = program.split("\n=== ").next().unwrap_or_default();
     let (program, wanted): (Vec<&str>, Vec<&str>) = program.lines().partition(|line| !line.starts_with("//> "));
     let many: String = (0..80).map(|i| format!("fn pad_{i}(x: int) -> int {{ return x + {i} }}\n")).collect();

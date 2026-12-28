@@ -433,7 +433,6 @@ fn main() {
 //> [B(a: [108, 111, 110, 103], b: "x")]
 
 === numbers_in_bytes
---- main.kr
 // Each number is put together by hand too, at every place, in a list, an array, a part of a list and a field.
 struct Packet { head: [u8; 24], body: [u8] }
 
