@@ -61,7 +61,7 @@ struct Trust
 ```
 
 A set of trusted certificate authorities used by TLS clients to verify servers.
-Multiple tasks and connections can share one `Trust` via `clone_handle`.
+Multiple tasks and connections can share one `Trust` via `share`.
 Freed automatically when the last handle goes out of scope.
 
 ### Trust.system
@@ -83,10 +83,10 @@ fn from_pem(pem: &str) -> Trust fails str
 Trusts only the PEM-encoded certificates in `pem` and certificates signed by them
 (including self-signed or leaf certificates directly). Useful for private or internal servers.
 
-### Trust.clone_handle
+### Trust.share
 
 ```api
-fn clone_handle(&self) -> Trust
+fn share(&self) -> Trust
 ```
 
 Returns another handle to the same trust store so multiple tasks can share it.
@@ -149,10 +149,10 @@ Completes a server-side TLS handshake on an accepted `TcpStream` within `timeout
 Call this inside the per-connection task rather than the accept loop so slow handshakes do not stall
 other connections. Fails with a stop error if `net.stop()` or a shutdown signal is triggered.
 
-### TlsServer.clone_handle
+### TlsServer.share
 
 ```api
-fn clone_handle(&self) -> TlsServer
+fn share(&self) -> TlsServer
 ```
 
 Returns another handle to the same TLS server so multiple tasks can accept connections concurrently.
@@ -173,7 +173,7 @@ struct TlsStream
 ```
 
 An encrypted TLS 1.2 or 1.3 connection over TCP.
-Two tasks can share one connection via `clone_handle` (one reading and one writing).
+Two tasks can share one connection via `share` (one reading and one writing).
 When the last handle closes, a TLS `close_notify` alert is sent and the TCP connection is closed.
 
 | Field | Meaning |
@@ -334,10 +334,10 @@ more before you give up.
 After `stop()` it always resumes at once with `Stopped`, so send the rest with `write_parts` and a short limit
 then, instead of parking again.
 
-### TlsStream.clone_handle
+### TlsStream.share
 
 ```api
-fn clone_handle(&self) -> TlsStream
+fn share(&self) -> TlsStream
 ```
 
 Returns another handle to the same TLS connection so one task can read while another writes.

@@ -7,6 +7,7 @@ Every command of `kraken` and its options.
 | Command | What it does |
 | :--- | :--- |
 | [`kraken new <name>`](#kraken-new) | Makes a project |
+| [`kraken docs [name]`](#kraken-docs) | Looks something up in these docs |
 | [`kraken add [library]`](#kraken-add) | Adds a library |
 | [`kraken remove <library>`](#kraken-remove) | Removes a library |
 | [`kraken update [library]`](#kraken-update) | Takes a newer version, or shows what is new |
@@ -31,6 +32,27 @@ kraken new hello
 ```
 
 Makes a folder with `kraken.toml`, `src/main.kr` and `.gitignore`. The name can have letters, digits, `_` and `-`. A folder that already has files in it isn't touched.
+
+## kraken docs
+
+```sh
+kraken docs split          # one entry, or several with this name
+kraken docs http.Call      # a type and its methods
+kraken docs type-mismatch  # an error of the compiler
+kraken docs HashMap        # a name from another language
+kraken docs                # the cheat sheet
+```
+
+Shows what these docs say about one name, as plain Markdown. Capital letters don't matter. If more than three entries have the name, you get a list with their whole names, such as `list.get` and `map.get`.
+
+| Option | What it does |
+| :--- | :--- |
+| `--page` | Lists all pages |
+| `--page <page>` | Shows a whole page, such as `ref-lists` or `std-http` |
+
+In a project, the public names of its [libraries](libraries.md) are there too, with the `///` comments above them: `kraken docs colors.mix`.
+
+The docs are in the compiler, so they always fit its version and need no network. If a program uses a name that Kraken doesn't have, such as `text.chars()`, the error names the entry with what to use.
 
 ## kraken add
 

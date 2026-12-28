@@ -303,7 +303,7 @@ fn remark(word: &str, text: &str, pad: &str, style: &Style) -> String {
 
 /// A character of the source the way it is written out. One that could move the cursor, change the
 /// colours or turn the text around is replaced.
-fn shown(c: char) -> String {
+pub fn shown(c: char) -> String {
     match c {
         '\t' => " ".repeat(TAB),
         '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => char::REPLACEMENT_CHARACTER.to_string(),

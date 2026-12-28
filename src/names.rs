@@ -297,6 +297,18 @@ pub fn is_std(full: &str) -> bool {
     module_of(full).starts_with("std/")
 }
 
+/// Functions of types in the library that have a new name, as (before, now). The old name stays valid: it leads to the
+/// same function, and `kraken lint --fix` changes it.
+const RENAMED: [(&str, &str); 1] = [("clone_handle", "share")];
+
+pub fn name_now(old: &str) -> Option<&'static str> {
+    RENAMED.iter().find(|(before, _)| *before == old).map(|(_, now)| *now)
+}
+
+pub fn name_before(now: &str) -> Option<&'static str> {
+    RENAMED.iter().find(|(_, name)| *name == now).map(|(before, _)| *before)
+}
+
 /// The module in a full name. Empty for the module of the opened file. Only the part before the
 /// brackets counts: `Stack[net/http::Client]` can belong to the opened file.
 pub fn module_of(full: &str) -> &str {

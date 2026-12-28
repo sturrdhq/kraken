@@ -172,7 +172,7 @@ def terms_of(text: str) -> dict[str, str]:
     """`<!-- -->` isn't Markdown here, so the names that a page explains are in `scripts/docs-terms.txt`."""
     out = {}
     for line in text.splitlines():
-        if line.strip() and not line.startswith(("#", "search ")):
+        if line.strip() and not line.startswith(("#", "search ", "names ", "values ")):
             names, place = line.rsplit(" = ", 1)
             for name in names.split():
                 out[name] = place.strip()
@@ -181,7 +181,7 @@ def terms_of(text: str) -> dict[str, str]:
 
 def words_of(text: str) -> list[list[str]]:
     """Other words for something, for the search: the words and the place."""
-    return [line[7:].rsplit(" -> ", 1) for line in text.splitlines() if line.startswith("search ")]
+    return [line.split(" ", 1)[1].rsplit(" -> ", 1) for line in text.splitlines() if line.startswith(("search ", "names ", "values "))]
 
 
 TYPES = {"ref-text": "Text", "ref-lists": "Lists", "ref-bytes": "Bytes", "ref-maps": "Maps", "ref-optionals": "Optionals",
@@ -194,8 +194,12 @@ def built_in_methods() -> dict[str, list[tuple[str, str, str]]]:
     for page, kind in TYPES.items():
         text = (DOCS / f"{page}.md").read_text(encoding="utf-8")
         for level, title, link, about in headings(text):
-            if level == 3 and title.isidentifier() and f"\n### {title}\n\n```api\n" in text:
-                out.setdefault(title, []).append((kind, f"{page}.html#{link}", about))
+            code = text.split(f"\n### {title}\n\n```api\n", 1)
+            if level == 3 and title.isidentifier() and len(code) == 2:
+                # `checked_sub` stands at `checked_add`.
+                names = re.findall(r"^fn (\w+)", code[1].split("\n```", 1)[0], re.M)
+                for name in dict.fromkeys([title, *names]):
+                    out.setdefault(name, []).append((kind, f"{page}.html#{link}", about))
     return out
 
 
