@@ -2596,7 +2596,9 @@ fn main() {
         // The header needs the `==` of the struct, because it has the helpers for lists of it.
         let mut src = "struct Id { n: int\n    fn equals(&self, other: &Id) -> bool { return self.n == other.n } }\n".to_string();
         src += &(0..99).map(|i| format!("fn f{i}(x: int) -> int {{ return x + {i} }}\n")).collect::<String>();
-        src += "fn main() { print(f0(1) + f0(2) + f98(2) + f98(3), [Id(n: 1)].len()) }\n";
+        // Two functions call `f0`. With `main` alone, it would be in the same part as `main`.
+        src += "fn other() -> int { return f0(3) }\n";
+        src += "fn main() { print(f0(1) + f0(2) + f98(2) + f98(3) + other(), [Id(n: 1)].len()) }\n";
         let (header, parts) = header_and_parts(&src);
         let line = |i: usize| format!("extern int64_t kr_fn_f{i}(int64_t v0);\n");
         let main = parts.iter().find(|part| part.contains("kr_fn_main(void) {")).unwrap();

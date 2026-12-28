@@ -22,8 +22,9 @@ KR_UNUSED static void kr_os_start(int argc, char** argv) {
     kr_os_argv = argv;
 }
 
-/* The arguments, starting with the program's own name. */
-KR_UNUSED static int kr_os_args(KrStrs* out) {
+/* The arguments, starting with the program's own name. Not part of `main`, where it runs only once: there it can take a
+ * register away from the loops, so that they read a value from memory again in every step. */
+KR_UNUSED KR_NOINLINE static int kr_os_args(KrStrs* out) {
     *out = (KrStrs){NULL, 0, 0};
     for (int i = 0; i < kr_os_argc; i++) {
         KrStr text;

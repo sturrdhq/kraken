@@ -14093,7 +14093,7 @@ fn call_in_start(f: &IrFunction, from: &str) -> String {
 
 /// Reads the character that starts at `*pos`, and moves `*pos` to the byte after it. Text is always
 /// valid UTF-8. Even so, this never reads past the end of it.
-const TEXT_NEXT: &str = "KR_UNUSED static inline bool kr_text_next(KrStrView s, size_t* pos, uint32_t* ch) {
+const TEXT_NEXT: &str = "KR_UNUSED KR_INLINE bool kr_text_next(KrStrView s, size_t* pos, uint32_t* ch) {
     if (*pos >= s.len) return false;
     uint32_t c = s.ptr[(*pos)++];
     if (c >= 0x80u) {
@@ -20924,6 +20924,10 @@ fn main() {
         ];
 
         for (label, flags) in modes {
+            // ThreadSanitizer can't start in an emulator, see `is_emulated` in src/runtime.rs.
+            if *label == "tsan" && std::env::var_os("KRAKEN_EMULATED").is_some_and(|value| !value.is_empty()) {
+                continue;
+            }
             let bin = std::env::temp_dir().join(format!(
                 "kraken_sync_{label}_{}_{id}",
                 std::process::id()
@@ -20933,9 +20937,6 @@ fn main() {
             #[cfg(target_os = "linux")]
             cmd.arg("-lpthread");
             let cc = cmd.output().expect("clang failed");
-            if *label == "tsan" && !cc.status.success() {
-                continue;
-            }
             assert!(
                 cc.status.success(),
                 "{label} clang failed:\n{}",
@@ -20944,12 +20945,6 @@ fn main() {
             let run = Command::new(&bin).output().expect("binary failed");
             let _ = fs::remove_file(&bin);
             let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
-            if *label == "tsan"
-                && !run.status.success()
-                && String::from_utf8_lossy(&run.stderr).contains("FATAL: ThreadSanitizer")
-            {
-                continue;
-            }
             assert!(
                 run.status.success(),
                 "{label} runtime failed:\n{}",

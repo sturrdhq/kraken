@@ -41,20 +41,22 @@ own_arch=$(docker version --format '{{.Server.Arch}}')
 
 for arch in $archs; do
     echo "== linux/$arch"
+    emulated=
+    [ "$arch" = "$own_arch" ] || emulated=1
     if [ $# -gt 0 ]; then
         cmd=("$@")
     elif [ "$arch" = "$own_arch" ]; then
         cmd=(scripts/check.sh --leaks)
     else
         # Python sometimes freezes here when it starts programs from threads, as
-        # the fuzzers do. ThreadSanitizer cannot start at all, so the allocator
-        # test skips that part.
+        # the fuzzers do. ThreadSanitizer cannot start at all, so with
+        # KRAKEN_EMULATED the tests leave it out.
         echo "emulated: skipping the fuzz run and ThreadSanitizer"
         cmd=(scripts/check.sh --leaks --no-fuzz)
     fi
     docker build --quiet --platform "linux/$arch" -t "kraken-linux-test:$arch" \
         -f docker/linux-test.Dockerfile docker >/dev/null
     docker run --rm --init --platform "linux/$arch" \
-        -v "$PWD:/src:ro" -v "kraken-target-$arch:/target" \
+        -e "KRAKEN_EMULATED=$emulated" -v "$PWD:/src:ro" -v "kraken-target-$arch:/target" \
         "kraken-linux-test:$arch" "${cmd[@]}"
 done

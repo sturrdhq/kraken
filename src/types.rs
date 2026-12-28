@@ -2779,17 +2779,13 @@ impl TypeRegistry {
     /// `whole`, next to its own `&mut` pointers. If the `holder` always has a `&mut` to all the data
     /// behind that pointer, there can't be a `&` to it as well.
     pub fn view_beside(&self, holder: &Type, whole: &Type, sources: &[Type]) -> bool {
-        let pointees = self.aims(holder).into_iter();
-        let views: Vec<Type> = pointees.filter(|(mutable, _)| !mutable).map(|(_, t)| t).collect();
+        let views = self.views_in(holder);
         if views.is_empty() {
             return false;
         }
         let mut owned = Vec::new();
         self.sure_mut_pointees(holder, &mut owned, &mut HashSet::new());
-        let is_owned = |t: &Type| {
-            let places = |s| self.places_of(t, s, &mut HashMap::new());
-            owned.contains(t) && sources.iter().map(places).sum::<usize>() == 1
-        };
+        let is_owned = |t: &Type| self.is_owned(t, &owned, sources);
         if is_owned(whole) {
             return false;
         }
@@ -2800,6 +2796,34 @@ impl TypeRegistry {
             let fits = slots.iter().any(unsure) || views.iter().any(|v| unsure(v) || slots.contains(v));
             *mutable && fits && !is_owned(behind)
         })
+    }
+
+    /// True if a `holder` made from pointers to `sources` can keep a `&` to `whole` itself, or to a part of it. As for
+    /// `view_beside`, not if the `holder` always has a `&mut` to all of it.
+    pub fn view_of(&self, holder: &Type, whole: &Type, sources: &[Type]) -> bool {
+        let views = self.views_in(holder);
+        if views.is_empty() {
+            return false;
+        }
+        let mut owned = Vec::new();
+        self.sure_mut_pointees(holder, &mut owned, &mut HashSet::new());
+        let mut slots = HashSet::new();
+        self.inline_slots(whole, &mut slots, &mut HashSet::new());
+        let unsure = |t: &Type| matches!(t, Type::Unknown | Type::Error);
+        let fits = slots.iter().any(unsure) || views.iter().any(|v| unsure(v) || slots.contains(v));
+        fits && !self.is_owned(whole, &owned, sources)
+    }
+
+    /// What the `&` pointers point at that a value of type `holder` leads to.
+    fn views_in(&self, holder: &Type) -> Vec<Type> {
+        let pointees = self.aims(holder).into_iter();
+        pointees.filter(|(mutable, _)| !mutable).map(|(_, t)| t).collect()
+    }
+
+    /// True if `ty` is one of the `owned`, and there is only one of them in the `sources`.
+    fn is_owned(&self, ty: &Type, owned: &[Type], sources: &[Type]) -> bool {
+        let places = |s| self.places_of(ty, s, &mut HashMap::new());
+        owned.contains(ty) && sources.iter().map(places).sum::<usize>() == 1
     }
 
     /// What the `&mut` pointers point at that every value of type `ty` has.
