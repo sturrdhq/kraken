@@ -3434,8 +3434,8 @@ impl TypeRegistry {
         sig.gives().all(|what| self.gives_no_more(&as_type, sig, what))
     }
 
-    /// What `==` looks at in a value of type `ty`. It doesn't look inside a type with its own `equals`, and
-    /// the only pointer that it follows is a `&[T]`.
+    /// What `==` looks at in a value of type `ty`. It follows every pointer, and doesn't look inside a type with its own
+    /// `equals`.
     pub fn compared(&self, ty: &Type) -> Compared {
         let mut found = Compared::default();
         self.add_compared(ty, &mut HashSet::new(), &mut found);
@@ -3452,7 +3452,7 @@ impl TypeRegistry {
             Type::Struct(name) | Type::Enum(name) if self.has_equals(name) => {
                 found.by_equals.insert(name.clone());
             }
-            Type::Ref { inner, .. } if is_view(ty) => self.add_compared(inner, visited, found),
+            Type::Ref { inner, .. } => self.add_compared(inner, visited, found),
             // One map looks for the keys of the other.
             Type::Map(key, value) => {
                 found.by_key.extend(self.by_key(key));

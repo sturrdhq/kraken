@@ -3633,6 +3633,7 @@ impl<'a> CGenerator<'a> {
                 format!("kr_eq_{}(&{a}, &{b})", self.mangle(t))
             }
             t if needs_eq_helper(t) => format!("kr_eq_{}({a}, {b})", self.mangle(t)),
+            Type::Ref { inner, .. } => self.emit_eq_expr(inner, &format!("(*{a})"), &format!("(*{b})")),
             _ => format!("{a} == {b}"),
         }
     }
@@ -7007,9 +7008,7 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
             Type::Optional(inner) => {
-                if is_nullable_pointer(ty) {
-                    writeln!(self.out, "    return a == b;").unwrap();
-                } else if self.is_opt_boxed(ty) {
+                if is_nullable_pointer(ty) || self.is_opt_boxed(ty) {
                     let eq = self.emit_eq_expr(inner, &format!("(*{a})"), &format!("(*{b})"));
                     writeln!(
                         self.out,
@@ -14841,7 +14840,7 @@ fn needs_eq_helper(ty: &Type) -> bool {
     matches!(
         ty,
         Type::Struct(_) | Type::Enum(_) | Type::List(_) | Type::Array(_, _) | Type::Map(_, _)
-    ) || matches!(ty, Type::Optional(_) if !is_nullable_pointer(ty))
+    ) || matches!(ty, Type::Optional(inner) if !matches!(**inner, Type::CPtr { .. }))
 }
 
 fn display_type_name(name: &str) -> String {
