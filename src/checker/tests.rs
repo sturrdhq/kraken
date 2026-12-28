@@ -3837,14 +3837,14 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
              print(found, count, x, p.x)\n}}\n"
         )
     };
-    let operator = |op: &str| format!("to go on with the line before, put `{op}` at the end of it and not at the start of this line");
     let other = "leave it out, or use it".to_string();
     for (line, what, help) in [
-        ("        || small(x + 1)", "closure", operator("||")),
-        ("        - x", "calculation", operator("-")),
-        ("        &x", "value", operator("&")),
         ("    count == 1", "comparison", "to give `count` a new value, write `=` instead of `==`".to_string()),
         ("    p.x == 2", "comparison", "to give `p.x` a new value, write `=` instead of `==`".to_string()),
+        ("    [x][0] == 2", "comparison", "to give it a new value, write `=` instead of `==`".to_string()),
+        // A call can't get a new value.
+        ("    small(x) == true", "comparison", other.clone()),
+        ("    small", "name", "to call it, write its values in `( )` after `small`".to_string()),
         ("    (x + 1) * 2", "calculation", other.clone()),
         ("    [x, 1]", "list", other.clone()),
         ("    [\"a\": x]", "map", other.clone()),
@@ -3867,12 +3867,31 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
         assert!(!found.is_empty(), "{line}: {errors:?}");
         assert_eq!((&found[0].message[..], found[0].help.as_deref()), (&format!("nothing uses this {what}")[..], Some(&help[..])), "{line}");
     }
+    // A line that starts with an operator was probably meant as the end of the line before. The lines to copy are the
+    // two with the operator at the end of the first one.
+    let all = |src: &str| {
+        let program = parser::parse(&lexer::lex(src).expect("lexes")).expect("parses");
+        check(&program).expect_err(src)
+    };
+    let changed = |src: &str, found: &Diagnostic| {
+        let mut out = src.to_string();
+        let mut change = found.change.clone();
+        change.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+        change.iter().for_each(|(span, new)| out.replace_range(span.start..span.end, new));
+        out
+    };
+    for (line, op) in [("        || small(x + 1)", "||"), ("        - x", "-"), ("        &x", "&")] {
+        let src = program(line);
+        let found = all(&src).into_iter().find(|e| e.code == Some("unused-value")).expect(line);
+        assert_eq!((&found.message[..], found.help.as_deref()), ("this line does nothing", Some(&format!("to go on with the line before, put the `{op}` at its end")[..])), "{line}");
+        let labels: Vec<_> = found.labels.iter().map(|l| (&src[l.span.start..l.span.end], &l.message[..])).collect();
+        assert_eq!(labels, [(line.trim_start(), "so this is a line of its own"), (")", "the line ends here")], "{line}");
+        let joined = format!("    let found = small(x) {op}\n        {}", line.trim_start().strip_prefix(op).unwrap().trim_start());
+        assert!(changed(&src, &found).contains(&joined), "{line}: {}", changed(&src, &found));
+    }
     // The last line of a function that gives a value needs a `return`. Then the error that the function doesn't return
     // on every path says nothing new.
-    let errors = |src: &str| {
-        let program = parser::parse(&lexer::lex(src).expect("lexes")).expect("parses");
-        check(&program).expect_err(src).into_iter().map(|e| (e.message, e.help)).collect::<Vec<_>>()
-    };
+    let errors = |src: &str| all(src).into_iter().map(|e| (e.message, e.help)).collect::<Vec<_>>();
     let back = |what: &str| {
         (format!("nothing uses this {what}"), Some("to give it back from `f`, write `return` in front of it".to_string()))
     };
@@ -3884,6 +3903,27 @@ fn a_line_with_a_value_that_nobody_uses_is_refused() {
     ] {
         assert_eq!(errors(&format!("fn f(x: int) -> int {{\n{body}\n}}{main}")), want, "{body}");
     }
+    // After a line that leaves, a `return` in front of the line would never be reached: it goes on with the line before.
+    for (head, body, joined) in [
+        ("fn f(x: int) -> int {", "    return x * 2\n        - 1", "    return x * 2 -\n        1"),
+        ("fn f(x: int) -> int fails int {", "    fail 3\n        - 1", "    fail 3 -\n        1"),
+    ] {
+        let src = format!("{head}\n{body}\n}}\nfn main() {{ print(f(1) else 0) }}\n");
+        let found = all(&src);
+        assert_eq!(found.iter().map(|e| (&e.message[..], e.help.as_deref())).collect::<Vec<_>>(), [("this line does nothing", Some("to go on with the line before, put the `-` at its end"))], "{body}");
+        assert!(changed(&src, &found[0]).contains(joined), "{body}: {}", changed(&src, &found[0]));
+    }
+    // The same after a line that ends with `}`, but then there are no lines to copy.
+    let found = all("fn main() {\n    let x = 5\n    if x > 1 { print(x) }\n        - x\n}\n");
+    assert_eq!((&found[0].message[..], found[0].change.len()), ("this line does nothing", 0));
+    // A constant and a function can't get a new value. In a test, a comparison alone was meant as a check.
+    let first_help = |src: &str| errors(src).remove(0).1;
+    let constant = first_help("const N: int = 1\nfn main() {\n    print(N)\n    N == 1\n}\n");
+    assert_eq!(constant.as_deref(), Some("leave it out, or use it"));
+    let call = first_help("fn go() { print(1) }\nfn main() {\n    go\n}\n");
+    assert_eq!(call.as_deref(), Some("to call it, write `go()`"));
+    let test = first_help("fn main() {}\ntest \"one\" {\n    let a = 1\n    a == 1\n}\n");
+    assert_eq!(test.as_deref(), Some("to check it, write `assert(` in front of it and `)` after it"));
     // A value of another type would not fit there.
     let found = errors(&format!("fn f(x: int) -> int {{\n    print(x)\n    \"one\"\n}}{main}"));
     let other = |what: &str| (format!("nothing uses this {what}"), Some("leave it out, or use it".to_string()));

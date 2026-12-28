@@ -629,7 +629,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// True inside a `test`, which returns nothing and can't fail.
-    fn is_test(&self) -> bool {
+    pub(super) fn is_test(&self) -> bool {
         self.fn_name.contains('#')
     }
 

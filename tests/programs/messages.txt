@@ -3300,12 +3300,57 @@ fn main() {
         || is_seven(77)
     print(found)
 }
-//> error: nothing uses this closure
+//> error: this line does nothing
 //>  --> main.kr:5:9
 //>   |
+//> 4 |     let found = small(77)
+//>   |                         - the line ends here
 //> 5 |         || is_seven(77)
-//>   |         ^^^^^^^^^^^^^^^
-//>   = help: to go on with the line before, put `||` at the end of it and not at the start of this line
+//>   |         ^^^^^^^^^^^^^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `||` at its end:
+//>               let found = small(77) ||
+//>                   is_seven(77)
+
+=== a line after return that starts with an operator
+fn twice(x: int) -> int {
+    return x * 2
+        - 1
+}
+fn main() { print(twice(2)) }
+//> error: this line does nothing
+//>  --> main.kr:3:9
+//>   |
+//> 2 |     return x * 2
+//>   |                - the line ends here
+//> 3 |         - 1
+//>   |         ^^^ so this is a line of its own
+//>   = help: to go on with the line before, put the `-` at its end:
+//>               return x * 2 -
+//>                   1
+
+=== a comparison of a call alone
+fn g() -> int { return 1 }
+fn main() {
+    g() == 1
+}
+//> error: nothing uses this comparison
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     g() == 1
+//>   |     ^^^^^^^^
+//>   = help: leave it out, or use it
+
+=== a function name alone
+fn go() { print(1) }
+fn main() {
+    go
+}
+//> error: nothing uses this name
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     go
+//>   |     ^^
+//>   = help: to call it, write `go()`
 
 === a comparison for a new value
 fn main() {

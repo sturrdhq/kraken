@@ -10,7 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Changes that break programs
 
-- Changed: a line that is only a value which nobody uses is an error, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. At the end of a function that gives a value, the help says to write `return`.
+- Changed: a line that is only a value which nobody uses is an error, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. For a line that starts with an operator, the help shows both lines with the operator at the end of the first one. At the end of a function that gives a value, the help says to write `return`, and in a test, to write `assert`.
 
   Before:
 

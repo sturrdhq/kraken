@@ -77,7 +77,7 @@ impl<'a> FnChecker<'a> {
                 continue;
             }
 
-            self.line = unused_lines::Line::at(i);
+            self.line = unused_lines::Line::at(&block.stmts, i, diverges);
             let stmt_div = self.check_stmt(stmt);
             if stmt_div {
                 diverges = true;
@@ -967,7 +967,7 @@ impl<'a> FnChecker<'a> {
                     loop_cond: None,
                     is_closure: false,
                 });
-                self.line = unused_lines::Line::at(i);
+                self.line = unused_lines::Line::at(&body.stmts, i, body_div);
                 if self.check_stmt(s) {
                     body_div = true;
                 }
