@@ -133,11 +133,11 @@ KR_UNUSED static int kr_sys_name(KrStrView s, KrStr* out) {
     return 0;
 }
 
-/* Text from the system. */
+/* Text from the system, such as a path or an argument. */
 KR_UNUSED static int kr_sys_text(const char* s, KrStr* out) {
     KrStrView v = kr_strview_lit(s, strlen(s));
     *out = (KrStr){NULL, 0, 0};
-    if (!kr_utf8_valid(v)) return KR_ERR_NOT_TEXT;
+    if (!kr_utf8_name_is_valid(v.ptr, v.len)) return KR_ERR_NOT_TEXT;
     *out = kr_str_from_view(v);
     return 0;
 }

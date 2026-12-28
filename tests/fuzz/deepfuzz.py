@@ -10,6 +10,13 @@
 Each layer is a `&mut`, a struct, a list, a map, an optional or an enum, and at least one is a `&mut`. The `&` in the FM starts after
 any of them, and the pointer that is stored leads to what is after the same layer or a later one.
 
+The function that stores it gets the FM itself, or a `&mut` to it, or to something that has the FM in it. The FM is made in place, or by a
+function that says which fields it takes the pointers from, or its `&` comes from a function that gets a `&mut`:
+
+    fn conv(b: &mut Sx[&mut [int]]) -> &Sx[&mut [int]] from b { return b }
+
+In place of an H there can also be two variables of their own, one for each field.
+
 Each choice gives two programs:
 - wrong: like the one above. The compiler has to refuse it.
 - beside: the same, but `b` of the FM leads into another H. That is safe, so the compiler has to accept it, and it has to print the
@@ -58,11 +65,29 @@ USES = {
     'same': (TAKE + 'fn same[T](x: T) -> T from x { return x }\n', 'take(same(X))'),
     'list': (TAKE + 'fn all(xs: [FM]) { let mut ys = xs; let y = ys.pop() else { return }; take(y) }\n', 'all([X])'),
     'optional': (TAKE + 'fn may(x: FM?) { let y = x else { return }; take(y) }\n', 'may(X)'),
-    'loop': ('fn take(x: &mut FM) { let a = &mut *x.a; let p = x.b; BODY }\n', 'let mut zs = [X]; for z in &mut zs { take(z) }'),
     'method': ('', 'X.shut()'),
     'close': ('', 'if true { let y = X }'),
     'two parameters': ('fn two(a: TA from p, p: TB) { BODY }\n', 'two(QA, QB)'),
 }
+# The same with a `&mut` to the FM, or to what has it in it.
+TAKE_MUT = 'fn take(x: &mut FM) { let a = &mut *x.a; let p = x.b; BODY }\n'
+BY_MUT = {
+    'loop': (TAKE_MUT, 'let mut zs = [X]; for z in &mut zs { take(z) }'),
+    'pointer': (TAKE_MUT, 'let mut z = X; take(&mut z)'),
+    'pointer through two': (TAKE_MUT + 'fn outer(x: &mut FM) { take(x) }\n', 'let mut z = X; outer(&mut z)'),
+    'pointer, same': (TAKE_MUT + 'fn same(x: &mut FM) -> &mut FM from x { return x }\n', 'let mut z = X; take(same(&mut z))'),
+    'pointer, generic': (TAKE_MUT + 'fn pass[T](x: &mut T, f: fn(&mut T)) { f(x) }\n', 'let mut z = X; pass(&mut z, take)'),
+    'pointer to a field': (TAKE_MUT, 'let mut z = Sx(v: X); take(&mut z.v)'),
+    'pointer to an item': (TAKE_MUT, 'let mut z = [1: X]; take(&mut z[1])'),
+    'pointer to a struct': ('fn take(y: &mut (Sx[FM])) { let a = &mut *y.v.a; let p = y.v.b; BODY }\n', 'let mut z = Sx(v: X); take(&mut z)'),
+    'pointer to a list': ('fn take(y: &mut [FM]) { for x in y { let a = &mut *x.a; let p = x.b; BODY } }\n', 'let mut z = [X]; take(&mut z)'),
+    'pointer to an optional': ('fn take(y: &mut (FM?)) { let x = (&mut *y) else { return }; let a = &mut *x.a; let p = x.b; BODY }\n', 'let mut z: FM? = X; take(&mut z)'),
+    'helper': ('fn see(x: &mut FM) -> V from x.b { let p = x.b; WAY; return NEW }\nfn take(x: &mut FM) { let k = see(x); let a = &mut *x.a; STORE }\n',
+               'let mut z = X; take(&mut z)'),
+    'method by &mut': ('', 'let mut z = X; z.shut()'),
+    'method of a trait': ('trait Out { fn shut(&mut self) }\nimpl Out for FM { fn shut(&mut self) { let a = &mut *self.a; let p = self.b; BODY } }\n', 'let mut z = X; z.shut()'),
+}
+USES.update(BY_MUT)
 # The same, but a function only finds the pointer, and the store comes after the call.
 VIEWS = {
     'view': ('fn view(p: TB) -> V from p { WAY; return NEW }\n', 'let k = view(QB); let a = QA; STORE'),
@@ -82,8 +107,9 @@ PLACES = {
     'enum': ('Ex[H]', 'Ex.Has(NEW)', 'when &mut hs { Has(v) { v } Nil { return } }'),
     'pointer': ('W', 'W(h: &mut h0)', '&mut *hs.h'),
     'deep pointer': ('W', 'W(h: Sx(v: &mut h0))', '&mut *hs.h.v'),
+    'two variables': ('', '', ''),   # no H at all: `ha` and `hb`
 }
-NAMES = re.compile(r'\b(FM|H|W|R|Out|make|take|outer|all|may|two|view|fill|pass|same|put|go)\b')
+NAMES = re.compile(r'\b(FM|H|W|R|Out|make|conv|take|outer|all|may|two|view|see|fill|pass|same|put|go)\b')
 
 
 def pick(r):
@@ -97,11 +123,13 @@ def pick(r):
     c['one int'] = c['kept'] == n and r.random() < 0.25
     c['store'] = r.choice([s for s in STORES if s != 'item' or c['kept'] == n])
     leaves = LEAVES & {*layers[c['lent']:c['kept']]}
-    c['use'] = r.choice(['function', *USES, *([] if leaves else VIEWS)])
+    c['use'] = r.choice(['function', *(u for u in USES if u != 'helper' or not leaves), *([] if leaves else VIEWS)])
     c['third'] = r.choices(['', 'first &mut', 'last &mut', 'first &', 'last &'], [8, 1, 1, 1, 1])[0]   # a field that also leads into the H
     # The FM is made where it is used, or in a function that says which fields it takes the pointers from, or takes them from all of the H.
-    c['make'] = r.choices(['here', 'variable', 'fields', 'all'], [2, 2, 2, 1])[0]
-    c['place'] = r.choices(list(PLACES), [2, 2, 2, 2, 2, 2, 1, 1])[0]
+    # Or a function makes a `&` out of a `&mut`, and the FM gets that.
+    c['make'] = r.choices(['here', 'variable', 'fields', 'all', 'changed'], [2, 2, 3, 1, 3])[0]
+    c['place'] = r.choices(list(PLACES), [2, 4, 2, 2, 2, 2, 1, 1, 4])[0]
+    if c['place'] == 'two variables': c['third'] = ''
     return c
 
 
@@ -131,40 +159,56 @@ def program(c, kind, i):
     steps, last = way(layers[lent:kept], 'p', 's'); new = f'&(*{last})[1]' if c['one int'] else last; steps = '; '.join(steps); steps += '; ' * bool(steps)
     body = steps + put.replace('A', 'a').replace('NEW', new)
     third = c['third'].split() if c['use'] in USES and c['use'] != 'two parameters' else []; T3 = f'    c: {third[1]} ({whole})\n' if third else ''
-    in_fm = {'method': '    fn shut(self)', 'close': '    auto fn close(self)'}.get(c['use'], '')
-    if in_fm: in_fm += f' {{ let a = &mut *self.a; let p = {"&*self.b" if lent < len(layers) else "self.b"}; {body} }}\n'
+    in_fm = {'method': '    fn shut(self)', 'method by &mut': '    fn shut(&mut self)', 'close': '    auto fn close(self)'}.get(c['use'], '')
+    if in_fm: in_fm += f' {{ let a = &mut *self.a; let p = {"&*self.b" if lent < len(layers) and c["use"] != "method by &mut" else "self.b"}; {body} }}\n'
     S = 'struct FM {\n' + T3 * (third[:1] == ['first']) + f'    a: {TA}\n    b: {TB}\n' + T3 * (third[:1] == ['last']) + in_fm + '}\n'
     S += f'struct H {{\n    a: {at}\n    b: {whole}\n' + f'    c: {whole}\n' * bool(third) + '}\n'
     if 'pointer' in c['place']: S += f'struct W {{ h: {"&mut H" if c["place"] == "pointer" else "Sx[&mut H]"} }}\n'
-    text, use = {**USES, **VIEWS}[c['use']]
+    text, use = ({**USES, **VIEWS}[c['use']][k].replace('STORE', put.replace('A', 'a').replace('NEW', 'k')) for k in (0, 1))
     S += text.replace('BODY', body).replace('WAY; ', steps).replace('NEW', new).replace('TA', TA).replace('TB', TB).replace('-> V', f'-> {V}').replace('v: V', f'v: {V}').replace('[V]', f'[{V}]')
     # `made` are the lines that make the FM and use it, from the pointer `h` to the H, and `o` to the other one.
-    b, own, value = f'let b = &{"o" if beside else "h"}.b', ', o' if beside else '', f'FM(a: &mut h.a, b: Q{f", c: {third[1]} h.c" if third else ""})'
-    leaves = LEAVES & {*layers[:lent]}
-    if c['make'] in ('fields', 'all') and 'X' in use:
+    # With two variables these are `ha` and `hb`, and `ob` is the other one.
+    apart = c['place'] == 'two variables'; ha, hb = ('ha', 'ob' if beside else 'hb') if apart else ('h.a', 'o.b' if beside else 'h.b')
+    b, own, value = f'let b = &{hb}', ', o' if beside else '', f'FM(a: &mut {ha}, b: Q{f", c: {third[1]} h.c" if third else ""})'
+    leaves = LEAVES & {*layers[:lent]}; maybe, leave = ('?', ' else { return }') if leaves else ('', ''); mut = 'mut ' * (c['make'] == 'changed')
+    if c['make'] == 'changed' or apart and c['make'] in ('fields', 'all') and 'X' in use:
+        there, q = way(layers[:lent], 'b', 'm', out='return none' if leaves else 'return'); there = ''.join(l + '; ' for l in there)
+        if mut:
+            S += f'fn conv(b: &mut ({whole})) -> ({TB}){maybe} from b {{ {there}return {q} }}\n'; value = value.replace('Q', 'q'); q = 'q'; made = [f'let q = conv(&mut {hb}){leave}']
+            if 'X' in use: made.append(f'let x = {value}'); value = 'x'
+            made.append(use.replace('X', value).replace('QA', f'&mut {ha}').replace('QB', q).replace('[V]', f'[{V}]'))
+        else:
+            S += f'fn make(a: {TA}, b: &mut ({whole})) -> FM{maybe} from a, b {{ {there}return FM(a: a, b: {q}) }}\n'; made = [f'let x = make(&mut ha, &mut {hb}){leave}', use.replace('X', 'x')]
+    elif c['make'] in ('fields', 'all') and 'X' in use:
         there, q = way(layers[:lent], 'b', 'm', out='return none' if leaves else 'return')
         fields = ('h' if third or c['make'] == 'all' else 'h.a') + own if beside else 'h' if third or c['make'] == 'all' else 'h.a, h.b'
-        S += f'fn make(h: &mut H{", o: &H" if beside else ""}) -> FM{"?" if leaves else ""} from {fields} {{ {"; ".join([b, *there])}; return {value.replace("Q", q)} }}\n'
-        made = [f'let x = make(h{own})' + ' else { return }' * bool(leaves), use.replace('X', 'x')]
+        S += f'fn make(h: &mut H{", o: &H" if beside else ""}) -> FM{maybe} from {fields} {{ {"; ".join([b, *there])}; return {value.replace("Q", q)} }}\n'
+        made = [f'let x = make(h{own}){leave}', use.replace('X', 'x')]
     else:
         there, q = way(layers[:lent], 'b', 'm'); value = value.replace('Q', q); made = [b, *there]
         if c['make'] != 'here' and 'X' in use: made.append(f'let x = {value}'); value = 'x'
-        made.append(use.replace('X', value).replace('QA', '&mut h.a').replace('QB', q).replace('[V]', f'[{V}]').replace('STORE', put.replace('A', 'a').replace('NEW', 'k')))
+        made.append(use.replace('X', value).replace('QA', f'&mut {ha}').replace('QB', q).replace('[V]', f'[{V}]'))
     HS, hs, to_h = PLACES[c['place']]; lines = ['let first = [0, 0, 0]'] * ('FIRST' in first); first = first.replace('FIRST', '&first[0]' if c['one int'] else '&first')
     more = lambda k, name: f', c: {value_of(layers, k, name, lines)}' if third else ''
-    far = f'H(a: {first}, b: {value_of(layers, 1, "far", lines)}{more(14, "thi")})'
-    if beside: lines.append(f'let ot = H(a: {first}, b: {value_of(layers, 4, "oth", lines)}{more(24, "fou")})')
+    far = '' if apart else f'H(a: {first}, b: {value_of(layers, 1, "far", lines)}{more(14, "thi")})'
+    if beside and not apart: lines.append(f'let {mut}ot = H(a: {first}, b: {value_of(layers, 4, "oth", lines)}{more(24, "fou")})')
     if 'pointer' in c['place']: lines.append(f'let mut h0 = {far}')
-    lines.append(f'let mut hs: {HS} = {hs.replace("NEW", far)}')
-    if c['place'] == 'here': lines.append('if true { ' + '; '.join(['let h = &mut hs', *['let o = &ot'] * beside, *made]) + ' }')
+    if not apart: lines.append(f'let mut hs: {HS} = {hs.replace("NEW", far)}')
+    if apart:
+        lines += [f'let mut ha: {at} = {first}', f'let mut hb: {whole} = {value_of(layers, 1, "far", lines)}']
+        if beside: lines.append(f'let mut ob: {whole} = {value_of(layers, 4, "oth", lines)}')
+        lines.append('if true { ' + '; '.join(made) + ' }')
+    elif c['place'] == 'here': lines.append('if true { ' + '; '.join(['let h = &mut hs', *[f'let o = &{mut}ot'] * beside, *made]) + ' }')
     elif 'pointer' in c['place']:
-        S += f'fn put(w: &mut W{" from o, o: &H" if beside else ""}) {{ {"; ".join(["let h = " + to_h.replace("hs", "w"), *made])} }}\n'
-        lines.append(f'put(&mut hs{", &ot" if beside else ""})')
+        S += f'fn put(w: &mut W{f" from o, o: &{mut}H" if beside else ""}) {{ {"; ".join(["let h = " + to_h.replace("hs", "w"), *made])} }}\n'
+        lines.append(f'put(&mut hs{f", &{mut}ot" if beside else ""})')
     else:
-        S += f'fn put(h: &mut H{" from o, o: &H" if beside else ""}) {{ {"; ".join(made)} }}\n'
-        lines += [f'let h1 = {to_h}', f'put(h1{", &ot" if beside else ""})']
+        S += f'fn put(h: &mut H{f" from o, o: &{mut}H" if beside else ""}) {{ {"; ".join(made)} }}\n'
+        lines += [f'let h1 = {to_h}', f'put(h1{f", &{mut}ot" if beside else ""})']
     # Now the data gets a new value, and then the stored pointer is read.
-    there, q = way(layers, 'c', 'c', ref='&mut '); lines += [f'let h2 = {to_h}', 'let c = &mut h2.b', *there, f'*{q} = [7, 8, 9]', f'let h3 = {to_h}', 'let k = ' + get.replace('A', 'h3.a')]
+    there, q = way(layers, 'c', 'c', ref='&mut '); changed = [*there, f'*{q} = [7, 8, 9]']
+    if apart: lines += ['let c = &mut hb', *changed, 'let k = ' + get.replace('A', 'ha')]
+    else: lines += [f'let h2 = {to_h}', 'let c = &mut h2.b', *changed, f'let h3 = {to_h}', 'let k = ' + get.replace('A', 'h3.a')]
     there, q = way(layers[kept:], 'k', 'k'); lines += [*there, f'print({q})']
     S += 'fn go() {\n    ' + '\n    '.join(lines) + '\n}\n'
     return NAMES.sub(rf'\1_{i}', S), '5' if c['one int'] else '[4, 5, 6]'
@@ -174,8 +218,9 @@ def is_sure(c):
     """Does the compiler have to accept the program beside it? It is stricter than it has to be for the others, and may accept them later."""
     if c['use'] in VIEWS or c['use'] == 'two parameters': return True   # these say in their first line which pointer is stored
     # For the others, the FM is all that the compiler knows. It refuses more if a pointer in there could lead to an H in some other way.
-    if c['third'] or c['make'] == 'all' or 'pointer' in c['place']: return False
-    return c['use'] in ('function', 'function value', 'loop') and not (c['one int'] and c['store'] == 'map')   # an `&int` could lead to a key
+    # That is also so if the `&` in there was made out of a `&mut`.
+    if c['third'] or c['make'] in ('all', 'changed') or 'pointer' in c['place']: return False
+    return c['use'] in ('function', 'function value', *BY_MUT) and not (c['one int'] and c['store'] == 'map')   # an `&int` could lead to a key
 
 
 def all_of(D, name, programs):

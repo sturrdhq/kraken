@@ -685,3 +685,505 @@ fn main() {
     print(v)
 }
 //> cannot reassign `s` while it is mutably borrowed
+
+=== a view through a `&mut`, to a function
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut x = Pair(a: &mut kept, b: conv(&mut items))
+    take(&mut x)
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, to a function that passes it on
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn outer(x: &mut Pair) { take(x) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut x = Pair(a: &mut kept, b: conv(&mut items))
+    outer(&mut x)
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, as what another call gave back
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn same(x: &mut Pair) -> &mut Pair from x { return x }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut x = Pair(a: &mut kept, b: conv(&mut items))
+    take(same(&mut x))
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, in a loop over a list
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let x = Pair(a: &mut kept, b: conv(&mut items))
+    let mut xs = [x]
+    for y in &mut xs { take(y) }
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, out of a map
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut xs: [int: Pair] = [:]
+    xs[1] = Pair(a: &mut kept, b: conv(&mut items))
+    take(&mut xs[1])
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, in an optional
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut x: Pair? = Pair(a: &mut kept, b: conv(&mut items))
+    if let y = &mut x { take(y) }
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, from a function that makes the struct
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn pair(a: &mut [&[int]], b: &mut [&mut [int]]) -> Pair from a, b { return Pair(a: a, b: b) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut x = pair(&mut kept, &mut items)
+    take(&mut x)
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, set later
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut none_yet: [&mut [int]] = []
+    let mut x = Pair(a: &mut kept, b: &none_yet)
+    x.b = conv(&mut items)
+    take(&mut x)
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, in a field of another struct
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+struct Outer { p: Pair }
+
+fn deep(o: &mut Outer) { o.p.a.push(&*o.p.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut o = Outer(p: Pair(a: &mut kept, b: conv(&mut items)))
+    deep(&mut o)
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, through a function that looks into it
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn view(x: &Pair) -> &[int] from x { return &*x.b[0] }
+
+fn take(x: &mut Pair) { x.a.push(view(x)) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut x = Pair(a: &mut kept, b: conv(&mut items))
+    take(&mut x)
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, to a method
+struct Pair {
+    a: &mut [&[int]]
+    b: &[&mut [int]]
+
+    fn take(&mut self) { self.a.push(&*self.b[0]) }
+}
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut x = Pair(a: &mut kept, b: conv(&mut items))
+    x.take()
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, to a method of a trait
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+trait Takes { fn go(&mut self) }
+
+impl Takes for Pair {
+    fn go(&mut self) { take(self) }
+}
+
+fn run[T: Takes](x: &mut T) { x.go() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut x = Pair(a: &mut kept, b: conv(&mut items))
+    run(&mut x)
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, to a generic function
+struct Pair[T] { a: &mut [&T], b: &[&mut T] }
+
+fn conv[T](h: &mut [&mut T]) -> &[&mut T] from h { return h }
+
+fn take[T](x: &mut Pair[T]) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut x = Pair(a: &mut kept, b: conv(&mut items))
+    take(&mut x)
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, in an enum
+enum Pair { Both(a: &mut [&[int]], b: &[&mut [int]]) }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) {
+    when x {
+        Both(a, b) { a.push(&*b[0]) }
+    }
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut x = Pair.Both(a: &mut kept, b: conv(&mut items))
+    take(&mut x)
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, to a closure with a parameter
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn call(f: fn(&mut Pair), x: &mut Pair) { f(x) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut x = Pair(a: &mut kept, b: conv(&mut items))
+    call(|y| { take(y) }, &mut x)
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, to a closure that uses it
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn call(f: &mut fn()) { f() }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    let mut others = [&mut near]
+    let mut x = Pair(a: &mut kept, b: conv(&mut items))
+    call(|| { take(&mut x) })
+    *items[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items` while it is borrowed
+
+=== a view through a `&mut`, in a struct behind it
+struct Items { of: [&mut [int]] }
+
+struct Pair { a: &mut [&[int]], b: &Items }
+
+fn conv(h: &mut Items) -> &Items from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b.of[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut near = [4, 5, 6]
+    let mut kept: [&[int]] = []
+    let mut items = Items(of: [&mut far])
+    let mut others = [&mut near]
+    let mut x = Pair(a: &mut kept, b: conv(&mut items))
+    take(&mut x)
+    *items.of[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot mutate `items.of` while it is borrowed
+
+=== a view through a `&mut`, both in fields of one struct
+struct Pair { a: &mut [&[int]], b: &[&mut [int]] }
+
+struct Home { a: [&[int]], b: [&mut [int]] }
+
+fn make(h: &mut Home) -> Pair from h.a, h.b { return Pair(a: &mut h.a, b: &h.b) }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut home = Home(a: [], b: [&mut far])
+    if true {
+        let mut x = make(&mut home)
+        take(&mut x)
+    }
+    *home.b[0] = [7, 8, 9]
+    print(home.a[0])
+}
+//> cannot store a borrow of `home` into `home` itself
+
+=== a view through a `&mut`, the list then moves to another variable
+struct Pair {
+    a: &mut [&[int]]
+    b: &[&mut [int]]
+}
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    if true {
+        let mut x = Pair(a: &mut kept, b: conv(&mut items))
+        take(&mut x)
+    }
+    let mut j = items
+    *j[0] = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot move `items` while it is borrowed
+
+=== a view through a `&mut`, the list is then given away
+struct Pair {
+    a: &mut [&[int]]
+    b: &[&mut [int]]
+}
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn eat(xs: [&mut [int]]) {
+    let mut ys = xs
+    *ys[0] = [7, 8, 9]
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    if true {
+        let mut x = Pair(a: &mut kept, b: conv(&mut items))
+        take(&mut x)
+    }
+    eat(items)
+    print(kept[0])
+}
+//> cannot move `items` while it is borrowed
+
+=== a view through a `&mut`, the item is then taken out of the list
+struct Pair {
+    a: &mut [&[int]]
+    b: &[&mut [int]]
+}
+
+fn conv(h: &mut [&mut [int]]) -> &[&mut [int]] from h { return h }
+
+fn take(x: &mut Pair) { x.a.push(&*x.b[0]) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut kept: [&[int]] = []
+    let mut items = [&mut far]
+    if true {
+        let mut x = Pair(a: &mut kept, b: conv(&mut items))
+        take(&mut x)
+    }
+    let y = items.pop() else { return }
+    *y = [7, 8, 9]
+    print(kept[0])
+}
+//> cannot pop from `items` while it is borrowed
+
+=== a view through a `&mut`, the struct with both then goes through a function
+struct Store {
+    views: [&[int]]
+    data: &mut [int]
+}
+
+struct Pair {
+    a: &mut [&[int]]
+    b: &(&mut [int])
+}
+
+fn pair(s: &mut Store) -> Pair from s.views, s.data { return Pair(a: &mut s.views, b: &s.data) }
+
+fn take(x: &mut Pair) { x.a.push(&**x.b) }
+
+fn id(s: Store) -> Store from s { return s }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut s = Store(views: [], data: &mut far)
+    if true {
+        let mut x = pair(&mut s)
+        take(&mut x)
+    }
+    let s2 = id(s)
+    *s2.data = [7, 8, 9]
+    print(s2.views[0])
+}
+//> cannot store a borrow of `s` into `s` itself

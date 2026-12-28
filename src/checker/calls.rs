@@ -1733,12 +1733,17 @@ impl<'a> FnChecker<'a> {
                 return None;
             }
             let is_new = reached.is_new && can_store && (borrow.mutable || keeps_view);
-            let with_lock = *is_direct || !borrow.mutable || keeps_mut;
+            // The same for a lock on the way there. But `mutable` alone doesn't say that a `&mut` is kept: the result of a
+            // call that got a `&mut` and gave a `&` back is mutable too. What goes through that `&` only has to keep the
+            // way as it is.
+            let may_go_through = *is_direct || !borrow.mutable || keeps_mut;
+            let with_lock = may_go_through || reached.is_view;
             // A lock on the way to the data holds nothing that has to live long enough: that data has a borrow of its own.
             let only_lock = !holders.iter().any(|holder| self.could_hold(holder, borrow));
             let entry = if only_lock {
                 let mut locks = holders.iter().filter_map(|holder| self.borrow_or_lock(holder, borrow));
-                locks.next().filter(|_| is_new && with_lock)?
+                let lock = locks.next().filter(|_| is_new && with_lock)?;
+                BorrowEntry { mutable: lock.mutable && may_go_through, ..lock }
             } else {
                 borrow.clone()
             };
