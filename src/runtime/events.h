@@ -664,6 +664,7 @@ KR_UNUSED static int kr_poll_note(int fd, unsigned what, int64_t limit, const at
     n->task.args = n->args;
     n->task.size = size;
     n->task.is_note = true;
+    n->task.serves = kr_serves_here();
     n->place.wait.task = &n->task;
     n->place.wait.limit = limit;
     n->poll.wait = &n->place.wait;
@@ -674,7 +675,7 @@ KR_UNUSED static int kr_poll_note(int fd, unsigned what, int64_t limit, const at
     n->looks = looks;
     n->stop = stop;
     kr_tasks_open();
-    if (counts) atomic_fetch_add(&kr_tasks.left, 1u);
+    if (counts) kr_tasks_began(n->task.serves);
     /* If there was no task yet, nobody waits for connections or limits. */
     if (!atomic_load(&kr_tasks.watched)) {
         kr_sys_lock(&kr_tasks.lock);
@@ -692,7 +693,7 @@ KR_UNUSED static int kr_poll_note(int fd, unsigned what, int64_t limit, const at
         kr_wait_wake(&n->place.wait);
         return 0;
     }
-    if (counts) kr_tasks_ended();
+    if (counts) kr_tasks_ended(n->task.serves);
     kr_free(n, sizeof(KrNote) + size);
     return -won;
 }
@@ -765,7 +766,7 @@ KR_UNUSED static KrTask* kr_note_start(KrTask* t) {
         kr_sys_unlock(&p->lock);
         if (!has_place) return NULL;
     }
-    KrTask* started = kr_task_new(kr_worker_here(), t->run, t->args, t->size);
+    KrTask* started = kr_task_new(kr_worker_here(), t->serves, t->run, t->args, t->size);
     kr_free(n, sizeof(KrNote) + t->size);
     return started;
 }

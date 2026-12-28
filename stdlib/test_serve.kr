@@ -59,6 +59,7 @@ fn start() fails str {
     config.add_date_header = false
     sync.spawn1(visit, port)
     try serve_with("127.0.0.1", port, config, hello)
+    if !sync.wait_all(5000) { fail str("the visitor goes on") }
     print("the server has stopped")
 }
 

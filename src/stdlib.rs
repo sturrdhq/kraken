@@ -1058,6 +1058,15 @@ pub fn wait_all(timeout_ms: int) -> bool {
     return true
 }
 
+/// From now on, this task belongs to the visitors of a server, and so does every task that it starts, and every one that comes
+/// from those.
+fn serve_visitors() {}
+
+/// `wait_all` only for the tasks that belong to the visitors of a server.
+fn wait_for_visitors(timeout_ms: int) -> bool {
+    return true
+}
+
 /// Waits for all these tasks, and returns their results in the same order. If some of them fail, this still waits for
 /// all, and then fails with the first error in the list. If one had a panic, this is a panic too.
 pub fn wait_each[T](tasks: [Task[T]]) -> [T] {

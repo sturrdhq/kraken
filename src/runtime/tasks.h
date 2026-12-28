@@ -188,6 +188,7 @@ typedef struct KrTask {
     bool is_note;         /* waits for a connection before it starts, see events.h */
     atomic_bool hurries;  /* it was just given a lock, see KR_GIVEN */
     atomic_uchar hurried; /* how often, since it was last in KR_IN_TURN */
+    bool serves;          /* belongs to the visitors of a server, see `kr_serves_here` */
 #if defined(KR_TASKS_ASAN)
     void* fake;
 #endif
@@ -377,14 +378,15 @@ typedef struct KrWorker {
 
 typedef struct KrTasks {
     pthread_mutex_t lock;
-    pthread_cond_t ended; /* no task is left */
+    pthread_cond_t ended; /* no task is left, in one of the two counters */
     pthread_cond_t look;  /* the watcher has something to do */
 
     KrTaskList shared[KR_KINDS]; /* ready, for any worker */
 
-    /* A busy server changes `left` and `live` for each request, so that needs no lock. */
-    atomic_size_t left; /* all that have not ended, also those that `spawn` holds */
-    atomic_size_t live; /* the same without those, and without those of `spawn_os` */
+    /* A busy server changes `serving` and `live` for each request, so that needs no lock. */
+    atomic_size_t left;    /* all that have not ended, also those that `spawn` holds, but without the next ones */
+    atomic_size_t serving; /* the same for those that belong to the visitors of a server */
+    atomic_size_t live;    /* both without those that `spawn` holds, and without those of `spawn_os` */
     atomic_size_t most; /* how many may live */
     atomic_bool full;   /* somebody waits in `spawn`. Only changes with the lock. */
     size_t waiting;     /* tasks that wait there */
@@ -451,6 +453,17 @@ KR_NO_THREAD_CHECK static KrTask* kr_task_below(void) {
 #else
 KR_UNUSED static inline KrTask* kr_task_below(void) { return NULL; }
 #endif
+
+static _Thread_local bool kr_os_serves;
+KR_THREAD_DATA(bool, kr_os_serves_place, &kr_os_serves)
+
+/* Whether the task or thread that runs this code belongs to the visitors of a server. What it starts does too. So a
+ * server that stops waits for a task that a page has started, but not for one that `main` has started. */
+KR_UNUSED static bool kr_serves_here(void) {
+    KrTask* t = kr_task_here();
+    if (t == NULL) t = kr_task_below();
+    return t != NULL ? t->serves : *kr_os_serves_place();
+}
 
 #if defined(KR_CLEANS_UP)
 static _Thread_local KrCrashes kr_thread_crashes;
@@ -1199,10 +1212,15 @@ KR_UNUSED static void kr_spawn_check(void) {
     }
 }
 
-/* One of `left` has ended. */
-KR_UNUSED static void kr_tasks_ended(void) {
-    if (atomic_fetch_sub(&kr_tasks.left, 1u) != 1u) return;
-    /* Whoever waits for this looks at `left` with the lock. So with it, nobody misses the signal. */
+/* Counts one more in `serving` or in `left`. */
+KR_UNUSED static void kr_tasks_began(bool serves) {
+    atomic_fetch_add(serves ? &kr_tasks.serving : &kr_tasks.left, 1u);
+}
+
+/* One of these has ended. */
+KR_UNUSED static void kr_tasks_ended(bool serves) {
+    if (atomic_fetch_sub(serves ? &kr_tasks.serving : &kr_tasks.left, 1u) != 1u) return;
+    /* Whoever waits for this looks at the counter with the lock. So with it, nobody misses the signal. */
     kr_sys_lock(&kr_tasks.lock);
     pthread_cond_broadcast(&kr_tasks.ended);
     kr_sys_unlock(&kr_tasks.lock);
@@ -1288,6 +1306,7 @@ KR_HANDOVER static KrTaskStop kr_worker_switch(KrWorker* w, KrTask* t) {
 /* The task has ended. Nothing uses its stack any more. */
 KR_UNUSED static void kr_task_clean_up(KrWorker* w, KrTask* t) {
     kr_order_take(t);
+    const bool serves = t->serves;
 #if defined(KR_TASKS_TSAN)
     __tsan_destroy_fiber(t->fiber);
 #endif
@@ -1307,7 +1326,7 @@ KR_UNUSED static void kr_task_clean_up(KrWorker* w, KrTask* t) {
         kr_sys_unlock(&p->lock);
         kr_spawn_wake(next);
     }
-    kr_tasks_ended();
+    kr_tasks_ended(serves);
 }
 
 /* The task that was stuck has stopped, so one worker less is needed. */
@@ -2029,13 +2048,15 @@ KR_UNUSED static void* kr_watcher_run(void* unused) {
 
 /* ---- Starting tasks ---- */
 
-KR_UNUSED static KrTask* kr_task_new(KrWorker* w, void (*run)(void* args), const void* args, size_t size) {
+KR_UNUSED static KrTask* kr_task_new(KrWorker* w, bool serves, void (*run)(void* args), const void* args,
+                                     size_t size) {
     uint8_t* low = kr_stack_get(w);
     uint8_t* top = low + KR_TASK_STACK - kr_task_top(size);
     KrTask* t = (KrTask*)(void*)top;
     memset(t, 0, sizeof(*t));
     t->run = run;
     t->size = size;
+    t->serves = serves;
     t->low = low;
     t->args = size > KR_TASK_ARGS_MOST ? kr_xmalloc(size) : top + sizeof(KrTask);
     if (size > 0) memcpy(t->args, args, size);
@@ -2050,16 +2071,18 @@ KR_UNUSED static KrTask* kr_task_new(KrWorker* w, void (*run)(void* args), const
 
 /* A task that has not started has no stack. So thousands of them can wait for their turn, and need
  * little memory. And the stack that it gets is one that this thread has just used. */
-KR_UNUSED static KrTask* kr_task_fresh(KrWorker* w, void (*run)(void* args), const void* args, size_t size) {
+KR_UNUSED static KrTask* kr_task_fresh(KrWorker* w, bool serves, void (*run)(void* args), const void* args,
+                                       size_t size) {
     /* But if this is the only new one here, and this thread has a stack to spare, it gets that now. That
      * is cheaper. */
     if (w != NULL && kr_queue_is_empty(&w->ready[KR_NEW]) && kr_stack_has_spare(w)) {
-        return kr_task_new(w, run, args, size);
+        return kr_task_new(w, serves, run, args, size);
     }
     KrTask* t = (KrTask*)kr_xmalloc(sizeof(KrTask) + size);
     memset(t, 0, sizeof(*t));
     t->run = run;
     t->size = size;
+    t->serves = serves;
     t->args = t + 1;
     if (size > 0) memcpy(t->args, args, size);
     kr_order_give(t);
@@ -2067,7 +2090,7 @@ KR_UNUSED static KrTask* kr_task_fresh(KrWorker* w, void (*run)(void* args), con
 }
 
 KR_UNUSED static KrTask* kr_task_start(KrWorker* w, KrTask* t) {
-    KrTask* started = kr_task_new(w, t->run, t->args, t->size);
+    KrTask* started = kr_task_new(w, t->serves, t->run, t->args, t->size);
     kr_free(t, sizeof(KrTask) + t->size);
     return started;
 }
@@ -2079,7 +2102,8 @@ KR_UNUSED static KrTask* kr_task_start(KrWorker* w, KrTask* t) {
 KR_UNUSED static void kr_spawn(void (*run)(void* args), const void* args, size_t size) {
     KrTasks* p = &kr_tasks;
     kr_tasks_open();
-    atomic_fetch_add(&p->left, 1u);
+    const bool serves = kr_serves_here();
+    kr_tasks_began(serves);
     if (!kr_place_try()) {
         KrSpawnWait w;
         kr_wait_start(&w.wait);
@@ -2094,7 +2118,7 @@ KR_UNUSED static void kr_spawn(void (*run)(void* args), const void* args, size_t
         else kr_wait(&w.wait, KR_TIME_NEVER);
     }
     KrWorker* w = kr_worker_here(); /* not earlier, see there */
-    kr_task_ready_on(w, kr_task_fresh(w, run, args, size), KR_NEW);
+    kr_task_ready_on(w, kr_task_fresh(w, serves, run, args, size), KR_NEW);
 }
 
 /* ---- A thread of its own ----
@@ -2106,6 +2130,7 @@ KR_UNUSED static void kr_spawn(void (*run)(void* args), const void* args, size_t
 typedef struct KrOsTask {
     void (*run)(void* args);
     size_t size;
+    bool serves;
     _Alignas(16) uint8_t args[];
 } KrOsTask;
 
@@ -2114,12 +2139,14 @@ KR_THREAD_DATA(bool, kr_os_task_place, &kr_os_task)
 
 KR_UNUSED static void* kr_os_task_run(void* task) {
     KrOsTask* t = (KrOsTask*)task;
+    const bool serves = t->serves;
     *kr_os_task_place() = true;
+    *kr_os_serves_place() = serves;
     kr_stack_guard_start();
     kr_task_run(t->run, t->args);
     kr_free(t, sizeof(KrOsTask) + t->size);
     kr_stack_guard_end();
-    kr_tasks_ended();
+    kr_tasks_ended(serves);
     return NULL;
 }
 
@@ -2129,9 +2156,10 @@ KR_UNUSED static void kr_spawn_os(void (*run)(void* args), const void* args, siz
     KrOsTask* t = (KrOsTask*)kr_xmalloc(sizeof(KrOsTask) + size);
     t->run = run;
     t->size = size;
+    t->serves = kr_serves_here();
     if (size > 0) memcpy(t->args, args, size);
     kr_tasks_open();
-    atomic_fetch_add(&kr_tasks.left, 1u);
+    kr_tasks_began(t->serves);
     if (kr_thread_start(kr_os_task_run, t) != 0) kr_fatal("could not start a thread");
 }
 
@@ -2149,18 +2177,36 @@ KR_UNUSED KR_KEEPS_CALLER static void kr_tasks_limit(size_t most) {
     kr_spawn_wake(next);
 }
 
-/* Waits until every task has ended, also those of `spawn_os`. Returns false if that took
- * too long. */
-KR_UNUSED KR_KEEPS_CALLER static bool kr_tasks_wait(int64_t timeout_ms) {
+/* How many tasks have not ended, or only those that belong to the visitors of a server. `left` comes first: a task can move
+ * from there to `serving`, see `kr_task_serves`, and never back. */
+KR_UNUSED static size_t kr_tasks_left(bool only_serving) {
+    const size_t left = only_serving ? 0u : atomic_load(&kr_tasks.left);
+    return left + atomic_load(&kr_tasks.serving);
+}
+
+/* Waits until every task has ended, also those of `spawn_os`. With `only_serving`, only for those that belong to the
+ * visitors of a server. Returns false if that took too long. */
+KR_UNUSED KR_KEEPS_CALLER static bool kr_tasks_wait_for(bool only_serving, int64_t timeout_ms) {
     if (kr_task_here() != NULL || kr_task_below() != NULL || *kr_os_task_place()) {
         kr_panic("a task cannot wait until every task has ended");
     }
     int64_t limit = kr_time_limit(timeout_ms);
     kr_tasks_lock();
-    while (atomic_load(&kr_tasks.left) > 0 && kr_cond_wait(&kr_tasks.ended, &kr_tasks.lock, limit)) {}
-    bool all = atomic_load(&kr_tasks.left) == 0;
+    while (kr_tasks_left(only_serving) > 0 && kr_cond_wait(&kr_tasks.ended, &kr_tasks.lock, limit)) {}
+    bool all = kr_tasks_left(only_serving) == 0;
     kr_sys_unlock(&kr_tasks.lock);
     return all;
+}
+
+KR_UNUSED KR_KEEPS_CALLER static bool kr_tasks_wait(int64_t timeout_ms) { return kr_tasks_wait_for(false, timeout_ms); }
+
+/* From now on, this task belongs to the visitors of a server. */
+KR_UNUSED static void kr_task_serves(void) {
+    KrTask* t = kr_task_here();
+    if (t == NULL || t->serves) return;
+    t->serves = true;
+    kr_tasks_began(true);
+    kr_tasks_ended(false);
 }
 
 #endif

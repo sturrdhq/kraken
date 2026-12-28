@@ -12185,6 +12185,8 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             "std/sync::yield_now" => "    kr_task_yield();".to_string(),
             "std/sync::sleep_ms" => format!("    kr_task_sleep_ms(v{});", p(0)),
             "std/sync::wait_all" => format!("    return kr_tasks_wait(v{});", p(0)),
+            "std/sync::wait_for_visitors" => format!("    return kr_tasks_wait_for(true, v{});", p(0)),
+            "std/sync::serve_visitors" => "    kr_task_serves();".to_string(),
             "std/sync::set_task_limit" => format!("    kr_tasks_limit(v{});", p(0)),
 
             "std/sync::Channel.new" => {

@@ -3,7 +3,7 @@ import "std/net"
 import { WakeReason } from "std/net"
 import "std/os"
 import "std/sync"
-import { Mutex, Sender, Shared } from "std/sync"
+import { Mutex, Sender, Shared, serve_visitors, wait_for_visitors } from "std/sync"
 
 /// How a server treats its visitors. Start with `ServerConfig.standard()`, and change what should be different.
 /// The times are in milliseconds, and one day at most.
@@ -184,11 +184,17 @@ pub struct Server {
     }
 
     /// Answers requests until the program is asked to stop. Then it takes no new visitors, gives the others
-    /// `shutdown_timeout_ms` to finish, and returns. It fails if it can't use the port, or if this time wasn't
-    /// enough.
+    /// `shutdown_timeout_ms` to finish, and returns. A task that a page has started gets this time too, such as one that
+    /// sends a mail. It fails if it can't use the port, or if this time wasn't enough.
+    ///
+    /// It doesn't wait for a task that `main` has started, because that may never end. When `main` returns, the program
+    /// ends, also in the middle of such a task. So if one has to finish its work, such as a queue, wait for it:
+    ///
+    ///     try server.listen("127.0.0.1", 8080u16)
+    ///     if !sync.wait_all(5000) { fail str("the queue still has work to do") }
     ///
     /// With the host `127.0.0.1`, only programs on the same computer can reach it, and with an empty one,
-    /// everybody can. Call it from `main` and not from a task, because it waits for all tasks to end.
+    /// everybody can. Call it from `main` and not from a task, because it waits for other tasks to end.
     pub fn listen(self, host: &str, port: u16) fails str {
         let listener = try net.TcpListener.bind(host, port)
         try self.listen_on(listener)
@@ -342,8 +348,9 @@ fn run[A](
     let is_well = ended.receiver.recv() else false
     // Without this, it would go on, but nobody new could visit it.
     if !is_well { fail str("the part of the server that takes new visitors has crashed") }
-    if !sync.wait_all(last_ms < ENDING_MS ? ENDING_MS : last_ms) {
-        fail f"the server has stopped, but {last_ms} ms weren't enough for all visitors"
+    // A task that `main` has started, such as one that cleans up once a minute, may never end.
+    if !wait_for_visitors(last_ms < ENDING_MS ? ENDING_MS : last_ms) {
+        fail f"the server has stopped, but {last_ms} ms weren't enough for all visitors, or for a task that a page has started"
     }
 }
 
@@ -519,6 +526,8 @@ struct Taking[A] {
 
 /// Takes new visitors until the server has to stop, and then says in `ended` if all went well.
 fn take_visitors[A](taking: Taking[A], ended: Sender[bool]) {
+    // All visitors come from here.
+    serve_visitors()
     let is_well = sync.catch_panic(accept_all[A], taking)
     let _ = ended.send(is_well)
 }

@@ -409,9 +409,9 @@ fn main() fails str {
         print(out.stderr.contains("the status `SwitchingProtocols` only works with"))
         print(out.stderr.contains("`Response.take_over` needs the status `SwitchingProtocols`"))
     }
-    // The server waits for this task when it stops.
     sync.spawn3(visit, port, mine, crashes)
     try server.listen_on(listener)
+    if !sync.wait_all(5000) { fail str("the visitor goes on") }
     print("the server has ended")
 }
 
