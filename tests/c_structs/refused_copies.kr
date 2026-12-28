@@ -2,7 +2,6 @@ extern "C" from "values.h" {
     struct vec2 { x: f32, y: f32 }
     struct large { all: [u8; 100], last: i32 }
     fn two(a: large, n: i32) -> i32
-    fn first(a: *mut large, b: large) -> i32
 }
 
 fn twice[T](x: T) -> [T] { return [x, x] }
@@ -16,7 +15,6 @@ fn main() {
     let part = &mut l.last
     print(two(l, 1))
     *part = 1
-    print(first(&mut l, l))
     let mut moved = [l]
     print(two(l, 1))
     let k = large(all: [1; 100], last: 5)

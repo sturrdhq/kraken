@@ -55,7 +55,7 @@ static double everything(int a, int b, int c, int d, int e, int f, int g, vec2 h
 }
 static int two(large a, int n) { return a.last * 100 + n; }
 static int both(int n, large a) { return a.last * 100 + n; }
-static int first(large *a, large b) { return a->last + b.last; }
+static int change_and_read(large *a, large b) { a->last += 100; return a->last * 1000 + b.last; }
 static int own(large a, large b) { a.last++; return a.last * 1000 + b.last; }
 static void odd(struct answer *a) { *(unsigned char *)a = 7; }
 static int byte(struct answer a) { return *(unsigned char *)&a; }

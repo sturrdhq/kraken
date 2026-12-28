@@ -40,5 +40,5 @@ error: C doesn't know the type `pair?`
   |
 6 |     fn count(a: &pair, b: [pair; 2]) -> pair?
   |                                         ^^^^^
-  = help: only a pointer can be `none` in C
+  = help: only a pointer or a function can be `none` in C
 

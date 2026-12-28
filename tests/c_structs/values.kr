@@ -60,6 +60,7 @@ extern "C" from "values.h" {
     fn two(a: large, n: i32) -> i32
     fn both(n: i32, a: large) -> i32
     fn own(a: large, b: large) -> i32
+    fn change_and_read(a: *mut large, b: large) -> i32
     fn odd(a: *mut answer)
     fn byte(a: answer) -> i32
     fn div(a: i32, b: i32) -> div_t
@@ -184,6 +185,7 @@ fn in_order() {
     print(two(l, change(&mut l)), l.last)
     print(both(change(&mut l), l), l.last)
     print(own(l, l), l.last)
+    print(change_and_read(&mut l, l), l.last)
     let there = &mut l
     there.last = 9
     print(two(*there, 1))
