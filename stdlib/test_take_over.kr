@@ -74,6 +74,16 @@ fn keeper(app: &App, _request: &Request) -> Response {
     })
 }
 
+/// Closes it, and keeps what is left of it.
+fn closer(app: &App, _request: &Request) -> Response {
+    let kept = app.kept.clone_handle()
+    return Response.take_over("echo", |conn| {
+        let mut conn = conn
+        conn.close_now(100)
+        kept.update(|all| all.push(conn))
+    })
+}
+
 fn crasher(_app: &App, _request: &Request) -> Response {
     return Response.take_over("echo", |conn| {
         let list = [1, 2, 3]
@@ -108,6 +118,7 @@ fn new_server(config: ServerConfig, app: App) -> ServerWith[App] fails str {
     try server.post("/echo", echo)
     try server.get("/quiet", quiet)
     try server.get("/keeper", keeper)
+    try server.get("/closer", closer)
     try server.get("/crasher", crasher)
     try server.get("/newer", newer)
     try server.get("/status", only_the_status)
@@ -176,6 +187,19 @@ fn enter(port: u16, path: &str) -> Visitor fails str {
     return visitor
 }
 
+/// The same, but it waits for a place, because one can come back a moment after its visitor has left.
+fn enter_soon(port: u16, path: &str) -> Visitor fails str {
+    for _ in 0..500 {
+        let visitor = enter(port, path) else err {
+            if !err.starts_with("HTTP/1.1 503 ") { fail err }
+            sync.sleep_ms(10)
+            continue
+        }
+        return visitor
+    }
+    fail str("no place got free")
+}
+
 fn what_comes_next_belongs_to_the_function(port: u16) fails str {
     // Two requests and the first bytes of the other protocol, all at once.
     let mut visitor = try Visitor.new(port)
@@ -240,7 +264,7 @@ fn a_wrong_page_gets_500(port: u16) fails str {
     }
 }
 
-/// Returns how many can come in. It waits, because a place can come back a moment after the visitor sees the end.
+/// Returns how many can come in. It tries again if there are too few, see `enter_soon`.
 fn free_places(port: u16, wanted: usize) -> usize fails str {
     let mut found = 0usize
     for _ in 0..100 {
@@ -260,11 +284,16 @@ fn free_places(port: u16, wanted: usize) -> usize fails str {
 
 /// There are 3 places. Each one counts until the last handle of its connection is gone, also without a task.
 fn only_so_many_at_once(port: u16, app: &App) fails str {
+    let mut closed = try enter_soon(port, "/closer")
+    print((try closed.take(1)).is_empty())
     print(try free_places(port, 3))
-    let first = try enter(port, "/echo")
-    let second = try enter(port, "/keeper")
+    let first = try enter_soon(port, "/echo")
+    let second = try enter_soon(port, "/keeper")
     print(try free_places(port, 1))
-    let third = try enter(port, "/quiet")
+    let mut third = try enter_soon(port, "/quiet")
+    // It is parked again after this, and still has its place.
+    try third.send("x")
+    print(try third.take(1))
     let mut fourth = try Visitor.new(port)
     try fourth.send(&f"GET /echo HTTP/1.1\r\n{ASKS}")
     print(try fourth.response())
@@ -281,7 +310,7 @@ fn only_so_many_at_once(port: u16, app: &App) fails str {
 
 /// The server closes a silent connection after 200 ms, and each one after 5 requests. None of that counts here.
 fn the_limits_of_the_server_are_over(port: u16) fails str {
-    let mut visitors = [try enter(port, "/echo"), try enter(port, "/quiet")]
+    let mut visitors = [try enter_soon(port, "/echo"), try enter_soon(port, "/quiet")]
     for i in 0..2 {
         print(visitors[i].hears_nothing(500))
         for number in 0..10 {
@@ -297,7 +326,7 @@ fn print_if_wrong(got: &str, wanted: &str) {
 
 /// Returns what they hear when the server stops.
 fn both_hear_of_the_end(port: u16) -> str fails str {
-    let mut visitors = [try enter(port, "/echo"), try enter(port, "/quiet")]
+    let mut visitors = [try enter_soon(port, "/echo"), try enter_soon(port, "/quiet")]
     try net.stop()
     return f"{try visitors[0].take(100)}, {try visitors[1].take(100)}"
 }
@@ -314,7 +343,7 @@ fn visit_all(port: u16, app: &App) fails str {
 
 /// A crash only closes its own connection. The program ends with 1, so this is in another process.
 fn crash(port: u16) fails str {
-    let mut visitor = try enter(port, "/crasher")
+    let mut visitor = try enter_soon(port, "/crasher")
     print((try visitor.take(1)).is_empty())
     print(try free_places(port, 3))
     try net.stop()
@@ -404,8 +433,10 @@ fn main() fails str {
 //> HTTP/1.1 426 Upgrade Required | upgrade: websocket | connection: Upgrade, close > newer
 //> HTTP/1.1 500 Internal Server Error | connection: keep-alive > 500 Internal Server Error
 //> HTTP/1.1 500 Internal Server Error | connection: keep-alive > 500 Internal Server Error
+//> true
 //> 3
 //> 1
+//> x
 //> HTTP/1.1 503 Service Unavailable | connection: keep-alive > 503 Service Unavailable
 //> HTTP/1.1 200 OK | connection: keep-alive > hello
 //> true
