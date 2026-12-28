@@ -721,6 +721,8 @@ struct CGenerator<'a> {
     on_the_way: HashSet<LocalId>,
     /// The arguments in this function that C can get itself, see `structs_given_away`.
     given_away: HashSet<(BlockId, usize, LocalId)>,
+    /// The large structs of this function that go to C on x86-64 or come from there, see `structs_by_value`.
+    by_value: HashSet<LocalId>,
     /// The instruction that is written out now.
     here: (BlockId, usize),
     /// When emitting an outlined `kr_loop_` helper, jumps to this block redirect to `_kr_loop_exit`.
@@ -907,6 +909,7 @@ impl<'a> CGenerator<'a> {
             in_pieces: HashSet::new(),
             on_the_way: HashSet::new(),
             given_away: HashSet::new(),
+            by_value: HashSet::new(),
             here: (0, 0),
             active_exit_bb: None,
             active_struct_promo: None,
@@ -7073,6 +7076,45 @@ impl<'a> CGenerator<'a> {
         found
     }
 
+    /// The structs that don't fit in registers and that a C function on x86-64 gets or gives.
+    fn structs_by_value(&self, f: &IrFunction) -> HashSet<LocalId> {
+        let mut found = HashSet::new();
+        for inst in f.blocks.iter().flat_map(|block| &block.insts) {
+            if let IrInst::Call { dst, callee: IrCallee::Function(name), args, .. } = inst
+                && RESULT_BY_ADDRESS
+                && self.registry.calls_itself(name)
+            {
+                let is_large = |id: &LocalId| self.registry.is_large_in_c(&f.locals[*id].ty);
+                found.extend(args.iter().chain(dst).copied().filter(is_large));
+            }
+        }
+        found
+    }
+
+    /// The type of a local where it is declared. clang copies a large struct with `rep movsq` to the place for the
+    /// arguments, and that takes up to 30% longer if the place doesn't start at a multiple of 64. With one such variable,
+    /// clang starts that place at a multiple of 64 too. It takes up to 63 bytes of stack for each variable.
+    fn declared_type(&self, f: &IrFunction, id: LocalId) -> String {
+        let ty = self.local_c_type(f, id);
+        let is_long = || self.size_in_c(self.local_type(id)) > MOST_ANYWHERE;
+        if self.by_value.contains(&id) && is_long() { format!("_Alignas(64) {ty}") } else { ty }
+    }
+
+    fn size_in_c(&self, ty: &Type) -> usize {
+        match ty {
+            Type::Struct(name) => self.registry.c_layouts.get(name).map_or(0, |layout| layout.size),
+            _ => 0,
+        }
+    }
+
+    /// Whether `dst = place` reads an item for a C function that wants it at a multiple of 8, and the item is at one, but
+    /// clang can't know that because of its type, such as four `f32`. Without that, clang makes one more copy.
+    /// All memory of a list starts at a multiple of 16. A `&[T]` can lead to an array in a struct.
+    fn is_item_at_8(&self, dst: LocalId, place: &IrPlace) -> bool {
+        let is_in_list = matches!(place, IrPlace::Index { container_ty: Type::List(_), auto_deref_count: 0, .. });
+        is_in_list && self.by_value.contains(&dst) && self.size_in_c(self.local_type(dst)).is_multiple_of(8)
+    }
+
     /// Writes `dst = src` in pieces, if both are on the way from one call to the next.
     fn copies_in_pieces(&mut self, dst: LocalId, src: LocalId) -> bool {
         let is_variable = |id| self.on_the_way.contains(&id) && self.val_expr(id) == format!("v{id}");
@@ -7120,11 +7162,7 @@ impl<'a> CGenerator<'a> {
                 }
             }
         }
-        let size = |id: &LocalId| match &f.locals[*id].ty {
-            Type::Struct(name) => self.registry.c_layouts[name].size,
-            _ => 0,
-        };
-        found.retain(|id| !changed.contains(id) || size(id) > MOST_IN_FIELDS);
+        found.retain(|id| !changed.contains(id) || self.size_in_c(&f.locals[*id].ty) > MOST_IN_FIELDS);
         found
     }
 
@@ -7432,7 +7470,7 @@ impl<'a> CGenerator<'a> {
             writeln!(self.out, "    KR_UNUSED {ct} v{id} = *_out_v{id};").unwrap();
         }
         for &id in outline.local_vars.iter().filter(|id| !guards.in_struct.contains(id)) {
-            let ct = self.local_c_type(f, id);
+            let ct = self.declared_type(f, id);
             let start = self.start_value(id);
             writeln!(self.out, "    KR_UNUSED {ct} v{id}{start};").unwrap();
         }
@@ -7715,6 +7753,7 @@ impl<'a> CGenerator<'a> {
 
         self.on_the_way = self.structs_on_the_way(f);
         self.given_away = self.structs_given_away(f);
+        self.by_value = self.structs_by_value(f);
 
         // Eliminate dead pure drop flags across non-outlined blocks.
         let guarded = guards.iter().flat_map(Guard::flags).collect();
@@ -7918,7 +7957,7 @@ impl<'a> CGenerator<'a> {
             if loc.ty == Type::Void || loc.ty == Type::Never {
                 continue;
             }
-            let ct = self.local_c_type(f, loc.id);
+            let ct = self.declared_type(f, loc.id);
             if ct.contains('*') {
                 writeln!(self.out, "    KR_UNUSED {ct} v{} = {{0}};", loc.id).unwrap();
             } else {
@@ -8686,7 +8725,11 @@ impl<'a> CGenerator<'a> {
                 if matches!(self.local_type(*dst), Type::Array(..)) {
                     self.emit_union_seen(place);
                 }
-                let p = self.emit_place(place, false);
+                let mut p = self.emit_place(place, false);
+                if self.is_item_at_8(*dst, place) {
+                    let ty = self.c_type(self.local_type(*dst));
+                    p = format!("*({ty} const*)__builtin_assume_aligned(&{p}, 8)");
+                }
                 writeln!(self.out, "    v{dst} = {p};").unwrap();
             }
             IrInst::StorePlace { place, val } => {
@@ -9740,7 +9783,7 @@ impl<'a> CGenerator<'a> {
                 if (closure.is_some() || kept.is_some())
                     && let Some(d) = dst.filter(|d| self.declared_later.contains(d))
                 {
-                    writeln!(self.out, "    KR_UNUSED {} v{d};", self.local_c_type(f, d)).unwrap();
+                    writeln!(self.out, "    KR_UNUSED {} v{d};", self.declared_type(f, d)).unwrap();
                 }
                 // The code of the closure is read first, so that the C compiler can see where the call goes.
                 if let Some(value) = closure {
@@ -9770,7 +9813,7 @@ impl<'a> CGenerator<'a> {
                 }
                 match dst {
                     Some(d) if self.declared_later.contains(d) => {
-                        writeln!(self.out, "    KR_UNUSED {} v{d} = {call};", self.local_c_type(f, *d)).unwrap();
+                        writeln!(self.out, "    KR_UNUSED {} v{d} = {call};", self.declared_type(f, *d)).unwrap();
                     }
                     Some(d) if into.is_none() => writeln!(self.out, "    v{d} = {call};").unwrap(),
                     _ => writeln!(self.out, "    {call};").unwrap(),
@@ -13705,7 +13748,10 @@ const INTO: &str = "_into";
 const MOST_IN_FIELDS: usize = 128;
 
 /// The largest struct that is copied in pieces.
-const MOST_IN_PIECES: usize = 1024;
+const MOST_IN_PIECES: usize = if cfg!(target_os = "macos") { 1024 } else { 512 };
+
+/// The largest struct that is copied as fast from and to any place in memory.
+const MOST_ANYWHERE: usize = 256;
 
 const C_PIECES: &str = "typedef uint64_t KrPiece2x8 __attribute__((vector_size(16), aligned(1), may_alias));
 typedef uint32_t KrPiece4x4 __attribute__((vector_size(16), aligned(1), may_alias));

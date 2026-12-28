@@ -12,6 +12,8 @@ typedef union { int64_t n; double d; } any;
 typedef struct { _Alignas(16) int64_t a; int64_t b, c; } wide;
 typedef struct { long double x; } precise;
 typedef struct { int64_t all[40]; } large;
+typedef struct { float all[6]; } camera;
+typedef struct { float first; camera two[2]; } film;
 typedef enum { RED, BLUE } color;
 
 // Each of these can be called by its name.
@@ -30,6 +32,7 @@ void nothing(big b);
 big kept(void);
 big mix(const big *p, big b);
 big blend(big a, big b);
+camera shift(camera c, float by);
 
 // These only through the small function.
 #ifdef __APPLE__

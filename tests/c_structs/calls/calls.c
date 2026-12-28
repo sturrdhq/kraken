@@ -23,6 +23,10 @@ big blend(big a, big b) {
     __asm__ volatile("" : : "r"(&a), "r"(&b) : "memory");
     return all;
 }
+camera shift(camera c, float by) {
+    for (int i = 0; i < 6; i++) c.all[i] += by * i;
+    return c;
+}
 
 int64_t labelled(big b) { return b.a + 10; }
 extern inline int64_t inlined(big b);
