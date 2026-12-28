@@ -1333,6 +1333,10 @@ impl<'a> FnChecker<'a> {
     ) -> Type {
         if is_assignable(self.registry, expected, &actual.ty) {
             self.becomes_closure(expected, actual, span);
+            // A `&mut` that goes where a `&` is wanted.
+            if *expected != actual.ty && self.registry.mut_ref_inner_types(expected).is_empty() {
+                add_reading_locks(&mut actual.borrowed_vars);
+            }
             return expected.clone();
         }
         let after = ExprInfo {
@@ -1403,6 +1407,11 @@ impl<'a> FnChecker<'a> {
 
         for branch in [&mut a, &mut b] {
             self.becomes_closure(&ty, branch, span);
+        }
+        for branch in [&mut a, &mut b] {
+            if branch.ty != ty && self.registry.mut_ref_inner_types(&ty).is_empty() {
+                add_reading_locks(&mut branch.borrowed_vars);
+            }
         }
         let mut borrows = a.borrowed_vars;
         borrows.extend(b.borrowed_vars);

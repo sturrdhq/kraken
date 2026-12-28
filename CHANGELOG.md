@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Repaired
+
+- Repaired: a `&` that a function or a closure makes out of a `&mut` in a list, a map, an optional or an enum keeps the way to its data locked, also after another function has stored it. Before, a program could change the data while the `&` was still in use, and then read memory that was gone.
+
 ## 0.5.0
 
 Programs can call web services, a page can send news to its visitors bit by bit, and files can stay open for writing. Three changes break programs.

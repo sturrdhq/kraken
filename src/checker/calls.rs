@@ -1238,7 +1238,12 @@ impl<'a> FnChecker<'a> {
         if let Some(gives) = info.gives.as_ref().filter(|_| !self.registry.holds_closure(holder)) {
             let several = self.registry.keeps_several_pointers(holder);
             let of = |b: &BorrowEntry| BorrowEntry { several: b.several || several, ..b.clone() };
-            return Some((gives.depth, gives.borrows.iter().map(of).collect()));
+            let mut borrows = gives.borrows.iter().map(of).collect();
+            // The closure can give a `&mut`, and the function a `&` that it made out of that.
+            if self.leaves_of(holder).iter().any(|leaf| leaf.is_shared) {
+                add_reading_locks(&mut borrows);
+            }
+            return Some((gives.depth, borrows));
         }
         let at_path = self.registry.types_at(param_ty, path);
         let possible = |t: &Type| {
@@ -1297,6 +1302,9 @@ impl<'a> FnChecker<'a> {
         if is_beside(&direct) {
             let views: Vec<BorrowEntry> = borrows.iter().map(view).collect();
             borrows.extend(views);
+        } else if direct.iter().any(|t| self.registry.view_of(holder, t, sources)) {
+            // The same if the pointer that the function got goes through a `&mut` itself, as in `view(items[0])`.
+            add_reading_locks(&mut borrows);
         }
         for Reached { borrow, .. } in behind {
             let types = self.types_at_borrow(borrow);
@@ -1727,7 +1735,7 @@ impl<'a> FnChecker<'a> {
             })
         };
         let can_store = can_store_with(param_ty) && came_in.is_none_or(can_store_with);
-        let moved = movable.iter().zip(are_direct).enumerate().filter_map(|(from, (reached, is_direct))| {
+        let moved = |(from, (reached, is_direct)): (usize, (&Reached, &bool))| {
             let borrow = &reached.borrow;
             // A function can't keep a view of data that its parameter can still change. So a `&mut` behind the parameter
             // can only end up where a `&mut` fits.
@@ -1750,8 +1758,29 @@ impl<'a> FnChecker<'a> {
                 borrow.clone()
             };
             Some(Moved { from, entry, is_new, only_lock, points_back: OnceCell::new() })
-        });
-        moved.collect()
+        };
+        let mut all: Vec<Moved> = Vec::new();
+        for of in movable.iter().zip(are_direct).enumerate() {
+            let is_direct = *of.1.1;
+            let Some(moved) = moved(of) else { continue };
+            // A function that gets a `&mut` itself, and not behind a pointer, can make a `&` out of it and store that.
+            let reading = is_direct && self.is_lock_for_view(&moved.entry, holders);
+            let lock = BorrowEntry { mutable: false, several: false, ..moved.entry.clone() };
+            let (from, is_new) = (moved.from, moved.is_new);
+            all.extend(reading.then(|| Moved { from, entry: lock, is_new, only_lock: true, points_back: OnceCell::new() }));
+            all.push(moved);
+        }
+        all.into()
+    }
+
+    /// True if `b` is a mutable lock, and a `&` kept in data of one of the types `holders` can go through what it locks.
+    fn is_lock_for_view(&self, b: &BorrowEntry, holders: &[Type]) -> bool {
+        if !b.mutable || !b.is_way_to_other_data() {
+            return false;
+        }
+        let types = self.borrow_types(b);
+        let leaves: Vec<Leaf> = holders.iter().flat_map(|holder| self.leaves_of(holder).to_vec()).collect();
+        leaves.iter().any(|leaf| leaf.is_shared && self.goes_through(*leaf, &types))
     }
 
     /// One argument can hold several pointers, like `Reader(text: &s, words: &mut xs)`. The function

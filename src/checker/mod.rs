@@ -364,6 +364,15 @@ fn push_borrow_unique(list: &mut Vec<BorrowEntry>, entry: BorrowEntry) {
     }
 }
 
+/// Gives a `&` that goes through a `&mut` a lock of its own for each one on the way there. A lock that is mutable can also
+/// belong to a `&mut` next to it, and so it doesn't always go along when the `&` is stored somewhere else
+/// (`what_can_move`). This one does: the way to the data has to stay as it is.
+fn add_reading_locks(borrows: &mut Vec<BorrowEntry>) {
+    let locks = borrows.iter().filter(|b| b.mutable && b.is_way_to_other_data());
+    let reading: Vec<BorrowEntry> = locks.map(|b| BorrowEntry { mutable: false, several: false, ..b.clone() }).collect();
+    reading.into_iter().for_each(|b| push_borrow_unique(borrows, b));
+}
+
 /// Marks two `&mut` pointers that have the same place. They must go to separate parts of the data there,
 /// so they don't have to point at the same type: `&mut h.list` and `&mut h.text`.
 fn mark_two_pointers(a: &mut BorrowEntry, b: &mut BorrowEntry) {
