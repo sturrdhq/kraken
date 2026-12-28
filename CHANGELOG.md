@@ -40,6 +40,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 38% less, with a table of points that makes a program that signs about 33 KB larger. Verifying takes about 12% less.
 - **C functions that take or give a struct itself**: `fn div(a: i32, b: i32) -> div_t`, and `DrawCircleV(ball.at, 10.0, red)`. C gets a copy, so `ball.at` stays where it is.
 - **`c.read(p)`** in `std/c` copies what a pointer of C points to: `c.read(localtime(&now)).tm_hour`.
+- **Large programs run as fast as small ones.** From about 60 functions on, a program is compiled in several parts at the same time, and some loops took up to twice as long there as the same code in a small program. Now each part gets what it needs for its loops. A build after a small change is a bit faster too, and `--debug` is the same as before.
 - **`share()` is the new name of `clone_handle()`**, on every type of the library that has it: `sender.share()`, `count.share()` for a `Mutex`, and `trust.share()`. The old name stays valid and is the same function. `kraken lint` gives a tip, and `kraken lint --fix` changes it. If you have a trait of your own with a function called `share` for one of these types, `count.share()` now means the one of the library
 - If a task has collected the start of a line with `os.output()`, and a value crashes while `print` shows the rest of it, the line of another task no longer gets between the two.
 

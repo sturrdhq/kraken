@@ -38,6 +38,7 @@ mod objects;
 mod parallel_build;
 mod parser;
 mod parts;
+mod placement;
 mod radix_sort;
 mod reach;
 mod releases;
