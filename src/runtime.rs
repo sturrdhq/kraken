@@ -95,6 +95,16 @@ typedef unsigned __int128 kr_u128;
 #if !defined(KR_KEEPS_CALLER)
 #define KR_KEEPS_CALLER
 #endif
+/* In such a function, no call becomes a jump. It gives back the result of another one as it is, and would be missing in the
+   message of a crash. */
+#if defined(__has_attribute)
+#if __has_attribute(disable_tail_calls)
+#define KR_NO_JUMPS __attribute__((disable_tail_calls))
+#endif
+#endif
+#if !defined(KR_NO_JUMPS)
+#define KR_NO_JUMPS
+#endif
 /* These tell the compiler what is always true and what never runs, so that it can leave out a test. */
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
 #define KR_ALWAYS(c) do { if (!(c)) __builtin_unreachable(); } while (0)

@@ -19,6 +19,7 @@ mod docs;
 mod doctor;
 mod format;
 mod git;
+mod handed_on;
 mod ir;
 mod json;
 mod kept_blocks;

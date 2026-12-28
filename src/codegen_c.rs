@@ -683,6 +683,63 @@ struct LoopOutlinePlan {
     promo: Option<LoopPromoPlan>,
 }
 
+/// What the code generator knows about the function that is being written. It is made new for each function, so that
+/// nothing of the one before can stay.
+#[derive(Default)]
+struct OfFunction<'a> {
+    /// The variables of the function that is being written.
+    locals: &'a [IrLocal],
+    /// Per-function / per-loop hoisted `restrict` data-pointer and length bindings.
+    hoisted_bufs: HashMap<LocalId, HoistedBuf>,
+    /// Hoisted parameter alias locals whose copy-init instructions are skipped inside `__noalias`.
+    skipped_alias_defs: HashSet<LocalId>,
+    /// The locals that say where a loop over a map is.
+    map_loops: HashSet<LocalId>,
+    kept_branches: HashSet<BlockId>,
+    /// The blocks of memory that the function uses twice.
+    kept: Kept,
+    /// The locals of the function that start without a value in C.
+    empty_at_first: HashSet<LocalId>,
+    /// The guarded locals that are always written before they are read, in a function with many of them.
+    written_first: HashSet<LocalId>,
+    /// Whether the function that is being written has a struct `kr_own`.
+    has_struct: bool,
+    /// The calls whose result a function gives back as it is, see `handed_on_at`.
+    handed_on: HashSet<(BlockId, usize)>,
+    /// The locals of this function that are declared where they get their value.
+    declared_later: HashSet<LocalId>,
+    /// The locals of this function that hold a struct of C which is copied in pieces.
+    on_the_way: HashSet<LocalId>,
+    /// The arguments in this function that C can get itself, see `structs_given_away`.
+    given_away: HashSet<(BlockId, usize, LocalId)>,
+    /// Where a block of C starts and which instruction is its last one, see `blocks_for_results`.
+    result_blocks: HashMap<(BlockId, usize), usize>,
+    /// The large structs of this function that go to C on x86-64 or come from there, see `structs_by_value`.
+    by_value: HashSet<LocalId>,
+    /// The instruction that is written out now.
+    here: (BlockId, usize),
+    /// When emitting an outlined `kr_loop_` helper, jumps to this block redirect to `_kr_loop_exit`.
+    active_exit_bb: Option<BlockId>,
+    /// Active struct-element register promotion for the block currently being emitted.
+    active_struct_promo: Option<StructRefPromo>,
+    /// Active scalar-buffer element register promotions (`buf_local -> scalar_var`).
+    active_scalar_promos: HashMap<LocalId, String>,
+    /// Induction variable locals/aliases matching `active_scalar_promos`.
+    active_scalar_promo_idxs: HashSet<LocalId>,
+    /// Per-block folded single-use pure scalar C expressions.
+    folded_exprs: HashMap<LocalId, String>,
+    /// Function-wide folded immutable scalar `Const` expressions.
+    fn_const_exprs: HashMap<LocalId, String>,
+    /// Function-wide immutable integer constants for safe constant-divisor `div`/`rem`.
+    fn_const_ints: HashMap<LocalId, (u128, bool, IntType)>,
+    /// Per-function pure drop-flag elision decisions (`(block_id, inst_idx) -> DropAction`).
+    active_drop_actions: HashMap<(BlockId, usize), DropAction>,
+    /// Per-function locals whose address is taken (never tracked in `const_ints`).
+    addr_taken: HashSet<LocalId>,
+    /// Per-block known compile-time integer constants for safe constant-divisor `div`/`rem`.
+    const_ints: HashMap<LocalId, (u128, bool, IntType)>,
+}
+
 struct CGenerator<'a> {
     module: &'a IrModule,
     registry: &'a TypeRegistry,
@@ -723,62 +780,15 @@ struct CGenerator<'a> {
     sharded: bool,
     out: String,
 
-    /// The variables of the function that is being written.
-    locals: &'a [IrLocal],
-    /// Per-function / per-loop hoisted `restrict` data-pointer and length bindings.
-    hoisted_bufs: HashMap<LocalId, HoistedBuf>,
-    /// Hoisted parameter alias locals whose copy-init instructions are skipped inside `__noalias`.
-    skipped_alias_defs: HashSet<LocalId>,
-    /// The locals that say where a loop over a map is.
-    map_loops: HashSet<LocalId>,
-    kept_branches: HashSet<BlockId>,
-    /// The blocks of memory that the function uses twice.
-    kept: Kept,
-    /// The locals of the function that start without a value in C.
-    empty_at_first: HashSet<LocalId>,
-    /// The guarded locals that are always written before they are read, in a function with many of them.
-    written_first: HashSet<LocalId>,
-    /// Whether the function that is being written has a struct `kr_own`.
-    has_struct: bool,
-    /// The locals of this function that are declared where they get their value.
-    declared_later: HashSet<LocalId>,
+    /// What belongs to the function that is being written.
+    func: OfFunction<'a>,
     /// The structs of C that are copied in pieces on their way from one call to the next, see `emit_copies`.
     in_pieces: HashSet<&'a str>,
-    /// The locals of this function that hold such a struct.
-    on_the_way: HashSet<LocalId>,
-    /// The arguments in this function that C can get itself, see `structs_given_away`.
-    given_away: HashSet<(BlockId, usize, LocalId)>,
-    /// Where a block of C starts and which instruction is its last one, see `blocks_for_results`.
-    result_blocks: HashMap<(BlockId, usize), usize>,
-    /// The large structs of this function that go to C on x86-64 or come from there, see `structs_by_value`.
-    by_value: HashSet<LocalId>,
-    /// The instruction that is written out now.
-    here: (BlockId, usize),
-    /// When emitting an outlined `kr_loop_` helper, jumps to this block redirect to `_kr_loop_exit`.
-    active_exit_bb: Option<BlockId>,
-    /// Active struct-element register promotion for the block currently being emitted.
-    active_struct_promo: Option<StructRefPromo>,
-    /// Active scalar-buffer element register promotions (`buf_local -> scalar_var`).
-    active_scalar_promos: HashMap<LocalId, String>,
-    /// Induction variable locals/aliases matching `active_scalar_promos`.
-    active_scalar_promo_idxs: HashSet<LocalId>,
-    /// Per-block folded single-use pure scalar C expressions.
-    folded_exprs: HashMap<LocalId, String>,
-    /// Function-wide folded immutable scalar `Const` expressions.
-    fn_const_exprs: HashMap<LocalId, String>,
-    /// Function-wide immutable integer constants for safe constant-divisor `div`/`rem`.
-    fn_const_ints: HashMap<LocalId, (u128, bool, IntType)>,
-    /// Per-function pure drop-flag elision decisions (`(block_id, inst_idx) -> DropAction`).
-    active_drop_actions: HashMap<(BlockId, usize), DropAction>,
     /// Set if the program can start tasks, so that a crash closes what its task owns.
     crashes: Option<Crashes<'a>>,
     /// For each function of the program that shows a value: whether it does nothing else, see `crashes::only_shows`.
     only_show: RefCell<HashMap<String, bool>>,
     reaches_c: ReachesC<'a>,
-    /// Per-function locals whose address is taken (never tracked in `const_ints`).
-    addr_taken: HashSet<LocalId>,
-    /// Per-block known compile-time integer constants for safe constant-divisor `div`/`rem`.
-    const_ints: HashMap<LocalId, (u128, bool, IntType)>,
     /// Monotonic counters for unique `static const` literal storage arrays/structs.
     list_const_counter: usize,
     array_const_counter: usize,
@@ -927,35 +937,11 @@ impl<'a> CGenerator<'a> {
             test_mode,
             sharded: false,
             out: String::with_capacity(16 * 1024),
-            locals: &[],
-            hoisted_bufs: HashMap::new(),
-            skipped_alias_defs: HashSet::new(),
-            map_loops: HashSet::new(),
-            kept_branches: HashSet::new(),
-            kept: Kept::default(),
-            empty_at_first: HashSet::new(),
-            written_first: HashSet::new(),
-            has_struct: false,
-            declared_later: HashSet::new(),
+            func: OfFunction::default(),
             in_pieces: HashSet::new(),
-            on_the_way: HashSet::new(),
-            given_away: HashSet::new(),
-            result_blocks: HashMap::new(),
-            by_value: HashSet::new(),
-            here: (0, 0),
-            active_exit_bb: None,
-            active_struct_promo: None,
-            active_scalar_promos: HashMap::new(),
-            active_scalar_promo_idxs: HashSet::new(),
-            folded_exprs: HashMap::new(),
-            fn_const_exprs: HashMap::new(),
-            fn_const_ints: HashMap::new(),
-            active_drop_actions: HashMap::new(),
             crashes: starts_tasks.then(|| Crashes::new(module, registry, check_overflow)),
             only_show: RefCell::default(),
             reaches_c: ReachesC::new(module, registry),
-            addr_taken: HashSet::new(),
-            const_ints: HashMap::new(),
             list_const_counter: 0,
             array_const_counter: 0,
             lists: Vec::new(),
@@ -1876,7 +1862,7 @@ impl<'a> CGenerator<'a> {
 
     /// The type of `v{id}`.
     fn local_type(&self, id: LocalId) -> &'a Type {
-        &self.locals[id].ty
+        &self.func.locals[id].ty
     }
 
     /// A `&T` to `place`, which holds a `T`.
@@ -2486,13 +2472,13 @@ impl<'a> CGenerator<'a> {
     }
 
     fn start_value(&self, id: LocalId) -> &'static str {
-        if self.empty_at_first.contains(&id) { "" } else { "={0}" }
+        if self.func.empty_at_first.contains(&id) { "" } else { "={0}" }
     }
 
     /// Declares the result `id` of a function that can fail, if that isn't done at the start of the function. It starts
     /// without a value if both of its parts are written right after this.
     fn declare_result(&mut self, id: LocalId, ty: &Type, has_value: bool) {
-        if self.declared_later.contains(&id) {
+        if self.func.declared_later.contains(&id) {
             let start = if has_value { "" } else { "={0}" };
             writeln!(self.out, "    KR_UNUSED {} v{id}{start};", self.c_type(ty)).unwrap();
         }
@@ -3527,7 +3513,7 @@ impl<'a> CGenerator<'a> {
         for id in &out.in_struct {
             if given.contains(id) {
                 writeln!(out.inside, "    kr_own.v{id} = v{id};").unwrap();
-            } else if f.locals[*id].ty != Type::Bool && !self.written_first.contains(id) {
+            } else if f.locals[*id].ty != Type::Bool && !self.func.written_first.contains(id) {
                 writeln!(out.inside, "    kr_own.v{id} = ({}){{0}};", self.local_c_type(f, *id)).unwrap();
             }
         }
@@ -7200,7 +7186,7 @@ impl<'a> CGenerator<'a> {
                 self.goes_by_address(&f.locals[*arg].ty)
                     && args.iter().filter(|other| *other == arg).count() == 1
                     && !given.contains(arg)
-                    && !self.addr_taken.contains(arg)
+                    && !self.func.addr_taken.contains(arg)
             };
             if !self.registry.calls_itself(name) {
                 return Vec::new();
@@ -7244,7 +7230,7 @@ impl<'a> CGenerator<'a> {
     /// Declares what an instruction writes here, if that isn't done at the start of the function.
     fn declare_now(&mut self, f: &IrFunction, inst: &IrInst) {
         visit_inst_defs(inst, &mut |id| {
-            if self.declared_later.remove(&id) {
+            if self.func.declared_later.remove(&id) {
                 writeln!(self.out, "    KR_UNUSED {} v{id};", self.declared_type(f, id)).unwrap();
             }
         });
@@ -7276,7 +7262,7 @@ impl<'a> CGenerator<'a> {
         let is_for_one = |id: &LocalId| reads.get(id) == Some(&1) && writes.get(id) == Some(&1);
         let result = |inst: &IrInst| match inst {
             IrInst::Call { dst: Some(dst), callee: IrCallee::Function(name), .. }
-                if self.registry.gives_in_memory(name) && self.declared_later.contains(dst) && is_for_one(dst) =>
+                if self.registry.gives_in_memory(name) && self.func.declared_later.contains(dst) && is_for_one(dst) =>
             {
                 Some(*dst)
             }
@@ -7321,8 +7307,8 @@ impl<'a> CGenerator<'a> {
                             && self.registry.is_large_in_c(&f.locals[*copy].ty)
                             && is_for_one(copy)
                             && can_move(copy)
-                            && !self.addr_taken.contains(copy)
-                            && !self.skipped_alias_defs.contains(copy)
+                            && !self.func.addr_taken.contains(copy)
+                            && !self.func.skipped_alias_defs.contains(copy)
                     };
                     let Some(copy) = self::copy(&insts[at]).filter(is_argument) else { break };
                     inside.insert(copy);
@@ -7358,7 +7344,7 @@ impl<'a> CGenerator<'a> {
     fn declared_type(&self, f: &IrFunction, id: LocalId) -> String {
         let ty = self.local_c_type(f, id);
         let is_long = || self.size_in_c(self.local_type(id)) > MOST_ANYWHERE;
-        if self.by_value.contains(&id) && is_long() { format!("_Alignas(64) {ty}") } else { ty }
+        if self.func.by_value.contains(&id) && is_long() { format!("_Alignas(64) {ty}") } else { ty }
     }
 
     fn size_in_c(&self, ty: &Type) -> usize {
@@ -7373,12 +7359,12 @@ impl<'a> CGenerator<'a> {
     /// All memory of a list starts at a multiple of 16. A `&[T]` can lead to an array in a struct.
     fn is_item_at_8(&self, dst: LocalId, place: &IrPlace) -> bool {
         let is_in_list = matches!(place, IrPlace::Index { container_ty: Type::List(_), auto_deref_count: 0, .. });
-        is_in_list && self.by_value.contains(&dst) && self.size_in_c(self.local_type(dst)).is_multiple_of(8)
+        is_in_list && self.func.by_value.contains(&dst) && self.size_in_c(self.local_type(dst)).is_multiple_of(8)
     }
 
     /// Writes `dst = src` in pieces, if both are on the way from one call to the next.
     fn copies_in_pieces(&mut self, dst: LocalId, src: LocalId) -> bool {
-        let is_variable = |id| self.on_the_way.contains(&id) && self.val_expr(id) == format!("v{id}");
+        let is_variable = |id| self.func.on_the_way.contains(&id) && self.val_expr(id) == format!("v{id}");
         let Type::Struct(name) = self.local_type(dst) else { return false };
         if !is_variable(dst) || !is_variable(src) {
             return false;
@@ -7530,9 +7516,9 @@ impl<'a> CGenerator<'a> {
     }
 
     fn val_expr(&self, id: LocalId) -> String {
-        self.folded_exprs
+        self.func.folded_exprs
             .get(&id)
-            .or_else(|| self.fn_const_exprs.get(&id))
+            .or_else(|| self.func.fn_const_exprs.get(&id))
             .cloned()
             .unwrap_or_else(|| format!("v{id}"))
     }
@@ -7571,14 +7557,14 @@ impl<'a> CGenerator<'a> {
         next_bb: Option<BlockId>,
     ) {
         if let Some(p) = promo {
-            self.active_struct_promo = p.struct_ref.clone();
-            self.active_scalar_promos.clear();
+            self.func.active_struct_promo = p.struct_ref.clone();
+            self.func.active_scalar_promos.clear();
             for sp in &p.scalar_bufs {
                 for &k in &sp.buf_keys {
-                    self.active_scalar_promos.insert(k, sp.scalar_var.clone());
+                    self.func.active_scalar_promos.insert(k, sp.scalar_var.clone());
                 }
             }
-            self.active_scalar_promo_idxs = p.idx_aliases.clone();
+            self.func.active_scalar_promo_idxs = p.idx_aliases.clone();
             if bb.id == p.body_entry {
                 for sp in &p.scalar_bufs {
                     writeln!(
@@ -7610,14 +7596,14 @@ impl<'a> CGenerator<'a> {
         }
         self.emit_block_body(f, bb, fold_plan, next_bb);
         if promo.is_some() {
-            self.active_struct_promo = None;
-            self.active_scalar_promos.clear();
-            self.active_scalar_promo_idxs.clear();
+            self.func.active_struct_promo = None;
+            self.func.active_scalar_promos.clear();
+            self.func.active_scalar_promo_idxs.clear();
         }
     }
 
     fn local_c_type(&self, f: &IrFunction, id: LocalId) -> String {
-        if self.map_loops.contains(&id) { "KrMapLoop".to_string() } else { self.c_type(&f.locals[id].ty) }
+        if self.func.map_loops.contains(&id) { "KrMapLoop".to_string() } else { self.c_type(&f.locals[id].ty) }
     }
 
     /// The name of the C function for `retain` or `sort_by` with the closure in this local, without the function around it.
@@ -7754,7 +7740,7 @@ impl<'a> CGenerator<'a> {
             self.emit_promo_var_decls(promo);
         }
 
-        let saved_hoisted = std::mem::take(&mut self.hoisted_bufs);
+        let saved_hoisted = std::mem::take(&mut self.func.hoisted_bufs);
         for fh in &outline.fn_hoists_used {
             let hb = HoistedBuf {
                 root_local: fh.root_local,
@@ -7765,9 +7751,9 @@ impl<'a> CGenerator<'a> {
                 is_mut: fh.is_mut,
                 is_str: fh.is_str,
             };
-            self.hoisted_bufs.insert(fh.root_local, hb.clone());
+            self.func.hoisted_bufs.insert(fh.root_local, hb.clone());
             for &alias in &fh.aliases {
-                self.hoisted_bufs.insert(alias, hb.clone());
+                self.func.hoisted_bufs.insert(alias, hb.clone());
             }
         }
         for h in &lh.entries {
@@ -7780,12 +7766,12 @@ impl<'a> CGenerator<'a> {
                 is_mut: h.is_mut,
                 is_str: h.is_str,
             };
-            self.hoisted_bufs.insert(h.root_local, hb.clone());
+            self.func.hoisted_bufs.insert(h.root_local, hb.clone());
             for &alias in &h.aliases {
-                self.hoisted_bufs.insert(alias, hb.clone());
+                self.func.hoisted_bufs.insert(alias, hb.clone());
             }
         }
-        self.active_exit_bb = Some(outline.exit_bb);
+        self.func.active_exit_bb = Some(outline.exit_bb);
 
         let helper_bbs: Vec<BlockId> = lh
             .region
@@ -7837,14 +7823,21 @@ impl<'a> CGenerator<'a> {
         }
         writeln!(self.out, "}}\n{}", guards.after()).unwrap();
 
-        self.active_exit_bb = None;
-        self.hoisted_bufs = saved_hoisted;
+        self.func.active_exit_bb = None;
+        self.func.hoisted_bufs = saved_hoisted;
     }
 
     /// Writes a function, and remembers which others are in its code.
     fn emit_fn(&mut self, f: &'a IrFunction) {
         let (start, before) = (self.out.len(), self.callers.len());
+        self.func = OfFunction {
+            locals: &f.locals,
+            map_loops: map_loops(f),
+            kept_branches: kept_branches(f),
+            ..OfFunction::default()
+        };
         self.emit_code_of(f);
+        self.func = OfFunction::default();
         let uses = functions_in(&self.out[start..]);
         match self.callers.get_mut(before) {
             Some(caller) => caller.uses = uses,
@@ -7853,9 +7846,6 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_code_of(&mut self, f: &'a IrFunction) {
-        self.locals = &f.locals;
-        self.map_loops = map_loops(f);
-        self.kept_branches = kept_branches(f);
         if f.is_called_by_c() {
             return self.emit_way_from_c(f);
         }
@@ -7900,7 +7890,7 @@ impl<'a> CGenerator<'a> {
 
         let may_start_empty =
             f.locals.iter().filter(|local| self.may_start_empty(&local.ty)).map(|local| local.id).collect();
-        self.empty_at_first = written_before_read(f, &targeted_bbs, &may_start_empty);
+        self.func.empty_at_first = written_before_read(f, &targeted_bbs, &may_start_empty);
 
         // Analyze function-entry hoistable `&[T]` / `&mut [T]` / `&str` parameters,
         // loop-region hoistable local buffers, and intra-block single-use expression folding.
@@ -7912,7 +7902,7 @@ impl<'a> CGenerator<'a> {
             .map(|h| (h.root_local, h))
             .collect();
         let mut hoisted_alias_ids: HashSet<LocalId> = HashSet::new();
-        self.hoisted_bufs.clear();
+        self.func.hoisted_bufs.clear();
         for h in &fn_hoists {
             let hb = HoistedBuf {
                 root_local: h.root_local,
@@ -7923,14 +7913,14 @@ impl<'a> CGenerator<'a> {
                 is_mut: h.is_mut,
                 is_str: h.is_str,
             };
-            self.hoisted_bufs.insert(h.root_local, hb.clone());
+            self.func.hoisted_bufs.insert(h.root_local, hb.clone());
             for &alias in &h.aliases {
-                self.hoisted_bufs.insert(alias, hb.clone());
+                self.func.hoisted_bufs.insert(alias, hb.clone());
                 hoisted_alias_ids.insert(alias);
             }
         }
 
-        let loop_hoists = plan_loop_region_hoists(f, &targeted_bbs, &self.hoisted_bufs, &self.reaches_c);
+        let loop_hoists = plan_loop_region_hoists(f, &targeted_bbs, &self.func.hoisted_bufs, &self.reaches_c);
         let mut region_by_preheader: HashMap<BlockId, usize> = HashMap::new();
         let mut region_body_blocks: HashSet<BlockId> = HashSet::new();
         for (idx, lh) in loop_hoists.iter().enumerate() {
@@ -7940,21 +7930,21 @@ impl<'a> CGenerator<'a> {
             }
         }
 
-        self.addr_taken = collect_fn_addr_taken(f, &targeted_bbs);
+        self.func.addr_taken = collect_fn_addr_taken(f, &targeted_bbs);
         // Something outside has a pointer to each of these.
-        self.addr_taken.extend(f.captured());
+        self.func.addr_taken.extend(f.captured());
         let fold_plan = analyze_fn_folding(
             f,
             &targeted_bbs,
             self.check_overflow,
-            &self.hoisted_bufs,
-            &self.addr_taken,
+            &self.func.hoisted_bufs,
+            &self.func.addr_taken,
         );
 
         // Populate function-wide immutable scalar `Const` folding maps before emitting
         // outlined loop helpers or the function body.
-        self.fn_const_exprs.clear();
-        self.fn_const_ints.clear();
+        self.func.fn_const_exprs.clear();
+        self.func.fn_const_ints.clear();
         for (&id, cval) in &fold_plan.fn_const_locals {
             let cexpr = self.emit_const(cval);
             let wrapped = if cexpr.starts_with('(') && cexpr.ends_with(')') {
@@ -7962,9 +7952,9 @@ impl<'a> CGenerator<'a> {
             } else {
                 format!("({cexpr})")
             };
-            self.fn_const_exprs.insert(id, wrapped);
+            self.func.fn_const_exprs.insert(id, wrapped);
         }
-        self.fn_const_ints = fold_plan.fn_const_ints.clone();
+        self.func.fn_const_ints = fold_plan.fn_const_ints.clone();
 
         // Plan `static inline` loop-region helpers so Clang lowers loop-scoped `restrict`
         // pointers into real LLVM `noalias` parameter attributes.
@@ -7977,10 +7967,10 @@ impl<'a> CGenerator<'a> {
                 ridx,
                 lh,
                 &fn_hoists,
-                &self.hoisted_bufs,
+                &self.func.hoisted_bufs,
                 &fold_plan,
                 &targeted_bbs,
-                &self.addr_taken,
+                &self.func.addr_taken,
                 self.check_overflow,
                 &self.structs_by_name,
                 self.registry,
@@ -8005,11 +7995,11 @@ impl<'a> CGenerator<'a> {
         }
 
         let guards = self.crashes.as_ref().map_or(Vec::new(), |crashes| crashes.guards(f));
-        self.declared_later = declared_later(f, &targeted_bbs, &self.structs_from_c(f));
-        self.declared_later.retain(|id| {
+        self.func.declared_later = declared_later(f, &targeted_bbs, &self.structs_from_c(f));
+        self.func.declared_later.retain(|id| {
             !param_ids.contains(id)
                 && !hoisted_alias_ids.contains(id)
-                && !self.hoisted_bufs.contains_key(id)
+                && !self.func.hoisted_bufs.contains_key(id)
                 && !guards.iter().any(|guard| guard.local == *id)
                 && !loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(id))
         });
@@ -8018,16 +8008,16 @@ impl<'a> CGenerator<'a> {
             loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(&guard.local))
         });
 
-        self.written_first = if many_to_close(&guards) || many_to_close(&loop_guards) {
+        self.func.written_first = if many_to_close(&guards) || many_to_close(&loop_guards) {
             let guarded = guards.iter().chain(&loop_guards).map(|guard| guard.local).collect();
             written_before_read(f, &targeted_bbs, &guarded)
         } else {
             HashSet::new()
         };
 
-        self.on_the_way = self.structs_on_the_way(f);
-        self.given_away = self.structs_given_away(f);
-        self.by_value = self.structs_by_value(f);
+        self.func.on_the_way = self.structs_on_the_way(f);
+        self.func.given_away = self.structs_given_away(f);
+        self.func.by_value = self.structs_by_value(f);
         let can_move = |id: &LocalId| {
             !param_ids.contains(id)
                 && !hoisted_alias_ids.contains(id)
@@ -8035,17 +8025,17 @@ impl<'a> CGenerator<'a> {
                 && !loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(id))
         };
         let (result_blocks, inside) = self.blocks_for_results(f, &fold_plan, can_move);
-        self.result_blocks = result_blocks;
-        self.declared_later.extend(inside);
+        self.func.result_blocks = result_blocks;
+        self.func.declared_later.extend(inside);
 
         // Eliminate dead pure drop flags across non-outlined blocks.
         let guarded = guards.iter().flat_map(Guard::flags).collect();
         let (drop_actions, dead_drop_flags) =
-            analyze_pure_drop_flags(f, &targeted_bbs, &param_ids, &self.addr_taken, &loop_outlines, &guarded);
-        self.active_drop_actions = drop_actions;
+            analyze_pure_drop_flags(f, &targeted_bbs, &param_ids, &self.func.addr_taken, &loop_outlines, &guarded);
+        self.func.active_drop_actions = drop_actions;
         let elsewhere = loop_hoists.iter().zip(&loop_outlines).filter(|(_, outline)| outline.is_some());
         let elsewhere = elsewhere.flat_map(|(lh, _)| lh.region.body_blocks.iter().copied().chain([lh.region.preheader])).collect();
-        self.kept = kept_blocks(f, &BlocksIn { writer: self, f, elsewhere });
+        self.func.kept = kept_blocks(f, &BlocksIn { writer: self, f, elsewhere });
 
         // Plan element register promotion for non-outlined innermost loops.
         let mut fn_loop_promos: Vec<LoopPromoPlan> = Vec::new();
@@ -8061,7 +8051,7 @@ impl<'a> CGenerator<'a> {
                 continue;
             }
             let combined_hoisted = if let Some(&lh_idx) = region_by_preheader.get(&region.preheader) {
-                let mut m = self.hoisted_bufs.clone();
+                let mut m = self.func.hoisted_bufs.clone();
                 for h in &loop_hoists[lh_idx].entries {
                     let hb = HoistedBuf {
                         root_local: h.root_local,
@@ -8079,7 +8069,7 @@ impl<'a> CGenerator<'a> {
                 }
                 m
             } else {
-                self.hoisted_bufs.clone()
+                self.func.hoisted_bufs.clone()
             };
             if let Some(promo) = analyze_loop_elem_promo(
                 f,
@@ -8087,7 +8077,7 @@ impl<'a> CGenerator<'a> {
                 ridx,
                 &targeted_bbs,
                 &combined_hoisted,
-                &self.addr_taken,
+                &self.func.addr_taken,
                 self.check_overflow,
                 &self.structs_by_name,
                 self.registry,
@@ -8101,7 +8091,7 @@ impl<'a> CGenerator<'a> {
         }
 
         // Emit outlined `static inline` loop-region helpers before the function body.
-        self.skipped_alias_defs = if fn_hoists.is_empty() {
+        self.func.skipped_alias_defs = if fn_hoists.is_empty() {
             HashSet::new()
         } else {
             hoisted_alias_ids.clone()
@@ -8120,10 +8110,10 @@ impl<'a> CGenerator<'a> {
                 continue;
             }
             for (ii, inst) in bb.insts.iter().enumerate() {
-                if self.active_drop_actions.get(&(bb.id, ii)) == Some(&DropAction::Skip) {
+                if self.func.active_drop_actions.get(&(bb.id, ii)) == Some(&DropAction::Skip) {
                     continue;
                 }
-                if self.active_drop_actions.get(&(bb.id, ii)) == Some(&DropAction::DropUnconditional)
+                if self.func.active_drop_actions.get(&(bb.id, ii)) == Some(&DropAction::DropUnconditional)
                 {
                     if let IrInst::Drop { local, .. } = inst {
                         live_locals[*local] = true;
@@ -8156,7 +8146,9 @@ impl<'a> CGenerator<'a> {
         let guards = self.guards_of(f, &guards, &given);
         self.out.push_str(&guards.before);
         let kept = self.declare_kept(&cname);
-        self.has_struct = !guards.in_struct.is_empty();
+        self.func.has_struct = !guards.in_struct.is_empty();
+        self.func.handed_on = f.blocks.iter().filter_map(|bb| self.handed_on_at(bb)).collect();
+        let all_calls = if self.func.handed_on.is_empty() { "" } else { "KR_NO_JUMPS " };
         let outside = f.captured();
 
         let use_noalias_worker = !fn_hoists.is_empty();
@@ -8196,14 +8188,14 @@ impl<'a> CGenerator<'a> {
             };
             writeln!(
                 self.out,
-                "KR_UNUSED static inline {ret_ct} {cname}__noalias({plist}) {{"
+                "{all_calls}KR_UNUSED static inline {ret_ct} {cname}__noalias({plist}) {{"
             )
             .unwrap();
             for name in &void_names {
                 writeln!(self.out, "    (void){name};").unwrap();
             }
         } else {
-            writeln!(self.out, "{} {{", self.fn_sig_string(f)).unwrap();
+            writeln!(self.out, "{all_calls}{} {{", self.fn_sig_string(f)).unwrap();
             for (id, _, _) in &f.params {
                 if !live_locals[*id] {
                     writeln!(self.out, "    (void)v{id};").unwrap();
@@ -8237,7 +8229,7 @@ impl<'a> CGenerator<'a> {
                 || dead_drop_flags.contains(&loc.id)
                 || guards.in_struct.contains(&loc.id)
                 || (use_noalias_worker && hoisted_alias_ids.contains(&loc.id))
-                || self.declared_later.contains(&loc.id)
+                || self.func.declared_later.contains(&loc.id)
             {
                 continue;
             }
@@ -8376,10 +8368,10 @@ impl<'a> CGenerator<'a> {
                             is_mut: h.is_mut,
                             is_str: h.is_str,
                         };
-                        self.hoisted_bufs.insert(h.root_local, hb.clone());
+                        self.func.hoisted_bufs.insert(h.root_local, hb.clone());
                         added_keys.push(h.root_local);
                         for &alias in &h.aliases {
-                            self.hoisted_bufs.insert(alias, hb.clone());
+                            self.func.hoisted_bufs.insert(alias, hb.clone());
                             added_keys.push(alias);
                         }
                     }
@@ -8396,7 +8388,7 @@ impl<'a> CGenerator<'a> {
                         self.emit_block_with_promo(f, &f.blocks[body_id], &fold_plan, p, body_next);
                     }
                     for key in added_keys {
-                        self.hoisted_bufs.remove(&key);
+                        self.func.hoisted_bufs.remove(&key);
                     }
                     writeln!(self.out, "    }}").unwrap();
                 }
@@ -8414,7 +8406,7 @@ impl<'a> CGenerator<'a> {
             with_outside(&body, outside, &mut self.out);
         }
         writeln!(self.out, "}}\n{}", guards.after()).unwrap();
-        self.has_struct = false;
+        self.func.has_struct = false;
 
         if use_noalias_worker {
             writeln!(self.out, "{} {{", self.fn_sig_string(f)).unwrap();
@@ -8447,19 +8439,6 @@ impl<'a> CGenerator<'a> {
             writeln!(self.out, "}}\n").unwrap();
         }
 
-        self.hoisted_bufs.clear();
-        self.skipped_alias_defs.clear();
-        self.active_exit_bb = None;
-        self.active_struct_promo = None;
-        self.active_scalar_promos.clear();
-        self.active_scalar_promo_idxs.clear();
-        self.folded_exprs.clear();
-        self.fn_const_exprs.clear();
-        self.fn_const_ints.clear();
-        self.active_drop_actions.clear();
-        self.addr_taken.clear();
-        self.const_ints.clear();
-
         let name = calls::shown_name(&f.name, |test| self.module.tests.get(test).map(|test| &test.name[..]));
         let mut checks: Vec<(Span, usize)> = self.checks.take().into_iter().collect();
         self.callers.push(Caller { c_name: cname.clone(), name, calls: self.calls.take(), uses: HashSet::new() });
@@ -8472,7 +8451,7 @@ impl<'a> CGenerator<'a> {
     /// Gives the variables for the blocks that the function keeps. If the task can crash while one of them has a block, it
     /// has a guard that frees it. The function of that guard is written here.
     fn declare_kept(&mut self, cname: &str) -> String {
-        let kept = std::mem::take(&mut self.kept);
+        let kept = std::mem::take(&mut self.func.kept);
         let mut out = String::new();
         for (slot, at_risk) in &kept.slots {
             let (name, ct) = (slot.name(), self.c_type(&kept.types[slot.ty]));
@@ -8489,25 +8468,25 @@ impl<'a> CGenerator<'a> {
             }
             writeln!(out, "    KR_UNUSED {guard}{ct}* {name} = NULL;").unwrap();
         }
-        self.kept = kept;
+        self.func.kept = kept;
         out
     }
 
     /// Frees the blocks that nothing needs from here on.
     fn free_kept(&mut self, place: (BlockId, usize)) {
-        for slot in self.kept.freed.get(&place).into_iter().flatten() {
-            let (name, ct) = (slot.name(), self.c_type(&self.kept.types[slot.ty]));
-            writeln!(self.out, "    kr_free({name}, sizeof({ct}));{}", self.kept.forget(*slot)).unwrap();
+        for slot in self.func.kept.freed.get(&place).into_iter().flatten() {
+            let (name, ct) = (slot.name(), self.c_type(&self.func.kept.types[slot.ty]));
+            writeln!(self.out, "    kr_free({name}, sizeof({ct}));{}", self.func.kept.forget(*slot)).unwrap();
         }
     }
 
     /// Moves `value` into a block, a kept one if there is one for this field, and puts the address into `dst`.
     fn put_in_block(&mut self, ty: &Type, field: usize, value: &str, dst: &str) {
         let ct = self.c_type(ty);
-        match self.kept.used.get(&self.here).and_then(|slots| slots.get(&field)) {
+        match self.func.kept.used.get(&self.func.here).and_then(|slots| slots.get(&field)) {
             Some(slot) => {
                 let name = slot.name();
-                writeln!(self.out, "    *{name} = {value}; {dst} = {name};{}", self.kept.forget(*slot)).unwrap();
+                writeln!(self.out, "    *{name} = {value}; {dst} = {name};{}", self.func.kept.forget(*slot)).unwrap();
             }
             None => writeln!(
                 self.out,
@@ -8520,7 +8499,7 @@ impl<'a> CGenerator<'a> {
     /// Moves the value in the block at `block` into `dst`, and frees the block or keeps it.
     fn take_from_block(&mut self, ty: &Type, block: &str, dst: LocalId) {
         let ct = self.c_type(ty);
-        match self.kept.taken.get(&self.here) {
+        match self.func.kept.taken.get(&self.func.here) {
             Some(slot) => {
                 let name = slot.name();
                 writeln!(self.out, "    {name} = {block}; v{dst} = *{name};").unwrap();
@@ -8553,9 +8532,9 @@ impl<'a> CGenerator<'a> {
         fold_plan: &FnFoldPlan,
         next_bb: Option<BlockId>,
     ) {
-        self.folded_exprs.clear();
-        self.const_ints.clear();
-        if self.kept_branches.contains(&bb.id) {
+        self.func.folded_exprs.clear();
+        self.func.const_ints.clear();
+        if self.func.kept_branches.contains(&bb.id) {
             writeln!(self.out, "    KR_KEEP_BRANCH;").unwrap();
         }
         let bb_foldable = fold_plan.foldable_insts.get(&bb.id);
@@ -8567,7 +8546,7 @@ impl<'a> CGenerator<'a> {
             if failing.as_ref().is_some_and(|(at, _)| *at == idx) {
                 continue;
             }
-            match self.active_drop_actions.get(&(bb.id, idx)).copied() {
+            match self.func.active_drop_actions.get(&(bb.id, idx)).copied() {
                 Some(DropAction::Skip) => continue,
                 Some(DropAction::DropUnconditional) => {
                     if let IrInst::Drop { local, .. } = inst {
@@ -8580,8 +8559,8 @@ impl<'a> CGenerator<'a> {
                 }
                 None => {}
             }
-            self.here = (bb.id, idx);
-            if let Some(&end) = self.result_blocks.get(&self.here) {
+            self.func.here = (bb.id, idx);
+            if let Some(&end) = self.func.result_blocks.get(&self.func.here) {
                 // What comes after the block needs the result of its last instruction.
                 self.declare_now(f, &bb.insts[end]);
                 self.out.push_str("    {\n");
@@ -8594,18 +8573,18 @@ impl<'a> CGenerator<'a> {
             let is_folded = bb_foldable.is_some_and(|s| s.contains(&idx));
             if is_folded {
                 if let IrInst::Const { dst, .. } = inst
-                    && self.fn_const_exprs.contains_key(dst)
+                    && self.func.fn_const_exprs.contains_key(dst)
                 {
-                    // Already folded function-wide via `self.fn_const_exprs`.
+                    // Already folded function-wide via `self.func.fn_const_exprs`.
                 } else if let Some((dst, expr)) = self.eval_foldable_inst(f, inst) {
-                    self.folded_exprs.insert(dst, format!("({expr})"));
+                    self.func.folded_exprs.insert(dst, format!("({expr})"));
                 } else {
                     self.emit_inst(f, inst);
                 }
             } else {
                 self.emit_inst(f, inst);
             }
-            update_const_ints_for_inst(inst, &self.addr_taken, &mut self.const_ints);
+            update_const_ints_for_inst(inst, &self.func.addr_taken, &mut self.func.const_ints);
             if block_end == Some(idx) {
                 self.out.push_str("    }\n");
             }
@@ -8613,17 +8592,40 @@ impl<'a> CGenerator<'a> {
         self.free_kept((bb.id, bb.insts.len()));
         match failing {
             Some((_, value)) => writeln!(self.out, "    return {value};").unwrap(),
+            None if self.func.handed_on.iter().any(|(id, _)| *id == bb.id) => {}
             None => self.emit_term(f, bb, next_bb),
         }
-        self.folded_exprs.clear();
-        self.const_ints.clear();
+        self.func.folded_exprs.clear();
+        self.func.const_ints.clear();
+    }
+
+    /// The call at the end of a block, if the function gives back its result as it is, and nothing else happens after it.
+    /// Then C can say `return f(..);`, and the result goes right to where the caller wants it. Only for results that can be
+    /// an error: clang does the same with any other value by itself.
+    fn handed_on_at(&self, bb: &IrBlock) -> Option<(BlockId, usize)> {
+        let IrTerm::Return(Some(result)) = bb.term else { return None };
+        let can_fail = matches!(self.local_type(result), Type::Fallible { .. });
+        if !can_fail || self.func.has_struct || !self.func.declared_later.contains(&result) {
+            return None;
+        }
+        let is_call = |inst: &IrInst| matches!(inst, IrInst::Call { dst: Some(dst), .. } if *dst == result);
+        let at = bb.insts.iter().rposition(is_call)?;
+        let is_plain = match &bb.insts[at] {
+            IrInst::Call { callee: IrCallee::Function(name), .. } => !self.registry.c_functions.contains(name),
+            IrInst::Call { callee: IrCallee::Closure { .. }, .. } => true,
+            _ => false,
+        };
+        let is_nothing = |i: usize| self.func.active_drop_actions.get(&(bb.id, i)) == Some(&DropAction::Skip);
+        let frees = |i: usize| self.func.kept.freed.get(&(bb.id, i)).is_some_and(|slots| !slots.is_empty());
+        let is_last = (at + 1..bb.insts.len()).all(is_nothing) && !(at + 1..=bb.insts.len()).any(frees);
+        (is_plain && is_last).then_some((bb.id, at))
     }
 
     /// If a block ends by failing: where the result is made, and the result in one piece. With a local for it, clang would
     /// check the stack at the end of the whole function, also when nothing fails.
     fn failing_return(&self, bb: &IrBlock, fold_plan: &FnFoldPlan) -> Option<(usize, String)> {
         let IrTerm::Return(Some(result)) = bb.term else { return None };
-        if !self.declared_later.contains(&result) {
+        if !self.func.declared_later.contains(&result) {
             return None;
         }
         let at = bb.insts.iter().position(|inst| matches!(inst, IrInst::MakeErr { dst, .. } if *dst == result))?;
@@ -8633,7 +8635,7 @@ impl<'a> CGenerator<'a> {
         }
         // Only closing other values can come between the two.
         let is_other = |(i, inst): (usize, &IrInst)| {
-            self.active_drop_actions.get(&(bb.id, i)) == Some(&DropAction::Skip)
+            self.func.active_drop_actions.get(&(bb.id, i)) == Some(&DropAction::Skip)
                 || matches!(inst, IrInst::Drop { local, .. } if local != err)
         };
         if !bb.insts.iter().enumerate().skip(at + 1).all(is_other) {
@@ -8734,22 +8736,22 @@ impl<'a> CGenerator<'a> {
             } => {
                 match container_ty {
                     Type::List(_) => {
-                        if *bounds_elided && self.active_scalar_promo_idxs.contains(index) {
+                        if *bounds_elided && self.func.active_scalar_promo_idxs.contains(index) {
                             let promo_key = match base.as_ref() {
                                 IrPlace::Local(lid) => self
-                                    .hoisted_bufs
+                                    .func.hoisted_bufs
                                     .get(lid)
                                     .filter(|hb| {
                                         !hb.is_str
                                             && ((hb.is_ref && *auto_deref_count == 1)
                                                 || (!hb.is_ref && *auto_deref_count == 0))
                                     })
-                                    .and_then(|_| self.active_scalar_promos.get(lid)),
+                                    .and_then(|_| self.func.active_scalar_promos.get(lid)),
                                 IrPlace::Deref(lid) => self
-                                    .hoisted_bufs
+                                    .func.hoisted_bufs
                                     .get(lid)
                                     .filter(|hb| !hb.is_str && hb.is_ref && *auto_deref_count == 0)
-                                    .and_then(|_| self.active_scalar_promos.get(lid)),
+                                    .and_then(|_| self.func.active_scalar_promos.get(lid)),
                                 _ => None,
                             };
                             if let Some(svar) = promo_key {
@@ -8758,13 +8760,13 @@ impl<'a> CGenerator<'a> {
                         }
                         let idx_expr = self.position(*index, *bounds_elided);
                         let hoisted = match base.as_ref() {
-                            IrPlace::Local(lid) => self.hoisted_bufs.get(lid).filter(|hb| {
+                            IrPlace::Local(lid) => self.func.hoisted_bufs.get(lid).filter(|hb| {
                                 !hb.is_str
                                     && ((hb.is_ref && *auto_deref_count == 1)
                                         || (!hb.is_ref && *auto_deref_count == 0))
                             }),
                             IrPlace::Deref(lid) => self
-                                .hoisted_bufs
+                                .func.hoisted_bufs
                                 .get(lid)
                                 .filter(|hb| !hb.is_str && hb.is_ref && *auto_deref_count == 0),
                             _ => None,
@@ -8890,8 +8892,8 @@ impl<'a> CGenerator<'a> {
         at: Span,
     ) -> String {
         let hoisted = match data {
-            IrPlace::Local(id) => self.hoisted_bufs.get(id).filter(|hb| !hb.is_str && hb.is_ref == auto_deref),
-            IrPlace::Deref(id) => self.hoisted_bufs.get(id).filter(|hb| !hb.is_str && hb.is_ref && !auto_deref),
+            IrPlace::Local(id) => self.func.hoisted_bufs.get(id).filter(|hb| !hb.is_str && hb.is_ref == auto_deref),
+            IrPlace::Deref(id) => self.func.hoisted_bufs.get(id).filter(|hb| !hb.is_str && hb.is_ref && !auto_deref),
             _ => None,
         };
         let (of, start, len) = if let Some(hb) = hoisted {
@@ -8988,12 +8990,12 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    {{\n        static const KrStrView _kr_quoted_{id} = {view};\n        v{dst} = &_kr_quoted_{id};\n    }}").unwrap();
             }
             IrInst::Const { dst, value } => {
-                let expr =
-                    if self.map_loops.contains(dst) { "(KrMapLoop){ 0, 0 }".to_string() } else { self.emit_const(value) };
+                let is_loop = self.func.map_loops.contains(dst);
+                let expr = if is_loop { "(KrMapLoop){ 0, 0 }".to_string() } else { self.emit_const(value) };
                 writeln!(self.out, "    v{dst} = {expr};").unwrap();
             }
             IrInst::CopyLocal { dst, src } => {
-                if self.skipped_alias_defs.contains(dst) {
+                if self.func.skipped_alias_defs.contains(dst) {
                     return;
                 }
                 let s = self.val_expr(*src);
@@ -9095,7 +9097,7 @@ impl<'a> CGenerator<'a> {
                 place,
                 mutable,
             } => {
-                if let Some(sr) = &self.active_struct_promo
+                if let Some(sr) = &self.func.active_struct_promo
                     && sr.elem_ref == *dst
                 {
                     writeln!(
@@ -9124,7 +9126,7 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    v{dst} = {p};").unwrap();
             }
             IrInst::LoadPlace { dst, place } => {
-                if matches!(place, IrPlace::Local(_)) && self.skipped_alias_defs.contains(dst) {
+                if matches!(place, IrPlace::Local(_)) && self.func.skipped_alias_defs.contains(dst) {
                     return;
                 }
                 if matches!(self.local_type(*dst), Type::Array(..)) {
@@ -9449,7 +9451,7 @@ impl<'a> CGenerator<'a> {
             IrInst::ListLen {
                 dst, list, is_ref, ..
             } => {
-                if let Some(hb) = self.hoisted_bufs.get(list).filter(|hb| !hb.is_str && hb.is_ref == *is_ref) {
+                if let Some(hb) = self.func.hoisted_bufs.get(list).filter(|hb| !hb.is_str && hb.is_ref == *is_ref) {
                     writeln!(self.out, "    v{dst} = {};", hb.len_name).unwrap();
                 } else {
                     let list = self.fields_of(*list, *is_ref);
@@ -9465,7 +9467,7 @@ impl<'a> CGenerator<'a> {
             } => {
                 let m = self.mangle(elem_ty);
                 let ie = self.position(*index, false);
-                if let Some(hb) = self.hoisted_bufs.get(list).filter(|hb| !hb.is_str && hb.is_ref == *is_ref) {
+                if let Some(hb) = self.func.hoisted_bufs.get(list).filter(|hb| !hb.is_str && hb.is_ref == *is_ref) {
                     writeln!(
                         self.out,
                         "    v{dst} = kr_ptr_{m}_get({}, {}, {ie});",
@@ -9520,11 +9522,11 @@ impl<'a> CGenerator<'a> {
                 let je = emit_index_to_size_t(&f.locals[*j].ty, *j);
                 let hoisted = match list {
                     IrPlace::Local(lid) => self
-                        .hoisted_bufs
+                        .func.hoisted_bufs
                         .get(lid)
                         .filter(|hb| !hb.is_str && hb.is_ref == *auto_deref),
                     IrPlace::Deref(lid) => self
-                        .hoisted_bufs
+                        .func.hoisted_bufs
                         .get(lid)
                         .filter(|hb| !hb.is_str && hb.is_ref && !*auto_deref),
                     _ => None,
@@ -9742,7 +9744,7 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    v{dst} = v{map}{acc}len;").unwrap();
             }
             IrInst::MapNext { found, pos, map } => {
-                let go = if self.map_loops.contains(pos) { "kr_map_go" } else { "kr_map_go_key" };
+                let go = if self.func.map_loops.contains(pos) { "kr_map_go" } else { "kr_map_go_key" };
                 writeln!(
                     self.out,
                     "    v{found} = {go}(v{map}->entries, sizeof(*v{map}->entries), v{map}->cap, &v{pos});"
@@ -9755,7 +9757,7 @@ impl<'a> CGenerator<'a> {
                 pos,
                 is_key,
             } => {
-                let at = if self.map_loops.contains(pos) { "kr_map_at" } else { "kr_map_key_at" };
+                let at = if self.func.map_loops.contains(pos) { "kr_map_at" } else { "kr_map_key_at" };
                 let entry = format!("v{map}->entries[{at}(v{pos})]");
                 let entry = match behind_refs(self.local_type(*map)) {
                     Type::Map(k, v) if !is_key => self.entry_val(k, v, &entry),
@@ -9809,7 +9811,7 @@ impl<'a> CGenerator<'a> {
             IrInst::StrLen {
                 dst, s, is_ref, ..
             } => {
-                if let Some(hb) = self.hoisted_bufs.get(s).filter(|hb| hb.is_str && hb.is_ref == *is_ref) {
+                if let Some(hb) = self.func.hoisted_bufs.get(s).filter(|hb| hb.is_str && hb.is_ref == *is_ref) {
                     writeln!(self.out, "    v{dst} = {};", hb.len_name).unwrap();
                 } else {
                     let acc = if *is_ref { "->" } else { "." };
@@ -9843,7 +9845,7 @@ impl<'a> CGenerator<'a> {
                 bounds_elided,
             } => {
                 let idx_expr = self.position(*index, *bounds_elided);
-                if let Some(hb) = self.hoisted_bufs.get(s).filter(|hb| hb.is_str && hb.is_ref == *is_ref) {
+                if let Some(hb) = self.func.hoisted_bufs.get(s).filter(|hb| hb.is_str && hb.is_ref == *is_ref) {
                     if *bounds_elided {
                         writeln!(
                             self.out,
@@ -10116,8 +10118,8 @@ impl<'a> CGenerator<'a> {
                     _ => None,
                 };
                 let itself = in_c.is_some_and(|sig| self.registry.calls_itself(&sig.name));
-                let (block, at_inst) = self.here;
-                let is_given = |arg: &LocalId| self.given_away.contains(&(block, at_inst, *arg));
+                let (block, at_inst) = self.func.here;
+                let is_given = |arg: &LocalId| self.func.given_away.contains(&(block, at_inst, *arg));
                 let in_place = itself && args.iter().any(is_given);
                 let mut copies = String::new();
                 let value = |(k, a): (usize, &LocalId)| match is_c {
@@ -10140,7 +10142,7 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str(&copies);
                 let into = dst.filter(|dst| {
                     let gives = |name| RESULT_BY_ADDRESS && self.registry.gives_in_memory(name);
-                    callee.function().is_some_and(gives) && !self.declared_later.contains(dst)
+                    callee.function().is_some_and(gives) && !self.func.declared_later.contains(dst)
                 });
                 if let Some(dst) = into {
                     parts.insert(0, format!("&v{dst}"));
@@ -10162,7 +10164,7 @@ impl<'a> CGenerator<'a> {
                     IrCallee::Text(_) | IrCallee::List { .. } => unreachable!("written out above"),
                 };
                 if (closure.is_some() || kept.is_some())
-                    && let Some(d) = dst.filter(|d| self.declared_later.contains(d))
+                    && let Some(d) = dst.filter(|d| self.func.declared_later.contains(d))
                 {
                     writeln!(self.out, "    KR_UNUSED {} v{d};", self.declared_type(f, d)).unwrap();
                 }
@@ -10193,7 +10195,11 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    KrHeld held{number} = kr_c_hold();").unwrap();
                 }
                 match dst {
-                    Some(d) if self.declared_later.contains(d) => {
+                    // clang makes one call out of two that are alike, and then a crash can't say which one it was.
+                    Some(_) if self.func.handed_on.contains(&self.func.here) => {
+                        writeln!(self.out, "    KR_NOMERGE return {call};").unwrap();
+                    }
+                    Some(d) if self.func.declared_later.contains(d) => {
                         writeln!(self.out, "    KR_UNUSED {} v{d} = {call};", self.declared_type(f, *d)).unwrap();
                     }
                     Some(d) if into.is_none() => writeln!(self.out, "    v{d} = {call};").unwrap(),
@@ -10218,7 +10224,7 @@ impl<'a> CGenerator<'a> {
                     self.emit_print_expr(&format!("v{id}"), ty, after);
                 }
             }
-            IrInst::Format { dst, parts } if parts.is_empty() && self.declared_later.contains(dst) => {
+            IrInst::Format { dst, parts } if parts.is_empty() && self.func.declared_later.contains(dst) => {
                 writeln!(self.out, "    KR_UNUSED KrStr v{dst} = {{NULL, 0, 0}};").unwrap();
             }
             IrInst::Format { dst, parts } => {
@@ -10376,9 +10382,9 @@ impl<'a> CGenerator<'a> {
                     let ct = self.c_type(lty);
                     let is_div = op == BinaryOp::Div;
                     if let Some(&(mag, neg, _)) = self
-                        .const_ints
+                        .func.const_ints
                         .get(&right)
-                        .or_else(|| self.fn_const_ints.get(&right))
+                        .or_else(|| self.func.fn_const_ints.get(&right))
                         && is_safe_const_divisor(*it, mag, neg)
                     {
                         return format!("({ct})({l} {} {r})", op.as_str());
@@ -10429,7 +10435,7 @@ impl<'a> CGenerator<'a> {
                 let ct = self.c_type(lty);
                 let Type::Int(it) = lty else { unreachable!("the checker only allows integers") };
                 let last = it.bits() - 1;
-                let known = self.const_ints.get(&right).or_else(|| self.fn_const_ints.get(&right));
+                let known = self.func.const_ints.get(&right).or_else(|| self.func.fn_const_ints.get(&right));
                 let bits = if !self.check_overflow || known.is_some_and(|&amount| is_shift_in_range(*it, amount)) {
                     format!("((unsigned){r} & {last}u)")
                 } else if last > 63 {
@@ -10927,7 +10933,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn target_label(&self, bb: BlockId) -> String {
-        if self.active_exit_bb == Some(bb) {
+        if self.func.active_exit_bb == Some(bb) {
             "_kr_loop_exit".to_string()
         } else {
             format!("bb{bb}")
@@ -10944,7 +10950,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_term(&mut self, f: &IrFunction, bb: &IrBlock, next_bb: Option<BlockId>) {
-        let is_fallthrough = |bb: BlockId| self.active_exit_bb != Some(bb) && Some(bb) == next_bb;
+        let is_fallthrough = |bb: BlockId| self.func.active_exit_bb != Some(bb) && Some(bb) == next_bb;
         match &bb.term {
             IrTerm::Jump(bb) => {
                 if !is_fallthrough(*bb) {
@@ -11072,7 +11078,7 @@ impl<'a> CGenerator<'a> {
             }
             IrTerm::Return(Some(v)) => {
                 let e = self.val_expr(*v);
-                if !self.has_struct {
+                if !self.func.has_struct {
                     writeln!(self.out, "    return {e};").unwrap();
                 } else if e == format!("v{v}") {
                     writeln!(self.out, "    kr_own.done = true; return {e};").unwrap();
@@ -11083,7 +11089,7 @@ impl<'a> CGenerator<'a> {
                 }
             }
             IrTerm::Return(None) => {
-                let done = if self.has_struct { "kr_own.done = true; " } else { "" };
+                let done = if self.func.has_struct { "kr_own.done = true; " } else { "" };
                 writeln!(self.out, "    {done}return;").unwrap();
             }
             IrTerm::Unreachable => writeln!(self.out, "    kr_fatal(\"unreachable\");").unwrap(),
@@ -14718,7 +14724,7 @@ impl Blocks for BlocksIn<'_, '_> {
     }
 
     fn is_left_out(&self, place: (BlockId, usize)) -> bool {
-        self.writer.active_drop_actions.get(&place) == Some(&DropAction::Skip)
+        self.writer.func.active_drop_actions.get(&place) == Some(&DropAction::Skip)
     }
 
     fn is_elsewhere(&self, block: BlockId) -> bool {
@@ -17753,6 +17759,51 @@ fn main() {
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(!out.status.success() && err.contains(want), "{line}: {err}");
         }
+    }
+
+    /// `return f(..);` in C writes the result right to where the caller wants it. With a variable, clang copies it.
+    #[test]
+    fn a_result_with_the_same_type_is_handed_on() {
+        let start = "struct User { id: int, name: str, tags: [str] }\nstruct Error { text: str, line: int }\n\
+                     fn read(n: int) -> User fails Error { return User(id: n, name: f\"{n}\", tags: []) }\n\
+                     fn check(n: int) fails Error { if n > 2 { fail Error(text: str(\"large\"), line: n) } }\n\
+                     fn make(n: int) -> User { return User(id: n, name: f\"{n}\", tags: []) }\n";
+        let c_of = |f: &str| {
+            let src = format!("{start}{f}\nfn main() {{}}\n");
+            let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+            let registry = checker::check(&program).unwrap_or_else(|e| panic!("{f}: {e:?}"));
+            let c = emit_c(&ir::lower(&program, &registry), &registry);
+            let at = c.rfind(" kr_fn_f(").expect("the function");
+            let start = c[..at].rfind('\n').map_or(0, |end| end + 1);
+            c[start..].split("\n}\n").next().unwrap_or("").to_string()
+        };
+        let handed_on = [
+            "fn f(n: int) -> User fails Error { return try read(n) }",
+            "fn f(n: int) -> User fails Error { let user = try read(n); return user }",
+            "fn f(n: int) -> User fails Error { let user = read(n) else err { fail err }; return user }",
+            "fn f(n: int) fails Error { try check(n) }",
+            "fn f(n: int) fails Error { if n > 1 { try check(n) } }",
+        ];
+        for f in handed_on {
+            let c = c_of(f);
+            let is_direct = c.starts_with("KR_NO_JUMPS ") && c.contains("    KR_NOMERGE return /*@1*/kr_fn_");
+            assert!(is_direct && !c.contains(".u."), "{f}:\n{c}");
+        }
+        // The list has to be closed first. But the result stays in one piece.
+        let c = c_of("fn f(n: int) -> User fails Error { let xs = [n]; return try read(xs[0]) }");
+        assert!(c.contains(" = /*@1*/kr_fn_read(") && !c.contains(".u.") && !c.contains("KR_NO_JUMPS"), "{c}");
+        // These need the value or the error itself, or can't fail at all.
+        let others = [
+            "fn f(n: int) -> User? fails Error { return try read(n) }",
+            "fn f(n: int) -> int fails Error { let user = try read(n); return user.id }",
+            "fn f(n: int) -> User fails Error { let mut user = try read(n); user.id += 1; return user }",
+            "fn f(n: int) -> User fails Error { let user = read(n) else { return try read(n + 1) }; return user }",
+        ];
+        for f in others {
+            let c = c_of(f);
+            assert!(c.contains(".u.ok"), "{f}:\n{c}");
+        }
+        assert!(!c_of("fn f(n: int) -> User { return make(n) }").contains("KR_NO_JUMPS"));
     }
 
     #[test]

@@ -889,3 +889,43 @@ kraken panic: the limit has to allow at least one task
     let calls: String = (0..70).map(|i| format!("    print(more_{i}(1))\n")).collect();
     check(&format!("{program}{many}fn more() {{\n{calls}}}\n"), &wanted);
 }
+
+/// A function that hands on the result of another one is still in the list, also where the call could be a jump. Here clang
+/// can't put one into the other.
+#[test]
+fn a_function_that_hands_on_a_result_is_in_the_list() {
+    let program = r#"struct Error { line: int, text: str }
+
+fn down(xs: &[int], n: int) -> [str] fails Error {
+    if n < 0 { fail Error(line: n, text: str("too deep")) }
+    if n == 0 { return [f"{xs[@index@n + 7]}"] }
+    return try @down@down(xs, n - 1)
+}
+
+fn check(xs: &[int], n: int) fails Error {
+    if n == 0 {
+        let list = try @list@down(xs, 1)
+        print(list)
+    } else {
+        try @check@check(xs, n - 1)
+    }
+}
+
+fn main() {
+    let xs = [1, 2, 3]
+    @main@check(&xs, 2) else err {
+        print(err.text, err.line)
+        return
+    }
+}
+"#;
+    let wanted = "kraken panic: list index out of bounds: index 7, len 3
+  --> @index@
+     in down
+     called by down at @down@
+     called by check at @list@
+     called by check at @check@ (2 times)
+     called by main at @main@
+";
+    check(program, wanted);
+}

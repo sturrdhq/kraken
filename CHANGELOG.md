@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Faster
+
+- **`return try f()`** hands on the result of `f` in one piece if both functions have the same types. Before, the value or the error was copied out of it and into a new one. Three such functions in a row take 14 cycles on a Mac instead of 80, and a recursion needs 32 bytes of stack a level instead of 272. The same goes for `let x = try f()` right before `return x`, and for `try f()` at the end of a function that gives back nothing.
+
 ## 0.5.0
 
 Programs can call web services, a page can send news to its visitors bit by bit, and files can stay open for writing. Three changes break programs.
