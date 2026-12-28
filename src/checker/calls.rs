@@ -1616,7 +1616,11 @@ impl<'a> FnChecker<'a> {
                     if let Some((depth, borrows)) = found {
                         let holders = std::slice::from_ref(&ty);
                         let before = self.vars[t.target].known_pointers();
-                        self.store_borrows_in(t, holders, depth, &borrows, true, from);
+                        // The target keeps the depth it may have. After a borrow that lives shorter than the target,
+                        // the error above was mostly given. Not if the signature allows more than the target can hold:
+                        // `xs: &mut [&u64] from t` with `t: &Thing` can only get the `&u64` of a `Thing`, and that
+                        // lives longer than the `Thing`. Then the store is safe (tests/programs/values_run.txt).
+                        self.store_borrows_in(t, holders, depth.min(max_depth), &borrows, true, from);
                         // Most stores in a loop add nothing new after its first rounds.
                         if self.vars[t.target].known_pointers() != before {
                             through.forget(t.target);
