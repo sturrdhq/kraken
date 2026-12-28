@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 
+use crate::analysis::{METHODS, On};
 use crate::diagnostics::{self, Failure, suggest_similar};
 
 mod libraries;
@@ -174,13 +175,14 @@ fn look_up<'e, 't>(entries: &'e [Entry<'t>], asked: &str) -> Result<(Vec<&'e Ent
     }
     // `[u8]` and `int?` are the pages about them.
     if name.starts_with('[') || name.ends_with('?') {
-        let page = own_type(name).and_then(|(page, _)| entries.iter().find(|entry| entry.page == *page && entry.is_page()));
-        if let Some(page) = page {
+        let page = if item_of_array(name).is_some() { Some("ref-arrays") } else { own_type(name).map(|(page, _)| *page) };
+        if let Some(page) = entries.iter().find(|entry| Some(entry.page) == page && entry.is_page()) {
             return Ok((vec![page], String::new()));
         }
     }
-    // Of `len(xs)`, only the name counts.
-    let short = name.split('(').next().unwrap_or(name).trim();
+    // Of `len(xs)`, only the name counts. In `[fn(int)].push`, the first bracket belongs to the type.
+    let after_type = if name.starts_with('[') { name.find("].").unwrap_or(0) } else { 0 };
+    let short = name[after_type..].find('(').map_or(name, |at| &name[..after_type + at]).trim();
     if short != name && !short.is_empty() {
         return look_up(entries, if is_std { asked.split('(').next().unwrap_or(asked) } else { short });
     }
@@ -206,6 +208,15 @@ fn member_of<'e, 't>(
     all: &[&'e Entry<'t>],
     is_std: bool,
 ) -> Result<(Vec<&'e Entry<'t>>, String), Option<Failure>> {
+    // A fixed array has only some of the methods of a list.
+    if let Some(item) = item_of_array(owner) {
+        let is_for_arrays = |on: On| matches!(on, On::Array | On::Items | On::Any | On::Value) || on == On::Bytes && item == "u8";
+        if METHODS.iter().any(|method| method.name == member && is_for_arrays(method.on)) {
+            return member_of(entries, if item == "u8" { "bytes" } else { "list" }, member, all, is_std);
+        }
+        let found = Failure::new("unknown-name", format!("the docs have no `{member}` for `{owner}`"));
+        return Err(Some(found.with_help("`kraken docs ref-arrays` shows what a fixed array has")));
+    }
     let everywhere = || {
         let place = EVERYWHERE.iter().find(|(name, _)| *name == member).map(|(_, place)| *place);
         place.and_then(|place| entries.iter().find(|entry| entry.is_at(place))).map(|entry| (vec![entry], String::new()))
@@ -257,6 +268,26 @@ fn member_of<'e, 't>(
     everywhere.ok_or_else(|| Some(no_member(entries, &owner, member, &starts, !all.is_empty())))
 }
 
+/// What is between the brackets of a type such as `[int]`.
+fn in_brackets(plain: &str) -> Option<&str> {
+    plain.strip_prefix('[')?.strip_suffix(']').map(str::trim)
+}
+
+/// The parts before and after a sign that is in no other brackets: not the one in `[[int; 4]]`.
+fn parts_at(text: &str, sign: char) -> Option<(&str, &str)> {
+    let mut depth = 0;
+    let at = text.find(|c| {
+        depth += i32::from("[(".contains(c)) - i32::from("])".contains(c));
+        c == sign && depth == 0
+    })?;
+    Some((text[..at].trim(), &text[at + 1..]))
+}
+
+/// The type of the items, if this is a fixed array such as `[int; 4]`.
+fn item_of_array(plain: &str) -> Option<&str> {
+    in_brackets(plain).and_then(|inside| parts_at(inside, ';')).map(|(item, _)| item)
+}
+
 /// The page and the name of a built-in type: for `list`, for a type as a program writes it, such as `[str: int]` or `u8?`,
 /// and for one from another language, such as `Vec`.
 fn own_type(plain: &str) -> Option<&'static (&'static str, &'static str)> {
@@ -264,14 +295,8 @@ fn own_type(plain: &str) -> Option<&'static (&'static str, &'static str)> {
     if plain.len() > 1 && plain.ends_with('?') {
         return known("optional");
     }
-    if let Some(inside) = plain.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
-        let mut depth = 0;
-        let is_map = inside.chars().any(|c| {
-            depth += i32::from(c == '[') - i32::from(c == ']');
-            c == ':' && depth == 0
-        });
-        let item = inside.split(';').next().unwrap_or_default().trim();
-        return known(if is_map { "map" } else if item == "u8" { "bytes" } else { "list" });
+    if let Some(inside) = in_brackets(plain) {
+        return known(if parts_at(inside, ':').is_some() { "map" } else if inside == "u8" { "bytes" } else { "list" });
     }
     let of_place = |place: &str| OWN_TYPES.iter().find(|(page, _)| place.split('#').next() == Some(&format!("{page}.html")));
     let number = || terms().find(|(name, place)| *name == plain && place.ends_with("#types")).and_then(|(_, place)| of_place(place));
@@ -316,7 +341,10 @@ fn no_member(entries: &[Entry], owner: &str, member: &str, starts: &[String], ha
     if has_others {
         help.push(format!("`kraken docs {member}` shows what has this name"));
     } else if similar.is_empty() {
-        help.push(format!("`kraken docs {owner}` shows what is there"));
+        // Without quotes, a shell would read `[u8]` as something else.
+        let is_plain = owner.chars().all(|c| c.is_alphanumeric() || "._/".contains(c));
+        let quote = if is_plain { "" } else { "'" };
+        help.push(format!("`kraken docs {quote}{owner}{quote}` shows what is there"));
     }
     Failure::new("unknown-name", format!("the docs have no `{member}` for `{owner}`")).with_help(help.join(". "))
 }
@@ -689,7 +717,6 @@ fn link(text: &str) -> Option<(&str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::{METHODS, On};
     use crate::json::Json;
 
     fn docs(asked: &str) -> String {
@@ -805,6 +832,12 @@ fn parse_int(&self) -> int?
             ("[[str: int]].len", "list.len"),
             ("[str: [int]].get", "map.get"),
             ("[int; 4].len", "list.len"),
+            ("[int; 4].push", ""),
+            ("[u8; 4].push", ""),
+            ("[int; 4].read_u16_le", ""),
+            ("[[int; 4]].push", "list.push"),
+            ("[fn(a: int) -> int].push", "list.push"),
+            ("[int].push(f([1].len()))", "list.push"),
             ("&str.split", "str.split"),
             ("i64.abs", "int.abs"),
             ("f64.sqrt", "float.sqrt"),
@@ -815,7 +848,7 @@ fn parse_int(&self) -> int?
                 _ => assert_eq!(first_lines(asked), [format!("## {first}")], "{asked}"),
             }
         }
-        for (asked, first) in [("[u8]", "# Bytes"), ("[T]", "# Lists"), ("[K: V]", "# Maps"), ("&[int]", "# Lists"), ("int?", "# Optionals"), ("&str", "## str and &str"), ("&http.Call", "## http.Call")] {
+        for (asked, first) in [("[u8]", "# Bytes"), ("[T]", "# Lists"), ("[K: V]", "# Maps"), ("[u8; 4]", "# Fixed Arrays"), ("[T; N]", "# Fixed Arrays"), ("&[int]", "# Lists"), ("int?", "# Optionals"), ("&str", "## str and &str"), ("&http.Call", "## http.Call")] {
             assert!(docs(asked).starts_with(first), "{asked}: {}", docs(asked));
         }
         for asked in ["[", "]", "?", "&", "[]", "[?", "&?", "[u8", "u8].push", "[].push", "?.x"] {
@@ -829,11 +862,12 @@ fn parse_int(&self) -> int?
         let mut count = 0;
         for method in METHODS {
             let owners: &[&str] = match method.on {
-                On::Any | On::Value => &["str", "list", "bytes", "map", "int", "float", "http.Headers"],
+                On::Any | On::Value => &["str", "list", "bytes", "map", "int", "float", "[int; 4]", "http.Headers"],
                 On::Text | On::StrType => &["str"],
-                On::List | On::Array | On::Items => &["list", "bytes"],
+                On::List => &["list", "bytes"],
+                On::Array | On::Items => &["list", "bytes", "[int; 4]", "[u8; 4]"],
                 On::TextList => &["list"],
-                On::Bytes => &["bytes"],
+                On::Bytes => &["bytes", "[u8; 4]"],
                 On::Map => &["map"],
                 On::Optional => &["optional"],
                 On::Float => &["float"],
