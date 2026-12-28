@@ -2639,7 +2639,7 @@ static Pollers pollers_now(void) {
 static int stacks_kept(void) {
     int n = 0;
     for (size_t i = 0; i < atomic_load(&kr_tasks.slots); i++) {
-        n += *(uint8_t* volatile*)&kr_workers[i].spare != NULL;
+        n += *(KrTask* volatile*)&kr_workers[i].spare != NULL;
     }
     return n;
 }

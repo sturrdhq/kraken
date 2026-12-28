@@ -11,6 +11,10 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Faster
 
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.
+- **Tasks that start other tasks and wait for them are much faster and need less memory.** A task that somebody waits for now goes before the other new ones, so a large tree of tasks no longer has thousands of them open at the same time. With 4 processors of an AMD EPYC, 20 trees of 8,191 tasks each need 235 ms of processor time instead of 1,105 and 3.8 MB instead of 15.4 (Rust with tokio: 92 ms, 4.8 MB). A sort of 3,000,000 numbers that splits its list in two, with a task for each half, needs 335 ms instead of 433 and 210 MB instead of 317 (Rust: 418 ms, 281 MB). 20,000 channels with a receiver that closes early need 113 ms instead of 371 (Rust: 171).
+  - Requests to a server that start two tasks each wait less when it is busy: with 4 processors that are busy 95 % of the time, 99 of 100 are done in 0.6 ms instead of 1.3 to 1.6 (Rust: 0.9).
+  - The order can change if a task starts others and waits for the last one first: that one now begins earlier. In Rust it does too. If a task waits for them in the order in which it started them, they still begin in that order.
+  - One case gets a little slower: 1,000 times 1,000 tiny tasks, with a wait for all of their results each time, need 759 ms instead of 741 (Rust: 579). And after many requests that use much of their stack at once, a server gives a part of the memory back a little later than before.
 
 ### Repaired
 
