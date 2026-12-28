@@ -58,6 +58,7 @@ fn two(parser: &mut Parser) -> bool {
     return first == second
 }
 ```
+- If a computer is short of memory for connections, a server of `std/http` could cut off a large answer although the visitor was reading, and `write_parts` of `std/net` could give up too early. Now it counts what has arrived at the other side. So nobody has to read 2 MB within `write_timeout_ms` any more. 500 KB are enough.
 
 ## 0.5.1
 

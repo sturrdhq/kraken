@@ -185,7 +185,7 @@ def words_of(text: str) -> list[list[str]]:
 
 
 TYPES = {"ref-text": "Text", "ref-lists": "Lists", "ref-bytes": "Bytes", "ref-maps": "Maps", "ref-optionals": "Optionals",
-         "ref-integers": "Integers", "ref-floats": "Floats"}
+         "ref-integers": "Integers", "ref-floats": "Floats", "ref-bool-and-char": "Characters"}
 
 
 def built_in_methods() -> dict[str, list[tuple[str, str, str]]]:
@@ -204,7 +204,7 @@ def built_in_methods() -> dict[str, list[tuple[str, str, str]]]:
 
 
 def methods_page(methods: dict[str, list[tuple[str, str, str]]]) -> str:
-    out = ["# Methods of Built-in Types", "", "Text, lists, bytes, maps, optionals and numbers have these methods without an import.", ""]
+    out = ["# Methods of Built-in Types", "", "Text, lists, bytes, maps, optionals, numbers and characters have these methods without an import.", ""]
     for page, kind in TYPES.items():
         out += [f"## {kind}", "", "| Method | What it does |", "| :--- | :--- |"]
         out += [f"| [`.{name}`]({place.replace('.html', '.md')}) | {cell(about)} |"

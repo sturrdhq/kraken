@@ -20,14 +20,15 @@ mod files {
 const TERMS: &str = include_str!("../scripts/docs-terms.txt");
 
 /// The pages about types that need no import, and what their methods are called here: `list.get`.
-const OWN_TYPES: [(&str, &str); 7] = [
-    ("ref-text", "str"),
+const OWN_TYPES: [(&str, &str); 8] = [
     ("ref-lists", "list"),
+    ("ref-text", "str"),
     ("ref-bytes", "bytes"),
     ("ref-maps", "map"),
     ("ref-optionals", "optional"),
     ("ref-integers", "int"),
     ("ref-floats", "float"),
+    ("ref-bool-and-char", "char"),
 ];
 
 /// Almost every type has these two, so the docs explain them only once.
@@ -205,7 +206,9 @@ fn in_a_table(entries: &[Entry], asked: &str) -> Option<String> {
         found.retain(|row| row.entry.names().any(is_owner));
     }
     let lines = found.iter().map(|row| {
-        let about: Vec<String> = row.cells.iter().map(|cell| without_links(cell).trim_end_matches('.').to_string()).collect();
+        // In a table, a `|` inside of a cell has a backslash.
+        let plain = |cell: &&str| without_links(cell).trim_end_matches('.').replace("\\|", "|");
+        let about: Vec<String> = row.cells.iter().map(plain).collect();
         format!("- In `{}`: {}\n", row.entry.address(), about.join(". "))
     });
     let lines: String = lines.collect();
@@ -283,8 +286,12 @@ fn member_of<'e, 't>(
         place.and_then(|place| entries.iter().find(|entry| entry.is_at(place))).map(|entry| (vec![entry], String::new()))
     };
     if let Some((page, own)) = own_type(owner) {
-        // A `[u8]` is a list too.
-        let owns: &[&str] = if *own == "bytes" { &["bytes", "list"] } else { &[own] };
+        // A `[u8]` is a list too, and a `u8` can be a letter.
+        let owns: &[&str] = match *own {
+            "bytes" => &["bytes", "list"],
+            "int" if owner == "u8" => &["int", "char"],
+            _ => &[own],
+        };
         let of_own = |own: &str, name: &str| entries.iter().find(|e| e.names().any(|n| *n == format!("{own}.{name}")));
         let called = |name: &str| owns.iter().find_map(|own| of_own(own, name));
         if let Some(found) = called(member) {
@@ -428,10 +435,12 @@ fn find<'e, 't>(entries: &'e [Entry<'t>], name: &str) -> Vec<&'e Entry<'t>> {
     if called.iter().any(|entry| entry.names().any(is_same)) {
         called.retain(|entry| entry.name.is_none() || entry.names().any(is_same));
     }
+    // Most people who look for `split` mean the one of a text and not the one of bytes, so the types come in this order.
+    let place_of = |page: &str| OWN_TYPES.iter().position(|(own, _)| *own == page).unwrap_or(OWN_TYPES.len());
     called.sort_by_key(|entry| match entry {
-        Entry { name: Some(_), .. } => 0,
-        _ if entry.is_page() => 1,
-        _ => 2,
+        Entry { name: Some(_), .. } => (0, place_of(entry.page)),
+        _ if entry.is_page() => (1, 0),
+        _ => (2, 0),
     });
     let is_whole = |entry: &&Entry| name.contains('.') && entry.names().any(|own| own.eq_ignore_ascii_case(name));
     let whole: Vec<&Entry> = called.iter().copied().filter(is_whole).collect();
@@ -459,7 +468,10 @@ fn similar(name: &str, known: &[&str]) -> Vec<String> {
         let has_word = || known.match_indices(['_', '-']).any(|(at, _)| known[at + 1..].starts_with(&wanted));
         if known.starts_with(&wanted) { Some(0) } else { has_word().then_some(1) }
     };
-    let mut starts: Vec<(i32, usize, &str)> = known.iter().filter_map(|name| Some((begins(name)?, name.len(), *name))).collect();
+    // `floa` means `float` and not `Float`, and only one of the two stays.
+    let place = |known: &&str| (!known.starts_with(name), known.len());
+    let mut starts: Vec<(i32, (bool, usize), &str)> =
+        known.iter().filter_map(|known| Some((begins(known)?, place(known), *known))).collect();
     starts.sort_unstable();
     let mut found: Vec<String> = Vec::new();
     for (_, _, name) in starts {
@@ -848,7 +860,7 @@ fn parse_int(&self) -> int?
         for same in ["str.parse_int", ".parse_int", "parse_int()", "PARSE_INT", "`parse_int`", "String.parse_int"] {
             assert_eq!(docs(same), found, "{same}");
         }
-        assert_eq!(first_lines("split"), ["## str.split", "## regex.Regex.split"]);
+        assert_eq!(first_lines("split"), ["## str.split", "## bytes.split", "## regex.Regex.split"]);
         assert_eq!(first_lines("std/fs.read"), ["## fs.File.read"]);
         assert_eq!(first_lines("sha512"), ["## crypto.sha512"]);
         assert_eq!(first_lines("Sha512"), ["## crypto.Sha512"]);
@@ -862,6 +874,18 @@ fn parse_int(&self) -> int?
         assert!(first_lines("from").contains(&"## char.from".to_string()));
     }
 
+    /// A `u8` has the methods of a number and of a letter.
+    #[test]
+    fn the_methods_of_a_letter() {
+        assert_eq!(first_lines("is_digit")[0], "## char.is_digit");
+        for asked in ["char.is_digit", "u8.is_digit"] {
+            assert_eq!(docs(asked), docs("is_digit"), "{asked}");
+        }
+        assert!(run(&["u16.is_digit".to_string()]).is_err());
+        assert!(docs("isalnum").contains("is_letter() || c.is_digit()"));
+        assert_eq!(first_lines("[u8].text")[0], "## bytes.text");
+    }
+
     #[test]
     fn a_name_in_a_table() {
         let one = "## handle_signals\n\n- In `http.ServerConfig`: `handle_signals: bool`. Whether the server stops cleanly after Ctrl+C, and when the system asks the program to end\n\n`kraken docs http.ServerConfig` shows everything around it.\n";
@@ -869,6 +893,8 @@ fn parse_int(&self) -> int?
             assert_eq!(docs(asked), one, "{asked}");
         }
         assert!(run(&["http.Call.handle_signals".to_string()]).is_err());
+        // In the table, this is `\|`.
+        assert!(docs("Pipe").contains("- In `csv.Delimiter`: `Pipe`. `|`\n"), "{}", docs("Pipe"));
         let error = docs("needs-newer-kraken");
         assert!(error.starts_with("## needs-newer-kraken\n\n- In `ref-compiler-errors#the-project-file`: "), "{error}");
         assert!(error.contains("Install a newer Kraken\n"), "{error}");
@@ -916,6 +942,9 @@ fn parse_int(&self) -> int?
             ("try_se", "`sync.Sender.try_send`"),
             ("read_u", "`bytes.read_u16_be`, `bytes.read_u16_le`, `bytes.read_u32_be`, `bytes.read_u32_le`, `read`"),
             ("handle_sig", "`http.ServerConfig.handle_signals`"),
+            // There is a `Float` and a `Range` too.
+            ("floa", "`float`, `floats`, `toml.Toml.as_float`, `sqlite.Stmt.bind_float`"),
+            ("rang", "`collections.BTreeMap.range`, `collections.BTreeMap.range_iter`, `range-value`, `Ranges`, `rand`"),
             ("std/htp", "`http`"),
         ] {
             assert_eq!(failure(asked), format!("error: the docs have nothing called `{asked}`\nhelp: similar names: {similar}\n"));

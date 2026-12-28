@@ -2880,6 +2880,53 @@ fn main() {
 //>    = note: without a `from`, the result of `write` can point into `out`
 //>    = help: finish using `rest` before calling `out.push`, or write `-> &str from line` if the result of `write` only comes from there
 
+=== the bytes again in the same call as a result without a from
+fn read(out: &mut [u8], line: &str) -> &str {
+    out.push(65)
+    return line.trim()
+}
+
+fn show(text: &str, bytes: &[u8]) { print(text, bytes.len()) }
+
+fn main() {
+    let mut out: [u8] = []
+    let word = read(&mut out, "four five")
+    show(word, &out)
+}
+//> error: cannot borrow `out` more than once in the same call when one borrow is `&mut`
+//>   --> main.kr:11:16
+//>    |
+//> 10 |     let word = read(&mut out, "four five")
+//>    |                --------------------------- first borrow here
+//> 11 |     show(word, &out)
+//>    |                ^^^^ second borrow here
+//>    = note: without a `from`, the result of `read` can point into `out`
+//>    = help: write `-> &str from line` if the result of `read` only comes from there
+
+=== a method after a result without a from
+fn read(out: &mut [u8], line: &str) -> &str {
+    out.push(65)
+    return line[1..]
+}
+
+fn main() {
+    let mut out: [u8] = []
+    let word = read(&mut out, "four five").trim()
+    out.push(1)
+    print(word)
+}
+//> error: cannot push into `out` while it is mutably borrowed
+//>   --> main.kr:9:5
+//>    |
+//>  8 |     let word = read(&mut out, "four five").trim()
+//>    |                ---------------------------------- mutable borrow starts here
+//>  9 |     out.push(1)
+//>    |     ^^^^^^^^^^^ modified here
+//> 10 |     print(word)
+//>    |           ---- borrow is still used here
+//>    = note: without a `from`, the result of `read` can point into `out`
+//>    = help: finish using `word` before calling `out.push`, or write `-> &str from line` if the result of `read` only comes from there
+
 === a parser with a text and a buffer of its own
 struct Parser {
     text: &str
