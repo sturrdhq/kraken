@@ -164,6 +164,9 @@ pub(crate) const CLEANS_UP: &str = "#define KR_CLEANS_UP 1
 #endif
 ";
 
+/// At the start of a program with `SHOW_HELPERS`.
+pub(crate) const SHOWS: &str = "#define KR_SHOWS 1\n";
+
 /// At the start of a program that collects output, see `runtime/writer_hooks.h`.
 pub(crate) const USES_WRITERS: &str = "#define KR_WRITERS 1\n";
 
@@ -1370,6 +1373,9 @@ impl<'a> CGenerator<'a> {
         if self.crashes.is_some() {
             self.out.push_str(CLEANS_UP);
             self.emit_called_by_c();
+        }
+        if !self.shown_types.is_empty() {
+            self.out.push_str(SHOWS);
         }
         self.out.push_str(KRAKEN_RUNTIME_H);
         if self.check_overflow {
@@ -9912,16 +9918,11 @@ impl<'a> CGenerator<'a> {
             Printed::No | Printed::Yes => "false".to_string(),
             Printed::If(local) => format!("v{local}"),
         };
-        let is_held = printed == Printed::Yes && !is_made_first;
-        let can_crash = is_held && self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in_parts(parts));
         writeln!(self.out, "    {{ KrStr* to = v{text}; const bool prints = {prints}; (void)prints;").unwrap();
         match printed {
             Printed::No => {}
             Printed::Yes => {
-                writeln!(self.out, "    kr_show_start(to);").unwrap();
-                if can_crash {
-                    writeln!(self.out, "    __attribute__((cleanup(kr_show_crashed))) bool crashes = true;").unwrap();
-                }
+                writeln!(self.out, "    KrShown shown; kr_show_start(&shown, to);").unwrap();
             }
             Printed::If(_) => writeln!(self.out, "    kr_show_room(to, prints);").unwrap(),
         }
@@ -9941,8 +9942,8 @@ impl<'a> CGenerator<'a> {
                 }
             }
         }
-        if can_crash {
-            writeln!(self.out, "    crashes = false;").unwrap();
+        if printed == Printed::Yes {
+            writeln!(self.out, "    kr_show_end(&shown);").unwrap();
         }
         writeln!(self.out, "    }}").unwrap();
     }
@@ -13152,22 +13153,44 @@ KR_UNUSED KR_NOINLINE static void kr_show_out(KrStr* to) {
     if (err != 0) kr_out_failed(err);
 }
 
-/* For the case that a function of the program crashes in the middle of the line. The next one starts on a line of its own. */
-KR_UNUSED KR_NOINLINE static void kr_show_stop(void) {
-    struct iovec part = {(char[]){'\n'}, 1};
-    if (kr_line.holds) (void)kr_line_out(&part, 1, true);
-}
-
-KR_UNUSED static inline void kr_show_crashed(const bool* crashes) {
-    if (KR_UNLIKELY(*crashes)) kr_show_stop();
-}
-
 KR_UNUSED static inline void kr_show_room(KrStr* to, bool prints) {
     if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) kr_show_out(to);
 }
 
+/* A line that a task makes, and the one that it was making when it began this one: a function that shows a value can print. */
+typedef struct KrShown {
+    KrStr* text;
+    struct KrShown* outer;
+} KrShown;
+
+/* The last one of this task, or NULL. */
+#if defined(KR_CLEANS_UP)
+KR_CRASH_LINK KrShown** kr_shown_here(void); /* in KRAKEN_SYNC_H */
+#else
+static _Thread_local KrShown* kr_shown;
+static inline KrShown** kr_shown_here(void) { return &kr_shown; }
+#endif
+
 /* A line that is printed gets this much room at once. */
-KR_UNUSED KR_NOINLINE static void kr_show_start(KrStr* to) { kr_text_reserve(to, 256u); }
+KR_UNUSED KR_NOINLINE static void kr_show_start(KrShown* shown, KrStr* to) {
+    KrShown** here = kr_shown_here();
+    *shown = (KrShown){to, *here};
+    *here = shown;
+    kr_text_reserve(to, 256u);
+}
+
+KR_UNUSED KR_NOINLINE static void kr_show_end(const KrShown* shown) { *kr_shown_here() = shown->outer; }
+
+/* The task crashes. The next line starts on a line of its own. */
+KR_COLD KR_NOINLINE static void kr_show_cut(void) {
+    KrShown** here = kr_shown_here();
+    KrShown* shown = *here;
+    *here = NULL;
+    for (; shown != NULL; shown = shown->outer) {
+        struct iovec parts[2] = {{shown->text->ptr, shown->text->len}, {(char[]){'\n'}, 1}};
+        if (shown->text->len > 0 || kr_line.holds) (void)kr_line_out(parts, 2, true);
+    }
+}
 
 /* Adds a text that is known when the program is built. A program has many of these, so its code isn't in each place. */
 KR_UNUSED KR_NOINLINE static void kr_show_text(KrStr* to, const char* text, size_t len, bool prints) {

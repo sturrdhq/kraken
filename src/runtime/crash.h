@@ -40,6 +40,7 @@ typedef struct KrCatch {
 typedef struct KrCrashes {
     KrCatch* catch; /* the last one, or NULL */
     size_t off;     /* a crash ends the program, unless this is 0 */
+    struct KrShown* shown; /* the line that it makes, see `kr_show_start` */
 } KrCrashes;
 
 static KrCrashes* kr_crashes_here(void); /* in tasks.h */
@@ -92,7 +93,7 @@ KR_NOINLINE KR_NO_THREAD_CHECK static bool kr_crash_catch(void (*run)(void* arg)
 #endif
     bool crashed = _setjmp(c.back) != 0;
     if (!crashed) {
-        *here = (KrCrashes){&c, 0};
+        *here = (KrCrashes){&c, 0, NULL};
         /* If clang knew the function, it could make it a part of this one. Then the walk would end
          * before the cleaning code of the function. */
         __asm__("" : "+r"(run));
@@ -109,6 +110,8 @@ KR_NO_THREAD_CHECK static void kr_crash_is_expected(void) { kr_crashes_here()->c
 /* A crash between these two ends the whole program. They can be nested. */
 KR_CRASH_LINK KR_NO_THREAD_CHECK void kr_crash_off(void) { kr_crashes_here()->off++; }
 KR_CRASH_LINK KR_NO_THREAD_CHECK void kr_crash_on(void) { kr_crashes_here()->off--; }
+
+KR_CRASH_LINK KR_UNUSED KR_NO_THREAD_CHECK struct KrShown** kr_shown_here(void) { return &kr_crashes_here()->shown; }
 
 /* The exit code of the program: not 0 if there was a crash, apart from the expected ones. */
 KR_CRASH_LINK KR_UNUSED int kr_exit_code(int code) { return code == 0 && atomic_load(&kr_crashed) ? 1 : code; }

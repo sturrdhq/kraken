@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Repaired
+
+- If a value crashes while `print` shows it, such as the last one of a list, everything before it is printed now, and then a line break. Before, up to 4 KB were missing, and with a short list the whole line.
+
 ## 0.4.2
 
 Repairs, two of them for security, and printing is faster and loses nothing.

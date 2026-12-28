@@ -407,6 +407,7 @@ fn build_runtime_c(uses_tasks: bool, cleans_up: bool, uses_writers: bool) -> Str
         src.push_str(codegen_c::CLEANS_UP);
         src.push_str("#define KR_CRASH_LINK extern\n");
     }
+    src.push_str(codegen_c::SHOWS);
     // Export `kr_hash_keys` with external linkage so `kr_hash_u64` stays inlineable in shards
     // while sharing the single OS-randomized hash key initialized in `runtime.o`.
     let rt_body = KRAKEN_RUNTIME_H.replacen(
@@ -1365,6 +1366,10 @@ typedef struct KrStr {
     size_t len;
     size_t cap;
 } KrStr;
+typedef struct KrShown {
+    KrStr* text;
+    struct KrShown* outer;
+} KrShown;
 
 /* `none` is the length SIZE_MAX, because an empty text has the pointer NULL. */
 typedef struct KrOpt_strview {
@@ -1470,8 +1475,8 @@ KR_CALM extern size_t kr_rt_utf8_encode(uint32_t cp, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_f32(float v, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_f64(double v, uint8_t* out);
 
-KR_CALM extern void kr_rt_show_stop(void);
-KR_CALM extern void kr_rt_show_start(KrStr* to);
+KR_CALM extern void kr_rt_show_start(KrShown* shown, KrStr* to);
+KR_CALM extern void kr_rt_show_end(const KrShown* shown);
 KR_CALM extern void kr_rt_show_quoted_char(KrStr* to, uint32_t c);
 KR_CALM extern void kr_rt_print_error(KrStrView text);
 struct iovec;
@@ -1538,7 +1543,7 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_out_is_gone kr_rt_out_is_gone
 #define KR_C_PRINTED kr_rt_c_printed()
 #define kr_show_out kr_rt_show_out
-#define kr_show_stop kr_rt_show_stop
+#define kr_show_end kr_rt_show_end
 #define kr_show_start kr_rt_show_start
 #define kr_show_text kr_rt_show_text
 #define kr_show_str kr_rt_show_str
@@ -1850,9 +1855,6 @@ KR_UNUSED static inline void kr_show_own(KrStr* to, KrStr text, bool prints) {
     kr_show_str(to, kr_str_as_view(&text), prints);
     kr_str_drop(&text);
 }
-KR_UNUSED static inline void kr_show_crashed(const bool* crashes) {
-    if (KR_UNLIKELY(*crashes)) kr_show_stop();
-}
 KR_UNUSED static inline bool kr_text_contains(KrStrView s, KrStrView needle) {
     return kr_text_find(s, needle, 0) != KR_NOT_FOUND;
 }
@@ -2040,8 +2042,8 @@ int kr_rt_out_all(int fd, struct iovec* parts, int count) { return kr_out_all(fd
 bool kr_rt_out_is_gone(int fd, int err) { return kr_out_is_gone(fd, err); }
 bool kr_rt_c_printed(void) { return KR_C_PRINTED; }
 void kr_rt_show_out(KrStr* to) { kr_show_out(to); }
-void kr_rt_show_stop(void) { kr_show_stop(); }
-void kr_rt_show_start(KrStr* to) { kr_show_start(to); }
+void kr_rt_show_start(KrShown* shown, KrStr* to) { kr_show_start(shown, to); }
+void kr_rt_show_end(const KrShown* shown) { kr_show_end(shown); }
 void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints) { kr_show_text(to, text, len, prints); }
 void kr_rt_show_str(KrStr* to, KrStrView s, bool prints) { kr_show_str(to, s, prints); }
 void kr_rt_show_quoted(KrStr* to, KrStrView s, bool prints) { kr_show_quoted(to, s, prints); }
@@ -2183,6 +2185,11 @@ mod tests {
             "kr_fmt_eight_digits",
             "kr_fmt_sixteen_digits",
             "kr_show_escape",
+            "kr_line_out",
+            "kr_out_failed",
+            "kr_show_cut",
+            "kr_shown_here",
+            "kr_crash",
         ];
         let names: HashSet<&str> = writers.iter().flat_map(|text| generated_names(text)).collect();
         // Names such as `kr_max_{ty}`: what is before the `{` and after the `}`.

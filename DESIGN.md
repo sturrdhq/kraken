@@ -610,7 +610,7 @@ fn main() {
 ```
 
 - **It counts wherever the value is shown:** in a list, a map, an optional, a field of another type, and in generic code.
-- **No text is made in between.** The parts of `return f"..."` go right into the text that `print` or `f"..."` is making. This also works behind an `if`, `when`, or a ternary. If a `string` makes its text in another way, such as with `push_str`, that text is made first and then copied. Large values are printed in pieces, so a list with a million values is never in memory as a text. If a `string` crashes in the middle of a `print`, the pieces before it are shown, but not the last up to 64 KB. A line below that size isn't shown at all.
+- **No text is made in between.** The parts of `return f"..."` go right into the text that `print` or `f"..."` is making. This also works behind an `if`, `when`, or a ternary. If a `string` makes its text in another way, such as with `push_str`, that text is made first and then copied. Large values are printed in pieces, so a list with a million values is never in memory as a text. If a `string` crashes in the middle of a `print`, everything before it is printed, and then a line break. A line below that size isn't shown at all.
 - **Every type has `string()`,** also without an `impl`: `x.string()` is the same text as `f"{x}"`. An optional doesn't, like in `f"..."`. A function `string` that a type has without an `impl` has nothing to do with `print`.
 - **`T: Debug`** is for every type. A `T` with other limits can be printed too, as every value can.
 - **Numbers, `bool`, `char`, texts, lists and maps** can't have an own `impl Debug`: `` `int` already has the trait `Debug` ``.
