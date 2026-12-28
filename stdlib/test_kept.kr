@@ -308,6 +308,17 @@ fn answer_or_none(address: &str, trust: &Trust) -> Answer? {
     return Call.get(address).trust(trust).send() else _ { return none }
 }
 
+/// The reason in the message is another one on a Mac than on Linux.
+fn is_refused(call: &Call) -> bool {
+    let _answer = call.send() else err {
+        return when err {
+            NotTrusted(_, _) { true }
+            _ { false }
+        }
+    }
+    return false
+}
+
 fn for_whom() fails str {
     let server = try Server.start(true)
     let address = f"https://localhost:{server.port}/ok"
@@ -315,7 +326,7 @@ fn for_whom() fails str {
     let call = Call.get(&address).trust(&own)
     show("own list", &call)
     show("same list", &Call.get(&address).trust(&own.clone_handle()))
-    show("the list of the system", &Call.get(&address))
+    print("the list of the system: not trusted", is_refused(&Call.get(&address)))
     show("another list", &Call.get(&address).trust(&try Trust.from_pem(CERT)))
     show("own list", &call)
     show("another name", &Call.get(&f"https://127.0.0.1:{server.port}/ok").trust(&own))
@@ -467,7 +478,7 @@ fn main() {
 //> half of it: 200 `connection 2, call 1`
 //> own list: 200 `connection 1, call 1`
 //> same list: 200 `connection 1, call 2`
-//> the list of the system: error: can't trust localhost:PORT: The certificate is not valid
+//> the list of the system: not trusted true
 //> another list: 200 `connection 3, call 1`
 //> own list: 200 `connection 1, call 3`
 //> another name: 200 `connection 4, call 1`
