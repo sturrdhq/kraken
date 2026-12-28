@@ -17,6 +17,12 @@ function that says which fields it takes the pointers from, or its `&` comes fro
 
 In place of an H there can also be two variables of their own, one for each field.
 
+Some make a second FM out of a `&mut` to the first one, use it, and then use the first one again:
+
+    let mut z = FM(..); let mut y = z.again(); y.shut(); z.shut()
+
+Or the FM comes out of a struct that has a `&mut` for both. Then the data changes through that struct, while it still has them.
+
 Each choice gives two programs:
 - wrong: like the one above. The compiler has to refuse it.
 - beside: the same, but `b` of the FM leads into another H. That is safe, so the compiler has to accept it, and it has to print the
@@ -34,6 +40,7 @@ enum Ex[T] {
     Has(v: T)
     Nil
 }
+struct So[T] { v: [T], own: [[int]] }
 '''
 # A layer: its type, its value, and the way from a pointer P to a pointer to what is in it. REF is `&` or `&mut `, and OUT leaves the function.
 LAYERS = {
@@ -54,6 +61,8 @@ STORES = {
     'map': ('[int: V]', '[:]', 'A[3] = NEW', 'A[3]'),
     'optional': ('(V)?', 'none', '*A = NEW', 'A else { return }'),
     'field': ('Sx[(V)?]', 'Sx(v: none)', 'A.v = NEW', 'A.v else { return }'),
+    # It also has data of its own, of the type that the pointer leads to.
+    'beside its own': ('So[V]', 'So(v: [], own: [[0]])', 'A.v.push(NEW)', 'A.v[0]'),
 }
 # What stores it: the functions for it, and the use of them for the FM X. BODY stores it, with the pointers PA and PB.
 TAKE = 'fn take(x: FM) { let a = x.a; let p = x.b; BODY }\n'
@@ -86,6 +95,10 @@ BY_MUT = {
                'let mut z = X; take(&mut z)'),
     'method by &mut': ('', 'let mut z = X; z.shut()'),
     'method of a trait': ('trait Out { fn shut(&mut self) }\nimpl Out for FM { fn shut(&mut self) { let a = &mut *self.a; let p = self.b; BODY } }\n', 'let mut z = X; z.shut()'),
+    'made again': ('', 'let mut z = X; let mut y = z.again(); y.shut(); z.shut()'),
+    'made again twice': ('', 'let mut z = X; for _ in 0..2 { let mut y = z.again(); y.shut(); let mut w = y.again(); w.shut(); y.shut() }; z.shut()'),
+    'made again by a function': (TAKE_MUT + 'fn again(z: &mut FM) -> FM from z { return FM(a: &mut *z.a, b: z.bMORE) }\n',
+                                 'let mut z = X; let mut y = again(&mut z); take(&mut y); take(&mut z)'),
 }
 USES.update(BY_MUT)
 # The same, but a function only finds the pointer, and the store comes after the call.
@@ -109,7 +122,7 @@ PLACES = {
     'deep pointer': ('W', 'W(h: Sx(v: &mut h0))', '&mut *hs.h.v'),
     'two variables': ('', '', ''),   # no H at all: `ha` and `hb`
 }
-NAMES = re.compile(r'\b(FM|H|W|R|Out|make|conv|take|outer|all|may|two|view|see|fill|pass|same|put|go)\b')
+NAMES = re.compile(r'\b(FM|FG|H|W|R|Out|make|conv|again|take|outer|all|may|two|view|see|fill|pass|same|put|go)\b')
 
 
 def pick(r):
@@ -124,12 +137,13 @@ def pick(r):
     c['store'] = r.choice([s for s in STORES if s != 'item' or c['kept'] == n])
     leaves = LEAVES & {*layers[c['lent']:c['kept']]}
     c['use'] = r.choice(['function', *(u for u in USES if u != 'helper' or not leaves), *([] if leaves else VIEWS)])
+    if 'again' in c['use'] and r.random() < 0.5: c['store'] = 'beside its own'
     c['third'] = r.choices(['', 'first &mut', 'last &mut', 'first &', 'last &'], [8, 1, 1, 1, 1])[0]   # a field that also leads into the H
     # The FM is made where it is used, or in a function that says which fields it takes the pointers from, or takes them from all of the H.
-    # Or a function makes a `&` out of a `&mut`, and the FM gets that.
-    c['make'] = r.choices(['here', 'variable', 'fields', 'all', 'changed'], [2, 2, 3, 1, 3])[0]
+    # Or a function makes a `&` out of a `&mut`, and the FM gets that. Or a struct with two `&mut` gives the FM back.
+    c['make'] = r.choices(['here', 'variable', 'fields', 'all', 'changed', 'looked'], [2, 2, 3, 1, 3, 2 * ('X' in {**USES, **VIEWS}[c['use']][1])])[0]
     c['place'] = r.choices(list(PLACES), [2, 4, 2, 2, 2, 2, 1, 1, 4])[0]
-    if c['place'] == 'two variables': c['third'] = ''
+    if c['place'] == 'two variables' or c['make'] == 'looked': c['third'] = ''
     return c
 
 
@@ -159,21 +173,31 @@ def program(c, kind, i):
     steps, last = way(layers[lent:kept], 'p', 's'); new = f'&(*{last})[1]' if c['one int'] else last; steps = '; '.join(steps); steps += '; ' * bool(steps)
     body = steps + put.replace('A', 'a').replace('NEW', new)
     third = c['third'].split() if c['use'] in USES and c['use'] != 'two parameters' else []; T3 = f'    c: {third[1]} ({whole})\n' if third else ''
-    in_fm = {'method': '    fn shut(self)', 'method by &mut': '    fn shut(&mut self)', 'close': '    auto fn close(self)'}.get(c['use'], '')
-    if in_fm: in_fm += f' {{ let a = &mut *self.a; let p = {"&*self.b" if lent < len(layers) and c["use"] != "method by &mut" else "self.b"}; {body} }}\n'
+    one_more = f', c: {"&mut *" * (third[1] == "&mut")}Z.c' if third else ''   # for the FM that is made out of another one, Z
+    by_mut = c['use'] in ('method by &mut', 'made again', 'made again twice')
+    in_fm = '    fn shut(&mut self)' if by_mut else {'method': '    fn shut(self)', 'close': '    auto fn close(self)'}.get(c['use'], '')
+    if in_fm: in_fm += f' {{ let a = &mut *self.a; let p = {"&*self.b" if lent < len(layers) and not by_mut else "self.b"}; {body} }}\n'
+    if by_mut and c['use'] != 'method by &mut': in_fm += f'    fn again(&mut self) -> FM from self {{ return FM(a: &mut *self.a, b: self.b{one_more.replace("Z", "self")}) }}\n'
     S = 'struct FM {\n' + T3 * (third[:1] == ['first']) + f'    a: {TA}\n    b: {TB}\n' + T3 * (third[:1] == ['last']) + in_fm + '}\n'
     S += f'struct H {{\n    a: {at}\n    b: {whole}\n' + f'    c: {whole}\n' * bool(third) + '}\n'
     if 'pointer' in c['place']: S += f'struct W {{ h: {"&mut H" if c["place"] == "pointer" else "Sx[&mut H]"} }}\n'
     text, use = ({**USES, **VIEWS}[c['use']][k].replace('STORE', put.replace('A', 'a').replace('NEW', 'k')) for k in (0, 1))
-    S += text.replace('BODY', body).replace('WAY; ', steps).replace('NEW', new).replace('TA', TA).replace('TB', TB).replace('-> V', f'-> {V}').replace('v: V', f'v: {V}').replace('[V]', f'[{V}]')
+    S += text.replace('BODY', body).replace('MORE', one_more.replace('Z', 'z')).replace('WAY; ', steps).replace('NEW', new).replace('TA', TA).replace('TB', TB).replace('-> V', f'-> {V}').replace('v: V', f'v: {V}').replace('[V]', f'[{V}]')
     # `made` are the lines that make the FM and use it, from the pointer `h` to the H, and `o` to the other one.
     # With two variables these are `ha` and `hb`, and `ob` is the other one.
     apart = c['place'] == 'two variables'; ha, hb = ('ha', 'ob' if beside else 'hb') if apart else ('h.a', 'o.b' if beside else 'h.b')
     b, own, value = f'let b = &{hb}', ', o' if beside else '', f'FM(a: &mut {ha}, b: Q{f", c: {third[1]} h.c" if third else ""})'
-    leaves = LEAVES & {*layers[:lent]}; maybe, leave = ('?', ' else { return }') if leaves else ('', ''); mut = 'mut ' * (c['make'] == 'changed')
-    if c['make'] == 'changed' or apart and c['make'] in ('fields', 'all') and 'X' in use:
+    leaves = LEAVES & {*layers[:lent]}; maybe, leave = ('?', ' else { return }') if leaves else ('', ''); mut = 'mut ' * (c['make'] in ('changed', 'looked'))
+    if c['make'] == 'looked':
+        # The data changes and the pointer is read while the struct with the two `&mut` is still there.
         there, q = way(layers[:lent], 'b', 'm', out='return none' if leaves else 'return'); there = ''.join(l + '; ' for l in there)
-        if mut:
+        S += f'struct FG {{\n    a: {TA}\n    b: &mut ({whole})\n    fn look(&mut self) -> FM{maybe} from self {{ let b = &*self.b; {there}return FM(a: &mut *self.a, b: {q}) }}\n}}\n'
+        end, q = way(layers, 'c', 'c', ref='&mut '); found, k = way(layers[kept:], 'k', 'k')
+        made = [f'let mut g = FG(a: &mut {ha}, b: &mut {hb})', f'if true {{ let x = g.look(){leave}; {use.replace("X", "x")} }}', f'let c = &mut {("hb" if apart else "h.b") if beside else "*g.b"}', *end,
+                f'*{q} = [7, 8, 9]', 'let k = ' + get.replace('A', '(*g.a)'), *found, f'print({k})']
+    elif c['make'] == 'changed' or apart and c['make'] in ('fields', 'all') and 'X' in use:
+        there, q = way(layers[:lent], 'b', 'm', out='return none' if leaves else 'return'); there = ''.join(l + '; ' for l in there)
+        if c['make'] == 'changed':
             S += f'fn conv(b: &mut ({whole})) -> ({TB}){maybe} from b {{ {there}return {q} }}\n'; value = value.replace('Q', 'q'); q = 'q'; made = [f'let q = conv(&mut {hb}){leave}']
             if 'X' in use: made.append(f'let x = {value}'); value = 'x'
             made.append(use.replace('X', value).replace('QA', f'&mut {ha}').replace('QB', q).replace('[V]', f'[{V}]'))
@@ -206,6 +230,9 @@ def program(c, kind, i):
         S += f'fn put(h: &mut H{f" from o, o: &{mut}H" if beside else ""}) {{ {"; ".join(made)} }}\n'
         lines += [f'let h1 = {to_h}', f'put(h1{f", &{mut}ot" if beside else ""})']
     # Now the data gets a new value, and then the stored pointer is read.
+    if c['make'] == 'looked':
+        S += 'fn go() {\n    ' + '\n    '.join(lines) + '\n}\n'
+        return NAMES.sub(rf'\1_{i}', S), '5' if c['one int'] else '[4, 5, 6]'
     there, q = way(layers, 'c', 'c', ref='&mut '); changed = [*there, f'*{q} = [7, 8, 9]']
     if apart: lines += ['let c = &mut hb', *changed, 'let k = ' + get.replace('A', 'ha')]
     else: lines += [f'let h2 = {to_h}', 'let c = &mut h2.b', *changed, f'let h3 = {to_h}', 'let k = ' + get.replace('A', 'h3.a')]
@@ -219,7 +246,9 @@ def is_sure(c):
     if c['use'] in VIEWS or c['use'] == 'two parameters': return True   # these say in their first line which pointer is stored
     # For the others, the FM is all that the compiler knows. It refuses more if a pointer in there could lead to an H in some other way.
     # That is also so if the `&` in there was made out of a `&mut`.
-    if c['third'] or c['make'] in ('all', 'changed') or 'pointer' in c['place']: return False
+    if c['third'] or c['make'] in ('all', 'changed', 'looked') or 'pointer' in c['place']: return False
+    # The pointer could also lead to the data that the H itself has beside its pointers.
+    if c['make'] == 'fields' and c['store'] == 'beside its own': return False
     return c['use'] in ('function', 'function value', *BY_MUT) and not (c['one int'] and c['store'] == 'map')   # an `&int` could lead to a key
 
 
