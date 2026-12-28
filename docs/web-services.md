@@ -52,7 +52,7 @@ fn ask(text: &str, key: &str) -> Reply fails CallError {
 - **`bearer`** is how most services want their key. For another header, use `.header("x-api-key", key)`.
 - **`form`** sends fields like a form on a page, and **`body`** sends any bytes.
 
-A key doesn't belong into the code. [`os.env`](std-os.md#env) reads it from an environment variable.
+A key doesn't belong in the code. [`os.env`](std-os.md#env) reads it from an environment variable.
 
 ## Put values into an address
 
