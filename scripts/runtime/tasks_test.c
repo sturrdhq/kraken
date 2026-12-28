@@ -1818,6 +1818,7 @@ static void put_back(void) {
         CHECK(wrong < BACK * BACK / 2, "those that were ready first go first");
     }
     const KrKind kinds[] = {KR_FIRST, KR_IN_TURN, KR_YIELDED};
+    for (int round = 0; round < 10; round++) three_parts(KR_NEW);
     for (int i = 0; i < 3; i++) {
         for (int round = 0; round < 10; round++) three_parts(kinds[i]);
         for (int tasks = 2; tasks <= 10; tasks++) after_each_turn(tasks, kinds[i]);

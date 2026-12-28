@@ -1597,7 +1597,8 @@ KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
     /* If too many are awake, it can have tasks left. Those that were ready before the shared ones go to the front of
      * the list, all others to its end. With long turns, a worker may have to sleep after each one. If all went to the
      * front, those at the end would never have a turn. If all went to the end, some could go round forever, because
-     * whoever wakes up takes several and does one. This way, nobody who was ready later goes before one in the list. */
+     * whoever wakes up takes several and does one. This way, if there is one worker, nobody waits for more than one
+     * turn of each other task. With several it can be a few times as many, because they may give back in any order. */
     for (int kind = 0; kind < KR_QUEUES; kind++) {
         KrTaskList mine = {NULL, NULL, 0};
         KrTaskList* to = &p->shared[kind];
