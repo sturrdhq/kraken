@@ -1378,7 +1378,18 @@ fn a_task_gives_its_result_to_the_one_who_waits() {
         // The sanitizers need more memory themselves.
         let memory = (!flags.iter().any(|flag| flag.starts_with("-fsanitize"))).then_some(&["memory"][..]);
         std::thread::scope(|s| {
-            for args in [&["each"][..], &["many", "1"], &["many", "2"], &["race", "10000"]].into_iter().chain(memory) {
+            let always = [
+                &["each"][..],
+                &["many", "1"],
+                &["many", "2"],
+                &["race", "10000"],
+                &["tree", "12"],
+                &["old"],
+                &["requests"],
+                &["in_order"],
+                &["queue", "1000000"],
+            ];
+            for args in always.into_iter().chain(memory) {
                 s.spawn(move || {
                     let (code, out, errors) = outcome(Command::new(bin).args(args), b"");
                     let crashes = ["list index out of bounds: index 9, len 3", "the task has crashed, so it has no result"];
