@@ -25,6 +25,18 @@ struct Address {
         return address
     }
 
+    /// For a call whose address is wrong. It is never sent.
+    fn nowhere() -> Address {
+        return Address(is_https: true, host: str(""), port: 0, path: str("/"), query: str(""))
+    }
+
+    /// Whether everything that was meant for `other` can also go here. This is the same server, or the same name with
+    /// `https` after `http`.
+    fn can_have_headers_of(&self, other: &Address) -> bool {
+        let is_upgrade = !other.is_https && other.port == 80 && self.is_https && self.port == 443
+        return self.is_same_server(other) || is_upgrade && self.host == other.host
+    }
+
     /// Reads what comes after the host: the path, and the part after the `?`. Everything from a `#` on is only
     /// for browsers.
     fn set_target(&mut self, text: &str, is_location: bool) fails str {
