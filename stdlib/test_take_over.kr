@@ -13,7 +13,7 @@ import "std/net"
 import { WakeReason } from "std/net"
 import "std/os"
 import "std/sync"
-import { Mutex } from "std/sync"
+import { Mutex, Sender } from "std/sync"
 
 /// What the pages share.
 struct App {
@@ -67,7 +67,7 @@ fn next_message(conn: Connection, reason: WakeReason) {
         if size == 0 { return }
         conn.write_all(&data, 10000) else _ { return }
     }
-    conn.park(-1, next_message) else _ { return }
+    conn.park(-1, next_message)
 }
 
 /// Waits a little between two pieces, and ends.
@@ -79,6 +79,27 @@ fn short(_app: &App, _request: &Request) -> Response {
             sync.sleep_ms(5)
         }
     })
+}
+
+/// The parked handle only reads two bytes of a message. Another task has the second handle, and gets the rest.
+fn both(_app: &App, _request: &Request) -> Response {
+    return Response.take_over("echo", |conn| {
+        let conn: Connection = conn
+        let mut second = conn.clone_handle()
+        let woken = sync.channel[bool](1)
+        conn.park_with(5000, woken.sender, read_two)
+        let _ = woken.receiver.recv_timeout(5000) else { return }
+        let mut data: [u8] = []
+        second.read(&mut data, 100, 5000) else _ { return }
+        second.write_all(&data, 5000) else _ { return }
+    })
+}
+
+fn read_two(conn: Connection, woken: Sender[bool], _reason: WakeReason) {
+    let mut conn = conn
+    let mut data: [u8] = []
+    conn.read(&mut data, 2, 0) else _ { return }
+    let _ = woken.send(true)
 }
 
 /// Keeps a second handle, although the function ends at once.
@@ -134,6 +155,7 @@ fn new_server(config: ServerConfig, app: App) -> ServerWith[App] fails str {
     try server.post("/echo", echo)
     try server.get("/quiet", quiet)
     try server.get("/short", short)
+    try server.get("/both", both)
     try server.get("/keeper", keeper)
     try server.get("/closer", closer)
     try server.get("/crasher", crasher)
@@ -339,6 +361,12 @@ fn the_limits_of_the_server_are_over(port: u16) fails str {
     }
 }
 
+fn the_other_handle_gets_the_rest(port: u16) fails str {
+    let mut visitor = try enter_soon(port, "/both")
+    try visitor.send("hello")
+    print("the other handle:", try visitor.take(3))
+}
+
 fn print_if_wrong(got: &str, wanted: &str) {
     if got != wanted { print("wrong:", got, "instead of", wanted) }
 }
@@ -360,6 +388,7 @@ fn visit_all(port: u16, app: &App, crashes: bool) fails str {
     try other_pages_can_ask_for_it(port)
     try only_so_many_at_once(port, app)
     try the_limits_of_the_server_are_over(port)
+    try the_other_handle_gets_the_rest(port)
     print(try both_hear_of_the_end(port))
 }
 
@@ -376,10 +405,34 @@ fn crash(port: u16) fails str {
 /// task without keeping the one of its request.
 fn many_with_few_tasks() fails str {
     sync.set_task_limit(2)
+    try many_closed_with_few_tasks()
     let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
     sync.spawn_os1(visit_at_once, listener.port())
     try (try new_server(ServerConfig.standard(), new_app())).listen_on(listener)
     print("the server has ended")
+}
+
+/// If the system can't wait for a connection, the handler needs a task at once. The task that asks for that has to give
+/// its own place back first, or all wait for each other.
+fn many_closed_with_few_tasks() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    let closed = sync.mutex(0)
+    for _ in 0..50 {
+        let _other = try net.TcpStream.connect("127.0.0.1", listener.port(), 5000)
+        let mut conn = Connection.new(try listener.accept(5000), [])
+        conn.close_now(0)
+        sync.spawn2(park_soon, conn, closed.clone_handle())
+    }
+    print(sync.wait_all(20000), value_of(&closed))
+}
+
+fn park_soon(conn: Connection, closed: Mutex[int]) {
+    sync.sleep_ms(1)
+    conn.park_with(5000, closed, count_closed)
+}
+
+fn count_closed(_conn: Connection, closed: Mutex[int], reason: WakeReason) {
+    if reason == WakeReason.Closed { closed.update(|count| *count += 1) }
 }
 
 fn visit_at_once(port: u16) {
@@ -472,6 +525,7 @@ fn main() fails str {
 //> SwitchingProtocols Echo 0
 //> HTTP/1.1 101 Switching Protocols|upgrade: Echo|connection: Upgrade||
 //> `max_taken_connections` can't be less than 0
+//> true 50
 //> 20 of 20, then HTTP/1.1 200 OK | connection: close > hello
 //> the server has ended
 //> exit 0
@@ -516,5 +570,6 @@ fn main() fails str {
 //> true
 //> true
 //> true
+//> the other handle: llo
 //> bye from a task, bye without a task
 //> the server has ended

@@ -9,8 +9,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
 - **Several bytes as one number**: `data.read_u32_le(at)` reads 4 bytes of a `[u8]` or `[u8; N]` from `at` on, and `data.write_u64_be(at, n)` writes 8. The number is a `u16`, `u32` or `u64`, and `_le` (the smallest part first) or `_be` (the largest part first) is always in the name. If the bytes go past the end, the program stops: `list index out of bounds: 8 bytes at index 5, len 10`. In a loop such as `while end - at >= 8 { …; at += 8 }` or `for i in 0..n { … data.read_u32_le(i * 4) … }`, that is checked once before the loop and not for each number, so the loop is about as fast as in Rust.
-- **`str.from_utf8(bytes)`** takes over a list that you own, without copying it: `let text = str.from_utf8(bytes) else err { .. }`. Bytes that aren't valid UTF-8 come back in the error. With a `&[u8]` it copies and gives a `str?`, as before. The check for UTF-8 is faster too, for texts from about 40 bytes on.
+- **`str.from_utf8(bytes)`** takes over a list that you own, without copying it: `let text = str.from_utf8(bytes) else err { .. }`. Bytes that aren't valid UTF-8 come back in the error. With a `&[u8]` it copies and gives a `str?`, as before.
+- **Checking whether bytes are valid UTF-8** is faster, above all if the text isn't English: 1 MB of Chinese takes 0.11 ms instead of about 0.5, and 1 MB of German 0.1 instead of 0.2. It looks at 16 bytes at a time. `str.from_utf8`, `read_file`, `std/fs`, `std/os` and `std/sqlite` use it.
 - **`xs.remove_range(a, b)`** removes the items of a list from `a` to just before `b`. It moves the ones after them in one go, so it is faster than a loop, for example to drop what has been read from the start of a buffer. A range outside of the list stops the program, as in `xs[a..b]`.
+- **`net.stopping_ms()`** in `std/net` says how many milliseconds ago the program was asked to stop, or `none` if nobody has asked. So a task that hears of it late can still count its time limit from the stop itself.
 - `TcpStream.sending()` in `std/net`: `stream.sending().unconfirmed()` is how much of what was sent hasn't arrived yet, also while the stream is parked.
 - **Web server**: when the memory for waiting answers is full, a slow download isn't cut off any more just because others come again and again and read nothing. After 2 seconds without progress, a visitor only loses their answer to a new one of about the same size, or if all silent ones together need at least as much memory as the new ones. In all other cases it takes 10 seconds. Before that, the server asks the system whether more of the answer has arrived, so somebody who reads slowly keeps theirs: in the tests, with 20 KB a second and more on Linux, and 45 KB on a Mac. `DESIGN.md` says what this can't prevent. The old rule was in all versions since 0.2.0.
 - A function that C calls can get a struct with fields or a union of C: `watch: fn(watch.data, &SDL_Event) -> bool`, or `&fn(&point, &point) -> i32` for `qsort`. It is the one of C itself, so nothing is copied, and with `&mut` the function can change it.
@@ -18,19 +20,47 @@ What comes with the next version. Each branch adds its line here, and the headin
 - On a Mac, a server with TLS, or a program that only trusts its own certificates, starts faster and needs less memory: it no longer loads the part of macOS that checks certificates.
 - On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
 - Programs can call web services: `http.get(address)` loads an address, and `http.Call` does everything else, such as `Call.post(address).bearer(&key).json(&question).read_json()`. Certificates are always checked, an answer such as 404 is an error with the whole answer in it, and each call has a limit for its time and its size.
+- A connection stays open for the next call to the same server, so most calls don't have to open one. There is nothing to set up for that.
+- `Trust.is_same(&other)` in `std/tls` says whether two handles belong to the same list of certificates.
+- **`TcpStream.clone_handle()`** gives another handle for the same connection, so that one task can read while others write. It needs no second file of the system. `shutdown()` ends the connection for all handles at once. `TlsStream` has `shutdown()` and `wait(timeout_ms)` now too.
+- A connection that is parked with a limit of 0 starts its task at once. Before, it took about 18 µs until the timer saw it.
 - On Linux, a server or a program with many TLS connections at once needs about half as much memory.
 - A program only gets the library for TLS, and the frameworks of macOS for certificates, if a function that needs them can run. Before, a function for HTTPS that nothing calls was enough, for example in a library.
-- **`TcpStream.clone_handle()`** gives another handle for the same connection, so that one task can read while others write. It needs no second file of the system. `shutdown()` ends the connection for all handles at once. `TlsStream` has `shutdown()` and `wait(timeout_ms)` now too.
 - On a Mac, a task that waits for a connection no longer sleeps on although something has arrived. This could happen if several tasks used the same connection at the same moment, for example a `TcpStream` in a `Shared`.
-- A connection that is parked with a limit of 0 starts its task at once. Before, it took about 18 µs until the timer saw it.
 - On Linux with x86-64, a change in one place of a program can no longer make a loop in another function up to 10% slower or faster. That happened because the loop was then at another place in memory. Programs don't get faster by this on average, and their code gets about 2% larger. This was measured on processors from AMD, not on Intel.
 - **`Response.take_over(protocol, run)`** in `std/http`: a page can leave HTTP, such as for a WebSocket. The server answers with `101 Switching Protocols`, and `run` gets the `Connection`. A request that didn't ask for this protocol gets a 426, and above `ServerConfig.max_taken_connections`, normally 10,000, it is a 503. For `kraken reach`, this function is the network.
 - **`Response.stream(type, run)`** in `std/http`: a page can send its answer bit by bit, such as news for a browser with `text/event-stream`. `run` gets the `Connection` and writes until it returns. It counts as the network for `kraken reach` too.
 - Changed: `Response` and `ServerConfig` have a new field each. A program that writes `Response(status: ..)` with all fields has to use `Response.new(status)` and set the others after it, and one that writes `ServerConfig(..)` uses `ServerConfig.standard()`.
+- Changed: `park`, `park_with` and `park_writing_with` of `TcpStream`, `UnixStream` and `TlsStream` can't fail any more. The function always runs exactly once, and if the connection was closed before or the system has no room to wait, it gets `WakeReason.Closed`. Before, what it should get was lost then. `stream.park_with(5000, state, go_on) else _ { return }` and `try stream.park(5000, go_on)` become `stream.park_with(5000, state, go_on)` and `stream.park(5000, go_on)`. `kraken lint --fix` does it. It leaves an `else` alone that does more than leaving, because the function has to do that now, when it gets `Closed`.
 - If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
+- **Shorter builds after a new function**: in a program with 60 functions or more, a new or renamed function only compiles the C files again that use it. Before, it was all of them: for the server of the playground 0.8 instead of 2.9 seconds.
+- **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 8% less, and verifying about 12%.
+- **C functions that take or give a struct itself**: `fn div(a: i32, b: i32) -> div_t`, and `DrawCircleV(ball.at, 10.0, red)`. C gets a copy, so `ball.at` stays where it is.
+- **`c.read(p)`** in `std/c` copies what a pointer of C points to: `c.read(localtime(&now)).tm_hour`.
 - A task that has got something new, such as a request, goes before all tasks that call `sync.yield_now`, and it no longer waits for up to 64 turns if all threads are busy. On one processor of a server with Linux, next to a task that yields every 4 ms, a visitor waits 2 instead of 58 ms.
 - A server on one processor is as fast after every start. Before, about half of the starts on Linux had a third less messages through, because one thread heard everything and gave it to the other: 171,000 instead of 260,000 a second with 50 visitors who ask again at once.
 - If a thread has to sleep while tasks wait for it, they keep their place before those that were ready later.
+
+## 0.4.2
+
+Repairs, two of them for security, and printing is faster and loses nothing.
+
+### Also new
+
+- **`os.output()`** gives a writer that collects the output and writes it in large pieces, for programs that print a lot: `let mut out = os.output()`, and then `out.write_str(f"{n}\n")` or `out.write_all(&bytes)`. Nothing gets lost when the program ends, also not through `os.exit` or a panic, and a `print` in between comes in the right place. Lines of several tasks don't mix. `out.flush()` writes at once and says if something went wrong, such as a full disk. If nobody calls it, there is a message at the end, and the exit code isn't 0. `os.errors()` is the same for the error output.
+
+### Smaller and faster
+
+- **One `print` is one call to the system**, up to 64 KB, also with line breaks in it. Before, macOS wrote a text line by line. A text with 400,000 lines now takes 6 instead of 220 ms into a pipe, and 6 instead of 950 ms into a file. So lines of two programs that write into the same file don't mix either. A longer text or a longer list can take several calls, but the lines of tasks stay whole at any length. `os.eprint` no longer makes a copy of the text.
+
+### Repaired
+
+- **Security, for servers with `TlsServer`:** if a visitor said goodbye before TLS had started, the server used a whole processor core for them until the time limit of `accept`. So a few visitors could slow down a server. It was the same for a client whose server did that. Now the connection ends at once, with `The connection was cut off before its end`.
+- **Security, for `std/crypto`:** `chacha20_poly1305_open` on x86-64, and `ed25519_sign` and `ed25519_public_key` everywhere, did slightly different steps for different secrets. Somebody who can measure the time very exactly could have learned something about a tag or a key. Now the steps are the same for every secret, and a test keeps it so. Signing takes up to 10 % longer on Linux and about 3 % on a Mac.
+- `print` no longer loses output without a word. If the disk is full, the program stops with `can't write the output: No space left on device`, and in a task only the task, as with every other panic. If a pipe is full and never waits, or if a signal interrupts the call, `print` goes on until all is written. If nobody reads the output any more, as with `| head -1` or after the window of the terminal was closed, everything stays as it was.
+- If a value crashes while `print` shows it, such as the last one of a list, everything before it is printed now, and then a line break. Before, up to 4 KB were missing, and with a short list the whole line.
+- If a program closes a `TcpStream` while something from the other side is still unread, the other side now gets everything that was written before. Until now, a part of it could be lost. The web server of `std/http` already did this right.
+- If a TLS connection fails, or the program closes it while something is still unread, the other side is told that it has ended. Before, a Mac at the other end could miss that and go on waiting until its own time limit.
 
 ## 0.4.1
 

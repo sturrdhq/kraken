@@ -515,11 +515,30 @@ def write_calls(folder, seed):
     return [line for _, want in steps for line in want]
 
 
+# What `answer.kr` and `address.kr` need. The other files of `http` use private functions of `std/net`, and nobody else
+# gets those, not even a copy of the library with one more file.
+FILES = "address answer bytes cookie form headers method reader request status target url"
+# The only thing in these files that needs one of the others.
+ERROR_ANSWER = "Response.error(self.status.copy()).write(false, false)"
+
+
+def copy_files(here, source):
+    """Copies the part of `http` that needs nothing private of `std/net` into the folder `http` in `source`."""
+    os.makedirs(os.path.join(source, "http"), exist_ok=True)
+    for name in FILES.split():
+        with open(os.path.join(here, "http", f"{name}.kr")) as f:
+            text = f.read()
+        if name == "request":
+            assert text.count(ERROR_ANSWER) == 1, "request.kr answers in another way now"
+            text = text.replace(ERROR_ANSWER, "[]")
+        with open(os.path.join(source, "http", f"{name}.kr"), "w") as f:
+            f.write(text)
+
+
 def copy_of_http(here, folder):
-    """Copies the library, with the test program in the folder `http`. Returns the place of the program."""
+    """Copies a part of the library, with the test program in the folder `http`. Returns the place of the program."""
     source = os.path.join(folder, "calls-source")
-    for name in ("http", "path"):
-        shutil.copytree(os.path.join(here, name), os.path.join(source, name), dirs_exist_ok=True)
+    copy_files(here, source)
     shutil.copy(os.path.join(here, "fuzz_calls.txt"), os.path.join(source, "http", "fuzz_calls.kr"))
     program = os.path.join(source, "main.kr")
     with open(program, "w") as f:

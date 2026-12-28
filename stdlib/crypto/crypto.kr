@@ -11,26 +11,32 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if n != b.len() { return false }
     let mut diff = 0u8
     for i in 0..n { diff |= a[i] ^ b[i] }
-    return diff == 0
+    return hidden(diff as u64) == 0
 }
 
 fn ct_eq_fixed32(a: &[u8; 32], b: &[u8]) -> bool {
     if b.len() != 32 { return false }
     let mut diff = 0u8
     for i in 0usize..32 { diff |= a[i] ^ b[i] }
-    return diff == 0
+    return hidden(diff as u64) == 0
 }
 
 fn ct_eq_fixed64(a: &[u8; 64], b: &[u8]) -> bool {
     if b.len() != 64 { return false }
     let mut diff = 0u8
     for i in 0usize..64 { diff |= a[i] ^ b[i] }
-    return diff == 0
+    return hidden(diff as u64) == 0
 }
 
 fn ct_eq_fixed16_at(a: &[u8; 16], b: &[u8], offset: usize) -> bool {
     if b.len() < offset + 16 { return false }
     let mut diff = 0u8
     for i in 0usize..16 { diff |= a[i] ^ b[offset + i] }
-    return diff == 0
+    return hidden(diff as u64) == 0
 }
+
+/// The same number, but clang doesn't know that. Whoever can measure how long this program takes must not learn anything
+/// about a secret, so the code has no `if` that depends on one. Clang can see that a mask is only 0 or all ones, or that
+/// many comparisons are one, and makes jumps out of them again. So each mask made from a secret, and each result of a
+/// comparison, goes through here first. The compiler writes the body, see `HIDDEN` in `codegen_c.rs`.
+fn hidden(n: u64) -> u64 { return n }
