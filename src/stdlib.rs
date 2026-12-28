@@ -605,13 +605,23 @@ fn park_to_try[A](stream: TcpStream, timeout_ms: int, state: A, handler: fn(TcpS
 
 /// One more handle of `stream`, as nothing but the number of the connection. `stream_of` has to give it back, or the
 /// connection never closes. It is for whoever keeps one for a long time, because a whole stream also has the address.
+/// It doesn't count in `readers_of`.
 fn number_of(stream: &TcpStream) -> int { return -1 }
 
-/// How many handles this connection has. If it is only this one, nobody else can make another.
-fn handles_of(stream: &TcpStream) -> int { return 1 }
+/// How many handles of this connection can read. If it is only this one, nobody else can make another.
+fn readers_of(stream: &TcpStream) -> int { return 1 }
+
+/// The caller promises that `stream`, which `share` has made, never reads. So `readers_of` doesn't count it.
+/// Returns what `reads_again` needs. That has to run before the stream is closed, or a reader is missing in the number.
+fn reads_no_more(stream: &TcpStream) -> int { return -1 }
+
+fn reads_again(number: int) {}
 
 /// The handle that `number_of` has made, without the address.
-fn stream_of(number: int) -> TcpStream { return TcpStream(fd: number, peer_ip: str(""), peer_port: 0) }
+fn stream_of(number: int) -> TcpStream {
+    reads_again(number)
+    return TcpStream(fd: number, peer_ip: str(""), peer_port: 0)
+}
 
 /// A connected TCP stream. Closed automatically when it goes out of scope.
 /// Two tasks can share one connection via `share` (one reading and one writing).
@@ -1143,6 +1153,15 @@ pub fn sleep_ms(ms: int) {}
 /// Waits up to `timeout_ms` (negative for no limit) until all spawned tasks and OS threads finish.
 /// Returns `true` if all tasks finished before the timeout.
 pub fn wait_all(timeout_ms: int) -> bool {
+    return true
+}
+
+/// From now on, this task belongs to the visitors of a server, and so does every task that it starts, and every one that comes
+/// from those.
+fn serve_visitors() {}
+
+/// `wait_all` only for the tasks that belong to the visitors of a server.
+fn wait_for_visitors(timeout_ms: int) -> bool {
     return true
 }
 

@@ -184,6 +184,8 @@ fn main() {}
 "#;
     // The value, a function with `LINE` in it, what goes into `shared(...)`, and the copy.
     let none = ("", "");
+    // For a built-in type, `clone` is explained in the docs if nothing better is known.
+    const IN_DOCS: &str = "`kraken docs clone` shows what to use in Kraken";
     let cases = [
         ("user", "fn run(user: User) { LINE }", ("user", "user.copy()")),
         ("user", "fn run(user: &User) { LINE }", ("user.copy()", "user.copy()")),
@@ -208,11 +210,11 @@ fn main() {}
         ("user", "fn run() { while true { let user = make(); LINE } }", ("user", "user.copy()")),
         // Without a name there is nothing to call it.
         ("make()", "fn run() { LINE }", ("...", "")),
-        ("make().name", "fn run(all: [User]) { LINE }", none),
-        ("[str(\"a\")]", "fn run() { LINE }", ("...", "")),
+        ("make().name", "fn run(all: [User]) { LINE }", ("", IN_DOCS)),
+        ("[str(\"a\")]", "fn run() { LINE }", ("...", IN_DOCS)),
         ("all[0]", "fn run(all: [User]) { LINE }", none),
-        ("n", "fn run(n: int) { LINE }", none),
-        ("text", "fn run(text: &str) { LINE }", none),
+        ("n", "fn run(n: int) { LINE }", ("", IN_DOCS)),
+        ("text", "fn run(text: &str) { LINE }", ("", IN_DOCS)),
     ];
     let check = |around: &str, line: &str| {
         let out = Source::new("help", &format!("{TYPES}{}\n", around.replace("LINE", line))).kraken(&["check"]);
@@ -222,6 +224,7 @@ fn main() {}
     let import = "with `import { shared } from \"std/sync\"`";
     let mut wrong = Vec::new();
     for (value, around, (own, copy)) in cases {
+        let (copy, in_docs) = if copy == IN_DOCS { ("", IN_DOCS) } else { (copy, "") };
         let name = value.rsplit('.').next().filter(|name| *name != "self").unwrap_or("value");
         let or_copy = if copy.is_empty() { String::new() } else { format!(", or give a copy: `{copy}`") };
         let (share, lines) = match own {
@@ -232,7 +235,7 @@ fn main() {}
                 (format!("write `{first}` first, {import}{or_copy}"), vec![format!("{first}; let _ = {name}.share()")])
             }
         };
-        let clone = if copy.is_empty() { String::new() } else { format!("write `{copy}`") };
+        let clone = if copy.is_empty() { in_docs.to_string() } else { format!("write `{copy}`") };
         for (function, want) in [("share", share), ("clone", clone)] {
             let (is_fine, said) = check(around, &format!("let _ = {value}.{function}()"));
             if is_fine || help(&said) != want || said.matches("error").count() != 1 {

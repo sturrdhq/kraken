@@ -69,7 +69,26 @@ fn main() fails str {
 
 ## Errors
 
-Every function that touches the disk can fail, and the error says what went wrong and for which path. `exists`, `is_file` and `is_dir` give `false` instead.
+Every function that touches the disk can fail. The error says what went wrong, but not for which path. If somebody has to know that, put the path in front:
+
+```kraken
+import "std/fs"
+
+fn load(path: &str) -> str fails str {
+    return fs.read_file(path) else err { fail f"{path}: {err}" }
+}
+
+fn main() {
+    let text = load("missing.txt") else err {
+        print(err)
+        return
+    }
+    print(text)
+}
+//> missing.txt: No such file or directory
+```
+
+`exists`, `is_file` and `is_dir` don't fail. They give `false` instead.
 
 ## Reference
 

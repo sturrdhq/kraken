@@ -121,6 +121,7 @@ USUAL = {
     "bytefuzz": (SOME, 1, 0.5),
     "fillfuzz": (SOME, 40, 0.5),
     "crashfuzz": (SOME, 1, 1),
+    "blockfuzz": (r"^(?P<done>\d+) of (?P<all>\d+) programs accepted, ", 1, 0.9),
     # These five and deepfuzz have a limit for the safe programs in their own check.
     "storefuzz": (SOME, 80, 0),
     "deepfuzz": (SOME, 40, 0),
@@ -319,6 +320,19 @@ def check_crashes(out):
     return problems
 
 
+def check_blocks(out):
+    """For blockfuzz. A run without functions that keep a block, or without checks that fail, tests nothing."""
+    m = re.search(r"^(\d+) of \d+ programs accepted, (\d+) functions that keep a block, (\d+) checks failed on purpose; (\d+) programs with a problem$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    ran, keep, tried, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ /", l)]
+    # Usually it is 4 to 5 for each program.
+    if keep < ran * 2 or not tried:
+        problems.append(f"only {keep} functions in {ran} programs keep a block, and {tried} checks failed on purpose")
+    return problems
+
+
 def check_stored(out, least=0.8):
     """For forfuzz.py, newfuzz.py and libfuzz.py, which write a wrong program and one or more safe ones for each choice."""
     m = re.search(r"^(\d+) of (\d+) safe programs accepted, and (\d+) wrong ones refused where .*; (\d+) programs with a problem$", out, re.M)
@@ -453,7 +467,7 @@ def check_own(out):
 
 
 def check_deep(out):
-    """For deepfuzz.py, which writes a safe and a wrong program for each choice. A bit more than half of the safe ones are accepted."""
+    """For deepfuzz.py, which writes a safe and a wrong program for each choice. About two thirds of the safe ones are accepted."""
     return check_stored(out, least=0.3)
 
 
@@ -731,13 +745,18 @@ def main():
             check_crashes,
         ),
         (
+            "blockfuzz",
+            [py, os.path.join(FUZZ_DIR, "blockfuzz.py"), kraken, os.path.join(tmp, "block"), str(seed), str(cnt(60, 12))],
+            check_blocks,
+        ),
+        (
             "storefuzz",
             [py, os.path.join(FUZZ_DIR, "storefuzz.py"), kraken, os.path.join(tmp, "store"), str(seed), str(cnt(4, 1))],
             check_stores,
         ),
         (
             "deepfuzz",
-            [py, os.path.join(FUZZ_DIR, "deepfuzz.py"), kraken, os.path.join(tmp, "deep"), str(seed), str(cnt(20, 2))],
+            [py, os.path.join(FUZZ_DIR, "deepfuzz.py"), kraken, os.path.join(tmp, "deep"), str(seed), str(cnt(20, 4))],
             check_deep,
         ),
         (

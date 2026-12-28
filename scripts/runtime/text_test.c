@@ -83,8 +83,7 @@ static void answer(char what, const KrStrView in[3], KrStr* out) {
     KrStr made;
     switch (what) {
     case 'u':
-        add_u64(out, kr_utf8_valid_up_to(a.ptr, a.len));
-        CHECK(kr_utf8_valid(a) == (kr_utf8_valid_up_to(a.ptr, a.len) == a.len), "utf8_valid");
+        add_u64(out, kr_utf8_valid(a) ? 1u : 0u);
         break;
     case 'f': { /* every place, also where matches overlap */
         size_t at = 0;
@@ -391,11 +390,13 @@ static size_t simple_utf8(const uint8_t* p, size_t len) {
     return len;
 }
 
-static void same_place(const uint8_t* p, size_t len) {
+static void same_answer(const uint8_t* p, size_t len) {
     size_t want = simple_utf8(p, len);
-    size_t got = kr_utf8_valid_up_to(p, len);
-    if (got != want) {
-        fprintf(stderr, "FAILED: %zu bytes, the first wrong one is at %zu and not at %zu:", len, want, got);
+    CHECK(kr_utf8_simple(p, 0, len) == (want == len), "the way for old processors");
+    CHECK(kr_utf8_name_is_valid(p, len) == (want == len), "the way for names");
+    if (kr_utf8_is_valid(p, len) != (want == len)) {
+        if (want == len) fprintf(stderr, "FAILED: %zu bytes that are right:", len);
+        else fprintf(stderr, "FAILED: %zu bytes, and nobody notices that the one at %zu is wrong:", len, want);
         for (size_t i = want < 20 ? 0 : want - 20; i < len && i < want + 20; i++) fprintf(stderr, " %02X", p[i]);
         fprintf(stderr, "\n");
         exit(1);
@@ -421,43 +422,46 @@ static void utf8(void) {
         for (size_t cut = 0; cut <= 300; cut++) {
             uint8_t* p = end - 300;
             for (size_t i = 0; i < 300; i++) p[i] = i < cut ? (uint8_t)parts[part][i % size] : 'x';
-            same_place(p, 300);
+            same_answer(p, 300);
         }
         for (size_t len = 0; len <= 210; len++) {
             for (size_t ascii = 0; ascii < 2; ascii++) {
                 uint8_t* p = end - len;
                 size_t before = ascii == 0 || len < 70 ? 0 : 70;
                 for (size_t i = 0; i < len; i++) p[i] = i < before ? 'x' : (uint8_t)parts[part][(i - before) % size];
-                same_place(p, len);
+                same_answer(p, len);
                 if (len % 7u != 0 && len > 40) continue;
                 for (size_t i = 0; i < len; i++) {
                     uint8_t old = p[i];
                     for (size_t k = 0; k < sizeof(odd); k++) {
                         p[i] = odd[k];
-                        same_place(p, len);
+                        same_answer(p, len);
                     }
                     p[i] = old;
                 }
                 memmove(start, p, len);
-                same_place(start, len);
+                same_answer(start, len);
             }
         }
     }
-    /* Each pair of first bytes, with others behind it, in a short text and across the edges of the blocks in a long one. */
+    /* Each pair of first bytes, with others behind it, in a text of each length up to 64 and across the edges of the blocks in a
+     * long one. */
     static const size_t places[] = {1, 28, 29, 30, 31, 77, 78, 79};
     for (uint32_t pair = 0; pair < 65536u; pair++) {
         for (uint32_t rest = 0; rest < 9; rest++) {
             static const uint8_t others[] = {0x41, 0x80, 0xBF};
             const uint8_t four[4] = {(uint8_t)(pair >> 8), (uint8_t)pair, others[rest / 3], others[rest % 3]};
-            memset(end - 12, 'x', 12);
-            memcpy(end - 7, four, 4);
-            same_place(end - 12, 12);
-            uint8_t* p = end - 100;
+            size_t len = 4 + (pair * 9u + rest) % 61u;
+            uint8_t* p = end - len;
+            memset(p, 'x', len);
+            memcpy(p + (pair * 5u + rest) % (len - 3u), four, 4);
+            same_answer(p, len);
+            p = end - 100;
             memset(p, 'x', 100);
             memcpy(p, "\u00FC\u00FC", 4);
             size_t at = places[(pair * 9u + rest) % 8u] + 4;
             memcpy(p + at, four, 4);
-            same_place(p, 100);
+            same_answer(p, 100);
         }
     }
     munmap(memory, 3 * page);

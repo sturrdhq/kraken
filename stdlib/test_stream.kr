@@ -266,6 +266,7 @@ fn main() fails str {
     let ended: Receiver[str]? = if crashes { none } else { ends.receiver }
     sync.spawn3(visit, port, mine, ended)
     try server.listen_on(listener)
+    if !sync.wait_all(5000) { fail str("the visitor goes on") }
     print("the server has ended")
 }
 

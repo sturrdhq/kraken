@@ -501,11 +501,19 @@ mod tests {
         /// A script stands for a new program.
         fn install(&self, text: &str) {
             let new = self.0.join("kraken.new");
-            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o755).open(&new).expect("a new file");
-            file.write_all(text.as_bytes()).expect("writes the file");
-            drop(file);
+            write_script(&new, text);
             fs::rename(new, self.program()).expect("replaces the program");
         }
+    }
+
+    /// Linux doesn't start a file that anything has open for writing. If another test started clang while it was open
+    /// here, that process has it too, until clang begins a moment later. It has the lock as well, so this waits for it.
+    fn write_script(path: &Path, text: &str) {
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o755).open(path).expect("a new file");
+        file.lock().expect("nobody else knows the file");
+        file.write_all(text.as_bytes()).expect("writes the file");
+        drop(file);
+        File::open(path).and_then(|file| file.lock()).expect("waits for the other process");
     }
 
     impl Drop for Folder {
@@ -637,8 +645,7 @@ mod tests {
         // The link shows to another version now. The file from before can be gone.
         let mut updates = Updates::of(link.clone());
         let second = folder.0.join("second");
-        fs::write(&second, "#!/bin/sh\necho 'can continue'").expect("writes the file");
-        fs::set_permissions(&second, fs::metadata(&file).expect("is there").permissions()).expect("can run");
+        write_script(&second, "#!/bin/sh\necho 'can continue'");
         fs::remove_file(&link).expect("removes the link");
         assert_eq!(updates.look(state), News::Nothing);
         std::os::unix::fs::symlink(&second, &link).expect("creates the link");
