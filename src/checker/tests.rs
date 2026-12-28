@@ -645,7 +645,7 @@ fn with_text(src: &str) -> Option<(String, Vec<Diagnostic>)> {
 }
 
 /// Programs that are refused, and ones that are fine. In most of them, a `&str` points into a `str`.
-fn programs_with_texts() -> ([&'static str; 17], [&'static str; 12]) {
+fn programs_with_texts() -> ([&'static str; 18], [&'static str; 12]) {
     let refused = [
         include_str!("../../tests/programs/borrows_refused.txt"),
         include_str!("../../tests/programs/closing_refused.txt"),

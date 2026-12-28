@@ -154,7 +154,7 @@ fn not_text(bytes: &[u8]) -> json.ParseError {
         let size = character_size(bytes[i..bytes.len()])
         if size == 0 { break }
         column += 1
-        if bytes[i] == '\n' as u8 {
+        if bytes[i] == '\n' {
             line += 1
             column = 1
         }
