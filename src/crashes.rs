@@ -120,6 +120,12 @@ pub fn has_tls(module: &IrModule, registry: &TypeRegistry) -> bool {
     module.functions.iter().any(|f| module_of(&f.name) == "std/tls" && !f.params.iter().any(needs_one))
 }
 
+/// Whether the program can ask whom this computer trusts. On macOS that needs two frameworks, which take longer to load
+/// than the rest of a small program. A server, or a program with its own list, never needs them.
+pub fn asks_system(module: &IrModule) -> bool {
+    module.functions.iter().any(|f| ["std/tls::Trust.system", "std/tls::TlsStream.connect"].contains(&f.name.as_str()))
+}
+
 /// The functions that C calls and that can wait, each with whether C keeps it.
 pub fn called_by_c_that_wait<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashMap<&'m str, bool> {
     let called = module.functions.iter().filter(|f| f.is_called_by_c());

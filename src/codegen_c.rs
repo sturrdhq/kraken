@@ -34,7 +34,7 @@ use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
-    KRAKEN_TEXT_H, KRAKEN_TLS_H,
+    KRAKEN_TEXT_H, KRAKEN_TLS_H, awslc,
 };
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
@@ -180,6 +180,8 @@ pub(crate) struct ShardedC {
     pub uses_net: bool,
     pub uses_sqlite: bool,
     pub uses_tls: bool,
+    /// See `crashes::asks_system`.
+    pub asks_system: bool,
     pub uses_compress: bool,
 }
 
@@ -480,7 +482,10 @@ fn compile_c_once(
     }
     cmd.args(&compress_obj);
     if let Some(tls) = &tls_library {
-        cmd.arg(tls).args(crate::runtime::awslc::LINK);
+        cmd.arg(tls).args(awslc::LINK);
+        if c_source.contains(awslc::ASKS_SYSTEM) {
+            cmd.args(awslc::LINK_SYSTEM);
+        }
     }
     c_parts.link(&mut cmd);
     cmd.arg("-lm");
@@ -672,6 +677,8 @@ struct CGenerator<'a> {
     in_one_file: HashSet<String>,
     /// See `crashes::has_tls`.
     has_tls: bool,
+    /// See `crashes::asks_system`.
+    asks_system: bool,
     /// The structs of C that are a part of a union.
     in_unions: HashSet<String>,
     /// The functions that C calls and that can wait, in a program with tasks. True for one that C keeps.
@@ -865,6 +872,7 @@ impl<'a> CGenerator<'a> {
             enums_by_name,
             in_one_file: HashSet::new(),
             has_tls: crashes::has_tls(module, registry),
+            asks_system: crashes::asks_system(module),
             in_unions: registry.structs_in_unions(),
             called_again_by_c: crashes::called_again_by_c(module, registry, &waits_in_c),
             freed_while_it_runs: crashes::freed_while_it_runs(module, registry),
@@ -1207,6 +1215,9 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str(KRAKEN_NET_H);
             }
             if uses_tls {
+                if self.asks_system {
+                    self.out.push_str(awslc::ASKS_SYSTEM);
+                }
                 self.out.push_str(KRAKEN_TLS_H);
             }
             if uses_sqlite {
@@ -1325,6 +1336,7 @@ impl<'a> CGenerator<'a> {
             uses_net,
             uses_sqlite,
             uses_tls,
+            asks_system: self.asks_system,
             uses_compress,
         }
     }
@@ -1398,6 +1410,9 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(KRAKEN_NET_H);
         }
         if uses_tls {
+            if self.asks_system {
+                self.out.push_str(awslc::ASKS_SYSTEM);
+            }
             self.out.push_str(KRAKEN_TLS_H);
         }
         if uses_sqlite {
@@ -12788,9 +12803,8 @@ fn std_tls_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<
     _res.u.ok.f_raw = (size_t)(uintptr_t)_t;"
         )
     };
-    let connect = |protocol: &str, trust: &str, timeout: usize| {
-        let call = format!("kr_tls_connect(v{}, v{}, {protocol}, {trust}, v{timeout}, &_t)", p(0), p(1));
-        connection("", &call, "")
+    let connect = |call: &str| {
+        connection("", call, "")
             + "
     struct sockaddr_storage _ss;
     socklen_t _len = sizeof(_ss);
@@ -12873,10 +12887,15 @@ fn std_tls_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<
             "    KrTlsServer* _h = (KrTlsServer*)(uintptr_t)v{}.f_raw;\n    if (_h != NULL) kr_tls_server_drop(&_h);",
             p(0)
         ),
-        "TlsStream.connect" => connect("(KrStrView){ NULL, 0 }", "NULL", p(2)),
-        "TlsStream.connect_with" => {
-            connect(&format!("v{}", p(2)), &format!("(KrTlsTrust*)(uintptr_t)v{}->f_raw", p(3)), p(4))
-        }
+        "TlsStream.connect" => connect(&format!("kr_tls_connect_system(v{}, v{}, v{}, &_t)", p(0), p(1), p(2))),
+        "TlsStream.connect_with" => connect(&format!(
+            "kr_tls_connect(v{}, v{}, v{}, (KrTlsTrust*)(uintptr_t)v{}->f_raw, v{}, &_t)",
+            p(0),
+            p(1),
+            p(2),
+            p(3),
+            p(4)
+        )),
         "TlsStream.upgrade" => over(
             p(0),
             &format!(
