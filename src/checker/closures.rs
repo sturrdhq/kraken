@@ -129,7 +129,7 @@ type UsedPlace = (PlaceInfo, bool, Span);
 struct Outside {
     return_type: Type,
     error_type: Option<Type>,
-    sig: Option<FnSig>,
+    sig: Option<Rc<FnSig>>,
     short_name: String,
     condition_at: Option<usize>,
     let_else: Option<(Span, usize)>,
@@ -320,7 +320,7 @@ impl<'a> FnChecker<'a> {
 
     /// Puts back what the body of a closure has given away. It moves into the closure as a whole after this, also if the
     /// body only gives it away in one of its branches.
-    fn not_yet_away(&mut self, given: &[GivenAway], before: &[VarInfo]) {
+    fn not_yet_away(&mut self, given: &[GivenAway], before: &[SharedVar]) {
         for GivenAway { root, .. } in given {
             self.vars[*root].move_state = before[*root].move_state;
             self.vars[*root].moved_parts.clone_from(&before[*root].moved_parts);
@@ -496,12 +496,14 @@ impl<'a> FnChecker<'a> {
             // A test has no signature, and neither has a function whose declaration has a mistake, such as one that its
             // trait doesn't have. That mistake is reported, so each parameter can go into each other one here.
             let vars = self.vars[self.params[0].first..].iter().take(shift);
-            let unknown = || FnSig {
-                params: vars.map(|var| (var.name.clone(), var.ty.clone(), var.decl_span)).collect(),
-                param_from: vec![outer.clone().collect(); shift],
-                ..own.clone()
+            let unknown = || {
+                Rc::new(FnSig {
+                    params: vars.map(|var| (var.name.clone(), var.ty.clone(), var.decl_span)).collect(),
+                    param_from: vec![outer.clone().collect(); shift],
+                    ..own.clone()
+                })
             };
-            let sig = self.sig.get_or_insert_with(unknown);
+            let sig = Rc::make_mut(self.sig.get_or_insert_with(unknown));
             let of_result = |ty: Option<&Type>, written: Option<&[FromSource]>| -> Option<Vec<FromSource>> {
                 ty?;
                 Some(outer.clone().chain(moved(&own.result_sources(written))).collect())
@@ -548,7 +550,7 @@ impl<'a> FnChecker<'a> {
             loop_cond: None,
             is_closure: true,
         });
-        let mut ends: Vec<Vec<VarInfo>> = Vec::new();
+        let mut ends: Vec<Vec<SharedVar>> = Vec::new();
         for round in 0.. {
             if round == MAX_LOOP_ROUNDS {
                 self.report(Diagnostic::error(
@@ -707,12 +709,12 @@ impl<'a> FnChecker<'a> {
     /// the type says so.
     pub(super) fn check_store_in_closure_param(&mut self, target: usize, sig: &FnSig, borrows: &[BorrowEntry], span: Span) {
         let ty = &sig.params[target].1;
-        let stores = self.registry.stores_in(ty);
+        let stores = self.stores_in(ty);
         let is_said = |b: &&BorrowEntry| match self.stand_in_param(b.target) {
             Some(source) if source == target => true,
             Some(source) => {
                 sig.store_sources(target).iter().any(|f| f.covers(source, &b.fields))
-                    || !stores.iter().any(|u| self.registry.output_can_borrow_from(u, &sig.params[source].1))
+                    || !stores.iter().any(|u| self.output_can_borrow_from(u, &sig.params[source].1))
             }
             None => false,
         };
@@ -773,7 +775,7 @@ impl<'a> FnChecker<'a> {
         let mut held = ExprInfo { write_depth: usize::MAX, ..ExprInfo::error() };
         for (place, changes, span) in used {
             let root = place.root.unwrap();
-            let flat = !self.registry.contains_borrow(&self.vars[root].ty);
+            let flat = !self.contains_borrow(&self.vars[root].ty);
             for b in self.derive_place_borrows(&place, changes, flat, false, span) {
                 push_borrow_unique(&mut held.borrowed_vars, b);
             }

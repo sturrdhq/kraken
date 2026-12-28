@@ -91,6 +91,15 @@ fn main() { print(first(&1)) }
 //> `&T` has no method `key`
 //> only a map can use its `key`, because each type gives something else there
 
+=== only_one_of_two_functions_says_that_it_needs_a_key
+fn one[T: Hashable](x: T) -> [T: int] { return [x: 1] }
+
+fn other[T: Equatable](x: T) -> [T: int] { return [x: 1] }
+
+fn main() { print(one(1).len(), other(2).len()) }
+//> `T` cannot be used as a map key
+//> add it to the limits: `T: Equatable + Hashable`
+
 === an_empty_impl_with_a_decimal_number
 struct Place { x: float, y: float, name: str }
 

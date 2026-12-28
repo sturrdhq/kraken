@@ -1,3 +1,4 @@
+use super::answers::TypeAnswers;
 use super::consts::Consts;
 use super::generics::{Origin, Template, TemplateOrigin, Templates, Version, type_params_of, wrong_count};
 use super::json::PrivateInJson;
@@ -94,6 +95,8 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) private_in_json: Vec<(String, PrivateInJson)>,
     /// How much code the compiler has made itself, in bytes.
     pub(super) made_code: usize,
+    /// What the functions checked so far had to know about types. Most of the next ones ask the same.
+    pub(super) answers: TypeAnswers,
 }
 
 impl<'p> ProgramChecker<'p> {

@@ -1602,7 +1602,9 @@ impl<'p> ProgramChecker<'p> {
                 checker.limits = self.registry.limits_in(within);
             }
             checker.two_names = self.two_names && kind == BodyKind::Version && self.registry.limited.is_empty();
+            checker.answers = std::mem::take(&mut self.answers).for_types_in(&self.registry);
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
+            self.answers = std::mem::take(&mut checker.answers);
             checker.findings.settled_sites.extend(settled_sites.drain());
             checker.findings.open_sites.extend(open_sites.drain());
             let mut found = checker.findings;
