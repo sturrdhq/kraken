@@ -2231,20 +2231,27 @@ KR_UNUSED static inline size_t kr_f64_to_usize(double v) {
 }
 #endif
 
-/* 128 bits take a call of a function, but most numbers fit into 64. */
+/* 128 bits, without the function that clang would call. Most numbers fit into 64 bits. The others have no decimals, so their
+ * 53 bits only have to be moved to the left. */
+KR_UNUSED static inline kr_u128 kr_f64_moved(double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return (kr_u128)((bits & 0xFFFFFFFFFFFFFu) | 0x10000000000000u) << ((bits >> 52 & 0x7FFu) - 1075u);
+}
+
 KR_UNUSED static inline kr_i128 kr_f64_to_i128(double v) {
-    if (v > -0x1p63 && v < 0x1p63) return (int64_t)v;
+    if (KR_LIKELY(v > -0x1p63 && v < 0x1p63)) return (int64_t)v;
     if (isnan(v)) return 0;
     if (v <= -0x1p127) return KR_I128_MIN;
     if (v >= 0x1p127) return KR_I128_MAX;
-    return (kr_i128)v;
+    return v < 0.0 ? -(kr_i128)kr_f64_moved(v) : (kr_i128)kr_f64_moved(v);
 }
 
 KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
-    if (v >= 0.0 && v < 0x1p64) return (uint64_t)v;
+    if (KR_LIKELY(v >= 0.0 && v < 0x1p64)) return (uint64_t)v;
     if (isnan(v) || v <= 0.0) return 0;
     if (v >= 0x1p128) return KR_U128_MAX;
-    return (kr_u128)v;
+    return kr_f64_moved(v);
 }
 
 /* `x.min(y)` and `x.max(y)`. If one of the two is a nan, the result is the other one. C leaves open whether

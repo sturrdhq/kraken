@@ -1819,13 +1819,19 @@ KR_UNUSED static inline size_t kr_f64_to_usize(double v) {
     return sizeof(size_t) == 8 ? (size_t)kr_f64_to_u64(v) : (size_t)kr_f64_to_u32(v);
 }
 #endif
+KR_UNUSED static inline kr_u128 kr_f64_moved(double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return (kr_u128)((bits & 0xFFFFFFFFFFFFFu) | 0x10000000000000u) << ((bits >> 52 & 0x7FFu) - 1075u);
+}
 KR_UNUSED static inline kr_i128 kr_f64_to_i128(double v) {
-    if (v > -0x1p63 && v < 0x1p63) return (int64_t)v;
-    if (isnan(v)) return 0; if (v <= -0x1p127) return KR_I128_MIN; if (v >= 0x1p127) return KR_I128_MAX; return (kr_i128)v;
+    if (KR_LIKELY(v > -0x1p63 && v < 0x1p63)) return (int64_t)v;
+    if (isnan(v)) return 0; if (v <= -0x1p127) return KR_I128_MIN; if (v >= 0x1p127) return KR_I128_MAX;
+    return v < 0.0 ? -(kr_i128)kr_f64_moved(v) : (kr_i128)kr_f64_moved(v);
 }
 KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
-    if (v >= 0.0 && v < 0x1p64) return (uint64_t)v;
-    if (isnan(v) || v <= 0.0) return 0; if (v >= 0x1p128) return KR_U128_MAX; return (kr_u128)v;
+    if (KR_LIKELY(v >= 0.0 && v < 0x1p64)) return (uint64_t)v;
+    if (isnan(v) || v <= 0.0) return 0; if (v >= 0x1p128) return KR_U128_MAX; return kr_f64_moved(v);
 }
 #if defined(__aarch64__)
 #define KR_KNOWS_ZEROS true
