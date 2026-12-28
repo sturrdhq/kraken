@@ -1,6 +1,8 @@
 /// A piece of a paragraph, heading or table cell. It is small, because there can be one for each letter.
 enum Piece {
     Text(start: usize, end: usize)
+    // A text without a character that HTML shows in another way.
+    Safe(start: usize, end: usize)
     // A `[` or `![` that is no link so far.
     Bracket(image: bool)
     // The name of a character, such as `&copy;`.
@@ -21,10 +23,10 @@ enum Piece {
     Run(i: usize)
 }
 
-// 1 for a byte that can have a meaning in the text of a line.
+// 1 for a byte that can have a meaning in the text of a line. 2 for any other byte that HTML shows in another way.
 const SPECIAL: [u8; 256] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+    2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 2, 0, 0, 0, 1, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1,
     1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -109,10 +111,9 @@ struct Inline {
         )
     }
 
-    /// Reads a text. `first` is its first special character.
-    fn read(&mut self from text, text: &str, first: usize) {
+    /// Reads a text. `first` and `is_safe` are what `next_special` says for its start.
+    fn read(&mut self from text, text: &str, first: usize, is_safe: bool) {
         self.text = text
-        self.at = first
         self.pieces.clear()
         self.targets.clear()
         self.runs.clear()
@@ -122,20 +123,22 @@ struct Inline {
         self.without_link = 0
         self.knows_ticks = false
         let mut start = 0usize
+        let mut here = first
+        let mut part_is_safe = is_safe
         while true {
-            let here = next_special(text, self.at)
-            if here == text.len() { break }
             self.at = here
             // Spaces at the end of a line are not shown.
             let mut end = here
             if at(text, here) == '\n' {
                 while end > start && at(text, end - 1) == ' ' { end -= 1 }
             }
-            self.push_text(start, end)
+            self.push_text(start, end, part_is_safe)
+            if here == text.len() { break }
             self.read_special(here - end)
             start = self.at
+            part_is_safe = true
+            here = next_special(text, start, &mut part_is_safe)
         }
-        self.push_text(start, text.len())
         self.finish_runs(-1)
     }
 
@@ -170,7 +173,7 @@ struct Inline {
         return none
     }
 
-    fn push_text(&mut self, start: usize, end: usize) {
+    fn push_text(&mut self, start: usize, end: usize, is_safe: bool) {
         if end == start { return }
         let last = self.pieces.len()
         if last > 0 {
@@ -184,7 +187,7 @@ struct Inline {
                 _ {}
             }
         }
-        self.pieces.push(Piece.Text(start, end))
+        self.pieces.push(is_safe ? Piece.Safe(start, end) : Piece.Text(start, end))
     }
 
     /// Reads what a special character stands for. `spaces` is how many spaces there are before it.
@@ -197,7 +200,7 @@ struct Inline {
             return
         }
         if is_escape(self.text, here) {
-            self.push_text(here + 1, here + 2)
+            self.push_text(here + 1, here + 2, false)
             self.at += 2
             return
         }
@@ -227,7 +230,7 @@ struct Inline {
                     ))
                     self.pieces.push(Piece.Bracket(c == '!'))
                 } else {
-                    self.push_text(here, self.at)
+                    self.push_text(here, self.at, false)
                 }
             }
         }
@@ -239,7 +242,7 @@ struct Inline {
         let size = count(self.text, start, '`')
         self.at += size
         let end = self.closing_ticks(size) else {
-            self.push_text(start, self.at)
+            self.push_text(start, self.at, false)
             return
         }
         let mut code = self.text[self.at..end]
@@ -265,7 +268,7 @@ struct Inline {
         let address = self.text[start..end]
         let is_mail = is_mail_address(address)
         if at(self.text, end) != '>' || !(is_mail || (has_scheme(address) && is_safe(address))) {
-            self.push_text(self.at, start)
+            self.push_text(self.at, start, false)
             self.at = start
             return
         }
@@ -379,14 +382,14 @@ struct Inline {
         let here = self.at
         self.at += 1
         let bracket = self.brackets.pop() else {
-            self.push_text(here, self.at)
+            self.push_text(here, self.at, false)
             return
         }
         let can_be_link = bracket.image || self.brackets.len() >= self.without_link
         if self.without_link > self.brackets.len() { self.without_link = self.brackets.len() }
         let target = can_be_link ? self.find_target(&bracket) : none
         let found = target else {
-            self.push_text(here, self.at)
+            self.push_text(here, self.at, false)
             return
         }
         self.at = found.end
@@ -432,6 +435,7 @@ struct Inline {
     fn add_plain(&self, out: &mut str, piece: &Piece) {
         when piece {
             Text(start, end) { out.push_str(self.text[start..end]) }
+            Safe(start, end) { out.push_str(self.text[start..end]) }
             Bracket(image) { out.push_str(image ? "![" : "[") }
             Entity(name) { add_entity(out, name) }
             Code(text) { out.push_str(&text.replace("\n", " ")) }
@@ -481,6 +485,7 @@ struct Inline {
     fn write_piece(&self, out: &mut str, piece: &Piece) {
         when piece {
             Text(start, end) { add_escaped(out, self.text[start..end]) }
+            Safe(start, end) { out.push_str(self.text[start..end]) }
             Bracket(image) { out.push_str(image ? "![" : "[") }
             Entity(name) { out.push_str(name) }
             Code(text) {
@@ -518,14 +523,40 @@ struct Inline {
     }
 }
 
-/// Returns the first character from `start` on that can have a meaning, or the end of the text.
-fn next_special(text: &str, start: usize) -> usize {
+/// Returns the first character from `start` on that can have a meaning, or the end of the text. `is_safe` becomes
+/// `false` if there is a character before it that HTML shows in another way.
+fn next_special(text: &str, start: usize, is_safe: &mut bool) -> usize {
+    let bytes = text.bytes()
     let mut i = start
-    while true {
-        let byte = text.byte(i) else { break }
-        // A `!` only starts an image.
-        if SPECIAL[byte] == 1 && (byte as char != '!' || at(text, i + 1) == '[') { break }
-        i += 1
+    while i < bytes.len() {
+        let stop = i + 16
+        while i < bytes.len() && i < stop {
+            let kind = SPECIAL[bytes[i]]
+            // A `!` only starts an image.
+            if kind == 1 && (at(text, i) != '!' || at(text, i + 1) == '[') { return i }
+            if kind == 2 { *is_safe = false }
+            i += 1
+        }
+        // In a text with few special characters, this takes a third of the time.
+        i = plain_from(bytes, i)
+    }
+    return i
+}
+
+/// Returns a place up to which there is no byte that `SPECIAL` marks, in steps of 16 bytes. The processor looks at
+/// all 16 at once.
+fn plain_from(bytes: &[u8], start: usize) -> usize {
+    let mut i = start
+    while i + 16 <= bytes.len() {
+        let mut found = 0u8
+        // Each line is for a few marked bytes and those between them, such as `=` between `<` and `>`.
+        for b in bytes[i..i + 16] {
+            found |= (b <= 10u8) as u8 | (b == 42u8) as u8
+            found |= (b.wrapping_sub(33u8) <= 1u8) as u8 | (b.wrapping_sub(38u8) <= 1u8) as u8
+            found |= (b.wrapping_sub(60u8) <= 2u8) as u8 | (b.wrapping_sub(91u8) <= 5u8) as u8
+        }
+        if found != 0 { break }
+        i += 16
     }
     return i
 }

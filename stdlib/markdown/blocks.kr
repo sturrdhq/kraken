@@ -9,7 +9,8 @@ enum Kind {
     Heading(level: int)
     Rule
     IndentedCode
-    FencedCode(fence: Fence)
+    // What is after the opening fence, such as the language.
+    FencedCode(info: &str)
     Table(sides: [Side])
     // Lines such as `[name]: /address`, which are not shown.
     Links
@@ -26,8 +27,6 @@ struct Fence {
     is_tilde: bool
     size: usize
     indent: usize
-    // What is after the opening fence, such as the language.
-    info: &str
 }
 
 /// Where the text in a column of a table goes.
@@ -36,9 +35,8 @@ enum Side { Normal, Left, Center, Right }
 struct Block {
     kind: Kind
     parent: usize
-    // The blocks in it: the first, the last, and from each one the next. It is 0 if there is none, because the
-    // page is in no other block.
-    first_kid: usize
+    // The last block in it, and the next one after it in the same block. It is 0 if there is none, because the
+    // page is in no other block. The first block in it comes right after it in the list.
     last_kid: usize
     next: usize
     // Where its text is in `Reader.text`.
@@ -49,6 +47,9 @@ struct Block {
     last_line: int
 
     fn is_empty(&self) -> bool { return self.start == self.end }
+
+    /// Returns the first block in this one, which is at `i`, or 0.
+    fn first_kid(&self, i: usize) -> usize { return self.last_kid == 0 ? 0 : i + 1 }
 }
 
 /// How a line goes on with an open block.
@@ -67,6 +68,8 @@ struct Reader {
     text: str
     // What the names in links such as `[text][name]` stand for.
     links: [str: Link]
+    // The fence of the open block, if that is code between fences.
+    fence: Fence
     // The last open block. The first block is the page.
     tip: usize
     // The block that the current line belongs to so far, and if the open blocks below it are closed.
@@ -89,6 +92,7 @@ struct Reader {
             blocks: [new_block(Kind.Page, 0, 0, 1)],
             text: str(""),
             links: [:],
+            fence: Fence(is_tilde: false, size: 0, indent: 0),
             tip: 0,
             here: 0,
             closed_rest: true,
@@ -101,6 +105,7 @@ struct Reader {
             indent: 0,
         )
         reader.text.reserve(text.len())
+        reader.blocks.reserve(8)
         for line in text.lines() { reader.read_line(line) }
         while reader.tip != 0 { reader.finish(reader.line_number) }
         return reader
@@ -132,7 +137,7 @@ struct Reader {
             let found = self.start_block(levels < 100)
             if found == Found.Line { return }
             if found == Found.Nothing {
-                self.move_to_next()
+                self.skip_spaces()
                 break
             }
             self.here = self.tip
@@ -182,7 +187,8 @@ struct Reader {
                 self.move_to_next()
                 return Next.Yes
             }
-            FencedCode(fence) {
+            FencedCode(_) {
+                let fence = &self.fence
                 let size = count(self.line, self.next, fence.is_tilde ? '~' : '`')
                 let end = after_spaces(self.line, self.next + size)
                 let is_end = self.indent < 4 && size >= fence.size && end == self.line.len()
@@ -202,6 +208,10 @@ struct Reader {
     /// Starts a new block if the line has one here.
     fn start_block(&mut self, can_hold: bool) -> Found {
         let c = at(self.line, self.next)
+        // Most lines are blank or start with a letter, and those start nothing.
+        if self.next == self.line.len() || (self.indent < 4 && is_letter(c)) {
+            return Found.Nothing
+        }
         if self.indent < 4 {
             if self.is_paragraph(self.here) {
                 if self.start_table() || self.make_heading() { return Found.Line }
@@ -220,7 +230,7 @@ struct Reader {
                 return Found.Line
             }
             if can_hold && self.start_item() { return Found.Holder }
-        } else if self.next < self.line.len() && !self.is_paragraph(self.tip) {
+        } else if !self.is_paragraph(self.tip) {
             self.move_columns(4)
             self.close_rest()
             self.add_block(Kind.IndentedCode)
@@ -272,10 +282,11 @@ struct Reader {
                 if at(self.line, i) == '`' { return false }
             }
         }
-        let info = self.line[start..before_spaces(self.line, start, self.line.len())]
-        let fence = Fence(is_tilde: mark == '~', size: size, indent: self.indent, info: info)
+        self.fence = Fence(is_tilde: mark == '~', size: size, indent: self.indent)
         self.close_rest()
-        self.add_block(Kind.FencedCode(fence))
+        self.add_block(Kind.FencedCode(
+            self.line[start..before_spaces(self.line, start, self.line.len())],
+        ))
         return true
     }
 
@@ -411,6 +422,11 @@ struct Reader {
 
     fn move_to_next(&mut self) {
         self.find_next()
+        self.skip_spaces()
+    }
+
+    /// Moves to the character that `find_next` found.
+    fn skip_spaces(&mut self) {
         self.used = self.next
         self.column += self.indent
         self.in_tab = false
@@ -452,7 +468,7 @@ struct Reader {
         while !self.can_hold(self.tip, is_item) { self.finish(self.line_number - 1) }
         let new = self.blocks.len()
         let last = self.blocks[self.tip].last_kid
-        if last == 0 { self.blocks[self.tip].first_kid = new } else { self.blocks[last].next = new }
+        if last != 0 { self.blocks[last].next = new }
         self.blocks[self.tip].last_kid = new
         self.blocks.push(new_block(kind, self.tip, self.text.len(), self.line_number))
         self.tip = new
@@ -532,7 +548,6 @@ fn new_block(kind: Kind, parent: usize, start: usize, line: int) -> Block from k
     return Block(
         kind: kind,
         parent: parent,
-        first_kid: 0,
         last_kid: 0,
         next: 0,
         start: start,

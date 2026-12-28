@@ -11,7 +11,7 @@ struct Writer {
 
     /// Writes the blocks in a block. In a `tight` list, paragraphs have no tags of their own.
     fn write_blocks(&mut self, i: usize, tight: bool) {
-        let mut kid = self.blocks[i].first_kid
+        let mut kid = self.blocks[i].first_kid(i)
         while kid != 0 {
             self.write_block(kid, tight)
             kid = self.blocks[kid].next
@@ -68,8 +68,8 @@ struct Writer {
                 add_escaped(&mut self.page.html, text)
                 self.add("</code></pre>\n")
             }
-            FencedCode(fence) {
-                let language = first_word(fence.info)
+            FencedCode(info) {
+                let language = first_word(info)
                 self.start_line()
                 self.add("<pre><code")
                 if !language.is_empty() {
@@ -86,7 +86,9 @@ struct Writer {
     }
 
     fn write_heading(&mut self from text, level: int, text: &str) {
-        self.inline.read(text, next_special(text, 0))
+        let mut is_safe = true
+        let first = next_special(text, 0, &mut is_safe)
+        self.inline.read(text, first, is_safe)
         let plain = self.inline.plain()
         let slug = self.new_slug(&plain)
         self.start_line()
@@ -173,19 +175,26 @@ struct Writer {
     }
 
     fn write_text(&mut self from text, text: &str) {
-        let first = next_special(text, 0)
+        let mut is_safe = true
+        let first = next_special(text, 0, &mut is_safe)
         if first == text.len() {
-            add_escaped(&mut self.page.html, text)
+            if is_safe {
+                self.page.html.push_str(text)
+            } else {
+                add_escaped(&mut self.page.html, text)
+            }
             return
         }
-        self.inline.read(text, first)
+        self.inline.read(text, first, is_safe)
         self.inline.write(&mut self.page.html)
     }
 
     /// The same for a text that isn't in `text` like this, so `inline` can't keep it.
     fn write_changed(&mut self, text: &str) {
         let mut inline = Inline.new(self.inline.links, self.inline.room)
-        inline.read(text, next_special(text, 0))
+        let mut is_safe = true
+        let first = next_special(text, 0, &mut is_safe)
+        inline.read(text, first, is_safe)
         inline.write(&mut self.page.html)
         self.inline.room = inline.room
     }
@@ -202,7 +211,7 @@ struct Writer {
 /// Tells if there are no blank lines between the items of a list, or between the blocks in an item.
 fn is_tight(blocks: &[Block], list: usize) -> bool {
     if has_gap(blocks, list) { return false }
-    let mut item = blocks[list].first_kid
+    let mut item = blocks[list].first_kid(list)
     while item != 0 {
         if has_gap(blocks, item) { return false }
         item = blocks[item].next
@@ -211,7 +220,7 @@ fn is_tight(blocks: &[Block], list: usize) -> bool {
 }
 
 fn has_gap(blocks: &[Block], i: usize) -> bool {
-    let mut kid = blocks[i].first_kid
+    let mut kid = blocks[i].first_kid(i)
     while kid != 0 {
         let next = blocks[kid].next
         if next != 0 && blocks[next].first_line != blocks[kid].last_line + 1 { return true }
