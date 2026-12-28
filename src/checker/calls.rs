@@ -2564,6 +2564,16 @@ impl<'a> FnChecker<'a> {
             return self.check_number_op(op, method, (object, &recv, len), deref_place.as_ref(), args, span);
         }
 
+        if LetterOp::is_for(&base_ty) && LetterOp::method(&method.name).is_some() {
+            if !args.is_empty() {
+                self.mistake("argument-form", format!("`.{}()` takes no arguments", method.name), span);
+            }
+            if let Some(p) = &deref_place {
+                self.check_place_not_locked(p, false, "use", object.span);
+            }
+            return ExprInfo::primitive(Type::Bool);
+        }
+
         match base_ty {
             Type::Float(_) => match method.name.as_str() {
                 "is_nan" | "is_inf" | "is_finite" => {

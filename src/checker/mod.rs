@@ -6,8 +6,8 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    CLayout, Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, ListOp, MAX_ARRAY_BYTES,
-    NumberOp, REPLACE, StructDef, TextOp, Type, TypeRegistry, UnionChange, UnionStep, VariantDef, has_unknown_ty, is_view,
+    CLayout, Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ItemsOp, LetterOp, ListOp,
+    MAX_ARRAY_BYTES, NumberOp, REPLACE, StructDef, TextOp, Type, TypeRegistry, UnionChange, UnionStep, VariantDef, has_unknown_ty, is_view,
     item_expected, pointee_expected,
 };
 

@@ -3075,3 +3075,36 @@ fn main() {}
 //> 2 |     return when x {
 //>   |            ^^^^^^^^ missing `none`
 //>   = help: add a `_` arm to match the rest
+
+=== names of other languages for the kind of a letter
+fn main() {
+    let c = 'a'
+    print(c.isalpha(), c.is_alphanumeric())
+    print("a".is_digit(), c.is_digit(1))
+}
+//> error: `char` has no method `isalpha`
+//>  --> main.kr:3:13
+//>   |
+//> 3 |     print(c.isalpha(), c.is_alphanumeric())
+//>   |             ^^^^^^^
+//>   = help: write `is_letter()`
+//>
+//> error: `char` has no method `is_alphanumeric`
+//>  --> main.kr:3:26
+//>   |
+//> 3 |     print(c.isalpha(), c.is_alphanumeric())
+//>   |                          ^^^^^^^^^^^^^^^
+//>   = help: write `is_letter() || is_digit()`
+//>
+//> error: `&str` has no method `is_digit`
+//>  --> main.kr:4:15
+//>   |
+//> 4 |     print("a".is_digit(), c.is_digit(1))
+//>   |               ^^^^^^^^
+//>   = help: only a `char` and a `u8` have `is_digit()`
+//>
+//> error: `.is_digit()` takes no arguments
+//>  --> main.kr:4:27
+//>   |
+//> 4 |     print("a".is_digit(), c.is_digit(1))
+//>   |                           ^^^^^^^^^^^^^

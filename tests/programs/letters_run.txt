@@ -311,3 +311,81 @@ fn main() {
 }
 //> 97 98 10 true true [97, 98, 99, 100, 101, 102] [[13, 10], [34, 39]] a [48, 48, 48]
 //> next
+=== what kind of letter
+struct Word { first: char, bytes: [u8] }
+
+fn kinds(c: char) -> str { return f"{c.is_digit()} {c.is_letter()} {c.is_space()}" }
+
+fn of_byte(b: &u8) -> str { return f"{b.is_digit()} {b.is_letter()} {b.is_space()}" }
+
+fn only_letters(text: &str) -> bool {
+    for c in text { if !c.is_letter() { return false } }
+    return true
+}
+
+fn main() {
+    for c in "7zÉ中_\u{a0}\u{2003}\t٣" { print(kinds(c)) }
+    for b in "0Zz@[`{/: \u{b}é".bytes() { print(b, of_byte(&b)) }
+    let word = Word(first: 'ß', bytes: "a1".bytes().copy())
+    print(word.first.is_letter(), word.bytes[1].is_digit(), (word.bytes[0] - 32).is_letter())
+    // A word can have signs that aren't letters.
+    for w in ["Straße", "भारत", "पानी", "हिन्दी", "नमस्ते", "ที่", "தமிழ்", "e\u{301}"] {
+        print(only_letters(w))
+    }
+}
+//> true false false
+//> false true false
+//> false true false
+//> false true false
+//> false false false
+//> false false true
+//> false false true
+//> false false true
+//> false false false
+//> 48 true false false
+//> 90 false true false
+//> 122 false true false
+//> 64 false false false
+//> 91 false false false
+//> 96 false false false
+//> 123 false false false
+//> 47 false false false
+//> 58 false false false
+//> 32 false false true
+//> 11 false false true
+//> 195 false false false
+//> 169 false false false
+//> true true true
+//> true
+//> true
+//> true
+//> false
+//> false
+//> false
+//> false
+//> false
+=== a method of the program wins
+trait Kind {
+    fn is_letter(self) -> str
+
+    fn is_space(&self) -> int { return 5 }
+}
+
+impl Kind for char {
+    fn is_letter(self) -> str { return "mine" }
+}
+
+impl Kind for u8 {
+    fn is_letter(self) -> str { return "also mine" }
+}
+
+fn ask[T: Kind](x: T) -> str { return f"{x.is_space()} {x.is_letter()}" }
+
+fn main() {
+    let c = 'a'
+    let b: u8 = 'b'
+    print(c.is_letter(), b.is_letter(), c.is_space(), c.is_digit())
+    print(ask(c), ask(b))
+}
+//> mine also mine 5 false
+//> 5 mine 5 also mine

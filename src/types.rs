@@ -662,6 +662,46 @@ impl TextOp {
     }
 }
 
+/// The methods of a letter that ask what kind it is. A `char` and a `u8` have them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LetterOp {
+    /// 0 to 9
+    IsDigit,
+    /// What Unicode calls alphabetic. For a `u8`, a to z and A to Z.
+    IsLetter,
+    /// The white space that `trim` takes away. For a `u8` only the one of ASCII.
+    IsSpace,
+}
+
+impl LetterOp {
+    pub fn method(name: &str) -> Option<Self> {
+        match name {
+            "is_digit" => Some(Self::IsDigit),
+            "is_letter" => Some(Self::IsLetter),
+            "is_space" => Some(Self::IsSpace),
+            _ => None,
+        }
+    }
+
+    /// Whether a value of this type has these methods.
+    pub fn is_for(ty: &Type) -> bool {
+        matches!(ty, Type::Char | Type::Int(IntType::U8))
+    }
+
+    /// What to write for a method of another language, such as `isalpha`.
+    pub fn instead_of(name: &str) -> Option<&'static str> {
+        let short = name.to_lowercase().replace('_', "");
+        let kind = short.strip_prefix("is")?;
+        Some(match kind.strip_prefix("ascii").unwrap_or(kind) {
+            "digit" | "numeric" | "number" => "`is_digit()`",
+            "alpha" | "alphabetic" | "letter" => "`is_letter()`",
+            "whitespace" | "space" | "blank" => "`is_space()`",
+            "alnum" | "alphanumeric" => "`is_letter() || is_digit()`",
+            _ => return None,
+        })
+    }
+}
+
 /// The methods that change a whole list, and ask a closure about its items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemsOp {

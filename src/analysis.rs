@@ -70,6 +70,8 @@ pub enum On {
     SignedInt,
     UnsignedInt,
     Int,
+    /// A `char` or a `u8`.
+    Letter,
     /// The type `char` itself, as in `char.from(65)`.
     CharType,
     /// The type `str` itself, as in `str.from_utf8(bytes)`.
@@ -753,6 +755,29 @@ pub const METHODS: &[Method] = &[
         "This number, or the end of the range that is closest to it. Panics if `low` is above `high`.",
     ),
     method(
+        On::Letter,
+        "is_digit",
+        "is_digit() -> bool",
+        false,
+        "True for 0 to 9.",
+    ),
+    method(
+        On::Letter,
+        "is_letter",
+        "is_letter() -> bool",
+        false,
+        "True for a letter of any language, such as `é` or `中`. For a `u8`, only a to z and A to Z are letters. \
+         It looks at one `char`, and words in some languages also have signs that aren't letters.",
+    ),
+    method(
+        On::Letter,
+        "is_space",
+        "is_space() -> bool",
+        false,
+        "True for a space, a tab, the end of a line and other white space, as `trim` takes it away. For a `u8`, only \
+         white space of ASCII counts.",
+    ),
+    method(
         On::SignedInt,
         "abs",
         "abs() -> Self",
@@ -890,9 +915,11 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
                 )
     );
     let is_bytes = is_bytes(ty.target());
+    let is_letter = matches!(ty.target(), Ty::Named(name) if name == "char" || name == "u8");
     let fits = move |m: &&Method| {
         Some(m.on) == on
             || (is_bytes && m.on == On::Bytes)
+            || (is_letter && m.on == On::Letter)
             || (is_text_list && m.on == On::TextList)
             || (is_value && m.on == On::Any)
             || (is_value && m.on == On::Value && on != Some(On::Optional))
@@ -6873,7 +6900,8 @@ impl Walker {
             ) => target.settled(),
             ("checked_add" | "checked_sub" | "checked_mul", target) => Ty::opt(target.settled()),
             ("is_empty" | "contains" | "starts_with" | "ends_with", _)
-            | ("is_some" | "is_none" | "is_nan" | "is_inf" | "is_finite", _) => Ty::named("bool"),
+            | ("is_some" | "is_none" | "is_nan" | "is_inf" | "is_finite", _)
+            | ("is_digit" | "is_letter" | "is_space", _) => Ty::named("bool"),
             _ => Ty::Unknown,
         }
     }
@@ -7594,8 +7622,8 @@ fn method_of(
     let ty = ty.target();
     let children = match ty.parts().and_then(|(owner, _)| globals.get(owner)) {
         Some(&parent) => &symbols[parent].children,
-        // What the language gives to these types comes first.
-        None if methods_on(ty).any(|m| m.name == name) => return None,
+        // What the language gives to these types comes first, except for the methods of a letter.
+        None if methods_on(ty).any(|m| m.name == name && m.on != On::Letter) => return None,
         None => built_in.get(built_in_name(ty)?)?,
     };
     let is_it = |&id: &SymbolId| symbols[id].name == name && symbols[id].kind == Kind::Method;

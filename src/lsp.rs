@@ -5000,7 +5000,8 @@ impl Doc {
             items.extend(self.methods_of(self.analysis.methods(id), Some(value), snippets));
         } else {
             let added = self.analysis.methods_of_built_in(ty.target());
-            let is_new = |m: &&Symbol| !methods_on(ty).any(|known| known.name == m.name);
+            // One of the program is used instead of a built-in one for letters.
+            let is_new = |m: &&Symbol| !methods_on(ty).any(|known| known.name == m.name && known.on != On::Letter);
             items.extend(self.methods_of(added.filter(is_new), Some(value), snippets));
             for of_trait in &value.limits {
                 let functions = self.analysis.methods(*of_trait);
@@ -5017,6 +5018,7 @@ impl Doc {
                 _ if value.is_new && m.changes && !m.signature.contains("->") => false,
                 "copy" => !is_mut && can_copy(&ty.copied()),
                 "extend" => can_copy(ty.target()),
+                _ if m.on == On::Letter => self.analysis.method_of(ty, m.name).is_none(),
                 _ => true,
             };
             let methods = methods_on(ty).filter(can_run);
@@ -6825,6 +6827,31 @@ fn main() {
     print(c.area(2), Shape.area(&c, 3), p.area(4), n.area(by: 5), Other().area(), 5.area(1))
 }
 ";
+
+    /// A `char` and a `u8` have `is_letter`, unless the program has one of its own for them.
+    #[test]
+    fn the_kind_of_a_letter() {
+        let kinds = |before: &str, ty: &str| -> Vec<String> {
+            let all = labels(&format!("{before}fn f(x: {ty}) {{\n    x.|\n}}\n"));
+            all.into_iter().filter(|name| name.starts_with("is_")).collect()
+        };
+        for ty in ["char", "u8", "&char", "&mut u8"] {
+            assert_eq!(kinds("", ty), ["is_digit", "is_letter", "is_space"], "{ty}");
+        }
+        for ty in ["int", "u16", "bool"] {
+            assert_eq!(kinds("", ty), [""; 0], "{ty}");
+        }
+        let own = "trait Kind {\n    /// Mine.\n    fn is_letter(self) -> str\n}\nimpl Kind for char {\n    fn is_letter(self) -> str { return \"\" }\n}\n";
+        let mut names = kinds(own, "char");
+        names.sort();
+        assert_eq!(names, ["is_digit", "is_letter", "is_space"]);
+        assert_eq!(kinds(own, "u8"), ["is_digit", "is_letter", "is_space"]);
+        let call = "fn f(c: char, b: u8) { print(c.is_letter(), b.is_letter()) }\n";
+        let on = |before: &str, at: &str| hover(&format!("{before}{}", call.replace(at, &format!("{}|{}", &at[..4], &at[4..]))));
+        assert!(on("", "c.is_letter").contains("True for a letter of any language"));
+        assert!(on(own, "c.is_letter").contains("-> str"));
+        assert!(on(own, "b.is_letter").contains("True for a letter of any language"));
+    }
 
     #[test]
     fn a_function_of_a_trait_has_one_name() {

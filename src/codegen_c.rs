@@ -25,22 +25,22 @@ use crate::cpu::Cpu;
 use crate::c_reach::ReachesC;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
-    BlockId, Case, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
+    BlockId, Case, FloatMathBinary, FloatMathUnary, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
     IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrTerm, IrVariant, IrWay, LocalId,
-    Printed, SHOW, is_way_from_c,
+    Pred, Printed, SHOW, is_way_from_c,
 };
 use crate::kept_branches::kept_branches;
 use crate::names::{module_of, outermost};
 use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
-    KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
+    KRAKEN_LETTERS_H, KRAKEN_LETTERS_TABLE_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
     KRAKEN_TEXT_H, KRAKEN_TLS_H, awslc,
 };
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
 use crate::types::{
-    CLayout, CPlace, ConstVal, FloatType, FnType, IntType, ItemsOp, ListOp, NumberOp, TEXT_OF, TextOp, Type, TypeRegistry,
+    CLayout, CPlace, ConstVal, FloatType, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, TEXT_OF, TextOp, Type, TypeRegistry,
     is_nullable_pointer, is_shown_in_steps, is_view,
 };
 
@@ -996,6 +996,12 @@ impl<'a> CGenerator<'a> {
         self.out.push_str(CALLED_BY_C);
     }
 
+    /// Whether the program calls `is_letter()` for a `char`. Only then it gets the table of all letters.
+    fn asks_for_letters(&self) -> bool {
+        let is_question = |i: &IrInst| matches!(i, IrInst::Is { pred: Pred::Char(LetterOp::IsLetter), .. });
+        self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts).any(is_question)
+    }
+
     /// The part of the runtime for `std/random`, if the program has this module. `before` is what C has to know before it.
     fn emit_random_runtime(&mut self, before: &str, has_tasks: bool) {
         if !self.module.functions.iter().any(|f| f.name == RANDOM_STEP) {
@@ -1169,6 +1175,10 @@ impl<'a> CGenerator<'a> {
         }
         self.emit_kept_runtime(uses_sync);
         self.emit_random_runtime("#define KR_RANDOM_PARTS 1\n", uses_sync);
+        if self.asks_for_letters() {
+            self.out.push_str("#define KR_LETTERS_PARTS 1\n");
+            self.out.push_str(KRAKEN_LETTERS_H);
+        }
         self.out.push_str("\n/* Generated Types */\n");
         self.emit_forward_typedefs();
         self.emit_container_headers();
@@ -1264,6 +1274,10 @@ impl<'a> CGenerator<'a> {
         self.out
             .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
         self.emit_random_runtime("#define KR_RANDOM_HERE 1\n", false);
+        if self.asks_for_letters() {
+            self.out.push_str("#define KR_LETTERS const\n");
+            self.out.push_str(KRAKEN_LETTERS_TABLE_H);
+        }
         self.emit_consts();
         self.emit_sharded_non_inline_helper_defs();
         if !radix_sort_fns.is_empty() {
@@ -1430,6 +1444,11 @@ impl<'a> CGenerator<'a> {
         }
         self.emit_kept_runtime(uses_sync);
         self.emit_random_runtime("", uses_sync);
+        if self.asks_for_letters() {
+            self.out.push_str("#define KR_LETTERS static const\n");
+            self.out.push_str(KRAKEN_LETTERS_TABLE_H);
+            self.out.push_str(KRAKEN_LETTERS_H);
+        }
         self.out.push_str("\n/* ============================================================================\n");
         self.out.push_str(" * Generated Types\n");
         self.out.push_str(" * ============================================================================ */\n\n");
@@ -9352,11 +9371,18 @@ impl<'a> CGenerator<'a> {
                 };
                 writeln!(self.out, "    v{dst} = {expr};").unwrap();
             }
-            IrInst::FloatPred { dst, val, pred } => {
+            IrInst::Is { dst, val, pred } => {
                 let call = match pred {
-                    FloatPred::Nan => format!("(isnan(v{val}) != 0)"),
-                    FloatPred::Inf => format!("(isinf(v{val}) != 0)"),
-                    FloatPred::Finite => format!("(isfinite(v{val}) != 0)"),
+                    Pred::Nan => format!("(isnan(v{val}) != 0)"),
+                    Pred::Inf => format!("(isinf(v{val}) != 0)"),
+                    Pred::Finite => format!("(isfinite(v{val}) != 0)"),
+                    // `|` and one comparison each, so that clang can look at many of them at once.
+                    Pred::Byte(LetterOp::IsDigit) => format!("(uint8_t)(v{val} - 48u) < 10u"),
+                    Pred::Byte(LetterOp::IsLetter) => format!("(uint8_t)((v{val} | 32u) - 97u) < 26u"),
+                    Pred::Byte(LetterOp::IsSpace) => format!("(v{val} == 32u) | ((uint8_t)(v{val} - 9u) < 5u)"),
+                    Pred::Char(LetterOp::IsDigit) => format!("v{val} - 48u < 10u"),
+                    Pred::Char(LetterOp::IsLetter) => format!("kr_is_letter(v{val})"),
+                    Pred::Char(LetterOp::IsSpace) => format!("kr_is_space(v{val})"),
                 };
                 writeln!(self.out, "    v{dst} = {call};").unwrap();
             }
@@ -14462,7 +14488,7 @@ fn classify_inst_for_hoist(
         | IrInst::Cast { dst, val, .. }
         | IrInst::MakeSome { dst, val, .. }
         | IrInst::ArrayRepeat { dst, val, .. }
-        | IrInst::FloatPred { dst, val, .. }
+        | IrInst::Is { dst, val, .. }
         | IrInst::FloatMathUnary { dst, val, .. }
         | IrInst::IntAbs { dst, val, .. } => {
             disq!(*dst);
@@ -14817,7 +14843,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::ListSlice { dst, .. }
         | IrInst::ReadFile { dst, .. }
         | IrInst::CloneVal { dst, .. }
-        | IrInst::FloatPred { dst, .. }
+        | IrInst::Is { dst, .. }
         | IrInst::FloatMathUnary { dst, .. }
         | IrInst::FloatMathBinary { dst, .. }
         | IrInst::IntAbs { dst, .. }
@@ -15980,7 +16006,7 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         | IrInst::Cast { val, .. }
         | IrInst::MakeSome { val, .. }
         | IrInst::ArrayRepeat { val, .. }
-        | IrInst::FloatPred { val, .. }
+        | IrInst::Is { val, .. }
         | IrInst::FloatMathUnary { val, .. }
         | IrInst::IntAbs { val, .. } => on_read(*val),
         IrInst::Clamp { val, low, high, .. } => [val, low, high].into_iter().for_each(|id| on_read(*id)),

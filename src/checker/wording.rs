@@ -6,7 +6,7 @@ use super::*;
 use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
 use crate::names::{IN_MODULE, c_name, module_of};
-use crate::types::{IntType, SigPlaces, TraitDef, built_in_members};
+use crate::types::{IntType, LetterOp, SigPlaces, TraitDef, built_in_members};
 
 /// A name that can be used, and where it is declared. Something built in has no place.
 pub(super) type Known<'n> = (&'n str, Span);
@@ -138,6 +138,8 @@ pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> 
         Type::Optional(_) => &[On::Optional],
         Type::Float(_) => &[On::Float],
         Type::Int(it) if it.is_signed() => &[On::SignedInt, On::Int],
+        Type::Int(IntType::U8) => &[On::UnsignedInt, On::Int, On::Letter],
+        Type::Char => &[On::Letter],
         Type::Int(_) => &[On::UnsignedInt, On::Int],
         _ => &[],
     };
@@ -146,8 +148,12 @@ pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> 
 }
 
 /// True if the language gives the built-in type `owner` something with this name: a constant such as `int.max`, a
-/// function such as `char.from`, or a method.
+/// function such as `char.from`, or a method. The methods of `LetterOp` don't count, because one of the program is used
+/// instead of them.
 pub(super) fn is_built_in_member(owner: &str, name: &str) -> bool {
+    if LetterOp::method(name).is_some() {
+        return false;
+    }
     let ty = built_in_type(owner);
     built_in_members(owner).iter().any(|member| member == name)
         || ty.is_some_and(|ty| built_in_methods(&ty).any(|method| method == name))
@@ -270,6 +276,11 @@ impl<'a> FnChecker<'a> {
         let mut own = owner.map(|owner| self.known_methods(owner, true)).unwrap_or_default();
         if let Some(owner) = TypeRegistry::owner_name(ty) {
             own.extend(self.functions_by_traits(owner, true, method.span));
+        }
+        if let Some(better) = LetterOp::instead_of(name).filter(|_| own.is_empty()) {
+            let is_one = LetterOp::is_for(ty.behind_pointers());
+            let help = if is_one { format!("write {better}") } else { format!("only a `char` and a `u8` have {better}") };
+            return found.with_help(help);
         }
         let built_in = built_in_methods(ty).map(|name| (name, Span::default()));
         let found = or_similar(found, name, built_in.chain(own), "defined here");

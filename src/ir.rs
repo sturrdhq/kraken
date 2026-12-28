@@ -8,8 +8,8 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, NumberOp, REPLACE, SigPlaces,
-    TEXT_OF, TextOp, Type, TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
+    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, LetterOp, ListOp, NumberOp, REPLACE,
+    SigPlaces, TEXT_OF, TextOp, Type, TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
     pointee_expected, version_name,
 };
 
@@ -226,10 +226,14 @@ pub enum IrConst {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FloatPred {
+pub enum Pred {
     Nan,
     Inf,
     Finite,
+    /// What kind of letter a `u8` is.
+    Byte(LetterOp),
+    /// The same for a `char`.
+    Char(LetterOp),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -853,10 +857,11 @@ pub enum IrInst {
         src_ty: Type,
         dst_ty: Type,
     },
-    FloatPred {
+    /// Asks a number or a letter what kind it is.
+    Is {
         dst: LocalId,
         val: LocalId,
-        pred: FloatPred,
+        pred: Pred,
     },
     FloatMathUnary {
         dst: LocalId,
@@ -1307,7 +1312,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     | IrInst::StrLines { dst, s: src, .. }
                     | IrInst::ReadFile { dst, path: src }
                     | IrInst::CloneVal { dst, src, .. }
-                    | IrInst::FloatPred { dst, val: src, .. }
+                    | IrInst::Is { dst, val: src, .. }
                     | IrInst::FloatMathUnary { dst, val: src, .. }
                     | IrInst::IntAbs { dst, val: src, .. } => {
                         check_local(*dst, "dst", &mut errors);
@@ -1964,7 +1969,7 @@ fn fmt_inst(inst: &IrInst) -> String {
         }
         IrInst::ReadFile { dst, path } => format!("%{dst} = read_file(%{path})"),
         IrInst::CloneVal { dst, src, .. } => format!("%{dst} = clone(%{src})"),
-        IrInst::FloatPred { dst, val, pred } => format!("%{dst} = {pred:?}(%{val})"),
+        IrInst::Is { dst, val, pred } => format!("%{dst} = {pred:?}(%{val})"),
         IrInst::FloatMathUnary { dst, val, op, .. } => format!("%{dst} = {op:?}(%{val})"),
         IrInst::FloatMathBinary {
             dst,
@@ -8175,6 +8180,19 @@ impl<'a> FnLowerer<'a> {
 
         let recv = self.value_behind_pointers(recv);
         let (base_ty, is_ref) = unwrap_ref_type(&self.locals[recv].ty);
+        if let Some(op) = LetterOp::method(&method.name)
+            && LetterOp::is_for(&base_ty)
+        {
+            let pred = if base_ty == Type::Char { Pred::Char(op) } else { Pred::Byte(op) };
+            let mut val = recv;
+            if is_ref {
+                val = self.new_local("_deref", base_ty);
+                self.emit(IrInst::LoadPlace { dst: val, place: IrPlace::Deref(recv) });
+            }
+            let dst = self.new_local("_is", Type::Bool);
+            self.emit(IrInst::Is { dst, val, pred });
+            return Some(dst);
+        }
         match base_ty {
             Type::Float(ft) => {
                 let recv = if is_ref {
@@ -8190,12 +8208,12 @@ impl<'a> FnLowerer<'a> {
                 match method.name.as_str() {
                     "is_nan" | "is_inf" | "is_finite" => {
                         let pred = match method.name.as_str() {
-                            "is_nan" => FloatPred::Nan,
-                            "is_inf" => FloatPred::Inf,
-                            _ => FloatPred::Finite,
+                            "is_nan" => Pred::Nan,
+                            "is_inf" => Pred::Inf,
+                            _ => Pred::Finite,
                         };
                         let dst = self.new_local("_fpred", Type::Bool);
-                        self.emit(IrInst::FloatPred {
+                        self.emit(IrInst::Is {
                             dst,
                             val: recv,
                             pred,

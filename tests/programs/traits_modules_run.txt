@@ -265,3 +265,28 @@ fn main() {
     print(db, db.prepare("select 1") else err { print(err); return })
 }
 //> Db(..) Stmt(..)
+
+=== own_methods_of_a_letter
+--- main.kr
+import Kind from "kinds"
+import other from "other"
+
+fn ask[T: Kind](x: T) -> str { return x.is_letter() }
+
+fn main() {
+    print('a'.is_letter(), 'a'.is_space(), ask('b'), Kind.is_letter('c'))
+    print(other())
+}
+--- kinds.kr
+pub trait Kind {
+    fn is_letter(self) -> str
+}
+
+impl Kind for char {
+    fn is_letter(self) -> str { return f"mine {self}" }
+}
+--- other.kr
+/// The trait isn't imported here.
+pub fn other() -> bool { return 'a'.is_letter() }
+//> mine a false mine b mine c
+//> true

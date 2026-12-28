@@ -58,6 +58,11 @@ let ratio: f64 = 0.5
     that is written there. `let c = 'a'` is a `char`, and `c as u8` still says that it becomes a number. `'é'` has 2 bytes, so it is an
     error there. It costs nothing: the C code has the number. `kraken lint` takes an `as u8` away that isn't needed any more.
   - **String literals**: `"hello"` is a `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). Where a `str` is needed, it is a `str` of its own: `User(name: "Ada")`. See [A `&str` where a `str` is needed](#a-str-where-a-str-is-needed).
+  - A letter can be asked what it is, as a `char` and as a `u8`: `c.is_digit()` (0 to 9), `c.is_letter()` and `c.is_space()`. For a `char`,
+    letters are the ones of all languages (what Unicode calls alphabetic, as in Rust), and white space is what `trim` takes away. For a `u8`,
+    only the ones of ASCII count, because `é` has two bytes. `is_letter()` looks at one `char`, and words in some languages also have signs
+    that aren't letters. If the program has a trait with a function of the same name for `char` or `u8`, that one is used. Only a program
+    that calls `is_letter()` for a `char` has the table of all letters, which takes 3.9 KB.
 - **No implicit conversions**: Different widths, signed/unsigned types, and floats never mix silently (`u8 + i32` is a compile error). Use explicit `as` casts (`b as i32`, `count as f64`). Optional `?` types are disallowed directly after `as` so `x as int ? a : b` always parses unambiguously as `(x as int) ? a : b`.
 - **Built-in numeric constants**:
   - `.min`, `.max` on every integer and float type (`u8.max`, `i32.min`, `i128.max`, `int.max`, `f32.max`)

@@ -1661,6 +1661,13 @@ KR_UNUSED static inline bool kr_is_ascii_space(uint8_t b) {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';
 }
 
+/* White space as `trim` takes it away: what Unicode calls White_Space. */
+KR_UNUSED static inline bool kr_is_space(uint32_t c) {
+    if (c < 0x80u) return (c == ' ') | (c - '\t' < 5u);
+    return c == 0x85u || c == 0xA0u || c == 0x1680u || c - 0x2000u <= 0xAu || c == 0x2028u || c == 0x2029u
+        || c == 0x202Fu || c == 0x205Fu || c == 0x3000u;
+}
+
 /* How many bytes the white space at `p` has if it isn't ASCII, or 0 if something else is there.
  * These are the characters that Unicode calls White_Space, the same ones as in Rust and Go. */
 KR_UNUSED static inline size_t kr_wide_space(const uint8_t* p, size_t len) {
@@ -2566,6 +2573,12 @@ pub static KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
 /// Writes the list of functions that led to a crash. A file of its own, which is compiled once and then kept.
 pub static KRAKEN_CALLS_C: &str = include_str!("runtime/calls.c");
 
+/// `is_letter()` of a `char`. Needs `KRAKEN_RUNTIME_H` before it.
+pub static KRAKEN_LETTERS_H: &str = include_str!("runtime/letters.h");
+
+/// The table for `KRAKEN_LETTERS_H`.
+pub static KRAKEN_LETTERS_TABLE_H: &str = include_str!("runtime/letters_table.h");
+
 /// `std/random`. Needs `KRAKEN_RUNTIME_H` before it.
 pub static KRAKEN_RANDOM_H: &str = include_str!("runtime/random.h");
 
@@ -2637,6 +2650,8 @@ pub mod awslc;
 
 pub mod libdeflate;
 
+#[cfg(test)]
+mod letters_tests;
 #[cfg(test)]
 mod std_tests;
 
