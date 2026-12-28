@@ -765,6 +765,68 @@ static void large_is(const KrStr* got, size_t len) {
     kr_str_drop(&all);
 }
 
+static atomic_ullong large_bytes;
+static atomic_ullong large_sum;
+static atomic_int large_readers;
+
+/* Reads until the end, and throws the list away now and then. */
+static void large_reads(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got = {NULL, 0, 0};
+    for (size_t n = 1, i = 0; n > 0; i++) {
+        got.len = 0;
+        CHECK(kr_net_read(fd, &got, i % 4 == 0 ? 30000 : SIZE_MAX, 20000, &n) == 0 && n == got.len, "one of two readers");
+        unsigned long long sum = 0;
+        for (size_t at = 0; at < n; at++) sum += got.ptr[at];
+        atomic_fetch_add(&large_sum, sum);
+        atomic_fetch_add(&large_bytes, n);
+        if (i % 3 != 0) continue;
+        kr_str_drop(&got);
+        got = (KrStr){NULL, 0, 0};
+    }
+    kr_str_drop(&got);
+    kr_net_close(&fd);
+    atomic_fetch_sub(&large_readers, 1);
+}
+
+/* Two handles read from one connection at the same moment, so each can take what the other one has just counted. Every
+ * byte still arrives once, and nobody sleeps on although something is there. */
+static void large_together(void) {
+    static const size_t sizes[] = {20, 60000, 100000, 3, KR_NET_MOST, 40000, 1, KR_NET_MOST + 1u, 180000, 9000};
+    for (int round = 0; round < 40; round++) {
+        int a;
+        int b;
+        room_to_read = 200000;
+        pair(&a, &b);
+        room_to_read = 0;
+        atomic_store(&large_bytes, 0);
+        atomic_store(&large_sum, 0);
+        atomic_store(&large_readers, 2);
+        int second = kr_net_share(a);
+        kr_spawn(large_reads, &a, sizeof(a));
+        kr_spawn(large_reads, &second, sizeof(second));
+        unsigned long long bytes = 0;
+        unsigned long long sum = 0;
+        for (size_t i = 0; i < 40; i++) {
+            KrStr text = {NULL, 0, 0};
+            fill(&text, sizes[(i * 7 + (size_t)round) % (sizeof(sizes) / sizeof(sizes[0]))], i);
+            for (size_t at = 0; at < text.len; at++) sum += text.ptr[at];
+            bytes += text.len;
+            CHECK(kr_net_write(b, view(&text), 20000) == 0, "write");
+            kr_str_drop(&text);
+            /* Often both readers sleep when the next one arrives. */
+            if (i % 3 == 0) kr_time_sleep_ms(1);
+        }
+        kr_net_close(&b);
+        for (int64_t from = kr_time_timer_ns(); atomic_load(&large_readers) > 0;) {
+            CHECK(ms_since(from) < 60000, "both hear of the end");
+            kr_time_sleep_ms(1);
+        }
+        CHECK(atomic_load(&large_bytes) == bytes && atomic_load(&large_sum) == sum, "every byte once");
+    }
+}
+
 static void large(void) {
     enum { LEN = 60000, PART = 16384 };
     int a;
@@ -917,6 +979,7 @@ static void large(void) {
     kr_net_close(&a);
     kr_net_close(&b);
     kr_str_drop(&got);
+    large_together();
 }
 
 static void* send_a_lot(void* arg) {
