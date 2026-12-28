@@ -86,8 +86,8 @@ fn enums_inside_enums_need_little_code() {
     assert!(made.status.success() && made.stdout.len() < 1_500_000, "{} bytes", made.stdout.len());
 }
 
-/// `==` between two pointers asked for the same place before Kraken 0.6. In a project from then, `kraken lint --fix` writes
-/// what keeps this meaning. In one that names 0.6, or none, the values are what somebody wants.
+/// `==` between two pointers asked for the same place before Kraken 0.7. In a project from then, `kraken lint --fix` writes
+/// what keeps this meaning. In one that names 0.7, or none, the values are what somebody wants.
 #[test]
 fn older_projects_get_the_new_form_for_the_same_place() {
     let code = "struct User { id: int }
