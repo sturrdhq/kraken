@@ -4235,10 +4235,7 @@ impl<'a> CGenerator<'a> {
              extern size_t {keys}_find(const void* entries, size_t cap, size_t entry, {key} key{hash});"
         )
         .unwrap();
-        if self.has_get_or_insert(k) {
-            if Self::hash_is_a_call(k) {
-                writeln!(self.out, "extern KrMapFound {keys}_look(const void* entries, size_t cap, size_t entry, {key} key);").unwrap();
-            }
+        if self.has_get_or_insert(k) && !Self::hash_is_a_call(k) {
             writeln!(self.out, "extern size_t {keys}_add(void* map, size_t entry, {key} key, uint64_t hash);").unwrap();
         }
     }
@@ -4344,17 +4341,7 @@ impl<'a> CGenerator<'a> {
              }}"
         )
         .unwrap();
-        if self.has_get_or_insert(k) {
-            if Self::hash_is_a_call(k) {
-                writeln!(
-                    self.out,
-                    "KR_NOINLINE {link}KrMapFound {keys}_look(const void* entries, size_t cap, size_t entry, {key} key) {{\n\
-                     {find_hash}\
-                     \x20   return (KrMapFound){{ {keys}_search((const uint8_t*)entries, cap, entry, key, hash), hash }};\n\
-                     }}"
-                )
-                .unwrap();
-            }
+        if self.has_get_or_insert(k) && !Self::hash_is_a_call(k) {
             // Takes a slot for a key that isn't in the map.
             writeln!(
                 self.out,
@@ -4409,28 +4396,37 @@ impl<'a> CGenerator<'a> {
         if self.has_nothing(v) { format!("{}_nothing", self.map_names(k, v).prefix) } else { format!("{entry}.val") }
     }
 
-    /// `m.get_or_insert(key, value)`. The search also gives the hash, so a new key isn't hashed or searched again. A `str`
-    /// key comes as a `&str`, and `own` has it too if the map can keep it. Otherwise a new one is copied.
+    /// `m.get_or_insert(key, value)`. A new key isn't hashed or searched again: one call does both, or the search in place
+    /// also gives the hash. A `str` key comes as a `&str`, and `own` has it too if the map can keep it. Otherwise a new one is
+    /// copied.
     fn emit_map_get_or_insert(&mut self, k: &Type, v: &Type) {
         let MapNames { map, entry, prefix, val, lookup, .. } = self.map_names(k, v);
         let keys = self.map_keys(k);
-        let entry_val = self.entry_val(k, v, "m->entries[found.slot]");
+        let entry_val = self.entry_val(k, v, "m->entries[slot]");
         let set_val = if self.has_nothing(v) { "(void)val;".to_string() } else { format!("{entry_val} = val;") };
-        let find = if Self::hash_is_a_call(k) {
-            format!("found = {keys}_look(m->entries, m->cap, sizeof({entry}), key);")
+        let (find, is_new) = if Self::hash_is_a_call(k) {
+            let put = format!("KrMapPut put = {keys}_put(m, sizeof({entry}), key);\n    size_t slot = put.slot;");
+            (put, "!put.old")
         } else {
             // The first group of slots is searched in place, like in `_find`.
             let hash = self.emit_hash_expr(k, "key", "kr_map_salt(m->entries + m->cap, m->cap)");
             let is_it = self.emit_eq_expr(k, "m->entries[i].key", "key");
-            format!(
-                "found.hash = {hash};\n\
-                 \x20       size_t at = kr_map_start(found.hash, kr_map_mask(m->cap));\n\
+            let search = format!(
+                "size_t slot = KR_MAP_NOWHERE;\n\
+                 \x20   uint64_t hash = 0;\n\
+                 \x20   if (KR_LIKELY(m->cap != 0)) {{\n\
+                 \x20       hash = {hash};\n\
+                 \x20       size_t at = kr_map_start(hash, kr_map_mask(m->cap));\n\
                  \x20       uint64_t group = kr_map_group((const uint8_t*)(m->entries + m->cap), at);\n\
-                 \x20       uint64_t hits = kr_map_hits(group, found.hash);\n\
+                 \x20       uint64_t hits = kr_map_hits(group, hash);\n\
                  \x20       size_t i = hits != 0 ? at + kr_map_first(hits) : KR_MAP_NOWHERE;\n\
-                 \x20       if (KR_LIKELY(hits != 0 ? {is_it} : kr_map_empty(group) != 0)) found.slot = i;\n\
-                 \x20       else found.slot = {keys}_find(m->entries, m->cap, sizeof({entry}), key, found.hash);"
-            )
+                 \x20       if (KR_LIKELY(hits != 0 ? {is_it} : kr_map_empty(group) != 0)) slot = i;\n\
+                 \x20       else slot = {keys}_find(m->entries, m->cap, sizeof({entry}), key, hash);\n\
+                 \x20   }}\n\
+                 \x20   bool is_new = slot == KR_MAP_NOWHERE;\n\
+                 \x20   if (KR_UNLIKELY(is_new)) slot = {keys}_add(m, sizeof({entry}), key, hash);"
+            );
+            (search, "is_new")
         };
         let (own, store_key, drop_key) = match k {
             Type::Str => (
@@ -4453,13 +4449,9 @@ impl<'a> CGenerator<'a> {
         writeln!(
             self.out,
             "KR_UNUSED static inline {val}* {prefix}_get_or_insert({map}* m, {lookup} key{own}, {val} val) {{\n\
-             \x20   KrMapFound found = {{ KR_MAP_NOWHERE, 0 }};\n\
-             \x20   if (KR_LIKELY(m->cap != 0)) {{\n\
-             \x20       {find}\n\
-             \x20   }}\n\
-             \x20   if (KR_UNLIKELY(found.slot == KR_MAP_NOWHERE)) {{\n\
-             \x20       found.slot = {keys}_add(m, sizeof({entry}), key, found.hash);\n\
-             \x20       m->entries[found.slot].key = {store_key};\n\
+             \x20   {find}\n\
+             \x20   if (KR_UNLIKELY({is_new})) {{\n\
+             \x20       m->entries[slot].key = {store_key};\n\
              \x20       {set_val}\n\
              \x20   }}{drop}\n\
              \x20   return &{entry_val};\n\
