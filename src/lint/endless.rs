@@ -236,6 +236,8 @@ mod tests {
         check("struct Bag { items: [int]\n fn len(&self) -> usize { return self.items.len() } }\nstruct Shelf { bag: Bag\n fn len(&self) -> usize { return self.bag.len() } }\n\
                fn main() { print(Shelf(bag: Bag(items: [1])).len()) }\n");
         check("trait Show { fn show(&self) -> int }\nstruct A { n: int }\nimpl Show for A { fn show(&self) -> int { return self.@show() } }\nfn main() { print(A(n: 1).show()) }\n");
+        // The checker already refuses `self == other` here.
+        check("struct Card { n: int\n fn equals(&self, other: &Card) -> bool { return self.@equals(other) } }\nfn main() { print(Card(n: 1) == Card(n: 2)) }\n");
         // This goes to the method of another type, as soon as there is one.
         check("trait Show { fn show(&self) -> int\n fn twice(&self) -> int { return self.show() + self.show() } }\nstruct A { n: int }\n\
                impl Show for A { fn show(&self) -> int { return self.n } }\nfn main() { print(A(n: 1).twice()) }\n");
