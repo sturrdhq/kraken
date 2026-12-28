@@ -140,6 +140,7 @@ search uuid, guid, ulid, unique id, primary key -> std-uuid.html
 search date, time, timestamp, now -> std-clock.html
 search input, stdin, readline, command line, argv, arguments -> std-os.html
 search stderr -> std-os.html#eprint
+search stdout, buffer, buffered, bufwriter, bufio, print fast, fast output -> std-os.html#print-a-lot
 search shell, subprocess, run a program, command -> std-exec.html
 search web server, rest, api, router, routes -> std-http.html
 search websocket, socket, tcp, udp -> std-net.html
