@@ -69,8 +69,9 @@ impl<'a> FnChecker<'a> {
     /// Whether `info` has an entry for a variable of a block that has ended. See `ExprInfo::leave_block`.
     fn names_gone(&self, info: &ExprInfo) -> bool {
         let given = info.gives.iter().flat_map(|gives| &gives.borrows);
-        let mut all = info.borrowed_vars.iter().chain(&info.err_borrows).chain(given);
-        all.any(|b| self.vars.get(b.target).is_none_or(|var| var.gone))
+        let place = info.place.iter().flat_map(|place| place.ref_targets.iter().chain(&place.passed));
+        let mut all = info.borrowed_vars.iter().chain(&info.err_borrows).chain(given).chain(place);
+        all.any(|b| !is_there(&self.vars, b))
     }
 
     /// Evaluates a place sub-expression (`x`, `p.a`, `p.a[i]`, `*q`) without eagerly checking

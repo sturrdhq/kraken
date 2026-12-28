@@ -1,4 +1,4 @@
-// The value of a branch goes through a variable that is gone after it, and then the data changes: programs that must be refused, with the message.
+// A pointer goes through a variable of a block and leaves it, and then the data changes: programs that must be refused, with the message.
 
 === a `&mut` through a variable of the branch, or a `&`
 fn main() {
@@ -125,3 +125,64 @@ fn main() {
     print(v)
 }
 //> block result borrows data that is dropped at the end of this block
+
+=== the pointer leaves the block with `break`
+struct Item { name: str, tags: [str] }
+
+fn main() {
+    let mut items = [
+        Item(name: str("a"), tags: [str("x")]),
+        Item(name: str("b"), tags: [str("y"), str("z")]),
+    ]
+    let none_yet: [str] = []
+    let mut found: &[str] = &none_yet
+    for i in 0..2 {
+        if i == 1 {
+            let item = &mut items[i]
+            let tags = &mut item.tags
+            found = tags
+            break
+        }
+    }
+    items[1].tags.clear()
+    print(found)
+}
+//> cannot clear `items` while it is mutably borrowed
+
+=== the pointer leaves the block with `continue`
+fn main() {
+    let mut rows = [[1], [2]]
+    let other = [0]
+    let mut first: &[int] = &other
+    for i in 0..2 {
+        when i {
+            0 {
+                let all = &mut rows
+                let row = &mut all[i]
+                first = row
+                continue
+            }
+            _ { print("the other") }
+        }
+    }
+    rows = []
+    print(first)
+}
+//> cannot reassign `rows` while it is mutably borrowed
+
+=== a plain block, and a pointer in a variable outside of it
+struct View { items: &[int] }
+
+fn main() {
+    let mut xs = [1]
+    let ys = [1, 2]
+    let mut view = View(items: &ys)
+    {
+        let q = &mut xs
+        let s = &mut *q
+        view.items = s
+    }
+    xs.push(2)
+    print(view.items)
+}
+//> cannot push into `xs` while it is mutably borrowed
