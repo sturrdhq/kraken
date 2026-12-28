@@ -344,7 +344,8 @@ KR_UNUSED static int kr_fs_real_path(KrStrView path, KrStr* out) {
 /* ---- Folders ---- */
 
 KR_UNUSED static int kr_fs_by_name(const void* a, const void* b) {
-    return kr_str_cmp(*(const KrStr*)a, *(const KrStr*)b);
+    int64_t r = kr_str_cmp(*(const KrStr*)a, *(const KrStr*)b);
+    return (r > 0) - (r < 0);
 }
 
 /* The names in a folder, sorted, without "." and "..". The system gives them in
