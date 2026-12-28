@@ -181,6 +181,8 @@ pub(super) struct Findings {
     pub(super) text_copies: HashSet<Span>,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
+    /// Every `word` in `m.get_or_insert(word, 0)` that nothing reads after that, so the map can have its text.
+    pub(super) last_texts: HashSet<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
     pub(super) by_limit: HashMap<Span, (String, String)>,
     /// The calls of a function that a type parameter has because of a limit, if the `from` of the trait says that the
@@ -1637,6 +1639,7 @@ impl<'p> ProgramChecker<'p> {
                 self.registry.union_changes.append(&mut findings.union_changes);
                 self.registry.text_copies.insert(f.key(), std::mem::take(&mut findings.text_copies));
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
+                self.registry.last_texts.insert(f.key(), std::mem::take(&mut findings.last_texts));
                 if kind != BodyKind::Alone {
                     let counted = findings.counted.iter().filter_map(Type::as_fn).map(FnType::without_from);
                     self.registry.counted.extend(counted);

@@ -3210,8 +3210,13 @@ impl<'a> FnChecker<'a> {
                 "get_or_insert" => {
                     self.check_key(&k_ty, args.first().map_or(span, |key| key.span));
                     let keeps = [&k_ty, &v_ty].map(|ty| self.registry.contains_borrow(ty));
+                    let has_texts = *k_ty == Type::Str;
                     let sig = FnSig::get_or_insert(*k_ty, *v_ty, keeps);
-                    self.check_user_fn_call(&sig, Some((object, recv)), args, span)
+                    let found = self.check_user_fn_call(&sig, Some((object, recv)), args, span);
+                    if has_texts && let Some(key) = args.first() {
+                        self.give_last_text(&key.value);
+                    }
+                    found
                 }
                 "len" => {
                     if !args.is_empty() {

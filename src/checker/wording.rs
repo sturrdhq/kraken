@@ -815,6 +815,14 @@ impl<'a> FnChecker<'a> {
         !is_pointer && self.is_last_used_at(id, value.span)
     }
 
+    /// Notes that the map in `m.get_or_insert(word, 0)` can have the text of `word` itself, because nothing reads it after that.
+    pub(super) fn give_last_text(&mut self, key: &Expr) {
+        let ExprKind::Ident(name) = &key.kind else { return };
+        if self.lookup_var(name).is_some_and(|id| self.vars[id].ty == Type::Str) && self.is_last_use(key) {
+            self.findings.last_texts.insert(key.span);
+        }
+    }
+
     /// What to do with a `&x` or `&mut x` where an `x` of the type `expected` itself is needed.
     fn without_reference(&self, expected: &Type, value: &Expr, inner: &Expr, wanted: Wanted) -> (String, Edits) {
         let sign = if value.behind_ref().is_some() { "&" } else { "&mut" };
