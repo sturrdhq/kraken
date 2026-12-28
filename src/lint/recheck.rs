@@ -214,7 +214,7 @@ fn can_use_own(project: &Project, function: &Function) -> bool {
 
 /// A loop, `==` and the end of a block call these by themselves. The last one is what the compiler takes
 /// for `sync.catch_panic` with a function that has no result.
-const HIDDEN: [&str; 4] = ["next", "equals", "close", "catch_panic_only"];
+const HIDDEN: [&str; 5] = ["next", "equals", "key", "close", "catch_panic_only"];
 
 /// These are about a version of a generic function or type, such as `spawn1[&int]`. The compiler only
 /// reports them at the first place that needs the version. Without that place, another one has it.
@@ -803,6 +803,9 @@ pub fn again[T](x: T) -> int { return x.more() }
             include_str!("../../tests/programs/functions_run.txt"),
             include_str!("../../tests/programs/closing_run.txt"),
             include_str!("../../tests/programs/lengths_run.txt"),
+            include_str!("../../tests/programs/hashable_run.txt"),
+            include_str!("../../tests/programs/hashable_refused.txt"),
+            include_str!("../../tests/programs/equatable_run.txt"),
             include_str!("../../tests/programs/methods_refused.txt"),
             include_str!("../../tests/programs/generics_refused.txt"),
         ];

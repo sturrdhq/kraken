@@ -22,7 +22,7 @@ use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Module, Proje
 use crate::reach;
 use crate::span::{Diagnostic, Span};
 use crate::stdlib;
-use crate::types::{FROM, FloatType, IntType, REPLACE};
+use crate::types::{EQUALS, EQUATABLE, FROM, FloatType, IntType, REPLACE};
 
 /// Stands in the place of a name that was reported here. The checker says nothing more about it.
 pub const REPORTED: &str = "<error>";
@@ -448,14 +448,19 @@ fn is_reported(item: &Item) -> bool {
 /// Gives the functions of an `impl` the type as their owner, and a name that no other function of that
 /// type has: `shapes/Shape@app::area` for the trait `shapes::Shape` and an `impl` in the module `app`.
 /// After that, they are found like the methods of the type, and `module_of` says what they can use.
+///
+/// The `equals` of an `impl Equatable` keeps its name: it is the same as an `equals` that the type has itself, and it
+/// stands in the same module.
 pub fn name_functions(i: &mut ImplDecl) {
     let (Some(of_trait), Some(owner)) = (i.trait_name(), owner_of_impl(i)) else {
         return;
     };
     let before = format!("{}{IN_MODULE}{}::", as_path(of_trait), i.module);
+    let of_equatable = of_trait == EQUATABLE;
     let owner = owner.to_string();
     for f in &mut i.functions {
-        if !f.name.name.contains(IN_MODULE) {
+        let is_equals = of_equatable && f.name.name == EQUALS;
+        if !f.name.name.contains(IN_MODULE) && !is_equals {
             f.name.name.insert_str(0, &before);
         }
         f.owner = Some(owner.clone());

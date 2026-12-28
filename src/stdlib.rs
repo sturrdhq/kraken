@@ -1289,7 +1289,10 @@ fn wait_each_only_or_fail[E](tasks: [Task[void fails E]]) fails E {
     fail err
 }
 
-/// Sets the maximum number of concurrently live M:N tasks (`limit >= 1`).
+/// Sets how many tasks can be open at the same time, at least 1. One more `spawn` waits until one of them has ended.
+///
+/// Without this, it is 65,536 on macOS. On Linux it is a quarter of `vm.max_map_count`, but at least 16,384 and at
+/// most 65,536.
 pub fn set_task_limit(limit: usize) {}
 
 /// A queue between tasks with two ends: what one task sends into `sender`, another one takes out of

@@ -37,7 +37,7 @@ use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_LETTERS_H, KRAKEN_LETTERS_TABLE_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
-    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc,
+    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc, sixteen_h,
 };
 use crate::span::Span;
 use crate::start_values::{Place, declared_later, written_before_read};
@@ -771,6 +771,8 @@ struct CGenerator<'a> {
     called_again_by_c: HashSet<&'a str>,
     /// The functions that C calls with a closure that C can free while it runs.
     freed_while_it_runs: HashSet<&'a str>,
+    /// The functions that can have a `&` to a value of C. `None` if these can be all.
+    gets_from_c: Option<HashSet<String>>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
@@ -810,6 +812,10 @@ struct CGenerator<'a> {
     same_keys: HashSet<Type>,
     hashed_keys: HashSet<Type>,
     has_word_keys: bool,
+    /// The types whose `key` gives something that has to be closed, with the function for that.
+    ended_keys: HashSet<Type>,
+    /// Whether there is a function already that frees the new table of a map after a crash.
+    has_new_tables: bool,
     number_ops: Vec<NumberOp>,
     map_set: HashSet<(Type, Type)>,
     optionals: Vec<Type>,
@@ -936,6 +942,7 @@ impl<'a> CGenerator<'a> {
             in_unions: registry.structs_in_unions(),
             called_again_by_c: crashes::called_again_by_c(module, registry, &waits_in_c),
             freed_while_it_runs: crashes::freed_while_it_runs(module, registry),
+            gets_from_c: crashes::gets_from_c(module, registry),
             waits_in_c,
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
@@ -963,6 +970,8 @@ impl<'a> CGenerator<'a> {
             same_keys: HashSet::new(),
             hashed_keys: HashSet::new(),
             has_word_keys: false,
+            ended_keys: HashSet::new(),
+            has_new_tables: false,
             number_ops: Vec::new(),
             map_set: HashSet::new(),
             optionals: Vec::new(),
@@ -1312,6 +1321,7 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str(KRAKEN_COMPRESS_H);
             }
             if uses_bytes {
+                self.out.push_str(sixteen_h());
                 self.out.push_str(KRAKEN_BYTES_H);
             }
             if uses_crypto {
@@ -2612,15 +2622,16 @@ impl<'a> CGenerator<'a> {
     }
 
     /// For the function that makes more room in a `Deque`, which is needed so rarely. With its code inside, `push_back` is so
-    /// large that clang makes a call out of it, and that takes more time than adding a value. Also for the function that makes
-    /// the text of an error for a `try`: without it, every `try` would have a copy.
+    /// large that clang makes a call out of it, and that takes more time than adding a value. The same goes for the way to
+    /// the next node of a `BTreeMap`, which would be a part of `next`. Also for the function that makes the text of an error
+    /// for a `try`: without it, every `try` would have a copy.
     fn never_inline(&self, name: &str) -> &'static str {
         // Without this, it would depend on the cuts between the parts whether each point of the curve gets a copy of it.
         if self.sharded && name == "std/crypto::fe_times" {
             return "KR_NOINLINE ";
         }
         match self.registry.written_from.get(name).map(String::as_str) {
-            Some("std/collections::double") => "KR_NOINLINE KR_COLD ",
+            Some("std/collections::double" | "std/collections::next_above") => "KR_NOINLINE KR_COLD ",
             Some(TEXT_OF) => "KR_NOINLINE ",
             _ => "",
         }
@@ -2630,6 +2641,14 @@ impl<'a> CGenerator<'a> {
     /// did that must not be gone.
     fn keeps_caller(&self, f: &IrFunction) -> &'static str {
         if f.starts_task() || crate::crashes::is_in_c(self.registry, &f.name) { "KR_KEEPS_CALLER " } else { "" }
+    }
+
+    /// Writes the function in `btree.kr` that says if a key is a text. Kraken has no way to ask that about a `K`.
+    fn emit_is_text(&mut self, f: &IrFunction) {
+        let (key, _, ty) = &f.params[0];
+        // In several lines, or the other parts of a large program would get no copy of it.
+        let is_text = ty.behind_pointers().is_text();
+        writeln!(self.out, "{} {{\n    (void)v{key};\n    return {is_text};\n}}\n", self.fn_sig_string(f)).unwrap();
     }
 
     /// Writes one of the functions in `deque.kr` that use the field of a slot, if this slot is only a `T` in C.
@@ -3078,11 +3097,13 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
         } else {
-            // Freeing a value that closes itself calls its `close`, comparing one can call its `equals`, and showing one its `string`.
+            // Freeing a value that closes itself calls its `close`, comparing one can call its `equals`, showing one its `string`,
+            // and a map the `key` of its keys.
             for f in &self.module.functions {
                 let is_used = match f.name.rsplit_once('.') {
                     Some((owner, "close")) => self.registry.closes_itself(owner),
                     Some((owner, "equals")) => self.registry.has_equals(owner),
+                    Some(_) if self.registry.is_own_key(&f.name) => true,
                     Some((owner, name)) => self.registry.own_string(owner) == Some(name.trim_end_matches(SHOW)),
                     _ => false,
                 };
@@ -3437,23 +3458,25 @@ impl<'a> CGenerator<'a> {
              \x20       if (KR_UNLIKELY(l->data[i].len > SIZE_MAX - total)) kr_fatal(\"out of memory\");\n\
              \x20       total += l->data[i].len;\n\
              \x20   }}\n\
+             \x20   /* A short separator is one write of 8 bytes, and the next item covers what is too much. */\n\
+             \x20   uint64_t short_sep = 0;\n\
              \x20   if (l->len > 1u && sep.len > 0) {{\n\
              \x20       size_t seps = l->len - 1u;\n\
              \x20       if (KR_UNLIKELY(seps > (SIZE_MAX - total) / sep.len)) kr_fatal(\"out of memory\");\n\
              \x20       total += seps * sep.len;\n\
+             \x20       if (sep.len <= 8u) short_sep = kr_short_text(sep.ptr, sep.len);\n\
              \x20   }}\n\
              \x20   if (total == 0) return (KrStr){{ NULL, 0, 0 }};\n\
              \x20   uint8_t* buf = (uint8_t*)kr_xmalloc(total);\n\
-             \x20   size_t pos = 0;\n\
+             \x20   uint8_t* to = buf;\n\
+             \x20   uint8_t* end = buf + total;\n\
              \x20   for (size_t i = 0; i < l->len; i++) {{\n\
              \x20       if (i > 0 && sep.len > 0) {{\n\
-             \x20           memcpy(buf + pos, sep.ptr, sep.len);\n\
-             \x20           pos += sep.len;\n\
+             \x20           if (KR_LIKELY(sep.len <= 8u && end - to >= 8)) memcpy(to, &short_sep, 8);\n\
+             \x20           else kr_put_text(to, sep.ptr, sep.len);\n\
+             \x20           to += sep.len;\n\
              \x20       }}\n\
-             \x20       if (l->data[i].len > 0) {{\n\
-             \x20           memcpy(buf + pos, l->data[i].ptr, l->data[i].len);\n\
-             \x20           pos += l->data[i].len;\n\
-             \x20       }}\n\
+             \x20       to = kr_put_text(to, l->data[i].ptr, l->data[i].len);\n\
              \x20   }}\n\
              \x20   return (KrStr){{ buf, total, total }};\n\
              }}\n"
@@ -4268,6 +4291,7 @@ impl<'a> CGenerator<'a> {
              }}"
         )
         .unwrap();
+        let (new_table, new_is_used) = self.emit_new_table_guard(k);
         // `grow` moves all entries to a new table. If there also is a new key, it gives the slot of the key, which is
         // already marked.
         writeln!(
@@ -4275,6 +4299,7 @@ impl<'a> CGenerator<'a> {
             "KR_UNUSED KR_NOINLINE static size_t {keys}_grow(void* map, size_t entry, size_t cap, bool add, {key} new_key) {{\n\
              \x20   KrMapAny m = kr_map_read(map);\n\
              \x20   uint8_t* entries = (uint8_t*)kr_map_table(cap, entry);\n\
+             {new_table}\
              \x20   uint8_t* marks = entries + cap * entry;\n\
              \x20   uint64_t salt = kr_map_salt(marks, cap);\n\
              \x20   uint64_t counts = 0;\n\
@@ -4294,6 +4319,7 @@ impl<'a> CGenerator<'a> {
              \x20           marks[to] = (uint8_t)(hash >> 57);\n\
              \x20       }}\n\
              \x20       if (!more) {{\n\
+             {new_is_used}\
              \x20           kr_map_free(m.entries, m.cap, entry);\n\
              \x20           kr_map_write(map, offsetof(KrMapAny, cap), cap);\n\
              \x20           kr_map_write(map, offsetof(KrMapAny, len), m.len + add);\n\
@@ -7099,12 +7125,32 @@ impl<'a> CGenerator<'a> {
         if self.is_given_by_address(ty) { format!("&{value}") } else { value.to_string() }
     }
 
-    /// A parameter of `f` in C. Nobody else has the value behind an address, and the function keeps no pointer to it.
+    /// A parameter of `f` in C. If it is the address of a large value, nobody else has that value, and the function keeps no
+    /// pointer to it.
+    ///
+    /// `static 1` tells clang that everything a `&` points to can be read as long as the function runs, as rustc does with
+    /// `dereferenceable`. So it may read a neighbour in an array before it knows whether the program needs it, and an `if`
+    /// becomes a calculation without a guess: a search on a board of 7 x 6 takes 164 instead of 392 M cycles (Rust: 205),
+    /// together with the settings for loops in `parallel_build::FAST`.
+    ///
+    /// This is true for every `&` of Kraken, because a borrow lasts until the call is over, and nothing else can free or
+    /// change the value until then. A task can't have a `&` from outside, and what a `Mutex` or `Shared` holds isn't in the
+    /// value itself. (Rust leaves it out for an `UnsafeCell`, which is.) It isn't true for what C gives to a function that it
+    /// calls: that can be null, and C can free it before the function is done.
     fn param(&self, f: &IrFunction, id: LocalId, ty: &Type) -> String {
-        if f.is_called_by_c() || !self.is_given_by_address(ty) {
+        if !f.is_called_by_c() && self.is_given_by_address(ty) {
+            return format!("{} KR_ITS_OWN p{id}", self.c_type(ty));
+        }
+        let Type::Ref { mutable, inner } = ty else {
+            return format!("{} v{id}", self.param_type(f, ty));
+        };
+        let is_c_struct = matches!(&**inner, Type::Struct(name) if self.registry.c_structs.contains(name));
+        let is_from_c = is_c_struct || self.gets_from_c.as_ref().is_none_or(|names| names.contains(&f.name));
+        if is_from_c || ty.as_closure().is_some() || is_view(ty) {
             return format!("{} v{id}", self.param_type(f, ty));
         }
-        format!("{} KR_ITS_OWN p{id}", self.c_type(ty))
+        let to = self.c_type(inner);
+        if *mutable { format!("{to} v{id}[restrict static 1]") } else { format!("{to} const v{id}[static 1]") }
     }
 
     /// In the code of `f`, which starts at `start`: makes `v3` stand for the value behind the address `p3`, and `v5` for the
@@ -10298,11 +10344,12 @@ impl<'a> CGenerator<'a> {
                             (IntMathOp::SaturatingMul, false) => format!("({ct}){max_c}"),
                             _ => unreachable!(),
                         };
-                        writeln!(
-                            self.out,
-                            "    {{ {ct} _r = 0; v{dst} = {ovf} ? {clamp} : _r; }}"
-                        )
-                        .unwrap();
+                        if *op == IntMathOp::SaturatingMul && matches!(ty, IntType::I128 | IntType::U128) {
+                            // The empty `__asm__` keeps the jump, see `asks_for_overflow`.
+                            writeln!(self.out, "    {{ {ct} _r = 0; if (KR_UNLIKELY({ovf})) {{ __asm__(\"\"); _r = {clamp}; }} v{dst} = _r; }}").unwrap();
+                        } else {
+                            writeln!(self.out, "    {{ {ct} _r = 0; v{dst} = {ovf} ? {clamp} : _r; }}").unwrap();
+                        }
                     }
                 }
             }
@@ -11238,7 +11285,10 @@ impl<'a> CGenerator<'a> {
                 then_bb,
                 else_bb,
             } => {
-                let c = self.val_expr(*cond);
+                let mut c = self.val_expr(*cond);
+                if asks_for_overflow(bb, *cond) {
+                    c = format!("KR_LIKELY({c})");
+                }
                 let t = self.target_label(*then_bb);
                 let e = self.target_label(*else_bb);
                 if then_bb == else_bb {
@@ -11586,7 +11636,11 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     /// task, the result goes into a block that the task and whoever waits for it share.
     fn emit_start(&mut self, f: &IrFunction, start: &IrStart) {
         let cname = c_fn_name(&f.name);
-        let kr_spawn = if start.way == IrWay::Thread { "kr_spawn_os" } else { "kr_spawn" };
+        let (kr_spawn, and_join) = match (start.way == IrWay::Thread, f.return_type == Type::Void) {
+            (true, _) => ("kr_spawn_os", ""),
+            (false, true) => ("kr_spawn", ""),
+            (false, false) => ("kr_spawn_join", ", &a.join->join.state"),
+        };
         let mut fields: Vec<String> =
             f.params.iter().enumerate().map(|(i, (_, _, ty))| format!("{} a{i};", self.c_type(ty))).collect();
         let call = self.call_in_start(f, "a.");
@@ -11630,7 +11684,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
 {runs}}}
 {sig} {{
     _KrStart_{cname} a = {{ {} }};
-    {kr_spawn}(_kr_run_{cname}, &a, sizeof(a));
+    {kr_spawn}(_kr_run_{cname}, &a, sizeof(a){and_join});
 {gives}}}\n",
             fields.join(" "),
             values.join(", "),
@@ -11858,6 +11912,10 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             writeln!(self.out, "{} {{ {call}({}); }}\n", self.fn_sig_string(f), values.join(", ")).unwrap();
             return true;
         }
+        if template == "std/collections::is_text" {
+            self.emit_is_text(f);
+            return true;
+        }
         if let Some(name) = template.strip_prefix("std/collections::") {
             let name = name.to_string();
             return self.emit_slot_fn(f, &name);
@@ -11954,7 +12012,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         if matches!(template, "std/sync::spawn" | "std/sync::spawn_os") {
             let elem_ty = self.sync_owner_elem_type(f, true).expect("the result of a task");
             let (cname, m) = (c_fn_name(&f.name), self.mangle(&elem_ty));
-            let kr_spawn = if template == "std/sync::spawn" { "kr_spawn" } else { "kr_spawn_os" };
+            let (kr_spawn, and_join) =
+                if template == "std/sync::spawn" { ("kr_spawn_join", ", &a.join->join.state") } else { ("kr_spawn_os", "") };
             let fn_ct = self.c_type(&f.params[0].2);
             let result = if elem_ty == Type::Void { "" } else { "a.join->result = " };
             let call = self.call_of_value(&f.params[0].2, "a.fn", &[], result);
@@ -11979,7 +12038,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
 }}
 {} {{
     _KrSpawnArgs_{cname} a = {{ (KrTaskOf_{m}*)kr_join_new(sizeof(KrTaskOf_{m})), v{} }};
-    {kr_spawn}(_kr_spawn_tramp_{cname}, &a, sizeof(a));
+    {kr_spawn}(_kr_spawn_tramp_{cname}, &a, sizeof(a){and_join});
     return ({ret_ct}){{ .f_raw = (size_t)(uintptr_t)a.join }};
 }}\n",
                 drop_result.unwrap_or_default(),
@@ -14784,6 +14843,18 @@ fn int_bounds(it: IntType) -> (&'static str, &'static str) {
         IntType::U128 => ("0", "KR_U128_MAX"),
         IntType::Usize => ("0", "SIZE_MAX"),
     }
+}
+
+/// Whether `cond`, at the end of `bb`, says that a `checked_add`, `checked_sub` or `checked_mul` right before had room for its
+/// result. That is nearly always so. If clang knows it, it makes a jump, and the next step of a loop doesn't wait for the
+/// check. Rust does the same.
+fn asks_for_overflow(bb: &IrBlock, cond: LocalId) -> bool {
+    let mut before = bb.insts.iter().rev();
+    let Some(IrInst::IsSome { dst, opt, .. }) = before.next() else { return false };
+    *dst == cond
+        && before.any(|inst| {
+            matches!(inst, IrInst::IntMath { dst, op: IntMathOp::CheckedAdd | IntMathOp::CheckedSub | IntMathOp::CheckedMul, .. } if dst == opt)
+        })
 }
 
 fn int_overflow_call(op: IntMathOp, ty: IntType, left: LocalId, right: LocalId) -> String {
@@ -18498,6 +18569,36 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
                 assert!(c.contains("#define KR_STOP_TIME 1"));
             }
         }
+    }
+
+    /// Base64 and hex take 16 bytes at a time in every program, also in one that is compiled in parts. Without what they need
+    /// for it, they would take one after the other, which gives the same results.
+    #[test]
+    fn a_large_program_has_the_fast_base64_too() {
+        let src = "--- main.kr\nimport \"std/encoding\"\nfn main() {\n print(encoding.encode_base64(\"abc\".bytes()))\n}\n";
+        let (program, registry, errors) = crate::modules::tests::project_in(src).check();
+        assert!(errors.is_empty(), "{errors:?}");
+        let module = ir::lower(&program, &registry);
+        let parts = emit_c_sharded(&module, &registry, false, false, true, "", "");
+        for c in [emit_c(&module, &registry), parts.std_main_shard.expect("has std/encoding")] {
+            let fast = c.find("#define KR_UTF8_FAST 1").expect("the fast way");
+            assert!(fast < c.find("#ifndef KR_STD_BYTES").expect("std/encoding"));
+        }
+    }
+
+    /// See `asks_for_overflow`. Another function that gives a `T?` gets no hint.
+    #[test]
+    fn clang_knows_that_a_checked_result_is_nearly_always_there() {
+        let has_hint = |body: &str| {
+            let src = format!("--- main.kr\nfn some(a: int) -> int? {{ return if a > 3 {{ a }} else {{ none }} }}\nfn main() {{\n let mut a = 5\n for i in 0..9 {{ {body} }}\n print(a)\n}}\n");
+            let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+            assert!(errors.is_empty(), "{errors:?}");
+            emit_c(&ir::lower(&program, &registry), &registry).contains("(bool)(KR_LIKELY(")
+        };
+        for op in ["add", "sub", "mul"] {
+            assert!(has_hint(&format!("a = a.checked_{op}(i) else 7")), "{op}");
+        }
+        assert!(!has_hint("a = some(a + i) else 7"));
     }
 
     /// The state for random numbers is only in programs with `std/random`. With tasks, `kr_random_place` looks it up again

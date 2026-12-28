@@ -12,7 +12,7 @@ use crate::diagnostics::suggest_similar;
 use crate::docs;
 use crate::names::{IN_MODULE, c_name, module_of};
 use crate::{slips, stdlib};
-use crate::types::{IntType, LetterOp, SigPlaces, TraitDef, built_in_members};
+use crate::types::{EQUALS, EQUATABLE, IntType, KEY, LetterOp, SigPlaces, TraitDef, built_in_members};
 
 /// A name that can be used, and where it is declared. Something built in has no place.
 pub(super) type Known<'n> = (&'n str, Span);
@@ -421,6 +421,10 @@ impl<'a> FnChecker<'a> {
                 let copy = simple_place(object).and_then(|place| self.copy_of(ty, &place));
                 found.with_some_help(copy.map(|copy| format!("write `{copy}`")))
             }
+            EQUALS if !self.registry.compared(ty).has_function => found.with_help("compare the two with `==`"),
+            KEY if owner.is_some_and(|owner| self.registry.keyed.contains(owner)) => {
+                found.with_help("only a map can use its `key`, because each type gives something else there")
+            }
             // A file collects nothing that `flush` could write.
             "flush" if owner.is_some_and(|owner| self.registry.declared_name(owner) == "std/fs::File") => {
                 found.with_help("a `File` writes at once; `sync()` waits until everything is on the disk")
@@ -494,6 +498,10 @@ impl<'a> FnChecker<'a> {
         let Some((name, def)) = traits.filter(|(_, t)| has_it(t)).min_by_key(|(name, _)| *name) else {
             return found;
         };
+        // `==` needs no `impl`, and a number can't have one.
+        if name == EQUATABLE && !self.registry.compared(ty.behind_pointers()).has_function {
+            return found.with_help("two values are compared with `==`");
+        }
         let help = format!("the trait `{name}` has it, but there is no `impl {} for {}`", short(name), short(owner));
         found.with_label(def.span, "the trait is defined here").with_help(help)
     }
@@ -821,7 +829,7 @@ impl<'a> FnChecker<'a> {
 
     /// The error for changing the variable `id`, which was made without `mut`.
     fn made_without_mut(&self, change: Change, id: VarId, span: Span) -> Diagnostic {
-        let VarInfo { name, ty, decl_span, .. } = &self.vars[id];
+        let VarInfo { name, ty, decl_span, .. } = &*self.vars[id];
         let is_let = self.first_values.get(decl_span).is_some_and(|value| !generics::is_from_iterator(value));
         let is_param = self.is_param(id);
         let [without, parameter, other] = WITHOUT_MUT;
@@ -863,7 +871,7 @@ impl<'a> FnChecker<'a> {
 
     /// The error for changing something behind a `&`.
     fn only_reads(&self, change: Change, place: &PlaceInfo, span: Span) -> Diagnostic {
-        let var = place.root.filter(|_| place.deref_of_imm_var).map(|id| (id, &self.vars[id]));
+        let var = place.root.filter(|_| place.deref_of_imm_var).map(|id| (id, &*self.vars[id]));
         let what = var.map_or("this".to_string(), |(_, var)| format!("what `{}` points at", var.name));
         let why = var.map_or("it is behind a `&`".to_string(), |(_, var)| format!("`{}` is a `&`", var.name));
         let message = match change {
@@ -921,7 +929,7 @@ impl<'a> FnChecker<'a> {
             OptionalUse::Itself(verb) => format!("cannot {verb} optional `{ty}` directly"),
         };
         let found = Diagnostic::error(message, span).with_code("optional-value");
-        let Some(VarInfo { name, decl_span, declared_depth, .. }) = variable else {
+        let Some(VarInfo { name, decl_span, declared_depth, .. }) = variable.map(|var| &**var) else {
             return found.with_help("it can be `none`. Put it in a variable first: `let value = ... else { return }`");
         };
         let found = found
@@ -1170,6 +1178,14 @@ impl<'a> FnChecker<'a> {
         let Some(id) = self.lookup_var(name).filter(|_| !self.in_closure()) else { return false };
         let is_pointer = matches!(self.vars[id].ty, Type::Ref { .. } | Type::StrView);
         !is_pointer && self.is_last_used_at(id, value.span)
+    }
+
+    /// Notes that the map in `m.get_or_insert(word, 0)` can have the text of `word` itself, because nothing reads it after that.
+    pub(super) fn give_last_text(&mut self, key: &Expr) {
+        let ExprKind::Ident(name) = &key.kind else { return };
+        if self.lookup_var(name).is_some_and(|id| self.vars[id].ty == Type::Str) && self.is_last_use(key) {
+            self.findings.last_texts.insert(key.span);
+        }
     }
 
     /// What to do with a `&x` or `&mut x` where an `x` of the type `expected` itself is needed.

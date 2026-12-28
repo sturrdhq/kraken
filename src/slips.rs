@@ -440,23 +440,23 @@ impl<'a> Place<'a> {
     }
 
     /// The parts behind the name at `i`, the token after them, and the method that is called with it: `all`, `[` and `push` for
-    /// `team.all[0].push(1)`.
-    fn parts(&self, i: usize) -> (Vec<&str>, usize, Option<&str>) {
+    /// `team.all[0].push(1)`. Nothing if a bracket is never closed.
+    fn parts(&self, i: usize) -> Option<(Vec<&str>, usize, Option<&str>)> {
         let kind = |i: usize| self.tokens.get(i).map(|token| &token.kind);
         let (mut parts, mut at) = (Vec::new(), i + 1);
         loop {
             match (kind(at), kind(at + 1), kind(at + 2)) {
-                (Some(TokenKind::Dot), Some(TokenKind::Ident(method)), Some(TokenKind::LParen)) => return (parts, at + 2, Some(method)),
+                (Some(TokenKind::Dot), Some(TokenKind::Ident(method)), Some(TokenKind::LParen)) => return Some((parts, at + 2, Some(method))),
                 (Some(TokenKind::Dot), Some(TokenKind::Ident(part)), _) => {
                     parts.push(part.as_str());
                     at += 2;
                 }
                 (Some(TokenKind::LBracket), ..) => {
-                    let Some(close) = self.closing(at) else { return (parts, at, None) };
+                    let close = self.closing(at)?;
                     parts.push("[");
                     at = close + 1;
                 }
-                _ => return (parts, at, None),
+                _ => return Some((parts, at, None)),
             }
         }
     }
@@ -464,20 +464,22 @@ impl<'a> Place<'a> {
     /// Whether something in there can change the value at `of`, such as the `xs` in `xs.len()`. If that is more than a number,
     /// each method that isn't known to only read, and each function that gets it, can do that in other languages.
     fn is_changed(&self, of: usize, mut block: std::ops::Range<usize>) -> bool {
-        use TokenKind::{Amp, Comma, Eq, LParen, Minus, MinusEq, Mut, PercentEq, Plus, PlusEq, RParen, SlashEq, StarEq};
+        use TokenKind::{Amp, AmpEq, CaretEq, Comma, Eq, GtGtEq, LParen, LtLtEq, Minus, MinusEq, Mut, PercentEq, PipeEq, Plus, PlusEq, RParen};
+        use TokenKind::{SlashEq, StarEq};
         const READS: [&str; 16] = [
             "contains", "copy", "count", "ends_with", "find", "first", "get", "has", "index_of", "indexOf", "is_empty", "last", "len", "length", "size",
             "starts_with",
         ];
         let kind = |i: usize| self.tokens.get(i).map(|token| &token.kind);
-        let (own, after, read) = self.parts(of);
+        let Some((own, after, read)) = self.parts(of) else { return true };
         // `xs.len()`, `team.size` or `len(xs)`.
         let has_parts = after > of + 1 || read.is_some() || kind(of - 1) == Some(&LParen);
         block.any(|i| {
             if kind(i) != kind(of) || i.checked_sub(1).and_then(kind) == Some(&TokenKind::Dot) {
                 return false;
             }
-            let (parts, at, method) = self.parts(i);
+            // Half a program: nobody knows what is in there, and looking for the end of each bracket takes long.
+            let Some((parts, at, method)) = self.parts(i) else { return true };
             // A new `xs[0]` or `xs[0].name` leaves `xs.len()` as it is.
             if !own.starts_with(&parts) {
                 return false;
@@ -485,7 +487,11 @@ impl<'a> Place<'a> {
             let (before, first) = (i.checked_sub(1).and_then(kind), i.checked_sub(2).and_then(kind));
             let is_borrowed = before == Some(&Mut) && first == Some(&Amp);
             let is_doubled = |a: Option<&TokenKind>, b: Option<&TokenKind>| matches!((a, b), (Some(Plus), Some(Plus)) | (Some(Minus), Some(Minus)));
-            let gets_new = matches!(kind(at), Some(Eq | PlusEq | MinusEq | StarEq | SlashEq | PercentEq)) || is_doubled(kind(at), kind(at + 1));
+            let is_new = matches!(
+                kind(at),
+                Some(Eq | PlusEq | MinusEq | StarEq | SlashEq | PercentEq | AmpEq | PipeEq | CaretEq | LtLtEq | GtGtEq)
+            );
+            let gets_new = is_new || is_doubled(kind(at), kind(at + 1));
             let calls = method.is_some_and(|method| !READS.contains(&method));
             let is_given = matches!((before, kind(at)), (Some(LParen | Comma), Some(Comma | RParen))) && !self.is_printed(i);
             is_borrowed || gets_new || is_doubled(first, before) || has_parts && (calls || is_given)
@@ -719,7 +725,8 @@ impl<'a> Place<'a> {
                 TokenKind::LParen | TokenKind::LBracket => depth += 1,
                 TokenKind::RParen | TokenKind::RBracket if depth == 0 => break,
                 TokenKind::RParen | TokenKind::RBracket => depth -= 1,
-                TokenKind::Comma | TokenKind::AmpAmp | TokenKind::PipePipe if depth == 0 => break,
+                TokenKind::Comma | TokenKind::AmpAmp | TokenKind::PipePipe | TokenKind::Question | TokenKind::Colon if depth == 0 => break,
+                TokenKind::LBrace | TokenKind::RBrace | TokenKind::Semicolon | TokenKind::Else if depth == 0 => break,
                 TokenKind::Ident(word) if depth == 0 && (word == "and" || word == "or") => break,
                 TokenKind::EqEq | TokenKind::BangEq | TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq => {
                     is_there |= depth == 0;

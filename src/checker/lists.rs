@@ -179,7 +179,7 @@ impl<'a> FnChecker<'a> {
             self.check_args(args);
             return ExprInfo::void();
         }
-        let keeps_pointers = self.registry.contains_borrow(&item);
+        let keeps_pointers = self.contains_borrow(&item);
         let sig = FnSig::extend(Type::List(Box::new(item)), keeps_pointers);
         self.check_user_fn_call(&sig, Some((object, recv)), args, span)
     }
@@ -268,7 +268,7 @@ impl<'a> FnChecker<'a> {
     /// The `ty?` that `.pop()` or `.remove()` takes out of the list or map `object`. It keeps the
     /// pointers it had, but it doesn't point at the list or map.
     pub(super) fn taken_out(&self, object: ExprInfo, place: Option<&PlaceInfo>, ty: Type) -> ExprInfo {
-        let (value_depth, write_depth, borrowed_vars) = if !self.registry.contains_borrow(&ty) {
+        let (value_depth, write_depth, borrowed_vars) = if !self.contains_borrow(&ty) {
             (0, usize::MAX, Vec::new())
         } else if let Some(p) = place.filter(|p| p.through_ref) {
             let (borrows, depth, limit) = self.collect_content_borrows(&p.ref_targets, Some(p), p.place_depth, false);

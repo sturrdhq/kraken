@@ -748,6 +748,10 @@ KR_UNUSED static int kr_note_won(KrNote* n, bool has_place) {
     }
     if (f->version != n->version) {
         won = KR_POLL_CLOSED;
+    } else if (!has_place && won == KR_WAIT_TIMED_OUT) {
+        /* Something can have arrived in time that has not been reported yet. */
+        int there = kr_poll_peek(n->fd, kr_note_what(n));
+        if (there != 0) won = there;
     } else if (!has_place && won == KR_POLL_LOOK && n->looks == KR_NOTE_LOOKS) {
         won = kr_poll_peek(n->fd, kr_note_what(n));
         /* If the report came late, somebody has already used what it was about. */
@@ -804,14 +808,17 @@ KR_UNUSED static KrTask* kr_note_start(KrTask* t) {
  *
  * `seen` can be NULL. Otherwise the caller has just tried to use the first file, will try
  * again after this, and `seen` has the state of every file from before it tried. Then a
- * task does not ask the system again. So the answer is always that the first file is
- * ready, and that can be wrong. */
+ * task does not ask the system again before the limit. So the answer is always that the first
+ * file is ready, and that can be wrong. */
 KR_UNUSED static int kr_poll(struct pollfd* p, size_t n, int64_t limit, const unsigned long long* seen) {
     if (n > KR_POLL_MOST) return -EINVAL;
     bool park = kr_task_here() != NULL;
     unsigned long long now[KR_POLL_MOST];
     for (;;) {
-        if (!park || seen == NULL) {
+        /* What came in time may not have been reported yet. So the last thing before 0 is always a question
+         * to the system, and it begins after the limit. */
+        bool late = kr_time_left(limit) == 0;
+        if (late || !park || seen == NULL) {
             for (size_t i = 0; i < n; i++) now[i] = kr_poll_state(p[i].fd);
             if (!park) kr_c_keeps_thread();
             int ready = poll(p, (nfds_t)n, park ? 0 : kr_poll_ms(limit));
@@ -819,7 +826,7 @@ KR_UNUSED static int kr_poll(struct pollfd* p, size_t n, int64_t limit, const un
             if (ready < 0 && errno == EAGAIN) kr_task_sleep_ms(1); /* macOS is short of memory */
             else if (ready < 0 && errno != EINTR) return -errno;
         }
-        if (kr_time_left(limit) == 0) return 0;
+        if (late) return 0;
         if (!park) continue;
         int won = kr_poll_park(p, n, seen != NULL ? seen : now, limit, NULL);
         if (won == KR_POLL_CLOSED) {
