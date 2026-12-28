@@ -318,3 +318,23 @@ fn main() {
 //> close 72
 //> -1
 //> end
+
+=== a wrong range removes nothing
+import "std/sync"
+
+struct Log {
+    n: int
+
+    auto fn close(self) { print("close", self.n) }
+}
+
+fn main() {
+    print(sync.catch_panic(|| {
+        let mut logs = [Log(n: 7), Log(n: 8), Log(n: 9)]
+        logs.remove_range(1, 4)
+    }))
+}
+//> close 7
+//> close 8
+//> close 9
+//> false

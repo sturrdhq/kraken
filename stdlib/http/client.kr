@@ -441,7 +441,7 @@ pub struct Answer {
     pub status: int
     /// The headers that the server has sent.
     pub headers: Headers
-    /// The body as bytes. See `text` and `json`.
+    /// The body as bytes, already unpacked if it came as gzip. See `text` and `json`.
     pub body: [u8]
     /// Where it came from, after all redirects.
     pub address: str
