@@ -2437,6 +2437,13 @@ KR_UNUSED static inline bool kr_mul_ovf_i128(kr_i128 a, kr_i128 b, kr_i128* out)
     return ub > limit / ua;
 }
 
+/* `x as int` for a number with decimals: they are cut off, NaN becomes 0, and a number that doesn't fit becomes the nearest
+ * limit. C leaves all of that open. But from version 14 on, clang promises it for a plain cast if it gets
+ * `-fno-strict-float-cast-overflow`, and on ARM that is a single instruction. `KR_CASTS_FIT` says that it gets the flag. */
+#if defined(KR_CASTS_FIT) && __clang_major__ >= 14
+#define KR_FLOAT_TO(name, type, v) ((type)(v))
+#else
+#define KR_FLOAT_TO(name, type, v) kr_f64_to_##name((double)(v))
 KR_UNUSED static inline int8_t kr_f64_to_i8(double v) {
     if (isnan(v)) return 0;
     if (v <= -128.0) return INT8_MIN;
@@ -2469,13 +2476,6 @@ KR_UNUSED static inline ptrdiff_t kr_f64_to_isize(double v) {
     return sizeof(ptrdiff_t) == 8 ? (ptrdiff_t)kr_f64_to_i64(v) : (ptrdiff_t)kr_f64_to_i32(v);
 }
 
-KR_UNUSED static inline kr_i128 kr_f64_to_i128(double v) {
-    if (isnan(v)) return 0;
-    if (v <= -0x1p127) return KR_I128_MIN;
-    if (v >= 0x1p127) return KR_I128_MAX;
-    return (kr_i128)v;
-}
-
 KR_UNUSED static inline uint8_t kr_f64_to_u8(double v) {
     if (isnan(v) || v <= 0.0) return 0;
     if (v >= 255.0) return UINT8_MAX;
@@ -2503,11 +2503,29 @@ KR_UNUSED static inline uint64_t kr_f64_to_u64(double v) {
 KR_UNUSED static inline size_t kr_f64_to_usize(double v) {
     return sizeof(size_t) == 8 ? (size_t)kr_f64_to_u64(v) : (size_t)kr_f64_to_u32(v);
 }
+#endif
+
+/* 128 bits, without the function that clang would call. Most numbers fit into 64 bits. The others have no decimals, so their
+ * 53 bits only have to be moved to the left. */
+KR_UNUSED static inline kr_u128 kr_f64_moved(double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return (kr_u128)((bits & 0xFFFFFFFFFFFFFu) | 0x10000000000000u) << ((bits >> 52 & 0x7FFu) - 1075u);
+}
+
+KR_UNUSED static inline kr_i128 kr_f64_to_i128(double v) {
+    if (KR_LIKELY(v > -0x1p63 && v < 0x1p63)) return (int64_t)v;
+    if (isnan(v)) return 0;
+    if (v <= -0x1p127) return KR_I128_MIN;
+    if (v >= 0x1p127) return KR_I128_MAX;
+    return v < 0.0 ? -(kr_i128)kr_f64_moved(v) : (kr_i128)kr_f64_moved(v);
+}
 
 KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
+    if (KR_LIKELY(v >= 0.0 && v < 0x1p64)) return (uint64_t)v;
     if (isnan(v) || v <= 0.0) return 0;
     if (v >= 0x1p128) return KR_U128_MAX;
-    return (kr_u128)v;
+    return kr_f64_moved(v);
 }
 
 /* `x.min(y)` and `x.max(y)`. If one of the two is a nan, the result is the other one. C leaves open whether
