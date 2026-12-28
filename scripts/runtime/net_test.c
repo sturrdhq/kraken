@@ -882,6 +882,16 @@ static void large(void) {
         room_to_read = 0;
     }
 
+    /* The same limit on a new connection. There, any read that gives less than it asked for shows that nothing is left,
+     * so what it asked for has to be right. */
+    kr_str_drop(&got);
+    got = (KrStr){NULL, 0, 0};
+    large_arrives(b, a, LEN, 0);
+    CHECK(kr_net_read(a, &got, 20000, 10000, &n) == 0 && n == 20000, "as much as it wants");
+    CHECK(!kr_poll_is_empty(kr_poll_state(a)), "it doesn't think that this was all");
+    CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == LEN - 20000, "the last ones");
+    large_is(&got, LEN);
+
     /* It closes without any time left, while another large message hasn't been read. The other side still gets the
      * answer and hears of the end. Its own list has room from the first time on. */
     KrStr answer = {NULL, 0, 0};
