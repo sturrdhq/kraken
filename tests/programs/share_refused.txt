@@ -1,0 +1,132 @@
+Programs that `kraken check` refuses, about `share()` and its old name `clone_handle()`. The first `//>` is the first error
+and the second one is its help.
+
+=== clone of a sender
+import "std/sync"
+fn main() {
+    let jobs = sync.channel[int](1)
+    let more = jobs.sender.clone()
+}
+//> `std/sync.Sender[i64]` has no method `clone`
+//> write `jobs.sender.share()` for another handle to the same value
+
+=== clone of a lock in a function
+import "std/sync"
+fn two(count: &sync.Mutex[int]) -> sync.Mutex[int] { return count.clone() }
+fn main() { let _ = two(&sync.mutex(1)) }
+//> `&std/sync.Mutex[i64]` has no method `clone`
+//> write `count.share()` for another handle to the same value
+
+=== clone of a list of certificates
+import "std/tls"
+fn two(trust: &tls.Trust) -> tls.Trust { return trust.clone() }
+fn main() {}
+//> `&std/tls.Trust` has no method `clone`
+//> write `trust.share()` for another handle to the same value
+
+=== copy of a shared value
+import "std/sync"
+fn main() {
+    let words = sync.shared([str("a")])
+    let more = words.copy()
+}
+//> cannot copy `std/sync.Shared[[str]]`
+//> write `words.share()` for another handle to the same value
+
+=== clone of a channel
+import "std/sync"
+fn main() {
+    let c = sync.channel[int](1)
+    let d = c.clone()
+}
+//> `std/sync.Channel[i64]` has no method `clone`
+//> a channel has two ends now: give the task the one that it needs, `c.sender` or `c.receiver`. For more tasks, both have `share()`, but a receiver waits until every sender is gone
+
+=== share of an ordinary struct
+struct User { name: str }
+fn main() {
+    let user = User(name: str("ann"))
+    let other = user.share()
+}
+//> `User` has no method `share`
+//> write `let user = shared(user)` first, with `import { shared } from "std/sync"`, or give a copy: `user.copy()`
+
+=== share of a borrowed struct
+struct User { name: str }
+fn two(user: &User) { let other = user.share() }
+fn main() { two(&User(name: str("ann"))) }
+//> `&User` has no method `share`
+//> write `let user = shared(user.copy())` first, with `import { shared } from "std/sync"`, or give a copy: `user.copy()`
+
+=== share of a field
+struct User { names: [str] }
+fn main() {
+    let user = User(names: [str("ann")])
+    let other = user.names.share()
+}
+//> `[str]` has no method `share`
+//> write `let names = shared(user.names)` first, with `import { shared } from "std/sync"`, or give a copy: `user.names.copy()`
+
+=== share of self
+struct User {
+    name: str
+    fn two(&self) { let other = self.share() }
+}
+fn main() { User(name: str("ann")).two() }
+//> `&User` has no method `share`
+//> write `let value = shared(self.copy())` first, with `import { shared } from "std/sync"`, or give a copy: `self.copy()`
+
+=== share of a struct that closes itself
+struct Door {
+    id: int
+    auto fn close(self) {}
+}
+fn main() {
+    let door = Door(id: 1)
+    let other = door.share()
+}
+//> `Door` has no method `share`
+//> write `let door = shared(door)` first, with `import { shared } from "std/sync"`
+
+=== share from a trait without an impl
+trait Shares { fn share(&self) -> int }
+struct User { name: str }
+fn main() {
+    let user = User(name: str("ann"))
+    print(user.share())
+}
+//> `User` has no method `share`
+//> the trait `Shares` has it, but there is no `impl Shares for User`
+
+=== the old name of an own share
+struct User {
+    name: str
+    fn share(&self) -> int { return 1 }
+}
+fn main() { print(User(name: str("ann")).clone_handle()) }
+//> `User` has no method `clone_handle`
+
+=== the old name with an argument too many
+import "std/sync"
+fn main() {
+    let count = sync.mutex(1)
+    let more = count.clone_handle(count.share())
+}
+//> `std/sync.Mutex[i64].clone_handle` takes 0 arguments, found 1
+
+=== the new name with an argument too many
+import "std/sync"
+fn main() {
+    let count = sync.mutex(1)
+    let more = count.clone_handle().share(count.clone_handle())
+}
+//> `std/sync.Mutex[i64].share` takes 0 arguments, found 1
+
+=== clone of an ordinary struct
+struct User { name: str }
+fn main() {
+    let user = User(name: str("ann"))
+    let other = user.clone()
+}
+//> `User` has no method `clone`
+//> write `user.copy()`

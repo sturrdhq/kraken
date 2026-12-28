@@ -1248,7 +1248,7 @@ impl<'a> FnChecker<'a> {
             return None;
         }
         Some(if self.has_handles(ty) {
-            format!("give the closure a handle of its own, made before it: `let own = {name}.clone_handle()`")
+            format!("give the closure a handle of its own, made before it: `let own = {name}.share()`")
         } else if self.registry.can_explicit_copy(ty) {
             format!("give the closure a copy, made before it: `let own = {name}.copy()`")
         } else if in_loop {

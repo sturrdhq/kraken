@@ -3425,7 +3425,9 @@ impl<'a> FnChecker<'a> {
         }
         let (ty, _) = self.type_of(object);
         let owner = TypeRegistry::named(&ty)?;
-        let is_method = name == "copy" || self.registry.functions.contains_key(&format!("{owner}.{name}"));
+        let is_method = name == "copy"
+            || self.registry.functions.contains_key(&format!("{owner}.{name}"))
+            || self.by_old_name(owner, name).is_some();
         (!is_method).then(|| owner.to_string())
     }
 

@@ -16,6 +16,7 @@ mod crashes;
 mod cuts;
 mod dependencies;
 mod diagnostics;
+mod docs;
 mod doctor;
 mod format;
 mod git;
@@ -94,8 +95,9 @@ struct Usage {
     options: &'static [&'static str],
 }
 
-const COMMANDS: [Usage; 17] = [
+const COMMANDS: [Usage; 18] = [
     Usage { name: "new", text: "usage: kraken new <name>", options: &[] },
+    Usage { name: "docs", text: "usage: kraken docs [<name>] [--page [<page>]]", options: &["--page"] },
     Usage { name: "lex", text: "usage: kraken lex <file.kr>", options: &[] },
     Usage { name: "ast", text: "usage: kraken ast <file.kr>", options: &[] },
     Usage {
@@ -147,6 +149,7 @@ const HELP: &str = concat!(
     "
 usage:
   kraken new <name>                create a new Kraken project
+  kraken docs [name]               look something up, such as `kraken docs split` (without a name: the language on one page)
   kraken lex <file.kr>             tokenize a Kraken source file
   kraken ast <file.kr>             parse and print the AST
   kraken check [file.kr]           type-check and safety-check a project or source file
@@ -187,7 +190,7 @@ fn run_command() {
         _ => (args, &[][..]),
     };
     // `kraken test` looks for it by itself, because the pattern after `--filter` can be anything.
-    if !["lsp", "doctor", "fmt"].contains(&&command[..]) {
+    if !["lsp", "doctor", "fmt", "docs"].contains(&&command[..]) {
         releases::allow_downloads();
     }
     let asks_for_help = command != "test" && args.iter().any(|arg| arg == "-h" || arg == "--help");
@@ -203,6 +206,7 @@ fn run_command() {
         "ir" => run_ir(only_file(command, args)),
         "emit-c" => run_emit_c(only_file(command, args)),
         "new" => process::exit(scaffold::run(args)),
+        "docs" => run_docs(args),
         "add" | "remove" | "update" => run_change(command, args),
         "build" => run_build(args),
         "run" => run_exec(args, for_program),
@@ -222,9 +226,19 @@ fn run_command() {
             process::exit(doctor::run());
         }
         "-V" | "--version" => println!("kraken {VERSION}"),
-        // The reader may close early, as `head` does. The same goes for `print_usage`.
+        // The reader may close early, as `head` does. The same goes for `print_usage` and `run_docs`.
         "-h" | "--help" | "help" => drop(io::stdout().write_all(HELP.as_bytes())),
         other => stop(unknown_command(other)),
+    }
+}
+
+fn run_docs(args: &[String]) {
+    if let Some(option) = args.iter().find(|arg| arg.starts_with("--") && *arg != "--page") {
+        stop(unknown_option("docs", option));
+    }
+    match docs::run(args) {
+        Ok(text) => drop(io::stdout().write_all(text.as_bytes())),
+        Err(failure) => stop(failure),
     }
 }
 
