@@ -674,6 +674,8 @@ struct CGenerator<'a> {
     waits_in_c: HashMap<&'a str, bool>,
     /// The functions that C calls with a closure that it could call again before the closure is done.
     called_again_by_c: HashSet<&'a str>,
+    /// The functions that C calls with a closure that C can free while it runs.
+    freed_while_it_runs: HashSet<&'a str>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
@@ -720,6 +722,8 @@ struct CGenerator<'a> {
     active_drop_actions: HashMap<(BlockId, usize), DropAction>,
     /// Set if the program can start tasks, so that a crash closes what its task owns.
     crashes: Option<Crashes<'a>>,
+    /// For each function of the program that shows a value: whether it does nothing else, see `crashes::only_shows`.
+    only_show: RefCell<HashMap<String, bool>>,
     reaches_c: ReachesC<'a>,
     /// Per-function locals whose address is taken (never tracked in `const_ints`).
     addr_taken: HashSet<LocalId>,
@@ -839,6 +843,10 @@ impl<'a> CGenerator<'a> {
         for e in &module.enums {
             enums_by_name.insert(e.name.clone(), e);
         }
+        let waits_in_c = match crashes::starts_tasks(module, registry) {
+            true => crashes::called_by_c_that_wait(module, registry),
+            false => HashMap::new(),
+        };
         let mut cg = Self {
             module,
             registry,
@@ -852,11 +860,9 @@ impl<'a> CGenerator<'a> {
             enums_by_name,
             in_one_file: HashSet::new(),
             in_unions: registry.structs_in_unions(),
-            waits_in_c: match crashes::starts_tasks(module, registry) {
-                true => crashes::called_by_c_that_wait(module, registry),
-                false => HashMap::new(),
-            },
-            called_again_by_c: crashes::called_again_by_c(module, registry),
+            called_again_by_c: crashes::called_again_by_c(module, registry, &waits_in_c),
+            freed_while_it_runs: crashes::freed_while_it_runs(module, registry),
+            waits_in_c,
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
             gaps: RefCell::default(),
@@ -883,6 +889,7 @@ impl<'a> CGenerator<'a> {
             fn_const_ints: HashMap::new(),
             active_drop_actions: HashMap::new(),
             crashes: crashes::starts_tasks(module, registry).then(|| Crashes::new(module, registry, check_overflow)),
+            only_show: RefCell::default(),
             reaches_c: ReachesC::new(module, registry),
             addr_taken: HashSet::new(),
             const_ints: HashMap::new(),
@@ -930,7 +937,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn uses_std_clock(&self) -> bool {
-        self.uses_std_module("std/clock::")
+        self.uses_std_module("std/clock::") || self.uses_std_module("std/uuid::next_time")
     }
 
     fn uses_std_fs(&self) -> bool {
@@ -966,6 +973,14 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/sync::") || self.module.functions.iter().any(IrFunction::starts_task)
     }
 
+    /// What the runtime has to know before all of its parts, if a task can wait in a function that C calls.
+    fn emit_called_by_c(&mut self) {
+        if self.waits_in_c.is_empty() {
+            return;
+        }
+        self.out.push_str(CALLED_BY_C);
+    }
+
     /// The part of the runtime for `std/random`, if the program has this module. `before` is what C has to know before it.
     fn emit_random_runtime(&mut self, before: &str, has_tasks: bool) {
         if !self.module.functions.iter().any(|f| f.name == RANDOM_STEP) {
@@ -983,7 +998,10 @@ impl<'a> CGenerator<'a> {
         if self.registry.counted.is_empty() {
             return;
         }
-        if has_tasks {
+        // C can call what it keeps from any thread.
+        let is_value = |(_, _, ty): &(LocalId, String, Type)| self.is_counted(ty);
+        let is_in_c = self.module.functions.iter().any(|f| f.is_kept_by_c() && f.params.iter().any(is_value));
+        if has_tasks || is_in_c {
             self.out.push_str("#define KR_CLOSURE_TASKS 1\n");
         }
         self.out.push_str(KRAKEN_CLOSURES_H);
@@ -1128,9 +1146,7 @@ impl<'a> CGenerator<'a> {
         self.out.push_str("#ifndef KR_SHARED_H\n#define KR_SHARED_H\n");
         if self.crashes.is_some() {
             self.out.push_str(CLEANS_UP);
-            if !self.waits_in_c.is_empty() {
-                self.out.push_str(CALLED_BY_C);
-            }
+            self.emit_called_by_c();
         }
         self.out.push_str(runtime_header_prefix);
         if self.check_overflow {
@@ -1333,9 +1349,7 @@ impl<'a> CGenerator<'a> {
         }
         if self.crashes.is_some() {
             self.out.push_str(CLEANS_UP);
-            if !self.waits_in_c.is_empty() {
-                self.out.push_str(CALLED_BY_C);
-            }
+            self.emit_called_by_c();
         }
         self.out.push_str(KRAKEN_RUNTIME_H);
         if self.check_overflow {
@@ -1728,6 +1742,7 @@ impl<'a> CGenerator<'a> {
             view if is_view(view) => format!("kr_c_items(({value}).data)"),
             Type::Ref { inner, .. } if matches!(**inner, Type::List(_)) => format!("kr_c_items(({value})->data)"),
             Type::Ref { .. } | Type::Fn(_) => format!("(void*)({value})"),
+            Type::Optional(inner) if inner.as_fn().is_some() => format!("(void*)({value}.val)"),
             _ => match self.way_to_c(ty) {
                 CWay::Itself => value,
                 CWay::Words(_) => format!("kr_words_{}({value})", self.c_type(ty)),
@@ -6775,7 +6790,7 @@ impl<'a> CGenerator<'a> {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
         let mut params = self.closure_param(f);
         for (id, _, ty) in &f.params {
-            params.push(format!("{} v{id}", self.c_param_type(ty)));
+            params.push(format!("{} v{id}", self.param_type(f, ty)));
         }
         let plist = if params.is_empty() {
             "void".to_string()
@@ -6788,6 +6803,31 @@ impl<'a> CGenerator<'a> {
         format!("{never_inline}{keeps_caller}{linkage}{hint}{ret_ct} {}({plist})", c_fn_name(&f.name))
     }
 
+    /// The C type of a parameter of `f`. If C calls it, a `bool` is only a byte there, because C could give any number.
+    fn param_type(&self, f: &IrFunction, ty: &Type) -> String {
+        match ty {
+            Type::Bool if f.is_called_by_c() => "uint8_t".to_string(),
+            ty => self.c_param_type(ty),
+        }
+    }
+
+    /// After a call of C, which could have written any number into a `bool` behind the pointer `v{id}`: makes that 0 or 1.
+    /// Nothing if there is none, or if the type of the parameter, `wanted`, doesn't let C write there. C only gets the first
+    /// item of a list, so nobody knows which ones it has changed.
+    fn repair_bools(&self, id: LocalId, wanted: &Type) -> Option<String> {
+        if let Type::CPtr { mutable: false, .. } | Type::Ref { mutable: false, .. } = wanted.in_sum() {
+            return None;
+        }
+        let Type::Ref { mutable: true, inner } = self.local_type(id) else { return None };
+        let value = self.val_expr(id);
+        match &**inner {
+            Type::Bool => Some(format!("kr_c_bool_at({value});")),
+            Type::Array(item, len) if **item == Type::Bool => Some(format!("kr_c_bools({value}, {len}u);")),
+            Type::List(item) if **item == Type::Bool => Some(format!("kr_c_bools(({value})->data, ({value})->len);")),
+            _ => None,
+        }
+    }
+
     /// The closure itself, as the first parameter of its code.
     fn closure_param(&self, f: &IrFunction) -> Vec<String> {
         let closure = f.closure.iter();
@@ -6798,7 +6838,7 @@ impl<'a> CGenerator<'a> {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
         let mut params = self.closure_param(f);
         for (id, _, ty) in &f.params {
-            params.push(format!("{} v{id}", self.c_param_type(ty)));
+            params.push(format!("{} v{id}", self.param_type(f, ty)));
         }
         let plist = if params.is_empty() {
             "void".to_string()
@@ -6817,6 +6857,19 @@ impl<'a> CGenerator<'a> {
         }
         names.sort();
         self.out.push_str(C_ITEMS);
+        // Whether C can write a `bool` of Kraken, or gives one of its own that Kraken can change.
+        let is_bool = |ty: &Type| match ty.in_sum() {
+            Type::CPtr { mutable: true, inner } | Type::Ref { mutable: true, inner } => **inner == Type::Bool,
+            _ => false,
+        };
+        let has_bool = |ty: &Type| {
+            let f = ty.in_sum().behind_pointers().as_fn();
+            is_bool(ty) || f.is_some_and(|f| f.params.iter().any(is_bool))
+        };
+        let sigs = names.iter().filter_map(|name| self.registry.functions.get(*name));
+        if sigs.flat_map(|sig| &sig.params).any(|(_, ty, _)| has_bool(ty)) {
+            self.out.push_str(C_BOOLS);
+        }
         if self.crashes.is_some() {
             self.out.push_str(C_EDGE);
         }
@@ -6827,7 +6880,7 @@ impl<'a> CGenerator<'a> {
         self.emit_words(&functions);
         for sig in functions {
             // The small function knows the real type of a function pointer.
-            let c_type = |ty: &Type| if ty.as_fn().is_some() { "void*".to_string() } else { self.c_type(ty) };
+            let c_type = |ty: &Type| if ty.in_sum().as_fn().is_some() { "void*".to_string() } else { self.c_type(ty) };
             let types: Vec<String> = sig.params.iter().map(|(_, ty, _)| match self.way_to_c(ty) {
                 CWay::Itself => c_type(ty),
                 CWay::Words(count) => format!("KrWords{count}"),
@@ -6837,10 +6890,12 @@ impl<'a> CGenerator<'a> {
             let types = if types.is_empty() { "void".to_string() } else { types.join(", ") };
             let result = match self.way_from_c(&sig.return_type) {
                 CWay::Words(count) => format!("KrWords{count}"),
+                // Whatever C gives as a `bool`, the call makes it 0 or 1.
+                _ if sig.return_type == Type::Bool => "uint8_t".to_string(),
                 _ => self.c_type(&sig.return_type),
             };
             // A function that C calls can crash, and the list then names who called C.
-            let calls_back = sig.params.iter().any(|(_, ty, _)| ty.as_fn().is_some());
+            let calls_back = sig.params.iter().any(|(_, ty, _)| ty.in_sum().as_fn().is_some());
             let keeps_caller = if calls_back { "KR_KEEPS_CALLER " } else { "" };
             writeln!(self.out, "{keeps_caller}KR_CALM {result} {}({types});", c_fn_name(&sig.name)).unwrap();
         }
@@ -9378,10 +9433,8 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    {}{name}({items}->data, {len}, v{closure});", self.call_at(*at)).unwrap();
             }
             IrInst::Call { dst, callee, args, at } => {
-                let in_c = match callee {
-                    IrCallee::Function(name) if self.registry.c_functions.contains(name) => self.registry.functions.get(name),
-                    _ => None,
-                };
+                let in_c = callee.function().filter(|name| self.registry.c_functions.contains(*name));
+                let in_c = in_c.and_then(|name| self.registry.functions.get(name));
                 let is_c = in_c.is_some();
                 let closure = match callee {
                     IrCallee::Value(value) => Some(*value).filter(|id| self.local_type(*id).as_closure().is_some()),
@@ -9447,15 +9500,21 @@ impl<'a> CGenerator<'a> {
                 if held {
                     writeln!(self.out, "    kr_c_let_go(held{number});").unwrap();
                 }
+                if let Some(sig) = in_c {
+                    let wanted = sig.params.iter().map(|(_, ty, _)| ty);
+                    let repairs = args.iter().zip(wanted).filter_map(|(arg, wanted)| self.repair_bools(*arg, wanted));
+                    let repairs: String = repairs.map(|repair| format!("    {repair}\n")).collect();
+                    self.out.push_str(&repairs);
+                }
             }
             IrInst::Print { args } => {
-                for (i, (id, ty)) in args.iter().enumerate() {
-                    if i > 0 {
-                        writeln!(self.out, "    putchar(' ');").unwrap();
-                    }
-                    self.emit_print_value(*id, ty);
+                if args.is_empty() {
+                    writeln!(self.out, "    putchar('\\n');").unwrap();
                 }
-                writeln!(self.out, "    putchar('\\n');").unwrap();
+                for (i, (id, ty)) in args.iter().enumerate() {
+                    let after = if i + 1 < args.len() { " " } else { "\\n" };
+                    self.emit_print_expr(&format!("v{id}"), ty, after);
+                }
             }
             IrInst::Format { dst, parts } if parts.is_empty() && self.declared_later.contains(dst) => {
                 writeln!(self.out, "    KR_UNUSED KrStr v{dst} = {{NULL, 0, 0}};").unwrap();
@@ -9868,21 +9927,28 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    fn emit_print_value(&mut self, id: LocalId, ty: &Type) {
-        self.emit_print_expr(&format!("v{id}"), ty);
-    }
-
     /// Adds the parts to the text behind the pointer `text` one after the other. None of them is a piece of that text.
     fn emit_show_parts(&mut self, text: LocalId, parts: &[IrFormatPart], printed: Printed) {
+        // A long line holds the output from its first part to its end. A function of the program that waits could then make
+        // the others wait too, and one that prints would do it in the middle of the line. So with those, and with C code,
+        // the whole line is made first.
+        let is_made_first = printed == Printed::Yes && !self.only_shows(parts);
         let prints = match printed {
-            Printed::No => "false".to_string(),
-            Printed::Yes => "true".to_string(),
+            Printed::Yes if !is_made_first => "true".to_string(),
+            Printed::No | Printed::Yes => "false".to_string(),
             Printed::If(local) => format!("v{local}"),
         };
+        let is_held = printed == Printed::Yes && !is_made_first;
+        let can_crash = is_held && self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in_parts(parts));
         writeln!(self.out, "    {{ KrStr* to = v{text}; const bool prints = {prints}; (void)prints;").unwrap();
         match printed {
             Printed::No => {}
-            Printed::Yes => writeln!(self.out, "    kr_show_start(to);").unwrap(),
+            Printed::Yes => {
+                writeln!(self.out, "    kr_show_start(to);").unwrap();
+                if can_crash {
+                    writeln!(self.out, "    __attribute__((cleanup(kr_show_crashed))) bool crashes = true;").unwrap();
+                }
+            }
             Printed::If(_) => writeln!(self.out, "    kr_show_room(to, prints);").unwrap(),
         }
         for part in parts {
@@ -9901,7 +9967,18 @@ impl<'a> CGenerator<'a> {
                 }
             }
         }
+        if can_crash {
+            writeln!(self.out, "    crashes = false;").unwrap();
+        }
         writeln!(self.out, "    }}").unwrap();
+    }
+
+    /// Whether the functions of the program that show these parts do nothing else, see `crashes::only_shows`.
+    fn only_shows(&self, parts: &[IrFormatPart]) -> bool {
+        crashes::strings_called(self.registry, parts).into_iter().all(|name| {
+            let mut known = self.only_show.borrow_mut();
+            *known.entry(name).or_insert_with_key(|name| crashes::only_shows(self.module, self.registry, name))
+        })
     }
 
     /// The types that need a function to show them: the ones that the program shows, and what is inside of these.
@@ -10110,44 +10187,46 @@ impl<'a> CGenerator<'a> {
         writeln!(self.out, "    {call};").unwrap();
     }
 
-    fn emit_print_expr(&mut self, expr: &str, ty: &Type) {
+    /// Prints a value, and then `after`, which is a space or the end of the line.
+    fn emit_print_expr(&mut self, expr: &str, ty: &Type, after: &str) {
         match ty {
             Type::Int(IntType::I8 | IntType::I16 | IntType::I32 | IntType::I64 | IntType::Isize) => {
-                writeln!(self.out, "    kr_print_i64({expr});").unwrap();
+                writeln!(self.out, "    kr_print_i64({expr}, '{after}');").unwrap();
             }
             Type::Int(IntType::U8 | IntType::U16 | IntType::U32 | IntType::U64 | IntType::Usize) => {
-                writeln!(self.out, "    kr_print_u64({expr});").unwrap();
+                writeln!(self.out, "    kr_print_u64({expr}, '{after}');").unwrap();
             }
             Type::Int(IntType::I128) => {
-                writeln!(self.out, "    kr_print_i128({expr});").unwrap();
+                writeln!(self.out, "    kr_print_i128({expr}, '{after}');").unwrap();
             }
             Type::Int(IntType::U128) => {
-                writeln!(self.out, "    kr_print_u128({expr});").unwrap();
+                writeln!(self.out, "    kr_print_u128({expr}, '{after}');").unwrap();
             }
             Type::Float(FloatType::F32) => {
-                writeln!(self.out, "    kr_print_f32({expr});").unwrap();
+                writeln!(self.out, "    kr_print_f32({expr}, '{after}');").unwrap();
             }
             Type::Float(FloatType::F64) => {
-                writeln!(self.out, "    kr_print_f64({expr});").unwrap();
+                writeln!(self.out, "    kr_print_f64({expr}, '{after}');").unwrap();
             }
             Type::Char => {
-                writeln!(self.out, "    kr_print_char({expr});").unwrap();
+                writeln!(self.out, "    kr_print_char({expr}, '{after}');").unwrap();
             }
             Type::Bool => {
-                writeln!(self.out, "    kr_print_bool({expr});").unwrap();
+                writeln!(self.out, "    kr_print_bool({expr}, '{after}');").unwrap();
             }
             Type::Str => {
-                writeln!(self.out, "    kr_print_str({expr});").unwrap();
+                writeln!(self.out, "    kr_print_strview(kr_str_as_view(&({expr})), '{after}');").unwrap();
             }
             Type::StrView => {
-                writeln!(self.out, "    kr_print_strview({expr});").unwrap();
+                writeln!(self.out, "    kr_print_strview({expr}, '{after}');").unwrap();
             }
             Type::Ref { inner, .. } => {
-                self.emit_print_expr(&self.behind(ty, &format!("({expr})")), inner);
+                self.emit_print_expr(&self.behind(ty, &format!("({expr})")), inner, after);
             }
             _ => {
-                let name = escape_c_str(&name_in_brackets(ty));
-                writeln!(self.out, "    fputs(\"{name}\", stdout);").unwrap();
+                let name = name_in_brackets(ty);
+                let (literal, len) = (escape_c_str(&name), name.len());
+                writeln!(self.out, "    kr_print_strview(kr_strview_lit(\"{literal}\", {len}u), '{after}');").unwrap();
             }
         }
     }
@@ -10547,7 +10626,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
     /// Whether `arg` is a function that C only calls during the call that gets it, and that can wait. Then the task keeps
     /// its thread from before the call, and not each time that C calls the function.
     fn waits_during_call(&self, f: &IrFunction, arg: LocalId) -> bool {
-        if self.waits_in_c.is_empty() || self.local_type(arg).as_fn().is_none() {
+        if self.waits_in_c.is_empty() || self.local_type(arg).in_sum().as_fn().is_none() {
             return false;
         }
         let name = f.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
@@ -10562,10 +10641,37 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
     fn emit_way_from_c(&mut self, f: &IrFunction) {
         // C can give the same pointer twice, so nothing here may count on it.
         let sig = self.fn_sig_string(f).replace("* restrict v", "* v");
+        let can_be_freed =
+            self.freed_while_it_runs.contains(&f.name[..]) && f.params.iter().any(|(_, _, ty)| self.is_counted(ty));
         writeln!(self.out, "{sig} {{").unwrap();
-        let Some(IrInst::Call { callee, args, .. }) = f.blocks[0].insts.first() else {
-            unreachable!("it only calls a function");
+        let (hold, let_go) = match f.is_kept_by_c() && self.waits_in_c.contains_key(&f.name[..]) {
+            true => ("    KrHeld held = kr_c_hold();\n", "    kr_c_let_go(held);\n"),
+            false => ("", ""),
         };
+        // The list of a panic says `called by C code`. Only C knows the place.
+        let calls = vec![Span::default()];
+        self.callers.push(Caller {
+            c_name: c_fn_name(&f.name),
+            name: "C code".to_string(),
+            calls,
+            uses: HashSet::new(),
+        });
+        let (callee, args) = match f.blocks[0].insts.first() {
+            Some(IrInst::Call { callee, args, .. }) => (callee, args),
+            // C lets go of a closure. If something in it crashes while it closes, that ends the program anyway.
+            _ => {
+                let (id, _, ty) = &f.params[0];
+                let drop = match self.is_counted(ty) {
+                    true => format!("    {}kr_closure_drop((uintptr_t)v{id});\n", calls::mark(1)),
+                    false => String::new(),
+                };
+                writeln!(self.out, "{hold}{drop}{let_go}}}\n").unwrap();
+                return;
+            }
+        };
+        // The function value that C has kept. One without variables of its own isn't needed for the call.
+        let has_value = !matches!(callee, IrCallee::Function(_));
+        let kept = f.params.iter().find(|(_, _, ty)| has_value && matches!(ty, Type::Fn(_)));
         let shown = match callee.function() {
             Some(name) => calls::shown_name(name, |test| self.module.tests.get(test).map(|test| &test.name[..])),
             None => "a closure".to_string(),
@@ -10574,7 +10680,9 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         let never_null: Vec<(LocalId, &str)> = f
             .params
             .iter()
-            .filter(|(_, _, ty)| matches!(ty, Type::Ref { .. } | Type::CPtr { .. }))
+            .filter(|(id, _, ty)| {
+                matches!(ty, Type::Ref { .. } | Type::CPtr { .. }) || kept.is_some_and(|(kept, _, _)| kept == id)
+            })
             .map(|(id, name, _)| (*id, &name[..]))
             .collect();
         if !never_null.is_empty() {
@@ -10607,12 +10715,26 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
                 writeln!(self.out, "    if (KR_UNLIKELY({test})) kr_fatal(\"{message}\");").unwrap();
             }
         }
+        for (id, _, ty) in &f.params {
+            match (ty.in_sum(), ty) {
+                (Type::Ref { mutable: true, inner }, _) if **inner == Type::Bool => {
+                    writeln!(self.out, "    if (v{id} != NULL) kr_c_bool_at(v{id});").unwrap();
+                }
+                // C may not want this one to change, so Kraken gets a copy.
+                (Type::Ref { mutable: false, inner }, _) if **inner == Type::Bool => {
+                    writeln!(self.out, "    bool given{id} = v{id} != NULL && *(uint8_t const*)v{id} != 0;").unwrap();
+                    writeln!(self.out, "    if (v{id} != NULL) v{id} = &given{id};").unwrap();
+                }
+                _ => {}
+            }
+        }
         let has_edge = self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in(f, &[0]));
         let closure = f.params.iter().find(|(_, _, ty)| ty.as_closure().is_some());
         let given = closure.iter().map(|(id, _, _)| id).chain(args).map(|id| format!("v{id}"));
         let given: Vec<String> = given.collect();
         let (code, name) = match callee.function() {
             Some(name) => (String::new(), c_fn_name(name)),
+            None if kept.is_some() => Default::default(),
             None => {
                 let (id, _, ty) = closure.expect("it calls the closure that it gets");
                 (format!("    {}_code code = v{id}->code;\n", self.c_type(ty.behind_pointers())), "code".to_string())
@@ -10641,14 +10763,38 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             false if self.crashes.is_none() => ("", "    __asm__ volatile(\"\");\n"),
             false => ("", ""),
         };
-        let (hold, let_go) = match f.is_kept_by_c() && self.waits_in_c.contains_key(&f.name[..]) {
-            true => ("    KrHeld held = kr_c_hold();\n", "    kr_c_let_go(held);\n"),
-            false => ("", ""),
+        let (call, own, end) = match kept {
+            Some((id, _, ty)) => {
+                let value = format!("(uintptr_t)v{id}");
+                let args: Vec<String> = args.iter().map(|id| format!("v{id}")).collect();
+                let put = if put.is_empty() { String::new() } else { "result = ".to_string() };
+                let call = match callee.function() {
+                    Some(name) => {
+                        let args: String = args.iter().map(|arg| format!(", {arg}")).collect();
+                        format!("{put}{}{}(kr_closure_of({value}){args});", calls::mark(1), c_fn_name(name))
+                    }
+                    None => self.call_of_value(ty, &format!("v{id}"), &args, &format!("{put}{}", calls::mark(1))),
+                };
+                // C can free it while it runs. Then it closes after that. So it has one more owner, from the start: once the
+                // others can see how far it is, they can be faster.
+                let (own, end) = match can_be_freed {
+                    true => (format!("    kr_closure_copy({value});\n"), format!("    kr_closure_drop({value});\n")),
+                    false => Default::default(),
+                };
+                (call, own, end)
+            }
+            None => {
+                let unused = f.params.iter().find(|(_, _, ty)| matches!(ty, Type::Fn(_)));
+                let unused = unused.map_or(String::new(), |(id, _, _)| format!("    (void)v{id};\n"));
+                (format!("{put}{call};"), unused, String::new())
+            }
         };
-        writeln!(self.out, "{edge}{hold}{code}{runs}    {put}{call};\n{ran}{let_go}{left}{back}}}\n").unwrap();
-        // The list of a panic says `called by C code`. Only C knows the place.
-        let (c_name, calls) = (c_fn_name(&f.name), vec![Span::default()]);
-        self.callers.push(Caller { c_name, name: "C code".to_string(), calls, uses: HashSet::new() });
+        let result = match kept.is_some() && !put.is_empty() {
+            true => format!("    {};\n", put.trim_end().trim_end_matches('=').trim_end()),
+            false => String::new(),
+        };
+        writeln!(self.out, "{edge}{hold}{result}{code}{runs}{own}    {call}\n{end}{ran}{let_go}{left}{back}}}\n")
+            .unwrap();
     }
 
     /// Whether each part of the program could have this function of the library.
@@ -10977,6 +11123,12 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 place = p(0),
                 len = p(1)
             ),
+
+            "std/uuid::random_bits" => "    kr_u128 bits;
+    kr_random_bytes((uint8_t*)&bits, sizeof(bits));
+    return bits;"
+                .to_string(),
+            "std/uuid::next_time" => "    return kr_time_never_twice();".to_string(),
 
             // ---- std/clock ----
             "std/clock::now_ms" => "    return kr_time_now_ms();".to_string(),
@@ -12977,11 +13129,26 @@ KR_UNUSED static inline unsigned kr_shift_wide(kr_u128 bits, const KrAt* at) {
 pub(crate) static SHOW_HELPERS: &str = r#"
 #define KR_SHOW_MOST 4096u
 
+/* Writes this part of a line, and empties it. Nothing waits or prints until the end of the line, so the thread stays the
+   same, and `kr_print_text` gives the output back. */
+KR_UNUSED KR_NOINLINE static void kr_show_out(KrStr* to) {
+    if (!kr_line.holds) flockfile(stdout);
+    kr_line.holds = true;
+    if (to->len > 0) fwrite(to->ptr, 1, to->len, stdout);
+    to->len = 0;
+}
+
+/* For the case that a function of the program crashes in the middle of the line. The next one starts on a line of its own. */
+KR_UNUSED KR_NOINLINE static void kr_show_stop(void) {
+    if (kr_line.holds) kr_print_text(NULL, 0, '\n');
+}
+
+KR_UNUSED static inline void kr_show_crashed(const bool* crashes) {
+    if (KR_UNLIKELY(*crashes)) kr_show_stop();
+}
+
 KR_UNUSED static inline void kr_show_room(KrStr* to, bool prints) {
-    if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) {
-        fwrite(to->ptr, 1, to->len, stdout);
-        to->len = 0;
-    }
+    if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) kr_show_out(to);
 }
 
 /* A line that is printed gets this much room at once. */
@@ -12995,8 +13162,7 @@ KR_UNUSED KR_NOINLINE static void kr_show_text(KrStr* to, const char* text, size
 
 KR_UNUSED static void kr_show_str(KrStr* to, KrStrView s, bool prints) {
     if (prints && KR_UNLIKELY(s.len >= KR_SHOW_MOST)) {
-        if (to->len > 0) fwrite(to->ptr, 1, to->len, stdout);
-        to->len = 0;
+        kr_show_out(to);
         fwrite(s.ptr, 1, s.len, stdout);
         return;
     }
@@ -13199,6 +13365,23 @@ const TEXT_SPLIT_EXTERN: &str = "KrList_strview kr_strview_split(KrStrView s, Kr
 const C_ITEMS: &str = "KR_UNUSED static inline void* kr_c_items(const void* items) {
     static _Alignas(16) char none[16];
     return items ? (void*)items : none;
+}
+";
+
+/// C could have written any number into a `bool`. This makes it 0 or 1. In a list, there is nothing to do most of the time,
+/// so it only reads.
+const C_BOOLS: &str = "KR_UNUSED static inline void kr_c_bool_at(void* at) {
+    uint8_t* byte = (uint8_t*)at;
+    /* Several threads of C can use the same one, so it is only written if it is wrong. */
+    if (KR_UNLIKELY(*byte > 1)) *byte = 1;
+}
+KR_UNUSED static inline void kr_c_bools(void* items, size_t len) {
+    uint8_t* bytes = (uint8_t*)items;
+    uint8_t all = 0;
+    for (size_t i = 0; i < len; i++) all |= bytes[i];
+    if (KR_UNLIKELY(all > 1)) {
+        for (size_t i = 0; i < len; i++) if (bytes[i] > 1) bytes[i] = 1;
+    }
 }
 ";
 

@@ -1,0 +1,7 @@
+// Another file of this module declares the constant.
+
+pub fn seed() -> i32 { return SEED * 2 }
+
+pub fn length(p: &div_t) -> i32 { return p.quot + p.rem }
+
+pub fn divided(a: i32, b: i32) -> div_t { return div_t(quot: a / b, rem: a % b) }

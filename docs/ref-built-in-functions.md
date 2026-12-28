@@ -32,6 +32,7 @@ fn main() {
 - The entries of a map come in a random order.
 - A `Set` looks like `{1, 2}`, a `Deque` like `[1, 2]`, and a `BTreeMap` like a map. A `Shared` shows its value. A `Mutex` only shows `Mutex(..)`, because it would have to wait for its lock.
 - A type can say itself how it is shown, with [`impl Debug`](ref-traits.md#debug). [`f"{x}"`](ref-formatted-text.md) and `x.string()` give the same text.
+- A line comes out in one piece, also if many [tasks](concurrency.md) print at the same time. Which of them comes first can be different in each run.
 - To write to the error output, use [`os.eprint`](std-os.md#eprint).
 
 ## str

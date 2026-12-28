@@ -24,7 +24,7 @@ use crate::analysis::{
 use crate::ast::{
     ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident,
     Import, ImportKind, Item, Program, SELF, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
-    TypeLimits,
+    TypeLimits, with_c_items,
 };
 use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
 use crate::json::Json;
@@ -438,7 +438,7 @@ fn about_module<'a>(
     let mut names: Vec<&str> = Vec::new();
     let mut doc = String::new();
     for (name, text, program) in files {
-        names.extend(program.items.iter().filter_map(public_name));
+        names.extend(with_c_items(&program.items).filter_map(public_name));
         if Some(&name[..]) == own_name {
             doc = comment_at_the_start(text);
         }
@@ -1305,7 +1305,7 @@ impl Declared<'_> {
 /// Everything in a file with a name like this one.
 fn declared<'a>(program: &'a Program, query: &str) -> impl Iterator<Item = Declared<'a>> {
     let query = query.trim().to_string();
-    let everything = program.items.iter().flat_map(|item| {
+    let everything = with_c_items(&program.items).flat_map(|item| {
         let (name, kind) = match item {
             Item::Struct(s) => (&s.name, 23),
             Item::Enum(e) => (&e.name, 10),
@@ -2323,7 +2323,7 @@ impl Doc {
         // The arm of a `when` over a number
         let is_constant = lint.rule == "unknown-constant";
         let has = |programs: &[&Program], name: &str, is_type: bool| {
-            let mut items = programs.iter().flat_map(|program| &program.items);
+            let mut items = programs.iter().flat_map(|program| with_c_items(&program.items));
             items.any(|item| {
                 if is_constant {
                     return matches!(item, Item::Const(c) if c.is_pub && c.name.name == name);
@@ -2485,8 +2485,9 @@ impl Doc {
     /// The place of a module in the lists of the program, by how an import writes it.
     fn module_called(&self, path: &str) -> Option<usize> {
         let project = self.project.as_ref()?;
-        let by_path = project.modules.iter().position(|module| module.path == path);
-        by_path.or_else(|| (0..project.modules.len()).find(|&i| project.import_path(0, i).as_deref() == Some(path)))
+        // The open file can have the name of a library, such as `tests/colors.kr`.
+        let written = (1..project.modules.len()).find(|&i| project.import_path(0, i).as_deref() == Some(path));
+        written.or_else(|| project.modules.iter().position(|module| module.path == path))
     }
 
     /// The struct or enum with this name in a message of the compiler: `net/http.Box[i64]`, or `Box`
@@ -4685,6 +4686,9 @@ impl Doc {
             }
         }
         if before.last()?.kind == TokenKind::Pub {
+            if is_in_c(before) {
+                return Some(&["fn", "struct", "union", "const"]);
+            }
             let words: &[&str] = &["fn", "struct", "enum", "const"];
             return Some(&words[..if depth(before) > 0 { 1 } else { 4 }]);
         }
@@ -5496,6 +5500,21 @@ fn depth(tokens: &[Token]) -> i32 {
         TokenKind::RBrace => depth - 1,
         _ => depth,
     })
+}
+
+/// Whether these words end right inside of `extern "C" from "a.h" {`.
+fn is_in_c(tokens: &[Token]) -> bool {
+    let mut closed = 0;
+    let open = tokens.iter().rposition(|t| {
+        match t.kind {
+            TokenKind::RBrace => closed += 1,
+            TokenKind::LBrace => closed -= 1,
+            _ => {}
+        }
+        closed < 0
+    });
+    let is_extern = |t: &Token| matches!(&t.kind, TokenKind::Ident(name) if name == "extern");
+    open.is_some_and(|open| open >= 4 && is_extern(&tokens[open - 4]))
 }
 
 /// The types in `[int, &str]`. There are none if it can't be read.
@@ -6679,6 +6698,23 @@ fn return_it() {}
             let want = src("fn run(pressed: &mut fn(pressed.data, i32), n: i32, pressed.data)");
             assert_eq!(edited(&src(line), &changes), want, "{line}");
         }
+        // One that C keeps, frees, and can also be missing.
+        let kept = "fn run(clicked: (fn(clicked.data, i32))?, n: i32, clicked.data, cli|cked.free)";
+        let reply = ask(&src(kept), "rename", vec![("newName", "pressed".into())]);
+        let changes = reply.get("result").get("changes").get(URI).clone();
+        let want = src(&kept.replace('|', "").replace("clicked", "pressed"));
+        assert_eq!(edited(&src(kept), &changes), want);
+        let kept = src(&kept.replace('|', ""));
+        let call = kept.replace("run(|id| print(id), 2)", "run(a, |)");
+        let help = ask(&call, "signatureHelp", Vec::new());
+        let label = help.get("result").get("signatures").as_arr()[0]
+            .get("label")
+            .as_str()
+            .map(String::from);
+        assert_eq!(label.as_deref(), Some("run(clicked: (fn(i32))?, n: i32)"));
+        let server = opened(&[("main.kr", &kept)]);
+        assert_eq!(server.docs[&uri("main.kr")].problems(), []);
+
         let line = "fn run(clicked: &mut fn(clicked.data, i32), n: i32, clicked.data)";
         assert!(hover(&src(&line.replacen("run", "r|un", 1))).contains(line));
         // The call doesn't write the `data`.
@@ -10279,6 +10315,36 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         assert!(ask(&marked, "rename", vec![("newName", "rect".into())]).get("error").is_null());
     }
 
+    /// What is `pub` in a block of C is known in the other files too, and the rest isn't.
+    #[test]
+    fn names_of_c_in_other_files() {
+        const C: &str = "extern \"C\" from \"a.h\" {\n    pub const MOST: i32\n    /// Where it is.\n    pub struct Rect { dstW: f32, type: i32 }\n    pub fn area(r: *Rect) -> f64\n    fn hidden()\n    fn used()\n}\npub fn go() { used() }\n";
+        let main = "import \"c\"\n\nfn main() {\n    let r = c.Rect(dstW: 1.0, type: 2)\n    print(c.area(&r), c.MOST, r.type)\n}\n";
+        let mut server = opened(&[("c.kr", C), ("main.kr", main)]);
+        assert_eq!(errors_in(&server, "main.kr"), [""; 0]);
+        let mut found = labels_in(&mut server, "main.kr", ("c.", "area"));
+        found.sort();
+        assert_eq!(found, ["MOST", "Rect", "area", "go"]);
+        let found = labels_in(&mut server, "main.kr", ("r.", "type"));
+        assert!(["dstW", "type"].iter().all(|name| found.contains(&name.to_string())), "{found:?}");
+        let mut shown = |at: (&str, &str)| ask_in(&mut server, "main.kr", at, "hover", &[]).get("result").to_string();
+        assert!(shown(("= c.", "Rect")).contains("Where it is."));
+        assert!(shown(("print(c.", "area")).contains("pub fn c.area(r: *Rect) -> f64"));
+        for (at, name) in [(("= c.", "Rect"), "Rect"), (("print(c.", "area"), "area"), (("), c.", "MOST"), "MOST"), (("r.", "type"), "type")] {
+            assert_eq!(places_in(&ask_in(&mut server, "main.kr", at, "definition", &[])).len(), 1, "{name}");
+            let reply = ask_in(&mut server, "main.kr", at, "rename", &[("newName", "other")]);
+            let why = format!("`{name}` has to keep this name, because C has it with this name");
+            assert_eq!(reply.get("error").get("message").as_str(), Some(&why[..]));
+        }
+        let unused = server.docs[&uri("c.kr")].analysis.lints.iter().map(|lint| lint.message.clone());
+        assert_eq!(unused.collect::<Vec<_>>(), ["`hidden` is never called"]);
+        let without = main.replace("import \"c\"\n\n", "").replace("c.", "");
+        let titles: Vec<String> = fixes(&[("main.kr", &without), ("c.kr", C)], "main.kr").into_iter().map(|(title, _)| title).collect();
+        for name in ["Rect", "area"] {
+            assert!(titles.contains(&format!("Import `{name}` from \"c\"")), "{titles:?}");
+        }
+    }
+
     /// `encode` and `decode` aren't in the trait, because each type has other ones. JSON still calls them.
     #[test]
     fn the_functions_for_json_keep_their_names() {
@@ -10407,6 +10473,8 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             ("struct S {\n    pub |\n}", &["fn", "auto fn close(self)"]),
             ("struct S {\n    pub |\n\n    fn close(self) {}\n}", &["fn"]),
             ("enum S {\n    A\n    pub |\n}", &["fn"]),
+            ("extern \"C\" from \"a.h\" {\n    struct A { a: i32 }\n    pub |\n}", &["fn", "struct", "union", "const"]),
+            ("extern \"C\" from \"a.h\" {}\nstruct S {\n    pub |\n}", &["fn", "auto fn close(self)"]),
             (
                 "struct S { a: int }\npub s|",
                 &["fn", "struct", "enum", "const"],

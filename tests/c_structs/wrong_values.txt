@@ -87,7 +87,7 @@ error: `wide_number` is different in "values.h"
    = note: Kraken can't use it yet, because of the type `long double`
    = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
 
-error: `LENGTH` is different in "values.h"
+error: the macro `LENGTH` in "values.h" can't be used like this
   --> main.kr:15:8
    |
 15 |     fn LENGTH(v: pair) -> f32

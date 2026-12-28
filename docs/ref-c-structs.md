@@ -115,7 +115,7 @@ fn main() {
 //> 8.25
 ```
 
-Like all of C, it can only be used in the file that declares it. A [trait](ref-traits.md) can give it functions.
+Like all of C, it can only be used in the file that declares it, unless it is [`pub`](ref-c.md#use-it-in-other-files). A [trait](ref-traits.md) can give it functions.
 
 ## Unions
 
@@ -180,7 +180,7 @@ fn main() {
 - **A new one** is all zero, `Event(..)`, or gets one field, `Event(type: 1)`.
 - **Reading a field** takes the bytes as they are, as in C. Only the program can know which field is in use.
 - **`..` after the last field** means that C has more of them, as in a struct.
-- **With a pointer** in one of its fields, only C can change the fields that are in the same place. Reading them always works.
+- **With a pointer** in one of its fields, only C can change the fields that are in the same place, and a new value can't have them either. Reading them always works.
 
 ## Pointers in fields
 

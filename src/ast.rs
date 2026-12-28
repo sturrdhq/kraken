@@ -146,7 +146,8 @@ impl ImplDecl {
     }
 }
 
-/// `extern "C" from "sqlite3.h" { ... }`. Its functions and structs can only be used in the same file.
+/// `extern "C" from "sqlite3.h" { ... }`. What is `pub` in it can be used
+/// in other files too, and the rest only in the same file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExternDecl {
     pub header: Ident,
@@ -397,10 +398,11 @@ pub enum TypeKind {
     },
     Fn(Box<FnTypeExpr>),
     /// `clicked.data` in the declaration of a C function: the `void *` that belongs to its parameter `clicked`, a function.
-    /// It stands for a parameter of its own, and for the one that `clicked` gets.
+    /// It stands for a parameter of its own, and for the one that `clicked` gets. And `clicked.free` is the function with
+    /// which C frees it. It is rare, so it has boxes: without them, every expression in a program would be larger.
     CPart {
-        of: Ident,
-        part: Ident,
+        of: Box<Ident>,
+        part: Box<Ident>,
     },
 }
 
@@ -1066,13 +1068,13 @@ pub enum Pattern {
     },
     Variant {
         /// The `http` in `http.Status.Ok`.
-        module: Option<Ident>,
+        module: Option<Box<Ident>>,
         /// The `Status` in `Status.Ok`.
         qualifier: Option<Ident>,
         name: Ident,
         bindings: Vec<Ident>,
         /// The full name of a constant with this name, if that isn't just `name`. See `Pattern::constant`.
-        constant: Option<String>,
+        constant: Option<Box<str>>,
         span: Span,
     },
 }
@@ -1717,7 +1719,7 @@ fn fmt_pattern(pat: &Pattern) -> String {
             bindings,
             ..
         } => {
-            let parts = [module.as_ref(), qualifier.as_ref(), Some(name)];
+            let parts = [module.as_deref(), qualifier.as_ref(), Some(name)];
             let parts: Vec<&str> = parts.into_iter().flatten().map(|p| p.name.as_str()).collect();
             let head = parts.join(".");
             if bindings.is_empty() {
@@ -1828,5 +1830,27 @@ pub fn in_expr<'a>(expr: &'a Expr, look: &mut dyn FnMut(Node<'a>)) {
         }
         ExprKind::Block(block) => in_block(block, look),
         ExprKind::Closure(closure) => in_block(&closure.body, look),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A program has very many of these. If one of them gets larger, `kraken check` needs more memory for every program:
+    /// 8 bytes more in an expression were 12 MB for 0.9 MB of code. What is rare belongs in a `Box`.
+    #[test]
+    fn what_a_program_has_many_of_stays_small() {
+        let sizes = [
+            ("TypeExpr", size_of::<TypeExpr>(), 80),
+            ("Expr", size_of::<Expr>(), 112),
+            // Four of them have room in 1024 bytes, which is what a block with up to four statements needs.
+            ("Stmt", size_of::<Stmt>(), 256),
+            ("Pattern", size_of::<Pattern>(), 144),
+            ("WhenArm", size_of::<WhenArm>(), 224),
+        ];
+        for (name, size, most) in sizes {
+            assert!(size <= most, "`{name}` has {size} bytes now, and {most} are the most. Put what is rare in a `Box`");
+        }
     }
 }

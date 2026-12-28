@@ -1,0 +1,166 @@
+import "std/sync"
+
+extern "C" from "calls.h" {
+    fn on_event(f: (fn(f.data, i32) -> i32)?, f.data, f.free)
+    fn event(n: i32) -> i32
+    fn no_event()
+    fn parts_set() -> i32
+    fn later(f: fn(f.data), f.data, f.free)
+    fn run_later() -> bool
+    fn threads_keep(f.free, count: i32, f: fn(f.data), f.data)
+    fn always(f: fn(i32, f.data) -> i32, f.data)
+    fn call_always(n: i32) -> i32
+    fn maybe(f: (fn(i32) -> i32)?) -> i32
+}
+
+struct Noisy {
+    name: str
+
+    auto fn close(self) { print("closed", self.name) }
+}
+
+struct Button {
+    clicked: (fn(i32) -> i32)?
+}
+
+fn noisy(name: &str) -> Noisy { return Noisy(name: str(name)) }
+
+fn twice(n: i32) -> i32 { return n * 2 }
+
+/// Nobody who calls this knows which closure it gives.
+fn naming(name: &str) -> fn(i32) -> i32 {
+    let mine = noisy(name)
+    return |n| {
+        print(mine.name, n)
+        return n
+    }
+}
+
+fn unless_zero(n: i32) -> (fn(i32) -> i32)? {
+    if n == 0 { return none }
+    return naming("from a function")
+}
+
+fn give[T](value: T) {
+    later(|| {
+        let _inside = &value
+        print("generic")
+    })
+}
+
+/// C frees the closure in another task, while it waits here.
+fn wait_and_lose(name: &str) {
+    let mine = noisy(name)
+    let messages = sync.channel[int](1)
+    let sender = messages.sender
+    let receiver = messages.receiver
+    on_event(|n| {
+        let first = receiver.recv() else 0
+        let second = receiver.recv() else 0
+        print(mine.name, n, first, second)
+        return n + 1
+    })
+    let other = sync.spawn(|| {
+        sync.sleep_ms(20)
+        no_event()
+        sender.send(1)
+        sync.sleep_ms(20)
+        sender.send(2)
+    })
+    print(event(5), "is done")
+    other.wait()
+}
+
+fn main() {
+    let first = noisy("first")
+    on_event(|n| {
+        print(first.name, n)
+        return n + 1
+    })
+    print(event(5), event(6), parts_set())
+    on_event(twice)
+    print(event(5), parts_set())
+    on_event(|n| n * 3)
+    print(event(5), parts_set())
+    on_event(none)
+    print(event(5), parts_set())
+
+    for i in 0..3 {
+        on_event(i == 1 ? naming("chosen") : none)
+        print(event(i as i32), parts_set())
+        on_event(unless_zero(i as i32))
+        print(event(i as i32), parts_set())
+    }
+    let button = Button(clicked: naming("button"))
+    on_event(button.clicked)
+    print(event(3))
+
+    // Each of them has its own share.
+    let f = naming("shared")
+    let g = f
+    on_event(f)
+    on_event(f)
+    print(event(4), g(5))
+    no_event()
+    print("not closed yet", g(6))
+
+    // C frees it while it runs, or gets another one.
+    let second = noisy("second")
+    on_event(|n| {
+        no_event()
+        print("still there:", second.name, n)
+        return n
+    })
+    print(event(1), event(2))
+    let third = noisy("third")
+    on_event(|n| {
+        on_event(naming("fourth"))
+        print("still there:", third.name)
+        return n
+    })
+    print(event(1), event(2))
+
+    // It runs in itself, and only the outer one is the end.
+    let deep = noisy("deep")
+    on_event(|n| {
+        if n == 0 { no_event() } else { event(n - 1) }
+        print("still there:", deep.name, n)
+        return n
+    })
+    print(event(2), event(2))
+    // C frees it twice while it runs, because it had it twice.
+    let itself = sync.mutex[(fn(i32) -> i32)?](none)
+    let place = itself.clone_handle()
+    let often = noisy("often")
+    let f = |n: i32| {
+        on_event(place.with_lock(|f| *f))
+        no_event()
+        print("still there:", often.name)
+        return n
+    }
+    itself.update(|place| { *place = f })
+    on_event(f)
+    print(event(1), event(2), f(3))
+    itself.update(|place| { *place = none })
+
+    give(noisy("generic"))
+    print(run_later(), run_later())
+    give(5)
+    print(run_later())
+    let fifth = noisy("fifth")
+    later(|| print("caught:", sync.catch_panic(|| print("in", fifth.name))))
+    print(run_later())
+
+    // On threads that Kraken didn't start.
+    let total = sync.mutex(0)
+    let sixth = noisy("sixth")
+    threads_keep(8, || total.update(|n| *n += sixth.name.len() as int))
+
+    let last = noisy("never closed")
+    always(|n| n + last.name.len() as i32)
+    print(call_always(1), call_always(2))
+
+    print(maybe(twice), maybe(|n| n + 1), maybe(none))
+    wait_and_lose("in the main thread")
+    sync.spawn(|| wait_and_lose("in a task")).wait()
+}

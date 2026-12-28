@@ -1543,7 +1543,7 @@ fn main() {}
 //>   |
 //> 5 |     fn d(f: fn(i32) -> i32, n: i32?, m: i128)
 //>   |                                ^^^^
-//>   = help: only a pointer can be `none` in C
+//>   = help: only a pointer or a function can be `none` in C
 //>
 //> error: C doesn't know the type `i128`
 //>  --> main.kr:5:41
@@ -1708,26 +1708,35 @@ fn main() {
     print(s.x, *s)
     let m = [s: 1]
 }
-//> error: `get` is `pub`, but it has a C pointer in it
-//>  --> main.kr:5:17
+//> error: `get` is `pub`, but the C struct `S` in it is private
+//>  --> main.kr:5:22
 //>   |
+//> 2 |     struct S
+//>   |            - declared here without `pub`
+//> ...
 //> 5 | pub fn get() -> *mut S { return open() }
-//>   |                 ^^^^^^ C pointer
-//>   = help: put the pointer in a private field of a struct, and make the struct `pub`
+//>   |                      ^ private struct
+//>   = help: make it public with `pub struct S`, or put it in a private field of a struct, and make that struct `pub`
 //>
-//> error: `Public.handle` is `pub`, but it has a C pointer in it
-//>  --> main.kr:6:33
+//> error: `Public.handle` is `pub`, but the C struct `S` in it is private
+//>  --> main.kr:6:38
 //>   |
+//> 2 |     struct S
+//>   |            - declared here without `pub`
+//> ...
 //> 6 | pub struct Public { pub handle: *mut S, own: *mut S }
-//>   |                                 ^^^^^^ C pointer
-//>   = help: put the pointer in a private field of a struct, and make the struct `pub`
+//>   |                                      ^ private struct
+//>   = help: make it public with `pub struct S`, or put it in a private field of a struct, and make that struct `pub`
 //>
-//> error: `E.A` is `pub`, but it has a C pointer in it
-//>  --> main.kr:7:16
+//> error: `E.A` is `pub`, but the C struct `S` in it is private
+//>  --> main.kr:7:21
 //>   |
+//> 2 |     struct S
+//>   |            - declared here without `pub`
+//> ...
 //> 7 | pub enum E { A(*mut S) }
-//>   |                ^^^^^^ C pointer
-//>   = help: put the pointer in a private field of a struct, and make the struct `pub`
+//>   |                     ^ private struct
+//>   = help: make it public with `pub struct S`, or put it in a private field of a struct, and make that struct `pub`
 //>
 //> error: the C function `open` can only be called
 //>  --> main.kr:9:13
@@ -2731,3 +2740,28 @@ fn main() { print(1) }
 //> 4 | impl From[Late] for Trouble { fn from(error: Late) -> Self { return Trouble(text: str("b")) } }
 //>   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 //>   = note: a type can have `From` only once for each type in brackets
+
+=== the value of a mutex without its lock
+import "std/sync"
+
+struct Page { count: sync.Mutex[int], users: sync.Mutex[[str]] }
+
+fn f(page: &Page) {
+    print(page.count.get())
+    print(page.users.value())
+}
+
+fn main() {}
+//> error: `std/sync.Mutex[i64]` has no method `get`
+//>  --> main.kr:6:22
+//>   |
+//> 6 |     print(page.count.get())
+//>   |                      ^^^
+//>   = help: only a function that has the lock can read the value: `page.count.with_lock(|value| *value)`
+//>
+//> error: `std/sync.Mutex[[str]]` has no method `value`
+//>  --> main.kr:7:22
+//>   |
+//> 7 |     print(page.users.value())
+//>   |                      ^^^^^
+//>   = help: only a function that has the lock can read the value: `page.users.with_lock(|value| ..)`

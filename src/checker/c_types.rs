@@ -133,6 +133,7 @@ impl ProgramChecker<'_> {
         let types = sig.params.iter().map(|(_, ty, _)| ty).chain(f.return_type.is_some().then_some(&sig.return_type));
         for (i, (written, ty)) in written.zip(types).enumerate() {
             let is_known = ty.is_error() || is_plain(ty) || c_pointer(ty).is_some() || self.registry.is_c_value(ty);
+            let is_known = is_known || written.is_c_part();
             if is_known || i < sig.params.len() && self.check_c_calls_back(&f.name, written, ty) {
                 continue;
             }
@@ -156,7 +157,11 @@ pub(super) fn c_help(registry: &TypeRegistry, ty: &Type) -> String {
         }
         Type::List(item) | Type::Array(item, _) => format!("write `*{item}`, which takes a `&{ty}`"),
         Type::Char => "write `u32`".to_string(),
-        Type::Optional(_) => "only a pointer can be `none` in C".to_string(),
+        Type::Optional(inner) => match (inner.as_closure(), &**inner) {
+            (Some((_, f)), _) => format!("leave out the `&`: `({})?`", Type::Fn(Box::new(f.clone()))),
+            (None, Type::Fn(_)) => c_help(registry, inner),
+            (None, _) => "only a pointer or a function can be `none` in C".to_string(),
+        },
         Type::Void => "leave out the `->`".to_string(),
         Type::Fn(_) => "C can't give a function to Kraken yet".to_string(),
         Type::Struct(name) if registry.is_c_value(ty) => {

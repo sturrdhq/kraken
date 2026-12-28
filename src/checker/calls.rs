@@ -361,7 +361,7 @@ impl<'a> FnChecker<'a> {
         }
         if let Some(mut sig) = self.registry.functions.get(fname).cloned() {
             if self.registry.c_functions.contains(fname) {
-                if self.closure_uses_outside(&sig, args) {
+                if self.cant_go_to_c(&sig, args) {
                     return ExprInfo::error();
                 }
                 let given = self.c_call(&sig, args);
@@ -2139,7 +2139,7 @@ impl<'a> FnChecker<'a> {
                 write_depth: obj.write_depth,
                 key_borrows: prev_key_borrows,
                 closer: None,
-                unions: Vec::new(),
+                unions: None,
             };
             return (place, ref_targets, obj.value_depth, obj.write_depth);
         }
@@ -2202,7 +2202,7 @@ impl<'a> FnChecker<'a> {
             write_depth,
             key_borrows: prev_key_borrows,
             closer: None,
-            unions: Vec::new(),
+            unions: None,
         };
         (place, ref_targets, val_depth, write_depth)
     }
@@ -3062,7 +3062,8 @@ impl<'a> FnChecker<'a> {
 
             _ => {
                 let mut found = self.no_method(&recv.ty, method);
-                if let Some(help) = self.form_since_change(&recv.ty, object, method) {
+                let form = self.form_since_change(&recv.ty, object, method);
+                if let Some(help) = form.or_else(|| self.only_with_lock(&recv.ty, object, method)) {
                     found = found.with_help(help);
                 }
                 self.report(found);

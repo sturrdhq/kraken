@@ -34,6 +34,16 @@ const KEPT_HEADER: &str = include_str!("c_structs/kept.h");
 /// C keeps pointers into lists that Kraken changes.
 const KEPT: &str = include_str!("c_structs/kept.kr");
 const KEPT_OUT: &str = include_str!("c_structs/kept.txt");
+/// Two Kraken files use the structs of one of them.
+const SHAPES: [(&str, &str); 3] = [
+    ("shapes.h", include_str!("c_structs/shapes.h")),
+    ("shapes.kr", include_str!("c_structs/shapes.kr")),
+    ("main.kr", include_str!("c_structs/uses_shapes.kr")),
+];
+const SHAPES_OUT: &str = include_str!("c_structs/uses_shapes.txt");
+const WRONG_SHAPES_HEADER: &str = include_str!("c_structs/wrong_shapes.h");
+const WRONG_SHAPES: &str = include_str!("c_structs/wrong_shapes.kr");
+const WRONG_SHAPES_OUT: &str = include_str!("c_structs/wrong_shapes.txt");
 const ENDS_HEADER: &str = include_str!("c_structs/ends.h");
 /// Another task calls C while a loop waits for it, and closing a value calls C.
 const ENDS: &str = include_str!("c_structs/ends.kr");
@@ -271,6 +281,18 @@ fn structs_go_to_c_and_back_by_themselves() {
         }
     });
     assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
+}
+
+/// The file with the function has another small C file than the one with the struct.
+#[test]
+fn structs_of_another_file_go_to_c_by_themselves() {
+    let folder = Folder::new(&SHAPES);
+    folder.write("wrong_shapes.h", WRONG_SHAPES_HEADER);
+    folder.write("wrong_shapes.kr", WRONG_SHAPES);
+    for kind in ["--debug", "--release"] {
+        assert_eq!(folder.run(&["run", kind, "main.kr"]), SHAPES_OUT, "{kind}");
+    }
+    assert_eq!(folder.error(&["build", "wrong_shapes.kr"]), WRONG_SHAPES_OUT);
 }
 
 #[test]

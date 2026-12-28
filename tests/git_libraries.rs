@@ -1018,6 +1018,7 @@ fn add_that_does_not_work() {
         ("add github.com/ada/none", "github.com/ada/none has no versions. A version is a tag such as `v1.4.0`"),
         ("add github.com/ada/early", "write `github.com/ada/early@1.0.0-rc.1`"),
         ("add github.com/ada/colors", "this library is there already: `colors` is github.com/ada/colors 1.0.0"),
+        ("add ssh://git@github.com/ada/colors", "this library is there already: `colors` is github.com/ada/colors 1.0.0"),
         ("add github.com/ada/colors@1.2.0", "run `kraken update colors` for the newest one"),
         ("add github.com/ada/names --as colors", "another library is called `colors` there"),
         ("add github.com/ada/names --as Colors", "another library is called `colors` there"),
@@ -1217,12 +1218,12 @@ fn what_libraries_can_reach() {
         ("update colors --allow", "usage: kraken update"),
         ("update --allow net", "usage: kraken update"),
         ("update colors --as x", "unknown option `--as`"),
-        ("update colors --allow net --allow files", "unknown option `--allow`"),
+        ("add github.com/ada/names --as a --as b", "usage: kraken add"),
     ] {
         computer.kraken(args).says(&[message]);
         assert_eq!(both(&computer), before, "{args}");
     }
-    let done = computer.kraken("update colors --allow net,files");
+    let done = computer.kraken("update colors --allow net --allow=files");
     let start = "changed github.com/ada/colors from 1.0.0 to 1.1.0, which can reach files (names, in src/c.kr:2:36) and the network (std/net, in src/web/w.kr:3:";
     done.has(&[start, "\nchanged github.com/ada/names from 1.0.0 to 1.1.0, which can reach files (std/fs, in "]);
     let lock = computer.lock();

@@ -1,0 +1,16 @@
+off on on
+on true
+off
+lamp on
+4 on off
+on
+[false, false, false, false, false]
+on on off
+on off
+[]
+0 2 0
+1 0
+1 0 -1
+11 50
+1
+2

@@ -7,10 +7,10 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use super::ask::MARK;
-use super::compare::{CError, Guesses, Lines, OneStruct, Place, is_name, kraken_type};
+use super::compare::{CError, CPart, Guesses, Lines, OneStruct, Place, is_name, kraken_type};
 use crate::ast::fmt_type;
 use crate::span::Diagnostic;
-use crate::types::{CLayout, CPlace, MAX_ARRAY_BYTES};
+use crate::types::{CLayout, CPlace, MAX_ARRAY_BYTES, Type};
 
 /// These lines come before the questions, and after the headers. A header can have macros with any name, so each name here
 /// starts with `kr_` or `__`.
@@ -37,6 +37,7 @@ const BY_HAND: &str = "read it with a small C function, in a file that `sources`
 const MOST_ALIGN: usize = 16;
 
 /// What `__builtin_classify_type` says about a `struct` and a `union`.
+const POINTER: usize = 5;
 const STRUCT: usize = 12;
 const UNION: usize = 13;
 
@@ -105,6 +106,11 @@ fn is_type(value: &str, ty: &str) -> String {
 }
 
 impl OneStruct<'_> {
+    /// Whether clang has to say where the fields are. The file that declares it asks for that.
+    pub fn is_asked(&self) -> bool {
+        self.layout.is_some() && self.used_as.is_none()
+    }
+
     /// What the declaration says. Only a struct with fields is asked about.
     fn known(&self) -> &CLayout {
         self.layout.expect("a struct with fields")
@@ -159,6 +165,25 @@ impl OneStruct<'_> {
             let types = types.iter().map(|ty| is_type(&format!("((kr_struct_{i} *)0)->{name}"), ty));
             let types = types.collect::<Vec<_>>().join(" || ");
             write!(check, " && __builtin_offsetof(kr_struct_{i}, {name}) == {} && ({types})", place.at).unwrap();
+        }
+        check
+    }
+
+    /// The same for a struct of another file. The headers here can have other names for the structs in it and behind its
+    /// pointers. So this goes through everything that is in it, and a pointer only has to be some pointer.
+    pub fn is_same_elsewhere(&self, i: usize, layout: &CLayout, guesses: &Guesses) -> String {
+        let mut check = format!("sizeof(kr_struct_{i}) == {} && _Alignof(kr_struct_{i}) == {}", layout.size, layout.align);
+        for CPart { path, ty, at, size } in &self.parts {
+            let field = format!("((kr_struct_{i} *)0)->{path}");
+            write!(check, " && __builtin_offsetof(kr_struct_{i}, {path}) == {at} && sizeof({field}) == {size}").unwrap();
+            if ty.is_c_pointer() {
+                // For C, a list is also a pointer here, but nothing can be turned into a list.
+                write!(check, " && __builtin_classify_type((__typeof__({field}))0) == {POINTER}").unwrap();
+            } else if matches!(ty, Type::Int(_) | Type::Float(_) | Type::Bool) {
+                let types = guesses.types_of_field(ty, &[]).concat();
+                let types = types.iter().map(|ty| is_type(&field, ty)).collect::<Vec<_>>().join(" || ");
+                write!(check, " && ({types})").unwrap();
+            }
         }
         check
     }
@@ -247,13 +272,13 @@ impl OneStruct<'_> {
         let mut ty = if let (Some(name), false) = (struct_name.or(by_itself.then_some(item)), plain.item.contains('*'))
         {
             let name = if is_name(item) { item } else { name };
-            if !all.iter().any(|s| s.decl.name.name == *name) {
+            let Some(known) = all.iter().find(|s| s.decl.name.name == *name) else {
                 let word = if kind == UNION || plain.item.starts_with("union ") { "union" } else { "struct" };
                 let own = &field.name.name;
                 return found
                     .with_help(format!("add `{word} {name}` with its fields to the block, and write `{own}: {name}`"));
-            }
-            name.to_string()
+            };
+            known.used_as.map_or(name.to_string(), fmt_type)
         } else {
             let Some(mut ty) = kraken_type(item, &plain.item, false, &mut Vec::new()) else {
                 return found.with_note("Kraken can't use this type yet").with_help(BY_HAND);

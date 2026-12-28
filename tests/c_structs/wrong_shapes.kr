@@ -1,0 +1,12 @@
+import "shapes"
+
+// This header has other structs.
+extern "C" from "wrong_shapes.h" {
+    fn tadd(a: shapes.two, b: shapes.two) -> shapes.two
+    fn first(l: shapes.big) -> i32
+    fn of(n: i32) -> shapes.big
+}
+
+fn main() {
+    print(tadd(shapes.two(a: 1, b: 2), shapes.two(a: 1, b: 2)).a, first(of(1)))
+}

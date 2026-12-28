@@ -3561,7 +3561,7 @@ impl Walker {
                 for field in &s.fields {
                     let ty = self.ty(&field.ty);
                     let id = self.declare_member(&field.name, Kind::Field, field.span, ty, parent);
-                    self.symbols[id].is_pub = field.is_pub;
+                    self.symbols[id].is_pub = field.is_pub || s.c.is_some();
                 }
             }
             Item::Enum(e) => {
@@ -3836,6 +3836,7 @@ impl Walker {
             self.slices.extend(slices);
         }
         if self.function.returns_value
+            && !f.is_c
             && !block_exits(&f.body, &self.function.ends)
             && (last == Ty::Void || !ends_with_value(&f.body))
         {
@@ -6790,7 +6791,7 @@ impl Walker {
                     module,
                     qualifier: Some(q),
                     ..
-                } => self.enum_named(module.as_ref(), q),
+                } => self.enum_named(module.as_deref(), q),
                 Pattern::Variant { name, .. } if all_known => {
                     let mut owners = self
                         .symbols
@@ -6863,7 +6864,7 @@ impl Walker {
         let owners = patterns().filter_map(|pattern| match pattern {
             Pattern::Variant {
                 module, qualifier, ..
-            } => Some(module.iter().chain(qualifier)),
+            } => Some(module.as_deref().into_iter().chain(qualifier)),
             _ => None,
         });
         let owner = owners.last();
@@ -9129,7 +9130,8 @@ fn up() -> Up { return Up(n: 1) }
         edits.retain(|(at, _)| !gone.iter().any(|f| f.start <= at.start && at.end <= f.end));
         edits.extend(gone.iter().map(|f| (*f, String::new())));
         // JSON knows `encode` by the full name of the trait, and in one text the trait has another name.
-        let files = project.files.iter().filter(|file| !file.path.ends_with("collections/json.kr"));
+        let of_json = ["collections/json.kr", "uuid/json.kr"];
+        let files = project.files.iter().filter(|file| !of_json.iter().any(|name| file.path.ends_with(name)));
         let texts = files.map(|file| {
             let end = file.start + file.source.src.len();
             let here = edits

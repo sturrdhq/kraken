@@ -135,7 +135,7 @@ impl<'a> FnChecker<'a> {
                             write_depth: usize::MAX,
                             key_borrows: Vec::new(),
                             closer: None,
-                            unions: Vec::new(),
+                            unions: None,
                         }),
                         ..ExprInfo::error()
                     }
@@ -339,7 +339,7 @@ impl<'a> FnChecker<'a> {
             write_depth: var.declared_depth,
             key_borrows: Vec::new(),
             closer: None,
-            unions: Vec::new(),
+            unions: None,
         };
         ExprInfo {
             ty: var.ty,
@@ -2104,9 +2104,10 @@ impl<'a> FnChecker<'a> {
                 if p.kind == PlaceKind::DirectVar {
                     p.kind = PlaceKind::ThroughField;
                 }
-                p.step_in_unions(&UnionStep::Field(field.name.clone()));
+                p.step_in_unions(|| UnionStep::Field(field.name.clone()));
                 if self.registry.is_c_union(&sname) {
-                    p.unions.push((sname.clone(), vec![UnionStep::Field(field.name.clone())]));
+                    let way = (sname.clone(), vec![UnionStep::Field(field.name.clone())]);
+                    p.unions.get_or_insert_default().ways.push(way);
                     // The fields are in one place, so a pointer to one of them is a pointer to all.
                     p.go_deep();
                 }
@@ -2151,7 +2152,7 @@ impl<'a> FnChecker<'a> {
                 write_depth: usize::MAX,
                 key_borrows: Vec::new(),
                 closer,
-                unions: Vec::new(),
+                unions: None,
             }),
         };
 
@@ -2329,7 +2330,7 @@ impl<'a> FnChecker<'a> {
                         write_depth: usize::MAX,
                         key_borrows: Vec::new(),
                         closer: None,
-                        unions: Vec::new(),
+                        unions: None,
                     }),
                 };
                 ExprInfo {
@@ -2357,7 +2358,7 @@ impl<'a> FnChecker<'a> {
                     Some(mut p) => {
                         p.kind = PlaceKind::ThroughArrayIndex;
                         p.go_deep();
-                        p.step_in_unions(&UnionStep::Item(match &index.kind {
+                        p.step_in_unions(|| UnionStep::Item(match &index.kind {
                             ExprKind::Literal(Literal::Int { value, .. }) => Some(*value),
                             _ => None,
                         }));
@@ -2381,7 +2382,7 @@ impl<'a> FnChecker<'a> {
                         write_depth: usize::MAX,
                         key_borrows: Vec::new(),
                         closer: None,
-                        unions: Vec::new(),
+                        unions: None,
                     }),
                 };
                 ExprInfo {
@@ -2420,7 +2421,7 @@ impl<'a> FnChecker<'a> {
                         write_depth: usize::MAX,
                         key_borrows,
                         closer: None,
-                        unions: Vec::new(),
+                        unions: None,
                     }),
                 };
                 ExprInfo {

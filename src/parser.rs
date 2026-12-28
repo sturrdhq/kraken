@@ -639,7 +639,8 @@ impl<'a> Parser<'a> {
             }
             _ if self.at_extern(0) => {
                 if let Some(public) = public {
-                    self.c_is_private(public);
+                    let help = "write `pub` inside of it, in front of each thing that other modules can use";
+                    self.error_with_help("a block of C can't be `pub`", public, help);
                 }
                 Ok(Item::Extern(self.parse_extern()?))
             }
@@ -674,14 +675,6 @@ impl<'a> Parser<'a> {
     fn at_extern(&self, at: usize) -> bool {
         self.at_word(at, "extern")
             && matches!(self.peek_at(at + 1).kind, TokenKind::Str(_) | TokenKind::LBrace | TokenKind::Fn)
-    }
-
-    fn c_is_private(&mut self, public: Span) {
-        self.error_with_help(
-            "what C declares can't be `pub`",
-            public,
-            "write a Kraken function that calls C, and make that one `pub`",
-        );
     }
 
     /// Parses `extern "C" from "sqlite3.h" { ... }`.
@@ -746,14 +739,12 @@ impl<'a> Parser<'a> {
 
     fn parse_c_items(&mut self, items: &mut Vec<Item>) -> Result<(), ()> {
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
-            if let Some(public) = self.parse_pub() {
-                self.c_is_private(public);
-            }
+            let public = self.parse_pub();
             items.push(match self.peek_kind() {
-                TokenKind::Struct => Item::Struct(self.parse_c_struct()?),
-                TokenKind::Fn => Item::Fn(self.parse_c_fn()?),
-                TokenKind::Ident(word) if word == "const" => Item::Const(self.parse_c_const()?),
-                TokenKind::Ident(word) if word == "union" => Item::Struct(self.parse_c_struct()?),
+                TokenKind::Struct => Item::Struct(self.parse_c_struct(public)?),
+                TokenKind::Fn => Item::Fn(self.parse_c_fn(public)?),
+                TokenKind::Ident(word) if word == "const" => Item::Const(self.parse_c_const(public)?),
+                TokenKind::Ident(word) if word == "union" => Item::Struct(self.parse_c_struct(public)?),
                 other => {
                     let message = format!("expected `fn`, `struct`, `union` or `const`, found {}", other.describe());
                     let place = self.peek().span;
@@ -772,8 +763,9 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `const SDL_INIT_VIDEO: u32`.
-    fn parse_c_const(&mut self) -> Result<ConstDecl, ()> {
-        let start = self.bump().span;
+    fn parse_c_const(&mut self, public: Option<Span>) -> Result<ConstDecl, ()> {
+        let word = self.bump().span;
+        let start = public.unwrap_or(word);
         let name = self.expect_ident("constant name")?;
         if !matches!(self.peek_kind(), TokenKind::Colon) {
             let help = format!("write `const {}: i32`, with the type that fits", name.name);
@@ -788,13 +780,13 @@ impl<'a> Parser<'a> {
             self.error_with_help("the value of a constant of C comes from the header", place, help);
             return Err(());
         }
-        Ok(ConstDecl { is_pub: false, name, span: start.merge(ty.span), ty: Some(ty), value: None })
+        Ok(ConstDecl { is_pub: public.is_some(), name, span: start.merge(ty.span), ty: Some(ty), value: None })
     }
 
     /// Parses `struct sqlite3`, or `struct SDL_FPoint { x: f32, y: f32 }`, which can also be a `union` and end with `..`.
-    fn parse_c_struct(&mut self) -> Result<StructDecl, ()> {
+    fn parse_c_struct(&mut self, public: Option<Span>) -> Result<StructDecl, ()> {
         let word = self.bump();
-        let start = word.span;
+        let start = public.unwrap_or(word.span);
         let mut c = CStruct { is_union: word.kind != TokenKind::Struct, ..CStruct::default() };
         let name = self.expect_ident(if c.is_union { "union name" } else { "struct name" })?;
         let (type_params, _) = self.parse_type_params(None)?;
@@ -816,7 +808,7 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(StructDecl {
-            is_pub: false,
+            is_pub: public.is_some(),
             span: start.merge(end),
             name,
             type_params: Vec::new(),
@@ -834,7 +826,7 @@ impl<'a> Parser<'a> {
             // C can use words such as `pub` and `fn` as names.
             let is_name = |parser: &Self| parser.peek_at(1).kind == TokenKind::Colon;
             if !is_name(self) && let Some(public) = self.parse_pub() {
-                let help = "leave it out, because this file can use all fields anyway";
+                let help = "leave it out, because everything that can use the struct can use all fields";
                 self.error_with_help("a field of a C struct can't be `pub`", public, help);
             }
             if let Some(more) = c.more.filter(|_| !is_said) {
@@ -878,6 +870,10 @@ impl<'a> Parser<'a> {
 
     /// A name that C has chosen. It can be a word that Kraken uses itself, such as `in`.
     fn expect_c_name(&mut self, label: &str) -> Result<Ident, ()> {
+        // Nearly always. `word` writes the token as text to find out, and that takes long.
+        if matches!(self.peek_kind(), TokenKind::Ident(_)) {
+            return self.expect_ident(label);
+        }
         match self.peek_kind().word() {
             Some(word) => Ok(Ident::new(word, self.bump().span)),
             None => self.expect_ident(label),
@@ -885,7 +881,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `fn sqlite3_open(path: *u8, db: *mut (*mut sqlite3?)) -> i32`.
-    fn parse_c_fn(&mut self) -> Result<FnDecl, ()> {
+    fn parse_c_fn(&mut self, public: Option<Span>) -> Result<FnDecl, ()> {
         let params = self.tokens[self.pos..].iter().take_while(|token| {
             !matches!(token.kind, TokenKind::RParen | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eof)
         });
@@ -895,7 +891,7 @@ impl<'a> Parser<'a> {
             return Err(());
         }
         self.is_in_c = true;
-        let f = self.parse_signature(None, None, None);
+        let f = self.parse_signature(None, public, None);
         self.is_in_c = false;
         let mut f = f?;
         parts_of_functions(&mut f.params);
@@ -2878,8 +2874,8 @@ impl<'a> Parser<'a> {
         let mut max_h = callee_h;
 
         while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-            let is_name = matches!(self.peek_kind(), TokenKind::Ident(_)) || self.peek_kind().word().is_some();
-            let arg = if is_name && matches!(self.peek_at(1).kind, TokenKind::Colon) {
+            let is_name = |kind: &TokenKind| matches!(kind, TokenKind::Ident(_)) || kind.word().is_some();
+            let arg = if matches!(self.peek_at(1).kind, TokenKind::Colon) && is_name(self.peek_kind()) {
                 let name = self.expect_c_name("argument name")?;
                 self.expect(&TokenKind::Colon, "`:`")?;
                 let value = self.parse_expr()?;
@@ -3289,7 +3285,7 @@ impl<'a> Parser<'a> {
                 let first = module.as_ref().or(qualifier.as_ref()).unwrap_or(&name);
                 let start = first.span;
                 Ok(Pattern::Variant {
-                    module,
+                    module: module.map(Box::new),
                     qualifier,
                     name,
                     bindings,
@@ -3409,7 +3405,10 @@ fn c_part(of: Ident, part: Ident) -> Param {
     Param {
         name: Ident::new(name, span),
         ty: TypeExpr {
-            kind: TypeKind::CPart { of, part },
+            kind: TypeKind::CPart {
+                of: Box::new(of),
+                part: Box::new(part),
+            },
             span,
         },
         from: Vec::new(),
@@ -3422,7 +3421,7 @@ fn parts_of_functions(params: &mut [Param]) {
     let names: Vec<String> = params.iter().map(|param| param.name.name.clone()).collect();
     for param in params {
         let ty = match &mut param.ty.kind {
-            TypeKind::Ref { inner, .. } => &mut inner.kind,
+            TypeKind::Ref { inner, .. } | TypeKind::Optional(inner) => &mut inner.kind,
             kind => kind,
         };
         let TypeKind::Fn(f) = ty else { continue };
@@ -3434,8 +3433,8 @@ fn parts_of_functions(params: &mut [Param]) {
                 && names.contains(&module.name)
             {
                 given.ty.kind = TypeKind::CPart {
-                    of: module.clone(),
-                    part: Ident::new(part.clone(), item.span),
+                    of: Box::new(module.clone()),
+                    part: Box::new(Ident::new(part.clone(), item.span)),
                 };
             }
         }
@@ -3843,14 +3842,14 @@ error: a field of a C struct can't be `pub`
    |
 13 |         pub fn: i32
    |         ^^^
-   = help: leave it out, because this file can use all fields anyway
+   = help: leave it out, because everything that can use the struct can use all fields
 
 error: a field of a C struct can't be `pub`
   --> main.kr:14:9
    |
 14 |         pub other: i32
    |         ^^^
-   = help: leave it out, because this file can use all fields anyway
+   = help: leave it out, because everything that can use the struct can use all fields
 
 error: a union of C needs a field between `{` and `}`
   --> main.kr:16:5

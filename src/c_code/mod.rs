@@ -27,7 +27,8 @@ use crate::json::Json;
 use crate::lint::{Severity, Style};
 use crate::manifest::{self, Manifest};
 use crate::modules::Project;
-use crate::parallel_build::{APART, Sha256, clang_not_run, explain, not_written};
+use crate::parallel_build::{APART, clang_not_run, explain, not_written};
+use crate::sha256::Sha256;
 use crate::span::Diagnostic;
 use crate::types::TypeRegistry;
 use crate::{cache, ir};
@@ -145,12 +146,17 @@ impl From<String> for Problem {
     }
 }
 
-/// Builds the C parts of a program, or finds them in the cache. For a program without `extern "C"`, there are none.
+/// Builds the C parts of a program, or finds them in the cache. Without `extern "C"`, these are only the files that
+/// `kraken.toml` names for the program of the project, because they can also do something by themselves.
 pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, release: bool) -> Result<CParts, Problem> {
-    if registry.c_functions.is_empty() && registry.c_structs.is_empty() {
+    let calls_c = !registry.c_functions.is_empty() || !registry.c_structs.is_empty();
+    if !calls_c && !is_own_program(project) {
         return Ok(CParts::default());
     }
     let settings = settings_of(project)?;
+    if !calls_c && settings.sources.is_empty() {
+        return Ok(CParts::default());
+    }
     let used = functions_used(module, registry);
     let mut files = compare::files(project, registry, &used);
     files.retain(compare::CFile::has_object);
@@ -178,6 +184,15 @@ pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, rele
         return Err(Problem::Other(changed.in_file(file).with_help("build it again")));
     }
     Ok(CParts { objects: objects.into_iter().map(|object| object.path).collect(), settings, functions })
+}
+
+/// Whether this is the program of its `kraken.toml`, and not another file near it, such as a small tool or a test.
+fn is_own_program(project: &Project) -> bool {
+    let file = &project.files[0].path;
+    let entry = manifest::root_of(file).and_then(|root| manifest::load(root).ok()?.entry);
+    entry.is_some_and(|entry| {
+        entry.canonicalize().is_ok_and(|entry| file.canonicalize().is_ok_and(|file| file == entry))
+    })
 }
 
 fn settings_of(project: &Project) -> Result<Settings, Problem> {

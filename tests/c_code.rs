@@ -114,6 +114,52 @@ fn every_kind_of_c_function_can_be_called() {
     }
 }
 
+/// A C file can do something by itself, and a mistake in it is one in any case.
+#[test]
+fn c_files_are_built_without_an_extern_block() {
+    let project = Project::with_library("fn main() { print(\"from Kraken\") }\n");
+    let starts = "#include <stdio.h>\n__attribute__((constructor)) static void starts(void) { puts(\"from C\"); fflush(stdout); }\n";
+    project.write("c/store.c", starts);
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.run(&["run", mode]), "from C\nfrom Kraken\n", "{mode}");
+    }
+    project.write("c/store.c", "nonsense\n");
+    assert!(project.build_error(&[]).contains("could not build the C file `c/store.c`"));
+    // Another file of the project doesn't need them.
+    project.write("tools/one.kr", "fn main() { print(1) }\n");
+    assert_eq!(project.run(&["run", "tools/one.kr"]), "1\n");
+}
+
+/// C has other rules than Kraken for the byte of a `bool`.
+#[test]
+fn a_bool_from_c_is_true_or_false() {
+    let project = Project::with_library(include_str!("c_code/bools.kr"));
+    project.write("kraken.toml", &MANIFEST.replace("\"c/store.c\"", "\"c/bools.c\""));
+    project.write("c/bools.h", include_str!("c_code/bools.h"));
+    project.write("c/bools.c", include_str!("c_code/bools.c"));
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.run(&["run", mode]), include_str!("c_code/bools.txt"), "{mode}");
+    }
+    // C can't change these, so nothing has to be looked at after the call.
+    let main = "extern \"C\" from \"bools.h\" {
+    fn reads(items: *bool, count: usize) -> i32
+}
+
+fn all(xs: &mut [bool]) -> i32 {
+    let count = xs.len()
+    return reads(xs, count)
+}
+
+fn main() {
+    let mut one = true
+    let mut two = [true, true, false]
+    print(reads(&mut one, 1), all(&mut two))
+}
+";
+    project.write("src/main.kr", main);
+    assert_eq!(project.run(&["run"]), "1 2\n");
+}
+
 /// A macro can be a value or a statement, and it has no types.
 #[test]
 fn macros_can_be_called_like_functions() {

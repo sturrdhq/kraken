@@ -38,6 +38,9 @@ static inline void casts2(void (*f)(int64_t), int n) { f(n); }
 void keep(plain f);
 bool forget(plain f);
 int call_kept(void);
+// Both also take NULL.
+int asks(int (*f)(int n), int n);
+room *opens(const float *volume, void (*fill)(void *user, room *where, int more), void *user);
 
 // Whether C is still on the same thread after the call.
 bool stays_on_thread(plain f);
@@ -51,9 +54,37 @@ void both(void (*a)(void *), void *for_a, void (*b)(void *, double), void *for_b
 void walk(const char *path, void *user, void (*f)(void *user, const char *name));
 void each_name(void (*f)(void *user, const char *name), const char *names);
 void each_word(void (*f)(const char *word), void *user);
+void keep_names(void (*f)(void *user, const char *name), void *user, void (*done)(char *user));
+void keep_text(void (*f)(const char *name), const char *text, void (*done)(const char *text));
 void sorts(int *items, size_t count, int (*compare)(const int *a, const int *b, void *data), void *data);
 // `once_more` calls the function that `again` has, while that still runs.
 int again(int (*f)(int depth, void *data), void *data);
 int once_more(int depth);
 // Whether it is still the same thread after `f`.
 _Bool stays_with(void (*f)(void *data), void *data);
+
+// Functions that C keeps with their data. `done` frees the data when C doesn't need it any more: once there is another
+// function, or after `run_later`, or after the last thread.
+void on_event(int (*f)(void *data, int n), void *data, void (*done)(void *data));
+int event(int n);
+void no_event(void);
+int parts_set(void);
+bool is_event(int (*f)(void *data, int n), void *data);
+// Another thread calls `no_event` once somebody has called `tell`.
+void a_thread_frees(void);
+void tell(void);
+int is_freed(void);
+// Another thread calls `no_event` once somebody opens the file `pipe`.
+void a_thread_feeds(void);
+// Another thread frees it once it has set `*stop`.
+void search(void (*f)(void *data, int *stop), void *data, void (*done)(void *data));
+void later(void (*f)(void *data), void *data, void (*done)(void *data));
+bool run_later(void);
+// Calls it and frees it at once. Whether C is still on the same thread then.
+bool stays_until_freed(void (*f)(void *data), void *data, void (*done)(void *data));
+void threads_keep(void (*done)(void *data), int count, void (*f)(void *data), void *data);
+// This one is never freed.
+void always(int (*f)(int n, void *data), void *data);
+int call_always(int n);
+// A function can be missing.
+int maybe(int (*f)(int n));

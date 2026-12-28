@@ -1316,7 +1316,7 @@ pub struct TypeRegistry {
     pub consts: HashMap<String, ConstDef>,
     /// Constants with a mistake. That was reported, so using them isn't another one.
     pub wrong_consts: HashSet<String>,
-    /// Where each file of the program starts. What C declares only exists in one file.
+    /// Where each file of the program starts. The full name of something in C has the number of its file.
     pub file_starts: Vec<usize>,
     /// The arms of each `when` with a constant of C in it. Two arms can have the same value, and only the C header
     /// tells which ones, so `c_code::ask` looks for that.
@@ -1458,6 +1458,8 @@ pub enum CParam {
     Function { data: usize },
     /// The `data` of the parameter with this number. The call leaves it out.
     Data { of: usize },
+    /// The function with which C frees the `data` of the parameter with this number. The call leaves it out, too.
+    Free { of: usize },
 }
 
 /// A step from a union of C to a part of it.
@@ -1722,7 +1724,10 @@ impl TypeRegistry {
     /// The parameters of a C function that a call gives, each with its number in C.
     pub fn given_to_c(&self, sig: &FnSig) -> Vec<(usize, CParam)> {
         match self.c_params.get(&sig.name) {
-            Some(all) => all.iter().copied().enumerate().filter(|(_, p)| !matches!(p, CParam::Data { .. })).collect(),
+            Some(all) => {
+                let is_given = |(_, param): &(usize, CParam)| matches!(param, CParam::Given | CParam::Function { .. });
+                all.iter().copied().enumerate().filter(is_given).collect()
+            }
             None => (0..sig.params.len()).map(|i| (i, CParam::Given)).collect(),
         }
     }

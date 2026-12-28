@@ -19,6 +19,22 @@ KR_UNUSED static int64_t kr_time_now_ms(void) {
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+/* The time in 1/4096 of a millisecond since 1970, for `std/uuid`. It is always more than the last time, also if the clock
+ * goes back: then it counts on from the last one. Only one part of a program has this function, so there is only one
+ * `last`. A thread puts its number there in one step, so no two get the same one. */
+KR_UNUSED static uint64_t kr_time_never_twice(void) {
+    static uint64_t last;
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    const uint64_t ns = (uint64_t)t.tv_nsec;
+    uint64_t time = ((uint64_t)t.tv_sec * 1000u + ns / 1000000u) << 12 | (ns % 1000000u) * 4096u / 1000000u;
+    uint64_t before = __atomic_load_n(&last, __ATOMIC_RELAXED);
+    do {
+        if (time <= before) time = before + 1u;
+    } while (!__atomic_compare_exchange_n(&last, &before, time, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return time;
+}
+
 /* Nanoseconds since some moment. It never goes back, so use it to measure time. It stands still while the
  * computer sleeps. */
 KR_UNUSED static int64_t kr_time_timer_ns(void) {

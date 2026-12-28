@@ -2910,7 +2910,8 @@ These messages have the same name:
 | :--- | :--- |
 | ``C could put null into this `*mut node` `` | Write a `?` after it, `*mut node?`. Then null is `none` |
 | ``C doesn't get `step.data` `` | Write `step.data` as a parameter too, [where C takes the `void *`](ref-c-callbacks.md#a-closure-with-variables) |
-| ``C can't keep a closure with `data` yet`` | Write `&fn(..)` if C only calls it during the call. For later, [give it the name of a function](ref-c-callbacks.md#during-the-call-or-later) |
+| ``C doesn't keep `step`, so there is nothing to free`` | Leave out the `&` if [C keeps the closure](ref-c-callbacks.md#if-c-keeps-the-closure). If not, leave out `step.free` |
+| ``C doesn't give `step.free` back`` | Write `step.free` as a parameter of the C function, not in the type of `step` |
 
 ### c-function
 
@@ -3033,18 +3034,18 @@ error: `length` is `pub`, but it has a C pointer in it
   = help: put the pointer in a private field of a struct, and make the struct `pub`
 ```
 
-**Fix:** Put the pointer in a private field of a struct, and make the struct `pub`.
+**Fix:** Put the pointer in a private field of a struct, and make the struct `pub`. A pointer to a struct of C that is [`pub`](ref-c.md#use-it-in-other-files) is fine.
 
 ### c-in-another-file
 
-A C function, struct or constant is used in a file that doesn't declare it.
+A C function, struct or constant is used in another file of the same module, and it isn't `pub`.
 
 ```text
 error: the C function `sqrt` can only be used in the file that declares it
-  = help: call it from a Kraken function in that file, and use that function here
+  = help: write `pub` in front of it, or call it from a Kraken function in that file
 ```
 
-**Fix:** Call it from a Kraken function in that file, and use this function everywhere else.
+**Fix:** Write [`pub`](ref-c.md#use-it-in-other-files) in front of it, or call it from a Kraken function in that file.
 
 ### c-header
 
@@ -3136,7 +3137,7 @@ Mistakes in [`kraken.toml`](tool-project.md).
 | `invalid-version` | ``invalid package version `1`: expected `major.minor.patch` `` | Write three numbers, such as `0.1.0` |
 | `entry-file` | ``entry file `start.kr` does not exist`` | Name a `.kr` file inside the project |
 | `wrong-value` | `` `link` needs only the name of a library`` | Write `"z"`, and not `"libz.so"` |
-| `needs-newer-kraken` | ``the library `colors` needs Kraken 0.4, and this is Kraken 0.3.0`` | Install a newer Kraken |
+| `needs-newer-kraken` | ``the library `colors` needs Kraken 0.5, and this is Kraken 0.4.0`` | Install a newer Kraken |
 | `only-on-a-mac` | `` `mac/looks.m` is Objective-C, which can only be built on a Mac`` | Build it there. `kraken check` works everywhere |
 
 And with [libraries](libraries.md):
@@ -3153,6 +3154,7 @@ And with [libraries](libraries.md):
 | `library-cache` | The folder for the downloads can't be used | Read the rest of the message |
 | `wrong-lock` | ``there is no `kraken.lock`, which says what each library has to be`` | Run [`kraken add`](tool-cli.md#kraken-add) |
 | `library-reach` | ``example.com/ada/colors 1.5.0 wants something new: the network`` | Look at the place that it names, and then accept it with [`--allow`](tool-reach.md#when-a-library-wants-something-new) |
+| `library-reach` | `` `kraken.lock` doesn't say that `settings` 1.0.0 can reach files `` | Take `kraken.lock` from git again if somebody changed it. If not, run [`kraken add`](tool-reach.md#when-a-library-wants-something-new), which asks |
 
 ## More errors
 

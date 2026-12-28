@@ -809,7 +809,7 @@ impl<'a> FnChecker<'a> {
     ) -> bool {
         self.note_place(place, need_mut, span);
         if need_mut {
-            let changes = place.unions.iter();
+            let changes = place.unions.iter().flat_map(|unions| &unions.ways);
             let changes = changes.map(|(name, path)| UnionChange { union: name.clone(), path: path.clone(), span });
             self.findings.union_changes.extend(changes);
         }

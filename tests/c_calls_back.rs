@@ -16,6 +16,8 @@ const PROGRAM: &str = include_str!("c_calls_back/src/main.kr");
 const OTHER: &str = include_str!("c_calls_back/src/other.kr");
 const PROGRAM_OUT: &str = include_str!("c_calls_back/main.txt");
 const CLOSURES: &str = include_str!("c_calls_back/src/data.kr");
+const KEPT: &str = include_str!("c_calls_back/src/kept.kr");
+const KEPT_OUT: &str = include_str!("c_calls_back/kept.txt");
 const CLOSURES_OUT: &str = include_str!("c_calls_back/data.txt");
 const WRONG: &str = include_str!("c_calls_back/src/wrong.kr");
 const WRONG_OUT: &str = include_str!("c_calls_back/wrong.txt");
@@ -44,6 +46,17 @@ extern "C" from "calls.h" {
     fn once_more(depth: i32) -> i32
     fn repeats(f.data, times: i32, f: &mut fn(i32, f.data) -> i32) -> i32
     fn stays_with(f: &mut fn(f.data), f.data) -> bool
+    fn stays_until_freed(f: fn(f.data), f.data, f.free) -> bool
+    fn on_event(f: (fn(f.data, i32) -> i32)?, f.data, f.free)
+    fn is_event(f: fn(f.data, i32) -> i32, f.data) -> bool
+    fn event(n: i32) -> i32
+    fn no_event()
+    fn a_thread_frees()
+    fn tell()
+    fn is_freed() -> i32
+    fn a_thread_feeds()
+    fn search(f: fn(f.data, &mut i32), f.data, f.free)
+    fn threads_keep(f.free, count: i32, f: fn(f.data), f.data)
 }
 "#;
 
@@ -111,6 +124,171 @@ fn c_can_call_closures_that_use_something() {
     for mode in ["--debug", "--release"] {
         assert_eq!(project.kraken(&["run", mode]), (Some(0), CLOSURES_OUT.to_string(), String::new()), "{mode}");
     }
+}
+
+/// C owns what it keeps, until it calls the function that frees it.
+#[test]
+fn c_can_keep_closures_and_free_them() {
+    let project = Project::new(KEPT);
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.kraken(&["run", mode]), (Some(0), KEPT_OUT.to_string(), String::new()), "{mode}");
+    }
+}
+
+/// Another thread frees the closure as soon as it knows that it may. The closure is only gone when it is done.
+#[test]
+fn a_closure_stays_until_it_is_done() {
+    let ways = [
+        // Another task, which learns it from a lock.
+        "let step = sync.mutex(0)
+    let seen = step.clone_handle()
+    on_event(|n| {
+        seen.update(|at| { *at = 1 })
+        while seen.with_lock(|at| *at) != 2 { sync.yield_now() }
+        return n + name.len() as i32
+    })
+    let other = sync.spawn(|| {
+        while step.with_lock(|at| *at) != 1 { sync.yield_now() }
+        no_event()
+        step.update(|at| { *at = 2 })
+    })
+    let got = event(5)
+    other.wait()",
+        // A task that it starts itself.
+        "on_event(|n| {
+        sync.spawn(|| no_event()).wait()
+        return n + name.len() as i32
+    })
+    let got = event(5)",
+        // A thread of C, in a program without tasks.
+        "on_event(|n| {
+        tell()
+        while is_freed() == 0 {}
+        return n + name.len() as i32
+    })
+    a_thread_frees()
+    let got = event(5)",
+        // The same, and it learns it because the closure opens a file.
+        "on_event(|n| {
+        let text = read_file(\"pipe\") else str(\"\")
+        return n + text.len() as i32 + goes_on(&numbers)
+    })
+    a_thread_feeds()
+    let got = event(5)",
+        // The same, and it learns it from a variable of C that the closure sets.
+        "search(|stop| {
+        *stop = 1
+        *stop = goes_on(&numbers)
+    })
+    let got = name.len() as i32 + 5",
+    ];
+    thread::scope(|scope| {
+        for way in ways {
+            let end = "print(got == 43 ? \"done\" : \"wrong\")";
+            let main = format!(
+                "
+fn goes_on(numbers: &[int]) -> i32 {{
+    let mut at = 0
+    for i in 0..20000000 {{ at = (at + numbers[(at + i) % 8]) % 1000003 }}
+    return at < 0 ? 0 : 38
+}}
+
+fn main() {{
+    let name = f\"{{5}} is long enough for a block of memory\"
+    let mut numbers: [int] = []
+    for i in 0..8 {{ numbers.push(i * 3 % 7) }}
+    {way}
+    {end}
+}}
+"
+            );
+            scope.spawn(move || check_with("address", &main));
+        }
+    });
+}
+
+/// For that, it has one more owner from the start. A closure that only computes doesn't need it: nobody can see how far it is.
+#[test]
+fn only_a_closure_that_others_can_see_has_one_more_owner() {
+    let start = "import \"std/exec\"\nimport \"std/fs\"\nimport \"std/os\"\n";
+    let calls = [
+        ("print(n)", true),
+        ("let mut all = [n]; all.push(3)", false),
+        ("let twice = double(n)", false),
+        ("says(&name)", true),
+        ("os.eprint(&name)", true),
+        ("total.update(|x| { *x += 1 })", true),
+        ("sender.send(1)", true),
+        ("sync.yield_now()", true),
+        ("sync.sleep_ms(1)", true),
+        ("sync.spawn(|| 1).wait()", true),
+        ("fs.exists(&name)", true),
+        ("exec.run(&name, &[str(\"x\")], 100) else { return 1 }", true),
+        ("event(1)", true),
+        ("call_now(nothing_at_all)", true),
+        ("read_file(&name) else { return 1 }", true),
+    ];
+    thread::scope(|scope| {
+        for (call, has_owner) in calls {
+            scope.spawn(move || {
+                let main = format!(
+                    "{start}{DECLARED}
+fn double(n: i32) -> i32 {{ return n * 2 }}
+
+fn nothing_at_all() {{}}
+
+fn says(text: &str) {{ print(text) }}
+
+fn main() {{
+    let name = str(\"name\")
+    let total = sync.mutex(0)
+    let messages = sync.channel[int](9)
+    let sender = messages.sender
+    on_event(|n| {{
+        {call}
+        return n + name.len() as i32
+    }})
+}}
+"
+                );
+                let (code, made, wrong) = Project::new(&main).kraken(&["emit-c", "src/main.kr"]);
+                assert_eq!(code, Some(0), "{call}: {wrong}");
+                assert_eq!(made.contains("    kr_closure_copy((uintptr_t)v"), has_owner, "{call}");
+            });
+        }
+    });
+    // What it writes there can be seen in C.
+    let main = "fn main() {\n    let n = str(\"n\").len() as i32\n    let all = [n]\n    search(|stop| { *stop = all[0] })\n}\n";
+    let (code, made, wrong) = Project::new(&format!("{DECLARED}{main}")).kraken(&["emit-c", "src/main.kr"]);
+    assert!(code == Some(0) && made.contains("    kr_closure_copy((uintptr_t)v"), "{wrong}");
+}
+
+/// C finds a function again by both of its addresses, also if only one of the declarations has a `.free`. C owns the closure
+/// once more each time that it gets it.
+#[test]
+fn c_finds_a_closure_again() {
+    let main = "
+struct Mine {
+    name: str
+
+    auto fn close(self) { print(\"closed\", self.name) }
+}
+
+fn naming(name: &str) -> fn(i32) -> i32 {
+    let mine = Mine(name: str(name))
+    return |n| n + mine.name.len() as i32
+}
+
+fn main() {
+    let first = naming(\"first\")
+    on_event(first)
+    print(is_event(first), is_event(naming(\"other\")), event(1))
+    on_event(naming(\"second\"))
+    print(is_event(first), event(1))
+    no_event()
+}
+";
+    must_print(main, "true false 6\nfalse 7\nclosed second\n");
 }
 
 /// While it runs, nothing else can change what it changes. So C can't call it a second time.
@@ -299,8 +477,9 @@ fn a_declaration_is_compared_again_after_each_change() {
 
 #[test]
 fn wrong_functions_for_c_are_refused() {
-    must_be_refused(include_str!("programs/c_calls_back_refused.txt"), 13);
+    must_be_refused(include_str!("programs/c_calls_back_refused.txt"), 17);
     must_be_refused(include_str!("programs/c_calls_closures_refused.txt"), 15);
+    must_be_refused(include_str!("programs/c_calls_kept_refused.txt"), 15);
 }
 
 /// C could hold a lock, or be in the middle of a list. So nothing after the call of C runs any more.
@@ -557,9 +736,19 @@ fn main() {
     print(sync.wait_all(3000))
 }
 ";
-    let (_, printed, wrong) = run(main);
-    assert_eq!(printed, "false\n");
-    assert!(wrong.starts_with("kraken: 256 tasks wait in functions that C has called."), "{wrong}");
+    let sleeps = "
+fn sleeps() { sync.sleep_ms(60000) }
+
+fn main() {
+    for _ in 0..300 { sync.spawn(|| call_now(sleeps)) }
+    print(sync.wait_all(3000))
+}
+";
+    for main in [main, sleeps] {
+        let (_, printed, wrong) = run(main);
+        assert_eq!(printed, "false\n");
+        assert!(wrong.starts_with("kraken: 256 tasks wait in functions that C has called."), "{wrong}");
+    }
 }
 
 /// Everything that a program needs is still there after `main`.
@@ -615,8 +804,22 @@ fn must_be_done(flags: &[&str], main: &str, changes: &[(&str, &str)]) {
 void kr_g_____c0_K_Kcall__now(void* f) { call_now((plain)f); }
 void kr_g_____c0_K_Kcall__often(void* f, int32_t n) { call_often((plain)f, n); }
 void kr_g_____c0_K_Kon__threads(void* f, int32_t n) { on_threads((plain)f, n); }
-bool kr_g_____c0_K_Kstays__on__thread(void* f) { return stays_on_thread((plain)f); }
+uint8_t kr_g_____c0_K_Kstays__on__thread(void* f) { return stays_on_thread((plain)f); }
 int32_t kr_g_____c0_K_Krepeats(void* data, int32_t n, void* f) { return repeats(data, n, (int (*)(int, const void*))f); }
+typedef void with_data(void*);
+void kr_g_____c0_K_Kon__event(void* f, void* data, void* done) { on_event((int (*)(void*, int))f, data, (with_data*)done); }
+int32_t kr_g_____c0_K_Kevent(int32_t n) { return event(n); }
+void kr_g_____c0_K_Kno__event(void) { no_event(); }
+void kr_g_____c0_K_Ka__thread__frees(void) { a_thread_frees(); }
+void kr_g_____c0_K_Ktell(void) { tell(); }
+int32_t kr_g_____c0_K_Kis__freed(void) { return is_freed(); }
+void kr_g_____c0_K_Ka__thread__feeds(void) { a_thread_feeds(); }
+void kr_g_____c0_K_Ksearch(void* f, void* data, void* done) {
+    search((void (*)(void*, int*))f, data, (with_data*)done);
+}
+void kr_g_____c0_K_Kthreads__keep(void* done, int32_t n, void* f, void* data) {
+    threads_keep((with_data*)done, n, (with_data*)f, data);
+}
 ";
     let at = |file: &str| project.0.join(file);
     fs::write(at("main.c"), made + small).expect("the C code");
@@ -625,7 +828,8 @@ int32_t kr_g_____c0_K_Krepeats(void* data, int32_t n, void* f) { return repeats(
     clang.arg("-I").arg(at("c")).arg(at("main.c")).arg(at("c/calls.c"));
     let built = clang.arg("-o").arg(at("main")).args(["-lm", "-pthread"]).output().expect("clang");
     assert!(built.status.success(), "{}", text(&built.stderr));
-    let ran = Command::new(at("main")).env("ASAN_OPTIONS", "detect_leaks=0").output().expect("the program");
+    let mut program = Command::new(at("main"));
+    let ran = program.env("ASAN_OPTIONS", "detect_leaks=0").current_dir(&project.0).output().expect("the program");
     let wrong = text(&ran.stderr);
     assert!(ran.status.success() && wrong.is_empty() && text(&ran.stdout) == "done\n", "{flags:?}: {wrong}");
 }
@@ -662,15 +866,19 @@ fn main() {
             let mut all = [Waits(n: i)]
             return behind_a_pointer(&mut all)
         }))
+        tasks.push(sync.spawn(|| {
+            let waits = Waits(n: i)
+            return stays_until_freed(|| { if waits.get() != i { print("never here") } })
+        }))
     }
-    let mut moved = [0, 0]
+    let mut moved = [0, 0, 0]
     for i, stayed in sync.wait_each(tasks) {
-        if !stayed { moved[i % 2] += 1 }
+        if !stayed { moved[i % 3] += 1 }
     }
     print(moved)
 }
 "#;
-    must_print(main, "[0, 0]\n");
+    must_print(main, "[0, 0, 0]\n");
 }
 
 /// A task that waits in a function which C called keeps its thread. So it starts another worker for the others. Here, there is
@@ -719,6 +927,27 @@ fn main() {
 #[test]
 fn threads_of_c_and_tasks_work_together() {
     let main = "
+/// C frees each closure after its last call, on any thread, or while it runs.
+fn keeps() -> int {
+    let names = [str(\"a text that is long enough for a block of memory\"), str(\"b\")]
+    let count = sync.mutex(0)
+    let counts = count.clone_handle()
+    threads_keep(4, || {
+        let long = f\"{names[0]} and {names[1]}\"
+        counts.update(|n| { *n += long.len() as int })
+    })
+    return count.with_lock(|n| *n)
+}
+
+fn frees_itself() -> i32 {
+    let name = str(\"another text that is long enough for a block\")
+    on_event(|n| {
+        no_event()
+        return n + name.len() as i32
+    })
+    return event(1) + event(1)
+}
+
 fn works() {
     let mut all: [str] = []
     for i in 0..200 { all.push(f\"text {i} is long enough for a block\") }
@@ -747,9 +976,11 @@ fn adds(texts: &[str]) -> int {
 
 fn main() {
     call_often(works, 3)
+    if frees_itself() != 44 || keeps() != 4 * 50 * 54 { print(frees_itself(), keeps()) }
     let mut tasks: [sync.Task[int]] = []
     for _ in 0..20 {
         tasks.push(sync.spawn(|| {
+            keeps()
             call_now(works)
             call_often(works, 2)
             on_threads(works, 2)
