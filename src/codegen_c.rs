@@ -12808,6 +12808,10 @@ fn std_tls_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<
         "TlsStream.shutdown_write" => {
             fallible_unit(ret_ct, &format!("{closed} ? EBADF : kr_tls_end_writing({}, v{})", own("KrTls"), p(1)))
         }
+        "TlsStream.wait" => {
+            fallible_unit(ret_ct, &format!("{closed} ? EBADF : kr_tls_wait_to_read({}, v{})", own("KrTls"), p(1)))
+        }
+        "TlsStream.shutdown" => format!("    if (!({closed})) kr_tls_end_all({});", own("KrTls")),
         "TlsStream.clone_handle" => {
             another("KrTls", "kr_tls_share")
                 + &format!(

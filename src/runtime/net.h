@@ -328,17 +328,20 @@ KR_UNUSED static KrNetShared* kr_net_shared(int fd) {
 KR_UNUSED static int kr_net_share(int fd) {
     KrPollFile* f = kr_poll_file(fd);
     if (f == NULL) return -1;
-    kr_sys_lock(&f->lock); /* two tasks can do this at once with the same handle */
-    KrNetShared* s = (KrNetShared*)atomic_load(&f->shared);
+    KrNetShared* s = (KrNetShared*)atomic_load_explicit(&f->shared, memory_order_acquire);
     if (s == NULL) {
-        s = (KrNetShared*)kr_xmalloc(sizeof(KrNetShared));
-        memset(s, 0, sizeof(*s));
-        atomic_init(&s->handles, 1);
-        kr_mutex_start(&s->turn.lock);
-        atomic_store_explicit(&f->shared, s, memory_order_release);
+        kr_sys_lock(&f->lock); /* two tasks can do this at once with the same handle */
+        s = (KrNetShared*)atomic_load(&f->shared);
+        if (s == NULL) {
+            s = (KrNetShared*)kr_xmalloc(sizeof(KrNetShared));
+            memset(s, 0, sizeof(*s));
+            atomic_init(&s->handles, 1);
+            kr_mutex_start(&s->turn.lock);
+            atomic_store_explicit(&f->shared, s, memory_order_release);
+        }
+        kr_sys_unlock(&f->lock);
     }
-    atomic_fetch_add(&s->handles, 1);
-    kr_sys_unlock(&f->lock);
+    atomic_fetch_add_explicit(&s->handles, 1, memory_order_relaxed); /* the caller has one, so it can't go away */
     return fd;
 }
 
@@ -662,16 +665,20 @@ KR_UNUSED static int kr_net_wait_in_task(int fd, int64_t limit) {
     }
 }
 
-/* Waits until there is something to read, or the other side has ended. Between two
- * requests this is the place to wait: if somebody asks the program to stop, it
- * returns KR_ERR_STOPPED, and nothing is lost. */
-KR_UNUSED static int kr_net_wait(int fd, int64_t timeout_ms) {
+/* `kr_net_wait` with the moment when it ends. */
+KR_UNUSED static int kr_net_wait_by(int fd, int64_t limit) {
     if (fd < 0) return EBADF; /* `poll` would skip it and wait */
-    int64_t limit = kr_time_limit(timeout_ms);
     bool task = kr_task_here() != NULL;
     int err = task ? kr_net_stop_reaches_all() : kr_stop_open();
     if (err != 0) return err;
     return task ? kr_net_wait_in_task(fd, limit) : kr_net_ready(fd, POLLIN, limit, true);
+}
+
+/* Waits until there is something to read, or the other side has ended. Between two
+ * requests this is the place to wait: if somebody asks the program to stop, it
+ * returns KR_ERR_STOPPED, and nothing is lost. */
+KR_UNUSED static int kr_net_wait(int fd, int64_t timeout_ms) {
+    return kr_net_wait_by(fd, kr_time_limit(timeout_ms));
 }
 
 /* Nobody knows how much will arrive, so this first goes to a place that is large enough. It

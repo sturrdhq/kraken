@@ -1668,6 +1668,17 @@ KR_UNUSED static bool kr_tls_has(KrTls* t) {
     return now.err != 0 || now.what != KR_SSL_ERROR_WANT_READ;
 }
 
+/* Like `kr_net_wait`. A part of a message, or a message of TLS itself, isn't something to read yet. */
+KR_UNUSED static int kr_tls_wait_to_read(KrTls* t, int64_t timeout_ms) {
+    int64_t limit = kr_time_limit(timeout_ms);
+    int err = 0;
+    while (err == 0 && !kr_tls_has(t)) err = kr_net_wait_by(t->fd, limit);
+    return err;
+}
+
+/* Like `kr_net_end`. The other side takes that for a cut. */
+KR_UNUSED static void kr_tls_end_all(KrTls* t) { kr_net_end(t->fd); }
+
 KR_UNUSED static void kr_tls_wakes(void* args) {
     KrTlsNote* n = (KrTlsNote*)args;
     KrTls* t = n->t;

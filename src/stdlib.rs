@@ -1623,6 +1623,11 @@ pub struct TlsStream {
         return str("")
     }
 
+    /// Waits up to `timeout_ms` (negative for no limit) until `read` has something to give, or the other side has ended the
+    /// connection. Part of a message is not enough. Fails after the time, and when the program should stop, see
+    /// `net.TcpStream.wait`.
+    pub fn wait(&self, timeout_ms: int) fails str {}
+
     /// Reads up to `max` decrypted bytes into `buf`, waiting up to `timeout_ms` (negative for no limit).
     /// Returns `0` when the peer cleanly closes the TLS stream with `close_notify`.
     /// Fails if `max` is `0`, or if the peer drops the connection without `close_notify` (possible truncation).
@@ -1694,10 +1699,15 @@ pub struct TlsStream {
     ) fails str {}
 
     /// Returns another handle to the same TLS connection so one task can read while another writes.
-    /// The connection stays open until the last handle is closed.
+    /// The connection stays open until the last handle is closed. `shutdown` ends it for all of them.
     pub fn clone_handle(&self) -> TlsStream {
         return TlsStream(raw: 0, peer_ip: str(""), peer_port: 0)
     }
+
+    /// Ends the connection at once for all handles and in both directions, without a `close_notify`. Whoever waits on it,
+    /// or has parked it, wakes up as if the connection had been cut: `read` fails after what was already there, and
+    /// writing fails.
+    pub fn shutdown(&self) {}
 
     /// Releases this handle immediately (safe to call more than once).
     /// If this is the last handle, sends TLS `close_notify` and drains/closes the TCP socket within `timeout_ms`;
