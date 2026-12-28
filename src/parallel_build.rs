@@ -1827,8 +1827,8 @@ KR_UNUSED static inline void kr_show_room(KrStr* to, bool prints) {
     if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) kr_show_out(to);
 }
 KR_UNUSED static inline void kr_show_own(KrStr* to, KrStr text, bool prints) {
-    size_t most = text.len < 16u ? 16u : text.len + text.len / 4u;
-    if (!prints && to->ptr == NULL && text.len > 0 && text.cap <= most) {
+    size_t copy = text.len < 16u ? 16u : text.len;
+    if (!prints && to->ptr == NULL && text.len > 0 && text.cap <= copy) {
         *to = text;
         return;
     }

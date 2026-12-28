@@ -289,9 +289,9 @@ static void many(void) {
 #else
     const int n = 60000;
 #endif
-    /* In KB. ThreadSanitizer itself needed 22.8 MB more on a busy Mac. The other builds find memory that is lost. */
+    /* In KB. ThreadSanitizer itself needed up to 32.5 MB more on a Mac. The other builds find memory that is lost. */
 #if defined(KR_TASKS_TSAN)
-    const long most = 40000;
+    const long most = 80000;
 #else
     const long most = 20000;
 #endif

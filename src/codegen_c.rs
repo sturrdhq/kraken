@@ -13100,11 +13100,11 @@ KR_UNUSED static void kr_show_str(KrStr* to, KrStrView s, bool prints) {
     kr_text_add(to, s);
 }
 
-/* Shows the text that a value made of itself. `f"{value}"` is this text, so it takes it over, and only makes a copy if the
- * text has a lot of room that nobody needs. Every copy has room for 16 bytes. */
+/* Shows the text that a value made of itself. `f"{value}"` is this text, so it takes it over, and only makes a copy if that
+ * needs less memory. A copy has room for the text and for no more, but for at least 16 bytes. */
 KR_UNUSED static inline void kr_show_own(KrStr* to, KrStr text, bool prints) {
-    size_t most = text.len < 16u ? 16u : text.len + text.len / 4u;
-    if (!prints && to->ptr == NULL && text.len > 0 && text.cap <= most) {
+    size_t copy = text.len < 16u ? 16u : text.len;
+    if (!prints && to->ptr == NULL && text.len > 0 && text.cap <= copy) {
         *to = text;
         return;
     }
