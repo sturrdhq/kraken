@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Linter and editor**: code after a `while true` is no longer "this code can never run" if the `break` is inside an expression, as in `all.push(next() else { break })`.
+
 ## 0.4.0
 
 ### Libraries
