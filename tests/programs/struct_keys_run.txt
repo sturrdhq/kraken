@@ -570,3 +570,33 @@ fn main() {
 //> 3000 3000
 //> 3000
 //> 3000
+
+=== a_new_key_behind_a_pointer
+struct Pair[A, B] {
+    a: A
+    b: B
+}
+
+fn make(name: &str, n: u8) -> Pair[str, u8] { return Pair(a: name, b: n) }
+
+fn main() {
+    let mut ages: [Pair[str, u8]: int] = [Pair(a: "ada", b: 1): 10]
+    let name = f"{"bob"} the {"builder"}"
+    for i in 0..3 {
+        if !ages.contains(&Pair(a: &name, b: i as u8)) { ages[make(&name, i as u8)] = i }
+    }
+    print(
+        ages.contains(&Pair(a: "ada", b: 1)),
+        ages.contains(&Pair(a: "ada", b: 2)),
+        ages.contains(&make(&name, 2)),
+    )
+    print(
+        ages[&Pair(a: "ada", b: 1)],
+        ages.get(&Pair(a: &name, b: 2)).copy() else -1,
+        ages.get(&Pair(a: "x", b: 2)) == none,
+    )
+    print(ages.remove(&Pair(a: "ada", b: 1)), ages.remove(&Pair(a: "ada", b: 1)), ages.len())
+}
+//> true false true
+//> 10 2 true
+//> 10 none 3
