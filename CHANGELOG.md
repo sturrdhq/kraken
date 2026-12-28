@@ -8,8 +8,14 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### New
+
+- **A type can say what counts when it is a key**: with `impl Hashable for User { fn key(&self) -> int { return self.id } }`, two users with the same `id` are the same key of a map or in a `Set`, whatever the other fields are. So a struct with a `float` or a list can be a key too. `key` can give a number, a text, a pointer to a field as in `-> &str`, or a small struct with some of the fields. In generic code, `[T: Hashable]` takes every type that can be a key. `==` stays as it is. A `Set` keeps the value that was there first, and `union` and `intersection` keep the one of the set that they are called on.
+- **A type can say when two of its values are equal**: `impl Equatable for User { fn equals(&self, other: &User) -> bool { return self.id == other.id } }`. `==`, `!=`, `contains` and `index_of` use it, also inside of lists and other structs. In generic code, `[T: Equatable]` takes every type that `==` can compare, and `a.equals(b)` compares two of them. A function `equals` that is written in the type itself works as before.
+
 ### Faster
 
+- `counts.get_or_insert(word, 0)` puts the text of `word` into the map without a copy, if nothing reads `word` after that.
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.
 - **Tasks that start other tasks and wait for them are much faster and need less memory.** A task that somebody waits for now goes before the other new ones, so a large tree of tasks no longer has thousands of them open at the same time. With 4 processors of an AMD EPYC, 20 trees of 8,191 tasks each need 235 ms of processor time instead of 1,105 and 3.8 MB instead of 15.4 (Rust with tokio: 92 ms, 4.8 MB). A sort of 3,000,000 numbers that splits its list in two, with a task for each half, needs 335 ms instead of 433 and 210 MB instead of 317 (Rust: 418 ms, 281 MB). 20,000 channels with a receiver that closes early need 113 ms instead of 371 (Rust: 171).
   - Requests to a server that start two tasks each wait less when it is busy: with 4 processors that are busy 95 % of the time, 99 of 100 are done in 0.6 ms instead of 1.3 to 1.6 (Rust: 0.9).

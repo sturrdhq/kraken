@@ -1,0 +1,196 @@
+=== the_rule_of_the_type_counts_everywhere
+struct User { id: int, name: str }
+
+impl Equatable for User {
+    fn equals(&self, other: &User) -> bool { return self.id == other.id }
+}
+
+struct Team { lead: User, size: int }
+
+fn main() {
+    let a = User(id: 1, name: "a")
+    let b = User(id: 1, name: "b")
+    let c = User(id: 2, name: "a")
+    print(a == b, a == c, a != b, a.equals(&b), Equatable.equals(&a, &c))
+    print(
+        [a.copy()] == [b.copy()],
+        [a.copy(), c.copy()].contains(&b),
+        [a.copy(), c.copy()].index_of(&c),
+    )
+    print(
+        Team(lead: a.copy(), size: 1) == Team(lead: b.copy(), size: 1),
+        ["x": a.copy()] == ["x": b.copy()],
+    )
+    let one: User? = a
+    let other: User? = b
+    print(one == other, one == none)
+}
+//> true false false true false
+//> true true 1
+//> true true
+//> true false
+
+=== code_for_many_types_takes_all_that_can_be_compared
+struct User { id: int, name: str }
+
+impl Equatable for User {
+    fn equals(&self, other: &User) -> bool { return self.id == other.id }
+}
+
+struct Old {
+    n: int
+    more: int
+
+    fn equals(&self, other: &Old) -> bool { return self.n == other.n }
+}
+
+struct Plain { a: int, b: str }
+
+enum Light {
+    Red(User)
+    Green
+}
+
+fn same[T: Equatable](a: &T, b: &T) -> bool { return a.equals(b) }
+
+fn also[T: Equatable](a: T, b: T) -> bool { return a.equals(&b) && Equatable.equals(&a, &b) }
+
+fn place_of[T: Equatable](all: &[T], one: &T) -> int {
+    let mut n = 0
+    for x in all {
+        if one.equals(x) { return n }
+        n += 1
+    }
+    return -1
+}
+
+struct Box[T: Equatable] {
+    value: T
+
+    fn has(&self, other: &T) -> bool { return self.value.equals(other) }
+}
+
+fn user(id: int, name: str) -> User { return User(id: id, name: name) }
+
+fn main() {
+    print(same(&user(1, "a"), &user(1, "b")), same(&user(1, "a"), &user(2, "a")))
+    print(
+        same(&Old(n: 1, more: 2), &Old(n: 1, more: 3)),
+        same(&Old(n: 1, more: 2), &Old(n: 2, more: 2)),
+    )
+    print(
+        same(&Plain(a: 1, b: "x"), &Plain(a: 1, b: "x")),
+        same(&Plain(a: 1, b: "x"), &Plain(a: 1, b: "y")),
+    )
+    print(
+        same(&1, &1),
+        same(&1.5, &2.5),
+        also(3, 3),
+        also("a", "a"),
+        also("a", "b"),
+        also(str("a"), str("a")),
+    )
+    print(
+        also([1, 2], [1, 3]),
+        same(&[user(1, "a")], &[user(1, "b")]),
+        same(&[1: user(1, "a")], &[1: user(1, "b")]),
+    )
+    print(
+        also(Light.Red(user(1, "a")), Light.Red(user(1, "b"))),
+        also(Light.Green, Light.Red(user(1, "a"))),
+    )
+    let one: User? = user(1, "a")
+    let other: User? = user(1, "b")
+    print(same(&one, &other), also(one, none))
+    print(
+        place_of(&[user(1, "a"), user(2, "b")], &user(2, "c")),
+        place_of(&[1, 2, 3], &3),
+        place_of(&["a", "b"], &"c"),
+    )
+    print(
+        Box(value: user(1, "a")).has(&user(1, "b")),
+        Box(value: str("a")).has("a"),
+        Box(value: 1).has(&2),
+    )
+}
+//> true false
+//> true false
+//> true false
+//> true false true true false true
+//> false true true
+//> true false
+//> true false
+//> 1 2 -1
+//> true true false
+
+=== a_type_for_many_types_with_its_own_rule
+trait Shape { fn area(&self) -> int }
+
+struct Square { side: int }
+
+impl Shape for Square {
+    fn area(&self) -> int { return self.side * self.side }
+}
+
+struct Pair[T] { one: T, two: T }
+
+impl Equatable for Pair[T] {
+    fn equals(&self, other: &Self) -> bool { return self.one == other.one }
+}
+
+struct Named[T] { shape: T, name: str }
+
+impl Equatable for Named[T: Shape] {
+    fn equals(&self, other: &Self) -> bool { return self.shape.area() == other.shape.area() }
+}
+
+fn main() {
+    print(
+        Pair(one: 1, two: 2) == Pair(one: 1, two: 3),
+        Pair(one: "a", two: "b") == Pair(one: "b", two: "b"),
+    )
+    print(Named(shape: Square(side: 2), name: "a") == Named(shape: Square(side: 2), name: "b"))
+    print(Named(shape: 1, name: "a") == Named(shape: 1, name: "b"))
+}
+//> true false
+//> true
+//> false
+
+=== an_enum_with_its_own_rule
+enum Shape {
+    Circle(int, str)
+    Dot
+}
+
+impl Equatable for Shape {
+    fn equals(&self, other: &Self) -> bool {
+        when self {
+            Circle(n, _) {
+                when other {
+                    Circle(m, _) { return n == m }
+                    Dot { return false }
+                }
+            }
+            Dot {
+                when other {
+                    Circle(_, _) { return false }
+                    Dot { return true }
+                }
+            }
+        }
+    }
+}
+
+struct Holder { shapes: [Shape], by: [str: Shape] }
+
+fn main() {
+    let a = Shape.Circle(1, "a")
+    let b = Shape.Circle(1, "b")
+    print(a == b, a != b, a == Shape.Dot, Shape.Dot == Shape.Dot)
+    print(
+        Holder(shapes: [a.copy()], by: ["x": a.copy()]) ==
+            Holder(shapes: [b.copy()], by: ["x": b.copy()]),
+    )
+}
+//> true false false true
+//> true

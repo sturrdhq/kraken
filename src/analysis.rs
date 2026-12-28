@@ -13,9 +13,9 @@ use crate::ast::*;
 use crate::checker::{bracket_types, fits_several_types, has_only_quoted, is_name_of, json_functions_of};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
-use crate::names::name_before;
+use crate::names::{name_before, without_modules};
 use crate::span::Span;
-use crate::types::{NumberOp, built_in_members};
+use crate::types::{HASHABLE, NumberOp, built_in_members};
 
 pub type SymbolId = usize;
 
@@ -1705,6 +1705,8 @@ pub struct Symbol {
     pub is_auto: bool,
     /// True for the `encode` and `decode` that JSON calls because of an `impl`.
     pub is_for_json: bool,
+    /// True for the `key` that a map calls because of an `impl Hashable`.
+    pub is_for_maps: bool,
     /// Its name is from a C header.
     pub is_c: bool,
     /// A `union` of C.
@@ -2926,6 +2928,7 @@ impl Walker {
             is_pub: false,
             is_auto: false,
             is_for_json: false,
+            is_for_maps: false,
             is_c: false,
             is_union: false,
             of_trait: None,
@@ -3405,6 +3408,7 @@ impl Walker {
         }
         let ty = self.ty(&decl.ty);
         let owner = ty.fill(&types).to_string();
+        let is_for_maps = of_trait.is_some_and(|id| self.is_from(id, LANGUAGE_MODULE, &without_modules(HASHABLE)));
         let mut written = Vec::new();
         for f in &decl.functions {
             let result = self.fn_result(f);
@@ -3421,6 +3425,7 @@ impl Walker {
             }
             let symbol = &mut self.symbols[id];
             symbol.is_pub = true;
+            symbol.is_for_maps = is_for_maps;
             symbol.of_trait = of_trait;
             symbol.ty = symbol.ty.fill(&types);
             symbol.value = symbol.value.fill(&types);
@@ -5881,6 +5886,8 @@ impl Walker {
             _ if is_place => {}
             Ty::Ref { inner, .. } => self.expect(made, inner),
             Ty::Unknown => self.expect(made, ty),
+            // `ages.contains(&Pair(a: "x", b: 1))` only reads the key, so a pointer to one is enough.
+            _ if self.is_reading => self.expect(made, ty),
             _ => {}
         }
     }
@@ -11226,6 +11233,9 @@ fn main() {
     let known = Pair(a: "x", b: 1)
     let own: Counter[Pair[&str, int]] = Counter(count: [known.copy(): 2])
     print(own.of(&known), own.of(&Pair(a: "x", b: 1)))
+    let mut ages: [Pair[str, u8]: int] = [Pair(a: "a", b: 1): 1]
+    print(ages.contains(&Pair(a: "a", b: 1)), ages[&Pair(a: "a", b: 1)], ages.get(&Pair(a: "b", b: 1)) == none)
+    print(ages.remove(&Pair(a: "a", b: 1)), ages.len())
 }
 "#;
 

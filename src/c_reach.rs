@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::BinaryOp;
 use crate::crashes::{is_in_c, template_of};
-use crate::ir::{BlockId, IrCallee, IrFormatPart, IrFunction, IrInst, IrModule};
+use crate::ir::{BlockId, IrCallee, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace};
 use crate::types::{Type, TypeRegistry};
 
 pub struct ReachesC<'a> {
@@ -68,11 +68,16 @@ impl<'a> ReachesC<'a> {
             let is_known = !types.iter().any(|ty| self.registry.owns_kept_closure(ty));
             is_known.then(|| self.names(types, |ty| self.registry.closers(ty), |_| "close"))
         };
-        let comparing = |ty: &Type| self.names(&[ty], |ty| self.registry.compared(ty).by_equals, |_| "equals");
+        let looking = |key: &Type| self.registry.by_key(key).into_iter().collect::<Vec<_>>();
+        let comparing = |ty: &Type| {
+            let compared = self.registry.compared(ty);
+            let equals = compared.by_equals.iter().map(|owner| format!("{owner}.equals"));
+            equals.chain(compared.by_key.iter().cloned()).collect::<Vec<_>>()
+        };
         let showing = |types: &[&Type]| {
             self.names(types, |ty| self.registry.shown(ty), |owner| self.registry.own_string(owner).unwrap_or_default())
         };
-        Some(match inst {
+        let mut names = match inst {
             IrInst::Call { callee: IrCallee::Text(_), .. } => Vec::new(),
             // Other tasks run while it waits for the disk.
             IrInst::ReadFile { .. } => return None,
@@ -89,8 +94,8 @@ impl<'a> ReachesC<'a> {
             IrInst::ListChange { elem_ty, .. } => closing(&[elem_ty])?,
             IrInst::MapSet { key_ty, val_ty, .. }
             | IrInst::MapGetOrInsert { key_ty, val_ty, .. }
-            | IrInst::MapRemove { key_ty, val_ty, .. } => [closing(&[key_ty, val_ty])?, comparing(key_ty)].concat(),
-            IrInst::MapGet { key_ty, .. } | IrInst::MapContains { key_ty, .. } => comparing(key_ty),
+            | IrInst::MapRemove { key_ty, val_ty, .. } => [closing(&[key_ty, val_ty])?, looking(key_ty)].concat(),
+            IrInst::MapGet { key_ty, .. } | IrInst::MapContains { key_ty, .. } => looking(key_ty),
             IrInst::Binary { op: BinaryOp::Eq | BinaryOp::NotEq, left, .. } => comparing(ty(*left)),
             IrInst::EqBehind { ty, .. } => comparing(ty),
             IrInst::ListContains { elem_ty, .. } | IrInst::ArrayContains { elem_ty, .. } => comparing(elem_ty),
@@ -99,7 +104,22 @@ impl<'a> ReachesC<'a> {
                 showing(&parts.iter().filter_map(IrFormatPart::value).map(|(_, ty)| ty).collect::<Vec<_>>())
             }
             _ => Vec::new(),
-        })
+        };
+        // The place can be in a map, as in `m[key].name`.
+        let mut open = place_of(inst);
+        while let Some(place) = open {
+            open = match place {
+                IrPlace::Field { base, .. } => Some(base),
+                IrPlace::Index { base, container_ty, .. } => {
+                    if let Type::Map(key, _) = container_ty.behind_pointers() {
+                        names.extend(looking(key));
+                    }
+                    Some(base)
+                }
+                IrPlace::Local(_) | IrPlace::Const(_) | IrPlace::Deref(_) => None,
+            };
+        }
+        Some(names)
     }
 
     /// The full name of a function of each type that `owners` finds in one of these types.
@@ -111,5 +131,29 @@ impl<'a> ReachesC<'a> {
     ) -> Vec<String> {
         let owners = types.iter().flat_map(|ty| owners(ty));
         owners.map(|owner| format!("{owner}.{}", function(&owner))).collect()
+    }
+}
+
+/// The place that `inst` reads, changes or points at.
+fn place_of(inst: &IrInst) -> Option<&IrPlace> {
+    match inst {
+        IrInst::AddrOf { place, .. }
+        | IrInst::LoadPlace { place, .. }
+        | IrInst::StorePlace { place, .. }
+        | IrInst::UnwrapSomeRef { place, .. }
+        | IrInst::TakeOptional { place, .. }
+        | IrInst::DropPlace { place, .. }
+        | IrInst::ListPush { list: place, .. }
+        | IrInst::ListPop { list: place, .. }
+        | IrInst::ListChange { list: place, .. }
+        | IrInst::ListSwap { list: place, .. }
+        | IrInst::ArraySwap { arr: place, .. }
+        | IrInst::Reserve { object: place, .. }
+        | IrInst::ReadNumber { data: place, .. }
+        | IrInst::WriteNumber { data: place, .. }
+        | IrInst::MapSet { map: place, .. }
+        | IrInst::MapGetOrInsert { map: place, .. }
+        | IrInst::MapRemove { map: place, .. } => Some(place),
+        _ => None,
     }
 }
