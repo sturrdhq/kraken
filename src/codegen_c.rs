@@ -211,18 +211,20 @@ pub(crate) struct ShardedC {
 }
 
 /// Emits a shared header (`kr_shared.h`), a globals/helpers shard, an optional stdlib/main shard,
-/// and user-function shards for parallel compilation.
+/// and user-function shards for parallel compilation. With `cut_again`, long files of the program are cut once more.
 pub(crate) fn emit_c_sharded(
     module: &IrModule,
     registry: &TypeRegistry,
     check_overflow: bool,
     test_mode: bool,
+    cut_again: bool,
     runtime_header_prefix: &str,
     tasks_shard_preamble: &str,
 ) -> ShardedC {
     let slots = OnceCell::new();
     let mut cg = CGenerator::new(module, registry, &slots, check_overflow, test_mode);
     cg.sharded = true;
+    cg.cut_again = cut_again;
     cg.generate_sharded(runtime_header_prefix, tasks_shard_preamble)
 }
 
@@ -373,6 +375,9 @@ pub(crate) fn c_flags(werror: bool) -> Vec<&'static str> {
             "-Werror=incompatible-pointer-types",
             "-Wno-error=incompatible-pointer-types-discards-qualifiers",
             "-Werror=int-conversion",
+            // Each part of a program only declares the functions it names. If one was missing, a clang before version 16
+            // would only warn and take 32 bits of the result.
+            "-Werror=implicit-function-declaration",
         ]
     });
     flags
@@ -721,6 +726,8 @@ struct CGenerator<'a> {
     check_overflow: bool,
     test_mode: bool,
     sharded: bool,
+    /// Long C files are cut once more, which only pays in a build with `--release`.
+    cut_again: bool,
     out: String,
 
     /// The variables of the function that is being written.
@@ -926,6 +933,7 @@ impl<'a> CGenerator<'a> {
             check_overflow,
             test_mode,
             sharded: false,
+            cut_again: false,
             out: String::with_capacity(16 * 1024),
             locals: &[],
             hoisted_bufs: HashMap::new(),
@@ -1378,7 +1386,7 @@ impl<'a> CGenerator<'a> {
             functions.push((&f.name, source));
         }
         let mut chunks: Vec<Vec<&IrFunction>> = big_main.into_iter().collect();
-        chunks.extend(cuts::files(&functions).into_iter().map(|file| groups[file].concat()));
+        chunks.extend(cuts::files(&functions, self.cut_again).into_iter().map(|file| groups[file].concat()));
         let mut user_shards = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             self.out
@@ -17933,7 +17941,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
             let mut module = if in_test { ir::lower_tests(&program, &registry) } else { ir::lower(&program, &registry) };
             // As in a real build. Before this, the module has all functions of `std/net`.
             crate::unused::remove_unused_std(&mut module, &registry);
-            let parts = emit_c_sharded(&module, &registry, false, in_test, "", "");
+            let parts = emit_c_sharded(&module, &registry, false, in_test, true, "", "");
             [emit_c(&module, &registry), parts.std_main_shard.expect("has std/net")]
         };
         for in_test in [false, true] {
@@ -18052,7 +18060,7 @@ fn main() {
             crate::closures_here::keep_here(&mut module, &reg);
             crate::closure_versions::write_out(&mut module);
             let code = if in_parts {
-                let c = emit_c_sharded(&module, &reg, false, in_test, "", "");
+                let c = emit_c_sharded(&module, &reg, false, in_test, true, "", "");
                 [c.shared_header, c.helpers_shard, c.std_main_shard.unwrap_or_default()].concat()
             } else {
                 emit_program(&module, &reg, false, in_test).0
