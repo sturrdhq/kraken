@@ -36,7 +36,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
 - Reading a lot of data over TLS, such as a large download, takes less processor time.
 - **Shorter builds after a new function**: in a program with 60 functions or more, a new or renamed function only compiles the C files again that use it. Before, it was all of them: for the server of the playground 0.8 instead of 2.9 seconds.
-- **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 8% less, and verifying about 12%.
+- **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 38% less, with a table of points that makes a program that signs about 33 KB larger. Verifying takes about 12% less.
 - **C functions that take or give a struct itself**: `fn div(a: i32, b: i32) -> div_t`, and `DrawCircleV(ball.at, 10.0, red)`. C gets a copy, so `ball.at` stays where it is.
 - **`c.read(p)`** in `std/c` copies what a pointer of C points to: `c.read(localtime(&now)).tm_hour`.
 - **`share()` is the new name of `clone_handle()`**, on every type of the library that has it: `sender.share()`, `count.share()` for a `Mutex`, and `trust.share()`. The old name stays valid and is the same function. `kraken lint` gives a tip, and `kraken lint --fix` changes it. If you have a trait of your own with a function called `share` for one of these types, `count.share()` now means the one of the library
@@ -62,7 +62,6 @@ Repairs, two of them for security, and printing is faster and loses nothing.
 - If a value crashes while `print` shows it, such as the last one of a list, everything before it is printed now, and then a line break. Before, up to 4 KB were missing, and with a short list the whole line.
 - If a program closes a `TcpStream` while something from the other side is still unread, the other side now gets everything that was written before. Until now, a part of it could be lost. The web server of `std/http` already did this right.
 - If a TLS connection fails, or the program closes it while something is still unread, the other side is told that it has ended. Before, a Mac at the other end could miss that and go on waiting until its own time limit.
-- **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 38% less, with a table of points that makes a program that signs about 33 KB larger. Verifying takes about 12% less.
 
 ## 0.4.1
 
