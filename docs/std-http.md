@@ -1,6 +1,6 @@
 # std/http
 
-A web server for HTTP/1.1, and everything around it: routes, cookies, forms and files.
+A web server for HTTP/1.1, calls to other servers, and everything around both: routes, cookies, forms and files.
 
 ## A server
 
@@ -72,6 +72,84 @@ fn main() fails str {
 ```
 
 Text from visitors has to go through [`escape_html`](std-markdown.md#escape_html) or a [template](std-template.md) before it is put into HTML.
+
+## Call a web service
+
+```kraken check
+import "std/http"
+
+fn main() {
+    let page = http.get("https://example.com") else err {
+        print("It didn't work:", err)
+        return
+    }
+    print(page.status, page.text())
+}
+```
+
+[`Call`](#call) does everything else, such as sending JSON with a key. [Web Services](web-services.md) shows how.
+
+## Send an answer bit by bit
+
+With [`Response.stream`](#responsestream), a page can send news when they happen. The browser gets the start of the answer at once, and the function writes the rest:
+
+```kraken check
+import { Connection, Request, Response, Server } from "std/http"
+import WakeReason from "std/net"
+import "std/os"
+
+fn ticks(_request: &Request) -> Response {
+    return Response.stream("text/event-stream", tick)
+}
+
+fn tick(conn: Connection) {
+    let mut conn = conn
+    while conn.wait(1000) == WakeReason.TimedOut {
+        conn.write_str("data: tick\n\n", 5000) else _ { return }
+    }
+}
+
+fn main() {
+    let mut server = Server.new()
+    server.get("/ticks", ticks) else err { os.eprint(&err); os.exit(1) }
+    server.listen("127.0.0.1", 8080) else err { os.eprint(&err); os.exit(1) }
+}
+```
+
+- **`wait`** pauses here for a second. It ends earlier if the visitor leaves or the server stops, and then it gives another reason than `TimedOut`.
+- **The answer ends** when the function returns.
+- **In the browser,** `new EventSource("/ticks").onmessage = (event) => console.log(event.data)` gets each `data:` line.
+
+## WebSockets and other protocols
+
+[`Response.take_over`](#responsetake_over) leaves HTTP. The server agrees to the other protocol, and the function gets the [`Connection`](#connection):
+
+```kraken check
+import { Connection, Request, Response } from "std/http"
+import WakeReason from "std/net"
+
+fn echo(_request: &Request) -> Response {
+    return Response.take_over("echo", talk)
+}
+
+fn talk(conn: Connection) {
+    let mut conn = conn
+    while conn.wait(60000) == WakeReason.Ready {
+        let mut data: [u8] = []
+        let size = conn.read(&mut data, 4096, 0) else _ { return }
+        if size == 0 { return }
+        conn.write_all(&data, 10000) else _ { return }
+    }
+}
+```
+
+`std/http` only does the change to the other protocol. What both sides send after that is up to you. For a WebSocket, that is also the header `sec-websocket-accept`, which the page has to set.
+
+For this and for `stream`:
+
+- **Give each wait a time.** The limits of the server don't count any more, and a visitor who is gone doesn't always say so.
+- **A connection keeps its task,** which needs about 12 KB while it waits. For many silent ones, [`park_with`](#connectionpark_with) needs less than 1 KB for each.
+- **At most 10,000** can be open at once. The next visitor gets a 503. `max_taken_connections` in [`ServerConfig`](#serverconfig) changes that.
 
 ## Addresses
 
@@ -414,7 +492,7 @@ let reply: Reply = try Call.post("https://api.example.com/ask")
 fn new(method: Method, address: &str) -> Call
 ```
 
-
+Starts a call with any method. For the usual ones, there are `get`, `post` and the others.
 
 ### Call.get
 
@@ -422,7 +500,7 @@ fn new(method: Method, address: &str) -> Call
 fn get(address: &str) -> Call
 ```
 
-
+Starts a `GET` call, to load something.
 
 ### Call.head
 
@@ -430,7 +508,7 @@ fn get(address: &str) -> Call
 fn head(address: &str) -> Call
 ```
 
-
+Starts a `HEAD` call: only the headers come back.
 
 ### Call.post
 
@@ -438,7 +516,7 @@ fn head(address: &str) -> Call
 fn post(address: &str) -> Call
 ```
 
-
+Starts a `POST` call, to send something.
 
 ### Call.put
 
@@ -446,7 +524,7 @@ fn post(address: &str) -> Call
 fn put(address: &str) -> Call
 ```
 
-
+Starts a `PUT` call, to replace something.
 
 ### Call.patch
 
@@ -454,7 +532,7 @@ fn put(address: &str) -> Call
 fn patch(address: &str) -> Call
 ```
 
-
+Starts a `PATCH` call, to change a part of something.
 
 ### Call.delete
 
@@ -462,7 +540,7 @@ fn patch(address: &str) -> Call
 fn delete(address: &str) -> Call
 ```
 
-
+Starts a `DELETE` call.
 
 ### Call.part
 
@@ -597,8 +675,8 @@ What a server has sent back, all of it.
 | Field | Meaning |
 | :--- | :--- |
 | `status: int` | The number, such as 200. Some services have numbers of their own, such as 529. |
-| `headers: Headers` |  |
-| `body: [u8]` |  |
+| `headers: Headers` | All headers of the answer. |
+| `body: [u8]` | The content, unpacked if it came as gzip. |
 | `address: str` | Where it came from, after all redirects. |
 
 ### Answer.text
@@ -629,8 +707,8 @@ received it. So then it is safe to send it again, also if it pays something. Wit
 | Variant | Meaning |
 | :--- | :--- |
 | `WrongCall(reason: str)` | Something is wrong with the call itself, such as a line end in a header. |
-| `NoSuchHost(host: str)` |  |
-| `NotConnected(host: str, reason: str)` |  |
+| `NoSuchHost(host: str)` | There is no address for this name. |
+| `NotConnected(host: str, reason: str)` | Nobody answered there, or the connection didn't work. |
 | `NotTrusted(host: str, reason: str)` | The certificate of the server isn't good. |
 | `TooSlow(host: str, limit_ms: int)` | It took longer than `timeout_ms`. |
 | `TooLarge(host: str, limit: usize)` | The answer has more than `max_bytes`. |

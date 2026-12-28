@@ -42,6 +42,13 @@ NOTES = {
     },
     "hash": {"Sha256.new": "Starts a new hash."},
     "http": {
+        "Call.new": "Starts a call with any method. For the usual ones, there are `get`, `post` and the others.",
+        "Call.get": "Starts a `GET` call, to load something.", "Call.head": "Starts a `HEAD` call: only the headers come back.",
+        "Call.post": "Starts a `POST` call, to send something.", "Call.put": "Starts a `PUT` call, to replace something.",
+        "Call.patch": "Starts a `PATCH` call, to change a part of something.", "Call.delete": "Starts a `DELETE` call.",
+        "Answer.headers": "All headers of the answer.", "Answer.body": "The content, unpacked if it came as gzip.",
+        "CallError.NoSuchHost": "There is no address for this name.",
+        "CallError.NotConnected": "Nobody answered there, or the connection didn't work.",
         "Cookie.name": "The name of the cookie.", "Cookie.value": "What is in the cookie.",
         "Cookie.same_site": "Which requests from other websites get the cookie.",
         "Cookie.new": "Makes a cookie that is safe for a login: `path` is `/`, `http_only` and `secure` are `true`, and `same_site` is `Lax`.",

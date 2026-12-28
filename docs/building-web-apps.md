@@ -179,5 +179,6 @@ This website is made in the same way. Its code is in the folder `server/`.
 ## See also
 
 - [Testing](testing.md#test-a-web-server): test a server without a network.
+- [Web Services](web-services.md): use the API of another service.
 - [`std/http`](std-http.md): everything about requests and responses.
 - [`std/sqlite`](std-sqlite.md): the database.
