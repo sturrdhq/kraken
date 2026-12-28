@@ -7,10 +7,14 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, SigPlaces, TEXT_OF,
-    TextOp, Type, TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
+    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, NumberOp, REPLACE, SigPlaces,
+    TEXT_OF, TextOp, Type, TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
     pointee_expected, version_name,
 };
+
+mod byte_loops;
+
+use byte_loops::ScaledReq;
 
 pub type LocalId = usize;
 
@@ -610,6 +614,28 @@ pub enum IrInst {
         elem_ty: Type,
         /// For `i` and for `j`.
         at: [Span; 2],
+    },
+    /// `data.read_u32_le(index)`, where `data` is a `[u8]` or `[u8; N]`.
+    ReadNumber {
+        dst: LocalId,
+        op: NumberOp,
+        data: IrPlace,
+        auto_deref: bool,
+        data_ty: Type,
+        index: LocalId,
+        bounds_elided: bool,
+        at: Span,
+    },
+    /// `data.write_u32_le(index, val)`.
+    WriteNumber {
+        op: NumberOp,
+        data: IrPlace,
+        auto_deref: bool,
+        data_ty: Type,
+        index: LocalId,
+        val: LocalId,
+        bounds_elided: bool,
+        at: Span,
     },
     ArrayInit {
         dst: LocalId,
@@ -1433,6 +1459,12 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_place(object, "place", &mut errors);
                         check_local(*more, "more", &mut errors);
                     }
+                    IrInst::ReadNumber { dst: value, data, index, .. }
+                    | IrInst::WriteNumber { val: value, data, index, .. } => {
+                        check_place(data, "data", &mut errors);
+                        check_local(*index, "index", &mut errors);
+                        check_local(*value, "value", &mut errors);
+                    }
                     IrInst::ListSwap {
                         list: place, i, j, ..
                     }
@@ -1775,6 +1807,14 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::ListJoin { dst, list, sep, .. } => {
             format!("%{dst} = list_join(%{list}, %{sep})")
         }
+        IrInst::ReadNumber { dst, op, data, index, bounds_elided, .. } => {
+            let tag = if *bounds_elided { "/*unchecked*/" } else { "" };
+            format!("%{dst} = {}{tag}({}, %{index})", op.name(), fmt_place(data))
+        }
+        IrInst::WriteNumber { op, data, index, val, bounds_elided, .. } => {
+            let tag = if *bounds_elided { "/*unchecked*/" } else { "" };
+            format!("{}{tag}({}, %{index}, %{val})", op.name(), fmt_place(data))
+        }
         IrInst::ListSwap { list, i, j, .. } => {
             format!("list_swap({}, %{i}, %{j})", fmt_place(list))
         }
@@ -2027,6 +2067,10 @@ enum SafeIndexKind {
     AddConst(u128),
     /// `xs[base + i]` or `xs[i + base]` is safe for loop-invariant local `base`.
     AddLocal(LocalId),
+    /// So many bytes from `i` on are in `xs`.
+    Window { bytes: u128 },
+    /// The `reach` bytes from `base + i * step` on are in `xs`.
+    Scaled { base: Option<LocalId>, step: u128, reach: u128 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3083,48 +3127,8 @@ impl<'a> FnLowerer<'a> {
             }
 
             StmtKind::While { cond, body } => {
-                let cond_bb = self.new_block();
-                let body_bb = self.new_block();
-                let exit_bb = self.new_block();
-
-                self.terminate(IrTerm::Jump(cond_bb));
-
-                self.switch_to(cond_bb);
-                self.push_scope();
-                let Some(c) = self.lower_expr(cond, Some(&Type::Bool)) else {
-                    self.pop_scope();
-                    self.switch_to(exit_bb);
-                    return;
-                };
-                self.pop_scope();
-                let is_endless = cond.is_true();
-                self.terminate(if is_endless {
-                    IrTerm::Jump(body_bb)
-                } else {
-                    IrTerm::Branch {
-                        cond: c,
-                        then_bb: body_bb,
-                        else_bb: exit_bb,
-                    }
-                });
-
-                self.switch_to(body_bb);
-                let scope_idx = self.scopes.len();
-                self.loops.push(LoopTargets {
-                    continue_bb: cond_bb,
-                    break_bb: exit_bb,
-                    scope_idx,
-                    is_left: false,
-                });
-                self.lower_block_stmts(body, None, false);
-                let is_left = self.loops.pop().is_some_and(|l| l.is_left);
-                if !self.terminated {
-                    self.terminate(IrTerm::Jump(cond_bb));
-                }
-
-                self.switch_to(exit_bb);
-                if is_endless && !is_left {
-                    self.terminate(IrTerm::Unreachable);
+                if !self.lower_window_loop(cond, body) {
+                    self.lower_plain_while(cond, body, None);
                 }
             }
 
@@ -3140,6 +3144,53 @@ impl<'a> FnLowerer<'a> {
                 let _ = self.lower_expr_with_mode(expr, None, false);
                 self.pop_scope();
             }
+        }
+    }
+
+    /// A `while` with a check for everything in it. Afterwards the program goes on at `exit`, or at a new block.
+    fn lower_plain_while(&mut self, cond: &Expr, body: &Block, exit: Option<BlockId>) {
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+        let exit_bb = exit.unwrap_or_else(|| self.new_block());
+
+        self.terminate(IrTerm::Jump(cond_bb));
+
+        self.switch_to(cond_bb);
+        self.push_scope();
+        let Some(c) = self.lower_expr(cond, Some(&Type::Bool)) else {
+            self.pop_scope();
+            self.switch_to(exit_bb);
+            return;
+        };
+        self.pop_scope();
+        let is_endless = cond.is_true();
+        self.terminate(if is_endless {
+            IrTerm::Jump(body_bb)
+        } else {
+            IrTerm::Branch {
+                cond: c,
+                then_bb: body_bb,
+                else_bb: exit_bb,
+            }
+        });
+
+        self.switch_to(body_bb);
+        let scope_idx = self.scopes.len();
+        self.loops.push(LoopTargets {
+            continue_bb: cond_bb,
+            break_bb: exit_bb,
+            scope_idx,
+            is_left: false,
+        });
+        self.lower_block_stmts(body, None, false);
+        let is_left = self.loops.pop().is_some_and(|l| l.is_left);
+        if !self.terminated {
+            self.terminate(IrTerm::Jump(cond_bb));
+        }
+
+        self.switch_to(exit_bb);
+        if is_endless && !is_left {
+            self.terminate(IrTerm::Unreachable);
         }
     }
 
@@ -3722,7 +3773,8 @@ impl<'a> FnLowerer<'a> {
         collect_loop_index_accesses(body, &counted.binding.name, &mut raw_accesses);
         // In the body, this name is the item and not what it was before the loop.
         raw_accesses.retain(|access| item_name != Some(access.var_name.as_str()));
-        if raw_accesses.is_empty() {
+        let scaled = self.scaled_reqs(counted, int_t, body);
+        if raw_accesses.is_empty() && scaled.is_empty() {
             return None;
         }
 
@@ -3849,7 +3901,7 @@ impl<'a> FnLowerer<'a> {
                 || !r.add_consts.is_empty()
                 || !r.add_locals.is_empty()
         });
-        if reqs.is_empty() {
+        if reqs.is_empty() && scaled.is_empty() {
             return None;
         }
 
@@ -3904,8 +3956,11 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
+        fast_rules.extend(Self::scaled_rules(idx_var, &scaled));
+
         Some(LoopVersionPlan {
             reqs,
+            scaled,
             min_start,
             fast_rules,
         })
@@ -3964,6 +4019,8 @@ impl<'a> FnLowerer<'a> {
             });
             eu
         };
+
+        self.check_scaled(&plan.scaled, int_t, end_usize, slow_bb);
 
         let int_max = int_type_max_u128(int_t).unwrap_or(u64::MAX as u128);
         let needs_type_max_guard = int_max < (u64::MAX as u128);
@@ -5421,6 +5478,35 @@ impl<'a> FnLowerer<'a> {
         val
     }
 
+    /// `data.read_u32_le(at)` and `data.write_u32_le(at, n)`.
+    fn lower_number_op(
+        &mut self,
+        op: NumberOp,
+        data: IrPlace,
+        auto_deref: bool,
+        data_ty: Type,
+        args: &[CallArg],
+    ) -> Option<LocalId> {
+        let (first, at) = (&args[0].value, args[0].value.span);
+        let index = self.lower_index_value(first)?;
+        let bounds_elided = match (&data_ty, &first.kind) {
+            (Type::Array(_, len), ExprKind::Literal(Literal::Int { value, .. })) => {
+                *len >= op.bytes() && *value <= (len - op.bytes()) as u128
+            }
+            _ => false,
+        } || place_root_local(&data).is_some_and(|id| self.is_checked_before(id, first, op.bytes()));
+        let number = Type::Int(op.number);
+        if !op.writes {
+            let dst = self.new_local("_number", number);
+            self.emit(IrInst::ReadNumber { dst, op, data, auto_deref, data_ty, index, bounds_elided, at });
+            return Some(dst);
+        }
+        let given = self.lower_expr(&args[1].value, Some(&number))?;
+        let val = self.coerce_if_needed(given, &number);
+        self.emit(IrInst::WriteNumber { op, data, auto_deref, data_ty, index, val, bounds_elided, at });
+        None
+    }
+
     /// Like `value_behind_pointers`, for a place.
     fn place_behind_pointers(&mut self, mut place: IrPlace, mut ty: Type) -> (IrPlace, Type) {
         while let Type::Ref { inner, .. } = &ty
@@ -6540,7 +6626,7 @@ impl<'a> FnLowerer<'a> {
             let wanted = &sig.params[*i].1;
             let is_none = matches!(arg.value.kind, ExprKind::Literal(Literal::None));
             values[*i] = Some(if let CParam::Function { data: at } = kind {
-                let given = match wanted.as_closure() {
+                let given = match wanted.in_sum().as_closure() {
                     Some(_) => {
                         let (way, value) = self.lower_closure_for_c(&arg.value, wanted, *at)?;
                         KeptForC { way, value, free: None }
@@ -6569,7 +6655,7 @@ impl<'a> FnLowerer<'a> {
         let args = values.into_iter().collect::<Option<Vec<LocalId>>>()?;
         // From here on, C has what it keeps.
         for i in 0..parts.len() {
-            if let Some(given) = kept.get(&i).filter(|_| sig.params[i].1.as_closure().is_none()) {
+            if let Some(given) = kept.get(&i).filter(|_| sig.params[i].1.in_sum().as_closure().is_none()) {
                 self.consume_temp(given.value);
             }
         }
@@ -6626,22 +6712,33 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Lowers a closure for C, which gets the address of a function and the closure itself. C gives the closure back to that
-    /// function as the parameter `data`, and there it is called.
+    /// function as the parameter `data`, and there it is called. For a `none`, C gets a null for both.
     fn lower_closure_for_c(&mut self, function: &Expr, wanted: &Type, data: usize) -> Option<(LocalId, LocalId)> {
-        let (mutable, f) = wanted.as_closure()?;
+        let (mutable, f) = wanted.in_sum().as_closure()?;
         let own = f.without_data(data);
         let of = |mutable| Type::make_ref(mutable, Type::Fn(Box::new(own.clone())));
-        let given = self.lower_expr(function, Some(&of(mutable)))?;
-        // C can want one that changes something, and get one that only reads.
-        let can_change = |ty: &Type| matches!(ty, Type::Ref { mutable: true, .. });
         let known = self.registry.expr_types.get(&self.key).and_then(|types| types.get(&function.span));
+        // A variable can be `none`. What is made right here can't be, except for `none` itself.
+        let is_optional = |ty: &Type| matches!(ty, Type::Optional(_));
+        let may_be_none = is_optional(wanted)
+            && match &function.kind {
+                ExprKind::Closure(_) => false,
+                ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|(id, _)| is_optional(&self.locals[id].ty)),
+                _ => known.is_none_or(is_optional),
+            };
+        let own_type = if may_be_none { Type::Optional(Box::new(of(mutable))) } else { of(mutable) };
+        let given = self.lower_expr(function, Some(&own_type))?;
+        // C can want one that changes something, and get one that only reads.
+        let can_change = |ty: &Type| matches!(ty.in_sum(), Type::Ref { mutable: true, .. });
         let ty = of(mutable && can_change(&self.locals[given].ty) && known.is_none_or(can_change));
         // Which code it runs is known if it is made right here.
         let made = |me: &Self, closure| match me.blocks[me.cur_bb].insts.last() {
             Some(IrInst::MakeClosure { dst, function, .. }) if *dst == closure => Some(function.clone()),
             _ => None,
         };
-        let closure = if made(self, given).is_some() { given } else { self.coerce_if_needed(given, &ty) };
+        let optional = Some(self.locals[given].ty.clone()).filter(is_optional);
+        let is_ready = optional.is_some() || made(self, given).is_some();
+        let closure = if is_ready { given } else { self.coerce_if_needed(given, &ty) };
         let made = made(self, closure);
         let way = match &made {
             Some(function) => format!("{function}{FOR_C}"),
@@ -6655,9 +6752,8 @@ impl<'a> FnLowerer<'a> {
             made.map_or(IrCallee::Value(closure), |function| IrCallee::Closure { function, closure })
         });
         let address = Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() }));
-        let dst = self.new_local("_fn", address);
-        self.emit(IrInst::Const { dst, value: IrConst::Function(way) });
-        Some((dst, closure))
+        let unless_none = optional.as_ref().map(|ty| (closure, ty));
+        Some((self.addresses_for_c(vec![(way, address)], unless_none).pop()?, closure))
     }
 
     /// Adds the function `name` that C calls. `callee` tells what it calls, and takes that out of the parameters if it is one.
@@ -7500,6 +7596,14 @@ impl<'a> FnLowerer<'a> {
 
         if let Some(op) = ItemsOp::method(&method.name) {
             return self.lower_on_list(op, method.span, object, lowered, args);
+        }
+
+        if let Some(op) = NumberOp::method(&method.name)
+            && let Some((data, data_ty, _)) = self.lower_object_place(object, lowered)
+        {
+            let (data, ty) = self.place_behind_pointers(data, data_ty);
+            let (data_ty, auto_deref) = unwrap_ref_type(&ty);
+            return self.lower_number_op(op, data, auto_deref, data_ty, args);
         }
 
         // Mutating list/array/map methods need a place.
@@ -8701,7 +8805,7 @@ impl<'a> FnLowerer<'a> {
                 let elided = match (place_root_local(&base), pat) {
                     (Some(lid), Some(p)) => self.is_bounds_elided(lid, p),
                     _ => false,
-                };
+                } || place_root_local(&base).is_some_and(|lid| self.is_checked_before(lid, index, 1));
                 Some((
                     IrPlace::Index {
                         base: Box::new(base),
@@ -8728,7 +8832,8 @@ impl<'a> FnLowerer<'a> {
                         || match (place_root_local(&base), pat) {
                             (Some(lid), Some(p)) => self.is_bounds_elided(lid, p),
                             _ => false,
-                        });
+                        }
+                        || place_root_local(&base).is_some_and(|lid| self.is_checked_before(lid, index, 1)));
                 Some((
                     IrPlace::Index {
                         base: Box::new(base),
@@ -9695,11 +9800,14 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
         }
         // Whitelisted: read-only/in-place methods that never change length or buffer.
         ExprKind::Call { callee, args } => {
-            if let ExprKind::Field { object, field } = &callee.kind
-                && matches!(
-                    field.name.as_str(),
+            let keeps_length = |name: &str| {
+                matches!(
+                    name,
                     "len" | "is_empty" | "get" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes"
-                )
+                ) || NumberOp::method(name).is_some()
+            };
+            if let ExprKind::Field { object, field } = &callee.kind
+                && keeps_length(&field.name)
                 && unwrap_derefs_ident(object) == Some(var_name)
             {
                 return args.iter().any(|a| expr_may_mutate_var(&a.value, var_name));
@@ -9774,6 +9882,7 @@ struct VersionReq {
 
 struct LoopVersionPlan {
     reqs: Vec<VersionReq>,
+    scaled: Vec<ScaledReq>,
     min_start: u128,
     fast_rules: Vec<SafeIndexRule>,
 }
@@ -10383,7 +10492,7 @@ fn reassociate_loop_carried_minmax(f: &mut IrFunction) {
                             written_containers.insert(root);
                         }
                     }
-                    IrInst::ArraySwap { arr, .. } => {
+                    IrInst::ArraySwap { arr, .. } | IrInst::WriteNumber { data: arr, .. } => {
                         if let Some(root) = ir_place_local_root(arr) {
                             written_containers.insert(root);
                         }
@@ -10957,7 +11066,7 @@ mod tests {
     use super::*;
     use crate::{checker, lexer, parser};
 
-    fn lower_src(src: &str) -> IrModule {
+    pub(super) fn lower_src(src: &str) -> IrModule {
         let tokens = lexer::lex(src).expect("lex ok");
         let prog = parser::parse(&tokens).expect("parse ok");
         let reg = checker::check(&prog).expect("check ok");

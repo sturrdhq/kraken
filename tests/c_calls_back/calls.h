@@ -50,6 +50,8 @@ void on_threads(plain f, int count);
 // A `void *` for the data of the function, which the function gets back: first, last, and as a pointer to something constant.
 void clicks(void (*clicked)(void *data, int id), void *data);
 int repeats(void *user, int times, int (*f)(int n, const void *user));
+// Also takes NULL, as sqlite3_exec. It stops as soon as `row` doesn't give 0.
+int each_row(int count, int (*row)(void *user, int n), void *user);
 void both(void (*a)(void *), void *for_a, void (*b)(void *, double), void *for_b);
 void walk(const char *path, void *user, void (*f)(void *user, const char *name));
 void each_name(void (*f)(void *user, const char *name), const char *names);

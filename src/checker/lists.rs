@@ -224,6 +224,48 @@ impl<'a> FnChecker<'a> {
         index.ty.is_int()
     }
 
+    /// `data.read_u32_le(at)` and `data.write_u32_be(at, n)`. `len` is the length of an array.
+    pub(super) fn check_number_op(
+        &mut self,
+        op: NumberOp,
+        method: &Ident,
+        (object, recv, len): (&'a Expr, &ExprInfo, Option<usize>),
+        place: Option<&PlaceInfo>,
+        args: &'a [CallArg],
+        span: Span,
+    ) -> ExprInfo {
+        let (name, number) = (&method.name, Type::Int(op.number));
+        if op.writes && !place.is_some_and(|p| p.mutable && !p.through_immutable_ref) {
+            let found = self.cannot_change(Change::Call(name), place, object.span);
+            self.report(found.with_code("read-only-borrow"));
+        }
+        if let Some(p) = place {
+            self.check_place_not_locked(p, op.writes, if op.writes { "mutate" } else { "use" }, object.span);
+        }
+        let result = if op.writes { ExprInfo::void() } else { ExprInfo::primitive(number.clone()) };
+        if args.len() != 1 + op.writes as usize || args.iter().any(|a| a.name.is_some()) {
+            let wanted = if op.writes { "(at, number)` expects 2 positional arguments" } else { "(at)` expects 1 positional argument" };
+            self.mistake("argument-form", format!("`.{name}{wanted}"), span);
+            return result;
+        }
+        let lock_start = self.lock_object(recv, place, span);
+        if self.check_position(&args[0], if len.is_some() { "array" } else { "list" })
+            && let Some(len) = len
+        {
+            self.check_const_array_part(&args[0].value, op.bytes(), len);
+        }
+        if let Some(arg) = args.get(1) {
+            let mut value = self.check_expr(&arg.value, Some(&number));
+            self.needs_value(&mut value, &arg.value);
+            self.check_assignable_type(&number, &mut value, arg.value.span);
+        }
+        self.unlock_to(lock_start);
+        if let Some(p) = place.filter(|_| op.writes) {
+            self.check_still_free(p, &[], false, all_args(args));
+        }
+        result
+    }
+
     /// The `ty?` that `.pop()` or `.remove()` takes out of the list or map `object`. It keeps the
     /// pointers it had, but it doesn't point at the list or map.
     pub(super) fn taken_out(&self, object: ExprInfo, place: Option<&PlaceInfo>, ty: Type) -> ExprInfo {

@@ -5,6 +5,7 @@
  *   text_test threads  many threads use every function at the same time
  *   text_test huge X   sizes that do not fit must end in a panic (X: hex, base64, add)
  *   text_test sha256   the processor's instructions give the same hashes as the plain way
+ *   text_test room     a text made of a list keeps only little room for more
  *   text_test locale   numbers must not depend on the system's language settings
  *   text_test speed    how fast each function is (not part of the tests)
  *
@@ -369,16 +370,48 @@ static void sha256(void) {
 #endif
 }
 
+/* How much room a text has after it took over a list with `len` bytes and room for `cap`. */
+static size_t room_after(size_t len, size_t cap) {
+    KrStr s = {(uint8_t*)kr_xmalloc(cap), len, cap};
+    for (size_t i = 0; i < len; i++) s.ptr[i] = (uint8_t)('a' + i % 26u);
+    s = kr_str_fit(s);
+    CHECK(s.len == len && s.cap >= len, "the text is as long as before");
+    for (size_t i = 0; i < len; i++) CHECK(s.ptr[i] == 'a' + i % 26u, "the text is the same");
+    size_t cap_now = s.cap;
+    kr_text_add(&s, lit(" and more"));
+    CHECK(s.len == len + 9 && memcmp(s.ptr + len, " and more", 9) == 0, "the text can grow");
+    kr_str_drop(&s);
+    return cap_now;
+}
+
+static void room(void) {
+    CHECK(room_after(20, 1000) == 20, "a short text keeps nothing of a large block");
+    CHECK(room_after(400, 1000) == 400, "more room than text goes away");
+    CHECK(room_after(500, 1000) == 1000, "as much room as text can stay");
+    CHECK(room_after(600, 1024) == 1024, "a list that grew by itself stays as it is");
+    CHECK(room_after(300, 512) == 300, "a small block gets smaller");
+    CHECK(room_after(3073, 4096) == 4096, "less than 1 KB can stay");
+    CHECK(room_after(3072, 4096) == 3072, "1 KB goes away");
+    CHECK(room_after(0, 1000) == 0, "nothing keeps nothing");
+    for (size_t len = 1; len < 5000; len += len < 40 ? 1 : 97) {
+        for (size_t more = 0; more < 5000; more += more < 40 ? 1 : 89) {
+            size_t left = room_after(len, len + more) - len;
+            CHECK(left == 0 || (left == more && left < 1024 && left <= len), "only little room stays");
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "cases") == 0) cases();
     else if (strcmp(mode, "threads") == 0) threads();
     else if (strcmp(mode, "huge") == 0 && argc > 2) huge(argv[2]);
     else if (strcmp(mode, "sha256") == 0) sha256();
+    else if (strcmp(mode, "room") == 0) room();
     else if (strcmp(mode, "locale") == 0) locale();
     else if (strcmp(mode, "speed") == 0) speed();
     else {
-        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|locale|speed\n");
+        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|room|locale|speed\n");
         return 2;
     }
     return 0;

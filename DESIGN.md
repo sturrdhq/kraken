@@ -332,7 +332,7 @@ Every method works on a `str`, a `&str`, and pointers to them. Only `push` and `
 | `s.parse_int() -> int?`, `s.parse_float() -> float?` | The number, or `none`. All of the text has to be the number: no spaces, no `_`. `parse_float` also gives `none` for `inf`, for `nan` and for a number that is too large, such as `1e400`, so a number from outside never becomes NaN or infinity unnoticed. |
 | `s.bytes() -> &[u8]` | The bytes of the text, without copying them. |
 | `str.from_utf8(bytes: &[u8]) -> str?` | New text with a copy of these bytes, or `none` if they aren't valid UTF-8. |
-| `str.from_utf8(bytes: [u8]) -> str fails [u8]` | The same for a list that is given away. Its memory becomes the text, without a copy, and if the bytes aren't valid UTF-8, the error is the list. The type of the argument decides which of the two it is. The text doesn't keep the room that the list had for more: up to 512 bytes it is copied if a smaller block is enough, and a larger block gets smaller where it is. |
+| `str.from_utf8(bytes: [u8]) -> str fails [u8]` | The same for a list that is given away. Its memory becomes the text, without a copy, and if the bytes aren't valid UTF-8, the error is the list. The type of the argument decides which of the two it is. The text can keep room that the list had for more, but less than 1 KB, never more than the text is long, and none if its block had at most 512 bytes. |
 | `char.from(n: u32) -> char?` | The character with that number, or `none` if there isn't one (0xD800 to 0xDFFF, and above 0x10FFFF). |
 
 ```kraken
@@ -1427,6 +1427,8 @@ fn main() {
   ```
 
   The rules are the ones for every closure: with `&mut fn(..)` it can change variables, with `&fn(..)` only read them. If C calls one that changes variables again while it still runs, that is a panic. One that only reads can run again, and what is behind a `Mutex` can be changed by it.
+
+  Many functions of C also take no function at all. With a `?`, a call can give `none`, and then C gets a null for both, as in `row: (&mut fn(row.data, i32, *mut (*mut u8?), *mut (*mut u8?)) -> i32)?, row.data` for `sqlite3_exec`. A variable of the type `(&mut fn(..))?` works too.
 - **A closure that C keeps** has a type without a `&`. The rules are the ones for every [closure that is kept](#closures-that-are-kept): it takes along what it uses, and can only read that, or change what is in a `Mutex`. `order.free` stands where C takes a function that frees the `void *`. A call leaves it out too:
 
   ```rust
@@ -1457,7 +1459,7 @@ fn main() {
 
   Without an `order.free` it is never closed, because only C knows when it is done with it. With the `?`, a call can also give `none`, and then C gets a null for all three.
 - **To take a closure back**, keep it in a variable, and give that to both functions of C: `on_event(k)`, and later `remove_event(k)`. C gets the same two addresses, also if only one of the declarations has a `.free`. Written out twice, it is two closures, and the name of a function has another address than a variable that contains this function. C owns the closure once more each time that it gets it as an `fn(..)`. It is closed when the program has let go of it, and C has freed it as often as it got it. So if `remove_event` has no `.free`, which is common, the closure is never closed after that, and its memory stays until the program ends.
-- **What C can give:** numbers, `bool`, C pointers, and `&T` or `&mut T`, with a `?` if it can be null. `T` is a number, a `bool`, or a struct with fields or a union of C, such as `&SDL_Event`. Nothing is copied. If C gives null for a type without a `?`, that is a panic. So is the same address for two parameters if one of them is a `&mut`.
+- **What C can give:** numbers, `bool`, C pointers, and `&T` or `&mut T`, with a `?` if it can be null. `T` is a number, a `bool`, or a struct with fields or a union of C, such as `&SDL_Event`. Nothing is copied. If C gives null for a type without a `?`, that is a panic. So is the same memory for two parameters if one of them is a `&mut`.
 - **A panic ends the whole program**, also in a task, because C can't clean up. `sync.catch_panic` inside of the function catches it before it gets to C. For the same reason, the function can't have `fails`.
 - **The function can do everything that others can**, also start tasks and wait for them, on a thread that Kraken didn't start as well. A task that waits in there keeps its thread, because C has to go on in the same one. Another thread runs the other tasks meanwhile. Such a task needs two stacks, its own and the one of the thread: 200 of them take 11 MB on a Mac, and 200 threads in Rust 5 MB. If 256 tasks do that at the same time, the others have to wait, and the program says so.
 - **What Kraken can't check here:** that C really calls a `&fn` or a `&mut fn` only during the call and on the same thread, `longjmp` over a Kraken function, and that a thread of C has enough stack. Where C has a `...`, such as in `curl_easy_setopt`, its header says nothing about the type of the function, so that has to come from the documentation too. Everywhere else, a function that can't be compared is refused. A function for `signal` is refused, because almost nothing is allowed in there.

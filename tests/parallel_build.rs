@@ -849,6 +849,26 @@ fn main() {
     }
 }
 
+/// The same program as in `bytes_run.txt`, but with so many functions that it is built in parts.
+#[test]
+fn numbers_in_bytes_in_a_large_program() {
+    let dir = TempDir::new("numbers_in_bytes");
+    let programs = include_str!("programs/bytes_run.txt");
+    let (_, program) = programs.split_once("=== numbers_in_bytes\n").expect("the program");
+    let program = program.split("\n=== ").next().unwrap_or_default();
+    let (program, wanted): (Vec<&str>, Vec<&str>) = program.lines().partition(|line| !line.starts_with("//> "));
+    let many: String = (0..80).map(|i| format!("fn pad_{i}(x: int) -> int {{ return x + {i} }}\n")).collect();
+    let path = dir.path().join("numbers.kr");
+    fs::write(&path, format!("{}\n\n{many}", program.join("\n"))).expect("write numbers.kr");
+    for flag in ["--debug", "--release"] {
+        let bin = dir.path().join(format!("numbers_{}", flag.trim_start_matches('-')));
+        build_with_args(&dir.tmp_dir(), &path, &bin, &[flag]);
+        let printed = run_bin(&bin, &[]);
+        let wanted: Vec<&str> = wanted.iter().map(|line| &line[4..]).collect();
+        assert_eq!(printed.lines().collect::<Vec<_>>(), wanted, "{flag}");
+    }
+}
+
 /// The same program as in `debug_run.txt`, but with so many functions that it is built in parts.
 #[test]
 fn a_type_with_its_own_string_in_a_large_program() {

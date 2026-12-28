@@ -1,0 +1,109 @@
+// Does what `calls.txt` says and prints the results. `run_calls.py` works out the right answers in Python, and puts
+// this file into the folder `http`, because it needs names that programs don't see.
+// Texts and bytes are in hexadecimal digits, so they can have anything in them.
+import "std/encoding"
+import "std/fs"
+
+pub fn try_calls() fails str {
+    let text = try fs.read_file("calls.txt")
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let words = line.split(" ")
+        when words[0] {
+            "answer" { show_answer(&words) }
+            "address" {
+                let shown = show_address(&words) else err {
+                    print(f"wrong {err}")
+                    continue
+                }
+                print(shown)
+            }
+            _ { print(encoding.encode_hex(to_text_always(&bytes_of(words[1])).bytes())) }
+        }
+    }
+}
+
+fn bytes_of(word: &str) -> [u8] { return encoding.decode_hex(word) else [] }
+
+fn text_of(word: &str) -> str { return to_text(&bytes_of(word)) else str("") }
+
+fn hex(text: &str) -> str { return encoding.encode_hex(text.bytes()) }
+
+/// `answer HEAD SWITCH MOST ENDS STRAIGHT PIECE...`
+fn show_answer(words: &[&str]) {
+    let most = (words[3].parse_int() else 0) as usize
+    let mut reader = AnswerReader.new(words[1] == "1", words[2] == "1", most)
+    for i in 6..words.len() {
+        let mut piece = bytes_of(words[i])
+        // Like a call, which reads a large body without a second copy.
+        let straight = reader.straight()
+        if words[5] == "1" && straight > 0 {
+            let size = straight < piece.len() ? straight : piece.len()
+            reader.body.extend(piece[0..size])
+            reader.add_body(size)
+            piece = piece[size..piece.len()].copy()
+        }
+        reader.input.append(piece)
+        let is_done = reader.read() else err {
+            print(wrong_answer(&err))
+            return
+        }
+        if is_done {
+            print(whole_answer(&reader))
+            return
+        }
+    }
+    if words[4] == "1" {
+        reader.end() else err {
+            print(f"{wrong_answer(&err)} {reader.has_started()}")
+            return
+        }
+        print(whole_answer(&reader))
+        return
+    }
+    print(f"more {reader.has_started()}")
+}
+
+fn wrong_answer(error: &BadAnswer) -> str {
+    return when error {
+        Broken(reason) { f"broken {reason}" }
+        TooLarge { str("too large") }
+    }
+}
+
+fn whole_answer(reader: &AnswerReader) -> str {
+    let body = encoding.encode_hex(&reader.body)
+    let rest = encoding.encode_hex(&reader.input)
+    let mut out = f"done {reader.status} {reader.can_stay} {body}, {rest}"
+    for header in reader.headers.list() {
+        out.push_str(&f" {hex(&header.name)}={hex(&header.value)}")
+    }
+    return out
+}
+
+/// `address ADDRESS`, and then any of `part TEXT`, `query NAME VALUE` and `follow LOCATION`.
+fn show_address(words: &[&str]) -> str fails str {
+    let mut address = try Address.parse(&text_of(words[1]), false)
+    let mut i = 2usize
+    while i < words.len() {
+        let text = text_of(words[i + 1])
+        when words[i] {
+            "part" { try address.add_part(&text) }
+            "query" {
+                address.add_query(&text, &text_of(words[i + 2]))
+                i += 1
+            }
+            _ {
+                let next = try address.follow(&text)
+                if next.is_same_server(&address) != (next.place() == address.place()) &&
+                    next.is_https == address.is_https
+                {
+                    print("wrong about the server")
+                }
+                address = next
+            }
+        }
+        i += 2
+    }
+    return f"{address.host} {address.port} {address.full()}"
+}
