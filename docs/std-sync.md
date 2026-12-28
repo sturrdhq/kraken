@@ -116,6 +116,33 @@ fn main() {
 
 The value is locked while the closure runs. It can use, change and [give away](ref-closures.md#in-a-lock) what is around it.
 
+If the closure can fail, so can the call:
+
+```kraken
+import "std/sync"
+
+fn take(left: &mut int) -> int fails str {
+    if *left == 0 { fail "none left" }
+    *left -= 1
+    return *left
+}
+
+fn main() {
+    let seats = sync.mutex(1)
+    for _ in 0..2 {
+        let left = seats.with_lock(|n| try take(n)) else err {
+            print("error:", err)
+            continue
+        }
+        print(left, "left")
+    }
+}
+//> 0 left
+//> error: none left
+```
+
+An error frees the lock too. What the closure has changed before the error stays changed.
+
 ## share
 
 `share()` gives another handle for the same thing, so that another task can use it too. Nothing is copied. These have it:
