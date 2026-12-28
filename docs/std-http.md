@@ -671,8 +671,10 @@ fn echo(conn: Connection) {
 }
 ```
 
-A task that waits needs 12 to 21 KB. For many connections that are silent most of the time, use `park_with`, which
-needs less than 1 KB for each. The connection closes when its last handle goes out of scope.
+A task that waits needs about 12 KB, and more if its functions keep much on the stack. For many connections that are
+silent most of the time, use `park_with`, which needs less than 1 KB for each. The connection closes when its last
+handle goes out of scope. One from the server does that in two steps, so that the other side still gets all that was
+written, see `Response.take_over`.
 
 ### Connection.new
 
@@ -800,7 +802,8 @@ fn close_now(&mut self, timeout_ms: int)
 ```
 
 Gives back this handle now. If it is the last one, this closes the connection, and waits up to `timeout_ms` until
-the other side has got everything.
+the other side has got everything. For a connection from the server, it doesn't have to wait, because the server
+does that without a task.
 
 ### Connection.park
 
@@ -1464,8 +1467,40 @@ is gone doesn't always say so.
 When the server stops, `wait` returns `Stopped`. What you still do then, such as waiting for the answer to a
 goodbye, has to take less time than `ServerConfig.shutdown_timeout_ms`, or `listen` fails.
 
-While `run` waits, it keeps its task, which needs 12 to 21 KB. For many connections that are silent most of the
-time, use `Connection.park_with`, which needs less than 1 KB for each.
+When the last handle is gone, the server says that no more comes, and closes the connection when the visitor has
+left, at the latest after a second. So they get all that was written, also if they have sent something that nobody
+has read.
+
+While `run` waits, it keeps its task, which needs about 12 KB, and more if its functions keep much on the stack. For
+many connections that are silent most of the time, use `Connection.park_with`, which needs less than 1 KB for each.
+
+### Response.stream
+
+```api
+fn stream(kind: &str, run: fn(Connection)) -> Response
+```
+
+Sends an answer bit by bit, such as news for a browser that come when they happen. The visitor gets the start of
+the response at once, and `run` writes the rest. The answer ends when `run` returns.
+
+```api
+fn ticks(_request: &Request) -> Response { return Response.stream("text/event-stream", tick) }
+
+fn tick(conn: Connection) {
+    let mut conn = conn
+    // `Ready` would mean that the visitor has left, because they have nothing more to say.
+    while conn.wait(1000) == WakeReason.TimedOut {
+        conn.write_str("data: tick\n\n", 5000) else _ { return }
+    }
+}
+```
+
+Nobody knows before how long the answer is. So a visitor can't see whether it was complete or the connection broke.
+Say it at the end of the content if that matters.
+
+Limits, panics, memory, the end of the connection and the end of the server are the same as for `take_over`, and
+these connections have a place in `ServerConfig.max_taken_connections` too. For a HEAD request, the visitor only
+gets the start. What is in `body` of this response is never sent.
 
 ### Response.set_cookie
 
@@ -1584,7 +1619,7 @@ The times are in milliseconds, and one day at most.
 | `max_waiting_bytes: usize` | How many bytes can wait in the whole server: the parts of requests that have arrived, and responses whose visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress for at least 2 seconds. It begins with the size that needs the most memory together, for example many large responses, and there with the longest time without progress. Less than 64 KB isn't progress. If nobody is that silent, a new request becomes a 503, and so does a new response of more than 64 KB. A smaller one that has to wait ends in the middle then. The system reports only in steps of up to 1 to 2 MB what somebody has read, so a very slow visitor can look silent too. What `Response.shared_file` sends doesn't count, because it is in memory only once. |
 | `shutdown_timeout_ms: int` | How much time the visitors who are being served still have when the server has to stop. It is always at least 100 ms. |
 | `max_requests_per_conn: int` | How many requests can come over one connection. 0 is for any number. |
-| `max_taken_connections: int` | How many connections can be taken over at once, see `Response.take_over`. The next visitor who wants that gets a 503. 0 is for none. The ones that wait without a task count too. Each one with a task also counts for the limit of tasks, which is 16384 on many Linux computers. If they took all of them, nobody would get a normal page. |
+| `max_taken_connections: int` | How many connections can be taken over at once, see `Response.take_over` and `stream`. The next visitor gets a 503, and that connection ends. 0 is for none. The ones that wait without a task count too. Each one with a task also counts for the limit of tasks, which is 16384 on many Linux computers. If they took all of them, nobody would get a normal page. |
 | `handle_signals: bool` | Whether the server stops cleanly after Ctrl+C, and when the system asks the program to end. |
 | `add_date_header: bool` | Whether each response gets the header `Date`, if it doesn't have it yet. |
 

@@ -634,6 +634,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Response.redirect`](std-http.md#responseredirect) | `std/http` · Sends the browser to another address. |
 | [`Response.set_cookie`](std-http.md#responseset_cookie) | `std/http` · Gives a cookie to the browser. |
 | [`Response.shared_file`](std-http.md#responseshared_file) | `std/http` · Like `file`, but all responses use the same bytes, and `file` needs a copy for each. |
+| [`Response.stream`](std-http.md#responsestream) | `std/http` · Sends an answer bit by bit, such as news for a browser that come when they happen. |
 | [`Response.take_over`](std-http.md#responsetake_over) | `std/http` · Leaves HTTP, such as for a WebSocket: the server says that both sides speak `protocol` from now on, and then `run` gets the connection. |
 | [`Response.text`](std-http.md#responsetext) | `std/http` · A response with plain text. |
 | [`Response.to_bytes`](std-http.md#responseto_bytes) | `std/http` · Returns the bytes to send as the answer to `request`. |
