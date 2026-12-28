@@ -73,7 +73,7 @@ fn now_ms() -> int { return clock.monotonic_ns() / 1000000 }
 fn take_kept(place: &Address, trust: &(Trust?)) -> Wire? {
     let pool = the_pool(new_pool)
     while true {
-        let mut picked = pool.with_lock(|all| all.take(place, trust, now_ms()))
+        let mut picked: Picked = pool.with_lock(|all| all.take(place, trust, now_ms()))
         let wire = picked.wire.take() else { return none }
         if wire.is_quiet() { return wire }
     }
@@ -89,7 +89,7 @@ fn keep_open(wire: Wire, place: &Address, trust: &(Trust?), answer: &Headers) {
     here.path = str("")
     here.query = str("")
     let kept = Kept(wire: wire, place: here, trust: own, ends_at: now_ms() + limit_ms)
-    let _old = the_pool(new_pool).with_lock_with(kept, |all, kept| all.add(kept))
+    let _old: Kept? = the_pool(new_pool).with_lock_with(kept, |all, kept| all.add(kept))
 }
 
 /// How long the server keeps the connection. Some say it, such as `Keep-Alive: timeout=5`.

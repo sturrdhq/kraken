@@ -10905,8 +10905,9 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         if is_tls && (!self.has_tls || !self.asks_system && crashes::ASK_SYSTEM.contains(&template)) {
             // Nothing calls it, see `crashes::tls_that_runs`. If that is ever wrong, the program must not go on with a value
             // that means nothing.
+            let unused: String = f.params.iter().map(|param| format!("(void)v{}; ", param.0)).collect();
             let body = "kr_fatal(\"std/tls was left out of this program, which is a mistake in Kraken\");";
-            writeln!(self.out, "{} {{ {body} }}\n", self.fn_sig_string(f)).unwrap();
+            writeln!(self.out, "{} {{ {unused}{body} }}\n", self.fn_sig_string(f)).unwrap();
             return true;
         }
         if let Some(call) = in_text_h(template) {
