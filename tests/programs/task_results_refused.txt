@@ -78,7 +78,7 @@ fn main() {
     print(t.wait())
 }
 //> unhandled error from `wait`
-//> handle the error with `else err { ... }`
+//> say what happens if it fails:
 
 === error_of_wait_each_not_handled
 import "std/sync"

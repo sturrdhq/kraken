@@ -168,7 +168,7 @@ impl Shape for Sq {
 }
 
 fn main() {}
-//> main.kr:8:21 cannot call `.up()` through a read-only `&` borrow
+//> main.kr:8:21 cannot change what `self` points at with `.up()`, because `self` is a `&`
 
 === code_makes_a_self
 --- main.kr

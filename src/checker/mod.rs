@@ -24,6 +24,7 @@ mod consts;
 mod decls;
 mod exprs;
 mod generics;
+mod hashable;
 mod json;
 mod json_fields;
 mod json_own;
@@ -31,6 +32,7 @@ mod lending;
 mod library;
 mod limits;
 mod lists;
+mod fitting;
 mod map_keys;
 mod nothing;
 mod own_names;
@@ -50,6 +52,9 @@ pub(crate) mod tests;
 
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
+pub(crate) use fitting::TO_CALLER;
+pub(crate) use json::type_in_impl;
+pub(crate) use wording::WITHOUT_MUT;
 use lending::{Origin, TakenFrom};
 use map_keys::{check_map_keys, value_to_show, wrong_map_key};
 use exprs::After;
@@ -64,12 +69,13 @@ use quoted::{Values, becomes_str, known_so_far, quoted_fits, value_of};
 use temporary::CHANGED_TEMPORARY;
 pub(crate) use quoted::has_only_quoted;
 pub(crate) use traits::is_name_of;
+pub(crate) use unused_lines::without_semicolon;
 pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
-    BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_compare, how_to_fit,
-    in_module_of, is_built_in_member, letter_too_large, listed, or_in_docs, or_similar, short,
-    takes_no_self, takes_self,
+    BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OPEN_NONE, OptionalUse, Wanted, count, extra_ref, how_to_fit,
+    in_module_of, is_built_in_member, letter_too_large, letters_or_parts, listed, or_in_docs, or_similar, short,
+    takes_no_self, takes_self, wrong_arguments,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
@@ -703,6 +709,44 @@ impl VarInfo {
     }
 }
 
+/// A variable in a copy of all variables. The copies share it for as long as nothing changes it in one of them: each branch
+/// and each round of a loop needs some, and in a large function only a few variables change there.
+#[derive(Debug, Clone)]
+struct SharedVar(Rc<VarInfo>);
+
+impl SharedVar {
+    fn new(var: VarInfo) -> Self {
+        Self(Rc::new(var))
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// True if nothing has to be done to merge it with `other`, because both are the same. Two entries of one pointer
+    /// become one when they are merged.
+    fn stays_as(&self, other: &Self) -> bool {
+        let is_single = |list: &[BorrowEntry]| {
+            list.iter().enumerate().all(|(i, b)| !list[..i].iter().any(|before| same_borrow_entry(before, b)))
+        };
+        self.is_same(other) && is_single(&self.holds_borrows) && self.stored.places.iter().all(|(_, entries)| is_single(entries))
+    }
+}
+
+impl std::ops::Deref for SharedVar {
+    type Target = VarInfo;
+
+    fn deref(&self) -> &VarInfo {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedVar {
+    fn deref_mut(&mut self) -> &mut VarInfo {
+        Rc::make_mut(&mut self.0)
+    }
+}
+
 /// A new value that closes itself, while nothing keeps it. It closes at the end of the statement, so
 /// what it borrows stays locked until then.
 #[derive(Debug, Clone)]
@@ -828,8 +872,8 @@ struct Held {
 
 #[derive(Debug, Default)]
 struct LoopFrame {
-    break_states: Vec<Vec<VarInfo>>,
-    continue_states: Vec<Vec<VarInfo>>,
+    break_states: Vec<Vec<SharedVar>>,
+    continue_states: Vec<Vec<SharedVar>>,
     /// The first variable that belongs to one round of the loop.
     first_var: VarId,
     /// The first new value that belongs to it, and the first argument (see `waiting`).
@@ -863,7 +907,7 @@ struct FnChecker<'a> {
     /// The same without its type and the types in brackets: `add` for `Stack[i64].add`.
     short_name: String,
     /// The signature being checked. Missing only when its declaration was already rejected.
-    sig: Option<FnSig>,
+    sig: Option<Rc<FnSig>>,
     return_type: Type,
     error_type: Option<Type>,
     diagnostics: Vec<Diagnostic>,
@@ -873,9 +917,23 @@ struct FnChecker<'a> {
     reported_len: usize,
 
     /// Append-only table of all variables declared in this function, indexed by `VarId`.
-    vars: Vec<VarInfo>,
+    vars: Vec<SharedVar>,
     /// The value in every `let` so far, by the place of the variable's name.
     first_values: HashMap<Span, &'a Expr>,
+    /// The names of the variables that were made with a type, as in `let n: int = 1`.
+    with_type: HashSet<Span>,
+    /// The names of the variables that were compared with `none`, as in `if n != none`.
+    asked_for_none: HashSet<Span>,
+    /// The value in the last `if let` or in front of the last `else`.
+    unwraps: Option<Span>,
+    /// The longest calculation such as `a + b + c` that the checker is in.
+    sum: Option<&'a Expr>,
+    /// The type of the statement that was checked last, if it was an expression.
+    last_type: Type,
+    /// Each block that gets to its end in a function with a result, and the type of its last line.
+    open_ends: HashMap<Span, Type>,
+    /// Each `*x` that is given to a generic function with a `&T` there. Nothing says which type `T` is while it is checked.
+    stars_for_reads: HashSet<Span>,
     /// What the variables of loops, `if let` and `when` come from, by the place of the name.
     taken_from: HashMap<Span, TakenFrom<'a>>,
     /// What a result could borrow from if its function had a `from`, by the place of the call.
@@ -920,8 +978,9 @@ struct FnChecker<'a> {
     statement: Option<Span>,
     /// Where in its block the statement stands that is checked now.
     line: unused_lines::Line,
-    /// True if an error has said already to write `return` in front of a last line of the function.
-    said_return: bool,
+    /// Lines that are only a value that the function could give back. They are reported only if the function can't get
+    /// to its end, because otherwise the error that a `return` is missing says it better.
+    kept_values: Vec<Diagnostic>,
     /// The last line of an `else` block that has to give a value. If it ends with `;`, the block has an error of its own.
     else_value_end: Option<Span>,
     /// What is closing right now, for error messages.
@@ -958,7 +1017,7 @@ struct FnChecker<'a> {
     /// Where the `*f` of a `&*f` or `&mut *f` is that is being checked, and whether it is a `&mut`.
     lends_closure: Option<(bool, Span)>,
     /// The state each loop settled on when it was last checked, by where its body starts.
-    settled_loops: HashMap<usize, Vec<VarInfo>>,
+    settled_loops: HashMap<usize, Vec<SharedVar>>,
 
     templates: &'a Templates<'a>,
     /// What each type parameter stands for in this version.
@@ -1021,7 +1080,7 @@ impl<'a> FnChecker<'a> {
             answers: answers::TypeAnswers::default(),
             fn_name: decl.key(),
             short_name: decl.name.name.split('[').next().unwrap_or_default().to_string(),
-            sig: registry.functions.get(&decl.key()).cloned(),
+            sig: registry.functions.get(&decl.key()).cloned().map(Rc::new),
             return_type,
             error_type,
             diagnostics: Vec::new(),
@@ -1029,6 +1088,13 @@ impl<'a> FnChecker<'a> {
             reported_len: 0,
             vars: Vec::new(),
             first_values: HashMap::new(),
+            with_type: HashSet::new(),
+            asked_for_none: HashSet::new(),
+            unwraps: None,
+            sum: None,
+            last_type: Type::Void,
+            open_ends: HashMap::new(),
+            stars_for_reads: HashSet::new(),
             taken_from: HashMap::new(),
             choices: HashMap::new(),
             scopes: vec![HashMap::new()],
@@ -1050,7 +1116,7 @@ impl<'a> FnChecker<'a> {
             call_before_else: None,
             statement: None,
             line: unused_lines::Line::First,
-            said_return: false,
+            kept_values: Vec::new(),
             else_value_end: None,
             closing_now: None,
             remaining_scopes: Vec::new(),
@@ -1100,7 +1166,7 @@ impl<'a> FnChecker<'a> {
                 // It is closed already: only its fields still go away.
                 closers.remove(name);
             }
-            checker.vars.push(VarInfo {
+            checker.vars.push(SharedVar::new(VarInfo {
                 name: p.name.name.clone(),
                 closing: registry.closing(&ty, &closers),
                 gone: false,
@@ -1116,21 +1182,21 @@ impl<'a> FnChecker<'a> {
                 holds_borrows,
                 stored: Stored::default(),
                 shadowed: false,
-            });
+            }));
             checker.scopes[0].insert(p.name.name.clone(), id);
         }
         for id in 0..decl.params.len() {
-            let mut stand_in = checker.vars[id].clone();
+            let mut stand_in = VarInfo::clone(&checker.vars[id]);
             stand_in.declared_depth = 0;
             stand_in.closing = Closing::Nothing;
             stand_in.holds_borrows = Vec::new();
-            checker.vars.push(stand_in);
+            checker.vars.push(SharedVar::new(stand_in));
         }
 
         checker.caller_var = checker.vars.len();
-        checker.vars.push(VarInfo::hidden("the caller's data"));
+        checker.vars.push(SharedVar::new(VarInfo::hidden("the caller's data")));
         checker.new_values = checker.vars.len();
-        checker.vars.push(VarInfo::hidden("a new value"));
+        checker.vars.push(SharedVar::new(VarInfo::hidden("a new value")));
 
         checker
     }
@@ -1145,7 +1211,9 @@ impl<'a> FnChecker<'a> {
         match self.same_error(&diagnostic.message, diagnostic.span) {
             None => self.diagnostics.push(diagnostic),
             // Two checks can find one mistake, and only one of them can know what to do about it.
-            Some(i) if self.diagnostics[i].help.is_none() => self.diagnostics[i].help = diagnostic.help,
+            Some(i) if self.diagnostics[i].help.is_none() => {
+                (self.diagnostics[i].help, self.diagnostics[i].change) = (diagnostic.help, diagnostic.change);
+            }
             Some(_) => {}
         }
     }
@@ -1231,7 +1299,7 @@ impl<'a> FnChecker<'a> {
             self.vars[old_id].shadowed = true;
         }
         let id = self.vars.len();
-        self.vars.push(VarInfo {
+        self.vars.push(SharedVar::new(VarInfo {
             name: name.clone(),
             closing: self.registry.closing_of(&ty),
             gone: false,
@@ -1247,7 +1315,7 @@ impl<'a> FnChecker<'a> {
             holds_borrows,
             stored: Stored::default(),
             shadowed: false,
-        });
+        }));
         self.scopes.last_mut().unwrap().insert(name, id);
         id
     }
@@ -1312,7 +1380,7 @@ struct Moved {
 
 /// What a call can store in data of the types `holders`. `came_in` is the type that the pointer to that data had.
 struct Storable {
-    holders: Vec<Type>,
+    holders: Rc<[Type]>,
     came_in: Option<Rc<Type>>,
     moved: Rc<[Moved]>,
 }
@@ -1330,16 +1398,6 @@ struct Source<'s> {
 }
 
 impl<'s> Source<'s> {
-    fn new(registry: &TypeRegistry, sig: &'s FnSig, what: Gives, source: &'s FromSource, info: &'s ExprInfo) -> Self {
-        Self {
-            param_ty: &sig.params[source.param].1,
-            path: &source.fields,
-            info,
-            is_taken: registry.is_taken_out(sig, what, source),
-            reach: OnceCell::new(),
-        }
-    }
-
     /// The data in the variable `id` changed. So if the argument leads there, what is behind it has to be
     /// worked out again.
     fn forget(&mut self, id: VarId) {
@@ -1377,7 +1435,7 @@ struct ErrMeta {
 
 /// Leaves only the first `len` of `vars`, a list of all variables or a copy of one, because the others are gone. No entry
 /// can name one of those any more: the next variables get the same ids. Whatever shortens such a list goes through here.
-fn cut_vars(vars: &mut Vec<VarInfo>, len: usize) {
+fn cut_vars(vars: &mut Vec<SharedVar>, len: usize) {
     if vars.len() > len {
         vars.truncate(len);
         leave_out_from(vars, len);
@@ -1385,29 +1443,37 @@ fn cut_vars(vars: &mut Vec<VarInfo>, len: usize) {
 }
 
 /// Leaves out what the variables hold of those from `first` on, which are gone. See `ExprInfo::leave_block`.
-fn leave_out_from(vars: &mut [VarInfo], first: VarId) {
+fn leave_out_from(vars: &mut [SharedVar], first: VarId) {
     for var in vars {
-        var.holds_borrows.retain(|b| b.target < first);
-        var.stored.keep_below(first);
+        // Most variables hold none of them, and stay shared with the other copies.
+        let is_gone = |b: &BorrowEntry| b.target >= first;
+        let has_empty = var.stored.places.iter().any(|(_, entries)| entries.is_empty());
+        if has_empty || var.holds_borrows.iter().chain(var.stored.entries()).any(is_gone) {
+            var.holds_borrows.retain(|b| b.target < first);
+            var.stored.keep_below(first);
+        }
     }
 }
 
 /// Whether the variable of `b` is in `vars`, and not gone.
-fn is_there(vars: &[VarInfo], b: &BorrowEntry) -> bool {
+fn is_there(vars: &[SharedVar], b: &BorrowEntry) -> bool {
     vars.get(b.target).is_some_and(|var| !var.gone)
 }
 
 /// The same for everything that `vars` hold.
-fn all_are_there(vars: &[VarInfo]) -> bool {
+fn all_are_there(vars: &[SharedVar]) -> bool {
     let live = || vars.iter().filter(|var| !var.gone);
     let stored = live().flat_map(|var| &var.stored.places).flat_map(|(_, entries)| entries);
     live().flat_map(|var| &var.holds_borrows).chain(stored).all(|b| is_there(vars, b))
 }
 
-fn merge_into_var_state(dst: &mut [VarInfo], src: &[VarInfo]) {
+fn merge_into_var_state(dst: &mut [SharedVar], src: &[SharedVar]) {
     debug_assert!(all_are_there(src), "a copy of the variables names one that isn't there any more");
     let n = dst.len().min(src.len());
     for i in 0..n {
+        if dst[i].stays_as(&src[i]) {
+            continue;
+        }
         merge_moves(&mut dst[i], &src[i]);
         dst[i].value_depth = dst[i].value_depth.max(src[i].value_depth);
         dst[i].write_depth = dst[i].write_depth.min(src[i].write_depth);
@@ -1419,9 +1485,9 @@ fn merge_into_var_state(dst: &mut [VarInfo], src: &[VarInfo]) {
     }
 }
 
-fn var_states_equiv(a: &[VarInfo], b: &[VarInfo]) -> bool {
+fn var_states_equiv(a: &[SharedVar], b: &[SharedVar]) -> bool {
     let n = a.len().min(b.len());
-    for i in 0..n {
+    for i in (0..n).filter(|&i| !a[i].is_same(&b[i])) {
         if a[i].move_state != b[i].move_state
             || a[i].moved_parts.len() != b[i].moved_parts.len()
             || !b[i].moved_parts.iter().all(|part| a[i].moved_parts.contains(part))

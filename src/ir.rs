@@ -5584,11 +5584,11 @@ impl<'a> FnLowerer<'a> {
             key_ty: kt.clone(),
             val_ty: vt.clone(),
         });
+        // Adding an entry can crash in a `key`. Then the map and the entries that aren't in it yet still have to be closed.
+        self.register_temp(dst);
         for (ki, vi) in lowered {
             let kc = self.coerce_if_needed(ki, &kt);
             let vc = self.coerce_if_needed(vi, &vt);
-            self.consume_temp(kc);
-            self.consume_temp(vc);
             self.emit(IrInst::MapSet {
                 map: IrPlace::Local(dst),
                 auto_deref: false,
@@ -5597,8 +5597,9 @@ impl<'a> FnLowerer<'a> {
                 key_ty: kt.clone(),
                 val_ty: vt.clone(),
             });
+            self.consume_temp(kc);
+            self.consume_temp(vc);
         }
-        self.register_temp(dst);
         Some(dst)
     }
 
@@ -8980,7 +8981,7 @@ impl<'a> FnLowerer<'a> {
             self.emit(IrInst::AddrOf { dst: k, place, mutable: false });
             Some(k)
         } else {
-            let k = self.lower_expr(expr, Some(k_ty))?;
+            let k = self.lower_expr(expr, Some(&item_expected(expr, k_ty)))?;
             if k_ty.is_made_of_keys() && matches!(&self.locals[k].ty, Type::Ref { inner, .. } if **inner == *k_ty) {
                 return Some(k);
             }
@@ -8989,12 +8990,15 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Lowers the key of `m.get_or_insert(key, value)`. A `str` that nothing else owns, like in
-    /// `m.get_or_insert(f"{a} {b}", 0)`, stays a `str`, so a new key doesn't have to be copied. Any other one is a
-    /// `&str`.
+    /// `m.get_or_insert(f"{a} {b}", 0)`, or that nothing reads after this, stays a `str`, so a new key doesn't have to be
+    /// copied. Any other one is a `&str`.
     fn lower_key_to_insert(&mut self, expr: &Expr, k_ty: &Type) -> Option<LocalId> {
         if *k_ty != Type::Str {
             let key = self.lower_expr_move(expr, Some(k_ty))?;
             return Some(self.coerce_if_needed(key, k_ty));
+        }
+        if self.registry.last_texts.get(&self.key).is_some_and(|last| last.contains(&expr.span)) {
+            return self.lower_expr_move(expr, Some(k_ty));
         }
         let key = self.lower_expr(expr, None)?;
         if self.locals[key].ty != Type::Str {
@@ -11809,7 +11813,7 @@ fn main() {{
         let src = "fn main() { let n = 1; let x = n > 1 ? none : [] }";
         let program = parser::parse(&lexer::lex(src).expect("lex ok")).expect("parse ok");
         let errors = checker::check(&program).expect_err("no type for the items");
-        assert!(errors[0].message.starts_with("cannot infer element type of `[]`"), "{errors:?}");
+        assert!(errors[0].message.starts_with("nothing says what this `[]` will hold"), "{errors:?}");
     }
 
     #[test]

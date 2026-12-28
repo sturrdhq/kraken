@@ -71,10 +71,25 @@ fn main() { print(sign(0)) }
 ```
 
 ```text
-error: `sign` does not return a value on every path
+error: `sign` can finish without returning a value
+  = help: add a `return` with a value of type `int` after the `if`
 ```
 
-The last line of a function isn't its result by itself. It always needs the word `return`.
+**A function never gives back its last line by itself.** Without the word `return`, that is an error:
+
+```kraken error
+fn next(n: int) -> int { n + 1 }
+
+fn main() { print(next(1)) }
+```
+
+```text
+error: `next` can finish without returning a value
+  = help: a function only gives back a value with `return`, so write it before the value:
+              fn next(n: int) -> int { return n + 1 }
+```
+
+Only a [closure](ref-closures.md), and a block that gives a value, such as in an [`if`](ref-if.md), end with their value.
 
 A result that isn't used is no error. For a function that can [fail](ref-errors.md), the error has to be handled.
 

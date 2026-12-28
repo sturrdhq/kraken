@@ -305,11 +305,14 @@ def program(c, kind, i):
     def around(parts, stop, place):
         """The change of `place` with `parts` around it, and `stop` behind it."""
         text, value = change(place); text += stop; leaves = False
+        # After a `break` or a `return` that always comes, the 3 of a block would be a line that does nothing.
+        gone = stop in ('; break', '; return')
         for a in parts:
             # The compiler refuses a `continue` for an outer loop in the condition of a `while`.
             if a == 'while condition' and leaves: continue
             if re.search(r'\bC\b', AROUND[a]): leaves = not re.search(r'\b(for|while)\b', AROUND[a]) and (leaves or 'continue' in AROUND[a])
-            new = AROUND[a].replace('R', read); new = re.sub(r'\bI\b', lambda _: value, new); text = re.sub(r'\bC\b', lambda _: text, new); value = f'{{ {text}; 1 }}'
+            form = 'let _b: int = { C }' if a == 'block' and gone else AROUND[a]; gone = gone and a == 'block'
+            new = form.replace('R', read); new = re.sub(r'\bI\b', lambda _: value, new); text = re.sub(r'\bC\b', lambda _: text, new); value = f'{{ {text}; 1 }}'
         return text
     e = fill(source, here)
     for w in c['wraps']: e = re.sub(r'\bE\b', lambda _: e, WRAPS[w])

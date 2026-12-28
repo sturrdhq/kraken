@@ -1,4 +1,4 @@
-//! What `std/crypto` and `std/hash` do with a secret must not take another time for another secret, or read another place
+//! What `std/crypto`, `std/hash` and `std/encoding` do with a secret must not take another time for another secret, or read another place
 //! in memory. Clang can undo that: it sees what a mask means and makes a jump out of it. So this looks at the programs that
 //! `kraken build` makes, with valgrind: for memcheck, the secret is memory that was never written, and it reports each jump
 //! and each address that depends on it. Callgrind counts the instructions, which have to be the same for every secret.
@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 const START: &str = r#"import "std/crypto"
+import "std/encoding"
 import "std/hash"
 import "std/os"
 
@@ -101,6 +102,20 @@ const CASES: &[Case] = &[
     case("hash_eq", 1, "let mut other = *key
     other[place] ^= 1
     if hash.constant_time_eq(key[..], &other) { print(\"different bytes were the same\") }"),
+    case("encode_hex", 0, "let text = encoding.encode_hex(key[..])\n    mark_public(text.bytes(), 64)"),
+    case("encode_base64", 0, "let text = encoding.encode_base64(key[..])\n    mark_public(text.bytes(), 44)"),
+    case("encode_base64_url", 0, "let text = encoding.encode_base64_url(key[..])\n    mark_public(text.bytes(), 43)"),
+    case("decode_hex", 1, "let text = encoding.encode_hex(key[..])
+    let bytes = encoding.decode_hex(&text) else { print(\"right hex was wrong\"); return }
+    mark_public(&bytes, 32)"),
+    // The last two letters can be = signs, and those say how long the bytes are. So everybody may know them.
+    case("decode_base64", 1, "let text = encoding.encode_base64(key[..])
+    mark_public(text.bytes()[42..], 2)
+    let bytes = encoding.decode_base64(&text) else { print(\"right base64 was wrong\"); return }
+    mark_public(&bytes, 32)"),
+    case("decode_base64_url", 1, "let text = encoding.encode_base64_url(key[..])
+    let bytes = encoding.decode_base64_url(&text) else { print(\"right base64 was wrong\"); return }
+    mark_public(&bytes, 32)"),
 ];
 
 /// All cases as one program in several C files, or one case as a program in one file.

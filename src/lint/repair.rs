@@ -5,10 +5,12 @@ use super::Fix;
 use crate::analysis::{Analysis, Kind, Len, Symbol, SymbolId, Ty, methods_on};
 use crate::ast::{
     BinaryOp, Block, CallArg, ElseBranch, Expr, ExprKind, FnDecl, Import, ImportKind,
-    Item, Node, Program, StmtKind, TypeKind, UnaryOp, in_block, in_expr,
+    Item, Node, Program, StmtKind, TypeExpr, TypeKind, UnaryOp, in_block, in_expr,
 };
+use crate::names::without_modules;
 use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
+use crate::types::HASHABLE;
 
 /// An error can have several answers, such as `try` and `else`. The best one is the first.
 pub struct Repair<'a> {
@@ -83,6 +85,12 @@ impl<'a> Repair<'a> {
     fn function_at(&self, at: Span) -> Option<&'a FnDecl> {
         let mut functions = self.program.items.iter().flat_map(Item::written_functions);
         functions.find(|f| has(f.span, at))
+    }
+
+    /// True for the `key` in an `impl Hashable`. A map only calls it with a `&`, and it can't fail.
+    fn is_key(&self, function: &FnDecl) -> bool {
+        let is_around = |item: &Item| matches!(item, Item::Impl(i) if has(i.span, function.span) && names_trait(&i.of_trait, HASHABLE));
+        self.program.items.iter().any(is_around)
     }
 
     fn token_after(&self, pos: usize) -> Option<&'a Token> {
@@ -323,7 +331,7 @@ impl<'a> Repair<'a> {
         let can_pass_on = error
             .help
             .as_deref()
-            .is_some_and(|help| help.starts_with("use `try "));
+            .is_some_and(|help| help.starts_with("use `try ") || help.contains(crate::checker::TO_CALLER));
         call.map_or(Vec::new(), |_| self.handle(error.span, can_pass_on))
     }
 
@@ -358,10 +366,9 @@ impl<'a> Repair<'a> {
             return vec![first, self.else_block(at, at, "fail err")];
         }
         let mut fixes = Vec::new();
-        if let Some(function) = self.function_at(at) {
-            fixes.push(self.else_block(at, at, &self.way_out(function)));
-        } else if self.is_in_test(at) {
-            fixes.push(self.else_block(at, at, "return"));
+        fixes.extend(self.last_line(at).map(|last| self.else_block(at, at, &last)));
+        if self.is_in_closure(at) {
+            return fixes;
         }
         let error = match self.type_at(at) {
             Some(Ty::Fails(_, error)) => &**error,
@@ -409,9 +416,7 @@ impl<'a> Repair<'a> {
                 edits: vec![edit],
             });
         }
-        let function = self.function_at(inner);
-        if is_try && (function.is_some() || self.is_in_test(inner)) {
-            let last = function.map_or("return".to_string(), |f| self.way_out(f));
+        if is_try && let Some(last) = self.last_line(inner) {
             fixes.push(self.else_block(whole, inner, &last));
         }
         fixes
@@ -494,11 +499,23 @@ impl<'a> Repair<'a> {
         self.program.items.iter().any(is_around)
     }
 
+    fn is_in_closure(&self, at: Span) -> bool {
+        let mut is_there = false;
+        self.each_around(at, &mut |node| {
+            if let Node::Expr(expr) = node
+                && matches!(expr.kind, ExprKind::Closure(_))
+            {
+                is_there |= has(expr.span, at);
+            }
+        });
+        is_there
+    }
+
     /// Where the function around this value says ` fails str`, if it doesn't say so yet. A pointer
     /// also needs a `from`, which only the author can choose.
     fn declare_fails(&self, value: Span, error: &Ty) -> Option<(&'a str, (Span, String))> {
         let function = self.function_at(value).filter(|f| f.error_type.is_none())?;
-        if is_equals(function) || is_next(function) {
+        if is_equals(function) || is_next(function) || self.is_key(function) {
             return None;
         }
         let is_main = function.name.name == "main"
@@ -555,6 +572,20 @@ impl<'a> Repair<'a> {
             safe: false,
             edits,
         }
+    }
+
+    /// The last line of an `else` block for the call at `at`, if there can be one. A `return` in a closure only leaves the
+    /// closure, so the block there gives a value.
+    fn last_line(&self, at: Span) -> Option<String> {
+        if self.is_in_closure(at) {
+            return match self.type_at(at)? {
+                Ty::Fails(ok, _) if **ok == Ty::Void => Some("return".to_string()),
+                Ty::Fails(ok, _) => self.empty_value(ok, 0),
+                _ => None,
+            };
+        }
+        let last = self.function_at(at).map(|function| self.way_out(function));
+        last.or_else(|| self.is_in_test(at).then(|| "return".to_string()))
     }
 
     /// What ends this function early: `return 0`, or `fail 0` if it can fail with another type.
@@ -935,7 +966,7 @@ impl<'a> Repair<'a> {
         let function = self.function_at(at);
         self.is_behind(place, is_itself)?;
         if name == "self" {
-            let function = function.filter(|f| !is_equals(f))?;
+            let function = function.filter(|f| !is_equals(f) && !self.is_key(f))?;
             let mut header = self
                 .tokens
                 .iter()
@@ -1053,6 +1084,11 @@ fn mut_after(amp: &Token) -> Option<(Span, String)> {
     let is_amp = matches!(amp.kind, TokenKind::Amp | TokenKind::AmpAmp);
     let at = amp.span.start + 1;
     is_amp.then(|| (Span::new(at, at), "mut ".to_string()))
+}
+
+/// Whether a file writes this trait of the language here.
+fn names_trait(written: &TypeExpr, of_language: &str) -> bool {
+    matches!(&written.kind, TypeKind::Named(name) if *name == without_modules(of_language))
 }
 
 /// True for the method that `==` calls. It only does that if both sides are a `&`, and it can't fail.
@@ -1468,7 +1504,7 @@ mod tests {
                 _ => Vec::new(),
             })
         };
-        let (repaired, failed) = repair_all(places, " fails ", "Handle the error");
+        let (repaired, failed) = repair_all(places, "unhandled error", "Handle the error");
         assert!(repaired > 15, "{repaired}");
         // An `else` without a name that comes after it is for the `none` then, and the message says so.
         let failed: Vec<String> = failed.into_iter().filter(|text| !text.contains("ambiguous `else`")).collect();
@@ -1511,7 +1547,7 @@ mod tests {
         let is_known = |text: &String| {
             let reasons = [
                 "vs `void`",
-                "does not return a value on every path",
+                "can finish without returning a value",
                 "does not produce a value",
                 "t_as_bool_and_number",
             ];
@@ -1960,6 +1996,10 @@ mod tests {
             let titles: Vec<&String> = answers.iter().map(|(title, _)| title).collect();
             assert_eq!(titles, [HANDLE], "{method}");
         }
+        // The same goes for the `key` that a map calls.
+        let key = "struct A { n: int }\nimpl Hashable for A {\n    fn key(&self) -> int { quiet(); return self.n }\n}\nfn main() {}";
+        let answers_in_key = answers(&format!("{START}{key}"));
+        assert_eq!(answers_in_key.iter().map(|(title, _)| title).collect::<Vec<_>>(), [HANDLE]);
         gives(
             "struct A {\n    n: int\n    fn next(&mut self) -> int { return risky(1) }\n}\nfn main() {}",
             "Add `fails str` to `next` and use `try`",
@@ -2280,6 +2320,7 @@ mod tests {
             "struct A { xs: [int]\n fn eat(self) { grow(&self.xs) } }",
             "struct A { n: int\n fn equals(&self, o: &A) -> bool { self.n = 1; return self.n == o.n } }",
             "struct A { n: int\n fn equals(&self, o: &A) -> bool { o.n = 1; return self.n == o.n } }",
+            "struct A { n: int }\nimpl Hashable for A { fn key(&self) -> int { self.n = 1; return self.n } }",
             "fn f(us: &mut [&User]) { us[0].age = 1 }",
             "fn f(us: &[&User]) { us[0].age = 1 }",
             "struct Q { r: &[[int]] }\nfn f(q: Q) { grow(&q.r[0]) }",

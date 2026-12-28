@@ -37,12 +37,7 @@ impl<'a> FnChecker<'a> {
         let params = op.params(&item);
         if args.len() != params.len() || args.iter().any(|a| a.name.is_some()) {
             let names: Vec<&str> = params.iter().map(|(name, _)| *name).collect();
-            let message = match names.len() {
-                0 => format!("`.{name}()` takes no arguments"),
-                1 => format!("`.{name}({})` expects 1 positional argument", names[0]),
-                n => format!("`.{name}({})` expects {n} positional arguments", names.join(", ")),
-            };
-            let found = Diagnostic::error(message, span).with_code("argument-form");
+            let found = wrong_arguments(&format!(".{name}({})", names.join(", ")), args, span);
             if let (ListOp::RemoveRange, [CallArg { value: Expr { kind: ExprKind::Range { with_last, .. }, .. }, .. }]) = (op, args) {
                 self.report(found.with_help(match with_last {
                     true => "write a comma in place of the `..=`, and a larger end: it isn't removed itself",
@@ -111,8 +106,7 @@ impl<'a> FnChecker<'a> {
         let item = (**item).clone();
         let [CallArg { name: None, value: f, .. }] = args else {
             let (method, params) = (op.name(), if op == ItemsOp::Retain { "|x|" } else { "|a, b|" });
-            let found = Diagnostic::error(format!("`.{method}(f)` expects 1 positional argument"), span)
-                .with_code("argument-form")
+            let found = wrong_arguments(&format!(".{method}(f)"), args, span)
                 .with_help(format!("give it a closure, such as `.{method}({params} ..)`, or the name of a function"));
             self.report(found);
             self.check_args(args);
@@ -157,7 +151,7 @@ impl<'a> FnChecker<'a> {
             self.check_place_not_locked(p, true, "reserve room in", span);
         }
         if args.len() != 1 || args[0].name.is_some() {
-            self.mistake("argument-form", "`.reserve(n)` expects 1 positional argument", span);
+            self.wrong_arguments(".reserve(n)", args, span);
             self.check_args(args);
             return ExprInfo::void();
         }
@@ -185,7 +179,7 @@ impl<'a> FnChecker<'a> {
             self.check_args(args);
             return ExprInfo::void();
         }
-        let keeps_pointers = self.registry.contains_borrow(&item);
+        let keeps_pointers = self.contains_borrow(&item);
         let sig = FnSig::extend(Type::List(Box::new(item)), keeps_pointers);
         self.check_user_fn_call(&sig, Some((object, recv)), args, span)
     }
@@ -201,7 +195,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         if args.len() != 2 || args.iter().any(|arg| arg.name.is_some()) {
-            self.mistake("argument-form", "`.slice(start, end)` expects 2 positional arguments", span);
+            self.wrong_arguments(".slice(start, end)", args, span);
             return ExprInfo::error();
         }
         if let Some(p) = place {
@@ -250,8 +244,7 @@ impl<'a> FnChecker<'a> {
         }
         let result = if op.writes { ExprInfo::void() } else { ExprInfo::primitive(number.clone()) };
         if args.len() != 1 + op.writes as usize || args.iter().any(|a| a.name.is_some()) {
-            let wanted = if op.writes { "(at, number)` expects 2 positional arguments" } else { "(at)` expects 1 positional argument" };
-            self.mistake("argument-form", format!("`.{name}{wanted}"), span);
+            self.wrong_arguments(&format!(".{name}({})", if op.writes { "at, number" } else { "at" }), args, span);
             return result;
         }
         let lock_start = self.lock_object(recv, place, span);
@@ -275,7 +268,7 @@ impl<'a> FnChecker<'a> {
     /// The `ty?` that `.pop()` or `.remove()` takes out of the list or map `object`. It keeps the
     /// pointers it had, but it doesn't point at the list or map.
     pub(super) fn taken_out(&self, object: ExprInfo, place: Option<&PlaceInfo>, ty: Type) -> ExprInfo {
-        let (value_depth, write_depth, borrowed_vars) = if !self.registry.contains_borrow(&ty) {
+        let (value_depth, write_depth, borrowed_vars) = if !self.contains_borrow(&ty) {
             (0, usize::MAX, Vec::new())
         } else if let Some(p) = place.filter(|p| p.through_ref) {
             let (borrows, depth, limit) = self.collect_content_borrows(&p.ref_targets, Some(p), p.place_depth, false);

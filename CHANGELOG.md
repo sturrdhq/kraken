@@ -10,41 +10,59 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Changes that break programs
 
-- Changed: a line that is only a value which nobody uses is an error, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. For a line that starts with an operator, the help shows both lines with the operator at the end of the first one. At the end of a function that gives a value, the help says to write `return`, and in a test, to write `assert`.
+**A line that is only a value which nobody uses is an error**, such as a comparison, a calculation, a closure, a list or a name. Such a line did nothing, and was nearly always a mistake: a long expression whose next line starts with `||`, `-` or `&` ended before that line, and the rest was thrown away without a message. Below, `found` was only `small(77)`, and the second line was a closure that nobody called. A call stays allowed, also with `try`, `else` or `? :` around it, and so does the value that a block gives. For a line that starts with an operator, the help shows both lines with the operator at the end of the first one. In a test, the help says to write `assert`.
 
-  Before:
+Before:
+```kraken old
+fn small(x: int) -> bool { return x < 10 }
 
-  ```kraken old
-  fn small(x: int) -> bool { return x < 10 }
+fn main() {
+    let found = small(77)
+        || 77 == 77
+    print(found)
+}
+```
+Now:
+```kraken
+fn small(x: int) -> bool { return x < 10 }
 
-  fn main() {
-      let found = small(77)
-          || 77 == 77
-      print(found)
-  }
-  ```
+fn main() {
+    let found = small(77) ||
+        77 == 77
+    print(found)
+}
+//> true
+```
 
-  `found` was only `small(77)`, and the second line was a closure that nobody called. Now that line is an error, and the
-  operator goes at the end of the line before:
+### New
 
-  ```kraken
-  fn small(x: int) -> bool { return x < 10 }
-
-  fn main() {
-      let found = small(77) ||
-          77 == 77
-      print(found)
-  }
-  //> true
-  ```
+- **A type can say what counts when it is a key**: with `impl Hashable for User { fn key(&self) -> int { return self.id } }`, two users with the same `id` are the same key of a map or in a `Set`, whatever the other fields are. So a struct with a `float` or a list can be a key too. `key` can give a number, a text, a pointer to a field as in `-> &str`, or a small struct with some of the fields. In generic code, `[T: Hashable]` takes every type that can be a key. `==` stays as it is. A `Set` keeps the value that was there first, and `union` and `intersection` keep the one of the set that they are called on.
+- **A type can say when two of its values are equal**: `impl Equatable for User { fn equals(&self, other: &User) -> bool { return self.id == other.id } }`. `==`, `!=`, `contains` and `index_of` use it, also inside of lists and other structs. In generic code, `[T: Equatable]` takes every type that `==` can compare, and `a.equals(b)` compares two of them. A function `equals` that is written in the type itself works as before.
+- **Messages that say why, and show the line to write**: for a variable without `mut`, a type that doesn't fit, a `return` that is missing, a value that moved, a call that can fail and a value that can be `none`, the message has a reason and your own line with the change made. Words and signs from other languages are known too, such as `var x = 5`, `x++`, `elif`, `for (let i = 0; i < 3; i++)`, `len(xs)` and `text.toUpperCase()`: the message says what they are called in Kraken.
 
 ### Faster
 
+- `counts.get_or_insert(word, 0)` puts the text of `word` into the map without a copy, if nothing reads `word` after that.
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.
+- **Tasks that start other tasks and wait for them are much faster and need less memory.** A task that somebody waits for now goes before the other new ones, so a large tree of tasks no longer has thousands of them open at the same time. With 4 processors of an AMD EPYC, 20 trees of 8,191 tasks each need 235 ms of processor time instead of 1,105 and 3.8 MB instead of 15.4 (Rust with tokio: 92 ms, 4.8 MB). A sort of 3,000,000 numbers that splits its list in two, with a task for each half, needs 335 ms instead of 433 and 210 MB instead of 317 (Rust: 418 ms, 281 MB). 20,000 channels with a receiver that closes early need 113 ms instead of 371 (Rust: 171).
+  - Requests to a server that start two tasks each wait less when it is busy: with 4 processors that are busy 95 % of the time, 99 of 100 are done in 0.6 ms instead of 1.3 to 1.6 (Rust: 0.9).
+  - The order can change if a task starts others and waits for the last one first: that one now begins earlier. In Rust it does too. If a task waits for them in the order in which it started them, they still begin in that order.
+  - One case gets a little slower: 1,000 times 1,000 tiny tasks, with a wait for all of their results each time, need 759 ms instead of 741 (Rust: 579). And after many requests that use much of their stack at once, a server gives a part of the memory back a little later than before.
+- **`kraken check` needs a quarter to a half less time for most larger programs**, and so do the first part of `kraken build` and the errors in the editor. On Linux, the server of the playground takes 160 ms instead of 221, and a program with 15,000 lines 133 ms instead of 214. One with 1,000 `if` in a row takes 34 ms instead of 485. The messages are the same, and the memory differs by less than 1 MB.
+- **`BTreeMap` is faster to read**: on Linux, the lookup of a number takes 6.5 ns instead of 13.6 in a map with 10 keys (Rust: 14.3), and 81 instead of 104 with 300,000 (Rust: 113). There, a range of 10 keys takes 145 ns instead of 259 (Rust: 159), and a loop 2.0 instead of 3.1 for each key (Rust: 2.9).
+- **`Set` is faster in two places**: `Set.of` takes 7 ns for each value instead of 15, for a list of 300,000 numbers on a Mac. And `a.union(&b)` copies the larger one of both and adds the smaller one, whichever comes first: a set with 3,000 numbers and one with 300,000 take 0.14 ms instead of 5.4.
+- **`std/path` is faster**: on Linux, `path.clean` takes 27 ns instead of 48 for a path that is clean already (Rust: 60), and 15 to 43 % less time for all other kinds of paths that we measured. For a path with 54 letters, `path.extension` takes 3.4 ns instead of 43.5 (Rust: 16.4), and `path.basename` 8.9 instead of 30.4 (Rust: 14.5).
+- **Small loops with a fixed number of rounds are faster**, above all if they look at neighbours in an array. On Linux with x86-64, a search on a board of 7 x 6 takes 42 ms instead of 108 (Rust: 50), 5 bodies that attract each other 171 ms instead of 236 (Rust: 155), and tic-tac-toe 165 ms instead of 180 (Rust: 204). A loop with at most 16 rounds is written out as single steps more often, and a program may read what a `&` points to before an `if`, because a borrow is always valid.
+- **Base64 and hex** (`std/encoding`) are much faster: on Linux (AMD), reading 1 MB of base64 takes 0.11 ms instead of 6.7 (0.35 in Rust), and writing it 0.11 instead of 0.35 (0.33 in Rust). Writing 1 MB as hex takes 0.10 ms instead of 0.48. Short ones got faster as well, such as reading a key of 32 bytes: 10 ns instead of 29. Only with fewer than 10 bytes it can take 1 to 3 ns longer. And the time no longer depends on what the bytes are, so it tells nobody anything about a key.
+- **`parse_int` is faster for long numbers**, because it reads up to 8 digits at once: 13 digits take 5.3 ns instead of 9.5 on Linux (10.1 in Rust), and 19 digits 7.4 instead of 19. Numbers with 3 digits take 0.2 ns longer, as long as in Rust.
+- **`join` is two to three times as fast with short words** on x86-64: 1,000 words of up to 12 letters take 1.2 ns each instead of 3.6 on Linux (2.0 in Rust).
+- **`checked_add` and `checked_mul` are faster on x86-64**: in a loop on Linux with an AMD processor, `checked_mul` of an `int` takes about a third of the time, and `checked_add` about two thirds, both as in Rust.
 
 ### Repaired
 
+- **Memory after many tasks have waited at once**: for each task that sleeps or waits with a time limit, a program needs a little memory in a list. These lists never got smaller. Now a large one is freed when it has been empty for a second after its last limit. On Linux the memory goes back to the system. On macOS the program keeps it and can use it again for something else.
 - **The list of functions after a crash is complete in large release builds.** Since 0.4.0, functions could be missing in it, and some had no line: `called by closure 1 in main`, where `called by table at src/main.kr:21:12` belonged before it. It happened in programs so large that Kraken compiles them in several C files, when clang didn't put a small function into the one that calls it. `--debug` was right. If a call can't be found, the list now shows `...` there.
+- **A busy program could say "timed out" although everything had come in time**: bytes, a new connection or a message that came before the limit, while the program was held up for a moment. Now it looks once more after the limit before it gives up. This holds for `std/net`, for servers and calls of `std/http`, and for encrypted connections. An encrypted message of 16 KB or more could also be missed when a program only asked whether something is there, without waiting.
 
 ## 0.6.0
 
@@ -113,7 +131,7 @@ fn two(parser: &mut Parser) -> bool {
 - **Short texts are put together faster on the Mac**: `push_str` with up to 16 letters, and `f".."` with short pieces, need 15 to 50 % less time.
 - `x as int` and the other conversions from a decimal number to a whole one are faster, with the same results. On ARM each one up to 64 bits is only a few instructions now, for an `int` a single one, as in Rust. In a loop over a list they take between half and a twentieth of the time. On x86-64, only the ones to `i128` and `u128` are faster, and the others stay as they were.
 - **`return try f()`** hands on the result of `f` in one piece if both functions have the same types. Before, the value or the error was copied out of it and into a new one. Three such functions in a row take 14 cycles on a Mac instead of 80, and a recursion needs 32 bytes of stack a level instead of 272. The same goes for `let x = try f()` right before `return x`, and for `try f()` at the end of a function that gives back nothing.
-- **Large values are copied less often**: a struct, an array, an enum or an optional of more than 16 bytes goes straight from a function into its variable. One that comes out of a `T?`, a result or an enum stays where it is, if nothing else needs that place any more, as in `let user = find(id) else { .. }` or `when shape { Circle(c) { .. } }`. On Linux with x86-64, a function also gets such an argument without a copy. There, with an AMD processor and a struct of 72 bytes, `let user = try load()` takes 2.9 ns instead of 12.1 (Rust: 7.9). Programs don't need more memory for it.
+- **Large values are copied less often**: a struct, an array, an enum or an optional of more than 16 bytes goes straight from a function into its variable. One that comes out of a `T?`, a result or an enum stays where it is, if nothing else needs that place any more, as in `let user = find(id) else { .. }` or `when shape { Circle(c) { .. } }`. On Linux with x86-64, a function also gets such an argument without a copy. If clang can put a small function into the loop that calls it, this can save a lot: with an AMD processor and a struct of 72 bytes, `let user = try load()` takes 2.9 ns there instead of 12.1 (Rust: 7.9). A call that stays a call takes as long as before. Programs don't need more memory for it.
 - **Many small tasks are faster**: on Linux, starting 200,000 tasks that only calculate a number and waiting for them needs 126 ms of the processor instead of 200 (Rust with tokio: 141). If each of them sends its result through a channel of its own, it is 138 ms instead of 208 (Rust: 489). Before, each new task was taken alone from a list that all threads share. One case gets a little slower: if a task wakes four others at once, again and again, that needs 126 ms instead of 123 for 5,000 times (Rust: 85).
 - **`std/crypto` is faster**, with the same results: on Linux with an AMD processor, `chacha20_poly1305_seal` takes 0.52 ms for 1 MB instead of 1.52 (Rust: 0.88), and 44 % less time for 200 bytes. `argon2id` takes 57 % less, `pbkdf2_hmac_sha256` with 1,000 rounds 35 % less, and SHA-512 of 1 MB 16 % less. On an ARM server, SHA-512 takes about 40 % less for texts of any length. On x86-64, a program that uses all of `std/crypto` is 11 KB larger.
 - **`sort` for a list of texts is about twice as fast** on x86-64. 200,000 web addresses take 11 ms instead of 24 (Rust: 15), 200,000 words of 2 to 10 letters 11 ms instead of 19 (Rust: 12), and 1,000 texts such as `word-1234567` take 26 µs instead of 63 (Rust: 29). On ARM the same three take 40, 29 and 44% less time. Lists with only a few different short texts got slower on ARM: 1,000 of them take 18 µs instead of 15 (Rust: 10), and 1,000 words that are in order already 4.4 µs instead of 4.0 (Rust: 3.8). It needs no more memory than before, and a program that uses it gets about 85 KB smaller. `list.sort_by` with texts is up to 8% faster, because comparing two texts takes fewer steps.
