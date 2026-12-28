@@ -321,8 +321,8 @@ fn no_member(entries: &[Entry], owner: &str, member: &str, starts: &[String], ha
     Failure::new("unknown-name", format!("the docs have no `{member}` for `{owner}`")).with_help(help.join(". "))
 }
 
-/// The words of `docs-terms.txt` come first, because they were chosen for this. `match` stands for `when`, although
-/// `std/regex` has a `match` too.
+/// A whole name such as `http.save` comes first, and then what explains it. After that come the words of `docs-terms.txt`,
+/// because they were chosen for this: `match` stands for `when`, although `std/regex` has a `match` too.
 fn find<'e, 't>(entries: &'e [Entry<'t>], name: &str) -> Vec<&'e Entry<'t>> {
     if let Some((page, slug)) = name.split_once('#').filter(|(page, slug)| !page.is_empty() && !slug.is_empty()) {
         return entries.iter().filter(|e| e.page == page && e.slug == slug).collect();
@@ -343,8 +343,10 @@ fn find<'e, 't>(entries: &'e [Entry<'t>], name: &str) -> Vec<&'e Entry<'t>> {
         _ if entry.is_page() => 1,
         _ => 2,
     });
+    let is_whole = |entry: &&Entry| name.contains('.') && entry.names().any(|own| own.eq_ignore_ascii_case(name));
+    let whole: Vec<&Entry> = called.iter().copied().filter(is_whole).collect();
     let mut seen = HashSet::new();
-    of_words.chain(called).filter(|entry| seen.insert((entry.page, &entry.slug))).collect()
+    whole.into_iter().chain(of_words).chain(called).filter(|entry| seen.insert((entry.page, &entry.slug))).collect()
 }
 
 /// At most three of the `known` names that look like this one.
@@ -731,6 +733,8 @@ fn parse_int(&self) -> int?
     fn words_from_other_languages_come_first() {
         assert_eq!(first_lines("match")[0], "# When");
         assert!(docs("chars").contains("for c in "));
+        // Somebody who writes the whole name wants to see the function first, and what explains it after that.
+        assert_eq!(first_lines("http.save")[..2], ["## http.save", "## Load a large file"]);
         assert!(docs("for each").starts_with("# Loops\n"));
         assert!(docs("&mut").starts_with("## &mut T\n"));
     }
