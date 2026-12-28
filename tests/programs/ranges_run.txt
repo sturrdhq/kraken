@@ -340,11 +340,11 @@ fn main() {
     let end: i8 = -98
     for x in -100..end {
         // An `i8` starts again at the other end.
-        let y = x - 100
+        let y = x.wrapping_sub(100)
         let list = [y]
         print(y, list, show(y))
     }
-    for x in -100..=end { print(x - 100) }
+    for x in -100..=end { print(x.wrapping_sub(100)) }
     let last: i8 = 127
     let mut n = 0
     for x in -128..=last { n += show(x) }
