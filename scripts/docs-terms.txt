@@ -159,6 +159,9 @@ search websocket, upgrade, 101 -> std-http.html#websockets-and-other-protocols
 search server-sent events, sse, eventsource, streaming, chunked -> std-http.html#send-an-answer-bit-by-bit
 search fetch, requests, axios, curl, reqwest, http client, api client, download, call an api, rest client -> web-services.html
 search retry, status code, 404 -> web-services.html#if-it-doesnt-work
+search download a file, save a file from the internet, large file, http.save -> web-services.html#load-a-large-file
+search stream an answer, sse client, streaming response, ai answer, llm, chat completion, ndjson, json lines -> web-services.html#read-an-answer-while-it-comes
+search connection reset by peer, post-quantum, tls handshake -> web-services.html#if-it-doesnt-work
 search keep-alive, connection pool, session, reuse a connection -> web-services.html#connections
 search endian, little endian, big endian, byte order, network order, struct.unpack, dataview, from_le_bytes, to_be_bytes, binary format -> ref-bytes.html#numbers
 search https, ssl, certificate -> std-tls.html
