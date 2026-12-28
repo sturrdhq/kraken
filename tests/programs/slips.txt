@@ -593,7 +593,8 @@ fn main() {
 //>   = help: a `for` goes over numbers with `..`: `for i in 0..3 { ... }` is `0`, `1` and `2`
 //=
 fn main() {
-    for i in 0..3 { print(i) }
+    let down = [2, 1, 0]
+    for i in 0..3 { print(down[i]) }
 }
 
 === two names in brackets
