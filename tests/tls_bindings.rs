@@ -599,7 +599,7 @@ fn main() fails str {
     let with = [
         // The certificate is written by hand, so `new` is the first function of `std/tls`.
         ("server", "TlsServer.new(&[TlsCert(chain: str(\"x\"), key: str(\"x\"))], \"\")", "The text is not a valid certificate\n"),
-        ("trust", "Trust.from_pem(\"x\")", "The text is not a valid certificate\n"),
+        ("trust", "Trust.from_pem(\"x\")", "The list of trusted certificates is not valid\n"),
         ("client", "[TlsStream.connect][0](\"127.0.0.1\", 1, 1000)", "Connection refused\n"),
     ];
     let with = with.map(|(name, call, said)| {
