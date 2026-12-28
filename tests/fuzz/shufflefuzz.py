@@ -11,6 +11,7 @@ from jobs import JOBS
 REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 KRAKEN, OUT, SEED, COUNT = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 TOGETHER = 6
+STEPS = 40
 START = re.compile(r"(?:pub |auto )*fn ")
 
 
@@ -125,7 +126,7 @@ END = [
 ]
 
 
-def steps(rnd, count=40):
+def steps(rnd, count=STEPS):
     """A program of functions with random numbers of blocks. Nobody runs it."""
     text = ""
     for i in range(count):
@@ -164,10 +165,11 @@ def one(job):
     if result:
         return len(programs), *result
     results = [compare(f"{i}_{k}", program) for k, program in enumerate(programs)]
-    if result is None and list(programs[0][1]) == ["main.kr"] and not compare(f"{i}_steps", some):
-        results.append((0, f"{i} THE COMPILER REFUSES THE FUNCTIONS OF `steps`"))
     results = [result for result in results if result]
-    return len(results), sum(n for n, _ in results), "\n".join(problem for _, problem in results if problem)
+    done = len(results)
+    if list(programs[0][1]) == ["main.kr"]:
+        results.append(compare(f"{i}_steps", some) or (0, f"{i} THE COMPILER REFUSES THE FUNCTIONS OF `steps`"))
+    return done, sum(n for n, _ in results), "\n".join(problem for _, problem in results if problem)
 
 
 def compare(i, program):
@@ -183,6 +185,11 @@ def compare(i, program):
     q, wrong, after = emit(os.path.join(folder, "b"), another_order(files, random.Random(f"{SEED} {i}")), main)
     if after is None:
         return 0, f"{i} REFUSED IN ANOTHER ORDER: {wrong or q.stderr[:300]} in {folder}: {name}"
+    if "fn step0" in files[main]:
+        # The names stand in the order of the C code. Without this, the test could find nothing because it compares nothing.
+        order, other = ([f for f in found if re.search(r"^kr_fn_step\d+(_\d+)?$", f)] for found in (before, after))
+        if len(order) != STEPS or order == other:
+            return 0, f"{i} NOTHING TO COMPARE: {len(order)} of {STEPS} functions found, in {'the same' if order == other else 'another'} order"
     bad = [f for f in sorted(before.keys() | after.keys()) if before.get(f) != after.get(f)]
     if not bad:
         shutil.rmtree(folder)
