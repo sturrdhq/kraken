@@ -3539,8 +3539,10 @@ fn an_impl_never_takes_a_built_in_name() {
         };
         // `max` is a constant of `int` and also a method of its values, `inf` is only a constant.
         let of_type = crate::types::built_in_members(ty);
-        let methods = wording::built_in_methods(&of_values).filter(|name| *name != "copy").map(str::to_string);
-        let methods: HashSet<String> = methods.collect();
+        // The methods of a letter are the exception, see `method_by_trait`. The programs in letters_run.txt have own ones.
+        let gives_way = |name: &str| crate::types::LetterOp::method(name).is_some();
+        let methods = wording::built_in_methods(&of_values).filter(|name| *name != "copy" && !gives_way(name));
+        let methods: HashSet<String> = methods.map(str::to_string).collect();
         for name in of_type.iter().chain(&methods).collect::<HashSet<_>>() {
             names += 1;
             // There is no `x()`, so the messages have the type of each value.
