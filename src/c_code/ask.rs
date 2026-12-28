@@ -1,21 +1,27 @@
 //! Asks clang for what only a C header knows: the values of its constants, and the places of the fields in its structs.
 //!
 //! clang compiles a file with one variable for each question. Its value is the answer, and is read from the object
-//! file, so nothing has to run. This happens in every build, because the answers aren't in the cache yet. With an old
-//! answer, a program would have wrong numbers.
+//! file, so nothing has to run. The cache keeps the answers until a header changes, see `Object`.
+//!
+//! The answers in a program and its small C functions must come from the same headers. Otherwise a program could read a
+//! field where C no longer has it. So the small functions check each answer again when clang compiles them, see
+//! `Place::Same`, and `build` compares what clang has read for all parts.
 
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
+use std::fs;
+use std::path::PathBuf;
 
-use super::compare::{CConst, CError, CFile, Guesses, Lines, Place, read_errors, read_messages};
+use super::compare::{CConst, CError, CFile, Guesses, Lines, OneStruct, Place, read_errors, read_messages};
 use super::layouts::{RULES, SHOWN, Texts};
-use super::{Problem, Settings, Temporary, flags, in_parallel, settings_of};
+use super::unions::changes_over_pointers;
+use super::{Answered, FilesRead, Object, Problem, Settings, Temporary, flags, in_parallel, settings_of};
 use crate::checker::duplicate_arm;
+use crate::json::Json;
 use crate::modules::Project;
 use crate::names::without_modules;
-use crate::parallel_build::{clang_not_run, not_written};
+use crate::parallel_build::not_written;
 use crate::span::{Diagnostic, Span};
-use crate::types::{ArmValue, CLayout, ConstVal, FloatType, IntType, Type, TypeRegistry, literal_value};
+use crate::types::{ArmValue, CLayout, CPlace, ConstVal, FloatType, IntType, Type, TypeRegistry, literal_value};
 
 /// What each answer starts with in the object file. After it comes the number of the question.
 pub const MARK: &str = "KRAKEN-ANSWER-1";
@@ -37,15 +43,21 @@ const KINDS: &str = "char *: 1, const char *: 1, _Bool: 2, char: (char)-1 < 0 ? 
 /// `KR_JUST(SIZE)` is `SIZE` in brackets. For `#define SIZE 800, 600` it is an error, where C would only take the 600.
 const JUST: [&str; 2] = ["#define KR_ONE(kr_x) (kr_x)", "#define KR_JUST(kr_x) KR_ONE(kr_x)"];
 
-const OWN_FUNCTION: &str =
+pub const OWN_FUNCTION: &str =
     "write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names";
 
-/// What clang has said about the declarations of one file.
+/// What clang has said about the declarations of one file, in their order. Each has its full name.
 #[derive(Default)]
 struct Answers {
-    /// Each with its full name.
     consts: Vec<(String, ConstVal)>,
     layouts: Vec<(String, CLayout)>,
+}
+
+/// Where answers come from.
+struct Origin {
+    read: FilesRead,
+    /// Where the cache has the list of these files.
+    list: PathBuf,
 }
 
 /// Puts the values of all C constants and the places of all fields in C structs into `registry`. They can depend on
@@ -57,13 +69,16 @@ pub fn ask(project: &Project, registry: &mut TypeRegistry, release: bool) -> Res
     let settings = settings_of(project)?;
     let found = {
         let files = super::compare::files(project, registry, &Default::default());
-        let files: Vec<CFile> = files.into_iter().filter(|file| !file.consts.is_empty() || file.has_fields()).collect();
-        in_parallel(&files, |file| file.ask(&settings, release))
+        let files: Vec<CFile> = files.into_iter().filter(CFile::has_questions).collect();
+        in_parallel(&files, |file| file.ask(&settings, release, true))
     };
     let mut mistakes = Vec::new();
+    registry.c_answered = Answered::default();
     for found in found {
         match found {
-            Ok(answers) => {
+            Ok((answers, origin)) => {
+                registry.c_answered.read.extend(origin.read);
+                registry.c_answered.lists.push(origin.list);
                 for (name, value) in answers.consts {
                     if let Some(known) = registry.consts.get_mut(&name) {
                         known.value = value;
@@ -77,6 +92,7 @@ pub fn ask(project: &Project, registry: &mut TypeRegistry, release: bool) -> Res
     }
     if mistakes.is_empty() {
         mistakes = useless_arms(registry);
+        mistakes.extend(changes_over_pointers(registry));
     }
     if mistakes.is_empty() { Ok(()) } else { Err(Problem::InProgram(mistakes)) }
 }
@@ -118,9 +134,63 @@ fn useless_arms(registry: &TypeRegistry) -> Vec<Diagnostic> {
     found
 }
 
+impl Answers {
+    /// For the cache.
+    fn to_json(&self) -> Json {
+        let consts = self.consts.iter().map(|(_, value)| value_to_json(value));
+        let layouts = self.layouts.iter().map(|(_, layout)| layout_to_json(layout));
+        Json::obj([("consts", Json::Arr(consts.collect())), ("structs", Json::Arr(layouts.collect()))])
+    }
+}
+
 impl CFile<'_> {
+    /// Whether clang has to answer something about it.
+    pub fn has_questions(&self) -> bool {
+        !self.consts.is_empty() || self.has_fields()
+    }
+
+    /// The answers that `to_json` has written. Nothing if this is something else.
+    fn answers_in(&self, kept: &Json) -> Option<Answers> {
+        let (values, layouts) = (kept.get("consts").as_arr(), kept.get("structs").as_arr());
+        let structs: Vec<_> = self.structs.iter().filter(|s| s.is_asked()).filter_map(|s| Some((s, s.layout?))).collect();
+        if (values.len(), layouts.len()) != (self.consts.len(), structs.len()) {
+            return None;
+        }
+        let consts = self.consts.iter().zip(values).map(|(c, value)| Some((c.full_name.clone(), c.value_in(value)?)));
+        let layouts = structs.iter().zip(layouts).map(|((s, declared), layout)| {
+            let layout = layout_in(layout, declared).filter(|layout| layout.fields.len() == s.fields.len())?;
+            Some((s.full_name.clone(), layout))
+        });
+        Some(Answers { consts: consts.collect::<Option<_>>()?, layouts: layouts.collect::<Option<_>>()? })
+    }
+
+    /// Whether clang, asked now, gives the answers that the program has, apart from the ones in `unchecked`.
+    pub fn has_same_answers(
+        &self,
+        settings: &Settings,
+        release: bool,
+        unchecked: &HashSet<usize>,
+    ) -> Result<bool, Problem> {
+        let known = Answers {
+            consts: self.consts.iter().map(|c| (String::new(), c.value.clone())).collect(),
+            layouts: self
+                .structs
+                .iter()
+                .filter(|s| s.is_asked())
+                .filter_map(|s| Some((String::new(), s.layout?.clone())))
+                .collect(),
+        };
+        let as_text = |mut answers: Answers| {
+            let consts = answers.consts.iter_mut().enumerate().filter(|(i, _)| unchecked.contains(i));
+            consts.for_each(|(_, (_, value))| *value = ConstVal::InC);
+            // NaN isn't equal to itself, but its text is.
+            answers.to_json().to_string()
+        };
+        Ok(as_text(self.ask(settings, release, false)?.0) == as_text(known))
+    }
+
     fn has_fields(&self) -> bool {
-        self.structs.iter().any(|s| !s.fields.is_empty())
+        self.structs.iter().any(OneStruct::is_asked)
     }
 
     /// All questions about this file, without the ones that are in `wrong`. The constants come first, then the structs.
@@ -134,7 +204,7 @@ impl CFile<'_> {
         if self.has_fields() {
             self.add_structs(&mut lines, guesses);
             RULES.iter().flat_map(|rule| rule.lines()).for_each(|rule| lines.add(None, rule));
-            for (i, s) in self.structs.iter().enumerate().filter(|(_, s)| !s.fields.is_empty()) {
+            for (i, s) in self.structs.iter().enumerate().filter(|(_, s)| s.is_asked()) {
                 let number = self.consts.len() + i;
                 if !wrong.contains_key(&number) {
                     s.add_question(&mut lines, i, number, guesses, &self.structs);
@@ -144,7 +214,8 @@ impl CFile<'_> {
         lines
     }
 
-    fn ask(&self, settings: &Settings, release: bool) -> Result<Answers, Problem> {
+    /// The answers from the cache, if they can be `kept` ones, or from clang.
+    fn ask(&self, settings: &Settings, release: bool, kept: bool) -> Result<(Answers, Origin), Problem> {
         let mut flags = flags(settings, Some(&self.folder));
         // The same level as for the C files of the program, because a header can ask for it.
         let level = if release { "-O2" } else { "-O0" };
@@ -153,21 +224,37 @@ impl CFile<'_> {
         let mut guesses = Guesses::default();
         let mut wrong = HashMap::new();
         let mut mistakes = Vec::new();
-        let answer = loop {
-            let answer = run(&self.questions(&guesses, &wrong), &flags)?;
-            if answer.errors.is_empty() {
-                break answer;
-            }
-            if let Some(error) = answer.errors.iter().find(|error| matches!(error.place, None | Some(Place::Header))) {
+        let key = self.key(&self.questions(&guesses, &wrong).text);
+        let cached = Object { end: "json", ..Object::new(&flags, &key, None)? };
+        let list = cached.list();
+        if kept
+            && let Some(kept) = cached.find()
+            && let Some(answers) = fs::read_to_string(&kept.path).ok().and_then(|text| Json::parse(&text).ok())
+            && let Some(answers) = self.answers_in(&answers)
+        {
+            return Ok((answers, Origin { read: kept.read, list }));
+        }
+
+        let (made, warnings) = loop {
+            let lines = self.questions(&guesses, &wrong);
+            let source = Temporary::new(&lines.text)?;
+            let errors = match cached.compile(&flags, &source.0)? {
+                Ok(made) => {
+                    let warnings = read_messages(&made.said, &source, &lines, &[": warning: ", SHOWN]);
+                    break (made, warnings);
+                }
+                Err(said) => errors_in(&said, &source, &lines)?,
+            };
+            if let Some(error) = errors.iter().find(|error| matches!(error.place, None | Some(Place::Header))) {
                 return Err(Problem::InProgram(vec![self.wrong_header(error)]));
             }
-            let (found_word, any) = self.improve_words(&mut guesses, &answer.errors);
+            let (found_word, any) = self.improve_words(&mut guesses, &errors);
             if found_word {
                 continue;
             }
             if any {
                 // The rest is a consequence of those.
-                let wrong = answer.errors.iter().filter_map(|error| match error.place {
+                let wrong = errors.iter().filter_map(|error| match error.place {
                     Some(Place::Struct(i)) => Some(self.wrong_struct(i, error)),
                     _ => None,
                 });
@@ -175,7 +262,7 @@ impl CFile<'_> {
             }
             // The others can have a wrong type, and all mistakes come at once.
             let before = wrong.len();
-            for error in answer.errors {
+            for error in errors {
                 let number = match error.place {
                     Some(Place::Const(i)) => i,
                     Some(Place::Field(i, _) | Place::Whole(i)) => self.consts.len() + i,
@@ -188,7 +275,7 @@ impl CFile<'_> {
             }
         };
         if !wrong.is_empty() {
-            mistakes = self.wrong_consts(&wrong, &flags)?;
+            mistakes = self.wrong_consts(&wrong, &cached, &flags)?;
             for (number, errors) in &wrong {
                 if let Some(i) = number.checked_sub(self.consts.len()) {
                     mistakes.extend(self.structs[i].not_there(errors));
@@ -196,10 +283,11 @@ impl CFile<'_> {
             }
         }
 
-        let texts = Texts::new(&answer.warnings);
+        let object = fs::read(&made.object.0).map_err(|err| not_written(&made.object.0, &err))?;
+        let texts = Texts::new(&warnings);
         let mut found = Answers::default();
         let is_text = |number: usize| self.consts.get(number).is_some_and(|c| c.ty == Type::StrView);
-        for (number, answer) in answers(&answer.object, is_text) {
+        for (number, answer) in answers(&object, is_text) {
             if let Some(c) = self.consts.get(number) {
                 match c.read(answer) {
                     Ok(value) => found.consts.push((c.full_name.clone(), value)),
@@ -218,15 +306,25 @@ impl CFile<'_> {
             mistakes.sort_by_key(|mistake| mistake.span.start);
             return Err(Problem::InProgram(mistakes));
         }
-        let structs = self.structs.iter().filter(|s| !s.fields.is_empty()).count();
+        let structs = self.structs.iter().filter(|s| s.is_asked()).count();
         if (found.consts.len(), found.layouts.len()) != (self.consts.len(), structs) {
             return Err(Problem::from("clang didn't answer the questions about C".to_string()));
         }
-        Ok(found)
+        let read = made.read.clone();
+        if made.list.is_some() {
+            fs::write(&made.object.0, found.to_json().to_string()).map_err(|err| not_written(&made.object.0, &err))?;
+            cached.keep(made)?;
+        }
+        Ok((found, Origin { read, list }))
     }
 
     /// The constants without an answer, each with its first error. Another question to clang finds out what they are.
-    fn wrong_consts(&self, wrong: &HashMap<usize, Vec<CError>>, flags: &[String]) -> Result<Vec<Diagnostic>, String> {
+    fn wrong_consts(
+        &self,
+        wrong: &HashMap<usize, Vec<CError>>,
+        cached: &Object,
+        flags: &[String],
+    ) -> Result<Vec<Diagnostic>, String> {
         let consts = wrong.iter().filter(|(i, _)| **i < self.consts.len());
         let wrong: Vec<(usize, &CError)> = consts.map(|(i, errors)| (*i, &errors[0])).collect();
         if wrong.is_empty() {
@@ -240,8 +338,12 @@ impl CFile<'_> {
                 format!("void kr_type_{i}(struct kr_type kr_v) {{ kr_v = ({}); }}", self.consts[*i].decl.name.name);
             lines.add(Some(Place::Const(*i)), &line);
         }
-        let types: HashMap<usize, String> = run(&lines, flags)?
-            .errors
+        let source = Temporary::new(&lines.text)?;
+        let errors = match cached.compile(flags, &source.0)? {
+            Ok(_) => Vec::new(),
+            Err(said) => errors_in(&said, &source, &lines)?,
+        };
+        let types: HashMap<usize, String> = errors
             .iter()
             .filter_map(|error| {
                 let Some(Place::Const(i)) = error.place else { return None };
@@ -253,7 +355,71 @@ impl CFile<'_> {
     }
 }
 
+fn value_to_json(value: &ConstVal) -> Json {
+    match value {
+        ConstVal::Bool(value) => Json::Bool(*value),
+        ConstVal::StrView(text) => Json::Str(text.clone()),
+        // A number in JSON can't be every `u64`, or NaN.
+        ConstVal::Int(value, is_negative, _) => Json::Str(format!("{}{value}", if *is_negative { "-" } else { "" })),
+        ConstVal::Float(value, _) => Json::Str(value.to_bits().to_string()),
+        _ => Json::Null,
+    }
+}
+
+/// The numbers one after the other, three for each field. The rest of the layout is in the declaration.
+fn layout_to_json(layout: &CLayout) -> Json {
+    let fields = layout.fields.iter().flat_map(|place| [place.at, place.size, place.align]);
+    Json::Arr([layout.size, layout.align].into_iter().chain(fields).map(|n| Json::Num(n as f64)).collect())
+}
+
+/// The layout of a struct that is `declared` like this, with the numbers that `layout_to_json` has written.
+fn layout_in(kept: &Json, declared: &CLayout) -> Option<CLayout> {
+    let numbers = kept.as_arr().iter().map(Json::as_usize).collect::<Option<Vec<usize>>>()?;
+    let (&[size, align], fields) = numbers.split_first_chunk::<2>()?;
+    let (fields, rest) = fields.as_chunks::<3>();
+    let fields = fields.iter().map(|&[at, size, align]| CPlace { at, size, align }).collect();
+    rest.is_empty().then_some(CLayout { size, align, fields, ..*declared })
+}
+
 impl CConst<'_> {
+    fn value_in(&self, kept: &Json) -> Option<ConstVal> {
+        match (&self.ty, kept) {
+            (Type::Bool, Json::Bool(value)) => Some(ConstVal::Bool(*value)),
+            (Type::StrView, Json::Str(text)) => Some(ConstVal::StrView(text.clone())),
+            (Type::Int(int), Json::Str(text)) => {
+                let value: i128 = text.parse().ok()?;
+                Some(ConstVal::Int(value.unsigned_abs(), value < 0, *int))
+            }
+            (Type::Float(float), Json::Str(bits)) => Some(ConstVal::Float(f64::from_bits(bits.parse().ok()?), *float)),
+            _ => None,
+        }
+    }
+
+    /// The condition in C that is true as long as the constant has this value. Nothing if the value isn't known.
+    pub fn is_same(&self) -> Option<String> {
+        let name = &self.decl.name.name;
+        let whole = |bits: u64, is_negative| format!("(({name}) < 0) == {} && (unsigned long long)({name}) == {bits}ull", u8::from(is_negative));
+        Some(match self.value {
+            ConstVal::Bool(value) => whole(u64::from(*value), false),
+            ConstVal::Int(value, is_negative, _) => {
+                let bits = *value as u64;
+                whole(if *is_negative { bits.wrapping_neg() } else { bits }, *is_negative)
+            }
+            ConstVal::Float(value, _) if value.is_nan() => format!("({name}) != ({name})"),
+            ConstVal::Float(value, _) => {
+                let number = if value.is_infinite() { "__builtin_inf()".to_string() } else { format!("{:e}", value.abs()) };
+                let (sign, is_negative) = if value.is_sign_negative() { ("-", 1) } else { ("", 0) };
+                format!("({name}) == {sign}{number} && (__builtin_copysign(1.0, ({name})) < 0) == {is_negative}")
+            }
+            ConstVal::StrView(text) => {
+                let letters: String = text.bytes().map(|byte| format!("\\{byte:03o}")).collect();
+                let size = text.len() + 1;
+                format!("sizeof({name}) == {size} && !__builtin_memcmp({name}, \"{letters}\", {size})")
+            }
+            _ => return None,
+        })
+    }
+
     /// The C variable with everything about this constant.
     fn question(&self, i: usize) -> String {
         let name = &self.decl.name.name;
@@ -396,30 +562,12 @@ impl CConst<'_> {
     }
 }
 
-/// What clang has made of a C file: the object file, or errors.
-struct Made {
-    object: Vec<u8>,
-    errors: Vec<CError>,
-    warnings: Vec<CError>,
-}
-
-fn run(lines: &Lines, flags: &[String]) -> Result<Made, String> {
-    let source = Temporary::new(&lines.text)?;
-    let object = Temporary(source.0.with_extension("o"));
-    let mut clang = Command::new("clang");
-    clang.args(flags).args(["-fno-color-diagnostics", "-c"]).arg(&source.0).arg("-o").arg(&object.0);
-    let output = clang.output().map_err(|err| clang_not_run(&err))?;
-    let said = String::from_utf8_lossy(&output.stderr);
-    let warnings = read_messages(&said, &source, lines, &[": warning: ", SHOWN]);
-    if output.status.success() {
-        let object = std::fs::read(&object.0).map_err(|err| not_written(&object.0, &err))?;
-        return Ok(Made { object, errors: Vec::new(), warnings });
-    }
-    let errors = read_errors(&said, &source, lines);
+fn errors_in(said: &str, source: &Temporary, lines: &Lines) -> Result<Vec<CError>, String> {
+    let errors = read_errors(said, source, lines);
     if errors.is_empty() {
         return Err(format!("clang couldn't read the C headers:\n{}", said.trim_end()));
     }
-    Ok(Made { object: Vec::new(), errors, warnings })
+    Ok(errors)
 }
 
 /// The answers in an object file, each with the number of its question. What comes after an answer is still behind it.
@@ -442,5 +590,7 @@ fn answers(object: &[u8], is_text: impl Fn(usize) -> bool) -> Vec<(usize, &[u8])
             rest = text.get(u64::from_le_bytes(*size) as usize..).unwrap_or_default();
         }
     }
+    // clang can put texts in another place than numbers.
+    found.sort_by_key(|(number, _)| *number);
     found
 }

@@ -14,10 +14,31 @@ extern "C" from "calls.h" {
     fn rooms(f: &fn(*u8, *room) -> *room) -> *mut room
     fn two(f: &mut fn(&mut i64, &mut i32), same: bool) -> i32
     fn nothing(f: &fn(&i32?)) -> i32
+    fn clicks(clicked: &mut fn(i32, clicked.data), clicked.data)
+    fn repeats(times: i32, f.data, f: &mut fn(i64, f.data) -> i32) -> i32
+    fn both(a: &fn(a.data), a.data, b: &fn(b.data), b.data)
+    fn walk(path: *u8, f.data, f: &mut fn(*u8, f.data))
+    fn each_name(f: &mut fn(f.data, *u8), f.data)
+    fn each_word(f: &mut fn(f.data), f.data)
     fn takes_any(f: fn()) -> i32
     fn takes_flag(f: &fn()) -> i32
     fn takes_old(f: fn()) -> i32
     fn takes_macro(f: fn()) -> bool
+    fn on_event(f: fn(i32, f.data) -> i32, f.free, f.data)
+    fn later(f: fn(f.data), f.data)
+    fn threads_keep(count: i32, f.free, f: fn(f.data, i32), f.data)
+    fn always(f: fn(i32, f.data) -> i32, f.data, f.free)
+    fn maybe(f: (fn(u8) -> i32)?) -> i32
+    fn keep_names(f: fn(f.data, *u8), f.data, f.free)
+    fn keep_text(f: fn(f.data), f.data, f.free)
+    struct spot { x: f32, y: f32 }
+    struct input { kind: i32, .. }
+    fn send_inputs(f: &mut fn(f.data, &spot) -> bool, f.data) -> i32
+    fn move_input(f: &fn(&mut input, &mut input)) -> f32
+    fn casts(f: fn(i64), n: i32)
+    fn calls_twice(f: fn(i64), n: i32)
+    fn asks(f: (fn(i64) -> i32)?, n: i32) -> i32
+    fn opens(volume: *f32, fill: *mut u8?, user: *mut u8?) -> *mut room?
 }
 
 fn main() {}

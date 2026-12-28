@@ -24,7 +24,7 @@ use crate::analysis::{
 use crate::ast::{
     ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident,
     Import, ImportKind, Item, Program, SELF, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
-    TypeLimits,
+    TypeLimits, with_c_items,
 };
 use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
 use crate::json::Json;
@@ -32,11 +32,13 @@ use crate::lexer;
 use crate::lint::{self, Checked, Fix, Lint, Severity};
 use crate::lsp_update::{self, News, Updates};
 use crate::libraries::{self, Words};
+use crate::lock;
 use crate::manifest::{self, Problem};
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
 use crate::span::{Diagnostic, Label, Span};
 use crate::stdlib;
+use crate::store;
 use crate::token::{Token, TokenKind};
 
 const KEYWORDS: [&str; 23] = [
@@ -247,6 +249,7 @@ struct Server {
     unchecked: BTreeSet<String>,
     /// The mistakes that the editor shows in the `kraken.toml` of each folder.
     manifests: BTreeMap<PathBuf, Vec<Json>>,
+    compared: Compared,
     /// True when the editor can tell which files changed on the disk.
     watches: bool,
     /// True when the editor understands `$1` placeholders in completions.
@@ -293,7 +296,8 @@ impl OpenFiles {
         copy.unwrap_or_else(|| path.to_path_buf())
     }
 
-    /// True for a file of the standard library. What it does is worth reading, but nobody can change it.
+    /// True for a file of the standard library, or of a library from git. What it does is worth reading, but nobody can
+    /// change it.
     fn is_library(&self, uri: &str) -> bool {
         path_of(uri).is_some_and(|path| self.library.has(&path))
     }
@@ -343,9 +347,9 @@ impl Library {
         is_there.then_some(copy)
     }
 
-    /// True for a file of the standard library, and for the copy of one.
+    /// True for a file of the standard library, for the copy of one, and for a file that was downloaded.
     fn has(&self, path: &Path) -> bool {
-        path.starts_with(IN_PROGRAM) || self.as_copy(path).is_some() || self.is_older(path)
+        path.starts_with(IN_PROGRAM) || self.as_copy(path).is_some() || self.is_older(path) || is_download(path)
     }
 
     /// True for a copy that another version of `kraken` made. It can still be open after an installation.
@@ -367,6 +371,12 @@ impl Library {
         }
         Some(real_path(path)).filter(|path| path.starts_with(folder))
     }
+}
+
+/// True for a file of a library from git, in the folder with all downloads.
+fn is_download(path: &Path) -> bool {
+    let folder = store::folder_if_there();
+    folder.is_some_and(|folder| path.starts_with(&folder) || real_path(path).starts_with(real_path(&folder)))
 }
 
 /// The path without any links. The last parts of it don't have to be there yet.
@@ -430,7 +440,7 @@ fn about_module<'a>(
     let mut names: Vec<&str> = Vec::new();
     let mut doc = String::new();
     for (name, text, program) in files {
-        names.extend(program.items.iter().filter_map(public_name));
+        names.extend(with_c_items(&program.items).filter_map(public_name));
         if Some(&name[..]) == own_name {
             doc = comment_at_the_start(text);
         }
@@ -587,10 +597,16 @@ fn manifest_problems(folder: &Path) -> Vec<Json> {
     }
 }
 
-/// Asks the editor to tell when a `kraken.toml` changes, because it is not open as Kraken code.
+/// What `Project::more_than_in_lock` found, by the files of the libraries from git and what the lock says about them. The
+/// folder of each has its checksum in the name, so the same path always has the same text.
+type Compared = HashMap<String, Vec<(usize, Diagnostic)>>;
+
+const MAX_COMPARED: usize = 50;
+
+/// Asks the editor to tell when a `kraken.toml` or a `kraken.lock` changes, because they are not open as Kraken code.
 fn watch_manifests() -> Json {
-    let pattern = format!("**/{}", MANIFEST);
-    let watchers = vec![Json::obj([("globPattern", pattern.as_str().into())])];
+    let watcher = |name: &str| Json::obj([("globPattern", format!("**/{name}").as_str().into())]);
+    let watchers = vec![watcher(MANIFEST), watcher(lock::FILE)];
     let registration = Json::obj([
         ("id", "manifests".into()),
         ("method", "workspace/didChangeWatchedFiles".into()),
@@ -789,7 +805,7 @@ impl Server {
         let changed = changes.filter_map(|change| path_of(change.get("uri").as_str()?));
         // Both can be written in another way, such as `/tmp` and `/private/tmp`.
         let folders: Vec<PathBuf> = changed
-            .filter(|path| path.ends_with(MANIFEST))
+            .filter(|path| path.ends_with(MANIFEST) || path.ends_with(lock::FILE))
             .filter_map(|path| Some(real_path(path.parent()?)))
             .collect();
         let is_inside = |uri: &&String| {
@@ -844,7 +860,7 @@ impl Server {
             doc.earlier = self.docs.get(uri).and_then(Doc::last_check);
             let problems = match open.is_library(uri) {
                 true => Vec::new(),
-                false => doc.problems(),
+                false => [doc.problems(), doc.hidden_by_lock(&mut self.compared)].concat(),
             };
             (doc, problems)
         }));
@@ -1032,12 +1048,16 @@ impl Server {
                 Err((-32601, format!("`{method}` isn't supported")))
             };
         };
-        let pos = doc.byte(params.get("position"));
+        let mut pos = doc.byte(params.get("position"));
         // Only these look for every use, so only these can need more files.
         let more = match method {
-            "textDocument/references" | "textDocument/rename" => {
-                doc.with_every_use(pos, &self.open)
-            }
+            "textDocument/references" | "textDocument/rename" => match doc.in_its_library(pos, &self.open) {
+                Some((library, at)) => {
+                    pos = at;
+                    Some(library)
+                }
+                None => doc.with_every_use(pos, &self.open),
+            },
             // The loop that calls a `next` can be in any file.
             "textDocument/prepareRename" if doc.is_next_at(pos) => {
                 doc.with_every_use(pos, &self.open)
@@ -1061,8 +1081,14 @@ impl Server {
             "textDocument/references" => {
                 let with_declaration = params.get("context").get("includeDeclaration");
                 let skip = usize::from(with_declaration.as_bool() == Some(false));
-                let places = doc.places(pos, true).into_iter().skip(skip);
-                Ok(places.map(|s| doc.location(s)).collect::<Vec<_>>().into())
+                let places_in = |doc: &Doc, pos: usize| doc.places(pos, true).into_iter().map(|s| doc.location(s)).collect::<Vec<_>>();
+                let mut places = places_in(doc, pos);
+                for (user, at) in doc.files_next_to_library(pos, &self.open) {
+                    places.extend(at.map(|at| places_in(&user, at)).unwrap_or_default());
+                }
+                let mut seen = HashSet::new();
+                places.retain(|place| seen.insert(place.to_string()));
+                Ok(places.into_iter().skip(skip).collect::<Vec<_>>().into())
             }
             "textDocument/documentHighlight" => Ok(doc
                 .places(pos, true)
@@ -1082,7 +1108,7 @@ impl Server {
             },
             "textDocument/rename" => {
                 let name = params.get("newName").as_str().unwrap_or_default();
-                doc.rename(pos, name, &self.open)
+                doc.rename_everywhere(pos, name, &self.open)
             }
             "textDocument/documentSymbol" => Ok(doc.outline()),
             "textDocument/completion" => Ok(match doc.modules_at(pos, &self.open.texts) {
@@ -1287,7 +1313,7 @@ impl Declared<'_> {
 /// Everything in a file with a name like this one.
 fn declared<'a>(program: &'a Program, query: &str) -> impl Iterator<Item = Declared<'a>> {
     let query = query.trim().to_string();
-    let everything = program.items.iter().flat_map(|item| {
+    let everything = with_c_items(&program.items).flat_map(|item| {
         let (name, kind) = match item {
             Item::Struct(s) => (&s.name, 23),
             Item::Enum(e) => (&e.name, 10),
@@ -1879,6 +1905,38 @@ impl Doc {
         problems
     }
 
+    /// What the libraries of this program can reach without a word about it in `kraken.lock`, at the first import that
+    /// leads there. Every build stops at this too.
+    fn hidden_by_lock(&self, compared: &mut Compared) -> Vec<Json> {
+        let Some(project) = &self.project else { return Vec::new() };
+        let is_from_git = |module: usize| project.modules[module].library.is_some_and(|library| project.libraries[library].uses.is_some());
+        let files = project.files.iter().filter(|file| is_from_git(file.module)).map(|file| &file.path);
+        let files: Vec<&PathBuf> = files.collect();
+        if files.is_empty() {
+            return Vec::new();
+        }
+        let libraries = project.libraries.iter().map(|library| (&library.name, &library.version, &library.uses));
+        let key = format!("{files:?} {:?}", libraries.collect::<Vec<_>>());
+        if !compared.contains_key(&key) {
+            // While somebody types, there is often a mistake. The next check without one finds out.
+            let Some(found) = project.more_than_in_lock() else { return Vec::new() };
+            // Every new import makes another key.
+            if compared.len() >= MAX_COMPARED {
+                compared.clear();
+            }
+            compared.insert(key.clone(), found);
+        }
+        let file = &project.files[0];
+        let shown = compared[&key].iter().filter_map(|(library, mistake)| {
+            let is_there = |module: usize| project.modules[module].library == Some(*library);
+            let mut imports = file.program.imports.iter().zip(&file.imports);
+            let (import, _) = imports.find(|(_, module)| module.is_some_and(|module| lint::leads_to(project, module, is_there)))?;
+            let mistake = Diagnostic { span: import.path.span, ..mistake.clone() };
+            Some(self.problem(&Lint::error("import", mistake)))
+        });
+        shown.collect()
+    }
+
     fn problem(&self, lint: &Lint) -> Json {
         // Most editors only show other places in a list below the message, so what is written about
         // the place itself goes into the message.
@@ -2305,7 +2363,7 @@ impl Doc {
         // The arm of a `when` over a number
         let is_constant = lint.rule == "unknown-constant";
         let has = |programs: &[&Program], name: &str, is_type: bool| {
-            let mut items = programs.iter().flat_map(|program| &program.items);
+            let mut items = programs.iter().flat_map(|program| with_c_items(&program.items));
             items.any(|item| {
                 if is_constant {
                     return matches!(item, Item::Const(c) if c.is_pub && c.name.name == name);
@@ -2467,8 +2525,9 @@ impl Doc {
     /// The place of a module in the lists of the program, by how an import writes it.
     fn module_called(&self, path: &str) -> Option<usize> {
         let project = self.project.as_ref()?;
-        let by_path = project.modules.iter().position(|module| module.path == path);
-        by_path.or_else(|| (0..project.modules.len()).find(|&i| project.import_path(0, i).as_deref() == Some(path)))
+        // The open file can have the name of a library, such as `tests/colors.kr`.
+        let written = (1..project.modules.len()).find(|&i| project.import_path(0, i).as_deref() == Some(path));
+        written.or_else(|| project.modules.iter().position(|module| module.path == path))
     }
 
     /// The struct or enum with this name in a message of the compiler: `net/http.Box[i64]`, or `Box`
@@ -3067,6 +3126,67 @@ impl Doc {
         Some(&project.libraries[library].name)
     }
 
+    /// Whether this file belongs to the same library, but stands next to its `src`, such as in `examples/`.
+    fn is_next_to(&self, id: SymbolId) -> bool {
+        let folder = || {
+            let project = self.project.as_ref()?;
+            Some(&project.libraries[project.modules.get(self.analysis.symbols[id].module)?.library?].folder)
+        };
+        let own = || project_folder(&path_of(&self.text.uri)?)?.canonicalize().ok();
+        folder().is_some_and(|folder| folder.canonicalize().ok().is_some_and(|folder| own() == Some(folder)))
+    }
+
+    /// The library itself, and the place of the declaration in it, if this file only stands next to it.
+    fn in_its_library(&self, pos: usize, open: &OpenFiles) -> Option<(Doc, usize)> {
+        let id = self.meaning_at(pos).filter(|&id| self.is_next_to(id))?;
+        let at = self.analysis.symbols[id].span.start;
+        let text = self.text_at(at);
+        Some((Doc::open(&text.uri, text.src.clone(), open, Reach::Program), at - text.start))
+    }
+
+    /// The files next to `src` of this library that could use the name at this position, such as its examples. Each is a
+    /// program of its own, so it comes with the place of the declaration in there. None if nobody can tell, because the
+    /// libraries of the project can't be used, and so not this one either.
+    fn files_next_to_library(&self, pos: usize, open: &OpenFiles) -> Vec<(Doc, Option<usize>)> {
+        let is_library = self.project.as_ref().is_some_and(|project| project.own_name.is_some());
+        let id = self.meaning_at(pos).filter(|_| is_library && self.reach_of(pos) == Reach::Program);
+        let root = path_of(&self.text.uri).and_then(|path| project_folder(&path));
+        let (Some(id), Some(root)) = (id, root) else {
+            return Vec::new();
+        };
+        let symbol = &self.analysis.symbols[id];
+        let declared = self.text_at(symbol.span.start);
+        let mut found = Vec::new();
+        let mut folders = vec![root.clone()];
+        while let Some(folder) = folders.pop() {
+            for (name, is_folder) in names_in(&folder, &open.texts) {
+                let path = folder.join(&name);
+                if path.is_symlink() || folder == root && name == manifest::SOURCES {
+                    continue;
+                }
+                if is_folder {
+                    // A folder with its own `kraken.toml` is another project.
+                    folders.extend(Some(path).filter(|path| name != "target" && !path.join(MANIFEST).is_file()));
+                    continue;
+                }
+                let text = Some(&path).filter(|_| name.ends_with(".kr"));
+                let text = text.and_then(|path| open.texts.get(path).cloned().or_else(|| fs::read_to_string(path).ok()));
+                let Some(text) = text.filter(|text| text.contains(&symbol.name)) else {
+                    continue;
+                };
+                let doc = Doc::open(&open.address(&path), text, open, Reach::Imports);
+                let there = doc.texts().find(|text| text.uri == declared.uri).map(|text| text.start);
+                let place = there.map(|start| start + symbol.span.start - declared.start);
+                if place.is_some() || doc.project.as_ref().is_some_and(|project| project.library_problem.is_some()) {
+                    found.push((doc, place));
+                }
+            }
+        }
+        // A file that another one imports comes first. So when something is in the way, the message names the right one.
+        found.sort_by_key(|(doc, _)| doc.others.len());
+        found
+    }
+
     /// Why the name at this place can't be changed to anything else, if that is so.
     fn fixed_name(&self, pos: usize, open: &OpenFiles) -> Option<String> {
         let id = self.meaning_at(pos)?;
@@ -3078,7 +3198,8 @@ impl Doc {
                 symbol.name
             ));
         }
-        if let Some(library) = self.analysis.same_function(id).into_iter().find_map(|id| self.library_of(id)) {
+        let mut others = self.analysis.same_function(id).into_iter().filter(|&id| !self.is_next_to(id));
+        if let Some(library) = others.find_map(|id| self.library_of(id)) {
             let name = &symbol.name;
             return Some(format!("`{name}` is part of the library `{library}`, and other programs can use it too"));
         }
@@ -3103,6 +3224,56 @@ impl Doc {
             "`{}` has to keep this name, because {reason}",
             symbol.name
         ))
+    }
+
+    /// What is wrong with the `kraken.toml` of the library that this file is in. Without it, the file stands alone, and
+    /// nobody knows which others belong to it.
+    fn broken_library(&self) -> Option<String> {
+        let project = self.project.as_ref().filter(|project| project.own_name.is_none())?;
+        let path = path_of(&self.text.uri)?;
+        let root = project_folder(&path).filter(|root| path.starts_with(root.join(manifest::SOURCES)))?;
+        // The files of a program are found from its `main.kr`.
+        let is_alone = !project.top.join("main.kr").is_file();
+        let problem = manifest::load(root.clone()).err().filter(|_| is_alone)?;
+        Some(problem.message().replace(&format!("{}/", root.display()), ""))
+    }
+
+    /// Renames it in this program, and in the files next to a library. If one of them is in the way, nothing changes.
+    fn rename_everywhere(&self, pos: usize, name: &str, open: &OpenFiles) -> Reply {
+        if let Some(why) = self.broken_library() {
+            return Err((-32803, format!("repair `{MANIFEST}` first, so every use can be found: {why}")));
+        }
+        let mut files: Vec<(String, Vec<Json>)> = Vec::new();
+        // Each reply has the files of the library in it, with the same changes.
+        let mut add = |reply: &Json| {
+            let Json::Obj(changes) = reply.get("changes") else { return };
+            for (uri, edits) in changes {
+                let i = files.iter().position(|(there, _)| there == uri).unwrap_or_else(|| {
+                    files.push((uri.clone(), Vec::new()));
+                    files.len() - 1
+                });
+                let known = &mut files[i].1;
+                for edit in edits.as_arr() {
+                    if !known.contains(edit) {
+                        known.push(edit.clone());
+                    }
+                }
+            }
+        };
+        add(&self.rename(pos, name, open)?);
+        for (user, at) in self.files_next_to_library(pos, open) {
+            let path = path_of(&user.text.uri).unwrap_or_default();
+            let root = project_folder(&path).unwrap_or_default();
+            let Some(at) = at else {
+                let problem = user.project.as_ref().and_then(|project| project.library_problem.as_ref());
+                let why = problem.map(|problem| problem.message().replace(&format!("{}/", root.display()), "")).unwrap_or_default();
+                return Err((-32803, format!("repair the libraries of this project first, so every use can be found: {why}")));
+            };
+            let shown = path.strip_prefix(root).unwrap_or(&path).display();
+            add(&user.rename(at, name, open).map_err(|(code, why)| (code, format!("{why} (in `{shown}`)")))?);
+        }
+        let files = files.into_iter().map(|(uri, edits)| (uri, edits.into())).collect();
+        Ok(Json::obj([("changes", Json::Obj(files))]))
     }
 
     fn rename(&self, pos: usize, name: &str, open: &OpenFiles) -> Reply {
@@ -4359,7 +4530,8 @@ impl Doc {
         }
         // The files of a library start from its own `src`. The ones directly in there are no modules by themselves.
         let folder = path_of(&self.text.uri).and_then(|path| project_folder(&path));
-        let own = folder.and_then(|folder| manifest::load(folder).ok());
+        let is_in_library = self.project.as_ref().is_some_and(|project| project.own_name.is_some());
+        let own = folder.and_then(|folder| Some(manifest::load(folder).ok()?.for_file(is_in_library)));
         let own_is_library = own.as_ref().is_some_and(|own| own.entry.is_none());
         let (words, libraries): (Words, Vec<libraries::Library>) = own.and_then(|own| libraries::of(&own).ok()).unwrap_or_default();
         let (word, rest) = before.split_once('/').unwrap_or((before, ""));
@@ -4554,6 +4726,9 @@ impl Doc {
             }
         }
         if before.last()?.kind == TokenKind::Pub {
+            if is_in_c(before) {
+                return Some(&["fn", "struct", "union", "const"]);
+            }
             let words: &[&str] = &["fn", "struct", "enum", "const"];
             return Some(&words[..if depth(before) > 0 { 1 } else { 4 }]);
         }
@@ -5367,6 +5542,21 @@ fn depth(tokens: &[Token]) -> i32 {
     })
 }
 
+/// Whether these words end right inside of `extern "C" from "a.h" {`.
+fn is_in_c(tokens: &[Token]) -> bool {
+    let mut closed = 0;
+    let open = tokens.iter().rposition(|t| {
+        match t.kind {
+            TokenKind::RBrace => closed += 1,
+            TokenKind::LBrace => closed -= 1,
+            _ => {}
+        }
+        closed < 0
+    });
+    let is_extern = |t: &Token| matches!(&t.kind, TokenKind::Ident(name) if name == "extern");
+    open.is_some_and(|open| open >= 4 && is_extern(&tokens[open - 4]))
+}
+
 /// The types in `[int, &str]`. There are none if it can't be read.
 fn types_in_brackets(text: &str) -> Vec<Ty> {
     let src = format!("fn f(x: X{text}) {{}}");
@@ -6159,6 +6349,17 @@ pub(crate) mod tests {
 
     const TYPES: &str = "struct User { name: str, age: int }\nenum Shape { Circle(r: f64), Dot }\n";
 
+    /// `int.max` belongs to the type, and `int(1)` calls the function.
+    #[test]
+    fn a_function_called_like_a_built_in_type_is_not_the_type() {
+        let own = "/// Doubles a number.\nfn int(n: int) -> int { return n * 2 }\n";
+        let on_type = "fn main() { print(in|t.max, u8.max) }";
+        assert_eq!(hover(&format!("{own}{on_type}")), hover(on_type));
+        assert!(!hover(on_type).contains("Doubles"));
+        assert!(hover(&format!("{own}fn main() {{ print(int.max, in|t(1)) }}")).contains("Doubles a number."));
+        assert!(!hover(&own.replace("n: int", "n: i|nt")).contains("Doubles a number."));
+    }
+
     #[test]
     fn positions_count_utf16_units() {
         let doc = read("a\nlet é = \"😀\" x".to_string());
@@ -6518,6 +6719,58 @@ fn return_it() {}
         for name in ["hidden", "later"] {
             assert!(!found.contains(&name.to_string()), "{name}");
         }
+    }
+
+    #[test]
+    fn the_data_of_a_function_that_c_calls() {
+        let src = |line: &str| {
+            format!(
+                "extern \"C\" from \"a.h\" {{\n    {line}\n}}\n\nfn main() {{ run(|id| print(id), 2) }}\n"
+            )
+        };
+        for line in [
+            "fn run(cli|cked: &mut fn(clicked.data, i32), n: i32, clicked.data)",
+            "fn run(clicked: &mut fn(cli|cked.data, i32), n: i32, clicked.data)",
+            "fn run(clicked: &mut fn(clicked.data, i32), n: i32, cli|cked.data)",
+        ] {
+            let reply = ask(&src(line), "rename", vec![("newName", "pressed".into())]);
+            let changes = reply.get("result").get("changes").get(URI).clone();
+            let want = src("fn run(pressed: &mut fn(pressed.data, i32), n: i32, pressed.data)");
+            assert_eq!(edited(&src(line), &changes), want, "{line}");
+        }
+        // One that C keeps, frees, and can also be missing.
+        let kept = "fn run(clicked: (fn(clicked.data, i32))?, n: i32, clicked.data, cli|cked.free)";
+        let reply = ask(&src(kept), "rename", vec![("newName", "pressed".into())]);
+        let changes = reply.get("result").get("changes").get(URI).clone();
+        let want = src(&kept.replace('|', "").replace("clicked", "pressed"));
+        assert_eq!(edited(&src(kept), &changes), want);
+        let kept = src(&kept.replace('|', ""));
+        let call = kept.replace("run(|id| print(id), 2)", "run(a, |)");
+        let help = ask(&call, "signatureHelp", Vec::new());
+        let label = help.get("result").get("signatures").as_arr()[0]
+            .get("label")
+            .as_str()
+            .map(String::from);
+        assert_eq!(label.as_deref(), Some("run(clicked: (fn(i32))?, n: i32)"));
+        let server = opened(&[("main.kr", &kept)]);
+        assert_eq!(server.docs[&uri("main.kr")].problems(), []);
+
+        let line = "fn run(clicked: &mut fn(clicked.data, i32), n: i32, clicked.data)";
+        assert!(hover(&src(&line.replacen("run", "r|un", 1))).contains(line));
+        // The call doesn't write the `data`.
+        let call = src(line).replace("run(|id| print(id), 2)", "run(a, |)");
+        let help = ask(&call, "signatureHelp", Vec::new());
+        assert_eq!(
+            help.get("result").get("activeParameter").as_usize(),
+            Some(1)
+        );
+        let label = help.get("result").get("signatures").as_arr()[0]
+            .get("label")
+            .as_str()
+            .map(String::from);
+        assert_eq!(label.as_deref(), Some("run(clicked: &mut fn(i32), n: i32)"));
+        let server = opened(&[("main.kr", &src(line))]);
+        assert_eq!(server.docs[&uri("main.kr")].problems(), []);
     }
 
     #[test]
@@ -10080,9 +10333,50 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             let why = format!("`{old}` has to keep this name, because C has it with this name");
             assert_eq!(reply.get("error").get("message").as_str(), Some(&why[..]), "{marked}");
         }
+        // A union, and structs with more fields in C.
+        let block_with_more = "extern \"C\" from \"a.h\" {\n    struct Key { key: i32, down: bool, .. }\n    union Event { kind: u32, key: Key, .. }\n}\n";
+        let program = |rest: &str| format!("{block_with_more}fn f(e: &Event) -> i32 {{\n    print(e.kind)\n    {rest}\n}}\nfn main() {{ print(f(&Event(..))) }}\n");
+        let members = labels(&program("return e.|"));
+        assert!(["kind", "key"].iter().all(|name| members.contains(&name.to_string())), "{members:?}");
+        assert!(hover(&program("return e.key.ke|y")).contains("key: i32"));
+        assert!(hover(&program("return Eve|nt(kind: 1).key.key")).contains("union Event"));
+        for right in ["return Event(kind: 1).key.key|", "return Key(key: 1, ..).key|", "return Event(key: Key(..)).key.key|"] {
+            let sent = open(&program(right)).2;
+            assert_eq!(sent[0].get("params").get("diagnostics").to_string(), "[]", "{right}");
+        }
         // The names of parameters are only for Kraken.
         let marked = block.replace("(r:", "(|r:") + "fn main() {}\n";
         assert!(ask(&marked, "rename", vec![("newName", "rect".into())]).get("error").is_null());
+    }
+
+    /// What is `pub` in a block of C is known in the other files too, and the rest isn't.
+    #[test]
+    fn names_of_c_in_other_files() {
+        const C: &str = "extern \"C\" from \"a.h\" {\n    pub const MOST: i32\n    /// Where it is.\n    pub struct Rect { dstW: f32, type: i32 }\n    pub fn area(r: *Rect) -> f64\n    fn hidden()\n    fn used()\n}\npub fn go() { used() }\n";
+        let main = "import \"c\"\n\nfn main() {\n    let r = c.Rect(dstW: 1.0, type: 2)\n    print(c.area(&r), c.MOST, r.type)\n}\n";
+        let mut server = opened(&[("c.kr", C), ("main.kr", main)]);
+        assert_eq!(errors_in(&server, "main.kr"), [""; 0]);
+        let mut found = labels_in(&mut server, "main.kr", ("c.", "area"));
+        found.sort();
+        assert_eq!(found, ["MOST", "Rect", "area", "go"]);
+        let found = labels_in(&mut server, "main.kr", ("r.", "type"));
+        assert!(["dstW", "type"].iter().all(|name| found.contains(&name.to_string())), "{found:?}");
+        let mut shown = |at: (&str, &str)| ask_in(&mut server, "main.kr", at, "hover", &[]).get("result").to_string();
+        assert!(shown(("= c.", "Rect")).contains("Where it is."));
+        assert!(shown(("print(c.", "area")).contains("pub fn c.area(r: *Rect) -> f64"));
+        for (at, name) in [(("= c.", "Rect"), "Rect"), (("print(c.", "area"), "area"), (("), c.", "MOST"), "MOST"), (("r.", "type"), "type")] {
+            assert_eq!(places_in(&ask_in(&mut server, "main.kr", at, "definition", &[])).len(), 1, "{name}");
+            let reply = ask_in(&mut server, "main.kr", at, "rename", &[("newName", "other")]);
+            let why = format!("`{name}` has to keep this name, because C has it with this name");
+            assert_eq!(reply.get("error").get("message").as_str(), Some(&why[..]));
+        }
+        let unused = server.docs[&uri("c.kr")].analysis.lints.iter().map(|lint| lint.message.clone());
+        assert_eq!(unused.collect::<Vec<_>>(), ["`hidden` is never called"]);
+        let without = main.replace("import \"c\"\n\n", "").replace("c.", "");
+        let titles: Vec<String> = fixes(&[("main.kr", &without), ("c.kr", C)], "main.kr").into_iter().map(|(title, _)| title).collect();
+        for name in ["Rect", "area"] {
+            assert!(titles.contains(&format!("Import `{name}` from \"c\"")), "{titles:?}");
+        }
     }
 
     /// `encode` and `decode` aren't in the trait, because each type has other ones. JSON still calls them.
@@ -10213,6 +10507,8 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             ("struct S {\n    pub |\n}", &["fn", "auto fn close(self)"]),
             ("struct S {\n    pub |\n\n    fn close(self) {}\n}", &["fn"]),
             ("enum S {\n    A\n    pub |\n}", &["fn"]),
+            ("extern \"C\" from \"a.h\" {\n    struct A { a: i32 }\n    pub |\n}", &["fn", "struct", "union", "const"]),
+            ("extern \"C\" from \"a.h\" {}\nstruct S {\n    pub |\n}", &["fn", "auto fn close(self)"]),
             (
                 "struct S { a: int }\npub s|",
                 &["fn", "struct", "enum", "const"],
@@ -11051,6 +11347,89 @@ test \"second\" {
         manifest::THIS_KRAKEN.rsplit_once('.').expect("has three numbers").0.to_string()
     }
 
+    /// The files in `examples/` and `tests/` of a library are programs of their own, and use it as all others do.
+    #[test]
+    fn renaming_in_a_library_and_its_examples() {
+        let folder = Folder::new("library_rename");
+        let toml = format!("[package]\nname = \"my-paint\"\nversion = \"1.0.0\"\nkraken = \"{}\"\n", this_middle());
+        let files = [
+            ("src/p.kr", "pub struct Color { pub n: int }\npub fn red() -> Color { return Color(n: own()) }\nfn own() -> int { return 1 }\n"),
+            ("src/names/n.kr", "import \"my_paint\"\npub fn find() -> int { return 1 }\n"),
+            ("examples/show.kr", "import \"my_paint\"\nimport \"more\"\nfn main() { print(my_paint.red().n, more.two()) }\n"),
+            ("examples/more/m.kr", "import red from \"my_paint\"\npub fn two() -> int { return red().n * 2 }\n"),
+            ("examples/own.kr", "fn red() {}\nfn blue() {}\nfn main() { red() }\n"),
+            ("tests/t.kr", "import red as r from \"my_paint\"\ntest \"red\" { assert(r().n == 1) }\n"),
+        ];
+        let write = |path: &str, text: &str| {
+            let path = folder.0.join(path);
+            fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+            fs::write(path, text).expect("a file");
+        };
+        write("kraken.toml", &toml);
+        // Another project in here, which is not a part of the library.
+        write("site/kraken.toml", "[package]\nname = \"site\"\nversion = \"1.0.0\"\n[dependencies]\nmy_paint = { path = \"..\" }\n");
+        write("site/src/main.kr", "import \"my_paint\"\nfn main() { my_paint.red() }\n");
+        files.iter().for_each(|(path, text)| write(path, text));
+        let at = |path: &str| uri_of(&folder.0.join(path));
+        let server = &mut Server::default();
+        let renamed = |server: &mut Server, path: &str, place: (&str, &str), name: &str| {
+            let text = fs::read_to_string(folder.0.join(path)).expect("a file");
+            tell_of(server, "didOpen", &at(path), &text);
+            let reply = ask_of(server, &at(path), place, "rename", &[("newName", name)]);
+            tell_of(server, "didClose", &at(path), &text);
+            if let Some(why) = reply.get("error").get("message").as_str() {
+                return Err(why.to_string());
+            }
+            let changes = reply.get("result").get("changes");
+            let Json::Obj(all) = changes else { panic!("{reply}") };
+            assert!(all.iter().all(|(uri, _)| files.iter().any(|(path, _)| at(path) == *uri)), "{changes}");
+            let after = files.iter().map(|(path, text)| (*path, changed(text, changes.get(&at(path)))));
+            Ok(after.filter(|(path, new)| files.iter().any(|(there, old)| there == path && old != new)).collect::<Vec<_>>())
+        };
+        let want = |old: &str, new: &str| {
+            let with = files[..4].iter().chain(&files[5..]).map(|(path, text)| (*path, text.replace(old, new)));
+            with.filter(|(path, new)| files.iter().any(|(there, old)| there == path && old != new)).collect::<Vec<_>>()
+        };
+        // From the library, from an example, from a file that an example imports, and from a test.
+        let green: Vec<_> = want("red()", "green()").into_iter().map(|(path, text)| (path, text.replace("import red", "import green"))).collect();
+        let test = ("tests/t.kr", files[5].1.replace("import red", "import green"));
+        let green: Vec<_> = green.into_iter().filter(|(path, _)| *path != "tests/t.kr").chain([test]).collect();
+        for (path, place) in [("src/p.kr", ("fn ", "red")), ("examples/show.kr", ("my_paint.", "red")), ("examples/more/m.kr", ("return ", "red")), ("tests/t.kr", ("import ", "red"))] {
+            assert_eq!(renamed(server, path, place, "green").as_ref(), Ok(&green), "{path}");
+        }
+        // The names of one file, and what is private, stay where they are.
+        assert_eq!(renamed(server, "tests/t.kr", ("as ", "r"), "x").map(|all| all.len()), Ok(1));
+        assert_eq!(renamed(server, "src/p.kr", ("fn ", "own"), "one"), Ok(want("own()", "one()")));
+        assert_eq!(renamed(server, "site/src/main.kr", ("my_paint.", "red"), "green").unwrap_err(), "`red` is part of the library `my_paint`, and other programs can use it too");
+        assert_eq!(renamed(server, "examples/own.kr", ("fn ", "red"), "green").map(|all| all.len()), Ok(1));
+
+        let text = files[0].1;
+        tell_of(server, "didOpen", &at("src/p.kr"), text);
+        let reply = ask_of(server, &at("src/p.kr"), ("fn ", "red"), "references", &[]);
+        let mut places: Vec<String> = reply.get("result").as_arr().iter().map(|place| place.get("uri").as_str().unwrap_or_default().replace(&at(""), "")).collect();
+        places.sort();
+        // In the test, these are the name, the `r` after it, and its use.
+        assert_eq!(places, ["examples/more/m.kr", "examples/more/m.kr", "examples/show.kr", "src/p.kr", "tests/t.kr", "tests/t.kr", "tests/t.kr"]);
+        // One example is in the way.
+        write("examples/more/m.kr", &format!("{}fn blue() {{}}\n", files[3].1));
+        let refused = renamed(server, "src/p.kr", ("fn ", "red"), "blue").unwrap_err();
+        assert_eq!(refused, "`blue` is already the name of something else here (in `examples/more/m.kr`)");
+        write("examples/more/m.kr", "import red from \"my_paint\"\nfn (");
+        let refused = renamed(server, "src/p.kr", ("fn ", "red"), "green").unwrap_err();
+        assert!(refused.starts_with("fix the syntax errors") && refused.contains("examples/"), "{refused}");
+        // Without its libraries, no example finds this one, and so nobody knows what it uses.
+        write("examples/more/m.kr", files[3].1);
+        write("kraken.toml", &format!("{toml}[dependencies]\nnames = {{ path = \"../nobody\" }}\n"));
+        let refused = renamed(server, "src/p.kr", ("fn ", "red"), "green").unwrap_err();
+        let start = "repair `kraken.toml` first, so every use can be found: kraken.toml:6:18: the folder `";
+        assert!(refused.starts_with(start) && refused.ends_with("/nobody` does not exist"), "{refused}");
+        write("kraken.toml", &format!("{toml}[dependencies]\nnames = {{ path = \"site\" }}\n"));
+        let refused = renamed(server, "src/p.kr", ("fn ", "red"), "green").unwrap_err();
+        assert!(refused.starts_with("repair the libraries of this project first, so every use can be found: ") && refused.contains("site"), "{refused}");
+        // Nothing else can use this one.
+        assert_eq!(renamed(server, "src/p.kr", ("fn ", "own"), "one"), Ok(want("own()", "one()")));
+    }
+
     #[test]
     fn libraries_of_a_project() {
         let folder = Folder::new("libraries");
@@ -11111,6 +11490,17 @@ test \"second\" {
         let reply = ask_of(server, uri, ("colors/", "\""), "completion", &[]);
         assert_eq!(labels(reply.get("result").clone()), ["names"]);
         tell_of(server, "didChange", uri, main);
+
+        // An example of the library uses it by its own name.
+        let show = "import \"paint\"\nfn main() { print(paint.red()) }\n";
+        write("paint/examples/show.kr", show);
+        let example = &at("paint/examples/show.kr");
+        let sent = tell_of(server, "didOpen", example, show);
+        let mut about = sent.iter().map(|m| m.get("params")).filter(|p| p.get("uri").as_str() == Some(example));
+        assert!(about.next().is_some_and(|p| p.get("diagnostics").as_arr().is_empty()), "{sent:?}");
+        let reply = ask_of(server, example, ("import \"", "paint"), "completion", &[]);
+        assert_eq!(labels(reply.get("result").clone()), ["std", "paint"]);
+        tell_of(server, "didClose", example, show);
 
         // A mistake in the library is shown where the project names it, and everything is checked again after it.
         let on_the_disk = |server: &mut Server| {
@@ -11319,6 +11709,7 @@ test \"second\" {
         let watchers = registration.get("registerOptions").get("watchers");
         let pattern = watchers.as_arr()[0].get("globPattern").as_str();
         assert_eq!(pattern, Some("**/kraken.toml"));
+        assert_eq!(watchers.as_arr()[1].get("globPattern").as_str(), Some("**/kraken.lock"));
     }
 
     #[test]

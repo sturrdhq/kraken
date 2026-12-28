@@ -1,0 +1,195 @@
+import { sort } from "collections"
+import "std/random"
+import { Random } from "std/random"
+import "std/sync"
+
+struct Card {
+    name: str
+    points: int
+}
+
+/// True if each count is close to `expected`. The seeds are fixed, so this always says the same.
+fn close(counts: &[int], expected: int) -> bool {
+    for n in counts {
+        if (n - expected).abs() * 100 > expected * 4 { return false }
+    }
+    return true
+}
+
+/// How often each number from `low` to `high` comes up.
+fn counted[T](dice: &mut Random, low: T, high: T, times: int) -> [int] {
+    let mut counts: [int] = []
+    for _ in 0..(high as i128 - low as i128 + 1) as int { counts.push(0) }
+    for _ in 0..times {
+        let n = dice.int(low, high)
+        assert(low <= n && n <= high)
+        counts[(n as i128 - low as i128) as int] += 1
+    }
+    return counts
+}
+
+fn ordered(items: &[int]) -> [int] {
+    let mut items = items.copy()
+    sort(&mut items)
+    return items
+}
+
+/// Draws numbers with a wait between them, so the task can go on in another thread.
+fn drawn_with_waits() -> [u64] {
+    let mut all: [u64] = []
+    for i in 0..1000 {
+        all.push(random.int(0, u64.max))
+        if i % 100 == 0 { sync.sleep_ms(1) } else { sync.yield_now() }
+    }
+    return all
+}
+
+fn main() {
+    // The same seed gives the same numbers on every computer. These come from a second version in Python.
+    let mut dice = Random.with_seed(42)
+    print(
+        dice.int(1, 6),
+        dice.int(1, 6),
+        dice.int(1, 6),
+        dice.int(int.min, int.max),
+        dice.int(0, u64.max),
+    )
+    print(dice.float(), dice.bool(), dice.bool(), dice.shuffled([1, 2, 3, 4, 5, 6, 7]))
+    let mut again = Random.with_seed(42)
+    let mut other = Random.with_seed(43)
+    print(again.int(0, 1000000), other.int(0, 1000000), Random.with_seed(0).int(0, 1000000))
+
+    // A copy goes on with the same numbers.
+    let mut copied = dice.copy()
+    print(copied.int(0, 1000000) == dice.int(0, 1000000), copied == dice)
+
+    // Every value comes up equally often.
+    print(
+        close(&counted(&mut dice, 1, 6, 600000), 100000),
+        close(&counted(&mut dice, -3i8, 3, 700000), 100000),
+    )
+    print(
+        close(&counted(&mut dice, 0u8, 255, 2560000), 10000),
+        close(&counted(&mut dice, i8.min, i8.max, 2560000), 10000),
+    )
+    print(close(&counted(&mut dice, i64.max - 1, i64.max, 200000), 100000))
+    print(close(&counted(&mut dice, i128.min, i128.min + 9, 1000000), 100000))
+    print(
+        dice.int(5, 5),
+        dice.int(u8.max, u8.max),
+        dice.int(i128.max, i128.max),
+        dice.int(usize.max, usize.max),
+    )
+
+    // Large ranges: about a third is in each third.
+    let mut thirds = [0, 0, 0]
+    for _ in 0..300000 { thirds[dice.int(0, 6000000000000000000 - 1) / 2000000000000000000] += 1 }
+    let mut wide = [0, 0, 0]
+    let third = u128.max / 3
+    for _ in 0..300000 { wide[dice.int(0, third * 3 - 1) / third] += 1 }
+    let mut signs = [0, 0]
+    for _ in 0..200000 { signs[dice.int(i128.min, i128.max) < 0 ? 0 : 1] += 1 }
+    print(close(&thirds, 100000), close(&wide, 100000), close(&signs, 100000))
+
+    // Floats are from 0 up to 1, and spread evenly.
+    let mut tenths = [0; 10].copy()
+    for _ in 0..1000000 {
+        let x = dice.float()
+        assert(x >= 0.0 && x < 1.0)
+        tenths[(x * 10.0) as int] += 1
+    }
+    print(close(&tenths, 100000))
+
+    // All 24 orders of 4 items come up equally often.
+    let mut orders: [str: int] = [:]
+    for _ in 0..240000 {
+        let order = f"{dice.shuffled([1, 2, 3, 4])}"
+        *orders.get_or_insert(order, 0) += 1
+    }
+    let mut counts: [int] = []
+    for _, n in &orders { counts.push(n) }
+    print(orders.len(), close(&counts, 10000))
+
+    // Nothing gets lost, also with items that own memory, and with an empty list.
+    let mut many: [int] = []
+    for i in 0..1000 { many.push(i) }
+    let mixed = dice.shuffled(many.copy())
+    print(mixed == many, ordered(&mixed) == many)
+    let mut cards = [
+        Card(name: "ace", points: 11),
+        Card(name: "ten", points: 10),
+        Card(name: "king", points: 4),
+    ]
+    let mut points = 0
+    for _ in 0..100 {
+        random.shuffle(&mut cards)
+        points += cards[0].points + cards[1].points + cards[2].points
+    }
+    print(points)
+    let mut nothing: [Card] = []
+    random.shuffle(&mut nothing)
+    print(
+        nothing.len(),
+        random.shuffled([str("one")]),
+        random.pick(&nothing).is_none(),
+        dice.pick(&nothing).is_none(),
+    )
+
+    let words = ["a", "b", "c", "d"]
+    let mut picked: [&str: int] = [:]
+    for _ in 0..400000 {
+        let word = dice.pick(&words) else { return }
+        *picked.get_or_insert(*word, 0) += 1
+    }
+    let mut counts: [int] = []
+    for _, n in &picked { counts.push(n) }
+    print(picked.len(), close(&counts, 100000))
+
+    // The functions of the module start somewhere else in each thread and each time.
+    let mut seen: [int: bool] = [:]
+    let mut tasks: [sync.Task[int]] = []
+    for _ in 0..20 { tasks.push(sync.spawn_os(|| random.int(0, int.max))) }
+    for n in sync.wait_each(tasks) { seen[n] = true }
+    for _ in 0..20 { seen[random.int(0, int.max)] = true }
+    for _ in 0..20 { seen[Random.new().int(0, int.max)] = true }
+    print(seen.len())
+    let mut sums = [0, 0]
+    for _ in 0..1000 {
+        let n = random.int(1, 6)
+        let x = random.float()
+        assert(n >= 1 && n <= 6 && x >= 0.0 && x < 1.0)
+        sums[random.bool() ? 0 : 1] += 1
+    }
+    print(sums[0] > 300, sums[1] > 300)
+
+    // A task that goes on in another thread takes the state of that one. With the state of the old thread, two threads
+    // would change it at the same time, and some numbers would come twice.
+    let mut drawing: [sync.Task[[u64]]] = []
+    for _ in 0..100 { drawing.push(sync.spawn(drawn_with_waits)) }
+    let mut all: [u64] = []
+    for some in sync.wait_each(drawing) { for n in some { all.push(n) } }
+    sort(&mut all)
+    let mut twice = 0
+    for i in 1..all.len() { if all[i] == all[i - 1] { twice += 1 } }
+    print(all.len(), twice)
+}
+
+//> 3 4 6 330973030496518805 9758377640694226547
+//> 0.7096110312747778 true false [6, 5, 2, 1, 3, 4, 7]
+//> 447023 688473 626283
+//> true true
+//> true true
+//> true true
+//> true
+//> true
+//> 5 255 170141183460469231731687303715884105727 18446744073709551615
+//> true true true
+//> true
+//> 24 true
+//> false true
+//> 2500
+//> 0 ["one"] true true
+//> 4 true
+//> 60
+//> true true
+//> 100000 0

@@ -27,6 +27,7 @@ use crate::cpu::Cpu;
 use crate::diagnostics::{Failure, why};
 use crate::ir::IrModule;
 use crate::runtime::{KRAKEN_CALLS_C, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
+use crate::sha256::{Sha256, bytes_to_hex};
 use crate::span::SourceFile;
 use crate::types::TypeRegistry;
 
@@ -793,8 +794,8 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
             if is_small { generated_names(function.text).collect() } else { names_in_loops(function.text).collect() }
         };
         let mut calls: Vec<&str> = found[file].iter().flat_map(|(_, function)| calls_of(function)).collect();
-        // A copy can call another small function, so this looks three calls deep.
-        for _ in 0..3 {
+        // A copy can call another small function, so this looks five calls deep. `random.pick` needs that many.
+        for _ in 0..5 {
             let mut names = std::mem::take(&mut calls);
             names.retain(|name| small.contains_key(name) && shared[name].file != file && seen.insert(*name));
             // Always in the same order, or the cache would never have the file.
@@ -1216,6 +1217,9 @@ fn compile_sharded_once(
     if let Some(tls) = &tls_path {
         // After the files that use it, because the linker only takes what is missing at that moment.
         link.arg(tls).args(awslc::LINK);
+        if sharded.asks_system {
+            link.args(awslc::LINK_SYSTEM);
+        }
     }
     c_parts.link(&mut link);
     link.arg("-lm");
@@ -1450,14 +1454,17 @@ KR_CALM extern size_t kr_rt_utf8_encode(uint32_t cp, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_f32(float v, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_f64(double v, uint8_t* out);
 
-KR_CALM extern void kr_rt_print_u64(uint64_t v);
-KR_CALM extern void kr_rt_print_i64(int64_t v);
-KR_CALM extern void kr_rt_print_u128(kr_u128 v);
-KR_CALM extern void kr_rt_print_i128(kr_i128 v);
-KR_CALM extern void kr_rt_print_f32(float v);
-KR_CALM extern void kr_rt_print_f64(double v);
-KR_CALM extern void kr_rt_print_char(uint32_t v);
-KR_CALM extern void kr_rt_print_bool(bool v);
+KR_CALM extern void kr_rt_print_u64(uint64_t v, char after);
+KR_CALM extern void kr_rt_print_i64(int64_t v, char after);
+KR_CALM extern void kr_rt_print_u128(kr_u128 v, char after);
+KR_CALM extern void kr_rt_print_i128(kr_i128 v, char after);
+KR_CALM extern void kr_rt_print_f32(float v, char after);
+KR_CALM extern void kr_rt_print_f64(double v, char after);
+KR_CALM extern void kr_rt_print_char(uint32_t v, char after);
+KR_CALM extern void kr_rt_print_bool(bool v, char after);
+KR_CALM extern void kr_rt_print_text(const uint8_t* text, size_t len, char after);
+KR_CALM extern void kr_rt_show_out(KrStr* to);
+KR_CALM extern void kr_rt_show_stop(void);
 KR_CALM extern void kr_rt_show_start(KrStr* to);
 KR_CALM extern void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints);
 KR_CALM extern void kr_rt_show_str(KrStr* to, KrStrView s, bool prints);
@@ -1517,6 +1524,9 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_print_f64 kr_rt_print_f64
 #define kr_print_char kr_rt_print_char
 #define kr_print_bool kr_rt_print_bool
+#define kr_print_text kr_rt_print_text
+#define kr_show_out kr_rt_show_out
+#define kr_show_stop kr_rt_show_stop
 #define kr_show_start kr_rt_show_start
 #define kr_show_text kr_rt_show_text
 #define kr_show_str kr_rt_show_str
@@ -1815,13 +1825,21 @@ KR_UNUSED static inline size_t kr_fmt_bool(bool b, uint8_t* out) {
     return b ? 4u : 5u;
 }
 KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) { return kr_utf8_encode(cp, out); }
-KR_UNUSED static inline void kr_print_strview(KrStrView v) { if (v.len > 0) fwrite(v.ptr, 1, v.len, stdout); }
-KR_UNUSED static inline void kr_print_str(KrStr s) { if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout); }
+KR_UNUSED static inline void kr_print_strview(KrStrView v, char after) { kr_print_text(v.ptr, v.len, after); }
 KR_UNUSED static inline void kr_show_room(KrStr* to, bool prints) {
-    if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) {
-        fwrite(to->ptr, 1, to->len, stdout);
-        to->len = 0;
+    if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) kr_show_out(to);
+}
+KR_UNUSED static inline void kr_show_own(KrStr* to, KrStr text, bool prints) {
+    size_t copy = text.len < 16u ? 16u : text.len;
+    if (!prints && to->ptr == NULL && text.len > 0 && text.cap <= copy) {
+        *to = text;
+        return;
     }
+    kr_show_str(to, kr_str_as_view(&text), prints);
+    kr_str_drop(&text);
+}
+KR_UNUSED static inline void kr_show_crashed(const bool* crashes) {
+    if (KR_UNLIKELY(*crashes)) kr_show_stop();
 }
 KR_UNUSED static inline bool kr_text_contains(KrStrView s, KrStrView needle) {
     return kr_text_find(s, needle, 0) != KR_NOT_FOUND;
@@ -1994,14 +2012,17 @@ size_t kr_rt_utf8_encode(uint32_t cp, uint8_t* out) { return kr_utf8_encode(cp, 
 size_t kr_rt_fmt_f32(float v, uint8_t* out) { return kr_fmt_f32(v, out); }
 size_t kr_rt_fmt_f64(double v, uint8_t* out) { return kr_fmt_f64(v, out); }
 
-void kr_rt_print_u64(uint64_t v) { kr_print_u64(v); }
-void kr_rt_print_i64(int64_t v) { kr_print_i64(v); }
-void kr_rt_print_u128(kr_u128 v) { kr_print_u128(v); }
-void kr_rt_print_i128(kr_i128 v) { kr_print_i128(v); }
-void kr_rt_print_f32(float v) { kr_print_f32(v); }
-void kr_rt_print_f64(double v) { kr_print_f64(v); }
-void kr_rt_print_char(uint32_t v) { kr_print_char(v); }
-void kr_rt_print_bool(bool v) { kr_print_bool(v); }
+void kr_rt_print_u64(uint64_t v, char after) { kr_print_u64(v, after); }
+void kr_rt_print_i64(int64_t v, char after) { kr_print_i64(v, after); }
+void kr_rt_print_u128(kr_u128 v, char after) { kr_print_u128(v, after); }
+void kr_rt_print_i128(kr_i128 v, char after) { kr_print_i128(v, after); }
+void kr_rt_print_f32(float v, char after) { kr_print_f32(v, after); }
+void kr_rt_print_f64(double v, char after) { kr_print_f64(v, after); }
+void kr_rt_print_char(uint32_t v, char after) { kr_print_char(v, after); }
+void kr_rt_print_bool(bool v, char after) { kr_print_bool(v, after); }
+void kr_rt_print_text(const uint8_t* text, size_t len, char after) { kr_print_text(text, len, after); }
+void kr_rt_show_out(KrStr* to) { kr_show_out(to); }
+void kr_rt_show_stop(void) { kr_show_stop(); }
 void kr_rt_show_start(KrStr* to) { kr_show_start(to); }
 void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints) { kr_show_text(to, text, len, prints); }
 void kr_rt_show_str(KrStr* to, KrStrView s, bool prints) { kr_show_str(to, s, prints); }
@@ -2028,186 +2049,13 @@ void kr_rt_stack_guard_use(uintptr_t low, uintptr_t high) { kr_stack_guard_use(l
 void kr_rt_stack_guard_own(uintptr_t* low, uintptr_t* high) { kr_stack_guard_own(low, high); }
 "#;
 
-// =============================================================================
-// Minimal Zero-Dependency FIPS 180-4 SHA-256 for Content-Addressed Caching
-// =============================================================================
-
-pub(crate) struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bytes: u64,
-}
-
-impl Sha256 {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    pub(crate) fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-                0x1f83d9ab, 0x5be0cd19,
-            ],
-            buf: [0; 64],
-            buf_len: 0,
-            total_bytes: 0,
-        }
-    }
-
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for (&k_i, &w_i) in Self::K.iter().zip(&w) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(k_i)
-                .wrapping_add(w_i);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    pub(crate) fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                Self::compress(&mut self.state, &block);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            Self::compress(&mut self.state, &block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    pub(crate) fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            Self::compress(&mut self.state, &block);
-            self.buf.fill(0);
-        } else {
-            self.buf[self.buf_len..56].fill(0);
-        }
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        Self::compress(&mut self.state, &block);
-
-        let mut out = [0u8; 32];
-        for (i, word) in self.state.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
-    pub(crate) fn hex_digest(self) -> String {
-        bytes_to_hex(&self.finalize())
-    }
-}
-
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::{
         KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H,
-        KRAKEN_OS_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
+        KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
     };
-
-    #[test]
-    fn sha256_matches_nist_vectors() {
-        let h_empty = Sha256::new().hex_digest();
-        assert_eq!(
-            h_empty,
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        let mut h_abc = Sha256::new();
-        h_abc.update(b"abc");
-        assert_eq!(
-            h_abc.hex_digest(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        let mut h_long = Sha256::new();
-        h_long.update(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
-        assert_eq!(
-            h_long.hex_digest(),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-    }
 
     #[test]
     fn runtime_c_exports_hash_keys_cleanly() {
@@ -2303,7 +2151,7 @@ mod tests {
         ];
         let std = [
             KRAKEN_MAP_H, KRAKEN_BYTES_H, KRAKEN_SYS_H, KRAKEN_FS_H, KRAKEN_OS_H, KRAKEN_CLOCK_H, KRAKEN_EXEC_H,
-            KRAKEN_SYNC_H, KRAKEN_NET_H, KRAKEN_TLS_H, KRAKEN_SQLITE_H, KRAKEN_COMPRESS_H,
+            KRAKEN_SYNC_H, KRAKEN_NET_H, KRAKEN_TLS_H, KRAKEN_SQLITE_H, KRAKEN_COMPRESS_H, KRAKEN_RANDOM_H,
         ];
         writers.extend(std);
         let has: HashSet<&str> = generated_names(KR_SHARED_RUNTIME_H).chain(generated_names(KR_TASKS_SHARD_PREAMBLE)).collect();
@@ -2745,6 +2593,7 @@ fn main() {
             runtime::KRAKEN_CLOCK_H,
             runtime::KRAKEN_SYNC_H,
             runtime::KRAKEN_NET_H,
+            awslc::ASKS_SYSTEM,
             runtime::KRAKEN_TLS_H,
             "int main(void) {\n    KrTlsTrust* trust = NULL;\n    if (kr_tls_trust_system(&trust) == 0) ",
             "kr_tls_trust_drop(&trust);\n    puts(\"asked\");\n    return 0;\n}\n",
@@ -2842,6 +2691,21 @@ fn main() {
         assert_eq!(files[0], first);
         assert!(files[1].contains("extern inline __attribute__((gnu_inline)) int kr_fn_few(int v0) {"), "{}", files[1]);
         assert!(!files[1].contains("int kr_fn_many(int v0) {"), "{}", files[1]);
+    }
+
+    #[test]
+    fn copies_are_five_calls_deep() {
+        let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+        let functions = |names: std::ops::RangeInclusive<usize>, make: fn(usize) -> String| names.map(make).collect::<String>();
+        let header = functions(0..=7, |n| format!("extern int kr_fn_call{n}(int v0);\n"));
+        let chain = functions(1..=7, |n| {
+            let body = if n == 7 { "v0".to_string() } else { format!("kr_fn_call{}(v0)", n + 1) };
+            format!("int kr_fn_call{n}(int v0) {{\n    return {body};\n}}\n")
+        });
+        let caller = format!("{start}int kr_fn_call0(int v0) {{\n    return kr_fn_call1(v0);\n}}\n");
+        let files = with_copies_to_inline(&header, &[&format!("{start}{chain}"), &caller]);
+        let is_copied = |n: &usize| files[1].contains(&format!("gnu_inline)) int kr_fn_call{n}(int v0) {{"));
+        assert_eq!((1..=7).filter(is_copied).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
     }
 
     #[test]

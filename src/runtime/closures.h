@@ -62,8 +62,9 @@ KR_UNUSED static inline void kr_closure_drop(uintptr_t f) {
     if (!kr_is_closure(f)) return;
     KrClosureBlock* kept = (KrClosureBlock*)(f & ~KR_CLOSURE_BIT);
 #if defined(KR_CLOSURE_TASKS)
-    /* The last owner has to see everything the others did before they let go. */
-    if (atomic_fetch_sub_explicit(&kept->count, 1, memory_order_acq_rel) != 1) return;
+    /* The last owner has to see everything the others did before they let go. Only that one needs to look for it. */
+    if (atomic_fetch_sub_explicit(&kept->count, 1, memory_order_release) != 1) return;
+    (void)atomic_load_explicit(&kept->count, memory_order_acquire);
 #else
     if (--kept->count != 0) return;
 #endif

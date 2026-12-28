@@ -8,6 +8,7 @@ One program, `kraken`, does everything: it builds, runs, tests, formats and chec
 | [Project File](tool-project.md) | What can stand in `kraken.toml` |
 | [Formatter](tool-fmt.md) | `kraken fmt` |
 | [Linter](tool-lint.md) | `kraken lint` and all of its rules |
+| [kraken reach](tool-reach.md) | What a program and its libraries can use |
 | [Editors](tool-editors.md) | VS Code, Neovim and Zed |
 
 ## The usual day

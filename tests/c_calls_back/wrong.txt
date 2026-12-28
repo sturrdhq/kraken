@@ -4,7 +4,7 @@ error: `atexit` is different in "stdlib.h"
 2 |     fn atexit(f: i32) -> i32
   |                  ^^^ C has `void (*)(void)`
   = note: in C: `int atexit(void (*)(void))`
-  = help: write `fn atexit(f: fn()) -> i32`
+  = help: write `fn atexit(f: fn()) -> i32`. If it can be null, write `f: (fn())?`
 
 error: `call_now` is different in "calls.h"
  --> src/main.kr:8:20
@@ -90,35 +90,200 @@ error: `nothing` is different in "calls.h"
    = note: in C: `int nothing(int (*)(const int *))`
    = help: write `fn nothing(f: &fn(&i32?) -> i32) -> i32`
 
-error: `takes_any` is different in "calls.h"
-  --> src/main.kr:17:21
+error: `clicks` is different in "calls.h"
+  --> src/main.kr:17:32
    |
-17 |     fn takes_any(f: fn()) -> i32
+17 |     fn clicks(clicked: &mut fn(i32, clicked.data), clicked.data)
+   |                                ^^^  ------------ C gives `int`
+   |                                |
+   |                                C gives `void *`
+   = note: in C: `void clicks(void (*)(void *, int), void *)`
+   = help: write `fn clicks(clicked: &mut fn(clicked.data, i32), clicked.data)`
+
+error: `repeats` is different in "calls.h"
+  --> src/main.kr:18:23
+   |
+18 |     fn repeats(times: i32, f.data, f: &mut fn(i64, f.data) -> i32) -> i32
+   |                       ^^^  ------             --- C gives `int`
+   |                       |    |
+   |                       |    C has `int`
+   |                       C has `void *`
+   = note: in C: `int repeats(void *, int, int (*)(int, const void *))`
+   = help: write `fn repeats(f.data, times: i32, f: &mut fn(i32, f.data) -> i32) -> i32`
+
+error: `both` is different in "calls.h"
+  --> src/main.kr:19:40
+   |
+19 |     fn both(a: &fn(a.data), a.data, b: &fn(b.data), b.data)
+   |                                        ^^^^^^^^^^^ C has `void (*)(void *, double)`
+   = note: in C: `void both(void (*)(void *), void *, void (*)(void *, double), void *)`
+   = help: write `fn both(a: &fn(a.data), a.data, b: &fn(b.data, f64), b.data)`
+
+error: `walk` is different in "calls.h"
+  --> src/main.kr:20:48
+   |
+20 |     fn walk(path: *u8, f.data, f: &mut fn(*u8, f.data))
+   |                                                ^^^^^^ C gives `const char *`
+   = note: in C: `void walk(const char *, void *, void (*)(void *, const char *))`
+   = help: write `fn walk(path: *u8, f.data, f: &mut fn(f.data, *u8))`
+
+error: `each_name` is different in "calls.h"
+  --> src/main.kr:21:43
+   |
+21 |     fn each_name(f: &mut fn(f.data, *u8), f.data)
+   |                                           ^^^^^^ C has `const char *`
+   = note: in C: `void each_name(void (*)(void *, const char *), const char *)`
+   = help: write `fn each_name(f: &mut fn(*mut u8, *u8), p2: *u8)`
+
+error: `each_word` is different in "calls.h"
+  --> src/main.kr:22:29
+   |
+22 |     fn each_word(f: &mut fn(f.data), f.data)
+   |                             ^^^^^^ C gives `const char *`
+   = note: in C: `void each_word(void (*)(const char *), void *)`
+   = help: write `fn each_word(f: &mut fn(*u8), p2: *mut u8)`
+
+error: `takes_any` is different in "calls.h"
+  --> src/main.kr:23:21
+   |
+23 |     fn takes_any(f: fn()) -> i32
    |                     ^^^^ C has `void *`
    = note: in C: `int takes_any(void *)`
    = help: write `fn takes_any(f: *mut u8) -> i32`
 
 error: `takes_flag` is different in "calls.h"
-  --> src/main.kr:18:22
+  --> src/main.kr:24:22
    |
-18 |     fn takes_flag(f: &fn()) -> i32
+24 |     fn takes_flag(f: &fn()) -> i32
    |                      ^^^^^ C has `bool`
    = note: in C: `int takes_flag(bool)`
    = help: write `fn takes_flag(f: bool) -> i32`
 
 error: "calls.h" doesn't say which parameters `takes_old` has
-  --> src/main.kr:19:8
+  --> src/main.kr:25:8
    |
-19 |     fn takes_old(f: fn()) -> i32
+25 |     fn takes_old(f: fn()) -> i32
    |        ^^^^^^^^^
    = note: one of them is a function that C calls, so its type has to be compared
    = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
 
 error: "calls.h" doesn't say which parameters `takes_macro` has
-  --> src/main.kr:20:8
+  --> src/main.kr:26:8
    |
-20 |     fn takes_macro(f: fn()) -> bool
+26 |     fn takes_macro(f: fn()) -> bool
    |        ^^^^^^^^^^^
    = note: one of them is a function that C calls, so its type has to be compared
    = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `on_event` is different in "calls.h"
+  --> src/main.kr:27:23
+   |
+27 |     fn on_event(f: fn(i32, f.data) -> i32, f.free, f.data)
+   |                       ^^^  ------          ------  ------ C has `void (*)(void *)`
+   |                       |    |               |
+   |                       |    |               C has `void *`
+   |                       |    C gives `int`
+   |                       C gives `void *`
+   = note: in C: `void on_event(int (*)(void *, int), void *, void (*)(void *))`
+   = help: write `fn on_event(f: fn(f.data, i32) -> i32, f.data, f.free)`
+
+error: `later` is different in "calls.h"
+  --> src/main.kr:28:8
+   |
+28 |     fn later(f: fn(f.data), f.data)
+   |        ^^^^^ C has 3 parameters
+   = note: in C: `void later(void (*)(void *), void *, void (*)(void *))`
+   = help: write `fn later(f: fn(f.data), f.data, f.free)`
+
+error: `threads_keep` is different in "calls.h"
+  --> src/main.kr:29:28
+   |
+29 |     fn threads_keep(count: i32, f.free, f: fn(f.data, i32), f.data)
+   |                            ^^^  ------     --------------- C has `void (*)(void *)`
+   |                            |    |
+   |                            |    C has `int`
+   |                            C has `void (*)(void *)`
+   = note: in C: `void threads_keep(void (*)(void *), int, void (*)(void *), void *)`
+   = help: write `fn threads_keep(f.free, count: i32, f: fn(f.data), f.data)`
+
+error: `always` is different in "calls.h"
+  --> src/main.kr:30:8
+   |
+30 |     fn always(f: fn(i32, f.data) -> i32, f.data, f.free)
+   |        ^^^^^^ C has 2 parameters
+   = note: in C: `void always(int (*)(int, void *), void *)`
+   = help: write `fn always(f: fn(i32, f.data) -> i32, f.data)`
+
+error: `maybe` is different in "calls.h"
+  --> src/main.kr:31:21
+   |
+31 |     fn maybe(f: (fn(u8) -> i32)?) -> i32
+   |                     ^^ C gives `int`
+   = note: in C: `int maybe(int (*)(int))`
+   = help: write `fn maybe(f: (fn(i32) -> i32)?) -> i32`
+
+error: `keep_names` is different in "calls.h"
+  --> src/main.kr:32:47
+   |
+32 |     fn keep_names(f: fn(f.data, *u8), f.data, f.free)
+   |                                               ^^^^^^ C has `void (*)(char *)`
+   = note: in C: `void keep_names(void (*)(void *, const char *), void *, void (*)(char *))`
+   = help: write `fn keep_names(f: fn(f.data, *u8), f.data, p3: fn(*mut u8))`
+
+error: `keep_text` is different in "calls.h"
+  --> src/main.kr:33:24
+   |
+33 |     fn keep_text(f: fn(f.data), f.data, f.free)
+   |                        ^^^^^^   ------  ------ C has `void (*)(const char *)`
+   |                        |        |
+   |                        |        C has `const char *`
+   |                        C gives `const char *`
+   = note: in C: `void keep_text(void (*)(const char *), const char *, void (*)(const char *))`
+   = help: write `fn keep_text(f: fn(*u8), p2: *u8, p3: fn(*u8))`
+
+error: `send_inputs` is different in "calls.h"
+  --> src/main.kr:36:39
+   |
+36 |     fn send_inputs(f: &mut fn(f.data, &spot) -> bool, f.data) -> i32
+   |                                       ^^^^^ C gives `const input *`
+   = note: in C: `int send_inputs(bool (*)(void *, const input *), void *)`
+   = help: write `fn send_inputs(f: &mut fn(f.data, &input) -> bool, f.data) -> i32`
+
+error: `move_input` is different in "calls.h"
+  --> src/main.kr:37:38
+   |
+37 |     fn move_input(f: &fn(&mut input, &mut input)) -> f32
+   |                                      ^^^^^^^^^^ C gives `int *`
+   = note: in C: `float move_input(void (*)(input *, int *))`
+   = help: write `fn move_input(f: &fn(&mut input, &mut i32)) -> f32`
+
+error: "calls.h" doesn't say which parameters `casts` has
+  --> src/main.kr:38:8
+   |
+38 |     fn casts(f: fn(i64), n: i32)
+   |        ^^^^^
+   = note: one of them is a function that C calls, so its type has to be compared
+   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `calls_twice` is different in "calls.h"
+  --> src/main.kr:39:26
+   |
+39 |     fn calls_twice(f: fn(i64), n: i32)
+   |                          ^^^ C gives `int`
+
+error: `asks` is different in "calls.h"
+  --> src/main.kr:40:20
+   |
+40 |     fn asks(f: (fn(i64) -> i32)?, n: i32) -> i32
+   |                    ^^^ C gives `int`
+   = note: in C: `int asks(int (*)(int), int)`
+   = help: write `fn asks(f: (fn(i32) -> i32)?, n: i32) -> i32`
+
+error: `opens` is different in "calls.h"
+  --> src/main.kr:41:34
+   |
+41 |     fn opens(volume: *f32, fill: *mut u8?, user: *mut u8?) -> *mut room?
+   |                                  ^^^^^^^^ C has `void (*)(void *, struct room *, int)`
+   = note: in C: `room *opens(const float *, void (*)(void *, room *, int), void *)`
+   = help: write `fn opens(volume: *f32, fill: fn(*mut u8, *mut room, i32), user: *mut u8?) -> *mut room?`. If it can be null, write `fill: (fn(*mut u8, *mut room, i32))?`
 

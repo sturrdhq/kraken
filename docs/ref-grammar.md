@@ -21,8 +21,15 @@ item        = 'pub'? (const | struct | enum | trait | function)
             | impl | test | extern
 const       = 'const' NAME (':' type)? '=' value
 test        = 'test' TEXT block
-extern      = 'extern' '"C"' 'from' TEXT '{' (c_struct | c_function)* '}'
+extern      = 'extern' '"C"' 'from' TEXT '{' ('pub'? (c_struct | c_const | c_function))* '}'
+c_struct    = ('struct' | 'union') NAME ('{' (NAME ':' type)* '..'? '}')?
+c_const     = 'const' NAME ':' type
+c_function  = 'fn' NAME '(' list(NAME ':' type | c_data | c_free) ')' ('->' type)?
+c_data      = NAME '.' 'data'
+c_free      = NAME '.' 'free'
 ```
+
+A new value of a [struct or union of C](ref-c-structs.md#only-some-fields) can end with `..`: `tm(tm_year: 100, ..)`. In a `c_function`, `c_data` can also stand in the type of a function: `f: &fn(f.data, i32)`. See [C Calls Kraken](ref-c-callbacks.md#a-closure-with-variables).
 
 ## Types and functions
 
@@ -105,7 +112,7 @@ condition   = value
             | 'let' 'mut'? NAME (':' type)? '=' value (';' value)?
 when        = 'when' value '{' arm* '}'
 arm         = pattern ('|' pattern)* block
-pattern     = LITERAL | '_' | NAME ('(' list(NAME) ')')?
+pattern     = '-'? LITERAL | '_' | NAME ('.' NAME)* ('(' list(NAME) ')')?
 ```
 
 Which operator goes first is on the page about [operators](ref-operators.md#which-goes-first). The words in [Keywords](ref-keywords.md) can't be a `NAME`.

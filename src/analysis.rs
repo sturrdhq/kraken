@@ -951,7 +951,9 @@ impl Ty {
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
             // It has no parts and no methods, so its name is enough.
-            TypeKind::CPtr { .. } | TypeKind::Fails { .. } => Ty::Named(fmt_type(ty)),
+            TypeKind::CPtr { .. } | TypeKind::Fails { .. } | TypeKind::CPart { .. } => {
+                Ty::Named(fmt_type(ty))
+            }
             TypeKind::Optional(inner) => Ty::Opt(Box::new(Ty::from_expr(inner))),
             TypeKind::Fn(f) => {
                 let param = |p: &FnTypeParam| {
@@ -959,7 +961,13 @@ impl Ty {
                     (name, Ty::from_expr(&p.ty), from_text(&p.from))
                 };
                 Ty::function(FnTy {
-                    params: f.params.iter().map(param).collect(),
+                    // A program doesn't write the `clicked.data` that C passes on.
+                    params: f
+                        .params
+                        .iter()
+                        .filter(|p| !p.ty.is_c_part())
+                        .map(param)
+                        .collect(),
                     results: results(
                         (&f.return_type, &f.return_from),
                         (&f.error_type, &f.error_from),
@@ -1461,6 +1469,8 @@ pub struct Symbol {
     pub is_for_json: bool,
     /// Its name is from a C header.
     pub is_c: bool,
+    /// A `union` of C.
+    pub is_union: bool,
     /// The trait that a function is declared in, or that the `impl` around it is about.
     pub of_trait: Option<SymbolId>,
     /// The functions of traits that this one stands for. A function that is written in the type itself can
@@ -2102,6 +2112,7 @@ impl Analysis {
             _ => format!("{word}{}: {}", s.name, s.ty),
         };
         match s.kind {
+            Kind::Struct if self.symbols[id].is_union => format!("union {}", self.full_name(id)),
             Kind::Struct => format!("{public}struct {}", self.full_name(id)),
             Kind::Enum => format!("{public}enum {}", self.full_name(id)),
             Kind::Trait => format!("{public}trait {}", self.full_name(id)),
@@ -2572,6 +2583,7 @@ impl Walker {
             is_auto: false,
             is_for_json: false,
             is_c: false,
+            is_union: false,
             of_trait: None,
             stands_for: Vec::new(),
             limits: Vec::new(),
@@ -2937,6 +2949,7 @@ impl Walker {
         let id = self.add(name, kind, full, Ty::Unknown);
         self.symbols[id].is_pub = is_pub;
         self.symbols[id].is_c = is_c;
+        self.symbols[id].is_union = matches!(item, Item::Struct(s) if s.c.as_ref().is_some_and(|c| c.is_union));
         let items = &mut self.modules[self.module];
         items.entry(name.name.clone()).or_insert(id);
         if kind != Kind::Const && !is_c {
@@ -3482,12 +3495,14 @@ impl Walker {
                 Some(TypeKind::Ref { .. }) => "&self",
                 _ => "self",
             });
-        let params = f.params.iter().skip(usize::from(f.has_self));
+        // A call leaves `clicked.data` out.
+        let given = || f.params.iter().filter(|p| !p.ty.is_c_part());
+        let params = given().skip(usize::from(f.has_self));
         // They are declared here and not with the body, which isn't read for every file. A call in
         // another file can still name them, as in `connect(port: 80)`.
         self.block_ends.push(f.body.span.end);
         let mut declared = Vec::new();
-        for param in &f.params {
+        for param in given() {
             let ty = self.ty(&param.ty);
             let param_id = self.add(&param.name, Kind::Param, param.span, ty);
             self.symbols[param_id].parent = Some(id);
@@ -3514,7 +3529,7 @@ impl Walker {
             (name, self.ty(&p.ty), from_text(&p.from))
         };
         let value = Ty::function(FnTy {
-            params: f.params.iter().map(param).collect(),
+            params: given().map(param).collect(),
             results: results.clone(),
             is_closure: false,
         });
@@ -3535,7 +3550,7 @@ impl Walker {
                 for field in &s.fields {
                     let ty = self.ty(&field.ty);
                     let id = self.declare_member(&field.name, Kind::Field, field.span, ty, parent);
-                    self.symbols[id].is_pub = field.is_pub;
+                    self.symbols[id].is_pub = field.is_pub || s.c.is_some();
                 }
             }
             Item::Enum(e) => {
@@ -3754,8 +3769,9 @@ impl Walker {
     fn signature(&mut self, f: &FnDecl) {
         f.type_defaults.iter().for_each(|(_, ty)| self.type_expr(ty));
         for (i, param) in f.params.iter().enumerate() {
-            // `&self` has the type it's written in, but doesn't spell its name.
-            if !(f.has_self && i == 0) {
+            // `&self` has the type it's written in, but doesn't spell its name. In a declaration for C, a type can name a
+            // parameter, so all names come first.
+            if !(f.has_self && i == 0 || f.is_c) {
                 self.type_expr(&param.ty);
             }
             let place = (self.file, param.name.span.start);
@@ -3767,6 +3783,9 @@ impl Walker {
                 // Only C knows what happens to it.
                 self.symbols[id].reads += usize::from(f.is_c);
             }
+        }
+        if f.is_c {
+            f.params.iter().for_each(|param| self.type_expr(&param.ty));
         }
         for ty in [&f.return_type, &f.error_type].into_iter().flatten() {
             self.type_expr(ty);
@@ -3806,6 +3825,7 @@ impl Walker {
             self.slices.extend(slices);
         }
         if self.function.returns_value
+            && !f.is_c
             && !block_exits(&f.body, &self.function.ends)
             && (last == Ty::Void || !ends_with_value(&f.body))
         {
@@ -3872,6 +3892,15 @@ impl Walker {
 
     fn type_expr(&mut self, ty: &TypeExpr) {
         match &ty.kind {
+            // Its parameter can come after it. Another name is a mistake that the checker reports.
+            TypeKind::CPart { of, .. } => {
+                if let Some(id) = self
+                    .lookup(&of.name)
+                    .filter(|id| self.symbols[*id].kind == Kind::Param)
+                {
+                    self.use_symbol(id, of.span);
+                }
+            }
             TypeKind::Named(name) => {
                 if let Some(id) = self.type_param(name) {
                     self.use_symbol(id, ty.span);
@@ -5694,7 +5723,7 @@ impl Walker {
             expr: object,
         } = &place.kind
         {
-            let on = self.expr(object);
+            let on = self.before_dot(object);
             if matches!(on, Ty::TypeName(..) | Ty::Module(_)) {
                 // `Side.Left` makes a new value.
                 break;
@@ -5716,8 +5745,21 @@ impl Walker {
 
     /// The type of `object.field`, with the types in brackets after it.
     fn field_with(&mut self, object: &Expr, field: &Ident, given: Option<Vec<Ty>>) -> Ty {
-        let ty = self.expr(object);
+        let ty = self.before_dot(object);
         self.field_of(ty, object, field, given)
+    }
+
+    /// The type of what stands before a dot. `int.max` belongs to the type, also in a file with a function `int`.
+    fn before_dot(&mut self, object: &Expr) -> Ty {
+        if let ExprKind::Ident(name) = &object.kind
+            && PRIMITIVES.contains(&name.as_str())
+            && self.item_named(object).is_some_and(|id| self.symbols[id].kind == Kind::Fn)
+        {
+            let ty = Ty::TypeName(name.clone(), Vec::new());
+            self.remember(object.span, &ty);
+            return ty;
+        }
+        self.expr(object)
     }
 
     /// The field of `object`, which has this type.
@@ -5869,7 +5911,7 @@ impl Walker {
         if self.item_named(owner).is_some_and(is_item) || self.item_named(inner).is_some() {
             return None;
         }
-        let ty = self.expr(object);
+        let ty = self.before_dot(object);
         if self.are_types(&ty, &field.name, callee) {
             types.iter().for_each(|ty| self.type_expr(ty));
             let given = types.iter().map(|ty| self.ty(ty)).collect();
@@ -6002,7 +6044,7 @@ impl Walker {
                 let is_type =
                     |&id: &SymbolId| matches!(self.symbols[id].kind, Kind::Enum | Kind::Struct);
                 let Some(parent) = self.item_named(name).filter(is_type) else {
-                    let ty = self.expr(object);
+                    let ty = self.before_dot(object);
                     return self.method((whole, callee), ty, object, field, given, args);
                 };
                 if field.name == PROBE {
@@ -6317,6 +6359,9 @@ impl Walker {
     fn check_struct_args(&mut self, id: SymbolId, span: Span, args: &[CallArg]) {
         let owner = self.symbols[id].name.clone();
         let fields = self.members(id);
+        // The rest is zero, in a struct of C. What such a struct needs otherwise is for the checker to say.
+        let has_rest = args.last().is_some_and(CallArg::is_rest);
+        let args = &args[..args.len() - usize::from(has_rest)];
         if args.iter().any(|a| a.name.is_none()) {
             if args.len() != fields.len() {
                 self.error(
@@ -6351,7 +6396,8 @@ impl Walker {
             .map(|&f| self.symbols[f].name.clone())
             .filter(|f| !seen.contains(&f.as_str()))
             .collect();
-        if !missing.is_empty() {
+        let is_union = self.symbols[id].is_union;
+        if !missing.is_empty() && !has_rest && !is_union {
             self.error(
                 "wrong-arguments",
                 format!("this `{owner}` is missing {}", list_names(&missing, "and")),
@@ -6734,7 +6780,7 @@ impl Walker {
                     module,
                     qualifier: Some(q),
                     ..
-                } => self.enum_named(module.as_ref(), q),
+                } => self.enum_named(module.as_deref(), q),
                 Pattern::Variant { name, .. } if all_known => {
                     let mut owners = self
                         .symbols
@@ -6807,7 +6853,7 @@ impl Walker {
         let owners = patterns().filter_map(|pattern| match pattern {
             Pattern::Variant {
                 module, qualifier, ..
-            } => Some(module.iter().chain(qualifier)),
+            } => Some(module.as_deref().into_iter().chain(qualifier)),
             _ => None,
         });
         let owner = owners.last();
@@ -7357,6 +7403,8 @@ fn fn_header(
         .map(|(i, p)| {
             let what = match receiver {
                 Some(receiver) if i == 0 => receiver.to_string(),
+                _ if p.ty.is_c_part() => p.name.name.clone(),
+                _ if f.is_c => format!("{}: {}", p.name.name, fmt_type(&p.ty)),
                 _ => format!("{}: {}", p.name.name, to_type(&p.ty)),
             };
             format!("{what}{}", from_text(&p.from))
@@ -7712,36 +7760,22 @@ fn expr_exits(expr: &Expr, ends: &[Span]) -> bool {
     }
 }
 
-/// Looks for a `break` that belongs to the loop around this block.
-fn has_break(block: &Block) -> bool {
-    fn in_expr(expr: &Expr) -> bool {
-        match &expr.kind {
-            ExprKind::Block(block) => has_break(block),
-            ExprKind::Let { value, .. } => in_expr(value),
-            ExprKind::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                in_expr(cond)
-                    || has_break(then_branch)
-                    || match else_branch.as_deref() {
-                        Some(ElseBranch::If(nested)) => in_expr(nested),
-                        Some(ElseBranch::Block(block)) => has_break(block),
-                        None => false,
-                    }
-            }
-            ExprKind::When { arms, .. } => arms.iter().any(|arm| has_break(&arm.body)),
-            ExprKind::ElseBlock { block, .. } => has_break(block),
-            _ => false,
+/// Whether a `break` in this block, which is the body of a loop, ends that loop. It can be deep in an expression, as in
+/// `all.push(next() else { break })`. One in the list of an inner `for` counts too, because that is before the inner loop.
+fn has_break(body: &Block) -> bool {
+    let mut others: Vec<Span> = Vec::new();
+    let mut found = false;
+    in_block(body, &mut |node| match node {
+        Node::Stmt(stmt) => match &stmt.kind {
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => others.push(body.span),
+            StmtKind::Break => found |= !others.iter().any(|other| other.start <= stmt.span.start && stmt.span.end <= other.end),
+            _ => {}
+        },
+        Node::Expr(expr) => {
+            if let ExprKind::Closure(closure) = &expr.kind { others.push(closure.body.span) }
         }
-    }
-    block.stmts.iter().any(|stmt| match &stmt.kind {
-        StmtKind::Break => true,
-        StmtKind::Expr { expr, .. } => in_expr(expr),
-        StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } => in_expr(value),
-        _ => false,
-    })
+    });
+    found
 }
 
 fn ends_with_value(block: &Block) -> bool {
@@ -8443,7 +8477,8 @@ pub(crate) mod tests {
     #[test]
     fn code_after_exit_never_runs() {
         let main = Path::new("/nowhere/main.kr");
-        let start = "import \"std/os\"\nimport { exit as stop } from \"std/os\"\n\nfn unused() { stop(1) }\nfn exit(n: int) { print(n) }\n\n";
+        let start = "import \"std/os\"\nimport { exit as stop } from \"std/os\"\n\nfn unused() { stop(1) }\nfn exit(n: int) { print(n) }\n\n\
+                     struct P { x: int }\nfn p(n: int) -> int? { return n }\nfn some(n: int) -> [int] { return [n] }\nfn run(f: fn()) { f() }\n\n";
         for (body, never_runs) in [
             ("os.exit(1)", ""),
             ("stop(1)", ""),
@@ -8480,13 +8515,58 @@ pub(crate) mod tests {
                 "while true { if let a = (o else { break }); a == 3 { m = 2 } }\nreturn m",
                 "",
             ),
+            // A `break` can be in every kind of statement and expression.
+            ("while true { break }\nprint(2)", ""),
+            ("while true { let _a = o else { break } }\nprint(2)", ""),
+            ("while true { m = o else { break } }\nprint(2)", ""),
+            ("while true { xs[o else { break }] = 1 }\nprint(2)", ""),
+            ("while true { xs[0] = o else { break } }\nprint(2)", ""),
+            ("while true { return o else { break } }\nprint(2)", ""),
+            ("while true { for i in 0..(o else { break }) { print(i) } }\nprint(2)", ""),
+            ("while true { for i in some(o else { break }) { print(i) } }\nprint(2)", ""),
+            ("while true { print(f\"{o else { break }}\") }\nprint(2)", ""),
+            ("while true { print([1, o else { break }]) }\nprint(2)", ""),
+            ("while true { print([o else { break }; 3]) }\nprint(2)", ""),
+            ("while true { print([1: o else { break }]) }\nprint(2)", ""),
+            ("while true { print([(o else { break }): 1]) }\nprint(2)", ""),
+            ("while true { print(-(o else { break })) }\nprint(2)", ""),
+            ("while true { print(1 + (o else { break })) }\nprint(2)", ""),
+            ("while true { print((o else { break }) + 1) }\nprint(2)", ""),
+            ("while true { print((o else { break }) as u8) }\nprint(2)", ""),
+            ("while true { print(xs[(o else { break })..]) }\nprint(2)", ""),
+            ("while true { print(xs[..(o else { break })]) }\nprint(2)", ""),
+            ("while true { print(xs[o else { break }]) }\nprint(2)", ""),
+            ("while true { print((o else { break }) == 1 ? 2 : 3) }\nprint(2)", ""),
+            ("while true { print(c ? (o else { break }) : 3) }\nprint(2)", ""),
+            ("while true { print(c ? 3 : (o else { break })) }\nprint(2)", ""),
+            ("while true { if (o else { break }) == 1 { print(3) } }\nprint(2)", ""),
+            ("while true { if c { break } }\nprint(2)", ""),
+            ("while true { if c { print(3) } else { break } }\nprint(2)", ""),
+            ("while true { if c { print(3) } else if n == 1 { break } }\nprint(2)", ""),
+            ("while true { if let a = p(o else { break }) { print(a) } }\nprint(2)", ""),
+            ("while true { when o else { break } { 1 { print(3) } _ {} } }\nprint(2)", ""),
+            ("while true { when n { 1 { break } _ {} } }\nprint(2)", ""),
+            ("while true { xs.push(o else { break }) }\nprint(2)", ""),
+            ("while true { print(some(o else { break })[0]) }\nprint(2)", ""),
+            ("while true { print(some(o else { break }).len()) }\nprint(2)", ""),
+            ("while true { print(P(x: o else { break }).x) }\nprint(2)", ""),
+            ("while true { print(p(o else { break }) else 3) }\nprint(2)", ""),
+            ("while true { print(o else (o else { break })) }\nprint(2)", ""),
+            ("while true { print(p(o else { break }) else { return 3 }) }\nprint(2)", ""),
+            ("while true { let _a = { print(3)\n(o else { break }) } }\nprint(2)", ""),
+            // One that ends another loop.
+            ("while true { while c { break } }\nprint(2)", "print(2)"),
+            ("while true { for i in xs { if i == 1 { break } } }\nprint(2)", "print(2)"),
+            ("while true { for i in xs { print(o else { break }, i) } }\nprint(2)", "print(2)"),
+            ("while true { run(|| { while true { break } }) }\nprint(2)", "print(2)"),
+            ("while true { while c { break }\nif c { break } }\nprint(2)", ""),
             ("let stop = 2\nprint(stop)", ""),
             ("os.eprint(\"a\")\nprint(2)", ""),
             // Another function with the same name.
             ("exit(1)\nprint(2)", ""),
         ] {
             let src = format!(
-                "{start}fn f(n: int, o: int?, c: bool) -> int {{\nlet mut m = 1\n{body}\n}}\n\nfn main() {{ unused(); print(f(1, none, true)) }}\n"
+                "{start}fn f(n: int, o: int?, c: bool) -> int {{\nlet mut m = 1\nlet mut xs = [1, 2]\n{body}\n}}\n\nfn main() {{ unused(); print(f(1, none, true)) }}\n"
             );
             let mut unsaved = modules::Unsaved::new();
             unsaved.insert(main.to_path_buf(), src.clone());
@@ -9071,7 +9151,8 @@ fn up() -> Up { return Up(n: 1) }
         edits.retain(|(at, _)| !gone.iter().any(|f| f.start <= at.start && at.end <= f.end));
         edits.extend(gone.iter().map(|f| (*f, String::new())));
         // JSON knows `encode` by the full name of the trait, and in one text the trait has another name.
-        let files = project.files.iter().filter(|file| !file.path.ends_with("collections/json.kr"));
+        let of_json = ["collections/json.kr", "uuid/json.kr"];
+        let files = project.files.iter().filter(|file| !of_json.iter().any(|name| file.path.ends_with(name)));
         let texts = files.map(|file| {
             let end = file.start + file.source.src.len();
             let here = edits

@@ -1,4 +1,5 @@
 use super::answers::{BorrowTypes, Leaf};
+use super::c_structs::ZERO_REST;
 use super::limits::STORE_BY_LIMIT;
 use super::own_names::Used;
 use super::*;
@@ -359,8 +360,8 @@ impl<'a> FnChecker<'a> {
             return self.check_user_fn_call(&sig, None, args, span);
         }
         if let Some(mut sig) = self.registry.functions.get(fname).cloned() {
-            if self.registry.c_functions.contains(fname) && sig.params.len() == args.len() {
-                if self.closure_uses_outside(&sig, args) {
+            if self.registry.c_functions.contains(fname) {
+                if self.cant_go_to_c(&sig, args) {
                     return ExprInfo::error();
                 }
                 let given = self.c_call(&sig, args);
@@ -832,6 +833,10 @@ impl<'a> FnChecker<'a> {
         };
         let arg_spans: Vec<Span> = (0..sig.params.len()).map(arg_span).collect();
 
+        // What C can change through a pointer.
+        let is_in_c = self.registry.c_functions.contains(&sig.name);
+        let is_address = |ty: &Type| is_in_c && matches!(ty, Type::Ref { mutable: true, .. });
+
         let mut object_root = None;
         // The fields of one value never lead to the same data if something can change it. So `x.a.add(x.b)` can't go wrong.
         let object = receiver.as_ref().and_then(|(object, _)| field_path(object));
@@ -941,12 +946,19 @@ impl<'a> FnChecker<'a> {
 
             // Lock all borrows held by this argument for the evaluation of all subsequent arguments!
             // Catches `f(&xs[0], grow(&mut xs))`, `f(&x, consume(x))`, `swap(&mut x, &mut x)`.
-            self.hold_argument(&info);
+            if is_address(pty) {
+                self.hold_address(&info);
+            } else {
+                self.hold_argument(&info);
+            }
 
             arg_infos.push(info);
         }
 
         self.unlock_to(lock_start);
+        for i in (0..arg_infos.len()).filter(|&i| is_address(&sig.params[i].1)) {
+            self.check_address_alone(i, &arg_infos, &arg_spans, all_args(args));
+        }
         // A method that takes its object holds it like any other argument.
         if self_count == 1 && matches!(sig.params[0].1, Type::Ref { .. } | Type::StrView) {
             self.check_receiver_conflicts(sig, &arg_infos, &arg_spans, &apart);
@@ -1124,6 +1136,17 @@ impl<'a> FnChecker<'a> {
             self.waiting.push(ClosingValue::new(info));
         }
         self.lock_for_call(&info.borrowed_vars);
+    }
+
+    /// The same for a `&mut T` that goes to C. Only the address is needed until C runs, so the arguments after it can
+    /// still read the data: `fill(&mut xs, xs.len())`. But nothing may move it. `check_address_alone` does the rest.
+    fn hold_address(&mut self, info: &ExprInfo) {
+        for b in &info.borrowed_vars {
+            if matches!(self.vars[b.target].ty, Type::Ref { .. }) {
+                self.pinned.push(b.target);
+            }
+            self.lock(BorrowEntry { mutable: false, ..b.clone() }, true);
+        }
     }
 
     /// What is held now. `unlock_to` lets go of everything that comes after it.
@@ -1897,8 +1920,18 @@ impl<'a> FnChecker<'a> {
                 .with_some_help(maker.map(|maker| format!("use `{name}.{maker}(...)` instead")));
             self.report(found);
         }
-        let all_named = args.iter().all(|a| a.name.is_some());
-        let all_positional = args.iter().all(|a| a.name.is_none());
+        let (rest, args) = match args.split_last() {
+            Some((last, before)) if last.is_rest() => (Some(last.span), before),
+            _ => (None, args),
+        };
+        if !self.check_c_values(name, args, rest, span) {
+            self.check_args(args);
+            return ExprInfo::error();
+        }
+        let is_union = self.registry.is_c_union(name);
+        // Without names, the values are for all fields in their order.
+        let all_named = args.iter().all(|a| a.name.is_some()) || rest.is_some();
+        let all_positional = args.iter().all(|a| a.name.is_none()) && rest.is_none();
 
         if !args.is_empty() && !all_named && !all_positional {
             self.mistake(
@@ -1951,6 +1984,11 @@ impl<'a> FnChecker<'a> {
                     max_depth = max_depth.max(info.value_depth);
                     min_write_depth = min_write_depth.min(info.write_depth);
                     combine_borrows(&mut borrows, self.pointers_of_field(info, &made, fname));
+                    if is_union {
+                        let path = vec![UnionStep::Field(fname.clone())];
+                        let change = UnionChange { union: name.to_string(), path, span: arg.span };
+                        self.findings.union_changes.push(change);
+                    }
                 } else {
                     let found = Diagnostic::error(format!("`{name}` has no field `{fname}`"), arg.span)
                         .with_code("no-such-member");
@@ -1959,10 +1997,12 @@ impl<'a> FnChecker<'a> {
                 }
             }
             for (fname, _, place) in &def.fields {
-                if !provided.contains_key(fname.as_str()) {
+                if !provided.contains_key(fname.as_str()) && rest.is_none() && !is_union {
+                    let help = self.registry.c_layouts.contains_key(name).then_some(ZERO_REST);
                     let found = Diagnostic::error(format!("missing field `{fname}` in `{name}` constructor"), span)
                         .with_code("missing-field")
-                        .with_label(*place, "defined here");
+                        .with_label(*place, "defined here")
+                        .with_some_help(help);
                     self.report(found);
                 }
             }
@@ -2098,6 +2138,7 @@ impl<'a> FnChecker<'a> {
                 write_depth: obj.write_depth,
                 key_borrows: prev_key_borrows,
                 closer: None,
+                unions: None,
             };
             return (place, ref_targets, obj.value_depth, obj.write_depth);
         }
@@ -2160,6 +2201,7 @@ impl<'a> FnChecker<'a> {
             write_depth,
             key_borrows: prev_key_borrows,
             closer: None,
+            unions: None,
         };
         (place, ref_targets, val_depth, write_depth)
     }
@@ -3019,7 +3061,8 @@ impl<'a> FnChecker<'a> {
 
             _ => {
                 let mut found = self.no_method(&recv.ty, method);
-                if let Some(help) = self.form_since_change(&recv.ty, object, method) {
+                let form = self.form_since_change(&recv.ty, object, method);
+                if let Some(help) = form.or_else(|| self.only_with_lock(&recv.ty, object, method)) {
                     found = found.with_help(help);
                 }
                 self.report(found);
@@ -3092,7 +3135,10 @@ impl<'a> FnChecker<'a> {
         }
         if !elem_ty.is_error() {
             let compared = self.registry.compared(elem_ty);
-            if compared.has_function {
+            if let Some(owner) = &compared.unknown {
+                let found = self.unknown_compared(owner, &format!("cannot call `.{name}()` on this"), span);
+                self.report(found);
+            } else if compared.has_function {
                 let seq_label = match array_len {
                     Some(len) => format!("[{elem_ty}; {len}]"),
                     None => format!("[{elem_ty}]"),

@@ -152,7 +152,7 @@ pub fn red() -> int { return 31 }
 --- colors/src/main.kr
 fn main() {}
 $ shop run
-! `../colors` is a program and not a library, because it has a `main.kr`
+! `../colors` is a program and not a library, because it has `../colors/src/main.kr`
 
 === a_program_deeper_inside
 --- shop/kraken.toml
@@ -171,7 +171,7 @@ fn main() {}
 $ shop run
 ! `../colors` is a program and not a library
 $ colors check
-! is a program and not a library
+! this is a program and not a library, because it has `src/tools/main.kr`
 
 === names_that_a_mac_has_only_once
 --- shop/kraken.toml
@@ -484,6 +484,17 @@ $ colors check
 ! cannot find default entry file `src/main.kr`
 ! For a library, add `kraken = "0.
 
+=== a_library_without_code
+--- my-colors/kraken.toml
+library my-colors
+--- main/kraken.toml
+library main
+$ my-colors check
+! there is no code in `src` yet
+! help: for a library, create a file such as `src/my_colors.kr`. For a program, create `src/main.kr`
+$ main check
+! create a file such as `src/my_main.kr`
+
 === a_kraken_that_is_no_version
 --- shop/kraken.toml
 program shop
@@ -665,7 +676,7 @@ library colors
 --- colors/src/c.kr
 pub fn red() -> int { return 31 }
 $ shop run
-! missing `path` in `colors`
+! missing `git` or `path` in `colors`
 ! kraken.toml:5:
 
 === an_unknown_key_for_a_library
@@ -761,8 +772,8 @@ library colors
 --- colors/src/c.kr
 pub fn red() -> int { return 31 }
 $ shop run
-! libraries from git are not supported yet
-! kraken.toml:5:
+! there is no `kraken.lock`, which says what each library has to be
+! run `kraken add`
 
 === inside_of_the_own_code
 --- shop/kraken.toml
@@ -866,6 +877,79 @@ library deep
 --- deep/src/d.kr
 $ shop run
 ! `colors` is the name of this library itself
+
+=== an_example_of_a_wrong_library
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+extern "C" from "stdlib.h" { fn abs(x: i32) -> i32 }
+pub fn red() -> int { return 1 }
+--- colors/src/x.kr
+fn main() {}
+--- colors/examples/show.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/examples/hidden.kr
+import "colors"
+fn main() { print(colors.blue()) }
+$ colors run examples/show.kr
+! a library can't use C yet
+! src/c.kr:1:1
+
+=== an_example_of_a_library_whose_name_is_no_word
+--- colors/kraken.toml
+[package]
+name = "my-colors"
+version = "1.4.0"
+kraken = "0.3"
+--- colors/src/c.kr
+pub fn red() -> int { return 1 }
+--- colors/examples/show.kr
+import "my-colors"
+fn main() {}
+--- colors/examples/other.kr
+import "my-paint"
+fn main() {}
+--- fn/kraken.toml
+library fn
+--- fn/src/c.kr
+pub fn red() -> int { return 1 }
+--- fn/examples/show.kr
+import "fn"
+fn main() {}
+$ colors run examples/show.kr
+! `my-colors` is not a valid module name
+! help: write `"my_colors"`
+$ colors run examples/other.kr
+! help: use only letters, digits, and `_`
+$ fn run examples/show.kr
+! `fn` is a keyword
+! help: change `name` in `kraken.toml` to `my_fn`
+
+=== a_library_with_the_name_of_this_one
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 1 }
+--- paint/kraken.toml
+library paint
+--- paint/src/c.kr
+pub fn red() -> int { return 1 }
+$ colors add ../paint --as colors
+! `colors` is the name of this library itself
+! help: give it another name here: `kraken add ../paint --as my_colors`
+
+=== an_example_that_uses_something_private
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+fn blue() -> int { return 1 }
+--- colors/examples/show.kr
+import "colors"
+fn main() { print(colors.blue()) }
+$ colors run examples/show.kr
+! blue
+! private
 
 === a_module_of_the_program
 --- shop/kraken.toml
@@ -1085,3 +1169,17 @@ pub fn make() -> Color { return Color(y: 1) }
 $ shop run
 ! `util.Color of x`
 ! `util.Color of y`
+
+=== a_folder_with_the_name_of_the_library
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/examples/show.kr
+import "colors/more"
+fn main() { print(more.two()) }
+--- colors/examples/colors/more/m.kr
+pub fn two() -> int { return 2 }
+$ colors check examples/show.kr
+! cannot find module "colors/more"
+! note: `colors` is the library itself, not the folder `examples/colors`

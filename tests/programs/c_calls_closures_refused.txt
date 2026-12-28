@@ -1,0 +1,162 @@
+=== other_part
+extern "C" from "x.h" {
+    fn a(f: &fn(f.user), f.data)
+}
+
+fn main() {}
+//> `f` has no `user`
+//> a function for C can have `f.data`, the `void *` that belongs to it, and `f.free`, the function that frees that
+
+=== c_does_not_get_it
+extern "C" from "x.h" {
+    fn a(f: &fn(f.data))
+}
+
+fn main() {}
+//> C doesn't get `f.data`
+//> write `f.data` as a parameter too, where C takes the `void *` for `f`
+
+=== the_function_does_not_get_it
+extern "C" from "x.h" {
+    fn a(f: &fn(i32), f.data)
+}
+
+fn main() {}
+//> `f` doesn't get `f.data`
+//> write `f.data` in its type too, where C gives it back: `fn(f.data)`
+
+=== data_of_nothing
+extern "C" from "x.h" {
+    fn a(g.data, f: &fn(f.data), f.data)
+}
+
+fn main() {}
+//> there is no parameter `g` here
+
+=== data_of_a_number
+extern "C" from "x.h" {
+    fn a(n: i32, n.data)
+}
+
+fn main() {}
+//> `n` is no function
+
+=== twice_in_the_function
+extern "C" from "x.h" {
+    fn a(f: &fn(f.data, f.data), f.data)
+}
+
+fn main() {}
+//> `f` gets its `data` twice
+
+=== twice_for_c
+extern "C" from "x.h" {
+    fn a(f: &fn(f.data), f.data, f.data)
+}
+
+fn main() {}
+//> duplicate parameter `f.data` in `a`
+
+=== data_of_the_other_one
+extern "C" from "x.h" {
+    fn a(f: &fn(g.data), f.data, g: &fn(g.data), g.data)
+}
+
+fn main() {}
+//> this belongs to `g`, and not to `f`
+
+=== data_in_the_call
+extern "C" from "x.h" {
+    fn a(f: &fn(f.data), f.data)
+}
+
+fn main() { a(|| print(1), 2) }
+//> `a` takes 1 argument, found 2
+
+=== no_arguments
+extern "C" from "x.h" {
+    fn a(f: &fn(f.data), f.data)
+}
+
+fn main() { a() }
+//> `a` takes 1 argument, found 0
+
+=== two_parameters
+extern "C" from "x.h" {
+    fn a(f: &fn(f.data, i32), f.data)
+}
+
+fn main() { a(|x, y| print(x)) }
+//> this closure has 2 parameters, but it gets 1
+//> it has to fit `fn(i32)`
+
+=== changes_in_one_that_reads
+extern "C" from "x.h" {
+    fn a(f: &fn(f.data), f.data)
+}
+
+fn main() {
+    let mut n = 0
+    a(|| { n += 1 })
+    print(n)
+}
+//> this closure can't change `n`
+//> only a function that takes a `&mut fn(..)` lets a closure change something
+
+=== no_data_declared
+extern "C" from "x.h" {
+    fn a(f: &fn(i32))
+}
+
+fn main() {
+    let n: i32 = 1
+    a(|x| print(x + n))
+}
+//> this closure can't use `n`
+//> if C has a `void *` for it, declare that: `f: &fn(f.data), f.data`
+
+=== c_has_it_already
+extern "C" from "x.h" {
+    fn a(xs: *mut i32, f: &fn(f.data), f.data)
+}
+
+fn main() {
+    let mut xs: [i32] = [1]
+    a(&mut xs, || print(xs.len()))
+}
+//> cannot borrow `xs` more than once in the same call when one borrow is `&mut`
+
+=== two_that_change_the_same
+extern "C" from "x.h" {
+    fn a(f: &mut fn(f.data), f.data, g: &mut fn(g.data), g.data)
+}
+
+fn main() {
+    let mut n = 0
+    a(|| { n += 1 }, || { n += 2 })
+    print(n)
+}
+//> cannot mutate `n` while it is borrowed
+
+=== what_c_gives_gets_out
+extern "C" from "x.h" {
+    fn a(f: &mut fn(f.data, &i32), f.data)
+}
+
+fn main() {
+    let zero: i32 = 0
+    let mut last = &zero
+    a(|one| { last = one })
+    print(last)
+}
+//> cannot assign a shorter-lived borrow into `last`
+
+=== a_part_outside_of_c
+extern "C" from "x.h" {
+    fn a()
+}
+
+fn b(f.data) {}
+
+fn main() {}
+//> expected `:`, found `.`

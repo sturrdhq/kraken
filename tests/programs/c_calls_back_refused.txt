@@ -25,6 +25,45 @@ fn main() {}
 //> C doesn't know the type `fn()`
 //> C can't give a function to Kraken yet
 
+=== an_optional_function_that_C_gives_back
+extern "C" from "stdlib.h" {
+    fn call(f: fn()) -> (fn())?
+}
+
+fn main() {}
+//> C doesn't know the type `(fn())?`
+//> C can't give a function to Kraken yet
+
+=== an_optional_closure
+extern "C" from "stdlib.h" {
+    fn call(f: (&fn(i32))?)
+}
+
+fn main() {}
+//> C doesn't know the type `(&fn(i32))?`
+//> leave out the `&`: `(fn(i32))?`
+
+=== none_for_a_function_that_has_to_be_there
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn()) -> i32
+}
+
+fn main() { atexit(none) }
+//> `f` can't be `none` here
+//> if it can, declare `f: (fn())?`
+
+=== an_optional_function_in_a_variable
+extern "C" from "stdlib.h" {
+    fn atexit(f: (fn())?) -> i32
+}
+
+fn main() {
+    let f: (fn())? = none
+    atexit(f)
+}
+//> C can only get a function that is written here by its name
+//> write the name of a function, or a closure that uses nothing from outside
+
 === a_signal
 extern "C" from "signal.h" {
     fn signal(number: i32, f: fn(i32))
@@ -169,3 +208,34 @@ fn main() {
     print(last)
 }
 //> this closure can't use `last`
+
+=== a_struct_that_only_c_knows
+extern "C" from "calls.h" {
+    struct sqlite3
+    fn each(f: &fn(&mut sqlite3))
+}
+
+fn main() {}
+//> `sqlite3` is a struct of C, so only a pointer to it can be used
+//> write `*mut sqlite3`, or `*sqlite3` if C only reads it
+
+=== a_struct_itself
+extern "C" from "calls.h" {
+    struct spot { x: f32, y: f32 }
+    fn each(f: &fn(spot))
+}
+
+fn main() {}
+//> C doesn't know the type `spot`
+//> a function that C calls can't take or give the struct itself yet. If C gives a pointer to it, write `&spot`
+
+=== a_struct_of_kraken
+extern "C" from "calls.h" {
+    fn each(f: &fn(&Spot))
+}
+
+struct Spot { x: f32, y: f32 }
+
+fn main() {}
+//> C doesn't know the type `&Spot`
+//> declare the struct in the `extern` block, and use a pointer to it

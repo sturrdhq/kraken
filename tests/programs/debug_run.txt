@@ -410,3 +410,151 @@ fn main() {
 //> <fn> <fn> [<fn>] <fn> <fn> [<fn>]
 //> t<fn>, 7<fn>7
 //> / <fn> [<fn>, <fn>] / <fn> [<fn>, <fn>] <fn> <fn>
+
+=== closures_in_a_string
+--- main.kr
+import "std/sync"
+
+// Every way in which the `string` of a type can use a closure.
+fn call(f: &fn() -> int) -> int { return f() }
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+fn double(x: int) -> int { return x * 2 }
+fn apply(f: &fn(int) -> int, x: int) -> int { return f(x) }
+
+struct Inline { n: int }
+impl Debug for Inline { fn string(&self) -> str { return f"inline {call(|| self.n + 1)}" } }
+
+struct Before { xs: [int] }
+impl Debug for Before {
+    fn string(&self) -> str {
+        let mut sum = 0
+        each(&self.xs, |x| { sum += x })
+        let big = self.xs.map(|x| x * 10).filter(|x| x > 10)
+        return f"before {sum} {big}"
+    }
+}
+
+struct Nested { n: int }
+impl Debug for Nested {
+    fn string(&self) -> str { return f"nested {call(|| call(|| self.n) + call(|| 1))}" }
+}
+
+struct Branch { n: int }
+impl Debug for Branch {
+    fn string(&self) -> str {
+        if self.n > 1 { return f"many {call(|| self.n)}" }
+        return if self.n == 1 { f"one {call(|| 1)}" } else { f"none {call(|| 0)}" }
+    }
+}
+
+// Kept in a variable, and with something taken along.
+struct Kept { n: int }
+impl Debug for Kept {
+    fn string(&self) -> str {
+        let n = self.n
+        let f = |x: int| x + n
+        return f"kept {f(1)} {apply(&f, 2)} {apply(double, 3)}"
+    }
+}
+
+struct Task { n: int }
+impl Debug for Task {
+    fn string(&self) -> str {
+        let n = self.n
+        let t = sync.spawn(|| n * 3)
+        return f"task {t.wait()} {sync.catch_panic(|| n + 1) else -1}"
+    }
+}
+
+struct Guarded { m: sync.Mutex[int] }
+impl Debug for Guarded {
+    fn string(&self) -> str { return f"guarded {self.m.with_lock(|n| *n)}" }
+}
+
+struct Pair[T] { a: T, b: T }
+impl Debug for Pair[T] {
+    fn string(&self) -> str { return f"pair {self.a} {self.b} {call(|| 2)}" }
+}
+
+enum Shape { Circle(int), Dot }
+impl Debug for Shape {
+    fn string(&self) -> str {
+        return when self {
+            Circle(r) { f"circle {call(|| r)}" }
+            Dot { f"dot {call(|| 0)}" }
+        }
+    }
+}
+
+struct Outer { inner: Inline, all: [Nested] }
+
+// Nobody shows this one.
+struct Unused { n: int }
+impl Debug for Unused { fn string(&self) -> str { return f"unused {call(|| self.n)}" } }
+
+fn main() {
+    print(Inline(n: 1), Before(xs: [1, 2, 3]))
+    print(Nested(n: 4))
+    for n in 0..3 { print(Branch(n: n)) }
+    print(Kept(n: 5))
+    print(Task(n: 6))
+    print(Guarded(m: sync.Mutex.new(7)))
+    print(Pair(a: 1, b: 2), Pair(a: Inline(n: 8), b: Inline(n: 9)))
+    print([Shape.Circle(3), Shape.Dot])
+    let o = Outer(inner: Inline(n: 1), all: [Nested(n: 2), Nested(n: 3)])
+    print(o)
+    let text = f"{o} {Kept(n: 1)}"
+    print(text.len(), text)
+    print(Unused(n: 1).n)
+}
+//> inline 2 before 6 [20, 30]
+//> nested 5
+//> none 0
+//> one 1
+//> many 2
+//> kept 6 7 6
+//> task 18 7
+//> guarded 7
+//> pair 1 2 2 pair inline 9 inline 10 2
+//> [circle 3, dot 0]
+//> Outer(inner: inline 2, all: [nested 3, nested 4])
+//> 60 Outer(inner: inline 2, all: [nested 3, nested 4]) kept 2 3 6
+//> 1
+
+=== a_text_that_is_taken_over
+--- main.kr
+// `f"{value}"` is the text that `string` made: one that fits, one with room that nobody needs, and one with room only.
+struct Made { n: usize, room: usize }
+
+impl Debug for Made {
+    fn string(&self) -> str {
+        let mut out = str("")
+        out.reserve(self.room)
+        for i in 0..self.n { out.push_str(f"{i % 10}") }
+        return out
+    }
+}
+
+struct Pair { a: Made, b: Made? }
+
+fn main() {
+    for n in [0usize, 1, 15, 16, 17, 40] {
+        for room in [0usize, 1, 16, 20, 21, 50, 1000] {
+            let made = Made(n: n, room: room)
+            let mut alone = f"{made}"
+            let wrong = alone.len() != n || alone != made.string()
+            alone.push_str("!")
+            let mut added = str("")
+            added.push_str(f"{made}{made}")
+            let all = f"{made}, {added} {Pair(a: Made(n: n, room: room), b: none)}"
+            if wrong || alone != f"{made}!" || added.len() != 2 * n || all.len() != 4 * n + 21 {
+                print(n, room, alone, added, all)
+            }
+        }
+    }
+    let one = Made(n: 3, room: 100)
+    let mut texts: [str] = []
+    for _ in 0..3 { texts.push(f"{one}") }
+    print(texts, f"{Pair(a: Made(n: 0, room: 9), b: one)}")
+}
+//> ["012", "012", "012"] Pair(a: , b: 012)

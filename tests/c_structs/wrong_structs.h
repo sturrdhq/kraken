@@ -38,3 +38,4 @@ typedef struct { int n; char data[]; } open;
 typedef struct { _Alignas(32) int n; } far;
 typedef struct { _Atomic int n; } atom;
 typedef struct hidden hidden;
+typedef struct { int n; char all[20 << 20]; } huge;

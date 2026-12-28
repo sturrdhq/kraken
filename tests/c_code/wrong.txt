@@ -97,7 +97,7 @@ error: `each` is different in "store.h"
 15 |     fn each(f: *u8)
    |                ^^^ C has `void (*)(int)`
    = note: in C: `void each(void (*)(int))`
-   = help: write `fn each(f: fn(i32))`
+   = help: write `fn each(f: fn(i32))`. If it can be null, write `f: (fn(i32))?`
 
 error: the C function `gone` can't be used here
   --> src/main.kr:16:8
@@ -162,7 +162,7 @@ error: `free_text` is different in "store.h"
    = note: in C: `void free_text(void *)`
    = help: write `fn free_text(p: *mut u8)`
 
-error: `TWICE` is different in "store.h"
+error: the macro `TWICE` in "store.h" can't be used like this
   --> src/main.kr:24:8
    |
 24 |     fn TWICE(x: i32) -> u8

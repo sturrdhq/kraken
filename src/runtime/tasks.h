@@ -57,9 +57,7 @@ void __tsan_release(void* at);
 #endif
 #endif
 
-/* For ThreadSanitizer, a task and its worker are two threads. These few functions hand
- * over between them, so it should not look at what they use. */
-#define KR_NO_THREAD_CHECK KR_UNUSED __attribute__((no_sanitize("thread")))
+/* These few functions hand over between a task and its worker. */
 #define KR_HANDOVER KR_NOINLINE KR_NO_THREAD_CHECK
 
 /* What this task or thread did before `gives`, has happened for whoever `takes` it. */
@@ -668,7 +666,11 @@ KR_UNUSED static uint8_t* kr_stack_get(KrWorker* w) {
  *
  * Saves on the stack what a C function has to keep for its caller, stores where that
  * is, and goes on with another stack in the same way. A new stack looks as if it had
- * stopped just before `kr_task_main`. */
+ * stopped just before `kr_task_main`.
+ *
+ * clang has to think that every variable that other files can see may change here. The
+ * random numbers need that, see `kr_random_moved`. So neither this nor a function that
+ * waits may be `pure` or `const`, and `-flto` isn't possible. */
 
 #if defined(__has_attribute)
 #if __has_attribute(disable_sanitizer_instrumentation)
@@ -1867,9 +1869,11 @@ KR_UNUSED static size_t kr_limits_check(void) {
 }
 
 #if defined(KR_CALLED_BY_C)
-static void kr_c_wait_starts(KrWait* w, int64_t limit); /* in callbacks.h */
+static void kr_c_keeps_thread(void); /* in callbacks.h */
+static void kr_c_wait_starts(KrWait* w, int64_t limit);
 static void kr_c_wait_ends(void);
 #else
+#define kr_c_keeps_thread() ((void)0)
 #define kr_c_wait_starts(w, limit) ((void)0)
 #define kr_c_wait_ends() ((void)0)
 #endif
@@ -1878,6 +1882,7 @@ static void kr_c_wait_ends(void);
  * limit comes first, that is KR_WAIT_TIMED_OUT. */
 KR_UNUSED static int kr_wait(KrWait* w, int64_t limit) {
     if (w->task == NULL) {
+        kr_c_keeps_thread();
         kr_sys_lock(&w->lock);
         bool in_time = true;
         kr_c_wait_starts(w, limit);
@@ -1915,10 +1920,12 @@ KR_UNUSED static void kr_task_yield(void) {
 /* Like `kr_time_sleep_ms`, but a task does not keep its thread. */
 KR_UNUSED static void kr_task_sleep_ms(int64_t ms) {
     if (ms <= 0) return;
-    if (kr_task_here() == NULL) {
+    if (kr_task_here() == NULL && kr_task_below() == NULL) {
+        kr_c_keeps_thread();
         kr_time_sleep_ms(ms);
         return;
     }
+    /* In a function that C has called, this counts as a task that keeps its thread. */
     KrWait w;
     kr_wait_start(&w);
     kr_wait(&w, kr_time_limit(ms));

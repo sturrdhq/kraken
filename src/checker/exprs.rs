@@ -135,6 +135,7 @@ impl<'a> FnChecker<'a> {
                             write_depth: usize::MAX,
                             key_borrows: Vec::new(),
                             closer: None,
+                            unions: None,
                         }),
                         ..ExprInfo::error()
                     }
@@ -173,6 +174,12 @@ impl<'a> FnChecker<'a> {
                     self.report(Diagnostic::error(format!("cannot cast `{}` to `{dst}`", src.ty), expr.span).with_code("cannot-cast"));
                 }
                 ExprInfo::primitive(dst)
+            }
+
+            ExprKind::Range { start: None, end: None } => {
+                let found = Diagnostic::error("`..` can only be in a new value of a C struct", expr.span);
+                self.report(found.with_code("range-value").with_help("write all of the values here"));
+                ExprInfo::error()
             }
 
             ExprKind::Range { .. } => {
@@ -332,6 +339,7 @@ impl<'a> FnChecker<'a> {
             write_depth: var.declared_depth,
             key_borrows: Vec::new(),
             closer: None,
+            unions: None,
         };
         ExprInfo {
             ty: var.ty,
@@ -1081,6 +1089,11 @@ impl<'a> FnChecker<'a> {
                 let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
                 if !is_none(left) && !is_none(right) {
                     let compared = self.registry.compared(&l.ty);
+                    if let Some(name) = &compared.unknown {
+                        let found = self.unknown_compared(name, &format!("cannot compare two `{}`", l.ty), span);
+                        self.report(found);
+                        return ExprInfo::error();
+                    }
                     if compared.has_function {
                         let message =
                             format!("cannot compare `{}` with `{}`: functions cannot be compared", l.ty, op.as_str());
@@ -2091,6 +2104,13 @@ impl<'a> FnChecker<'a> {
                 if p.kind == PlaceKind::DirectVar {
                     p.kind = PlaceKind::ThroughField;
                 }
+                p.step_in_unions(|| UnionStep::Field(field.name.clone()));
+                if self.registry.is_c_union(&sname) {
+                    let way = (sname.clone(), vec![UnionStep::Field(field.name.clone())]);
+                    p.unions.get_or_insert_default().ways.push(way);
+                    // The fields are in one place, so a pointer to one of them is a pointer to all.
+                    p.go_deep();
+                }
                 if let Some((path, false)) = &mut p.behind {
                     path.push(field.name.clone());
                 } else if !p.deep {
@@ -2132,6 +2152,7 @@ impl<'a> FnChecker<'a> {
                 write_depth: usize::MAX,
                 key_borrows: Vec::new(),
                 closer,
+                unions: None,
             }),
         };
 
@@ -2309,6 +2330,7 @@ impl<'a> FnChecker<'a> {
                         write_depth: usize::MAX,
                         key_borrows: Vec::new(),
                         closer: None,
+                        unions: None,
                     }),
                 };
                 ExprInfo {
@@ -2336,6 +2358,10 @@ impl<'a> FnChecker<'a> {
                     Some(mut p) => {
                         p.kind = PlaceKind::ThroughArrayIndex;
                         p.go_deep();
+                        p.step_in_unions(|| UnionStep::Item(match &index.kind {
+                            ExprKind::Literal(Literal::Int { value, .. }) => Some(*value),
+                            _ => None,
+                        }));
                         Some(p)
                     }
                     None => Some(PlaceInfo {
@@ -2356,6 +2382,7 @@ impl<'a> FnChecker<'a> {
                         write_depth: usize::MAX,
                         key_borrows: Vec::new(),
                         closer: None,
+                        unions: None,
                     }),
                 };
                 ExprInfo {
@@ -2394,6 +2421,7 @@ impl<'a> FnChecker<'a> {
                         write_depth: usize::MAX,
                         key_borrows,
                         closer: None,
+                        unions: None,
                     }),
                 };
                 ExprInfo {

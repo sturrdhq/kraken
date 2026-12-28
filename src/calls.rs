@@ -22,9 +22,10 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Command;
 
+use crate::ir::SHOW;
 use crate::names::{with_shown_paths, without_impls};
 use crate::objects::{self, Binary};
-use crate::parallel_build::Sha256;
+use crate::sha256::Sha256;
 use crate::span::{SourceFile, Span};
 
 /// clang's flags for a release build. They change nothing in the machine code. The order counts: `-gdwarf-4` alone
@@ -134,7 +135,8 @@ struct Piece {
 /// function without a place.
 fn is_harmless(callee: &str) -> bool {
     const MEMORY: [&str; 7] = ["free", "memchr", "memcmp", "memcpy", "memmove", "memset", "kr_rt_free"];
-    const OUTPUT: [&str; 7] = ["fputc", "fputs", "fwrite", "printf", "putc", "putchar", "puts"];
+    const OUTPUT: [&str; 9] =
+        ["fputc", "fputs", "fwrite", "kr_print_text", "kr_rt_print_text", "printf", "putc", "putchar", "puts"];
     MEMORY.contains(&callee) || OUTPUT.contains(&callee)
 }
 
@@ -381,9 +383,9 @@ impl Writer<'_> {
 }
 
 /// The name of a function as a reader knows it: `json.decode` for `json::decode`, and `task 1 in test "far away"` for
-/// `task 1 in test#0`. `test_name` gives the name of a test.
+/// `task 1 in test#0`. Both versions of a `string` have the same name. `test_name` gives the name of a test.
 pub fn shown_name<'a>(name: &str, test_name: impl Fn(usize) -> Option<&'a str>) -> String {
-    let shown = |part: &str| with_shown_paths(without_impls(part).as_deref().unwrap_or(part)).replace("::", ".");
+    let shown = |part: &str| with_shown_paths(without_impls(part).as_deref().unwrap_or(part)).replace("::", ".").replace(SHOW, "");
     let mut parts = name.split("test#");
     let mut out = shown(parts.next().unwrap_or_default());
     for part in parts {

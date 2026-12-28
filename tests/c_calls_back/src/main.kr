@@ -31,7 +31,10 @@ extern "C" from "calls.h" {
     fn keep(f: fn())
     fn forget(f: fn()) -> bool
     fn call_kept() -> i32
+    fn asks(f: (fn(i32) -> i32)?, n: i32) -> i32
+    fn opens(volume: *f32, fill: (fn(*mut u8?, *mut room, i32))?, user: *mut u8?) -> *mut room?
     fn takes_rest(count: i32, f: fn(), g: fn()) -> i32
+    fn calls_twice(f: fn(i32), n: i32)
 }
 
 struct Order {
@@ -48,10 +51,18 @@ fn say() { print("called") }
 
 fn twice(n: &mut i32) { *n = *n * 10 + 3 }
 
+fn double(n: i32) -> i32 { return n * 2 }
+
+fn fills(user: *mut u8?, place: *mut room, more: i32) {
+    print("fills", user == none, room_number(place), more)
+}
+
 fn main() {
     print(atexit(bye), atexit(|| print("main has ended")))
     // Behind `...`, C says nothing about the types.
     print(takes_rest(2, say, || print("and this one")))
+    // This is a macro.
+    calls_twice(|n| print("twice", n), 5)
 
     let mut xs: [i32] = [30, 10, 20]
     qsort(&mut xs, 3, 4, Order.up)
@@ -91,6 +102,9 @@ fn main() {
     keep(other.hello)
     keep(say)
     print(call_kept())
+    print(asks(none, 4), asks(double, 4), asks(|n| n + 1, 4))
+    let volume: f32 = 1.5
+    print(opens(&volume, none, none) == none, opens(&volume, fills, none) == none)
     print(other.forget_hello(), other.forget_hello(), forget(other.hello), forget(say))
     print(call_kept())
 }

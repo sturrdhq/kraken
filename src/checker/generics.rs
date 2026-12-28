@@ -17,7 +17,7 @@ use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
 use super::taken::TakenAlong;
 use super::traits::type_named;
-use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
+use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl, without_modules};
 use crate::token::IntSuffix;
 use crate::types::{ConstArm, ImplDef, NOTHING, TASK, TEXT_OF, version_name};
 use std::collections::BTreeSet;
@@ -201,6 +201,7 @@ pub(super) struct Findings {
     pub(super) counted: Vec<Type>,
     /// The arms of each `when` with a constant of C.
     pub(super) c_arms: Vec<Vec<ConstArm>>,
+    pub(super) union_changes: Vec<UnionChange>,
 }
 
 // =============================================================================
@@ -223,7 +224,7 @@ pub(super) trait Rewrite {
 
 pub(super) fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
     match &mut ty.kind {
-        TypeKind::Named(_) => {}
+        TypeKind::Named(_) | TypeKind::CPart { .. } => {}
         TypeKind::Generic { args, .. } => args.iter_mut().for_each(|a| walk_type(a, r)),
         TypeKind::Qualified { item, .. } => {
             if let TypeKind::Generic { args, .. } = &mut item.kind {
@@ -436,7 +437,7 @@ impl Rewrite for ReplaceSelf<'_> {
                     {
                         name.name = self.0.item_name().unwrap_or(REPORTED).to_string();
                         if let TypeKind::Qualified { module: of_type, .. } = &self.0.kind {
-                            *module = Some(Ident::new(of_type.name.clone(), name.span));
+                            *module = Some(Box::new(Ident::new(of_type.name.clone(), name.span)));
                         }
                     }
                 }
@@ -930,10 +931,14 @@ pub(crate) fn bracket_types(expr: &Expr) -> Option<(&Expr, Vec<TypeExpr>)> {
     }
 }
 
-fn cannot_send_c(ty: &Type, span: Span) -> Diagnostic {
+fn cannot_send_c(registry: &TypeRegistry, ty: &Type, span: Span) -> Diagnostic {
+    let what = match registry.only_unknown_parts(ty) {
+        Some(name) => format!("only C knows all parts of `{}`, and one of them could be a C pointer", without_modules(&name)),
+        None => format!("`{ty}` contains a C pointer"),
+    };
     Diagnostic::error(format!("cannot send `{ty}` across tasks"), span)
         .with_code("c-pointer-in-task")
-        .with_note(format!("`{ty}` contains a C pointer, and many C libraries don't work with several tasks at once"))
+        .with_note(format!("{what}, and many C libraries don't work with several tasks at once"))
         .with_help("make the value in the task that uses it")
 }
 
@@ -943,7 +948,7 @@ pub(super) fn wrong_to_send(registry: &TypeRegistry, types: &[Type], span: Span)
     known
         .filter_map(|ty| match ty {
             _ if registry.contains_borrow(ty) => Some(cannot_send(ty, span)),
-            _ if registry.holds_c_pointer(ty) => Some(cannot_send_c(ty, span)),
+            _ if registry.holds_c_pointer(ty) => Some(cannot_send_c(registry, ty, span)),
             _ => None,
         })
         .collect()
@@ -988,6 +993,7 @@ fn inside_optional<'t>(written: &TypeExpr, mut expected: &'t Type) -> &'t Type {
 fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
     match &ty.kind {
         TypeKind::Named(name) => params(name),
+        TypeKind::CPart { .. } => false,
         TypeKind::Generic { args, .. } => args.iter().any(|a| mentions(a, params)),
         TypeKind::Qualified { item, .. } => {
             matches!(item.kind, TypeKind::Generic { .. }) && mentions(item, params)
@@ -1160,7 +1166,7 @@ impl<'p> ProgramChecker<'p> {
     /// Writes out every version that a type mentions, so the type can be looked up.
     pub(super) fn write_out_types_in(&mut self, ty: &TypeExpr) {
         match &ty.kind {
-            TypeKind::Named(_) | TypeKind::Qualified { .. } => {}
+            TypeKind::Named(_) | TypeKind::Qualified { .. } | TypeKind::CPart { .. } => {}
             TypeKind::Array { elem, len } => {
                 self.write_out_types_in(elem);
                 if let ArrayLen::Constant(len) = len {
@@ -1583,6 +1589,7 @@ impl<'p> ProgramChecker<'p> {
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);
                 self.registry.c_arms.append(&mut findings.c_arms);
+                self.registry.union_changes.append(&mut findings.union_changes);
                 self.registry.text_copies.insert(f.key(), std::mem::take(&mut findings.text_copies));
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
                 if kind != BodyKind::Alone {
@@ -2470,7 +2477,7 @@ impl<'a> FnChecker<'a> {
         let part = |ty: &TypeExpr| self.filled_in(ty, found).map(Box::new);
         Some(match &written.kind {
             TypeKind::Named(name) if found.contains_key(name) => found[name].clone(),
-            TypeKind::Named(_) | TypeKind::Qualified { .. } => {
+            TypeKind::Named(_) | TypeKind::Qualified { .. } | TypeKind::CPart { .. } => {
                 let ty = resolve_type_with_registry(self.registry, written, true, &mut Vec::new());
                 return (!ty.is_error()).then_some(ty);
             }
@@ -2625,7 +2632,7 @@ impl<'a> FnChecker<'a> {
 
     fn need_types_in(&mut self, ty: &TypeExpr) {
         match &ty.kind {
-            TypeKind::Named(_) | TypeKind::Qualified { .. } => {}
+            TypeKind::Named(_) | TypeKind::Qualified { .. } | TypeKind::CPart { .. } => {}
             TypeKind::List(t)
             | TypeKind::Array { elem: t, .. }
             | TypeKind::Ref { inner: t, .. }

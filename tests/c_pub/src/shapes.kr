@@ -1,0 +1,32 @@
+// What other files can use of the library.
+
+extern "C" from "shapes.h" {
+    pub struct pen
+    pub struct Point { x: f32, y: f32 }
+    pub struct Click { at: Point, .. }
+    pub union Event { kind: u32, click: Click, .. }
+    pub const KIND_NONE: u32
+    pub const KIND_CLICK: u32
+    pub const KIND_END: u32
+    pub const MOST_POINTS: i32
+    pub const NAME: &str
+    pub fn pen_new(width: i32) -> *mut pen
+    pub fn pen_draw(p: *mut pen, points: *Point, n: usize) -> i32
+    pub fn next_event(e: *mut Event) -> bool
+    pub fn each_point(n: i32, f: &mut fn(f.data, *mut Point), f.data)
+    fn pen_free(p: *mut pen)
+}
+
+/// A pen that is freed by itself.
+pub struct Pen {
+    pub raw: *mut pen
+
+    auto fn close(self) {
+        pen_free(self.raw)
+        print("closed")
+    }
+}
+
+pub fn thick() -> Pen { return Pen(raw: pen_new(10)) }
+
+pub fn is_end(e: &Event) -> bool { return e.kind == KIND_END }

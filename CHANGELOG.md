@@ -8,19 +8,86 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
-- C code is compiled again if a header changes without another size or time, if `CPATH` changes, and if a header appears that clang finds before the old one: in an earlier folder of `include`, next to the Kraken file or in `/usr/local/include`. Before, the program kept the old code, and a declaration that had become wrong gave no error.
-- **Libraries in a folder**: `colors = { path = "../colors" }` under `[dependencies]` in `kraken.toml`, then `import "colors"` and `import "colors/names"`. A library is a folder with a `kraken.toml` and code in `src`, but no `main.kr`. It says which Kraken it needs with `kraken = "0.3"` in `[package]`, and can need other libraries. Two libraries with the same name behind other ones don't get in each other's way. For now, a library can't use C, and a link in its `src` is an error. `kraken check`, `test`, `lint` and `fmt` work in its own folder.
-- **`kraken = "0.3"`** in `[package]` also works in a program: an older Kraken then stops with a message that says which one is needed.
-- **Objective-C files** (`.m`) can be in a project on a Mac: `sources = ["mac/window.m"]` in `[c]` inside `kraken.toml`. They are built with ARC, and the frameworks that they import are linked by themselves. If a `.c` file or an `extern "C"` block uses a framework, name it: `frameworks = ["CoreGraphics"]`. On Linux, building such a project is an error that says so.
-- **Editors**: VS Code, Neovim and Zed colour blocks of C: `extern "C"`, structs with fields and `..`, `union`, constants without a value, and `clicked.data`. Zed also knows pointers such as `*mut u8`, closures, and types such as `sync.Task[int fails str]`. A text without its second quote ends with its line there.
-- If the linker finds a mistake in the C files of a project, the error names the file, such as `c/helper.c`, and not a name in the cache. A C file with a `main` of its own, as in each project of Xcode, has a clear error. On Linux, if a C function used something that is missing, the error said that the function itself was missing.
-- `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
-- **Structs of C with fields**: `struct SDL_FRect { x: f32, y: f32, w: f32, h: f32 }` in an `extern "C"` block. A program can make them, use their fields and pass them to C with `&r` and `&mut r`. The places of the fields come from the header, so nothing is copied, and a wrong field is an error that says what C has.
-- **Constants of C**: an `extern "C"` block can declare them, also macros and the values of an `enum`: `const SDL_INIT_VIDEO: u32`. The value comes from the header in every build, so nobody has to copy it. If the type doesn't fit, the message says which one does.
-- **Constants as arms of a `when`**: `when key { KEY_LEFT { left() } KEY_RIGHT { right() } _ {} }`, with constants of Kraken and of C. A name that isn't a constant is an error, and never a new variable.
-- C can call functions of Kraken: `fn atexit(f: fn()) -> i32` in an `extern "C"` block takes the name of a function, or a closure that uses nothing from outside. `&fn(..)` is for a function that C only calls during the call, such as the one for `qsort`. clang compares both with the header.
 - `TcpStream.sending()` in `std/net`: `stream.sending().unconfirmed()` is how much of what was sent hasn't arrived yet, also while the stream is parked.
 - **Web server**: when the memory for waiting answers is full, a slow download isn't cut off any more just because others come again and again with answers of one size. After 2 seconds without progress, a visitor only loses their answer to a new one of the same size, or of a size that needs less memory together. In all other cases it takes 10 seconds. Before that, the server asks the system whether more of the answer has arrived, so somebody who reads slowly keeps theirs. `DESIGN.md` says what this can't prevent. The old rule was in all versions since 0.2.0.
+- A function that C calls can get a struct with fields or a union of C: `watch: fn(watch.data, &SDL_Event) -> bool`, or `&fn(&point, &point) -> i32` for `qsort`. It is the one of C itself, so nothing is copied, and with `&mut` the function can change it.
+- On a Mac, a server with TLS, or a program that only trusts its own certificates, starts faster and needs less memory: it no longer loads the part of macOS that checks certificates.
+- On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
+
+## 0.4.1
+
+### Also new
+
+- A test can have a panic on purpose: if `sync.catch_panic` in the test catches it, the test doesn't fail any more, as in `assert(!sync.catch_panic(|| check(-1)))`. A panic that nobody catches still fails the test, also in a task or in the function of a visitor of `std/http`. The exit code of a program is still not 0 after any panic.
+- The editor shows it at once when a library can reach more than `kraken.lock` says. Before, only `kraken add` and a build did.
+
+### Smaller and faster
+
+- `f"{value}"` is faster for a type with its own `string`: it takes the text that `string` made, and only copies it if it has room to spare. For a `Uuid`, that is 17 instead of 20 ns on Linux.
+- A program that knows the types of `std/tls` but never makes a connection, a server or a list of certificates no longer has the library for TLS in it. Its first build takes seconds less, too.
+
+### Repaired
+
+- A place of the type `u128` or `i128` that doesn't fit into 64 bits is no longer taken for another one: with `n` as 2^64, `list[n]` read and changed the first item and `list.get(n)` gave it. Now `list[n]` stops the program, and `list.get(n)` gives `none`. It was the same with arrays, `text.lines()[n]` and `text.split(..)[n]`.
+- Changing a list directly in a `test` block works, with `clear`, `append`, `extend`, `insert`, `remove`, `truncate` and `reverse`, and so does a loop over `lines()`. Before, `kraken test` stopped with a message of clang such as `call to undeclared function 'kr_list_i64_truncate'`, if no function of the program did the same.
+- **Linter and editor**: code after a `while true` is no longer "this code can never run" if the `break` is inside an expression, as in `all.push(next() else { break })`.
+- `kraken reach` shows C code also for a module that uses the `pub` functions, structs or constants of C from another module. In 0.4.0, the C code is missing for such a module. Libraries can't use C, so none could hide something this way.
+- `kraken reach` also shows a `test` that uses nothing but a built-in function such as `read_file`.
+- If an import in `examples/` or `tests/` of a library isn't found because a folder there has the name of the library, the error says so.
+- The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
+- The list of functions after a crash says `Point.string`, and no longer `Point.string$show`.
+
+## 0.4.0
+
+### Libraries
+
+- **Libraries in a folder**: `colors = { path = "../colors" }` under `[dependencies]` in `kraken.toml`, then `import "colors"` and `import "colors/names"`. A library is a folder with a `kraken.toml` and code in `src`, but no `main.kr`. It says which Kraken it needs with `kraken = "0.4"` in `[package]`, and can need other libraries. Two libraries with the same name behind other ones don't get in each other's way. For now, a library can't use C, and a link in its `src` is an error. `kraken check`, `test`, `lint` and `fmt` work in its own folder.
+- **Libraries from git**: `kraken add example.com/ada/colors` adds the newest version to `[dependencies]` in `kraken.toml`, and `kraken add example.com/ada/colors@1.4.0` a certain one. `--as paint` gives it another name. A version is a tag such as `v1.4.0`. `kraken.lock` gets the commit and a checksum of the files. Keep that file in git: every later build, on every computer, gets exactly the same code or stops. If several libraries need the same one, everybody gets the highest version that one of them asks for, and never a newer one. 1.x and 2.x can be in the same program. A build only downloads what this computer doesn't have yet, and nothing of a library runs while it is downloaded or built. `kraken doctor` shows where the files are.
+- `kraken update` shows which libraries have newer versions, `kraken update colors` takes the newest 1.x, and `kraken remove colors` removes it. After a change in `kraken.toml` by hand, `kraken add` brings `kraken.lock` in line. `kraken add ../colors` adds a folder.
+- **What a library can reach** is in `kraken.lock`: files, the network, other programs, C code or environment variables. `kraken add` shows it with the place in the code. If a new version of a library wants something that the old one didn't, `kraken add` and `kraken update` stop and change nothing until you say yes: `kraken update colors --allow net`. Every build compares the code with the lock again.
+- `kraken reach` shows for each module of a program whether it can use files, the network, other programs, C code or environment variables, and where: `the network: std/net, in src/report.kr:9:15`. It follows the code through other modules, and counts code that nobody calls too. The C files, libraries and frameworks in `kraken.toml` are in the list as well, with their place there.
+- Files in `examples/` and `tests/` of a library can import it by its own name, also `tests/colors.kr` in the library `colors`. Renaming something in the editor changes them too. A library called `my-colors` is `my_colors` in `import`.
+- **`kraken = "0.4"`** in `[package]` also works in a program. From 0.4.0 on, a Kraken that is too old then stops with a message that says which one is needed. 0.3.0 stops too, but only says that it doesn't know the key `kraken`.
+
+### C
+
+- **Constants of C**: an `extern "C"` block can declare them, also macros and the values of an `enum`: `const SDL_INIT_VIDEO: u32`. The value comes from the header in every build, so nobody has to copy it. If the type doesn't fit, the message says which one does.
+- **Structs of C with fields**: `struct SDL_FRect { x: f32, y: f32, w: f32, h: f32 }` in an `extern "C"` block. A program can make them, use their fields and pass them to C with `&r` and `&mut r`. The places of the fields come from the header, so nothing is copied, and a wrong field is an error that says what C has.
+- **Only the fields that a program needs**: `struct SDL_KeyboardEvent { key: u32, repeat: bool, .. }`. With `..`, C has more fields, and they are zero in a new value: `SDL_KeyboardEvent(key: 1, ..)`.
+- **Unions of C**: `union SDL_Event { type: u32, key: SDL_KeyboardEvent, .. }`. `SDL_Event(..)` makes one that is all zero, and `event.key.repeat` reads it as C does.
+- **Names of C for other files**: `pub` in front of a function, struct, union or constant in an `extern "C"` block, such as `pub fn SDL_Quit()`. After `import "sdl"`, any file can write `sdl.SDL_Quit()`, so only one file has to declare a library.
+- C can call functions of Kraken: `fn atexit(f: fn()) -> i32` in an `extern "C"` block takes the name of a function, or a closure that uses nothing from outside. `&fn(..)` is for a function that C only calls during the call, such as the one for `qsort`. clang compares both with the header. A function that C can keep and that can wait, for example for a lock, costs about 5 processor cycles more for each call, because it has to find its task first.
+- A function that C can do without is `(fn(*mut u8, i32))?` in an `extern "C"` block, and a call can give `none`, as for `SDL_OpenAudioDeviceStream`.
+- A closure that uses variables can go to C if C has a `void *` for it. In the declaration, that is `clicked.data`: `fn window_run(clicked: &mut fn(clicked.data, i32), clicked.data)`. The call is just `window_run(|id| { count += 1 })`. C can also keep a closure, with `clicked: fn(clicked.data, i32)`, and `clicked.free` is the function with which it frees that later.
+- After a `&mut xs` for a C function, the other arguments can read `xs`: `memset(&mut xs, 0, xs.len())`. Before, the length needed a variable of its own.
+- C macros that are a statement, such as `do { .. } while (0)`, can be declared as functions too. Before, the linker stopped with `Undefined symbols`. And mistakes in the declaration of a macro have clear messages.
+- **Objective-C files** (`.m`) can be in a project on a Mac: `sources = ["mac/window.m"]` in `[c]` inside `kraken.toml`. They are built with ARC, and the frameworks that they import are linked by themselves. If a `.c` file or an `extern "C"` block uses a framework, name it: `frameworks = ["CoreGraphics"]`. On Linux, building such a project is an error that says so.
+- Two `extern "C"` blocks in one file can be for the same header, also if the header has no guard against being included twice.
+- `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
+- A `bool` that C has written or given is always `true` or `false`, also if C uses another number for `true`. That includes the items of a list that C can change.
+- The C files in `sources` are also built if the program has no `extern "C"` block. Before, a mistake in them gave no error then.
+
+### Also new
+
+- **`std/random`**: random numbers for games, tests and simulations. `random.int(1, 6)`, `random.float()`, `random.bool()`, `random.shuffle(&mut cards)`, `random.shuffled([1, 2, 3])` and `random.pick(&words)`. `Random.with_seed(42)` has the same functions and gives the same numbers in each run, on every computer, for tests. A new version of Kraken can give other ones for the same seed. Keys and passwords still need `os.random_bytes`.
+- **`std/uuid`**: ids that are different on all computers. `uuid.v4()` is random, `uuid.v7()` begins with the time, so newer ones come later, and `uuid.parse(&text)` reads one. A `Uuid` prints as `0193f0c1-8d2a-7b14-a0c3-5e9d1f7b2c46` and is a text in JSON. As the key of a map, use its number: `users[id.number()] = user`.
+- **Constants as arms of a `when`**: `when key { KEY_LEFT { left() } KEY_RIGHT { right() } _ {} }`, with constants of Kraken and of C. A name that isn't a constant is an error, and never a new variable.
+- **Editors**: VS Code, Neovim and Zed colour blocks of C: `extern "C"`, structs with fields and `..`, `union`, constants without a value, and `clicked.data`. Zed also knows pointers such as `*mut u8`, closures, and types such as `sync.Task[int fails str]`. A text without its second quote ends with its line there.
+
+### Faster
+
+- In programs with 60 and more functions, small functions that call other small functions are now as fast as in a small program, if at most five are inside each other. Before, three were the limit.
+- Checksums use the instructions that the processor has for SHA-256. A check with a library of 10 MB from git needs less than half of the cycles that it needed before, and a build where nothing changed a little less.
+
+### Repaired
+
+- A line of `print` goes out in one piece, with its end, also if many tasks print at the same time. Before, lines could get into each other, such as `1234512345`. This also holds for several values, for long lists, and for a type whose `string` prints something itself, which now comes before the line. Long texts of `os.eprint` stay whole in a pipe as well.
+- C code is compiled again if a header changes without another size or time, if `CPATH` changes, and if a header appears that clang finds before the old one: in an earlier folder of `include`, next to the Kraken file or in `/usr/local/include`. Before, the program kept the old code, and a declaration that had become wrong gave no error.
+- If the linker finds a mistake in the C files of a project, the error names the file, such as `c/helper.c`, and not a name in the cache. A C file with a `main` of its own, as in each project of Xcode, has a clear error. On Linux, if a C function used something that is missing, the error said that the function itself was missing.
+- Two modules can each have a function with the name of a built-in type, such as `int`. Before, that was an error, and one of them could be called without its module.
+- In a release build, a loop that changes a list now sees what C does with its items, and C sees the changes of the loop. Before, one of them could have the old value if C had kept a pointer to an item.
+- A closure in the `string` of an `impl Debug`, as in `return f"guarded {self.m.with_lock(|n| *n)}"`, works. Before, `kraken build` crashed, although `kraken check` had found no mistake.
+- `count.get()` on a `Mutex` says what to write: `count.with_lock(|value| *value)`. Before, the message suggested `set`.
 
 ## 0.3.0
 

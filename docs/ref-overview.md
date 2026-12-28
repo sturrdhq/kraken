@@ -77,5 +77,7 @@ Each page has the syntax, the rules, examples and the mistakes that the compiler
 | [Modules](ref-modules.md) | `import` and `pub` |
 | [Tests](ref-tests.md) | `test "name" { ... }` |
 | [Calling C](ref-c.md) | `extern "C"` |
+| [Structs and unions of C](ref-c-structs.md) | `struct point { x: f32, y: f32 }` in `extern "C"` |
+| [C Calls Kraken](ref-c-callbacks.md) | A function or a closure as an argument for C |
 | [Grammar](ref-grammar.md) | The exact syntax on one page |
 | [Compiler Errors](ref-compiler-errors.md) | What each error means and how to fix it |

@@ -4,12 +4,13 @@
 //! the types, and the names of all fields in C, are in messages. clang gives them for lines that are written for that.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use super::ask::MARK;
-use super::compare::{CError, Guesses, Lines, OneStruct, Place, is_name, kraken_type};
+use super::compare::{CError, CPart, Guesses, Lines, OneStruct, Place, is_name, kraken_type};
 use crate::ast::fmt_type;
 use crate::span::Diagnostic;
-use crate::types::{CLayout, CPlace};
+use crate::types::{CLayout, CPlace, MAX_ARRAY_BYTES, Type};
 
 /// These lines come before the questions, and after the headers. A header can have macros with any name, so each name here
 /// starts with `kr_` or `__`.
@@ -36,6 +37,7 @@ const BY_HAND: &str = "read it with a small C function, in a file that `sources`
 const MOST_ALIGN: usize = 16;
 
 /// What `__builtin_classify_type` says about a `struct` and a `union`.
+const POINTER: usize = 5;
 const STRUCT: usize = 12;
 const UNION: usize = 13;
 
@@ -98,7 +100,22 @@ impl Written {
     }
 }
 
+/// The condition in C that a value has this type.
+fn is_type(value: &str, ty: &str) -> String {
+    format!("__builtin_types_compatible_p(__typeof__({value}), {ty})")
+}
+
 impl OneStruct<'_> {
+    /// Whether clang has to say where the fields are. The file that declares it asks for that.
+    pub fn is_asked(&self) -> bool {
+        self.layout.is_some() && self.used_as.is_none()
+    }
+
+    /// What the declaration says. Only a struct with fields is asked about.
+    fn known(&self) -> &CLayout {
+        self.layout.expect("a struct with fields")
+    }
+
     /// Adds a variable with everything about this struct, which has the number `i` in the file.
     pub fn add_question(&self, lines: &mut Lines, i: usize, number: usize, guesses: &Guesses, all: &[OneStruct]) {
         let field = |name: &str| format!("((kr_struct_{i} *)0)->{name}");
@@ -119,7 +136,7 @@ impl OneStruct<'_> {
         lines.add(Some(Place::Whole(i)), &start);
         for (k, (name, ty, _)) in self.fields.iter().enumerate() {
             let field = field(name);
-            let is = |ty: &String| format!("__builtin_types_compatible_p(__typeof__({field}), {ty})");
+            let is = |ty: &String| is_type(&field, ty);
             let [right, other] = guesses.types_of_field(ty, all);
             // A `typedef` can have an alignment of its own. The program has the one of the type itself.
             let plain = right.first().map_or("char", |ty| ty);
@@ -133,8 +150,42 @@ impl OneStruct<'_> {
             lines.add(Some(Place::Field(i, k)), &line);
         }
         lines.add(None, "} };");
-        let line = format!("void kr_show_{i}(kr_struct_{i} *kr_p) {{ __builtin_dump_struct(kr_p, kr_show); }}");
-        lines.add(Some(Place::Whole(i)), &line);
+        // What C has more is only a question if the program says that this is everything.
+        if !self.known().has_more {
+            let line = format!("void kr_show_{i}(kr_struct_{i} *kr_p) {{ __builtin_dump_struct(kr_p, kr_show); }}");
+            lines.add(Some(Place::Whole(i)), &line);
+        }
+    }
+
+    /// The condition in C that is true as long as the struct has this layout, and fields of these types.
+    pub fn is_same(&self, i: usize, layout: &CLayout, guesses: &Guesses, all: &[OneStruct]) -> String {
+        let mut check = format!("sizeof(kr_struct_{i}) == {} && _Alignof(kr_struct_{i}) == {}", layout.size, layout.align);
+        for ((name, ty, _), place) in self.fields.iter().zip(&layout.fields) {
+            let types = guesses.types_of_field(ty, all).concat();
+            let types = types.iter().map(|ty| is_type(&format!("((kr_struct_{i} *)0)->{name}"), ty));
+            let types = types.collect::<Vec<_>>().join(" || ");
+            write!(check, " && __builtin_offsetof(kr_struct_{i}, {name}) == {} && ({types})", place.at).unwrap();
+        }
+        check
+    }
+
+    /// The same for a struct of another file. The headers here can have other names for the structs in it and behind its
+    /// pointers. So this goes through everything that is in it, and a pointer only has to be some pointer.
+    pub fn is_same_elsewhere(&self, i: usize, layout: &CLayout, guesses: &Guesses) -> String {
+        let mut check = format!("sizeof(kr_struct_{i}) == {} && _Alignof(kr_struct_{i}) == {}", layout.size, layout.align);
+        for CPart { path, ty, at, size } in &self.parts {
+            let field = format!("((kr_struct_{i} *)0)->{path}");
+            write!(check, " && __builtin_offsetof(kr_struct_{i}, {path}) == {at} && sizeof({field}) == {size}").unwrap();
+            if ty.is_c_pointer() {
+                // For C, a list is also a pointer here, but nothing can be turned into a list.
+                write!(check, " && __builtin_classify_type((__typeof__({field}))0) == {POINTER}").unwrap();
+            } else if matches!(ty, Type::Int(_) | Type::Float(_) | Type::Bool) {
+                let types = guesses.types_of_field(ty, &[]).concat();
+                let types = types.iter().map(|ty| is_type(&field, ty)).collect::<Vec<_>>().join(" || ");
+                write!(check, " && ({types})").unwrap();
+            }
+        }
+        check
     }
 
     /// The layout in the answer, or everything that is wrong. `i` is the number of the struct in the file.
@@ -143,18 +194,33 @@ impl OneStruct<'_> {
             answer.get(at * 8..at * 8 + 8).map_or(0, |bytes| u64::from_le_bytes(bytes.try_into().unwrap()) as usize)
         };
         let (size, align, kind) = (number(0), number(1), number(2));
-        if kind != STRUCT {
-            let name = &self.decl.name;
-            let what = if kind == UNION { "a `union`" } else { "no `struct`" };
-            let found = Diagnostic::error(format!("`{}` is {what} in C", name.name), name.span);
-            return Err(vec![found.with_code("c-declaration").with_help(BY_HAND)]);
+        let CLayout { is_union, has_more, .. } = *self.known();
+        let name = &self.decl.name;
+        let wrong = |what: &str| {
+            Diagnostic::error(format!("`{}` {what} in C", name.name), name.span).with_code("c-declaration")
+        };
+        if kind != if is_union { UNION } else { STRUCT } {
+            return Err(vec![match kind {
+                UNION => wrong("is a `union`").with_help(format!("write `union {} {{ … }}`", name.name)),
+                STRUCT => wrong("is a `struct`").with_help(format!("write `struct {} {{ … }}`", name.name)),
+                _ => wrong(if is_union { "is no `union`" } else { "is no `struct`" }).with_help(BY_HAND),
+            }]);
+        }
+        if size == 0 {
+            return Err(vec![wrong("has nothing in it").with_help("leave it out")]);
+        }
+        if size > MAX_ARRAY_BYTES {
+            let word = if is_union { "union" } else { "struct" };
+            let what = format!("is too large for the stack ({size} bytes, limit is {MAX_ARRAY_BYTES})");
+            let found = Diagnostic::error(format!("{word} `{}` {what}", name.name), name.span).with_code("type-size");
+            return Err(vec![found.with_help(format!("write only `{word} {}`, and use it with a pointer", name.name))]);
         }
         let field = |k: usize| [0, 1, 2, 3, 4].map(|part| number(3 + k * 5 + part));
         let places = (0..self.fields.len()).map(|k| {
             let [at, size, align, ..] = field(k);
             CPlace { at, size, align }
         });
-        let layout = CLayout { size, align, fields: places.collect() };
+        let layout = CLayout { is_union, has_more, size, align, fields: places.collect() };
 
         let mut wrong = Vec::new();
         for k in 0..self.fields.len() {
@@ -162,7 +228,7 @@ impl OneStruct<'_> {
             let text = texts.types.get(&(i, k));
             let is_enum = || text.and_then(|[_, plain]| Written::read(plain)).is_some_and(|ty| ty.is_enum());
             if fits != 1 && !(fits == 2 && is_enum()) {
-                wrong.push(self.wrong_type(k, text, [STRUCT, UNION].contains(&kind), all));
+                wrong.push(self.wrong_type(k, text, kind, all));
             }
         }
         wrong.extend(self.missing(i, texts));
@@ -173,7 +239,7 @@ impl OneStruct<'_> {
     }
 
     /// A field with another type in C.
-    fn wrong_type(&self, k: usize, text: Option<&[String; 2]>, is_struct: bool, all: &[OneStruct]) -> Diagnostic {
+    fn wrong_type(&self, k: usize, text: Option<&[String; 2]>, kind: usize, all: &[OneStruct]) -> Diagnostic {
         let field = &self.decl.fields[k];
         let name = &field.name.name;
         let message = format!("`{name}` is different in \"{}\"", self.header.name);
@@ -202,16 +268,17 @@ impl OneStruct<'_> {
         // A typedef can be an array, too.
         let item = if written.sizes == plain.sizes { &written.item } else { &plain.item };
         let struct_name = ["struct ", "union "].iter().find_map(|word| plain.item.strip_prefix(word));
-        let by_itself = is_struct && plain.sizes.is_empty();
+        let by_itself = [STRUCT, UNION].contains(&kind) && plain.sizes.is_empty();
         let mut ty = if let (Some(name), false) = (struct_name.or(by_itself.then_some(item)), plain.item.contains('*'))
         {
             let name = if is_name(item) { item } else { name };
-            if !all.iter().any(|s| s.decl.name.name == *name) {
-                return found.with_help(format!(
-                    "add `struct {name}` with its fields to the block, and write `{name}: {name}`"
-                ));
-            }
-            name.to_string()
+            let Some(known) = all.iter().find(|s| s.decl.name.name == *name) else {
+                let word = if kind == UNION || plain.item.starts_with("union ") { "union" } else { "struct" };
+                let own = &field.name.name;
+                return found
+                    .with_help(format!("add `{word} {name}` with its fields to the block, and write `{own}: {name}`"));
+            };
+            known.used_as.map_or(name.to_string(), fmt_type)
         } else {
             let Some(mut ty) = kraken_type(item, &plain.item, false, &mut Vec::new()) else {
                 return found.with_note("Kraken can't use this type yet").with_help(BY_HAND);
@@ -238,12 +305,15 @@ impl OneStruct<'_> {
 
     /// Whether C has fields that aren't here.
     fn missing(&self, i: usize, texts: &Texts) -> Option<Diagnostic> {
+        if self.known().has_more {
+            return None;
+        }
         let name = &self.decl.name;
         let start = |message: String| Diagnostic::error(message, name.span).with_code("c-declaration");
         let all = texts.names.get(&i).map_or(&[][..], |names| names);
         if self.fields.iter().any(|(own, ..)| !all.contains(own)) {
             let found = start(format!("this clang can't say which fields `{}` has", name.name));
-            return Some(found.with_help("use clang 16 or a newer one"));
+            return Some(found.with_help("use clang 16 or a newer one, or write `..` after the last field"));
         }
         let is_here = |name: &&String| self.fields.iter().any(|(own, ..)| own == *name);
         let mut more: Vec<String> = all.iter().filter(|name| !is_here(name)).map(|name| format!("`{name}`")).collect();
@@ -253,7 +323,7 @@ impl OneStruct<'_> {
         let last = more.pop()?;
         let before = if more.is_empty() { String::new() } else { format!("{} and ", more.join(", ")) };
         let found = start(format!("`{}` has more fields in C: {before}{last}", name.name));
-        Some(found.with_help("a struct has to be here with all of its fields, or without any"))
+        Some(found.with_help("write `..` after the last field if the program doesn't need them"))
     }
 
     /// Fields in places where Kraken can't have them.
@@ -269,7 +339,8 @@ impl OneStruct<'_> {
         }
         let mut order: Vec<(usize, &CPlace)> = layout.fields.iter().enumerate().collect();
         order.sort_by_key(|(_, place)| place.at);
-        for pair in order.windows(2) {
+        let pairs = if layout.is_union { &[][..] } else { &order };
+        for pair in pairs.windows(2) {
             let ((first, before), (second, place)) = (pair[0], pair[1]);
             if before.at + before.size > place.at {
                 let (first, second) = (first.min(second), first.max(second));
