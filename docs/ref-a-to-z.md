@@ -751,7 +751,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Set.contains`](std-collections.md#setcontains) | `std/collections` · Whether this value is in the set. |
 | [`Set.difference`](std-collections.md#setdifference) | `std/collections` · The values that are in this set and not in the other one. |
 | [`Set.insert`](std-collections.md#setinsert) | `std/collections` · Adds a value. |
-| [`Set.intersection`](std-collections.md#setintersection) | `std/collections` · The values that are in both sets. |
+| [`Set.intersection`](std-collections.md#setintersection) | `std/collections` · The values that are in both sets, as this set has them. |
 | [`Set.is_empty`](std-collections.md#setis_empty) | `std/collections` · Whether there is nothing in it. |
 | [`Set.is_subset`](std-collections.md#setis_subset) | `std/collections` · True if every value of this set is also in the other one. |
 | [`Set.iter`](std-collections.md#setiter) | `std/collections` · Goes over all values: `for x in set.iter() { ... }`. |
@@ -761,7 +761,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Set.remove`](std-collections.md#setremove) | `std/collections` · Removes a value. |
 | [`Set.same_as`](std-collections.md#setsame_as) | `std/collections` · The same as `==`. |
 | [`Set.union`](std-collections.md#setunion) | `std/collections` · The values that are in either set. |
-| [`set_task_limit`](std-sync.md#set_task_limit) | `std/sync` · Sets the maximum number of concurrently live M:N tasks (`limit >= 1`). |
+| [`set_task_limit`](std-sync.md#set_task_limit) | `std/sync` · Sets how many tasks can be open at the same time, at least 1. |
 | [`Sha256`](std-hash.md#sha256-1) | `std/hash` · Works out the SHA-256 hash of bytes that come in pieces, such as a long file. |
 | [`sha256`](std-hash.md#sha256) | `std/hash` · Returns the SHA-256 hash of the bytes. |
 | [`Sha256.finish`](std-hash.md#sha256finish) | `std/hash` · Returns the hash of all bytes until now. |

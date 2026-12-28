@@ -24,10 +24,10 @@ pub struct BTreeMap[K, V] {
         if is_nan(key) { return self.get_nan() }
         let mut node = &self.root
         while true {
-            let i = search_ord(&node.keys, key)
-            if i < node.keys.len() && node.keys[i] == *key { return &node.values[i] }
+            let spot = find(&node.keys, key)
+            if spot.is_key { return &node.values[spot.at] }
             if node.kids.is_empty() { return none }
-            node = &node.kids[i]
+            node = &node.kids[spot.at]
         }
     }
 
@@ -36,10 +36,10 @@ pub struct BTreeMap[K, V] {
         if is_nan(key) { return self.get_mut_nan() }
         let mut node = &mut self.root
         while true {
-            let i = search_ord(&node.keys, key)
-            if i < node.keys.len() && node.keys[i] == *key { return &mut node.values[i] }
+            let spot = find(&node.keys, key)
+            if spot.is_key { return &mut node.values[spot.at] }
             if node.kids.is_empty() { return none }
-            let next = &mut node.kids[i]
+            let next = &mut node.kids[spot.at]
             node = next
         }
     }
@@ -200,28 +200,55 @@ pub struct BTreeMap[K, V] {
     /// Goes over the keys from `low` up to `high`, without `high` itself, and their values. `none` means
     /// that there is no limit on that side.
     pub fn range_iter(&self, low: &K?, high: &K?) -> BTreeIter[K, V] from self {
-        let mut iter: BTreeIter[K, V] = BTreeIter(nodes: [], places: [], end: none)
-        // A key of this map stands for `high`, so that `high` can change while the loop runs.
-        if high.is_some() { iter.end = self.first_from(high) }
-        iter.go_down(&self.root, low)
-        return iter
+        let mut node = &self.root
+        let mut above = node
+        let mut above_at = 0usize
+        // The first key that isn't part of the range. It stands for `high`, so that `high` can change while the loop runs.
+        let mut end: &K? = none
+        while true {
+            // As long as both limits lead to the same kid, one walk down is enough for both.
+            let i = node.start_of(low)
+            let until = node.end_of(high)
+            if until < node.keys.len() { end = &node.keys[until] }
+            if node.kids.is_empty() || until < i {
+                return BTreeIter(
+                    at: i,
+                    until: until,
+                    above_at: above_at,
+                    nodes: Nodes(leaf: node, above: above, root: &self.root),
+                    end: end,
+                )
+            }
+            if until > i {
+                if let first = node.kids[until].first_from(high) { end = first }
+                let start = first_under(&node.kids[i], node, i, &self.root, low, end)
+                return BTreeIter(
+                    at: start.at,
+                    until: start.until,
+                    above_at: start.above_at,
+                    nodes: start.nodes,
+                    end: end,
+                )
+            }
+            above = node
+            above_at = i
+            node = &node.kids[i]
+        }
     }
 
     /// A list with what `iter` gives.
-    pub fn entries(&self) -> [Entry[K, V]] { return self.range(none, none) }
+    pub fn entries(&self) -> [Entry[K, V]] {
+        let mut out: [Entry[K, V]] = []
+        out.reserve(self.count)
+        for e in self.iter() { out.push(e) }
+        return out
+    }
 
     /// A list with what `range_iter` gives.
     pub fn range(&self, low: &K?, high: &K?) -> [Entry[K, V]] from self {
         let mut out: [Entry[K, V]] = []
         for e in self.range_iter(low, high) { out.push(e) }
         return out
-    }
-
-    /// The first key that isn't before `low`.
-    fn first_from(&self, low: &K?) -> &K? from self {
-        let mut rest = self.range_iter(low, none)
-        let first = rest.next() else { return none }
-        return first.key
     }
 
     /// The same keys can be in other nodes, so this goes by their order.
@@ -261,41 +288,131 @@ pub struct Entry[K, V] {
 
 /// What `BTreeMap.iter` and `BTreeMap.range_iter` return.
 pub struct BTreeIter[K, V] {
-    // The nodes from the root down to the next key. For each of them, `places` has the next key to give.
+    // Nearly all keys are in the nodes at the bottom. This goes through one of them at a time, and only knows the node above
+    // it. When that node has no more keys either, the next key is looked up from the root, once in 400 keys or more. So a
+    // loop needs no list for the way back up, and no memory.
     //
-    // These are two lists because `K` or `V` can be `usize`. With one list of both, a `&usize` from the
-    // map could also point into that list, and then no key could be kept while the loop goes on.
-    nodes: [&Node[K, V]]
-    places: [usize]
+    // The keys of `nodes.leaf` from `at` up to `until` come next, and then the one at `above_at` in `nodes.above`.
+    at: usize
+    until: usize
+    above_at: usize
+    // What `next` gives comes only from here, and there is nothing but nodes in it. A field with a `usize`, a `&K` or a
+    // `&[K]` can't be in a `from`: `V` can be the same type, and then a `&V` could point into the iterator itself. So
+    // `entries` would not compile for a map with `usize` as its values.
+    nodes: Nodes[K, V]
     // The first key that isn't part of the range, if there is one.
     end: &K?
 
     pub fn next(&mut self) -> Entry[K, V]? from self.nodes {
-        while true {
-            let node = self.nodes.pop() else { return none }
-            let i = self.places.pop() else { return none }
-            if i == node.keys.len() { continue }
-            // All keys after this one are past the end too, so another call also gives `none`.
-            if self.is_at_end(&node.keys[i]) { return none }
-            self.nodes.push(node)
-            self.places.push(i + 1)
-            if !node.kids.is_empty() { self.go_down(&node.kids[i + 1], none) }
-            return node.entry(i)
+        let i = self.at
+        if i >= self.until {
+            let step = next_above(self.nodes.copy(), self.above_at, self.until, self.end) else {
+                return none
+            }
+            self.at = 0
+            self.until = step.rest.until
+            self.above_at = step.rest.above_at
+            self.nodes = step.rest.nodes
+            return step.entry
         }
+        self.at = i + 1
+        return self.nodes.leaf.entry(i)
     }
+}
 
-    /// Goes to the first key under a node that isn't before `low`.
-    fn go_down(&mut self from node, node: &Node[K, V], low: &K?) {
+/// The nodes that an iterator knows.
+struct Nodes[K, V] {
+    leaf: &Node[K, V]
+    // The node above `leaf`. If the root is at the bottom, this is the root too.
+    above: &Node[K, V]
+    root: &Node[K, V]
+}
+
+/// The next key of an iterator, and where it goes on after it.
+struct Step[K, V] {
+    entry: Entry[K, V]
+    rest: Start[K, V]
+}
+
+/// The fields of a `BTreeIter` without its `end`.
+struct Start[K, V] {
+    at: usize
+    until: usize
+    above_at: usize
+    nodes: Nodes[K, V]
+}
+
+/// The next key after all keys of the leaf, which is in a node further up.
+///
+/// It gets a copy of the nodes and not a `&mut` to the iterator, so that clang can keep the iterator in registers.
+/// The compiler never puts this function into `next`, see `never_inline`. With it, `next` would be too large to become part
+/// of a loop: 2.8 ns instead of 1.1 for a key.
+fn next_above[K, V](
+    nodes: Nodes[K, V],
+    above_at: usize,
+    until: usize,
+    end: &K?,
+) -> Step[K, V]? from nodes {
+    let leaf = nodes.leaf
+    let len = leaf.keys.len()
+    // The range ends in this leaf, so nothing further up is part of it.
+    if len == 0 || until < len { return none }
+    let mut node = nodes.above
+    let mut i = above_at
+    if node.kids.is_empty() || i == node.keys.len() {
+        let last = &leaf.keys[len - 1]
+        // The lowest node on the way down that has a key after `last`.
+        let mut found = false
+        let mut here = nodes.root
+        while !here.kids.is_empty() {
+            let at = search_any(&here.keys, last)
+            if at < here.keys.len() {
+                node = here
+                i = at
+                found = true
+            }
+            here = &here.kids[at]
+        }
+        if !found { return none }
+    }
+    if is_at_end(&node.keys[i], end) { return none }
+    return Step(
+        entry: node.entry(i),
+        rest: first_under(&node.kids[i + 1], node, i + 1, nodes.root, none, end),
+    )
+}
+
+/// The keys under a node that aren't before `low`, and what comes after them. `above` is the node over it.
+fn first_under[K, V](
+    node: &Node[K, V],
+    above: &Node[K, V],
+    above_at: usize,
+    root: &Node[K, V],
+    low: &K?,
+    end: &K?,
+) -> Start[K, V] from node, above, root {
+    let mut node = node
+    let mut above = above
+    let mut above_at = above_at
+    while !node.kids.is_empty() {
         let i = node.start_of(low)
-        self.nodes.push(node)
-        self.places.push(i)
-        if !node.kids.is_empty() { self.go_down(&node.kids[i], low) }
+        above = node
+        above_at = i
+        node = &node.kids[i]
     }
+    let len = node.keys.len()
+    let until = len > 0 && is_at_end(&node.keys[len - 1], end) ? node.start_of(end) : len
+    return Start(
+        at: node.start_of(low),
+        until: until,
+        above_at: above_at,
+        nodes: Nodes(leaf: node, above: above, root: root),
+    )
+}
 
-    fn is_at_end(&self, key: &K) -> bool {
-        let end = self.end else { return false }
-        return !goes_before(key, end)
-    }
+fn is_at_end[K](key: &K, end: &K?) -> bool {
+    let end = end else { return false }
+    return !goes_before(key, end)
 }
 
 // A node has its keys in order. If it isn't at the bottom, it also has one more kid than it has keys:
@@ -318,6 +435,26 @@ struct Node[K, V] {
     fn start_of(&self, low: &K?) -> usize {
         let key = low else { return 0 }
         return search_any(&self.keys, key)
+    }
+
+    /// The place of the first key that isn't before `high`, or after all keys without a `high`.
+    fn end_of(&self, high: &K?) -> usize {
+        let key = high else { return self.keys.len() }
+        return search_any(&self.keys, key)
+    }
+
+    /// The first key under this node that isn't before `key`.
+    fn first_from(&self, key: &K?) -> &K? from self {
+        let key = key else { return none }
+        let mut node = self
+        let mut found: &K? = none
+        while true {
+            let i = search_any(&node.keys, key)
+            // The keys in the kid below come before this one.
+            if i < node.keys.len() { found = &node.keys[i] }
+            if node.kids.is_empty() { return found }
+            node = &node.kids[i]
+        }
     }
 
     fn entry(&self, i: usize) -> Entry[K, V] {
@@ -508,6 +645,17 @@ fn take_from[T](list: &mut [T], start: usize) -> [T] {
     return out
 }
 
+/// Where a key is in a node, or where it belongs.
+struct Spot {
+    at: usize
+    is_key: bool
+}
+
+/// Finds a key that isn't `nan`, to look at it.
+fn find[K](keys: &[K], key: &K) -> Spot {
+    return is_text(key) ? find_in_turn(keys, key) : spot_at(keys, first_by_steps(keys, key), key)
+}
+
 /// Strided sequential search for the first key that is not less than `key` (assuming `!is_nan(key)`).
 fn search_ord[K](keys: &[K], key: &K) -> usize {
     let len = keys.len()
@@ -517,12 +665,60 @@ fn search_ord[K](keys: &[K], key: &K) -> usize {
     return i
 }
 
+/// True for `str` and `&str`. The compiler writes this one, see `emit_is_text`. Comparing two texts takes longer than a wrong
+/// guess of the processor, and with numbers it is the other way round. So each has a search of its own.
+fn is_text[K](_key: &K) -> bool { return false }
+
+/// Looks at every eighth key, and then at one after the other. `<` and `<=` of the same two texts are only one comparison in
+/// the machine code, so this is faster than an `==` after the search.
+fn find_in_turn[K](keys: &[K], key: &K) -> Spot {
+    let len = keys.len()
+    let mut i: usize = 0
+    while i + 8 <= len && keys[i + 7] < *key { i += 8 }
+    while i < len {
+        if keys[i] < *key {
+            i += 1
+            continue
+        }
+        return Spot(at: i, is_key: keys[i] <= *key)
+    }
+    return Spot(at: len, is_key: false)
+}
+
+/// `at` is the place of the first key that isn't before `key`. This isn't a part of `first_by_steps`, because clang makes a
+/// call out of that one, and a number as its result is faster than a `Spot`.
+fn spot_at[K](keys: &[K], at: usize, key: &K) -> Spot {
+    return Spot(at: at, is_key: at < keys.len() && keys[at] == *key)
+}
+
+/// Looks at every eighth key, and then goes 4, 2 and 1 further. For these three steps there is no branch in the machine code,
+/// so the processor can't guess wrong: 18 ns instead of 25 for a lookup in a map with 100 numbers.
+fn first_by_steps[K](keys: &[K], key: &K) -> usize {
+    let len = keys.len()
+    let mut i: usize = 0
+    if len < 8 {
+        while i < len && keys[i] < *key { i += 1 }
+        return i
+    }
+    while i + 8 <= len && keys[i + 7] < *key { i += 8 }
+    if i + 8 > len {
+        if keys[len - 1] < *key { return len }
+        // The last eight keys. Some of them can be known already.
+        i = len - 8
+    }
+    if keys[i + 3] < *key { i += 4 }
+    if keys[i + 1] < *key { i += 2 }
+    if keys[i] < *key { i += 1 }
+    return i
+}
+
+/// The place of the first key that isn't before `key`, which can be `nan`.
 fn search_any[K](keys: &[K], key: &K) -> usize {
     if is_nan(key) {
         let len = keys.len()
         return len > 0 && is_nan(&keys[len - 1]) ? len - 1 : len
     }
-    return search_ord(keys, key)
+    return find(keys, key).at
 }
 
 fn most_keys() -> usize { return 62 }

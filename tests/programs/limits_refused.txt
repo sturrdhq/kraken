@@ -1503,3 +1503,116 @@ impl Pack for Bag {
 fn main() { print(Bag(n: 1).with(&Bag(n: 2)), Bag(n: 1).with(&3)) }
 //> main.kr:16:48 `Y` has no field `n`
 //> main.kr:19:57 `int` doesn't have the trait `Sized`
+
+=== the_functions_without_a_limit_come_first
+--- main.kr
+// A `&str` can point into a `T` with a limit, and not into one without. The compiler remembers what it finds out about
+// a type, so this must not go from one of these functions to the next.
+
+trait Named {
+    fn name(&self) -> &str
+
+    fn rename(&mut self)
+}
+
+fn label[T](x: &T) -> &str { return "x" }
+
+fn gone[T](_: T) {}
+
+fn plain[T](x: T) {
+    let s = label(&x)
+    gone(x)
+    print(s)
+}
+
+fn plain_mut[T](x: &mut T from y, y: T) {
+    let s = label(x)
+    *x = y
+    print(s)
+}
+
+fn plain_list[T](xs: [T]) {
+    let mut all: [&str] = []
+    for x in &xs { all.push(label(x)) }
+    gone(xs)
+    print(all.len())
+}
+
+fn limited[T: Named](x: T) {
+    let s = x.name()
+    gone(x)
+    print(s)
+}
+
+fn limited_mut[T: Named](x: &mut T) {
+    let s = x.name()
+    x.rename()
+    print(s)
+}
+
+fn limited_list[T: Named](xs: [T]) {
+    let mut all: [&str] = []
+    for x in &xs { all.push(x.name()) }
+    gone(xs)
+    print(all.len())
+}
+
+fn main() { print(1) }
+//> main.kr:35:10 cannot move `x` while it is borrowed
+//> main.kr:41:5 cannot mutably borrow `x` while it is borrowed
+//> main.kr:48:10 cannot move `xs` while it is borrowed
+
+=== the_functions_without_a_limit_come_last
+--- main.kr
+trait Named {
+    fn name(&self) -> &str
+
+    fn rename(&mut self)
+}
+
+fn label[T](x: &T) -> &str { return "x" }
+
+fn gone[T](_: T) {}
+
+fn limited[T: Named](x: T) {
+    let s = x.name()
+    gone(x)
+    print(s)
+}
+
+fn limited_mut[T: Named](x: &mut T) {
+    let s = x.name()
+    x.rename()
+    print(s)
+}
+
+fn limited_list[T: Named](xs: [T]) {
+    let mut all: [&str] = []
+    for x in &xs { all.push(x.name()) }
+    gone(xs)
+    print(all.len())
+}
+
+fn plain[T](x: T) {
+    let s = label(&x)
+    gone(x)
+    print(s)
+}
+
+fn plain_mut[T](x: &mut T from y, y: T) {
+    let s = label(x)
+    *x = y
+    print(s)
+}
+
+fn plain_list[T](xs: [T]) {
+    let mut all: [&str] = []
+    for x in &xs { all.push(label(x)) }
+    gone(xs)
+    print(all.len())
+}
+
+fn main() { print(1) }
+//> main.kr:13:10 cannot move `x` while it is borrowed
+//> main.kr:19:5 cannot mutably borrow `x` while it is borrowed
+//> main.kr:26:10 cannot move `xs` while it is borrowed

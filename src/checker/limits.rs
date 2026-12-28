@@ -13,7 +13,7 @@ use super::own_names::LimitedBody;
 use super::traits::LIMIT_HELP;
 use super::*;
 use crate::names::{is_std, name_in_trait, owner_of_impl, without_impl};
-use crate::types::{HasTrait, ImplDef, Limit};
+use crate::types::{EQUATABLE, HASHABLE, HasTrait, ImplDef, Limit};
 use std::sync::Arc;
 
 /// The codes of mistakes that say nothing about the limits, although the message has a `T` in it: every type can be
@@ -199,7 +199,8 @@ impl<'p> ProgramChecker<'p> {
                 continue;
             }
             let t = self.trait_decl(&of_trait);
-            self.registry.limit(HashSet::from([param.clone()]));
+            let keyed = HashSet::from([param.clone()]);
+            self.registry.limit(keyed.clone(), if of_trait == HASHABLE { keyed } else { HashSet::new() });
             let mut def = ImplDef {
                 of_trait: of_trait.clone(),
                 span: t.name.span,
@@ -230,7 +231,7 @@ impl<'p> ProgramChecker<'p> {
             Arc::make_mut(self.registry.impls.entry(param).or_default()).push(def);
         }
         self.impossible = outer;
-        self.registry.limit(HashSet::new());
+        self.registry.limit(HashSet::new(), HashSet::new());
         // Mistakes in a trait are reported there.
         self.diagnostics.truncate(before);
     }
@@ -241,6 +242,14 @@ impl<'p> ProgramChecker<'p> {
         let limits = self.registry.limits_in(template);
         let wrong: HashSet<&str> = limits.iter().filter(|l| l.of_trait.is_none()).map(|l| l.name.as_str()).collect();
         limits.iter().filter(|l| !wrong.contains(l.name.as_str())).map(|l| l.name.clone()).collect()
+    }
+
+    /// Says that the code of the function `template` is checked next. See `TypeRegistry::limit`.
+    pub(super) fn limit_as_in(&mut self, template: &str) {
+        let limited = self.limited_in(template);
+        let is_hashable = |limit: &&Limit| limit.of_trait.as_deref() == Some(HASHABLE) && limited.contains(&limit.name);
+        let keyed = self.registry.limits_in(template).iter().filter(is_hashable).map(|limit| limit.name.clone()).collect();
+        self.registry.limit(limited, keyed);
     }
 
     /// Takes the mistakes after `before` that are certain because of the limits of the function `template`. Without
@@ -256,7 +265,7 @@ impl<'p> ProgramChecker<'p> {
         if limits.is_empty() || self.diagnostics.len() == before {
             return Vec::new();
         }
-        let open = params - &self.registry.limited;
+        let open = params - &*self.registry.limited;
         let is_one_of = |d: &Diagnostic, codes: &[&str]| d.code.is_some_and(|code| codes.contains(&code));
         let mut found = Vec::new();
         for d in &self.diagnostics[before..] {
@@ -271,8 +280,10 @@ impl<'p> ProgramChecker<'p> {
                 let known: Vec<&str> = about.iter().filter_map(|limit| limit.of_trait.as_deref()).map(short).collect();
                 d = d.with_label(first.at, format!("only what {} has can be used here", listed(&known)));
             }
-            if d.code == Some("map-key-type") && limits.iter().any(|limit| d.mentions(&format!("`{}`", limit.name))) {
-                d.help = Some("no limit allows this yet, so only a type parameter without one can be a key".into());
+            if d.code == Some("map-key-type")
+                && let Some(limit) = limits.iter().find(|limit| d.mentions(&format!("`{}`", limit.name)))
+            {
+                d.help = Some(one_more(&limit.name, HASHABLE, limits));
             }
             found.push(d);
         }
@@ -304,8 +315,7 @@ impl<'p> ProgramChecker<'p> {
         // By the limits, because each function has the same stand-in for a `T`.
         let mut known: HashMap<String, Known> = HashMap::new();
         for (template, called) in all {
-            let limited = self.limited_in(&template);
-            self.registry.limit(limited);
+            self.limit_as_in(&template);
             let text = |limit: &Limit| format!("{}: {:?}", limit.name, limit.of_trait);
             let mut limits: Vec<String> = self.registry.limits_in(&template).iter().map(text).collect();
             limits.sort();
@@ -334,7 +344,7 @@ impl<'p> ProgramChecker<'p> {
             let of_limits = |known: Known| known.bodies.into_iter().map(|(key, body)| (key, body.led_to)).collect();
             self.led_to.bodies = known.into_iter().map(|(limits, known)| (limits, of_limits(known))).collect();
         }
-        self.registry.limit(HashSet::new());
+        self.registry.limit(HashSet::new(), HashSet::new());
         (self.in_types, self.in_versions, self.over_limit) = kept;
     }
 
@@ -410,7 +420,7 @@ impl<'p> ProgramChecker<'p> {
             let of_types = |name: &&String| {
                 v.env.values().any(|ty| self.registry.mentions_one_of(ty, &|one| one == name.as_str()))
             };
-            let open = &self.registry.stand_ins - &self.registry.limited;
+            let open = &*self.registry.stand_ins - &*self.registry.limited;
             let open: HashSet<String> = open.iter().filter(of_types).cloned().collect();
             let found = self.diagnostics.split_off(before).into_iter().filter(|d| {
                 let code = d.code.unwrap_or_default();
@@ -651,6 +661,22 @@ pub(super) fn lacks_trait(
             });
         }
     }
+    if needs == HASHABLE && !is_param {
+        // `inner` can be a part that no `impl` can change, so this is about the type itself.
+        let value = if *ty == Type::StrView { &Type::Str } else { ty.behind_pointers() };
+        if registry.no_key(value).is_none() {
+            return Some(found.with_help(format!("`{value}` has it: use the value itself here, not a pointer to it")));
+        }
+        let of_key = wrong_map_key(registry, value, None, at);
+        let mut found = Diagnostic::error(format!("`{ty}` can't be a key, so it doesn't have the trait `{of_trait}`"), at);
+        found = found.with_code("lacks-trait").with_some_help(of_key.help);
+        found.labels = of_key.labels;
+        found.notes = of_key.notes;
+        return Some(found);
+    }
+    if needs == EQUATABLE && !is_param && registry.compared(&inner).has_function {
+        found = found.with_note("there is a function in it, and functions cannot be compared");
+    }
     let help = match &inner {
         Type::Struct(param) if registry.stand_ins.contains(param) => one_more(param, &needs, here),
         Type::Ref { .. } | Type::StrView => {
@@ -666,7 +692,13 @@ pub(super) fn lacks_trait(
                 let declared = registry.declared_name(owner);
                 let params = registry.generic_types.get(declared).map(|all| all.iter().map(|p| short(p)).collect());
                 let brackets = params.map_or(String::new(), |all: Vec<&str>| format!("[{}]", all.join(", ")));
-                format!("write `impl {name} for {}{brackets} {{ ... }}`", short(declared))
+                let owner = format!("{}{brackets}", short(declared));
+                match needs.as_str() {
+                    EQUATABLE => format!(
+                        "say when two of them are equal: `impl {name} for {owner} {{ fn equals(&self, other: &{owner}) -> bool {{ ... }} }}`"
+                    ),
+                    _ => format!("write `impl {name} for {owner} {{ ... }}`"),
+                }
             }
             // Nobody can write an `impl` for a list.
             None => return Some(found),
@@ -759,14 +791,6 @@ impl FnChecker<'_> {
         let of_owner = owner.and_then(|owner| self.registry.instances.get(owner));
         let all: Vec<Type> = of_owner.into_iter().flat_map(|(_, args)| args).chain(own).cloned().collect();
         self.fits_limits(template, &all, self.templates.functions[template].of_owner(), at)
-    }
-
-    /// Reports a map that is used with a key of type `key`, if that is a type parameter with a limit. No trait says yet
-    /// that a type can be a key.
-    pub(super) fn check_key_by_limit(&mut self, key: &Type, at: Span) {
-        if matches!(key, Type::Struct(name) if self.registry.limited.contains(name)) {
-            self.report(wrong_map_key(self.registry, key, None, at));
-        }
     }
 
     /// True if a call that can store a pointer of type `from` in a `holder` does so because of a limit: only the

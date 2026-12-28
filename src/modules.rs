@@ -354,7 +354,7 @@ fn start<'a>(path: &Path, unsaved: &'a Unsaved) -> io::Result<Loader<'a>> {
 /// The module with the traits that belong to the language, and the names that every file knows from it. It is loaded if
 /// a file has one of these words.
 pub const LANGUAGE_MODULE: &str = "std/traits";
-pub const LANGUAGE_TRAITS: [&str; 2] = ["Debug", "From"];
+pub const LANGUAGE_TRAITS: [&str; 4] = ["Debug", "From", "Equatable", "Hashable"];
 
 /// True if `word` stands somewhere in this text by itself.
 fn has_word(text: &str, word: &str) -> bool {

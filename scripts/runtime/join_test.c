@@ -4,6 +4,9 @@
  *   join_test memory     the block is freed in each of these orders
  *   join_test many SEED  many tasks that wait for each other, end, crash and leave by chance
  *   join_test race N     a task ends in the moment in which somebody waits or leaves, N times
+ *   join_test tree N     each task starts two others and waits for them, N deep
+ *   join_test old        a task that nobody waits for gets its turn although others are waited for all the time
+ *   join_test queue N    one thread puts N tasks into a queue and takes some from both ends, others steal
  *   join_test cost N     N tasks with a number as the result, for measuring
  *
  * Each result owns some memory. In the end, none may be left, and none may be freed twice.
@@ -103,7 +106,7 @@ static Join* start(Work w, bool own_thread) {
     if (w.crashes) atomic_fetch_add(&crashes, 1);
     Args a = {(Join*)kr_join_new(sizeof(Join)), w, text_new(w.number)};
     if (own_thread) kr_spawn_os(tramp, &a, sizeof(a));
-    else kr_spawn(tramp, &a, sizeof(a));
+    else kr_spawn_join(tramp, &a, sizeof(a), &a.join->join.state);
     return a.join;
 }
 
@@ -141,7 +144,7 @@ static void one(int when, bool crashes_too, bool leaves, bool own_thread) {
     Work w = {7, when == 0 ? 20 : 0, 0, crashes_too, NULL};
     Join* j = start(w, own_thread);
     if (when == 1) {
-        while (atomic_load(&j->join.state) == KR_JOIN_RUNS) kr_task_sleep_ms(1);
+        while (kr_join_runs(atomic_load(&j->join.state))) kr_task_sleep_ms(1);
     }
     if (leaves) {
         leave(j);
@@ -330,7 +333,7 @@ static void run_cost(int64_t n) {
     NumberJoin** all = kr_xmalloc((size_t)n * sizeof(*all));
     for (int64_t i = 0; i < n; i++) {
         NumberArgs a = {(NumberJoin*)kr_join_new(sizeof(NumberJoin)), number_work, i};
-        kr_spawn(number_tramp, &a, sizeof(a));
+        kr_spawn_join(number_tramp, &a, sizeof(a), &a.join->join.state);
         all[i] = a.join;
     }
     int64_t total = 0;
@@ -342,6 +345,301 @@ static void run_cost(int64_t n) {
     printf("%lld\n", (long long)total);
 }
 
+/* ---- tree ---- */
+
+static atomic_long with_stack;
+static atomic_long most_with_stack;
+
+static NumberJoin* number_start(int64_t (*fn)(int64_t), int64_t n) {
+    NumberArgs a = {(NumberJoin*)kr_join_new(sizeof(NumberJoin)), fn, n};
+    kr_spawn_join(number_tramp, &a, sizeof(a), &a.join->join.state);
+    return a.join;
+}
+
+static int64_t number_wait(NumberJoin* j) {
+    CHECK(kr_join_wait(&j->join), "no task here crashes");
+    int64_t n = j->result;
+    kr_free(j, sizeof(NumberJoin));
+    return n;
+}
+
+/* If the system stops the only worker for long, the watcher lets a second one come. Even if that one runs nothing, it
+ * can take half of the queue, and give it back behind the others. So here the watcher does not help. If another worker
+ * has a turn all the same, a round does not count, and the test goes on until one worker has done all. */
+static _Atomic(KrWorker*) one_worker;
+static atomic_bool one_did_all;
+
+static void only_one_worker(void) {
+    alarm(100); /* if that never happens */
+    kr_tasks_lock();
+    kr_tasks.processors = 1;
+    kr_tasks_allow();
+    atomic_store(&kr_tasks.look_helps, false);
+    atomic_store(&kr_tasks.looks, false); /* or it looks once more, and then helps again */
+    kr_sys_unlock(&kr_tasks.lock);
+}
+
+static void round_starts(void) {
+    atomic_store(&one_worker, NULL);
+    atomic_store(&one_did_all, true);
+}
+
+static void on_this_worker(void) {
+    KrWorker* w = kr_worker_here();
+    KrWorker* first = NULL;
+    if (!atomic_compare_exchange_strong(&one_worker, &first, w) && first != w) atomic_store(&one_did_all, false);
+}
+
+static int64_t tree(int64_t depth) {
+    on_this_worker();
+    long now = atomic_fetch_add(&with_stack, 1) + 1;
+    long most = atomic_load(&most_with_stack);
+    while (now > most && !atomic_compare_exchange_weak(&most_with_stack, &most, now)) {}
+    int64_t n = 1;
+    if (depth > 0) {
+        NumberJoin* left = number_start(tree, depth - 1);
+        NumberJoin* right = number_start(tree, depth - 1);
+        n += number_wait(left);
+        n += number_wait(right);
+    }
+    atomic_fetch_sub(&with_stack, 1);
+    return n;
+}
+
+static void run_tree(int64_t depth) {
+    const int64_t all = ((int64_t)2 << depth) - 1;
+    for (int i = 0; i < 4; i++) CHECK(number_wait(number_start(tree, depth)) == all, "each task counts once");
+    all_gone("tree");
+    only_one_worker();
+    do {
+        round_starts();
+        atomic_store(&most_with_stack, 0);
+        CHECK(number_wait(number_start(tree, depth)) == all, "each task counts once");
+        all_gone("tree");
+    } while (!atomic_load(&one_did_all));
+    long most = atomic_load(&most_with_stack);
+    if (getenv("SHOW") != NULL) fprintf(stderr, "at most %ld of %ld have a stack\n", most, (long)all);
+    CHECK(most <= all / 24, "most tasks begin only when somebody waits for them");
+}
+
+/* ---- old ---- */
+
+#define OLD_ONES 20
+
+static atomic_int old_began;
+
+static void old_one(void* raw) {
+    (void)raw;
+    on_this_worker();
+    atomic_fetch_add(&old_began, 1);
+}
+
+static int64_t takes_long(int64_t us) {
+    on_this_worker();
+    int64_t end = kr_time_timer_ns() + us * 1000;
+    while (kr_time_timer_ns() < end) {}
+    return us;
+}
+
+/* It starts some that nobody waits for, and then goes on starting others and waiting for them. */
+static int64_t always_waits(int64_t us) {
+    for (int i = 0; i < OLD_ONES; i++) kr_spawn(old_one, NULL, 0);
+    int64_t n = 0;
+    while (atomic_load(&old_began) < OLD_ONES && n < 100000) {
+        number_wait(number_start(takes_long, us));
+        n++;
+    }
+    return n;
+}
+
+static void run_old(void) {
+    only_one_worker();
+    for (int i = 0; i < 20;) {
+        round_starts();
+        /* If the others need little time, more of them can go first. */
+        const bool is_long = i % 2 == 1;
+        atomic_store(&old_began, 0);
+        int64_t n = number_wait(number_start(always_waits, is_long ? 200 : 0));
+        const char* kind = is_long ? "long" : "short";
+        if (getenv("SHOW") != NULL) fprintf(stderr, "%s: %lld began before them\n", kind, (long long)n);
+        all_gone("old");
+        if (!atomic_load(&one_did_all)) continue;
+        CHECK(n <= KR_NEWER_MOST + OLD_ONES * 4, "those that nobody waits for also get their turn");
+        i++;
+    }
+}
+
+/* ---- requests ---- */
+
+#define REQUESTS 100 /* with the two others of each, they fit into the queue of the worker */
+
+static KrWait gates[REQUESTS];
+static atomic_int gates_ready;
+static bool with_gates;
+static int64_t ended[REQUESTS];
+static atomic_int ended_len;
+
+/* It starts two others and waits for them. */
+static int64_t request(int64_t n) {
+    if (with_gates) {
+        kr_wait_start(&gates[n]);
+        atomic_fetch_add(&gates_ready, 1);
+        kr_wait(&gates[n], KR_TIME_NEVER);
+    }
+    NumberJoin* a = number_start(takes_long, 5);
+    NumberJoin* b = number_start(takes_long, 5);
+    on_this_worker();
+    int64_t us = number_wait(a) + number_wait(b);
+    ended[atomic_fetch_add(&ended_len, 1)] = n;
+    return us;
+}
+
+static int64_t starts_requests(int64_t count) {
+    NumberJoin* all[REQUESTS];
+    for (int64_t i = 0; i < count; i++) all[i] = number_start(request, i);
+    if (with_gates) {
+        while (atomic_load(&gates_ready) < count) kr_task_sleep_ms(1);
+        for (int64_t i = 0; i < count; i++) {
+            kr_wait_win(&gates[i], 1);
+            kr_wait_wake(&gates[i]);
+        }
+    } else {
+        kr_task_yield();
+    }
+    int64_t us = 0;
+    for (int64_t i = 0; i < count; i++) us += number_wait(all[i]);
+    return us;
+}
+
+/* How many that came later ended before one, at most. */
+static int64_t most_overtaken(void) {
+    int64_t most = 0;
+    for (int i = 0; i < REQUESTS; i++) {
+        int64_t later = 0;
+        for (int k = 0; k < i; k++) later += ended[k] > ended[i];
+        if (later > most) most = later;
+    }
+    return most;
+}
+
+static void run_requests(void) {
+    only_one_worker();
+    for (int i = 0; i < 10;) {
+        round_starts();
+        with_gates = i % 2 == 1;
+        atomic_store(&ended_len, 0);
+        atomic_store(&gates_ready, 0);
+        CHECK(number_wait(number_start(starts_requests, REQUESTS)) == REQUESTS * 10, "each of them ends");
+        all_gone("requests");
+        if (!atomic_load(&one_did_all)) continue;
+        int64_t most = most_overtaken();
+        if (getenv("SHOW") != NULL) {
+            fprintf(stderr, "%s: overtaken by at most %lld\n", with_gates ? "woken" : "new", (long long)most);
+        }
+        CHECK(most <= (int64_t)KR_QUEUE_LAST, "requests end nearly in the order in which they came");
+        i++;
+    }
+}
+
+/* ---- in order ---- */
+
+#define IN_ORDER 20 /* more than KR_QUEUE_LAST */
+
+static int64_t begun[IN_ORDER];
+static atomic_int begun_len;
+
+static int64_t begins(int64_t n) {
+    on_this_worker();
+    begun[atomic_fetch_add(&begun_len, 1)] = n;
+    return n;
+}
+
+static int64_t starts_and_waits(int64_t count) {
+    NumberJoin* all[IN_ORDER];
+    int64_t sum = 0;
+    for (int64_t i = 0; i < count; i++) all[i] = number_start(begins, i);
+    for (int64_t i = 0; i < count; i++) sum += number_wait(all[i]);
+    return sum;
+}
+
+/* If a task waits for others in the order in which it has started them, they also begin in that order. */
+static void run_in_order(void) {
+    only_one_worker();
+    for (int i = 0; i < 100;) {
+        round_starts();
+        atomic_store(&begun_len, 0);
+        int64_t sum = number_wait(number_start(starts_and_waits, IN_ORDER));
+        CHECK(sum == IN_ORDER * (IN_ORDER - 1) / 2, "each of them ends");
+        all_gone("in order");
+        if (!atomic_load(&one_did_all)) continue;
+        for (int k = 0; k < IN_ORDER; k++) CHECK(begun[k] == k, "they begin in the order in which they were started");
+        i++;
+    }
+}
+
+/* ---- queue ---- */
+
+#define THIEVES 3
+
+static KrQueue shared_queue;
+static atomic_bool all_put;
+static atomic_uchar* seen; /* how often each of them was taken */
+static size_t seen_len;
+
+/* A queue only passes the addresses on, so here they are numbers. */
+static void saw(KrTask* t) {
+    size_t i = (size_t)(uintptr_t)t / 16u - 1u;
+    CHECK(i < seen_len, "it is one that was put in");
+    CHECK(atomic_fetch_add(&seen[i], 1) == 0, "nobody else has taken it");
+}
+
+static void* steals(void* raw) {
+    (void)raw;
+    KrQueue* own = (KrQueue*)calloc(1, sizeof(KrQueue));
+    CHECK(own != NULL, "memory");
+    for (;;) {
+        bool last = atomic_load(&all_put);
+        KrTask* t = kr_queue_steal(own, &shared_queue);
+        if (t == NULL && last) break;
+        for (; t != NULL; t = kr_queue_pop(own)) saw(t);
+    }
+    free(own);
+    return NULL;
+}
+
+static void run_queue(int64_t n) {
+    seen_len = (size_t)n;
+    seen = (atomic_uchar*)calloc(seen_len, 1);
+    CHECK(seen != NULL, "memory");
+    pthread_t thieves[THIEVES];
+    for (int i = 0; i < THIEVES; i++) CHECK(pthread_create(&thieves[i], NULL, steals, NULL) == 0, "a thread");
+    uint64_t seed = 7;
+    size_t taken = 0;
+    for (size_t next = 0; next < seen_len;) {
+        uint64_t r = random_next(&seed);
+        for (size_t i = 0; i < (r >> 8 & 31) && next < seen_len; i++, next++) {
+            KrTask* t = (KrTask*)(uintptr_t)((next + 1u) * 16u);
+            while (!kr_queue_put(&shared_queue, t)) {
+                KrTask* other = kr_queue_pop(&shared_queue);
+                if (other != NULL) saw(other); /* if not, the others have just taken all */
+            }
+        }
+        KrTask* wanted = (KrTask*)(uintptr_t)((next - (r >> 16) % 20u % (next + 1u)) * 16u);
+        KrTask* t = NULL;
+        if (r % 4u == 0) t = kr_queue_pop(&shared_queue);
+        else if (r % 4u < 3u && wanted != NULL && kr_queue_take(&shared_queue, wanted)) t = wanted;
+        if (t == NULL) continue;
+        saw(t);
+        taken++;
+    }
+    for (KrTask* t; (t = kr_queue_pop(&shared_queue)) != NULL;) saw(t);
+    atomic_store(&all_put, true);
+    for (int i = 0; i < THIEVES; i++) pthread_join(thieves[i], NULL);
+    for (size_t i = 0; i < seen_len; i++) CHECK(atomic_load(&seen[i]) == 1, "each one was taken");
+    if (getenv("SHOW") != NULL) fprintf(stderr, "%zu of %zu were taken here\n", taken, seen_len);
+    free(seen);
+}
+
 int main(int argc, char** argv) {
     const char* what = argc > 1 ? argv[1] : "";
     int64_t n = argc > 2 ? strtoll(argv[2], NULL, 10) : 1;
@@ -349,6 +647,11 @@ int main(int argc, char** argv) {
     else if (strcmp(what, "memory") == 0) run_memory();
     else if (strcmp(what, "many") == 0) run_many((uint64_t)n);
     else if (strcmp(what, "race") == 0) run_race(n);
+    else if (strcmp(what, "tree") == 0) run_tree(n);
+    else if (strcmp(what, "old") == 0) run_old();
+    else if (strcmp(what, "requests") == 0) run_requests();
+    else if (strcmp(what, "in_order") == 0) run_in_order();
+    else if (strcmp(what, "queue") == 0) run_queue(n);
     else if (strcmp(what, "cost") == 0) run_cost(n);
     else return 2;
     return 0;

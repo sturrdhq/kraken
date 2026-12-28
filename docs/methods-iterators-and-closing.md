@@ -97,6 +97,8 @@ fn main() {
 //> true true
 ```
 
+As the key of a map, a type can say what counts too, with [`impl Hashable`](ref-traits.md#hashable).
+
 ## Your own for loop
 
 A type with a method called `next` works in a `for` loop. It gives the next value, or `none` at the end:

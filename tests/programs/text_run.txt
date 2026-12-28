@@ -469,6 +469,30 @@ fn main() {
 //> []
 //> [  two]
 
+=== join copies texts and separators of each length
+fn main() {
+    let small = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+    let large = "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let mut wrong = 0
+    for len in 0..45 {
+        for sep in 0..45 {
+            // The last text is so short that a separator before it has only little room behind it.
+            let parts = [small[..len], small[3..3 + len / 2], small[1..1 + len % 4]]
+            let mut owned: [str] = []
+            let mut want = str("")
+            for part in parts {
+                if !owned.is_empty() { for c in large[..sep] { want.push(c) } }
+                for c in part { want.push(c) }
+                owned.push(str(part))
+            }
+            if parts.join(large[..sep]) != want || owned.join(large[..sep]) != want { wrong += 1 }
+        }
+    }
+    let nothing: [str] = []
+    print(wrong, nothing.join(", ").len(), [str("one")].join(", "), [str(""), str("")].join("-"))
+}
+//> 0 0 one -
+
 === question_marks_stay_as_they_are
 const ALL: &str = "??= ??( ??/ ??) ??' ??< ??! ??> ??-"
 const LIST: [&str; 2] = ["??/", "???="]
