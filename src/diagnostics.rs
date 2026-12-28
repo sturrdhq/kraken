@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::io;
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
 
 use crate::json::Json;
 use crate::lint::{Severity, Style};
@@ -518,6 +520,18 @@ pub fn why(err: &io::Error) -> String {
         Some((text, _)) => text.to_string(),
         None => text,
     }
+}
+
+/// Nobody but the system stops clang with signal 9.
+pub const NO_MEMORY: &str = "most likely because there was not enough memory";
+
+/// Who stops a program of the user with signal 9.
+pub const WHO_KILLS: &str = "the system does that if there is not enough memory, and so does `kill -9`";
+
+/// How a program ended that a signal stopped, such as "stopped by signal 11 (SIGSEGV)". It can't say that itself.
+pub fn how_stopped(status: ExitStatus) -> Option<String> {
+    let name = ExitStatus::from_raw(status.signal()?).to_string();
+    Some(format!("stopped by {}", name.replacen("signal: ", "signal ", 1)))
 }
 
 fn severity_name(severity: Severity) -> &'static str {

@@ -25,6 +25,51 @@ pub fn parse(text: &str) -> Table fails ParseError {
     return parser.finish_table(0)
 }
 
+const TAB: u8 = 9u8
+const LINE_END: u8 = 10u8
+const RETURN: u8 = 13u8
+const SPACE: u8 = 32u8
+const DOUBLE_QUOTE: u8 = 34u8
+const HASH: u8 = 35u8
+const SINGLE_QUOTE: u8 = 39u8
+const PLUS: u8 = 43u8
+const COMMA: u8 = 44u8
+const MINUS: u8 = 45u8
+const DOT: u8 = 46u8
+const ZERO: u8 = 48u8
+const COLON: u8 = 58u8
+const EQUALS: u8 = 61u8
+const OPEN_ARRAY: u8 = 91u8
+const BACKSLASH: u8 = 92u8
+const CLOSE_ARRAY: u8 = 93u8
+const LOW_LINE: u8 = 95u8
+const OPEN_TABLE: u8 = 123u8
+const CLOSE_TABLE: u8 = 125u8
+
+// What a byte can be, see KINDS: in a key without quotes, or in a number or a date, or it needs a closer look in a text
+// with single or double quotes.
+const BARE: u8 = 1u8
+const IN_WORD: u8 = 2u8
+const ENDS_SINGLE: u8 = 4u8
+const ENDS_DOUBLE: u8 = 8u8
+
+// For each byte the sum of what it can be. A look into this list is faster than comparing each byte with several others.
+// All above 127 are 0: they belong to characters that are longer than one byte.
+const KINDS: [u8; 256] = [
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 0, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 0, 0, 8, 0, 0, 0, 0, 4, 0, 0, 0, 2, 0, 3, 2, 0, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 2, 0, 0, 0, 0, 0, 0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 0, 8, 0, 0, 3, 0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+// Up to so many entries, looking at each name is faster than a map.
+const FEW: usize = 16
+
 /// How a table was made. This decides what can still be added to it.
 enum Made {
     // Only by a longer header: `[a.b]` also makes `a`. There can still be one `[a]`.
@@ -40,7 +85,10 @@ struct Note {
     made: Made
     // How many arrays and tables this one is in, with itself.
     level: int
-    names: [str: Place]
+    // What its entries are, up to the last one that isn't a simple value.
+    places: [Place]
+    // The place of each name in the entries, once there are more than FEW.
+    names: [str: usize]
     // Where the finished table goes: the table around it, the entry in that, and the item if the entry is
     // an array.
     parent: usize
@@ -48,16 +96,16 @@ struct Note {
     item: usize?
 }
 
-/// What a name stands for.
+/// What an entry is.
 enum Place {
-    Free
     Value
     Table(index: usize)
-    // An array of tables from `[[name]]`, with its entry and its last table.
-    Tables(entry: usize, last: usize)
+    // An array of tables from `[[name]]`, with its last table.
+    Tables(last: usize)
 }
 
-/// A key with all of its parts, such as `a."b c".d`, and where it starts.
+/// A key with all of its parts, such as `a."b c".d`, and where it starts. The parser uses the same one for all keys,
+/// so that its list is only made once.
 struct Key {
     parts: [str]
     at: usize
@@ -76,14 +124,20 @@ struct Parser {
         if self.text.starts_with("\u{feff}") {
             fail self.error("the text starts with a byte order mark, which TOML doesn't have")
         }
+        let mut key = Key(parts: [], at: 0)
         let mut current = 0usize
         while self.at < self.text.len() {
             self.skip_spaces()
-            if self.next() == "[" {
-                current = try self.header()
+            let byte = self.next()
+            if byte == OPEN_ARRAY {
+                current = try self.header(&mut key)
                 self.skip_spaces()
-            } else if !is_in(self.next(), "#\r\n") && self.at < self.text.len() {
-                try self.entry(current)
+            } else if byte != HASH &&
+                byte != LINE_END &&
+                byte != RETURN &&
+                self.at < self.text.len()
+            {
+                try self.entry(current, &mut key)
                 self.skip_spaces()
             }
             try self.line_end()
@@ -91,33 +145,35 @@ struct Parser {
     }
 
     /// Reads `[name]` or `[[name]]`, and returns the table that the next lines belong to.
-    fn header(&mut self) -> usize fails ParseError {
-        self.skip("[")
-        let is_item = self.skip("[")
-        let key = try self.key()
-        if !self.skip("]") || is_item && !self.skip("]") {
+    fn header(&mut self, key: &mut Key) -> usize fails ParseError {
+        self.at += 1
+        let is_item = self.skip(OPEN_ARRAY)
+        try self.key(key)
+        if !self.skip(CLOSE_ARRAY) || is_item && !self.skip(CLOSE_ARRAY) {
             fail self.error(is_item ? "expected `]]`" : "expected `]`")
         }
         let last = key.parts.len() - 1
         let mut table = 0usize
         for i in 0..last {
-            table = when self.place(table, &key.parts[i]) {
-                Free { try self.add_table(table, &key, i, Made.Around) }
+            let entry = self.find(table, &key.parts[i]) else {
+                table = try self.add_table(table, key, i, Made.Around)
+                continue
+            }
+            table = when self.place(table, entry) {
                 Table(index) { index }
-                Tables(_, last) { last }
-                Value { fail self.closed(&key, i) }
+                Tables(last) { last }
+                Value { fail self.closed(key, i) }
             }
         }
-        let name = &key.parts[last]
-        when self.place(table, name) {
-            Free {
-                if !is_item { return try self.add_table(table, &key, last, Made.Header) }
-                let entry = self.tables[table].entries.len()
-                self.add_entry(table, name, Toml.Array([]), Place.Value)
-                return try self.add_item(table, &key, entry)
-            }
-            Tables(entry, _) {
-                if is_item { return try self.add_item(table, &key, entry) }
+        let entry = self.find(table, &key.parts[last]) else {
+            if !is_item { return try self.add_table(table, key, last, Made.Header) }
+            let entry = self.tables[table].entries.len()
+            self.add_entry(table, &key.parts[last], Toml.Array([]))
+            return try self.add_item(table, key, entry)
+        }
+        when self.place(table, entry) {
+            Tables(_) {
+                if is_item { return try self.add_item(table, key, entry) }
             }
             Table(index) {
                 if !is_item && self.notes[index].made == Made.Around {
@@ -127,61 +183,121 @@ struct Parser {
             }
             Value {}
         }
-        fail self.twice(&key)
+        fail self.twice(key)
     }
 
     /// Reads `key = value` into a table.
-    fn entry(&mut self, table: usize) fails ParseError {
-        let key = try self.key()
-        let last = key.parts.len() - 1
+    fn entry(&mut self, table: usize, key: &mut Key) fails ParseError {
+        let start = self.at
+        let simple = self.simple_key()
+        if !simple.is_empty() && self.add_name(table, simple) {
+            let value = try self.value(self.notes[table].level, key)
+            self.tables[table].entries.push(Entry(name: str(simple), value: value))
+            return
+        }
+        self.at = start
+        try self.key(key)
         let mut table = table
-        for i in 0..last {
-            table = when self.place(table, &key.parts[i]) {
-                Free { try self.add_table(table, &key, i, Made.Dots) }
+        for i in 0..key.parts.len() - 1 {
+            let entry = self.find(table, &key.parts[i]) else {
+                table = try self.add_table(table, key, i, Made.Dots)
+                continue
+            }
+            table = when self.place(table, entry) {
                 Table(index) {
-                    if self.notes[index].made == Made.Header { fail self.closed(&key, i) }
+                    if self.notes[index].made == Made.Header { fail self.closed(key, i) }
                     self.notes[index].made = Made.Dots
                     index
                 }
-                _ { fail self.closed(&key, i) }
+                _ { fail self.closed(key, i) }
             }
         }
-        let name = &key.parts[last]
-        if self.notes[table].names.get(name).is_some() { fail self.twice(&key) }
-        if !self.skip("=") { fail self.error("expected `=`") }
+        if !self.add_name(table, &key.parts[key.parts.len() - 1]) { fail self.twice(key) }
+        if !self.skip(EQUALS) { fail self.error("expected `=`") }
         self.skip_spaces()
-        let value = try self.value(self.notes[table].level)
-        self.add_entry(table, name, value, Place.Value)
+        // The value can have keys of its own.
+        let name = key.parts.pop() else str("")
+        let value = try self.value(self.notes[table].level, key)
+        self.tables[table].entries.push(Entry(name: name, value: value))
+    }
+
+    /// Reads a key and everything up to its value, if the key is a single name without quotes, as nearly all are. For
+    /// others this is empty.
+    fn simple_key(&mut self) -> &str from self.text {
+        let text = self.text
+        self.skip_spaces()
+        let start = self.at
+        let mut end = start
+        while is_bare(text.byte(end) else 0u8) { end += 1 }
+        self.at = end
+        self.skip_spaces()
+        if !self.skip(EQUALS) { return "" }
+        self.skip_spaces()
+        return text[start..end]
     }
 
     /// Reads a key and the spaces around it.
-    fn key(&mut self) -> Key fails ParseError {
+    fn key(&mut self, key: &mut Key) fails ParseError {
         self.skip_spaces()
-        let at = self.at
-        let mut parts: [str] = []
+        key.at = self.at
+        key.parts.clear()
         while true {
-            self.skip_spaces()
-            let c = self.next()
-            if c == "\"" || c == "'" {
-                parts.push(try self.string(false))
+            let byte = self.next()
+            if byte == DOUBLE_QUOTE || byte == SINGLE_QUOTE {
+                key.parts.push(try self.string(false))
             } else {
+                let text = self.text
                 let start = self.at
-                while is_bare(self.next()) { self.at += 1 }
-                if self.at == start { fail self.error("expected a key") }
-                parts.push(str(self.text[start..self.at]))
+                let mut end = start
+                while is_bare(text.byte(end) else 0u8) { end += 1 }
+                if end == start { fail self.error("expected a key") }
+                self.at = end
+                key.parts.push(str(text[start..end]))
             }
             self.skip_spaces()
-            if !self.skip(".") { return Key(parts: parts, at: at) }
+            if !self.skip(DOT) { return }
+            self.skip_spaces()
         }
     }
 
-    fn place(&self, table: usize, name: &str) -> Place {
-        let place = self.notes[table].names.get(name) else { return Place.Free }
+    /// Returns the place of a name in the entries of a table.
+    fn find(&self, table: usize, name: &str) -> usize? {
+        let entries = &self.tables[table].entries
+        if entries.len() > FEW {
+            let place = self.notes[table].names.get(name) else { return none }
+            return *place
+        }
+        for i in 0..entries.len() {
+            if &entries[i].name == name { return i }
+        }
+        return none
+    }
+
+    fn place(&self, table: usize, entry: usize) -> Place {
+        let place = self.notes[table].places.get(entry) else { return Place.Value }
         return place.copy()
     }
 
-    fn add_entry(&mut self, table: usize, name: &str, value: Toml, place: Place) {
-        self.notes[table].names[name.copy()] = place
+    fn set_place(&mut self, table: usize, entry: usize, place: Place) {
+        let places = &mut self.notes[table].places
+        while places.len() <= entry { places.push(Place.Value) }
+        places[entry] = place
+    }
+
+    /// Notes the name of the next entry of a table. Returns `false` if the table has this name already.
+    fn add_name(&mut self, table: usize, name: &str) -> bool {
+        let entries = &self.tables[table].entries
+        let count = entries.len()
+        if count < FEW { return self.find(table, name).is_none() }
+        let names = &mut self.notes[table].names
+        if count == FEW {
+            for i in 0..count { names[entries[i].name.copy()] = i }
+        }
+        return *names.get_or_insert(name.copy(), count) == count
+    }
+
+    fn add_entry(&mut self, table: usize, name: &str, value: Toml) {
+        self.add_name(table, name)
         self.tables[table].entries.push(Entry(name: name.copy(), value: value))
     }
 
@@ -198,7 +314,8 @@ struct Parser {
         let index = self.tables.len()
         let entry = self.tables[parent].entries.len()
         // The table replaces this value when it is finished.
-        self.add_entry(parent, &key.parts[i], Toml.Bool(false), Place.Table(index))
+        self.add_entry(parent, &key.parts[i], Toml.Bool(false))
+        self.set_place(parent, entry, Place.Table(index))
         self.start_table(made, level, parent, entry, none)
         return index
     }
@@ -216,8 +333,7 @@ struct Parser {
             }
             _ {}
         }
-        let name = key.parts[key.parts.len() - 1].copy()
-        self.notes[parent].names[name] = Place.Tables(entry, index)
+        self.set_place(parent, entry, Place.Tables(index))
         self.start_table(Made.Header, level, parent, entry, item)
         return index
     }
@@ -227,6 +343,7 @@ struct Parser {
         self.notes.push(Note(
             made: made,
             level: level,
+            places: [],
             names: [:],
             parent: parent,
             entry: entry,
@@ -249,50 +366,51 @@ struct Parser {
     }
 
     /// Reads a value. `level` is how many arrays and tables are around it.
-    fn value(&mut self, level: int) -> Toml fails ParseError {
+    fn value(&mut self, level: int, key: &mut Key) -> Toml fails ParseError {
         return when self.next() {
-            "\"" { Toml.Str(try self.string(true)) }
-            "'" { Toml.Str(try self.string(true)) }
-            "[" { Toml.Array(try self.items(level + 1)) }
-            "{" { Toml.Table(try self.inline_table(level + 1)) }
+            DOUBLE_QUOTE { Toml.Str(try self.string(true)) }
+            SINGLE_QUOTE { Toml.Str(try self.string(true)) }
+            OPEN_ARRAY { Toml.Array(try self.items(level + 1, key)) }
+            OPEN_TABLE { Toml.Table(try self.inline_table(level + 1, key)) }
             _ { try self.word() }
         }
     }
 
-    fn items(&mut self, level: int) -> [Toml] fails ParseError {
+    fn items(&mut self, level: int, key: &mut Key) -> [Toml] fails ParseError {
         if level > 128 { fail self.error(too_deep()) }
-        self.skip("[")
+        self.at += 1
         let mut items: [Toml] = []
         while true {
             try self.skip_lines()
-            if self.skip("]") { return items }
-            items.push(try self.value(level))
+            if self.skip(CLOSE_ARRAY) { return items }
+            items.push(try self.value(level, key))
             try self.skip_lines()
-            if self.skip("]") { return items }
-            if !self.skip(",") { fail self.error("expected `,` or `]`") }
+            if self.skip(CLOSE_ARRAY) { return items }
+            if !self.skip(COMMA) { fail self.error("expected `,` or `]`") }
         }
     }
 
-    fn inline_table(&mut self, level: int) -> Table fails ParseError {
+    fn inline_table(&mut self, level: int, key: &mut Key) -> Table fails ParseError {
         if level > 128 { fail self.error(too_deep()) }
-        self.skip("{")
+        self.at += 1
         let index = self.tables.len()
         self.start_table(Made.Header, level, 0, 0, none)
         self.skip_spaces()
-        if self.skip("}") { return self.finish_table(index) }
+        if self.skip(CLOSE_TABLE) { return self.finish_table(index) }
         while true {
             try self.same_line()
-            try self.entry(index)
+            try self.entry(index, key)
             self.skip_spaces()
-            if self.skip("}") { return self.finish_table(index) }
+            if self.skip(CLOSE_TABLE) { return self.finish_table(index) }
             try self.same_line()
-            if !self.skip(",") { fail self.error("expected `,` or `}`") }
+            if !self.skip(COMMA) { fail self.error("expected `,` or `}`") }
             self.skip_spaces()
         }
     }
 
     fn same_line(&self) fails ParseError {
-        if is_in(self.next(), "#\r\n") {
+        let byte = self.next()
+        if byte == HASH || byte == LINE_END || byte == RETURN {
             fail self.error("a table in `{}` has to be on one line")
         }
     }
@@ -300,51 +418,81 @@ struct Parser {
     /// Reads a text in single or double quotes. Only a value can have three of them, and then it can go
     /// over several lines.
     fn string(&mut self, is_value: bool) -> str fails ParseError {
+        let text = self.text
         let quote = self.next()
-        let three = quote == "'" ? "'''" : "\"\"\""
-        let is_long = is_value && self.has(three)
+        let start = self.at + 1
+        let end = self.plain_end(start, quote)
+        if (text.byte(end) else 0u8) == quote &&
+            (end > start || (text.byte(end + 1) else 0u8) != quote)
+        {
+            self.at = end + 1
+            return str(text[start..end])
+        }
+        return try self.long_string(quote, is_value)
+    }
+
+    /// Reads a text that isn't only simple characters between two quotes.
+    fn long_string(&mut self, quote: u8, is_value: bool) -> str fails ParseError {
+        let text = self.text
+        let is_long = is_value && self.has_three(quote)
         self.at += is_long ? 3 : 1
         if is_long { self.skip_line_end() }
         let mut out = str("")
         let mut start = self.at
-        while self.at < self.text.len() {
-            // This is empty inside a character that is longer than one byte.
-            let c = self.next()
-            if c == quote && (!is_long || self.has(three)) {
+        while true {
+            self.at = self.plain_end(self.at, quote)
+            let byte = text.byte(self.at) else { break }
+            if byte == quote && (!is_long || self.has_three(quote)) {
                 // Up to two more quotes belong to the text: `""""a"""""` is `"a""`.
                 let mut end = self.at
-                if is_long {
-                    self.at += 3
-                    while self.at < end + 5 && self.skip(quote) {}
-                    end = self.at - 3
-                } else {
-                    self.at += 1
-                }
-                out.push_str(self.text[start..end])
+                self.at += is_long ? 3 : 1
+                while is_long && self.at < end + 5 && self.skip(quote) {}
+                if is_long { end = self.at - 3 }
+                out.push_str(text[start..end])
                 return out
             }
-            if c == "\\" && quote == "\"" {
-                out.push_str(self.text[start..self.at])
+            if byte == BACKSLASH && quote == DOUBLE_QUOTE {
+                out.push_str(text[start..self.at])
                 if !is_long || !self.skip_joined_lines() { out.push(try self.escape()) }
                 start = self.at
                 continue
             }
-            if c == "\r" && is_long && self.has("\r\n") {
-                out.push_str(self.text[start..self.at])
+            if byte == RETURN && is_long && (text.byte(self.at + 1) else 0u8) == LINE_END {
+                out.push_str(text[start..self.at])
                 self.at += 1
                 start = self.at
-            } else if !is_long && (c == "\n" || c == "\r") {
-                fail self.error(f"expected `{quote}` before the end of the line")
-            } else if is_control(c) && c != "\n" {
+            } else if !is_long && (byte == LINE_END || byte == RETURN) {
+                fail self.error(f"expected `{quote_text(quote)}` before the end of the line")
+            } else if is_control(byte) && byte != LINE_END {
                 fail self.error(
-                    quote == "'" ?
+                    quote == SINGLE_QUOTE ?
                         wrong_character() :
                         "a control character has to be written as an escape such as `\\u0000`",
                 )
             }
             self.at += 1
         }
-        fail self.error(is_long ? f"expected `{three}`" : f"expected `{quote}`")
+        let name = quote_text(quote)
+        fail self.error(is_long ? f"expected `{name}{name}{name}`" : f"expected `{name}`")
+    }
+
+    /// Where the first byte is that needs a closer look: the quote, a backslash or a control character. Without one,
+    /// this is the end of the text.
+    fn plain_end(&self, start: usize, quote: u8) -> usize {
+        let text = self.text
+        let ends = quote == SINGLE_QUOTE ? ENDS_SINGLE : ENDS_DOUBLE
+        let mut end = start
+        while true {
+            let byte = text.byte(end) else { return end }
+            if KINDS[byte as usize] & ends != 0u8 { return end }
+            end += 1
+        }
+    }
+
+    fn has_three(&self, quote: u8) -> bool {
+        return self.next() == quote &&
+            (self.text.byte(self.at + 1) else 0u8) == quote &&
+            (self.text.byte(self.at + 2) else 0u8) == quote
     }
 
     /// Skips a backslash at the end of a line, and all spaces and empty lines after it. Returns `false`
@@ -357,7 +505,7 @@ struct Parser {
             self.at = start
             return false
         }
-        while self.skip(" ") || self.skip("\t") || self.skip_line_end() {}
+        while self.skip(SPACE) || self.skip(TAB) || self.skip_line_end() {}
         return true
     }
 
@@ -366,15 +514,15 @@ struct Parser {
         let start = self.at
         self.at += 1
         let c = when self.next() {
-            "\"" { '"' }
-            "\\" { '\\' }
-            "b" { '\u{8}' }
-            "f" { '\u{c}' }
-            "n" { '\n' }
-            "r" { '\r' }
-            "t" { '\t' }
-            "u" { return try self.character(start, 4) }
-            "U" { return try self.character(start, 8) }
+            34u8 { '"' }
+            92u8 { '\\' }
+            98u8 { '\u{8}' }
+            102u8 { '\u{c}' }
+            110u8 { '\n' }
+            114u8 { '\r' }
+            116u8 { '\t' }
+            117u8 { return try self.character(start, 4) }
+            85u8 { return try self.character(start, 8) }
             _ { fail self.error("expected one of `\"\\bfnrtuU` after the backslash") }
         }
         self.at += 1
@@ -396,21 +544,38 @@ struct Parser {
 
     /// Reads a value without quotes or brackets: `true`, a number or a date.
     fn word(&mut self) -> Toml fails ParseError {
+        let text = self.text
         let start = self.at
+        // Most of them are whole numbers. Up to 18 digits always fit in an `int`.
+        let mut value = 0
+        let mut end = start
+        while end < start + 18 {
+            let digit = (text.byte(end) else 0u8).wrapping_sub(ZERO)
+            if digit > 9u8 { break }
+            value = value * 10 + digit as int
+            end += 1
+        }
+        if end > start && !is_in_word(text.byte(end) else 0u8) {
+            if end == start + 1 || (text.byte(start) else 0u8) != ZERO {
+                self.at = end
+                return Toml.Int(value)
+            }
+        }
         self.skip_word()
-        let has_year = digits_at(self.text[start..self.at], 0, 4).is_some()
-        let is_date = has_year && (self.text.slice(start + 4, start + 5) else "") == "-"
+        let is_date = self.at >= start + 5 &&
+            (text.byte(start + 4) else 0u8) == MINUS &&
+            digits_at(text, start, 4).is_some()
         // There can be a space between a date and a time.
-        if is_date && self.at == start + 10 && self.next() == " " {
-            if digit_value(self.text.slice(self.at + 1, self.at + 2) else "") < 10 {
+        if is_date && self.at == start + 10 && self.next() == SPACE {
+            if digit_value(text.byte(self.at + 1) else 0u8) < 10 {
                 self.at += 1
                 self.skip_word()
             }
         }
-        let word = self.text[start..self.at]
+        let word = text[start..self.at]
         if word == "true" { return Toml.Bool(true) }
         if word == "false" { return Toml.Bool(false) }
-        if is_date || (word.slice(2, 3) else "") == ":" {
+        if is_date || (word.byte(2) else 0u8) == COLON {
             let value = DateTime.parse(word) else {
                 fail self.error_at(
                     start,
@@ -419,27 +584,36 @@ struct Parser {
             }
             return Toml.DateTime(value)
         }
-        let has_sign = word.starts_with("+") || word.starts_with("-")
+        let first = word.byte(0) else 0u8
+        let is_negative = first == MINUS
+        let has_sign = is_negative || first == PLUS
         let number = word[(has_sign ? 1 : 0)..word.len()]
-        if number == "inf" { return Toml.Float(infinity(word.starts_with("-"))) }
+        if number == "inf" { return Toml.Float(infinity(is_negative)) }
         if number == "nan" { return Toml.Float(infinity(false) - infinity(false)) }
-        if digit_value(number.slice(0, 1) else "") > 9 {
+        if digit_value(number.byte(0) else 0u8) > 9 {
             if word.is_empty() { fail self.error("expected a value") }
             fail self.error_at(
                 start,
-                has_sign || word.starts_with(".") ?
+                has_sign || first == DOT ?
                     "this isn't a number" :
                     "expected a value, and a text has to be in quotes",
             )
         }
-        return try self.number(start, number, word.starts_with("-"), has_sign)
+        if number.contains("_") {
+            // All rules about the number itself are the same with and without its `_`, except for where they can be.
+            let sign = is_negative ? "-" : ""
+            let clean = f"{sign}{number.replace("_", "")}"
+            return try self.number(start, number, &clean, has_sign)
+        }
+        return try self.number(start, number, is_negative ? word : number, has_sign)
     }
 
+    /// `clean` is the same number with its `-`, and without `_`.
     fn number(
-        &mut self,
+        &self,
         start: usize,
         number: &str,
-        is_negative: bool,
+        clean: &str,
         has_sign: bool,
     ) -> Toml fails ParseError {
         let base = when number.slice(0, 2) else "" {
@@ -453,14 +627,13 @@ struct Parser {
         if whole == from || base != 10 && (has_sign || whole < number.len()) {
             fail self.error_at(start, "this isn't a number")
         }
-        let clean = f"{(is_negative ? "-" : "")}{number.replace("_", "")}"
         if base != 10 {
             let value = read_base(clean[2..clean.len()], base) else {
                 fail self.error_at(start, "this number is too large")
             }
             return Toml.Int(value)
         }
-        if whole > 1 && number.starts_with("0") {
+        if whole > 1 && (number.byte(0) else 0u8) == ZERO {
             fail self.error_at(start, "a number can't start with `0`")
         }
         if whole == number.len() {
@@ -470,14 +643,16 @@ struct Parser {
             return Toml.Int(value)
         }
         let mut end = whole
-        if (number.slice(end, end + 1) else "") == "." {
+        if (number.byte(end) else 0u8) == DOT {
             let digits = digits_end(number, end + 1, 10)
             end = digits > end + 1 ? digits : 0
         }
-        if end > 0 && is_in(number.slice(end, end + 1) else "", "eE") {
-            let sign = is_in(number.slice(end + 1, end + 2) else "", "+-") ? 1usize : 0
-            let digits = digits_end(number, end + 1 + sign, 10)
-            end = digits > end + 1 + sign ? digits : 0
+        // The letter `e`, large or small.
+        if end > 0 && (number.byte(end) else 0u8) | 32u8 == 101u8 {
+            let sign = number.byte(end + 1) else 0u8
+            let from = end + (sign == PLUS || sign == MINUS ? 2usize : 1)
+            let digits = digits_end(number, from, 10)
+            end = digits > from ? digits : 0
         }
         if end < number.len() { fail self.error_at(start, "this isn't a number") }
         let value = clean.parse_float() else {
@@ -488,21 +663,25 @@ struct Parser {
 
     /// Moves past all characters that a number or a date can have.
     fn skip_word(&mut self) {
-        while is_bare(self.next()) || is_in(self.next(), "+.:") { self.at += 1 }
+        while is_in_word(self.next()) { self.at += 1 }
     }
 
     /// Reads the end of a line, with the comment before it.
     fn line_end(&mut self) fails ParseError {
         try self.comment()
-        if self.at < self.text.len() && !self.skip_line_end() {
+        if !self.skip_line_end() && self.at < self.text.len() {
             fail self.error("expected the end of the line")
         }
     }
 
     fn comment(&mut self) fails ParseError {
-        if !self.skip("#") { return }
-        while self.at < self.text.len() && self.next() != "\n" && !self.has("\r\n") {
-            if is_control(self.next()) { fail self.error(wrong_character()) }
+        if !self.skip(HASH) { return }
+        while true {
+            let byte = self.text.byte(self.at) else { return }
+            if is_control(byte) {
+                if byte == LINE_END || self.is_long_line_end() { return }
+                fail self.error(wrong_character())
+            }
             self.at += 1
         }
     }
@@ -517,32 +696,30 @@ struct Parser {
     }
 
     fn skip_line_end(&mut self) -> bool {
-        if self.has("\r\n") {
-            self.at += 2
-            return true
-        }
-        return self.skip("\n")
+        if self.skip(LINE_END) { return true }
+        if !self.is_long_line_end() { return false }
+        self.at += 2
+        return true
+    }
+
+    /// Whether `\r\n` is next.
+    fn is_long_line_end(&self) -> bool {
+        return self.next() == RETURN && (self.text.byte(self.at + 1) else 0u8) == LINE_END
     }
 
     fn skip_spaces(&mut self) {
-        while self.skip(" ") || self.skip("\t") {}
+        while self.skip(SPACE) || self.skip(TAB) {}
     }
 
-    /// Moves past `c` if it is next.
-    fn skip(&mut self, c: &str) -> bool {
-        if self.next() != c { return false }
+    /// Moves past `byte` if it is next.
+    fn skip(&mut self, byte: u8) -> bool {
+        if self.next() != byte { return false }
         self.at += 1
         return true
     }
 
-    fn has(&self, text: &str) -> bool {
-        return (self.text.slice(self.at, self.at + text.len()) else "") == text
-    }
-
-    /// Returns the next character if it is one byte long. It is empty for others and at the end.
-    fn next(&self) -> &str from self.text {
-        return self.text.slice(self.at, self.at + 1) else ""
-    }
+    /// Returns the next byte, or 0 at the end.
+    fn next(&self) -> u8 { return self.text.byte(self.at) else 0u8 }
 
     fn twice(&self, key: &Key) -> ParseError {
         return self.error_at(key.at, f"`{key_text(&key.parts, key.parts.len())}` is there already")
@@ -562,10 +739,12 @@ struct Parser {
         let mut line = 1
         let mut column = 1
         for i in 0..at {
-            if (self.text.slice(i, i + 1) else "") == "\n" {
+            let byte = self.text.byte(i) else 0u8
+            if byte == LINE_END {
                 line += 1
                 column = 1
-            } else if self.text.slice(i, self.text.len()).is_some() {
+            } else if byte & 0xC0u8 != 0x80u8 {
+                // Only the first byte of a character counts.
                 column += 1
             }
         }
@@ -578,38 +757,43 @@ fn too_deep() -> &str { return "more than 128 arrays and tables inside each othe
 
 fn wrong_character() -> &str { return "a control character can't be here" }
 
-/// Whether `c` can be in a key without quotes.
-fn is_bare(c: &str) -> bool {
-    return c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || is_in(c, "_-")
-}
+fn quote_text(quote: u8) -> &str { return quote == SINGLE_QUOTE ? "'" : "\"" }
 
-/// Whether `c` is a control character, but not a tab. Characters longer than one byte are empty here.
-fn is_control(c: &str) -> bool { return c != "" && c < " " && c != "\t" || c == "\u{7f}" }
+/// Whether `byte` can be in a key without quotes.
+fn is_bare(byte: u8) -> bool { return KINDS[byte as usize] & BARE != 0u8 }
+
+/// Whether `byte` can be in a number or a date.
+fn is_in_word(byte: u8) -> bool { return KINDS[byte as usize] & IN_WORD != 0u8 }
+
+/// Whether `byte` is a control character, but not a tab.
+fn is_control(byte: u8) -> bool { return byte < SPACE && byte != TAB || byte == 127u8 }
 
 /// Returns the value of a digit or a letter from `a` to `f`, and 99 for all others.
-fn digit_value(c: &str) -> int {
-    let byte = (c.byte(0) else 0) as int
-    if byte >= 48 && byte <= 57 { return byte - 48 }
-    if byte >= 97 && byte <= 102 { return byte - 87 }
-    if byte >= 65 && byte <= 70 { return byte - 55 }
-    return 99
+fn digit_value(byte: u8) -> int {
+    let digit = byte.wrapping_sub(ZERO)
+    if digit < 10u8 { return digit as int }
+    let letter = (byte | 32u8).wrapping_sub(97u8)
+    return letter < 6u8 ? letter as int + 10 : 99
 }
 
 /// Returns where the digits that start at `at` end. There can be a single `_` between two digits.
 fn digits_end(text: &str, at: usize, base: int) -> usize {
     let mut end = at
-    while digit_value(text.slice(end, end + 1) else "") < base {
+    while digit_value(text.byte(end) else 0u8) < base {
         end += 1
-        let has_more = digit_value(text.slice(end + 1, end + 2) else "") < base
-        if (text.slice(end, end + 1) else "") == "_" && has_more { end += 1 }
+        if (text.byte(end) else 0u8) == LOW_LINE &&
+            digit_value(text.byte(end + 1) else 0u8) < base
+        {
+            end += 1
+        }
     }
     return end
 }
 
 fn read_base(digits: &str, base: int) -> int? {
     let mut value = 0
-    for i in 0..digits.len() {
-        let digit = digit_value(digits.slice(i, i + 1) else "")
+    for byte in digits.bytes() {
+        let digit = digit_value(byte)
         if value > (9223372036854775807 - digit) / base { return none }
         value = value * base + digit
     }
