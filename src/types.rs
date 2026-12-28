@@ -1487,6 +1487,9 @@ const IN_REGISTERS: usize = 16;
 
 /// Whether a function in C gets the address for a larger result like a first argument. On ARM it has a register of its own.
 pub const RESULT_BY_ADDRESS: bool = cfg!(target_arch = "x86_64");
+/// Whether a function of the program gets the address of a value that is too large for registers. On x86-64, C copies the
+/// value onto the stack for each call. On ARM it gives an address by itself, and four `f64` go in registers.
+pub const ARGUMENT_BY_ADDRESS: bool = cfg!(target_arch = "x86_64");
 
 /// How a struct of C goes from the program to the small function that calls C, or back. In which registers it is depends
 /// on the type of each field: two `f32` can be in two of them, and an `f32` with an `i32` is in one.

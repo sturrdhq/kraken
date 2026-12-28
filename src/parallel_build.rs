@@ -1099,6 +1099,15 @@ typedef unsigned __int128 kr_u128;
 #if !defined(KR_NOMERGE)
 #define KR_NOMERGE
 #endif
+/* A parameter that leads to a value that is the function's own. It keeps no pointer to it. */
+#if defined(__has_attribute)
+#if __has_attribute(noescape)
+#define KR_ITS_OWN * restrict __attribute__((noescape))
+#endif
+#endif
+#if !defined(KR_ITS_OWN)
+#define KR_ITS_OWN * restrict
+#endif
 #if defined(__has_attribute)
 #if __has_attribute(not_tail_called)
 #define KR_KEEPS_CALLER __attribute__((not_tail_called))

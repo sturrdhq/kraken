@@ -71,6 +71,31 @@ fn longer(old: &Note) -> Note {
     return note(f"{old.name}{old.name}")
 }
 
+fn keeps(x: Note, n: usize) {
+    print(item(n), x.name)
+}
+
+fn passes_on(x: Note, n: usize) {
+    keeps(x, n)
+}
+
+fn changes(x: Note, n: usize) {
+    let mut own = x
+    own.name = "changed"
+    print(item(n), own.name)
+}
+
+fn takes_a_part(pair: Pair, n: usize) {
+    let left = pair.left
+    print(item(n), left.name, pair.right.name)
+}
+
+fn first_of(a: Note, b: Note, n: usize) -> Note {
+    eat(b)
+    print(item(n))
+    return a
+}
+
 fn two(name: &str) -> Pair {
     return Pair(left: note(f"{name} left"), right: note(f"{name} right"))
 }
@@ -293,6 +318,50 @@ const CRASHES: &[Crash] = &[
         print(item(n), a.name)
     }"#,
         closed: &["a"],
+    },
+    Crash {
+        name: "in_the_function_that_got_it",
+        body: r#"let a = note("a")
+    let b = note("b")
+    passes_on(b, n)
+    print(a.name)"#,
+        closed: &["b", "a"],
+    },
+    Crash {
+        name: "changed_by_the_function_that_got_it",
+        body: r#"for i in 0..2 { changes(note(f"round {i}"), n * (i as usize)) }"#,
+        closed: &["changed", "changed"],
+    },
+    Crash {
+        name: "a_part_moved_by_the_function_that_got_it",
+        body: r#"takes_a_part(two("a"), n)"#,
+        closed: &["a left", "a right"],
+    },
+    Crash {
+        name: "replaced_by_what_the_function_makes_of_it",
+        body: r#"let mut a = note("a")
+    for i in 0..3 {
+        let b = note(f"b{i}")
+        a = first_of(a, b, i == 1 ? n : 0)
+    }
+    print(a.name)"#,
+        closed: &["b0", "b1", "a"],
+    },
+    Crash {
+        name: "the_next_argument_crashes",
+        body: r#"let a = note("a")
+    let b = first_of(a, late(n), 0)
+    print(b.name)"#,
+        closed: &["a"],
+    },
+    Crash {
+        name: "in_a_function_value_that_got_it",
+        body: r#"let ways = [passes_on, changes]
+    let limit = n
+    let last = |x: Note| print(item(limit), x.name)
+    ways[0](note("a"), 0)
+    last(note("b"))"#,
+        closed: &["a", "b"],
     },
     Crash {
         name: "after_an_assert",

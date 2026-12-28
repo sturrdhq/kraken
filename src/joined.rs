@@ -44,7 +44,8 @@ pub fn join(f: &mut IrFunction, registry: &TypeRegistry) {
     if copies.is_empty() {
         return;
     }
-    let mut uses = Uses::of(f, registry, &copies);
+    let pairs = copies.iter().filter_map(|&(b, i)| copied(&f.blocks[b].insts[i]));
+    let mut uses = Uses::of(f, registry, pairs.flat_map(|(dst, src)| [dst, src]));
     // One join can make another one possible: `let a = ok ? f() : g()` has a variable for the choice.
     loop {
         let before = copies.len();
@@ -63,6 +64,33 @@ pub fn join(f: &mut IrFunction, registry: &TypeRegistry) {
             _ => false,
         });
     }
+}
+
+/// The arguments too large for registers that a function of the program can have itself, and not a copy: nothing needs the
+/// variable after the call. The function may change what it gets. Each has the place of the call with it.
+pub fn given_for_good(f: &IrFunction, registry: &TypeRegistry) -> HashSet<(BlockId, usize, LocalId)> {
+    let mut given = Vec::new();
+    for (b, block) in f.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let IrInst::Call { dst, callee, args, .. } = inst else { continue };
+            if !callee.function().is_some_and(|name| registry.c_functions.contains(name)) {
+                let is_once = |arg: &&LocalId| args.iter().filter(|other| other == arg).count() == 1;
+                let large = args.iter().filter(is_once).filter(|arg| registry.is_large(&f.locals[**arg].ty));
+                // In `x = f(x)`, the call replaces the value.
+                given.extend(large.map(|arg| (b, i, *arg, *dst == Some(*arg))));
+            }
+        }
+    }
+    if given.is_empty() {
+        return HashSet::new();
+    }
+    let uses = Uses::of(f, registry, given.iter().map(|(_, _, arg, _)| *arg));
+    let is_last = |&(b, i, arg, is_replaced): &(BlockId, usize, LocalId, bool)| {
+        // What was moved has no pointers to it any more, but a value that was copied can still have some.
+        let is_seen = || registry.is_auto_copy(&f.locals[arg].ty) && uses.has(f, arg, |on| on.is_seen);
+        !uses.captured.contains(&arg) && (is_replaced || !uses.is_read_after(f, arg, (b, i + 1))) && !is_seen()
+    };
+    given.into_iter().filter(is_last).map(|(b, i, arg, _)| (b, i, arg)).collect()
 }
 
 /// The variable that gets a copy, and the one that it comes from.
@@ -110,9 +138,8 @@ struct Use {
 }
 
 impl Uses {
-    fn of(f: &IrFunction, registry: &TypeRegistry, copies: &[Site]) -> Self {
-        let pairs = copies.iter().filter_map(|&(b, i)| copied(&f.blocks[b].insts[i]));
-        let mut sites: HashMap<LocalId, Vec<Site>> = pairs.flat_map(|(a, b)| [(a, Vec::new()), (b, Vec::new())]).collect();
+    fn of(f: &IrFunction, registry: &TypeRegistry, wanted: impl IntoIterator<Item = LocalId>) -> Self {
+        let mut sites: HashMap<LocalId, Vec<Site>> = wanted.into_iter().map(|local| (local, Vec::new())).collect();
         let (mut flags, mut odd, mut closing) = (HashMap::new(), HashSet::new(), BTreeMap::new());
         for inst in f.blocks.iter().flat_map(|block| &block.insts) {
             let (local, flag) = match inst {
@@ -807,6 +834,30 @@ mod tests {
         stays(&Type::Str, vec![(vec![make(A), copy(B, A), read(B), read(A)], end())], "both are read");
         let small = vec![(vec![make(A), copy(B, A), read(B)], end())];
         stays(&Type::Int(IntType::I64), small, "a small one goes through a register");
+    }
+
+    /// The large arguments that a function gets itself, and not a copy, as the place of the call and the variable.
+    #[test]
+    fn a_function_can_have_what_nobody_needs_any_more() {
+        let given = |ty: &Type, blocks: Blocks| {
+            let mut given: Vec<_> = given_for_good(&function(ty, &blocks), &TypeRegistry::default()).into_iter().collect();
+            given.sort_unstable();
+            given
+        };
+        let text = &Type::Str;
+        let array = &Type::Array(Box::new(Type::Int(IntType::I64)), 4);
+        assert_eq!(given(text, vec![(vec![make(A), read(A), read(A)], end())]), [(0, 2, A)], "the last one");
+        assert_eq!(given(text, vec![(vec![make(A), make(B), call(None, &[A, B, N])], end())]), [(0, 2, A), (0, 2, B)]);
+        assert_eq!(given(array, vec![(vec![make(A), call(None, &[A, A])], end())]), [], "it can change one of them");
+        assert_eq!(given(text, vec![(vec![make(A), call(Some(A), &[A]), read(A)], end())]), [(0, 1, A), (0, 2, A)]);
+        let round = |first| vec![(first, IrTerm::Jump(1)), (vec![read(A)], split(1, 2)), (vec![], end())];
+        assert_eq!(given(array, round(vec![make(A)])), [], "the next round needs it");
+        let new_one = vec![(vec![make(A), read(A)], split(0, 1)), (vec![], end())];
+        assert_eq!(given(text, new_one), [(0, 1, A)], "the next round makes a new one");
+        // What a pointer leads to can still be read after a copy was given, but not after a move.
+        let seen = || vec![(vec![make(A), borrow(A, false), read(A), call(None, &[N])], end())];
+        assert_eq!((given(array, seen()), given(text, seen())), (vec![], vec![(0, 2, A)]));
+        assert_eq!(given(&Type::Int(IntType::I64), vec![(vec![make(A), read(A)], end())]), [], "it goes through a register");
     }
 
     #[test]
