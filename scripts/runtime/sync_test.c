@@ -1370,10 +1370,12 @@ static void has_lock_often(void* args) {
     atomic_fetch_sub(&crowd_here, 1);
 }
 
-/* If the only worker is busy for long, the watcher starts another one. Returns whether it could do that. */
+/* If the only worker is busy for long, the watcher starts another one. Returns whether it could do that. If somebody
+ * has just asked it to look, it would still do so once, and then help again. So that is taken back too. */
 static bool crowd_no_help(void) {
     kr_tasks_lock();
     bool helps = atomic_exchange(&kr_tasks.look_helps, false);
+    atomic_store(&kr_tasks.looks, false);
     kr_sys_unlock(&kr_tasks.lock);
     return helps;
 }
@@ -2427,8 +2429,8 @@ static void holds_a_worker(void* args) {
 /* So many workers may be awake, also while tasks run. Those read `processors`, so that stays as it is. But whenever the
  * watcher looks, it computes `allowed` from that again. So first it must not look any more. */
 static void crowd_allows(size_t n) {
+    (void)crowd_no_help();
     kr_tasks_lock();
-    atomic_store(&kr_tasks.look_helps, false);
     atomic_store(&kr_tasks.allowed, n);
     kr_sys_unlock(&kr_tasks.lock);
 }
