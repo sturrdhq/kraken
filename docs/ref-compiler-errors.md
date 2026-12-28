@@ -381,7 +381,7 @@ error: `float` cannot be used as a map key
   = help: use a whole number, such as hundredths, instead, with `(x * 100.0).round() as int` as the key
 ```
 
-**Fix:** Do what the message says for this type. Here, count in cents: `[150: "low"]`. For a struct, the message names the field that is wrong, and what to use instead, such as its `id`.
+**Fix:** Do what the message says for this type. Here, count in cents: `[150: "low"]`. For a struct, the message names the field that is wrong. An [`impl Hashable`](ref-maps.md#say-what-counts) can say that only the other fields count.
 
 ### array-length
 
@@ -2125,6 +2125,70 @@ error: `area` doesn't fit the trait `Shape`: it gives `int`, but the trait says 
 ```
 
 **Fix:** Use the signature of the trait. This also counts for `self`, `fails`, [`from`](ref-traits.md#the-signature-has-to-fit) and the names of the parameters.
+
+### own-key
+
+What the `key` of an [`impl Hashable`](ref-traits.md#hashable) gives can't be the key of a map itself.
+
+```kraken error
+struct Temp { c: float }
+
+impl Hashable for Temp {
+    fn key(&self) -> float { return self.c }
+}
+
+fn main() { print(Temp(c: 1.5).key()) }
+```
+
+```text
+error: `key` can't give a `float`
+  = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
+```
+
+**Fix:** Give a number, a text, a pointer to one, or a struct with these. The message says how for this type. An empty `impl Hashable` has this error too, if one of the fields can't be a key.
+
+### built-in-impl
+
+This type already has the trait, and there can't be a second rule.
+
+```kraken error
+impl Equatable for int {
+    fn equals(&self, other: &int) -> bool { return *self % 10 == *other % 10 }
+}
+
+fn main() { print(1 == 11) }
+```
+
+```text
+error: `int` already has the trait `Equatable`
+  = help: only a struct or an enum can say itself when two of its values are equal
+```
+
+**Fix:** Write a struct with the number in it, and give that one the `impl`.
+
+### impl-elsewhere
+
+An `impl` of [`Equatable`](ref-traits.md#equatable) or [`Hashable`](ref-traits.md#hashable) stands in another file than its type. Two files could each give the type another rule.
+
+```kraken project-error
+// file: main.kr
+import { User } from "users"
+
+impl Hashable for User {
+    fn key(&self) -> int { return self.id }
+}
+
+fn main() { print(User(id: 1, score: 1.5).id) }
+// file: users.kr
+pub struct User { pub id: int, pub score: float }
+```
+
+```text
+error: `impl Hashable for users.User` has to be in the module of `users.User`
+  = help: write it next to the type `User`
+```
+
+**Fix:** Move the `impl` to the type. If the type isn't yours, put it in a struct of your own.
 
 ### trait-as-value
 

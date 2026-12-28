@@ -751,7 +751,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Set.contains`](std-collections.md#setcontains) | `std/collections` · Whether this value is in the set. |
 | [`Set.difference`](std-collections.md#setdifference) | `std/collections` · The values that are in this set and not in the other one. |
 | [`Set.insert`](std-collections.md#setinsert) | `std/collections` · Adds a value. |
-| [`Set.intersection`](std-collections.md#setintersection) | `std/collections` · The values that are in both sets. |
+| [`Set.intersection`](std-collections.md#setintersection) | `std/collections` · The values that are in both sets, as this set has them. |
 | [`Set.is_empty`](std-collections.md#setis_empty) | `std/collections` · Whether there is nothing in it. |
 | [`Set.is_subset`](std-collections.md#setis_subset) | `std/collections` · True if every value of this set is also in the other one. |
 | [`Set.iter`](std-collections.md#setiter) | `std/collections` · Goes over all values: `for x in set.iter() { ... }`. |
