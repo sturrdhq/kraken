@@ -274,6 +274,107 @@ fn main() {
     }
 }
 
+/// `sort_by` of `std/collections` takes the name of a function. Equal items keep their order, and each item is still there
+/// exactly once if the function contradicts itself, or if it crashes.
+#[test]
+fn sort_by_with_the_name_of_a_function() {
+    let source = r#"
+import { sort_by } from "std/collections"
+import "std/sync"
+
+struct Note {
+    id: int
+    age: int
+    text: str
+
+    auto fn close(self) { print("closed", self.id) }
+}
+
+fn notes(n: int, ages: int) -> [Note] {
+    let mut out: [Note] = []
+    for i in 0..n { out.push(Note(id: i, age: i * 7919 % ages, text: f"a text that is long enough for the heap {i}")) }
+    return out
+}
+
+fn younger(a: &Note, b: &Note) -> bool { return a.age < b.age }
+
+fn nonsense(a: &Note, b: &Note) -> bool { return (a.id * 7919 + b.id * 104729) % 3 == 0 }
+
+fn crashes(a: &Note, b: &Note) -> bool {
+    let ok = [1, 2]
+    return ok[a.id == 17 ? 2 : 0] == 1 && a.age < b.age
+}
+
+fn sorting(n: int) -> int {
+    let mut all = notes(n, 1000)
+    sort_by(&mut all, crashes)
+    return all[0].id
+}
+
+fn main() {
+    for n in [0, 1, 2, 3, 20, 33, 1000, 20000] {
+        let mut all = notes(n, 13)
+        sort_by(&mut all, younger)
+        let mut wrong = 0
+        for i in 1..all.len() {
+            let a = &all[i - 1]
+            let b = &all[i]
+            if a.age > b.age || a.age == b.age && a.id >= b.id { wrong += 1 }
+        }
+        print("sorted", n, all.len(), wrong)
+    }
+    for n in [2, 20, 33, 1000, 20000] {
+        let mut all = notes(n, 13)
+        sort_by(&mut all, nonsense)
+        let mut seen = all.map(|note| note.id)
+        seen.sort_by(|a, b| a < b)
+        let mut wrong = 0
+        for i, id in &seen { if id != i as int { wrong += 1 } }
+        print("nonsense", n, all.len(), wrong)
+    }
+    for n in [18, 40, 1000] { print("crash", n, sync.catch_panic(sorting, n).is_none()) }
+}
+"#;
+    for mode in ["--debug", "--release"] {
+        let out = kraken(&["run", mode], source);
+        let err = String::from_utf8_lossy(&out.stderr);
+        let text = stdout(&out);
+        let mut closed: Vec<i64> = Vec::new();
+        let mut lines = text.lines();
+        let mut until = |wanted: String| {
+            closed.clear();
+            for line in lines.by_ref() {
+                match line.strip_prefix("closed ") {
+                    Some(id) => closed.push(id.parse().unwrap()),
+                    None => {
+                        assert_eq!(line, wanted, "{mode}: {err}");
+                        return std::mem::take(&mut closed);
+                    }
+                }
+            }
+            panic!("{mode}: `{wanted}` is missing: {err}")
+        };
+        // The list of one round closes before the line of the next one.
+        let mut before = 0;
+        let lists = [0, 1, 2, 3, 20, 33, 1000, 20000].map(|n| ("sorted", n));
+        for (what, n) in lists.into_iter().chain([2, 20, 33, 1000, 20000].map(|n| ("nonsense", n))) {
+            let mut ids = until(format!("{what} {n} {n} 0"));
+            ids.sort_unstable();
+            assert!(ids.into_iter().eq(0..before), "{mode}: a list of {before}");
+            before = n;
+        }
+        for (i, n) in [18, 40, 1000].into_iter().enumerate() {
+            let mut ids = until(format!("crash {n} true"));
+            if i == 0 {
+                // The last list from above closes here, too.
+                ids.drain(..before as usize);
+            }
+            ids.sort_unstable();
+            assert!(ids.into_iter().eq(0..n), "{mode}: a crash with {n}");
+        }
+    }
+}
+
 /// The list of a crash says which closure and which task it was, whichever of them is inside of the other. The items of the
 /// list close, and the program goes on after `catch_panic`.
 #[test]

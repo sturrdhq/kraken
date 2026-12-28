@@ -4,6 +4,13 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 `kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
 
+## 0.4.3
+
+### Repaired
+
+- **A program that used freed memory was accepted.** A function can get a `&mut` and give a `&` back: `fn view(h: &mut [&mut [int]]) -> &[&mut [int]] from h`. If a struct kept that `&`, and another function stored something in it that lies behind it, the list could still be changed, although the stored `&` led through it. The compiler now says `cannot mutate … while it is borrowed`, or `cannot store a borrow of … into … itself` if both are fields of one value. It only knows what a function says about its parameters, so it also refuses this if the function gets the struct as a `&mut` and stores nothing: let a function that only reads take it as a `&`.
+- **After a panic that was caught or only ended a task, a `close` could read a list, a map or a text that was already freed**, if the function had more than 16 values to close; now everything closes in the same order as without a panic.
+
 ## 0.4.2
 
 Repairs, two of them for security. A long text prints faster, and `print` loses nothing any more.

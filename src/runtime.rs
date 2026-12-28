@@ -47,6 +47,9 @@ typedef unsigned __int128 kr_u128;
 #if defined(__GNUC__) || defined(__clang__)
 #define KR_UNUSED __attribute__((unused))
 #define KR_NOINLINE __attribute__((noinline))
+/* For small helpers in loops, too. `clang` keeps a helper as a call if it takes the loop for one that hardly ever runs, as
+ * after many `if`s in a long function. Then the place in the text goes through memory in every step: 1251 ns for a
+ * text of 1000 bytes instead of 294. Measure before you use it: the slice of a text got slower with it in loops that were good. */
 #define KR_INLINE static inline __attribute__((always_inline))
 #define KR_COLD __attribute__((cold))
 #define KR_HIDDEN __attribute__((visibility("hidden")))
