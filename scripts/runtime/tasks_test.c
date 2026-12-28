@@ -17,7 +17,7 @@
  *   tasks_test turns       tasks that take turns do not keep the watcher busy
  *   tasks_test quiet       nothing runs while all tasks wait
  *   tasks_test order       tasks that have begun go on before new ones start, but nobody waits forever
- *   tasks_test put_back    the tasks of a worker that has to sleep go before the shared ones, and nobody waits forever
+ *   tasks_test put_back    the tasks of a worker that has to sleep go before the shared ones
  *   tasks_test news        whoever has got news goes before those that yield, and nobody waits forever
  *   tasks_test reuse       a new task gets the stack of one that has just been woken up
  *   tasks_test race        a mistake that ThreadSanitizer has to find
