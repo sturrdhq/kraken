@@ -36,6 +36,8 @@ fn add_escaped(out: &mut str, text: &str) {
 /// Returns the first place from `start` on that `ESCAPED` marks, or the end of the text.
 fn next_escaped(bytes: &[u8], start: usize) -> usize {
     let mut i = start
+    // Often one directly follows another, as in `">`. Looking for it costs twice as much.
+    if i < bytes.len() && ESCAPED[bytes[i]] != 0 { return i }
     while i + 8 <= bytes.len() {
         let found = marks_escaped(bytes.read_u64_le(i))
         if found != 0u64 {
