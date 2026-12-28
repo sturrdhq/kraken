@@ -1582,6 +1582,7 @@ impl<'a> FnChecker<'a> {
                                                                         new_value: None,
                                                                         held_in: None,
                                                                         only_mut: false,
+                                                                        assumed: None,
                                                                         mutable: true,
                                                                         span: b.span,
                                                                     },

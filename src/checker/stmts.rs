@@ -968,6 +968,7 @@ impl<'a> FnChecker<'a> {
             for b in in_item.iter().flat_map(all_behind) {
                 push_borrow_unique(&mut var.holds_borrows, b);
             }
+            self.add_views(&var.ty, &mut var.holds_borrows);
             for (_, entries) in &mut var.stored.places {
                 let (in_item, others) = std::mem::take(entries).into_iter().partition(is_in_item);
                 *entries = others;
@@ -1180,6 +1181,7 @@ impl<'a> FnChecker<'a> {
                             new_value: None,
                             held_in: None,
                             only_mut: false,
+                            assumed: None,
                             mutable: true,
                             span,
                         },

@@ -2278,6 +2278,9 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
     fn test_programs_are_already_formatted() {
         let files = [
             include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/stored_views_run.txt"),
+            include_str!("../tests/programs/pointers_to_parts_run.txt"),
+            include_str!("../tests/programs/structs_with_pointers_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),

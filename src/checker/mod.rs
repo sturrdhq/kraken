@@ -89,13 +89,17 @@ pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>)
 
 /// Leaves out the mistakes that mention a type that couldn't be worked out. Its cause is in the list
 /// too, and says more. Also leaves out the same mistake at the same place, because some types are worked
-/// out twice. Never leaves the list empty.
+/// out twice. If a function stores a pointer where it can't, what its caller would do wrong because of that isn't
+/// a mistake of its own. Never leaves the list empty.
 pub fn drop_consequences(diagnostics: &mut Vec<Diagnostic>) {
     let mut seen = HashSet::new();
     diagnostics.retain(|d| seen.insert((d.span, d.message.clone())));
     let is_cause = |d: &Diagnostic| !d.mentions(REPORTED);
     if diagnostics.iter().any(is_cause) {
         diagnostics.retain(is_cause);
+    }
+    if diagnostics.iter().any(|d| d.code == Some("self-borrow")) {
+        diagnostics.retain(|d| d.labels.iter().all(|label| label.message != borrows::COULD_HAVE_KEPT));
     }
 }
 
@@ -138,7 +142,9 @@ struct BorrowEntry {
     /// Inline struct field path from `target` (`[]` = whole variable).
     /// Stops at the first collection (`[T]`, `[T; N]`, `[K: V]`), optional unwrap, or indirect deref.
     fields: Vec<String>,
-    /// True once the path crossed a collection/array element, optional/enum payload, or indirect deref.
+    /// True once the path crossed a collection/array element, optional/enum payload, or indirect deref. Also after a call
+    /// that could make this a pointer to a part of the data at the path. Only without it, the names that follow are fields of
+    /// the data at the path.
     deep: bool,
     /// True when the pointee of this borrow cannot hold any borrows (`!contains_borrow(pointee_ty)`).
     flat: bool,
@@ -164,6 +170,9 @@ struct BorrowEntry {
     /// True if it is known that no `&` in the value points at this data or goes through it, so only a `&mut` does. For a
     /// lock, only what goes through it counts. See `what_can_move`.
     only_mut: bool,
+    /// The call that this lock is there for, if it is there only because that call could have made a `&` out of a `&mut`, going
+    /// by the types. See `what_can_move`.
+    assumed: Option<Span>,
     mutable: bool,
     span: Span,
 }
@@ -226,6 +235,7 @@ impl BorrowEntry {
         }
         self.held_in = HeldIn::common(self.held_in.as_ref(), other.held_in.as_ref());
         self.only_mut &= other.only_mut;
+        self.assumed = self.assumed.and(other.assumed);
     }
 
     /// The same lock, for a borrow that doesn't point at this data but goes through a pointer in it.
@@ -240,7 +250,7 @@ impl BorrowEntry {
     /// The lock that a `&` needs that goes through this data, or through what this locks.
     fn view(&self) -> Self {
         let lock = if self.is_way_to_other_data() { self.clone() } else { self.clone().lock_only() };
-        Self { mutable: false, several: false, only_mut: false, ..lock }
+        Self { mutable: false, several: false, only_mut: false, assumed: None, ..lock }
     }
 
     /// The same borrow, kept in some other data. Then it is no longer the reborrow of a variable.
@@ -296,6 +306,7 @@ impl BorrowEntry {
             new_value: self.new_value.clone(),
             held_in: None,
             only_mut: false,
+            assumed: None,
             mutable: self.mutable && mutable,
             span,
         }
@@ -341,7 +352,8 @@ fn hops(path: &[String]) -> usize {
     path.iter().filter(|step| *step == HOP).count()
 }
 
-/// Paths stop here, because recursive types would make them endless.
+/// Paths stop here, because recursive types would make them endless. A path with this many stands for everything from there
+/// on, so whoever asks about one has to answer as if all of it were meant, and never "nothing is there".
 const MAX_HOPS: usize = 3;
 
 /// A loop is checked again and again until nothing changes. That always happens, but a program that
@@ -364,7 +376,8 @@ fn same_but_for_deep(a: &BorrowEntry, b: &BorrowEntry) -> bool {
 
 /// For two entries with the same place: true if the same is known about their pointers.
 fn same_pointers(a: &BorrowEntry, b: &BorrowEntry) -> bool {
-    a.several == b.several && a.came_in == b.came_in && a.held_in == b.held_in && a.only_mut == b.only_mut
+    let is_known = |b: &BorrowEntry| (b.several, b.only_mut, b.assumed.is_some());
+    is_known(a) == is_known(b) && a.came_in == b.came_in && a.held_in == b.held_in
 }
 
 /// Adds a borrow, which may be the one that is already there.
@@ -740,6 +753,14 @@ impl Stored {
             self.places.len() - 1
         });
         &mut self.places[at].1
+    }
+
+    /// After a call that could change the pointers at `path`: each can point at a part of its data now.
+    fn can_be_parts(&mut self, path: &[String]) {
+        for (_, entries) in self.places.iter_mut().filter(|(at, _)| paths_overlap(at, path)) {
+            let before = std::mem::take(entries);
+            before.into_iter().for_each(|b| push_borrow_unique(entries, BorrowEntry { deep: true, ..b }));
+        }
     }
 
     /// Adds those of `other` that point at a variable below `end`.
