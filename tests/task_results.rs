@@ -100,11 +100,13 @@ fn wrong_closures_of_catch_panic_are_refused() {
     must_be_refused(include_str!("programs/caught_closures_refused.txt"), 20);
 }
 
-/// Tasks whose result somebody takes, or nobody, with long texts, lists and errors. Losing any kind of them in every
-/// round would take at least 12 MB.
+/// Tasks whose result somebody takes, or nobody, with long texts, lists and errors. How much memory they need at once depends
+/// on how many of them run at the same time, and so on the computer. But it must not grow with the number of rounds, and no
+/// block may be left at the end.
 #[test]
 fn no_result_stays_in_memory() {
     let code = r#"
+import "std/fs"
 import "std/sync"
 
 fn long() -> str {
@@ -130,29 +132,57 @@ fn round(k: int) -> usize {
     let one = sync.spawn(long)
     let two = sync.spawn(list)
     let three = sync.spawn(wrong)
-    let nobody = sync.spawn(long)
-    let nobody_again = sync.spawn(wrong)
-    if k % 3 == 0 { nobody.close() }
-    if k % 5 == 0 { nobody_again.close() }
+    // Nobody takes these results.
     sync.spawn(long)
-    return one.wait().len() + len_of(two) + len_of(three)
+    let text = sync.spawn(long)
+    let words = sync.spawn(list)
+    let error = sync.spawn(wrong)
+    let sum = one.wait().len() + len_of(two) + len_of(three)
+    if k % 2 == 0 {
+        text.close()
+        words.close()
+        error.close()
+    }
+    return sum
 }
 
 fn main() {
+    let rounds = ROUNDS
     let mut sum: usize = 0
-    for k in 0..3000 { sum += round(k) }
-    print(sum)
+    for k in 0..rounds {
+        sum += round(k)
+        if k % 20 == 0 { sync.wait_all(5000) }
+    }
+    if !sync.wait_all(5000) { print("still busy") }
+    print(sum / 8200)
+    print(fs.read_file("/proc/self/status") else str(""))
 }
 "#;
-    let source = Source::new("memory", code);
-    let built = source.kraken(&["build", "-o", "main"]);
-    assert!(built.status.success(), "{}", text(&built.stderr));
-    let (printed, most) = memory_of(Command::new(source.0.join("main")));
-    assert_eq!(printed.trim(), "24600000");
-    assert!(most < 9 << 20, "the program had {most} bytes at once");
+    let rounds = |rounds: usize| code.replace("ROUNDS", &rounds.to_string());
+    let blocks = |many: usize| {
+        let (printed, blocks) = blocks_left(&rounds(many));
+        assert!(printed.starts_with(&format!("{many}\n")), "{printed}");
+        blocks
+    };
+    let (few, many) = (blocks(20), blocks(420));
+    assert!(many < few + 40, "{few} blocks are left after 20 rounds, and {many} after 420");
+
+    // This also sees memory that isn't in a block, such as the stacks. Losing one of the results takes 3 MB in 1,000 rounds.
+    let most = |many: usize| {
+        let source = Source::new("memory", &rounds(many));
+        let built = source.kraken(&["build", "-o", "main"]);
+        assert!(built.status.success(), "{}", text(&built.stderr));
+        let (printed, most) = memory_of(Command::new(source.0.join("main")));
+        assert!(printed.starts_with(&format!("{many}\n")), "{printed}");
+        most
+    };
+    let (few, many) = (most(1000), most(10_000));
+    assert!(many < few + (8 << 20), "the program had {few} bytes at once with 1,000 rounds, and {many} with 10,000");
 }
 
-/// Runs a program, and gives what it prints and the most memory that it had, in bytes.
+/// Runs a program, and gives what it prints and the most memory that it had, in bytes. On Linux, the program has to print
+/// `/proc/self/status`: what `wait4` says there also counts the memory of the process that started the program, here this
+/// one with all its tests.
 fn memory_of(mut command: Command) -> (String, i64) {
     unsafe extern "C" {
         fn wait4(pid: i32, status: *mut i32, options: i32, usage: *mut [i64; 18]) -> i32;
@@ -166,8 +196,12 @@ fn memory_of(mut command: Command) -> (String, i64) {
     // That finds nothing more to wait for.
     let _ = child.wait();
     assert_eq!(status, 0, "{printed}");
-    let most = usage[4];
-    (printed, if cfg!(target_os = "macos") { most } else { most << 10 })
+    if cfg!(target_os = "macos") {
+        return (printed, usage[4]);
+    }
+    let line = printed.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+    let most: i64 = line.and_then(|line| line.trim().strip_suffix(" kB")?.parse().ok()).expect("the most memory");
+    (printed, most << 10)
 }
 
 /// Counts the blocks that a program still has when it ends. Many rounds of tasks may not leave more than a few rounds.

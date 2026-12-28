@@ -13,7 +13,7 @@
 #include "kraken_rt.h"
 #include "clock.h"
 #include "sync.h"
-#include <sys/resource.h>
+#include "most_memory.h"
 
 #define CHECK(ok, what)                                                                  \
     do {                                                                                 \
@@ -182,7 +182,8 @@ static void run_each(void) {
  * If one of the orders kept its block, 100 times 1 MB would be too much. AddressSanitizer keeps freed memory
  * for a while, so this is not for it. */
 
-#define BIG ((size_t)1 << 20)
+#define MIB ((size_t)1 << 20)
+#define BIG MIB
 
 typedef struct BigArgs {
     KrJoin* join;
@@ -201,17 +202,8 @@ static void big_tramp(void* raw) {
     if (kr_join_end(a.join, KR_JOIN_DONE)) kr_free(a.join, BIG);
 }
 
-static long most_kb(void) {
-    struct rusage used;
-    getrusage(RUSAGE_SELF, &used);
-#if defined(__APPLE__)
-    used.ru_maxrss /= 1024;
-#endif
-    return used.ru_maxrss;
-}
-
 static void run_memory(void) {
-    long before = most_kb();
+    size_t before = most_memory();
     for (int i = 0; i < 100 * 8; i++) {
         bool leaves = i & 1, crashes_too = i & 2, first = i & 4;
         BigArgs a = {kr_join_new(BIG), first ? 0 : 1, crashes_too};
@@ -227,7 +219,7 @@ static void run_memory(void) {
         }
     }
     kr_tasks_wait(-1);
-    CHECK(most_kb() < before + 60 * 1024, "the memory is used again");
+    CHECK(most_memory() < before + 60 * MIB, "the memory is used again");
 }
 
 /* ---- many ---- */

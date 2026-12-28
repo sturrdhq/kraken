@@ -12,7 +12,7 @@
 #include "kraken_rt.h"
 #include "clock.h"
 #include "sync.h"
-#include <sys/resource.h>
+#include "most_memory.h"
 
 #define CHECK(ok, what)                                                                  \
     do {                                                                                 \
@@ -289,25 +289,20 @@ static void many(void) {
 #else
     const int n = 60000;
 #endif
-    /* In KB. ThreadSanitizer itself needed up to 32.5 MB more on a Mac. The other builds find memory that is lost. */
+    /* ThreadSanitizer itself needed up to 32.5 MB more on a Mac. The other builds find memory that is lost. */
 #if defined(KR_TASKS_TSAN)
-    const long most = 80000;
+    const size_t more = (size_t)80 << 20;
 #else
-    const long most = 20000;
+    const size_t more = (size_t)20 << 20;
 #endif
     kr_tasks_limit(100);
-    long before = 0;
+    size_t before = 0;
     for (int round = 0; round < 3; round++) {
         for (int i = 0; i < n; i++) (i % 100 == 0 ? kr_spawn_os : kr_spawn)(crash_often, &i, sizeof(i));
         CHECK(kr_tasks_wait(120000), "all of them end");
         CHECK(atomic_exchange(&ended, 0) == n, "each one has cleaned up");
-        struct rusage used;
-        getrusage(RUSAGE_SELF, &used);
-#if defined(__APPLE__)
-        used.ru_maxrss /= 1024;
-#endif
-        if (round == 0) before = used.ru_maxrss;
-        else CHECK(used.ru_maxrss < before + most, "the memory is used again");
+        if (round == 0) before = most_memory();
+        else CHECK(most_memory() < before + more, "the memory is used again");
     }
 }
 

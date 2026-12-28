@@ -3078,6 +3078,7 @@ mod tests {
                 ("tls.h", KRAKEN_TLS_H),
                 ("compress.h", KRAKEN_COMPRESS_H),
                 ("calls.c", KRAKEN_CALLS_C),
+                ("most_memory.h", include_str!("../scripts/runtime/most_memory.h")),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }
