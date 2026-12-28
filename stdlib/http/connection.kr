@@ -144,7 +144,7 @@ pub struct Connection {
     /// once wait for each other. The connection stays open until the last handle is gone.
     ///
     /// Only one of them should read, because whoever reads first gets the next bytes, also those that arrived early.
-    pub fn clone_handle(&self) -> Connection {
+    pub fn share(&self) -> Connection {
         let early = if let early = &self.common.early { early.clone_handle() } else { none }
         let place = if let place = &self.common.place { place.clone_handle() } else { none }
         return Connection(
