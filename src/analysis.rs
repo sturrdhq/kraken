@@ -509,6 +509,13 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::Bytes,
+        "text",
+        "text() -> &str?",
+        false,
+        "The same bytes as text, without copying them, or `none` if they aren't valid UTF-8.",
+    ),
+    method(
+        On::Bytes,
         "read_u16_le",
         "read_u16_le(at: usize) -> u16",
         false,
@@ -6770,6 +6777,7 @@ impl Walker {
             ("replace" | "to_lower" | "to_upper" | "join", _) => Ty::named("str"),
             ("byte", _) => Ty::opt(Ty::named("u8")),
             ("bytes", _) => bytes(),
+            ("text", _) => Ty::opt(Ty::view()),
             ("find" | "index_of", _) => Ty::opt(Ty::named("usize")),
             ("parse_int", _) => Ty::opt(Ty::named("int")),
             ("parse_float", _) => Ty::opt(Ty::named("float")),
@@ -8351,7 +8359,7 @@ pub(crate) mod tests {
     /// The new methods of lists and maps, and `replace`, have the same names and types in the compiler.
     #[test]
     fn list_methods_match_the_compiler() {
-        use crate::types::{FnSig, ListOp, Type};
+        use crate::types::{FnSig, ListOp, TextOp, Type};
         let item = || Type::Struct("T".to_string());
         let mut found = 0;
         for m in METHODS.iter().filter(|m| m.on == On::List) {
@@ -8396,8 +8404,10 @@ pub(crate) mod tests {
         assert_eq!(inserts.signature, written("get_or_insert", sig));
         assert!(inserts.changes);
         let on_bytes: Vec<_> = METHODS.iter().filter(|m| m.on == On::Bytes).collect();
-        assert_eq!(on_bytes.len(), 12);
-        for m in on_bytes {
+        assert_eq!(on_bytes.len(), 13);
+        let text = TextOp::of_bytes(on_bytes[0].name).unwrap().sig();
+        assert_eq!(on_bytes[0].signature, format!("text() -> {}", text.return_type));
+        for m in &on_bytes[1..] {
             let op = NumberOp::method(m.name).unwrap();
             let number = op.number.as_str();
             let rest = if op.writes { format!(", number: {number})") } else { format!(") -> {number}") };

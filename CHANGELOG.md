@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **`bytes.text()`** looks at bytes as text without copying them, and gives `none` if they aren't valid UTF-8: `let name = data[..n].text() else { return }`. It works for a `[u8]`, a `[u8; N]` and parts of them.
+- If a value is still borrowed because the function that gave the borrow has no `from`, the error message says which `from` would help.
 - **Several bytes as one number**: `data.read_u32_le(at)` reads 4 bytes of a `[u8]` or `[u8; N]` from `at` on, and `data.write_u64_be(at, n)` writes 8. The number is a `u16`, `u32` or `u64`, and `_le` (the smallest part first) or `_be` (the largest part first) is always in the name. If the bytes go past the end, the program stops: `list index out of bounds: 8 bytes at index 5, len 10`. In a loop such as `while end - at >= 8 { …; at += 8 }` or `for i in 0..n { … data.read_u32_le(i * 4) … }`, that is checked once before the loop and not for each number, so the loop is about as fast as in Rust.
 - **`str.from_utf8(bytes)`** takes over a list that you own, without copying it: `let text = str.from_utf8(bytes) else err { .. }`. Bytes that aren't valid UTF-8 come back in the error. With a `&[u8]` it copies and gives a `str?`, as before. The check for UTF-8 is faster too, for texts from about 40 bytes on.
 - **`xs.remove_range(a, b)`** removes the items of a list from `a` to just before `b`. It moves the ones after them in one go, so it is faster than a loop, for example to drop what has been read from the start of a buffer. A range outside of the list stops the program, as in `xs[a..b]`.
@@ -28,6 +30,38 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`Response.stream(type, run)`** in `std/http`: a page can send its answer bit by bit, such as news for a browser with `text/event-stream`. `run` gets the `Connection` and writes until it returns. It counts as the network for `kraken reach` too.
 - Changed: `Response` and `ServerConfig` have a new field each. A program that writes `Response(status: ..)` with all fields has to use `Response.new(status)` and set the others after it, and one that writes `ServerConfig(..)` uses `ServerConfig.standard()`.
 - If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
+
+### Changes that break programs
+
+**A `&str` can point into bytes**, because of `bytes.text()`. So a function that gets both a `[u8]` and a text, and gives back a `&str` without a `from`, counts as if the result could come from the bytes. The same goes for a method of a struct that has both. This only matters if the bytes change while the result is still used. None of the 1,301 programs of our tests, docs, library and examples was affected.
+
+Before:
+
+```kraken
+struct Parser {
+    text: &str
+    buffer: [u8]
+
+    fn word(&mut self) -> &str {
+        self.buffer.push(1)
+        return self.text[..1]
+    }
+}
+```
+
+Now, to use two words at the same time, the method says where they come from:
+
+```kraken
+struct Parser {
+    text: &str
+    buffer: [u8]
+
+    fn word(&mut self) -> &str from self.text {
+        self.buffer.push(1)
+        return self.text[..1]
+    }
+}
+```
 
 ## 0.4.1
 
