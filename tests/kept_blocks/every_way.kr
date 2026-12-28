@@ -1,0 +1,217 @@
+import "std/os"
+import "std/sync"
+
+struct Node { key: int, name: str, left: Node?, right: Node? }
+
+struct Item { value: int, next: Item? }
+
+enum Tree { Leaf, Fork(Tree, int, Tree) }
+
+fn leaf(key: int) -> Node { return Node(key: key, name: f"n{key}", left: none, right: none) }
+
+// both ways put it back
+fn insert(at: Node?, key: int) -> Node {
+    let mut node = at else { return leaf(key) }
+    if key < node.key {
+        node.left = insert(node.left, key)
+    } else {
+        node.right = insert(node.right, key)
+    }
+    return node
+}
+
+// one way returns early and never needs the block
+fn insert_new(at: Node?, key: int) -> Node? {
+    let mut node = at else { return leaf(key) }
+    if key == node.key { return none }
+    if key < node.key {
+        node.left = insert_new(node.left, key)
+    } else {
+        node.right = insert_new(node.right, key)
+    }
+    return node
+}
+
+// try: an error in the middle
+fn insert_try(at: Node?, key: int, bad: int) -> Node fails str {
+    let mut node = at else {
+        if key == bad { fail f"bad {key}" }
+        return leaf(key)
+    }
+    if key < node.key {
+        node.left = try insert_try(node.left, key, bad)
+    } else {
+        node.right = try insert_try(node.right, key, bad)
+    }
+    return node
+}
+
+// a panic in the middle
+fn insert_panic(at: Node?, key: int, bad: int) -> Node {
+    let mut node = at else {
+        assert(key != bad, f"bad {key}")
+        return leaf(key)
+    }
+    if key < node.key {
+        node.left = insert_panic(node.left, key, bad)
+    } else {
+        node.right = insert_panic(node.right, key, bad)
+    }
+    return node
+}
+
+// a list that changes in the middle
+fn change(at: Item?, place: int, value: int) -> Item? {
+    let mut item = at else { return none }
+    if place == 0 {
+        item.value = value
+        return item
+    }
+    item.next = change(item.next, place - 1, value)
+    return item
+}
+
+fn cut(at: Item?, value: int) -> Item? {
+    let mut item = at else { return none }
+    if item.value == value { return item.next }
+    item.next = cut(item.next, value)
+    return item
+}
+
+// a loop between, that may stop
+fn late(at: Item?, stop: int) -> Item? {
+    let mut item = at else { return none }
+    for i in 0..10 {
+        if i == stop { break }
+        if item.value + i == 100 { return none }
+        item.value += i
+    }
+    item.next = late(item.next, stop)
+    return item
+}
+
+// takes and never puts back
+fn sum(at: Item?) -> int {
+    let mut open = at
+    let mut total = 0
+    while true {
+        let item = open else { break }
+        total += item.value
+        open = item.next
+    }
+    return total
+}
+
+fn turned(at: Item?) -> Item? {
+    let mut open = at
+    let mut done: Item? = none
+    while true {
+        let mut item = open else { break }
+        open = item.next
+        item.next = done
+        done = item
+    }
+    return done
+}
+
+// two values come out, one or two go in
+fn join(a: Item?, b: Item?) -> Item? {
+    let mut x = a else { return b }
+    let mut y = b else { return Item(value: x.value, next: x.next) }
+    if x.value <= y.value {
+        x.next = join(x.next, y)
+        return x
+    }
+    y.next = join(x, y.next)
+    return y
+}
+
+fn grow(tree: Tree, key: int) -> Tree {
+    return when tree {
+        Leaf { Tree.Fork(Tree.Leaf, key, Tree.Leaf) }
+        Fork(l, k, r) { key < k ? Tree.Fork(grow(l, key), k, r) : Tree.Fork(l, k, grow(r, key)) }
+    }
+}
+
+fn total(tree: &Tree) -> int {
+    return when tree {
+        Leaf { 0 }
+        Fork(l, k, r) { total(l) + k + total(r) }
+    }
+}
+
+fn list(n: int) -> Item? {
+    let mut done: Item? = none
+    for i in 0..n { done = Item(value: n - i, next: done) }
+    return done
+}
+
+fn keys(at: &(Node?)) -> int {
+    let node = at else { return 0 }
+    return node.key + node.name.len() as int + keys(&node.left) + keys(&node.right)
+}
+
+fn build(n: int) -> Node? {
+    let mut root: Node? = none
+    let mut seed = 7
+    for _ in 0..n {
+        seed = (seed * 48271) % 2147483647
+        root = insert(root, seed % 1000)
+    }
+    return root
+}
+
+fn show(at: &(Item?)) -> str {
+    let mut out = str("")
+    let mut here = at
+    while true {
+        let item = here else { break }
+        out.push_str(f"{item.value} ")
+        here = &item.next
+    }
+    return out
+}
+
+fn many(n: int) -> int {
+    let mut done = 0
+    for i in 0..n {
+        let made = sync.catch_panic(|| insert_panic(build(20), 1000 + i, 1000 + i % 2 * i))
+        if let node = made { done += node.key } else { done += 1 }
+    }
+    return done
+}
+
+fn main() {
+    print(keys(&build(200)))
+    let mut root = build(50)
+    root = insert_new(root, 5000)
+    print(keys(&root))
+    print(insert_new(root, 5000) == none)
+    for bad in [1, 2000] {
+        let made: Node? = insert_try(build(30), 2000, bad) else e {
+            print("error", e)
+            continue
+        }
+        print(keys(&made))
+    }
+    print(show(&change(list(9), 4, 77)), show(&change(list(9), 40, 77)))
+    print(show(&cut(list(9), 3)), show(&cut(list(9), 30)))
+    print(show(&late(list(9), 4)), show(&late(list(98), 11)))
+    print(sum(list(1000)), show(&turned(list(9))))
+    print(show(&join(list(5), list(8))))
+    let mut tree = Tree.Leaf
+    let mut seed = 3
+    for _ in 0..300 {
+        seed = (seed * 48271) % 2147483647
+        tree = grow(tree, seed % 1000)
+    }
+    print(total(&tree))
+    print(many(20))
+    // a panic in a task, and a value that goes into a closure
+    let task = sync.spawn(|| insert_panic(build(20), 1000, 1000).key)
+    let caught = sync.catch_panic(|| task.wait())
+    print(caught else -1)
+    let given = insert(build(10), 4)
+    let held = sync.spawn(|| insert(given, 5).key)
+    print(held.wait())
+}

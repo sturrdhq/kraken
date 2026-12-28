@@ -29,6 +29,7 @@ use crate::ir::{
     IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrTerm, IrVariant, IrWay, LocalId,
     Printed, SHOW, is_way_from_c,
 };
+use crate::kept_blocks::{Blocks, Kept, kept_blocks};
 use crate::kept_branches::kept_branches;
 use crate::names::{module_of, outermost, without_modules};
 use crate::parallel_build::{self, Mode};
@@ -731,6 +732,8 @@ struct CGenerator<'a> {
     /// The locals that say where a loop over a map is.
     map_loops: HashSet<LocalId>,
     kept_branches: HashSet<BlockId>,
+    /// The blocks of memory that the function uses twice.
+    kept: Kept,
     /// The locals of the function that start without a value in C.
     empty_at_first: HashSet<LocalId>,
     /// The guarded locals that are always written before they are read, in a function with many of them.
@@ -929,6 +932,7 @@ impl<'a> CGenerator<'a> {
             skipped_alias_defs: HashSet::new(),
             map_loops: HashSet::new(),
             kept_branches: HashSet::new(),
+            kept: Kept::default(),
             empty_at_first: HashSet::new(),
             written_first: HashSet::new(),
             has_struct: false,
@@ -2955,6 +2959,12 @@ impl<'a> CGenerator<'a> {
 
     fn needs_drop(&self, ty: &Type) -> bool {
         self.registry.needs_drop(ty)
+    }
+
+    /// The type of a field in an enum, if the field is a pointer to a block.
+    fn boxed_field(&self, enum_name: &str, variant: usize, field: usize) -> Option<&Type> {
+        let (_, ty) = self.enums_by_name.get(enum_name)?.variants.get(variant)?.fields.get(field)?;
+        self.registry.is_boxed_enum_field(enum_name, ty).then_some(ty)
     }
 
     fn is_opt_boxed(&self, ty: &Type) -> bool {
@@ -8033,6 +8043,9 @@ impl<'a> CGenerator<'a> {
         let (drop_actions, dead_drop_flags) =
             analyze_pure_drop_flags(f, &targeted_bbs, &param_ids, &self.addr_taken, &loop_outlines, &guarded);
         self.active_drop_actions = drop_actions;
+        let elsewhere = loop_hoists.iter().zip(&loop_outlines).filter(|(_, outline)| outline.is_some());
+        let elsewhere = elsewhere.flat_map(|(lh, _)| lh.region.body_blocks.iter().copied().chain([lh.region.preheader])).collect();
+        self.kept = kept_blocks(f, &BlocksIn { writer: self, f, elsewhere });
 
         // Plan element register promotion for non-outlined innermost loops.
         let mut fn_loop_promos: Vec<LoopPromoPlan> = Vec::new();
@@ -8142,6 +8155,7 @@ impl<'a> CGenerator<'a> {
         let given: Vec<LocalId> = f.given().collect();
         let guards = self.guards_of(f, &guards, &given);
         self.out.push_str(&guards.before);
+        let kept = self.declare_kept(&cname);
         self.has_struct = !guards.in_struct.is_empty();
         let outside = f.captured();
 
@@ -8261,6 +8275,7 @@ impl<'a> CGenerator<'a> {
         let in_helper = |id: &LocalId| loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(id));
         self.declare_closures(f, |id| live_locals[*id] && !in_helper(id));
         self.out.push_str(&guards.inside);
+        self.out.push_str(&kept);
 
         if let Some(dispatch) = radix_dispatch {
             self.out.push_str(&dispatch);
@@ -8454,6 +8469,68 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// Gives the variables for the blocks that the function keeps. If the task can crash while one of them has a block, it
+    /// has a guard that frees it. The function of that guard is written here.
+    fn declare_kept(&mut self, cname: &str) -> String {
+        let kept = std::mem::take(&mut self.kept);
+        let mut out = String::new();
+        for (slot, at_risk) in &kept.slots {
+            let (name, ct) = (slot.name(), self.c_type(&kept.types[slot.ty]));
+            let mut guard = String::new();
+            if *at_risk {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{cname}_{name}({ct}** at) {{\n\
+                     \x20   if (KR_UNLIKELY(*at != NULL)) kr_free(*at, sizeof({ct}));\n\
+                     }}"
+                )
+                .unwrap();
+                guard = format!("__attribute__((cleanup(kr_guard_{cname}_{name}))) ");
+            }
+            writeln!(out, "    KR_UNUSED {guard}{ct}* {name} = NULL;").unwrap();
+        }
+        self.kept = kept;
+        out
+    }
+
+    /// Frees the blocks that nothing needs from here on.
+    fn free_kept(&mut self, place: (BlockId, usize)) {
+        for slot in self.kept.freed.get(&place).into_iter().flatten() {
+            let (name, ct) = (slot.name(), self.c_type(&self.kept.types[slot.ty]));
+            writeln!(self.out, "    kr_free({name}, sizeof({ct}));{}", self.kept.forget(*slot)).unwrap();
+        }
+    }
+
+    /// Moves `value` into a block, a kept one if there is one for this field, and puts the address into `dst`.
+    fn put_in_block(&mut self, ty: &Type, field: usize, value: &str, dst: &str) {
+        let ct = self.c_type(ty);
+        match self.kept.used.get(&self.here).and_then(|slots| slots.get(&field)) {
+            Some(slot) => {
+                let name = slot.name();
+                writeln!(self.out, "    *{name} = {value}; {dst} = {name};{}", self.kept.forget(*slot)).unwrap();
+            }
+            None => writeln!(
+                self.out,
+                "    {{ {ct}* _ob = ({ct}*)kr_xmalloc(sizeof({ct})); *_ob = {value}; {dst} = _ob; }}"
+            )
+            .unwrap(),
+        }
+    }
+
+    /// Moves the value in the block at `block` into `dst`, and frees the block or keeps it.
+    fn take_from_block(&mut self, ty: &Type, block: &str, dst: LocalId) {
+        let ct = self.c_type(ty);
+        match self.kept.taken.get(&self.here) {
+            Some(slot) => {
+                let name = slot.name();
+                writeln!(self.out, "    {name} = {block}; v{dst} = *{name};").unwrap();
+            }
+            None => {
+                writeln!(self.out, "    {{ {ct}* _ob = {block}; v{dst} = *_ob; kr_free(_ob, sizeof({ct})); }}").unwrap();
+            }
+        }
+    }
+
     fn emit_hoist_decl(&mut self, indent: &str, ptr_name: &str, len_name: &str, h: &HoistEntry) {
         let list = self.fields_of(h.root_local, h.is_ref);
         let (data_field, ptr_ty) = self.hoist_ptr_type(h);
@@ -8486,6 +8563,7 @@ impl<'a> CGenerator<'a> {
         let mut block_end = None;
 
         for (idx, inst) in bb.insts.iter().enumerate() {
+            self.free_kept((bb.id, idx));
             if failing.as_ref().is_some_and(|(at, _)| *at == idx) {
                 continue;
             }
@@ -8532,6 +8610,7 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str("    }\n");
             }
         }
+        self.free_kept((bb.id, bb.insts.len()));
         match failing {
             Some((_, value)) => writeln!(self.out, "    return {value};").unwrap(),
             None => self.emit_term(f, bb, next_bb),
@@ -9114,20 +9193,8 @@ impl<'a> CGenerator<'a> {
                 }
                 for (fidx, fid) in fields.iter().enumerate() {
                     let fe = self.val_expr(*fid);
-                    let boxed_fty = self
-                        .enums_by_name
-                        .get(enum_name)
-                        .and_then(|e| e.variants.get(*variant_idx))
-                        .and_then(|v| v.fields.get(fidx))
-                        .map(|(_, fty)| fty)
-                        .filter(|fty| self.registry.is_boxed_enum_field(enum_name, fty));
-                    if let Some(fty) = boxed_fty {
-                        let fct = self.c_type(fty);
-                        writeln!(
-                            self.out,
-                            "    {{ {fct}* _eb = ({fct}*)kr_xmalloc(sizeof({fct})); *_eb = {fe}; v{dst}.u.c{variant_idx}.f{fidx} = _eb; }}"
-                        )
-                        .unwrap();
+                    if let Some(fty) = self.boxed_field(enum_name, *variant_idx, fidx).cloned().as_ref() {
+                        self.put_in_block(fty, fidx, &fe, &format!("v{dst}.u.c{variant_idx}.f{fidx}"));
                     } else {
                         writeln!(self.out, "    v{dst}.u.c{variant_idx}.f{fidx} = {fe};")
                             .unwrap();
@@ -9158,14 +9225,7 @@ impl<'a> CGenerator<'a> {
                 ..
             } => {
                 let acc = if *is_ref { "->" } else { "." };
-                let boxed_fty = self
-                    .enums_by_name
-                    .get(enum_name)
-                    .and_then(|e| e.variants.get(*variant_idx))
-                    .and_then(|v| v.fields.get(*field_idx))
-                    .map(|(_, fty)| fty)
-                    .filter(|fty| self.registry.is_boxed_enum_field(enum_name, fty));
-                if let Some(fty) = boxed_fty {
+                if let Some(fty) = self.boxed_field(enum_name, *variant_idx, *field_idx).cloned().as_ref() {
                     if *borrow_field {
                         writeln!(
                             self.out,
@@ -9173,12 +9233,7 @@ impl<'a> CGenerator<'a> {
                         )
                         .unwrap();
                     } else {
-                        let fct = self.c_type(fty);
-                        writeln!(
-                            self.out,
-                            "    {{ {fct}* _eb = v{scrutinee}{acc}u.c{variant_idx}.f{field_idx}; v{dst} = *_eb; kr_free(_eb, sizeof({fct})); }}"
-                        )
-                        .unwrap();
+                        self.take_from_block(fty, &format!("v{scrutinee}{acc}u.c{variant_idx}.f{field_idx}"), *dst);
                     }
                 } else {
                     let mut field = format!("v{scrutinee}{acc}u.c{variant_idx}.f{field_idx}");
@@ -9199,12 +9254,7 @@ impl<'a> CGenerator<'a> {
                     let Type::Optional(inner) = opt_ty else {
                         unreachable!()
                     };
-                    let ict = self.c_type(inner);
-                    writeln!(
-                        self.out,
-                        "    {{ {ict}* _ob = ({ict}*)kr_xmalloc(sizeof({ict})); *_ob = {ve}; v{dst} = _ob; }}"
-                    )
-                    .unwrap();
+                    self.put_in_block(inner, 0, &ve, &format!("v{dst}"));
                 } else {
                     writeln!(self.out, "    {}", self.put_some(opt_ty, &format!("v{dst}"), &ve)).unwrap();
                 }
@@ -9230,12 +9280,7 @@ impl<'a> CGenerator<'a> {
                     let Type::Optional(inner) = opt_ty else {
                         unreachable!()
                     };
-                    let ict = self.c_type(inner);
-                    writeln!(
-                        self.out,
-                        "    {{ {ict}* _ob = v{opt}; v{dst} = *_ob; kr_free(_ob, sizeof({ict})); }}"
-                    )
-                    .unwrap();
+                    self.take_from_block(inner, &format!("v{opt}"), *dst);
                 } else {
                     writeln!(self.out, "    v{dst} = v{opt}.val;").unwrap();
                 }
@@ -14604,6 +14649,53 @@ struct HoistEntry {
 struct LoopHoistRegion {
     region: IrLoopRegion,
     entries: Vec<HoistEntry>,
+}
+
+/// What `kept_blocks` asks about the function `f`.
+struct BlocksIn<'w, 'a> {
+    writer: &'w CGenerator<'a>,
+    f: &'w IrFunction,
+    /// The blocks of loops that are functions of their own in C.
+    elsewhere: HashSet<BlockId>,
+}
+
+impl Blocks for BlocksIn<'_, '_> {
+    fn taken_by(&self, inst: &IrInst) -> Option<Type> {
+        match inst {
+            IrInst::UnwrapSome { opt_ty: Type::Optional(inner), .. } => {
+                self.writer.registry.is_boxed_optional(inner).then(|| (**inner).clone())
+            }
+            IrInst::EnumField { enum_name, variant_idx, field_idx, borrow_field: false, .. } => {
+                self.writer.boxed_field(enum_name, *variant_idx, *field_idx).cloned()
+            }
+            _ => None,
+        }
+    }
+
+    fn needed_by(&self, inst: &IrInst) -> Vec<(usize, Type)> {
+        match inst {
+            IrInst::MakeSome { opt_ty: Type::Optional(inner), .. } if self.writer.registry.is_boxed_optional(inner) => {
+                vec![(0, (**inner).clone())]
+            }
+            IrInst::MakeEnum { enum_name, variant_idx, fields, .. } => {
+                let boxed = |field| Some((field, self.writer.boxed_field(enum_name, *variant_idx, field)?.clone()));
+                (0..fields.len()).filter_map(boxed).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn is_left_out(&self, place: (BlockId, usize)) -> bool {
+        self.writer.active_drop_actions.get(&place) == Some(&DropAction::Skip)
+    }
+
+    fn is_elsewhere(&self, block: BlockId) -> bool {
+        self.elsewhere.contains(&block)
+    }
+
+    fn can_crash(&self, inst: &IrInst) -> bool {
+        self.writer.crashes.as_ref().is_some_and(|crashes| crashes.can_crash(self.f, inst))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

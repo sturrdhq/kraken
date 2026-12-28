@@ -21,6 +21,7 @@ mod format;
 mod git;
 mod ir;
 mod json;
+mod kept_blocks;
 mod kept_branches;
 mod lexer;
 mod libraries;
