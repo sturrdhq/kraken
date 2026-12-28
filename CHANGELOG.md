@@ -16,6 +16,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`bytes.text()`** looks at bytes as text without copying them, and gives `none` if they aren't valid UTF-8: `let name = data[..n].text() else { return }`. It works for a `[u8]`, a `[u8; N]` and parts of them.
 - If a value is still borrowed because the function that gave the borrow has no `from`, the error message says which `from` would help.
 - `x as int` and the other conversions from a decimal number to a whole one are faster, with the same results. On ARM each one up to 64 bits is only a few instructions now, for an `int` a single one, as in Rust. In a loop over a list they take between half and a twentieth of the time. On x86-64, only the ones to `i128` and `u128` are faster, and the others stay as they were.
+- **`kraken docs` finds more names without their type**: `kraken docs from_utf8` shows `str.from_utf8`. The fields of structs, the variants of enums and the short names of errors are there too, such as `handle_signals`, `NotTrusted` and `needs-newer-kraken`. For a typing mistake, only the beginning of a name or one word of it, it suggests the nearest ones: `from_utf` and `utf8` lead to `str.from_utf8`.
 
 ### Changes that break programs
 
