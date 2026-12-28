@@ -41,18 +41,7 @@ pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
     sha512_compress_block(&mut outer_state, &final_blk)
 
     let mut out = [0u8; 64]
-    for i in 0usize..8 {
-        let w = outer_state[i]
-        let off = i * 8
-        out[off] = (w >> 56) as u8
-        out[off + 1] = (w >> 48) as u8
-        out[off + 2] = (w >> 40) as u8
-        out[off + 3] = (w >> 32) as u8
-        out[off + 4] = (w >> 24) as u8
-        out[off + 5] = (w >> 16) as u8
-        out[off + 6] = (w >> 8) as u8
-        out[off + 7] = w as u8
-    }
+    for i in 0usize..8 { out.write_u64_be(i * 8, outer_state[i]) }
     return out
 }
 

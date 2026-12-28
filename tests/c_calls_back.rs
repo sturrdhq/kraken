@@ -159,7 +159,9 @@ fn main() {
 "#;
     let (code, printed, wrong) = Project::new(main).kraken(&["run"]);
     assert!(code != Some(0) && printed.is_empty(), "{printed}");
-    assert!(wrong.starts_with("kraken panic: "), "{wrong}");
+    let start =
+        "kraken panic: C gave the same memory for `one` and `y` in closure 1 in main, and one of them can change it\n";
+    assert!(wrong.starts_with(start), "{wrong}");
 }
 
 /// Another thread frees the closure as soon as it knows that it may. The closure is only gone when it is done.
@@ -504,9 +506,9 @@ fn a_declaration_is_compared_again_after_each_change() {
 
 #[test]
 fn wrong_functions_for_c_are_refused() {
-    must_be_refused(include_str!("programs/c_calls_back_refused.txt"), 22);
+    must_be_refused(include_str!("programs/c_calls_back_refused.txt"), 30);
     must_be_refused(include_str!("programs/c_calls_closures_refused.txt"), 16);
-    must_be_refused(include_str!("programs/c_calls_kept_refused.txt"), 15);
+    must_be_refused(include_str!("programs/c_calls_kept_refused.txt"), 16);
 }
 
 /// C could hold a lock, or be in the middle of a list. So nothing after the call of C runs any more.
@@ -658,7 +660,7 @@ fn what_c_gives_is_checked() {
     let add = "|a, b| { *a += *b }";
     let (code, _, wrong) = run(&format!("\nfn main() {{ print(two({add}, true)) }}\n"));
     let start =
-        "kraken panic: C gave the same value for `a` and `b` in closure 1 in main, and one of them can change it\n";
+        "kraken panic: C gave the same memory for `a` and `b` in closure 1 in main, and one of them can change it\n";
     assert!(code != Some(0) && wrong.starts_with(start), "{wrong}");
 }
 
@@ -697,6 +699,33 @@ fn main() {
 }
 ";
     must_print(main, "40\na task\nthreads of C\n");
+}
+
+/// The same for a function that C gets out of a variable that may be `none`.
+#[test]
+fn a_task_stays_on_its_thread_with_an_optional_function() {
+    let main = r#"import "std/sync"
+
+extern "C" from "calls.h" {
+    fn stays_with(f: (&mut fn(f.data))?, f.data) -> bool
+}
+
+fn pass_on(f: (&mut fn())?) -> bool { return stays_with(f) }
+
+fn main() {
+    let mut tasks: [sync.Task[bool]] = []
+    for _ in 0..40 { tasks.push(sync.spawn(|| pass_on(|| sync.sleep_ms(1)))) }
+    let mut stayed = 0
+    for good in sync.wait_each(tasks) {
+        if good { stayed += 1 }
+    }
+    print(stayed)
+}
+"#;
+    let project = Project::new(main);
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.kraken(&["run", mode]), (Some(0), "40\n".to_string(), String::new()), "{mode}");
+    }
 }
 
 #[test]

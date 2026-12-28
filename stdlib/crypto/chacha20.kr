@@ -58,55 +58,19 @@ fn chacha20_init_state(key: &[u8; 32], nonce: &[u8; 12]) -> [u32; 16] {
         0x3320646eu32,
         0x79622d32u32,
         0x6b206574u32,
-        load_le32_32(key, 0),
-        load_le32_32(key, 4),
-        load_le32_32(key, 8),
-        load_le32_32(key, 12),
-        load_le32_32(key, 16),
-        load_le32_32(key, 20),
-        load_le32_32(key, 24),
-        load_le32_32(key, 28),
+        key.read_u32_le(0),
+        key.read_u32_le(4),
+        key.read_u32_le(8),
+        key.read_u32_le(12),
+        key.read_u32_le(16),
+        key.read_u32_le(20),
+        key.read_u32_le(24),
+        key.read_u32_le(28),
         0u32,
-        load_le32_12(nonce, 0),
-        load_le32_12(nonce, 4),
-        load_le32_12(nonce, 8),
+        nonce.read_u32_le(0),
+        nonce.read_u32_le(4),
+        nonce.read_u32_le(8),
     ]
-}
-
-fn load_le32_32(buf: &[u8; 32], off: usize) -> u32 {
-    return (buf[off] as u32) |
-        (buf[off + 1] as u32 << 8) |
-        (buf[off + 2] as u32 << 16) |
-        (buf[off + 3] as u32 << 24)
-}
-
-fn load_le32_12(buf: &[u8; 12], off: usize) -> u32 {
-    return (buf[off] as u32) |
-        (buf[off + 1] as u32 << 8) |
-        (buf[off + 2] as u32 << 16) |
-        (buf[off + 3] as u32 << 24)
-}
-
-fn load_le64_64_cc(b: &[u8; 64], o: usize) -> u64 {
-    return (b[o] as u64) |
-        (b[o + 1] as u64 << 8) |
-        (b[o + 2] as u64 << 16) |
-        (b[o + 3] as u64 << 24) |
-        (b[o + 4] as u64 << 32) |
-        (b[o + 5] as u64 << 40) |
-        (b[o + 6] as u64 << 48) |
-        (b[o + 7] as u64 << 56)
-}
-
-fn store_le64_64_cc(b: &mut [u8; 64], o: usize, v: u64) {
-    b[o] = v as u8
-    b[o + 1] = (v >> 8) as u8
-    b[o + 2] = (v >> 16) as u8
-    b[o + 3] = (v >> 24) as u8
-    b[o + 4] = (v >> 32) as u8
-    b[o + 5] = (v >> 40) as u8
-    b[o + 6] = (v >> 48) as u8
-    b[o + 7] = (v >> 56) as u8
 }
 
 fn chacha20_block(base: &[u32; 16], counter: u32) -> [u32; 16] {
@@ -414,32 +378,29 @@ fn chacha20_seal_and_mac(
         let k7 = (x14.wrapping_add(b14) as u64) | (x15.wrapping_add(b15) as u64 << 32)
         counter = counter.wrapping_add(1)
 
-        for k in 0usize..64 { blk[k] = buf[pos + k] }
+        let c0 = buf.read_u64_le(pos) ^ k0
+        let c1 = buf.read_u64_le(pos + 8) ^ k1
+        let c2 = buf.read_u64_le(pos + 16) ^ k2
+        let c3 = buf.read_u64_le(pos + 24) ^ k3
+        let c4 = buf.read_u64_le(pos + 32) ^ k4
+        let c5 = buf.read_u64_le(pos + 40) ^ k5
+        let c6 = buf.read_u64_le(pos + 48) ^ k6
+        let c7 = buf.read_u64_le(pos + 56) ^ k7
 
-        let c0 = load_le64_64_cc(&blk, 0) ^ k0
-        let c1 = load_le64_64_cc(&blk, 8) ^ k1
-        let c2 = load_le64_64_cc(&blk, 16) ^ k2
-        let c3 = load_le64_64_cc(&blk, 24) ^ k3
-        let c4 = load_le64_64_cc(&blk, 32) ^ k4
-        let c5 = load_le64_64_cc(&blk, 40) ^ k5
-        let c6 = load_le64_64_cc(&blk, 48) ^ k6
-        let c7 = load_le64_64_cc(&blk, 56) ^ k7
-
-        store_le64_64_cc(&mut blk, 0, c0)
-        store_le64_64_cc(&mut blk, 8, c1)
-        store_le64_64_cc(&mut blk, 16, c2)
-        store_le64_64_cc(&mut blk, 24, c3)
-        store_le64_64_cc(&mut blk, 32, c4)
-        store_le64_64_cc(&mut blk, 40, c5)
-        store_le64_64_cc(&mut blk, 48, c6)
-        store_le64_64_cc(&mut blk, 56, c7)
+        buf.write_u64_le(pos, c0)
+        buf.write_u64_le(pos + 8, c1)
+        buf.write_u64_le(pos + 16, c2)
+        buf.write_u64_le(pos + 24, c3)
+        buf.write_u64_le(pos + 32, c4)
+        buf.write_u64_le(pos + 40, c5)
+        buf.write_u64_le(pos + 48, c6)
+        buf.write_u64_le(pos + 56, c7)
 
         poly.block_u64s(c0, c1)
         poly.block_u64s(c2, c3)
         poly.block_u64s(c4, c5)
         poly.block_u64s(c6, c7)
 
-        for k in 0usize..64 { buf[pos + k] = blk[k] }
         pos += 64
     }
 
@@ -455,7 +416,7 @@ fn chacha20_seal_and_mac(
         for k in rem..64 { blk[k] = 0u8 }
         let mut rpos = 0usize
         while rpos < rem {
-            poly.block_u64s(load_le64_64_cc(&blk, rpos), load_le64_64_cc(&blk, rpos + 8))
+            poly.block_u64s(blk.read_u64_le(rpos), blk.read_u64_le(rpos + 8))
             rpos += 16
         }
     }
@@ -480,7 +441,6 @@ fn chacha20_xor_in_place(base: &[u32; 16], start_counter: u32, buf: &mut [u8], l
 
     let mut counter = start_counter
     let mut pos = 0usize
-    let mut blk = [0u8; 64]
 
     while len - pos >= 64 {
         let mut x0 = b0
@@ -616,26 +576,23 @@ fn chacha20_xor_in_place(base: &[u32; 16], start_counter: u32, buf: &mut [u8], l
         let k7 = (x14.wrapping_add(b14) as u64) | (x15.wrapping_add(b15) as u64 << 32)
         counter = counter.wrapping_add(1)
 
-        for k in 0usize..64 { blk[k] = buf[pos + k] }
+        let p0 = buf.read_u64_le(pos) ^ k0
+        let p1 = buf.read_u64_le(pos + 8) ^ k1
+        let p2 = buf.read_u64_le(pos + 16) ^ k2
+        let p3 = buf.read_u64_le(pos + 24) ^ k3
+        let p4 = buf.read_u64_le(pos + 32) ^ k4
+        let p5 = buf.read_u64_le(pos + 40) ^ k5
+        let p6 = buf.read_u64_le(pos + 48) ^ k6
+        let p7 = buf.read_u64_le(pos + 56) ^ k7
 
-        let p0 = load_le64_64_cc(&blk, 0) ^ k0
-        let p1 = load_le64_64_cc(&blk, 8) ^ k1
-        let p2 = load_le64_64_cc(&blk, 16) ^ k2
-        let p3 = load_le64_64_cc(&blk, 24) ^ k3
-        let p4 = load_le64_64_cc(&blk, 32) ^ k4
-        let p5 = load_le64_64_cc(&blk, 40) ^ k5
-        let p6 = load_le64_64_cc(&blk, 48) ^ k6
-        let p7 = load_le64_64_cc(&blk, 56) ^ k7
-
-        store_le64_64_cc(&mut blk, 0, p0)
-        store_le64_64_cc(&mut blk, 8, p1)
-        store_le64_64_cc(&mut blk, 16, p2)
-        store_le64_64_cc(&mut blk, 24, p3)
-        store_le64_64_cc(&mut blk, 32, p4)
-        store_le64_64_cc(&mut blk, 40, p5)
-        store_le64_64_cc(&mut blk, 48, p6)
-        store_le64_64_cc(&mut blk, 56, p7)
-        for k in 0usize..64 { buf[pos + k] = blk[k] }
+        buf.write_u64_le(pos, p0)
+        buf.write_u64_le(pos + 8, p1)
+        buf.write_u64_le(pos + 16, p2)
+        buf.write_u64_le(pos + 24, p3)
+        buf.write_u64_le(pos + 32, p4)
+        buf.write_u64_le(pos + 40, p5)
+        buf.write_u64_le(pos + 48, p6)
+        buf.write_u64_le(pos + 56, p7)
         pos += 64
     }
 
@@ -734,25 +691,9 @@ struct Poly1305 {
 
     fn update_padded(&mut self, data: &[u8], len: usize) {
         let mut pos = 0usize
-        let mut blk = [0u8; 16]
         while len - pos >= 16 {
-            for k in 0usize..16 { blk[k] = data[pos + k] }
-            let lo = (blk[0] as u64) |
-                (blk[1] as u64 << 8) |
-                (blk[2] as u64 << 16) |
-                (blk[3] as u64 << 24) |
-                (blk[4] as u64 << 32) |
-                (blk[5] as u64 << 40) |
-                (blk[6] as u64 << 48) |
-                (blk[7] as u64 << 56)
-            let hi = (blk[8] as u64) |
-                (blk[9] as u64 << 8) |
-                (blk[10] as u64 << 16) |
-                (blk[11] as u64 << 24) |
-                (blk[12] as u64 << 32) |
-                (blk[13] as u64 << 40) |
-                (blk[14] as u64 << 48) |
-                (blk[15] as u64 << 56)
+            let lo = data.read_u64_le(pos)
+            let hi = data.read_u64_le(pos + 8)
             self.block_u64s(lo, hi)
             pos += 16
         }
@@ -760,22 +701,8 @@ struct Poly1305 {
         if rem > 0 {
             let mut tail = [0u8; 16]
             for i in 0..rem { tail[i] = data[pos + i] }
-            let lo = (tail[0] as u64) |
-                (tail[1] as u64 << 8) |
-                (tail[2] as u64 << 16) |
-                (tail[3] as u64 << 24) |
-                (tail[4] as u64 << 32) |
-                (tail[5] as u64 << 40) |
-                (tail[6] as u64 << 48) |
-                (tail[7] as u64 << 56)
-            let hi = (tail[8] as u64) |
-                (tail[9] as u64 << 8) |
-                (tail[10] as u64 << 16) |
-                (tail[11] as u64 << 24) |
-                (tail[12] as u64 << 32) |
-                (tail[13] as u64 << 40) |
-                (tail[14] as u64 << 48) |
-                (tail[15] as u64 << 56)
+            let lo = tail.read_u64_le(0)
+            let hi = tail.read_u64_le(8)
             self.block_u64s(lo, hi)
         }
     }
@@ -820,22 +747,8 @@ struct Poly1305 {
         let out1 = f1 as u64
 
         let mut tag = [0u8; 16]
-        tag[0] = out0 as u8
-        tag[1] = (out0 >> 8) as u8
-        tag[2] = (out0 >> 16) as u8
-        tag[3] = (out0 >> 24) as u8
-        tag[4] = (out0 >> 32) as u8
-        tag[5] = (out0 >> 40) as u8
-        tag[6] = (out0 >> 48) as u8
-        tag[7] = (out0 >> 56) as u8
-        tag[8] = out1 as u8
-        tag[9] = (out1 >> 8) as u8
-        tag[10] = (out1 >> 16) as u8
-        tag[11] = (out1 >> 24) as u8
-        tag[12] = (out1 >> 32) as u8
-        tag[13] = (out1 >> 40) as u8
-        tag[14] = (out1 >> 48) as u8
-        tag[15] = (out1 >> 56) as u8
+        tag.write_u64_le(0, out0)
+        tag.write_u64_le(8, out1)
         return tag
     }
 }

@@ -20,23 +20,14 @@ pub struct Uuid {
     /// All 16 bytes, in the order in which the text shows them.
     pub fn bytes(&self) -> [u8; 16] {
         let mut out = [0u8; 16]
-        for i in 0..8 {
-            let shift = 56 - i as u64 * 8
-            out[i] = (self.high >> shift) as u8
-            out[i + 8] = (self.low >> shift) as u8
-        }
+        out.write_u64_be(0, self.high)
+        out.write_u64_be(8, self.low)
         return out
     }
 
     /// The id with these bytes. All of them are fine, also if they say another version than 4 or 7.
     pub fn from_bytes(bytes: &[u8; 16]) -> Uuid {
-        let mut high = 0u64
-        let mut low = 0u64
-        for i in 0..8 {
-            high = high << 8 | bytes[i] as u64
-            low = low << 8 | bytes[i + 8] as u64
-        }
-        return Uuid(high: high, low: low)
+        return Uuid(high: bytes.read_u64_be(0), low: bytes.read_u64_be(8))
     }
 
     /// The id as one number, for the key of a map. A larger number is an id that comes later.
@@ -61,12 +52,12 @@ impl Debug for Uuid {
         let second = eight_digits(self.high)
         let third = eight_digits(self.low >> 32)
         let last = eight_digits(self.low)
-        for i in 0..8 { out[i] = (first >> (56 - i as u64 * 8)) as u8 }
-        for i in 0..4 { out[i + 9] = (second >> (56 - i as u64 * 8)) as u8 }
-        for i in 0..4 { out[i + 14] = (second >> (24 - i as u64 * 8)) as u8 }
-        for i in 0..4 { out[i + 19] = (third >> (56 - i as u64 * 8)) as u8 }
-        for i in 0..4 { out[i + 24] = (third >> (24 - i as u64 * 8)) as u8 }
-        for i in 0..8 { out[i + 28] = (last >> (56 - i as u64 * 8)) as u8 }
+        out.write_u64_be(0, first)
+        out.write_u32_be(9, (second >> 32) as u32)
+        out.write_u32_be(14, second as u32)
+        out.write_u32_be(19, (third >> 32) as u32)
+        out.write_u32_be(24, third as u32)
+        out.write_u64_be(28, last)
         return str.from_utf8(&out) else { return str("") }
     }
 }
