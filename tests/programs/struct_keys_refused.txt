@@ -127,6 +127,22 @@ fn main() {
 }
 //> cannot mutably borrow `p` while it is borrowed
 
+=== key_behind_a_pointer_changes_before_it_is_read
+struct Point { x: int, y: int }
+
+fn change(p: &mut Point) -> int {
+    p.x = 5
+    return 1
+}
+
+fn main() {
+    let mut m: [Point: [int]] = [Point(x: 1, y: 1): [1], Point(x: 5, y: 1): [2]]
+    let mut p = Point(x: 1, y: 1)
+    let r = &mut p
+    m[r].push(change(r))
+}
+//> cannot mutably borrow `r` while it is borrowed
+
 === key_borrows_a_text_that_goes_away
 struct Word { text: &str }
 

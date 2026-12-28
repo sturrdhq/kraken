@@ -8,12 +8,12 @@ const RUN: &str = concat!(include_str!("programs/struct_keys_run.txt"), "\n", in
 
 #[test]
 fn keys_made_of_others_are_found_again() {
-    must_run(RUN, 18);
+    must_run(RUN, 19);
 }
 
 #[test]
 fn the_error_says_which_field_is_no_key() {
-    must_be_refused(include_str!("programs/struct_keys_refused.txt"), 16);
+    must_be_refused(include_str!("programs/struct_keys_refused.txt"), 17);
 }
 
 /// A map owns its keys, and the ones that it doesn't keep are closed as well.
@@ -34,7 +34,7 @@ fn large_programs_find_their_keys_too() {
     let calls: String = (0..70).map(|i| format!("    sum += more{i}(sum % 7)\n")).collect();
     let more = format!("{more}\nfn all_of_them() -> int {{\n    let mut sum = 1\n{calls}    return sum\n}}\n\nfn main() {{\n");
     let large = RUN.replace("fn main() {\n", &format!("{more}    if all_of_them() == 0 {{ print(\"no\") }}\n"));
-    must_run(&large, 18);
+    must_run(&large, 19);
 }
 
 /// The hash of an enum has the fields of all of its variants in the code. Enums inside each other must not multiply that.

@@ -151,6 +151,8 @@ fn says_everything(registry: &TypeRegistry, ty: &Type, depth: usize) -> bool {
     match ty {
         Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char | Type::Str | Type::StrView => true,
         Type::List(item) | Type::Array(item, _) => all(Box::new(std::iter::once(&**item))),
+        // Of these, a text only says that there is something: `both(..)`.
+        Type::Struct(name) if registry.has_unknown_parts(name) => false,
         Type::Struct(name) => registry.structs.get(name).is_some_and(|def| {
             registry.own_string(name).is_none() && all(Box::new(def.fields.iter().map(|(_, ty, _)| ty)))
         }),
