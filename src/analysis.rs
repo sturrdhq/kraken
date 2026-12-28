@@ -13,6 +13,7 @@ use crate::ast::*;
 use crate::checker::{bracket_types, fits_several_types, has_only_quoted, is_name_of, json_functions_of};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
+use crate::names::name_before;
 use crate::span::Span;
 use crate::types::{NumberOp, built_in_members};
 
@@ -1549,6 +1550,8 @@ impl Origin {
 #[derive(Debug, Clone)]
 pub struct Symbol {
     pub name: String,
+    /// The name that a function of the library had before. It still works.
+    pub old_name: Option<&'static str>,
     /// How the open file writes this name: `http.Client` for a `Client` in another module.
     pub shown: String,
     pub kind: Kind,
@@ -2687,6 +2690,7 @@ impl Walker {
         let visible = Span::new(full.end, self.block_ends.last().copied().unwrap_or(0));
         self.symbols.push(Symbol {
             name: name.name.clone(),
+            old_name: None,
             shown: name.name.clone(),
             kind,
             file: self.file,
@@ -3139,6 +3143,9 @@ impl Walker {
         let id = self.declare_member(&f.name, Kind::Method, f.span, ty, parent);
         self.declare_type_params(&f.type_params, &f.type_limits, f.span, id);
         self.describe_fn(id, f, &format!("{owner}.{}", f.name.name));
+        if self.paths.get(self.module).is_some_and(|path| path.starts_with("std/")) {
+            self.symbols[id].old_name = name_before(&f.name.name);
+        }
         id
     }
 
@@ -7515,8 +7522,11 @@ fn method_of(
         None if methods_on(ty).any(|m| m.name == name) => return None,
         None => built_in.get(built_in_name(ty)?)?,
     };
-    let is_it = |&id: &SymbolId| symbols[id].name == name && symbols[id].kind == Kind::Method;
-    children.iter().copied().find(is_it)
+    let methods = || children.iter().copied().filter(|&id| symbols[id].kind == Kind::Method);
+    let by_name = methods().find(|&id| symbols[id].name == name);
+    // The old name of an own function comes before one from an `impl`, as for the compiler.
+    let own = by_name.filter(|&id| symbols[id].of_trait.is_none());
+    own.or_else(|| methods().find(|&id| symbols[id].old_name == Some(name))).or(by_name)
 }
 
 /// The name of a type like `int`, which is the same as `i64`.
@@ -9303,6 +9313,9 @@ fn up() -> Up { return Up(n: 1) }
                 None => {}
             }
         }
+        // In one text, nothing is from the library any more, so the old name of a function means nothing.
+        let renamed = symbols.iter().filter(|s| s.old_name.is_some());
+        edits.extend(renamed.flat_map(|s| s.uses.iter().map(|at| (*at, s.name.clone()))));
         edits.retain(|(at, _)| !gone.iter().any(|f| f.start <= at.start && at.end <= f.end));
         edits.extend(gone.iter().map(|f| (*f, String::new())));
         // JSON knows `encode` by the full name of the trait, and in one text the trait has another name.

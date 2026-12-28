@@ -89,6 +89,10 @@ A division by a literal zero.
 
 A text that is [copied by itself](ref-text.md#where-a-str-is-needed), but for nothing: the function takes a `str` and only reads it, or nothing uses the text afterwards, as in `User(name: &word)`. `--fix` takes a `&str` in the function, or gives the text away: `User(name: word)`. A copy that you wrote yourself, such as `str(word)`, isn't reported.
 
+### old-name
+
+A function of the library that has a new name, such as `clone_handle`, which is called [`share`](std-sync.md#share) now. Both are the same function. `--fix` changes it.
+
 ### split-character
 
 A range such as `text[i..i + 1]` that can cut a character with several bytes in half, which is a [panic](ref-panics.md). Use [`slice`](ref-text.md#slice).

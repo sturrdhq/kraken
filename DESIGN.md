@@ -65,7 +65,7 @@ let ratio: f64 = 0.5
   - Floats and signed integers: `x.abs()`
   - Floats: `x.sqrt()`, `x.floor()`, `x.ceil()`, `x.round()`, `x.trunc()`
 - **Constants**: `const SIZE: int = 4 * 1024` is worked out by the compiler. If the result of an integer `+`, `-`, `*`, `/`, `%` or `-x` doesn't fit in the type, that is an error, and so is a shift by a negative number or by as many bits as the type has. This is the same in every build. `200u8 << 1` and `300 as u8` just lose bits. In `N > 5 ? N - 5 : 0`, and with `&&` and `||`, only the part that counts has to fit. Rust has the same rules.
-- **The same result everywhere**: `+`, `-`, `*`, `/`, `%` and the number methods give the same result on every processor and in every build. `a * b + c` is always rounded twice, and `-0.0` is smaller than `0.0` in `min` and `max`. The functions of `std/math` that the system calculates, such as `sin`, `cos`, `exp`, `ln` and `pow`, can differ in the last digit from one system to another, and between a debug and a release build. The same is true in Rust.
+- **The same result everywhere**: `+`, `-`, `*`, `/`, `%` and the number methods give the same result on every processor and in every build. `a * b + c` is always rounded twice, and `-0.0` is smaller than `0.0` in `min` and `max`. One exception is known: on Linux with ARM and clang 14 to 18, in a release build, a loop whose numbers are all known when the program is built can give the other zero. The functions of `std/math` that the system calculates, such as `sin`, `cos`, `exp`, `ln` and `pow`, can differ in the last digit from one system to another, and between a debug and a release build. The same is true in Rust.
 
 ### Operators
 - Arithmetic: `+`, `-`, `*`, `/`, `%`
@@ -1224,7 +1224,7 @@ fn main() {
 }
 ```
 
-- **`sync.channel[T](room)`** gives a `Channel[T]` with the fields `sender` and `receiver`. Each end moves on its own, so a task gets only the one it needs. `clone_handle()` makes another end of the same kind. Several tasks can receive from one channel, and each value goes to one of them.
+- **`sync.channel[T](room)`** gives a `Channel[T]` with the fields `sender` and `receiver`. Each end moves on its own, so a task gets only the one it needs. `share()` makes another end of the same kind. Several tasks can receive from one channel, and each value goes to one of them.
 - **When the last sender is gone**, also because its task had a panic, the receivers get what is left, and then `recv()` gives `none`. That is how a loop over a channel ends. So close the sender that you don't need any more: a task that waits for the end and has a sender itself waits forever.
 - **When the last receiver is gone**, nothing can be sent any more, also by a task that already waits for room. What is still inside closes at once.
 - **`send`** waits while there is no room. It gives `false`, and drops the value, if nobody receives any more.

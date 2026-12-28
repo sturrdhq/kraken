@@ -148,6 +148,70 @@ inf, 0 inf 0 inf, -0 inf -0 inf, 1.5 inf 1.5 inf, -1.5 inf -1.5 inf, inf inf inf
     );
 }
 
+/// The same if the compiler of C knows the numbers while it builds: all of them, or only some. clang 18 for ARM
+/// calculates `min` and `max` itself then, and takes any zero.
+#[test]
+fn zeros_that_are_known_before_the_program_runs() {
+    check(
+        r#"
+import "std/os"
+
+fn least(a: float) -> str { return f"{a.min(0.0).min(-0.0)} {a.min(-0.0).min(0.0)} {a.min(-0.0)} {(-0.0).min(a)}" }
+
+fn most(a: float) -> str { return f"{a.max(0.0).max(-0.0)} {a.max(-0.0).max(0.0)} {a.max(-0.0)} {(-0.0).max(a)}" }
+
+fn least32(a: f32) -> str { return f"{a.min(0.0).min(-0.0)} {a.min(-0.0).min(0.0)} {a.min(-0.0)} {(-0.0f32).min(a)}" }
+
+fn most32(a: f32) -> str { return f"{a.max(0.0).max(-0.0)} {a.max(-0.0).max(0.0)} {a.max(-0.0)} {(-0.0f32).max(a)}" }
+
+fn main() {
+    let zero = 0.0
+    let minus = -zero
+    let nan = zero / zero
+    print(zero.min(minus), minus.min(zero), minus.min(minus), zero.min(zero), nan.min(minus), minus.min(nan))
+    print(zero.max(minus), minus.max(zero), minus.max(minus), zero.max(zero), nan.max(minus), minus.max(nan))
+    let zero32 = 0.0f32
+    let minus32 = -zero32
+    print(zero32.min(minus32), minus32.min(zero32), minus32.min(minus32), zero32.min(zero32))
+    print(zero32.max(minus32), minus32.max(zero32), minus32.max(minus32), zero32.max(zero32))
+    // Nobody can know this number before the program runs.
+    let one = os.args().len() as float
+    for a in [one - one, -(one - one), one, -one] {
+        print(least(a), most(a))
+        print(least32(a as f32), most32(a as f32))
+    }
+    // Lists that are known completely, short and long enough for several steps at once.
+    let short = [0.0, -0.0]
+    let long = [-0.0, 0.0, -0.0, -0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, 0.0, -0.0, 0.0, 0.0, -0.0, -0.0]
+    let mut ends = [short[1], short[0], long[1], long[0]]
+    for x in short {
+        ends[0] = ends[0].max(x)
+        ends[1] = ends[1].min(x)
+    }
+    for x in long {
+        ends[2] = ends[2].min(x)
+        ends[3] = ends[3].max(x)
+    }
+    print(ends)
+}
+"#,
+        "-0 -0 -0 0 -0 -0
+0 0 -0 0 -0 -0
+-0 -0 -0 0
+0 0 -0 0
+-0 -0 -0 -0 0 0 0 0
+-0 -0 -0 -0 0 0 0 0
+-0 -0 -0 -0 0 0 -0 -0
+-0 -0 -0 -0 0 0 -0 -0
+-0 -0 -0 -0 1 1 1 1
+-0 -0 -0 -0 1 1 1 1
+-1 -1 -1 -1 0 0 -0 -0
+-1 -1 -1 -1 0 0 -0 -0
+[0, -0, -0, 0]
+",
+    );
+}
+
 /// An `f32` in the source is the nearest one to what is written, and a constant is the same number as in a
 /// function that runs.
 #[test]

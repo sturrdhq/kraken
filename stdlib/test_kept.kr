@@ -1,6 +1,8 @@
 // Which connection a call gets. The server answers with the number of the connection and of the call on it, and the path
 // says what it does wrong. This tests the library in the compiler: only there, connections are kept.
 import "std/exec"
+import "std/fs"
+import "std/http"
 import { Answer, Call } from "std/http"
 import "std/net"
 import "std/os"
@@ -56,12 +58,22 @@ enum Line {
             Safe(stream) { stream.write_str(text, 20000) else _ { return } }
         }
     }
+
+    /// Waits until the other side has all of it. On a Mac that can be a few milliseconds after the write has returned.
+    fn wait_until_there(&self) {
+        // Nothing here needs it for TLS, and that can't tell.
+        let sending = when self {
+            Plain(stream) { stream.sending() }
+            Safe(_) { return }
+        }
+        while (sending.unconfirmed() else 0) > 0 { sync.sleep_ms(1) }
+    }
 }
 
 /// The test waits for what the server counts, so it doesn't matter how fast this computer is.
 struct Server {
     port: u16
-    // Calls for `/together/COUNT` that have arrived.
+    // Calls for `/together/COUNT` and `/soon-old/COUNT` that have arrived.
     arrived: Mutex[int]
     // Answers that nobody has asked for, and that the server has sent.
     rests: Mutex[int]
@@ -144,8 +156,9 @@ fn serve(accepted: Accepted, number: int, server: Server) {
         let text = f"connection {number}, call {count}"
         let body = f"Content-Length: {text.len()}\r\n\r\n{text}"
         let chunks = f"Transfer-Encoding: chunked\r\n\r\n14\r\n{text}\r\n0\r\n\r\n"
+        let seconds = what.starts_with("/soon-old/") ? "Keep-Alive: timeout=2\r\n" : ""
         let secret = f"{OK}\r\nContent-Length: 6\r\n\r\nsecret"
-        if what.starts_with("/together/") {
+        if what.starts_with("/together/") || what.starts_with("/soon-old/") {
             // None of them gets an answer before all have arrived.
             server.arrived.update(|n| *n += 1)
             wait_until(&server.arrived, what[10..what.len()].parse_int() else 0)
@@ -180,13 +193,14 @@ fn serve(accepted: Accepted, number: int, server: Server) {
                 _ {
                     first.starts_with("HEAD") ?
                         f"{OK}\r\nContent-Length: 9\r\n\r\n" :
-                        f"{OK}\r\n{body}"
+                        f"{OK}\r\n{seconds}{body}"
                 }
             },
         )
         if what.starts_with("/more-later") {
             sync.sleep_ms(30)
             line.write(&secret)
+            line.wait_until_there()
             server.rests.update(|n| *n += 1)
             // `net.stop()` ends the read, and then the connection is closed, but not this.
             if what == "/more-later-and-waits" { sync.sleep_ms(1500) }
@@ -297,6 +311,40 @@ fn nothing_of_another_call() fails str {
     show("moved", &Call.get(&server.address("moved")))
 }
 
+/// An answer that is read in pieces, or saved.
+fn in_pieces() fails str {
+    let server = try Server.start(false)
+    let ok = Call.get(&server.address("ok"))
+    let mut answer = ok.open() else err { fail f"{err}" }
+    print("all of it:", (answer.next_line() else err { fail f"{err}" }) else "nothing")
+    show("stays", &ok)
+    let chunks = Call.get(&server.address("chunks"))
+    let mut bytes: [u8] = []
+    let mut read = chunks.open() else err { fail f"{err}" }
+    while (read.read(&mut bytes, 7) else err { fail f"{err}" }) > 0 {}
+    show("chunks", &ok)
+    let folder = try fs.make_temp_dir()
+    http.save(&ok, &f"{folder}/file") else err { fail f"{err}" }
+    try fs.remove_all(&folder)
+    show("saved", &ok)
+    let _error = Call.get(&server.address("not-found")).open() else err {
+        print("an error:", without_ports(&f"{err}"))
+        show("stays", &ok)
+        try half_an_answer(&server)
+        show("half of it", &ok)
+        return
+    }
+    print("not expected")
+}
+
+fn half_an_answer(server: &Server) fails str {
+    let call = Call.get(&server.address("large"))
+    let mut answer = call.open() else err { fail f"{err}" }
+    let mut bytes: [u8] = []
+    let size = answer.read(&mut bytes, 100) else err { fail f"{err}" }
+    print("only", size, "bytes of it")
+}
+
 fn answer_or_none(address: &str, trust: &Trust) -> Answer? {
     return Call.get(address).trust(trust).send() else _ { return none }
 }
@@ -366,6 +414,16 @@ fn how_many() fails str {
     }
 }
 
+/// So many are closed by a task of their own, and the call doesn't wait for that. This is in the program with few files,
+/// because it has kept nothing before.
+fn many_old_ones() fails str {
+    let server = try Server.start(false)
+    let _all = try at_once(30, &server.address("soon-old/30"))
+    sync.sleep_ms(1100)
+    show("after 30 old ones", &Call.get(&server.address("ok")))
+    wait_until(&server.ended, 30)
+}
+
 /// The system allows this one only 128 open files, and each connection needs two here. So 32 of them are kept.
 fn with_few_files() fails str {
     let server = try Server.start(false)
@@ -380,7 +438,11 @@ fn starts_again() fails str {
     let args = os.args()
     let command = "ulimit -n 128 && exec \"$0\" few"
     let out = try exec.run("/bin/sh", &["-c", command, &args[0]], 60000)
-    print(f"with few files: {out.code}\n{out.stdout}{out.stderr}".trim())
+    if out.code != 0 || out.stderr != "" {
+        // On one line, because the check only shows the first line that differs.
+        fail f"with few files: {out.code} {out.stdout}{out.stderr}".replace("\n", " | ")
+    }
+    print(f"with few files: 0\n{out.stdout}".trim())
 }
 
 /// This has to be the first part, because old ones are only closed when the one that has waited longest is old.
@@ -429,10 +491,18 @@ fn after_the_stop() fails str {
 
 fn main() {
     if os.args().len() > 1 {
-        with_few_files() else err {
+        for part in [many_old_ones, with_few_files] {
+            part() else err {
+                print("failed:", err)
+                return
+            }
+        }
+        // The servers still wait for the next call of each connection.
+        net.stop() else err {
             print("failed:", err)
             return
         }
+        print("all have ended there:", sync.wait_all(5000))
         return
     }
     for part in [
@@ -440,6 +510,7 @@ fn main() {
         which_ones_stay,
         when_it_dies,
         nothing_of_another_call,
+        in_pieces,
         for_whom,
         how_many,
         starts_again,
@@ -534,6 +605,14 @@ fn main() {
 //> own login: 200 `connection 3, call 4`
 //> nobody else: 200 `connection 4, call 1`
 //> moved: 200 `connection 4, call 3`
+//> all of it: connection 1, call 1
+//> stays: 200 `connection 1, call 2`
+//> chunks: 200 `connection 1, call 4`
+//> saved: 200 `connection 1, call 6`
+//> an error: 404 Not Found from http://127.0.0.1:PORT/not-found: connection 1, call 7
+//> stays: 200 `connection 1, call 8`
+//> only 4 bytes of it
+//> half of it: 200 `connection 2, call 1`
 //> own list: 200 `connection 1, call 1`
 //> same list: 200 `connection 1, call 2`
 //> the list of the system: not trusted true
@@ -552,8 +631,10 @@ fn main() {
 //> 105 at once, up to number 105
 //> 105 at once, up to number 105
 //> with few files: 0
+//> after 30 old ones: 200 `connection 31, call 1`
 //> 40 at once, up to number 40
 //> 40 at once, up to number 48
+//> all have ended there: true
 //> behind others: 200 `connection 1, call 1`
 //> too old there: 200 `connection 2, call 1`
 //> a rest: 200 `connection 1, call 1`

@@ -2107,6 +2107,33 @@ impl TypeRegistry {
         left.collect()
     }
 
+    /// True if nothing but memory is given back when a value of type `ty` goes away. Otherwise a `close` runs, and that can
+    /// look at other values. Every kind of type is listed here, because a wrong `true` can lead to a read of freed memory.
+    pub fn only_frees(&self, ty: &Type) -> bool {
+        self.only_frees_inner(ty, &mut HashSet::new())
+    }
+
+    fn only_frees_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Int(_) | Type::Float(_) | Type::Char | Type::Bool | Type::Void | Type::Never | Type::Range(_) => true,
+            Type::Str | Type::StrView | Type::Ref { .. } | Type::CPtr { .. } => true,
+            Type::List(item) | Type::Array(item, _) | Type::Optional(item) => self.only_frees_inner(item, visited),
+            Type::Map(a, b) | Type::Fallible { ok: a, err: b } => {
+                self.only_frees_inner(a, visited) && self.only_frees_inner(b, visited)
+            }
+            // A closure that is kept can hold anything.
+            Type::Fn(f) => !self.is_counted(f),
+            Type::Struct(name) | Type::Enum(name) => {
+                let is_known = self.structs.contains_key(name) || self.enums.contains_key(name);
+                let is_new = visited.insert(name.clone());
+                is_known
+                    && !self.closes_itself(name)
+                    && (!is_new || self.parts_of(name).all(|ty| self.only_frees_inner(ty, visited)))
+            }
+            Type::Unknown | Type::Error => false,
+        }
+    }
+
     /// What a value of type `ty` does with its pointers when it goes away.
     pub fn closing_of(&self, ty: &Type) -> Closing {
         // Most values hold no pointers, and looking for one is quicker than listing what closes.

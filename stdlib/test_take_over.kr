@@ -85,7 +85,7 @@ fn short(_app: &App, _request: &Request) -> Response {
 fn both(_app: &App, _request: &Request) -> Response {
     return Response.take_over("echo", |conn| {
         let conn: Connection = conn
-        let mut second = conn.clone_handle()
+        let mut second = conn.share()
         let woken = sync.channel[bool](1)
         conn.park_with(5000, woken.sender, read_two)
         let _ = woken.receiver.recv_timeout(5000) else { return }
@@ -106,7 +106,7 @@ fn read_two(conn: Connection, woken: Sender[bool], _reason: WakeReason) {
 fn keeper(app: &App, _request: &Request) -> Response {
     let kept = app.kept.clone_handle()
     return Response.take_over("echo", |conn| {
-        let second: Connection = conn.clone_handle()
+        let second: Connection = conn.share()
         kept.update_with(second, |all, one| all.push(one))
     })
 }
@@ -516,9 +516,9 @@ fn main() fails str {
         print(out.stderr.contains("the status `SwitchingProtocols` only works with"))
         print(out.stderr.contains("`Response.take_over` needs the status `SwitchingProtocols`"))
     }
-    // The server waits for this task when it stops.
     sync.spawn3(visit, port, mine, crashes)
     try server.listen_on(listener)
+    if !sync.wait_all(5000) { fail str("the visitor goes on") }
     print("the server has ended")
 }
 

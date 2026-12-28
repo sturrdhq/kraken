@@ -120,6 +120,34 @@ fn main() {
 - **The answer ends** when the function returns.
 - **In the browser,** `new EventSource("/ticks").onmessage = (event) => console.log(event.data)` gets each `data:` line.
 
+If the function needs what all pages share, such as a database, put that into a [`Shared`](std-sync.md#shared-1) in `main`. The page takes a handle of it along, because the function still runs when the page has returned:
+
+```kraken check
+import { Connection, Request, Response, ServerWith } from "std/http"
+import "std/sync"
+import { Shared } from "std/sync"
+
+struct App { name: str }
+
+fn news(app: &Shared[App], _request: &Request) -> Response {
+    let app = app.share()
+    return Response.stream("text/event-stream", |conn| tell(app.get(), conn))
+}
+
+fn tell(app: &App, conn: Connection) {
+    let mut conn = conn
+    conn.write_str(&f"data: {app.name}\n\n", 5000) else _ { return }
+}
+
+fn main() fails str {
+    let mut server = ServerWith.new(sync.shared(App(name: "Kraken News")))
+    try server.get("/news", news)
+    try server.listen("127.0.0.1", 8080)
+}
+```
+
+This works for a WebSocket too.
+
 ## WebSockets and other protocols
 
 [`Response.take_over`](#responsetake_over) leaves HTTP. The server agrees to the other protocol, and the function gets the [`Connection`](#connection):
@@ -315,6 +343,7 @@ Everything in `std/http`:
 | [`get`](#get) | Loads an address, such as `http.get("https://example.com")`. |
 | [`parse_form`](#parse_form) | Reads a form that was sent as `multipart/form-data`, which is the way to send files. |
 | [`mime_type`](#mime_type) | Returns what kind of file this is, for the `Content-Type` header. |
+| [`save`](#save) | Loads an answer into a file, without holding all of it in memory, such as `http.save(&Call.get(address), "model.bin")`. |
 | [`serve`](#serve) | Answers all requests with one function, until the program is asked to stop. |
 | [`serve_with`](#serve_with) | Does the same as `serve` with another configuration. |
 | [`parse_query`](#parse_query) | Reads the part of an address after the `?`, or a form that a browser sent as `application/x-www-form-urlencoded`. |
@@ -324,13 +353,16 @@ Everything in `std/http`:
 | [`Answer`](#answer) | What a server has sent back, all of it. |
 | [`CallError`](#callerror) | Why a call didn't work. |
 | [`Connection`](#connection) | A connection that has left HTTP, such as for WebSockets. |
+| [`ConnectionWriter`](#connectionwriter-1) | A handle of a `Connection` that can only write, from `Connection.writer`. |
 | [`SameSite`](#samesite) | Which requests that start on another website get a cookie. |
 | [`Cookie`](#cookie) | A cookie for the browser to keep, see `Response.set_cookie`. |
+| [`Event`](#event) | One message of a stream of events, the format `text/event-stream`. |
 | [`Part`](#part) | One value or file in a form that was sent as `multipart/form-data`. |
 | [`Form`](#form) | The values and files of a form, in the order they were sent. |
 | [`FormLimits`](#formlimits) | How large a form can be. |
 | [`Header`](#header) | One header of a request or a response. |
 | [`Headers`](#headers) | The headers of a request or a response. |
+| [`Incoming`](#incoming) | An answer that is still coming, from `Call.open` |
 | [`Method`](#method) | What a request asks for. |
 | [`RequestReader`](#requestreader) | Reads the requests of one connection. |
 | [`Request`](#request) | A request that has arrived completely and follows the rules of HTTP/1.1. |
@@ -399,6 +431,19 @@ fn mime_type(path: &str) -> &str from path
 Returns what kind of file this is, for the `Content-Type` header. Only the end of the name counts:
 `text/css; charset=utf-8` for `site/main.css`. A browser saves a file of an unknown kind and doesn't
 show it.
+
+### save
+
+```api
+fn save(call: &Call, path: &str) fails CallError
+```
+
+Loads an answer into a file, without holding all of it in memory, such as
+`http.save(&Call.get(address), "model.bin")`. Until everything is there, it goes to another file next to it, which only
+you can read. So there is never half a file with this name. It can have 1 GB, and `max_bytes` changes that.
+
+A file that is there already gets the new content and keeps its permissions. If `path` is a link, that is the file it
+points to. What isn't a file, such as `/dev/null`, is an error.
 
 ### serve
 
@@ -658,6 +703,17 @@ fn send(&self) -> Answer fails CallError
 
 Sends the call, and waits for the whole answer. The same call can be sent again.
 
+### Call.open
+
+```api
+fn open(&self) -> Incoming fails CallError
+```
+
+Sends the call, and returns when the answer begins. So you can read a long one while the server still writes it,
+such as the answer of an AI service. `timeout_ms` then counts for the beginning, and again for each time that you
+wait for more. `max_bytes` counts for one line or one event, and not for the whole answer. If the server answers with
+an error such as 500, all of that answer is in the error, and so `max_bytes` counts for all of it.
+
 ### Call.read_json
 
 ```api
@@ -718,6 +774,7 @@ received it. So then it is safe to send it again, also if it pays something. Wit
 | `Moved(address: str, reason: str)` | The server sends us to another address, and the call can't just follow. |
 | `Status(Answer)` | The server has answered, but not with a status from 200 to 299. |
 | `NotJson(json.ParseError)` | The answer isn't the JSON that was expected. |
+| `NotSaved(path: str, reason: str)` | `save` can't write the file. |
 
 ### CallError.is_status
 
@@ -851,16 +908,26 @@ Says that no more will be written. Reading still works. `timeout_ms` is for an e
 has to send something for that. If another handle is writing, this first waits for its end, which can take
 longer than `timeout_ms`.
 
-### Connection.clone_handle
+### Connection.writer
 
 ```api
-fn clone_handle(&self) -> Connection
+fn writer(&self) -> ConnectionWriter
 ```
 
-Returns another handle for the same connection, so that one task can read while others write. Two that write at
-once wait for each other. The connection stays open until the last handle is gone.
+Returns a handle for the same connection that can only write, for all tasks that send something while this one
+reads. It is what most programs need, see `ConnectionWriter`.
 
-Only one of them should read, because whoever reads first gets the next bytes, also those that arrived early.
+### Connection.share
+
+```api
+fn share(&self) -> Connection
+```
+
+Returns another handle for the same connection that can do the same as this one, also read. If the other task only
+writes, use `writer` instead: then `park` wakes up faster, and nobody can take bytes from the reader by mistake.
+
+Two that write at once wait for each other. The connection stays open until the last handle is gone. Only one of
+them should read, because whoever reads first gets the next bytes, also those that arrived early.
 
 ### Connection.shutdown
 
@@ -904,8 +971,8 @@ reason)` runs exactly once in a new task, and `reason` is what `wait` would retu
 Pass a negative `timeout_ms` for no limit.
 
 If `read` hasn't given all bytes that arrived early, the handler starts at once. With `Closed`, the handler runs
-too, for what it has to clean up. If there is no other handle, up to 16 KB can have been read when the handler
-starts, and `read` gives them first.
+too, for what it has to clean up. If there is no other handle that can read, up to 64 KB can have been read when
+the handler starts, and `read` gives them first. That is faster, so for tasks that only write, use `writer`.
 
 Before a handler parks again, it can go on for as long as `conn.wait(0) == WakeReason.Ready`. Then what has
 arrived in the meantime needs no new task.
@@ -917,6 +984,113 @@ fn park_writing_with[A](self, timeout_ms: int, state: A, handler: fn(Connection,
 ```
 
 Lets the connection wait without a task until there is room to write. See `net.TcpStream.park_writing_with`.
+
+## ConnectionWriter
+
+```api
+struct ConnectionWriter
+```
+
+A handle of a `Connection` that can only write, from `Connection.writer`. One task reads, and others send whenever they
+have something:
+
+```api
+let writer = conn.writer()
+sync.spawn(|| send_news(writer))
+```
+
+Two that write at once wait for each other. The connection stays open until all handles are gone, also those that only
+write. So a writer can go on after the reader has ended, and nobody reads what the other side still sends. `write_all`
+fails as soon as the system knows that the other side has left. Often that is only the second time.
+
+### ConnectionWriter.peer_ip
+
+```api
+fn peer_ip(&self) -> &str
+```
+
+See `Connection.peer_ip`.
+
+### ConnectionWriter.peer_port
+
+```api
+fn peer_port(&self) -> u16
+```
+
+The port of the other side.
+
+### ConnectionWriter.write_all
+
+```api
+fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str
+```
+
+Writes all of `data` within `timeout_ms` (negative for no limit). See `Connection.write_all`.
+
+### ConnectionWriter.write_str
+
+```api
+fn write_str(&mut self, text: &str, timeout_ms: int) fails str
+```
+
+Writes all of `text` within `timeout_ms`. See `Connection.write_all`.
+
+### ConnectionWriter.write_parts
+
+```api
+fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str
+```
+
+Writes `first` and then `rest`. See `Connection.write_parts`.
+
+### ConnectionWriter.write_some
+
+```api
+fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str
+```
+
+Writes as much of both as there is room for, and never waits. See `Connection.write_some`.
+
+### ConnectionWriter.shutdown_write
+
+```api
+fn shutdown_write(&mut self, timeout_ms: int) fails str
+```
+
+Says that no more will be written, by none of the handles. See `Connection.shutdown_write`.
+
+### ConnectionWriter.share
+
+```api
+fn share(&self) -> ConnectionWriter
+```
+
+Returns one more handle that can only write.
+
+### ConnectionWriter.shutdown
+
+```api
+fn shutdown(&self)
+```
+
+Ends the connection at once for all handles, also for the one that reads. See `Connection.shutdown`.
+
+### ConnectionWriter.close_now
+
+```api
+fn close_now(&mut self, timeout_ms: int)
+```
+
+Gives back this handle now. See `Connection.close_now`.
+
+### ConnectionWriter.park_writing_with
+
+```api
+fn park_writing_with[A](self, timeout_ms: int, state: A, handler: fn(ConnectionWriter, A, WakeReason))
+```
+
+Lets this handle wait without a task until there is room to write. Then `handler(writer, state, reason)` runs
+exactly once in a new task. See `Connection.park_writing_with`.
 
 ## SameSite
 
@@ -976,6 +1150,37 @@ Returns the value for the header `Set-Cookie`.
 It fails if a text could end its part of the header and add something else, or if browsers ignore
 such a cookie. A value can't have spaces, quotes, commas, `;`, `\` or characters such as `é` in it.
 Use `percent_encode` for such a value, and `percent_decode` when it comes back.
+
+## Event
+
+```api
+struct Event
+```
+
+One message of a stream of events, the format `text/event-stream`. Services for AI send their answers like this.
+
+| Field | Meaning |
+| :--- | :--- |
+| `name: str` | `message`, if the server has given it no name. |
+| `data: str` | The text. If it has several lines, there is a `\n` between them. |
+| `id: str` | The last id that the server has sent, also with an event before this one. It can be empty. |
+
+### Event.new
+
+```api
+fn new(data: &str) -> Event
+```
+
+Makes an event with this text, the name `message` and no id.
+
+### Event.to_text
+
+```api
+fn to_text(&self) -> str
+```
+
+Returns what a server has to send for this event. Line ends in the name and in the id are left out, because they
+would start something else.
 
 ## Part
 
@@ -1135,6 +1340,57 @@ fn remove(&mut self, name: &str)
 ```
 
 Removes every header with this name.
+
+## Incoming
+
+```api
+struct Incoming
+```
+
+An answer that is still coming, from `Call.open`:
+
+```api
+let mut answer = try Call.post(address).bearer(&key).json(&question).open()
+while true {
+    let event = (try answer.next_event()) else { break }
+    print(event.data)
+}
+```
+
+If the connection ends too early, that is an error. There is one exception: with `http`, an answer without a length and
+without chunks is over when the connection ends, so nobody can know if that was too early. With `https`, it's an error.
+
+| Field | Meaning |
+| :--- | :--- |
+| `status: int` | The number, such as 200. |
+| `headers: Headers` | The headers that the server has sent. |
+| `address: str` | Where it comes from, after all redirects. |
+
+### Incoming.read
+
+```api
+fn read(&mut self, into: &mut [u8], most: usize) -> usize fails CallError
+```
+
+Adds the next bytes of the answer to the end of `into`, at most `most`, and returns how many. It returns `0` only at
+the end of the answer.
+
+### Incoming.next_line
+
+```api
+fn next_line(&mut self) -> str? fails CallError
+```
+
+Returns the next line without its end, or `none` at the end of the answer. Some services send one JSON value in each
+line.
+
+### Incoming.next_event
+
+```api
+fn next_event(&mut self) -> Event? fails CallError
+```
+
+Returns the next event of a stream with the type `text/event-stream`, or `none` at the end of the answer.
 
 ## Method
 
@@ -1540,8 +1796,8 @@ If the request didn't ask for this protocol, the visitor gets `426 Upgrade Requi
 too many connections are taken over already, it is `503 Service Unavailable`, see
 `ServerConfig.max_taken_connections`.
 
-A panic in `run` ends only this visitor. If you have made more handles with `Connection.clone_handle`, the
-connection stays open until the last one is gone or calls `shutdown`.
+A panic in `run` ends only this visitor. If you have made more handles with `Connection.share` or
+`Connection.writer`, the connection stays open until the last one is gone or calls `shutdown`.
 
 The limits of the server don't count for the connection any more. So give each wait a time, because a visitor who
 is gone doesn't always say so.
@@ -1833,11 +2089,25 @@ fn listen(self, host: &str, port: u16) fails str
 ```
 
 Answers requests until the program is asked to stop. Then it takes no new visitors, gives the others
-`shutdown_timeout_ms` to finish, and returns. It fails if it can't use the port, or if this time wasn't
-enough.
+`shutdown_timeout_ms` to finish, and returns. A task that a page has started gets this time too, such as one that
+sends a mail. It fails if it can't use the port, or if this time wasn't enough.
+
+It doesn't wait for a task that `main` has started, because that may never end. When `main` returns, the program
+ends, also in the middle of such a task. So if one has to finish its work, such as a queue, wait for it:
+
+```api
+let queue = sync.spawn(|| work_on(from))
+let mut server = ServerWith.new(jobs.sender)
+try server.listen("127.0.0.1", 8080u16)
+queue.wait()
+```
+
+Here the pages send their jobs with `jobs.sender`. After `listen`, the server and all it has are gone, so
+`from.recv()` returns `none` as soon as the last job is done, and the queue can end. For a time limit, call
+`sync.wait_all(5000)` instead, but that also waits for a task that never ends.
 
 With the host `127.0.0.1`, only programs on the same computer can reach it, and with an empty one,
-everybody can. Call it from `main` and not from a task, because it waits for all tasks to end.
+everybody can. Call it from `main` and not from a task, because it waits for other tasks to end.
 
 ### Server.listen_on
 

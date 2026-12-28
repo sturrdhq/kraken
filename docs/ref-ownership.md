@@ -68,6 +68,8 @@ Everything else moves: `str`, lists, maps, structs, enums and `&mut T`. A struct
 
 A `&mut T` can't be copied. For a copy of what is behind it, write `(*p).copy()`. A type that [closes itself](ref-closing.md) can't be copied at all. Copies are never made without a `.copy()` in the code, so every cost can be seen.
 
+A copy is a second value: a change to one can't be seen in the other. [`share()`](std-sync.md#share) gives another handle for the same value instead, and only things that are made to be shared have it, [not a struct of your own](ownership-and-borrowing.md#share-a-struct).
+
 ## Take a value out of something
 
 A value can't simply be moved out of a list, a map or a pointer, because a hole would be left behind. Use one of these:

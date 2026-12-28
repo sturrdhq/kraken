@@ -7,21 +7,21 @@ from ask import QUIET
 
 TRACK = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools', 'track.h')
 SANITIZE = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
-KINDS = 4096
+KINDS = 1 << 20   # so many that two structs of a program hardly get the same number
 # `kr_trip` is asked before each check. It says yes once, for the check with the number in KR_FAIL_AT.
 SHARED = f'''#define _GNU_SOURCE 1
 #include <stdlib.h>
 #include <stdio.h>
-extern _Atomic long kr_checks, kr_made[{KINDS}], kr_closed[{KINDS}]; extern long kr_fail_at;
+extern _Atomic long kr_checks, kr_made[{KINDS}], kr_closed[{KINDS}]; extern long kr_fail_at; extern char kr_closes[{KINDS}];
 int* kr_closing_here(void);   /* how many automatic calls of `close` the task is in. It can move to another thread meanwhile. */
 #define kr_closing (*kr_closing_here())
 static inline int kr_trip(void) {{ return ++kr_checks == kr_fail_at; }}
 '''
-ONCE = f'''_Atomic long kr_checks, kr_made[{KINDS}], kr_closed[{KINDS}]; long kr_fail_at;
+ONCE = f'''_Atomic long kr_checks, kr_made[{KINDS}], kr_closed[{KINDS}]; long kr_fail_at; char kr_closes[{KINDS}];
 static void kr_count(void) {{
-    long made = 0, closed = 0; for (int i = 0; i < {KINDS}; i++) made += kr_made[i], closed += kr_closed[i];
+    long made = 0, closed = 0; for (int i = 0; i < {KINDS}; i++) if (kr_closes[i]) made += kr_made[i], closed += kr_closed[i];
     fprintf(stderr, "CHECKS %ld VALUES %ld CLOSED %ld\\n", (long)kr_checks, made, closed);
-    for (int i = 0; i < {KINDS}; i++) if (kr_made[i] != kr_closed[i]) fprintf(stderr, "UNEVEN %d made %ld closed %ld\\n", i, (long)kr_made[i], (long)kr_closed[i]);
+    for (int i = 0; i < {KINDS}; i++) if (kr_closes[i] && kr_made[i] != kr_closed[i]) fprintf(stderr, "UNEVEN %d made %ld closed %ld\\n", i, (long)kr_made[i], (long)kr_closed[i]);
 }}
 __attribute__((constructor)) static void kr_start(void) {{ char* n = getenv("KR_FAIL_AT"); if (n) kr_fail_at = atol(n); atexit(kr_count); }}
 '''
@@ -54,14 +54,19 @@ def hooked(c):
         if not found: missed.append(lines[i].strip())
     return '\n'.join(lines), missed
 
-def counted(c, header=''):
+def kind(ty): return zlib.crc32(ty.encode()) % KINDS
+
+def counted(c):
     """The C code, but it counts the structs of the program that close themselves, and knows if a task is in a `close` that runs by itself, or has a lock."""
-    kinds = {m.group(1): zlib.crc32(m.group(1).encode()) % KINDS for l in (header + '\n' + c).split('\n') if (m := CLOSE.match(l)) and 'std_F' not in m.group(1)}; types = {}; lines = c.split('\n')
+    types = {}; own = {}; lines = c.split('\n')
     for i, l in enumerate(lines):
-        if (m := CLOSE.match(l)) and l.endswith('{') and m.group(1) in kinds: lines[i] += f' kr_closed[{kinds[m.group(1)]}]++;'
+        # A piece only knows the functions that it calls. So each one counts what it makes, and the one with the `close` says that this kind closes.
+        if (m := CLOSE.match(l)) and l.endswith('{') and 'std_F' not in l:
+            n = kind(m.group(1)); lines[i] = f'__attribute__((constructor)) static void kr_closes_{n}(void) {{ kr_closes[{n}] = 1; }}\n{l} kr_closed[{n}]++;'
         elif re.search(r'\bkr_\w+close\(\*v\);$', l): lines[i] = f'kr_closing++;\n{l}\nkr_closing--;'
         elif l == '} KrCrashes;': lines[i] = '    int closing, locks;\n} KrCrashes;'   # what the runtime keeps for each task
-        elif re.search(r'\bkr_crash\(void\) \{$', l): lines[i] = 'int* kr_closing_here(void) { return &kr_crashes_here()->closing; }\n' + l + ' fprintf(stderr, "CRASH %s\\n", kr_closing ? "in close" : kr_crashes_here()->locks ? "with a lock" : "outside");'
+        # There is another one for programs that don't clean up, and those have no `KrCrashes`.
+        elif re.search(r'^KR_CRASH_LINK .*\bkr_crash\(void\) \{$', l): lines[i] = 'int* kr_closing_here(void) { return &kr_crashes_here()->closing; }\n' + l + ' fprintf(stderr, "CRASH %s\\n", kr_closing ? "in close" : kr_crashes_here()->locks ? "with a lock" : "outside");'
         # This counts the locks itself. If the runtime counts them wrong, the test has to see that.
         elif re.search(r'\bkr_mutex_lock\(KrMutex m\) \{$', l): lines[i] += ' kr_crashes_here()->locks++;'
         elif re.search(r'\bkr_mutex_unlock\(KrMutex m\) \{$', l): lines[i] += ' kr_crashes_here()->locks--;'
@@ -70,9 +75,12 @@ def counted(c, header=''):
         # The lists of the tasks that wait with a time limit stay until the program ends.
         elif 'size_t room = l->room == 0 ?' in l: lines[i] += ' if (!l->room) kr_live -= 2;'
         elif l == '}': types = {}
+        # A function with many values to close has them in a struct of its own, `kr_own`, and a value can be made right there.
+        elif m := re.match(r'typedef struct \{ bool done\b[^;]*;(.*) \} KrOwn_(\w+);$', l): own[m.group(2)] = {v: ty for ty, v in re.findall(r' (\w+) (v\d+);', m.group(1))}
+        elif m := re.search(r' KrOwn_(\w+) kr_own;$', l): types |= own[m.group(1)]
         elif m := re.match(r'\s+KR_UNUSED (\w+) (v\d+=.*);', l): types |= {v: m.group(1) for v in re.findall(r'v\d+', m.group(2))}
         # Each struct of the programs that are counted has the fields `a` and `b`.
-        elif (m := re.match(r'\s+(v\d+)\.f_b = .*;$', l)) and types.get(m.group(1)) in kinds: lines[i] += f' kr_made[{kinds[types[m.group(1)]]}]++;'
+        elif (m := re.match(r'\s+(v\d+)\.f_b = .*;$', l)) and 'std_F' not in types.get(m.group(1), 'std_F'): lines[i] += f' kr_made[{kind(types[m.group(1)])}]++;'
     c = '\n'.join(lines)
     for x in ('int closing, locks;', 'fprintf(stderr, "CRASH', '->locks++;', '->locks--;', 'here->closing = here->locks = 0;'):
         assert c.count(x) == ('KrCrashes;' in c), f'crashhooks.py has to change with the runtime: {x}'
@@ -96,7 +104,7 @@ def clang(args):
             return subprocess.run([real, *QUIET, '-include', TRACK, '-DKR_TRACK_ONCE', d + '/once.c', *more, *args]).returncode
         header = open(into + '/kr_shared.h').read() if into else ''; missed = []
         for name, text in ([('kr_shared.h', header)] if into else []) + [(os.path.basename(f), open(f).read()) for f in files]:
-            new, no = hooked(counted(text, header)); missed += no; open(f'{d}/{name}', 'w').write(new if name == 'kr_shared.h' else SHARED + new)
+            new, no = hooked(counted(text)); missed += no; open(f'{d}/{name}', 'w').write(new if name == 'kr_shared.h' else SHARED + new)
         if missed: print(f'NO PLACE FOR kr_trip {missed[:3]}', file=sys.stderr); return 1
         args = [f'{d}/{os.path.basename(a)}' if a in files else d if a == into else a for a in args]
         return subprocess.run([real, *track, *more, *args]).returncode

@@ -437,6 +437,10 @@ pub fn append_file(path: &str, text: &str) fails str {}
 /// Appends raw `data` bytes to the file at `path`, creating it if it does not exist.
 pub fn append_bytes(path: &str, data: &[u8]) fails str {}
 
+/// Makes an empty file that only its owner can read and write, for `http.save`. If there already is something with this
+/// name, also a link, it fails.
+fn make_private(path: &str) fails str {}
+
 /// Copies the regular file at `from` to `to`, replacing `to` if it exists.
 /// Preserves permissions when creating a new file and fails if both paths refer to the same file
 /// (including through symbolic links). If copying fails partway through, partial data may remain in `to`.
@@ -601,16 +605,26 @@ fn park_to_try[A](stream: TcpStream, timeout_ms: int, state: A, handler: fn(TcpS
 
 /// One more handle of `stream`, as nothing but the number of the connection. `stream_of` has to give it back, or the
 /// connection never closes. It is for whoever keeps one for a long time, because a whole stream also has the address.
+/// It doesn't count in `readers_of`.
 fn number_of(stream: &TcpStream) -> int { return -1 }
 
-/// How many handles this connection has. If it is only this one, nobody else can make another.
-fn handles_of(stream: &TcpStream) -> int { return 1 }
+/// How many handles of this connection can read. If it is only this one, nobody else can make another.
+fn readers_of(stream: &TcpStream) -> int { return 1 }
+
+/// The caller promises that `stream`, which `share` has made, never reads. So `readers_of` doesn't count it.
+/// Returns what `reads_again` needs. That has to run before the stream is closed, or a reader is missing in the number.
+fn reads_no_more(stream: &TcpStream) -> int { return -1 }
+
+fn reads_again(number: int) {}
 
 /// The handle that `number_of` has made, without the address.
-fn stream_of(number: int) -> TcpStream { return TcpStream(fd: number, peer_ip: str(""), peer_port: 0) }
+fn stream_of(number: int) -> TcpStream {
+    reads_again(number)
+    return TcpStream(fd: number, peer_ip: str(""), peer_port: 0)
+}
 
 /// A connected TCP stream. Closed automatically when it goes out of scope.
-/// Two tasks can share one connection via `clone_handle` (one reading and one writing).
+/// Two tasks can share one connection via `share` (one reading and one writing).
 pub struct TcpStream {
     fd: int
     /// The remote peer IP address (e.g. `"127.0.0.1"` or `"::1"`).
@@ -703,7 +717,7 @@ pub struct TcpStream {
     /// Returns another handle to the same TCP connection so one task can read while others write. Two that write at
     /// once wait for each other. Only one of them should read, because whoever reads first gets the next bytes.
     /// The connection stays open until the last handle is closed. `shutdown` ends it for all of them.
-    pub fn clone_handle(&self) -> TcpStream {
+    pub fn share(&self) -> TcpStream {
         return TcpStream(fd: -1, peer_ip: str(""), peer_port: 0)
     }
 
@@ -1142,6 +1156,15 @@ pub fn wait_all(timeout_ms: int) -> bool {
     return true
 }
 
+/// From now on, this task belongs to the visitors of a server, and so does every task that it starts, and every one that comes
+/// from those.
+fn serve_visitors() {}
+
+/// `wait_all` only for the tasks that belong to the visitors of a server.
+fn wait_for_visitors(timeout_ms: int) -> bool {
+    return true
+}
+
 /// Waits for all these tasks, and returns their results in the same order. If some of them fail, this still waits for
 /// all, and then fails with the first error in the list. If one had a panic, this is a panic too.
 pub fn wait_each[T](tasks: [Task[T]]) -> [T] {
@@ -1281,7 +1304,7 @@ pub struct Sender[T] {
 
     /// Returns another sender for the same channel, for another task. The receivers only get `none` when all
     /// senders are gone, so close the ones that you don't need any more.
-    pub fn clone_handle(&self) -> Sender[T] {
+    pub fn share(&self) -> Sender[T] {
         while true {}
     }
 
@@ -1322,7 +1345,7 @@ pub struct Receiver[T] {
     }
 
     /// Returns another receiver for the same channel, for another task.
-    pub fn clone_handle(&self) -> Receiver[T] {
+    pub fn share(&self) -> Receiver[T] {
         while true {}
     }
 
@@ -1336,7 +1359,7 @@ impl Debug for Receiver[T] {
 
 /// A task-aware mutex protecting an owned value of type `T`.
 ///
-/// Use `clone_handle` to share the mutex across tasks. When the last handle closes,
+/// Use `share` to share the mutex across tasks. When the last handle closes,
 /// the inner value is dropped and the mutex is freed.
 pub struct Mutex[T] {
     raw: usize
@@ -1391,7 +1414,7 @@ pub struct Mutex[T] {
     }
 
     /// Creates another handle referring to the same underlying mutex.
-    pub fn clone_handle(&self) -> Mutex[T] {
+    pub fn share(&self) -> Mutex[T] {
         while true {}
     }
 
@@ -1415,7 +1438,7 @@ pub struct Shared[T] {
     }
 
     /// Creates another handle referring to the same underlying shared value.
-    pub fn clone_handle(&self) -> Shared[T] {
+    pub fn share(&self) -> Shared[T] {
         while true {}
     }
 
@@ -1609,7 +1632,7 @@ pub struct TlsCert {
 }
 
 /// A set of trusted certificate authorities used by TLS clients to verify servers.
-/// Multiple tasks and connections can share one `Trust` via `clone_handle`.
+/// Multiple tasks and connections can share one `Trust` via `share`.
 /// Freed automatically when the last handle goes out of scope.
 pub struct Trust {
     raw: usize
@@ -1628,7 +1651,7 @@ pub struct Trust {
     }
 
     /// Returns another handle to the same trust store so multiple tasks can share it.
-    pub fn clone_handle(&self) -> Trust {
+    pub fn share(&self) -> Trust {
         return Trust(raw: 0)
     }
 
@@ -1671,7 +1694,7 @@ pub struct TlsServer {
     }
 
     /// Returns another handle to the same TLS server so multiple tasks can accept connections concurrently.
-    pub fn clone_handle(&self) -> TlsServer {
+    pub fn share(&self) -> TlsServer {
         return TlsServer(raw: 0)
     }
 
@@ -1685,7 +1708,7 @@ impl Debug for TlsServer {
 }
 
 /// An encrypted TLS 1.2 or 1.3 connection over TCP.
-/// Two tasks can share one connection via `clone_handle` (one reading and one writing).
+/// Two tasks can share one connection via `share` (one reading and one writing).
 /// When the last handle closes, a TLS `close_notify` alert is sent and the TCP connection is closed.
 pub struct TlsStream {
     raw: usize
@@ -1813,7 +1836,7 @@ pub struct TlsStream {
 
     /// Returns another handle to the same TLS connection so one task can read while another writes.
     /// The connection stays open until the last handle is closed. `shutdown` ends it for all of them.
-    pub fn clone_handle(&self) -> TlsStream {
+    pub fn share(&self) -> TlsStream {
         return TlsStream(raw: 0, peer_ip: str(""), peer_port: 0)
     }
 
