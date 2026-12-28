@@ -31,7 +31,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - Changed: `Response` and `ServerConfig` have a new field each. A program that writes `Response(status: ..)` with all fields has to use `Response.new(status)` and set the others after it, and one that writes `ServerConfig(..)` uses `ServerConfig.standard()`.
 - If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
 - **Shorter builds after a new function**: in a program with 60 functions or more, a new or renamed function only compiles the C files again that use it. Before, it was all of them: for the server of the playground 0.8 instead of 2.9 seconds.
-- **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 40% less, with a table of points that makes a program about 33 KB larger. Verifying takes about 12% less.
+- **`std/crypto` is faster**: SHA-512, and HMAC with it, take about a quarter less time. Signing with Ed25519 takes about 38% less, with a table of points that makes a program that signs about 33 KB larger. Verifying takes about 12% less.
 
 ## 0.4.1
 
