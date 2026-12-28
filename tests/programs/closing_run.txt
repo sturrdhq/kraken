@@ -742,9 +742,9 @@ fn main() {
 //> close 8
 //> close 4
 //> close 5
-//> close 3
 //> close 1
 //> close 2
+//> close 3
 
 === fn_value
 struct F {
