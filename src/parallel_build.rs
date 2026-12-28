@@ -898,7 +898,10 @@ fn compile_sharded_once(
             fs::write(&src_path, src)
                 .map_err(|e| not_written(&src_path, &e))?;
             let needs_header = want_pch && !is_separate(&label);
-            jobs.push(CompileJob { src_path, obj_path, needs_header, label, weight: src.len() });
+            // Per byte the helpers take 4 times as long as the other files (p1000: 68,000 instructions against 17,000),
+            // because clang puts the small functions of the header into them. Weighed by bytes, they started last.
+            let weight = if label == "helpers" { src.len() * 4 } else { src.len() };
+            jobs.push(CompileJob { src_path, obj_path, needs_header, label, weight });
         }
     }
     jobs.sort_by_key(|job| std::cmp::Reverse(job.weight));
