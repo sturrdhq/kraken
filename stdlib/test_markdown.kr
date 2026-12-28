@@ -99,6 +99,10 @@ fn main() {
         )
     }
 
+    print("- tabs and rules in lists that are inside each other")
+    print(render("- a\n\t- b\n\t\t- c\n\n\t\t\td\n  \t  e\n\n-\t\tf\n").html)
+    print(render("- - - a\n\n- * - -\n\n- - -\n").html)
+
     print("- no limit for bold text")
     let bold = render(f"{repeated("*", 1000)}a{repeated("*", 1000)}")
     print(how_many(&bold.html, "<strong>"), how_many(&bold.html, "</strong>"))
@@ -177,6 +181,54 @@ fn main() {
 //> - quotes and lists stop at 100 levels
 //> 100 0 0
 //> 0 100 100
+//> - tabs and rules in lists that are inside each other
+//> <ul>
+//> <li>
+//> <p>a</p>
+//> <ul>
+//> <li>b
+//> <ul>
+//> <li>
+//> <p>c</p>
+//> <p>d
+//> e</p>
+//> </li>
+//> </ul>
+//> </li>
+//> </ul>
+//> </li>
+//> <li>
+//> <pre><code>  f
+//> </code></pre>
+//> </li>
+//> </ul>
+//>
+//> <ul>
+//> <li>
+//> <ul>
+//> <li>
+//> <ul>
+//> <li>a</li>
+//> </ul>
+//> </li>
+//> </ul>
+//> </li>
+//> <li>
+//> <ul>
+//> <li>
+//> <ul>
+//> <li>
+//> <ul>
+//> <li></li>
+//> </ul>
+//> </li>
+//> </ul>
+//> </li>
+//> </ul>
+//> </li>
+//> </ul>
+//> <hr>
+//>
 //> - no limit for bold text
 //> 500 500
 //> - no limit for tables, but for empty cells

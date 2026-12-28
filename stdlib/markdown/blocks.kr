@@ -83,9 +83,12 @@ struct Reader {
     used: usize
     column: usize
     in_tab: bool
-    // Where the next character is that isn't a space, and how many columns away.
+    // Where the next character is that isn't a space, its column, and how many columns away it is.
     next: usize
+    next_column: usize
     indent: usize
+    // Up to here, the line can't be a rule. So a line such as `- - - a` is only read once for that.
+    no_rule: usize
 
     fn read(text: &str) -> Reader {
         let mut reader = Reader(
@@ -102,7 +105,9 @@ struct Reader {
             column: 0,
             in_tab: false,
             next: 0,
+            next_column: 0,
             indent: 0,
+            no_rule: 0,
         )
         reader.text.reserve(text.len())
         reader.blocks.reserve(8)
@@ -117,6 +122,8 @@ struct Reader {
         self.used = 0
         self.column = 0
         self.in_tab = false
+        self.next = 0
+        self.no_rule = 0
         self.here = 0
         let mut levels = 0
         while true {
@@ -167,7 +174,7 @@ struct Reader {
                 if is_blank {
                     // An item can start with one blank line, but not with two.
                     if self.blocks[i].last_kid == 0 { return Next.No }
-                    self.move_to_next()
+                    self.skip_spaces()
                     return Next.Yes
                 }
                 if self.indent < indent { return Next.No }
@@ -184,7 +191,7 @@ struct Reader {
                     return Next.Yes
                 }
                 if !is_blank { return Next.No }
-                self.move_to_next()
+                self.skip_spaces()
                 return Next.Yes
             }
             FencedCode(_) {
@@ -291,13 +298,16 @@ struct Reader {
     }
 
     /// Tells if the line has only three or more `*`, `-` or `_`.
-    fn is_rule(&self) -> bool {
+    fn is_rule(&mut self) -> bool {
         let mark = at(self.line, self.next)
-        if mark != '*' && mark != '-' && mark != '_' { return false }
+        if self.next < self.no_rule || (mark != '*' && mark != '-' && mark != '_') { return false }
         let mut found = 0
         let mut i = self.next
         while i < self.line.len() {
-            if at(self.line, i) != mark { return false }
+            if at(self.line, i) != mark {
+                self.no_rule = i
+                return false
+            }
             found += 1
             i = after_spaces(self.line, i + 1)
         }
@@ -331,7 +341,7 @@ struct Reader {
         }
 
         let mark_indent = self.indent
-        self.move_to_next()
+        self.skip_spaces()
         self.move_columns(size)
         self.find_next()
         // With more than 4 spaces, the item starts with indented code.
@@ -378,7 +388,7 @@ struct Reader {
 
     fn skip_quote_mark(&mut self) -> bool {
         if self.indent >= 4 || at(self.line, self.next) != '>' { return false }
-        self.move_to_next()
+        self.skip_spaces()
         self.move_columns(1)
         if at(self.line, self.used) == ' ' || at(self.line, self.used) == '\t' {
             self.move_columns(1)
@@ -409,20 +419,21 @@ struct Reader {
     }
 
     fn find_next(&mut self) {
-        let mut column = self.column
-        self.next = self.used
-        while true {
-            let c = at(self.line, self.next)
-            if c != ' ' && c != '\t' { break }
-            column += c == ' ' ? 1 : 4 - column % 4
-            self.next += 1
+        // The spaces in front of it are only read once, and not again in each block that the line is in. In deep lists,
+        // that took six times as long.
+        if self.used >= self.next {
+            let mut next = self.used
+            let mut column = self.column
+            while true {
+                let c = at(self.line, next)
+                if c != ' ' && c != '\t' { break }
+                column += c == ' ' ? 1 : 4 - column % 4
+                next += 1
+            }
+            self.next = next
+            self.next_column = column
         }
-        self.indent = column - self.column
-    }
-
-    fn move_to_next(&mut self) {
-        self.find_next()
-        self.skip_spaces()
+        self.indent = self.next_column - self.column
     }
 
     /// Moves to the character that `find_next` found.
