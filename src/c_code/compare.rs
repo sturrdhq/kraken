@@ -13,6 +13,7 @@ use std::process::Command;
 use super::callbacks::{self, Callback};
 use super::{Answered, Kept, Object, Problem, Settings, Temporary, flags, folder_with};
 use crate::ast::{ConstDecl, ExternDecl, FnDecl, Ident, Item, Param, StructDecl, TypeExpr, TypeKind, fmt_type};
+use crate::clang::stopped;
 use crate::codegen_c::c_fn_name;
 use crate::modules::{LoadedFile, Project};
 use crate::names::{c_name, without_modules};
@@ -777,6 +778,9 @@ impl CFile<'_> {
         let mut clang = Command::new("clang");
         clang.args(flags).args(["-fno-color-diagnostics", "-fsyntax-only"]).arg(&source.0);
         let output = clang.output().map_err(|err| clang_not_run(&err))?;
+        if let Some(why) = stopped("clang", &output) {
+            return Err(why);
+        }
         let errors = read_errors(&String::from_utf8_lossy(&output.stderr), &source, &lines);
         let type_in = |error: &CError| {
             let Some(Place::Function(i)) = error.place else {

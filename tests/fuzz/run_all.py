@@ -143,6 +143,9 @@ USUAL = {
     # In the long run, the compiler is too careful with some of the generated programs.
     "movedpointer": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 0.8),
     "leaveblock": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 1),
+    "hiddenpointer": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 1),
+    # The programs that are right without the mistakes.
+    "declfuzz": (SOME, 1, 0.1),
     "taskfuzz": (SOME, 30, 0.3),
     "heldfuzz": (SOME, 20, 0.5),
     # Most of its programs are wrong, and both compilers refuse them.
@@ -848,7 +851,17 @@ def main():
         ),
         (
             "leaveblock",
-            [py, os.path.join(FUZZ_DIR, "leaveblock.py"), kraken, os.path.join(tmp, "leave")] + ["--quick"] * args.quick,
+            [py, os.path.join(FUZZ_DIR, "leaveblock.py"), kraken, os.path.join(tmp, "leave")] + [f"--quick={seed}"] * args.quick,
+            lambda out: [],
+        ),
+        (
+            "hiddenpointer",
+            [py, os.path.join(FUZZ_DIR, "hiddenpointer.py"), kraken, os.path.join(tmp, "hidden")] + [f"--quick={seed}"] * args.quick,
+            lambda out: [],
+        ),
+        (
+            "declfuzz",
+            [py, os.path.join(FUZZ_DIR, "declfuzz.py"), kraken, os.path.join(tmp, "decl"), str(seed), str(cnt(400, 60))],
             lambda out: [],
         ),
         (
