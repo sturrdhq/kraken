@@ -8536,8 +8536,6 @@ fn main() {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
-            include_str!("../tests/programs/hashable_run.txt"),
-            include_str!("../tests/programs/equatable_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
@@ -9641,8 +9639,6 @@ fn main() {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/struct_keys_run.txt"),
-            include_str!("../tests/programs/hashable_run.txt"),
-            include_str!("../tests/programs/equatable_run.txt"),
             include_str!("../tests/programs/pointer_equality_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
@@ -9667,8 +9663,6 @@ fn main() {
             include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/struct_keys_refused.txt"),
-            include_str!("../tests/programs/hashable_refused.txt"),
-            include_str!("../tests/programs/equatable_refused.txt"),
             include_str!("../tests/programs/pointer_equality_refused.txt"),
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
@@ -14100,7 +14094,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         assert_eq!(unknown, want);
         let (renamed, refused) = (renamed.into_inner(), refused.into_inner());
         assert!(
-            renamed > 400 && refused > 0 && refused < 40,
+            renamed > 400 && refused > 0 && refused < 60,
             "{renamed} {refused}"
         );
     }

@@ -103,9 +103,13 @@ fn impl_to_write(registry: &TypeRegistry, ty: &Type, at: Span) -> Option<String>
     key_to_write(registry, ty).filter(|_| is_here)
 }
 
-/// The `key` of a struct for its field `id`, or for the first field that can be a key.
+/// The `key` of a struct for its field `id`, or for the first field that can be a key. None for a union of C, where nobody
+/// knows which field has a value.
 pub(super) fn key_to_write(registry: &TypeRegistry, ty: &Type) -> Option<String> {
     let Type::Struct(name) = ty else { return None };
+    if registry.is_c_union(name) {
+        return None;
+    }
     let fields = &registry.structs.get(name)?.fields;
     let is_key = |(_, ty, _): &&(String, Type, Span)| !ty.is_error() && registry.no_key(ty).is_none();
     let id = fields.iter().find(|(field, ..)| field == "id").filter(is_key);
