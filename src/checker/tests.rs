@@ -314,11 +314,11 @@ fn a_call_can_make_a_pointer_to_a_part() {
     }
 }
 
-/// A variable of a branch is gone when the branches are put together, and what the value points at stays locked.
+/// The variables of a block are gone when it ends, and what a pointer from there leads to stays locked.
 #[test]
-fn the_value_of_a_branch_forgets_its_variables() {
+fn pointers_that_leave_a_block_forget_its_variables() {
     let all = programs(include_str!("../../tests/programs/branch_values_refused.txt"));
-    assert!(all.len() > 6, "{}", all.len());
+    assert!(all.len() > 9, "{}", all.len());
     for (name, src, want) in all {
         assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
     }

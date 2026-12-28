@@ -1,4 +1,5 @@
-// The value of a branch goes through a variable that is gone after it, with a `&mut` in one branch and a `&` in the other.
+// A pointer goes through a variable of a block and leaves it: as the value of a branch, with a `&mut` in one and a `&` in the other, or in a variable
+// outside of it.
 
 === a `&mut` through a variable of the branch, or a `&`
 fn main() {
@@ -149,3 +150,93 @@ fn main() {
 }
 //> 6
 //> [[1, 7], [2, 3, 7]]
+
+=== the pointer leaves the block with `break` or `continue`
+struct Item { name: str, tags: [str] }
+
+struct Best { tags: &[str] }
+
+fn main() {
+    let mut items = [
+        Item(name: str("a"), tags: [str("x")]),
+        Item(name: str("b"), tags: [str("y"), str("z")]),
+    ]
+    let none_yet: [str] = []
+    let mut found: &[str] = &none_yet
+    let mut best = Best(tags: &none_yet)
+    let mut all: [&[str]] = []
+    for i in 0..2 {
+        if i == 1 {
+            let item = &mut items[i]
+            let tags = &mut item.tags
+            found = tags
+            break
+        }
+    }
+    print(found)
+    for i in 0..2 {
+        when i {
+            0 {
+                let item = &mut items[i]
+                let tags = &mut item.tags
+                found = tags
+                continue
+            }
+            _ { print("the other") }
+        }
+    }
+    print(found)
+    for i in 0..2 {
+        let next = i == 0 ? none : i else { continue }
+        if next == 1 {
+            let item = &mut items[next]
+            let tags = &mut item.tags
+            best.tags = tags
+            break
+        }
+    }
+    print(best.tags)
+    let mut i = 0
+    while true {
+        i += 1
+        if i == 2 {
+            let item = &mut items[i - 1]
+            let tags = &mut item.tags
+            all.push(tags)
+            break
+        }
+    }
+    print(all[0])
+    items[0].tags.push(str("w"))
+    print(items[0].tags)
+}
+//> ["y", "z"]
+//> the other
+//> ["x"]
+//> ["y", "z"]
+//> ["y", "z"]
+//> ["x", "w"]
+
+=== a plain block, and a pointer in a variable outside of it
+struct View { items: &[int] }
+
+fn main() {
+    let mut xs = [1]
+    let ys = [1, 2]
+    let mut r: &[int] = &ys
+    let mut view = View(items: &ys)
+    let mut all: [&[int]] = [&ys]
+    {
+        let q = &mut xs
+        let s = &mut *q
+        r = s
+        view.items = r
+        all.push(r)
+    }
+    let v = all.len() == 2 ? view.items : &ys
+    print(r, v, all[1])
+    xs.push(2)
+    print(xs)
+}
+//> [1] [1] [1]
+//> [1, 2]

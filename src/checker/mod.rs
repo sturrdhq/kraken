@@ -1204,6 +1204,7 @@ impl<'a> FnChecker<'a> {
     fn pop_scope(&mut self) {
         self.scopes.pop();
         let first = self.scope_starts.pop().unwrap_or(0);
+        leave_out_from(&mut self.vars, first);
         for v in self.vars.iter_mut().skip(first) {
             v.holds_borrows.clear();
             v.shadowed = true;
@@ -1313,7 +1314,35 @@ struct ErrMeta {
     borrows: Vec<BorrowEntry>,
 }
 
+/// Leaves only the first `len` of `vars`, a list of all variables or a copy of one, because the others are gone. No entry
+/// can name one of those any more: the next variables get the same ids. Whatever shortens such a list goes through here.
+fn cut_vars(vars: &mut Vec<VarInfo>, len: usize) {
+    vars.truncate(len);
+    leave_out_from(vars, len);
+}
+
+/// Leaves out what the variables hold of those from `first` on, which are gone. See `ExprInfo::leave_block`.
+fn leave_out_from(vars: &mut [VarInfo], first: VarId) {
+    for var in vars {
+        var.holds_borrows.retain(|b| b.target < first);
+        var.stored.keep_below(first);
+    }
+}
+
+/// Whether the variable of `b` is in `vars`, and not gone.
+fn is_there(vars: &[VarInfo], b: &BorrowEntry) -> bool {
+    vars.get(b.target).is_some_and(|var| !var.gone)
+}
+
+/// The same for everything that `vars` hold.
+fn all_are_there(vars: &[VarInfo]) -> bool {
+    let live = || vars.iter().filter(|var| !var.gone);
+    let stored = live().flat_map(|var| &var.stored.places).flat_map(|(_, entries)| entries);
+    live().flat_map(|var| &var.holds_borrows).chain(stored).all(|b| is_there(vars, b))
+}
+
 fn merge_into_var_state(dst: &mut [VarInfo], src: &[VarInfo]) {
+    debug_assert!(all_are_there(src), "a copy of the variables names one that isn't there any more");
     let n = dst.len().min(src.len());
     for i in 0..n {
         merge_moves(&mut dst[i], &src[i]);

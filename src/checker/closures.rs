@@ -426,7 +426,7 @@ impl<'a> FnChecker<'a> {
         let used = self.used_places(&mut closure);
         let Around { gives, leads_to, refilled, .. } = closure;
         self.leave_closure(outside);
-        ends.iter_mut().for_each(|state| state.truncate(first_var));
+        ends.iter_mut().for_each(|state| cut_vars(state, first_var));
         let mut ends = ends.into_iter();
         let Some(mut after) = ends.next() else {
             return (used, None);
@@ -551,7 +551,7 @@ impl<'a> FnChecker<'a> {
             }
             let mut next_entry = iter_entry.clone();
             for state in &mut states {
-                state.truncate(entry_len);
+                cut_vars(state, entry_len);
                 merge_into_var_state(&mut next_entry, state);
             }
             ends = states;
