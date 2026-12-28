@@ -945,8 +945,10 @@ fn compile_sharded_once(
 
     // Final link step: invoke clang once over all cached/compiled `.o` files.
     let mut link = clang();
-    let pieces: Vec<Pieces> =
-        shard_obj_paths.iter().zip(&shard_sources).filter_map(|(object, (_, c))| cached_pieces(object, c)).collect();
+    // If one of them can't be read, there is no list at all, because it would look complete.
+    let pieces: Option<Vec<Pieces>> =
+        shard_obj_paths.iter().zip(&shard_sources).map(|(object, (_, c))| cached_pieces(object, c)).collect();
+    let pieces = pieces.unwrap_or_default();
     let known = Known { callers: &sharded.callers, sources };
     let table = env::temp_dir().join(format!("kraken_calls_{}_{}", std::process::id(), BUILD_SEQ.fetch_add(1, Ordering::Relaxed)));
     let calls = Table::new(&pieces, known).link(&table, &mut link);
@@ -1089,10 +1091,13 @@ typedef unsigned __int128 kr_u128;
 #define KR_NEVER __builtin_unreachable()
 /* Behind an `if`, so that it stays a branch and becomes no conditional move. */
 #define KR_KEEP_BRANCH __asm__ volatile("")
+/* After a call, so that it doesn't become a jump. */
+#define KR_COMES_BACK __asm__ volatile("")
 #else
 #define KR_ALWAYS(c) ((void)0)
 #define KR_NEVER kr_fatal("unreachable")
 #define KR_KEEP_BRANCH ((void)0)
+#define KR_COMES_BACK ((void)0)
 #endif
 /* Fills `count` slots of a `Deque` that are empty with junk, so that reading one by mistake shows. Only without `-O`, or
  * with `-DKR_JUNK_IN_SLOTS` for tests. */

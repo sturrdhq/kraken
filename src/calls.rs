@@ -134,10 +134,15 @@ struct Piece {
 /// Many calls are of these, and a crash never comes out of them. If the stack ends there, the list has the name of the
 /// function without a place.
 fn is_harmless(callee: &str) -> bool {
+    // clang writes these calls itself.
+    const CLANG: [&str; 5] = ["__bzero", "__memcpy_chk", "_Unwind_Resume", "bzero", "memset_pattern16"];
     const MEMORY: [&str; 7] = ["free", "memchr", "memcmp", "memcpy", "memmove", "memset", "kr_rt_free"];
     const OUTPUT: [&str; 7] = ["fputc", "fputs", "fwrite", "printf", "putc", "putchar", "puts"];
-    MEMORY.contains(&callee) || OUTPUT.contains(&callee)
+    MEMORY.contains(&callee) || OUTPUT.contains(&callee) || CLANG.contains(&callee)
 }
+
+/// The first line of the text in the cache. An older Kraken wrote it without some calls, so that one isn't read.
+const FORMAT: &str = "calls 2\n";
 
 impl Pieces {
     /// `c` is the text that the object file was made from.
@@ -187,16 +192,9 @@ impl Pieces {
                 // places are in that function already.
                 let is_moved = piece.callee.is_some_and(|name| name.contains(".cold"));
                 let calls = if is_moved { Calls::new() } else { calls_of(piece, &mut out.names) };
-                // Without a piece, the list has the name of the function anyway.
-                let says_nothing = match calls[..] {
-                    [] => own.is_none(),
-                    [(name, 0)] => Some(out.names[name].as_str()) == own,
-                    _ => false,
-                };
                 let end = u32::try_from(piece.end).ok()?;
                 match pieces.last_mut() {
                     Some(last) if !function.is_exact && last.calls == calls => last.end = end,
-                    _ if function.is_exact && says_nothing => {}
                     _ => pieces.push(Piece { end, calls }),
                 }
             }
@@ -210,9 +208,20 @@ impl Pieces {
         Some(out)
     }
 
+    /// Whether two functions with the same name have the same calls at the same places. They can be in two files.
+    fn says_the_same(&self, function: usize, other: &Self, other_function: usize) -> bool {
+        let (a, b) = (&self.functions[function], &other.functions[other_function]);
+        let is_equal = |(a, b): (&Piece, &Piece)| {
+            let is_call = |(a, b): (&(usize, u32), &(usize, u32))| a.1 == b.1 && self.names[a.0] == other.names[b.0];
+            a.end == b.end && a.calls.len() == b.calls.len() && a.calls.iter().zip(&b.calls).all(is_call)
+        };
+        (a.size, a.is_exact, a.first_call, a.pieces.len()) == (b.size, b.is_exact, b.first_call, b.pieces.len())
+            && a.pieces.iter().zip(&b.pieces).all(is_equal)
+    }
+
     /// For the cache.
     pub fn to_text(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::from(FORMAT);
         for name in &self.names {
             out += &format!("n {name}\n");
         }
@@ -232,7 +241,7 @@ impl Pieces {
 
     pub fn from_text(text: &str) -> Option<Self> {
         let mut out = Self::default();
-        for line in text.strip_suffix("end\n")?.lines() {
+        for line in text.strip_prefix(FORMAT)?.strip_suffix("end\n")?.lines() {
             if let Some(name) = line.strip_prefix("n ") {
                 out.names.push(name.to_string());
             } else if let Some(function) = line.strip_prefix("f ") {
@@ -398,53 +407,99 @@ pub fn shown_name<'a>(name: &str, test_name: impl Fn(usize) -> Option<&'a str>) 
     out
 }
 
+/// Where a function is in the program.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum At {
+    /// The linker left it out.
+    Nowhere,
+    Address(u64),
+    /// Several functions have this name, and it isn't known which of them is here. The space up to the next one is known.
+    OneOfThem(u64, u64),
+}
+
+/// Where each function of each file is, in the finished program.
+///
+/// A function can be in several files, under the same name: `placement.rs` makes a `static` one for each of them. The
+/// linker puts the files one after the other in the order that it got them. So the first one belongs to the first file.
+fn places(objects: &[Pieces], binary: &Binary) -> Vec<Vec<At>> {
+    let addresses = binary.addresses();
+    let mut same_name: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
+    for (o, object) in objects.iter().enumerate() {
+        for (f, function) in object.functions.iter().enumerate() {
+            same_name.entry(&object.names[function.name]).or_default().push((o, f));
+        }
+    }
+    let mut out: Vec<Vec<At>> = objects.iter().map(|object| vec![At::Nowhere; object.functions.len()]).collect();
+    for (name, functions) in same_name {
+        let Some(found) = addresses.get(name) else { continue };
+        let size = |&(o, f): &(usize, usize)| u64::from(objects[o].functions[f].size);
+        // The linker fills up the space to the next function, but only a little.
+        let fits = |of, (_, room): &(u64, u64)| (size(of)..size(of) + 256).contains(room);
+        let is_only_one = functions.len() == 1 && found.len() == 1;
+        let is_in_order = found.len() == functions.len() && functions.iter().zip(found).all(|(of, at)| fits(of, at));
+        let are_equal = || functions[1..].iter().all(|(o, f)| objects[*o].says_the_same(*f, &objects[functions[0].0], functions[0].1));
+        let is_sure = is_only_one || is_in_order || (found.len() <= functions.len() && are_equal());
+        for ((o, f), (address, room)) in functions.iter().zip(found) {
+            out[*o][*f] = if is_sure { At::Address(*address) } else { At::OneOfThem(*address, *room) };
+        }
+    }
+    out
+}
+
 impl<'a> Table<'a> {
     pub fn new(objects: &'a [Pieces], known: Known<'a>) -> Self {
-        let mut bytes = Self::with(objects, known, |_| Some(0)).expect("no place is too far away");
+        let everywhere: Vec<_> = objects.iter().map(|object| vec![At::Address(0); object.functions.len()]).collect();
+        let mut bytes = Self::with(objects, known, &everywhere, 0).expect("no place is too far away");
         // Until `finish`, no function has a place.
         bytes[START.len()..HEAD].fill(0);
         Self { objects, known, bytes }
     }
 
-    /// The table with the functions that have a place, counted from the start of the table.
-    fn with(objects: &[Pieces], known: Known, place_of: impl Fn(&str) -> Option<i64>) -> Option<Vec<u8>> {
+    /// The table with the functions that are in the program. It starts at `table`.
+    fn with(objects: &[Pieces], known: Known, places: &[Vec<At>], table: u64) -> Option<Vec<u8>> {
         let Known { callers, sources } = known;
         let numbers: HashMap<&str, usize> = callers.iter().enumerate().map(|(i, caller)| (caller.c_name.as_str(), i)).collect();
-        let place_of = |object: &Pieces, function: &Function| {
-            let name = &object.names[function.name];
-            let is_used = kraken_function(name).is_none_or(|name| numbers.contains_key(name));
-            is_used.then(|| place_of(name)).flatten()
+        let is_used = |object: &Pieces, function: &Function| {
+            kraken_function(&object.names[function.name]).is_none_or(|name| numbers.contains_key(name))
         };
-        let count = |object: &Pieces| object.functions.iter().filter(|function| place_of(object, function).is_some()).count();
-        let count: usize = objects.iter().map(count).sum();
+        let in_program = |(object, places): (&'_ Pieces, &'_ Vec<At>)| -> Vec<(usize, At)> {
+            let functions = object.functions.iter().zip(places).enumerate();
+            let found = functions.filter(|(_, (function, at))| **at != At::Nowhere && is_used(object, function));
+            found.map(|(f, (_, at))| (f, *at)).collect()
+        };
+        let in_program: Vec<Vec<(usize, At)>> = objects.iter().zip(places).map(in_program).collect();
+        let count: usize = in_program.iter().map(Vec::len).sum();
         let mut out = START.to_vec();
         out.extend((count as u32).to_le_bytes());
         out.resize(HEAD + count * 8, 0);
         let mut writer = Writer { out, sources, files: HashMap::new(), names: HashMap::new(), calls: HashMap::new() };
         let mut functions = Vec::with_capacity(count);
-        for object in objects {
+        for (object, here) in objects.iter().zip(&in_program) {
             let known: Vec<Option<usize>> = object.names.iter().map(|name| numbers.get(name.as_str()).copied()).collect();
-            for function in &object.functions {
-                let Some(start) = place_of(object, function) else { continue };
+            for (f, at) in here {
+                let function = &object.functions[*f];
+                let (address, size, is_known) = match *at {
+                    At::Nowhere => continue,
+                    At::Address(address) => (address, u64::from(function.size), true),
+                    At::OneOfThem(address, room) => (address, room, false),
+                };
                 let own = kraken_function(&object.names[function.name]).and_then(|name| numbers.get(name));
                 let own = own.map_or(0, |i| writer.name(&callers[*i], *i));
                 let mut pieces = Vec::new();
-                for piece in &function.pieces {
+                for piece in function.pieces.iter().filter(|_| is_known) {
                     let calls = piece.calls.iter().filter_map(|(name, call)| match known[*name] {
                         Some(i) => Some((Some((&callers[i], i)), *call)),
                         None => object.names[*name].is_empty().then_some((None, 0)),
                     });
-                    let calls = writer.calls(&calls.collect::<Vec<_>>());
-                    if calls == 0 && function.is_exact && own == 0 {
-                        continue;
-                    }
-                    pieces.push((piece.end as usize / STEP, calls));
+                    pieces.push((piece.end as usize / STEP, writer.calls(&calls.collect::<Vec<_>>())));
                 }
                 let (at, out) = (writer.out.len(), &mut writer.out);
-                functions.push((i32::try_from(start).ok()?, at as u32));
-                put(out, (function.size as usize).div_ceil(STEP));
+                functions.push((i32::try_from(address.wrapping_sub(table) as i64).ok()?, at as u32));
+                put(out, usize::try_from(size).ok()?.div_ceil(STEP));
                 put(out, if own > 0 { at - own } else { 0 });
-                put(out, if function.is_exact { function.first_call as usize / STEP + 1 } else { 0 });
+                // If it isn't known which one it is, it has no calls here, and so each of them counts as unknown.
+                let first_call = if is_known { function.first_call as usize / STEP } else { 0 };
+                put(out, if function.is_exact || !is_known { first_call + 1 } else { 0 });
                 let (mut last_end, mut last_call) = (0, at);
                 for (end, calls) in pieces {
                     put(out, end - last_end);
@@ -493,8 +548,7 @@ impl<'a> Table<'a> {
     fn write_into(&self, program: &Path, section: &str, is_signed: bool) -> Option<()> {
         let binary = Binary::read(fs::read(program).ok()?)?;
         let (place, table) = binary.section(section)?;
-        let addresses = binary.addresses();
-        let mut new = Self::with(self.objects, self.known, |name| Some(addresses.get(name)?.wrapping_sub(table) as i64))?;
+        let mut new = Self::with(self.objects, self.known, &places(self.objects, &binary), table)?;
         let mut data = binary.into_data();
         if new.len() > place.len() || !data.get(place.clone())?.starts_with(START) {
             return None;
@@ -618,8 +672,12 @@ int helper(int x) { return kr_fn_first(x) + 1; }
 
         /// Compiles `CODE` for Linux or macOS, as in a release build.
         fn compile(&self, system: &str) -> PathBuf {
-            let (source, object) = (self.0.join("code.c"), self.0.join("code.o"));
-            fs::write(&source, CODE).unwrap();
+            self.compile_text(system, "code", CODE)
+        }
+
+        fn compile_text(&self, system: &str, name: &str, code: &str) -> PathBuf {
+            let (source, object) = (self.0.join(format!("{name}.c")), self.0.join(format!("{name}.o")));
+            fs::write(&source, code).unwrap();
             let mut clang = Command::new("clang");
             clang.arg(format!("--target={system}")).args(["-O3", "-c"]).args(DESCRIBE).arg(&source).arg("-o").arg(&object);
             let out = clang.output().unwrap();
@@ -688,7 +746,10 @@ int helper(int x) { return kr_fn_first(x) + 1; }
                 "n a\nf 0 9 1\nend\n", "n a\nf 0 9 1 0\n4 1:0\nend\n"]
             {
                 assert_eq!(Pieces::from_text(wrong), None, "{wrong}");
+                assert_eq!(Pieces::from_text(&format!("{FORMAT}{wrong}")), None, "{wrong}");
             }
+            // As Kraken 0.5.1 wrote it, where some calls are missing.
+            assert_eq!(Pieces::from_text(text.strip_prefix(FORMAT).unwrap()), None);
         }
     }
 
@@ -744,28 +805,87 @@ int helper(int x) { return kr_fn_first(x) + 1; }
         }
     }
 
-    /// The object file with the table is written by hand. This links it as on Linux, with the linker that comes with
-    /// Rust, and reads the list from the finished program. The program is for the kind of processor of this computer.
-    #[test]
-    fn a_program_for_linux_has_the_table() {
+    /// Linux on the kind of processor of this computer.
+    const LINUX_HERE: &str = if cfg!(target_arch = "aarch64") { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" };
+
+    /// The linker that comes with Rust, for a program for Linux.
+    fn linker() -> Option<Command> {
         let root = Command::new("rustc").args(["--print", "sysroot"]).output().unwrap().stdout;
         let root = PathBuf::from(String::from_utf8(root).unwrap().trim()).join("lib/rustlib");
         let tools = fs::read_dir(&root).unwrap().map(|folder| folder.unwrap().path().join("bin/rust-lld"));
         let Some(linker) = tools.into_iter().find(|file| file.is_file()) else {
-            return eprintln!("skipped, because this Rust has no rust-lld");
+            eprintln!("skipped, because this Rust has no rust-lld");
+            return None;
         };
+        let mut link = Command::new(linker);
+        link.args(["-flavor", "gnu", "--gc-sections"]);
+        // As the runtime does it. Without these, the linker leaves the table out.
+        link.args(["-u", "kr_calls_start", "-u", "kr_calls_end"]);
+        Some(link)
+    }
+
+    /// A function can be in several files with the same name, and then each of them has its own calls.
+    #[test]
+    fn functions_with_the_same_name_keep_their_own_calls() {
+        let code = |own: &str, more: &str| {
+            format!(
+                "extern int kr_ask(int);
+__attribute__((noinline)) static int kr_fn_second(int x) {{ {more}return /*@1*/kr_ask(x) * 3; }}
+int kr_fn_{own}(int x) {{ return kr_fn_second(x + 1) + 1; }}
+"
+            )
+        };
+        let Some(mut link) = linker() else { return };
+        let folder = Folder::new("same_name");
+        let codes = [code("first", ""), code("by_value", &"x = x * 7 + kr_ask(x); ".repeat(90))];
+        let objects = [folder.compile_text(LINUX_HERE, "one", &codes[0]), folder.compile_text(LINUX_HERE, "two", &codes[1])];
+        let asks = folder.compile_text(LINUX_HERE, "asks", "int kr_ask(int x) { return x; }");
+        let (callers, sources) = (callers(), [(SourceFile::new("a.kr", SOURCE), 0)]);
+        let known = Known { callers: &callers, sources: &sources };
+        let read = |i: usize| Pieces::read(&objects[i], &codes[i]).unwrap();
+        let (pieces, wrong) = ([read(0), read(1)], [read(1), read(0)]);
+        let (file, program) = (folder.0.join("table.o"), folder.0.join("program"));
+        fs::write(&file, elf_with(&Table::new(&pieces, known).bytes)).unwrap();
+        link.args(["-e", "kr_fn_first", "-u", "kr_fn_by_value"]).args(&objects).arg(&asks).arg(&file).arg("-o").arg(&program);
+        let out = link.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        let binary = Binary::read(fs::read(&program).unwrap()).unwrap();
+        let found = binary.addresses()["kr_fn_second"].clone();
+        assert_eq!(found.len(), 2, "{found:?}");
+        // After the call with the mark, which is 6 bytes long. The others have none.
+        let col = |i: usize| codes[i].lines().nth(1).unwrap().find("/*@1*/").unwrap() as u32 + 7;
+        let end = |i: usize| {
+            let object = Binary::read(fs::read(&objects[i]).unwrap()).unwrap();
+            let functions = object.functions().unwrap();
+            let second = functions.iter().find(|function| function.name == "kr_fn_second").unwrap();
+            second.pieces.iter().find(|piece| piece.places[0].col == col(i)).unwrap().end
+        };
+        let lists = |pieces: &[Pieces]| {
+            Table::new(pieces, known).write_into(&program, SECTION_ON_LINUX, false).unwrap();
+            let (place, start) = binary.section(SECTION_ON_LINUX).unwrap();
+            let bytes = fs::read(&program).unwrap();
+            [0, 1].map(|i| list(&bytes[place.clone()], start, found[i].0 + end(i)))
+        };
+        assert_eq!(lists(&pieces), [["second a.kr:2:15"], ["second a.kr:2:15"]]);
+        // Their sizes don't fit, so it isn't known which one is which.
+        assert_eq!(lists(&wrong), [const { Vec::<String>::new() }; 2]);
+    }
+
+    /// The object file with the table is written by hand. This links it as on Linux, and reads the list from the finished
+    /// program.
+    #[test]
+    fn a_program_for_linux_has_the_table() {
+        let Some(mut link) = linker() else { return };
         let folder = Folder::new("linux");
-        let object = folder.compile(if cfg!(target_arch = "aarch64") { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" });
+        let object = folder.compile(LINUX_HERE);
         let (callers, sources) = (callers(), [(SourceFile::new("a.kr", SOURCE), 0)]);
         let known = Known { callers: &callers, sources: &sources };
         let pieces = [Pieces::read(&object, CODE).unwrap()];
         let table = Table::new(&pieces, known);
         let (file, program) = (folder.0.join("table.o"), folder.0.join("program"));
         fs::write(&file, elf_with(&table.bytes)).unwrap();
-        let mut link = Command::new(linker);
-        link.args(["-flavor", "gnu", "--gc-sections", "-e", "helper", "--defsym=kr_ask=kr_fn_ask"]);
-        // As the runtime does it. Without these, the linker leaves the table out.
-        link.args(["-u", "kr_calls_start", "-u", "kr_calls_end", "-u", "kr_fn_by_value"]);
+        link.args(["-e", "helper", "--defsym=kr_ask=kr_fn_ask", "-u", "kr_fn_by_value"]);
         let out = link.arg(&object).arg(&file).arg("-o").arg(&program).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
@@ -773,8 +893,9 @@ int helper(int x) { return kr_fn_first(x) + 1; }
         let binary = Binary::read(fs::read(&program).unwrap()).unwrap();
         let (place, start) = binary.section(SECTION_ON_LINUX).unwrap();
         let addresses = binary.addresses();
-        assert_eq!(addresses["kr_calls_start"], start);
-        assert_eq!(addresses["kr_calls_end"], start + place.len() as u64);
+        let address = |name: &str| addresses[name][0].0;
+        assert_eq!(address("kr_calls_start"), start);
+        assert_eq!(address("kr_calls_end"), start + place.len() as u64);
         // Where the calls end in the object file. The linker moves only whole functions.
         let object = Binary::read(fs::read(&object).unwrap()).unwrap();
         let functions = object.functions().unwrap();
@@ -786,7 +907,7 @@ int helper(int x) { return kr_fn_first(x) + 1; }
             let col = CODE.lines().nth(line as usize - 1).unwrap().find("/*@1*/").unwrap() as u32 + 7;
             let is_call = |piece: &&crate::objects::Piece| piece.places.last().is_some_and(|p| (p.line, p.col) == (line, col));
             let piece = function.pieces.iter().find(is_call).unwrap();
-            addresses[name] + piece.end
+            address(name) + piece.end
         };
         let list = |name: &str| list(&bytes[place.clone()], start, after(name));
         assert_eq!(list("kr_fn_first"), ["third a.kr:1:14", "second a.kr:2:15", "first a.kr:3:14"]);

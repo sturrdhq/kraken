@@ -702,6 +702,8 @@ struct OfFunction<'a> {
     has_struct: bool,
     /// The calls whose result a function gives back as it is, see `handed_on_at`.
     handed_on: HashSet<(BlockId, usize)>,
+    /// The calls that must not become a jump, if others in this function can, see `is_part_of_param`.
+    comes_back: HashSet<(BlockId, usize)>,
     /// The locals of this function that are declared where they get their value.
     declared_later: HashSet<LocalId>,
     /// The arguments that a function of the program gets itself, and not a copy, see `joined`.
@@ -2610,15 +2612,16 @@ impl<'a> CGenerator<'a> {
     }
 
     /// For the function that makes more room in a `Deque`, which is needed so rarely. With its code inside, `push_back` is so
-    /// large that clang makes a call out of it, and that takes more time than adding a value. Also for the function that makes
-    /// the text of an error for a `try`: without it, every `try` would have a copy.
+    /// large that clang makes a call out of it, and that takes more time than adding a value. The same goes for the way to
+    /// the next node of a `BTreeMap`, which would be a part of `next`. Also for the function that makes the text of an error
+    /// for a `try`: without it, every `try` would have a copy.
     fn never_inline(&self, name: &str) -> &'static str {
         // Without this, it would depend on the cuts between the parts whether each point of the curve gets a copy of it.
         if self.sharded && name == "std/crypto::fe_times" {
             return "KR_NOINLINE ";
         }
         match self.registry.written_from.get(name).map(String::as_str) {
-            Some("std/collections::double") => "KR_NOINLINE KR_COLD ",
+            Some("std/collections::double" | "std/collections::next_above") => "KR_NOINLINE KR_COLD ",
             Some(TEXT_OF) => "KR_NOINLINE ",
             _ => "",
         }
@@ -2628,6 +2631,14 @@ impl<'a> CGenerator<'a> {
     /// did that must not be gone.
     fn keeps_caller(&self, f: &IrFunction) -> &'static str {
         if f.starts_task() || crate::crashes::is_in_c(self.registry, &f.name) { "KR_KEEPS_CALLER " } else { "" }
+    }
+
+    /// Writes the function in `btree.kr` that says if a key is a text. Kraken has no way to ask that about a `K`.
+    fn emit_is_text(&mut self, f: &IrFunction) {
+        let (key, _, ty) = &f.params[0];
+        // In several lines, or the other parts of a large program would get no copy of it.
+        let is_text = ty.behind_pointers().is_text();
+        writeln!(self.out, "{} {{\n    (void)v{key};\n    return {is_text};\n}}\n", self.fn_sig_string(f)).unwrap();
     }
 
     /// Writes one of the functions in `deque.kr` that use the field of a slot, if this slot is only a `T` in C.
@@ -8358,8 +8369,16 @@ impl<'a> CGenerator<'a> {
         let kept = self.declare_kept(&cname);
         self.func.has_struct = !guards.in_struct.is_empty();
         self.func.handed_on = f.blocks.iter().filter_map(|bb| self.handed_on_at(bb)).collect();
-        let stays_in_list = !self.func.handed_on.is_empty() || self.gives_a_part_on(f);
-        let all_calls = if stays_in_list { "KR_NO_JUMPS " } else { "" };
+        let gives_whole = self.func.given_for_good.iter().any(|(_, _, arg)| is_param(f, *arg));
+        let parts = self.func.given_for_good.iter().filter(|(_, _, arg)| self.is_part_of_param(f, *arg));
+        self.func.comes_back = parts.map(|&(block, at, _)| (block, at)).collect();
+        // A call with a whole argument can become a jump, as with a small one, and a function that calls itself 50 million
+        // times needs that. Then only the others come back.
+        let makes_no_jump = !self.func.handed_on.is_empty() || (!gives_whole && !self.func.comes_back.is_empty());
+        if makes_no_jump {
+            self.func.comes_back.clear();
+        }
+        let all_calls = if makes_no_jump { "KR_NO_JUMPS " } else { "" };
         let outside = f.captured();
 
         let use_noalias_worker = !fn_hoists.is_empty();
@@ -8795,6 +8814,9 @@ impl<'a> CGenerator<'a> {
             } else {
                 self.emit_inst(f, inst);
             }
+            if self.func.comes_back.contains(&(bb.id, idx)) {
+                self.out.push_str("    KR_COMES_BACK;\n");
+            }
             update_const_ints_for_inst(inst, &self.func.addr_taken, &mut self.func.const_ints);
             if block_end == Some(idx) {
                 self.out.push_str("    }\n");
@@ -8832,18 +8854,12 @@ impl<'a> CGenerator<'a> {
         (is_plain && is_last).then_some((bb.id, at))
     }
 
-    /// Whether the function takes a value out of a large argument of its own and gives it on to another function, as in
-    /// `let found = user else { .. }` and then `return show(found)`. The other one gets the address of a part of what this
-    /// one has got, so clang could jump there, and this function would be missing in the message of a crash.
-    ///
-    /// Not if it also gives a whole argument on. Such a call can become a jump, as with a small argument, and a function
-    /// that calls itself 50 million times needs that. Without it there is no way back here that takes no stack: whoever
-    /// calls this function with something larger than it got itself has to make that first.
-    fn gives_a_part_on(&self, f: &IrFunction) -> bool {
-        let is_own = |id: LocalId| f.params.iter().any(|(param, _, _)| *param == id);
-        let whole = |id| std::iter::successors(Some(id), |part| self.func.inside.get(part).copied()).last().unwrap_or(id);
-        let given: Vec<LocalId> = self.func.given_for_good.iter().map(|&(_, _, arg)| arg).collect();
-        given.iter().any(|&arg| !is_own(arg) && is_own(whole(arg))) && !given.iter().any(|&arg| is_own(arg))
+    /// Whether a value that the function gives on is a part of a large argument of its own, as in
+    /// `let found = user else { .. }` and then `return show(found)`. The other function gets the address of a part of what
+    /// this one has got, so clang could jump there, and this function would be missing in the message of a crash.
+    fn is_part_of_param(&self, f: &IrFunction, arg: LocalId) -> bool {
+        let whole = std::iter::successors(Some(arg), |part| self.func.inside.get(part).copied()).last();
+        whole.is_some_and(|whole| whole != arg && is_param(f, whole))
     }
 
     /// If a block ends by failing: where the result is made, and the result in one piece. With a local for it, clang would
@@ -11579,7 +11595,11 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     /// task, the result goes into a block that the task and whoever waits for it share.
     fn emit_start(&mut self, f: &IrFunction, start: &IrStart) {
         let cname = c_fn_name(&f.name);
-        let kr_spawn = if start.way == IrWay::Thread { "kr_spawn_os" } else { "kr_spawn" };
+        let (kr_spawn, and_join) = match (start.way == IrWay::Thread, f.return_type == Type::Void) {
+            (true, _) => ("kr_spawn_os", ""),
+            (false, true) => ("kr_spawn", ""),
+            (false, false) => ("kr_spawn_join", ", &a.join->join.state"),
+        };
         let mut fields: Vec<String> =
             f.params.iter().enumerate().map(|(i, (_, _, ty))| format!("{} a{i};", self.c_type(ty))).collect();
         let call = self.call_in_start(f, "a.");
@@ -11623,7 +11643,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
 {runs}}}
 {sig} {{
     _KrStart_{cname} a = {{ {} }};
-    {kr_spawn}(_kr_run_{cname}, &a, sizeof(a));
+    {kr_spawn}(_kr_run_{cname}, &a, sizeof(a){and_join});
 {gives}}}\n",
             fields.join(" "),
             values.join(", "),
@@ -11851,6 +11871,10 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             writeln!(self.out, "{} {{ {call}({}); }}\n", self.fn_sig_string(f), values.join(", ")).unwrap();
             return true;
         }
+        if template == "std/collections::is_text" {
+            self.emit_is_text(f);
+            return true;
+        }
         if let Some(name) = template.strip_prefix("std/collections::") {
             let name = name.to_string();
             return self.emit_slot_fn(f, &name);
@@ -11947,7 +11971,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         if matches!(template, "std/sync::spawn" | "std/sync::spawn_os") {
             let elem_ty = self.sync_owner_elem_type(f, true).expect("the result of a task");
             let (cname, m) = (c_fn_name(&f.name), self.mangle(&elem_ty));
-            let kr_spawn = if template == "std/sync::spawn" { "kr_spawn" } else { "kr_spawn_os" };
+            let (kr_spawn, and_join) =
+                if template == "std/sync::spawn" { ("kr_spawn_join", ", &a.join->join.state") } else { ("kr_spawn_os", "") };
             let fn_ct = self.c_type(&f.params[0].2);
             let result = if elem_ty == Type::Void { "" } else { "a.join->result = " };
             let call = self.call_of_value(&f.params[0].2, "a.fn", &[], result);
@@ -11972,7 +11997,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
 }}
 {} {{
     _KrSpawnArgs_{cname} a = {{ (KrTaskOf_{m}*)kr_join_new(sizeof(KrTaskOf_{m})), v{} }};
-    {kr_spawn}(_kr_spawn_tramp_{cname}, &a, sizeof(a));
+    {kr_spawn}(_kr_spawn_tramp_{cname}, &a, sizeof(a){and_join});
     return ({ret_ct}){{ .f_raw = (size_t)(uintptr_t)a.join }};
 }}\n",
                 drop_result.unwrap_or_default(),
@@ -17092,6 +17117,10 @@ fn collect_fn_addr_taken(f: &IrFunction, targeted_bbs: &HashSet<BlockId>) -> Has
     addr_taken
 }
 
+fn is_param(f: &IrFunction, id: LocalId) -> bool {
+    f.params.iter().any(|(param, _, _)| *param == id)
+}
+
 fn update_const_ints_for_inst(
     inst: &IrInst,
     addr_taken: &HashSet<LocalId>,
@@ -18264,20 +18293,26 @@ fn main() {
     }
 
     /// Only a function that gives a part of its large argument on has to stay in the list of calls. The others can become a
-    /// loop, as those with a small argument.
+    /// loop, as those with a small argument. If it does both, only the call with the part comes back.
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn a_function_that_gives_a_part_of_its_argument_on_makes_no_jump() {
         let start = "struct User { id: int, name: str, tags: [str] }\n\
                      fn make(n: int) -> User { return User(id: n, name: f\"{n}\", tags: []) }\n\
                      fn age(user: User, n: int) -> int { return user.id + n }\n";
-        let makes_none = |f: &str| {
+        let c_of = |f: &str| {
             let src = format!("{start}{f}\nfn main() {{}}\n");
             let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
             let registry = checker::check(&program).unwrap_or_else(|e| panic!("{f}: {e:?}"));
             let c = emit_c(&ir::lower(&program, &registry), &registry);
             let at = c.rfind(" kr_fn_f(").expect("the function");
-            c[..at].rsplit('\n').next().is_some_and(|line| line.starts_with("KR_NO_JUMPS "))
+            let start = c[..at].rfind('\n').map_or(0, |end| end + 1);
+            c[start..].split("\n}\n").next().unwrap_or("").to_string()
+        };
+        let comes_back = |f: &str| c_of(f).matches("KR_COMES_BACK").count();
+        let makes_none = |f: &str| {
+            assert_eq!(comes_back(f), 0, "{f}");
+            c_of(f).starts_with("KR_NO_JUMPS ")
         };
         assert!(makes_none("fn f(o: User?) -> int { let user = o else { return 0 }; return age(user, 1) }"));
         assert!(!makes_none("fn f(user: User) -> int { return age(user, 1) }"));
@@ -18285,7 +18320,11 @@ fn main() {
         assert!(!makes_none("fn f(n: int) -> int { let user = make(n); return age(user, 1) }"));
         // It gives all of it on as well.
         let both = "fn f(o: User?, n: int) -> int { if n > 0 { return f(o, n - 1) }; let user = o else { return 0 }; return age(user, 1) }";
-        assert!(!makes_none(both));
+        let c = c_of(both);
+        let lines: Vec<&str> = c.lines().collect();
+        let after = |call: &str| lines[lines.iter().position(|line| line.contains(call)).expect(call) + 1];
+        assert!(!c.starts_with("KR_NO_JUMPS ") && comes_back(both) == 1, "{c}");
+        assert!(after("*/kr_fn_age(").contains("KR_COMES_BACK") && !after("*/kr_fn_f(").contains("KR_COMES_BACK"), "{c}");
     }
 
     #[test]

@@ -761,7 +761,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Set.remove`](std-collections.md#setremove) | `std/collections` · Removes a value. |
 | [`Set.same_as`](std-collections.md#setsame_as) | `std/collections` · The same as `==`. |
 | [`Set.union`](std-collections.md#setunion) | `std/collections` · The values that are in either set. |
-| [`set_task_limit`](std-sync.md#set_task_limit) | `std/sync` · Sets the maximum number of concurrently live M:N tasks (`limit >= 1`). |
+| [`set_task_limit`](std-sync.md#set_task_limit) | `std/sync` · Sets how many tasks can be open at the same time, at least 1. |
 | [`Sha256`](std-hash.md#sha256-1) | `std/hash` · Works out the SHA-256 hash of bytes that come in pieces, such as a long file. |
 | [`sha256`](std-hash.md#sha256) | `std/hash` · Returns the SHA-256 hash of the bytes. |
 | [`Sha256.finish`](std-hash.md#sha256finish) | `std/hash` · Returns the hash of all bytes until now. |
