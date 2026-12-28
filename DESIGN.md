@@ -1976,6 +1976,8 @@ A program with TLS has about 3.4 MB on Linux with x86-64, and one in Rust with r
 
 Kraken has no variables outside of functions. But calls with `std/http` use a connection again that an earlier call has opened, also if another part of the program made that call. So the compiler writes one function of the library itself, `the_pool` in `stdlib/http/pool.kr`: it makes the list of connections with the first call, and gives a handle of the same one each time. No program can reach it, and nothing else in the library works like that.
 
+A connection that waits is also an open file for the system. So at most a quarter of the files that the system allows wait there, and never more than 1,000. Otherwise a program that calls many servers one after another could have none left for anything else.
+
 ### A program for one processor (`--cpu`)
 
 `kraken build` makes a program that runs on every processor of its kind, so it can't use what only newer ones have. `kraken build --cpu=native` makes one for the processor in this computer, and `--cpu=<name>` for another, such as `x86-64-v3` or `znver4`. The names are those of clang, and `clang --print-supported-cpus` lists them. It is the same as `-C target-cpu` in Rust.

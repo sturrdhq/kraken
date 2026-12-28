@@ -1,9 +1,11 @@
 // Which connection a call gets. The server answers with the number of the connection and of the call on it, and the path
 // says what it does wrong. This tests the library in the compiler: only there, connections are kept.
+import "std/exec"
 import "std/fs"
 import "std/http"
 import { Answer, Call } from "std/http"
 import "std/net"
+import "std/os"
 import "std/sync"
 import { Mutex } from "std/sync"
 import { TlsCert, TlsServer, TlsStream, Trust } from "std/tls"
@@ -164,6 +166,10 @@ fn serve(accepted: Accepted, number: int, server: Server) {
                 "/old-that-stays" { f"HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\n{body}" }
                 "/one-second" { f"{OK}\r\nKeep-Alive: timeout=1\r\n{body}" }
                 "/two-seconds" { f"{OK}\r\nKeep-Alive: timeout=2\r\n{body}" }
+                "/no-seconds" { f"{OK}\r\nKeep-Alive: timeout=0\r\n{body}" }
+                // Too large for an `int` as milliseconds.
+                "/before-now" { f"{OK}\r\nKeep-Alive: timeout=-9223372036854775807\r\n{body}" }
+                "/for-ever" { f"{OK}\r\nKeep-Alive: timeout=9223372036854775807\r\n{body}" }
                 "/twenty-seconds" { f"{OK}\r\nKeep-Alive: timeout=20, max=9\r\n{body}" }
                 "/login" { f"HTTP/1.1 401 No\r\nWWW-Authenticate: Negotiate\r\n{body}" }
                 "/not-found" { f"HTTP/1.1 404 Not Found\r\n{body}" }
@@ -243,12 +249,15 @@ fn three(what: &str) fails str {
 }
 
 fn which_ones_stay() fails str {
-    for what in ["ok", "chunks", "not-found", "nothing", "old-that-stays", "twenty-seconds"] {
+    for what in [
+        "ok", "chunks", "not-found", "nothing", "old-that-stays", "twenty-seconds", "for-ever",
+    ] {
         try three(what)
     }
     print("These don't:")
     for what in [
-        "says-close", "closes", "old", "one-second", "login", "more", "chunks-and-length",
+        "says-close", "closes", "old", "one-second", "no-seconds", "before-now", "login", "more",
+        "chunks-and-length",
     ] {
         try three(what)
     }
@@ -393,6 +402,23 @@ fn how_many() fails str {
     }
 }
 
+/// The system allows this one only 128 open files, and each connection needs two here. So 32 of them are kept.
+fn with_few_files() fails str {
+    let server = try Server.start(false)
+    for count in [40, 40] {
+        server.arrived.set(0)
+        let highest = try at_once(count, &server.address(&f"together/{count}"))
+        print(f"{count} at once, up to number {highest}")
+    }
+}
+
+fn starts_again() fails str {
+    let args = os.args()
+    let command = "ulimit -n 128 && exec \"$0\" few"
+    let out = try exec.run("/bin/sh", &["-c", command, &args[0]], 60000)
+    print(f"with few files: {out.code}\n{out.stdout}{out.stderr}".trim())
+}
+
 /// This has to be the first part, because old ones are only closed when the one that has waited longest is old.
 fn after_a_while() fails str {
     let server = try Server.start(false)
@@ -438,6 +464,13 @@ fn after_the_stop() fails str {
 }
 
 fn main() {
+    if os.args().len() > 1 {
+        with_few_files() else err {
+            print("failed:", err)
+            return
+        }
+        return
+    }
     for part in [
         after_a_while,
         which_ones_stay,
@@ -446,6 +479,7 @@ fn main() {
         in_pieces,
         for_whom,
         how_many,
+        starts_again,
         behind_others,
         after_the_stop,
     ] {
@@ -479,6 +513,9 @@ fn main() {
 //> twenty-seconds: 200 `connection 1, call 1`
 //>   again: 200 `connection 1, call 2`
 //>   and /ok: 200 `connection 1, call 3`
+//> for-ever: 200 `connection 1, call 1`
+//>   again: 200 `connection 1, call 2`
+//>   and /ok: 200 `connection 1, call 3`
 //> These don't:
 //> says-close: 200 `connection 1, call 1`
 //>   again: 200 `connection 2, call 1`
@@ -490,6 +527,12 @@ fn main() {
 //>   again: 200 `connection 2, call 1`
 //>   and /ok: 200 `connection 3, call 1`
 //> one-second: 200 `connection 1, call 1`
+//>   again: 200 `connection 2, call 1`
+//>   and /ok: 200 `connection 3, call 1`
+//> no-seconds: 200 `connection 1, call 1`
+//>   again: 200 `connection 2, call 1`
+//>   and /ok: 200 `connection 3, call 1`
+//> before-now: 200 `connection 1, call 1`
 //>   again: 200 `connection 2, call 1`
 //>   and /ok: 200 `connection 3, call 1`
 //> login: 401 `connection 1, call 1`
@@ -553,6 +596,9 @@ fn main() {
 //> 5 at once, up to number 5
 //> 105 at once, up to number 105
 //> 105 at once, up to number 105
+//> with few files: 0
+//> 40 at once, up to number 40
+//> 40 at once, up to number 48
 //> behind others: 200 `connection 1, call 1`
 //> too old there: 200 `connection 2, call 1`
 //> a rest: 200 `connection 1, call 1`

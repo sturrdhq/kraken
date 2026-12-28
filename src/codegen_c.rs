@@ -10918,6 +10918,10 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             let name = name.to_string();
             return self.emit_slot_fn(f, &name);
         }
+        if template == "std/http::most_files" {
+            writeln!(self.out, "{} {{ return kr_sys_most_files(); }}\n", self.fn_sig_string(f)).unwrap();
+            return true;
+        }
         if template == "std/http::the_pool" {
             // Kraken has no variables outside of functions, and this is the only thing that the library needs one for.
             let ty = &f.params[0].2;
