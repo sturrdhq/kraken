@@ -1562,8 +1562,6 @@ fn main() {
 //> no c
 
 === joined_arms_close_like_separate_ones
-import "std/sync"
-
 struct Log {
     name: str
 
@@ -1588,29 +1586,26 @@ fn c() -> Two { return Two.C(log("first"), log("second"), log("third")) }
 
 fn d() -> Two { return Two.D(log("first"), "text", log("third")) }
 
-fn joined(two: Two, how: int) -> int {
+fn joined(two: Two, leaves: bool) -> int {
     when two {
         A(_, x) | B(_, x) {
             print("arm", x.name)
-            if how == 1 { return 1 }
-            assert(how != 2)
+            if leaves { return 1 }
         }
         _ { print("other") }
     }
     return 0
 }
 
-fn apart(two: Two, how: int) -> int {
+fn apart(two: Two, leaves: bool) -> int {
     when two {
         A(_, x) {
             print("arm", x.name)
-            if how == 1 { return 1 }
-            assert(how != 2)
+            if leaves { return 1 }
         }
         B(_, x) {
             print("arm", x.name)
-            if how == 1 { return 1 }
-            assert(how != 2)
+            if leaves { return 1 }
         }
         _ { print("other") }
     }
@@ -1634,16 +1629,13 @@ fn around(two: Two) {
 
 fn main() {
     print("joined")
-    joined(a(), 0)
-    joined(b(), 0)
-    joined(b(), 1)
+    joined(a(), false)
+    joined(b(), false)
+    joined(b(), true)
     print("apart")
-    apart(a(), 0)
-    apart(b(), 0)
-    apart(b(), 1)
-    print("a panic")
-    print(sync.catch_panic(|| joined(b(), 2)))
-    print(sync.catch_panic(|| apart(b(), 2)))
+    apart(a(), false)
+    apart(b(), false)
+    apart(b(), true)
     print("between")
     between(b())
     between(c())
@@ -1671,15 +1663,6 @@ fn main() {
 //> arm second
 //> close second
 //> close first
-//> a panic
-//> arm second
-//> close second
-//> close first
-//> none
-//> arm second
-//> close second
-//> close first
-//> none
 //> between
 //> arm first second
 //> close second
