@@ -36,6 +36,7 @@ Each arm is a pattern and a block. Only one arm runs, and there is no `break`.
 | `1`, `"yes"`, `'a'`, `true` | A value that is equal |
 | `LEFT`, `keys.LEFT` | The value of a [constant](#constants) |
 | `1 \| 2 \| 3` | One of several |
+| `'a'..='z'`, `200..300` | A range of whole numbers or letters. `..=` has its end in it, and `..` hasn't |
 | `none` | An [optional](ref-optionals.md) without a value |
 | `_` | Everything else. Put it last, because nothing after it can run |
 
@@ -52,6 +53,32 @@ for n in [0, 2, 9] {
 //> few
 //> many
 ```
+
+Ranges and single values can stand in one arm:
+
+```kraken
+fn kind(b: u8) -> &str {
+    return when b {
+        '0'..='9' { "digit" }
+        'a'..='z' | 'A'..='Z' { "letter" }
+        ' ' | '\n' { "space" }
+        128..=255 { "part of a longer character" }
+        _ { "sign" }
+    }
+}
+
+fn main() {
+    for b in "a1 é+".bytes() { print(kind(b)) }
+}
+//> letter
+//> digit
+//> space
+//> part of a longer character
+//> part of a longer character
+//> sign
+```
+
+If two ranges overlap, the first arm that fits is used. An arm that can never run is an error. Between two letters, only `..=` is allowed, because `'a'..'z'` would leave out the `z`.
 
 Text works in the same way, also a `str` in a variable or a list. `when` only reads it, so there is no `&` to write, and you can use the text afterwards:
 
@@ -136,7 +163,7 @@ error: cannot find constant `LEFTT`
 
 ## Nothing can be missing
 
-The arms have to cover every case. For an enum, that is every variant. For numbers and text, there has to be a `_`. So when you add a variant, the compiler shows every `when` that has to change.
+The arms have to cover every case. For an enum, that is every variant. For numbers and text, there has to be a `_`, unless the ranges have every value of the type, such as `0..=127` and `128..=255` for a `u8`. So when you add a variant, the compiler shows every `when` that has to change.
 
 ```kraken error
 fn main() {

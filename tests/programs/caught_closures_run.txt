@@ -394,3 +394,38 @@ fn main() {
 //> close second
 //> close first
 //> false
+
+=== an end with 128 bits that is too large
+import "std/sync"
+
+fn count(n: usize?) -> int { return n.is_none() ? -1 : 1 }
+
+fn main() {
+    let xs = [10, 20, 30, 40]
+    let text = "abcd"
+    // Without their upper half, these are 2.
+    let above: u128 = 18446744073709551618
+    let below: i128 = -18446744073709551614
+    let most: u128 = 340282366920938463463374607431768211455
+    for end in [above, most, 18446744073709551615, 18446744073709551614] {
+        print(
+            count(sync.catch_panic(|| xs[0..=end].len())),
+            count(sync.catch_panic(|| text[..=end].len())),
+            count(sync.catch_panic(|| xs[0..end].len())),
+        )
+    }
+    for end in [below, -1] {
+        print(
+            count(sync.catch_panic(|| xs[0..=end].len())),
+            count(sync.catch_panic(|| text[..=end].len())),
+        )
+    }
+    print(count(sync.catch_panic(|| xs[0..=3u128].len())))
+}
+//> -1 -1 -1
+//> -1 -1 -1
+//> -1 -1 -1
+//> -1 -1 -1
+//> -1 -1
+//> -1 -1
+//> 1

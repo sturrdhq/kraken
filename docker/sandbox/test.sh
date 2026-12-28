@@ -351,8 +351,9 @@ fn lists(path: &str) fails str { let _ = try fs.list_dir(path) }
 fn links(path: &str) fails str { try fs.symlink("/etc/passwd", path) }
 fn opens_up(path: &str) fails str { try fs.chmod(path, 0o777u32) }
 fn deletes(path: &str) fails str { try fs.remove(path) }
-// SQLite opens files with its own C code. A file that is no database is an error too, so this one is empty.
-fn queries(path: &str) fails str { try (try Db.open(path)).exec("CREATE TABLE mine (a INTEGER)") }
+// SQLite opens files with its own C code. A file that is no database is an error too, so this one is empty. It is only
+// read, because nobody but root could write there, and then this would say nothing about the sandbox.
+fn queries(path: &str) fails str { try (try Db.open_readonly(path)).exec("SELECT count(*) FROM sqlite_schema") }
 fn attaches(path: &str) fails str {
     let db = try Db.open(":memory:")
     try db.exec(&f"ATTACH '{path}' AS other; CREATE TABLE other.mine (a INTEGER)")

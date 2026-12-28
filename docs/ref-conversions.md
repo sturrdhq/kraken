@@ -35,7 +35,7 @@ error: cannot apply `+` to `u8` and `int`
 | float | integer | Without the part after the point. A number that is too large gives the largest one, and `nan` gives `0` |
 | `f64` | `f32` | The nearest one |
 | `char` | integer | The number of the character: `'a' as u32` is `97` |
-| `u8` | `char` | The character with that number |
+| `u8` | `char` | The character with that number. The other way round, a letter in quotes [fits a `u8`](ref-bool-and-char.md#a-letter-as-a-byte) without `as` |
 | `bool` | integer | `1` or `0` |
 
 ```kraken body
@@ -56,7 +56,7 @@ print('a' as u32, 97u8 as char, true as int)
 | Text to a number | [`parse_int`](ref-text.md#parse_int), [`parse_float`](ref-text.md#parse_float) |
 | A number to text | [`f"{n}"`](ref-formatted-text.md) |
 | A `u32` to a `char` | [`char.from`](ref-bool-and-char.md#charfrom) |
-| Bytes to text | [`str.from_utf8`](ref-text.md#strfrom_utf8). It copies them, or takes over a list that you own |
+| Bytes to text | [`data.text()`](ref-bytes.md#text-1) looks at them without a copy. [`str.from_utf8`](ref-text.md#strfrom_utf8) copies them, or takes over a list that you own |
 | Text to bytes | [`bytes`](ref-text.md#bytes) |
 | `&str` to `str` | [`str(text)`](ref-built-in-functions.md#str) or `text.copy()`. [Where a `str` is needed](ref-text.md#where-a-str-is-needed), nothing |
 
