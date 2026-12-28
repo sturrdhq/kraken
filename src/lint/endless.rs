@@ -190,7 +190,7 @@ mod tests {
             "let next = @deep(n - 1); if next == 0 { return 0 }; return next",
             "print(n); return @deep(n)",
             "if n == 0 { return @deep(1) } else { return deep(2) }",
-            "if n == 0 { return @deep(1) } else if n == 1 { return deep(3) }; return deep(2)",
+            "if n == 0 { return deep(1) } else if n == 1 { return deep(3) }; return @deep(2)",
             "when n { 0 { return @deep(1) } _ { return deep(2) } }",
             "return n == 0 ? @deep(1) : deep(2)",
             "for i in 0..n { print(i) }; return @deep(n)",
@@ -233,8 +233,8 @@ mod tests {
         check("struct Bag { items: [int]\n fn len(&self) -> usize { return self.@len() } }\nfn main() { print(Bag(items: [1]).len()) }\n");
         check("struct Bag { items: [int]\n fn len(&self) -> usize { return self.items.len() } }\nfn main() { print(Bag(items: [1]).len()) }\n");
         // The `len` of another type.
-        check("struct Bag { items: [int]\n fn len(&self) -> usize { return self.items.len() } }\nstruct Box { bag: Bag\n fn len(&self) -> usize { return self.bag.len() } }\n\
-               fn main() { print(Box(bag: Bag(items: [1])).len()) }\n");
+        check("struct Bag { items: [int]\n fn len(&self) -> usize { return self.items.len() } }\nstruct Shelf { bag: Bag\n fn len(&self) -> usize { return self.bag.len() } }\n\
+               fn main() { print(Shelf(bag: Bag(items: [1])).len()) }\n");
         check("trait Show { fn show(&self) -> int }\nstruct A { n: int }\nimpl Show for A { fn show(&self) -> int { return self.@show() } }\nfn main() { print(A(n: 1).show()) }\n");
         // This goes to the method of another type, as soon as there is one.
         check("trait Show { fn show(&self) -> int\n fn twice(&self) -> int { return self.show() + self.show() } }\nstruct A { n: int }\n\
