@@ -1716,11 +1716,19 @@ static void ends_at_once(void* args) {
     atomic_fetch_add(&news_begun, 1);
 }
 
+/* Of all threads together. */
+static int64_t processor_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
 /* These pairs always have a task that is ready, and never end on their own. New ones begin all the same, also
- * if none of them ends. Returns how many us that took for each. When the pairs have ended and nothing is left to
- * do, five more begin, one after the other. `waits` is how often the worker thought that it was too early for
- * one of those. How long they take says little: on a busy computer, a thread that has worked hard can wait for
- * more than 10 ms until it runs again. */
+ * if none of them ends. Returns how many us each worker has worked for each new one. The pairs keep all workers
+ * busy, so that is also how long it took, but only if no other program needs the processors. When the pairs have
+ * ended and nothing is left to do, five more begin, one after the other. `waits` is how often the worker thought
+ * that it was too early for one of those. How long they take says little: on a busy computer, a thread that has
+ * worked hard can wait for more than 10 ms until it runs again. */
 static int crowd_with_hogs(int n, int* waits) {
     enum { HOGS = 32 };
     KrChannel* c[HOGS][2];
@@ -1730,9 +1738,10 @@ static int crowd_with_hogs(int n, int* waits) {
     for (int i = 0; i < HOGS; i++) starts_pair(c[i], 0);
     kr_time_sleep_ms(2);
     int64_t start = kr_time_timer_ns();
+    int64_t processor = processor_ns();
     for (int i = 0; i < n; i++) kr_spawn(begins_and_waits, NULL, 0);
     while (atomic_load(&news_begun) < n && kr_time_timer_ns() - start < 20000000000) kr_time_sleep_ms(1);
-    int64_t took = kr_time_timer_ns() - start;
+    int64_t worked = (processor_ns() - processor) / (int64_t)atomic_load(&kr_tasks.allowed);
     CHECK(atomic_load(&news_begun) == n, "new tasks begin although others are always ready");
     atomic_store(&hogs_stop, true);
     while (atomic_load(&begun_now) > 0) kr_time_sleep_ms(1);
@@ -1747,7 +1756,7 @@ static int crowd_with_hogs(int n, int* waits) {
     CHECK(kr_tasks_wait(60000), "all of them end");
     for (int i = 0; i < HOGS * 2; i++) channel_free(c[i / 2][i % 2]);
     channel_free(news_wait);
-    return (int)(took / n / 1000);
+    return (int)(worked / n / 1000);
 }
 
 static void uses_quick_lock(void* args) {
@@ -1775,12 +1784,6 @@ typedef struct Took {
     int us;
     int processor_us; /* of all threads together */
 } Took;
-
-static int64_t processor_ns(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
-    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
-}
 
 /* The time until `n` new tasks have begun of which none can end. */
 static Took crowd_that_stays(int n) {
