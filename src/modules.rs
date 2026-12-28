@@ -16,7 +16,7 @@ use crate::names::Named;
 use crate::libraries::{self, Library, Words};
 use crate::manifest::Manifest;
 use crate::reach::{self, Part};
-use crate::{checker, lexer, manifest, names, parser, stdlib};
+use crate::{checker, lexer, manifest, names, parser, slips, stdlib};
 use crate::span::{Diagnostic, LabelStyle, SourceFile, Span};
 use crate::token::TokenKind;
 use crate::types::TypeRegistry;
@@ -478,6 +478,17 @@ impl Loader<'_> {
         let modules = self.project.files.iter().map(|file| file.module);
         let all = modules.zip(&mut errors).flat_map(|(module, errors)| errors.iter_mut().map(move |error| (module, error)));
         self.project.say_written_for(all);
+        let sources: Vec<_> = self.project.files.iter().map(|file| (&file.source, file.start)).collect();
+        for (file, errors) in self.project.files.iter().zip(&mut errors) {
+            // Nobody can change a line in a library.
+            let is_library = file.path.starts_with("<std>") || self.project.modules[file.module].library.is_some();
+            for error in errors {
+                if is_library {
+                    error.change.clear();
+                }
+                diagnostics::show_change(error, &sources);
+            }
+        }
         self.project.files.iter_mut().zip(errors).for_each(|(file, errors)| file.errors = errors);
         self.project
     }
@@ -612,7 +623,8 @@ impl Loader<'_> {
         for error in errors.iter_mut().chain(of_new_text) {
             error.each_place(|span| *span = span.moved(start));
         }
-        let (program, wrong) = parser::parse_with_recovery(&tokens);
+        let (program, mut wrong) = parser::parse_with_recovery(&tokens);
+        slips::explain(&tokens, &mut wrong);
         let errors = lexer::to_show(errors, &wrong, &repair);
         LoadedFile {
             source: SourceFile::new(path.to_string_lossy(), text),
@@ -1356,7 +1368,11 @@ fn std_root_error(path: &Ident) -> Diagnostic {
 }
 
 fn unknown_module(path: &Ident) -> Diagnostic {
-    Diagnostic::error(format!("cannot find module \"{}\"", path.name), path.span).with_code("unknown-module")
+    let found = Diagnostic::error(format!("cannot find module \"{}\"", path.name), path.span).with_code("unknown-module");
+    if !stdlib::has_module(&path.name) {
+        return found;
+    }
+    found.with_help("the libraries that come with Kraken start with `std/`").with_change(path.span, format!("\"std/{}\"", path.name))
 }
 
 fn unknown_std_error(sub: &str, path: &Ident) -> Diagnostic {

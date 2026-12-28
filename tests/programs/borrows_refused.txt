@@ -6045,7 +6045,7 @@ fn main() {
     w.items = []
     print(t)
 }
-//> cannot assign through a read-only `&` borrow
+//> cannot change what `w` points at, because `w` is a `&`
 
 === implicit__else_optional_ref
 struct L0 { items: [str] }

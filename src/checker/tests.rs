@@ -847,7 +847,7 @@ fn main() {{ let a = {}{middle}{} }}",
         )
     };
     check_ok(&nest("id(B(v: ", "1", "))"));
-    check_err(&nest("L.Cons(id(", "L.Nil", "))"), "cannot infer type parameter `T` for `L`");
+    check_err(&nest("L.Cons(id(", "L.Nil", "))"), "nothing says what `T` is in this call of `L`");
 }
 
 /// With a limit that is far too low, a program either gets the same result as without it, or the error
@@ -1287,7 +1287,7 @@ fn rejects_invalid_top_level_decls_void_mapkey_and_main_sig() {
     check_err("fn main() fails int { fail 1 }", "`main` can only fail with `str`, found `i64`");
     check_err(
         "struct A { x: int }\nstruct A {}\nfn f() { let a = A(1) }\n",
-        "duplicate type `A`",
+        "there are two types called `A`",
     );
     check_err(
         "struct A { x: int }\nfn A() -> int { return 1 }\n",
@@ -1421,7 +1421,7 @@ fn bad(p: &Node) {
     *q = 10
 }
 "#,
-        "through a read-only `&` borrow",
+        "cannot use `&mut` on what `p` points at, because `p` is a `&`",
         );
         check_err(
             r#"
@@ -1430,7 +1430,7 @@ fn bad(p: &&mut Node) {
 p.value = 10
 }
 "#,
-        "through a read-only `&` borrow",
+        "cannot change what `p` points at, because `p` is a `&`",
         );
     }
 
@@ -1630,7 +1630,7 @@ fn bad() {
     fn rejects_missing_return_else_without_a_value_and_bad_break() {
         check_err(
             "fn bad(flag: bool) -> int {\n  if flag { return 1 }\n}\n",
-        "does not return a value on every path",
+        "can finish without returning a value",
     );
     check_err(
         "fn bad(x: int?) {\n  let y = x else { print(1) }\n  print(y)\n}\n",
@@ -3746,10 +3746,56 @@ fn suggestions_can_be_compiled() {
     }
 }
 
+/// Mistakes of people who come from another language. Each program is repaired by copying the lines that the messages show,
+/// until it compiles.
+#[test]
+fn slips_lead_to_a_program() {
+    let all = programs(include_str!("../../tests/programs/slips.txt"));
+    assert!(all.len() > 8);
+    for (name, src, want) in all {
+        let (mut src, mut said) = (src, Vec::new());
+        loop {
+            let project = project_in(&format!("--- main.kr\n{src}"));
+            let mut errors: Vec<Diagnostic> = project.errors().cloned().collect();
+            if errors.is_empty() {
+                let (program, registry, found) = project.check();
+                if found.is_empty() {
+                    crate::codegen_c::tests::must_compile(&program, &registry);
+                    break;
+                }
+                errors = found;
+            }
+            said.extend(errors.iter().map(|error| project.render(error)));
+            let copied = with_shown_lines(&src, &errors);
+            assert!(copied != src, "{name}: nothing to copy\n{}", said.join("\n\n"));
+            src = copied;
+        }
+        let said = said.join("\n\n").replace("/no-such-folder/", "");
+        let said: Vec<&str> = said.lines().map(str::trim_end).collect();
+        assert_eq!(said.join("\n"), want, "{name}");
+    }
+}
+
+/// The program after somebody copied each line that a message shows over the line that it marks.
+fn with_shown_lines(src: &str, errors: &[Diagnostic]) -> String {
+    let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
+    for error in errors {
+        let help = error.help.as_deref().unwrap_or_default();
+        let shown: Vec<&str> = help.lines().filter_map(|line| line.strip_prefix("    ")).collect();
+        let line = &mut lines[src[..error.span.start].matches('\n').count()];
+        if let [new] = shown[..] {
+            *line = format!("{}{}", " ".repeat(line.len() - line.trim_start().len()), new.trim());
+        }
+    }
+    lines.join("\n")
+}
+
 /// The program after all changes that the messages suggest.
 fn with_changes(src: &str, errors: &[Diagnostic]) -> String {
     let mut changes: Vec<(Span, String)> = errors.iter().flat_map(|error| error.change.clone()).collect();
     changes.sort_by_key(|(span, _)| std::cmp::Reverse((span.start, span.end)));
+    // Two mistakes can have one repair, such as one `mut`.
+    changes.dedup();
     changes.into_iter().fold(src.to_string(), |mut out, (span, text)| {
         out.replace_range(span.start..span.end, &text);
         out

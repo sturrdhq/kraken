@@ -356,7 +356,7 @@ fn list_contains_rejects_invalid_uses() {
          }\n",
     );
     assert!(
-        err.contains("expects 1 positional argument"),
+        err.contains("takes 1 argument, found 0"),
         "unexpected error:\n{err}"
     );
 

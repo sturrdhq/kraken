@@ -80,7 +80,7 @@ fn main() {
     })
 }
 //> `text` was already moved
-//> borrow it with `&text`, or copy it with `text.copy()`
+//> write `&text` there if it only has to be read, or give a copy away:
 
 === gives_borrow
 import "std/sync"
@@ -156,7 +156,7 @@ fn main() {
     let t = sync.spawn(|| { list.push(2); list })
     print(t.wait())
 }
-//> cannot call `.push()` on `list` because it is not mutable
+//> cannot change `list` with `.push()`, because `list` was made without `mut`
 
 === params
 import "std/sync"
@@ -186,7 +186,7 @@ fn main() {
     sync.spawn(|| save())
 }
 //> unhandled error from `save`
-//> handle the error with `else err { ... }`, or write `else _ {}` if it doesn't matter
+//> say what happens if it fails:
 
 === part_changed
 import "std/sync"
@@ -288,7 +288,7 @@ fn main() {
     sync.spawn(|| { s = str("b") })
 }
 //> `s` was already moved
-//> borrow it with `&s`, or copy it with `s.copy()`
+//> write `&s` there if it only has to be read, or give a copy away:
 
 === part_gone
 import "std/sync"
@@ -1034,4 +1034,4 @@ fn main() {
     })
 }
 //> `key` may have already been moved
-//> borrow it with `&key`, or copy it with `key.copy()`
+//> write `&key` there if it only has to be read, or give a copy away:

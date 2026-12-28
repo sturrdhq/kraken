@@ -2162,6 +2162,13 @@ pub fn files(module: &str) -> impl Iterator<Item = (&'static str, &'static str)>
         .map(|&(_, file, src)| (file, src))
 }
 
+/// The bundled modules with a function `name` that others can call as `module.name(...)`.
+pub fn modules_with(name: &str) -> Vec<&'static str> {
+    let starts = [format!("pub fn {name}("), format!("pub fn {name}[")];
+    let has_it = |source: &str| source.lines().any(|line| starts.iter().any(|start| line.starts_with(start)));
+    module_names().into_iter().filter(|module| files(module).any(|(_, source)| has_it(source))).collect()
+}
+
 /// A file that is only part of a module in a program that also uses another module: `(module, file, other module)`.
 ///
 /// It says how the types of the one work with the other. No program has to load a module that it doesn't use for that.

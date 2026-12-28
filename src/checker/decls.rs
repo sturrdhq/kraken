@@ -6,6 +6,7 @@ use super::limits::{EarlyDefault, EarlyType};
 use super::own_names::{KnownVersion, LedTo, OwnName};
 use super::traits::Traits;
 use super::*;
+use crate::slips;
 use crate::types::{SigPlaces, TASK, version_name};
 use std::collections::VecDeque;
 
@@ -143,7 +144,7 @@ impl<'p> ProgramChecker<'p> {
         let mut seen_tests: HashSet<&str> = HashSet::new();
         for item in &program.items {
             if let Item::Test(t) = item && !seen_tests.insert(t.name.name.as_str()) {
-                self.error(format!("duplicate test \"{}\"", t.name.name), t.name.span);
+                self.error(format!("there are two tests called \"{}\"", t.name.name), t.name.span);
             }
         }
 
@@ -252,7 +253,7 @@ impl<'p> ProgramChecker<'p> {
     /// Notes where a type is declared. Reports it if there already is one with that name.
     fn is_first_type(&mut self, Ident { name, span }: &Ident) -> bool {
         if let Some(first) = self.registry.type_places.get(name) {
-            let found = duplicate(format!("duplicate type `{name}`"), *span, *first);
+            let found = duplicate(format!("there are two types called `{name}`"), *span, *first);
             self.report(found);
             return false;
         }
@@ -323,7 +324,7 @@ impl<'p> ProgramChecker<'p> {
         let mut fields = Vec::new();
         for (i, f) in s.fields.iter().enumerate() {
             if let Some(first) = s.fields[..i].iter().find(|other| other.name.name == f.name.name) {
-                let message = format!("duplicate field `{}` in `{}`", f.name.name, s.name.name);
+                let message = format!("`{}` has two fields called `{}`", s.name.name, f.name.name);
                 let found = duplicate(message, f.name.span, first.name.span);
                 self.report(found);
             }
@@ -343,7 +344,7 @@ impl<'p> ProgramChecker<'p> {
         let mut variants = Vec::new();
         for (i, v) in e.variants.iter().enumerate() {
             if let Some(first) = e.variants[..i].iter().find(|other| other.name.name == v.name.name) {
-                let message = format!("duplicate variant `{}` in `{}`", v.name.name, e.name.name);
+                let message = format!("`{}` has two variants called `{}`", e.name.name, v.name.name);
                 let found = duplicate(message, v.name.span, first.name.span);
                 self.report(found);
             }
@@ -353,7 +354,7 @@ impl<'p> ProgramChecker<'p> {
                 if let Some(n) = &vf.name
                     && let Some(first) = earlier.find(|other| other.name == n.name)
                 {
-                    let message = format!("duplicate field `{}` in `{}.{}`", n.name, e.name.name, v.name.name);
+                    let message = format!("`{}.{}` has two fields called `{}`", e.name.name, v.name.name, n.name);
                     let found = duplicate(message, n.span, first.span);
                     self.report(found);
                 }
@@ -418,7 +419,7 @@ impl<'p> ProgramChecker<'p> {
             }
         }
         if let Some(first) = seen_fns.get(&key) {
-            let found = duplicate(format!("duplicate function `{key}`"), f.name.span, *first);
+            let found = duplicate(format!("there are two functions called `{key}`"), f.name.span, *first);
             self.report(found);
             return;
         }
@@ -459,7 +460,7 @@ impl<'p> ProgramChecker<'p> {
         let mut params = Vec::new();
         for (i, p) in f.params.iter().enumerate() {
             if let Some(first) = f.params[..i].iter().find(|other| other.name.name == p.name.name) {
-                let message = format!("duplicate parameter `{}` in `{key}`", p.name.name);
+                let message = format!("`{key}` has two parameters called `{}`", p.name.name);
                 let found = duplicate(message, p.name.span, first.name.span);
                 self.report(found);
             }
@@ -853,7 +854,7 @@ impl<'r> FromCheck<'r> {
         let names: Vec<&Ident> = f.params.iter().filter_map(|p| p.name.as_ref()).collect();
         for (i, name) in names.iter().enumerate() {
             if let Some(first) = names[..i].iter().find(|n| n.name == name.name) {
-                let message = format!("duplicate parameter `{}` in a function type", name.name);
+                let message = format!("this function type has two parameters called `{}`", name.name);
                 self.report(duplicate(message, name.span, first.span).with_code("duplicate"));
             }
         }
@@ -1153,6 +1154,9 @@ fn unknown_type(registry: &TypeRegistry, name: &str, span: Span) -> Diagnostic {
         return traits::no_self_here(span);
     }
     let found = Diagnostic::error(format!("cannot find type `{name}`"), span).with_code("unknown-type");
+    if let Some(here) = slips::type_name(short(name)) {
+        return found.with_help(format!("this type is called `{here}`")).with_change(span, here);
+    }
     let built_in = BUILTIN_TYPES.iter().map(|name| (*name, Span::default()));
     let declared = registry.type_places.iter().map(|(name, span)| (name.as_str(), *span));
     or_in_docs(or_similar(found, name, built_in.chain(in_module_of(name, declared)), "defined here"), name)

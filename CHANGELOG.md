@@ -10,6 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **Clearer messages**: if a type can't be the key of a map, the message says why, and what to write instead: `[str: int]` with `f"{point}"`, or the `id` of a struct. For a `*` or a `&` that is too much, and for a `*` that is missing, it shows your line without the mistake. A mistake with a type from the library, such as `Set[User]`, shows your own line first.
 - **Messages say `int` and `float`** where the program does. Before, they said `i64` and `f64` in every program.
+- **Messages that say why, and show the line to write**: for a variable without `mut`, a type that doesn't fit, a `return` that is missing, a value that moved, a call that can fail and a value that can be `none`, the message has a reason and your own line with the change made. Words and signs from other languages are known too, such as `var x = 5`, `x++`, `elif`, `for (let i = 0; i < 3; i++)`, `len(xs)` and `text.toUpperCase()`: the message says what they are called in Kraken.
 - **Markdown pages are made two to nine times as fast**, and `escape_html` is two to fifty times as fast. Pages inside a template and a manual with `std/docs` gain from it too. The results are the same.
 - **`std/csv` is faster with long values and many quotes**: it looks at 16 bytes at once for the next special one.
 ### Repaired

@@ -1,0 +1,460 @@
+// Written by hand, the expected lines by the compiler. See `slips_lead_to_a_program` in src/checker/tests.rs.
+
+=== signs from other languages
+fn main() {
+    let x = 5
+    if x > 3 and not (x == 9) { print(1) }
+    let y = 2 ** 3
+    print(x === 5, y)
+}
+//> error: there is no `and` in Kraken
+//>  --> main.kr:3:14
+//>   |
+//> 3 |     if x > 3 and not (x == 9) { print(1) }
+//>   |              ^^^
+//>   = help: `and` is written `&&`, `or` is `||`, and `not` is `!`:
+//>               if x > 3 && !(x == 9) { print(1) }
+//>
+//> error: there is no `===` in Kraken
+//>  --> main.kr:5:13
+//>   |
+//> 5 |     print(x === 5, y)
+//>   |             ^^^
+//>   = help: a comparison is written `==`:
+//>               print(x == 5, y)
+//>
+//> error: there is no `**` in Kraken
+//>  --> main.kr:4:13
+//>   |
+//> 4 |     let y = 2 ** 3
+//>   |             ^^^^^^
+//>   = help: write `2 * 2 * 2`:
+//>               let y = 2 * 2 * 2
+
+=== a variable from another language
+fn main() {
+    int a = 1
+    var b = 2
+    c := 3
+    const d = 4
+    print(a, b, c, d)
+}
+//> error: a variable can't start with its type
+//>  --> main.kr:2:5
+//>   |
+//> 2 |     int a = 1
+//>   |     ^^^
+//>   = help: a variable is made with `let`, or with `let mut` if it changes later:
+//>               let a = 1
+//>
+//> error: there is no `var` in Kraken
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     var b = 2
+//>   |     ^^^
+//>   = help: a variable is made with `let`, or with `let mut` if it changes later:
+//>               let b = 2
+//>
+//> error: there is no `:=` in Kraken
+//>  --> main.kr:4:7
+//>   |
+//> 4 |     c := 3
+//>   |       ^^
+//>   = help: a new variable is made with `let`:
+//>               let c = 3
+//>
+//> error: a `const` can't stand inside of a function
+//>  --> main.kr:5:5
+//>   |
+//> 5 |     const d = 4
+//>   |     ^^^^^
+//>   = help: in a function, it is a `let`:
+//>               let d = 4
+
+=== values and types from another language
+fn half(n: integer) -> float {
+    println(n)
+    return n as double / 2.0
+}
+
+fn twice(name: string) -> str { return name + name }
+
+fn main() {
+    let none_here: int? = null
+    let yes = True
+    print(half(3), twice("a"), yes, none_here)
+}
+//> error: cannot find type `integer`
+//>  --> main.kr:1:12
+//>   |
+//> 1 | fn half(n: integer) -> float {
+//>   |            ^^^^^^^
+//>   = help: this type is called `int`:
+//>               fn half(n: int) -> float {
+//>
+//> error: cannot find type `string`
+//>  --> main.kr:6:16
+//>   |
+//> 6 | fn twice(name: string) -> str { return name + name }
+//>   |                ^^^^^^
+//>   = help: this type is called `str`:
+//>               fn twice(name: str) -> str { return name + name }
+//>
+//> error: cannot find function `println`
+//>  --> main.kr:2:5
+//>   |
+//> 2 |     println(n)
+//>   |     ^^^^^^^
+//>   = help: this is `print` in Kraken:
+//>               print(n)
+//>
+//> error: cannot find type `double`
+//>  --> main.kr:3:17
+//>   |
+//> 3 |     return n as double / 2.0
+//>   |                 ^^^^^^
+//>   = help: this type is called `float`:
+//>               return n as float / 2.0
+//>
+//> error: cannot find variable `null`
+//>  --> main.kr:9:27
+//>   |
+//> 9 |     let none_here: int? = null
+//>   |                           ^^^^
+//>   = help: this is written `none`:
+//>               let none_here: int? = none
+//>
+//> error: cannot find variable `True`
+//>   --> main.kr:10:15
+//>    |
+//> 10 |     let yes = True
+//>    |               ^^^^
+//>    = help: this is written `true`:
+//>                let yes = true
+//>
+//> error: cannot apply `+` to `str` and `str`
+//>  --> main.kr:6:37
+//>   |
+//> 6 | fn twice(name: str) -> str { return name + name }
+//>   |                                     ^^^^^^^^^^^
+//>   = help: a text with values in it starts with an `f`, and each value stands in `{ }`:
+//>               fn twice(name: str) -> str { return f"{name}{name}" }
+
+=== counting up from another language
+fn main() {
+    let mut x = 5
+    x++
+    print(x)
+}
+//> error: there is no `++` in Kraken
+//>  --> main.kr:3:6
+//>   |
+//> 3 |     x++
+//>   |      ^^
+//>   = help: this is written `x += 1`:
+//>               x += 1
+
+=== an if and an else from another language
+fn main() {
+    let x = 5
+    if x = 5 { print(1) }
+    elif x > 2 { print(2) }
+    if x > 3 print(x)
+}
+//> error: expected `{`, found `=`
+//>  --> main.kr:3:10
+//>   |
+//> 3 |     if x = 5 { print(1) }
+//>   |          ^
+//>   = help: `=` gives a variable a new value, and `==` compares:
+//>               if x == 5 { print(1) }
+//>
+//> error: there is no `elif` in Kraken
+//>  --> main.kr:4:5
+//>   |
+//> 4 |     elif x > 2 { print(2) }
+//>   |     ^^^^
+//>   = help: this is written `else if`:
+//>               else if x > 2 { print(2) }
+//>
+//> error: expected `{`, found `print`
+//>  --> main.kr:5:14
+//>   |
+//> 5 |     if x > 3 print(x)
+//>   |              ^^^^^
+//>   = help: a block always stands in `{ }`, also if it has one line:
+//>               if x > 3 { print(x) }
+
+=== a function from another language
+func add(a int, b int) int {
+    return a + b
+}
+
+fn main() { print(add(1, 2)) }
+//> error: there is no `func` in Kraken
+//>  --> main.kr:1:1
+//>   |
+//> 1 | func add(a int, b int) int {
+//>   | ^^^^
+//>   = help: a function starts with `fn`:
+//>               fn add(a int, b int) int {
+//>
+//> error: expected `:`, found `int`
+//>  --> main.kr:1:10
+//>   |
+//> 1 | fn add(a int, b int) int {
+//>   |          ^^^
+//>   = help: a `:` stands between a name and its type:
+//>               fn add(a: int, b: int) int {
+//>
+//> error: expected `{`, found `int`
+//>  --> main.kr:1:24
+//>   |
+//> 1 | fn add(a: int, b: int) int {
+//>   |                        ^^^
+//>   = help: what a function gives back stands behind `->`:
+//>               fn add(a: int, b: int) -> int {
+
+=== a closure from another language
+fn main() {
+    let add = (a: int, b: int) => a + b
+    print(add(1, 2))
+    print([1, 2].filter(x => x > 1))
+}
+//> error: there is no `=>` in Kraken
+//>  --> main.kr:2:32
+//>   |
+//> 2 |     let add = (a: int, b: int) => a + b
+//>   |                                ^^
+//>   = help: a function without a name is written `|x| x + 1`:
+//>               let add = |a: int, b: int| a + b
+//>
+//> error: there is no `=>` in Kraken
+//>  --> main.kr:4:27
+//>   |
+//> 4 |     print([1, 2].filter(x => x > 1))
+//>   |                           ^^
+//>   = help: a function without a name is written `|x| x + 1`:
+//>               print([1, 2].filter(|x| x > 1))
+
+=== functions that are methods here
+fn main() {
+    let xs = [3, 1]
+    for i in range(3) { print(i) }
+    print(len(xs))
+    print(max(1, 2))
+    print(int(2.5))
+    print(xs.size())
+    let text = str("Ann")
+    print(text.toUpperCase())
+    print(text.length)
+}
+//> error: cannot find function `range`
+//>  --> main.kr:3:14
+//>   |
+//> 3 |     for i in range(3) { print(i) }
+//>   |              ^^^^^
+//>   = help: the numbers from `0` up to it are written `0..n`:
+//>               for i in 0..3 { print(i) }
+//>
+//> error: cannot find function `len`
+//>  --> main.kr:4:11
+//>   |
+//> 4 |     print(len(xs))
+//>   |           ^^^
+//>   = help: this is a method: `x.len()`:
+//>               print(xs.len())
+//>
+//> error: cannot find function `max`
+//>  --> main.kr:5:11
+//>   |
+//> 5 |     print(max(1, 2))
+//>   |           ^^^
+//>   = help: this is a method: `a.max(b)`:
+//>               print(1.max(2))
+//>
+//> error: cannot find function `int`
+//>  --> main.kr:6:11
+//>   |
+//> 6 |     print(int(2.5))
+//>   |           ^^^
+//>   = help: another number becomes one with `as int`:
+//>               print(2.5 as int)
+//>
+//> error: `[int]` has no method `size`
+//>  --> main.kr:7:14
+//>   |
+//> 7 |     print(xs.size())
+//>   |              ^^^^
+//>   = help: this is `.len()` in Kraken:
+//>               print(xs.len())
+//>
+//> error: `str` has no method `toUpperCase`
+//>  --> main.kr:9:16
+//>   |
+//> 9 |     print(text.toUpperCase())
+//>   |                ^^^^^^^^^^^
+//>   = help: this is `.to_upper()` in Kraken:
+//>               print(text.to_upper())
+//>
+//> error: `str` has no field `length`
+//>   --> main.kr:10:16
+//>    |
+//> 10 |     print(text.length)
+//>    |                ^^^^^^
+//>    = help: this is `.len()` in Kraken:
+//>                print(text.len())
+
+=== a loop that counts, from another language
+fn main() {
+    for (let i = 0; i < 3; i++) { print(i) }
+    for i := 1; i <= 3; i++ { print(i) }
+    for (const x of [1, 2]) { print(x) }
+}
+//> error: a `for` can't count like this
+//>  --> main.kr:2:5
+//>   |
+//> 2 |     for (let i = 0; i < 3; i++) { print(i) }
+//>   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+//>   = help: a `for` goes over numbers with `..`: `for i in 0..3 { ... }` is `0`, `1` and `2`:
+//>               for i in 0..3 { print(i) }
+//>
+//> error: a `for` can't count like this
+//>  --> main.kr:3:5
+//>   |
+//> 3 |     for i := 1; i <= 3; i++ { print(i) }
+//>   |     ^^^^^^^^^^^^^^^^^^^^^^^^
+//>   = help: a `for` goes over numbers with `..`: `for i in 0..3 { ... }` is `0`, `1` and `2`:
+//>               for i in 1..=3 { print(i) }
+//>
+//> error: expected loop variable name, found `(`
+//>  --> main.kr:4:9
+//>   |
+//> 4 |     for (const x of [1, 2]) { print(x) }
+//>   |         ^
+//>   = help: a `for` is written without brackets and with `in`: `for x in list { ... }`:
+//>               for x in [1, 2] { print(x) }
+
+=== an import from another language
+from math import sin
+
+fn main() { print(sin(0.0)) }
+//> error: an import can't start with `from`
+//>  --> main.kr:1:1
+//>   |
+//> 1 | from math import sin
+//>   | ^^^^
+//>   = help: write `import name from "library"`, such as `import Set from "std/collections"`:
+//>               import sin from "std/math"
+
+=== an import without quotes
+import math
+
+fn main() { print(math.sin(0.0)) }
+//> error: expected a quoted module path after `import`
+//>  --> main.kr:1:8
+//>   |
+//> 1 | import math
+//>   |        ^^^^
+//>   = help: the name of a library stands in quotes, and the ones that come with Kraken start with `std/`:
+//>               import "std/math"
+
+=== a list and a map from another language
+fn main() {
+    let xs: Vec<int> = [1]
+    let ages: HashMap<str, int> = {"a": 1}
+    print(xs, ages)
+}
+//> error: expected `=`, found `<`
+//>  --> main.kr:2:16
+//>   |
+//> 2 |     let xs: Vec<int> = [1]
+//>   |                ^
+//>   = help: types stand in `[ ]`: a list is `[int]`, and a map is `[str: int]`:
+//>               let xs: [int] = [1]
+//>
+//> error: expected `=`, found `<`
+//>  --> main.kr:3:22
+//>   |
+//> 3 |     let ages: HashMap<str, int> = {"a": 1}
+//>   |                      ^
+//>   = help: types stand in `[ ]`: a list is `[int]`, and a map is `[str: int]`:
+//>               let ages: [str: int] = {"a": 1}
+//>
+//> error: a map can't stand in `{ }`
+//>  --> main.kr:3:28
+//>   |
+//> 3 |     let ages: [str: int] = {"a": 1}
+//>   |                            ^
+//>   = help: a map stands in `[ ]`:
+//>               let ages: [str: int] = ["a": 1]
+
+=== a value from another language
+struct User { name: str, age: int }
+
+fn main() {
+    let a = User { name: "a", age: 1 }
+    let b = new User(name: 'Ann', age: 2)
+    let c = User(name = "c", age = 3)
+    print(a.name, b.name, c.name)
+}
+//> error: character literal can only hold one character
+//>  --> main.kr:5:28
+//>   |
+//> 5 |     let b = new User(name: 'Ann', age: 2)
+//>   |                            ^^^^^
+//>   = help: use double quotes `"..."` for a string:
+//>               let b = new User(name: "Ann", age: 2)
+//>
+//> error: a new `User` isn't written with `{ }`
+//>  --> main.kr:4:18
+//>   |
+//> 4 |     let a = User { name: "a", age: 1 }
+//>   |                  ^
+//>   = help: its fields stand in `( )`:
+//>               let a = User(name: "a", age: 1)
+//>
+//> error: there is no `new` in Kraken
+//>  --> main.kr:5:13
+//>   |
+//> 5 |     let b = new User(name: "Ann", age: 2)
+//>   |             ^^^
+//>   = help: a new value is made without that word:
+//>               let b = User(name: "Ann", age: 2)
+//>
+//> error: expected `,` or `)`, found `=`
+//>  --> main.kr:6:23
+//>   |
+//> 6 |     let c = User(name = "c", age = 3)
+//>   |                       ^
+//>   = help: a `:` stands between a name and its value:
+//>               let c = User(name: "c", age = 3)
+//>
+//> error: expected `,` or `)`, found `=`
+//>  --> main.kr:6:33
+//>   |
+//> 6 |     let c = User(name: "c", age = 3)
+//>   |                                 ^
+//>   = help: a `:` stands between a name and its value:
+//>               let c = User(name: "c", age: 3)
+
+=== a comma that is missing
+fn main() {
+    let xs = [1, 2 3]
+    print(xs "a")
+}
+//> error: expected `,` or `]`, found integer literal
+//>  --> main.kr:2:20
+//>   |
+//> 2 |     let xs = [1, 2 3]
+//>   |                    ^
+//>   = help: a `,` is missing between them:
+//>               let xs = [1, 2, 3]
+//>
+//> error: expected `,` or `)`, found string literal
+//>  --> main.kr:3:14
+//>   |
+//> 3 |     print(xs "a")
+//>   |              ^^^
+//>   = help: a `,` is missing between them:
+//>               print(xs, "a")

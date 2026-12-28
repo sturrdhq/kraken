@@ -401,7 +401,7 @@ fn with_errors(
         let (start, end) = (diag.span.start, diag.span.end);
         // A `let mut` only helps if the compiler asks for it. It doesn't if a `&` is in the way, and both
         // can have the same code.
-        let needs_mut = diag.message.ends_with("is not mutable");
+        let needs_mut = diag.code == Some("not-mutable") && !diag.change.is_empty();
         let fits = |l: &Lint| l.rule != "not-mutable" || l.fix.is_none() || needs_mut;
         let closest = advice
             .iter()
@@ -2424,11 +2424,11 @@ fn all() -> int fails str {
         const B: (&str, &str) = ("shapes/b.kr", "pub struct Part { pub name: str }");
         assert_eq!(
             errors_in_first(&[A, B, MAIN]),
-            ["shapes/a.kr:1:6 duplicate type `Part`, shapes/b.kr:1:12 also defined here"]
+            ["shapes/a.kr:1:6 there are two types called `Part`, shapes/b.kr:1:12 also defined here"]
         );
         assert_eq!(
             errors_in_first(&[B, A, MAIN]),
-            ["shapes/b.kr:1:12 duplicate type `Part`, shapes/a.kr:1:6 also defined here"]
+            ["shapes/b.kr:1:12 there are two types called `Part`, shapes/a.kr:1:6 also defined here"]
         );
         assert_eq!(errors_in_first(&[MAIN, A, B]), [""; 0]);
         // Generic types, and functions.
@@ -2436,8 +2436,8 @@ fn all() -> int fails str {
         assert_eq!(
             errors_in_first(&[A, b, MAIN]),
             [
-                "shapes/a.kr:1:6 duplicate type `Part`, shapes/b.kr:1:8 also defined here",
-                "shapes/a.kr:3:8 duplicate function `count`, shapes/b.kr:2:4 also defined here",
+                "shapes/a.kr:1:6 there are two types called `Part`, shapes/b.kr:1:8 also defined here",
+                "shapes/a.kr:3:8 there are two functions called `count`, shapes/b.kr:2:4 also defined here",
             ]
         );
         // Twice in this file, and once more in the other one. Each place has one error.
@@ -2448,8 +2448,8 @@ fn all() -> int fails str {
         assert_eq!(
             errors_in_first(&[b, A, MAIN]),
             [
-                "shapes/b.kr:1:8 duplicate type `Part`, shapes/a.kr:1:6 also defined here",
-                "shapes/b.kr:2:8 duplicate type `Part`, shapes/b.kr:1:8 first defined here",
+                "shapes/b.kr:1:8 there are two types called `Part`, shapes/a.kr:1:6 also defined here",
+                "shapes/b.kr:2:8 there are two types called `Part`, shapes/b.kr:1:8 first defined here",
             ]
         );
         // A function with the name of a type is reported at the function, as in the compiler.

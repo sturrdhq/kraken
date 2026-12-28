@@ -412,7 +412,7 @@ fn main() { print(conv(str("abc"), |w| &w[..2])) }
 fn give[A, T](f: &fn(A) -> T) -> int { return 1 }
 
 fn main() { print(give(|x| x)) }
-//> cannot infer type parameter `A` for `give`
+//> nothing says what `A` is in this call of `give`
 
 === a_function_behind_a_pointer_in_the_old_form
 fn half(x: int) -> int { return x / 2 }

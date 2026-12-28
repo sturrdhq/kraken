@@ -25,16 +25,19 @@ error: cannot apply `+` to `f32` and `int`
    |
 13 |     print(p.z, q.x + 1)
    |                ^^^^^^^
-   = help: convert one side explicitly with `as`
+   = help: a number of type `f32` has a point:
+               print(p.z, q.x + 1.0)
 
-error: cannot assign to `p` because it is not mutable
+error: cannot change `p`, because it was made without `mut`
   --> main.kr:14:5
    |
 11 |     let p = point(x: 1.0)
-   |         - declared without `mut`
+   |         - made without `mut`
 ...
 14 |     p.x = 2.0
    |     ^^^
+   = help: write `let mut`:
+               let mut p = point(x: 1.0)
 
 error: type mismatch: expected `*u8?`, found `&str`
   --> main.kr:15:28

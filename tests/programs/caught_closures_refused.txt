@@ -152,7 +152,7 @@ fn main() {
     sync.catch_panic(|| print(s))
 }
 //> `s` was already moved
-//> borrow it with `&s`, or copy it with `s.copy()`
+//> write `&s` there if it only has to be read, or give a copy away:
 
 === mut_away
 import "std/sync"
@@ -231,7 +231,7 @@ fn main() {
     sync.catch_panic(|| { eat(s); eat(s) })
 }
 //> `s` was already moved
-//> borrow it with `&s`, or copy it with `s.copy()`
+//> write `&s` there if it only has to be read, or give a copy away:
 
 === used_after
 import "std/sync"

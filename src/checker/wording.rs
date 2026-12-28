@@ -7,6 +7,7 @@ use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
 use crate::docs;
 use crate::names::{IN_MODULE, c_name, module_of};
+use crate::{slips, stdlib};
 use crate::types::{IntType, LetterOp, SigPlaces, TraitDef, built_in_members};
 
 /// A name that can be used, and where it is declared. Something built in has no place.
@@ -47,6 +48,33 @@ pub(super) fn or_in_docs(found: Diagnostic, name: &str) -> Diagnostic {
     match docs::instead_of(short(name), is_variable).filter(|_| found.help.is_none()) {
         Some(help) => found.with_help(help),
         None => found,
+    }
+}
+
+/// Adds which library has to be imported for `name`, if nothing better was found.
+pub(super) fn or_in_library(found: Diagnostic, name: &str) -> Diagnostic {
+    if found.help.is_some() {
+        return found;
+    }
+    let name = short(name);
+    if found.code == Some("unknown-variable") {
+        return match stdlib::has_module(name) {
+            true => found.with_help(format!("`{name}` is a library. To use it, write `import \"std/{name}\"` at the top of the file")),
+            false => found,
+        };
+    }
+    match &stdlib::modules_with(name)[..] {
+        [] => found,
+        [module] => {
+            found.with_help(format!("it is in a library: write `import \"std/{module}\"` at the top of the file, and `{module}.{name}(...)`"))
+        }
+        [first, others @ ..] => {
+            let others: Vec<String> = others.iter().map(|other| format!("`std/{other}`")).collect();
+            found.with_help(format!(
+                "write `import \"std/{first}\"` at the top of the file, and `{first}.{name}(...)`. There is also one in {}",
+                others.join(", ")
+            ))
+        }
     }
 }
 
@@ -96,15 +124,20 @@ pub(super) fn how_to_fit(a: &Type, b: &Type) -> Option<&'static str> {
     }
     let is_letter = |a: &Type, b: &Type| *a == Type::Char && b.is_int();
     let is_number = a.is_numeric() && b.is_numeric() && a != b;
-    (is_number || is_letter(a, b) || is_letter(b, a)).then_some("convert one side explicitly with `as`")
+    (is_number || is_letter(a, b) || is_letter(b, a)).then_some("convert one of them with `as`")
 }
 
 /// The help for `a == b` or `a < b` with the types `a_ty` and `b_ty`, which aren't the same.
 pub(super) fn how_to_compare(a_ty: &Type, a: &Expr, b_ty: &Type, b: &Expr) -> Option<String> {
+    letters_or_parts(a_ty, a, b_ty, b).or_else(|| how_to_fit(a_ty, b_ty).map(str::to_string))
+}
+
+/// The same if one side is a letter, bytes or a part of a list.
+pub(super) fn letters_or_parts(a_ty: &Type, a: &Expr, b_ty: &Type, b: &Expr) -> Option<String> {
     let letter = one_letter(a_ty, b).or_else(|| one_letter(b_ty, a));
     let text = || text_as_bytes(a_ty, b_ty, b).or_else(|| text_as_bytes(b_ty, a_ty, a));
     let whole = || all_items(a_ty, a, b_ty).or_else(|| all_items(b_ty, b, a_ty));
-    letter.or_else(text).or_else(whole).or_else(|| how_to_fit(a_ty, b_ty).map(str::to_string))
+    letter.or_else(text).or_else(whole)
 }
 
 /// The help for a text where its bytes are needed.
@@ -243,7 +276,7 @@ pub(super) fn extra_ref(ty: &Type, mutable: bool, span: Span) -> Diagnostic {
 }
 
 /// How to say what a `none` could be.
-pub(super) const NONE_NEEDS_TYPE: &str = "add a type annotation, such as `let x: int? = none`";
+pub(super) const NONE_NEEDS_TYPE: &str = "say it with a type, such as `let x: int? = none`";
 
 /// Where it is written which type a value has to have.
 #[derive(Clone, Copy)]
@@ -261,6 +294,28 @@ fn simple_place(expr: &Expr) -> Option<String> {
         ExprKind::Field { object, field } => Some(format!("{}.{}", simple_place(object)?, field.name)),
         _ => None,
     }
+}
+
+/// What a method of another language is called here, if a value of this type has it.
+fn own_method(ty: &Type, name: &str) -> Option<&'static str> {
+    slips::method_names(name).iter().copied().find(|here| built_in_methods(ty).any(|method| method == *here))
+}
+
+/// The message for a `none` where nothing says what else could be there.
+pub(super) const OPEN_NONE: &str = "nothing says what could be here instead of `none`";
+
+/// The error for a built-in method such as `.insert(index, item)` that gets too many arguments, too few, or ones with names.
+pub(super) fn wrong_arguments(call: &str, args: &[CallArg], span: Span) -> Diagnostic {
+    let inside = call.split_once('(').map_or("", |(_, rest)| rest.trim_end_matches(')'));
+    let wanted = if inside.is_empty() { 0 } else { inside.split(", ").count() };
+    let names: Vec<&CallArg> = args.iter().filter(|arg| arg.name.is_some()).collect();
+    if args.len() != wanted || names.is_empty() {
+        let takes = if wanted == 0 { "no arguments".to_string() } else { count(wanted, "argument") };
+        return Diagnostic::error(format!("`{call}` takes {takes}, found {}", args.len()), span).with_code("argument-form");
+    }
+    let change = names.iter().map(|arg| (Span::new(arg.span.start, arg.value.span.start), String::new())).collect();
+    let found = Diagnostic::error(format!("the arguments of `{call}` are written without names"), span).with_code("argument-form");
+    Diagnostic { help: Some("leave out the names".to_string()), change, ..found }
 }
 
 /// Whether this is a call of `str.from_utf8`. With a list of its own it can fail, and with a `&` it gives a `str?`.
@@ -324,6 +379,20 @@ impl<'a> FnChecker<'a> {
             let is_one = LetterOp::is_for(ty.behind_pointers());
             let help = if is_one { format!("write {better}") } else { format!("only a `char` and a `u8` have {better}") };
             return found.with_help(help);
+        }
+        if let Some(here) = own_method(ty, name).filter(|_| own.is_empty()) {
+            return found.with_help(format!("this is `.{here}()` in Kraken")).with_change(method.span, here);
+        }
+        if matches!(ty.behind_pointers(), Type::Map(..)) && matches!(name.as_str(), "put" | "set" | "insert") {
+            let map = simple_place(object).unwrap_or_else(|| "map".to_string());
+            return found.with_help(format!("a key gets its value with `{map}[key] = value`"));
+        }
+        if matches!(ty.behind_pointers(), Type::Map(..)) && matches!(name.as_str(), "items" | "entries" | "iteritems") {
+            let map = simple_place(object).unwrap_or_else(|| "map".to_string());
+            return found.with_help(format!("a `for` goes over a map by itself: `for key, value in &{map} {{ ... }}`"));
+        }
+        if matches!(ty.behind_pointers(), Type::List(_)) && matches!(name.as_str(), "collect" | "iter" | "into_iter" | "to_list" | "toList") {
+            return found.with_help(format!("leave out `.{name}()`: `map` and `filter` work with a list and give one back"));
         }
         let built_in = built_in_methods(ty).map(|name| (name, Span::default()));
         let found = or_similar(found, name, built_in.chain(own), "defined here");
@@ -479,6 +548,9 @@ impl<'a> FnChecker<'a> {
         if is_method {
             return found.with_help(format!("`{name}` is a method; call it with `.{name}()`"));
         }
+        if let Some(here) = own_method(ty, name).filter(|_| owner.is_none()) {
+            return found.with_help(format!("this is `.{here}()` in Kraken")).with_change(field.span, format!("{here}()"));
+        }
         if is_json(ty) {
             let help = format!("use `.get(\"{name}\")`, or read the text into a struct: `let value: User = ");
             return found.with_help(help + "json.parse(text) ...`");
@@ -531,8 +603,15 @@ impl<'a> FnChecker<'a> {
         let found = Diagnostic::error(format!("cannot find variable `{name}`"), span).with_code("unknown-variable");
         let variables = self.scopes.iter().flatten().map(|(name, id)| (name.as_str(), self.vars[*id].decl_span));
         let consts = self.constants_near(module_of(name), span).filter(|_| !is_assigned);
+        if let Some(here) = slips::value_name(short(name)).filter(|_| !is_assigned) {
+            return found.with_help(format!("this is written `{here}`")).with_change(span, here);
+        }
         // A variable hides a constant with the same name.
-        or_in_docs(or_similar(found, name, consts.chain(variables), "declared here"), name)
+        let found = or_in_library(or_in_docs(or_similar(found, name, consts.chain(variables), "declared here"), name), name);
+        match found.help {
+            None if is_assigned => found.with_help("a new variable is made with `let`").with_change(Span::new(span.start, span.start), "let "),
+            _ => found,
+        }
     }
 
     pub(super) fn unknown_function(&self, name: &str, span: Span) -> Diagnostic {
@@ -542,6 +621,9 @@ impl<'a> FnChecker<'a> {
         let found = Diagnostic::error(format!("cannot find function `{name}`"), span).with_code("unknown-function");
         if self.named_closure.as_deref() == Some(name) {
             return found.with_help("a closure can't call itself: write a function with a name for that");
+        }
+        if let Some(here) = slips::function_name(short(name)) {
+            return found.with_help(format!("this is `{here}` in Kraken")).with_change(span, here);
         }
         let ordinary = self.registry.functions.iter().map(|(key, sig)| (key.as_str(), sig.places.name));
         let generic = self.templates.functions.iter().map(|(key, t)| (key.as_str(), t.decl.name.span));
@@ -553,31 +635,96 @@ impl<'a> FnChecker<'a> {
         let structs = types.filter(|(key, _)| is_struct(key));
         let own = in_module_of(name, ordinary.chain(generic).filter(is_plain).chain(structs));
         let built_in = ["print", "str", "read_file", "assert", "replace"].map(|name| (name, Span::default()));
-        or_in_docs(or_similar(found, name, built_in.into_iter().chain(own), "defined here"), name)
+        or_in_library(or_in_docs(or_similar(found, name, built_in.into_iter().chain(own), "defined here"), name), name)
+    }
+
+    /// The error for a call of a function that isn't there. In other languages, `len(xs)` is one, and here it is a method.
+    pub(super) fn unknown_call(&self, name: &str, args: &[CallArg], callee: Span, span: Span) -> Diagnostic {
+        let found = self.unknown_function(name, callee);
+        let is_simple = |arg: &CallArg| {
+            arg.name.is_none()
+                && !arg.value.span.is_hidden()
+                && matches!(
+                    arg.value.kind,
+                    ExprKind::Ident(_) | ExprKind::Literal(_) | ExprKind::Field { .. } | ExprKind::Call { .. } | ExprKind::Index { .. }
+                )
+        };
+        if !args.iter().all(is_simple) {
+            return found;
+        }
+        let places: Vec<Span> = args.iter().map(|arg| arg.value.span).collect();
+        // Writes `first` before the arguments, `middle` between two of them, and `last` after them.
+        let around = |first: &str, middle: &str, last: &str| {
+            let starts = std::iter::once((callee.start, first)).chain(places.iter().map(|place| (place.end, middle)));
+            let ends = places.iter().map(|place| place.start).chain([span.end]);
+            let mut change: Vec<_> = starts.zip(ends).map(|((from, new), to)| (Span::new(from, to), new.to_string())).collect();
+            change.last_mut().expect("there is an argument").1 = last.to_string();
+            change
+        };
+        let (help, change) = match (name, args) {
+            ("range", [_]) => ("the numbers from `0` up to it are written `0..n`".to_string(), around("0..", "", "")),
+            ("range", [_, _]) => ("the numbers from one to another are written `a..b`".to_string(), around("", "..", "")),
+            ("int" | "Int" | "parseInt" | "Atoi" | "Number", [arg]) => self.as_number(arg, "int", "parse_int", around),
+            ("float" | "Float" | "parseFloat", [arg]) => self.as_number(arg, "float", "parse_float", around),
+            ("max" | "min", [_, _]) => (format!("this is a method: `a.{name}(b)`"), around("", &format!(".{name}("), ")")),
+            (_, [_]) => match slips::method_names(name) {
+                [here, ..] => (format!("this is a method: `x.{here}()`"), around("", "", &format!(".{here}()"))),
+                [] => return found,
+            },
+            _ => return found,
+        };
+        Diagnostic { help: Some(help), change, labels: Vec::new(), ..found }
+    }
+
+    /// `int(x)` and `float(x)`. A text is read, and another number is converted.
+    fn as_number(
+        &self,
+        arg: &CallArg,
+        ty: &str,
+        read: &str,
+        around: impl Fn(&str, &str, &str) -> Vec<(Span, String)>,
+    ) -> (String, Vec<(Span, String)>) {
+        let is_text = match &arg.value.kind {
+            ExprKind::Literal(Literal::Str(_)) => Some(true),
+            ExprKind::Literal(Literal::Int { .. } | Literal::Float { .. }) => Some(false),
+            ExprKind::Ident(name) => self.lookup_var(name).and_then(|id| match self.vars[id].ty.behind_pointers() {
+                Type::Str | Type::StrView => Some(true),
+                Type::Int(_) | Type::Float(_) => Some(false),
+                _ => None,
+            }),
+            _ => None,
+        };
+        match is_text {
+            Some(true) => (format!("a text is read with `{read}()`"), around("", "", &format!(".{read}()"))),
+            Some(false) => (format!("another number becomes one with `as {ty}`"), around("", "", &format!(" as {ty}"))),
+            None => (format!("write `x as {ty}` for a number, and `x.{read}()` for a text"), Vec::new()),
+        }
+    }
+
+    pub(super) fn wrong_arguments(&mut self, call: &str, args: &[CallArg], span: Span) {
+        self.report(wrong_arguments(call, args, span));
+    }
+
+    /// The error for a `none`, a `[]` or a `[:]` that could have any type. `ty` is one of them.
+    pub(super) fn open_type(&self, message: &str, ty: &str, value: &str, span: Span) -> Diagnostic {
+        let found = Diagnostic::error(message, span).with_code("cannot-infer");
+        if let Some(RemainingScope { remaining: [Stmt { kind: StmtKind::Let { name, ty: None, value: given, .. }, .. }, ..], .. }) =
+            self.remaining_scopes.last()
+            && given.span == span
+        {
+            let place = Span::new(name.span.end, name.span.end);
+            return found.with_help("say it with a type, such as").with_change(place, format!(": {ty}"));
+        }
+        found.with_help(format!("say it with a type, such as `let x: {ty} = {value}`"))
     }
 
     /// The error for changing something that can't change. Without a place, it is a temporary value.
     pub(super) fn cannot_change(&self, change: Change, place: Option<&PlaceInfo>, span: Span) -> Diagnostic {
-        if place.is_some_and(|p| p.through_immutable_ref) {
-            let doing = match change {
-                Change::Call(method) => format!("call `.{method}()`"),
-                Change::Assign | Change::Mutate => "assign".to_string(),
-                Change::Borrow => "borrow as `&mut`".to_string(),
-            };
-            return Diagnostic::error(format!("cannot {doing} through a read-only `&` borrow"), span)
-                .with_code("read-only-borrow");
+        if let Some(place) = place.filter(|p| p.through_immutable_ref) {
+            return self.only_reads(change, place, span);
         }
         if let Some(id) = place.and_then(|p| p.root) {
-            let VarInfo { name, decl_span, .. } = &self.vars[id];
-            let doing = match change {
-                Change::Call(method) => format!("call `.{method}()` on `{name}`"),
-                Change::Assign => format!("assign to `{name}`"),
-                Change::Mutate => format!("mutate `{name}`"),
-                Change::Borrow => format!("borrow `{name}` as `&mut`"),
-            };
-            return Diagnostic::error(format!("cannot {doing} because it is not mutable"), span)
-                .with_code("not-mutable")
-                .with_label(*decl_span, "declared without `mut`");
+            return self.made_without_mut(change, id, span);
         }
         if place.is_some_and(|p| p.is_const) {
             let doing = match change {
@@ -594,6 +741,75 @@ impl<'a> FnChecker<'a> {
             Change::Borrow => Diagnostic::error("cannot take `&mut` of a temporary value", span),
         };
         found.with_code(CHANGED_TEMPORARY)
+    }
+
+    /// The error for changing the variable `id`, which was made without `mut`.
+    fn made_without_mut(&self, change: Change, id: VarId, span: Span) -> Diagnostic {
+        let VarInfo { name, ty, decl_span, .. } = &self.vars[id];
+        let (is_let, is_param) = (self.first_values.contains_key(decl_span), self.is_param(id));
+        let why = match is_param {
+            true => "is a parameter",
+            false if is_let => "was made without `mut`",
+            false => "was not made with `let mut`",
+        };
+        let message = match change {
+            Change::Assign | Change::Mutate => format!("cannot change `{name}`, because it {why}"),
+            Change::Call(method) => format!("cannot change `{name}` with `.{method}()`, because `{name}` {why}"),
+            Change::Borrow => format!("cannot use `&mut` on `{name}`, because it {why}"),
+        };
+        let found = Diagnostic::error(message, span).with_code("not-mutable");
+        if is_let {
+            let before = Span::new(decl_span.start, decl_span.start);
+            return found.with_label(*decl_span, "made without `mut`").with_help("write `let mut`").with_change(before, "mut ");
+        }
+        let own = if name == "self" { "new" } else { name };
+        let first = format!("make a variable from it first: `let mut {own} = {name}`");
+        let of_caller = Type::make_ref(true, ty.clone());
+        let help = match name.as_str() {
+            "self" => format!("{first}. To change the value itself, take `&mut self`"),
+            _ if is_param && !matches!(ty, Type::Ref { .. }) => {
+                format!("{first}. To change the value of the caller instead, take `{name}: {of_caller}`")
+            }
+            _ => first,
+        };
+        found.with_label(*decl_span, "made here").with_help(help)
+    }
+
+    /// The error for changing something behind a `&`.
+    fn only_reads(&self, change: Change, place: &PlaceInfo, span: Span) -> Diagnostic {
+        let var = place.root.filter(|_| place.deref_of_imm_var).map(|id| (id, &self.vars[id]));
+        let what = var.map_or("this".to_string(), |(_, var)| format!("what `{}` points at", var.name));
+        let why = var.map_or("it is behind a `&`".to_string(), |(_, var)| format!("`{}` is a `&`", var.name));
+        let message = match change {
+            Change::Assign | Change::Mutate => format!("cannot change {what}, because {why}"),
+            Change::Call(method) => format!("cannot change {what} with `.{method}()`, because {why}"),
+            Change::Borrow => format!("cannot use `&mut` on {what}, because {why}"),
+        };
+        let found = Diagnostic::error(message, span).with_code("read-only-borrow");
+        let Some((id, VarInfo { name, ty: Type::Ref { inner, .. }, decl_span, .. })) = var else {
+            return found.with_note("a `&` can only read, and a `&mut` can also change");
+        };
+        let found = found.with_label(*decl_span, "can only read");
+        if self.is_param(id) {
+            return found.with_help(match name.as_str() {
+                "self" => "take `&mut self`".to_string(),
+                _ => format!("take `{name}: {}`, and pass it with `&mut`", Type::make_ref(true, (**inner).clone())),
+            });
+        }
+        let source = self.first_values.get(decl_span).and_then(|value| Some((value.span, value.behind_ref()?)));
+        let Some((at, ExprKind::Ident(source))) = source.map(|(at, value)| (at, &value.kind)) else {
+            return found.with_note("a `&` can only read, and a `&mut` can also change");
+        };
+        let after = Span::new(at.start + 1, at.start + 1);
+        match self.lookup_var(source).is_some_and(|id| self.vars[id].is_mut) {
+            true => found.with_help(format!("point at `{source}` with `&mut`")).with_change(after, "mut "),
+            false => found.with_help(format!("point at it with `&mut {source}`, and make it with `let mut {source}`")),
+        }
+    }
+
+    /// Whether this is a parameter of the function, and not one of a closure in it.
+    fn is_param(&self, id: VarId) -> bool {
+        self.vars[id].declared_depth <= 1 && !self.first_values.contains_key(&self.vars[id].decl_span)
     }
 
     /// The error for using the optional `object` before the `none` has been handled.
@@ -613,20 +829,24 @@ impl<'a> FnChecker<'a> {
         };
         let found = Diagnostic::error(message, span).with_code("optional-value");
         let Some(VarInfo { name, decl_span, .. }) = variable else {
-            return found.with_help("handle `none` with `else` first");
+            return found.with_help("it can be `none`. Put it in a variable first: `let value = ... else { return }`");
         };
-        let when = match used {
-            OptionalUse::Field(field) => format!("before reading `.{field}`"),
-            _ => "first".to_string(),
-        };
-        found
+        let found = found
             .with_label(*decl_span, format!("has type `{ty}` (may be `none`)"))
-            .with_primary_label(format!("unwrap `{name}` {when}"))
-            .with_help(format!("handle `none` with `else`, such as `let {name} = ... else {{ return }}`"))
+            .with_primary_label(format!("`{name}` can be `none` here"));
+        let help = "say what happens if it is `none`";
+        let value = self.first_values.get(decl_span).filter(|value| !value.span.is_hidden() && value.let_else_block().is_none());
+        match value.filter(|_| self.return_type == Type::Void && !self.in_closure() && self.env.is_empty()) {
+            Some(value) => {
+                let end = Span::new(value.span.end, value.span.end);
+                found.with_help(help).with_change(end, " else { return }")
+            }
+            None => found.with_help(format!("{help}, such as `let {name} = ... else {{ return }}`")),
+        }
     }
 
     /// True inside a `test`, which returns nothing and can't fail.
-    fn is_test(&self) -> bool {
+    pub(super) fn is_test(&self) -> bool {
         self.fn_name.contains('#')
     }
 
@@ -739,14 +959,47 @@ impl<'a> FnChecker<'a> {
         // The message doesn't say which types these are.
         let is_open = self.is_open(ty);
         let found = Diagnostic::error(message, expr.span)
-            .with_code(if is_open { "unhandled-error-of-version" } else { "unhandled-error" })
-            .with_help(help);
+            .with_code(if is_open { "unhandled-error-of-version" } else { "unhandled-error" });
+        let fit = match ty {
+            Type::Fallible { ok, .. } if !takes_bytes(expr) => self.if_it_fails(ok, err, expr),
+            _ => None,
+        };
+        let found = match fit {
+            Some(fit) => fit.on(found),
+            None => found.with_help(help),
+        };
         if places.error == Span::default() {
             return found;
         }
         found
             .with_label(places.error, format!("can fail with `{err}`"))
             .with_primary_label("error is not handled here")
+    }
+
+    /// True for a number, and for a variable that has one.
+    pub(super) fn is_plain_number(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Literal(literal) => matches!(literal, Literal::Int { .. } | Literal::Float { .. }),
+            ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|id| matches!(self.vars[id].ty, Type::Int(_) | Type::Float(_))),
+            _ => false,
+        }
+    }
+
+    /// The error for `2 ** 3`, which is read as `2 * (*3)`.
+    pub(super) fn no_power(&self, number: &Expr, times: &Expr, span: Span) -> Diagnostic {
+        let found = Diagnostic::error("there is no `**` in Kraken", span).with_code("operand-type");
+        let times = match &times.kind {
+            ExprKind::Literal(Literal::Int { value, .. }) => usize::try_from(*value).ok().filter(|n| (2..=4).contains(n)),
+            _ => None,
+        };
+        let is_short = matches!(number.kind, ExprKind::Literal(_) | ExprKind::Ident(_));
+        match (number.text_before_dot(), times) {
+            (Some(text), Some(times)) if is_short => {
+                let product = vec![text.to_string(); times].join(" * ");
+                found.with_help(format!("write `{product}`")).with_change(span, product)
+            }
+            _ => found.with_help("for a `float`, `math.pow(x, y)` in `std/math` does that. An `int` is multiplied in a loop"),
+        }
     }
 
     /// The error for a `*` in front of something that isn't a pointer.
@@ -834,8 +1087,15 @@ impl<'a> FnChecker<'a> {
                 return found.with_help(format!("{name} {what}, so give a copy of it")).with_change(end, ".copy()");
             }
         }
-        let help = self.conversion(expected, actual, value, wanted);
-        found.with_some_help(help)
+        // In generic code, other versions have other types.
+        let convert = || (expected.is_numeric() && actual.ty.is_numeric()).then(|| format!("convert it with `as {expected}`"));
+        if let Some(help) = self.conversion(expected, actual, value, wanted) {
+            return found.with_help(help);
+        }
+        match value.and_then(|value| self.to_fit(expected, &actual.ty, value, wanted)) {
+            Some(fit) => fit.on(found),
+            None => found.with_some_help(convert()),
+        }
     }
 
     /// The help where a task stands in the place of what it gives. `after` comes behind it if it can fail, and a `try` in
@@ -928,13 +1188,6 @@ impl<'a> FnChecker<'a> {
         }
         if let Some(help) = self.c_conversion(expected, &actual.ty) {
             return Some(help);
-        }
-        let is_letter = match (expected, &actual.ty) {
-            (Type::Int(_), Type::Char) | (Type::Char, Type::Int(IntType::U8)) => true,
-            _ => expected.is_numeric() && actual.ty.is_numeric(),
-        };
-        if is_letter {
-            return Some(format!("convert explicitly with `as {expected}`"));
         }
         if let Some(help) = value.and_then(|value| one_letter(expected, value).or_else(|| one_letter_text(expected, value))) {
             return Some(help);

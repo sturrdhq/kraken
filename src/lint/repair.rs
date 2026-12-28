@@ -1490,7 +1490,7 @@ mod tests {
         let is_known = |text: &String| {
             let reasons = [
                 "vs `void`",
-                "does not return a value on every path",
+                "can finish without returning a value",
                 "does not produce a value",
                 "t_as_bool_and_number",
             ];

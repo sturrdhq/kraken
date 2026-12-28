@@ -910,6 +910,10 @@ impl<'a> FnChecker<'a> {
             return found.with_some_help(other);
         }
         let var = &self.vars[id];
+        let found = match needs_more_room(action) {
+            true => found.with_note(format!("`{label}` can get another place in memory then, and `{}` would point at the old one", var.name)),
+            false => found,
+        };
         let value = self.first_values.get(&var.decl_span).filter(|value| value.span == start);
         let copied = value.and_then(|value| match &value.kind {
             ExprKind::Unary { op: UnaryOp::Ref, expr } if matches!(expr.kind, ExprKind::Index { .. }) => {
@@ -1357,8 +1361,17 @@ impl<'a> FnChecker<'a> {
         if self.registry.result_of_task(ty).is_some() {
             return found.with_help("a task gives its result once: keep it in a variable");
         }
-        let help = self.help_after_closure(name, ty, moved_at, span);
-        found.with_help(help.unwrap_or_else(|| format!("borrow it with `&{name}`{copy}")))
+        if let Some(help) = self.help_after_closure(name, ty, moved_at, span) {
+            return found.with_help(help);
+        }
+        let found = found.with_note(format!("each `{ty}` has one owner at a time, and since then that isn't `{name}` any more"));
+        // The whole name moved there, and not something that has it.
+        let is_name = !moved_at.is_hidden() && moved_at.end - moved_at.start == name.len();
+        if is_name && self.registry.can_explicit_copy(ty) {
+            let help = format!("write `&{name}` there if it only has to be read, or give a copy away");
+            return found.with_help(help).with_change(Span::new(moved_at.end, moved_at.end), ".copy()");
+        }
+        found.with_help(format!("borrow it with `&{name}`{copy}"))
     }
 
     /// What helps if a closure took `name` at `moved_at`, and it is used at `span` after that. This is outside of the
@@ -1711,6 +1724,12 @@ pub(super) struct ActiveLock {
 /// `p.a.b` for the variable `p` and the fields `a` and `b`.
 pub(super) fn place_name(root: &str, fields: &[String]) -> String {
     [&[root.to_string()], fields].concat().join(".")
+}
+
+/// Whether a list, a map or a text can grow through this.
+fn needs_more_room(action: &str) -> bool {
+    let method = action.split(' ').next().unwrap_or(action);
+    ["push", "push_str", "insert", "append", "extend", "reserve", "get_or_insert"].contains(&method)
 }
 
 /// How an error about a borrow says what is done here, and what has to wait for the borrow to end.

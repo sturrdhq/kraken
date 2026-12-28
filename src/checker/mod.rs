@@ -30,6 +30,7 @@ mod json_own;
 mod library;
 mod limits;
 mod lists;
+mod fitting;
 mod map_keys;
 mod own_names;
 mod quoted;
@@ -61,9 +62,9 @@ pub(crate) use traits::is_name_of;
 pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
-    BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_compare, how_to_fit,
-    in_module_of, is_built_in_member, letter_too_large, listed, or_in_docs, or_similar, short,
-    takes_no_self, takes_self,
+    BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OPEN_NONE, OptionalUse, Wanted, count, extra_ref, how_to_fit,
+    in_module_of, is_built_in_member, letter_too_large, letters_or_parts, listed, or_in_docs, or_similar, short,
+    takes_no_self, takes_self, wrong_arguments,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
@@ -870,6 +871,12 @@ struct FnChecker<'a> {
     vars: Vec<VarInfo>,
     /// The value in every `let` so far, by the place of the variable's name.
     first_values: HashMap<Span, &'a Expr>,
+    /// The longest calculation such as `a + b + c` that the checker is in.
+    sum: Option<&'a Expr>,
+    /// The type of the statement that was checked last, if it was an expression.
+    last_type: Type,
+    /// Each block that gets to its end in a function with a result, and the type of its last line.
+    open_ends: HashMap<Span, Type>,
     /// What a result could borrow from if its function had a `from`, by the place of the call.
     choices: HashMap<Span, Choices>,
     /// Stack of lexical scopes mapping variable name -> `VarId`.
@@ -1005,6 +1012,9 @@ impl<'a> FnChecker<'a> {
             reported_len: 0,
             vars: Vec::new(),
             first_values: HashMap::new(),
+            sum: None,
+            last_type: Type::Void,
+            open_ends: HashMap::new(),
             choices: HashMap::new(),
             scopes: vec![HashMap::new()],
             scope_starts: vec![0],

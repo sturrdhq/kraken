@@ -11637,7 +11637,7 @@ fn main() {{
         let src = "fn main() { let n = 1; let x = n > 1 ? none : [] }";
         let program = parser::parse(&lexer::lex(src).expect("lex ok")).expect("parse ok");
         let errors = checker::check(&program).expect_err("no type for the items");
-        assert!(errors[0].message.starts_with("cannot infer element type of `[]`"), "{errors:?}");
+        assert!(errors[0].message.starts_with("nothing says what this `[]` will hold"), "{errors:?}");
     }
 
     #[test]

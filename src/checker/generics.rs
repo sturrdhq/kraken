@@ -2541,7 +2541,7 @@ impl<'a> FnChecker<'a> {
                 Some(param) => format!("write what type `{0}` has: `|{0}: int| ..`", param.name.name),
                 None => format!("specify it in brackets: `{what}[{blanks}]`"),
             };
-            let found = Diagnostic::error(format!("cannot infer type parameter `{missing}` for `{what}`"), site)
+            let found = Diagnostic::error(format!("nothing says what `{missing}` is in this call of `{what}`"), site)
                 .with_code("unknown-type-argument")
                 .with_help(help);
             self.report(found);
