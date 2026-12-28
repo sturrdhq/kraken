@@ -20,11 +20,9 @@ struct Address {
         }
         let rest = text[(is_https ? 8usize : 7)..text.len()]
         let end = first_of(rest, "/?#")
-        if rest[end..rest.len()].contains("@") && !is_host(rest[0..end]) {
-            // The start of a password with a `/`, `?` or `#` in it can stand here.
-            fail str("the host has a wrong character or a wrong port")
-        }
-        let mut address = try read_place(rest[0..end], is_https)
+        // With an `@` behind it, this can be the start of a password that has a `/`, `?` or `#` in it.
+        let can_show = !rest[end..rest.len()].contains("@")
+        let mut address = try read_place(rest[0..end], is_https, can_show)
         try address.set_target(rest[end..rest.len()], is_location)
         return address
     }
@@ -119,8 +117,8 @@ struct Address {
 
 fn usual_port(is_https: bool) -> u16 { return is_https ? 443 : 80 }
 
-/// Reads the host and the port, such as `example.com:8080`.
-fn read_place(text: &str, is_https: bool) -> Address fails str {
+/// Reads the host and the port, such as `example.com:8080`. `can_show` is whether the text can be in a message.
+fn read_place(text: &str, is_https: bool, can_show: bool) -> Address fails str {
     if text.contains("@") {
         // It isn't in the message, because a password can be there.
         fail str(
@@ -129,7 +127,8 @@ fn read_place(text: &str, is_https: bool) -> Address fails str {
     }
     if text.is_empty() { fail str("the address has no host") }
     if !is_host(text) || text.starts_with(":") {
-        fail f"the host `{shorten(text)}` has a wrong character or a wrong port"
+        let shown = can_show ? f" `{shorten(text)}`" : str("")
+        fail f"the host{shown} has a wrong character or a wrong port"
     }
     // An IPv6 address has more of them, but it ends with a `]`.
     let mut end = text.len()

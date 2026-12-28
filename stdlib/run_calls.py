@@ -321,7 +321,9 @@ class Address:
             raise Wrong("the address has no host")
         found = re.fullmatch(r"([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\])(?::([0-9]*))?", place)
         if not found or found[2] and int(found[2]) > 65535:
-            raise Wrong(f"the host `{shown_start(place)}` has a wrong character or a wrong port")
+            # With an `@` behind it, this can be the start of a password.
+            shown = "" if "@" in text[match.end(2):] else f" `{shown_start(place)}`"
+            raise Wrong(f"the host{shown} has a wrong character or a wrong port")
         self.port = int(found[2]) if found[2] else {"http": 80, "https": 443}[self.scheme]
         if self.port == 0:
             raise Wrong("the port 0 can't be called")
