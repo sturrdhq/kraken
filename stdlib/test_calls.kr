@@ -440,13 +440,15 @@ fn no_start() fails str {
     let trust = try Trust.from_pem(CERT)
     let listener = try net.TcpListener.bind("127.0.0.1", 0)
     let port = listener.port()
-    sync.spawn(|| closes(listener))
+    sync.spawn1(closes, listener)
     let closed = Call.get(&f"https://127.0.0.1:{port}/").trust(&trust).send() else err {
         print("a server that closes:", f"{err}".replace(&f":{port}", ":PORT"))
         let folder = try fs.make_temp_dir()
         let file = f"{folder}/port"
         let own = file.copy()
-        let other = sync.spawn(|| try exec.run(&os.args()[0], &["resets", &own], 20000))
+        let other = sync.spawn(
+            || (exec.run(&os.args()[0], &["resets", &own], 20000) else err { return err }).stderr,
+        )
         for _ in 0..2000 {
             if fs.exists(&file) { break }
             sync.sleep_ms(10)
@@ -454,7 +456,8 @@ fn no_start() fails str {
         let its_port = try fs.read_file(&file)
         let reset = Call.get(&f"https://127.0.0.1:{its_port}/").trust(&trust).send() else err {
             print("a server that resets:", f"{err}".replace(&f":{its_port}", ":PORT"))
-            let _out = try other.wait()
+            let problem = other.wait()
+            if problem != "" { fail problem }
             try fs.remove_all(&folder)
             return
         }
