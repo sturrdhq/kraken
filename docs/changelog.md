@@ -81,7 +81,7 @@ Programs can call web services, a page can send news to its visitors bit by bit,
 
 ### Repaired
 
-- **Some programs that used freed memory were accepted**, if a function or a closure made a `&` out of a `&mut`. Now the compiler refuses them.
+- **Some programs that used freed memory were accepted**, if a function or a closure made a `&` out of a `&mut`, or if a function moved a pointer to a part of the same data, as in `*at = &at.kids[0]` for a tree. Now the compiler refuses them.
 - **Writing into a pipe whose reader has gone is an error now**, `Broken pipe`. This goes for `fs.write_file`, `fs.append_file`, `fs.copy_file` and an open `fs.File`. Before, the program ended without a message. `print` still ends it, as in `program | head`.
 - On a Mac, a task that waits for a connection no longer sleeps on although something has arrived. This could happen if several tasks used the same connection at the same moment, for example a `TcpStream` in a `Shared`.
 - Tasks that are ready keep their place in the line, also if the thread that should run them has to sleep. Before, tasks that were ready later could go first.
