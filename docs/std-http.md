@@ -423,7 +423,7 @@ The address of the other side, such as `127.0.0.1`. Behind a proxy, this is the 
 fn peer_port(&self) -> u16
 ```
 
-
+The port of the other side.
 
 ### Connection.wait
 
