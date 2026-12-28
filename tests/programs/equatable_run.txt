@@ -208,7 +208,7 @@ fn main() {
     let a = User(id: 1, name: "a")
     let b = User(id: 1, name: "b")
     let c = User(id: 2, name: "a")
-    print(&a == &b, &a != &c, [&a, &c] == [&b, &c], [&a, &c].contains(&&b))
+    print(&a == &b, &a != &c, [&a, &c] == [&b, &c], [&a, &c].contains(&(&b)))
     print(is_same(&a, &b), is_same(&a, &c))
 }
 //> true true true true

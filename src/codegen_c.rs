@@ -19414,7 +19414,7 @@ fn main() {
     let m2: [str: int] = [str("alice"): 15]
     print(m == m2)
 
-    // 3: `&i == &j` compares addresses; `*pa == *pb` and `a == b` compare values, and so do `&str` and `&[T]`
+    // 3: `==` compares values, also between two pointers
     let a = [1, 2]
     let b = [1, 2]
     let pa = &a
@@ -19453,7 +19453,7 @@ fn main() {
         );
         assert_eq!(
             out,
-            "42 42 hello\n10\ntrue false 15 20\ntrue\ntrue true true true true true\nfalse true\nx\ny\n6 6\nb 1 true b\n1\ntrue true a-long\n7\n1 2 2\nfalse\n"
+            "42 42 hello\n10\ntrue false 15 20\ntrue\ntrue true true true true true\ntrue true\nx\ny\n6 6\nb 1 true b\n1\ntrue true a-long\n7\n1 2 2\nfalse\n"
         );
     }
 

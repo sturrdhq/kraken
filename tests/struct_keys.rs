@@ -147,7 +147,7 @@ fn main() {
     print(is_it(&ada, &ben, \"ben\", &[1]), &ada == &ada)
 }
 ";
-    let now = code.replace("a == b || !(a != b)", "same_place(a, b) || !(!same_place(a, b))");
+    let now = code.replace("a == b || !(a != b)", "same_place(a, b) || !!same_place(a, b)");
     let now = now.replace("&ada == &ada", "same_place(&ada, &ada)");
     for (needed, want, prints) in [("0.6", &*now, "false true\n"), ("0.7", code, "true true\n"), ("", code, "true true\n")] {
         let source = Source::new("older", code);
