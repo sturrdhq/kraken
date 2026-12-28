@@ -354,7 +354,33 @@ static void fs_open_files(void) {
     CHECK((fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY, "it only writes");
     got.len = 0;
     CHECK(kr_fs_read_next(reader, &got, 9, &n) == 0 && is(got, "hi"), "out of the pipe");
+    /* A full pipe that never waits: this waits until there is room. */
+    CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0, "never wait");
+    KrStr large = {NULL, 0, 0};
+    kr_text_reserve(&large, 1 << 20);
+    memset(large.ptr, 'x', large.len = 1 << 20);
+    pid_t pid = fork();
+    if (pid == 0) _exit(kr_fs_write_more(fd, kr_str_as_view(&large)));
+    kr_sys_close(&fd);
+    CHECK(fcntl(reader, F_SETFL, 0) == 0, "wait");
+    size_t all = 0;
+    for (got.len = 0; kr_fs_read_next(reader, &got, 65536, &n) == 0 && n > 0; got.len = 0) all += n;
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0 && all == large.len, "all of it goes through a full pipe");
+    kr_str_drop(&large);
     close(reader);
+    /* Whoever waits at the other end gets all of it, and no end before that. */
+    pid = fork();
+    if (pid == 0) {
+        reader = open("pipe", O_RDONLY);
+        char text[8];
+        _exit(read(reader, text, sizeof(text)) == 2 ? 0 : 1);
+    }
+    usleep(50000);
+    alarm(20); /* without a reader, `open` waits forever */
+    CHECK(kr_fs_open_append(lit("pipe"), &fd) == 0 && kr_fs_write_more(fd, lit("hi")) == 0, "somebody waits for the pipe");
+    alarm(0);
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0, "somebody waits for the pipe");
     kr_sys_close(&fd);
 #if defined(__linux__)
     CHECK(kr_fs_create(lit("/dev/full"), &fd) == 0, "a full disk");

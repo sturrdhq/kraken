@@ -88,16 +88,18 @@ KR_UNUSED static int kr_fs_create(KrStrView path, int* fd) {
 
 /* Opens a file to read it from its start and to add to its end, and makes it first if needed.
  * It is only open for writing if this user may not read it, and for a pipe: with a reader of
- * its own, the program would never notice that the other one has gone. */
+ * its own, the program would never notice that the other one has gone. A pipe has to be known
+ * before it is opened, because whoever waits for it takes the first close for the end. */
 KR_UNUSED static int kr_fs_open_append(KrStrView path, int* fd) {
     const int flags = O_CREAT | O_APPEND;
     *fd = -1;
-    int err = kr_fs_open(path, O_RDWR | flags, fd);
+    KrStr name;
+    int err = kr_sys_name(path, &name);
+    if (err != 0) return err;
     struct stat st;
-    if (err == 0 && fstat(*fd, &st) == 0 && S_ISFIFO(st.st_mode)) {
-        kr_sys_close(fd);
-        err = EACCES;
-    }
+    bool is_pipe = stat((const char*)name.ptr, &st) == 0 && S_ISFIFO(st.st_mode);
+    kr_str_drop(&name);
+    err = is_pipe ? EACCES : kr_fs_open(path, O_RDWR | flags, fd);
     return err == EACCES ? kr_fs_open(path, O_WRONLY | flags, fd) : err;
 }
 
@@ -110,9 +112,11 @@ KR_UNUSED static int kr_fs_error(int fd, int other, int text) {
     return flags >= 0 && (flags & O_ACCMODE) == other ? text : err;
 }
 
-/* Adds to the end of the file. After an error, part of the data can be there. */
+/* Adds to the end of the file, in the same way as `print` and `os.output()` write. After an
+ * error, part of the data can be there. */
 KR_UNUSED static int kr_fs_write_more(int fd, KrStrView data) {
-    if (kr_sys_write_all(fd, data) == 0) return 0;
+    struct iovec part = {(uint8_t*)(uintptr_t)data.ptr, data.len};
+    if (kr_out_all(fd, &part, 1) == 0) return 0;
     return kr_fs_error(fd, O_RDONLY, KR_ERR_ONLY_READS);
 }
 
