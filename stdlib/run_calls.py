@@ -521,6 +521,18 @@ def random_events(rng):
         yield lines_line(cut(rng, data))
 
 
+def random_event_texts(rng):
+    """What a server sends for an event."""
+    def text(most):
+        return "".join(rng.choice(["a", "b: ", "\n", "\r", "\r\n", "ä", " ", ":", "data: "]) for _ in range(rng.randrange(most)))
+
+    for _ in range(300):
+        name, data, last = rng.choice(["message", "", text(4)]), text(8), text(3)
+        want = "".join(f"{field}: {re.sub('[\r\n]', '', value)}\n" for field, value in (("event", "" if name == "message" else name), ("id", last)) if value)
+        want += "".join(f"data: {line}\n" for line in re.split("\r\n|\r|\n", data)) + "\n"
+        yield " ".join(["event", *(part.encode().hex() for part in (name, data, last))]), [want.encode().hex()]
+
+
 def random_texts(rng):
     good = ["a", "ä", "€", "😀", "\0"]
     for _ in range(300):
@@ -598,7 +610,7 @@ def write_calls(folder, seed):
         steps = list(seed())
     else:
         rng = random.Random(seed)
-        steps = [*random_answers(rng), *random_addresses(rng), *random_events(rng), *random_texts(rng)]
+        steps = [*random_answers(rng), *random_addresses(rng), *random_events(rng), *random_event_texts(rng), *random_texts(rng)]
     with open(os.path.join(folder, "calls.txt"), "w") as f:
         f.writelines(line + "\n" for line, _ in steps)
     return [line for _, want in steps for line in want]

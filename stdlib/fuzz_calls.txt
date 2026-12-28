@@ -20,6 +20,11 @@ pub fn try_calls() fails str {
             }
             "events" { show_events(&words) }
             "lines" { show_lines(&words) }
+            "event" {
+                let name = text_of(words[1])
+                let event = Event(name: name, data: text_of(words[2]), id: text_of(words[3]))
+                print(hex(&event.to_text()))
+            }
             _ { print(encoding.encode_hex(to_text_always(&bytes_of(words[1])).bytes())) }
         }
     }

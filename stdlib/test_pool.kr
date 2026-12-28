@@ -1,6 +1,7 @@
 // Which connection a call gets. The server answers with the number of the connection and of the call on it, and the path
 // says what it does wrong. This tests the library in the compiler: only there, connections are kept.
 import { Answer, Call } from "std/http"
+import "std/fs"
 import "std/net"
 import "std/sync"
 import { Mutex } from "std/sync"
@@ -263,6 +264,40 @@ fn nothing_of_another_call() fails str {
     show("moved", &Call.get(&server.address("moved")))
 }
 
+/// An answer that is read in pieces, or saved.
+fn in_pieces() fails str {
+    let server = try Server.start(false)
+    let ok = Call.get(&server.address("ok"))
+    let mut answer = ok.open() else err { fail f"{err}" }
+    print("all of it:", (answer.next_line() else err { fail f"{err}" }) else "nothing")
+    show("stays", &ok)
+    let chunks = Call.get(&server.address("chunks"))
+    let mut bytes: [u8] = []
+    let mut read = chunks.open() else err { fail f"{err}" }
+    while (read.read(&mut bytes, 7) else err { fail f"{err}" }) > 0 {}
+    show("chunks", &ok)
+    let folder = try fs.make_temp_dir()
+    ok.save(&f"{folder}/file") else err { fail f"{err}" }
+    try fs.remove_all(&folder)
+    show("saved", &ok)
+    let _error = Call.get(&server.address("not-found")).open() else err {
+        print("an error:", without_ports(&f"{err}"))
+        show("stays", &ok)
+        try half_an_answer(&server)
+        show("half of it", &ok)
+        return
+    }
+    print("not expected")
+}
+
+fn half_an_answer(server: &Server) fails str {
+    let call = Call.get(&server.address("large"))
+    let mut answer = call.open() else err { fail f"{err}" }
+    let mut bytes: [u8] = []
+    let size = answer.read(&mut bytes, 100) else err { fail f"{err}" }
+    print("only", size, "bytes of it")
+}
+
 fn answer_or_none(address: &str, trust: &Trust) -> Answer? {
     return Call.get(address).trust(trust).send() else _ { return none }
 }
@@ -334,6 +369,7 @@ fn main() {
         which_ones_stay,
         when_it_dies,
         nothing_of_another_call,
+        in_pieces,
         for_whom,
         how_many,
         after_a_while,
@@ -412,6 +448,14 @@ fn main() {
 //> own login: 200 `connection 3, call 4`
 //> nobody else: 200 `connection 4, call 1`
 //> moved: 200 `connection 4, call 3`
+//> all of it: connection 1, call 1
+//> stays: 200 `connection 1, call 2`
+//> chunks: 200 `connection 1, call 4`
+//> saved: 200 `connection 1, call 6`
+//> an error: 404 Not Found from http://127.0.0.1:PORT/not-found: connection 1, call 7
+//> stays: 200 `connection 1, call 8`
+//> only 4 bytes of it
+//> half of it: 200 `connection 2, call 1`
 //> own list: 200 `connection 1, call 1`
 //> same list: 200 `connection 1, call 2`
 //> the list of the system: error: can't trust localhost:PORT: The certificate is not valid
