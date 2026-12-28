@@ -293,7 +293,10 @@ impl<'p> ProgramChecker<'p> {
                 let found = Diagnostic::error(format!("the trait `{of_trait}` has no function `{name}`"), f.name.span)
                     .with_code("not-in-trait");
                 let known = t.functions.iter().map(|f| (f.name.name.as_str(), f.name.span));
-                self.report(or_similar(found, name, known, "declared here"));
+                self.report(match of_trait {
+                    HASHABLE => found.with_help("only `key` can be in it, which says what counts: `fn key(&self) -> int { return self.id }`"),
+                    _ => or_similar(found, name, known, "declared here"),
+                });
             }
         }
         self.read_own_key(i, &owner);

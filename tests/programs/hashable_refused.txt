@@ -172,6 +172,7 @@ impl Hashable for F {
 
 fn main() {}
 //> the trait `Hashable` has no function `kye`
+//> = help: only `key` can be in it, which says what counts: `fn key(&self) -> int { return self.id }`
 
 === a_key_for_a_number
 impl Hashable for int {
