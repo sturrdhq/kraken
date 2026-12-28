@@ -306,18 +306,31 @@ static int how_it_ends(pid_t pid) {
     return status;
 }
 
-static bool ends_well(pid_t pid) { return how_it_ends(pid) == 0; }
+static void ends_well(pid_t pid, const char* what) {
+    int status = how_it_ends(pid);
+    if (status == 0) return;
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    fprintf(stderr, "FAILED: %s (code %d, signal %d)\n", what, code, WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    exit(1);
+}
 
-/* Another process that waits for `pipe`, takes the first `len` bytes, and leaves. If a signal interrupts whoever opens
- * the other end, there is an end here before anything has come. */
+/* Another process that waits for `pipe`, takes the first `len` bytes, and leaves. They can come in parts, because this test
+ * also runs with writes of 7 bytes. If a signal interrupts whoever opens the other end, there is an end here before anything
+ * has come. The code says what went wrong: 1 a read, 2 an end too early, 3 more than `len` bytes. */
 static pid_t takes_from_pipe(size_t len) {
     pid_t pid = fork();
     if (pid != 0) return pid;
     char text[8];
-    ssize_t n;
+    size_t all = 0;
     int fd = open("pipe", O_RDONLY);
-    while ((n = read(fd, text, sizeof(text))) == 0) kr_time_sleep_ms(1);
-    _exit(n == (ssize_t)len ? 0 : 1);
+    while (all < len) {
+        ssize_t n = read(fd, text + all, sizeof(text) - all);
+        if (n < 0) _exit(1);
+        if (n == 0 && all > 0) _exit(2);
+        if (n == 0) kr_time_sleep_ms(1);
+        all += (size_t)n;
+    }
+    _exit(all == len ? 0 : 3);
 }
 
 static void fs_open_files(void) {
@@ -400,7 +413,8 @@ static void fs_open_files(void) {
     CHECK(fcntl(reader, F_SETFL, 0) == 0, "wait");
     size_t all = 0;
     for (got.len = 0; kr_fs_read_next(reader, &got, 65536, &n) == 0 && n > 0; got.len = 0) all += n;
-    CHECK(ends_well(pid) && all == large.len, "all of it goes through a full pipe");
+    ends_well(pid, "all of it goes through a full pipe");
+    CHECK(all == large.len, "all of it goes through a full pipe");
     kr_str_drop(&large);
     close(reader);
     /* Whoever waits at the other end gets all of it, and no end before that. */
@@ -408,7 +422,7 @@ static void fs_open_files(void) {
     kr_time_sleep_ms(50); /* then it waits */
     CHECK(kr_fs_open_append(lit("pipe"), &fd, &can_signal) == 0, "somebody waits for the pipe");
     CHECK(kr_fs_write_more(fd, can_signal, lit("hi")) == 0, "somebody waits for the pipe");
-    CHECK(ends_well(pid), "somebody waits for the pipe");
+    ends_well(pid, "somebody waits for the pipe");
     /* That one has gone now. This is an error, and the signal for it does not end the program. */
     CHECK(kr_fs_write_more(fd, can_signal, lit("hi")) == EPIPE, "nobody reads the pipe");
     CHECK(kr_fs_write_more(fd, can_signal, lit("hi")) == EPIPE, "nobody reads the pipe, again");
@@ -436,7 +450,7 @@ static void fs_open_files(void) {
                   : way == 1 ? kr_fs_append(lit("pipe"), kr_str_as_view(&large))
                              : kr_fs_copy_file(lit("o"), lit("pipe"));
         CHECK(err == EPIPE, "the reader goes away");
-        CHECK(ends_well(pid), "the reader");
+        ends_well(pid, way == 0 ? "the reader of write" : way == 1 ? "the reader of append" : "the reader of copy_file");
     }
     kr_str_drop(&large);
 #if defined(__linux__)
