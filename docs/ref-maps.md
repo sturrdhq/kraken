@@ -34,12 +34,35 @@ fn main() {
 
 There is nothing to write for that. Two keys are the same if all of their fields are the same.
 
-These can't be a key or a part of one, and the [error](ref-compiler-errors.md#map-key-type) names the field:
+These can't be a key or a part of one by themselves, and the [error](ref-compiler-errors.md#map-key-type) names the field:
 
 - a `float`, a list, a map or a function
 - a pointer, except for `&str`
 - a type that can have another one of itself inside
 - a type with its own [`equals`](ref-methods.md#equals), because a map can't know which fields that looks at
+
+### Say what counts
+
+A type with such a field can still be a key. An `impl Hashable` says what counts, here only the `id`:
+
+```kraken
+struct User { id: int, name: str, score: float }
+
+impl Hashable for User {
+    fn key(&self) -> int { return self.id }
+}
+
+fn main() {
+    let mut visits: [User: int] = [:]
+    visits[User(id: 1, name: "Ada", score: 1.5)] = 3
+
+    let later = User(id: 1, name: "Ada L.", score: 9.0)
+    print(visits[later], visits.len())
+}
+//> 3 1
+```
+
+`key` can give a number, a text, or a pointer to a field, as in `fn key(&self) -> &str { return &self.email }`. If several fields count, it gives a small struct with them. All rules are at [`Hashable`](ref-traits.md#hashable).
 
 ## Read and write an entry
 

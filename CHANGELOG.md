@@ -8,8 +8,14 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### New
+
+- **A type can say what counts when it is a key**: with `impl Hashable for User { fn key(&self) -> int { return self.id } }`, two users with the same `id` are the same key of a map or in a `Set`, whatever the other fields are. So a struct with a `float` or a list can be a key too. `key` can give a number, a text, a pointer to a field as in `-> &str`, or a small struct with some of the fields. In generic code, `[T: Hashable]` takes every type that can be a key. `==` stays as it is. A `Set` keeps the value that was there first, and `union` and `intersection` keep the one of the set that they are called on.
+- **A type can say when two of its values are equal**: `impl Equatable for User { fn equals(&self, other: &User) -> bool { return self.id == other.id } }`. `==`, `!=`, `contains` and `index_of` use it, also inside of lists and other structs. In generic code, `[T: Equatable]` takes every type that `==` can compare, and `a.equals(b)` compares two of them. A function `equals` that is written in the type itself works as before.
+
 ### Faster
 
+- `counts.get_or_insert(word, 0)` puts the text of `word` into the map without a copy, if nothing reads `word` after that.
 - **Loops with `&&` and `||` can be much faster.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. An example is a step of the game of life.
 - **Tasks that start other tasks and wait for them are much faster and need less memory.** A task that somebody waits for now goes before the other new ones, so a large tree of tasks no longer has thousands of them open at the same time. With 4 processors of an AMD EPYC, 20 trees of 8,191 tasks each need about 80% less processor time and 75% less memory. A sort of 3,000,000 numbers that splits its list in two, with a task for each half, needs about 25% less time and 35% less memory. 20,000 channels with a receiver that closes early need about 70% less time.
   - Requests to a server that start two tasks each wait less when it is busy: with 4 processors that are busy 95% of the time, 99 of 100 are done in about 55 to 60% less time.
@@ -27,6 +33,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
+- **Memory after many tasks have waited at once**: for each task that sleeps or waits with a time limit, a program needs a little memory in a list. These lists never got smaller. Now a large one is freed when it has been empty for a second after its last limit. On Linux the memory goes back to the system. On macOS the program keeps it and can use it again for something else.
 - **The list of functions after a crash is complete in large release builds.** Since 0.4.0, functions could be missing in it, and some had no line: `called by closure 1 in main`, where `called by table at src/main.kr:21:12` belonged before it. It happened in programs so large that Kraken compiles them in several C files, when clang didn't put a small function into the one that calls it. `--debug` was right. If a call can't be found, the list now shows `...` there.
 - **A busy program could say "timed out" although everything had come in time**: bytes, a new connection or a message that came before the limit, while the program was held up for a moment. Now it looks once more after the limit before it gives up. This holds for `std/net`, for servers and calls of `std/http`, and for encrypted connections. An encrypted message of 16 KB or more could also be missed when a program only asked whether something is there, without waiting.
 
