@@ -1,5 +1,8 @@
 struct Writer {
     page: &mut Page
+    blocks: &[Block]
+    // The text of all blocks.
+    text: &str
     // The links on the page that have a name, and how many bytes of those can still be used.
     links: &[str: Link]
     room: usize
@@ -9,20 +12,26 @@ struct Writer {
     empty_cells: usize
 
     /// Writes the blocks in a block. In a `tight` list, paragraphs have no tags of their own.
-    fn write_blocks(&mut self, blocks: &[Block], i: usize, tight: bool) {
-        for kid in &blocks[i].kids { self.write_block(blocks, kid, tight) }
+    fn write_blocks(&mut self, i: usize, tight: bool) {
+        let mut kid = self.blocks[i].first_kid
+        while kid != 0 {
+            self.write_block(kid, tight)
+            kid = self.blocks[kid].next
+        }
     }
 
-    fn write_block(&mut self, blocks: &[Block], i: usize, tight: bool) {
+    fn write_block(&mut self, i: usize, tight: bool) {
+        let blocks = self.blocks
         let block = &blocks[i]
-        let text = &block.text
+        let all_text = self.text
+        let text = all_text[block.start..block.end]
         when &block.kind {
             Page {}
             Links {}
             Quote {
                 self.start_line()
                 self.add("<blockquote>\n")
-                self.write_blocks(blocks, i, false)
+                self.write_blocks(i, false)
                 self.add("</blockquote>\n")
             }
             List(list) {
@@ -34,12 +43,12 @@ struct Writer {
                 } else {
                     self.add(is_numbered ? "<ol>\n" : "<ul>\n")
                 }
-                self.write_blocks(blocks, i, is_tight(blocks, i))
+                self.write_blocks(i, is_tight(self.blocks, i))
                 self.add(is_numbered ? "</ol>\n" : "</ul>\n")
             }
             Item(_) {
                 self.add("<li>")
-                self.write_blocks(blocks, i, tight)
+                self.write_blocks(i, tight)
                 self.add("</li>\n")
             }
             Paragraph {
@@ -62,7 +71,7 @@ struct Writer {
                 self.add("</code></pre>\n")
             }
             FencedCode(fence) {
-                let language = first_word(&fence.info)
+                let language = first_word(fence.info)
                 self.start_line()
                 self.add("<pre><code")
                 if !language.is_empty() {
@@ -119,21 +128,20 @@ struct Writer {
         self.add("<table>\n<thead>\n")
         let mut row = 0
         for line in text.lines() {
-            let cells = read_cells(line)
-            // A row that is too short gets empty cells. Without a limit on those, a short text with many
-            // columns and rows could make a huge page.
-            let mut width = sides.len()
-            if cells.len() < width {
-                let missing = width - cells.len()
-                if self.empty_cells + missing > 65536 {
-                    width = cells.len()
-                } else {
-                    self.empty_cells += missing
-                }
-            }
+            let mut cells = Cells.read(line)
+            let mut is_short = false
             if row == 1 { self.add("<tbody>\n") }
             self.add("<tr>\n")
-            for i in 0..width {
+            for i in 0..sides.len() {
+                let cell = is_short ? none : cells.next()
+                if cell.is_none() && !is_short {
+                    // A row that is too short gets empty cells. Without a limit on those, a short text with many
+                    // columns and rows could make a huge page.
+                    let missing = sides.len() - i
+                    if self.empty_cells + missing > 65536 { break }
+                    self.empty_cells += missing
+                    is_short = true
+                }
                 self.add(row == 0 ? "<th" : "<td")
                 self.add(
                     when sides[i] {
@@ -143,7 +151,14 @@ struct Writer {
                         Right { " style=\"text-align:right\">" }
                     },
                 )
-                if i < cells.len() { self.write_text(&cells[i]) }
+                if let cell = cell {
+                    // Here, `\|` is just a `|`, also in code.
+                    if cell.contains("\\|") {
+                        self.write_text(&cell.replace("\\|", "|"))
+                    } else {
+                        self.write_text(cell)
+                    }
+                }
                 self.add(row == 0 ? "</th>\n" : "</td>\n")
             }
             self.add(row == 0 ? "</tr>\n</thead>\n" : "</tr>\n")
@@ -170,16 +185,20 @@ struct Writer {
 /// Tells if there are no blank lines between the items of a list, or between the blocks in an item.
 fn is_tight(blocks: &[Block], list: usize) -> bool {
     if has_gap(blocks, list) { return false }
-    for item in &blocks[list].kids {
+    let mut item = blocks[list].first_kid
+    while item != 0 {
         if has_gap(blocks, item) { return false }
+        item = blocks[item].next
     }
     return true
 }
 
 fn has_gap(blocks: &[Block], i: usize) -> bool {
-    let kids = &blocks[i].kids
-    for k in 1..kids.len() {
-        if blocks[kids[k]].first_line != blocks[kids[k - 1]].last_line + 1 { return true }
+    let mut kid = blocks[i].first_kid
+    while kid != 0 {
+        let next = blocks[kid].next
+        if next != 0 && blocks[next].first_line != blocks[kid].last_line + 1 { return true }
+        kid = next
     }
     return false
 }

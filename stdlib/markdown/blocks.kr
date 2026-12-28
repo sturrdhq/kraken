@@ -27,7 +27,7 @@ struct Fence {
     size: usize
     indent: usize
     // What is after the opening fence, such as the language.
-    info: str
+    info: &str
 }
 
 /// Where the text in a column of a table goes.
@@ -36,11 +36,19 @@ enum Side { Normal, Left, Center, Right }
 struct Block {
     kind: Kind
     parent: usize
-    kids: [usize]
-    text: str
+    // The blocks in it: the first, the last, and from each one the next. It is 0 if there is none, because the
+    // page is in no other block.
+    first_kid: usize
+    last_kid: usize
+    next: usize
+    // Where its text is in `Reader.text`.
+    start: usize
+    end: usize
     is_open: bool
     first_line: int
     last_line: int
+
+    fn is_empty(&self) -> bool { return self.start == self.end }
 }
 
 /// How a line goes on with an open block.
@@ -54,6 +62,9 @@ enum Found { Nothing, Holder, Text, Line }
 /// describes. Each line first goes on with the blocks that are open, and can then start new ones.
 struct Reader {
     blocks: [Block]
+    // The text of all blocks, one after the other. Only the last open block gets more text, so each has its
+    // text in one piece.
+    text: str
     // What the names in links such as `[text][name]` stand for.
     links: [str: Link]
     // The last open block. The first block is the page.
@@ -74,17 +85,9 @@ struct Reader {
     indent: usize
 
     fn read(text: &str) -> Reader {
-        let page = Block(
-            kind: Kind.Page,
-            parent: 0,
-            kids: [],
-            text: str(""),
-            is_open: true,
-            first_line: 1,
-            last_line: 0,
-        )
         let mut reader = Reader(
-            blocks: [page],
+            blocks: [new_block(Kind.Page, 0, 0, 1)],
+            text: str(""),
             links: [:],
             tip: 0,
             here: 0,
@@ -97,6 +100,7 @@ struct Reader {
             next: 0,
             indent: 0,
         )
+        reader.text.reserve(text.len())
         for line in text.lines() { reader.read_line(line) }
         while reader.tip != 0 { reader.finish(reader.line_number) }
         return reader
@@ -110,9 +114,9 @@ struct Reader {
         self.in_tab = false
         self.here = 0
         let mut levels = 0
-        while !self.blocks[self.here].kids.is_empty() {
-            let last = self.blocks[self.here].kids[self.blocks[self.here].kids.len() - 1]
-            if !self.blocks[last].is_open { break }
+        while true {
+            let last = self.blocks[self.here].last_kid
+            if last == 0 || !self.blocks[last].is_open { break }
             self.find_next()
             let next = self.goes_on(last)
             if next == Next.Ends { return }
@@ -157,7 +161,7 @@ struct Reader {
             Item(indent) {
                 if is_blank {
                     // An item can start with one blank line, but not with two.
-                    if self.blocks[i].kids.is_empty() { return Next.No }
+                    if self.blocks[i].last_kid == 0 { return Next.No }
                     self.move_to_next()
                     return Next.Yes
                 }
@@ -238,7 +242,8 @@ struct Reader {
         if before < title_end || title_end == start { end = before }
         self.close_rest()
         self.add_block(Kind.Heading(level as int))
-        self.blocks[self.tip].text = self.line[start..end].copy()
+        self.text.push_str(self.line[start..end])
+        self.blocks[self.tip].end = self.text.len()
         return true
     }
 
@@ -249,7 +254,7 @@ struct Reader {
         let end = after_spaces(self.line, self.next + count(self.line, self.next, c))
         if end < self.line.len() { return false }
         self.take_links(self.here)
-        if self.blocks[self.here].text.is_empty() { return false }
+        if self.blocks[self.here].is_empty() { return false }
         self.blocks[self.here].kind = Kind.Heading(c == '=' ? 1 : 2)
         self.finish(self.line_number)
         return true
@@ -267,7 +272,7 @@ struct Reader {
                 if at(self.line, i) == '`' { return false }
             }
         }
-        let info = self.line[start..before_spaces(self.line, start, self.line.len())].copy()
+        let info = self.line[start..before_spaces(self.line, start, self.line.len())]
         let fence = Fence(is_tilde: mark == '~', size: size, indent: self.indent, info: info)
         self.close_rest()
         self.add_block(Kind.FencedCode(fence))
@@ -338,23 +343,25 @@ struct Reader {
     /// Makes a table if this line is `| --- | --- |` and the line before it has as many cells.
     fn start_table(&mut self) -> bool {
         let sides = read_sides(self.line[self.next..self.line.len()]) else { return false }
-        let paragraph = &self.blocks[self.here].text
+        let paragraph = &self.blocks[self.here]
         // Each line of a paragraph has a line end after it.
-        let end = paragraph.len() - 1
-        let mut start = end
-        while start > 0 && at(paragraph, start - 1) != '\n' { start -= 1 }
-        let header = paragraph[start..end].copy()
-        if !has_bar(&header) || read_cells(&header).len() != sides.len() { return false }
-        let rest = paragraph[0..start].copy()
-        if rest.is_empty() {
+        let end = paragraph.end
+        let mut start = end - 1
+        while start > paragraph.start && at(&self.text, start - 1) != '\n' { start -= 1 }
+        let header = self.text[start..end - 1]
+        if !header.contains("|") || count_cells(header) != sides.len() { return false }
+        if start == paragraph.start {
             self.blocks[self.here].kind = Kind.Table(sides)
             return true
         }
-        self.blocks[self.here].text = rest
+        // The last line goes from the paragraph to the table.
+        self.blocks[self.here].end = start
         self.finish(self.line_number - 2)
         self.add_block(Kind.Table(sides))
-        self.blocks[self.tip].first_line = self.line_number - 1
-        self.blocks[self.tip].text = f"{header}\n"
+        let table = &mut self.blocks[self.tip]
+        table.first_line = self.line_number - 1
+        table.start = start
+        table.end = end
         return true
     }
 
@@ -425,18 +432,18 @@ struct Reader {
 
     /// Adds the rest of the line to the last block.
     fn add_line(&mut self) {
-        let text = &mut self.blocks[self.tip].text
         let mut start = self.used
         if self.in_tab {
-            for _ in 0..4 - self.column % 4 { text.push(' ') }
+            for _ in 0..4 - self.column % 4 { self.text.push(' ') }
             start += 1
         }
-        text.push_str(self.line[start..self.line.len()])
-        text.push('\n')
+        self.text.push_str(self.line[start..self.line.len()])
+        self.text.push('\n')
+        self.blocks[self.tip].end = self.text.len()
     }
 
     /// Adds a block inside the last open one that can hold it.
-    fn add_block(&mut self, kind: Kind) {
+    fn add_block(&mut self from kind, kind: Kind) {
         let mut is_item = false
         when &kind {
             Item(_) { is_item = true }
@@ -444,16 +451,10 @@ struct Reader {
         }
         while !self.can_hold(self.tip, is_item) { self.finish(self.line_number - 1) }
         let new = self.blocks.len()
-        self.blocks[self.tip].kids.push(new)
-        self.blocks.push(Block(
-            kind: kind,
-            parent: self.tip,
-            kids: [],
-            text: str(""),
-            is_open: true,
-            first_line: self.line_number,
-            last_line: self.line_number,
-        ))
+        let last = self.blocks[self.tip].last_kid
+        if last == 0 { self.blocks[self.tip].first_kid = new } else { self.blocks[last].next = new }
+        self.blocks[self.tip].last_kid = new
+        self.blocks.push(new_block(kind, self.tip, self.text.len(), self.line_number))
         self.tip = new
     }
 
@@ -483,29 +484,28 @@ struct Reader {
         when &self.blocks[i].kind {
             Paragraph {
                 self.take_links(i)
-                if self.blocks[i].text.is_empty() { self.blocks[i].kind = Kind.Links }
+                if self.blocks[i].is_empty() { self.blocks[i].kind = Kind.Links }
             }
             // Blank lines after the last block are not part of these.
             List(_) { self.blocks[i].last_line = self.last_line_inside(i) }
             Item(_) { self.blocks[i].last_line = self.last_line_inside(i) }
             IndentedCode {
-                let text = &self.blocks[i].text
-                let mut end = 0usize
+                let block = &mut self.blocks[i]
+                let mut end = block.start
                 let mut lines = 0
                 let mut lines_with_text = 0
-                let mut line_start = 0usize
-                for j in 0..text.len() {
-                    if at(text, j) != '\n' { continue }
+                let mut line_end = block.start
+                // `lines` would leave out a carriage return at the end.
+                for text in self.text[block.start..block.end].split("\n") {
                     lines += 1
-                    if !is_blank(text[line_start..j]) {
+                    line_end += text.len() + 1
+                    if !is_blank(text) {
                         lines_with_text = lines
-                        end = j + 1
+                        end = line_end
                     }
-                    line_start = j + 1
                 }
-                let code = text[0..end].copy()
-                self.blocks[i].text = code
-                self.blocks[i].last_line = self.blocks[i].first_line + lines_with_text - 1
+                block.end = end
+                block.last_line = block.first_line + lines_with_text - 1
             }
             _ {}
         }
@@ -513,19 +513,32 @@ struct Reader {
 
     /// Takes lines such as `[name]: /address` away from the start of a paragraph, and keeps the links.
     fn take_links(&mut self, i: usize) {
+        let block = &mut self.blocks[i]
+        let text = self.text[block.start..block.end]
         let mut end = 0usize
-        while at(&self.blocks[i].text, end) == '[' {
-            end = read_definition(&self.blocks[i].text, end, &mut self.links) else { break }
+        while at(text, end) == '[' {
+            end = read_definition(text, end, &mut self.links) else { break }
         }
-        if end > 0 {
-            let rest = self.blocks[i].text[end..self.blocks[i].text.len()].copy()
-            self.blocks[i].text = rest
-        }
+        block.start += end
     }
 
     fn last_line_inside(&self, i: usize) -> int {
         let block = &self.blocks[i]
-        if block.kids.is_empty() { return block.first_line }
-        return self.blocks[block.kids[block.kids.len() - 1]].last_line
+        return block.last_kid == 0 ? block.first_line : self.blocks[block.last_kid].last_line
     }
+}
+
+fn new_block(kind: Kind, parent: usize, start: usize, line: int) -> Block from kind {
+    return Block(
+        kind: kind,
+        parent: parent,
+        first_kid: 0,
+        last_kid: 0,
+        next: 0,
+        start: start,
+        end: start,
+        is_open: true,
+        first_line: line,
+        last_line: line,
+    )
 }

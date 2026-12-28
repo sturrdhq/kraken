@@ -6,9 +6,9 @@ fn read_sides(line: &str) -> [Side]? {
     // `- |` is a list, and so is a `-` alone.
     if at(line, 0) == '-' && (line.len() == 1 || is_space(at(line, 1))) { return none }
     let mut sides: [Side] = []
-    let parts = split_cells(line)
+    let parts = line.split("|")
     for i in 0..parts.len() {
-        let part = without_spaces(&parts[i])
+        let part = without_spaces(parts[i])
         if part.is_empty() {
             // There can be a `|` before the first column and after the last one.
             if i == 0 || i == parts.len() - 1 { continue }
@@ -27,42 +27,34 @@ fn read_sides(line: &str) -> [Side]? {
     return sides
 }
 
-/// Returns the text in each cell of a row. The first and last `|` can be left out.
-fn read_cells(line: &str) -> [str] {
-    let parts = split_cells(without_spaces(line))
-    let first: usize = parts[0].is_empty() ? 1 : 0
-    let mut end = parts.len()
-    if end > first && parts[end - 1].is_empty() { end -= 1 }
-    let mut cells: [str] = []
-    for i in first..end { cells.push(without_spaces(&parts[i]).copy()) }
-    return cells
-}
+/// The cells of a row such as `| one | two |`. The first and last `|` can be left out.
+struct Cells {
+    line: &str
+    at: usize
 
-/// Splits a row at each `|`. A cell can have one in it as `\|`, also inside code.
-fn split_cells(line: &str) -> [str] {
-    let mut parts: [str] = []
-    let mut part = str("")
-    let mut start = 0usize
-    for i in 0..line.len() {
-        if at(line, i) != '|' { continue }
-        if i > 0 && at(line, i - 1) == '\\' {
-            part.push_str(line[start..i - 1])
-            start = i
-            continue
+    fn read(line: &str) -> Cells {
+        let row = without_spaces(line)
+        return Cells(line: row, at: at(row, 0) == '|' ? 1 : 0)
+    }
+
+    /// Returns the next cell. It ends at a `|`, but not at one that is written as `\|`, also inside code.
+    fn next(&mut self) -> &str? from self.line {
+        if self.at >= self.line.len() { return none }
+        let start = self.at
+        let mut end = start
+        while end < self.line.len() && (at(self.line, end) != '|' || is_escaped(self.line, end)) {
+            end += 1
         }
-        part.push_str(line[start..i])
-        parts.push(part)
-        part = str("")
-        start = i + 1
+        self.at = end + 1
+        return without_spaces(self.line[start..end])
     }
-    part.push_str(line[start..line.len()])
-    parts.push(part)
-    return parts
 }
 
-fn has_bar(line: &str) -> bool {
-    for i in 0..line.len() {
-        if at(line, i) == '|' { return true }
-    }
-    return false
+/// Tells if there is a backslash before the `|` at `i`.
+fn is_escaped(line: &str, i: usize) -> bool { return i > 0 && at(line, i - 1) == '\\' }
+
+fn count_cells(line: &str) -> usize {
+    let mut cells = 0usize
+    for _ in Cells.read(line) { cells += 1 }
+    return cells
 }

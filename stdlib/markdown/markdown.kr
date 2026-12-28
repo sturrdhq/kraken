@@ -29,11 +29,13 @@ pub fn render(text: &str) -> Page {
     let room = text.len() > 100000 ? text.len() : 100000
     let mut writer = Writer(
         page: &mut page,
+        blocks: &reader.blocks,
+        text: &reader.text,
         links: &reader.links,
         room: room,
         slugs: [:],
         empty_cells: 0,
     )
-    writer.write_blocks(&reader.blocks, 0, false)
+    writer.write_blocks(0, false)
     return page
 }
