@@ -100,7 +100,8 @@ struct Server {
 
 fn wait_until(count: &Mutex[int], most: int) {
     for _ in 0..4000 {
-        if count.with_lock(|n| *n) >= most { return }
+        let now: int = count.with_lock(|n| *n)
+        if now >= most { return }
         sync.sleep_ms(5)
     }
     print("failed: waited too long")
