@@ -259,7 +259,7 @@ pub const METHODS: &[Method] = &[
         "from_utf8",
         "from_utf8(bytes: &[u8]) -> str?",
         false,
-        "A new text with these bytes, or `none` if they aren't valid UTF-8.",
+        "A new text with a copy of these bytes, or `none` if they aren't valid UTF-8.",
     ),
     method(
         On::CharType,
@@ -765,6 +765,15 @@ pub const METHODS: &[Method] = &[
         "The text that `print` and `f\"{value}\"` show for this value.",
     ),
 ];
+
+/// The other form of `str.from_utf8`, for a list that is given away. It isn't in `METHODS`, where each name is there once.
+pub const FROM_OWN_BYTES: Method = method(
+    On::StrType,
+    "from_utf8",
+    "from_utf8(bytes: [u8]) -> str fails [u8]",
+    false,
+    "Turns a list that you own into text, without copying it. If the bytes aren't valid UTF-8, the error is the list.",
+);
 
 /// The built-in methods that can be called on something of this type. A module and the name of a type
 /// aren't values, so they have none, except for `char.from` and `str.from_utf8`.
@@ -1614,6 +1623,8 @@ pub struct Analysis {
     pub held: HashMap<SymbolId, SymbolId>,
     /// For each call of something generic, by where its name starts: what its type parameters are.
     pub filled: HashMap<usize, Types>,
+    /// Each `str.from_utf8` that takes its list over, by where its name starts.
+    pub taken_over: HashSet<usize>,
     /// Each `fields()` of an `impl Codable` in the open file: the struct, and the body of the function.
     pub json_fields: Vec<(SymbolId, Span)>,
     /// Each call in a `for` that makes a list of the library, by its name, and the function that gives the
@@ -1713,6 +1724,7 @@ impl Analysis {
             called: walker.called,
             held: walker.held,
             filled: walker.filled,
+            taken_over: walker.taken_over,
             json_fields: walker.json_fields,
             lists: walker.lists,
             text_args: walker.text_args,
@@ -2481,6 +2493,7 @@ struct Walker {
     /// The type parameters that can be used here, innermost last.
     type_params: Vec<SymbolId>,
     filled: HashMap<usize, Types>,
+    taken_over: HashSet<usize>,
     json_fields: Vec<(SymbolId, Span)>,
     lists: Vec<(Span, &'static str)>,
     text_args: Vec<TextArg>,
@@ -6567,7 +6580,12 @@ impl Walker {
             self.expect(&key.value, key_ty);
             self.expect(&value.value, value_ty);
         }
-        let bytes = || Ty::reference(false, Ty::List(Box::new(Ty::named("u8"))));
+        let own_bytes = || Ty::List(Box::new(Ty::named("u8")));
+        let bytes = || Ty::reference(false, own_bytes());
+        let takes_over = method.name == "from_utf8" && matches!(&actual[..], [(Ty::List(_), _)]);
+        if takes_over {
+            self.taken_over.insert(method.span.start);
+        }
         let wanted = match (method.name.as_str(), &target) {
             ("push", Ty::List(item)) => Some((**item).clone()),
             ("append", Ty::List(_)) => Some(target.clone()),
@@ -6582,6 +6600,7 @@ impl Walker {
             ("get" | "contains" | "remove", Ty::Map(key, _)) => Some((**key).clone()),
             ("push", _) if is_text => Some(Ty::named("char")),
             ("from", Ty::TypeName(..)) => Some(Ty::named("u32")),
+            ("from_utf8", Ty::TypeName(..)) if takes_over => Some(own_bytes()),
             ("from_utf8", Ty::TypeName(..)) => Some(bytes()),
             ("byte" | "slice", _) if is_text => Some(Ty::named("usize")),
             (
@@ -6641,6 +6660,7 @@ impl Walker {
             ("parse_int", _) => Ty::opt(Ty::named("int")),
             ("parse_float", _) => Ty::opt(Ty::named("float")),
             ("from", _) => Ty::opt(Ty::named("char")),
+            ("from_utf8", _) if takes_over => Ty::Fails(Box::new(Ty::named("str")), Box::new(own_bytes())),
             ("from_utf8", _) => Ty::opt(Ty::named("str")),
             (
                 "abs" | "sqrt" | "floor" | "ceil" | "round" | "min" | "max" | "wrapping_add"
@@ -8183,10 +8203,11 @@ pub(crate) mod tests {
     fn text_methods_match_the_compiler() {
         use crate::types::TextOp;
         let mut found = 0;
-        for m in METHODS {
+        for m in METHODS.iter().chain([&FROM_OWN_BYTES]) {
             let op = match m.on {
                 On::Text => TextOp::method(m.name),
                 On::CharType => TextOp::of_type("char"),
+                On::StrType if m.signature == FROM_OWN_BYTES.signature => Some(TextOp::TakeUtf8),
                 On::StrType => TextOp::of_type("str"),
                 _ => continue,
             };
@@ -8199,7 +8220,7 @@ pub(crate) mod tests {
             let sig = op.sig();
             let params = sig.params.iter().filter(|p| p.0 != "self");
             let params: Vec<String> = params.map(|p| format!("{}: {}", p.0, p.1)).collect();
-            let result = sig.return_type.to_string();
+            let result = sig.result().to_string();
             let result = result.replace("i64", "int").replace("f64", "float");
             let end = match &result[..] {
                 "void" => String::new(),
@@ -8210,7 +8231,7 @@ pub(crate) mod tests {
             assert_eq!(m.changes, op.changes(), "{}", m.name);
             found += 1;
         }
-        assert_eq!(found, 17);
+        assert_eq!(found, 18);
     }
 
     /// The new methods of lists and maps, and `replace`, have the same names and types in the compiler.
