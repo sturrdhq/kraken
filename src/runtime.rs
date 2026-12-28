@@ -2446,15 +2446,22 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
  *   `isnan` first, then `signbit` if a == b        16 / 17 / 15
  *   `a < b`, then `b < a`, each with a jump        5.6 / 95 / 101
  *   no jumps: masks, choices, or both orders       37 to 103 / 6.4 to 15 / 17 to 22
- * `__builtin_fminimum_num` of clang 20 and 21 gives the wrong zero. */
+ * `__builtin_fminimum_num` of clang 20 and 21 gives the wrong zero.
+ *
+ * On ARM the processor knows it, but clang 14 to 18 don't: if they know both numbers while they build, they
+ * calculate the result themselves and take the first zero. clang 19 to 21 are right. So a -0.0 that is known goes
+ * the long way. One case is left: a loop whose numbers are all known. clang writes out its rounds one after the
+ * other, from about 9 rounds on only after it has answered `__builtin_constant_p`. Always going the long way would be
+ * right there too, but the larger of each pair then takes 1.25 times as long, and `x.max(0.0).min(1.0)` 2.8 times. */
 #if defined(__aarch64__)
-#define KR_KNOWS_ZEROS true
+#define KR_IS_KNOWN_MINUS_ZERO(x) (__builtin_constant_p(x) && (x) == 0 && signbit(x))
+#define KR_KNOWS_ZEROS(a, b) (!KR_IS_KNOWN_MINUS_ZERO(a) && !KR_IS_KNOWN_MINUS_ZERO(b))
 #else
-#define KR_KNOWS_ZEROS false
+#define KR_KNOWS_ZEROS(a, b) false
 #endif
 #define KR_MIN_MAX(name, type, bits, op, c_name)                              \
     KR_UNUSED static inline type name(type a, type b) {                       \
-        if (KR_KNOWS_ZEROS || a != b) return c_name(a, b);                    \
+        if (KR_KNOWS_ZEROS(a, b) || a != b) return c_name(a, b);              \
         bits x, y;                                                            \
         memcpy(&x, &a, sizeof(x));                                            \
         memcpy(&y, &b, sizeof(y));                                            \

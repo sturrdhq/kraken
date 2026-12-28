@@ -123,8 +123,8 @@ pub struct Response {
     /// too many connections are taken over already, it is `503 Service Unavailable`, see
     /// `ServerConfig.max_taken_connections`.
     ///
-    /// A panic in `run` ends only this visitor. If you have made more handles with `Connection.share`, the
-    /// connection stays open until the last one is gone or calls `shutdown`.
+    /// A panic in `run` ends only this visitor. If you have made more handles with `Connection.share` or
+    /// `Connection.writer`, the connection stays open until the last one is gone or calls `shutdown`.
     ///
     /// The limits of the server don't count for the connection any more. So give each wait a time, because a visitor who
     /// is gone doesn't always say so.

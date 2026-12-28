@@ -4,6 +4,7 @@
  *   net_test errors       what can go wrong
  *   net_test limits       time limits
  *   net_test parts        writing two texts at once, with a limit for each part
+ *   net_test large        reading much at once, and how large the list gets
  *   net_test closing      ending connections, from both sides
  *   net_test stop         asking the program to stop
  *   net_test stop_time    how long ago that was, for threads that hear of it at the same moment
@@ -744,6 +745,247 @@ static void parts(void) {
 }
 
 /* ---- closing ---- */
+
+/* Writes `len` bytes of the text that `fill` makes, from `start` on, and waits until all of them can be read at `to`. */
+static void large_arrives(int from, int to, size_t len, size_t start) {
+    KrStr text = {NULL, 0, 0};
+    fill(&text, len, start);
+    CHECK(kr_net_write(from, view(&text), 60000) == 0, "write");
+    int64_t begins = kr_time_timer_ns();
+    int there = 0;
+    while ((size_t)there < len) {
+        CHECK(ioctl(to, FIONREAD, &there) == 0 && ms_since(begins) < 60000, "it arrives");
+        kr_time_sleep_ms(1);
+    }
+    kr_str_drop(&text);
+}
+
+static void large_is(const KrStr* got, size_t len) {
+    KrStr all = {NULL, 0, 0};
+    fill(&all, len, 0);
+    CHECK(got->len == len && memcmp(got->ptr, all.ptr, len) == 0, "every byte in its place");
+    kr_str_drop(&all);
+}
+
+static atomic_ullong large_bytes;
+static atomic_ullong large_sum;
+static atomic_int large_readers;
+
+/* Reads until the end, and throws the list away now and then. */
+static void large_reads(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got = {NULL, 0, 0};
+    for (size_t n = 1, i = 0; n > 0; i++) {
+        got.len = 0;
+        CHECK(kr_net_read(fd, &got, i % 4 == 0 ? 30000 : SIZE_MAX, 20000, &n) == 0 && n == got.len, "one of two readers");
+        unsigned long long sum = 0;
+        for (size_t at = 0; at < n; at++) sum += got.ptr[at];
+        atomic_fetch_add(&large_sum, sum);
+        atomic_fetch_add(&large_bytes, n);
+        if (i % 3 != 0) continue;
+        kr_str_drop(&got);
+        got = (KrStr){NULL, 0, 0};
+    }
+    kr_str_drop(&got);
+    kr_net_close(&fd);
+    atomic_fetch_sub(&large_readers, 1);
+}
+
+/* Two handles read from one connection at the same moment, so each can take what the other one has just counted. Every
+ * byte still arrives once, and nobody sleeps on although something is there. */
+static void large_together(void) {
+    static const size_t sizes[] = {20, 60000, 100000, 3, KR_NET_MOST, 40000, 1, KR_NET_MOST + 1u, 180000, 9000};
+    for (int round = 0; round < 40; round++) {
+        int a;
+        int b;
+        room_to_read = 200000;
+        pair(&b, &a);
+        room_to_read = 0;
+        atomic_store(&large_bytes, 0);
+        atomic_store(&large_sum, 0);
+        atomic_store(&large_readers, 2);
+        int second = kr_net_share(a);
+        kr_spawn(large_reads, &a, sizeof(a));
+        kr_spawn(large_reads, &second, sizeof(second));
+        unsigned long long bytes = 0;
+        unsigned long long sum = 0;
+        for (size_t i = 0; i < 40; i++) {
+            KrStr text = {NULL, 0, 0};
+            fill(&text, sizes[(i * 7 + (size_t)round) % (sizeof(sizes) / sizeof(sizes[0]))], i);
+            for (size_t at = 0; at < text.len; at++) sum += text.ptr[at];
+            bytes += text.len;
+            CHECK(kr_net_write(b, view(&text), 20000) == 0, "write");
+            kr_str_drop(&text);
+            /* Often both readers sleep when the next one arrives. */
+            if (i % 3 == 0) kr_time_sleep_ms(1);
+        }
+        kr_net_close(&b);
+        for (int64_t from = kr_time_timer_ns(); atomic_load(&large_readers) > 0;) {
+            CHECK(ms_since(from) < 60000, "both hear of the end");
+            kr_time_sleep_ms(1);
+        }
+        CHECK(atomic_load(&large_bytes) == bytes && atomic_load(&large_sum) == sum, "every byte once");
+    }
+}
+
+static void large(void) {
+    enum { LEN = 60000, PART = 16384 };
+    int a;
+    int b;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    /* The end that reads is the one that `room_to_read` is for. */
+    room_to_read = 200000;
+    pair(&b, &a);
+    room_to_read = 0;
+    /* On Linux, both ends can be ready at once. Then nobody has waited for this one yet, so nothing is known about it. */
+    CHECK(kr_net_read(a, &got, 1, 1, &n) == ETIMEDOUT, "nothing is there yet");
+
+    /* A list grows with what has arrived, not with what the caller would take. */
+    large_arrives(b, a, 20, 0);
+    CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == 20 && got.cap <= 40, "a small message");
+    got.len = 0;
+    large_arrives(b, a, PART, 0);
+    CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == PART && got.cap == PART, "16 KB");
+    large_is(&got, PART);
+    CHECK(kr_net_read(a, &got, SIZE_MAX, 0, &n) == ETIMEDOUT && got.cap == PART, "nothing is left");
+
+    /* About as much as one read takes. If it takes just that, it still knows that nothing is left. The report about the
+     * bytes can come after the read, so it has several tries for that. */
+    for (int i = -1; i <= 1; i++) {
+        size_t len = i < 0 ? KR_NET_MOST - 1u : KR_NET_MOST + (size_t)i;
+        bool knows = kr_task_here() == NULL;
+        for (int round = 0; round == 0 || (!knows && round < 200); round++) {
+            kr_str_drop(&got);
+            got = (KrStr){NULL, 0, 0};
+            large_arrives(b, a, len, 0);
+            CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == len && got.cap <= len + 1, "one read or two");
+            large_is(&got, len);
+            if (kr_poll_is_empty(kr_poll_state(a))) knows = true;
+            CHECK(kr_net_read(a, &got, SIZE_MAX, 0, &n) == ETIMEDOUT, "nothing is left");
+        }
+        CHECK(knows, "it knows that");
+    }
+    kr_str_drop(&got);
+    got = (KrStr){NULL, 0, 0};
+
+    /* It takes all that is there. */
+    large_arrives(b, a, LEN, 0);
+    CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == LEN && got.cap == LEN + 1, "a large message");
+    large_is(&got, LEN);
+    CHECK(kr_net_read(a, &got, SIZE_MAX, 0, &n) == ETIMEDOUT, "nothing is left");
+
+    /* After a large one, a small one still gets a small list. The next large one goes straight to its place. */
+    for (int i = 0; i < 9; i++) {
+        kr_str_drop(&got);
+        got = (KrStr){NULL, 0, 0};
+        size_t len = i % 3 == 0 ? 20 : LEN - (size_t)i;
+        large_arrives(b, a, len, 0);
+        CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == len && got.cap <= len + 20, "one after the other");
+        large_is(&got, len);
+        CHECK(kr_net_read(a, &got, SIZE_MAX, 0, &n) == ETIMEDOUT, "nothing is left");
+        KrPollFile* f = kr_poll_known(a);
+        if (f != NULL) CHECK(atomic_load(&f->large) == (len > 20), "it still knows how large the last one was");
+    }
+
+    /* It never takes more than it should. The list at most doubles, as it always does. */
+    kr_str_drop(&got);
+    got = (KrStr){NULL, 0, 0};
+    large_arrives(b, a, LEN, 0);
+    CHECK(kr_net_read(a, &got, 20000, 10000, &n) == 0 && n == 20000, "as much as it wants");
+    CHECK(!kr_poll_is_empty(kr_poll_state(a)), "it doesn't think that this was all");
+    CHECK(kr_net_read(a, &got, LEN - 20000, 10000, &n) == 0 && n == LEN - 20000, "the last ones");
+    CHECK(got.cap <= 2 * LEN, "not more room than that");
+    large_is(&got, LEN);
+    kr_str_drop(&got);
+
+    /* A list that has the room already takes it with one read. */
+    got = (KrStr){NULL, 0, 0};
+    kr_text_reserve(&got, LEN + 1);
+    const uint8_t* place = got.ptr;
+    got.len = 0;
+    large_arrives(b, a, LEN, 0);
+    CHECK(kr_net_read(a, &got, 50000, 10000, &n) == 0 && n == 50000, "as much as it wants");
+    CHECK(!kr_poll_is_empty(kr_poll_state(a)), "it doesn't think that this was all");
+    CHECK(kr_net_read(a, &got, LEN - 50000, 10000, &n) == 0 && n == LEN - 50000, "the last ones");
+    CHECK(got.ptr == place && got.cap == LEN + 1, "in the same place");
+    large_is(&got, LEN);
+
+    /* What it has learned from that must not hide what comes next. */
+    large_arrives(b, a, 5, LEN);
+    CHECK(kr_net_read(a, &got, 1, 10000, &n) == 0 && n == 1, "one more byte");
+    CHECK(kr_net_read(a, &got, 100, 10000, &n) == 0 && n == 4, "four more");
+    large_is(&got, LEN + 5);
+    kr_str_drop(&got);
+
+    /* There is room for more than a part, but not for all. */
+    got = (KrStr){NULL, 0, 0};
+    kr_text_reserve(&got, 20000);
+    large_arrives(b, a, LEN, 0);
+    CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == LEN && got.cap == LEN + 1, "all of it");
+    large_is(&got, LEN);
+    got.len = 0;
+    large_arrives(b, a, LEN, 0);
+    int64_t now = 0;
+    CHECK(kr_net_read_now(a, &got, SIZE_MAX, &now) == 0 && now == LEN, "without waiting");
+    large_is(&got, LEN);
+    CHECK(kr_net_read_now(a, &got, SIZE_MAX, &now) == 0 && now == -1, "nothing is left");
+
+    /* The end comes together with the bytes. */
+    for (int i = 0; i < 3; i++) {
+        size_t len = i == 0 ? LEN : i == 1 ? LEN + 1 : PART;
+        got.len = 0;
+        large_arrives(b, a, len, 0);
+        CHECK(kr_net_end_writing(b) == 0, "the end");
+        kr_time_sleep_ms(20);
+        while (kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n > 0) {}
+        CHECK(n == 0, "it hears of the end");
+        large_is(&got, len);
+        kr_net_close(&a);
+        kr_net_close(&b);
+        room_to_read = 200000;
+        pair(&b, &a);
+        room_to_read = 0;
+    }
+
+    /* The same limit on a new connection. There, any read that gives less than it asked for shows that nothing is left,
+     * so what it asked for has to be right. */
+    kr_str_drop(&got);
+    got = (KrStr){NULL, 0, 0};
+    large_arrives(b, a, LEN, 0);
+    CHECK(kr_net_read(a, &got, 20000, 10000, &n) == 0 && n == 20000, "as much as it wants");
+    CHECK(!kr_poll_is_empty(kr_poll_state(a)), "it doesn't think that this was all");
+    CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == LEN - 20000, "the last ones");
+    large_is(&got, LEN);
+
+    /* It closes without any time left, while another large message hasn't been read. The other side still gets the
+     * answer and hears of the end. Its own list has room from the first time on. */
+    KrStr answer = {NULL, 0, 0};
+    fill(&answer, LEN, 0);
+    for (int i = 0; i < 3; i++) {
+        got.len = 0;
+        large_arrives(b, a, LEN, 0);
+        CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == LEN, "a large message");
+        large_arrives(b, a, i == 0 ? LEN : i == 1 ? 2 * LEN : 20, 0);
+        CHECK(kr_net_write(a, view(&answer), 10000) == 0, "an answer");
+        kr_net_finish(&a, 0);
+        got.len = 0;
+        int err;
+        while ((err = kr_net_read(b, &got, SIZE_MAX, 10000, &n)) == 0 && n > 0) {}
+        CHECK(err == 0, "the end and no error");
+        large_is(&got, LEN);
+        kr_net_close(&b);
+        room_to_read = 200000;
+        pair(&b, &a);
+        room_to_read = 0;
+    }
+    kr_str_drop(&answer);
+    kr_net_close(&a);
+    kr_net_close(&b);
+    kr_str_drop(&got);
+    large_together();
+}
 
 static void* send_a_lot(void* arg) {
     int fd = *(int*)arg;
@@ -2988,9 +3230,40 @@ static void handle_writes(void* args) {
         CHECK(kr_net_write(h.fd, (KrStrView){text, sizeof(text)}, 20000) == 0, "write");
         if (h.number % 2 == 0) kr_task_yield();
     }
+    if (h.number % 2 != 0) kr_net_reads_again(h.fd);
     if (h.number % 3 == 0) kr_net_finish(&h.fd, 0);
     else kr_net_close(&h.fd);
     CHECK(h.fd == -1, "it has given back its handle");
+}
+
+/* Who only writes doesn't count. */
+static void handles_readers(void) {
+    int a;
+    int b;
+    pair(&a, &b);
+    CHECK(kr_net_readers(a) == 1, "a connection with one handle");
+    int second = kr_net_share(a);
+    CHECK(kr_net_readers(a) == 2, "both can read");
+    int writer = kr_net_reads_no_more(kr_net_share(second));
+    int other = kr_net_reads_no_more(kr_net_share(writer));
+    CHECK(kr_net_readers(a) == 2, "writers don't count");
+    kr_net_close(&second);
+    CHECK(kr_net_readers(a) == 1, "only the first one is left");
+    kr_net_reads_again(writer);
+    kr_net_finish(&writer, 0);
+    CHECK(kr_net_readers(a) == 1, "a writer goes");
+    kr_net_close(&a);
+    CHECK(kr_net_readers(other) == 0, "nobody can read");
+    CHECK(kr_net_write(other, lit("x"), 1000) == 0, "it can still write");
+    CHECK(kr_net_wait(b, 20000) == 0, "it arrives");
+    expect(b, "x");
+    kr_net_reads_again(other);
+    kr_net_close(&other);
+    CHECK(kr_net_wait(b, 20000) == 0, "the end arrives");
+    expect(b, "");
+    CHECK(kr_net_reads_no_more(other) == -1, "a closed one");
+    kr_net_reads_again(other);
+    kr_net_close(&b);
 }
 
 /* Many write, each with a handle of its own, while one waits to read. The last one closes the connection, and the next
@@ -3007,6 +3280,7 @@ static void handles_storm(void) {
         park_it(reader, -1, &s);
         for (int i = 0; i < HANDLES; i++) {
             Handle h = {kr_net_share(a), i};
+            if (i % 2 != 0) kr_net_reads_no_more(h.fd);
             kr_spawn(handle_writes, &h, sizeof(h));
         }
         kr_net_close(&a);
@@ -3014,6 +3288,7 @@ static void handles_storm(void) {
         size_t n;
         while (got.len < HANDLES * HANDLE_TEXTS * HANDLE_TEXT) {
             CHECK(kr_net_read(b, &got, 65536, 20000, &n) == 0 && n > 0, "all of it arrives");
+            CHECK(kr_net_readers(reader) >= 1, "never fewer than there are");
         }
         for (size_t i = 0; i < got.len; i++) {
             CHECK(got.ptr[i] == got.ptr[i - i % HANDLE_TEXT], "nobody writes into the text of another");
@@ -3023,6 +3298,7 @@ static void handles_storm(void) {
         CHECK(kr_net_write(b, lit("x"), 1000) == 0, "write");
         starts_with(&s, 0);
         others_end();
+        CHECK(kr_net_readers(reader) == 1, "only this one is left");
         expect(reader, "x");
         CHECK(kr_net_wait(b, 0) == ETIMEDOUT, "it is still open");
         kr_net_close(&reader);
@@ -3039,7 +3315,9 @@ static void handle_waits(void* args) {
     KrStr got = {NULL, 0, 0};
     size_t n = 1;
     CHECK(kr_net_wait(fd, 60000) == 0, "it wakes up");
-    CHECK(kr_net_read(fd, &got, 10, 0, &n) == 0 && n == 0, "that is the end");
+    /* After `kr_net_end`, a busy Mac sometimes says that the other side has reset the connection. */
+    int err = kr_net_read(fd, &got, 10, 0, &n);
+    CHECK((err == 0 && n == 0) || err == ECONNRESET, "that is the end");
     kr_net_close(&fd);
 }
 
@@ -3186,6 +3464,7 @@ static void handles(void) {
     int closed = -1;
     CHECK(kr_net_share(closed) == -1, "nothing to share");
     kr_net_end(closed);
+    handles_readers();
     handles_storm();
     handles_end();
     handles_late();
@@ -4057,7 +4336,7 @@ static void unix_only_files(void) {
     int b;
     size_t n;
     KrStr got = {NULL, 0, 0};
-    uint8_t* part = kr_xmalloc(KR_NET_PART + KR_NET_FILES);
+    uint8_t* part = kr_xmalloc(KR_NET_MOST + KR_NET_FILES);
     int listener = unix_on("only_files");
     CHECK(kr_net_unix_connect(lit("only_files"), 10000, &a) == 0, "connect");
     CHECK(kr_net_unix_accept(listener, 10000, &b) == 0, "accept");
@@ -4075,7 +4354,7 @@ static void unix_only_files(void) {
     kr_net_close(&b);
     pthread_join(t, NULL);
     kr_net_close(&listener);
-    kr_free(part, KR_NET_PART + KR_NET_FILES);
+    kr_free(part, KR_NET_MOST + KR_NET_FILES);
 }
 #endif
 
@@ -4088,6 +4367,8 @@ static void unix_files(void) {
     int listener = unix_on("files");
     for (int i = 0; i < 100; i++) {
         KrStr got = {NULL, 0, 0};
+        /* With so much room, nothing would have to go through other memory, if there were no files. */
+        if (i % 3 == 0) kr_text_reserve(&got, 2u * KR_NET_MOST);
         CHECK(kr_net_unix_connect(lit("files"), 10000, &a) == 0, "connect");
         CHECK(kr_net_unix_accept(listener, 10000, &b) == 0, "accept");
         CHECK(kr_net_read(a, &got, 100, 1, &n) == ETIMEDOUT, "nothing is there");
@@ -4241,6 +4522,7 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "errors") == 0) errors();
     else if (strcmp(mode, "limits") == 0) limits();
     else if (strcmp(mode, "parts") == 0) parts();
+    else if (strcmp(mode, "large") == 0) large();
     else if (strcmp(mode, "closing") == 0) closing();
     else if (strcmp(mode, "stop") == 0) stop();
     else if (strcmp(mode, "stop_time") == 0) stop_time();
