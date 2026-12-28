@@ -158,9 +158,9 @@ struct CFn<'a> {
     is_static: bool,
     /// A copy of it would be something else, or would never be used.
     stays_alone: bool,
-    /// Nothing else names it than the only call of it. Then it can be static wherever that call is.
-    has_one_call: bool,
-    /// That call is in a recursion.
+    /// Nothing else names it than the calls in one function. Then it can be static wherever that function is.
+    has_one_caller: bool,
+    /// That function is in a recursion.
     keeps_frame: bool,
 }
 
@@ -203,7 +203,7 @@ impl<'a> CFn<'a> {
             has_jump: false,
             is_static: false,
             stays_alone: false,
-            has_one_call: false,
+            has_one_caller: false,
             keeps_frame: false,
         };
         // Where each block starts, and the lines of each loop: between the start of a block and a jump back to it.
@@ -437,14 +437,16 @@ impl<'a> Placement<'a> {
     }
 
     /// In a small program, clang always puts a function with a single call into its caller. It can't know that there is
-    /// only one if the caller is in another file. Only for calls that run often: everything else that moves would make the
-    /// largest files larger, and the next build with a change in one of them slower.
+    /// only one if the caller is in another file. With several calls in one function, it first puts the values that each
+    /// call gives the same into the function, which is then often short enough to go into each call. Only for calls that
+    /// run often: everything else that moves would make the largest files larger, and the next build with a change in one
+    /// of them slower.
     fn move_to_callers(&mut self) {
-        // The function with the only call of each one. `None` for the ones with more, and if something else names it.
+        // The only function that calls each one. `None` for the ones that more functions call, and if something else names it.
         let mut callers: HashMap<&str, Option<usize>> = HashMap::new();
         for (at, f) in self.functions.iter().enumerate() {
             for name in f.used().iter().filter(|name| self.declared.contains_key(name.text)) {
-                callers.entry(name.text).and_modify(|caller| *caller = None).or_insert(Some(at));
+                callers.entry(name.text).and_modify(|caller| *caller = caller.filter(|by| *by == at)).or_insert(Some(at));
             }
         }
         let others = self.program.others.iter().flat_map(|c| generated_names(c));
@@ -455,7 +457,7 @@ impl<'a> Placement<'a> {
         let is_recursive = self.recursive();
         for f in self.functions.iter_mut().filter(|f| !f.is_static) {
             let caller = callers.get(f.name).copied().flatten();
-            f.has_one_call = caller.is_some();
+            f.has_one_caller = caller.is_some();
             f.keeps_frame = caller.is_some_and(|by| is_recursive[by]);
         }
         let statics: HashSet<(usize, &str)> = self.functions.iter().filter(|f| f.is_static).map(|f| (f.file, f.name)).collect();
@@ -654,7 +656,7 @@ impl<'a> Placement<'a> {
             (files[*at], is_missing[*at]) = (files[*at] + 1, true);
         }
         let is_static = |f: &CFn| {
-            let can_be = |at: &usize| files[*at] == 1 || (f.has_one_call && !is_missing[*at]);
+            let can_be = |at: &usize| files[*at] == 1 || (f.has_one_caller && !is_missing[*at]);
             f.is_static || (!f.keeps_frame && self.declared.get(f.name).is_some_and(can_be))
         };
 
@@ -1005,9 +1007,11 @@ mod tests {
         // Neither, also if the caller is small.
         assert_eq!(place(&Files::new(&[&[("one", large())], &[("caller", cold()), main()]])), [(0, false)]);
         assert_eq!(place(&Files::new(&[&[("one", large())], &[("caller", call("one")), main()]])), [(0, false)]);
-        // It has two calls, in one function or in two files.
-        assert_eq!(place(&Files::new(&[&[("one", large())], &[("caller", caller() + &call("one")), main()]])), [(0, false)]);
+        // It has two calls in one function, as `step(&a, w, &mut b)` and `step(&b, w, &mut a)` in a loop.
+        assert_eq!(place(&Files::new(&[&[("one", large())], &[("caller", caller() + &call("one")), main()]])), [(1, true)]);
+        // Two functions call it, in one file or in two.
         let again = ("main", call("caller") + &call("one"));
+        assert_eq!(place(&Files::new(&[&[("one", large())], &[("caller", caller()), again.clone()]])), [(0, false)]);
         assert_eq!(place(&Files::new(&[&[("one", large())], &[("caller", caller())], &[again]])), [(0, false)]);
         // It is too large, or must not be inlined.
         assert_eq!(place(&Files::new(&[&[("one", code(MAX_MOVED_FN))], &[("caller", caller()), main()]])), [(0, false)]);
