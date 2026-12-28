@@ -1351,3 +1351,15 @@ fn texts_in_all_three_ways() {
         assert_eq!(compile_and_run_c(&dir.path, label, include_str!("sorting/check.c"), flags), "right\n", "{label}");
     }
 }
+
+#[test]
+fn sort_by_loses_nothing_if_its_closure_crashes_or_answers_nonsense() {
+    let dir = TempDir::new("sort_by_crash");
+    let file = dir.write("main.kr", include_str!("sorting/crash.kr"));
+    for mode in ["--release", "--debug"] {
+        let out = run_kraken(&dir.path, &["run", mode, file.to_str().unwrap()]);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "crashes: 1000\n", "{mode}");
+        // After a panic, also one that was caught, a program ends with 1.
+        assert_eq!(out.status.code(), Some(1), "{mode}");
+    }
+}

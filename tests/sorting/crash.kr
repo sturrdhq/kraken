@@ -1,0 +1,112 @@
+import "std/sync"
+import { Mutex } from "std/sync"
+import { Random } from "std/random"
+
+// `list.sort_by` with closures that crash or answer nonsense. Whatever they do, each value is in the list exactly once, and closes
+// exactly once.
+
+/// Small with an `int` in `more`, and with a `Wide` so large that it only moves where it has to. Each one notes when it closes.
+struct Item[T] {
+    id: usize
+    key: int
+    name: str
+    closed: Mutex[[int]]
+    more: T
+
+    auto fn close(self) { self.closed.update(|c| c[self.id] += 1) }
+}
+
+struct Wide { a: int, b: int, c: int, d: int, e: int, f: int, g: int }
+
+fn items[T](n: int, order: str, closed: &Mutex[[int]], more: &T, random: &mut Random) -> [Item[T]] {
+    let mut out: [Item[T]] = []
+    for i in 0..n {
+        let key = when order {
+            "random" { random.int(0, n) }
+            "few" { random.int(0, 3) }
+            "falls" { n - i }
+            "saw" { i % 23 }
+            _ { i < n - 5 ? i : random.int(0, n) }
+        }
+        out.push(Item(
+            id: i as usize,
+            key: key,
+            name: f"the name of number {i}",
+            closed: closed.share(),
+            more: more.copy(),
+        ))
+    }
+    return out
+}
+
+/// Sorts with a closure that crashes at the call `bad`, or never with 0, and answers nonsense in the way `odd`, or never with 0.
+/// Returns how often it was called.
+fn try_one[T](n: int, order: str, bad: int, odd: int, more: &T, seed: int) -> int {
+    let mut zeros: [int] = []
+    for _ in 0..n { zeros.push(0) }
+    let closed = sync.mutex(zeros)
+    let calls = sync.mutex(0)
+    let mut random = Random.with_seed(seed as u64)
+    let list = items(n, order.copy(), &closed, more, &mut random)
+    let its_calls = calls.share()
+    let done = sync.catch_panic(|| {
+        let mut list = list
+        let mut asked = 0
+        let mut answers = random
+        list.sort_by(|a, b| {
+            asked += 1
+            its_calls.update(|c| *c = asked)
+            let limit = [0, 1]
+            if limit[asked == bad ? 5 : 1] != 1 || a.name.len() < 20 || b.name.len() < 20 {
+                return false
+            }
+            when odd {
+                0 { a.key < b.key }
+                1 { answers.bool() }
+                2 { true }
+                3 { (a.key < b.key) != (asked % 7 == 0) }
+                _ { a.key <= b.key }
+            }
+        })
+        let mut there: [int] = []
+        for _ in 0..n { there.push(0) }
+        for item in &list { there[item.id] += 1 }
+        for t in &there { assert(t == 1, "lost or doubled") }
+        if odd == 0 {
+            for i in 1..list.len() {
+                let a = &list[i - 1]
+                let b = &list[i]
+                assert(a.key < b.key || (a.key == b.key && a.id < b.id), "wrong order")
+            }
+        }
+    })
+    let asked = calls.with_lock(|c| *c)
+    if bad > 0 && bad <= asked {
+        if done { print("no crash", n, order, bad) }
+    } else if !done {
+        print("FAILED", n, order, bad, odd)
+    }
+    closed.update(|c| {
+        for i in 0..c.len() { if c[i] != 1 { print("CLOSED", c[i], "times", n, order, bad, odd) } }
+    })
+    return asked
+}
+
+fn all[T](more: &T, tries: int) -> int {
+    let mut count = 0
+    for n in [2, 3, 7, 20, 21, 33, 64, 70, 300, 1500] {
+        for order in ["random", "few", "falls", "saw", "tail"] {
+            let asked = try_one(n, order.copy(), 0, 0, more, n)
+            for odd in 1..5 { let _ = try_one(n, order.copy(), 0, odd, more, n) }
+            for k in 0..tries {
+                let _ = try_one(n, order.copy(), 1 + k * asked / tries, k % 5, more, n)
+                count += 1
+            }
+        }
+    }
+    return count
+}
+
+fn main() {
+    print("crashes:", all(&7, 10) + all(&Wide(a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7), 10))
+}
