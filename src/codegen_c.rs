@@ -604,6 +604,12 @@ struct SccEmitted {
 /// With more than this to close in one function, there is one guard for all, see `guards_of`.
 const MANY_TO_CLOSE: usize = 16;
 
+/// How many levels of a value that contains itself are dropped by calls in calls. What is deeper takes a loop.
+const NEAR: usize = 24;
+
+/// How many parts the loop for the deeper levels can remember without memory of its own.
+const ON_STACK: usize = 16;
+
 /// Each part that can be moved away on its own counts, because clang writes out the closing of each one.
 fn many_to_close(guards: &[Guard]) -> bool {
     guards.iter().map(|guard| guard.parts.as_ref().map_or(1, Vec::len)).sum::<usize>() > MANY_TO_CLOSE
@@ -4987,10 +4993,11 @@ impl<'a> CGenerator<'a> {
              \x20   }} u;\n\
              }} KrDW_scc{scc_id};\n\
              typedef struct {{\n\
-             \x20   KrDW_scc{scc_id} inline_buf[64];\n\
+             \x20   KrDW_scc{scc_id} inline_buf[{ON_STACK}];\n\
              \x20   KrDW_scc{scc_id}* buf;\n\
              \x20   size_t len;\n\
              \x20   size_t cap;\n\
+             \x20   uint32_t near; /* so many more levels are dropped by a call in a call */\n\
              }} KrDStk_scc{scc_id};\n\
              KR_UNUSED static inline void kr_dstk{scc_id}_push(KrDStk_scc{scc_id}* s, KrDW_scc{scc_id} item) {{\n\
              \x20   if (s->len == s->cap) {{\n\
@@ -5035,6 +5042,24 @@ impl<'a> CGenerator<'a> {
             )
             .unwrap();
         }
+
+        // One function for each kind of box, list and map: it drops the value and all that it owns. The first levels are calls in
+        // calls. That is fast, and the fields close in their order. The last of these levels runs the loop below, which needs no
+        // more of the C stack, however deep the value is. It also ends there, so a wide value never leaves much on `stk`.
+        let boxes = box_types.iter().enumerate().map(|(i, ty)| (b_off + i, self.c_type(ty)));
+        let lists = list_elems.iter().enumerate().map(|(i, ty)| (l_off + i, self.c_type(ty)));
+        let maps = map_kvs.iter().enumerate().map(|(i, (k, v))| {
+            (m_off + i, format!("KrMapEntry_{}__{}", self.mangle(k), self.mangle(v)))
+        });
+        let heads: Vec<String> = boxes
+            .map(|(tag, ct)| format!("{tag}({ct}* d, KrDStk_scc{scc_id}* stk)"))
+            .chain(lists.map(|(tag, ct)| format!("{tag}({ct}* d, size_t len, size_t cap, KrDStk_scc{scc_id}* stk)")))
+            .chain(maps.map(|(tag, ct)| format!("{tag}({ct}* d, size_t cap, KrDStk_scc{scc_id}* stk)")))
+            .collect();
+        for head in &heads {
+            writeln!(self.out, "KR_UNUSED static void kr_scc{scc_id}_go_{head};").unwrap();
+        }
+        writeln!(self.out, "KR_UNUSED static void kr_scc{scc_id}_drop_run(KrDStk_scc{scc_id}* stk, size_t from);").unwrap();
 
         // Define acyclic inline expanders for all Struct/Enum members
         for name in &members {
@@ -5085,7 +5110,7 @@ impl<'a> CGenerator<'a> {
                             let tag = b_off + box_idx[fty];
                             writeln!(
                                 self.out,
-                                "            if (v->u.c{vidx}.f{fidx} != NULL) {{ kr_dstk{scc_id}_push_box(stk, {tag}u, v->u.c{vidx}.f{fidx}); v->u.c{vidx}.f{fidx} = NULL; }}"
+                                "            if (v->u.c{vidx}.f{fidx} != NULL) {{ kr_scc{scc_id}_go_{tag}(v->u.c{vidx}.f{fidx}, stk); v->u.c{vidx}.f{fidx} = NULL; }}"
                             )
                             .unwrap();
                         } else {
@@ -5110,11 +5135,51 @@ impl<'a> CGenerator<'a> {
             }
         }
 
-        // Worklist runner
+        for (i, head) in heads.iter().enumerate() {
+            let push = if i < l_off {
+                format!("kr_dstk{scc_id}_push_box(stk, {i}u, d);")
+            } else if i < m_off {
+                format!("kr_dstk{scc_id}_push_list(stk, {i}u, d, 0, len, cap);")
+            } else {
+                format!("kr_dstk{scc_id}_push_map(stk, {i}u, d, 0, cap);")
+            };
+            writeln!(
+                self.out,
+                "KR_UNUSED static void kr_scc{scc_id}_go_{head} {{\n\
+                 \x20   if (stk->near == 0) {{\n\
+                 \x20       {push}\n\
+                 \x20       return;\n\
+                 \x20   }}\n\
+                 \x20   stk->near--;"
+            )
+            .unwrap();
+            let loops = format!("size_t from = stk->len;\n        {push}\n        kr_scc{scc_id}_drop_run(stk, from);");
+            if i >= m_off {
+                writeln!(self.out, "    {{\n        {loops}\n    }}").unwrap();
+            } else {
+                writeln!(self.out, "    if (stk->near == 0) {{\n        {loops}\n    }} else {{").unwrap();
+                let (ty, value, indent, bytes) = if i < l_off {
+                    (box_types[i].clone(), "d", "        ", "")
+                } else {
+                    writeln!(self.out, "        for (size_t i = 0; i < len; i++) {{").unwrap();
+                    (list_elems[i - l_off].clone(), "(&d[i])", "            ", "cap * ")
+                };
+                self.emit_scc_drop_field(
+                    scc_id, &ty, value, &box_idx, b_off, &list_idx, l_off, &map_idx, m_off, 0, indent,
+                );
+                if i >= l_off {
+                    writeln!(self.out, "        }}").unwrap();
+                }
+                writeln!(self.out, "        kr_free(d, {bytes}sizeof(*d));\n    }}").unwrap();
+            }
+            writeln!(self.out, "    stk->near++;\n}}").unwrap();
+        }
+
+        // The loop. It ends when `stk` has as many values as at the start.
         writeln!(
             self.out,
-            "KR_UNUSED static void kr_scc{scc_id}_drop_run(KrDStk_scc{scc_id}* stk) {{\n\
-             \x20   while (stk->len > 0) {{\n\
+            "KR_UNUSED static void kr_scc{scc_id}_drop_run(KrDStk_scc{scc_id}* stk, size_t from) {{\n\
+             \x20   while (stk->len > from) {{\n\
              \x20       KrDW_scc{scc_id} w = stk->buf[--stk->len];\n\
              \x20       switch (w.kind) {{"
         )
@@ -5275,9 +5340,6 @@ impl<'a> CGenerator<'a> {
             "            default: break;\n\
              \x20       }}\n\
              \x20   }}\n\
-             \x20   if (stk->buf != stk->inline_buf) {{\n\
-             \x20       kr_free(stk->buf, stk->cap * sizeof(KrDW_scc{scc_id}));\n\
-             \x20   }}\n\
              }}"
         )
         .unwrap();
@@ -5294,7 +5356,7 @@ impl<'a> CGenerator<'a> {
                 self.out,
                 "{link}void kr_drop_{m}({ct}* v) {{\n\
                  \x20   KrDStk_scc{scc_id} _stk;\n\
-                 \x20   _stk.buf = _stk.inline_buf; _stk.len = 0; _stk.cap = 64u;\n\
+                 \x20   _stk.buf = _stk.inline_buf; _stk.len = 0; _stk.cap = {ON_STACK}u; _stk.near = {NEAR}u;\n\
                  \x20   KrDStk_scc{scc_id}* stk = &_stk;"
             )
             .unwrap();
@@ -5311,7 +5373,11 @@ impl<'a> CGenerator<'a> {
                 0,
                 "    ",
             );
-            writeln!(self.out, "    kr_scc{scc_id}_drop_run(stk);\n}}").unwrap();
+            writeln!(
+                self.out,
+                "    if (_stk.buf != _stk.inline_buf) kr_free(_stk.buf, _stk.cap * sizeof(KrDW_scc{scc_id}));\n}}"
+            )
+            .unwrap();
             drop_emitted.insert(ty.clone());
         }
     }
@@ -5347,7 +5413,7 @@ impl<'a> CGenerator<'a> {
                     let tag = b_off + box_idx[inner.as_ref()];
                     writeln!(
                         self.out,
-                        "{indent}if (*{ptr_expr} != NULL) {{ kr_dstk{scc_id}_push_box(stk, {tag}u, *{ptr_expr}); *{ptr_expr} = NULL; }}"
+                        "{indent}if (*{ptr_expr} != NULL) {{ kr_scc{scc_id}_go_{tag}(*{ptr_expr}, stk); *{ptr_expr} = NULL; }}"
                     )
                     .unwrap();
                 } else {
@@ -5374,7 +5440,7 @@ impl<'a> CGenerator<'a> {
                 writeln!(
                     self.out,
                     "{indent}if ({ptr_expr}->data != NULL) {{\n\
-                     {indent}    kr_dstk{scc_id}_push_list(stk, {tag}u, {ptr_expr}->data, 0, {ptr_expr}->len, {ptr_expr}->cap);\n\
+                     {indent}    kr_scc{scc_id}_go_{tag}({ptr_expr}->data, {ptr_expr}->len, {ptr_expr}->cap, stk);\n\
                      {indent}    {ptr_expr}->data = NULL; {ptr_expr}->len = 0; {ptr_expr}->cap = 0;\n\
                      {indent}}}"
                 )
@@ -5386,7 +5452,7 @@ impl<'a> CGenerator<'a> {
                 writeln!(
                     self.out,
                     "{indent}if ({ptr_expr}->entries != NULL) {{\n\
-                     {indent}    kr_dstk{scc_id}_push_map(stk, {tag}u, {ptr_expr}->entries, 0, {ptr_expr}->cap);\n\
+                     {indent}    kr_scc{scc_id}_go_{tag}({ptr_expr}->entries, {ptr_expr}->cap, stk);\n\
                      {indent}    {ptr_expr}->entries = NULL; {ptr_expr}->len = 0; {ptr_expr}->cap = 0; {ptr_expr}->left = 0;\n\
                      {indent}}}"
                 )
@@ -20206,6 +20272,60 @@ fn main() {
 "#;
         let expected = "true false\ntrue\ntrue\ntrue false\ntrue\ntrue\n";
         run_in_all_three_allocator_modes(src, expected, false);
+    }
+
+    #[test]
+    fn fields_of_a_type_that_contains_itself_close_in_order() {
+        // The parts are numbered in the order that docs/ref-closing.md promises: a field after the one before it, with all that is
+        // inside, and items from first to last. That holds for the first 24 levels. Deeper ones close once each too.
+        let src = r#"
+struct Loud {
+    id: int
+    auto fn close(self) { print(self.id) }
+}
+struct Part { first: Loud, list: [Part], map: [int: Part], maybe: Part?, kind: Kind, last: Loud }
+enum Kind { Leaf, Same(Part), Many([Kind]) }
+
+struct Maker {
+    next: int
+
+    fn loud(&mut self) -> Loud {
+        self.next += 1
+        return Loud(id: self.next)
+    }
+
+    fn part(&mut self, left: int) -> Part {
+        let first = self.loud()
+        let mut list: [Part] = []
+        let mut map: [int: Part] = [:]
+        let mut maybe: Part? = none
+        let mut kind = Kind.Leaf
+        if left > 0 {
+            if left % 4 == 0 { list = [self.part(left - 1), self.part(0)] }
+            if left % 4 == 1 { map[left] = self.part(left - 1) }
+            if left % 4 != 3 { maybe = self.part(left % 4 == 2 ? left - 1 : 0) }
+            kind = left % 4 == 3 ? Kind.Many([Kind.Same(self.part(left - 1)), Kind.Leaf]) : Kind.Same(self.part(0))
+        }
+        return Part(first: first, list: list, map: map, maybe: maybe, kind: kind, last: self.loud())
+    }
+}
+
+fn main() {
+    let mut maker = Maker(next: 0)
+    let near = maker.part(9)
+    print("near", maker.next)
+    let _ = near.first.id
+}
+"#;
+        let count = 48;
+        let mut expected = format!("near {count}\n");
+        (1..=count).for_each(|id| writeln!(expected, "{id}").unwrap());
+        run_in_all_three_allocator_modes(src, &expected, true);
+        // The same with 200 levels. The loop for the deep ones has its own order.
+        let deep = src.replace("maker.part(9)", "maker.part(200)").replace("print(self.id)", "print(\"closed\")");
+        assert!(deep.contains("part(200)") && deep.contains("\"closed\""));
+        let count = 1002;
+        run_in_all_three_allocator_modes(&deep, &format!("near {count}\n{}", "closed\n".repeat(count)), true);
     }
 
     #[test]

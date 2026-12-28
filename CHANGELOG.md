@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Changes that break programs
+
+- **Fields of a type that contains itself now close in the order in which they are written**, and items of a list from first to last, as the documentation promises. In `struct Tree { kids: [Tree], file: File }`, `file` closed before all the `kids`, and now it closes after them. Before, the lists, maps and optionals with more values of the same type came after all other fields, and the last of them came first. This only matters if you wrote a `close` for something inside, and one has to come before another. What is more than 24 levels deep still closes in the old order. Each value closes once, however deep it is.
+
 ### Faster
 
 - **Loops with `&&` and `||` can be several times as fast.** If the right side is short and only compares numbers that are in variables, a program now calculates both sides and needs no branch. Then clang can work on many items of a list at once. On x86-64, that goes for numbers of up to 32 bits and for decimal numbers, but not for `int`, and not if bytes are only counted in an `int`, because both are faster with a branch there. A step of the game of life takes less than a third of the time that it takes in Rust.
@@ -24,6 +28,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`parse_int` is faster for long numbers**, because it reads up to 8 digits at once: 13 digits take 5.3 ns instead of 9.5 on Linux (10.1 in Rust), and 19 digits 7.4 instead of 19. Numbers with 3 digits take 0.2 ns longer, as long as in Rust.
 - **`join` is two to three times as fast with short words** on x86-64: 1,000 words of up to 12 letters take 1.2 ns each instead of 3.6 on Linux (2.0 in Rust).
 - **`checked_add` and `checked_mul` are faster on x86-64**: in a loop on Linux with an AMD processor, `checked_mul` of an `int` takes about a third of the time, and `checked_add` about two thirds, both as in Rust.
+- **Dropping a value that contains itself is faster**, such as a tree or a `Json`. So reading a JSON text of an unknown shape takes less time too, above all for short messages and for files with many numbers.
 
 ### Repaired
 
