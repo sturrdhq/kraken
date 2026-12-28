@@ -19,6 +19,7 @@ use crate::c_code::CParts;
 use crate::cache::{self, Needed};
 use crate::calls::{self, Caller, Known, Pieces, Table, functions_in, only_used};
 use crate::clang::clang;
+use crate::closure_versions::names_in;
 use crate::cpu::Cpu;
 use crate::c_reach::ReachesC;
 use crate::crashes::{self, Crashes, Guard};
@@ -28,6 +29,7 @@ use crate::ir::{
     Printed, SHOW, is_way_from_c,
 };
 use crate::kept_branches::kept_branches;
+use crate::names::module_of;
 use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
@@ -10441,6 +10443,13 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         self.registry.written_from.get(&f.name).map_or(f.name.as_str(), String::as_str)
     }
 
+    /// Whether nobody but the library uses this function. `std/http` goes on after a panic in the function of a visitor,
+    /// but that is a mistake in the function all the same.
+    fn is_only_for_library(&self, f: &IrFunction) -> bool {
+        let users: Vec<_> = self.all_functions().filter(|user| names_in(user).any(|name| f.name == name)).collect();
+        !users.is_empty() && users.iter().all(|user| module_of(outermost(&user.name)).starts_with("std/"))
+    }
+
     /// Writes a function that does `call` and gives its result, or `none` if there was a panic in it. Without a result, it
     /// gives `false` for that. `fields` are the parameters that the call finds in `_c`. `own` closes what this function owns
     /// itself. `calls` has the call without a result, and the one that puts it into `_c->result`.
@@ -10449,13 +10458,18 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         let ret_ct = self.c_type(&ret_ty);
         let types: Vec<String> = fields.iter().map(|(name, id)| format!("{} {name};", self.c_type(&f.locals[*id].ty))).collect();
         let types = types.join(" ");
+        // Without this, a test couldn't have a panic on purpose.
+        let expected = match self.test_mode && !self.is_only_for_library(f) {
+            true => "    kr_crash_is_expected();\n",
+            false => "",
+        };
         let Type::Optional(result) = &ret_ty else {
             let values: Vec<String> = fields.iter().map(|(_, id)| format!("v{id}")).collect();
             writeln!(
                 self.out,
                 "typedef struct {{ {types} }} _KrCatch_{cname};
 KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
-    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+{expected}    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
     {call}
 }}
 {sig} {{
@@ -10491,7 +10505,7 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
             self.out,
             "typedef struct {{ {types} {result_ct} result; }} _KrCatch_{cname};
 KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
-    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+{expected}    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
     {put}
 }}
 {sig} {{
@@ -12535,6 +12549,14 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             write!(self.out, "int main({params}) {{\n{lines}{start}{call}}}\n").unwrap();
         }
     }
+}
+
+/// The function that a closure is in: `main` for `closure 1 in closure 2 in main`.
+fn outermost(mut name: &str) -> &str {
+    while let Some((_, rest)) = name.split_once(" in ").filter(|_| name.starts_with("closure ")) {
+        name = rest;
+    }
+    name
 }
 
 /// Writes a name such as `Stack[i64]` with only letters, digits and `_`. Different names always give
