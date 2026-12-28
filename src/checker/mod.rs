@@ -202,6 +202,15 @@ struct NewValue {
     depth: usize,
 }
 
+/// The `from` that a function could have, see `FnChecker::note_choices`.
+struct Choices {
+    /// The function, without its type and module.
+    name: String,
+    ty: Type,
+    /// For each source, what the result would borrow from.
+    from: Vec<(String, Vec<BorrowEntry>)>,
+}
+
 impl BorrowEntry {
     /// The same borrow, for a pointer to the new value that has it.
     fn in_new(&self, mutable: bool, span: Span) -> Self {
@@ -821,6 +830,8 @@ struct FnChecker<'a> {
     vars: Vec<VarInfo>,
     /// The value in every `let` so far, by the place of the variable's name.
     first_values: HashMap<Span, &'a Expr>,
+    /// What a result could borrow from if its function had a `from`, by the place of the call.
+    choices: HashMap<Span, Choices>,
     /// Stack of lexical scopes mapping variable name -> `VarId`.
     scopes: Vec<HashMap<String, VarId>>,
     /// The first variable of each of those scopes.
@@ -954,6 +965,7 @@ impl<'a> FnChecker<'a> {
             reported_len: 0,
             vars: Vec::new(),
             first_values: HashMap::new(),
+            choices: HashMap::new(),
             scopes: vec![HashMap::new()],
             scope_starts: vec![0],
             held_outside: Vec::new(),

@@ -994,6 +994,9 @@ impl<'a> FnChecker<'a> {
         let ok = replaced.unwrap_or_else(|| self.result_borrows(sig, Gives::Result, &arg_infos, span));
         let err = self.result_borrows(sig, Gives::Error, &arg_infos, span);
         self.note_lent(sig, Gives::Result, &ok.borrows, span);
+        if can_edit {
+            self.note_choices(sig, &arg_infos, span);
+        }
         self.note_lent(sig, Gives::Error, &err.borrows, span);
 
         ExprInfo {
@@ -1461,6 +1464,40 @@ impl<'a> FnChecker<'a> {
             }
         }
         out
+    }
+
+    /// Remembers what the result of a call would borrow from with each `from` that its function could have but doesn't.
+    pub(super) fn note_choices(&mut self, sig: &FnSig, infos: &[ExprInfo], span: Span) {
+        let ty = &sig.return_type;
+        if sig.return_from.is_some() || !self.registry.contains_borrow(ty) {
+            return;
+        }
+        let lends = |of: &Type| self.registry.output_can_borrow_from(ty, of);
+        let mut sources = Vec::new();
+        for source in sig.result_sources(None) {
+            let param = &sig.params[source.param].1;
+            if let Type::Struct(owner) = param.behind_pointers()
+                && let Some(def) = self.registry.structs.get(owner)
+            {
+                let fields = def.fields.iter().filter(|(_, of, _)| self.registry.contains_borrow(of) && lends(of));
+                sources.extend(fields.map(|(name, ..)| FromSource { param: source.param, fields: vec![name.clone()] }));
+            }
+            if lends(param) {
+                sources.push(source);
+            }
+        }
+        if sources.len() < 2 {
+            return;
+        }
+        let mut with_from = sig.clone();
+        let mut from = Vec::new();
+        for source in sources {
+            let name = sig.source_name(source.param, &source.fields);
+            with_from.return_from = Some(vec![source]);
+            from.push((name, self.result_borrows(&with_from, Gives::Result, infos, span).borrows));
+        }
+        let name = sig.name.rsplit(['.', ':']).next().unwrap_or(&sig.name).to_string();
+        self.choices.insert(span, Choices { name, ty: ty.clone(), from });
     }
 
     /// Records what a call may have stored through one of its `&mut` arguments: borrows from the
