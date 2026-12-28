@@ -1,443 +1,125 @@
-// Which connection a call gets. The server answers with the number of the connection and of the call on it, and the path
-// says what it does wrong. This tests the library in the compiler: only there, connections are kept.
-import { Answer, Call } from "std/http"
-import "std/net"
-import "std/sync"
-import { Mutex } from "std/sync"
-import { TlsCert, TlsServer, TlsStream, Trust } from "std/tls"
+import { Handle, Pool } from "collections"
 
-// For `localhost` and `127.0.0.1`, until the year 2126. Nobody else trusts it.
-const CERT: &str = """
------BEGIN CERTIFICATE-----
-MIIBgDCCASagAwIBAgIUMqsx2VmLdmO14/EqxhQrXmbZC3AwCgYIKoZIzj0EAwIw
-FzEVMBMGA1UEAwwMS3Jha2VuIHRlc3RzMCAXDTI2MTIyODAxMjAyM1oYDzIxMjYx
-MjA0MDEyMDIzWjAXMRUwEwYDVQQDDAxLcmFrZW4gdGVzdHMwWTATBgcqhkjOPQIB
-BggqhkjOPQMBBwNCAAQdmzP+4MIuYGVMRGwW7L5MOGTxHXcKD2taaiNAj9hfRAYm
-bHTZDC9ePo2ds2ksxuUIIZHS+Asx/uucg2gbze4eo04wTDAdBgNVHQ4EFgQUYBoH
-IoDGOCmclML3BasU9ei8LeUwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARggls
-b2NhbGhvc3SHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIhAPjUpqwOzVRm3FhlyrD3
-QvD2/uWSPmtmd/aOKXUeI5ssAiAr40Adcj4Ky99Wq/iv7tPVEIuHe/spAD2nYpjT
-Aa8tJw==
------END CERTIFICATE-----
-"""
-
-const KEY: &str = """
------BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgwhYbpu+rTFEDKEeG
-wvRtw6wy2TBshJnGutYV3OVbAMWhRANCAAQdmzP+4MIuYGVMRGwW7L5MOGTxHXcK
-D2taaiNAj9hfRAYmbHTZDC9ePo2ds2ksxuUIIZHS+Asx/uucg2gbze4e
------END PRIVATE KEY-----
-"""
-
-const OK: &str = "HTTP/1.1 200 OK"
-
-enum Line {
-    Plain(net.TcpStream)
-    Safe(TlsStream)
-
-    /// Returns 0 at the end of the connection, and also when the test is over.
-    fn read(&mut self, into: &mut [u8]) -> usize {
-        // This ends with `net.stop()`, and a read alone doesn't.
-        when self {
-            Plain(stream) { stream.wait(20000) else _ { return 0 } }
-            Safe(stream) { stream.wait(20000) else _ { return 0 } }
-        }
-        return when self {
-            Plain(stream) { stream.read(into, 65536, 20000) else 0 }
-            Safe(stream) { stream.read(into, 65536, 20000) else 0 }
-        }
-    }
-
-    fn write(&mut self, text: &str) {
-        when self {
-            Plain(stream) { stream.write_str(text, 20000) else _ { return } }
-            Safe(stream) { stream.write_str(text, 20000) else _ { return } }
-        }
-    }
+struct City {
+    name: str
+    roads: [Handle]
 }
 
-/// The test waits for what the server counts, so it doesn't matter how fast this computer is.
-struct Server {
-    port: u16
-    // Calls for `/together/COUNT` that have arrived.
-    arrived: Mutex[int]
-    // Answers that nobody has asked for, and that the server has sent.
-    rests: Mutex[int]
-
-    /// Its connections have numbers of their own, from 1 on.
-    fn start(is_safe: bool) -> Server fails str {
-        let listener = try net.TcpListener.bind("127.0.0.1", 0)
-        let port = listener.port()
-        let certs = [TlsCert(chain: str(CERT), key: str(KEY))]
-        let tls = is_safe ? try TlsServer.new(&certs, "") : none
-        let server = Server(port: port, arrived: sync.mutex(0), rests: sync.mutex(0))
-        let own = server.clone_handle()
-        sync.spawn3(accept_all, listener, tls, own)
-        return server
-    }
-
-    fn clone_handle(&self) -> Server {
-        let arrived = self.arrived.clone_handle()
-        return Server(port: self.port, arrived: arrived, rests: self.rests.clone_handle())
-    }
-
-    fn address(&self, path: &str) -> str { return f"http://127.0.0.1:{self.port}/{path}" }
-}
-
-fn wait_until(count: &Mutex[int], most: int) {
-    for _ in 0..4000 {
-        if count.with_lock(|n| *n) >= most { return }
-        sync.sleep_ms(5)
-    }
-    print("failed: waited too long")
-}
-
-fn accept_all(listener: net.TcpListener, tls: TlsServer?, server: Server) {
-    let mut number = 0
-    while true {
-        let stream = listener.accept(20000) else _ { return }
-        number += 1
-        let own = if let tls = &tls { tls.clone_handle() } else { none }
-        sync.spawn3(serve, Accepted(stream: stream, tls: own), number, server.clone_handle())
-    }
-}
-
-struct Accepted {
-    stream: net.TcpStream
-    tls: TlsServer?
-
-    fn start(self) -> Line fails str {
-        let tls = self.tls else { return Line.Plain(self.stream) }
-        return Line.Safe(try tls.accept(self.stream, 20000))
-    }
-}
-
-/// Answers all calls of one connection, until one of them ends it.
-fn serve(accepted: Accepted, number: int, server: Server) {
-    let mut line = accepted.start() else _ { return }
-    let mut count = 0
-    while true {
-        let request = read_request(&mut line)
-        if request.is_empty() { return }
-        count += 1
-        let first = request.split("\r\n")[0]
-        let what = first.split(" ")[1]
-        let text = f"connection {number}, call {count}"
-        let body = f"Content-Length: {text.len()}\r\n\r\n{text}"
-        let chunks = f"Transfer-Encoding: chunked\r\n\r\n14\r\n{text}\r\n0\r\n\r\n"
-        let secret = f"{OK}\r\nContent-Length: 6\r\n\r\nsecret"
-        if what.starts_with("/together/") {
-            // None of them gets an answer before all have arrived.
-            server.arrived.update(|n| *n += 1)
-            wait_until(&server.arrived, what[10..what.len()].parse_int() else 0)
-        }
-        if what == "/dies" && count > 1 { return }
-        if what == "/slow" { sync.sleep_ms(300) }
-        line.write(
-            &when what {
-                "/says-close" { f"{OK}\r\nConnection: close\r\n{body}" }
-                "/half" { count > 1 ? f"{OK}\r\nContent-Length: 9\r\n\r\nhalf" : f"{OK}\r\n{body}" }
-                "/more" { f"{OK}\r\n{body}{secret}" }
-                "/large" { f"{OK}\r\nContent-Length: 3000\r\n\r\npart" }
-                "/chunks" { f"{OK}\r\n{chunks}" }
-                "/chunks-and-length" { f"{OK}\r\nContent-Length: 1\r\n{chunks}" }
-                "/old" { f"HTTP/1.0 200 OK\r\n{body}" }
-                "/old-that-stays" { f"HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\n{body}" }
-                "/one-second" { f"{OK}\r\nKeep-Alive: timeout=1\r\n{body}" }
-                "/two-seconds" { f"{OK}\r\nKeep-Alive: timeout=2\r\n{body}" }
-                "/twenty-seconds" { f"{OK}\r\nKeep-Alive: timeout=20, max=9\r\n{body}" }
-                "/login" { f"HTTP/1.1 401 No\r\nWWW-Authenticate: Negotiate\r\n{body}" }
-                "/not-found" { f"HTTP/1.1 404 Not Found\r\n{body}" }
-                "/nothing" { str("HTTP/1.1 204 No Content\r\n\r\n") }
-                "/moved" { str("HTTP/1.1 302 x\r\nLocation: /ok\r\nContent-Length: 0\r\n\r\n") }
-                "/shows" {
-                    let shown = request.split("\r\n").join(" | ")
-                    f"{OK}\r\nContent-Length: {shown.len()}\r\n\r\n{shown}"
-                }
-                _ {
-                    first.starts_with("HEAD") ?
-                        f"{OK}\r\nContent-Length: 9\r\n\r\n" :
-                        f"{OK}\r\n{body}"
-                }
-            },
-        )
-        if what == "/more-later" {
-            sync.sleep_ms(30)
-            line.write(&secret)
-            server.rests.update(|n| *n += 1)
-        }
-        let ends = what == "/says-close" || what == "/closes" || what == "/half" && count > 1
-        if ends { return }
-    }
-}
-
-/// Returns one request with its body, or `""` at the end.
-fn read_request(line: &mut Line) -> str {
-    let mut bytes: [u8] = []
-    while true {
-        if line.read(&mut bytes) == 0 { return str("") }
-        let text = str.from_utf8(&bytes) else str("")
-        let end = text.find("\r\n\r\n") else { continue }
-        let mut length = 0usize
-        for part in text[0..end].split("\r\n") {
-            if part.starts_with("content-length: ") {
-                length = (part[16..part.len()].parse_int() else 0) as usize
-            }
-        }
-        if bytes.len() >= end + 4 + length { return text }
-    }
-}
-
-fn show(title: &str, call: &Call) {
-    let answer = call.send() else err {
-        print(f"{title}: error: {without_ports(&f"{err}")}")
-        return
-    }
-    print(f"{title}: {answer.status} `{without_ports(&answer.text())}`")
-}
-
-/// They are other ones each time.
-fn without_ports(text: &str) -> str {
-    let mut out = str("")
-    let mut is_port = false
-    for c in text {
-        if is_port && c >= '0' && c <= '9' { continue }
-        is_port = false
-        out.push(c)
-        if out.ends_with("127.0.0.1:") || out.ends_with("localhost:") {
-            out.push_str("PORT")
-            is_port = true
-        }
-    }
-    return out
-}
-
-/// Calls `what` twice and then `/ok`, on a server of its own.
-fn three(what: &str) fails str {
-    let server = try Server.start(false)
-    let call = Call.get(&server.address(what)).any_status().max_bytes(2000)
-    show(what, &call)
-    show("  again", &call)
-    show("  and /ok", &Call.get(&server.address("ok")))
-}
-
-fn which_ones_stay() fails str {
-    for what in ["ok", "chunks", "not-found", "nothing", "old-that-stays", "twenty-seconds"] {
-        try three(what)
-    }
-    print("These don't:")
-    for what in [
-        "says-close", "closes", "old", "one-second", "login", "more", "chunks-and-length",
-    ] {
-        try three(what)
-    }
-    try three("large")
-}
-
-fn when_it_dies() fails str {
-    let server = try Server.start(false)
-    let ok = Call.get(&server.address("ok"))
-    let dies = server.address("dies")
-    let calls = [
-        Call.get(&server.address("half")),
-        Call.get(&dies),
-        Call.head(&dies),
-        Call.put(&dies).body("text/plain", [1u8]),
-        Call.delete(&dies),
-        Call.post(&dies).body("text/plain", [1u8]),
-        Call.patch(&dies).body("text/plain", [1u8]),
-    ]
-    for call in &calls {
-        show("first", &ok)
-        show("it dies", call)
-    }
-    show("and then", &ok)
-}
-
-fn nothing_of_another_call() fails str {
-    let server = try Server.start(false)
-    let ok = Call.get(&server.address("ok"))
-    show("a rest", &Call.get(&server.address("more-later")))
-    wait_until(&server.rests, 1)
-    show("is gone", &ok)
-    show("too slow", &Call.get(&server.address("slow")).timeout_ms(100))
-    show("is gone", &ok)
-    show("with a key", &Call.post(&server.address("shows")).bearer("secret").form("a", "secret"))
-    show("without", &Call.get(&server.address("shows")))
-    show("own login", &Call.get(&server.address("ok")).header("authorization", "NTLM abc"))
-    show("nobody else", &ok)
-    show("moved", &Call.get(&server.address("moved")))
-}
-
-fn answer_or_none(address: &str, trust: &Trust) -> Answer? {
-    return Call.get(address).trust(trust).send() else _ { return none }
-}
-
-fn for_whom() fails str {
-    let server = try Server.start(true)
-    let address = f"https://localhost:{server.port}/ok"
-    let own = try Trust.from_pem(CERT)
-    let call = Call.get(&address).trust(&own)
-    show("own list", &call)
-    show("same list", &Call.get(&address).trust(&own.clone_handle()))
-    show("the list of the system", &Call.get(&address))
-    show("another list", &Call.get(&address).trust(&try Trust.from_pem(CERT)))
-    show("own list", &call)
-    show("another name", &Call.get(&f"https://127.0.0.1:{server.port}/ok").trust(&own))
-    if let _wrong = answer_or_none(&f"http://localhost:{server.port}/ok", &own) {
-        print("not encrypted: wrong")
-    }
-    for i in 0..3 {
-        // Each one is gone before the next one is made, so they could be at the same place in memory.
-        let short = try Trust.from_pem(CERT)
-        show(&f"list {i}", &Call.get(&address).trust(&short))
-    }
-    show("own list", &call)
-    let plain = try Server.start(false)
-    show("no list", &Call.get(&plain.address("ok")))
-    show("a list that isn't needed", &Call.get(&plain.address("ok")).trust(&own))
-    show("no list", &Call.get(&plain.address("ok")))
-}
-
-/// Returns the highest number of a connection.
-fn at_once(count: int, address: &str) -> int fails str {
-    let mut calls: [sync.Task[str]] = []
-    for _ in 0..count {
-        let call = Call.get(address)
-        calls.push(sync.spawn(|| (call.send() else err { return f"{err}" }).text()))
-    }
-    let mut highest = 0
-    let mut seen: [str] = []
-    for text in sync.wait_each(calls) {
-        if !text.starts_with("connection ") || seen.contains(&text) { fail f"not expected: {text}" }
-        let end = text.find(",") else { fail "no number" }
-        let number = text[11..end].parse_int() else { fail "no number" }
-        if number > highest { highest = number }
-        seen.push(text)
-    }
-    return highest
-}
-
-fn how_many() fails str {
-    let server = try Server.start(false)
-    for count in [5, 5, 105, 105] {
-        server.arrived.set(0)
-        let highest = try at_once(count, &server.address(&f"together/{count}"))
-        print(f"{count} at once, up to number {highest}")
-    }
-}
-
-fn after_a_while() fails str {
-    let server = try Server.start(false)
-    let call = Call.get(&server.address("two-seconds"))
-    show("kept for a second", &call)
-    sync.sleep_ms(1100)
-    show("too old", &call)
-}
+fn name_of(pool: &Pool[str], handle: &Handle) -> &str { return pool.get(handle) else "gone" }
 
 fn main() {
-    for part in [
-        which_ones_stay,
-        when_it_dies,
-        nothing_of_another_call,
-        for_whom,
-        how_many,
-        after_a_while,
-    ] {
-        part() else err {
-            print("failed:", err)
-            return
+    let mut a = Pool[str].new()
+    print(a.len(), a.is_empty())
+    let x = a.insert(str("x"))
+    let y = a.insert(str("y"))
+    print(a.len(), name_of(&a, &x), name_of(&a, &y), a.contains(&x), x == y, x == x.copy())
+
+    // The place of `x` is used again, but the old handle doesn't get the new value.
+    print(a.remove(&x) else str("none"), a.remove(&x) else str("none"), a.len())
+    let z = a.insert(str("z"))
+    print(name_of(&a, &x), name_of(&a, &y), name_of(&a, &z), a.contains(&x), x == z, a.len())
+    print(a.get_mut(&x).is_none(), a.remove(&x).is_none(), a.len())
+
+    let place = a.get_mut(&y) else { return }
+    *place = str("changed")
+    print(name_of(&a, &y))
+
+    // Use one place many times.
+    let mut old: [Handle] = []
+    let mut last = a.insert(str("0"))
+    for i in 1..100 {
+        a.remove(&last)
+        old.push(last)
+        last = a.insert(f"{i}")
+    }
+    let mut working = 0
+    for h in &old {
+        if a.contains(h) { working += 1 }
+    }
+    print(old.len(), working, name_of(&a, &last), a.len())
+
+    // An empty pool doesn't know a handle from another one.
+    let empty = Pool[int].new()
+    print(empty.contains(&last), empty.get(&last).is_none())
+
+    // Values that point to each other, in a circle.
+    let mut map = Pool[City].new()
+    let oslo = map.insert(City(name: str("Oslo"), roads: []))
+    let rome = map.insert(City(name: str("Rome"), roads: [oslo.copy()]))
+    let start = map.get_mut(&oslo) else { return }
+    start.roads.push(rome.copy())
+    let mut here = oslo.copy()
+    for _ in 0..3 {
+        let city = map.get(&here) else { break }
+        print(city.name)
+        here = city.roads[0].copy()
+    }
+    map.remove(&rome)
+    let left = map.get(&oslo) else { return }
+    print(left.roads.len(), map.contains(&left.roads[0]))
+
+    // After `clear`, no old handle works, also when the places are used again.
+    let mut b = Pool[str].new()
+    let mut before: [Handle] = []
+    for i in 0..3 { before.push(b.insert(f"{i}")) }
+    b.remove(&before[1])
+    b.clear()
+    print(b.len(), b.is_empty())
+    for i in 0..4 { b.insert(f"new {i}") }
+    let mut still_there = 0
+    for h in &before {
+        if b.contains(h) { still_there += 1 }
+    }
+    print(b.len(), still_there)
+
+    // A loop gives each value with its handle.
+    let mut c = Pool[str].new()
+    let mut hands: [Handle] = []
+    for i in 0..5 { hands.push(c.insert(f"value {i}")) }
+    c.remove(&hands[0])
+    c.remove(&hands[3])
+    hands[3] = c.insert(str("value 3 again"))
+    for e in c.iter() {
+        for i in 0..hands.len() {
+            if e.handle == hands[i] { print(i, e.value, c.contains(&e.handle)) }
         }
     }
-    // The servers that still wait for a visitor end now.
-    net.stop() else _ { return }
-    print("all have ended:", sync.wait_all(5000))
+    let mut unwanted: [Handle] = []
+    for e in c.iter() { if e.value != "value 3 again" { unwanted.push(e.handle.copy()) } }
+    for h in &unwanted { c.remove(h) }
+    let mut only = ""
+    for e in c.iter() { only = e.value }
+    print(c.len(), only)
+    for e in empty.iter() { print("wrong", e.value) }
+
+    // A value can be `none` itself.
+    let mut maybe = Pool[int?].new()
+    let nothing = maybe.insert(none)
+    let slot = maybe.get_mut(&nothing) else { return }
+    print((*slot).is_none())
+    print(maybe.get(&nothing).is_some())
+    print(maybe.len(), maybe.contains(&nothing), maybe.remove(&nothing).is_some(), maybe.len())
 }
 
-//> ok: 200 `connection 1, call 1`
-//>   again: 200 `connection 1, call 2`
-//>   and /ok: 200 `connection 1, call 3`
-//> chunks: 200 `connection 1, call 1`
-//>   again: 200 `connection 1, call 2`
-//>   and /ok: 200 `connection 1, call 3`
-//> not-found: 404 `connection 1, call 1`
-//>   again: 404 `connection 1, call 2`
-//>   and /ok: 200 `connection 1, call 3`
-//> nothing: 204 ``
-//>   again: 204 ``
-//>   and /ok: 200 `connection 1, call 3`
-//> old-that-stays: 200 `connection 1, call 1`
-//>   again: 200 `connection 1, call 2`
-//>   and /ok: 200 `connection 1, call 3`
-//> twenty-seconds: 200 `connection 1, call 1`
-//>   again: 200 `connection 1, call 2`
-//>   and /ok: 200 `connection 1, call 3`
-//> These don't:
-//> says-close: 200 `connection 1, call 1`
-//>   again: 200 `connection 2, call 1`
-//>   and /ok: 200 `connection 3, call 1`
-//> closes: 200 `connection 1, call 1`
-//>   again: 200 `connection 2, call 1`
-//>   and /ok: 200 `connection 3, call 1`
-//> old: 200 `connection 1, call 1`
-//>   again: 200 `connection 2, call 1`
-//>   and /ok: 200 `connection 3, call 1`
-//> one-second: 200 `connection 1, call 1`
-//>   again: 200 `connection 2, call 1`
-//>   and /ok: 200 `connection 3, call 1`
-//> login: 401 `connection 1, call 1`
-//>   again: 401 `connection 2, call 1`
-//>   and /ok: 200 `connection 3, call 1`
-//> more: 200 `connection 1, call 1`
-//>   again: 200 `connection 2, call 1`
-//>   and /ok: 200 `connection 3, call 1`
-//> chunks-and-length: 200 `connection 1, call 1`
-//>   again: 200 `connection 2, call 1`
-//>   and /ok: 200 `connection 3, call 1`
-//> large: error: the answer of 127.0.0.1:PORT is larger than 2 KB. `max_bytes` changes the limit
-//>   again: error: the answer of 127.0.0.1:PORT is larger than 2 KB. `max_bytes` changes the limit
-//>   and /ok: 200 `connection 3, call 1`
-//> first: 200 `connection 1, call 1`
-//> it dies: error: the answer of 127.0.0.1:PORT can't be used: the connection ended in the middle of it
-//> first: 200 `connection 2, call 1`
-//> it dies: 200 `connection 3, call 1`
-//> first: 200 `connection 3, call 2`
-//> it dies: 200 ``
-//> first: 200 `connection 4, call 2`
-//> it dies: 200 `connection 5, call 1`
-//> first: 200 `connection 5, call 2`
-//> it dies: 200 `connection 6, call 1`
-//> first: 200 `connection 6, call 2`
-//> it dies: error: the answer of 127.0.0.1:PORT can't be used: the connection ended before it came, and the server may have received the call already
-//> first: 200 `connection 7, call 1`
-//> it dies: error: the answer of 127.0.0.1:PORT can't be used: the connection ended before it came, and the server may have received the call already
-//> and then: 200 `connection 8, call 1`
-//> a rest: 200 `connection 1, call 1`
-//> is gone: 200 `connection 2, call 1`
-//> too slow: error: 127.0.0.1:PORT took longer than 100 ms. `timeout_ms` changes the limit
-//> is gone: 200 `connection 3, call 1`
-//> with a key: 200 `POST /shows HTTP/1.1 | authorization: Bearer secret | content-type: application/x-www-form-urlencoded | host: 127.0.0.1:PORT | user-agent: kraken | accept: */* | accept-encoding: gzip | content-length: 8 |  | a=secret`
-//> without: 200 `GET /shows HTTP/1.1 | host: 127.0.0.1:PORT | user-agent: kraken | accept: */* | accept-encoding: gzip |  | `
-//> own login: 200 `connection 3, call 4`
-//> nobody else: 200 `connection 4, call 1`
-//> moved: 200 `connection 4, call 3`
-//> own list: 200 `connection 1, call 1`
-//> same list: 200 `connection 1, call 2`
-//> the list of the system: error: can't trust localhost:PORT: The certificate is not valid
-//> another list: 200 `connection 3, call 1`
-//> own list: 200 `connection 1, call 3`
-//> another name: 200 `connection 4, call 1`
-//> list 0: 200 `connection 6, call 1`
-//> list 1: 200 `connection 7, call 1`
-//> list 2: 200 `connection 8, call 1`
-//> own list: 200 `connection 1, call 4`
-//> no list: 200 `connection 1, call 1`
-//> a list that isn't needed: 200 `connection 2, call 1`
-//> no list: 200 `connection 1, call 2`
-//> 5 at once, up to number 5
-//> 5 at once, up to number 5
-//> 105 at once, up to number 105
-//> 105 at once, up to number 110
-//> kept for a second: 200 `connection 1, call 1`
-//> too old: 200 `connection 2, call 1`
-//> all have ended: true
+//> 0 true
+//> 2 x y true false true
+//> x none 1
+//> gone y z false false 2
+//> true true 2
+//> changed
+//> 99 0 99 3
+//> false true
+//> Oslo
+//> Rome
+//> Oslo
+//> 1 false
+//> 0 true
+//> 4 0
+//> 1 value 1 true
+//> 2 value 2 true
+//> 3 value 3 again true
+//> 4 value 4 true
+//> 1 value 3 again
+//> true
+//> true
+//> 1 true true 0
