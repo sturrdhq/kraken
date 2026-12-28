@@ -11657,6 +11657,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     return _res;",
                 p(0)
             ),
+            "std/net::number_of" => format!("    return kr_net_share((int)v{}->f_fd);", p(0)),
             "std/net::TcpStream.clone_handle" => format!(
                 "\
     {ret_ct} _out;
