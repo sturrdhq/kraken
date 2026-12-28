@@ -20,6 +20,10 @@ struct Address {
         }
         let rest = text[(is_https ? 8usize : 7)..text.len()]
         let end = first_of(rest, "/?#")
+        if rest[end..rest.len()].contains("@") && !is_host(rest[0..end]) {
+            // The start of a password with a `/`, `?` or `#` in it can stand here.
+            fail str("the host has a wrong character or a wrong port")
+        }
         let mut address = try read_place(rest[0..end], is_https)
         try address.set_target(rest[end..rest.len()], is_location)
         return address
