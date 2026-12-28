@@ -1807,11 +1807,13 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::ListJoin { dst, list, sep, .. } => {
             format!("%{dst} = list_join(%{list}, %{sep})")
         }
-        IrInst::ReadNumber { dst, op, data, index, .. } => {
-            format!("%{dst} = {}({}, %{index})", op.name(), fmt_place(data))
+        IrInst::ReadNumber { dst, op, data, index, bounds_elided, .. } => {
+            let tag = if *bounds_elided { "/*unchecked*/" } else { "" };
+            format!("%{dst} = {}{tag}({}, %{index})", op.name(), fmt_place(data))
         }
-        IrInst::WriteNumber { op, data, index, val, .. } => {
-            format!("{}({}, %{index}, %{val})", op.name(), fmt_place(data))
+        IrInst::WriteNumber { op, data, index, val, bounds_elided, .. } => {
+            let tag = if *bounds_elided { "/*unchecked*/" } else { "" };
+            format!("{}{tag}({}, %{index}, %{val})", op.name(), fmt_place(data))
         }
         IrInst::ListSwap { list, i, j, .. } => {
             format!("list_swap({}, %{i}, %{j})", fmt_place(list))
@@ -11057,7 +11059,7 @@ mod tests {
     use super::*;
     use crate::{checker, lexer, parser};
 
-    fn lower_src(src: &str) -> IrModule {
+    pub(super) fn lower_src(src: &str) -> IrModule {
         let tokens = lexer::lex(src).expect("lex ok");
         let prog = parser::parse(&tokens).expect("parse ok");
         let reg = checker::check(&prog).expect("check ok");

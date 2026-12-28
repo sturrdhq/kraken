@@ -3450,6 +3450,7 @@ impl<'a> CGenerator<'a> {
     }
 
     /// The functions for `data.read_u32_le(at)` and `data.write_u32_le(at, n)`, for the ones that the program uses.
+    /// `memcpy` is a macro on the Mac, with a check that keeps clang from writing several numbers at once in a loop.
     fn emit_number_ops(&mut self) {
         if self.number_ops.is_empty() {
             return;
@@ -3466,12 +3467,12 @@ impl<'a> CGenerator<'a> {
             if op.writes {
                 write!(
                     self.out,
-                    "KR_UNUSED static inline void kr_{name}(uint8_t* d, uint{bits}_t n) {{\n    n = {n};\n    memcpy(d, &n, {bytes});\n}}\n"
+                    "KR_UNUSED static inline void kr_{name}(uint8_t* d, uint{bits}_t n) {{\n    n = {n};\n    __builtin_memcpy(d, &n, {bytes});\n}}\n"
                 )
             } else {
                 write!(
                     self.out,
-                    "KR_UNUSED static inline uint{bits}_t kr_{name}(uint8_t const* d) {{\n    uint{bits}_t n;\n    memcpy(&n, d, {bytes});\n    return {n};\n}}\n"
+                    "KR_UNUSED static inline uint{bits}_t kr_{name}(uint8_t const* d) {{\n    uint{bits}_t n;\n    __builtin_memcpy(&n, d, {bytes});\n    return {n};\n}}\n"
                 )
             }
             .unwrap();

@@ -284,14 +284,15 @@ impl<'a> FnLowerer<'a> {
         let from = self.not_negative(at, int, slow_bb);
         self.go_on_if(BinaryOp::LtEq, at, end, slow_bb);
         let end = self.as_size(end, int);
-        let bytes = self.compute(BinaryOp::Sub, end, from);
-        let window_size = self.size(window);
-        // Without a first round, there is nothing to do.
-        self.go_on_if(BinaryOp::GtEq, bytes, window_size, exit_bb);
         for &id in &data {
             let len = self.length_of(id);
             self.go_on_if(BinaryOp::LtEq, end, len, slow_bb);
         }
+        // Without a first round, there is nothing to do. Only now is that sure: next to the largest number, `at + 8` can
+        // be below `end` because it overflows.
+        let bytes = self.compute(BinaryOp::Sub, end, from);
+        let window_size = self.size(window);
+        self.go_on_if(BinaryOp::GtEq, bytes, window_size, exit_bb);
         // clang only works on several rounds at once if their number is known before the loop.
         let more = self.compute(BinaryOp::Sub, bytes, window_size);
         let step = self.size(step);
@@ -388,5 +389,77 @@ impl<'a> FnLowerer<'a> {
         let dst = self.new_local("_glen", Type::Int(IntType::Usize));
         self.emit(IrInst::ListLen { dst, list: bytes, elem_ty: Type::Int(IntType::U8), is_ref });
         dst
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::lower_src;
+
+    /// How many numbers and bytes in `body` are read or written without a check of their own, once in the fast loop, and how
+    /// many have one there or in the ordinary loop.
+    fn unchecked_and_checked(body: &str) -> (usize, usize) {
+        let src = format!(
+            "fn f(data: &mut [u8], other: &[u8], from: int, end: int) -> u64 {{\n    let mut sum = 0u64\n    let mut at = from\n    \
+             {body}\n    return sum ^ at as u64\n}}\n\nfn g(n: u64) -> u64 {{ return n }}\n\n\
+             fn main() {{\n    let mut data = [1u8, 2, 3]\n    print(f(&mut data, &[1u8, 2], 0, 0), g(1))\n}}\n"
+        );
+        let ir = lower_src(&src).format_ir();
+        let f = &ir[ir.find("fn f(").expect("f")..ir.find("fn g(").expect("g")];
+        let all = f.matches("read_u").count() + f.matches("write_u").count();
+        let unchecked = f.lines().filter(|l| l.contains("/*unchecked*/") && (l.contains("read_u") || l.contains("write_u"))).count();
+        (unchecked, all - unchecked)
+    }
+
+    #[test]
+    fn loops_with_one_check() {
+        for body in [
+            "while end - at >= 8 { sum ^= data.read_u64_le(at); at += 8 }",
+            "while at + 8 <= end { sum ^= data.read_u64_le(at); at += 8 }",
+            "while 8 + at <= end { sum ^= data.read_u64_le(at); at += 8 }",
+            "while at + 8 <= data.len() as int { data.write_u64_le(at, sum); at += 8 }",
+            "while end - at >= 8 { sum ^= data.read_u32_le(at + 4) as u64; at += 8 }",
+            "while end - at >= 8 { sum ^= data.read_u64_le(at); at += 1 }",
+            "while end - at >= 8 { if sum == 3 { break }; sum ^= data.read_u64_le(at); at += 8 }",
+            "while end - at >= 8 { if sum == 3 { return 1 }; sum ^= g(data.read_u64_le(at)); at += 8 }",
+            "for k in 0..end { sum ^= data.read_u64_le(k * 8) }",
+            "for k in 0..end { sum ^= data.read_u64_le(from + k * 8) }",
+            "for k in from..end { sum ^= data.read_u16_le(2 * k + from + 3) as u64 }",
+        ] {
+            assert_eq!(unchecked_and_checked(body), (1, 1), "{body}");
+        }
+        let two = "while end - at >= 4 { data.write_u32_le(at, other.read_u32_le(at)); at += 4 }";
+        assert_eq!(unchecked_and_checked(two), (2, 2));
+    }
+
+    #[test]
+    fn loops_with_a_check_for_each_number() {
+        for (body, checked) in [
+            // More bytes than the condition promises, or than are left after a step.
+            ("while end - at >= 4 { sum ^= data.read_u64_le(at); at += 4 }", 1),
+            ("while end - at >= 8 { sum ^= data.read_u64_le(at + 1); at += 8 }", 1),
+            ("while end - at >= 4 { sum ^= data.read_u32_le(at) as u64; at += 8 }", 1),
+            // `at` or `end` changes somewhere else.
+            ("while end - at >= 8 { if sum == 3 { at += 1 }; sum ^= data.read_u64_le(at); at += 8 }", 1),
+            ("while end - at >= 8 { at += 8; sum ^= data.read_u64_le(at) }", 1),
+            ("let mut to = end; while to - at >= 8 { sum ^= data.read_u64_le(at); to -= 1; at += 8 }", 1),
+            ("while end - at >= 8 { if sum == 3 { continue }; sum ^= data.read_u64_le(at); at += 8 }", 1),
+            ("let mut step = 8; while end - at >= 8 { sum ^= data.read_u64_le(at); at += step; step += 0 }", 1),
+            ("while end - at >= 8 { sum ^= data.read_u64_le(at); at -= 8 }", 1),
+            // The list gets another length, or the name is another list.
+            ("while end - at >= 8 { data.push(1); sum ^= data.read_u64_le(at); at += 8 }", 1),
+            ("while end - at >= 8 { let data = [1u8, 2]; sum ^= data.read_u64_le(at); at += 8 }", 1),
+            ("while end - at >= 8 { let at = 5; sum ^= data.read_u64_le(at) }", 1),
+            // Not one of the forms.
+            ("while end - at > 8 { sum ^= data.read_u64_le(at); at += 8 }", 1),
+            ("while at < end { sum ^= data.read_u64_le(at); at += 8 }", 1),
+            ("while end - at >= 8 { for i in 0..2 { sum ^= data.read_u64_le(at) + i as u64 }; at += 8 }", 1),
+            ("for k in 0..end { sum ^= data.read_u64_le(from - k * 8) }", 1),
+            ("for k in 0..end { sum ^= data.read_u64_le(k * from) }", 1),
+            ("for k in 0..end { at += 1; sum ^= data.read_u64_le(at + k * 8) }", 1),
+            ("for k in 0..end { sum ^= data.read_u64_le(k * 0) }", 1),
+        ] {
+            assert_eq!(unchecked_and_checked(body), (0, checked), "{body}");
+        }
     }
 }
