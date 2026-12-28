@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **`BTreeMap` is faster to read**: on Linux, the lookup of a number takes 6.5 ns instead of 13.6 in a map with 10 keys (Rust: 14.3), and 81 instead of 104 with 300,000 (Rust: 113). There, a range of 10 keys takes 145 ns instead of 259 (Rust: 159), and a loop 2.0 instead of 3.1 for each key (Rust: 2.9).
+- **`Set` is faster in two places**: `Set.of` takes 7 ns for each value instead of 15, for a list of 300,000 numbers on a Mac. And `a.union(&b)` copies the larger one of both and adds the smaller one, whichever comes first: a set with 3,000 numbers and one with 300,000 take 0.14 ms instead of 5.4.
+- **`std/path` is faster**: on Linux, `path.clean` takes 25 ns instead of 48 for a path that is clean already (Rust: 62), and it is faster for all others too. On a Mac, `path.extension` takes 4 ns instead of 29, `path.stem` 8 instead of 30, and `path.basename` 6 instead of 17.
+
 ## 0.5.1
 
 The compiler no longer crashes on some programs with a mistake, and large programs build faster. No change breaks programs.
