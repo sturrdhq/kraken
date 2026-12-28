@@ -1426,6 +1426,47 @@ address that comes from somebody else.
 Never use a whole address from a visitor, also not if it starts with `/`. To a browser,
 `//b.example` and `/\b.example` are both another website.
 
+### Response.take_over
+
+```api
+fn take_over(protocol: &str, run: fn(Connection)) -> Response
+```
+
+Leaves HTTP, such as for a WebSocket: the server says that both sides speak `protocol` from now on, and then `run`
+gets the connection.
+
+```api
+fn echo(_request: &Request) -> Response { return Response.take_over("echo", talk) }
+
+fn talk(conn: Connection) {
+    let mut conn = conn
+    // `Ready`: there is something to read. The others: a minute of silence, or the server stops.
+    while conn.wait(60000) == WakeReason.Ready {
+        let mut data: [u8] = []
+        let size = conn.read(&mut data, 4096, 0) else _ { return }
+        if size == 0 { return }
+        conn.write_all(&data, 10000) else _ { return }
+    }
+    conn.write_str("bye\n", 1000) else _ { return }
+}
+```
+
+If the request didn't ask for this protocol, the visitor gets `426 Upgrade Required` and `run` isn't called. If
+too many connections are taken over already, it is `503 Service Unavailable`, see
+`ServerConfig.max_taken_connections`.
+
+A panic in `run` ends only this visitor. If you have made more handles with `Connection.clone_handle`, the
+connection stays open until the last one is gone or calls `shutdown`.
+
+The limits of the server don't count for the connection any more. So give each wait a time, because a visitor who
+is gone doesn't always say so.
+
+When the server stops, `wait` returns `Stopped`. What you still do then, such as waiting for the answer to a
+goodbye, has to take less time than `ServerConfig.shutdown_timeout_ms`, or `listen` fails.
+
+While `run` waits, it keeps its task, which needs 12 to 21 KB. For many connections that are silent most of the
+time, use `Connection.park_with`, which needs less than 1 KB for each.
+
 ### Response.set_cookie
 
 ```api
@@ -1543,6 +1584,7 @@ The times are in milliseconds, and one day at most.
 | `max_waiting_bytes: usize` | How many bytes can wait in the whole server: the parts of requests that have arrived, and responses whose visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress for at least 2 seconds. It begins with the size that needs the most memory together, for example many large responses, and there with the longest time without progress. Less than 64 KB isn't progress. If nobody is that silent, a new request becomes a 503, and so does a new response of more than 64 KB. A smaller one that has to wait ends in the middle then. The system reports only in steps of up to 1 to 2 MB what somebody has read, so a very slow visitor can look silent too. What `Response.shared_file` sends doesn't count, because it is in memory only once. |
 | `shutdown_timeout_ms: int` | How much time the visitors who are being served still have when the server has to stop. It is always at least 100 ms. |
 | `max_requests_per_conn: int` | How many requests can come over one connection. 0 is for any number. |
+| `max_taken_connections: int` | How many connections can be taken over at once, see `Response.take_over`. The next visitor who wants that gets a 503. 0 is for none. The ones that wait without a task count too. Each one with a task also counts for the limit of tasks, which is 16384 on many Linux computers. If they took all of them, nobody would get a normal page. |
 | `handle_signals: bool` | Whether the server stops cleanly after Ctrl+C, and when the system asks the program to end. |
 | `add_date_header: bool` | Whether each response gets the header `Date`, if it doesn't have it yet. |
 
@@ -1817,6 +1859,7 @@ How a request went. These are the codes that a server can end a request with.
 
 | Variant | Meaning |
 | :--- | :--- |
+| `SwitchingProtocols` | 101 |
 | `Ok` | 200 |
 | `Created` | 201 |
 | `Accepted` | 202 |
