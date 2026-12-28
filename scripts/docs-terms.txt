@@ -80,6 +80,7 @@ search int to string, tostring, to string, number to text -> ref-built-in-functi
 search concat, concatenate, append string, join strings -> ref-text.html#push_str
 search array, vector, vec, arraylist, list -> ref-lists.html
 search slice, span, slices, view -> ref-list-parts.html
+search splice, drain, erase, delete range, remove several items, consume a buffer -> ref-lists.html#remove_range
 search static array, stack array -> ref-arrays.html
 search or_insert, map entry, setdefault, defaultdict, computeifabsent, count words -> ref-maps.html#get_or_insert
 search hashmap, hash map, dictionary, dict, object, associative array -> ref-maps.html
