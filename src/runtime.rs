@@ -1805,8 +1805,13 @@ KR_UNUSED KR_NOINLINE static KrStrView kr_strview_trim_wide(KrStrView s) {
 
 /* `trim` for bytes, where only the white space of ASCII counts. */
 KR_UNUSED static inline KrStrView kr_bytes_trim(KrStrView s) {
-    while (s.len > 0 && kr_is_ascii_space(s.ptr[0])) s.ptr++, s.len--;
-    while (s.len > 0 && kr_is_ascii_space(s.ptr[s.len - 1])) s.len--;
+    const uint8_t* p = s.ptr;
+    const uint8_t* end = p + s.len;
+    /* Most ends are letters, and one comparison is enough for those. */
+    while (p != end && *p <= ' ' && kr_is_ascii_space(*p)) p++;
+    while (end != p && end[-1] <= ' ' && kr_is_ascii_space(end[-1])) end--;
+    s.ptr = p;
+    s.len = (size_t)(end - p);
     return s;
 }
 
