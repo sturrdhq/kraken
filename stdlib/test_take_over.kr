@@ -67,7 +67,7 @@ fn next_message(conn: Connection, reason: WakeReason) {
         if size == 0 { return }
         conn.write_all(&data, 10000) else _ { return }
     }
-    conn.park(-1, next_message) else _ { return }
+    conn.park(-1, next_message)
 }
 
 /// Keeps a second handle, although the function ends at once.

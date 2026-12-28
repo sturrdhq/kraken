@@ -99,17 +99,17 @@ fn count(conn: Connection, so_far: int, reason: WakeReason) {
     let mut data: [u8] = []
     let size = conn.read(&mut data, 1, 0) else _ { return }
     if size != 1 { return }
-    conn.park_with(50, so_far + 1, count) else _ { return }
+    conn.park_with(50, so_far + 1, count)
 }
 
 fn it_waits_without_a_task() fails str {
     let mut ends = try connect("")
     try ends.other.write_str("abc", 5000)
-    try ends.conn.park_with(5000, 0, count)
+    ends.conn.park_with(5000, 0, count)
     print(try all(&mut ends.other))
 
     let mut ends = try connect(&str.from_utf8(&[101u8; 20000]) else "")
-    try ends.conn.park_with(5000, 0, count)
+    ends.conn.park_with(5000, 0, count)
     print(try all(&mut ends.other))
 }
 
@@ -121,17 +121,17 @@ fn answer(conn: Connection, reason: WakeReason) {
 
 fn it_waits_without_a_state() fails str {
     let mut ends = try connect("early")
-    try ends.conn.park(5000, answer)
+    ends.conn.park(5000, answer)
     print(try all(&mut ends.other))
 
     let mut ends = try connect("")
-    try ends.conn.park(5000, answer)
+    ends.conn.park(5000, answer)
     try ends.other.write_str("late", 5000)
     print(try all(&mut ends.other))
 
     let mut ends = try connect("")
     let word = str("a closure")
-    try ends.conn.park(1, |conn, reason| {
+    ends.conn.park(1, |conn, reason| {
         let mut conn = conn
         conn.write_str(&f"{word}, {reason}", 5000) else _ { return }
     })
@@ -164,10 +164,10 @@ fn it_waits_until_it_can_write() fails str {
         sync.sleep_ms(100)
     }
     let back = sync.channel[Woken](1)
-    try ends.conn.park_writing_with(20, back.sender.clone_handle(), give_back)
+    ends.conn.park_writing_with(20, back.sender.clone_handle(), give_back)
     let woken = back.receiver.recv() else { fail str("nothing came back") }
     print(woken.reason)
-    try woken.conn.park_writing_with(5000, back.sender.clone_handle(), give_back)
+    woken.conn.park_writing_with(5000, back.sender.clone_handle(), give_back)
     let mut data: [u8] = []
     while data.len() < sent {
         if (try ends.other.read(&mut data, 1000000, 5000)) == 0 { break }
@@ -184,7 +184,7 @@ fn it_hears_of_the_end() fails str {
     try late.other.write_str("late", 5000)
     print(late.conn.wait(5000))
     let mut parked = try connect("")
-    try parked.conn.park(-1, |conn, reason| {
+    parked.conn.park(-1, |conn, reason| {
         let mut conn = conn
         conn.write_str(&f"parked: {reason}", 5000) else _ { return }
     })
@@ -194,7 +194,7 @@ fn it_hears_of_the_end() fails str {
     print(early.conn.wait(-1), next(&mut early.conn, 100), early.conn.wait(-1))
     print(late.conn.wait(-1), next(&mut late.conn, 100), late.conn.wait(-1))
     print(try all(&mut parked.other))
-    try parked_early.conn.park(-1, answer)
+    parked_early.conn.park(-1, answer)
     print(try all(&mut parked_early.other))
     silent.conn.close_now(100)
     print(silent.conn.wait(-1))

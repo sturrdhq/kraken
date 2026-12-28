@@ -537,7 +537,8 @@ pub enum WakeReason {
     TimedOut
     /// Graceful shutdown was requested via `stop()` or `stop_on_signals()`.
     Stopped
-    /// The socket was closed before any event arrived.
+    /// The socket was closed before any event arrived, or the system had no room to wait for one, such as with too many
+    /// open files. Either way, let go of the connection.
     Closed
 }
 
@@ -597,25 +598,25 @@ pub struct TcpStream {
 
     /// Parks an idle connection without holding a task stack while waiting.
     /// Process any data already read before calling this; the runtime only watches for unread data.
-    /// Moves `self` into the runtime; if `park` succeeds, `handler(stream, reason)` runs exactly once
-    /// in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
-    pub fn park(self, timeout_ms: int, handler: fn(TcpStream, WakeReason)) fails str {}
+    /// Moves `self` into the runtime, and `handler(stream, reason)` runs exactly once in a new task
+    /// (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park(self, timeout_ms: int, handler: fn(TcpStream, WakeReason)) {}
 
     /// Parks an idle connection with one extra owned value `state` (which cannot contain borrows).
     /// Process any data already read before calling this; the runtime only watches for unread data.
-    /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
-    /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    /// Moves `self` and `state` into the runtime, and `handler(stream, state, reason)` runs exactly once
+    /// in a new task (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
     pub fn park_with[A](
         self,
         timeout_ms: int,
         state: A,
         handler: fn(TcpStream, A, WakeReason),
-    ) fails str {}
+    ) {}
 
     /// Parks a connection until there is room to write, without holding a task stack while waiting. Use it when
-    /// `write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime. If
-    /// `park_writing_with` succeeds, `handler(stream, state, reason)` runs exactly once in a new task (and
-    /// `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    /// `write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime, and
+    /// `handler(stream, state, reason)` runs exactly once in a new task (`sync.wait_all` waits for it). Pass a negative
+    /// `timeout_ms` for no limit.
     ///
     /// The system only reports room after the other side has read a lot. So after `TimedOut`, try `write_some` once
     /// more before you give up.
@@ -627,7 +628,7 @@ pub struct TcpStream {
         timeout_ms: int,
         state: A,
         handler: fn(TcpStream, A, WakeReason),
-    ) fails str {}
+    ) {}
 
     /// Returns another handle to the same TCP connection so one task can read while others write. Two that write at
     /// once wait for each other. Only one of them should read, because whoever reads first gets the next bytes.
@@ -706,20 +707,20 @@ pub struct UnixStream {
 
     /// Parks an idle connection without holding a task stack while waiting.
     /// Process any data already read before calling this; the runtime only watches for unread data.
-    /// Moves `self` into the runtime; if `park` succeeds, `handler(stream, reason)` runs exactly once
-    /// in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
-    pub fn park(self, timeout_ms: int, handler: fn(UnixStream, WakeReason)) fails str {}
+    /// Moves `self` into the runtime, and `handler(stream, reason)` runs exactly once in a new task
+    /// (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park(self, timeout_ms: int, handler: fn(UnixStream, WakeReason)) {}
 
     /// Parks an idle connection with one extra owned value `state` (which cannot contain borrows).
     /// Process any data already read before calling this; the runtime only watches for unread data.
-    /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
-    /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    /// Moves `self` and `state` into the runtime, and `handler(stream, state, reason)` runs exactly once
+    /// in a new task (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
     pub fn park_with[A](
         self,
         timeout_ms: int,
         state: A,
         handler: fn(UnixStream, A, WakeReason),
-    ) fails str {}
+    ) {}
 
     /// Drains and closes the connection immediately, waiting up to `timeout_ms`.
     pub fn close_now(&mut self, timeout_ms: int) {}
@@ -1683,25 +1684,25 @@ pub struct TlsStream {
 
     /// Parks an idle TLS connection without holding a task stack while waiting.
     /// Process any data already read before calling this; buffered decrypted bytes inside TLS wake immediately.
-    /// Moves `self` into the runtime; if `park` succeeds, `handler(stream, reason)` runs exactly once
-    /// in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
-    pub fn park(self, timeout_ms: int, handler: fn(TlsStream, WakeReason)) fails str {}
+    /// Moves `self` into the runtime, and `handler(stream, reason)` runs exactly once in a new task
+    /// (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park(self, timeout_ms: int, handler: fn(TlsStream, WakeReason)) {}
 
     /// Parks an idle TLS connection with one extra owned value `state` (which cannot contain borrows).
     /// Process any data already read before calling this; buffered decrypted bytes inside TLS wake immediately.
-    /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
-    /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    /// Moves `self` and `state` into the runtime, and `handler(stream, state, reason)` runs exactly once
+    /// in a new task (`sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
     pub fn park_with[A](
         self,
         timeout_ms: int,
         state: A,
         handler: fn(TlsStream, A, WakeReason),
-    ) fails str {}
+    ) {}
 
     /// Parks a connection until there is room to write, without holding a task stack while waiting. Use it when
-    /// `write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime. If
-    /// `park_writing_with` succeeds, `handler(stream, state, reason)` runs exactly once in a new task (and
-    /// `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    /// `write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime, and
+    /// `handler(stream, state, reason)` runs exactly once in a new task (`sync.wait_all` waits for it). Pass a negative
+    /// `timeout_ms` for no limit.
     ///
     /// The system only reports room after the other side has read a lot. So after `TimedOut`, try `write_some` once
     /// more before you give up.
@@ -1713,7 +1714,7 @@ pub struct TlsStream {
         timeout_ms: int,
         state: A,
         handler: fn(TlsStream, A, WakeReason),
-    ) fails str {}
+    ) {}
 
     /// Returns another handle to the same TLS connection so one task can read while another writes.
     /// The connection stays open until the last handle is closed. `shutdown` ends it for all of them.

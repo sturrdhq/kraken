@@ -163,7 +163,7 @@ fn early_bytes_belong_to_all() fails str {
     let mut data: [u8] = []
     print(try second.read(&mut data, 2, 0), ends.conn.wait(0), second.wait(0))
     let woken = sync.channel[Woken](1)
-    try second.park_with(60000, Who(name: str("second"), to: woken.sender.clone_handle()), report)
+    second.park_with(60000, Who(name: str("second"), to: woken.sender.clone_handle()), report)
     let mut found = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
     print(found.reason, next_of(&mut found.conn), ends.conn.wait(0), found.conn.wait(0))
     try ends.other.write_str("later", 5000)
@@ -180,16 +180,12 @@ fn a_limit_of_nothing_is_no_wait() fails str {
     let mut ends = try connect()
     let woken = sync.channel[Woken](1)
     let writer = ends.conn.clone_handle()
-    try ends.conn.park_with(0, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
+    ends.conn.park_with(0, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
     let silent = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
-    try writer.park_writing_with(
-        0,
-        Who(name: str("writer"), to: woken.sender.clone_handle()),
-        report,
-    )
+    writer.park_writing_with(0, Who(name: str("writer"), to: woken.sender.clone_handle()), report)
     let mut has_room = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
     let _ = try fill(&mut has_room.conn)
-    try has_room.conn.park_writing_with(
+    has_room.conn.park_writing_with(
         0,
         Who(name: str("writer"), to: woken.sender.clone_handle()),
         report,
@@ -197,7 +193,7 @@ fn a_limit_of_nothing_is_no_wait() fails str {
     let is_full = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
     try ends.other.write_str("hello", 5000)
     print(silent.conn.wait(5000))
-    try silent.conn.park_with(0, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
+    silent.conn.park_with(0, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
     let mut has_bytes = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
     print(
         silent.reason,
@@ -230,8 +226,8 @@ fn room_only_wakes_the_writer() fails str {
     let sent = try fill(&mut ends.conn)
     let woken = sync.channel[Woken](2)
     let writer = ends.conn.clone_handle()
-    try ends.conn.park_with(5000, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
-    try writer.park_writing_with(
+    ends.conn.park_with(5000, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
+    writer.park_writing_with(
         5000,
         Who(name: str("writer"), to: woken.sender.clone_handle()),
         report,
@@ -336,8 +332,8 @@ fn bytes_only_wake_the_reader() fails str {
     let mut sent = try fill(&mut ends.conn)
     let woken = sync.channel[Woken](2)
     let writer = ends.conn.clone_handle()
-    try ends.conn.park_with(5000, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
-    try writer.park_writing_with(
+    ends.conn.park_with(5000, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
+    writer.park_writing_with(
         5000,
         Who(name: str("writer"), to: woken.sender.clone_handle()),
         report,
@@ -354,7 +350,7 @@ fn bytes_only_wake_the_reader() fails str {
         let more = try fill(&mut found.conn)
         if more == 0 { print("the writer woke up without room") }
         sent += more
-        try found.conn.park_writing_with(
+        found.conn.park_writing_with(
             5000,
             Who(name: str("writer"), to: woken.sender.clone_handle()),
             report,
@@ -373,12 +369,8 @@ fn one_can_end_it_for_all() fails str {
     let woken = sync.channel[Woken](2)
     let writer = ends.conn.clone_handle()
     let parked = ends.conn.clone_handle()
-    try parked.park_with(-1, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
-    try writer.park_writing_with(
-        -1,
-        Who(name: str("writer"), to: woken.sender.clone_handle()),
-        report,
-    )
+    parked.park_with(-1, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
+    writer.park_writing_with(-1, Who(name: str("writer"), to: woken.sender.clone_handle()), report)
     let first = ends.conn.clone_handle()
     let second = ends.conn.clone_handle()
     let third = ends.conn.clone_handle()
@@ -474,12 +466,8 @@ fn the_end_of_the_program_wakes_both() fails str {
     let _ = try fill(&mut ends.conn)
     let woken = sync.channel[Woken](2)
     let writer = ends.conn.clone_handle()
-    try ends.conn.park_with(-1, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
-    try writer.park_writing_with(
-        -1,
-        Who(name: str("writer"), to: woken.sender.clone_handle()),
-        report,
-    )
+    ends.conn.park_with(-1, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
+    writer.park_writing_with(-1, Who(name: str("writer"), to: woken.sender.clone_handle()), report)
     try net.stop()
     for _ in 0..2 {
         let found = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }

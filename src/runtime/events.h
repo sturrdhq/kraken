@@ -655,7 +655,7 @@ KR_UNUSED static int kr_poll_note(int fd, unsigned what, int64_t limit, const at
     int err = kr_poll_open();
     if (err != 0) return err;
     KrPollFile* f = kr_poll_file(fd);
-    if (f == NULL) return EBADF;
+    if (f == NULL) return fd < 0 ? EBADF : EMFILE;
     if (size > SIZE_MAX - sizeof(KrNote)) kr_fatal("out of memory");
     KrNote* n = (KrNote*)kr_xmalloc(sizeof(KrNote) + size);
     memset(n, 0, sizeof(*n));

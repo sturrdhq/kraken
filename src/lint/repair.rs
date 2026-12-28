@@ -32,6 +32,9 @@ impl<'a> Repair<'a> {
                 return self.handle_error(error);
             }
             Some("ambiguous-else") => return self.handle_first(error),
+            Some("wrong-try" | "wrong-else") if cannot_fail_now(error) => {
+                self.leave_out(error.span)
+            }
             Some("wrong-try" | "wrong-fail") => return self.allow_failing(error),
             Some("type-mismatch") => self.borrow_mutably(error),
             Some("next-needs-mut") => {
@@ -411,6 +414,29 @@ impl<'a> Repair<'a> {
             fixes.push(self.else_block(whole, inner, &last));
         }
         fixes
+    }
+
+    /// `else { .. }` or `try` for a call that could fail in an older version of Kraken.
+    fn leave_out(&self, whole: Span) -> Option<Fix> {
+        let is_either = |e: &Expr| {
+            matches!(
+                e.kind,
+                ExprKind::Try(_) | ExprKind::ElseBlock { .. } | ExprKind::ElseValue { .. }
+            )
+        };
+        let (word, gone) = match &self.expr_at(whole, is_either)?.kind {
+            ExprKind::Try(call) => ("try", Span::new(whole.start, call.span.start)),
+            ExprKind::ElseBlock { expr: call, .. } | ExprKind::ElseValue { expr: call, .. } => {
+                ("else", Span::new(call.span.end, whole.end))
+            }
+            _ => return None,
+        };
+        Some(Fix {
+            title: format!("Remove the `{word}`"),
+            // Somebody should read a comment before it goes.
+            safe: !self.src[gone.start..gone.end].contains("//"),
+            edits: vec![(gone, String::new())],
+        })
     }
 
     fn type_at(&self, at: Span) -> Option<&'a Ty> {
@@ -1079,6 +1105,12 @@ fn joins(kind: &TokenKind) -> bool {
     )
 }
 
+/// The checker says this only for what has changed.
+fn cannot_fail_now(error: &Diagnostic) -> bool {
+    let help = error.help.as_deref();
+    help.is_some_and(|help| help.contains("can't fail any more"))
+}
+
 fn is_whole_number(name: &str) -> bool {
     let sizes = ["8", "16", "32", "64", "128", "size"];
     let rest = name.strip_prefix(['i', 'u']);
@@ -1260,6 +1292,58 @@ mod tests {
         let (repaired, failed) = repair_all(places, "unhandled", "Pass the error on");
         assert!(repaired > 20, "{repaired}");
         assert_eq!(failed, [""; 0]);
+    }
+
+    /// Until 0.5, a connection could refuse to wait.
+    #[test]
+    fn a_parked_connection_needs_no_else() {
+        const START: &str = "import \"std/http\"\nimport { TcpStream, WakeReason } from \"std/net\"\nfn woke(stream: TcpStream, n: int, reason: WakeReason) {}\nfn quiet(conn: http.Connection, reason: WakeReason) {}\n";
+        let cases = [
+            (
+                "fn f(s: TcpStream) { s.park_with(5, 1, woke) else _ { return } }",
+                "fn f(s: TcpStream) { s.park_with(5, 1, woke) }",
+                "Remove the `else`",
+            ),
+            (
+                "fn f(s: TcpStream) {\n    s.park_writing_with[int](\n        5,\n        1,\n        woke,\n    ) else err {\n        print(err)\n        return\n    }\n    print(1)\n}",
+                "fn f(s: TcpStream) {\n    s.park_writing_with[int](\n        5,\n        1,\n        woke,\n    )\n    print(1)\n}",
+                "Remove the `else`",
+            ),
+            (
+                "fn f(c: http.Connection) fails str { try c.park(5, quiet) }",
+                "fn f(c: http.Connection) fails str { c.park(5, quiet) }",
+                "Remove the `try`",
+            ),
+        ];
+        for (before, after, title) in cases {
+            let [before, after] =
+                [before, after].map(|code| format!("{START}{code}\nfn main() {{}}"));
+            assert_eq!(answers(&before), [(title.to_string(), after.clone())]);
+            assert_eq!(errors(&after), [""; 0]);
+            let error = lints(&before)
+                .into_iter()
+                .find(|l| l.severity == Severity::Error);
+            let error = error.expect("the old form is refused");
+            assert!(error.fix.is_some_and(|fix| fix.safe), "{before}");
+            let help = error.help.unwrap_or_default();
+            assert!(
+                help.contains("can't fail any more, leave out the `"),
+                "{help}"
+            );
+        }
+        // Somebody should read this first.
+        let comment = format!(
+            "{START}fn f(c: http.Connection) {{\n    c.park(5, quiet) else _ {{\n        // They have left.\n        return\n    }}\n}}\nfn main() {{}}"
+        );
+        let fixes: Vec<bool> = lints(&comment)
+            .into_iter()
+            .filter_map(|l| l.fix)
+            .map(|fix| fix.safe)
+            .collect();
+        assert_eq!(fixes, [false]);
+        // A function of somebody else with this name has never changed.
+        let own = "struct Car {\n    n: int\n    fn park(&self) { print(self.n) }\n}\nfn f(c: &Car) { c.park() else _ { return } }\nfn main() {}";
+        assert_eq!(answers(own), []);
     }
 
     #[test]

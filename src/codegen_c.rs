@@ -10385,7 +10385,6 @@ impl<'a> CGenerator<'a> {
     /// same as `park_with` until there is room to write. Before it comes the function that starts the new task, which
     /// gives everything to the handler.
     fn emit_park(&mut self, f: &IrFunction, tls: bool, writing: bool) {
-        let ret_ct = self.c_type(&Self::fn_ret_type(f));
         let cname = c_fn_name(&f.name);
         let (Some((stream, _, stream_ty)), Some((handler, _, handler_ty))) = (f.params.first(), f.params.last()) else {
             unreachable!("`park` has a stream and a handler");
@@ -10399,18 +10398,10 @@ impl<'a> CGenerator<'a> {
 
         let (mut field, mut value) = (String::new(), String::new());
         let mut args = vec!["_a.stream".to_string()];
-        // Nothing will start, so the connection, the value and the handler still belong to this function.
-        let mut drops = self.emit_drop_call(stream_ty, &format!("&v{stream}")).unwrap_or_default();
-        if let Some(drop) = self.emit_drop_call(handler_ty, &format!("&v{handler}")) {
-            drops = format!("{drops};\n        {drop}");
-        }
         if let Some((state, _, ty)) = state {
             field = format!("    {} state;\n", self.c_type(ty));
             args.push("_a.state".to_string());
             value = format!(", v{state}");
-            if let Some(drop) = self.emit_drop_call(ty, &format!("&v{state}")) {
-                drops = format!("{drops};\n        {drop}");
-            }
         }
         args.push("_reason".to_string());
         let call = self.call_of_value(handler_ty, "_a.handler", &args, "");
@@ -10420,7 +10411,7 @@ impl<'a> CGenerator<'a> {
             (format!("v{stream}.f_raw == 0"), format!("kr_tls_park{to_write}((KrTls*)(uintptr_t)v{stream}.f_raw"), "")
         } else {
             let keep = "    /* Its number can already belong to something else, so the stream must not close it again. */\n    \
-                        if (_reason.tag == 3) _a.stream.f_fd = -1;\n";
+                        if (_a.why == EBADF) _a.stream.f_fd = -1;\n";
             (format!("v{stream}.f_fd < 0"), format!("kr_net_park{to_write}((int)v{stream}.f_fd"), keep)
         };
         writeln!(
@@ -10440,14 +10431,9 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
 }}
 {sig} {{
     _KrParkArgs_{cname} _a = {{ 0, v{handler}, v{stream}{value} }};
-    int _err = {closed} ? EBADF : {start}, v{timeout}, _kr_park_tramp_{cname}, &_a, sizeof(_a));
-    if (_err != 0) {{
-        {drops};
-    }}
-    {ret_ct} _res;
-    _res.is_ok = _err == 0;
-    _res.err = _err == 0 ? (KrStr){{ NULL, 0, 0 }} : kr_err_text(_err);
-    return _res;
+    _a.why = {closed} ? EBADF : {start}, v{timeout}, _kr_park_tramp_{cname}, &_a, sizeof(_a));
+    /* The system has no room for it, or the connection was closed before. The handler still has to run once. */
+    if (_a.why != 0) kr_spawn(_kr_park_tramp_{cname}, &_a, sizeof(_a));
 }}
 ",
             own = self.own_value(handler_ty, "_a.handler"),

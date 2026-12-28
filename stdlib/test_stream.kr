@@ -60,7 +60,7 @@ fn next_part(conn: Connection, number: int, reason: WakeReason) {
     let mut conn = conn
     if reason != WakeReason.TimedOut { return }
     conn.write_str(&f"part {number}\n", 5000) else _ { return }
-    if number < 3 { conn.park_with(10, number + 1, next_part) else _ { return } }
+    if number < 3 { conn.park_with(10, number + 1, next_part) }
 }
 
 /// Another status and more headers. The two about the length and the connection don't count, as everywhere.
