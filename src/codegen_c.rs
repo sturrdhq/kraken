@@ -3419,7 +3419,8 @@ impl<'a> CGenerator<'a> {
     /// Usually each value has a guard of its own, and then most values stay in registers. But clang writes out the
     /// closing for each call that can crash, and with 100 texts and 300 calls that took 7 seconds. So if there are many,
     /// they get one guard together. Lists and maps that change in place still have their own, or a loop that fills one
-    /// would get slower. It makes no difference that these close first, because closing them runs no code of the program.
+    /// would get slower. These close first, so there may be no `close` after them that could still look at them: only the
+    /// ones behind the last value with a `close` can be alone. Without a crash, they also close before that value.
     /// The locals in `given` have their value already.
     fn guards_of(&mut self, f: &IrFunction, guards: &[Guard], given: &[LocalId]) -> Guards {
         let mut out = Guards::default();
@@ -3427,12 +3428,14 @@ impl<'a> CGenerator<'a> {
         let mut together: Vec<&Guard> = Vec::new();
         if many_to_close(guards) {
             let changed = crate::crashes::changed_in_place(f);
+            let runs_code = |guard: &Guard| !self.registry.only_frees(&f.locals[guard.local].ty);
+            let first_alone = guards.iter().rposition(runs_code).map_or(0, |last| last + 1);
             let mut alone = 0;
-            for guard in guards {
-                let is_alone = alone < MANY_TO_CLOSE
+            for (i, guard) in guards.iter().enumerate() {
+                let is_alone = i >= first_alone
+                    && alone < MANY_TO_CLOSE
                     && guard.parts.is_none()
-                    && changed.contains(&guard.local)
-                    && self.registry.closers(&f.locals[guard.local].ty).is_empty();
+                    && changed.contains(&guard.local);
                 alone += usize::from(is_alone);
                 if !is_alone {
                     together.push(guard);

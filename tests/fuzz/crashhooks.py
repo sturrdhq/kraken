@@ -61,7 +61,8 @@ def counted(c, header=''):
         if (m := CLOSE.match(l)) and l.endswith('{') and m.group(1) in kinds: lines[i] += f' kr_closed[{kinds[m.group(1)]}]++;'
         elif re.search(r'\bkr_\w+close\(\*v\);$', l): lines[i] = f'kr_closing++;\n{l}\nkr_closing--;'
         elif l == '} KrCrashes;': lines[i] = '    int closing, locks;\n} KrCrashes;'   # what the runtime keeps for each task
-        elif re.search(r'\bkr_crash\(void\) \{$', l): lines[i] = 'int* kr_closing_here(void) { return &kr_crashes_here()->closing; }\n' + l + ' fprintf(stderr, "CRASH %s\\n", kr_closing ? "in close" : kr_crashes_here()->locks ? "with a lock" : "outside");'
+        # There is another one for programs that don't clean up, and those have no `KrCrashes`.
+        elif re.search(r'^KR_CRASH_LINK .*\bkr_crash\(void\) \{$', l): lines[i] = 'int* kr_closing_here(void) { return &kr_crashes_here()->closing; }\n' + l + ' fprintf(stderr, "CRASH %s\\n", kr_closing ? "in close" : kr_crashes_here()->locks ? "with a lock" : "outside");'
         # This counts the locks itself. If the runtime counts them wrong, the test has to see that.
         elif re.search(r'\bkr_mutex_lock\(KrMutex m\) \{$', l): lines[i] += ' kr_crashes_here()->locks++;'
         elif re.search(r'\bkr_mutex_unlock\(KrMutex m\) \{$', l): lines[i] += ' kr_crashes_here()->locks--;'
