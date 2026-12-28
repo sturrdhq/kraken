@@ -8770,6 +8770,10 @@ fn main() {
         assert_eq!(rename(MAIN, "main.kr", ("{ ", "next"), "after"), Ok(3));
         let taken = Err("`equals` already means something in Kraken".to_string());
         assert_eq!(rename(MAIN, "lib.kr", ("fn ", "more"), "equals"), taken);
+        // A map calls the `key` of an `impl Hashable`. Any other `key` is a name like others.
+        let keys = "struct User { id: int }\n\nimpl Hashable for User {\n    fn key(&self) -> int { return self.id }\n}\n\nstruct Door { n: int\n    fn key(&self) -> int { return self.n }\n}\n\nfn main() {\n    print([User(id: 1): 2].len(), User(id: 1).key(), Door(n: 1).key())\n}\n";
+        assert_eq!(rename(keys, "main.kr", ("Hashable for User {\n    fn ", "key"), "id_of"), kept("key", "maps use it to find a key"));
+        assert_eq!(rename(keys, "main.kr", ("n: int\n    fn ", "key"), "number"), Ok(2));
         // Without the loop, `next` is like any other function.
         let calls = MAIN.replace(
             "    for x in lib.down() { print(x) }\n",

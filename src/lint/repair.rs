@@ -1974,6 +1974,10 @@ mod tests {
             let titles: Vec<&String> = answers.iter().map(|(title, _)| title).collect();
             assert_eq!(titles, [HANDLE], "{method}");
         }
+        // The same goes for the `key` that a map calls.
+        let key = "struct A { n: int }\nimpl Hashable for A {\n    fn key(&self) -> int { quiet(); return self.n }\n}\nfn main() {}";
+        let answers_in_key = answers(&format!("{START}{key}"));
+        assert_eq!(answers_in_key.iter().map(|(title, _)| title).collect::<Vec<_>>(), [HANDLE]);
         gives(
             "struct A {\n    n: int\n    fn next(&mut self) -> int { return risky(1) }\n}\nfn main() {}",
             "Add `fails str` to `next` and use `try`",
@@ -2294,6 +2298,7 @@ mod tests {
             "struct A { xs: [int]\n fn eat(self) { grow(&self.xs) } }",
             "struct A { n: int\n fn equals(&self, o: &A) -> bool { self.n = 1; return self.n == o.n } }",
             "struct A { n: int\n fn equals(&self, o: &A) -> bool { o.n = 1; return self.n == o.n } }",
+            "struct A { n: int }\nimpl Hashable for A { fn key(&self) -> int { self.n = 1; return self.n } }",
             "fn f(us: &mut [&User]) { us[0].age = 1 }",
             "fn f(us: &[&User]) { us[0].age = 1 }",
             "struct Q { r: &[[int]] }\nfn f(q: Q) { grow(&q.r[0]) }",
