@@ -4810,12 +4810,51 @@ def shared_content(program):
     return problem or ("\n".join(bad)[:3000] if bad else None)
 
 
-def steady_visitor(program, is_late=False):
+def gets_less_room(process, visitor):
+    """Makes the room of the server for its connection with this visitor smaller than what waits in it. Linux does the same
+    if the memory for connections is short. Only on Linux, because only there a program can reach the connection."""
+    call = ctypes.CDLL(None, use_errno=True).syscall
+    pidfd_getfd = 438
+    whole = os.pidfd_open(process.pid)
+    try:
+        for name in os.listdir(f"/proc/{process.pid}/fd"):
+            fd = call(pidfd_getfd, whole, int(name), 0)
+            if fd < 0:
+                raise OSError(ctypes.get_errno(), "pidfd_getfd")
+            try:
+                connection = socket.socket(fileno=fd)
+            except OSError:
+                os.close(fd)
+                continue
+            with connection:
+                try:
+                    is_theirs = connection.getpeername() == visitor.getsockname()
+                except OSError:
+                    is_theirs = False
+                if is_theirs:
+                    connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+                    return
+    finally:
+        os.close(whole)
+    raise RuntimeError("the server has no such connection")
+
+
+def steady_visitor(program, is_late=False, less_room=False):
     """Somebody who takes a large response slowly, but never stops. The limit is 3 seconds for each part of it, and not
     for all of it. With `is_late`, the server gets no turn for longer than that, at the time when it has just sent the
-    first part, as on a computer that is too busy. That isn't the visitor's fault."""
+    first part, as on a computer that is too busy. That isn't the visitor's fault. With `less_room`, there is no room for
+    one more byte until they have read for longer than the limit."""
     server = RunningServer(program, write=3000)
-    size, want = 20_000_000, some_bytes(20_000_000)
+    size = 8_000_000 if less_room else 20_000_000
+    step = 60_000 if less_room else 1_000_000
+    want = some_bytes(size)
+
+    def reads(visitor):
+        """Without MSG_WAITALL, because on Linux that doesn't wait for everything if the socket has a time limit."""
+        part = bytearray()
+        while len(part) < step and (more := visitor.recv(step - len(part))):
+            part += more
+        return part
 
     def stop_for_a_while():
         time.sleep(0.1)
@@ -4829,11 +4868,16 @@ def steady_visitor(program, is_late=False):
         with server.connect() as visitor, concurrent.futures.ThreadPoolExecutor(1) as other:
             visitor.sendall(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
             goes_on = other.submit(stop_for_a_while if is_late else float)
-            got, longest, last = bytearray(), 0, None
+            got, longest, last, parts = bytearray(), 0, None, 0
             try:
-                while part := visitor.recv(1_000_000, socket.MSG_WAITALL):
+                while part := reads(visitor):
                     got += part
-                    time.sleep(0.25)
+                    parts += 1
+                    if less_room and parts == 4:
+                        gets_less_room(server.process, visitor)
+                    # After 2.4 MB, there is enough room again.
+                    if not less_room or parts < 40:
+                        time.sleep(0.25)
                     now = time.monotonic()
                     # The time without a server doesn't count.
                     if goes_on.done():
@@ -5863,6 +5907,9 @@ def main():
             jobs[f"slow visitors ({kind})"] = pool.submit(slow_visitors, program)
             jobs[f"steady visitor ({kind})"] = pool.submit(steady_visitor, program)
             jobs[f"steady visitor of a late server ({kind})"] = pool.submit(steady_visitor, program, True)
+            if sys.platform == "linux":
+                name = f"steady visitor with less room ({kind})"
+                jobs[name] = pool.submit(steady_visitor, program, False, True)
             jobs[f"stuck visitors ({kind})"] = pool.submit(stuck_visitors, program)
             jobs[f"unread replies ({kind})"] = pool.submit(unread_replies, program)
             jobs[f"limit for waiting answers ({kind})"] = pool.submit(waiting_limit, program)
