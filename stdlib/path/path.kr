@@ -32,8 +32,8 @@ pub fn join_inside(folder: &str, path: &str) -> str? {
     if is_absolute(path) { return none }
     if path.contains("\0") { return none }
     let inside = kept(path)
-    if inside.is_empty() { return folder.is_empty() ? "." : folder.copy() }
-    if inside.before.is_empty() { return join_clean(folder, path[inside.start..inside.end]) }
+    if inside.len == 0 { return folder.is_empty() ? "." : folder.copy() }
+    if inside.before.count == 0 { return join_clean(folder, path[inside.start..inside.end]) }
     return join_clean(folder, &inside.text(path))
 }
 
@@ -50,19 +50,63 @@ fn join_clean(folder: &str, inside: &str) -> str? {
 /// files.
 pub fn clean(path: &str) -> str { return kept(path).text(path) }
 
-/// What `clean` keeps of a path: the text in `before`, and then `path[start..end]`. Most paths are one piece of the text that
-/// is there already, so `before` needs no memory for them.
-struct Kept {
-    before: str
+/// A piece of a path, from `start` up to `end`.
+struct Piece {
     start: usize
     end: usize
+}
 
-    fn is_empty(&self) -> bool { return self.start == self.end && self.before.is_empty() }
+/// Pieces of a path. The first two need no memory of their own, and hardly any path has more. With a list for all of them,
+/// `clean` took a tenth more instructions for `docs//index.html`.
+struct Pieces {
+    count: usize
+    first: Piece
+    second: Piece
+    more: [Piece]
 
-    fn text(self, path: &str) -> str {
-        if self.is_empty() { return is_absolute(path) ? "/" : "." }
-        if self.before.is_empty() { return path[self.start..self.end].copy() }
-        let mut all = self.before
+    fn push(&mut self, piece: Piece) {
+        self.count += 1
+        if self.count == 1 {
+            self.first = piece
+        } else if self.count == 2 {
+            self.second = piece
+        } else {
+            self.more.push(piece)
+        }
+    }
+
+    fn pop(&mut self) -> Piece? {
+        if self.count == 0 { return none }
+        self.count -= 1
+        if self.count >= 2 { return self.more.pop() }
+        return self.count == 0 ? self.first.copy() : self.second.copy()
+    }
+
+    fn at(&self, i: usize) -> &Piece {
+        if i >= 2 { return &self.more[i - 2] }
+        return i == 0 ? &self.first : &self.second
+    }
+}
+
+/// What `clean` keeps of a path: the pieces in `before`, and then `path[start..end]`. Most paths are one piece of the text
+/// that is there already. A `..` only takes away the last piece or a part of it, and copies nothing, so a path that is twice
+/// as long takes twice the time.
+struct Kept {
+    before: Pieces
+    start: usize
+    end: usize
+    // The length of all pieces together.
+    len: usize
+
+    fn text(&self, path: &str) -> str {
+        if self.len == 0 { return is_absolute(path) ? "/" : "." }
+        if self.before.count == 0 { return path[self.start..self.end].copy() }
+        let mut all = str("")
+        all.reserve(self.len)
+        for i in 0..self.before.count {
+            let piece = self.before.at(i)
+            all.push_str(path[piece.start..piece.end])
+        }
         all.push_str(path[self.start..self.end])
         return all
     }
@@ -71,44 +115,72 @@ struct Kept {
 fn kept(path: &str) -> Kept {
     let bytes = path.bytes()
     let absolute = is_absolute(path)
-    let mut before = str("")
+    let mut before = Pieces(
+        count: 0,
+        first: Piece(start: 0, end: 0),
+        second: Piece(start: 0, end: 0),
+        more: [],
+    )
+    let mut len: usize = 0
     let mut start: usize = 0
     let mut end: usize = 0
     // No `..` takes away the first bytes up to here, because they are only `..` themselves.
     let mut least: usize = 0
+    // Where the last part begins, with the `/` before it. After a `..` it has to be looked for.
+    let mut last: usize? = none
     let mut at: usize = 0
     while true {
         while at < bytes.len() && bytes[at] == SLASH { at += 1 }
         if at == bytes.len() { break }
         let from = at
-        while at < bytes.len() && bytes[at] != SLASH { at += 1 }
+        at = next_slash(bytes, from)
         let is_dot = bytes[from] == DOT
         if is_dot && at == from + 1 { continue }
         let is_up = is_dot && at == from + 2 && bytes[from + 1] == DOT
-        let len = before.len() + end - start
         if is_up && len > least {
             // It takes away the last part, and the `/` before it.
-            if end > start {
-                end = last_slash(bytes[..end], start)
-            } else {
-                before = before[..last_slash(before.bytes(), 0)].copy()
+            if end == start {
+                if let piece = before.pop() {
+                    start = piece.start
+                    end = piece.end
+                }
             }
+            let cut = last else last_slash(bytes[..end], start)
+            len -= end - cut
+            end = cut
+            last = none
             continue
         }
         if is_up && absolute { continue }
         // With the `/` before it, a part that comes right after the last one makes the piece longer.
         let piece = absolute || len > 0 ? from - 1 : from
         if piece != end {
-            if end > start {
-                before.reserve(path.len())
-                before.push_str(path[start..end])
-            }
+            if end > start { before.push(Piece(start: start, end: end)) }
             start = piece
+            len += at - piece
+        } else {
+            len += at - end
         }
+        last = piece
         end = at
-        if is_up { least = before.len() + end - start }
+        if is_up { least = len }
     }
-    return Kept(before: before, start: start, end: end)
+    return Kept(before: before, start: start, end: end, len: len)
+}
+
+/// The place of the first `/` that isn't before `from`, or the end of the path. For a short name, this loop is faster than a
+/// call of `index_of`. For a long one it is the other way round: with the loop alone, `clean` took 1,800 instructions and not
+/// 500 for a name with 255 letters.
+fn next_slash(bytes: &[u8], from: usize) -> usize {
+    let mut at = from
+    while at < bytes.len() && bytes[at] != SLASH {
+        at += 1
+        if at == from + 8 {
+            let rest = bytes[at..].index_of(SLASH) else { return bytes.len() }
+            return at + rest
+        }
+    }
+    return at
 }
 
 /// The place of the last `/` that isn't before `start`, or `start` if there is none.
