@@ -3511,6 +3511,14 @@ def toml_texts(seed):
         for c in TOML_CHARACTERS:
             texts += [TOML_FILE[:i] + c + TOML_FILE[i:], TOML_FILE[:i] + c + TOML_FILE[i + 1 :]]
         texts += [TOML_FILE[:i], TOML_FILE[i:]]
+    # `parse` looks for a name one by one, and in a map if the table has more than 16.
+    more = ["k0 = 1", "k{last} = 1", "k15 = 1", "k16 = 1", "[k{last}]", "k{n}.a = 1\nk{n}.b = 2\nk{n}.a = 3", "k{n}.a = 1\nk0.b = 2"]
+    more += ["", "[k{n}]\n[k{n}.a]\n[k{n}]", "[[k{n}]]\na = 1\n[[k{n}]]\na = 1\n[k{n}.b]", "[k{n}.a]\n[k{n}.b]\n[k{n}]\n[k{n}.a]", "k{n} = 1\nk{n} = 2"]
+    for n in range(14, 20):
+        names = "\n".join(f"k{i} = {i}" for i in range(n))
+        for end in more:
+            text = f"{names}\n{end.format(n=n, last=n - 1)}"
+            texts += [text, f"[t]\n{names}" if not end else f"x = {{{names.replace(chr(10), ', ')}}}\n{text}"]
     for depth in [126, 127, 128, 129, 1000]:
         dots = ".".join("a" * depth)
         texts += [f"x = {'[' * depth}{']' * depth}", f"[{dots}]", f"[[{dots}]]", f"{dots} = 1", f"{dots}.a = 1", f"{dots} = []"]
