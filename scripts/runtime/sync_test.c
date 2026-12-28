@@ -2200,12 +2200,12 @@ static void crowd_begins_later(bool one, bool show) {
 
 #define BRIEF_ROUNDS 40
 
-/* A lock that is only used for a moment is not slow, also if nobody was given it and the one who has it did not wait for
- * it. Here it seemed to be slow before, and each use that was brief takes away one step of that.
+/* A lock that is only used for a moment is not slow, also if nobody was given it and the one who has it did not wait
+ * for it. Here it seemed to be slow before, and each use that was brief takes away one step of that.
  *
- * On a busy computer, the thread that has the lock can stop for some milliseconds. Then the lock was really held for long,
- * so such a round says nothing. But no round can be missed: the lock counts from when the other one is in the list until it
- * is given back, and the time that is taken here begins before that and ends after it. */
+ * On a busy computer, the thread that has the lock can stop for some milliseconds. Then the lock was really held for
+ * long, so such a round says nothing. But no round can be missed: the lock counts from when the other one is in the
+ * list until it is given back, and the time that is taken here begins before that and ends after it. */
 static void crowd_brief_lock(void) {
     KrMutex own = crowd_lock;
     crowd_lock = kr_mutex_new();
