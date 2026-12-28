@@ -3070,7 +3070,7 @@ impl<'a> CGenerator<'a> {
         }
 
         let mut changes: Vec<(ListOp, Type)> = Vec::new();
-        for inst in self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
+        for inst in self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
             if let IrInst::ListChange { op, elem_ty, .. } = inst {
                 let op = if *op == ListOp::Clear { ListOp::Truncate } else { *op };
                 if !changes.iter().any(|(o, ty)| *o == op && ty == elem_ty) {
@@ -3094,7 +3094,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(TEXT_NEXT);
         }
 
-        let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let has_lines_next =
             insts.any(|inst| matches!(inst, IrInst::LinesNext { .. } | IrInst::PartOf { separator: None, .. }));
         if has_lines_next || self.list_set.contains(&Type::StrView) {
@@ -16926,6 +16926,39 @@ fn main() {
         });
     }
 
+    /// The functions of the runtime that the C code has with `fn main()`, but not if the same lines are in a `test`.
+    fn missing_in_a_test(src: &str) -> Vec<String> {
+        let functions = |src: &str, in_test: bool, in_parts: bool| -> HashSet<String> {
+            let prog = parser::parse(&lexer::lex(src).unwrap()).unwrap();
+            let reg = checker::check(&prog).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+            let mut module = if in_test { ir::lower_tests(&prog, &reg) } else { ir::lower(&prog, &reg) };
+            crate::closures_here::keep_here(&mut module, &reg);
+            crate::closure_versions::write_out(&mut module);
+            let code = if in_parts {
+                let c = emit_c_sharded(&module, &reg, false, in_test, "", "");
+                [c.shared_header, c.helpers_shard, c.std_main_shard.unwrap_or_default()].concat()
+            } else {
+                emit_program(&module, &reg, false, in_test).0
+            };
+            // The names of the functions of the program itself come from `c_fn_name`, and closures are named after `main`.
+            let is_method = |name: &str| name.strip_prefix("kr_m").is_some_and(|name| name.starts_with(|c: char| c.is_ascii_digit()));
+            let is_own = |name: &str| is_method(name) || ["kr_fn_", "kr_g_", "kr_test_"].iter().any(|start| name.starts_with(start));
+            let starts = code.lines().filter(|line| line.ends_with('{') && line.starts_with(|c: char| c.is_alphabetic()));
+            let words = starts.flat_map(|line| line.split_inclusive('(').filter_map(|part| part.strip_suffix('(')));
+            let names = words.filter_map(|part| part.rsplit(|c: char| !c.is_alphanumeric() && c != '_').next());
+            names.filter(|name| name.starts_with("kr_") && !is_own(name)).map(str::to_string).collect()
+        };
+        let test = src.replacen("fn main() {", "test \"main\" {", 1);
+        if test == src {
+            return Vec::new();
+        }
+        let missing = |in_parts: bool| {
+            let there = functions(&test, true, in_parts);
+            functions(src, false, in_parts).into_iter().filter(|name| !there.contains(name)).collect::<Vec<_>>()
+        };
+        [missing(false), missing(true)].concat()
+    }
+
     fn run_programs(file: &str, at_least: usize) {
         let all = checker::tests::programs(file);
         assert!(all.len() > at_least);
@@ -16934,6 +16967,7 @@ fn main() {
                 s.spawn(move || {
                     for (name, src, want) in part {
                         assert_eq!(run_stdout(src).trim_end(), want, "{name}:\n{src}");
+                        assert_eq!(missing_in_a_test(src), Vec::<String>::new(), "{name}");
                     }
                 });
             }
