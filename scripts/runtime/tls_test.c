@@ -1948,6 +1948,81 @@ static void woke(int why, int err, const char* got, const char* what) {
     CHECK(woken.n == strlen(got) && (woken.n == 0 || memcmp(woken.got.ptr, got, woken.n) == 0), what);
 }
 
+static int64_t work_ms(void) {
+    struct timespec t;
+    CHECK(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) == 0, "the time");
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+typedef struct Drips {
+    Hand* h;
+    KrStr bytes;
+} Drips;
+
+/* Sends one byte every 10 ms. */
+static void* drips(void* arg) {
+    Drips* d = arg;
+    for (size_t i = 0; i < d->bytes.len; i++) {
+        kr_time_sleep_ms(10);
+        hand_sends(d->h, d->bytes.ptr + i, 1);
+    }
+    return NULL;
+}
+
+/* Waiting on a thread that is no task, such as the one of `main`. There, nothing tells events.h that bytes have
+ * arrived. */
+static void wait_outside(int version) {
+    Hand h;
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    KrTls* t = hand_start(&h, version);
+    IS(kr_tls_wait_to_read(t, 0), ETIMEDOUT, "nothing, without waiting");
+    IS(kr_tls_wait_to_read(t, 20), ETIMEDOUT, "nothing");
+
+    KrStr one = hand_message(&h, lit("five"));
+    hand_sends(&h, one.ptr, one.len / 2);
+    int64_t from = kr_time_timer_ns();
+    int64_t work = work_ms();
+    IS(kr_tls_wait_to_read(t, 300), ETIMEDOUT, "half a message");
+    CHECK(ms_since(from) >= 299 && ms_since(from) < 10000, "at the limit");
+    CHECK(work_ms() - work < 150, "it doesn't ask all the time");
+    IS(kr_tls_wait_to_read(t, 0), ETIMEDOUT, "half a message, without waiting");
+    hand_sends(&h, one.ptr + one.len / 2, one.len - one.len / 2);
+    IS(kr_tls_wait_to_read(t, 20000), 0, "all of it");
+    IS(kr_tls_read(t, &got, 2, 0, &n), 0, "read");
+    IS(kr_tls_wait_to_read(t, 0), 0, "the rest is decrypted already");
+    IS(kr_tls_read(t, &got, 100, 0, &n), 0, "read the rest");
+    CHECK(got.len == 4 && memcmp(got.ptr, "five", 4) == 0, "five");
+
+    /* It arrives while somebody waits, and in many parts. */
+    Drips d = {&h, hand_message(&h, lit("later"))};
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, drips, &d) == 0, "thread");
+    IS(kr_tls_wait_to_read(t, 50), ETIMEDOUT, "a little at a time doesn't move the limit");
+    IS(kr_tls_wait_to_read(t, 20000), 0, "the last part");
+    CHECK(pthread_join(thread, NULL) == 0, "join");
+    got.len = 0;
+    IS(kr_tls_read(t, &got, 100, 0, &n), 0, "read");
+    CHECK(got.len == 5 && memcmp(got.ptr, "later", 5) == 0, "later");
+
+    close(h.fd);
+    h.fd = -1;
+    IS(kr_tls_wait_to_read(t, 20000), 0, "a cut is something to read too");
+    CHECK(kr_tls_read(t, &got, 10, 0, &n) != 0, "and reading says so");
+    kr_str_drop(&d.bytes);
+    kr_str_drop(&one);
+    kr_str_drop(&got);
+    kr_tls_close(&t);
+    hand_end(&h);
+}
+
+static void waits_outside(void) {
+    meet_start();
+    wait_outside(TLS1_2_VERSION);
+    wait_outside(TLS1_3_VERSION);
+    meet_end();
+}
+
 static void sleeps(const char* what) {
     kr_time_sleep_ms(20);
     CHECK(atomic_load(&woken.count) == 0, what);
@@ -2513,7 +2588,7 @@ static void some_busy(void) {
     KrTls* second = kr_tls_share(ours);
     kr_spawn(some_blocks, &second, sizeof(second));
     while (atomic_load(&ours->turn.holder) == 0) kr_time_sleep_ms(1);
-    IS(kr_tls_write_some(ours, lit("x"), lit(""), &sent), EBUSY, "another task is writing");
+    IS(kr_tls_write_some(ours, lit("x"), lit(""), &sent), KR_ERR_WRITING, "another task is writing");
     CHECK(sent == 0, "nothing");
     kr_tls_close(&ours);
     kr_tls_close(&theirs);
@@ -3162,6 +3237,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "refuses") == 0) both(refuses);
     else if (strcmp(mode, "limits") == 0) both(limits);
     else if (strcmp(mode, "pieces") == 0) pieces();
+    else if (strcmp(mode, "waits_outside") == 0) waits_outside();
     else if (strcmp(mode, "task_pieces") == 0) {
         void (*run)(void) = pieces;
         kr_spawn(in_task, &run, sizeof(run));

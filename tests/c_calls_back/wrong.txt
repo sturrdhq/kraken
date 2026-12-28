@@ -287,3 +287,11 @@ error: `opens` is different in "calls.h"
    = note: in C: `room *opens(const float *, void (*)(void *, room *, int), void *)`
    = help: write `fn opens(volume: *f32, fill: fn(*mut u8, *mut room, i32), user: *mut u8?) -> *mut room?`. If it can be null, write `fill: (fn(*mut u8, *mut room, i32))?`
 
+error: `each_row` is different in "calls.h"
+  --> src/main.kr:42:53
+   |
+42 |     fn each_row(count: i32, row: (&mut fn(row.data, i64) -> i32)?, row.data) -> i32
+   |                                                     ^^^ C gives `int`
+   = note: in C: `int each_row(int, int (*)(void *, int), void *)`
+   = help: write `fn each_row(count: i32, row: (&mut fn(row.data, i32) -> i32)?, row.data) -> i32`
+

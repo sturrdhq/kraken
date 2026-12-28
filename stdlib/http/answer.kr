@@ -1,0 +1,409 @@
+/// All lines before and after a body together, also those of early answers.
+const MOST_HEADER_BYTES: usize = 65536
+
+const MOST_HEADERS: usize = 200
+
+/// Answers such as `103 Early Hints`, which come before the real one.
+const MOST_EARLY_ANSWERS: usize = 10
+
+/// How much text can stand next to the sizes of chunks, without data in between.
+const MOST_CHUNK_WASTE: usize = 16384
+
+/// Why an answer can't be used.
+enum BadAnswer {
+    // The server broke the rules, or left in the middle.
+    Broken(reason: str)
+    TooLarge
+}
+
+/// What the reader expects next.
+enum AnswerStage {
+    FirstLine
+    Headers
+    // `left` more bytes of the body.
+    Body
+    ChunkSize
+    // `left` more bytes of this chunk.
+    Chunk
+    ChunkEnd
+    // The headers after a body in chunks. They are checked, but nobody gets to see them.
+    Trailers
+    // Everything until the server ends the connection.
+    Rest
+    Done
+}
+
+/// Reads one answer. What arrives goes to the end of `input`, and then `read` is called.
+///
+/// It is as strict as the reader of requests where a mistake could hide a second answer in the first one. In
+/// three things that real servers do it isn't: a line before the body can end with `\n` alone, the same length can
+/// come twice, and a header can have other bytes than UTF-8.
+struct AnswerReader {
+    input: [u8]
+    // Where the next line or part of the body starts in `input`, and how many bytes of an incomplete line have been
+    // checked already.
+    at: usize
+    checked: usize
+    stage: AnswerStage
+    // The answer to `HEAD` says how long the body would be, but has none.
+    is_head: bool
+    // Whether `101` is what we have asked for. Then other bytes than HTTP come after its headers, and they
+    // stay in `input`.
+    wants_switch: bool
+    status: int
+    // What the server has written after the number. It is for messages only.
+    reason: str
+    // Whether this is HTTP/1.0, where a connection ends after one answer if nobody says otherwise.
+    is_old: bool
+    headers: Headers
+    // How much of the limits is used up.
+    header_bytes: usize
+    header_count: usize
+    early_answers: usize
+    chunk_waste: usize
+    // What has arrived of the body, and how large it can get.
+    body: [u8]
+    most: usize
+    left: usize
+    // Whether another call can use the connection after this answer.
+    can_stay: bool
+
+    fn new(is_head: bool, wants_switch: bool, most: usize) -> AnswerReader {
+        return AnswerReader(
+            input: [],
+            at: 0,
+            checked: 0,
+            stage: AnswerStage.FirstLine,
+            is_head: is_head,
+            wants_switch: wants_switch,
+            status: 0,
+            reason: str(""),
+            is_old: false,
+            headers: Headers.new(),
+            header_bytes: 0,
+            header_count: 0,
+            early_answers: 0,
+            chunk_waste: 0,
+            body: [],
+            most: most,
+            left: 0,
+            can_stay: true,
+        )
+    }
+
+    /// Reads as much as it can. Returns whether the answer is complete.
+    fn read(&mut self) -> bool fails BadAnswer {
+        let is_done = try self.go_on()
+        self.drop_input(is_done)
+        // Nobody has asked for more, so what comes after the answer can't be for the next call.
+        if is_done && !self.input.is_empty() { self.can_stay = false }
+        return is_done
+    }
+
+    /// The server has ended the connection. Returns whether the answer is complete.
+    fn end(&mut self) fails BadAnswer {
+        self.can_stay = false
+        if self.stage == AnswerStage.Rest { self.stage = AnswerStage.Done }
+        if self.stage == AnswerStage.Done { return }
+        fail broken(
+            self.has_started() ?
+                "the connection ended in the middle of it" :
+                "the connection ended before it came",
+        )
+    }
+
+    /// Whether anything of the answer has arrived.
+    fn has_started(&self) -> bool {
+        return !self.input.is_empty() ||
+            self.stage != AnswerStage.FirstLine ||
+            self.early_answers > 0
+    }
+
+    /// How many bytes can go straight to the end of `body`, because nothing else comes before them. `add_body` has to
+    /// know how many it were.
+    fn straight(&self) -> usize {
+        return self.stage == AnswerStage.Body && self.input.is_empty() ? self.left : 0
+    }
+
+    fn add_body(&mut self, size: usize) { self.left -= size }
+
+    fn go_on(&mut self) -> bool fails BadAnswer {
+        while true {
+            let stage = self.stage.copy()
+            when stage {
+                FirstLine {
+                    let place = (try self.next_line(false)) else { return false }
+                    try self.read_first_line(&place)
+                    self.stage = AnswerStage.Headers
+                }
+                Headers {
+                    let place = (try self.next_header_line()) else { return false }
+                    if place.is_empty() {
+                        try self.start_body()
+                        continue
+                    }
+                    try read_answer_header(&mut self.headers, self.input[place.start..place.end])
+                }
+                Body {
+                    self.copy_body()
+                    if self.left > 0 { return false }
+                    self.stage = AnswerStage.Done
+                }
+                ChunkSize {
+                    let place = (try self.next_line(true)) else { return false }
+                    try self.start_chunk(&place)
+                }
+                Chunk {
+                    self.copy_body()
+                    if self.left > 0 { return false }
+                    self.stage = AnswerStage.ChunkEnd
+                }
+                ChunkEnd {
+                    let place = (try self.next_line(true)) else { return false }
+                    if !place.is_empty() {
+                        fail broken("a chunk has to be exactly as long as its size")
+                    }
+                    self.stage = AnswerStage.ChunkSize
+                }
+                Trailers {
+                    let place = (try self.next_header_line()) else { return false }
+                    if place.is_empty() {
+                        self.stage = AnswerStage.Done
+                        continue
+                    }
+                    let mut trailers = Headers.new()
+                    try read_answer_header(&mut trailers, self.input[place.start..place.end])
+                }
+                Rest {
+                    self.left = self.most - self.body.len()
+                    let is_too_large = self.input.len() - self.at > self.left
+                    if is_too_large { fail BadAnswer.TooLarge }
+                    self.copy_body()
+                    return false
+                }
+                Done { return true }
+            }
+        }
+    }
+
+    /// Returns where the next line is, or `none` if its end hasn't arrived. Each byte is looked at once, also if they
+    /// arrive one by one. With `is_strict`, a line has to end with `\r\n`.
+    fn next_line(&mut self, is_strict: bool) -> Place? fails BadAnswer {
+        let input = &self.input
+        let start = self.at
+        let most = MOST_HEADER_BYTES - self.header_bytes
+        let new = input[start + self.checked..input.len()]
+        let size = new.index_of(0x0A) else new.len()
+        let line_end = start + self.checked + size
+        if line_end - start > most { fail broken("the lines before the body are too long") }
+        if size == new.len() {
+            self.checked = line_end - start
+            return none
+        }
+        self.at = line_end + 1
+        self.checked = 0
+        if line_end > start && input[line_end - 1] == 0x0D {
+            return Place(start: start, end: line_end - 1)
+        }
+        if is_strict { fail broken("a line has to end with `\\r\\n`") }
+        // Something between us and the server could see another end here.
+        self.can_stay = false
+        return Place(start: start, end: line_end)
+    }
+
+    /// Returns where the next line of the headers is, and counts it.
+    fn next_header_line(&mut self) -> Place? fails BadAnswer {
+        let place = (try self.next_line(false)) else { return none }
+        if place.is_empty() { return place }
+        self.header_bytes += place.end - place.start
+        self.header_count += 1
+        if self.header_count > MOST_HEADERS { fail broken("the answer has too many headers") }
+        return place
+    }
+
+    /// Reads a line such as `HTTP/1.1 200 OK`. The text after the number means nothing, and can be missing.
+    fn read_first_line(&mut self, place: &Place) fails BadAnswer {
+        let line = self.input[place.start..place.end]
+        self.header_bytes += line.len()
+        let is_http = line.len() >= 12 && line[0..7] == "HTTP/1.".bytes() && line[8] == 0x20
+        if !is_http || !is_ascii_digit(line[7] as char) || line.len() > 12 && line[12] != 0x20 {
+            fail broken("the answer doesn't start with a line such as `HTTP/1.1 200 OK`")
+        }
+        self.is_old = line[7] == 0x30
+        self.status = 0
+        for i in 9..12 {
+            if !is_ascii_digit(line[i] as char) {
+                fail broken("the status of the answer isn't a number")
+            }
+            self.status = self.status * 10 + (line[i] - 0x30) as int
+        }
+        if self.status < 100 { fail broken("the status of the answer is wrong") }
+        self.reason = shorten(trim_spaces(&to_text_always(line[12..line.len()])))
+    }
+
+    /// Finds out how long the body is.
+    fn start_body(&mut self) fails BadAnswer {
+        if self.status == 101 && self.wants_switch {
+            self.stage = AnswerStage.Done
+            self.can_stay = false
+            return
+        }
+        if self.status == 101 {
+            fail broken("the server has changed to another protocol without being asked")
+        }
+        if self.status < 200 {
+            self.early_answers += 1
+            if self.early_answers > MOST_EARLY_ANSWERS { fail broken("too many early answers") }
+            self.headers = Headers.new()
+            self.stage = AnswerStage.FirstLine
+            return
+        }
+        let headers = &self.headers
+        if headers.has_word("connection", "close") { self.can_stay = false }
+        if self.is_old && !headers.has_word("connection", "keep-alive") { self.can_stay = false }
+        self.stage = AnswerStage.Done
+        if self.is_head || self.status == 204 || self.status == 304 { return }
+        let length = try answer_length(headers)
+        if headers.get("transfer-encoding").is_some() {
+            let codings = headers.words("transfer-encoding")
+            if self.is_old || codings.len() != 1 || codings[0] != "chunked" {
+                fail broken("the answer has a `Transfer-Encoding` that isn't supported")
+            }
+            // The chunks count. But somebody between us and the server could have counted with the length.
+            if length.is_some() { self.can_stay = false }
+            self.stage = AnswerStage.ChunkSize
+            return
+        }
+        let size = length else {
+            self.stage = AnswerStage.Rest
+            self.can_stay = false
+            return
+        }
+        if size > self.most { fail BadAnswer.TooLarge }
+        self.left = size
+        self.stage = AnswerStage.Body
+        // More than this only when it arrives, because a length is quickly written.
+        self.body.reserve(size < 1048576 ? size : 1048576)
+    }
+
+    /// Reads the line before a chunk, with its size.
+    fn start_chunk(&mut self, place: &Place) fails BadAnswer {
+        let line = self.input[place.start..place.end]
+        let mut size = 0usize
+        let mut digits = 0usize
+        while digits < line.len() {
+            let value = hex_value(line[digits] as char) else { break }
+            digits += 1
+            if digits > 15 { fail broken("the size of a chunk has too many digits") }
+            size = size * 16 + value
+        }
+        let mut next = digits
+        while next < line.len() && is_space(line[next]) { next += 1 }
+        let has_more = next < line.len()
+        if digits == 0 || has_more && line[next] != 0x3B || line.contains(0x0D) {
+            fail broken("the size of a chunk is wrong")
+        }
+        // Without a limit, such text could go on forever. With enough data in between, it does no harm.
+        self.chunk_waste += line.len() - digits
+        self.chunk_waste -= self.chunk_waste < size ? self.chunk_waste : size
+        if self.chunk_waste > MOST_CHUNK_WASTE {
+            fail broken("too much text next to the sizes of chunks")
+        }
+        if size > self.most - self.body.len() { fail BadAnswer.TooLarge }
+        self.left = size
+        self.stage = size == 0 ? AnswerStage.Trailers : AnswerStage.Chunk
+    }
+
+    /// Copies what has arrived of the body, but not more than `left` bytes.
+    fn copy_body(&mut self) {
+        let arrived = self.input.len() - self.at
+        let size = arrived < self.left ? arrived : self.left
+        self.body.extend(self.input[self.at..self.at + size])
+        self.at += size
+        self.left -= size
+    }
+
+    /// Drops the part of the input that has been read. Before the answer is complete, it waits until that is at least
+    /// half of it, so each byte is moved only a few times.
+    fn drop_input(&mut self, is_done: bool) {
+        let left = self.input.len() - self.at
+        if self.at < left && !is_done { return }
+        for i in 0..left { self.input[i] = self.input[self.at + i] }
+        self.input.truncate(left)
+        self.at = 0
+    }
+}
+
+fn broken(reason: &str) -> BadAnswer { return BadAnswer.Broken(str(reason)) }
+
+/// Reads a line such as `Name: value`.
+fn read_answer_header(headers: &mut Headers, line: &[u8]) fails BadAnswer {
+    let colon = line.index_of(0x3A) else { fail broken("a header has no `:`") }
+    let name = str.from_utf8(line[0..colon]) else str("")
+    let mut start = colon + 1
+    let mut end = line.len()
+    while start < end && is_space(line[start]) { start += 1 }
+    while start < end && is_space(line[end - 1]) { end -= 1 }
+    let value = str.from_utf8(line[start..end]) else from_latin1(line[start..end])
+    // This also refuses a header on more than one line, because the second one starts with a space.
+    if !is_token(&name) || has_control(&value) {
+        fail broken("a header has a wrong character in it")
+    }
+    headers.items.push(Header(name: name.to_lower(), value: value))
+}
+
+/// The oldest rule for headers: each byte is one character.
+fn from_latin1(bytes: &[u8]) -> str {
+    let mut out = str("")
+    for byte in bytes { out.push(byte as char) }
+    return out
+}
+
+/// Returns the value of `Content-Length`, or `none` if there is no such header. Some servers send it twice.
+fn answer_length(headers: &Headers) -> usize? fails BadAnswer {
+    if headers.get("content-length").is_none() { return none }
+    let words = headers.words("content-length")
+    for word in &words {
+        if word != &words[0] { fail broken("the answer has two different lengths") }
+    }
+    let mut length = 0usize
+    for c in &words[0] {
+        if !is_ascii_digit(c) || length > 100000000000000000 {
+            fail broken("the `Content-Length` is wrong")
+        }
+        length = length * 10 + (c as usize - '0' as usize)
+    }
+    if words[0].is_empty() { fail broken("the `Content-Length` is wrong") }
+    return length
+}
+
+/// The text that these bytes are. Each byte that can't be a part of UTF-8 becomes a `�`.
+fn to_text_always(bytes: &[u8]) -> str {
+    if let text = str.from_utf8(bytes) { return text }
+    let mut out: [u8] = []
+    out.reserve(bytes.len())
+    let mut i = 0usize
+    while i < bytes.len() {
+        let size = character_size(bytes[i..bytes.len()])
+        if size == 0 { add_text(&mut out, "�") }
+        out.extend(bytes[i..i + size])
+        i += size == 0 ? 1 : size
+    }
+    return str.from_utf8(&out) else str("")
+}
+
+/// How many bytes the first character has, or 0 if it is wrong.
+fn character_size(bytes: &[u8]) -> usize {
+    let first = bytes[0]
+    if first < 0x80 { return 1 }
+    let size: usize = first >= 0xF0 ? 4 : first >= 0xE0 ? 3 : 2
+    if first < 0xC2 || first > 0xF4 || bytes.len() < size { return 0 }
+    for i in 1..size {
+        if bytes[i] & 0xC0 != 0x80 { return 0 }
+    }
+    // Too long for what it says, a half of a pair for UTF-16, or larger than the largest character.
+    let second = bytes[1]
+    if first == 0xE0 && second < 0xA0 || first == 0xED && second > 0x9F { return 0 }
+    if first == 0xF0 && second < 0x90 || first == 0xF4 && second > 0x8F { return 0 }
+    return size
+}

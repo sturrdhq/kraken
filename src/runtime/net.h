@@ -306,8 +306,71 @@ KR_UNUSED static int kr_net_again(int fd, short events, int64_t limit, bool stop
     return kr_net_ready_as(fd, events, limit, stops, seen.state);
 }
 
-/* Closes a connection or a listener at once. Tasks that still wait for it get EBADF. */
-KR_UNUSED static void kr_net_close(int* fd) { kr_poll_close(fd); }
+/* ---- Several handles for one connection ----
+ *
+ * So that one task can read while others write. Each handle has the same number. The connection stays open until
+ * the last one is gone, so the number can't belong to another connection in the meantime. A connection with one
+ * handle has nothing of this, and only looks whether it is there. */
+
+typedef struct KrNetShared {
+    atomic_int handles;
+    KrLock turn; /* for writing. One text has to end before the next one starts */
+    int failed;  /* why writing does not work any more, or 0. For the one who has the turn */
+} KrNetShared;
+
+KR_UNUSED static KrNetShared* kr_net_shared(int fd) {
+    KrPollFile* f = kr_poll_known(fd);
+    return f == NULL ? NULL : (KrNetShared*)atomic_load_explicit(&f->shared, memory_order_acquire);
+}
+
+/* Returns the number for another handle, which ends with `kr_net_close` or `kr_net_finish` too. That is -1, as for a
+ * closed connection, if this one is closed, or if its number is larger than events.h can handle. */
+KR_UNUSED static int kr_net_share(int fd) {
+    KrPollFile* f = kr_poll_file(fd);
+    if (f == NULL) return -1;
+    KrNetShared* s = (KrNetShared*)atomic_load_explicit(&f->shared, memory_order_acquire);
+    if (s == NULL) {
+        kr_sys_lock(&f->lock); /* two tasks can do this at once with the same handle */
+        s = (KrNetShared*)atomic_load(&f->shared);
+        if (s == NULL) {
+            s = (KrNetShared*)kr_xmalloc(sizeof(KrNetShared));
+            memset(s, 0, sizeof(*s));
+            atomic_init(&s->handles, 1);
+            kr_mutex_start(&s->turn.lock);
+            atomic_store_explicit(&f->shared, s, memory_order_release);
+        }
+        kr_sys_unlock(&f->lock);
+    }
+    atomic_fetch_add_explicit(&s->handles, 1, memory_order_relaxed); /* the caller has one, so it can't go away */
+    return fd;
+}
+
+/* Gives back a handle. Returns false if it was the last one, and then the caller closes the connection. */
+KR_UNUSED static bool kr_net_let_go(int* fd) {
+    KrNetShared* s = kr_net_shared(*fd);
+    if (s == NULL) return false;
+    if (atomic_fetch_sub(&s->handles, 1) > 1) {
+        *fd = -1;
+        return true;
+    }
+    atomic_store(&kr_poll_known(*fd)->shared, NULL);
+    pthread_mutex_destroy(&s->turn.lock);
+    kr_free(s, sizeof(*s));
+    return false;
+}
+
+/* Ends the connection for all handles at once, in both directions. Whoever waits for something to read finds the end,
+ * and writing is an error. What has been written before can get lost, because Linux resets the connection if the other
+ * side sends anything after this. For a clean end there is `kr_net_end_writing`. */
+KR_UNUSED static void kr_net_end(int fd) {
+    if (fd >= 0) shutdown(fd, SHUT_RDWR); /* an error means that it has ended already */
+}
+
+/* Closes a connection or a listener at once. Tasks that still wait for it get EBADF. If there are other handles, this
+ * only gives back this one. */
+KR_UNUSED static void kr_net_close(int* fd) {
+    if (!kr_net_let_go(fd)) kr_poll_close(fd);
+}
 
 /* ---- Making connections ---- */
 
@@ -603,16 +666,20 @@ KR_UNUSED static int kr_net_wait_in_task(int fd, int64_t limit) {
     }
 }
 
-/* Waits until there is something to read, or the other side has ended. Between two
- * requests this is the place to wait: if somebody asks the program to stop, it
- * returns KR_ERR_STOPPED, and nothing is lost. */
-KR_UNUSED static int kr_net_wait(int fd, int64_t timeout_ms) {
+/* `kr_net_wait` with the moment when it ends. */
+KR_UNUSED static int kr_net_wait_by(int fd, int64_t limit) {
     if (fd < 0) return EBADF; /* `poll` would skip it and wait */
-    int64_t limit = kr_time_limit(timeout_ms);
     bool task = kr_task_here() != NULL;
     int err = task ? kr_net_stop_reaches_all() : kr_stop_open();
     if (err != 0) return err;
     return task ? kr_net_wait_in_task(fd, limit) : kr_net_ready(fd, POLLIN, limit, true);
+}
+
+/* Waits until there is something to read, or the other side has ended. Between two
+ * requests this is the place to wait: if somebody asks the program to stop, it
+ * returns KR_ERR_STOPPED, and nothing is lost. */
+KR_UNUSED static int kr_net_wait(int fd, int64_t timeout_ms) {
+    return kr_net_wait_by(fd, kr_time_limit(timeout_ms));
 }
 
 /* Nobody knows how much will arrive, so this first goes to a place that is large enough. It
@@ -808,27 +875,31 @@ KR_UNUSED static ssize_t kr_net_send(int fd, KrStrView first, KrStrView rest) {
 
 /* Sends as much of both texts as there is room for, without waiting. `sent` is how many bytes that
  * were. 0 means that there is no room, see `kr_net_park_to_write`. After an error the connection is
- * of no more use. */
+ * of no more use. It returns KR_ERR_WRITING if another handle is writing. */
 KR_UNUSED static int kr_net_write_some(int fd, KrStrView first, KrStrView rest, size_t* sent) {
     *sent = 0;
     kr_net_left(&first, &rest, 0, KR_SYS_MOST);
     if (first.len == 0 && rest.len == 0) return 0;
-    ssize_t n;
-    do n = kr_net_send(fd, first, rest);
-    while (n < 0 && errno == EINTR);
-    if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : errno;
-    *sent = (size_t)n;
-    return 0;
+    KrNetShared* s = kr_net_shared(fd);
+    KrMutex turn = {s == NULL ? NULL : &s->turn};
+    if (s != NULL && !kr_mutex_try(turn)) return KR_ERR_WRITING;
+    int err = s == NULL ? 0 : s->failed;
+    if (err == 0) {
+        ssize_t n;
+        do n = kr_net_send(fd, first, rest);
+        while (n < 0 && errno == EINTR);
+        if (n >= 0) *sent = (size_t)n;
+        else if (errno != EAGAIN && errno != EWOULDBLOCK) err = errno;
+    }
+    if (s != NULL) {
+        s->failed = err;
+        kr_mutex_unlock(turn);
+    }
+    return err;
 }
 
-/* Writes `first` and then `rest`, in as few system calls as possible. The time starts again after
- * every `part` bytes. So somebody who reads slowly has enough time for a large text, but has to
- * take at least `part` bytes within the limit. What goes out before the early try only counts if it is
- * a whole part, see KrNetPace. The system can report room late, after the other side has read 1 to 2 MB,
- * so the limit has to be long enough for that. After an error, some of it may have been sent, so the
- * connection is of no more use. */
-KR_UNUSED static int kr_net_write_parts(int fd, KrStrView first, KrStrView rest, size_t part, int64_t timeout_ms) {
-    if (part == 0) return EINVAL;
+/* `kr_net_write_parts` for the only one who writes. */
+KR_UNUSED static int kr_net_write_now(int fd, KrStrView first, KrStrView rest, size_t part, int64_t timeout_ms) {
     KrNetPace pace = kr_net_pace(part, timeout_ms);
     const size_t all = first.len + rest.len;
     size_t done = 0;
@@ -856,17 +927,45 @@ KR_UNUSED static int kr_net_write_parts(int fd, KrStrView first, KrStrView rest,
     return 0;
 }
 
+/* Writes `first` and then `rest`, in as few system calls as possible. The time starts again after
+ * every `part` bytes. So somebody who reads slowly has enough time for a large text, but has to
+ * take at least `part` bytes within the limit. What goes out before the early try only counts if it is
+ * a whole part, see KrNetPace. The system can report room late, after the other side has read 1 to 2 MB,
+ * so the limit has to be long enough for that. After an error, some of it may have been sent, so the
+ * connection is of no more use. If another handle is writing, this first waits for its end, and the limit starts after
+ * that. */
+KR_UNUSED static int kr_net_write_parts(int fd, KrStrView first, KrStrView rest, size_t part, int64_t timeout_ms) {
+    if (part == 0) return EINVAL;
+    KrNetShared* s = kr_net_shared(fd);
+    if (s == NULL) return kr_net_write_now(fd, first, rest, part, timeout_ms);
+    KrMutex turn = {&s->turn};
+    kr_mutex_lock(turn);
+    int err = s->failed;
+    if (err == 0) err = kr_net_write_now(fd, first, rest, part, timeout_ms);
+    s->failed = err;
+    kr_mutex_unlock(turn);
+    return err;
+}
+
 /* The same for one text, and the limit is for all of it. */
 KR_UNUSED static int kr_net_write(int fd, KrStrView data, int64_t timeout_ms) {
     return kr_net_write_parts(fd, data, (KrStrView){NULL, 0}, SIZE_MAX, timeout_ms);
 }
 
-/* Tells the other side that nothing more will come. Reading still works. */
+/* Tells the other side that nothing more will come. Reading still works. If another handle is writing, this first waits
+ * for its end. */
 KR_UNUSED static int kr_net_end_writing(int fd) {
-    return shutdown(fd, SHUT_WR) == 0 ? 0 : errno;
+    KrNetShared* s = kr_net_shared(fd);
+    if (s == NULL) return shutdown(fd, SHUT_WR) == 0 ? 0 : errno;
+    KrMutex turn = {&s->turn};
+    kr_mutex_lock(turn);
+    int err = shutdown(fd, SHUT_WR) == 0 ? 0 : errno;
+    s->failed = EPIPE;
+    kr_mutex_unlock(turn);
+    return err;
 }
 
-KR_UNUSED static void kr_net_finish_by(int* fd, int64_t limit) {
+KR_UNUSED static void kr_net_finish_last(int* fd, int64_t limit) {
     /* On macOS this is ENOTCONN if the program has ended writing before. The other side can still be
      * there, and reading finds that out. */
     int err = kr_net_end_writing(*fd);
@@ -883,12 +982,17 @@ KR_UNUSED static void kr_net_finish_by(int* fd, int64_t limit) {
     kr_net_close(fd);
 }
 
+KR_UNUSED static void kr_net_finish_by(int* fd, int64_t limit) {
+    if (!kr_net_let_go(fd)) kr_net_finish_last(fd, limit);
+}
+
 /* Closes a connection so that the other side can still read all that was written. If
  * something it sent has not been read, a plain `kr_net_close` makes the system throw
  * away what is still on its way to them. So this first reads until they are done, but
- * not longer than the limit. */
+ * not longer than the limit. If there are other handles, this only gives back this one, and
+ * doesn't even look at the clock, which takes longer than all the rest. */
 KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
-    kr_net_finish_by(fd, kr_time_limit(timeout_ms));
+    if (!kr_net_let_go(fd)) kr_net_finish_last(fd, kr_time_limit(timeout_ms));
 }
 
 /* ---- Quiet visitors ---- */

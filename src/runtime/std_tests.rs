@@ -1289,6 +1289,7 @@ fn many_tasks_share_a_few_threads() {
         "limits",
         "os_threads",
         "memory",
+        "shrinks",
         "parked",
         "running",
         "turns",
@@ -1571,6 +1572,7 @@ fn connections_work() {
         "both",
         "closed",
         "share",
+        "handles",
         "wait",
         "ends",
         "busy",
@@ -2200,7 +2202,7 @@ fn encrypted_connections_work() {
     all.extend(["many", "system", "texts"]);
     all.extend(["serve_talks", "serve_hosts", "serve_alpn", "serve_certs"]);
     all.extend(["serve_refuses", "serve_pieces", "serve_stops", "serve_many"]);
-    all.extend(["park_starts", "park_many", "park_stops", "files"]);
+    all.extend(["park_starts", "park_many", "park_stops", "files", "waits_outside"]);
     all.extend(["shared_both_ways", "shared_writers", "shared_ends"]);
     all.extend(["shared_keys", "gathers", "parts", "some"]);
     if cfg!(target_os = "macos") {

@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{IrConst, IrFormatPart, IrFunction, IrInst, IrModule, SHOW};
-use crate::names::is_std;
+use crate::names::{is_std, outermost};
 use crate::types::{Type, TypeRegistry};
 
 /// Finds what is used, beginning with the code of the program itself.
@@ -141,7 +141,9 @@ pub fn remove_unused_std(module: &mut IrModule, registry: &TypeRegistry) {
         used: HashSet::new(),
         open: Vec::new(),
     };
-    for name in module.functions.iter().map(|f| &f.name).filter(|name| !is_std(name) && !is_for_json(name, registry)) {
+    // A closure belongs to whoever has written it. What is in one of the library is only used if its function is.
+    let is_own = |name: &&String| !is_std(outermost(name)) && !is_for_json(name, registry);
+    for name in module.functions.iter().map(|f| &f.name).filter(is_own) {
         search.function(name);
     }
     for name in module.structs.iter().map(|s| &s.name).chain(module.enums.iter().map(|e| &e.name)) {

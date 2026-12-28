@@ -21,6 +21,8 @@ It runs these checks side by side:
   small pieces. It also makes responses, finds routes and decodes addresses. The right answers come from
   Python.
   It gets cookies and forms with files as well. Every odd text is tried in every place of a form.
+- fuzz_calls.txt, which tests the parts of HTTP calls that need no network: addresses, and random answers, of
+  which many are damaged, whole and in small pieces. The right answers come from run_calls.py.
 - fuzz_csv.kr, which gets every short file made of a few characters, and random rows and files. The right
   answers come from a second reader, and from the module `csv` in Python.
 - fuzz_regex.kr, which gets every short pattern made of a few characters, random patterns, and patterns and
@@ -88,6 +90,7 @@ import urllib.parse
 from collections import deque
 
 import make_unicode
+import run_calls
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAC = sys.platform == "darwin"
@@ -4271,6 +4274,24 @@ def tidy(kraken, command):
     return None if code == 0 and "warning" not in out + err else out + err
 
 
+LIBRARIES = threading.Lock()
+
+
+def libraries(kraken, path, c_source):
+    """Returns the C libraries for TLS and gzip, if the program needs them. They aren't in its own C code. `kraken build`
+    makes them, and keeps them in its folder."""
+    if "SSL_new(" not in c_source:
+        return []
+    top = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    with LIBRARIES, tempfile.TemporaryDirectory() as folder:
+        run([kraken, "build", path, "-o", os.path.join(folder, "program")], timeout=1800)
+        places = [os.path.join(top, "kraken", name) for name in ("libawslc-*", "libdeflate-*")]
+        found = [max(glob.glob(place), key=os.path.getmtime) for place in places]
+    # A Mac decides itself whom it trusts.
+    asks_mac = MAC and "#define KR_TLS_SYSTEM" in c_source
+    return [*found, *(["-framework", "Security", "-framework", "CoreFoundation"] if asks_mac else [])]
+
+
 def build(kraken, path, out, flags):
     """Compiles a program, and returns what went wrong."""
     if flags == DEBUG:
@@ -4283,7 +4304,8 @@ def build(kraken, path, out, flags):
     with open(f"{out}.c", "w") as f:
         f.write(c_source)
     # This takes 8 seconds at most, but many minutes on a computer that is busy with other things.
-    code, _, err = run([*flags, f"{out}.c", "-o", out, "-lm"], timeout=1800)
+    more = libraries(kraken, path, c_source)
+    code, _, err = run([*flags, f"{out}.c", "-o", out, *more, "-lm"], timeout=1800)
     return None if code == 0 else f"clang: {err[:2000]}"
 
 
@@ -5651,6 +5673,12 @@ def main():
                 programs[name] = os.path.join(folder, name)
                 source = os.path.join(HERE, f"fuzz_{driver}.kr")
                 builds[name] = pool.submit(build, kraken, source, programs[name], flags)
+        source = run_calls.copy_of_http(HERE, folder)
+        jobs["format of fuzz_calls.txt"] = pool.submit(run_calls.is_tidy, kraken, source)
+        for mode, flags in modes.items():
+            name = f"calls-{mode}"
+            programs[name] = os.path.join(folder, name)
+            builds[name] = pool.submit(build, kraken, source, programs[name], flags)
         programs["checked"] = os.path.join(folder, "driver-checked")
         builds["checked"] = pool.submit(build_checked, kraken, folder, programs["checked"])
         for name in OTHER_REGEXES:
@@ -5667,13 +5695,15 @@ def main():
         # A program that couldn't be built counts as a failure. The others are still tested.
         tested = {
             d: [p for mode in ("sanitized", "fast", "debug") if os.path.exists(p := programs[f"{d}-{mode}"])]
-            for d in DRIVERS
+            for d in [*DRIVERS, "calls"]
         }
         regexes = [*tested["regex"], *(programs[name] for name in OTHER_REGEXES)]
         for i in range(args.rounds):
             jobs[f"random steps {i + 1}"] = pool.submit(fuzz, tested["driver"], args.seed + i)
             job = pool.submit(fuzz, tested["http"], args.seed + i, write_http, "http.txt")
             jobs[f"random HTTP {i + 1}"] = job
+            job = pool.submit(fuzz, tested["calls"], args.seed + i, run_calls.write_calls, "calls.txt")
+            jobs[f"random calls {i + 1}"] = job
         for i in range(args.rounds // 5 + 1):
             job = pool.submit(fuzz, tested["bytes"], args.seed + i, write_bytes, "bytes.txt")
             jobs[f"random bytes {i + 1}"] = job
@@ -5719,6 +5749,9 @@ def main():
         fixed += [("long requests", long_requests), ("odd cookies and forms", odd_cookies_and_forms)]
         for name, make in fixed:
             jobs[name] = pool.submit(fuzz, tested["http"], make, write_http, "http.txt")
+        for make in (run_calls.every_byte_in_an_answer, run_calls.long_answers, run_calls.odd_characters):
+            name = make.__name__.replace("_", " ")
+            jobs[name] = pool.submit(fuzz, tested["calls"], make, run_calls.write_calls, "calls.txt")
         for program in tested["server"]:
             kind = program.rsplit("-")[-1]
             for i in range(args.rounds // 10 + 1):
@@ -5751,6 +5784,8 @@ def main():
             for name, write in zip(DRIVERS, writers):
                 job = pool.submit(leaks_with_input, programs[f"{name}-leaks"], args.seed, write)
                 jobs[f"random input for {name} (leaks)"] = job
+            job = pool.submit(leaks_with_input, programs["calls-leaks"], args.seed, run_calls.write_calls)
+            jobs["random input for calls (leaks)"] = job
         for name, job in jobs.items():
             try:
                 problem = job.result()

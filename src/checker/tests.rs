@@ -431,6 +431,21 @@ fn parts_of_lists_are_checked() {
     }
 }
 
+/// Without the order of the bytes, the help names both functions. With the order and another mistake, only the right one.
+#[test]
+fn the_help_names_both_orders_of_bytes() {
+    for (call, want) in [
+        ("read_u32(0)", "did you mean `read_u32_le` or `read_u32_be`?"),
+        ("write_u16(0, 1)", "did you mean `write_u16_le` or `write_u16_be`?"),
+        ("rad_u32_le(0)", "did you mean `read_u32_le`?"),
+    ] {
+        for data in ["[u8]", "[u8; 4]"] {
+            let errs = refused(&format!("fn main() {{\n    let mut data: {data} = [1, 2, 3, 4]\n    data.{call}\n}}\n"));
+            assert_eq!(errs[0].help.as_deref(), Some(want), "{call} of {data}: {errs:?}");
+        }
+    }
+}
+
 /// `text.bytes()` points into the text, also behind other pointers. And `xs.extend(&ys)` only reads `ys`.
 #[test]
 fn bytes_of_texts_are_checked() {

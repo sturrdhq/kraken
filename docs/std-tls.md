@@ -211,6 +211,16 @@ fn protocol(&self) -> str
 
 Returns the ALPN protocol negotiated during the handshake, or `""` if none was chosen.
 
+### TlsStream.wait
+
+```api
+fn wait(&self, timeout_ms: int) fails str
+```
+
+Waits up to `timeout_ms` (negative for no limit) until `read` has something to give, or the other side has ended the
+connection. Part of a message is not enough. Fails after the time, and when the program should stop, see
+`net.TcpStream.wait`.
+
 ### TlsStream.read
 
 ```api
@@ -261,8 +271,10 @@ fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str
 Encrypts and sends as much of `first` and then of `rest` as there is room for right now, and never waits.
 Returns how many bytes of both together that was, or `0` if there is no room. The next write must go on with
 exactly the bytes after these, and with at least 32768 of them, or all that are left. So many can be encrypted
-already, and with fewer it fails. Only one task may write at a time, and after an error the connection is of no
-more use.
+already, and with fewer it fails.
+
+It also fails while another handle writes, with the error `Another handle is writing`. That sends nothing, and the
+connection is still good. After any other error it is of no more use.
 
 ### TlsStream.shutdown_write
 
@@ -272,6 +284,8 @@ fn shutdown_write(&mut self, timeout_ms: int) fails str
 
 Sends a TLS `close_notify` alert within `timeout_ms` so the peer knows no more data will be sent.
 Reading from the connection still works afterward.
+If another task is writing on a cloned handle, waits for that write to finish, which can take longer than
+`timeout_ms`.
 
 ### TlsStream.park
 
@@ -294,6 +308,18 @@ Parks an idle TLS connection with one extra owned value `state` (which cannot co
 Process any data already read before calling this; buffered decrypted bytes inside TLS wake immediately.
 Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
 runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+
+### TlsStream.shutdown
+
+```api
+fn shutdown(&self)
+```
+
+Ends the connection at once for all handles and in both directions, without a `close_notify`. Whoever waits on it,
+or has parked it, wakes up as if the connection had been cut: `read` fails after what was already there, and
+writing fails.
+
+What was written before can get lost, as with `net.TcpStream.shutdown`. For a clean end, use `shutdown_write`.
 
 ### TlsStream.close_now
 
