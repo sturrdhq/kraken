@@ -147,26 +147,27 @@ impl FnChecker<'_> {
         !given.is_error() && (is_literal || is_text || is_read || is_assignable(self.registry, inner, given))
     }
 
-    /// Shows the assignment to `target` with a `*` in front.
-    pub(super) fn with_star(&self, found: Diagnostic, target: &Expr, (and, more): (&str, Edits)) -> Diagnostic {
+    /// Shows the assignment of `value` to `target` with a `*` in front, and with a copy if the value is needed again.
+    pub(super) fn with_star(&self, found: Diagnostic, target: &Expr, given: &Type, value: &Expr) -> Diagnostic {
+        let copy = (", and give it a copy", copied(value));
+        let (and, more) = match given {
+            Type::Ref { mutable: false, .. } if self.registry.is_auto_copy(given.behind_pointers()) => (" of both", in_front(value, "*")),
+            Type::Ref { mutable: false, .. } => copy,
+            // A text that is only read becomes a `str` of its own.
+            Type::StrView => ("", Vec::new()),
+            _ if is_place(value) && !self.registry.is_auto_copy(given) && !self.is_last_use(value) => copy,
+            _ => ("", Vec::new()),
+        };
         let help = format!("to change what {} points at, write a `*` in front{and}", name_of(target));
-        let change = [in_front(target, "*"), more].concat();
         let is_shown = self.env.is_empty() && !target.span.is_hidden();
-        Diagnostic { help: Some(help), change: if is_shown { change } else { Vec::new() }, ..found }
+        let change = if is_shown { [in_front(target, "*"), more].concat() } else { Vec::new() };
+        Diagnostic { help: Some(help), change, ..found }
     }
 
     /// The error for `r = value` that was meant as `*r = value`.
     pub(super) fn changes_behind(&self, target: &Expr, ty: &Type, given: &Type, value: &Expr) -> Diagnostic {
         let found = Diagnostic::error(format!("type mismatch: expected `{ty}`, found `{given}`"), value.span).with_code("type-mismatch");
-        // A text that is only read becomes a `str` of its own.
-        let is_moved = is_place(value) && *given != Type::StrView && !self.registry.is_auto_copy(given);
-        let more = match given {
-            Type::Ref { mutable: false, .. } if self.registry.is_auto_copy(given.behind_pointers()) => (" of both", in_front(value, "*")),
-            Type::Ref { mutable: false, .. } => (", and give it a copy", copied(value)),
-            _ if is_moved && !self.is_last_use(value) => (", and give it a copy", copied(value)),
-            _ => ("", Vec::new()),
-        };
-        self.with_star(found, target, more)
+        self.with_star(found, target, given, value)
     }
 
     /// The error for `m[key] = value` with a value where `m` has pointers. The key can be a new one.
