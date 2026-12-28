@@ -170,7 +170,7 @@ impl<'a> FnChecker<'a> {
             return sig;
         }
         for (arg, (_, wanted, _)) in args.iter().zip(&mut sig.params) {
-            if wanted.as_closure().is_some() && matches!(arg.value.kind, ExprKind::Closure(_)) {
+            if wanted.in_sum().as_closure().is_some() && matches!(arg.value.kind, ExprKind::Closure(_)) {
                 self.given_to_c.insert(arg.value.span);
             }
             let Some((_, item)) = c_pointer(wanted) else {

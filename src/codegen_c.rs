@@ -1758,6 +1758,7 @@ impl<'a> CGenerator<'a> {
             view if is_view(view) => format!("kr_c_items(({value}).data)"),
             Type::Ref { inner, .. } if matches!(**inner, Type::List(_)) => format!("kr_c_items(({value})->data)"),
             Type::Ref { .. } | Type::Fn(_) => format!("(void*)({value})"),
+            Type::Optional(inner) if inner.as_closure().is_some() => format!("(void*)({value})"),
             Type::Optional(inner) if inner.as_fn().is_some() => format!("(void*)({value}.val)"),
             _ => value,
         }
@@ -10606,7 +10607,14 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         if self.waits_in_c.is_empty() || self.local_type(arg).in_sum().as_fn().is_none() {
             return false;
         }
-        let name = f.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
+        let insts = || f.blocks.iter().flat_map(|block| &block.insts);
+        // If C can also get a null, the address is in an optional value.
+        let some = insts().find_map(|inst| match inst {
+            IrInst::MakeSome { dst, val, .. } if *dst == arg => Some(*val),
+            _ => None,
+        });
+        let arg = some.unwrap_or(arg);
+        let name = insts().find_map(|inst| match inst {
             IrInst::Const { dst, value: IrConst::Function(name) } if *dst == arg => Some(&name[..]),
             _ => None,
         });
@@ -10686,7 +10694,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         for (i, (a, first, changes)) in pointers.iter().enumerate() {
             for (b, second, _) in pointers[i + 1..].iter().filter(|(_, _, other)| *changes || *other) {
                 let both = format!("`{first}` and `{second}` in {shown}");
-                let message = format!("C gave the same value for {both}, and one of them can change it");
+                let message = format!("C gave the same memory for {both}, and one of them can change it");
                 let part = |a, b| format!("(uintptr_t)v{a} < (uintptr_t)v{b} + sizeof(*v{b})");
                 let test = format!("v{a} != NULL && {} && {}", part(a, b), part(b, a));
                 writeln!(self.out, "    if (KR_UNLIKELY({test})) kr_fatal(\"{message}\");").unwrap();

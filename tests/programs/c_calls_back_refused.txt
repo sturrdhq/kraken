@@ -229,6 +229,60 @@ fn main() {}
 //> C doesn't know the type `spot`
 //> a function that C calls can't take or give the struct itself yet. If C gives a pointer to it, write `&spot`
 
+=== a_pointer_to_a_struct_that_goes_back
+extern "C" from "calls.h" {
+    struct spot { x: f32, y: f32 }
+    fn each(f: &fn(&spot) -> &spot)
+    fn next(f: (&fn(&spot) -> &mut i32?)?)
+}
+
+fn main() {}
+//> C doesn't know the type `&spot`
+//> C gets a pointer back, so write `*spot`
+//> C doesn't know the type `&mut i32?`
+//> C gets a pointer back, so write `*mut i32?`
+
+=== what_may_be_missing_and_c_does_not_know
+extern "C" from "calls.h" {
+    fn a(f: &fn(&Own?))
+    fn b(f: &fn(&[i32]?, &str?))
+}
+
+struct Own { x: int }
+
+fn main() {}
+//> C doesn't know the type `&Own?`
+//> declare the struct in the `extern` block, and use a pointer to it
+//> C doesn't know the type `&[i32]?`
+//> C doesn't say how many there are, so write `*i32?`
+//> C doesn't know the type `&str?`
+//> write `*u8`, and pass a text that `c.text(...)` of "std/c" made
+
+=== data_of_a_function_that_may_be_missing
+extern "C" from "calls.h" {
+    fn a(f: (&mut fn(g.data, i32))?, f.data)
+    fn b(f: (&fn(f.data))?)
+    fn c(f: (&fn(f.data))?, f.data, f.free)
+}
+
+fn main() {}
+//> cannot find import `g` in this file
+//> `f` doesn't get `f.data`
+//> C doesn't get `f.data`
+//> write `f.data` as a parameter too, where C takes the `void *` for `f`
+//> C doesn't keep `f`, so there is nothing to free
+
+=== an_optional_function_without_data_uses_something
+extern "C" from "calls.h" {
+    fn a(f: (&fn(i32) -> i32)?)
+}
+
+fn main() {
+    let up: i32 = 2
+    a(|n| n + up)
+}
+//> this closure can't use `up`
+
 === a_struct_of_kraken
 extern "C" from "calls.h" {
     fn each(f: &fn(&Spot))

@@ -12,7 +12,7 @@ const SIGNALS: [&str; 4] = ["signal", "bsd_signal", "sigset", "ssignal"];
 fn called_by_c(ty: &Type) -> Option<&FnType> {
     match ty {
         Type::Fn(f) => Some(f),
-        // C can also get no function, if it keeps it.
+        // C can also get no function.
         Type::Optional(inner) => inner.as_fn(),
         ty => ty.as_closure().map(|(_, f)| f),
     }
@@ -21,7 +21,7 @@ fn called_by_c(ty: &Type) -> Option<&FnType> {
 /// The function type that is written for a parameter, and whether C can only call it during the call.
 fn written_function(written: &TypeExpr) -> Option<(&FnTypeExpr, bool)> {
     match &behind_pointer(written).kind {
-        TypeKind::Fn(f) => Some((f, matches!(written.kind, TypeKind::Ref { .. }))),
+        TypeKind::Fn(f) => Some((f, matches!(without_question(written).kind, TypeKind::Ref { .. }))),
         _ => None,
     }
 }
@@ -162,26 +162,42 @@ impl ProgramChecker<'_> {
     }
 }
 
+/// `&mut fn(..)` for `(&mut fn(..))?`.
+fn without_question(written: &TypeExpr) -> &TypeExpr {
+    if let TypeKind::Optional(inner) = &written.kind { inner } else { written }
+}
+
+/// The type itself, also if it is written behind a `&`, with a `?`, or with both.
 fn behind_pointer(written: &TypeExpr) -> &TypeExpr {
-    match &written.kind {
-        TypeKind::Ref { inner, .. } | TypeKind::Optional(inner) => inner,
-        _ => written,
+    match &without_question(written).kind {
+        TypeKind::Ref { inner, .. } => inner,
+        _ => without_question(written),
     }
 }
 
 fn unknown_to_c(registry: &TypeRegistry, ty: &Type, span: Span) -> Diagnostic {
-    let help = match ty {
+    let (own, question) = match ty {
+        Type::Optional(inner) if matches!(**inner, Type::Ref { .. } | Type::StrView) => (&**inner, "?"),
+        ty => (ty, ""),
+    };
+    let help = match own {
         Type::Ref { inner, .. } | Type::Optional(inner) if inner.as_fn().is_some() => {
             "a function that C calls can't get another function yet".to_string()
         }
-        Type::Ref { mutable, inner } => match &**inner {
-            Type::List(item) | Type::Array(item, _) => {
-                let sign = if *mutable { "*mut " } else { "*" };
-                format!("C doesn't say how many there are, so write `{sign}{item}`")
+        Type::Ref { mutable, inner } => {
+            let sign = if *mutable { "*mut " } else { "*" };
+            match &**inner {
+                Type::List(item) | Type::Array(item, _) => {
+                    format!("C doesn't say how many there are, so write `{sign}{item}{question}`")
+                }
+                // Only what the function gives back can get here. A `&` of C is fine as a parameter.
+                inner if is_plain(inner) || registry.is_c_value(inner) => {
+                    format!("C gets a pointer back, so write `{sign}{inner}{question}`")
+                }
+                Type::Struct(_) | Type::Enum(_) => c_help(registry, inner),
+                _ => c_help(registry, own),
             }
-            Type::Struct(_) | Type::Enum(_) => c_help(registry, inner),
-            _ => c_help(registry, ty),
-        },
+        }
         ty if registry.is_c_value(ty) => {
             format!(
                 "a function that C calls can't take or give the struct itself yet. If C gives a pointer to it, write `&{ty}`"
@@ -238,7 +254,10 @@ impl<'a> FnChecker<'a> {
             let ty = match (kind, called_by_c(&ty)) {
                 (CParam::Function { data }, Some(f)) => {
                     let f = Type::Fn(Box::new(f.without_data(*data)));
-                    ty.as_closure().map_or(own(f.clone()), |(mutable, _)| Type::make_ref(mutable, f))
+                    own(match ty.in_sum().as_closure() {
+                        Some((mutable, _)) => Type::make_ref(mutable, f),
+                        None => f,
+                    })
                 }
                 (_, Some(f)) => own(Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() }))),
                 (_, None) => ty.clone(),
@@ -257,7 +276,7 @@ impl<'a> FnChecker<'a> {
         let is_address =
             |(i, kind): &(usize, CParam)| *kind == CParam::Given && called_by_c(&sig.params[*i].1).is_some();
         let all = args.iter().zip(given).filter(|(_, given)| is_address(given));
-        let sign = |ty: &Type| if ty.as_closure().is_some() { "&" } else { "" };
+        let sign = |ty: &Type| if ty.in_sum().as_closure().is_some() { "&" } else { "" };
         all.map(|(arg, (i, _))| (&arg.value, sig.params[*i].0.clone(), sign(&sig.params[*i].1))).collect()
     }
 
