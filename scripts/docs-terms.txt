@@ -102,6 +102,7 @@ search callback, function pointer -> ref-function-types.html
 search c callback, qsort, atexit -> ref-c-callbacks.html
 search void pointer, user data, userdata, f.data -> ref-c-callbacks.html#a-closure-with-variables
 search event, button, click, window, gui, event loop -> ref-c-callbacks.html#buttons-and-other-events
+search event filter, struct in a callback, event struct -> ref-c-callbacks.html#structs-and-unions
 search free callback, destructor callback, f.free, destroy notify -> ref-c-callbacks.html#if-c-keeps-the-closure
 search remove callback, remove listener, unregister, unsubscribe -> ref-c-callbacks.html#take-a-closure-back
 search list comprehension, where, select items, collect -> ref-lists.html#with-a-function

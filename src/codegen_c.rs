@@ -854,7 +854,10 @@ impl<'a> CGenerator<'a> {
         for e in &module.enums {
             enums_by_name.insert(e.name.clone(), e);
         }
-        let waits_in_c = match crashes::starts_tasks(module, registry) {
+        let tls = crashes::tls_that_runs(module, registry);
+        let has_tls = crashes::has_tls(module, registry, &tls);
+        let starts_tasks = crashes::starts_tasks(module, registry, has_tls);
+        let waits_in_c = match starts_tasks {
             true => crashes::called_by_c_that_wait(module, registry),
             false => HashMap::new(),
         };
@@ -870,8 +873,8 @@ impl<'a> CGenerator<'a> {
             structs_by_name,
             enums_by_name,
             in_one_file: HashSet::new(),
-            has_tls: crashes::has_tls(module, registry),
-            asks_system: crashes::asks_system(module),
+            has_tls,
+            asks_system: crashes::asks_system(&tls),
             in_unions: registry.structs_in_unions(),
             called_again_by_c: crashes::called_again_by_c(module, registry, &waits_in_c),
             freed_while_it_runs: crashes::freed_while_it_runs(module, registry),
@@ -901,7 +904,7 @@ impl<'a> CGenerator<'a> {
             fn_const_exprs: HashMap::new(),
             fn_const_ints: HashMap::new(),
             active_drop_actions: HashMap::new(),
-            crashes: crashes::starts_tasks(module, registry).then(|| Crashes::new(module, registry, check_overflow)),
+            crashes: starts_tasks.then(|| Crashes::new(module, registry, check_overflow)),
             only_show: RefCell::default(),
             reaches_c: ReachesC::new(module, registry),
             addr_taken: HashSet::new(),
@@ -1375,7 +1378,7 @@ impl<'a> CGenerator<'a> {
             | IrInst::SplitNext { .. }
             | IrInst::PartOf { separator: Some(_), .. } => true,
             IrInst::Call { callee: IrCallee::Text(op), .. } => {
-                !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8)
+                !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8 | TextOp::TakeUtf8)
             }
             _ => false,
         };
@@ -1550,7 +1553,7 @@ impl<'a> CGenerator<'a> {
             IrInst::StrByte { .. } => {
                 self.register_type(&Type::Optional(Box::new(Type::Int(IntType::U8))));
             }
-            IrInst::Call { callee: IrCallee::Text(op), .. } => self.register_type(&op.sig().return_type),
+            IrInst::Call { callee: IrCallee::Text(op), .. } => self.register_type(&op.sig().result()),
             IrInst::StrSlice { .. } => {
                 self.register_type(&Type::Optional(Box::new(Type::StrView)));
             }
@@ -8261,6 +8264,10 @@ impl<'a> CGenerator<'a> {
                 self.put_some(&opt, &format!("v{dst}"), "kr_str_from_view(text)"),
                 self.put_none(&opt, &format!("v{dst}"))
             ),
+            TextOp::TakeUtf8 => format!(
+                "{{ KrStr text = {{ {args}.data, {args}.len, {args}.cap }}; v{dst}.is_ok = kr_utf8_valid(kr_str_as_view(&text)); \
+                 if (v{dst}.is_ok) v{dst}.u.ok = kr_str_fit(text); else v{dst}.u.err = {args}; }}"
+            ),
             TextOp::Push | TextOp::PushStr => unreachable!("they give nothing"),
         };
         writeln!(self.out, "    {code}").unwrap();
@@ -10783,8 +10790,9 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
 
         // A program can add functions of its own to a type of the library. Those are in another module.
         let is_tls = crate::names::module_of(template) == "std/tls";
-        if is_tls && !self.has_tls {
-            // See `crashes::has_tls`. If it is ever wrong, the program must not go on with a value that means nothing.
+        if is_tls && (!self.has_tls || !self.asks_system && crashes::ASK_SYSTEM.contains(&template)) {
+            // Nothing calls it, see `crashes::tls_that_runs`. If that is ever wrong, the program must not go on with a value
+            // that means nothing.
             let body = "kr_fatal(\"std/tls was left out of this program, which is a mistake in Kraken\");";
             writeln!(self.out, "{} {{ {body} }}\n", self.fn_sig_string(f)).unwrap();
             return true;

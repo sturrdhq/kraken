@@ -259,7 +259,8 @@ pub fn lists(project: &Project, items: &[Named], c: &Settings) -> Vec<List> {
                 let (from, to) = (project.files[item.file].module, project.files[other].module);
                 project.import_path(from, to).unwrap_or_else(|| project.modules[to].shown().to_string())
             });
-            let through = through.as_deref().unwrap_or(name);
+            // Nobody has to import `std/http` for `T.take_over`.
+            let through = through.as_deref().unwrap_or(if function.is_some() { module_of(name) } else { name });
             kinds.iter().for_each(|&kind| add(part, kind, through, span.start, item.is_test));
         }
     }
@@ -799,7 +800,9 @@ mod tests {
         let project = all_of_std();
         let (program, registry, errors) = project.check();
         assert!(errors.is_empty(), "{errors:?}");
-        let module = ir::lower(&program, &registry);
+        let mut module = ir::lower(&program, &registry);
+        // Otherwise the C code for TLS is left out, because this `main` doesn't call it.
+        module.functions.retain(|f| f.name != "main");
         let code = codegen_c::emit_c(&module, &registry);
         let uses = uses_in_c(&code);
         let gone: Vec<&str> = ABOUT_THE_SYSTEM.into_iter().filter(|name| !uses.contains_key(*name)).collect();

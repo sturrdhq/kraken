@@ -18,6 +18,9 @@ use crate::types::{ListOp, StructDef, Type, TypeRegistry};
 /// Modules of the library whose functions are written in C. Their bodies in Kraken are empty.
 const IN_C: [&str; 9] = ["clock", "compress", "exec", "fs", "net", "os", "sqlite", "sync", "tls"];
 
+/// The functions that ask whom this computer trusts.
+pub const ASK_SYSTEM: [&str; 2] = ["std/tls::Trust.system", "std/tls::TlsStream.connect"];
+
 /// A value that is closed if something crashes while `flag` is true.
 #[derive(Clone)]
 pub struct Guard {
@@ -67,8 +70,7 @@ pub struct Crashes<'a> {
 }
 
 /// True if the program can start a task or catch a crash, so that a crash doesn't have to end everything.
-pub fn starts_tasks(module: &IrModule, registry: &TypeRegistry) -> bool {
-    let has_tls = has_tls(module, registry);
+pub fn starts_tasks(module: &IrModule, registry: &TypeRegistry, has_tls: bool) -> bool {
     let starts = |name: &str| {
         let template = template_of(registry, name);
         let module = module_of(template);
@@ -98,12 +100,44 @@ pub fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
     module.is_some_and(|module| IN_C.contains(&module))
 }
 
+/// The functions of `std/tls` that can run, for `has_tls` and `asks_system`. Others can be in the program too: a library
+/// has functions that this program doesn't use.
+///
+/// `close`, `equals` and the function of an `impl Debug` count without looking for a value of their type, because the C
+/// code calls these where the program only drops, compares or shows one. Without a `main` and without tests, everything
+/// counts.
+pub fn tls_that_runs<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashSet<&'m str> {
+    let is_tls = |name: &&str| module_of(name) == "std/tls";
+    if !module.functions.iter().any(|f| is_tls(&&f.name[..])) {
+        return HashSet::new();
+    }
+    let functions: HashMap<&str, &IrFunction> = module.functions.iter().map(|f| (&f.name[..], f)).collect();
+    let is_called_in_c = |f: &&IrFunction| match f.name.rsplit_once('.') {
+        Some((owner, "close")) => registry.closes_itself(owner),
+        Some((owner, "equals")) => registry.has_equals(owner),
+        Some((owner, name)) => registry.own_string(owner).is_some_and(|own| name.starts_with(own)),
+        None => false,
+    };
+    let starts = module.tests.iter().map(|test| &test.func).chain(functions.get("main").copied());
+    let mut open: Vec<&IrFunction> = starts.collect();
+    if open.is_empty() {
+        open.extend(&module.functions);
+    }
+    open.extend(module.functions.iter().filter(is_called_in_c));
+    let mut seen: HashSet<&str> = open.iter().map(|f| &f.name[..]).collect();
+    while let Some(f) = open.pop() {
+        open.extend(names_in(f).filter(|name| seen.insert(name)).filter_map(|name| functions.get(name)));
+    }
+    seen.retain(is_tls);
+    seen
+}
+
 /// Whether the program can have a TLS connection. The library for that has 2 MB. A type that can hold a connection isn't
-/// enough for it: closing one is a function of `std/tls` too, and it is always there.
+/// enough for it: closing one is a function of `std/tls` too, and it is always there. `runs` is from `tls_that_runs`.
 ///
 /// `TlsStream`, `TlsServer` and `Trust` have private fields, so only a function of `std/tls` can make the first one. If
 /// all that are left take one of them, none of these can ever run.
-pub fn has_tls(module: &IrModule, registry: &TypeRegistry) -> bool {
+pub fn has_tls(module: &IrModule, registry: &TypeRegistry, runs: &HashSet<&str>) -> bool {
     let needs_one = |(_, _, ty): &(LocalId, String, Type)| {
         // A list or an optional can be empty, so they don't show that there is a value.
         let ty = match ty {
@@ -116,13 +150,13 @@ pub fn has_tls(module: &IrModule, registry: &TypeRegistry) -> bool {
         let has_private = |s: &StructDef| s.fields.iter().any(|(field, ..)| registry.private.contains_key(&format!("{name}.{field}")));
         module_of(name) == "std/tls" && registry.structs.get(name).is_some_and(has_private)
     };
-    module.functions.iter().any(|f| module_of(&f.name) == "std/tls" && !f.params.iter().any(needs_one))
+    module.functions.iter().any(|f| runs.contains(&f.name[..]) && !f.params.iter().any(needs_one))
 }
 
 /// Whether the program can ask whom this computer trusts. On macOS that needs two frameworks, which take longer to load
 /// than the rest of a small program. A server, or a program with its own list, never needs them.
-pub fn asks_system(module: &IrModule) -> bool {
-    module.functions.iter().any(|f| ["std/tls::Trust.system", "std/tls::TlsStream.connect"].contains(&f.name.as_str()))
+pub fn asks_system(runs: &HashSet<&str>) -> bool {
+    ASK_SYSTEM.iter().any(|name| runs.contains(name))
 }
 
 /// The functions that C calls and that can wait, each with whether C keeps it.
