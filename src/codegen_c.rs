@@ -771,6 +771,8 @@ struct CGenerator<'a> {
     called_again_by_c: HashSet<&'a str>,
     /// The functions that C calls with a closure that C can free while it runs.
     freed_while_it_runs: HashSet<&'a str>,
+    /// The functions that can have a `&` to a value of C. `None` if these can be all.
+    gets_from_c: Option<HashSet<String>>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
@@ -936,6 +938,7 @@ impl<'a> CGenerator<'a> {
             in_unions: registry.structs_in_unions(),
             called_again_by_c: crashes::called_again_by_c(module, registry, &waits_in_c),
             freed_while_it_runs: crashes::freed_while_it_runs(module, registry),
+            gets_from_c: crashes::gets_from_c(module, registry),
             waits_in_c,
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
@@ -7108,12 +7111,32 @@ impl<'a> CGenerator<'a> {
         if self.is_given_by_address(ty) { format!("&{value}") } else { value.to_string() }
     }
 
-    /// A parameter of `f` in C. Nobody else has the value behind an address, and the function keeps no pointer to it.
+    /// A parameter of `f` in C. If it is the address of a large value, nobody else has that value, and the function keeps no
+    /// pointer to it.
+    ///
+    /// `static 1` tells clang that everything a `&` points to can be read as long as the function runs, as rustc does with
+    /// `dereferenceable`. So it may read a neighbour in an array before it knows whether the program needs it, and an `if`
+    /// becomes a calculation without a guess: a search on a board of 7 x 6 takes 164 instead of 392 M cycles (Rust: 205),
+    /// together with the settings for loops in `parallel_build::FAST`.
+    ///
+    /// This is true for every `&` of Kraken, because a borrow lasts until the call is over, and nothing else can free or
+    /// change the value until then. A task can't have a `&` from outside, and what a `Mutex` or `Shared` holds isn't in the
+    /// value itself. (Rust leaves it out for an `UnsafeCell`, which is.) It isn't true for what C gives to a function that it
+    /// calls: that can be null, and C can free it before the function is done.
     fn param(&self, f: &IrFunction, id: LocalId, ty: &Type) -> String {
-        if f.is_called_by_c() || !self.is_given_by_address(ty) {
+        if !f.is_called_by_c() && self.is_given_by_address(ty) {
+            return format!("{} KR_ITS_OWN p{id}", self.c_type(ty));
+        }
+        let Type::Ref { mutable, inner } = ty else {
+            return format!("{} v{id}", self.param_type(f, ty));
+        };
+        let is_c_struct = matches!(&**inner, Type::Struct(name) if self.registry.c_structs.contains(name));
+        let is_from_c = is_c_struct || self.gets_from_c.as_ref().is_none_or(|names| names.contains(&f.name));
+        if is_from_c || ty.as_closure().is_some() || is_view(ty) {
             return format!("{} v{id}", self.param_type(f, ty));
         }
-        format!("{} KR_ITS_OWN p{id}", self.c_type(ty))
+        let to = self.c_type(inner);
+        if *mutable { format!("{to} v{id}[restrict static 1]") } else { format!("{to} const v{id}[static 1]") }
     }
 
     /// In the code of `f`, which starts at `start`: makes `v3` stand for the value behind the address `p3`, and `v5` for the

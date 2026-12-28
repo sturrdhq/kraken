@@ -339,10 +339,23 @@ pub(crate) const APART: &[&str] =
 /// at once. Without that, a change anywhere in a program moves all functions behind it, and the same loop can then take
 /// up to 10% longer. The program gets 1 to 6% bigger, most of all one with many short functions. With 32, a program that
 /// calls itself all the time (`trees`) still depends on it: 7.5% between the best and the worst order, and 2.2% with 64.
+/// `-unroll-threshold` and `-unroll-full-max-count`: a loop with at most 16 rounds is written out as single steps if that
+/// gives up to 600 instructions instead of 300, but none with more rounds. Then each step works with fixed places, and what
+/// two steps have in common is done once: 5 bodies that attract each other take 415 instead of 682 M cycles (Rust: 435),
+/// and 71 programs together get 5% smaller. Every clang from 14 on has both settings.
 pub(crate) const FAST: &[&str] = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-    &["-O3", "-fno-math-errno", "-mno-outline", "-falign-functions=64"]
+    &[
+        "-O3",
+        "-fno-math-errno",
+        "-mno-outline",
+        "-falign-functions=64",
+        "-mllvm",
+        "-unroll-threshold=600",
+        "-mllvm",
+        "-unroll-full-max-count=16",
+    ]
 } else {
-    &["-O3", "-fno-math-errno", "-mno-outline"]
+    &["-O3", "-fno-math-errno", "-mno-outline", "-mllvm", "-unroll-threshold=600", "-mllvm", "-unroll-full-max-count=16"]
 };
 
 /// For a debugger, in a debug build. `calls.rs` reads version 4 too.

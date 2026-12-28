@@ -19,6 +19,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`BTreeMap` is faster to read**: on Linux, the lookup of a number takes 6.5 ns instead of 13.6 in a map with 10 keys (Rust: 14.3), and 81 instead of 104 with 300,000 (Rust: 113). There, a range of 10 keys takes 145 ns instead of 259 (Rust: 159), and a loop 2.0 instead of 3.1 for each key (Rust: 2.9).
 - **`Set` is faster in two places**: `Set.of` takes 7 ns for each value instead of 15, for a list of 300,000 numbers on a Mac. And `a.union(&b)` copies the larger one of both and adds the smaller one, whichever comes first: a set with 3,000 numbers and one with 300,000 take 0.14 ms instead of 5.4.
 - **`std/path` is faster**: on Linux, `path.clean` takes 27 ns instead of 48 for a path that is clean already (Rust: 60), and 15 to 43 % less time for all other kinds of paths that we measured. For a path with 54 letters, `path.extension` takes 3.4 ns instead of 43.5 (Rust: 16.4), and `path.basename` 8.9 instead of 30.4 (Rust: 14.5).
+- **Small loops with a fixed number of rounds are faster**, above all if they look at neighbours in an array. On Linux with x86-64, a search on a board of 7 x 6 takes 42 ms instead of 108 (Rust: 50), 5 bodies that attract each other 171 ms instead of 236 (Rust: 155), and tic-tac-toe 165 ms instead of 180 (Rust: 204). A loop with at most 16 rounds is written out as single steps more often, and a program may read what a `&` points to before an `if`, because a borrow is always valid.
 
 ### Repaired
 
