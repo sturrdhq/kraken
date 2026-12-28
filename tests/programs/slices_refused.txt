@@ -7,14 +7,14 @@ fn main() {
     let xs = [1, 2]
     print(sum(&xs[..1]))
 }
-//> this part is already a `&[i64]`
+//> this part is already a `&[int]`
 
 === mut
 fn main() {
     let mut xs = [1, 2]
     let p = &mut xs[..1]
 }
-//> this part is a `&[i64]`, so it can only be read
+//> this part is a `&[int]`, so it can only be read
 
 === grow_while_held
 fn main() {
@@ -184,14 +184,14 @@ fn main() {
     let mut xs = [1, 2]
     grow(xs[1..])
 }
-//> type mismatch: expected `&mut [i64]`, found `&[i64]`
+//> type mismatch: expected `&mut [int]`, found `&[int]`
 
 === owned_wanted
 fn main() {
     let xs = [1, 2]
     let p: [int] = xs[1..]
 }
-//> type mismatch: expected `[i64]`, found `&[i64]`
+//> type mismatch: expected `[int]`, found `&[int]`
 
 === into_struct
 struct H { xs: [int], v: &[int] }
@@ -200,7 +200,7 @@ fn main() {
     let mut h = H(xs: [1], v: [2])
     print(1)
 }
-//> type mismatch: expected `&[i64]`, found `[i64]`
+//> type mismatch: expected `&[int]`, found `[int]`
 
 === map
 fn main() {
@@ -232,7 +232,7 @@ fn main() {
     let xs = [1, 2]
     print(xs[0.5..])
 }
-//> range start must be an integer, found `f64`
+//> range start must be an integer, found `float`
 
 === text_end
 fn main() {
@@ -267,7 +267,7 @@ fn main() {
     let mut xs: [int; 2] = [1, 2]
     grow(&mut xs)
 }
-//> type mismatch: expected `&mut [i64]`, found `&mut [i64; 2]`
+//> type mismatch: expected `&mut [int]`, found `&mut [int; 2]`
 
 === other_item
 fn sum(xs: &[int]) -> int { return xs[0] }
@@ -276,21 +276,21 @@ fn main() {
     let xs: [u8; 2] = [1, 2]
     print(sum(&xs))
 }
-//> type mismatch: expected `&[i64]`, found `&[u8; 2]`
+//> type mismatch: expected `&[int]`, found `&[u8; 2]`
 
 === optional
 fn main() {
     let xs: [int]? = [1, 2]
     print(xs[1..])
 }
-//> cannot index optional `[i64]?` directly
+//> cannot index optional `[int]?` directly
 
 === number
 fn main() {
     let xs = 5
     print(xs[1..])
 }
-//> cannot index value of type `i64`
+//> cannot index value of type `int`
 
 === slice_args
 fn main() {
@@ -1906,7 +1906,7 @@ fn main() {
     let w = yes() ? &a : &b
     print(w)
 }
-//> branch types do not match: `&[i64; 2]` vs `&[i64; 3]`
+//> branch types do not match: `&[int; 2]` vs `&[int; 3]`
 
 === choice_is_read_only
 fn yes() -> bool { return true }
@@ -1929,7 +1929,7 @@ fn f(p: &mut [int]) {
 }
 
 fn main() {}
-//> branch types do not match: `&mut [i64; 2]` vs `&mut [i64]`
+//> branch types do not match: `&mut [int; 2]` vs `&mut [int]`
 
 === choice_fallback_changes
 fn f(v: &[int]?) {

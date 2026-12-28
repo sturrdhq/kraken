@@ -20,7 +20,7 @@ fn main() {
 fn main() {
     if let x = 3; x { print(x) }
 }
-//> `if` condition must be `bool`, found `i64`
+//> `if` condition must be `bool`, found `int`
 === a_value_without_else
 fn main() {
     let k = if let x = 3; x < 50 { x }
@@ -104,7 +104,7 @@ fn main() {
 fn main() {
     if let x = 3 { print(x) }
 }
-//> this `if` needs a condition, because `i64` is never `none`
+//> this `if` needs a condition, because `int` is never `none`
 === a_value_that_is_always_none
 fn main() {
     if let x = none { print(1) }
@@ -136,7 +136,7 @@ fn main() {
     let o: int? = 5
     if let x: str = o { print(x) }
 }
-//> type mismatch: expected `str`, found `i64`
+//> type mismatch: expected `str`, found `int`
 === a_value_without_else_for_none
 fn main() {
     let o: int? = 5

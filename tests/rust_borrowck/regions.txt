@@ -117,7 +117,7 @@ fn c(x: &mut (&int) from y, y: &mut (&int)) {       //+
 }
 
 fn d() {
-    let f: fn(&mut (&int), &mut (&int)) = a         //! E0308 type mismatch: expected `fn(&mut &i64, &mut &i64)`, found `fn(a: &mut &i64 from b, b: &mut &i64)`
+    let f: fn(&mut (&int), &mut (&int)) = a         //! E0308 type mismatch: expected `fn(&mut &int, &mut &int)`, found `fn(a: &mut &int from b, b: &mut &int)`
     let one = 1                                     //+
     let two = 2                                     //+
     let mut x = &one                                //+
@@ -161,7 +161,7 @@ fn c(x: &mut (&int) from y, y: &mut (&int), z: &mut (&int) from y) {        //+
 }
 
 fn d() {
-    let f: fn(&mut (&int), &mut (&int), &mut (&int)) = a                    //! E0308 type mismatch: expected `fn(&mut &i64, &mut &i64, &mut &i64)`, found `fn(a: &mut &i64 from b, b: &mut &i64, c: &mut &i64 from b)`
+    let f: fn(&mut (&int), &mut (&int), &mut (&int)) = a                    //! E0308 type mismatch: expected `fn(&mut &int, &mut &int, &mut &int)`, found `fn(a: &mut &int from b, b: &mut &int, c: &mut &int from b)`
     print("d")                                                              //+
 }
 

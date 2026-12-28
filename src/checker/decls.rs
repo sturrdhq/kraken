@@ -764,6 +764,7 @@ impl<'p> ProgramChecker<'p> {
                         let before = self.diagnostics.len();
                         for ((_, fty, _), field) in def.fields.iter().zip(&s.fields) {
                             check_array_size_limits(&self.registry, fty, field.span, &mut self.diagnostics);
+                            check_map_keys(&self.registry, fty, &field.ty, &mut self.diagnostics);
                         }
                         if self.diagnostics.len() == before {
                             let size = self.registry.find_size(&Type::Struct(s.name.name.clone()));
@@ -778,9 +779,10 @@ impl<'p> ProgramChecker<'p> {
                         && def.span == e.span
                     {
                         let before = self.diagnostics.len();
-                        for v in &def.variants {
-                            for (_, fty, fspan) in &v.fields {
+                        for (v, written) in def.variants.iter().zip(&e.variants) {
+                            for ((_, fty, fspan), field) in v.fields.iter().zip(&written.fields) {
                                 check_array_size_limits(&self.registry, fty, *fspan, &mut self.diagnostics);
+                                check_map_keys(&self.registry, fty, &field.ty, &mut self.diagnostics);
                             }
                         }
                         if self.diagnostics.len() == before {
@@ -806,6 +808,9 @@ impl<'p> ProgramChecker<'p> {
             for (_, pty, pspan) in &sig.params {
                 check_array_size_limits(&self.registry, pty, *pspan, &mut self.diagnostics);
             }
+            for ((_, ty, _), param) in sig.params.iter().zip(&f.params) {
+                check_map_keys(&self.registry, ty, &param.ty, &mut self.diagnostics);
+            }
             if let Some(rt) = &f.return_type {
                 check_array_size_limits(
                     &self.registry,
@@ -813,9 +818,11 @@ impl<'p> ProgramChecker<'p> {
                     rt.span,
                     &mut self.diagnostics,
                 );
+                check_map_keys(&self.registry, &sig.return_type, rt, &mut self.diagnostics);
             }
             if let (Some(et_ast), Some(et)) = (&f.error_type, &sig.error_type) {
                 check_array_size_limits(&self.registry, et, et_ast.span, &mut self.diagnostics);
+                check_map_keys(&self.registry, et, et_ast, &mut self.diagnostics);
             }
         }
     }
@@ -1158,17 +1165,6 @@ fn unknown_type(registry: &TypeRegistry, name: &str, span: Span) -> Diagnostic {
     or_in_docs(or_similar(found, name, built_in.chain(in_module_of(name, declared)), "defined here"), name)
 }
 
-pub(super) fn wrong_map_key(ty: &Type, span: Span) -> Diagnostic {
-    // `Uuid.number` is such a number.
-    let own = match ty {
-        Type::Struct(name) => format!(", such as a number that says which `{}` it is", short(name)),
-        _ => String::new(),
-    };
-    Diagnostic::error(format!("`{ty}` cannot be used as a map key"), span)
-        .with_code("map-key-type")
-        .with_help(format!("map keys must be an integer, `bool`, `char`, `str`, or `&str`{own}"))
-}
-
 /// Works out a type. With `is_result`, it is what a function or a task gives, so it can also be `void` or say how
 /// it fails.
 pub(super) fn resolve_type_with_registry(
@@ -1285,10 +1281,12 @@ pub(super) fn resolve_type_with_registry(
         }
         TypeKind::Map(k, v) => {
             let kt = resolve_type_with_registry(registry, k, false, diagnostics);
-            if !kt.is_valid_map_key() {
-                diagnostics.push(wrong_map_key(&kt, k.span));
-            }
+            let at = diagnostics.len();
             let vt = resolve_type_with_registry(registry, v, false, diagnostics);
+            // The fields of a struct may not be known yet. `check_map_keys` looks at those.
+            if !kt.is_made_of_keys() && registry.no_key(&kt).is_some() {
+                diagnostics.insert(at, wrong_map_key(registry, &kt, value_to_show(&vt, Some(v.span)), k.span));
+            }
             Type::Map(Box::new(kt), Box::new(vt))
         }
         TypeKind::Ref { mutable, inner } => {

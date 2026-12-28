@@ -65,12 +65,10 @@ fn main() {{
     }
 }
 
-/// A `Uuid` can't be the key of a map, and the message says what can.
+/// A `Uuid` can be the key of a map, without anything to write for it.
 #[test]
-fn the_message_for_a_map_names_the_number() {
-    let source = "import { Uuid } from \"std/uuid\"\n\nstruct Users { names: [Uuid: str] }\n\nfn main() {}\n";
+fn a_uuid_is_a_key() {
+    let source = "import \"std/uuid\"\n\nfn main() {\n    let mut names: [uuid.Uuid: str] = [:]\n    let ada = uuid.v4()\n    names[ada.copy()] = \"Ada\"\n    names[uuid.v4()] = \"Alan\"\n    print(names.len(), names[ada], names.contains(uuid.v4()))\n}\n";
     let out = Folder::new("key").run("--release", source);
-    let error = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && error.contains("`std/uuid.Uuid` cannot be used as a map key"), "{error}");
-    assert!(error.contains("`&str`, such as a number that says which `Uuid` it is"), "{error}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "2 Ada false\n", "{}", String::from_utf8_lossy(&out.stderr));
 }

@@ -172,7 +172,7 @@ fn main() {
     let n: int = |x: int| x
     print(n)
 }
-//> expected `i64`, found a closure
+//> expected `int`, found a closure
 
 === other_parameters
 fn main() {
@@ -180,7 +180,7 @@ fn main() {
     print(f(1))
 }
 //> this closure has 2 parameters, but it gets 1
-//> it has to fit `fn(i64) -> i64`
+//> it has to fit `fn(int) -> int`
 
 === other_result
 fn main() {
@@ -188,7 +188,7 @@ fn main() {
     let f: fn(int) -> int = |x| word.len() > 0
     print(f(1))
 }
-//> type mismatch: expected `i64`, found `bool`
+//> type mismatch: expected `int`, found `bool`
 
 === moved_in_a_loop
 fn main() {
@@ -217,7 +217,7 @@ fn main() {
     print(all.len())
 }
 //> this closure has 2 parameters, but it gets 1
-//> it has to fit `fn(i64) -> i64`
+//> it has to fit `fn(int) -> int`
 
 === stores_what_it_owns
 struct Holder { text: &str }
@@ -284,7 +284,7 @@ fn main() {
     let f = |x: &str| x.len() > least.len()
     print([1, 2].filter(f))
 }
-//> type mismatch: expected `&str`, found `i64`
+//> type mismatch: expected `&str`, found `int`
 
 === a_kept_closure_that_can_fail
 fn main() {
