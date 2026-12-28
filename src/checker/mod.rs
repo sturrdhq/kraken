@@ -89,17 +89,13 @@ pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>)
 
 /// Leaves out the mistakes that mention a type that couldn't be worked out. Its cause is in the list
 /// too, and says more. Also leaves out the same mistake at the same place, because some types are worked
-/// out twice. If a function stores a pointer where it can't, what its caller would do wrong because of that isn't
-/// a mistake of its own. Never leaves the list empty.
+/// out twice. Never leaves the list empty.
 pub fn drop_consequences(diagnostics: &mut Vec<Diagnostic>) {
     let mut seen = HashSet::new();
     diagnostics.retain(|d| seen.insert((d.span, d.message.clone())));
     let is_cause = |d: &Diagnostic| !d.mentions(REPORTED);
     if diagnostics.iter().any(is_cause) {
         diagnostics.retain(is_cause);
-    }
-    if diagnostics.iter().any(|d| d.code == Some("self-borrow")) {
-        diagnostics.retain(|d| d.labels.iter().all(|label| label.message != borrows::COULD_HAVE_KEPT));
     }
 }
 
