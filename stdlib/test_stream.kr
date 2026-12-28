@@ -165,21 +165,21 @@ fn news_until_the_server_stops(port: u16, ended: &mut Receiver[str]) fails str {
     print("it ended with", ended.recv_timeout(5000) else { fail str("it goes on") })
 }
 
-fn visit_all(port: u16, app: &App, ended: Receiver[str], crashes: bool) fails str {
-    if crashes {
+/// `ended` says how each stream has ended. It is `none` for the program that only has the wrong page.
+fn visit_all(port: u16, app: &App, ended: Receiver[str]?) fails str {
+    let mut ended = ended else {
         try a_wrong_page_gets_500(port)
         try net.stop()
         return
     }
-    let mut ended = ended
     try it_ends_with_the_connection(port)
     try a_head_gets_only_the_start(port, app)
     try news_until_one_leaves(port, &mut ended)
     try news_until_the_server_stops(port, &mut ended)
 }
 
-fn visit(port: u16, app: App, ended: Receiver[str], crashes: bool) {
-    visit_all(port, &app, ended, crashes) else err {
+fn visit(port: u16, app: App, ended: Receiver[str]?) {
+    visit_all(port, &app, ended) else err {
         print("failed:", err)
         net.stop() else _ { return }
         return
@@ -214,7 +214,8 @@ fn main() fails str {
 
     let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
     let port = listener.port()
-    sync.spawn(|| visit(port, mine, ends.receiver, crashes))
+    let ended: Receiver[str]? = if crashes { none } else { ends.receiver }
+    sync.spawn3(visit, port, mine, ended)
     try server.listen_on(listener)
     print("the server has ended")
 }
