@@ -3723,6 +3723,64 @@ fn a_loop_over_a_type_with_next_from_a_trait_says_what_to_do() {
     assert_eq!((notes, help), (vec!["custom iterators need `fn next(&mut self) -> T?`".to_string()], None));
 }
 
+/// A generic function that nobody calls is checked by itself, and a mistake that is about its `T` is left out there. A mistake
+/// that is one for every type still has to be said, also where a better message takes the place of the first one.
+#[test]
+fn mistakes_with_pointers_are_said_before_a_generic_function_is_called() {
+    let around = "struct Box[T] { value: T }
+struct Held[T] { place: &mut T }
+fn give[T](v: T) -> T { return v }
+fn change[T](r: &mut T from v, v: T) { *r = v }
+fn main() { print(1) }";
+    let errors = |function: &str| project_in(&format!("--- main.kr\n{around}\n{function}\n")).check().2;
+    assert_eq!(errors("").len(), 0);
+    let wrong = r#"
+    (v: T) -> T { return &mut v }
+    (v: T) -> T { return give[T](&mut v) }
+    (v: &T) -> T { return &mut *v }
+    (v: T) { let u: T = &mut v; give(u) }
+    (v: T) { let mut u: T = &mut v; give(u) }
+    (v: &[T]) -> T { return &mut v[0] }
+    (v: Box[T]) -> T { return &mut v.value }
+    (v: &Box[T]) -> Box[T] { return &mut *v }
+    (v: [T]) { let u: [T] = &mut v; print(u.len()) }
+    (v: T) -> Box[T] { return Box[T](value: &mut v) }
+    (xs: [T], v: T) { for x in xs { x = v } }
+    (xs: &[T], v: T) { for x in xs { x = v } }
+    (xs: &mut [T], v: T) { for x in xs { x = v } }
+    (xs: &mut [T], v: T) { for i, x in xs { x = v } }
+    (m: &mut [str: T], v: T) { for k, x in m { x = v } }
+    (o: T?, v: T) { if let x = o { x = v } }
+    (o: &mut T?, v: T) { o = v }
+    (o: &mut (T?), v: T) { o = v }
+    (o: &mut (T?)) { o = none }
+    (r: &mut T, v: T) { r = v }
+    (r: &mut T, v: &T) { r = v }
+    (r: &mut T, v: &mut T) { r = v }
+    (r: &T, v: T) { r = v }
+    (b: &mut Box[T], v: T) { b = Box[T](value: v) }
+    (b: &Box[T], v: T) { b.value = v }
+    (h: &Held[T], v: T) { h.place = v }
+    (r: &mut T, v: T) { let q = r; q = v }
+    (r: &mut [T]) { r = [] }
+    (v: T, w: T) { change[T](&mut v, w) }
+    (v: T) { v = v }
+    (xs: [T]) { for i, x in xs { i = 5; print(i) } }
+    (a: int, xs: [T]) { a = 5; print(xs.len()) }
+    (a: &mut int, xs: [T]) { a = 5; print(xs.len()) }
+    (a: &mut float, xs: [T]) { a += 5.0; print(xs.len()) }
+    (n: int, xs: [T]) -> int { return &mut n }
+    (n: int, xs: [T]) { let m: int = &mut n; print(m) }
+    (v: T) -> &T { return &v }
+    (v: T) -> &mut T { return &mut v }"#;
+    for function in wrong.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let method = format!("struct Own[T] {{\n    own: T\n    fn f(&self, {}\n}}", &function[1..]);
+        for function in [format!("fn f[T]{function}"), method] {
+            assert!(!errors(&function).is_empty(), "accepted: {function}");
+        }
+    }
+}
+
 /// Every suggestion in a message is real code: this makes the change that the help shows, and compiles the program. Where the
 /// help says it in words, the file has the program that somebody would write then, with all code from the help in it.
 #[test]
