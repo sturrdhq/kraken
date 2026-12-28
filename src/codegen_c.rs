@@ -17923,7 +17923,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
 
     #[test]
     fn errors_out_of_closures_run() {
-        run_programs(include_str!("../tests/programs/closure_errors_run.txt"), 15);
+        run_programs(include_str!("../tests/programs/closure_errors_run.txt"), 17);
     }
 
     #[test]

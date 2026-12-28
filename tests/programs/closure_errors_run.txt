@@ -686,3 +686,46 @@ fn main() {
 }
 //> one from
 //> 4
+
+=== the_built_text_comes_first
+fn main() {
+    let check = |n: int| {
+        if n == 2 { fail f"two: {n}" }
+        if n == 1 { fail "one" }
+        return n
+    }
+    for n in 1..4 {
+        let got = check(n) else why {
+            print(f"no: {why}")
+            continue
+        }
+        print(f"{got}")
+    }
+}
+//> no: one
+//> no: two: 2
+//> 3
+
+=== a_closure_in_a_closure
+fn main() {
+    let outer = |n: int| {
+        let inner = |m: int| {
+            if m == 1 { fail "inner one" }
+            if m == 2 { fail f"inner {m}" }
+            return m
+        }
+        if n == 9 { fail "outer nine" }
+        return try inner(n)
+    }
+    for n in [1, 2, 3, 9] {
+        let got = outer(n) else why {
+            print(why)
+            continue
+        }
+        print(got)
+    }
+}
+//> inner one
+//> inner 2
+//> 3
+//> outer nine
