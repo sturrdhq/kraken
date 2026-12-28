@@ -5241,15 +5241,21 @@ def small_answers_wait(program):
 def requests_wait(program):
     """Parts of requests count too. 22 of 40 large ones have room, and a normal request in two parts always has. If the server
     is slow because others keep the computer busy, some of the 22 can be done before it reads the last ones, and then there
-    is room for more. So one good round of three is enough."""
-    for _ in range(3):
-        problem, is_wrong_number = requests_wait_once(program)
-        if not is_wrong_number:
-            break
-    return problem
+    is room for more. So one good round of three is enough. If all three took too long, the number isn't known."""
+    wrong = None
+    for count in range(1, 4):
+        problem, is_sure = requests_wait_once(program)
+        if is_sure:
+            return problem
+        print(f"[NOTE] requests_wait, round {count} of 3 doesn't count: {problem or 'it took too long'}", flush=True)
+        wrong = wrong or problem
+    if not wrong:
+        print("[NOTE] requests_wait: NOT CHECKED how many have room, all rounds took too long", flush=True)
+    return wrong
 
 
 def requests_wait_once(program):
+    """Returns what is wrong, and whether that is sure."""
     problem = None
     server = RunningServer(program, waiting=20_000_000)
     start = time.monotonic()
@@ -5265,11 +5271,12 @@ def requests_wait_once(program):
         visitor.sendall(b"TP/1.0\r\n\r\n")
         if not receive_all(visitor).endswith(b"GET b  127.0.0.1 0\n"):
             problem = "a wrong answer to a request in two parts while too many others wait"
-    is_soon = time.monotonic() - start < 1.9
     # The others must not get their room back before these 18 have been refused.
     until = time.monotonic() + 1
     while len(select.select(visitors, [], [], 0)[0]) < 18 and time.monotonic() < until:
         time.sleep(0.01)
+    # After 2 seconds, the server can take the room of those who were silent.
+    is_soon = time.monotonic() - start < 1.9
     codes = collections.Counter()
     for visitor in visitors:
         try:
@@ -5279,11 +5286,12 @@ def requests_wait_once(program):
         codes[receive_until_closed(visitor)[9:12]] += 1
         visitor.close()
     # A 503 can get lost if the server closes the connection while this program still sends.
-    is_wrong_number = is_soon and codes[b"200"] != 22 or not codes[b"503"]
-    stopped = server.stop()
-    if is_wrong_number and not stopped and not problem:
-        return f"40 large requests that waited got {dict(codes)} instead of 22 with 200", True
-    return stopped or problem, False
+    problem = server.stop() or problem
+    if problem:
+        return problem, True
+    if is_soon and codes[b"200"] != 22 or not codes[b"503"]:
+        return f"40 large requests that waited got {dict(codes)} instead of 22 with 200", False
+    return None, is_soon
 
 
 def trickled_requests(program):
