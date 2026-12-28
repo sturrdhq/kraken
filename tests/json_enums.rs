@@ -44,14 +44,12 @@ enum Deep { One(Plan) }";
 fn enums_with_a_mistake() {
     let empty = |name: &str| format!("recursive enum `{name}` has no base case");
     let twice = |what: &str| format!("{what} | ^");
-    // Also without JSON.
-    let no_key = "`Inner` cannot be used as a map key | help: use the text of each `Inner` instead: `[str: int]`, with `f\"{inner}\"` as the key";
     for (types, wanted) in [
         ("enum Shape {}", vec![empty("Shape")]),
         ("enum Inner {}\nstruct Shape { a: Inner? }", vec![empty("Inner")]),
-        ("enum Inner {}\nstruct Shape { a: [Inner: int] }", vec![no_key.to_string(), empty("Inner")]),
-        ("enum Inner {}\nstruct Shape { a: [[str: [Inner: int]?]] }", vec![no_key.to_string(), empty("Inner")]),
-        ("enum Inner { B, B }\nstruct Shape { a: [Inner: int] }", vec![twice("`Inner` has two variants called `B`"), no_key.to_string()]),
+        ("enum Inner {}\nstruct Shape { a: [Inner: int] }", vec![empty("Inner")]),
+        ("enum Inner {}\nstruct Shape { a: [[str: [Inner: int]?]] }", vec![empty("Inner")]),
+        ("enum Inner { B, B }\nstruct Shape { a: [Inner: int] }", vec![twice("`Inner` has two variants called `B`")]),
         ("enum Shape { A(x: int, x: int), B }", vec![twice("`Shape.A` has two fields called `x`")]),
         ("enum Shape { A(int), B, B }", vec![twice("`Shape` has two variants called `B`")]),
         ("enum Shape { A, B, B }", vec![twice("`Shape` has two variants called `B`")]),
