@@ -2,7 +2,7 @@ import { Connection } from "http"
 import "std/net"
 import { WakeReason } from "std/net"
 import "std/sync"
-import { Sender } from "std/sync"
+import { Sender, Shared } from "std/sync"
 
 /// Both ends of a new connection. Only one of them is a `Connection`.
 struct Ends {
@@ -76,17 +76,38 @@ fn read_all(other: &mut net.TcpStream, size: usize) -> [u8] fails str {
     return data
 }
 
+/// These run in tasks of their own, each with its own handle.
+fn read_two(conn: &Connection) -> [str] {
+    let mut conn = conn.clone_handle()
+    let mut words: [str] = []
+    while words.len() < 2 && conn.wait(5000) == WakeReason.Ready { words.push(next_of(&mut conn)) }
+    return words
+}
+
+fn wait_and_read(conn: &Connection, timeout_ms: int) -> str {
+    let mut conn = conn.clone_handle()
+    return f"{conn.wait(timeout_ms)} {next_of(&mut conn)}"
+}
+
+/// So much that it can't end before the other side reads.
+fn write_much(conn: &Connection, timeout_ms: int) -> bool {
+    let mut conn = conn.clone_handle()
+    let mut text: [u8] = []
+    for _ in 0..200 { text.extend(&[120u8; 100000]) }
+    conn.write_all(&text, timeout_ms) else _ { return false }
+    return true
+}
+
+fn write_with_a_clone(conn: Shared[Connection]) {
+    let mut own = conn.get().clone_handle()
+    let _ = can_write(&mut own, "x")
+}
+
 fn one_reads_while_another_writes() fails str {
     let mut ends = try connect()
     let mut writer = ends.conn.clone_handle()
-    let mut reader = ends.conn
-    let reading = sync.spawn(|| {
-        let mut words: [str] = []
-        while words.len() < 2 && reader.wait(5000) == WakeReason.Ready {
-            words.push(next_of(&mut reader))
-        }
-        return words
-    })
+    let reader = ends.conn
+    let reading = sync.spawn(|| read_two(&reader))
     try writer.write_str("from here", 5000)
     print(next(&mut ends.other))
     try ends.other.write_str("one", 5000)
@@ -141,7 +162,7 @@ fn a_limit_of_nothing_is_no_wait() fails str {
     let woken = sync.channel[Woken](1)
     let writer = ends.conn.clone_handle()
     try ends.conn.park_with(0, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
-    let mut silent = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+    let silent = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
     try writer.park_writing_with(
         0,
         Who(name: str("writer"), to: woken.sender.clone_handle()),
@@ -263,12 +284,12 @@ fn one_can_end_it_for_all() fails str {
         Who(name: str("writer"), to: woken.sender.clone_handle()),
         report,
     )
-    let mut limited = ends.conn.clone_handle()
-    let waiting = sync.spawn(|| f"{limited.wait(5000)} {next_of(&mut limited)}")
-    let mut endless = ends.conn.clone_handle()
-    let without_limit = sync.spawn(|| f"{endless.wait(-1)} {next_of(&mut endless)}")
-    let mut writes = ends.conn.clone_handle()
-    let writing = sync.spawn(|| can_write(&mut writes, "more"))
+    let first = ends.conn.clone_handle()
+    let second = ends.conn.clone_handle()
+    let third = ends.conn.clone_handle()
+    let waiting = sync.spawn(|| wait_and_read(&first, 5000))
+    let without_limit = sync.spawn(|| wait_and_read(&second, -1))
+    let writing = sync.spawn(|| write_much(&third, -1))
     sync.sleep_ms(50)
     ending.shutdown()
     print(waiting.wait(), "|", without_limit.wait(), "|", writing.wait())
@@ -315,14 +336,9 @@ fn texts_never_get_mixed() fails str {
 /// Half of a text may be out. So nothing more can follow, also not from another handle.
 fn after_a_failed_write_nothing_follows() fails str {
     let mut ends = try connect()
-    let mut second = ends.conn.clone_handle()
     let mut third = ends.conn.clone_handle()
-    let writing = sync.spawn(|| {
-        let mut text: [u8] = []
-        for _ in 0..200 { text.extend(&[120u8; 100000]) }
-        second.write_all(&text, 300) else _ { return false }
-        return true
-    })
+    let second = ends.conn.clone_handle()
+    let writing = sync.spawn(|| write_much(&second, 300))
     sync.sleep_ms(100)
     print(can_write_some(&mut third, "in between"), writing.wait())
     let mut data: [u8] = []
@@ -346,18 +362,14 @@ fn handles_can_be_made_at_once() fails str {
     for _ in 0..20 {
         let mut ends = try connect()
         let shared = sync.shared(ends.conn)
-        let mut tasks: [sync.Task[void]] = []
-        for _ in 0..8 {
-            let own = shared.clone_handle()
-            tasks.push(sync.spawn(|| {
-                let mut conn = own.get().clone_handle()
-                conn.write_str("x", 5000) else _ { return }
-            }))
-        }
-        sync.wait_each(tasks)
+        for _ in 0..8 { sync.spawn1(write_with_a_clone, shared.clone_handle()) }
+        // This one stays until all have written.
+        let last = shared
         let got = try read_all(&mut ends.other, 8)
         if got.len() != 8 { print("lost some", got.len()) }
-        if !is_silent(&ends.other) { print("closed too early") }
+        if !is_silent(&ends.other) || last.get().peer_ip() != "127.0.0.1" {
+            print("closed too early")
+        }
     }
     print("all there")
 }
