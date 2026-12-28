@@ -195,6 +195,21 @@ pub fn freed_while_it_runs<'m>(module: &'m IrModule, registry: &TypeRegistry) ->
     called.filter(|f| !only_computes(module, registry, f)).map(|f| &f.name[..]).collect()
 }
 
+/// The functions that can have a `&` to a value of C: those that C calls with one, and everything that they can reach. C only
+/// gives a `&` this way, because what a `*T` points to has to be copied first. `None` if these can be all.
+pub fn gets_from_c(module: &IrModule, registry: &TypeRegistry) -> Option<HashSet<String>> {
+    let is_given = |ty: &Type| match ty {
+        Type::Optional(inner) => matches!(**inner, Type::Ref { .. }),
+        ty => matches!(ty, Type::Ref { .. }) && ty.as_closure().is_none(),
+    };
+    let mut found = HashSet::new();
+    for f in module.functions.iter().filter(|f| f.is_called_by_c() && f.params.iter().any(|(_, _, ty)| is_given(ty))) {
+        found.insert(f.name.clone());
+        found.extend(reached(module, registry, f)?);
+    }
+    Some(found)
+}
+
 /// Modules of the library that only compute, also where their functions are written in C.
 const ONLY_COMPUTE: [&str; 2] = ["collections", "json"];
 
