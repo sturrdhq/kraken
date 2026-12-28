@@ -1370,10 +1370,12 @@ static void has_lock_often(void* args) {
     atomic_fetch_sub(&crowd_here, 1);
 }
 
-/* If the only worker is busy for long, the watcher starts another one. Returns whether it could do that. */
+/* If the only worker is busy for long, the watcher starts another one. Returns whether it could do that. If somebody
+ * has just asked it to look, it would still do so once, and then help again. So that is taken back too. */
 static bool crowd_no_help(void) {
     kr_tasks_lock();
     bool helps = atomic_exchange(&kr_tasks.look_helps, false);
+    atomic_store(&kr_tasks.looks, false);
     kr_sys_unlock(&kr_tasks.lock);
     return helps;
 }
@@ -2424,10 +2426,20 @@ static void holds_a_worker(void* args) {
     while (!atomic_load(&taken_go)) {}
 }
 
-/* So many workers do nothing until `taken_go`. If the list is nearly empty, a worker takes one at a time. When the
- * watcher sees that they are stuck, others can come. So a test must not need a full list. */
+/* So many workers may be awake, also while tasks run. Those read `processors`, so that stays as it is. But whenever the
+ * watcher looks, it computes `allowed` from that again. So first it must not look any more. */
+static void crowd_allows(size_t n) {
+    (void)crowd_no_help();
+    kr_tasks_lock();
+    atomic_store(&kr_tasks.allowed, n);
+    kr_sys_unlock(&kr_tasks.lock);
+}
+
+/* So many workers do nothing until `taken_go`. If the list is nearly empty, a worker takes one at a time. The watcher
+ * does not help them. */
 static void hold_workers(int n) {
     crowd_workers((size_t)n);
+    (void)crowd_no_help(); /* not earlier, because `kr_tasks_allow` lets it help again */
     atomic_store(&taken_go, false);
     atomic_store(&taken_ready, 0);
     for (int i = 0; i < n; i++) kr_spawn(holds_a_worker, NULL, 0);
@@ -2501,11 +2513,17 @@ static void counts_as_taken(void* args) {
     atomic_fetch_add(&taken_all, 1);
 }
 
+static atomic_bool taken_waited; /* the others did not all begin while there was always a new one */
+
 /* Before it ends, it starts the next one. */
 static void goes_on_beside_taken(void* args) {
     int64_t from;
     memcpy(&from, args, sizeof(from));
-    if (atomic_load(&taken_all) == 200 || kr_time_timer_ns() - from > 10000000000) return;
+    if (atomic_load(&taken_all) == 200) return;
+    if (kr_time_timer_ns() - from > 10000000000) {
+        atomic_store(&taken_waited, true);
+        return;
+    }
     kr_spawn(goes_on_beside_taken, &from, sizeof(from));
 }
 
@@ -2523,6 +2541,7 @@ static void looks_for_taken(void* args) {
 static void crowd_taken_have_a_turn(void) {
     bool helps = crowd_no_help();
     atomic_store(&taken_all, 0);
+    atomic_store(&taken_waited, false);
     hold_workers(1);
     for (int i = 0; i < 200; i++) {
         kr_spawn(counts_as_taken, NULL, 0);
@@ -2531,7 +2550,8 @@ static void crowd_taken_have_a_turn(void) {
     }
     atomic_store(&taken_go, true);
     CHECK(kr_tasks_wait(60000), "all of them end");
-    CHECK(atomic_load(&taken_all) == 200, "and all have begun");
+    CHECK(atomic_load(&taken_all) == 200, "each of them runs once");
+    CHECK(!atomic_load(&taken_waited), "those that were taken begin, although there is always a new one");
     /* After a small one, the worker takes the last two. If the system stops it just then, it only takes one. */
     atomic_store(&taken_seen, false);
     for (int round = 0; round < 1000 && !atomic_load(&taken_seen); round++) {
@@ -2547,7 +2567,7 @@ static void crowd_taken_have_a_turn(void) {
     atomic_store(&kr_tasks.look_helps, helps);
 }
 
-enum { WOKEN_PAIRS = 32, WOKEN_WORKERS = 4, WOKEN_ROUNDS = 10 };
+enum { WOKEN_PAIRS = 32, WOKEN_WORKERS = 4, WOKEN_SEEN = 10, WOKEN_ROUNDS = 1000 };
 static atomic_int woken_state;   /* 1: the large one runs, 2: all pairs are awake, 3: the large one has looked */
 static atomic_bool woken_waited; /* the one behind it did not begin while it ran */
 static atomic_int woken_rounds;  /* so often, one was behind it when all pairs were awake */
@@ -2567,7 +2587,10 @@ static void is_large_beside_woken(void* args) {
 
 /* One worker has a large task, and has taken a small one that comes after it. All the others always have woken tasks,
  * so none of them searches, and there are no other new ones. The small one begins all the same, and long before the
- * large one ends. The others only come when all pairs are awake, or they would search first. */
+ * large one ends. The others only come when all pairs are awake, or they would search first.
+ *
+ * On a busy computer, the first small one can take so long that the worker only takes one after it, or another worker
+ * is still awake. So this goes on until the case has come up a few times. */
 static void crowd_taken_beside_woken(void) {
     static KrChannel* c[WOKEN_PAIRS][2];
     bool helps = crowd_no_help();
@@ -2575,6 +2598,7 @@ static void crowd_taken_beside_woken(void) {
     atomic_store(&woken_waited, false);
     atomic_store(&woken_rounds, 0);
     for (int round = 0; round < WOKEN_ROUNDS; round++) {
+        if (atomic_load(&woken_rounds) == WOKEN_SEEN || atomic_load(&woken_waited)) break;
         atomic_store(&hogs_stop, false);
         atomic_store(&taken_all, 0);
         atomic_store(&woken_state, 0);
@@ -2589,7 +2613,7 @@ static void crowd_taken_beside_woken(void) {
         }
         while (atomic_load(&begun_now) < before + 2 * WOKEN_PAIRS) kr_time_sleep_ms(0);
         /* Only one worker may be awake now. The others sleep when they find nothing. */
-        atomic_store(&kr_tasks.allowed, 1);
+        crowd_allows(1);
         atomic_store(&taken_go, false);
         atomic_store(&taken_ready, 0);
         kr_spawn(holds_a_worker, NULL, 0);
@@ -2603,7 +2627,7 @@ static void crowd_taken_beside_woken(void) {
         for (int i = 0; i < WOKEN_PAIRS; i++) (void)kr_channel_send(c[i][0], &first, -1);
         atomic_store(&woken_state, 2);
         while (atomic_load(&woken_state) == 2) {}
-        atomic_store(&kr_tasks.allowed, WOKEN_WORKERS);
+        crowd_allows(WOKEN_WORKERS);
         kr_tasks_look(); /* whoever finds a task wakes the next one */
         CHECK(kr_tasks_wait(60000), "all of them end");
         for (int i = 0; i < WOKEN_PAIRS; i++) {

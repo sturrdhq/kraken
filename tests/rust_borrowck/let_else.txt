@@ -183,7 +183,7 @@ fn some(x: int) -> int? {
 fn main() {
     let x = some(1) else { 2 }          //? E0308
     print(x)
-    let y = some(1) else { print("no") }                //! E0308 this block has to give a value of type `i64`, or leave
+    let y = some(1) else { print("no") }                //! E0308 this block has to give a value of type `int`, or leave
     let y = some(1) else { print("no"); return }        //+
     print(y)
 }

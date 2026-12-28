@@ -76,8 +76,9 @@ use crate::manifest::Manifest;
 use crate::span::{Diagnostic, SourceFile};
 
 /// A sum of thousands of parts is as deep as it is long, and the compiler goes that deep. This much is only
-/// set aside, and not used until something needs it.
-const STACK_SIZE: usize = 64 * 1024 * 1024;
+/// set aside, and not used until something needs it. The longest sum that is allowed (3,500 parts) needs about 20 MB.
+/// Without optimization, as in our tests, each step needs about four times as much.
+const STACK_SIZE: usize = if cfg!(debug_assertions) { 256 } else { 64 } * 1024 * 1024;
 
 fn main() {
     // It keeps the usual name, which is in the message when the compiler itself crashes.

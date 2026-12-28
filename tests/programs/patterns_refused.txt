@@ -52,7 +52,7 @@ fn f(e: E) {
 }
 
 fn main() {}
-//> `n` is `i64` before the `|` and `str` here
+//> `n` is `int` before the `|` and `str` here
 === a_number_twice
 fn main() {
     when 1 {
@@ -122,7 +122,7 @@ fn main() {
         _ {}
     }
 }
-//> pattern type `&str` does not match `when` scrutinee `i64`
+//> pattern type `&str` does not match `when` scrutinee `int`
 === used_after_it_moved
 struct Log {
     name: str
@@ -388,7 +388,7 @@ fn main() {
         _ {}
     }
 }
-//> pattern type `i64` does not match `when` scrutinee `str?`
+//> pattern type `int` does not match `when` scrutinee `str?`
 === a text and none are not every text
 fn main() {
     let s: str? = str("a")
@@ -454,7 +454,7 @@ fn main() {
         _ {}
     }
 }
-//> `LEFT` is of the type `i32`, but this `when` is about `i64`
+//> `LEFT` is of the type `i32`, but this `when` is about `int`
 === a_list_as_an_arm
 const BOTH: [int; 2] = [1, 2]
 
@@ -464,7 +464,7 @@ fn main() {
         _ {}
     }
 }
-//> `BOTH` is of the type `[i64; 2]`, but this `when` is about `i64`
+//> `BOTH` is of the type `[int; 2]`, but this `when` is about `int`
 === two_constants_with_one_value
 const LEFT: int = 1
 const FIRST: int = 1
@@ -506,7 +506,7 @@ fn main() {
         _ {}
     }
 }
-//> variant pattern `LEFT` cannot match non-enum type `i64`
+//> variant pattern `LEFT` cannot match non-enum type `int`
 === only_constants
 const YES: bool = true
 const ALSO: bool = true

@@ -945,8 +945,10 @@ fn compile_sharded_once(
 
     // Final link step: invoke clang once over all cached/compiled `.o` files.
     let mut link = clang();
-    let pieces: Vec<Pieces> =
-        shard_obj_paths.iter().zip(&shard_sources).filter_map(|(object, (_, c))| cached_pieces(object, c)).collect();
+    // If one of them can't be read, there is no list at all, because it would look complete.
+    let pieces: Option<Vec<Pieces>> =
+        shard_obj_paths.iter().zip(&shard_sources).map(|(object, (_, c))| cached_pieces(object, c)).collect();
+    let pieces = pieces.unwrap_or_default();
     let known = Known { callers: &sharded.callers, sources };
     let table = env::temp_dir().join(format!("kraken_calls_{}_{}", std::process::id(), BUILD_SEQ.fetch_add(1, Ordering::Relaxed)));
     let calls = Table::new(&pieces, known).link(&table, &mut link);
@@ -1089,10 +1091,13 @@ typedef unsigned __int128 kr_u128;
 #define KR_NEVER __builtin_unreachable()
 /* Behind an `if`, so that it stays a branch and becomes no conditional move. */
 #define KR_KEEP_BRANCH __asm__ volatile("")
+/* After a call, so that it doesn't become a jump. */
+#define KR_COMES_BACK __asm__ volatile("")
 #else
 #define KR_ALWAYS(c) ((void)0)
 #define KR_NEVER kr_fatal("unreachable")
 #define KR_KEEP_BRANCH ((void)0)
+#define KR_COMES_BACK ((void)0)
 #endif
 /* Fills `count` slots of a `Deque` that are empty with junk, so that reading one by mistake shows. Only without `-O`, or
  * with `-DKR_JUNK_IN_SLOTS` for tests. */
@@ -1460,16 +1465,18 @@ KR_UNUSED KR_INLINE bool kr_strview_eq(KrStrView a, KrStrView b) {
     if (KR_FIXED(a.len)) return a.len == b.len && kr_same_fixed(a.ptr, b.ptr, a.len);
     return kr_strview_same(a, b);
 }
-KR_UNUSED static inline int kr_strview_cmp(KrStrView a, KrStrView b) {
+#define KR_LABEL_OF(prefix, name) #prefix name
+#define KR_LABEL(prefix, name) KR_LABEL_OF(prefix, name)
+extern int kr_memcmp(const void* a, const void* b, size_t n) __asm__(KR_LABEL(__USER_LABEL_PREFIX__, "memcmp")) __attribute__((__pure__, __nothrow__));
+KR_UNUSED static inline int64_t kr_strview_cmp(KrStrView a, KrStrView b) {
     size_t m = a.len < b.len ? a.len : b.len;
-    int r = (m > 0 && a.ptr != b.ptr) ? memcmp(a.ptr, b.ptr, m) : 0;
-    if (r != 0) return r;
-    return (a.len > b.len) - (a.len < b.len);
+    int64_t r = kr_memcmp(a.ptr, b.ptr, m);
+    return r != 0 ? r : (int64_t)a.len - (int64_t)b.len;
 }
 KR_UNUSED static inline bool kr_str_eq(KrStr a, KrStr b) {
     return kr_strview_eq(kr_str_as_view(&a), kr_str_as_view(&b));
 }
-KR_UNUSED static inline int kr_str_cmp(KrStr a, KrStr b) {
+KR_UNUSED static inline int64_t kr_str_cmp(KrStr a, KrStr b) {
     return kr_strview_cmp(kr_str_as_view(&a), kr_str_as_view(&b));
 }
 KR_UNUSED static inline bool kr_is_utf8_boundary(const uint8_t* ptr, size_t len, size_t idx) {

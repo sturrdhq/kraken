@@ -110,7 +110,7 @@ fn f(b: &[u8], name: &str) {
 fn f(b: &[u8], name: &str) {
     print([1, 2].starts_with("a"))
 }
-//> `[i64]` has no method `starts_with`
+//> `[int]` has no method `starts_with`
 === a when without the rest
 fn f(b: &[u8], name: &str) {
     print(
@@ -150,7 +150,7 @@ fn f(b: &[u8], name: &str) {
         },
     )
 }
-//> pattern type `&str` does not match `when` scrutinee `[i64]`
+//> pattern type `&str` does not match `when` scrutinee `[int]`
 === a part that is still used
 fn f(b: &[u8], name: &str) {
     let mut own = b.copy()
@@ -208,7 +208,7 @@ fn f(b: &[u8]) {
 fn f(b: &[u8], other: &[int]) {
     print(b.index_of(other))
 }
-//> type mismatch: expected `&[u8]`, found `&[i64]`
+//> type mismatch: expected `&[u8]`, found `&[int]`
 === formatted text as bytes
 fn f(out: &mut [u8], n: int) {
     out.extend(f"{n}\r\n")

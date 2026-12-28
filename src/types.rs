@@ -410,12 +410,9 @@ impl Type {
         }
     }
 
-    /// Valid hashable/equatable map key types in Kraken v0.1.
-    pub fn is_valid_map_key(&self) -> bool {
-        matches!(
-            self,
-            Self::Int(_) | Self::Bool | Self::Char | Self::Str | Self::StrView | Self::Unknown | Self::Error
-        )
+    /// True for a key that is made of others: a map gets a pointer to it, to look for it. See `TypeRegistry::no_key`.
+    pub fn is_made_of_keys(&self) -> bool {
+        matches!(self, Self::Struct(_) | Self::Enum(_) | Self::Optional(_) | Self::Array(..))
     }
 
     /// The type of a function value, also if it is behind a pointer.
@@ -1501,6 +1498,45 @@ pub fn is_const_type(ty: &Type) -> bool {
         Type::Array(elem, _) => is_const_type(elem),
         _ => false,
     }
+}
+
+/// Why a type can't be the key of a map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoKey {
+    /// The type that can't, which is the key itself or the type of a field somewhere in it.
+    pub ty: Type,
+    pub why: WhyNoKey,
+    /// The way from the key to that field.
+    pub fields: Vec<FieldOnTheWay>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldOnTheWay {
+    /// The name of the field, or of the variant that it is in.
+    pub name: String,
+    pub is_in_variant: bool,
+    pub ty: Type,
+    pub at: Span,
+}
+
+impl NoKey {
+    fn in_field(mut self, name: &str, is_in_variant: bool, ty: &Type, at: Span) -> Self {
+        self.fields.insert(0, FieldOnTheWay { name: name.to_string(), is_in_variant, ty: ty.clone(), at });
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhyNoKey {
+    /// No value of this kind of type can be a key, such as a `float` or a list.
+    Kind,
+    ContainsItself,
+    /// A map can't know which fields its `equals` looks at.
+    OwnEquals,
+    /// A union of C, or a struct of C that has more fields than it says.
+    UnknownParts,
+    /// A type parameter, and its limit doesn't say that it can be a key.
+    Limit,
 }
 
 /// Holds all resolved top-level declarations for type, ownership, and lifetime queries.
@@ -3349,6 +3385,58 @@ impl TypeRegistry {
         }
     }
 
+    /// What keeps `ty` from being the key of a map, or `None` if it can be one. A struct or enum can if all of its fields
+    /// can. This looks at the fields, so all types have to be known.
+    pub fn no_key(&self, ty: &Type) -> Option<NoKey> {
+        self.find_no_key(ty, &mut Vec::new(), &mut HashSet::new())
+    }
+
+    fn find_no_key(&self, ty: &Type, around: &mut Vec<String>, fine: &mut HashSet<String>) -> Option<NoKey> {
+        let here = |why| Some(NoKey { ty: ty.clone(), why, fields: Vec::new() });
+        match ty {
+            Type::Int(_) | Type::Bool | Type::Char | Type::Str | Type::StrView | Type::Unknown | Type::Error => None,
+            Type::Optional(inner) | Type::Array(inner, _) => self.find_no_key(inner, around, fine),
+            Type::Struct(name) | Type::Enum(name) => {
+                if self.limited.contains(name) {
+                    return here(WhyNoKey::Limit);
+                }
+                if self.stand_ins.contains(name) || fine.contains(name) {
+                    return None;
+                }
+                if around.contains(name) {
+                    return here(WhyNoKey::ContainsItself);
+                }
+                if self.has_equals(name) {
+                    return here(WhyNoKey::OwnEquals);
+                }
+                if self.has_unknown_parts(name) {
+                    return here(WhyNoKey::UnknownParts);
+                }
+                around.push(name.clone());
+                let mut found = None;
+                if let Some(def) = self.structs.get(name) {
+                    found = def.fields.iter().find_map(|(field, ty, span)| {
+                        let inside = self.find_no_key(ty, around, fine)?;
+                        Some(inside.in_field(field, false, ty, *span))
+                    });
+                } else if let Some(def) = self.enums.get(name) {
+                    found = def.variants.iter().find_map(|variant| {
+                        variant.fields.iter().find_map(|(_, ty, span)| {
+                            let inside = self.find_no_key(ty, around, fine)?;
+                            Some(inside.in_field(&variant.name, true, ty, *span))
+                        })
+                    });
+                }
+                around.pop();
+                if found.is_none() {
+                    fine.insert(name.clone());
+                }
+                found
+            }
+            _ => here(WhyNoKey::Kind),
+        }
+    }
+
     /// True if the type `name` has its own `equals`, which is what `==` uses for it.
     pub fn has_equals(&self, name: &str) -> bool {
         self.own_equals.contains(self.declared_name(name))
@@ -3491,6 +3579,11 @@ impl TypeRegistry {
     pub fn has_method_named(&self, name: &str) -> bool {
         let named = |key: &String| key.split_once('.').is_some_and(|(_, n)| n == name);
         self.functions.keys().any(named)
+    }
+
+    pub fn are_in_one_file(&self, a: Span, b: Span) -> bool {
+        let file = |at: Span| self.file_starts.partition_point(|start| *start <= at.start);
+        file(a) == file(b)
     }
 
     /// True if only the module of `owner` can use this field or method of it, and `user` is a function

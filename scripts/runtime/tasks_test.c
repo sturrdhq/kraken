@@ -1736,12 +1736,14 @@ static void workers_for(size_t processors) {
     kr_sys_unlock(&kr_tasks.lock);
 }
 
-/* The same, and the watcher helps nobody. Each `kr_tasks_allow` lets it help again. */
+/* The same, and the watcher helps nobody. Each `kr_tasks_allow` lets it help again, and it calls that
+ * itself if somebody has just asked it to look. */
 static void workers_alone(size_t processors) {
     kr_tasks_lock();
     kr_tasks.processors = processors;
     kr_tasks_allow();
     atomic_store(&kr_tasks.look_helps, false);
+    atomic_store(&kr_tasks.looks, false);
     kr_sys_unlock(&kr_tasks.lock);
 }
 

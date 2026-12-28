@@ -20,7 +20,7 @@ fn main() {
 ```
 
 ```text
-error: cannot apply `+` to `u8` and `i64`
+error: cannot apply `+` to `u8` and `int`
   = help: convert one side explicitly with `as`
 ```
 

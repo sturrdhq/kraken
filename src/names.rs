@@ -219,6 +219,60 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
     }
 }
 
+/// Calls the types in a message as the program calls them: `int` and `i64` are the same type, and so are `float` and `f64`.
+/// `file_at` gives the text of the file that a place is in, and where that file starts.
+pub fn show_types_as_written<'a>(diagnostic: &mut Diagnostic, file_at: impl Fn(usize) -> (&'a str, usize)) {
+    let mut places = vec![diagnostic.span];
+    places.extend(diagnostic.labels.iter().map(|label| label.span));
+    let sources: Vec<(&str, usize, usize)> = places
+        .iter()
+        .map(|span| {
+            let (src, start) = file_at(span.start);
+            let at = |position: usize| position.saturating_sub(start).min(src.len());
+            (src, at(span.start), at(span.end))
+        })
+        .collect();
+    let marked: Vec<&str> = sources.iter().map(|(src, from, to)| &src[*from..*to]).collect();
+    let line = |(src, from, to): &(&'_ str, usize, usize)| {
+        let start = src[..*from].rfind('\n').map_or(0, |at| at + 1);
+        start..src[*to..].find('\n').map_or(src.len(), |at| to + at)
+    };
+    let lines: Vec<&str> = sources.iter().map(|source| &source.0[line(source)]).collect();
+    let file = [sources[0].0];
+    for (name, short) in [("i64", "int"), ("f64", "float")] {
+        // The marked places say it best, then the lines that are shown, and then the file.
+        let said = [&marked[..], &lines, &file].into_iter().find_map(|texts| {
+            let has = |word: &str| texts.iter().any(|text| with_word(text, word, |_| true).is_some());
+            let (long, short) = (has(name), has(short));
+            (long != short).then_some(long)
+        });
+        if said == Some(true) {
+            continue;
+        }
+        let labels = diagnostic.labels.iter_mut().map(|label| &mut label.message);
+        let remarks = diagnostic.notes.iter_mut().chain(&mut diagnostic.help);
+        for text in std::iter::once(&mut diagnostic.message).chain(remarks).chain(labels) {
+            while let Some(at) = with_word(text, name, |at| text[..at].matches('`').count() % 2 == 1) {
+                text.replace_range(at..at + name.len(), short);
+            }
+        }
+        for (_, text) in &mut diagnostic.change {
+            while let Some(at) = with_word(text, name, |_| true) {
+                text.replace_range(at..at + name.len(), short);
+            }
+        }
+    }
+}
+
+/// Where `word` is in `text`, not as a part of a longer one, at a place that `fits`.
+fn with_word(text: &str, word: &str, fits: impl Fn(usize) -> bool) -> Option<usize> {
+    let is_part = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(word).map(|(at, _)| at).find(|at| {
+        let (before, after) = (&text[..*at], &text[at + word.len()..]);
+        !before.ends_with(is_part) && !after.starts_with(is_part) && fits(*at)
+    })
+}
+
 /// The path of a module without the libraries that lead to its own one: `util/names` for `colors/0colors/0util/names`.
 /// No name has a digit in front, so this is the only way to get `/0`.
 pub fn shown_path(path: &str) -> &str {
@@ -2021,7 +2075,7 @@ fn main() {}
             found(&project, &errors),
             [
                 "main.kr:3:8 \"there\" has nothing called `C`",
-                "main.kr:13:18 type mismatch: expected `i64`, found `&str`"
+                "main.kr:13:18 type mismatch: expected `int`, found `&str`"
             ]
         );
     }
@@ -2042,6 +2096,28 @@ fn main() {}
         let errors = project.check().2;
         assert_eq!(errors.len(), 1, "{errors:?}");
         project.render(&errors[0]).replace("/no-such-folder/", "")
+    }
+
+    /// `int` and `i64` are one type. A message says what stands at the places that it shows, or else what the file says.
+    #[test]
+    fn numbers_have_the_name_from_the_program() {
+        let first = |code: &str| shown(&format!("--- main.kr\n{code}")).lines().next().unwrap().to_string();
+        for (code, wanted) in [
+            ("fn main() { let a: int = true; print(a) }", "expected `int`, found `bool`"),
+            ("fn main() { let a: i64 = 1; let b: bool = a; print(b) }", "expected `bool`, found `i64`"),
+            // Nothing says a name.
+            ("fn main() { let a: bool = 1; print(a) }", "expected `bool`, found `int`"),
+            ("fn main() { let a: bool = 1.5; print(a) }", "expected `bool`, found `float`"),
+            // The place that is marked counts more than the rest.
+            ("fn f(a: int) { print(a) }\nfn g(a: i64) { f(a); g(true) }\nfn main() { g(1) }", "expected `i64`, found `bool`"),
+            ("fn g(a: i64) { print(a) }\nfn f(a: int) { g(a); f(true) }\nfn main() { f(1) }", "expected `int`, found `bool`"),
+            ("fn main() { let a: i32 = 1; let b: [i32] = [a]; let c: [int] = b; print(c) }", "expected `[int]`, found `[i32]`"),
+        ] {
+            assert_eq!(first(code), format!("error: type mismatch: {wanted}"), "{code}");
+        }
+        // A name with it inside stays as it is.
+        let found = first("fn as_i64() {}\nfn main() { as_i64(1) }");
+        assert_eq!(found, "error: `as_i64` takes 0 arguments, found 1");
     }
 
     #[test]

@@ -101,7 +101,7 @@ pub fn b() -> int { return 1 }
 //> main.kr:8:11 `a` is a module, not a value
 //> main.kr:9:5 `a` is a module, not a value
 //> main.kr:11:5 `a` is a module, not a value
-//> main.kr:10:17 `fn() -> i64` has no field `c`
+//> main.kr:10:17 `fn() -> int` has no field `c`
 
 === private_fields
 --- main.kr
@@ -166,7 +166,7 @@ pub struct Box[T] {
 //> main.kr:22:9 method `hide` of `auth.User` is private
 //> main.kr:23:10 method `secret_new` of `auth.User` is private
 //> main.kr:24:23 field `secret` of `auth.User` is private
-//> main.kr:25:13 cannot construct `auth.Box[i64]` here because field `inner` is private
+//> main.kr:25:13 cannot construct `auth.Box[int]` here because field `inner` is private
 
 === private_in_public
 --- main.kr
@@ -269,7 +269,7 @@ pub struct Stack[T] {
 
     pub fn new() -> Stack[T] { return Stack(items: []) }
 }
-//> lib.kr:6:18 type mismatch: expected `i64`, found `&str`
+//> lib.kr:6:18 type mismatch: expected `int`, found `&str`
 //> lib.kr:7:12 cannot find variable `b`
 //> main.kr:8:12 `lib.Stack` is generic and requires type arguments
 //> main.kr:8:24 cannot infer type parameter `T` for `Stack`
@@ -291,7 +291,7 @@ fn main() {
 //> main.kr:1:25 cannot find import `web` in this file
 //> main.kr:5:9 cannot find import `http` in this file
 //> main.kr:1:49 cannot find variable `http`
-//> main.kr:5:9 variant pattern `Ok` cannot match non-enum type `i64`
+//> main.kr:5:9 variant pattern `Ok` cannot match non-enum type `int`
 
 === types_of_modules_in_messages
 --- main.kr
@@ -317,10 +317,10 @@ pub fn make() -> Client {
 pub fn take(c: &Client, d: Client) {}
 //> main.kr:6:21 type mismatch: expected `Client`, found `net/http.Client`
 //> main.kr:7:26 type mismatch: expected `net/http.Client`, found `Client`
-//> main.kr:8:18 type mismatch: expected `net/http.Client`, found `i64`
+//> main.kr:8:18 type mismatch: expected `net/http.Client`, found `int`
 //> main.kr:9:17 `net/http.Client` has no method `nope`
 //> main.kr:10:17 `net/http.Client` has no field `zip`
-//> net/http/a.kr:4:18 type mismatch: expected `i64`, found `Client`
+//> net/http/a.kr:4:18 type mismatch: expected `int`, found `Client`
 
 === private_type_inside_a_private_struct
 --- main.kr

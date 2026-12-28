@@ -689,8 +689,8 @@ impl<'a> FnChecker<'a> {
                 self.check_value_type(kt, &mut ki, k);
             } else if !ki.ty.is_error() && !open {
                 let inf = self.finalize_inferred_type(&ki.ty, k.span);
-                if !inf.is_valid_map_key() {
-                    self.report(wrong_map_key(&inf, k.span));
+                if self.registry.no_key(&inf).is_some() {
+                    self.report(wrong_map_key(self.registry, &inf, v_ty.as_ref().and_then(|ty| value_to_show(ty, None)), k.span));
                 }
                 k_ty = Some(inf);
             }
@@ -840,7 +840,7 @@ impl<'a> FnChecker<'a> {
                         ExprInfo::error()
                     }
                     other => {
-                        self.mistake("operand-type", format!("cannot dereference non-pointer type `{other}`"), span);
+                        self.report(self.needs_pointer(expected, &other, inner, span));
                         ExprInfo::error()
                     }
                 }
@@ -1315,10 +1315,12 @@ impl<'a> FnChecker<'a> {
             false => info.write_depth.min(self.block_depth),
         };
         let depth = info.value_depth;
+        let reads = self.has_read_inside(value, None, info.place.as_ref());
         let mut holds = self.pointers_in(info);
         dedup_borrows(&mut holds);
         self.define_var(name, ty, mutable, depth, write_depth, holds);
         self.first_values.insert(name.span, value);
+        self.taken_from.insert(name.span, TakenFrom { value, reads, body: block, origin: Origin::IfLet });
 
         let (info, diverges) = self.check_block(block, expected, expect_value);
         if !diverges {
@@ -1677,6 +1679,9 @@ impl<'a> FnChecker<'a> {
                                                 bind_write_depth,
                                                 bind_borrows,
                                             );
+                                            let reads = self.has_read_inside(scrutinee, Some(&scr_info.ty), scr_info.place.as_ref());
+                                            let from = TakenFrom { value: scrutinee, reads, body: &arm.body, origin: Origin::When };
+                                            self.taken_from.insert(b.span, from);
                                         }
                                     }
                                 } else {
@@ -2026,7 +2031,11 @@ impl<'a> FnChecker<'a> {
             let mut ki = self.check_expr(key_expr, Some(k_ty));
             self.needs_value(&mut ki, key_expr);
             let given = ki.clone();
-            self.check_assignable_type(k_ty, &mut ki, span);
+            // The map only reads this key, so a `&Point` is enough to look for a `Point`. A `K` can also be an `int`.
+            let is_param = matches!(k_ty, Type::Struct(name) if self.registry.stand_ins.contains(name));
+            if is_param || !k_ty.is_made_of_keys() || !matches!(&ki.ty, Type::Ref { inner, .. } if **inner == *k_ty) {
+                self.check_assignable_type(k_ty, &mut ki, span);
+            }
             self.check_key_by_limit(k_ty, span);
             self.lookup_key_borrows(&given, Some(&ki), span)
         }
@@ -2052,7 +2061,8 @@ impl<'a> FnChecker<'a> {
             for kb in &p.key_borrows {
                 push_borrow_unique(&mut out, kb.clone());
             }
-            if ki.ty == Type::Str {
+            // The map gets a pointer to these.
+            if ki.ty == Type::Str || ki.ty.is_made_of_keys() {
                 for b in self.derive_place_borrows(p, false, true, false, span) {
                     push_borrow_unique(&mut out, b);
                 }

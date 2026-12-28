@@ -21,7 +21,7 @@ struct Empty {}
 impl Debug for Empty {}
 
 fn main() { print(1, Point(x: 1), Empty()) }
-//> main.kr:3:1 `i64` already has the trait `Debug`
+//> main.kr:3:1 `int` already has the trait `Debug`
 //> main.kr:7:1 `str` already has the trait `Debug`
 //> main.kr:17:1 `string` of the trait `Debug` is missing in this `impl`
 //> main.kr:12:25 `string` doesn't fit the trait `Debug`: it gives `&str`, but the trait says `str`
@@ -59,11 +59,11 @@ fn main() {
     print(5.string(1))
     let f: fn(&int) -> str = Debug.string
 }
-//> main.kr:5:14 cannot format `i64?` in formatted text
+//> main.kr:5:14 cannot format `int?` in formatted text
 //> main.kr:6:17 cannot call `.string()` on optional value `maybe`
-//> main.kr:7:11 `i64?` doesn't have the trait `Debug`
+//> main.kr:7:11 `int?` doesn't have the trait `Debug`
 //> main.kr:8:11 `.string()` takes no arguments
-//> main.kr:9:36 `i64` has no function of its own for this
+//> main.kr:9:36 `int` has no function of its own for this
 
 === used_after_it_is_gone
 --- main.kr

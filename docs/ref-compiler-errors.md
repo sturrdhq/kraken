@@ -189,7 +189,7 @@ let age: int = "36"
 ```
 
 ```text
-error: type mismatch: expected `i64`, found `&str`
+error: type mismatch: expected `int`, found `&str`
 ```
 
 **Fix:** Change one of the two, or [convert](ref-conversions.md) the value.
@@ -205,11 +205,30 @@ print(a + b)
 ```
 
 ```text
-error: cannot apply `+` to `u8` and `i64`
+error: cannot apply `+` to `u8` and `int`
   = help: convert one side explicitly with `as`
 ```
 
 **Fix:** Convert one side with [`as`](ref-conversions.md).
+
+### operand-type
+
+The operator, or the function, needs a value of another kind. A `*` only works on a [pointer](ref-borrowing.md), `!` on a `bool`, `~` on an integer, and `-` on a number.
+
+```kraken error
+fn main() {
+    let x = 5
+    print(*x)
+}
+```
+
+```text
+error: cannot use `*` on `x`, because it isn't a pointer
+  = help: `x` is the `int` itself, so leave out the `*`:
+              print(x)
+```
+
+**Fix:** Leave the operator out, or give it a value that it works with.
 
 ### cannot-compare
 
@@ -236,7 +255,7 @@ print("5" as int)
 ```
 
 ```text
-error: cannot cast `&str` to `i64`
+error: cannot cast `&str` to `int`
 ```
 
 **Fix:** See [Conversions](ref-conversions.md#conversions-that-can-fail) for text.
@@ -267,7 +286,7 @@ if n { print("yes") }
 ```
 
 ```text
-error: `if` condition must be `bool`, found `i64`
+error: `if` condition must be `bool`, found `int`
 ```
 
 **Fix:** Compare with something: `if n != 0`.
@@ -282,7 +301,7 @@ print(n > 0 ? "yes" : 0)
 ```
 
 ```text
-error: branch types do not match: `&str` vs `i64`
+error: branch types do not match: `&str` vs `int`
 ```
 
 **Fix:** Make them the same.
@@ -342,7 +361,7 @@ print(f"port {port}")
 ```
 
 ```text
-error: cannot format `i64?` in formatted text
+error: cannot format `int?` in formatted text
   = help: it can be `none`: write `{x else ...}`, or handle the `none` first
 ```
 
@@ -350,18 +369,19 @@ error: cannot format `i64?` in formatted text
 
 ### map-key-type
 
-Only integers, `bool`, `char` and text can be keys of a map.
+Integers, `bool`, `char` and text can be [keys of a map](ref-maps.md#which-types-can-be-keys), and structs, enums, optionals and arrays made of these.
 
 ```kraken body error
 let prices = [1.5: "low"]
 ```
 
 ```text
-error: `f64` cannot be used as a map key
-  = help: map keys must be an integer, `bool`, `char`, `str`, or `&str`
+error: `float` cannot be used as a map key
+  = note: decimal numbers can be a tiny bit apart, as `0.1 + 0.2` and `0.3` are, so a map couldn't find its keys again
+  = help: use a whole number, such as hundredths, instead, with `(x * 100.0).round() as int` as the key
 ```
 
-**Fix:** Use one of these, for example a number that belongs to the value.
+**Fix:** Do what the message says for this type. Here, count in cents: `[150: "low"]`. For a struct, the message names the field that is wrong, and what to use instead, such as its `id`.
 
 ### array-length
 
@@ -474,7 +494,7 @@ for n in &all { print(n) }
 ```
 
 ```text
-error: cannot iterate over `&&[i64]`
+error: cannot iterate over `&&[int]`
 ```
 
 **Fix:** Leave out one `&`.
@@ -539,7 +559,7 @@ print(n())
 ```
 
 ```text
-error: `n` has type `i64` and cannot be called
+error: `n` has type `int` and cannot be called
 ```
 
 **Fix:** Remove the parentheses.
@@ -641,7 +661,7 @@ fn main() { print(one()) }
 ```
 
 ```text
-error: missing return value: expected `i64`
+error: missing return value: expected `int`
 ```
 
 **Fix:** Return a value.
@@ -687,7 +707,7 @@ for x in 5 { print(x) }
 ```
 
 ```text
-error: cannot iterate over `i64`
+error: cannot iterate over `int`
 ```
 
 **Fix:** See [what a loop can go over](ref-loops.md#for).
@@ -740,7 +760,7 @@ when 5 {
 ```
 
 ```text
-error: `when` on `i64` is not exhaustive
+error: `when` on `int` is not exhaustive
   = help: add a `_` arm to match the rest
 ```
 
@@ -868,7 +888,7 @@ print(n)
 ```
 
 ```text
-error: `else` requires an optional (`T?`) or `fails` expression, found `i64`
+error: `else` requires an optional (`T?`) or `fails` expression, found `int`
 ```
 
 A block that goes on has to say that there was an error:
@@ -899,7 +919,7 @@ fn main() { print(load() else 0) }
 ```
 
 ```text
-error: ambiguous `else` on `i64? fails str`
+error: ambiguous `else` on `int? fails str`
   = help: handle the error first with `else err { ... }`
 ```
 
@@ -988,7 +1008,7 @@ fn main() {}
 ```
 
 ```text
-error: `try` error type `str` does not match `load`'s `fails i64`
+error: `try` error type `str` does not match `load`'s `fails int`
   = help: handle the error here with `else err { ... }`
 ```
 
@@ -1003,7 +1023,7 @@ fn main() fails int { fail 1 }
 ```
 
 ```text
-error: `main` can only fail with `str`, found `i64`
+error: `main` can only fail with `str`, found `int`
   = help: write `fails str`, and turn other errors into text
 ```
 
@@ -1068,7 +1088,7 @@ let part = &mut xs[0..2]
 ```
 
 ```text
-error: this part is a `&[i64]`, so it can only be read
+error: this part is a `&[int]`, so it can only be read
   = help: change the items through the list itself
 ```
 
@@ -1121,7 +1141,7 @@ print(name[0])
 ```
 
 ```text
-error: cannot index `&str` with `i64`
+error: cannot index `&str` with `int`
   = help: slice strings with a range like `0..5`, or use `.byte(i)` for a byte
 ```
 
@@ -1137,7 +1157,7 @@ print(n[0])
 ```
 
 ```text
-error: cannot index value of type `i64`
+error: cannot index value of type `int`
 ```
 
 **Fix:** Use a field or a method.
@@ -1152,7 +1172,7 @@ let part: &[int] = &xs[0..2]
 ```
 
 ```text
-error: this part is already a `&[i64]`
+error: this part is already a `&[int]`
   = help: leave out the `&`
 ```
 
@@ -1728,7 +1748,7 @@ fn main() {}
 ```
 
 ```text
-error: a returned `i64` cannot hold a borrow from `text`
+error: a returned `int` cannot hold a borrow from `text`
 ```
 
 **Fix:** Remove the `from`.
@@ -2008,7 +2028,7 @@ fn main() {}
 ```
 
 ```text
-error: an `impl` can't be for `[i64]`
+error: an `impl` can't be for `[int]`
   = help: it can be for a struct, an enum, a number, `bool`, `char` or `str`
 ```
 
@@ -2029,7 +2049,7 @@ fn main() { print(5.size()) }
 ```
 
 ```text
-error: there are two `impl Size for i64`
+error: there are two `impl Size for int`
 ```
 
 **Fix:** Remove one. `int` and `i64` are the same type, and so are `float` and `f64`.
@@ -2101,7 +2121,7 @@ fn main() { print(Square(side: 2).area()) }
 ```
 
 ```text
-error: `area` doesn't fit the trait `Shape`: it gives `i64`, but the trait says `f64`
+error: `area` doesn't fit the trait `Shape`: it gives `int`, but the trait says `float`
 ```
 
 **Fix:** Use the signature of the trait. This also counts for `self`, `fails`, [`from`](ref-traits.md#the-signature-has-to-fit) and the names of the parameters.
@@ -2196,7 +2216,7 @@ fn main() { print(5.text()) }
 ```
 
 ```text
-error: two traits give `i64` a function `text`
+error: two traits give `int` a function `text`
   = help: say which one: `Short.text(&value)`
 ```
 
@@ -2609,7 +2629,7 @@ fn main() { print(call(|a, b| a + b)) }
 
 ```text
 error: this closure has 2 parameters, but it gets 1
-  = help: it has to fit `fn(i64) -> i64`
+  = help: it has to fit `fn(int) -> int`
 ```
 
 **Fix:** Write one name for each value.
@@ -2628,7 +2648,7 @@ fn main() {}
 
 ```text
 error: the function behind a `&fn(..)` can only be called
-  = help: call it without the `*`, or write `&mut (fn(i64) -> i64)` for a pointer to a variable that holds a function
+  = help: call it without the `*`, or write `&mut (fn(int) -> int)` for a pointer to a variable that holds a function
 ```
 
 **Fix:** Keep the closure itself, with the type `fn(int) -> int`. For a pointer to a variable, write `&mut (fn(int) -> int)`.
@@ -2715,7 +2735,7 @@ fn main() {
 ```
 
 ```text
-error: `&mut [i64]` can't be changed inside `catch_panic`
+error: `&mut [int]` can't be changed inside `catch_panic`
   = help: move the value into the function, and return it together with the result
 ```
 

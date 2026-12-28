@@ -25,6 +25,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `impl Display` and `impl Debug` | One trait for both: [`impl Debug`](ref-traits.md#debug) with `fn string(&self) -> str` |
 | `trait` and `impl Shape for Circle` | The same, also with `Self` and functions with code. See [Traits](ref-traits.md) |
 | `fn total<T: Shape>(x: &[T])` | `fn total[T: Shape](x: &[T])` |
+| `#[derive(PartialEq, Eq, Hash)]` | Nothing: `==` works with every struct, and [most can be keys](ref-maps.md#which-types-can-be-keys) |
 | `#[derive(Serialize, Deserialize)]` | Nothing: [JSON](std-json.md) works with every struct |
 | `impl Serialize`, `impl Deserialize` | `encode` and `decode` in an [`impl Codable`](std-json.md#a-form-of-its-own) |
 | `impl From<X> for AppError` | [`impl From[X] for AppError`](ref-errors.md#to-another-type-of-error), which `try` uses as `?` does. An error with a text goes into `fails str` without it |

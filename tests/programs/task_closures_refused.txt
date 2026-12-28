@@ -177,7 +177,7 @@ fn main() {
     })
     print(t.wait())
 }
-//> type mismatch: expected `i64`, found `&str`
+//> type mismatch: expected `int`, found `&str`
 
 === unhandled
 import "std/sync"
@@ -659,7 +659,7 @@ fn main() {
     go(&mut n)
 }
 //> this closure can't take `*n` along
-//> make a copy first: `let own = n.copy()`
+//> make a copy first: `let own = (*n).copy()`
 
 === branches_give_other_types
 import "std/sync"
@@ -669,7 +669,7 @@ fn main() {
         if k == 1 { sync.spawn(|| 1) } else { sync.catch_panic(|| print(k)) }
     }).wait()
 }
-//> branch types do not match: `std/sync.Task[i64]` vs `bool`
+//> branch types do not match: `std/sync.Task[int]` vs `bool`
 //> if the closure gives nothing, write `return` after this
 
 === a_return_with_and_without_a_value
@@ -678,7 +678,7 @@ fn main() {
     let k = 1
     let t = sync.spawn(|| { if k == 0 { return }; return 5 })
 }
-//> missing return value: expected `i64`
+//> missing return value: expected `int`
 
 === two_types_for_one_result
 import "std/sync"
@@ -876,7 +876,7 @@ fn save() fails str {}
 fn load() -> int fails str { return try sync.spawn(parse) }
 
 fn main() {}
-//> `try` can only be used on a `fails` expression, found `std/sync.Task[i64 fails str]`
+//> `try` can only be used on a `fails` expression, found `std/sync.Task[int fails str]`
 //> wait for the task: `try sync.spawn(parse).wait()`
 
 === try_on_a_task_that_cannot_fail
@@ -891,7 +891,7 @@ fn save() fails str {}
 fn load() -> int fails str { return try sync.spawn(number) }
 
 fn main() {}
-//> `try` can only be used on a `fails` expression, found `std/sync.Task[i64]`
+//> `try` can only be used on a `fails` expression, found `std/sync.Task[int]`
 //> wait for the task: `sync.spawn(number).wait()`
 
 === try_on_a_closure_of_a_task
@@ -906,7 +906,7 @@ fn save() fails str {}
 fn load(k: int) -> int fails str { return try sync.spawn(|| k + try parse()) }
 
 fn main() {}
-//> `try` can only be used on a `fails` expression, found `std/sync.Task[i64 fails str]`
+//> `try` can only be used on a `fails` expression, found `std/sync.Task[int fails str]`
 //> wait for the task: `try task.wait()`
 
 === else_on_a_task
@@ -921,7 +921,7 @@ fn save() fails str {}
 fn load() -> int { return sync.spawn(parse) else 0 }
 
 fn main() {}
-//> `else` requires an optional (`T?`) or `fails` expression, found `std/sync.Task[i64 fails str]`
+//> `else` requires an optional (`T?`) or `fails` expression, found `std/sync.Task[int fails str]`
 //> wait for the task: `sync.spawn(parse).wait() else ...`
 
 === a_task_for_its_result
@@ -936,7 +936,7 @@ fn save() fails str {}
 fn load() -> int { return sync.spawn(number) }
 
 fn main() {}
-//> type mismatch: expected `i64`, found `std/sync.Task[i64]`
+//> type mismatch: expected `int`, found `std/sync.Task[int]`
 //> wait for the task: `sync.spawn(number).wait()`
 
 === a_task_in_a_variable_for_its_result
@@ -956,7 +956,7 @@ fn load() -> int fails str {
 }
 
 fn main() {}
-//> type mismatch: expected `i64`, found `std/sync.Task[i64 fails str]`
+//> type mismatch: expected `int`, found `std/sync.Task[int fails str]`
 //> wait for the task: `try t.wait()`
 
 === a_task_for_another_type
@@ -971,7 +971,7 @@ fn save() fails str {}
 fn load() -> str { return sync.spawn(number) }
 
 fn main() {}
-//> type mismatch: expected `str`, found `std/sync.Task[i64]`
+//> type mismatch: expected `str`, found `std/sync.Task[int]`
 
 === a_return_does_not_end_the_loop_around_it
 import "std/sync"
