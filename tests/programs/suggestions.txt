@@ -1573,6 +1573,8 @@ fn follow(user: &mut User, other: &User) { user = other }
 
 fn same(n: &mut int, other: &int) { n = other }
 
+fn add(n: &mut int, other: &int) { n += other }
+
 fn main() {
     let mut ada = User(name: "ada", age: 1)
     let mut ben = User(name: "ben", age: 2)
@@ -1640,42 +1642,50 @@ fn main() {
 //>    = help: to change what `n` points at, write a `*` in front of both:
 //>                fn same(n: &mut int, other: &int) { *n = *other }
 //>
-//> error: type mismatch: expected `&mut User`, found `User`
-//>   --> main.kr:22:15
+//> error: cannot apply `+=` to `&mut int` and `&int`
+//>   --> main.kr:17:36
 //>    |
-//> 22 |     pointer = ben
+//> 17 | fn add(n: &mut int, other: &int) { n += other }
+//>    |                                    ^^^^^^^^^^
+//>    = help: to change what `n` points at, write a `*` in front of both:
+//>                fn add(n: &mut int, other: &int) { *n += *other }
+//>
+//> error: type mismatch: expected `&mut User`, found `User`
+//>   --> main.kr:24:15
+//>    |
+//> 24 |     pointer = ben
 //>    |               ^^^
 //>    = help: to change what `pointer` points at, write a `*` in front, and give it a copy:
 //>                *pointer = ben.copy()
 //>
 //> error: cannot apply `+=` to `&mut int` and `int`
-//>   --> main.kr:29:5
+//>   --> main.kr:31:5
 //>    |
-//> 29 |     count += 1
+//> 31 |     count += 1
 //>    |     ^^^^^^^^^^
 //>    = help: to change what `count` points at, write a `*` in front:
 //>                *count += 1
 //>
 //> error: type mismatch: expected `&mut int`, found `int`
-//>   --> main.kr:31:28
+//>   --> main.kr:33:28
 //>    |
-//> 31 |     for x in &mut xs { x = 5 }
+//> 33 |     for x in &mut xs { x = 5 }
 //>    |                            ^
 //>    = help: to change what `x` points at, write a `*` in front:
 //>                for x in &mut xs { *x = 5 }
 //>
 //> error: type mismatch: expected `&mut int`, found `int`
-//>   --> main.kr:32:28
+//>   --> main.kr:34:28
 //>    |
-//> 32 |     for x in &mut xs { x = *x * 2 }
+//> 34 |     for x in &mut xs { x = *x * 2 }
 //>    |                            ^^^^^^
 //>    = help: to change what `x` points at, write a `*` in front:
 //>                for x in &mut xs { *x = *x * 2 }
 //>
 //> error: cannot apply `+=` to `&mut int` and `int`
-//>   --> main.kr:33:24
+//>   --> main.kr:35:24
 //>    |
-//> 33 |     for x in &mut xs { x += 1 }
+//> 35 |     for x in &mut xs { x += 1 }
 //>    |                        ^^^^^^
 //>    = help: to change what `x` points at, write a `*` in front:
 //>                for x in &mut xs { *x += 1 }

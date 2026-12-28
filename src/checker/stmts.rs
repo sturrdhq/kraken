@@ -1313,7 +1313,7 @@ impl<'a> FnChecker<'a> {
             let found = match is_number && self.is_meant_behind(target_ty, &val_info.ty, value) {
                 true => {
                     self.take_back(target.span, &["not-mutable"]);
-                    self.with_star(found, target, ("", Vec::new()))
+                    self.with_star(found, target, &val_info.ty, value)
                 }
                 false => found,
             };
