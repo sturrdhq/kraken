@@ -1338,7 +1338,7 @@ impl<'a> CGenerator<'a> {
         let mut radix_sort_fns: Vec<&IrFunction> = Vec::new();
         let mut non_radix_fns: Vec<&IrFunction> = Vec::with_capacity(user_fns.len());
         for f in user_fns {
-            if crate::radix_sort::dispatch_stmt(self.module, self.registry, f).is_some() {
+            if crate::radix_sort::dispatch_stmt(self.registry, f).is_some() {
                 radix_sort_fns.push(f);
             } else {
                 non_radix_fns.push(f);
@@ -8364,7 +8364,7 @@ impl<'a> CGenerator<'a> {
 
         let use_noalias_worker = !fn_hoists.is_empty();
         let radix_dispatch = if !use_noalias_worker {
-            crate::radix_sort::dispatch_stmt(self.module, self.registry, f)
+            crate::radix_sort::dispatch_stmt(self.registry, f)
         } else {
             None
         };
@@ -8622,8 +8622,7 @@ impl<'a> CGenerator<'a> {
 
         if use_noalias_worker {
             writeln!(self.out, "{} {{", self.fn_sig_string(f)).unwrap();
-            if let Some(dispatch) = crate::radix_sort::dispatch_stmt(self.module, self.registry, f)
-            {
+            if let Some(dispatch) = crate::radix_sort::dispatch_stmt(self.registry, f) {
                 self.out.push_str(&dispatch);
             }
             let mut call_args = Vec::new();
