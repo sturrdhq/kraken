@@ -313,19 +313,30 @@ fn a_full_disk_is_not_silent() {
     });
 }
 
-/// As for `print`, the signal ends the program without a message, also if somebody has switched it off for the program.
+/// Nobody reads the pipe any more, as with `| head -1`. As for `print`, the signal ends the program without a message. If
+/// whoever started it has switched that off, the program goes on, and only `flush` tells it.
 #[test]
-fn a_closed_pipe_ends_the_program() {
+fn a_closed_pipe_is_quiet() {
     both(|program| {
-        for before in ["", "trap '' PIPE; "] {
-            for how in ["many 3", "many 200000", "exit-race 100000"] {
-                let script = format!("{before}exec {} {how}", program.display());
-                let (reader, writer) = std::io::pipe().expect("a pipe");
-                drop(reader);
-                let out = Command::new("sh").args(["-c", &script]).stdout(writer).output().expect("run a shell");
-                let said = String::from_utf8_lossy(&out.stderr);
-                assert_eq!((out.status.signal(), said.as_ref()), (Some(13), ""), "{script}");
-            }
+        let run = |before: &str, how: &str| {
+            let (reader, writer) = std::io::pipe().expect("a pipe");
+            drop(reader);
+            let script = format!("{before}exec {} {how}", program.display());
+            let out = Command::new("sh").args(["-c", &script]).stdout(writer).output().expect("run a shell");
+            (out.status.signal(), out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        let quiet = String::new;
+        for how in ["many 3", "many 200000", "exit 3", "heard 3", "exit-race 100000"] {
+            assert_eq!(run("", how), (Some(13), None, quiet()), "{how}");
+        }
+        for (how, code, said) in [
+            ("many 3", 0, quiet()),
+            ("many 200000", 0, quiet()),
+            ("exit 7", 7, quiet()),
+            ("exit-race 5", 3, quiet()),
+            ("heard 3", 0, "heard: Broken pipe\n".to_string()),
+        ] {
+            assert_eq!(run("trap '' PIPE; ", how), (None, Some(code), said), "{how}");
         }
     });
 }

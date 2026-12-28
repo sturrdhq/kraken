@@ -12,8 +12,6 @@
  *
  * Locks are always taken in this order: the output, the error output, the list, one writer. */
 
-#include <poll.h>
-#include <signal.h>
 #include <sys/uio.h>
 #include <time.h>
 
@@ -97,53 +95,17 @@ KR_UNUSED static size_t kr_writer_lines(const uint8_t* text, size_t len) {
     return len;
 }
 
-/* The program at the other end of the pipe is gone. The system ends this program then, without a message. Here that also
- * happens if whoever started it has switched that off, or a program that never stops writing would run forever. */
-KR_UNUSED KR_COLD static void kr_writer_pipe_closed(void) {
-    struct sigaction normal;
-    memset(&normal, 0, sizeof(normal));
-    normal.sa_handler = SIG_DFL;
-    sigaction(SIGPIPE, &normal, NULL);
-    sigset_t pipe;
-    sigemptyset(&pipe);
-    sigaddset(&pipe, SIGPIPE);
-    pthread_sigmask(SIG_UNBLOCK, &pipe, NULL);
-    raise(SIGPIPE);
-}
+/* The output or the error output, and not a file that the program has opened. */
+KR_UNUSED static bool kr_writer_is_std(const KrWriter* w) { return w->fd == STDOUT_FILENO || w->fd == STDERR_FILENO; }
 
-/* Writes both texts, one right after the other. Returns 0 or an error. */
-KR_UNUSED static int kr_writer_send(int fd, KrStrView first, KrStrView second) {
-    while (first.len + second.len > 0) {
-        if (first.len == 0) {
-            first = second;
-            second.len = 0;
-        }
-        struct iovec parts[2] = {{(void*)(uintptr_t)first.ptr, first.len}, {(void*)(uintptr_t)second.ptr, second.len}};
-        ssize_t n = second.len == 0 || first.len + second.len > KR_SYS_MOST ? kr_sys_write(fd, first.ptr, first.len)
-                                                                            : writev(fd, parts, 2);
-        if (n < 0) {
-            int err = errno;
-            if (err == EINTR) continue;
-            if (err == EAGAIN || err == EWOULDBLOCK) {
-                /* Somebody has set the pipe so that it never waits. */
-                struct pollfd room = {fd, POLLOUT, 0};
-                /* A few files can't be asked. */
-                if (poll(&room, 1, -1) > 0 && (room.revents & POLLNVAL) != 0) nanosleep(&(struct timespec){0, 1000000}, NULL);
-                continue;
-            }
-            /* There never was an output, so nobody misses anything. The same for `print`. */
-            if (err == EBADF && (fd == STDOUT_FILENO || fd == STDERR_FILENO)) return 0;
-            return err;
-        }
-        if (n == 0) return EIO; /* it would never end */
-        size_t sent = (size_t)n;
-        size_t of_first = sent < first.len ? sent : first.len;
-        first.ptr += of_first;
-        first.len -= of_first;
-        second.ptr += sent - of_first;
-        second.len -= sent - of_first;
-    }
-    return 0;
+/* Writes the bytes of the text from `sent` to `to`, and `more` after them. Needs the lock. */
+KR_UNUSED static void kr_writer_send(KrWriter* w, size_t to, KrStrView more) {
+    if (to == w->sent && more.len == 0) return;
+    struct iovec parts[2] = {{w->text + w->sent, to - w->sent}, {(uint8_t*)(uintptr_t)more.ptr, more.len}};
+    int err = w->err != 0 ? w->err : kr_out_all(w->fd, parts, 2);
+    /* For `print` too, it is no error if there never was an output. */
+    w->err = err == EBADF && kr_writer_is_std(w) ? 0 : err;
+    w->sent = to;
 }
 
 /* While a thread has the output, no line of another one can get between. What `print` still has comes first. */
@@ -158,8 +120,6 @@ KR_UNUSED static void kr_writer_hold(KrWriter* w) {
 }
 
 KR_UNUSED static void kr_writer_let_go(KrWriter* w) {
-    bool is_std = w->fd == STDOUT_FILENO || w->fd == STDERR_FILENO;
-    if (KR_UNLIKELY(w->err == EPIPE) && is_std) kr_writer_pipe_closed();
     pthread_mutex_unlock(&w->lock);
     if (w->fd == STDOUT_FILENO) funlockfile(stdout);
     else if (w->fd == STDERR_FILENO) funlockfile(stderr);
@@ -168,7 +128,7 @@ KR_UNUSED static void kr_writer_let_go(KrWriter* w) {
 /* Hands over the first `len` bytes of what is collected, and `more` after them. The rest stays. Only for the owner. */
 KR_UNUSED static void kr_writer_hand_over(KrWriter* w, size_t len, KrStrView more) {
     if (len < w->sent) len = w->sent;
-    if (w->err == 0) w->err = kr_writer_send(w->fd, (KrStrView){w->text + w->sent, len - w->sent}, more);
+    kr_writer_send(w, len, more);
     if (w->err != 0) {
         w->room = 0;
         len = w->used;
@@ -221,15 +181,16 @@ KR_UNUSED static inline void kr_writer_add(KrWriter* w, KrStrView data) {
     }
 }
 
-/* An error that no `flush` has told must not get lost. One message is enough for all writers. */
+/* An error that no `flush` has told must not get lost. One message is enough for all writers. If only nobody reads the pipe
+ * any more, as with `| head -1`, that is no reason for one, as with `print`. */
 KR_UNUSED KR_COLD static void kr_writers_complain(int err) {
+    if (err == EPIPE) return;
     if (atomic_exchange(&kr_writers.failed, true)) return;
     KrStr why = kr_err_text(err);
     KrStr all = {NULL, 0, 0};
     kr_text_add(&all, kr_strview_lit("error: can't write the output: ", 31u));
     kr_text_add(&all, kr_str_as_view(&why));
-    kr_text_add_char(&all, '\n');
-    kr_os_write_error(kr_str_as_view(&all));
+    kr_print_error(kr_str_as_view(&all));
     kr_str_drop(&all);
     kr_str_drop(&why);
 }
@@ -259,10 +220,8 @@ static bool kr_writers_get(FILE* file, pthread_mutex_t* lock, int* waits) {
 }
 
 /* What another task than the owner can do: the first `to` bytes go out, and stay in the text. */
-static void kr_writer_send_up_to(KrWriter* w, size_t to) {
-    if (to <= w->sent) return;
-    if (w->err == 0) w->err = kr_writer_send(w->fd, (KrStrView){w->text + w->sent, to - w->sent}, (KrStrView){NULL, 0});
-    w->sent = to;
+KR_UNUSED static void kr_writer_send_up_to(KrWriter* w, size_t to) {
+    if (to > w->sent) kr_writer_send(w, to, (KrStrView){NULL, 0});
 }
 
 /* At the end of the program, writes what is in all of them: first the whole lines, then what comes after them. It keeps the
@@ -295,7 +254,7 @@ void kr_writers_here(void) {
     flockfile(stderr);
     pthread_mutex_lock(&kr_writers.lock);
     for (KrWriter* w = kr_writers.first; w != NULL; w = w->next) {
-        if (w->fd != STDOUT_FILENO && w->fd != STDERR_FILENO) continue;
+        if (!kr_writer_is_std(w)) continue;
         if (atomic_load_explicit(&w->len, memory_order_relaxed) == 0 || !kr_writer_is_mine(w, stack)) continue;
         if (w->fd == STDOUT_FILENO) fflush(stdout);
         pthread_mutex_lock(&w->lock);
@@ -316,7 +275,6 @@ void kr_writers_crash(bool in_handler) {
 /* Before the program ends with this code. Returns another one if some output is lost, and nobody knows. */
 KR_UNUSED static int kr_writers_end(int code) {
     int err = kr_writers_all(NULL);
-    if (err == EPIPE) kr_writer_pipe_closed();
     if (err != 0) kr_writers_complain(err);
     return code == 0 && atomic_load(&kr_writers.failed) ? 1 : code;
 }
