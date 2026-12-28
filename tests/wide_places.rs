@@ -31,6 +31,8 @@ fn outside(n: WIDE, zero: WIDE) {
     let abc = str("abc")
     let lines = str("a\nb\nc")
     let view = list[..]
+    let bytes: [u8] = [1, 2, 3, 4]
+    let head: [u8; 4] = [1, 2, 3, 4]
 
     // Reading.
     stops("list[n]", n, sync.catch_panic(|| list[n]) != none)
@@ -43,6 +45,9 @@ fn outside(n: WIDE, zero: WIDE) {
     stops("lists[n][0]", n, sync.catch_panic(|| lists[n][0]) != none)
     stops("lists[0][n]", n, sync.catch_panic(|| lists[0][n]) != none)
     stops("abc.bytes()[n]", n, sync.catch_panic(|| abc.bytes()[n]) != none)
+    stops("bytes.read_u16_le(n)", n, sync.catch_panic(|| bytes.read_u16_le(n)) != none)
+    stops("bytes.read_u16_le(n + zero)", n, sync.catch_panic(|| bytes.read_u16_le(n + zero)) != none)
+    stops("head.read_u16_be(n)", n, sync.catch_panic(|| head.read_u16_be(n)) != none)
     stops("lines.lines()[n]", n, sync.catch_panic(|| lines.lines()[n].len()) != none)
     stops("lines.split(..)[n]", n, sync.catch_panic(|| lines.split("\n")[n].len()) != none)
     none_there("list.get(n)", n, list.get(n) != none)
@@ -77,6 +82,9 @@ fn outside(n: WIDE, zero: WIDE) {
     stops("array.swap(n, 0)", n, sync.catch_panic(|| { let mut array = three(); array.swap(n, 0); return array }) != none)
     stops("list.insert(n, 9)", n, sync.catch_panic(|| { let mut list = [1, 2, 3]; list.insert(n, 9); return list }) != none)
 
+    stops("bytes.write_u16_le(n, 1)", n, sync.catch_panic(|| { let mut bytes: [u8] = [1, 2, 3, 4]; bytes.write_u16_le(n, 1); return bytes }) != none)
+    stops("head.write_u16_be(n, 1)", n, sync.catch_panic(|| { let mut head: [u8; 4] = [1, 2, 3, 4]; head.write_u16_be(n, 1); return head }) != none)
+
     // Changing without a stop.
     let mut list = [1, 2, 3]
     none_there("list.remove(n)", n, list.remove(n) != none)
@@ -97,6 +105,16 @@ fn outside(n: WIDE, zero: WIDE) {
         for i in zero..zero + 1 { sum += list[n + i] }
         return sum
     }) != none)
+    stops("bytes.read_u16_le(n + 2 * i)", n, sync.catch_panic(|| {
+        let mut sum = 0u64
+        for i in zero..zero + 1 { sum += bytes.read_u16_le(n + 2 * i) as u64 }
+        return sum
+    }) != none)
+    stops("bytes.read_u16_le(at) in a while", n, sync.catch_panic(|| {
+        let mut at = n
+        while n + 1 - at >= 1 { at += 1; return bytes.read_u16_le(at - 1) }
+        return 0
+    }) != none)
     stops("list[i] = 9 in a loop", n, sync.catch_panic(|| {
         let mut list = [1, 2, 3]
         for i in n..n + 1 { list[i] = 9 }
@@ -108,6 +126,9 @@ fn inside(n: WIDE, zero: WIDE) {
     let mut list = [1, 2, 3]
     let mut array: [int; 3] = [1, 2, 3]
     let abc = str("abc")
+    let mut bytes: [u8] = [1, 2, 3, 4]
+    bytes.write_u16_be(n, bytes.read_u16_le(n))
+    print(bytes)
     print(list[n], list[n + zero], array[n], list.get(n) else &-1, array.get(n) else &-1, abc.byte(n) else 0, abc.lines()[zero])
     list[n] += 10
     array[n] = 9
@@ -134,8 +155,8 @@ fn only_items_that_are_there(wide: &str, numbers: &str) {
     let source = Source::new(wide, &code);
     for mode in [&["run"][..], &["run", "--release"]] {
         let out = source.kraken(mode);
-        let wanted = "1 1 1 1 1 97 abc\n[11, 2, 3] [9, 2, 3] [11, 2, 3] []\n128\n\
-                      3 3 3 3 3 99 abc\n[13, 2, 1] [1, 2, 9] [1] [13, 2]\n25\nend\n";
+        let wanted = "[2, 1, 3, 4]\n1 1 1 1 1 97 abc\n[11, 2, 3] [9, 2, 3] [11, 2, 3] []\n128\n\
+                      [1, 2, 4, 3]\n3 3 3 3 3 99 abc\n[13, 2, 1] [1, 2, 9] [1] [13, 2]\n25\nend\n";
         assert_eq!(text(&out.stdout), wanted, "{wide} {mode:?}\n{}", text(&out.stderr));
     }
 }

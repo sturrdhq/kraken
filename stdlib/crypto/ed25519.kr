@@ -429,33 +429,11 @@ fn fe_pow22523(z: &[u64; 5]) -> [u64; 5] {
     return fe_mul(&fe_sq_n(&t6, 2), z)
 }
 
-fn load_le64_32(buf: &[u8; 32], off: usize) -> u64 {
-    return (buf[off] as u64) |
-        (buf[off + 1] as u64 << 8) |
-        (buf[off + 2] as u64 << 16) |
-        (buf[off + 3] as u64 << 24) |
-        (buf[off + 4] as u64 << 32) |
-        (buf[off + 5] as u64 << 40) |
-        (buf[off + 6] as u64 << 48) |
-        (buf[off + 7] as u64 << 56)
-}
-
-fn store_le64_32(buf: &mut [u8; 32], off: usize, val: u64) {
-    buf[off] = val as u8
-    buf[off + 1] = (val >> 8) as u8
-    buf[off + 2] = (val >> 16) as u8
-    buf[off + 3] = (val >> 24) as u8
-    buf[off + 4] = (val >> 32) as u8
-    buf[off + 5] = (val >> 40) as u8
-    buf[off + 6] = (val >> 48) as u8
-    buf[off + 7] = (val >> 56) as u8
-}
-
 fn fe_from_bytes(bytes: &[u8; 32]) -> [u64; 5] {
-    let w0 = load_le64_32(bytes, 0)
-    let w1 = load_le64_32(bytes, 8)
-    let w2 = load_le64_32(bytes, 16)
-    let w3 = load_le64_32(bytes, 24)
+    let w0 = bytes.read_u64_le(0)
+    let w1 = bytes.read_u64_le(8)
+    let w2 = bytes.read_u64_le(16)
+    let w3 = bytes.read_u64_le(24)
     return [
         w0 & FE_MASK51,
         ((w0 >> 51) | (w1 << 13)) & FE_MASK51,
@@ -466,10 +444,10 @@ fn fe_from_bytes(bytes: &[u8; 32]) -> [u64; 5] {
 }
 
 fn fe_is_canonical_y(bytes: &[u8; 32]) -> bool {
-    let w0 = load_le64_32(bytes, 0)
-    let w1 = load_le64_32(bytes, 8)
-    let w2 = load_le64_32(bytes, 16)
-    let w3 = load_le64_32(bytes, 24) & 0x7fff_ffff_ffff_ffffu64
+    let w0 = bytes.read_u64_le(0)
+    let w1 = bytes.read_u64_le(8)
+    let w2 = bytes.read_u64_le(16)
+    let w3 = bytes.read_u64_le(24) & 0x7fff_ffff_ffff_ffffu64
     if w3 == 0x7fff_ffff_ffff_ffffu64 &&
         w2 == 0xffff_ffff_ffff_ffffu64 &&
         w1 == 0xffff_ffff_ffff_ffffu64 &&
@@ -511,10 +489,10 @@ fn fe_to_bytes(a: &[u64; 5]) -> [u8; 32] {
     r4 &= FE_MASK51
 
     let mut out = [0u8; 32]
-    store_le64_32(&mut out, 0, r0 | (r1 << 51))
-    store_le64_32(&mut out, 8, (r1 >> 13) | (r2 << 38))
-    store_le64_32(&mut out, 16, (r2 >> 26) | (r3 << 25))
-    store_le64_32(&mut out, 24, (r3 >> 39) | (r4 << 12))
+    out.write_u64_le(0, r0 | (r1 << 51))
+    out.write_u64_le(8, (r1 >> 13) | (r2 << 38))
+    out.write_u64_le(16, (r2 >> 26) | (r3 << 25))
+    out.write_u64_le(24, (r3 >> 39) | (r4 << 12))
     return out
 }
 
@@ -562,10 +540,10 @@ const SC_R4: [u64; 4] = [
 ]
 
 fn sc_is_canonical(s: &[u8; 32]) -> bool {
-    let w0 = load_le64_32(s, 0)
-    let w1 = load_le64_32(s, 8)
-    let w2 = load_le64_32(s, 16)
-    let w3 = load_le64_32(s, 24)
+    let w0 = s.read_u64_le(0)
+    let w1 = s.read_u64_le(8)
+    let w2 = s.read_u64_le(16)
+    let w3 = s.read_u64_le(24)
     if w3 != SC_L3 { return w3 < SC_L3 }
     if w2 != SC_L2 { return w2 < SC_L2 }
     if w1 != SC_L1 { return w1 < SC_L1 }
@@ -631,56 +609,45 @@ fn sc_reduce_limbs8(x: &[u64; 8]) -> [u8; 32] {
     let a3 = (d3 as u128).wrapping_add((SC_L3 & mask) as u128).wrapping_add(a2 >> 64)
 
     let mut out = [0u8; 32]
-    store_le64_32(&mut out, 0, a0 as u64)
-    store_le64_32(&mut out, 8, a1 as u64)
-    store_le64_32(&mut out, 16, a2 as u64)
-    store_le64_32(&mut out, 24, a3 as u64)
+    out.write_u64_le(0, a0 as u64)
+    out.write_u64_le(8, a1 as u64)
+    out.write_u64_le(16, a2 as u64)
+    out.write_u64_le(24, a3 as u64)
     return out
 }
 
 fn sc_reduce(input: &[u8; 64]) -> [u8; 32] {
     let x: [u64; 8] = [
-        load_le64_64_ed(input, 0),
-        load_le64_64_ed(input, 8),
-        load_le64_64_ed(input, 16),
-        load_le64_64_ed(input, 24),
-        load_le64_64_ed(input, 32),
-        load_le64_64_ed(input, 40),
-        load_le64_64_ed(input, 48),
-        load_le64_64_ed(input, 56),
+        input.read_u64_le(0),
+        input.read_u64_le(8),
+        input.read_u64_le(16),
+        input.read_u64_le(24),
+        input.read_u64_le(32),
+        input.read_u64_le(40),
+        input.read_u64_le(48),
+        input.read_u64_le(56),
     ]
     return sc_reduce_limbs8(&x)
 }
 
-fn load_le64_64_ed(buf: &[u8; 64], off: usize) -> u64 {
-    return (buf[off] as u64) |
-        (buf[off + 1] as u64 << 8) |
-        (buf[off + 2] as u64 << 16) |
-        (buf[off + 3] as u64 << 24) |
-        (buf[off + 4] as u64 << 32) |
-        (buf[off + 5] as u64 << 40) |
-        (buf[off + 6] as u64 << 48) |
-        (buf[off + 7] as u64 << 56)
-}
-
 fn sc_muladd(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
     let al: [u64; 4] = [
-        load_le64_32(a, 0),
-        load_le64_32(a, 8),
-        load_le64_32(a, 16),
-        load_le64_32(a, 24),
+        a.read_u64_le(0),
+        a.read_u64_le(8),
+        a.read_u64_le(16),
+        a.read_u64_le(24),
     ]
     let bl: [u64; 4] = [
-        load_le64_32(b, 0),
-        load_le64_32(b, 8),
-        load_le64_32(b, 16),
-        load_le64_32(b, 24),
+        b.read_u64_le(0),
+        b.read_u64_le(8),
+        b.read_u64_le(16),
+        b.read_u64_le(24),
     ]
     let mut prod: [u64; 8] = [
-        load_le64_32(c, 0),
-        load_le64_32(c, 8),
-        load_le64_32(c, 16),
-        load_le64_32(c, 24),
+        c.read_u64_le(0),
+        c.read_u64_le(8),
+        c.read_u64_le(16),
+        c.read_u64_le(24),
         0u64,
         0u64,
         0u64,
@@ -909,14 +876,14 @@ fn select_comb_point(
 
 /// Constant-time basepoint scalar multiplication `[a]B` using two 4-combs (31 doublings + 64 adds).
 fn ge_scalarmult_base(a: &[u8; 32]) -> GeP3 {
-    let w0 = load_le32_32_ed(a, 0) as u64
-    let w1 = load_le32_32_ed(a, 4) as u64
-    let w2 = load_le32_32_ed(a, 8) as u64
-    let w3 = load_le32_32_ed(a, 12) as u64
-    let w4 = load_le32_32_ed(a, 16) as u64
-    let w5 = load_le32_32_ed(a, 20) as u64
-    let w6 = load_le32_32_ed(a, 24) as u64
-    let w7 = load_le32_32_ed(a, 28) as u64
+    let w0 = a.read_u32_le(0) as u64
+    let w1 = a.read_u32_le(4) as u64
+    let w2 = a.read_u32_le(8) as u64
+    let w3 = a.read_u32_le(12) as u64
+    let w4 = a.read_u32_le(16) as u64
+    let w5 = a.read_u32_le(20) as u64
+    let w6 = a.read_u32_le(24) as u64
+    let w7 = a.read_u32_le(28) as u64
 
     let mut r = ge_p3_zero()
     let mut j = 32usize
@@ -941,20 +908,13 @@ fn ge_scalarmult_base(a: &[u8; 32]) -> GeP3 {
     return r
 }
 
-fn load_le32_32_ed(buf: &[u8; 32], off: usize) -> u32 {
-    return (buf[off] as u32) |
-        (buf[off + 1] as u32 << 8) |
-        (buf[off + 2] as u32 << 16) |
-        (buf[off + 3] as u32 << 24)
-}
-
 /// Computes width-5 non-adjacent form (signed odd digits in [-15, 15]) of a scalar < 2^253.
 fn scalar_wnaf5(s: &[u8; 32]) -> [i8; 256] {
     let mut limbs: [u64; 4] = [
-        load_le64_32(s, 0),
-        load_le64_32(s, 8),
-        load_le64_32(s, 16),
-        load_le64_32(s, 24),
+        s.read_u64_le(0),
+        s.read_u64_le(8),
+        s.read_u64_le(16),
+        s.read_u64_le(24),
     ]
     let mut naf = [0i8; 256]
 
