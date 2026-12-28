@@ -30,6 +30,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`parse_int` is faster for long numbers**, because it reads up to 8 digits at once. On Linux with x86-64, a number with 13 digits takes about 45% less time, and one with 19 digits 60% less. On ARM, that is 50% and 80% less. A number with 3 digits takes about 8% more on x86-64.
 - **`join` is faster with short words**: on Linux, 1,000 words of up to 12 letters take about 65% less time with x86-64, and 35% less with ARM. Joining only two texts takes about 17% more time on ARM.
 - **`checked_add` and `checked_mul` are faster on x86-64**: in a loop on Linux with an AMD processor, `checked_mul` of an `int` takes about 65% less time, and `checked_add` 35% less.
+- **Writing CSV with short values in quotes is faster**, such as `4"` or `a, b`. Values in quotes with 9 to 15 letters take slightly longer than before.
 
 ### Repaired
 
