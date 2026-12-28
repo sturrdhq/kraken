@@ -1,6 +1,6 @@
 # std/os
 
-What a program gets from the system: arguments, environment variables, input, random bytes, and a way to end.
+What a program gets from the system: arguments, environment variables, input, fast output, random bytes, and a way to end.
 
 ## Arguments and environment
 
@@ -35,6 +35,33 @@ fn main() fails str {
 ```
 
 [`read_stdin`](#read_stdin) gives all of the input at once.
+
+## Print a lot
+
+`print` hands every line to the system at once. For thousands of lines, [`output`](#output) is much faster. It collects them, and hands them over in large pieces:
+
+```kraken
+import "std/os"
+
+fn main() fails str {
+    let mut out = os.output()
+    for n in 1..4 { out.write_str(f"line {n}\n") }
+    out.write_all(&[111, 107, 10])     // bytes, which don't have to be text
+    try out.flush()
+}
+//> line 1
+//> line 2
+//> line 3
+//> ok
+```
+
+- **The end of a line** is up to you: `write_str` doesn't add a `\n`.
+- **What is still collected** is written at the end of the scope, at `os.exit` and in a panic. It is only lost if somebody stops the program from outside, such as with Ctrl-C or `kill`.
+- **An error**, such as a full disk, comes from `flush`. The writes can't fail, so they need no `try`. Without a `flush`, the program prints the error at the end of the scope, and its exit code isn't 0. If nobody reads the output any more, as in `./app | head -1`, the program ends without a message.
+- **In a program that runs for hours**, call `flush` now and then. Without it, the program goes on after an error, and nothing more is written.
+- **With `print` in between**, the order stays right: what the same [task](concurrency.md) has collected comes first. Lines of several tasks don't mix, but their order can be different in each run.
+
+Use `print` if somebody waits for the line, such as for a question or the progress. [`errors`](#errors) collects in the same way for the error output.
 
 ## End with a code
 
