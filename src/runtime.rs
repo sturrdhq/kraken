@@ -2436,18 +2436,6 @@ KR_UNUSED static inline ptrdiff_t kr_rem_isize(ptrdiff_t a, ptrdiff_t b, const K
     return a % b;
 }
 
-KR_UNUSED static inline kr_i128 kr_div_i128(kr_i128 a, kr_i128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
-    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic_at("integer overflow in division", at);
-    return a / b;
-}
-
-KR_UNUSED static inline kr_i128 kr_rem_i128(kr_i128 a, kr_i128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
-    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic_at("integer overflow in remainder", at);
-    return a % b;
-}
-
 KR_UNUSED static inline uint64_t kr_div_u64(uint64_t a, uint64_t b, const KrAt* at) {
     if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
     return a / b;
@@ -2458,33 +2446,9 @@ KR_UNUSED static inline uint64_t kr_rem_u64(uint64_t a, uint64_t b, const KrAt* 
     return a % b;
 }
 
-KR_UNUSED static inline kr_u128 kr_div_u128(kr_u128 a, kr_u128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
-    return a / b;
-}
-
-KR_UNUSED static inline kr_u128 kr_rem_u128(kr_u128 a, kr_u128 b, const KrAt* at) {
-    if (KR_UNLIKELY(b == 0)) kr_panic_at("remainder by zero", at);
-    return a % b;
-}
-
-KR_UNUSED static inline bool kr_mul_ovf_u128(kr_u128 a, kr_u128 b, kr_u128* out) {
-    *out = a * b;
-    return a != 0 && b > KR_U128_MAX / a;
-}
-
-KR_UNUSED static inline bool kr_mul_ovf_i128(kr_i128 a, kr_i128 b, kr_i128* out) {
-    *out = (kr_i128)((kr_u128)a * (kr_u128)b);
-    if (a == 0 || b == 0) return false;
-    if (a == -1) return b == KR_I128_MIN;
-    if (b == -1) return a == KR_I128_MIN;
-    kr_u128 ua = a < 0 ? ((kr_u128)0 - (kr_u128)a) : (kr_u128)a;
-    kr_u128 ub = b < 0 ? ((kr_u128)0 - (kr_u128)b) : (kr_u128)b;
-    bool neg = (a < 0) != (b < 0);
-    kr_u128 limit = neg ? ((kr_u128)1 << 127) : (((kr_u128)1 << 127) - 1);
-    return ub > limit / ua;
-}
-
+"#,
+    include_str!("runtime/wide.h"),
+    r#"
 /* `x as int` for a number with decimals: they are cut off, NaN becomes 0, and a number that doesn't fit becomes the nearest
  * limit. C leaves all of that open. But from version 14 on, clang promises it for a plain cast if it gets
  * `-fno-strict-float-cast-overflow`, and on ARM that is a single instruction. `KR_CASTS_FIT` says that it gets the flag.
