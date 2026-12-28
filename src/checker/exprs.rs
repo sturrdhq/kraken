@@ -2016,8 +2016,9 @@ impl<'a> FnChecker<'a> {
         } else {
             let mut ki = self.check_expr(key_expr, Some(k_ty));
             self.needs_value(&mut ki, key_expr);
-            // The map only reads this key, so a `&Point` is enough to look for a `Point`.
-            if !(k_ty.is_made_of_keys() && matches!(&ki.ty, Type::Ref { inner, .. } if **inner == *k_ty)) {
+            // The map only reads this key, so a `&Point` is enough to look for a `Point`. A `K` can also be an `int`.
+            let is_param = matches!(k_ty, Type::Struct(name) if self.registry.stand_ins.contains(name));
+            if is_param || !k_ty.is_made_of_keys() || !matches!(&ki.ty, Type::Ref { inner, .. } if **inner == *k_ty) {
                 self.check_assignable_type(k_ty, &mut ki, span);
             }
             self.check_key_by_limit(k_ty, span);

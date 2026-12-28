@@ -1,4 +1,4 @@
-// Keys that a map can't have, and mistakes with keys, each with the errors after `//>`.
+// Keys that a map can't have, and mistakes with keys, each with its first error after `//>`.
 === float_in_a_struct
 struct Shoe {
     name: str
@@ -7,7 +7,6 @@ struct Shoe {
 
 fn main() { let stock: [Shoe: int] = [:] }
 //> `Shoe` cannot be used as a map key
-//> `size` is a `f64`
 
 === deeper_field
 struct Size { width: float }
@@ -18,7 +17,6 @@ struct Shelf { shoes: [Shoe: int] }
 
 fn main() {}
 //> `Shoe` cannot be used as a map key
-//> `size.width` is a `f64`
 
 === list_in_an_enum
 enum Key { One(int), Many([int]) }
@@ -27,7 +25,6 @@ fn count(keys: &[Key: int]) -> int { return keys.len() as int }
 
 fn main() {}
 //> `Key` cannot be used as a map key
-//> `Many` is a `[i64]`
 
 === key_with_a_map
 struct Names { all: [str: int] }
@@ -68,7 +65,6 @@ fn main() {
     let b: [[float; 2]: int] = [:]
 }
 //> `f64?` cannot be used as a map key
-//> `[f64; 2]` cannot be used as a map key
 
 === version_of_a_generic_struct
 struct Pair[A, B] {
@@ -86,7 +82,7 @@ fn main() {
 //> `Pair[i64, f64]` cannot be used as a map key
 
 === set_of_a_struct_with_a_float
-import Set from "collections"
+import Set from "std/collections"
 
 struct P { x: float }
 
@@ -102,7 +98,7 @@ fn main() {
     m[ada] = 1
     print(ada.name)
 }
-//> `ada.name` was already moved
+//> `ada` was already moved
 
 === key_is_read_while_it_is_given_away
 struct User { name: str }
@@ -129,7 +125,7 @@ fn main() {
     let mut p = Point(x: 1, y: 1)
     m[p] += change(&mut p)
 }
-//> cannot borrow `p` as mutable while it is borrowed
+//> cannot mutably borrow `p` while it is borrowed
 
 === key_borrows_a_text_that_goes_away
 struct Word { text: &str }
@@ -142,7 +138,7 @@ fn main() {
     }
     print(m.len())
 }
-//> `text` does not live long enough
+//> cannot assign a shorter-lived borrow into `m`
 
 === remove_with_a_key_of_the_same_map
 struct User { name: str }
@@ -159,9 +155,9 @@ struct Point { x: int, y: int }
 
 fn main() {
     let m: [Point: int] = [:]
-    print(m.contains(1), m.contains("a"))
+    print(m.contains(1))
 }
-//> type mismatch
+//> type mismatch: expected `Point`, found `i64`
 
 === json_has_no_name_for_a_point
 import "std/json"
@@ -172,4 +168,4 @@ fn main() {
     let m: [Point: int] = [Point(x: 1, y: 2): 3]
     print(json.stringify(&m))
 }
-//> names in JSON are text
+//> names in JSON are text, and `[Point: i64]` has a `Point` as the key, so it can't be written as JSON

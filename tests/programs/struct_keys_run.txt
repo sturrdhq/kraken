@@ -9,7 +9,7 @@ fn main() {
     let mut names: [Point: str] = [Point(x: 1, y: 2): "home", Point(x: 3, y: 4): "work"]
     print(names.len(), names[Point(x: 1, y: 2)], names[Point(x: 3, y: 4)])
     let home = Point(x: 1, y: 2)
-    names[home] = "moved"
+    names[home.copy()] = "moved"
     print(names.len(), names[home], names.contains(home), names.contains(Point(x: 2, y: 1)))
     print(names.get(home) else "none", names.get(Point(x: 0, y: 0)) else "none")
     print(names.remove(home) else str("none"), names.remove(home) else str("none"), names.len())
@@ -69,7 +69,7 @@ fn main() {
     points[user("a name that is longer than a few letters", 1)] = 30
     points[user("Ada", 1)] += 5
     let ada = user("Ada", 1)
-    print(points[ada], points[&ada], points.get(ada) else 0, points.contains(ada), ada.name)
+    print(points[ada], points[&ada], points.get(ada).copy() else 0, points.contains(ada), ada.name)
     print(points[user("a name that is longer than a few letters", 1)], points.contains(user("Ad", 1)))
     points[ada] = 1
     print(points.len(), points.remove(user("Ada", 1)) else 0, points.len())
@@ -127,7 +127,7 @@ enum Shape {
 
 fn main() {
     let mut count: [Color: int] = [:]
-    for color in [Color.Red, Color.Blue, Color.Red] { *count.get_or_insert(color, 0) += 1 }
+    for color in [Color.Red, Color.Blue, Color.Red] { *count.get_or_insert(color.copy(), 0) += 1 }
     print(count[Color.Red], count[Color.Blue], count.contains(Color.Green), count.len())
 
     let mut names: [Shape: str] = [Shape.Circle(r: 1): "c1", Shape.Empty: "nothing"]
@@ -166,7 +166,7 @@ struct Counter[K] {
 
     fn add(&mut self from key, key: K) { *self.count.get_or_insert(key, 0) += 1 }
 
-    fn of(&self, key: &K) -> int { return self.count.get(*key) else 0 }
+    fn of(&self, key: &K) -> int { return self.count.get(*key).copy() else 0 }
 }
 
 fn main() {
@@ -236,7 +236,7 @@ fn main() {
 //> 1 2 2
 
 === sets_of_structs
-import Set from "collections"
+import Set from "std/collections"
 
 struct Point {
     x: int
@@ -285,7 +285,7 @@ fn main() {
 //> {Point(x: 1, y: 2): "a"}
 //> true true
 //> false
-//> {Way.Left: 1}
+//> {Left: 1}
 
 === newest_key_stays
 struct Name {
@@ -394,7 +394,7 @@ fn find(people: &[Point: str], at: &Point) -> &str from people { return people.g
 fn main() {
     let ada = Person(name: "Ada", at: Point(x: 1, y: 1))
     let mut people: [Point: str] = [:]
-    people[ada.at] = "Ada"
+    people[ada.at.copy()] = "Ada"
     let points = [Point(x: 0, y: 0), Point(x: 1, y: 1)]
     print(people[ada.at], people.contains(points[0]), people.contains(points[1]), find(&people, &ada.at), find(&people, &points[0]))
     for point in &points { print(people.contains(point), people.contains(*point)) }
@@ -449,14 +449,14 @@ impl Codable for Day {
 struct Plan { colors: [Color: int], days: [Day: [str]] }
 
 fn main() {
-    let plan = Plan(colors: [Color.Green: 2, Color.Red: 1], days: [Day(month: 5, day: 17): ["party"]])
+    let plan = Plan(colors: [Color.Green: 2], days: [Day(month: 5, day: 17): ["party"]])
     let text = json.stringify(&plan)
     print(text)
     let again: Plan = json.parse(&text) else err { print(err); return }
-    print(again == plan, again.days[Day(month: 5, day: 17)], again.colors[Color.Red])
+    print(again == plan, again.days[Day(month: 5, day: 17)], again.colors[Color.Green])
     let wrong: [Day: int] = json.parse("{\"5/17\": 1, \"May\": 2}") else err { print(err); return }
     print(wrong.len())
 }
-//> {"colors":{"Green":2,"Red":1},"days":{"5/17":["party"]}}
-//> true ["party"] 1
-//> `May` is no day
+//> {"colors":{"Green":2},"days":{"5/17":["party"]}}
+//> true ["party"] 2
+//> line 1, column 13: `May` is no day

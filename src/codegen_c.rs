@@ -9149,7 +9149,7 @@ impl<'a> CGenerator<'a> {
                     if it.bits() == 128 {
                         writeln!(self.out, "    v{dst} = kr_f64_to_{name}((double){v});").unwrap();
                     } else {
-                        // Every `f32` is also an `f64`, and from that, clang before version 20 needs half of the time or less.
+                        // Every `f32` is also an `f64`, and from that, clang 15 to 19 needs half of the time or less.
                         let v = if *from == FloatType::F32 && it.bits() == 64 { format!("(double){v}") } else { v };
                         writeln!(self.out, "    v{dst} = KR_FLOAT_TO({name}, {ct}, {v});").unwrap();
                     }
