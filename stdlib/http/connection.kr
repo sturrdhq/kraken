@@ -65,7 +65,7 @@ pub struct Connection {
     /// them (negative for no limit). `0` is the end of the connection.
     pub fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str {
         if let early = &self.early {
-            let size = early.with_lock(|bytes| bytes.give(buf, max))
+            let size: usize = early.with_lock(|bytes| bytes.give(buf, max))
             if size > 0 { return size }
             if max > 0 { self.early = none }
         }
