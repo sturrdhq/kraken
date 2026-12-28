@@ -2889,7 +2889,7 @@ fn main() {
 error: `show` only works with a function that gives a value
 ```
 
-**Fix:** Give a value in the last line of the closure, or use another function.
+**Fix:** Give a result with `return`, or use another function.
 
 ## Modules
 

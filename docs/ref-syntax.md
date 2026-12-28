@@ -102,7 +102,7 @@ fn main() {
 //> many
 ```
 
-The last line of a [closure](ref-closures.md), or of a block that gives a value, is its result. A function needs a `return` for that.
+The last line of a block that gives a value, such as in an [`if`](ref-if.md), is its result. A function needs a `return` for that. Write one in a [closure](ref-closures.md) with several lines too.
 
 ## Blocks
 
