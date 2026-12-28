@@ -373,6 +373,9 @@ pub(crate) fn c_flags(werror: bool) -> Vec<&'static str> {
             "-Werror=incompatible-pointer-types",
             "-Wno-error=incompatible-pointer-types-discards-qualifiers",
             "-Werror=int-conversion",
+            // Each part of a program only declares the functions it names. If one was missing, a clang before version 16
+            // would only warn and take 32 bits of the result.
+            "-Werror=implicit-function-declaration",
         ]
     });
     flags
