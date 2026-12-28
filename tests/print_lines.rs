@@ -127,14 +127,15 @@ fn weak(k: int) {
     print("after", k)
 }
 
-/// Lines of all sizes. Each one has to be one write.
-fn sizes() {
+/// Lines of all sizes. Each one has to be one write. With `only`, just the lines of this round.
+fn sizes(only: int?) {
     let mut plain: [Plain] = []
     for i in 0..100 {
         let text = many("line\n", i * i)
+        plain.push(Plain(n: i, name: text.copy()))
+        if (only else i) != i { continue }
         print(i, text, "end")
         print(f"{text}{i}")
-        plain.push(Plain(n: i, name: text.copy()))
         if i < 40 { print(plain, i) }
         print(text, text, i, text, 0.5, text, text, true, text)
     }
@@ -168,7 +169,7 @@ fn errors(k: int) {
 fn main() {
     let args = os.args()
     if args[1] == "sizes" {
-        sizes()
+        sizes(args.len() > 2 ? args[2].parse_int() : none)
         return
     }
     if args[1] == "full" {
@@ -233,21 +234,20 @@ fn check(way: &str, program: &Path, what: &str, tasks: usize, expected: impl Fn(
     assert!(wanted.is_empty(), "{way}, {what}: {} different lines are missing", wanted.len());
 }
 
-/// What `sizes` prints.
-fn sizes() -> Vec<String> {
+/// What `sizes` prints in each round.
+fn sizes() -> Vec<Vec<String>> {
     let mut plain: Vec<String> = Vec::new();
-    let mut lines = Vec::new();
-    for i in 0..100 {
+    let round = |i: usize| {
         let text = "line\n".repeat(i * i);
-        lines.push(format!("{i} {text} end\n"));
-        lines.push(format!("{text}{i}\n"));
+        let mut lines = vec![format!("{i} {text} end\n"), format!("{text}{i}\n")];
         plain.push(format!("Plain(n: {i}, name: \"{}\")", text.replace('\n', "\\n")));
         if i < 40 {
             lines.push(format!("[{}] {i}\n", plain.join(", ")));
         }
         lines.push(format!("{text} {text} {i} {text} 0.5 {text} {text} true {text}\n"));
-    }
-    lines
+        lines
+    };
+    (0..100).map(round).collect()
 }
 
 /// A socket keeps the writes apart. On macOS it only takes such large ones after this.
@@ -263,15 +263,23 @@ fn has_room(socket: &UnixDatagram) {
     }
 }
 
+/// One run for each round, because its lines have to fit into the socket: macOS gives an error if it is full.
 fn check_writes(way: &str, program: &Path) {
+    for (round, lines) in sizes().iter().enumerate() {
+        check_round(way, program, round, lines);
+    }
+}
+
+fn check_round(way: &str, program: &Path, round: usize, lines: &[String]) {
     let (ours, theirs) = UnixDatagram::pair().unwrap();
     for end in [&ours, &theirs] {
         has_room(end);
     }
-    let mut child = Command::new(program).arg("sizes").stdout(Stdio::from(OwnedFd::from(theirs))).spawn().unwrap();
+    let output = Stdio::from(OwnedFd::from(theirs));
+    let mut child = Command::new(program).args(["sizes", &round.to_string()]).stdout(output).spawn().unwrap();
     ours.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut buffer = vec![0; 1 << 20];
-    for line in sizes() {
+    for line in lines {
         let (mut read, mut writes) = (Vec::new(), 0);
         while read.len() < line.len() {
             let n = ours.recv(&mut buffer).unwrap();
@@ -294,7 +302,7 @@ fn check_slow_reader(way: &str, program: &Path) {
     let mut read = Vec::new();
     ours.read_to_end(&mut read).unwrap();
     assert!(child.wait().unwrap().success(), "{way}");
-    let wanted = sizes().concat();
+    let wanted = sizes().concat().concat();
     assert!(read == wanted.as_bytes(), "{way}: {} of {} bytes", read.len(), wanted.len());
 }
 
