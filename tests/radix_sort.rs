@@ -505,16 +505,16 @@ fn main() {
     let (out, c_src) = run_all_modes("all_ints", source);
     assert_eq!(out.trim(), "all-10-int-types-ok");
     for helper in [
-        "kr_radix_sort_i8",
-        "kr_radix_sort_u8",
-        "kr_radix_sort_i16",
-        "kr_radix_sort_u16",
-        "kr_radix_sort_i32",
-        "kr_radix_sort_u32",
-        "kr_radix_sort_i64",
-        "kr_radix_sort_u64",
-        "kr_radix_sort_isize",
-        "kr_radix_sort_usize",
+        "kr_sort_i8(",
+        "kr_sort_u8(",
+        "kr_sort_i16(",
+        "kr_sort_u16(",
+        "kr_sort_i32(",
+        "kr_sort_u32(",
+        "kr_sort_i64(",
+        "kr_sort_u64(",
+        "kr_sort_isize(",
+        "kr_sort_usize(",
     ] {
         assert!(c_src.contains(helper), "expected emitted C to contain {helper}");
     }
@@ -623,7 +623,7 @@ fn test_f64() {
             assert(xs[1] == -1e308)
             assert(xs[end - 2] == 1e308)
             assert(xs[end - 1] == f64.inf)
-            // Verify sign-bit preservation for -0.0 and +0.0 when radix sort runs (end >= 256)
+            // Both -0.0 and 0.0 are still there
             if end >= 256 {
                 let mut found_neg_zero = false
                 let mut found_pos_zero = false
@@ -658,7 +658,7 @@ fn test_f64() {
     verify_f64(&mut one_fin, 299)
     assert(one_fin[0] == -3.5)
 
-    // 100 finite + 200 NaNs (n >= 256, end < 256 -> falls through cleanly to PDQSort)
+    // 100 finite + 200 NaNs (n >= 256, end < 256: a short list without the nans)
     let mut mostly_nan: [f64] = []
     for i in 0..300usize {
         if i % 3 == 0 {
@@ -774,9 +774,9 @@ fn main() {
 
     let (out, c_src) = run_all_modes("floats", source);
     assert_eq!(out.trim(), "f64-f32-ok");
-    assert!(c_src.contains("kr_radix_sort_f64"));
-    assert!(c_src.contains("kr_radix_sort_f32"));
-    assert!(!c_src.contains("kr_radix_sort_i64"));
+    assert!(c_src.contains("kr_sort_f64("));
+    assert!(c_src.contains("kr_sort_f32("));
+    assert!(!c_src.contains("kr_sort_i64("));
 }
 
 #[test]
@@ -798,7 +798,7 @@ fn main() {
 "#;
     let (out, c_src) = run_all_modes("user_top_sort", top_level);
     assert_eq!(out.trim(), "top-level-ok");
-    assert!(!c_src.contains("kr_radix_sort_"));
+    assert!(!c_src.contains("kr_sort_"));
 
     let top_level_generic = r#"
 fn sort[T](xs: &mut [T]) {
@@ -816,7 +816,7 @@ fn main() {
 "#;
     let (out, c_src) = run_all_modes("user_top_generic_sort", top_level_generic);
     assert_eq!(out.trim(), "top-level-generic-ok");
-    assert!(!c_src.contains("kr_radix_sort_"));
+    assert!(!c_src.contains("kr_sort_"));
 
     // Case 3: User-owned local `collections/` module with generic `pub fn sort[T](values: &mut [T])`!
     let dir = TempDir::new("user_local_collections");
@@ -852,13 +852,13 @@ fn main() {
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "local-collections-ok");
     let c_src = emit_c(&dir.path, &main_kr);
     assert!(
-        !c_src.contains("kr_radix_sort_"),
+        !c_src.contains("kr_sort_"),
         "user's local collections::sort must not trigger radix sort specialization"
     );
 }
 
 #[test]
-fn non_primitive_std_sort_uses_pdqsort_with_zero_radix_code() {
+fn texts_and_wide_numbers_need_no_radix_sort() {
     let source = r#"
 import { is_sorted, sort } from "std/collections"
 
@@ -877,10 +877,6 @@ fn main() {
     assert(is_sorted(&views))
     assert(views[0] == "apple" && views[5] == "pear")
 
-    let mut chars: [char] = ['z', 'a', '🦀', 'é', '0']
-    sort(&mut chars)
-    assert(is_sorted(&chars))
-
     let mut big_i128: [i128] = []
     for i in 0..300 {
         big_i128.push(i == 0 ? i128.max : (i == 1 ? i128.min : ((300 - i) as i128)))
@@ -895,14 +891,14 @@ fn main() {
     sort(&mut big_u128)
     assert(is_sorted(&big_u128) && big_u128[0] == 1u128 && big_u128[299] == u128.max)
 
-    print("pdq-fallback-ok")
+    print("no-radix-ok")
 }
 "#;
-    let (out, c_src) = run_all_modes("pdq_fallback", source);
-    assert_eq!(out.trim(), "pdq-fallback-ok");
+    let (out, c_src) = run_all_modes("no_radix", source);
+    assert_eq!(out.trim(), "no-radix-ok");
     assert!(
-        !c_src.contains("kr_radix_sort_"),
-        "radix sort helpers must not be emitted when only non-radix types are sorted"
+        !c_src.contains("kr_radix_"),
+        "a program that sorts no numbers of up to 64 bits gets the code of the radix sort"
     );
     assert!(c_src.contains("kr_sort_texts_str(v0->data") && c_src.contains("kr_sort_texts_view(v0->data"));
 }
@@ -979,7 +975,7 @@ fn main() {
 "#;
     let (out, c_src) = run_all_modes("texts", source);
     assert_eq!(out.trim(), "texts-ok");
-    assert!(!c_src.contains("kr_radix_sort_"));
+    assert!(!c_src.contains("kr_radix_"));
 }
 
 #[test]
@@ -998,19 +994,19 @@ fn main() {
 "#,
     );
     let c_src = emit_c(&dir.path, &main_kr);
-    assert!(c_src.contains("kr_radix_sort_i64"));
+    assert!(c_src.contains("kr_sort_i64("));
     for absent in [
-        "kr_radix_sort_i8",
-        "kr_radix_sort_u8",
-        "kr_radix_sort_i16",
-        "kr_radix_sort_u16",
-        "kr_radix_sort_i32",
-        "kr_radix_sort_u32",
-        "kr_radix_sort_u64",
-        "kr_radix_sort_isize",
-        "kr_radix_sort_usize",
-        "kr_radix_sort_f32",
-        "kr_radix_sort_f64",
+        "kr_sort_i8(",
+        "kr_sort_u8(",
+        "kr_sort_i16(",
+        "kr_sort_u16(",
+        "kr_sort_i32(",
+        "kr_sort_u32(",
+        "kr_sort_u64(",
+        "kr_sort_isize(",
+        "kr_sort_usize(",
+        "kr_sort_f32(",
+        "kr_sort_f64(",
     ] {
         assert!(!c_src.contains(absent), "unexpected unused helper {absent} emitted");
     }
@@ -1272,12 +1268,13 @@ fn main() {
     let file = dir.write("main.kr", source);
     let c_src = emit_c(&dir.path, &file);
 
-    // Instrument allocations exclusively inside the emitted radix sort section
+    // Instrument allocations exclusively inside the emitted sort of numbers
     // to prove peak scratch <= 512 KB and zero net scratch leaks across 200k-element sorts.
-    let marker = "/* ============================================================================\n * Specialized O(n) Bounded-Memory Radix Sort Helpers\n * ============================================================================ */";
+    let marker = "__attribute__((__may_alias__)) kr_key";
     let start_idx = c_src
         .find(marker)
-        .expect("expected radix sort helpers section in emitted C");
+        .and_then(|at| c_src[..at].rfind("typedef "))
+        .expect("the sort of numbers in the emitted C");
     let end_marker = "\nint main(";
     let end_idx = c_src[start_idx..]
         .find(end_marker)
@@ -1349,6 +1346,28 @@ fn texts_in_all_three_ways() {
     let checked = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-DKR_SANITIZER_ACTIVE"];
     for (label, flags) in [("checked", &checked[..]), ("fast", &["-O3"])] {
         assert_eq!(compile_and_run_c(&dir.path, label, include_str!("sorting/check.c"), flags), "right\n", "{label}");
+    }
+}
+
+/// Every length up to 300 and some up to 102,000 for each type, against `qsort`, in the C code that a program really gets.
+#[test]
+fn numbers_of_every_type_in_short_and_long_lists() {
+    let types = ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64", "i128", "u128", "isize", "usize"];
+    let mut source = "import { sort } from \"std/collections\"\n\nfn main() {\n    let mut chars = ['b', 'a']\n    sort(&mut chars)\n".to_string();
+    for (at, ty) in types.iter().enumerate() {
+        let value = if ty.starts_with('f') { "1.5" } else { "1" };
+        source += &format!("    let mut v{at}: [{ty}] = [{value}, 0{}]\n    sort(&mut v{at})\n", &value[1..]);
+    }
+    source += "}\n";
+    let dir = TempDir::new("numbers_of_every_type");
+    let file = dir.write("main.kr", &source);
+    let program = emit_c(&dir.path, &file);
+    assert_eq!(program.matches("\nint main(").count(), 1);
+    let checked = program.replace("\nint main(", "\nint main_of_the_program(") + include_str!("sorting/numbers.c");
+    let runs = [("fast", vec!["-O3"]), ("checked", vec!["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"])];
+    for (label, mut flags) in runs {
+        flags.extend(["-lpthread", "-Wno-unused-function"]);
+        assert_eq!(compile_and_run_c(&dir.path, label, &checked, &flags), "right\n");
     }
 }
 
