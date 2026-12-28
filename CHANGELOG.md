@@ -15,6 +15,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Repaired
 
 - **The list of functions after a crash is complete in large release builds.** Since 0.4.0, functions could be missing in it, and some had no line: `called by closure 1 in main`, where `called by table at src/main.kr:21:12` belonged before it. It happened in programs so large that Kraken compiles them in several C files, when clang didn't put a small function into the one that calls it. `--debug` was right. If a call can't be found, the list now shows `...` there.
+- **A loop could miss that a method of your own changes a number**, and then not check a position in a list.
 
 ## 0.6.0
 
