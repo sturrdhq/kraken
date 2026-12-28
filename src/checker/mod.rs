@@ -1200,7 +1200,10 @@ impl<'a> FnChecker<'a> {
     fn pop_scope(&mut self) {
         self.scopes.pop();
         let first = self.scope_starts.pop().unwrap_or(0);
-        leave_out_from(&mut self.vars, first);
+        // Most blocks have no variable of their own, and then nothing can name one.
+        if first < self.vars.len() {
+            leave_out_from(&mut self.vars, first);
+        }
         for v in self.vars.iter_mut().skip(first) {
             v.holds_borrows.clear();
             v.shadowed = true;
@@ -1313,8 +1316,10 @@ struct ErrMeta {
 /// Leaves only the first `len` of `vars`, a list of all variables or a copy of one, because the others are gone. No entry
 /// can name one of those any more: the next variables get the same ids. Whatever shortens such a list goes through here.
 fn cut_vars(vars: &mut Vec<VarInfo>, len: usize) {
-    vars.truncate(len);
-    leave_out_from(vars, len);
+    if vars.len() > len {
+        vars.truncate(len);
+        leave_out_from(vars, len);
+    }
 }
 
 /// Leaves out what the variables hold of those from `first` on, which are gone. See `ExprInfo::leave_block`.
