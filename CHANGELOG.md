@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- On Linux with x86-64, a change in one place of a program can no longer make a loop in another function up to 10% slower. That happened because the loop was then at another place in memory.
+
 ## 0.4.1
 
 ### Also new
