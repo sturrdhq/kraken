@@ -29,6 +29,10 @@ pub struct ServerConfig {
     pub shutdown_timeout_ms: int
     // How many requests can come over one connection. 0 is for any number.
     pub max_requests_per_conn: int
+    // How many connections can be taken over at once, see `Response.take_over`. The next visitor who wants that gets a
+    // 503. 0 is for none. The ones that wait without a task count too. Each one with a task also counts for the limit of
+    // tasks, which is 16384 on many Linux computers. If they took all of them, nobody would get a normal page.
+    pub max_taken_connections: int
     // Whether the server stops cleanly after Ctrl+C, and when the system asks the program to end.
     pub handle_signals: bool
     // Whether each response gets the header `Date`, if it doesn't have it yet.
@@ -42,6 +46,7 @@ pub struct ServerConfig {
             max_waiting_bytes: standard_waiting_bytes(),
             shutdown_timeout_ms: 5000,
             max_requests_per_conn: 0,
+            max_taken_connections: 10000,
             handle_signals: true,
             add_date_header: true,
         )
@@ -53,6 +58,9 @@ pub struct ServerConfig {
         try check_time("shutdown_timeout_ms", self.shutdown_timeout_ms, 0)
         if self.max_requests_per_conn < 0 {
             fail str("`max_requests_per_conn` can't be less than 0")
+        }
+        if self.max_taken_connections < 0 {
+            fail str("`max_taken_connections` can't be less than 0")
         }
     }
 }
@@ -307,6 +315,8 @@ struct Site[A] {
     answer: fn(&A, &mut Request) -> Response
     config: ServerConfig
     waiting: Mutex[Waiting]
+    // How many connections are taken over.
+    taken: Mutex[int]
 }
 
 fn run[A](
@@ -317,7 +327,13 @@ fn run[A](
 ) fails str {
     try config.check()
     let waiting = sync.mutex(Waiting.new(config.max_waiting_bytes))
-    let site = Site(app: app, answer: answer, config: config, waiting: waiting)
+    let site = Site(
+        app: app,
+        answer: answer,
+        config: config,
+        waiting: waiting,
+        taken: sync.mutex(0),
+    )
     if listener.port() == 0u16 { fail str("the listener is closed") }
     if site.config.handle_signals { try net.stop_on_signals() }
     let last_ms = site.config.shutdown_timeout_ms
@@ -465,6 +481,8 @@ enum Next {
     // A large answer has its ticket already.
     // `silent_since` is there if the visitor hasn't read anything since then.
     RestOfAnswer(unsent: Unsent, ticket: Ticket?, silent_since: int?)
+    // The visitor has got the start of the response, and `run` does the rest.
+    TakenOver(run: fn(Connection), place: Shared[TakenPlace])
     // The visitor has got the last response, and still has to read it.
     End
     Nothing
@@ -646,6 +664,11 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             )
             stream.park_writing_with(moving_ms, reading, go_on_with_answer[A]) else _ { return }
         }
+        TakenOver(run, place) {
+            let conn = Connection.with_place(stream, rest_of_input(half), place)
+            // After a panic, only this connection is closed.
+            let _ = sync.catch_panic(run, conn)
+        }
         End {
             stream.shutdown_write() else _ { return }
             leave(stream, now + LAST_MS * 1000000, WakeReason.Ready)
@@ -653,6 +676,10 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
         Nothing {}
     }
 }
+
+/// Returns what has arrived after the last request. Everything else is freed here, because the function that gets the
+/// connection can run for days.
+fn rest_of_input[A](half: Half[A]) -> [u8] { return half.reader.rest() }
 
 /// Tells a visitor that there is no room for the rest of their request.
 fn refuse(stream: net.TcpStream, config: &ServerConfig) {
@@ -804,14 +831,22 @@ fn answer_all[A](
         // If the function has a panic, only this visitor notices.
         let answer = sync.catch_panic(
             answer_one[A],
-            Turn(site: site, request: request),
-        ) else Answer(response: Response.error(Status.InternalServerError), keep_open: false)
+            Turn(site: site, request: request, is_old: half.reader.is_old),
+        ) else Reply(response: Response.error(Status.InternalServerError), keep_open: false)
         half.visitor.count += 1
         let mut response = answer.response
         let keep_open = answer.keep_open &&
             half.visitor.count != config.max_requests_per_conn &&
             !net.stopping()
         let mut start = response.start(keep_open, date.text_for(&response, config))
+        if let run = response.then.take() {
+            if let place = take_place(&site.taken, config.max_taken_connections) {
+                stream.write_all(&start, config.write_timeout_ms) else _ { return Next.Nothing }
+                return Next.TakenOver(run, place)
+            }
+            response = Response.error(Status.ServiceUnavailable)
+            start = response.start(keep_open, date.text_for(&response, config))
+        }
         let mut ticket: Ticket? = none
         if !is_head && response.is_large() {
             // All that `keep` counts later. With less, an answer could end in the middle.
@@ -851,20 +886,25 @@ fn answer_all[A](
 struct Turn[A] {
     site: &Site[A]
     request: Request
+    // Whether it came with HTTP/1.0.
+    is_old: bool
 }
 
-struct Answer {
+struct Reply {
     response: Response
     keep_open: bool
 }
 
 /// Lets the function for the address answer. The request ends here, because sending can take long, and nobody
 /// needs it any more.
-fn answer_one[A](turn: Turn[A]) -> Answer {
+fn answer_one[A](turn: Turn[A]) -> Reply {
     let mut turn = turn
-    let response = (turn.site.answer)(&turn.site.app, &mut turn.request)
+    let mut response = (turn.site.answer)(&turn.site.app, &mut turn.request)
+    if response.then.is_some() || response.status == Status.SwitchingProtocols {
+        response = response.checked(&turn.request, turn.is_old)
+    }
     let keep_open = response.keeps_open(&turn.request)
-    return Answer(response: response, keep_open: keep_open)
+    return Reply(response: response, keep_open: keep_open)
 }
 
 /// The text for the header `Date`. It is the same for a whole second, so it isn't made again for each response.

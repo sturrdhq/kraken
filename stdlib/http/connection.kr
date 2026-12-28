@@ -1,7 +1,8 @@
 import "std/clock"
 import "std/net"
 import { WakeReason } from "std/net"
-import { Mutex } from "std/sync"
+import "std/sync"
+import { Mutex, Shared } from "std/sync"
 
 /// A connection that has left HTTP, such as for WebSockets. It works like `net.TcpStream`, with two differences:
 ///
@@ -25,14 +26,21 @@ import { Mutex } from "std/sync"
 /// needs less than 1 KB for each. The connection closes when it goes out of scope.
 pub struct Connection {
     stream: net.TcpStream
-    // What has arrived early, until `read` has given all of it. It belongs to the connection, so all handles have the same.
-    early: Mutex[Early]?
+    common: Common
     is_closed: bool
 
     /// `input` is what somebody has already read from `stream`, but not used.
     pub fn new(stream: net.TcpStream, input: [u8]) -> Connection {
+        return Connection.with_place(stream, input, none)
+    }
+
+    fn with_place(stream: net.TcpStream, input: [u8], place: Shared[TakenPlace]?) -> Connection {
         let early = input.is_empty() ? none : Mutex.new(Early(data: input, given: 0))
-        return Connection(stream: stream, early: early, is_closed: false)
+        return Connection(
+            stream: stream,
+            common: Common(early: early, place: place),
+            is_closed: false,
+        )
     }
 
     /// The address of the other side, such as `127.0.0.1`. Behind a proxy, this is the address of the proxy.
@@ -64,10 +72,10 @@ pub struct Connection {
     /// Adds the next bytes to the end of `buf`, at most `max`, and returns how many. It waits up to `timeout_ms` for
     /// them (negative for no limit). `0` is the end of the connection.
     pub fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str {
-        if let early = &self.early {
+        if let early = &self.common.early {
             let size = early.with_lock(|bytes| bytes.give(buf, max))
             if size > 0 { return size }
-            if max > 0 { self.early = none }
+            if max > 0 { self.common.early = none }
         }
         return try self.stream.read(buf, max, timeout_ms)
     }
@@ -110,10 +118,11 @@ pub struct Connection {
     ///
     /// Only one of them should read, because whoever reads first gets the next bytes, also those that arrived early.
     pub fn clone_handle(&self) -> Connection {
-        let early = if let early = &self.early { early.clone_handle() } else { none }
+        let early = if let early = &self.common.early { early.clone_handle() } else { none }
+        let place = if let place = &self.common.place { place.clone_handle() } else { none }
         return Connection(
             stream: self.stream.clone_handle(),
-            early: early,
+            common: Common(early: early, place: place),
             is_closed: self.is_closed,
         )
     }
@@ -127,7 +136,7 @@ pub struct Connection {
     /// the other side has got everything.
     pub fn close_now(&mut self, timeout_ms: int) {
         self.stream.close_now(timeout_ms)
-        self.early = none
+        self.common = Common(early: none, place: none)
         self.is_closed = true
     }
 
@@ -153,7 +162,7 @@ pub struct Connection {
         // A limit of 0 also starts a new task. Calling the handler here instead could go deeper and deeper, if it
         // reads only a little each time.
         let is_ready = self.has_early()
-        let parked = Parked(early: self.early, is_ready: is_ready, state: state, handler: handler)
+        let parked = Parked(common: self.common, is_ready: is_ready, state: state, handler: handler)
         try self.stream.park_with(is_ready ? 0 : timeout_ms, parked, wake[A])
     }
 
@@ -164,18 +173,43 @@ pub struct Connection {
         state: A,
         handler: fn(Connection, A, WakeReason),
     ) fails str {
-        let parked = Parked(early: self.early, is_ready: false, state: state, handler: handler)
+        let parked = Parked(common: self.common, is_ready: false, state: state, handler: handler)
         try self.stream.park_writing_with(timeout_ms, parked, wake[A])
     }
 
     fn has_early(&self) -> bool {
-        let early = &self.early else { return false }
+        let early = &self.common.early else { return false }
         return early.with_lock(|bytes| !bytes.data.is_empty())
     }
 }
 
 impl Debug for Connection {
     fn string(&self) -> str { return f"Connection({self.peer_ip()}, port {self.peer_port()})" }
+}
+
+/// What belongs to the connection, so that all handles have the same.
+struct Common {
+    // What has arrived early, until `read` has given all of it.
+    early: Mutex[Early]?
+    // Only the server gives one.
+    place: Shared[TakenPlace]?
+}
+
+/// A place among the connections that can be taken over. It goes back when the last handle is gone.
+struct TakenPlace {
+    taken: Mutex[int]
+
+    auto fn close(self) { self.taken.update(|count| *count -= 1) }
+}
+
+/// Returns `none` if there are `most` already.
+fn take_place(taken: &Mutex[int], most: int) -> Shared[TakenPlace]? {
+    let has_room = taken.with_lock(|count| {
+        if *count >= most { return false }
+        *count += 1
+        return true
+    })
+    return has_room ? sync.shared(TakenPlace(taken: taken.clone_handle())) : none
 }
 
 struct Early {
@@ -199,7 +233,7 @@ struct Early {
 
 /// What a connection keeps while it waits without a task.
 struct Parked[A] {
-    early: Mutex[Early]?
+    common: Common
     // There were early bytes, so the limit was 0 and says nothing.
     is_ready: bool
     state: A
@@ -212,6 +246,6 @@ fn call(conn: Connection, handler: fn(Connection, WakeReason), reason: WakeReaso
 
 fn wake[A](stream: net.TcpStream, parked: Parked[A], reason: WakeReason) {
     let is_closed = reason == WakeReason.Closed
-    let conn = Connection(stream: stream, early: parked.early, is_closed: is_closed)
+    let conn = Connection(stream: stream, common: parked.common, is_closed: is_closed)
     (parked.handler)(conn, parked.state, parked.is_ready && !is_closed ? WakeReason.Ready : reason)
 }
