@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=stdlib");
@@ -79,4 +79,26 @@ fn main() {
         }
     }
     writeln!(out, "];").expect("write FILES footer");
+
+    write_docs(&manifest_dir, &out_dir);
+}
+
+/// The pages for `kraken docs`. The lists that `scripts/build-docs.py` makes from the others would only be there twice,
+/// and nobody looks up a name in what was new in old versions.
+fn write_docs(manifest_dir: &Path, out_dir: &Path) {
+    println!("cargo:rerun-if-changed=docs");
+    let docs = fs::read_dir(manifest_dir.join("docs")).expect("read docs");
+    let names = docs.map(|entry| entry.expect("read docs").file_name().into_string().expect("name of a page"));
+    let mut pages: Vec<String> = names.filter_map(|name| Some(name.strip_suffix(".md")?.to_string())).collect();
+    pages.retain(|page| !["ref-a-to-z", "ref-all-methods", "changelog"].contains(&page.as_str()));
+    pages.sort();
+
+    let mut out = fs::File::create(out_dir.join("docs_files.rs")).expect("create docs_files.rs");
+    writeln!(out, "pub static PAGES: &[(&str, &str)] = &[").expect("write PAGES header");
+    for page in &pages {
+        println!("cargo:rerun-if-changed=docs/{page}.md");
+        let file = format!("/docs/{page}.md");
+        writeln!(out, "    ({page:?}, include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {file:?}))),").expect("write page");
+    }
+    writeln!(out, "];").expect("write PAGES footer");
 }
