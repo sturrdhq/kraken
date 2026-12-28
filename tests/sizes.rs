@@ -158,6 +158,7 @@ const PROGRAMS: &[(&str, &str, &str, i32)] = &[
     ("cases", include_str!("sizes/cases.kr"), include_str!("sizes/cases.txt"), 0),
     ("edges", include_str!("sizes/edges.kr"), include_str!("sizes/edges.txt"), 0),
     ("none_in_map", include_str!("sizes/none_in_map.kr"), include_str!("sizes/none_in_map.txt"), 0),
+    ("empty_in_map", include_str!("sizes/empty_in_map.kr"), include_str!("sizes/empty_in_map.txt"), 0),
 ];
 
 fn succeeds(command: &mut Command) -> String {

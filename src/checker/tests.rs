@@ -314,6 +314,34 @@ fn a_call_can_make_a_pointer_to_a_part() {
     }
 }
 
+/// A function that stores a pointer where it can't is no reason to leave out a mistake in another one.
+#[test]
+fn a_wrong_store_hides_no_other_mistake() {
+    let src = r#"struct F { list: &mut [&str], text: &mut str }
+
+struct Own { items: [int], view: &[int] }
+
+fn change(f: &mut F from t, t: &mut str) { f.text = t }
+
+fn wrong(o: &mut Own) { o.view = &o.items }
+
+fn main() {
+    let mut s = str("some text")
+    let mut other = str("other text")
+    let mut out: [&str] = []
+    if true {
+        let mut f = F(list: &mut out, text: &mut s)
+        change(&mut f, &mut other)
+    }
+    s.push_str(" that grows")
+    print(out.len())
+}
+"#;
+    let mut found: Vec<String> = refused(src).into_iter().map(|d| d.message).collect();
+    found.sort();
+    assert_eq!(found, ["cannot mutably borrow `s` while it is borrowed", "cannot store a borrow of `o` into `o` itself"]);
+}
+
 /// The variables of a block are gone when it ends, and what a pointer from there leads to stays locked.
 #[test]
 fn pointers_that_leave_a_block_forget_its_variables() {

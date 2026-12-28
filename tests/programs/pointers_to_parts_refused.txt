@@ -847,3 +847,27 @@ fn main() {
     print(kept[0][0])
 }
 //> cannot mutate `outer.inner.items` while it is borrowed
+
+=== replaced_text_is_kept
+struct F { list: &mut [&str], text: &mut str }
+
+struct R { r: &mut str }
+
+fn mix(f: &mut F from t, t: &mut str) {
+    let old = replace(&mut f.text, t)
+    f.list.push(old[0..4])
+}
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut other = str("other text")
+    let mut out: [&str] = []
+    let mut h = R(r: &mut s)
+    if true {
+        let mut f = F(list: &mut out, text: &mut *h.r)
+        mix(&mut f, &mut other)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot store a borrow of `f` into `f` itself

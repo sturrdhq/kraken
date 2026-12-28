@@ -10,6 +10,20 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **`kraken docs` finds more names without their type**: `kraken docs from_utf8` shows `str.from_utf8`. The fields of structs, the variants of enums and the short names of errors are there too, such as `handle_signals`, `NotTrusted` and `needs-newer-kraken`. For a typing mistake, only the beginning of a name or one word of it, it suggests the nearest ones: `from_utf` and `utf8` lead to `str.from_utf8`.
 
+## 0.5.1
+
+The compiler no longer crashes on some programs with a mistake, and large programs build faster. No change breaks programs.
+
+- The compiler no longer crashes on a closure in a function with a mistake in its declaration, or with a name that is taken. It shows the mistake.
+- After "cannot store a borrow of `x` into `x` itself", the mistakes in other functions are shown too. Some of them were left out until that one was repaired.
+- **If clang is stopped, Kraken says why.** Linux stops large programs when the memory is full, and before, a build then ended with "`clang` failed:" and an empty line. Now the error names the signal and says that there was most likely not enough memory. `kraken run` names the signal that stopped your program, and `kraken test` the one that stopped a test.
+
+### Faster
+
+- **The first build of a program with 60 functions or more is shorter**: Kraken only compiles the copies, comparisons and drops of types that the program needs, and the program's files no longer wait until SQLite and the runtime are compiled.
+- **A build with `--release` after a change in a large program is shorter**: a long C file is cut once more, so a changed function builds less code again.
+- **`std/toml` and `std/csv` are faster**: on Linux, a TOML file with 3.4 MB of settings is read in 21 ms instead of 79 (Rust: 96) and written in 6.8 instead of 25 (Rust: 173), and the program needs 30 MB for that instead of 63. A usual CSV file is read in about 80 % of the time and written in about 70 %, and one with 17 columns is read in about a third. The results and messages are the same. `print` of a `DateTime` now shows `1979-05-27T07:32:00Z`, as `to_text()` does.
+
 ## 0.5.0
 
 Programs can call web services, a page can send news to its visitors bit by bit, and files can stay open for writing. Three changes break programs.
