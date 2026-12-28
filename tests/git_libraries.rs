@@ -1279,6 +1279,16 @@ fn a_lock_that_hides_what_a_library_can_reach() {
         computer.kraken(args).has(&[]);
     }
     computer.write("shop/kraken.lock", &less);
+    // The editor says it too, at the import.
+    let main = computer.0.join("shop/src/main.kr");
+    let code = computer.read("shop/src/main.kr");
+    let said = editor(&computer, &[opened(&main, &code)]);
+    for message in ["doesn't say that `colors` 1.1.0 can reach files", "doesn't say that `names` 1.1.0 can reach files", "run `kraken add`"] {
+        assert_eq!(said.matches(message).count(), if message.starts_with("run") { 2 } else { 1 }, "{message}: {said}");
+    }
+    computer.write("shop/kraken.lock", &lock);
+    assert!(!editor(&computer, &[opened(&main, &code)]).contains("doesn't say"));
+    computer.write("shop/kraken.lock", &less);
     computer.kraken("add").says(&["colors 1.1.0: files (names, in src/c.kr:2:36)", "`kraken add --allow files`"]);
     assert_eq!(computer.lock(), less);
     computer.kraken("add --allow files").has(&["changed github.com/ada/names 1.1.0, which can also reach files (std/fs, in "]);

@@ -175,6 +175,34 @@ fn the_header_that_is_used() {
     }
 }
 
+/// With `pub`, a module can use a function, a struct or a constant of C that another module has declared.
+#[test]
+fn names_of_c_from_another_module() {
+    let project = Project::with(&[
+        MANIFEST,
+        ("src/main.kr", "import \"draw\"\nimport \"sdl\"\nimport \"colors\"\nfn main() { draw.all(); print(sdl.ticks(), colors.first()) }\n"),
+        ("src/sdl/sdl.h", "static inline int ticks(void) { return 7; }\nstruct color { int r; };\n#define RED 3\n"),
+        ("src/sdl/one.kr", "extern \"C\" from \"sdl.h\" {\n    pub fn ticks() -> i32\n    pub struct color { r: i32 }\n    pub const RED: i32\n}\n"),
+        ("src/sdl/two.kr", "pub fn twice() -> i32 { return ticks() * 2 }\n"),
+        ("src/draw/d.kr", "import \"sdl\"\npub fn all() { print(sdl.ticks()) }\n"),
+        ("src/colors/c.kr", "import \"sdl\"\npub fn first() -> i32 { return sdl.color(r: 1).r }\npub fn red() -> i32 { return sdl.RED }\n"),
+        ("src/plain/p.kr", "pub fn plain() {}\n"),
+    ]);
+    let want = "main    C code
+  C code: draw, in src/main.kr:4:18
+  C code: sdl, in src/main.kr:4:35
+  C code: colors, in src/main.kr:4:51
+draw    C code
+  C code: sdl, in src/draw/d.kr:2:26
+sdl     C code
+  C code: src/sdl/sdl.h, in src/sdl/one.kr:1:17
+colors  C code
+  C code: sdl, in src/colors/c.kr:2:36, and in 1 more place
+plain   nothing outside of the program
+";
+    assert_eq!(project.list(), want);
+}
+
 /// With a mistake anywhere, the list could have a gap.
 #[test]
 fn no_list_with_mistakes() {

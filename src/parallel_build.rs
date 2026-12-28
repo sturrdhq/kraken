@@ -1829,6 +1829,15 @@ KR_UNUSED static inline void kr_print_strview(KrStrView v, char after) { kr_prin
 KR_UNUSED static inline void kr_show_room(KrStr* to, bool prints) {
     if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) kr_show_out(to);
 }
+KR_UNUSED static inline void kr_show_own(KrStr* to, KrStr text, bool prints) {
+    size_t copy = text.len < 16u ? 16u : text.len;
+    if (!prints && to->ptr == NULL && text.len > 0 && text.cap <= copy) {
+        *to = text;
+        return;
+    }
+    kr_show_str(to, kr_str_as_view(&text), prints);
+    kr_str_drop(&text);
+}
 KR_UNUSED static inline void kr_show_crashed(const bool* crashes) {
     if (KR_UNLIKELY(*crashes)) kr_show_stop();
 }
