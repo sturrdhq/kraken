@@ -102,6 +102,8 @@ struct Function<'a> {
     sig: &'a FnSig,
     header: &'a Ident,
     is_used: bool,
+    /// The program calls it itself, so the small function is only there for the comparison.
+    is_called_itself: bool,
     /// For each parameter, the function that C calls if it is one.
     callbacks: Vec<Option<Callback>>,
 }
@@ -127,6 +129,8 @@ pub enum Place {
     Given(usize, usize, usize),
     /// What the function that C calls gives back.
     Gives(usize, usize),
+    /// The question whether a program can call the function by its name.
+    ByName(usize),
 }
 
 impl Place {
@@ -135,7 +139,7 @@ impl Place {
         match self {
             Place::Header | Place::Same(_) | Place::Const(_) => None,
             Place::Struct(_) | Place::Field(..) | Place::Whole(_) => None,
-            Place::Function(i) | Place::NoResult(i) | Place::Result(i) => Some(i),
+            Place::Function(i) | Place::NoResult(i) | Place::Result(i) | Place::ByName(i) => Some(i),
             Place::Param(i, _) | Place::Given(i, ..) | Place::Gives(i, _) => Some(i),
         }
     }
@@ -158,6 +162,8 @@ pub struct Guesses {
     only_names: HashSet<usize>,
     /// The answers that depend on the place in the C file, such as `__LINE__`, or on the time. Nothing can check those.
     unchecked: HashSet<usize>,
+    /// The functions that a program can't call by their name.
+    pub not_by_name: HashSet<usize>,
 }
 
 pub struct CError {
@@ -302,7 +308,8 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
                     let sig = registry.functions.get(&name)?;
                     let params = sig.params.iter().zip(&decl.params);
                     let callbacks = params.map(|((_, ty, _), written)| Callback::new(ty, &written.ty)).collect();
-                    found.functions.push(Function { decl, sig, header: &block.header, is_used, callbacks });
+                    let is_called_itself = registry.calls_itself(&name);
+                    found.functions.push(Function { decl, sig, header: &block.header, is_used, is_called_itself, callbacks });
                 }
                 _ => {}
             }
@@ -353,6 +360,35 @@ impl CFile<'_> {
     /// Whether the program needs a C file for it. Constants are only values in the code of Kraken.
     pub fn has_object(&self) -> bool {
         !self.functions.is_empty() || !self.structs.is_empty()
+    }
+
+    /// The functions that clang has to say more about, with their numbers.
+    fn asked_functions(&self) -> impl Iterator<Item = (usize, &Function<'_>)> {
+        self.functions.iter().enumerate().filter(|(_, f)| f.is_asked())
+    }
+
+    pub fn has_asked_functions(&self) -> bool {
+        self.asked_functions().next().is_some()
+    }
+
+    pub fn ask_for_functions(&self, lines: &mut Lines, guesses: &Guesses) {
+        lines.add(None, "#define KR_TEXT(kr_x) #kr_x");
+        lines.add(None, "#define KR_WITH(kr_start, kr_x) KR_TEXT(kr_start) #kr_x");
+        lines.add(None, "#define KR_NAME(kr_x) KR_WITH(__USER_LABEL_PREFIX__, kr_x)");
+        for (i, f) in self.asked_functions().filter(|(i, _)| !guesses.not_by_name.contains(i)) {
+            f.add_question(lines, i);
+        }
+    }
+
+    /// For each function that clang was asked about, its full name and whether a program can call it by its name in C.
+    /// `types` are the ones that clang has shown, and `needed` is what the object file with the questions needs from others:
+    /// a function with its code in the header isn't in there.
+    pub fn called_by_name(&self, types: &HashMap<usize, String>, needed: &HashSet<&str>) -> Vec<(String, bool)> {
+        let is = |(i, f): (usize, &Function)| {
+            let is_right = types.get(&i).is_some_and(|ty| f.has_type(ty)) && needed.contains(&f.decl.name.name[..]);
+            (f.sig.name.clone(), is_right)
+        };
+        self.asked_functions().map(is).collect()
     }
 
     pub fn build(&self, settings: &Settings, answered: &Answered, release: bool) -> Result<Kept, Problem> {
@@ -751,6 +787,42 @@ impl CFile<'_> {
 }
 
 impl Function<'_> {
+    /// Whether it takes or gives a struct, and could be called by its name. What only clang knows isn't in this.
+    fn is_asked(&self) -> bool {
+        let mut types = self.sig.params.iter().map(|(_, ty, _)| ty).chain([&self.sig.return_type]);
+        let is_own = |name: &str| name.starts_with("kr_") || name.starts_with("_kr_");
+        // The small function makes any `bool` of C 0 or 1. The names of Kraken are in the same file as the call.
+        self.sig.return_type != Type::Bool
+            && !is_own(&self.decl.name.name)
+            && types.any(|ty| matches!(ty, Type::Struct(_)))
+            && self.callbacks.iter().all(Option::is_none)
+            && !self.decl.params.iter().any(|param| param.ty.is_c_part())
+    }
+
+    /// Adds the lines with which clang says what the function is. The first one is a mistake if the header gives it another
+    /// name for the linker. The second one needs the function, and the warning about it has the type.
+    fn add_question(&self, lines: &mut Lines, i: usize) {
+        let name = &self.decl.name.name;
+        lines.add(None, &format!("#ifndef {name}"));
+        lines.add(Some(Place::ByName(i)), &format!("extern __typeof__({name}) {name} __asm__(KR_NAME({name}));"));
+        lines.add(Some(Place::ByName(i)), &format!("void (*kr_by_name_{i})(struct kr_type) = {name};"));
+        lines.add(None, "#endif");
+    }
+
+    /// Whether a call with the types of Kraken does the same as one with those of the header, where the function has the type
+    /// `text`. The small function checks which struct it is.
+    fn has_type(&self, text: &str) -> bool {
+        // Such as another way of passing arguments.
+        if text.contains("__attribute__") {
+            return false;
+        }
+        let Some(CSignature { result, params }) = CSignature::read(text) else { return false };
+        let ours = self.sig.params.iter().map(|(_, ty, _)| ty);
+        params.len() == self.sig.params.len()
+            && ours.zip(&params).all(|(ty, c)| goes_like(ty, c))
+            && goes_like(&self.sig.return_type, &result)
+    }
+
     /// Adds the small C function that the program calls instead of this one.
     fn add_to(&self, lines: &mut Lines, i: usize, file: &CFile, guesses: &Guesses) {
         // With the parentheses, C takes the function and not a macro with the same name.
@@ -770,8 +842,11 @@ impl Function<'_> {
         };
         let each: Vec<String> = self.sig.params.iter().enumerate().map(param).collect();
         let params = if each.is_empty() { "void".to_string() } else { each.join(", ") };
-        // One that nothing calls is only compared, so its library isn't needed.
-        let linkage = if self.is_used { "__attribute__((visibility(\"hidden\")))" } else { "__attribute__((unused)) static" };
+        // One that nobody calls is only compared, so its library isn't needed.
+        let linkage = match self.is_used && !self.is_called_itself {
+            true => "__attribute__((visibility(\"hidden\")))",
+            false => "__attribute__((unused)) static",
+        };
         let has_result = self.sig.return_type != Type::Void;
         let result = if has_result { plain(&self.sig.return_type) } else { "void".to_string() };
         let struct_given = file.struct_of(&self.sig.return_type);
@@ -1418,6 +1493,30 @@ pub fn read_messages(output: &str, source: &Temporary, lines: &Lines, words: &[&
         });
     }
     errors
+}
+
+/// Whether clang passes a value of a C type just like one of `ty`. A smaller number has to be the same type, because the
+/// rest of the register depends on that.
+fn goes_like(ty: &Type, c: &str) -> bool {
+    match ty {
+        Type::Struct(_) => !c.contains(['*', '(']),
+        Type::Void => c == "void",
+        Type::Bool => c == "_Bool" || c == "bool",
+        Type::Float(FloatType::F32) => c == "float",
+        Type::Float(FloatType::F64) => c == "double",
+        Type::Int(int) => match int {
+            IntType::I8 => c == "signed char",
+            IntType::U8 => c == "unsigned char",
+            IntType::I16 => c == "short",
+            IntType::U16 => c == "unsigned short",
+            IntType::I32 => c == "int",
+            IntType::U32 => c == "unsigned int",
+            IntType::I64 | IntType::Isize => c == "long" || c == "long long",
+            IntType::U64 | IntType::Usize => c == "unsigned long" || c == "unsigned long long",
+            IntType::I128 | IntType::U128 => false,
+        },
+        _ => c.contains('*') && !c.contains(['(', '^']),
+    }
 }
 
 /// The type of a C function, such as `int (const char *, sqlite3 **)`.

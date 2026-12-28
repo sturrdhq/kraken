@@ -1408,6 +1408,8 @@ pub struct TypeRegistry {
     pub c_layouts: HashMap<String, CLayout>,
     /// The functions that are written in C.
     pub c_functions: HashSet<String>,
+    /// Those of them that take or give a struct, and that clang says a program can call by their name in C.
+    pub c_by_name: HashSet<String>,
     /// What each parameter of a C function is, if one of them is a `clicked.data`.
     pub c_params: HashMap<String, Vec<CParam>>,
     /// The types of function values that can be a closure with variables of its own. Such a value has a counter, see
@@ -3496,6 +3498,32 @@ impl TypeRegistry {
     pub fn way_from_c(&self, name: &str) -> CWay {
         let size = self.c_layouts[name].size;
         if size > 4 * IN_REGISTERS || self.is_all_known(name) { CWay::Itself } else { CWay::Words(size.div_ceil(8)) }
+    }
+
+    /// Whether the program calls this C function itself, and not through a small one that knows the header. Then a struct
+    /// isn't copied for the small one. For that, clang has to pass the struct in Kraken just like the one in C.
+    pub fn calls_itself(&self, function: &str) -> bool {
+        let sig = self.functions.get(function).filter(|_| self.c_by_name.contains(function));
+        sig.is_some_and(|sig| {
+            let mut types = sig.params.iter().map(|(_, ty, _)| ty).chain([&sig.return_type]);
+            types.all(|ty| !matches!(ty, Type::Struct(name) if self.c_layouts[name].size == 0 || !self.is_all_known(name)))
+        })
+    }
+
+    /// Whether a C function on ARM gets the address of a copy if a program gives it this struct. Four `f64` go in registers.
+    pub fn goes_by_address(&self, name: &str) -> bool {
+        let size = self.c_layouts[name].size;
+        size > 2 * IN_REGISTERS || size > IN_REGISTERS && !(self.is_all_float(name) && self.smallest_part(name) == 8)
+    }
+
+    /// The size of the smallest number in a struct of C.
+    pub fn smallest_part(&self, name: &str) -> usize {
+        let fields = self.structs[name].fields.iter().zip(&self.c_layouts[name].fields);
+        let sizes = fields.map(|((_, ty, _), place)| match ty.in_arrays() {
+            Type::Struct(inner) => self.smallest_part(inner),
+            _ => place.align,
+        });
+        sizes.min().unwrap_or(1)
     }
 
     /// Whether everything in a struct is an `f32` or an `f64`.

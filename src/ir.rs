@@ -2762,8 +2762,17 @@ impl<'a> FnLowerer<'a> {
     fn keep_value(&mut self, name: &Ident, ty: Type, value: LocalId) -> LocalId {
         let value = self.coerce_if_needed(value, &ty);
         self.consume_temp(value);
+        let is_struct = matches!(ty, Type::Struct(_));
         let variable = self.new_local(&name.name, ty);
-        self.emit(IrInst::CopyLocal { dst: variable, src: value });
+        match self.blocks[self.cur_bb].insts.last_mut() {
+            // C can write a struct right into the variable.
+            Some(IrInst::Call { dst: Some(dst), callee: IrCallee::Function(function), .. })
+                if is_struct && *dst == value && self.registry.calls_itself(function) =>
+            {
+                *dst = variable;
+            }
+            _ => self.emit(IrInst::CopyLocal { dst: variable, src: value }),
+        }
         variable
     }
 

@@ -1,0 +1,144 @@
+import "std/c"
+
+extern "C" from "calls.h" {
+    struct big { a: i64, b: i64, c: i64 }
+    struct point { x: f32, y: f32 }
+    struct quad { x: f64, y: f64, z: f64, w: f64 }
+    struct flags { on: bool, n: i8 }
+    struct partly { a: i64, b: i64, .. }
+    union any { n: i64, d: f64 }
+    struct wide { a: i64, b: i64, .. }
+    struct large { all: [i64; 40] }
+    struct div_t { quot: i32, rem: i32 }
+    fn make(a: i64) -> big
+    fn sum(b: big) -> i64
+    fn step(b: big) -> big
+    fn spoil(b: big) -> i64
+    fn spoil_both(a: big, b: big) -> i64
+    fn turn(p: point, by: f32) -> point
+    fn scale(q: quad, by: f64) -> quad
+    fn flip(f: flags) -> flags
+    fn grow(l: large) -> large
+    fn with_numbers(a: i8, b: u8, c: i16, d: u16, e: i32, f: u32, g: bool, h: big) -> i64
+    fn with_text(text: *u8, b: big, out: *mut i64) -> i64
+    fn nothing(b: big)
+    fn kept() -> big
+    fn div(a: i32, b: i32) -> div_t
+
+    fn labelled(b: big) -> i64
+    fn in_header(b: big) -> i64
+    fn inlined(b: big) -> i64
+    fn renamed(b: big) -> i64
+    fn only_macro(b: big) -> i64
+    fn both_ways(b: big) -> i64
+    fn many(b: big) -> i64
+    fn is_one(b: big) -> bool
+    fn with_color(b: big, c: u32) -> i64
+    fn take_partly(p: partly) -> i64
+    fn give_partly(a: i64) -> partly
+    fn take_any(a: any) -> i64
+    fn take_wide(w: wide) -> i64
+    fn weak_one(b: big) -> i64
+    fn used_early(b: big) -> i64
+    fn kr_panic(b: big) -> i64
+    fn other_way(b: big, n: i64) -> i64
+}
+
+struct Scene { view: big, count: int }
+
+fn sum_of(b: &big) -> i64 { return b.a + b.b + b.c }
+
+/// C changes what it gets. That must never be a variable of the program.
+fn copies() {
+    let b = make(1)
+    print(spoil(b), spoil(b), sum_of(&b))
+    print(spoil_both(b, b), spoil_both(b, make(5)), spoil_both(make(5), b), sum_of(&b))
+    let mut total = 0i64
+    let once = make(3)
+    for i in 0..3 {
+        total += spoil(once) + spoil(make(i)) + spoil(step(once))
+    }
+    print(total, sum_of(&once))
+    let later = make(7)
+    if total > 0 { print(spoil(later)) }
+    print(spoil(later), sum_of(&later))
+}
+
+fn loops() {
+    let mut a = big(a: 0, b: 1, c: 2)
+    for _ in 0..4 { a = step(a) }
+    print(a.a, a.b, a.c)
+    let mut t = 0i64
+    for _ in 0..4 {
+        let b = step(a)
+        t += b.a
+        a = b
+    }
+    print(a.a, a.b, a.c, t)
+    for i in 0..4 {
+        let mut b = step(a)
+        b.b += i
+        let old = b.c
+        a = b.copy()
+        a.c = old - 1
+        t += sum(step(b)) + spoil(a) + sum_of(&b)
+    }
+    print(a.a, a.b, a.c, t)
+    let mut l = large(all: [1; 40])
+    for i in 0..3 {
+        let mut next = grow(l)
+        next.all[i] += 5
+        l = grow(next)
+        l.all[39] -= 1
+    }
+    print(l.all[0], l.all[1], l.all[2], l.all[3], l.all[38], l.all[39])
+    let mut scene = Scene(view: make(1), count: 0)
+    let mut list = [make(1), make(2)]
+    for i in 0..3 {
+        scene.view = step(scene.view)
+        list[i % 2] = step(list[i % 2])
+        scene.count += 1
+    }
+    print(scene.view.a, scene.view.c, scene.count, list[0].c, list[1].c)
+}
+
+fn main() {
+    copies()
+    loops()
+    let p = turn(point(x: 1.5, y: 2.0), 3.0)
+    let q = scale(quad(x: 1.0, y: 2.0, z: 3.0, w: 4.0), 0.5)
+    let f = flip(flip(flags(on: false, n: -3i8)))
+    print(p.x, p.y, q.x, q.w, f.on, f.n, flip(f).on)
+    let b = make(1)
+    let mut out = 0i64
+    let text = c.text("A") else { return }
+    print(
+        with_numbers(-1i8, 200u8, -300i16, 60000u16, -5i32, 4000000000u32, true, b),
+        with_text(&text, b, &mut out),
+        out,
+    )
+    nothing(b)
+    let first = kept()
+    let second = kept()
+    print(first.a, second.a, div(-17, 5).quot, div(-17, 5).rem)
+
+    print(
+        labelled(b),
+        in_header(b),
+        inlined(b),
+        renamed(b),
+        only_macro(b),
+        both_ways(b),
+        many(b),
+        is_one(b),
+    )
+    print(
+        with_color(b, 1u32),
+        take_partly(give_partly(3)),
+        take_any(any(n: 9)),
+        weak_one(b),
+        used_early(b),
+        kr_panic(b),
+        other_way(b, 5),
+    )
+}
