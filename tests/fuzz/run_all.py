@@ -854,7 +854,7 @@ def main():
         ),
         (
             "hiddenpointer",
-            [py, os.path.join(FUZZ_DIR, "hiddenpointer.py"), kraken, os.path.join(tmp, "hidden")] + ["--quick"] * args.quick,
+            [py, os.path.join(FUZZ_DIR, "hiddenpointer.py"), kraken, os.path.join(tmp, "hidden")] + [f"--quick={seed}"] * args.quick,
             lambda out: [],
         ),
         (

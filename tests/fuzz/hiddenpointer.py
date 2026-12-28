@@ -5,7 +5,7 @@ random. Each wrong program has a twin that has to be accepted, with other data o
   LOCK  a pointer to what is locked is stored outside of the lock
   TYPES a pointer goes through generic structs, enums, methods, traits and iterators, with the types in the same file and in a second one
   SAYS  a signature leaves out that a pointer is kept. Here only the wrong program is written.
-Usage: hiddenpointer.py <kraken> <out> [--quick]. With --quick, it takes every sixth of them."""
+Usage: hiddenpointer.py <kraken> <out> [--quick[=TURN]]. With --quick, it takes about a tenth: each way and each type at least once, and all of SAYS. Another TURN takes others."""
 import collections, concurrent.futures as cf, os, re, sys
 from ask import ask
 from jobs import JOBS
@@ -160,8 +160,8 @@ SAYS = {
 'result of a function value': ('fn second(a: &[int], b: &[int]) -> &[int] from b { return b }', 'let f: fn(&[int], &[int]) -> &[int] = second\nlet p = f(&ys, &xs)', 'p[0]'),
 'generic result of a function value': ('fn use_[A, B, R](f: fn(A, B) -> R, a: A, b: B) -> R { return f(a, b) }', 'let p = use_(|a: &[int], b: &[int]| b, &ys, &xs)', 'p[0]'),
 'generic, from only one': ('fn use_[A, B, R](f: fn(A, B) -> R, a: A, b: B) -> R from a { return f(a, b) }', 'let p = use_(|a: &[int], b: &[int]| b, &ys, &xs)', 'p[0]'),
-'closure keeps it': ('fn each[T](xs: &[T], f: fn(&T)) { for x in xs { f(x) } }', 'let l = [&xs]\nlet mut p: &[int] = &ys\neach(&l, |x| { p = *x })', 'p[0]'),
-'closure keeps the parameter': ('fn each[T](xs: [T], f: fn(&T)) { for x in &xs { f(x) } }', 'let mut p: &[int] = &ys\neach([[1, 2]], |x| { p = x })\nos = [4]', 'p[0]'),
+'closure keeps it': ('fn each[T](xs: &[T], f: &mut fn(&T)) { for x in xs { f(x) } }', 'let l = [&xs]\nlet mut p: &[int] = &ys\neach(&l, |x| { p = *x })', 'p[0]'),
+'closure keeps the parameter': ('fn each[T](xs: [T], f: &mut fn(&T)) { for x in &xs { f(x) } }', 'let mut p: &[int] = &ys\neach([[1, 2]], |x| { p = x })\nos = [4]', 'p[0]'),
 'iterator of its own': ('struct It[T] { list: [T]\nat: usize\nfn next(&mut self) -> (&T)? { if self.at == self.list.len() { return none }\nself.at += 1\nreturn &self.list[self.at - 1] } }', 'let mut p: &[int] = &ys\nfor x in It(list: [[1], [2]], at: 0) { p = x }\nos = [4]', 'p[0]'),
 'iterator that is changed': ('struct It[T] { list: [T]\nat: usize\nfn next(&mut self) -> (&T)? { if self.at == self.list.len() { return none }\nself.at += 1\nreturn &self.list[self.at - 1] } }', 'let mut it = It(list: [[1], [2]], at: 0)\nlet p = it.next() else { return }\nit.list = []', 'p[0]'),
 'task gives a pointer': ('import "std/sync"\nfn give(x: [int]) -> &[int] { return &x }', 'let t = sync.spawn(|| give([1]))\nlet p = t.wait()', 'p[0]'),
@@ -169,12 +169,16 @@ SAYS = {
 'static text, then own': ('import "std/sync"', 'let s = str("a")\nlet t = sync.spawn(|| s[0..1])\nlet p = t.wait()\nxs = [7]', 'p'),
 'shared in a generic struct, moved': ('import "std/sync"\nimport { Shared } from "std/sync"\nstruct C[T] { s: Shared[T]\nfn look(&self) -> &T { return self.s.get() }\nfn into(self) -> Shared[T] { return self.s } }', 'let c = C(s: sync.shared([1, 2]))\nlet p = c.look()\nlet t = sync.spawn(|| c.into().get()[0])', 'p[0]'),
 'lock in a generic struct': ('import "std/sync"\nimport { Mutex } from "std/sync"\nstruct C[T] { m: Mutex[T]\nfn with[R](&self, f: fn(&mut T) -> R) -> R { return self.m.with_lock(f) } }', 'let c = C(m: sync.mutex([1, 2]))\nlet p = c.with(|v| &*v)', 'p[0]'),
-'lock in a generic function': ('import "std/sync"\nimport { Mutex } from "std/sync"\nfn with_[T, R](m: &Mutex[T], f: fn(&mut T) -> R) -> R { return m.with_lock(f) }', 'let m = sync.mutex([1, 2])\nlet p = with_(&m, |v| &v[0..1])', 'p[0]'),
-'lock, stored by a generic function': ('import "std/sync"\nimport { Mutex } from "std/sync"\nfn with_[T](m: &Mutex[T], f: fn(&mut T)) { m.update(f) }', 'let m = sync.mutex([1, 2])\nlet mut p: &[int] = &ys\nwith_(&m, |v| { p = v })', 'p[0]'),
+'lock in a generic function': ('import "std/sync"\nimport { Mutex } from "std/sync"\nfn with_[T, R](m: &Mutex[T], f: fn(&mut T) -> R) -> R { return m.with_lock(f) }', 'let m = sync.mutex([1, 2])\nlet p = with_(&m, |v| v[0..1])', 'p[0]'),
+'lock, stored by a generic function': ('import "std/sync"\nimport { Mutex } from "std/sync"\nfn with_[T](m: &Mutex[T], f: &mut fn(&mut T)) { m.update(|v| f(v)) }', 'let m = sync.mutex([1, 2])\nlet mut p: &[int] = &ys\nwith_(&m, |v| { p = v })', 'p[0]'),
 'lock, update_with a holder': ('import "std/sync"\nstruct V { p: &[int] }', 'let m = sync.mutex([1, 2])\nlet mut h = V(p: &ys)\nm.update_with(&mut h, |v, h| { h.p = v })', 'h.p[0]'),
 'lock, update_with a generic': ('import "std/sync"\nimport { Mutex } from "std/sync"\nfn go[T, A](m: &Mutex[T], a: A, f: fn(&mut T, A)) { m.update_with(a, f) }\nstruct V { p: &[int] }', 'let m = sync.mutex([1, 2])\nlet mut h = V(p: &ys)\ngo(&m, &mut h, |v, h| { h.p = v })', 'h.p[0]'),
 'catch_panic keeps it': ('import "std/sync"', 'let mut p: &[int] = &ys\nlet r = sync.catch_panic(|| { let z = [1]\np = &z\nreturn 1 })', 'p[0]'),
 }
+# What the compiler says about a pointer. A wrong program that is refused for a mistake in writing would look like a good one.
+ABOUT = re.compile(r"while it is (mutably )?borrowed|shorter-lived borrow|(stores|store|can return|cannot return) a borrow|already moved|across tasks|a task can't give|closure can't (take .* along|store a pointer)"
+                   r"|from a mutex lock|but the trait doesn't say that|type mismatch: expected .* found .* from ")
+ALSO = {'catch_panic keeps it'}  # `catch_panic` takes a closure that can't change anything outside, so there is a second message
 
 
 def programs():
@@ -205,8 +209,20 @@ def programs():
     for name, (top, do, read) in SAYS.items(): yield name, True, {'main': '\n'.join([top, 'fn main() {', 'let mut xs = [1, 2]', 'let mut os = [3]', 'let ys = [5]', do, *['xs = [7, 8, 9]'] * ('xs' in do and 'xs = ' not in do), f'print({read})', '}']) + '\n'}
 
 
+def some(turn):
+    """The names for --quick."""
+    def pairs(A, B, before=''):
+        """Each of `A` and each of `B` is in it, because this goes through the table from corner to corner, twice."""
+        n = min(len(A), len(B)); return [f'{before}{a}, {b}' for i, a in enumerate(A) for j, b in enumerate(B) if (i - j + turn) % n in (0, n // 2)]
+    ways = ['&', '&, two files', '&mut ', '&mut , two files']
+    types = [f'{t}, {ways[(i + turn) % (2 if t == "stack to stack" else 4)]}' for i, t in enumerate(TYPES)]
+    return {*pairs(HIDDEN, SEND), *pairs(MOVE, KEPT), *pairs(LOCK, STORED, 'lock, '), *types, *SAYS}
+
+
 def main():
-    kraken, out = sys.argv[1:3]; os.makedirs(out, exist_ok=True); all_ = list(programs()); names = list(dict.fromkeys(n for n, _, _ in all_)); some = set(names[::6] if '--quick' in sys.argv[3:] else names); jobs = [x for x in all_ if x[0] in some]; count = collections.Counter(); problems = []
+    kraken, out = sys.argv[1:3]; os.makedirs(out, exist_ok=True); jobs = list(programs()); count = collections.Counter(); problems = []
+    if sys.argv[3:] and sys.argv[3].startswith('--quick'):
+        names = some(int(sys.argv[3].partition('=')[2] or 0)); assert names <= {name for name, _, _ in jobs}; jobs = [x for x in jobs if x[0] in names]
     def check(job):
         i, (name, wrong, files) = job; at = os.path.join(out, f'h{i}'); os.makedirs(at, exist_ok=True)
         for f, text in files.items(): open(os.path.join(at, f + '.kr'), 'w').write(text)
@@ -216,6 +232,7 @@ def main():
             count[wrong] += passed
             if problem: problems.append(problem)
             elif wrong and passed: problems.append(f'WRONG PROGRAM ACCEPTED: {name}: {file}')
+            elif wrong and not (any if name in ALSO else all)(ABOUT.search(e) for e in found or ['']): problems.append(f'REFUSED, BUT NOT FOR ITS POINTER: {name}: {file}: {found}')
             elif not wrong and not passed: problems.append(f'A CORRECT PROGRAM IS REFUSED: {name}: {file}: {found[0]}')
     print(f'{count[False]} of {sum(not w for _, w, _ in jobs)} correct programs were accepted, and {count[True]} of {sum(w for _, w, _ in jobs)} wrong ones')
     print('\n'.join(problems)); sys.exit(bool(problems))
