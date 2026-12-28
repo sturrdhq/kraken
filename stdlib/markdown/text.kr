@@ -1,7 +1,9 @@
 /// Writes text so that HTML shows it as it is. It is safe between tags and in quotes.
 pub fn escape_html(text: &str) -> str {
+    if next_of(text, 0, &ESCAPES) == text.len() { return str(text) }
     let mut out = str("")
-    out.reserve(text.len())
+    // With room for the text alone, the first `&amp;` would copy everything.
+    out.reserve(text.len() + text.len() / 8 + 8)
     add_escaped(&mut out, text)
     return out
 }
@@ -21,66 +23,28 @@ const ESCAPED: [u8; 256] = [
 // What to write for a byte. HTML can't have a zero byte.
 const SAFE: [&str; 7] = ["", "&amp;", "&lt;", "&gt;", "&quot;", "&#39;", "\u{fffd}"]
 
+// The bytes with a place in `SAFE`, for `next_of`.
+const ESCAPES: [u8; 16] = [0, 0, 0x22, 0, 0, 0, 0x26, 0x27, 0, 0, 0, 0, 0x3c, 0, 0x3e, 0]
+
 fn add_escaped(out: &mut str, text: &str) {
-    let bytes = text.bytes()
     let mut start = 0usize
     while true {
-        let i = next_escaped(bytes, start)
+        let i = next_of(text, start, &ESCAPES)
         out.push_str(text[start..i])
-        if i == bytes.len() { break }
-        out.push_str(SAFE[ESCAPED[bytes[i]]])
+        out.push_str(SAFE[ESCAPED[(text.byte(i) else { break })]])
         start = i + 1
     }
 }
 
-/// Returns the first place from `start` on that `ESCAPED` marks, or the end of the text.
-fn next_escaped(bytes: &[u8], start: usize) -> usize {
-    let mut i = start
-    while i + 8 <= bytes.len() {
-        let found = marks_escaped(bytes.read_u64_le(i))
-        if found != 0u64 {
-            // The lowest bit is the top one of the first marked byte. The multiplication turns it into the number of that byte.
-            let lowest = (found & 0u64.wrapping_sub(found)) >> 7
-            return i + (lowest.wrapping_mul(0x0001020304050607u64) >> 56) as usize
-        }
-        i += 8
-        if i - start == 32 { i = safe_from(bytes, i) }
+/// Returns the first place from `start` on that has one of the bytes in `table`, or the end of the text. Each byte stands
+/// at the place of its lower half there, so no two can have the same one. Place 0 has 0 or, without the zero byte, 255.
+/// The C code of the compiler takes the place of this body. It looks at 16 bytes at once.
+fn next_of(text: &str, start: usize, table: &[u8; 16]) -> usize {
+    for i in start..text.len() {
+        let byte = text.byte(i) else { break }
+        if table[byte & 15] == byte { return i }
     }
-    while i < bytes.len() && ESCAPED[bytes[i]] == 0 { i += 1 }
-    return i
-}
-
-/// Returns a place up to which there is no byte that `ESCAPED` marks, in steps of 64 bytes. The processor looks at
-/// 16 or 32 at once. With steps of 16, clang writes them out one by one instead.
-fn safe_from(bytes: &[u8], start: usize) -> usize {
-    let mut i = start
-    while i + 64 <= bytes.len() {
-        let mut found = 0u8
-        // `<` and `>` differ in one bit, and `"` and `&` too.
-        for b in bytes[i..i + 64] {
-            found |= (b | 2u8 == 62u8) as u8 |
-                (b & 251u8 == 34u8) as u8 |
-                (b == 39u8) as u8 |
-                (b == 0u8) as u8
-        }
-        if found != 0 { break }
-        i += 64
-    }
-    return i
-}
-
-/// The same for 8 bytes in one number: the top bit of the first marked byte is the lowest one that is set. Those above
-/// it can be wrong.
-fn marks_escaped(x: u64) -> u64 {
-    let found = zeros((x | 0x0202020202020202u64) ^ 0x3e3e3e3e3e3e3e3eu64) |
-        zeros((x & 0xfbfbfbfbfbfbfbfbu64) ^ 0x2222222222222222u64) |
-        zeros(x ^ 0x2727272727272727u64) |
-        zeros(x)
-    return found & 0x8080808080808080u64
-}
-
-fn zeros(x: u64) -> u64 {
-    return x.wrapping_sub(0x0101010101010101u64) & (x ^ 0xffffffffffffffffu64)
+    return text.len()
 }
 
 /// Writes Markdown text where only `\*` and `&copy;` have a meaning, such as the title of a link.

@@ -6,6 +6,7 @@
  *   text_test huge X   sizes that do not fit must end in a panic (X: hex, base64, add)
  *   text_test sha256   the processor's instructions give the same hashes as the plain way
  *   text_test utf8     the check for UTF-8 finds the same place as a simple one
+ *   text_test next     the next of a few bytes is the same one as with a simple loop
  *   text_test room     a text made of a list keeps only little room for more
  *   text_test locale   numbers must not depend on the system's language settings
  *   text_test speed    how fast each function is (not part of the tests)
@@ -498,6 +499,65 @@ static void room(void) {
     }
 }
 
+static size_t simple_next(const uint8_t* p, size_t start, size_t len, const bool* wanted) {
+    while (start < len && !wanted[p[start]]) start++;
+    return start;
+}
+
+static void next(void) {
+    /* As in `utf8`: a look before or behind the text stops the test. */
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t* memory = (uint8_t*)mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(memory != MAP_FAILED, "memory for the texts");
+    CHECK(mprotect(memory, page, PROT_NONE) == 0 && mprotect(memory + 2 * page, page, PROT_NONE) == 0, "pages that nobody can read");
+    static const char* const sets[] = {"&<>\"'", ",\"\n\r", "{", "\x7F", "\x01\x12#4EVgx\tz+<-~/"};
+    for (size_t set = 0; set < 2 * sizeof(sets) / sizeof(*sets); set++) {
+        const char* bytes = sets[set / 2];
+        bool wanted[256] = {false};
+        uint8_t table[16] = {255};
+        if (set % 2 == 1) wanted[0] = true, table[0] = 0;
+        for (size_t i = 0; bytes[i] != 0; i++) {
+            uint8_t b = (uint8_t)bytes[i];
+            CHECK((b & 15u) != 0 && table[b & 15u] == 0, "no two with the same lower half");
+            wanted[b] = true;
+            table[b & 15u] = b;
+        }
+        uint8_t plain[256]; /* all the others, also those that differ from a wanted one in one bit */
+        size_t others = 0;
+        for (size_t b = 0; b < 256; b++) {
+            if (!wanted[b]) plain[others++] = (uint8_t)b;
+        }
+        for (size_t len = 0; len <= 210; len++) {
+            for (size_t side = 0; side < 2; side++) { /* at the start and at the end of what can be read */
+                uint8_t* p = side == 0 ? memory + page : memory + 2 * page - len;
+                for (size_t i = 0; i < len; i++) p[i] = plain[(i * 7u + len) % others];
+                for (size_t at = 0; at <= len; at++) {
+                    uint8_t old = at < len ? p[at] : 0;
+                    if (at < len) p[at] = (uint8_t)bytes[at % strlen(bytes)];
+                    if (at < len && set % 2 == 1 && at % 3u == 0) p[at] = 0;
+                    KrStrView s = {p, len};
+                    for (size_t start = 0; start <= len; start += start < 70 || start + 20 > len ? 1 : 13) {
+                        size_t want = simple_next(p, start, len, wanted);
+                        CHECK(kr_text_next_of(s, start, table) == want, "the first one from there on");
+                        CHECK(kr_text_next_of_simple(s, start, table) == want, "the way for old processors");
+                    }
+                    if (at < len) p[at] = old;
+                }
+            }
+        }
+        /* Many of them, so that one stands before the start and others behind the first. */
+        for (size_t len = 1; len <= 210; len++) {
+            uint8_t* p = memory + 2 * page - len;
+            for (size_t i = 0; i < len; i++) p[i] = (i * i + len) % 5u == 0 ? (uint8_t)bytes[i % strlen(bytes)] : plain[(i * 11u) % others];
+            KrStrView s = {p, len};
+            for (size_t start = 0; start <= len; start++) {
+                CHECK(kr_text_next_of(s, start, table) == simple_next(p, start, len, wanted), "the first one of many");
+            }
+        }
+    }
+    munmap(memory, 3 * page);
+}
+
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "cases") == 0) cases();
@@ -505,11 +565,12 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "huge") == 0 && argc > 2) huge(argv[2]);
     else if (strcmp(mode, "sha256") == 0) sha256();
     else if (strcmp(mode, "utf8") == 0) utf8();
+    else if (strcmp(mode, "next") == 0) next();
     else if (strcmp(mode, "room") == 0) room();
     else if (strcmp(mode, "locale") == 0) locale();
     else if (strcmp(mode, "speed") == 0) speed();
     else {
-        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|utf8|room|locale|speed\n");
+        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|utf8|next|room|locale|speed\n");
         return 2;
     }
     return 0;

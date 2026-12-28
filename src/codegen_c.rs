@@ -11499,7 +11499,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
     /// Whether each part of the program could have this function of the library.
     fn needs_no_system_header(&self, f: &IrFunction) -> bool {
         let of_library = ["std/collections::", "std/json::", RANDOM_STEP, RANDOM_INSIDE, HIDDEN[0], HIDDEN[1]];
-        of_library.iter().any(|name| self.template_of(f).starts_with(name))
+        let template = self.template_of(f);
+        in_text_h(template).is_some() || of_library.iter().any(|name| template.starts_with(name))
     }
 
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
@@ -11529,7 +11530,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             return true;
         }
         if let Some(call) = in_text_h(template) {
-            writeln!(self.out, "{} {{ {call}(v{}, v{}); }}\n", self.fn_sig_string(f), p(0), p(1)).unwrap();
+            let values: Vec<String> = f.params.iter().map(|param| format!("v{}", param.0)).collect();
+            writeln!(self.out, "{} {{ {call}({}); }}\n", self.fn_sig_string(f), values.join(", ")).unwrap();
             return true;
         }
         if let Some(name) = template.strip_prefix("std/collections::") {
@@ -13437,6 +13439,7 @@ fn in_text_h(template: &str) -> Option<&'static str> {
     Some(match template {
         "std/json::plain_end" => "return kr_text_plain_end",
         "std/json::write_text" => "kr_text_add_quoted",
+        "std/markdown::next_of" => "return kr_text_next_of",
         _ => return None,
     })
 }

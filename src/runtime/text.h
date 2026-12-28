@@ -164,6 +164,68 @@ KR_UNUSED static size_t kr_text_plain_end(KrStrView s, size_t start) {
     return s.len;
 }
 
+/* ---- The next of a few bytes ----
+ *
+ * `table` has 16 bytes and says which ones: each of them stands at the place of its lower half, so `table[b & 15] == b`. They are
+ * all ASCII, and no two have the same lower half. Place 0 has 0 if the zero byte is one of them, and else 255. So one lookup
+ * compares 16 bytes with all of them at once. */
+
+#if defined(KR_UTF8_FAST)
+/* 255 for each byte that is one of them. */
+KR_UTF8_CODE static inline KrBytes16 kr_text_one_of(KrBytes16 bytes, KrBytes16 table) {
+#if defined(__x86_64__)
+    return (KrBytes16)(kr_utf8_pick(table, bytes) == bytes); /* the instruction itself takes only the lower half */
+#else
+    return (KrBytes16)(kr_utf8_pick(table, bytes & 15) == bytes);
+#endif
+}
+
+/* The number of the first byte that is marked, or 16. */
+KR_UTF8_CODE static inline size_t kr_text_first(KrBytes16 marked) {
+    uint64_t marks = kr_text_marks((KrSixteen)marked);
+    return marks == 0 ? 16u : (size_t)__builtin_ctzll(marks) >> KR_TEXT_SHIFT;
+}
+
+/* At least 8 bytes from `start` on. */
+KR_UTF8_CODE KR_NOINLINE static size_t kr_text_next_of_many(const uint8_t* y, size_t start, size_t len, const uint8_t* from) {
+    KrBytes16 table = kr_utf8_load(from);
+    size_t i = start;
+    if (len - i < 16u) { /* the first and the last 8 */
+        typedef uint64_t Both __attribute__((vector_size(16)));
+        size_t k = kr_text_first(kr_text_one_of((KrBytes16)(Both){kr_text_8(y + i), kr_text_8(y + len - 8u)}, table));
+        return k < 8u ? i + k : len - 16u + k;
+    }
+    for (bool is_far = false; len - i >= 16u;) {
+        size_t k = kr_text_first(kr_text_one_of(kr_utf8_load(y + i), table));
+        if (k < 16u) return i + k;
+        i += 16u;
+        if (is_far || i - start < 64u) continue;
+        /* None is near, so it looks at 64 bytes in one round. */
+        for (; len - i >= 64u; i += 64u) {
+            KrBytes16 marked = {0};
+            for (size_t k = 0; k < 64u; k += 16u) marked |= kr_text_one_of(kr_utf8_load(y + i + k), table);
+            if (!kr_utf8_none(marked)) break;
+        }
+        is_far = true;
+    }
+    return i == len ? len : len - 16u + kr_text_first(kr_text_one_of(kr_utf8_load(y + len - 16u), table));
+}
+#endif
+
+KR_UNUSED static inline size_t kr_text_next_of_simple(KrStrView s, size_t start, const uint8_t* from) {
+    while (start < s.len && from[s.ptr[start] & 15u] != s.ptr[start]) start++;
+    return start;
+}
+
+/* Where the first of these bytes is, from `start` on, or the end of the text. */
+KR_UNUSED static inline size_t kr_text_next_of(KrStrView s, size_t start, const void* table) {
+    const uint8_t* from = (const uint8_t*)table;
+#if defined(KR_UTF8_FAST)
+    if (s.len >= start + 8u && kr_utf8_can()) return kr_text_next_of_many(s.ptr, start, s.len, from);
+#endif
+    return kr_text_next_of_simple(s, start, from);
+}
+
 /* `kr_text_find` for a needle of at least two bytes that fits into the `len` bytes at `y`. It takes at most a few steps for
  * each byte, whatever is in the text. */
 KR_UNUSED KR_NOINLINE static size_t kr_text_find_steady(const uint8_t* y, size_t len, KrStrView needle) {
