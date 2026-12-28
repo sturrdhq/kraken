@@ -33,7 +33,7 @@ fn main() fails str {
 
     let secret = crypto.chacha20_poly1305_seal(&key, &nonce, "".bytes(), "hello".bytes())
     let bytes = try crypto.chacha20_poly1305_open(&key, &nonce, "".bytes(), &secret)
-    print(str.from_utf8(&bytes) else "")
+    print(str.from_utf8(bytes) else "")
 }
 //> hello
 ```
