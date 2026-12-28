@@ -767,4 +767,4 @@ fn main() {
 === last_of_a_map
 fn main() { let ages = ["Ada": 36]
 print(ages.last()) }
-//> `[str: int]` has no method `last`
+//> `[&str: int]` has no method `last`
