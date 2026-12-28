@@ -176,17 +176,17 @@ struct Tools {
         let tmp = try make_folder()
         if self.sandbox_bin.is_empty() {
             let ran = self.run_direct(&tmp, program) else err {
-                remove_tree(&tmp)
+                remove_folder(&tmp)
                 fail err
             }
-            remove_tree(&tmp)
+            remove_folder(&tmp)
             return ran
         }
         let ran = self.run_sandboxed(&tmp, program, uid) else err {
-            remove_tree(&tmp)
+            remove_folder(&tmp)
             fail err
         }
-        remove_tree(&tmp)
+        remove_folder(&tmp)
         return ran
     }
 
@@ -200,10 +200,10 @@ struct Tools {
         }
         let tmp = try make_folder()
         let out = self.format_sandboxed(&tmp, program, uid) else err {
-            remove_tree(&tmp)
+            remove_folder(&tmp)
             fail err
         }
-        remove_tree(&tmp)
+        remove_folder(&tmp)
         return try formatted(program, &out)
     }
 
@@ -454,25 +454,10 @@ fn non_empty_error(stderr: &str, stdout: &str) -> str {
     return str(stdout)
 }
 
-fn remove_quiet(target: &str) {
-    fs.remove(target) else _ { return }
-}
-
-/// Recursively deletes a temporary job directory and all files inside it.
-pub fn remove_tree(dir: &str) {
-    let entries = fs.list_dir(dir) else _ {
-        remove_quiet(dir)
-        return
-    }
-    for name in &entries {
-        let child = path.join(dir, name)
-        if fs.is_dir(&child) {
-            remove_tree(&child)
-        } else {
-            remove_quiet(&child)
-        }
-    }
-    remove_quiet(dir)
+/// Deletes the folder of a job. The server is root here, and a compiler that was taken over could have put anything
+/// into the folder. So this deletes a link, and never what it leads to.
+fn remove_folder(dir: &str) {
+    fs.remove_all(dir) else err { os.eprint(f"could not delete the folder of a job: {err}") }
 }
 
 test "each job gets the next sandbox user, and the first one again after the last" {
@@ -587,20 +572,36 @@ test "a program with C functions doesn't run" {
     assert(ran.error.contains("can't run programs with `extern`"))
 }
 
-test "remove_tree deletes nested temporary files cleanly" {
-    let dir = fs.make_temp_dir() else err {
+/// For the test below: makes the folder of a job with links to what is outside, and deletes it.
+fn delete_job_with_links(outside: &str) -> str fails str {
+    let precious = path.join(outside, "precious")
+    try fs.mkdir_all(&path.join(&precious, "sub"))
+    try fs.write_file(&path.join(&precious, "a.txt"), "a")
+    try fs.write_file(&path.join(&precious, "sub/b.txt"), "b")
+
+    let job = path.join(outside, "job")
+    try fs.mkdir_all(&path.join(&job, "deep/deeper"))
+    try fs.write_file(&path.join(&job, "deep/deeper/main.kr"), "")
+    try fs.symlink(&precious, &path.join(&job, "folder"))
+    try fs.symlink(&path.join(&precious, "a.txt"), &path.join(&job, "deep/file"))
+    try fs.symlink(&job, &path.join(&job, "deep/itself"))
+    try fs.symlink("..", &path.join(&job, "up"))
+    remove_folder(&job)
+    return job
+}
+
+test "the folder of a job is deleted, and never what a link in it leads to" {
+    let outside = fs.make_temp_dir() else err {
         assert(false, &err)
         return
     }
-    let nested = path.join(&dir, "sub")
-    fs.mkdir_all(&nested) else err {
+    let job = delete_job_with_links(&outside) else err {
         assert(false, &err)
         return
     }
-    fs.write_file(&path.join(&nested, "a.txt"), "hi") else err {
-        assert(false, &err)
-        return
-    }
-    remove_tree(&dir)
-    assert(!fs.exists(&dir))
+    assert(!fs.exists(&job))
+    let precious = path.join(&outside, "precious")
+    assert((fs.read_file(&path.join(&precious, "a.txt")) else str("gone")) == "a")
+    assert((fs.read_file(&path.join(&precious, "sub/b.txt")) else str("gone")) == "b")
+    fs.remove_all(&outside) else err { assert(false, &err) }
 }

@@ -95,28 +95,12 @@ fn a_slot_is_as_large_as_its_value() {
     clang(dir, &["-fsyntax-only", "main.c"]);
 }
 
-/// Without a copy of the small functions for a slot, each part of a large program would really call them, and `==` on two
-/// queues was twice as slow.
-#[test]
-fn each_part_of_a_program_has_the_functions_for_a_slot() {
+/// Builds `program` with so many functions more that it is compiled in parts, and checks what it prints. The C code of each
+/// part.
+fn parts_of(dir: &Path, program: &str, prints: &str) -> Vec<String> {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = &TempDir::new("parts").0;
-    // So many functions are compiled in parts. The ones that need the system are in one part, and with them were the
-    // functions for a slot.
-    let mut program = "\
-import \"std/os\"
-import { Deque } from \"std/collections\"
-fn main() {
-    let mut a: Deque[int] = Deque.new()
-    for i in 0..os.args().len() + 2 { a.push_back(i as int); a.push_front(1) }
-    a.pop_back()
-    let first = a.get_mut(0) else { return }
-    *first = f0(5)
-    print(a == a.copy(), a.pop_front())
-}
-"
-    .to_string();
+    let mut program = program.to_string();
     program.extend((0..70).map(|i| format!("fn f{i}(n: int) -> int {{ return n + {i} }}\n")));
     fs::write(dir.join("main.kr"), program).unwrap();
     // A `clang` that keeps the C files, which are gone after the build.
@@ -137,17 +121,106 @@ fn main() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
     let out = Command::new(dir.join("program")).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "true 5\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), prints);
+    fs::read_dir(&parts).unwrap().map(|file| fs::read_to_string(file.unwrap().path()).unwrap()).collect()
+}
 
+/// The line that starts the function `name` in the C code of a part, if this part has it.
+fn start_of<'a>(part: &'a str, name: &str) -> Option<&'a str> {
+    part.lines().find(|line| line.contains(name) && line.ends_with(") {") && !line.starts_with(' '))
+}
+
+/// Checks that each part that uses the function `name` also has it. How many use it.
+fn parts_with(parts: &[String], name: &str) -> usize {
+    let uses: Vec<&String> = parts.iter().filter(|c| c.contains(name)).collect();
+    assert!(uses.iter().all(|c| start_of(c, name).is_some()), "{name}");
+    uses.len()
+}
+
+/// Without a copy of the small functions for a slot, each part of a large program would really call them, and `==` on two
+/// queues was twice as slow.
+#[test]
+fn each_part_of_a_program_has_the_functions_for_a_slot() {
+    // The functions that need the system are in one part, and with them were the functions for a slot.
+    let program = "\
+import \"std/os\"
+import { Deque } from \"std/collections\"
+fn main() {
+    let mut a: Deque[int] = Deque.new()
+    for i in 0..os.args().len() + 2 { a.push_back(i as int); a.push_front(1) }
+    a.pop_back()
+    let first = a.get_mut(0) else { return }
+    *first = f0(5)
+    print(a == a.copy(), a.pop_front())
+}
+";
+    let parts = parts_of(&TempDir::new("parts").0, program, "true 5\n");
     for function in ["put__in", "take__out", "look__at", "look__at__mut"] {
-        let name = format!("kr_g_std_Fcollections_K_K{function}_Li64_R(");
-        let uses: Vec<String> = fs::read_dir(&parts)
-            .unwrap()
-            .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
-            .filter(|c| c.contains(&name))
-            .collect();
-        assert!(!uses.is_empty(), "{function}");
-        let has_it = |c: &String| c.lines().any(|line| line.contains(&name) && line.contains(") {") && !line.starts_with(' '));
-        assert!(uses.iter().all(has_it), "{function}");
+        assert!(parts_with(&parts, &format!("kr_g_std_Fcollections_K_K{function}_Li64_R(")) > 0, "{function}");
     }
+}
+
+/// The search in a node of a `BTreeMap` asks if the keys are texts, and the compiler answers. The way to the next node is
+/// never a part of a loop. If one of the two functions gets another name in the library, this fails.
+#[test]
+fn a_sorted_map_knows_its_keys_and_its_loop_is_short() {
+    let program = "\
+import { BTreeMap } from \"std/collections\"
+fn of_numbers(n: int) -> int {
+    let mut m = BTreeMap[int, int].new()
+    for i in 0..n { m.insert(i, i) }
+    let mut sum = m.remove(&3) else 0
+    for e in m.iter() { sum += *e.key }
+    return m.contains(&3) ? 0 : sum
+}
+fn of_texts(n: int) -> int {
+    let mut m = BTreeMap[str, int].new()
+    for i in 0..n { m.insert(f\"{i}\", i) }
+    return m.remove(\"3\") else 0
+}
+fn of_views(text: &str) -> int {
+    let mut m = BTreeMap[&str, int].new()
+    for word in text.split(\" \") { m.insert(word, 1) }
+    return m.len() as int
+}
+fn main() { print(of_numbers(100), of_texts(100), of_views(\"a b a\"), f0(5)) }
+";
+    let parts = parts_of(&TempDir::new("sorted").0, program, "4950 3 2 5\n");
+    for (key, answer) in [("i64", false), ("str", true), ("_Bstr", true)] {
+        let name = format!("kr_g_std_Fcollections_K_Kis__text_L{key}_R(");
+        assert!(parts_with(&parts, &name) > 0, "{key}");
+        for part in &parts {
+            let Some(start) = start_of(part, &name) else { continue };
+            let body = part.split(start).nth(1).unwrap().split("\n}").next().unwrap();
+            assert!(body.contains(&format!("return {answer};")), "{key}: {body}");
+        }
+    }
+    let next = "kr_g_std_Fcollections_K_Knext__above_Li64_";
+    let starts: Vec<&str> = parts.iter().filter_map(|part| start_of(part, next)).collect();
+    assert!(starts.len() == 1 && starts[0].starts_with("KR_NOINLINE KR_COLD "), "{starts:?}");
+}
+
+/// In a large program, the loops over a `BTreeMap` are in other parts than its iterator. With more than 800 characters in C,
+/// `next` was too long for a copy there, and a loop took 2.8 ns a key instead of 1.0.
+#[test]
+fn each_part_with_a_loop_over_a_sorted_map_has_its_iterator() {
+    let mut program = "import { BTreeMap } from \"std/collections\"\n".to_string();
+    for i in 0..12 {
+        program += &format!(
+            "fn sum{i}(m: &BTreeMap[int, int]) -> int {{\n    let mut sum = 0\n    for e in m.iter() {{ sum += *e.key * {i} }}\n    \
+             return sum\n}}\n"
+        );
+    }
+    program += "fn main() {\n    let mut m = BTreeMap[int, int].new()\n    for i in 0..100 { m.insert(i, i) }\n    let mut sum = 0\n";
+    program.extend((0..12).map(|i| format!("    sum += sum{i}(&m)\n")));
+    program.extend((0..30).map(|i| format!("    sum += long{i}(&[1, 2, {i}], 3)\n")));
+    program += "    print(sum, m.contains(&3), f0(5))\n}\n";
+    // Long functions after the loops, so that the code of the library is in another part.
+    for i in 0..30 {
+        let line = |k: usize| format!("    for x in xs {{ if x % {} == {} {{ t += x * {k} }} else {{ t -= k }} }}\n", k + 2, i % 3);
+        let lines: String = (0..8).map(line).collect();
+        program += &format!("fn long{i}(xs: &[int], k: int) -> int {{\n    let mut t = k\n{lines}    return t\n}}\n");
+    }
+    let parts = parts_of(&TempDir::new("loops").0, &program, "329865 true 5\n");
+    assert!(parts_with(&parts, "kr_g_std_Fcollections_K_KBTreeIter_Li64_C_Si64_R_Mnext(") > 1);
 }

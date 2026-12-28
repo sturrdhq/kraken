@@ -1,5 +1,6 @@
 // Shows what each function in `path` gives for ordinary paths and for the special cases.
 import "path"
+import "std/clock"
 
 fn show(text: &str) {
     let ext = path.extension(text) else "none"
@@ -8,6 +9,35 @@ fn show(text: &str) {
 
 fn show_inside(folder: &str, text: &str) {
     print(path.join_inside(folder, text) else str("refused"))
+}
+
+fn many(text: &str, times: int) -> str {
+    let mut out = str("")
+    for _ in 0..times { out.push_str(text) }
+    return out
+}
+
+/// Compares 16 paths with one that is 16 times as long. Both are the same number of bytes, so they take about the same time.
+/// If each `..` copied all that is there so far, the long one would take 16 times as long or more. This compares the shortest
+/// times of up to 10 rounds, because something else can run in between.
+fn grows_with_its_length(first: &str, then: &str) -> bool {
+    let short = f"{many(first, 2500)}{many(then, 2500)}"
+    let long = f"{many(first, 40000)}{many(then, 40000)}"
+    let mut of_short = int.max
+    let mut of_long = int.max
+    for round in 0..10 {
+        let start = clock.monotonic_ns()
+        let mut len: usize = 0
+        for _ in 0..16 { len += path.clean(&short).len() }
+        let middle = clock.monotonic_ns()
+        len += path.clean(&long).len()
+        let end = clock.monotonic_ns()
+        if len == 0 { return false }
+        of_short = of_short.min(middle - start)
+        of_long = of_long.min(end - middle)
+        if round >= 2 && of_long < of_short * 5 { return true }
+    }
+    return false
 }
 
 fn main() {
@@ -21,6 +51,22 @@ fn main() {
     print(path.clean("a//b/./c/"), path.clean("a/b/../c"), path.clean("./a"), path.clean("a/.."))
     print(path.clean("../../a/../b"), path.clean("/../../a"), path.clean("//"), path.clean(""))
     print(path.clean("..."), path.clean("a/..b/.c"), path.clean("año/../日本/x"))
+    // More than one piece of the text stays, and a `..` takes away a part of each of them.
+    print(path.clean("docs//a/./b.txt"), path.clean("x//a/../b"), path.clean("p/x//a/../../y"))
+    print(
+        path.clean("../a/../../b"),
+        path.clean("/srv/www/../../../etc/passwd"),
+        path.clean("a//b//../../c"),
+    )
+    print(path.clean("a//b//c//d//../../e//f"), path.clean("a//b//c//d//e//../../../../f"))
+    print(
+        path.clean("a//b//c//d//../../e//f//../../../g"),
+        path.clean("/a//b//c//d//../../../../../e"),
+    )
+    print(path.clean("a-long-name/日本日本日本.html/../another-long-name//index.html"))
+    print("- clean, long paths")
+    print(grows_with_its_length("a//", "../"), grows_with_its_length("a/", "../"))
+    print(grows_with_its_length("a//b//c//", "d//e//../../"), grows_with_its_length("a//", ""))
 
     print("- dirname, basename, stem, extension")
     show("a/b/c.txt")
@@ -79,6 +125,14 @@ fn main() {
 //> a/b/c a/c a .
 //> ../../b /a / .
 //> ... a/..b/.c 日本/x
+//> docs/a/b.txt x/b p/y
+//> ../../b /etc/passwd c
+//> a/b/e/f a/f
+//> a/g /e
+//> a-long-name/another-long-name/index.html
+//> - clean, long paths
+//> true true
+//> true true
 //> - dirname, basename, stem, extension
 //> 'a/b' 'c.txt' 'c' 'txt'
 //> 'a' 'b' 'b' 'none'

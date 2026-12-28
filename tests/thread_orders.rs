@@ -1,12 +1,13 @@
-//! Tries every order in which threads can take their steps, for two parts of the runtime where one missing look leaves a task
-//! asleep for good. A test that runs real threads hardly ever hits such an order.
+//! Tries every order in which threads can take their steps, for three parts of the runtime where one missing look leaves a task
+//! asleep for good, or a task is lost. A test that runs real threads hardly ever hits such an order.
 //!
-//! These are models, written by hand after the C code: `KrLock` in src/runtime/sync.h, and how the workers search, sleep and wake
-//! each other up in src/runtime/tasks.h. **If you change one of the functions named here, change the model too.** Each model can
-//! also leave out one step, as a planted mistake, and then the test has to find an order in which something gets stuck.
+//! These are models, written by hand after the C code: `KrLock` in src/runtime/sync.h, and in src/runtime/tasks.h `KrQueue`, and how
+//! the workers search, sleep and wake each other up. **If you change one of the functions named here, change the model too.** Each
+//! model can also take one step wrong, as a planted mistake, and then the test has to find an order in which something is lost or
+//! gets stuck.
 //!
-//! Of the five kinds of queue of a worker there are only three, for woken tasks, for new ones, and for new ones that it has taken in
-//! advance, and none is ever full.
+//! Of the six kinds of queue of a worker there are only four, for woken tasks, for new ones, for new ones that it has taken in advance,
+//! and for new ones that somebody waits for, and none is ever full.
 //!
 //! Not in here: weak memory order (each step sees all earlier ones), and what the clock decides, so there both ways are tried.
 
@@ -157,8 +158,9 @@ fn everybody_gets_the_lock() {
 }
 
 // ---- The workers: kr_worker_next, kr_worker_begins_new, kr_shared_pop_some, kr_worker_search, kr_worker_steal,
-// kr_worker_stop_searching, kr_worker_sleep, kr_tasks_look and kr_tasks_wake_worker. Without the other kinds, the pollers, naps, and workers that end. Of the
-// watcher there is only that it raises the limit, and wakes up a worker if it sees a task. ----
+// kr_worker_stop_searching, kr_worker_next_new, kr_task_awaits, kr_worker_sleep, kr_tasks_look and kr_tasks_wake_worker. Without the
+// other kinds, the pollers, naps, and workers that end. Of the watcher there is only that it raises the limit, and wakes up a worker
+// if it sees a task. ----
 
 /// What a task does.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -192,8 +194,10 @@ enum Event {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Then {
     Run(Task),
-    /// Waits for the task that it has started.
+    /// Is about to wait for the task that it has started, see kr_task_awaits.
     WaitFor(u8),
+    /// Waits for it.
+    Waits(u8),
     /// Only with `LooksTooEarly`: now the task goes into the queue.
     Push(u8),
     /// The next task.
@@ -202,12 +206,13 @@ enum Then {
     More,
 }
 
-/// The queues of each worker, KR_FIRST, KR_NEW and KR_TAKEN: woken tasks, what its own tasks have started, and what it has taken in
-/// advance. FIRST and NEW are also the shared lists.
+/// The queues of each worker, KR_FIRST, KR_NEW, KR_TAKEN and KR_AWAITED: woken tasks, what its own tasks have started, what it has taken
+/// in advance, and what its own tasks have started and wait for. FIRST and NEW are also the shared lists.
 const FIRST: usize = 0;
 const NEW: usize = 1;
 const TAKEN: usize = 2;
-const KINDS: [usize; 3] = [FIRST, NEW, TAKEN];
+const AWAITED: usize = 3;
+const KINDS: [usize; 4] = [FIRST, NEW, TAKEN, AWAITED];
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum At {
@@ -225,12 +230,16 @@ enum At {
     OwnNewAtLast,
     Announce,
     /// Looks into the queues of this worker, and has seen some at these.
-    Search(usize, [Option<usize>; 3]),
-    /// Takes some of what it has seen, from KR_FIRST, then from KR_NEW, and then from KR_TAKEN.
-    Steal(usize, [Option<usize>; 3]),
+    Search(usize, [Option<usize>; 4]),
+    /// Takes some of what it has seen, from KR_FIRST, then from KR_NEW, KR_TAKEN and KR_AWAITED.
+    Steal(usize, [Option<usize>; 4]),
     Stolen(usize, Task, Vec<Task>),
     /// The same, but this worker hasn't said that it searches.
     Helped(Task, Vec<Task>),
+    /// It has taken this one out of its new ones, because one of its tasks waits for it. Now it puts back those that came after it, and
+    /// then puts it into KR_AWAITED.
+    PutBack(Task, Vec<Task>, Then),
+    PutAwaited(Task, Then),
     StopSearching(Then),
     /// Counts the tasks that are ready, one queue after the other. `true`: it has seen one.
     Count(usize, bool, Then),
@@ -281,16 +290,22 @@ enum WorkerMistake {
     LosesTaken,
     /// While it always has woken tasks, it doesn't look whether another worker has taken new ones in advance.
     ForgetsOthers,
+    /// Whoever counts the tasks that are ready leaves out those that somebody waits for.
+    CountsWithoutAwaited,
+    /// Forgets to give those back when it goes to sleep, and loses them.
+    LosesAwaited,
+    /// Moves one to those that somebody waits for, and doesn't look afterwards.
+    AwaitsWithoutLook,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct Workers {
-    queues: [Vec<Vec<Task>>; 3],
+    queues: [Vec<Vec<Task>>; 4],
     /// The shared list of new ones, and its length as others see it, who don't have the lock.
     shared: Vec<Task>,
     shared_len: usize,
-    /// So many woken ones are in their shared list.
-    shared_first: usize,
+    /// The shared list of woken ones.
+    shared_first: Vec<Task>,
     searching: i8,
     awake: i8,
     allowed: i8,
@@ -347,7 +362,7 @@ fn workers(count: usize, events: &str, mistake: WorkerMistake) -> Workers {
         queues: KINDS.map(|_| vec![Vec::new(); count]),
         shared: Vec::new(),
         shared_len: 0,
-        shared_first: 0,
+        shared_first: Vec::new(),
         searching: 0,
         awake: 0,
         allowed: count as i8,
@@ -396,11 +411,16 @@ impl Workers {
     /// As in kr_tasks_ready: for each kind the shared list, and then the queues of the workers.
     fn is_ready(&self, list: usize) -> bool {
         let (kind, place) = (list / self.at.len(), list % self.at.len());
-        if place > 0 { !self.queues[kind][place - 1].is_empty() } else { [self.shared_first, self.shared_len, 0][kind] > 0 }
+        if place > 0 { !self.queues[kind][place - 1].is_empty() } else { [self.shared_first.len(), self.shared_len, 0, 0][kind] > 0 }
     }
 
     fn lists(&self) -> usize {
-        self.at.len() * if self.mistake == WorkerMistake::CountsWithoutTaken { 2 } else { 3 }
+        self.at.len()
+            * match self.mistake {
+                WorkerMistake::CountsWithoutTaken => 2,
+                WorkerMistake::CountsWithoutAwaited => 3,
+                _ => KINDS.len(),
+            }
     }
 
     fn after_finding(&mut self, me: usize, task: Task) -> At {
@@ -414,7 +434,7 @@ impl Workers {
 
     /// kr_worker_has_new
     fn has_new(&self, me: usize) -> bool {
-        !self.queues[NEW][me].is_empty() || !self.queues[TAKEN][me].is_empty() || self.shared_len > 0
+        self.shared_len > 0 || [NEW, TAKEN, AWAITED].iter().any(|kind| !self.queues[*kind][me].is_empty())
     }
 
     /// Half of the tasks of another worker, one of them apart. They are in no queue now.
@@ -475,16 +495,17 @@ impl Workers {
                 self.queues[NEW][me].push(Task::Short(started_by(id)));
                 return Some(At::Go(Then::WaitFor(id)));
             }
-            Then::WaitFor(id) if has_ended(started_by(id)) => {
+            Then::WaitFor(id) => return Some(At::Go(Then::Waits(id))),
+            Then::Waits(id) if has_ended(started_by(id)) => {
                 self.follows[me] = false;
                 self.ended |= 1 << id;
             }
-            Then::WaitFor(_) => return None,
+            Then::Waits(_) => return None,
             Then::More if self.outside.is_empty() => return Some(At::Done),
             Then::More if self.locked => return None,
             Then::More => match self.outside.remove(0) {
                 Event::New(Task::Woken) => {
-                    self.shared_first += 1;
+                    self.shared_first.push(Task::Woken);
                     return Some(At::LookSearching(Then::More));
                 }
                 Event::New(task) => {
@@ -518,16 +539,20 @@ impl Workers {
                 let task = self.queues[FIRST][me].remove(0);
                 self.after_finding(me, task)
             }
-            At::SharedFirst if self.shared_first == 0 => At::OwnNew,
+            At::SharedFirst if self.shared_first.is_empty() => At::OwnNew,
             At::SharedFirst if self.locked => return None,
             At::SharedFirst => {
-                self.shared_first -= 1;
-                self.after_finding(me, Task::Woken)
+                let task = self.shared_first.remove(0);
+                self.after_finding(me, task)
             }
             // It wanted a new one before its woken ones, but somebody else was quicker.
             At::Announce if !self.queues[FIRST][me].is_empty() => At::OwnFirst,
             At::OwnNew | At::OwnNewAtLast if !self.queues[NEW][me].is_empty() => {
                 let task = self.queues[NEW][me].remove(0);
+                self.after_finding(me, task)
+            }
+            At::OwnNew | At::OwnNewAtLast if !self.queues[AWAITED][me].is_empty() => {
+                let task = self.queues[AWAITED][me].remove(0);
                 self.after_finding(me, task)
             }
             At::OwnNew => At::OwnTaken(false),
@@ -554,7 +579,7 @@ impl Workers {
                 self.follows[me] = false;
                 self.searching += i8::from(!self.searches[me]);
                 self.searches[me] = true;
-                At::Search(0, [None; 3])
+                At::Search(0, [None; 4])
             }
             At::Search(from, seen) if from == count => At::Steal(FIRST, seen),
             At::Search(from, mut seen) => {
@@ -567,7 +592,7 @@ impl Workers {
             }
             At::Steal(kind, seen) => match seen[kind].and_then(|from| self.take_half(kind, from)) {
                 Some((task, others)) => At::Stolen(kind, task, others),
-                None if kind < TAKEN => At::Steal(kind + 1, seen),
+                None if kind < AWAITED => At::Steal(kind + 1, seen),
                 None => At::Sleep,
             },
             At::Stolen(kind, task, others) => {
@@ -586,6 +611,14 @@ impl Workers {
                     At::Go(then) if looks => At::LookSearching(then),
                     at => at,
                 }
+            }
+            At::PutBack(task, others, then) => {
+                self.queues[NEW][me].extend(others);
+                At::PutAwaited(task, then)
+            }
+            At::PutAwaited(task, then) => {
+                self.queues[AWAITED][me].push(task);
+                if self.mistake == WorkerMistake::AwaitsWithoutLook { At::Go(then) } else { At::LookSearching(then) }
             }
             At::StopSearching(then) => {
                 let is_last = self.searching == 1;
@@ -623,14 +656,15 @@ impl Workers {
                 self.locked = true;
                 At::SleepTake(FIRST)
             }
-            At::SleepTake(kind) if kind > TAKEN => At::SleepAwake,
+            At::SleepTake(kind) if kind > AWAITED => At::SleepAwake,
             At::SleepTake(kind) if self.queues[kind][me].is_empty() => At::SleepTake(kind + 1),
             At::SleepTake(kind) => At::SleepGive(kind, std::mem::take(&mut self.queues[kind][me])),
             At::SleepGive(FIRST, tasks) => {
-                self.shared_first += tasks.len();
+                self.shared_first.extend(tasks);
                 At::SleepTake(NEW)
             }
             At::SleepGive(TAKEN, _) if self.mistake == WorkerMistake::LosesTaken => At::SleepAwake,
+            At::SleepGive(AWAITED, _) if self.mistake == WorkerMistake::LosesAwaited => At::SleepAwake,
             At::SleepGive(kind, tasks) => {
                 // Those that were taken in advance go to the front, and all others to the end.
                 self.shared_len += tasks.len();
@@ -682,13 +716,33 @@ impl Workers {
                     });
                 }
             }
-            At::OwnNew if !self.queues[NEW][me].is_empty() => add(&|_| At::OwnTaken(true)),
+            At::OwnNew | At::OwnNewAtLast if !self.queues[NEW][me].is_empty() || !self.queues[AWAITED][me].is_empty() => {
+                if self.at[me] == At::OwnNew {
+                    add(&|_| At::OwnTaken(true));
+                }
+                // Those that somebody waits for go first most of the time, but not always.
+                if !self.queues[NEW][me].is_empty() && !self.queues[AWAITED][me].is_empty() {
+                    add(&|new| {
+                        let task = new.queues[AWAITED][me].remove(0);
+                        new.after_finding(me, task)
+                    });
+                }
+            }
             // Now and then it looks at another worker before it looks at the shared list.
             At::OwnTaken(_) if self.queues[TAKEN][me].is_empty() => {
                 for from in (0..self.searches.len()).filter(|from| !self.queues[TAKEN][*from].is_empty()) {
                     add(&|new| {
                         let (task, others) = new.take_half(TAKEN, from).unwrap();
                         At::Helped(task, others)
+                    });
+                }
+            }
+            // Its task waits for one that has not begun yet. Here that can be any new one, and it can do so several times.
+            At::Go(Then::WaitFor(id)) => {
+                for place in 0..self.queues[NEW][me].len() {
+                    add(&|new| {
+                        let others = new.queues[NEW][me].split_off(place + 1);
+                        At::PutBack(new.queues[NEW][me].pop().unwrap(), others, Then::WaitFor(id))
                     });
                 }
             }
@@ -744,6 +798,17 @@ fn no_task_is_left_while_a_worker_sleeps() {
         let found = try_all(workers(count, events, mistake));
         assert!(found.is_err(), "{mistake:?} isn't found with {count} workers and {events}: {found:?}");
     }
+    // The first worker has started `new` of these itself, and one of its tasks can wait for any of them.
+    let own_new = |new: usize, events: &str, mistake| {
+        let mut start = busy_workers(2, false, new, 0, events, mistake);
+        start.queues.swap(NEW, TAKEN);
+        try_all(start)
+    };
+    for (new, events, mistake) in [(2, "PS", AwaitsWithoutLook), (2, "PS", CountsWithoutAwaited), (2, "PS-+", LosesAwaited)] {
+        assert!(own_new(new, events, None).unwrap() > 1000);
+        let found = own_new(new, events, mistake);
+        assert!(found.is_err(), "{mistake:?} isn't found with {events}: {found:?}");
+    }
     let small = [("HS", 1, StealsWithoutLook), ("SHS", 3, HelpsWithoutLook), ("SHS", 3, CountsWithoutTaken), ("S-+", 1, LosesTaken)];
     // All workers but the first one always have a woken task, so nobody searches.
     let beside_woken = |count: usize, events: &str, mistake| {
@@ -758,5 +823,308 @@ fn no_task_is_left_while_a_worker_sleeps() {
     for (events, taken, mistake) in small {
         let found = try_all(busy_workers(2, false, taken, 0, events, mistake));
         assert!(found.is_err(), "{mistake:?} isn't found with {taken} taken of {events}: {found:?}");
+    }
+}
+
+// ---- KrQueue: kr_queue_put, kr_queue_pop, kr_queue_take and kr_queue_steal ----
+
+/// KR_QUEUE_SIZE, KR_QUEUE_LAST and KR_QUEUE_PLACE. The first two are smaller here.
+const SIZE: u64 = 4;
+const LAST: usize = 3;
+const PLACE: u64 = 1 << 16;
+
+/// What the owner of the first queue does.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum QueueOp {
+    Put,
+    Pop,
+    /// Takes the newest one, or the one that so many were put in after.
+    Take(u8),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum QueueStep {
+    Next,
+    /// The tasks that are left to put in, and what the thread has seen in `ends`.
+    Put(Vec<u8>),
+    PutStore(Vec<u8>, u64),
+    PutAdd(Vec<u8>),
+    Pop,
+    PopRead(u64),
+    PopTry(u64, u8),
+    Take(u8),
+    /// So many of the last ones aren't it.
+    TakeLook(u8, u64, usize),
+    /// Reads those that come after it.
+    TakeCopy(u8, u64, usize, Vec<u8>),
+    TakeTry(u8, u64, Vec<u8>),
+    /// From this queue.
+    Steal(usize),
+    /// Has read this one last, and so many are in the own queue already, where nobody sees them yet.
+    StealRead(usize, u64, u64, u8),
+    /// The number of the place when it looked first, and how many it wants.
+    StealTry(usize, u64, u64, u64, u8),
+    StealAdd(u64),
+    Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum QueueMistake {
+    None,
+    /// `kr_queue_take` leaves the place as it is.
+    TakeKeepsPlace,
+    /// The place goes on by one, as if the first one were taken.
+    TakeMovesPlace,
+    /// Those after the one that was taken come back in the wrong order.
+    PutsBackTurned,
+    /// The length goes up before the task is there.
+    AddsFirst,
+    /// A thief tries again although others have been taken.
+    StealsWithOldView,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Queues {
+    /// The queue of the owner, and then the one of each thief. 0 is no task.
+    slots: Vec<[u8; SIZE as usize]>,
+    ends: Vec<u64>,
+    /// What the owner still does, the next one last, and how often each thief still looks.
+    ops: Vec<QueueOp>,
+    looks: Vec<u8>,
+    at: Vec<QueueStep>,
+    /// So many tasks were made. They have the numbers from 1 on.
+    made: u8,
+    /// Those that somebody has taken for good, one bit for each.
+    begun: u16,
+    /// Something was taken twice or from the wrong end.
+    wrong: bool,
+    mistake: QueueMistake,
+}
+
+/// `ready` tasks are in the queue of the owner, and the first of them is at `place`.
+fn queues(place: u64, ready: u8, ops: &[QueueOp], looks: &[u8], mistake: QueueMistake) -> Queues {
+    let count = looks.len() + 1;
+    let mut slots = vec![[0; SIZE as usize]; count];
+    for n in 0..ready {
+        slots[0][((place + u64::from(n)) % SIZE) as usize] = n + 1;
+    }
+    Queues {
+        slots,
+        ends: (0..count).map(|me| if me == 0 { place.wrapping_mul(PLACE) + u64::from(ready) } else { 0 }).collect(),
+        ops: ops.iter().rev().copied().collect(),
+        looks: looks.to_vec(),
+        at: vec![QueueStep::Next; count],
+        made: ready,
+        begun: 0,
+        wrong: false,
+        mistake,
+    }
+}
+
+impl Queues {
+    /// kr_queue_at
+    fn slot(&mut self, queue: usize, ends: u64, n: u64) -> &mut u8 {
+        &mut self.slots[queue][((ends / PLACE + n) % SIZE) as usize]
+    }
+
+    /// What everybody can see in this queue.
+    fn tasks(&self, queue: usize) -> impl Iterator<Item = u8> {
+        let ends = self.ends[queue];
+        (0..ends % PLACE).map(move |n| self.slots[queue][((ends / PLACE + n) % SIZE) as usize])
+    }
+
+    fn begin(&mut self, task: u8) {
+        self.wrong |= task == 0 || self.begun & 1 << task != 0;
+        self.begun |= 1 << task;
+    }
+
+    /// The compare-exchange. It returns what is there if that isn't `seen`.
+    fn change(&mut self, queue: usize, seen: u64, to: u64) -> Result<(), u64> {
+        if self.ends[queue] != seen {
+            return Err(self.ends[queue]);
+        }
+        self.ends[queue] = to;
+        Ok(())
+    }
+
+    fn step(&mut self, me: usize, from: usize) -> QueueStep {
+        match self.at[me].clone() {
+            QueueStep::Next if me > 0 && !self.ends[me].is_multiple_of(PLACE) => QueueStep::Pop,
+            QueueStep::Next if me > 0 => {
+                self.looks[me - 1] -= 1;
+                QueueStep::Steal(from)
+            }
+            QueueStep::Next => match self.ops.pop() {
+                None => QueueStep::Done,
+                Some(QueueOp::Put) => {
+                    self.made += 1;
+                    QueueStep::Put(vec![self.made])
+                }
+                Some(QueueOp::Pop) => QueueStep::Pop,
+                Some(QueueOp::Take(after)) => QueueStep::Take(self.made.saturating_sub(after)),
+            },
+            QueueStep::Put(tasks) if tasks.is_empty() => QueueStep::Next,
+            QueueStep::Put(tasks) if self.ends[me] % PLACE == SIZE => {
+                // It goes into the shared list. But there has to be room for those that come back.
+                self.wrong |= tasks[0] != self.made;
+                self.begin(tasks[0]);
+                QueueStep::Next
+            }
+            QueueStep::Put(tasks) => {
+                let seen = self.ends[me];
+                if self.mistake == QueueMistake::AddsFirst {
+                    self.ends[me] = seen.wrapping_add(1);
+                }
+                QueueStep::PutStore(tasks, seen)
+            }
+            QueueStep::PutStore(tasks, seen) => {
+                *self.slot(me, seen, seen % PLACE) = tasks[0];
+                if self.mistake == QueueMistake::AddsFirst { QueueStep::Put(tasks[1..].to_vec()) } else { QueueStep::PutAdd(tasks) }
+            }
+            QueueStep::PutAdd(tasks) => {
+                self.ends[me] = self.ends[me].wrapping_add(1);
+                QueueStep::Put(tasks[1..].to_vec())
+            }
+            QueueStep::Pop => QueueStep::PopRead(self.ends[me]),
+            QueueStep::PopRead(seen) if seen.is_multiple_of(PLACE) => QueueStep::Next,
+            QueueStep::PopRead(seen) => QueueStep::PopTry(seen, *self.slot(me, seen, 0)),
+            QueueStep::PopTry(seen, task) => {
+                let right = self.tasks(me).next();
+                match self.change(me, seen, seen.wrapping_add(PLACE).wrapping_sub(1)) {
+                    Err(seen) => QueueStep::PopRead(seen),
+                    Ok(()) => {
+                        self.wrong |= right != Some(task);
+                        self.begin(task);
+                        QueueStep::Next
+                    }
+                }
+            }
+            QueueStep::Take(task) => QueueStep::TakeLook(task, self.ends[me], 0),
+            QueueStep::TakeLook(_, seen, after) if after == LAST || after as u64 == seen % PLACE => QueueStep::Next,
+            QueueStep::TakeLook(task, seen, after) => {
+                if *self.slot(me, seen, seen % PLACE - 1 - after as u64) == task {
+                    QueueStep::TakeCopy(task, seen, after, Vec::new())
+                } else {
+                    QueueStep::TakeLook(task, seen, after + 1)
+                }
+            }
+            QueueStep::TakeCopy(task, seen, after, others) if others.len() == after => QueueStep::TakeTry(task, seen, others),
+            QueueStep::TakeCopy(task, seen, after, mut others) => {
+                others.push(*self.slot(me, seen, seen % PLACE - (after - others.len()) as u64));
+                QueueStep::TakeCopy(task, seen, after, others)
+            }
+            QueueStep::TakeTry(task, seen, mut others) => {
+                let moves = match self.mistake {
+                    QueueMistake::TakeKeepsPlace => 0,
+                    QueueMistake::TakeMovesPlace => PLACE,
+                    _ => SIZE * PLACE,
+                };
+                match self.change(me, seen, seen.wrapping_add(moves).wrapping_sub(others.len() as u64 + 1)) {
+                    Err(seen) => QueueStep::TakeLook(task, seen, 0),
+                    Ok(()) => {
+                        self.begin(task);
+                        if self.mistake == QueueMistake::PutsBackTurned {
+                            others.reverse();
+                        }
+                        QueueStep::Put(others)
+                    }
+                }
+            }
+            QueueStep::Steal(from) => QueueStep::StealRead(from, self.ends[from], 0, 0),
+            QueueStep::StealRead(from, seen, read, task) => {
+                let half = (seen % PLACE).div_ceil(2);
+                if half == 0 {
+                    QueueStep::Next
+                } else if read == half {
+                    QueueStep::StealTry(from, seen, seen / PLACE, half, task)
+                } else {
+                    let task = *self.slot(from, seen, read);
+                    let own = self.ends[me];
+                    *self.slot(me, own, read) = task;
+                    QueueStep::StealRead(from, seen, read + 1, task)
+                }
+            }
+            QueueStep::StealTry(from, seen, place, half, task) => {
+                match self.change(from, seen, seen.wrapping_add(half * PLACE).wrapping_sub(half)) {
+                    Ok(()) => {
+                        self.begin(task);
+                        if half > 1 { QueueStep::StealAdd(half - 1) } else { QueueStep::Next }
+                    }
+                    // More can have come.
+                    Err(now) if now / PLACE == place => QueueStep::StealTry(from, now, place, half, task),
+                    Err(now) if self.mistake == QueueMistake::StealsWithOldView && now % PLACE >= half => {
+                        QueueStep::StealTry(from, now, place, half, task)
+                    }
+                    Err(now) => QueueStep::StealRead(from, now, 0, 0),
+                }
+            }
+            QueueStep::StealAdd(others) => {
+                self.ends[me] = self.ends[me].wrapping_add(others);
+                QueueStep::Next
+            }
+            QueueStep::Done => unreachable!(),
+        }
+    }
+}
+
+impl Model for Queues {
+    fn next(&self, out: &mut Vec<Self>) {
+        for me in 0..self.at.len() {
+            let begins = me > 0 && self.at[me] == QueueStep::Next && self.ends[me].is_multiple_of(PLACE);
+            // A thief looks at any of the others.
+            for from in 0..if begins { self.at.len() } else { 1 } {
+                if self.at[me] == QueueStep::Done || begins && from == me {
+                    continue;
+                }
+                let mut new = self.clone();
+                new.at[me] = if begins && new.looks[me - 1] == 0 { QueueStep::Done } else { new.step(me, from) };
+                out.push(new);
+            }
+        }
+    }
+
+    /// Each task was taken once at most. Those in a queue are in the order in which they were put in, and nobody has them.
+    fn is_wrong(&self) -> bool {
+        let mut seen = self.begun;
+        self.wrong || (0..self.ends.len()).any(|queue| {
+            let mut before = 0;
+            self.tasks(queue).any(|task| {
+                let wrong = task <= before || seen & 1 << task != 0;
+                seen |= 1 << task;
+                before = task;
+                wrong
+            })
+        })
+    }
+
+    /// Nothing is lost.
+    fn is_done(&self) -> bool {
+        let left = (0..self.ends.len()).flat_map(|queue| self.tasks(queue)).fold(self.begun, |all, task| all | 1 << task);
+        self.at.iter().all(|at| *at == QueueStep::Done) && left == (2 << self.made) - 2
+    }
+}
+
+#[test]
+fn a_queue_loses_no_task_and_gives_none_twice() {
+    use QueueOp::*;
+    const OPS: [QueueOp; 5] = [Put, Pop, Take(0), Take(1), Take(2)];
+    // Whatever the owner does twice in a row, beside a thief that looks twice. The place starts at 0, and just before it is 0 again.
+    let first_mistake = |mistake| {
+        for (ready, place, first, second) in (0..=4).flat_map(|ready| {
+            [0, (1 << 48) - 3].into_iter().flat_map(move |place| OPS.into_iter().flat_map(move |a| OPS.map(|b| (ready, place, a, b))))
+        }) {
+            try_all(queues(place, ready, &[first, second], &[2], mistake))?;
+        }
+        Ok::<(), String>(())
+    };
+    first_mistake(QueueMistake::None).unwrap();
+    // Two thieves, who also take from each other.
+    for op in [Take(0), Take(1)] {
+        let states = try_all(queues(0, 4, &[op], &[1, 1], QueueMistake::None)).unwrap();
+        assert!(states > 1000, "{op:?}: only {states} states");
+    }
+    use QueueMistake::*;
+    for mistake in [TakeKeepsPlace, TakeMovesPlace, PutsBackTurned, AddsFirst, StealsWithOldView] {
+        assert!(first_mistake(mistake).is_err(), "{mistake:?} isn't found");
     }
 }
