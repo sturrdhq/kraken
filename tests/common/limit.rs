@@ -118,7 +118,7 @@ impl InTime for Command {
     fn spawn_within(&mut self, limit: Duration) -> io::Result<(Child, Watch)> {
         let (child, guard) = start(self)?;
         let program = child.id();
-        let message = [Problem::TooLong, Problem::OutputOpen].map(|problem| message(self, &problem, limit));
+        let message = [Problem::TooLong, Problem::NotDone].map(|problem| message(self, &problem, limit));
         let (end, ended) = mpsc::channel();
         thread::spawn(move || {
             if ended.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
@@ -137,6 +137,8 @@ enum Problem {
     /// The program itself has ended, but its output has not: something that it has started still has it open, or a
     /// program that the test has started.
     OutputOpen,
+    /// The program itself has ended, but the test still has its `Watch`. Only the test knows what it waits for.
+    NotDone,
     TooMuch,
 }
 
@@ -260,7 +262,7 @@ fn read_all(mut from: impl io::Read + Send + 'static, over: Sender<Read>) -> Arc
 /// its own, and is found because the program is its parent. If that parent has ended already, nothing finds it any
 /// more, and it goes on.
 fn stop(program: u32) {
-    let ps = Command::new("ps").args(["-Ao", "pid=,ppid="]).output();
+    let ps = answer(Command::new("ps").args(["-Ao", "pid=,ppid="]));
     let text = ps.map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
     let number = |word: Option<&str>| word.and_then(|word| word.parse::<u32>().ok());
     let mut all = vec![program];
@@ -279,12 +281,21 @@ fn stop(program: u32) {
     // The shell has its own `kill`. Small Linux systems have no other one.
     let ids: Vec<String> = all.iter().map(u32::to_string).collect();
     let kill = format!("kill -s KILL -- -{program} {}", ids.join(" "));
-    let _ = Command::new("sh").args(["-c", &kill]).output();
+    let _ = answer(Command::new("sh").args(["-c", &kill]));
+}
+
+/// Like `output`, for the short programs of this file, see `STARTS`.
+fn answer(command: &mut Command) -> io::Result<Output> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let one = STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let started = command.spawn();
+    drop(one);
+    started?.wait_with_output()
 }
 
 /// Whether the program has ended, and nobody has waited for it yet.
 fn has_ended(program: u32) -> bool {
-    let ps = Command::new("ps").args(["-o", "stat=", "-p", &program.to_string()]).output();
+    let ps = answer(Command::new("ps").args(["-o", "stat=", "-p", &program.to_string()]));
     ps.is_ok_and(|out| out.stdout.trim_ascii().starts_with(b"Z"))
 }
 
@@ -292,6 +303,7 @@ fn message(command: &Command, problem: &Problem, ran: Duration) -> String {
     let what = match problem {
         Problem::TooLong => "a program was stopped, because it was still running",
         Problem::OutputOpen => "a program has ended, but something else still had its output open",
+        Problem::NotDone => "a program has ended, but the test was not done with it",
         Problem::TooMuch => "a program was stopped, because it had written too much, more than 256 MB,",
     };
     format!("{what} after {ran:.0?}: {command:?}")

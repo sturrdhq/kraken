@@ -165,6 +165,28 @@ fn a_test_that_talks_to_a_program_reads_its_end() {
 }
 
 #[test]
+fn a_test_that_is_not_done_with_a_program_that_has_ended_hears_so() {
+    let mut run = Command::new(env::current_exe().expect("this program"));
+    run.args(["--exact", "forgets_a_program_for_another_test", "--nocapture"]).env(FORGETS, "1");
+    let out = run.output_within(Duration::from_secs(60), b"").expect("this program again");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("a program has ended, but the test was not done with it after 1s: "), "{said}");
+}
+
+const FORGETS: &str = "KRAKEN_TEST_FORGETS";
+
+/// Only does something when `a_test_that_is_not_done_with_a_program_that_has_ended_hears_so` starts it.
+#[test]
+fn forgets_a_program_for_another_test() {
+    if env::var_os(FORGETS).is_none() {
+        return;
+    }
+    let (mut child, _watch) = shell("exit 0").spawn_within(Duration::from_secs(1)).expect("sh");
+    thread::sleep(Duration::from_secs(4));
+    child.wait().expect("it has ended");
+}
+
+#[test]
 fn a_program_is_left_alone_when_the_test_is_done_with_it() {
     let (mut child, watch) = shell("sleep 3").spawn_within(Duration::from_secs(1)).expect("sh");
     drop(watch);
