@@ -1,5 +1,5 @@
 use super::generics::is_known;
-use super::numbers::as_number;
+use super::numbers::{as_number, is_lent};
 use super::wording::{how_to_meet, same_place_instead};
 use super::*;
 use crate::arm_numbers::{self, Seen};
@@ -1015,6 +1015,8 @@ impl<'a> FnChecker<'a> {
             None
         };
 
+        // `n == &3` compares two pointers, and there `n` stays one.
+        let compares_pointers = matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && (is_lent(left) || is_lent(right));
         let (mut l, mut r) = if left_expected.is_none()
             && takes_other_type(left)
             && !takes_other_type(right)
@@ -1028,7 +1030,7 @@ impl<'a> FnChecker<'a> {
             let l = self.check_expr(left, l_exp);
             (l, r)
         } else {
-            let l = self.check_operand(left, left_expected);
+            let l = self.check_operand(left, left_expected, !compares_pointers);
             let right_expected = match op {
                 BinaryOp::And | BinaryOp::Or => Some(&Type::Bool),
                 _ if !l.ty.is_error() && l.ty != Type::Unknown => Some(&l.ty),
@@ -1048,9 +1050,9 @@ impl<'a> FnChecker<'a> {
             }
             let r = match op {
                 BinaryOp::And | BinaryOp::Or if can_change_variables(right) => {
-                    self.check_sometimes(|me| me.check_operand(right, right_expected))
+                    self.check_sometimes(|me| me.check_operand(right, right_expected, true))
                 }
-                _ => self.check_operand(right, right_expected),
+                _ => self.check_operand(right, right_expected, !compares_pointers),
             };
             self.unlock_to(lock_start);
             (l, r)

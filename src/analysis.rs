@@ -1300,9 +1300,39 @@ impl Ty {
         })
     }
 
-    /// Whether this is the type of a `&str` that becomes a `str`, because the value after it is one: `known ? "none" : name`.
-    fn is_view_before(&self, next: &Ty) -> bool {
-        *self == Ty::view() && next.is_own_text()
+    /// The type that this one becomes before a value of the type `next`: a `&str` becomes a `str` in `known ? "none" : name`, and
+    /// a `&int` an `int` in `[n, 1]`. This follows `follow_next` in the checker.
+    fn before(&self, next: &Ty) -> Option<Ty> {
+        if *self == Ty::view() {
+            return next.is_own_text().then(|| next.clone());
+        }
+        let number = self.number_behind().filter(|_| !matches!(self, Ty::Ref { mutable: true, .. }))?;
+        let mut value = next;
+        while let Ty::Opt(inner) = value {
+            value = inner;
+        }
+        match value.is_literal_of(number) {
+            true => Some(number.clone()),
+            false => (value == number).then(|| next.clone()),
+        }
+    }
+
+    /// The number, `bool` or `char` that this pointer leads to.
+    fn number_behind(&self) -> Option<&Ty> {
+        let is_number = |ty: &Ty| matches!(ty, Ty::Named(name) if name != "str" && PRIMITIVES.contains(&name.as_str()));
+        Some(self.target()).filter(|ty| matches!(self, Ty::Ref { .. }) && is_number(ty))
+    }
+
+    /// What this is where a number is needed, as in `n + 1`: the number itself, if this is a pointer to one.
+    fn read(self) -> Ty {
+        self.number_behind().cloned().unwrap_or(self)
+    }
+
+    /// Whether this is the type of a literal such as `1` or `1.5` that can be a `number`.
+    fn is_literal_of(&self, number: &Ty) -> bool {
+        let is_float = matches!(number, Ty::Named(name) if matches!(name.as_str(), "float" | "f32" | "f64"));
+        let is_other = matches!(number, Ty::Named(name) if matches!(name.as_str(), "bool" | "char"));
+        *self == Ty::AnyFloat && is_float || *self == Ty::AnyInt && !is_float && !is_other
     }
 
     /// `str` or `str?`.
@@ -1313,9 +1343,15 @@ impl Ty {
         }
     }
 
-    /// Whether an `actual` can go where this type is wanted, or becomes a `str` there.
+    /// Whether an `actual` can go where this type is wanted, or becomes a `str` or a number there.
     fn takes(&self, actual: &Ty) -> bool {
-        self.accepts(actual) || self.is_own_text() && *actual.target() == Ty::named("str")
+        let mut value = self;
+        while let Ty::Opt(inner) = value {
+            value = inner;
+        }
+        self.accepts(actual)
+            || self.is_own_text() && *actual.target() == Ty::named("str")
+            || actual.number_behind() == Some(value)
     }
 
     /// True once every part of a type is known. An empty list `[]` isn't.
@@ -2539,6 +2575,12 @@ impl Arg {
             && !self.says_nothing(param)
     }
 
+    /// True if the type parameter `param` is a part of the type of this argument, as in `&[T]`.
+    fn has_inside(&self, param: &str) -> bool {
+        let is_unknown = |ty: &Ty| matches!(ty, Ty::Named(name) if name == param).then_some(Ty::Unknown);
+        !matches!(self.written, Ty::Named(_)) && self.written.map(&is_unknown) != self.written
+    }
+
     /// True if this is a function that says that the type parameter `param` is nothing: it never fails, or gives nothing. A
     /// list of functions says it too. This follows `nothing` in the checker.
     fn says_nothing(&self, param: &str) -> bool {
@@ -2662,12 +2704,27 @@ impl GenericCall {
             arg.written.fit(&arg.actual, &self.params, &mut found);
         }
         let guessed = found.len() > before;
+        self.numbers_are_values(known, &mut found);
         for arg in &self.args {
             if self.params.iter().any(|p| !found.contains_key(p)) {
                 arg.fit_function(&self.params, &self.all(&found), &mut found);
             }
         }
         (found, guessed)
+    }
+
+    /// In `first(n, 1)` with `n: &int`, `T` is `int`. This follows the function with the same name in the checker.
+    fn numbers_are_values(&self, known: &Types, found: &mut Types) {
+        for arg in &self.args {
+            let Ty::Named(name) = &arg.written else { continue };
+            if !self.params.contains(name) || known.contains_key(name) || self.args.iter().any(|arg| arg.has_inside(name)) {
+                continue;
+            }
+            let number = found.get(name).and_then(Ty::number_behind).cloned();
+            if let Some(number) = number.filter(|number| arg.actual == *number || arg.actual.is_literal_of(number)) {
+                found.insert(name.clone(), number);
+            }
+        }
     }
 
     /// For a function as a value: if the type `expected` gives nothing or can't fail, the type parameter in that place is
@@ -5391,8 +5448,8 @@ impl Walker {
                     types.push(ty);
                 }
                 // The first item decides.
-                let own = types.iter().position(|ty| types[0].is_view_before(ty)).unwrap_or(0);
-                let ty = types.into_iter().nth(own).unwrap_or(Ty::Unknown);
+                let own = types.iter().find_map(|ty| types[0].before(ty));
+                let ty = own.or_else(|| types.into_iter().next()).unwrap_or(Ty::Unknown);
                 Ty::List(Box::new(ty))
             }
             ExprKind::ArrayRepeat { value, len } => {
@@ -5406,12 +5463,8 @@ impl Walker {
                     let (k, v) = first.clone().unwrap_or((Ty::Void, Ty::Void));
                     let found = (self.expr_like(key, &k), self.expr_like(value, &v));
                     let (k, v) = first.get_or_insert_with(|| found.clone());
-                    if k.is_view_before(&found.0) {
-                        *k = found.0;
-                    }
-                    if v.is_view_before(&found.1) {
-                        *v = found.1;
-                    }
+                    *k = k.before(&found.0).unwrap_or_else(|| k.clone());
+                    *v = v.before(&found.1).unwrap_or_else(|| v.clone());
                 }
                 let (key, value) = first.unwrap_or((Ty::Unknown, Ty::Unknown));
                 Ty::Map(Box::new(key), Box::new(value))
@@ -5424,10 +5477,10 @@ impl Walker {
                 self.ty(ty)
             }
             ExprKind::Range { start: first, end, .. } => {
-                let start = first.as_ref().map(|start| self.expr(start));
+                let start = first.as_ref().map(|start| self.expr(start).read());
                 let end = end.as_ref().map(|end| match &start {
-                    Some(start) => self.expr_like(end, start),
-                    None => self.expr(end),
+                    Some(start) => self.expr_like(end, start).read(),
+                    None => self.expr(end).read(),
                 });
                 let ty = match (start, end) {
                     (Some(Ty::AnyInt), Some(end)) => end,
@@ -6079,7 +6132,7 @@ impl Walker {
     fn unary(&mut self, op: UnaryOp, inner: &Expr) -> Ty {
         let ty = self.expr(inner);
         match op {
-            UnaryOp::Neg | UnaryOp::BitNot => ty,
+            UnaryOp::Neg | UnaryOp::BitNot => ty.read(),
             UnaryOp::Not => Ty::named("bool"),
             UnaryOp::Deref => match ty {
                 Ty::Ref { inner, .. } => *inner,
@@ -6104,8 +6157,11 @@ impl Walker {
     }
 
     fn binary(&mut self, whole: &Expr, left: &Expr, op: BinaryOp, right: &Expr) -> Ty {
-        let a = self.expr(left);
-        let b = if matches!(op, BinaryOp::And | BinaryOp::Or) {
+        let given = self.expr(left);
+        // `n == &3` compares two pointers, and there `n` stays one.
+        let stays = matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && (is_lent(left) || is_lent(right));
+        let a = if stays { given.clone() } else { given.clone().read() };
+        let other = if matches!(op, BinaryOp::And | BinaryOp::Or) {
             self.expr_like(right, &Ty::named("bool"))
         } else {
             let ty = self.expr(right);
@@ -6114,6 +6170,7 @@ impl Walker {
             }
             ty
         };
+        let b = if stays { other.clone() } else { other.clone().read() };
         let a = match &left.kind {
             // `'a' <= b`, where the letter is a `u8`.
             ExprKind::Literal(_) if is_letter(left) && b == Ty::named("u8") => b.clone(),
@@ -6141,8 +6198,13 @@ impl Walker {
             // `a == none` only looks at whether there is a value.
             let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
             if !is_none(left) && !is_none(right) {
-                let sides = [&a, &b].into_iter().all(is_place).then_some([left.span, right.span]);
-                self.compare(op.as_str(), whole.span, sides, if a.decides() { &a } else { &b });
+                // Before Kraken 0.7, two pointers to numbers were compared by their place in memory too.
+                let (given, other) = match [&given, &other].into_iter().all(is_place) {
+                    true => (&given, &other),
+                    false => (&a, &b),
+                };
+                let sides = [given, other].into_iter().all(is_place).then_some([left.span, right.span]);
+                self.compare(op.as_str(), whole.span, sides, if given.decides() { given } else { other });
                 let mut types = [&a, &b].into_iter().filter_map(compared);
                 let equals = types.find_map(|ty| self.method_of(ty, "equals"));
                 self.called.extend(equals.map(|id| (id, whole.span)));
@@ -8516,6 +8578,9 @@ fn is_comparison(op: BinaryOp) -> bool {
 /// The type of a value that comes from one of two branches. This follows `merge_branch_expr_infos`
 /// in the checker.
 fn either(a: Ty, b: Ty) -> Ty {
+    if let Some(ty) = a.before(&b) {
+        return ty;
+    }
     match (a, b) {
         // A branch that ends with `return` has no value.
         (Ty::Void, ty) | (ty, Ty::Void) => ty,
@@ -8523,7 +8588,6 @@ fn either(a: Ty, b: Ty) -> Ty {
         (Ty::None, ty @ (Ty::None | Ty::Opt(_))) | (ty @ Ty::Opt(_), Ty::None) => ty,
         (Ty::None, ty) | (ty, Ty::None) => Ty::opt(ty),
         (a, b) if b == Ty::opt(a.settled()) => b,
-        (a, b) if a.is_view_before(&b) => b,
         (Ty::AnyInt | Ty::AnyFloat, b @ (Ty::Named(_) | Ty::Opt(_))) => b,
         // Inside the second branch, a literal took the type of the first.
         (a, Ty::Opt(_)) if !matches!(a, Ty::Opt(_)) => Ty::opt(a),
@@ -8547,6 +8611,11 @@ fn either(a: Ty, b: Ty) -> Ty {
         }
         (a, _) => a,
     }
+}
+
+/// Whether `expr` is written with a `&` or `&mut` in front.
+fn is_lent(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, .. })
 }
 
 fn is_mut_reference(expr: &Expr) -> bool {

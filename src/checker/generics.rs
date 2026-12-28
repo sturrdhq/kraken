@@ -2354,6 +2354,7 @@ impl<'a> FnChecker<'a> {
         result: Option<&TypeExpr>,
         expected: Option<&Type>,
     ) {
+        let known: Vec<&String> = params.iter().filter(|param| found.contains_key(*param)).collect();
         for literals in [false, true] {
             for (written, arg) in args {
                 let open = |p: &str| params.iter().any(|q| q == p) && !found.contains_key(p);
@@ -2372,7 +2373,7 @@ impl<'a> FnChecker<'a> {
                 self.fit(result, inside_optional(result, expected), params, found);
             }
         }
-        self.numbers_are_values(params, found, args);
+        self.numbers_are_values(params, &known, found, args);
         // What one closure gives can be what the next one takes.
         let mut before = usize::MAX;
         while before != found.len() && params.iter().any(|p| !found.contains_key(p)) {
@@ -2387,11 +2388,18 @@ impl<'a> FnChecker<'a> {
     }
 
     /// In `first(n, 1)` with `n: &int`, `T` is `int`: one of the arguments is a number, and the pointer to one can be read. A list
-    /// of pointers can't, so with `find(&pointers, 1)`, `T` stays what it is.
-    fn numbers_are_values(&mut self, params: &[String], found: &mut HashMap<String, Type>, args: &[(&TypeExpr, &'a Expr)]) {
+    /// of pointers can't, so with `find(&pointers, 1)`, `T` stays what it is. So does a type that was `known` before.
+    fn numbers_are_values(
+        &mut self,
+        params: &[String],
+        known: &[&String],
+        found: &mut HashMap<String, Type>,
+        args: &[(&TypeExpr, &'a Expr)],
+    ) {
         for (written, arg) in args {
             let TypeKind::Named(name) = &written.kind else { continue };
-            let Some(number) = found.get(name).filter(|_| params.contains(name)).and_then(number_behind).cloned() else {
+            let can_change = |name: &String| params.contains(name) && !known.contains(&name);
+            let Some(number) = found.get(name).filter(|_| can_change(name)).and_then(number_behind).cloned() else {
                 continue;
             };
             let is_part = |(written, _): &(&TypeExpr, &Expr)| {

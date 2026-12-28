@@ -101,8 +101,8 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The same for a value that can also be a text, as on both sides of `==`. See `check_read`.
-    pub(super) fn check_operand(&mut self, expr: &'a Expr, expected: Option<&Type>) -> ExprInfo {
-        self.needs_number = true;
+    pub(super) fn check_operand(&mut self, expr: &'a Expr, expected: Option<&Type>, reads_numbers: bool) -> ExprInfo {
+        self.needs_number = reads_numbers;
         self.check_read(expr, expected)
     }
 
