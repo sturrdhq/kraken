@@ -657,10 +657,13 @@ impl<'a> FnChecker<'a> {
             (Some(name), ExprKind::Call { .. }) => format!("unhandled error from `{name}`"),
             _ => format!("unhandled error on `{ty}`"),
         };
-        let handle = "handle the error with `else err { ... }`";
+        // `save() else _ {}` only works if nobody needs a value.
+        let gives_nothing = matches!(ty, Type::Fallible { ok, .. } if **ok == Type::Void);
+        let ignore = if gives_nothing { ", or write `else _ {}` if it doesn't matter" } else { "" };
+        let handle = format!("handle the error with `else err {{ ... }}`{ignore}");
         let help = match &self.error_type {
             Some(own) if own == err => {
-                "use `try ...` to pass the error to the caller, or `else err { ... }` to handle it here".to_string()
+                format!("use `try ...` to pass the error to the caller, or `else err {{ ... }}` to handle it here{ignore}")
             }
             _ if takes_bytes(expr) => format!("{handle}, or borrow the list with `&` to get a `str?`"),
             None if self.fn_name != "main" && !self.is_test() && !self.in_closure() => {

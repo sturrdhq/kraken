@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **A block after `else` can go on**: `save() else err { print(err) }` and `let n = load() else err { print(err); 0 }`. Its last line is the value then, as in an `if`. Before, it had to leave with `return`, `fail`, `break` or `continue`. If the call can fail, the block has to name the error, or say with `else _ { .. }` that it doesn't matter. In front of a block, `if load() else { 0 } == 0 { .. }` now compares the result, as in a `let`. `kraken lint` suggests `else 0` for `else _ { 0 }`.
+
 ## 0.5.0
 
 Programs can call web services, a page can send news to its visitors bit by bit, and files can stay open for writing. Three changes break programs.

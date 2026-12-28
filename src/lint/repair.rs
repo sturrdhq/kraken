@@ -1253,7 +1253,7 @@ mod tests {
             .collect()
     }
 
-    const ALL: [&str; 14] = [
+    const ALL: [&str; 15] = [
         include_str!("../../tests/programs/order_run.txt"),
         include_str!("../../tests/programs/methods_run.txt"),
         include_str!("../../tests/programs/values_run.txt"),
@@ -1267,6 +1267,7 @@ mod tests {
         include_str!("../../tests/programs/slices_run.txt"),
         include_str!("../../tests/programs/patterns_run.txt"),
         include_str!("../../tests/programs/optional_run.txt"),
+        include_str!("../../tests/programs/else_run.txt"),
         include_str!("../../tests/programs/fields_run.txt"),
     ];
 
@@ -1445,6 +1446,8 @@ mod tests {
         };
         let (repaired, failed) = repair_all(places, " fails ", "Handle the error");
         assert!(repaired > 15, "{repaired}");
+        // An `else` without a name that comes after it is for the `none` then, and the message says so.
+        let failed: Vec<String> = failed.into_iter().filter(|text| !text.contains("ambiguous `else`")).collect();
         assert_eq!(failed, [""; 0]);
     }
 

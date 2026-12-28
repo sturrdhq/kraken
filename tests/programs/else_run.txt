@@ -1,0 +1,1147 @@
+// `else { .. }` and `else err { .. }` with a block that goes on. The lines after `//>` are what each program prints.
+=== statement_nothing_given
+fn save(ok: bool) fails str {
+    if !ok { fail str("full") }
+}
+
+fn main() {
+    save(false) else err { print("not saved:", err) }
+    save(true) else err { print("not saved:", err) }
+    save(false) else _ {}
+    print("after")
+}
+//> not saved: full
+//> after
+=== statement_a_value_nobody_uses
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn name(ok: bool) -> str fails str {
+    if !ok { fail str("no name") }
+    return str("Ada")
+}
+
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn main() {
+    load(false) else err { print(err) }
+    load(true) else err { print(err) }
+    name(true) else err { print(err) }
+    name(false) else err { print(err) }
+    find(1) else { print("none") }
+    find(2) else {}
+    print("after")
+}
+//> gone
+//> no name
+//> none
+//> after
+=== a_number
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn main() {
+    let a = load(false) else err {
+        print(err)
+        0
+    }
+    let b = load(true) else err {
+        print(err)
+        0
+    }
+    let c = find(1) else {
+        print("none")
+        5
+    }
+    let d: u8 = "300".parse_int() else { 0 } as u8
+    print(a, b, c, d)
+}
+//> gone
+//> none
+//> 0 7 5 44
+=== a_text_of_its_own
+fn name(ok: bool) -> str fails str {
+    if !ok { fail str("no name") }
+    return str("Ada")
+}
+
+fn main() {
+    let a = name(false) else err { err }
+    let b = name(false) else err { f"({err})" }
+    let c = name(false) else _ { "nobody" }
+    let d = name(true) else _ { "nobody" }
+    let e: str? = name(false) else _ { "somebody" }
+    print(a, b, c, d, e)
+}
+//> no name (no name) nobody Ada "somebody"
+=== an_optional_that_can_fail
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn both(n: int) -> int? fails str {
+    if n < 0 { fail str("negative") }
+    return find(n)
+}
+
+fn main() {
+    let a = both(-1) else err {
+        print(err)
+        none
+    }
+    let b = both(-1) else err {
+        print(err)
+        3
+    }
+    let c = both(5) else err {
+        print(err)
+        none
+    }
+    let d = both(1) else err {
+        print(err)
+        3
+    } else {
+        print("inner none")
+        4
+    }
+    print(a, b, c, d)
+}
+//> negative
+//> negative
+//> inner none
+//> none 3 5 4
+=== inside_other_expressions
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn main() {
+    print(
+        1 +
+            (load(false) else err {
+                print(err)
+                10
+            }),
+        [load(false) else _ { 1 }, 2],
+    )
+    let xs = [1, 2].map(|x| load(x > 1) else _ { x * 100 })
+    print(xs)
+    if (find(1) else { 0 }) == 0 { print("zero") }
+    let n = if true {
+        load(false) else err {
+            print("in if", err)
+            8
+        }
+    } else {
+        9
+    }
+    print(n)
+}
+//> gone
+//> 11 [1, 2]
+//> [100, 7]
+//> zero
+//> in if gone
+//> 8
+=== in_a_loop
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    let mut sum = 0
+    let mut bad: [str] = []
+    for i in 0..5 {
+        let n = load(i % 2 == 0) else err {
+            bad.push(f"{i} {err}")
+            if i == 3 { break }
+            continue
+        }
+        let m = load(i > 1) else err {
+            bad.push(err)
+            i
+        }
+        sum += n + m
+    }
+    print(sum, bad)
+}
+//> 21 ["gone", "1 gone", "3 gone"]
+=== a_block_that_sometimes_leaves
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn f(n: int) -> int {
+    let a = find(n) else {
+        if n == 0 { return -1 }
+        n + 100
+    }
+    return a
+}
+
+fn main() {
+    print(f(0), f(1), f(2))
+}
+//> -1 101 2
+=== changes_a_variable_in_the_block
+fn save(ok: bool) fails str {
+    if !ok { fail str("full") }
+}
+
+fn main() {
+    let mut count = 0
+    let mut log = str("")
+    for i in 0..4 {
+        save(i == 2) else err {
+            count += 1
+            log.push_str(&err)
+        }
+    }
+    print(count, log)
+}
+//> 3 fullfullfull
+=== moves_a_variable_in_the_block_and_gives_it_a_new_one
+fn name(ok: bool) -> str fails str {
+    if !ok { fail str("no name") }
+    return str("Ada")
+}
+
+fn main() {
+    let mut t = str("first")
+    let a = name(false) else _ { t }
+    t = str("second")
+    print(a, t)
+}
+//> first second
+=== a_variable_with_an_optional
+fn main() {
+    let o: str? = none
+    let p: str? = str("here")
+    let a = o else {
+        print("empty")
+        "x"
+    }
+    let b = p else {
+        print("empty")
+        "x"
+    }
+    print(a, b)
+}
+//> empty
+//> x here
+=== an_optional_variable_that_gets_a_new_value_in_the_block
+fn main() {
+    let mut o: str? = none
+    let a = o else {
+        o = str("later")
+        "x"
+    }
+    o = str("last")
+    print(a, o)
+}
+//> x "last"
+=== a_field_not_moved
+struct User { name: str, nick: str? }
+
+fn main() {
+    let u = User(name: "Ada", nick: none)
+    let v = User(name: "Bob", nick: str("B"))
+    for w in [&u, &v] {
+        let n = w.nick else {
+            print("no nick for", w.name)
+            &w.name
+        }
+        print(n)
+    }
+    u.nick else { print("none here") }
+    print(u.name, v.nick)
+}
+//> no nick for Ada
+//> Ada
+//> B
+//> none here
+//> Ada "B"
+=== a_pointer_from_both_sides
+fn first(xs: &[int], other: &int) -> &int {
+    return xs.get(0) else {
+        print("empty")
+        other
+    }
+}
+
+fn main() {
+    let a = 5
+    let e: [int] = []
+    print(first(&e, &a), first(&[1, 2], &a))
+}
+//> empty
+//> 5 1
+=== a_closure_with_an_else_block
+fn save(ok: bool) fails str {
+    if !ok { fail str("full") }
+}
+
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    let show = |x: bool| save(x) else err { print("closure", err) }
+    show(false)
+    show(true)
+    let get = |x: bool| load(x) else err {
+        print(err)
+        1
+    }
+    print(get(false), get(true))
+}
+//> closure full
+//> gone
+//> 1 7
+=== generic
+fn or_make[T](o: T?, make: fn() -> T) -> T {
+    return o else {
+        print("made")
+        make()
+    }
+}
+
+fn main() {
+    let a: int? = none
+    print(or_make(a, || 3), or_make(str("x"), || str("y")))
+}
+//> made
+//> 3 x
+=== when_and_if_as_the_last_line
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    let a = load(false) else err {
+        when err.len() {
+            4 { 40 }
+            _ { 0 }
+        }
+    }
+    let b = load(false) else err { if err == "gone" { 1 } else { 2 } }
+    print(a, b)
+}
+//> 40 1
+=== two_after_each_other
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn name(ok: bool) -> str fails str {
+    if !ok { fail str("no name") }
+    return str("Ada")
+}
+
+fn main() {
+    let a = load(false) else _ {
+        load(false) else err {
+            print(err)
+            6
+        }
+    }
+    let b = name(false) else x { name(false) else y { f"{x}, {y}" } }
+    print(a, b)
+}
+//> gone
+//> 6 no name, no name
+=== try_inside
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn g() -> int fails str {
+    let a = load(false) else err {
+        print("first", err)
+        try load(true)
+    }
+    let b = load(false) else _ { try load(false) }
+    return a + b
+}
+
+fn main() {
+    print(
+        g() else err {
+            print("g", err)
+            -1
+        },
+    )
+}
+//> first gone
+//> g gone
+//> -1
+=== the_condition_of_a_loop
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn main() {
+    let mut n = 0
+    while (find(n) else { 0 }) == 0 { n += 1 }
+    print(n)
+}
+//> 2
+=== a_list_with_its_own_memory
+fn name(ok: bool) -> str fails str {
+    if !ok { fail str("no name") }
+    return str("Ada")
+}
+
+fn main() {
+    let a: [str] = [name(false) else err { err }, name(true) else _ { "z" }]
+    let m = [str("k"): name(false) else err { err }]
+    print(a, m)
+}
+//> ["no name", "Ada"] {"k": "no name"}
+=== give_a_struct
+struct User { name: str, nick: str? }
+
+fn user(ok: bool) -> User fails str {
+    if !ok { fail str("no user") }
+    return User(name: "Ada", nick: none)
+}
+
+fn main() {
+    let u = user(false) else err { User(name: err, nick: "x") }
+    print(u)
+}
+//> User(name: "no user", nick: "x")
+=== lines_with_the_length_of_a_list
+fn save(ok: bool) fails str {
+    if !ok { fail str("full") }
+}
+
+fn main() {
+    let mut xs = [1, 2, 3]
+    let n = xs.len()
+    save(false) else _ { xs.push(4) }
+    print(n, xs.len())
+    let mut sum = 0
+    for i in 0..n {
+        sum += xs[i]
+        save(i != 1) else _ { xs.pop() }
+    }
+    print(sum, xs)
+}
+//> 3 4
+//> 6 [1, 2, 3]
+=== an_error_that_can_point_at_the_text_it_is_about
+fn half(s: &str) -> &str fails &str {
+    if s.len() > 3 { return s[..2] }
+    fail s
+}
+
+fn main() {
+    let s = str("abc")
+    let p = half(&s) else e {
+        print("short:", e)
+        e
+    }
+    print(p, half("long text") else e { e })
+}
+//> short: abc
+//> abc lo
+=== the_first_item_or_a_new_one
+fn main() {
+    let mut xs: [int] = []
+    for i in 0..2 {
+        let x = xs.get(0) else {
+            xs.push(i + 4)
+            &xs[0]
+        }
+        print(x)
+    }
+}
+//> 4
+//> 4
+=== the_error_is_used_before_the_list_changes
+fn first(xs: &[str]) -> usize fails &str {
+    if xs.len() > 1 { return xs.len() }
+    fail &xs[0]
+}
+
+fn main() {
+    let mut xs = [str("a")]
+    let n = first(&xs) else err {
+        print(err)
+        xs.push(str("b"))
+        0
+    }
+    print(n, xs)
+}
+//> a
+//> 0 ["a", "b"]
+=== moved_in_the_block_and_there_again
+fn save(ok: bool) fails str {
+    if !ok { fail str("full") }
+}
+
+fn eat(s: str) { print("eat", s) }
+
+fn main() {
+    let mut s = str("a")
+    save(false) else _ {
+        eat(s)
+        s = str("b")
+    }
+    print(s)
+}
+//> eat a
+//> b
+=== moved_in_a_block_that_leaves
+fn save(ok: bool) fails str {
+    if !ok { fail str("full") }
+}
+
+fn eat(s: str) { print("eat", s) }
+
+fn main() {
+    let s = str("a")
+    save(true) else _ {
+        eat(s)
+        return
+    }
+    print(s)
+}
+//> a
+=== an_optional_that_gets_a_new_value_and_is_moved
+fn main() {
+    let mut o: str? = none
+    let f = o else {
+        o = str("new")
+        str("given")
+    }
+    print(f)
+}
+//> given
+=== a_comparison_after_the_block
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn main() {
+    let b = load(true) else { return } == 7
+    print(b)
+    if load(true) else { return } == 7 { print("if") }
+    if load(false) else _ { 7 } == 7 { print("a value") }
+    if find(3) else { 0 } > 2 { print("more than 2") }
+    while load(false) else _ { 7 } == 8 { print("never") }
+    when load(false) else _ { 7 } {
+        7 { print("when") }
+        _ { print("other") }
+    }
+}
+//> true
+//> if
+//> a value
+//> more than 2
+//> when
+=== an_error_with_a_name_in_front_of_a_block
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn list(ok: bool) -> [int] fails str {
+    if !ok { fail str("no list") }
+    return [1, 2]
+}
+
+fn main() {
+    for x in list(false) else err {
+        print(err)
+        [7]
+    } { print(x) }
+    for x in list(true) else err {
+        print(err)
+        [7]
+    } { print(x) }
+    if (load(false) else err {
+        print(err)
+        7
+    }) ==
+        7
+    {
+        print("seven")
+    }
+    let small = true
+    let no: bool? = none
+    if no else small { print("a variable") }
+}
+//> no list
+//> 7
+//> 1
+//> 2
+//> gone
+//> seven
+//> a variable
+=== a_closure_that_ends_with_it_gives_nothing
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    let f = |ok: bool| { load(ok) else err { print(err) } }
+    f(false)
+    f(true)
+    let g = |ok: bool| load(ok) else err { print("g", err) }
+    g(false)
+}
+//> gone
+//> g gone
+=== a_field_gets_the_value
+fn name(ok: bool) -> str fails str {
+    if !ok { fail str("no name") }
+    return str("Ada")
+}
+
+struct User { name: str, nick: str? }
+
+fn main() {
+    let mut u = User(name: "a", nick: none)
+    u.nick = name(false) else err { err }
+    u.name = name(false) else _ { u.name.copy() }
+    print(u)
+}
+//> User(name: "a", nick: "no name")
+=== the_last_line_is_a_block_of_its_own
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    let n = load(false) else err { if err == "gone" { 1 } else { 2 } }
+    let m = load(false) else err {
+        when err {
+            "gone" { 3 }
+            _ { 4 }
+        }
+    }
+    let k = load(false) else _ {
+        {
+            let a = 5
+            a
+        }
+    }
+    print(n, m, k)
+}
+//> 1 3 5
+=== a_result
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn g() -> int { return load(false) else _ { 9 } }
+
+fn h(ok: bool) -> &str fails str {
+    if !ok { fail str("h") }
+    return "x"
+}
+
+fn main() {
+    print(g(), h(true) else _ { "z" }, h(false) else _ { "z" })
+}
+//> 9 x z
+=== in_formatted_text
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    print(f"{load(false) else _ { 2 }} {(load(false) else err { print(err); 3 })}")
+}
+//> gone
+//> 2 3
+=== a_chain
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn both(n: int) -> int? fails str {
+    if n < 0 { fail str("negative") }
+    return find(n)
+}
+
+fn main() {
+    let n = both(-1) else err {
+        print(err)
+        none
+    } else 5
+    let m = both(0) else err {
+        print(err)
+        none
+    } else {
+        print("none")
+        6
+    }
+    print(n, m)
+}
+//> negative
+//> none
+//> 5 6
+=== closed_on_every_way
+// Every `File` says when it is closed. The Rust version does the same with `Drop`.
+struct File {
+    name: str
+
+    auto fn close(self) {
+        print(f"  close {self.name}")
+    }
+}
+
+struct Bad {
+    why: str
+
+    auto fn close(self) {
+        print(f"  close error {self.why}")
+    }
+}
+
+fn file(name: &str) -> File { return File(name: str(name)) }
+
+fn open(name: &str, ok: bool) -> File fails Bad {
+    if !ok { fail Bad(why: str(name)) }
+    return file(name)
+}
+
+fn maybe(name: &str, ok: bool) -> File? {
+    if !ok { return none }
+    return file(name)
+}
+
+fn size(f: &File, ok: bool) -> int fails Bad {
+    if !ok { fail Bad(why: f.name.copy()) }
+    return f.name.len() as int
+}
+
+fn look(f: &File, ok: bool) -> &File? {
+    if !ok { return none }
+    return f
+}
+
+fn eat(f: File) { print(f"  eat {f.name}") }
+
+fn value(ok: bool) {
+    print(f"value {ok}")
+    let f = open("a", ok) else err {
+        print(f"  {err.why}")
+        file("b")
+    }
+    print(f"  has {f.name}")
+}
+
+fn no_name(ok: bool) {
+    print(f"no_name {ok}")
+    let f = open("a", ok) else _ { file("b") }
+    print(f"  has {f.name}")
+}
+
+fn optional(ok: bool) {
+    print(f"optional {ok}")
+    let f = maybe("a", ok) else {
+        print("  none")
+        file("b")
+    }
+    print(f"  has {f.name}")
+}
+
+fn temporary(ok: bool) {
+    print(f"temporary {ok}")
+    let n = size(&file("tmp"), ok) else err {
+        print(f"  {err.why}")
+        0
+    }
+    print(f"  n {n}")
+}
+
+fn temporary_none(ok: bool) {
+    print(f"temporary_none {ok}")
+    let n = look(&file("tmp"), ok).is_some()
+    print(f"  n {n}")
+    print(
+        (maybe("x", ok) else {
+            print("  in")
+            file("y")
+        }).name,
+    )
+    print("  end")
+}
+
+fn moved(ok: bool) {
+    print(f"moved {ok}")
+    let spare = file("spare")
+    let f = maybe("a", ok) else { spare }
+    print(f"  has {f.name}")
+}
+
+fn moved_and_new(ok: bool) {
+    print(f"moved_and_new {ok}")
+    let mut spare = file("spare")
+    let f = maybe("a", ok) else {
+        eat(spare)
+        spare = file("second")
+        file("b")
+    }
+    print(f"  has {f.name}, {spare.name}")
+}
+
+fn assigned(ok: bool) {
+    print(f"assigned {ok}")
+    let mut f = file("old")
+    f = open("new", ok) else err {
+        print(f"  {err.why}")
+        file("other")
+    }
+    print(f"  has {f.name}")
+}
+
+fn statement(ok: bool) {
+    print(f"statement {ok}")
+    open("a", ok) else err { print(f"  {err.why}") }
+    print("  after")
+    open("c", ok) else _ {}
+    print("  end")
+}
+
+fn thrown_away(ok: bool) {
+    print(f"thrown_away {ok}")
+    let _ = open("a", ok) else _ { file("b") }
+    print("  end")
+}
+
+fn error_moves(ok: bool) {
+    print(f"error_moves {ok}")
+    let mut kept: [Bad] = []
+    let n = size(&file("tmp"), ok) else err {
+        kept.push(err)
+        0
+    }
+    print(f"  n {n}, kept {kept.len()}")
+}
+
+fn loops() {
+    print("loops")
+    for i in 0..5 {
+        print(f"  round {i}")
+        let own = file(f"own{i}")
+        let f = open(f"f{i}", i % 2 == 0) else err {
+            if i == 1 { continue }
+            if i == 3 { break }
+            file("never")
+        }
+        print(f"  has {f.name} {own.name}")
+    }
+    print("  end")
+}
+
+fn sometimes(n: int) {
+    print(f"sometimes {n}")
+    let own = file("own")
+    let f = open("a", n == 0) else err {
+        if n == 1 {
+            print("  leaves")
+            return
+        }
+        file("given")
+    }
+    print(f"  has {f.name} {own.name}")
+}
+
+fn in_a_call(a: bool, b: bool) {
+    print(f"in_a_call {a} {b}")
+    let xs = [
+        open("1", a) else _ { file("one") },
+        open("2", b) else err {
+            print(f"  {err.why}")
+            file("two")
+        },
+    ]
+    for x in &xs { print(f"  {x.name}") }
+}
+
+fn in_a_call_leaves(a: bool) {
+    print(f"in_a_call_leaves {a}")
+    let xs = [file("0"), open("1", a) else _ { file("one") }, open("2", a) else _ { return }]
+    print(f"  {xs.len()}")
+}
+
+fn chain(n: int) {
+    print(f"chain {n}")
+    let f = open("1", n == 1) else _ {
+        open("2", n == 2) else err {
+            print(f"  {err.why}")
+            file("3")
+        }
+    }
+    print(f"  has {f.name}")
+}
+
+fn passed_on(n: int) -> int fails Bad {
+    print(f"passed_on {n}")
+    let own = file("own")
+    let f = open("1", n == 1) else _ { try open("2", n == 2) }
+    print(f"  has {f.name} {own.name}")
+    return 5
+}
+
+fn main() {
+    for ok in [true, false] {
+        value(ok)
+        no_name(ok)
+        optional(ok)
+        temporary(ok)
+        temporary_none(ok)
+        moved(ok)
+        moved_and_new(ok)
+        assigned(ok)
+        statement(ok)
+        thrown_away(ok)
+        error_moves(ok)
+        in_a_call(ok, !ok)
+        in_a_call(!ok, !ok)
+        in_a_call_leaves(ok)
+    }
+    loops()
+    for n in 0..3 { sometimes(n) }
+    for n in 1..4 {
+        chain(n)
+        print(
+            passed_on(n) else err {
+                print(f"  {err.why}")
+                0
+            },
+        )
+    }
+}
+//> value true
+//>   has a
+//>   close a
+//> no_name true
+//>   has a
+//>   close a
+//> optional true
+//>   has a
+//>   close a
+//> temporary true
+//>   close tmp
+//>   n 3
+//> temporary_none true
+//>   close tmp
+//>   n true
+//> x
+//>   close x
+//>   end
+//> moved true
+//>   has a
+//>   close a
+//>   close spare
+//> moved_and_new true
+//>   has a, spare
+//>   close a
+//>   close spare
+//> assigned true
+//>   close old
+//>   has new
+//>   close new
+//> statement true
+//>   close a
+//>   after
+//>   close c
+//>   end
+//> thrown_away true
+//>   end
+//>   close a
+//> error_moves true
+//>   close tmp
+//>   n 3, kept 0
+//> in_a_call true false
+//>   2
+//>   close error 2
+//>   1
+//>   two
+//>   close 1
+//>   close two
+//> in_a_call false false
+//>   close error 1
+//>   2
+//>   close error 2
+//>   one
+//>   two
+//>   close one
+//>   close two
+//> in_a_call_leaves true
+//>   3
+//>   close 0
+//>   close 1
+//>   close 2
+//> value false
+//>   a
+//>   close error a
+//>   has b
+//>   close b
+//> no_name false
+//>   close error a
+//>   has b
+//>   close b
+//> optional false
+//>   none
+//>   has b
+//>   close b
+//> temporary false
+//>   tmp
+//>   close error tmp
+//>   close tmp
+//>   n 0
+//> temporary_none false
+//>   close tmp
+//>   n false
+//>   in
+//> y
+//>   close y
+//>   end
+//> moved false
+//>   has spare
+//>   close spare
+//> moved_and_new false
+//>   eat spare
+//>   close spare
+//>   has b, second
+//>   close b
+//>   close second
+//> assigned false
+//>   new
+//>   close error new
+//>   close old
+//>   has other
+//>   close other
+//> statement false
+//>   a
+//>   close error a
+//>   after
+//>   close error c
+//>   end
+//> thrown_away false
+//>   close error a
+//>   end
+//>   close b
+//> error_moves false
+//>   close tmp
+//>   n 0, kept 1
+//>   close error tmp
+//> in_a_call false true
+//>   close error 1
+//>   one
+//>   2
+//>   close one
+//>   close 2
+//> in_a_call true true
+//>   1
+//>   2
+//>   close 1
+//>   close 2
+//> in_a_call_leaves false
+//>   close error 1
+//>   close error 2
+//>   close one
+//>   close 0
+//> loops
+//>   round 0
+//>   has f0 own0
+//>   close f0
+//>   close own0
+//>   round 1
+//>   close error f1
+//>   close own1
+//>   round 2
+//>   has f2 own2
+//>   close f2
+//>   close own2
+//>   round 3
+//>   close error f3
+//>   close own3
+//>   end
+//> sometimes 0
+//>   has a own
+//>   close a
+//>   close own
+//> sometimes 1
+//>   leaves
+//>   close error a
+//>   close own
+//> sometimes 2
+//>   close error a
+//>   has given own
+//>   close given
+//>   close own
+//> chain 1
+//>   has 1
+//>   close 1
+//> passed_on 1
+//>   has 1 own
+//>   close 1
+//>   close own
+//> 5
+//> chain 2
+//>   close error 1
+//>   has 2
+//>   close 2
+//> passed_on 2
+//>   close error 1
+//>   has 2 own
+//>   close 2
+//>   close own
+//> 5
+//> chain 3
+//>   2
+//>   close error 2
+//>   close error 1
+//>   has 3
+//>   close 3
+//> passed_on 3
+//>   close error 1
+//>   close own
+//>   2
+//>   close error 2
+//> 0

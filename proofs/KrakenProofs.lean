@@ -20,6 +20,7 @@ import KrakenProofs.Order
 import KrakenProofs.Unnamed
 import KrakenProofs.MovedOut
 import KrakenProofs.MovedFields
+import KrakenProofs.ElseBlocks
 import KrakenProofs.FnValues
 import KrakenProofs.Traits
 import KrakenProofs.Tasks

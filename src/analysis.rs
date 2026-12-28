@@ -4183,7 +4183,7 @@ impl Walker {
             } => {
                 let found = self.expr(value);
                 self.check_handled(value, &found);
-                self.check_else_exits(value);
+                self.check_else_length(value);
                 let mut found = found;
                 if let Some(ty) = ty {
                     self.type_expr(ty);
@@ -4199,7 +4199,7 @@ impl Walker {
             StmtKind::Assign { target, op, value } => {
                 let found = self.expr(value);
                 self.check_handled(value, &found);
-                self.check_else_exits(value);
+                self.check_else_length(value);
                 if *op == AssignOp::Assign && same_place(target, value) {
                     self.warn(
                         "self-assign",
@@ -4719,8 +4719,7 @@ impl Walker {
                     }
             }
             ExprKind::When { arms, .. } => arms.iter().all(|arm| self.gives_ascii(&arm.body)),
-            // The block has to leave, so it gives no value.
-            ExprKind::ElseBlock { expr, .. } => self.is_ascii(expr),
+            ExprKind::ElseBlock { expr, block, .. } => self.is_ascii(expr) && self.gives_ascii(block),
             ExprKind::Range { start, end } => start.iter().chain(end).all(|e| self.is_ascii(e)),
             ExprKind::Index {
                 object: a,
@@ -4790,6 +4789,10 @@ impl Walker {
             Some(StmtKind::Expr {
                 expr,
                 has_semi: false,
+            }) if self.can_end_without_value(expr) => (Ty::Void, 0),
+            Some(StmtKind::Expr {
+                expr,
+                has_semi: false,
             }) => (self.type_of_value(expr), 0),
             _ => (Ty::Void, 0),
         };
@@ -4808,6 +4811,29 @@ impl Walker {
             results: vec![("->", gives, String::new())],
             is_closure: false,
         })
+    }
+
+    /// True if a way through this has no value, as in `load() else err { print(err) }` or `if ok { 1 } else { print(2) }`. At the
+    /// end of a closure, that is a statement, and the closure gives nothing.
+    fn can_end_without_value(&self, last: &Expr) -> bool {
+        let has_none = |block: &Block| match block.stmts.last().map(|stmt| &stmt.kind) {
+            _ if block_exits(block, &self.function.ends) => false,
+            Some(StmtKind::Expr { expr, has_semi: false }) => self.type_of_value(expr) == Ty::Void,
+            _ => true,
+        };
+        match &last.kind {
+            ExprKind::ElseBlock { block, .. } => has_none(block),
+            ExprKind::If { then_branch, else_branch, .. } => {
+                has_none(then_branch)
+                    || match else_branch.as_deref() {
+                        Some(ElseBranch::If(nested)) => self.can_end_without_value(nested),
+                        Some(ElseBranch::Block(block)) => has_none(block),
+                        None => true,
+                    }
+            }
+            ExprKind::When { arms, .. } => arms.iter().any(|arm| has_none(&arm.body)),
+            _ => false,
+        }
     }
 
     fn report_slices(&mut self) {
@@ -4852,7 +4878,9 @@ impl Walker {
     fn check_handled(&mut self, expr: &Expr, ty: &Ty) {
         if let Ty::Fails(_, err) = ty {
             let can_pass_on = self.function.can_fail && self.function.error == **err;
-            let handle = format!("add `else err {{ ... }}` to handle the `{err}`");
+            let gives_nothing = matches!(&ty, Ty::Fails(ok, _) if **ok == Ty::Void);
+            let ignore = if gives_nothing { ", or `else _ {}` if it doesn't matter" } else { "" };
+            let handle = format!("add `else err {{ ... }}` to handle the `{err}`{ignore}");
             self.error(
                 "unhandled-error",
                 "this call can fail, and nothing handles the error",
@@ -4911,6 +4939,13 @@ impl Walker {
         let at = expr.span.start;
         let message = format!("this `{ty}` closes right away, because nothing keeps it");
         self.warn("closes-right-away", message, expr.span);
+        // `let _guard = open() else _ {}` needs a value from the block, and nobody knows which one.
+        if matches!(expr.kind, ExprKind::ElseBlock { .. }) && self.can_end_without_value(expr) {
+            self.help(format!(
+                "to keep it open, write `let {name} = ` in front, and a value or a `return` at the end of the block after `else`"
+            ));
+            return;
+        }
         self.help(format!(
             "write `let {name} = ` in front to keep it open until the end of the block"
         ));
@@ -4950,7 +4985,7 @@ impl Walker {
         self.remember(cond.span, &Ty::named("bool"));
         let found = self.expr(value);
         self.check_handled(value, &found);
-        self.check_else_exits(value);
+        self.check_else_length(value);
         let found = match found {
             Ty::Fails(ok, _) => *ok,
             found => found,
@@ -4970,17 +5005,46 @@ impl Walker {
         last
     }
 
-    fn check_else_exits(&mut self, value: &Expr) {
-        if let ExprKind::ElseBlock { block, .. } = &value.kind
-            && !block_exits(block, &self.function.ends)
-        {
-            self.error(
-                "else-must-exit",
-                "this `else` block has to leave with `return`, `fail`, `break` or `continue`",
-                block.span,
-            );
-            self.help("to use a fallback value, write `else value` without braces");
+    /// Checks a block after `else` that goes on. `types` has the type that is needed, and the one that the block gives.
+    fn check_else_goes_on(&mut self, block: &Block, hides_error: bool, types: Option<(&Ty, &Ty)>) {
+        if hides_error {
+            self.error("unhandled-error", "this block goes on, but doesn't say that there was an error", block.span);
+            self.help("write `else err { ... }` to use the error, or `else _ { ... }` if it doesn't matter");
         }
+        if let Some((needed, Ty::Void)) = types
+            && !matches!(needed, Ty::Void | Ty::Unknown)
+        {
+            self.error("else-without-value", "this block has to give a value, or leave", block.span);
+            self.help("write the value in its last line, or leave with `return`, `fail`, `break` or `continue`");
+        }
+    }
+
+    /// `load() else _ { 0 }` is `load() else 0`. Only for all of a `let` or an assignment, where nothing comes after it.
+    fn check_else_length(&mut self, value: &Expr) {
+        let ExprKind::ElseBlock { expr, binding, block } = &value.kind else {
+            return;
+        };
+        let [Stmt { kind: StmtKind::Expr { expr: only, has_semi: false }, .. }] = &block.stmts[..] else {
+            return;
+        };
+        let is_name = |e: &Expr| matches!(&e.kind, ExprKind::Ident(name) if binding.as_ref().is_some_and(|b| b.name == *name));
+        // For an `int? fails str`, a plain `else 0` isn't allowed.
+        let is_clear = match self.type_of_value(expr) {
+            Ty::Fails(ok, _) => !matches!(*ok, Ty::Opt(_) | Ty::Unknown),
+            ty => matches!(ty, Ty::Opt(_)),
+        };
+        let number = match &only.kind {
+            ExprKind::Unary { op: UnaryOp::Neg, expr } => expr,
+            _ => only,
+        };
+        if !is_clear || !matches!(number.kind, ExprKind::Literal(_) | ExprKind::Ident(_)) || is_name(number) {
+            return;
+        }
+        let start = binding.as_ref().map_or(block.span.start, |b| b.span.start);
+        self.warn("long-else", "this block only gives a value", Span::new(start, block.span.end));
+        self.help("write the value right after `else`");
+        // `lint::check` has the text of the value, and puts it in the place of the block.
+        self.fix("Write the value right after `else`", true, vec![(only.span, String::new())]);
     }
 
     fn check_zero(&mut self, divisor: &Expr) {
@@ -5242,10 +5306,22 @@ impl Walker {
                     let id = self.declare_local(name, Kind::Binding, name.span, err);
                     self.symbols[id].visible = block.span;
                 }
-                self.block(block, false);
+                let other = self.block(block, is_value);
                 self.block_ends.pop();
                 self.scopes.pop();
-                unwrap(expr, ty)
+                let hides_error = binding.is_none() && matches!(ty, Ty::Fails(..));
+                let given = unwrap(expr, ty);
+                if block_exits(block, &self.function.ends) {
+                    return given;
+                }
+                self.check_else_goes_on(block, hides_error, is_value.then_some((&given, &other)));
+                if !is_value {
+                    return given;
+                }
+                if given.decides() {
+                    self.expect_last(block, &given);
+                }
+                either(given, other)
             }
             ExprKind::Block(block) => self.block(block, is_value),
             ExprKind::Closure(closure) => self.closure(closure, expr.span),
@@ -5276,7 +5352,12 @@ impl Walker {
         let result = std::mem::replace(&mut function.result, known.gives);
         let error = std::mem::replace(&mut function.error, Ty::Unknown);
         let returned = self.returned.replace(Ty::Unknown);
-        let last = self.block(&closure.body, true);
+        let mut last = self.block(&closure.body, true);
+        if let Some(Stmt { kind: StmtKind::Expr { expr, has_semi: false }, .. }) = closure.body.stmts.last()
+            && self.can_end_without_value(expr)
+        {
+            last = Ty::Void;
+        }
         let given = std::mem::replace(&mut self.returned, returned).unwrap_or(Ty::Unknown);
         let function = &mut self.function;
         (function.returns_value, function.can_fail) = outside;
@@ -5347,10 +5428,10 @@ impl Walker {
                 };
                 let value = unwrap(call, result);
                 self.remember(expr.span, &value);
-                if let ExprKind::ElseValue { fallback, .. } = &expr.kind
-                    && value.decides()
-                {
-                    self.expect(fallback, &value);
+                match &expr.kind {
+                    ExprKind::ElseValue { fallback, .. } if value.decides() => self.expect(fallback, &value),
+                    ExprKind::ElseBlock { block, .. } if value.decides() => self.expect_last(block, &value),
+                    _ => {}
                 }
             }
             ExprKind::List(items) => {
@@ -8486,6 +8567,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
@@ -8750,7 +8832,7 @@ pub(crate) mod tests {
                 errors.is_empty(),
                 "{body}"
             );
-            assert_eq!(find("else-must-exit"), "", "{body}");
+            assert_eq!(find("else-without-value"), "", "{body}");
         }
     }
 
@@ -8790,6 +8872,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let files = files.into_iter().flat_map(programs);
@@ -9542,6 +9625,7 @@ fn main() {
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -9937,6 +10021,7 @@ fn main() {
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
