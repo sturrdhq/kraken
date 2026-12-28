@@ -63,7 +63,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libclang-rt-18-dev llvm
+          sudo apt-get install -y --no-install-recommends clang libclang-rt-18-dev llvm valgrind libc6-dbg
 
       - name: Run ${{ matrix.check.name }}
         run: ${{ matrix.check.run }}

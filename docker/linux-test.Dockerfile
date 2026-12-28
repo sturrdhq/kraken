@@ -3,7 +3,7 @@
 FROM rust:1.93-slim-trixie
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends clang libclang-rt-19-dev llvm python3 \
+    && apt-get install -y --no-install-recommends clang libclang-rt-19-dev llvm python3 valgrind libc6-dbg \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add clippy
 
