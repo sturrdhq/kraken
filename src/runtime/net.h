@@ -330,7 +330,8 @@ KR_UNUSED static int kr_net_ready(int fd, short events, int64_t limit, bool stop
  *         int err = kr_net_again(fd, events, limit, stops, seen);
  *     }
  *
- * What happens after `kr_net_seen` is not missed, and `kr_net_again` returns at once. */
+ * What happens after `kr_net_seen` is not missed, and `kr_net_again` returns at once. After the limit, it asks the
+ * system once more. A try that began after the limit needs no such question, as with a limit of 0. */
 typedef struct KrNetSeen {
     unsigned long long state[2]; /* see events.h */
 } KrNetSeen;
@@ -594,7 +595,7 @@ KR_UNUSED static int kr_net_accept(int listener, int64_t timeout_ms, int* out, K
         if (kr_net_visitor_left(err)) {
             err = 0;
         } else if (err == EAGAIN || err == EWOULDBLOCK) {
-            err = kr_net_again(listener, POLLIN, limit, true, seen);
+            err = timeout_ms == 0 ? ETIMEDOUT : kr_net_again(listener, POLLIN, limit, true, seen);
         } else if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM) {
             /* There are too many open files or connections. On Linux the visitor still
              * waits, so a server that tries again at once would do nothing else. Give
@@ -701,10 +702,10 @@ KR_UNUSED static int kr_net_stop_reaches_all(void) {
 
 /* `kr_net_wait` for a task. Most of the time there is nothing yet, and events.h knows that.
  * Then the only question to the system is the one at the end, whether there really is
- * something. A report can come late, when somebody has already read what it was about. */
-KR_UNUSED static int kr_net_wait_in_task(int fd, int64_t limit) {
+ * something. A report can come late, when somebody has already read what it was about.
+ * With `last`, one look is enough. */
+KR_UNUSED static int kr_net_wait_in_task(int fd, int64_t limit, bool last) {
     struct pollfd p = {fd, POLLIN, 0};
-    bool last = false;
     for (;;) {
         unsigned long long seen = kr_poll_state(fd);
         bool stops = kr_net_stopping();
@@ -714,8 +715,11 @@ KR_UNUSED static int kr_net_wait_in_task(int fd, int64_t limit) {
             int there = kr_poll_peek(fd, KR_POLL_IN);
             if (there != 0) return there == KR_POLL_CLOSED ? EBADF : 0;
             if (stops) return KR_ERR_STOPPED;
-            if (kr_time_left(limit) == 0) return ETIMEDOUT;
-        } else if (kr_time_left(limit) == 0) {
+            if (last) return ETIMEDOUT;
+        }
+        /* If this thread had to stop after the look, something can have arrived in time. So the last look
+         * begins after the limit. */
+        if (kr_time_left(limit) == 0) {
             last = true;
             continue;
         }
@@ -729,20 +733,20 @@ KR_UNUSED static int kr_net_wait_in_task(int fd, int64_t limit) {
     }
 }
 
-/* `kr_net_wait` with the moment when it ends. */
-KR_UNUSED static int kr_net_wait_by(int fd, int64_t limit) {
+/* `kr_net_wait` with the moment when it ends. `now` only asks whether something is there. */
+KR_UNUSED static int kr_net_wait_by(int fd, int64_t limit, bool now) {
     if (fd < 0) return EBADF; /* `poll` would skip it and wait */
     bool task = kr_task_here() != NULL;
     int err = task ? kr_net_stop_reaches_all() : kr_stop_open();
     if (err != 0) return err;
-    return task ? kr_net_wait_in_task(fd, limit) : kr_net_ready(fd, POLLIN, limit, true);
+    return task ? kr_net_wait_in_task(fd, limit, now) : kr_net_ready(fd, POLLIN, limit, true);
 }
 
 /* Waits until there is something to read, or the other side has ended. Between two
  * requests this is the place to wait: if somebody asks the program to stop, it
  * returns KR_ERR_STOPPED, and nothing is lost. */
 KR_UNUSED static int kr_net_wait(int fd, int64_t timeout_ms) {
-    return kr_net_wait_by(fd, kr_time_limit(timeout_ms));
+    return kr_net_wait_by(fd, kr_time_limit(timeout_ms), timeout_ms == 0);
 }
 
 /* Nobody knows how much will arrive, so this first goes to a place that is large enough. It
@@ -910,12 +914,11 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
     int64_t limit = kr_time_limit(timeout_ms);
     *got = 0;
     if (most == 0) return EINVAL; /* 0 bytes would look like the end */
-    bool waited = false;
-    bool last = false;
+    const bool now = timeout_ms == 0;
+    bool waited = now;
     for (;;) {
         KrNetSeen seen = kr_net_seen(fd, false);
-        bool tries = waited || !kr_poll_is_empty(seen.state[0]);
-        if (tries) {
+        if (waited || !kr_poll_is_empty(seen.state[0])) {
             size_t asked;
             ssize_t n = kr_net_take_all(fd, to, most, &asked);
             if (n >= 0) {
@@ -923,19 +926,14 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
                 *got = (size_t)n;
                 return 0;
             }
-            if (errno == EINTR) {
-                if (kr_time_left(limit) == 0) return ETIMEDOUT;
-                continue;
-            }
+            if (errno == EINTR) continue;
             if (errno != EAGAIN && errno != EWOULDBLOCK) return errno;
             kr_poll_has_read(fd, seen.state[0], SIZE_MAX);
-            if (last) return ETIMEDOUT;
+            if (now) return ETIMEDOUT;
         }
         int err = kr_net_again(fd, POLLIN, limit, false, seen);
+        if (err != 0) return err;
         waited = true;
-        /* Something can have arrived that nobody has heard about yet, so try once. */
-        if (err == ETIMEDOUT && !tries) last = true;
-        else if (err != 0) return err;
     }
 }
 
@@ -1120,6 +1118,7 @@ KR_UNUSED static int kr_net_write_now(int fd, KrStrView first, KrStrView rest, s
     KrNetPace pace = kr_net_pace(part, timeout_ms);
     const size_t all = first.len + rest.len;
     size_t done = 0;
+    bool last = timeout_ms == 0; /* this try began after the limit */
     while (done < all) {
         KrStrView a = first;
         KrStrView b = rest;
@@ -1134,12 +1133,19 @@ KR_UNUSED static int kr_net_write_now(int fd, KrStrView first, KrStrView rest, s
         }
         if (done == all) break;
         /* Look at the clock after every step, so somebody who reads a little at a time
-         * cannot get past the limit. */
-        if (kr_time_left(pace.limit) == 0 && !kr_net_pace_goes_on(&pace, fd)) return ETIMEDOUT;
+         * cannot get past the limit. There can be room since the try, so the last one begins after the limit. */
+        bool late = kr_time_left(pace.limit) == 0;
+        if (late && last) {
+            if (!kr_net_pace_goes_on(&pace, fd)) return ETIMEDOUT;
+            late = false;
+        }
+        last = late;
         /* If the system took less than it got, there is no more room. */
-        if (failed == EINTR || (n >= 0 && (size_t)n == a.len + b.len)) continue;
-        int err = kr_net_again(fd, POLLOUT, kr_net_pace_next(&pace, fd), false, seen);
+        if (late || failed == EINTR || (n >= 0 && (size_t)n == a.len + b.len)) continue;
+        int64_t until = kr_net_pace_next(&pace, fd);
+        int err = kr_net_again(fd, POLLOUT, until, false, seen);
         if (err != 0 && err != ETIMEDOUT) return err; /* after the time it tries, see KrNetPace */
+        last = err == ETIMEDOUT && until == pace.limit;
     }
     return 0;
 }
@@ -1191,12 +1197,14 @@ KR_UNUSED static void kr_net_finish_last(int* fd, int64_t limit) {
      * all that is still on its way to them, also the end. But only 16 parts, so nobody can hold us here. With a limit of 0
      * this never waits. */
     int parts = 16;
-    while (more && (parts > 0 || kr_time_left(limit) > 0)) {
+    while (more) {
+        bool late = kr_time_left(limit) == 0;
+        if (late && parts == 0) break;
         if (parts > 0) parts--;
         KrNetSeen seen = kr_net_seen(*fd, false);
         ssize_t n = kr_net_take(*fd, NULL, KR_NET_PART);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            more = kr_net_again(*fd, POLLIN, limit, false, seen) == 0;
+            more = !late && kr_net_again(*fd, POLLIN, limit, false, seen) == 0;
         } else {
             more = n > 0 || (n < 0 && errno == EINTR);
         }
@@ -1389,7 +1397,7 @@ KR_UNUSED static int kr_net_udp_bind(KrStrView host, uint16_t port, int* out) {
     return err;
 }
 
-KR_UNUSED static int kr_net_udp_send_by(int fd, KrStrView data, const KrNetAddress* to, int64_t limit) {
+KR_UNUSED static int kr_net_udp_send_by(int fd, KrStrView data, const KrNetAddress* to, int64_t limit, bool now) {
     if (data.len > KR_NET_UDP_MOST) return EMSGSIZE;
     struct sockaddr_in v4;
     struct sockaddr_in6 v6;
@@ -1426,7 +1434,7 @@ KR_UNUSED static int kr_net_udp_send_by(int fd, KrStrView data, const KrNetAddre
         KrNetSeen seen = kr_net_seen(fd, false);
         if (sendto(fd, data.ptr, data.len, flags, a, len) >= 0) return 0;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            int err = kr_net_again(fd, POLLOUT, limit, false, seen);
+            int err = now ? ETIMEDOUT : kr_net_again(fd, POLLOUT, limit, false, seen);
             if (err != 0) return err;
         } else if (errno == ENOBUFS) {
             /* Too much is on its way to the network. The system does not say when that is
@@ -1441,7 +1449,7 @@ KR_UNUSED static int kr_net_udp_send_by(int fd, KrStrView data, const KrNetAddre
 
 /* Sends one message to an address from `kr_net_udp_recv_from`, such as an answer. */
 KR_UNUSED static int kr_net_udp_send(int fd, KrStrView data, const KrNetAddress* to, int64_t timeout_ms) {
-    return kr_net_udp_send_by(fd, data, to, kr_time_limit(timeout_ms));
+    return kr_net_udp_send_by(fd, data, to, kr_time_limit(timeout_ms), timeout_ms == 0);
 }
 
 /* Sends one message to a name or an address. 0 only means that it is on its way. A name
@@ -1462,7 +1470,7 @@ KR_UNUSED static int kr_net_udp_send_to(int fd, KrStrView data, KrStrView host, 
             memcpy(&s, a->ai_addr, a->ai_addrlen);
             KrNetAddress to = kr_net_address(&s);
             to.port = port;
-            int failed = kr_net_udp_send_by(fd, data, &to, limit);
+            int failed = kr_net_udp_send_by(fd, data, &to, limit, timeout_ms == 0);
             sent = failed == 0;
             if (err == KR_ERR_NO_ADDRESS) err = failed;
         }
@@ -1535,8 +1543,11 @@ KR_UNUSED static int kr_net_udp_recv_from(int fd, size_t most, int64_t timeout_m
             else *out = kr_str_from_view(kr_str_as_view(&got));
             break;
         }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) err = kr_net_again(fd, POLLIN, limit, stops, seen);
-        else if (errno != EINTR) err = errno;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            err = timeout_ms == 0 ? ETIMEDOUT : kr_net_again(fd, POLLIN, limit, stops, seen);
+        } else if (errno != EINTR) {
+            err = errno;
+        }
     }
     kr_str_drop(&got);
     return err;

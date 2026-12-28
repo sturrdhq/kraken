@@ -8,6 +8,7 @@
  *   text_test utf8     the check for UTF-8 finds the same place as a simple one
  *   text_test next     the next of a few bytes is the same one as with a simple loop
  *   text_test add      a piece of each length is copied whole, and nothing outside of it is read or written
+ *   text_test bytes    hex and base64 of each length give the same as a simple way, up to the edge of the memory
  *   text_test room     a text made of a list keeps only little room for more
  *   text_test locale   numbers must not depend on the system's language settings
  *   text_test speed    how fast each function is (not part of the tests)
@@ -415,14 +416,18 @@ static void same_answer(const uint8_t* p, size_t len) {
     }
 }
 
-static void utf8(void) {
-    /* The text ends where the memory ends that the program can read, so a look behind it stops the test. */
-    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+/* One page with a page before it and one behind it that nobody can read, so a look over the edge stops the test. */
+static uint8_t* page_with_edges(size_t page) {
     uint8_t* memory = (uint8_t*)mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     CHECK(memory != MAP_FAILED, "memory for the texts");
     CHECK(mprotect(memory, page, PROT_NONE) == 0 && mprotect(memory + 2 * page, page, PROT_NONE) == 0, "pages that nobody can read");
-    uint8_t* start = memory + page;
-    uint8_t* end = memory + 2 * page;
+    return memory + page;
+}
+
+static void utf8(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t* start = page_with_edges(page);
+    uint8_t* end = start + page;
     static const char* const parts[] = {"a", "\u00FC", "\u4E2D", "\U0001F600", "a\U0001F600", "ab\u00FCcd ", "\u0436\u0438 ",
                                         "\u07FF\u0800\uD7FF\uE000\uFFFF\U00010000\U0010FFFF\x7F"};
     static const uint8_t odd[] = {0x00, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF,
@@ -476,7 +481,141 @@ static void utf8(void) {
             same_answer(p, 100);
         }
     }
-    munmap(memory, 3 * page);
+    munmap(start - page, 3 * page);
+}
+
+/* ---- hex and base64 ---- */
+
+typedef struct Writing {
+    const char* name;
+    const char* letters; /* the letter for each value */
+    unsigned bits;       /* so many bits has a letter */
+} Writing;
+
+static const Writing WRITINGS[] = {
+    {"hex", "0123456789abcdef", 4},
+    {"base64", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", 6},
+    {"base64 for links", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", 6},
+};
+
+/* One bit after the other, without = signs. Returns the number of letters. */
+static size_t simple_write(const Writing* w, const uint8_t* in, size_t len, uint8_t* out) {
+    size_t n = 0;
+    for (size_t bit = 0; bit < len * 8; bit += w->bits) {
+        size_t value = 0;
+        for (size_t i = bit; i < bit + w->bits; i++) value = value << 1 | (i < len * 8 ? in[i / 8] >> (7u - i % 8) & 1u : 0u);
+        out[n++] = (uint8_t)w->letters[value];
+    }
+    return n;
+}
+
+static bool simple_read(const Writing* w, const uint8_t* in, size_t letters, uint8_t* out) {
+    size_t bits = 0;
+    size_t len = letters * w->bits / 8;
+    bool right = true;
+    memset(out, 0, len);
+    for (size_t i = 0; i < letters; i++) {
+        int c = w->bits == 4 && in[i] >= 'A' && in[i] <= 'Z' ? in[i] + 32 : in[i];
+        const char* at = c == 0 ? NULL : strchr(w->letters, c);
+        if (at == NULL) return false;
+        for (unsigned bit = w->bits; bit-- > 0; bits++) {
+            unsigned one = (unsigned)(at - w->letters) >> bit & 1u;
+            if (bits < len * 8) out[bits / 8] = (uint8_t)(out[bits / 8] | one << (7u - bits % 8));
+            else if (one != 0) right = false;
+        }
+    }
+    return right;
+}
+
+/* The ways with and without SIMD. They write up to the edge of the memory. */
+static void write_both(const Writing* w, const uint8_t* in, size_t len, uint8_t* end) {
+    uint8_t want[600];
+    size_t n = simple_write(w, in, len, want);
+    bool url = w == &WRITINGS[2];
+    size_t room = w->bits == 4 ? n : (len + 2) / 3 * 4; /* the = signs come later */
+    uint8_t* to = end - room;
+    for (int fast = 0; fast < 2; fast++) {
+        memset(to, 0, room);
+#if defined(KR_UTF8_FAST)
+        if (fast == 1) {
+            if (!kr_utf8_can()) return;
+            if (w->bits == 4) kr_hex_encode_fast(in, len, to);
+            else kr_base64_encode_fast(in, len, to, url);
+        }
+#else
+        if (fast == 1) return;
+#endif
+        if (fast == 0 && w->bits == 4) kr_hex_encode_plain(in, len, to);
+        if (fast == 0 && w->bits == 6) kr_base64_encode_plain(in, len, to, url);
+        if (memcmp(to, want, n) == 0) continue;
+        fprintf(stderr, "FAILED: writing %zu bytes as %s, %s\n", len, w->name, fast == 1 ? "with SIMD" : "without SIMD");
+        exit(1);
+    }
+}
+
+static void read_both(const Writing* w, const uint8_t* in, size_t letters, uint8_t* end) {
+    uint8_t want[600];
+    bool right = simple_read(w, in, letters, want);
+    bool url = w == &WRITINGS[2];
+    size_t len = letters * w->bits / 8;
+    uint8_t* to = end - len;
+    for (int fast = 0; fast < 2; fast++) {
+        bool found = false;
+        memset(to, 0, len);
+#if defined(KR_UTF8_FAST)
+        if (fast == 1) {
+            if (!kr_utf8_can()) return;
+            found = w->bits == 4 ? kr_hex_decode_fast(in, len, to) : kr_base64_decode_fast(in, letters, to, url);
+        }
+#else
+        if (fast == 1) return;
+#endif
+        if (fast == 0) found = w->bits == 4 ? kr_hex_decode_plain(in, len, to) : kr_base64_decode_plain(in, letters, to, url);
+        if (found == right && (!right || memcmp(to, want, len) == 0)) continue;
+        fprintf(stderr, "FAILED: reading %zu letters of %s, %s, right: %d, and it says %d:", letters, w->name,
+                fast == 1 ? "with SIMD" : "without SIMD", right, found);
+        for (size_t i = 0; i < letters; i++) fprintf(stderr, " %02X", in[i]);
+        fprintf(stderr, "\n");
+        exit(1);
+    }
+}
+
+static void bytes(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t* in = page_with_edges(page);
+    uint8_t* out_end = page_with_edges(page) + page;
+    uint32_t random = 1;
+    for (size_t kind = 0; kind < sizeof(WRITINGS) / sizeof(*WRITINGS); kind++) {
+        const Writing* w = &WRITINGS[kind];
+        for (size_t len = 1; len <= 210; len++) {
+            for (size_t at_end = 0; at_end < 2; at_end++) {
+                uint8_t* p = at_end == 1 ? in + page - len : in;
+                for (int round = 0; round < 10; round++) {
+                    for (size_t i = 0; i < len; i++) p[i] = (uint8_t)((random = random * 1664525u + 1013904223u) >> 24);
+                    write_both(w, p, len, out_end);
+                }
+            }
+            /* A right text, and then other bytes at each place. */
+            uint8_t text[600];
+            size_t letters = simple_write(w, in + page - len, len, text);
+            for (size_t at_end = 0; at_end < 2; at_end++) {
+                uint8_t* p = at_end == 1 ? in + page - letters : in;
+                memcpy(p, text, letters);
+                read_both(w, p, letters, out_end);
+                if (letters > 48 && len % 11u != 0) continue;
+                for (size_t i = 0; i < letters; i++) {
+                    unsigned step = letters <= 32 ? 1u : 13u;
+                    for (unsigned byte = (unsigned)(i % step); byte < 256; byte += step) {
+                        p[i] = (uint8_t)byte;
+                        read_both(w, p, letters, out_end);
+                    }
+                    p[i] = text[i];
+                }
+            }
+        }
+    }
+    munmap(in - page, 3 * page);
+    munmap(out_end - 2 * page, 3 * page);
 }
 
 /* How much room a text has after it took over a list with `len` bytes and room for `cap`. */
@@ -712,11 +851,12 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "next") == 0) next();
     else if (strcmp(mode, "html") == 0) html();
     else if (strcmp(mode, "add") == 0) add();
+    else if (strcmp(mode, "bytes") == 0) bytes();
     else if (strcmp(mode, "room") == 0) room();
     else if (strcmp(mode, "locale") == 0) locale();
     else if (strcmp(mode, "speed") == 0) speed();
     else {
-        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|utf8|next|html|add|room|locale|speed\n");
+        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|utf8|bytes|next|html|add|room|locale|speed\n");
         return 2;
     }
     return 0;
