@@ -120,6 +120,34 @@ fn main() {
 - **The answer ends** when the function returns.
 - **In the browser,** `new EventSource("/ticks").onmessage = (event) => console.log(event.data)` gets each `data:` line.
 
+If the function needs what all pages share, such as a database, put that into a [`Shared`](std-sync.md#shared-1) in `main`. The page takes a handle of it along, because the function still runs when the page has returned:
+
+```kraken check
+import { Connection, Request, Response, ServerWith } from "std/http"
+import "std/sync"
+import { Shared } from "std/sync"
+
+struct App { name: str }
+
+fn news(app: &Shared[App], _request: &Request) -> Response {
+    let app = app.share()
+    return Response.stream("text/event-stream", |conn| tell(app.get(), conn))
+}
+
+fn tell(app: &App, conn: Connection) {
+    let mut conn = conn
+    conn.write_str(&f"data: {app.name}\n\n", 5000) else _ { return }
+}
+
+fn main() fails str {
+    let mut server = ServerWith.new(sync.shared(App(name: "Kraken News")))
+    try server.get("/news", news)
+    try server.listen("127.0.0.1", 8080)
+}
+```
+
+This works for a WebSocket too.
+
 ## WebSockets and other protocols
 
 [`Response.take_over`](#responsetake_over) leaves HTTP. The server agrees to the other protocol, and the function gets the [`Connection`](#connection):

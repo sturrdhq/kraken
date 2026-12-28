@@ -103,6 +103,8 @@ fn main() fails str {
 
 To keep the notes, open a file such as `notes.db` instead of `:memory:`.
 
+A page that [sends its answer bit by bit](std-http.md#send-an-answer-bit-by-bit), or uses a WebSocket, needs `App` for longer than the request. There, start the server with `ServerWith.new(sync.shared(App(db: db)))`.
+
 ## Pages
 
 A [template](std-template.md) keeps the HTML in one place. Text that comes from a visitor goes in with `text`, which makes it safe:
@@ -183,7 +185,7 @@ fn main() fails str {
 }
 ```
 
-- **The time for this** is `shutdown_timeout_ms`, normally 5 seconds. If it isn't enough, `listen` fails, and the program ends with an error.
+- **The time for this** is `shutdown_timeout_ms`, normally 5 seconds. If it isn't enough, `listen` fails, and the program ends with an error. So [a call to another service](web-services.md#limits) in a page needs a shorter limit.
 - **A task that a page starts**, such as one that sends a mail, can finish too. The same time counts for it.
 - **A connection that stays open**, as with [`Response.stream`](std-http.md#send-an-answer-bit-by-bit), has to end by itself. Its `wait` gives `Stopped` at once, so it can say goodbye.
 - **A host** often waits only 10 to 30 seconds before it ends the program for good. So choose a shorter time than your host does.
