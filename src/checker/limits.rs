@@ -265,7 +265,7 @@ impl<'p> ProgramChecker<'p> {
         if limits.is_empty() || self.diagnostics.len() == before {
             return Vec::new();
         }
-        let open = params - &self.registry.limited;
+        let open = params - &*self.registry.limited;
         let is_one_of = |d: &Diagnostic, codes: &[&str]| d.code.is_some_and(|code| codes.contains(&code));
         let mut found = Vec::new();
         for d in &self.diagnostics[before..] {
@@ -420,7 +420,7 @@ impl<'p> ProgramChecker<'p> {
             let of_types = |name: &&String| {
                 v.env.values().any(|ty| self.registry.mentions_one_of(ty, &|one| one == name.as_str()))
             };
-            let open = &self.registry.stand_ins - &self.registry.limited;
+            let open = &*self.registry.stand_ins - &*self.registry.limited;
             let open: HashSet<String> = open.iter().filter(of_types).cloned().collect();
             let found = self.diagnostics.split_off(before).into_iter().filter(|d| {
                 let code = d.code.unwrap_or_default();

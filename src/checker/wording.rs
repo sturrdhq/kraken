@@ -579,7 +579,7 @@ impl<'a> FnChecker<'a> {
                 .with_code("read-only-borrow");
         }
         if let Some(id) = place.and_then(|p| p.root) {
-            let VarInfo { name, decl_span, .. } = &self.vars[id];
+            let VarInfo { name, decl_span, .. } = &*self.vars[id];
             let doing = match change {
                 Change::Call(method) => format!("call `.{method}()` on `{name}`"),
                 Change::Assign => format!("assign to `{name}`"),
@@ -623,7 +623,7 @@ impl<'a> FnChecker<'a> {
             OptionalUse::Itself(verb) => format!("cannot {verb} optional `{ty}` directly"),
         };
         let found = Diagnostic::error(message, span).with_code("optional-value");
-        let Some(VarInfo { name, decl_span, .. }) = variable else {
+        let Some(VarInfo { name, decl_span, .. }) = variable.map(|var| &**var) else {
             return found.with_help("handle `none` with `else` first");
         };
         let when = match used {

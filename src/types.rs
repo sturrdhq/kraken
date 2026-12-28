@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arm_numbers::Ends;
 use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Literal, Program, TypeExpr, UnaryOp};
@@ -1567,11 +1569,36 @@ pub enum WhyNoKey {
     KeyGivesItself,
 }
 
+/// A table with a number for what is in it. Whoever can change the table gives it a new number, one that no table has had
+/// yet. So two tables with the same number are the same, and what was worked out with one of them is still right.
+#[derive(Debug, Default, Clone)]
+pub struct Watched<T> {
+    table: T,
+    /// 0 for a new table, which is empty.
+    version: u64,
+}
+
+impl<T> Deref for Watched<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.table
+    }
+}
+
+impl<T> DerefMut for Watched<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        self.version = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+        &mut self.table
+    }
+}
+
 /// Holds all resolved top-level declarations for type, ownership, and lifetime queries.
 #[derive(Debug, Default, Clone)]
 pub struct TypeRegistry {
-    pub structs: HashMap<String, StructDef>,
-    pub enums: HashMap<String, EnumDef>,
+    pub structs: Watched<HashMap<String, StructDef>>,
+    pub enums: Watched<HashMap<String, EnumDef>>,
     pub functions: HashMap<String, FnSig>,
     pub consts: HashMap<String, ConstDef>,
     /// Constants with a mistake. That was reported, so using them isn't another one.
@@ -1616,10 +1643,10 @@ pub struct TypeRegistry {
     /// What the generic functions only take out of a parameter (see `is_taken_out`).
     pub taken_out: HashSet<(String, Gives, FromSource)>,
     /// The types that stand in for `T` while a generic function is checked by itself.
-    pub stand_ins: HashSet<String>,
+    pub stand_ins: Watched<HashSet<String>>,
     /// The ones with a limit in the function that is checked now. They are moved and not copied, because a type with
     /// the trait could be one that can't be copied. See `limit`.
-    pub limited: HashSet<String>,
+    pub limited: Watched<HashSet<String>>,
     /// Those of them that can be keys of a map, because their limit is `Hashable`.
     pub keyed: HashSet<String>,
     /// Loops, `when` bindings and `else` in generic code where the type of the item doesn't depend on
@@ -2034,6 +2061,12 @@ impl Closing {
 }
 
 impl TypeRegistry {
+    /// The numbers of the tables that say what a type holds and leads to. Answers about that stay right as long as these are
+    /// the same.
+    pub fn versions_of_types(&self) -> [u64; 4] {
+        [self.structs.version, self.enums.version, self.stand_ins.version, self.limited.version]
+    }
+
     /// The parameters of a C function that a call gives, each with its number in C.
     pub fn given_to_c(&self, sig: &FnSig) -> Vec<(usize, CParam)> {
         match self.c_params.get(&sig.name) {
@@ -3291,6 +3324,11 @@ impl TypeRegistry {
     /// This only depends on the signature. For a generic function it depends on how the function is
     /// declared, so it is the same for every version.
     pub fn is_taken_out(&self, sig: &FnSig, what: Gives, source: &FromSource) -> bool {
+        self.is_taken_out_or(sig, what, source, || self.takes_all_out(sig, what, source))
+    }
+
+    /// The same, where `by_types` is `takes_all_out`. Only an ordinary function needs that.
+    pub fn is_taken_out_or(&self, sig: &FnSig, what: Gives, source: &FromSource, by_types: impl FnOnce() -> bool) -> bool {
         if sig.name == REPLACE {
             return what == Gives::Result;
         }
@@ -3304,6 +3342,12 @@ impl TypeRegistry {
         if let Some(template) = self.written_from.get(&sig.name) {
             return self.taken_out.contains(&(template.clone(), what, source.clone()));
         }
+        by_types()
+    }
+
+    /// `is_taken_out` for a function that isn't generic. It only depends on the types of `source`, of `what` and of the
+    /// parameter that `what` is stored in.
+    pub fn takes_all_out(&self, sig: &FnSig, what: Gives, source: &FromSource) -> bool {
         self.pointers_not_taken(sig, what, source).is_some_and(|(pointers, slots)| {
             pointers.iter().all(|t| *t != Type::Unknown && !slots.contains(t))
         })
@@ -3993,6 +4037,12 @@ impl TypeRegistry {
     /// `keyed` are the ones that can be the keys of a map.
     pub fn limit(&mut self, limited: HashSet<String>, keyed: HashSet<String>) {
         const ANYTHING: &str = "anything";
+        // No answer that is kept is about keys, so this needs no new version.
+        self.keyed = keyed;
+        // Then all that is known about the types stays right.
+        if *self.limited == limited {
+            return;
+        }
         for name in self.limited.symmetric_difference(&limited) {
             let Some(def) = self.structs.get_mut(name) else { continue };
             match limited.contains(name) {
@@ -4001,8 +4051,7 @@ impl TypeRegistry {
                 false => def.fields.retain(|(field, ..)| field != ANYTHING),
             }
         }
-        self.limited = limited;
-        self.keyed = keyed;
+        *self.limited = limited;
     }
 
     /// Adds the type of every place in a `ty` that nobody knows, because it is a type parameter with a limit.
