@@ -343,6 +343,9 @@ fn main() {
             return
         }
     }
+    // The servers that still wait for a visitor end now.
+    net.stop() else _ { return }
+    print("all have ended:", sync.wait_all(5000))
 }
 
 //> ok: 200 `connection 1, call 1`
@@ -431,3 +434,4 @@ fn main() {
 //> 105 at once, up to number 110
 //> kept for a second: 200 `connection 1, call 1`
 //> too old: 200 `connection 2, call 1`
+//> all have ended: true
