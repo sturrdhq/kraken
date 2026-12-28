@@ -1,5 +1,5 @@
 /* ============================================================================
- * std/crypto: the inner loops of ChaCha20, Poly1305 and argon2, for many numbers at once
+ * std/crypto: the inner loops of ChaCha20, Poly1305, argon2 and SHA-512, for many numbers at once
  *
  * Needs KRAKEN_RUNTIME_H before it. Only programs that use one of them get it.
  *
@@ -14,6 +14,8 @@
 #include <stdatomic.h>
 #if defined(__x86_64__)
 #include <cpuid.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
 #endif
 
 /* Without AVX2, and on ARM, clang makes two vectors of 16 bytes out of each of these. A function only takes them through a
@@ -516,5 +518,181 @@ KR_UNUSED static void kr_argon2_mix_blocks(uint64_t* blocks, size_t len, size_t 
     }
 #endif
     kr_argon2_plain(blocks + to * 128u, blocks + a * 128u, blocks + b * 128u, adds);
+}
+
+/* ---- SHA-512 ----
+ *
+ * ARM processors of Apple and newer ones of others have instructions for it, and work out two of the 80 rounds at once with
+ * them. On x86-64, the 80 numbers that the text gives are worked out for four blocks at once: 135 nanoseconds for a block
+ * instead of 203 on an AMD, and 176 instead of 230 on an Intel. For all others, the code in `stdlib/crypto` is as fast as
+ * it goes. */
+
+typedef uint64_t KrPair __attribute__((vector_size(16)));
+typedef uint8_t KrPairBytes __attribute__((vector_size(16)));
+
+/* The second number of `a` and the first of `b`. */
+#define KR_PAIR_BETWEEN(a, b) KR_MIXED(a, b, 1, 2)
+/* The first byte of each number in the text is its highest one. */
+#define KR_PAIR_TURNED(b) (KrPair) KR_MIXED(b, b, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8)
+
+#if defined(__aarch64__) && !defined(KR_CRYPTO_PLAIN) && (defined(__APPLE__) || defined(__linux__))
+#define KR_SHA512_FAST 1
+
+KR_UNUSED static bool kr_sha512_look(void) {
+#if defined(__APPLE__)
+    return true;
+#else
+    return (getauxval(AT_HWCAP) & 1ul << 21) != 0; /* HWCAP_SHA512 */
+#endif
+}
+
+KR_UNUSED __attribute__((noinline)) static size_t kr_sha512_blocks_fast(uint64_t state[8], const uint64_t numbers[80], const uint8_t* text, size_t count) {
+    KrPair s[4];
+    memcpy(s, state, sizeof(s));
+    for (size_t block = 0; block < count; block++, text += 128) {
+        KrPair ab = s[0], cd = s[1], ef = s[2], gh = s[3], w[8];
+#pragma clang loop unroll(full)
+        for (size_t i = 0; i < 8; i++) {
+            KrPairBytes b;
+            memcpy(&b, text + i * 16u, sizeof(b));
+            w[i] = KR_PAIR_TURNED(b);
+        }
+#pragma clang loop unroll(full)
+        for (size_t i = 0; i < 40; i++) {
+            KrPair number;
+            memcpy(&number, numbers + i * 2u, sizeof(number));
+            KrPair sum = w[i % 8u] + number;
+            sum = KR_MIXED(sum, sum, 1, 0) + gh;
+            __asm__(".arch_extension sha3\n\tsha512h %q0, %q1, %2.2d" : "+w"(sum) : "w"(KR_PAIR_BETWEEN(ef, gh)), "w"(KR_PAIR_BETWEEN(cd, ef)));
+            const KrPair next = cd + sum;
+            __asm__(".arch_extension sha3\n\tsha512h2 %q0, %q1, %2.2d" : "+w"(sum) : "w"(cd), "w"(ab));
+            gh = ef;
+            ef = next;
+            cd = ab;
+            ab = sum;
+            if (i >= 32) continue;
+            /* The word that comes 16 later. */
+            KrPair word = w[i % 8u];
+            __asm__(".arch_extension sha3\n\tsha512su0 %0.2d, %1.2d" : "+w"(word) : "w"(w[(i + 1u) % 8u]));
+            __asm__(".arch_extension sha3\n\tsha512su1 %0.2d, %1.2d, %2.2d"
+                    : "+w"(word)
+                    : "w"(w[(i + 7u) % 8u]), "w"(KR_PAIR_BETWEEN(w[(i + 4u) % 8u], w[(i + 5u) % 8u])));
+            w[i % 8u] = word;
+        }
+        s[0] += ab;
+        s[1] += cd;
+        s[2] += ef;
+        s[3] += gh;
+    }
+    memcpy(state, s, sizeof(s));
+    return count;
+}
+#elif defined(KR_CRYPTO_AVX2)
+#define KR_SHA512_FAST 1
+
+KR_UNUSED static bool kr_sha512_look(void) { return kr_crypto_has_avx2(); }
+
+/* For numbers and for vectors of them. */
+#define KR_SHA512_TURN(x, by) ((x) >> (by) | (x) << (64 - (by)))
+
+/* One round. The numbers don't move: the next round names them one place further. `both` is `b ^ c`. The compiler has to add
+ * in this order, so that what is ready early doesn't wait for the rest. */
+#define KR_SHA512_ROUND(a, b, c, d, e, f, g, h, sum)                                                             \
+    do {                                                                                                         \
+        h += (sum);                                                                                              \
+        KR_IN_ORDER(h);                                                                                          \
+        h += ~e & g;                                                                                             \
+        KR_IN_ORDER(h);                                                                                          \
+        h += e & f;                                                                                              \
+        KR_IN_ORDER(h);                                                                                          \
+        h += KR_SHA512_TURN(e, 14) ^ KR_SHA512_TURN(e, 18) ^ KR_SHA512_TURN(e, 41);                              \
+        KR_IN_ORDER(h);                                                                                          \
+        d += h;                                                                                                  \
+        const uint64_t next = a ^ b;                                                                             \
+        h += (both & next) ^ b;                                                                                  \
+        KR_IN_ORDER(h);                                                                                          \
+        h += KR_SHA512_TURN(a, 28) ^ KR_SHA512_TURN(a, 34) ^ KR_SHA512_TURN(a, 39);                              \
+        both = next;                                                                                             \
+    } while (0)
+
+/* The numbers of the text that a new one is made of: 15 and 2 places before it. */
+#define KR_SHA512_EARLY(x) (KR_SHA512_TURN(x, 1) ^ KR_SHA512_TURN(x, 8) ^ (x) >> 7)
+#define KR_SHA512_LATE(x) (KR_SHA512_TURN(x, 19) ^ KR_SHA512_TURN(x, 61) ^ (x) >> 6)
+
+/* The 80 rounds of one block. Its sums are `far` places apart. */
+KR_CRYPTO_PART void kr_sha512_rounds(uint64_t state[8], const uint64_t* sums, size_t far) {
+    uint64_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4], f = state[5], g = state[6], h = state[7];
+    uint64_t both = b ^ c;
+    for (size_t i = 0; i < 80; i += 8, sums += 8u * far) {
+        KR_SHA512_ROUND(a, b, c, d, e, f, g, h, sums[0]);
+        KR_SHA512_ROUND(h, a, b, c, d, e, f, g, sums[far]);
+        KR_SHA512_ROUND(g, h, a, b, c, d, e, f, sums[2u * far]);
+        KR_SHA512_ROUND(f, g, h, a, b, c, d, e, sums[3u * far]);
+        KR_SHA512_ROUND(e, f, g, h, a, b, c, d, sums[4u * far]);
+        KR_SHA512_ROUND(d, e, f, g, h, a, b, c, sums[5u * far]);
+        KR_SHA512_ROUND(c, d, e, f, g, h, a, b, sums[6u * far]);
+        KR_SHA512_ROUND(b, c, d, e, f, g, h, a, sums[7u * far]);
+    }
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
+/* Four blocks, with the same number of each of them at once. */
+KR_CRYPTO_AVX2 void kr_sha512_four(uint64_t state[8], const uint64_t numbers[80], const uint8_t* text) {
+    KrLongs w[16], sums[80];
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < 16; i += 2) {
+        KrPair of[4];
+#pragma clang loop unroll(full)
+        for (size_t block = 0; block < 4; block++) {
+            KrPairBytes b;
+            memcpy(&b, text + block * 128u + i * 8u, sizeof(b));
+            of[block] = KR_PAIR_TURNED(b);
+        }
+        const KrLongs some = KR_MIXED(of[0], of[1], 0, 2, 1, 3), others = KR_MIXED(of[2], of[3], 0, 2, 1, 3);
+        w[i] = KR_MIXED(some, others, 0, 1, 4, 5);
+        w[i + 1u] = KR_MIXED(some, others, 2, 3, 6, 7);
+    }
+    for (size_t from = 0; from < 80; from += 16) {
+#pragma clang loop unroll(full)
+        for (size_t i = 0; i < 16; i++) {
+            if (from > 0) w[i] += w[(i + 9u) % 16u] + KR_SHA512_EARLY(w[(i + 1u) % 16u]) + KR_SHA512_LATE(w[(i + 14u) % 16u]);
+            sums[from + i] = w[i] + numbers[from + i];
+        }
+    }
+#pragma clang loop unroll(disable)
+    for (size_t block = 0; block < 4; block++) kr_sha512_rounds(state, (const uint64_t*)sums + block, 4);
+}
+
+/* Fewer than four blocks stay for the library: for one alone, vectors take a fifth longer than its code on an AMD. */
+KR_UNUSED static size_t kr_sha512_blocks_fast(uint64_t state[8], const uint64_t numbers[80], const uint8_t* text, size_t count) {
+    const size_t fours = count / 4u;
+    for (size_t i = 0; i < fours; i++) kr_sha512_four(state, numbers, text + i * 512u);
+    return fours * 4u;
+}
+#endif
+
+/* Works blocks of 128 bytes into the state, from `from` on, and gives how many of the `count` it has done: the library does the
+ * others. It never asks for more than there are. */
+KR_UNUSED static size_t kr_sha512_blocks(uint64_t state[8], const uint64_t numbers[80], const uint8_t* text, size_t len, size_t from, size_t count) {
+    if (KR_UNLIKELY(from > len || count > (len - from) / 128u)) __builtin_trap();
+#if defined(KR_SHA512_FAST)
+    static atomic_int fast; /* 0 until somebody has looked, then 1 for no and 2 for yes */
+    int known = atomic_load_explicit(&fast, memory_order_relaxed);
+    if (known == 0) {
+        known = kr_sha512_look() ? 2 : 1;
+        atomic_store_explicit(&fast, known, memory_order_relaxed);
+    }
+    if (known == 2) return kr_sha512_blocks_fast(state, numbers, text + from, count);
+#else
+    (void)state, (void)numbers, (void)text;
+#endif
+    return 0;
 }
 #endif

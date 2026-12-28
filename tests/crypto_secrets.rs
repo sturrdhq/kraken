@@ -55,6 +55,11 @@ const CASES: &[Case] = &[
     case("ed25519_public_key", 0, "let out = crypto.ed25519_public_key(key)\n    mark_public(&out, 32)"),
     case("ed25519_sign", 0, "let out = crypto.ed25519_sign(key, &TEXT)\n    mark_public(&out, 64)"),
     case("sha512", 0, "let out = crypto.sha512(key[..])\n    mark_public(&out, 64)"),
+    // Four blocks go side by side, and then the two that are left.
+    case("sha512_long", 0, "let mut text = [0u8; 760]
+    for i in 0..760 { text[i] = key[i % 32] }
+    let out = crypto.sha512(&text)
+    mark_public(&out, 64)"),
     case("sha256", 0, "let out = hash.sha256(key[..])\n    mark_public(&out, 32)"),
     case("hmac_sha512", 0, "let out = crypto.hmac_sha512(key[..], &TEXT)\n    mark_public(&out, 64)"),
     case("hmac_sha256", 0, "let out = hash.hmac_sha256(key[..], &TEXT)\n    mark_public(&out, 32)"),

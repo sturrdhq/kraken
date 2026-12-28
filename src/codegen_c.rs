@@ -1040,7 +1040,7 @@ impl<'a> CGenerator<'a> {
 
     /// A function of the library is only in the program if something calls it.
     fn uses_std_crypto(&self) -> bool {
-        self.module.functions.iter().any(|f| [CHACHA20_FIRST, CHACHA20_MANY, POLY1305_MANY, ARGON2_BLOCKS].contains(&f.name.as_str()))
+        self.module.functions.iter().any(|f| [CHACHA20_FIRST, CHACHA20_MANY, POLY1305_MANY, ARGON2_BLOCKS, SHA512_FAST].contains(&f.name.as_str()))
     }
 
     fn uses_std_sync(&self) -> bool {
@@ -11984,6 +11984,14 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 p(3),
                 key = p(0)
             ),
+            SHA512_FAST => format!(
+                "    return kr_sha512_blocks(v{}->data, v{}->data, v{text}.data, v{text}.len, v{}, v{});",
+                p(0),
+                p(1),
+                p(3),
+                p(4),
+                text = p(2)
+            ),
             ARGON2_BLOCKS => format!(
                 "    kr_argon2_mix_blocks(v{mem}->data[0].data, v{mem}->len, v{}, v{}, v{}, v{});",
                 p(1),
@@ -13546,6 +13554,7 @@ const CHACHA20_MANY: &str = "std/crypto::chacha20_xor_many";
 const POLY1305_MANY: &str = "std/crypto::poly1305_many";
 const ARGON2_BLOCKS: &str = "std/crypto::argon2_mix_blocks";
 const PBKDF2_ROUNDS: &str = "std/crypto::pbkdf2_rounds";
+const SHA512_FAST: &str = "std/crypto::sha512_fast";
 /// The functions of the library that hide a number from clang, so that it makes no jump that depends on a secret.
 const HIDDEN: [&str; 2] = ["std/crypto::hidden", "std/hash::hidden"];
 

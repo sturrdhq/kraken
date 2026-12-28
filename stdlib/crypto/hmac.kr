@@ -23,14 +23,14 @@ pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
     let mut pad = [0u8; 128]
     for i in 0usize..128 { pad[i] = key_block[i] ^ 0x36u8 }
     let mut inner = Sha512.new()
-    sha512_compress_block(&mut inner.state, &pad)
+    sha512_blocks(&mut inner.state, &pad, 0, 1)
     inner.total_lo = 128
     inner.update(data)
     let inner_digest = inner.finish()
 
     for i in 0usize..128 { pad[i] = key_block[i] ^ 0x5cu8 }
     let mut outer_state = SHA512_IV
-    sha512_compress_block(&mut outer_state, &pad)
+    sha512_blocks(&mut outer_state, &pad, 0, 1)
 
     // Final padded 128-byte block: 64-byte inner digest + 0x80 + zeros + 128-bit length (1536 bits).
     let mut final_blk = [0u8; 128]
@@ -38,7 +38,7 @@ pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
     final_blk[64] = 0x80u8
     final_blk[126] = 0x06u8
     final_blk[127] = 0x00u8
-    sha512_compress_block(&mut outer_state, &final_blk)
+    sha512_blocks(&mut outer_state, &final_blk, 0, 1)
 
     let mut out = [0u8; 64]
     for i in 0usize..8 { out.write_u64_be(i * 8, outer_state[i]) }

@@ -137,6 +137,49 @@ static void simple_argon2(uint64_t* to, const uint64_t* a, const uint64_t* b, bo
     for (int i = 0; i < 128; i++) to[i] = (adds ? to[i] : 0) ^ r[i] ^ z[i];
 }
 
+/* ---- FIPS 180-4, Section 6.4 ---- */
+
+static void simple_sha512(uint64_t state[8], const uint64_t numbers[80], const uint8_t* text, size_t count) {
+    for (; count > 0; count--, text += 128) {
+        uint64_t w[80], v[8];
+        for (int i = 0; i < 80; i++) {
+            if (i >= 16) {
+                const uint64_t a = w[i - 15], b = w[i - 2];
+                w[i] = w[i - 16] + w[i - 7] + (right(a, 1) ^ right(a, 8) ^ a >> 7) + (right(b, 19) ^ right(b, 61) ^ b >> 6);
+                continue;
+            }
+            w[i] = 0;
+            for (int k = 0; k < 8; k++) w[i] = w[i] << 8 | text[i * 8 + k];
+        }
+        memcpy(v, state, sizeof(v));
+        for (int i = 0; i < 80; i++) {
+            const uint64_t a = v[0], b = v[1], c = v[2], e = v[4];
+            const uint64_t one = v[7] + (right(e, 14) ^ right(e, 18) ^ right(e, 41)) + ((e & v[5]) ^ (~e & v[6])) + numbers[i] + w[i];
+            const uint64_t two = (right(a, 28) ^ right(a, 34) ^ right(a, 39)) + ((a & b) ^ (a & c) ^ (b & c));
+            memmove(v + 1, v, 7 * sizeof(v[0]));
+            v[4] += one;
+            v[0] = one + two;
+        }
+        for (int i = 0; i < 8; i++) state[i] += v[i];
+    }
+}
+
+/* The numbers for the rounds are any here. The right ones are in the library. */
+static void check_sha512(void) {
+    static uint8_t text[9 * 128 + 16];
+    for (size_t i = 0; i < 3000; i++) {
+        uint64_t numbers[80], want[8], got[8];
+        for (size_t k = 0; k < sizeof(text); k++) text[k] = (uint8_t)next_number();
+        for (size_t k = 0; k < 80; k++) numbers[k] = next_number();
+        for (size_t k = 0; k < 8; k++) want[k] = got[k] = next_number();
+        const size_t count = i % 10u, from = i % 17u, done = kr_sha512_blocks(got, numbers, text, sizeof(text), from, count);
+        CHECK(done <= count, "SHA-512, more blocks than there are");
+        simple_sha512(want, numbers, text + from, done);
+        CHECK(memcmp(want, got, sizeof(got)) == 0, "SHA-512");
+        if (i == 9) printf("SHA-512, blocks of 9 with vectors: %zu\n", done);
+    }
+}
+
 /* ---- Every way against the simple one ---- */
 
 typedef void Chacha20(const uint32_t start[16], uint32_t counter, uint8_t* text, size_t count);
@@ -257,5 +300,6 @@ int main(void) {
 #endif
     check("library", from_the_library, adds_from_the_library, in_a_list);
     check_lengths();
+    check_sha512();
     return 0;
 }

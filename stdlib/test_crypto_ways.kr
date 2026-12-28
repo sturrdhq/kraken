@@ -4,7 +4,9 @@ import {
     argon2id,
     chacha20_poly1305_open,
     chacha20_poly1305_seal,
+    hmac_sha512,
     pbkdf2_hmac_sha256,
+    sha512,
 } from "crypto"
 import "std/crypto"
 
@@ -57,10 +59,23 @@ fn passwords() fails str {
     print(f"passwords: {wrong} wrong")
 }
 
+fn hashes() {
+    let mut text: [u8] = []
+    let mut wrong = 0
+    for size in 0usize..700 {
+        if crypto.sha512(&text) != sha512(&text) { wrong += 1 }
+        if crypto.hmac_sha512(&text, &text) != hmac_sha512(&text, &text) { wrong += 1 }
+        text.push((size * 31 % 256) as u8)
+    }
+    print(f"hashes: {wrong} wrong")
+}
+
 fn main() fails str {
     encryption()
     try passwords()
+    hashes()
 }
 
 //> encryption: 0 wrong
 //> passwords: 0 wrong
+//> hashes: 0 wrong
