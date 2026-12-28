@@ -1,6 +1,6 @@
 //! Loops that read or write several bytes as one number: one check before the loop instead of one for each number.
 //!
-//! 1. `while end - at >= 8 { data.read_u64_le(at) ...; at += 8 }`, also with `at + 8 <= end`. The condition says that 8
+//! 1. `while end - at >= 8 { data.read_u64_le(at) ...; at += 8 }`, also with `at + 8 <= end` or `8 + at <= end`. The condition says that 8
 //!    bytes are there, so `0 <= at`, `at <= end` and `end <= data.len()` are enough.
 //! 2. `for k in 0..n { data.read_u64_le(from + k * 8 + 4) ... }`. The last round reads the furthest.
 //!
@@ -102,11 +102,16 @@ fn accesses<'a>(body: &'a Block, name: &str) -> Vec<Access<'a>> {
     found
 }
 
-/// `end - at >= 8` or `at + 8 <= end`: the name `at`, the `end`, and 8.
+/// `end - at >= 8`, `at + 8 <= end` or `8 + at <= end`: the name `at`, the `end`, and 8.
 fn window_of(cond: &Expr) -> Option<(&str, &Expr, u128)> {
     let ExprKind::Binary { op, left, right } = &cond.kind else { return None };
     let (of, number, end) = match (op, &left.kind) {
         (BinaryOp::GtEq, ExprKind::Binary { op: BinaryOp::Sub, left: end, right: at }) => (at, right, end),
+        (BinaryOp::LtEq, ExprKind::Binary { op: BinaryOp::Add, left: number, right: at })
+            if matches!(number.kind, ExprKind::Literal(_)) =>
+        {
+            (at, number, right)
+        }
         (BinaryOp::LtEq, ExprKind::Binary { op: BinaryOp::Add, left: at, right: number }) => (at, number, right),
         _ => return None,
     };

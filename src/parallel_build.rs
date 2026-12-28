@@ -601,8 +601,8 @@ const MAX_SHARED_FN: usize = 800;
 const MAX_SHARED_CALLS: usize = 8;
 
 /// The same for a function that only calculates, without a jump or a call. Its code is long in C and short for the
-/// processor: `fe_sq` of `std/crypto` has 4,900 bytes, and `x25519` takes 18 % longer if it is in another file. `fe_mul` has
-/// 6,600. With a copy of that one too, `sign` is 10 % faster, but the program is 49 KB larger on Linux.
+/// processor: `fe_sq` of `std/crypto` has 4,900 bytes, and `x25519` takes 15 % longer if it is in another file. `fe_mul` has
+/// 6,600. With a copy of that one too, `sign` is 11 % faster, but the program is 45 KB larger on Linux.
 const MAX_SHARED_CALCULATION: usize = 6000;
 
 /// True if the function only calculates, from its start to its end.
@@ -2682,12 +2682,12 @@ fn main() {
             files[1].contains("gnu_inline)) int kr_fn_sum(")
         };
         // It has more than `MAX_SHARED_FN`.
-        let long = step.repeat(MAX_SHARED_FN / step.len() + 1);
+        let long = step.repeat(MAX_SHARED_FN / step.trim().len() + 1);
         assert!(is_copied(&long));
         assert!(!is_copied(&format!("    if (v0 < 3) goto bb1;\n{long}bb1:;\n")));
         assert!(!is_copied(&format!("{long}    v0 = kr_fn_other(v0);\n")));
         assert!(!is_copied(&format!("{long}    if (KR_UNLIKELY(v0 > 9)) v0 = 3;\n")));
-        assert!(!is_copied(&step.repeat(MAX_SHARED_CALCULATION / step.len() + 1)));
+        assert!(!is_copied(&step.repeat(MAX_SHARED_CALCULATION / step.trim().len() + 1)));
     }
 
     #[test]

@@ -3468,7 +3468,7 @@ impl<'a> CGenerator<'a> {
             if op.writes {
                 write!(
                     self.out,
-                    "KR_UNUSED static inline void kr_{name}(uint8_t* d, uint{bits}_t n) {{\n    n = {n};\n    __builtin_memcpy(d, &n, {bytes});\n}}\n"
+                    "KR_UNUSED static inline void kr_{name}(uint8_t* d, uint{bits}_t n) {{\n    uint{bits}_t ordered = {n};\n    __builtin_memcpy(d, &ordered, {bytes});\n}}\n"
                 )
             } else {
                 write!(
