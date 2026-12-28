@@ -1386,11 +1386,11 @@ KR_UNUSED static void kr_spawn_wake(KrSpawnWait* w) {
     }
 }
 
-/* How many tasks wait for the end of another one. That can be too many while others run, but never so many that it looks
- * as if nobody could go on, if the caller has read `live` before this. The order matters: first `live`, then all waits,
- * then all ends. If a wait is seen, but not its end, the task that has ended still has its place in that `live`, because
- * it counts the end before it gives the place back. And it does not wait itself, or the same goes for the one that it
- * waited for. So there is always one in `live` that is not in the sum. */
+/* How many tasks wait for the end of another one. That can be too many while others run, but never so many that it
+ * looks as if nobody could go on, if the caller has read `live` before this. The order matters: first `live`, then
+ * all waits, then all ends. If a wait is seen, but not its end, the task that has ended still has its place in that
+ * `live`, because it counts the end before it gives the place back. And it does not wait itself, or the same goes for
+ * the one that it waited for. So there is always one in `live` that is not in the sum. */
 KR_UNUSED static size_t kr_tasks_in_join(void) {
     size_t slots = atomic_load(&kr_tasks.slots);
     size_t waits = 0;
