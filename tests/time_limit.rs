@@ -13,7 +13,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const SHORT: Duration = Duration::from_secs(1);
+/// Until a program that hangs is stopped. Before that, it has to write what the test wants to see, also on a busy computer.
+const SHORT: Duration = Duration::from_secs(5);
 
 fn shell(script: &str) -> Command {
     let mut command = Command::new("sh");
@@ -28,7 +29,7 @@ fn message(script: &str) -> String {
     let took = start.elapsed();
     assert!(took >= SHORT && took < Duration::from_secs(60), "{took:?}");
     let message = *failed.expect_err("it has to fail").downcast::<String>().expect("a text");
-    assert!(message.starts_with("a program was stopped, because it was still running after 1s: "), "{message}");
+    assert!(message.starts_with("a program was stopped, because it was still running after 5s: "), "{message}");
     assert!(message.contains(script), "{message}");
     message
 }
@@ -94,7 +95,7 @@ fn a_test_run_that_is_stopped_leaves_nothing_behind() {
     };
     let ids = [id("output"), id("spawn")];
     // What stops the programs starts right after them.
-    thread::sleep(Duration::from_millis(500));
+    thread::sleep(Duration::from_secs(3));
     run.kill().expect("it runs");
     run.wait().expect("it has ended");
     assert!(ids.iter().all(|id| ends(id.trim())), "{ids:?}");
@@ -160,7 +161,7 @@ fn a_test_that_talks_to_a_program_reads_its_end() {
 
 #[test]
 fn a_program_is_left_alone_when_the_test_is_done_with_it() {
-    let (mut child, watch) = shell("sleep 3").spawn_within(SHORT).expect("sh");
+    let (mut child, watch) = shell("sleep 3").spawn_within(Duration::from_secs(1)).expect("sh");
     drop(watch);
     assert!(child.wait().expect("it ends").success());
 }

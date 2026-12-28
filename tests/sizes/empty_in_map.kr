@@ -1,0 +1,21 @@
+// A map doesn't store a value without fields, but it closes one for each entry.
+struct Mark {
+    auto fn close(self) { print("closed") }
+}
+
+fn main() {
+    let mut marks: [int: Mark] = [:]
+    marks[1] = Mark()
+    marks[2] = Mark()
+    marks[2] = Mark()
+    print(marks.len())
+    if true {
+        let mut named: [str: Mark] = [:]
+        named[str("a")] = Mark()
+        print("end of named")
+    }
+    marks.remove(1)
+    for number, _ in marks { print(number) }
+    marks[3] = Mark()
+    print("end")
+}

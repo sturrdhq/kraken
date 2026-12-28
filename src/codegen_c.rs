@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,7 +17,7 @@ use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::c_code::CParts;
 use crate::cache::{self, Needed};
 use crate::calls::{self, Caller, Known, Pieces, Table, functions_in, only_used};
-use crate::clang::clang;
+use crate::clang::{self, clang};
 use crate::closure_versions::names_in;
 use crate::cpu::Cpu;
 use crate::c_reach::ReachesC;
@@ -211,18 +210,20 @@ pub(crate) struct ShardedC {
 }
 
 /// Emits a shared header (`kr_shared.h`), a globals/helpers shard, an optional stdlib/main shard,
-/// and user-function shards for parallel compilation.
+/// and user-function shards for parallel compilation. With `cut_again`, long files of the program are cut once more.
 pub(crate) fn emit_c_sharded(
     module: &IrModule,
     registry: &TypeRegistry,
     check_overflow: bool,
     test_mode: bool,
+    cut_again: bool,
     runtime_header_prefix: &str,
     tasks_shard_preamble: &str,
 ) -> ShardedC {
     let slots = OnceCell::new();
     let mut cg = CGenerator::new(module, registry, &slots, check_overflow, test_mode);
     cg.sharded = true;
+    cg.cut_again = cut_again;
     cg.generate_sharded(runtime_header_prefix, tasks_shard_preamble)
 }
 
@@ -260,12 +261,10 @@ pub(crate) fn clang_version_string() -> Result<&'static str, String> {
         let out = clang()
             .arg("--version")
             .output()
-            .map_err(|e| format!("failed to invoke `clang --version`: {e}"))?;
+            .map_err(|err| clang::not_run("clang", &err))?;
         if !out.status.success() {
-            return Err(format!(
-                "`clang --version` failed:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
+            let failed = || format!("`clang --version` failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            return Err(clang::stopped("clang", &out).unwrap_or_else(failed));
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     });
@@ -331,18 +330,12 @@ pub(crate) fn cached_sqlite_object(
         .arg(&src_path)
         .arg("-o")
         .arg(&tmp_obj);
-    let out = cmd.output();
+    let done = clang::run(&mut cmd);
     needed.add_if_gone(&src_path);
     let _ = fs::remove_file(&src_path);
-
-    let out = out.map_err(|e| {
+    if let Err(err) = done {
         let _ = fs::remove_file(&tmp_obj);
-        format!("failed to invoke `clang` for SQLite: {e}")
-    })?;
-    if !out.status.success() {
-        let _ = fs::remove_file(&tmp_obj);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`clang` failed compiling SQLite:\n{stderr}"));
+        return Err(format!("could not compile SQLite: {err}"));
     }
 
     if let Err(err) = fs::rename(&tmp_obj, &obj_path) {
@@ -373,6 +366,9 @@ pub(crate) fn c_flags(werror: bool) -> Vec<&'static str> {
             "-Werror=incompatible-pointer-types",
             "-Wno-error=incompatible-pointer-types-discards-qualifiers",
             "-Werror=int-conversion",
+            // Each part of a program only declares the functions it names. If one was missing, a clang before version 16
+            // would only warn and take 32 bits of the result.
+            "-Werror=implicit-function-declaration",
         ]
     });
     flags
@@ -485,7 +481,7 @@ fn compile_c_once(
         if release {
             cmd.args(calls::DESCRIBE);
         }
-        run_clang(cmd.args([parallel_build::SHOWS_CALLS, "-c"]).arg(&c_path).arg("-o").arg(&object))?;
+        clang::run(cmd.args([parallel_build::SHOWS_CALLS, "-c"]).arg(&c_path).arg("-o").arg(&object))?;
         // With `-O3`, the linker on macOS would put equal functions together, and the list could show the name of the
         // wrong one.
         cmd = clang();
@@ -529,22 +525,13 @@ fn compile_c_once(
         }
     }
 
-    run_clang(&mut cmd)?;
+    clang::run(&mut cmd)?;
     if let Some(table) = table {
         table.finish(out_bin);
     }
     // clang does this itself if it makes the program from the C code in one step.
     if cfg!(target_os = "macos") && !release && calls_object.is_some() {
         parallel_build::keep_debug_info(out_bin)?;
-    }
-    Ok(())
-}
-
-fn run_clang(clang: &mut Command) -> Result<(), String> {
-    let output = clang.output().map_err(|e| format!("failed to invoke `clang`: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("`clang` failed:\n{stderr}"));
     }
     Ok(())
 }
@@ -721,6 +708,8 @@ struct CGenerator<'a> {
     check_overflow: bool,
     test_mode: bool,
     sharded: bool,
+    /// Long C files are cut once more, which only pays in a build with `--release`.
+    cut_again: bool,
     out: String,
 
     /// The variables of the function that is being written.
@@ -926,6 +915,7 @@ impl<'a> CGenerator<'a> {
             check_overflow,
             test_mode,
             sharded: false,
+            cut_again: false,
             out: String::with_capacity(16 * 1024),
             locals: &[],
             hoisted_bufs: HashMap::new(),
@@ -1378,7 +1368,7 @@ impl<'a> CGenerator<'a> {
             functions.push((&f.name, source));
         }
         let mut chunks: Vec<Vec<&IrFunction>> = big_main.into_iter().collect();
-        chunks.extend(cuts::files(&functions).into_iter().map(|file| groups[file].concat()));
+        chunks.extend(cuts::files(&functions, self.cut_again).into_iter().map(|file| groups[file].concat()));
         let mut user_shards = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             self.out
@@ -6494,10 +6484,13 @@ impl<'a> CGenerator<'a> {
                     writeln!(
                         self.out,
                         "        KrMapLoop loop = {{ 0, 0 }};\n\
-                         \x20       while (kr_map_go(v->entries, sizeof({entry_ct}), v->cap, &loop)) {{\n\
-                         \x20           size_t i = kr_map_at(loop);"
+                         \x20       while (kr_map_go(v->entries, sizeof({entry_ct}), v->cap, &loop)) {{"
                     )
                     .unwrap();
+                    // A value without fields is not in the entry.
+                    if dk.is_some() || !self.has_nothing(v) {
+                        writeln!(self.out, "            size_t i = kr_map_at(loop);").unwrap();
+                    }
                     if let Some(c) = dk {
                         writeln!(self.out, "            {c};").unwrap();
                     }
@@ -17409,6 +17402,7 @@ pub(crate) mod tests {
     use crate::ast::Program;
     use crate::limit::InTime;
     use crate::{checker, ir, lexer, parser};
+    use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -17984,7 +17978,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
             let mut module = if in_test { ir::lower_tests(&program, &registry) } else { ir::lower(&program, &registry) };
             // As in a real build. Before this, the module has all functions of `std/net`.
             crate::unused::remove_unused_std(&mut module, &registry);
-            let parts = emit_c_sharded(&module, &registry, false, in_test, "", "");
+            let parts = emit_c_sharded(&module, &registry, false, in_test, true, "", "");
             [emit_c(&module, &registry), parts.std_main_shard.expect("has std/net")]
         };
         for in_test in [false, true] {
@@ -18103,7 +18097,7 @@ fn main() {
             crate::closures_here::keep_here(&mut module, &reg);
             crate::closure_versions::write_out(&mut module);
             let code = if in_parts {
-                let c = emit_c_sharded(&module, &reg, false, in_test, "", "");
+                let c = emit_c_sharded(&module, &reg, false, in_test, true, "", "");
                 [c.shared_header, c.helpers_shard, c.std_main_shard.unwrap_or_default()].concat()
             } else {
                 emit_program(&module, &reg, false, in_test).0

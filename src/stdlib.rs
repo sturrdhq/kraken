@@ -2260,4 +2260,45 @@ mod tests {
             assert!(!src.is_empty());
         }
     }
+
+    /// Why several tasks can use a library type that keeps an address in `raw`. For the compiler that is only a number, so
+    /// it lets every task have such a value, although it refuses a C pointer there. A new type has to get its reason here.
+    const FOR_ALL_TASKS: [(&str, &str); 11] = [
+        ("os.Writer", "each change needs `&mut`; the end of the program, and a `print` of a task that had it before, take its lock"),
+        ("sqlite.Db", "SQLite is open in the mode with a lock for each call, and the owners are counted with an atomic"),
+        ("sqlite.Stmt", "a new row needs `&mut`; reading one takes the lock of SQLite, which converts a value only once"),
+        ("sync.Mutex", "that is what it is for: the value is only there for the owner of the lock"),
+        ("sync.Receiver", "the channel has a lock, and its ends are counted with atomics"),
+        ("sync.Sender", "the channel has a lock, and its ends are counted with atomics"),
+        ("sync.Shared", "nobody can change the value, and the owners are counted with an atomic"),
+        ("sync.Task", "there is one owner, and one atomic decides whether they or the task free the result"),
+        ("tls.TlsServer", "a lock is around the certificates of now, and each connection keeps its own"),
+        ("tls.TlsStream", "one lock is around AWS-LC and all that changes, another gives the turns for writing; `protocol` reads without \
+          it what the handshake has left, so look at that if early data is ever switched on"),
+        ("tls.Trust", "it doesn't change, except for the parts that are made ready later, under a lock"),
+    ];
+
+    #[test]
+    fn each_address_has_a_reason_for_all_tasks() {
+        let mut found = Vec::new();
+        for &(module, _, src) in pure::FILES.iter().chain(RUNTIME_FILES.iter()) {
+            let mut name = "";
+            for line in src.lines() {
+                if let Some(rest) = line.strip_prefix("pub struct ").or_else(|| line.strip_prefix("struct ")) {
+                    name = rest.split([' ', '[', '{']).next().unwrap();
+                }
+                if line.trim().trim_end_matches(',') == "raw: usize" {
+                    found.push(format!("{module}.{name}"));
+                }
+            }
+        }
+        found.sort_unstable();
+        assert_eq!(found, FOR_ALL_TASKS.map(|(name, _)| name), "why can several tasks use it?");
+        // The generated code makes an address of this field only, so no other one can be forgotten above.
+        let casts = include_str!("codegen_c.rs").split("(uintptr_t)v").skip(1);
+        let values = casts.map(|cast| cast.split(|c: char| !c.is_alphanumeric() && !"_{}->.".contains(c)).next().unwrap());
+        let fields: Vec<&str> = values.filter_map(|value| Some(value.split_once("f_")?.1)).collect();
+        assert!(fields.len() > 40, "{}", fields.len());
+        assert!(fields.iter().all(|field| *field == "raw"), "{fields:?}");
+    }
 }

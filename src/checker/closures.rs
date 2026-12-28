@@ -470,7 +470,7 @@ impl<'a> FnChecker<'a> {
     }
 
     fn enter_closure(&mut self, wanted: &FnType) -> Outside {
-        let shift = self.sig.as_ref().map_or(0, |sig| sig.params.len());
+        let shift = self.sig.as_ref().map_or(self.params[0].count, |sig| sig.params.len());
         let moved = |sources: &[FromSource]| -> Vec<FromSource> {
             sources.iter().map(|s| FromSource { param: s.param + shift, ..s.clone() }).collect()
         };
@@ -487,9 +487,16 @@ impl<'a> FnChecker<'a> {
         };
         // The parameters of the function around it stay what they are. A result can point at anything outside.
         {
-            let nothing = FnSig { params: Vec::new(), param_from: Vec::new(), ..own.clone() };
-            let sig = self.sig.get_or_insert(nothing);
             let outer = (0..shift).map(|param| FromSource { param, fields: Vec::new() });
+            // A test has no signature, and neither has a function whose declaration has a mistake, such as one that its
+            // trait doesn't have. That mistake is reported, so each parameter can go into each other one here.
+            let vars = self.vars[self.params[0].first..].iter().take(shift);
+            let unknown = || FnSig {
+                params: vars.map(|var| (var.name.clone(), var.ty.clone(), var.decl_span)).collect(),
+                param_from: vec![outer.clone().collect(); shift],
+                ..own.clone()
+            };
+            let sig = self.sig.get_or_insert_with(unknown);
             let of_result = |ty: Option<&Type>, written: Option<&[FromSource]>| -> Option<Vec<FromSource>> {
                 ty?;
                 Some(outer.clone().chain(moved(&own.result_sources(written))).collect())
@@ -502,6 +509,8 @@ impl<'a> FnChecker<'a> {
             (sig.return_type, sig.error_type) = (own.return_type.clone(), own.error_type.clone());
             (sig.return_from, sig.error_from) = (return_from, error_from);
             sig.places = SigPlaces::default();
+            // `stand_in_param` counts all of these parameters.
+            debug_assert!(self.params.iter().map(|p| p.count).sum::<usize>() == sig.params.len());
         }
         outside
     }

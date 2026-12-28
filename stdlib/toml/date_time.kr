@@ -3,9 +3,32 @@
 /// - `1979-05-27T07:32:00` has a date and a time, but nobody knows for which part of the world
 /// - `1979-05-27` is only a date, and `07:32:00` is only a time
 pub struct DateTime {
-    date: Date?
-    time: Time?
-    offset: int?
+    // Always one item. In a list it is outside of a `Toml`, and that has 32 bytes and not 88, also for a number.
+    parts: [Parts]
+
+    fn new(date: Date?, time: Time?, offset: int?) -> DateTime {
+        let mut parts = Parts(
+            date: Date(year: 0, month: 0, day: 0),
+            time: Time(hour: 0, minute: 0, second: 0, nanosecond: 0),
+            offset: 0i16,
+            has_date: false,
+            has_time: false,
+            has_offset: false,
+        )
+        if let date = date {
+            parts.date = date
+            parts.has_date = true
+        }
+        if let time = time {
+            parts.time = time
+            parts.has_time = true
+        }
+        if let offset = offset {
+            parts.offset = offset as i16
+            parts.has_offset = true
+        }
+        return DateTime(parts: [parts])
+    }
 
     /// Reads a date, a time or both, or returns `none` if this isn't one that exists, such as 30 February.
     ///
@@ -14,62 +37,100 @@ pub struct DateTime {
     pub fn parse(text: &str) -> DateTime? {
         let mut date: Date? = none
         let mut at = 0usize
-        if (text.slice(4, 5) else "") == "-" {
+        if (text.byte(4) else 0u8) == MINUS {
             date = read_date(text)
             if date.is_none() { return none }
-            if text.len() == 10 { return DateTime(date: date, time: none, offset: none) }
-            if !is_in(text.slice(10, 11) else "", "Tt ") { return none }
+            if text.len() == 10 { return DateTime.new(date, none, none) }
+            let between = text.byte(10) else 0u8
+            if between != 84u8 && between != 116u8 && between != SPACE { return none }
             at = 11
         }
         let end = time_end(text, at)
         let time = read_time(text[at..end]) else { return none }
         let rest = text[end..text.len()]
-        if rest.is_empty() { return DateTime(date: date, time: time, offset: none) }
+        if rest.is_empty() { return DateTime.new(date, time, none) }
         if date.is_none() { return none }
         let offset = read_offset(rest) else { return none }
-        return DateTime(date: date, time: time, offset: offset)
+        return DateTime.new(date, time, offset)
     }
 
     pub fn date(&self) -> &Date? {
-        let date = self.date else { return none }
-        return date
+        let parts = &self.parts[0]
+        if !parts.has_date { return none }
+        return &parts.date
     }
 
     pub fn time(&self) -> &Time? {
-        let time = self.time else { return none }
-        return time
+        let parts = &self.parts[0]
+        if !parts.has_time { return none }
+        return &parts.time
     }
 
     /// Returns how many minutes the time is ahead of UTC, such as 120 for `+02:00`. It is negative west of
     /// Greenwich.
-    pub fn offset(&self) -> int? { return self.offset }
+    pub fn offset(&self) -> int? {
+        let parts = &self.parts[0]
+        if !parts.has_offset { return none }
+        return parts.offset as int
+    }
 
     pub fn to_text(&self) -> str {
         let mut out = str("")
-        let date = self.date()
-        if date.is_some() {
-            let date = date else { return out }
-            out.push_str(&f"{padded(date.year, 4)}-{padded(date.month, 2)}-{padded(date.day, 2)}")
-        }
-        let time = self.time() else { return out }
-        if !out.is_empty() { out.push('T') }
-        out.push_str(&f"{padded(time.hour, 2)}:{padded(time.minute, 2)}:{padded(time.second, 2)}")
-        if time.nanosecond > 0 {
-            let digits = padded(time.nanosecond, 9)
-            let mut end = digits.len()
-            while digits[0..end].ends_with("0") { end -= 1 }
-            out.push_str(&f".{digits[0..end]}")
-        }
-        let offset = self.offset else { return out }
-        if offset == 0 {
-            out.push('Z')
-        } else {
-            let minutes = offset < 0 ? -offset : offset
-            out.push(offset < 0 ? '-' : '+')
-            out.push_str(&f"{padded(minutes / 60, 2)}:{padded(minutes % 60, 2)}")
-        }
+        self.write(&mut out)
         return out
     }
+
+    fn write(&self, out: &mut str) {
+        if let date = self.date() {
+            push_digits(out, date.year, 1000)
+            out.push('-')
+            push_digits(out, date.month, 10)
+            out.push('-')
+            push_digits(out, date.day, 10)
+            if self.time().is_some() { out.push('T') }
+        }
+        let time = self.time() else { return }
+        push_digits(out, time.hour, 10)
+        out.push(':')
+        push_digits(out, time.minute, 10)
+        out.push(':')
+        push_digits(out, time.second, 10)
+        if time.nanosecond > 0 {
+            // Without the zeros at the end.
+            let mut fraction = time.nanosecond
+            let mut first = 100000000
+            while fraction % 10 == 0 {
+                fraction /= 10
+                first /= 10
+            }
+            out.push('.')
+            push_digits(out, fraction, first)
+        }
+        let offset = self.offset() else { return }
+        if offset == 0 {
+            out.push('Z')
+            return
+        }
+        let minutes = offset < 0 ? -offset : offset
+        out.push(offset < 0 ? '-' : '+')
+        push_digits(out, minutes / 60, 10)
+        out.push(':')
+        push_digits(out, minutes % 60, 10)
+    }
+}
+
+impl Debug for DateTime {
+    fn string(&self) -> str { return self.to_text() }
+}
+
+/// The ones that aren't there are 0. With `Date?`, `Time?` and `int?` this would need 88 bytes and not 64.
+struct Parts {
+    date: Date
+    time: Time
+    offset: i16
+    has_date: bool
+    has_time: bool
+    has_offset: bool
 }
 
 pub struct Date {
@@ -87,7 +148,7 @@ pub struct Time {
 
 /// Reads the date in the first ten bytes.
 fn read_date(text: &str) -> Date? {
-    if (text.slice(7, 8) else "") != "-" { return none }
+    if (text.byte(7) else 0u8) != MINUS { return none }
     let year = digits_at(text, 0, 4) else { return none }
     let month = digits_at(text, 5, 2) else { return none }
     let day = digits_at(text, 8, 2) else { return none }
@@ -107,20 +168,21 @@ fn read_date(text: &str) -> Date? {
 /// Returns where the time that starts at `at` ends: before the `Z`, `+` or `-` of an offset.
 fn time_end(text: &str, at: usize) -> usize {
     for i in at..text.len() {
-        if is_in(text.slice(i, i + 1) else "", "Zz+-") { return i }
+        let byte = text.byte(i) else 0u8
+        if byte == 90u8 || byte == 122u8 || byte == PLUS || byte == MINUS { return i }
     }
     return text.len()
 }
 
 fn read_time(text: &str) -> Time? {
-    if (text.slice(2, 3) else "") != ":" || (text.slice(5, 6) else "") != ":" { return none }
+    if (text.byte(2) else 0u8) != COLON || (text.byte(5) else 0u8) != COLON { return none }
     let hour = digits_at(text, 0, 2) else { return none }
     let minute = digits_at(text, 3, 2) else { return none }
     let second = digits_at(text, 6, 2) else { return none }
     if hour > 23 || minute > 59 || second > 60 { return none }
     let mut nanosecond = 0
     if text.len() > 8 {
-        if (text.slice(8, 9) else "") != "." { return none }
+        if (text.byte(8) else 0u8) != DOT { return none }
         digits_at(text, 9, text.len() - 9) else { return none }
         for i in 9usize..18 {
             let digit = digits_at(text, i, 1) else 0
@@ -134,7 +196,7 @@ fn read_offset(text: &str) -> int? {
     if text == "Z" || text == "z" { return 0 }
     let is_negative = text.starts_with("-")
     if !is_negative && !text.starts_with("+") { return none }
-    if text.len() != 6 || (text.slice(3, 4) else "") != ":" { return none }
+    if text.len() != 6 || (text.byte(3) else 0u8) != COLON { return none }
     let hours = digits_at(text, 1, 2) else { return none }
     let minutes = digits_at(text, 4, 2) else { return none }
     if hours > 23 || minutes > 59 { return none }
@@ -144,24 +206,21 @@ fn read_offset(text: &str) -> int? {
 
 /// Reads exactly `count` digits. Only the last 18 count, which is far more than any part of a time has.
 fn digits_at(text: &str, at: usize, count: usize) -> int? {
-    let digits = text.slice(at, at + count) else { return none }
-    if digits.is_empty() { return none }
+    if count == 0 { return none }
     let mut value = 0
-    for i in 0..digits.len() {
-        let byte = digits.byte(i) else 0
-        if byte < 48 || byte > 57 { return none }
-        value = value % 100000000000000000 * 10 + (byte - 48) as int
+    for i in at..at + count {
+        let digit = (text.byte(i) else 0u8).wrapping_sub(ZERO)
+        if digit > 9u8 { return none }
+        value = value % 100000000000000000 * 10 + digit as int
     }
     return value
 }
 
-fn padded(value: int, size: usize) -> str {
-    let digits = f"{value}"
-    let mut out = str("")
-    for _ in digits.len()..size { out.push('0') }
-    out.push_str(&digits)
-    return out
+/// Writes a number with zeros in front. `first` is 1000 for four digits.
+fn push_digits(out: &mut str, value: int, first: int) {
+    let mut unit = first
+    while unit > 0 {
+        out.push(char.from((48 + value / unit % 10) as u32) else '0')
+        unit /= 10
+    }
 }
-
-/// Whether `c` is one of the characters in `all`.
-fn is_in(c: &str, all: &str) -> bool { return !c.is_empty() && all.contains(c) }
