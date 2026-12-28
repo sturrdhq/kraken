@@ -113,6 +113,8 @@ fn main() {
     let last = wide.html.find("<th>c") else 0
     print(wide.html[last..wide.html.len()])
 
+    print("- two carriage returns at the end of a line")
+    print(render("    a\r\r\n    b\r\r\n\n").html == "<pre><code>a\r\nb\r\n</code></pre>\n")
     print("- a special character at each place")
     at_each_place("&", "&amp;", "&amp;")
     at_each_place("<", "&lt;", "&lt;")
@@ -195,6 +197,8 @@ fn main() {
 //> </tbody>
 //> </table>
 //>
+//> - two carriage returns at the end of a line
+//> true
 //> - a special character at each place
 //> &amp; 0
 //> &lt; 0
