@@ -92,7 +92,7 @@ impl FnChecker<'_> {
             && !mutable
             && self.registry.is_auto_copy(inner)
         {
-            let help = format!("there is a `{expected}` before the `else`, so write `.copy()` behind it to get the `{inner}` itself");
+            let help = format!("before the `else` is a `{expected}`, which only points at the value, so add `.copy()` to get the `{inner}` itself");
             return Some((help, vec![(at(end), ".copy()".to_string())]));
         }
         if let ExprKind::Unary { op: UnaryOp::Deref, expr: pointer } = &value.kind

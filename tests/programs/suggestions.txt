@@ -2181,7 +2181,12 @@ fn main() {
     let names = [str("Ada"), str("Grace")]
     print(names[-1])
 }
-//>
+//> error: a position can't be negative, it counts from the start
+//>  --> main.kr:3:17
+//>   |
+//> 3 |     print(names[-1])
+//>   |                 ^^
+//>   = help: `names.last()` is the last item, or `none` if there is none; to change it, write `names[names.len() - 1]`
 //=
 fn main() {
     let names = [str("Ada"), str("Grace")]
@@ -2196,7 +2201,12 @@ fn main() {
     team.points[-2] = 5
     print(team.points)
 }
-//>
+//> error: a position can't be negative, it counts from the start
+//>  --> main.kr:5:17
+//>   |
+//> 5 |     team.points[-2] = 5
+//>   |                 ^^
+//>   = help: to count from the end, write `team.points[team.points.len() - 2]`
 //=
 struct Team { points: [int; 3] }
 
@@ -2211,7 +2221,12 @@ fn main() {
     let names = [str("Ada"), str("Grace")]
     print(names.back())
 }
-//>
+//> error: `[str]` has no method `back`
+//>  --> main.kr:3:17
+//>   |
+//> 3 |     print(names.back())
+//>   |                 ^^^^
+//>   = help: did you mean `last`?
 //=
 fn main() {
     let names = [str("Ada"), str("Grace")]
@@ -2223,4 +2238,10 @@ fn main() {
     let xs = [10, 20]
     print(xs.last() else 0)
 }
-//>
+//> error: type mismatch: expected `&int`, found `int`
+//>  --> main.kr:3:26
+//>   |
+//> 3 |     print(xs.last() else 0)
+//>   |                          ^
+//>   = help: before the `else` is a `&int`, which only points at the value, so add `.copy()` to get the `int` itself:
+//>               print(xs.last().copy() else 0)
