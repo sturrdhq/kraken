@@ -2028,7 +2028,7 @@ impl<'a> FnChecker<'a> {
             self.check_assignable_type(&Type::StrView, &mut ki, span);
             self.lookup_key_borrows(&given, Some(&ki), span)
         } else {
-            let mut ki = self.check_expr(key_expr, Some(k_ty));
+            let mut ki = self.check_expr(key_expr, Some(&item_expected(key_expr, k_ty)));
             self.needs_value(&mut ki, key_expr);
             let given = ki.clone();
             // The map only reads this key, so a `&Point` is enough to look for a `Point`. A `K` can also be an `int`.

@@ -5886,6 +5886,8 @@ impl Walker {
             _ if is_place => {}
             Ty::Ref { inner, .. } => self.expect(made, inner),
             Ty::Unknown => self.expect(made, ty),
+            // `ages.contains(&Pair(a: "x", b: 1))` only reads the key, so a pointer to one is enough.
+            _ if self.is_reading => self.expect(made, ty),
             _ => {}
         }
     }
@@ -11231,6 +11233,9 @@ fn main() {
     let known = Pair(a: "x", b: 1)
     let own: Counter[Pair[&str, int]] = Counter(count: [known.copy(): 2])
     print(own.of(&known), own.of(&Pair(a: "x", b: 1)))
+    let mut ages: [Pair[str, u8]: int] = [Pair(a: "a", b: 1): 1]
+    print(ages.contains(&Pair(a: "a", b: 1)), ages[&Pair(a: "a", b: 1)], ages.get(&Pair(a: "b", b: 1)) == none)
+    print(ages.remove(&Pair(a: "a", b: 1)), ages.len())
 }
 "#;
 
