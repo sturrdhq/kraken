@@ -765,14 +765,15 @@ impl<'a> FnChecker<'a> {
             Change::Borrow => format!("cannot use `&mut` on `{name}`, because it {why}"),
         };
         let found = Diagnostic::error(message, span).with_code("not-mutable");
+        if let Some((help, change)) = self.needs_source(id, None, false) {
+            let label = if is_let { "made without `mut`" } else { "made here" };
+            return Diagnostic { help: Some(help), change, ..found.with_label(*decl_span, label) };
+        }
         if is_let {
             let before = Span::new(decl_span.start, decl_span.start);
             return found.with_label(*decl_span, "made without `mut`").with_help("write `let mut`").with_change(before, "mut ");
         }
         let found = found.with_label(*decl_span, "made here");
-        if let Some((help, change)) = self.needs_source(id, None, false) {
-            return Diagnostic { help: Some(help), change, ..found };
-        }
         let own = if name == "self" { "new" } else { name };
         let first = format!("make a variable from it first: `let mut {own} = {name}`");
         let of_caller = Type::make_ref(true, ty.clone());

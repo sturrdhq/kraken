@@ -262,7 +262,11 @@ impl FnChecker<'_> {
         let source = &self.vars[root];
         let is_all = matches!(from.kind, ExprKind::Ident(_));
         let is_own = !matches!(var.ty, Type::Ref { .. });
-        let own = if is_own { format!(". To change only a copy, write `let mut {name} = {name}` first") } else { String::new() };
+        let own = match origin {
+            _ if !is_own => String::new(),
+            Origin::IfLet => format!(". To change only `{name}`, write `if let mut {name} = {text}`"),
+            _ => format!(". To change only a copy, write `let mut {name} = {name}` first"),
+        };
         if self.has_read_inside(from) || self.is_from_read(root) {
             let help = format!("`{name}` comes from `{text}`, and a `&` can only be read, so nothing in it can be changed{own}");
             return Some((help, Vec::new()));
@@ -315,7 +319,7 @@ impl FnChecker<'_> {
                 uses += usize::from(is_name(value));
                 others += usize::from(*used == source.name);
             }
-            Node::Expr(Expr { kind: ExprKind::Field { object, .. }, .. }) => parts += usize::from(is_name(object)),
+            Node::Expr(Expr { kind: ExprKind::Field { object, .. } | ExprKind::Index { object, .. }, .. }) => parts += usize::from(is_name(object)),
             _ => {}
         });
         // A pointer isn't a copy, and `user.name` reads the same through a `&mut`.

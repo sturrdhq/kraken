@@ -1241,7 +1241,7 @@ impl<'a> FnChecker<'a> {
             None => {
                 if expect_value {
                     let found = Diagnostic::error("this `if` has to give a value, so it needs an `else`", span).with_code("wrong-else");
-                    self.report(found.with_help("add `else { ... }` with the value for when the condition is `false`"));
+                    self.report(found.with_help("add `else { ... }` with the value for when the condition is false"));
                     self.merge_two_branches(base_len, after_then, then_div, self.snapshot_vars(), false);
                     return ExprInfo::error();
                 }
