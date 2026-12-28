@@ -385,7 +385,8 @@ def accepted(K, D_, name, all_):
             if len(left) == 1: return {}, why, {next(iter(left)): f'THE COMPILER STOPS at {f}: {wrong or dict(found)}'[:400].replace('\n', ' ')}
             # It stops at one of them. The others are checked without it.
             ids = list(left); a, b = (accepted(K, D_, f'{name}_{k}', {i: left[i] for i in half}) for k, half in enumerate((ids[:len(ids) // 2], ids[len(ids) // 2:])))
-            return {**a[0], **b[0]}, {**why, **a[1], **b[1]}, {**a[2], **b[2]}
+            # If it stops at neither half, it only stops at several programs together. All of them are checked then, but the crash has to show.
+            return {**a[0], **b[0]}, {**why, **a[1], **b[1]}, {**a[2], **b[2]} or {name: f'THE COMPILER STOPS at {f}, but not at one half of it: {wrong or dict(found)}'[:400].replace('\n', ' ')}
         for i in found:
             if i in left: left.pop(i); why[i] = found[i][0]
     return left, why, {}
@@ -415,7 +416,7 @@ def one(K, D_, seed):
     if OLD:
         old, _, _ = accepted(OLD, D_, f'{seed}_old', quiet); lost = {i: quiet[i] for i in old if i in why}; n['lost'] += len(lost); n['new'] += sum(i not in old for i in safe)
         for i, t in lost.items(): f, _ = d.all_of(D_, f'{seed}_lost_{i}', {i: t}); bad.append(f'{seed} LOST {f}: {why[i]}')
-    wrong, _, stops = accepted(K, D_, f'{seed}_wrong', changed); n['tested'] += len(changed) - len(stops); stopped_at(stops)
+    wrong, _, stops = accepted(K, D_, f'{seed}_wrong', changed); n['tested'] += len(changed.keys() - stops.keys()); stopped_at(stops)
     for i in wrong:
         f, _ = d.all_of(D_, f'{seed}_wrong_{i}', {i: changed[i]}); out, stopped = build_and_run(K, f)
         bad.append(f'{seed} ACCEPTED a wrong program, {f}: {stopped[:70] or "no memory error, output " + out[:40]!r}'); n['holes'] += 1
