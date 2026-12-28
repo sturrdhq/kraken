@@ -2802,9 +2802,14 @@ static void visitors_go_in_order(void) {
         else before += waited;
     }
     if (getenv("SHOW") != NULL) printf("%d of %d pairs are in the wrong order\n", before, EACH * EACH);
-    /* When all is right, there are at most 48, because a task sometimes starts in between. If 4 of the 32 go first, there
-     * are 128. */
-    CHECK(before < 100, "those who wait in a task do not go before those who have parked");
+    /* When all is right, there are at most 145, because now and then a task of the shared list has its turn early,
+     * see `kr_worker_sees_others`. In the wrong order there are more than 500. */
+    if (before >= 200) {
+        fprintf(stderr, "%d of %d pairs are in the wrong order. Who had their turn, P has parked:", before, EACH * EACH);
+        for (int i = 0; i < 2 * EACH; i++) fprintf(stderr, order[i] < EACH ? " %d" : " P", order[i]);
+        fprintf(stderr, "\n");
+    }
+    CHECK(before < 200, "those who wait in a task do not go before those who have parked");
     for (int i = 0; i < 2 * EACH; i++) kr_sys_close(&far[i]);
 }
 

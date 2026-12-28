@@ -1271,6 +1271,8 @@ fn many_tasks_share_a_few_threads() {
         "visitors",
         "reuse",
         "order",
+        "news",
+        "put_back",
         // The same, while one of the threads waits for connections.
         "net_storm",
         "net_wakes",
@@ -1281,6 +1283,7 @@ fn many_tasks_share_a_few_threads() {
         "net_limits",
         "net_quiet",
         "net_memory",
+        "net_news",
     ];
     let build = |name, flags: &[&str]| {
         let flags = [flags, &["-Wno-infinite-recursion"]].concat();
