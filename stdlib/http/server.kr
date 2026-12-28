@@ -23,7 +23,7 @@ pub struct ServerConfig {
     // with the longest time without progress. Less than 64 KB isn't progress. If nobody can lose something, a new request
     // becomes a 503, and so does a new response of more than 64 KB. A smaller one that has to wait ends in the middle then.
     //
-    // The system reports only in steps how much has arrived. So those who read less than about 10 KB a second, or 25 KB
+    // The system reports only in steps how much has arrived. So those who read less than about 20 KB a second, or 45 KB
     // on a Mac, can look silent for 10 seconds, and with less than about 100 KB a second for 2 seconds. Somebody who
     // fills the memory on purpose with several sizes can still cut off such a slow download. What `Response.shared_file`
     // sends can't be lost like that and doesn't count, because it is in memory only once.
