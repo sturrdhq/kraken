@@ -786,14 +786,25 @@ static void large(void) {
     kr_str_drop(&got);
     got = (KrStr){NULL, 0, 0};
 
-    /* The first part shows that there is more. The next read takes all the rest. */
+    /* It takes all that is there. */
     large_arrives(b, a, LEN, 0);
-    CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == PART && got.cap == LEN + 1, "the first part");
-    CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == LEN - PART && got.cap == LEN + 1, "the rest");
+    CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == LEN && got.cap == LEN + 1, "a large message");
     large_is(&got, LEN);
     CHECK(kr_net_read(a, &got, SIZE_MAX, 0, &n) == ETIMEDOUT, "nothing is left");
 
-    /* A list that has the room already takes it with one read, and no more than it should. */
+    /* It never takes more than it should. The list at most doubles, as it always does. */
+    kr_str_drop(&got);
+    got = (KrStr){NULL, 0, 0};
+    large_arrives(b, a, LEN, 0);
+    CHECK(kr_net_read(a, &got, 20000, 10000, &n) == 0 && n == 20000, "as much as it wants");
+    CHECK(kr_net_read(a, &got, LEN - 20000, 10000, &n) == 0 && n == LEN - 20000, "the last ones");
+    CHECK(got.cap <= 2 * LEN, "not more room than that");
+    large_is(&got, LEN);
+    kr_str_drop(&got);
+
+    /* A list that has the room already takes it with one read. */
+    got = (KrStr){NULL, 0, 0};
+    kr_text_reserve(&got, LEN + 1);
     const uint8_t* place = got.ptr;
     got.len = 0;
     large_arrives(b, a, LEN, 0);
@@ -813,9 +824,12 @@ static void large(void) {
     got = (KrStr){NULL, 0, 0};
     kr_text_reserve(&got, 20000);
     large_arrives(b, a, LEN, 0);
-    CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == 20000 && got.cap == LEN + 1, "what fits");
+    CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == LEN && got.cap == LEN + 1, "all of it");
+    large_is(&got, LEN);
+    got.len = 0;
+    large_arrives(b, a, LEN, 0);
     int64_t now = 0;
-    CHECK(kr_net_read_now(a, &got, SIZE_MAX, &now) == 0 && now == LEN - 20000, "then the rest");
+    CHECK(kr_net_read_now(a, &got, SIZE_MAX, &now) == 0 && now == LEN, "without waiting");
     large_is(&got, LEN);
     CHECK(kr_net_read_now(a, &got, SIZE_MAX, &now) == 0 && now == -1, "nothing is left");
 

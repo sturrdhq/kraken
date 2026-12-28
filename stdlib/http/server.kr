@@ -507,10 +507,8 @@ const LAST_MS: int = 1000
 /// How long the server waits at the end in any case. The task that took new visitors and the connections without
 /// a request need a moment too.
 const ENDING_MS: int = 100
-// How much is read at once. After each read that gave at least this much, the next one can take more, so that a large body needs
-// fewer calls to the system.
+// How much is read at once. See also `read_more`.
 const READ_BYTES: usize = 16384
-const MOST_READ_BYTES: usize = 262144
 // After how many bytes the time for sending starts again. This isn't how much a visitor has to read in this time,
 // because the system reports it in much larger steps. See `write_timeout_ms`.
 const PART_BYTES: usize = 65536
@@ -980,7 +978,6 @@ fn read_request(
     config: &ServerConfig,
 ) -> Found fails RequestError {
     let mut is_ready = is_ready
-    let mut most = READ_BYTES
     while true {
         let next = try reader.read()
         if next.is_some() { return Found.Whole(next else { return Found.Left }) }
@@ -1000,7 +997,7 @@ fn read_request(
         let most_ms = is_ready ? BUSY_MS : is_last ? left_ms : 0
         let wait_ms = left_ms < most_ms ? left_ms : most_ms
         is_ready = false
-        let size = stream.read(&mut reader.input, most, wait_ms) else _ {
+        let size = read_more(stream, reader, wait_ms) else _ {
             let then = clock.monotonic_ns()
             // The connection is broken. If it didn't wait, that shows the next time, because then something is there.
             if then - now < wait_ms * 1000000 { return Found.Left }
@@ -1009,6 +1006,19 @@ fn read_request(
             fail refused(Status.RequestTimeout, "the request took too long to arrive")
         }
         if size == 0 { return Found.Left }
-        if size >= READ_BYTES && most < MOST_READ_BYTES { most *= 2 }
     }
+}
+
+/// Reads what has arrived. The rest of a large body goes straight to its place, and `read` can take all of it at once.
+/// For a small rest that isn't worth it: what comes after it would need a read of its own.
+fn read_more(stream: &mut net.TcpStream, reader: &mut RequestReader, wait_ms: int) -> usize fails str {
+    let is_used_up = reader.at == reader.input.len()
+    if reader.left >= READ_BYTES && is_used_up {
+        if let request = &mut reader.request {
+            let size = try stream.read(&mut request.body, reader.left, wait_ms)
+            reader.left -= size
+            return size
+        }
+    }
+    return try stream.read(&mut reader.input, READ_BYTES, wait_ms)
 }
