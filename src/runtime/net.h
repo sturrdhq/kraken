@@ -955,6 +955,19 @@ KR_UNUSED static int kr_net_read_now(int fd, KrStr* to, size_t most, int64_t* go
     return 0;
 }
 
+/* How many bytes the other side has not confirmed yet, or -1. For somebody who does not read, this stays the same as
+ * soon as the system there is full. `fd` can be a connection that a parked visitor owns. */
+KR_UNUSED static int64_t kr_net_unconfirmed(int fd) {
+    int left = 0;
+#if defined(__linux__)
+    bool known = ioctl(fd, TIOCOUTQ, &left) == 0;
+#else
+    socklen_t size = sizeof(left);
+    bool known = getsockopt(fd, SOL_SOCKET, SO_NWRITE, &left, &size) == 0;
+#endif
+    return known ? left : -1;
+}
+
 /* How long a write may take. The time starts again after `part` bytes.
  *
  * Linux only reports room when a third of all is free. Until the other side has taken so much, the
@@ -963,6 +976,9 @@ KR_UNUSED static int kr_net_read_now(int fd, KrStr* to, size_t most, int64_t* go
  * - Once early. After the first bytes, the system still moves some of them on to the other side by
  *   itself. If the last try were the first to find that room, the time would start again for
  *   somebody who reads nothing.
+ * If the last try finds too little room, what has arrived since the early try decides. If the memory for connections is
+ * short, Linux makes the room of each one smaller than what waits in it. Then somebody has to take up to 2 MB before
+ * there is room for one more byte.
  *
  * The bytes are counted from 0 when the time starts, and again after the early try. If nobody reads,
  * macOS still takes some more about 5 seconds after the others. Mostly that is less than 16 KB, but
@@ -975,7 +991,8 @@ typedef struct KrNetPace {
     int64_t limit;
     int64_t early; /* when to try early, or KR_TIME_NEVER */
     size_t part;
-    size_t since; /* bytes that count for the next part */
+    size_t since;    /* bytes that count for the next part */
+    int64_t waiting; /* what had not arrived at the early try, or -1 */
 } KrNetPace;
 
 #define KR_NET_EARLY_MS 1000 /* or a tenth of the limit, if that is less */
@@ -988,7 +1005,7 @@ KR_UNUSED static void kr_net_pace_start(KrNetPace* pace) {
 }
 
 KR_UNUSED static KrNetPace kr_net_pace(size_t part, int64_t timeout_ms) {
-    KrNetPace pace = {.timeout_ms = timeout_ms, .part = part};
+    KrNetPace pace = {.timeout_ms = timeout_ms, .part = part, .waiting = -1};
     kr_net_pace_start(&pace);
     return pace;
 }
@@ -1000,11 +1017,36 @@ KR_UNUSED static void kr_net_pace_sent(KrNetPace* pace, size_t len) {
     kr_net_pace_start(pace);
 }
 
+KR_UNUSED static void kr_net_pace_tried(KrNetPace* pace, int fd) {
+    /* If this program is late, the other side still gets all the time after the early try. */
+    int64_t late = kr_time_timer_ns() - pace->early;
+    pace->limit = pace->limit > KR_TIME_NEVER - late ? KR_TIME_NEVER : pace->limit + late;
+    pace->early = KR_TIME_NEVER;
+    pace->since = 0;
+    pace->waiting = kr_net_unconfirmed(fd);
+}
+
+/* The limit is over, and the last try has not sent a whole part. Does the time start again anyway? */
+KR_UNUSED static bool kr_net_pace_goes_on(KrNetPace* pace, int fd) {
+    if (pace->early != KR_TIME_NEVER) {
+        /* This program is so late that there was no early try. So nobody knows yet whether the other side reads. */
+        kr_net_pace_tried(pace, fd);
+        pace->limit = kr_time_limit(pace->timeout_ms);
+        return true;
+    }
+    int64_t waiting = pace->waiting < 0 ? -1 : kr_net_unconfirmed(fd);
+    int64_t arrived = pace->waiting + (int64_t)pace->since - waiting;
+    if (waiting < 0 || arrived < 0 || (size_t)arrived < pace->part) return false;
+    pace->since = 0;
+    kr_net_pace_start(pace);
+    return true;
+}
+
 /* Until when to wait for room before the next try. */
-KR_UNUSED static int64_t kr_net_pace_next(KrNetPace* pace) {
+KR_UNUSED static int64_t kr_net_pace_next(KrNetPace* pace, int fd) {
     if (kr_time_left(pace->early) == 0) {
-        pace->early = KR_TIME_NEVER;
-        pace->since = 0;
+        if (kr_time_left(pace->limit) == 0) kr_net_pace_goes_on(pace, fd);
+        else kr_net_pace_tried(pace, fd);
     }
     return pace->early < pace->limit ? pace->early : pace->limit;
 }
@@ -1046,19 +1088,6 @@ KR_UNUSED static ssize_t kr_net_send(int fd, KrStrView first, KrStrView rest) {
     struct iovec both[2] = {{(void*)(uintptr_t)first.ptr, first.len}, {(void*)(uintptr_t)rest.ptr, rest.len}};
     struct msghdr message = {.msg_iov = both, .msg_iovlen = 2};
     return sendmsg(fd, &message, flags);
-}
-
-/* How many bytes the other side has not confirmed yet, or -1. For somebody who does not read, this stays the same as
- * soon as the system there is full. `fd` can be a connection that a parked visitor owns. */
-KR_UNUSED static int64_t kr_net_unconfirmed(int fd) {
-    int left = 0;
-#if defined(__linux__)
-    bool known = ioctl(fd, TIOCOUTQ, &left) == 0;
-#else
-    socklen_t size = sizeof(left);
-    bool known = getsockopt(fd, SOL_SOCKET, SO_NWRITE, &left, &size) == 0;
-#endif
-    return known ? left : -1;
 }
 
 /* Sends as much of both texts as there is room for, without waiting. `sent` is how many bytes that
@@ -1106,10 +1135,10 @@ KR_UNUSED static int kr_net_write_now(int fd, KrStrView first, KrStrView rest, s
         if (done == all) break;
         /* Look at the clock after every step, so somebody who reads a little at a time
          * cannot get past the limit. */
-        if (kr_time_left(pace.limit) == 0) return ETIMEDOUT;
+        if (kr_time_left(pace.limit) == 0 && !kr_net_pace_goes_on(&pace, fd)) return ETIMEDOUT;
         /* If the system took less than it got, there is no more room. */
         if (failed == EINTR || (n >= 0 && (size_t)n == a.len + b.len)) continue;
-        int err = kr_net_again(fd, POLLOUT, kr_net_pace_next(&pace), false, seen);
+        int err = kr_net_again(fd, POLLOUT, kr_net_pace_next(&pace, fd), false, seen);
         if (err != 0 && err != ETIMEDOUT) return err; /* after the time it tries, see KrNetPace */
     }
     return 0;
@@ -1118,10 +1147,10 @@ KR_UNUSED static int kr_net_write_now(int fd, KrStrView first, KrStrView rest, s
 /* Writes `first` and then `rest`, in as few system calls as possible. The time starts again after
  * every `part` bytes. So somebody who reads slowly has enough time for a large text, but has to
  * take at least `part` bytes within the limit. What goes out before the early try only counts if it is
- * a whole part, see KrNetPace. The system can report room late, after the other side has read 1 to 2 MB,
- * so the limit has to be long enough for that. After an error, some of it may have been sent, so the
- * connection is of no more use. If another handle is writing, this first waits for its end, and the limit starts after
- * that. */
+ * a whole part, see KrNetPace. The system of the other side can report in steps of up to about 400 KB
+ * what has been read, so the limit has to be long enough for that. After an error, some of it may have
+ * been sent, so the connection is of no more use. If another handle is writing, this first waits for its
+ * end, and the limit starts after that. */
 KR_UNUSED static int kr_net_write_parts(int fd, KrStrView first, KrStrView rest, size_t part, int64_t timeout_ms) {
     if (part == 0) return EINVAL;
     KrNetShared* s = kr_net_shared(fd);

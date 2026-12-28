@@ -322,7 +322,7 @@ fn main() {
     let o: int? = 1
     print(f"{o}")
 }
-//> cannot format `i64?` in formatted text
+//> cannot format `int?` in formatted text
 
 === formatted_text_of_nothing
 struct U { a: int }
@@ -396,23 +396,23 @@ fn main() {
 
 === clamp_with_one_end
 fn main() { print(5.clamp(3)) }
-//> `.clamp(low, high)` expects 2 positional `i64` arguments
+//> `.clamp(low, high)` expects 2 positional `int` arguments
 
 === clamp_with_a_float
 fn main() { print(5.clamp(1, 2.0)) }
-//> `.clamp()` expects `i64`, found `f64`
+//> `.clamp()` expects `int`, found `float`
 
 === clamp_with_names
 fn main() { print(5.clamp(low: 1, high: 2)) }
-//> `.clamp(low, high)` expects 2 positional `i64` arguments
+//> `.clamp(low, high)` expects 2 positional `int` arguments
 
 === min_without_a_number
 fn main() { print(2.5.min()) }
-//> `.min(other)` expects 1 positional `f64` argument
+//> `.min(other)` expects 1 positional `float` argument
 
 === trunc_of_an_integer
 fn main() { print(5.trunc()) }
-//> `i64` has no method `trunc`
+//> `int` has no method `trunc`
 
 === temporary__in_a_struct
 struct Keep {

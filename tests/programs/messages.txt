@@ -171,6 +171,25 @@ fn main() {
 //>   |                 ^^
 //>   = help: store owned data in `xs` instead of borrows
 
+=== a shorter life, borrowed afterwards
+fn main() {
+    let a = 1
+    let mut r = &a
+    if true { let c = 2; r = &c }
+    let d = &r
+    print(d)
+}
+//> error: cannot assign a shorter-lived borrow into `r`
+//>  --> main.kr:4:30
+//>   |
+//> 3 |     let mut r = &a
+//>   |             - `r` outlives the borrowed value
+//> 4 |     if true { let c = 2; r = &c }
+//>   |                   -          ^^
+//>   |                   |
+//>   |                   dropped before `r`
+//>   = help: store owned data in `r` instead of borrows
+
 === borrow of a temporary value
 fn make() -> str { return str("a") }
 fn main() {
@@ -682,7 +701,7 @@ fn main() {
 //>   |             ^^^^^^^^^^
 //>   = help: `main` cannot declare `fails`; handle the error with `else err { ... }`
 //>
-//> error: unhandled error on `i64 fails str`
+//> error: unhandled error on `int fails str`
 //>  --> main.kr:6:11
 //>   |
 //> 6 |     print(a, b, helper())
@@ -693,13 +712,13 @@ fn main() {
 fn load() -> int fails str { return 1 }
 fn helper() -> int fails int { return try load() }
 fn main() {}
-//> error: `try` error type `str` does not match `helper`'s `fails i64`
+//> error: `try` error type `str` does not match `helper`'s `fails int`
 //>  --> main.kr:2:39
 //>   |
 //> 2 | fn helper() -> int fails int { return try load() }
 //>   |                          ---          ^^^^^^^^^^
 //>   |                          |
-//>   |                          declared `fails i64` here
+//>   |                          declared `fails int` here
 //>   = help: handle the error here with `else err { ... }`
 
 === could be none
@@ -892,6 +911,27 @@ fn main() {
 //>   |           ---- called here
 //>   = note: in `less[User]` (`T` is `User`)
 
+=== generic code with a closure that gives nothing and can't fail
+fn run[R, E](f: fn() -> R fails E) -> R fails E {
+    let _ = f() + 1
+    return try f()
+}
+fn main() {
+    run(|| print("a"))
+}
+//> error: `run` only works with a function that gives a value and can fail
+//>  --> main.kr:6:5
+//>   |
+//> 2 |     let _ = f() + 1
+//>   |             --- it needs that here
+//> ...
+//> 6 |     run(|| print("a"))
+//>   |     ^^^
+//>   |     |
+//>   |     this one gives nothing and can't fail
+//>   |     called here
+//>   = note: in `run[void]` (`E` is nothing, `R` is nothing)
+
 === one mistake at two places in generic code
 fn both[T](a: &T, b: &T) -> bool { return *a < *b || *b < *a }
 struct User { age: int }
@@ -937,10 +977,10 @@ fn main() {
 //>  7 |     collections.sort(&mut b)
 //>    |     ^^^^^^^^^^^^^^^^ here too
 //>    |
-//>   ::: <std>/collections/sort.kr:16:23
+//>   ::: <std>/collections/sort.kr:13:25
 //>    |
-//> 16 |     while i < end && !(values[i] < values[i - 1]) { i += 1 }
-//>    |                       --------------------------- needed here
+//> 13 |     while run < len && !(values[run] < values[run - 1]) { run += 1 }
+//>    |                         ------------------------------- needed here
 //>    = note: in `std/collections.sort[User]` (`T` is `User`)
 //>    = help: `sort_by` takes a function that says which of two comes first
 
@@ -986,9 +1026,9 @@ fn main() {
 //> 14 |     let x9 = is_sorted(&a)
 //>    |              ^^^^^^^^^ here too
 //>    |
-//>   ::: <std>/collections/sort.kr:70:50
+//>   ::: <std>/collections/sort.kr:58:50
 //>    |
-//> 70 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
+//> 58 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
 //>    |                                                  ------- needed here
 //>    = note: 2 more calls lead to this as well
 //>    = note: in `std/collections.goes_before[User]` (`T` is `User`)
@@ -999,12 +1039,12 @@ import "std/sync"
 struct Box[T] { x: T }
 struct Both { a: sync.Mutex[&int], b: Box[int] }
 fn main() {}
-//> error: cannot send `&i64` across tasks
+//> error: cannot send `&int` across tasks
 //>  --> main.kr:3:18
 //>   |
 //> 3 | struct Both { a: sync.Mutex[&int], b: Box[int] }
 //>   |                  ^^^^^^^^^^^^^^^^
-//>   = note: `&i64` contains a borrow that may not outlive the task
+//>   = note: `&int` contains a borrow that may not outlive the task
 //>   = help: send owned data without borrows instead
 
 === borrows for other tasks
@@ -1018,23 +1058,23 @@ fn main() {
     sync.spawn1(work, &xs)
     start(&xs)
 }
-//> error: cannot send `&[i64]` across tasks
+//> error: cannot send `&[int]` across tasks
 //>  --> main.kr:7:5
 //>   |
 //> 7 |     sync.spawn1(work, &xs)
 //>   |     ^^^^^^^^^^^
-//>   = note: `&[i64]` contains a borrow that may not outlive the task
+//>   = note: `&[int]` contains a borrow that may not outlive the task
 //>   = help: send owned data without borrows instead
 //>
-//> error: cannot send `&[i64]` across tasks
+//> error: cannot send `&[int]` across tasks
 //>  --> main.kr:8:5
 //>   |
 //> 8 |     sync.spawn1(work, &xs)
 //>   |     ^^^^^^^^^^^
-//>   = note: `&[i64]` contains a borrow that may not outlive the task
+//>   = note: `&[int]` contains a borrow that may not outlive the task
 //>   = help: send owned data without borrows instead
 //>
-//> error: cannot send `&[i64]` across tasks
+//> error: cannot send `&[int]` across tasks
 //>  --> main.kr:3:21
 //>   |
 //> 3 | fn start[T](x: T) { sync.spawn1(show[T], x) }
@@ -1042,8 +1082,8 @@ fn main() {
 //> ...
 //> 9 |     start(&xs)
 //>   |     ----- called here
-//>   = note: `&[i64]` contains a borrow that may not outlive the task
-//>   = note: in `start[&[i64]]` (`T` is `&[i64]`)
+//>   = note: `&[int]` contains a borrow that may not outlive the task
+//>   = note: in `start[&[int]]` (`T` is `&[int]`)
 //>   = help: send owned data without borrows instead
 
 === borrows out of a lock
@@ -1054,20 +1094,20 @@ fn main() {
     let a = count.with_lock(show)
     let b = count.with_lock(show)
 }
-//> error: cannot return `&i64` from a mutex lock
+//> error: cannot return `&int` from a mutex lock
 //>  --> main.kr:5:19
 //>   |
 //> 5 |     let a = count.with_lock(show)
 //>   |                   ^^^^^^^^^
-//>   = note: `&i64` contains a borrow that would outlive the lock
+//>   = note: `&int` contains a borrow that would outlive the lock
 //>   = help: return owned data without borrows instead
 //>
-//> error: cannot return `&i64` from a mutex lock
+//> error: cannot return `&int` from a mutex lock
 //>  --> main.kr:6:19
 //>   |
 //> 6 |     let b = count.with_lock(show)
 //>   |                   ^^^^^^^^^
-//>   = note: `&i64` contains a borrow that would outlive the lock
+//>   = note: `&int` contains a borrow that would outlive the lock
 //>   = help: return owned data without borrows instead
 
 === changing something inside catch_panic
@@ -1078,20 +1118,20 @@ fn main() {
     let a = sync.catch_panic(add, &mut n)
     let b = sync.catch_panic(add, &mut n)
 }
-//> error: `&mut i64` can't be changed inside `catch_panic`
+//> error: `&mut int` can't be changed inside `catch_panic`
 //>  --> main.kr:5:13
 //>   |
 //> 5 |     let a = sync.catch_panic(add, &mut n)
 //>   |             ^^^^^^^^^^^^^^^^
-//>   = note: after a panic, the `i64` behind the `&mut` could be half changed
+//>   = note: after a panic, the `int` behind the `&mut` could be half changed
 //>   = help: move the value into the function, and return it together with the result
 //>
-//> error: `&mut i64` can't be changed inside `catch_panic`
+//> error: `&mut int` can't be changed inside `catch_panic`
 //>  --> main.kr:6:13
 //>   |
 //> 6 |     let b = sync.catch_panic(add, &mut n)
 //>   |             ^^^^^^^^^^^^^^^^
-//>   = note: after a panic, the `i64` behind the `&mut` could be half changed
+//>   = note: after a panic, the `int` behind the `&mut` could be half changed
 //>   = help: move the value into the function, and return it together with the result
 
 === generic method of a generic type
@@ -1186,7 +1226,7 @@ fn main() {
     let xs = [1, 2]
     print(sum(&xs[1..]))
 }
-//> error: this part is already a `&[i64]`
+//> error: this part is already a `&[int]`
 //>  --> main.kr:4:15
 //>   |
 //> 4 |     print(sum(&xs[1..]))
@@ -1225,7 +1265,8 @@ fn main() {
 //> ...
 //> 6 |     show(&s)
 //>   |          ^^ expected `&str`, found `&&str`
-//>   = help: leave out the `&`
+//>   = help: leave out the `&`:
+//>               show(s)
 //>
 //> error: this part is a `&str`, so it can only be read
 //>  --> main.kr:7:13
@@ -1239,7 +1280,7 @@ fn main() {
     let mut xs = [1, 2]
     let p = &mut xs[..1]
 }
-//> error: this part is a `&[i64]`, so it can only be read
+//> error: this part is a `&[int]`, so it can only be read
 //>  --> main.kr:3:13
 //>   |
 //> 3 |     let p = &mut xs[..1]
@@ -1263,16 +1304,16 @@ fn main() {
     let mut a: [int; 2] = [1, 2]
     grow(&mut a)
 }
-//> error: type mismatch: expected `&mut [i64]`, found `&mut [i64; 2]`
+//> error: type mismatch: expected `&mut [int]`, found `&mut [int; 2]`
 //>  --> main.kr:4:10
 //>   |
 //> 1 | fn grow(xs: &mut [int]) { xs.push(1) }
-//>   |         -------------- parameter takes `&mut [i64]`
+//>   |         -------------- parameter takes `&mut [int]`
 //> ...
 //> 4 |     grow(&mut a)
-//>   |          ^^^^^^ expected `&mut [i64]`, found `&mut [i64; 2]`
-//>   = note: `&mut [i64]` points to a dynamic list, not a fixed array
-//>   = help: use `&mut [i64; 2]` as the parameter type
+//>   |          ^^^^^^ expected `&mut [int]`, found `&mut [int; 2]`
+//>   = note: `&mut [int]` points to a dynamic list, not a fixed array
+//>   = help: use `&mut [int; 2]` as the parameter type
 
 === none and else
 fn main() {
@@ -1665,14 +1706,14 @@ fn main() {
 //>    |          ^^^^ expected `*mut i32`, found `[i32]`
 //>    = help: pass it with `&mut`
 //>
-//> error: type mismatch: expected `*mut i32`, found `&mut i64`
+//> error: type mismatch: expected `*mut i32`, found `&mut int`
 //>   --> main.kr:18:10
 //>    |
 //>  5 |     fn fill(out: *mut i32, n: usize)
 //>    |             ------------- parameter takes `*mut i32`
 //> ...
 //> 18 |     fill(&mut n, 1)
-//>    |          ^^^^^^ expected `*mut i32`, found `&mut i64`
+//>    |          ^^^^^^ expected `*mut i32`, found `&mut int`
 //>
 //> error: type mismatch: expected `*u8`, found `&([u8]?)`
 //>   --> main.kr:20:18
@@ -1764,7 +1805,7 @@ fn main() {
 //>    |
 //> 12 |     let m = [s: 1]
 //>    |              ^
-//>    = help: map keys must be an integer, `bool`, `char`, `str`, or `&str`
+//>    = note: only whole numbers, `bool`, `char` and text can be keys
 
 === C pointers stay in their task
 import "std/sync"
@@ -1892,35 +1933,35 @@ fn main() {
     spawn1(work, c.clone_handle())
     print(c.recv(), all.jobs.recv_timeout(5))
 }
-//> error: `std/sync.Channel[i64]` has no method `send`
+//> error: `std/sync.Channel[int]` has no method `send`
 //>  --> main.kr:6:17
 //>   |
 //> 6 |     let _ = out.send(1)
 //>   |                 ^^^^
 //>   = help: a channel has two ends now: `out.sender.send(...)`
 //>
-//> error: `std/sync.Channel[i64]` has no method `close_channel`
+//> error: `std/sync.Channel[int]` has no method `close_channel`
 //>  --> main.kr:7:9
 //>   |
 //> 7 |     out.close_channel()
 //>   |         ^^^^^^^^^^^^^
 //>   = help: a channel has two ends now: `out.sender.close()`
 //>
-//> error: `std/sync.Channel[i64]` has no method `clone_handle`
+//> error: `std/sync.Channel[int]` has no method `clone_handle`
 //>   --> main.kr:13:20
 //>    |
 //> 13 |     spawn1(work, c.clone_handle())
 //>    |                    ^^^^^^^^^^^^
 //>    = help: a channel has two ends now: give the task the one that it needs, `c.sender` or `c.receiver`. For more tasks, both have `share()`, but a receiver waits until every sender is gone
 //>
-//> error: `std/sync.Channel[i64]` has no method `recv`
+//> error: `std/sync.Channel[int]` has no method `recv`
 //>   --> main.kr:14:13
 //>    |
 //> 14 |     print(c.recv(), all.jobs.recv_timeout(5))
 //>    |             ^^^^
 //>    = help: a channel has two ends now: `c.receiver.recv()`
 //>
-//> error: `std/sync.Channel[i64]` has no method `recv_timeout`
+//> error: `std/sync.Channel[int]` has no method `recv_timeout`
 //>   --> main.kr:14:30
 //>    |
 //> 14 |     print(c.recv(), all.jobs.recv_timeout(5))
@@ -1936,17 +1977,17 @@ fn main() {
     let c = channel[int](4)
     spawn1(work, c.sender)
 }
-//> error: type mismatch: expected `std/sync.Channel[i64]`, found `std/sync.Sender[i64]`
+//> error: type mismatch: expected `std/sync.Channel[int]`, found `std/sync.Sender[int]`
 //>   --> main.kr:7:18
 //>    |
 //>  7 |     spawn1(work, c.sender)
-//>    |                  ^^^^^^^^ expected `std/sync.Channel[i64]`, found `std/sync.Sender[i64]`
+//>    |                  ^^^^^^^^ expected `std/sync.Channel[int]`, found `std/sync.Sender[int]`
 //>    |
 //>   ::: <std>/sync/sync.kr:45:28
 //>    |
 //> 45 | pub fn spawn1[A](f: fn(A), arg: A) {}
-//>    |                            ------ parameter takes `std/sync.Channel[i64]`
-//>    = help: a channel has two ends now: the function can take `std/sync.Sender[i64]`
+//>    |                            ------ parameter takes `std/sync.Channel[int]`
+//>    = help: a channel has two ends now: the function can take `std/sync.Sender[int]`
 
 === a body from before many responses could share one
 import { Response, Status, to_text } from "std/http"
@@ -1974,7 +2015,7 @@ fn main() {
 //>   |
 //> 7 |     r.body = bytes
 //>   |              ^^^^^
-//>   = help: many responses can share a body now: `http.Body.Bytes(content: ...)`
+//>   = help: many responses can share a body now: `http.Body.Bytes(content: bytes)`
 
 === a body for a function that wants a list of its own
 import { Response, Status, to_text } from "std/http"
@@ -2016,14 +2057,14 @@ fn main() {
 //>    |
 //> 10 |     let old: [u8] = r.body
 //>    |                     ^^^^^^
-//>    = help: many responses can share a body now, and `.bytes().copy()` gives what is in it
+//>    = help: many responses can share a body now: `r.body.bytes().copy()`
 //>
 //> error: type mismatch: expected `std/http.Body`, found `&[u8]`
 //>   --> main.kr:11:14
 //>    |
 //> 11 |     r.body = "b".bytes()
 //>    |              ^^^^^^^^^^^
-//>    = help: many responses can share a body now: `http.Body.Bytes(content: ...)` with a `.copy()` of the bytes
+//>    = help: many responses can share a body now: `http.Body.Bytes(content: "b".bytes().copy())`
 
 === the whole channel for a function that wants one end
 import { Channel, Receiver, Sender, channel, spawn1 } from "std/sync"
@@ -2041,57 +2082,57 @@ fn main() {
     look(&c)
     let out: Sender[int] = c
 }
-//> error: type mismatch: expected `std/sync.Sender[i64]`, found `std/sync.Channel[i64]`
+//> error: type mismatch: expected `std/sync.Sender[int]`, found `std/sync.Channel[int]`
 //>   --> main.kr:11:17
 //>    |
 //> 11 |     spawn1(put, c)
-//>    |                 ^ expected `std/sync.Sender[i64]`, found `std/sync.Channel[i64]`
+//>    |                 ^ expected `std/sync.Sender[int]`, found `std/sync.Channel[int]`
 //>    |
 //>   ::: <std>/sync/sync.kr:45:28
 //>    |
 //> 45 | pub fn spawn1[A](f: fn(A), arg: A) {}
-//>    |                            ------ parameter takes `std/sync.Sender[i64]`
+//>    |                            ------ parameter takes `std/sync.Sender[int]`
 //>    = help: a channel has two ends now: `c.sender`
 //>
-//> error: type mismatch: expected `std/sync.Receiver[i64]`, found `std/sync.Channel[i64]`
+//> error: type mismatch: expected `std/sync.Receiver[int]`, found `std/sync.Channel[int]`
 //>   --> main.kr:12:10
 //>    |
 //>  5 | fn read(all: Receiver[int]) { print(all.recv() else 0) }
-//>    |         ------------------ parameter takes `std/sync.Receiver[i64]`
+//>    |         ------------------ parameter takes `std/sync.Receiver[int]`
 //> ...
 //> 12 |     read(c)
-//>    |          ^ expected `std/sync.Receiver[i64]`, found `std/sync.Channel[i64]`
+//>    |          ^ expected `std/sync.Receiver[int]`, found `std/sync.Channel[int]`
 //>    = help: a channel has two ends now: `c.receiver`
 //>
-//> error: type mismatch: expected `&std/sync.Sender[i64]`, found `&std/sync.Channel[i64]`
+//> error: type mismatch: expected `&std/sync.Sender[int]`, found `&std/sync.Channel[int]`
 //>   --> main.kr:13:10
 //>    |
 //>  7 | fn look(out: &Sender[int]) {}
-//>    |         ----------------- parameter takes `&std/sync.Sender[i64]`
+//>    |         ----------------- parameter takes `&std/sync.Sender[int]`
 //> ...
 //> 13 |     look(&c)
-//>    |          ^^ expected `&std/sync.Sender[i64]`, found `&std/sync.Channel[i64]`
+//>    |          ^^ expected `&std/sync.Sender[int]`, found `&std/sync.Channel[int]`
 //>    = help: a channel has two ends now: `&c.sender`
 //>
-//> error: type mismatch: expected `std/sync.Sender[i64]`, found `std/sync.Channel[i64]`
+//> error: type mismatch: expected `std/sync.Sender[int]`, found `std/sync.Channel[int]`
 //>   --> main.kr:14:28
 //>    |
 //> 14 |     let out: Sender[int] = c
 //>    |                            ^
-//>    = help: a channel has two ends now: take the `sender` of it
+//>    = help: a channel has two ends now: `c.sender`
 
 === two numbers behind pointers
 fn more(a: &int, b: &int) -> bool { return a > b || a + b == 3 || a == b }
 
 fn main() { print(more(&1, &2)) }
-//> error: cannot compare `&i64` and `&i64` with `>`
+//> error: cannot compare `&int` and `&int` with `>`
 //>  --> main.kr:1:44
 //>   |
 //> 1 | fn more(a: &int, b: &int) -> bool { return a > b || a + b == 3 || a == b }
 //>   |                                            ^^^^^
 //>   = help: read the values behind the pointers with `*`
 //>
-//> error: cannot apply `+` to `&i64` and `&i64`
+//> error: cannot apply `+` to `&int` and `&int`
 //>  --> main.kr:1:53
 //>   |
 //> 1 | fn more(a: &int, b: &int) -> bool { return a > b || a + b == 3 || a == b }
@@ -2112,14 +2153,14 @@ fn main() {
     let mut step = Step.Done
     print(next(&mut step, 3))
 }
-//> error: cannot compare `&mut i64` and `i64` with `>`
+//> error: cannot compare `&mut int` and `int` with `>`
 //>  --> main.kr:5:27
 //>   |
 //> 5 |         Go(n, _) { return n > limit || n + 1 == limit }
 //>   |                           ^^^^^^^^^
 //>   = help: read the value behind the pointer with `*`
 //>
-//> error: cannot apply `+` to `&mut i64` and `i64`
+//> error: cannot apply `+` to `&mut int` and `int`
 //>  --> main.kr:5:40
 //>   |
 //> 5 |         Go(n, _) { return n > limit || n + 1 == limit }
@@ -2174,14 +2215,14 @@ fn main() {
 //>    |
 //> 22 |     grow(&mut [1, 2, 3])
 //>    |          ^^^^^^^^^^^^^^
-//>    = help: write `let mut list = [1, 2, 3]` first, and then `&mut list`, or let `grow` take the value itself: `numbers: [i64]`
+//>    = help: write `let mut list = [1, 2, 3]` first, and then `&mut list`, or let `grow` take the value itself: `numbers: [int]`
 //>
 //> error: cannot take `&mut` of a temporary value
 //>   --> main.kr:23:10
 //>    |
 //> 23 |     grow(&mut dice().list)
 //>    |          ^^^^^^^^^^^^^^^^
-//>    = help: write `let mut value = dice()` first, and then `&mut value.list`, or let `grow` take the value itself: `numbers: [i64]`
+//>    = help: write `let mut value = dice()` first, and then `&mut value.list`, or let `grow` take the value itself: `numbers: [int]`
 //>
 //> error: cannot take `&mut` of a temporary value
 //>   --> main.kr:24:18
@@ -2231,7 +2272,7 @@ fn main() {
 //> 33 |     xs[..1] = [3]
 //>    |     ^^^^^^^
 //>
-//> error: this part is a `&[i64]`, so it can only be read
+//> error: this part is a `&[int]`, so it can only be read
 //>   --> main.kr:34:10
 //>    |
 //> 34 |     grow(&mut xs[..1])
@@ -2317,10 +2358,10 @@ fn main() {
 //> 11 |     twice(&mut a)
 //>    |     ^^^^^ here too
 //>    |
-//>   ::: <std>/collections/sort.kr:16:23
+//>   ::: <std>/collections/sort.kr:13:25
 //>    |
-//> 16 |     while i < end && !(values[i] < values[i - 1]) { i += 1 }
-//>    |                       --------------------------- needed here
+//> 13 |     while run < len && !(values[run] < values[run - 1]) { run += 1 }
+//>    |                         ------------------------------- needed here
 //>    = note: in `std/collections.sort[User]` (`T` is `User`)
 //>    = help: `sort_by` takes a function that says which of two comes first
 
@@ -2353,9 +2394,9 @@ fn main() { print(is_sorted(&[true, false])) }
 //>  2 | fn main() { print(is_sorted(&[true, false])) }
 //>    |                   ^^^^^^^^^ called here
 //>    |
-//>   ::: <std>/collections/sort.kr:70:50
+//>   ::: <std>/collections/sort.kr:58:50
 //>    |
-//> 70 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
+//> 58 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
 //>    |                                                  ------- needed here
 //>    = note: in `std/collections.goes_before[bool]` (`T` is `bool`)
 //>    = help: only numbers, `char` and text have an order
@@ -2662,7 +2703,7 @@ fn main() { print(apply(|a, b| a + b)) }
 //>   |
 //> 3 | fn main() { print(apply(|a, b| a + b)) }
 //>   |                         ^^^^^^
-//>   = help: it has to fit `fn(i64) -> i64`
+//>   = help: it has to fit `fn(int) -> int`
 
 === break in a closure
 fn call(f: &fn()) { f() }
@@ -2752,7 +2793,7 @@ fn f(page: &Page) {
 }
 
 fn main() {}
-//> error: `std/sync.Mutex[i64]` has no method `get`
+//> error: `std/sync.Mutex[int]` has no method `get`
 //>  --> main.kr:6:22
 //>   |
 //> 6 |     print(page.count.get())
@@ -2854,3 +2895,399 @@ fn main() {
 //> 5 |     print(last)
 //>   |           ---- borrow is still used here
 //>   = help: finish using `last` before calling `xs.remove_range`
+
+=== a result without a from could point into bytes
+fn write(out: &mut [u8], line: &str) -> &str {
+    out.extend(line.bytes())
+    return line[1..]
+}
+
+fn main() {
+    let mut out: [u8] = []
+    let line = str("abc")
+    let rest = write(&mut out, &line)
+    out.push(10)
+    print(rest)
+}
+//> error: cannot push into `out` while it is mutably borrowed
+//>   --> main.kr:10:5
+//>    |
+//>  9 |     let rest = write(&mut out, &line)
+//>    |                ---------------------- mutable borrow starts here
+//> 10 |     out.push(10)
+//>    |     ^^^^^^^^^^^^ modified here
+//> 11 |     print(rest)
+//>    |           ---- borrow is still used here
+//>    = note: without a `from`, the result of `write` can point into `out`
+//>    = help: finish using `rest` before calling `out.push`, or write `-> &str from line` if the result of `write` only comes from there
+
+=== the bytes again in the same call as a result without a from
+fn read(out: &mut [u8], line: &str) -> &str {
+    out.push(65)
+    return line.trim()
+}
+
+fn show(text: &str, bytes: &[u8]) { print(text, bytes.len()) }
+
+fn main() {
+    let mut out: [u8] = []
+    let word = read(&mut out, "four five")
+    show(word, &out)
+}
+//> error: cannot borrow `out` more than once in the same call when one borrow is `&mut`
+//>   --> main.kr:11:16
+//>    |
+//> 10 |     let word = read(&mut out, "four five")
+//>    |                --------------------------- first borrow here
+//> 11 |     show(word, &out)
+//>    |                ^^^^ second borrow here
+//>    = note: without a `from`, the result of `read` can point into `out`
+//>    = help: write `-> &str from line` if the result of `read` only comes from there
+
+=== a method after a result without a from
+fn read(out: &mut [u8], line: &str) -> &str {
+    out.push(65)
+    return line[1..]
+}
+
+fn main() {
+    let mut out: [u8] = []
+    let word = read(&mut out, "four five").trim()
+    out.push(1)
+    print(word)
+}
+//> error: cannot push into `out` while it is mutably borrowed
+//>   --> main.kr:9:5
+//>    |
+//>  8 |     let word = read(&mut out, "four five").trim()
+//>    |                ---------------------------------- mutable borrow starts here
+//>  9 |     out.push(1)
+//>    |     ^^^^^^^^^^^ modified here
+//> 10 |     print(word)
+//>    |           ---- borrow is still used here
+//>    = note: without a `from`, the result of `read` can point into `out`
+//>    = help: finish using `word` before calling `out.push`, or write `-> &str from line` if the result of `read` only comes from there
+
+=== a parser with a text and a buffer of its own
+struct Parser {
+    text: &str
+    buffer: [u8]
+
+    fn word(&mut self) -> &str {
+        self.buffer.push(1)
+        return self.text[..1]
+    }
+}
+
+fn main() {
+    let line = str("abc")
+    let mut p = Parser(text: &line, buffer: [])
+    let a = p.word()
+    let b = p.word()
+    print(a, b)
+}
+//> error: cannot mutably borrow `p` while it is mutably borrowed
+//>   --> main.kr:15:13
+//>    |
+//> 14 |     let a = p.word()
+//>    |             -------- mutable borrow starts here
+//> 15 |     let b = p.word()
+//>    |             ^ mutably borrowed here
+//> 16 |     print(a, b)
+//>    |           - borrow is still used here
+//>    = note: without a `from`, the result of `word` can point into `p`
+//>    = help: finish using `a` before mutably borrowing `p`, or write `-> &str from self.text` if the result of `word` only comes from there
+
+=== an error that nobody handles, in a call without a value
+fn save() fails str { fail str("full") }
+fn main() { save() }
+//> error: unhandled error from `save`
+//>  --> main.kr:2:13
+//>   |
+//> 1 | fn save() fails str { fail str("full") }
+//>   |                 --- can fail with `str`
+//> 2 | fn main() { save() }
+//>   |             ^^^^^^ error is not handled here
+//>   = help: handle the error with `else err { ... }`, or write `else _ {}` if it doesn't matter
+
+=== an error put in _
+fn save() fails str { fail str("full") }
+fn main() { let _ = save() }
+//> error: unhandled error from `save`
+//>  --> main.kr:2:21
+//>   |
+//> 1 | fn save() fails str { fail str("full") }
+//>   |                 --- can fail with `str`
+//> 2 | fn main() { let _ = save() }
+//>   |                     ^^^^^^ error is not handled here
+//>   = help: handle the error with `else err { ... }`, or write `else _ {}` if it doesn't matter
+
+=== a block after else that hides the error
+fn save() fails str { fail str("full") }
+fn main() {
+    save() else { print("not saved") }
+}
+//> error: this block goes on, but doesn't say that there was an error
+//>  --> main.kr:3:17
+//>   |
+//> 3 |     save() else { print("not saved") }
+//>   |                 ^^^^^^^^^^^^^^^^^^^^^^
+//>   = help: write `else err { ... }` to use the error, or `else _ { ... }` if it doesn't matter
+
+=== a block after else without a value
+fn load() -> int fails str { return 7 }
+fn main() {
+    let n = load() else err { print(err) }
+    print(n)
+}
+//> error: this block has to give a value of type `int`, or leave
+//>  --> main.kr:3:29
+//>   |
+//> 3 |     let n = load() else err { print(err) }
+//>   |                             ^^^^^^^^^^^^^^
+//>   = help: write the value in its last line, such as `else err { ...; 0 }`, or leave with `return`, `fail`, `break` or `continue`
+
+=== a block after else whose last line ends with a semicolon
+fn load() -> int fails str { return 7 }
+fn main() {
+    let n = load() else err { print(err); 0; }
+    print(n)
+}
+//> error: this block has to give a value of type `int`, or leave
+//>  --> main.kr:3:29
+//>   |
+//> 3 |     let n = load() else err { print(err); 0; }
+//>   |                             ^^^^^^^^^^^^^^^^^^
+//>   = help: if the last line is the value, leave out the `;` after it
+
+=== a block after else with the wrong type
+fn load() -> int fails str { return 7 }
+fn main() {
+    let n = load() else _ { "none" }
+    print(n)
+}
+//> error: type mismatch: expected `int`, found `&str`
+//>  --> main.kr:3:29
+//>   |
+//> 3 |     let n = load() else _ { "none" }
+//>   |                             ^^^^^^
+
+=== an error with a name in a condition
+fn load() -> int fails str { return 7 }
+fn main() {
+    if load() else err { print(err); 7 } == 7 { print("yes") }
+}
+//> error: expected the end of the `if`, found `==`
+//>  --> main.kr:3:42
+//>   |
+//> 3 |     if load() else err { print(err); 7 } == 7 { print("yes") }
+//>   |                                          ^^
+//>   = help: if `err` is the error, put it in parentheses: `if (... else err { ... }) == ...`
+
+=== a letter that is too large for a u8
+fn is_e(b: u8) -> bool { return b == 'é' }
+fn main() { print(is_e(1)) }
+//> error: `'é'` has 2 bytes, so it doesn't fit in a `u8`
+//>  --> main.kr:1:38
+//>   |
+//> 1 | fn is_e(b: u8) -> bool { return b == 'é' }
+//>   |                                      ^^^
+
+=== a letter in double quotes where a u8 is needed
+fn main() {
+    let sep: u8 = ","
+    print(sep)
+}
+//> error: type mismatch: expected `u8`, found `&str`
+//>  --> main.kr:2:19
+//>   |
+//> 2 |     let sep: u8 = ","
+//>   |                   ^^^
+//>   = help: a single letter is written `','`
+
+=== a letter and a number for the same arm
+fn main() {
+    let b = 97u8
+    when b {
+        97 { print(1) }
+        'a' { print(2) }
+        _ { print(3) }
+    }
+}
+//> error: duplicate `when` arm: `'a'` is `97`, and so is an earlier arm
+//>  --> main.kr:5:9
+//>   |
+//> 4 |         97 { print(1) }
+//>   |         -- first arm here
+//> 5 |         'a' { print(2) }
+//>   |         ^^^
+
+=== a char where a u8 is needed
+fn main() {
+    let c = 'a'
+    let mut out = [1u8]
+    out.push(c)
+    print(out, out[0] == c)
+}
+//> error: type mismatch: expected `u8`, found `char`
+//>  --> main.kr:4:14
+//>   |
+//> 4 |     out.push(c)
+//>   |              ^
+//>   = help: convert explicitly with `as u8`
+//>
+//> error: cannot compare `u8` and `char` with `==`
+//>  --> main.kr:5:16
+//>   |
+//> 5 |     print(out, out[0] == c)
+//>   |                ^^^^^^^^^^^
+//>   = help: convert one side explicitly with `as`
+
+=== a range: two arms have it all
+fn f(x: int) -> int {
+    return when x {
+        0..=5 { 1 }
+        6..=9 { 2 }
+        3..=7 { 3 }
+        _ { 4 }
+    }
+}
+
+fn main() {}
+//> error: earlier arms already cover `3..=7`, so this one never runs
+//>  --> main.kr:5:9
+//>   |
+//> 3 |         0..=5 { 1 }
+//>   |         ----- one of them
+//> 4 |         6..=9 { 2 }
+//>   |         ----- one of them
+//> 5 |         3..=7 { 3 }
+//>   |         ^^^^^
+
+=== a range: one byte is missing
+fn f(x: u8) -> int {
+    return when x {
+        0..=100 { 1 }
+        102..=255 { 2 }
+    }
+}
+
+fn main() {}
+//> error: `when` on `u8` is not exhaustive
+//>  --> main.kr:2:12
+//>   |
+//> 2 |     return when x {
+//>   |            ^^^^^^^^ missing `101`
+//>   = help: add a `_` arm to match the rest
+
+=== a range: letters without the end in a loop
+fn f(a: char, z: char) {
+    for c in a..z { print(c) }
+}
+
+fn main() {}
+//> error: `..` leaves out the end, so `z` isn't in `a..z`
+//>  --> main.kr:2:14
+//>   |
+//> 2 |     for c in a..z { print(c) }
+//>   |              ^^^^
+//>   = help: write `a..=z`
+
+=== a range: the wrong way round
+fn f(x: int) -> int {
+    return when x {
+        9..=0 { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> error: there is nothing in the range `9..=0`
+//>  --> main.kr:3:9
+//>   |
+//> 3 |         9..=0 { 1 }
+//>   |         ^^^^^
+//>   = help: the smaller end comes first: `0..=9`
+
+=== a range: none is missing
+fn f(x: u8?) -> int {
+    return when x {
+        0..=255 { 1 }
+    }
+}
+
+fn main() {}
+//> error: `when` on `u8?` is not exhaustive
+//>  --> main.kr:2:12
+//>   |
+//> 2 |     return when x {
+//>   |            ^^^^^^^^ missing `none`
+//>   = help: add a `_` arm to match the rest
+
+=== names of other languages for the kind of a letter
+fn main() {
+    let c = 'a'
+    print(c.isalpha(), c.is_alphanumeric())
+    print("a".is_digit(), c.is_digit(1))
+}
+//> error: `char` has no method `isalpha`
+//>  --> main.kr:3:13
+//>   |
+//> 3 |     print(c.isalpha(), c.is_alphanumeric())
+//>   |             ^^^^^^^
+//>   = help: write `is_letter()`
+//>
+//> error: `char` has no method `is_alphanumeric`
+//>  --> main.kr:3:26
+//>   |
+//> 3 |     print(c.isalpha(), c.is_alphanumeric())
+//>   |                          ^^^^^^^^^^^^^^^
+//>   = help: write `is_letter() || is_digit()`
+//>
+//> error: `&str` has no method `is_digit`
+//>  --> main.kr:4:15
+//>   |
+//> 4 |     print("a".is_digit(), c.is_digit(1))
+//>   |               ^^^^^^^^
+//>   = help: only a `char` and a `u8` have `is_digit()`
+//>
+//> error: `.is_digit()` takes no arguments
+//>  --> main.kr:4:27
+//>   |
+//> 4 |     print("a".is_digit(), c.is_digit(1))
+//>   |                           ^^^^^^^^^^^^^
+
+=== bytes: what a text can do and they can't
+fn cut(line: &[u8], name: &str) {
+    print(line.find("GET"), line.split(','))
+    print(line.starts_with(name), line == name)
+}
+
+fn main() {}
+//> error: `find` needs a closure or a function, found `&str`
+//>  --> main.kr:2:21
+//>   |
+//> 2 |     print(line.find("GET"), line.split(','))
+//>   |                     ^^^^^
+//>   = help: `find` looks for an item with a closure: `find(|x| ..)`. The place of a value is `index_of(..)`
+//>
+//> error: type mismatch: expected `&[u8]`, found `char`
+//>  --> main.kr:2:40
+//>   |
+//> 2 |     print(line.find("GET"), line.split(','))
+//>   |                                        ^^^
+//>   = help: in double quotes it is a text: `","`
+//>
+//> error: type mismatch: expected `&[u8]`, found `&str`
+//>  --> main.kr:3:28
+//>   |
+//> 3 |     print(line.starts_with(name), line == name)
+//>   |                            ^^^^
+//>   = help: the bytes of a text are `name.bytes()`
+//>
+//> error: cannot compare `&[u8]` and `&str` with `==`
+//>  --> main.kr:3:35
+//>   |
+//> 3 |     print(line.starts_with(name), line == name)
+//>   |                                   ^^^^^^^^^^^^
+//>   = help: the bytes of a text are `name.bytes()`

@@ -1,0 +1,336 @@
+// Ranges that can't be right. The line after `//>` is the first message.
+=== the wrong way round
+fn f(x: int) -> int {
+    return when x {
+        9..=0 { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> there is nothing in the range `9..=0`
+=== letters the wrong way round
+fn f(x: char) -> int {
+    return when x {
+        'z'..='a' { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> there is nothing in the range `'z'..='a'`
+=== nothing without its end
+fn f(x: int) -> int {
+    return when x {
+        3..3 { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> there is nothing in the range `3..3`
+=== nothing in a u8
+fn f(x: u8) -> int {
+    return when x {
+        0..0 { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> there is nothing in the range `0..0`
+=== constants the wrong way round
+const LOW = 1
+const HIGH = 5
+
+fn f(x: int) -> int {
+    return when x {
+        HIGH..=LOW { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> there is nothing in the range `HIGH..=LOW`
+=== letters without the end, from constants
+const FIRST = 'a'
+const LAST = 'z'
+
+fn f(x: char) -> int {
+    return when x {
+        FIRST..LAST { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> `..` leaves out the end, so `LAST` isn't in `FIRST..LAST`
+=== one value again
+fn f(x: int) -> int {
+    return when x {
+        0..=9 { 1 }
+        5 { 2 }
+        _ { 3 }
+    }
+}
+
+fn main() {}
+//> an earlier arm already covers `5`, so this one never runs
+=== the same range again
+fn f(x: int) -> int {
+    return when x {
+        0..=5 { 1 }
+        0..=5 { 2 }
+        _ { 3 }
+    }
+}
+
+fn main() {}
+//> an earlier arm already covers `0..=5`, so this one never runs
+=== two arms have it all
+fn f(x: int) -> int {
+    return when x {
+        0..=5 { 1 }
+        6..=9 { 2 }
+        3..=7 { 3 }
+        _ { 4 }
+    }
+}
+
+fn main() {}
+//> earlier arms already cover `3..=7`, so this one never runs
+=== the same number
+fn f(x: u8) -> int {
+    return when x {
+        'a'..='a' { 1 }
+        97 { 2 }
+        _ { 3 }
+    }
+}
+
+fn main() {}
+//> duplicate `when` arm for `97`
+=== in the same arm
+fn f(x: int) -> int {
+    return when x {
+        0..=5 | 2 { 1 }
+        _ { 4 }
+    }
+}
+
+fn main() {}
+//> an earlier arm already covers `2`, so this one never runs
+=== a constant in a range
+const FIVE = 5
+
+fn f(x: int) -> int {
+    return when x {
+        0..=9 { 1 }
+        FIVE { 2 }
+        _ { 3 }
+    }
+}
+
+fn main() {}
+//> an earlier arm already covers `FIVE`, so this one never runs
+=== one byte is missing
+fn f(x: u8) -> int {
+    return when x {
+        0..=100 { 1 }
+        102..=255 { 2 }
+    }
+}
+
+fn main() {}
+//> `when` on `u8` is not exhaustive
+=== most letters are missing
+fn f(x: char) -> int {
+    return when x {
+        'a'..='z' { 1 }
+    }
+}
+
+fn main() {}
+//> `when` on `char` is not exhaustive
+=== one number is missing
+fn f(x: i64) -> int {
+    return when x {
+        -9223372036854775808..=-1 { 1 }
+        1..=9223372036854775807 { 2 }
+    }
+}
+
+fn main() {}
+//> `when` on `int` is not exhaustive
+=== none is missing
+fn f(x: u8?) -> int {
+    return when x {
+        0..=255 { 1 }
+    }
+}
+
+fn main() {}
+//> `when` on `u8?` is not exhaustive
+=== numbers for letters
+fn f(x: char) -> int {
+    return when x {
+        1..5 { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> pattern type `int` does not match `when` scrutinee `char`
+=== letters for numbers
+fn f(x: int) -> int {
+    return when x {
+        'a'..='b' { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> pattern type `char` does not match `when` scrutinee `int`
+=== too large
+fn f(x: u8) -> int {
+    return when x {
+        0..=256 { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> integer literal `256` does not fit in `u8`
+=== too large without the end
+fn f(x: u8) -> int {
+    return when x {
+        0..256 { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> integer literal `256` does not fit in `u8`
+=== two bytes
+fn f(x: u8) -> int {
+    return when x {
+        'a'..='é' { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> `'é'` has 2 bytes, so it doesn't fit in a `u8`
+=== texts
+fn f(x: &str) -> int {
+    return when x {
+        "a"..="b" { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> a range in a `when` is for whole numbers and letters, but this one is about `&str`
+=== floats
+fn f(x: f64) -> int {
+    return when x {
+        0.0..=1.0 { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> a range in a `when` is for whole numbers and letters, but this one is about `f64`
+=== bools
+fn f(x: bool) -> int {
+    return when x {
+        false..=true { 1 }
+    }
+}
+
+fn main() {}
+//> a range in a `when` is for whole numbers and letters, but this one is about `bool`
+=== variants
+enum Color { Red, Green, Blue }
+
+fn f(x: Color) -> int {
+    return when x {
+        Red..=Green { 1 }
+        Blue { 2 }
+    }
+}
+
+fn main() {}
+//> a range in a `when` is for whole numbers and letters, but this one is about `Color`
+=== a variable
+fn f(x: int, n: int) -> int {
+    return when x {
+        0..=n { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> `n` is a variable, and an arm of a `when` can only be a value or a constant
+=== an unknown name
+fn f(x: int) -> int {
+    return when x {
+        0..=N { 1 }
+        _ { 2 }
+    }
+}
+
+fn main() {}
+//> cannot find constant `N`
+=== a letter and a number in a loop
+fn main() {
+    for c in 'a'..=5 { print(c) }
+}
+//> range start must be an integer, found `char`
+=== letters without the end in a loop
+fn f(a: char, z: char) {
+    for c in a..z { print(c) }
+}
+
+fn main() {}
+//> `..` leaves out the end, so `z` isn't in `a..z`
+=== floats in a loop
+fn main() {
+    for x in 0.0..=1.0 { print(x) }
+}
+//> range start must be an integer, found `float`
+=== letters as an index
+fn main() {
+    let xs = [1, 2, 3]
+    print(xs['a'..='b'])
+}
+//> range start must be an integer, found `char`
+=== past the end of an array
+fn main() {
+    let xs: [int; 3] = [1, 2, 3]
+    print(xs[0..=2], xs[0..=3])
+}
+//> 3 is past the end of a fixed array of length 3
+=== a range as a value
+fn main() {
+    let xs = 1..=5
+}
+//> a range is not a value
+=== remove_range
+fn main() {
+    let mut xs = [1, 2, 3]
+    xs.remove_range(0..=1)
+}
+//> `.remove_range(start, end)` expects 2 positional arguments
+=== two variables
+fn main() {
+    for i, x in 1..=5 { print(i, x) }
+}
+//> a range only gives one number in each round, so its loop has one variable
+=== two types
+fn f(a: u8, b: int) {
+    for i in a..=b { print(i) }
+}
+
+fn main() {}
+//> range endpoints must have the same type, found `u8` and `int`

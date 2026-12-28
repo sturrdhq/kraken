@@ -484,7 +484,7 @@ fn main() {}
 fn f(a: &str) -> int from a { return 1 }
 
 fn main() {}
-//> a returned `i64` cannot hold a borrow from `a`
+//> a returned `int` cannot hold a borrow from `a`
 
 === from_on_shared
 fn f(a: &[&str] from b, b: &str) {}

@@ -1,6 +1,6 @@
 # Methods of Built-in Types
 
-Text, lists, bytes, maps, optionals and numbers have these methods without an import.
+Text, lists, bytes, maps, optionals, numbers and characters have these methods without an import.
 
 ## Text
 
@@ -67,6 +67,14 @@ Text, lists, bytes, maps, optionals and numbers have these methods without an im
 
 | Method | What it does |
 | :--- | :--- |
+| [`.contains`](ref-bytes.md#contains) | Whether this byte is there, or these bytes one after the other. |
+| [`.starts_with`](ref-bytes.md#starts_with) | Whether they begin with these bytes. |
+| [`.ends_with`](ref-bytes.md#ends_with) | Whether they end with these bytes. |
+| [`.trim`](ref-bytes.md#trim) | The bytes without the spaces, tabs and line ends at both ends. |
+| [`.split`](ref-bytes.md#split) | The parts between the separators. |
+| [`.lines`](ref-bytes.md#lines) | The lines, without \n or \r\n. |
+| [`.index_of`](ref-bytes.md#index_of) | The first position of this byte, or where these bytes first start, or none. |
+| [`.text`](ref-bytes.md#text-1) | The same bytes as text, without copying them, or none if they aren't valid UTF-8. |
 | [`.read_u32_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
 | [`.read_u16_le`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
 | [`.read_u16_be`](ref-bytes.md#read_u32_le) | Reads the number that starts at this position. |
@@ -138,6 +146,14 @@ Text, lists, bytes, maps, optionals and numbers have these methods without an im
 | [`.is_inf`](ref-floats.md#is_inf) | Whether it is infinity, with either sign. |
 | [`.is_finite`](ref-floats.md#is_finite) | Whether it is a normal number, so neither infinity nor nan. |
 
+## Characters
+
+| Method | What it does |
+| :--- | :--- |
+| [`.is_digit`](ref-bool-and-char.md#is_digit) | Whether it is one of 0 to 9. |
+| [`.is_letter`](ref-bool-and-char.md#is_letter) | Whether it is a letter: of any language for a char, and only a to z and A to Z for a u8. |
+| [`.is_space`](ref-bool-and-char.md#is_space) | Whether it is white space, such as a space, a tab or a new line. |
+
 ## Methods that several types have
 
 ### abs
@@ -160,6 +176,7 @@ Text, lists, bytes, maps, optionals and numbers have these methods without an im
 | :--- | :--- |
 | [Text](ref-text.md#contains) | Whether text is somewhere in it. |
 | [Lists](ref-lists.md#contains) | Whether an equal item is in the list. |
+| [Bytes](ref-bytes.md#contains) | Whether this byte is there, or these bytes one after the other. |
 | [Maps](ref-maps.md#contains) | Whether there is an entry with this key. |
 
 ### copy
@@ -170,6 +187,13 @@ Text, lists, bytes, maps, optionals and numbers have these methods without an im
 | [Lists](ref-lists.md#copy) | A second list with a copy of every item. |
 | [Maps](ref-maps.md#copy) | A second map with a copy of every entry. |
 | [Optionals](ref-optionals.md#copy) | A copy of the value, or none. |
+
+### ends_with
+
+| For | What it does |
+| :--- | :--- |
+| [Text](ref-text.md#ends_with) | Whether it ends with text. |
+| [Bytes](ref-bytes.md#ends_with) | Whether they end with these bytes. |
 
 ### find
 
@@ -184,6 +208,13 @@ Text, lists, bytes, maps, optionals and numbers have these methods without an im
 | :--- | :--- |
 | [Lists](ref-lists.md#get) | A pointer to the item at a position, or none if there is no such item. |
 | [Maps](ref-maps.md#get) | A pointer to the value, or none if the key isn't there. |
+
+### index_of
+
+| For | What it does |
+| :--- | :--- |
+| [Lists](ref-lists.md#index_of) | The position of the first equal item, or none. |
+| [Bytes](ref-bytes.md#index_of) | The first position of this byte, or where these bytes first start, or none. |
 
 ### is_empty
 
@@ -200,6 +231,13 @@ Text, lists, bytes, maps, optionals and numbers have these methods without an im
 | [Text](ref-text.md#len) | How many bytes the text has. |
 | [Lists](ref-lists.md#len) | How many items there are. |
 | [Maps](ref-maps.md#len) | How many entries there are. |
+
+### lines
+
+| For | What it does |
+| :--- | :--- |
+| [Text](ref-text.md#lines) | The lines, without their line ends. |
+| [Bytes](ref-bytes.md#lines) | The lines, without \n or \r\n. |
 
 ### max
 
@@ -243,3 +281,24 @@ Text, lists, bytes, maps, optionals and numbers have these methods without an im
 | :--- | :--- |
 | [Text](ref-text.md#slice) | The same as text[start..end], but none instead of a panic if a position is wrong. |
 | [Lists](ref-lists.md#slice) | The same as xs[start..end], but none instead of a panic if a position is wrong. |
+
+### split
+
+| For | What it does |
+| :--- | :--- |
+| [Text](ref-text.md#split) | The parts between each separator. |
+| [Bytes](ref-bytes.md#split) | The parts between the separators. |
+
+### starts_with
+
+| For | What it does |
+| :--- | :--- |
+| [Text](ref-text.md#starts_with) | Whether it begins with text. |
+| [Bytes](ref-bytes.md#starts_with) | Whether they begin with these bytes. |
+
+### trim
+
+| For | What it does |
+| :--- | :--- |
+| [Text](ref-text.md#trim) | The text without white space at both ends. |
+| [Bytes](ref-bytes.md#trim) | The bytes without the spaces, tabs and line ends at both ends. |

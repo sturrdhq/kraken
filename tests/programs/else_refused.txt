@@ -1,0 +1,421 @@
+// The same, but wrong. Each must be refused, with the error after `//>` first.
+=== error_not_named_statement
+fn save(ok: bool) fails str {
+    if !ok { fail str("full") }
+}
+
+fn main() {
+    save(false) else {}
+}
+//> this block goes on, but doesn't say that there was an error
+=== error_not_named_statement_with_something_in_it
+fn save(ok: bool) fails str {
+    if !ok { fail str("full") }
+}
+
+fn main() {
+    save(false) else { print("oops") }
+}
+//> this block goes on, but doesn't say that there was an error
+=== error_not_named_value
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    let n = load(false) else { print("oops"); 3 }
+    print(n)
+}
+//> this block goes on, but doesn't say that there was an error
+=== let
+fn save(ok: bool) fails str {
+    if !ok { fail str("full") }
+}
+
+fn main() {
+    let _ = save(false)
+}
+//> unhandled error from `save`
+=== nothing_at_all
+fn save(ok: bool) fails str {
+    if !ok { fail str("full") }
+}
+
+fn main() {
+    save(false)
+}
+//> unhandled error from `save`
+=== value_missing
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    let n = load(false) else err { print(err) }
+    print(n)
+}
+//> this block has to give a value of type `int`, or leave
+=== value_missing_after_a_semicolon
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    let n = load(false) else err { print(err); 0; }
+    print(n)
+}
+//> this block has to give a value of type `int`, or leave
+=== value_missing_empty_block
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn main() {
+    let n = find(1) else {}
+    print(n)
+}
+//> this block has to give a value of type `int`, or leave
+=== value_missing_text
+fn name(ok: bool) -> str fails str {
+    if !ok { fail str("no name") }
+    return str("Ada")
+}
+
+fn main() {
+    let n = name(false) else _ {}
+    print(n)
+}
+//> this block has to give a value of type `str`, or leave
+=== value_missing_a_struct
+struct User { name: str, nick: str? }
+
+fn user() -> User fails str { return User(name: "Ada", nick: none) }
+
+fn main() {
+    let n = user() else err { print(err) }
+    print(n)
+}
+//> this block has to give a value of type `User`, or leave
+=== the_wrong_type
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    let n = load(false) else err { print(err); "x" }
+    print(n)
+}
+//> type mismatch: expected `int`, found `&str`
+=== an_if_without_else_as_last_line
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    let n = load(false) else err { if err == "x" { 1 } }
+    print(n)
+}
+//> `if` expression used as a value must have an `else` branch
+=== points_into_the_error
+fn main() {
+    let t: &str = "ada".strip_prefix("b") else { let own = str("x"); &own }
+    print(t)
+}
+//> block result borrows data that is dropped at the end of this block
+=== points_into_the_error_itself
+fn view(ok: bool) -> &str fails str {
+    if !ok { fail str("bad") }
+    return "good"
+}
+
+fn main() {
+    let t = view(false) else err { &err }
+    print(t)
+}
+//> block result borrows data that is dropped at the end of this block
+=== moved_in_the_block_used_after
+fn save(ok: bool) fails str {
+    if !ok { fail str("full") }
+}
+
+fn main() {
+    let t = str("a")
+    save(false) else _ { let u = t; print(u) }
+    print(t)
+}
+//> `t` may have already been moved
+=== moved_as_the_value_used_after
+fn name(ok: bool) -> str fails str {
+    if !ok { fail str("no name") }
+    return str("Ada")
+}
+
+fn main() {
+    let t = str("a")
+    let u = name(false) else _ { t }
+    print(t, u)
+}
+//> `t` may have already been moved
+=== moved_in_a_loop
+fn name(ok: bool) -> str fails str {
+    if !ok { fail str("no name") }
+    return str("Ada")
+}
+
+fn main() {
+    let t = str("a")
+    for i in 0..2 {
+        let u = name(false) else _ { t }
+        print(u, i)
+    }
+}
+//> `t` may have already been moved
+=== the_variable_with_the_optional_after_a_block_that_goes_on
+fn main() {
+    let o: str? = str("a")
+    let u = o else { "x" }
+    print(o, u)
+}
+//> `o` may have already been moved
+=== borrow_from_the_block_is_still_there
+fn main() {
+    let mut spare = [9]
+    let e: [int] = []
+    let p = e.get(0) else { &spare[0] }
+    spare.push(1)
+    print(p)
+}
+//> cannot push into `spare` while it is borrowed
+=== borrow_from_the_call_is_still_there
+fn main() {
+    let mut xs = [1, 2]
+    let zero = 0
+    let p = xs.get(0) else { &zero }
+    xs.push(1)
+    print(p)
+}
+//> cannot push into `xs` while it is borrowed
+=== changes_what_the_result_points_into
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn main() {
+    let mut xs = [1, 2]
+    let zero = 0
+    let ys = &xs
+    find(1) else { xs.push(3) }
+    print(ys, zero)
+}
+//> cannot push into `xs` while it is borrowed
+=== error_that_points_into_something_that_changes
+fn check(xs: &mut [int]) -> int fails &int { if xs.len() > 1 { fail &xs[0] }
+    return 1 }
+
+fn main() {
+    let mut xs = [1, 2]
+    let n = check(&mut xs) else err { xs.push(1); *err }
+    print(n)
+}
+//> cannot push into `xs` while it is mutably borrowed
+=== returns_a_pointer_to_a_variable_of_the_block
+fn f(e: &[int]) -> &int {
+    return e.get(0) else {
+        let x = 5
+        &x
+    }
+}
+
+fn main() {
+    print(f(&[]))
+}
+//> block result borrows data that is dropped at the end of this block
+=== the_function_doesn_t_say_where_it_comes_from
+fn f(e: &[int], other: &int) -> &int from e { return e.get(0) else { other } }
+
+fn main() {
+    print(f(&[], &3))
+}
+//> `f` can return a borrow from `other`
+=== optional_with_a_name
+fn find(n: int) -> int? {
+    if n > 1 { return n }
+    return none
+}
+
+fn main() {
+    let n = find(1) else err { 5 }
+    print(n)
+}
+//> optional `else` cannot bind an error variable
+=== jumps_out_of_a_loop_condition
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    while load(false) else _ { break } > 1 {}
+}
+//> `break` in the condition of a `while`
+=== a_last_line_with_a_semicolon
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    let n = load(false) else err { print(err); 3; }
+    print(n)
+}
+//> this block has to give a value of type `int`, or leave
+=== the_error_is_used_after_its_list_changes
+fn first(xs: &[str]) -> usize fails &str {
+    if xs.len() > 1 { return xs.len() }
+    fail &xs[0]
+}
+
+fn main() {
+    let mut xs = [str("a")]
+    let n = first(&xs) else err { xs.push(str("b")); print(err); 0 }
+    print(n)
+}
+//> cannot push into `xs` while it is borrowed
+=== the_result_points_where_the_error_did
+fn first(xs: &[str]) -> &str fails &str {
+    if xs.len() > 1 { return &xs[1] }
+    fail &xs[0]
+}
+
+fn main() {
+    let mut xs = [str("a")]
+    let s = first(&xs) else err { err }
+    xs.push(str("b"))
+    print(s)
+}
+//> cannot push into `xs` while it is borrowed
+=== changes_what_another_argument_points_at
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn two(a: &int, b: int) -> int { return *a + b }
+
+fn main() {
+    let mut xs = [1]
+    print(two(&xs[0], load(false) else _ { xs.clear(); 0 }))
+}
+//> cannot clear `xs` while it is borrowed
+=== moved_in_the_second_round
+fn save(ok: bool) fails str {
+    if !ok { fail str("full") }
+}
+
+fn eat(s: str) { print(s) }
+
+fn main() {
+    let s = str("a")
+    for i in 0..2 { save(i > 1) else err { print(err); eat(s) } }
+}
+//> `s` may have already been moved
+=== a_number_that_is_too_large
+fn small() -> u8 fails str { fail str("x") }
+
+fn main() {
+    let n = small() else _ { 300 }
+    print(n)
+}
+//> integer literal `300` does not fit in `u8`
+=== none_for_a_value
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+fn main() {
+    let n = load(false) else _ { none }
+    print(n)
+}
+//> type mismatch: expected `int`, found `_?`
+=== a_value_for_a_pointer
+fn main() {
+    let xs = [str("a")]
+    let n = xs.get(3) else { str("b") }
+    print(n)
+}
+//> type mismatch: expected `&str`, found `str`
+=== the_last_line_can_fail_too
+fn save(ok: bool) fails str {
+    if !ok { fail str("full") }
+}
+
+fn main() {
+    save(false) else err { print(err); save(true) }
+}
+//> unhandled error from `save`
+=== out_of_a_pointer
+fn name(ok: bool) -> str fails str {
+    if !ok { fail str("no name") }
+    return str("Ada")
+}
+
+struct User { name: str, nick: str? }
+
+fn main() {
+    let u = User(name: "a", nick: none)
+    let p = &u
+    let n = name(false) else _ { p.name }
+    print(n)
+}
+//> cannot move `str` through a pointer
+=== changes_what_a_pointer_reads
+fn load(ok: bool) -> int fails str {
+    if !ok { fail str("gone") }
+    return 7
+}
+
+struct User { name: str, nick: str? }
+
+fn main() {
+    let mut u = User(name: "a", nick: none)
+    let r = &u
+    let n = load(false) else _ { u.name.push('x'); 0 }
+    print(n, r.name)
+}
+//> cannot mutably borrow `u.name` while it is borrowed
+=== changes_the_list_that_gets_the_value
+fn name(ok: bool) -> str fails str {
+    if !ok { fail str("no name") }
+    return str("Ada")
+}
+
+fn main() {
+    let mut xs = [str("a")]
+    xs[0] = name(false) else _ { xs.push(str("c")); str("b") }
+    print(xs)
+}
+//> cannot push into `xs` while it is borrowed
+=== a_second_place_it_can_point_at_changes
+fn main() {
+    let a = [1]
+    let mut b = [2]
+    let p = a.get(1) else { &b[0] }
+    b.push(3)
+    print(p)
+}
+//> cannot push into `b` while it is borrowed
+=== the_variable_was_moved
+fn main() {
+    let mut o: str? = none
+    let f = o else { o = str("new"); str("given") }
+    print(f, o)
+}
+//> `o` may have already been moved

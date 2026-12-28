@@ -20,7 +20,7 @@ From the ones that hold together most tightly to the ones that do so least. Oper
 | 10 | `==` `!=` `<` `<=` `>` `>=` | compare |
 | 11 | `&&` | and |
 | 12 | `\|\|` | or |
-| 13 | `..` | range |
+| 13 | `..` `..=` | range |
 | 14 | `? :` | one of two values |
 | 15 | `else` | a value instead of `none` or an error |
 

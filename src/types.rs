@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::arm_numbers::Ends;
 use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Literal, Program, TypeExpr, UnaryOp};
 use crate::names::module_of;
 use crate::span::{Diagnostic, Span};
@@ -265,9 +267,17 @@ fn add_slot(ty: &Type, slots: &mut HashSet<Type>) {
     slots.insert(ty.clone());
 }
 
-/// Adds the text that the bytes among `pointees` can be.
+fn byte_list() -> Type {
+    Type::List(Box::new(Type::Int(IntType::U8)))
+}
+
+/// Adds the text that the bytes among `pointees` can be, and the bytes that the text can be.
 fn add_text(pointees: &mut Vec<(bool, Type)>) {
     let text = (false, Type::Str);
+    let bytes = (false, byte_list());
+    if pointees.contains(&text) && !pointees.contains(&bytes) {
+        pointees.push(bytes);
+    }
     if pointees.iter().any(|(mutable, data)| can_be_text(*mutable, data)) && !pointees.contains(&text) {
         pointees.push(text);
     }
@@ -560,6 +570,16 @@ impl FromSource {
     }
 }
 
+/// A `&[u8]`, which a text in quotes can be.
+pub fn bytes_view() -> Type {
+    Type::make_ref(false, Type::List(Box::new(Type::Int(IntType::U8))))
+}
+
+/// True for `[u8]` and `[u8; N]`.
+pub fn is_bytes(ty: &Type) -> bool {
+    matches!(ty, Type::List(item) | Type::Array(item, _) if **item == Type::Int(IntType::U8))
+}
+
 /// The functions of text that are written in C. They are checked and called like declared ones, with
 /// the signature that `sig` gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -581,12 +601,21 @@ pub enum TextOp {
     ParseFloat,
     /// The bytes of a text, without copying them.
     Bytes,
+    /// `bytes.text()`, the other way round: `none` if they aren't valid UTF-8.
+    OfBytes,
     /// `char.from(n)`
     CharFrom,
     /// `str.from_utf8(&bytes)`, which copies the bytes.
     FromUtf8,
     /// `str.from_utf8(bytes)` with a list that is given away. Its memory becomes the text.
     TakeUtf8,
+    /// `trim` for bytes. The one for text also knows the white space that isn't ASCII.
+    TrimBytes,
+    /// `lines` for bytes.
+    LinesOfBytes,
+    /// The opposite of `Bytes`, for what the IR does with bytes as with text. The result can have bytes that aren't text, so
+    /// no program gets it.
+    AsText,
 }
 
 impl TextOp {
@@ -610,6 +639,50 @@ impl TextOp {
             "bytes" => Self::Bytes,
             _ => return None,
         })
+    }
+
+    /// The method `name` of a `[u8]`, `[u8; N]` or `&[u8]`.
+    pub fn of_bytes(name: &str) -> Option<Self> {
+        Some(match name {
+            "contains" => Self::Contains,
+            "index_of" => Self::Find,
+            "starts_with" => Self::StartsWith,
+            "ends_with" => Self::EndsWith,
+            "split" => Self::Split,
+            "trim" => Self::TrimBytes,
+            "lines" => Self::LinesOfBytes,
+            "text" => Self::OfBytes,
+            _ => return None,
+        })
+    }
+
+    /// Whether a list has a method with this name too, which takes one item: `bytes.contains(0)`.
+    pub fn can_take_item(self) -> bool {
+        matches!(self, Self::Contains | Self::Find)
+    }
+
+    /// `sig` for bytes: every text in it is a `&[u8]`.
+    pub fn sig_of_bytes(self) -> FnSig {
+        fn of_bytes(ty: Type) -> Type {
+            match ty {
+                Type::StrView => bytes_view(),
+                Type::Ref { mutable: false, inner } if *inner == Type::Str => bytes_view(),
+                Type::List(item) => Type::List(Box::new(of_bytes(*item))),
+                Type::Optional(inner) => Type::Optional(Box::new(of_bytes(*inner))),
+                ty => ty,
+            }
+        }
+        if self == Self::OfBytes {
+            return self.sig();
+        }
+        let sig = self.sig();
+        let name = match self {
+            Self::Find => "[u8].index_of".to_string(),
+            _ => sig.name.replace("str.", "[u8]."),
+        };
+        let renamed = |name: String| if name == "text" { "bytes".to_string() } else { name };
+        let params = sig.params.into_iter().map(|(name, ty, default)| (renamed(name), of_bytes(ty), default)).collect();
+        FnSig { name, params, return_type: of_bytes(sig.return_type), ..self.sig() }
     }
 
     /// The one function that is written after the name of the type itself, like `char.from`.
@@ -657,16 +730,61 @@ impl TextOp {
             Self::ParseInt => ("str.parse_int", vec![], opt(Type::Int(IntType::I64))),
             Self::ParseFloat => ("str.parse_float", vec![], opt(Type::Float(FloatType::F64))),
             Self::Bytes => ("str.bytes", vec![], bytes),
+            Self::OfBytes => ("[u8].text", vec![], opt(Type::StrView)),
+            Self::TrimBytes => ("str.trim", vec![], Type::StrView),
+            Self::LinesOfBytes => ("str.lines", vec![], list(Type::StrView)),
+            Self::AsText => ("text_of_bytes", vec![("bytes", bytes)], Type::StrView),
             Self::CharFrom => ("char.from", vec![("n", Type::Int(IntType::U32))], opt(Type::Char)),
             Self::FromUtf8 => ("str.from_utf8", vec![("bytes", bytes)], opt(Type::Str)),
             Self::TakeUtf8 => ("str.from_utf8", vec![("bytes", own_bytes.clone())], Type::Str),
         };
-        let has_self = !matches!(self, Self::CharFrom | Self::FromUtf8 | Self::TakeUtf8);
-        let itself = has_self.then(|| ("self", Type::make_ref(self.changes(), Type::Str)));
+        let has_self = !matches!(self, Self::AsText | Self::CharFrom | Self::FromUtf8 | Self::TakeUtf8);
+        let data = if self == Self::OfBytes { own_bytes.clone() } else { Type::Str };
+        let itself = has_self.then(|| ("self", Type::make_ref(self.changes(), data)));
         let mut sig = FnSig::built_in(name, itself.into_iter().chain(params), return_type);
         // Bytes that aren't text come back.
         sig.error_type = (self == Self::TakeUtf8).then_some(own_bytes);
         sig
+    }
+}
+
+/// The methods of a letter that ask what kind it is. A `char` and a `u8` have them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LetterOp {
+    /// 0 to 9
+    Digit,
+    /// What Unicode calls alphabetic. For a `u8`, a to z and A to Z.
+    Letter,
+    /// The white space that `trim` takes away. For a `u8` only the one of ASCII.
+    Space,
+}
+
+impl LetterOp {
+    pub fn method(name: &str) -> Option<Self> {
+        match name {
+            "is_digit" => Some(Self::Digit),
+            "is_letter" => Some(Self::Letter),
+            "is_space" => Some(Self::Space),
+            _ => None,
+        }
+    }
+
+    /// Whether a value of this type has these methods.
+    pub fn is_for(ty: &Type) -> bool {
+        matches!(ty, Type::Char | Type::Int(IntType::U8))
+    }
+
+    /// What to write for a method of another language, such as `isalpha`.
+    pub fn instead_of(name: &str) -> Option<&'static str> {
+        let short = name.to_lowercase().replace('_', "");
+        let kind = short.strip_prefix("is")?;
+        Some(match kind.strip_prefix("ascii").unwrap_or(kind) {
+            "digit" | "numeric" | "number" => "`is_digit()`",
+            "alpha" | "alphabetic" | "letter" => "`is_letter()`",
+            "whitespace" | "space" | "blank" => "`is_space()`",
+            "alnum" | "alphanumeric" => "`is_letter() || is_digit()`",
+            _ => return None,
+        })
     }
 }
 
@@ -1259,8 +1377,9 @@ pub fn item_expected(value: &Expr, item: &Type) -> Type {
 }
 
 /// The type that `made` should have in `&made`, where the pointer should have the type `expected`:
-/// `[int]` for the `[]` in `count(&[])`. A place such as `&user.name` already has a type.
-pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
+/// `[int]` for the `[]` in `count(&[])`. A place such as `&user.name` already has a type. Behind the `&` of a `&fn(..)`,
+/// there is a function that is a value like any other.
+pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<Cow<'t, Type>> {
     let is_place = match &made.kind {
         ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } => true,
         ExprKind::Unary { op, .. } => *op == UnaryOp::Deref,
@@ -1271,7 +1390,12 @@ pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<&
         ty = inner;
     }
     match ty {
-        Type::Ref { inner, .. } => Some(inner),
+        Type::Ref { inner, .. } => Some(match &**inner {
+            Type::Fn(f) if f.is_closure => {
+                Cow::Owned(Type::Fn(Box::new(FnType { is_closure: false, ..(**f).clone() })))
+            }
+            inner => Cow::Borrowed(inner),
+        }),
         _ => None,
     }
 }
@@ -1326,8 +1450,10 @@ pub struct ConstArm {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArmValue {
-    /// Written so that equal values are the same text, see `literal_value`.
-    Known(String),
+    /// Written so that equal values are the same text, see `literal_value`. The name of the constant comes after it.
+    Known(String, Option<String>),
+    /// The whole numbers or letters that the arm stands for, and how it is written.
+    Numbers(Ends, String),
     /// The full name of a constant of C.
     InC(String),
 }
@@ -1433,6 +1559,8 @@ pub struct TypeRegistry {
     /// Loops, `when` bindings and `else` in generic code where the type of the item doesn't depend on
     /// a type parameter, so they work as they do in ordinary code.
     pub settled_sites: HashSet<Span>,
+    /// Every `try` and `else` in a generic function whose error is a type parameter. In a version, that can be nothing.
+    pub open_errors: HashSet<Span>,
     /// The other ones, where the item always comes as a pointer.
     pub pointer_sites: HashSet<Span>,
     /// The type of every `if`, `when` and `? :` that gives a value, and of every function value that is
@@ -1492,6 +1620,9 @@ const IN_REGISTERS: usize = 16;
 
 /// Whether a function in C gets the address for a larger result like a first argument. On ARM it has a register of its own.
 pub const RESULT_BY_ADDRESS: bool = cfg!(target_arch = "x86_64");
+/// Whether a function of the program gets the address of a value that is too large for registers. On x86-64, C copies the
+/// value onto the stack for each call. On ARM it gives an address by itself, and four `f64` go in registers.
+pub const ARGUMENT_BY_ADDRESS: bool = cfg!(target_arch = "x86_64");
 
 /// How a struct of C goes from the program to the small function that calls C, or back. In which registers it is depends
 /// on the type of each field: two `f32` can be in two of them, and an `f32` with an `i32` is in one.
@@ -2425,6 +2556,7 @@ impl TypeRegistry {
         match ty {
             Type::StrView => {
                 out.insert(Type::StrView);
+                out.insert(byte_list());
             }
             Type::Ref { mutable, inner } => {
                 if can_be_text(*mutable, inner) {
@@ -2518,10 +2650,12 @@ impl TypeRegistry {
         match ty {
             Type::StrView => {
                 out.insert(Type::Str);
+                out.insert(byte_list());
             }
             Type::Ref { mutable, inner } => {
                 if can_be_text(*mutable, inner) {
                     out.insert(Type::Str);
+                    out.insert(byte_list());
                 }
                 out.insert((**inner).clone());
                 self.pointees(inner, out, visited);
@@ -3359,6 +3493,11 @@ impl TypeRegistry {
         self.functions.keys().any(named)
     }
 
+    pub fn are_in_one_file(&self, a: Span, b: Span) -> bool {
+        let file = |at: Span| self.file_starts.partition_point(|start| *start <= at.start);
+        file(a) == file(b)
+    }
+
     /// True if only the module of `owner` can use this field or method of it, and `user` is a function
     /// of another one.
     pub fn is_private(&self, user: &str, owner: &str, member: &str, is_fn: bool) -> bool {
@@ -3706,6 +3845,11 @@ impl TypeRegistry {
     /// Whether the program calls this C function itself, and gets a struct that is too large for registers.
     pub fn gives_in_memory(&self, function: &str) -> bool {
         self.calls_itself(function) && self.is_large_in_c(&self.functions[function].return_type)
+    }
+
+    /// Whether a value of this type is too large for registers. Then a copy of it goes through memory.
+    pub fn is_large(&self, ty: &Type) -> bool {
+        self.estimated_type_size(ty).is_some_and(|size| size > IN_REGISTERS)
     }
 
     /// Whether this is a struct of C that is too large for registers, apart from one with only decimal numbers on ARM.

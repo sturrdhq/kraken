@@ -23,7 +23,7 @@ enum Deep { One(Plan) }";
         (does("written as"), does("read from"))
     };
     let another = " | help: give the field another name";
-    let run = because("Task", "Run", "JSON has nothing for a `fn(i64) -> i64`");
+    let run = because("Task", "Run", "JSON has nothing for a `fn(int) -> int`");
     for (ty, (writing, reading)) in [
         ("Typed", because("Typed", "X", &format!("in JSON, `type` already says which variant it is{another}"))),
         ("Named", because("Named", "X", &format!("in JSON, the values without a name are called `value` already{another}"))),
@@ -45,7 +45,7 @@ fn enums_with_a_mistake() {
     let empty = |name: &str| format!("recursive enum `{name}` has no base case");
     let twice = |what: &str| format!("duplicate {what} | ^");
     // Also without JSON.
-    let no_key = "`Inner` cannot be used as a map key | help: map keys must be an integer, `bool`, `char`, `str`, or `&str`";
+    let no_key = "`Inner` cannot be used as a map key | help: use the text of each `Inner` instead: `[str: int]`, with `f\"{inner}\"` as the key";
     for (types, wanted) in [
         ("enum Shape {}", vec![empty("Shape")]),
         ("enum Inner {}\nstruct Shape { a: Inner? }", vec![empty("Inner")]),

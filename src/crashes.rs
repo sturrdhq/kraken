@@ -310,7 +310,7 @@ fn can_be_seen(inst: &IrInst) -> bool {
         | IrInst::StrSlice { .. }
         | IrInst::ListSlice { .. }
         | IrInst::CloneVal { .. }
-        | IrInst::FloatPred { .. }
+        | IrInst::Is { .. }
         | IrInst::FloatMathUnary { .. }
         | IrInst::FloatMathBinary { .. }
         | IrInst::Clamp { .. }
@@ -595,7 +595,7 @@ impl<'a> Crashes<'a> {
             | IrInst::ListSlice { .. }
             | IrInst::ReadFile { .. }
             | IrInst::CloneVal { .. }
-            | IrInst::FloatPred { .. }
+            | IrInst::Is { .. }
             | IrInst::FloatMathUnary { .. }
             | IrInst::FloatMathBinary { .. }
             | IrInst::IntAbs { .. }

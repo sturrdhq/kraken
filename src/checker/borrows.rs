@@ -709,17 +709,28 @@ impl<'a> FnChecker<'a> {
         id == self.caller_var || self.next_read(id).is_some()
     }
 
+    /// True if nothing uses the variable `id` after `span`, where it is read now, and nothing points into it.
+    pub(super) fn is_last_used_at(&self, id: VarId, span: Span) -> bool {
+        let skip: Vec<Span> = self.skip_spans.iter().copied().chain([span]).collect();
+        self.next_read_after(id, &skip).is_none() && self.find_active_lock(id, &[], true, false).is_none()
+    }
+
     fn uses(&self) -> &Uses<'a> {
         self.uses.get_or_init(|| self.body.map(Uses::of).unwrap_or_default())
     }
 
     /// Where the value that the variable `id` has now is read next.
     fn next_read(&self, id: VarId) -> Option<NextRead> {
+        self.next_read_after(id, &self.skip_spans)
+    }
+
+    /// The same, where the parts in `skip` are over already or on another branch.
+    fn next_read_after(&self, id: VarId, skip: &[Span]) -> Option<NextRead> {
         let var = &self.vars[id];
         let name = var.name.as_str();
         let decl_depth = var.declared_depth;
         let uses = self.uses();
-        let search = Search::new(uses, name, &self.skip_spans);
+        let search = Search::new(uses, name, skip);
 
         // Where the value goes if it can't get to the end of a block. The rest of the loop is left out then.
         let mut jump = None;
@@ -868,7 +879,11 @@ impl<'a> FnChecker<'a> {
             let message =
                 format!("cannot borrow `{label}` more than once in the same call when one borrow is `&mut`");
             let found = Diagnostic::error(message, span).with_code("borrow-conflict");
-            return found.with_primary_label("second borrow here").with_label(elsewhere, "first borrow here");
+            let found = found.with_primary_label("second borrow here").with_label(elsewhere, "first borrow here");
+            return match self.other_from(target, label, &lock.entry) {
+                Some((note, help)) => found.with_note(note).with_help(help),
+                None => found,
+            };
         }
         let (kind, starts) = match lock.entry.mutable {
             true => ("mutably ", "mutable borrow starts here"),
@@ -889,13 +904,17 @@ impl<'a> FnChecker<'a> {
         }
         let call = lock.entry.assumed.filter(|call| *call != Span::default() && *call != span);
         let found = found.with_label(call.unwrap_or_default(), "this call could have kept a `&` to it");
+        let (found, other) = match self.other_from(target, label, &lock.entry) {
+            Some((note, help)) => (found.with_note(note), Some(help)),
+            None => (found, None),
+        };
         let Some((id, next)) = lock.holder.and_then(|holder| self.next_read_through(holder, target)) else {
-            return found;
+            return found.with_some_help(other);
         };
         let is_new = next.span != span && next.span != start;
         let found = if is_new { found.with_label(next.span, STILL_USED) } else { found };
         if next.next_round {
-            return found;
+            return found.with_some_help(other);
         }
         let var = &self.vars[id];
         let value = self.first_values.get(&var.decl_span).filter(|value| value.span == start);
@@ -908,7 +927,28 @@ impl<'a> FnChecker<'a> {
         });
         let copied = copied.map(|item| format!(", or copy the element with `let {} = {item}`", var.name));
         let copied = copied.or_else(|| call.map(|_| format!(", or keep copies in `{}` instead of pointers", var.name)));
-        found.with_help(format!("finish using `{}` before {before}{}", var.name, copied.unwrap_or_default()))
+        let or = copied.or(other.map(|other| format!(", or {other}"))).unwrap_or_default();
+        found.with_help(format!("finish using `{}` before {before}{or}", var.name))
+    }
+
+    /// The function that gave the borrow `entry` could say that it comes from somewhere else than `label`, a place in `target`.
+    /// This is a note and a help about that. In `read(&mut out, line).trim()`, it is `read`, although the borrow is one of
+    /// the whole expression.
+    fn other_from(&self, target: VarId, label: &str, entry: &BorrowEntry) -> Option<(String, String)> {
+        let is_inside = |call: &Span| entry.span.start <= call.start && call.end <= entry.span.end;
+        let mut calls: Vec<_> = self.choices.iter().filter(|(call, _)| is_inside(call)).collect();
+        // The largest one first.
+        calls.sort_by_key(|(call, _)| (call.start, std::cmp::Reverse(call.end)));
+        calls.into_iter().find_map(|(_, Choices { name, ty, from })| {
+            let hits = |borrows: &[BorrowEntry]| borrows.iter().any(|b| b.hits(target, &entry.fields));
+            let (into, apart): (Vec<_>, Vec<_>) = from.iter().partition(|(_, borrows)| hits(borrows));
+            if into.is_empty() || apart.is_empty() {
+                return None;
+            }
+            let from = apart.iter().map(|(name, _)| &name[..]).collect::<Vec<_>>().join(", ");
+            let note = format!("without a `from`, the result of `{name}` can point into `{label}`");
+            Some((note, format!("write `-> {ty} from {from}` if the result of `{name}` only comes from there")))
+        })
     }
 
     pub(super) fn check_not_locked(&mut self, target: VarId, need_mut: bool, action: &str, span: Span) -> bool {
@@ -1668,9 +1708,11 @@ impl<'a> FnChecker<'a> {
         }
 
         // Rejects self-referential stores too (`r.a = &r.b`, `xs.push(&xs[0])`, `m[k] = &m`).
+        // After a shorter-lived borrow, the target keeps the depth it may have, so that the error above is the only one.
+        let depth = val.value_depth.min(min_write_depth);
         for t in &targets {
             let holders = std::slice::from_ref(kept);
-            self.store_borrows_in(t, holders, val.value_depth, &val.borrowed_vars, true, span);
+            self.store_borrows_in(t, holders, depth, &val.borrowed_vars, true, span);
         }
         if min_write_depth == 0 {
             self.keep_borrows_for_caller(&val.borrowed_vars);

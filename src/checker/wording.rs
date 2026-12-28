@@ -2,12 +2,15 @@
 //! name that doesn't exist.
 
 use super::json::{self, Way, is_json};
+use super::lending::pointed_at;
+use super::stmts::is_assignable;
+use super::written::{Edits, copied, copied_from_behind, copy_without_sign, in_front, is_new, is_place, name_of, with_sign};
 use super::*;
 use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
 use crate::docs;
 use crate::names::{IN_MODULE, c_name, module_of};
-use crate::types::{IntType, SigPlaces, TraitDef, built_in_members};
+use crate::types::{IntType, LetterOp, SigPlaces, TraitDef, built_in_members};
 
 /// A name that can be used, and where it is declared. Something built in has no place.
 pub(super) type Known<'n> = (&'n str, Span);
@@ -94,7 +97,61 @@ pub(super) fn how_to_fit(a: &Type, b: &Type) -> Option<&'static str> {
             _ => Some("read the value behind the pointer with `*`"),
         };
     }
-    (a.is_numeric() && b.is_numeric() && a != b).then_some("convert one side explicitly with `as`")
+    let is_letter = |a: &Type, b: &Type| *a == Type::Char && b.is_int();
+    let is_number = a.is_numeric() && b.is_numeric() && a != b;
+    (is_number || is_letter(a, b) || is_letter(b, a)).then_some("convert one side explicitly with `as`")
+}
+
+/// The help for `a == b` or `a < b` with the types `a_ty` and `b_ty`, which aren't the same.
+pub(super) fn how_to_compare(a_ty: &Type, a: &Expr, b_ty: &Type, b: &Expr) -> Option<String> {
+    let letter = one_letter(a_ty, b).or_else(|| one_letter(b_ty, a));
+    let text = || text_as_bytes(a_ty, b_ty, b).or_else(|| text_as_bytes(b_ty, a_ty, a));
+    let whole = || all_items(a_ty, a, b_ty).or_else(|| all_items(b_ty, b, a_ty));
+    letter.or_else(text).or_else(whole).or_else(|| how_to_fit(a_ty, b_ty).map(str::to_string))
+}
+
+/// The help for a text where its bytes are needed.
+fn text_as_bytes(needed: &Type, actual: &Type, value: &Expr) -> Option<String> {
+    let is_list = matches!(needed, Type::List(_)) && is_bytes(needed);
+    let is_needed = (is_list || *needed == bytes_view()) && actual.behind_pointers().is_text();
+    let text = value.behind_ref().unwrap_or(value).text_before_dot().filter(|_| is_needed)?;
+    Some(match is_list {
+        true => format!("a list with a copy of its bytes is `{text}.bytes().copy()`"),
+        false => format!("the bytes of a text are `{text}.bytes()`"),
+    })
+}
+
+/// The help for a comparison of a list or an array with a part of one, such as `list == other[1..3]`.
+fn all_items(ty: &Type, value: &Expr, other: &Type) -> Option<String> {
+    let (Type::List(item) | Type::Array(item, _)) = ty.behind_pointers() else { return None };
+    let part = Type::make_ref(false, Type::List(item.clone()));
+    let is_quoted = part == bytes_view() && *other == Type::StrView;
+    let text = value.text_before_dot().filter(|_| *ty != part && (*other == part || is_quoted))?;
+    Some(format!("compare all its items: `{text}[..]`"))
+}
+
+/// The help for `'a'` where a text or bytes are needed.
+pub(super) fn one_letter_text(needed: &Type, value: &Expr) -> Option<String> {
+    let ExprKind::Literal(Literal::Char(letter)) = &value.kind else { return None };
+    (*needed == Type::StrView || *needed == bytes_view()).then(|| format!("in double quotes it is a text: `{:?}`", letter.to_string()))
+}
+
+/// The help for `"a"` where a letter is needed.
+pub(super) fn one_letter(needed: &Type, value: &Expr) -> Option<String> {
+    let ExprKind::Literal(Literal::Str(text)) = &value.kind else {
+        return None;
+    };
+    let mut letters = text.chars();
+    let (letter, None) = (letters.next()?, letters.next()) else {
+        return None;
+    };
+    let fits = *needed == Type::Char || (*needed == Type::Int(IntType::U8) && letter.is_ascii());
+    fits.then(|| format!("a single letter is written `{letter:?}`"))
+}
+
+/// For a letter such as `'é'` where a `u8` is needed.
+pub(super) fn letter_too_large(c: char) -> String {
+    format!("`{c:?}` has {} bytes, so it doesn't fit in a `u8`", c.len_utf8())
 }
 
 pub(super) fn takes_self(name: &str, span: Span) -> Diagnostic {
@@ -122,6 +179,8 @@ pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> 
         Type::Optional(_) => &[On::Optional],
         Type::Float(_) => &[On::Float],
         Type::Int(it) if it.is_signed() => &[On::SignedInt, On::Int],
+        Type::Int(IntType::U8) => &[On::UnsignedInt, On::Int, On::Letter],
+        Type::Char => &[On::Letter],
         Type::Int(_) => &[On::UnsignedInt, On::Int],
         _ => &[],
     };
@@ -130,8 +189,12 @@ pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> 
 }
 
 /// True if the language gives the built-in type `owner` something with this name: a constant such as `int.max`, a
-/// function such as `char.from`, or a method.
+/// function such as `char.from`, or a method. The methods of `LetterOp` don't count, because one of the program is used
+/// instead of them.
 pub(super) fn is_built_in_member(owner: &str, name: &str) -> bool {
+    if LetterOp::method(name).is_some() {
+        return false;
+    }
     let ty = built_in_type(owner);
     built_in_members(owner).iter().any(|member| member == name)
         || ty.is_some_and(|ty| built_in_methods(&ty).any(|method| method == name))
@@ -259,6 +322,11 @@ impl<'a> FnChecker<'a> {
         let mut own = owner.map(|owner| self.known_methods(owner, true)).unwrap_or_default();
         if let Some(owner) = TypeRegistry::owner_name(ty) {
             own.extend(self.functions_by_traits(owner, true, method.span));
+        }
+        if let Some(better) = LetterOp::instead_of(name).filter(|_| own.is_empty()) {
+            let is_one = LetterOp::is_for(ty.behind_pointers());
+            let help = if is_one { format!("write {better}") } else { format!("only a `char` and a `u8` have {better}") };
+            return found.with_help(help);
         }
         let built_in = built_in_methods(ty).map(|name| (name, Span::default()));
         let found = or_similar(found, name, built_in.chain(own), "defined here");
@@ -619,7 +687,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The name of the function that `expr` calls, and where its signature is.
-    fn call_in<'e>(&self, expr: &'e Expr) -> (Option<&'e str>, SigPlaces) {
+    fn call_in<'e>(&self, expr: &'e Expr) -> (Option<(&'e str, Span)>, SigPlaces) {
         let mut call = expr;
         while let ExprKind::Try(inner)
         | ExprKind::ElseValue { expr: inner, .. }
@@ -633,8 +701,8 @@ impl<'a> FnChecker<'a> {
             called = inner;
         }
         let name = match &called.kind {
-            ExprKind::Ident(name) => Some(name.as_str()),
-            ExprKind::Field { field, .. } => Some(field.name.as_str()),
+            ExprKind::Ident(name) => Some((name.as_str(), called.span)),
+            ExprKind::Field { field, .. } => Some((field.name.as_str(), field.span)),
             _ => None,
         };
         (name, self.callees.get(&call.span).copied().unwrap_or_default())
@@ -644,23 +712,39 @@ impl<'a> FnChecker<'a> {
     pub(super) fn gives_nothing(&self, expr: &Expr) -> Diagnostic {
         let (name, places) = self.call_in(expr);
         let message = match name {
-            Some(name) => format!("`{name}` does not return a value"),
+            Some((name, _)) => format!("`{name}` does not return a value"),
             None => "this expression does not produce a value".to_string(),
         };
-        Diagnostic::error(message, expr.span).with_code("no-value").with_label(places.name, "returns nothing")
+        let found = Diagnostic::error(message, expr.span).with_code("no-value");
+        match name.and_then(|(name, at)| Some((name, self.gives_nothing_because.get(&at)?))) {
+            Some((name, at)) => found.with_label(*at, format!("gives nothing, so `{name}` gives nothing either")),
+            None => found.with_label(places.name, "returns nothing"),
+        }
+    }
+
+    /// Adds to `found` why the call in `expr` can't fail, if that is because of the function that it gets.
+    pub(super) fn why_no_error(&self, expr: &Expr, found: Diagnostic) -> Diagnostic {
+        let (name, _) = self.call_in(expr);
+        match name.and_then(|(name, at)| Some((name, self.cannot_fail_because.get(&at)?))) {
+            Some((name, at)) => found.with_label(*at, format!("can't fail, so `{name}` can't fail either")),
+            None => found,
+        }
     }
 
     /// The error for leaving out what happens if `expr` fails.
     pub(super) fn unhandled_error(&self, ty: &Type, err: &Type, expr: &Expr) -> Diagnostic {
         let (name, places) = self.call_in(expr);
         let message = match (name, &expr.kind) {
-            (Some(name), ExprKind::Call { .. }) => format!("unhandled error from `{name}`"),
+            (Some((name, _)), ExprKind::Call { .. }) => format!("unhandled error from `{name}`"),
             _ => format!("unhandled error on `{ty}`"),
         };
-        let handle = "handle the error with `else err { ... }`";
+        // `save() else _ {}` only works if nobody needs a value.
+        let gives_nothing = matches!(ty, Type::Fallible { ok, .. } if **ok == Type::Void);
+        let ignore = if gives_nothing { ", or write `else _ {}` if it doesn't matter" } else { "" };
+        let handle = format!("handle the error with `else err {{ ... }}`{ignore}");
         let help = match &self.error_type {
             Some(own) if own == err => {
-                "use `try ...` to pass the error to the caller, or `else err { ... }` to handle it here".to_string()
+                format!("use `try ...` to pass the error to the caller, or `else err {{ ... }}` to handle it here{ignore}")
             }
             _ if takes_bytes(expr) => format!("{handle}, or borrow the list with `&` to get a `str?`"),
             None if self.fn_name != "main" && !self.is_test() && !self.in_closure() => {
@@ -679,6 +763,79 @@ impl<'a> FnChecker<'a> {
         found
             .with_label(places.error, format!("can fail with `{err}`"))
             .with_primary_label("error is not handled here")
+    }
+
+    /// The error for a `*` in front of something that isn't a pointer.
+    pub(super) fn needs_pointer(&self, expected: Option<&Type>, ty: &Type, inner: &Expr, span: Span) -> Diagnostic {
+        let name = inner.text_before_dot().map(|text| format!("`{text}`"));
+        let on = name.as_ref().map_or(String::new(), |name| format!(" on {name}"));
+        let found = Diagnostic::error(format!("cannot use `*`{on}, because it isn't a pointer"), span).with_code("operand-type");
+        // In generic code, it can be a pointer with other types. And `x = 1` doesn't change what somebody else has.
+        let here = self.remaining_scopes.last().and_then(|scope| scope.remaining.first()).map(|stmt| &stmt.kind);
+        let is_target = matches!(here, Some(StmtKind::Assign { target, .. })
+            if target.span.start <= span.start && span.end <= target.span.end);
+        if !self.env.is_empty() || is_target || span.is_hidden() {
+            return found.with_note(format!("the type here is `{ty}`"));
+        }
+        let name = name.unwrap_or_else(|| "this".to_string());
+        let is_pointer_to_it = |wanted: &Type| pointed_at(wanted).is_some_and(|(mutable, inner)| !mutable && is_assignable(self.registry, inner, ty));
+        if let Some(expected) = expected.filter(|expected| is_pointer_to_it(expected)) {
+            let help = format!("{name} is the `{ty}` itself, and a `{expected}` points at it, so write a `&` and not a `*`");
+            // A value that is made here stays only for the time of a call.
+            let is_in_call = !matches!(here, Some(StmtKind::Let { value, .. }) if value.span == span);
+            let is_kept = (is_place(inner) || is_in_call) && !matches!(here, Some(StmtKind::Return(_)));
+            return Diagnostic { change: if is_kept { with_sign(span, inner, "&") } else { Vec::new() }, ..found.with_help(help) };
+        }
+        let is_let = matches!(here, Some(StmtKind::Let { value, .. }) if value.span == span);
+        let is_kept = is_let || expected == Some(ty);
+        let is_printed = matches!(here, Some(StmtKind::Expr { expr, .. }) if matches!(&expr.kind, ExprKind::Call { callee, args }
+            if matches!(&callee.kind, ExprKind::Ident(name) if name == "print") && args.iter().any(|arg| arg.value.span == span)));
+        // Brackets are only needed in front of a `.`, and that reads the value.
+        let is_read = !is_kept && (is_printed || inner.span.end < span.end);
+        let help = format!("{name} is the `{ty}` itself, so leave out the `*`");
+        if self.registry.is_auto_copy(ty) || is_read || is_new(inner) || self.is_last_use(inner) {
+            return Diagnostic { change: with_sign(span, inner, ""), ..found.with_help(help) };
+        }
+        match is_kept && is_place(inner) && self.registry.can_explicit_copy(ty) {
+            true => Diagnostic { change: copy_without_sign(span, inner), ..found.with_help(format!("{help}, and give a copy of it")) },
+            false => found.with_help(help),
+        }
+    }
+
+    /// True for a variable of this function that nothing else uses, neither after this nor through a pointer, so that its value
+    /// can be given away here.
+    pub(super) fn is_last_use(&self, value: &Expr) -> bool {
+        let ExprKind::Ident(name) = &value.kind else { return false };
+        let Some(id) = self.lookup_var(name).filter(|_| !self.in_closure()) else { return false };
+        let is_pointer = matches!(self.vars[id].ty, Type::Ref { .. } | Type::StrView);
+        !is_pointer && self.is_last_used_at(id, value.span)
+    }
+
+    /// What to do with a `&x` or `&mut x` where an `x` of the type `expected` itself is needed.
+    fn without_reference(&self, expected: &Type, value: &Expr, inner: &Expr, wanted: Wanted) -> (String, Edits) {
+        let sign = if value.behind_ref().is_some() { "&" } else { "&mut" };
+        let leave_out = format!("the `{expected}` itself is needed here, and not a pointer to it, so leave out the `{sign}`");
+        // In generic code, other versions have other types.
+        let is_same = self.env.is_empty();
+        let is_pointer = matches!(expected, Type::Ref { mutable: false, .. } | Type::StrView);
+        if is_new(inner) || is_pointer || (is_same && self.is_last_use(inner)) {
+            return (leave_out, with_sign(value.span, inner, ""));
+        }
+        if sign == "&mut" && is_place(inner) && self.can_be_meant(inner, wanted) {
+            return (self.copy_or_original(expected, inner, wanted), Vec::new());
+        }
+        if is_same && self.registry.is_auto_copy(expected) {
+            return (leave_out, with_sign(value.span, inner, ""));
+        }
+        if !self.registry.can_explicit_copy(expected) {
+            return (format!("`{expected}` can't be copied, so give it away without the `{sign}`, or take a `&{expected}` here"), Vec::new());
+        }
+        if !is_place(inner) {
+            return (leave_out, Vec::new());
+        }
+        let name = name_of(inner);
+        let help = format!("the `{expected}` itself is needed here, and not a pointer to {name}, so give a copy");
+        (help, copy_without_sign(value.span, inner))
     }
 
     /// The error for a value of the type `actual` where an `expected` has to be.
@@ -716,11 +873,38 @@ impl<'a> FnChecker<'a> {
         if matches!((expected, &actual.ty), (Type::Fn(a), Type::Fn(b)) if a.types().eq(b.types())) {
             return found.with_note("this function can borrow or store more than the expected function type allows");
         }
-        if behind.is_some() && matches!(expected, Type::StrView | Type::Ref { mutable: false, .. }) {
-            return found.with_help("leave out the `&`");
+        let value = value.filter(|value| !value.span.is_hidden());
+        let with = |found: Diagnostic, (help, change): (String, Edits)| Diagnostic { help: Some(help), change, ..found };
+        if let (Some(inner), Some(value), true) = (behind, value, matches!(expected, Type::StrView | Type::Ref { mutable: false, .. })) {
+            return with(found, ("leave out the `&`".to_string(), with_sign(value.span, inner, "")));
         }
-        let help = self.conversion(expected, actual, value, wanted);
-        found.with_some_help(help)
+        if let (Some(value), Type::Ref { inner: behind, mutable }) = (value, &actual.ty)
+            && **behind == *expected
+        {
+            if let ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, expr: inner } = &value.kind {
+                return with(found, self.without_reference(expected, value, inner, wanted));
+            }
+            let name = value.text_before_dot().map_or("this".to_string(), |text| format!("`{text}`"));
+            if self.registry.is_auto_copy(expected) && self.env.is_empty() {
+                return with(found, (format!("{name} is a pointer, and a `*` gives the value behind it"), in_front(value, "*")));
+            }
+            if self.registry.can_explicit_copy(expected) {
+                return with(found, match mutable {
+                    true => {
+                        let help = format!("{name} can be changed here, but isn't yours to give away, so give a copy of it");
+                        (help, copied_from_behind(value))
+                    }
+                    false => (format!("{name} is only borrowed here, so give a copy of it"), copied(value)),
+                });
+            }
+        }
+        if let Some(help) = self.conversion(expected, actual, value, wanted) {
+            return found.with_help(help);
+        }
+        match self.needs_reference(expected, actual, value, wanted) {
+            Some(fit) => with(found, fit),
+            None => found,
+        }
     }
 
     /// The help where a task stands in the place of what it gives. `after` comes behind it if it can fail, and a `try` in
@@ -814,8 +998,18 @@ impl<'a> FnChecker<'a> {
         if let Some(help) = self.c_conversion(expected, &actual.ty) {
             return Some(help);
         }
-        if expected.is_numeric() && actual.ty.is_numeric() {
+        let is_letter = match (expected, &actual.ty) {
+            (Type::Int(_), Type::Char) | (Type::Char, Type::Int(IntType::U8)) => true,
+            _ => expected.is_numeric() && actual.ty.is_numeric(),
+        };
+        if is_letter {
             return Some(format!("convert explicitly with `as {expected}`"));
+        }
+        if let Some(help) = value.and_then(|value| one_letter(expected, value).or_else(|| one_letter_text(expected, value))) {
+            return Some(help);
+        }
+        if let Some(help) = value.and_then(|value| text_as_bytes(expected, &actual.ty, value)) {
+            return Some(help);
         }
         if let Some(help) = self.type_since_change(expected, &actual.ty, value) {
             return Some(help);
@@ -824,15 +1018,6 @@ impl<'a> FnChecker<'a> {
             let help = "say the type where the text is read, and it becomes that: `let value: ";
             return Some(format!("{help}{expected} = json.parse(text) ...`"));
         }
-        if matches!(wanted, Wanted::Return(_)) {
-            // A pointer to a local variable can't be returned.
-            return None;
-        }
-        if *expected == Type::make_ref(false, actual.ty.clone()) {
-            return Some("borrow it with `&`".to_string());
-        }
-        let can_change = actual.place.as_ref().is_some_and(|place| place.mutable);
-        (can_change && *expected == Type::make_ref(true, actual.ty.clone()))
-            .then(|| "borrow it mutably with `&mut`".to_string())
+        None
     }
 }

@@ -104,6 +104,7 @@ USUAL = {
     "closefuzz": (RESULTS, 1, 0.5),
     "takefuzz2": (SOME, 40, 0.2),
     "movefuzz": (SOME, 1, 0.8),
+    "copyfuzz": (SOME, 1, 0.8),
     "iterfuzz": (SOME, 40, 0.15),
     "eqfuzz": (SOME, 12, 0.8),
     "mixfuzz": (SOME, 80, 0.03),
@@ -133,6 +134,7 @@ USUAL = {
     "viewfuzz": (SOME, 40, 0),
     "jumpfuzz": (SOME, 60, 0.3),
     "letfuzz": (SOME, 60, 0.3),
+    "elsefuzz": (SOME, 60, 0.3),
     "shiftfuzz": (SOME, 480, 0.3),
     "traitfuzz": (SOME, 440, 0.2),
     "limitfuzz": (SOME, 1, 1),
@@ -674,6 +676,11 @@ def main():
             check_tried,
         ),
         (
+            "copyfuzz",
+            [py, os.path.join(FUZZ_DIR, "copyfuzz.py"), kraken, os.path.join(tmp, "copy"), str(seed), str(cnt(100, 15))],
+            check_tried,
+        ),
+        (
             "iterfuzz",
             [py, os.path.join(FUZZ_DIR, "iterfuzz.py"), kraken, os.path.join(tmp, "iter"), str(seed), str(cnt(12, 3))],
             check_tried,
@@ -797,6 +804,11 @@ def main():
         (
             "letfuzz",
             [py, os.path.join(FUZZ_DIR, "letfuzz.py"), kraken, os.path.join(tmp, "let"), str(seed), str(cnt(12, 2))],
+            check_lets,
+        ),
+        (
+            "elsefuzz",
+            [py, os.path.join(FUZZ_DIR, "elsefuzz.py"), kraken, os.path.join(tmp, "else"), str(seed), str(cnt(12, 2))],
             check_lets,
         ),
         (
@@ -978,7 +990,8 @@ def main():
                     print(" ", p)
             sys.exit(1)
 
-        print(f"\nAll {len(suite) + len(two_stage)} fuzzers passed.")
+        without = "" if args.proof else ", without the comparison with the Lean proof (--proof)"
+        print(f"\nAll {len(suite) + len(two_stage)} fuzzers passed{without}.")
     finally:
         if not args.keep_temp and not failed:
             shutil.rmtree(tmp, ignore_errors=True)

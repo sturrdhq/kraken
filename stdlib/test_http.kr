@@ -184,6 +184,26 @@ fn find_file(address: &str) {
     }
 }
 
+struct Question { text: str, count: int }
+
+/// Returns the request with this body.
+fn with_body(body: &[u8]) -> Request? {
+    let mut reader = RequestReader.new(Limits.standard())
+    reader.input = to_bytes(f"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {body.len()}\r\n\r\n")
+    reader.input.extend(body)
+    return reader.read() else _ { return none }
+}
+
+/// Reads a body as JSON.
+fn try_json(body: &[u8]) {
+    let request = with_body(body) else { return }
+    let question: Question = request.json() else err {
+        print(err)
+        return
+    }
+    print(question)
+}
+
 fn main() {
     print("- a server")
     serve()
@@ -412,6 +432,21 @@ fn main() {
         parse_query(&repeated("a&", 1000)).is_some(),
         parse_query(&repeated("a&", 1001)).is_some(),
     )
+
+    print("- JSON")
+    try_json("{\"text\": \"hi\", \"count\": 3}".bytes())
+    try_json("{\"text\": \"hi\"}".bytes())
+    try_json("{\"text\": \"hi\", \"count\": 3} x".bytes())
+    try_json("".bytes())
+    // Bytes that aren't UTF-8: in a text, after an `ä` in the next line, and half a character at the end.
+    try_json(&[34, 255, 34])
+    try_json(&[91, 10, 34, 195, 164, 195, 34])
+    try_json(&[34, 226, 130])
+    if let request = with_body("[1, 2]".bytes()) {
+        let list: [int] = request.json() else { return }
+        let any = request.json() else { return }
+        print(list, any)
+    }
 
     print("- the most exact route")
     let mut router = Router[int].new()
@@ -732,6 +767,15 @@ fn main() {
 //> %zz=1 -> none
 //> a=%00 -> none
 //> true false
+//> - JSON
+//> Question(text: "hi", count: 3)
+//> line 1, column 1: `count` is missing
+//> line 1, column 28: expected nothing after the value
+//> line 1, column 1: expected a value, but the text ended
+//> line 1, column 2: this isn't valid UTF-8
+//> line 2, column 3: this isn't valid UTF-8
+//> line 1, column 2: this isn't valid UTF-8
+//> [1, 2] Array([Int(1), Int(2)])
 //> - the most exact route
 //> / -> 1
 //>    rest = []

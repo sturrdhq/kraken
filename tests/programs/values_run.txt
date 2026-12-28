@@ -1221,3 +1221,56 @@ fn main() {
 }
 //> [1, 2] U(a: 1, b: ["x", none]) U(a: 1, b: ["x", none]) <fn> B('c') {"a": A}
 //> A U(a: 1, b: ["x", none]) ["x"] U(a: 1, b: ["x", none])
+
+=== a_store_that_the_signature_allows_and_the_target_cannot_hold
+// `put` may store borrows from `t`, but `xs` only holds a `&u64`, and the `&u64` of a `Thing` points to `a`, which lives as
+// long as `w`. Before, this was refused with "cannot borrow a temporary value".
+struct Thing { n: &u64, k: int }
+
+struct Whole { xs: [&u64], t: &Thing }
+
+fn pick(w: &mut Whole) -> &mut [&u64] { return &mut w.xs }
+
+fn put(xs: &mut [&u64] from t, t: &Thing) { xs.push(t.n) }
+
+fn main() {
+    let a: u64 = 5
+    let first = Thing(n: &a, k: 1)
+    let mut w = Whole(xs: [], t: &first)
+    if a > 1 {
+        let thing = Thing(n: &a, k: 2)
+        put(pick(&mut w), &thing)
+    }
+    let d = &w
+    print(*d.xs[0], d.t.k)
+}
+//> 5 1
+
+=== the_same_in_a_loop
+struct Thing { n: &u64, k: int }
+
+struct Whole { xs: [&u64], t: &Thing }
+
+fn pick(w: &mut Whole) -> &mut [&u64] { return &mut w.xs }
+
+fn put(xs: &mut [&u64] from t, t: &Thing) { xs.push(t.n) }
+
+fn main() {
+    let a: u64 = 5
+    let first = Thing(n: &a, k: 1)
+    let mut w = Whole(xs: [], t: &first)
+    for i in 0..3 {
+        let thing = Thing(n: &a, k: i)
+        put(pick(&mut w), &thing)
+        let d = &w
+        print(d.xs.len())
+    }
+    let all = &w
+    for x in &all.xs { print(*x) }
+}
+//> 1
+//> 2
+//> 3
+//> 5
+//> 5
+//> 5

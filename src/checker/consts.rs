@@ -6,8 +6,8 @@ use crate::span::{Diagnostic, Span};
 use crate::types::{ConstDef, ConstVal, FloatType, IntType, Type, is_const_type};
 
 use super::decls::{ProgramChecker, check_array_size_limits};
-use super::wording::{count, how_to_fit, in_module_of, or_similar};
-use super::{is_builtin_function, is_builtin_type};
+use super::wording::{count, how_to_compare, how_to_fit, in_module_of, letter_too_large, or_similar};
+use super::{is_builtin_function, is_builtin_type, takes_other_type};
 
 /// The constants of the program.
 #[derive(Default)]
@@ -561,6 +561,13 @@ impl<'p> ProgramChecker<'p> {
                 }
                 Some((Type::Float(ft), ConstVal::Float(ft.of_literal(*value, *single, neg), ft)))
             }
+            Literal::Char(c) if expected == Some(&Type::Int(IntType::U8)) => {
+                if !c.is_ascii() {
+                    self.error(letter_too_large(*c), span);
+                    return None;
+                }
+                Some((Type::Int(IntType::U8), ConstVal::Int(*c as u128, false, IntType::U8)))
+            }
             Literal::Char(c) => Some((Type::Char, ConstVal::Char(*c))),
             Literal::Bool(b) => Some((Type::Bool, ConstVal::Bool(*b))),
             Literal::Str(s) => Some((Type::StrView, ConstVal::StrView(s.clone()))),
@@ -672,8 +679,8 @@ impl<'p> ProgramChecker<'p> {
         };
 
         let ((lty, lval), (rty, rval)) = if left_expected.is_none()
-            && is_untyped_numeric(left)
-            && !is_untyped_numeric(right)
+            && takes_other_type(left)
+            && !takes_other_type(right)
         {
             let (rty, rval) = self.eval_const_expr(right, None)?;
             let l_exp = rty.is_numeric().then_some(&rty);
@@ -732,7 +739,7 @@ impl<'p> ProgramChecker<'p> {
             BinaryOp::Eq | BinaryOp::NotEq => {
                 if lty != rty {
                     let message = format!("cannot compare `{lty}` and `{rty}` with `{}`", op.as_str());
-                    self.report(Diagnostic::error(message, span).with_some_help(how_to_fit(&lty, &rty)));
+                    self.report(Diagnostic::error(message, span).with_some_help(how_to_compare(&lty, left, &rty, right)));
                     return None;
                 }
                 let eq = const_val_eq(&lval, &rval);
@@ -893,17 +900,6 @@ fn count_bits(amount: u128, is_negative: bool) -> String {
 fn does_not_fit(calculation: &str, it: IntType, span: Span) -> Diagnostic {
     let message = format!("integer overflow in a constant: `{calculation}` does not fit in `{}`", it.as_str());
     Diagnostic::error(message, span).with_code("constant-overflow")
-}
-
-fn is_untyped_numeric(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Literal(Literal::Int { suffix: None, .. } | Literal::Float { suffix: None, .. }) => true,
-        ExprKind::Unary { op: UnaryOp::Neg, expr: inner } => matches!(
-            inner.kind,
-            ExprKind::Literal(Literal::Int { suffix: None, .. } | Literal::Float { suffix: None, .. })
-        ),
-        _ => false,
-    }
 }
 
 fn bit_mask(bits: u32) -> u128 {

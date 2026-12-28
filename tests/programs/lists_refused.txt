@@ -19,7 +19,7 @@ fn main() { make().reverse() }
 === insert_wrong_type
 fn main() { let mut xs = [1]
 xs.insert(0, "a") }
-//> type mismatch: expected `i64`, found `&str`
+//> type mismatch: expected `int`, found `&str`
 
 === insert_position_type
 fn main() { let mut xs = [1]
@@ -44,13 +44,13 @@ xs.append(list: [2]) }
 === append_wrong_items
 fn main() { let mut xs = [1]
 xs.append(["a"]) }
-//> type mismatch: expected `i64`, found `&str`
+//> type mismatch: expected `int`, found `&str`
 
 === append_an_array
 fn main() { let mut xs = [1]
 let a: [int; 2] = [1, 2]
 xs.append(a) }
-//> type mismatch: expected `[i64]`, found `[i64; 2]`
+//> type mismatch: expected `[int]`, found `[int; 2]`
 
 === append_itself
 fn main() { let mut xs = [str("a")]
@@ -194,7 +194,7 @@ print(gone) }
 fn main() { let mut xs = [1; 3]
 xs.remove_range(0, 1)
 print(xs) }
-//> `[i64; 3]` has no method `remove_range`
+//> `[int; 3]` has no method `remove_range`
 
 === reverse_while_an_item_is_borrowed
 fn main() { let mut xs = [str("a")]
@@ -278,12 +278,12 @@ fn main() {}
 === array_has_no_insert
 fn main() { let mut a: [int; 2] = [1, 2]
 a.insert(0, 1) }
-//> `[i64; 2]` has no method `insert`
+//> `[int; 2]` has no method `insert`
 
 === array_has_no_reverse
 fn main() { let mut a: [int; 2] = [1, 2]
 a.reverse() }
-//> `[i64; 2]` has no method `reverse`
+//> `[int; 2]` has no method `reverse`
 
 === loop_items_cant_be_kept_twice
 struct N { v: int }
@@ -332,12 +332,12 @@ print(keep.len()) }
 === replace_wants_a_pointer
 fn main() { let mut n = 1
 replace(n, 2) }
-//> first argument to `replace` must be a `&mut` borrow, found `i64`
+//> first argument to `replace` must be a `&mut` borrow, found `int`
 
 === replace_wants_a_mutable_pointer
 fn main() { let mut n = 1
 replace(&n, 2) }
-//> first argument to `replace` must be a `&mut` borrow, found `&i64`
+//> first argument to `replace` must be a `&mut` borrow, found `&int`
 
 === replace_immutable
 fn main() { let n = 1
@@ -347,7 +347,7 @@ replace(&mut n, 2) }
 === replace_wrong_type
 fn main() { let mut n = 1
 replace(&mut n, "a") }
-//> type mismatch: expected `i64`, found `&str`
+//> type mismatch: expected `int`, found `&str`
 
 === replace_one_argument
 fn main() { let mut n = 1
@@ -487,7 +487,7 @@ fn twin[T](x: T) -> T { return x.copy() }
 fn main() { let mut n = 1
 let a = twin(&mut n)
 *a = 2 }
-//> cannot copy exclusive borrow `&mut i64`
+//> cannot copy exclusive borrow `&mut int`
 
 === copy_keeps_the_lock
 fn twin[T](x: T) -> T { return x.copy() }
@@ -511,7 +511,7 @@ print(k) }
 fn main() { let m = ["a": 1]
 let mut at = 0
 print(m.next_key(&mut at).is_none()) }
-//> type mismatch: expected `&mut usize`, found `&mut i64`
+//> type mismatch: expected `&mut usize`, found `&mut int`
 
 === next_key_wants_a_pointer
 fn main() { let m = ["a": 1]

@@ -32,6 +32,7 @@ const CRASH_TEST: &str = include_str!("../../scripts/runtime/crash_test.c");
 const CRASH_ONE_TEST: &str = include_str!("../../scripts/runtime/crash_one_test.c");
 const CALLS_TEST: &str = include_str!("../../scripts/runtime/calls_test.c");
 const JOIN_TEST: &str = include_str!("../../scripts/runtime/join_test.c");
+const CRYPTO_TEST: &str = include_str!("../../scripts/runtime/crypto_test.c");
 const NET_TEST: &str = include_str!("../../scripts/runtime/net_test.c");
 const SQLITE_TEST: &str = include_str!("../../scripts/runtime/sqlite_test.c");
 const COMPRESS_TEST: &str = include_str!("../../scripts/runtime/compress_test.c");
@@ -44,6 +45,7 @@ const TEST_CERTS: &str = include_str!("../../scripts/runtime/test_certs.h");
 const STD_PARTS: &[&str] = &[
     KRAKEN_TEXT_H,
     KRAKEN_BYTES_H,
+    KRAKEN_CRYPTO_H,
     KRAKEN_SYS_H,
     KRAKEN_FS_H,
     KRAKEN_OS_H,
@@ -881,6 +883,9 @@ fn text_and_bytes_give_the_right_answers() {
                     s.spawn(move || println!("{}", run(bin, &["locale"])));
                     s.spawn(move || run(bin, &["room"]));
                     s.spawn(move || run(bin, &["utf8"]));
+                    s.spawn(move || run(bin, &["next"]));
+                    s.spawn(move || run(bin, &["html"]));
+                    s.spawn(move || run(bin, &["add"]));
                     s.spawn(move || run(bin, &["threads"]));
                 });
             });
@@ -892,6 +897,19 @@ fn text_and_bytes_give_the_right_answers() {
             )),
             None => eprintln!("left out ThreadSanitizer, because this is an emulator"),
         });
+    });
+}
+
+/// `crypto_test.c` has the right answers. `KR_CRYPTO_PLAIN` is for a processor without AVX2.
+#[test]
+fn chacha20_and_argon2_are_right_in_every_way_to_work_them_out() {
+    let dir = &TempDir::new("crypto");
+    let plain = ["-O3", "-DKR_CRYPTO_PLAIN"];
+    let ways = [("fast", &["-O3"][..]), ("simple", &["-O0"]), ("checked", SANITIZE), ("plain", &plain)];
+    std::thread::scope(|s| {
+        for (name, flags) in ways {
+            s.spawn(move || println!("{name}: {}", run(&dir.build(name, CRYPTO_TEST, flags), &[])));
+        }
     });
 }
 

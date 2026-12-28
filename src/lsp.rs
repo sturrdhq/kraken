@@ -3931,7 +3931,7 @@ impl Doc {
                     depth = depth.saturating_sub(1);
                 }
                 TokenKind::LBrace if depth == 0 => return false,
-                TokenKind::DotDot if depth == 0 => return true,
+                TokenKind::DotDot | TokenKind::DotDotEq if depth == 0 => return true,
                 _ => {}
             }
         }
@@ -5001,7 +5001,8 @@ impl Doc {
             items.extend(self.methods_of(self.analysis.methods(id), Some(value), snippets));
         } else {
             let added = self.analysis.methods_of_built_in(ty.target());
-            let is_new = |m: &&Symbol| !methods_on(ty).any(|known| known.name == m.name);
+            // One of the program is used instead of a built-in one for letters.
+            let is_new = |m: &&Symbol| !methods_on(ty).any(|known| known.name == m.name && known.on != On::Letter);
             items.extend(self.methods_of(added.filter(is_new), Some(value), snippets));
             for of_trait in &value.limits {
                 let functions = self.analysis.methods(*of_trait);
@@ -5018,6 +5019,7 @@ impl Doc {
                 _ if value.is_new && m.changes && !m.signature.contains("->") => false,
                 "copy" => !is_mut && can_copy(&ty.copied()),
                 "extend" => can_copy(ty.target()),
+                _ if m.on == On::Letter => self.analysis.method_of(ty, m.name).is_none(),
                 _ => true,
             };
             let methods = methods_on(ty).filter(can_run);
@@ -6035,7 +6037,7 @@ impl Around<'_> {
                 self.expr(left);
                 self.expr(right);
             }
-            ExprKind::Range { start, end } => start.iter().chain(end).for_each(|e| self.expr(e)),
+            ExprKind::Range { start, end, .. } => start.iter().chain(end).for_each(|e| self.expr(e)),
             ExprKind::Index { object, index } => {
                 self.expr(object);
                 self.expr(index);
@@ -6280,10 +6282,11 @@ pub(crate) mod tests {
         Doc::new(URI, src)
     }
 
-    /// Opens a file. `|` marks the cursor and is taken out.
+    /// Opens a file. `|` marks the cursor and is taken out, or `‸` in a text with closures.
     fn open(marked: &str) -> (Server, Json, Vec<Json>) {
-        let at = marked.find('|').expect("a cursor");
-        let src = marked.replacen('|', "", 1);
+        let mark = if marked.contains('‸') { '‸' } else { '|' };
+        let at = marked.find(mark).expect("a cursor");
+        let src = marked.replacen(mark, "", 1);
         let mut server = Server {
             snippets: true,
             ..Server::default()
@@ -6827,6 +6830,48 @@ fn main() {
 }
 ";
 
+    /// A `char` and a `u8` have `is_letter`, unless the program has one of its own for them.
+    #[test]
+    fn the_kind_of_a_letter() {
+        let kinds = |before: &str, ty: &str| -> Vec<String> {
+            let all = labels(&format!("{before}fn f(x: {ty}) {{\n    x.|\n}}\n"));
+            all.into_iter().filter(|name| name.starts_with("is_")).collect()
+        };
+        for ty in ["char", "u8", "&char", "&mut u8"] {
+            assert_eq!(kinds("", ty), ["is_digit", "is_letter", "is_space"], "{ty}");
+        }
+        for ty in ["int", "u16", "bool"] {
+            assert_eq!(kinds("", ty), [""; 0], "{ty}");
+        }
+        let own = "trait Kind {\n    /// Mine.\n    fn is_letter(self) -> str\n}\nimpl Kind for char {\n    fn is_letter(self) -> str { return \"\" }\n}\n";
+        let mut names = kinds(own, "char");
+        names.sort();
+        assert_eq!(names, ["is_digit", "is_letter", "is_space"]);
+        assert_eq!(kinds(own, "u8"), ["is_digit", "is_letter", "is_space"]);
+        let call = "fn f(c: char, b: u8) { print(c.is_letter(), b.is_letter()) }\n";
+        let on = |before: &str, at: &str| hover(&format!("{before}{}", call.replace(at, &format!("{}|{}", &at[..4], &at[4..]))));
+        assert!(on("", "c.is_letter").contains("True for a letter of any language"));
+        assert!(on(own, "c.is_letter").contains("-> str"));
+        assert!(on(own, "b.is_letter").contains("True for a letter of any language"));
+    }
+
+    #[test]
+    fn bytes_have_methods_of_text() {
+        let of_text = ["starts_with", "ends_with", "split", "trim", "lines"];
+        for ty in ["&[u8]", "[u8; 4]", "&mut [u8]"] {
+            let all = labels(&format!("fn f(x: {ty}) {{\n    x.|\n}}\n"));
+            assert!(of_text.iter().all(|name| all.contains(&name.to_string())), "{ty}: {all:?}");
+            assert_eq!(all.iter().filter(|name| *name == "contains" || *name == "index_of").count(), 2, "{ty}: {all:?}");
+        }
+        let all = labels("fn f(x: &[int]) {\n    x.|\n}\n");
+        assert!(!of_text.iter().any(|name| all.contains(&name.to_string())), "{all:?}");
+        let types = "fn f(x: &[u8]) {\n    let parts = x.split(\",\")\n    let trimmed = x.trim()\n    let at = x.index_of(\"ab\")\n    print(parts, trimmed, at)\n}\n";
+        for (name, ty) in [("parts", "[&[u8]]"), ("trimmed", "&[u8]"), ("at", "usize?")] {
+            let shown = hover(&types.replacen(&format!("let {name}"), &format!("let |{name}"), 1));
+            assert!(shown.contains(&format!("{name}: {ty}")), "{shown}");
+        }
+    }
+
     #[test]
     fn a_function_of_a_trait_has_one_name() {
         let places = SHAPES.match_indices("area(").map(|(at, _)| at);
@@ -7244,7 +7289,7 @@ fn main() {
         let problems = sent[0].get("params").get("diagnostics").as_arr();
         assert_eq!(problems.len(), 1);
         let message = problems[0].get("message").as_str().unwrap_or_default();
-        assert!(message.contains("[i64; 2]") && message.contains("[i64; 3]"), "{message}");
+        assert!(message.contains("[int; 2]") && message.contains("[int; 3]"), "{message}");
 
         // A click on the hint must not write a constant that this file may not have.
         let hint = |src: &str| {
@@ -8497,6 +8542,10 @@ fn main() {
             include_str!("../tests/programs/quoted_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all = crate::analysis::tests::library();
@@ -9122,12 +9171,13 @@ fn main() {
                 "[u8; 4]",
                 &[
                     "filter", "map", "find", "any", "all", "count", "len", "is_empty", "contains", "index_of", "get",
-                    "slice", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be", "read_u64_le", "read_u64_be",
+                    "slice", "text", "starts_with", "ends_with", "split", "trim", "lines", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be", "read_u64_le",
+                    "read_u64_be",
                 ],
                 &[
                     "filter", "map", "find", "any", "all", "count", "sort_by", "len", "is_empty", "contains", "index_of",
-                    "get", "slice", "swap", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be", "read_u64_le",
-                    "read_u64_be", "write_u16_le", "write_u16_be", "write_u32_le", "write_u32_be", "write_u64_le",
+                    "get", "slice", "swap", "text", "starts_with", "ends_with", "split", "trim", "lines", "read_u16_le", "read_u16_be", "read_u32_le", "read_u32_be",
+                    "read_u64_le", "read_u64_be", "write_u16_le", "write_u16_be", "write_u32_le", "write_u32_be", "write_u64_le",
                     "write_u64_be",
                 ],
             ),
@@ -9589,6 +9639,10 @@ fn main() {
             include_str!("../tests/programs/quoted_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
@@ -9954,7 +10008,7 @@ fn main() {
         assert_eq!(at("&str", "let t = str.from|"), ["from_utf8"]);
         assert_eq!(at("&str", "let c = bool.|"), [""; 0]);
         // A variable can be called `char`.
-        assert_eq!(at("&str", "let char = 'a'\n    char.|"), ["copy", "string"]);
+        assert_eq!(at("&str", "let char = 'a'\n    char.|"), ["is_digit", "is_letter", "is_space", "copy", "string"]);
 
         let hovered = |line: &str| hover(&format!("fn main(s: &str) {{\n    {line}\n}}\n"));
         for (line, want) in [
@@ -15125,8 +15179,14 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
                 "let g: fn(&str, int)",
             ),
             ("let g| = || 1.5", "let g: fn() -> float"),
-            // More than the last value tells what it gives.
-            ("let g| = |x: int| { if x > 1 { return 1 }\n x }", "let g"),
+            (
+                "let g| = |x: int| { if x > 1 { return 1 }\n x }",
+                "let g: fn(int) -> int",
+            ),
+            (
+                "let g| = |x: int| { if x > 1 { fail true }\n x }",
+                "let g: fn(int) -> int fails bool",
+            ),
         ] {
             let text = hover(&main(body));
             assert!(text.contains(&format!("\n{want}\n")), "{body}: {text}");
@@ -15140,6 +15200,55 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
         ] {
             let found = labels(&main(body));
             assert!(found.contains(&want.to_string()), "{body}: {found:?}");
+        }
+    }
+
+    /// What a call gives to a closure, and what the closure gives and fails with.
+    #[test]
+    fn hover_and_completion_in_closures() {
+        let main = |body: &str| {
+            format!(
+                "struct User {{ name: str, age: int }}\n\nstruct Button {{ pressed: fn(&User) -> int }}\n\n\
+                 fn each[T, R, E](items: &[T], f: &fn(&T) -> R fails E) -> [R] fails E from f {{\n    \
+                 let mut all: [R] = []\n    for item in items {{ all.push(try f(item)) }}\n    return all\n}}\n\n\
+                 fn ready(first: fn(int, &User), last: fn(int, &User)) {{ print(\"ready\") }}\n\n\
+                 fn main() {{\n    let users = [User(name: \"Ada\", age: 36)]\n    {body}\n}}\n"
+            )
+        };
+        for (body, want) in [
+            ("let ages = each(&users, |u‸| u.age)", "u: &User"),
+            ("let ages‸ = each(&users, |u| u.age)", "let ages: [int]"),
+            (
+                "let ages‸ = each(&users, |u| {\n if u.age > 9 { fail \"old\" }\n return u.age\n}) else { return }",
+                "let ages: [int]",
+            ),
+            ("let b = Button(pressed: |u‸| u.age)", "u: &User"),
+            ("let f: fn(&User) -> int = |u‸| u.age", "u: &User"),
+            (
+                "ready(|n, _u| print(n), |_n, u‸| print(u.name))",
+                "u: &User",
+            ),
+            (
+                "let next = each(&each(&users, |u| u.age), |a‸| a + 1)",
+                "a: &int",
+            ),
+        ] {
+            let text = hover(&main(body));
+            assert!(text.contains(&format!("\n{want}\n")), "{body}: {text}");
+        }
+        for body in [
+            "let ages = each(&users, |u| u.‸)",
+            "let ages = each(&users, |u| {\n    u.‸\n})",
+            "let b = Button(pressed: |u| u.‸)",
+            "let f: fn(&User) -> int = |u| u.‸",
+        ] {
+            let found = labels(&main(body));
+            assert!(
+                ["name", "age"]
+                    .iter()
+                    .all(|want| found.iter().any(|l| l == want)),
+                "{body}: {found:?}"
+            );
         }
     }
 
@@ -15789,7 +15898,7 @@ fn main() {
     /// `sync.catch_panic` returns a `bool` for a function without a result.
     #[test]
     fn a_caught_panic_with_and_without_a_result() {
-        const START: &str = "import \"std/sync\"\nimport { catch_panic as caught } from \"std/sync\"\n\nstruct Job { n: int\n    fn run(self) { print(self.n) }\n    fn twice(self) -> int { return self.n * 2 }\n}\nstruct Hook { f: fn(int) }\nfn show(n: int) { print(n) }\nfn half(n: int) -> int { return n / 2 }\nfn each[T](x: T) { print(1) }\nfn same[T](x: T) -> T { return x }\n";
+        const START: &str = "import \"std/sync\"\nimport { catch_panic as caught } from \"std/sync\"\n\nstruct Job { n: int\n    fn run(self) { print(self.n) }\n    fn twice(self) -> int { return self.n * 2 }\n}\nstruct Hook { f: fn(int) }\nfn show(n: int) { print(n) }\nfn half(n: int) -> int { return n / 2 }\nfn checked(n: int) fails str { if n < 0 { fail \"below\" } }\nfn parsed(n: int) -> int fails str { if n < 0 { fail \"below\" }; return n }\nfn each[T](x: T) { print(1) }\nfn same[T](x: T) -> T { return x }\n";
         for (call, ty) in [
             ("sync.catch_panic(show, 1)", "bool"),
             ("caught(show, 1)", "bool"),
@@ -15805,6 +15914,19 @@ fn main() {
             ("sync.catch_panic(same[int], 1)", "int?"),
             ("sync.catch_panic(Job.twice, Job(n: 1))", "int?"),
             ("sync.catch_panic[int, int](half, 1)", "int?"),
+            // The error comes out, so it is handled first.
+            ("sync.catch_panic(checked, 1) else _ { return }", "bool"),
+            ("sync.catch_panic(parsed, 1) else _ { return }", "int?"),
+            (
+                "sync.catch_panic(|| try parsed(1)) else _ { return }",
+                "int?",
+            ),
+            (
+                "sync.catch_panic(|| try checked(1)) else _ { return }",
+                "bool",
+            ),
+            ("sync.catch_panic(|| half(1))", "int?"),
+            ("sync.catch_panic(|| show(1))", "bool"),
         ] {
             let src = format!(
                 "{START}\nfn main() {{\n    let hook = Hook(f: show)\n    let all = [show]\n    let resu|lt = {call}\n    print(result, hook.f == hook.f, all.len())\n}}\n"

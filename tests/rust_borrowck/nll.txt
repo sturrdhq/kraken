@@ -1121,7 +1121,7 @@ fn drop[T](_x: T) { }
 
 fn main() {
     let x = sync.shared(Bar(field: [1]))
-    drop(x.get().field)             //! E0507 cannot move `[i64]` through a pointer
+    drop(x.get().field)             //! E0507 cannot move `[int]` through a pointer
     drop(x.get().field.copy())      //+
     print(x.get().field)
 }

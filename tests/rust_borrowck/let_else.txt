@@ -1,0 +1,396 @@
+Rust's tests for `let .. else`, and those of its borrow checker with a `match` or `if let` in which one way gives another value,
+written again in Kraken: README.md says how to read this file.
+From github.com/rust-lang/rust, folder tests/ui, commit 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25.
+Copyright (c) The Rust Project Contributors. MIT or Apache-2.0, see LICENSE-MIT and LICENSE-APACHE.
+
+In Kraken, the block after `else` can also give the value: `load() else err { print(err); 0 }`. In Rust, that is a `match`.
+
+=== let-else/let-else-source-expr-nomove-pass.rs
+# The variable is still there in the block. After it, it is gone if the value was moved.
+fn leaves(value: str?) {
+    let inner = value else {
+        print("other:", value)
+        return
+    }
+    print("inner:", inner)
+}
+
+fn goes_on(value: str?) {
+    let inner = value else {
+        print("other:", value)
+        str("new")
+    }
+    print("inner:", inner)
+    print(value)                        //! E0382 `value` may have already been moved
+}
+
+fn main() {
+    leaves(str("foo"))
+    leaves(none)
+    goes_on(str("foo"))
+    goes_on(none)
+}
+//> inner: foo
+//> other: none
+//> inner: foo
+//> other: none
+//> inner: new
+
+=== let-else/let-else-binding-immutable.rs
+=== let-else/let-else-binding-explicit-mut-pass.rs
+fn main() {
+    let mut some: str? = str("some")
+    let mut other = str("other")
+    let x = &some else { return }               //-
+    let x = &mut some else { return }           //+
+    x.push('!')                                 //= E0596 cannot call `.push()` on `&str`
+    let y = &some else { &other }               //-2
+    let y = &mut some else { &mut other }       //+2
+    y.push('!')                                 //=2 E0596 cannot call `.push()` on `&str`
+    print(some, other)
+}
+//> "some!!" other
+
+=== let-else/let-else-temporary-lifetime.rs
+=== let-else/let-else-drop-order.rs
+# What was made for the value is closed before the block.
+struct Droppy {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn look(_d: &Droppy) -> int? { return none }
+
+fn leaves() {
+    let x = look(&Droppy(name: "a")) else {
+        print("else")
+        return
+    }
+    print(x)
+}
+
+fn goes_on() {
+    let x = look(&Droppy(name: "b")) else {
+        print("else")
+        1
+    }
+    print(x)
+}
+
+fn main() {
+    leaves()
+    goes_on()
+}
+//> close a
+//> else
+//> close b
+//> else
+//> 1
+
+=== let-else/let-else-temp-borrowck.rs
+fn foo(x: &str) -> &str fails int { return x }
+
+fn leaves() {
+    let x = str("Hey")
+    let y = foo(&x) else _ { return }
+    print(y)
+}
+
+fn goes_on() {
+    let x = str("Hey")
+    let y = foo(&x) else _ { "none" }
+    let gone = x                        //!2 E0505 cannot move `x` while it is borrowed
+    print(y)
+    print(gone)                         //-2
+}
+
+fn main() {
+    leaves()
+    goes_on()
+}
+//> Hey
+//> Hey
+
+=== let-else/let-else-run-pass.rs
+# One inside of the other. `same(x, 4)` is the pattern `4`.
+fn same(x: int, y: int) -> int? {
+    if x == y { return x }
+    return none
+}
+
+fn main() {
+    let mut x = 1
+    while true {
+        same(x, 4) else {
+            same(x, 3) else {
+                x += 1
+                continue
+            }
+            break
+        }
+        x = 100
+        break
+    }
+    print(x)
+    let y = same(x, 4) else { same(x, 3) else { 7 } }
+    print(y)
+}
+//> 3
+//> 3
+
+=== let-else/let-else-non-copy.rs
+struct Wrapper { field: int? }
+
+fn main() {
+    let vec = [Wrapper(field: 1), Wrapper(field: none)]
+    for item in &vec {
+        let copyable = item.field else { continue }
+        print(copyable)
+    }
+    for item in &vec {
+        let copyable = item.field else { 5 }
+        print(copyable)
+    }
+}
+//> 1
+//> 1
+//> 5
+
+=== let-else/let-else-scope.rs
+fn two() -> int? { return 2 }
+
+fn main() {
+    let x = two() else {
+        print(x)                        //! E0425 cannot find variable `x`
+        return
+    }
+    let y = two() else {
+        print(y)                        //!2 E0425 cannot find variable `y`
+        3
+    }
+    print(x, y)
+}
+//> 2 2
+
+=== let-else/let-else-non-diverging.rs
+# Safe at `//?`: in Kraken, the last line of the block can be the value. Without one, both refuse it.
+fn some(x: int) -> int? {
+    if x > 1 { return x }
+    return none
+}
+
+fn main() {
+    let x = some(1) else { 2 }          //? E0308
+    print(x)
+    let y = some(1) else { print("no") }                //! E0308 this block has to give a value of type `int`, or leave
+    let y = some(1) else { print("no"); return }        //+
+    print(y)
+}
+//> 2
+//> no
+
+=== let-else/let-else-ref-bindings-pass.rs
+fn main() {
+    let mut some: str? = str("Hello")
+    let mut other = str("other")
+    let a = &some else { return }
+    print(a)
+    let b = &some else { &other }
+    some = none                         //!2 E0506 cannot reassign `some` while it is borrowed
+    other.push('!')                     //!3 E0502 cannot mutably borrow `other` while it is borrowed
+    print(b)
+    some = none
+    let c = &mut some else { &mut other }
+    c.push('?')
+    print(some, other)
+}
+//> Hello
+//> Hello
+//> none other?
+
+=== borrowck/assign-never-type.rs
+fn nothing() -> int? { return none }
+
+fn main() {
+    while true {
+        nothing() else {
+            print("end")
+            return
+        }
+    }
+}
+//> end
+
+=== borrowck/borrowck-lend-flow-match.rs
+=== borrowck/borrowck-pat-reassign-binding.rs
+# In the block, nothing points at `x`. After it, the pointer can lead to `x`.
+fn separate(first: [int]?) {
+    let mut x = first
+    let other = [9]
+    let r = &x else {
+        x = [0]
+        &other
+    }
+    x = [1]                             //! E0506 cannot reassign `x` while it is borrowed
+    print(r)
+    print(x)
+}
+
+fn main() {
+    separate(none)
+    separate([5])
+}
+//> [9]
+//> [0]
+//> [5]
+//> [5]
+
+=== moves/moves-based-on-type-cyclic-types-issue-4821.rs
+struct List { key: int, next: List? }
+
+fn consume(v: List) -> int { return v.key }
+
+fn next(right: List?) -> int? {
+    let list = right else { return none }
+    return consume(list)
+}
+
+fn foo(node: List) -> int {
+    let r = next(node.next) else { 0 }          //-
+    let r = next(node.next.copy()) else { 0 }   //+
+    return consume(node) + r                    //= E0382 cannot use `node` because `node.next` was moved out of it
+}
+
+fn main() {
+    print(foo(List(key: 1, next: List(key: 2, next: none))))
+    print(foo(List(key: 1, next: none)))
+}
+//> 3
+//> 1
+
+=== moves/recreating-value-in-loop-condition.rs
+# `iter(vec).next()` is `first(vec)` here, and the block gives the value away.
+fn first(x: [str]) -> str? {
+    let mut y = x
+    return y.pop()
+}
+
+fn main() {
+    let vec = [str("one"), str("two")]
+    let other = str("other")
+    for i in 0..2 {
+        let item = first(vec) else { str("none") }          //! E0382 `vec` may have already been moved
+        let item = first(vec.copy()) else { str("none") }   //+
+
+        let text = first([]) else { other }                 //!2 E0382 `other` may have already been moved
+        let text = first([]) else { other.copy() }          //+2
+        print(i, item, text)
+    }
+}
+//> 0 two other
+//> 1 two other
+
+=== moves/match-move-same-binding-15571.rs
+fn main() {
+    let mut foo: str? = str("5")
+    let x = foo else { str("none") }
+    print(foo)                          //! E0382 `foo` may have already been moved
+    foo = x
+    print(foo)
+    let y = foo else { foo = str("6"); str("none") }
+    print(foo)                          //!2 E0382 `foo` may have already been moved
+    print(y)
+}
+//> "5"
+//> 5
+
+=== nll/issue-46589.rs
+# Safe at `//?`: the program comes to that line only if nothing uses the pointer any more. The original calls it a known
+# bug that Rust refuses this.
+struct Foo {
+    n: int
+
+    fn get_self(&mut self) -> (&mut Foo)? {
+        if self.n > 1 { return none }
+        return self
+    }
+
+    fn new_self(&mut self) -> &mut Foo { return self }
+
+    fn trigger_bug(&mut self) {
+        let mut other = &mut *self
+        other = other.get_self() else {
+            print("new")
+            other.new_self()                    //? E0499
+        }
+        let c = other
+        c.n += 1
+    }
+}
+
+fn main() {
+    let mut foo = Foo(n: 1)
+    foo.trigger_bug()
+    foo.trigger_bug()
+    print(foo.n)
+}
+//> new
+//> 3
+
+=== nll/lub-match.rs
+# The function says with `from` that its result only leads to `other`. `'static` in the original is a text in quotes.
+fn opt_str0(maybestr: &(str?)) -> &str {
+    return maybestr else { "(none)" }
+}
+
+fn opt_str2(maybestr: &(str?), other: &str) -> &str from other {            //-
+fn opt_str2(maybestr: &(str?), other: &str) -> &str from other, maybestr {  //+
+    return maybestr else { other }              //= - `opt_str2` can return a borrow from `maybestr`
+}
+
+fn main() {
+    let a: str? = str("a")
+    print(opt_str0(&a), opt_str0(&none), opt_str2(&a, "b"), opt_str2(&none, "b"))
+}
+//> a (none) a b
+
+=== regions/regions-return-interior-of-option.rs
+fn get[T](opt: &(T?), other: &T) -> &T {
+    return opt else { other }
+}
+
+fn main() {
+    let other = str("other")
+    let mut x: str? = str("23")
+    let y = get(&x, &other)
+    x = str("24")                       //! E0506 cannot reassign `x` while it is borrowed
+    print(y)
+    x = none
+    print(get(&x, &other))
+}
+//> 23
+//> other
+
+=== regions/regions-free-region-ordering-incorrect.rs
+struct Node[T] {
+    val: T
+    next: (&Node[T])?
+
+    fn get(&self) -> &T from self.next {        //-
+    fn get(&self) -> &T from self {             //+
+        let next = self.next else {
+            print("end")
+            self
+        }
+        return &next.val                        //= - `get` can return a borrow from `self.val`
+    }
+}
+
+fn main() {
+    let last = Node(val: 2, next: none)
+    let first = Node(val: 1, next: &last)
+    print(*first.get(), *last.get())
+}
+//> end
+//> 2 2

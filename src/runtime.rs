@@ -85,6 +85,15 @@ typedef unsigned __int128 kr_u128;
 #if !defined(KR_NOMERGE)
 #define KR_NOMERGE
 #endif
+/* A parameter that leads to a value that is the function's own. It keeps no pointer to it. */
+#if defined(__has_attribute)
+#if __has_attribute(noescape)
+#define KR_ITS_OWN * restrict __attribute__((noescape))
+#endif
+#endif
+#if !defined(KR_ITS_OWN)
+#define KR_ITS_OWN * restrict
+#endif
 /* A call of such a function never becomes a jump, also not if it is the last thing that a function does. So the function
    that called it is still there for the message of a crash. */
 #if defined(__has_attribute)
@@ -94,6 +103,16 @@ typedef unsigned __int128 kr_u128;
 #endif
 #if !defined(KR_KEEPS_CALLER)
 #define KR_KEEPS_CALLER
+#endif
+/* In such a function, no call becomes a jump. It gives back the result of another one as it is, or gives a part of its own
+   argument on, and would be missing in the message of a crash. */
+#if defined(__has_attribute)
+#if __has_attribute(disable_tail_calls)
+#define KR_NO_JUMPS __attribute__((disable_tail_calls))
+#endif
+#endif
+#if !defined(KR_NO_JUMPS)
+#define KR_NO_JUMPS
 #endif
 /* These tell the compiler what is always true and what never runs, so that it can leave out a test. */
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
@@ -1693,18 +1712,25 @@ KR_UNUSED KR_INLINE bool kr_strview_eq(KrStrView a, KrStrView b) {
     return kr_strview_same(a, b);
 }
 
-KR_UNUSED static inline int kr_strview_cmp(KrStrView a, KrStrView b) {
+/* `memcmp` with a declaration of its own. An empty text can have no address, and the headers of Linux forbid that even for 0
+ * bytes, although it works everywhere. A check for 0 bytes before each call made sorting short texts up to 7 % slower. */
+#define KR_LABEL_OF(prefix, name) #prefix name
+#define KR_LABEL(prefix, name) KR_LABEL_OF(prefix, name)
+extern int kr_memcmp(const void* a, const void* b, size_t n) __asm__(KR_LABEL(__USER_LABEL_PREFIX__, "memcmp")) __attribute__((__pure__, __nothrow__));
+
+/* Below 0 if `a` comes before `b`. It has the shape of the comparison in Rust: with an `int`, clang needs more code, and sorting
+ * gets a tenth slower. */
+KR_UNUSED static inline int64_t kr_strview_cmp(KrStrView a, KrStrView b) {
     size_t m = a.len < b.len ? a.len : b.len;
-    int r = (m > 0 && a.ptr != b.ptr) ? memcmp(a.ptr, b.ptr, m) : 0;
-    if (r != 0) return r;
-    return (a.len > b.len) - (a.len < b.len);
+    int64_t r = kr_memcmp(a.ptr, b.ptr, m);
+    return r != 0 ? r : (int64_t)a.len - (int64_t)b.len;
 }
 
 KR_UNUSED static inline bool kr_str_eq(KrStr a, KrStr b) {
     return kr_strview_eq(kr_str_as_view(&a), kr_str_as_view(&b));
 }
 
-KR_UNUSED static inline int kr_str_cmp(KrStr a, KrStr b) {
+KR_UNUSED static inline int64_t kr_str_cmp(KrStr a, KrStr b) {
     return kr_strview_cmp(kr_str_as_view(&a), kr_str_as_view(&b));
 }
 
@@ -1738,6 +1764,13 @@ KR_UNUSED static inline KrStrView kr_strview_slice_checked(KrStrView s, size_t s
 
 KR_UNUSED static inline bool kr_is_ascii_space(uint8_t b) {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';
+}
+
+/* White space as `trim` takes it away: what Unicode calls White_Space. */
+KR_UNUSED static inline bool kr_is_space(uint32_t c) {
+    if (c < 0x80u) return (c == ' ') | (c - '\t' < 5u);
+    return c == 0x85u || c == 0xA0u || c == 0x1680u || c - 0x2000u <= 0xAu || c == 0x2028u || c == 0x2029u
+        || c == 0x202Fu || c == 0x205Fu || c == 0x3000u;
 }
 
 /* How many bytes the white space at `p` has if it isn't ASCII, or 0 if something else is there.
@@ -1774,6 +1807,18 @@ KR_UNUSED KR_NOINLINE static KrStrView kr_strview_trim_wide(KrStrView s) {
         if (n == 0) break;
         s.len -= n;
     }
+    return s;
+}
+
+/* `trim` for bytes, where only the white space of ASCII counts. */
+KR_UNUSED static inline KrStrView kr_bytes_trim(KrStrView s) {
+    const uint8_t* p = s.ptr;
+    const uint8_t* end = p + s.len;
+    /* Most ends are letters, and one comparison is enough for those. */
+    while (p != end && *p <= ' ' && kr_is_ascii_space(*p)) p++;
+    while (end != p && end[-1] <= ' ' && kr_is_ascii_space(end[-1])) end--;
+    s.ptr = p;
+    s.len = (size_t)(end - p);
     return s;
 }
 
@@ -2437,6 +2482,14 @@ KR_UNUSED static inline bool kr_mul_ovf_i128(kr_i128 a, kr_i128 b, kr_i128* out)
     return ub > limit / ua;
 }
 
+/* `x as int` for a number with decimals: they are cut off, NaN becomes 0, and a number that doesn't fit becomes the nearest
+ * limit. C leaves all of that open. But from version 14 on, clang promises it for a plain cast if it gets
+ * `-fno-strict-float-cast-overflow`, and on ARM that is a single instruction. `KR_CASTS_FIT` says that it gets the flag.
+ * The clang of Apple counts differently: its 14.0.0 doesn't promise that yet. */
+#if defined(KR_CASTS_FIT) && __clang_major__ >= (defined(__apple_build_version__) ? 15 : 14)
+#define KR_FLOAT_TO(name, type, v) ((type)(v))
+#else
+#define KR_FLOAT_TO(name, type, v) kr_f64_to_##name((double)(v))
 KR_UNUSED static inline int8_t kr_f64_to_i8(double v) {
     if (isnan(v)) return 0;
     if (v <= -128.0) return INT8_MIN;
@@ -2469,13 +2522,6 @@ KR_UNUSED static inline ptrdiff_t kr_f64_to_isize(double v) {
     return sizeof(ptrdiff_t) == 8 ? (ptrdiff_t)kr_f64_to_i64(v) : (ptrdiff_t)kr_f64_to_i32(v);
 }
 
-KR_UNUSED static inline kr_i128 kr_f64_to_i128(double v) {
-    if (isnan(v)) return 0;
-    if (v <= -0x1p127) return KR_I128_MIN;
-    if (v >= 0x1p127) return KR_I128_MAX;
-    return (kr_i128)v;
-}
-
 KR_UNUSED static inline uint8_t kr_f64_to_u8(double v) {
     if (isnan(v) || v <= 0.0) return 0;
     if (v >= 255.0) return UINT8_MAX;
@@ -2503,11 +2549,29 @@ KR_UNUSED static inline uint64_t kr_f64_to_u64(double v) {
 KR_UNUSED static inline size_t kr_f64_to_usize(double v) {
     return sizeof(size_t) == 8 ? (size_t)kr_f64_to_u64(v) : (size_t)kr_f64_to_u32(v);
 }
+#endif
+
+/* 128 bits, without the function that clang would call. Most numbers fit into 64 bits. The others have no decimals, so their
+ * 53 bits only have to be moved to the left. */
+KR_UNUSED static inline kr_u128 kr_f64_moved(double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return (kr_u128)((bits & 0xFFFFFFFFFFFFFu) | 0x10000000000000u) << ((bits >> 52 & 0x7FFu) - 1075u);
+}
+
+KR_UNUSED static inline kr_i128 kr_f64_to_i128(double v) {
+    if (KR_LIKELY(v > -0x1p63 && v < 0x1p63)) return (int64_t)v;
+    if (isnan(v)) return 0;
+    if (v <= -0x1p127) return KR_I128_MIN;
+    if (v >= 0x1p127) return KR_I128_MAX;
+    return v < 0.0 ? -(kr_i128)kr_f64_moved(v) : (kr_i128)kr_f64_moved(v);
+}
 
 KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
+    if (KR_LIKELY(v >= 0.0 && v < 0x1p64)) return (uint64_t)v;
     if (isnan(v) || v <= 0.0) return 0;
     if (v >= 0x1p128) return KR_U128_MAX;
-    return (kr_u128)v;
+    return kr_f64_moved(v);
 }
 
 /* `x.min(y)` and `x.max(y)`. If one of the two is a nan, the result is the other one. C leaves open whether
@@ -2985,6 +3049,12 @@ pub static KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
 /// Writes the list of functions that led to a crash. A file of its own, which is compiled once and then kept.
 pub static KRAKEN_CALLS_C: &str = include_str!("runtime/calls.c");
 
+/// `is_letter()` of a `char`. Needs `KRAKEN_RUNTIME_H` before it.
+pub static KRAKEN_LETTERS_H: &str = include_str!("runtime/letters.h");
+
+/// The table for `KRAKEN_LETTERS_H`.
+pub static KRAKEN_LETTERS_TABLE_H: &str = include_str!("runtime/letters_table.h");
+
 /// `std/random`. Needs `KRAKEN_RUNTIME_H` before it.
 pub static KRAKEN_RANDOM_H: &str = include_str!("runtime/random.h");
 
@@ -2994,6 +3064,9 @@ pub static KRAKEN_MAP_H: &str = include_str!("runtime/map.h");
 /// `std/bytes`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_BYTES_H: &str = include_str!("runtime/bytes.h");
+
+/// The inner loops of ChaCha20 and argon2 in `std/crypto`. Only programs that use one of the two get it.
+pub static KRAKEN_CRYPTO_H: &str = include_str!("runtime/crypto.h");
 
 /// What the next parts share: errors, reading and writing. Needs `KRAKEN_TEXT_H`.
 #[allow(dead_code)] // The compiler does not have the module yet.
@@ -3060,6 +3133,8 @@ pub mod awslc;
 pub mod libdeflate;
 
 #[cfg(test)]
+mod letters_tests;
+#[cfg(test)]
 mod std_tests;
 
 #[cfg(test)]
@@ -3093,6 +3168,7 @@ mod tests {
                 ("map.h", KRAKEN_MAP_H),
                 ("random.h", KRAKEN_RANDOM_H),
                 ("bytes.h", KRAKEN_BYTES_H),
+                ("crypto.h", KRAKEN_CRYPTO_H),
                 ("sys.h", KRAKEN_SYS_H),
                 ("fs.h", KRAKEN_FS_H),
                 ("os.h", KRAKEN_OS_H),

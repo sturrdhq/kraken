@@ -411,6 +411,9 @@ enum Doc {
     /// Printed on one line when it fits, otherwise every `Line` and `Soft` directly inside breaks.
     Group(Box<Doc>, bool),
     Indent(Box<Doc>),
+    /// Something that only breaks when nothing before it can: what is before it only fits on a line together with all of this.
+    /// The type after the parameters of a function is one, so the parameters break first.
+    Last(Box<Doc>),
     /// A space, or a line break when the group breaks.
     Line,
     /// Nothing, or a line break when the group breaks.
@@ -466,7 +469,7 @@ fn take_trailing_suffix(doc: &mut Doc, tail: &mut Vec<Doc>) {
                         items.pop();
                     }
                     Doc::Suffix(_) => tail.extend(items.pop()),
-                    Doc::Concat(_) | Doc::Indent(_) => {
+                    Doc::Concat(_) | Doc::Indent(_) | Doc::Last(_) => {
                         let before = tail.len();
                         take_trailing_suffix(last, tail);
                         let emptied = matches!(last, Doc::Concat(inner) if inner.is_empty());
@@ -480,7 +483,7 @@ fn take_trailing_suffix(doc: &mut Doc, tail: &mut Vec<Doc>) {
                 }
             }
         }
-        Doc::Indent(inner) => take_trailing_suffix(inner, tail),
+        Doc::Indent(inner) | Doc::Last(inner) => take_trailing_suffix(inner, tail),
         _ => {}
     }
 }
@@ -489,7 +492,7 @@ fn must_break(doc: &Doc) -> bool {
     match doc {
         Doc::Hard | Doc::Suffix(_) | Doc::Group(_, true) => true,
         Doc::Concat(items) => items.iter().any(must_break),
-        Doc::Indent(inner) => must_break(inner),
+        Doc::Indent(inner) | Doc::Last(inner) => must_break(inner),
         _ => false,
     }
 }
@@ -498,7 +501,7 @@ fn must_break(doc: &Doc) -> bool {
 fn on_one_line(doc: Doc) -> Doc {
     match doc {
         Doc::Concat(items) => concat(items.into_iter().map(on_one_line).collect()),
-        Doc::Group(inner, _) | Doc::Indent(inner) => on_one_line(*inner),
+        Doc::Group(inner, _) | Doc::Indent(inner) | Doc::Last(inner) => on_one_line(*inner),
         Doc::Line => text(" "),
         Doc::Soft => Doc::Nil,
         Doc::IfBreak(_, when_flat) => text(when_flat),
@@ -556,6 +559,7 @@ fn render(doc: &Doc) -> String {
                 stack.push((ind, !fits_flat, inner));
             }
             Doc::Indent(inner) => stack.push((ind + INDENT, broken, inner)),
+            Doc::Last(inner) => stack.push((ind, broken, inner)),
             Doc::Line if !broken => {
                 out.push(' ');
                 col += 1;
@@ -606,6 +610,10 @@ fn fits(room: usize, ind: usize, doc: &Doc, rest: &[(usize, bool, &Doc)]) -> boo
                 stack.push((ind, broken, inner));
                 0
             }
+            Doc::Last(inner) => {
+                stack.push((ind, false, inner));
+                0
+            }
             Doc::Hard => return true,
             Doc::Line | Doc::Soft if broken => return true,
             Doc::Line => 1,
@@ -641,6 +649,8 @@ struct Printer<'a> {
     /// For every opening bracket, the index of its closing bracket.
     partner: Vec<usize>,
     cur: usize,
+    /// Whether this is part of the type after the parameters of a function.
+    in_result: bool,
 }
 
 impl<'a> Printer<'a> {
@@ -664,6 +674,7 @@ impl<'a> Printer<'a> {
             toks,
             partner,
             cur: 0,
+            in_result: false,
         }
     }
 
@@ -1108,7 +1119,7 @@ impl<'a> Printer<'a> {
         docs.push(text(" "));
         docs.push(self.tok());
         docs.push(self.type_params(&f.type_params, &f.type_limits, &f.type_defaults));
-        docs.push(self.delimited(f.params.len(), false, false, |p, i| {
+        docs.push(self.params(f.params.len(), false, |p, i| {
             let param = &f.params[i];
             let what = if f.has_self && i == 0 {
                 p.self_param()
@@ -1122,20 +1133,31 @@ impl<'a> Printer<'a> {
             };
             concat(vec![what, p.sources(&param.from)])
         }));
-        for (ty, from) in [
-            (&f.return_type, &f.return_from),
-            (&f.error_type, &f.error_from),
-        ] {
+        docs.push(self.results([(&f.return_type, &f.return_from), (&f.error_type, &f.error_from)]));
+        concat(docs)
+    }
+
+    /// Prints the parameters of a function or of its type. Without any, `()` stays on its line.
+    fn params(&mut self, count: usize, keep_tall: bool, item: impl FnMut(&mut Self, usize) -> Doc) -> Doc {
+        let params = self.delimited(count, keep_tall, false, item);
+        match count == 0 && !must_break(&params) {
+            true => on_one_line(params),
+            false => params,
+        }
+    }
+
+    /// Prints ` -> [int; 4] from a fails str`, or nothing.
+    fn results(&mut self, types: [(&Option<TypeExpr>, &[FromPath]); 2]) -> Doc {
+        let around = std::mem::replace(&mut self.in_result, true);
+        let mut docs = Vec::new();
+        for (ty, from) in types {
             let Some(ty) = ty else {
                 continue;
             };
-            docs.push(text(" "));
-            docs.push(self.tok());
-            docs.push(text(" "));
-            docs.push(self.type_expr(ty));
-            docs.push(self.sources(from));
+            docs.extend([text(" "), self.tok(), text(" "), self.type_expr(ty), self.sources(from)]);
         }
-        concat(docs)
+        self.in_result = around;
+        Doc::Last(Box::new(concat(docs)))
     }
 
     /// Prints `[T, U: Shape + Debug = Circle]`, or nothing.
@@ -1256,7 +1278,8 @@ impl<'a> Printer<'a> {
             }
             TypeKind::Fn(f) => {
                 let word = self.tok();
-                let params = self.delimited(f.params.len(), true, false, |p, i| {
+                // In a result they only take several lines if they have to. Otherwise the parameters before would share a line then.
+                let params = self.params(f.params.len(), !self.in_result, |p, i| {
                     let param = &f.params[i];
                     let name = if param.name.is_some() {
                         p.name_colon()
@@ -1265,23 +1288,8 @@ impl<'a> Printer<'a> {
                     };
                     concat(vec![name, p.type_expr(&param.ty), p.sources(&param.from)])
                 });
-                let mut docs = vec![word, params];
-                for (ty, from) in [
-                    (&f.return_type, &f.return_from),
-                    (&f.error_type, &f.error_from),
-                ] {
-                    if let Some(ty) = ty {
-                        let word = self.tok();
-                        docs.extend([
-                            text(" "),
-                            word,
-                            text(" "),
-                            self.type_expr(ty),
-                            self.sources(from),
-                        ]);
-                    }
-                }
-                concat(docs)
+                let results = self.results([(&f.return_type, &f.return_from), (&f.error_type, &f.error_from)]);
+                concat(vec![word, params, results])
             }
         };
         let close = self.close_parens(parens);
@@ -1536,7 +1544,7 @@ impl<'a> Printer<'a> {
                 text(" "),
                 self.type_expr(ty),
             ]),
-            ExprKind::Range { start, end } => {
+            ExprKind::Range { start, end, .. } => {
                 let start = start.as_ref().map(|start| self.expr(start));
                 let dots = self.tok();
                 let end = end.as_ref().map(|end| self.expr(end));
@@ -1664,6 +1672,11 @@ impl<'a> Printer<'a> {
             Pattern::Literal { neg, .. } => {
                 let sign = if *neg { self.tok() } else { Doc::Nil };
                 concat(vec![sign, self.tok()])
+            }
+            Pattern::Range { start, end, .. } => {
+                let start = self.pattern(start);
+                let dots = self.tok();
+                concat(vec![start, dots, self.pattern(end)])
             }
             Pattern::Variant {
                 module,
@@ -2278,6 +2291,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
     fn test_programs_are_already_formatted() {
         let files = [
             include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/empty_variants_run.txt"),
             include_str!("../tests/programs/stored_views_run.txt"),
             include_str!("../tests/programs/pointers_to_parts_run.txt"),
             include_str!("../tests/programs/branch_values_run.txt"),
@@ -2286,6 +2300,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
@@ -2300,6 +2315,10 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/parts_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
@@ -2433,6 +2452,92 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
         );
     }
 
+    /// The parameters break before a type does, wherever the line is full.
+    #[test]
+    fn parameters_break_before_types() {
+        let types = [
+            "[[float; 4]]",
+            "[[float; 4]] fails [[int; 4]]",
+            "[float; WIDE * 2] fails str",
+            "[str: [int; 4]]",
+            "Pair[int, str]",
+            "geo.Pair[[int; 4], str]?",
+            "&[int; 4] from first, second.names",
+            "fn(int, str) -> [int; 4]",
+            "fn() -> [int; 4] fails [str; 2]",
+            "(&fn(a: &str, b: int) -> &str from a)?",
+            "&mut [[&str; 4]; 100] from first fails Wrong[int, str] from second",
+        ];
+        for ty in types {
+            // Some of these headers just fit, and in the others the line ends in each place of the type.
+            for more in 0..70 {
+                let name = format!("f{}", "x".repeat(more));
+                let head = format!("fn {name}(first: int, second: &User) -> {ty}");
+                let tall = |indent: &str| {
+                    format!("fn {name}(\n{indent}    first: int,\n{indent}    second: &User,\n{indent}) -> {ty}")
+                };
+                let fits = |indent: usize, end: &str| indent + width(&head) + width(end) <= WIDTH;
+                let one = if fits(0, " {") { head.clone() } else { tall("") };
+                assert_eq!(fmt(&format!("{head} {{\n    go()\n}}")), format!("{one} {{\n    go()\n}}\n"));
+                let one = if fits(4, " {") { head.clone() } else { tall("    ") };
+                let method = |head: &str| format!("impl Show for User {{\n    {head} {{\n        go()\n    }}\n}}\n");
+                assert_eq!(fmt(&method(&head)), method(&one));
+                let one = if fits(4, "") { head.clone() } else { tall("    ") };
+                let signature = |head: &str| format!("trait Show {{\n    {head}\n    fn other(&self)\n}}\n");
+                assert_eq!(fmt(&signature(&head)), signature(&one));
+            }
+        }
+    }
+
+    #[test]
+    fn long_types_in_other_places() {
+        // The type of a function breaks at its own parameters.
+        let out = "fn way(
+    a_parameter_with_a_long_name: &fn(
+        first_number: int,
+        second_number: int,
+        third_number: int,
+    ) -> [[float; 4]],
+) {}
+";
+        assert_eq!(fmt(&out.split_whitespace().collect::<Vec<_>>().join(" ")), out);
+        // Nothing but the type can break here.
+        let name = "a_function_with_a_very_long_name_that_takes_nothing_and_gives_more_than_one_line_can_hold";
+        for (head, want) in [
+            (format!("fn {name}() -> [[float; 4]]"), format!("fn {name}() -> [[\n    float;\n    4\n]]")),
+            (format!("fn {name}_of_numbers() -> Number"), format!("fn {name}_of_numbers() -> Number")),
+            (format!("fn {name}[T]() -> [T; 4]"), format!("fn {name}[\n    T,\n]() -> [T; 4]")),
+        ] {
+            assert_eq!(fmt(&format!("{head} {{\n    go()\n}}")), format!("{want} {{\n    go()\n}}\n"));
+        }
+        // A type that is wider than a line by itself breaks after the parameters.
+        let long = "a_type_with_a_name_that_is_much_too_long_for_one_line_together_with_all_that_is_around_it.Name";
+        assert_eq!(
+            fmt(&format!("fn f(a: int) -> [{long}; 100] {{\n    go()\n}}")),
+            format!("fn f(\n    a: int,\n) -> [\n    {long};\n    100\n] {{\n    go()\n}}\n")
+        );
+        // A `let` breaks its value before its type, and a struct has a line for each field.
+        assert_eq!(
+            body("let numbers_with_a_long_name: [[[float; WIDE]; 100]] = make_the_numbers_with_a_name(1, 2, 3, 4000)"),
+            "let numbers_with_a_long_name: [[[float; WIDE]; 100]] = make_the_numbers_with_a_name(\n    1,\n    2,\n    3,\n    4000,\n)"
+        );
+        assert_eq!(
+            fmt("struct Wide { a_field_with_a_very_long_name: [[[float; WIDE]; 100]], another_field_with_a_long_name: [[float; WIDE]] }"),
+            "struct Wide {\n    a_field_with_a_very_long_name: [[[float; WIDE]; 100]]\n    another_field_with_a_long_name: [[float; WIDE]]\n}\n"
+        );
+        // The same for the type of a function, also if it was written on several lines.
+        let wide = "fn f(first: int, second: int) -> fn(a_name_of_a_type_with_many_letters: int, and_one_more_of_them: str) -> [int; 4] {\n    go()\n}\n";
+        let tall = "fn f(\n    first: int,\n    second: int,\n) -> fn(a_name_of_a_type_with_many_letters: int, and_one_more_of_them: str) -> [int; 4] {\n    go()\n}\n";
+        assert_eq!(fmt(wide), tall);
+        assert_eq!(fmt("fn f(first: int) -> fn(\n    int,\n    str,\n) -> [int; 4] {}"), "fn f(first: int) -> fn(int, str) -> [int; 4] {}\n");
+        let wider = wide.replace("-> [int; 4]", "-> [int; 4] fails [str; 1_000_000]");
+        let taller = "fn f(\n    first: int,\n    second: int,\n) -> fn(\n    a_name_of_a_type_with_many_letters: int,\n    and_one_more_of_them: str,\n) -> [int; 4] fails [str; 1_000_000] {\n    go()\n}\n";
+        assert_eq!(fmt(&wider), taller);
+        // A comment stays where it is.
+        let noted = "fn f(first: int) -> [\n    int; // what\n    4\n] {\n    go()\n}\n";
+        assert_eq!(fmt(noted), noted);
+    }
+
     #[test]
     fn numbers_fill_the_line() {
         let list = (0..60).map(|n| (n * 37).to_string()).collect::<Vec<_>>();
@@ -2506,6 +2611,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
@@ -2524,6 +2630,10 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/pointer_fields_run.txt"),
         ];
@@ -2726,6 +2836,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
@@ -2737,6 +2848,10 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);
         let mut all: Vec<String> = programs.map(|(_, src, _)| src).collect();

@@ -158,6 +158,8 @@ pub struct Diagnostic {
     pub notes: Vec<String>,
     /// What to do about it.
     pub help: Option<String>,
+    /// The same as a change of the program: what has to be at each place instead. The changed lines are shown below the help.
+    pub change: Vec<(Span, String)>,
     /// A name for this kind of mistake that stays the same when the message changes. It isn't shown.
     pub code: Option<&'static str>,
     /// For a mistake in generic code: the place in ordinary code that uses it with these types. There is
@@ -172,6 +174,7 @@ impl Diagnostic {
     pub fn each_place(&mut self, mut f: impl FnMut(&mut Span)) {
         f(&mut self.span);
         self.labels.iter_mut().for_each(|label| f(&mut label.span));
+        self.change.iter_mut().for_each(|(span, _)| f(span));
         self.origin.iter_mut().for_each(f);
     }
 
@@ -182,6 +185,7 @@ impl Diagnostic {
             labels: Vec::new(),
             notes: Vec::new(),
             help: None,
+            change: Vec::new(),
             code: None,
             origin: None,
         }
@@ -224,6 +228,12 @@ impl Diagnostic {
 
     pub fn with_help(mut self, help: impl Into<String>) -> Self {
         self.help = Some(help.into());
+        self
+    }
+
+    /// Adds to the help what has to be at `at` instead. A line that is added gets the spaces of the one before it.
+    pub fn with_change(mut self, at: Span, text: impl Into<String>) -> Self {
+        self.change.push((at, text.into()));
         self
     }
 

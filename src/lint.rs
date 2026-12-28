@@ -186,10 +186,22 @@ fn places(error: &Diagnostic) -> Vec<Diagnostic> {
         own.for_each(|label| label.span = other.span);
         error.span = other.span;
         error.origin = error.origin.map(|_| other.span);
+        // It is about the first place.
+        error.change.clear();
         error
     });
     let others: Vec<Diagnostic> = others.collect();
     std::iter::once(first).chain(others).collect()
+}
+
+/// What the help of an error shows, as a fix.
+fn change_of(error: &Diagnostic) -> Option<Fix> {
+    let edits = error.change.clone();
+    // The line that comes out of it is below the words.
+    let mut lines = error.help.as_ref()?.lines().skip(1).map(str::trim);
+    let (line, more) = (lines.next(), lines.next());
+    let title = line.filter(|_| more.is_none()).map_or("Change this as the help says".to_string(), |line| format!("Write `{line}`"));
+    (!edits.is_empty()).then_some(Fix { title, safe: false, edits })
 }
 
 fn without_lines(mut tokens: Vec<Token>) -> Vec<Token> {
@@ -368,6 +380,16 @@ fn with_errors(
     remove_allowed(src, &mut lints);
     let lines = lexer::lex_with_recovery(src).0;
     let comments = comments(src, &lines);
+    // What a comment says about the block would be lost, or be in the wrong place.
+    let has_comment = |at: Span| comments.iter().any(|c| at.start <= c.start && c.start < at.end);
+    lints.retain(|l| l.rule != "long-else" || !has_comment(l.span));
+    for lint in lints.iter_mut().filter(|l| l.rule == "long-else") {
+        let whole = lint.span;
+        for (span, text) in lint.fix.iter_mut().flat_map(|fix| &mut fix.edits) {
+            *text = src[span.start..span.end].to_string();
+            *span = whole;
+        }
+    }
     let tokens = without_lines(lines.clone());
     let repair = Repair {
         src,
@@ -393,6 +415,8 @@ fn with_errors(
         let closest = closest.filter(|_| from_fix.is_none());
         let found = closest.map(|i| advice.remove(i));
         let repairs = repair.for_error(&diag);
+        // A repair knows more about the program around it, and has better words.
+        let change = change_of(&diag).filter(|_| repairs.is_empty());
         let mut lint = Lint::error("error", diag);
         if let Some(found) = found {
             lint.rule = found.rule;
@@ -403,7 +427,7 @@ fn with_errors(
             repair.fill_arms(lint.span, fix);
         }
         let ref_fix = fix_extra_ref(&tokens, &lint);
-        lint.fix = lint.fix.or(from_fix).or(ref_fix);
+        lint.fix = lint.fix.or(from_fix).or(ref_fix).or(change);
         lint.more = repairs;
         if lint.fix.is_none() && !lint.more.is_empty() {
             lint.fix = Some(lint.more.remove(0));
@@ -2108,7 +2132,7 @@ fn all() -> int fails str {
         );
         expect(
             "let u = _find(1) else { print(1) }\n_show(&u)",
-            &[("else-must-exit", "{ print(1) }")],
+            &[("else-without-value", "{ print(1) }")],
         );
         expect("let u = _find(1) else { return }\n_show(&u)", &[]);
         expect("fail \"x\"", &[("cannot-fail", "fail \"x\"")]);
@@ -2614,7 +2638,7 @@ fn all() -> int fails str {
         let messages = |list: &[&str]| list.iter().map(|m| m.to_string()).collect::<Vec<_>>();
         let nope = "error: \"text\" has nothing called `nope`";
         let mistakes = [
-            "error: type mismatch: expected `i64`, found `&str`",
+            "error: type mismatch: expected `int`, found `&str`",
             "error: `User` has no field `name`",
             " ::: text.kr:1:40",
             "  = note: in `show[User]` (`T` is `User`), in the generic code at text.kr:1:40",
@@ -2677,6 +2701,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closures_refused.txt"),
             include_str!("../tests/programs/stored_closures_refused.txt"),
+            include_str!("../tests/programs/closure_errors_refused.txt"),
             include_str!("../tests/programs/list_functions_refused.txt"),
             include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
@@ -2867,6 +2892,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
@@ -2885,6 +2911,10 @@ fn all() -> int fails str {
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
         ];
         // The programs of the tests use nearly everything, so each one gets more to remove.
@@ -3060,6 +3090,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
             include_str!("../tests/programs/stored_closures_run.txt"),
+            include_str!("../tests/programs/closure_errors_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
@@ -3078,6 +3109,10 @@ fn use_all(l: L) {
             include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
+            include_str!("../tests/programs/ranges_run.txt"),
+            include_str!("../tests/programs/bytes_text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files
@@ -3233,6 +3268,9 @@ fn use_all(l: L) {
         for body in [
             // The position moves byte by byte, so it can be inside a character.
             "for i in 0..t.len() { print(t[i..i + 1]) }",
+            "for i in 0..t.len() { print(t[i..=i]) }",
+            "for i in 0..t.len() { if (t.byte(i) else 0) == 58 { print(t[i..=i + 1]) } }",
+            "for i in 0..t.len() { if t.bytes()[i..=i].len() == 1 { print(t[i..=i + 1]) } }",
             "for i in 0..t.len() { print(t[i..i + \":\".len()]) }",
             "for i in 1..t.len() { print(t[i - 1..i], i) }",
             "for i in 0..t.len() / 2 { print(t[i * 2..i * 2 + 2]) }",
@@ -3292,6 +3330,9 @@ fn use_all(l: L) {
             // Something looked at the character first.
             "for i in 0..t.len() { if (t.byte(i) else 0) == 58 { print(t[i..i + 1]) } }",
             "for i in 0..t.len() { if (t.byte(i + 1) else 0) == 58 { print(t[i..i + 2]) } }",
+            "for i in 0..t.len() { if t.bytes()[i] < 128 { print(t[i..=i]) } }",
+            "for i in 0..t.len() { print(t.bytes()[i..=i + 1].len(), t[i..=i + 1]) }",
+            "for i in 0..t.len() { if at(&t, i) == \":\" { print(t[0..=i]) } }",
             "for i in 0..t.len() { if t.bytes()[i] < 128 { print(t[i..i + 1]) } }",
             "for i in 0..t.len() { if t.bytes()[i + 1] == 58 { print(t[i..i + 2]) } }",
             "for i in 0..t.len() { let c = t.bytes().get(i) else { return }; print(c, t[i..i + 1]) }",
@@ -3432,6 +3473,16 @@ fn use_all(l: L) {
                 "print(t[i..i + 1]\n            .trim())",
                 "print((t.slice(i, i + 1) else \"\")\n            .trim())",
                 "write `(t.slice(i, i + 1) else \"\")`, which gives `\"\"` there",
+            ),
+            (
+                "print(t[i..=i], 1)",
+                "print(t.slice(i, i + 1) else \"\", 1)",
+                "write `t.slice(i, i + 1) else \"\"`, which gives `\"\"` there",
+            ),
+            (
+                "print(t[i..=i + 1], 1)",
+                "print(t.slice(i, i + 1 + 1) else \"\", 1)",
+                "write `t.slice(i, i + 1 + 1) else \"\"`, which gives `\"\"` there",
             ),
             (
                 "print(t[i..i + 1], 1)",
@@ -3607,6 +3658,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closures_refused.txt"),
             include_str!("../tests/programs/stored_closures_refused.txt"),
+            include_str!("../tests/programs/closure_errors_refused.txt"),
             include_str!("../tests/programs/list_functions_refused.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
@@ -3659,6 +3711,58 @@ fn use_all(l: L) {
                 .iter()
                 .all(|l| l.help.as_deref() != Some("did you mean `out`?"))
         );
+    }
+
+    #[test]
+    fn a_letter_needs_no_cast_to_a_u8() {
+        let count = |src: &str| lints(src).iter().filter(|l| l.rule == "letter-cast").count();
+        let programs = checker::tests::programs(include_str!("../tests/programs/letters_run.txt"));
+        let of = |name: &str| programs.iter().find(|(n, ..)| *n == name).map(|(_, src, _)| count(src));
+        assert_eq!((of("casts_that_can_go"), of("casts_that_have_to_stay")), (Some(26), Some(3)));
+        let main = |body: &str| format!("fn main() {{\n    let b = 1u8\n    {body}\n}}\n");
+        for (before, after) in [
+            ("print(b == 'a' as u8)", "print(b == 'a')"),
+            ("print('\\n' as u8 == b)", "print('\\n' == b)"),
+            ("let c: u8 = 'a' /* c */ as u8\n    print(c)", "let c: u8 = 'a' /* c */\n    print(c)"),
+        ] {
+            assert_eq!(fixed(&main(before), "letter-cast"), main(after));
+        }
+        for body in ["print('a' as u8)", "let c: u8 = 'é' as u8\n    print(c)", "print(b as int == 'a' as int)"] {
+            assert_eq!(count(&main(body)), 0, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_block_that_only_gives_a_value() {
+        const START: &str = "fn load() -> int fails str { return 1 }\nfn both() -> int? fails str { return 1 }\nfn find() -> int? { return 1 }\n";
+        let main = |body: &str| format!("{START}fn main() {{\n    let n = 2\n    let mut m = n\n    {body}\n    print(m)\n}}\n");
+        for (before, after) in [
+            ("m = load() else _ { 0 }", "m = load() else 0"),
+            ("m = load() else err { -1 }", "m = load() else -1"),
+            ("m = load() else _ {\n        n\n    }", "m = load() else n"),
+            ("m = load() else _ { (n) }", "m = load() else (n)"),
+            ("m = find() else { 3 }", "m = find() else 3"),
+            ("let a = load() else _ { 0 }\n    m = a", "let a = load() else 0\n    m = a"),
+        ] {
+            assert_eq!(fixed(&main(before), "long-else"), main(after));
+        }
+        for body in [
+            // `both() else 0` isn't allowed, and the others would lose something or mean something else.
+            "let a = both() else _ { 0 }\n    print(a)",
+            "let a = both() else _ { none }\n    print(a)",
+            "m = load() else _ { 0 } + 1",
+            "m = load() else _ {\n        // Nothing to load.\n        0\n    }",
+            "m = load() else _ { /* c */ 0 }",
+            "m = load() else err { err.len() as int }",
+            "m = load() else _ { print(n); 0 }",
+            "m = load() else _ { return }",
+            "m = load() else err { print(err); 0 }",
+            "load() else _ { }",
+            "m = load() else 0",
+        ] {
+            let found = lints(&main(body)).into_iter().any(|lint| lint.rule == "long-else");
+            assert!(!found, "{body}");
+        }
     }
 
     #[test]

@@ -67,8 +67,7 @@ fn list(app: &App, _request: &Request) -> Response {
 }
 
 fn create(app: &App, request: &Request) -> Response {
-    let body = str.from_utf8(&request.body) else { return Response.error(Status.BadRequest) }
-    let note: Note = json.parse(&body) else err {
+    let note: Note = request.json() else err {
         return Response.text(Status.BadRequest, &err.to_text())
     }
     add_note(app, &note.text) else _ { return Response.error(Status.InternalServerError) }
