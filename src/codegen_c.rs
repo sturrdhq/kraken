@@ -3419,29 +3419,40 @@ impl<'a> CGenerator<'a> {
     /// Usually each value has a guard of its own, and then most values stay in registers. But clang writes out the
     /// closing for each call that can crash, and with 100 texts and 300 calls that took 7 seconds. So if there are many,
     /// they get one guard together. Lists and maps that change in place still have their own, or a loop that fills one
-    /// would get slower. It makes no difference that these close first, because closing them runs no code of the program.
+    /// would get slower. But a `close` can still look at a list that was declared before it. So a list is only alone if it
+    /// comes before all values that run code when they close, and then it closes after them, or if it comes behind all of
+    /// them, and then it closes first. Without a crash that is the same.
     /// The locals in `given` have their value already.
     fn guards_of(&mut self, f: &IrFunction, guards: &[Guard], given: &[LocalId]) -> Guards {
         let mut out = Guards::default();
         let body = std::mem::take(&mut self.out);
-        let mut together: Vec<&Guard> = Vec::new();
+        let mut alone: Vec<&Guard> = Vec::new();
         if many_to_close(guards) {
             let changed = crate::crashes::changed_in_place(f);
-            let mut alone = 0;
-            for guard in guards {
-                let is_alone = alone < MANY_TO_CLOSE
-                    && guard.parts.is_none()
-                    && changed.contains(&guard.local)
-                    && self.registry.closers(&f.locals[guard.local].ty).is_empty();
-                alone += usize::from(is_alone);
-                if !is_alone {
+            let runs_code = |guard: &Guard| !self.registry.only_frees(&f.locals[guard.local].ty);
+            let first = guards.iter().position(runs_code).unwrap_or(guards.len());
+            let behind = guards.iter().rposition(runs_code).map_or(0, |last| last + 1);
+            let mut together: Vec<&Guard> = Vec::new();
+            let mut left = MANY_TO_CLOSE;
+            for (i, guard) in guards.iter().enumerate() {
+                let is_beside = i < first || i >= behind;
+                if !is_beside || left == 0 || guard.parts.is_some() || !changed.contains(&guard.local) {
                     together.push(guard);
+                    continue;
+                }
+                left -= 1;
+                // What is declared first in C closes last.
+                if i < behind {
+                    self.guard_alone(f, guard, &mut out.inside);
+                } else {
+                    alone.push(guard);
                 }
             }
             self.guard_together(f, &together, given, &mut out);
+        } else {
+            alone.extend(guards);
         }
-        let flags: HashSet<LocalId> = together.iter().map(|guard| guard.flag).collect();
-        for guard in guards.iter().filter(|guard| !flags.contains(&guard.flag)) {
+        for guard in alone {
             self.guard_alone(f, guard, &mut out.inside);
         }
         out.before = std::mem::replace(&mut self.out, body);
@@ -12382,8 +12393,10 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     return _res;",
                 p(0)
             ),
-            "std/net::handles_of" => format!("    return kr_net_handles((int)v{}->f_fd);", p(0)),
-            "std/net::number_of" => format!("    return kr_net_share((int)v{}->f_fd);", p(0)),
+            "std/net::readers_of" => format!("    return kr_net_readers((int)v{}->f_fd);", p(0)),
+            "std/net::number_of" => format!("    return kr_net_reads_no_more(kr_net_share((int)v{}->f_fd));", p(0)),
+            "std/net::reads_no_more" => format!("    return kr_net_reads_no_more((int)v{}->f_fd);", p(0)),
+            "std/net::reads_again" => format!("    kr_net_reads_again((int)v{});", p(0)),
             "std/net::TcpStream.share" => format!(
                 "\
     {ret_ct} _out;
@@ -12916,6 +12929,8 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             "std/sync::yield_now" => "    kr_task_yield();".to_string(),
             "std/sync::sleep_ms" => format!("    kr_task_sleep_ms(v{});", p(0)),
             "std/sync::wait_all" => format!("    return kr_tasks_wait(v{});", p(0)),
+            "std/sync::wait_for_visitors" => format!("    return kr_tasks_wait_for(true, v{});", p(0)),
+            "std/sync::serve_visitors" => "    kr_task_serves();".to_string(),
             "std/sync::set_task_limit" => format!("    kr_tasks_limit(v{});", p(0)),
 
             "std/sync::Channel.new" => {

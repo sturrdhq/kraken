@@ -103,6 +103,8 @@ fn main() fails str {
 
 To keep the notes, open a file such as `notes.db` instead of `:memory:`.
 
+A page that [sends its answer bit by bit](std-http.md#send-an-answer-bit-by-bit), or uses a WebSocket, needs `App` for longer than the request. There, start the server with `ServerWith.new(sync.shared(App(db: db)))`.
+
 ## Pages
 
 A [template](std-template.md) keeps the HTML in one place. Text that comes from a visitor goes in with `text`, which makes it safe:
@@ -187,6 +189,39 @@ fn main() fails str {
 - **A task that a page starts**, such as one that sends a mail, can finish too. The same time counts for it.
 - **A connection that stays open**, as with [`Response.stream`](std-http.md#send-an-answer-bit-by-bit), has to end by itself. Its `wait` gives `Stopped` at once, so it can say goodbye.
 - **A host** often waits only 10 to 30 seconds before it ends the program for good. So choose a shorter time than your host does.
+
+The server doesn't wait for a task that `main` has started, because such a task may never end. If one still has work to do, as with a queue, wait for it after `listen`:
+
+```kraken check
+import { Request, Response, ServerWith, Status } from "std/http"
+import "std/sync"
+import { Receiver, Sender } from "std/sync"
+
+fn order(jobs: &Sender[str], request: &Request) -> Response {
+    let what = request.param("what") else "nothing"
+    let _ = jobs.send(what.copy())
+    return Response.text(Status.Ok, "ordered\n")
+}
+
+fn work_on(jobs: &Receiver[str]) {
+    while true {
+        let what = jobs.recv() else { return }
+        print("done:", what)
+    }
+}
+
+fn main() fails str {
+    let jobs = sync.channel[str](100)
+    let from = jobs.receiver
+    let queue = sync.spawn(|| work_on(&from))
+    let mut server = ServerWith.new(jobs.sender)
+    try server.get("/order/:what", order)
+    try server.listen("127.0.0.1", 8080)
+    queue.wait()
+}
+```
+
+The queue ends by itself. After `listen`, the server and its `Sender` are gone, so `recv` gives `none` as soon as all jobs are done.
 
 ## Go online
 
