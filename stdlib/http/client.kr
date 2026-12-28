@@ -381,7 +381,7 @@ pub struct Call {
         let safe = TlsStream.upgrade(stream, host, "http/1.1", &list, left_ms(ends_at)) else err {
             if ends_at >= 0 && left_ms(ends_at) == 0 { fail self.too_slow(address) }
             if err.contains("certificate") { fail CallError.NotTrusted(address.place(), err) }
-            fail CallError.NotConnected(address.place(), err)
+            fail CallError.NotConnected(address.place(), at_the_start(err))
         }
         return Wire.Safe(safe)
     }
@@ -591,6 +591,17 @@ pub struct Answer {
     pub fn json[T](&self) -> T fails CallError {
         return json.parse(&self.text()) else err { fail CallError.NotJson(err) }
     }
+}
+
+/// Why TLS hasn't started. The runtime has only these texts for a server that has ended the connection, and alone they
+/// sound as if there had never been one.
+fn at_the_start(reason: str) -> str {
+    let ended = "the server ended the connection at the start of TLS"
+    if reason == "The connection was cut off before its end" { return str(ended) }
+    if reason == "Connection reset by peer" || reason == "Broken pipe" {
+        return f"{ended} ({reason})"
+    }
+    return reason
 }
 
 /// Why a call didn't work. With `WrongCall`, `NoSuchHost`, `NotConnected` and `NotTrusted`, the server has not
