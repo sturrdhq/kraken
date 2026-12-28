@@ -141,6 +141,7 @@ USUAL = {
     "canstore": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 1),
     # In the long run, the compiler is too careful with some of the generated programs.
     "movedpointer": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 0.8),
+    "leaveblock": (r"^(?P<done>\d+) of (?P<all>\d+) correct programs were accepted", 1, 1),
     "taskfuzz": (SOME, 30, 0.3),
     "heldfuzz": (SOME, 20, 0.5),
     # Most of its programs are wrong, and both compilers refuse them.
@@ -837,6 +838,11 @@ def main():
         (
             "movedpointer",
             [py, os.path.join(FUZZ_DIR, "movedpointer.py"), kraken, os.path.join(tmp, "moved")] + ["--quick"] * args.quick,
+            lambda out: [],
+        ),
+        (
+            "leaveblock",
+            [py, os.path.join(FUZZ_DIR, "leaveblock.py"), kraken, os.path.join(tmp, "leave")] + ["--quick"] * args.quick,
             lambda out: [],
         ),
         (
