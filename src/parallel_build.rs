@@ -332,7 +332,14 @@ pub(crate) const APART: &[&str] =
 /// `-mno-outline`: for ARM, Apple's clang moves equal pieces of code into small functions of their own to save space,
 /// also out of loops, and each round then has two jumps more. Without that, the code of most programs changes by less
 /// than 1%. In small ones it can be 4% bigger.
-pub(crate) const FAST: [&str; 3] = ["-O3", "-fno-math-errno", "-mno-outline"];
+/// `-falign-functions=64`: each function starts at a new part of 64 bytes, which is how much a processor with x86-64 loads
+/// at once. Without that, a change anywhere in a program moves all functions behind it, and the same loop can then take
+/// up to 10% longer. The code gets 1 to 4% bigger.
+pub(crate) const FAST: &[&str] = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    &["-O3", "-fno-math-errno", "-mno-outline", "-falign-functions=64"]
+} else {
+    &["-O3", "-fno-math-errno", "-mno-outline"]
+};
 
 /// For a debugger, in a debug build. `calls.rs` reads version 4 too.
 pub(crate) const DEBUG: &str = "-gdwarf-4";
@@ -600,6 +607,17 @@ const MAX_SHARED_FN: usize = 800;
 /// more calls would nearly always be for nothing.
 const MAX_SHARED_CALLS: usize = 8;
 
+/// The same for a function that only calculates, without a jump or a call. Its code is long in C and short for the
+/// processor: `fe_sq` of `std/crypto` has 4,900 bytes, and `x25519` takes 15 % longer if it is in another file. `fe_mul` has
+/// 6,600. With a copy of that one too, `sign` is 11 % faster, but the program is 45 KB larger on Linux.
+const MAX_SHARED_CALCULATION: usize = 6000;
+
+/// True if the function only calculates, from its start to its end.
+fn is_calculation(function: &str) -> bool {
+    let body = function.split_once('\n').map_or("", |(_, body)| body);
+    !body.contains("goto ") && !body.contains("KR_UNLIKELY(") && number_of_calls(function) == 0
+}
+
 /// The bytes of C in a function that clang makes code from. What only declares a variable or tells clang what is always
 /// true doesn't count, and neither do the marks in front of calls. A long name counts like a short one: the ones of the
 /// library often have more than 40 bytes.
@@ -757,7 +775,8 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
             size += function.size;
             // A variable that is `static` in a function must not exist twice.
             let body = &function.text[function.text.find('{').unwrap_or(0)..];
-            if size > MAX_SHARED_FN || function.text.contains("KR_NOINLINE") || body.contains("static ") {
+            let most = if names.is_empty() && is_calculation(function.text) { MAX_SHARED_CALCULATION } else { MAX_SHARED_FN };
+            if size > most || function.text.contains("KR_NOINLINE") || body.contains("static ") {
                 return None;
             }
             for word in generated_names(function.text).filter(|word| own[first.file].contains(word)) {
@@ -1414,6 +1433,7 @@ KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic(const char* msg
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at);
+KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_bytes(const char* of, size_t bytes, size_t idx, bool below, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD KR_NOMERGE extern _Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at);
@@ -1489,6 +1509,7 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_panic_at kr_rt_panic_at
 #define kr_panic_oob kr_rt_panic_oob
 #define kr_panic_array_oob kr_rt_panic_array_oob
+#define kr_panic_bytes kr_rt_panic_bytes
 #define kr_panic_assert kr_rt_panic_assert
 #define kr_panic_part kr_rt_panic_part
 #define kr_panic_room kr_rt_panic_room
@@ -1566,7 +1587,8 @@ KR_UNUSED static inline KrStr kr_str_clone(KrStr s) {
     return kr_str_from_view(kr_str_as_view(&s));
 }
 KR_UNUSED static KrStr kr_str_fit(KrStr s) {
-    if (s.cap > s.len) {
+    size_t spare = s.cap - s.len;
+    if (spare > 0 && (s.cap <= 512 || spare >= 1024 || spare > s.len)) {
         s.ptr = (uint8_t*)kr_xrealloc(s.ptr, s.cap, s.len);
         s.cap = s.len;
     }
@@ -1987,6 +2009,7 @@ _Noreturn void kr_rt_panic(const char* msg) { kr_panic(msg); }
 _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at) { kr_panic_at(msg, at); }
 _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_oob(idx, len, at); }
 _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_array_oob(idx, len, at); }
+_Noreturn void kr_rt_panic_bytes(const char* of, size_t bytes, size_t idx, bool below, size_t len, const KrAt* at) { kr_panic_bytes(of, bytes, idx, below, len, at); }
 _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at) { kr_panic_assert(msg, at); }
 _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at) { kr_panic_part(from, to, len, at); }
 _Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at) { kr_panic_room(more, one, many, at); }
@@ -2461,11 +2484,29 @@ fn main() {
         if release {
             let names = Command::new("nm").arg(out_bin).output().unwrap();
             assert!(names.status.success());
-            assert!(!String::from_utf8(names.stdout).unwrap().contains("OUTLINED"), "clang moved code into its own functions");
+            let names = String::from_utf8(names.stdout).unwrap();
+            assert!(!names.contains("OUTLINED"), "clang moved code into its own functions");
+            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                all_start_at_a_multiple_of_64(&names);
+            }
         }
         let out = Command::new(out_bin).output().unwrap();
         assert!(out.status.success());
         (stats, String::from_utf8(out.stdout).unwrap())
+    }
+
+    /// `names` is what `nm` says about a program. The code for a crash is only small.
+    fn all_start_at_a_multiple_of_64(names: &str) {
+        let own = names.lines().filter_map(|line| match line.split(' ').collect::<Vec<_>>()[..] {
+            [place, "t" | "T", name] if name.starts_with("kr_") => {
+                Some((u64::from_str_radix(place, 16).unwrap(), name))
+            }
+            _ => None,
+        });
+        let own: Vec<(u64, &str)> = own.filter(|(_, name)| !KRAKEN_CALLS_C.contains(&format!(" {name}("))).collect();
+        assert!(!own.is_empty(), "no functions: {names}");
+        let others: Vec<_> = own.iter().filter(|(place, _)| place % 64 != 0).collect();
+        assert!(others.is_empty(), "{others:?}");
     }
 
     #[test]
@@ -2649,7 +2690,7 @@ fn main() {
             "int kr_fn_table(int v0) {\n    static const int _kr_aconst_0[1] = { 1 };\n    return _kr_aconst_0[v0];\n}\n",
             "static int kr_total;\nint kr_fn_state(int v0) {\n    return kr_total += v0;\n}\n",
             "int kr_fn_count(int v0) {\n    static int count = 0;\n    return count += v0;\n}\n",
-            &format!("int kr_fn_large(int v0) {{\n{}    return v0;\n}}\n", "    v0 = v0 * 3 + 1;\n".repeat(60)),
+            &format!("int kr_fn_large(int v0) {{\n    if (v0 < 3) goto bb1;\n{}bb1:;\n    return v0;\n}}\n", "    v0 = v0 * 3 + 1;\n".repeat(60)),
             "KR_NOINLINE int kr_fn_cold(int v0) {\n    return v0;\n}\n",
             // A static function that cannot be read, because of the bracket before its name.
             "__attribute__((unused)) static int kr_odd(int v0) {\n    return v0;\n}\n",
@@ -2665,6 +2706,25 @@ fn main() {
         let copy = "extern inline __attribute__((gnu_inline)) ";
         let (start, rest) = start.split_at(start.len() - 1);
         assert_eq!(files[1], format!("{start}{copy}{last}{step}{twice}{copy}{small}{rest}{caller}"));
+    }
+
+    #[test]
+    fn a_long_calculation_is_copied() {
+        let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+        let step = "    v0 = v0 * 3 + 1;\n";
+        let is_copied = |lines: &str| {
+            let header = "extern int kr_fn_sum(int v0);\nextern int kr_fn_caller(int v0);\n";
+            let first = format!("{start}int kr_fn_sum(int v0) {{\n{lines}    return v0;\n}}\n");
+            let files = with_copies_to_inline(header, &[&first, &format!("{start}int kr_fn_caller(int v0) {{\n    return kr_fn_sum(v0);\n}}\n")]);
+            files[1].contains("gnu_inline)) int kr_fn_sum(")
+        };
+        // It has more than `MAX_SHARED_FN`.
+        let long = step.repeat(MAX_SHARED_FN / step.trim().len() + 1);
+        assert!(is_copied(&long));
+        assert!(!is_copied(&format!("    if (v0 < 3) goto bb1;\n{long}bb1:;\n")));
+        assert!(!is_copied(&format!("{long}    v0 = kr_fn_other(v0);\n")));
+        assert!(!is_copied(&format!("{long}    if (KR_UNLIKELY(v0 > 9)) v0 = 3;\n")));
+        assert!(!is_copied(&step.repeat(MAX_SHARED_CALCULATION / step.trim().len() + 1)));
     }
 
     #[test]

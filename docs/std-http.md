@@ -234,6 +234,7 @@ Everything in `std/http`:
 | :--- | :--- |
 | [`to_bytes`](#to_bytes) | Returns the bytes of a text. |
 | [`to_text`](#to_text) | Returns the text that these bytes are, or `none` if they aren't valid UTF-8. |
+| [`get`](#get) | Loads an address, such as `http.get("https://example.com")`. |
 | [`parse_form`](#parse_form) | Reads a form that was sent as `multipart/form-data`, which is the way to send files. |
 | [`mime_type`](#mime_type) | Returns what kind of file this is, for the `Content-Type` header. |
 | [`serve`](#serve) | Answers all requests with one function, until the program is asked to stop. |
@@ -241,6 +242,9 @@ Everything in `std/http`:
 | [`parse_query`](#parse_query) | Reads the part of an address after the `?`, or a form that a browser sent as `application/x-www-form-urlencoded`. |
 | [`percent_decode`](#percent_decode) | Replaces each `%` and the two digits after it by the byte that they stand for: `a%20b` becomes `a b`. |
 | [`percent_encode`](#percent_encode) | Makes a text safe for one part of a path, or for a name or value after the `?`: `a b/c` becomes `a%20b%2Fc`. |
+| [`Call`](#call) | A call to a server. |
+| [`Answer`](#answer) | What a server has sent back, all of it. |
+| [`CallError`](#callerror) | Why a call didn't work. |
 | [`Connection`](#connection) | A connection that has left HTTP, such as for WebSockets. |
 | [`SameSite`](#samesite) | Which requests that start on another website get a cookie. |
 | [`Cookie`](#cookie) | A cookie for the browser to keep, see `Response.set_cookie`. |
@@ -282,6 +286,14 @@ fn to_text(bytes: &[u8]) -> str?
 ```
 
 Returns the text that these bytes are, or `none` if they aren't valid UTF-8.
+
+### get
+
+```api
+fn get(address: &str) -> Answer fails CallError
+```
+
+Loads an address, such as `http.get("https://example.com")`. See `Call` for everything else.
 
 ### parse_form
 
@@ -374,6 +386,267 @@ fn percent_encode(text: &str) -> str
 Makes a text safe for one part of a path, or for a name or value after the `?`: `a b/c` becomes
 `a%20b%2Fc`.
 
+## Call
+
+```api
+struct Call
+```
+
+A call to a server. It is made first, and then sent:
+
+```api
+let question = Question(text: str("How are you?"))
+let reply: Reply = try Call.post("https://api.example.com/ask")
+    .bearer(&key)
+    .json(&question)
+    .read_json()
+```
+
+- A call ends after 60 seconds, and an answer can have 10 MB. See `timeout_ms` and `max_bytes`.
+- An answer such as 404 or 500 is an error, `CallError.Status`, with the whole answer in it. See `any_status`.
+- `GET` and `HEAD` follow up to 10 redirects. To another server, no headers go along that you have set, apart from
+  `accept`, `accept-language` and `user-agent`.
+- If something is wrong with the address or a header, `send` says so, and nothing is sent.
+
+### Call.new
+
+```api
+fn new(method: Method, address: &str) -> Call
+```
+
+A call with any method. The functions below are shorter for the usual ones.
+
+### Call.get
+
+```api
+fn get(address: &str) -> Call
+```
+
+Asks for what is at this address.
+
+### Call.head
+
+```api
+fn head(address: &str) -> Call
+```
+
+Asks only for the status and the headers, without the body.
+
+### Call.post
+
+```api
+fn post(address: &str) -> Call
+```
+
+Sends something to this address, such as a form or a question. Set it with `json`, `form` or `body`.
+
+### Call.put
+
+```api
+fn put(address: &str) -> Call
+```
+
+Puts something at this address, and replaces what is there.
+
+### Call.patch
+
+```api
+fn patch(address: &str) -> Call
+```
+
+Changes a part of what is at this address.
+
+### Call.delete
+
+```api
+fn delete(address: &str) -> Call
+```
+
+Deletes what is at this address.
+
+### Call.part
+
+```api
+fn part(self, text: &str) -> Call
+```
+
+Adds one part to the path: `.part("a/b")` adds `/a%2Fb`. Use it for every value that isn't your own, such as a
+name that a visitor has typed. Then the value can't lead to another place, as `../admin` could.
+
+### Call.query
+
+```api
+fn query(self, name: &str, value: &str) -> Call
+```
+
+Adds a name and a value after the `?` of the address. Both can have any text in them.
+
+### Call.header
+
+```api
+fn header(self, name: &str, value: &str) -> Call
+```
+
+Sets a header. If there is one with this name already, it is replaced.
+
+### Call.bearer
+
+```api
+fn bearer(self, token: &str) -> Call
+```
+
+Sends a token, as most services want their keys: `Authorization: Bearer <token>`.
+
+### Call.basic
+
+```api
+fn basic(self, user: &str, password: &str) -> Call
+```
+
+Sends a name and a password.
+
+### Call.json
+
+```api
+fn json[T](self, value: &T) -> Call
+```
+
+Sends a value as JSON.
+
+### Call.form
+
+```api
+fn form(self, name: &str, value: &str) -> Call
+```
+
+Adds a field of a form, as a browser sends it. Each field needs its own `form`.
+
+### Call.body
+
+```api
+fn body(self, content_type: &str, content: [u8]) -> Call
+```
+
+Sends these bytes. If you have already set a `content-type` with `header`, that one counts.
+
+### Call.timeout_ms
+
+```api
+fn timeout_ms(self, ms: int) -> Call
+```
+
+How long all of it can take, with redirects. It is 60 seconds if you say nothing, and a negative number means no
+limit.
+
+### Call.max_bytes
+
+```api
+fn max_bytes(self, count: usize) -> Call
+```
+
+How large the body of the answer can be, also after it is unpacked. It is 10 MB if you say nothing.
+
+### Call.trust
+
+```api
+fn trust(self, trust: &Trust) -> Call
+```
+
+Trusts these certificates, and not those of the system. This is for servers of your own.
+
+### Call.redirects
+
+```api
+fn redirects(self, most: int) -> Call
+```
+
+Follows at most so many redirects. One more is the error `CallError.Moved`.
+
+### Call.any_status
+
+```api
+fn any_status(self) -> Call
+```
+
+Returns every answer, also one such as 404 or 500, or a redirect that isn't followed.
+
+### Call.send
+
+```api
+fn send(&self) -> Answer fails CallError
+```
+
+Sends the call, and waits for the whole answer. The same call can be sent again.
+
+### Call.read_json
+
+```api
+fn read_json[T](&self) -> T fails CallError
+```
+
+Sends the call, and reads the answer as JSON.
+
+## Answer
+
+```api
+struct Answer
+```
+
+What a server has sent back, all of it.
+
+| Field | Meaning |
+| :--- | :--- |
+| `status: int` | The number, such as 200. Some services have numbers of their own, such as 529. |
+| `headers: Headers` | The headers that the server has sent. |
+| `body: [u8]` | The body as bytes. See `text` and `json`. |
+| `address: str` | Where it came from, after all redirects. |
+
+### Answer.text
+
+```api
+fn text(&self) -> str
+```
+
+Returns the body as text. Each byte that can't be a part of UTF-8 becomes a `�`.
+
+### Answer.json
+
+```api
+fn json[T](&self) -> T fails CallError
+```
+
+Reads the body as JSON.
+
+## CallError
+
+```api
+enum CallError
+```
+
+Why a call didn't work. With `WrongCall`, `NoSuchHost`, `NotConnected` and `NotTrusted`, the server has not
+received it. So then it is safe to send it again, also if it pays something. With all others it isn't.
+
+| Variant | Meaning |
+| :--- | :--- |
+| `WrongCall(reason: str)` | Something is wrong with the call itself, such as a line end in a header. |
+| `NoSuchHost(host: str)` | There is no server with this name, or the name can't be looked up. |
+| `NotConnected(host: str, reason: str)` | The server can't be reached, for example because nothing listens there. |
+| `NotTrusted(host: str, reason: str)` | The certificate of the server isn't good. |
+| `TooSlow(host: str, limit_ms: int)` | It took longer than `timeout_ms`. |
+| `TooLarge(host: str, limit: usize)` | The answer has more than `max_bytes`. |
+| `Broken(host: str, reason: str)` | The connection ended too early, or the answer breaks the rules of HTTP. |
+| `Moved(address: str, reason: str)` | The server sends us to another address, and the call can't just follow. |
+| `Status(Answer)` | The server has answered, but not with a status from 200 to 299. |
+| `NotJson(json.ParseError)` | The answer isn't the JSON that was expected. |
+
+### CallError.is_status
+
+```api
+fn is_status(&self, status: int) -> bool
+```
+
+Whether the server has answered with this status, such as 404.
+
 ## Connection
 
 ```api
@@ -399,7 +672,7 @@ fn echo(conn: Connection) {
 ```
 
 A task that waits needs 12 to 21 KB. For many connections that are silent most of the time, use `park_with`, which
-needs less than 1 KB for each. The connection closes when it goes out of scope.
+needs less than 1 KB for each. The connection closes when its last handle goes out of scope.
 
 ### Connection.new
 
@@ -436,7 +709,7 @@ Waits up to `timeout_ms` (negative for no limit) until there is something to rea
 - `Ready`: something is there, or the other side has ended the connection. Then `read` returns `0`.
 - `TimedOut`: nothing has arrived in that time.
 - `Stopped`: the program should stop, and nothing is there to read. This is the moment to say goodbye.
-- `Closed`: `close_now` has closed this connection, or the system can't wait for it.
+- `Closed`: this handle has been given back with `close_now`, or the system can't wait for it.
 
 ### Connection.read
 
@@ -453,7 +726,12 @@ them (negative for no limit). `0` is the end of the connection.
 fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str
 ```
 
-Writes all of `data` within `timeout_ms` (negative for no limit).
+Writes all of `data` within `timeout_ms` (negative for no limit). If another handle is writing, this first waits
+for its end, and the time only starts then. So it can take much longer than `timeout_ms`, and `shutdown` ends
+both.
+
+After an error, also when the time is over, part of `data` may have been sent. So if there are several handles,
+none of them can write any more.
 
 ### Connection.write_str
 
@@ -461,7 +739,7 @@ Writes all of `data` within `timeout_ms` (negative for no limit).
 fn write_str(&mut self, text: &str, timeout_ms: int) fails str
 ```
 
-Writes all of `text` within `timeout_ms` (negative for no limit).
+Writes all of `text` within `timeout_ms`. See `write_all`.
 
 ### Connection.write_parts
 
@@ -469,7 +747,8 @@ Writes all of `text` within `timeout_ms` (negative for no limit).
 fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str
 ```
 
-See `net.TcpStream.write_parts`.
+Writes `first` and then `rest`. The time starts again after every `part` bytes. See `write_all` and
+`net.TcpStream.write_parts`.
 
 ### Connection.write_some
 
@@ -477,7 +756,8 @@ See `net.TcpStream.write_parts`.
 fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str
 ```
 
-See `net.TcpStream.write_some`.
+Writes as much of both as there is room for, and never waits. While another handle writes, it fails with
+`Another handle is writing`, and the connection is still good. See `net.TcpStream.write_some`.
 
 ### Connection.shutdown_write
 
@@ -486,7 +766,32 @@ fn shutdown_write(&mut self, _timeout_ms: int) fails str
 ```
 
 Says that no more will be written. Reading still works. `timeout_ms` is for an encrypted connection, which
-has to send something for that.
+has to send something for that. If another handle is writing, this first waits for its end, which can take
+longer than `timeout_ms`.
+
+### Connection.clone_handle
+
+```api
+fn clone_handle(&self) -> Connection
+```
+
+Returns another handle for the same connection, so that one task can read while others write. Two that write at
+once wait for each other. The connection stays open until the last handle is gone.
+
+Only one of them should read, because whoever reads first gets the next bytes, also those that arrived early.
+
+### Connection.shutdown
+
+```api
+fn shutdown(&self)
+```
+
+Ends the connection at once for all handles and in both directions, such as for somebody who is too slow. Whoever
+waits on it wakes up with `Ready`, as if the other side had left: `read` returns `0` or fails, on Linux after the
+bytes that were already there. Writing fails.
+
+What was written before can get lost: if the other side sends anything after this, Linux resets the connection.
+For a clean end, use `shutdown_write`.
 
 ### Connection.close_now
 
@@ -494,7 +799,8 @@ has to send something for that.
 fn close_now(&mut self, timeout_ms: int)
 ```
 
-Closes the connection now, and waits up to `timeout_ms` until the other side has got everything.
+Gives back this handle now. If it is the last one, this closes the connection, and waits up to `timeout_ms` until
+the other side has got everything.
 
 ### Connection.park
 
@@ -1120,6 +1426,47 @@ address that comes from somebody else.
 Never use a whole address from a visitor, also not if it starts with `/`. To a browser,
 `//b.example` and `/\b.example` are both another website.
 
+### Response.take_over
+
+```api
+fn take_over(protocol: &str, run: fn(Connection)) -> Response
+```
+
+Leaves HTTP, such as for a WebSocket: the server says that both sides speak `protocol` from now on, and then `run`
+gets the connection.
+
+```api
+fn echo(_request: &Request) -> Response { return Response.take_over("echo", talk) }
+
+fn talk(conn: Connection) {
+    let mut conn = conn
+    // `Ready`: there is something to read. The others: a minute of silence, or the server stops.
+    while conn.wait(60000) == WakeReason.Ready {
+        let mut data: [u8] = []
+        let size = conn.read(&mut data, 4096, 0) else _ { return }
+        if size == 0 { return }
+        conn.write_all(&data, 10000) else _ { return }
+    }
+    conn.write_str("bye\n", 1000) else _ { return }
+}
+```
+
+If the request didn't ask for this protocol, the visitor gets `426 Upgrade Required` and `run` isn't called. If
+too many connections are taken over already, it is `503 Service Unavailable`, see
+`ServerConfig.max_taken_connections`.
+
+A panic in `run` ends only this visitor. If you have made more handles with `Connection.clone_handle`, the
+connection stays open until the last one is gone or calls `shutdown`.
+
+The limits of the server don't count for the connection any more. So give each wait a time, because a visitor who
+is gone doesn't always say so.
+
+When the server stops, `wait` returns `Stopped`. What you still do then, such as waiting for the answer to a
+goodbye, has to take less time than `ServerConfig.shutdown_timeout_ms`, or `listen` fails.
+
+While `run` waits, it keeps its task, which needs 12 to 21 KB. For many connections that are silent most of the
+time, use `Connection.park_with`, which needs less than 1 KB for each.
+
 ### Response.set_cookie
 
 ```api
@@ -1237,6 +1584,7 @@ The times are in milliseconds, and one day at most.
 | `max_waiting_bytes: usize` | How many bytes can wait in the whole server: the parts of requests that have arrived, and responses whose visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress for at least 2 seconds. It begins with the size that needs the most memory together, for example many large responses, and there with the longest time without progress. Less than 64 KB isn't progress. If nobody is that silent, a new request becomes a 503, and so does a new response of more than 64 KB. A smaller one that has to wait ends in the middle then. The system reports only in steps of up to 1 to 2 MB what somebody has read, so a very slow visitor can look silent too. What `Response.shared_file` sends doesn't count, because it is in memory only once. |
 | `shutdown_timeout_ms: int` | How much time the visitors who are being served still have when the server has to stop. It is always at least 100 ms. |
 | `max_requests_per_conn: int` | How many requests can come over one connection. 0 is for any number. |
+| `max_taken_connections: int` | How many connections can be taken over at once, see `Response.take_over`. The next visitor who wants that gets a 503. 0 is for none. The ones that wait without a task count too. Each one with a task also counts for the limit of tasks, which is 16384 on many Linux computers. If they took all of them, nobody would get a normal page. |
 | `handle_signals: bool` | Whether the server stops cleanly after Ctrl+C, and when the system asks the program to end. |
 | `add_date_header: bool` | Whether each response gets the header `Date`, if it doesn't have it yet. |
 
@@ -1511,6 +1859,7 @@ How a request went. These are the codes that a server can end a request with.
 
 | Variant | Meaning |
 | :--- | :--- |
+| `SwitchingProtocols` | 101 |
 | `Ok` | 200 |
 | `Created` | 201 |
 | `Accepted` | 202 |

@@ -29,7 +29,7 @@ use crate::ir::{
     Printed, SHOW, is_way_from_c,
 };
 use crate::kept_branches::kept_branches;
-use crate::names::module_of;
+use crate::names::{module_of, outermost};
 use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
@@ -39,8 +39,8 @@ use crate::runtime::{
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
 use crate::types::{
-    CLayout, CPlace, ConstVal, FloatType, FnType, IntType, ItemsOp, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
-    is_shown_in_steps, is_view,
+    CLayout, CPlace, ConstVal, FloatType, FnType, IntType, ItemsOp, ListOp, NumberOp, TEXT_OF, TextOp, Type, TypeRegistry,
+    is_nullable_pointer, is_shown_in_steps, is_view,
 };
 
 /// How a value of a type lies in memory.
@@ -753,6 +753,7 @@ struct CGenerator<'a> {
     maps: Vec<(Type, Type)>,
     /// The ones that the program calls `get_or_insert` of.
     maps_with_get_or_insert: Vec<(Type, Type)>,
+    number_ops: Vec<NumberOp>,
     map_set: HashSet<(Type, Type)>,
     optionals: Vec<Type>,
     opt_set: HashSet<Type>,
@@ -918,6 +919,7 @@ impl<'a> CGenerator<'a> {
             array_set: HashSet::new(),
             maps: Vec::new(),
             maps_with_get_or_insert: Vec::new(),
+            number_ops: Vec::new(),
             map_set: HashSet::new(),
             optionals: Vec::new(),
             opt_set: HashSet::new(),
@@ -1518,6 +1520,12 @@ impl<'a> CGenerator<'a> {
                 self.register_type(&Type::List(Box::new(elem_ty.clone())));
             }
             IrInst::Reserve { ty, .. } => self.register_type(ty),
+            IrInst::ReadNumber { op, data_ty, .. } | IrInst::WriteNumber { op, data_ty, .. } => {
+                if !self.number_ops.contains(op) {
+                    self.number_ops.push(*op);
+                }
+                self.register_type(data_ty);
+            }
             IrInst::ListJoin { elem_ty, .. } => {
                 self.register_type(&Type::List(Box::new(elem_ty.clone())));
                 self.register_type(&Type::Str);
@@ -1761,6 +1769,7 @@ impl<'a> CGenerator<'a> {
             view if is_view(view) => format!("kr_c_items(({value}).data)"),
             Type::Ref { inner, .. } if matches!(**inner, Type::List(_)) => format!("kr_c_items(({value})->data)"),
             Type::Ref { .. } | Type::Fn(_) => format!("(void*)({value})"),
+            Type::Optional(inner) if inner.as_closure().is_some() => format!("(void*)({value})"),
             Type::Optional(inner) if inner.as_fn().is_some() => format!("(void*)({value}.val)"),
             _ => value,
         }
@@ -2960,6 +2969,7 @@ impl<'a> CGenerator<'a> {
             self.emit_list_change(*op, elem);
         }
         self.emit_reserve_helpers();
+        self.emit_number_ops();
 
         let arrays = self.arrays.clone();
         for (elem, len) in &arrays {
@@ -3101,6 +3111,7 @@ impl<'a> CGenerator<'a> {
             self.emit_list_change(*op, elem);
         }
         self.emit_reserve_helpers();
+        self.emit_number_ops();
 
         // 1b. Monomorphized fixed-size Array methods
         let arrays = self.arrays.clone();
@@ -3455,6 +3466,36 @@ impl<'a> CGenerator<'a> {
             Type::Str | Type::StrView => format!("kr_hash_key_bytes(({val}).ptr, ({val}).len, {salt})"),
             Type::Int(IntType::I128 | IntType::U128) => format!("kr_hash_u128((kr_u128)({val}), {salt})"),
             _ => format!("kr_hash_u64((uint64_t)({val}), {salt})"),
+        }
+    }
+
+    /// The functions for `data.read_u32_le(at)` and `data.write_u32_le(at, n)`, for the ones that the program uses.
+    /// `memcpy` is a macro on the Mac, with a check that keeps clang from writing several numbers at once in a loop.
+    fn emit_number_ops(&mut self) {
+        if self.number_ops.is_empty() {
+            return;
+        }
+        self.out.push_str(
+            "KR_UNUSED static inline uint8_t* kr_bytes_at(uint8_t const* d, size_t len, size_t bytes, size_t idx, bool below, const char* of, const KrAt* at) {\n\
+             \x20   if (KR_UNLIKELY(len < bytes || idx > len - bytes)) kr_panic_bytes(of, bytes, idx, below, len, at);\n\
+             \x20   return (uint8_t*)d + idx;\n\
+             }\n",
+        );
+        for op in &self.number_ops {
+            let (name, bits, bytes) = (op.name(), op.number.bits(), op.bytes());
+            let n = if op.big_first { format!("__builtin_bswap{bits}(n)") } else { "n".to_string() };
+            if op.writes {
+                write!(
+                    self.out,
+                    "KR_UNUSED static inline void kr_{name}(uint8_t* d, uint{bits}_t n) {{\n    uint{bits}_t ordered = {n};\n    __builtin_memcpy(d, &ordered, {bytes});\n}}\n"
+                )
+            } else {
+                write!(
+                    self.out,
+                    "KR_UNUSED static inline uint{bits}_t kr_{name}(uint8_t const* d) {{\n    uint{bits}_t n;\n    __builtin_memcpy(&n, d, {bytes});\n    return {n};\n}}\n"
+                )
+            }
+            .unwrap();
         }
     }
 
@@ -8214,6 +8255,46 @@ impl<'a> CGenerator<'a> {
         if auto_deref { p } else { format!("&({p})") }
     }
 
+    /// A pointer to the bytes at `index` in `data`, after the check that all of them are there.
+    fn bytes_at(
+        &self,
+        f: &IrFunction,
+        op: NumberOp,
+        (data, auto_deref, data_ty): (&IrPlace, bool, &Type),
+        (index, bounds_elided): (LocalId, bool),
+        at: Span,
+    ) -> String {
+        let hoisted = match data {
+            IrPlace::Local(id) => self.hoisted_bufs.get(id).filter(|hb| !hb.is_str && hb.is_ref == auto_deref),
+            IrPlace::Deref(id) => self.hoisted_bufs.get(id).filter(|hb| !hb.is_str && hb.is_ref && !auto_deref),
+            _ => None,
+        };
+        let (of, start, len) = if let Some(hb) = hoisted {
+            ("list", hb.ptr_name.clone(), hb.len_name.clone())
+        } else if let Type::Array(_, len) = data_ty {
+            let array = self.emit_place(data, op.writes);
+            let start = match (*len, auto_deref) {
+                (0, _) => "NULL".to_string(),
+                (_, true) => format!("({array})->data"),
+                (_, false) => format!("({array}).data"),
+            };
+            ("array", start, format!("{len}ULL"))
+        } else if let Some(view) = self.view_of(data, auto_deref as usize, op.writes) {
+            ("list", format!("{view}.data"), format!("{view}.len"))
+        } else {
+            let list = self.emit_place(data, op.writes);
+            let part = if auto_deref { "->" } else { "." };
+            ("list", format!("({list}){part}data"), format!("({list}){part}len"))
+        };
+        let ty = &f.locals[index].ty;
+        let idx = emit_index_to_size_t(ty, index);
+        if bounds_elided {
+            return format!("{start} + {idx}");
+        }
+        let below = matches!(ty, Type::Int(int) if int.is_signed() && int.bits() <= 64);
+        format!("kr_bytes_at({start}, {len}, {}, {idx}, {below}, \"{of}\", {})", op.bytes(), self.at(at))
+    }
+
     /// Calls a function of `runtime/text.h`. The ones that can fail give an optional here.
     fn emit_text_op(&mut self, dst: Option<LocalId>, op: TextOp, args: &[LocalId]) {
         let parts: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
@@ -8858,6 +8939,15 @@ impl<'a> CGenerator<'a> {
                     let lp = self.emit_place_container_ptr(list, *auto_deref);
                     writeln!(self.out, "    kr_list_{m}_swap({lp}, {ie}, {je}, {at});").unwrap();
                 }
+            }
+            IrInst::ReadNumber { dst, op, data, auto_deref, data_ty, index, bounds_elided, at } => {
+                let from = self.bytes_at(f, *op, (data, *auto_deref, data_ty), (*index, *bounds_elided), *at);
+                writeln!(self.out, "    v{dst} = kr_{}({from});", op.name()).unwrap();
+            }
+            IrInst::WriteNumber { op, data, auto_deref, data_ty, index, val, bounds_elided, at } => {
+                let to = self.bytes_at(f, *op, (data, *auto_deref, data_ty), (*index, *bounds_elided), *at);
+                let n = self.val_expr(*val);
+                writeln!(self.out, "    kr_{}({to}, {n});", op.name()).unwrap();
             }
             IrInst::ArrayInit { dst, elems, .. } => {
                 if elems.is_empty() {
@@ -10613,7 +10703,14 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         if self.waits_in_c.is_empty() || self.local_type(arg).in_sum().as_fn().is_none() {
             return false;
         }
-        let name = f.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
+        let insts = || f.blocks.iter().flat_map(|block| &block.insts);
+        // If C can also get a null, the address is in an optional value.
+        let some = insts().find_map(|inst| match inst {
+            IrInst::MakeSome { dst, val, .. } if *dst == arg => Some(*val),
+            _ => None,
+        });
+        let arg = some.unwrap_or(arg);
+        let name = insts().find_map(|inst| match inst {
             IrInst::Const { dst, value: IrConst::Function(name) } if *dst == arg => Some(&name[..]),
             _ => None,
         });
@@ -10693,7 +10790,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         for (i, (a, first, changes)) in pointers.iter().enumerate() {
             for (b, second, _) in pointers[i + 1..].iter().filter(|(_, _, other)| *changes || *other) {
                 let both = format!("`{first}` and `{second}` in {shown}");
-                let message = format!("C gave the same value for {both}, and one of them can change it");
+                let message = format!("C gave the same memory for {both}, and one of them can change it");
                 let part = |a, b| format!("(uintptr_t)v{a} < (uintptr_t)v{b} + sizeof(*v{b})");
                 let test = format!("v{a} != NULL && {} && {}", part(a, b), part(b, a));
                 writeln!(self.out, "    if (KR_UNLIKELY({test})) kr_fatal(\"{message}\");").unwrap();
@@ -11662,6 +11759,16 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     return _res;",
                 p(0)
             ),
+            "std/net::TcpStream.clone_handle" => format!(
+                "\
+    {ret_ct} _out;
+    _out.f_fd = kr_net_share((int)v{0}->f_fd);
+    _out.f_peer_ip = kr_str_clone(v{0}->f_peer_ip);
+    _out.f_peer_port = v{0}->f_peer_port;
+    return _out;",
+                p(0)
+            ),
+            "std/net::TcpStream.shutdown" => format!("    kr_net_end((int)v{}->f_fd);", p(0)),
             "std/net::TcpStream.close_now" | "std/net::UnixStream.close_now" => format!(
                 "\
     if (v{0}->f_fd >= 0) {{
@@ -12579,14 +12686,6 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     }
 }
 
-/// The function that a closure is in: `main` for `closure 1 in closure 2 in main`.
-fn outermost(mut name: &str) -> &str {
-    while let Some((_, rest)) = name.split_once(" in ").filter(|_| name.starts_with("closure ")) {
-        name = rest;
-    }
-    name
-}
-
 /// Writes a name such as `Stack[i64]` with only letters, digits and `_`. Different names always give
 /// different results, because every `_` starts a pair that stands for one character.
 fn escape(name: &str) -> String {
@@ -12859,6 +12958,10 @@ fn std_tls_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<
         "TlsStream.shutdown_write" => {
             fallible_unit(ret_ct, &format!("{closed} ? EBADF : kr_tls_end_writing({}, v{})", own("KrTls"), p(1)))
         }
+        "TlsStream.wait" => {
+            fallible_unit(ret_ct, &format!("{closed} ? EBADF : kr_tls_wait_to_read({}, v{})", own("KrTls"), p(1)))
+        }
+        "TlsStream.shutdown" => format!("    if (!({closed})) kr_tls_end_all({});", own("KrTls")),
         "TlsStream.clone_handle" => {
             another("KrTls", "kr_tls_share")
                 + &format!(
@@ -13462,14 +13565,10 @@ fn is_wide(ty: &Type) -> bool {
 }
 
 fn emit_index_to_size_t(ty: &Type, id: LocalId) -> String {
-    match ty {
-        Type::Int(IntType::I128) => {
-            format!("((v{id} < 0 || v{id} > (kr_i128)SIZE_MAX) ? SIZE_MAX : (size_t)v{id})")
-        }
-        Type::Int(IntType::U128) => {
-            format!("((v{id} > (kr_u128)SIZE_MAX) ? SIZE_MAX : (size_t)v{id})")
-        }
-        _ => format!("(size_t)v{id}"),
+    match is_wide(ty) {
+        // A negative number also has something in its upper half. This one question is faster than two comparisons.
+        true => format!("(KR_UNLIKELY((kr_u128)v{id} >> 64 != 0) ? SIZE_MAX : (size_t)v{id})"),
+        false => format!("(size_t)v{id}"),
     }
 }
 
@@ -14279,6 +14378,24 @@ fn classify_inst_for_hoist(
             classify_place_for_hoist(object, true, shapes, alias_to_root, tracker);
             disq!(*more);
         }
+        IrInst::ReadNumber { dst: value, op, data, auto_deref, index, .. }
+        | IrInst::WriteNumber { val: value, op, data, auto_deref, index, .. } => {
+            disq!(*value);
+            disq!(*index);
+            let id = match data {
+                IrPlace::Local(id) | IrPlace::Deref(id) => resolve_alias(*id, alias_to_root),
+                other => return classify_place_for_hoist(other, op.writes, shapes, alias_to_root, tracker),
+            };
+            let is_deref = matches!(data, IrPlace::Deref(_));
+            let fits = |&(_, is_ref, _, is_str): &(Type, bool, bool, bool)| {
+                !is_str && if is_deref { is_ref && !auto_deref } else { is_ref == *auto_deref }
+            };
+            if shapes.get(&id).is_some_and(fits) {
+                tracker.mark_access(id, op.writes);
+            } else {
+                tracker.disqualify(id);
+            }
+        }
         IrInst::ArraySwap { arr, i, j, .. } => {
             classify_place_for_hoist(arr, true, shapes, alias_to_root, tracker);
             disq!(*i);
@@ -14639,6 +14756,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::ArrayRepeat { dst, .. }
         | IrInst::ArrayGet { dst, .. }
         | IrInst::ArrayContains { dst, .. }
+        | IrInst::ReadNumber { dst, .. }
         | IrInst::MapNew { dst, .. }
         | IrInst::MapGetOrInsert { dst, .. }
         | IrInst::MapGet { dst, .. }
@@ -14706,6 +14824,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::Reserve { .. }
         | IrInst::ListSwap { .. }
         | IrInst::ArraySwap { .. }
+        | IrInst::WriteNumber { .. }
         | IrInst::MapSet { .. }
         | IrInst::AssertFail { .. }
         | IrInst::NullFail { .. }
@@ -15913,6 +16032,15 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             visit_place_reads(arr, on_read);
             on_read(*i);
             on_read(*j);
+        }
+        IrInst::ReadNumber { data, index, .. } => {
+            visit_place_reads(data, on_read);
+            on_read(*index);
+        }
+        IrInst::WriteNumber { data, index, val, .. } => {
+            visit_place_reads(data, on_read);
+            on_read(*index);
+            on_read(*val);
         }
         IrInst::MapSet { map, key, val, .. } | IrInst::MapGetOrInsert { map, key, val, .. } => {
             visit_place_reads(map, on_read);

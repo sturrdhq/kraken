@@ -186,6 +186,12 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_array_oo
     KR_PANIC_SHOW(at, "array index out of bounds: index %zu, len %zu", idx, len);
 }
 
+/* `bytes` bytes from `idx` on are too many. `below` says that `idx` was a number that can be negative. */
+KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_bytes(const char* of, size_t bytes, size_t idx, bool below, size_t len, const KrAt* at) {
+    below = below && idx > SIZE_MAX / 2u;
+    KR_PANIC_SHOW(at, "%s index out of bounds: %zu bytes at index %s%zu, len %zu", of, bytes, below ? "-" : "", below ? 0u - idx : idx, len);
+}
+
 KR_UNUSED KR_NOINLINE KR_COLD KR_NOMERGE static _Noreturn void kr_panic_room(size_t more, const char* one, const char* many, const KrAt* at) {
     KR_PANIC_SHOW(at, "not enough memory for %zu more %s", more, more == 1u ? one : many);
 }
@@ -1540,9 +1546,11 @@ KR_UNUSED static inline KrStr kr_str_clone(KrStr s) {
 }
 
 /* The text of a list that was given away, without the room that it had for more. Up to 512 bytes, that is a copy if a smaller
- * block is enough. A larger block gets smaller where it is. */
+ * block is enough. A larger block gets smaller where it is. That can take longer than the check for UTF-8, so a larger block
+ * stays as it is, as in Rust, if it has less than 1 KB to spare, and not more than the text is long. */
 KR_UNUSED static KrStr kr_str_fit(KrStr s) {
-    if (s.cap > s.len) {
+    size_t spare = s.cap - s.len;
+    if (spare > 0 && (s.cap <= 512 || spare >= 1024 || spare > s.len)) {
         s.ptr = (uint8_t*)kr_xrealloc(s.ptr, s.cap, s.len);
         s.cap = s.len;
     }
