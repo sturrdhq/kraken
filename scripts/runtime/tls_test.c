@@ -2791,6 +2791,203 @@ static void shared_ends(void) {
 
 /* ---- texts ---- */
 
+/* ---- alerts ---- */
+
+/* None of this may take until the limit, which is 20 seconds everywhere. */
+static void soon(int64_t from, const char* what) { CHECK(ms_since(from) < 10000, what); }
+
+/* Starts TLS with somebody who only sends `count` alerts. With `s` as a server, and without it as a client. */
+static int alerts_first(KrTlsServer* s, int level, int alert, int count, bool leaves, int64_t ms) {
+    int fd;
+    int other;
+    KrTls* t;
+    const uint8_t bytes[] = {21, 3, 3, 0, 2, (uint8_t)level, (uint8_t)alert};
+    pair(&fd, &other);
+    for (int i = 0; i < count; i++) CHECK(write(other, bytes, 7) == 7, "an alert");
+    if (leaves) shutdown(other, SHUT_WR);
+    int err = s != NULL ? kr_tls_accept(s, &fd, ms, &t)
+                        : kr_tls_client(&fd, lit("kraken.test"), lit(""), trust, ms, &t);
+    CHECK(err != 0 && t == NULL && fd == -1, "it does not start");
+    close(other);
+    return err;
+}
+
+/* Every alert, before anything else. The other side stays, so only the alert can end it. */
+static void alerts_start(void) {
+    Pem p = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&p);
+    KrTlsServer* server;
+    IS(kr_tls_server(&cert, 1, lit(""), &server), 0, "server");
+    for (int serves = 0; serves < 2; serves++) {
+        KrTlsServer* s = serves == 1 ? server : NULL;
+        for (int alert = 0; alert <= 121; alert++) {
+            int64_t from = kr_time_timer_ns();
+            /* Level 1 is a warning. TLS goes on after it, so here the other side leaves. A goodbye is one too. */
+            IS(alerts_first(s, 1, alert, 1, alert != 0, 20000), KR_ERR_TLS_CUT, "a goodbye, or a warning");
+            CHECK(alerts_first(s, 2, alert, 1, false, 20000) != ETIMEDOUT, "an error");
+            CHECK(alerts_first(s, 3, alert, 1, false, 20000) != ETIMEDOUT, "no level");
+            soon(from, "an alert");
+        }
+        /* After a few warnings it waits, and does not use the processor. */
+        clock_t used = clock();
+        IS(alerts_first(s, 1, 100, 4, false, 1000), ETIMEDOUT, "it waits");
+        CHECK((clock() - used) / (CLOCKS_PER_SEC / 1000) < 500, "it only waits");
+        CHECK(alerts_first(s, 1, 100, 5, false, 20000) != ETIMEDOUT, "too many warnings");
+    }
+    kr_tls_server_drop(&server);
+    drop_pem(&p);
+}
+
+/* Passes on whole messages. Before the one with the number `at` it adds an alert. */
+typedef struct Sneak {
+    int from;
+    int to;
+    int at;
+    uint8_t alert[7];
+    pthread_t thread;
+} Sneak;
+
+static bool sneak_reads(int fd, uint8_t* to, size_t len) {
+    while (len > 0) {
+        ssize_t n = read(fd, to, len);
+        if (n <= 0) return false;
+        to += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static void* sneaks(void* arg) {
+    Sneak* s = arg;
+    static _Thread_local uint8_t part[5 + 65535];
+    sigset_t pipe_only;
+    sigemptyset(&pipe_only);
+    sigaddset(&pipe_only, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_only, NULL);
+    for (int i = 0;; i++) {
+        if (i == s->at && write(s->to, s->alert, 7) != 7) break;
+        if (!sneak_reads(s->from, part, 5)) break;
+        size_t len = 5 + ((size_t)part[3] << 8 | part[4]);
+        if (!sneak_reads(s->from, part + 5, len - 5) || write(s->to, part, len) != (ssize_t)len) break;
+    }
+    shutdown(s->to, SHUT_WR);
+    shutdown(s->from, SHUT_RD);
+    return NULL;
+}
+
+/* One connection with an alert in it. Returns what the start says. */
+static int alerts_at(KrTlsServer* server, SSL_CTX* with, int version, int at, int level, int alert) {
+    Server s;
+    Visitor v = {.host = "kraken.test", .version = version};
+    int fd;
+    int near;
+    int far = server != NULL ? arrives(&v) : start(&s, with, ENDS);
+    pair(&fd, &near);
+    plain(far);
+    Relay out = {.from = near, .to = far, .step = 4096, .most = SIZE_MAX};
+    Sneak in = {.from = far, .to = near, .at = at, .alert = {21, 3, 3, 0, 2, (uint8_t)level, (uint8_t)alert}};
+    CHECK(pthread_create(&out.thread, NULL, relay, &out) == 0, "thread");
+    CHECK(pthread_create(&in.thread, NULL, sneaks, &in) == 0, "thread");
+    KrTls* t;
+    int64_t from = kr_time_timer_ns();
+    int err = server != NULL ? kr_tls_accept(server, &fd, 20000, &t)
+                             : kr_tls_client(&fd, lit("kraken.test"), lit(""), trust, 20000, &t);
+    if (err == 0) {
+        KrStr got = {NULL, 0, 0};
+        size_t n = 1;
+        for (int more = 0; more == 0 && n > 0;) more = kr_tls_read(t, &got, 100, 20000, &n);
+        kr_str_drop(&got);
+    }
+    kr_tls_finish(&t, 100);
+    soon(from, "an alert in the middle");
+    pthread_join(out.thread, NULL);
+    pthread_join(in.thread, NULL);
+    close(near);
+    close(far);
+    if (server != NULL) gone(&v);
+    else ended(&s);
+    return err;
+}
+
+/* An alert between any two messages, until long after the start. */
+static void alerts_middle(void) {
+    static const uint8_t alerts[][2] = {{1, 0}, {1, 90}, {1, 100}, {2, 0}, {2, 40}, {2, 80}};
+    Pem p = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&p);
+    KrTlsServer* server;
+    IS(kr_tls_server(&cert, 1, lit(""), &server), 0, "server");
+    SSL_CTX* with = settings(HOSTS, 10, NULL, NULL);
+    for (int version = TLS1_2_VERSION; version <= TLS1_3_VERSION; version++) {
+        CHECK(SSL_CTX_set_max_proto_version(with, (uint16_t)version) == 1, "version");
+        for (int serves = 0; serves < 2; serves++) {
+            int early = 0;
+            for (int at = 0; at < 8; at++) {
+                for (size_t i = 0; i < sizeof(alerts) / sizeof(alerts[0]); i++) {
+                    int err = alerts_at(serves == 1 ? server : NULL, with, version, at, alerts[i][0], alerts[i][1]);
+                    if (i == 0 && err == KR_ERR_TLS_CUT) early++;
+                }
+            }
+            /* In TLS 1.3 only the first message isn't encrypted, so a later goodbye from outside is an error. */
+            CHECK(early >= (version == TLS1_2_VERSION ? 2 : 1), "a goodbye in the middle of the start");
+        }
+    }
+    SSL_CTX_free(with);
+    kr_tls_server_drop(&server);
+    drop_pem(&p);
+}
+
+/* What everything else says after an alert. `err` is 0 after a goodbye. */
+static void alerts_then(KrTls* t, int err) {
+    int64_t from = kr_time_timer_ns();
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    for (int i = 0; i < 3; i++) {
+        IS(kr_tls_read(t, &got, 100, 20000, &n), err, "read");
+        CHECK(n == 0, "nothing");
+        parks(t, 20000);
+        woke(0, err, "", "park");
+    }
+    /* Only the other side has ended, so after a goodbye it can still hear something. */
+    IS(kr_tls_write(t, lit("one"), 20000), err, "write");
+    IS(kr_tls_write_some(t, lit("two"), lit(""), &n), err, "write what there is room for");
+    kr_tls_end_writing(t, 20000);
+    CHECK(kr_tls_write(t, lit("three"), 20000) != 0, "we have ended too");
+    IS(kr_tls_read(t, &got, 100, 20000, &n), err, "read once more");
+    kr_tls_finish(&t, 100); /* it waits for the other side to close, which only happens after this */
+    soon(from, "after an alert");
+    kr_str_drop(&got);
+}
+
+static void alerts_after(void) {
+    kr_text_reserve(&woken.got, 1000);
+    meet_start();
+    for (int version = TLS1_2_VERSION; version <= TLS1_3_VERSION; version++) {
+        static const uint8_t alerts[] = {0, 10, 20, 22, 40, 42, 45, 47, 48, 51, 70, 71, 80, 86, 90, 100, 109, 116, 120};
+        for (size_t i = 0; i < sizeof(alerts); i++) {
+            Hand h;
+            KrTls* t = hand_start(&h, version);
+            if (alerts[i] == 0) CHECK(SSL_shutdown(h.ssl) == 0, "goodbye");
+            else SSL_send_fatal_alert(h.ssl, alerts[i]);
+            KrStr bytes = hand_message(&h, lit(""));
+            CHECK(bytes.len > 0, "an alert");
+            hand_sends(&h, bytes.ptr, bytes.len);
+            kr_str_drop(&bytes);
+            int err = 0;
+            if (alerts[i] != 0) {
+                size_t n;
+                KrStr got = {NULL, 0, 0};
+                err = kr_tls_read(t, &got, 100, 20000, &n);
+                CHECK(err != 0 && err != ETIMEDOUT, "an error");
+            }
+            alerts_then(t, err);
+            hand_end(&h);
+        }
+    }
+    meet_end();
+    kr_str_drop(&woken.got);
+    woken.got = (KrStr){NULL, 0, 0};
+}
+
 static void texts(void) {
     for (int err = KR_ERR_TLS_OTHER_KEY; err <= KR_ERR_TLS_CUT; err++) {
         KrStr text = kr_tls_err_text(err);
@@ -2860,7 +3057,11 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "parts") == 0) parts();
     else if (strcmp(mode, "some") == 0) some();
     else if (strcmp(mode, "shared_ends") == 0) both(shared_ends);
-    else if (strcmp(mode, "texts") == 0) texts();
+    else if (strcmp(mode, "alerts") == 0) {
+        both(alerts_start);
+        both(alerts_middle);
+        alerts_after();
+    } else if (strcmp(mode, "texts") == 0) texts();
 #if defined(__APPLE__)
     else if (strcmp(mode, "system_many") == 0) system_many();
     else if (strcmp(mode, "system_late") == 0) both(system_late);
