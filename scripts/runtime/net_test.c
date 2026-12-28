@@ -780,9 +780,26 @@ static void large(void) {
     CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == 20 && got.cap <= 40, "a small message");
     got.len = 0;
     large_arrives(b, a, PART, 0);
-    CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == PART && got.cap == PART, "exactly one part");
+    CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == PART && got.cap == PART, "16 KB");
     large_is(&got, PART);
     CHECK(kr_net_read(a, &got, SIZE_MAX, 0, &n) == ETIMEDOUT && got.cap == PART, "nothing is left");
+
+    /* About as much as one read takes. If it takes just that, it still knows that nothing is left. The report about the
+     * bytes can come after the read, so it has several tries for that. */
+    for (int i = -1; i <= 1; i++) {
+        size_t len = i < 0 ? KR_NET_MOST - 1u : KR_NET_MOST + (size_t)i;
+        bool knows = kr_task_here() == NULL;
+        for (int round = 0; round == 0 || (!knows && round < 200); round++) {
+            kr_str_drop(&got);
+            got = (KrStr){NULL, 0, 0};
+            large_arrives(b, a, len, 0);
+            CHECK(kr_net_read(a, &got, SIZE_MAX, 10000, &n) == 0 && n == len && got.cap <= len + 1, "one read or two");
+            large_is(&got, len);
+            if (kr_poll_is_empty(kr_poll_state(a))) knows = true;
+            CHECK(kr_net_read(a, &got, SIZE_MAX, 0, &n) == ETIMEDOUT, "nothing is left");
+        }
+        CHECK(knows, "it knows that");
+    }
     kr_str_drop(&got);
     got = (KrStr){NULL, 0, 0};
 
@@ -797,6 +814,7 @@ static void large(void) {
     got = (KrStr){NULL, 0, 0};
     large_arrives(b, a, LEN, 0);
     CHECK(kr_net_read(a, &got, 20000, 10000, &n) == 0 && n == 20000, "as much as it wants");
+    CHECK(!kr_poll_is_empty(kr_poll_state(a)), "it doesn't think that this was all");
     CHECK(kr_net_read(a, &got, LEN - 20000, 10000, &n) == 0 && n == LEN - 20000, "the last ones");
     CHECK(got.cap <= 2 * LEN, "not more room than that");
     large_is(&got, LEN);
@@ -809,6 +827,7 @@ static void large(void) {
     got.len = 0;
     large_arrives(b, a, LEN, 0);
     CHECK(kr_net_read(a, &got, 50000, 10000, &n) == 0 && n == 50000, "as much as it wants");
+    CHECK(!kr_poll_is_empty(kr_poll_state(a)), "it doesn't think that this was all");
     CHECK(kr_net_read(a, &got, LEN - 50000, 10000, &n) == 0 && n == LEN - 50000, "the last ones");
     CHECK(got.ptr == place && got.cap == LEN + 1, "in the same place");
     large_is(&got, LEN);
