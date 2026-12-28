@@ -120,10 +120,13 @@ typedef unsigned __int128 kr_u128;
 #define KR_NEVER __builtin_unreachable()
 /* Behind an `if`, so that it stays a branch and becomes no conditional move. */
 #define KR_KEEP_BRANCH __asm__ volatile("")
+/* After a call, so that it doesn't become a jump. */
+#define KR_COMES_BACK __asm__ volatile("")
 #else
 #define KR_ALWAYS(c) ((void)0)
 #define KR_NEVER kr_fatal("unreachable")
 #define KR_KEEP_BRANCH ((void)0)
+#define KR_COMES_BACK ((void)0)
 #endif
 /* Fills `count` slots of a `Deque` that are empty with junk, so that reading one by mistake shows. Only without `-O`, or
  * with `-DKR_JUNK_IN_SLOTS` for tests. */

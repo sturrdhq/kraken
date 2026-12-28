@@ -62,6 +62,7 @@ typedef struct KrCallList {
     uint32_t size;
     size_t shown;
     bool has_place;              /* the message says where the crash is */
+    bool is_full;                /* the stack was full */
     KrCall now;                  /* the last one, until another one comes */
     KrCall last[KR_CALLS_SHOWN]; /* the last ones that aren't shown yet, in a circle */
     size_t waiting;
@@ -243,8 +244,11 @@ static uint32_t kr_calls_at(KrCallList* l, uintptr_t pc, bool is_after_call) {
         if (end > offset) break;
         call = 0;
     }
-    /* If no call ends here, this is where the stack was full. */
+    /* If no call ends here, this is where the stack was full, maybe in something like `memcpy`. Anywhere else, the table
+     * doesn't know the call, and then functions can be missing before this one. */
     if (first > 0 && !(is_after_call && end == offset + 1u)) {
+        bool is_end = l->is_full && l->now.times == 0;
+        if (is_after_call && !is_end) kr_calls_add(l, (KrCall){.name = 0});
         if (name > 0) kr_calls_add(l, (KrCall){.name = name});
     } else {
         kr_calls_chain(l, call);
@@ -253,13 +257,14 @@ static uint32_t kr_calls_at(KrCallList* l, uintptr_t pc, bool is_after_call) {
     return has_called ? KR_HAS_CALLED : (uint32_t)far;
 }
 
-static bool kr_calls_begin(KrCallList* l, bool has_place) {
+static bool kr_calls_begin(KrCallList* l, bool has_place, bool is_full) {
     /* As numbers, because clang takes two arrays for different places. */
     uintptr_t size = (uintptr_t)kr_calls_end - (uintptr_t)kr_calls_start;
     if (size < KR_CALLS_HEAD || size > INT32_MAX || memcmp(kr_calls_start, "krcalls1", 8) != 0) return false;
     l->table = kr_calls_start;
     l->size = (uint32_t)size;
     l->has_place = has_place;
+    l->is_full = is_full;
     l->now.times = 0;
     l->shown = l->waiting = l->used = 0;
     return true;
@@ -313,7 +318,7 @@ static void kr_calls_walk(KrCallList* l, uintptr_t frame, const KrCallStacks* st
 
 KR_LISTS void kr_calls_list(bool has_place, KrCallStacks stacks) {
     KrCallList l;
-    if (!kr_calls_begin(&l, has_place)) return;
+    if (!kr_calls_begin(&l, has_place, false)) return;
     kr_calls_walk(&l, (uintptr_t)__builtin_frame_address(0), &stacks);
     kr_calls_finish(&l);
 }
@@ -321,7 +326,7 @@ KR_LISTS void kr_calls_list(bool has_place, KrCallStacks stacks) {
 /* The stack is full, and `context` says where. */
 KR_LISTS void kr_calls_list_overflow(const void* context, KrCallStacks stacks) {
     KrCallList l;
-    if (!kr_calls_begin(&l, false)) return;
+    if (!kr_calls_begin(&l, false, true)) return;
     const ucontext_t* c = (const ucontext_t*)context;
 #if defined(__aarch64__)
     uintptr_t pc = (uintptr_t)__darwin_arm_thread_state64_get_pc(c->uc_mcontext->__ss);
@@ -359,10 +364,10 @@ static _Unwind_Reason_Code kr_calls_step(struct _Unwind_Context* at, void* list)
 }
 #endif
 
-KR_LISTS void kr_calls_list(bool has_place, KrCallStacks stacks) {
-    (void)stacks;
+/* If the stack is full, that was at `full`. Otherwise this is 0. */
+static void kr_calls_show(bool has_place, uintptr_t full) {
     KrCallList l;
-    if (!kr_calls_begin(&l, has_place)) return;
+    if (!kr_calls_begin(&l, has_place, full > 0)) return;
 #if defined(KR_CLEANS_UP)
     _Unwind_Backtrace(kr_calls_step, &l);
 #elif defined(__GLIBC__)
@@ -371,20 +376,21 @@ KR_LISTS void kr_calls_list(bool has_place, KrCallStacks stacks) {
     static void* found[512 * 1024];
     const int most = (int)(sizeof(found) / sizeof(found[0]));
     int count = backtrace(found, most);
-    for (int i = 0; i < count; i++) (void)kr_calls_at(&l, (uintptr_t)found[i], true);
+    for (int i = 0; i < count; i++) (void)kr_calls_at(&l, (uintptr_t)found[i], (uintptr_t)found[i] != full);
     /* The rest is missing. */
     if (count == most) kr_calls_add(&l, (KrCall){.name = 0});
 #endif
     kr_calls_finish(&l);
 }
 
+KR_LISTS void kr_calls_list(bool has_place, KrCallStacks stacks) {
+    (void)stacks;
+    kr_calls_show(has_place, 0);
+}
+
 /* Both ways above also lead from the handler of a signal to the function that ran out of stack. */
 KR_LISTS void kr_calls_list_overflow(const void* context, KrCallStacks stacks) {
-#if !defined(KR_CLEANS_UP)
-    /* `backtrace` can load a library, and that needs memory. If the stack ended inside of `malloc`, it would wait
-     * for itself. So this shows nothing if the stack ended outside of the program. */
-    extern const char __executable_start[] __attribute__((weak, visibility("hidden")));
-    extern const char __etext[] __attribute__((weak, visibility("hidden")));
+    (void)stacks;
     const ucontext_t* c = (const ucontext_t*)context;
 #if defined(__aarch64__)
     uintptr_t pc = (uintptr_t)c->uc_mcontext.pc;
@@ -393,10 +399,14 @@ KR_LISTS void kr_calls_list_overflow(const void* context, KrCallStacks stacks) {
 #else
 #error "this needs arm64 or x86-64"
 #endif
+#if !defined(KR_CLEANS_UP)
+    /* `backtrace` can load a library, and that needs memory. If the stack ended inside of `malloc`, it would wait
+     * for itself. So this shows nothing if the stack ended outside of the program. */
+    extern const char __executable_start[] __attribute__((weak, visibility("hidden")));
+    extern const char __etext[] __attribute__((weak, visibility("hidden")));
     if (pc < (uintptr_t)__executable_start || pc >= (uintptr_t)__etext) return;
 #endif
-    (void)context;
-    kr_calls_list(false, stacks);
+    kr_calls_show(false, pc);
 }
 
 #endif

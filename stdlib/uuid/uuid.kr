@@ -7,10 +7,10 @@
 /// `v4` is random. `v7` begins with the time, so newer ones come later, and a database finds and adds them faster.
 /// The random part comes from the system, as `os.random_bytes` does, so nobody can guess the next id.
 ///
-/// A `Uuid` prints in the usual form and is a text in JSON. As the key of a map, use its number:
+/// A `Uuid` prints in the usual form and is a text in JSON. It can be the key of a map:
 ///
-///     let mut users: [u128: User] = [:]
-///     users[id.number()] = user
+///     let mut users: [Uuid: User] = [:]
+///     users[id] = user
 
 /// An id with 16 bytes. `v4`, `v7` and `parse` make one.
 pub struct Uuid {
@@ -30,7 +30,7 @@ pub struct Uuid {
         return Uuid(high: bytes.read_u64_be(0), low: bytes.read_u64_be(8))
     }
 
-    /// The id as one number, for the key of a map. A larger number is an id that comes later.
+    /// The id as one number. A larger number is an id that comes later.
     pub fn number(&self) -> u128 { return self.high as u128 << 64 | self.low as u128 }
 
     /// The id with this `number`.
