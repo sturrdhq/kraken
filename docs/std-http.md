@@ -241,6 +241,7 @@ Everything in `std/http`:
 | [`parse_query`](#parse_query) | Reads the part of an address after the `?`, or a form that a browser sent as `application/x-www-form-urlencoded`. |
 | [`percent_decode`](#percent_decode) | Replaces each `%` and the two digits after it by the byte that they stand for: `a%20b` becomes `a b`. |
 | [`percent_encode`](#percent_encode) | Makes a text safe for one part of a path, or for a name or value after the `?`: `a b/c` becomes `a%20b%2Fc`. |
+| [`Connection`](#connection) | A connection that has left HTTP, such as for WebSockets. |
 | [`SameSite`](#samesite) | Which requests that start on another website get a cookie. |
 | [`Cookie`](#cookie) | A cookie for the browser to keep, see `Response.set_cookie`. |
 | [`Part`](#part) | One value or file in a form that was sent as `multipart/form-data`. |
@@ -372,6 +373,159 @@ fn percent_encode(text: &str) -> str
 
 Makes a text safe for one part of a path, or for a name or value after the `?`: `a b/c` becomes
 `a%20b%2Fc`.
+
+## Connection
+
+```api
+struct Connection
+```
+
+A connection that has left HTTP, such as for WebSockets. It works like `net.TcpStream`, with two differences:
+
+- Bytes that arrived together with the request, but belong to what comes after it, can't get lost. `read` gives
+  them first, and `wait` and `park_with` know that they are there.
+- `wait` returns why it ended.
+
+```api
+fn echo(conn: Connection) {
+    let mut conn = conn
+    while conn.wait(60000) == WakeReason.Ready {
+        let mut data: [u8] = []
+        let size = conn.read(&mut data, 4096, 0) else _ { return }
+        if size == 0 { return }
+        conn.write_all(&data, 10000) else _ { return }
+    }
+}
+```
+
+A task that waits needs 12 to 21 KB. For many connections that are silent most of the time, use `park_with`, which
+needs less than 1 KB for each. The connection closes when it goes out of scope.
+
+### Connection.new
+
+```api
+fn new(stream: net.TcpStream, input: [u8]) -> Connection
+```
+
+`input` is what somebody has already read from `stream`, but not used.
+
+### Connection.peer_ip
+
+```api
+fn peer_ip(&self) -> &str
+```
+
+The address of the other side, such as `127.0.0.1`. Behind a proxy, this is the address of the proxy.
+
+### Connection.peer_port
+
+```api
+fn peer_port(&self) -> u16
+```
+
+The port of the other side.
+
+### Connection.wait
+
+```api
+fn wait(&self, timeout_ms: int) -> WakeReason
+```
+
+Waits up to `timeout_ms` (negative for no limit) until there is something to read, and returns why it ended:
+
+- `Ready`: something is there, or the other side has ended the connection. Then `read` returns `0`.
+- `TimedOut`: nothing has arrived in that time.
+- `Stopped`: the program should stop, and nothing is there to read. This is the moment to say goodbye.
+- `Closed`: `close_now` has closed this connection, or the system can't wait for it.
+
+### Connection.read
+
+```api
+fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str
+```
+
+Adds the next bytes to the end of `buf`, at most `max`, and returns how many. It waits up to `timeout_ms` for
+them (negative for no limit). `0` is the end of the connection.
+
+### Connection.write_all
+
+```api
+fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str
+```
+
+Writes all of `data` within `timeout_ms` (negative for no limit).
+
+### Connection.write_str
+
+```api
+fn write_str(&mut self, text: &str, timeout_ms: int) fails str
+```
+
+Writes all of `text` within `timeout_ms` (negative for no limit).
+
+### Connection.write_parts
+
+```api
+fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str
+```
+
+See `net.TcpStream.write_parts`.
+
+### Connection.write_some
+
+```api
+fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str
+```
+
+See `net.TcpStream.write_some`.
+
+### Connection.shutdown_write
+
+```api
+fn shutdown_write(&mut self, _timeout_ms: int) fails str
+```
+
+Says that no more will be written. Reading still works. `timeout_ms` is for an encrypted connection, which
+has to send something for that.
+
+### Connection.close_now
+
+```api
+fn close_now(&mut self, timeout_ms: int)
+```
+
+Closes the connection now, and waits up to `timeout_ms` until the other side has got everything.
+
+### Connection.park
+
+```api
+fn park(self, timeout_ms: int, handler: fn(Connection, WakeReason)) fails str
+```
+
+Does the same as `park_with` without a `state`.
+
+### Connection.park_with
+
+```api
+fn park_with[A](self, timeout_ms: int, state: A, handler: fn(Connection, A, WakeReason)) fails str
+```
+
+Lets the connection wait without a task until there is something to read. Then `handler(connection, state,
+reason)` runs exactly once in a new task, and `reason` is what `wait` would return. `sync.wait_all` waits for it.
+Pass a negative `timeout_ms` for no limit.
+
+If `read` hasn't given all bytes that arrived early, the handler starts at once.
+
+Before a handler parks again, it can go on for as long as `conn.wait(0) == WakeReason.Ready`. Then what has
+arrived in the meantime needs no new task.
+
+### Connection.park_writing_with
+
+```api
+fn park_writing_with[A](self, timeout_ms: int, state: A, handler: fn(Connection, A, WakeReason)) fails str
+```
+
+Lets the connection wait without a task until there is room to write. See `net.TcpStream.park_writing_with`.
 
 ## SameSite
 

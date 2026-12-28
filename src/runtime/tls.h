@@ -199,6 +199,27 @@ const uint8_t* CRYPTO_BUFFER_data(const CRYPTO_BUFFER*);
 size_t CRYPTO_BUFFER_len(const CRYPTO_BUFFER*);
 #endif
 
+#if !defined(__APPLE__)
+typedef struct X509_name_st X509_NAME;
+struct stack_st_X509;
+
+void SSL_CTX_set_cert_verify_callback(SSL_CTX*, int (*)(X509_STORE_CTX*, void*), void*);
+X509* d2i_X509(X509**, const uint8_t**, long);
+X509_NAME* X509_get_subject_name(const X509*);
+X509_NAME* X509_get_issuer_name(const X509*);
+int X509_NAME_get0_der(X509_NAME*, const uint8_t**, size_t*);
+int X509_verify_cert(X509_STORE_CTX*);
+X509_STORE_CTX* X509_STORE_CTX_new(void);
+int X509_STORE_CTX_init(X509_STORE_CTX*, X509_STORE*, X509*, struct stack_st_X509*);
+void X509_STORE_CTX_free(X509_STORE_CTX*);
+X509* X509_STORE_CTX_get0_cert(X509_STORE_CTX*);
+struct stack_st_X509* X509_STORE_CTX_get0_untrusted(X509_STORE_CTX*);
+X509_VERIFY_PARAM* X509_STORE_CTX_get0_param(X509_STORE_CTX*);
+int X509_VERIFY_PARAM_set1(X509_VERIFY_PARAM*, const X509_VERIFY_PARAM*);
+int X509_STORE_CTX_get_error(X509_STORE_CTX*);
+void X509_STORE_CTX_set_error(X509_STORE_CTX*, int);
+#endif
+
 /* ---- End of AWS-LC ---- */
 
 /* ---- Errors ---- */
@@ -303,13 +324,17 @@ KR_UNUSED static X509* kr_tls_next_cert(BIO* from, bool* damaged) {
 typedef struct KrTlsTrust {
     atomic_int users;
     SSL_CTX* settings;
-    bool by_system; /* macOS decides */
+    bool by_system;           /* macOS decides */
+    struct KrTlsRoots* roots; /* on Linux, what is not in `settings` yet, or NULL */
 } KrTlsTrust;
+
+KR_UNUSED static void kr_tls_roots_drop(struct KrTlsRoots* r);
 
 KR_UNUSED static KrTlsTrust* kr_tls_trust_new(void) {
     KrTlsTrust* t = (KrTlsTrust*)kr_xmalloc(sizeof(KrTlsTrust));
     atomic_init(&t->users, 1);
     t->by_system = false;
+    t->roots = NULL;
     kr_tls_enter();
     t->settings = kr_tls_settings(TLS_client_method());
     SSL_CTX_set_verify(t->settings, KR_SSL_VERIFY_PEER, NULL);
@@ -331,6 +356,7 @@ KR_UNUSED static void kr_tls_trust_drop(KrTlsTrust** at) {
     kr_tls_enter();
     SSL_CTX_free(t->settings);
     kr_tls_leave();
+    kr_tls_roots_drop(t->roots);
     kr_free(t, sizeof(*t));
 }
 
@@ -360,7 +386,11 @@ KR_UNUSED static int kr_tls_trust(KrStrView pem, KrTlsTrust** out) {
     return 0;
 }
 
-#if defined(__APPLE__)
+/* The compiler defines KR_TLS_SYSTEM if the program can ask whom this computer trusts. On macOS that needs
+ * two frameworks, and loading them takes longer than the rest of a small program. */
+#if !defined(KR_TLS_SYSTEM)
+KR_UNUSED static void kr_tls_roots_drop(struct KrTlsRoots* r) { (void)r; }
+#elif defined(__APPLE__)
 KR_UNUSED static enum ssl_verify_result_t kr_tls_ask_system(SSL* ssl, uint8_t* alert);
 
 KR_UNUSED static int kr_tls_trust_list(KrTlsTrust* t) {
@@ -368,7 +398,255 @@ KR_UNUSED static int kr_tls_trust_list(KrTlsTrust* t) {
     SSL_CTX_set_custom_verify(t->settings, KR_SSL_VERIFY_PEER, kr_tls_ask_system);
     return 0;
 }
+
+KR_UNUSED static void kr_tls_roots_drop(struct KrTlsRoots* r) { (void)r; }
 #else
+/* The list of a computer has about 150 certificates, and a server needs one of them. To make all of
+ * them ready takes longer than the rest of a connection. So this only reads their names at first. A
+ * certificate is made ready when its name is in the chain that a server sends. If the check of the
+ * chain fails then, all others are made ready too, and it runs once more. */
+typedef struct KrTlsRoot {
+    const uint8_t* der;
+    const uint8_t* name; /* the subject, a part of `der` */
+    uint32_t len;
+    uint32_t name_len;
+    bool ready;
+} KrTlsRoot;
+
+typedef struct KrTlsRoots {
+    pthread_mutex_t lock; /* for `ready` and `left` */
+    size_t count;
+    size_t left; /* not ready yet */
+    uint8_t* bytes;
+    size_t bytes_size;
+    KrTlsRoot all[];
+} KrTlsRoots;
+
+KR_UNUSED static size_t kr_tls_roots_size(size_t count) { return sizeof(KrTlsRoots) + count * sizeof(KrTlsRoot); }
+
+KR_UNUSED static void kr_tls_roots_drop(struct KrTlsRoots* r) {
+    if (r == NULL) return;
+    pthread_mutex_destroy(&r->lock);
+    kr_free(r->bytes, r->bytes_size);
+    kr_free(r, kr_tls_roots_size(r->count));
+}
+
+/* Goes over the next value in DER, which has to be of this kind. `inside` is where its content starts. */
+KR_UNUSED static bool kr_tls_der(const uint8_t** at, const uint8_t* end, uint8_t kind, const uint8_t** inside) {
+    const uint8_t* p = *at;
+    if (end - p < 2 || p[0] != kind) return false;
+    size_t len = p[1];
+    p += 2;
+    if (len >= 0x80) {
+        size_t digits = len - 0x80;
+        if (digits == 0 || digits > 3 || (size_t)(end - p) < digits) return false;
+        for (len = 0; digits > 0; digits--) len = len << 8 | *p++;
+    }
+    if ((size_t)(end - p) < len) return false;
+    *inside = p;
+    *at = p + len;
+    return true;
+}
+
+/* Finds the name in a certificate. */
+KR_UNUSED static bool kr_tls_root_name(KrTlsRoot* r) {
+    static const uint8_t before[] = {0x02, 0x30, 0x30, 0x30}; /* its number, the algorithm, who signed it, the dates */
+    const uint8_t* at = r->der;
+    const uint8_t* end = r->der + r->len;
+    const uint8_t* inside;
+    if (!kr_tls_der(&at, end, 0x30, &inside) || at != end) return false;
+    at = inside;
+    if (!kr_tls_der(&at, end, 0x30, &inside)) return false;
+    end = at;
+    at = inside;
+    if (at < end && *at == 0xa0 && !kr_tls_der(&at, end, 0xa0, &inside)) return false; /* the version */
+    for (size_t i = 0; i < sizeof(before); i++) {
+        if (!kr_tls_der(&at, end, before[i], &inside)) return false;
+    }
+    r->name = at;
+    if (!kr_tls_der(&at, end, 0x30, &inside)) return false;
+    r->name_len = (uint32_t)(at - r->name);
+    return true;
+}
+
+/* Decodes the base64 at `*from` to `to`, and returns the end of what it has written. After the text there
+ * have to be 4 zeros. NULL if it isn't right. The table has 64 or more for what is no digit. */
+KR_UNUSED static uint8_t* kr_tls_base64(const uint8_t** from, uint8_t* to, const uint8_t* table) {
+    const uint8_t* p = *from;
+    uint32_t bits = 0;
+    int have = 0;
+    for (;;) {
+        while (have == 0 && (table[p[0]] | table[p[1]] | table[p[2]] | table[p[3]]) < 64) {
+            bits = (uint32_t)table[p[0]] << 18 | (uint32_t)table[p[1]] << 12 | (uint32_t)table[p[2]] << 6 | table[p[3]];
+            *to++ = (uint8_t)(bits >> 16);
+            *to++ = (uint8_t)(bits >> 8);
+            *to++ = (uint8_t)bits;
+            p += 4;
+        }
+        if (table[*p] < 64) {
+            bits = (have == 0 ? 0 : bits << 6) | table[*p];
+            if (++have == 4) {
+                *to++ = (uint8_t)(bits >> 16);
+                *to++ = (uint8_t)(bits >> 8);
+                *to++ = (uint8_t)bits;
+                have = 0;
+            }
+        } else if (*p != '\n' && *p != '\r' && *p != ' ' && *p != '\t') {
+            break;
+        }
+        p++;
+    }
+    int missing = 0;
+    for (; *p == '=' || *p == '\n' || *p == '\r'; p++) missing += *p == '=';
+    if (missing != (have == 0 ? 0 : 4 - have) || have == 1) return NULL;
+    if (have == 2) *to++ = (uint8_t)(bits >> 4);
+    if (have == 3) {
+        *to++ = (uint8_t)(bits >> 10);
+        *to++ = (uint8_t)(bits >> 2);
+    }
+    *from = p;
+    return to;
+}
+
+/* All of a file, with 4 zeros after it. NULL if it can't be read. */
+KR_UNUSED static uint8_t* kr_tls_file(const char* name, size_t* size) {
+    int fd;
+    do fd = open(name, O_RDONLY | O_CLOEXEC);
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return NULL;
+    struct stat s;
+    uint8_t* text = NULL;
+    if (fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && s.st_size > 0 && s.st_size < 1 << 30) {
+        *size = (size_t)s.st_size + 4;
+        text = (uint8_t*)kr_xmalloc(*size);
+        size_t len = 0;
+        ssize_t n;
+        while (len < *size - 4 && (n = kr_sys_read(fd, text + len, *size - 4 - len)) > 0) len += (size_t)n;
+        memset(text + len, 0, *size - len);
+    }
+    close(fd);
+    return text;
+}
+
+/* Whether a line ends here, or the text. */
+KR_UNUSED static bool kr_tls_line_ends(const char* at) {
+    return *at == '\n' || *at == 0 || (*at == '\r' && at[1] == '\n');
+}
+
+/* The names in a list. NULL if there is something else in it than certificates, or something is wrong.
+ * Then AWS-LC reads it, which knows more forms and all errors. */
+KR_UNUSED static KrTlsRoots* kr_tls_roots_read(const char* file) {
+    static const char begin[] = "-----BEGIN ";
+    static const char kind[] = "CERTIFICATE-----";
+    static const char end[] = "-----END CERTIFICATE-----";
+    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t size;
+    uint8_t* text = kr_tls_file(file, &size);
+    if (text == NULL) return NULL;
+    size_t count = 0;
+    const char* at = (const char*)text;
+    while ((at = strstr(at, begin)) != NULL) at += sizeof(begin) - 1, count++;
+    KrTlsRoots* r = (KrTlsRoots*)kr_xmalloc(kr_tls_roots_size(count));
+    kr_mutex_start(&r->lock);
+    r->count = r->left = count;
+    r->bytes_size = size / 4 * 3 + 3;
+    r->bytes = (uint8_t*)kr_xmalloc(r->bytes_size);
+    uint8_t table[256];
+    memset(table, 0xff, sizeof(table));
+    for (int i = 0; i < 64; i++) table[(uint8_t)digits[i]] = (uint8_t)i;
+    uint8_t* to = r->bytes;
+    /* With a zero in it, `strstr` has not seen everything. */
+    bool good = count > 0 && strlen((const char*)text) == size - 4;
+    at = (const char*)text;
+    for (size_t i = 0; i < count && good; i++) {
+        KrTlsRoot* one = &r->all[i];
+        at = strstr(at, begin);
+        /* It has to be a line of its own. People switch a certificate off with a `#` before it. */
+        good = at == (const char*)text || at[-1] == '\n';
+        at += sizeof(begin) - 1;
+        good = good && strncmp(at, kind, sizeof(kind) - 1) == 0 && kr_tls_line_ends(at + sizeof(kind) - 1);
+        if (!good) break;
+        const uint8_t* from = (const uint8_t*)at + sizeof(kind) - 1;
+        one->der = to;
+        to = kr_tls_base64(&from, to, table);
+        good = to != NULL && from[-1] == '\n' && strncmp((const char*)from, end, sizeof(end) - 1) == 0
+               && kr_tls_line_ends((const char*)from + sizeof(end) - 1);
+        if (!good) break;
+        one->len = (uint32_t)(to - one->der);
+        one->ready = false;
+        good = kr_tls_root_name(one);
+        at = (const char*)from;
+    }
+    kr_free(text, size);
+    if (good) return r;
+    kr_tls_roots_drop(r);
+    return NULL;
+}
+
+/* Makes the certificates with this name ready, or all of them if it is NULL. */
+KR_UNUSED static void kr_tls_roots_ready(KrTlsTrust* t, const uint8_t* name, size_t len) {
+    KrTlsRoots* r = t->roots;
+    kr_sys_lock(&r->lock);
+    for (size_t i = 0; i < r->count && r->left > 0; i++) {
+        KrTlsRoot* one = &r->all[i];
+        if (one->ready || (name != NULL && (one->name_len != len || memcmp(one->name, name, len) != 0))) continue;
+        one->ready = true;
+        r->left--;
+        const uint8_t* der = one->der;
+        X509* x = d2i_X509(NULL, &der, (long)one->len);
+        ERR_clear_error();
+        if (x == NULL) continue; /* A damaged one can't have signed anything. */
+        if (X509_STORE_add_cert(SSL_CTX_get_cert_store(t->settings), x) != 1) kr_fatal("out of memory");
+        X509_free(x);
+    }
+    kr_sys_unlock(&r->lock);
+}
+
+KR_UNUSED static void kr_tls_roots_ready_for(KrTlsTrust* t, X509_NAME* name) {
+    const uint8_t* der;
+    size_t len;
+    if (name != NULL && X509_NAME_get0_der(name, &der, &len) == 1) kr_tls_roots_ready(t, der, len);
+}
+
+/* AWS-LC calls this instead of its own check, `X509_verify_cert`. */
+KR_UNUSED static int kr_tls_check_chain(X509_STORE_CTX* check, void* trust) {
+    KrTlsTrust* t = (KrTlsTrust*)trust;
+    struct stack_st_X509* sent = X509_STORE_CTX_get0_untrusted(check);
+    size_t count = sent == NULL ? 0 : OPENSSL_sk_num((const OPENSSL_STACK*)sent);
+    for (size_t i = 0; i < count; i++) {
+        const X509* x = (const X509*)OPENSSL_sk_value((const OPENSSL_STACK*)sent, i);
+        /* A server can also have a certificate that is on the list itself. */
+        kr_tls_roots_ready_for(t, X509_get_subject_name(x));
+        kr_tls_roots_ready_for(t, X509_get_issuer_name(x));
+    }
+    /* Another connection can make them ready while this check runs. It has only seen all if they were ready before. */
+    kr_sys_lock(&t->roots->lock);
+    bool sees_all = t->roots->left == 0;
+    kr_sys_unlock(&t->roots->lock);
+    if (X509_verify_cert(check) == 1) return 1;
+    if (sees_all) return 0;
+    /* Two names can also be the same if they are not written the same way. */
+    kr_tls_roots_ready(t, NULL, 0);
+    X509_STORE_CTX* again = (X509_STORE_CTX*)kr_tls_need(X509_STORE_CTX_new());
+    X509_STORE* store = SSL_CTX_get_cert_store(t->settings);
+    if (X509_STORE_CTX_init(again, store, X509_STORE_CTX_get0_cert(check), sent) != 1) kr_fatal("out of memory");
+    /* The host, and what else counts. */
+    X509_VERIFY_PARAM* rules = X509_STORE_CTX_get0_param(check);
+    if (X509_VERIFY_PARAM_set1(X509_STORE_CTX_get0_param(again), rules) != 1) kr_fatal("out of memory");
+    int good = X509_verify_cert(again) == 1;
+    X509_STORE_CTX_set_error(check, X509_STORE_CTX_get_error(again));
+    X509_STORE_CTX_free(again);
+    return good;
+}
+
+/* Trusts the certificates in this file too. */
+KR_UNUSED static bool kr_tls_trust_file(KrTlsTrust* t, const char* file) {
+    t->roots = kr_tls_roots_read(file);
+    if (t->roots == NULL) return X509_STORE_load_locations(SSL_CTX_get_cert_store(t->settings), file, NULL) == 1;
+    SSL_CTX_set_cert_verify_callback(t->settings, kr_tls_check_chain, t);
+    return true;
+}
+
 /* SSL_CERT_FILE and SSL_CERT_DIR say where the list is, as for other programs. Without them it
  * is at one of these places. */
 KR_UNUSED static int kr_tls_trust_list(KrTlsTrust* t) {
@@ -388,18 +666,20 @@ KR_UNUSED static int kr_tls_trust_list(KrTlsTrust* t) {
     if (file != NULL || folder != NULL) {
         struct stat s;
         if (file != NULL && stat(file, &s) != 0) return KR_ERR_TLS_NO_LIST;
-        found = X509_STORE_load_locations(store, file, folder) == 1;
+        found = (file == NULL || kr_tls_trust_file(t, file))
+                && (folder == NULL || X509_STORE_load_locations(store, NULL, folder) == 1);
         ERR_clear_error();
         return found ? 0 : KR_ERR_TLS_BAD_LIST;
     }
     for (size_t i = 0; i < sizeof(places) / sizeof(places[0]) && !found; i++) {
-        found = X509_STORE_load_locations(store, places[i], NULL) == 1;
+        found = kr_tls_trust_file(t, places[i]);
     }
     ERR_clear_error();
     return found ? 0 : KR_ERR_TLS_NO_LIST;
 }
 #endif
 
+#if defined(KR_TLS_SYSTEM)
 /* Trusts whom this computer trusts. The list is read once, when somebody needs it. */
 KR_UNUSED static int kr_tls_trust_system(KrTlsTrust** out) {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -422,6 +702,7 @@ KR_UNUSED static int kr_tls_trust_system(KrTlsTrust** out) {
     *out = t == NULL ? NULL : kr_tls_trust_share(t);
     return err;
 }
+#endif
 
 /* ---- Who a server is ---- */
 
@@ -1012,7 +1293,7 @@ KR_UNUSED static int kr_tls_wait(KrTls* t, KrTlsTry* now, int64_t limit) {
 
 /* ---- macOS decides about certificates ---- */
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(KR_TLS_SYSTEM)
 /* From the frameworks CoreFoundation and Security. A test compares this too. */
 typedef const void* CFTypeRef;
 typedef const struct __CFAllocator* CFAllocatorRef;
@@ -1211,7 +1492,7 @@ KR_UNUSED static int kr_tls_handshake(KrTls* t, int64_t limit) {
     for (;;) {
         if (kr_tls_start(t, &now)) kr_tls_end(t, &now, SSL_do_handshake(t->ssl));
         if (now.err == 0 && now.what == KR_SSL_ERROR_NONE) return 0;
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(KR_TLS_SYSTEM)
         if (now.err == 0 && now.what == KR_SSL_ERROR_WANT_CERTIFICATE_VERIFY) {
             int err = kr_tls_check(t, limit);
             if (err != 0) return err;
@@ -1266,18 +1547,11 @@ KR_UNUSED static int kr_tls_set_alpn(KrTls* t, KrStrView alpn) {
 
 KR_UNUSED static int kr_tls_client_by(int* fd, KrStrView host, KrStrView alpn, KrTlsTrust* trust,
                                       int64_t limit, KrTls** out) {
-    *out = NULL;
-    int err = 0;
-    if (trust != NULL) kr_tls_trust_share(trust);
-    else err = kr_tls_trust_system(&trust);
-    if (err != 0) {
-        kr_net_close(fd);
-        return err;
-    }
     KrTls* t = kr_tls_new(fd, trust->settings);
-    t->trust = trust;
+    *out = NULL;
+    t->trust = kr_tls_trust_share(trust);
     SSL_set_connect_state(t->ssl);
-    err = kr_tls_set_host(t, host);
+    int err = kr_tls_set_host(t, host);
     if (err == 0) err = kr_tls_set_alpn(t, alpn);
     if (err == 0) err = kr_tls_handshake(t, limit);
     if (err != 0) {
@@ -1292,13 +1566,29 @@ KR_UNUSED static int kr_tls_client_by(int* fd, KrStrView host, KrStrView alpn, K
  * needs, where TLS starts later.
  *
  * `host` is who the other side has to be. `alpn` names what will be spoken inside, such as
- * "http/1.1", or it is empty. `trust` is NULL for whom this computer trusts.
+ * "http/1.1", or it is empty.
  *
  * The connection now belongs to `out`, and `fd` is -1. After an error it is closed. */
 KR_UNUSED static int kr_tls_client(int* fd, KrStrView host, KrStrView alpn, KrTlsTrust* trust,
                                    int64_t timeout_ms, KrTls** out) {
     return kr_tls_client_by(fd, host, alpn, trust, kr_time_limit(timeout_ms), out);
 }
+
+#if defined(KR_TLS_SYSTEM)
+/* The same with whom this computer trusts. */
+KR_UNUSED static int kr_tls_client_system(int* fd, KrStrView host, int64_t limit, KrTls** out) {
+    KrTlsTrust* trust;
+    *out = NULL;
+    int err = kr_tls_trust_system(&trust);
+    if (err != 0) {
+        kr_net_close(fd);
+        return err;
+    }
+    err = kr_tls_client_by(fd, host, (KrStrView){NULL, 0}, trust, limit, out);
+    kr_tls_trust_drop(&trust);
+    return err;
+}
+#endif
 
 /* Connects and starts TLS. The limit is for everything together. */
 KR_UNUSED static int kr_tls_connect(KrStrView host, uint16_t port, KrStrView alpn, KrTlsTrust* trust,
@@ -1309,6 +1599,16 @@ KR_UNUSED static int kr_tls_connect(KrStrView host, uint16_t port, KrStrView alp
     int err = kr_net_connect_by(host, port, limit, &fd);
     return err != 0 ? err : kr_tls_client_by(&fd, host, alpn, trust, limit, out);
 }
+
+#if defined(KR_TLS_SYSTEM)
+KR_UNUSED static int kr_tls_connect_system(KrStrView host, uint16_t port, int64_t timeout_ms, KrTls** out) {
+    int fd;
+    int64_t limit = kr_time_limit(timeout_ms);
+    *out = NULL;
+    int err = kr_net_connect_by(host, port, limit, &fd);
+    return err != 0 ? err : kr_tls_client_system(&fd, host, limit, out);
+}
+#endif
 
 /* Starts TLS with a visitor that `kr_net_accept` has returned. This can take a while, so do it in
  * the task of the visitor and not where you accept them. `kr_net_stop` ends it with
@@ -1575,11 +1875,11 @@ KR_UNUSED static int kr_tls_write_some_now(KrTls* t, KrStrView first, KrStrView 
  * start with the byte after `sent`, with this or with `kr_tls_write_parts`. Both leave out what is
  * encrypted already. With another text they return EINVAL, and nothing more can be written.
  *
- * Returns EBUSY if another task is writing. */
+ * Returns KR_ERR_WRITING if another task is writing. */
 KR_UNUSED static int kr_tls_write_some(KrTls* t, KrStrView first, KrStrView rest, size_t* sent) {
     *sent = 0;
     KrMutex turn = {&t->turn};
-    if (!kr_mutex_try(turn)) return EBUSY;
+    if (!kr_mutex_try(turn)) return KR_ERR_WRITING;
     int err = kr_tls_write_some_now(t, first, rest, sent);
     if (err != 0) kr_tls_stop_writing(t, err);
     else if (t->kept == 0) kr_tls_out_done(t);
@@ -1636,9 +1936,9 @@ KR_UNUSED static int kr_tls_end_writing(KrTls* t, int64_t timeout_ms) {
  * goes away. */
 KR_UNUSED static void kr_tls_finish(KrTls** at, int64_t timeout_ms) {
     KrTls* t = *at;
-    int64_t limit = kr_time_limit(timeout_ms);
     *at = NULL;
     if (t == NULL || atomic_fetch_sub(&t->users, 1) != 1) return;
+    int64_t limit = kr_time_limit(timeout_ms);
     if (!t->closed) {
         kr_tls_goodbye(t, limit);
         kr_net_finish_by(&t->fd, limit);

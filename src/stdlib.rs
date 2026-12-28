@@ -566,29 +566,33 @@ pub struct TcpStream {
 
     /// Writes all bytes of `data` within `timeout_ms`.
     /// If another task is writing on a cloned handle, waits for that write to finish before the timeout starts.
+    /// `shutdown` ends both.
+    /// After an error, also when the time is over, part of `data` may have been sent. So if there are several handles,
+    /// no further writes succeed on any of them.
     pub fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str {}
 
     /// Writes all bytes of `text` within `timeout_ms`.
-    /// Shares the same concurrency behavior as `write_all`.
+    /// Shares the same concurrency and error behavior as `write_all`.
     pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {}
 
     /// Sends `first` and then `rest`. The time starts again after every `part` bytes, so a slow reader has enough time.
     /// `timeout_ms` must be enough for about 2 MB, however small `part` is, because the system only reports in large
     /// steps what the other side has read. Fails if `part` is `0`.
-    /// Shares the same concurrency behavior as `write_all`.
+    /// Shares the same concurrency and error behavior as `write_all`.
     pub fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str {}
 
     /// Sends as much of `first` and then of `rest` as there is room for right now, and never waits. Returns how many
     /// bytes of both together that was, or `0` if there is no room. The next write must go on with exactly the bytes
     /// after these.
     ///
-    /// It also fails while another handle writes. That sends nothing, and the connection is still good. After any other
-    /// error it is of no more use.
+    /// It also fails while another handle writes, with the error `Another handle is writing`. That sends nothing, and the
+    /// connection is still good. After any other error it is of no more use.
     pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
         return 0
     }
 
     /// Half-closes the write side of the TCP connection (reading still works).
+    /// If another task is writing on a cloned handle, waits for that write to finish.
     pub fn shutdown_write(&mut self) fails str {}
 
     /// Parks an idle connection without holding a task stack while waiting.
@@ -634,7 +638,10 @@ pub struct TcpStream {
 
     /// Ends the connection at once for all handles and in both directions. Whoever waits on it, or has parked it, wakes
     /// up as if the other side had left: `read` returns `0` or fails, on Linux after the bytes that were already there.
-    /// Writing fails. Bytes that were written before still go out.
+    /// Writing fails.
+    ///
+    /// What was written before can get lost: if the other side sends anything after this, Linux resets the connection.
+    /// For a clean end, use `shutdown_write`.
     pub fn shutdown(&self) {}
 
     /// Releases this handle immediately (safe to call more than once).
@@ -1662,14 +1669,16 @@ pub struct TlsStream {
     /// exactly the bytes after these, and with at least 32768 of them, or all that are left. So many can be encrypted
     /// already, and with fewer it fails.
     ///
-    /// It also fails while another handle writes. That sends nothing, and the connection is still good. After any other
-    /// error it is of no more use.
+    /// It also fails while another handle writes, with the error `Another handle is writing`. That sends nothing, and the
+    /// connection is still good. After any other error it is of no more use.
     pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
         return 0
     }
 
     /// Sends a TLS `close_notify` alert within `timeout_ms` so the peer knows no more data will be sent.
     /// Reading from the connection still works afterward.
+    /// If another task is writing on a cloned handle, waits for that write to finish, which can take longer than
+    /// `timeout_ms`.
     pub fn shutdown_write(&mut self, timeout_ms: int) fails str {}
 
     /// Parks an idle TLS connection without holding a task stack while waiting.
@@ -1715,6 +1724,8 @@ pub struct TlsStream {
     /// Ends the connection at once for all handles and in both directions, without a `close_notify`. Whoever waits on it,
     /// or has parked it, wakes up as if the connection had been cut: `read` fails after what was already there, and
     /// writing fails.
+    ///
+    /// What was written before can get lost, as with `net.TcpStream.shutdown`. For a clean end, use `shutdown_write`.
     pub fn shutdown(&self) {}
 
     /// Releases this handle immediately (safe to call more than once).

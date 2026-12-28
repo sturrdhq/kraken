@@ -1,6 +1,7 @@
 /* Tests for `std/tls`. The other side is a server in this program, which uses AWS-LC directly on
  * threads of its own, or bytes that are wrong on purpose. */
 #define KR_TASKS 1
+#define KR_TLS_SYSTEM
 #include "kraken_rt.h"
 #include "text.h"
 #include "sys.h"
@@ -691,7 +692,7 @@ static void system_refuses(void) {
     for (int i = 0; i < 3; i++) {
         /* Without a limit and outside tasks, macOS is asked on this thread. */
         int fd = start(&s, with, ECHOES);
-        int err = kr_tls_client(&fd, lit("kraken.test"), lit(""), NULL, i == 0 ? -1 : 60000, &t);
+        int err = kr_tls_client_system(&fd, lit("kraken.test"), kr_time_limit(i == 0 ? -1 : 60000), &t);
 #if defined(__linux__)
         if (err == KR_ERR_TLS_NO_LIST) err = KR_ERR_TLS_ISSUER; /* a small system */
 #endif
@@ -707,7 +708,7 @@ static void system_task(void* args) {
     int fd;
     KrTls* t;
     memcpy(&fd, args, sizeof(fd));
-    IS(kr_tls_client(&fd, lit("kraken.test"), lit(""), NULL, 60000, &t), KR_ERR_TLS_ISSUER, "refused");
+    IS(kr_tls_client_system(&fd, lit("kraken.test"), kr_time_limit(60000), &t), KR_ERR_TLS_ISSUER, "refused");
     atomic_fetch_add(&many_done, 1);
 }
 
@@ -732,7 +733,7 @@ static void system_late(void) {
         Server s;
         KrTls* t;
         int fd = start(&s, with, ECHOES);
-        int err = kr_tls_client(&fd, lit("kraken.test"), lit(""), NULL, ms, &t);
+        int err = kr_tls_client_system(&fd, lit("kraken.test"), kr_time_limit(ms), &t);
         CHECK(err == ETIMEDOUT || err == KR_ERR_TLS_ISSUER, "too late, or refused");
         ended(&s);
     }
@@ -779,19 +780,345 @@ static void list(const char* mode) {
         Server s;
         KrTls* t;
         fd = start(&s, with, ECHOES);
-        IS(kr_tls_client(&fd, lit("kraken.test"), lit(""), NULL, 20000, &t), want, mode);
+        IS(kr_tls_client_system(&fd, lit("kraken.test"), kr_time_limit(20000), &t), want, mode);
         if (t != NULL) echo(t, 100);
         kr_tls_finish(&t, 20000);
         ended(&s);
         fd = start(&s, with, ECHOES);
         if (want == 0) {
-            IS(kr_tls_client(&fd, lit("kraken.example"), lit(""), NULL, 20000, &t), KR_ERR_TLS_HOST, "host");
+            IS(kr_tls_client_system(&fd, lit("kraken.example"), kr_time_limit(20000), &t), KR_ERR_TLS_HOST, "host");
         }
         kr_net_close(&fd);
         ended(&s);
     }
     kr_str_drop(&pem);
     SSL_CTX_free(with);
+}
+
+static void add_block(KrStr* list, const char* kind, const uint8_t* der, size_t len) {
+    BIO* b = BIO_new(BIO_s_mem());
+    const uint8_t* bytes;
+    size_t size;
+    CHECK(PEM_write_bio(b, kind, "", der, (long)len) > 0 && BIO_mem_contents(b, &bytes, &size) == 1, "pem");
+    kr_text_add(list, (KrStrView){bytes, size});
+    BIO_free(b);
+}
+
+static void add_cert(KrStr* list, const char* kind, X509* x) {
+    uint8_t* der = NULL;
+    int len = i2d_X509(x, &der);
+    CHECK(len > 0, "der");
+    add_block(list, kind, der, (size_t)len);
+    OPENSSL_free(der);
+}
+
+static void accepted(SSL_CTX* with, const char* host, const char* why) {
+    Server s;
+    KrTls* t;
+    IS(connect_to(&s, with, ECHOES, host, 20000, &t), 0, why);
+    if (t != NULL) echo(t, 100);
+    kr_tls_finish(&t, 20000);
+    ended(&s);
+}
+
+typedef struct ListArgs {
+    KrTlsTrust* trust;
+    int fd;
+    int want;
+} ListArgs;
+
+static void list_task(void* args) {
+    ListArgs a;
+    memcpy(&a, args, sizeof(a));
+    KrTls* t;
+    IS(kr_tls_client(&a.fd, lit("kraken.test"), lit(""), a.trust, 60000, &t), a.want, "at once");
+    if (t != NULL) echo(t, 100);
+    kr_tls_finish(&t, 20000);
+    atomic_fetch_add(&many_done, 1);
+}
+
+/* A list as computers have it. Only what a server needs is made ready, and the answers are the same as
+ * with all of them. With "list_other", AWS-LC reads the list, as it does if it has another form. */
+static void list_long(const char* mode) {
+    bool other_form = strcmp(mode, "list_other") == 0;
+    EVP_PKEY* key = new_key(false);
+    X509* others[20];
+    KrStr all = {NULL, 0, 0};
+    kr_text_add(&all, lit("# Certificates that this computer trusts\n\n"));
+    for (int i = 0; i < 20; i++) {
+        char name[20];
+        snprintf(name, sizeof(name), "Root %d", i);
+        others[i] = new_cert(name, NULL, 100, key, NULL, NULL);
+        kr_text_add(&all, lit(name));
+        kr_text_add(&all, lit("\n====\n"));
+        add_cert(&all, other_form && i == 3 ? "X509 CERTIFICATE" : "CERTIFICATE", others[i]);
+    }
+    /* Our root is the new one for this one, and has the same name. */
+    X509* decoy = new_cert("Test root", NULL, -1, key, NULL, NULL);
+    add_cert(&all, "CERTIFICATE", decoy);
+    add_cert(&all, "CERTIFICATE", root);
+    /* A server that is on the list itself. */
+    X509* nobody = new_cert("Nobody", NULL, 100, key, NULL, NULL);
+    SSL_CTX* own = settings_of("On the list", HOSTS, 10, nobody, key);
+    add_cert(&all, "CERTIFICATE", SSL_CTX_get0_certificate(own));
+    X509* damaged = new_cert("Damaged", NULL, 100, key, NULL, NULL);
+    if (!other_form) {
+        KrTlsRoot r = {0};
+        uint8_t* der = NULL;
+        r.len = (uint32_t)i2d_X509(damaged, &der);
+        r.der = der;
+        CHECK(kr_tls_root_name(&r), "its name");
+        der[r.name - der + r.name_len] = 0x31; /* where its key starts */
+        add_block(&all, "CERTIFICATE", der, r.len);
+        OPENSSL_free(der);
+    }
+    int fd = open("roots.pem", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0 && write(fd, all.ptr, all.len) == (ssize_t)all.len && close(fd) == 0, "write");
+    setenv("SSL_CERT_FILE", "roots.pem", 1);
+
+    SSL_CTX* good = settings(HOSTS, 10, NULL, NULL);
+    SSL_CTX* unknown = settings(HOSTS, 10, nobody, key);
+    SSL_CTX* old = settings(HOSTS, -1, NULL, NULL);
+    SSL_CTX* seventh = settings(HOSTS, 10, others[7], key);
+    SSL_CTX* by_damaged = settings(HOSTS, 10, damaged, key);
+    /* The same name for AWS-LC, but not the same bytes. */
+    X509* loud = new_cert("TEST  ROOT", NULL, 100, root_key, NULL, NULL);
+    SSL_CTX* by_loud = settings(HOSTS, 10, loud, root_key);
+    EVP_PKEY* middle_key = new_key(false);
+    X509* middle = new_cert("Middle", NULL, 100, middle_key, others[9], key);
+    SSL_CTX* by_middle = settings(HOSTS, 10, middle, middle_key);
+    SSL_CTX* without = settings(HOSTS, 10, middle, middle_key);
+    CHECK(SSL_CTX_add1_chain_cert(by_middle, middle) == 1, "chain");
+
+    KrTlsTrust* before = trust;
+    IS(kr_tls_trust_system(&trust), 0, mode);
+    CHECK((trust->roots == NULL) == other_form, "who reads it");
+    size_t count = other_form ? 0 : trust->roots->count;
+    CHECK(other_form || (count == 24 && trust->roots->left == 24), "only the names");
+    if (strcmp(mode, "list_at_once") == 0) {
+        static Server servers[60];
+        int started = 0;
+        /* Each time with a new list. With only two, one can make all ready while the other one is checked. */
+        for (int round = 0; round < 100; round++) {
+            int many = round == 0 ? 60 : 2;
+            KrTlsTrust* list = kr_tls_trust_new();
+            IS(kr_tls_trust_list(list), 0, mode);
+            CHECK(list->roots != NULL && list->roots->left == 24, "only the names");
+            for (int i = 0; i < many; i++) {
+                SSL_CTX* with = i % 5 == 4 ? unknown : round > 0 || i % 5 == 3 ? by_loud : good;
+                ListArgs args = {list, start(&servers[i], with, ECHOES), with == unknown ? KR_ERR_TLS_ISSUER : 0};
+                kr_spawn(list_task, &args, sizeof(args));
+            }
+            started += many;
+            CHECK(kr_tasks_wait(120000) && atomic_load(&many_done) == started, "all of them");
+            for (int i = 0; i < many; i++) ended(&servers[i]);
+            CHECK(list->roots->left == 0, "one had to look at all");
+            kr_tls_trust_drop(&list);
+        }
+    }
+    if (strcmp(mode, "list_refuses") == 0) {
+        refused(unknown, ECHOES, "kraken.test", KR_ERR_TLS_ISSUER, "nobody knows who signed it");
+        CHECK(trust->roots->left == 0, "it had to look at all");
+    }
+    if (strcmp(mode, "list_spelling") == 0) {
+        accepted(by_loud, "kraken.test", "nobody has asked for our root before");
+        CHECK(trust->roots->left == 0, "it had to look at all");
+    }
+    for (int i = 0; i < 2; i++) {
+        accepted(good, "kraken.test", "our root");
+        if (strcmp(mode, "list_long") == 0 && i == 0) CHECK(trust->roots->left == 22, "two have this name");
+        accepted(own, "kraken.test", "on the list itself");
+        if (strcmp(mode, "list_long") == 0 && i == 0) CHECK(trust->roots->left == 21, "and only itself");
+        accepted(seventh, "kraken.test", "another root");
+        accepted(by_middle, "kraken.test", "with one in the middle");
+        if (strcmp(mode, "list_long") == 0 && i == 0) CHECK(trust->roots->left == 19, "one for each");
+        accepted(by_loud, "kraken.test", "the name is written in another way");
+        refused(good, ECHOES, "kraken.example", KR_ERR_TLS_HOST, "another host");
+        CHECK(other_form || trust->roots->left == 0, "it had to look at all");
+        refused(own, ECHOES, "kraken.example", KR_ERR_TLS_HOST, "still only for its hosts");
+        refused(old, ECHOES, "kraken.test", KR_ERR_TLS_EXPIRED, "too old");
+        refused(unknown, ECHOES, "kraken.test", KR_ERR_TLS_ISSUER, "nobody knows who signed it");
+        refused(without, ECHOES, "kraken.test", KR_ERR_TLS_ISSUER, "the one in the middle is missing");
+        refused(by_damaged, ECHOES, "kraken.test", KR_ERR_TLS_ISSUER, "a damaged one signs for nobody");
+    }
+    kr_tls_trust_drop(&trust);
+    trust = before;
+    for (int i = 0; i < 20; i++) X509_free(others[i]);
+    X509* certs[] = {decoy, nobody, damaged, loud, middle};
+    for (int i = 0; i < 5; i++) X509_free(certs[i]);
+    SSL_CTX* all_settings[] = {good, unknown, old, seventh, by_damaged, by_loud, by_middle, without, own};
+    for (int i = 0; i < 9; i++) SSL_CTX_free(all_settings[i]);
+    EVP_PKEY_free(key);
+    EVP_PKEY_free(middle_key);
+    kr_str_drop(&all);
+}
+
+/* What our own reader finds in this list is what AWS-LC finds in it. AWS-LC stops at a damaged certificate and ours
+ * goes on, because that one harms nobody. With `strict`, ours also refuses the lines that AWS-LC refuses. Returns
+ * whether ours has read it. */
+static bool list_same(const char* text, size_t len, bool strict) {
+    int fd = open("random.pem", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0 && write(fd, text, len) == (ssize_t)len && close(fd) == 0, "write");
+    KrTlsRoots* r = kr_tls_roots_read("random.pem");
+    if (r == NULL) return false;
+    BIO* b = BIO_new_mem_buf(text, (int)len);
+    size_t at = 0;
+    for (;;) {
+        X509* real = PEM_read_bio_X509(b, NULL, NULL, NULL);
+        uint32_t err = ERR_peek_last_error();
+        bool ends = real == NULL && ERR_GET_LIB(err) == ERR_LIB_PEM && ERR_GET_REASON(err) == PEM_R_NO_START_LINE;
+        CHECK(!strict || real != NULL || ends || ERR_GET_LIB(err) != ERR_LIB_PEM, "AWS-LC doesn't take these lines");
+        ERR_clear_error();
+        if (real == NULL && !ends) break;
+        X509* own = NULL;
+        while (own == NULL && at < r->count) {
+            const uint8_t* der = r->all[at].der;
+            own = d2i_X509(NULL, &der, (long)r->all[at++].len);
+            ERR_clear_error();
+        }
+        CHECK((real == NULL) == (own == NULL), "as many as AWS-LC");
+        if (real == NULL || own == NULL) break;
+        CHECK(X509_cmp(real, own) == 0, "the same certificate");
+        X509_free(real);
+        X509_free(own);
+    }
+    BIO_free(b);
+    kr_tls_roots_drop(r);
+    return true;
+}
+
+/* Somebody has switched one off, or has written something next to the lines that count. */
+static void list_edits(void) {
+    EVP_PKEY* key = new_key(false);
+    X509* first = new_cert("First", NULL, 100, key, NULL, NULL);
+    KrStr one = {NULL, 0, 0};
+    KrStr two = {NULL, 0, 0};
+    add_cert(&one, "CERTIFICATE", first);
+    add_cert(&two, "CERTIFICATE", root);
+    static const char* const before[] = {"", "#", "# ", "off ", " ", "\t", "\r", "-", "x\n", "\n\n", "# x\r\n"};
+    static const char* const ends[] = {"\n", "\r\n", " \n", "x\n", " # off\n", "\r", "\n\n"};
+    char* text = (char*)malloc(2 * (one.len + two.len) + 100);
+    const char* list = (const char*)two.ptr;
+    size_t first_line = strlen("-----BEGIN CERTIFICATE-----");
+    size_t last_line = strlen("-----END CERTIFICATE-----");
+    size_t middle = two.len - first_line - last_line - 2;
+    size_t read = 0;
+    for (size_t i = 0; i < 11 * 7 * 11 * 7; i++) {
+        size_t a = i % 11, c = i / 11 % 7, d = i / 77 % 11, e = i / 847;
+        /* Most of these change something in both lines. That is not needed twice. */
+        if ((a > 0) + (c > 0) + (d > 0) + (e > 0) > 2) continue;
+        int len = sprintf(text, "%.*s%s%.*s%s%.*s\n%s%.*s%s%.*s", (int)one.len, (const char*)one.ptr, before[a],
+                          (int)first_line, list, ends[c], (int)middle - 1, list + first_line + 1, before[d],
+                          (int)last_line, list + two.len - last_line - 1, ends[e], (int)one.len, (const char*)one.ptr);
+        /* Ours goes on after an empty line between the letters. */
+        read += list_same(text, (size_t)len, strcmp(before[d], "\n\n") != 0);
+    }
+    CHECK(read > 20, "it can read some of them");
+    CHECK(list_same((const char*)two.ptr, two.len, true), "without a change");
+
+    static const char odd[] = "#- \n\r\t=A";
+    unsigned seed = 11;
+    read = 0;
+    for (int round = 0; round < 6000; round++) {
+        size_t len = 0;
+        const KrStr* parts[3] = {&one, &two, &one};
+        for (int i = 0; i < 3; i++) memcpy(text + len, parts[i]->ptr, parts[i]->len), len += parts[i]->len;
+        for (int k = rand_r(&seed) % 3; k >= 0; k--) {
+            /* Next to one of the lines, or anywhere. */
+            size_t near = rand_r(&seed) % 2 ? one.len : one.len + two.len;
+            size_t at = rand_r(&seed) % 4 ? near - 30 + (size_t)rand_r(&seed) % 60 : (size_t)rand_r(&seed) % len;
+            if (rand_r(&seed) % 3 == 0) {
+                memmove(text + at, text + at + 1, --len - at);
+            } else {
+                memmove(text + at + 1, text + at, len++ - at);
+                text[at] = odd[(size_t)rand_r(&seed) % (sizeof(odd) - 1)];
+            }
+        }
+        read += list_same(text, len, false);
+    }
+    CHECK(read > 500, "it can read some of them");
+    free(text);
+    kr_str_drop(&one);
+    kr_str_drop(&two);
+    X509_free(first);
+    EVP_PKEY_free(key);
+}
+
+/* Our own reader gives the same as AWS-LC, and nothing in a list makes it read or write somewhere else. */
+static void list_reader(void) {
+    static const char spaces[] = "\n\r \t";
+    uint8_t table[256];
+    memset(table, 0xff, sizeof(table));
+    const char* digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (int i = 0; i < 64; i++) table[(uint8_t)digits[i]] = (uint8_t)i;
+    unsigned seed = 7;
+    size_t right = 0;
+    for (int round = 0; round < 60000; round++) {
+        uint8_t data[96];
+        uint8_t plain[200];
+        size_t len = (size_t)rand_r(&seed) % (sizeof(data) + 1);
+        for (size_t i = 0; i < len; i++) data[i] = (uint8_t)rand_r(&seed);
+        size_t plain_len = EVP_EncodeBlock(plain, data, len);
+        if (round % 3 == 2 && plain_len > 0) plain[(size_t)rand_r(&seed) % plain_len] = (uint8_t)rand_r(&seed);
+        uint8_t* text = (uint8_t*)calloc(1, plain_len * 3 + 5);
+        size_t text_len = 0;
+        for (size_t i = 0; i < plain_len; i++) {
+            text[text_len++] = plain[i];
+            for (int k = 0; k < 2 && rand_r(&seed) % (round % 2 ? 7 : 1000) == 0; k++) {
+                text[text_len++] = (uint8_t)spaces[plain[i] == '=' ? k : rand_r(&seed) % 4];
+            }
+        }
+        size_t room = (text_len + 5) / 4 * 3 + 3;
+        uint8_t* out = (uint8_t*)malloc(room);
+        const uint8_t* from = text;
+        uint8_t* end = kr_tls_base64(&from, out, table);
+        if (round % 3 != 2) {
+            CHECK(end != NULL && *from == 0, "all of it");
+            CHECK((size_t)(end - out) == len && memcmp(out, data, len) == 0, "the same bytes");
+        } else if (end != NULL && *from == 0) {
+            uint8_t real[200];
+            size_t real_len;
+            if (EVP_DecodeBase64(real, &real_len, sizeof(real), plain, plain_len) == 1) {
+                CHECK((size_t)(end - out) == real_len && memcmp(out, real, real_len) == 0, "as AWS-LC");
+                right++;
+            }
+        }
+        free(out);
+        free(text);
+    }
+    CHECK(right > 1000, "some are right in spite of the change");
+
+    uint8_t* whole = NULL;
+    size_t whole_len = (size_t)i2d_X509(root, &whole);
+    right = 0;
+    for (int round = 0; round < 60000; round++) {
+        size_t len = round % 4 == 0 ? (size_t)rand_r(&seed) % whole_len : whole_len;
+        uint8_t* der = (uint8_t*)malloc(len + (len == 0));
+        memcpy(der, whole, len);
+        for (int k = round % 4; k > 0 && len > 0; k--) {
+            der[(size_t)rand_r(&seed) % (round % 2 && len > 100 ? 100 : len)] = (uint8_t)rand_r(&seed);
+        }
+        KrTlsRoot r = {0};
+        r.der = der;
+        r.len = (uint32_t)len;
+        bool found = kr_tls_root_name(&r);
+        if (found) CHECK(r.name > der && r.name + r.name_len <= der + len, "inside of it");
+        const uint8_t* at = der;
+        X509* x = d2i_X509(NULL, &at, (long)len);
+        const uint8_t* name;
+        size_t name_len;
+        /* AWS-LC also reads forms that no certificate should have. Then it reads the whole list itself. */
+        if (found && x != NULL && at == der + len) {
+            CHECK(X509_NAME_get0_der(X509_get_subject_name(x), &name, &name_len) == 1, "name");
+            CHECK(name_len == r.name_len && memcmp(name, r.name, name_len) == 0, "the same name");
+            right++;
+        }
+        ERR_clear_error();
+        X509_free(x);
+        free(der);
+    }
+    CHECK(right > 1000, "some are right in spite of the change");
+    OPENSSL_free(whole);
 }
 #endif
 
@@ -2186,7 +2513,7 @@ static void some_busy(void) {
     KrTls* second = kr_tls_share(ours);
     kr_spawn(some_blocks, &second, sizeof(second));
     while (atomic_load(&ours->turn.holder) == 0) kr_time_sleep_ms(1);
-    IS(kr_tls_write_some(ours, lit("x"), lit(""), &sent), EBUSY, "another task is writing");
+    IS(kr_tls_write_some(ours, lit("x"), lit(""), &sent), KR_ERR_WRITING, "another task is writing");
     CHECK(sent == 0, "nothing");
     kr_tls_close(&ours);
     kr_tls_close(&theirs);
@@ -2865,6 +3192,11 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "system_many") == 0) system_many();
     else if (strcmp(mode, "system_late") == 0) both(system_late);
 #else
+    else if (strcmp(mode, "list_reader") == 0) list_reader();
+    else if (strcmp(mode, "list_edits") == 0) list_edits();
+    else if (strcmp(mode, "list_long") == 0 || strcmp(mode, "list_other") == 0) list_long(mode);
+    else if (strcmp(mode, "list_spelling") == 0) list_long(mode);
+    else if (strcmp(mode, "list_refuses") == 0 || strcmp(mode, "list_at_once") == 0) list_long(mode);
     else if (strncmp(mode, "list_", 5) == 0) list(mode);
 #endif
     else CHECK(false, "a mode");

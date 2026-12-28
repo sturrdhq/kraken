@@ -2930,6 +2930,56 @@ static void handles_late(void) {
     kr_net_close(&b);
 }
 
+#define LOOKERS 6
+
+static atomic_int looks_left;
+
+/* Bytes are there all the time, so whoever looks has to see them, also while others look or read. */
+static void handle_looks(void* args) {
+    Handle h;
+    memcpy(&h, args, sizeof(h));
+    for (int i = 0; i < 3000; i++) {
+        CHECK(kr_poll_peek(h.fd, KR_POLL_IN) == KR_POLL_LOOK, "there is something");
+        CHECK(kr_net_wait(h.fd, 0) == 0, "nobody waits for what is there");
+        if (i % 64 == 0) kr_task_yield();
+    }
+    if (h.number > 0) kr_net_close(&h.fd);
+    atomic_fetch_sub(&looks_left, 1);
+}
+
+/* It never reads all of it, so there is always something. */
+static void handle_reads(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    for (int i = 0; i < 10000 && atomic_load(&looks_left) > 0; i++) {
+        CHECK(kr_net_read(fd, &got, 1, 0, &n) == 0 && n == 1, "read");
+    }
+    kr_str_drop(&got);
+}
+
+/* Many look at one connection at the same time: with a handle for each, and all with the same one, as with a TcpStream
+ * in a `Shared`. */
+static void handles_look(void) {
+    for (int round = 0; round < 6; round++) {
+        int a;
+        int b;
+        pair(&a, &b);
+        uint8_t text[12000] = {0};
+        CHECK(kr_net_write(b, (KrStrView){text, sizeof(text)}, 1000) == 0 && kr_net_wait(a, 10000) == 0, "write");
+        atomic_store(&looks_left, LOOKERS);
+        if (round % 3 == 2) kr_spawn(handle_reads, &a, sizeof(a));
+        for (int i = 0; i < LOOKERS; i++) {
+            Handle h = round % 2 == 0 ? (Handle){kr_net_share(a), 1} : (Handle){a, 0};
+            kr_spawn(handle_looks, &h, sizeof(h));
+        }
+        others_end();
+        kr_net_close(&a);
+        kr_net_close(&b);
+    }
+}
+
 static void handles(void) {
     int closed = -1;
     CHECK(kr_net_share(closed) == -1, "nothing to share");
@@ -2937,6 +2987,7 @@ static void handles(void) {
     handles_storm();
     handles_end();
     handles_late();
+    handles_look();
 }
 
 /* ---- wait ---- */
