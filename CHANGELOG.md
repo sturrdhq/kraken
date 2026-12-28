@@ -28,6 +28,10 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`Response.stream(type, run)`** in `std/http`: a page can send its answer bit by bit, such as news for a browser with `text/event-stream`. `run` gets the `Connection` and writes until it returns. It counts as the network for `kraken reach` too.
 - Changed: `Response` and `ServerConfig` have a new field each. A program that writes `Response(status: ..)` with all fields has to use `Response.new(status)` and set the others after it, and one that writes `ServerConfig(..)` uses `ServerConfig.standard()`.
 - If a page sends the header `upgrade`, the server now adds `Upgrade` to `connection`, as HTTP demands.
+### Repaired
+
+- **Security, for servers with `TlsServer`:** if a visitor said goodbye before TLS had started, the server used a whole processor core for them until the time limit of `accept`. So a few visitors could slow down a server. It was the same for a client whose server did that. Now the connection ends at once, with `The connection was cut off before its end`.
+- If a TLS connection fails, or the program closes it while something is still unread, the other side is told that it has ended. Before, a Mac at the other end could miss that and go on waiting until its own time limit.
 
 ## 0.4.1
 
