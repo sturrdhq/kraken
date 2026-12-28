@@ -62,7 +62,7 @@ impl<'a> FnChecker<'a> {
             };
             let mut value = self.check_expr(&arg.value, Some(ty));
             self.needs_value(&mut value, &arg.value);
-            self.check_assignable_type(ty, &mut value, arg.value.span);
+            self.check_value_type(ty, &mut value, &arg.value);
             self.consume_value(&value, arg.value.span);
             stored = Some((ty, value, arg.span));
         }

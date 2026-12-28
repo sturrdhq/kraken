@@ -2297,6 +2297,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
@@ -2522,6 +2523,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/pointer_fields_run.txt"),
         ];
@@ -2736,6 +2738,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);
         let mut all: Vec<String> = programs.map(|(_, src, _)| src).collect();

@@ -1966,7 +1966,7 @@ impl<'a> FnChecker<'a> {
             for (arg, (fname, fty, _)) in args.iter().zip(&def.fields) {
                 let mut info = self.check_expr(&arg.value, Some(fty));
                 self.needs_value(&mut info, &arg.value);
-                self.check_assignable_type(fty, &mut info, arg.value.span);
+                self.check_value_type(fty, &mut info, &arg.value);
                 self.consume_value(&info, arg.value.span);
                 self.hold_argument(&info);
                 max_depth = max_depth.max(info.value_depth);
@@ -1987,7 +1987,7 @@ impl<'a> FnChecker<'a> {
                 if let Some((_, fty, _)) = def.fields.iter().find(|(n, _, _)| n == fname) {
                     let mut info = self.check_expr(&arg.value, Some(fty));
                     self.needs_value(&mut info, &arg.value);
-                    self.check_assignable_type(fty, &mut info, arg.value.span);
+                    self.check_value_type(fty, &mut info, &arg.value);
                     self.consume_value(&info, arg.value.span);
                     self.hold_argument(&info);
                     max_depth = max_depth.max(info.value_depth);
@@ -2066,7 +2066,7 @@ impl<'a> FnChecker<'a> {
             }
             let mut info = self.check_expr(&arg.value, Some(fty));
             self.needs_value(&mut info, &arg.value);
-            self.check_assignable_type(fty, &mut info, arg.value.span);
+            self.check_value_type(fty, &mut info, &arg.value);
             self.consume_value(&info, arg.value.span);
             self.hold_argument(&info);
             max_depth = max_depth.max(info.value_depth);
@@ -2806,7 +2806,7 @@ impl<'a> FnChecker<'a> {
                     let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     let mut item = self.check_expr(&args[0].value, Some(&elem_ty));
                     self.needs_value(&mut item, &args[0].value);
-                    self.check_assignable_type(&elem_ty, &mut item, args[0].value.span);
+                    self.check_value_type(&elem_ty, &mut item, &args[0].value);
                     self.consume_value(&item, args[0].value.span);
                     self.unlock_to(lock_start);
 
@@ -3177,7 +3177,7 @@ impl<'a> FnChecker<'a> {
                 || vi.ty == *elem_ty
                 || matches!(&vi.ty, Type::Ref { inner, .. } if **inner == *elem_ty);
             if !ok {
-                self.check_assignable_type(elem_ty, &mut vi, args[0].value.span);
+                self.check_value_type(elem_ty, &mut vi, &args[0].value);
             }
         }
         self.unlock_to(lock_start);

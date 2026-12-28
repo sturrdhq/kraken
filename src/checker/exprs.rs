@@ -440,7 +440,19 @@ impl<'a> FnChecker<'a> {
                 }
                 ExprInfo::primitive(Type::Float(target_float))
             }
-            Literal::Char(_) => ExprInfo::primitive(Type::Char),
+            Literal::Char(c) if unwrapped_expected == Some(&Type::Int(IntType::U8)) => {
+                if !c.is_ascii() {
+                    self.mistake("out-of-range", letter_too_large(*c), span);
+                    return ExprInfo::error();
+                }
+                self.findings.expr_types.insert(span, Type::Int(IntType::U8));
+                ExprInfo::primitive(Type::Int(IntType::U8))
+            }
+            Literal::Char(_) => {
+                // It can be checked twice, the first time for a `u8`.
+                self.findings.expr_types.remove(&span);
+                ExprInfo::primitive(Type::Char)
+            }
             Literal::Str(_) => ExprInfo::primitive(Type::StrView),
             Literal::Bool(_) => ExprInfo::primitive(Type::Bool),
             Literal::None => {
@@ -509,7 +521,7 @@ impl<'a> FnChecker<'a> {
                 borrows.clear();
             }
             if let Some(et) = &inferred_elem {
-                self.check_assignable_type(et, &mut info, el.span);
+                self.check_value_type(et, &mut info, el);
             } else if info.ty.is_error() {
                 wrong = true;
             } else if !open && (is_known(&info.ty) || !wrong) {
@@ -559,7 +571,7 @@ impl<'a> FnChecker<'a> {
         for el in elems {
             let mut info = self.check_expr(el, Some(exp_elem));
             self.needs_value(&mut info, el);
-            self.check_assignable_type(exp_elem, &mut info, el.span);
+            self.check_value_type(exp_elem, &mut info, el);
             self.consume_value(&info, el.span);
 
             self.hold_argument(&info);
@@ -674,7 +686,7 @@ impl<'a> FnChecker<'a> {
                 self.follow_str(kt, &ki.ty, || Values::of(entries[..i].iter().map(|(k, _)| k)));
             }
             if let Some(kt) = &k_ty {
-                self.check_assignable_type(kt, &mut ki, k.span);
+                self.check_value_type(kt, &mut ki, k);
             } else if !ki.ty.is_error() && !open {
                 let inf = self.finalize_inferred_type(&ki.ty, k.span);
                 if !inf.is_valid_map_key() {
@@ -691,7 +703,7 @@ impl<'a> FnChecker<'a> {
                 self.follow_str(vt, &vi.ty, || Values::of(entries[..i].iter().map(|(_, v)| v)));
             }
             if let Some(vt) = &v_ty {
-                self.check_assignable_type(vt, &mut vi, v.span);
+                self.check_value_type(vt, &mut vi, v);
             } else if vi.ty.is_error() {
                 wrong = true;
             } else if !open && (is_known(&vi.ty) || !wrong) {
@@ -996,8 +1008,8 @@ impl<'a> FnChecker<'a> {
         };
 
         let (mut l, mut r) = if left_expected.is_none()
-            && is_untyped_numeric_literal(left)
-            && !is_untyped_numeric_literal(right)
+            && takes_other_type(left)
+            && !takes_other_type(right)
         {
             let r = self.check_expr(right, None);
             let l_exp = if !r.ty.is_error() && r.ty.is_numeric() {
@@ -1082,7 +1094,7 @@ impl<'a> FnChecker<'a> {
                     let message = format!("cannot compare `{}` and `{}` with `{}`", l.ty, r.ty, op.as_str());
                     let found = Diagnostic::error(message, span)
                         .with_code("cannot-compare")
-                        .with_some_help(how_to_fit(&l.ty, &r.ty));
+                        .with_some_help(how_to_compare(&l.ty, left, &r.ty, right));
                     self.report(found);
                     return ExprInfo::error();
                 }
@@ -1121,7 +1133,7 @@ impl<'a> FnChecker<'a> {
                     let message = format!("cannot compare `{}` and `{}` with `{}`", l.ty, r.ty, op.as_str());
                     let found = Diagnostic::error(message, span)
                         .with_code("cannot-compare")
-                        .with_some_help(how_to_fit(&l.ty, &r.ty));
+                        .with_some_help(how_to_compare(&l.ty, left, &r.ty, right));
                     self.report(found);
                     return ExprInfo::error();
                 }
@@ -1264,7 +1276,7 @@ impl<'a> FnChecker<'a> {
         let empty = self.empty_variable(value);
         let (mut info, _, is_right) = self.unwrap_else_scrutinee_with_err(value, Unwrap::If(name), annotated.as_ref(), cond.span);
         let ty = match &annotated {
-            Some(wanted) if is_right => self.check_assignable_type(wanted, &mut info, value.span),
+            Some(wanted) if is_right => self.check_value_type(wanted, &mut info, value),
             Some(wanted) => wanted.clone(),
             None if is_right => self.finalize_inferred_type(&info.ty, value.span),
             None => Type::Error,
@@ -1434,8 +1446,14 @@ impl<'a> FnChecker<'a> {
                         span: pspan,
                     } => {
                         let pat_target = scr_info.ty.compared_in_when();
-                        let value = literal_value(*neg, lit);
-                        self.note_arm_value(&mut values, value.clone(), None, *pspan);
+                        // `'a'` and `97` are the same `u8`.
+                        let (value, letter) = match lit {
+                            Literal::Char(c) if *pat_target == Type::Int(IntType::U8) => {
+                                (u32::from(*c).to_string(), Some(format!("{c:?}")))
+                            }
+                            _ => (literal_value(*neg, lit), None),
+                        };
+                        self.note_arm_value(&mut values, value, letter.as_deref(), *pspan);
                         if matches!(lit, Literal::None) {
                             if !matches!(scr_info.ty, Type::Optional(_)) {
                                 let message =
@@ -2203,7 +2221,7 @@ impl<'a> FnChecker<'a> {
                 false => ExprInfo::error(),
             };
         };
-        let (mut a, mut b) = if is_untyped_numeric_literal(start) {
+        let (mut a, mut b) = if takes_other_type(start) {
             let b = self.check_expr(end, None);
             let a = self.check_expr(start, b.ty.is_int().then_some(&b.ty));
             (a, b)
@@ -2594,7 +2612,7 @@ impl<'a> FnChecker<'a> {
             }
             let mut fb = me.check_expr(fallback, fb_expected);
             me.reject_unhandled_fallible(&fb.ty, fallback);
-            me.check_assignable_type(&unwrapped.ty, &mut fb, fallback.span);
+            me.check_value_type(&unwrapped.ty, &mut fb, fallback);
             me.consume_value(&fb, fallback.span);
             fb
         });

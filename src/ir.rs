@@ -4595,6 +4595,11 @@ impl<'a> FnLowerer<'a> {
                     Some(dst)
                 }
             },
+            // The checker knows if the letter is a `u8`.
+            ExprKind::Literal(lit @ Literal::Char(_)) => {
+                let ty = self.type_of_quoted(expr);
+                Some(self.lower_literal(lit, false, ty.as_ref()))
+            }
             ExprKind::Literal(lit) => Some(self.lower_literal(lit, false, expected)),
 
             ExprKind::Ident(name) => {
@@ -4915,7 +4920,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// The type that the checker found for the text in quotes `expr`, if it isn't a `&str`: a `str` in `return "none"`,
-    /// or a `&&str`.
+    /// or a `&&str`. For a letter in quotes, a `u8` if it isn't a `char`.
     fn type_of_quoted(&self, expr: &Expr) -> Option<Type> {
         self.registry.expr_types.get(&self.key)?.get(&expr.span).cloned()
     }
@@ -4962,6 +4967,14 @@ impl<'a> FnLowerer<'a> {
                 self.emit(IrInst::Const {
                     dst,
                     value: IrConst::Float(v, ft),
+                });
+                dst
+            }
+            Literal::Char(c) if unwrapped == Some(&Type::Int(IntType::U8)) => {
+                let dst = self.new_local("_i", Type::Int(IntType::U8));
+                self.emit(IrInst::Const {
+                    dst,
+                    value: IrConst::Int(*c as u128, false, IntType::U8),
                 });
                 dst
             }
@@ -5031,6 +5044,9 @@ impl<'a> FnLowerer<'a> {
                 };
                 Some((Type::Float(ft), IrConst::Float(ft.of_literal(*value, *single, neg), ft)))
             }
+            Literal::Char(c) if expected == Some(&Type::Int(IntType::U8)) => {
+                Some((Type::Int(IntType::U8), IrConst::Int(*c as u128, false, IntType::U8)))
+            }
             Literal::Char(c) => Some((Type::Char, IrConst::Char(*c))),
             Literal::Str(s) => Some((Type::StrView, IrConst::StrView(s.clone()))),
             Literal::Bool(b) => Some((Type::Bool, IrConst::Bool(*b))),
@@ -5062,6 +5078,9 @@ impl<'a> FnLowerer<'a> {
         }
         match &expr.kind {
             ExprKind::Literal(Literal::Str(_)) if self.type_of_quoted(expr).is_some() => None,
+            ExprKind::Literal(lit @ Literal::Char(_)) => {
+                self.eval_scalar_literal(lit, false, self.type_of_quoted(expr).as_ref())
+            }
             ExprKind::Literal(lit) => self.eval_scalar_literal(lit, false, expected),
             ExprKind::Unary {
                 op: UnaryOp::Neg,

@@ -2935,3 +2935,62 @@ fn main() {
 //> 3 |     if load() else err { print(err); 7 } == 7 { print("yes") }
 //>   |                                          ^^
 //>   = help: if `err` is the error, put it in parentheses: `if (... else err { ... }) == ...`
+
+=== a letter that is too large for a u8
+fn is_e(b: u8) -> bool { return b == 'é' }
+fn main() { print(is_e(1)) }
+//> error: `'é'` has 2 bytes, so it doesn't fit in a `u8`
+//>  --> main.kr:1:38
+//>   |
+//> 1 | fn is_e(b: u8) -> bool { return b == 'é' }
+//>   |                                      ^^^
+
+=== a letter in double quotes where a u8 is needed
+fn main() {
+    let sep: u8 = ","
+    print(sep)
+}
+//> error: type mismatch: expected `u8`, found `&str`
+//>  --> main.kr:2:19
+//>   |
+//> 2 |     let sep: u8 = ","
+//>   |                   ^^^
+//>   = help: a single letter is written `','`
+
+=== a letter and a number for the same arm
+fn main() {
+    let b = 97u8
+    when b {
+        97 { print(1) }
+        'a' { print(2) }
+        _ { print(3) }
+    }
+}
+//> error: duplicate `when` arm: `'a'` is `97`, and so is an earlier arm
+//>  --> main.kr:5:9
+//>   |
+//> 4 |         97 { print(1) }
+//>   |         -- first arm here
+//> 5 |         'a' { print(2) }
+//>   |         ^^^
+
+=== a char where a u8 is needed
+fn main() {
+    let c = 'a'
+    let mut out = [1u8]
+    out.push(c)
+    print(out, out[0] == c)
+}
+//> error: type mismatch: expected `u8`, found `char`
+//>  --> main.kr:4:14
+//>   |
+//> 4 |     out.push(c)
+//>   |              ^
+//>   = help: convert explicitly with `as u8`
+//>
+//> error: cannot compare `u8` and `char` with `==`
+//>  --> main.kr:5:16
+//>   |
+//> 5 |     print(out, out[0] == c)
+//>   |                ^^^^^^^^^^^
+//>   = help: convert one side explicitly with `as`

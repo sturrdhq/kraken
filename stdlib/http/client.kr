@@ -142,7 +142,7 @@ pub struct Call {
             return call
         }
         let mut call = self
-        call.body.push('&' as u8)
+        call.body.push('&')
         add_text(&mut call.body, &field)
         return call
     }

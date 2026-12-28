@@ -16753,6 +16753,11 @@ fn main() {
     }
 
     #[test]
+    fn letters_where_a_u8_is_needed_run() {
+        run_programs(include_str!("../tests/programs/letters_run.txt"), 5);
+    }
+
+    #[test]
     fn blocks_after_else_that_go_on_run() {
         run_programs(include_str!("../tests/programs/else_run.txt"), 37);
     }

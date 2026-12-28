@@ -84,7 +84,33 @@ pub(super) fn how_to_fit(a: &Type, b: &Type) -> Option<&'static str> {
             _ => Some("read the value behind the pointer with `*`"),
         };
     }
-    (a.is_numeric() && b.is_numeric() && a != b).then_some("convert one side explicitly with `as`")
+    let is_letter = |a: &Type, b: &Type| *a == Type::Char && b.is_int();
+    let is_number = a.is_numeric() && b.is_numeric() && a != b;
+    (is_number || is_letter(a, b) || is_letter(b, a)).then_some("convert one side explicitly with `as`")
+}
+
+/// The help for `a == b` or `a < b` with the types `a_ty` and `b_ty`, which aren't the same.
+pub(super) fn how_to_compare(a_ty: &Type, a: &Expr, b_ty: &Type, b: &Expr) -> Option<String> {
+    let letter = one_letter(a_ty, b).or_else(|| one_letter(b_ty, a));
+    letter.or_else(|| how_to_fit(a_ty, b_ty).map(str::to_string))
+}
+
+/// The help for `"a"` where a letter is needed.
+pub(super) fn one_letter(needed: &Type, value: &Expr) -> Option<String> {
+    let ExprKind::Literal(Literal::Str(text)) = &value.kind else {
+        return None;
+    };
+    let mut letters = text.chars();
+    let (letter, None) = (letters.next()?, letters.next()) else {
+        return None;
+    };
+    let fits = *needed == Type::Char || (*needed == Type::Int(IntType::U8) && letter.is_ascii());
+    fits.then(|| format!("a single letter is written `{letter:?}`"))
+}
+
+/// For a letter such as `'é'` where a `u8` is needed.
+pub(super) fn letter_too_large(c: char) -> String {
+    format!("`{c:?}` has {} bytes, so it doesn't fit in a `u8`", c.len_utf8())
 }
 
 pub(super) fn takes_self(name: &str, span: Span) -> Diagnostic {
@@ -705,8 +731,15 @@ impl<'a> FnChecker<'a> {
         if let Some(help) = self.c_conversion(expected, &actual.ty) {
             return Some(help);
         }
-        if expected.is_numeric() && actual.ty.is_numeric() {
+        let is_letter = match (expected, &actual.ty) {
+            (Type::Int(_), Type::Char) | (Type::Char, Type::Int(IntType::U8)) => true,
+            _ => expected.is_numeric() && actual.ty.is_numeric(),
+        };
+        if is_letter {
             return Some(format!("convert explicitly with `as {expected}`"));
+        }
+        if let Some(help) = value.and_then(|value| one_letter(expected, value)) {
+            return Some(help);
         }
         if let Some(help) = self.type_since_change(expected, &actual.ty, value) {
             return Some(help);

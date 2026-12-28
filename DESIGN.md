@@ -53,7 +53,10 @@ let ratio: f64 = 0.5
 - **Literals**:
   - Integers: decimal (`1_000_000`), hex (`0xFF`), binary (`0b1010_0101`), octal (`0o755`), with optional type suffix (`255u8`, `100i32`). Untyped integer literals adapt to the expected integer type (`let b: u8 = 255`) or default to `i64` (`int`). In `2..name.len()` and `(hex ? 3 : 2) + n` the other side gives the type.
   - Floats: `3.14`, `1e-5`, optional suffix (`1.0f32`). Untyped floats default to `f64` (`float`).
-  - Characters: `'a'`, `'\n'`, `'🦀'` (single quotes, distinct from `"str"` and `u8`).
+  - Characters: `'a'`, `'\n'`, `'🦀'` (single quotes, distinct from `"str"`). A letter that is one byte is a `u8` where one is needed, as a
+    number is: `b == '0'`, `b - '0'`, `out.push('\n')`, `let sep: u8 = ','`, `when b { '+' | '-' { .. } _ { .. } }`. That only counts for a letter
+    that is written there. `let c = 'a'` is a `char`, and `c as u8` still says that it becomes a number. `'é'` has 2 bytes, so it is an
+    error there. It costs nothing: the C code has the number. `kraken lint` takes an `as u8` away that isn't needed any more.
   - **String literals**: `"hello"` is a `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). Where a `str` is needed, it is a `str` of its own: `User(name: "Ada")`. See [A `&str` where a `str` is needed](#a-str-where-a-str-is-needed).
 - **No implicit conversions**: Different widths, signed/unsigned types, and floats never mix silently (`u8 + i32` is a compile error). Use explicit `as` casts (`b as i32`, `count as f64`). Optional `?` types are disallowed directly after `as` so `x as int ? a : b` always parses unambiguously as `(x as int) ? a : b`.
 - **Built-in numeric constants**:

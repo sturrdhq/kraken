@@ -2602,6 +2602,8 @@ struct Walker {
     task_closures: Vec<Span>,
     /// True in `expect_to_read`.
     is_reading: bool,
+    /// Inside the argument of a parameter `x: T`, where the argument can be what decides the `T`.
+    decides_param: bool,
     /// The generic calls so far, by where the name starts.
     calls: HashMap<usize, GenericCall>,
     /// True once a literal decided a type parameter.
@@ -5414,8 +5416,25 @@ impl Walker {
                     found.push(expr.span);
                 }
             }
+            ExprKind::Cast { expr: letter, ty: to } if !self.decides_param => self.check_letter_cast(expr, letter, to, ty),
             _ => {}
         }
+    }
+
+    /// `b == 'a' as u8` is `b == 'a'`. `ty` is the type that is needed there.
+    fn check_letter_cast(&mut self, whole: &Expr, letter: &Expr, to: &TypeExpr, ty: &Ty) {
+        let byte = Ty::named("u8");
+        let is_needed = *ty == byte || *ty == Ty::opt(byte.clone());
+        if !is_needed || !is_letter(letter) || self.ty(to) != byte {
+            return;
+        }
+        if self.lints.iter().rev().any(|l| l.rule == "letter-cast" && l.span == whole.span) {
+            return;
+        }
+        self.warn("letter-cast", "a letter fits a `u8` without `as u8`", whole.span);
+        self.help("leave out the `as u8`");
+        let rest = Span::new(letter.span.end, whole.span.end);
+        self.fix("Leave out the `as u8`", true, vec![(rest, String::new())]);
     }
 
     /// Like `expect`, for a call that can have a `try` before it. Returns the type of the result if that says
@@ -5494,7 +5513,10 @@ impl Walker {
 
     fn expect_args(&mut self, values: &[CallArg], args: &[Arg], types: &Types) {
         for (value, arg) in values.iter().zip(args) {
-            self.expect(&value.value, &arg.written.fill(types));
+            let wanted = arg.written.fill(types);
+            let before = std::mem::replace(&mut self.decides_param, wanted != arg.written);
+            self.expect(&value.value, &wanted);
+            self.decides_param = before;
         }
     }
 
@@ -5574,10 +5596,19 @@ impl Walker {
             self.expr_like(right, &Ty::named("bool"))
         } else {
             let ty = self.expr(right);
-            if a.decides() {
+            if a.decides() && !is_letter(left) {
                 self.expect_to_read(right, &a);
             }
             ty
+        };
+        let a = match &left.kind {
+            // `'a' <= b`, where the letter is a `u8`.
+            ExprKind::Literal(_) if is_letter(left) && b == Ty::named("u8") => b.clone(),
+            ExprKind::Cast { expr: letter, ty } if is_letter(letter) && !is_letter_cast(right) => {
+                self.check_letter_cast(left, letter, ty, &b);
+                a
+            }
+            _ => a,
         };
         if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
             self.check_zero(right);
@@ -7654,6 +7685,15 @@ fn literal_type(lit: &Literal) -> Ty {
     }
 }
 
+/// True for a letter such as `'a'` that is one byte, so it can also be a `u8`.
+fn is_letter(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Literal(Literal::Char(c)) if c.is_ascii())
+}
+
+fn is_letter_cast(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Cast { expr, .. } if is_letter(expr))
+}
+
 fn is_comparison(op: BinaryOp) -> bool {
     use BinaryOp::*;
     matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq)
@@ -8508,6 +8548,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
@@ -8813,6 +8854,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let files = files.into_iter().flat_map(programs);
@@ -9563,6 +9605,7 @@ fn main() {
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -9959,6 +10002,7 @@ fn main() {
             include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/else_run.txt"),
+            include_str!("../tests/programs/letters_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),

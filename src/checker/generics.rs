@@ -1052,7 +1052,7 @@ pub(crate) fn fits_several_types(expr: &Expr) -> bool {
         ExprKind::Ternary {
             then_expr, else_expr, ..
         } => fits_several_types(then_expr) && fits_several_types(else_expr),
-        _ => is_untyped_numeric_literal(expr),
+        _ => takes_other_type(expr),
     }
 }
 
