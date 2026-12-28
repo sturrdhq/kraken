@@ -10,7 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - A program that knows the types of `std/tls` but never makes a connection, a server or a list of certificates no longer has the library for TLS in it. It is smaller, and its first build is much faster.
 - The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
-- On a Mac, a program with `std/tls` starts faster and needs less memory: it only loads the part of macOS that checks certificates when it needs it.
+- On a Mac, a server with TLS, or a program that only trusts its own certificates, starts faster and needs less memory: it no longer loads the part of macOS that checks certificates.
 - On Linux, the first connection with the certificates of the system is faster and needs less memory: a certificate is only read when a server needs it.
 - Programs can call web services: `http.get(address)` loads an address, and `http.Call` does everything else, such as `Call.post(address).bearer(&key).json(&question).read_json()`. Certificates are always checked, an answer such as 404 is an error with the whole answer in it, and each call has a limit for its time and its size.
 - A connection stays open for the next call to the same server, so most calls don't have to open one. There is nothing to set up for that.
