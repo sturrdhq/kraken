@@ -1526,10 +1526,30 @@ pub struct FieldOnTheWay {
 }
 
 impl NoKey {
-    fn in_field(mut self, name: &str, is_in_variant: bool, ty: &Type, at: Span) -> Self {
-        self.fields.insert(0, FieldOnTheWay { name: name.to_string(), is_in_variant, ty: ty.clone(), at });
+    fn inside(mut self, part: PartOfKey, name: &str, ty: &Type, at: Span) -> Self {
+        self.fields.insert(0, FieldOnTheWay { name: name.to_string(), part, ty: ty.clone(), at });
         self
     }
+}
+
+/// Where a part of a key is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartOfKey {
+    Field,
+    Variant,
+    /// What the `key` of an `impl Hashable` gives.
+    Key,
+}
+
+/// The state of a search for what can't be a key. See `TypeRegistry::no_key`.
+struct KeySearch<'s> {
+    /// The types around the one that is looked at.
+    around: Vec<String>,
+    /// The types that can be a key.
+    fine: HashSet<String>,
+    here: &'s [Limit],
+    /// Whether this type parameter can't be a key.
+    is_wrong_param: &'s mut dyn FnMut(&str) -> bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1543,6 +1563,8 @@ pub enum WhyNoKey {
     UnknownParts,
     /// A type parameter, and its limit doesn't say that it can be a key.
     Limit,
+    /// The `key` of its `impl Hashable` gives the type itself again.
+    KeyGivesItself,
 }
 
 /// Holds all resolved top-level declarations for type, ownership, and lifetime queries.
@@ -1598,6 +1620,8 @@ pub struct TypeRegistry {
     /// The ones with a limit in the function that is checked now. They are moved and not copied, because a type with
     /// the trait could be one that can't be copied. See `limit`.
     pub limited: HashSet<String>,
+    /// Those of them that can be keys of a map, because their limit is `Hashable`.
+    pub keyed: HashSet<String>,
     /// Loops, `when` bindings and `else` in generic code where the type of the item doesn't depend on
     /// a type parameter, so they work as they do in ordinary code.
     pub settled_sites: HashSet<Span>,
@@ -1641,6 +1665,8 @@ pub struct TypeRegistry {
     pub auto_close: HashSet<String>,
     /// The types with an `equals`, by the name they are declared with.
     pub own_equals: HashSet<String>,
+    /// The types with an `impl Hashable`, by the name they are declared with.
+    pub own_keys: HashMap<String, OwnKey>,
     /// The structs of C.
     pub c_structs: HashSet<String>,
     /// Those of them that have fields in Kraken, and where C has these. `c_code::ask` fills that in, and until then it's
@@ -1856,6 +1882,26 @@ pub const EQUATABLE: &str = "std/traits::Equatable";
 /// The name of its only function. A type can also have it without the `impl`.
 pub const EQUALS: &str = "equals";
 
+/// The trait of the language for the keys of maps. Every type has it that can be one, also without an `impl`.
+pub const HASHABLE: &str = "std/traits::Hashable";
+/// The function in an `impl` of it that gives what counts.
+pub const KEY: &str = "key";
+
+/// The `impl Hashable` of a type.
+#[derive(Debug, Clone)]
+pub struct OwnKey {
+    /// The `impl`, up to the `{`.
+    pub at: Span,
+    /// The name of its `key` in the program, without the type. None in an empty `impl`: then all fields count.
+    pub function: Option<String>,
+    /// What the `impl` calls the types in the brackets.
+    pub params: Vec<String>,
+    /// What `key` gives.
+    pub gives: Option<TypeExpr>,
+    /// It has a mistake, which is reported there.
+    pub is_wrong: bool,
+}
+
 /// The trait of the language for `try`: `impl From[ParseError] for AppError` makes an `AppError` out of a `ParseError`.
 pub const FROM: &str = "std/traits::From";
 /// The name of its only function.
@@ -1943,11 +1989,21 @@ impl OwnForm {
     }
 }
 
+/// The type of the value that a `key` gives, which can be a pointer to it. Text is a value here.
+pub fn behind_reads(ty: &Type) -> &Type {
+    match ty {
+        Type::Ref { mutable: false, inner } if !is_view(ty) => behind_reads(inner),
+        _ => ty,
+    }
+}
+
 /// See `TypeRegistry::compared`.
 #[derive(Debug, Default)]
 pub struct Compared {
     /// The types with their own `equals`.
     pub by_equals: BTreeSet<String>,
+    /// The full name of every `key` that the keys of maps in it have. See `TypeRegistry::by_key`.
+    pub by_key: BTreeSet<String>,
     /// Function values can't be compared.
     pub has_function: bool,
     /// A struct of C with fields that the program doesn't know, or a union.
@@ -3397,6 +3453,11 @@ impl TypeRegistry {
                 found.by_equals.insert(name.clone());
             }
             Type::Ref { inner, .. } if is_view(ty) => self.add_compared(inner, visited, found),
+            // One map looks for the keys of the other.
+            Type::Map(key, value) => {
+                found.by_key.extend(self.by_key(key));
+                self.add_compared(value, visited, found);
+            }
             _ => self.for_each_part(ty, visited, &mut |part, visited| self.add_compared(part, visited, found)),
         }
     }
@@ -3404,53 +3465,99 @@ impl TypeRegistry {
     /// What keeps `ty` from being the key of a map, or `None` if it can be one. A struct or enum can if all of its fields
     /// can. This looks at the fields, so all types have to be known.
     pub fn no_key(&self, ty: &Type) -> Option<NoKey> {
-        self.find_no_key(ty, &mut Vec::new(), &mut HashSet::new())
+        self.find_no_key(ty, &[], &mut |name| self.limited.contains(name) && !self.keyed.contains(name))
     }
 
-    fn find_no_key(&self, ty: &Type, around: &mut Vec<String>, fine: &mut HashSet<String>) -> Option<NoKey> {
+    fn find_no_key(&self, ty: &Type, here: &[Limit], is_wrong_param: &mut dyn FnMut(&str) -> bool) -> Option<NoKey> {
+        self.search_no_key(ty, &mut KeySearch { around: Vec::new(), fine: HashSet::new(), here, is_wrong_param })
+    }
+
+    fn search_no_key(&self, ty: &Type, search: &mut KeySearch) -> Option<NoKey> {
         let here = |why| Some(NoKey { ty: ty.clone(), why, fields: Vec::new() });
         match ty {
             Type::Int(_) | Type::Bool | Type::Char | Type::Str | Type::StrView | Type::Unknown | Type::Error => None,
-            Type::Optional(inner) | Type::Array(inner, _) => self.find_no_key(inner, around, fine),
+            Type::Optional(inner) | Type::Array(inner, _) => self.search_no_key(inner, search),
             Type::Struct(name) | Type::Enum(name) => {
-                if self.limited.contains(name) {
-                    return here(WhyNoKey::Limit);
+                if self.stand_ins.contains(name) {
+                    return if (search.is_wrong_param)(name) { here(WhyNoKey::Limit) } else { None };
                 }
-                if self.stand_ins.contains(name) || fine.contains(name) {
+                let own = self.own_keys.get(self.declared_name(name));
+                if search.fine.contains(name) || own.is_some_and(|own| own.is_wrong) {
                     return None;
                 }
-                if around.contains(name) {
-                    return here(WhyNoKey::ContainsItself);
+                let given = self.own_key(name, search.here);
+                if search.around.contains(name) {
+                    return here(if given.is_some() { WhyNoKey::KeyGivesItself } else { WhyNoKey::ContainsItself });
                 }
-                if self.has_equals(name) {
+                if given.is_none() && self.has_equals(name) {
                     return here(WhyNoKey::OwnEquals);
                 }
-                if self.has_unknown_parts(name) {
+                if given.is_none() && self.has_unknown_parts(name) {
                     return here(WhyNoKey::UnknownParts);
                 }
-                around.push(name.clone());
+                search.around.push(name.clone());
                 let mut found = None;
-                if let Some(def) = self.structs.get(name) {
+                if let Some((_, given)) = given {
+                    let at = own.and_then(|own| own.gives.as_ref()).map_or(Span::default(), |ty| ty.span);
+                    let given = behind_reads(&given);
+                    found = self.search_no_key(given, search).map(|inside| inside.inside(PartOfKey::Key, "key()", given, at));
+                } else if let Some(def) = self.structs.get(name) {
                     found = def.fields.iter().find_map(|(field, ty, span)| {
-                        let inside = self.find_no_key(ty, around, fine)?;
-                        Some(inside.in_field(field, false, ty, *span))
+                        Some(self.search_no_key(ty, search)?.inside(PartOfKey::Field, field, ty, *span))
                     });
                 } else if let Some(def) = self.enums.get(name) {
                     found = def.variants.iter().find_map(|variant| {
                         variant.fields.iter().find_map(|(_, ty, span)| {
-                            let inside = self.find_no_key(ty, around, fine)?;
-                            Some(inside.in_field(&variant.name, true, ty, *span))
+                            Some(self.search_no_key(ty, search)?.inside(PartOfKey::Variant, &variant.name, ty, *span))
                         })
                     });
                 }
-                around.pop();
+                search.around.pop();
                 if found.is_none() {
-                    fine.insert(name.clone());
+                    search.fine.insert(name.clone());
                 }
                 found
             }
             _ => here(WhyNoKey::Kind),
         }
+    }
+
+    /// The full name of the `key` that says for the type `name` what counts in a map, and the type that it gives. None if all
+    /// fields count, or if the type is no key at all. `here` are the limits of the code around it.
+    pub fn own_key(&self, name: &str, here: &[Limit]) -> Option<(String, Type)> {
+        let own = self.own_keys.get(self.declared_name(name))?;
+        let (function, gives) = (own.function.as_ref()?, own.gives.as_ref()?);
+        let i = self.impl_of(name, HASHABLE)?;
+        // `impl Hashable for Pair[T: Shape]` is only for those pairs.
+        if matches!(self.fits_impl(name, i, here), HasTrait::No { .. }) {
+            return None;
+        }
+        Some((format!("{name}.{function}"), crate::checker::type_in_impl(self, name, &own.params, gives)))
+    }
+
+    /// The full names of the `key` functions that a map with keys of type `ty` calls to look for one.
+    pub fn by_key(&self, ty: &Type) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        if !self.own_keys.is_empty() {
+            self.add_by_key(ty, &mut HashSet::new(), &mut found);
+        }
+        found
+    }
+
+    fn add_by_key(&self, ty: &Type, visited: &mut HashSet<String>, found: &mut BTreeSet<String>) {
+        if let Some((function, gives)) = Self::named_directly(ty).and_then(|name| self.own_key(name, &[])) {
+            if found.insert(function) {
+                self.add_by_key(behind_reads(&gives), visited, found);
+            }
+            return;
+        }
+        self.for_each_part(ty, visited, &mut |part, visited| self.add_by_key(part, visited, found));
+    }
+
+    /// True if `function` is the `key` that a map can call for the keys of a type.
+    pub fn is_own_key(&self, function: &str) -> bool {
+        let Some((owner, name)) = function.rsplit_once('.').filter(|_| !self.own_keys.is_empty()) else { return false };
+        self.own_keys.get(self.declared_name(owner)).is_some_and(|own| own.function.as_deref() == Some(name))
     }
 
     /// True if the type `name` has its own `equals`, which is what `==` uses for it. `impl Equatable for Pair[T: Shape]`
@@ -3761,6 +3868,7 @@ impl TypeRegistry {
             // `==` has compared the addresses of two pointers since before there was this trait.
             Type::Ref { .. } => return no(),
             _ if of_trait == EQUATABLE => return self.is_equatable(ty, here),
+            _ if of_trait == HASHABLE => return self.is_hashable(ty, here),
             Type::StrView => return no(),
             _ if [CODABLE, ENCODABLE, DECODABLE].contains(&of_trait) => {
                 return crate::checker::is_codable(self, ty, of_trait, here);
@@ -3788,6 +3896,24 @@ impl TypeRegistry {
             }
         }
         all
+    }
+
+    /// Whether a map can have keys of the type `ty`.
+    fn is_hashable(&self, ty: &Type, here: &[Limit]) -> HasTrait {
+        let mut is_open = false;
+        let mut is_wrong_param = |name: &str| match self.has_trait(&Type::Struct(name.to_string()), HASHABLE, here) {
+            HasTrait::Yes => false,
+            HasTrait::Open => {
+                is_open = true;
+                false
+            }
+            HasTrait::No { .. } => true,
+        };
+        match self.find_no_key(ty, here, &mut is_wrong_param) {
+            Some(found) => HasTrait::No { inner: found.ty, needs: HASHABLE.to_string() },
+            None if is_open => HasTrait::Open,
+            None => HasTrait::Yes,
+        }
     }
 
     /// Whether the types in the brackets of `owner` have what its `impl` needs.
@@ -3851,7 +3977,9 @@ impl TypeRegistry {
     /// Says which stand-ins have a limit in the code that is checked next. Any borrow can point into a value of such a
     /// type, so only the signatures in its traits tell what a borrow is from, as they do for whoever calls them. And
     /// one that holds a borrow can hold any.
-    pub fn limit(&mut self, limited: HashSet<String>) {
+    ///
+    /// `keyed` are the ones that can be the keys of a map.
+    pub fn limit(&mut self, limited: HashSet<String>, keyed: HashSet<String>) {
         const ANYTHING: &str = "anything";
         for name in self.limited.symmetric_difference(&limited) {
             let Some(def) = self.structs.get_mut(name) else { continue };
@@ -3862,6 +3990,7 @@ impl TypeRegistry {
             }
         }
         self.limited = limited;
+        self.keyed = keyed;
     }
 
     /// Adds the type of every place in a `ty` that nobody knows, because it is a type parameter with a limit.
