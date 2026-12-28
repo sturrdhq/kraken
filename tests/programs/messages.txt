@@ -2839,4 +2839,13 @@ fn main() {
     xs.remove_range(0, 1)
     print(last)
 }
-//>
+//> error: cannot remove a range from `xs` while it is borrowed
+//>  --> main.kr:4:5
+//>   |
+//> 3 |     let last = &xs[1]
+//>   |                ------ borrow starts here
+//> 4 |     xs.remove_range(0, 1)
+//>   |     ^^^^^^^^^^^^^^^^^^^^^ modified here
+//> 5 |     print(last)
+//>   |           ---- borrow is still used here
+//>   = help: finish using `last` before calling `xs.remove_range`
