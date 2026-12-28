@@ -10,6 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - A program that knows the types of `std/tls` but never makes a connection, a server or a list of certificates no longer has the library for TLS in it.
 - The compiler no longer crashes if a program adds a function without parameters to a type of `std/tls`, with a trait.
+- On a Mac, a program with `std/tls` starts faster and needs less memory: it only loads the part of macOS that checks certificates when it needs it.
 
 ## 0.4.0
 
