@@ -32,7 +32,7 @@ The random part comes from the system, as with [`os.random_bytes`](std-os.md#ran
 
 ## In a map
 
-A struct can't be the key of a [map](ref-maps.md), so use the number of the id. [`Uuid.from_number`](#uuidfrom_number) makes the id again:
+An id can be the key of a [map](ref-maps.md):
 
 ```kraken
 import "std/uuid"
@@ -44,16 +44,13 @@ fn main() {
     let ada = User(id: uuid.v7(), name: str("Ada"))
     let id = ada.id.copy()
 
-    let mut users: [u128: User] = [:]
-    users[ada.id.number()] = ada
+    let mut users: [Uuid: User] = [:]
+    users[ada.id.copy()] = ada
 
-    let found = users.get(id.number()) else { return }
+    let found = users.get(id) else { return }
     print(found.name)
-
-    for number, user in &users { print(Uuid.from_number(number) == user.id) }
 }
 //> Ada
-//> true
 ```
 
 Like every struct, an id [moves](ref-ownership.md) when it is given away. `.copy()` makes a second one.
