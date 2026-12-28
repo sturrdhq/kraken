@@ -453,3 +453,39 @@ fn main() {
     print(m.len(), m[Gap(a: 1, b: 2, c: 3)], sum > 0)
 }
 //> 1 200 true
+
+=== each_key_is_closed_once
+struct File {
+    fd: int
+
+    auto fn close(self) { print("closed", self.fd) }
+}
+
+fn main() {
+    let mut m: [File: int] = [:]
+    m[File(fd: 1)] = 5
+    print("same key")
+    m[File(fd: 1)] = 6
+    print("get_or_insert")
+    *m.get_or_insert(File(fd: 1), 0) += 1
+    *m.get_or_insert(File(fd: 2), 0) += 1
+    print("look")
+    print(m[File(fd: 1)], m.contains(File(fd: 3)))
+    print("remove")
+    print(m.remove(File(fd: 1)) else 0)
+    print("end", m.len())
+}
+//> same key
+//> closed 1
+//> get_or_insert
+//> closed 1
+//> look
+//> 7 false
+//> closed 3
+//> closed 1
+//> remove
+//> closed 1
+//> 7
+//> closed 1
+//> end 1
+//> closed 2
