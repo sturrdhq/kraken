@@ -1702,6 +1702,7 @@ static void park_stopped(void) {
     /* Now everybody has heard about it, so this one has to find out alone. */
     CHECK(atomic_load(&quiet_s[0]) == 1000 + KR_ERR_STOPPED, "it hears that it stops");
     park_it(quiet_a[0], -1, &quiet_s[0]);
+    park_it(quiet_a[1], 0, &quiet_s[1]);
     CHECK(kr_tasks_wait(180000), "it starts at once");
     for (int i = 0; i < QUIET; i++) {
         CHECK(atomic_load(&quiet_s[i]) == 1000 + KR_ERR_STOPPED, "everybody hears that it stops");
@@ -2887,12 +2888,55 @@ static void handles_end(void) {
     }
 }
 
+static void handle_ends(void* args) {
+    Handle h;
+    memcpy(&h, args, sizeof(h));
+    if (h.number % 3 == 0) CHECK(kr_net_write(h.fd, lit("x"), 1000) == 0, "write");
+    if (h.number % 3 == 1) kr_net_end(h.fd);
+    kr_net_close(&h.fd);
+}
+
+/* With a limit of 0 it starts at once, exactly once, also if something happens at the same moment. */
+static void handles_late(void) {
+    int a;
+    int b;
+    atomic_int s;
+    pair(&a, &b);
+    CHECK(kr_net_write(b, lit("one"), 1000) == 0 && kr_net_wait(a, 10000) == 0, "it has arrived");
+    park_it(a, 0, &s);
+    starts_with(&s, 0);
+    expect(a, "one");
+    park_to_write(a, 0, &s);
+    starts_with(&s, 0);
+    for (int round = 0; round < 600; round++) {
+        int other = kr_net_share(a);
+        Handle h = {round % 3 == 0 ? kr_net_share(b) : other, round};
+        if (round % 3 == 0) kr_net_close(&other);
+        kr_spawn(handle_ends, &h, sizeof(h));
+        park_it(a, 0, &s);
+        while (atomic_load(&s) == 0) kr_task_sleep_ms(1);
+        int why = atomic_load(&s) - 1000;
+        CHECK(why == 0 || why == ETIMEDOUT, "the reason");
+        CHECK(why == ETIMEDOUT || round % 3 != 2, "nothing was there");
+        others_end();
+        if (round % 3 != 2) CHECK(kr_net_wait(a, 10000) == 0, "it has arrived now");
+        if (round % 3 == 0) expect(a, "x");
+        if (round % 3 != 1) continue;
+        kr_net_close(&a);
+        kr_net_close(&b);
+        pair(&a, &b);
+    }
+    kr_net_close(&a);
+    kr_net_close(&b);
+}
+
 static void handles(void) {
     int closed = -1;
     CHECK(kr_net_share(closed) == -1, "nothing to share");
     kr_net_end(closed);
     handles_storm();
     handles_end();
+    handles_late();
 }
 
 /* ---- wait ---- */
