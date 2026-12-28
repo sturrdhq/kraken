@@ -3639,7 +3639,7 @@ impl Walker {
     /// The function that a call really runs. If the first argument of `sync.catch_panic` is a function
     /// without a result, the compiler takes another one, which returns a `bool`.
     fn really_called(&self, id: SymbolId, actual: &[(Ty, bool)]) -> SymbolId {
-        let has_no_result = matches!(actual.first(), Some((Ty::Fn(f), _)) if f.results.is_empty());
+        let has_no_result = matches!(actual.first(), Some((Ty::Fn(f), _)) if f.results.iter().all(|(word, ..)| *word == "fails"));
         if !has_no_result || !self.is_from(id, "std/sync", "catch_panic") {
             return id;
         }
@@ -9657,6 +9657,27 @@ fn main() {
         };
         // `xs.map(double)` is a loop in the compiled program that calls `double`.
         let is_in_a_loop = |name: &str| ["filter", "map", "count"].iter().any(|m| src.contains(&format!(".{m}({name})")));
+        // Where a function passes on the error of its closure, `f() else err { .. }` has no code for a closure that can't fail.
+        let mut after_errors: Vec<Span> = Vec::new();
+        for f in program.items.iter().flat_map(Item::functions) {
+            let is_own = |ty: &TypeExpr| matches!(&ty.kind, TypeKind::Named(name) if f.type_params.iter().any(|p| p.name == *name));
+            if f.error_type.as_ref().is_some_and(is_own) {
+                in_block(&f.body, &mut |node| {
+                    if let Node::Expr(Expr {
+                        kind: ExprKind::ElseBlock { block, .. },
+                        ..
+                    }) = node
+                    {
+                        after_errors.push(block.span);
+                    }
+                });
+            }
+        }
+        let is_after_error = |at: &Span| {
+            after_errors
+                .iter()
+                .any(|block| block.start <= at.start && at.end <= block.end)
+        };
         // A generic function that nothing uses isn't compiled.
         let ours = ours
             .into_iter()
@@ -9666,10 +9687,13 @@ fn main() {
         let wrong = pairs.into_iter().filter_map(|pair| {
             let found = ours.get(pair).map_or(0, HashSet::len);
             let wanted = real.get(pair).copied().unwrap_or(0);
+            let without_errors = ours
+                .get(pair)
+                .map_or(0, |all| all.iter().filter(|at| !is_after_error(at)).count());
             let is_fine = match found.cmp(&wanted) {
                 std::cmp::Ordering::Equal => true,
                 std::cmp::Ordering::Less => is_open(&pair.1) || is_in_a_loop(&pair.1),
-                std::cmp::Ordering::Greater => is_hidden(&pair.1),
+                std::cmp::Ordering::Greater => is_hidden(&pair.1) || without_errors == wanted,
             };
             let (caller, callee) = pair;
             (!is_fine).then(|| format!("{caller} calls {callee} {wanted} times, not {found}"))

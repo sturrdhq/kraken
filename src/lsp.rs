@@ -15845,7 +15845,7 @@ fn main() {
     /// `sync.catch_panic` returns a `bool` for a function without a result.
     #[test]
     fn a_caught_panic_with_and_without_a_result() {
-        const START: &str = "import \"std/sync\"\nimport { catch_panic as caught } from \"std/sync\"\n\nstruct Job { n: int\n    fn run(self) { print(self.n) }\n    fn twice(self) -> int { return self.n * 2 }\n}\nstruct Hook { f: fn(int) }\nfn show(n: int) { print(n) }\nfn half(n: int) -> int { return n / 2 }\nfn each[T](x: T) { print(1) }\nfn same[T](x: T) -> T { return x }\n";
+        const START: &str = "import \"std/sync\"\nimport { catch_panic as caught } from \"std/sync\"\n\nstruct Job { n: int\n    fn run(self) { print(self.n) }\n    fn twice(self) -> int { return self.n * 2 }\n}\nstruct Hook { f: fn(int) }\nfn show(n: int) { print(n) }\nfn half(n: int) -> int { return n / 2 }\nfn checked(n: int) fails str { if n < 0 { fail \"below\" } }\nfn parsed(n: int) -> int fails str { if n < 0 { fail \"below\" }; return n }\nfn each[T](x: T) { print(1) }\nfn same[T](x: T) -> T { return x }\n";
         for (call, ty) in [
             ("sync.catch_panic(show, 1)", "bool"),
             ("caught(show, 1)", "bool"),
@@ -15861,6 +15861,19 @@ fn main() {
             ("sync.catch_panic(same[int], 1)", "int?"),
             ("sync.catch_panic(Job.twice, Job(n: 1))", "int?"),
             ("sync.catch_panic[int, int](half, 1)", "int?"),
+            // The error comes out, so it is handled first.
+            ("sync.catch_panic(checked, 1) else _ { return }", "bool"),
+            ("sync.catch_panic(parsed, 1) else _ { return }", "int?"),
+            (
+                "sync.catch_panic(|| try parsed(1)) else _ { return }",
+                "int?",
+            ),
+            (
+                "sync.catch_panic(|| try checked(1)) else _ { return }",
+                "bool",
+            ),
+            ("sync.catch_panic(|| half(1))", "int?"),
+            ("sync.catch_panic(|| show(1))", "bool"),
         ] {
             let src = format!(
                 "{START}\nfn main() {{\n    let hook = Hook(f: show)\n    let all = [show]\n    let resu|lt = {call}\n    print(result, hook.f == hook.f, all.len())\n}}\n"

@@ -1117,6 +1117,9 @@ pub fn spawn_os3[A, B, C](f: fn(A, B, C), a: A, b: B, c: C) {}
 /// let answer = sync.catch_panic(|| answer_to(&request)) else { return }
 /// ```
 ///
+/// An error isn't a panic: if the closure can fail, so can this call, with the same error. Handle that first, and then the
+/// `none`: `(try sync.catch_panic(|| try answer_to(&request))) else { return }`.
+///
 /// The closure can use what is around it, but not change it, because that could be half changed after a panic. A
 /// function with one parameter gets its value after it: `sync.catch_panic(f, value)`.
 ///
@@ -1125,12 +1128,12 @@ pub fn spawn_os3[A, B, C](f: fn(A, B, C), a: A, b: B, c: C) {}
 /// because the value in it can be half changed.
 ///
 /// In a `test`, a panic on purpose doesn't make the test fail: `assert(!sync.catch_panic(|| check(-1)))`.
-pub fn catch_panic[T, R](f: fn(T) -> R, value: T) -> R? {
+pub fn catch_panic[T, R, E](f: fn(T) -> R fails E, value: T) -> R? fails E {
     return none
 }
 
 /// `catch_panic` for a function without a result.
-fn catch_panic_only[T](f: fn(T), value: T) -> bool {
+fn catch_panic_only[T, E](f: fn(T) fails E, value: T) -> bool fails E {
     return false
 }
 

@@ -8,7 +8,7 @@
 //! `try f()` becomes `f()`, `let r = f()` becomes a statement, and `return r` becomes `return`. The later stages never see
 //! that there was something.
 
-use super::generics::{RUNS_ONCE, Rewrite, Substitute, Template, fn_type_of, mentions, walk_type};
+use super::generics::{CATCH_PANIC_ONLY, RUNS_ONCE, Rewrite, Substitute, Template, fn_type_of, mentions, walk_type};
 use super::limits::shown_name;
 use super::*;
 use crate::names::is_std;
@@ -63,14 +63,16 @@ fn uses_of(f: &FnDecl, param: &str) -> Vec<Use> {
 
 /// True if the type parameter `param` of this function can be nothing: everywhere in the signature, it is only what a
 /// function gives, or only what one fails with. Most functions of the library that get one are written in C, and they aren't
-/// ready for it.
+/// ready for it. The locks and `catch_panic` are.
 fn can_be_nothing(f: &FnDecl, param: &str) -> bool {
+    let key = f.key();
+    let is_ready = RUNS_ONCE.contains(&&key[..]) || ["std/sync::catch_panic", CATCH_PANIC_ONLY].contains(&&key[..]);
     let uses = uses_of(f, param);
     let is_limited = f.type_limits.iter().any(|(i, _)| f.type_params[*i].name == param);
     // Then that one counts if nothing else decides the type.
     let has_default = f.type_defaults.iter().any(|(i, _)| f.type_params[*i].name == param);
     let first = uses.first().copied().filter(|first| uses.iter().all(|one| one == first));
-    (!is_std(&f.key()) || RUNS_ONCE.contains(&&f.key()[..]))
+    (!is_std(&key) || is_ready)
         && !has_default
         && match first {
             Some(Use::Error) => true,
