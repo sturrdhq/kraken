@@ -10,11 +10,16 @@ struct Ends {
     other: net.TcpStream
 }
 
-fn connect() -> Ends fails str {
+fn connect() -> Ends fails str { return try connect_with("") }
+
+/// `input` has arrived before there was a `Connection`.
+fn connect_with(input: &str) -> Ends fails str {
     let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
     let other = try net.TcpStream.connect("127.0.0.1", listener.port(), 5000)
     let stream = try listener.accept(5000)
-    return Ends(conn: Connection.new(stream, []), other: other)
+    let mut early: [u8] = []
+    early.extend(input.bytes())
+    return Ends(conn: Connection.new(stream, early), other: other)
 }
 
 /// The next bytes that arrive, as a text.
@@ -109,6 +114,58 @@ fn the_last_one_closes_it() fails str {
     print(next(&mut ends.other))
     third.close_now(100)
     print(next(&mut ends.other))
+}
+
+/// What has arrived early belongs to the connection. So every handle can read it, but each byte only once.
+fn early_bytes_belong_to_all() fails str {
+    let mut ends = try connect_with("early")
+    let mut second = ends.conn.clone_handle()
+    let mut data: [u8] = []
+    print(try second.read(&mut data, 2, 0), ends.conn.wait(0), second.wait(0))
+    let woken = sync.channel[Woken](1)
+    try second.park_with(60000, Who(name: str("second"), to: woken.sender.clone_handle()), report)
+    let mut found = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+    print(found.reason, next_of(&mut found.conn), ends.conn.wait(0), found.conn.wait(0))
+    try ends.other.write_str("later", 5000)
+    print(ends.conn.wait(5000), next_of(&mut ends.conn))
+    // The one who reads them can go before the others do.
+    let mut others = try connect_with("early")
+    let mut last = others.conn.clone_handle()
+    others.conn.close_now(0)
+    print(others.conn.wait(0), last.wait(0), next_of(&mut last), last.wait(0))
+}
+
+/// Nobody has to look at the time for a limit of 0. The answer is the same as from `wait`.
+fn a_limit_of_nothing_is_no_wait() fails str {
+    let mut ends = try connect()
+    let woken = sync.channel[Woken](1)
+    let writer = ends.conn.clone_handle()
+    try ends.conn.park_with(0, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
+    let mut silent = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+    try writer.park_writing_with(
+        0,
+        Who(name: str("writer"), to: woken.sender.clone_handle()),
+        report,
+    )
+    let mut has_room = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+    let _ = try fill(&mut has_room.conn)
+    try has_room.conn.park_writing_with(
+        0,
+        Who(name: str("writer"), to: woken.sender.clone_handle()),
+        report,
+    )
+    let is_full = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+    try ends.other.write_str("hello", 5000)
+    print(silent.conn.wait(5000))
+    try silent.conn.park_with(0, Who(name: str("reader"), to: woken.sender.clone_handle()), report)
+    let mut has_bytes = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+    print(
+        silent.reason,
+        has_room.reason,
+        is_full.reason,
+        has_bytes.reason,
+        next_of(&mut has_bytes.conn),
+    )
 }
 
 struct Woken {
@@ -215,15 +272,16 @@ fn one_can_end_it_for_all() fails str {
     sync.sleep_ms(50)
     ending.shutdown()
     print(waiting.wait(), "|", without_limit.wait(), "|", writing.wait())
+    let mut lines = [str(""), str("")]
     for _ in 0..2 {
-        let found = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
-        let mut conn = found.conn
-        if found.name == "reader" { print(found.reason, next_of(&mut conn)) }
-        if found.name == "writer" {
-            print(found.reason)
-            print(can_write_some(&mut conn, "x"))
+        let mut found = woken.receiver.recv_timeout(5000) else { fail str("nobody woke up") }
+        if found.name == "reader" {
+            lines[0] = f"reader {found.reason} {next_of(&mut found.conn)}"
+        } else {
+            lines[1] = f"writer {found.reason} {can_write_some(&mut found.conn, "x")}"
         }
     }
+    print(lines)
 }
 
 fn write_letter(conn: Connection, letter: u8) {
@@ -325,6 +383,8 @@ fn the_end_of_the_program_wakes_both() fails str {
 fn main() fails str {
     try one_reads_while_another_writes()
     try the_last_one_closes_it()
+    try early_bytes_belong_to_all()
+    try a_limit_of_nothing_is_no_wait()
     try room_only_wakes_the_writer()
     try bytes_only_wake_the_reader()
     try one_can_end_it_for_all()
@@ -335,3 +395,37 @@ fn main() fails str {
     try the_end_of_the_program_wakes_both()
     print(sync.wait_all(5000))
 }
+
+//> from here
+//> again
+//> ["one", "two"] 127.0.0.1
+//> Closed Closed
+//> still open
+//> true
+//> the last word
+//> the end
+//> 2 Ready Ready
+//> Ready rly TimedOut TimedOut
+//> Ready later
+//> Closed Ready early TimedOut
+//> Ready
+//> TimedOut Ready TimedOut Ready hello
+//> true true
+//> writer Ready true there is room
+//> true
+//> reader Ready hello
+//> Ready hello
+//> true
+//> writer Ready
+//> Ready end | Ready end | false
+//> ["reader Ready end", "writer Ready false"]
+//> 4800000 16
+//> false false
+//> false false
+//> all the end
+//> false
+//> Ready an answer
+//> all there
+//> Stopped
+//> Stopped
+//> true
