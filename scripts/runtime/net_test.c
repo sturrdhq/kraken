@@ -56,12 +56,17 @@ static atomic_size_t sys_most = KR_SYS_MOST;
 static atomic_int look_at = -1;
 static void (*look_then)(void);
 
+/* ThreadSanitizer must not look at a write to `errno`, see `kr_errno_set`. */
+__attribute__((no_sanitize("thread"))) static void set_errno(int v) { errno = v; }
+
 static ssize_t looked(int fd, ssize_t found) {
     int why = errno;
     int wanted = fd;
     if (fd < 0 || found >= 0 || (why != EAGAIN && why != EWOULDBLOCK)) return found;
-    if (atomic_compare_exchange_strong(&look_at, &wanted, -1)) look_then();
-    errno = why;
+    if (atomic_compare_exchange_strong(&look_at, &wanted, -1)) {
+        look_then();
+        set_errno(why);
+    }
     return found;
 }
 #define read(fd, to, len) looked(fd, read(fd, to, len))
@@ -83,7 +88,7 @@ static int counted_poll(struct pollfd* p, nfds_t n, int ms) {
     atomic_fetch_add(&polls, 1);
     int ready = poll(p, n, ms);
     if (ready == 0 && ms == 0) {
-        errno = EAGAIN;
+        set_errno(EAGAIN);
         looked(p[0].fd, -1);
     }
     return ready;
