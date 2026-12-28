@@ -6,7 +6,7 @@
 
 /* The most memory that this program had at once until now, in bytes. On Linux, `ru_maxrss` begins with the memory of the
  * program that started this one, here all tests together. That could hide what is lost.
- * A test doesn't ask for it with the sanitizers, because they need a lot of memory themselves. */
+ * `unused`, because alloc_test.c doesn't ask for it with the sanitizers. */
 __attribute__((unused)) static size_t most_memory(void) {
     size_t most = 0;
 #if defined(__APPLE__)
