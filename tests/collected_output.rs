@@ -41,6 +41,12 @@ fn too_late() fails str {
 
 fn crash(xs: &[int]) -> int { return xs[xs.len()] }
 
+struct Weak { n: int }
+
+impl Debug for Weak {
+    fn string(&self) -> str { return f"weak {[7, 8][self.n]}" }
+}
+
 fn deep(n: int, seen: &[int]) -> int {
     let mine = [n, seen[0] + n]
     return deep(n + 1, &mine) + mine[1]
@@ -140,6 +146,19 @@ fn main() fails str {
         }
         let _ = sync.wait_all(60000)
     }
+    if how == "one-given" {
+        for i in 0..n {
+            let mut given = os.output()
+            given.write_str(f"given {i}\n")
+            let mut own = os.output()
+            own.write_str(f"own {i}\n")
+            sync.spawn(|| {
+                for k in 0..30 { given.write_str(f"row {i} {k}\n") }
+            })
+            print("printed", i)
+        }
+        let _ = sync.wait_all(60000)
+    }
     if how == "joined" {
         for task in 0..8 {
             sync.spawn(|| {
@@ -153,6 +172,50 @@ fn main() fails str {
                 }
             })
         }
+        let _ = sync.wait_all(60000)
+    }
+    if how == "cut" {
+        for task in 0..8 {
+            sync.spawn(|| {
+                for _ in 0..n {
+                    let _ = sync.catch_panic(|| {
+                        let mut own = os.output()
+                        own.write_str(f"before {task}\ntask {task} ")
+                        print("is cut", [Weak(n: 0), Weak(n: 2)], "never")
+                    })
+                    // The first value crashes, so the print itself has nothing yet.
+                    let _ = sync.catch_panic(|| {
+                        let mut own = os.output()
+                        own.write_str(f"half {task} ")
+                        print(Weak(n: 2))
+                    })
+                    let _ = sync.catch_panic(|| {
+                        let mut own = os.output()
+                        own.write_str(f"whole {task}\n")
+                        print(Weak(n: 2))
+                    })
+                    print("after", task)
+                }
+            })
+        }
+        let _ = sync.wait_all(60000)
+    }
+    if how == "cut-once" {
+        out.write_str("whole\nhalf ")
+        print(Weak(n: 2))
+    }
+    if how == "stuck-error" {
+        sync.spawn(|| {
+            for _ in 0..n {
+                let _ = sync.catch_panic(|| {
+                    let mut own = os.output()
+                    own.write_str("half ")
+                    print("cut", Weak(n: 2))
+                })
+            }
+        })
+        sync.sleep_ms(300)
+        for i in 0..20 { print("line", i) }
         let _ = sync.wait_all(60000)
     }
     if how == "stuck" {
@@ -277,6 +340,25 @@ fn a_line_can_be_collected_and_printed() {
     });
 }
 
+/// The same if a value crashes in the middle of it. The line ends there, and no other one gets into it.
+#[test]
+fn a_line_can_be_collected_and_cut_by_a_crash() {
+    both(|program| {
+        let (out, stdout, stderr) = run(program, &["cut", "100"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(stderr.matches("kraken panic: ").count(), 2400);
+        let mut found: Vec<_> = stdout.lines().collect();
+        found.sort_unstable();
+        let wanted = |task: usize| {
+            let own = ["after {}", "before {}", "task {} is cut [weak 7, ", "half {} ", "whole {}"];
+            own.map(|line| line.replace("{}", &task.to_string()))
+        };
+        let mut wanted: Vec<_> = (0..8).flat_map(wanted).flat_map(|line| std::iter::repeat_n(line, 100)).collect();
+        wanted.sort_unstable();
+        assert!(found == wanted, "{:?}", found.iter().find(|line| !wanted.iter().any(|w| w == *line)));
+    });
+}
+
 /// While nobody reads the output, a task can still write messages, if it has collected nothing for the output itself.
 #[test]
 fn a_full_pipe_stops_no_message_of_another_task() {
@@ -300,6 +382,49 @@ fn a_full_pipe_stops_no_message_of_another_task() {
         assert!(child.wait().expect("wait for the program").success());
         reader.join().expect("read all messages");
         assert_eq!(messages.recv().ok(), None);
+    });
+}
+
+/// If both go to the same place, the whole lines come before the message, as with any other crash.
+#[test]
+fn whole_lines_come_before_the_message_of_a_crash() {
+    both(|program| {
+        let out = Command::new("sh").args(["-c", "exec \"$0\" cut-once 2>&1"]).arg(program).output().expect("run it in sh");
+        let all = String::from_utf8(out.stdout).expect("text");
+        assert!(all.starts_with("whole\nkraken panic: ") && all.ends_with("\nhalf \n"), "{all}");
+    });
+}
+
+/// The same the other way round: nobody reads the messages, and the task that crashes has collected the start of a line.
+#[test]
+fn full_messages_stop_no_print_of_another_task() {
+    both(|program| {
+        let mut command = Command::new(program);
+        command.args(["stuck-error", "2000"]).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().expect("start the program");
+        let (send, lines) = std::sync::mpsc::channel();
+        let stdout = BufReader::new(child.stdout.take().expect("its output"));
+        let reader = thread::spawn(move || stdout.lines().map_while(Result::ok).for_each(|line| send.send(line).unwrap()));
+        let mut cut = 0;
+        for i in 0..20 {
+            let line = loop {
+                match lines.recv_timeout(Duration::from_secs(20)) {
+                    Ok(line) if line == "half cut " => cut += 1,
+                    other => break other,
+                }
+            };
+            if line.is_err() {
+                child.kill().expect("stop the program");
+            }
+            assert_eq!(line, Ok(format!("line {i}")));
+        }
+        assert!(cut < 2000, "the messages were never full");
+        let mut stderr = String::new();
+        child.stderr.take().expect("its messages").read_to_string(&mut stderr).expect("read the messages");
+        assert_eq!(stderr.matches("kraken panic: ").count(), 2000);
+        reader.join().expect("read the whole output");
+        assert_eq!(cut + lines.iter().filter(|line| line == "half cut ").count(), 2000);
+        assert_eq!(child.wait().expect("wait for the program").code(), Some(1));
     });
 }
 
@@ -359,6 +484,20 @@ fn a_writer_that_goes_to_another_task_loses_nothing() {
         let mut got: Vec<_> = stdout.lines().collect();
         got.sort_unstable();
         assert!(got == want, "{} of {} lines", got.len(), want.len());
+    });
+}
+
+/// A task has given one writer away and prints while the new owner writes. What it has collected in another one comes first.
+#[test]
+fn a_print_comes_after_the_writer_that_stayed() {
+    let count = 5000;
+    both(|program| {
+        let (out, stdout, stderr) = run(program, &["one-given", &count.to_string()]);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        let at: std::collections::HashMap<_, _> = stdout.lines().enumerate().map(|(i, line)| (line, i)).collect();
+        assert_eq!(at.len(), count * 33);
+        let late = (0..count).filter(|i| at[&*format!("own {i}")] > at[&*format!("printed {i}")]).count();
+        assert_eq!(late, 0, "prints that came before what their task has collected");
     });
 }
 

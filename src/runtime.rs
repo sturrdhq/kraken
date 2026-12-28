@@ -176,13 +176,15 @@ extern void kr_calls_list_overflow(const void* context, uintptr_t stack_end) KR_
    `kr_show_start`. It comes after the message, because it waits if another task prints and nobody reads the output. */
 #if defined(KR_SHOWS)
 KR_COLD static void kr_show_cut(void);
+KR_UNUSED KR_COLD static bool kr_show_is_open(void); /* whether there is such a line */
 #else
 #define kr_show_cut() ((void)0)
+#define kr_show_is_open() false
 #endif
 
 /* The lock keeps the messages of two threads apart. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_panic_show(const char* msg) {
-    kr_writers_here();
+    kr_writers_before_crash(kr_show_is_open());
     if (KR_C_PRINTED) fflush(stdout); /* it would wait for a task that prints, even if there is nothing */
     flockfile(stderr);
     fprintf(stderr, "kraken panic: %s\n", msg);
@@ -212,7 +214,7 @@ typedef struct KrAt {
 
 /* Crashes with a message about a failed check. `at` can be NULL. */
 #define KR_PANIC_SHOW(at, format, ...) do { \
-    kr_writers_here(); \
+    kr_writers_before_crash(kr_show_is_open()); \
     if (KR_C_PRINTED) fflush(stdout); \
     flockfile(stderr); \
     if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \

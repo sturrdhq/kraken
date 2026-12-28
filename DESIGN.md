@@ -1224,7 +1224,7 @@ fn main() {
 }
 ```
 
-- **`sync.channel[T](room)`** gives a `Channel[T]` with the fields `sender` and `receiver`. Each end moves on its own, so a task gets only the one it needs. `clone_handle()` makes another end of the same kind. Several tasks can receive from one channel, and each value goes to one of them.
+- **`sync.channel[T](room)`** gives a `Channel[T]` with the fields `sender` and `receiver`. Each end moves on its own, so a task gets only the one it needs. `share()` makes another end of the same kind. Several tasks can receive from one channel, and each value goes to one of them.
 - **When the last sender is gone**, also because its task had a panic, the receivers get what is left, and then `recv()` gives `none`. That is how a loop over a channel ends. So close the sender that you don't need any more: a task that waits for the end and has a sender itself waits forever.
 - **When the last receiver is gone**, nothing can be sent any more, also by a task that already waits for room. What is still inside closes at once.
 - **`send`** waits while there is no room. It gives `false`, and drops the value, if nobody receives any more.

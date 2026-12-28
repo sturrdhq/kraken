@@ -1020,7 +1020,7 @@ fn main() {
     }
 }
 //> `words` may have already been moved
-//> give the closure a handle of its own, made before it: `let own = words.clone_handle()`
+//> give the closure a handle of its own, made before it: `let own = words.share()`
 
 === a_loop_in_the_closure
 import "std/sync"

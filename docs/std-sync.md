@@ -32,7 +32,7 @@ fn main() {
     let factors = sync.shared([1, 10, 100])
     let results = sync.channel[int](4)
     for n in 0..4 {
-        sync.spawn3(work, n, factors.clone_handle(), results.sender.clone_handle())
+        sync.spawn3(work, n, factors.share(), results.sender.share())
     }
     results.sender.close()
 
@@ -105,7 +105,7 @@ import "std/sync"
 fn main() {
     let total = sync.mutex(0)
     for n in 1..5 {
-        let total = total.clone_handle()
+        let total = total.share()
         sync.spawn(|| total.update(|all| *all += n))
     }
     let _ = sync.wait_all(5000)
@@ -115,6 +115,19 @@ fn main() {
 ```
 
 The value is locked while the closure runs. It can use, change and [give away](ref-closures.md#in-a-lock) what is around it.
+
+## share
+
+`share()` gives another handle for the same thing, so that another task can use it too. Nothing is copied. These have it:
+
+- the ends of a channel, [`Sender`](#sendershare) and [`Receiver`](#receivershare)
+- [`Mutex`](#mutexshare) and [`Shared`](#sharedshare)
+- connections: [`TcpStream`](std-net.md#tcpstreamshare), [`TlsStream`](std-tls.md#tlsstreamshare) and [`Connection`](std-http.md#connectionshare)
+- [`TlsServer`](std-tls.md#tlsservershare) and [`Trust`](std-tls.md#trustshare)
+
+A struct of your own has no `share()`. [Put it into a `Shared`](ownership-and-borrowing.md#share-a-struct) first, or give the task a `.copy()`.
+
+`share()` was called `clone_handle()` before 0.5.0. The old name still works, and `kraken lint --fix` changes it.
 
 ## Tasks
 
@@ -458,10 +471,10 @@ fn send_timeout(&self, val: T, timeout_ms: int) fails NotSent[T]
 Sends `val`, waiting up to `timeout_ms` for room (negative for no limit). If it can't, the error has the
 value: see `NotSent`.
 
-### Sender.clone_handle
+### Sender.share
 
 ```api
-fn clone_handle(&self) -> Sender[T]
+fn share(&self) -> Sender[T]
 ```
 
 Returns another sender for the same channel, for another task. The receivers only get `none` when all
@@ -518,10 +531,10 @@ fn has_ended(&self) -> bool
 
 Whether all senders are gone and nothing is left. Once this is true, it stays true.
 
-### Receiver.clone_handle
+### Receiver.share
 
 ```api
-fn clone_handle(&self) -> Receiver[T]
+fn share(&self) -> Receiver[T]
 ```
 
 Returns another receiver for the same channel, for another task.
@@ -542,7 +555,7 @@ struct Mutex[T]
 
 A task-aware mutex protecting an owned value of type `T`.
 
-Use `clone_handle` to share the mutex across tasks. When the last handle closes,
+Use `share` to share the mutex across tasks. When the last handle closes,
 the inner value is dropped and the mutex is freed.
 
 ### Mutex.new
@@ -602,10 +615,10 @@ fn swap(&self, val: T) -> T
 
 Replaces the guarded value with `val` and returns the previous value.
 
-### Mutex.clone_handle
+### Mutex.share
 
 ```api
-fn clone_handle(&self) -> Mutex[T]
+fn share(&self) -> Mutex[T]
 ```
 
 Creates another handle referring to the same underlying mutex.
@@ -634,10 +647,10 @@ fn new(val: T) -> Shared[T]
 
 Moves `val` into a new shared allocation.
 
-### Shared.clone_handle
+### Shared.share
 
 ```api
-fn clone_handle(&self) -> Shared[T]
+fn share(&self) -> Shared[T]
 ```
 
 Creates another handle referring to the same underlying shared value.
