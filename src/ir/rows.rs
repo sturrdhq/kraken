@@ -10,7 +10,7 @@
 //! before the loop, as in `m[i][j] = m[j][i]`, nothing changes for `m`.
 
 use super::*;
-use crate::ast::{Node, in_block};
+use crate::ast::{Node, in_block, in_expr};
 
 /// More lists than this in one loop aren't looked up before it.
 const MOST_ROWS: usize = 6;
@@ -296,6 +296,13 @@ impl<'a> FnLowerer<'a> {
                 break;
             }
         }
+        // For these, clang on ARM takes two numbers of 64 bits at once, and ARM can't multiply those together. In the ordinary
+        // loop, it writes out four rounds and sees that smaller numbers are enough, which takes less time with 64 items or more.
+        let is_large = |ty: &Type| matches!(ty, Type::Int(int) if int.bits() == 64);
+        let has_large = found.iter().any(|row| matches!(behind_pointer(&row.ty), Type::List(item) if is_large(item)));
+        if cfg!(target_arch = "aarch64") && has_large && self.cuts_a_product(body) {
+            return Vec::new();
+        }
         let mut rows = Vec::new();
         for Found { path, ty, can_change, patterns } in found {
             let is_changed = |mention: &Mention| {
@@ -311,6 +318,29 @@ impl<'a> FnLowerer<'a> {
             rows.push(Row { path, local: self.new_local("_row", ty), patterns });
         }
         rows
+    }
+
+    /// True for a loop with a product that is cut by `&` and a constant, as in `(sum + a[j] * m[i][j]) & 1023`.
+    fn cuts_a_product(&self, body: &Block) -> bool {
+        let is_constant = |expr: &Expr| match &expr.kind {
+            ExprKind::Literal(Literal::Int { .. }) => true,
+            ExprKind::Ident(name) => self.registry.consts.contains_key(name) && self.lookup_var(name).is_none(),
+            _ => false,
+        };
+        let is_product = |node: Node| match node {
+            Node::Expr(Expr { kind: ExprKind::Binary { op: BinaryOp::Mul, left, right }, .. }) => !is_constant(left) && !is_constant(right),
+            _ => false,
+        };
+        let mut found = false;
+        in_block(body, &mut |node| {
+            if let Node::Expr(Expr { kind: ExprKind::Binary { op: BinaryOp::BitAnd, left, right }, .. }) = node
+                && (is_constant(left) || is_constant(right))
+            {
+                in_expr(left, &mut |node| found |= is_product(node));
+                in_expr(right, &mut |node| found |= is_product(node));
+            }
+        });
+        found
     }
 
     /// True if nothing in the body can change which list is at `path`, and nothing can write to its items without the loop
@@ -592,6 +622,19 @@ fn f(m: &mut [[int]], b: &[[int]], c: &mut [[Cell]], t: &mut Table, d: &mut [[[i
             ("for j in 0..n { m[i][j] = m[i + 1][j] }", (2, 0)),
             // `m[j]` is another one in each round, but nothing is written.
             ("for j in 0..n { sum += m[i][j] + m[j][i] }", (1, 0)),
+        ] {
+            assert_eq!(found(body), want, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_product_that_is_cut_stays_in_the_ordinary_loop_on_arm() {
+        let on_arm = |rows| if cfg!(target_arch = "aarch64") { (0, 0) } else { rows };
+        for (body, want) in [
+            ("for j in 0..n { m[i][j] = (m[i][j] + t.wide[j] * b[k][j]) & 1023 }", on_arm((3, 0))),
+            ("for j in 0..n { sum += 255 & (b[i][j] * b[k][j]) }", on_arm((2, 0))),
+            ("for j in 0..n { m[i][j] += t.wide[j] * b[k][j] }", (3, 0)),
+            ("for j in 0..n { m[i][j] = (m[i][j] * 7 + b[k][j]) & 1023 }", (2, 0)),
         ] {
             assert_eq!(found(body), want, "{body}");
         }
