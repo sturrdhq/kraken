@@ -23,6 +23,7 @@ use crate::closure_versions::names_in;
 use crate::cpu::Cpu;
 use crate::c_reach::ReachesC;
 use crate::crashes::{self, Crashes, Guard};
+use crate::cuts;
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
     IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrTerm, IrVariant, IrWay, LocalId,
@@ -156,6 +157,13 @@ pub(crate) fn emit_program(
     (cg.out, cg.callers)
 }
 
+/// The lines for everything that the C code names, in the same order for every file.
+pub(crate) fn declared_for(declared: &[Declared], c: &str) -> String {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let named: HashSet<&str> = c.split(|c| !is_word(c)).filter(|word| word.starts_with("kr_")).collect();
+    declared.iter().filter(|one| named.contains(&one.name[..])).map(|one| &one.line[..]).collect()
+}
+
 /// At the start of a program where a crash closes what its task owned. Without `-fexceptions`, a crash would close
 /// nothing and say nothing about it, so such a build of the C code from `kraken emit-c` has to fail.
 pub(crate) const CLEANS_UP: &str = "#define KR_CLEANS_UP 1
@@ -170,9 +178,18 @@ pub(crate) const SHOWS: &str = "#define KR_SHOWS 1\n";
 /// At the start of a program that collects output, see `runtime/writer_hooks.h`.
 pub(crate) const USES_WRITERS: &str = "#define KR_WRITERS 1\n";
 
+/// The line that declares something in C, and its name there.
+pub(crate) struct Declared {
+    pub name: String,
+    pub line: String,
+}
+
 /// Sharded C11 translation units produced for parallel compilation.
 pub(crate) struct ShardedC {
     pub shared_header: String,
+    /// What declares each function, and the places of its checks. Each part only gets the ones it names, because with all
+    /// of them in the header, one new function would be a change for every part.
+    pub declared: Vec<Declared>,
     pub helpers_shard: String,
     pub std_main_shard: Option<String>,
     pub user_shards: Vec<String>,
@@ -996,6 +1013,14 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/exec::")
     }
 
+    fn emit_net_runtime(&mut self) {
+        // A function of the library is only in the program if something calls it.
+        if self.module.functions.iter().any(|f| f.name == "std/net::stopping_ms") {
+            self.out.push_str("#define KR_STOP_TIME 1\n");
+        }
+        self.out.push_str(KRAKEN_NET_H);
+    }
+
     fn uses_std_net(&self) -> bool {
         self.uses_std_module("std/net::")
     }
@@ -1209,11 +1234,14 @@ impl<'a> CGenerator<'a> {
         self.emit_const_extern_decls();
         self.emit_helper_decls();
         self.used.extend(functions_in(&self.out));
-        // Here every function is named, so this says nothing about which ones are used.
-        self.emit_fn_decls();
+        self.emit_c_fn_decls();
         let after = self.out.len();
         self.emit_sharded_inline_container_helpers();
         self.used.extend(functions_in(&self.out[after..]));
+        let declared = self.fn_decls();
+        // Some of these helpers call functions of the program, such as a type's own `==`.
+        let here = declared_for(&declared, &self.out[after..]);
+        self.out.insert_str(after, &here);
         self.out.push_str("#endif /* KR_SHARED_H */\n");
         let shared_header = std::mem::take(&mut self.out);
 
@@ -1251,7 +1279,7 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str(KRAKEN_WRITER_H);
             }
             if uses_net {
-                self.out.push_str(KRAKEN_NET_H);
+                self.emit_net_runtime();
             }
             if uses_tls {
                 if self.asks_system {
@@ -1336,13 +1364,17 @@ impl<'a> CGenerator<'a> {
         }
         groups.extend(Some(group).filter(|group| !group.is_empty()));
 
-        // Clang compiles a part again when anything in it changes, so small ones make the next build shorter, and large
-        // ones the first. The number of functions decides, because their size would move all parts after a change. A
-        // function counts once with all its closures, so one more closure doesn't move them either.
-        let count: usize = groups.iter().map(Vec::len).sum();
-        let parts = (count / 32).clamp(2, 16).max(count / 96);
+        // A function counts once with all its closures, so one more closure doesn't move a cut.
+        let mut source = 0;
+        let mut functions: Vec<(&str, usize)> = Vec::with_capacity(groups.len());
+        for f in groups.iter().filter_map(|group| group.last()) {
+            if let Some(at) = f.declared_at {
+                source = self.module.sources.partition_point(|(_, start)| *start <= at);
+            }
+            functions.push((&f.name, source));
+        }
         let mut chunks: Vec<Vec<&IrFunction>> = big_main.into_iter().collect();
-        chunks.extend(groups.chunks(groups.len().div_ceil(parts).max(1)).map(|groups| groups.concat()));
+        chunks.extend(cuts::files(&functions).into_iter().map(|file| groups[file].concat()));
         let mut user_shards = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             self.out
@@ -1365,6 +1397,7 @@ impl<'a> CGenerator<'a> {
 
         ShardedC {
             shared_header,
+            declared,
             helpers_shard,
             std_main_shard,
             user_shards,
@@ -1456,7 +1489,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(KRAKEN_WRITER_H);
         }
         if uses_net {
-            self.out.push_str(KRAKEN_NET_H);
+            self.emit_net_runtime();
         }
         if uses_tls {
             if self.asks_system {
@@ -2542,6 +2575,10 @@ impl<'a> CGenerator<'a> {
     /// large that clang makes a call out of it, and that takes more time than adding a value. Also for the function that makes
     /// the text of an error for a `try`: without it, every `try` would have a copy.
     fn never_inline(&self, name: &str) -> &'static str {
+        // Without this, it would depend on the cuts between the parts whether each point of the curve gets a copy of it.
+        if self.sharded && name == "std/crypto::fe_times" {
+            return "KR_NOINLINE ";
+        }
         match self.registry.written_from.get(name).map(String::as_str) {
             Some("std/collections::double") => "KR_NOINLINE KR_COLD ",
             Some(TEXT_OF) => "KR_NOINLINE ",
@@ -7387,6 +7424,19 @@ impl<'a> CGenerator<'a> {
             }
         }
         self.out.push('\n');
+    }
+
+    /// The same for a program in parts, in the order of the program.
+    fn fn_decls(&self) -> Vec<Declared> {
+        let mut declared = Vec::new();
+        for f in self.all_functions().filter(|f| !self.in_one_file.contains(&f.name)) {
+            declared.push(Declared { name: c_fn_name(&f.name), line: format!("{};\n", self.fn_decl_sig_string(f)) });
+            if !self.module.sources.is_empty() {
+                let name = format!("kr_at_{}", c_fn_name(&f.name));
+                declared.push(Declared { line: format!("extern const KrAt {name}[] KR_HIDDEN;\n"), name });
+            }
+        }
+        declared
     }
 
     fn emit_fn_defs(&mut self) {
@@ -12449,6 +12499,9 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     return _res;"
             ),
             "std/net::stopping" => "    return kr_net_stopping();".to_string(),
+            "std/net::stopping_ms" => {
+                format!("    int64_t _ms = kr_net_stopping_ms();\n    return {};", self.number_or_none(&ret_ty, "_ms >= 0", "_ms"))
+            }
             "std/net::unconfirmed_bytes" => format!("    return kr_net_unconfirmed((int)v{});", p(0)),
 
             // ---- std/tls ----
@@ -17150,6 +17203,7 @@ fn closure_key(f: &FnType) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::ast::Program;
+    use crate::limit::InTime;
     use crate::{checker, ir, lexer, parser};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17230,7 +17284,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        let out = cmd.output().expect("failed to execute native Kraken binary");
+        let out = cmd.output_in_time().expect("failed to execute native Kraken binary");
         let _ = fs::remove_file(&bin);
         out
     }
@@ -17681,6 +17735,31 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
                 s.spawn(move || part.iter().for_each(try_all));
             }
         });
+    }
+
+    /// Only a program that asks how long ago the stop was has the code that writes it down. This is so in one C file, in
+    /// several, and for `kraken test`.
+    #[test]
+    fn the_time_of_the_stop_is_only_there_if_needed() {
+        let c_of = |body: &str, in_test: bool| {
+            let start = if in_test { "test \"one\"" } else { "fn main()" };
+            let src = format!("--- main.kr\nimport \"std/net\"\n{start} {{\n {body}\n}}\n");
+            let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+            assert!(errors.is_empty(), "{errors:?}");
+            let mut module = if in_test { ir::lower_tests(&program, &registry) } else { ir::lower(&program, &registry) };
+            // As in a real build. Before this, the module has all functions of `std/net`.
+            crate::unused::remove_unused_std(&mut module, &registry);
+            let parts = emit_c_sharded(&module, &registry, false, in_test, "", "");
+            [emit_c(&module, &registry), parts.std_main_shard.expect("has std/net")]
+        };
+        for in_test in [false, true] {
+            for c in c_of("print(net.stopping())", in_test) {
+                assert!(!c.contains("#define KR_STOP_TIME 1"));
+            }
+            for c in c_of("print(net.stopping_ms())", in_test) {
+                assert!(c.contains("#define KR_STOP_TIME 1"));
+            }
+        }
     }
 
     /// The state for random numbers is only in programs with `std/random`. With tasks, `kr_random_place` looks it up again
