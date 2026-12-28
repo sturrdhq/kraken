@@ -1319,7 +1319,7 @@ impl<'a> FnChecker<'a> {
             let found = Diagnostic::error(message, span).with_code("cannot-apply");
             if matches!(target_ty, Type::Ref { inner, .. } if inner.is_numeric()) && self.is_meant_behind(target_ty, &val_info.ty, value) {
                 self.take_back(target.span, &["not-mutable"]);
-                self.report(self.with_star(found, target, &[]));
+                self.report(self.with_star(found, target, &val_info.ty, value));
                 return val_info;
             }
             // The variable keeps its type, so the value has to change.
