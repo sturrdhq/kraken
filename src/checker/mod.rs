@@ -580,12 +580,15 @@ impl ExprInfo {
         }
     }
 
-    /// The value of an `if`, a `when` or a ternary, once the variables declared inside it are gone.
-    /// Later variables get the same ids, from `base_len` on. If the value points at something
-    /// through such a variable, it also has an entry for what the variable pointed at.
-    fn leave_branch(mut self, base_len: usize) -> Self {
-        self.borrowed_vars.retain(|b| b.target < base_len);
-        self.err_borrows.retain(|b| b.target < base_len);
+    /// This value once the variables from `first_var` on are gone, because the block they are in has ended. It has to
+    /// forget them right there: the next variables get the same ids. If the value points at something through such a
+    /// variable, it also has an entry for what the variable pointed at.
+    fn leave_block(mut self, first_var: VarId) -> Self {
+        self.borrowed_vars.retain(|b| b.target < first_var);
+        self.err_borrows.retain(|b| b.target < first_var);
+        if let Some(gives) = &mut self.gives {
+            gives.borrows.retain(|b| b.target < first_var);
+        }
         self
     }
 }

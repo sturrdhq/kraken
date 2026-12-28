@@ -1,0 +1,151 @@
+// The value of a branch goes through a variable that is gone after it, with a `&mut` in one branch and a `&` in the other.
+
+=== a `&mut` through a variable of the branch, or a `&`
+fn main() {
+    let mut xs = [1]
+    let ys = [1, 2]
+    let v = if xs.len() == 1 {
+        let q = &mut xs
+        &mut *q
+    } else {
+        &ys
+    }
+    print(v.len())
+}
+//> 1
+
+=== the `&` comes first, and the type is written
+fn main() {
+    let mut xs = [1]
+    let ys = [1, 2]
+    let v: &[int] = if xs.len() == 2 {
+        let r = &ys
+        &*r
+    } else {
+        let q = &mut xs
+        &mut *q
+    }
+    print(v)
+}
+//> [1]
+
+=== the variables of another branch have other types
+struct Named {
+    name: str
+    all: [int]
+}
+
+fn pick(n: int, xs: &mut [int], named: &Named) -> usize {
+    let v = when n {
+        1 {
+            let q = &mut *xs
+            &mut *q
+        }
+        2 {
+            let name = named.name.copy()
+            let texts = [[name.copy()], [name]]
+            let r = &named.all
+            print(texts)
+            &*r
+        }
+        _ {
+            let n = 5
+            print(n)
+            &named.all
+        }
+    }
+    return v.len()
+}
+
+fn main() {
+    let mut xs = [1]
+    let named = Named(name: str("a"), all: [1, 2, 3])
+    print(pick(1, &mut xs, &named))
+    print(pick(2, &mut xs, &named))
+    print(pick(3, &mut xs, &named))
+}
+//> 1
+//> [["a"], ["a"]]
+//> 3
+//> 5
+//> 3
+
+=== one branch in another, and the variable of an `if let`
+fn longer(xs: &mut [int], ys: &[int], extra: int?) -> usize {
+    let v = if let n = extra {
+        let q = &mut *xs
+        if n > 1 {
+            let again = &mut *q
+            &mut *again
+        } else {
+            ys
+        }
+    } else if xs.len() > 3 {
+        let text = str("a text")
+        print(text)
+        ys
+    } else {
+        let q = &mut *xs
+        let r = &*q
+        r
+    }
+    return v.len()
+}
+
+fn main() {
+    let mut xs = [1]
+    let ys = [1, 2]
+    print(longer(&mut xs, &ys, 2))
+    print(longer(&mut xs, &ys, 1))
+    print(longer(&mut xs, &ys, none))
+}
+//> 1
+//> 2
+//> 1
+
+=== a struct with a pointer from a branch, and the data changes after its last use
+struct View {
+    items: &[int]
+}
+
+fn main() {
+    let mut xs = [1]
+    let ys = [1, 2]
+    let view = xs.len() == 1 ?
+        View(
+            items: if ys.len() == 2 {
+                let q = &mut xs
+                &mut *q
+            } else {
+                &ys
+            },
+        ) :
+        View(items: &ys)
+    print(view.items)
+    xs.push(2)
+    print(xs)
+}
+//> [1]
+//> [1, 2]
+
+=== a pointer to the entry of a list, in a loop
+fn main() {
+    let mut lists = [[1], [2, 3]]
+    let other = [0]
+    let mut sum: usize = 0
+    for i in 0..(3 as usize) {
+        let v = if i < lists.len() {
+            let all = &mut lists
+            let one = &mut all[i]
+            one.push(7)
+            &mut *one
+        } else {
+            &other
+        }
+        sum += v.len()
+    }
+    print(sum)
+    print(lists)
+}
+//> 6
+//> [[1, 7], [2, 3, 7]]

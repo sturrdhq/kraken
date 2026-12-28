@@ -95,11 +95,19 @@ impl<'a> FnChecker<'a> {
 
         self.skip_spans.pop();
         self.pop_scope();
+        debug_assert!(self.all_are_there(), "a variable or a lock names a variable that isn't there any more");
         if diverges {
             (ExprInfo::never(), true)
         } else {
-            (tail_info, false)
+            (tail_info.leave_block(first_var), false)
         }
+    }
+
+    /// Whether everything that the variables hold and that is locked still has its variable, so that no other one has the
+    /// same id.
+    fn all_are_there(&self) -> bool {
+        let held = self.vars.iter().filter(|var| !var.gone).flat_map(|var| &var.holds_borrows);
+        held.chain(self.scoped_locks.iter().map(|lock| &lock.entry)).all(|b| b.target < self.vars.len())
     }
 
     /// Reports that the value of a block leads to something that goes away with it, such as the variable `source`.
