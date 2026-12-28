@@ -31,6 +31,8 @@ fn main() {
 | Without `self` | Every parameter that could hold such a pointer |
 | A method | `self` |
 
+A `&str` can also point into bytes, because of [`data.text()`](ref-bytes.md#text-1). So a parameter with bytes, such as a `&[u8]`, counts for it too.
+
 That is always safe, but it can be too careful. Without the `from` above, `wanted` couldn't change while `found` is in use. With one parameter, a `from` is never needed.
 
 ## Where it can stand

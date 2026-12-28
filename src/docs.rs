@@ -20,7 +20,7 @@ mod files {
 const TERMS: &str = include_str!("../scripts/docs-terms.txt");
 
 /// The pages about types that need no import, and what their methods are called here: `list.get`.
-const OWN_TYPES: [(&str, &str); 7] = [
+const OWN_TYPES: [(&str, &str); 8] = [
     ("ref-text", "str"),
     ("ref-lists", "list"),
     ("ref-bytes", "bytes"),
@@ -28,6 +28,7 @@ const OWN_TYPES: [(&str, &str); 7] = [
     ("ref-optionals", "optional"),
     ("ref-integers", "int"),
     ("ref-floats", "float"),
+    ("ref-bool-and-char", "char"),
 ];
 
 /// Almost every type has these two, so the docs explain them only once.
@@ -283,8 +284,12 @@ fn member_of<'e, 't>(
         place.and_then(|place| entries.iter().find(|entry| entry.is_at(place))).map(|entry| (vec![entry], String::new()))
     };
     if let Some((page, own)) = own_type(owner) {
-        // A `[u8]` is a list too.
-        let owns: &[&str] = if *own == "bytes" { &["bytes", "list"] } else { &[own] };
+        // A `[u8]` is a list too, and a `u8` can be a letter.
+        let owns: &[&str] = match *own {
+            "bytes" => &["bytes", "list"],
+            "int" if owner == "u8" => &["int", "char"],
+            _ => &[own],
+        };
         let of_own = |own: &str, name: &str| entries.iter().find(|e| e.names().any(|n| *n == format!("{own}.{name}")));
         let called = |name: &str| owns.iter().find_map(|own| of_own(own, name));
         if let Some(found) = called(member) {
@@ -860,6 +865,18 @@ fn parse_int(&self) -> int?
         assert_eq!(first_lines("from_utf8")[0], "## str.from_utf8");
         assert_eq!(docs("from_utf8"), docs("str.from_utf8"));
         assert!(first_lines("from").contains(&"## char.from".to_string()));
+    }
+
+    /// A `u8` has the methods of a number and of a letter.
+    #[test]
+    fn the_methods_of_a_letter() {
+        assert_eq!(first_lines("is_digit")[0], "## char.is_digit");
+        for asked in ["char.is_digit", "u8.is_digit"] {
+            assert_eq!(docs(asked), docs("is_digit"), "{asked}");
+        }
+        assert!(run(&["u16.is_digit".to_string()]).is_err());
+        assert!(docs("isalnum").contains("is_letter() || c.is_digit()"));
+        assert_eq!(first_lines("[u8].text")[0], "## bytes.text");
     }
 
     #[test]

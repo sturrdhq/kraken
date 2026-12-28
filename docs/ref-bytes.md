@@ -4,17 +4,130 @@
 
 ## Text
 
-[`text.bytes()`](ref-text.md#bytes) looks at the bytes of a text, and [`str.from_utf8`](ref-text.md#strfrom_utf8) makes text from bytes:
+[`text.bytes()`](ref-text.md#bytes) looks at the bytes of a text, and [`data.text()`](#text-1) looks at bytes as text:
 
 ```kraken body
 let data = "Hi!".bytes()
 print(data)
-print(str.from_utf8(data) else "not a text")
+print(data.text() else "not a text")
 //> [72, 105, 33]
 //> Hi!
 ```
 
 For `48692121` or `SGkh`, there is [`std/encoding`](std-encoding.md).
+
+### text
+
+```api
+fn text(&self) -> &str?
+```
+
+The same bytes as text, without copying them, or `none` if they aren't valid UTF-8. While the text is used, the bytes can't change:
+
+```kraken
+fn first_word(data: &[u8]) -> &str {
+    let text = data.text() else { return "" }
+    return text.split(" ")[0]
+}
+
+fn main() {
+    let data = "GET /cats".bytes().copy()
+    print(first_word(&data))
+    print(data[..3].text(), [0xFFu8, 1].text())
+}
+//> GET
+//> GET none
+```
+
+For a `str` of its own, use [`str.from_utf8`](ref-text.md#strfrom_utf8).
+
+## Text in quotes
+
+Where a `&[u8]` is needed, text in quotes is its bytes:
+
+```kraken body
+let line = "GET /cats HTTP/1.1".bytes()
+print(line.starts_with("GET "), line[..3] == "GET")
+
+let mut reply: [u8] = []
+reply.extend("HTTP/1.1 200 OK\r\n")
+print(reply.len())
+//> true true
+//> 17
+```
+
+For text in a variable, write `name.bytes()`. Bytes that aren't text are a list: `data.starts_with(&[0xFF, 0xD8])`. For one byte, a [letter](ref-bool-and-char.md#a-letter-as-a-byte) is enough: `reply.push('\n')`.
+
+## Search and split
+
+These work as for [text](ref-text.md), but give bytes. Nothing is copied:
+
+```kraken body
+let line = "host: example.com\r\n".bytes()
+print(line.index_of(':'), line.index_of("\r\n"), line.contains("example"))
+for part in line.trim().split(": ") { print(part.text() else "?") }
+//> 4 17 true
+//> host
+//> example.com
+```
+
+### contains
+
+```api
+fn contains(&self, byte: u8) -> bool
+fn contains(&self, bytes: &[u8]) -> bool
+```
+
+Whether this byte is there, or these bytes one after the other.
+
+### index_of
+
+```api
+fn index_of(&self, byte: u8) -> usize?
+fn index_of(&self, bytes: &[u8]) -> usize?
+```
+
+The first position of this byte, or where these bytes first start, or `none`.
+
+### starts_with
+
+```api
+fn starts_with(&self, bytes: &[u8]) -> bool
+```
+
+Whether they begin with these bytes.
+
+### ends_with
+
+```api
+fn ends_with(&self, bytes: &[u8]) -> bool
+```
+
+Whether they end with these bytes.
+
+### split
+
+```api
+fn split(&self, separator: &[u8]) -> [&[u8]]
+```
+
+The parts between the separators.
+
+### lines
+
+```api
+fn lines(&self) -> [&[u8]]
+```
+
+The lines, without `\n` or `\r\n`.
+
+### trim
+
+```api
+fn trim(&self) -> &[u8]
+```
+
+The bytes without the spaces, tabs and line ends at both ends. For text, `trim` also takes away the white space of other languages.
 
 ## Numbers
 
@@ -89,6 +202,6 @@ If the bytes come from somewhere else, check the length first, as here. Otherwis
 
 ## See also
 
-- [Lists](ref-lists.md) for `push`, `extend` and [`remove_range`](ref-lists.md#remove_range)
+- [Lists](ref-lists.md) for `push`, `extend`, [`remove_range`](ref-lists.md#remove_range), and `find` and `filter` with a closure
 - [`std/fs`](std-fs.md) to read and write files
 - [`std/net`](std-net.md) for connections

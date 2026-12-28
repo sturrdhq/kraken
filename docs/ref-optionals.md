@@ -43,7 +43,8 @@ error: cannot apply `+` to `i64?` and `i64`
 | Form | For `none` |
 | :--- | :--- |
 | `maybe else 80` | Gives another value |
-| `maybe else { return }` | Leaves. The block has to end with `return`, `fail`, `break`, `continue` or [`os.exit`](std-os.md#exit) |
+| `maybe else { return }` | Leaves with `return`, `fail`, `break`, `continue` or [`os.exit`](std-os.md#exit) |
+| `maybe else { print("not there"); 80 }` | Runs the block, and its last line is the value |
 
 ```kraken body
 let port = "x".parse_int() else 80

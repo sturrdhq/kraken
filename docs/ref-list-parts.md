@@ -4,12 +4,12 @@
 
 ## Syntax
 
-`xs[a..b]` has the items from position `a` up to `b`, without `b`. `xs[a..]`, `xs[..b]` and `xs[..]` leave out an end. The result is already a pointer, so there is no `&` before it.
+`xs[a..b]` has the items from position `a` up to `b`, without `b`. `xs[a..=b]` has the item at `b` too, and `xs[a..]`, `xs[..b]` and `xs[..]` leave out an end. The result is already a pointer, so there is no `&` before it.
 
 ```kraken body
 let xs = [1, 2, 3, 4]
-print(xs[1..3], xs[2..], xs[..1], xs[..].len())
-//> [2, 3] [3, 4] [1] 4
+print(xs[1..3], xs[1..=3], xs[2..], xs[..1])
+//> [2, 3] [2, 3, 4] [3, 4] [1]
 ```
 
 A range outside the list is a [panic](ref-panics.md). [`xs.slice(a, b)`](ref-lists.md#slice) gives `none` instead.

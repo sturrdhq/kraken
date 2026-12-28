@@ -95,7 +95,7 @@ value       = LITERAL | NAME
             | value '(' list((NAME ':')? value) ')'     call
             | value '.' NAME                            field or method
             | value '[' value ']'                       index
-            | value '[' value? '..' value? ']'          part
+            | value '[' value? ('..' | '..=') value? ']'  part
             | ('-' | '!' | '~' | '*' | '&' 'mut'? | 'try') value
             | value 'as' type
             | value OPERATOR value
@@ -112,7 +112,8 @@ condition   = value
             | 'let' 'mut'? NAME (':' type)? '=' value (';' value)?
 when        = 'when' value '{' arm* '}'
 arm         = pattern ('|' pattern)* block
-pattern     = '-'? LITERAL | '_' | NAME ('.' NAME)* ('(' list(NAME) ')')?
+pattern     = end | end ('..' | '..=') end | '_' | NAME ('.' NAME)* ('(' list(NAME) ')')?
+end         = '-'? LITERAL | NAME ('.' NAME)*
 ```
 
 Which operator goes first is on the page about [operators](ref-operators.md#which-goes-first). The words in [Keywords](ref-keywords.md) can't be a `NAME`.

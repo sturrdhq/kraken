@@ -16,6 +16,9 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `Result<T, E>` and `?` | `-> T fails E` and `try` |
 | `*m.entry(key).or_insert(0) += 1` | [`*m.get_or_insert(key, 0) += 1`](ref-maps.md#get_or_insert) |
 | `x.unwrap_or(0)`, `let Some(x) = y else {}` | `x else 0`, `let x = y else {}` |
+| `x.unwrap_or_else(\|e\| { log(e); 0 })` | [`x else e { log(e); 0 }`](optionals-and-errors.md#go-on-after-an-error) |
+| `b'a'`, `b"GET"` | [`'a'`](ref-bool-and-char.md#a-letter-as-a-byte) and [`"GET"`](ref-bytes.md#text-in-quotes), where bytes are needed |
+| `str::from_utf8(&data)` | [`data.text()`](ref-bytes.md#text-1) |
 | `match` | `when` |
 | `.clone()` | `.copy()` |
 | `Box<Node>` | Nothing: `next: Node?` just works |
