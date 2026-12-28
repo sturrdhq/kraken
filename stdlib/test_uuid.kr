@@ -29,19 +29,10 @@ fn examples() {
         let same = Uuid.from_bytes(&id.bytes()) == id && Uuid.from_number(id.number()) == id
         print(id, same && f"{id}" == text.to_lower())
     }
-    //> c232ab00-9414-11ec-b3c8-9f6bdeced846 true
-    //> 5df41881-3aed-3515-88a7-2f4a814cf09e true
-    //> 919108f7-52d1-4320-9bac-f847db4148a8 true
-    //> 2ed6657d-e927-568b-95e1-2665a8aea6a2 true
-    //> 1ec9414c-232a-6b00-b3c8-9f6bdeced846 true
-    //> 017f22e2-79b0-7cc3-98c4-dc0c0c07398f true
-    //> 00000000-0000-0000-0000-000000000000 true
-    //> ffffffff-ffff-ffff-ffff-ffffffffffff true
 
     // The time in the example of version 7 is 22 February 2022, 19:22:22.
     let id = uuid.parse("017F22E2-79B0-7CC3-98C4-DC0C0C07398F") else { return }
     print(id.number() >> 80, id.bytes())
-    //> 1645557742000 [1, 127, 34, 226, 121, 176, 124, 195, 152, 196, 220, 12, 12, 7, 57, 143]
 }
 
 fn refused() {
@@ -60,19 +51,6 @@ fn refused() {
         }
         print("! read:", id)
     }
-    //> a UUID has 36 characters, and this text has 0
-    //> a UUID has 36 characters, and this text has 32
-    //> a UUID has 36 characters, and this text has 38
-    //> a UUID has 36 characters, and this text has 45
-    //> a UUID has 36 characters, and this text has 37
-    //> a UUID has a hexadecimal digit at position 35, and this text has `g`
-    //> a UUID has a hexadecimal digit at position 0, and this text has `/`
-    //> a UUID has a hexadecimal digit at position 33, and this text has `@`
-    //> a UUID has a hexadecimal digit at position 32, and this text has ```
-    //> a UUID has a `-` at position 23, and this text has `_`
-    //> a UUID has a `-` at position 8, and this text has `7`
-    //> a UUID has 36 characters, and this text has 35
-    //> a UUID has a hexadecimal digit at position 35, and this text has `é`
 }
 
 /// Every other byte in every place is refused.
@@ -92,7 +70,6 @@ fn every_byte() {
     }
     // 22 digits in 32 places, and the hyphen in 4.
     print(read)
-    //> 708
 }
 
 fn new_ones() {
@@ -104,14 +81,12 @@ fn new_ones() {
         numbers[id.number()] = true
     }
     print(right, numbers.len())
-    //> true 10000
 
     let before = clock.now_ms()
     let mut last = uuid.v7()
     let after = clock.now_ms()
     let time = (last.number() >> 80) as int
     print(before <= time && time <= after)
-    //> true
     let mut in_order = true
     for _ in 0..100000 {
         let id = uuid.v7()
@@ -120,7 +95,6 @@ fn new_ones() {
         last = id
     }
     print(in_order)
-    //> true
 }
 
 fn many() -> [Uuid] {
@@ -145,42 +119,35 @@ fn several_tasks() {
         }
     }
     print(in_order, times.len())
-    //> true 40000
 }
 
 fn kept() {
     let a = uuid.parse("017f22e2-79b0-7cc3-98c4-dc0c0c07398f") else { return }
     let b = uuid.parse("919108f7-52d1-4320-9bac-f847db4148a8") else { return }
     print(a == b, a != b, a == a.copy(), a.is_before(&b), b.is_before(&a), a.is_before(&a))
-    //> false true true true false false
     let mut names: [u128: str] = [:]
     names[a.number()] = str("Ada")
     names[b.number()] = str("Grace")
     for key, name in names { if key == b.number() { print(Uuid.from_number(key), name) } }
-    //> 919108f7-52d1-4320-9bac-f847db4148a8 Grace
     let mut ids = [b.copy(), a.copy()]
     ids.sort_by(|a, b| a.is_before(b))
     let nobody: Uuid? = none
     print(ids, nobody)
-    //> [017f22e2-79b0-7cc3-98c4-dc0c0c07398f, 919108f7-52d1-4320-9bac-f847db4148a8] none
 
     let user = User(id: a.copy(), name: str("Ada"), boss: none, friends: [b.copy()])
     let text = json.stringify(&user)
     print(text)
-    //> {"id":"017f22e2-79b0-7cc3-98c4-dc0c0c07398f","name":"Ada","boss":null,"friends":["919108f7-52d1-4320-9bac-f847db4148a8"]}
     let again: User = json.parse(&text) else err {
         print(err)
         return
     }
     print(again == user)
-    //> true
     let wrong: User = json.parse(
         "{\"id\": \"017f\", \"name\": \"Ada\", \"friends\": []}",
     ) else err {
         print(err)
         return
     }
-    //> id: a UUID has 36 characters, and this text has 4 (line 1, column 8)
     print("! read:", wrong)
 }
 
@@ -192,3 +159,37 @@ fn main() {
     several_tasks()
     kept()
 }
+
+//> c232ab00-9414-11ec-b3c8-9f6bdeced846 true
+//> 5df41881-3aed-3515-88a7-2f4a814cf09e true
+//> 919108f7-52d1-4320-9bac-f847db4148a8 true
+//> 2ed6657d-e927-568b-95e1-2665a8aea6a2 true
+//> 1ec9414c-232a-6b00-b3c8-9f6bdeced846 true
+//> 017f22e2-79b0-7cc3-98c4-dc0c0c07398f true
+//> 00000000-0000-0000-0000-000000000000 true
+//> ffffffff-ffff-ffff-ffff-ffffffffffff true
+//> 1645557742000 [1, 127, 34, 226, 121, 176, 124, 195, 152, 196, 220, 12, 12, 7, 57, 143]
+//> a UUID has 36 characters, and this text has 0
+//> a UUID has 36 characters, and this text has 32
+//> a UUID has 36 characters, and this text has 38
+//> a UUID has 36 characters, and this text has 45
+//> a UUID has 36 characters, and this text has 37
+//> a UUID has a hexadecimal digit at position 35, and this text has `g`
+//> a UUID has a hexadecimal digit at position 0, and this text has `/`
+//> a UUID has a hexadecimal digit at position 33, and this text has `@`
+//> a UUID has a hexadecimal digit at position 32, and this text has ```
+//> a UUID has a `-` at position 23, and this text has `_`
+//> a UUID has a `-` at position 8, and this text has `7`
+//> a UUID has 36 characters, and this text has 35
+//> a UUID has a hexadecimal digit at position 35, and this text has `é`
+//> 708
+//> true 10000
+//> true
+//> true
+//> true 40000
+//> false true true true false false
+//> 919108f7-52d1-4320-9bac-f847db4148a8 Grace
+//> [017f22e2-79b0-7cc3-98c4-dc0c0c07398f, 919108f7-52d1-4320-9bac-f847db4148a8] none
+//> {"id":"017f22e2-79b0-7cc3-98c4-dc0c0c07398f","name":"Ada","boss":null,"friends":["919108f7-52d1-4320-9bac-f847db4148a8"]}
+//> true
+//> id: a UUID has 36 characters, and this text has 4 (line 1, column 8)
