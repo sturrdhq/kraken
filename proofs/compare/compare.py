@@ -53,7 +53,7 @@ SV, SW, SM = (('p', n) for n in ('SV', 'SW', 'SM'))
 E, X, Y, Z = (('e', n) for n in 'EXYZ')
 LP, LR, LRR, LML, LM = own(P), own(RL), own(R), own(ML), own(M)
 OL, OR, ON, OM = opt(L), opt(RL), opt(N), opt(ML)
-F, NP, KR, PR, FQ, MO, RQ, MQ, HL, FM, GV, FV, GN, FG, FP, FL, IM, KI, HT, IT = (('p', n) for n in ('F', 'NP', 'KR', 'PR', 'FQ', 'MO', 'RQ', 'MQ', 'HL', 'FM', 'GV', 'FV', 'GN', 'FG', 'FP', 'FL', 'IM', 'KI', 'HT', 'IT'))
+F, NP, KR, PR, FQ, MO, RQ, MQ, HL, FM, GV, FV, GN, FG, FP, FL, IM, KI, HT, IT, FB, HB, FO, GB, HC = (('p', n) for n in ('F', 'NP', 'KR', 'PR', 'FQ', 'MO', 'RQ', 'MQ', 'HL', 'FM', 'GV', 'FV', 'GN', 'FG', 'FP', 'FL', 'IM', 'KI', 'HT', 'IT', 'FB', 'HB', 'FO', 'GB', 'HC'))
 class Table(dict):
     """`P_` is the type of `self` inside `close`: it has the fields of `P`, but nothing has to close it any more."""
     def __missing__(s, k):
@@ -72,7 +72,7 @@ STRUCTS = Table({'P': (L, I), 'Q': (LL, L), 'R': (RL, L), 'S': (P, LP),
            'GN': (mut(I), RL), 'FG': (mut(LR), GN), 'FP': (mut(LR), mut(GN)), 'FL': (mut(LR), own(GN)),
            'SV': (span(I), L), 'SW': (span(L), RL), 'SM': (mut(own(span(I))), L),
            'CL': (chan(L), L), 'CS': (shared(P), RL), 'CM': (mutex(L), LL), 'CR': (recv(L), P), 'CY': (opt(chan(('p', 'CY'))), L),   # only for programs with tasks
-           'HT': (LR, LL), 'IM': (I, ML), 'IT': (I, mut(LL)), 'KI': (mut(IM), I)})
+           'HT': (LR, LL), 'FB': (mut(LR), ref(LML)), 'HB': (LR, LML), 'FO': (mut(LR), GB), 'GB': (mut(I), ref(LML)), 'HC': (I, LML), 'IM': (I, ML), 'IT': (I, mut(LL)), 'KI': (mut(IM), I)})
 ENUMS = {'E': (('E1', (L,)), ('E2', (L, L)), ('E3', ())), 'X': (('X1', (RL,)), ('X2', (RL, L))),
          'Y': (('Y1', (ML,)), ('Y2', (L, ML)), ('Y3', ())), 'Z': (('Z1', (L,)), ('Z2', (Z, Z)), ('Z3', (L, Z)), ('Z4', ()))}
 CY = ('p', 'CY')            # it can hold a sender of the channel that it is sent to
@@ -113,8 +113,9 @@ FULL, FULL_RICH, FULL_MUTS, FULL_DICS = [LRR, LRR, opt(R), RQ, RQ, KR], [own(X),
 # with two pointers that it is made of: itself, or a `GN` or `GV` next to a list from somewhere else. `HOMES`: the values that the
 # pointers can point into. A function that gets both pointers can store one behind the other, and then the value points
 # into itself, or a list points into it. The compiler has to see that, also after the struct came out of a function or a list.
-JOINS = [(F, F), (F, F), (FM, FM), (FM, FM), (FV, GV), (FG, GN), (FG, GN), (FP, GN), (FL, GN)]
-HOMES = {F: [HL, HT, HT, H], FM: [HL, HT, HT, H], GV: [MO, W, M], GN: [IM, KI, IT, IT]}
+# In an `FB` and a `GB`, a `&` leads to a list with a `&mut` in it. A `&` to what that one points at can be stored, and then the list has to stay as it is.
+JOINS = [(F, F), (F, F), (FM, FM), (FM, FM), (FB, FB), (FO, GB), (FO, GB), (FV, GV), (FG, GN), (FG, GN), (FP, GN), (FL, GN)]
+HOMES = {F: [HL, HT, HT, H], FB: [HB], GB: [HC], FM: [HL, HT, HT, H], GV: [MO, W, M], GN: [IM, KI, IT, IT]}
 class Kit:
     """Functions for this. `mix` stores one pointer behind the other in its parameter. `make` makes the struct with two pointers
     from a `&mut` to the value, or is None. `go` does everything with a value from its caller."""
@@ -543,21 +544,28 @@ class Gen:
             if pl[0] == 'v': a, n = g.let(t, ('move', p), True); inside += a; pl = ('v', n)   # a parameter can't be changed itself
             a, pl, f, t = one(pl, f, t); inside += a
         to = pl, f + (0, '*')
-        if t[1] in ('FG', 'FV'): f += (1,)
+        if t[1] in ('FG', 'FV', 'FO'): f += (1,)
         if t[1] == 'FP': f += (1, '*')
         if t[1] == 'FL':
             if pl[0] == 'v' and (pl[1] == p or w[0] == 'q'): a, n = g.let(t, ('move', pl[1]), True); inside += a; pl = ('v', n); to = pl, (0, '*')
             a, q, f, _ = one(pl, f + (1,), own(GN), w not in (FL, mut(FL))); inside += a
         else: q = pl
+        if t[1] in ('FB', 'FO'):
+            a, i = g.let(I, ('int', 0)); b, y = g.let(ref(ML), ('item', 0, ML, q, f + (1, '*'), i)); c, x = g.let(RL, ('borrow', 0, L, ('d', y), ('*',)))
+            inside += a + b + c + [('push', *to, x)]; return s
         a, x = g.let(RL, ('copy', q, f + (1,)) if t[1] != 'FM' and g.r.random() < .85 else ('borrow', 0, L, q, f + (1, '*'))); inside += a + [('push', *to, x)]; return s
     def joins(g, k, home=None):
         """Give two pointers into one value to a function that stores one behind the other. Then change what it points at, and
         use the list that it is in. `home`: a parameter that leads to the value."""
         r = g.r; H = k.home; x, y = g.ends(H, k.two); s = []; how = 'param' if home else r.choice(['var', 'var', 'item', 'item', 'map', 'place'])
+        if H in (HB, HC) and how in ('item', 'map'): how = 'var'   # a function that gets an item with a list of `&mut` in it: the proven checker refuses the call
         q = g.places(H, True) if how == 'place' else []
         if home: at = ('d', home), ()
         elif q: at = r.choice(q)
-        else: s, n = g.val(H, 2, True); at = ('v', n), ()
+        else:
+            if H in (HB, HC): c, m = g.val(L, 2, True); s += c
+            c, n = g.val(H, 2, True); s += c; at = ('v', n), ()
+            if H in (HB, HC): c, z = g.let(ML, ('borrow', 1, L, ('v', m), ())); s += c + [('push', *at[:1], (1,), z)]
         for p, w in paths(H, True):   # items to point at
             if w == LL and dict(paths(H, True))[y] == LL: a, m = g.let(L, ('new', I)); c, i = g.val(I); s += a + c + [('push', ('v', m), (), i), ('push', at[0], at[1] + p, m)]
         if not home and not q:
@@ -591,7 +599,9 @@ class Gen:
         g.scopes.pop()
         if r.random() < .7: s.append(('block', b))
         else: a, c = g.let(I, ('int', 1)); s += a + [('if', c, b, [])]
-        a, pl, f = reach(); w = dict(paths(H))[y]; new = r.random() < .6; c, n = g.let(w, ('new', w[1])) if new else g.val(w[1], 2)
+        a, pl, f = reach(); w = dict(paths(H))[y]
+        if H in (HB, HC) and r.random() < .7: s += a; a, i = g.let(I, ('int', 0)); b, z = g.let(mut(ML), ('item', 1, ML, pl, f + y, i)); s += a + b; a, pl, f, y, w = [], ('d', z), (), ('*',), L
+        new = r.random() < .6; c, n = g.let(w, ('new', w[1])) if new else g.val(w[1], 2)
         s += a + c + [('store' if new else 'push', pl, f + y, n)]
         a, pl, f = (([], ('v', out), ()) if out else reach()); s += a; a, i = g.let(I, ('int', 0)); s += a
         a, n = g.let(ref(RL), ('item', 0, RL, pl, f + (() if out else x), i)); return s + a + g.let(I, ('len', ('d', n), ('*',)))[0]
@@ -1914,7 +1924,7 @@ def signature(f, exact, sure, body=False):
     proven checker has one description of what a parameter holds, for the start and the end of the function. So it takes what
     a parameter or a field held at the start for something that can point at what is stored there later.
     And a function can't store a `&` to what a `&mut` in a parameter points at in that parameter, unless it is a struct that is
-    passed by value. Kraken refuses that.
+    passed by value, or the `&mut` is behind a `&`. Kraken refuses that.
     `exact`: a pointer stored behind a `&mut` can only be in one place in a list item, a box or an enum. The proven checker
     refuses this if the function stores through a pointer to something inside the item, because it can't tell where that is.
     `body`: a function that only reads doesn't move a pointer from one part of a parameter to another. The compiler looks at
@@ -1951,6 +1961,8 @@ def signature(f, exact, sure, body=False):
             for src, m, w in pointers(g.t):
                 src = part_of(src); o += fits(src, m, w, q, out)
                 # A pointer that the parameter already had can move to another part of it.
+                # A `&` to what a `&mut` behind a `&` leads to: everything on the way from that `&` on has to stay as it is.
+                o += [spot(k, plain_part(s), 1, w, 0, 1, src) for h in l if moving and not m and h.param == g.param and not h.kept and w in inline(h.t) for k, s in h.thru]
                 o += [spot(h.ix, (), int((not h.kept or flat(w)) and not all_of(h.t, w)), w, m, 0, src) for h in l if moving and h.param == g.param and h is not g and (m if h.kept and strict else h.kept or not m) and w in ([h.t] if h.kept else inline(h.t))]
         infos.append(text_info(g.t, int(bool(g.kept)), list(dict.fromkeys(o)), int(not g.kept)))
     def result(k, t, *part): return [x for q in pointers(t, *part) for x in fits(*q, froms(k), moves(k, t, froms(k)))]

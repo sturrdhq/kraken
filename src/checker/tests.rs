@@ -283,6 +283,16 @@ fn pointers_that_move_between_fields_are_checked() {
     }
 }
 
+/// A pointer that goes through a `&mut` in some other value keeps this value as it is, and one that was only held there doesn't.
+#[test]
+fn the_way_to_a_kept_pointer_stays_as_it_is() {
+    let all = programs(include_str!("../../tests/programs/view_locks_refused.txt"));
+    assert!(all.len() > 50, "{}", all.len());
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
 /// Something that may not have run, and pointers made after their target was checked.
 #[test]
 fn parts_that_run_sometimes_or_later_are_checked() {

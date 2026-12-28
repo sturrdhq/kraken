@@ -17694,6 +17694,11 @@ fn main() {
     }
 
     #[test]
+    fn the_way_to_a_pointer_can_still_be_read() {
+        run_programs(include_str!("../tests/programs/view_locks_run.txt"), 25);
+    }
+
+    #[test]
     fn parts_that_run_sometimes_or_later_run() {
         run_programs(include_str!("../tests/programs/order_run.txt"), 31);
     }
