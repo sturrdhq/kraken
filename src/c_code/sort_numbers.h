@@ -3,7 +3,8 @@
  * bytes are counted, in radix_sort.rs.)
  *
  * Each number becomes a key: an unsigned number with the same order. Equal keys are the same number, so nobody sees which of
- * them comes first, and one sort fits every type.
+ * them comes first, and one sort fits every type. Only 0.0 and -0.0 are equal and have different keys: -0.0 comes first then,
+ * but a list that is in order already stays as it is. So a program can't count on their order, as in Rust.
  *
  * Up to 16 keys go through a sorting network. That compares the same places every time, so nothing depends on a guess of the
  * processor. Missing keys are filled up with the largest one. Up to 32 are two networks and a merge, and above that it is the

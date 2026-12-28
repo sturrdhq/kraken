@@ -31,18 +31,23 @@ static kr_u128 bits(int how, size_t i, size_t n) {
     }
 }
 
-/* Every length up to 300, a few up to MOST, and one that the radix sort has to split. */
+/* Every length up to 300, a few up to MOST, and one that the radix sort has to split. Every second list has a number of its own
+ * right before it and after it. Both have to stay, and the sort must not take them for a part of the list. The others are alone
+ * in their memory, where the address checker sees a step too far. */
 #define CHECK(NAME, T, FROM_BITS, SORT, MOST) \
     static int cmp_##NAME(const void* a, const void* b) { T x = *(const T*)a, y = *(const T*)b; return (y < x) - (x < y); } \
     static void check_##NAME(void) { \
         for (size_t n = 0; n <= MOST; n += n < 300 ? 1 : n < 6000 ? 1097 : 94000) for (int how = 0; how < 15; how++) for (int again = 0; again < (n < 40 ? 6 : 1); again++) { \
-            T* v = malloc((n + 1) * sizeof(T)); T* w = malloc((n + 1) * sizeof(T)); \
+            size_t beside = n > 0 && (n + (size_t)again) % 2; \
+            T* all = malloc((n + 2 * beside) * sizeof(T) + 1); T* v = all + beside; T* w = malloc((n + 1) * sizeof(T)); T before = 0, after = 0; \
             for (size_t i = 0; i < n; i++) { kr_u128 b = bits(how, i, n); v[i] = FROM_BITS; } \
+            if (beside) { v[-1] = before = v[next() % n]; v[n] = after = v[next() % n]; } \
             memcpy(w, v, n * sizeof(T)); \
             qsort(w, n, sizeof(T), cmp_##NAME); \
             SORT; \
             for (size_t i = 0; i < n; i++) if (v[i] != w[i]) { printf("wrong: " #NAME ", %zu items, kind %d, at %zu\n", n, how, i); exit(1); } \
-            free(v); free(w); \
+            if (beside && (v[-1] != before || v[n] != after)) { printf("wrong: " #NAME ", %zu items, kind %d, beside the list\n", n, how); exit(1); } \
+            free(all); free(w); \
         } \
     }
 #define SHORT(NAME, T) CHECK(NAME, T, (T)b, kr_sort_short_##NAME(v, n), 255)
