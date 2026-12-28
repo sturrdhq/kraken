@@ -11,7 +11,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Repaired
 
 - **Security, for servers with `TlsServer`:** if a visitor said goodbye before TLS had started, the server used a whole processor core for them until the time limit of `accept`. So a few visitors could slow down a server. It was the same for a client whose server did that. Now the connection ends at once, with `The connection was cut off before its end`.
-- If a TLS connection fails, a Mac at the other end always hears that it is closed. Before, it could go on waiting until its own time limit.
+- If a TLS connection fails, or the program closes it while something is still unread, the other side is told that it has ended. Before, a Mac at the other end could miss that and go on waiting until its own time limit.
 
 ## 0.4.1
 
