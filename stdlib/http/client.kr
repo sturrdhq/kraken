@@ -97,7 +97,7 @@ pub struct Call {
         let mut call = self
         for own in ["content-length", "transfer-encoding", "connection", "upgrade"] {
             if is_same_name(own, name) {
-                call.is_wrong(f"the header `{own}` can't be set, because it says where a call ends")
+                call.is_wrong(f"the header `{own}` can't be set, because Kraken does that")
                 return call
             }
         }
@@ -228,7 +228,7 @@ pub struct Call {
         let location = answer.headers.get("location") else { return none }
         let next = from.follow(location) else err {
             if self.takes_every_status { return none }
-            fail CallError.Broken(from.place(), f"it has sent a wrong address: {err}")
+            fail CallError.Broken(from.place(), f"it sends us to a wrong place: {err}")
         }
         let is_read = self.method == Method.Get || self.method == Method.Head
         let reason = if !is_read || !self.body.is_empty() {
@@ -281,7 +281,7 @@ pub struct Call {
             fail CallError.NotConnected(address.place(), err)
         }
         let list = trust else { return Wire.Plain(stream) }
-        let safe = TlsStream.upgrade(stream, host, "", &list, left_ms(ends_at)) else err {
+        let safe = TlsStream.upgrade(stream, host, "http/1.1", &list, left_ms(ends_at)) else err {
             if ends_at >= 0 && left_ms(ends_at) == 0 { fail self.too_slow(address) }
             if err.contains("certificate") { fail CallError.NotTrusted(address.place(), err) }
             fail CallError.NotConnected(address.place(), err)
@@ -374,7 +374,7 @@ pub struct Call {
         answer.body = compress.gunzip(&answer.body, self.most) else err {
             // The runtime has only this text for it.
             if err == "Larger than allowed" { fail CallError.TooLarge(address.place(), self.most) }
-            fail CallError.Broken(address.place(), f"its answer can't be unpacked: {err}")
+            fail CallError.Broken(address.place(), f"it can't be unpacked: {err}")
         }
         // They were about the packed body.
         answer.headers.remove("content-encoding")
@@ -496,16 +496,22 @@ fn status_text(answer: &Answer) -> str {
     if answer.reason.is_empty() { out = f"{answer.status}" }
     out.push_str(&f" from {place}")
     let mut shown = 0usize
+    let mut has_space = false
     let most = answer.body.len() < 1000 ? answer.body.len() : 1000
     for c in &to_text_always(answer.body[0..most]) {
-        if shown == 0 && c <= ' ' { continue }
-        if shown == 0 { out.push_str(": ") }
-        if shown == 200 {
+        // JSON can come in many lines, and here it has to fit into one.
+        if c <= ' ' || c == '\u{7F}' {
+            has_space = true
+            continue
+        }
+        if shown >= 200 {
             out.push_str("...")
             break
         }
-        out.push(c < ' ' || c == '\u{7F}' ? ' ' : c)
+        out.push_str(shown == 0 ? ": " : has_space ? " " : "")
+        out.push(c)
         shown += 1
+        has_space = false
     }
     return out
 }

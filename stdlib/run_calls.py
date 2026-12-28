@@ -214,7 +214,8 @@ def answer_line(pieces, is_head=False, wants_switch=False, most=100000, ends=Fal
         return step, [f"more {yes(data)} {yes(has_head(data))}"]
     if found:
         return step, [show(found, b"", False)]
-    return step, [f"broken the connection ended in the middle of the answer {yes(data)}"]
+    place = "in the middle of it" if data else "before it came"
+    return step, [f"broken the connection ended {place} {yes(data)}"]
 
 
 def cut(rng, data):
