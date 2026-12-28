@@ -95,6 +95,10 @@ pub struct DateTime {
     }
 }
 
+impl Debug for DateTime {
+    fn string(&self) -> str { return self.to_text() }
+}
+
 struct Parts {
     date: Date?
     time: Time?
