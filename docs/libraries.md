@@ -24,7 +24,7 @@ shop/
 [package]
 name = "colors"
 version = "1.0.0"
-kraken = "0.3"
+kraken = "0.4"
 
 // file: colors/src/color.kr
 pub struct Color {
@@ -105,13 +105,13 @@ A library has to say it, with the oldest version that works:
 [package]
 name = "colors"
 version = "1.0.0"
-kraken = "0.3"
+kraken = "0.4"
 ```
 
 If the Kraken on a computer is older, the build stops:
 
 ```text
-error: the library `colors` needs Kraken 0.4, and this is Kraken 0.3.0
+error: the library `colors` needs Kraken 0.5, and this is Kraken 0.4.0
   = help: install a newer Kraken
 ```
 

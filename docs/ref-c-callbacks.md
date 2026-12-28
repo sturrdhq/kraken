@@ -147,7 +147,7 @@ fn main() {
 - **`step.data`** stands in both places where C has the `void *`: in the type of the function, and as a parameter of the C function. The call leaves it out.
 - **`&mut fn(..)`** lets the closure change variables. With `&fn(..)` it can only read them.
 - **While it runs,** C can't call a closure that changes variables a second time. That is a [panic](ref-panics.md).
-- **During the call** is the only time when C can use it. For a function that C keeps, `.data` is an error, because the variables may be gone by then.
+- **During the call** is the only time when C can use it, because of the `&`. For later, see [If C keeps the closure](#if-c-keeps-the-closure).
 
 ### Two functions with one `void *`
 
@@ -249,6 +249,138 @@ fn main() {
 
 `panel.kr` keeps everything about C in one file. Its `run` takes a normal closure and passes it on, so the rest of the program sees nothing of C.
 
+### If C keeps the closure
+
+A button often keeps its function until it is gone. Then write the type without a `&`. Many C libraries also take a function that frees the `void *`. That is the `.free`:
+
+```kraken project
+// file: kraken.toml
+[package]
+name = "button"
+version = "0.1.0"
+
+[c]
+sources = ["c/button.c"]
+include = ["c"]
+
+// file: c/button.h
+// Calls `clicked` at every press. `done` frees the data when the button is gone.
+void button_new(void (*clicked)(void *data), void *data, void (*done)(void *data));
+void button_press(void);
+void button_close(void);
+
+// file: c/button.c
+#include "button.h"
+
+static void (*on_click)(void *data);
+static void (*on_done)(void *data);
+static void *on_data;
+
+void button_new(void (*clicked)(void *data), void *data, void (*done)(void *data)) {
+    on_click = clicked;
+    on_data = data;
+    on_done = done;
+}
+
+void button_press(void) { on_click(on_data); }
+
+void button_close(void) { on_done(on_data); }
+
+// file: src/main.kr
+import "std/sync"
+
+extern "C" from "button.h" {
+    fn button_new(clicked: fn(clicked.data), clicked.data, clicked.free)
+    fn button_press()
+    fn button_close()
+}
+
+fn add_button(name: str) {
+    let clicks = sync.mutex(0)
+    button_new(|| {
+        let count = clicks.with_lock(|n| { *n += 1; return *n })
+        print(name, count)
+    })
+}
+
+fn main() {
+    add_button(str("save"))
+    button_press()
+    button_press()
+    button_close()
+}
+//> save 1
+//> save 2
+```
+
+- **It owns what it uses,** like every closure that is [kept](ref-closures.md#keep-a-closure). So `name` is still there after `add_button` is done. To change something, use a [`Mutex`](std-sync.md#mutex-1).
+- **`clicked.free`** stands where C takes the function that frees the `void *`. The call leaves it out. When C calls it, the closure and everything in it is closed.
+- **C can free it on any thread,** and also inside of its own call, for example if a button removes itself. Then it is closed right after that call.
+- **Without a `.free`** it is never closed, because only C knows when it is done with it.
+- **With a `?`,** as in `clicked: (fn(clicked.data))?`, a call can give [`none`](#if-c-can-do-without-it). Then C gets a null for all three.
+
+### Take a closure back
+
+Some C libraries have a second function that removes what the first one added. They find it by its address, so give both the same variable:
+
+```kraken project
+// file: kraken.toml
+[package]
+name = "keys"
+version = "0.1.0"
+
+[c]
+sources = ["c/keys.c"]
+include = ["c"]
+
+// file: c/keys.h
+void keys_add(void (*pressed)(void *data, int key), void *data);
+void keys_remove(void (*pressed)(void *data, int key), void *data);
+void keys_send(int key);
+
+// file: c/keys.c
+#include "keys.h"
+
+static struct { void (*pressed)(void *data, int key); void *data; } all[8];
+static int count;
+
+void keys_add(void (*pressed)(void *data, int key), void *data) {
+    all[count].pressed = pressed;
+    all[count++].data = data;
+}
+
+void keys_remove(void (*pressed)(void *data, int key), void *data) {
+    for (int i = 0; i < count; i++) {
+        if (all[i].pressed == pressed && all[i].data == data) all[i--] = all[--count];
+    }
+}
+
+void keys_send(int key) {
+    for (int i = 0; i < count; i++) all[i].pressed(all[i].data, key);
+}
+
+// file: src/main.kr
+extern "C" from "keys.h" {
+    fn keys_add(pressed: fn(pressed.data, i32), pressed.data)
+    fn keys_remove(pressed: fn(pressed.data, i32), pressed.data)
+    fn keys_send(key: i32)
+}
+
+fn main() {
+    let name = str("editor")
+    let pressed = |key: i32| print(name, "got", key)
+    keys_add(pressed)
+    keys_send(65)
+    keys_remove(pressed)
+    keys_send(66)
+}
+//> editor got 65
+```
+
+- **The same closure written twice** is two closures. Then C doesn't find the first one.
+- **The name of a function** has another address than a variable with this function in it. Use the same one of the two for both calls.
+- **It is only closed** if C frees it as often as it got it, and the variable is gone too. Here, C has no `.free`, so the memory of the closure stays until the program ends. That is fine for a few closures, but not for new ones all the time.
+
 ## What C can give to it
 
 | C gives | Write |
@@ -288,6 +420,7 @@ If a task calls C and the function waits, the task keeps its thread, because C h
 ## What the compiler can't check
 
 - **`&fn(..)` and `&mut fn(..)`:** that C calls it [only during the call](#during-the-call-or-later) and on the same thread.
+- **`.free`:** that C doesn't call a closure after it has freed it, and doesn't free it on one thread while another one calls it.
 - **`longjmp`:** with it, a C function can jump back out of several functions at once. If a Kraken function is one of them, nothing in it is closed or freed, and the program goes on.
 - **The stack of a thread that C starts:** if it is too small, the program ends without a message. In a [task](concurrency.md), there is one. Most functions need little, but one that calls itself many times can need a lot.
 - **A function behind a `...`,** such as in `curl_easy_setopt`: its type, because the header doesn't say it.
@@ -298,5 +431,5 @@ A function for `signal` or `sigaction` is an error, because almost nothing is al
 
 ## Not there yet
 
-- A closure with variables that C keeps for later. Give it the name of a function instead.
-- A `?` after a function with a `&` or with `.data`.
+- A function in a [struct of C](ref-c-structs.md), and one that C gives back. Write a small C function for it.
+- A `?` after a function with a `&`. Leave out the `&`: `(fn(i32))?`. But with `.data` and no `.free`, each call then keeps its closure for good, because Kraken can't know when C is done with it. So only do that for a few calls, or write a small C function.

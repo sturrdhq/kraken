@@ -3825,6 +3825,7 @@ impl Walker {
             self.slices.extend(slices);
         }
         if self.function.returns_value
+            && !f.is_c
             && !block_exits(&f.body, &self.function.ends)
             && (last == Ty::Void || !ends_with_value(&f.body))
         {

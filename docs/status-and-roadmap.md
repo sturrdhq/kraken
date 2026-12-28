@@ -1,6 +1,6 @@
 # Status and Roadmap
 
-Kraken is at version 0.3. The [changelog](changelog.md) says what is new. The language works, and this website runs on it. It can still change, so a new version may need changes in your code.
+Kraken is at version 0.4. The [changelog](changelog.md) says what is new. The language works, and this website runs on it. It can still change, so a new version may need changes in your code.
 
 ## What works today
 
