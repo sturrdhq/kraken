@@ -661,7 +661,9 @@ impl<'a> FnChecker<'a> {
                     dedup_borrows(&mut new_borrows);
                     self.check_replaced(root, &new_borrows, value.span);
                     self.bring_back(root, &[]);
-                    self.vars[root].value_depth = val_info.value_depth;
+                    // After a shorter-lived borrow, `root` lives as long as it is declared: the error above says enough,
+                    // and a later `&root` is not a temporary value.
+                    self.vars[root].value_depth = val_info.value_depth.min(target_max_depth);
                     if !self.registry.mut_ref_inner_types(&target_info.ty).is_empty() {
                         self.vars[root].write_depth = val_info.write_depth.min(target_max_depth);
                     }

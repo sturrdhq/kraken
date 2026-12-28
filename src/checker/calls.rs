@@ -1625,7 +1625,8 @@ impl<'a> FnChecker<'a> {
                     if let Some((depth, borrows)) = found {
                         let holders = std::slice::from_ref(&ty);
                         let before = self.vars[t.target].known_pointers();
-                        self.store_borrows_in(t, holders, depth, &borrows, true, from);
+                        // After a shorter-lived borrow (the error above), the target keeps the depth it may have.
+                        self.store_borrows_in(t, holders, depth.min(max_depth), &borrows, true, from);
                         // Most stores in a loop add nothing new after its first rounds.
                         if self.vars[t.target].known_pointers() != before {
                             through.forget(t.target);
