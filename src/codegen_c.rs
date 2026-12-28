@@ -37,7 +37,7 @@ use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_CRYPTO_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
     KRAKEN_LETTERS_H, KRAKEN_LETTERS_TABLE_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
-    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc,
+    KRAKEN_TEXT_H, KRAKEN_TLS_H, KRAKEN_WRITER_H, awslc, sixteen_h,
 };
 use crate::span::Span;
 use crate::start_values::{Place, declared_later, written_before_read};
@@ -1315,6 +1315,7 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str(KRAKEN_COMPRESS_H);
             }
             if uses_bytes {
+                self.out.push_str(sixteen_h());
                 self.out.push_str(KRAKEN_BYTES_H);
             }
             if uses_crypto {
@@ -3449,23 +3450,25 @@ impl<'a> CGenerator<'a> {
              \x20       if (KR_UNLIKELY(l->data[i].len > SIZE_MAX - total)) kr_fatal(\"out of memory\");\n\
              \x20       total += l->data[i].len;\n\
              \x20   }}\n\
+             \x20   /* A short separator is one write of 8 bytes, and the next item covers what is too much. */\n\
+             \x20   uint64_t short_sep = 0;\n\
              \x20   if (l->len > 1u && sep.len > 0) {{\n\
              \x20       size_t seps = l->len - 1u;\n\
              \x20       if (KR_UNLIKELY(seps > (SIZE_MAX - total) / sep.len)) kr_fatal(\"out of memory\");\n\
              \x20       total += seps * sep.len;\n\
+             \x20       if (sep.len <= 8u) short_sep = kr_short_text(sep.ptr, sep.len);\n\
              \x20   }}\n\
              \x20   if (total == 0) return (KrStr){{ NULL, 0, 0 }};\n\
              \x20   uint8_t* buf = (uint8_t*)kr_xmalloc(total);\n\
-             \x20   size_t pos = 0;\n\
+             \x20   uint8_t* to = buf;\n\
+             \x20   uint8_t* end = buf + total;\n\
              \x20   for (size_t i = 0; i < l->len; i++) {{\n\
              \x20       if (i > 0 && sep.len > 0) {{\n\
-             \x20           memcpy(buf + pos, sep.ptr, sep.len);\n\
-             \x20           pos += sep.len;\n\
+             \x20           if (KR_LIKELY(sep.len <= 8u && end - to >= 8)) memcpy(to, &short_sep, 8);\n\
+             \x20           else kr_put_text(to, sep.ptr, sep.len);\n\
+             \x20           to += sep.len;\n\
              \x20       }}\n\
-             \x20       if (l->data[i].len > 0) {{\n\
-             \x20           memcpy(buf + pos, l->data[i].ptr, l->data[i].len);\n\
-             \x20           pos += l->data[i].len;\n\
-             \x20       }}\n\
+             \x20       to = kr_put_text(to, l->data[i].ptr, l->data[i].len);\n\
              \x20   }}\n\
              \x20   return (KrStr){{ buf, total, total }};\n\
              }}\n"
@@ -18538,6 +18541,21 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
             for c in c_of("print(net.stopping_ms())", in_test) {
                 assert!(c.contains("#define KR_STOP_TIME 1"));
             }
+        }
+    }
+
+    /// Base64 and hex take 16 bytes at a time in every program, also in one that is compiled in parts. Without what they need
+    /// for it, they would take one after the other, which gives the same results.
+    #[test]
+    fn a_large_program_has_the_fast_base64_too() {
+        let src = "--- main.kr\nimport \"std/encoding\"\nfn main() {\n print(encoding.encode_base64(\"abc\".bytes()))\n}\n";
+        let (program, registry, errors) = crate::modules::tests::project_in(src).check();
+        assert!(errors.is_empty(), "{errors:?}");
+        let module = ir::lower(&program, &registry);
+        let parts = emit_c_sharded(&module, &registry, false, false, true, "", "");
+        for c in [emit_c(&module, &registry), parts.std_main_shard.expect("has std/encoding")] {
+            let fast = c.find("#define KR_UTF8_FAST 1").expect("the fast way");
+            assert!(fast < c.find("#ifndef KR_STD_BYTES").expect("std/encoding"));
         }
     }
 
