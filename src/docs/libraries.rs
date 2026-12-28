@@ -80,7 +80,7 @@ impl Text<'_> {
     fn function(&self, f: &FnDecl, owner: Option<&str>) -> String {
         let name = owner.map_or_else(|| f.name.name.clone(), |owner| format!("{owner}.{}", f.name.name));
         let end = if f.has_body() { f.body.span.start } else { f.span.end };
-        entry("###", &name, &self.code(Span { start: f.span.start, end, ..f.span }), &self.comment(f.span))
+        entry("###", &name, &self.code(Span { start: f.span.start, end }), &self.comment(f.span))
     }
 
     /// The code at a place in one line, without its `pub`.
