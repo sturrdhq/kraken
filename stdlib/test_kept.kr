@@ -73,7 +73,7 @@ enum Line {
 /// The test waits for what the server counts, so it doesn't matter how fast this computer is.
 struct Server {
     port: u16
-    // Calls for `/together/COUNT` that have arrived.
+    // Calls for `/together/COUNT` and `/soon-old/COUNT` that have arrived.
     arrived: Mutex[int]
     // Answers that nobody has asked for, and that the server has sent.
     rests: Mutex[int]
@@ -156,8 +156,9 @@ fn serve(accepted: Accepted, number: int, server: Server) {
         let text = f"connection {number}, call {count}"
         let body = f"Content-Length: {text.len()}\r\n\r\n{text}"
         let chunks = f"Transfer-Encoding: chunked\r\n\r\n14\r\n{text}\r\n0\r\n\r\n"
+        let seconds = what.starts_with("/soon-old/") ? "Keep-Alive: timeout=2\r\n" : ""
         let secret = f"{OK}\r\nContent-Length: 6\r\n\r\nsecret"
-        if what.starts_with("/together/") {
+        if what.starts_with("/together/") || what.starts_with("/soon-old/") {
             // None of them gets an answer before all have arrived.
             server.arrived.update(|n| *n += 1)
             wait_until(&server.arrived, what[10..what.len()].parse_int() else 0)
@@ -192,7 +193,7 @@ fn serve(accepted: Accepted, number: int, server: Server) {
                 _ {
                     first.starts_with("HEAD") ?
                         f"{OK}\r\nContent-Length: 9\r\n\r\n" :
-                        f"{OK}\r\n{body}"
+                        f"{OK}\r\n{seconds}{body}"
                 }
             },
         )
@@ -413,6 +414,16 @@ fn how_many() fails str {
     }
 }
 
+/// So many are closed by a task of their own, and the call doesn't wait for that. This is in the program with few files,
+/// because it has kept nothing before.
+fn many_old_ones() fails str {
+    let server = try Server.start(false)
+    let _all = try at_once(30, &server.address("soon-old/30"))
+    sync.sleep_ms(1100)
+    show("after 30 old ones", &Call.get(&server.address("ok")))
+    wait_until(&server.ended, 30)
+}
+
 /// The system allows this one only 128 open files, and each connection needs two here. So 32 of them are kept.
 fn with_few_files() fails str {
     let server = try Server.start(false)
@@ -480,9 +491,11 @@ fn after_the_stop() fails str {
 
 fn main() {
     if os.args().len() > 1 {
-        with_few_files() else err {
-            print("failed:", err)
-            return
+        for part in [many_old_ones, with_few_files] {
+            part() else err {
+                print("failed:", err)
+                return
+            }
         }
         // The servers still wait for the next call of each connection.
         net.stop() else err {
@@ -618,6 +631,7 @@ fn main() {
 //> 105 at once, up to number 105
 //> 105 at once, up to number 105
 //> with few files: 0
+//> after 30 old ones: 200 `connection 31, call 1`
 //> 40 at once, up to number 40
 //> 40 at once, up to number 48
 //> all have ended there: true
