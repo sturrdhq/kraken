@@ -759,6 +759,17 @@ impl Expr {
         }
     }
 
+    /// The `b` of `a else b`.
+    pub fn name_after_else(&self) -> Option<&str> {
+        match &self.kind {
+            ExprKind::ElseValue { fallback, .. } => match &fallback.kind {
+                ExprKind::Ident(name) => Some(name),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The block of `let x = value else { .. }`, if this is what comes after the `=`. New values made for `value` are
     /// closed before it. With `else e { .. }`, `e` can point into them, so they stay until the block is done.
     pub fn let_else_block(&self) -> Option<&Block> {
@@ -820,10 +831,11 @@ pub enum ExprKind {
         expr: Box<Expr>,
         ty: TypeExpr,
     },
-    /// `a..b`. Only an index can leave out an end, as in `xs[1..]`.
+    /// `a..b`, or `a..=b` with the last value. Only an index can leave out an end, as in `xs[1..]`.
     Range {
         start: Option<Box<Expr>>,
         end: Option<Box<Expr>>,
+        with_last: bool,
     },
     Ternary {
         cond: Box<Expr>,
@@ -1028,7 +1040,7 @@ pub struct CallArg {
 impl CallArg {
     /// The `..` at the end of `SDL_Event(..)`: all other fields are zero. Only a struct of C can have it.
     pub fn is_rest(&self) -> bool {
-        self.name.is_none() && matches!(self.value.kind, ExprKind::Range { start: None, end: None })
+        self.name.is_none() && matches!(self.value.kind, ExprKind::Range { start: None, end: None, .. })
     }
 }
 
@@ -1066,6 +1078,13 @@ pub enum Pattern {
         lit: Literal,
         span: Span,
     },
+    /// `'0'..='9'`, or `200..300` without the last value. Each end is a literal or the name of a constant.
+    Range {
+        start: Box<Pattern>,
+        end: Box<Pattern>,
+        with_last: bool,
+        span: Span,
+    },
     Variant {
         /// The `http` in `http.Status.Ok`.
         module: Option<Box<Ident>>,
@@ -1082,7 +1101,10 @@ pub enum Pattern {
 impl Pattern {
     pub fn span(&self) -> Span {
         match self {
-            Pattern::Wildcard(span) | Pattern::Literal { span, .. } | Pattern::Variant { span, .. } => *span,
+            Pattern::Wildcard(span)
+            | Pattern::Literal { span, .. }
+            | Pattern::Range { span, .. }
+            | Pattern::Variant { span, .. } => *span,
         }
     }
 
@@ -1588,10 +1610,11 @@ fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
             writeln!(out, "Cast as {}", fmt_type(ty)).unwrap();
             fmt_expr(out, expr, indent + 1);
         }
-        ExprKind::Range { start, end } => {
+        ExprKind::Range { start, end, with_last } => {
+            let dots = if *with_last { "..=" } else { ".." };
             let (from, to) = (start.is_none(), end.is_none());
             let open = ["", " to the end", " from the start", " of everything"][2 * from as usize + to as usize];
-            writeln!(out, "Range(..){open}").unwrap();
+            writeln!(out, "Range({dots}){open}").unwrap();
             start.iter().chain(end).for_each(|e| fmt_expr(out, e, indent + 1));
         }
         ExprKind::Ternary {
@@ -1702,7 +1725,7 @@ fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
     }
 }
 
-fn fmt_pattern(pat: &Pattern) -> String {
+pub fn fmt_pattern(pat: &Pattern) -> String {
     match pat {
         Pattern::Wildcard(_) => "_".to_string(),
         Pattern::Literal { neg, lit, .. } => {
@@ -1711,6 +1734,10 @@ fn fmt_pattern(pat: &Pattern) -> String {
             } else {
                 fmt_literal(lit)
             }
+        }
+        Pattern::Range { start, end, with_last, .. } => {
+            let dots = if *with_last { "..=" } else { ".." };
+            format!("{}{dots}{}", fmt_pattern(start), fmt_pattern(end))
         }
         Pattern::Variant {
             module,
@@ -1794,7 +1821,7 @@ pub fn in_expr<'a>(expr: &'a Expr, look: &mut dyn FnMut(Node<'a>)) {
         ExprKind::Binary { left, right, .. } => all(&[left, right]),
         ExprKind::Index { object, index } => all(&[object, index]),
         ExprKind::ElseValue { expr, fallback } => all(&[expr, fallback]),
-        ExprKind::Range { start, end } => {
+        ExprKind::Range { start, end, .. } => {
             let ends = [start, end].into_iter().flatten();
             ends.for_each(|end| all(&[end]));
         }

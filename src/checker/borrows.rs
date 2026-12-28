@@ -889,13 +889,25 @@ impl<'a> FnChecker<'a> {
         }
         let call = lock.entry.assumed.filter(|call| *call != Span::default() && *call != span);
         let found = found.with_label(call.unwrap_or_default(), "this call could have kept a `&` to it");
+        // The function that gave the borrow could say that it comes from somewhere else.
+        let other = self.choices.get(&start).and_then(|Choices { name, ty, from }| {
+            let is_apart = |borrows: &[BorrowEntry]| !borrows.iter().any(|b| b.hits(target, &lock.entry.fields));
+            let from: Vec<&str> = from.iter().filter(|(_, borrows)| is_apart(borrows)).map(|(name, _)| &name[..]).collect();
+            let from = (!from.is_empty()).then(|| from.join(", "))?;
+            Some((name, format!("write `-> {ty} from {from}` if the result of `{name}` only comes from there")))
+        });
+        let found = match &other {
+            Some((name, _)) => found.with_note(format!("without a `from`, the result of `{name}` can point into `{label}`")),
+            None => found,
+        };
+        let other = other.map(|(_, help)| help);
         let Some((id, next)) = lock.holder.and_then(|holder| self.next_read_through(holder, target)) else {
-            return found;
+            return found.with_some_help(other);
         };
         let is_new = next.span != span && next.span != start;
         let found = if is_new { found.with_label(next.span, STILL_USED) } else { found };
         if next.next_round {
-            return found;
+            return found.with_some_help(other);
         }
         let var = &self.vars[id];
         let value = self.first_values.get(&var.decl_span).filter(|value| value.span == start);
@@ -908,7 +920,8 @@ impl<'a> FnChecker<'a> {
         });
         let copied = copied.map(|item| format!(", or copy the element with `let {} = {item}`", var.name));
         let copied = copied.or_else(|| call.map(|_| format!(", or keep copies in `{}` instead of pointers", var.name)));
-        found.with_help(format!("finish using `{}` before {before}{}", var.name, copied.unwrap_or_default()))
+        let or = copied.or(other.map(|other| format!(", or {other}"))).unwrap_or_default();
+        found.with_help(format!("finish using `{}` before {before}{or}", var.name))
     }
 
     pub(super) fn check_not_locked(&mut self, target: VarId, need_mut: bool, action: &str, span: Span) -> bool {

@@ -53,9 +53,20 @@ let ratio: f64 = 0.5
 - **Literals**:
   - Integers: decimal (`1_000_000`), hex (`0xFF`), binary (`0b1010_0101`), octal (`0o755`), with optional type suffix (`255u8`, `100i32`). Untyped integer literals adapt to the expected integer type (`let b: u8 = 255`) or default to `i64` (`int`). In `2..name.len()` and `(hex ? 3 : 2) + n` the other side gives the type.
   - Floats: `3.14`, `1e-5`, optional suffix (`1.0f32`). Untyped floats default to `f64` (`float`).
-  - Characters: `'a'`, `'\n'`, `'🦀'` (single quotes, distinct from `"str"` and `u8`).
+  - Characters: `'a'`, `'\n'`, `'🦀'` (single quotes, distinct from `"str"`). A letter that is one byte is a `u8` where one is needed, as a
+    number is: `b == '0'`, `b - '0'`, `out.push('\n')`, `let sep: u8 = ','`, `when b { '+' | '-' { .. } _ { .. } }`. That only counts for a letter
+    that is written there. `let c = 'a'` is a `char`, and `c as u8` still says that it becomes a number. `'é'` has 2 bytes, so it is an
+    error there. It costs nothing: the C code has the number. `kraken lint` takes an `as u8` away that isn't needed any more.
   - **String literals**: `"hello"` is a `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). Where a `str` is needed, it is a `str` of its own: `User(name: "Ada")`. See [A `&str` where a `str` is needed](#a-str-where-a-str-is-needed).
-- **No implicit conversions**: Different widths, signed/unsigned types, and floats never mix silently (`u8 + i32` is a compile error). Use explicit `as` casts (`b as i32`, `count as f64`). Optional `?` types are disallowed directly after `as` so `x as int ? a : b` always parses unambiguously as `(x as int) ? a : b`.
+    Where a `&[u8]` is needed, it is the bytes of the text: `line.starts_with("GET")`, `line[..3] == "GET"`, `out.extend("\r\n")`,
+    `when method { "GET" { .. } _ { .. } }`. Like a letter for a `u8`, that only counts for text that is written there. The bytes of a
+    variable `name` are `name.bytes()`. It costs nothing: the bytes are already in the program.
+  - A letter can be asked what it is, as a `char` and as a `u8`: `c.is_digit()` (0 to 9), `c.is_letter()` and `c.is_space()`. For a `char`,
+    letters are the ones of all languages (what Unicode calls alphabetic, as in Rust), and white space is what `trim` takes away. For a `u8`,
+    only the ones of ASCII count, because `é` has two bytes. `is_letter()` looks at one `char`, and words in some languages also have signs
+    that aren't letters. If the program has a trait with a function of the same name for `char` or `u8`, that one is used. Only a program
+    that calls `is_letter()` for a `char` has the table of all letters, which takes 3.9 KB.
+- **No implicit conversions**: Different widths, signed/unsigned types, and floats never mix silently (`u8 + i32` is a compile error). Use explicit `as` casts (`b as i32`, `count as f64`). Optional `?` types are disallowed directly after `as` so `x as int ? a : b` always parses unambiguously as `(x as int) ? a : b`. From a decimal number to a whole one, `as` cuts off the decimals, NaN gives 0, and a number that doesn't fit gives the nearest limit, as in Rust. On ARM that is a single instruction: clang promises this result from version 14 on (Apple's from 15 on), with `-fno-strict-float-cast-overflow`. With an older clang and on x86-64, the program checks the limits itself. There, clang can then do several numbers of a list at once, which it can't with that flag.
 - **Built-in numeric constants**:
   - `.min`, `.max` on every integer and float type (`u8.max`, `i32.min`, `i128.max`, `int.max`, `f32.max`)
   - `.inf`, `-.inf`, `.nan` on `f32` and `f64` / `float`
@@ -80,7 +91,7 @@ let ratio: f64 = 0.5
   - Pointer equality (`&a == &b` / `pa == pb` on other `&T` or `&mut T` types) compares memory addresses; dereference (`*pa == *pb`) to compare the pointed-to values.
 - Boolean: `&&`, `||`, `!`
 - Ternary: `cond ? then_expr : else_expr` (right-associative; both branches must match type; short-circuiting)
-- Range: `0..5` (half-open: `0, 1, 2, 3, 4`)
+- Range: `0..5` leaves out its end (`0, 1, 2, 3, 4`), and `0..=5` has it. Both work in a `for`, in an index such as `xs[1..=3]` and in an arm of a `when`. Between two letters only `..=` is allowed, because in `'0'..'9'` the `9` would be missing without a word.
 
 ---
 
@@ -144,6 +155,27 @@ when key {
     _ {}
 }
 ```
+
+An arm can be a range, for whole numbers and letters:
+
+```kraken
+let kind = when byte {
+    '0'..='9' { "digit" }
+    'a'..='z' | 'A'..='Z' | '_' { "letter" }
+    _ { "something else" }
+}
+let what = when status {
+    200..300 { "fine" }
+    404 { "not found" }
+    400..=499 { "their mistake" }
+    _ { "our mistake" }
+}
+```
+
+- The first arm that fits counts, so `404` can come before `400..=499`. An arm that never runs, because the ones before it have all of its values, is an error. So is a range without a value in it, such as `9..=0`.
+- Each end is a value or a constant, but not one of C, whose value the compiler doesn't have here.
+- If the arms have every value of the type, there is no `_` to write: `0..=127 { .. } 128..=255 { .. }` for a `u8`. If only a few are missing, the message names them.
+- In C, a range is two comparisons in the order of the arms, and single values that follow each other are a `switch`. `case 48 ... 57` was up to 7 times slower: with comparisons, clang can look at many bytes of a list at once.
 
 The name has to be a constant that exists. A wrong name is an error, and never a new variable that takes every value. Over an enum, a name is a variant of it.
 
@@ -212,6 +244,17 @@ struct Tree {
   | `xs.reverse()`, `xs.swap(i, j)` | Turns the order around, or swaps two items. |
   | `xs.contains(item)`, `xs.index_of(item) -> usize?` | Whether an item is there, and the position of the first one. They also work on a `[T; N]` and a `&[T]`. |
 
+  Bytes, so a `[u8]`, a `[u8; N]` and a `&[u8]`, have some methods of text too. They work the same as there, but give bytes:
+
+  | Method | What it gives |
+  | :--- | :--- |
+  | `b.contains("GET")`, `b.index_of("\r\n") -> usize?` | The same as above for several bytes. The argument decides: `b.index_of(',')` looks for one byte. |
+  | `b.starts_with(bytes)`, `b.ends_with(bytes)` | `bool` |
+  | `b.split(separator) -> [&[u8]]`, `b.lines() -> [&[u8]]` | All parts, without copying the bytes. A loop over them, `.len()` and `[i]` make no list. |
+  | `b.trim() -> &[u8]` | The bytes without white space at both ends. Only that of ASCII counts, because the bytes don't have to be text. |
+
+  Two `&[u8]` can also be compared with `<`, as two texts can.
+
   - `extend` is checked like `fn extend[T](xs: &mut [T] from others, others: &[T])`, so a list can't be added to itself: write `xs.extend(&xs.copy())`. Items that close by themselves can't be copied, so for those there is only `append`.
   - For items without memory of their own, `extend` and `copy` copy all of them at once. For a list of bytes, `index_of` and `contains` use the fast search of the C library.
 
@@ -266,7 +309,7 @@ struct Tree {
 
 ### Owned `str` vs Zero-Copy `&str` View
 - **`str`**: Owns its UTF-8 bytes and frees them automatically when the owning variable's block ends. Borrows cleanly as `&str` via `&s`.
-- **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, parts such as `s[0..5]`, `s[5..]` and `s[..5]`, or `&owned_str`).
+- **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, parts such as `s[0..5]`, `s[0..=4]`, `s[5..]` and `s[..5]`, or `&owned_str`).
 - **Safety**: Protected by lexical block-depth tracking (Section 5.3) — a `&str` can never outlive the `str` whose bytes it points into.
 
 ### A `&str` Where a `str` Is Needed
@@ -354,6 +397,7 @@ let at = "a=1".find("=") else 0           // 1
 - **They follow the rules for declared functions.** `s.split(",")` is checked like `fn split(&self, separator: &str) -> [&str]`, so the parts keep `s` locked, but not the separator.
 - **`split` and `lines` only make a list if somebody needs it.** `for part in s.split(",")`, `s.split(",").len()`, `s.split(",")[1]` and a variable that is only used in one `for` go from part to part and take no memory. For `parts[1]` and `parts[2]`, keep the list in a variable: each `s.split(",")[i]` starts at the front.
 - **Bytes point into the text:** `s.bytes()` keeps `s` locked, like any other pointer to it. So wherever a rule asks what a `&[u8]` or a `&u8` can point at, the answer includes text: `fn tail(s: &str) -> &[u8]` borrows from `s`.
+- **Text can point into bytes:** `bytes.text() -> &str?` is the other way round, for a `[u8]`, a `[u8; N]` or a part of one. It copies nothing, keeps the bytes locked, and gives `none` if they aren't valid UTF-8. So a `&str` can point into a list of bytes: `fn pick(a: &[u8], b: &str) -> &str` borrows from both, and a method that gives a `&str` borrows from the `[u8]` in its struct, too. If the result only comes from one of them, the signature says so with `from b` or `from self.text`. When a borrow like that is in the way, the error message names the `from` that would help.
 - **Text can't be added to itself:** `out.push_str(&out)` and `out.push_str(out[0..3])` are errors, because `out` can move to a larger place in memory while it grows. Write `out.push_str(&out.copy())`.
 - **Empty text is found at once:** `"abc".contains("")` is `true`, and `"abc".find("")` is 0. `split("")` gives the whole text as one part, and `replace("", x)` changes nothing.
 
@@ -933,21 +977,44 @@ fn area(s: &Shape) -> float fails &str {
 ```
 
 Three ways to handle a call that can fail:
-1. **Handle inline** (block must exit via `return`, `fail`, `break`, or `continue`):
+1. **Handle inline.** The block leaves with `return`, `fail`, `break` or `continue`, or its last line is the value:
    ```kraken
    let a = area(&s) else err {
        print("error:", err)
        return
    }
+   let b = area(&s) else err {
+       print("error:", err)
+       0.0
+   }
+   save(&s) else err { print("not saved:", err) }
    ```
 2. **Fallback value**:
    ```kraken
-   let b = area(&s) else 0.0
+   let c = area(&s) else 0.0
    ```
 3. **Propagate upward** (inside a function whose signature also `fails`):
    ```kraken
-   let c = try area(&s)
+   let d = try area(&s)
    ```
+
+**A block after `else` that goes on:**
+
+- **It is like an `if` with two branches.** The last line is the value, with the same type as the call gives. If nobody needs a value,
+  as in `save(&s) else err { .. }` alone on a line, or at the end of a closure, the block doesn't have to give one.
+- **It has to name the error.** `save() else { }` is refused: write `else err { .. }`, or `else _ {}` if the error doesn't matter. So a
+  program shows each place that drops an error, and nobody has to search for them. This is only for `fails`. After a `T?` there is
+  no error to name, and `else 0.0` needs no name either, because the value that comes in its place stands right there.
+- **The error ends with the block.** `else err { err }` moves it out, for a `fails str`. A pointer to it can't get out.
+- **After it, both ways count.** The value can point at everything that one of the two ways points at. What the block or the call moved
+  is gone, unless it got a new value on the way.
+- **`T? fails E`** can do both in one line: `let n = find() else err { print(err); none } else 5`.
+- **In front of a block,** `if load() else { 0 } == 0 { .. }` compares the result, as `let` does. `if a else b { .. }` is the value `b`, so
+  an error with a name needs parentheses there: `if (load() else err { print(err); 0 }) == 0 { .. }`. They can be left out if the
+  block comes right after the first one: `for x in load() else err { print(err); [] } { .. }`.
+- `kraken lint` suggests `else 0` for `else _ { 0 }`.
+
+It costs no more than an `if` with a value: the C code is the one of a `match` in Rust. Only a large struct as the value, such as one of 4 KB, takes longer than there, as in an `if`, because a function first fills its large variables with zeros.
 
 #### `try` with another type of error
 
@@ -1784,7 +1851,8 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 
 | Loop | What each round gives |
 | --- | --- |
-| `for i in 0..n` | the next number |
+| `for i in 0..n`, `for i in 1..=n` | the next number. With `..=`, `n` is the last one |
+| `for c in 'a'..='z'` | the next letter, as a `char` |
 | `for x in &list`, `for x in list` | a `&T`, or a copy if `T` is a small value like `int` |
 | `for x in &mut list` | a `&mut T` |
 | `for i, x in list` | the number of the item, from 0, and the item |
@@ -1794,6 +1862,7 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 | `for c in &text`, `for c in "abc"` | the next character, as a `char` |
 | `for x in walk`, `for x in &mut walk` | what `walk.next()` gives, until that is `none` |
 
+- **`for b in 0u8..=255` ends,** although no `u8` comes after 255: the loop asks after each round whether that was the last one. This costs nothing. `1..=n` is as fast as `1..n + 1`, and in many loops faster than `1..=n` in Rust, which keeps a flag for it. If the end is a number that is written there, the C code is the same as for `1..n + 1`. For `xs[i]`, one check in front of the loop is enough, as with `..`.
 - **The collection stays locked while the loop runs.** Nothing can be added to a map or removed from it inside its own loop.
 - **The items of a `&mut` loop can be kept.** Each round gives a pointer to another item, so `for x in &mut xs { kept.push(x) }` is fine, and `xs` stays locked for as long as `kept` is used. A part of each item works too: `kept.push(&mut x.name)`. Within one round, `x` or the same part of it can only be kept once.
 - **Map entries come in random order,** see Section 3.
