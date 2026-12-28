@@ -1566,20 +1566,29 @@ static void crowd_of_woken(void) {
 }
 
 static int runs_before; /* rounds in which the other one ran first */
-static atomic_bool other_waits;
+static _Atomic(KrWait*) other_wait;
 
-/* It is ready again, and in turn. */
-static void other_yields(void* args) {
+static void other_is_woken(void* args) {
     (void)args;
-    atomic_store(&other_waits, true);
-    kr_task_yield();
+    KrWait w;
+    kr_wait_start(&w);
+    atomic_store(&other_wait, &w);
+    CHECK(kr_wait(&w, KR_TIME_NEVER) == 1, "it goes on");
     atomic_fetch_add(&crowd_free, 1);
 }
 
+/* It has stopped, and then it is ready again, and in turn. One that only yields would not count: it lets all others go
+ * first, also those that come later. */
 static void starts_the_other(void) {
-    atomic_store(&other_waits, false);
-    kr_spawn(other_yields, NULL, 0);
-    while (!atomic_load(&other_waits)) kr_task_yield();
+    KrReady ready = {{NULL, NULL, 0}};
+    atomic_store(&other_wait, NULL);
+    kr_spawn(other_is_woken, NULL, 0);
+    while (atomic_load(&other_wait) == NULL) kr_task_yield();
+    KrWait* w = atomic_load(&other_wait);
+    while (atomic_load(&w->task->state) != KR_TASK_WAITS) kr_task_yield();
+    CHECK(kr_wait_win(w, 1), "nobody else wakes it up");
+    kr_wait_wake_with(w, &ready);
+    kr_ready_end(&ready);
 }
 
 /* Like one whose bytes come from the network just before it stops. */
@@ -2051,6 +2060,7 @@ static void crowd_woken_from_outside(void) {
 }
 
 static atomic_bool thread_has_started_one;
+static atomic_bool other_waits;
 
 /* Starts new tasks all the time, so its worker always has some of its own. */
 static void starts_many(void* args) {
