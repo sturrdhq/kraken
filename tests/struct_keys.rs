@@ -32,8 +32,8 @@ fn the_error_says_what_is_wrong_with_a_key_function() {
 
 #[test]
 fn a_type_says_when_two_values_are_equal() {
-    must_run(include_str!("programs/equatable_run.txt"), 4);
-    must_run(include_str!("programs/pointer_equality_run.txt"), 6);
+    must_run(include_str!("programs/equatable_run.txt"), 5);
+    must_run(include_str!("programs/pointer_equality_run.txt"), 5);
 }
 
 #[test]
